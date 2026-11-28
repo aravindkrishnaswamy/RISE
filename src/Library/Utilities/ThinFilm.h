@@ -434,10 +434,13 @@ namespace RISE
 		//!
 		//! \param cosThetaI     cosine to the microfacet half-vector `dot(wi, h)` in [0,1].
 		//! \param wavelength_nm hero wavelength, nm.
-		//! \param n0, k0        ambient index `N0 = n0 + i*k0` (supported domain: non-absorbing `k0 == 0`).
-		//! \param n1, k1        film index `N1 = n1 + i*k1`.
+		//! \param n0            real part of the ambient index `N0 = n0 + i*k0`.
+		//! \param k0            imaginary part of the ambient index (supported domain: non-absorbing `k0 == 0`).
+		//! \param n1            real part of the film index `N1 = n1 + i*k1`.
+		//! \param k1            imaginary part of the film index.
 		//! \param thickness_nm  physical film thickness, nm.
-		//! \param n2, k2        substrate index `Ns = n2 + i*k2`.
+		//! \param n2            real part of the substrate index `Ns = n2 + i*k2`.
+		//! \param k2            imaginary part of the substrate index.
 		//! \return              unpolarized reflectance R in [0,1].
 		inline Scalar ReflectanceConductor(
 			Scalar cosThetaI,
