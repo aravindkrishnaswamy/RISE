@@ -759,7 +759,7 @@ class BridgeAbiLayoutTest(unittest.TestCase):
         match = re.search(r"#define RISE_BLENDER_API_VERSION\s+(\d+)", self.source)
         self.assertIsNotNone(match)
         self.assertEqual(int(match.group(1)), bridge._EXPECTED_API_VERSION)
-        self.assertEqual(bridge._EXPECTED_API_VERSION, 23)
+        self.assertEqual(bridge._EXPECTED_API_VERSION, 24)
 
     def test_progress_info_struct_matches(self):
         self._assert_matches(bridge._ProgressInfo, "rise_blender_progress_info")
@@ -1164,14 +1164,14 @@ class ExporterCoatNormalAlphaTangentGatingTest(unittest.TestCase):
         self.assertIn("ALPHA_MODE_BLEND", body)
 
     def test_every_material_payload_forwards_alpha_fields(self):
-        # All three MaterialData(...) constructions in the main path
-        # (Dielectric, RandomWalk SSS, PBR) must forward alpha -- it is
-        # not a PBR-only concept the way Coat Normal is.
+        # All four MaterialData(...) constructions in the main path
+        # (Rough Dielectric, Dielectric, RandomWalk SSS, PBR) must forward
+        # alpha -- it is not a PBR-only concept the way Coat Normal is.
         body = self._material_payload_body()
-        self.assertEqual(body.count("alpha=alpha_value,"), 3)
-        self.assertEqual(body.count("alpha_texture_painter_name=alpha_texture_painter,"), 3)
-        self.assertEqual(body.count("alpha_mode=alpha_mode_value,"), 3)
-        self.assertEqual(body.count("alpha_threshold=alpha_threshold_value,"), 3)
+        self.assertEqual(body.count("alpha=alpha_value,"), 4)
+        self.assertEqual(body.count("alpha_texture_painter_name=alpha_texture_painter,"), 4)
+        self.assertEqual(body.count("alpha_mode=alpha_mode_value,"), 4)
+        self.assertEqual(body.count("alpha_threshold=alpha_threshold_value,"), 4)
 
     def test_the_binding_computes_a_deterministic_shader_name(self):
         body = self._material_payload_body()

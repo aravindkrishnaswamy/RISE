@@ -1575,6 +1575,59 @@ namespace
 		return true;
 	}
 
+	//! ABI v24: wraps a colour IPainter carrying Blender perceptual roughness
+	//! into a strictly-positive GGX alpha IScalarPainter in [1e-4, 1.0].
+	//! Clamps out-of-range and non-finite inputs so RoughDielectricSurface's
+	//! `ax > 0 && ax <= 1` validity check can never silently drop a texel or
+	//! unclamped expression value to pure black.
+	class ClampedRoughnessToAlphaScalarPainter :
+		public virtual RISE::IScalarPainter,
+		public virtual RISE::Implementation::Reference
+	{
+		const RISE::IPainter& source;
+	protected:
+		~ClampedRoughnessToAlphaScalarPainter() override { source.release(); }
+	public:
+		explicit ClampedRoughnessToAlphaScalarPainter( const RISE::IPainter& src ) : source( src )
+		{
+			source.addref();
+		}
+
+		RISE::Scalar EvalAlpha( const RISE::RayIntersectionGeometric& ri ) const
+		{
+			const RISE::RISEPel c = source.GetColor( ri );
+			const double raw = double( c[0] );
+			const double r = std::isfinite( raw ) ? std::max( 0.0, std::min( 1.0, raw ) ) : 0.5;
+			const double a = 0.01 + 0.99 * r;
+			return RISE::Scalar( a * a );
+		}
+
+		RISE::ScalarTriple GetValuesAt( const RISE::RayIntersectionGeometric& ri ) const override
+		{
+			const RISE::Scalar v = EvalAlpha( ri );
+			return RISE::ScalarTriple( v, v, v );
+		}
+
+		RISE::Scalar GetValueAtNM( const RISE::RayIntersectionGeometric& ri, const RISE::Scalar ) const override
+		{
+			return EvalAlpha( ri );
+		}
+
+		unsigned int GetPathDependence() const override
+		{
+			return source.GetPathDependence();
+		}
+	};
+
+	//! Forward declaration -- defined below, near its hair-path sibling
+	//! `resolve_hair_scalar_slot` (ABI v12 / DL-18).
+	std::string resolve_material_scalar_slot(
+		RISE::IJobPriv& job,
+		const char* painterName,
+		const std::string& fallbackLiteral,
+		const bool square = false
+	);
+
 	bool create_surface_material(
 		RISE::IJobPriv& job,
 		const rise_blender_material& material,
@@ -1695,23 +1748,154 @@ namespace
 			write_error( error_message, error_message_size, "Failed to create a dielectric material" );
 			return false;
 		}
+
+		case RISE_BLENDER_MATERIAL_ROUGH_DIELECTRIC:
+		{
+			if( !material.ior_painter_name || !material.ior_painter_name[0] ||
+				!material.alpha_x_painter_name || !material.alpha_x_painter_name[0] ||
+				!material.alpha_y_painter_name || !material.alpha_y_painter_name[0] )
+			{
+				write_error( error_message, error_message_size,
+					"Rough dielectric material requires ior, alpha_x, and alpha_y" );
+				return false;
+			}
+
+			std::string iorName = material.ior_painter_name;
+			if( material.dispersion_abbe > 0.0 ) {
+				double n_d = 0.0;
+				if( !parse_scalar_literal( material.ior_painter_name, n_d ) || !( n_d > 0.0 ) ) {
+					write_error( error_message, error_message_size,
+						"Rough dielectric dispersion needs a single numeric IOR literal" );
+					return false;
+				}
+				std::string why;
+				iorName = register_cauchy_ior_painter( job, material_name, n_d, material.dispersion_abbe, why );
+				if( iorName.empty() ) {
+					const std::string message = "Failed to create the dispersive (Cauchy) IOR painter: " + why;
+					write_error( error_message, error_message_size, message.c_str() );
+					return false;
+				}
+			} else {
+				double n_d = 0.0;
+				if( parse_scalar_literal( material.ior_painter_name, n_d ) && !( n_d > 0.0 ) ) {
+					write_error( error_message, error_message_size,
+						"Rough dielectric IOR literal must be finite and > 0" );
+					return false;
+				}
+			}
+
+			// Resolve an alpha_x / alpha_y slot:
+			//  - If it names a registered colour IPainter (Blender perceptual
+			//    roughness [0, 1]), wrap channel R in ClampedRoughnessToAlphaScalarPainter
+			//    so every texel/expression (even out-of-range or NaN) clamps to [0, 1]
+			//    and maps via (0.01 + 0.99*r)^2 into [1e-4, 1.0].
+			//  - Otherwise pass inline GGX alpha literals (clamped to [1e-4, 1.0])
+			//    or registered IScalarPainter names directly.
+			auto resolve_rd_alpha = [&]( const char* slotSpec, std::string& outName ) -> bool {
+				RISE::IScalarPainterManager* smgr = job.GetScalarPainters();
+				RISE::IPainterManager* pmgr = job.GetPainters();
+				if( smgr && smgr->GetItem( slotSpec ) ) {
+					outName = slotSpec;
+					return true;
+				}
+				if( pmgr && smgr ) {
+					RISE::IPainter* pColor = pmgr->GetItem( slotSpec );
+					if( pColor ) {
+						const std::string sqName = std::string( slotSpec ) + "::rd_alpha";
+						if( !smgr->GetItem( sqName.c_str() ) ) {
+							RISE::IScalarPainter* pClamped = new ClampedRoughnessToAlphaScalarPainter( *pColor );
+							const bool added = smgr->AddItem( pClamped, sqName.c_str() );
+							pClamped->release();
+							if( !added ) {
+								write_error( error_message, error_message_size,
+									"Failed to register clamped alpha wrapper for rough dielectric" );
+								return false;
+							}
+						}
+						outName = sqName;
+						return true;
+					}
+				}
+				double litVal = 0.0;
+				if( parse_scalar_literal( slotSpec, litVal ) ) {
+					const double clamped = std::max( 1.0e-4, std::min( 1.0, litVal ) );
+					char buf[64];
+					std::snprintf( buf, sizeof( buf ), "%.9g", clamped );
+					outName = buf;
+					return true;
+				}
+				const std::string msg = std::string( "Rough dielectric alpha '" ) + slotSpec +
+					"' is neither a registered painter nor a finite numeric literal";
+				write_error( error_message, error_message_size, msg.c_str() );
+				return false;
+			};
+
+			std::string alphaXName;
+			std::string alphaYName;
+			if( !resolve_rd_alpha( material.alpha_x_painter_name, alphaXName ) ||
+				!resolve_rd_alpha( material.alpha_y_painter_name, alphaYName ) )
+			{
+				return false;
+			}
+
+			if( job.AddRoughDielectricMaterial(
+				material_name, iorName.c_str(), alphaXName.c_str(), alphaYName.c_str() ) )
+			{
+				return true;
+			}
+			write_error( error_message, error_message_size, "Failed to create a rough dielectric material" );
+			return false;
+		}
+
+		case RISE_BLENDER_MATERIAL_DIFFUSE_TRANSMISSION:
+		{
+			const char* reflName = ( material.diffuse_painter_name && material.diffuse_painter_name[0] )
+				? material.diffuse_painter_name : "none";
+			const char* transName = ( material.tau_painter_name && material.tau_painter_name[0] )
+				? material.tau_painter_name : "none";
+			if( job.AddDiffuseTransmissionMaterial( material_name, reflName, transName ) ) {
+				return true;
+			}
+			write_error( error_message, error_message_size, "Failed to create a diffuse transmission material" );
+			return false;
+		}
+
+		case RISE_BLENDER_MATERIAL_OREN_NAYAR_EON:
+		{
+			if( !material.diffuse_painter_name || !material.diffuse_painter_name[0] ||
+				!material.roughness_painter_name || !material.roughness_painter_name[0] )
+			{
+				write_error( error_message, error_message_size,
+					"Energy-preserving Oren-Nayar material requires diffuse and roughness painters" );
+				return false;
+			}
+
+			std::string roughArg = material.roughness_painter_name;
+			{
+				RISE::IScalarPainterManager* smgr = job.GetScalarPainters();
+				RISE::IPainterManager* pmgr = job.GetPainters();
+				if( smgr && !smgr->GetItem( material.roughness_painter_name ) &&
+					pmgr && pmgr->GetItem( material.roughness_painter_name ) )
+				{
+					roughArg = resolve_material_scalar_slot(
+						job, material.roughness_painter_name, "0.5", /*square=*/false );
+				}
+			}
+
+			if( job.AddOrenNayarMaterialModel(
+				material_name, material.diffuse_painter_name, roughArg.c_str(), "energy_preserving" ) )
+			{
+				return true;
+			}
+			write_error( error_message, error_message_size,
+				"Failed to create an energy-preserving Oren-Nayar material" );
+			return false;
+		}
 		}
 
 		write_error( error_message, error_message_size, "Encountered an unsupported material model" );
 		return false;
 	}
-
-	//! Forward declaration -- defined below, near its hair-path sibling
-	//! `resolve_hair_scalar_slot` (ABI v12 / DL-18; see that function's
-	//! own banner and this one's definition for the wrapper mechanism).
-	//! `square` (ABI v13 / DL-186 review P1) -- see the definition's own
-	//! banner.
-	std::string resolve_material_scalar_slot(
-		RISE::IJobPriv& job,
-		const char* painterName,
-		const std::string& fallbackLiteral,
-		const bool square = false
-	);
 
 	//! Name of a shared uniform colour painter, registered on first use.
 	std::string ensure_uniform_color_painter( RISE::IJobPriv& job, const char* name, const double value )

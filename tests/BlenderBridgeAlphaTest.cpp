@@ -529,7 +529,7 @@ void TestAbiVersionAndAlphaFields()
 {
 	std::cout << "Test: ABI version 20 and preserved append-only v14/v20 fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 23, "RISE_BLENDER_API_VERSION is 23" );
+	Check( RISE_BLENDER_API_VERSION == 24, "RISE_BLENDER_API_VERSION is 24" );
 
 	Check( offsetof( rise_blender_material, alpha ) >
 	       offsetof( rise_blender_material, coat_normal_scale ),

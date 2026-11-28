@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 23
+#define RISE_BLENDER_API_VERSION 24
 
 #ifdef __cplusplus
 extern "C" {
@@ -119,7 +119,24 @@ enum rise_blender_material_model {
 	// `num_mix_children`, and `mix_passthrough_painter_name` below.
 	// Child materials and modifiers must appear earlier in the scene
 	// arrays than the mix material that references them.
-	RISE_BLENDER_MATERIAL_MIX = 5
+	RISE_BLENDER_MATERIAL_MIX = 5,
+	// ABI v24 — RISE `rough_dielectric_material`: non-absorbing GGX
+	// dielectric with reciprocal multiscatter energy compensation.
+	// Reads `ior_painter_name` (supports `dispersion_abbe` Cauchy curve),
+	// `alpha_x_painter_name`, and `alpha_y_painter_name` (inline GGX alpha
+	// in (0, 1], registered IScalarPainter, or registered colour IPainter
+	// carrying Blender perceptual roughness [0, 1] mapped to (0.01+0.99*r)^2).
+	RISE_BLENDER_MATERIAL_ROUGH_DIELECTRIC = 6,
+	// ABI v24 — RISE `diffuse_transmission_material`: thin two-sided diffuse
+	// reflection + diffuse transmission (ShaderNodeBsdfTranslucent).
+	// Reads `diffuse_painter_name` (reflectance IPainter or NULL/"none") and
+	// `tau_painter_name` (transmittance IPainter or NULL/"none").
+	RISE_BLENDER_MATERIAL_DIFFUSE_TRANSMISSION = 7,
+	// ABI v24 — RISE `orennayar_material` with `model = "energy_preserving"`
+	// (EON, linear roughness in [0, 1]).  Reads `diffuse_painter_name`
+	// (reflectance IPainter) and `roughness_painter_name` (inline numeric
+	// literal, IScalarPainter, or registered colour IPainter).
+	RISE_BLENDER_MATERIAL_OREN_NAYAR_EON = 8
 };
 
 // Which of `hair_material`'s three mutually-exclusive colour tiers a

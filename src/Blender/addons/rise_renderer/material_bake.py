@@ -385,6 +385,9 @@ def flatten_mix_shader_surface(
         if bl == "ShaderNodeBsdfDiffuse":
             leaves.append(MixLeafSpec(kind="diffuse", node=node, factors=factors))
             return True
+        if bl == "ShaderNodeBsdfTranslucent":
+            leaves.append(MixLeafSpec(kind="translucent", node=node, factors=factors))
+            return True
         if bl in ("ShaderNodeBsdfGlossy", "ShaderNodeBsdfAnisotropic"):
             leaves.append(MixLeafSpec(kind="glossy", node=node, factors=factors))
             return True
@@ -434,6 +437,10 @@ def find_simple_bsdf_through_surface(output_node) -> tuple[str, object] | None:
     bl = getattr(node, "bl_idname", "")
     if bl == "ShaderNodeBsdfDiffuse":
         return ("diffuse", node)
+    if bl == "ShaderNodeBsdfTranslucent":
+        return ("translucent", node)
+    if bl == "ShaderNodeBsdfGlass":
+        return ("glass", node)
     if bl in ("ShaderNodeBsdfGlossy", "ShaderNodeBsdfAnisotropic"):
         return ("glossy", node)
     if bl == "ShaderNodeEmission":
