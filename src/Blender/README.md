@@ -32,7 +32,7 @@ callback exceptions become a failed render with an error message at the C bounda
 - Full integrator selector across Pel (RGB) and Spectral modes: `Path Tracing`, `BDPT`, `VCM`, and `Auto` (`auto_rasterizer` / `auto_spectral_rasterizer`), plus `[legacy]` `Pixel` (`pixelpel` / `pixelintegratingspectral`) and `[legacy]` `MLT` (`mlt` / `mlt_spectral`).
 - Curated advanced ray controls for path tracing, adaptive sampling, path guiding, stability, and OIDN denoising.
 - Extended SMS (`sms_extended`) is exposed as the **Extended SMS** render setting (since ABI v17); see `docs/SMS_EXTENDED_DESIGN.md` "Using extended SMS".
-- Native bridge ABI/version validation (ABI v23) plus runtime capability reporting for OIDN, path guiding, and VDB volume support, live elapsed render time and `RenderETAEstimator`-driven remaining-time estimates in Blender's render header (`rise_blender_render_scene_ex`, ABI v22), render-region / Crop to Render Region support, transparent film (`film_transparent`), camera `clip_start`, texture `wrap_mode`, object `particle_random`, native procedural `expression_painter` compilation (42 Cycles node types including Voronoi / Noise / White Noise / Brick / Gradient / Image-mixed chains / `ShaderNodeGroup` / Math / Vector Math / Clamp / Map Range / Vector Rotate / Vector Transform / Object Info / Particle Info / UVMap / Vertex Color / GEOMETRY Attribute / ray-traced Ambient Occlusion `osl_ao` / Layer Weight / Fresnel / Light Path `Is Camera Ray` / New Geometry / Mix / Hue-Saturation / ColorRamp / RGB Curve / 3D Mapping), procedural 3D `ShaderNodeBump` via `ReliefModifier` (`RISE_BLENDER_MODIFIER_RELIEF`), stacked/blended modifiers (`RISE_BLENDER_MODIFIER_STACK`, `RISE_BLENDER_MODIFIER_BLEND`, ABI v23), spatially-varying dielectric transmission tint (`PainterRGBScalarPainter`), and native `ShaderNodeMixShader` trees via `mix_material` (`RISE_BLENDER_MATERIAL_MIX`) with per-leaf modifiers and pass-through.
+- Native bridge ABI/version validation (ABI v27) plus runtime capability reporting for OIDN, path guiding, and VDB volume support, live elapsed render time and `RenderETAEstimator`-driven remaining-time estimates in Blender's render header (`rise_blender_render_scene_ex`, ABI v22), render-region / Crop to Render Region support, transparent film (`film_transparent`), camera `clip_start`, fisheye panoramic cameras (`RISE_BLENDER_CAMERA_FISHEYE`, ABI v25), non-DOF perspective lens shift (`shift_x`/`shift_y`, ABI v25), Depth/Normal/Albedo AOV render passes (`RISE_BLENDER_AOV_*` via `AOVBuffers`, ABI v26), interactive 3D viewport rendering (`view_update` / `view_draw` backed by RISE's shared `InteractivePelRasterizer`, ABI v27), `RoughDielectricMaterial` / `DiffuseTransmissionMaterial` / energy-preserving Oren-Nayar (ABI v24), texture `wrap_mode`, object `particle_random`, native procedural `expression_painter` compilation (45 Cycles node types including Voronoi / Noise / White Noise / Brick / Gradient / Checker / Wave / Magic / Image-mixed chains / `ShaderNodeGroup` / Math / Vector Math / Clamp / Map Range / Vector Rotate / Vector Transform / Object Info / Particle Info / UVMap / Vertex Color / GEOMETRY Attribute / ray-traced Ambient Occlusion `osl_ao` / Layer Weight / Fresnel / Light Path `Is Camera Ray` / New Geometry / Mix / Hue-Saturation / ColorRamp / RGB Curve / 3D Mapping), procedural 3D `ShaderNodeBump` via `ReliefModifier` (`RISE_BLENDER_MODIFIER_RELIEF`), stacked/blended modifiers (`RISE_BLENDER_MODIFIER_STACK`, `RISE_BLENDER_MODIFIER_BLEND`, ABI v23), spatially-varying dielectric transmission tint (`PainterRGBScalarPainter`), native `ShaderNodeMixShader` trees via `mix_material` (`RISE_BLENDER_MATERIAL_MIX`) with per-leaf modifiers and pass-through, and native v7 `.RISEscene` export (`rise.export_risescene`).
 - Tested with Blender 5.3 (and the 5.2 source build); 4.x remains supported.  On 5.x the add-on never reads the deprecated `Material.use_nodes` / `World.use_nodes` (pinned True since 5.0, removed in 6.0).
 
 ## Current Limitations
@@ -60,6 +60,15 @@ make -C src/Blender/native
 ```
 
 That produces `rise_blender_bridge.dylib` on macOS or `rise_blender_bridge.so` on Linux in `src/Blender/native/`.
+
+On Windows (after building `build/VS2022/RISE.sln` in Release x64):
+
+```powershell
+cmake -S src/Blender/native -B src/Blender/native/_out -G "Visual Studio 17 2022" -A x64
+cmake --build src/Blender/native/_out --config Release
+```
+
+That produces `src/Blender/native/rise_blender_bridge.dll`.
 
 After a macOS / Xcode upgrade, rebuild the library CLEAN first
 (`make -C build/make/rise clean && make -C build/make/rise -j8 all`).  The
