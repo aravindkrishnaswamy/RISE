@@ -199,6 +199,8 @@ class RenderSettingsData:
     region_right: int = 0
     region_bottom: int = 0
     film_transparent: bool = False
+    # ABI v26: bitmask of requested first-hit AOV passes (`bridge.AOV_*`).
+    aov_mask: int = 0
 
 
 @dataclass

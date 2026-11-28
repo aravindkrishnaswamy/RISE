@@ -588,7 +588,6 @@ CUSTOM_PANELS = (
 def _builtin_panels():
     exclude_panels = {
         "VIEWLAYER_PT_filter",
-        "VIEWLAYER_PT_layer_passes",
     }
 
     panels = []

@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 25
+#define RISE_BLENDER_API_VERSION 26
 
 #ifdef __cplusplus
 extern "C" {
@@ -908,7 +908,16 @@ typedef struct rise_blender_render_settings {
 	uint32_t region_right;
 	uint32_t region_bottom;
 	int film_transparent;
+	// ABI v26 — Bitmask of requested first-hit AOV render passes
+	// (`RISE_BLENDER_AOV_*`).  0 = Combined only (zero overhead).
+	uint32_t aov_mask;
 } rise_blender_render_settings;
+
+enum rise_blender_aov_flags {
+	RISE_BLENDER_AOV_DEPTH  = 1u << 0,	// 1 float/pixel (hit distance, 1e10 on miss)
+	RISE_BLENDER_AOV_NORMAL = 1u << 1,	// 3 floats/pixel (world-space unit normal XYZ)
+	RISE_BLENDER_AOV_ALBEDO = 1u << 2	// 3 floats/pixel (linear RGB first-hit albedo)
+};
 
 typedef struct rise_blender_scene {
 	const rise_blender_camera* camera;
@@ -981,6 +990,12 @@ typedef struct rise_blender_render_result {
 	// a trailing note) rather than grown; this is a report channel, not
 	// a log.
 	char warnings[2048];
+	// ABI v26 — Optional first-hit AOV buffers populated when requested via
+	// `settings->aov_mask`.  Allocated by the bridge and freed by
+	// `rise_blender_free_render_result`.  NULL when not requested.
+	float* aov_depth;	// width * height floats (1e10f on background miss)
+	float* aov_normal;	// width * height * 3 floats (world XYZ unit normal)
+	float* aov_albedo;	// width * height * 3 floats (linear RGB albedo)
 } rise_blender_render_result;
 
 typedef int (*rise_blender_progress_callback)(void* user_data, float progress, const char* title);

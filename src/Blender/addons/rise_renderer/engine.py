@@ -143,20 +143,80 @@ def apply_preview_overrides(render_settings) -> None:
         render_settings.oidn_prefilter = 0    # Fast
 
 
+def compute_aov_mask(view_layer) -> int:
+    """Build the ``bridge.AOV_*`` bitmask from a Blender ViewLayer's pass toggles."""
+    if view_layer is None:
+        return 0
+    mask = 0
+    if getattr(view_layer, "use_pass_z", False):
+        mask |= bridge.AOV_DEPTH
+    if getattr(view_layer, "use_pass_normal", False):
+        mask |= bridge.AOV_NORMAL
+    if getattr(view_layer, "use_pass_diffuse_color", False):
+        mask |= bridge.AOV_ALBEDO
+    return mask
+
+
 class RISEBlenderRenderEngine(bpy.types.RenderEngine):
     bl_idname = "RISE_RENDER"
     bl_label = "RISE"
     bl_use_preview = True
 
     @staticmethod
-    def _set_pass_rect(render_pass, pixels):
+    def _set_pass_rect(render_pass, pixels, channels: int = 4):
         try:
             render_pass.rect = pixels
         except TypeError:
-            render_pass.rect = [
-                tuple(pixels[index:index + 4])
-                for index in range(0, len(pixels), 4)
-            ]
+            if channels == 1:
+                render_pass.rect = [(v,) for v in pixels]
+            else:
+                render_pass.rect = [
+                    tuple(pixels[index:index + channels])
+                    for index in range(0, len(pixels), channels)
+                ]
+
+    @staticmethod
+    def _extract_flipped_region_channels(
+        pixels,
+        full_width,
+        full_height,
+        channels,
+        crop_left,
+        crop_top,
+        crop_width,
+        crop_height,
+    ):
+        expected_full = full_width * full_height * channels
+        if (
+            full_width <= 0
+            or full_height <= 0
+            or channels <= 0
+            or crop_width <= 0
+            or crop_height <= 0
+            or len(pixels) != expected_full
+        ):
+            return pixels
+
+        cropped = array.array("f", [0.0]) * (crop_width * crop_height * channels)
+        dst_row_values = crop_width * channels
+        src_row_stride = full_width * channels
+        for row in range(crop_height):
+            src_y = crop_top + row
+            if src_y < 0 or src_y >= full_height:
+                continue
+            src_x0 = max(crop_left, 0)
+            src_x1 = min(crop_left + crop_width, full_width)
+            if src_x1 <= src_x0:
+                continue
+            copy_values = (src_x1 - src_x0) * channels
+            src_base = src_y * src_row_stride + src_x0 * channels
+            # Blender render passes expect rows in bottom-up order.
+            dst_y = crop_height - 1 - row
+            dst_base = dst_y * dst_row_values + (src_x0 - crop_left) * channels
+            cropped[dst_base:dst_base + copy_values] = array.array(
+                "f", pixels[src_base:src_base + copy_values]
+            )
+        return cropped
 
     @staticmethod
     def _extract_flipped_region(
@@ -168,36 +228,9 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
         crop_width,
         crop_height,
     ):
-        expected_full = full_width * full_height * 4
-        if (
-            full_width <= 0
-            or full_height <= 0
-            or crop_width <= 0
-            or crop_height <= 0
-            or len(pixels) != expected_full
-        ):
-            return pixels
-
-        cropped = array.array("f", [0.0]) * (crop_width * crop_height * 4)
-        dst_row_values = crop_width * 4
-        src_row_stride = full_width * 4
-        for row in range(crop_height):
-            src_y = crop_top + row
-            if src_y < 0 or src_y >= full_height:
-                continue
-            src_x0 = max(crop_left, 0)
-            src_x1 = min(crop_left + crop_width, full_width)
-            if src_x1 <= src_x0:
-                continue
-            copy_values = (src_x1 - src_x0) * 4
-            src_base = src_y * src_row_stride + src_x0 * 4
-            # Blender render passes expect rows in bottom-up order.
-            dst_y = crop_height - 1 - row
-            dst_base = dst_y * dst_row_values + (src_x0 - crop_left) * 4
-            cropped[dst_base:dst_base + copy_values] = array.array(
-                "f", pixels[src_base:src_base + copy_values]
-            )
-        return cropped
+        return RISEBlenderRenderEngine._extract_flipped_region_channels(
+            pixels, full_width, full_height, 4, crop_left, crop_top, crop_width, crop_height
+        )
 
     @staticmethod
     def _flip_full_image_rows(pixels, width, height):
@@ -270,8 +303,14 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
                 buffer[dst_base + offset] = values[src_base + offset] * scale
 
     def update_render_passes(self, scene, render_layer):
-        if render_layer.use_pass_combined:
+        if getattr(render_layer, "use_pass_combined", True):
             self.register_pass(scene, render_layer, "Combined", 4, "RGBA", "COLOR")
+        if getattr(render_layer, "use_pass_z", False):
+            self.register_pass(scene, render_layer, "Depth", 1, "Z", "VALUE")
+        if getattr(render_layer, "use_pass_normal", False):
+            self.register_pass(scene, render_layer, "Normal", 3, "XYZ", "VECTOR")
+        if getattr(render_layer, "use_pass_diffuse_color", False):
+            self.register_pass(scene, render_layer, "DiffCol", 3, "RGB", "COLOR")
 
     def render(self, depsgraph):
         preferences = addon_preferences()
@@ -326,6 +365,13 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             scene_data, render_settings = exporter.export_scene(depsgraph)
             if is_preview:
                 apply_preview_overrides(render_settings)
+                render_settings.aov_mask = 0
+            else:
+                view_layer = getattr(depsgraph, "view_layer_eval", None)
+                if view_layer is None:
+                    vls = getattr(scene, "view_layers", None)
+                    view_layer = vls[0] if vls else None
+                render_settings.aov_mask = compute_aov_mask(view_layer)
 
             if not is_preview:
                 for warning in scene_data.warnings:
@@ -545,6 +591,34 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
                 crop_height,
             ),
         )
+        passes = result.layers[0].passes
+        if getattr(image, "aov_depth", None) is not None and "Depth" in passes:
+            self._set_pass_rect(
+                passes["Depth"],
+                self._extract_flipped_region_channels(
+                    image.aov_depth, image.width, image.height, 1,
+                    crop_left, crop_top, crop_width, crop_height,
+                ),
+                channels=1,
+            )
+        if getattr(image, "aov_normal", None) is not None and "Normal" in passes:
+            self._set_pass_rect(
+                passes["Normal"],
+                self._extract_flipped_region_channels(
+                    image.aov_normal, image.width, image.height, 3,
+                    crop_left, crop_top, crop_width, crop_height,
+                ),
+                channels=3,
+            )
+        if getattr(image, "aov_albedo", None) is not None and "DiffCol" in passes:
+            self._set_pass_rect(
+                passes["DiffCol"],
+                self._extract_flipped_region_channels(
+                    image.aov_albedo, image.width, image.height, 3,
+                    crop_left, crop_top, crop_width, crop_height,
+                ),
+                channels=3,
+            )
         self.update_result(result)
         self.end_result(result)
 

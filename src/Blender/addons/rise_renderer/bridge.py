@@ -6,7 +6,11 @@ import sys
 from dataclasses import dataclass, field
 
 
-_EXPECTED_API_VERSION = 25
+_EXPECTED_API_VERSION = 26
+
+AOV_DEPTH = 1 << 0
+AOV_NORMAL = 1 << 1
+AOV_ALBEDO = 1 << 2
 
 # Hair colour tiers -- must match `enum rise_blender_hair_tier` in
 # rise_blender_bridge.h.  The exporter's HairMaterialData.tier is the
@@ -49,6 +53,10 @@ class RenderImage:
     # image (e.g. one groom whose .hair file went missing).  engine.py
     # reports these as Blender WARNINGs, alongside the exporter's own.
     warnings: list[str] = field(default_factory=list)
+    # ABI v26: optional first-hit AOV planes (top-down row order).
+    aov_depth: list[float] | None = None
+    aov_normal: list[float] | None = None
+    aov_albedo: list[float] | None = None
 
 
 class _Camera(ctypes.Structure):
@@ -413,6 +421,8 @@ class _RenderSettings(ctypes.Structure):
         ("region_right", ctypes.c_uint32),
         ("region_bottom", ctypes.c_uint32),
         ("film_transparent", ctypes.c_int),
+        # ABI v26 -- bitmask of requested first-hit AOV passes.
+        ("aov_mask", ctypes.c_uint32),
     ]
 
 
@@ -471,6 +481,10 @@ class _RenderResult(ctypes.Structure):
         # ABI v9 — newline-separated non-fatal warnings from a render
         # that still succeeded.
         ("warnings", ctypes.c_char * 2048),
+        # ABI v26 — optional first-hit AOV planes.
+        ("aov_depth", ctypes.POINTER(ctypes.c_float)),
+        ("aov_normal", ctypes.POINTER(ctypes.c_float)),
+        ("aov_albedo", ctypes.POINTER(ctypes.c_float)),
     ]
 
 
@@ -1137,6 +1151,7 @@ class _SceneHandle:
         payload.region_right = int(getattr(settings, "region_right", 0))
         payload.region_bottom = int(getattr(settings, "region_bottom", 0))
         payload.film_transparent = int(bool(getattr(settings, "film_transparent", False)))
+        payload.aov_mask = int(getattr(settings, "aov_mask", 0))
         return payload
 
 
@@ -1253,12 +1268,25 @@ def render_scene(
 
         array_type = ctypes.c_float * value_count
         rgba = list(ctypes.cast(result.rgba, ctypes.POINTER(array_type)).contents)
+        pixel_count = int(result.width) * int(result.height)
+        aov_depth = None
+        if result.aov_depth and pixel_count > 0:
+            aov_depth = list(ctypes.cast(result.aov_depth, ctypes.POINTER(ctypes.c_float * pixel_count)).contents)
+        aov_normal = None
+        if result.aov_normal and pixel_count > 0:
+            aov_normal = list(ctypes.cast(result.aov_normal, ctypes.POINTER(ctypes.c_float * (pixel_count * 3))).contents)
+        aov_albedo = None
+        if result.aov_albedo and pixel_count > 0:
+            aov_albedo = list(ctypes.cast(result.aov_albedo, ctypes.POINTER(ctypes.c_float * (pixel_count * 3))).contents)
         return RenderImage(
             width=int(result.width), height=int(result.height), rgba=rgba,
             is_auto=bool(result.is_auto),
             resolved_integrator=result.resolved_integrator.decode("utf-8", "replace"),
             resolve_reason=result.resolve_reason.decode("utf-8", "replace"),
             warnings=warnings,
+            aov_depth=aov_depth,
+            aov_normal=aov_normal,
+            aov_albedo=aov_albedo,
         )
     finally:
         library.rise_blender_free_render_result(ctypes.byref(result))

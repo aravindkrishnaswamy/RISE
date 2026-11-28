@@ -35,9 +35,12 @@
 #include <Interfaces/IPhaseFunction.h>
 #include <Interfaces/IScalarPainter.h>
 #include <Interfaces/IScalarPainterManager.h>
+#include <Interfaces/IScenePriv.h>
+#include <Interfaces/IShaderManager.h>
 #include <Interfaces/ITriangleMeshGeometry.h>
 #include <Interfaces/IProgressCallback.h>
 #include <Managers/GenericManager.h>
+#include <Rendering/AOVBuffers.h>
 #include <Shaders/AdvancedShaderWiring.h>
 #include <Utilities/AdaptiveSamplingConfig.h>
 #include <Utilities/Math3D/Math3D.h>
@@ -4390,6 +4393,9 @@ extern "C" int rise_blender_render_scene_ex(
 
 	if( result ) {
 		result->rgba = 0;
+		result->aov_depth = 0;
+		result->aov_normal = 0;
+		result->aov_albedo = 0;
 		result->width = 0;
 		result->height = 0;
 		result->warnings[0] = 0;
@@ -4574,6 +4580,8 @@ extern "C" int rise_blender_render_scene_ex(
 		}
 
 		bool raster_ok = false;
+		RISE::Rect region_rect( 0, 0, 0, 0 );
+		const RISE::Rect* active_region = 0;
 		if( settings->use_region != 0 &&
 			active_rasterizer &&
 			active_rasterizer->HonorsRegion() &&
@@ -4582,6 +4590,12 @@ extern "C" int rise_blender_render_scene_ex(
 			settings->region_right < settings->width &&
 			settings->region_bottom < settings->height )
 		{
+			region_rect = RISE::Rect(
+				settings->region_top,
+				settings->region_left,
+				settings->region_bottom,
+				settings->region_right );
+			active_region = &region_rect;
 			raster_ok = job->RasterizeRegion(
 				settings->region_left,
 				settings->region_top,
@@ -4606,6 +4620,74 @@ extern "C" int rise_blender_render_scene_ex(
 			write_error( error_message, error_message_size, "RISE did not produce an image buffer" );
 			RISE::safe_release( job );
 			return 0;
+		}
+
+		// ABI v26 — Collect requested first-hit AOV render passes (Depth, Normal,
+		// Albedo) via RISE's shared AOVBuffers / CollectFirstHitAOVs pipeline.
+		if( settings->aov_mask != 0 && result->width > 0 && result->height > 0 ) {
+			const bool want_depth  = ( settings->aov_mask & RISE_BLENDER_AOV_DEPTH ) != 0;
+			const bool want_normal = ( settings->aov_mask & RISE_BLENDER_AOV_NORMAL ) != 0;
+			const bool want_albedo = ( settings->aov_mask & RISE_BLENDER_AOV_ALBEDO ) != 0;
+			if( want_depth || want_normal || want_albedo ) {
+				const RISE::IScene* pScene = job->GetScene();
+				RISE::IShaderManager* pShaderMgr = job->GetShaders();
+				RISE::IShader* pDefaultShader = pShaderMgr ? pShaderMgr->GetItem( kShaderName ) : 0;
+				struct CasterGuard {
+					RISE::IRayCaster* ptr;
+					explicit CasterGuard() : ptr( 0 ) {}
+					~CasterGuard() { RISE::safe_release( ptr ); }
+				} caster_guard;
+				if( pScene && pDefaultShader &&
+					RISE::RISE_API_CreateRayCaster( &caster_guard.ptr, false, 4, *pDefaultShader, settings->show_lights != 0 ) &&
+					caster_guard.ptr )
+				{
+					caster_guard.ptr->AttachScene( pScene );
+					const RISE::Implementation::AOVBuffers::Plan plan( want_albedo, want_normal, want_depth );
+					// Use result->width/height (already validated by checked_rgba_storage<float>
+					// so pixel_count * 4 * sizeof(float) fits in size_t without overflow).
+					RISE::Implementation::AOVBuffers aov_buffers( result->width, result->height, plan );
+					// OidnPrefilter::Fast uses the direct first-hit IntersectRaySampled +
+					// EvaluateMaterialAOVGuides path, which works identically across all
+					// integrators (PT/BDPT/VCM/MLT/Auto/PixelPel) and honors near_clip + modifiers.
+					RISE::Implementation::CollectFirstHitAOVs(
+						*pScene, *caster_guard.ptr, aov_buffers, 4u, RISE::OidnPrefilter::Fast, active_region );
+
+					const size_t pixel_count = size_t( result->width ) * size_t( result->height );
+					if( want_depth && aov_buffers.GetDepthPtr() ) {
+						const size_t bytes = pixel_count * sizeof( float );
+						result->aov_depth = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_depth ) {
+							const float* src = aov_buffers.GetDepthPtr();
+							for( size_t i = 0; i < pixel_count; ++i ) {
+								// Blender's Depth pass uses 1e10 for background misses.
+								result->aov_depth[i] = ( src[i] > 0.0f && std::isfinite( src[i] ) ) ? src[i] : 1.0e10f;
+							}
+						} else {
+							warnings.push_back( "RISE: failed to allocate Depth AOV buffer." );
+						}
+					}
+					if( want_normal && aov_buffers.GetNormalPtr() ) {
+						const size_t bytes = pixel_count * 3u * sizeof( float );
+						result->aov_normal = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_normal ) {
+							std::memcpy( result->aov_normal, aov_buffers.GetNormalPtr(), bytes );
+						} else {
+							warnings.push_back( "RISE: failed to allocate Normal AOV buffer." );
+						}
+					}
+					if( want_albedo && aov_buffers.GetAlbedoPtr() ) {
+						const size_t bytes = pixel_count * 3u * sizeof( float );
+						result->aov_albedo = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_albedo ) {
+							std::memcpy( result->aov_albedo, aov_buffers.GetAlbedoPtr(), bytes );
+						} else {
+							warnings.push_back( "RISE: failed to allocate Albedo AOV buffer." );
+						}
+					}
+				} else {
+					warnings.push_back( "RISE: failed to create ray caster for AOV pass collection." );
+				}
+			}
 		}
 
 		// Auto-dispatcher resolution (ABI v8): if the active rasterizer is the
@@ -4665,8 +4747,20 @@ extern "C" void rise_blender_free_render_result( rise_blender_render_result* res
 	if( result->rgba ) {
 		std::free( result->rgba );
 	}
+	if( result->aov_depth ) {
+		std::free( result->aov_depth );
+	}
+	if( result->aov_normal ) {
+		std::free( result->aov_normal );
+	}
+	if( result->aov_albedo ) {
+		std::free( result->aov_albedo );
+	}
 
 	result->rgba = 0;
+	result->aov_depth = 0;
+	result->aov_normal = 0;
+	result->aov_albedo = 0;
 	result->width = 0;
 	result->height = 0;
 }

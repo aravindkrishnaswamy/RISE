@@ -74,8 +74,8 @@ int main()
 {
 	std::cout << "=== BlenderBridgeCameraTest (ABI v25) ===" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 25, "RISE_BLENDER_API_VERSION is 25" );
-	Check( rise_blender_api_version() == 25, "rise_blender_api_version() == 25" );
+	Check( RISE_BLENDER_API_VERSION == 26, "RISE_BLENDER_API_VERSION is 26" );
+	Check( rise_blender_api_version() == 26, "rise_blender_api_version() == 26" );
 
 	// 1. Fisheye camera
 	{
