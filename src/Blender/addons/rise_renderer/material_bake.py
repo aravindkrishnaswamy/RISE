@@ -97,7 +97,9 @@ _SIMPLE_TRAVERSABLE_NODES = frozenset({
     "ShaderNodeTexNoise",
     "ShaderNodeTexVoronoi",
     "ShaderNodeTexWhiteNoise",
-    "ShaderNodeTexChecker",
+    "ShaderNodeTexChecker",     # Cycles 3D checker compiled natively
+    "ShaderNodeTexWave",        # Cycles bands/rings wave compiled natively
+    "ShaderNodeTexMagic",       # Cycles magic turbulence compiled natively
     "ShaderNodeTexGradient",    # all 7 Cycles gradient types compiled natively via osl_gradient
     "ShaderNodeTexBrick",       # Cycles brick pattern compiled natively via osl_brick
     "ShaderNodeValToRGB",       # Color Ramp (RGB LINEAR/CONSTANT/EASE + HSV/HSL + Alpha compiled natively)
@@ -163,8 +165,6 @@ _FORCE_BAKE_NODES = frozenset({
     "ShaderNodeAddShader",
     "ShaderNodeGeometry",
     "ShaderNodeWireframe",
-    "ShaderNodeTexWave",
-    "ShaderNodeTexMagic",
     "ShaderNodeTexIES",
     "ShaderNodeTexPointDensity",
 })
@@ -663,10 +663,8 @@ def _walk_simple_inputs(root_sockets: list) -> bool:
                 return False
             if bl == "ShaderNodeTexImage":
                 saw_image = True
-            elif bl == "ShaderNodeTexChecker":
-                saw_checker = True
-            if saw_image and saw_checker:
-                return False
+            # Checker is now compiled natively in procedural_expr.py and composes
+            # freely with Image textures, so it no longer needs the image/checker gate.
 
             # Phase 3: Normal modifier trees allow Bump.Normal stacking and
             # Mix(RGBA/VECTOR, MIX) blending; keep before_normal_mod=True on
@@ -676,6 +674,8 @@ def _walk_simple_inputs(root_sockets: list) -> bool:
                 if bl == "ShaderNodeAmbientOcclusion" and out_key == "AO" and socket.name == "Color":
                     continue
                 if bl == "ShaderNodeTexBrick" and out_key == "Fac" and socket.name in ("Color1", "Color2", "Mortar"):
+                    continue
+                if bl == "ShaderNodeTexChecker" and out_key == "Fac" and socket.name in ("Color1", "Color2"):
                     continue
                 # On ShaderNodeMix, skip sockets belonging to inactive data_types.
                 if bl == "ShaderNodeMix":
