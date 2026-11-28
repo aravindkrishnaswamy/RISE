@@ -13,6 +13,18 @@ from .properties import addon_preferences
 # not saved); set after each render in RISEBlenderRenderEngine.render().
 _LAST_AUTO_RESOLUTION = {"is_auto": False, "integrator": "", "reason": ""}
 
+# Process-wide count of active `render()` worker threads (F12 or material
+# preview).  While > 0, interactive 3D Viewport `view_update`/`view_draw`
+# skips re-exporting and re-rendering and redraws its cached GPU texture so
+# Blender's main UI thread never contends with RISE's engine lock.
+_ACTIVE_RENDERS_LOCK = threading.Lock()
+_ACTIVE_RENDERS = 0
+
+
+def _is_render_active() -> bool:
+    with _ACTIVE_RENDERS_LOCK:
+        return _ACTIVE_RENDERS > 0
+
 
 def get_last_auto_resolution():
     """The {is_auto, integrator, reason} of the most recent render's auto
@@ -448,6 +460,7 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             return not cancel_requested.is_set()
 
         def _render_worker():
+            global _ACTIVE_RENDERS
             try:
                 image = bridge.render_scene(
                     scene_data,
@@ -463,9 +476,20 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
                 with state_lock:
                     final_state["error"] = str(exc)
                     final_state["done"] = True
+            finally:
+                with _ACTIVE_RENDERS_LOCK:
+                    _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
 
+        global _ACTIVE_RENDERS
         worker = threading.Thread(target=_render_worker, name="RISEBridgeRender", daemon=True)
-        worker.start()
+        with _ACTIVE_RENDERS_LOCK:
+            _ACTIVE_RENDERS += 1
+        try:
+            worker.start()
+        except Exception:
+            with _ACTIVE_RENDERS_LOCK:
+                _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
+            raise
 
         last_progress_seq = -1
         last_stats_update = time.monotonic()
@@ -681,23 +705,36 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
 
     def view_update(self, context, depsgraph):
         """Rebuild the persistent native RISE viewport session on scene changes."""
+        if _is_render_active():
+            self._viewport_needs_update = True
+            return
         preferences = addon_preferences(context)
         bridge_path = preferences.bridge_library_path if preferences else None
-        self._close_viewport_session()
         try:
             scene_data, render_settings = exporter.export_scene(
                 depsgraph, allow_missing_camera=True
             )
-            self._viewport_session = bridge.ViewportSession(
+            new_session = bridge.ViewportSession(
                 scene_data, render_settings, bridge_path=bridge_path
             )
+            self._close_viewport_session()
+            self._viewport_session = new_session
             self._viewport_error = None
+            self._viewport_needs_update = False
+        except bridge.BridgeBusyError:
+            self._viewport_needs_update = True
         except Exception as exc:
+            self._close_viewport_session()
             self._viewport_error = str(exc)
+            self._viewport_needs_update = False
             self.update_stats("", f"RISE Viewport error: {exc}")
 
     def view_draw(self, context, depsgraph):
         """Render the current 3D Viewport pose and draw via Blender's GPU API."""
+        render_active = _is_render_active()
+        if not render_active and getattr(self, "_viewport_needs_update", False):
+            self.view_update(context, depsgraph)
+
         session = getattr(self, "_viewport_session", None)
         if session is None:
             err = getattr(self, "_viewport_error", None)
@@ -722,18 +759,21 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
         else:
             rw, rh = w, h
 
-        cam = exporter.export_viewport_camera(region, rv3d, space_data, depsgraph.scene, width=rw, height=rh)
-        cam_key = self._viewport_camera_key(cam)
-        if cam_key != getattr(self, "_viewport_cam_key", None):
-            try:
-                img = session.render(cam, use_polish=False)
-                self._viewport_image = img
-                self._viewport_cam_key = cam_key
-                self._viewport_texture = None
-                self.update_stats("", f"RISE Viewport  \u00b7  {img.width} x {img.height}")
-            except Exception as exc:
-                self.update_stats("", f"RISE Viewport error: {exc}")
-                return
+        if not render_active:
+            cam = exporter.export_viewport_camera(region, rv3d, space_data, depsgraph.scene, width=rw, height=rh)
+            cam_key = self._viewport_camera_key(cam)
+            if cam_key != getattr(self, "_viewport_cam_key", None):
+                try:
+                    img = session.render(cam, use_polish=False)
+                    self._viewport_image = img
+                    self._viewport_cam_key = cam_key
+                    self._viewport_texture = None
+                    self.update_stats("", f"RISE Viewport  \u00b7  {img.width} x {img.height}")
+                except bridge.BridgeBusyError:
+                    pass
+                except Exception as exc:
+                    self.update_stats("", f"RISE Viewport error: {exc}")
+                    return
 
         img = getattr(self, "_viewport_image", None)
         if img is None or img.width <= 0 or img.height <= 0 or not img.rgba:

@@ -30,6 +30,11 @@ class BridgeError(RuntimeError):
     pass
 
 
+class BridgeBusyError(BridgeError):
+    """Raised when a non-blocking viewport call finds the RISE engine busy."""
+    pass
+
+
 @dataclass(frozen=True)
 class BridgeCapabilities:
     api_version: int
@@ -1331,6 +1336,8 @@ class ViewportSession:
         )
         if not session:
             message = _decode_error(error_buffer) or "Failed to create RISE viewport session."
+            if "engine busy" in message.lower():
+                raise BridgeBusyError(message)
             raise BridgeError(message)
         self._session = session
 
@@ -1350,6 +1357,8 @@ class ViewportSession:
         )
         if not ok:
             message = _decode_error(error_buffer) or "RISE viewport render failed."
+            if "engine busy" in message.lower():
+                raise BridgeBusyError(message)
             raise BridgeError(message)
         try:
             warnings = _decode_bridge_warnings(result)
@@ -1368,9 +1377,10 @@ class ViewportSession:
             self._library.rise_blender_free_render_result(ctypes.byref(result))
 
     def close(self):
-        if self._session and self._library is not None:
-            self._library.rise_blender_viewport_destroy(self._session)
-            self._session = None
+        session = self._session
+        self._session = None
+        if session and self._library is not None:
+            self._library.rise_blender_viewport_destroy(session)
 
     def __del__(self):
         try:

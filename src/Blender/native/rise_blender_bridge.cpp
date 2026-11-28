@@ -4379,6 +4379,34 @@ extern "C" int rise_blender_render_scene(
 		error_message_size );
 }
 
+namespace {
+
+	// Process-wide engine lock.  RISE's GlobalThreadPool (g_renderParallelDepth),
+	// ExpressionMemo, and TriangleMeshGeometryIndexed::AddNamedCornerAttribute /
+	// InvalidateSignalBakes require scene building/teardown and parallel rendering
+	// to be mutually exclusive process-wide.  Final/preview renders
+	// (`rise_blender_render_scene_ex`, called on a background thread) acquire this
+	// mutex for their full job lifetime; interactive viewport calls (called on
+	// Blender's main UI thread) use `try_to_lock` so they never block the UI while
+	// an F12 render is in flight.
+	std::mutex g_bridge_engine_mutex;
+	std::mutex g_deferred_viewport_destroy_mutex;
+	std::vector<rise_blender_viewport_session*> g_deferred_viewport_destroys;
+
+	// Defined after `struct rise_blender_viewport_session` below.
+	void drain_deferred_viewport_destroys_locked();
+
+	struct DeferredDestroyDrainer {
+		~DeferredDestroyDrainer() noexcept {
+			try {
+				drain_deferred_viewport_destroys_locked();
+			} catch( ... ) {
+			}
+		}
+	};
+
+} // namespace
+
 extern "C" int rise_blender_render_scene_ex(
 	const rise_blender_scene* scene,
 	const rise_blender_render_settings* settings,
@@ -4407,6 +4435,9 @@ extern "C" int rise_blender_render_scene_ex(
 		write_error( error_message, error_message_size, "rise_blender_render_scene received null input" );
 		return 0;
 	}
+
+	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
+	DeferredDestroyDrainer drain_on_exit;
 
 	RISE::IJobPriv* job = 0;
 	try {
@@ -4846,6 +4877,22 @@ struct rise_blender_viewport_session
 	}
 };
 
+namespace {
+
+	void drain_deferred_viewport_destroys_locked()
+	{
+		std::vector<rise_blender_viewport_session*> pending;
+		{
+			std::lock_guard<std::mutex> lock( g_deferred_viewport_destroy_mutex );
+			pending.swap( g_deferred_viewport_destroys );
+		}
+		for( rise_blender_viewport_session* s : pending ) {
+			delete s;
+		}
+	}
+
+} // namespace
+
 extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
 	const rise_blender_scene* scene,
 	const rise_blender_render_settings* settings,
@@ -4858,6 +4905,13 @@ extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
 		write_error( error_message, error_message_size, "rise_blender_viewport_create received null input" );
 		return 0;
 	}
+
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( !engine_lock.owns_lock() ) {
+		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		return 0;
+	}
+	DeferredDestroyDrainer drain_on_exit;
 
 	std::unique_ptr<rise_blender_viewport_session> session( new rise_blender_viewport_session() );
 	try {
@@ -4995,6 +5049,13 @@ extern "C" int rise_blender_viewport_render(
 		return 0;
 	}
 
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( !engine_lock.owns_lock() ) {
+		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		return 0;
+	}
+	DeferredDestroyDrainer drain_on_exit;
+
 	std::lock_guard<std::mutex> lock( session->mutex );
 	try {
 		(void)session->job->RemoveCamera( "default" );
@@ -5056,10 +5117,31 @@ extern "C" int rise_blender_viewport_render(
 
 extern "C" void rise_blender_viewport_destroy( rise_blender_viewport_session* session )
 {
-	delete session;
+	if( !session ) {
+		return;
+	}
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( engine_lock.owns_lock() ) {
+		delete session;
+		drain_deferred_viewport_destroys_locked();
+	} else {
+		{
+			std::lock_guard<std::mutex> defer_lock( g_deferred_viewport_destroy_mutex );
+			g_deferred_viewport_destroys.push_back( session );
+		}
+		// Close the unlock race window: if the engine became free right after
+		// our first try_to_lock failed, drain immediately so the session does
+		// not linger until the next bridge call.
+		std::unique_lock<std::mutex> retry_lock( g_bridge_engine_mutex, std::try_to_lock );
+		if( retry_lock.owns_lock() ) {
+			drain_deferred_viewport_destroys_locked();
+		}
+	}
 }
 
 extern "C" void rise_blender_shutdown( void )
 {
+	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
+	drain_deferred_viewport_destroys_locked();
 	RISE::GlobalLogCleanupAndShutdown();
 }

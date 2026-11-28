@@ -128,6 +128,19 @@ class TestViewportV27(unittest.TestCase):
         self.assertEqual(c_cam.height, 240)
         self.assertAlmostEqual(c_cam.clip_start, 0.05, places=5)
 
+    def test_view_update_defers_while_final_render_active(self):
+        from rise_renderer import engine as eng_mod
+        inst = RISEBlenderRenderEngine()
+        inst._viewport_needs_update = False
+        with eng_mod._ACTIVE_RENDERS_LOCK:
+            eng_mod._ACTIVE_RENDERS += 1
+        try:
+            inst.view_update(None, None)
+            self.assertTrue(inst._viewport_needs_update)
+        finally:
+            with eng_mod._ACTIVE_RENDERS_LOCK:
+                eng_mod._ACTIVE_RENDERS -= 1
+
 
 if __name__ == "__main__":
     unittest.main()

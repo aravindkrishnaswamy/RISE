@@ -8,10 +8,12 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 
 #include "../src/Blender/native/rise_blender_bridge.cpp"
 
@@ -153,6 +155,65 @@ int main()
 		const float r2 = res2.rgba ? res2.rgba[center2] : 1.0f;
 		Check( r2 < r1 * 0.5f, "orbiting camera away from quad changes center radiance" );
 		rise_blender_free_render_result( &res2 );
+
+		// Concurrency regression test: run viewport_render on one thread while
+		// another thread runs rise_blender_render_scene with a named per-corner
+		// mesh attribute (AddNamedCornerAttribute asserts g_renderParallelDepth == 0).
+		const float attr_rgba[24] = {
+			1.0f, 0.2f, 0.1f, 1.0f,  1.0f, 0.2f, 0.1f, 1.0f,  1.0f, 0.2f, 0.1f, 1.0f,
+			1.0f, 0.2f, 0.1f, 1.0f,  1.0f, 0.2f, 0.1f, 1.0f,  1.0f, 0.2f, 0.1f, 1.0f
+		};
+		rise_blender_mesh_attribute attr;
+		std::memset( &attr, 0, sizeof( attr ) );
+		attr.name = "Col";
+		attr.rgba = attr_rgba;
+		attr.num_corners = 6;
+
+		rise_blender_mesh mesh_with_attr = mesh;
+		mesh_with_attr.named_attributes = &attr;
+		mesh_with_attr.num_named_attributes = 1;
+
+		rise_blender_scene final_scene = scene;
+		final_scene.meshes = &mesh_with_attr;
+		rise_blender_render_settings final_settings = settings;
+		final_settings.width = 16;
+		final_settings.height = 16;
+		final_settings.pixel_samples = 2;
+		final_settings.use_path_tracing = 1;
+
+		std::atomic<bool> stop_vp( false );
+		std::atomic<int> vp_unexpected_err( 0 );
+		std::atomic<int> vp_frames( 0 );
+		std::thread vp_thread( [&]() {
+			char verr[256] = { 0 };
+			while( !stop_vp.load( std::memory_order_relaxed ) ) {
+				rise_blender_render_result vr;
+				std::memset( &vr, 0, sizeof( vr ) );
+				const int ok = rise_blender_viewport_render( session, &cam, 0, &vr, verr, sizeof( verr ) );
+				if( ok ) {
+					vp_frames.fetch_add( 1, std::memory_order_relaxed );
+					rise_blender_free_render_result( &vr );
+				} else if( std::strstr( verr, "engine busy" ) == 0 ) {
+					vp_unexpected_err.fetch_add( 1, std::memory_order_relaxed );
+				}
+			}
+		} );
+
+		int final_ok_count = 0;
+		for( int iter = 0; iter < 4; ++iter ) {
+			char ferr[256] = { 0 };
+			rise_blender_render_result fr;
+			std::memset( &fr, 0, sizeof( fr ) );
+			if( rise_blender_render_scene( &final_scene, &final_settings, 0, 0, 0, &fr, ferr, sizeof( ferr ) ) ) {
+				++final_ok_count;
+				rise_blender_free_render_result( &fr );
+			}
+		}
+		stop_vp.store( true, std::memory_order_relaxed );
+		vp_thread.join();
+
+		Check( final_ok_count == 4, "all concurrent final renders with named attributes succeeded" );
+		Check( vp_unexpected_err.load() == 0, "concurrent viewport renders had zero unexpected errors" );
 
 		rise_blender_viewport_destroy( session );
 	}
