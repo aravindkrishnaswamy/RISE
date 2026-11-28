@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 26
+#define RISE_BLENDER_API_VERSION 27
 
 #ifdef __cplusplus
 extern "C" {
@@ -1056,6 +1056,32 @@ RISE_BLENDER_EXPORT int rise_blender_render_scene_ex(
 );
 
 RISE_BLENDER_EXPORT void rise_blender_free_render_result(rise_blender_render_result* result);
+
+// ABI v27 — Interactive 3D Viewport session backed by RISE's shared
+// InteractivePelRasterizer (`CreateInteractiveMaterialPreviewPipeline`).
+// Builds the RISE scene & TLAS once in `create`, then renders arbitrary
+// camera poses via `render` without re-exporting geometry or materials.
+typedef struct rise_blender_viewport_session rise_blender_viewport_session;
+
+RISE_BLENDER_EXPORT rise_blender_viewport_session* rise_blender_viewport_create(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	char* error_message,
+	size_t error_message_size
+);
+
+RISE_BLENDER_EXPORT int rise_blender_viewport_render(
+	rise_blender_viewport_session* session,
+	const rise_blender_camera* camera,
+	int use_polish,
+	rise_blender_render_result* result,
+	char* error_message,
+	size_t error_message_size
+);
+
+RISE_BLENDER_EXPORT void rise_blender_viewport_destroy(
+	rise_blender_viewport_session* session
+);
 
 RISE_BLENDER_EXPORT void rise_blender_shutdown(void);
 

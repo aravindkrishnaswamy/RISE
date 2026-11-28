@@ -6,7 +6,7 @@ import sys
 from dataclasses import dataclass, field
 
 
-_EXPECTED_API_VERSION = 26
+_EXPECTED_API_VERSION = 27
 
 AOV_DEPTH = 1 << 0
 AOV_NORMAL = 1 << 1
@@ -646,6 +646,24 @@ def _load_library(preferred_path: str | None = None):
     library.rise_blender_render_scene_ex.restype = ctypes.c_int
     library.rise_blender_free_render_result.argtypes = [ctypes.POINTER(_RenderResult)]
     library.rise_blender_free_render_result.restype = None
+    library.rise_blender_viewport_create.argtypes = [
+        ctypes.POINTER(_Scene),
+        ctypes.POINTER(_RenderSettings),
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_viewport_create.restype = ctypes.c_void_p
+    library.rise_blender_viewport_render.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_Camera),
+        ctypes.c_int,
+        ctypes.POINTER(_RenderResult),
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_viewport_render.restype = ctypes.c_int
+    library.rise_blender_viewport_destroy.argtypes = [ctypes.c_void_p]
+    library.rise_blender_viewport_destroy.restype = None
     library.rise_blender_shutdown.argtypes = []
     library.rise_blender_shutdown.restype = None
 
@@ -1290,6 +1308,75 @@ def render_scene(
         )
     finally:
         library.rise_blender_free_render_result(ctypes.byref(result))
+
+
+class ViewportSession:
+    """Persistent native RISE viewport session (ABI v27).
+
+    Builds the RISE scene and TLAS once via ``rise_blender_viewport_create``
+    and renders arbitrary viewport camera poses via ``render()`` without
+    re-exporting meshes or materials.
+    """
+
+    def __init__(self, scene_data, render_settings, bridge_path: str | None = None):
+        self._library = _load_library(bridge_path)
+        self._session = None
+        handle = _SceneHandle(scene_data, render_settings)
+        error_buffer = ctypes.create_string_buffer(2048)
+        session = self._library.rise_blender_viewport_create(
+            ctypes.byref(handle.scene),
+            ctypes.byref(handle.settings),
+            error_buffer,
+            len(error_buffer),
+        )
+        if not session:
+            message = _decode_error(error_buffer) or "Failed to create RISE viewport session."
+            raise BridgeError(message)
+        self._session = session
+
+    def render(self, camera_data, *, use_polish: bool = False) -> RenderImage:
+        if not self._session:
+            raise BridgeError("RISE viewport session has been closed.")
+        camera = _SceneHandle._marshal_camera(None, camera_data)
+        result = _RenderResult()
+        error_buffer = ctypes.create_string_buffer(2048)
+        ok = self._library.rise_blender_viewport_render(
+            self._session,
+            ctypes.byref(camera),
+            1 if use_polish else 0,
+            ctypes.byref(result),
+            error_buffer,
+            len(error_buffer),
+        )
+        if not ok:
+            message = _decode_error(error_buffer) or "RISE viewport render failed."
+            raise BridgeError(message)
+        try:
+            warnings = _decode_bridge_warnings(result)
+            value_count = int(result.width) * int(result.height) * 4
+            if value_count == 0 or not result.rgba:
+                return RenderImage(width=0, height=0, rgba=[], warnings=warnings)
+            array_type = ctypes.c_float * value_count
+            rgba = list(ctypes.cast(result.rgba, ctypes.POINTER(array_type)).contents)
+            return RenderImage(
+                width=int(result.width),
+                height=int(result.height),
+                rgba=rgba,
+                warnings=warnings,
+            )
+        finally:
+            self._library.rise_blender_free_render_result(ctypes.byref(result))
+
+    def close(self):
+        if self._session and self._library is not None:
+            self._library.rise_blender_viewport_destroy(self._session)
+            self._session = None
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def shutdown():

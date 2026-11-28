@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+import types
 from dataclasses import dataclass, field
 
 import bpy
@@ -7209,13 +7210,97 @@ def _cycles_object_random(name: str, is_instance: bool, random_id: int) -> float
     return float(struct.unpack("<f", struct.pack("<f", f_rid * inv_u32))[0])
 
 
-def export_scene(depsgraph) -> tuple[SceneData, RenderSettingsData]:
+def export_viewport_camera(region, rv3d, space_data, scene, width: int | None = None, height: int | None = None) -> CameraData:
+    """Build a ``CameraData`` matching Blender's 3D Viewport ``region_3d``.
+
+    Supports ``PERSP``, ``ORTHO``, and ``CAMERA`` viewport perspectives so
+    ``RISEBlenderRenderEngine.view_draw`` tracks interactive orbiting, panning,
+    zooming, and camera-view framing without re-exporting the scene.
+    """
+    w = max(1, int(width if width is not None else getattr(region, "width", 1)))
+    h = max(1, int(height if height is not None else getattr(region, "height", 1)))
+    view_perspective = str(getattr(rv3d, "view_perspective", "PERSP"))
+
+    if view_perspective == "CAMERA" and getattr(scene, "camera", None) is not None:
+        rs = types.SimpleNamespace(width=w, height=h, pixel_aspect=1.0)
+        return _camera_payload(scene.camera, rs, _ExportState())
+
+    cam_matrix = rv3d.view_matrix.inverted()
+    location = cam_matrix.translation
+    forward = (-cam_matrix.col[2].to_3d()).normalized()
+    up = cam_matrix.col[1].to_3d().normalized()
+
+    clip_start = max(0.0, float(getattr(space_data, "clip_start", 0.0)))
+    lens = max(1.0, float(getattr(space_data, "lens", 50.0)))
+    sensor_w = 72.0  # Blender 3D View uses a 72mm virtual sensor width (2x36mm).
+    sensor_h = sensor_w * (float(h) / float(w))
+
+    if view_perspective == "ORTHO":
+        projection_type = 1
+        view_dist = max(1.0e-4, float(getattr(rv3d, "view_distance", 10.0)))
+        ortho_scale = view_dist * (sensor_w / lens)
+        fov_y = 0.78539816339
+    else:
+        projection_type = 0
+        ortho_scale = 1.0
+        # Blender's 3D Viewport fits horizontally against the 72mm virtual sensor
+        # when landscape and vertically when portrait (same AUTO fit rule).
+        if w >= h:
+            eff_h = sensor_w * (float(h) / float(w))
+        else:
+            eff_h = sensor_w
+        fov_y = 2.0 * math.atan(eff_h / (2.0 * lens))
+
+    return CameraData(
+        projection_type=projection_type,
+        location=(float(location.x), float(location.y), float(location.z)),
+        forward=(float(forward.x), float(forward.y), float(forward.z)),
+        up=(float(up.x), float(up.y), float(up.z)),
+        fov_y_radians=fov_y,
+        ortho_scale=ortho_scale,
+        width=w,
+        height=h,
+        pixel_aspect=1.0,
+        shift_x=0.0,
+        shift_y=0.0,
+        focal_length_mm=lens,
+        sensor_width_mm=sensor_w,
+        sensor_height_mm=sensor_h,
+        sensor_fit_vertical=0 if w >= h else 1,
+        use_dof=0,
+        fstop=0.0,
+        focus_distance=0.0,
+        aperture_blades=0,
+        aperture_rotation_radians=0.0,
+        aperture_ratio=1.0,
+        iso=0.0,
+        scene_unit_meters=1.0,
+        clip_start=clip_start,
+    )
+
+
+def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[SceneData, RenderSettingsData]:
     scene = depsgraph.scene
     render_settings = build_render_settings(scene)
     state = _ExportState()
 
     camera_object = scene.camera.evaluated_get(depsgraph) if scene.camera else None
-    camera = _camera_payload(camera_object, render_settings, state)
+    if camera_object is None and allow_missing_camera:
+        camera = CameraData(
+            projection_type=0,
+            location=(0.0, -5.0, 0.0),
+            forward=(0.0, 1.0, 0.0),
+            up=(0.0, 0.0, 1.0),
+            fov_y_radians=0.78539816339,
+            ortho_scale=1.0,
+            width=max(1, int(render_settings.width)),
+            height=max(1, int(render_settings.height)),
+            pixel_aspect=1.0,
+            shift_x=0.0,
+            shift_y=0.0,
+        )
+    else:
+        camera = _camera_payload(camera_object, render_settings, state)
 
     mesh_instances = []
     lights: list[LightData] = []

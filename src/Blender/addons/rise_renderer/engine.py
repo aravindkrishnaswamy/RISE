@@ -644,6 +644,117 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             _LAST_AUTO_RESOLUTION = {"is_auto": False, "integrator": "", "reason": ""}
             self.update_stats("", f"RISE  \u00b7  {image.width} x {image.height}")
 
+    # ------------------------------------------------------------------
+    # ABI v27 — Interactive 3D Viewport rendering (view_update / view_draw)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _viewport_camera_key(cam) -> tuple:
+        return (
+            int(cam.projection_type),
+            tuple(round(v, 5) for v in cam.location),
+            tuple(round(v, 5) for v in cam.forward),
+            tuple(round(v, 5) for v in cam.up),
+            round(float(cam.fov_y_radians), 5),
+            round(float(cam.ortho_scale), 5),
+            int(cam.width),
+            int(cam.height),
+            round(float(cam.shift_x), 5),
+            round(float(cam.shift_y), 5),
+            round(float(cam.clip_start), 5),
+        )
+
+    def _close_viewport_session(self):
+        session = getattr(self, "_viewport_session", None)
+        if session is not None:
+            session.close()
+            self._viewport_session = None
+        self._viewport_cam_key = None
+        self._viewport_image = None
+        self._viewport_texture = None
+
+    def __del__(self):
+        try:
+            self._close_viewport_session()
+        except Exception:
+            pass
+
+    def view_update(self, context, depsgraph):
+        """Rebuild the persistent native RISE viewport session on scene changes."""
+        preferences = addon_preferences(context)
+        bridge_path = preferences.bridge_library_path if preferences else None
+        self._close_viewport_session()
+        try:
+            scene_data, render_settings = exporter.export_scene(
+                depsgraph, allow_missing_camera=True
+            )
+            self._viewport_session = bridge.ViewportSession(
+                scene_data, render_settings, bridge_path=bridge_path
+            )
+            self._viewport_error = None
+        except Exception as exc:
+            self._viewport_error = str(exc)
+            self.update_stats("", f"RISE Viewport error: {exc}")
+
+    def view_draw(self, context, depsgraph):
+        """Render the current 3D Viewport pose and draw via Blender's GPU API."""
+        session = getattr(self, "_viewport_session", None)
+        if session is None:
+            err = getattr(self, "_viewport_error", None)
+            if err:
+                self.update_stats("", f"RISE Viewport error: {err}")
+            return
+
+        region = context.region
+        rv3d = context.region_data
+        space_data = context.space_data
+        if region is None or rv3d is None or region.width <= 0 or region.height <= 0:
+            return
+
+        # Render interactive viewport at up to 960px on the longest edge for
+        # responsive orbiting, scaled cleanly by the GPU texture blit.
+        w, h = int(region.width), int(region.height)
+        max_dim = max(w, h)
+        if max_dim > 960:
+            scale = 960.0 / float(max_dim)
+            rw = max(1, int(round(w * scale)))
+            rh = max(1, int(round(h * scale)))
+        else:
+            rw, rh = w, h
+
+        cam = exporter.export_viewport_camera(region, rv3d, space_data, depsgraph.scene, width=rw, height=rh)
+        cam_key = self._viewport_camera_key(cam)
+        if cam_key != getattr(self, "_viewport_cam_key", None):
+            try:
+                img = session.render(cam, use_polish=False)
+                self._viewport_image = img
+                self._viewport_cam_key = cam_key
+                self._viewport_texture = None
+                self.update_stats("", f"RISE Viewport  \u00b7  {img.width} x {img.height}")
+            except Exception as exc:
+                self.update_stats("", f"RISE Viewport error: {exc}")
+                return
+
+        img = getattr(self, "_viewport_image", None)
+        if img is None or img.width <= 0 or img.height <= 0 or not img.rgba:
+            return
+
+        import gpu
+        from gpu_extras.presets import draw_texture_2d
+
+        tex = getattr(self, "_viewport_texture", None)
+        if tex is None:
+            flipped = self._flip_full_image_rows(img.rgba, img.width, img.height)
+            buf = gpu.types.Buffer("FLOAT", len(flipped), flipped)
+            tex = gpu.types.GPUTexture((img.width, img.height), format="RGBA16F", data=buf)
+            self._viewport_texture = tex
+
+        self.bind_display_space_shader(depsgraph.scene)
+        try:
+            draw_texture_2d(tex, (0, 0), w, h)
+        finally:
+            self.unbind_display_space_shader()
+
 
 def register():
     bpy.utils.register_class(RISEBlenderRenderEngine)

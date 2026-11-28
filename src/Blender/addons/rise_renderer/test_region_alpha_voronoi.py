@@ -257,7 +257,7 @@ class RenderRegionTest(unittest.TestCase):
 
 class BridgeAbiV20Test(unittest.TestCase):
     def test_abi_v20_fields_present(self):
-        self.assertEqual(bridge._EXPECTED_API_VERSION, 26)
+        self.assertEqual(bridge._EXPECTED_API_VERSION, 27)
         self.assertEqual(exporter.MODIFIER_RELIEF, 2)
         painter_fields = [f[0] for f in bridge._Painter._fields_]
         self.assertIn("expression", painter_fields)

@@ -179,12 +179,12 @@ rise_blender_object MakeIdentityObject( const char* name, const char* geom, cons
 
 void TestAbiVersionAndLayout()
 {
-	Check( RISE_BLENDER_API_VERSION == 26, "RISE_BLENDER_API_VERSION is 26" );
-	Check( rise_blender_api_version() == 26, "rise_blender_api_version() == 26" );
+	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( rise_blender_api_version() == 27, "rise_blender_api_version() == 27" );
 	rise_blender_capabilities caps;
 	std::memset( &caps, 0, sizeof( caps ) );
-	Check( rise_blender_get_capabilities( &caps ) != 0 && caps.api_version == 26u,
-		"rise_blender_get_capabilities reports api_version == 26" );
+	Check( rise_blender_get_capabilities( &caps ) != 0 && caps.api_version == 27u,
+		"rise_blender_get_capabilities reports api_version == 27" );
 	Check( RISE_BLENDER_MATERIAL_MIX == 5, "RISE_BLENDER_MATERIAL_MIX == 5" );
 	Check( offsetof( rise_blender_material, mix_children ) > offsetof( rise_blender_material, dispersion_abbe ),
 		"mix_children is tail-appended after dispersion_abbe" );

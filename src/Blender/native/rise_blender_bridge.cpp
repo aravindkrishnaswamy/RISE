@@ -25,6 +25,7 @@
 #include <Interfaces/ILog.h>
 #include <Interfaces/IJobPriv.h>
 #include <Interfaces/IRasterizer.h>
+#include <Interfaces/IRasterizerOutput.h>
 #include <Interfaces/IJobRasterizerOutput.h>
 #include <Interfaces/ILightManager.h>
 #include <Interfaces/IMaterialManager.h>
@@ -41,6 +42,7 @@
 #include <Interfaces/IProgressCallback.h>
 #include <Managers/GenericManager.h>
 #include <Rendering/AOVBuffers.h>
+#include <Rendering/InteractivePelRasterizer.h>
 #include <Shaders/AdvancedShaderWiring.h>
 #include <Utilities/AdaptiveSamplingConfig.h>
 #include <Utilities/Math3D/Math3D.h>
@@ -4763,6 +4765,298 @@ extern "C" void rise_blender_free_render_result( rise_blender_render_result* res
 	result->aov_albedo = 0;
 	result->width = 0;
 	result->height = 0;
+}
+
+namespace {
+
+	class ViewportRasterizerOutput :
+		public virtual RISE::IRasterizerOutput,
+		public virtual RISE::Implementation::Reference
+	{
+		std::vector<float> rgba_;
+		uint32_t width_ = 0;
+		uint32_t height_ = 0;
+	protected:
+		~ViewportRasterizerOutput() override {}
+	public:
+		void OutputIntermediateImage( const RISE::IRasterImage&, const RISE::Rect* ) override {}
+
+		void OutputImage( const RISE::IRasterImage& pImage, const RISE::Rect*, const unsigned int ) override
+		{
+			const unsigned int w = pImage.GetWidth();
+			const unsigned int h = pImage.GetHeight();
+			if( w == 0 || h == 0 ) {
+				return;
+			}
+			const RGBAStorageLayout layout = checked_rgba_storage<float>( w, h );
+			rgba_.resize( layout.values );
+			width_ = w;
+			height_ = h;
+			for( unsigned int y = 0; y < h; ++y ) {
+				for( unsigned int x = 0; x < w; ++x ) {
+					const RISE::RISEColor c = pImage.GetPEL( x, y );
+					const size_t idx = rgba_value_offset( y, x, w );
+					rgba_[idx + 0] = static_cast<float>( c.base[0] );
+					rgba_[idx + 1] = static_cast<float>( c.base[1] );
+					rgba_[idx + 2] = static_cast<float>( c.base[2] );
+					rgba_[idx + 3] = static_cast<float>( c.a );
+				}
+			}
+		}
+
+		bool CopyToResult( rise_blender_render_result& result ) const
+		{
+			if( width_ == 0 || height_ == 0 || rgba_.empty() ) {
+				return false;
+			}
+			const RGBAStorageLayout layout = checked_rgba_storage<float>( width_, height_ );
+			float* buffer = static_cast<float*>( std::malloc( layout.bytes ) );
+			if( !buffer ) {
+				return false;
+			}
+			std::memcpy( buffer, rgba_.data(), layout.bytes );
+			result.rgba = buffer;
+			result.width = width_;
+			result.height = height_;
+			return true;
+		}
+	};
+
+} // namespace
+
+struct rise_blender_viewport_session
+{
+	RISE::IJobPriv* job = 0;
+	RISE::IRasterizer* rasterizer = 0;
+	RISE::IRayCaster* preview_caster = 0;
+	RISE::IRayCaster* polish_caster = 0;
+	VolumeCacheGuard volume_cache_guard;
+	std::vector<std::string> warnings;
+	std::mutex mutex;
+
+	~rise_blender_viewport_session()
+	{
+		if( rasterizer ) {
+			rasterizer->FreeRasterizerOutputs();
+		}
+		RISE::safe_release( rasterizer );
+		RISE::safe_release( preview_caster );
+		RISE::safe_release( polish_caster );
+		RISE::safe_release( job );
+	}
+};
+
+extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( !scene || !scene->camera || !settings ) {
+		write_error( error_message, error_message_size, "rise_blender_viewport_create received null input" );
+		return 0;
+	}
+
+	std::unique_ptr<rise_blender_viewport_session> session( new rise_blender_viewport_session() );
+	try {
+		if( !RISE::RISE_CreateJobPriv( &session->job ) || !session->job ) {
+			write_error( error_message, error_message_size, "Failed to create a RISE job for viewport" );
+			return 0;
+		}
+		RISE::IJobPriv& job = *session->job;
+
+		if( !configure_camera( job, *scene->camera, error_message, error_message_size ) ) {
+			return 0;
+		}
+
+		std::unordered_set<std::string> expression_painters;
+		for( uint32_t i = 0; i < scene->num_painters; ++i ) {
+			if( !add_painter( job, scene->painters[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+			if( scene->painters[i].kind == RISE_BLENDER_PAINTER_EXPRESSION && scene->painters[i].name ) {
+				expression_painters.insert( scene->painters[i].name );
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_modifiers; ++i ) {
+			if( !add_modifier( job, scene->modifiers[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_materials; ++i ) {
+			if( !add_material( job, scene->materials[i], error_message, error_message_size, &expression_painters ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_meshes; ++i ) {
+			if( !add_mesh( job, scene->meshes[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_objects; ++i ) {
+			if( !add_object( job, scene->objects[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_hair_materials; ++i ) {
+			(void)add_hair_material( job, scene->hair_materials[i], session->warnings );
+		}
+		for( uint32_t i = 0; i < scene->num_hair_objects; ++i ) {
+			(void)add_hair_object( job, scene->hair_objects[i], session->warnings );
+		}
+		if( !create_and_assign_media( job, *scene, *settings, session->volume_cache_guard, error_message, error_message_size ) ) {
+			return 0;
+		}
+		for( uint32_t i = 0; i < scene->num_lights; ++i ) {
+			if( !add_light( job, scene->lights[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		if( scene->use_world_ambient && scene->world_strength > 1e-6f && color_non_zero( scene->world_color ) ) {
+			rise_blender_light ambient;
+			std::memset( &ambient, 0, sizeof( ambient ) );
+			ambient.name = "rise_blender_world_ambient";
+			ambient.type = RISE_BLENDER_LIGHT_AMBIENT;
+			ambient.color[0] = scene->world_color[0];
+			ambient.color[1] = scene->world_color[1];
+			ambient.color[2] = scene->world_color[2];
+			ambient.intensity = scene->world_strength;
+			if( !add_light( job, ambient, error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+
+		// Attach world radiance map if authored so environment lighting shows in viewport.
+		RISE::IScenePriv* pScenePriv = job.GetScene();
+		if( pScenePriv && scene->world_radiance_painter_name && scene->world_radiance_painter_name[0] ) {
+			RISE::IPainterManager* pmgr = job.GetPainters();
+			RISE::IPainter* pEnv = pmgr ? pmgr->GetItem( scene->world_radiance_painter_name ) : 0;
+			if( pEnv ) {
+				RISE::IRadianceMap* pRm = 0;
+				if( RISE::RISE_API_CreateRadianceMap( &pRm, *pEnv, double( scene->world_radiance_scale ) ) && pRm ) {
+					pRm->SetOrientation( RISE::Vector3(
+						double( scene->world_radiance_orientation[0] ),
+						double( scene->world_radiance_orientation[1] ),
+						double( scene->world_radiance_orientation[2] ) ) );
+					pScenePriv->SetGlobalRadianceMap( pRm );
+					pRm->release();
+				}
+			}
+		}
+
+		if( !RISE::Implementation::CreateInteractiveMaterialPreviewPipeline(
+				&session->rasterizer, &session->preview_caster, &session->polish_caster ) ||
+			!session->rasterizer )
+		{
+			write_error( error_message, error_message_size, "Failed to create interactive preview rasterizer" );
+			return 0;
+		}
+
+		if( pScenePriv && pScenePriv->GetObjects() ) {
+			pScenePriv->GetObjects()->PrepareForRendering();
+		}
+
+		return session.release();
+	} catch( const std::exception& failure ) {
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		write_error( error_message, error_message_size, "Unexpected error creating RISE viewport session" );
+		return 0;
+	}
+}
+
+extern "C" int rise_blender_viewport_render(
+	rise_blender_viewport_session* session,
+	const rise_blender_camera* camera,
+	int use_polish,
+	rise_blender_render_result* result,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( result ) {
+		result->rgba = 0;
+		result->aov_depth = 0;
+		result->aov_normal = 0;
+		result->aov_albedo = 0;
+		result->width = 0;
+		result->height = 0;
+		result->is_auto = 0;
+		result->resolved_integrator[0] = '\0';
+		result->resolve_reason[0] = '\0';
+		result->warnings[0] = '\0';
+	}
+	if( !session || !session->job || !session->rasterizer || !camera || !result ) {
+		write_error( error_message, error_message_size, "rise_blender_viewport_render received null input" );
+		return 0;
+	}
+
+	std::lock_guard<std::mutex> lock( session->mutex );
+	try {
+		(void)session->job->RemoveCamera( "default" );
+		if( !configure_camera( *session->job, *camera, error_message, error_message_size ) ) {
+			return 0;
+		}
+
+		RISE::IScenePriv* pScene = session->job->GetScene();
+		if( !pScene ) {
+			write_error( error_message, error_message_size, "Viewport session has no active RISE scene" );
+			return 0;
+		}
+
+		auto* ipr = dynamic_cast<RISE::Implementation::InteractivePelRasterizer*>( session->rasterizer );
+		if( ipr ) {
+			if( use_polish != 0 ) {
+				ipr->SetIdleMode( true );
+				ipr->SetSampleCount( 4u );
+				ipr->SetPreviewDenoiseMode( RISE::Implementation::InteractivePelRasterizer::PreviewDenoise_Fast );
+			} else {
+				ipr->SetIdleMode( false );
+				ipr->SetSampleCount( 1u );
+				ipr->SetPreviewDenoiseMode( RISE::Implementation::InteractivePelRasterizer::PreviewDenoise_Off );
+			}
+		}
+
+		struct OutputGuard {
+			RISE::IRasterizer* rast;
+			ViewportRasterizerOutput* out;
+			OutputGuard( RISE::IRasterizer* r, ViewportRasterizerOutput* o ) : rast( r ), out( o ) {}
+			~OutputGuard() {
+				if( rast ) rast->FreeRasterizerOutputs();
+				RISE::safe_release( out );
+			}
+		} out_guard( session->rasterizer, new ViewportRasterizerOutput() );
+		session->rasterizer->FreeRasterizerOutputs();
+		session->rasterizer->AddRasterizerOutput( out_guard.out );
+		session->rasterizer->AttachToScene( pScene );
+		session->rasterizer->RasterizeScene( *pScene, 0, 0 );
+
+		const bool copied = out_guard.out->CopyToResult( *result );
+		if( !copied ) {
+			write_error( error_message, error_message_size, "Viewport rasterizer did not produce an image buffer" );
+			return 0;
+		}
+
+		pack_warnings( session->warnings, result->warnings, sizeof( result->warnings ) );
+		return 1;
+	} catch( const std::exception& failure ) {
+		rise_blender_free_render_result( result );
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		rise_blender_free_render_result( result );
+		write_error( error_message, error_message_size, "Unexpected error during RISE viewport render" );
+		return 0;
+	}
+}
+
+extern "C" void rise_blender_viewport_destroy( rise_blender_viewport_session* session )
+{
+	delete session;
 }
 
 extern "C" void rise_blender_shutdown( void )
