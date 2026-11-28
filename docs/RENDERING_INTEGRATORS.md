@@ -32,6 +32,15 @@ themselves.
 > insert them, and their ledger rows close won't-fix.  Removal is on hold (owner ruling).
 > Use PT / BDPT / VCM / auto.  Tiers: [SCENE_CONVENTIONS.md](SCENE_CONVENTIONS.md) §11.4;
 > rulings: [LEGACY_DEPRECATION_ASSESSMENT.md](LEGACY_DEPRECATION_ASSESSMENT.md) §13.
+>
+> **Agent rasterizer policy (2026-11-28):** the in-app AI agent (chat and MCP) may insert
+> only `pathtracing_pel_rasterizer`, `pathtracing_spectral_rasterizer`, `vcm_pel_rasterizer`,
+> `vcm_spectral_rasterizer` and `hyperspectral_radiometric_rasterizer` (owner decision; the
+> last is a specialised HyLIoS fixed-wavelength measurement tool whose strict preflight
+> refuses unsuitable scenes, which the agent reports to the user rather than working around).
+> The other eight (BDPT, MLT, auto, the two frozen pixel rasterizers) are user-selected only;
+> a scene that already contains one stays fully editable.  Source of truth:
+> `kAgentAllowedRasterizers_` / `kAgentBlockedRasterizers_` in `src/Library/Agent/AgentSession.cpp`.
 
 ## 1. Two render pipelines
 

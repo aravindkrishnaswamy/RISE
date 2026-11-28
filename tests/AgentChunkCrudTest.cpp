@@ -3565,8 +3565,9 @@ static void TestCsgOperandRebaseWarning()
 // rasterizer ("its a specialized rasterizer"), narrowed by the user to
 // "agents may use PT and VCM only".  ALLOWED: pathtracing_pel /
 // pathtracing_spectral / vcm_pel / vcm_spectral.  BLOCKED: bdpt_pel /
-// bdpt_spectral / mlt / mlt_spectral / auto / auto_spectral, and (HyLIoS
-// P6b, 2026-11) hyperspectral_radiometric_rasterizer, a measurement tool.
+// bdpt_spectral / mlt / mlt_spectral / auto / auto_spectral.  (HyLIoS P6b,
+// 2026-11, first BLOCKED hyperspectral_radiometric_rasterizer, a measurement
+// tool; 2026-11-28 the owner moved it to ALLOWED -- a fifth allowed kind.)
 // Legacy-deprecation Phase 1 (2026-10-09): pixelpel_rasterizer /
 // pixelintegratingspectral_rasterizer were DELIBERATELY UNGATED (on the
 // stale "pixelpel is required for alpha-mask scenes" premise, false since
@@ -3633,7 +3634,7 @@ static const char* const kUserAuthoredMLTScene =
 	"standard_object\n{\n\tname ball\n\tgeometry sph\n\tmaterial matte\n}\n\n"
 	"omni_light\n{\n\tname lamp\n\tpower 20\n\tcolor 1 1 1\n\tposition 0 3 3\n}\n";
 
-//! The nine kinds this policy blocks, each with a minimal, VALID body so
+//! The eight kinds this policy blocks, each with a minimal, VALID body so
 //! a refusal can never be confused with a parse/derive failure.
 struct BlockedRasterizerCase { const char* kind; const char* chunkText; };
 static const BlockedRasterizerCase kBlockedRasterizerCases[] = {
@@ -3653,8 +3654,6 @@ static const BlockedRasterizerCase kBlockedRasterizerCases[] = {
 	  "pixelpel_rasterizer\n{\n\tsamples 1\n\tpixel_filter box\n\toidn_denoise false\n}" },
 	{ "pixelintegratingspectral_rasterizer",
 	  "pixelintegratingspectral_rasterizer\n{\n\tsamples 1\n\tpixel_filter box\n\toidn_denoise false\n}" },
-	{ "hyperspectral_radiometric_rasterizer",
-	  "hyperspectral_radiometric_rasterizer\n{\n\twavelength_nm 550\n\tsamples_per_pixel 1\n}" },
 };
 static const std::size_t kBlockedRasterizerCaseCount =
 	sizeof( kBlockedRasterizerCases ) / sizeof( kBlockedRasterizerCases[0] );
@@ -3669,7 +3668,8 @@ static void CheckRasterizerRefusalMessage( const std::string& msg, const std::st
 	Check( msg.find( "pathtracing_pel_rasterizer" ) != std::string::npos &&
 	       msg.find( "pathtracing_spectral_rasterizer" ) != std::string::npos &&
 	       msg.find( "vcm_pel_rasterizer" ) != std::string::npos &&
-	       msg.find( "vcm_spectral_rasterizer" ) != std::string::npos,
+	       msg.find( "vcm_spectral_rasterizer" ) != std::string::npos &&
+	       msg.find( "hyperspectral_radiometric_rasterizer" ) != std::string::npos,
 	       std::string( tag ) + " message names the FULL allowed set explicitly" );
 	Check( msg.find( "no override" ) != std::string::npos ||
 	       msg.find( "NO override" ) != std::string::npos,
@@ -3840,11 +3840,16 @@ static void TestRasterizerAllowlistGate()
 			"pathtracing_spectral_rasterizer\n{\n\tsamples 2\n\tpixel_filter box\n\toidn_denoise false\n}",
 			"vcm_pel_rasterizer\n{\n\tsamples 2\n\tpixel_filter box\n\toidn_denoise false\n}",
 			"vcm_spectral_rasterizer\n{\n\tsamples 2\n\tpixel_filter box\n\toidn_denoise false\n}",
+			// Owner decision 2026-11-28: the HyLIoS radiometric measurement rasterizer is
+			// allowed.  Insert only validates the chunk (one fixed wavelength, one spp); its
+			// strict scene preflight (RGB-uplifted lights etc.) runs at render time, not here.
+			"hyperspectral_radiometric_rasterizer\n{\n\twavelength_nm 550\n\tsamples_per_pixel 1\n}",
 		};
 		static const char* const kAllowedNames[] = {
 			"pathtracing_spectral_rasterizer", "vcm_pel_rasterizer", "vcm_spectral_rasterizer",
+			"hyperspectral_radiometric_rasterizer",
 		};
-		for( std::size_t i = 0; i < 3; ++i )
+		for( std::size_t i = 0; i < 4; ++i )
 		{
 			const std::string tmp = TempPath( ( std::string( "agentcrud_r1c_b_" ) + kAllowedNames[i] + ".RISEscene" ).c_str() );
 			Job* pJob = LoadScene( kRasterAllowlistScene, tmp );
@@ -4331,8 +4336,8 @@ static void TestRasterizerAllowlistGate()
 		Check( seen == 13,
 		       "R1c(i) the parser registers exactly 13 rasterizer kinds (update this count AND the "
 		       "policy sets together when that changes)" );
-		Check( allowed == 4, "R1c(i) exactly FOUR kinds are agent-selectable (PT + VCM, pel + spectral)" );
-		Check( blocked == 9, "R1c(i) exactly NINE kinds are blocked (BDPT, MLT, auto, and the frozen legacy pixel rasterizers -- pel + spectral -- plus the HyLIoS hyperspectral_radiometric_rasterizer measurement tool)" );
+		Check( allowed == 5, "R1c(i) exactly FIVE kinds are agent-selectable (PT + VCM, pel + spectral, plus the HyLIoS hyperspectral_radiometric_rasterizer measurement tool)" );
+		Check( blocked == 8, "R1c(i) exactly EIGHT kinds are blocked (BDPT, MLT, auto, and the frozen legacy pixel rasterizers -- pel + spectral)" );
 		// `light_rr_threshold` is ChunkCategory::Rasterizer but is NOT a
 		// rasterizer -- the suffix half of the predicate is load-bearing.
 		Check( RISE::Agent::ClassifyAgentRasterizerKind( "light_rr_threshold" ) ==

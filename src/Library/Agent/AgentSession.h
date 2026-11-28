@@ -2309,13 +2309,26 @@ namespace RISE
 		//! R1c (2026-08-09, agent rasterizer allowlist).  USER DIRECTIVE: a
 		//! scene-editing agent must never select the MLT rasterizer ("its a
 		//! specialized rasterizer"), narrowed by the user to "agents may use
-		//! PT and VCM only".  This enum is the classification every arm of
+		//! PT and VCM only" (the HyLIoS radiometric rasterizer was added to
+		//! the allowed set later, by owner decision).  This enum is the classification every arm of
 		//! the gate keys off, and it is an ALLOWLIST, not a denylist:
 		//!
-		//!   * Allowed        -- the FOUR integrator kinds an agent may
+		//!   * Allowed        -- the FIVE rasterizer kinds an agent may
 		//!                       select: pathtracing_pel_rasterizer,
 		//!                       pathtracing_spectral_rasterizer,
-		//!                       vcm_pel_rasterizer, vcm_spectral_rasterizer.
+		//!                       vcm_pel_rasterizer, vcm_spectral_rasterizer,
+		//!                       and (2026-11-28, owner decision; first
+		//!                       blocked in HyLIoS P6b)
+		//!                       hyperspectral_radiometric_rasterizer, the
+		//!                       quantitative radiometric measurement
+		//!                       rasterizer for HyLIoS-style fixed-wavelength
+		//!                       sweeps.  That last one is a specialised
+		//!                       tool, not a general integrator: an agent
+		//!                       picks PT or VCM for ordinary rendering, and
+		//!                       the radiometric rasterizer's strict
+		//!                       preflight checks refuse unsuitable scenes --
+		//!                       the agent surfaces such a refusal to the
+		//!                       user rather than working around it.
 		//!   * (Retired 2026-10-09, legacy-deprecation Phase 1: there used to
 		//!     be an UngatedUtility class for pixelpel_rasterizer /
 		//!     pixelintegratingspectral_rasterizer, on the premise that
@@ -2326,10 +2339,8 @@ namespace RISE
 		//!   * Blocked        -- EVERYTHING ELSE that is a rasterizer chunk.
 		//!                       Today that is exactly bdpt_pel /
 		//!                       bdpt_spectral / mlt / mlt_spectral / auto /
-		//!                       auto_spectral, the two frozen pixel
-		//!                       rasterizers and the HyLIoS
-		//!                       hyperspectral_radiometric_rasterizer (a
-		//!                       measurement tool), but the classifier does NOT
+		//!                       auto_spectral and the two frozen pixel
+		//!                       rasterizers, but the classifier does NOT
 		//!                       read off a hard-coded blocked list at
 		//!                       runtime: anything that is a rasterizer chunk
 		//!                       and is in neither named set falls through to
