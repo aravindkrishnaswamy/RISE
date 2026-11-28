@@ -5493,7 +5493,30 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
         raise RuntimeError("The RISE renderer requires an active scene camera.")
 
     camera_data = camera_object.data
-    if camera_data.type not in {"PERSP", "ORTHO"}:
+    projection_type = 0
+    fisheye_fov_radians = math.pi
+    if camera_data.type == "ORTHO":
+        projection_type = 1
+    elif camera_data.type == "PANO":
+        pano_type = str(getattr(camera_data, "panorama_type", "FISHEYE_EQUISOLID"))
+        if pano_type in {"FISHEYE_EQUISOLID", "FISHEYE_EQUIDISTANT", "FISHEYE_LENS_POLYNOMIAL"}:
+            projection_type = 2
+            raw_fov = float(getattr(camera_data, "fisheye_fov", math.pi))
+            if not math.isfinite(raw_fov) or raw_fov <= 0.0:
+                raw_fov = math.pi
+            elif raw_fov > math.pi + 1.0e-3:
+                _warn_once(
+                    state,
+                    f"RISE fisheye camera supports up to 180 deg FOV; clamping '{camera_object.name}' "
+                    f"({math.degrees(raw_fov):.1f} deg) to 180 deg.",
+                )
+            fisheye_fov_radians = max(1.0e-3, min(math.pi, raw_fov))
+        else:
+            _warn_once(
+                state,
+                f"Panoramic camera mode '{pano_type}' is not supported directly; falling back to a perspective camera.",
+            )
+    elif camera_data.type != "PERSP":
         _warn_once(
             state,
             f"Camera type '{camera_data.type}' is not supported directly; falling back to a perspective camera.",
@@ -5503,8 +5526,6 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
     location = matrix_world.translation
     forward = (-matrix_world.col[2].to_3d()).normalized()
     up = matrix_world.col[1].to_3d().normalized()
-
-    projection_type = 1 if camera_data.type == "ORTHO" else 0
 
     # Derive the vertical FOV from Blender's actual view-frame.
     # `camera_data.angle_y` only describes the *sensor*-based vertical
@@ -5523,10 +5544,9 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
     # producing a FOV that's too wide by the shift amount (lone-monk
     # has shift_y = 0.071 → 64° instead of the correct 56°).  Use
     # `(max_y - min_y) / 2` instead so the half-height is centred on
-    # the actual viewport mid-line regardless of lens-shift.  RISE's
-    # ``AddPinholeCamera`` doesn't currently honour the principal-
-    # point offset itself; the resulting render will still be a few
-    # pixels off-centre vs Cycles, but the FOV is now correct.
+    # the actual viewport mid-line regardless of lens-shift.  Since
+    # ABI v25 the native bridge also honours `shift_x`/`shift_y` on
+    # non-DOF perspective cameras via a pinhole-aperture thinlens.
     if projection_type == 0:
         try:
             frame = camera_data.view_frame(scene=bpy.context.scene)
@@ -5539,6 +5559,8 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
         half_height = (max(ys) - min(ys)) * 0.5
         depth = max(abs(frame[0].z), 1e-8)
         fov_y_radians = 2.0 * math.atan(half_height / depth)
+    elif projection_type == 2:
+        fov_y_radians = fisheye_fov_radians
     else:
         fov_y_radians = float(getattr(camera_data, "angle_y", 0.78539816339))
 

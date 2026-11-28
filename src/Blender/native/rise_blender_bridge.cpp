@@ -975,22 +975,50 @@ namespace
 			return true;
 		}
 
-		// Realistic-camera dispatch (ABI v7): when Blender's DOF is
-		// enabled on the camera data, route through AddThinlensCamera
-		// so focal length / sensor size / fstop / focus distance /
-		// aperture blades / anamorphic squeeze / tilt-shift all apply.
-		// Otherwise the pinhole path preserves the v6 behaviour bit-
-		// identically — fov_y already encodes (focal, sensor) for
-		// the simple optical model.
-		//
-		// ISO / fstop / shift can ALSO drive the pinhole path: when
-		// iso > 0 we forward iso + fstop into AddPinholeCamera for
-		// the EV-compensation pipeline (Landing 5), so users who
-		// want physical exposure without DOF still get it.  The
-		// shift_x/shift_y mm-conversion uses sensor_width as the
-		// reference dimension (Blender stores shift as a fraction
-		// of the sensor dimension, regardless of sensor_fit).
-		const bool use_thinlens = ( camera.use_dof != 0 );
+		if( camera.projection_type == RISE_BLENDER_CAMERA_FISHEYE ) {
+			const double clamped_fov = std::max(
+				1.0e-3,
+				std::min( RISE::PI, double( camera.fov_y_radians > 0.0f ? camera.fov_y_radians : float( RISE::PI ) ) ) );
+			const double scale = std::max( 1.0e-4, std::min( 2.0, 2.0 * std::sin( 0.5 * clamped_fov ) ) );
+			if( !job.AddFisheyeCamera(
+				"default",
+				location,
+				lookat,
+				up,
+				0.0,
+				0.0,
+				0.0,
+				orientation,
+				target_orientation,
+				scale ) )
+			{
+				write_error( error_message, error_message_size, "Failed to configure the fisheye camera" );
+				return false;
+			}
+
+			if( camera.clip_start > 0.0f ) {
+				job.SetCameraNearClip( "default", double( camera.clip_start ) );
+			}
+			return true;
+		}
+
+		// Realistic-camera dispatch (ABI v7 + v25):
+		//   1. When Blender's DOF is enabled (`use_dof != 0`), route through
+		//      AddThinlensCamera with full optical DOF + lens shift.
+		//   2. ABI v25: when `use_dof == 0` but non-zero principal-point lens
+		//      shift (`shift_x` / `shift_y`) is authored with valid focal/sensor
+		//      dimensions, route through AddThinlensCamera with a pinhole-sized
+		//      aperture (`fstop = 1e6`) so architectural / tilt-shift framing
+		//      matches Cycles without introducing blur.
+		//   3. Otherwise take the pinhole path bit-identically.
+		const bool has_lens_shift =
+			std::isfinite( camera.shift_x ) && std::isfinite( camera.shift_y ) &&
+			( std::fabs( camera.shift_x ) > 1.0e-6f || std::fabs( camera.shift_y ) > 1.0e-6f ) &&
+			std::isfinite( camera.focal_length_mm ) && camera.focal_length_mm > 0.0f &&
+			std::isfinite( camera.sensor_width_mm ) && camera.sensor_width_mm > 0.0f &&
+			std::isfinite( camera.sensor_height_mm ) && camera.sensor_height_mm > 0.0f;
+		const bool use_thinlens = ( camera.use_dof != 0 ) || has_lens_shift;
+		const bool pinhole_shift_mode = ( camera.use_dof == 0 ) && has_lens_shift;
 		const double scene_unit_meters =
 			( camera.scene_unit_meters > 0.0f )
 				? double( camera.scene_unit_meters )
@@ -1053,6 +1081,21 @@ namespace
 					? double( camera.aperture_ratio )
 					: 1.0;
 
+			const double effective_fstop = pinhole_shift_mode
+				? 1.0e6
+				: double( camera.fstop );
+			const double focal_scene_units =
+				double( camera.focal_length_mm ) * ( 0.001 / scene_unit_meters );
+			const double effective_focus_distance = pinhole_shift_mode
+				? std::max( 1.0e4, 1.0e6 * focal_scene_units )
+				: double( camera.focus_distance );
+			const unsigned int effective_blades = pinhole_shift_mode
+				? 0u
+				: static_cast<unsigned int>( camera.aperture_blades < 0 ? 0 : camera.aperture_blades );
+			const double effective_aperture_ratio = pinhole_shift_mode
+				? 1.0
+				: aperture_ratio;
+
 			if( !job.AddThinlensCamera(
 				"default",
 				location,
@@ -1060,22 +1103,22 @@ namespace
 				up,
 				sensor_size_mm,
 				double( camera.focal_length_mm ),
-				double( camera.fstop ),
-				double( camera.focus_distance ),
+				effective_fstop,
+				effective_focus_distance,
 				scene_unit_meters,
 				0.0,	// exposure (Cycles has no native shutter time → 0)
 				0.0,	// scanningRate
 				0.0,	// pixelRate
 				orientation,
 				target_orientation,
-				static_cast<unsigned int>( camera.aperture_blades < 0 ? 0 : camera.aperture_blades ),
-				double( camera.aperture_rotation_radians ),
-				aperture_ratio,
+				effective_blades,
+				pinhole_shift_mode ? 0.0 : double( camera.aperture_rotation_radians ),
+				effective_aperture_ratio,
 				0.0,	// tiltX — Blender's camera has no native tilt
 				0.0,	// tiltY
 				shift_x_mm,
 				shift_y_mm,
-				double( camera.iso ) ) )
+				pinhole_shift_mode ? 0.0 : double( camera.iso ) ) )
 			{
 				write_error( error_message, error_message_size,
 					"Failed to configure the thin-lens (DOF) camera" );

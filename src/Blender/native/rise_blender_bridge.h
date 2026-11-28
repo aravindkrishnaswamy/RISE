@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 24
+#define RISE_BLENDER_API_VERSION 25
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +18,11 @@ extern "C" {
 
 enum rise_blender_projection_type {
 	RISE_BLENDER_CAMERA_PERSPECTIVE = 0,
-	RISE_BLENDER_CAMERA_ORTHOGRAPHIC = 1
+	RISE_BLENDER_CAMERA_ORTHOGRAPHIC = 1,
+	// ABI v25 — RISE `fisheye_camera` (sine-projection hemisphere up to 180 deg).
+	// `fov_y_radians` carries the fisheye angular FOV in (0, pi]; the bridge
+	// converts it to `scale = 2 * sin(fov / 2)`.
+	RISE_BLENDER_CAMERA_FISHEYE = 2
 };
 
 enum rise_blender_light_type {

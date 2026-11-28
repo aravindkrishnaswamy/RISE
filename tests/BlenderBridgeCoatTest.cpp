@@ -196,7 +196,7 @@ void TestAbiVersionAndLayout()
 {
 	std::cout << "Test: ABI version 13 and append-only v13 coat/subsurface fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 24, "RISE_BLENDER_API_VERSION is 24" );
+	Check( RISE_BLENDER_API_VERSION == 25, "RISE_BLENDER_API_VERSION is 25" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 
