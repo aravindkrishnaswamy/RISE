@@ -84,6 +84,15 @@ class RISE_RENDER_PT_settings(_RISEPanel):
             sub.prop(settings, "mlt_large_step_prob")
 
 
+def sms_panel_enabled(rasterizer_type) -> bool:
+    """Return True when the active rasterizer consumes SMS settings.
+
+    Only Path Tracing (Pel = "1", Spectral = "2") passes ``sms_config`` to
+    RISE; BDPT, VCM, MLT, Auto, and legacy Pixel Rasterizer do not.
+    """
+    return str(rasterizer_type) in ("1", "2")
+
+
 class RISE_RENDER_PT_path_tracing(_RISEPanel):
     bl_label = "Path Tracing"
     bl_options = {"DEFAULT_CLOSED"}
@@ -94,10 +103,18 @@ class RISE_RENDER_PT_path_tracing(_RISEPanel):
         layout.use_property_decorate = False
 
         settings = context.scene.rise
-        layout.enabled = settings.use_path_tracing
-        layout.prop(settings, "sms_enabled")
+        enabled = sms_panel_enabled(settings.rasterizer_type)
+        if not enabled:
+            layout.label(
+                text="SMS applies to Path Tracing (Pel / Spectral) only.",
+                icon="INFO",
+            )
 
-        sms_col = layout.column()
+        sms_root = layout.column()
+        sms_root.enabled = enabled
+        sms_root.prop(settings, "sms_enabled")
+
+        sms_col = sms_root.column()
         sms_col.enabled = settings.sms_enabled
         sms_col.prop(settings, "sms_seeding_mode")
         sms_col.prop(settings, "sms_target_bounces")

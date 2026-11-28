@@ -115,6 +115,34 @@ def _should_refresh_stats(
     return eta_became_ready
 
 
+def apply_preview_overrides(render_settings) -> None:
+    """Tune a ``RenderSettingsData`` instance for Blender's material/world preview.
+
+    Material and world preview balls are small thumbnails rendered via
+    ``RenderEngine.render()`` with ``self.is_preview == True``.  Running them
+    with full final-frame budgets (high SPP, MLT bootstrap, Auto probe,
+    path-guiding training passes, progressive updates) stalls the UI.
+    This mutates only the transient exported ``RenderSettingsData`` copy,
+    never the user's ``scene.rise`` properties.
+    """
+    render_settings.pixel_samples = min(max(int(render_settings.pixel_samples), 1), 16)
+    render_settings.light_samples = 1
+    render_settings.max_recursion = min(max(int(render_settings.max_recursion), 1), 4)
+    # Keep PT Spectral if explicitly chosen (e.g. previewing dispersion);
+    # otherwise use direct PT Pel to skip Auto probing, VCM photon passes,
+    # and MLT bootstrap.
+    if int(getattr(render_settings, "rasterizer_kind", 1)) != 2:
+        render_settings.rasterizer_kind = 1
+        render_settings.use_path_tracing = True
+    render_settings.sms_enabled = False
+    render_settings.adaptive_max_samples = 0
+    render_settings.path_guiding_enabled = False
+    render_settings.progressive_enabled = False
+    if getattr(render_settings, "oidn_denoise", False):
+        render_settings.oidn_quality = 3      # Fast
+        render_settings.oidn_prefilter = 0    # Fast
+
+
 class RISEBlenderRenderEngine(bpy.types.RenderEngine):
     bl_idname = "RISE_RENDER"
     bl_label = "RISE"
@@ -270,20 +298,17 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             # failed attempts; the supported channel workflow is the manual
             # operator, independent of the automatic Tangent child bake.
             scene = depsgraph.scene
-            # `needs_bake_attempt` is the single source of truth that
-            # `RISE_RENDER_PT_materials` also uses — they stay aligned
-            # in lockstep.  Returns True iff the user should run the
-            # bake operator before rendering (missing marker OR detected limited
-            # fingerprint change). Undetected edits do not gate. A tried
-            # attempt that failed is not flagged while its fingerprint matches.
-            # Existing diffuse may be consumed; otherwise ordinary translation/
-            # slot/default fallback applies.
-            # Missing PNGs alone do not gate a matching attempt. Tangent
-            # uses a separate isolated export-time child, not this driver.
-            missing = [
-                mat.name
-                for mat in material_bake.materials_needing_bake(scene, depsgraph=depsgraph)
-            ]
+            is_preview = bool(getattr(self, "is_preview", False))
+            # Skip the manual material-bake gate during Properties preview
+            # renders so inspecting a complex material never error-spams the UI.
+            missing = (
+                []
+                if is_preview
+                else [
+                    mat.name
+                    for mat in material_bake.materials_needing_bake(scene, depsgraph=depsgraph)
+                ]
+            )
             if missing:
                 names = ", ".join(missing[:3])
                 if len(missing) > 3:
@@ -299,9 +324,12 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
 
             self.update_stats("", "Exporting scene")
             scene_data, render_settings = exporter.export_scene(depsgraph)
+            if is_preview:
+                apply_preview_overrides(render_settings)
 
-            for warning in scene_data.warnings:
-                self.report({"WARNING"}, warning)
+            if not is_preview:
+                for warning in scene_data.warnings:
+                    self.report({"WARNING"}, warning)
 
             self.update_stats("", "Building scene")
         except Exception as exc:
@@ -501,8 +529,9 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
         # whose .hair file went missing, a hair material RISE refused).
         # Same channel the exporter's own warnings use, so the artist
         # sees one list regardless of which half produced the message.
-        for warning in getattr(image, "warnings", ()) or ():
-            self.report({"WARNING"}, warning)
+        if not is_preview:
+            for warning in getattr(image, "warnings", ()) or ():
+                self.report({"WARNING"}, warning)
 
         self._set_pass_rect(
             layer,
@@ -524,8 +553,11 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
         # Phase 7b — surface the auto-dispatcher's resolution: the render stats
         # line + an INFO report (Blender info bar / console), and stash it for
         # the Properties panel (ui.py reads get_last_auto_resolution()).
+        # Do not clobber the main render's Auto status during preview renders.
         global _LAST_AUTO_RESOLUTION
-        if getattr(image, "is_auto", False) and image.resolved_integrator:
+        if is_preview:
+            self.update_stats("", f"RISE Preview  \u00b7  {image.width} x {image.height}")
+        elif getattr(image, "is_auto", False) and image.resolved_integrator:
             summary = f"Auto \u2192 {image.resolved_integrator.upper()}"
             _LAST_AUTO_RESOLUTION = {
                 "is_auto": True,
