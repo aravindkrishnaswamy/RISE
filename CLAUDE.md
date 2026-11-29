@@ -43,7 +43,7 @@ All three populate `extlib/oidn/install/`, which RISE's Makefile, Xcode project,
 
 ## Source-file add/remove — touch ALL five build projects
 
-When adding or removing any `.cpp` / `.h` under `src/Library/`, update every one of these (mechanically enforced by `tests/SourceHygieneTest.cpp`):
+When adding or removing any `.cpp` / `.h` under `src/Library/`, update every one of these (mechanically enforced by `tests/BuildParityTest.cpp`):
 
 1. `build/make/rise/Filelist` (Unix/Linux, canonical)
 2. `build/cmake/rise-android/rise_sources.cmake` (Android NDK)
@@ -64,7 +64,7 @@ Never suppress warnings with pragmas or `-Wno-*` flags — fix the root cause. B
   - Because `-fno-finite-math-only` is active, `std::isfinite` / `std::isnan` work on every platform; `RISE::IsFiniteDouble` ([src/Library/Utilities/FiniteMath.h](src/Library/Utilities/FiniteMath.h)) is retained for uniformity and `-Ofast` resistance.
   - Keep `SAFE_INV` / `±FLT_MAX` finite sentinels in BVH/ray slab tests (do **not** replace with `infinity()`, which yields `0 * inf = NaN` on axis-aligned slab faces and silently accepts missed slabs).
   - `make` defaults to `LTO=thin` since fire solver version 4 (`LTO=full|off` opt-in; `make clean` when switching, make does not track the mode); simulation and fire bytes are the same in every LTO mode, the one LTO-dependent test being `FireSimulationSolverTest` (pinned for thin; [docs/BUILD_FLAGS.md](docs/BUILD_FLAGS.md) §8). Xcode `Deployment` uses `YES_THIN` while `Opto` (release DMG) uses full `LLVM_LTO = YES`. Verify FP- and LTO-sensitive changes against `Opto`.
-  - `SourceHygieneTest` bans NaN/Inf control-flow sentinels in `tests/*.cpp` (opt out only with `// HYGIENE-OK: <reason>`).
+  - `AbiAndCodeInvariantsTest` bans NaN/Inf control-flow sentinels in `tests/*.cpp` (opt out only with `// HYGIENE-OK: <reason>`).
 
 - **Color space, spectral uplift, and `IScalarPainter` ([docs/COLOR_SPACE_MIGRATION.md](docs/COLOR_SPACE_MIGRATION.md), [docs/SPECTRAL_ILLUMINANT_CONVENTION.md](docs/SPECTRAL_ILLUMINANT_CONVENTION.md), [docs/ISCALARPAINTER_REFACTOR.md](docs/ISCALARPAINTER_REFACTOR.md)):**
   - `RISEPel = Rec709RGBPel` (Linear Rec.709, D65 working space).

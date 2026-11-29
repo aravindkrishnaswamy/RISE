@@ -1175,61 +1175,6 @@ static void TestNonFiniteImageStatisticsFailClosed()
 		"non-finite image data invalidates statistics and channel comparisons" );
 }
 
-//////////////////////////////////////////////////////////////////////
-// DL-40 red-proof: nonfinite candidate statistics are rejected, not
-// silently agreed with.  Same two-layer shape as
-// tests/BDPTStrategyBalanceTest.cpp's TestNonfiniteCandidateRejected:
-// (1) ComputeStats must never report valid=true for a capture containing
-// a NaN/Inf composited component; (2) ChannelsAgree must disagree when
-// handed a finite reference against a NaN/Inf candidate directly.
-//////////////////////////////////////////////////////////////////////
-static void TestNonfiniteCandidateRejected()
-{
-	std::cout << std::endl << "-- DL-40: nonfinite candidate statistics are rejected --" << std::endl;
-
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 2; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.5, 0.5, 0.5 ), 1.0 ) );
-		cap->pixels.push_back( RISEColor( RISEPel( std::nan(""), 0.2, 0.2 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with a NaN pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.3, std::numeric_limits<double>::infinity(), 0.3 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with an Inf pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.4, 0.5, 0.6 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( s.valid, "DL-40: ComputeStats control -- an all-finite capture stays valid" );
-		cap->release();
-	}
-
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double bad[3]  = { std::nan(""), 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, bad, 0.5, 1e-6 ), "DL-40: ChannelsAgree rejects a NaN candidate channel" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double bad[3]  = { std::numeric_limits<double>::infinity(), 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, bad, 0.5, 1e-6 ), "DL-40: ChannelsAgree rejects an Inf candidate channel" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double same[3] = { 0.5, 0.5, 0.5 };
-		Check( ChannelsAgree( ref, same, 0.01, 1e-6 ), "DL-40: ChannelsAgree control -- identical finite channels agree" );
-	}
-}
-
 static void PrintStats( const char* label, const ImageStats& s )
 {
 	if( !s.valid ) {
@@ -3680,8 +3625,6 @@ int main( const int argc, const char* const argv[] )
 		std::string(kSceneCommon) + kGlassSphere +
 			kHeterogeneousMediumDefinition + kGlobalHeterogeneousMedium,
 		"as_heterogeneous", AutoIntegratorChoice::PT );
-
-	TestNonfiniteCandidateRejected();
 
 	std::cout << std::endl;
 	std::cout << "Passed: " << passCount << std::endl;

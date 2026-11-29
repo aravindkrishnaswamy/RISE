@@ -350,17 +350,13 @@ foreach(test_src ${TEST_SOURCES})
     )
 
 	if(test_name STREQUAL "FireProductionCalibrationTest" OR
-	   test_name STREQUAL "FireSequenceTest")
-		target_compile_options(${test_name} PRIVATE /fp:strict)
-	endif()
-	if(test_name STREQUAL "HyLIoSGeometrySumTest" OR
-	   test_name STREQUAL "HyLIoSAdjointTest" OR
-	   test_name STREQUAL "HyLIoSSourceAndFilmTest" OR
+	   test_name STREQUAL "FireSequenceTest" OR
+	   test_name STREQUAL "FireOpticsPresetTest" OR
+	   test_name STREQUAL "HyLIoSGeometrySumTest" OR
+	   test_name STREQUAL "HyLIoSParticleGeometrySuiteTest" OR
+	   test_name STREQUAL "HyLIoSAdjointAndSourceSuiteTest" OR
 	   test_name STREQUAL "HyperspectralOutputTest" OR
 	   test_name STREQUAL "RadiometricPrimitivesTest")
-		target_compile_options(${test_name} PRIVATE /fp:strict)
-	endif()
-	if(test_name STREQUAL "FireSequenceTest")
 		target_compile_options(${test_name} PRIVATE /fp:strict)
 	endif()
 	if(test_name STREQUAL "ExpressionMemoTest")

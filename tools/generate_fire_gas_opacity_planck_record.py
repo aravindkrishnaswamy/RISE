@@ -63,7 +63,10 @@ EXPECTED_DATA_SHA256 = {
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    if path.suffix in (".json", ".txt"):
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def require_digest(path: Path) -> str:

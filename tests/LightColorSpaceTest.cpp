@@ -114,7 +114,7 @@ static IJobPriv* LoadScene( const std::string& body, const char* tag )
 	std::snprintf( path, sizeof(path), "%s/light_colorspace_%s_%d.RISEscene",
 		RISE::TestSupport::ScratchBaseDir().c_str(), tag, (int)::getpid() );
 	{
-		std::ofstream ofs( path );
+		std::ofstream ofs( path, std::ios::binary );
 		if( !ofs.is_open() ) return nullptr;
 		ofs << "RISE ASCII SCENE 7\n\n" << body;
 	}

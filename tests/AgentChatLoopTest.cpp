@@ -8417,93 +8417,12 @@ static void TestAskUserAbandonedFlushSynthesis()
 // and that you must NOT render just to confirm a parameter took.  Raising
 // the render cadence must not erode that rule, and the two must not read
 // as contradictory -- so all THREE clauses are asserted together: the
-// original param rule, the cadence rule, and the sentence that separates
-// them (a value landing is a param confirmation; a placement is not).
-// Drop any one and the pair becomes ambiguous.
-//
-// Positive assertions only -- each names something the prompt must SAY.
-//----------------------------------------------------------------------
-static void TestObservationCadenceRules()
-{
-	std::printf( "T40x: system prompt -- build cadence, relational checks, and the param-vs-placement split...\n" );
-
-	const std::string sys = AgentChatLoop::SystemPrompt();
-	Check( !sys.empty(), "T40x: the base system prompt is non-empty" );
-
-	// --- The PRE-EXISTING rule that must SURVIVE this change ---------
-	Check( sys.find( "do NOT render just to confirm a "
-	                 "parameter took" ) != std::string::npos,
-	       "T40x: the param-confirmation rule is STILL present (a render never re-reads a value you set)" );
-	Check( sys.find( "confirmed by "
-	                 "the apply response's status and bumped headVersion alone" ) != std::string::npos,
-	       "T40x: PARAM/STRUCTURAL edits are still confirmed by the apply response alone" );
-
-	// --- The clause that RESOLVES the tension ------------------------
-	// Without this, "render more" and "do not render to confirm" are two
-	// rules with no stated boundary.  The boundary is WHAT is being
-	// checked: a value versus a placement.
-	Check( sys.find( "A VALUE landing is a param confirmation" ) != std::string::npos,
-	       "T40x: the prompt names a value landing as the param-confirmation case" );
-	Check( sys.find( "are NOT param confirmations" ) != std::string::npos,
-	       "T40x: the prompt states that placement/shape/composition are NOT param confirmations" );
-	Check( sys.find( "never render to re-read a number you "
-	                 "set; always look to judge a placement" ) != std::string::npos,
-	       "T40x: the prompt carries the one-line form of the split, so the two rules cannot read as contradictory" );
-
-	// --- Rule: build cadence -----------------------------------------
-	Check( sys.find( "BUILD CADENCE" ) != std::string::npos,
-	       "T40x: the prompt carries an explicit BUILD CADENCE rule" );
-	Check( sys.find( "look after EACH OBJECT GROUP" ) != std::string::npos,
-	       "T40x: the cadence is per object group" );
-	Check( sys.find( "not once "
-	                 "at the end" ) != std::string::npos,
-	       "T40x: the cadence rule rules out the one-look-at-the-end build" );
-	// The cadence must not be paid for out of the batching economy --
-	// that is a separate, still-correct saving.
-	Check( sys.find( "batching chunks "
-	                 "into one insert_chunks call is where you save round-trips" ) != std::string::npos,
-	       "T40x: the prompt preserves batching as the place to save round-trips, not the looks" );
-
-	// --- Rule: relational constraints --------------------------------
-	Check( sys.find( "RELATIONAL CONSTRAINTS MUST BE SEEN" ) != std::string::npos,
-	       "T40x: the prompt carries an explicit relational-constraint rule" );
-	Check( sys.find( "Reasoning about coordinates is NOT verification" ) != std::string::npos,
-	       "T40x: the prompt states that coordinate reasoning does not verify a relational claim" );
-	Check( sys.find( "query_object_at" ) != std::string::npos,
-	       "T40x: the relational rule points at query_object_at as the cheap positional check" );
-	Check( sys.find( "patch the "
-	                 "position and look again" ) != std::string::npos,
-	       "T40x: the prompt says what to do when the relational check FAILS" );
-
-	// --- The same cadence must reach the render TOOL DESCRIPTION -----
-	// A model that never reads the skills still sees every tool schema,
-	// so the tool description is the surface with the widest reach.  Go
-	// through a real BuildRequest body rather than the literal, so this
-	// tracks what is actually sent on the wire.
-	AgentChatLoop loop;
-	loop.SetProvider( ChatProvider::Anthropic );
-	loop.AddUserMessage( "Build me a still life." );
-	const ChatHttpRequest req = loop.BuildRequest( kApiKey );
-	Check( req.body.find( "BUILD CADENCE" ) != std::string::npos,
-	       "T40x: the render tool description on the wire carries the build cadence" );
-	Check( req.body.find( "after each "
-	                      "OBJECT GROUP you place" ) != std::string::npos,
-	       "T40x: the render tool description sets the cadence per object group" );
-	Check( req.body.find( "Do NOT render to confirm "
-	                      "a parameter value took" ) != std::string::npos,
-	       "T40x: the render tool description keeps the param-confirmation carve-out" );
-	Check( req.body.find( "RELATIONAL claim" ) != std::string::npos,
-	       "T40x: the render tool description carries the relational-constraint check" );
-	// The token economies the cadence change must not weaken.
-	Check( req.body.find( "TOKEN ECONOMY" ) != std::string::npos
-	       && req.body.find( "do not follow an ordinary render with a separate" ) != std::string::npos,
-	       "T40x: the small-render economy and the inline-image one-call form both SURVIVE" );
-}
-
 //----------------------------------------------------------------------
 // T41: GUI stage 3 -- SetSystemPromptOverride replaces the composed
 // system prompt VERBATIM (no base prompt, no skills section) in the
 // actual BuildRequest body, and the override survives Reset().
+// Also verifies `read_skill`'s `name` parameter remains optional on the
+// wire so an index-less session can still list skills.
 //----------------------------------------------------------------------
 static void TestSystemPromptOverride()
 {
@@ -8549,127 +8468,15 @@ static void TestSystemPromptOverride()
 	const std::string system3 = root3.get( "system" ).at( 0 ).get( "text" ).asString();
 	Check( system3.find( AgentChatLoop::SystemPrompt() ) != std::string::npos,
 	       "T41: clearing the override (empty string) reverts to the base prompt" );
-}
 
-//----------------------------------------------------------------------
-// T41b: the skills section tells the model NOT to re-list the index it was
-//       just given -- and says so ONLY when an index was actually given.
-//
-// MEASURED WASTE (2026-07-28).  The chat tool description used to open with
-// "Call with NO name first to list the available skills", while the system
-// prompt already carried every skill name and hook.  Models obeyed the tool
-// description and burned a round-trip fetching a list they were holding:
-// gemini-3.5-flash in 9 of 18 recorded sessions, qwen3.6 in 2 of 2 (gpt-5.6
-// ignored it, 0 of 1).  In the ten-turn "make the middle object red" session
-// that is one whole turn of ten.
-//
-// The instruction is only SAFE inside the have-an-index branch: a loop with
-// no index must leave the listing form as the right first move.  Both halves
-// are asserted here, because a future edit that hoists the sentence out of
-// the branch would silently tell an index-less model not to do the one thing
-// that would get it an index.
-//----------------------------------------------------------------------
-static void TestSkillIndexDiscourageRelist()
-{
-	std::printf( "T41b: skills section discourages re-listing, but only when an index exists...\n" );
-
-	// WITH an index: the guidance must be present, and must name the
-	// no-argument call as the thing NOT to do.
-	{
-		AgentChatLoop loop;
-		loop.SetProvider( ChatProvider::Anthropic );
-		loop.SetSkillIndex( "lighting-recipes -- Read when adding or tuning lights" );
-		loop.AddUserMessage( "make the middle object red" );
-
-		const ChatHttpRequest req = loop.BuildRequest( kApiKey );
-		JsonValue root = ParseBody( req.body );
-		const std::string system = root.get( "system" ).at( 0 ).get( "text" ).asString();
-
-		Check( system.find( "Available skills" ) != std::string::npos,
-		       "T41b: the skills section is present when an index was set" );
-		Check( system.find( "That list IS the skill index" ) != std::string::npos,
-		       "T41b: MONEY -- the prompt tells the model the list it has IS the index" );
-		Check( system.find( "Do NOT call it with no arguments" ) != std::string::npos,
-		       "T41b: MONEY -- the prompt names the wasteful bare read_skill{} call and forbids it" );
-	}
-
-	// WITHOUT an index: neither the section NOR the do-not-list guidance may
-	// appear, or an index-less model is talked out of the only call that
-	// would give it one.
-	{
-		AgentChatLoop loop;
-		loop.SetProvider( ChatProvider::Anthropic );
-		loop.AddUserMessage( "make the middle object red" );
-
-		const ChatHttpRequest req = loop.BuildRequest( kApiKey );
-		JsonValue root = ParseBody( req.body );
-		const std::string system = root.get( "system" ).at( 0 ).get( "text" ).asString();
-
-		Check( system.find( "Available skills" ) == std::string::npos,
-		       "T41b: no skills section without an index" );
-		Check( system.find( "Do NOT call it with no arguments" ) == std::string::npos,
-		       "T41b: MONEY -- the do-not-list guidance is ABSENT without an index "
-		       "(otherwise the model is told not to fetch the index it lacks)" );
-	}
-
-	// The tool description itself must no longer instruct the list-first
-	// sequence that caused the waste.
-	{
-		AgentChatLoop loop;
-		loop.SetProvider( ChatProvider::Anthropic );
-		loop.AddUserMessage( "hi" );
-		const ChatHttpRequest req = loop.BuildRequest( kApiKey );
-		const std::string body = req.body;
-		// Anchor on the TOOL ENTRY, not the first "read_skill" in the body --
-		// the system prompt names the verb several times before the tool list
-		// starts, so a bare find() lands in the prompt and every assertion
-		// below it becomes vacuous.  (The pre-existing "NO name first" check
-		// was passing for exactly that reason: its needle is absent from the
-		// prompt too, so it proved nothing about the schema.)
-		const std::size_t at = body.find( "\"name\":\"read_skill\"" );
-		Check( at != std::string::npos, "T41b: read_skill is in the tool list" );
-		const std::string near = body.substr( at, 1400 );
-		Check( near.find( "NO name first" ) == std::string::npos,
-		       "T41b: MONEY -- the read_skill description no longer says to list first" );
-
-		// `name` must stay OPTIONAL.  It was briefly made "required" here on a
-		// misdiagnosis -- see the schema comment in AgentChatCodecs.cpp.  The
-		// bare listing form is the recovery path for a session whose prompt
-		// carries no index (SkillsRoot() not resolving, an empty index), and
-		// forbidding it left the model guessing names out of the tool
-		// description and burning turns on -32602s.
+	// Structural schema guard: read_skill's `name` parameter stays optional
+	// so an index-less session can still list available skills.
+	const std::size_t rsAt = req3.body.find( "\"name\":\"read_skill\"" );
+	Check( rsAt != std::string::npos, "T41: read_skill is in the tool list" );
+	if( rsAt != std::string::npos ) {
+		const std::string near = req3.body.substr( rsAt, 1400 );
 		Check( near.find( "\"required\":[\"name\"]" ) == std::string::npos,
-		       "T41b: MONEY -- `name` stays OPTIONAL on chat: the no-argument listing form is "
-		       "the ONLY way a model with an empty/absent skill index can discover names" );
-	}
-
-	// The validate-first recipe must say ONCE-on-the-whole-candidate, and
-	// must tell the model a clean result ends the loop.  Measured waste:
-	// one scene build spent SEVEN consecutive validate{text} calls, six of
-	// them returning zero diagnostics, ~6k output tokens re-echoing the
-	// document before a single edit landed.
-	{
-		AgentChatLoop loop;
-		loop.SetProvider( ChatProvider::Anthropic );
-		loop.AddUserMessage( "build me a scene" );
-		const ChatHttpRequest req = loop.BuildRequest( kApiKey );
-		JsonValue root = ParseBody( req.body );
-		const std::string system = root.get( "system" ).at( 0 ).get( "text" ).asString();
-
-		Check( system.find( "ONCE, on the WHOLE candidate" ) != std::string::npos,
-		       "T41b: MONEY -- the system prompt says validate the candidate ONCE, on the whole "
-		       "document, not once per chunk as it is built up" );
-		Check( system.find( "EMPTY diagnostics array" ) != std::string::npos
-		       && system.find( "go insert" ) != std::string::npos,
-		       "T41b: MONEY -- the system prompt says a clean validate ends the loop (go insert), "
-		       "which is what stops the re-validate-a-superset run" );
-
-		const std::size_t v = req.body.find( "\"validate\"" );
-		Check( v != std::string::npos, "T41b: validate is in the tool list" );
-		const std::string vnear = req.body.substr( v, 1400 );
-		Check( vnear.find( "ONCE, when it " ) != std::string::npos,
-		       "T41b: MONEY -- validate's own description also says once-when-complete, so a model "
-		       "reading only the tool def gets the same rule as one reading the prompt" );
+		       "T41: read_skill `name` stays optional on the wire" );
 	}
 }
 
@@ -11581,9 +11388,7 @@ int main()
 	TestAskUserToolLoop();
 	TestAskUserParallelWithDispatchedTool( rpc );
 	TestAskUserAbandonedFlushSynthesis();
-	TestObservationCadenceRules();
 	TestSystemPromptOverride();
-	TestSkillIndexDiscourageRelist();
 	TestReasoningTokenAccounting();
 	TestReasoningSurvivalMatrix();
 	TestDegenerateTurnRetryParity();

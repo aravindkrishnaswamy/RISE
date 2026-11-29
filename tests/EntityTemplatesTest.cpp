@@ -205,7 +205,7 @@ namespace
 		rejectThumbnailPixels = false;
 		Check( firstFailed && rejectedThumbnailPixels,
 			"thumbnail encode retry: initial PNG allocation failure is diagnosed" );
-		Check( EntityTemplates::EnsureDefaultTextureFile() == target.string(),
+		Check( EntityTemplates::EnsureDefaultTextureFile() == target.generic_string(),
 			"thumbnail encode retry: recovered allocator generates the default texture" );
 #ifndef _WIN32
 		Check( victimIntact() && fs::is_symlink( fs::symlink_status( legacy ) ) && fs::read_symlink( legacy ) == victim,
@@ -240,7 +240,7 @@ namespace
 		}
 		const auto completePermissions = fs::status(target).permissions();
 		fs::permissions(target, fs::perms::owner_read);
-		Check( EntityTemplates::EnsureDefaultTextureFile() == target.string() && readBytes() == complete,
+		Check( EntityTemplates::EnsureDefaultTextureFile() == target.generic_string() && readBytes() == complete,
 			"thumbnail cache: complete read-only PNG is reused without rewriting" );
 		fs::permissions(target, completePermissions);
 
@@ -248,7 +248,7 @@ namespace
 			std::ofstream truncated( target, std::ios::binary | std::ios::trunc );
 			truncated.write( complete.data(), 16 );
 		}
-		Check( EntityTemplates::EnsureDefaultTextureFile() == target.string() && readBytes() == complete,
+		Check( EntityTemplates::EnsureDefaultTextureFile() == target.generic_string() && readBytes() == complete,
 			"thumbnail cache: truncated nonempty cache is replaced with the complete default PNG" );
 		// Equal-length foreign contents must also be rejected. This includes
 		// unsigned PNG signature bytes, avoiding signed-char comparison bugs.
@@ -258,7 +258,7 @@ namespace
 			std::ofstream changed( target, std::ios::binary | std::ios::trunc );
 			changed.write( foreign.data(), static_cast<std::streamsize>( foreign.size() ) );
 		}
-		Check( EntityTemplates::EnsureDefaultTextureFile() == target.string() && readBytes() == complete,
+		Check( EntityTemplates::EnsureDefaultTextureFile() == target.generic_string() && readBytes() == complete,
 			"thumbnail cache: equal-length foreign contents are replaced" );
 #ifndef _WIN32
 		const fs::path unsafeRoot = scratch / "unsafe_root";

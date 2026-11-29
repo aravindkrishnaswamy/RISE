@@ -52,6 +52,7 @@
 #include <iostream>
 #include <string>
 #include <fstream>
+#include "TestTempDir.h"
 #include <cstdio>
 #include <cmath>
 #include <atomic>
@@ -208,7 +209,7 @@ static unsigned char ExpectedChannel( double linear )
 static void TestUniformColorFlat()
 {
 	std::cout << "Test 1: uniformcolor_painter preview is flat and matches the documented encode..." << std::endl;
-	const char* tmp = "painterpreview_flat.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_flat.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -239,7 +240,7 @@ static void TestUniformColorFlat()
 static void TestPerlinVariesDeterministic()
 {
 	std::cout << "Test 2: perlin3d_painter preview varies spatially and is deterministic..." << std::endl;
-	const char* tmp = "painterpreview_perlin.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_perlin.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -268,7 +269,7 @@ static void TestPerlinVariesDeterministic()
 static void TestExpressionDefStages()
 {
 	std::cout << "Test 3: expression_painter def-stage preview differs from final; scalar auto-range is pinned..." << std::endl;
-	const char* tmp = "painterpreview_expr.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_expr.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -321,7 +322,7 @@ static void TestExpressionDefStages()
 static void TestRampStrip()
 {
 	std::cout << "Test 4: ramp_painter gradient strip matches its stop colours at the knots..." << std::endl;
-	const char* tmp = "painterpreview_ramp.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_ramp.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -378,7 +379,7 @@ static void TestRampStrip()
 static void TestRefusals()
 {
 	std::cout << "Test 5: clean refusals for unknown names, bad def indices, wrong painter kinds, bad dims..." << std::endl;
-	const char* tmp = "painterpreview_refusals.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_refusals.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -439,7 +440,7 @@ static void TestRefusals()
 static void TestFlatScalarDefStageIsUniformGray()
 {
 	std::cout << "Test 5b: a constant (flat) scalar def stage auto-ranges to uniform mid-gray, not divide-by-zero..." << std::endl;
-	const char* tmp = "painterpreview_flatdef.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_flatdef.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -472,7 +473,7 @@ static void TestFlatScalarDefStageIsUniformGray()
 static void TestVec3DefStageShowsTrueTriple()
 {
 	std::cout << "Test 5c: a vec3-typed def stage's preview shows the true (R,G,B), not a scalar broadcast..." << std::endl;
-	const char* tmp = "painterpreview_vec3def.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_vec3def.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -513,7 +514,7 @@ static void TestVec3DefStageShowsTrueTriple()
 static void TestPerChannelScalarPreviewIsJointlyRangedRGB()
 {
 	std::cout << "Test 5d: a vec3-typed scalar_painter{expression} previews as a jointly-auto-ranged RGB triple..." << std::endl;
-	const char* tmp = "painterpreview_perchannel.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_perchannel.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -599,7 +600,7 @@ static void TestPerChannelScalarPreviewIsJointlyRangedRGB()
 static void TestHighFrequencyNoiseBodyIsNotFlat()
 {
 	std::cout << "Test 8: a high-frequency fbm(P*820) body previews with real structure, not a uniform square..." << std::endl;
-	const char* tmp = "painterpreview_hifreq.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_hifreq.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -668,7 +669,7 @@ public:
 static void TestEvaluationBudgetDecimatesLargeRequests()
 {
 	std::cout << "Test 5e: a 2048x2048 preview request is decimated to the sample budget, not evaluated pixel-for-pixel..." << std::endl;
-	const char* tmp = "painterpreview_budget.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_budget.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) return;
@@ -787,7 +788,7 @@ static bool RunWatchdogged( const std::string& what, unsigned int timeoutMs, con
 static void TestConcurrencyRefusal()
 {
 	std::cout << "Test 6: PainterPreview REFUSES (does not wedge) while a render owns the scene..." << std::endl;
-	const char* tmp = "painterpreview_concurrency.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_concurrency.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	{ std::ofstream o( tmp, std::ios::binary ); o << kLiveScene; }
 
 	auto gate = std::make_shared<CanaryGate>();
@@ -889,7 +890,7 @@ static void TestConcurrencyRefusal()
 static void TestCAbiSmoke()
 {
 	std::cout << "Test 7: RISE_API_SceneEditController_PainterPreview fills a caller buffer..." << std::endl;
-	const char* tmp = "painterpreview_cabi.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_cabi.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	Job* j = LoadScene( kHeadlessScene, tmp );
 	Check( j != nullptr, "headless fixture scene loads" );
 	if( !j ) { return; }

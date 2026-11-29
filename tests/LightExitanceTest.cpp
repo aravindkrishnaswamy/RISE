@@ -24,7 +24,7 @@
 
 #include <iostream>
 #include <cmath>
-#include <cassert>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -36,6 +36,17 @@
 #include "../src/Library/Lights/SpotLight.h"
 #include "../src/Library/Lights/DirectionalLight.h"
 #include "../src/Library/Lights/AmbientLight.h"
+
+namespace {
+int gAssertFailures = 0;
+void TestAssert(bool cond, const char* expr, int line) {
+    if (!cond) {
+        ++gAssertFailures;
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+    }
+}
+}
+#define TEST_CHECK(cond) TestAssert(static_cast<bool>(cond), #cond, __LINE__)
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -188,19 +199,19 @@ static void TestPointLight()
 	const RISEPel exitance = light.radiantExitance();
 	const RISEPel quadExitance = QuadratureConeExitance( light, PI / 2.0, PI );
 
-	assert( CheckRelative( quadExitance[0], exitance[0], 1e-10, "PointLight R" ) );
-	assert( CheckRelative( quadExitance[1], exitance[1], 1e-10, "PointLight G" ) );
-	assert( CheckRelative( quadExitance[2], exitance[2], 1e-10, "PointLight B" ) );
+	TEST_CHECK( CheckRelative( quadExitance[0], exitance[0], 1e-10, "PointLight R" ) );
+	TEST_CHECK( CheckRelative( quadExitance[1], exitance[1], 1e-10, "PointLight G" ) );
+	TEST_CHECK( CheckRelative( quadExitance[2], exitance[2], 1e-10, "PointLight B" ) );
 
 	// Verify analytical value: exitance = color * energy * 4pi
 	const RISEPel expected = color * energy * FOUR_PI;
-	assert( CheckRelative( exitance[0], expected[0], 1e-10, "PointLight analytical R" ) );
-	assert( CheckRelative( exitance[1], expected[1], 1e-10, "PointLight analytical G" ) );
-	assert( CheckRelative( exitance[2], expected[2], 1e-10, "PointLight analytical B" ) );
+	TEST_CHECK( CheckRelative( exitance[0], expected[0], 1e-10, "PointLight analytical R" ) );
+	TEST_CHECK( CheckRelative( exitance[1], expected[1], 1e-10, "PointLight analytical G" ) );
+	TEST_CHECK( CheckRelative( exitance[2], expected[2], 1e-10, "PointLight analytical B" ) );
 
 	// pdfDirection should integrate to 1
 	const double pdfInt = QuadratureConePdfIntegral( light, PI / 2.0, PI );
-	assert( CheckRelative( pdfInt, 1.0, 1e-10, "PointLight PDF integral" ) );
+	TEST_CHECK( CheckRelative( pdfInt, 1.0, 1e-10, "PointLight PDF integral" ) );
 
 	std::cout << "  exitance:   (" << exitance[0] << ", " << exitance[1] << ", " << exitance[2] << ")" << std::endl;
 	std::cout << "  quad check: (" << quadExitance[0] << ", " << quadExitance[1] << ", " << quadExitance[2] << ")" << std::endl;
@@ -230,14 +241,14 @@ static void TestSpotLight( const Scalar innerDeg, const Scalar outerDeg )
 	std::cout << "  exitance:   (" << exitance[0] << ", " << exitance[1] << ", " << exitance[2] << ")" << std::endl;
 	std::cout << "  quad check: (" << quadExitance[0] << ", " << quadExitance[1] << ", " << quadExitance[2] << ")" << std::endl;
 
-	assert( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight R" ) );
-	assert( CheckRelative( quadExitance[1], exitance[1], QUAD_TOL, "SpotLight G" ) );
-	assert( CheckRelative( quadExitance[2], exitance[2], QUAD_TOL, "SpotLight B" ) );
+	TEST_CHECK( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight R" ) );
+	TEST_CHECK( CheckRelative( quadExitance[1], exitance[1], QUAD_TOL, "SpotLight G" ) );
+	TEST_CHECK( CheckRelative( quadExitance[2], exitance[2], QUAD_TOL, "SpotLight B" ) );
 
 	// pdfDirection should integrate to 1
 	const double pdfInt = QuadratureConePdfIntegral( light, inner / 2.0, outer / 2.0 );
 	std::cout << "  PDF integral: " << pdfInt << std::endl;
-	assert( CheckRelative( pdfInt, 1.0, 1e-10, "SpotLight PDF integral" ) );
+	TEST_CHECK( CheckRelative( pdfInt, 1.0, 1e-10, "SpotLight PDF integral" ) );
 
 	// All photons should land within the outer half-cone
 	const Scalar halfOuter = outer / 2.0;
@@ -258,7 +269,7 @@ static void TestSpotLight( const Scalar innerDeg, const Scalar outerDeg )
 		std::cout << "  FAIL: " << outsideCone << "/" << gPhotonSamples
 				  << " photons outside outer cone" << std::endl;
 	}
-	assert( outsideCone == 0 );
+	TEST_CHECK( outsideCone == 0 );
 
 	std::cout << "TestSpotLight (inner=" << innerDeg << " outer=" << outerDeg << ") passed!" << std::endl;
 
@@ -284,7 +295,7 @@ static void TestSpotLightDegenerateCases()
 
 		std::cout << "  inner==outer=30deg: exitance=" << exitance[0]
 				  << " expected=" << expected[0] << std::endl;
-		assert( CheckRelative( exitance[0], expected[0], 1e-10, "SpotLight inner==outer" ) );
+		TEST_CHECK( CheckRelative( exitance[0], expected[0], 1e-10, "SpotLight inner==outer" ) );
 		pLight->release();
 	}
 
@@ -299,7 +310,7 @@ static void TestSpotLightDegenerateCases()
 
 		std::cout << "  narrow (2/5): exitance=" << exitance[0]
 				  << " quad=" << quadExitance[0] << std::endl;
-		assert( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight narrow" ) );
+		TEST_CHECK( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight narrow" ) );
 		pLight->release();
 	}
 
@@ -314,7 +325,7 @@ static void TestSpotLightDegenerateCases()
 
 		std::cout << "  wide (60/120): exitance=" << exitance[0]
 				  << " quad=" << quadExitance[0] << std::endl;
-		assert( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight wide" ) );
+		TEST_CHECK( CheckRelative( quadExitance[0], exitance[0], QUAD_TOL, "SpotLight wide" ) );
 		pLight->release();
 	}
 
@@ -330,7 +341,7 @@ static void TestDirectionalLight()
 	DirectionalLight* pLight = new DirectionalLight( 100.0, RISEPel( 1, 1, 1 ), Vector3( 0, -1, 0 ) );
 
 	const RISEPel exitance = pLight->radiantExitance();
-	assert( exitance[0] == 0 && exitance[1] == 0 && exitance[2] == 0 );
+	TEST_CHECK( exitance[0] == 0 && exitance[1] == 0 && exitance[2] == 0 );
 
 	std::cout << "TestDirectionalLight passed!" << std::endl;
 	pLight->release();
@@ -344,7 +355,7 @@ static void TestAmbientLight()
 	AmbientLight* pLight = new AmbientLight( 10.0, RISEPel( 0.5, 0.5, 0.5 ) );
 
 	const RISEPel exitance = pLight->radiantExitance();
-	assert( exitance[0] == 0 && exitance[1] == 0 && exitance[2] == 0 );
+	TEST_CHECK( exitance[0] == 0 && exitance[1] == 0 && exitance[2] == 0 );
 
 	std::cout << "TestAmbientLight passed!" << std::endl;
 	pLight->release();
@@ -385,9 +396,9 @@ static void TestPhotonPowerWeighting( const char* label, ILightPriv& light )
 	std::cout << "  radiantExitance:    (" << exitance[0] << ", " << exitance[1] << ", " << exitance[2] << ")" << std::endl;
 	std::cout << "  avg photon weight:  (" << avgPower[0] << ", " << avgPower[1] << ", " << avgPower[2] << ")" << std::endl;
 
-	assert( CheckRelative( avgPower[0], exitance[0], EXITANCE_TOL, "PhotonWeight R" ) );
-	assert( CheckRelative( avgPower[1], exitance[1], EXITANCE_TOL, "PhotonWeight G" ) );
-	assert( CheckRelative( avgPower[2], exitance[2], EXITANCE_TOL, "PhotonWeight B" ) );
+	TEST_CHECK( CheckRelative( avgPower[0], exitance[0], EXITANCE_TOL, "PhotonWeight R" ) );
+	TEST_CHECK( CheckRelative( avgPower[1], exitance[1], EXITANCE_TOL, "PhotonWeight G" ) );
+	TEST_CHECK( CheckRelative( avgPower[2], exitance[2], EXITANCE_TOL, "PhotonWeight B" ) );
 
 	std::cout << "TestPhotonPowerWeighting (" << label << ") passed!" << std::endl;
 }
@@ -462,5 +473,5 @@ int main( int argc, char** argv )
 
 	std::cout << std::endl;
 	std::cout << "=== All LightExitanceTest tests passed! ===" << std::endl;
-	return 0;
+	return gAssertFailures ? 1 : 0;
 }

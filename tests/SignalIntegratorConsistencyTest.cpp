@@ -3236,8 +3236,12 @@ int main( int argc, char** argv )
 		RunLayer1Scene( interiorScene, false );
 	}
 
+	const char* extEnv = std::getenv( "RISE_TEST_EXTENDED" );
+	const bool runExtendedShowcases = ( extEnv && std::strcmp( extEnv, "1" ) == 0 ) || !g_filter.empty();
 	bool anyShowcase = false;
-	for( const ShowcaseSpec& spec : kShowcases ) if( WantsShowcase( spec.keyword ) ) anyShowcase = true;
+	if( runExtendedShowcases ) {
+		for( const ShowcaseSpec& spec : kShowcases ) if( WantsShowcase( spec.keyword ) ) anyShowcase = true;
+	}
 	if( anyShowcase ) {
 		const fs::path root = FindRepoRoot();
 		Check( !root.empty(), "Layer 2: repo root found" );

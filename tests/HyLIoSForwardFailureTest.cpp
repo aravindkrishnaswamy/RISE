@@ -9,6 +9,8 @@ ParticleOverlapResult ClassifyProlateOverlap(const ProlateParticle&,const Prolat
 #define main transport_test_main
 #include "HyLIoSForwardTransportTest.cpp"
 #undef main
+using namespace RISE::HyLIoS;
+using namespace Suite_HyLIoSForwardTransportTest;
 int main(){try {
  for(auto policy:{ForwardPlacementPolicy::FixedEventDiagnosticV1,ForwardPlacementPolicy::NullCollisionPlacementV1})
  for(auto postScatter:{ForwardPostScatterPolicy::DiagnosticRetainParticleV1,ForwardPostScatterPolicy::DiscardAfterScatterV1})

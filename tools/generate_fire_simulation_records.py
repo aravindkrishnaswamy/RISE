@@ -84,7 +84,10 @@ METHANE_ELEMENTS = ("C", "H", "O", "N")
 
 
 def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    data = path.read_bytes()
+    if path.suffix == ".json":
+        data = data.replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def require_source_digest(path: Path, source_id: str) -> str:

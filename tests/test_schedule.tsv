@@ -31,65 +31,71 @@
 # The runner's summary lists tests that kept more cores busy than their
 # slots; give such a test a wide:N entry.  A new test that checks a timing
 # belongs here as exclusive.
-BeautyMomentsTest	pool	1	Scheduling estimate; deterministic numerical contracts, no renderer or timing assertion
-BeautyMomentsRasterizerTest	pool	1	Scheduling estimate; direct IntegratePixel trials, no image render or timing assertion
+AbiAndCodeInvariantsTest	pool	6	IJob ABI manifest, provenance ratchet, and core code invariants
 AgentChunkCrudTest	wide:3	52	FinishElement MaterialLook studio renders (~2.1-3 cores)
 AgentEvalLiveTransportTest	pool	7
-AgentFixBlendScaleTest	wide:5	4	4.2 cores (measured)
+AgentJsonLifetimeTest	pool	1	Scheduling estimate; process teardown controls
+AgentJsonLocaleTest	pool	2	Scheduling estimate; locale isolated to standalone process
 AgentLiveCommitTest	pool	7
 AgentLoopbackHttpTest	exclusive	2	wall-clock deadlines (300 ms request budget)
+AgentMaterialVerbsSuiteTest	wide:5	4	4.2 cores (measured)
 AgentObjectMapTest	pool	5
 AgentRenderAnchorTest	pool	17
 AgentRenderAsyncTest	exclusive	11	wall-clock deadlines (stop/cancel waits)
 AgentSkillsTest	wide:2	3	trimmed 48x48 snippet renders
 AgentViewModeRenderTest	wide:2	12	1.7 cores (measured)
-AlphaEmitterNormalizationTest	pool	5
-AlphaIntersectionTransportTest	pool	9
+AlphaTransportSuite	pool	14
 AnimationProgressTest	wide:5	3	4.0 cores (measured)
 AutoRasterizerTest	pool	8
-BDPTDepthCapMISTest	pool	25
-BDPTGuidedContinuationTest	pool	8
+BDPTContractSuiteTest	pool	53
 BDPTStrategyBalanceTest	single	194	one render thread so 10 tests share cores cleanly
-BDPTZeroExitanceBSSRDFTest	pool	6
+BeautyMomentsSuiteTest	pool	2	Scheduling estimate; deterministic numerical contracts, no renderer or timing assertion
 BidirectionalTextureFootprintParityTest	wide:7	18	128x96 renders (PT 64 spp, BDPT and VCM 1024 spp), 6.05 cores mean (112 s user / 18.5 s real; seconds measured alone on an idle machine, peak window not measured)
+BlenderBridgeViewportTest	pool	115	Interactive viewport session render/serialization suite (measured ~115 s on Windows)
+BuildParityTest	pool	6	Cross-platform build-project parity, PCH, and Win32 portability scan
 CallbackOutputRenderScopeTest	wide:5	2	4.7 cores (measured)
-ClothRigidPrimitiveTest	pool	90	one core (M9: analytic bodies two-way coupled to cloth with body-body contact; implicit Gauss-Seidel sub-iterations)
-ClothSolverTest	pool	7
-ClothValidationTest	pool	40	one core (m3a.9 added the air-drag cases and a fifth material record: estimated from 25; 113 s measured beside the full fast tier on a loaded machine)
+ClothSuiteTest	pool	137	one core (M9 rigid coupling 90 + solver 7 + validation 40; m3a.9 added the air-drag cases and a fifth material record)
 CompositeEnergyConservationTest	pool	8
-ConnectionTypeSplitTest	pool	14
-CstDeriveGoldenTest	pool	22
+CstDeriveAndResolverSuiteTest	pool	22
 DoubleSidedEmitterTest	pool	5
 EntityTemplatesTest	pool	11
 EnvLightBalanceTest	pool	7
+EnvironmentSamplerDomainTest	pool	2
 ExteriorIndexInvarianceTest	pool	136
 FabricMaterialChunkTest	pool	5
 FabricRenderTest	pool	11
-FileRasterizerOutputShimTest	exclusive	1	timing windows (concurrent file writers)
 FireCPUBackendTest	exclusive	50	CPU fire solver steps on up to 8 threads (saturates the cores)
 FireCPUMetalAgreementTest	exclusive	30	Metal fire solver steps against CPU fire steps (Metal/CPU agreement)
 FireSequenceTest	exclusive	0	not measured here (needs OpenVDB); Metal fire solver steps
 FireSimulationSolverTest	pool	31
 FireSolverTest	exclusive	200	Metal fire solver steps (rise-sim bake, stop and resume of a tier-6 window)
-GGXHemisphericalAlbedoTest	pool	9
 GeometryPanelJumpTest	exclusive	1	timing windows (30 ms negative windows)
 GradedIndexInteriorFactorTest	pool	13
 HairBSDFTest	pool	24
-HairRenderTest	pool	10
+HyLIoSAdjointAndSourceSuiteTest	pool	8	Scheduling estimate; P6b radiometric preflight and calibrated spectral radiance
+HyLIoSAngularLineageTest	pool	3
+HyLIoSComplexLayoutTest	pool	30
+HyLIoSForwardFailureTest	pool	2
+HyLIoSForwardTransportTest	pool	9
+HyLIoSGeometrySumTest	pool	2
+HyLIoSIntegrationTest	pool	5	Scheduling estimate; HyLIoS P5 material integration, CST, and capability guards
+HyLIoSLocalBakeTest	pool	2	Scheduling estimate; bounded synthetic bake and artifact controls
+HyLIoSLocalResponseSuiteTest	pool	5	Scheduling estimate; pure angular numeric core, no renderer or timing assertion
+HyLIoSMeasurementStatisticsTest	pool	2
+HyLIoSOpticsSuiteTest	pool	4
+HyLIoSParticleGeometrySuiteTest	pool	4
+HyLIoSResolvedExperimentTest	pool	2	Scheduling estimate; deterministic resolver and driver controls
+HyLIoSSlabTransportTest	pool	2
+HyLIoSSpatialTest	pool	5	Scheduling estimate; P7 nonlocal spatial skin domains and iterative PT continuation
+HyperspectralOutputTest	pool	5	Scheduling estimate; P6b EXR output, JSON manifest, checkpoint resume, CST chunk
 IORStackSeedingRegressionTest	wide:3	7	2.5 cores (measured)
 InfinitePlaneLuminaireTest	pool	5
 IntermediateCompositionTest	wide:3	2	2.7 cores (measured)
 LayeredWhiteFurnaceTest	pool	8
 LiquidClothCouplingTest	wide:4	47	about 1.5 cores mean (solver pools of 8 and 4 threads; m7f added the large-sag membrane, the pinned bag and the rotation check; m7l the thin layers, 47 s measured beside another suite)
-LiquidMeshBodyTest	wide:3	7	about 2 cores mean (8-thread pool; measured alone)
-LiquidPhysicsValidationTest	wide:3	50	about 3 cores mean (8-thread pool; small grids serial in the viscous solve; measured alone)
-LiquidRigidTest	wide:5	8	5 cores mean (38 s cpu / 7.5 s real, solver pools of 8-16 threads; measured alone)
-LiquidRigidValidationTest	wide:3	35	2.9 cores mean (102 s cpu / 35 s real, 8-thread pool; measured alone)
-LiquidSheetTest	wide:4	17	about 3.4 cores mean (solver pools of 8 threads; measured alone)
-LiquidSheetViscosityTest	pool	5	one core (its grids are below the viscous solve's pool threshold; m7m: viscosity with sheets and the 3-D momentum audit, 4.6 s measured beside another suite)
-LiquidSolverTest	wide:3	20	2.2 cores mean (44 s cpu / 20 s real, solver pool of 16 threads; measured alone)
-LiquidSourceTest	wide:2	40	about 1.2 cores mean (8-thread pools on 24^3-32^3 grids; M9: inflow sources and drains)
-LiquidValidationTest	wide:4	34	3.6 cores mean (124 s user / 34 s real, 8-thread pool; measured alone)
+LiquidCoreSuiteTest	wide:4	101	about 2 cores mean (8-thread pool; measured alone)
+LiquidPhysicsAndRigidSuiteTest	wide:5	93	about 3 cores mean (8-thread pool; small grids serial in the viscous solve; measured alone)
+LiquidSheetSuiteTest	wide:4	22	about 3.4 cores mean (solver pools of 8 threads; measured alone)
 LuminarySamplerAreaTest	wide:4	19	multi-threaded renders (D/F/P)
 MLTMutationScheduleTest	pool	7
 MediumEnclosureConnectibilityTest	single	204	one render thread so 10 tests share cores cleanly
@@ -100,69 +106,38 @@ OpenSheetHalfSpaceSeedingTest	pool	10
 OpenSheetIndexConventionTest	pool	26
 PTGuidingMISPartitionTest	pool	15
 PathTracingThermalEmissionTest	pool	7
+PhysicalLightSpectrumTest	pool	2
 RadiometricPrimitivesTest	pool	10	Scheduling estimate; scalar primitive checks, no renderer or timing assertion
 RandomWalkFogEnergyTest	pool	50
 RefractiveRadianceScalingTest	single	78	one render thread so 10 tests share cores cleanly
-SMSDomainReplayTest	pool	11
+SMSDomainReplaySuiteTest	pool	11
 SMSExtendedHWSSTest	pool	70
 SMSExtendedPartitionTest	pool	49
 SMSExtendedReferenceTest	pool	51
 SMSMediumAnchorTest	pool	173
 SMSMediumTransmittanceTest	pool	9
 SPFPdfConsistencyTest	pool	13
-SSSBoundaryFurnaceTest	pool	22
+SSSBoundarySuiteTest	pool	30
 SSSContactContinuationTest	pool	8
 SSSExteriorIndexInvarianceTest	pool	50
-SSSHWSSCompanionTest	pool	8
 SceneEditorCancelRestartTest	exclusive	2	timing window (sleep-paced drag counts)
 SheenDirectionalAlbedoTest	pool	5
 SignalEmitterRecordTest	pool	17
 SignalIntegratorConsistencyTest	pool	19
+SimulationBakeManagerTest	exclusive	45	Spawns background worker processes and checks live GPU/CPU scheduling and checkpointing
 SimulationGoldenCacheTest	pool	1	M8 committed cross-platform golden cache (CPU only)
-SourceHygieneTest	pool	12
-SpectralOnlyEmitterTest	pool	96
-SpectralPainterScaleTest	pool	14
-SpectralSplatIntegralNormalizationTest	pool	5
+SimulationSceneSuiteTest	exclusive	25	Live playback recording completion and seal checks sensitive to CPU saturation
+SimulationViewportTest	exclusive	12	Checks >=30 published frames in 3 s wall-clock playback window
+SpectralDomainSuiteTest	pool	21
 ThreadPoolExceptionSafetyTest	exclusive	1	timing window (2 ms settle)
 TimeIndexedMotionBlurTest	wide:4	10	multi-core child renders
-TranslucentLobeConsistencyTest	pool	5
+TranslucentSPFSuiteTest	pool	5
 TransparentShadowPartitionTest	pool	12
 UnlistedEmitterWeightTest	pool	9
 VCMStrategyBalanceTest	single	55	one render thread so 10 tests share cores cleanly
-VCMVolumeMergeTest	pool	62
+VCMVolumeMergeSuiteTest	pool	62
 ViewportPaneSchedulerTest	exclusive	28	timing windows (130 ms settle waits)
 VolumeAbsorptionAttenuationTest	pool	19
 VolumeEnvFurnaceTest	pool	10
 WeaveGapShadowTransmittanceTest	pool	34
 WetTextureDetailRenderTest	wide:2	1	1.9 cores (measured)
-HyLIoSOpticalDataTest	pool	2
-HyLIoSOpticsTest	pool	2
-HyLIoSSlabTransportTest	pool	2
-HyLIoSForwardTransportTest	pool	2
-HyLIoSForwardDirectionPrecisionTest	pool	2
-HyLIoSForwardFailureTest	pool	2
-HyLIoSParticleGeometryTest	pool	2
-HyLIoSGeometrySumTest	pool	2
-HyLIoSParticleOverlapTest	pool	2
-PhysicalLightSpectrumTest	pool	2
-SpectralSourceDomainTest	pool	2
-HyLIoSComplexLayoutTest	pool	30
-HyLIoSComplexForwardTransportTest	pool	5
-HyLIoSSurfaceBoundaryTest	pool	3
-HyLIoSLocalResponseTest	pool	2	Scheduling estimate; pure angular numeric core, no renderer or timing assertion
-HyLIoSLocalResponseAssetTest	pool	3	Scheduling estimate; bounded asset codec and atomic IO controls
-HyLIoSMeasurementStatisticsTest	pool	2
-EnvironmentSamplerDomainTest	pool	2
-HyLIoSAngularLineageTest	pool	3
-HyLIoSCoupledAngularLineageTest	pool	3	Scheduling estimate; deterministic support-certificate controls
-HyLIoSResolvedExperimentTest	pool	2	Scheduling estimate; deterministic resolver and driver controls
-AgentJsonLocaleTest	pool	2	Scheduling estimate; locale isolated to standalone process
-AgentJsonLifetimeTest	pool	1	Scheduling estimate; process teardown controls
-HyLIoSLocalBakeTest	pool	2	Scheduling estimate; bounded synthetic bake and artifact controls
-HyLIoSLocalBakeAllocationTest	pool	2	Scheduling estimate; bounded synthetic bake and artifact controls
-HyLIoSIntegrationTest	pool	5	Scheduling estimate; HyLIoS P5 material integration, CST, and capability guards
-HyLIoSSpectralTest	pool	5	Scheduling estimate; HyLIoS P5 NM vs HWSS per-lane spectral transport
-HyLIoSSourceAndFilmTest	pool	5	Scheduling estimate; P6b radiometric preflight and calibrated spectral radiance
-HyperspectralOutputTest	pool	5	Scheduling estimate; P6b EXR output, JSON manifest, checkpoint resume, CST chunk
-HyLIoSAdjointTest	pool	3	Scheduling estimate; P4/P7 reciprocal dielectric boundary reciprocity and sampling
-HyLIoSSpatialTest	pool	5	Scheduling estimate; P7 nonlocal spatial skin domains and iterative PT continuation

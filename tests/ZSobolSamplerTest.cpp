@@ -239,6 +239,12 @@ static void TestComplementarySamples()
 
 	std::cout << "  4x4 grid, 8 SPP — Std L2*: " << stdDisc8
 		<< ", ZSobol L2*: " << zDisc8 << "\n";
+	if( !std::isfinite( zDisc8 ) || zDisc8 > stdDisc8 * 2.0 )
+	{
+		std::cerr << "  FAIL: 8-SPP ZSobol discrepancy (" << zDisc8
+			<< ") is more than 2x worse than standard Sobol (" << stdDisc8 << ")\n";
+		exit( 1 );
+	}
 
 	std::cout << "  Passed!\n";
 }
@@ -281,14 +287,21 @@ static void TestPhaseBudgeting()
 		exit( 1 );
 	}
 
-	// Different streams should (almost certainly) differ
-	sampler.StartStream( 1 );
-	Scalar v1 = sampler.Get1D();
-
-	if( v0a == v1 )
+	// Different streams must produce distinct sequences across multiple draws
+	int streamDiffs = 0;
+	for( int i = 0; i < 8; ++i ) {
+		sampler.StartStream( 0 );
+		for( int k = 0; k < i; ++k ) (void)sampler.Get1D();
+		const Scalar s0 = sampler.Get1D();
+		sampler.StartStream( 1 );
+		for( int k = 0; k < i; ++k ) (void)sampler.Get1D();
+		const Scalar s1 = sampler.Get1D();
+		if( s0 != s1 ) ++streamDiffs;
+	}
+	if( streamDiffs == 0 )
 	{
-		std::cerr << "  WARNING: Stream 0 and stream 1 produced same value "
-			<< "(extremely unlikely)\n";
+		std::cerr << "  FAIL: Stream 0 and stream 1 produced identical sequences\n";
+		exit( 1 );
 	}
 
 	std::cout << "  HasFixedDimensionBudget() == true: OK\n";

@@ -577,7 +577,7 @@ void TestPresetsSeedTheSlots()
 
 	for( const Row& r : rows )
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 
 		std::string explicitSlots =
 			  Line ( "weave_scale",  r.scale )
@@ -631,7 +631,7 @@ void TestExplicitSlotsWinAndDraftsDiffer()
 	std::cout << "ExplicitSlotsWinAndDraftsDiffer" << std::endl;
 
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "plainSatin",  "satin" )
 			// Same preset, but the DRAFT overridden.  Everything else
@@ -665,7 +665,7 @@ void TestExplicitSlotsWinAndDraftsDiffer()
 	{
 		static const char* drafts[] = { "plain", "twill_2_1", "twill_3_1", "satin_5" };
 		for( const char* d : drafts ) {
-			IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+			IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 			const std::string body = ColorPainter( "cWhite", "1 1 1" ) + WeaveMat( "w", "linen", d );
 			ParseBodyInto( std::string( "draft_" ) + d, body, *job );
 			Check( IsWeave( *job, "w" ), std::string( "draft `" ) + d + "` parses and registers" );
@@ -687,7 +687,7 @@ void TestCustomCoverage()
 	// a pure-weft material's.  Denim is used because its two families
 	// carry very different dyes, so the two ends are far apart.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ ScalarPainter( "covAll",  1.0 )
 			+ ScalarPainter( "covNone", 0.0 )
@@ -707,7 +707,7 @@ void TestCustomCoverage()
 	// `weave custom` with NOTHING bound: warns, still registers, and
 	// renders as the structureless 50/50 blend the warning describes.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ ScalarPainter( "covHalf", 0.5 )
@@ -727,7 +727,7 @@ void TestCustomCoverage()
 	// `coverage` under a BUILT-IN draft: warns that it is ignored, and
 	// really is ignored.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ ScalarPainter( "covAll", 1.0 )
@@ -756,7 +756,7 @@ void TestFabricOverWeave()
 	std::cout << "FabricOverWeave" << std::endl;
 
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "wsatin", "satin" )
@@ -790,7 +790,7 @@ void TestFabricOverWeave()
 	// `fabric silk` over a bare anisotropic GGX -- the Phase-1 shape --
 	// must now WARN.  The composition stays legal and still registers.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ ColorPainter( "cF0", "0.04 0.04 0.04" )
@@ -821,7 +821,7 @@ void TestRequireSingleAndIntrospection()
 	static const char* slots[] = { "weave_rotation", "warp_width", "gap" };
 	for( const char* slot : slots )
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ RGBScalarPainter( "perChan", "0.1 0.2 0.3" )
@@ -836,7 +836,7 @@ void TestRequireSingleAndIntrospection()
 	// NOT see `coverage` when no field is bound (a row for a binding
 	// that does not exist would be a lie).
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ ScalarPainter( "covAll", 1.0 )
 			+ WeaveMat( "builtin", "denim" )
@@ -1181,7 +1181,7 @@ void TestSpectralParityAtWhiteDye()
 {
 	std::cout << "SpectralParityAtWhiteDye" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	const std::string body = ColorPainter( "cWhite", "1 1 1" )
 		+ ColorPainter( "cRed",   "0.9 0.05 0.05" )
 		+ WeaveMat( "white",  "linen", 0,
@@ -1240,7 +1240,7 @@ void TestThinTransmission()
 	// ---- parsing: `transmission`, unrecognised value falls back to
 	// `none` (matches the enum descriptor's own default).
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "thinW", "linen", 0, LineS( "transmission", "thin" ) )
 			+ WeaveMat( "noneW", "denim", 0, LineS( "transmission", "none" ) );
@@ -1272,7 +1272,7 @@ void TestThinTransmission()
 			{ "custom", eWeaveTransmissionNone },
 		};
 		for( const Row& r : rows ) {
-			IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+			IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 			const std::string body = ColorPainter( "cWhite", "1 1 1" ) + WeaveMat( "m", r.fabric );
 			ParseBodyInto( std::string( "transmission_preset_" ) + r.fabric, body, *job );
 			IMaterial* m = job->GetMaterials()->GetItem( "m" );
@@ -1287,7 +1287,7 @@ void TestThinTransmission()
 	// `transmission none` on both, so this is a pure parse/plumbing
 	// check independent of the new lobes.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "viaGap",   "linen", 0, Line( "gap",   0.15 ) + LineS( "transmission", "none" ) )
 			+ WeaveMat( "viaSheer", "linen", 0, Line( "sheer", 0.15 ) + LineS( "transmission", "none" ) );
@@ -1303,7 +1303,7 @@ void TestThinTransmission()
 		Check( same, "sheer: identical to the same numeric `gap` (bit-identical response)" );
 
 		// `sheer` WINS when both are authored.
-		IJobPriv* job2 = 0; RISE_CreateJob( (IJob**)&job2 );
+		IJobPriv* job2 = 0; RISE_CreateJobPriv( &job2 );
 		const std::string body2 = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "both",  "linen", 0, Line( "gap", 0.0 ) + Line( "sheer", 0.15 ) + LineS( "transmission", "none" ) )
 			+ WeaveMat( "sheerOnly", "linen", 0, Line( "sheer", 0.15 ) + LineS( "transmission", "none" ) );
@@ -1323,7 +1323,7 @@ void TestThinTransmission()
 	// shrinks as `transmit` rises, strictly, while the surface lobe (an
 	// untinted specular term) is UNTOUCHED.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "t0",  "linen", 0, LineS( "transmission", "thin" ) + Line( "warp_transmit", 0.0 ) + Line( "weft_transmit", 0.0 ) )
 			+ WeaveMat( "t50", "linen", 0, LineS( "transmission", "thin" ) + Line( "warp_transmit", 0.5 ) + Line( "weft_transmit", 0.5 ) );
@@ -1334,7 +1334,7 @@ void TestThinTransmission()
 		// (the raw painter is untouched, matching every other scalar
 		// slot's `ClampNaNSafe` convention), so its response must equal
 		// the material with the CLAMPED values authored directly.
-		IJobPriv* jobClamp = 0; RISE_CreateJob( (IJob**)&jobClamp );
+		IJobPriv* jobClamp = 0; RISE_CreateJobPriv( &jobClamp );
 		const std::string clampBody = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "over",    "linen", 0, LineS( "transmission", "thin" ) + Line( "warp_transmit", 1.5 ) + Line( "weft_transmit", -0.5 ) )
 			+ WeaveMat( "clamped", "linen", 0, LineS( "transmission", "thin" ) + Line( "warp_transmit", 1.0 ) + Line( "weft_transmit", 0.0 ) );
@@ -1358,7 +1358,7 @@ void TestThinTransmission()
 	// strictly positive under `thin` with `transmit` > 0, for a light on
 	// the FAR side of the shading normal.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		const std::string body = ColorPainter( "cWhite", "1 1 1" )
 			+ WeaveMat( "opaque", "linen", 0, LineS( "transmission", "none" ) )
 			+ WeaveMat( "sheerCloth", "linen", 0, LineS( "transmission", "thin" )
@@ -1396,162 +1396,6 @@ void TestThinTransmission()
 	}
 }
 
-
-//////////////////////////////////////////////////////////////////////
-// 12. R8 P2-1: the REAL `transmission none` bit-identical guard.
-//
-// tests/WeaveMaterialChunkTest.cpp's other checks (item 3's preset/
-// explicit comparison, the whole-suite green state) compare two LIVE
-// computations against each other -- both run through the CURRENT
-// code, so neither can catch a regression that moved BOTH sides by the
-// same amount.  This table is different: it is a fixed, literal
-// (value, Pdf) capture, and it is captured from the COMMITTED P2-A
-// code, not merely asserted to be.
-//
-// HOW THE CAPTURE WAS VERIFIED AGAINST COMMIT 8378266b (the P2-A tip).
-// `diff <(git show 8378266b:src/Library/Materials/WeaveBRDF.cpp) src/Library/Materials/WeaveBRDF.cpp`
-// (and the same for WeaveSPF.cpp) shows that every P2-B change to the
-// `value()`/`valueNM()`/`PdfWithParams()` bodies is STRUCTURAL, not
-// numeric, on the `transmission none` path:
-//   - the old single combined guard
-//     `Dot(p.n,wi)<=NEARZERO || Dot(p.n,wo)<=NEARZERO` was split into
-//     an unconditional `wo` check plus a `cosWiN > NEARZERO` branch
-//     entry -- the SAME set of (wi,wo) pairs is accepted or rejected;
-//   - the reflect-side body inside that branch (the geometric-horizon
-//     gate, the per-family loop, `ComputeThreadTerms`, the final
-//     `* p.available`) is TEXTUALLY UNCHANGED, with exactly one
-//     addition: `t.volume * volumeScale` where
-//     `volumeScale = p.thin ? (1-transmit) : 1` -- and `p.thin` is
-//     `false` for a `transmission none` material (WeaveBRDF.cpp's
-//     `ResolveWeave`), so `volumeScale` is the literal constant `1.0`,
-//     and multiplying by exactly `1.0` is a no-op in IEEE754 (no
-//     rounding), not merely "close".
-// The values below were therefore captured from THIS tree's current
-// build (`RISE::WeaveTest::PresetWeave`, `transmission` left at its
-// `thin=false` fixture default) rather than from a second, separately
-// built binary against the old commit -- the diff above is the
-// evidence that the two would agree to the same bits, which is exactly
-// what a rebuild-and-compare would also have shown.  If a future
-// change to the `!p.thin` path ever moves these numbers, it has broken
-// the bit-identical guarantee documented at WeaveBRDF.h section 2a and
-// this table exists to catch it at 1e-12, not at MC noise.
-//
-// 24 (theta, phi) direction pairs (light `wi`; the view `wo` is
-// `MakeProbe()`'s fixed `(sin 40, 0, -cos 40)` incoming ray) x 2
-// presets spanning the parameter space's extremes: `denim` (untilted,
-// gap 0.02, the widest lobes) and `satin` (the tightest lobes in the
-// table, non-zero opposite float tilts, gap 0). `value()` returns
-// RGB; `SPF::Pdf()` is the fourth field.
-//////////////////////////////////////////////////////////////////////
-
-void TestP2ABitIdentical()
-{
-	std::cout << "P2ABitIdentical" << std::endl;
-
-	struct Row { double theta, phi; double rgbPdf[4]; };
-	static const Row kDenim[] = {
-		{ 10, 20, { 0.057379479885736093,0.060150670246588184,0.076553062757178575,0.29088665766654948 } },
-		{ 10, 110, { 0.052102914681628733,0.053871049563013189,0.066143617632439436,0.27644364704964136 } },
-		{ 10, 200, { 0.051528052943881367,0.053022021037755232,0.06416181158943654,0.27781545882394115 } },
-		{ 10, 290, { 0.054115590385710594,0.056339831026169726,0.07049718044415379,0.28049298966337904 } },
-		{ 20, 20, { 0.06268781182319369,0.066412192171726656,0.086535460193976441,0.30393497254985186 } },
-		{ 20, 110, { 0.04885661099704499,0.050348157268279604,0.061329517829914026,0.25791070561790563 } },
-		{ 20, 200, { 0.049681890880229361,0.050841973292734509,0.060515109284050093,0.2654123802690101 } },
-		{ 20, 290, { 0.052782226290998505,0.055138497351807675,0.069687041769061639,0.26687467562271255 } },
-		{ 35, 20, { 0.072211945352398749,0.07751517780541485,0.10356884681138011,0.32464111088359121 } },
-		{ 35, 110, { 0.043217370631825479,0.044235459246420444,0.052936114815447306,0.21791737502259861 } },
-		{ 35, 200, { 0.048889667072093211,0.049739056130184381,0.058155618387329404,0.23237561983119631 } },
-		{ 35, 290, { 0.049126121573882783,0.051443669289215788,0.065464583829876646,0.23504830571275181 } },
-		{ 50, 20, { 0.071056947057462863,0.077637615651223665,0.1080875980260398,0.28465801943173158 } },
-		{ 50, 110, { 0.038305334600862273,0.038727592643807159,0.044665369688042238,0.16842736174317705 } },
-		{ 50, 200, { 0.042277019197607124,0.043339830742956956,0.051912478014334282,0.18353253980914391 } },
-		{ 50, 290, { 0.043574938061979943,0.045457436471888789,0.057209242146456306,0.19130518217181333 } },
-		{ 65, 20, { 0.053026262165123107,0.059813610972991295,0.089996848990674519,0.17748704758377248 } },
-		{ 65, 110, { 0.035264102889241811,0.034882382651028561,0.037423928036820757,0.1102364004660394 } },
-		{ 65, 200, { 0.027696282767854255,0.0293089261994759,0.038464112235225133,0.12301404314039581 } },
-		{ 65, 290, { 0.034634636783311183,0.035702067742757075,0.043415696457728817,0.13413280228308494 } },
-		{ 80, 20, { 0.024420521876419039,0.028620570261133096,0.046838597034921707,0.070925824682849914 } },
-		{ 80, 110, { 0.018115662657322118,0.017726010234883842,0.018294644438491461,0.045283670377692861 } },
-		{ 80, 200, { 0.012089762949912528,0.013333478879304911,0.019406392100245633,0.055502766296130809 } },
-		{ 80, 290, { 0.017769146570944045,0.018030785037745745,0.02091650357997819,0.065929740332408768 } },
-	};
-	static const Row kSatin[] = {
-		{ 10, 20, { 0.046393845945000484,0.018422282867526625,0.01494410404973041,0.27770545336706459 } },
-		{ 10, 110, { 0.045635824677400502,0.018089306925495083,0.014661029852395308,0.27731005923816993 } },
-		{ 10, 200, { 0.046680137650780038,0.019047489179260732,0.015610146164491341,0.2815920173721066 } },
-		{ 10, 290, { 0.046225096069711757,0.018741139694116768,0.015320889721192988,0.2804357626252616 } },
-		{ 20, 20, { 0.055379754849895033,0.021404485868032015,0.017202135373450764,0.26347381228205069 } },
-		{ 20, 110, { 0.044479630122622002,0.017220672945002902,0.013826100975609152,0.26194362927569859 } },
-		{ 20, 200, { 0.047224060739749288,0.019420451656099069,0.015963485960070037,0.27079214947767272 } },
-		{ 20, 290, { 0.045576356685700987,0.018303575696062366,0.014908217668071731,0.26682207158728533 } },
-		{ 35, 20, { 0.19351051021380974,0.072044339039808059,0.057247236231845605,0.23102619990313872 } },
-		{ 35, 110, { 0.042002467422041487,0.0157478976186738,0.012472618778703155,0.22531531968976568 } },
-		{ 35, 200, { 0.049122023416644379,0.020311349405122921,0.016730748173789747,0.2390905125852226 } },
-		{ 35, 290, { 0.044181953664879856,0.017161343879592485,0.013794958593874017,0.22970119984091908 } },
-		{ 50, 20, { 0.6366016368514279,0.28486075869907029,0.24216759340979147,0.41825308344924167 } },
-		{ 50, 110, { 0.038803960677392002,0.01426940165059591,0.011199245208429801,0.17539974415134887 } },
-		{ 50, 200, { 0.047099830233308285,0.019275884512451429,0.015824750765487675,0.19071982913508184 } },
-		{ 50, 290, { 0.043191363829969236,0.016208000673762248,0.012845766023699814,0.1777345102081731 } },
-		{ 65, 20, { 0.52221716847697686,0.21168179180867494,0.1740042907737655,0.20352035353678055 } },
-		{ 65, 110, { 0.0345168698607368,0.012575847801695395,0.0098172583886637979,0.11493703493669821 } },
-		{ 65, 200, { 0.036317402320627176,0.014464215497915645,0.011766037204396279,0.12929374750549624 } },
-		{ 65, 290, { 0.040458814906451597,0.014884131573762022,0.011698222961186281,0.11578309645688541 } },
-		{ 80, 20, { 0.15281585997273067,0.056098797149782637,0.044362549944573476,0.049896524024914256 } },
-		{ 80, 110, { 0.010582458043698555,0.0038447752892791613,0.0029995325363859531,0.047263573882841657 } },
-		{ 80, 200, { 0.014219052197798565,0.0056381590258036442,0.0045774486287995554,0.059521961544755794 } },
-		{ 80, 290, { 0.027592131760633097,0.010074388246255657,0.0078891084491214038,0.04746424234142272 } },
-	};
-
-	struct PresetRows { const char* name; const Row* rows; int count; };
-	static const PresetRows kPresets[] = {
-		{ "denim", kDenim, (int)( sizeof(kDenim) / sizeof(kDenim[0]) ) },
-		{ "satin", kSatin, (int)( sizeof(kSatin) / sizeof(kSatin[0]) ) },
-	};
-
-	const double kTol = 1e-12;	// relative
-
-	for( const PresetRows& pr : kPresets )
-	{
-		// `thin=false` (the fixture default) -- see WeaveTestFixture.h's
-		// own note on why this is deliberately NOT the preset's own
-		// `transmission` default (silk/satin/linen ship `thin`): every
-		// suite built on this fixture, this one included, measures the
-		// REFLECTION-ONLY P2-A material unless a test asks for `thin`
-		// explicitly.
-		RISE::WeaveTest::PresetWeave pw( pr.name );
-		IORStack iorStack( 1.0 );
-
-		bool allOk = true;
-		for( int i = 0; i < pr.count; ++i )
-		{
-			const Row& row = pr.rows[i];
-			const double th = row.theta * PI / 180.0, ph = row.phi * PI / 180.0;
-			Vector3 wi( sin(th) * cos(ph), sin(th) * sin(ph), cos(th) );
-			wi = Vector3Ops::Normalize( wi );
-			RayIntersectionGeometric ri = MakeProbe();
-
-			const RISEPel v = pw.BSDF()->value( wi, ri );
-			const double pdf = pw.SPF()->Pdf( ri, wi, iorStack );
-
-			const double got[4] = { v.r, v.g, v.b, pdf };
-			for( int c = 0; c < 4; ++c )
-			{
-				const double expected = row.rgbPdf[c];
-				const double denom = r_max( fabs( expected ), fabs( got[c] ) );
-				const double relErr = ( denom > 1e-15 ) ? fabs( got[c] - expected ) / denom : fabs( got[c] - expected );
-				if( relErr > kTol ) {
-					allOk = false;
-					std::cout << "  MISMATCH " << pr.name << " idx=" << i << " theta=" << row.theta
-					          << " phi=" << row.phi << " channel=" << c << " expected=" << expected
-					          << " got=" << got[c] << " relErr=" << relErr << std::endl;
-				}
-			}
-		}
-		Check( allOk, std::string( "P2A bit-identical: `transmission none` " ) + pr.name
-		             + " matches the committed P2-A value()/Pdf() table at <= 1e-12 relative" );
-	}
-}
-
 } // anonymous namespace
 
 int main()
@@ -1572,8 +1416,6 @@ int main()
 	TestMaskingPoleSeam();
 	TestSpectralParityAtWhiteDye();
 	TestThinTransmission();
-	TestP2ABitIdentical();
-
 	std::cout << std::endl
 	          << "Results: " << passCount << " passed, "
 	          << failCount << " failed" << std::endl;

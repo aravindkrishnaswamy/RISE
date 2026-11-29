@@ -354,6 +354,7 @@ namespace RISE
 		/// each other through it (BDPTIntegrator::MISWeight).  0 elsewhere.
 		Scalar					passThroughProb;
 		Scalar					mediumIOR;		///< Top-of-stack IOR seen at this vertex before scattering
+		Scalar					enclosingIOR;	///< Enclosing medium IOR below current object when insideObject==true (equals mediumIOR when outside)
 		bool					insideObject;	///< True if the current object was already in the IOR stack
 		/// DL-341 review round 2 (2026-10-02): the hit's SURFACE-IDENTITY
 		/// flags (RayIntersectionGeometric's own docs), mirrored so that
@@ -483,6 +484,7 @@ namespace RISE
 		bssrdfExitCos( 0 ),
 		passThroughProb( 0 ),
 		mediumIOR( 1.0 ),
+		enclosingIOR( 1.0 ),
 		insideObject( false ),
 		bGeomNormalOrientedToRay( false ),
 		bGeomNormalRayDerived( false ),

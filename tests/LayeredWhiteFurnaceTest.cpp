@@ -1310,7 +1310,7 @@ int main()
 	// (immediately above) with a coat_normal bound, tilted 5 degrees
 	// off the surface normal in the world +Y direction -- the same
 	// canonical-fallback-ONB tangent-space encoding
-	// `tests/BlenderBridgeCoatNormalTest.cpp`'s own money test uses
+	// `tests/BlenderBridgeMaterialsTest.cpp`'s CoatNormal money test uses
 	// (`MakeIntersection`'s `ri.onb.CreateFromW(0,0,1)` gives the SAME
 	// U=(-1,0,0)/V=(0,-1,0)/W=(0,0,1) basis that test's own
 	// fallback-frame comment derives from).  A normal perturbation is a

@@ -428,31 +428,8 @@ int main()
 	CheckRatio( "VCM spectral vs PT spectral, same scene, camera OUTSIDE", encSpRef,
 		RenderMeanRepeated( Scene( kVCMSpectral, enclosed ), "VCM spectral         ", 4 ), 0.88, 1.12 );
 
-	// MONEY ROWS (DL-247).  A THIN global medium (albedo 0.8) with no
-	// shell -- see the header for why the medium is thin and how the band
-	// was measured.  Each reference is rendered ONCE and shared by its rows.
-	const std::string global = SceneBody( false, 0.1, 0.4, 0.5, 2.3 );
-	const double kLo = 0.86, kHi = 1.14;
-
-	std::cout << "DL-247 global medium, references:" << std::endl;
-	const double ptRef   = RenderMeanRepeated( Scene( kPT64, global ), "PT pel reference     ", 6 );
-	const double ptSpRef = RenderMeanRepeated( Scene( kPTSpectral64, global ), "PT spectral reference", 6 );
-
-	std::cout << "Testing BDPT vs PT, GLOBAL medium" << std::endl;
-	CheckRatio( "BDPT vs PT, GLOBAL medium", ptRef,
-		RenderMeanRepeated( Scene( kBDPT64, global ), "BDPT                 ", 4 ), kLo, kHi );
-
-	std::cout << "Testing VCM vs PT, GLOBAL medium" << std::endl;
-	CheckRatio( "VCM vs PT, GLOBAL medium", ptRef,
-		RenderMeanRepeated( Scene( kVCM64, global ), "VCM                  ", 4 ), kLo, kHi );
-
-	std::cout << "Testing BDPT spectral vs PT spectral, GLOBAL medium" << std::endl;
-	CheckRatio( "BDPT spectral vs PT spectral, GLOBAL medium", ptSpRef,
-		RenderMeanRepeated( Scene( kBDPTSpectral64, global ), "BDPT spectral        ", 4 ), kLo, kHi );
-
-	std::cout << "Testing VCM spectral vs PT spectral, GLOBAL medium" << std::endl;
-	CheckRatio( "VCM spectral vs PT spectral, GLOBAL medium", ptSpRef,
-		RenderMeanRepeated( Scene( kVCMSpectral64, global ), "VCM spectral         ", 4 ), kLo, kHi );
+	// DL-247 global-medium parity across PT/BDPT/VCM (Pel + Spectral) is covered
+	// by MediumInsideOutsideInvariantTest; this suite focuses on the enclosed shell.
 
 	std::cout << std::endl;
 	std::cout << passCount << " passed, " << failCount << " failed" << std::endl;

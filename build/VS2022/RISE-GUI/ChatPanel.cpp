@@ -316,7 +316,7 @@ namespace
     // three sites in AgentRpc.cpp that emit `retriable` at all).
     // Checked BEFORE parsing the response so a multi-megabyte
     // read_image result is never JSON-parsed twice.
-    // tests/SourceHygieneTest.cpp derives this set from IsProposeSafeVerb
+    // tests/AbiAndCodeInvariantsTest.cpp derives this set from IsProposeSafeVerb
     // and fails if the two drift.
     bool isRetriableEditVerb(const std::string& name)
     {
@@ -2168,7 +2168,7 @@ void ChatPanel::rebuildTranscriptWidgets()
     // its ChatViewModel keeps an append-only display array, so nothing
     // changes on screen and it keeps showing turns the model can no longer
     // see -- amnesia indistinguishable from a model defect, which is
-    // arguably the worse of the two.  SourceHygieneTest guards both.
+    // arguably the worse of the two.  AbiAndCodeInvariantsTest guards both.
     // NO-SKILLS NOTICE (Mac parity: ChatViewModel.sceneOpened's .notice
     // row).  A skill-less agent is a degraded product, and it used to be
     // invisible everywhere -- the empty index just omits the system

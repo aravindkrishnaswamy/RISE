@@ -166,7 +166,8 @@ namespace RISE
 			}
 
 			if( vertex.insideObject ) {
-				stack = IORStack( 1.0 );
+				const Scalar extIOR = ( vertex.enclosingIOR > 0.0 ) ? vertex.enclosingIOR : Scalar( 1.0 );
+				stack = IORStack( extIOR );
 				stack.SetCurrentObject( vertex.pObject );
 				stack.push( vertex.mediumIOR );
 			} else {
@@ -455,6 +456,63 @@ namespace RISE
 
 			inline const IORStack& Stack() const { return m_stack; }
 
+			//! Returns the IORStack matching the side from which `wi`
+			//! (pointing away from the surface) arrives at `m_vertex`.
+			//! Forward queries reuse `m_stack`; reverse queries arriving from
+			//! the opposite side of a closed refractive solid (e.g. `pdfRev`
+			//! after rough-dielectric refraction in BDPT/VCM) flip object
+			//! membership so `ISPF::Pdf` computes the reverse-direction
+			//! Fresnel/Jacobian with `1/eta` instead of `eta`.
+			//! Precondition: `RecordFor(wi)` has already aimed `m_ri.ray`.
+			inline const IORStack& StackFor( const Vector3& wi, const Scalar nm = 0 )
+			{
+				if( !m_vertex.pObject || m_vertex.bProvablyNoInterior ||
+					!m_vertex.pMaterial || !m_vertex.pMaterial->ScattersFullSphere() ) {
+					return m_stack;
+				}
+				const Scalar gDot = Vector3Ops::Dot( m_vertex.geomNormal, wi );
+				const Scalar forwardSign = m_vertex.bGeomNormalOpposesArrival ? Scalar( 1 ) : Scalar( -1 );
+				if( gDot * forwardSign >= Scalar( 0 ) ) {
+					return m_stack;
+				}
+				const Scalar extIOR = ( m_vertex.enclosingIOR > 0.0 ) ? m_vertex.enclosingIOR : Scalar( 1.0 );
+				if( nm > 0 ) {
+					const SpecularInfo si = m_vertex.pMaterial->GetSpecularInfoNM( m_ri, m_stack, nm );
+					if( !si.valid || !si.canRefract || si.ior <= 0.0 ) {
+						return m_stack;
+					}
+					if( m_vertex.insideObject ) {
+						m_revStack = IORStack( extIOR );
+						m_revStack.SetCurrentObject( m_vertex.pObject );
+					} else {
+						m_revStack = IORStack( m_vertex.mediumIOR > 0.0 ? m_vertex.mediumIOR : Scalar( 1.0 ) );
+						m_revStack.SetCurrentObject( m_vertex.pObject );
+						m_revStack.push( si.ior );
+					}
+					return m_revStack;
+				}
+				if( !m_revStackBuilt ) {
+					m_revStackBuilt = true;
+					const SpecularInfo si = m_vertex.pMaterial->GetSpecularInfo( m_ri, m_stack );
+					if( !si.valid || !si.canRefract || si.ior <= 0.0 ) {
+						m_revStackValid = false;
+						return m_stack;
+					}
+					m_revStackValid = true;
+					if( m_vertex.insideObject ) {
+						// Forward arrival was inside `pObject`; opposite side is the enclosing exterior medium.
+						m_revStack = IORStack( extIOR );
+						m_revStack.SetCurrentObject( m_vertex.pObject );
+					} else {
+						// Forward arrival was exterior (`mediumIOR`); opposite side is inside `pObject`.
+						m_revStack = IORStack( m_vertex.mediumIOR > 0.0 ? m_vertex.mediumIOR : Scalar( 1.0 ) );
+						m_revStack.SetCurrentObject( m_vertex.pObject );
+						m_revStack.push( si.ior );
+					}
+				}
+				return m_revStackValid ? m_revStack : m_stack;
+			}
+
 		private:
 			// Non-copyable: it holds a reference and a heavy record, and
 			// every use is a short-lived local.
@@ -464,8 +522,11 @@ namespace RISE
 			const BDPTVertex&			m_vertex;
 			RayIntersectionGeometric	m_ri;
 			IORStack					m_stack;
+			IORStack					m_revStack{ 1.0 };
 			const ISPF*					m_pSPF;
 			bool						m_built;
+			bool						m_revStackBuilt = false;
+			bool						m_revStackValid = false;
 		};
 
 		//////////////////////////////////////////////////////////////////////
@@ -522,8 +583,12 @@ namespace RISE
 				return 0;
 			}
 
-			// Negate wi to get toward-surface direction for ri.ray.Dir()
-			return pSPF->Pdf( ctx.RecordFor( wi ), wo, ctx.Stack() );
+			// Negate wi to get toward-surface direction for ri.ray.Dir().
+			// Sequence RecordFor before StackFor so m_ri.ray is aimed before
+			// GetSpecularInfo queries it.
+			const RayIntersectionGeometric& ri = ctx.RecordFor( wi );
+			const IORStack& stack = ctx.StackFor( wi );
+			return pSPF->Pdf( ri, wo, stack );
 		}
 
 		/// Evaluates the SPF sampling PDF at a path vertex.
@@ -658,7 +723,9 @@ namespace RISE
 				return 0;
 			}
 
-			return pSPF->PdfNM( ctx.RecordFor( wi ), wo, nm, ctx.Stack() );
+			const RayIntersectionGeometric& ri = ctx.RecordFor( wi );
+			const IORStack& stack = ctx.StackFor( wi, nm );
+			return pSPF->PdfNM( ri, wo, nm, stack );
 		}
 
 		/// Evaluates the SPF sampling PDF at a vertex for a single wavelength.

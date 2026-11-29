@@ -181,27 +181,38 @@ int main(int argc,char** argv)
         std::cout << passCount << " passed, " << failCount << " failed" << std::endl;
         return failCount ? 1 : 0;
     }
-    std::string scene=ReadScene("scenes/Tests/Legacy/fabric_presets.RISEscene");
-    Check(!scene.empty(),"fabric_presets (scenes/Tests/Legacy copy, frozen pixelpel family) loaded");
-    ReplaceFirstChunk(scene,"film","film\n{\n width 32\n height 32\n}");
-    // Legacy pixel family: 64 spp * policy weight 0.1 = 6.4 s/MP,
-    // so Auto must equal an explicitly pinned Balanced render. This
-    // also catches an old timer that happens to choose High on every run.
-    std::string balanced=scene;
-    const auto raster=balanced.find("pixelpel_rasterizer");
-    const auto open=balanced.find('{',raster);
-    Check(open!=std::string::npos,"fabric rasterizer found");
-    if(open==std::string::npos) return 1;
-    balanced.insert(open+1,"\n oidn_quality balanced\n");
+    const std::string baseScene =
+        "RISE ASCII SCENE 7\n"
+        "film\n{\n width 32\n height 32\n}\n"
+        "pinhole_camera\n{\n location 0 0 3\n lookat 0 0 0\n up 0 1 0\n fov 45\n}\n"
+        "uniformcolor_painter\n{\n name pnt_white\n color 0.75 0.72 0.68\n colorspace Rec709RGB_Linear\n}\n"
+        "uniformcolor_painter\n{\n name pnt_emit\n color 1 1 1\n colorspace Rec709RGB_Linear\n}\n"
+        "lambertian_material\n{\n name mat_diff\n reflectance pnt_white\n}\n"
+        "lambertian_luminaire_material\n{\n name mat_light\n exitance pnt_emit\n scale 12.0\n material none\n}\n"
+        "sphere_geometry\n{\n name geo_sphere\n radius 0.8\n}\n"
+        "clippedplane_geometry\n{\n name geo_light\n pta -1.5 2.0 -1.5\n ptb 1.5 2.0 -1.5\n ptc 1.5 2.0 1.5\n ptd -1.5 2.0 1.5\n doublesided FALSE\n}\n"
+        "standard_object\n{\n name obj_sphere\n geometry geo_sphere\n material mat_diff\n}\n"
+        "standard_object\n{\n name obj_light\n geometry geo_light\n material mat_light\n}\n"
+        "standard_shader\n{\n name global\n shaderop DefaultPathTracing\n}\n"
+        "pathtracing_pel_rasterizer\n{\n samples 32\n oidn_denoise TRUE\n}\n";
+    // PT Pel: 32 spp * policy weight 0.2 = 6.4 s/MP -> Balanced bucket [3, 20),
+    // so Auto must equal an explicitly pinned Balanced render regardless of wall clock.
+    std::string scene = baseScene;
+    std::string balanced = scene;
+    const auto raster = balanced.find("pathtracing_pel_rasterizer");
+    const auto open = balanced.find('{', raster);
+    Check(open != std::string::npos, "inline PT rasterizer found");
+    if(open == std::string::npos) return 1;
+    balanced.insert(open + 1, "\n oidn_quality balanced\n");
     g_renderIndex=0;
     const auto reference=Render(balanced,"oidn_balanced");
     Check(reference.ok && reference.mean>0,"pinned Balanced reference finite and lit");
     unsigned long long firstHash=0, firstRaw=0;
     for(unsigned int i=0;i<2;++i) {
         g_renderIndex=0;
-        const auto r=Render(scene,"oidn_auto",(i%2) ? 1500 : 0);
-        Check(r.ok && r.mean>0,"fabric render finite and lit");
-        Check(i%2==0 || r.appliedDelayMs==1500,"slow run exercised the wall-clock perturbation");
+        const auto r=Render(scene,"oidn_auto",(i%2) ? 100 : 0);
+        Check(r.ok && r.mean>0,"inline render finite and lit");
+        Check(i%2==0 || r.appliedDelayMs==100,"slow run exercised the wall-clock perturbation");
         if(i==0) { firstHash=r.hash; firstRaw=r.rawHash; }
         Check(r.rawHash!=1469598103934665603ULL,"pre-denoise raw capture present");
         Check(r.rawHash==firstRaw,"same salted raw input despite wall-clock delay");

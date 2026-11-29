@@ -1994,7 +1994,7 @@ namespace
 	//! and Cycles' estimate is applied at each wavelength, so F(0) = F0 at
 	//! every wavelength.  Sampled every 5 nm over 300-900 nm.  (On the RGB
 	//! path the per-call spectral integration still leaves a residual for
-	//! saturated metals: BlenderBridgeThinFilmDispersionTest pins it.)
+	//! saturated metals: BlenderBridgeMaterialsTest's ThinFilmDispersion sub-suite pins it.)
 	bool register_thin_film_metal_substrate(
 		RISE::IJobPriv& job,
 		const std::string& registerName,

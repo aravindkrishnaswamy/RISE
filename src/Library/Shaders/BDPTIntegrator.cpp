@@ -2740,6 +2740,13 @@ namespace {
 				iorStack.SetCurrentObject( ri.pObject );
 				v.mediumIOR = iorStack.top();
 				v.insideObject = iorStack.containsCurrent();
+				if( v.insideObject ) {
+					IORStack enclosing( iorStack );
+					enclosing.pop();
+					v.enclosingIOR = enclosing.top();
+				} else {
+					v.enclosingIOR = v.mediumIOR;
+				}
 			}
 			GradedIndexMedium::RecordVertex( iorStack, v.pGradedMedium, v.gradedIOR );
 
@@ -7813,6 +7820,13 @@ unsigned int GenerateLightSubpathImpl(
 			iorStack.SetCurrentObject( ri.pObject );
 			v.mediumIOR = iorStack.top();
 			v.insideObject = iorStack.containsCurrent();
+			if( v.insideObject ) {
+				IORStack enclosing( iorStack );
+				enclosing.pop();
+				v.enclosingIOR = enclosing.top();
+			} else {
+				v.enclosingIOR = v.mediumIOR;
+			}
 		}
 		GradedIndexMedium::RecordVertex( iorStack, v.pGradedMedium, v.gradedIOR );
 
