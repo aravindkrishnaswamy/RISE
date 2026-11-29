@@ -5,7 +5,7 @@ RISE ASCII SCENE 7
 #   Idea:           A fire-lit still life.  A pool fire burns in a slate hearth and is the room's only key  #
 #                   light: a yellow-orange flame on a blue base, puffing under a dark smoke column; a silk  #
 #                   pennant rides the plume's updraft out over the flame from an iron rod; a glass of #
-#                   water on a low oak stool catches the flame.  Shown in slow motion.                      #
+#                   water on a low oak stool catches the flame.  Real time, 4 s.                            #
 #   Simulations:    fire.methane (Metal) `fire`, the certified 0.30 m / 33 kW burner with soot (the chosen  #
 #                   look: `methane_soot_yield 0.1`, `soot_radiative_fraction_cap 0.45`,                     #
 #                   `soot_self_absorption 1`: a sooty-fuel look on methane chemistry, about three times     #
@@ -17,17 +17,17 @@ RISE ASCII SCENE 7
 #                   the glass is ordinary light transport from the emitting medium.                         #
 #   Frame:          z up, metres: the fire's own frame (domain 0..2.12 x 0..2.12 x 0..3.26 at tier 6, the   #
 #                   burner centred at x = y = 1.06 on z = 0).  The cloth uses gravity 0 0 -9.81.            #
-#   Time:           the shot is the burner's ignition-pilot phase, fire time 1.0 to 2.06 s (scene t = 0 is  #
-#                   fire time 1.0 s, frame_origin_s): the tall, bright, puffing flame; at 2.1 s the pilot   #
-#                   ends and the flame settles to 0.4-0.5 m, 8-16 times dimmer.  The fire's frames are a    #
-#                   fixed 1/16 s apart and play back at scene time = fire time, so the animation renders    #
-#                   that 1.0625 s as 64 frames (a quarter-speed slow motion at 16 fps playback; between     #
-#                   fire frames the renderer advances the last frame by its velocity), and the pennant is   #
-#                   baked at 60 Hz so each rendered frame has its own cloth state.                          #
+#   Time:           fire time 2.5 to 6.5 s in real time (scene t = 0 is fire time 2.5 s, frame_origin_s),   #
+#                   with the sustained ignition pilot (`pilot_duration 16`): without it the pilot ends at   #
+#                   2.1 s and the flame settles to 0.4-0.5 m, 8-16 times dimmer; with it the bright flame   #
+#                   holds (SIMULATION_FIRE_LOOK.md "Sustained pilot").  The pilot is a non-physical heat    #
+#                   input of about 15 kW (half the fire's own): SYNTHETIC_NON_PREDICTIVE.  The fire's frames#
+#                   are 1/16 s apart; the 96 rendered frames 1/24 s apart (between fire frames the renderer #
+#                   advances the last frame by its velocity); the pennant is baked at 60 Hz.                #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
 #                   simulation_showcase.sh proof substitutes the proof value.                               #
 #   Bake/render:    scripts/simulation_showcase.sh proof|final hearth   (docs/SIMULATION_SHOWCASE.md)        #
-#   showcase:       hero 36 frames 12 20 44 63                                                              #
+#   showcase:       hero 48 frames 12 36 60 84                                                              #
 #                                                                                                           #
 #############################################################################################################
 
@@ -78,8 +78,8 @@ film
 animation_options
 {
 	time_start		0
-	time_end		1.05
-	num_frames		64
+	time_end		3.9583333333
+	num_frames		96
 }
 
 pinhole_camera
@@ -91,15 +91,17 @@ pinhole_camera
 }
 
 #############################################################################################################
-# The fire: tier 6 for the proof, tier 8 for the final; window 1.0 .. 2.07 s of fire time (the pilot phase).
+# The fire: tier 6 for the proof, tier 8 for the final; window 2.5 .. 6.5 s of fire time, the ignition pilot held
+# for the whole window (pilot_duration 16 flow-through times: a SYNTHETIC_NON_PREDICTIVE look aid, not the certified case).
 
 fire_simulation
 {
 	name			fire
 	tier			8		# proof 6
 	mode			fast
-	frame_origin_s	1.0
-	end_time_s		2.07
+	frame_origin_s	2.5
+	end_time_s		6.5
+	pilot_duration	16
 	methane_soot_yield	0.1
 	soot_radiative_fraction_cap	0.45
 	soot_self_absorption	1
@@ -138,7 +140,7 @@ cloth_simulation
 	size_v			0.58
 	vertices_u		19		# proof 13
 	vertices_v		37		# proof 25
-	frames			64
+	frames			241
 	frame_rate		60
 	origin			0.83 1.36 1.42
 	axis_u			1 0 0
@@ -147,7 +149,7 @@ cloth_simulation
 	pin				v0
 	self_collision	TRUE
 	drag_coefficient	0		# the room's air reaches the silk through aerodynamic_drag (drag on the velocity relative to the gas); cloth.shell's still-air default would count it twice
-	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 1.0
+	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 2.5
 }
 
 simulated_mesh_geometry

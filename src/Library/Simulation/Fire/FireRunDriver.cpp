@@ -1904,6 +1904,10 @@ namespace RISE
 			values.structuredError="case_derivation_failure:floor emissivity is invalid";
 			return values;
 		}
+		if(!ApplyPilotDurationOption(authored)){
+			values.structuredError="case_derivation_failure:pilot duration is invalid";
+			return values;
+		}
 		FireCase::RecordV1 caseRecord;
 		const RISECBOR64::Bytes aerosol=AerosolRecord();
 		const RISECBOR64::Bytes chem=SyntheticChemRecord();
@@ -4257,6 +4261,7 @@ namespace RISE
 						centerXIndex[cx]+shape.nx*(centerYIndex[cy]+shape.ny*z);
 						centerlineHeatReleaseW+=packets[center].TotalHeatReleaseWPerM3()*cellVolume/
 							centerSampleCount;}
+				values.runHeatReleaseJ+=stepHeatReleaseW*reaction.deltaTimeS;
 				const double stepEndS=simulationTimeS+reaction.deltaTimeS;
 				// The r271 inert plume never ignites.
 				if(stepEndS>=pilotEndS&&!values.ignitedDuringPilot&&!FireCase::InertPlumeSelected()) {

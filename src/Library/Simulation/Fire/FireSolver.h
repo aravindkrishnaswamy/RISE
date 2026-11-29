@@ -58,6 +58,11 @@ struct FireSolverOptionInfo {
 };
 std::vector<FireSolverOptionInfo> FireSolverOptionInfos();
 
+//! An option that enters the effective parameters (and so the cache key) only when
+//! set: unset, it is left out, so configurations from before it keep their keys
+//! (pilot_duration; the schema's completion leaves it out the same way).
+bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter);
+
 } }
 
 #endif

@@ -84,6 +84,7 @@ namespace RISE
 	const RISECBOR64::Bytes& ProductionBurnerPolicyBytes();
 	const std::string& ProductionBurnerPolicyId();
 	bool ApplyFloorEmissivityOption(FireCase::AuthoredV1& authored);
+	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored);
 	RISECBOR64::Bytes AerosolRecord();
 	RISECBOR64::Bytes SyntheticChemRecord();
 	RISECBOR64::Bytes ManifestBytes( const std::string& firstDigest,

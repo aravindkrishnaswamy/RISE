@@ -286,7 +286,8 @@ void Configuration(const fs::path& root, bool metal)
 		{"limited_momentum_carrier", V::Bool(true), &base}, {"compact_viscous_stencil", V::Bool(true), &base},
 		{"mode", V::String("fast"), &base},
 		{"vreman_zone", V::String("below:16:0.2857"), &compact}, {"near_wall_wale", V::Bool(true), &compact},
-		{"hyper_vreman", V::String("0.5"), &compact}, {"fast_fixed_vcycles", V::Bool(true), &fast}};
+		{"hyper_vreman", V::String("0.5"), &compact}, {"fast_fixed_vcycles", V::Bool(true), &fast},
+		{"pilot_duration", V::String("3"), &base}};
 	const auto names = FireSolverEnvironmentOptions();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
@@ -301,6 +302,26 @@ void Configuration(const fs::path& root, bool metal)
 	bool all = true;
 	for (const auto& n : names) all = all && covered.count(n.first);
 	Check(all && names.size() == changes.size(), "every result-affecting option is covered");
+
+	// The sustained pilot is keyed only when set (every existing configuration keeps its
+	// effective parameters), is not a legacy default, and says what it is.
+	std::string pilotName;   // the parameter name as EFFECTIVE prints it (hex)
+	for (unsigned char c : std::string("pilot_duration")) { char hex[3]; std::snprintf(hex, sizeof hex, "%02x", c); pilotName += hex; }
+	const auto pilot = Configure(root, Window({{"pilot_duration", V::Float(3.0)}}));
+	const auto pilotEnv = Configure(root, Window(), {"RISE_FIRE_PILOT_DURATION=3"});
+	Check(base.effective.find(pilotName) == std::string::npos && pilot.code == 0 &&
+		pilot.effective.find(pilotName) != std::string::npos &&
+		pilot.output.find("NOTE SYNTHETIC_NON_PREDICTIVE: pilot_duration 3") != std::string::npos &&
+		base.output.find("SYNTHETIC_NON_PREDICTIVE") == std::string::npos,
+		"pilot_duration enters the effective parameters only when set, with a SYNTHETIC_NON_PREDICTIVE note",
+		base.output + pilot.output);
+	Check(pilotEnv.code == 0 && pilotEnv.key == base.key && pilotEnv.effective == base.effective,
+		"RISE_FIRE_PILOT_DURATION is not a legacy default (the parameter alone sets the pilot)", pilotEnv.output);
+	const auto pilotOne = Configure(root, Window({{"pilot_duration", V::String("1")}}));
+	const auto pilotInert = Configure(root, Window({{"pilot_duration", V::String("3")}, {"inert_plume", V::Bool(true)}}));
+	Check(pilotOne.code != 0 && pilotInert.code != 0,
+		"pilot_duration 1 (the default is stated by leaving it out) and a pilot on the inert plume are refused",
+		pilotOne.output + pilotInert.output);
 
 	// Environment: workers do not enter the key; legacy values are defaults.
 	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});

@@ -58,6 +58,12 @@ namespace RISE
 			// (FDS ADIABATIC) surface that absorbs optically thin gas emission.
 			bool hasFloorEmissivity=false;
 			double floorEmissivity=0.0;
+			// Sustained ignition pilot (scene option pilot_duration): absent retains canonical
+			// bytes and the one-flow-through pilot. Present (1 < x <= 16) holds the 900 K
+			// burner-rim pilot for x flow-through times: a non-physical heat input, recorded
+			// in the case as SYNTHETIC_NON_PREDICTIVE (docs/SIMULATION_FIRE_LOOK.md).
+			bool hasPilotDurationMultiplier=false;
+			double pilotDurationMultiplier=0.0;
 		};
 
 		//! Deterministically derived r54 physical, grid (nx,ny,nz, cellWidthM in m),
@@ -143,6 +149,8 @@ namespace RISE
 		//! in [-1,1] from a hash of the cell and a 10 ms time bucket, renormalised per layer so the total stays exact.
 		double InertPlumeSeedAmplitude();
 		const double InertPlumeSeedBucketS=0.01;
+		//! Largest authored pilotDurationMultiplier (16 flow-through times, past the 25.2 s case target).
+		const double SustainedPilotMaximumMultiplier=16.0;
 		//! Returns matchedScheduleFlowThroughTimeS when set (r246 top study), else flowThroughTimeS.
 		double ScheduleFlowThroughTimeS(const DerivedV1&);
 		//! Maximum step (s) keeping one pilot ramp step within pilotExpansionVolumeRatioCap (17/16).

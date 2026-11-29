@@ -19,7 +19,7 @@ first. So they get their own folder, `scenes/Showcase/Simulation/`, driven by `s
 | `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | `rendered/showcase/tide/final/tide_denoised0010.png` |
 | `honey` | honey drizzled from a dipper onto stretched linen | viscous liquid + cloth | an inflow source; owned implicit sheet with viscosity | `rendered/showcase/honey/final/honey_denoised0070.png` |
 | `monsoon` | rain fills an awning that spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; drop source and drain | `rendered/showcase/monsoon/final/monsoon_denoised0075.png` |
-| `hearth` | a sooty pool fire in slow motion, a pennant riding its updraft | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0036.png` |
+| `hearth` | a sooty pool fire held bright by a sustained pilot (scene restaged 2026-11-28; final below is the earlier slow-motion cut), a pennant riding its updraft | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0036.png` |
 
 Every solver: cloth (`unveiling`, `conjurer`, `honey`, `monsoon`, `hearth`), rigid (`conjurer`, `tide`, `monsoon`),
 liquid (`tide`, `honey`, `monsoon`), fire (`hearth`). Every coupling: cloth-rigid (`conjurer`), liquid-rigid (`tide`),
@@ -245,7 +245,7 @@ still plain (an environment map or a courtyard set would finish it).
 
 ## hearth (fire + cloth) — final
 
-**Idea.** A fire-lit still life in slow motion. A pool fire burns in a ring of firebrick on a slate floor and is the
+**Idea.** A fire-lit still life (real time since 2026-11-28; slow motion before). A pool fire burns in a ring of firebrick on a slate floor and is the
 room's only key light: a yellow-orange flame on a blue base, puffing, under a dark smoke column. A saffron silk
 pennant, pinned along one edge to an iron rod behind the fire and laid out over the plume, is lifted and tossed by the
 updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
@@ -263,9 +263,12 @@ key light on silk, glass, stool and floor.
 **Honesty.** Yield 0.1 is a sooty-fuel look on methane chemistry: about three times methane's fitted soot, and real
 methane makes far less (the smoke column is not methane's). The tall, bright, puffing flame is the certified burner's
 **ignition-pilot phase**, fire time 1.0-2.06 s; at about 2.1 s the pilot ends and the flame settles to 0.4-0.5 m, 8-16
-times dimmer (SIMULATION_FIRE_LOOK.md, second section).
+times dimmer (SIMULATION_FIRE_LOOK.md, second section). Since 2026-11-28 the scene holds the pilot on (`pilot_duration 16`) and
+shoots fire time 2.5-6.5 s: the pilot is a non-physical heat input of about 15 kW, half the fire's own, recorded as
+`SYNTHETIC_NON_PREDICTIVE` in the case (SIMULATION_FIRE_LOOK.md "Sustained pilot"). It keeps the bright pilot-phase
+flame, not the start-up's tallest tongues.
 
-**Timing: a slow-motion shot inside the pilot phase.** The fire's frames are a fixed 1/16 s apart and play back at
+**Timing (before 2026-11-28): a slow-motion shot inside the pilot phase.** The fire's frames are a fixed 1/16 s apart and play back at
 scene time = fire time (the cache's time map has scale 1; no option changes it, and the frame cadence is fixed), so a
 "higher cache frame rate" is not available. The shot therefore renders scene t = 0-1.05 s (fire time 1.0-2.05 s) as
 64 frames, 1/60 s apart, meant to be played at 16 fps: a quarter-speed slow motion, 4 s on screen. Between fire frames
@@ -284,9 +287,17 @@ set readable, ACES rolls the flame core off); the EXR is the primary output.
 | pennant 2 | laid out level over the plume from a rod behind the fire, 1.45 m up, silk-lightweight (70 g/m²) | the updraft meets its face, but at 1.45 m the hot, thin gas only about balanced its weight: it drooped |
 | pennant 3 | silk chiffon (25 g/m²), 0.46 × 0.58 m, the rod 1.22 m up, saffron colours | proof: lifted and tossed by the puffs, lit warm by the flame below |
 | **pennant 4** | the rod raised to 1.42 m | the tier-8 pilot flame is taller than tier 6's (to about 1.4 m in the biggest puffs): at 1.22 m it licked the silk, which nothing in the model burns |
+| **round 3** (2026-11-28) | `pilot_duration 16`, window 2.5-6.5 s, real time: 96 frames 1/24 s apart (`time_end` 3.958), pennant 241 frames at 60 Hz, `time_offset` 2.5; showcase frames hero 48, 12 36 60 84 | the owner wants the tall flame sustained; the sustained pilot holds the bright flame through 6 s. **Open:** the pennant, laid out for the start-up plume, is folded over the rod by about 4 s and from about 4.5 s hangs limp below it (proof frames 48-84) |
 
 **Proof.** Tier 6 fire, window to 2.07 s, 18 frames: **954 s** (16 min), 1.45 GB RSS; pennant 13 × 25 at 60 Hz: 3 s.
 Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR beside each; pennant 3, rod at 1.22 m).
+**Proof, round 3 (2026-11-28; sustained pilot, window to 6.5 s).** Tier 6 fire, 65 frames from 2.5 s: **2,925 s**
+(49 min) of Metal, 3962 steps, no retries, 1.41 GB RSS; pilot 15.4 kW = 48% of the fire's 31.9 kW at the end; pennant
+13 × 25 at 60 Hz, 241 frames: 16 s, no halving, none unconverged, 470 projected steps. Frames (640 × 360, 32 spp,
+13 s each) `rendered/showcase/hearth/proof/hearth_denoised00{12,36,48,60,84}.png` and the strip
+`hearth_sustained_proof_sheet.png`: a bright yellow flame with a blue rim in every frame; the pennant problem above.
+The tier-8 final bake and the animation are **not** redone (they wait for the new animation-rendering method); the
+final paragraph below is the earlier slow-motion cut.
 
 **Final (measured).** Fire tier 8 (69 × 69 × 106), fast mode, window to 2.07 s, 18 frames: **1,698 s** (28 min) of Metal,
 **2.65 GB** RSS, no retries; pennant 19 × 37 at 60 Hz, 64 frames: 8 s, 0.55 GB, Newton converged every step (no
@@ -294,8 +305,8 @@ halving, none unconverged, no projected steps). Hero (a puff with the pennant li
 spectral, 256 spp, 16 wavelengths → **`rendered/showcase/hearth/final/hearth_denoised0036.png`** (and `.exr`);
 animation 960 × 540, spectral, 32 spp, 64 frames (play at 16 fps for the quarter-speed shot) →
 `rendered/showcase/hearth/final/anim/`. Render times: hero 13 min (793 s), animation 30 min. Improve: the smoke column is dark on a dark wall and
-reads only faintly; the pennant is small in frame; a longer pilot window (or a continuous pilot, solver work) would
-give a longer shot without slow motion.
+reads only faintly; the pennant is small in frame; a longer pilot window would give a longer shot without slow
+motion (done as round 3: `pilot_duration`).
 
 ## Cloth weight and shimmer (2026-11-28)
 
@@ -441,8 +452,10 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
   contact sheets, not by the owner); that the `tide` corner film is a numerical wall jet rather than physics (from its thinness and its
   appearance only at 128 cells); that the `honey` warning at 128 cells comes from the rope's landing (the only impact).
 - **Not done.** A `honey` rope that coils (needs a finer grid
-  than a warning-free bake allowed); a sustained tall flame for `hearth` (solver work: a continuous pilot or a larger
-  burner); the proof frames of `hearth` show the pennant at its earlier 1.22 m rod height.
+  than a warning-free bake allowed); a sustained flame for `hearth` at final quality (the
+  sustained pilot is in and proofed, round 3; the larger certified fire is scoped in SIMULATION_FIRE_LOOK.md, not
+  done); the `hearth` pennant in the steady plume (limp from about 4.5 s); the round-1/2 proof frames of `hearth`
+  show the pennant at its earlier 1.22 m rod height.
 - **Builds.** Proof and final caches were baked with four binary copies (`cc071c604`, `1b4f924db`, `cc746ac42` for
   the M9 scenes, and the fire-version-4 thin-LTO build of `65e4b5838` for `hearth`); non-fire bytes are the same across
   them, but a partial cache resumes only with its own build.

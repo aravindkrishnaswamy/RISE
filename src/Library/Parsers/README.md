@@ -289,7 +289,7 @@ fire_simulation                       # solver fire.methane (case + result-affec
     mode            fast
     backend         metal             # metal (default) | cpu: the experimental CPU backend; keyed only as cpu
     pilot_duration  16                # optional, 1 < x <= 16 flow-through times (16 = whole window): keeps the
-                                      # 900 K ignition pilot on; SYNTHETIC_NON_PREDICTIVE (10-16 kW not from the
+                                      # 900 K ignition pilot on; SYNTHETIC_NON_PREDICTIVE (~15 kW not from the
                                       # fuel, a different case); keyed only when set (docs/SIMULATION_FIRE_LOOK.md)
     frame_origin_s  1.0               # state the window so the scene can key the fire before a bake
     end_time_s      3.0

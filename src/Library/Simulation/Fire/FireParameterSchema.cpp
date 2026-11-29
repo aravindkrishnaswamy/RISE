@@ -42,12 +42,15 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	// M8d: `backend` enters the key only as "cpu" (FireSolver::Configure omits "metal"): left
 	// out, or stated as its default, it is not completed, so every existing fire scene keeps
 	// its key (docs/SIMULATION_SOLVER_CONTRACT.md section 12.4).
+	// pilot_duration enters it only when set (FireSolverOptionKeyedOnlyWhenSet), the same way.
 	V::Members m;
 	for (const auto& member : authored.GetMap())
-		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal"))
+		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
+			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
+				member.second.GetText().empty()))
 			m.push_back(member);
 	for (const auto& p : schema.parameters) {
-		if (p.name == "backend") continue;
+		if (p.name == "backend" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
 		if (authored.Find(p.name)) continue;
 		V value;
 		if (SchemaDefaultValue(p, value)) m.emplace_back(p.name, value);
@@ -138,7 +141,13 @@ ParameterSchema Build()
 		"Enters the cache key only as cpu");
 	  p.values = {"metal", "cpu"}; }
 	for (const FireSolverOptionInfo& o : FireSolverOptionInfos()) {
-		const std::string doc = "Result-affecting fire option (legacy " + o.environment + ")";
+		std::string doc = "Result-affecting fire option (legacy " + o.environment + ")";
+		if (o.parameter == "pilot_duration")
+			doc = "Sustained ignition pilot, in flow-through times (1 = 2.106 s, the certified case's pilot; 1 < x <= 16, "
+				"16 = the whole case window).  Holds the burner-rim ring at 900 K longer: a non-physical heat input of "
+				"about 15 kW at tier 6, half the fire's own (not from the fuel), that keeps the bright pilot-phase flame; labelled "
+				"SYNTHETIC_NON_PREDICTIVE "
+				"and a different case ID.  Unset = the certified pilot; keyed only when set (legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {

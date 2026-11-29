@@ -76,6 +76,19 @@ namespace RISE
 		return true;
 	}
 
+	// The sustained ignition pilot (fire_simulation pilot_duration): identity-bearing like the
+	// floor, applied wherever the floor is. Unset keeps the canonical one-flow-through pilot.
+	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored)
+	{
+		const char* pilotOption=std::getenv("RISE_FIRE_PILOT_DURATION");
+		if(!pilotOption)return true;
+		char* end=nullptr;const double multiplier=std::strtod(pilotOption,&end);
+		if(end==pilotOption||*end!='\0'||!std::isfinite(multiplier)||!(multiplier>1.0)||
+			multiplier>FireCase::SustainedPilotMaximumMultiplier)return false;
+		authored.hasPilotDurationMultiplier=true;authored.pilotDurationMultiplier=multiplier;
+		return true;
+	}
+
 	// Canonical CBOR64 record describing the solid C(gr) soot phase for methane (zero organic yield).
 	RISECBOR64::Bytes AerosolRecord()
 	{
@@ -228,7 +241,8 @@ namespace RISE
 		caseAuthored.radiativeFractionOverride=caseRadiativeFractionOverride;
 		// The production manifest must carry the run's case, floor included;
 		// non-production callers never derive the floor case.
-		if(prescribedProductionBurner&&!ApplyFloorEmissivityOption(caseAuthored))return {};
+		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(caseAuthored)||
+			!ApplyPilotDurationOption(caseAuthored)))return {};
 		FireCase::RecordV1 caseRecord;
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(thermo),RISECBOR64::SHA256Hex(transport),
 			 RISECBOR64::SHA256Hex(opacity),RISECBOR64::SHA256Hex(optics),

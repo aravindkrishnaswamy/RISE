@@ -135,6 +135,8 @@ V Parameters(double tier, bool cpu, bool fast, double endS)
 	if (fast) m.emplace_back("mode", V::String("fast"));
 	// Diagnostic: Metal fast mode with the certified fixed V-cycle count (agreement curve).
 	if (fast && std::getenv("RISE_M8B_FIXED_VCYCLES")) m.emplace_back("fast_fixed_vcycles", V::Bool(true));
+	// The sustained ignition pilot on both backends (its case record, validated on each).
+	if (const char* pilot = std::getenv("RISE_M8B_PILOT_DURATION")) m.emplace_back("pilot_duration", V::String(pilot));
 	return V::MapValue(m);
 }
 
@@ -979,7 +981,12 @@ int main(int argc, char** argv)
 				std::cout << "SKIP: Metal/CPU agreement needs a Metal device (" << capability.structuredError << ")\n";
 			else if (certifiedCurve) Agreement(root, std::atoi(argv[2]), false);
 			else if (fixedCurve) Agreement(root, std::atoi(argv[2]), true, {"RISE_M8B_FIXED_VCYCLES=1"});
-			else Agreement(root, curve ? std::atoi(argv[2]) : kAgreementSteps);
+			else {
+				Agreement(root, curve ? std::atoi(argv[2]) : kAgreementSteps);
+				// pilot_duration 16 (a different, SYNTHETIC_NON_PREDICTIVE case): both backends take it and
+				// agree over the first steps. Its sustained phase (past 2.106 s) is far beyond this test.
+				if (!curve) Agreement(root/"pilot", 3, true, {"RISE_M8B_PILOT_DURATION=16"}, false);
+			}
 		}
 	} catch (const std::exception& e) {
 		++failures;
