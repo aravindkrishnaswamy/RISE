@@ -19,7 +19,7 @@ first. So they get their own folder, `scenes/Showcase/Simulation/`, driven by `s
 | `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | `rendered/showcase/tide/final/tide_denoised0010.png` |
 | `honey` | honey drizzled from a dipper onto stretched linen | viscous liquid + cloth | an inflow source; owned implicit sheet with viscosity | `rendered/showcase/honey/final/honey_denoised0070.png` |
 | `monsoon` | rain fills an awning that spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; drop source and drain | `rendered/showcase/monsoon/final/monsoon_denoised0075.png` |
-| `hearth` | a sooty pool fire held bright by a sustained pilot (scene restaged 2026-11-28; final below is the earlier slow-motion cut), a pennant riding its updraft | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0036.png` |
+| `hearth` | a sooty pool fire held bright by a sustained pilot (real time, restaged 2026-11-28; the earlier slow-motion cut is `final_slowmo_16fps/`), a pennant riding its updraft above the flame | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0048.png` |
 
 Every solver: cloth (`unveiling`, `conjurer`, `honey`, `monsoon`, `hearth`), rigid (`conjurer`, `tide`, `monsoon`),
 liquid (`tide`, `honey`, `monsoon`), fire (`hearth`). Every coupling: cloth-rigid (`conjurer`), liquid-rigid (`tide`),
@@ -301,8 +301,8 @@ still plain (an environment map or a courtyard set would finish it).
 
 **Idea.** A fire-lit still life (real time since 2026-11-28; slow motion before). A pool fire burns in a ring of firebrick on a slate floor and is the
 room's only key light: a yellow-orange flame on a blue base, puffing, under a dark smoke column. A saffron silk
-pennant, pinned along one edge to an iron rod behind the fire and laid out over the plume, is lifted and tossed by the
-updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
+pennant, pinned along its lower edge to an iron rod 1.55 m up and standing in the plume's jet above the flame, is
+tossed by the updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
 light.
 
 **Demonstrates.** fire.methane version 4 (the certified 0.30 m / 33 kW burner, tier 6 proof / tier 8 final, fast mode)
@@ -343,6 +343,7 @@ set readable, ACES rolls the flame core off); the EXR is the primary output.
 | **pennant 4** | the rod raised to 1.42 m | the tier-8 pilot flame is taller than tier 6's (to about 1.4 m in the biggest puffs): at 1.22 m it licked the silk, which nothing in the model burns |
 | **round 3** (2026-11-28) | `pilot_duration 16`, window 2.5-6.5 s, real time: 96 frames 1/24 s apart (`time_end` 3.958), pennant 241 frames at 60 Hz, `time_offset` 2.5; showcase frames hero 48, 12 36 60 84 | the owner wants the tall flame sustained; the sustained pilot holds the bright flame through 6 s; the pennant, laid out for the start-up plume, was folded over the rod by about 1.5 s and from about 2 s of the shot hung limp below it (resolved by the next row) |
 | **pennant 5** (2026-11-28) | a 0.30 x 0.58 m strip, 30 g/m², pinned along its lower edge to a rod 1.15 m up directly over the plume axis (x = y = 1.04), standing up and leaning 30 degrees towards the camera | the sustained plume is a narrow jet (about 4 m/s on the axis, 0.25 m wide, 2-6 m/s with the puffs) that lifts a level sheet 5-25 times its weight: the sheet is thrown over a rod beside the jet (1.36 m from the axis) and then hangs limp outside it, at every density from 25 to 70 g/m² and every rod height from 1.0 to 1.42 m tried. A light strip pinned inside the jet stays up (free edge 1.38-1.70 m, never below the rod, 0.17 m or more clear of the 1000 K gas), leaning either way with the puffs and flicking its tip |
+| **pennant 6** (2026-11-28) | tier-8 fire; a 0.38 x 0.58 m strip, **15 g/m^2**, pinned to a rod **1.55 m** up over the axis, leaning 30 degrees; `substeps 16`, `newton_iterations 100`; camera pulled back and up (`location` 2.12 -1.48 0.40, `lookat` z 1.06, `fov` 50), the rim spot moved up 0.40 m with it, the wall raised to 9 m | at tier 8 the gas above 1000 K reaches 1.39 m (fire time 3.0 s) and the rod at 1.15 m sat in it; the 17 x 31 bake of the 0.30 m, 30 g/m^2 strip stopped at 2.117 s (residual 64 m/s^2). Scratch tests: self-collision off converged, 16 substeps converged, 100 Newton iterations alone failed (16.6); the coordinator's diagnosis: with self-collision on, some self-contact pairs made the multigrid preconditioner set-up fail and the solver fell back to gradient steps, fixed in cloth.shell m3a.10 (block-Jacobi CG fallback): the original 17 x 31 strip then bakes with default settings (88 s, 2376 fallbacks, none unconverged). A rod 0.14 m above the flame holds the silk clear and the jet there (4 m/s, 0.16 m half-width) keeps it up. Tried (bake 36-72 s each, all 241 frames): rod 1.50 m (failed at 2.18 s, residual 0.002), 1.55 m, 1.60 m; widths 0.30, 0.34, 0.38 m; 15, 20, 30, 36, 40 g/m^2 (the heavier the strip, the more it crumples: centreline chord/arc 0.77 at 40 g/m^2, 0.85 at 30, 0.91 at 15) |
 
 **Proof.** Tier 6 fire, window to 2.07 s, 18 frames: **954 s** (16 min), 1.45 GB RSS; pennant 13 × 25 at 60 Hz: 3 s.
 Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR beside each; pennant 3, rod at 1.22 m).
@@ -359,11 +360,21 @@ edge both stay in frame), the silk painters are brighter (warp 0.95 0.55 0.15, w
 back-lights the silk; it reads in frames 12 36 48 60 84 with the flame still the dominant light. Tried and dropped: a
 narrow cone (4 deg inner, power 0.0045: pennant dim again) and a hard 20 deg cone (a visible disc of haze round the pennant).
 **Tier-8 sustained fire bake (final settings, window 2.5-6.5 s, 65 frames):** 5,688 s (95 min) of Metal, 4052 steps,
-2.94 GB RSS, no retries, no solver warnings, pilot 10.3 kW = 33% of 30.7 kW at the end. **Open:** the 17 x 31 pennant bake
-stops at t = 2.12 s ("cloth Newton did not reach its tolerance", residual 64 m/s^2), so the tier-8 final animation has not been
-rendered; and the tier-8 flame reaches higher than tier 6's (1000 K gas inside the pennant's footprint peaks at 1.39 m at
-fire time 3.0 s, against 1.04 m at tier 6), above the rod at 1.15 m and into the silk's lower part.
-The final paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
+2.94 GB RSS, no retries, no solver warnings, pilot 10.3 kW = 33% of 30.7 kW at the end. The tier-8 flame is taller than tier 6's
+(gas above 1000 K up to 1.39 m at fire time 3.0 s, median 0.93 m; SIMULATION_FIRE_LOOK.md "Sustained pilot"), which is why the pennant moved up.
+**Final (2026-11-28, real time, measured).** Fire tier 8, fast mode, `pilot_duration 16`, window 2.5-6.5 s (the bake above, a cache hit:
+key `33c865aaf9a0` unchanged); pennant 19 x 31 (589 vertices) at 60 Hz, 241 frames, rebaked against the cached fire in **54 s**, 0.59 GB (cloth.shell m3a.10; the m3a.9 bake of the same scene has byte-identical frames), Newton
+12,710 iterations, no halving, none unconverged, no projected steps, no block-Jacobi fallbacks. **Clearance** (the cloth's vertices against the cell boxes of the cached
+fire's gas above 1000 K, for each of the 96 rendered frames and the fire frames either side of it): **minimum 0.142 m, mean 0.493 m**; the minimum is the
+rod line against the 1.39 m puff at 0.5 s of the shot. The strip stands the whole shot: 59-88 degrees above horizontal seen from its rod (mean 80), free edge 1.95-2.10 m,
+highest vertex 2.12 m, nothing below the rod, free-edge sway 0.3 m. Hero (frame 48) and frames 12 36 60 84, 1920 x 1080, spectral, 256 spp, 16 wavelengths, OIDN: 16 min 4 s for frame 48 (14.5-25 min for the others, on a shared machine) -> **`rendered/showcase/hearth/final/hearth_denoised0048.png`** (and `.exr`; `hearth_denoised00{12,36,60,84}.png`);
+animation 1920 x 1080, 16 spp (the same samples per frame as the 960 x 540, 64 spp animations), 96 frames, `temporal_filter smooth`, fixed sample pattern: 1 h 38 min -> `rendered/showcase/hearth/final/anim/` and
+**`rendered/showcase/movies/hearth_1080.mp4`** (24 fps, 4 s, the encoding above); contact sheet `rendered/showcase/hearth/final/hearth_contact_sheet.png`.
+Framing: camera `2.12 -1.48 0.40` looking at `1.10 1.12 1.06`, `fov` 50 (the ring and the pennant's 2.12 m top in frame, 14% headroom). The faint
+moonlight casts the rod's and the pennant's shadows on the wall (down and to the left of them); they are physical, part of the look pass, and sit just
+above the flame tip in the hero. The silk's cool halo is the rim spot in the haze. Not done: the silk is not lit from the flame as strongly as the old
+1.15 m rod allowed (it is 1.5-2.1 m up); a larger pennant than 0.38 x 0.58 m would leave the jet.
+The paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
 
 **Final (measured).** Fire tier 8 (69 × 69 × 106), fast mode, window to 2.07 s, 18 frames: **1,698 s** (28 min) of Metal,
 **2.65 GB** RSS, no retries; pennant 19 × 37 at 60 Hz, 64 frames: 8 s, 0.55 GB, Newton converged every step (no
@@ -486,7 +497,7 @@ All on the 16-core machine, binaries of `cc746ac42` (M9) and, for `unveiling` an
 round, `0e911fac8`; liquid bakes with `threads 8`; RSS is `/usr/bin/time -l`'s peak. Every animation is numbered PNG
 frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` and an MP4 in
 `rendered/showcase/movies/` (`ffmpeg -framerate 30 ... -c:v libx264 -pix_fmt yuv420p -crf 16 -preset slow -movflags
-+faststart`; `hearth` at 16 fps); the movies before the cloth-weight round are in `rendered/showcase/movies/previous/`.
++faststart`; `hearth_slowmo_16fps` at 16 fps, `hearth_1080` at 24 fps); the movies before the cloth-weight round are in `rendered/showcase/movies/previous/`.
 
 | Scene | Final simulation | Bake (wall) | Peak RSS | Progress detail | Hero (1920 × 1080, 512 spp) | Animation (960 × 540, 64 spp) |
 |---|---|---|---|---|---|---|
@@ -495,7 +506,9 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
 | `tide` | 128 cells, 121 frames (cache kept; re-rendered 2026-11-28) | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 11 min | 121 frames, 57 min (temporal filter) |
 | `monsoon` | 128 cells, awning 41 × 35, default air, 121 frames (m3a.9) | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
 | `honey` | 96 cells, linen 33 × 33 at 1.0 kg/m², default air, 151 frames (m3a.9) | 3,174 s | 1.17 GB | rotation 0.15%, linearisation 0.16% (the 128-cell bake warned at 1.8%: not shipped) | frame 70, 8 min | 151 frames, 45 min (temporal filter) |
-| `hearth` | fire tier 8, window 1.0-2.07 s, 18 frames; pennant 19 × 37 at 60 Hz | 1,698 s (fire, Metal) + 8 s | 2.65 GB | fire: no retries; pennant: no halving, none unconverged | frame 36, 13 min | 64 frames (32 spp), 30 min |
+| `hearth` | fire tier 8, window 2.5-6.5 s, 65 frames (sustained pilot); pennant 19 × 31 at 60 Hz | 5,688 s (fire, Metal) + 54 s | 2.94 GB | fire: no retries; pennant: no halving, none unconverged; clearance to 1000 K gas 0.142 m min | frame 48, 256 spp, 16 min | 96 frames, 1920 × 1080, 16 spp, 1 h 38 min |
+
+The `hearth` row is the 2026-11-28 real-time restage; the earlier slow-motion cut: fire tier 8, window 1.0-2.07 s, 18 frames, 1,698 s of Metal, 2.65 GB; pennant 19 × 37, 8 s; hero frame 36, 13 min; animation 64 frames (32 spp), 30 min.
 
 ## Tests and the corpus
 
@@ -520,10 +533,8 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
   contact sheets, not by the owner); that the `tide` corner film is a numerical wall jet rather than physics (from its thinness and its
   appearance only at 128 cells); that the `honey` warning at 128 cells comes from the rope's landing (the only impact).
 - **Not done.** A `honey` rope that coils (needs a finer grid
-  than a warning-free bake allowed); a sustained flame for `hearth` at final quality (the
-  sustained pilot is in and proofed, round 3; the larger certified fire is scoped in SIMULATION_FIRE_LOOK.md, not
-  done); the `hearth` pennant in the steady plume (limp from about 4.5 s); the round-1/2 proof frames of `hearth`
-  show the pennant at its earlier 1.22 m rod height.
+  than a warning-free bake allowed); the larger certified fire for `hearth` (scoped in SIMULATION_FIRE_LOOK.md, not
+  done); the round-1/2 proof frames of `hearth` show the pennant at its earlier 1.22 m rod height.
 - **Builds.** Proof and final caches were baked with four binary copies (`cc071c604`, `1b4f924db`, `cc746ac42` for
   the M9 scenes, and the fire-version-4 thin-LTO build of `65e4b5838` for `hearth`); non-fire bytes are the same across
   them, but a partial cache resumes only with its own build.
