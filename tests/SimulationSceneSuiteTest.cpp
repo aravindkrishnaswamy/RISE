@@ -408,6 +408,7 @@ void TestKeySensitivity()
 		{"contact_stiffness", "2e5"}, {"contact_thickness", "0.003"}, {"barrier_stiffness", "2e5"},
 		{"contact_activation", "0.002"}, {"friction", "0.4"}, {"friction_velocity", "0.002"},
 		{"self_collision", "TRUE"}, {"self_friction", "0.4"}, {"pressure", "1"}, {"drag_coefficient", "0.5"}, {"air_density", "1.0"},
+		{"air_model", "normal"}, {"lift_slope", "2.5"}, {"skin_friction", "0.01"}, {"air_viscosity", "2e-5"}, {"added_mass", "0.5"},
 		{"damping", "FALSE"}, {"newton_tolerance", "0.002"}, {"newton_iterations", "20"}, {"cg_tolerance", "1e-5"},
 		{"cg_iterations", "1000"}, {"linear_solver", "pcg"}};
 	const ParameterSchema& schema = ClothParameterSchema();

@@ -718,6 +718,124 @@ CaseResult RunDragSwing(const CaseSettings& settings, double dragCoefficient, do
 	return r;
 }
 
+// ---------------------------------------------------------------- plate air cases (m3a.11)
+
+namespace {
+ModelConfig PlateConfig(const CaseSettings& settings, const AirSettings& air)
+{
+	ModelConfig config;
+	config.material = settings.material;
+	config.gravity = {{0, -Gravity, 0}};
+	config.airModel = AirModel::Plate;
+	config.dragCoefficient = air.dragCoefficient;
+	config.airDensity = air.density;
+	config.airViscosity = air.viscosity;
+	config.liftSlope = air.liftSlope;
+	config.skinFriction = air.skinFriction;
+	config.addedMass = air.addedMass;
+	return config;
+}
+} // namespace
+
+double EdgeOnTerminalSpeed(double sigma, double alpha, double chord, const AirSettings& air, double updraft)
+{
+	// sigma g = rho C_f(U L / nu) U^2 + alpha sigma (U - updraft) (skin friction on both faces on the speed U
+	// relative to the gas, the mass damping on the sheet's own speed); the right side increases with U (C_f U^2
+	// does), so bisection on a bracket doubled from [0, 1] finds the root.
+	const double nu = air.viscosity/air.density;
+	auto residual = [&](double U) {
+		const double cf = air.skinFriction >= 0 ? air.skinFriction : SkinFrictionCoefficient(U*chord/nu);
+		return air.density*cf*U*U + alpha*sigma*(U - updraft) - sigma*Gravity;
+	};
+	double lo = 0, hi = 1;
+	while (residual(hi) < 0 && hi < 1e6) hi *= 2;
+	for (int it = 0; it < 200; ++it) {
+		const double mid = 0.5*(lo + hi);
+		if (residual(mid) < 0) lo = mid; else hi = mid;
+	}
+	return 0.5*(lo + hi);
+}
+
+CaseResult RunPlateFall(const CaseSettings& settings, const AirSettings& air, bool edgeOn)
+{
+	const Material& mat = settings.material;
+	const double size = 0.5, sigma = mat.density, alpha = mat.dampingMass;
+	if (!(air.dragCoefficient > 0 && air.density > 0 && air.viscosity > 0)) return Failed("the plate air cases need air");
+	SheetSpec spec;
+	spec.triangulation = settings.triangulation; spec.bending = settings.bending;
+	spec.sizeU = spec.sizeV = size;
+	spec.verticesU = spec.verticesV = static_cast<std::uint32_t>(settings.resolution + 1);
+	spec.axisU = {{1, 0, 0}};
+	spec.axisV = edgeOn ? V3{{0, 1, 0}} : V3{{0, 0, 1}};
+	spec.origin = {{-0.5*size, 0, -0.5*size}};
+	// Broadside the lift is switched off: with it (and the added mass) a sheet released flat does not keep
+	// falling flat (it cups as its edges, which carry less added mass, lead, then glides off and tumbles: the
+	// falling-leaf behaviour the model is meant to have), so its terminal state is no reference.
+	AirSettings used = air;
+	if (!edgeOn) used.liftSlope = 0;
+	const ModelConfig config = PlateConfig(settings, used);
+	ClothSystem system;
+	std::string error;
+	if (!Build(spec, config, system, error)) return Failed(error);
+	NewtonOptions newton = settings.newton;
+	newton.tolerance = 1e-9*Gravity;
+	CaseResult r;
+	r.resolution = settings.resolution;
+	double reference = 0, dt = 0, T = 0, updraft = 0;
+	if (edgeOn) {
+		// Gravity in the sheet's plane: no normal flow (no normal force, no added mass at work), skin
+		// friction along the fall; the chord along the flow is the sheet's side.  The terminal state is a
+		// fixed point of every scheme's step; 24 times U_t / g decay the transient.
+		// In an updraft of 0.95 U_t (Galilean invariance: the relative speed is what the air sees), so that
+		// the sheet sinks at 0.05 U_t and stays within tens of metres: falling at U_t (up to 28 m/s here)
+		// for the run's length it covered a kilometre, where Newton's floor 8 eps |x| |H_ii| / m (the elastic
+		// Hessian's diagonal over the mass) reached 6e-6 m/s^2 and backward Euler's terminal state 7e-8.
+		updraft = 0.95*EdgeOnTerminalSpeed(sigma, alpha, size, air);
+		reference = EdgeOnTerminalSpeed(sigma, alpha, size, air, updraft);
+		for (std::uint32_t q = 0; q < system.Vertices(); ++q) {
+			system.portAirVelocity.insert(system.portAirVelocity.end(), {0.0, updraft, 0.0});
+		}
+		dt = 1.0/60;
+		T = std::ceil(24*reference/Gravity);
+	} else {
+		// Broadside: no tangential flow at the terminal state of the quadratic drag and the mass damping
+		// (sigma g = rho C_D v^2 / 2 + alpha sigma v), which does not depend on the added mass; the added
+		// mass slows the approach and cups the sheet on the way: 24 time constants v_t / g_eff with
+		// g_eff = g sigma / (sigma + the largest added mass).
+		const double k = 0.5*air.density*air.dragCoefficient/sigma;
+		reference = (-alpha + std::sqrt(alpha*alpha + 4*k*Gravity))/(2*k);
+		double most = 0;
+		for (double l : system.AddedMassLength()) most = std::max(most, l);
+		const double gEff = Gravity*sigma/(sigma + used.addedMass*used.density*most);
+		dt = 1.0/240;
+		T = std::max(1.5, std::ceil(24*reference/gEff*4)/4);
+	}
+	const int steps = static_cast<int>(std::lround(T/dt));
+	double normalSpeed = 0;
+	std::vector<double> normals;
+	for (int s = 0; s < steps; ++s) {
+		if (!system.Step(dt, settings.scheme, newton, r.stats, error)) return Failed(error);
+		if (edgeOn) {
+			system.VertexNormals(system.x, normals);
+			for (std::uint32_t q = 0; q < system.Vertices(); ++q) {
+				const std::size_t b = 3*static_cast<std::size_t>(q);
+				normalSpeed = std::max(normalSpeed, std::fabs(system.v[b]*normals[b] + system.v[b + 1]*normals[b + 1] +
+					system.v[b + 2]*normals[b + 2]));
+			}
+		}
+	}
+	const double v = -MeanVertical(system, system.v) + updraft;   // the speed relative to the gas
+	r.ok = true;
+	r.measured = v;
+	r.reference = reference;
+	r.error = std::fabs(v - reference)/reference;
+	r.secondary = normalSpeed;
+	r.detail = edgeOn ? Format("edge-on: v(%.0f s) %.6f m/s vs the skin-friction terminal speed %.6f (Re %.3g)", T, v, reference,
+		reference*size*air.density/air.viscosity) :
+		Format("broadside: v(%.2f s) %.6f m/s vs the terminal speed %.6f (sigma %.3f kg/m^2)", T, v, reference, sigma);
+	return r;
+}
+
 // ---------------------------------------------------------------- contact cases
 
 double BarrierEquilibriumGap(double pressure, double kappa, double dhat)

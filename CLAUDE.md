@@ -100,7 +100,7 @@ Never suppress warnings with pragmas or `-Wno-*` flags — fix the root cause. B
   - Blender add-on bridge is at **C ABI v23** (`src/Blender/native/rise_blender_bridge.h`), compiling 42 Cycles shader node types natively via `expression_painter` / `mix_material` / `ReliefModifier` / `ModifierStack` / `BlendedModifier`.
 
 - **Simulation subsystem ([docs/SIMULATION_SOLVER_CONTRACT.md](docs/SIMULATION_SOLVER_CONTRACT.md), [docs/SIMULATION_GUI_STATUS.md](docs/SIMULATION_GUI_STATUS.md), [docs/FIRE_SMOKE_STATUS.md](docs/FIRE_SMOKE_STATUS.md)):**
-  - Four builtin solvers behind the frozen v1 solver contract: `fire.methane` (version 4; Metal + experimental CPU backend), `cloth.shell` (m3a.10, still air by default), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1, including two-way cloth/sheet coupling, two-valued sheet-cut level set, and sheet viscosity).
+  - Four builtin solvers behind the frozen v1 solver contract: `fire.methane` (version 4; Metal + experimental CPU backend), `cloth.shell` (m3a.11, inclined-plate air with added mass by default), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1, including two-way cloth/sheet coupling, two-valued sheet-cut level set, and sheet viscosity).
   - Scene chunks (`cloth_simulation`, `rigid_simulation`, `liquid_simulation`, `fire_simulation`, `simulation_group`, `simulation_cache`, `simulated_mesh_geometry`, `simulated_points_geometry`) bake through `rise-sim` into versioned CBOR caches (defaulting to the per-user cache folder) and play back portably across platforms.
 
 - **Thread priority ([docs/PERFORMANCE.md](docs/PERFORMANCE.md)):**

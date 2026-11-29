@@ -40,8 +40,12 @@
 //   * Lumped mass: areal density times the vertex's tensor-product
 //     trapezoid area (hu hv inside, halves on edges, quarters at corners).
 //   * Gravity, a constant or per-vertex pressure (follower, frozen per step),
-//     per-vertex traction, optional quadratic air drag (explicit, frozen per
-//     step), Rayleigh damping D = alpha M + beta K(x_n) (calibrated).
+//     per-vertex traction, Rayleigh damping D = alpha M + beta K(x_n)
+//     (calibrated), and air: m3a.9's quadratic normal drag (explicit, frozen
+//     per step; AirModel::Normal) or m3a.11's inclined plate (AirModel::Plate):
+//     a dissipation potential Phi(v(x)) / c in the step (v(x) = c (x - xtilde),
+//     c the scheme's damping scale) and added mass m_a n n^T in the inertia,
+//     with its configuration dependence (AddedMassForce) explicit.
 //   * Contact: a C2 penalty in the depth d = thickness - signed distance
 //     against planes, spheres and axis-aligned boxes, stiffness k = k_c A_i:
 //     k d^3/(6 delta) for d < delta = thickness/2, then quadratic
@@ -237,6 +241,49 @@ struct BarrierSettings {
 constexpr double StillAirDragCoefficient = 1.2;
 constexpr double StillAirDensity = 1.225;   // kg/m^3
 
+// m3a.11: the inclined-plate air model (AirModel::Plate; the solver's default).  Per vertex, with the
+// unit normal n and the gas velocity u frozen at the step's start, the relative velocity r = u - v is
+// split into its normal part w = r.n and tangential part r_t; the air load is
+//   F = 1/2 rho A (C_La |r_t,0| w + C_D |w| w) n  +  rho A C_f(Re) |r_t| r_t
+// (normal force: attached-flow lift, linear in the tilt and the cross-flow, plus broadside drag, so that
+// C_N(alpha) = C_La sin(alpha) cos(alpha) + C_D sin^2(alpha); skin friction on both faces), with |r_t,0| the
+// tangential speed at the step's start (the lift's skew dependence on r_t lagged per step).  It is the
+// gradient of the convex dissipation potential PlateAirPotential, minimised implicitly with the step's
+// other terms.  Added air mass m_a n n^T per vertex (the same frozen n) joins the inertia.
+enum class AirModel { Normal, Plate };
+const char* AirModelName(AirModel a);
+constexpr double StillAirViscosity = 1.789e-5;       // Pa s: ISA dynamic viscosity at 288.15 K
+constexpr double StillAirTemperature = 288.15;       // K: ISA sea level
+constexpr double SutherlandTemperature = 110.4;      // K: Sutherland's constant for air
+constexpr double FrictionTransitionReynolds = 5e5;   // laminar -> turbulent mean skin friction
+//! Sutherland's law: mu(T) = mu_288 (T/288.15)^(3/2) (288.15 + S)/(T + S).
+double SutherlandViscosity(double temperature, double viscosity288);
+//! Lift slope (per radian) of a flat wing of aspect ratio AR (Helmbold): 2 pi AR / (2 + sqrt(AR^2 + 4));
+//! pi AR / 2 for AR -> 0 (slender wing), 2 pi for AR -> infinity (thin aerofoil).
+double HelmboldLiftSlope(double aspectRatio);
+//! Mean skin-friction coefficient of one face of a flat plate at Re = U L / nu: laminar Blasius
+//! 1.328 / sqrt(Re) up to FrictionTransitionReynolds, then 0.074 Re^-0.2 - K / Re with K chosen so the
+//! two meet at the transition (the Prandtl-Schlichting mixed boundary layer).
+double SkinFrictionCoefficient(double reynolds);
+//! The fraction of a thin aerofoil's lift carried ahead of the chord fraction xi (0 = leading edge):
+//! the integral of the chordwise loading (2/pi) sqrt((1 - xi)/xi) (mean 1 over the chord, centre of
+//! pressure at the quarter chord), (2/pi) (asin(sqrt(xi)) + sqrt(xi (1 - xi))).
+double ThinAerofoilLoading(double xi);
+//! One vertex's air over a step (frozen at its start).
+struct PlateAir {
+	V3 normal{{0, 0, 1}};    // unit normal
+	V3 gas{{0, 0, 0}};       // gas velocity, m/s
+	double lift = 0;         // 1/2 rho A C_La |r_t,0|, N s/m
+	double drag = 0;         // 1/2 rho A C_D, N s^2/m^2
+	double friction = 0;     // rho A, kg/m (both faces: 2 x 1/2 rho A C_f)
+	double nuOverL = 0;      // kinematic viscosity / chord, m/s (Re = |r_t| / nuOverL)
+	double cf = -1;          // a constant C_f per face (>= 0), or -1: SkinFrictionCoefficient(Re)
+};
+//! The dissipation potential Phi(v) of the plate air load at cloth velocity v (J/s): its negative
+//! gradient is the force F above, `gradient` = dPhi/dv, `hessian` (row-major 3x3) = d2Phi/dv2, symmetric
+//! positive semidefinite (Phi is convex in v); either may be null.
+double PlateAirPotential(const PlateAir& air, const V3& velocity, V3* gradient, double* hessian);
+
 struct ModelConfig {
 	Material material;
 	V3 gravity{{0, -9.81, 0}};
@@ -252,6 +299,14 @@ struct ModelConfig {
 	// vertex's area vector).  0 here (a model in vacuum, as the validation cases build it); the
 	// solver's default is still air (StillAirDragCoefficient, StillAirDensity).
 	double dragCoefficient = 0, airDensity = 1.2;
+	// m3a.11: Normal is m3a.9's explicit drag above; Plate the implicit inclined-plate model (the
+	// solver's default; here Normal so that a model built with only dragCoefficient behaves as before).
+	// Neither acts without air (dragCoefficient 0 or airDensity 0: a vacuum).
+	AirModel airModel = AirModel::Normal;
+	double liftSlope = -1;          // C_La per radian; negative: HelmboldLiftSlope of the local aspect ratio
+	double skinFriction = -1;       // C_f per face; negative: SkinFrictionCoefficient(Re)
+	double airViscosity = StillAirViscosity;   // Pa s at 288.15 K (Sutherland's law at a gas port's temperature)
+	double addedMass = 0;           // scale of the local added-mass estimate (Plate only; the solver's default is 1)
 	bool damping = true;            // apply the material's Rayleigh damping
 };
 
@@ -334,6 +389,27 @@ public:
 	std::vector<double> portPressure;  // per vertex, Pa (empty: none)
 	std::vector<double> portTraction;  // 3 per vertex, Pa (empty: none)
 	std::vector<double> portForce;     // M7e: 3 per vertex, N (empty: none)
+	//! m3a.11: the gas at each vertex for the plate air model (the cloth's surface_air port): density
+	//! kg/m^3, temperature K, velocity m/s (3 per vertex).  Empty: still air (airDensity, airViscosity).
+	std::vector<double> portAirDensity, portAirTemperature, portAirVelocity;
+	//! m3a.11: the plate air model acts on this system's steps (Plate, with air, outside the linear model).
+	bool PlateAirActive() const;
+	//! m3a.11 (diagnostics and validation): each vertex's air over a step that starts at (pos, vel), and
+	//! its added mass (kg; zero without the plate model or with addedMass 0).  Pinned vertices get none.
+	void PlateAirTerms(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<PlateAir>& air,
+		std::vector<double>& addedMass) const;
+	//! The plate air force (3 per vertex, N) at cloth velocity `vel` with the air frozen at (pos, vel0).
+	void PlateAirForce(const std::vector<double>& pos, const std::vector<double>& vel0, const std::vector<double>& vel,
+		std::vector<double>& force) const;
+	//! m3a.11: the added mass's dependence on the configuration.  The air's kinetic energy is
+	//! T_a = sum_q 1/2 m_a,q (n_q(x) . v_q)^2; the step holds m_a n n^T at its start, and this is what that
+	//! leaves out of Lagrange's equations, G = dT_a/dx - (dM/dt) v (3 per vertex, N), evaluated at (pos, vel)
+	//! and applied explicitly over the step (the distributed counterpart of a plate's Munk moment): with it
+	//! the air's inertia exchanges energy with the sheet's motion instead of creating it.
+	void AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, const std::vector<double>& addedMass,
+		std::vector<double>& force) const;
+	//! The local added-mass length per vertex (m): added mass = addedMass rho A this.
+	const std::vector<double>& AddedMassLength() const { return addedMassLength_; }
 	//! M7e (coupling): the cloth's linearised response for a partner that solves its
 	//! motion implicitly (liquid.mac's coupled sheets): `force` (3 per vertex, N) is
 	//! the force at the current state without the port loads (gravity, the
@@ -423,6 +499,10 @@ private:
 		bool useDamping = false;
 		std::shared_ptr<ContactFrame> contact; // barrier contact state (null: none)
 		double traceH = 0;                  // the step's length (diagnostics)
+		// m3a.11: the plate air load (empty: none) as a dissipation potential in the velocity
+		// v(x) = dampingScale (x - xTilde) of every scheme, and the added mass along each air normal.
+		std::vector<PlateAir> air;
+		std::vector<double> addedMass;
 	};
 	double Evaluate(const Potential& p, const std::vector<double>& pos, std::vector<double>* gradient,
 		BlockMatrix* hessian, bool project) const;
@@ -440,8 +520,9 @@ private:
 		std::string& error);
 	//! h > 0: the step the force is held over; the drag on a vertex is then limited to what stops its
 	//! normal motion in that step (m3a.9; inactive unless h rho C_d |v.n| / (2 m''_q) > 1).
+	//! m3a.11: `normalDrag` false leaves m3a.9's explicit drag out (the plate model replaces it).
 	void ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports = true,
-		double h = 0) const;
+		double h = 0, bool normalDrag = true) const;
 	void PinTargets(double t, std::vector<double>& pos, std::vector<double>* vel) const;
 	void MaskFixed(BlockMatrix& h) const;
 
@@ -455,6 +536,8 @@ private:
 	std::vector<std::array<std::size_t,16>> hingeSlots_;
 	std::vector<std::array<std::size_t,9>> rodSlots_;
 	std::vector<double> hingeScale_, rodScale_; // clamp correction (1 or 2)
+	std::vector<double> addedMassLength_;     // m3a.11: per vertex, m (Initialize)
+	std::vector<double> restThirds_;          // m3a.11: per vertex, the rest triangles' thirds, m^2
 	std::vector<std::uint32_t> order_;        // banded ordering
 	double directCost_ = 0;                   // dofs * bandwidth^2 under order_
 	mutable GridMultigrid multigrid_;         // CG preconditioner on the sheet's grid
