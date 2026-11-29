@@ -350,28 +350,6 @@ static const char* kPTSpectral256Enc =
 	"pathtracing_spectral_rasterizer\n{\n\tsamples 128\n\trr_min_depth 8\n\thwss FALSE\n"
 	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
 
-// Global-medium (DL-247) rasterizers.
-static const char* kPT64 =
-	"pathtracing_pel_rasterizer\n{\n\tsamples 48\n\trr_min_depth 8\n"
-	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-static const char* kPTSpectral64 =
-	"pathtracing_spectral_rasterizer\n{\n\tsamples 48\n\trr_min_depth 8\n\thwss FALSE\n"
-	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-static const char* kBDPT64 =
-	"bdpt_pel_rasterizer\n{\n\tmax_eye_depth 6\n\tmax_light_depth 6\n\tsamples 32\n"
-	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-static const char* kVCM64 =
-	"vcm_pel_rasterizer\n{\n\tmax_eye_depth 6\n\tmax_light_depth 6\n\tsamples 32\n"
-	"\tvc_enabled true\n\tvm_enabled false\n"
-	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-static const char* kBDPTSpectral64 =
-	"bdpt_spectral_rasterizer\n{\n\tmax_eye_depth 6\n\tmax_light_depth 6\n\tsamples 64\n"
-	"\thwss FALSE\n\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-static const char* kVCMSpectral64 =
-	"vcm_spectral_rasterizer\n{\n\tmax_eye_depth 6\n\tmax_light_depth 6\n\tsamples 64\n"
-	"\tvc_enabled true\n\tvm_enabled false\n\thwss FALSE\n"
-	"\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n";
-
 static std::string Scene( const char* rast, const std::string& body )
 {
 	return std::string("RISE ASCII SCENE 7\n") + kShader + rast + body;
