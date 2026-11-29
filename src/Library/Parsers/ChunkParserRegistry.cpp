@@ -6990,8 +6990,9 @@ namespace RISE
 					// M6: one-way coupling from another simulation's cache through a port.
 					{ auto& p = P(); p.name = "port_source"; p.kind = ValueKind::String; p.repeatable = true;
 					  p.description = "M6: feed an accepted port from another simulation's cached output: `<port> from "
-						"<simulation>.<output> [via <adapter> [key=value ...]] [aux <member>.<port>]` (e.g. `surface_load from "
-						"fire.volume via aerodynamic_drag temperature_channel=temperature`).  The upstream is baked first; "
+						"<simulation>.<output> [via <adapter> [key=value ...]] [aux <member>.<port>]` (e.g. `surface_air from "
+						"fire.volume via gas_sample`: the gas at a cloth's vertices for its air model; or the legacy `surface_load "
+						"from fire.volume via aerodynamic_drag temperature_channel=temperature`).  The upstream is baked first; "
 						"its key and the adapter's identity enter this simulation's key"; }
 					std::string outputs;
 					for( const Simulation::SchemaOutput& o : schema.outputs )
@@ -7133,7 +7134,7 @@ namespace RISE
 						{ auto& p = P(); p.name = "connect"; p.kind = ValueKind::String; p.repeatable = true;
 						  p.description = "A port connection: `<member>.<offered port> -> <member>.<accepted port> [via <adapter> "
 							"[key=value ...]] [aux <member>.<port>]` (adapters: unit_scale, field_relabel, rigid_surface, "
-							"aerodynamic_drag, contact_reaction)"; }
+							"aerodynamic_drag, gas_sample, contact_reaction)"; }
 						{ auto& p = P(); p.name = "owned"; p.kind = ValueKind::String; p.repeatable = true;
 						  p.description = "M7b: an owned implicit exchange `<owner> <partner> [<partner> ...]`: the owner (a liquid with "
 							"rigid bodies) solves its partners' motion inside its own step and every connection between them is "

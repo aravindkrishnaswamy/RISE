@@ -384,6 +384,114 @@ const char* ContactModelName(ContactModel c)
 	return c == ContactModel::Penalty ? "penalty" : "barrier";
 }
 
+// ------------------------------------------------------------------ plate air (m3a.11)
+
+const char* AirModelName(AirModel a)
+{
+	return a == AirModel::Plate ? "plate" : "normal";
+}
+
+double SutherlandViscosity(double temperature, double viscosity288)
+{
+	if (!(temperature > 0)) return viscosity288;
+	return viscosity288*std::pow(temperature/StillAirTemperature, 1.5)*(StillAirTemperature + SutherlandTemperature)/
+		(temperature + SutherlandTemperature);
+}
+
+double HelmboldLiftSlope(double aspectRatio)
+{
+	if (!(aspectRatio > 0)) return 0;
+	return 2*Pi*aspectRatio/(2 + std::sqrt(aspectRatio*aspectRatio + 4));
+}
+
+namespace {
+// The mixed law's constant: 0.074 Re_t^0.8 - 1.328 Re_t^0.5, so that 0.074 Re^-0.2 - K / Re equals the
+// laminar 1.328 / sqrt(Re) at Re_t (derived, not quoted).
+double TransitionConstant()
+{
+	return 0.074*std::pow(FrictionTransitionReynolds, 0.8) - 1.328*std::sqrt(FrictionTransitionReynolds);
+}
+
+// The skin-friction potential of both faces at tangential relative speed r,
+// f(r) = rho A Int_0^r C_f(s / nuOverL) s^2 ds (f' = rho A C_f r^2 is the friction force), with f'' and
+// f'/r (both tend to 0 with r, so the potential is C^1 with a continuous Hessian at r = 0; the Hessian
+// jumps at the laminar-turbulent transition, where C_f is only continuous).
+struct FrictionTerms { double f = 0, d1 = 0, d2 = 0, d1OverR = 0; };
+FrictionTerms FrictionPotential(const PlateAir& a, double r)
+{
+	FrictionTerms o;
+	const double k = a.friction;
+	if (!(k > 0) || !(r > 0)) return o;
+	if (a.cf >= 0) {
+		o.f = k*a.cf*r*r*r/3; o.d1 = k*a.cf*r*r; o.d2 = 2*k*a.cf*r; o.d1OverR = k*a.cf*r;
+		return o;
+	}
+	const double nl = a.nuOverL;
+	if (!(nl > 0)) return o;
+	const double rt = FrictionTransitionReynolds*nl;   // the speed at the transition
+	const double cl = 1.328*std::sqrt(nl);              // laminar: C_f s^2 = cl s^(3/2)
+	if (r <= rt) {
+		const double sr = std::sqrt(r);
+		o.f = k*cl*0.4*r*r*sr; o.d1 = k*cl*r*sr; o.d2 = 1.5*k*cl*sr; o.d1OverR = k*cl*sr;
+		return o;
+	}
+	const double K = TransitionConstant(), ct = 0.074*std::pow(nl, 0.2);   // turbulent: C_f s^2 = ct s^1.8 - K nl s
+	const double srt = std::sqrt(rt);
+	o.f = k*(cl*0.4*rt*rt*srt + ct*(std::pow(r, 2.8) - std::pow(rt, 2.8))/2.8 - 0.5*K*nl*(r*r - rt*rt));
+	o.d1 = k*(ct*std::pow(r, 1.8) - K*nl*r);
+	o.d2 = k*(1.8*ct*std::pow(r, 0.8) - K*nl);
+	o.d1OverR = k*(ct*std::pow(r, 0.8) - K*nl);
+	return o;
+}
+
+// The average over [a, b] (0 <= a < b <= L) of the strip's added-mass profile 2 sqrt(s (L - s)) (per
+// unit area over rho: an accelerated flat strip of width L in potential flow carries the added mass
+// pi L^2 / 4 rho per unit span, distributed as the jump of its potential).
+double StripProfileAverage(double a, double b, double L)
+{
+	auto G = [L](double s) {   // the integral of 2 sqrt(s (L - s))
+		const double q = std::max(0.0, s*(L - s));
+		const double c = std::max(-1.0, std::min(1.0, (2*s - L)/L));
+		return 2*(0.25*(2*s - L)*std::sqrt(q) + 0.125*L*L*std::asin(c));
+	};
+	return (G(b) - G(a))/(b - a);
+}
+} // namespace
+
+double ThinAerofoilLoading(double xi)
+{
+	const double x = std::max(0.0, std::min(1.0, xi));
+	return (2/Pi)*(std::asin(std::sqrt(x)) + std::sqrt(x*(1 - x)));
+}
+
+double SkinFrictionCoefficient(double reynolds)
+{
+	if (!(reynolds > 0)) return 0;
+	if (reynolds <= FrictionTransitionReynolds) return 1.328/std::sqrt(reynolds);
+	return 0.074*std::pow(reynolds, -0.2) - TransitionConstant()/reynolds;
+}
+
+double PlateAirPotential(const PlateAir& a, const V3& velocity, V3* gradient, double* hessian)
+{
+	const V3& n = a.normal;
+	const V3 r = Sub(a.gas, velocity);
+	const double w = Dot(r, n), aw = std::fabs(w);
+	const V3 y = Sub(r, Mul(n, w));
+	const double ry = std::sqrt(Dot(y, y));
+	const FrictionTerms fr = FrictionPotential(a, ry);
+	const V3 yh = ry > 0 ? Mul(y, 1/ry) : V3{{0, 0, 0}};
+	const double gn = a.lift*w + a.drag*aw*w;    // the normal force's magnitude along n
+	if (gradient) for (int i = 0; i < 3; ++i) (*gradient)[i] = -(gn*n[i] + fr.d1*yh[i]);
+	if (hessian) {
+		const double hn = a.lift + 2*a.drag*aw;
+		for (int i = 0; i < 3; ++i) for (int j = i; j < 3; ++j) {   // exactly symmetric
+			const double nn = n[i]*n[j], yy = yh[i]*yh[j];
+			hessian[3*i + j] = hessian[3*j + i] = hn*nn + fr.d1OverR*((i == j ? 1.0 : 0.0) - nn - yy) + fr.d2*yy;
+		}
+	}
+	return 0.5*a.lift*w*w + a.drag*aw*aw*aw/3 + fr.f;
+}
+
 double Collider::Distance(const V3& x, V3& gradient, double* hessian) const
 {
 	if (hessian) std::fill(hessian, hessian + 9, 0.0);
@@ -636,8 +744,182 @@ bool ClothSystem::Initialize(const Sheet& sheet, const ModelConfig& config, std:
 	colour(sheet.hinges.size(), 4, [&](std::size_t e, int a) { return sheet_.hinges[e].v[a]; }, hingeColors_);
 	colour(sheet.rods.size(), 3, [&](std::size_t e, int a) { return sheet_.rods[e].v[a]; }, rodColors_);
 	elementEnergy_.assign(sheet.triangles.size() + sheet.hinges.size() + sheet.rods.size(), 0.0);
+	// m3a.11: the plate air model's rest areas (as ExternalForce's drag) and the local added-mass
+	// estimate.  Each material direction is a strip of the sheet's width in that direction, whose
+	// potential-flow added mass per unit area is rho 2 sqrt(s (L - s)) (s the distance along it); a
+	// vertex takes the profile's mean over its dual cell (so a row's sum is exactly the strip's
+	// pi L^2 rho / 4 per unit span), and the two directions combine as 1 / sqrt(1/a_u^2 + 1/a_v^2)
+	// (the shorter dimension governs; a long strip keeps its 2-D value).  Local: a fold or a short
+	// wavelength sees less (about 2 rho / k per unit area for wavenumber k), and the sheet's edges count
+	// whether pinned or free.
+	restThirds_.assign(n, 0.0);
+	for (const auto& t : sheet.triangles) {
+		const double du1 = sheet.materialU[t.v[1]] - sheet.materialU[t.v[0]], dv1 = sheet.materialV[t.v[1]] - sheet.materialV[t.v[0]];
+		const double du2 = sheet.materialU[t.v[2]] - sheet.materialU[t.v[0]], dv2 = sheet.materialV[t.v[2]] - sheet.materialV[t.v[0]];
+		const double third = std::fabs(du1*dv2 - du2*dv1)/6.0;
+		for (int a = 0; a < 3; ++a) restThirds_[t.v[a]] += third;
+	}
+	addedMassLength_.assign(n, 0.0);
+	{
+		const double Lu = sheet.spec.sizeU, Lv = sheet.spec.sizeV;
+		for (std::uint32_t q = 0; q < n; ++q) {
+			const double u = sheet.materialU[q], v = sheet.materialV[q];
+			const double au = StripProfileAverage(std::max(0.0, u - 0.5*sheet.hu), std::min(Lu, u + 0.5*sheet.hu), Lu);
+			const double av = StripProfileAverage(std::max(0.0, v - 0.5*sheet.hv), std::min(Lv, v + 0.5*sheet.hv), Lv);
+			addedMassLength_[q] = au > 0 && av > 0 ? au*av/std::sqrt(au*au + av*av) : 0.0;
+		}
+	}
 	Reset(0);
 	return true;
+}
+
+bool ClothSystem::PlateAirActive() const
+{
+	return config_.airModel == AirModel::Plate && config_.dragCoefficient > 0 && config_.airDensity > 0 && !linear_;
+}
+
+void ClothSystem::PlateAirTerms(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<PlateAir>& air,
+	std::vector<double>& addedMass) const
+{
+	const std::uint32_t n = sheet_.Vertices();
+	air.assign(n, PlateAir{});
+	addedMass.assign(n, 0.0);
+	if (config_.airModel != AirModel::Plate || !(config_.dragCoefficient > 0) || !(config_.airDensity > 0)) return;
+	std::vector<double> area(3*static_cast<std::size_t>(n), 0.0);   // area vector per vertex (current)
+	for (const auto& t : sheet_.triangles) {
+		const V3 x0 = At(pos, t.v[0]);
+		const V3 nrm = Mul(Cross(Sub(At(pos, t.v[1]), x0), Sub(At(pos, t.v[2]), x0)), 1.0/6.0);
+		for (int a = 0; a < 3; ++a) Accumulate(area, t.v[a], nrm);
+	}
+	const std::uint32_t nu = sheet_.spec.verticesU, nv = sheet_.spec.verticesV;
+	const double Lu = sheet_.spec.sizeU, Lv = sheet_.spec.sizeV;
+	for (std::uint32_t q = 0; q < n; ++q) {
+		if (fixed_[q]) continue;
+		const V3 an = At(area, q);
+		const double la = std::sqrt(Dot(an, an));
+		if (!(la > 0) || !(restThirds_[q] > 0)) continue;
+		const V3 nrm = Mul(an, 1/la);
+		const double A = sheet_.area[q]*(la/restThirds_[q]);   // the lumped area, scaled as m3a.9's drag area
+		const double rho = portAirDensity.empty() ? config_.airDensity : portAirDensity[q];
+		if (!(rho > 0) || !std::isfinite(rho)) continue;
+		const double mu = portAirTemperature.empty() ? config_.airViscosity :
+			SutherlandViscosity(portAirTemperature[q], config_.airViscosity);
+		const V3 u = portAirVelocity.empty() ? V3{{0, 0, 0}} : At(portAirVelocity, q);
+		const V3 r0 = Sub(u, At(vel, q));
+		const double w0 = Dot(r0, nrm);
+		const V3 y0 = Sub(r0, Mul(nrm, w0));
+		const double s0 = std::sqrt(Dot(y0, y0));
+		// The tangential flow's direction in material coordinates (through the tangents of the grid lines
+		// at q), and the rest sheet seen along it: span W = L_u |d_v| + L_v |d_u|, chord L_u L_v / W, aspect
+		// ratio W^2 / (L_u L_v).  Without tangential flow: the square-equivalent chord (no lift then).
+		double du = 0, dv = 0;
+		if (s0 > 0) {
+			const std::uint32_t i = q % nu, j = q / nu;
+			const std::uint32_t ia = i > 0 ? i - 1 : i, ib = i + 1 < nu ? i + 1 : i, ja = j > 0 ? j - 1 : j, jb = j + 1 < nv ? j + 1 : j;
+			const V3 eu = Mul(Sub(At(pos, sheet_.Index(ib, j)), At(pos, sheet_.Index(ia, j))), 1/(static_cast<double>(ib - ia)*sheet_.hu));
+			const V3 ev = Mul(Sub(At(pos, sheet_.Index(i, jb)), At(pos, sheet_.Index(i, ja))), 1/(static_cast<double>(jb - ja)*sheet_.hv));
+			const double guu = Dot(eu, eu), guv = Dot(eu, ev), gvv = Dot(ev, ev), bu = Dot(eu, y0), bv = Dot(ev, y0);
+			const double det = guu*gvv - guv*guv;
+			if (det > 0) { du = (gvv*bu - guv*bv)/det; dv = (guu*bv - guv*bu)/det; }
+		}
+		const double dl = std::sqrt(du*du + dv*dv);
+		double chord = std::sqrt(Lu*Lv), aspect = 1, loading = 1;
+		if (dl > 0) {
+			const double cu = du/dl, cv = dv/dl;
+			const double span = Lu*std::fabs(cv) + Lv*std::fabs(cu);
+			aspect = span*span/(Lu*Lv);
+			// The chord along the flow through the centroid of q's dual cell (to the rest sheet's edges upstream
+			// and downstream; through the centroid, so that an edge vertex's chord does not depend on which
+			// side of the edge a flow along it grazes) and the thin aerofoil's chordwise loading
+			// (2/pi) sqrt((1 - xi)/xi) at the chord fraction xi from the leading edge, averaged over the dual
+			// cell's extent along the chord (for a flow along u or v the cells partition every chord, so the
+			// loading's mean over the chord is exactly 1): the lift's centre of pressure is at the quarter chord.
+			const std::uint32_t i = q % nu, j = q / nu;
+			const double wu = (i == 0 || i + 1 == nu) ? 0.5*sheet_.hu : sheet_.hu, wv = (j == 0 || j + 1 == nv) ? 0.5*sheet_.hv : sheet_.hv;
+			const double pu = sheet_.materialU[q] + (i == 0 ? 0.5*wu : i + 1 == nu ? -0.5*wu : 0.0);
+			const double pv = sheet_.materialV[q] + (j == 0 ? 0.5*wv : j + 1 == nv ? -0.5*wv : 0.0);
+			auto exit = [&](double su, double sv) {
+				double t = std::numeric_limits<double>::infinity();
+				if (su > 0) t = std::min(t, (Lu - pu)/su); else if (su < 0) t = std::min(t, -pu/su);
+				if (sv > 0) t = std::min(t, (Lv - pv)/sv); else if (sv < 0) t = std::min(t, -pv/sv);
+				return std::max(0.0, t);
+			};
+			const double trailing = exit(cu, cv), leading = exit(-cu, -cv);
+			if (leading + trailing > 0) {
+				chord = leading + trailing;
+				const double half = 0.5*(wu*std::fabs(cu) + wv*std::fabs(cv))/chord;
+				const double xi = leading/chord, lo = std::max(0.0, xi - half), hi = std::min(1.0, xi + half);
+				if (hi > lo) loading = (ThinAerofoilLoading(hi) - ThinAerofoilLoading(lo))/(hi - lo);
+			}
+		}
+		const double slope = config_.liftSlope >= 0 ? config_.liftSlope : HelmboldLiftSlope(aspect);
+		PlateAir& a = air[q];
+		a.normal = nrm;
+		a.gas = u;
+		a.lift = 0.5*rho*A*slope*loading*s0;
+		a.drag = 0.5*rho*A*config_.dragCoefficient;
+		a.friction = rho*A;
+		a.nuOverL = mu/rho/chord;
+		a.cf = config_.skinFriction;
+		addedMass[q] = config_.addedMass*rho*addedMassLength_[q]*sheet_.area[q];
+	}
+}
+
+void ClothSystem::AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, const std::vector<double>& addedMass,
+	std::vector<double>& force) const
+{
+	const std::uint32_t n = sheet_.Vertices();
+	force.assign(3*static_cast<std::size_t>(n), 0.0);
+	// Area vectors a_q (6 a_q = sum of the incident triangles' e1 x e2) and their rates.
+	std::vector<double> area(force.size(), 0.0), rate(force.size(), 0.0);
+	for (const auto& t : sheet_.triangles) {
+		const V3 x0 = At(pos, t.v[0]), e1 = Sub(At(pos, t.v[1]), x0), e2 = Sub(At(pos, t.v[2]), x0);
+		const V3 v0 = At(vel, t.v[0]), d1 = Sub(At(vel, t.v[1]), v0), d2 = Sub(At(vel, t.v[2]), v0);
+		const V3 a = Mul(Cross(e1, e2), 1.0/6.0), r = Mul(Add(Cross(d1, e2), Cross(e1, d2)), 1.0/6.0);
+		for (int k = 0; k < 3; ++k) { Accumulate(area, t.v[k], a); Accumulate(rate, t.v[k], r); }
+	}
+	// Per vertex: -(dM/dt) v = -m_a (n (ndot . v) + w ndot) on itself, and d_q = d(n_q . c_q)/d(a_q) with
+	// c_q = m_a w v_q, which dT_a/dx spreads over the incident triangles' vertices.
+	std::vector<double> dq(force.size(), 0.0);
+	bool any = false;
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const double m = q < addedMass.size() ? addedMass[q] : 0.0;
+		if (!(m > 0)) continue;
+		const V3 an = At(area, q);
+		const double la = std::sqrt(Dot(an, an));
+		if (!(la > 0)) continue;
+		const V3 nq = Mul(an, 1/la), vq = At(vel, q), ar = At(rate, q);
+		const double w = Dot(nq, vq);
+		const V3 nd = Mul(Sub(ar, Mul(nq, Dot(nq, ar))), 1/la);
+		Accumulate(force, q, Mul(Add(Mul(nq, Dot(nd, vq)), Mul(nd, w)), -m));
+		const V3 c = Mul(vq, m*w);
+		Put(dq, q, Mul(Sub(c, Mul(nq, Dot(nq, c))), 1/la));
+		any = true;
+	}
+	if (!any) return;
+	for (const auto& t : sheet_.triangles) {
+		const V3 x0 = At(pos, t.v[0]), e1 = Sub(At(pos, t.v[1]), x0), e2 = Sub(At(pos, t.v[2]), x0);
+		V3 d{{0, 0, 0}};
+		for (int k = 0; k < 3; ++k) d = Add(d, At(dq, t.v[k]));   // each incident vertex's d_q, on this triangle's a
+		const V3 g1 = Mul(Cross(e2, d), 1.0/6.0), g2 = Mul(Cross(d, e1), 1.0/6.0);
+		Accumulate(force, t.v[1], g1);
+		Accumulate(force, t.v[2], g2);
+		Accumulate(force, t.v[0], Mul(Add(g1, g2), -1));
+	}
+}
+
+void ClothSystem::PlateAirForce(const std::vector<double>& pos, const std::vector<double>& vel0, const std::vector<double>& vel,
+	std::vector<double>& force) const
+{
+	std::vector<PlateAir> air;
+	std::vector<double> addedMass;
+	PlateAirTerms(pos, vel0, air, addedMass);
+	force.assign(pos.size(), 0.0);
+	for (std::uint32_t q = 0; q < sheet_.Vertices(); ++q) {
+		V3 g;
+		PlateAirPotential(air[q], At(vel, q), &g, nullptr);
+		Put(force, q, Mul(g, -1));
+	}
 }
 
 void ClothSystem::SetThreads(unsigned threads)
@@ -789,8 +1071,43 @@ double ClothSystem::Evaluate(const Potential& p, const std::vector<double>& pos,
 				if (gradient) (*gradient)[k] += w*d;
 			}
 			if (hessian) { double* b = hessian->Block(hessian->DiagonalSlot(q)); b[0] += w; b[4] += w; b[8] += w; }
+			// m3a.11: the added air mass along the step's frozen normal, (m I + m_a n n^T).
+			if (!p.addedMass.empty() && p.addedMass[q] > 0) {
+				const double wa = p.inertia*p.addedMass[q];
+				const V3& nq = p.air[q].normal;
+				const std::size_t k = 3*static_cast<std::size_t>(q);
+				const double dn = (pos[k] - p.xHat[k])*nq[0] + (pos[k+1] - p.xHat[k+1])*nq[1] + (pos[k+2] - p.xHat[k+2])*nq[2];
+				s += wa*dn*dn;
+				if (gradient) for (int r = 0; r < 3; ++r) (*gradient)[k + static_cast<std::size_t>(r)] += wa*dn*nq[r];
+				if (hessian) {
+					double* b = hessian->Block(hessian->DiagonalSlot(q));
+					for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) b[3*i + j] += wa*nq[i]*nq[j];
+				}
+			}
 		}
 		energy += 0.5*s;
+	}
+	// m3a.11: the plate air load as a dissipation potential: Phi(v(x)) / c with v(x) = c (x - xTilde)
+	// (backward Euler and BDF2: the new velocity; implicit midpoint: the mean velocity), so its gradient
+	// is dPhi/dv = -F_air(v) and its Hessian c d2Phi/dv2 (positive semidefinite, on the diagonal).
+	if (!p.air.empty() && p.dampingScale > 0) {
+		const double c = p.dampingScale;
+		double e = 0;
+		for (std::uint32_t q = 0; q < sheet_.Vertices(); ++q) {
+			const PlateAir& a = p.air[q];
+			if (fixed_[q] || (a.lift == 0 && a.drag == 0 && a.friction == 0)) continue;
+			const std::size_t k = 3*static_cast<std::size_t>(q);
+			const V3 vq{{c*(pos[k] - p.xTilde[k]), c*(pos[k+1] - p.xTilde[k+1]), c*(pos[k+2] - p.xTilde[k+2])}};
+			V3 gq;
+			double hq[9];
+			e += PlateAirPotential(a, vq, gradient ? &gq : nullptr, hessian ? hq : nullptr);
+			if (gradient) for (int r = 0; r < 3; ++r) (*gradient)[k + static_cast<std::size_t>(r)] += gq[r];
+			if (hessian) {
+				double* b = hessian->Block(hessian->DiagonalSlot(q));
+				for (int r = 0; r < 9; ++r) b[r] += c*hq[r];
+			}
+		}
+		energy += e/c;
 	}
 	double work = 0;
 	for (std::size_t k = 0; k < dofs; ++k) {
@@ -1164,13 +1481,13 @@ void ClothSystem::RoundState()
 }
 
 void ClothSystem::ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports,
-	double h) const
+	double h, bool normalDrag) const
 {
 	const std::uint32_t n = sheet_.Vertices();
 	f.assign(3*static_cast<std::size_t>(n), 0.0);
 	for (std::uint32_t q = 0; q < n; ++q) Put(f, q, Mul(config_.gravity, sheet_.mass[q]));
 	const bool pressure = config_.pressure != 0 || (ports && !portPressure.empty());
-	const bool drag = config_.dragCoefficient > 0;
+	const bool drag = normalDrag && config_.dragCoefficient > 0;
 	if (pressure || drag) {
 		std::vector<double> area(f.size(), 0.0); // vector area per vertex (current)
 		// m3a.9: the drag's area is the vertex's lumped area (the one its mass and a port's traction
@@ -1242,7 +1559,31 @@ bool ClothSystem::StepOnce(double h, Scheme scheme, const NewtonOptions& options
 	Potential p;
 	p.traceH = h;
 	p.xRef = x;
-	ExternalForce(x, v, p.force, true, h);
+	// m3a.11: the plate air model replaces m3a.9's held explicit drag (and its limiter) with a dissipation
+	// potential and the added mass, both frozen at the step's start; the linear model (a partner's copy of
+	// the cloth) keeps m3a.10's explicit still-air drag, which that copy integrates.
+	const bool plate = PlateAirActive();
+	ExternalForce(x, v, p.force, true, h, !plate);
+	if (plate) {
+		PlateAirTerms(x, v, p.air, p.addedMass);
+		if (std::none_of(p.addedMass.begin(), p.addedMass.end(), [](double m) { return m > 0; })) p.addedMass.clear();
+		else {
+			// The added mass's configuration dependence, explicit (AddedMassForce).  BDF2 takes it at the
+			// state extrapolated to the step's end (as an implicit-explicit BDF2 extrapolates its explicit
+			// terms): taken at the step's start, the lag made a broadside sheet falling at its terminal
+			// velocity in steps of 1/120 s tilt and tumble (tests/ClothSuiteTest.cpp ClothAirTest).  Backward
+			// Euler and implicit midpoint take it at the start (extrapolated, midpoint, which has no damping,
+			// drifted fifty times more in energy on a spinning sheet).
+			std::vector<double> g;
+			if (scheme == Scheme::BDF2 && havePrev && hPrev > 0) {
+				const double tau = h/hPrev;
+				std::vector<double> xe(dofs), ve(dofs);
+				for (std::size_t k = 0; k < dofs; ++k) { xe[k] = x[k] + tau*(x[k] - xPrev[k]); ve[k] = v[k] + tau*(v[k] - vPrev[k]); }
+				AddedMassForce(xe, ve, p.addedMass, g);
+			} else AddedMassForce(x, v, p.addedMass, g);
+			for (std::size_t k = 0; k < g.size(); ++k) p.force[k] += g[k];
+		}
+	}
 	const bool bdf2 = scheme == Scheme::BDF2 && havePrev;
 	double a = 1/h, b = -1/h, c = 0;
 	if (bdf2) {

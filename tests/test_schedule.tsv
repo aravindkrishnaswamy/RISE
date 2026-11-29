@@ -55,7 +55,7 @@ BlenderBridgeExportTest	wide:2	157	1.6 cores mean (measured in a full --jobs 8 r
 BlenderBridgeViewportTest	pool	115	Interactive viewport session render/serialization suite (measured ~115 s on Windows)
 BuildParityTest	pool	6	Cross-platform build-project parity, PCH, and Win32 portability scan
 CallbackOutputRenderScopeTest	wide:5	2	4.7 cores (measured)
-ClothSuiteTest	pool	137	one core (M9 rigid coupling 90 + solver 7 + validation 40; m3a.9 added the air-drag cases and a fifth material record)
+ClothSuiteTest	pool	157	one core (M9 rigid coupling 90 + solver 7 + validation 40; m3a.9 added the air-drag cases and a fifth material record; m3a.11 the plate-air sub-suite, about 20 s)
 CompositeEnergyConservationTest	pool	8
 CstDeriveAndResolverSuiteTest	pool	22
 DoubleSidedEmitterTest	pool	5

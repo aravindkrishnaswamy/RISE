@@ -17,7 +17,13 @@
 //   aerodynamic_drag  grid.v1 gas velocity (and density, or temperature by the ideal
 //                     gas law) + a surface_state mesh (auxiliary) -> field.v1 per-vertex
 //                     traction: quadratic drag on the relative velocity, normal and
-//                     tangential coefficients stated.  A MODEL: preview.
+//                     tangential coefficients stated.  A MODEL: preview.  Kept for
+//                     compatibility (explicit, held over the macro step); cloth.shell
+//                     m3a.11 takes the gas through gas_sample instead.
+//   gas_sample        grid.v1 gas velocity, temperature (and density, or the ideal gas law)
+//                     + a surface_state mesh (auxiliary) -> field.v1 per-vertex gas
+//                     (density, temperature, velocity: cloth.shell's surface_air).  No
+//                     model: exact up to trilinear sampling.
 //   contact_reaction  field.v1 per-collider reaction (force, point, torque) ->
 //                     field.v1 body_load over a body set.  Exact transfer.
 #ifndef RISE_SIMULATION_PORT_ADAPTERS_H
@@ -32,6 +38,7 @@ constexpr const char* UnitScaleAdapterId = "unit_scale";
 constexpr const char* FieldRelabelAdapterId = "field_relabel";
 constexpr const char* RigidSurfaceAdapterId = "rigid_surface";
 constexpr const char* AerodynamicDragAdapterId = "aerodynamic_drag";
+constexpr const char* GasSampleAdapterId = "gas_sample";
 constexpr const char* ContactReactionAdapterId = "contact_reaction";
 
 //! What a factory may read besides its parameters: the two port

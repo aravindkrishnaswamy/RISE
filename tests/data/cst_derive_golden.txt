@@ -72,7 +72,7 @@ scenes/FeatureBased/Textures/weathered_workbench.RISEscene  769c2c370cd236f5a55a
 scenes/FeatureBased/VCM/vcm_sdf_luminaire_jellyfish.RISEscene  e33d3e32343b8faba3088a95157b9165568a5119fa21a2e9527e961dbd926c78  36422  208
 scenes/FeatureBased/VCM/vcm_veach_egg_displaced.RISEscene  cb4666ed4425190ef16e498194e0961867fb8ae9d82d8b5fc5a45243df61f8b6  2747  47
 scenes/Showcase/Simulation/conjurer.RISEscene  8d4e90c34a773af3587f40beb5555c50dd274e2b1672a3d1fccfb98edb19cdcd  4157  60
-scenes/Showcase/Simulation/hearth.RISEscene  f236d5da2f4fc1a98da6f08821c5bb8a6326e2b3eaa4039eea54abf15e970554  4256  63
+scenes/Showcase/Simulation/hearth.RISEscene  fab2cb32e3665b49a5c32cfdd42886a6cb1e9e6438a5f27d584e678d18e7de4a  4256  63
 scenes/Showcase/Simulation/honey.RISEscene  db02f9d65a28b28157ebfde675cd03545457bd2194140b71eb137dc954156401  5178  67
 scenes/Showcase/Simulation/monsoon.RISEscene  d1c9c78db9892e89f3568c1101babace78f8724f316c270948335597205a55e3  4517  63
 scenes/Showcase/Simulation/tide.RISEscene  1d891b1de4749964aed54425d39f1250f7ed672e315cc426000185c80998529c  6309  82
