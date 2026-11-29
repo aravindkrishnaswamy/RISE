@@ -61,6 +61,28 @@ namespace RISE
 				source.release();
 			}
 
+			//! The UV-to-screen partials follow the same linear map as the UV
+			//! (uv' = L uv + offset, L = R(rotation) * diag(scale_u, scale_v)),
+			//! so a raster source picks the mip level for the TRANSFORMED UV --
+			//! a scale of 10 is ten times as many texels per pixel.  (Before
+			//! 2026-11-28 the footprint was forwarded unchanged, so a scaled UV
+			//! mip-filtered at the wrong level: aliasing when tiled up, blur
+			//! when scaled down.)
+			inline void ApplyTransform( RayIntersectionGeometric& ri ) const
+			{
+				ri.ptCoord = ApplyTransform( ri.ptCoord );
+				TextureFootprint& f = ri.txFootprint;
+				if( f.valid ) {
+					const Scalar l00 =  cosR * scaleU, l01 = sinR * scaleV;
+					const Scalar l10 = -sinR * scaleU, l11 = cosR * scaleV;
+					const Scalar dudx = l00 * f.dudx + l01 * f.dvdx;
+					const Scalar dvdx = l10 * f.dudx + l11 * f.dvdx;
+					const Scalar dudy = l00 * f.dudy + l01 * f.dvdy;
+					const Scalar dvdy = l10 * f.dudy + l11 * f.dvdy;
+					f.dudx = dudx; f.dvdx = dvdx; f.dudy = dudy; f.dvdy = dvdy;
+				}
+			}
+
 			inline Point2 ApplyTransform( const Point2& uv ) const
 			{
 				if( isIdentity ) return uv;
@@ -101,7 +123,7 @@ namespace RISE
 			{
 				if( isIdentity ) return source.GetColor( ri );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetColor( ri2 );
 			}
 
@@ -109,7 +131,7 @@ namespace RISE
 			{
 				if( isIdentity ) return source.GetColorNM( ri, nm );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetColorNM( ri2, nm );
 			}
 
@@ -124,7 +146,7 @@ namespace RISE
 			{
 				if( isIdentity ) return source.GetRadianceNM( ri, nm );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetRadianceNM( ri2, nm );
 			}
 
@@ -133,7 +155,7 @@ namespace RISE
 			{
 				if( isIdentity ) return source.GetRadianceColor( ri );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetRadianceColor( ri2 );
 			}
 
@@ -147,7 +169,7 @@ namespace RISE
 				// on the spectral integrator path.
 				if( isIdentity ) return source.GetSpectrum( ri );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetSpectrum( ri2 );
 			}
 
@@ -155,7 +177,7 @@ namespace RISE
 			{
 				if( isIdentity ) return source.GetAlpha( ri );
 				RayIntersectionGeometric ri2 = ri;
-				ri2.ptCoord = ApplyTransform( ri.ptCoord );
+				ApplyTransform( ri2 );
 				return source.GetAlpha( ri2 );
 			}
 
@@ -169,6 +191,7 @@ namespace RISE
 			//! for the full rationale and which composites do NOT recurse.
 			bool IsSpectrallyDefined() const { return source.IsSpectrallyDefined(); }
 			unsigned int GetPathDependence() const { return source.GetPathDependence(); }
+			bool ReadsWorldPosition() const { return source.ReadsWorldPosition(); }
 		};
 	}
 }

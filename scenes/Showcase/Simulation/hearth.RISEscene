@@ -10,9 +10,9 @@ RISE ASCII SCENE 7
 #                   look: `methane_soot_yield 0.1`, `soot_radiative_fraction_cap 0.45`,                     #
 #                   `soot_self_absorption 1`: a sooty-fuel look on methane chemistry, about three times     #
 #                   methane's fitted soot; real methane makes far less); cloth.shell `pennant` reads the    #
-#                   fire's gas velocity and temperature one way through `port_source ... via               #
-#                   aerodynamic_drag` (quadratic drag of the hot gas on the silk).  That is the only        #
-#                   fire-cloth coupling there is: the fire does not heat, scorch or burn the cloth, and     #
+#                   fire's gas (velocity, temperature, ideal-gas density) one way through `port_source      #
+#                   surface_air ... via gas_sample`, its own plate air model (m3a.11) making the load.  The #
+#                   only fire-cloth coupling there is: the fire does not heat, scorch or burn the cloth, and#
 #                   the glass of water is static geometry.  The fire's light on the silk, the stool and     #
 #                   the glass is ordinary light transport from the emitting medium.                         #
 #   Frame:          z up, metres: the fire's own frame (domain 0..2.12 x 0..2.12 x 0..3.26 at tier 6, the   #
@@ -65,7 +65,7 @@ file_rasterizeroutput
 	type			PNG
 	bpp				8
 	color_space		sRGB
-	exposure		8.0
+	exposure		9.3
 	display_transform	aces
 }
 
@@ -84,10 +84,10 @@ animation_options
 
 pinhole_camera
 {
-	location		2.12 -1.48 0.40
-	lookat			1.10 1.12 1.06
+	location		1.95 -1.10 0.40
+	lookat			1.50 1.10 0.95
 	up				0 0 1
-	fov				50.0
+	fov				54.0
 }
 
 #############################################################################################################
@@ -137,7 +137,9 @@ global_medium
 # 2.5 Hz) and flicking its tip.  A 30 g/m^2 strip at 17 x 31 once stopped at 2.1 s ("cloth Newton did not reach its tolerance",
 # residual 64 m/s^2): with self-collision on, some self-contact pairs made the multigrid preconditioner set-up fail and the
 # solver fell back to gradient steps (fixed in cloth.shell m3a.10 by a block-Jacobi CG fallback).  The strip is now 15 g/m^2
-# and stays straighter; `substeps 16`, `newton_iterations 100` are the other showcase cloth's settings.
+# and stays straighter; `substeps 16`, `newton_iterations 100` are the other showcase cloth's settings.  Since cloth.shell
+# m3a.11 the silk takes the fire's gas (`gas_sample` into `surface_air`) and makes its own load with the default plate air
+# model (lift linear in the tilt, broadside drag, skin friction, added mass); it no longer needs `drag_coefficient 0`.
 
 cloth_simulation
 {
@@ -158,8 +160,7 @@ cloth_simulation
 	self_collision	TRUE
 	substeps		16
 	newton_iterations	100
-	drag_coefficient	0		# the room's air reaches the silk through aerodynamic_drag (drag on the velocity relative to the gas); cloth.shell's still-air default would count it twice
-	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 2.5
+	port_source		surface_air from fire.volume via gas_sample time_offset 2.5		# the gas at the silk; cloth.shell's plate air model (the default) makes the load
 }
 
 simulated_mesh_geometry
@@ -172,13 +173,13 @@ simulated_mesh_geometry
 uniformcolor_painter
 {
 	name			pnt_silk_warp
-	color			0.95 0.55 0.15
+	color			1.0 0.50 0.08
 }
 
 uniformcolor_painter
 {
 	name			pnt_silk_weft
-	color			1.0 0.80 0.40
+	color			1.0 0.72 0.22
 }
 
 weave_material
@@ -308,10 +309,10 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_wall
-	pta				-8 2.6 0
-	ptb				 8 2.6 0
-	ptc				 8 2.6 9
-	ptd				-8 2.6 9
+	pta				-8 2.2 0
+	ptb				 8 2.2 0
+	ptc				 8 2.2 9
+	ptd				-8 2.2 9
 }
 
 uniformcolor_painter
@@ -466,24 +467,17 @@ standard_object
 	position		1.60 0.55 0.42
 }
 
-# A faint cool moonlight from a window behind the camera: the only light that is not the fire.
-directional_light
+# Warm bounce from the lit floor in front of the hearth: a large, low, soft source facing up, out of frame below the
+# camera's view.  It lights the silk's underside the way the floor and the hearth ring, lit by the flame, would (the
+# model's own soot above the flame shades the pennant from the flame's direct light), and, being large and far below,
+# its shadows of the rod and the pennant fall high on the wall, soft and out of frame.  There is no moon or window
+# light: those threw hard shadows of the rod and pennant onto the wall and a cool halo in the haze.
+rect_light
 {
-	name			moon
-	power			0.0012
-	color			0.55 0.65 1.0
-	direction		0.4 -0.8 0.45
-}
-
-# A cool window light between the wall and the pennant, aimed back at it: a subtle back-light that makes the silk
-# read against the dark wall.  The flame stays the dominant light.
-spot_light
-{
-	name			pennant_rim
-	position		1.15 1.75 2.15
-	target			1.04 1.04 1.85
-	color			0.85 0.88 1.0
-	power			0.0065
-	inner			10
-	outer			38
+	name			floor_bounce
+	center			1.60 -0.70 0.05
+	size			0.90 0.50
+	facing			0 0 1
+	color			1.0 0.55 0.2
+	exitance		0.18
 }

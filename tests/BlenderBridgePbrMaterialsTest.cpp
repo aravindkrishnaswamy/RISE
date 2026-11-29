@@ -65,8 +65,8 @@ int main()
 {
 	std::cout << "=== BlenderBridgePbrMaterialsTest (ABI v24) ===" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
-	Check( rise_blender_api_version() == 27, "rise_blender_api_version() == 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
+	Check( rise_blender_api_version() == 28, "rise_blender_api_version() == 28" );
 
 	// 1. RISE_BLENDER_MATERIAL_ROUGH_DIELECTRIC: constant alpha, painter roughness,
 	//    dispersion Cauchy IOR, and invalid-slot refusal.

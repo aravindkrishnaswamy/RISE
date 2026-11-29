@@ -17,6 +17,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
@@ -69,7 +70,16 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // instead of giving Newton no direction (ClothModel.cpp Solve; it fell back to a scaled gradient step
 // and stalled in crumpled self-contact).  Only runs that reach that case change (the progress detail
 // then counts "block-Jacobi fallbacks"); every other run gives the frames of m3a.9.
-constexpr const char* SolverVersion = "m3a.10";
+// m3a.11: the air is an inclined plate by default (air_model plate; ClothModel.h AirModel): an implicit
+// quasi-steady normal force (attached-flow lift linear in the tilt, with the thin aerofoil's chordwise
+// loading, plus broadside drag), skin friction by Reynolds number (viscosity by Sutherland's law at a
+// gas port's temperature) and added air mass along the normal (added_mass), minimised with the step
+// instead of m3a.9's held explicit drag and its limiter; the gas comes from the surface_air port (the
+// gas_sample adapter) or is still.  air_model normal keeps m3a.10's model; the linear model of an
+// implicitly coupled sheet (a partner's steps) keeps m3a.10's explicit drag and no added mass, so a
+// liquid group's frames are m3a.10's.  Every other run with air differs from m3a.10; a vacuum
+// (drag_coefficient 0) gives the frames of m3a.10.
+constexpr const char* SolverVersion = "m3a.11";
 constexpr const char* StateFormat = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
@@ -96,6 +106,10 @@ constexpr const char* ElementsPort = "surface_elements";
 // dynamics as the partner's linearised copy of the cloth (liquid.mac's
 // implicit sheets).
 constexpr const char* StepsPort = "surface_load_steps";
+// m3a.11: the gas at the vertices for the plate air model (field.v1 over the vertices: density kg/m^3,
+// temperature K, velocity m/s x3), read at each macro step's start and held, as surface_load.  Unbound
+// or unavailable: still air.
+constexpr const char* AirPort = "surface_air";
 // M6 (coupling): a mesh collider with motion {type: port, port: <name>} follows
 // the mesh.v2 surface accepted on <name>; the contact reaction on every such
 // collider is offered on ReactionPort.
@@ -606,6 +620,18 @@ const EvidenceSpec DragSpecs[] = {
 		{1.3e-4, 7.8e-7, 4.5e-9}},
 };
 
+// m3a.11: the plate air model (only when the run has it; tests/ClothSuiteTest.cpp "ClothAirTest" over
+// the built-in records and the three integrators at the default air): both terminal states are fixed
+// points of every scheme's step, reached to the Newton tolerance (a solver-tolerance level, as
+// drag-flat-n8's).  They check the implementation against closed forms, not the air model against
+// measurement: the label stays preview.
+const EvidenceSpec PlateSpecs[] = {
+	{"plate-flat-n8", "sheet falling broadside in still air with its added mass (lift off: with it a flat sheet glides off and tumbles) to its terminal state: |v - closed form (gravity, quadratic drag, mass damping)| / terminal velocity",
+		{1e-8, 1e-8, 1e-8}},
+	{"plate-edge-n8", "sheet falling edge-on in a uniform updraft to its terminal state: |speed relative to the gas - closed form (skin friction on both faces by Reynolds number, mass damping)| / terminal speed",
+		{1e-8, 1e-8, 1e-8}},
+};
+
 struct EvidenceKey {
 	Material material;
 	Triangulation triangulation;
@@ -616,6 +642,8 @@ struct EvidenceKey {
 	BarrierSettings barrier;
 	double thickness = 0;
 	double drag = 0, airDensity = 0;   // the drag cases (only when drag > 0)
+	bool plate = false;                // m3a.11: the plate air cases instead (with drag > 0)
+	AirSettings air;                   // and their air
 };
 
 V EvidenceConfiguration(const EvidenceKey& k, const char* id, int resolution)
@@ -630,7 +658,12 @@ V EvidenceConfiguration(const EvidenceKey& k, const char* id, int resolution)
 			{"friction_velocity", V::Float(k.barrier.frictionVelocity)}, {"contact_thickness", V::Float(k.thickness)}}));
 	if (k.contact && k.self)
 		m.emplace_back("self_collision", V::MapValue({{"self_friction", V::Float(k.barrier.selfFriction)}}));
-	if (k.drag > 0)
+	if (k.drag > 0 && k.plate) {
+		auto autoValue = [](double x) { return x >= 0 ? V::Float(x) : V::String("auto"); };
+		m.emplace_back("drag", V::MapValue({{"added_mass", V::Float(k.air.addedMass)}, {"air_density", V::Float(k.airDensity)},
+			{"air_model", V::String("plate")}, {"air_viscosity", V::Float(k.air.viscosity)}, {"drag_coefficient", V::Float(k.drag)},
+			{"lift_slope", autoValue(k.air.liftSlope)}, {"skin_friction", autoValue(k.air.skinFriction)}}));
+	} else if (k.drag > 0)
 		m.emplace_back("drag", V::MapValue({{"air_density", V::Float(k.airDensity)}, {"drag_coefficient", V::Float(k.drag)}}));
 	return V::MapValue(m);
 }
@@ -666,6 +699,16 @@ std::vector<EvidenceCase> RunEvidence(const EvidenceKey& k, EvidencePart part)
 		t.resolution = resolution;
 		return std::async(std::launch::async, [t, fn]() { return fn(t); });
 	};
+	if (part == EvidencePart::Drag && k.plate) {
+		const AirSettings air = k.air;
+		auto fFlat = launch(8, [air](const CaseSettings& t) { return RunPlateFall(t, air, false); });
+		auto fEdge = launch(8, [air](const CaseSettings& t) { return RunPlateFall(t, air, true); });
+		const CaseResult flat = fFlat.get();
+		add(PlateSpecs[0], 8, flat, flat.error);
+		const CaseResult edge = fEdge.get();
+		add(PlateSpecs[1], 8, edge, edge.error);
+		return out;
+	}
 	if (part == EvidencePart::Drag) {
 		const double cd = k.drag, rho = k.airDensity;
 		auto fFlat = launch(8, [cd, rho](const CaseSettings& t) { return RunDragFall(t, cd, rho, false); });
@@ -803,10 +846,14 @@ std::vector<EvidenceCase> Evidence(const EvidenceKey& k)
 	EvidenceKey base = k;
 	base.contact = false;
 	base.drag = base.airDensity = 0;
+	base.plate = false;
+	base.air = AirSettings{};
 	std::vector<EvidenceCase> cases = Memoised(base, EvidencePart::Canonical);
 	if (k.contact) {
 		EvidenceKey contact = k;
 		contact.drag = contact.airDensity = 0;
+		contact.plate = false;
+		contact.air = AirSettings{};
 		const std::vector<EvidenceCase> more = Memoised(contact, EvidencePart::Contact);
 		cases.insert(cases.end(), more.begin(), more.end());
 	}
@@ -946,6 +993,7 @@ struct ClothState {
 	std::vector<std::uint32_t> stepSegment;
 	std::uint64_t stepCursor = 0, segmentOrdinal = 0;
 	std::vector<double> linearX0;    // M7e: the linear model's origin (empty: none)
+	std::vector<double> airDensity, airTemperature, airVelocity;   // m3a.11: the held surface_air gas (empty: none)
 };
 
 struct ClothToken final : SolverStateToken {
@@ -983,6 +1031,7 @@ private:
 	std::vector<std::uint32_t> stepSegment_;
 	std::uint64_t stepCursor_ = 0, segmentOrdinal_ = 0;
 	bool AcceptLoads(double time, IPortExchange* ports, std::string& error);
+	bool AcceptAir(double time, IPortExchange* ports, std::string& error);   // m3a.11
 	ClothState Capture() const;
 	bool Apply(ClothState&& state, std::string& error);
 	bool TrackFailure(std::string& error) const;
@@ -1097,6 +1146,26 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	model.pressure = p.Real("pressure", 0.0);
 	model.dragCoefficient = p.Real("drag_coefficient", StillAirDragCoefficient);
 	model.airDensity = p.Real("air_density", StillAirDensity);
+	// m3a.11: the air model and its coefficients ("auto": from the sheet and the flow).
+	model.airModel = p.Text("air_model", "plate", {"plate", "normal"}) == "plate" ? AirModel::Plate : AirModel::Normal;
+	auto autoReal = [&p](const char* key) {
+		const V* v = p.Raw(key);
+		if (!v || (v->GetType() == V::Text && v->GetText() == "auto")) { p.out.emplace_back(key, V::String("auto")); return -1.0; }
+		double x = -1;
+		bool good = false;
+		if (v->GetType() == V::Text) {
+			char* end = nullptr;
+			x = std::strtod(v->GetText().c_str(), &end);
+			good = end && *end == '\0' && !v->GetText().empty() && std::isfinite(x);
+		} else good = Number(*v, x);
+		if (!good || !(x >= 0)) { p.Bad(std::string(key) + " must be auto or a non-negative number"); return -1.0; }
+		p.out.emplace_back(key, V::Float(x));
+		return x;
+	};
+	model.liftSlope = autoReal("lift_slope");
+	model.skinFriction = autoReal("skin_friction");
+	model.airViscosity = p.Real("air_viscosity", StillAirViscosity);
+	model.addedMass = p.Real("added_mass", 1.0);
 	model.damping = p.Bool("damping", true);
 	NewtonOptions newton;
 	newton.tolerance = p.Real("newton_tolerance", interactive ? 1e-2 : 1e-3);
@@ -1123,6 +1192,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	if (!(rate > 0)) return Fail(error, "frame_rate must be positive");
 	if (!(model.contactStiffness >= 0) || !(model.contactThickness >= 0) || !(model.dragCoefficient >= 0) ||
 		!(model.airDensity >= 0)) return Fail(error, "contact and drag parameters must not be negative");
+	if (!(model.airViscosity > 0) || !(model.addedMass >= 0))
+		return Fail(error, "air_viscosity must be positive and added_mass not negative");
 	const bool anyContact = !model.colliders.empty() || !model.meshColliders.empty() ||
 		(model.contact == ContactModel::Barrier && model.barrier.selfCollision);
 	if (model.contact == ContactModel::Penalty && (!model.meshColliders.empty() || model.barrier.selfCollision))
@@ -1208,7 +1279,10 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			{{"column", "index", "1", 1}, {"element", "index", "1", 1}, {"gradient", "force", "N", 3}, {"kind", "index", "1", 1},
 			 {"row", "index", "1", 1}, {"stiffness", "stiffness", "N/m", 9}}, elementsDomain_},
 		{StepsPort, "surface load steps", "N s", "field.v1", false, "",
-			{{"impulse", "impulse", "N s", 3}, {"segment", "index", "1", 1}}, ""}};
+			{{"impulse", "impulse", "N s", 3}, {"segment", "index", "1", 1}}, ""},
+		{AirPort, "surface air", "m/s", "field.v1", false, "",
+			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1}, {"velocity", "velocity", "m/s", 3}},
+			topology_}};
 	// M6: each port-driven collider accepts its surface; the reactions on all of them are offered.
 	for (const auto& pc : colliders_)
 		candidate.ports.push_back({pc.port, "collider surface", "m", "mesh.v2", false, "", {{"position", "position", "m", 3}}, pc.topology});
@@ -1237,14 +1311,19 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	// default) the drag cases.
 	const bool barrierContact = model.contact == ContactModel::Barrier && anyContact;
 	const bool sceneMotion = !scene.tracks.empty();
-	const bool predictiveConditions = !interactive && !sceneMotion && (!anyContact || barrierContact);
+	// m3a.11: the plate air model is a preview model (its cases check the implementation against closed
+	// forms; nothing checks the quasi-steady air against measured flows).
+	const bool plateAir = model.airModel == AirModel::Plate && model.dragCoefficient > 0 && model.airDensity > 0;
+	const bool predictiveConditions = !interactive && !sceneMotion && (!anyContact || barrierContact) && !plateAir;
 	candidate.evidence.fidelity = predictiveConditions ? "predictive" : "preview";
 	caps.earnableFidelity = predictiveConditions ? std::vector<std::string>{"preview", "predictive"} :
 		std::vector<std::string>{"preview"};
 	if (!predictiveConditions)
 		caps.fidelityLimit = interactive ? "interactive mode accepts truncated Newton iterates" :
 			sceneMotion ? "motion sampled from the scene is not covered by the validation cases" :
-			"penalty contact has no collision detection";
+			(anyContact && !barrierContact) ? "penalty contact has no collision detection" :
+			"the plate air model (quasi-steady lift and drag, skin friction, local added mass) is checked against closed "
+			"forms only, not against measured flows";
 	// What the label covers (docs/SIMULATION_SOLVER_CONTRACT.md section 5), as
 	// conditions and one sentence; both are bound into the evidence digests.
 	{
@@ -1263,7 +1342,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			{"bending", {bending}},
 			{"colliders", colliders},
 			{"contact", {!anyContact ? "none" : model.contact == ContactModel::Barrier ? "barrier" : "penalty"}},
-			{"drag", {model.dragCoefficient > 0 ? "quadratic-normal-still-air" : "none"}},
+			{"drag", {!(model.dragCoefficient > 0) ? "none" : plateAir ? "plate-quasi-steady" :
+				"quadratic-normal-still-air"}},
 			{"integrator", {integrator}},
 			{"material", {model.material.name}},
 			{"mesh", {"structured-sheet"}},
@@ -1282,11 +1362,17 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			"intersection-free tumble, no energy gain";
 		if (barrierContact && model.barrier.selfCollision) scope += "; layers' force balance, friction between layers, an "
 			"intersection-free fold";
-		if (model.dragCoefficient > 0) scope += "; in still air, a flat sheet's terminal velocity and an edge-on fall";
+		if (plateAir) scope += "; a flat sheet's terminal velocity in still air with its added mass and an edge-on sheet's "
+			"terminal speed under skin friction in a uniform updraft";
+		else if (model.dragCoefficient > 0) scope += "; in still air, a flat sheet's terminal velocity and an edge-on fall";
 		scope += "); it does not bound the error of a given bake and does not "
 			"cover imported irregular meshes, measured fabric behaviour, deforming "
 			"colliders or motion sampled from the scene";
-		if (model.dragCoefficient > 0) scope += ", nor the air beyond its model (quadratic pressure drag along the normal "
+		if (plateAir) scope += ", nor the air beyond its quasi-steady plate model (normal force with attached-flow lift and "
+			"broadside drag, the lift's skew part lagged per step, skin friction by Reynolds number, a local added-mass "
+			"estimate with the gas's acceleration left out; no reactive flutter terms, wake, stall or its hysteresis, "
+			"vortex shedding or sub-grid gusts, and gas from a port held over each macro step)";
+		else if (model.dragCoefficient > 0) scope += ", nor the air beyond its model (quadratic pressure drag along the normal "
 			"against still air: no skin friction, no added mass of the air, no wake, flutter or wind)";
 		if (barrierContact && model.barrier.selfCollision) scope += ", nor the shape of a self-contact fold (no analytic "
 			"reference; self-convergence only)";
@@ -1346,6 +1432,15 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	key.thickness = model.contactThickness;
 	key.drag = model.dragCoefficient;
 	key.airDensity = model.dragCoefficient > 0 ? model.airDensity : 0;
+	key.plate = plateAir;
+	if (plateAir) {
+		key.air.dragCoefficient = model.dragCoefficient;
+		key.air.density = model.airDensity;
+		key.air.viscosity = model.airViscosity;
+		key.air.liftSlope = model.liftSlope;
+		key.air.skinFriction = model.skinFriction;
+		key.air.addedMass = model.addedMass;
+	}
 	candidate.evidence.cases = Evidence(key);
 	candidate.notes.push_back("material " + model.material.name + ": " + model.material.source);
 	candidate.notes.push_back("Rayleigh damping is calibrated, not measured");
@@ -1356,7 +1451,15 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 		candidate.notes.push_back("barrier contact with continuous collision detection and lagged smoothed friction");
 	if (barrierContact && model.barrier.selfCollision)
 		candidate.notes.push_back("cloth-cloth barrier contact with lagged smoothed friction between layers (self_friction)");
-	if (model.dragCoefficient > 0) {
+	if (plateAir) {
+		std::ostringstream air;
+		air << "air: inclined-plate model (preview), C_D " << model.dragCoefficient << ", lift slope "
+			<< (model.liftSlope >= 0 ? std::to_string(model.liftSlope) : std::string("auto (Helmbold, the sheet's aspect ratio along the flow)"))
+			<< ", skin friction " << (model.skinFriction >= 0 ? std::to_string(model.skinFriction) : std::string("auto (Blasius / mixed)"))
+			<< ", added mass x" << model.addedMass << "; the gas from " << AirPort << " when connected, else still air (rho "
+			<< model.airDensity << " kg/m^3)";
+		candidate.notes.push_back(air.str());
+	} else if (model.dragCoefficient > 0) {
 		std::ostringstream air;
 		air << "still air: quadratic normal drag, C_d " << model.dragCoefficient << ", rho " << model.airDensity
 			<< " kg/m^3 (no skin friction or added mass)";
@@ -1387,6 +1490,7 @@ bool ClothSolver::Start(std::string& error)
 		return Fail(error, "the sheet starts within the contact offset of a collider (contact_thickness)");
 	system_.portPressure.clear();
 	system_.portTraction.clear();
+	system_.portAirDensity.clear(); system_.portAirTemperature.clear(); system_.portAirVelocity.clear();
 	t_ = 0; next_ = 0; finished_ = count_ == 0; segN_ = segJ_ = 0; segStart_ = segTarget_ = 0;
 	held_ = false; heldFor_ = 0;
 	staticSent_ = false;
@@ -1572,6 +1676,53 @@ bool ClothSolver::AcceptLoads(double time, IPortExchange* ports, std::string& er
 	return true;
 }
 
+// m3a.11: surface_air: field.v1 over the sheet's vertices (domain: the topology digest) with exactly the
+// channels density (kg/m^3), temperature (K) and velocity (m/s x3); unbound or unavailable: still air.
+// Only the plate air model takes a gas.
+bool ClothSolver::AcceptAir(double time, IPortExchange* ports, std::string& error)
+{
+	system_.portAirDensity.clear();
+	system_.portAirTemperature.clear();
+	system_.portAirVelocity.clear();
+	if (!ports) return true;
+	std::shared_ptr<const Bytes> bytes;
+	const auto status = ports->Accept(AirPort, time, bytes, error);
+	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) { error.clear(); return true; }
+	if (status != PortStatus::Ready) return false;
+	if (model_.airModel != AirModel::Plate)
+		return Fail(error, std::string(AirPort) + " is connected but air_model is normal (m3a.10's still-air drag): the gas needs air_model plate");
+	if (!(model_.dragCoefficient > 0) || !(model_.airDensity > 0))
+		return Fail(error, std::string(AirPort) + " is connected to a cloth in a vacuum (drag_coefficient 0 or air_density 0)");
+	FieldFrame f;
+	if (!DecodeField(*bytes, CodecBudget, f, error)) return false;
+	const std::uint32_t n = system_.Vertices();
+	if (f.domain != topology_ || f.count != n)
+		return Fail(error, std::string(AirPort) + " must be a field.v1 over the sheet's vertices (domain: its topology digest)");
+	const FieldChannel *rho = nullptr, *temp = nullptr, *vel = nullptr;
+	for (const auto& c : f.channels) {
+		if (c.name == "density" && c.components == 1 && c.units == "kg/m^3") rho = &c;
+		else if (c.name == "temperature" && c.components == 1 && c.units == "K") temp = &c;
+		else if (c.name == "velocity" && c.components == 3 && c.units == "m/s") vel = &c;
+		else return Fail(error, std::string(AirPort) + " channels are density (1, kg/m^3), temperature (1, K) and velocity (3, m/s)");
+	}
+	if (!rho || !temp || !vel) return Fail(error, std::string(AirPort) + " needs its density, temperature and velocity channels");
+	std::vector<double> d(n), t(n), u(3*std::size_t(n));
+	for (std::uint32_t q = 0; q < n; ++q) {
+		d[q] = FromF32(rho->values[q]);
+		t[q] = FromF32(temp->values[q]);
+		if (!(d[q] >= 0) || !std::isfinite(d[q]) || !(t[q] > 0) || !std::isfinite(t[q]))
+			return Fail(error, std::string(AirPort) + ": a density must be finite and not negative, a temperature finite and positive");
+	}
+	for (std::size_t k = 0; k < u.size(); ++k) {
+		u[k] = FromF32(vel->values[k]);
+		if (!std::isfinite(u[k])) return Fail(error, std::string(AirPort) + ": velocities must be finite");
+	}
+	system_.portAirDensity.swap(d);
+	system_.portAirTemperature.swap(t);
+	system_.portAirVelocity.swap(u);
+	return true;
+}
+
 // M7e: StepsPort (unbound or unavailable: none, the held load alone).
 bool ClothSolver::AcceptSteps(IPortExchange* ports, double time, std::string& error)
 {
@@ -1641,6 +1792,7 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 			// port values are read once, at its start, and held over all of it.
 			if (!macro || !held_ || heldFor_ != request.macroEnd) {
 				if (!AcceptLoads(segStart_, ports, error)) return false;
+				if (!AcceptAir(segStart_, ports, error)) return false;   // m3a.11
 				if (!AcceptColliders(segStart_, macro ? request.macroEnd : segTarget_, ports, error)) return false;
 				if (!AcceptSteps(macro ? ports : nullptr, segStart_, error)) return false;   // M7e
 				// M7f: a `force` channel on surface_load is an implicitly coupled sheet's load (the
@@ -1828,6 +1980,7 @@ ClothState ClothSolver::Capture() const
 	c.force = system_.portForce;
 	c.stepImpulse = stepImpulse_; c.stepSegment = stepSegment_; c.stepCursor = stepCursor_; c.segmentOrdinal = segmentOrdinal_;
 	if (system_.Linear()) c.linearX0 = system_.LinearOrigin();
+	c.airDensity = system_.portAirDensity; c.airTemperature = system_.portAirTemperature; c.airVelocity = system_.portAirVelocity;
 	c.colliders = SaveColliders();
 	return c;
 }
@@ -1845,12 +1998,15 @@ bool ClothSolver::Apply(ClothState&& c, std::string& error)
 	if (c.x.size() != dofs || c.v.size() != dofs || (!c.xPrev.empty() && c.xPrev.size() != dofs) ||
 		(!c.vPrev.empty() && c.vPrev.size() != dofs) || (!c.pressure.empty() && c.pressure.size() != dofs/3) ||
 		(!c.traction.empty() && c.traction.size() != dofs) || (!c.force.empty() && c.force.size() != dofs) ||
+		(!c.airDensity.empty() && (c.airDensity.size() != dofs/3 || c.airTemperature.size() != dofs/3 || c.airVelocity.size() != dofs)) ||
+		(c.airDensity.empty() && (!c.airTemperature.empty() || !c.airVelocity.empty())) ||
 		(c.havePrev && (c.xPrev.empty() || c.vPrev.empty())))
 		return Fail(error, "cloth solver state does not match the configured sheet");
 	system.x.swap(c.x); system.v.swap(c.v); system.xPrev.swap(c.xPrev); system.vPrev.swap(c.vPrev);
 	system.hPrev = c.hPrev; system.havePrev = c.havePrev; system.time = c.time;
 	system.portPressure.swap(c.pressure); system.portTraction.swap(c.traction);
 	system.portForce.swap(c.force);
+	system.portAirDensity.swap(c.airDensity); system.portAirTemperature.swap(c.airTemperature); system.portAirVelocity.swap(c.airVelocity);
 	if (!c.linearX0.empty()) {
 		if (c.linearX0.size() != dofs) return Fail(error, "cloth solver state does not match the configured sheet (linear model)");
 		system.BeginLinearAt(c.linearX0);
@@ -1892,6 +2048,12 @@ bool ClothSolver::Checkpoint(Bytes& state, std::string& error)
 		m.emplace_back("load_step_segment", V::Unsigned(segmentOrdinal_));
 	}
 	if (system_.Linear()) m.emplace_back("linear_x0", V::BytesValue(PackDoubles(system_.LinearOrigin())));
+	// m3a.11: the held surface_air gas, only when one is held (earlier states are unchanged).
+	if (!system_.portAirDensity.empty()) {
+		m.emplace_back("air_gas_density", V::BytesValue(PackDoubles(system_.portAirDensity)));
+		m.emplace_back("air_gas_temperature", V::BytesValue(PackDoubles(system_.portAirTemperature)));
+		m.emplace_back("air_gas_velocity", V::BytesValue(PackDoubles(system_.portAirVelocity)));
+	}
 	return RISECBOR64::Encode(V::MapValue(m), state, &error);
 }
 
@@ -1931,6 +2093,11 @@ bool ClothSolver::Restore(const Bytes& state, std::string& error)
 	}
 	if (v.Find("linear_x0") && !UnpackDoubles(v.Find("linear_x0"), dofs, c.linearX0, false))
 		return Fail(error, "cloth solver state does not match the configured sheet (linear model)");
+	if ((v.Find("air_gas_density") || v.Find("air_gas_temperature") || v.Find("air_gas_velocity")) &&
+		(!UnpackDoubles(v.Find("air_gas_density"), dofs/3, c.airDensity, false) ||
+		 !UnpackDoubles(v.Find("air_gas_temperature"), dofs/3, c.airTemperature, false) ||
+		 !UnpackDoubles(v.Find("air_gas_velocity"), dofs, c.airVelocity, false)))
+		return Fail(error, "cloth solver state does not match the configured sheet (surface_air)");
 	if (!Apply(std::move(c), error)) return false;
 	staticSent_ = false;
 	return true;

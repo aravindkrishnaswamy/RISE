@@ -85,6 +85,8 @@ namespace RISE
 			void RegenerateData() {}
 			bool IsSpectrallyDefined() const { return source.IsSpectrallyDefined(); }
 			unsigned int GetPathDependence() const { return source.GetPathDependence(); }
+			//! DL-292: reads P when an operand does.
+			bool ReadsWorldPosition() const { return source.ReadsWorldPosition(); }
 		};
 	}
 }

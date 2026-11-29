@@ -494,12 +494,30 @@ matching `widthValid = false`. Both were already false by construction.
 
 **Deliberately NOT changed:** the ~25 `ri2.txFootprint.valid = false`
 invalidations in `MappingPainter`, `TexCoord1Painter`,
-`StochasticTilePainter` and `ScatterPainter`. Those exist because the
+`StochasticTilePainter` and `ScatterPainter`.  Those invalidations exist because the
 wrapper remaps the UV *domain*, which invalidates the UV Jacobian and
 nothing else. The world-space footprint width is unaffected by a UV remap,
 so leaving `widthValid` set is both correct and strictly better: an `fbm`
-under a `mapping_painter` keeps its octave fade. `TextureExpressionVMTest`
-test 39's `valid`-flag assertions therefore stand unchanged.
+under a `mapping_painter` keeps its octave fade. `TextureExpressionVMTest` test 39's `valid`-flag assertions therefore
+stand unchanged.
+
+(`UVTransformPainter` --
+glTF `KHR_texture_transform`, the Blender bridge's Mapping node, and the
+`uv_transform_painter` chunk -- is the one UV wrapper that keeps a valid
+footprint: since 2026-11-28 it maps (dudx, dvdx) and (dudy, dvdy) by the
+same 2x2 linear part as the UV, so a raster source mip-filters at the
+level the transformed UV needs.  Before that it forwarded the footprint
+UNCHANGED, which selected a mip too fine when tiling up and too coarse
+when scaling down; `tests/PainterExtensionsTest.cpp` pins the new map.  This changes the mip level, and so the filtering, of every MIP-FILTERED
+glTF `KHR_texture_transform` binding with a scale or rotation -- e.g.
+`SheenChair.glb`'s base-colour textures (the fabric's scale 7; the wood's
+scale 3 with rotation 0.0873, which its metallic-roughness shares) -- and of
+every Blender Mapping-node image texture the bridge exports
+(`RISE_BLENDER_PAINTER_UV_TRANSFORM`).  Normal-map bindings are imported
+without mipmaps (`GLTFSceneImporter` builds them `mipmap = false`, so the
+texture painter ignores the footprint): `GlamVelvetSofa.glb`, whose
+transforms are all on normal maps, and `SheenChair.glb`'s normal map are
+unchanged.)
 
 ### 10.2 Tests, and what they cost
 

@@ -3573,6 +3573,50 @@ int main()
 		       "(hoist each draw into its own statement, left to right)" );
 	}
 
+	// DL-292: a painter that forwards another painter's GetPathDependence()
+	// is a composite, and must forward ReadsWorldPosition() too -- or a
+	// P-reading painter wrapped in it slips past
+	// RefuseUngradableWorldPositionIor as a silently ungraded `ior`.
+	{
+		const fs::path paintersDir = testsDir.parent_path() / "src" / "Library" / "Painters";
+		std::vector<std::string> missing;
+		std::error_code ec;
+		size_t composites = 0;
+		for( const fs::directory_entry& e : fs::directory_iterator( paintersDir, ec ) ) {
+			if( !e.is_regular_file() || e.path().extension() != ".h" ) {
+				continue;
+			}
+			std::ifstream in( e.path() );
+			std::stringstream text;
+			text << in.rdbuf();
+			const std::string t = text.str();
+			const bool forwards = t.find( "GetPathDependence() const" ) != std::string::npos &&
+				( t.find( ".GetPathDependence()" ) != std::string::npos || t.find( "->GetPathDependence()" ) != std::string::npos ||
+				  t.find( "CompositeGetPathDependence(" ) != std::string::npos );
+			if( !forwards ) {
+				continue;
+			}
+			++composites;
+			// A forward (an operand's ReadsWorldPosition() is called) or an
+			// unconditional `return true`; a `return false` override does not
+			// count.  TEXTUAL: a mention in a comment would count, and so would
+			// a composite forwarding only some operands (every current header
+			// forwards all) -- a guard against forgetting, not a proof.
+			const bool reports = t.find( ".ReadsWorldPosition()" ) != std::string::npos ||
+				t.find( "->ReadsWorldPosition()" ) != std::string::npos ||
+				t.find( "CompositeReadsWorldPosition(" ) != std::string::npos ||
+				t.find( "ReadsWorldPosition() const { return true; }" ) != std::string::npos;
+			if( !reports ) {
+				missing.push_back( e.path().filename().string() );
+			}
+		}
+		for( const std::string& m : missing ) {
+			std::cout << "  dl292-forwarding: " << m << " forwards GetPathDependence() but not ReadsWorldPosition()" << std::endl;
+		}
+		Check( composites > 20 && missing.empty(),
+			"dl292-forwarding: every Painters/*.h composite (forwards GetPathDependence) also mentions an operand's ReadsWorldPosition() (or returns true)" );
+	}
+
 	std::cout << std::endl
 	          << "(scanned " << scanned << " test files) "
 	          << passCount << " passed, " << failCount << " failed." << std::endl;

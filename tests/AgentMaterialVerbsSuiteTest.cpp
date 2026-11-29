@@ -6683,7 +6683,7 @@ static void TestWeftColorArgument()
 
 			// M-d3d: `checker_painter` -- Painter-category, NOT
 			// `scalar_painter` -- IS colour-pipe-capable, exactly like
-			// any of the 36 colour-painter kinds (or `expression_painter`,
+			// any colour-painter kind (or `expression_painter`,
 			// which this fixture does not carry) -- ACCEPTED and bound.
 			const Agent::AgentSession::AgentMakeFabricResult r4 =
 				sess->MakeFabric( std::string(), "satin", "checkers" );

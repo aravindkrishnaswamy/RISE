@@ -1719,7 +1719,11 @@ static bool IsInstanceOwnParam( const std::string& pname )
 	return pname == "name"        || pname == "parent"      || pname == "source"
 	    || pname == "position"    || pname == "orientation" || pname == "quaternion"
 	    || pname == "matrix"      || pname == "scale"      || pname == "mirror"
-	    || pname == "count_u"     || pname == "count_v";
+	    || pname == "count_u"     || pname == "count_v"
+	    // Object Info is per object (Cycles' Object Info Random differs per
+	    // instance), so an instance never inherits its source's values.
+	    || pname == "object_color" || pname == "object_index"
+	    || pname == "object_random" || pname == "particle_random";
 }
 
 //! 87 step 3c: does this chunk carry a repetition count?  PRESENCE selects the array form,

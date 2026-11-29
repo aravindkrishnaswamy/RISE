@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 27
+#define RISE_BLENDER_API_VERSION 28
 
 #ifdef __cplusplus
 extern "C" {
@@ -627,6 +627,8 @@ typedef struct rise_blender_mesh {
 typedef struct rise_blender_object {
 	const char* name;
 	const char* geometry_name;
+	// A registered material, or "none" for NO material (as the scene parser
+	// reads `material none`; not the job's built-in null material).
 	const char* material_name;
 	float transform[16];
 	int casts_shadows;
@@ -1079,8 +1081,53 @@ RISE_BLENDER_EXPORT int rise_blender_viewport_render(
 	size_t error_message_size
 );
 
+// ABI v28 — Rigid per-object transform edits on a live viewport session, so
+// dragging an object in the Rendered viewport does not re-export the scene.
+// `names[i]` must name an object `create` registered (rise_blender_object
+// .name); `matrices` holds `count` row-major 4x4 matrices, laid out exactly
+// like rise_blender_object.transform.  Validated all-or-nothing: an unknown
+// name or a non-finite matrix fails the call before any object changes.
+// Returns 1 on success; 0 on failure with `error_message` set ("RISE engine
+// busy ..." while anything else holds the engine -- a final render, an
+// export, a material preview or another session's build -- retry later).
+RISE_BLENDER_EXPORT int rise_blender_viewport_set_object_transforms(
+	rise_blender_viewport_session* session,
+	const char* const* names,
+	const float* matrices,
+	uint32_t count,
+	char* error_message,
+	size_t error_message_size
+);
+
 RISE_BLENDER_EXPORT void rise_blender_viewport_destroy(
 	rise_blender_viewport_session* session
+);
+
+// ABI v28 — Write the scene as a native RISE ASCII SCENE 7 file at
+// `scene_path`, built by the SAME translation a render runs (the bridge
+// builds the job exactly as rise_blender_render_scene_ex does and records
+// the scene-language chunk for every entity it registers).  Referenced
+// files (textures, hair, volume slices) and generated ones (.risemesh
+// meshes, .spd spectral curves) are written to `<stem>_assets/` beside the
+// scene (staged, and moved into place only when the export succeeds) and
+// referenced by absolute path; the image output is a PNG at
+// `<scene folder>/rendered/<stem>`, full frame (a render region is not
+// exported).  `<stem>` is the scene file's stem, sanitised to what a file
+// name and scene token can hold, plus a short hash of the raw stem when
+// sanitising changed it.  Names a scene token cannot hold are rewritten (reported).  Anything the
+// scene language cannot carry exactly is reported, one per line, in
+// `warnings` and in the RISE log (a list longer than `warnings_size` ends
+// with a "further warnings omitted" note).  Returns 1 on success, 0 with
+// `error_message` set otherwise.  Waits for the engine while anything else
+// holds it (a render, a viewport build, frame or move, a material preview).
+RISE_BLENDER_EXPORT int rise_blender_export_scene(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	const char* scene_path,
+	char* warnings,
+	size_t warnings_size,
+	char* error_message,
+	size_t error_message_size
 );
 
 RISE_BLENDER_EXPORT void rise_blender_shutdown(void);

@@ -2,8 +2,8 @@
 //
 //  SimulationPortAdapters.cpp - Built-in coupling port adapters and registry
 //
-//  Provides unit_scale, field_relabel, rigid_surface, aerodynamic_drag, and
-//  contact_reaction adapters, canonical CBOR parameter validation, trilinear
+//  Provides unit_scale, field_relabel, rigid_surface, aerodynamic_drag,
+//  gas_sample and contact_reaction adapters, canonical CBOR parameter validation, trilinear
 //  sparse grid sampling, and the adapter factory registry.
 //  Tabs: 4
 //  License Information: Please see the attached LICENSE.TXT file
@@ -537,6 +537,92 @@ private:
 	V effective_;
 };
 
+// ------------------------------------------------------------------ gas_sample
+
+struct GasSettings {
+	std::string velocity = "velocity", temperature = "temperature", densityChannel;
+	double ambientTemperature = 288.15, pressure = 101325, molarMass = 0.028964;
+};
+
+// The gas at a surface's vertices (cloth.shell's surface_air): the grid's velocity, temperature and
+// density (a density channel, or the ideal gas law at the ambient pressure from the temperature), sampled
+// trilinearly at the auxiliary surface's positions.  No model: the cloth's air model turns the gas into a
+// load.  Where the grid holds no temperature (its background, at or below 1 K) the ambient temperature.
+class GasSampleAdapter final : public IPortAdapter {
+public:
+	GasSampleAdapter(GasSettings s, V effective) : s_(std::move(s)), effective_(std::move(effective)) {}
+	bool Handles(const PortDeclaration& offer, const PortDeclaration& accept) const override {
+		return offer.offers && !accept.offers && offer.codec == "grid.v1" && accept.codec == "field.v1";
+	}
+	bool Convert(const PortDeclaration& offer, const PortDeclaration& accept, const Bytes& offered, const StaticPayloadResolver& resolve,
+		std::shared_ptr<const Bytes>& accepted, std::string& error) const override {
+		return ConvertWithAuxiliary(offer, accept, offered, {}, resolve, accepted, error);
+	}
+	bool ConvertWithAuxiliary(const PortDeclaration&, const PortDeclaration& accept, const Bytes& offered,
+		const std::vector<std::shared_ptr<const Bytes>>& auxiliary, const StaticPayloadResolver& resolve,
+		std::shared_ptr<const Bytes>& accepted, std::string& error) const override {
+		if (auxiliary.empty() || !auxiliary[0])
+			return Fail(error, "gas_sample needs the sampled surface (its surface_state) as the connection's auxiliary port");
+		MeshFrame mesh;
+		if (!DecodeMesh(*auxiliary[0], CodecBudget, resolve, mesh, error)) return Fail(error, "gas_sample: surface: " + error);
+		GridFrame g;
+		if (!DecodeGrid(offered, CodecBudget, g, error)) return false;
+		const GridChannel *vel = nullptr, *rho = nullptr, *temp = nullptr;
+		for (const auto& c : g.channels) {
+			if (c.name == s_.velocity) vel = &c;
+			if (!s_.densityChannel.empty() && c.name == s_.densityChannel) rho = &c;
+			if (!s_.temperature.empty() && c.name == s_.temperature) temp = &c;
+		}
+		if (!vel || vel->components != 3) return Fail(error, "gas_sample: no 3-component velocity channel " + s_.velocity);
+		double kv = 1, kr = 1;
+		if (!UnitFactor(vel->units, "m/s", kv)) return Fail(error, "gas_sample: velocity in unknown units " + vel->units);
+		if (!s_.densityChannel.empty() && (!rho || rho->components != 1 || !UnitFactor(rho->units, "kg/m^3", kr)))
+			return Fail(error, "gas_sample: no scalar density channel " + s_.densityChannel + " in kg/m^3 (or a listed unit)");
+		if (!s_.temperature.empty() && (!temp || temp->components != 1 || temp->units != "K"))
+			return Fail(error, "gas_sample: no scalar temperature channel " + s_.temperature + " in K (temperature_channel= for none)");
+		GridSampler sv, sr, st;
+		if (!sv.Bind(*vel, error) || (rho && !sr.Bind(*rho, error)) || (temp && !st.Bind(*temp, error))) return false;
+		double kx = 1;
+		if (!UnitFactor(mesh.positionUnits, "m", kx)) return Fail(error, "gas_sample: surface positions in unknown units");
+		const std::size_t n = mesh.positions.size()/3;
+		const double R = 8.314462618;
+		FieldChannel density{"density", "kg/m^3", 1, {}}, temperature{"temperature", "K", 1, {}}, velocity{"velocity", "m/s", 3, {}};
+		density.values.reserve(n); temperature.values.reserve(n); velocity.values.reserve(3*n);
+		for (std::size_t i = 0; i < n; ++i) {
+			double x[3], u[3];
+			for (int a = 0; a < 3; ++a) x[a] = FromF32(mesh.positions[3*i + a])*kx;
+			sv.Sample(x, u);
+			double T = s_.ambientTemperature;
+			if (temp) { st.Sample(x, &T); if (!(T > 1) || !std::isfinite(T)) T = s_.ambientTemperature; }
+			double d = s_.pressure*s_.molarMass/(R*T);
+			if (rho) { sr.Sample(x, &d); d *= kr; }
+			if (!(d >= 0) || !std::isfinite(d)) d = 0;
+			density.values.push_back(F32(d));
+			temperature.values.push_back(F32(T));
+			for (int a = 0; a < 3; ++a) velocity.values.push_back(F32(std::isfinite(u[a]*kv) ? u[a]*kv : 0.0));
+		}
+		FieldFrame out;
+		out.domain = MeshTopologyDigest(static_cast<std::uint32_t>(n), mesh.indices);
+		if (!accept.domain.empty() && out.domain != accept.domain) return Fail(error, "gas_sample: the surface is not the accepting sheet");
+		out.count = static_cast<std::uint32_t>(n);
+		out.channels = {std::move(density), std::move(temperature), std::move(velocity)};
+		auto bytes = std::make_shared<Bytes>();
+		if (!EncodeField(out, CodecBudget, *bytes, error)) return false;
+		accepted = std::move(bytes);
+		return true;
+	}
+	std::string Identity() const override { return PortAdapterIdentity(GasSampleAdapterId, "1", effective_); }
+	std::string Fidelity() const override { return "predictive"; }
+	std::string Scope() const override {
+		return "the gas's velocity, temperature and density (a channel, or the ideal gas law at the stated pressure and "
+			"molar mass) sampled trilinearly at the surface vertices; exact up to the trilinear interpolation and binary32 "
+			"rounding (no load model: the accepting solver's air model is labelled on its own)";
+	}
+private:
+	GasSettings s_;
+	V effective_;
+};
+
 // ------------------------------------------------------------------ contact_reaction
 
 // Sums per-collider contact (force, point, torque) onto sorted rigid bodies, shifting
@@ -725,6 +811,24 @@ std::shared_ptr<const IPortAdapter> MakeDrag(const V& p, const PortAdapterContex
 	return std::make_shared<AerodynamicDragAdapter>(s, r.Effective());
 }
 
+std::shared_ptr<const IPortAdapter> MakeGasSample(const V& p, const PortAdapterContext&, std::string& error)
+{
+	Params r(p, "gas_sample", error);
+	GasSettings s;
+	s.velocity = r.Text("velocity_channel", "velocity");
+	s.temperature = r.Text("temperature_channel", "temperature");
+	s.densityChannel = r.Text("density_channel", "");
+	s.ambientTemperature = r.Real("ambient_temperature", 288.15);
+	s.pressure = r.Real("ambient_pressure", 101325);
+	s.molarMass = r.Real("molar_mass", 0.028964);
+	if (!r.Finish()) return nullptr;
+	if (s.velocity.empty() || !(s.ambientTemperature > 1) || !(s.pressure > 0) || !(s.molarMass > 0)) {
+		error = "gas_sample: a velocity channel, an ambient temperature above 1 K and a positive pressure and molar mass";
+		return nullptr;
+	}
+	return std::make_shared<GasSampleAdapter>(s, r.Effective());
+}
+
 std::shared_ptr<const IPortAdapter> MakeContactReaction(const V& p, const PortAdapterContext& context, std::string& error)
 {
 	Params r(p, "contact_reaction", error);
@@ -797,7 +901,7 @@ std::vector<std::string> RegisteredPortAdapterFactories()
 	return ids;
 }
 
-// Idempotently registers all 5 built-in factories plus automatic unit_scale/field_relabel instances.
+// Idempotently registers all 6 built-in factories plus automatic unit_scale/field_relabel instances.
 bool RegisterBuiltinPortAdapters(std::string& error)
 {
 	static std::mutex once;
@@ -808,6 +912,7 @@ bool RegisterBuiltinPortAdapters(std::string& error)
 		!RegisterPortAdapterFactory(FieldRelabelAdapterId, MakeRelabel, error) ||
 		!RegisterPortAdapterFactory(RigidSurfaceAdapterId, MakeRigidSurface, error) ||
 		!RegisterPortAdapterFactory(AerodynamicDragAdapterId, MakeDrag, error) ||
+		!RegisterPortAdapterFactory(GasSampleAdapterId, MakeGasSample, error) ||
 		!RegisterPortAdapterFactory(ContactReactionAdapterId, MakeContactReaction, error)) return false;
 	// The parameterless exact ones are also found automatically (FindPortAdapter).
 	if (!RegisterPortAdapter(UnitScaleAdapterId, std::make_shared<UnitScaleAdapter>(), error) ||

@@ -118,6 +118,28 @@ CaseResult RunEnergyDrift(const CaseSettings& settings);
 CaseResult RunDragFall(const CaseSettings& settings, double dragCoefficient, double airDensity, bool edgeOn);
 CaseResult RunDragSwing(const CaseSettings& settings, double dragCoefficient, double airDensity, double duration);
 
+// ---------------------------------------------------------------- plate air cases (m3a.11)
+//
+// The inclined-plate air model (ModelConfig::airModel Plate) in still air, the material's Rayleigh
+// damping on, no contact, the same 0.5 m square sheet released from rest:
+//   flat       broadside, the lift off (with it a sheet released flat glides off and tumbles, the falling
+//              leaf): the terminal state sigma g = rho C_D v^2 / 2 + alpha sigma v (no tangential flow, so
+//              no skin friction; the added mass slows the approach and cups the sheet on the way); error =
+//              |v(T) - v_t| / v_t at T = max(1.5 s, 24 v_t / g_eff), g_eff = g sigma / (sigma + the largest
+//              vertex added mass per area), steps of 1/240 s.
+//   edge       edge-on (gravity in its plane) in a uniform updraft of 0.95 U_t (so that it sinks slowly and
+//              stays near the origin): the terminal state of skin friction on both faces,
+//              sigma g = rho C_f(U L / nu) U^2 + alpha sigma (U - 0.95 U_t) with U the speed relative to the gas
+//              (the mass damping acts on the sheet's own speed) and L the side (EdgeOnTerminalSpeed); error = |U(T) - U_t| / U_t at T = ceil(24 U_t / g), steps of
+//              1/60 s (`measured` U(T), `secondary` the largest normal velocity, m/s).
+struct AirSettings {
+	double dragCoefficient = StillAirDragCoefficient, density = StillAirDensity, viscosity = StillAirViscosity;
+	double liftSlope = -1, skinFriction = -1, addedMass = 1;
+};
+//! The edge-on terminal speed above, relative to a gas rising at `updraft` (bisection on the monotone law).
+double EdgeOnTerminalSpeed(double sigma, double alpha, double chord, const AirSettings& air, double updraft = 0);
+CaseResult RunPlateFall(const CaseSettings& settings, const AirSettings& air, bool edgeOn);
+
 //! Observed order from errors at successive refinements by a factor 2.
 double ObservedOrder(double coarse, double fine);
 

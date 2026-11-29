@@ -5,6 +5,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include "../src/Library/Simulation/SimulationGroup.h"
@@ -1164,6 +1165,7 @@ namespace Suite_SimulationPortAdapterTest {
 // field.v1 / transform.v1 / grid.v1, field_relabel, rigid_surface,
 // aerodynamic_drag (against the closed-form drag of a uniform flow, density
 // from a channel / the ideal gas law / a constant, velocity in cm/s),
+// gas_sample (the gas itself: ideal-gas density, temperature, velocity),
 // contact_reaction; purity (same bytes in, same bytes out), identities, the
 // automatic lookup and refusals.
 
@@ -1215,7 +1217,8 @@ int Run()
 	std::string error;
 	Check(RegisterBuiltinPortAdapters(error), "register", error);
 	const auto ids = RegisteredPortAdapterFactories();
-	Check(ids.size() >= 5, "five built-in factories");
+	Check(ids.size() >= 6 && std::find(ids.begin(), ids.end(), std::string(GasSampleAdapterId)) != ids.end(),
+		"six built-in factories (m3a.11: gas_sample)");
 	// ---------------------------------------------------------------- unit table
 	{
 		double f = 0;
@@ -1376,6 +1379,57 @@ int Run()
 		Check(!CreatePortAdapter(AerodynamicDragAdapterId, V::MapValue({{"wind", V::Float(1)}}), ctx, error), "unknown parameters are refused");
 		Check(CreatePortAdapter(AerodynamicDragAdapterId, V::MapValue({{"normal_coefficient", V::Float(2)}}), ctx, error)->Identity() !=
 			adapter->Identity(), "the coefficients enter the identity");
+	}
+	// ---------------------------------------------------------------- gas_sample (cloth.shell m3a.11 surface_air)
+	{
+		// The same sheet: the gas at its vertices, no model (the cloth's air model makes the load).
+		MeshFrame sheet;
+		const double pts[4][3] = {{0.25, 0.25, 0.5}, {0.75, 0.25, 0.5}, {0.75, 0.75, 0.5}, {0.25, 0.75, 0.5}};
+		for (auto& p : pts) for (double x : p) sheet.positions.push_back(Bits(x));
+		sheet.indices = {0, 1, 2, 0, 2, 3};
+		auto surface = std::make_shared<Bytes>();
+		Check(EncodeMesh(sheet, Budget, *surface, error), "encode sheet", error);
+		const auto offer = Port("volume", "grid.v1", true, "volume", "-", {});
+		const auto accept = Port("surface_air", "field.v1", false, "surface air", "m/s",
+			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1}, {"velocity", "velocity", "m/s", 3}},
+			MeshTopologyDigest(4, sheet.indices));
+		PortAdapterContext ctx; ctx.offer = &offer; ctx.accept = &accept;
+		auto sample = [&](const GridFrame& g, const V& params, FieldFrame& f) {
+			Bytes in; EncodeGrid(g, Budget, in, error);
+			auto adapter = CreatePortAdapter(GasSampleAdapterId, params, ctx, error);
+			std::shared_ptr<const Bytes> out;
+			return adapter && adapter->ConvertWithAuxiliary(offer, accept, in, {surface}, NoStatics, out, error) &&
+				DecodeField(*out, Budget, f, error) && f.channels.size() == 3 && f.channels[0].name == "density" &&
+				f.channels[1].name == "temperature" && f.channels[2].name == "velocity" && f.count == 4 && f.domain == accept.domain;
+		};
+		// 600 K gas at 4 m/s up (cm/s in the grid): rho = p M / (R T) by the ideal gas law.
+		GridFrame g; g.channels = {Uniform("temperature", "K", {600}), Uniform("velocity", "cm/s", {100, 0, 400})};
+		FieldFrame f;
+		Check(sample(g, V::MapValue({}), f), "gas_sample converts a temperature and velocity grid", error);
+		const double rho = 101325*0.028964/(8.314462618*600);
+		bool exact = true;
+		for (std::size_t q = 0; q < 4 && f.channels.size() == 3; ++q)
+			exact = exact && std::fabs(Float(f.channels[0].values[q]) - rho) < 1e-6*rho && Float(f.channels[1].values[q]) == 600.0f &&
+				std::fabs(Float(f.channels[2].values[3*q]) - 1) < 1e-6 && Float(f.channels[2].values[3*q + 1]) == 0.0f &&
+				std::fabs(Float(f.channels[2].values[3*q + 2]) - 4) < 1e-6;
+		Check(exact, "gas_sample: the ideal-gas density, the temperature and the velocity in m/s at every vertex");
+		// A density channel wins; no temperature channel: the ambient temperature.
+		GridFrame g2; g2.channels = {Uniform("density", "kg/m^3", {0.4}), Uniform("velocity", "m/s", {0, 0, 0})};
+		FieldFrame f2;
+		Check(sample(g2, V::MapValue({{"density_channel", V::String("density")}, {"temperature_channel", V::String("")}}), f2) &&
+			std::fabs(Float(f2.channels[0].values[0]) - 0.4) < 1e-7 && Float(f2.channels[1].values[0]) == static_cast<float>(288.15),
+			"gas_sample: a density channel, the ambient temperature without a temperature channel", error);
+		FieldFrame f3;
+		Check(!sample(g2, V::MapValue({}), f3), "gas_sample refuses a grid without the named temperature channel");
+		Bytes in; EncodeGrid(g, Budget, in, error);
+		auto adapter = CreatePortAdapter(GasSampleAdapterId, V::MapValue({}), ctx, error);
+		std::shared_ptr<const Bytes> out;
+		Check(adapter && !adapter->ConvertWithAuxiliary(offer, accept, in, {}, NoStatics, out, error), "gas_sample needs the surface");
+		Check(!CreatePortAdapter(GasSampleAdapterId, V::MapValue({{"normal_coefficient", V::Float(1)}}), ctx, error),
+			"gas_sample has no load coefficients (unknown parameters refused)");
+		Check(adapter && adapter->Fidelity() == "predictive" &&
+			CreatePortAdapter(GasSampleAdapterId, V::MapValue({{"ambient_pressure", V::Float(9e4)}}), ctx, error)->Identity() !=
+			adapter->Identity(), "gas_sample: exact sampling (predictive); its parameters enter the identity");
 	}
 	// ---------------------------------------------------------------- contact_reaction
 	{

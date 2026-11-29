@@ -174,21 +174,6 @@ namespace
 		return true;
 	}
 
-	std::string ReadFile( const char* path )
-	{
-		std::ifstream input(path,std::ios::binary);
-		std::ostringstream bytes;bytes << input.rdbuf();return bytes.str();
-	}
-
-	std::size_t Count( const std::string& text, const std::string& needle )
-	{
-		std::size_t count=0u,position=0u;
-		while( (position=text.find(needle,position))!=std::string::npos ) {
-			++count;position+=needle.size();
-		}
-		return count;
-	}
-
 	bool WithinTwoULPs( float value, float reference )
 	{
 		float low=reference,high=reference;

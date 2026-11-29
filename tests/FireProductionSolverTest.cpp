@@ -65,23 +65,6 @@ namespace
 		return 0;
 	}
 
-	std::string ReadText( const char* path )
-	{
-		std::ifstream input(path);
-		std::ostringstream text;
-		text << input.rdbuf();
-		return text.str();
-	}
-
-	std::size_t CountSubstring( const std::string& text, const std::string& needle )
-	{
-		std::size_t count=0u,position=0u;
-		while( (position=text.find(needle,position))!=std::string::npos ) {
-			++count;position+=needle.size();
-		}
-		return count;
-	}
-
 	std::size_t RemapValueIndex( const RISE::FireProductionRemapRequest& request,
 		std::size_t component, std::size_t line, std::size_t cell )
 	{
@@ -292,13 +275,6 @@ namespace
 			}
 		}
 		return digest;
-	}
-
-	std::string FloatBytesSHA256( const std::vector<float>& values )
-	{
-		RISE::RISECBOR64::Bytes bytes(values.size()*sizeof(float));
-		if( !bytes.empty() ) std::memcpy(bytes.data(),values.data(),bytes.size());
-		return RISE::RISECBOR64::SHA256Hex(bytes);
 	}
 
 	RISE::FireProductionRemapRequest PeriodicRequest( std::size_t cells,

@@ -214,8 +214,15 @@ namespace RISE
 		virtual bool IsSpectrallyDefined() const { return false; }
 
 		//! DL-292: true if this colour painter reads world position `P`
-		//! (overridden by `ExpressionPainter` so `PainterChannelScalarPainter`
-		//! and `PainterRGBScalarPainter` forward it to `RefuseUngradableWorldPositionIor`).
+		//! (overridden by `ExpressionPainter` and the native 3-D field
+		//! painters -- perlin3d, worley3d, voronoi3d, ...; `MappingPainter`
+		//! also reads `P` itself in its world / object / triplanar
+		//! projections).  Every composite that forwards GetPathDependence()
+		//! forwards this too (blend, mapping, uv transform, checker, ramp,
+		//! channel, scatter, stochastic tile, ...), so
+		//! `PainterChannelScalarPainter` and `PainterRGBScalarPainter` can
+		//! report it to `RefuseUngradableWorldPositionIor`.  A new composite
+		//! must forward both.
 		virtual bool ReadsWorldPosition() const { return false; }
 
 		//! Part 0 (docs/MIX_MATERIAL_PATH_STATE_AO_DESIGN.md): non-zero bitmask
@@ -332,7 +339,7 @@ namespace RISE
 	//!
 	//! NOT for emission / radiance slots (`GetRadianceNM`, emitters),
 	//! normal-map painters, rotation / data painters, or `IScalarPainter`
-	//! -- those read the painter directly.  SourceHygieneTest pins that
+	//! -- those read the painter directly.  AbiAndCodeInvariantsTest pins that
 	//! every RGB `GetColor(ri)` read under src/Library/Materials goes
 	//! through this function except a short allowlist of those.
 	inline RISEPel ReflectanceColor( const IPainter& p, const RayIntersectionGeometric& ri )

@@ -124,8 +124,9 @@ bool ParsePortSource(const std::string& text, const std::string& downstream, Por
 	c.toMember = downstream;
 	c.toPort = t[0];
 	if (!ParseVia(t, 3, c, where, error)) return false;
-	// The drag model reads the loaded surface: the downstream's own state unless stated.
-	if (c.adapter == "aerodynamic_drag" && c.auxiliary.empty()) c.auxiliary.emplace_back(downstream, "surface_state");
+	// The drag model (and m3a.11's gas_sample) reads the loaded surface: the downstream's own state unless stated.
+	if ((c.adapter == "aerodynamic_drag" || c.adapter == "gas_sample") && c.auxiliary.empty())
+		c.auxiliary.emplace_back(downstream, "surface_state");
 	return true;
 }
 

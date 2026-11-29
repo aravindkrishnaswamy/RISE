@@ -12,9 +12,13 @@ The ordinary material-channel classifier chooses between two paths:
 
 1. **Direct translation** ("simple" graphs). Walk supported material
    input chains into RISE painters: constants, image textures (with
-   UV Mapping and `wrap_mode` since ABI v23), and (since ABI v19–v23) native
+   UV Mapping and `wrap_mode` since ABI v23), and (since ABI v19; Checker / Wave / Magic later, in the add-on alone) native
    procedural subgraphs compiled by `procedural_expr.py` into RISE
-   `expression_painter` expressions (**42** Cycles node types including
+   `expression_painter` expressions -- **45** Cycles node types in all,
+   counting `ShaderNodeBump` (a `ReliefModifier` height) and
+   `ShaderNodeMixShader` (its factor chain compiled here, its tree built by
+   `exporter.py` as a `mix_material`) -- including
+   `ShaderNodeTexChecker`, `ShaderNodeTexWave`, `ShaderNodeTexMagic`,
    `ShaderNodeTexVoronoi`, `ShaderNodeTexNoise`, `ShaderNodeTexWhiteNoise`,
    `ShaderNodeTexBrick`, `ShaderNodeTexGradient`, `ShaderNodeTexImage` in
    image-mixed chains, `ShaderNodeGroup` [up to depth 8],
@@ -35,9 +39,9 @@ The ordinary material-channel classifier chooses between two paths:
    `Separate`/`Combine` XYZ/Color) on supported Principled sockets plus
    procedural `ShaderNodeBump` heights (ABI v20 `RISE_BLENDER_MODIFIER_RELIEF`)
    and stacked/blended modifiers (ABI v23 `RISE_BLENDER_MODIFIER_STACK` /
-   `RISE_BLENDER_MODIFIER_BLEND`). `ShaderNodeTexChecker`, `ShaderNodeTexWave`,
-   `ShaderNodeTexMagic`, and any unsupported procedural socket or mode still
-   warn per input and fall back to the socket default (see the table below).
+   `RISE_BLENDER_MODIFIER_BLEND`). Any unsupported procedural socket or mode
+   still warns per input and falls back to the socket default (see the table
+   below).
    *(Note: ABI v22 added structured progress/ETA callbacks; ABI v23 added
    `ModifierStack`, `BlendedModifier`, camera `clip_start`, texture `wrap_mode`,
    and object `particle_random`.)*
@@ -111,7 +115,7 @@ Tangent; this table is not a whitelist for its corner-direction graph.
 | `ShaderNodeTexCoord` | UV (image textures); Generated / Object / UV / Normal / Camera (procedural expressions) | Feeds an image texture's UV lookup (with Mapping), or feeds procedural `expression_painter` chains (`Generated`, `Object` without external object reference, `UV`, `Normal` via `osl_to_object_normal(N)`, and `Camera` via `osl_to_camera_point(P)`, with `from_instancer` off).  `Window` and `Reflection` are not translated (`expression_painter` fails closed and warns). |
 | `ShaderNodeMapping` | `RISE_BLENDER_PAINTER_UV_TRANSFORM` (image textures, `POINT`) or 3D expression (`POINT` / `TEXTURE` / `VECTOR` / `NORMAL`, constant or linked inputs) | KHR_texture_transform for 2D image textures (ABI v6); full 3D affine transform (constant fast path or dynamic linked inputs via `osl_vector_rotate` / `osl_vmath`) compiled into `expression_painter` for procedural subgraphs. |
 | `ShaderNodeTexVoronoi` / `ShaderNodeTexNoise` / `ShaderNodeTexWhiteNoise` | `expression_painter` (`osl_voronoi_*` / `osl_noise_texture*` / `osl_white_noise*`) | Compiled natively (ABI v19+, `procedural_expr.py`) alongside `ShaderNodeTexCoord`, `ShaderNodeMapping`, `ShaderNodeMix`/`MixRGB`, `ShaderNodeMath`, `ShaderNodeVectorMath`, `ShaderNodeClamp`, `ShaderNodeMapRange`, `ShaderNodeVectorRotate`, `ShaderNodeVectorTransform`, `ShaderNodeObjectInfo`, `ShaderNodeRGBToBW`, `ShaderNodeHueSaturation`, `ShaderNodeValToRGB`, `ShaderNodeInvert`/`BrightContrast`/`Gamma`, and `Separate`/`Combine` XYZ/Color on 12 Principled sockets (`Base Color`, `Metallic`, `Roughness`, `Specular IOR Level`, `Specular Tint` (4.x RGBA), `Sheen Tint`, `Sheen Roughness`, `Coat Weight`, `Coat Tint`, `Coat Roughness`, `Emission Color`, `Emission Strength`, including paired procedural `Emission Color` × `Emission Strength`) plus procedural `ShaderNodeBump` `Height` (ABI v20 `RISE_BLENDER_MODIFIER_RELIEF`).  Other sockets (e.g. `Alpha`, `Anisotropic`, `Sheen Weight`, `Coat IOR`, `IOR`, `Transmission Weight`, `Subsurface *`, `Thin Film *`) warn and fall back to defaults.  Materials remain `"simple"` so F12 renders natively without gating, while the manual **Bake Procedural Materials** operator also accepts procedural-texture materials when explicitly clicked. |
-| `ShaderNodeTexChecker` | not translated (warned; bake-eligible) | Admitted by the classifier so F12 keeps the direct path with a per-input warning, and accepted by the manual **Bake Procedural Materials** operator (`has_procedural_texture_nodes`). |
+| `ShaderNodeTexChecker` / `ShaderNodeTexWave` / `ShaderNodeTexMagic` | `expression_painter` | Compiled natively in `procedural_expr.py` (Cycles `svm_checker` / `svm_wave` / `svm_magic` semantics); still accepted by the manual **Bake Procedural Materials** operator. |
 | `ShaderNodeValToRGB` (Color Ramp) | `expression_painter` piecewise ramp (RGB `LINEAR`/`CONSTANT`/`EASE`, HSV/HSL with `NEAR`/`FAR`/`CW`/`CCW`, `Color` + `Alpha`); image chains pass-through (lossy) | Compiled faithfully in procedural subgraphs (`procedural_expr.py`; `CARDINAL`/`B_SPLINE` still fail closed).  For image-texture chains, texture discovery still walks through the ramp and ignores stops. |
 | `ShaderNodeMix` (Float / Vector / Color blend) | `osl_mix_color` / `mix` / `osl_vclamp` in procedural subgraphs; image chains follow one input (lossy) | Compiled faithfully in procedural subgraphs (all 19 `RGBA` blend modes + `clamp_factor`/`clamp_result`, `FLOAT`, and both `UNIFORM` and `NON_UNIFORM` `VECTOR`).  For image-texture chains, texture discovery follows the A input (`_SOCKET_MIX_NODES`), or the first linked non-factor input when A is unlinked. |
 | `ShaderNodeMixRGB` (legacy) | `osl_mix_color` in procedural subgraphs; image chains follow `Color1` (lossy) | All 19 blend modes + `use_clamp` compiled in procedural subgraphs; image-texture discovery follows `Color1`. |
@@ -147,10 +151,9 @@ by its independent producer, and unused nodes do not affect classification:
   leaves and compilable factor expressions compile natively in ABI v21+ via
   `mix_material`.)
 - `ShaderNodeWireframe` — bake.
-- `ShaderNodeTexWave` — RISE has no equivalent (Gerstner is wave-y
-  but different parameterisation).  Bake for now.
-- `ShaderNodeTexMagic`, `ShaderNodeTexIES`, `ShaderNodeTexPointDensity` — no
-  RISE equivalent yet.
+- `ShaderNodeTexIES`, `ShaderNodeTexPointDensity` — no RISE equivalent yet.
+  (`ShaderNodeTexWave` and `ShaderNodeTexMagic` compile natively in
+  `procedural_expr.py`.)
 - Any node type not listed in `procedural_expr.py` (note: `ShaderNodeGroup` up
   to depth 8, `ShaderNodeNewGeometry` [`Backfacing`/`Random Per Island`/
   `Position`/`Normal`/`True Normal`], `ShaderNodeLayerWeight`,
@@ -270,14 +273,13 @@ self-contained and small enough to land as one PR.
   Mapping, `TexCoord.Normal` / `.Camera`, and procedural `ShaderNodeBump`
   height graphs (ABI v20 `RISE_BLENDER_MODIFIER_RELIEF`) are wired in
   `procedural_expr.py` via `expression_painter`.
-  Remaining gaps include `ShaderNodeTexChecker`, `ColorRamp` B-spline /
+  Remaining gaps include `ColorRamp` B-spline /
   cardinal modes, image-texture-mixed procedural chains, and additional
   Principled sockets (`Alpha`, `IOR`, `Transmission Weight`, etc.).
 - **`gradient_painter`** — Cycles `ShaderNodeTexGradient` (linear,
   spherical, easing).  Removes Gradient from the force-bake list.
-- **`wave_painter`** — Cycles `ShaderNodeTexWave` (sine, saw, banded,
-  ringed).  Currently Gerstner approximates one mode but not the
-  others.
+- ~~**`wave_painter`**~~ — Cycles `ShaderNodeTexWave` now compiles natively
+  to an `expression_painter` (`procedural_expr.py`).
 - **`brick_painter`** — Cycles `ShaderNodeTexBrick`.  Common in
   architecture / interior scenes.
 - **`fresnel_painter`** — view-dependent IOR-based weight.  Would
@@ -793,7 +795,7 @@ including normal-map decode and chart/mirror handedness. Blender's Principled
 Tangent socket is a different signal: it controls anisotropy independently of
 Normal Map and Coat Normal UV axes. Tail flag `tangent_is_shader_direction`
 (introduced in ABI v16) is 1 for the exporter's per-triangle-corner `tangent_attribute`; 0 retains the
-ABI15 global tangent convention. Native/Python ABI versions must match in lockstep (currently **ABI v21**, `RISE_BLENDER_API_VERSION = 21`).
+ABI15 global tangent convention. Native/Python ABI versions must match in lockstep (currently **ABI v28**, `RISE_BLENDER_API_VERSION = 28`).
 Corner expansion preserves normal/UV/material seams. The Indexed4 shader
 array is separate from Tangent4. Object and CSG promote it with the forward
 matrix into a canonical world `cross(N,T)` frame, while preserving the
@@ -1263,12 +1265,14 @@ one tier may be bound, matching the chunk's own "exactly one of
     **false** for the fallback default groom — that groom is RISE's own
     value, not a translation of anything an artist authored, so there
     is no Blender appearance to match.
-  - **A `.RISEscene` export path would not apply it.** A scene file is
-    authored in RISE's own units; the rescale exists to bridge a live
-    Blender session, and lives in the bridge for exactly that reason.
-    `hair_material_math.melanin_to_eumelanin_pheomelanin` therefore
-    still returns unrescaled concentrations — it is the Cycles remap
-    and nothing else.
+  - **The native `.RISEscene` export (ABI v28) carries it.** The export
+    runs the bridge's own translation, so the exported `hair_material`
+    holds the RESCALED concentrations and the file renders what the bridge
+    renders.  A hand-authored `.RISEscene` is in RISE's own units: the
+    rescale exists to bridge a Blender scene, and lives in the bridge for
+    exactly that reason.  `hair_material_math.melanin_to_eumelanin_pheomelanin`
+    therefore still returns unrescaled concentrations — it is the Cycles
+    remap and nothing else.
 
 A hair-curves object with no material, a non-node material, or a
 material that gets refused by the rules above falls back to a
@@ -1304,7 +1308,7 @@ at the end of the struct, so every v8 field keeps its offset).
 `bridge.py` mirrors both structs and marshals `SceneData.hair_objects`
 / `SceneData.hair_materials` into them; its `_EXPECTED_API_VERSION` is
 bumped in lockstep with `RISE_BLENDER_API_VERSION` (9 at that slice, 10
-when the texture-driven scalar slots below landed, and **v21** at HEAD), and the
+when the texture-driven scalar slots below landed, and **v28** at HEAD), and the
 existing hard-mismatch behaviour is unchanged (a stale add-on against a
 newer bridge, or the reverse, raises `BridgeError` telling you to
 rebuild — it does not attempt a partial load).

@@ -709,12 +709,13 @@ def render_final_scene(cell_dir, scenario_id, final_scene_path, samples, force):
     if samples is not None:
         scene_text = rewrite_samples(scene_text, samples)
 
-    # The temp dir MUST live under REPO_ROOT: the renderer resolves a
-    # file_rasterizeroutput `pattern` against RISE_MEDIA_PATH (= REPO_ROOT),
-    # prepending it -- so the pattern has to be RELATIVE to the repo root, and
-    # an absolute /tmp path would be mangled into REPO_ROOT + "/private/tmp/..."
-    # and fail to a `fro_temp_*.png` emergency file. Keeping media path at the
-    # repo root also lets any texture the scene references still resolve.
+    # The temp dir lives under REPO_ROOT and the pattern is RELATIVE to it:
+    # the renderer resolves a relative file_rasterizeroutput `pattern` against
+    # RISE_MEDIA_PATH (= REPO_ROOT).  (Before 2026-11-29 an ABSOLUTE pattern was
+    # prefixed too -- mangled into REPO_ROOT + "/private/tmp/..." -- and fell to
+    # a `fro_temp_*.png` emergency file; it is now used as written.)  Keeping
+    # the media path at the repo root also lets any texture the scene
+    # references still resolve.
     tmpdir = tempfile.mkdtemp(prefix=".eval_enrich_render_", dir=REPO_ROOT)
     try:
         tmp_scene_path = os.path.join(tmpdir, scenario_id + ".RISEscene")

@@ -2,6 +2,17 @@
 
 2026-11-27/28. Branch `simulation-liquid`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
 `cloth.shell` m3a.9 (2026-11-28: still air by default and `silk-charmeuse`) for the `conjurer`, `honey` and `monsoon` finals below; `unveiling`'s final is m3a.10 (its m3a.9 bake failed; the m3a.10 solver fix changes no frame of the others, but the version makes their caches stale by key, see its section) and `hearth`'s is not part of that re-bake, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
+**cloth.shell m3a.11 (2026-11-29): every showcase cloth cache is stale by key** (the inclined-plate air model with added
+mass is the new default; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C): `unveiling`, `conjurer` and `hearth`'s pennant
+bake to new frames and are not re-baked or re-rendered here; `honey`'s linen and `monsoon`'s canvas (implicitly coupled, so
+m3a.10's air in the linear model) would bake the frames of m3a.10 under the new key (checked on
+`scenes/Tests/Simulation/liquid_honey_cloth.RISEscene`: cloth and liquid frames equal by content-addressed name); `tide` has
+no cloth. The fire caches are unchanged (the `hearth` tier-8 fire key is still a hit). Proof bakes, m3a.10 -> m3a.11 (the
+same machine, measured 2026-11-29; `conjurer`'s m3a.11 bake beside a test run): `unveiling` 31 x 31, 151 frames, 30.2 -> 29.6 s, Newton 10,378 -> 10,986, CG 48,777 ->
+39,193, halvings 1 -> 0, projected 176 -> 18; `conjurer` (implicit cloth-rigid group) 134 -> 201 s wall, 202 -> 299 s CPU (the
+canopy's normal inertia now includes about 0.6 kg of air against the 1 and 1.2 kg props; inferred, not measured: the group's
+sub-iterations converge more slowly; over the first 16 frames, the expensive part, m3a.10 84 s, `air_model normal` 83 s, `added_mass 0` 101 s,
+`added_mass 0.2` 81 s; the group's rollbacks reset the cloth's counters, so no Newton totals); `hearth`'s pennant 33 s (below).
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
 coupling the engine has. Each section gives the idea, what it demonstrates, the design history (what was tried and
@@ -302,14 +313,16 @@ still plain (an environment map or a courtyard set would finish it).
 **Idea.** A fire-lit still life (real time since 2026-11-28; slow motion before). A pool fire burns in a ring of firebrick on a slate floor and is the
 room's only key light: a yellow-orange flame on a blue base, puffing, under a dark smoke column. A saffron silk
 pennant, pinned along its lower edge to an iron rod 1.55 m up and standing in the plume's jet above the flame, is
-tossed by the updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
-light.
+tossed by the updraft; a heavy glass tumbler of water on a low oak stool catches the flame; the only other light is a weak warm
+bounce from the floor in front of the hearth (look 2, 2026-11-29; look 1 had a cool moon and window light).
 
 **Demonstrates.** fire.methane version 4 (the certified 0.30 m / 33 kW burner, tier 6 proof / tier 8 final, fast mode)
 with the owner's chosen soot look (`methane_soot_yield 0.1`, `soot_radiative_fraction_cap 0.45`,
 `soot_self_absorption 1`; docs/SIMULATION_FIRE_LOOK.md variant C), and a **one-way fire-to-cloth coupling**: the
-pennant's `surface_load` comes from the fire's cache through the `aerodynamic_drag` adapter (gas velocity, density
-from the temperature, quadratic drag on the velocity relative to the cloth). The fire does not heat, scorch or burn
+pennant's gas comes from the fire's cache (since cloth.shell m3a.11 through `gas_sample` into `surface_air`: velocity,
+temperature, ideal-gas density at its vertices, the cloth's own plate air model making the load; the rendered final is
+still the m3a.10 bake, whose `surface_load` came through `aerodynamic_drag`, quadratic drag on the velocity relative to
+the cloth). The fire does not heat, scorch or burn
 the cloth, and the water is static geometry. Renderer: the spectral path tracer (the blue base is the CH*/C2*/CO2*
 chemiluminescence, which only the spectral integrator evaluates; soot glows in either), the emitting medium as the
 key light on silk, glass, stool and floor.
@@ -370,10 +383,41 @@ rod line against the 1.39 m puff at 0.5 s of the shot. The strip stands the whol
 highest vertex 2.12 m, nothing below the rod, free-edge sway 0.3 m. Hero (frame 48) and frames 12 36 60 84, 1920 x 1080, spectral, 256 spp, 16 wavelengths, OIDN: 16 min 4 s for frame 48 (14.5-25 min for the others, on a shared machine) -> **`rendered/showcase/hearth/final/hearth_denoised0048.png`** (and `.exr`; `hearth_denoised00{12,36,60,84}.png`);
 animation 1920 x 1080, 16 spp (the same samples per frame as the 960 x 540, 64 spp animations), 96 frames, `temporal_filter smooth`, fixed sample pattern: 1 h 38 min -> `rendered/showcase/hearth/final/anim/` and
 **`rendered/showcase/movies/hearth_1080.mp4`** (24 fps, 4 s, the encoding above); contact sheet `rendered/showcase/hearth/final/hearth_contact_sheet.png`.
-Framing: camera `2.12 -1.48 0.40` looking at `1.10 1.12 1.06`, `fov` 50 (the ring and the pennant's 2.12 m top in frame, 14% headroom). The faint
-moonlight casts the rod's and the pennant's shadows on the wall (down and to the left of them); they are physical, part of the look pass, and sit just
-above the flame tip in the hero. The silk's cool halo is the rim spot in the haze. Not done: the silk is not lit from the flame as strongly as the old
-1.15 m rod allowed (it is 1.5-2.1 m up); a larger pennant than 0.38 x 0.58 m would leave the jet.
+**A0: the held explicit traction (2026-11-29, m3a.10, measured).** The scoping plan suspected part of the pennant's toss was
+an artefact of `aerodynamic_drag`'s traction held over each 1/60 s macro step (relaxation rate rho C_n |w| / (2 m'') per
+second). The pennant was re-baked against the cached tier-8 fire with the macro step split by 2 and 4 (120 and 240 Hz
+outputs, 8 and 4 substeps: the same substep, the traction re-evaluated 2 and 4 times as often) and compared over
+t >= 0.5 s at 60 Hz (free-edge mean): edge height range 0.118 / 0.187 / 0.145 m (1/60, 1/120, 1/240 s holds), lean
+68-89 / 62-90 / 65-89 degrees (mean 80, 80, 81), high-passed sway (1 s window) 0.096 / 0.095 / 0.089 m rms, share of the
+height's variance above 3 Hz 0.32 / 0.20 / 0.36, above 8 Hz 0.028 / 0.006 / 0.015 (3.8 / 3.3 / 3.6 mm rms). The spread is
+that of a chaotic run under a small change, with no trend in the macro step: the held traction is not a material
+artefact for this aligned pennant (its normal relative speed is small); at most a few millimetres of the content above
+8 Hz. The 16 Hz sample-and-hold of the fire's frames remains (milestone M2).
+**cloth.shell m3a.11 pennant (2026-11-29; re-baked against the cached fire, not re-rendered).** The scene now feeds the gas
+(`port_source surface_air from fire.volume via gas_sample time_offset 2.5`, no `drag_coefficient 0`), so the pennant has the
+plate model's lift, skin friction and added mass in the plume's gas. Bake: 241 frames, **33 s**, 0.59 GB, Newton 11,831
+iterations (m3a.10: 12,710), CG 58,778 (103,331), no halving, none unconverged, one projected step; the fire a cache hit.
+Measured (t >= 0.5 s, free-edge mean, m3a.10 first): edge height 1.985-2.103 m -> 1.938-2.111 m (range 0.118 -> 0.174 m);
+lean above horizontal 68-89 -> 63-89 degrees (mean 80 -> 81); high-passed sway 0.096 -> 0.095 m rms, lateral range
+0.13 x 0.36 -> 0.14 x 0.41 m; share above 3 Hz: height 0.32 -> 0.53 (13 -> 26 mm rms), across 0.09 -> 0.18, along the
+rod 0.13 -> 0.06 (34 -> 22 mm rms); above 8 Hz 3.8 -> 4.0 mm rms; clearance to gas above 1000 K at least 0.142 m (the rod;
+unchanged), highest vertex 2.12 m. Without the added mass (`added_mass 0`) the lift holds the strip straighter: lean
+72-90 degrees (mean 84), height range 0.10 m, sway 0.065 m rms. So the plate model keeps the pennant up in the jet, the
+added mass gives its lengthwise heave more amplitude and more content above 3 Hz, and nothing flaps: as the plan said,
+self-excited flapping needs the reactive terms (option E), and the 16 Hz steps of the gas still drive most of the
+motion (M2). Staging: nothing has to change for M1 (the clearance is the rod's, the strip stays within 60-89 degrees);
+after M2 a longer or lighter strip, or a rod slightly off the plume's axis so the strip sits in the jet's shear, would
+show more of the new lift.
+**Look pass 2 (2026-11-29; no fire or cloth change, both caches hit).** The first final had a hard shadow of the rod and pennant on the wall at flame height
+(the moon directional light, a ghost pennant behind the flame), a cool halo beside the silk (the `pennant_rim` spot in the haze), a small pale pennant and a frame
+too dark to read. Changes: the moon and the spot are removed; the soot above the flame shades the silk from the flame's direct light, so the silk is lit by a
+large, low, soft warm `rect_light` (`floor_bounce`, exitance 0.18, facing up in front of the hearth, below the frame: a stand-in for floor and hearth bounce, not
+a solved light), whose shadows of the rod and pennant fall high on the wall and out of frame; the wall moves from y 2.6 to 2.2 so the flame's glow reads on it; the
+silk is a deeper saffron (warp 1.0 0.50 0.08, weft 1.0 0.72 0.22); PNG exposure +9.3 EV (was +8); camera `1.95 -1.10 0.40` looking at `1.50 1.10 0.95`, `fov` 54 (fire
+left of centre, ring and the pennant's 2.12 m top in frame, about 90% of the height). Tried and dropped: an omni light at the flame tip (a bright ball in the
+medium), an omni light in front (a second hard pennant shadow beside the first), a camera-side moon (flat). Still not done: the pennant is small and about 0.5 m above
+the flame tip, which the fixed rod height and strip size leave. Renders (same method, caches of `hearth8-scratch/cache10`): stills 14 min each (256 spp, 1920 x 1080), animation 1 h 35 min;
+the previous look is in `rendered/showcase/hearth/final_look1/` and `movies/previous/hearth_1080_look1.mp4`.
 The paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
 
 **Final (measured).** Fire tier 8 (69 × 69 × 106), fast mode, window to 2.07 s, 18 frames: **1,698 s** (28 min) of Metal,
@@ -416,7 +460,7 @@ frames).**
   enough that its cone passes under the canopy (its pool now lies on the boards and the curtain base behind the
   props), and a soft box above the front (`canopy_key`, 1.2 x 0.8 m) keys the silk. Footlights and rim unchanged.
 - `hearth`, `honey`, `monsoon`: unchanged. `hearth`'s chiffon pennant already has air (the fire's gas through
-  `aerodynamic_drag`, normal coefficient 1.2) and is meant to be tossed; `honey`'s linen and `monsoon`'s awning are
+  `aerodynamic_drag`, normal coefficient 1.2; since m3a.11 through `gas_sample` and the plate model) and is meant to be tossed; `honey`'s linen and `monsoon`'s awning are
   pinned all round and loaded by liquid, and are still (median normal change 0.01 and 0.1 degrees per frame).
 
 **Result (final caches).** `unveiling`: after the hem leaves the orb (3.0 s) the silk reaches vertical in 0.4 s, overshoots by

@@ -590,7 +590,7 @@ void TestAbiVersionAndAlphaFields()
 {
 	std::cout << "Test: ABI version 20 and preserved append-only v14/v20 fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 
 	Check( offsetof( rise_blender_material, alpha ) >
 	       offsetof( rise_blender_material, coat_normal_scale ),
@@ -1673,12 +1673,12 @@ rise_blender_object MakeIdentityObject( const char* name, const char* geom, cons
 
 void TestAbiVersionAndLayout()
 {
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
-	Check( rise_blender_api_version() == 27, "rise_blender_api_version() == 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
+	Check( rise_blender_api_version() == 28, "rise_blender_api_version() == 28" );
 	rise_blender_capabilities caps;
 	std::memset( &caps, 0, sizeof( caps ) );
-	Check( rise_blender_get_capabilities( &caps ) != 0 && caps.api_version == 27u,
-		"rise_blender_get_capabilities reports api_version == 27" );
+	Check( rise_blender_get_capabilities( &caps ) != 0 && caps.api_version == 28u,
+		"rise_blender_get_capabilities reports api_version == 28" );
 	Check( RISE_BLENDER_MATERIAL_MIX == 5, "RISE_BLENDER_MATERIAL_MIX == 5" );
 	Check( offsetof( rise_blender_material, mix_children ) > offsetof( rise_blender_material, dispersion_abbe ),
 		"mix_children is tail-appended after dispersion_abbe" );

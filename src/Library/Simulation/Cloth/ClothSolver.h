@@ -18,13 +18,16 @@
 //  accepts "surface_load_steps" (a partner's steps and their impulses: the
 //  cloth then takes those steps by backward Euler with the macro step's
 //  elasticity linearised at its start) and a per-vertex "force" (N) on
-//  "surface_load".
+//  "surface_load".  m3a.11: accepts "surface_air" (field.v1 on the vertices:
+//  the gas's "density", "temperature" and "velocity", e.g. from the
+//  gas_sample adapter), the gas of the default plate air model (ClothModel.h).
 //
 //  Evidence is computed at Configure by running a fast subset of the
 //  analytic validation cases (ClothValidation.h) for the configured
 //  material, triangulation, bending model and integrator, memoised per
-//  process.  "predictive" is requested only in bake mode without
-//  colliders and air drag; the host derives the label from the cases.
+//  process.  "predictive" is requested only in bake mode, without scene
+//  motion, penalty contact or the plate air model; the host derives the
+//  label from the cases.
 //
 //  Parameters and their defaults: docs/SIMULATION_SOLVER_CONTRACT.md.
 //

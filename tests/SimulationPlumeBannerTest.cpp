@@ -15,6 +15,7 @@
 #include "TestTempDir.h"
 
 #include <chrono>
+#include <cstdio>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -171,10 +172,12 @@ int main()
 		}
 	}
 	if (sw > 0) { bx = sx/sw; bz = sz/sw; }
+	// The legacy explicit coupling (aerodynamic_drag into surface_load) is tested with m3a.10's still-air model, as
+	// it was written (cloth.shell m3a.11's default plate model takes the gas through gas_sample: below).
 	auto banner = [&](bool) {
 		return V::MapValue({{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(11)}, {"vertices_v", V::Unsigned(11)},
 			{"size_u", V::Float(size)}, {"size_v", V::Float(size)}, {"origin", Vec(bx - size/2, y, bz + size/2)},
-			{"frames", V::Unsigned(13)}, {"material", V::String("silk-lightweight")},
+			{"frames", V::Unsigned(13)}, {"material", V::String("silk-lightweight")}, {"air_model", V::String("normal")},
 			{"pins", V::ArrayValue({V::MapValue({{"select", V::String("u0")}}), V::MapValue({{"select", V::String("u1")}})})}});
 	};
 	GroupPolicy p;
@@ -234,6 +237,32 @@ int main()
 	Check(upward > 0, "the plume's drag on the banner points up on average");
 	Check(lifted > -1e20 && sagged > -1e20 && lifted != sagged, "the cached plume changes the banner");
 	Check(strong > sagged, "a ten-times drag lifts the banner's centre above its still-air sag");
+	// m3a.11: the plate air model fed by gas_sample on surface_air (the gas, not a load): the plume's updraft
+	// lifts the banner above its sag in still air, both in the plate model; the link is keyed and preview.
+	{
+		auto plate = [&]() {
+			return V::MapValue({{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(11)}, {"vertices_v", V::Unsigned(11)},
+				{"size_u", V::Float(size)}, {"size_v", V::Float(size)}, {"origin", Vec(bx - size/2, y, bz + size/2)},
+				{"frames", V::Unsigned(13)}, {"material", V::String("silk-lightweight")},
+				{"pins", V::ArrayValue({V::MapValue({{"select", V::String("u0")}}), V::MapValue({{"select", V::String("u1")}})})}});
+		};
+		SimulationGroup gas;
+		PortConnection c;
+		c.fromMember = "fire"; c.fromPort = "volume"; c.toMember = "banner"; c.toPort = "surface_air";
+		c.adapter = GasSampleAdapterId;
+		c.adapterParameters = V::MapValue({});
+		c.auxiliary = {{"banner", "surface_state"}};
+		Check(gas.AddCachedMember("fire", fire, true, error) && gas.SetCachedTimeOffset("fire", firstTime, error) &&
+			gas.AddMember("banner", CreateSolver(ClothSolverId, error), plate(), error) && gas.Connect(c, error) &&
+			gas.Configure(p, EmptySceneInputs(), error) && gas.Start(error) && gas.Run(error), "the plate banner in the cached plume's gas", error);
+		InProcessHost calm(CreateSolver(ClothSolverId, error));
+		Check(calm.Configure(plate(), EmptySceneInputs(), error) && calm.Start(error) && calm.StepToIndex(100, error), "the plate banner in still air", error);
+		const double inGas = CentreHeight(*gas.Snapshot("banner"), 12), inStill = CentreHeight(*calm.Snapshot(), 12);
+		std::printf("plate banner centre at 0.4 s: %.4f m in the plume's gas, %.4f m in still air\n", inGas, inStill);
+		Check(inGas > inStill, "the plume's updraft, through gas_sample, lifts the plate banner above its still-air sag");
+		Check(gas.MemberFidelity("banner") == "preview" && gas.Description("banner")->cache.key != calm.Description().cache.key,
+			"the gas link is keyed and the plate model preview");
+	}
 	if (!syntheticDir.empty()) {
 		std::error_code ec;
 		std::filesystem::remove_all(syntheticDir, ec);

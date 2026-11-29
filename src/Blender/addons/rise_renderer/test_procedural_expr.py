@@ -1258,7 +1258,7 @@ class AttributeAOAndMixWeightTest(unittest.TestCase):
             "ShaderNodeAttribute",
             outputs=[_FakeSocket("Color", "RGBA")],
             attribute_type="GEOMETRY",
-            attribute_name='a"b\\c\td\ne{f}#\u00e9',
+            attribute_name='a"b\\c\td\ne{f}#\u00e9/*x  y',
         )
         c = _compile_node(attr, "Color", want_type="vec3")
         self.assertIsNotNone(c)
@@ -1274,6 +1274,12 @@ class AttributeAOAndMixWeightTest(unittest.TestCase):
         self.assertIn(r'\x7d', c.expression)
         self.assertIn(r'\x23', c.expression)
         self.assertIn(r'\xc3\xa9', c.expression)
+        # A `/*` would open a scene-language comment and a run of spaces
+        # would be collapsed by the lexer: both are escaped too.
+        self.assertNotIn("/*", c.expression)
+        self.assertNotIn("  ", c.expression)
+        self.assertIn(r'\x2f', c.expression)
+        self.assertIn(r'\x20', c.expression)
 
     def test_ambient_occlusion_ao_color_and_flags(self):
         ao = _FakeNode(

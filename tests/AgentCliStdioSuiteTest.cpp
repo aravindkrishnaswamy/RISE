@@ -91,7 +91,7 @@ static void SplitLines( const std::string& blob, std::vector<std::string>& out )
 	if( !cur.empty() ) out.push_back( cur );
 }
 
-int main()
+int Run()
 {
 	std::printf( "=== AgentStdioSmokeTest (Facet 5 slice 0c: real CLI stdout is clean) ===\n" );
 
@@ -307,7 +307,7 @@ static void SplitLines( const std::string& blob, std::vector<std::string>& out )
 	if( !cur.empty() ) out.push_back( cur );
 }
 
-int main()
+int Run()
 {
 	std::printf( "=== AgentMcpStdioSmokeTest (Secure-MCP slice 1: real CLI --mcp stdout is clean) ===\n" );
 

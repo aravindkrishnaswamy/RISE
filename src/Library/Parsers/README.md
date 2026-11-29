@@ -205,7 +205,7 @@ The registry in `CreateAllChunkParsers()` ([ChunkParserRegistry.cpp](ChunkParser
 
 | Family | Count | Examples |
 |--------|-------|----------|
-| Painters | 40 | `uniformcolor_painter`, `png_painter`, `voronoi3d_painter`, `iridescent_painter`, `channel_painter`, `function2d_painter` (the `*_function2d_painter` painters live here, not under Functions), `expression_painter` (the doc-88 texture-expression VM colour pipe; `scalar_painter`'s sibling `expression` and `painter` FORMs are not separate keywords), `ramp_painter` (doc-88 S3 P2.2, the universal scalar->colour remap), `mapping_painter` (doc-88 S7 P2.3, the domain scale/rotate/translate/reproject wrapper -- uv/world/object/triplanar), `stochastic_tile_painter` (doc-88 P3.1 S8, hex-tiling with histogram-preserving blending), `scatter_painter` (doc-88 P3.2 S8, texture-bombing / FX-map-lite) |
+| Painters | 41 | `uniformcolor_painter`, `png_painter`, `uv_transform_painter` (the Blender Mapping-node / glTF KHR_texture_transform UV affine, footprint-transforming so a raster source stays mip-correct), `voronoi3d_painter`, `iridescent_painter`, `channel_painter`, `function2d_painter` (the `*_function2d_painter` painters live here, not under Functions), `expression_painter` (the doc-88 texture-expression VM colour pipe; `scalar_painter`'s sibling `expression` and `painter` FORMs are not separate keywords), `ramp_painter` (doc-88 S3 P2.2, the universal scalar->colour remap), `mapping_painter` (doc-88 S7 P2.3, the domain scale/rotate/translate/reproject wrapper -- uv/world/object/triplanar), `stochastic_tile_painter` (doc-88 P3.1 S8, hex-tiling with histogram-preserving blending), `scatter_painter` (doc-88 P3.2 S8, texture-bombing / FX-map-lite) |
 | Functions | 3 | `piecewise_linear_function`, `piecewise_linear_function2d`, `expression_function2d` |
 | Materials | 34 | `null_boundary_material`, `lambertian_material`, `diffuse_transmission_material`, `mix_material`, `dielectric_material`, `rough_dielectric_material`, `ggx_material`, `pbr_metallic_roughness_material`, `sheen_material`, `composite_material`, `coated_material`, `fabric_material`, `weave_material`, `hylios_skin_material` |
 | Cameras | 8 | `scene_options`, `camera_defaults`, `film` (scene-level config), `pinhole_camera`, `onb_pinhole_camera`, `thinlens_camera`, `fisheye_camera`, `orthographic_camera` (all 5 cameras accept optional `near_clip` in scene units) |
@@ -219,7 +219,6 @@ The registry in `CreateAllChunkParsers()` ([ChunkParserRegistry.cpp](ChunkParser
 | Shaders | 4 | `standard_shader`, `advanced_shader`, `directvolumerendering_shader`, `spectraldirectvolumerendering_shader` |
 | Rasterizers | 13 | `pixelpel_rasterizer`, `pathtracing_pel_rasterizer`, `bdpt_pel_rasterizer`, `vcm_pel_rasterizer`, `mlt_spectral_rasterizer`, `auto_rasterizer`, `auto_spectral_rasterizer`, `hyperspectral_radiometric_rasterizer` |
 | Rasterizer outputs | 1 | `file_rasterizeroutput` (attaches to the active rasterizer — its rasterizer chunk must be declared before it, else the load fails with a "no rasterizer is set" diagnostic; a LATER rasterizer chunk replaces the active one and drops its outputs with a load warning) |
-
 | Lights | 7 | `rect_light`, `shape_light`, `ambient_light`, `omni_light`, `spot_light`, `directional_light`, `hosek_wilkie_skylight` |
 | Photon maps | 12 | 6 generate + 6 gather (caustic / global / shadow / translucent — Pel and spectral) |
 | Irradiance cache | 1 | `irradiance_cache` |
@@ -227,7 +226,7 @@ The registry in `CreateAllChunkParsers()` ([ChunkParserRegistry.cpp](ChunkParser
 | Scene variants | 2 | `scene_variant`, `active_scene_variant` (the CST named-overlay feature) |
 | Global config | 1 | `light_rr_threshold` (standalone RR-threshold chunk, mirrors `global_medium`) |
 
-**Total: 193 chunk keyword entries** -- counted directly from the 193 `add(...)` registrations in `CreateAllChunkParsers()` (pinned by `tests/SceneEditorSuggestionsTest.cpp`; 192 unique descriptors since `mis_pathtracing_shaderop` shares an implementation class with `pathtracing_shaderop`). Note that `expression_function2d` is registered adjacent to the painter chunks in code and counted under `Functions` above (`40 + 3 = 43`), and `scalar_painter`'s `painter NAME channel RGB` form is a channel option on `scalar_painter` (not a separate keyword). Read `CreateAllChunkParsers()` in [ChunkParserRegistry.cpp](ChunkParserRegistry.cpp) for the canonical list.
+**Total: 194 chunk keyword entries** -- counted directly from the 194 `add(...)` registrations in `CreateAllChunkParsers()` (pinned by `tests/SceneEditorSuggestionsTest.cpp`; 193 unique descriptors since `mis_pathtracing_shaderop` shares an implementation class with `pathtracing_shaderop`). Note that `expression_function2d` is registered adjacent to the painter chunks in code and counted under `Functions` above (`41 + 3 = 44`), and `scalar_painter`'s `painter NAME channel RGB` form is a channel option on `scalar_painter` (not a separate keyword). Read `CreateAllChunkParsers()` in [ChunkParserRegistry.cpp](ChunkParserRegistry.cpp) for the canonical list.
 
 ### Composite chunks (parse-time sugar)
 
@@ -332,32 +331,58 @@ fire_medium { name flame   fidelity_mode preview   source campfire.volume   chan
 ### Cloth that reads as fabric (weight, air, light)
 
 Measured on the showcase scenes (docs/SIMULATION_SHOWCASE.md, "Cloth weight and shimmer"); gravity, mass
-and the drag law of `cloth.shell` check out, and since m3a.9 the drag is validated by the solver's own evidence
-cases (a flat sheet's terminal velocity against the closed form, an edge-on fall at the vacuum rate).
+and the air of `cloth.shell` check out against the solver's own evidence cases (closed forms; m3a.9: the
+normal drag, m3a.11: the plate model below).
 
-- **Air is the default (cloth.shell m3a.9).**  `drag_coefficient` defaults to **1.2** and `air_density` to
-  **1.225 kg/m^3**: still air at sea level.  1.2 is the drag coefficient of a thin flat plate broadside to the
-  flow at the Reynolds numbers of cloth (1e3-1e5: 1.17-1.18 square or disc, about 1.2 at aspect ratio 5;
-  Hoerner, *Fluid-Dynamic Drag*, 1965, from memory, not checked), and the `aerodynamic_drag` adapter's default;
-  1.225 is the ISA density at 15 C (room air at 20 C is 1.204).  The force per vertex is
-  -1/2 rho C_d A (v.n)|v.n| n against still air, A the vertex's lumped area scaled by the change of its area
-  vector (so a crumpled patch catches less air), held over each step and limited to what stops the vertex's
-  normal motion within it (only active for light fabric, fast motion and long steps: h rho C_d |v.n| / (2 m'') > 1).
-  **`drag_coefficient 0` is a vacuum** (the default before m3a.9; set it explicitly for a validation that
-  assumes no air).  Air does not change the label: drag joins the predictive conditions with its own evidence
-  cases (`drag-flat-n8`, `drag-edge-n8`).  Without air a released sheet is a rigid-looking pendulum: a 0.5 m
-  sheet hinged along an edge and let go from level swings 73-79 degrees past vertical and keeps swinging; in air
-  10-21 degrees, then half that (`tests/ClothValidationTest.cpp`).
-- **What the air model leaves out.**  Only the normal (pressure) drag: no skin friction (laminar, both faces, about
-  1.328 / sqrt(Re) each, 0.01 at Re 7e4: an edge-on sheet slices through), **no added mass** (a sheet accelerating
-  through air carries air with it, about rho L / 2 per unit area for a panel of size L moving as a whole: 0.6 kg/m^2 for a 1 m panel,
-  several times a silk's own mass, less for short folds; the model's light fabric starts and stops faster than
-  real fabric, while its steady speeds are right), no wake, flutter or porosity, and no wind (the air is still).
-- **A coupling that supplies the air.**  `aerodynamic_drag` (e.g. a fire plume through `port_source`) takes the
-  drag on the velocity *relative to the gas*, so it already includes the still-air drag: set `drag_coefficient 0`
-  on that cloth, or the air is counted twice (the group notes it).  A cloth loaded by a liquid keeps the default:
-  the air acts on its dry part and is a thousandth of the liquid's load on the wet part.
-- **Weight is mass relative to drag.**  Without drag the areal density cancels out of the motion; with it,
+- **The air is an inclined plate by default (cloth.shell m3a.11, `air_model plate`).**  Per vertex, with the
+  normal n and the gas frozen at the step's start and r the velocity relative to the gas (w = r.n normal,
+  r_t tangential), the load is `1/2 rho A (C_La |r_t,0| w + C_D |w| w) n + rho A C_f(Re) |r_t| r_t`: a normal
+  force with **attached-flow lift linear in the tilt and the cross-flow** plus **broadside drag** (so
+  C_N(alpha) = C_La sin(alpha) cos(alpha) + C_D sin^2(alpha); a sheet edge-on to a gust now feels it at first
+  order, where the quadratic drag alone gave a hundredth of that), and **skin friction** on both faces.
+  - `drag_coefficient` (default **1.2**, a thin flat plate broadside at cloth's Reynolds numbers; Hoerner,
+    *Fluid-Dynamic Drag*, 1965, from memory, unverified) is C_D; `air_density` (**1.225 kg/m^3**, ISA sea level)
+    the still air's density.
+  - `lift_slope auto` (default) is Helmbold's 2 pi AR / (2 + sqrt(AR^2 + 4)) per radian (pi AR / 2 for a slender
+    sheet, 2 pi for a long wing; the formula from memory, its limits checked in the tests), with AR the **rest
+    sheet's** aspect ratio seen along the local relative flow (span = size_u |d_v| + size_v |d_u| for the flow's
+    material direction d; 0.65 and C_La 1.0 for `hearth`'s pennant in its updraft).  The lift carries the thin
+    aerofoil's chordwise loading (2/pi) sqrt((1 - xi)/xi) along the chord through the vertex, so its centre of
+    pressure is at the quarter chord.  A number sets C_La.
+  - `skin_friction auto` (default): per face 1.328 / sqrt(Re) (Blasius) up to Re 5e5, then
+    0.074 Re^-0.2 - K / Re with K making the two meet; Re on the rest chord along the flow.  `air_viscosity`
+    (**1.789e-5 Pa s**, ISA 288.15 K) is scaled by Sutherland's law (S = 110.4 K) at a gas port's temperature.
+  - **Added air mass** along the normal (`added_mass`, default **1** = the local potential-flow estimate,
+    0 = none): per vertex rho times a strip's profile 2 sqrt(s (L - s)) in each material direction (a strip of
+    width b carries pi b^2 rho / 4 per unit span), the two combined so the shorter dimension governs, times the
+    vertex's area: about 2-6 times a silk's own mass for a 0.5-1 m sheet, so light fabric starts, stops and swings
+    at believable rates.  The added mass's dependence on the sheet's shape (its Lagrangian: the air's kinetic
+    energy turns with the normals) is applied explicitly, so the air's inertia exchanges energy with the sheet
+    instead of creating it.
+  - The load is a **dissipation potential minimised with the step** (implicit; symmetric positive semidefinite
+    per-vertex Hessian, no new matrix pattern), not m3a.9's held explicit force and its limiter.
+  - **What it leaves out (preview):** no reactive (flutter) pressure, so a strip in a steady jet does not flap by
+    itself; no stall, post-stall dip or hysteresis; the lift's skew dependence on r_t is lagged per step; the
+    added mass is a local estimate (folds and short wavelengths really carry less) and the gas's own acceleration
+    (the Morison term) is left out; no wake, vortex shedding or sub-grid gusts; a gas from a port is held over each
+    macro step.  The plate model's label is **preview** (its cases, `plate-flat-n8` and `plate-edge-n8`, check the
+    implementation against closed forms, not the air against measurement).  Expected behaviour: a sheet released
+    flat cups (its edges carry less added mass), glides off and tumbles (the falling leaf); an edge-on sheet keeps
+    its course and stops only by skin friction; a sheet in a jet weathervanes and leans with the flow's sway.
+- **`air_model normal`** keeps m3a.10's model: -1/2 rho C_d A (v.n)|v.n| n against still air, held over each
+  step and limited to what stops the vertex's normal motion within it; predictive with `drag-flat-n8` and
+  `drag-edge-n8`.  **`drag_coefficient 0` (or `air_density 0`) is a vacuum** with either model (no lift, friction
+  or added mass; the frames of m3a.10).
+- **A coupling that supplies the air.**  Give the cloth the gas, not a load: `port_source surface_air from
+  fire.volume via gas_sample time_offset s` samples the cache's velocity and temperature (density by the ideal gas
+  law, or `density_channel=`) at the cloth's vertices (its `surface_state`, attached automatically) and the plate
+  model makes the load; the air is counted once by construction.  The legacy `aerodynamic_drag` into `surface_load`
+  still works (an explicit traction held over the macro step; set `drag_coefficient 0` there, or the air is counted
+  twice, which the group notes).  A cloth implicitly coupled to a liquid (`surface_load_steps`) keeps m3a.10's
+  explicit still-air drag in its linear model, which the liquid's copy of the cloth integrates (frames unchanged
+  from m3a.10); the air acts on its dry part and is a thousandth of the liquid's load on the wet part.
+- **Weight is mass relative to drag** (measured with m3a.9's normal drag; the plate model's added mass slows these
+  motions further).  Without drag the areal density cancels out of the motion; with it,
   light fabric is genuinely floaty (70 g/m^2 at C_d 1.2: falls from level to hanging in 1 s with no
   overshoot).  For a "heavy, swinging" drape use 0.1-0.2 kg/m^2 (charmeuse, satin, crepe: `silk-charmeuse`, or `material_density`
   with `material_bend_*` around 2-4e-6 N m): at 0.15 kg/m^2 and C_d 1.0 the same sheet reaches vertical in 0.7 s,
@@ -604,7 +629,11 @@ liquid group is not built (docs/SIMULATION_IN_RISE_PROPOSAL.md §5 lists what is
 
 One-way from another simulation's cache, on the downstream (any solver chunk):
 `port_source <port> from <simulation>.<output> [via <adapter> [key=value ...]] [aux <member>.<port>] [time_offset s]`,
-e.g. `port_source surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature`.  The upstream
+e.g. `port_source surface_air from fire.volume via gas_sample` (cloth.shell m3a.11: the gas at the cloth's vertices;
+`gas_sample` takes `velocity_channel`, `temperature_channel` (default `temperature`, empty for none),
+`density_channel`, `ambient_temperature`, `ambient_pressure`, `molar_mass`) or the legacy
+`port_source surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature`.  `aerodynamic_drag`
+and `gas_sample` read the downstream's own `surface_state` unless an `aux` is given.  The upstream
 is baked first; its key and the adapter's identity enter the downstream's key.
 
 ## `thinlens_camera` Units & Sensor-Format Presets

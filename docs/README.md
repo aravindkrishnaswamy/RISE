@@ -57,7 +57,7 @@ implementation backlog is [ROADMAP.md](ROADMAP.md).
 - [HAIR_FUR_DESIGN.md](HAIR_FUR_DESIGN.md): shipped Chiang BSDF, `hair_geometry`, groom generator, `.hair` import, Yan 2017 fur medulla, and Phase 4 stochastic LOD
 - [CLOTH_FABRIC_DESIGN.md](CLOTH_FABRIC_DESIGN.md): shipped `fabric_material`, `weave_material`, UV-aligned shading tangent, `make_fabric`, and `add_fuzz`
 - [GEOMETRY_DERIVATIVES.md](GEOMETRY_DERIVATIVES.md), [GEOMETRY_SHADING_SIGNALS_DESIGN.md](GEOMETRY_SHADING_SIGNALS_DESIGN.md), [OCCLUSION_CONVEXITY_AND_EDGE_SIGNAL.md](OCCLUSION_CONVEXITY_AND_EDGE_SIGNAL.md), [CROSS_OBJECT_PROXIMITY_DESIGN.md](CROSS_OBJECT_PROXIMITY_DESIGN.md), [PROXIMITY_SHOWCASES.md](PROXIMITY_SHOWCASES.md), [TEXTURE_FOOTPRINT_ANALYTIC_DESIGN.md](TEXTURE_FOOTPRINT_ANALYTIC_DESIGN.md), and [SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md](SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md): surface derivatives, curvature, convexity/edge, cross-object `proximity(r)` / `interior(r)`, ray-differential `txFootprint`, and bidirectional neutral-read rules
-- [BLENDER_MATERIAL_TRANSLATION.md](BLENDER_MATERIAL_TRANSLATION.md), [BLENDER_PROCEDURAL_TRANSLATION_DESIGN.md](BLENDER_PROCEDURAL_TRANSLATION_DESIGN.md), and [MIX_MATERIAL_PATH_STATE_AO_DESIGN.md](MIX_MATERIAL_PATH_STATE_AO_DESIGN.md): Blender 4.x–5.3 Principled/procedural/material translation (C ABI v23, 42 native shader nodes), `mix_material`, `diffuse_transmission_material`, `blended_modifier`, `osl_ao`, and path-dependence containment
+- [BLENDER_MATERIAL_TRANSLATION.md](BLENDER_MATERIAL_TRANSLATION.md), [BLENDER_PROCEDURAL_TRANSLATION_DESIGN.md](BLENDER_PROCEDURAL_TRANSLATION_DESIGN.md), and [MIX_MATERIAL_PATH_STATE_AO_DESIGN.md](MIX_MATERIAL_PATH_STATE_AO_DESIGN.md): Blender 4.x–5.3 Principled/procedural/material translation (C ABI v28, 45 native shader nodes), `mix_material`, `diffuse_transmission_material`, `blended_modifier`, `osl_ao`, and path-dependence containment
 
 ### HyLIoS Hyperspectral Skin
 
@@ -67,7 +67,7 @@ implementation backlog is [ROADMAP.md](ROADMAP.md).
 
 ### Simulation & Fire/Smoke
 
-- [SIMULATION_SOLVER_CONTRACT.md](SIMULATION_SOLVER_CONTRACT.md): frozen v1 solver contract covering `fire.methane` (version 4), `cloth.shell` (m3a.10), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1)
+- [SIMULATION_SOLVER_CONTRACT.md](SIMULATION_SOLVER_CONTRACT.md): frozen v1 solver contract covering `fire.methane` (version 4), `cloth.shell` (m3a.11), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1)
 - [SIMULATION_IN_RISE_PROPOSAL.md](SIMULATION_IN_RISE_PROPOSAL.md): simulation architecture, scene chunks, and execution status (§5)
 - [SIMULATION_GUI_STATUS.md](SIMULATION_GUI_STATUS.md): macOS/Windows/agent simulation integration status
 - [SIMULATION_PERFORMANCE.md](SIMULATION_PERFORMANCE.md): simulation performance measurements and tuning notes
@@ -79,7 +79,7 @@ The scene-load source of truth lives outside this directory:
 [../src/Library/Cst/Cst.cpp](../src/Library/Cst/Cst.cpp) owns lossless
 parse/derive and
 [../src/Library/Parsers/ChunkParserRegistry.cpp](../src/Library/Parsers/ChunkParserRegistry.cpp)
-owns registered chunks and descriptors (`ChunkDescriptor.h`, 193 keywords).
+owns registered chunks and descriptors (`ChunkDescriptor.h`, 194 keywords).
 
 ## Editor, GUI, and Agent Surface
 
@@ -114,7 +114,7 @@ owns registered chunks and descriptors (`ChunkDescriptor.h`, 193 keywords).
 - [../src/Library/README.md](../src/Library/README.md): core-library map
 - [../src/Library/Interfaces/README.md](../src/Library/Interfaces/README.md): interface taxonomy
 - [../src/Library/Parsers/README.md](../src/Library/Parsers/README.md): current CST/chunk language and legacy migration
-- [../src/Blender/README.md](../src/Blender/README.md): Blender 4.x–5.3 add-on and C ABI v23 bridge
+- [../src/Blender/README.md](../src/Blender/README.md): Blender 4.x–5.3 add-on and C ABI v28 bridge (native `.RISEscene` export, interactive viewport)
 - [../android/README.md](../android/README.md): Android viewport/editor app
 - [../scenes/README.md](../scenes/README.md): scene taxonomy
 - [../tests/README.md](../tests/README.md): executable-test workflow and representative test families

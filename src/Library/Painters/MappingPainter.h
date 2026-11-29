@@ -9,11 +9,12 @@
 //
 //    - `projection uv` transforms `ptCoord` (2D) before delegating --
 //      this is what finally gives the scene language a general-purpose
-//      UV scale/rotate/offset (UVTransformPainter already does this,
-//      but it is the glTF KHR_texture_transform BRIDGE: constructed
-//      only by the glTF importer, with KHR's specific rotation sign
-//      convention.  mapping_painter is the author-facing tool; the two
-//      are NOT merged this slice).
+//      UV scale/rotate/offset (UVTransformPainter also does this, with
+//      KHR_texture_transform's rotation sign convention: built by the
+//      glTF importer, the Blender bridge, and since 2026-11-28 the
+//      `uv_transform_painter` chunk.  Unlike `projection uv` here, it
+//      transforms the texture footprint with the UV instead of dropping
+//      it.  The two are NOT merged).
 //    - `projection world` / `object` transform `ptIntersection` /
 //      `ptObjIntersec` (3D) respectively before delegating.  Per the
 //      RayIntersectionGeometric contract, a 3D-domain source painter
@@ -223,6 +224,11 @@ namespace RISE
 			//! for the full rationale and which composites do NOT recurse.
 			bool IsSpectrallyDefined() const { return source.IsSpectrallyDefined(); }
 			unsigned int GetPathDependence() const { return source.GetPathDependence(); }
+			//! DL-292: every projection but `uv` derives the lookup from the
+			//! hit's position (world / object re-point it, triplanar projects
+			//! it), so they read `P` themselves; `uv` reads it only if the
+			//! source does.
+			bool ReadsWorldPosition() const { return projection != Proj_UV || source.ReadsWorldPosition(); }
 		};
 	}
 }

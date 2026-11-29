@@ -670,14 +670,15 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		}
 		m.coupled = true;
 		// cloth.shell m3a.9 is in still air by default; aerodynamic_drag already takes the drag on the
-		// velocity relative to the gas, so with both the air is counted twice.
+		// velocity relative to the gas, so with both the air is counted twice (m3a.11: gas_sample into
+		// surface_air gives the cloth's own air model the gas instead, counted once by construction).
 		for (const Link* l : into) {
 			if (l->to != mi || l->c.adapter != AerodynamicDragAdapterId) continue;
 			const V* drag = m.description.effectiveParameters.Find("drag_coefficient");
 			if (drag && drag->GetType() == V::Float64 && drag->GetFloat() > 0) {
 				m.description.notes.push_back("air counted twice: " + m.name + " has its own still-air drag (drag_coefficient) "
 					"and is loaded through aerodynamic_drag, which takes the drag on the velocity relative to the gas; "
-					"set drag_coefficient 0");
+					"connect the gas to surface_air through gas_sample instead (cloth.shell m3a.11), or set drag_coefficient 0");
 				break;
 			}
 		}

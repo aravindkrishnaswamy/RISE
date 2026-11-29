@@ -80,6 +80,16 @@ namespace RISE
 				}
 				return mask;
 			}
+
+			//! DL-292: reads P when the border or a generator colour does.
+			bool ReadsWorldPosition() const
+			{
+				bool reads = border.ReadsWorldPosition();
+				for( GeneratorsList::const_iterator it = generators.begin(), e = generators.end(); it != e; ++it ) {
+					if( it->second ) { reads = reads || it->second->ReadsWorldPosition(); }
+				}
+				return reads;
+			}
 		};
 	}
 }

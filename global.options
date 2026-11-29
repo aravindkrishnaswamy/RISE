@@ -33,10 +33,12 @@ force_all_threads_low_priority				FALSE
 no_windowed_rasterizer_output				FALSE
 
 # Set this to 'true' if you want to render using the media folder as a base path
+# (for a RELATIVE file_rasterizeroutput pattern; an absolute one -- a POSIX "/..." or a Windows
+# drive / UNC path -- is used as written)
 rendered_output_in_rise_media_folder		TRUE
 
 # If you set the above option to 'false', then set your rendered output folder here
-# The path must exist however
+# (again for relative patterns only).  The path must exist however
 rendered_output_folder						str		C:\Program Files\RISE Rendered\
 
 ################################

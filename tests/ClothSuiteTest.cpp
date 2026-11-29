@@ -395,6 +395,14 @@ V With(V::Members m, const std::string& key, const V& value)
 	m.emplace_back(key, value);
 	return V::MapValue(m);
 }
+// m3a.11: the same sheet in m3a.10's still-air model (air_model normal), for checks of the predictive
+// label's machinery (the default plate model is preview).
+V::Members SmallNormal()
+{
+	V::Members m = Small();
+	m.emplace_back("air_model", V::String("normal"));
+	return m;
+}
 
 std::unique_ptr<ISimulationSolver> Make()
 {
@@ -525,12 +533,19 @@ void Description()
 	NoSceneInputs inputs;
 	SolverDescription d;
 	auto solver = Make();
+	{
+		SolverDescription plate;
+		Check(solver->Configure(Map(Small()), inputs, plate, error) && plate.evidence.fidelity == "preview" &&
+			plate.capabilities.earnableFidelity == std::vector<std::string>{"preview"} &&
+			plate.capabilities.fidelityLimit.find("plate air model") != std::string::npos,
+			"m3a.11: the default (plate) air model is preview and says why", error);
+	}
 	const double t0 = Seconds();
-	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
+	Check(solver->Configure(Map(SmallNormal()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.10" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.11" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.10)");
+		"cloth describes one mesh.v2 output (version m3a.11)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -539,8 +554,8 @@ void Description()
 	std::vector<std::uint32_t> indices;
 	// M7e: surface_load gained a per-vertex force channel, and the cloth offers its
 	// mechanics and stiffness and accepts a partner's steps (five ports); M7h: and its
-	// corotational model's elements (six).
-	Check(d.ports.size() == 6 && offer && accept && offer->offers && offer->output == "surface" &&
+	// corotational model's elements (six); m3a.11: and accepts the gas on surface_air (seven).
+	Check(d.ports.size() == 7 && offer && accept && offer->offers && offer->output == "surface" &&
 		offer->codec == "mesh.v2" && !accept->offers && accept->codec == "field.v1" && accept->units == "Pa" &&
 		accept->channels.size() == 3 && accept->channels[0].name == "force" && accept->channels[0].units == "N" &&
 		accept->channels[1].name == "pressure" && accept->channels[2].components == 3 &&
@@ -569,7 +584,7 @@ void Description()
 	auto other = Make();
 	Check(PrepareCacheDescription(d, inputs, "", error) && other->Configure(d.effectiveParameters, inputs, again, error) &&
 		PrepareCacheDescription(again, inputs, "", error) && again.cache.key == d.cache.key &&
-		other->Configure(With(Small(), "pace_ms", V::Unsigned(2)), inputs, paced, error) &&
+		other->Configure(With(SmallNormal(), "pace_ms", V::Unsigned(2)), inputs, paced, error) &&
 		PrepareCacheDescription(paced, inputs, "", error) && paced.cache.key == d.cache.key,
 		"effective parameters are a fixed point; pace is not keyed", error);
 	Bytes a, b;
@@ -578,6 +593,8 @@ void Description()
 	Check(a == b && again.evidence.cases.size() == d.evidence.cases.size(), "reconfigured description matches");
 	// m3a.9: a cloth that says nothing about air is in still air (C_d 1.2, 1.225 kg/m^3) and earns
 	// predictive with the drag cases; an explicit drag_coefficient 0 is a vacuum (no drag cases).
+	// m3a.11: that is air_model normal (m3a.10's model): the default plate model is preview, its own label
+	// and cases in ClothAirTest; the evidence machinery is checked here on the normal model.
 	{
 		const V* cd = d.effectiveParameters.Find("drag_coefficient");
 		const V* rho = d.effectiveParameters.Find("air_density");
@@ -589,31 +606,31 @@ void Description()
 		Check(cd && cd->GetType() == V::Float64 && cd->GetFloat() == 1.2 && rho && rho->GetType() == V::Float64 &&
 			rho->GetFloat() == 1.225 && dragCases == 2 && dragCondition, "the default is still air, covered by the drag cases");
 		SolverDescription vacuum;
-		Check(other->Configure(With(Small(), "drag_coefficient", V::Float(0)), inputs, vacuum, error) &&
+		Check(other->Configure(With(SmallNormal(), "drag_coefficient", V::Float(0)), inputs, vacuum, error) &&
 			vacuum.evidence.fidelity == "predictive" && vacuum.evidence.cases.size() == d.evidence.cases.size() - 2 &&
 			vacuum.effectiveParameters.Find("drag_coefficient")->GetFloat() == 0,
 			"drag_coefficient 0 is a vacuum: predictive without the drag cases", error);
 		PrepareCacheDescription(vacuum, inputs, "", error);
 		Check(vacuum.cache.key != d.cache.key, "air enters the key");
 	}
-	Check(!other->Configure(With(Small(), "no_such_parameter", V::Unsigned(1)), inputs, again, error) &&
+	Check(!other->Configure(With(SmallNormal(), "no_such_parameter", V::Unsigned(1)), inputs, again, error) &&
 		error.find("unknown parameter") != std::string::npos, "unknown parameters refused", error);
-	Check(!other->Configure(With(Small(), "material", V::String("unobtainium")), inputs, again, error), "unknown material refused");
-	Check(!other->Configure(With(With(Small(), "mode", V::String("interactive")).GetMap(), "integrator", V::String("bdf2")),
+	Check(!other->Configure(With(SmallNormal(), "material", V::String("unobtainium")), inputs, again, error), "unknown material refused");
+	Check(!other->Configure(With(With(SmallNormal(), "mode", V::String("interactive")).GetMap(), "integrator", V::String("bdf2")),
 		inputs, again, error), "interactive mode refuses a non-backward-Euler integrator");
 	// Labels: interactive, penalty contact and the hinge bending model are preview;
 	// bake-mode barrier contact earns predictive from its own evidence cases, with
 	// self-collision from its self-collision cases too (m3a.4).
 	SolverDescription interactive, contact, barrier, self, interactiveContact, hinges, midpoint;
-	Check(other->Configure(With(Small(), "mode", V::String("interactive")), inputs, interactive, error) &&
+	Check(other->Configure(With(SmallNormal(), "mode", V::String("interactive")), inputs, interactive, error) &&
 		interactive.evidence.fidelity == "preview" && EffectiveFidelity(interactive.evidence) == "preview" &&
 		interactive.capabilities.earnableFidelity == std::vector<std::string>{"preview"} &&
 		!interactive.capabilities.fidelityLimit.empty(), "interactive mode is preview and says why", error);
 	const V sphere = V::ArrayValue({Map({{"type", V::String("sphere")}, {"center", Vec(0, 0, 0)}, {"radius", V::Float(0.1)}})});
-	Check(other->Configure(With(With(Small(), "colliders", sphere).GetMap(), "contact", V::String("penalty")), inputs, contact, error) &&
+	Check(other->Configure(With(With(SmallNormal(), "colliders", sphere).GetMap(), "contact", V::String("penalty")), inputs, contact, error) &&
 		EffectiveFidelity(contact.evidence) == "preview", "penalty contact is preview", error);
 	const double tb = Seconds();
-	Check(other->Configure(With(Small(), "colliders", sphere), inputs, barrier, error) && barrier.evidence.fidelity == "predictive" &&
+	Check(other->Configure(With(SmallNormal(), "colliders", sphere), inputs, barrier, error) && barrier.evidence.fidelity == "predictive" &&
 		EffectiveFidelity(barrier.evidence) == "predictive" && barrier.evidence.cases.size() == d.evidence.cases.size() + 6,
 		"bake-mode barrier contact earns predictive from its contact cases", error);
 	std::printf("contact evidence (barrier defaults), first Configure %.2f s:\n", Seconds() - tb);
@@ -621,7 +638,7 @@ void Description()
 		if (e.id.compare(0, 8, "contact-") == 0)
 			std::printf("  %-22s error %.3e tolerance %.2e %s\n", e.id.c_str(), e.error, e.tolerance, e.passed ? "pass" : "FAIL");
 	const double ts = Seconds();
-	Check(other->Configure(With(With(Small(), "colliders", sphere).GetMap(), "self_collision", V::Bool(true)), inputs, self, error) &&
+	Check(other->Configure(With(With(SmallNormal(), "colliders", sphere).GetMap(), "self_collision", V::Bool(true)), inputs, self, error) &&
 		self.evidence.fidelity == "predictive" && EffectiveFidelity(self.evidence) == "predictive" &&
 		self.evidence.cases.size() == d.evidence.cases.size() + 10, "bake-mode self-collision earns predictive from its self-collision cases", error);
 	std::printf("self-collision evidence (defaults), first Configure %.2f s:\n", Seconds() - ts);
@@ -629,25 +646,25 @@ void Description()
 		if (e.id.compare(0, 5, "self-") == 0)
 			std::printf("  %-22s error %.3e tolerance %.2e %s\n", e.id.c_str(), e.error, e.tolerance, e.passed ? "pass" : "FAIL");
 	SolverDescription selfFriction;
-	Check(other->Configure(With(With(With(Small(), "colliders", sphere).GetMap(), "self_collision", V::Bool(true)).GetMap(),
+	Check(other->Configure(With(With(With(SmallNormal(), "colliders", sphere).GetMap(), "self_collision", V::Bool(true)).GetMap(),
 		"self_friction", V::Float(0)), inputs, selfFriction, error) && EffectiveFidelity(selfFriction.evidence) == "preview",
 		"self-collision without friction between layers fails its stick case and is preview", error);
-	Check(other->Configure(With(With(Small(), "colliders", sphere).GetMap(), "mode", V::String("interactive")), inputs,
+	Check(other->Configure(With(With(SmallNormal(), "colliders", sphere).GetMap(), "mode", V::String("interactive")), inputs,
 		interactiveContact, error) && EffectiveFidelity(interactiveContact.evidence) == "preview", "interactive contact is preview", error);
-	Check(!other->Configure(With(With(Small(), "colliders", sphere).GetMap(), "integrator", V::String("implicit_midpoint")), inputs,
+	Check(!other->Configure(With(With(SmallNormal(), "colliders", sphere).GetMap(), "integrator", V::String("implicit_midpoint")), inputs,
 		again, error), "barrier contact refuses implicit midpoint");
-	Check(!other->Configure(With(With(Small(), "colliders", CubeCollider(false)).GetMap(), "contact", V::String("penalty")), inputs,
+	Check(!other->Configure(With(With(SmallNormal(), "colliders", CubeCollider(false)).GetMap(), "contact", V::String("penalty")), inputs,
 		again, error), "mesh colliders refuse penalty contact");
 	// A mesh collider: effective parameters are a fixed point; a scene-input mesh enters by name and identity.
 	SolverDescription mesh, meshAgain, scene;
-	Check(other->Configure(With(Small(), "colliders", CubeCollider(true)), inputs, mesh, error) &&
+	Check(other->Configure(With(SmallNormal(), "colliders", CubeCollider(true)), inputs, mesh, error) &&
 		other->Configure(mesh.effectiveParameters, inputs, meshAgain, error), "mesh collider configures", error);
 	Bytes ma, mb;
 	RISE::RISECBOR64::Encode(mesh.effectiveParameters, ma, &error);
 	RISE::RISECBOR64::Encode(meshAgain.effectiveParameters, mb, &error);
 	Check(ma == mb && EffectiveFidelity(mesh.evidence) == "predictive", "mesh collider parameters are a fixed point and predictive");
 	CubeInput cube;
-	Check(other->Configure(With(Small(), "colliders", V::ArrayValue({Map({{"type", V::String("mesh")},
+	Check(other->Configure(With(SmallNormal(), "colliders", V::ArrayValue({Map({{"type", V::String("mesh")},
 		{"scene_input", V::String("cube")}})})), cube, scene, error), "scene-input mesh collider configures", error);
 	const V* list = scene.effectiveParameters.Find("colliders");
 	Check(list && list->GetArray().size() == 1 && list->GetArray()[0].Find("identity") &&
@@ -658,24 +675,24 @@ void Description()
 	// approximation the description states, labelled preview.
 	GrowingCube growing;
 	SolverDescription grows;
-	Check(other->Configure(With(Small(), "colliders", V::ArrayValue({Map({{"type", V::String("mesh")},
+	Check(other->Configure(With(SmallNormal(), "colliders", V::ArrayValue({Map({{"type", V::String("mesh")},
 		{"scene_input", V::String("cube")}})})), growing, grows, error) && grows.evidence.fidelity == "preview" &&
 		EffectiveFidelity(grows.evidence) == "preview", "a deforming scene-input collider is preview", error);
 	bool stated = false;
 	for (const auto& n : grows.notes) stated = stated || (n.find("deforms during the run") != std::string::npos &&
 		n.find("t = 0 geometry moved rigidly") != std::string::npos);
 	Check(stated, "the description states the deforming-collider approximation");
-	Check(other->Configure(With(Small(), "bending_model", V::String("hinges")), inputs, hinges, error) &&
+	Check(other->Configure(With(SmallNormal(), "bending_model", V::String("hinges")), inputs, hinges, error) &&
 		hinges.evidence.fidelity == "predictive" && EffectiveFidelity(hinges.evidence) == "preview",
 		"the hinge bending model fails its evidence and is preview", error);
 	for (const auto& e : hinges.evidence.cases)
 		if (!e.passed) std::printf("  hinges: %-20s error %.3e tolerance %.2e FAIL (as documented)\n", e.id.c_str(), e.error, e.tolerance);
-	Check(other->Configure(With(Small(), "integrator", V::String("implicit_midpoint")), inputs, midpoint, error) &&
+	Check(other->Configure(With(SmallNormal(), "integrator", V::String("implicit_midpoint")), inputs, midpoint, error) &&
 		EffectiveFidelity(midpoint.evidence) == "predictive", "implicit midpoint bake earns predictive", error);
 	// Every built-in record earns its evidence.
 	for (const char* name : {"denim-twill", "silk-lightweight", "polyester-knit"}) {
 		SolverDescription m;
-		Check(other->Configure(With(Small(), "material", V::String(name)), inputs, m, error) &&
+		Check(other->Configure(With(SmallNormal(), "material", V::String(name)), inputs, m, error) &&
 			EffectiveFidelity(m.evidence) == "predictive", std::string("built-in material ") + name + " earns predictive", error);
 	}
 }
@@ -688,7 +705,9 @@ void Frames()
 	SolverDescription d;
 	CountingSink sink;
 	AdvanceResult r;
-	Check(solver->Configure(With(Small(), "colliders", V::ArrayValue({Map({{"type", V::String("sphere")},
+	// m3a.11: in m3a.10's air (air_model normal): the plate model's added mass slows the fall, and the sheet
+	// does not reach the sphere within these 10 frames (the contact check needs it to touch).
+	Check(solver->Configure(With(SmallNormal(), "colliders", V::ArrayValue({Map({{"type", V::String("sphere")},
 		{"center", Vec(-0.3, 0.75, 0.3)}, {"radius", V::Float(0.1)}})})), inputs, d, error) && solver->Start(error),
 		"sheet over a sphere starts", error);
 	while (!solver->Position().finished && solver->Advance(AdvanceRequest{}, sink, nullptr, nullptr, r, error)) {}
@@ -851,8 +870,8 @@ void MovingColliders()
 			{"colliders", V::ArrayValue({UVBall(0.25, 0, 0.25, 0, 0.15, 0)})}});
 		Check(solver->Configure(params, inputs, d, error) && solver->Start(error), "lateral ball configures", error);
 		while (!solver->Position().finished && solver->Advance(AdvanceRequest{}, sink, nullptr, nullptr, r, error)) {}
-		Check(error.empty() && sink.frames.size() == 16 && EffectiveFidelity(d.evidence) == "predictive",
-			"a mesh ball moving laterally under a pinned 25 x 25 sheet bakes at 8 substeps (predictive)", error);
+		Check(error.empty() && sink.frames.size() == 16 && EffectiveFidelity(d.evidence) == "preview",
+			"a mesh ball moving laterally under a pinned 25 x 25 sheet bakes at 8 substeps (m3a.11: in the default plate air, preview)", error);
 		std::printf("lateral UV ball, 25 x 25, 16 frames at 8 substeps: %zu frames, %.2f s\n", sink.frames.size(), Seconds() - t0);
 	}
 	{
@@ -1238,9 +1257,9 @@ void WorkerHost(const fs::path& root)
 	Check(Worker({"bake", ClothSolverId, params.string(), reference.string(), "--checkpoint-seconds", "0"}, &log) == WorkerFinished,
 		"worker bakes cloth", log);
 	CacheSnapshot disk;
-	Check(CacheSnapshot::Open(reference, budget, disk, error) && disk.Complete() && disk.Description().fidelity == "predictive" &&
+	Check(CacheSnapshot::Open(reference, budget, disk, error) && disk.Complete() && disk.Description().fidelity == "preview" &&
 		disk.Description().producer == ClothSolverId && !disk.Description().physicalRecords.empty(),
-		"worker seals a predictive cloth cache with the material record", error);
+		"worker seals a cloth cache with the material record (m3a.11: the default plate air is preview)", error);
 	// The in-process host publishes the same frames under the same key.
 	InProcessHost host(Make());
 	NoSceneInputs inputs;
@@ -2484,6 +2503,745 @@ int Run(int argc, char** argv)
 
 } // namespace Suite_ClothValidationTest
 
+// ============================================================================
+//  Sub-suite: ClothAirTest (cloth.shell m3a.11: the inclined-plate air model)
+// ============================================================================
+namespace Suite_ClothAirTest {
+// The plate air model (ClothModel.h AirModel::Plate, the solver's default) against closed forms and
+// in-test reference ODEs:
+//   kernel      PlateAirPotential's gradient and Hessian against central differences; the Hessian
+//               symmetric positive semidefinite, the potential non-negative, the force dissipative in
+//               still air; the coefficient laws (Blasius, the mixed law continuous at Re 5e5, Helmbold's
+//               limits pi AR / 2 and 2 pi, Sutherland at 288.15 K, the thin aerofoil's loading)
+//   held plate  a plate held at angle alpha in a uniform flow: the total force against
+//               C_N = C_La sin cos + C_D sin^2 and the skin friction rho A C_f(Re) (U cos)^2 (laminar and
+//               turbulent); the lift's centre of pressure at the quarter chord within the bound h / (2 L)
+//   added mass  a strip's row sums are pi b^2 rho / 4 per unit span (within the bound of the
+//               two-direction combination)
+//   falls       the plate evidence over the records and integrators (terminal states to the Newton
+//               tolerance); a 15 g/m^2 sheet edge-on against U_t = (m'' g sqrt(L) / (1.328 rho sqrt(nu)))^(2/3);
+//               a stiff sheet's broadside approach against v_t tanh(g_eff t / v_t), g_eff = g M / (M + M_a)
+//   pendulum    a stiff panel hanging from a hinge: the small-amplitude period against the rigid
+//               pendulum's, with and without the panel's added moment of inertia
+//   solver      surface_air declared; still gas through the port equals still air byte for byte; a
+//               wind deflects the sheet; checkpoint/restore with the held gas, thread counts and
+//               macro steps byte for byte; refusals; parameters, label and evidence
+
+
+namespace {
+using namespace RISE::Simulation;
+using namespace RISE::Simulation::Cloth;
+using V = RISE::RISECBOR64::Value;
+constexpr std::size_t budget = std::size_t(64) << 20;
+constexpr double Pi = 3.14159265358979323846;
+constexpr double G = 9.81;
+int failures = 0;
+
+void Check(bool condition, const std::string& what, const std::string& detail = {})
+{
+	if (!condition) { ++failures; std::cerr << "FAIL: " << what << " " << detail << "\n"; }
+}
+double Seconds() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+bool Make(const SheetSpec& spec, const ModelConfig& config, ClothSystem& system, std::string& error)
+{
+	Sheet sheet;
+	return BuildSheet(spec, config.material, sheet, error) && system.Initialize(sheet, config, error);
+}
+ModelConfig PlateAirConfig(const Material& m)
+{
+	ModelConfig c;
+	c.material = m;
+	c.airModel = AirModel::Plate;
+	c.dragCoefficient = StillAirDragCoefficient;
+	c.airDensity = StillAirDensity;
+	c.addedMass = 1;
+	return c;
+}
+Material Stiff()
+{
+	Material m;
+	FindMaterial("cotton-plain-weave", m);
+	m.name = "cotton (rigid-panel test)";
+	m.bendWarp = m.bendWeft = 10;   // a panel: its first flexural frequency far above the motions tested
+	m.dampingMass = m.dampingStiffness = 0;
+	return m;
+}
+
+// ---------------------------------------------------------------- kernel and coefficient laws
+
+void Kernel()
+{
+	std::mt19937 rng(11);
+	std::uniform_real_distribution<double> U(-1, 1), P(0, 1);
+	auto unit = [&]() { V3 n{{U(rng), U(rng), U(rng)}}; const double l = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]); return V3{{n[0]/l, n[1]/l, n[2]/l}}; };
+	double worstG = 0, worstH = 0, worstSym = 0, worstPsd = 0, lowestPhi = 0, worstPower = 0;
+	for (int trial = 0; trial < 400; ++trial) {
+		PlateAir a;
+		a.normal = unit();
+		const bool still = trial % 4 == 0;
+		a.gas = still ? V3{{0, 0, 0}} : V3{{8*U(rng), 8*U(rng), 8*U(rng)}};
+		a.lift = 2*P(rng); a.drag = 2*P(rng); a.friction = 2*P(rng);
+		a.nuOverL = std::pow(10.0, -7 + 4*P(rng));   // laminar and turbulent at these speeds
+		a.cf = trial % 3 == 0 ? 0.02*P(rng) : -1;
+		const V3 v{{6*U(rng), 6*U(rng), 6*U(rng)}};
+		V3 g;
+		double h[9];
+		const double phi = PlateAirPotential(a, v, &g, h);
+		lowestPhi = std::min(lowestPhi, phi);
+		const double e = 1e-6;
+		double gs = 0, hs = 0;
+		for (int i = 0; i < 9; ++i) hs = std::max(hs, std::fabs(h[i]));
+		for (int i = 0; i < 3; ++i) gs = std::max(gs, std::fabs(g[i]));
+		for (int i = 0; i < 3; ++i) {
+			V3 vp = v, vm = v;
+			vp[i] += e; vm[i] -= e;
+			V3 gp, gm;
+			const double fp = PlateAirPotential(a, vp, &gp, nullptr), fm = PlateAirPotential(a, vm, &gm, nullptr);
+			worstG = std::max(worstG, std::fabs((fp - fm)/(2*e) - g[i])/std::max(1.0, gs));
+			for (int j = 0; j < 3; ++j) worstH = std::max(worstH, std::fabs((gp[j] - gm[j])/(2*e) - h[3*i + j])/std::max(1.0, hs));
+		}
+		for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) worstSym = std::max(worstSym, std::fabs(h[3*i + j] - h[3*j + i]));
+		for (int k = 0; k < 8; ++k) {
+			const V3 x = unit();
+			double q = 0;
+			for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) q += x[i]*h[3*i + j]*x[j];
+			worstPsd = std::min(worstPsd, q/std::max(1.0, hs));
+		}
+		// In still air the force -dPhi/dv never does positive work.
+		if (still) worstPower = std::max(worstPower, -(g[0]*v[0] + g[1]*v[1] + g[2]*v[2]));
+	}
+	std::printf("  kernel (400 random states): gradient %.1e, Hessian %.1e (central differences, relative), asymmetry %.1e, "
+		"smallest x^T H x %.1e, smallest Phi %.1e, largest still-air power %.1e\n", worstG, worstH, worstSym, worstPsd, lowestPhi, worstPower);
+	Check(worstG < 1e-6 && worstH < 1e-5, "the plate air potential's gradient and Hessian match central differences");
+	Check(worstSym == 0 && worstPsd > -1e-14 && lowestPhi >= 0, "its Hessian is symmetric positive semidefinite and the potential non-negative");
+	Check(worstPower <= 0, "the plate air load is dissipative in still air");
+	// The laws: Blasius, the mixed law and its continuity, Helmbold's limits, Sutherland, the thin aerofoil.
+	const double K = 0.074*std::pow(5e5, 0.8) - 1.328*std::sqrt(5e5);
+	const double cl = SkinFrictionCoefficient(1e4), below = SkinFrictionCoefficient(5e5*(1 - 1e-12)), above = SkinFrictionCoefficient(5e5*(1 + 1e-12));
+	const double ct = SkinFrictionCoefficient(1e6);
+	std::printf("  C_f: Re 1e4 %.6f, 5e5 %.6f / %.6f (K %.2f), 1e6 %.6f\n", cl, below, above, K, ct);
+	Check(std::fabs(cl - 1.328e-2) < 1e-15 && std::fabs(below - above) < 1e-9*below &&
+		std::fabs(ct - (0.074*std::pow(1e6, -0.2) - K/1e6)) < 1e-15, "skin friction: Blasius, then the mixed law, continuous at Re 5e5");
+	const double small = HelmboldLiftSlope(1e-6), large = HelmboldLiftSlope(1e6), pennant = HelmboldLiftSlope(0.38/0.58);
+	std::printf("  Helmbold: AR 1e-6 / (pi AR / 2) %.9f, AR 1e6 / (2 pi) %.9f, AR 0.655 %.4f per rad\n", small/(Pi*1e-6/2), large/(2*Pi), pennant);
+	Check(std::fabs(small/(Pi*1e-6/2) - 1) < 1e-6 && std::fabs(large/(2*Pi) - 1) < 1e-5, "Helmbold's lift slope: slender-wing and thin-aerofoil limits");
+	Check(SutherlandViscosity(StillAirTemperature, 1.789e-5) == 1.789e-5 && SutherlandViscosity(550, 1.789e-5) > 1.789e-5,
+		"Sutherland's law is the stated viscosity at 288.15 K and rises with temperature");
+	double moment = 0;
+	const int N = 200000;
+	for (int k = 0; k < N; ++k) {
+		const double a = double(k)/N, b = double(k + 1)/N;
+		moment += 0.5*(a + b)*(ThinAerofoilLoading(b) - ThinAerofoilLoading(a));
+	}
+	Check(ThinAerofoilLoading(0) == 0 && std::fabs(ThinAerofoilLoading(1) - 1) < 1e-15 && std::fabs(moment - 0.25) < 1e-6,
+		"the thin aerofoil's loading: all of it over the chord, the centre of pressure at the quarter chord", std::to_string(moment));
+}
+
+// ---------------------------------------------------------------- held plate and added mass
+
+void HeldPlate()
+{
+	std::string error;
+	Material cotton;
+	FindMaterial("cotton-plain-weave", cotton);
+	const double Lu = 0.5, Lv = 0.25, rho = StillAirDensity, nu = StillAirViscosity/StillAirDensity;
+	const std::uint32_t nu_ = 41, nv_ = 21;
+	double worst = 0, worstCp = 0, cpBound = 0;
+	for (double deg : {5.0, 20.0, 45.0, 80.0})
+		for (double speed : {2.0, 30.0}) {
+			const double a = deg*Pi/180;
+			SheetSpec spec;
+			spec.sizeU = Lu; spec.sizeV = Lv; spec.verticesU = nu_; spec.verticesV = nv_;
+			spec.axisU = {{std::cos(a), std::sin(a), 0}}; spec.axisV = {{0, 0, 1}};
+			ClothSystem s;
+			Check(Make(spec, PlateAirConfig(cotton), s, error), "held plate builds", error);
+			s.portAirVelocity.assign(3*std::size_t(s.Vertices()), 0.0);
+			for (std::uint32_t q = 0; q < s.Vertices(); ++q) s.portAirVelocity[3*std::size_t(q)] = speed;
+			const std::vector<double> rest(s.x.size(), 0.0);
+			std::vector<double> f;
+			s.PlateAirForce(s.x, rest, rest, f);
+			double F[3] = {0, 0, 0};
+			for (std::uint32_t q = 0; q < s.Vertices(); ++q) for (int c = 0; c < 3; ++c) F[c] += f[3*std::size_t(q) + c];
+			// n = axis_u x axis_v (the sheet's counter-clockwise normal); the flow x has w = U sin(a) along it and
+			// U cos(a) along axis_u; the chord along the flow is L_u, the aspect ratio L_v / L_u.
+			const double n[3] = {std::sin(a), -std::cos(a), 0}, t[3] = {std::cos(a), std::sin(a), 0};
+			const double area = Lu*Lv, cla = HelmboldLiftSlope(Lv/Lu), ut = speed*std::cos(a);
+			const double normal = 0.5*rho*speed*speed*area*(cla*std::sin(a)*std::cos(a) + StillAirDragCoefficient*std::sin(a)*std::sin(a));
+			const double friction = rho*area*SkinFrictionCoefficient(ut*Lu/nu)*ut*ut;
+			double err = 0, mag = 0;
+			for (int c = 0; c < 3; ++c) { const double e = normal*n[c] + friction*t[c]; err += (F[c] - e)*(F[c] - e); mag += e*e; }
+			worst = std::max(worst, std::sqrt(err/mag));
+			// The lift's centre of pressure along the chord from the leading edge (u = 0: the flow runs toward +u).
+			std::vector<PlateAir> air;
+			std::vector<double> addedMass;
+			s.PlateAirTerms(s.x, rest, air, addedMass);
+			double l = 0, lm = 0;
+			for (std::uint32_t q = 0; q < s.Vertices(); ++q) { l += air[q].lift; lm += air[q].lift*s.GetSheet().materialU[q]; }
+			const double cp = lm/l/Lu;
+			worstCp = std::max(worstCp, std::fabs(cp - 0.25));
+			cpBound = 0.5*s.GetSheet().hu/Lu;
+			std::printf("  held plate alpha %4.0f deg, U %4.1f m/s (Re %.2g): force (%.5f, %.5f, %.5f) N vs C_N %.4f, C_f %.5f: "
+				"relative error %.1e; lift centre at %.4f chord\n", deg, speed, ut*Lu/nu, F[0], F[1], F[2],
+				cla*std::sin(a)*std::cos(a) + StillAirDragCoefficient*std::sin(a)*std::sin(a), SkinFrictionCoefficient(ut*Lu/nu),
+				std::sqrt(err/mag), cp);
+		}
+	Check(worst < 1e-10, "a held plate's total air force is the implemented C_N(alpha) and skin friction", std::to_string(worst));
+	// The plate model acts only with air and outside the linear model a partner's copy of the cloth integrates
+	// (which keeps m3a.10's explicit still-air drag).
+	{
+		SheetSpec spec;
+		spec.sizeU = spec.sizeV = 0.2; spec.verticesU = spec.verticesV = 5;
+		ClothSystem s, vacuum;
+		ModelConfig none = PlateAirConfig(cotton);
+		none.dragCoefficient = 0;
+		Check(Make(spec, PlateAirConfig(cotton), s, error) && Make(spec, none, vacuum, error), "linear-model systems build", error);
+		const bool before = s.PlateAirActive();
+		s.BeginLinear();
+		const bool inside = s.PlateAirActive();
+		s.EndLinear();
+		Check(before && !inside && s.PlateAirActive() && !vacuum.PlateAirActive(),
+			"the plate air acts outside the linear model only, and not in a vacuum");
+	}
+	Check(worstCp <= cpBound, "the lift's centre of pressure is at the quarter chord within h / (2 L)", std::to_string(worstCp));
+
+	// The added-mass estimate: a strip's middle row carries a 2-D strip's pi b^2 rho / 4 per unit span, less at most
+	// the two-direction combination's 1 - 1 / sqrt(1 + (a_u / a_v)^2) (a_u <= b, a_v >= 2 sqrt(v (L_v - v)) - h_v).
+	{
+		const double b = 0.1, Lv2 = 1.6;
+		SheetSpec spec;
+		spec.sizeU = b; spec.sizeV = Lv2; spec.verticesU = 11; spec.verticesV = 161;
+		spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}};
+		ClothSystem s;
+		Check(Make(spec, PlateAirConfig(cotton), s, error), "strip builds", error);
+		const std::vector<double> rest(s.x.size(), 0.0);
+		std::vector<PlateAir> air;
+		std::vector<double> ma;
+		s.PlateAirTerms(s.x, rest, air, ma);
+		double row = 0;
+		for (std::uint32_t i = 0; i < 11; ++i) row += ma[s.GetSheet().Index(i, 80)];
+		const double perSpan = row/s.GetSheet().hv, strip = Pi*b*b*rho/4;
+		const double av = 2*std::sqrt(0.8*0.8) - s.GetSheet().hv, bound = 1 - 1/std::sqrt(1 + (b/av)*(b/av));
+		std::printf("  strip 0.1 x 1.6 m: middle row's added mass per unit span %.6e kg/m vs pi b^2 rho / 4 = %.6e (bound %.1e)\n",
+			perSpan, strip, bound);
+		Check(perSpan <= strip*(1 + 1e-12) && perSpan >= strip*(1 - bound), "a strip's added mass is the 2-D strip's per unit span");
+		// The square (for the record; no tolerance: the literature values for plates are from memory, unverified).
+		SheetSpec sq;
+		sq.sizeU = sq.sizeV = 1; sq.verticesU = sq.verticesV = 41; sq.axisU = {{1, 0, 0}}; sq.axisV = {{0, 0, 1}};
+		ClothSystem ss;
+		Check(Make(sq, PlateAirConfig(cotton), ss, error), "square builds", error);
+		const std::vector<double> r2(ss.x.size(), 0.0);
+		ss.PlateAirTerms(ss.x, r2, air, ma);
+		double total = 0;
+		for (double m : ma) total += m;
+		std::printf("  1 m square: added mass %.4f rho m^3 (a disc of the same area: 8/3 rho a^3 = %.4f rho m^3)\n", total/rho,
+			8.0/3*std::pow(1/std::sqrt(Pi), 3));
+	}
+}
+
+// ---------------------------------------------------------------- falls
+
+double MeanVy(const ClothSystem& s, const std::vector<double>& v)
+{
+	double m = 0, p = 0;
+	for (std::uint32_t q = 0; q < s.Vertices(); ++q) { m += s.GetSheet().mass[q]; p += s.GetSheet().mass[q]*v[3*std::size_t(q) + 1]; }
+	return p/m;
+}
+
+void Falls()
+{
+	std::string error;
+	const double t0 = Seconds();
+	double worst[3][2] = {{0, 0}, {0, 0}, {0, 0}}, normalSpeed = 0;
+	for (const auto& m : BuiltInMaterials())
+		for (int k = 0; k < 3; ++k) {
+			CaseSettings s;
+			s.material = m;
+			s.scheme = static_cast<Scheme>(k);
+			s.resolution = 8;
+			const AirSettings air;
+			const CaseResult flat = RunPlateFall(s, air, false), edge = RunPlateFall(s, air, true);
+			std::printf("  %-20s %-17s flat %.3e (v %.5f, terminal %.5f m/s)  edge %.3e (v %.4f vs %.4f m/s)\n", m.name.c_str(),
+				SchemeName(s.scheme), flat.error, flat.measured, flat.reference, edge.error, edge.measured, edge.reference);
+			Check(flat.ok && edge.ok, "plate cases run for " + m.name, flat.failure + edge.failure);
+			worst[k][0] = std::max(worst[k][0], flat.error);
+			worst[k][1] = std::max(worst[k][1], edge.error);
+			normalSpeed = std::max(normalSpeed, edge.secondary);
+		}
+	for (int k = 0; k < 3; ++k)
+		Check(worst[k][0] <= 1e-8 && worst[k][1] <= 1e-8, std::string("plate evidence within the solver's tolerances (1e-8), ") +
+			SchemeName(static_cast<Scheme>(k)), std::to_string(worst[k][0]) + " " + std::to_string(worst[k][1]));
+	Check(normalSpeed < 1e-9, "a sheet falling edge-on stays edge-on", std::to_string(normalSpeed));
+	// 15 g/m^2 without mass damping: the laminar closed form.
+	{
+		CaseSettings s;
+		FindMaterial("silk-lightweight", s.material);
+		s.material.density = 0.015;
+		s.material.dampingMass = 0;
+		s.resolution = 8;
+		const AirSettings air;
+		const double nu = air.viscosity/air.density;
+		auto closed = [&](double L) { return std::pow(0.015*G*std::sqrt(L)/(1.328*air.density*std::sqrt(nu)), 2.0/3); };
+		const double ref = closed(0.5), solved = EdgeOnTerminalSpeed(0.015, 0, 0.5, air);
+		const CaseResult r = RunPlateFall(s, air, true);
+		std::printf("  15 g/m^2 edge-on: U_t %.6f m/s (closed form %.6f, Re %.3g; at L = 0.58 m %.3f m/s), the cloth %.6f\n",
+			solved, ref, ref*0.5/nu, closed(0.58), r.measured);
+		Check(ref*0.5/nu < FrictionTransitionReynolds && std::fabs(solved - ref) < 1e-9*ref && r.ok &&
+			std::fabs(r.measured - ref) < 1e-8*ref, "a light sheet falls edge-on at the Blasius closed form", r.failure);
+	}
+	// The broadside approach of a stiff sheet with its added mass: v_t tanh(g_eff t / v_t) (no mass damping).
+	{
+		SheetSpec spec;
+		spec.sizeU = spec.sizeV = 0.5; spec.verticesU = spec.verticesV = 9;
+		spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}};
+		ModelConfig c = PlateAirConfig(Stiff());
+		c.gravity = {{0, -G, 0}};
+		c.damping = false;
+		ClothSystem s;
+		Check(Make(spec, c, s, error), "falling panel builds", error);
+		std::vector<PlateAir> air;
+		std::vector<double> ma;
+		s.PlateAirTerms(s.x, s.v, air, ma);
+		double M = 0, Ma = 0;
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) { M += s.GetSheet().mass[q]; Ma += ma[q]; }
+		const double vt = std::sqrt(2*M*G/(c.airDensity*c.dragCoefficient*0.25)), gEff = G*M/(M + Ma);
+		const double h = 1.0/480, T = 3*vt/gEff;
+		NewtonOptions newton;
+		newton.tolerance = 1e-9*G;
+		StepStats stats;
+		double err = 0;
+		const int steps = static_cast<int>(std::lround(T/h));
+		for (int k = 1; k <= steps; ++k) {
+			Check(s.Step(h, Scheme::BDF2, newton, stats, error), "falling panel steps", error);
+			const double t = k*h, ref = vt*std::tanh(gEff*t/vt);
+			err = std::max(err, std::fabs(-MeanVy(s, s.v) - ref)/vt);
+		}
+		std::printf("  stiff 0.5 m panel broadside, added mass %.4f kg on %.4f kg (g_eff %.3f m/s^2, v_t %.4f m/s): largest |v - v_t tanh| / v_t "
+			"%.2e over %.2f s (BDF2, h = 1/480 s)\n", Ma, M, gEff, vt, err, T);
+		Check(err < 2e-3, "the broadside approach follows v_t tanh(g_eff t / v_t) with the added mass", std::to_string(err));
+	}
+	std::printf("  falls: %.1f s\n", Seconds() - t0);
+}
+
+// ---------------------------------------------------------------- the added mass's configuration dependence
+
+// The air's kinetic energy T_a = sum 1/2 m_a (n_q(x) . v_q)^2 with the model's normals and added masses.
+double AirKinetic(const ClothSystem& s, const std::vector<double>& x, const std::vector<double>& v)
+{
+	std::vector<PlateAir> air;
+	std::vector<double> ma;
+	s.PlateAirTerms(x, v, air, ma);
+	double t = 0;
+	for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
+		const std::size_t k = 3*std::size_t(q);
+		const double w = air[q].normal[0]*v[k] + air[q].normal[1]*v[k + 1] + air[q].normal[2]*v[k + 2];
+		t += 0.5*ma[q]*w*w;
+	}
+	return t;
+}
+
+// AddedMassForce against central differences of Lagrange's terms, dT_a/dx - (dM/dt) v; and a free sheet
+// spinning about an in-plane axis (no gravity, no damping, negligible drag, implicit midpoint) keeps
+// H = sum 1/2 (m v^2 + m_a (n . v)^2) + E_elastic: the drift is first order in the step (the force is explicit)
+// and small, where without it the frozen added mass alone would create or destroy energy as the normals turn.
+void AddedMassDynamics()
+{
+	std::string error;
+	SheetSpec spec;
+	spec.sizeU = spec.sizeV = 0.4; spec.verticesU = spec.verticesV = 7;
+	spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}};
+	Material cotton;
+	FindMaterial("cotton-plain-weave", cotton);
+	ModelConfig c = PlateAirConfig(cotton);
+	c.gravity = {{0, 0, 0}};
+	c.damping = false;
+	c.dragCoefficient = 1e-12; c.liftSlope = 0; c.skinFriction = 0;   // the air's inertia alone
+	ClothSystem s;
+	Check(Make(spec, c, s, error), "spinning sheet builds", error);
+	std::mt19937 rng(5);
+	std::uniform_real_distribution<double> U(-1, 1);
+	std::vector<double> x = s.x, v(s.x.size());
+	for (auto& c0 : x) c0 += 0.02*U(rng);   // a crumpled state
+	for (auto& c0 : v) c0 = U(rng);
+	std::vector<PlateAir> air;
+	std::vector<double> ma, g;
+	s.PlateAirTerms(x, v, air, ma);
+	s.AddedMassForce(x, v, ma, g);
+	double worst = 0, scale = 0;
+	const double e = 1e-6;
+	for (std::size_t k = 0; k < x.size(); ++k) {
+		std::vector<double> xp = x, xm = x;
+		xp[k] += e; xm[k] -= e;
+		const double dT = (AirKinetic(s, xp, v) - AirKinetic(s, xm, v))/(2*e);
+		scale = std::max(scale, std::fabs(dT));
+		g[k] -= dT;   // what remains is -(dM/dt) v
+	}
+	{
+		std::vector<double> xp = x, xm = x;
+		for (std::size_t k = 0; k < x.size(); ++k) { xp[k] += e*v[k]; xm[k] -= e*v[k]; }
+		std::vector<PlateAir> ap, am;
+		std::vector<double> mp, mm;
+		s.PlateAirTerms(xp, v, ap, mp);
+		s.PlateAirTerms(xm, v, am, mm);
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
+			const std::size_t k = 3*std::size_t(q);
+			const double wp = ap[q].normal[0]*v[k] + ap[q].normal[1]*v[k + 1] + ap[q].normal[2]*v[k + 2];
+			const double wm = am[q].normal[0]*v[k] + am[q].normal[1]*v[k + 1] + am[q].normal[2]*v[k + 2];
+			for (int r = 0; r < 3; ++r) {
+				const double mdot = ma[q]*(wp*ap[q].normal[r] - wm*am[q].normal[r])/(2*e);
+				worst = std::max(worst, std::fabs(g[k + r] + mdot));
+				scale = std::max(scale, std::fabs(mdot));
+			}
+		}
+	}
+	std::printf("  added mass's Lagrange terms vs central differences: largest error %.1e (scale %.2e N)\n", worst, scale);
+	Check(worst < 1e-6*scale, "AddedMassForce is dT_a/dx - (dM/dt) v", std::to_string(worst/scale));
+	// The spinning sheet: rotation about the u axis through the centre at 4 rad/s plus a small random field.
+	double drift[2] = {0, 0};
+	for (int level = 0; level < 2; ++level) {
+		ClothSystem sp;
+		Check(Make(spec, c, sp, error), "spinning sheet builds", error);
+		for (std::uint32_t q = 0; q < sp.Vertices(); ++q) {
+			const std::size_t k = 3*std::size_t(q);
+			const double z = sp.x[k + 2] - 0.2;
+			sp.v[k + 1] = 4*z + 0.05*U(rng);
+			sp.v[k + 2] = 0.05*U(rng);
+		}
+		auto energy = [&]() {
+			double h = sp.ElasticEnergy(sp.x) + AirKinetic(sp, sp.x, sp.v);
+			for (std::uint32_t q = 0; q < sp.Vertices(); ++q) {
+				const std::size_t k = 3*std::size_t(q);
+				h += 0.5*sp.GetSheet().mass[q]*(sp.v[k]*sp.v[k] + sp.v[k + 1]*sp.v[k + 1] + sp.v[k + 2]*sp.v[k + 2]);
+			}
+			return h;
+		};
+		const double h0 = energy(), dt = level == 0 ? 1.0/480 : 1.0/960;
+		NewtonOptions newton;
+		newton.tolerance = 1e-10;
+		StepStats stats;
+		double far = 0;
+		for (int k = 1; k*dt <= 1.0 + 1e-12; ++k) {
+			Check(sp.Step(dt, Scheme::ImplicitMidpoint, newton, stats, error), "spinning sheet steps", error);
+			far = std::max(far, std::fabs(energy()/h0 - 1));
+		}
+		drift[level] = far;
+	}
+	std::printf("  spinning sheet with its added mass, 1 s, implicit midpoint: largest |H/H0 - 1| %.2e (h 1/480 s), %.2e (h 1/960 s)\n",
+		drift[0], drift[1]);
+	Check(drift[0] < 1e-2 && drift[1] < 0.6*drift[0], "the air's inertia exchanges energy with the sheet without creating it (first-order drift)");
+}
+
+// ---------------------------------------------------------------- pendulum
+
+// A stiff 0.3 x 0.4 m panel hanging from a hinge along its top edge, started swinging broadside at a small
+// angular velocity (about 0.02 rad amplitude) in still air with negligible drag: the period against the rigid
+// pendulum's 2 pi sqrt(sum (m + m_a) s^2 / (g sum m s)) (s the depth below the hinge; m_a the vertices'
+// added masses along the frozen normal), with and without the added mass.
+void Pendulum()
+{
+	std::string error;
+	for (double added : {0.0, 1.0}) {
+		SheetSpec spec;
+		spec.sizeU = 0.3; spec.sizeV = 0.4; spec.verticesU = 7; spec.verticesV = 9;
+		spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, -1, 0}};
+		ModelConfig c = PlateAirConfig(Stiff());
+		c.dragCoefficient = 1e-6;   // the air model on, its drag negligible
+		c.addedMass = added;
+		c.damping = false;
+		PinGroup hinge;
+		for (std::uint32_t i = 0; i < spec.verticesU; ++i) hinge.vertices.push_back(i);
+		c.pins.push_back(hinge);
+		ClothSystem s;
+		Check(Make(spec, c, s, error), "pendulum builds", error);
+		std::vector<PlateAir> air;
+		std::vector<double> ma;
+		s.PlateAirTerms(s.x, s.v, air, ma);
+		double num = 0, den = 0;
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
+			if (s.Fixed(q)) continue;
+			const double depth = s.GetSheet().materialV[q], m = s.GetSheet().mass[q];
+			num += G*m*depth;
+			den += (m + ma[q])*depth*depth;
+		}
+		const double omega = std::sqrt(num/den), period = 2*Pi/omega;
+		const double w0 = 0.02*omega;
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) if (!s.Fixed(q)) s.v[3*std::size_t(q) + 2] = w0*s.GetSheet().materialV[q];
+		const double h = 1.0/480;
+		NewtonOptions newton;
+		newton.tolerance = 1e-9*G;
+		StepStats stats;
+		std::vector<double> crossings;
+		auto tipZ = [&]() { double z = 0; for (std::uint32_t i = 0; i < spec.verticesU; ++i) z += s.x[3*std::size_t(s.GetSheet().Index(i, spec.verticesV - 1)) + 2]; return z; };
+		double last = tipZ();
+		const int steps = static_cast<int>(std::lround(4.6*period/h));
+		for (int k = 1; k <= steps; ++k) {
+			Check(s.Step(h, Scheme::ImplicitMidpoint, newton, stats, error), "pendulum steps", error);
+			const double z = tipZ();
+			if (last > 0 && z <= 0) crossings.push_back((k - 1)*h + h*last/(last - z));   // downward through the hanging line
+			last = z;
+		}
+		const double measured = crossings.size() >= 2 ? (crossings.back() - crossings.front())/double(crossings.size() - 1) : 0;
+		std::printf("  hanging panel, added mass x%.0f: period %.6f s vs the rigid pendulum %.6f s (relative %.2e, %zu crossings)\n",
+			added, measured, period, std::fabs(measured/period - 1), crossings.size());
+		// Tolerance: the amplitude (theta^2 / 16 = 2.5e-5), implicit midpoint's phase error ((omega h)^2 / 12, below 1e-5) and
+		// the panel's flexibility and its stretch under its weight (both below 1e-3 at B = 10 N m), so 2e-3.
+		Check(crossings.size() >= 4 && std::fabs(measured/period - 1) < 2e-3, std::string("the hanging panel's period with added mass x") +
+			std::to_string(int(added)), std::to_string(measured) + " vs " + std::to_string(period));
+	}
+}
+
+// ---------------------------------------------------------------- the solver: surface_air
+
+V Map(V::Members m) { return V::MapValue(m); }
+V::Members Small()
+{
+	return {{"vertices_u", V::Unsigned(9)}, {"vertices_v", V::Unsigned(9)}, {"size_u", V::Float(0.4)}, {"size_v", V::Float(0.4)},
+		{"frames", V::Unsigned(10)}, {"substeps", V::Unsigned(4)},
+		{"pins", V::ArrayValue({Map({{"select", V::String("u0v0")}}), Map({{"select", V::String("u1v0")}})})}};
+}
+V With(V::Members m, const std::string& key, const V& value)
+{
+	for (auto& p : m) if (p.first == key) { p.second = value; return V::MapValue(m); }
+	m.emplace_back(key, value);
+	return V::MapValue(m);
+}
+std::unique_ptr<ISimulationSolver> MakeSolver()
+{
+	std::string error;
+	auto s = CreateSolver(ClothSolverId, error);
+	Check(s != nullptr, "registry creates cloth.shell", error);
+	return s;
+}
+std::map<std::pair<std::int64_t,std::string>,std::string> Digests(const IReadOnlyCacheSnapshot& s)
+{
+	std::map<std::pair<std::int64_t,std::string>,std::string> out;
+	for (const auto& e : s.Entries()) out[{e.index, e.output}] = e.digest;
+	return out;
+}
+const PortDeclaration* FindPort(const SolverDescription& d, const std::string& name)
+{
+	for (const auto& p : d.ports) if (p.name == name) return &p;
+	return nullptr;
+}
+
+// A uniform gas on surface_air for every Accept (everything else unbound).
+class GasPort final : public IPortExchange {
+public:
+	GasPort(const std::string& domain, std::uint32_t n, float density, float temperature, std::array<float,3> velocity) {
+		FieldFrame f;
+		f.domain = domain;
+		f.count = n;
+		auto bits = [](float x) { std::uint32_t b; std::memcpy(&b, &x, 4); return b; };
+		f.channels.push_back({"density", "kg/m^3", 1, std::vector<std::uint32_t>(n, bits(density))});
+		f.channels.push_back({"temperature", "K", 1, std::vector<std::uint32_t>(n, bits(temperature))});
+		std::vector<std::uint32_t> v;
+		for (std::uint32_t q = 0; q < n; ++q) for (float c : velocity) v.push_back(bits(c));
+		f.channels.push_back({"velocity", "m/s", 3, v});
+		auto bytes = std::make_shared<Bytes>();
+		std::string error;
+		ok = EncodeField(f, budget, *bytes, error);
+		payload = std::move(bytes);
+	}
+	bool Offer(const std::string&, double, std::shared_ptr<const Bytes>, std::string&) override { return true; }
+	PortStatus Accept(const std::string& port, double, std::shared_ptr<const Bytes>& encoded, std::string&) override {
+		if (port != "surface_air") return PortStatus::Unbound;
+		++accepts;
+		encoded = payload;
+		return PortStatus::Ready;
+	}
+	bool OfferStatic(const std::string&, std::shared_ptr<const Bytes>, std::string&) override { return true; }
+	bool ok = false;
+	int accepts = 0;
+	std::shared_ptr<const Bytes> payload;
+};
+
+class StopAfter final : public IProgress {
+public:
+	explicit StopAfter(int n) : left_(n) {}
+	bool Report(double, double, const std::string&) override { return left_-- > 0; }
+private:
+	int left_;
+};
+class FrameSink final : public IFrameSink {
+public:
+	std::vector<Bytes> frames;
+	bool Publish(std::int64_t, const std::string&, double, std::shared_ptr<const Bytes> payload, const Bytes&, std::string&) override {
+		frames.push_back(*payload); return true;
+	}
+	bool PublishStatic(const std::string&, std::shared_ptr<const Bytes> payload, std::string& digest, std::string&) override {
+		digest = RISE::RISECBOR64::SHA256Hex(*payload); return true;
+	}
+};
+double F32(std::uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; }
+
+void Solver()
+{
+	std::string error;
+	NoSceneInputs inputs;
+	SolverDescription d;
+	auto solver = MakeSolver();
+	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
+	const PortDeclaration* air = FindPort(d, "surface_air");
+	const PortDeclaration* load = FindPort(d, "surface_load");
+	Check(d.version == "m3a.11" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
+		air->domain == load->domain && air->channels.size() == 3 && air->channels[0].name == "density" &&
+		air->channels[0].units == "kg/m^3" && air->channels[1].name == "temperature" && air->channels[1].units == "K" &&
+		air->channels[2].name == "velocity" && air->channels[2].units == "m/s" && air->channels[2].components == 3,
+		"m3a.11 accepts a live-only field.v1 surface_air (density, temperature, velocity) on its vertices");
+	// The defaults: the plate model, physically plausible air, a preview label with its plate cases.
+	auto text = [&](const char* k) { const V* v = d.effectiveParameters.Find(k); return v && v->GetType() == V::Text ? v->GetText() : std::string(); };
+	auto real = [&](const SolverDescription& x, const char* k) { const V* v = x.effectiveParameters.Find(k); return v && v->GetType() == V::Float64 ? v->GetFloat() : -1.0; };
+	bool plateCondition = false;
+	for (const auto& k : d.evidence.conditions) plateCondition = plateCondition || (k.first == "drag" && k.second == std::vector<std::string>{"plate-quasi-steady"});
+	std::size_t plateCases = 0;
+	bool passed = true;
+	for (const auto& e : d.evidence.cases) {
+		if (e.id == "plate-flat-n8" || e.id == "plate-edge-n8") { ++plateCases; std::printf("  %-14s error %.3e tolerance %.1e %s\n", e.id.c_str(), e.error, e.tolerance, e.passed ? "pass" : "FAIL"); }
+		passed = passed && e.passed;
+	}
+	Check(text("air_model") == "plate" && text("lift_slope") == "auto" && text("skin_friction") == "auto" &&
+		real(d, "added_mass") == 1 && real(d, "air_viscosity") == StillAirViscosity && real(d, "drag_coefficient") == 1.2 &&
+		real(d, "air_density") == 1.225, "the default air is the plate model in the standard atmosphere, added mass on");
+	Check(plateCondition && plateCases == 2 && passed && d.evidence.fidelity == "preview" &&
+		d.capabilities.earnableFidelity == std::vector<std::string>{"preview"} && !d.capabilities.fidelityLimit.empty() &&
+		d.evidence.scope.find("no reactive flutter terms") != std::string::npos, "the plate model is preview with its cases and says what it leaves out");
+	SolverDescription normal, vacuum, numeric, again;
+	auto other = MakeSolver();
+	Check(other->Configure(With(Small(), "air_model", V::String("normal")), inputs, normal, error) &&
+		EffectiveFidelity(normal.evidence) == "predictive", "air_model normal keeps m3a.10's predictive still-air drag", error);
+	Check(other->Configure(With(Small(), "drag_coefficient", V::Float(0)), inputs, vacuum, error) &&
+		EffectiveFidelity(vacuum.evidence) == "predictive" && vacuum.evidence.cases.size() + 2 == d.evidence.cases.size(),
+		"a vacuum has no air model and stays predictive", error);
+	Check(other->Configure(With(With(Small(), "lift_slope", V::String("2.5")).GetMap(), "skin_friction", V::Float(0.01)), inputs, numeric, error) &&
+		real(numeric, "lift_slope") == 2.5 && real(numeric, "skin_friction") == 0.01 &&
+		other->Configure(numeric.effectiveParameters, inputs, again, error), "numeric lift slope and skin friction", error);
+	Bytes a, b;
+	RISE::RISECBOR64::Encode(numeric.effectiveParameters, a, &error);
+	RISE::RISECBOR64::Encode(again.effectiveParameters, b, &error);
+	Check(a == b, "the plate parameters are a fixed point");
+	Check(!other->Configure(With(Small(), "lift_slope", V::String("steep")), inputs, again, error) &&
+		!other->Configure(With(Small(), "skin_friction", V::Float(-1)), inputs, again, error) &&
+		!other->Configure(With(Small(), "air_viscosity", V::Float(0)), inputs, again, error) &&
+		!other->Configure(With(Small(), "added_mass", V::Float(-1)), inputs, again, error) &&
+		!other->Configure(With(Small(), "air_model", V::String("wind")), inputs, again, error), "invalid air parameters are refused");
+
+	// Still gas through the port equals the same still air as parameters, byte for byte (288 K and 1.25 kg/m^3 are
+	// binary32 values; the viscosity then is Sutherland's at 288 K).
+	const std::string domain = air ? air->domain : std::string();
+	{
+		InProcessHost viaPort(MakeSolver()), viaParameters(MakeSolver());
+		GasPort still(domain, 81, 1.25f, 288.0f, {{0, 0, 0}});
+		viaPort.SetPorts(&still);
+		Check(still.ok && viaPort.Configure(With(Small(), "air_density", V::Float(1.25)), inputs, error) && viaPort.Start(error) &&
+			viaPort.StepToIndex(100, error), "still gas through surface_air", error);
+		Check(viaParameters.Configure(With(With(Small(), "air_density", V::Float(1.25)).GetMap(), "air_viscosity",
+			V::Float(SutherlandViscosity(288.0, StillAirViscosity))), inputs, error) && viaParameters.Start(error) &&
+			viaParameters.StepToIndex(100, error), "the same still air as parameters", error);
+		Check(still.accepts > 0 && Digests(*viaPort.Snapshot()) == Digests(*viaParameters.Snapshot()),
+			"still gas on surface_air equals still air, byte for byte");
+	}
+	// A wind of 3 m/s along +z (across the hanging sheet) pushes it downwind.
+	auto meanZ = [&](InProcessHost& host) {
+		const auto snap = host.Snapshot();
+		std::shared_ptr<const Bytes> bytes;
+		MeshFrame m;
+		double z = 0;
+		const auto& e = snap->Entries().back();
+		if (snap->Read(e.index, "surface", budget, bytes, error) != FrameStatus::Ready || !DecodeMesh(*bytes, budget, snap->Resolver(), m, error)) return 1e9;
+		for (std::size_t q = 0; 3*q < m.positions.size(); ++q) z += F32(m.positions[3*q + 2]);
+		return z/double(m.positions.size()/3);
+	};
+	{
+		InProcessHost windy(MakeSolver()), calm(MakeSolver());
+		GasPort wind(domain, 81, 1.225f, 288.15f, {{0, 0, 3}});
+		windy.SetPorts(&wind);
+		Check(windy.Configure(Map(Small()), inputs, error) && windy.Start(error) && windy.StepToIndex(100, error) &&
+			calm.Configure(Map(Small()), inputs, error) && calm.Start(error) && calm.StepToIndex(100, error), "windy and calm runs", error);
+		const double shift = meanZ(windy) - meanZ(calm);
+		std::printf("  a 3 m/s wind across the hanging 0.4 m sheet: mean downwind shift after 0.3 s %.4f m\n", shift);
+		Check(shift > 0.005, "a wind on surface_air pushes the sheet downwind", std::to_string(shift));
+	}
+	// Checkpoint inside a segment with the held gas; thread counts; macro steps on the output grid.
+	{
+		GasPort wind(domain, 81, 0.7f, 500.0f, {{1, 0.5f, 2}});
+		const V params = Map(Small());
+		auto whole = MakeSolver(), first = MakeSolver(), second = MakeSolver();
+		SolverDescription d0, d1, d2;
+		FrameSink all, head, tail;
+		AdvanceResult r;
+		Check(whole->Configure(params, inputs, d0, error) && whole->Start(error), "reference run", error);
+		while (!whole->Position().finished && whole->Advance(AdvanceRequest{}, all, &wind, nullptr, r, error)) {}
+		Check(first->Configure(params, inputs, d1, error) && first->Start(error) &&
+			first->Advance(AdvanceRequest{}, head, &wind, nullptr, r, error) && first->Advance(AdvanceRequest{}, head, &wind, nullptr, r, error),
+			"two outputs", error);
+		StopAfter stopper(3);
+		Bytes state;
+		Check(first->Advance(AdvanceRequest{}, head, &wind, &stopper, r, error) && r.status == AdvanceResult::Status::Stopped &&
+			first->Checkpoint(state, error) && second->Configure(params, inputs, d2, error) && second->Restore(state, error),
+			"stop mid-segment with the held gas, checkpoint and restore", error);
+		while (!second->Position().finished && second->Advance(AdvanceRequest{}, tail, &wind, nullptr, r, error)) {}
+		std::vector<Bytes> joined = head.frames;
+		joined.insert(joined.end(), tail.frames.begin(), tail.frames.end());
+		Check(joined == all.frames && all.frames.size() == 10, "a checkpoint holding the gas resumes byte for byte");
+		std::vector<std::vector<Bytes>> runs;
+		for (unsigned threads : {1u, 4u}) {
+			auto s = MakeSolver();
+			SolverDescription dt;
+			FrameSink sink;
+			Check(s->Configure(With(Small(), "threads", V::Unsigned(threads)), inputs, dt, error) && s->Start(error), "threaded gas run", error);
+			while (!s->Position().finished && s->Advance(AdvanceRequest{}, sink, &wind, nullptr, r, error)) {}
+			runs.push_back(sink.frames);
+		}
+		Check(runs[0] == runs[1] && runs[0] == all.frames, "1 and 4 threads publish identical frames in a gas");
+		InProcessHost free(MakeSolver()), aligned(MakeSolver());
+		free.SetPorts(&wind);
+		aligned.SetPorts(&wind);
+		Check(free.Configure(params, inputs, error) && free.Start(error) && free.StepToIndex(1000, error) &&
+			aligned.Configure(params, inputs, error) && aligned.Start(error), "free and macro-stepped gas runs", error);
+		const auto& c = aligned.Description().cache;
+		for (std::uint64_t k = 0; k < c.count; ++k)
+			if (!aligned.Step({AdvanceRequest::Mode::MacroStep, c.startTime + static_cast<double>(k)*c.interval}, r, error)) { Check(false, "macro step", error); break; }
+		Check(Digests(*aligned.Snapshot()) == Digests(*free.Snapshot()), "macro steps on the output grid equal free stepping in a gas");
+	}
+	// Refusals: the gas needs the plate model and air.
+	{
+		GasPort wind(domain, 81, 1.2f, 300.0f, {{1, 0, 0}});
+		InProcessHost normal(MakeSolver()), vacuumHost(MakeSolver());
+		normal.SetPorts(&wind);
+		vacuumHost.SetPorts(&wind);
+		Check(normal.Configure(With(Small(), "air_model", V::String("normal")), inputs, error) && normal.Start(error) &&
+			!normal.StepToIndex(100, error) && error.find("air_model plate") != std::string::npos, "air_model normal refuses a gas", error);
+		Check(vacuumHost.Configure(With(Small(), "drag_coefficient", V::Float(0)), inputs, error) && vacuumHost.Start(error) &&
+			!vacuumHost.StepToIndex(100, error) && error.find("vacuum") != std::string::npos, "a vacuum refuses a gas", error);
+		GasPort wrong(std::string(64, 'b'), 81, 1.2f, 300.0f, {{1, 0, 0}});
+		InProcessHost bad(MakeSolver());
+		bad.SetPorts(&wrong);
+		Check(bad.Configure(Map(Small()), inputs, error) && bad.Start(error) && !bad.StepToIndex(100, error) &&
+			error.find("domain") != std::string::npos, "a gas on another domain is refused", error);
+	}
+}
+} // namespace
+
+int Run()
+{
+	const double t0 = Seconds();
+	std::string error;
+	if (!RegisterBuiltinSolvers(error)) { std::cerr << "register: " << error << "\n"; return 1; }
+	std::printf("Cloth air (m3a.11 plate model)\n");
+	Kernel();
+	HeldPlate();
+	AddedMassDynamics();
+	Falls();
+	Pendulum();
+	Solver();
+	std::printf("\ntotal %.1f s\n", Seconds() - t0);
+	if (failures) { std::cerr << failures << " cloth air check(s) failed\n"; return 1; }
+	std::cout << "Cloth air passed\n";
+	return 0;
+}
+
+} // namespace Suite_ClothAirTest
+
 int main(int argc, char** argv)
 {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -2510,6 +3268,12 @@ int main(int argc, char** argv)
 		std::printf("\n--- [ClothValidationTest] ---\n");
 		const int rc = Suite_ClothValidationTest::Run(argc, argv);
 		if (rc != 0) { ++failures; std::printf("FAIL sub-suite ClothValidationTest (rc=%d)\n", rc); }
+	}
+	if (!filter || std::strcmp(filter, "ClothAirTest") == 0) {
+		++ran;
+		std::printf("\n--- [ClothAirTest] ---\n");
+		const int rc = Suite_ClothAirTest::Run();
+		if (rc != 0) { ++failures; std::printf("FAIL sub-suite ClothAirTest (rc=%d)\n", rc); }
 	}
 	if (ran == 0) {
 		std::fprintf(stderr, "No sub-suite matched --suite filter\n");

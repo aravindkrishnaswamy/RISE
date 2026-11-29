@@ -455,6 +455,26 @@ String ReadObjectParam( const String& paramName, const IObject& obj,
 		// ClearInteriorMedium symmetrically.
 		return found;
 	}
+	// Object Info (standard_object object_color / object_index /
+	// object_random / particle_random, 2026-11-28): show what the object
+	// holds, so the panel does not display the default hint for a set value.
+	if( paramName == String( "object_color" ) || paramName == String( "object_index" ) ||
+		paramName == String( "object_random" ) || paramName == String( "particle_random" ) )
+	{
+		const ObjectInfoData* info = obj.GetObjectInfo();
+		const ObjectInfoData zero;
+		const ObjectInfoData& v = info ? *info : zero;
+		char buf[128];
+		if( paramName == String( "object_color" ) ) {
+			std::snprintf( buf, sizeof( buf ), "%.9g %.9g %.9g %.9g",
+				double( v.color[0] ), double( v.color[1] ), double( v.color[2] ), double( v.alpha ) );
+		} else {
+			const float value = paramName == String( "object_index" ) ? v.objectIndex :
+				( paramName == String( "object_random" ) ? v.random : v.particleRandom );
+			std::snprintf( buf, sizeof( buf ), "%.9g", double( value ) );
+		}
+		return String( buf );
+	}
 	return String();
 }
 

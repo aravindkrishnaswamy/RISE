@@ -230,6 +230,13 @@ bool Translate(const SchemaFieldValues& values, SchemaTranslation& out, std::str
 	return true;
 }
 
+// m3a.11: lift_slope and skin_friction: "auto" or a non-negative number.
+bool AutoOrNonNegative(const std::string& text)
+{
+	double x = 0;
+	return text == "auto" || (Real(text, x) && x >= 0);
+}
+
 // ------------------------------------------------------------------ schema definition
 
 // Builds the authoritative cloth.shell parameter schema (scalar/enum/vector defaults,
@@ -280,9 +287,25 @@ ParameterSchema Build()
 	P("self_collision", SchemaType::Bool, "FALSE", "", "Barrier self-collision (cloth-cloth contact)");
 	P("self_friction", SchemaType::Real, "0.3", "", "Coulomb friction coefficient between cloth layers (self-collision)");
 	P("pressure", SchemaType::Real, "0", "Pa", "Uniform pressure on the front face");
-	P("drag_coefficient", SchemaType::Real, "1.2", "", "Still-air drag coefficient along the normal (quadratic; 1.2: a flat "
-		"plate broadside); 0 = vacuum.  Set 0 when a coupling (aerodynamic_drag) supplies the air");
-	P("air_density", SchemaType::Real, "1.225", "kg/m^3", "Air density for the drag (1.225: sea-level standard atmosphere, 15 C)");
+	P("drag_coefficient", SchemaType::Real, "1.2", "", "Broadside drag coefficient C_D of the air model (1.2: a thin flat "
+		"plate broadside); 0 = vacuum (no air at all: no lift, skin friction or added mass).  With the plate model a "
+		"gas reaches the cloth through surface_air (port_source surface_air from <fire>.volume via gas_sample); "
+		"set 0 only when a legacy aerodynamic_drag coupling supplies the air");
+	P("air_density", SchemaType::Real, "1.225", "kg/m^3", "Still-air density (1.225: sea-level standard atmosphere, 15 C); "
+		"0 = vacuum.  A gas on surface_air brings its own density");
+	{ auto& p = P("air_model", SchemaType::Enum, "plate", "", "plate: implicit inclined-plate air (lift linear in the tilt, "
+		"broadside drag, skin friction, added mass; preview); normal: m3a.10's explicit quadratic drag along the normal "
+		"against still air"); p.values = {"plate", "normal"}; }
+	{ auto& p = P("lift_slope", SchemaType::Text, "auto", "1/rad", "Plate model: attached-flow lift slope dC_N/d(alpha); auto = "
+		"Helmbold's 2 pi AR / (2 + sqrt(AR^2 + 4)) of the rest sheet's aspect ratio seen along the local flow");
+	  p.validText = AutoOrNonNegative; }
+	{ auto& p = P("skin_friction", SchemaType::Text, "auto", "", "Plate model: skin-friction coefficient per face; auto = laminar "
+		"Blasius 1.328 / sqrt(Re) to Re 5e5, then the mixed turbulent law (Re on the rest chord along the flow)");
+	  p.validText = AutoOrNonNegative; }
+	P("air_viscosity", SchemaType::Real, "1.789e-05", "Pa s", "Plate model: air's dynamic viscosity at 288.15 K (ISA); a gas "
+		"on surface_air scales it by Sutherland's law (S = 110.4 K) at its temperature");
+	P("added_mass", SchemaType::Real, "1", "", "Plate model: scale of the added air mass along the normal (1 = the local "
+		"potential-flow estimate, 0 = none)");
 	P("damping", SchemaType::Bool, "TRUE", "", "Rayleigh damping from the material record");
 	{ auto& p = P("newton_tolerance", SchemaType::Real, "0.001", "", "Newton residual tolerance"); p.modeDefaults = "interactive: 0.01"; }
 	{ auto& p = P("newton_iterations", SchemaType::Count, "50", "", "Newton iteration limit"); range(p, 1, 1000); p.modeDefaults = "interactive: 3"; }

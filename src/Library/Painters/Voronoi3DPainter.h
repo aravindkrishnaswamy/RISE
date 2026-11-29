@@ -49,6 +49,10 @@ namespace RISE
 			Voronoi3DPainter( const GeneratorsList& g, const IPainter& border_, const Scalar border_size_, const bool worldSpace_ = false );
 
 			RISEPel							GetColor( const RayIntersectionGeometric& ri  ) const;
+
+			//! DL-292: the field is a function of the hit position, so an
+			//! `ior` driven by it is refused as an ungradable index.
+			bool							ReadsWorldPosition() const { return true; }
 			SpectralPacket					GetSpectrum( const RayIntersectionGeometric& ri ) const;
 			Scalar							GetColorNM( const RayIntersectionGeometric& ri, const Scalar nm ) const;
 
