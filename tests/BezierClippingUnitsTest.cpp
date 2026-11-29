@@ -18,10 +18,20 @@
 
 #include "../src/Library/Intersection/BezierClipping.h"
 
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+
+namespace {
+int gAssertFailures = 0;
+void TestAssert(bool cond, const char* expr, int line) {
+    if (!cond) {
+        ++gAssertFailures;
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+    }
+}
+}
+#define TEST_CHECK(cond) TestAssert(static_cast<bool>(cond), #cond, __LINE__)
 
 using RISE::Scalar;
 using RISE::BezierClip::DistanceGrid;
@@ -90,7 +100,7 @@ void Test_DeCasteljauU_Continuity()
 	DeCasteljauU( g, 0.5, left, right );
 
 	for( int j = 0; j < 4; ++j ) {
-		assert( approx_equal( left.d[3][j], right.d[0][j] ) );
+		TEST_CHECK( approx_equal( left.d[3][j], right.d[0][j] ) );
 	}
 	std::printf( "  Test_DeCasteljauU_Continuity  OK\n" );
 }
@@ -104,7 +114,7 @@ void Test_DeCasteljauV_Continuity()
 	DeCasteljauV( g, 0.25, left, right );
 
 	for( int i = 0; i < 4; ++i ) {
-		assert( approx_equal( left.d[i][3], right.d[i][0] ) );
+		TEST_CHECK( approx_equal( left.d[i][3], right.d[i][0] ) );
 	}
 	std::printf( "  Test_DeCasteljauV_Continuity  OK\n" );
 }
@@ -119,14 +129,14 @@ void Test_ExtractSubRange_FullRangeIsIdentity()
 	ExtractSubRangeU( g, 0.0, 1.0, out );
 	for( int i = 0; i < 4; ++i ) {
 		for( int j = 0; j < 4; ++j ) {
-			assert( approx_equal( out.d[i][j], g.d[i][j] ) );
+			TEST_CHECK( approx_equal( out.d[i][j], g.d[i][j] ) );
 		}
 	}
 
 	ExtractSubRangeV( g, 0.0, 1.0, out );
 	for( int i = 0; i < 4; ++i ) {
 		for( int j = 0; j < 4; ++j ) {
-			assert( approx_equal( out.d[i][j], g.d[i][j] ) );
+			TEST_CHECK( approx_equal( out.d[i][j], g.d[i][j] ) );
 		}
 	}
 	std::printf( "  Test_ExtractSubRange_FullRangeIsIdentity  OK\n" );
@@ -150,7 +160,7 @@ void Test_ExtractSubRangeU_LinearMatchesAnalytic()
 		for( int j = 0; j < 4; ++j ) {
 			const Scalar u = u_lo + ( u_hi - u_lo ) * ( i / 3.0 );
 			const Scalar expected = base + du * u + dv * ( j / 3.0 );
-			assert( approx_equal( out.d[i][j], expected, 1e-10 ) );
+			TEST_CHECK( approx_equal( out.d[i][j], expected, 1e-10 ) );
 		}
 	}
 	std::printf( "  Test_ExtractSubRangeU_LinearMatchesAnalytic  OK\n" );
@@ -165,7 +175,7 @@ void Test_ConvexHullClipU_RejectsAllPositive()
 	Scalar lo, hi;
 	const Scalar eps = 1e-6 * GridMaxAbs( g ) + 1e-10;
 	const bool ok = ConvexHullClipU( g, eps, lo, hi );
-	assert( !ok );
+	TEST_CHECK( !ok );
 	std::printf( "  Test_ConvexHullClipU_RejectsAllPositive  OK\n" );
 }
 
@@ -177,7 +187,7 @@ void Test_ConvexHullClipV_RejectsAllPositive()
 	Scalar lo, hi;
 	const Scalar eps = 1e-6 * GridMaxAbs( g ) + 1e-10;
 	const bool ok = ConvexHullClipV( g, eps, lo, hi );
-	assert( !ok );
+	TEST_CHECK( !ok );
 	std::printf( "  Test_ConvexHullClipV_RejectsAllPositive  OK\n" );
 }
 
@@ -191,14 +201,14 @@ void Test_ConvexHullClipU_BracketsZeroCrossing()
 	Scalar lo, hi;
 	const Scalar eps = 1e-6 * GridMaxAbs( g ) + 1e-10;
 	const bool ok = ConvexHullClipU( g, eps, lo, hi );
-	assert( ok );
-	assert( lo <= 0.5 && 0.5 <= hi );
+	TEST_CHECK( ok );
+	TEST_CHECK( lo <= 0.5 && 0.5 <= hi );
 	// For a linear function the pair-based convex-hull clip gives a
 	// conservative but non-trivial bracket — should be well below full range.
 	// The straddling envelope's pair intercepts include 0.5 exactly (from
 	// opposite-sign pairs spanning it); the clip therefore collapses to a
 	// narrow sliver around 0.5.
-	assert( hi - lo < 0.5 );
+	TEST_CHECK( hi - lo < 0.5 );
 	std::printf( "  Test_ConvexHullClipU_BracketsZeroCrossing  "
 	             "OK  (bracket = [%.4f, %.4f])\n", lo, hi );
 }
@@ -226,7 +236,7 @@ void Test_ExtractSubRangeU_MatchesDeCasteljau()
 
 	for( int i = 0; i < 4; ++i ) {
 		for( int j = 0; j < 4; ++j ) {
-			assert( approx_equal( extracted.d[i][j], cast_left.d[i][j], 1e-12 ) );
+			TEST_CHECK( approx_equal( extracted.d[i][j], cast_left.d[i][j], 1e-12 ) );
 		}
 	}
 	std::printf( "  Test_ExtractSubRangeU_MatchesDeCasteljau  OK\n" );
@@ -237,14 +247,14 @@ void Test_ParamBox_Map()
 	ParamBox box = { 0.25, 0.75, 0.10, 0.50 };
 	Scalar u, v;
 	box.Map( 0.0, 0.0, u, v );
-	assert( approx_equal( u, 0.25 ) && approx_equal( v, 0.10 ) );
+	TEST_CHECK( approx_equal( u, 0.25 ) && approx_equal( v, 0.10 ) );
 	box.Map( 1.0, 1.0, u, v );
-	assert( approx_equal( u, 0.75 ) && approx_equal( v, 0.50 ) );
+	TEST_CHECK( approx_equal( u, 0.75 ) && approx_equal( v, 0.50 ) );
 	box.Map( 0.5, 0.5, u, v );
-	assert( approx_equal( u, 0.50 ) && approx_equal( v, 0.30 ) );
-	assert( approx_equal( box.UWidth(), 0.5 ) );
-	assert( approx_equal( box.VWidth(), 0.4 ) );
-	assert( approx_equal( box.Area(),   0.2 ) );
+	TEST_CHECK( approx_equal( u, 0.50 ) && approx_equal( v, 0.30 ) );
+	TEST_CHECK( approx_equal( box.UWidth(), 0.5 ) );
+	TEST_CHECK( approx_equal( box.VWidth(), 0.4 ) );
+	TEST_CHECK( approx_equal( box.Area(),   0.2 ) );
 	std::printf( "  Test_ParamBox_Map  OK\n" );
 }
 
@@ -263,5 +273,5 @@ int main()
 	Test_ConvexHullClipU_BracketsZeroCrossing();
 	Test_ParamBox_Map();
 	std::printf( "All BezierClippingUnitsTest checks PASSED.\n" );
-	return 0;
+	return gAssertFailures ? 1 : 0;
 }

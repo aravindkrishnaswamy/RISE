@@ -528,7 +528,8 @@ class PrincipledMathTest(unittest.TestCase):
     """ABI v18 conversions in `principled_math`: Blender 5.3 / OpenPBR
     dispersion folding and the dielectric thin-film tint.  The native half
     (Cauchy painter, per-wavelength metal substrate, GGX thinfilm base, AR
-    layer) is tests/BlenderBridgeThinFilmDispersionTest.cpp."""
+    layer) is the BlenderBridgeThinFilmDispersionTest sub-suite of
+    tests/BlenderBridgeMaterialsTest.cpp."""
 
     def test_effective_abbe_is_abbe_over_scale(self):
         self.assertAlmostEqual(pmath.effective_abbe_number(20.0, 1.0), 20.0)
@@ -1207,7 +1208,7 @@ class LegacyDefaultsTest(unittest.TestCase):
     `export_scene` calls) and the ctypes payload `_marshal_settings` builds
     from its result.  The native side (rise_blender_bridge.cpp) maps kind 0
     to PT_PEL when use_path_tracing is set and to PIXELPEL otherwise; the
-    native BlenderBridgeAlphaTest / BlenderBridgeTangentTest render kind 0
+    native BlenderBridgeRenderRuntimeTest Alpha/Tangent sub-suites render kind 0
     with use_path_tracing 0 through the legacy pixel rasterizer."""
 
     @classmethod
@@ -1928,7 +1929,7 @@ class ExporterBumpSignTest(unittest.TestCase):
         relief    N'     = N - (T*h_T + B*h_B)*scale'  (ReliefModifier.cpp)
         =>        N'     = N - Strength*Distance*grad(h)
 
-    `tests/BlenderBridgeHairTest.cpp` case 6a/6c pins the second and third
+    `tests/BlenderBridgeMaterialsTest.cpp` (Hair sub-suite) case 6a/6c pins the second and third
     links against the real C++; this pins the first."""
 
     @classmethod

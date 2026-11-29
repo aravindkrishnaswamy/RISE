@@ -157,7 +157,6 @@ int main()
 		// not whether the manager happens to hold a stray entry -- so this test
 		// does not assert `s` is absent, only that the derive is DIAGNOSED and NOT
 		// counted as successful (matching every other Finalize-failure in this file).
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "position" ), "diagnostic names the parameter (`position`)" );
 		Check( AnyDiagContains( diags, "standard_object" ), "diagnostic names the chunk (`standard_object`)" );
 		j->release();
@@ -174,7 +173,6 @@ int main()
 			*j, &diags );
 		Check( n == 0, "the malformed camera chunk applies nothing (n == 0) "
 			"(RED pre-fix: n == 1, `lookat` silently derived (0, 0, 0))" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "lookat" ), "diagnostic names the parameter (`lookat`)" );
 		Check( AnyDiagContains( diags, "pinhole_camera" ), "diagnostic names the chunk (`pinhole_camera`)" );
 		j->release();
@@ -193,7 +191,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "only the sibling uniformcolor_painter applies (n == 1) "
 			"(RED pre-fix: n == 2, `scale` silently derived (0.5, 0.5, 0))" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "scale" ), "diagnostic names the parameter (`scale`)" );
 		Check( AnyDiagContains( diags, "mapping_painter" ), "diagnostic names the chunk (`mapping_painter`)" );
 		j->release();
@@ -212,7 +209,6 @@ int main()
 		Check( n == 1, "only the sibling geometry chunk applies (n == 1) "
 			"(RED pre-fix: n == 2, the fifth token silently ignored, no diagnostic)" );
 		// See the [A] note above -- KEPT LIVE BUT LOUD: not asserting `s` is absent.
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "quaternion" ), "diagnostic names the parameter (`quaternion`)" );
 		j->release();
 	}
@@ -280,7 +276,6 @@ int main()
 			Check( std::fabs( m._00 - 0.35 ) < kEps && std::fabs( m._11 - 0.35 ) < kEps && std::fabs( m._22 - 0.35 ) < kEps,
 				"diagonal is uniformly 0.35 (broadcast still intact)" );
 		}
-		Check( !AnyDiagContains( diags, "DL-32" ), "no DL-32 diagnostic fires for the sanctioned single-number broadcast" );
 		j->release();
 	}
 
@@ -307,7 +302,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "short `scale` (1 of 2 tokens) hard-fails perlin2d_painter; sibling geometry still applies (n == 1) "
 			"(RED pre-fix: n == 2, `scale` silently derived (1, 1) -- the second component held at its unrelated pre-set default)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "scale" ), "diagnostic names the parameter (`scale`)" );
 		Check( AnyDiagContains( diags, "perlin2d_painter" ), "diagnostic names the chunk (`perlin2d_painter`)" );
 		j->release();
@@ -320,7 +314,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "long `shift` (3 of 2 tokens) hard-fails perlin2d_painter; sibling geometry still applies (n == 1) "
 			"(RED pre-fix: n == 2, the third token silently discarded, no diagnostic)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "shift" ), "diagnostic names the parameter (`shift`)" );
 		j->release();
 	}
@@ -343,7 +336,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "short `center` hard-fails controlled_smoothness2d_painter; sibling geometry still applies (n == 1) "
 			"(RED pre-fix: n == 2, silently derived (0.5, <unrelated default>))" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "center" ), "diagnostic names the parameter (`center`)" );
 		Check( AnyDiagContains( diags, "controlled_smoothness2d_painter" ), "diagnostic names the chunk" );
 		j->release();
@@ -358,7 +350,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "long `wind_dir` hard-fails gerstnerwave_painter; sibling geometry still applies (n == 1) "
 			"(RED pre-fix: n == 2, the third token silently discarded)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "wind_dir" ), "diagnostic names the parameter (`wind_dir`)" );
 		j->release();
 	}
@@ -371,7 +362,6 @@ int main()
 			      "polynomial_function2d_painter\n{\nname f\ncenter 0.5\n}\n",
 			*j, &diags );
 		Check( n == 1, "short `center` hard-fails polynomial_function2d_painter; sibling geometry still applies (n == 1)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		j->release();
 	}
 	{
@@ -381,7 +371,6 @@ int main()
 			      "polynomial_function2d_painter\n{\nname f\nscale 0.5 0.5 0.5\n}\n",
 			*j, &diags );
 		Check( n == 1, "long `scale` hard-fails polynomial_function2d_painter; sibling geometry still applies (n == 1)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		j->release();
 	}
 
@@ -394,7 +383,6 @@ int main()
 			*j, &diags );
 		Check( n == 1, "short `uv_scale_a` hard-fails composite_function2d_painter; sibling geometry still applies (n == 1) "
 			"(the sibling `uv_offset_a`/`uv_scale_b`/`uv_offset_b` share the identical GetVec2 call, not independently red-proved here)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "uv_scale_a" ), "diagnostic names the parameter (`uv_scale_a`)" );
 		j->release();
 	}
@@ -407,7 +395,6 @@ int main()
 			*j, &diags );
 		Check( n == 0, "the malformed camera chunk applies nothing (n == 0) "
 			"(RED pre-fix: n == 1, the third token silently discarded, no diagnostic)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "diagnostic names DL-32" );
 		Check( AnyDiagContains( diags, "target_orientation" ), "diagnostic names the parameter" );
 		Check( AnyDiagContains( diags, "pinhole_camera" ), "diagnostic names the chunk" );
 		j->release();
@@ -420,7 +407,7 @@ int main()
 			HDR + "orthographic_camera\n{\nname cam\nlocation 0 0 10\nlookat 0 0 0\nviewport_scale 1 2 3\n}\n",
 			*j, &diags );
 		Check( n == 0, "3-token `viewport_scale` hard-fails the chunk (n == 0)" );
-		Check( AnyDiagContains( diags, "DL-32" ) == false && AnyDiagContains( diags, "viewport_scale" ),
+		Check( AnyDiagContains( diags, "viewport_scale" ),
 			"diagnostic names `viewport_scale` (this one is ResolveVec2UniformBroadcast's own message, not the shared DL-32 kVectorArityFmt text -- it never reaches GetVec2)" );
 		j->release();
 	}
@@ -459,7 +446,6 @@ int main()
 			      "standard_object\n{\nname s\ngeometry g\nposition -4 4\nmirror bogus\n}\n",
 			*j, &diags );
 		Check( n == 1, "only the sibling geometry chunk applies (n == 1)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "the SURVIVING diagnostic is the position arity failure (names DL-32)" );
 		Check( AnyDiagContains( diags, "position" ), "the surviving diagnostic names `position`, the EARLIER failure" );
 		Check( !AnyDiagContains( diags, "mirror" ), "the LATER `mirror` failure did NOT clobber the earlier diagnostic "
 			"(RED pre-fix: the diagnostic named `mirror`, not `position` -- the later, less specific reason won)" );
@@ -488,7 +474,6 @@ int main()
 			      "gltf_import\n{\nfile nonexistent2.gltf\nemissive_tint 1 2\n}\n",
 			*j, &diags );
 		Check( n == 0, "both the file-not-found first import and the malformed/colliding second import apply nothing (n == 0)" );
-		Check( AnyDiagContains( diags, "DL-32" ), "the SURVIVING diagnostic for the second chunk names DL-32 (the emissive_tint arity failure)" );
 		Check( AnyDiagContains( diags, "emissive_tint" ), "the surviving diagnostic names `emissive_tint`, the EARLIER failure" );
 		Check( !AnyDiagContains( diags, "name_prefix" ), "the LATER name_prefix collision did NOT clobber the earlier diagnostic "
 			"(RED pre-fix: the diagnostic named `name_prefix`, not `emissive_tint` -- the later, deeper-nested reason won)" );

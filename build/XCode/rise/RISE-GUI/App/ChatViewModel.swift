@@ -2215,7 +2215,7 @@ final class ChatViewModel: ObservableObject {
             // (The Windows panel renders the wire transcript directly and
             // therefore has the OPPOSITE symptom -- the turns visibly
             // disappear -- so its notice is worded differently.  Both are
-            // guarded by SourceHygieneTest.)
+            // guarded by AbiAndCodeInvariantsTest.)
             let droppedNow = chatBridge.compactedEntryCount
             if droppedNow > lastReportedCompactedEntryCount {
                 // Report the DELTA, and name the running total separately --
@@ -3081,7 +3081,7 @@ final class ChatViewModel: ObservableObject {
     // to the event loop instead of suspending a Task — the retry gate,
     // the head guard, the attempt bound, the backoff table and the
     // driver stamp are deliberately identical, and
-    // tests/SourceHygieneTest.cpp pins each of them on both platforms).
+    // tests/AbiAndCodeInvariantsTest.cpp pins each of them on both platforms).
     // ================================================================
 
     /// The SIX mutating verbs whose results carry the `applied` +
@@ -3092,7 +3092,7 @@ final class ChatViewModel: ObservableObject {
     /// result (the only three sites in AgentRpc.cpp that emit
     /// `retriable` at all).  Checked BEFORE parsing the response so a
     /// multi-megabyte `read_image` result is never JSON-parsed twice.
-    /// tests/SourceHygieneTest.cpp derives this set from
+    /// tests/AbiAndCodeInvariantsTest.cpp derives this set from
     /// `IsProposeSafeVerb` and fails if the two drift.
     private static let retriableEditVerbs: Set<String> = [
         "propose_patch", "propose_patches", "insert_chunk", "insert_chunks", "remove_chunk",

@@ -97,7 +97,7 @@ switch ($Tier) {
 # run_all_tests.sh's is_extended_test / has_extended_mode.
 $ExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
-        'MediumEnclosureConnectibilityTest', 'MediumInsideOutsideInvariantTest'
+        'MediumEnclosureConnectibilityTest', 'MediumInsideOutsideInvariantTest', 'SMSMediumAnchorTest'
     ),
     [System.StringComparer]::Ordinal
 )
@@ -107,8 +107,8 @@ $ExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
 # (RISE_TEST_EXTENDED=1).
 $DualModeExtendedTests = [System.Collections.Generic.HashSet[string]]::new(
     [string[]]@(
-        'AgentSkillsTest', 'ClothValidationTest', 'FireSolverTest', 'LightExitanceTest', 'LiquidMeshBodyTest', 'LiquidPhysicsValidationTest', 'LiquidRigidValidationTest', 'LiquidValidationTest',
-        'SPFPdfConsistencyTest', 'TimeIndexedMotionBlurTest'
+        'AgentSkillsTest', 'ClothSuiteTest', 'FireSolverTest', 'LightExitanceTest', 'LiquidCoreSuiteTest', 'LiquidPhysicsAndRigidSuiteTest',
+        'SPFPdfConsistencyTest', 'SignalIntegratorConsistencyTest', 'TimeIndexedMotionBlurTest'
     ),
     [System.StringComparer]::Ordinal
 )
@@ -148,65 +148,71 @@ $FireGasPlanckEmbedded = Join-Path $RepoRoot 'src\Library\Utilities\FireGasOpaci
 $FireGasPlanckRecord = Join-Path $RepoRoot 'docs\data\gas_opacity\fire_gas_opacity_hitemp_planck_mean_v1.cbor'
 $FireGasPlanckTest = Join-Path $RepoRoot 'tests\test_fire_gas_opacity_planck_record.py'
 
-$python = (Get-Command python3 -ErrorAction SilentlyContinue).Source
-if (-not $python) {
-    $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+$runFireRecordGates = $true
+if ($Filter -and ($Filter -join ',') -notmatch 'fire') {
+    $runFireRecordGates = $false
 }
-if (-not $python) {
-    Write-Host 'ERROR: Python is required for the fire-optics record parity gate.' -ForegroundColor Red
-    exit 1
+if ($runFireRecordGates) {
+    $python = (Get-Command python3 -ErrorAction SilentlyContinue).Source
+    if (-not $python) {
+        $python = (Get-Command python -ErrorAction SilentlyContinue).Source
+    }
+    if (-not $python) {
+        Write-Host 'ERROR: Python is required for the fire-optics record parity gate.' -ForegroundColor Red
+        exit 1
+    }
+    Write-Host -NoNewline 'Checking embedded fire-optics records ... '
+    & $python $FireOpticsGenerator --check $FireOpticsData $FireOpticsEmbedded
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Checking embedded fire-simulation records ... '
+    & $python $FireSimulationGenerator --check --methane-constants `
+        $FireSimulationMethaneConstants $FireSimulationData $FireSimulationEmbedded
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Testing physical methane record arithmetic ... '
+    & $python $FireSimulationGeneratorTest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Checking production HITEMP Planck-mean record ... '
+    & $python $FireGasPlanckGenerator --check $FireGasPlanckManifest `
+        $FireGasPlanckEmbedded --record $FireGasPlanckRecord
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Testing production HITEMP Planck-mean tools ... '
+    & $python $FireGasPlanckTest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Checking quarantined synthetic HITEMP LBL record ... '
+    & $python $FireGasOpacityGenerator --check $FireGasOpacityManifest $FireGasOpacityTable
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
+    Write-Host -NoNewline 'Testing quarantined HITEMP LBL tools ... '
+    & $python $FireGasOpacityTest
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'FAILED' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+    Write-Host 'pass'
 }
-Write-Host -NoNewline 'Checking embedded fire-optics records ... '
-& $python $FireOpticsGenerator --check $FireOpticsData $FireOpticsEmbedded
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Checking embedded fire-simulation records ... '
-& $python $FireSimulationGenerator --check --methane-constants `
-    $FireSimulationMethaneConstants $FireSimulationData $FireSimulationEmbedded
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Testing physical methane record arithmetic ... '
-& $python $FireSimulationGeneratorTest
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Checking production HITEMP Planck-mean record ... '
-& $python $FireGasPlanckGenerator --check $FireGasPlanckManifest `
-    $FireGasPlanckEmbedded --record $FireGasPlanckRecord
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Testing production HITEMP Planck-mean tools ... '
-& $python $FireGasPlanckTest
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Checking quarantined synthetic HITEMP LBL record ... '
-& $python $FireGasOpacityGenerator --check $FireGasOpacityManifest $FireGasOpacityTable
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
-Write-Host -NoNewline 'Testing quarantined HITEMP LBL tools ... '
-& $python $FireGasOpacityTest
-if ($LASTEXITCODE -ne 0) {
-    Write-Host 'FAILED' -ForegroundColor Red
-    exit $LASTEXITCODE
-}
-Write-Host 'pass'
 
 # Logs go outside the repo to mirror the .sh script's intent.
 if (-not $LogDir) {

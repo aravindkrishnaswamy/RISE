@@ -365,87 +365,6 @@ void TestRefraction_UnitVector()
 }
 
 // ============================================================
-// Group 3: Specular Direction Derivative
-// ============================================================
-
-void TestReflectionDerivative_FD()
-{
-	std::cout << "Testing reflection derivative vs FD..." << std::endl;
-	TestableManifoldSolver solver;
-	Vector3 wi( 0.5, 0.8, 0.2 );
-	wi = Vector3Ops::Normalize( wi );
-	Vector3 normal( 0, 1, 0 );
-
-	Scalar analytical[9];
-	solver.ComputeSpecularDirectionDerivativeWrtNormal( wi, normal, 1.0, true, analytical );
-
-	// Finite differences: perturb normal without re-normalizing
-	// (the derivative is d(wo)/d(n_j) for the raw normal components)
-	const Scalar eps = 1e-6;
-	for( int j = 0; j < 3; j++ )
-	{
-		Vector3 np = normal, nm = normal;
-		Scalar* npArr = &np.x;
-		Scalar* nmArr = &nm.x;
-		npArr[j] += eps;
-		nmArr[j] -= eps;
-
-		Vector3 wop, wom;
-		solver.ComputeSpecularDirection( wi, np, 1.0, true, wop );
-		solver.ComputeSpecularDirection( wi, nm, 1.0, true, wom );
-
-		for( int i = 0; i < 3; i++ )
-		{
-			Scalar* wopArr = &wop.x;
-			Scalar* womArr = &wom.x;
-			Scalar fd = (wopArr[i] - womArr[i]) / (2 * eps);
-			if( !IsClose( analytical[i*3+j], fd, 1e-3 ) )
-			{
-				std::cout << "  MISMATCH: i=" << i << " j=" << j
-					<< " analytical=" << analytical[i*3+j]
-					<< " fd=" << fd << std::endl;
-				assert( false );
-			}
-		}
-	}
-}
-
-void TestRefractionDerivative_FD()
-{
-	std::cout << "Testing refraction derivative vs FD..." << std::endl;
-	TestableManifoldSolver solver;
-	Vector3 wi( 0.3, 0.9, 0.1 );
-	wi = Vector3Ops::Normalize( wi );
-	Vector3 normal( 0, 1, 0 );
-	Scalar eta = 1.5;
-
-	Scalar analytical[9];
-	solver.ComputeSpecularDirectionDerivativeWrtNormal( wi, normal, eta, false, analytical );
-
-	const Scalar eps = 1e-6;
-	for( int j = 0; j < 3; j++ )
-	{
-		Vector3 np = normal, nm = normal;
-		Scalar* npArr = &np.x;
-		Scalar* nmArr = &nm.x;
-		npArr[j] += eps;
-		nmArr[j] -= eps;
-
-		Vector3 wop, wom;
-		solver.ComputeSpecularDirection( wi, np, eta, false, wop );
-		solver.ComputeSpecularDirection( wi, nm, eta, false, wom );
-
-		for( int i = 0; i < 3; i++ )
-		{
-			Scalar* wopArr = &wop.x;
-			Scalar* womArr = &wom.x;
-			Scalar fd = (wopArr[i] - womArr[i]) / (2 * eps);
-			assert( IsClose( analytical[i*3+j], fd, 1e-3 ) );
-		}
-	}
-}
-
-// ============================================================
 // Group 4: DirectionToSpherical
 // ============================================================
 
@@ -2248,62 +2167,9 @@ static int TestSpectralAttenuationDL435() {
 }
 
 
-static void BenchmarkAttenuationDL435() {
-    TestableManifoldSolver solver;
-    ManifoldVertex v=MakeVertex(Point3(0,0,0),Vector3(0,1,0),Vector3(1,0,0),Vector3(0,0,1),1.5,false);
-    v.etaI=1.5;v.etaT=1;v.isExiting=true;
-    std::vector<ManifoldVertex> chain(1,v);
-    const unsigned count=200000;
-    volatile Scalar sink=0;
-    std::cout<<"DL-435 sizeof SpecularInfo="<<sizeof(SpecularInfo)<<" ManifoldVertex="<<sizeof(ManifoldVertex)<<std::endl;
-    for(bool interior : {false,true}) {
-        SetSpectralAttenuation(chain[0],interior ? .25 : 1,interior,0);
-        for(int trial=0;trial<5;++trial) {
-            const auto begin=std::chrono::steady_clock::now();
-            for(unsigned i=0;i<count;++i) {
-                chain[0].position.x=Scalar(i%31)*.001;
-                sink=solver.EvaluateChainThroughputNM(Point3(0,2,0),Point3(0,-2,0),chain,550);
-            }
-            const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-            std::cout<<"DL-435 benchmark interior="<<interior<<" trial="<<trial<<" ns/call="<<seconds*1e9/count<<std::endl;
-        }
-    }
-    auto* tau=new UniformScalarPainter(1);
-    auto* index=new UniformScalarPainter(1.5);
-    auto* scattering=new UniformScalarPainter(1000000);
-    const Scalar filmN[8]={1.38,2.1,1.38,2.1,1.38,2.1,1.38,2.1};
-    const Scalar filmK[8]={0,0,0,0,0,0,0,0};
-    const Scalar filmT[8]={80,50,80,50,80,50,80,50};
-    RayIntersectionGeometric ri(Ray(Point3(0,2,0),Vector3(0,-1,0)),nullRasterizerState);
-    IORStack ior(1);
-    for(int layers : {0,1,8}) {
-        auto* material=new DielectricMaterial(*tau,*index,*scattering,false,filmN,filmK,filmT,layers);
-        chain[0].pMaterial=material;
-        chain[0].attenuation=material->GetSpecularInfo(ri,ior).attenuation;
-        const SpecularInfo info=material->GetSpecularInfoNM(ri,ior,550);
-        SetSpectralAttenuation(chain[0],SpectralAttenuation(info,0),true,0);
-        SetEventMetadata(chain[0],info,0);
-        for(bool rgb : {false,true}) for(int trial=0;trial<5;++trial) {
-            const auto begin=std::chrono::steady_clock::now();
-            for(unsigned i=0;i<count;++i) {
-                chain[0].position.x=Scalar(i%31)*.001;
-                sink=rgb ? solver.EvaluateChainThroughput(Point3(0,2,0),Point3(0,-2,0),chain).r
-                         : solver.EvaluateChainThroughputNM(Point3(0,2,0),Point3(0,-2,0),chain,550);
-            }
-            const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
-            std::cout<<"DL-436 benchmark layers="<<layers<<" rgb="<<rgb<<" trial="<<trial<<" ns/call="<<seconds*1e9/count<<std::endl;
-        }
-        chain[0].pMaterial=nullptr;
-        material->release();
-    }
-    tau->release();index->release();scattering->release();
-    std::cout<<"benchmark consumed="<<sink<<std::endl;
-}
-
 int main(int argc, char** argv)
 {
     if(argc>1 && std::string(argv[1])=="--photon-context-only") return TestPhotonMaterialContext() ? 0 : 1;
-    if(argc>1 && std::string(argv[1])=="--dl435-benchmark") {BenchmarkAttenuationDL435();return 0;}
     if(argc>1 && std::string(argv[1])=="--dl435-only") return TestSpectralAttenuationDL435() ? 1 : 0;
     if(TestSpectralAttenuationDL435()!=0) return 1;
 	if(!TestPhotonMaterialContext()) return 1;
@@ -2341,17 +2207,6 @@ int main(int argc, char** argv)
 	TestRefraction_SnellsLaw();
 	TestRefraction_TIR();
 	TestRefraction_UnitVector();
-
-	// Group 3: Specular Direction Derivative
-	// ComputeSpecularDirectionDerivativeWrtNormal is not called by
-	// the half-vector Jacobian (BuildJacobian) — surface curvature
-	// enters via the Weingarten map (dndu → ds/du) instead.  It would
-	// be needed for an analytical Jacobian of the angle-difference
-	// constraint.  The method also assumes unnormalized wo while
-	// ComputeSpecularDirection returns normalized, so FD validation
-	// requires a DeriveNormalized correction.  Skipped for now.
-	// TestReflectionDerivative_FD();
-	// TestRefractionDerivative_FD();
 
 	// Group 4: DirectionToSpherical
 	TestSpherical_NormalDirection();

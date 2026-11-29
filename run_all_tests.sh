@@ -139,7 +139,7 @@ esac
 # below).  Keep this list and run_all_tests.ps1's $ExtendedTests identical.
 is_extended_test() {
 	case "$1" in
-		MediumEnclosureConnectibilityTest|MediumInsideOutsideInvariantTest)
+		MediumEnclosureConnectibilityTest|MediumInsideOutsideInvariantTest|SMSMediumAnchorTest)
 			return 0
 			;;
 		*)
@@ -153,7 +153,7 @@ is_extended_test() {
 # (RISE_TEST_EXTENDED=1).
 has_extended_mode() {
 	case "$1" in
-		AgentSkillsTest|ClothValidationTest|FireSolverTest|LightExitanceTest|LiquidMeshBodyTest|LiquidPhysicsValidationTest|LiquidRigidValidationTest|LiquidValidationTest|SPFPdfConsistencyTest|TimeIndexedMotionBlurTest)
+		AgentSkillsTest|ClothSuiteTest|FireSolverTest|LightExitanceTest|LiquidCoreSuiteTest|LiquidPhysicsAndRigidSuiteTest|SPFPdfConsistencyTest|SignalIntegratorConsistencyTest|TimeIndexedMotionBlurTest)
 			return 0
 			;;
 		*)
@@ -245,38 +245,48 @@ if [ ! -d "$BUILD_DIR" ]; then
 	exit 1
 fi
 
-python_bin="$(command -v python3 || command -v python || true)"
-if [ -z "$python_bin" ]; then
-	echo "Missing Python interpreter required for the fire-optics record parity gate"
-	exit 1
+run_fire_record_gates=1
+if [ -n "$FILTER" ]; then
+	filter_lower="$(printf '%s' "$FILTER" | tr '[:upper:]' '[:lower:]')"
+	case "$filter_lower" in
+		*fire*) run_fire_record_gates=1 ;;
+		*) run_fire_record_gates=0 ;;
+	esac
 fi
-printf 'Checking embedded fire-optics records ... '
-"$python_bin" "$FIRE_OPTICS_GENERATOR" --check \
-	"$FIRE_OPTICS_DATA" "$FIRE_OPTICS_EMBEDDED"
-echo "pass"
-printf 'Checking embedded fire-simulation records ... '
-"$python_bin" "$FIRE_SIM_GENERATOR" --check \
-	--methane-constants "$FIRE_SIM_METHANE_CONSTANTS" \
-	"$FIRE_SIM_DATA" "$FIRE_SIM_EMBEDDED"
-echo "pass"
-printf 'Testing physical methane record arithmetic ... '
-"$python_bin" "$FIRE_SIM_GENERATOR_TEST"
-echo "pass"
-printf 'Checking production HITEMP Planck-mean record ... '
-"$python_bin" "$FIRE_GAS_PLANCK_GENERATOR" --check \
-	"$FIRE_GAS_PLANCK_MANIFEST" "$FIRE_GAS_PLANCK_EMBEDDED" \
-	--record "$FIRE_GAS_PLANCK_RECORD"
-echo "pass"
-printf 'Testing production HITEMP Planck-mean tools ... '
-"$python_bin" "$FIRE_GAS_PLANCK_TEST"
-echo "pass"
-printf 'Checking quarantined synthetic HITEMP LBL record ... '
-"$python_bin" "$FIRE_GAS_OPACITY_GENERATOR" --check \
-	"$FIRE_GAS_OPACITY_MANIFEST" "$FIRE_GAS_OPACITY_TABLE"
-echo "pass"
-printf 'Testing quarantined HITEMP LBL tools ... '
-"$python_bin" "$FIRE_GAS_OPACITY_TEST"
-echo "pass"
+if [ "$run_fire_record_gates" -eq 1 ]; then
+	python_bin="$(command -v python3 || command -v python || true)"
+	if [ -z "$python_bin" ]; then
+		echo "Missing Python interpreter required for the fire-optics record parity gate"
+		exit 1
+	fi
+	printf 'Checking embedded fire-optics records ... '
+	"$python_bin" "$FIRE_OPTICS_GENERATOR" --check \
+		"$FIRE_OPTICS_DATA" "$FIRE_OPTICS_EMBEDDED"
+	echo "pass"
+	printf 'Checking embedded fire-simulation records ... '
+	"$python_bin" "$FIRE_SIM_GENERATOR" --check \
+		--methane-constants "$FIRE_SIM_METHANE_CONSTANTS" \
+		"$FIRE_SIM_DATA" "$FIRE_SIM_EMBEDDED"
+	echo "pass"
+	printf 'Testing physical methane record arithmetic ... '
+	"$python_bin" "$FIRE_SIM_GENERATOR_TEST"
+	echo "pass"
+	printf 'Checking production HITEMP Planck-mean record ... '
+	"$python_bin" "$FIRE_GAS_PLANCK_GENERATOR" --check \
+		"$FIRE_GAS_PLANCK_MANIFEST" "$FIRE_GAS_PLANCK_EMBEDDED" \
+		--record "$FIRE_GAS_PLANCK_RECORD"
+	echo "pass"
+	printf 'Testing production HITEMP Planck-mean tools ... '
+	"$python_bin" "$FIRE_GAS_PLANCK_TEST"
+	echo "pass"
+	printf 'Checking quarantined synthetic HITEMP LBL record ... '
+	"$python_bin" "$FIRE_GAS_OPACITY_GENERATOR" --check \
+		"$FIRE_GAS_OPACITY_MANIFEST" "$FIRE_GAS_OPACITY_TABLE"
+	echo "pass"
+	printf 'Testing quarantined HITEMP LBL tools ... '
+	"$python_bin" "$FIRE_GAS_OPACITY_TEST"
+	echo "pass"
+fi
 
 # Remove orphan .o files only (no matching .cpp). Active .o files are kept
 # so the per-test build target can skip up-to-date binaries.
@@ -721,7 +731,7 @@ launch_test() {
 	# group-writable mount point is valid for the suite's bulk scratch but
 	# must be refused by the production writer, even below a private folder.
 	case "$lt_name" in
-		EntityTemplatesTest|FileRasterizerOutputShimTest|FrameEncoderTest|VolumeShortReadTest)
+		EntityTemplatesTest|FileRasterizerOutputShimTest|FrameEncoderTest|CoreIOAndBufferTest)
 			if [ -z "$trusted_fixture_root" ]; then
 				system_tmp=$(CDPATH= cd /tmp && pwd -P)
 				trusted_fixture_root=$(mktemp -d "$system_tmp/rise-trusted-fixtures.XXXXXXXX")

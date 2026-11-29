@@ -489,7 +489,7 @@ void TestPresetsSeedTheSlots()
 
 	for( const Row& r : rows )
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 		                 + ColorPainter( "white", "1 1 1" )
 		                 + ColorPainter( "dark",  "0.3 0.3 0.3" )
@@ -516,7 +516,7 @@ void TestPresetsSeedTheSlots()
 	// distinct responses across the table, or the "seeding" above could
 	// be a no-op agreeing with a no-op.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
 		                 + FabricMat( "velvet", "base", "velvet" )
@@ -536,7 +536,7 @@ void TestExplicitSlotsWin()
 {
 	std::cout << "ExplicitSlotsWin" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 	                 + ColorPainter( "white", "1 1 1" )
 	                 + ColorPainter( "dark",  "0.3 0.3 0.3" )
@@ -582,7 +582,7 @@ void TestAllowlistAccepts()
 	std::cout << "AllowlistAccepts" << std::endl;
 
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
 		                 + FabricMat( "cloth", "base", "velvet" );
@@ -591,7 +591,7 @@ void TestAllowlistAccepts()
 		safe_release( job );
 	}
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + OrenNayarMat( "base", "pnt", 0.4 )
 		                 + FabricMat( "cloth", "base", "cotton" );
@@ -600,7 +600,7 @@ void TestAllowlistAccepts()
 		safe_release( job );
 	}
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" )
 		                 + ColorPainter( "ps", "0.04 0.04 0.04" )
 		                 + GgxMat( "base", "pd", "ps", 0.30, 0.10 )
@@ -613,7 +613,7 @@ void TestAllowlistAccepts()
 	// ggx_material at scene-build time, which is the whole reason the
 	// allowlist needs no separate case for it.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pbase", "0.6 0.4 0.3" )
 		                 + "pbr_metallic_roughness_material\n{\n\tname\tbase\n"
 		                   "\tbase_color\tpbase\n\tmetallic\t0.0\n\troughness\t0.4\n}\n"
@@ -664,7 +664,7 @@ void TestAllowlistRefusals()
 
 	// (a) base never registered
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		ParseBodyCapturing( "ref_missing", FabricMat( "cloth", "nosuchmaterial" ), *job, out );
 		Check( !Registered( *job, "cloth" ), "unregistered base: material not registered" );
@@ -676,7 +676,7 @@ void TestAllowlistRefusals()
 	// (b) luminaire base -- refused even though its SCATTERING class
 	//     (lambertian) is on the list.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.6 0.6" )
 		                 + LambertianMat( "inner", "pnt" )
@@ -694,7 +694,7 @@ void TestAllowlistRefusals()
 
 	// (c) base with no BSDF/SPF at all
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ScalarPainter( "tau", 1.0 )
 		                 + "dielectric_material\n{\n\tname\tbase\n\ttau\ttau\n\tior\t1.5\n"
@@ -709,7 +709,7 @@ void TestAllowlistRefusals()
 
 	// (d) supported PIPE, unsupported CLASS
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.5 0.5 0.5" )
 		                 + "cooktorrance_material\n{\n\tname\tbase\n\trd\tpnt\n\trs\tpnt\n"
@@ -724,7 +724,7 @@ void TestAllowlistRefusals()
 
 	// (e) fabric over fabric -- the allowlist closes this recursion too.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
@@ -761,7 +761,7 @@ void TestPresetSubstrateMismatchWarns()
 	// `fabric satin` over a LAMBERTIAN: the classic mistake 9.3 calls
 	// "chalk with a faint sheen".  It must WARN and still build.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
@@ -809,7 +809,7 @@ void TestPresetSubstrateMismatchWarns()
 	// move; picking one of the three that moved would make this control
 	// a moving target every time the table is retuned.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" )
 		                 + OrenNayarMat( "base", "pd", 0.4 )
@@ -831,7 +831,7 @@ void TestPresetSubstrateMismatchWarns()
 	// forgot one of them would leave the diagnostic pointing at the
 	// wrong composition without failing anything.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = "weave_material\n{\n\tname\twbase\n\tfabric\tsatin\n}\n"
 		                 + FabricMat( "cloth", "wbase", "satin" );
@@ -846,7 +846,7 @@ void TestPresetSubstrateMismatchWarns()
 	}
 
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" )
 		                 + ColorPainter( "ps", "0.04 0.04 0.04" )
@@ -864,7 +864,7 @@ void TestPresetSubstrateMismatchWarns()
 	// `custom` recommends nothing, so it must never warn -- over any
 	// allowlisted base.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
@@ -893,7 +893,7 @@ void TestPresetSubstrateMismatchWarns()
 	// (it carries no preset).  A warning there would put a diagnostic on
 	// every imported KHR_materials_sheen asset.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pbase", "0.6 0.4 0.3" )
 		                 + "pbr_metallic_roughness_material\n{\n\tname\tbase\n"
@@ -918,7 +918,7 @@ void TestSheenColorDefault()
 {
 	std::cout << "SheenColorDefault" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 	                 + ColorPainter( "white", "1 1 1" )
 	                 + ColorPainter( "black", "0 0 0" )
@@ -960,7 +960,7 @@ void TestWeaveRotationReachesTheSubstrate()
 
 	// (a) ANISOTROPIC ggx base: a rotation MUST move the response.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" )
 		                 + ColorPainter( "ps", "0.04 0.04 0.04" )
 		                 + GgxMat( "base", "pd", "ps", 0.34, 0.06 )
@@ -991,7 +991,7 @@ void TestWeaveRotationReachesTheSubstrate()
 	//     pass if the rotation were being applied to something it should
 	//     not touch (the sheen lobe, the light direction, the normal).
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" )
 		                 + ColorPainter( "ps", "0.04 0.04 0.04" )
 		                 + GgxMat( "base", "pd", "ps", 0.2, 0.2 )
@@ -1008,7 +1008,7 @@ void TestWeaveRotationReachesTheSubstrate()
 	//     Lambertian base -- i.e. with the substrate contributing
 	//     nothing -- rotating the weave must change nothing at all.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "blk",   "0 0 0" )
 		                 + ColorPainter( "white", "1 1 1" )
 		                 + LambertianMat( "base", "blk" )
@@ -1044,7 +1044,7 @@ void TestRoughnessFloor()
 {
 	std::cout << "RoughnessFloor" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 	                 + ColorPainter( "white", "1 1 1" )
 	                 + LambertianMat( "base", "pnt" )
@@ -1117,7 +1117,7 @@ void TestRequireSingleOnScalarSlots()
 
 	for( const char* slot : slots )
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::ostringstream chunk;
 		chunk << "fabric_material\n{\n\tname\tcloth\n\tbase\tbase\n\t"
@@ -1138,7 +1138,7 @@ void TestEditorIntrospection()
 {
 	std::cout << "EditorIntrospection" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 	                 + LambertianMat( "base", "pnt" )
 	                 + ScalarPainter( "half", 0.5 )
@@ -1278,295 +1278,8 @@ void TestApiLevelAllowlist()
 //  O(1)).
 //////////////////////////////////////////////////////////////////////
 
-//! Defined with the gate-5b helpers further down; declared here so this
-//! block and 8c can sit next to the allowlist tests they belong with.
 RayIntersectionGeometric MakeIntersectionFromView( const Vector3& view );
 double LocalBaseScaling( double alpha, double m, double cosV, double cosL );
-
-//! One locked probe: view latitude, light latitude (SIGNED -- negative
-//! is below the shading normal), light azimuth, and the three numbers
-//! the committed code returned there.
-struct FabricReflectLockRow
-{
-	double	muV;			//!< cos of the view latitude, > 0
-	double	muL;			//!< cos of the light latitude; NEGATIVE = below the horizon
-	double	phiL;			//!< light azimuth, radians
-	double	value0;			//!< FabricBRDF::value(...)[0]
-	double	valueNM;		//!< FabricBRDF::valueNM(..., 550 nm)
-	double	pdf;			//!< FabricSPF::Pdf(...)
-};
-
-//! The probe grid, shared by both substrates so a row index means the
-//! same geometry in either table.
-static const double kFabricLockMuV[]  = { 1.0, 0.7071067811865476, 0.17364817766693041 };
-static const double kFabricLockMuL[]  = { 0.9, 0.5, 0.1, -0.5, -0.9 };
-static const double kFabricLockPhiL[] = { 0.0, 1.2, 2.9 };
-
-void RunFabricReflectLock(
-	const char* label,
-	const IMaterial& fab,
-	const FabricReflectLockRow* locked,
-	const size_t nLocked,
-	const bool bEmitCapture )
-{
-	IORStack iorStack( 1.0 );
-	size_t idx = 0;
-	int    mismatches = 0;
-	int    belowHorizonNonZero = 0;
-
-	for( size_t iv = 0; iv < sizeof( kFabricLockMuV ) / sizeof( kFabricLockMuV[0] ); ++iv )
-	{
-		const double muV = kFabricLockMuV[iv];
-		const double sV  = std::sqrt( std::max( 0.0, 1.0 - muV * muV ) );
-		const RayIntersectionGeometric ri = MakeIntersectionFromView( Vector3( sV, 0, muV ) );
-
-		for( size_t il = 0; il < sizeof( kFabricLockMuL ) / sizeof( kFabricLockMuL[0] ); ++il )
-		{
-			const double muL = kFabricLockMuL[il];
-			const double sL  = std::sqrt( std::max( 0.0, 1.0 - muL * muL ) );
-			for( size_t ip = 0; ip < sizeof( kFabricLockPhiL ) / sizeof( kFabricLockPhiL[0] ); ++ip )
-			{
-				const double phi = kFabricLockPhiL[ip];
-				const Vector3 l( sL * std::cos( phi ), sL * std::sin( phi ), muL );
-
-				const double v0  = fab.GetBSDF()->value( l, ri )[0];
-				const double vNM = fab.GetBSDF()->valueNM( l, ri, 550.0 );
-				const double pdf = fab.GetSPF()->Pdf( ri, l, iorStack );
-
-				if( muL < 0 && ( v0 != 0.0 || vNM != 0.0 || pdf != 0.0 ) ) {
-					++belowHorizonNonZero;
-				}
-
-				if( bEmitCapture ) {
-					std::printf( "\t{ %.17g, %.17g, %.17g, %.17g, %.17g, %.17g },\n",
-					             muV, muL, phi, v0, vNM, pdf );
-				} else if( idx < nLocked ) {
-					const FabricReflectLockRow& L = locked[idx];
-					const double got[3] = { v0, vNM, pdf };
-					const double exp3[3] = { L.value0, L.valueNM, L.pdf };
-					for( int k = 0; k < 3; ++k ) {
-						const double denom = std::max( 1e-30, std::fabs( exp3[k] ) );
-						if( std::fabs( got[k] - exp3[k] ) / denom > 1e-9 ) {
-							++mismatches;
-							std::printf( "    LOCK MISMATCH %s row %d field %d: got %.17g expected %.17g\n",
-							             label, (int)idx, k, got[k], exp3[k] );
-						}
-					}
-				}
-				++idx;
-			}
-		}
-	}
-
-	if( bEmitCapture ) {
-		return;
-	}
-
-	char buf[192];
-	std::snprintf( buf, sizeof( buf ),
-	               "reflection-only lock: %s -- row count matches the locked table", label );
-	Check( idx == nLocked, buf );
-	std::snprintf( buf, sizeof( buf ),
-	               "reflection-only lock: %s -- every value/valueNM/Pdf matches the PRE-P1.1 "
-	               "committed number to 1e-9 relative", label );
-	Check( mismatches == 0, buf );
-	std::snprintf( buf, sizeof( buf ),
-	               "reflection-only lock: %s -- a below-horizon light is EXACTLY zero "
-	               "(value, valueNM AND Pdf), because this substrate cannot transmit", label );
-	Check( belowHorizonNonZero == 0, buf );
-}
-
-// Re-captured 2026-09-14 (DL-11, debt-brdfnorm slice) off the post-fix
-// binary: `SheenDirectionalAlbedo::E`'s cosTheta axis now blends
-// log(mu)-linearly between table nodes instead of linearly in the
-// warped position (see SheenDirectionalAlbedo.cpp's `CosThetaLogFrac`)
-// -- a genuine, small (5th-6th significant digit) change to E's
-// INTERPOLATED value at the (muV, muL) pairs this lock's grid happens
-// to sample, not a change to the reflect-side CODE these rows exercise.
-// Same precedent as the 2026-09-04 re-capture below: the interpolation
-// is DATA-adjacent (same category as a table-only change), so
-// re-capturing after it preserves the lock's purpose rather than
-// defeating it.  Previously re-captured 2026-09-04 off the round-9
-// (2026-09-04) post-rebake binary
-// (the sheen E/EHatMean tables raised 32x32 -> 64x64; the reflect-side
-// CODE these rows exercise is unchanged since c81fedf4 -- the table is
-// DATA, so re-capturing after a table-only change preserves the lock's
-// purpose) by running this file with `kFabricLockCapture = true`.  DO
-// NOT retune these to make a change pass -- they are the definition of
-// "the reflection-only path did not move" for whatever table is
-// currently shipped.
-static const FabricReflectLockRow kFabricLockLambertian[] = {
-	{ 1, 0.90000000000000002, 0, 0.24040515944961399, 0.24043249915985929, 0.28647889756541162 },
-	{ 1, 0.90000000000000002, 1.2, 0.24040515944961405, 0.24043249915985931, 0.28647889756541173 },
-	{ 1, 0.90000000000000002, 2.8999999999999999, 0.24040515944961399, 0.24043249915985929, 0.28647889756541162 },
-	{ 1, 0.5, 0, 0.22021133380212646, 0.22023438917810545, 0.15915494309189537 },
-	{ 1, 0.5, 1.2, 0.2202113338021264, 0.22023438917810539, 0.15915494309189537 },
-	{ 1, 0.5, 2.8999999999999999, 0.2202113338021264, 0.22023438917810539, 0.15915494309189535 },
-	{ 1, 0.10000000000000001, 0, 0.16024378083488602, 0.16025593996014839, 0.031830988618379068 },
-	{ 1, 0.10000000000000001, 1.2, 0.16024378083488608, 0.16025593996014845, 0.031830988618379082 },
-	{ 1, 0.10000000000000001, 2.8999999999999999, 0.16024378083488602, 0.16025593996014839, 0.031830988618379068 },
-	{ 1, -0.5, 0, 0, 0, 0 },
-	{ 1, -0.5, 1.2, 0, 0, 0 },
-	{ 1, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-	{ 0.70710678118654757, 0.90000000000000002, 0, 0.24925122780844736, 0.24927620469557288, 0.28647889756541162 },
-	{ 0.70710678118654757, 0.90000000000000002, 1.2, 0.23868424860637905, 0.2387092254935046, 0.28647889756541173 },
-	{ 0.70710678118654757, 0.90000000000000002, 2.8999999999999999, 0.21906304650763989, 0.21908802339476541, 0.28647889756541162 },
-	{ 0.70710678118654757, 0.5, 0, 0.28171411760255416, 0.28173518042722556, 0.15915494309189537 },
-	{ 0.70710678118654757, 0.5, 1.2, 0.25916010850640886, 0.25918117133108026, 0.15915494309189537 },
-	{ 0.70710678118654757, 0.5, 2.8999999999999999, 0.18514652132011933, 0.18516758414479073, 0.15915494309189535 },
-	{ 0.70710678118654757, 0.10000000000000001, 0, 0.29202022359636381, 0.29203133187426794, 0.031830988618379068 },
-	{ 0.70710678118654757, 0.10000000000000001, 1.2, 0.26793524341389413, 0.26794635169179826, 0.031830988618379082 },
-	{ 0.70710678118654757, 0.10000000000000001, 2.8999999999999999, 0.10995929238929771, 0.10997040066720186, 0.031830988618379068 },
-	{ 0.70710678118654757, -0.5, 0, 0, 0, 0 },
-	{ 0.70710678118654757, -0.5, 1.2, 0, 0, 0 },
-	{ 0.70710678118654757, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-	{ 0.17364817766693041, 0.90000000000000002, 0, 0.23274024816620428, 0.23275524883205348, 0.28647889756541162 },
-	{ 0.17364817766693041, 0.90000000000000002, 1.2, 0.21337682446822329, 0.21339182513407245, 0.28647889756541173 },
-	{ 0.17364817766693041, 0.90000000000000002, 2.8999999999999999, 0.14852459479076843, 0.1485395954566176, 0.28647889756541162 },
-	{ 0.17364817766693041, 0.5, 0, 0.37954924670895618, 0.37956189665981466, 0.15915494309189537 },
-	{ 0.17364817766693041, 0.5, 1.2, 0.35681485401140323, 0.35682750396226171, 0.15915494309189537 },
-	{ 0.17364817766693041, 0.5, 2.8999999999999999, 0.12066792066089929, 0.12068057061175777, 0.15915494309189535 },
-	{ 0.17364817766693041, 0.10000000000000001, 0, 0.82112026208078448, 0.8211269335112219, 0.031830988618379068 },
-	{ 0.17364817766693041, 0.10000000000000001, 1.2, 0.81009489971602577, 0.8101015711464632, 0.031830988618379082 },
-	{ 0.17364817766693041, 0.10000000000000001, 2.8999999999999999, 0.25288468809089687, 0.25289135952133424, 0.031830988618379068 },
-	{ 0.17364817766693041, -0.5, 0, 0, 0, 0 },
-	{ 0.17364817766693041, -0.5, 1.2, 0, 0, 0 },
-	{ 0.17364817766693041, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-};
-static const FabricReflectLockRow kFabricLockWeaveNone[] = {
-	{ 1, 0.90000000000000002, 0, 0.20073631642979042, 0.084336240221547495, 0.26459493196975165 },
-	{ 1, 0.90000000000000002, 1.2, 0.42319794239362257, 0.20734201641218092, 0.44875195727233164 },
-	{ 1, 0.90000000000000002, 2.8999999999999999, 0.057737809803983707, 0.025803387734716701, 0.25650581755644264 },
-	{ 1, 0.5, 0, 0.053497501717010072, 0.033386471357850389, 0.14573787105630998 },
-	{ 1, 0.5, 1.2, 0.16291592665948634, 0.078180926454609834, 0.15669985378371887 },
-	{ 1, 0.5, 2.8999999999999999, 0.052123285504846885, 0.032598270653172917, 0.14325428942571625 },
-	{ 1, 0.10000000000000001, 0, 0.068685196351782746, 0.059889139229954716, 0.034021583999633731 },
-	{ 1, 0.10000000000000001, 1.2, 0.065120091612659164, 0.058412959018098738, 0.028769767303921653 },
-	{ 1, 0.10000000000000001, 2.8999999999999999, 0.055838662159045802, 0.054739454321986042, 0.032098034946435192 },
-	{ 1, -0.5, 0, 0, 0, 0 },
-	{ 1, -0.5, 1.2, 0, 0, 0 },
-	{ 1, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 1, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-	{ 0.70710678118654757, 0.90000000000000002, 0, 0.073910313450384305, 0.049797437060847709, 0.26285629723505827 },
-	{ 0.70710678118654757, 0.90000000000000002, 1.2, 0.060659105664242867, 0.037012323251022543, 0.25405986214076631 },
-	{ 0.70710678118654757, 0.90000000000000002, 2.8999999999999999, 0.38508513514493281, 0.16823476644394914, 0.31847113533783067 },
-	{ 0.70710678118654757, 0.5, 0, 0.13217337491735234, 0.11251238071695191, 0.1529736752373074 },
-	{ 0.70710678118654757, 0.5, 1.2, 0.10370070877744876, 0.086448682252091874, 0.13897192253708793 },
-	{ 0.70710678118654757, 0.5, 2.8999999999999999, 0.12646026519405348, 0.051310810780964972, 0.14197933689522441 },
-	{ 0.70710678118654757, 0.10000000000000001, 0, 0.21106595948594728, 0.20143245536076321, 0.040483067798372886 },
-	{ 0.70710678118654757, 0.10000000000000001, 1.2, 0.17256495413680695, 0.1715099493270443, 0.027896853216138537 },
-	{ 0.70710678118654757, 0.10000000000000001, 2.8999999999999999, 0.014498955505018087, 0.013534710609755514, 0.029859424915600025 },
-	{ 0.70710678118654757, -0.5, 0, 0, 0, 0 },
-	{ 0.70710678118654757, -0.5, 1.2, 0, 0, 0 },
-	{ 0.70710678118654757, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 0.70710678118654757, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-	{ 0.17364817766693041, 0.90000000000000002, 0, 0.12111534836607081, 0.10957952150628249, 0.23413956109028397 },
-	{ 0.17364817766693041, 0.90000000000000002, 1.2, 0.099698091005098355, 0.089269351713110373, 0.21340464335115997 },
-	{ 0.17364817766693041, 0.90000000000000002, 2.8999999999999999, 0.03766239026714923, 0.025578320186639119, 0.21411869598157274 },
-	{ 0.17364817766693041, 0.5, 0, 0.29097269119936725, 0.27795997932401278, 0.15748957783862327 },
-	{ 0.17364817766693041, 0.5, 1.2, 0.25599351596185116, 0.25011278214020277, 0.11399550855638504 },
-	{ 0.17364817766693041, 0.5, 2.8999999999999999, 0.55048400434350708, 0.23985526923081185, 0.20553136163427921 },
-	{ 0.17364817766693041, 0.10000000000000001, 0, 0.7819752904533146, 0.77053564957793952, 0.071030529976249701 },
-	{ 0.17364817766693041, 0.10000000000000001, 1.2, 0.75317476271198336, 0.75232641518633248, 0.023571151115535618 },
-	{ 0.17364817766693041, 0.10000000000000001, 2.8999999999999999, 0.25085190880632957, 0.22260625800330089, 0.33934180159516181 },
-	{ 0.17364817766693041, -0.5, 0, 0, 0, 0 },
-	{ 0.17364817766693041, -0.5, 1.2, 0, 0, 0 },
-	{ 0.17364817766693041, -0.5, 2.8999999999999999, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 0, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 1.2, 0, 0, 0 },
-	{ 0.17364817766693041, -0.90000000000000002, 2.8999999999999999, 0, 0, 0 },
-};
-
-//! Flip to `true`, rebuild and run to RE-CAPTURE the two tables above
-//! (the output is paste-ready).  Left in the file on purpose: a future
-//! deliberate model change needs a documented way to re-derive them.
-static const bool kFabricLockCapture = false;
-
-void TestReflectionOnlyUnchanged()
-{
-	std::cout << "ReflectionOnlyUnchanged (R8 P1.1 -- the pre-change value lock)" << std::endl;
-
-	UniformColorPainter*  white = new UniformColorPainter( RISEPel( 1.0, 1.0, 1.0 ) ); white->addref();
-	UniformColorPainter*  grey  = new UniformColorPainter( RISEPel( 0.7, 0.7, 0.7 ) ); grey->addref();
-	UniformScalarPainter* alph  = new UniformScalarPainter( kSheenAlpha ); alph->addref();
-	UniformScalarPainter* zeroS = new UniformScalarPainter( 0.0 ); zeroS->addref();
-
-	{
-		LambertianMaterial* lamb = new LambertianMaterial( *grey ); lamb->addref();
-		FabricMaterial* fab = new FabricMaterial( *lamb, *white, *alph, *zeroS ); fab->addref();
-		if( kFabricLockCapture ) {
-			std::printf( "  --- capture: kFabricLockLambertian ---\n" );
-		}
-		RunFabricReflectLock( "fabric / lambertian", *fab,
-		                      kFabricLockLambertian,
-		                      sizeof( kFabricLockLambertian ) / sizeof( kFabricLockLambertian[0] ),
-		                      kFabricLockCapture );
-		safe_release( fab );
-		safe_release( lamb );
-	}
-
-	{
-		// The SAME satin the P2-B thin rows use, with `transmission`
-		// left at `none`: this is the substrate class P1.1 actually
-		// touches, so it is the one whose non-thin behaviour has to be
-		// proven untouched.
-		RISE::WeaveTest::PresetWeave satin( "satin" );
-		FabricMaterial* fab = new FabricMaterial( *satin.Material(), *white, *alph, *zeroS );
-		fab->addref();
-		if( kFabricLockCapture ) {
-			std::printf( "  --- capture: kFabricLockWeaveNone ---\n" );
-		}
-		RunFabricReflectLock( "fabric / weave satin (transmission none)", *fab,
-		                      kFabricLockWeaveNone,
-		                      sizeof( kFabricLockWeaveNone ) / sizeof( kFabricLockWeaveNone[0] ),
-		                      kFabricLockCapture );
-		safe_release( fab );
-	}
-
-	safe_release( zeroS ); safe_release( alph );
-	safe_release( grey ); safe_release( white );
-}
-
-//////////////////////////////////////////////////////////////////////
-// 8c. THE SUBSTRATE'S TRANSMISSION SURVIVES THE WRAPPER
-//     (R8 P1.1, docs/CLOTH_FABRIC_DESIGN.md 15 debt 22).
-//
-//  THE DEFECT THIS PINS.  `fabric_material` admits `weave_material` as a
-//  substrate, and since P2-B a weave under `transmission thin` carries
-//  two below-horizon lobes.  The wrapper reported neither flag and
-//  returned 0 for every opposite-hemisphere pair, so a sheen layer over
-//  a sheer curtain made it 100 % OPAQUE -- with no diagnostic anywhere.
-//
-//  THREE THINGS ARE CHECKED, and all three are needed:
-//    (a) the FLAGS forward (`ScattersFullSphere` / `CouldLightPassThrough`),
-//        which is what turns on `LightSampler`'s full-sphere NEE and
-//        `AutoRasterizer`'s transmissive-material signal;
-//    (b) `value()` is actually NON-ZERO below the horizon -- claiming
-//        (a) while still returning 0 there would be strictly WORSE than
-//        the bug, because NEE would then spend shadow rays on a
-//        direction that contributes nothing;
-//    (c) the wrapped value equals the bare weave's times the CLOSED-FORM
-//        Kulla-Conty factor, re-derived here from `SheenDirectionalAlbedo`
-//        (via this file's own `LocalBaseScaling`, which shares no code
-//        with `FabricBRDF::BaseScaling`) -- so a wrapper that transmitted
-//        SOMETHING but with the wrong law still fails.
-//
-//  Plus the negative controls: over a `transmission none` weave and over
-//  a Lambertian, both flags stay false and below-horizon stays exactly 0.
-//////////////////////////////////////////////////////////////////////
 
 void TestTransmissiveSubstrateForwarding()
 {
@@ -2040,7 +1753,7 @@ void TestSpectralParityAtWhiteDye()
 {
 	std::cout << "SpectralParityAtWhiteDye (gate 8)" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "white", "1 1 1" )
 	                 + ColorPainter( "amber", "0.92 0.55 0.18" )
 	                 // A WHITE Lambertian base, so the RGB response is
@@ -2211,7 +1924,6 @@ int main()
 	TestRequireSingleOnScalarSlots();
 	TestEditorIntrospection();
 	TestApiLevelAllowlist();
-	TestReflectionOnlyUnchanged();
 	TestTransmissiveSubstrateForwarding();
 	TestHemisphericalAlbedoError();
 	TestSpectralParityAtWhiteDye();

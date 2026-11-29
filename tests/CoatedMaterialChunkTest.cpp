@@ -331,7 +331,7 @@ void TestAllowlistAccepts()
 
 	// lambertian
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
 		                 + CoatedMat( "wet", "base" );
@@ -342,7 +342,7 @@ void TestAllowlistAccepts()
 
 	// orennayar
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + "orennayar_material\n{\n\tname\tbase\n\treflectance\tpnt\n\troughness\t0.4\n}\n"
 		                 + CoatedMat( "wet", "base" );
@@ -353,7 +353,7 @@ void TestAllowlistAccepts()
 
 	// ggx
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pd", "0.6 0.4 0.3" ) + ColorPainter( "ps", "0.04 0.04 0.04" )
 		                 + "ggx_material\n{\n\tname\tbase\n\trd\tpd\n\trs\tps\n"
 		                   "\talphax\t0.2\n\talphay\t0.2\n\tior\t1.5\n\textinction\t0.0\n}\n"
@@ -367,7 +367,7 @@ void TestAllowlistAccepts()
 	// ggx_material at scene-build time, which is the whole reason the
 	// allowlist needs no separate case for it.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pbase", "0.6 0.4 0.3" )
 		                 + "pbr_metallic_roughness_material\n{\n\tname\tbase\n"
 		                   "\tbase_color\tpbase\n\tmetallic\t0.0\n\troughness\t0.4\n}\n"
@@ -381,7 +381,7 @@ void TestAllowlistAccepts()
 	// (waxed canvas), the design's own named example.  This was refused
 	// outright before DL-23 widened the allowlist.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "inner", "pnt" )
 		                 + "fabric_material\n{\n\tname\tbase\n\tfabric\tcotton\n\tbase\tinner\n}\n"
@@ -395,7 +395,7 @@ void TestAllowlistAccepts()
 	// (a varnished basket weave), reachable without going through
 	// fabric_material at all.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string body = "weave_material\n{\n\tname\tbase\n\tfabric\tlinen\n}\n"
 		                 + CoatedMat( "wet", "base" );
 		ParseBodyInto( "acc_weave", body, *job );
@@ -410,7 +410,7 @@ void TestAllowlistRefusals()
 
 	// (a) base never registered
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = CoatedMat( "wet", "nosuchmaterial" );
 		ParseBodyCapturing( "ref_missing", body, *job, out );
@@ -423,7 +423,7 @@ void TestAllowlistRefusals()
 	// (b) luminaire base -- refused even though its SCATTERING class
 	//     (lambertian) is on the list.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.6 0.6" )
 		                 + LambertianMat( "inner", "pnt" )
@@ -441,7 +441,7 @@ void TestAllowlistRefusals()
 
 	// (c) base with no BSDF/SPF at all
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ScalarPainter( "tau", 1.0 )
 		                 + "dielectric_material\n{\n\tname\tbase\n\ttau\ttau\n\tior\t1.5\n"
@@ -456,7 +456,7 @@ void TestAllowlistRefusals()
 
 	// (d) supported PIPE, unsupported CLASS
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.5 0.5 0.5" )
 		                 + "cooktorrance_material\n{\n\tname\tbase\n\trd\tpnt\n\trs\tpnt\n"
@@ -473,7 +473,7 @@ void TestAllowlistRefusals()
 	//     too, which matters because a coated stack would otherwise
 	//     compound recycling series with no depth bound.
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 		                 + LambertianMat( "base", "pnt" )
@@ -721,7 +721,7 @@ void TestCoatTintDefault()
 {
 	std::cout << "CoatTintDefault" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 	                 + ColorPainter( "white", "1 1 1" )
 	                 + ColorPainter( "black", "0 0 0" )
@@ -779,7 +779,7 @@ void TestUntintedIsClearSpectrally()
 {
 	std::cout << "UntintedIsClearSpectrally" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt",   "0.6 0.4 0.3" )
 	                 + ColorPainter( "white", "1 1 1" )
 	                 + ColorPainter( "amber", "0.92 0.55 0.18" )
@@ -833,7 +833,7 @@ void TestDescriptorDefaultsRoundTrip()
 {
 	std::cout << "DescriptorDefaultsRoundTrip" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 	                 + LambertianMat( "base", "pnt" )
 	                 + CoatedMat( "defaults", "base" )
@@ -864,7 +864,7 @@ void TestRequireSingleOnScalarSlots()
 
 	for( const char* slot : slots )
 	{
-		IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+		IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 		std::string out;
 		std::ostringstream chunk;
 		chunk << "coated_material\n{\n\tname\twet\n\tbase\tbase\n\t"
@@ -889,7 +889,7 @@ void TestSlotsReachTheModel()
 {
 	std::cout << "SlotsReachTheModel" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 	                 + LambertianMat( "base", "pnt" )
 	                 + ScalarPainter( "zero", 0.0 )
@@ -937,7 +937,7 @@ void TestCoverageIsLinear()
 {
 	std::cout << "CoverageIsLinear" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt", "0.62 0.30 0.20" )
 	                 + LambertianMat( "base", "pnt" )
 	                 + CoatedMat( "c000", "base", "0.0" )
@@ -991,7 +991,7 @@ void TestEditorIntrospection()
 {
 	std::cout << "EditorIntrospection" << std::endl;
 
-	IJobPriv* job = 0; RISE_CreateJob( (IJob**)&job );
+	IJobPriv* job = 0; RISE_CreateJobPriv( &job );
 	std::string body = ColorPainter( "pnt", "0.6 0.4 0.3" )
 	                 + LambertianMat( "base", "pnt" )
 	                 + ScalarPainter( "half", 0.5 )

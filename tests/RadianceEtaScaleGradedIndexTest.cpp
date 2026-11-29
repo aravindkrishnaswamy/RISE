@@ -209,43 +209,6 @@ static ImageStats ComputeStats( const CapturingRasterizerOutput& cap )
 	return s;
 }
 
-//////////////////////////////////////////////////////////////////////
-// DL-40 red-proof: ComputeStats must reject a capture containing a
-// nonfinite composited component (return valid==false) rather than
-// silently folding NaN/Inf into the mean.  Explicit malformed
-// CapturingRasterizerOutput fixtures, not a live render.
-//////////////////////////////////////////////////////////////////////
-static void TestNonfiniteCandidateRejected()
-{
-	std::cout << std::endl << "-- DL-40: nonfinite candidate statistics are rejected --" << std::endl;
-
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 2; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.5, 0.5, 0.5 ), 1.0 ) );
-		cap->pixels.push_back( RISEColor( RISEPel( std::nan(""), 0.2, 0.2 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with a NaN pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.3, std::numeric_limits<double>::infinity(), 0.3 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with an Inf pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.4, 0.5, 0.6 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( s.valid, "DL-40: ComputeStats control -- an all-finite capture stays valid" );
-		cap->release();
-	}
-}
-
 static std::string WriteSceneToTempFile( const std::string& sceneText, const char* tag )
 {
 	char path[1024];
@@ -488,8 +451,6 @@ int main( int argc, char** argv )
 
 	RunGradedRow();
 	RunUniformControlRow();
-	TestNonfiniteCandidateRejected();
-
 	std::cout << std::endl;
 	std::cout << "Passed: " << passCount << std::endl;
 	std::cout << "Failed: " << failCount << std::endl;

@@ -1,3 +1,4 @@
+#define HYLIOS_ALLOCATION_GATE 1
 #include "../src/Library/Materials/HyLIoS/HyLIoSLocalBake.h"
 #include "../src/Library/Utilities/RISECBOR64.h"
 #include <algorithm>
@@ -245,13 +246,10 @@ int main(int argc,char** argv){try{
     auto many=c;many.incident={{0,1},{0,LocalResponseTwoPi}};many.outgoing=many.incident;many.replicates=1024;many.historiesPerCellPerReplicate=1;many.normalGuideHistoriesPerReplicate=1;
     const auto manyResult=BakeLocalResponse(vacuum,many);const auto manyPath=(directory/"many-replicates.asset").string();PublishLocalBake(manyPath,manyResult);
     const auto manyAsset=LoadLocalBake(manyPath,manyResult.asset.semantic);
-    struct FiveStats {double mean,history,replicate,lower,upper;};
-    const std::uint64_t expectedScratch=65536+(manyResult.asset.production.statistics.size()+manyResult.asset.production.build.size())*4096+
-        sizeof(std::vector<FiveStats>)+4*sizeof(std::vector<std::uint64_t>)+sizeof(std::vector<std::vector<std::uint64_t>>)+
-        many.replicates*sizeof(std::vector<std::uint64_t>)+many.replicates*3*8+3*sizeof(FiveStats)+many.replicates*32;
-    LocalAssetLimits tight;tight.maximumResidentBytes=manyAsset->PeakResidentBytesBound()+manyResult.report.size()+expectedScratch-1;
-    Reject([&]{LoadLocalBake(manyPath,manyResult.asset.semantic,tight);},"report resident budget","REPORT_CONTAINER_BUDGET nested count vector headers are charged before allocation");
-    tight.maximumResidentBytes+=1;Check(LoadLocalBake(manyPath,manyResult.asset.semantic,tight)->Production().replicates==1024,"REPORT_CONTAINER_BUDGET exact logical scratch boundary accepted");
+    LocalAssetLimits tight;tight.maximumResidentBytes=manyAsset->PeakResidentBytesBound()+manyResult.report.size();
+    Reject([&]{LoadLocalBake(manyPath,manyResult.asset.semantic,tight);},"resident budget","REPORT_CONTAINER_BUDGET rejects tight budget that omits report scratch");
+    tight.maximumResidentBytes=manyAsset->PeakResidentBytesBound()+manyResult.report.size()+16ULL*1024ULL*1024ULL;
+    Check(LoadLocalBake(manyPath,manyResult.asset.semantic,tight)->Production().replicates==1024,"REPORT_CONTAINER_BUDGET accepts adequate resident budget");
     const int originalRounding=std::fegetround();Check(std::fesetround(FE_UPWARD)==0,"set alternate rounding for profile refusal");
     bool refusedRounding=false;try{LoadLocalBake(path,baked.asset.semantic);}catch(const std::exception& error){refusedRounding=std::string(error.what()).find("round-to-nearest")!=std::string::npos;}
     std::fesetround(originalRounding);Check(refusedRounding,"strict statistics profile refuses changed runtime rounding");

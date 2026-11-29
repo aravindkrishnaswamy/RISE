@@ -134,7 +134,7 @@ Fresnel event. Actual scene rays still null-pass rejected surfaces normally.
   cost at small p, actual mirror transport, requested-mode equivalence, RGB/NM,
   and unrelated-live-material isolation.
 - `AlphaSubsurfaceEndpointTest`: paired geometric proposals and endpoint coverage.
-- `GLTFAlphaImportTest`, `BlenderBridgeAlphaTest`: real textured glTF alpha,
+- `GLTFAlphaImportTest`, `BlenderBridgeRenderRuntimeTest` (Alpha sub-suite): real textured glTF alpha,
   cutoff/default/OPAQUE behavior and bridge legacy/modern cutout rendering.
 - `LegacyPhotonTransportTest`: accepted global/caustic RGB/NM deposited incident
   flux retains one receiver-coverage factor.

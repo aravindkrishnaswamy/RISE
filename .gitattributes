@@ -4,3 +4,15 @@
 # Curated scene evidence preserves the exact generator bytes, including its
 # terminating blank line, because the recorded SHA-256 covers those bytes.
 evals/results/**/*.RISEscene whitespace=-blank-at-eof
+
+# synthetic_manifest.json records SHA-256 digests of the LF bytes of these
+# fixtures, and generate_fire_gas_opacity_record.py --check compares the
+# generated LF bytes of the output table directly against disk.
+tests/fixtures/fire_gas_opacity/** text eol=lf
+docs/data/fire_gas_opacity_synthetic_v1.json text eol=lf
+# The generator records a SHA-256 of its own source inventory (generator_identity).
+tools/generate_fire_gas_opacity_record.py text eol=lf
+tools/fire_gas_opacity.py text eol=lf
+tools/fire_gas_opacity_native.py text eol=lf
+tools/fire_gas_opacity_native.cpp text eol=lf
+tools/build_fire_gas_opacity_native.py text eol=lf

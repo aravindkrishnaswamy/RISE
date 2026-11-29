@@ -537,7 +537,7 @@ Order by risk, lowest first:
   `SSSExteriorIndexInvarianceTest`, `SubsurfaceScatteringSpectralTest`,
   `RayCasterVolumeAbsorptionTest`, `RayCasterEnvEscapeMISTest`,
   `GradedIndexInteriorFactorTest` (row M), `RefractiveRadianceScalingTest`,
-  `CSGNullGeometryLuminaireCrashTest`, `BlenderBridgeAlphaTest`,
+  `CSGNullGeometryLuminaireCrashTest`, `BlenderBridgeRenderRuntimeTest`,
   `SceneEditorSuggestionsTest`, `EnvironmentEditTest`, `OIDNAutoDeterminismTest`,
   `PixelCenterConventionTest`, `ReliefBidirectionalConsistencyTest`,
   `DoubleSidedEmitterTest`, `AgentFrameStoreIsolationTest`, `SMSLegacyModeTest`.

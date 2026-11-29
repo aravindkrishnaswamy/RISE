@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <utility>
+#include <vector>
 
 using namespace RISE;
 
@@ -980,11 +981,13 @@ bool RISECBOR64::SHA256StreamHex( std::istream& input, std::string& digest )
 {
 	digest.clear();
 	SHA256 sha;
-	unsigned char buffer[1024u*1024u];
+	// Heap storage: a 1 MiB stack array overflows the 1 MiB default main-thread
+	// stack on Windows (callers include main-thread asset bakes and loads).
+	std::vector<unsigned char> buffer(1024u*1024u);
 	while( input ) {
-		input.read(reinterpret_cast<char*>(buffer),sizeof(buffer));
+		input.read(reinterpret_cast<char*>(buffer.data()),static_cast<std::streamsize>(buffer.size()));
 		const std::streamsize count = input.gcount();
-		if( count > 0 ) sha.Update(buffer,static_cast<std::size_t>(count));
+		if( count > 0 ) sha.Update(buffer.data(),static_cast<std::size_t>(count));
 	}
 	if( !input.eof() ) return false;
 	unsigned char bytes[32];

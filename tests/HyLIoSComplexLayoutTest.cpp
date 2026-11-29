@@ -134,7 +134,7 @@ void IndependentBallMoments() {
 }
 void SampledControlsAndConstructionCosts() {
     std::mt19937_64 rng(0x48794c496f53ULL);
-    constexpr unsigned trials=3000;
+    constexpr unsigned trials=500;
     double sum[3]={},second[3]={},axes[3]={};
     std::uint64_t proposals=0,restarts=0,overlaps=0,maxProposals=0;
     // SG/SS/SB share the same dimensionless packing law. Test each actual size

@@ -26,6 +26,7 @@
 #include <iostream>
 #include <string>
 #include <fstream>
+#include "TestTempDir.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -228,7 +229,7 @@ int main()
 	using Cat = SceneEditController::Category;
 	using Tool = SceneEditController::Tool;
 	std::cout << "CstSliceThreeExpansionTest" << std::endl;
-	const char* tmp = "cst_s3_exp.RISEscene";
+	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "cst_s3_exp.RISEscene" ); const char* tmp = tmp_path_.c_str();
 	{ std::ofstream o( tmp ); o << SCENE; }
 
 	// ---- L1: a light edit is CST-routed -> takes effect, persists, survives a material D2 ----
@@ -273,7 +274,7 @@ int main()
 	// ---- C1: a CAMERA edit on an UNNAMED camera (exercises the resolve-by-position fallback) survives a
 	//      material D2 -- the camera data-loss closure ----
 	{
-		const char* tc = "cst_s3_cam.RISEscene";
+		const std::string tc_path_ = RISE::TestSupport::ScratchPath( "cst_s3_cam.RISEscene" ); const char* tc = tc_path_.c_str();
 		{ std::ofstream o( tc );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -302,7 +303,7 @@ int main()
 	// ---- OB: object BINDING edits (material / geometry / shadow flags) are CST-routed -> take effect,
 	//      PERSIST to the Document, and SURVIVE a subsequent material-edit D2 (data-loss closure) ----
 	{
-		const char* tb = "cst_s3_objbind.RISEscene";
+		const std::string tb_path_ = RISE::TestSupport::ScratchPath( "cst_s3_objbind.RISEscene" ); const char* tb = tb_path_.c_str();
 		{ std::ofstream o( tb );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -355,7 +356,7 @@ int main()
 	//      effect, and SURVIVE a subsequent material-edit D2 (data-loss closure for transforms).  The authored
 	//      object carries an `orientation` so the commit exercises the strip of the now-dead component params. ----
 	{
-		const char* tx = "cst_s3_objxform.RISEscene";
+		const std::string tx_path_ = RISE::TestSupport::ScratchPath( "cst_s3_objxform.RISEscene" ); const char* tx = tx_path_.c_str();
 		{ std::ofstream o( tx );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -400,7 +401,7 @@ int main()
 	//      absolute partial override mask the edit on re-derive; loose `_object` resolution would instead see two
 	//      chunks and refuse as ambiguous. ----
 	{
-		const char* tv = "cst_s3_objoverride.RISEscene";
+		const std::string tv_path_ = RISE::TestSupport::ScratchPath( "cst_s3_objoverride.RISEscene" ); const char* tv = tv_path_.c_str();
 		{ std::ofstream o( tv );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -431,7 +432,7 @@ int main()
 	// ---- MD: a MEDIUM absorption edit is CST-routed -> takes effect and SURVIVES a material D2 (data-loss
 	//      closure for absorption/scattering; emission stays transient -- no chunk param). ----
 	{
-		const char* tm = "cst_s3_medium.RISEscene";
+		const std::string tm_path_ = RISE::TestSupport::ScratchPath( "cst_s3_medium.RISEscene" ); const char* tm = tm_path_.c_str();
 		{ std::ofstream o( tm );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -458,7 +459,7 @@ int main()
 	// ---- CD: a CAMERA DRAG (orbit gesture) commits the NET pose to the CST at drag-end and SURVIVES a
 	//      material D2 (data-loss closure for camera drags -- the pose params, not just panel SetCameraProperty). ----
 	{
-		const char* tc = "cst_s3_camdrag.RISEscene";
+		const std::string tc_path_ = RISE::TestSupport::ScratchPath( "cst_s3_camdrag.RISEscene" ); const char* tc = tc_path_.c_str();
 		{ std::ofstream o( tc );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -494,7 +495,7 @@ int main()
 	//      later D2); REDO re-inserts it.  Closes the round-5 data-loss for camera clones (CloneActiveCamera used to
 	//      register the live camera but never record it in the CST).  The variant scene makes material edits take D2. ----
 	{
-		const char* tk = "cst_s3_camclone.RISEscene";
+		const std::string tk_path_ = RISE::TestSupport::ScratchPath( "cst_s3_camclone.RISEscene" ); const char* tk = tk_path_.c_str();
 		{ std::ofstream o( tk );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"                                    // declares a variant -> material edits take D2
@@ -541,7 +542,7 @@ int main()
 
 		// (4) UNDO + (5) REDO on a fresh load (so the history is the single clone op).  Re-clone, then exercise undo/redo.
 		{
-			const char* tk2 = "cst_s3_camclone2.RISEscene";
+			const std::string tk2_path_ = RISE::TestSupport::ScratchPath( "cst_s3_camclone2.RISEscene" ); const char* tk2 = tk2_path_.c_str();
 			{ std::ofstream o( tk2 );
 			  o << "RISE ASCII SCENE 7\n"
 			       "scene_variant\n{\nname night\n}\n"
@@ -578,7 +579,7 @@ int main()
 		//     FRESH load with NO intervening edit (an intervening edit clears the redo stack).  Then a material D2
 		//     must KEEP the redone clone (proves redo re-inserted the chunk into the Document, not just the live cam).
 		{
-			const char* tk3 = "cst_s3_camclone3.RISEscene";
+			const std::string tk3_path_ = RISE::TestSupport::ScratchPath( "cst_s3_camclone3.RISEscene" ); const char* tk3 = tk3_path_.c_str();
 			{ std::ofstream o( tk3 );
 			  o << "RISE ASCII SCENE 7\n"
 			       "scene_variant\n{\nname night\n}\n"
@@ -621,7 +622,7 @@ int main()
 	//      already correct, so it PASSES as written.  (chunkText for ApplyCstInsertCameraChunk is a bare
 	//      `<keyword> { ... }` with no trailing newline, exactly what BuildCameraChunkText emits.) ----
 	{
-		const char* tk = "cst_s3_caminsmid.RISEscene";
+		const std::string tk_path_ = RISE::TestSupport::ScratchPath( "cst_s3_caminsmid.RISEscene" ); const char* tk = tk_path_.c_str();
 		{ std::ofstream o( tk );
 		  o << "RISE ASCII SCENE 7\n"
 		       "film\n{\nwidth 64\nheight 64\n}\n"
@@ -675,7 +676,7 @@ int main()
 	//      param) must be REFUSED on a CST scene, not applied-live-then-silently-lost.  csg_object's transform
 	//      cannot be committed to the CST via `matrix`, so the editor refuses the edit up front (no divergence). ----
 	{
-		const char* tg = "cst_s3_csg.RISEscene";
+		const std::string tg_path_ = RISE::TestSupport::ScratchPath( "cst_s3_csg.RISEscene" ); const char* tg = tg_path_.c_str();
 		{ std::ofstream o( tg );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"
@@ -1423,7 +1424,7 @@ int main()
 	//      `if( mHasViewportFit ) ScaleFilmToFit(...)` re-apply at the two D2 tails in Job.cpp and the two
 	//      "STILL FIT after D2" asserts below revert to 1920 and FAIL.
 	{
-		const char* tvf = "cst_s3_vfit.RISEscene";
+		const std::string tvf_path_ = RISE::TestSupport::ScratchPath( "cst_s3_vfit.RISEscene" ); const char* tvf = tvf_path_.c_str();
 		{ std::ofstream o( tvf );
 		  o << "RISE ASCII SCENE 7\n"
 		       "scene_variant\n{\nname night\n}\n"                       // variant -> material edits take D2 + enables RederiveCstWithVariant

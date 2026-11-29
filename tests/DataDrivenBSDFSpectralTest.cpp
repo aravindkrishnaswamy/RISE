@@ -53,6 +53,7 @@
 #include "../src/Library/Utilities/Color/Color.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
 #include "../src/Library/Materials/DataDrivenBSDF.h"
+#include "TestTempDir.h"
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -120,7 +121,8 @@ namespace
 	void TestRedUplift()
 	{
 		std::cout << "--- Test 1: spectral valueNM uplift (non-zero + chroma) ---\n";
-		const char* kPath = "datadriven_nm_red_tmp.bdf";
+		const std::string pathStr = RISE::TestSupport::ScratchPath( "datadriven_nm_red_tmp.bdf" );
+		const char* kPath = pathStr.c_str();
 		// Two patches, both pure RED.
 		const double patches[] = {
 			0.00, 0.05, 0.8, 0.1, 0.1,
@@ -176,7 +178,8 @@ namespace
 	void TestNonNegativeOvershoot()
 	{
 		std::cout << "\n--- Test 2: value()/valueNM non-negative under Catmull-Rom overshoot ---\n";
-		const char* kPath = "datadriven_nm_overshoot_tmp.bdf";
+		const std::string pathStr = RISE::TestSupport::ScratchPath( "datadriven_nm_overshoot_tmp.bdf" );
+		const char* kPath = pathStr.c_str();
 		// FOUR patches BRIGHT,DARK,DARK,BRIGHT (0.9,0,0,0.9) at spread angles.
 		// Catmull-Rom UNDERSHOOTS below zero across the middle DARK,DARK pair:
 		// the bright outer neighbors give the two zero control points tangents

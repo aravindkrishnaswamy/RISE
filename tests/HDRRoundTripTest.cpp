@@ -18,7 +18,7 @@
 // Skips when NO_EXR_SUPPORT is set; the test is meant for builds
 // where OpenEXR is wired in (every supported platform after Landing 1).
 
-#include <cassert>
+#include <cstdio>
 #include <cmath>
 #include <iostream>
 
@@ -37,6 +37,17 @@ int main()
 #include "../src/Library/RasterImages/EXRCompression.h"
 #include "../src/Library/Interfaces/IRasterImageWriter.h"
 #include "../src/Library/Interfaces/IRasterImageReader.h"
+
+namespace {
+int gAssertFailures = 0;
+void TestAssert(bool cond, const char* expr, int line) {
+    if (!cond) {
+        ++gAssertFailures;
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+    }
+}
+}
+#define TEST_CHECK(cond) TestAssert(static_cast<bool>(cond), #cond, __LINE__)
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -121,7 +132,7 @@ static void TestPIZRoundTrip()
         const bool wok = RISE_API_CreateEXRWriter(
             &writer, *buf, eColorSpace_ROMMRGB_Linear,
             eExrCompression_Piz, /*with_alpha*/ true );
-        assert( wok );
+        TEST_CHECK( wok );
         src->DumpImage( writer );
         safe_release( writer );
     }
@@ -131,12 +142,12 @@ static void TestPIZRoundTrip()
     {
         IRasterImageReader* reader = 0;
         const bool rok = RISE_API_CreateEXRReader( &reader, *buf, eColorSpace_ROMMRGB_Linear );
-        assert( rok );
+        TEST_CHECK( rok );
         unsigned int w = 0, h = 0;
         const bool ok = reader->BeginRead( w, h );
-        assert( ok );
-        assert( w == SyntheticImage::W );
-        assert( h == SyntheticImage::H );
+        TEST_CHECK( ok );
+        TEST_CHECK( w == SyntheticImage::W );
+        TEST_CHECK( h == SyntheticImage::H );
 
         for( unsigned int y = 0; y < h; ++y ) {
             for( unsigned int x = 0; x < w; ++x ) {
@@ -150,7 +161,7 @@ static void TestPIZRoundTrip()
                               << "got (" << got.base.r << "," << got.base.g << "," << got.base.b << ")"
                               << " want (" << want.base.r << "," << want.base.g << "," << want.base.b << ")"
                               << std::endl;
-                    assert( false );
+                    TEST_CHECK( false );
                 }
             }
         }
@@ -173,7 +184,7 @@ static void RoundTripWithCompression( EXR_COMPRESSION compression, const char* l
         IRasterImageWriter* writer = 0;
         const bool wok = RISE_API_CreateEXRWriter(
             &writer, *buf, eColorSpace_ROMMRGB_Linear, compression, true );
-        assert( wok );
+        TEST_CHECK( wok );
         src->DumpImage( writer );
         safe_release( writer );
     }
@@ -182,17 +193,17 @@ static void RoundTripWithCompression( EXR_COMPRESSION compression, const char* l
     {
         IRasterImageReader* reader = 0;
         const bool rok = RISE_API_CreateEXRReader( &reader, *buf, eColorSpace_ROMMRGB_Linear );
-        assert( rok );
+        TEST_CHECK( rok );
         unsigned int w = 0, h = 0;
         const bool ok = reader->BeginRead( w, h );
-        assert( ok );
+        TEST_CHECK( ok );
         for( unsigned int y = 0; y < h; ++y ) {
             for( unsigned int x = 0; x < w; ++x ) {
                 RISEColor got;
                 reader->ReadColor( got, x, y );
-                assert( ApproxEqual( got.base.r, src->pixels[y][x].base.r ) );
-                assert( ApproxEqual( got.base.g, src->pixels[y][x].base.g ) );
-                assert( ApproxEqual( got.base.b, src->pixels[y][x].base.b ) );
+                TEST_CHECK( ApproxEqual( got.base.r, src->pixels[y][x].base.r ) );
+                TEST_CHECK( ApproxEqual( got.base.g, src->pixels[y][x].base.g ) );
+                TEST_CHECK( ApproxEqual( got.base.b, src->pixels[y][x].base.b ) );
             }
         }
         reader->EndRead();
@@ -220,7 +231,7 @@ int main()
             IRasterImageWriter* writer = 0;
             const bool wok = RISE_API_CreateEXRWriter(
                 &writer, *buf, eColorSpace_ROMMRGB_Linear, eExrCompression_Dwaa, true );
-            assert( wok );
+            TEST_CHECK( wok );
             src->DumpImage( writer );
             safe_release( writer );
         }
@@ -228,12 +239,12 @@ int main()
         {
             IRasterImageReader* reader = 0;
             const bool rok = RISE_API_CreateEXRReader( &reader, *buf, eColorSpace_ROMMRGB_Linear );
-            assert( rok );
+            TEST_CHECK( rok );
             unsigned int w = 0, h = 0;
             const bool ok = reader->BeginRead( w, h );
-            assert( ok );
-            assert( w == SyntheticImage::W );
-            assert( h == SyntheticImage::H );
+            TEST_CHECK( ok );
+            TEST_CHECK( w == SyntheticImage::W );
+            TEST_CHECK( h == SyntheticImage::H );
             // Don't compare values — DWAA is lossy.  Just drain.
             for( unsigned int y = 0; y < h; ++y ) {
                 for( unsigned int x = 0; x < w; ++x ) {
@@ -249,7 +260,7 @@ int main()
         std::cout << "  Passed!" << std::endl;
     }
     std::cout << "All HDR round-trip tests passed!" << std::endl;
-    return 0;
+    return gAssertFailures ? 1 : 0;
 }
 
 #endif // NO_EXR_SUPPORT

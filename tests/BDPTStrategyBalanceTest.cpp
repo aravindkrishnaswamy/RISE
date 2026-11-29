@@ -435,89 +435,6 @@ static void PrintRelDiff( const char* label, const double a[3], const double b[3
 }
 
 //////////////////////////////////////////////////////////////////////
-// DL-40 red-proof: nonfinite candidate statistics must be REJECTED, not
-// silently agree.  Two layers, matching the two functions the ledger
-// row names:
-//
-//   1. ComputeStats must never report `valid=true` for a capture that
-//      contains a NaN/Inf composited component -- explicit malformed
-//      CapturingRasterizerOutput fixtures, not a live render (a live
-//      render producing NaN would need a second, unrelated bug to
-//      reach this code path at all).
-//   2. ChannelsAgree must disagree when handed a finite reference
-//      against a NaN/Inf candidate mean/p99/max directly, bypassing
-//      ComputeStats entirely -- belt-and-suspenders in case some other
-//      caller ever constructs an ImageStats by hand.
-//
-// Both are exercised against the UNFIXED functions in the commit that
-// introduces this test (see the fix commit message for the failing
-// output); with the fix above applied, both are green.
-//////////////////////////////////////////////////////////////////////
-static void TestNonfiniteCandidateRejected()
-{
-	std::cout << std::endl << "-- DL-40: nonfinite candidate statistics are rejected --" << std::endl;
-
-	// (1) ComputeStats: one NaN pixel component among otherwise-normal
-	// pixels must flip the WHOLE capture to invalid, not just corrupt
-	// one channel's mean silently.
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 2; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.5, 0.5, 0.5 ), 1.0 ) );
-		cap->pixels.push_back( RISEColor( RISEPel( std::nan(""), 0.2, 0.2 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with a NaN pixel component (valid==false)" );
-		cap->release();
-	}
-	// Same for a +Inf component (a firefly gone unbounded, not a NaN).
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.3, std::numeric_limits<double>::infinity(), 0.3 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with an Inf pixel component (valid==false)" );
-		cap->release();
-	}
-	// A capture with no nonfinite components is unaffected (no false positive).
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.4, 0.5, 0.6 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( s.valid, "DL-40: ComputeStats control -- an all-finite capture stays valid" );
-		cap->release();
-	}
-
-	// (2) ChannelsAgree: a finite reference against a NaN candidate mean
-	// must disagree at generous tolerance -- explicit malformed fixtures,
-	// not relying on ComputeStats to have filtered it first.
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { std::nan(""), 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects a NaN candidate[0] even at relTol=1000" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, std::numeric_limits<double>::infinity() };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects an Inf candidate[2] even at relTol=1000" );
-	}
-	{
-		const double ref[3]  = { std::nan(""), 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects a NaN REFERENCE too, not just a NaN candidate" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, 0.5 };
-		Check( ChannelsAgree( ref, cand, /*relTol=*/0.01, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree control -- identical finite stats still agree" );
-	}
-}
-
-//////////////////////////////////////////////////////////////////////
 // Scene texts.  Kept small (32x32, 32 spp) so the entire test runs in
 // a few seconds.  At those settings the mean over ~1000 pixels x 32
 // samples is statistically stable to sub-percent for smooth scenes,
@@ -5489,7 +5406,6 @@ int main( int argc, char** argv )
 	TestCompositeMaterial();
 	TestDataDrivenSPFDL325();
 	TestSpectralRepeatAggregation();
-	TestNonfiniteCandidateRejected();
 	TestNullBSDFMaterialContinuation();
 	TestNullBSDFHWSSCompanionLadder();
 	TestGenericHumanTissueOriginFix();

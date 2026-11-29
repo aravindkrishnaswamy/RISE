@@ -6,7 +6,8 @@ unit-tested by `test_hair_export.py` with a plain Python interpreter.  The
 wavelength-dependent constructions (the Cauchy dispersion curve, the
 per-wavelength metal substrate under a thin film) live in the native
 bridge, `src/Blender/native/rise_blender_bridge.cpp`, and are tested by
-`tests/BlenderBridgeThinFilmDispersionTest.cpp`.
+the `BlenderBridgeThinFilmDispersionTest` sub-suite of
+`tests/BlenderBridgeMaterialsTest.cpp`.
 """
 
 from __future__ import annotations

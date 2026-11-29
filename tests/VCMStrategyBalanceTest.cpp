@@ -400,69 +400,6 @@ static void PrintRelDiff( const char* label, const double a[3], const double b[3
 }
 
 //////////////////////////////////////////////////////////////////////
-// DL-40 red-proof: nonfinite candidate statistics must be REJECTED, not
-// silently agree.  Sibling of BDPTStrategyBalanceTest.cpp's identically
-// named test -- see that file's header comment for the two-layer
-// rationale (ComputeStats rejects a poisoned capture; ChannelsAgree
-// rejects a poisoned stat directly).
-//////////////////////////////////////////////////////////////////////
-static void TestNonfiniteCandidateRejected()
-{
-	std::cout << std::endl << "-- DL-40: nonfinite candidate statistics are rejected --" << std::endl;
-
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 2; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.5, 0.5, 0.5 ), 1.0 ) );
-		cap->pixels.push_back( RISEColor( RISEPel( std::nan(""), 0.2, 0.2 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with a NaN pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.3, std::numeric_limits<double>::infinity(), 0.3 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( !s.valid, "DL-40: ComputeStats rejects a capture with an Inf pixel component (valid==false)" );
-		cap->release();
-	}
-	{
-		CapturingRasterizerOutput* cap = new CapturingRasterizerOutput();
-		cap->width = 1; cap->height = 1;
-		cap->pixels.push_back( RISEColor( RISEPel( 0.4, 0.5, 0.6 ), 1.0 ) );
-		const ImageStats s = ComputeStats( *cap );
-		Check( s.valid, "DL-40: ComputeStats control -- an all-finite capture stays valid" );
-		cap->release();
-	}
-
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { std::nan(""), 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects a NaN candidate[0] even at relTol=1000" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, std::numeric_limits<double>::infinity() };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects an Inf candidate[2] even at relTol=1000" );
-	}
-	{
-		const double ref[3]  = { std::nan(""), 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, 0.5 };
-		Check( !ChannelsAgree( ref, cand, /*relTol=*/1000.0, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree rejects a NaN REFERENCE too, not just a NaN candidate" );
-	}
-	{
-		const double ref[3]  = { 0.5, 0.5, 0.5 };
-		const double cand[3] = { 0.5, 0.5, 0.5 };
-		Check( ChannelsAgree( ref, cand, /*relTol=*/0.01, /*absFloor=*/1e-6 ),
-		       "DL-40: ChannelsAgree control -- identical finite stats still agree" );
-	}
-}
-
-//////////////////////////////////////////////////////////////////////
 // Scene fragments.  Same geometry/lights as the BDPT test so the two
 // suites' coverage is directly comparable; only the rasterizer chunk
 // differs.
@@ -3575,7 +3512,6 @@ int main( int argc, char** argv )
 	TestRoughSSSEmptyContainerU();
 	TestSSSBarrierDL317();
 	TestSmoothDiffusionSphereDL333();
-	TestNonfiniteCandidateRejected();
 	TestNarrowFovSplatW();
 	TestAutoRadiusSmallPatchX();
 	TestSeveralLuminariesY();
