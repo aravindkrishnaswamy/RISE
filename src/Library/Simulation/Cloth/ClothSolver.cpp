@@ -79,7 +79,17 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // implicitly coupled sheet (a partner's steps) keeps m3a.10's explicit drag and no added mass, so a
 // liquid group's frames are m3a.10's.  Every other run with air differs from m3a.10; a vacuum
 // (drag_coefficient 0) gives the frames of m3a.10.
-constexpr const char* SolverVersion = "m3a.11";
+// m3a.12: the added mass acts along the normal of each vertex's patch (the vertices within half its
+// added-mass length; ClothModel.h AddedMassForce), not the vertex's own normal, with a share that falls
+// off for a patch folded on itself.  The explicit correction of its configuration dependence turned with
+// the vertices' normals at the cell's rate, a stability limit of the cell's crossing time over the
+// added-to-cloth mass ratio: where a prop dented a canopy (conjurer at 61 x 61, 1/480 s steps) it diverged
+// and the contact stages stalled.  The patch's normal turns at the patch's rate; flat sheets (the plate
+// evidence) keep their frames to roundoff.  Every run with added mass differs from m3a.11; added_mass 0,
+// air_model normal, a vacuum and the linear model give m3a.11's frames.  Also m3a.12: stalled kinematic
+// stages relax the cloth to convergence before declaring the motion infeasible, in interactive mode too
+// (its truncated solve could leave the cloth pressed into the barrier; bakes already converged there).
+constexpr const char* SolverVersion = "m3a.12";
 constexpr const char* StateFormat = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
@@ -1382,7 +1392,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			"colliders or motion sampled from the scene";
 		if (plateAir) scope += ", nor the air beyond its quasi-steady plate model (normal force with attached-flow lift and "
 			"broadside drag, the lift's skew part lagged per step, skin friction by Reynolds number, a local added-mass "
-			"estimate with the gas's acceleration left out; no reactive flutter terms, wake, stall or its hysteresis, "
+			"estimate along the sheet's normal over the added-mass length, with the gas's acceleration left out; no "
+			"reactive flutter terms, wake, stall or its hysteresis, "
 			"vortex shedding or sub-grid gusts, and gas from a port held over each macro step)";
 		else if (model.dragCoefficient > 0) scope += ", nor the air beyond its model (quadratic pressure drag along the normal "
 			"against still air: no skin friction, no added mass of the air, no wake, flutter or wind)";

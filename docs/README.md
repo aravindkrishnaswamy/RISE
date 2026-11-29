@@ -67,7 +67,7 @@ implementation backlog is [ROADMAP.md](ROADMAP.md).
 
 ### Simulation & Fire/Smoke
 
-- [SIMULATION_SOLVER_CONTRACT.md](SIMULATION_SOLVER_CONTRACT.md): frozen v1 solver contract covering `fire.methane` (version 4), `cloth.shell` (m3a.11), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1)
+- [SIMULATION_SOLVER_CONTRACT.md](SIMULATION_SOLVER_CONTRACT.md): frozen v1 solver contract covering `fire.methane` (version 4), `cloth.shell` (m3a.12), `rigid.bodies` (m6.2), and `liquid.mac` (m7m.1)
 - [SIMULATION_IN_RISE_PROPOSAL.md](SIMULATION_IN_RISE_PROPOSAL.md): simulation architecture, scene chunks, and execution status (§5)
 - [SIMULATION_GUI_STATUS.md](SIMULATION_GUI_STATUS.md): macOS/Windows/agent simulation integration status
 - [SIMULATION_PERFORMANCE.md](SIMULATION_PERFORMANCE.md): simulation performance measurements and tuning notes

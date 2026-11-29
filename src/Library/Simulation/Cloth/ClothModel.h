@@ -44,8 +44,9 @@
 //     (calibrated), and air: m3a.9's quadratic normal drag (explicit, frozen
 //     per step; AirModel::Normal) or m3a.11's inclined plate (AirModel::Plate):
 //     a dissipation potential Phi(v(x)) / c in the step (v(x) = c (x - xtilde),
-//     c the scheme's damping scale) and added mass m_a n n^T in the inertia,
-//     with its configuration dependence (AddedMassForce) explicit.
+//     c the scheme's damping scale) and added mass m_a n n^T in the inertia
+//     along the sheet's normal over the added-mass length (m3a.12), with its
+//     configuration dependence (AddedMassForce) explicit.
 //   * Contact: a C2 penalty in the depth d = thickness - signed distance
 //     against planes, spheres and axis-aligned boxes, stiffness k = k_c A_i:
 //     k d^3/(6 delta) for d < delta = thickness/2, then quadratic
@@ -274,6 +275,7 @@ double ThinAerofoilLoading(double xi);
 //! One vertex's air over a step (frozen at its start).
 struct PlateAir {
 	V3 normal{{0, 0, 1}};    // unit normal
+	V3 massNormal{{0, 0, 1}}; // m3a.12: the added mass's direction, the sheet's normal over the added-mass length
 	V3 gas{{0, 0, 0}};       // gas velocity, m/s
 	double lift = 0;         // 1/2 rho A C_La |r_t,0|, N s/m
 	double drag = 0;         // 1/2 rho A C_D, N s^2/m^2
@@ -401,19 +403,25 @@ public:
 	//! m3a.11: the plate air model acts on this system's steps (Plate, with air, outside the linear model).
 	bool PlateAirActive() const;
 	//! m3a.11 (diagnostics and validation): each vertex's air over a step that starts at (pos, vel), and
-	//! its added mass (kg; zero without the plate model or with addedMass 0).  Pinned vertices get none.
+	//! its added mass (kg; zero without the plate model or with addedMass 0) along air[q].massNormal (m3a.12:
+	//! the normal of q's added-mass patch, the mass m_a,q s, AddedMassForce).  Pinned vertices get none.
 	void PlateAirTerms(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<PlateAir>& air,
 		std::vector<double>& addedMass) const;
 	//! The plate air force (3 per vertex, N) at cloth velocity `vel` with the air frozen at (pos, vel0).
 	void PlateAirForce(const std::vector<double>& pos, const std::vector<double>& vel0, const std::vector<double>& vel,
 		std::vector<double>& force) const;
 	//! m3a.11: the added mass's dependence on the configuration.  The air's kinetic energy is
-	//! T_a = sum_q 1/2 m_a,q (n_q(x) . v_q)^2; the step holds m_a n n^T at its start, and this is what that
-	//! leaves out of Lagrange's equations, G = dT_a/dx - (dM/dt) v (3 per vertex, N), evaluated at (pos, vel)
-	//! and applied explicitly over the step (the distributed counterpart of a plate's Munk moment): with it
-	//! the air's inertia exchanges energy with the sheet's motion instead of creating it.
-	void AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, const std::vector<double>& addedMass,
-		std::vector<double>& force) const;
+	//! T_a = sum_q 1/2 m_a,q s(|abar_q| / P_q) (nbar_q . v_q)^2 (m3a.12): abar_q the vector area of q's patch
+	//! (the grid's vertices within half its added-mass length along u and v, clipped to the sheet),
+	//! nbar_q = abar_q / |abar_q|, P_q the patch's area at the start and s = PatchCoherence.  The step holds
+	//! that mass along nbar at its start, and this is what that leaves out of Lagrange's equations,
+	//! G = dT_a/dx - (dM/dt) v (3 per vertex, N), evaluated at (pos, vel) and applied explicitly over the
+	//! step (the distributed counterpart of a plate's Munk moment): with it the air's inertia exchanges
+	//! energy with the sheet's motion instead of creating it.  A patch's vector area depends only on its
+	//! boundary, so G turns at the patch's rate, not a cell's: explicit, it is stable for steps up to about
+	//! m''/(rho |v . n|) whatever the mesh (m3a.11's per-vertex normals turned at the cell's rate and limited
+	//! the step to the cell's crossing time over the added-to-cloth mass ratio).
+	void AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& force) const;
 	//! The local added-mass length per vertex (m): added mass = addedMass rho A this.
 	const std::vector<double>& AddedMassLength() const { return addedMassLength_; }
 	//! M7e (coupling): the cloth's linearised response for a partner that solves its
@@ -544,6 +552,21 @@ private:
 	std::vector<double> hingeScale_, rodScale_; // clamp correction (1 or 2)
 	std::vector<double> addedMassLength_;     // m3a.11: per vertex, m (Initialize)
 	std::vector<double> restThirds_;          // m3a.11: per vertex, the rest triangles' thirds, m^2
+	std::vector<std::uint32_t> massPatch_;    // m3a.12: per vertex i0, i1, j0, j1 of its added-mass patch
+	std::vector<double> massPatchArea_;       // m3a.12: per vertex the patch's sum of |a_j| at the start, m^2
+	//! m3a.12: per vertex area vectors a_q = sum of the incident triangles' e1 x e2 / 6 at pos (and their
+	//! rates at vel when `rate` is given).
+	void AreaVectors(const std::vector<double>& pos, const std::vector<double>* vel, std::vector<double>& area,
+		std::vector<double>* rate) const;
+	//! m3a.12: out_q = sum over q's patch of in_j (3 per vertex), and its transpose (out_j = sum over the
+	//! patches that contain j of in_q).
+	void PatchSum(const std::vector<double>& in, std::vector<double>& out) const;
+	void PatchSpread(const std::vector<double>& in, std::vector<double>& out) const;
+	//! m3a.12: vertex q's added mass before the coherence (kg): addedMass rho length area; 0 when pinned.
+	double BaseAddedMass(std::uint32_t q) const;
+	//! m3a.12: a patch's share of its added mass by r = |abar| / P (1 for r >= 1/2, 4 r (1 - r) below), and
+	//! its slope ds/dr.
+	static double PatchCoherence(double r, double* slope);
 	std::vector<std::uint32_t> order_;        // banded ordering
 	double directCost_ = 0;                   // dofs * bandwidth^2 under order_
 	mutable GridMultigrid multigrid_;         // CG preconditioner on the sheet's grid

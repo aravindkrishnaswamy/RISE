@@ -356,9 +356,16 @@ normal drag, m3a.11: the plate model below).
     0 = none): per vertex rho times a strip's profile 2 sqrt(s (L - s)) in each material direction (a strip of
     width b carries pi b^2 rho / 4 per unit span), the two combined so the shorter dimension governs, times the
     vertex's area: about 2-6 times a silk's own mass for a 0.5-1 m sheet, so light fabric starts, stops and swings
-    at believable rates.  The added mass's dependence on the sheet's shape (its Lagrangian: the air's kinetic
-    energy turns with the normals) is applied explicitly, so the air's inertia exchanges energy with the sheet
-    instead of creating it.
+    at believable rates.  Since m3a.12 it acts along the normal of the vertex's **patch** (the vertices within
+    half its added-mass length, clipped to the sheet: the extent of the sheet whose motion that air sees; an
+    edge vertex has itself alone), the patch's vector area over its length, and a patch folded on itself (vector
+    area below half its area) carries a share 4 r (1 - r) of it (r that ratio), vanishing with its net area.
+    The added mass's dependence on the sheet's shape (its Lagrangian: the air's kinetic energy turns with the
+    patch normals) is applied explicitly, so the air's inertia exchanges energy with the sheet instead of
+    creating it.  A patch's vector area depends only on its boundary, so that term turns at the patch's rate
+    and is stable for steps up to about m'' / (rho |v.n|) whatever the mesh; m3a.11 used each vertex's own
+    normal, which turns at the cell's rate where a prop dents the sheet, and diverged there (`conjurer` at
+    61 x 61 stalled its contact stages).
   - The load is a **dissipation potential minimised with the step** (implicit; symmetric positive semidefinite
     per-vertex Hessian, no new matrix pattern), not m3a.9's held explicit force and its limiter.
   - **What it leaves out (preview):** no reactive (flutter) pressure, so a strip in a steady jet does not flap by

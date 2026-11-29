@@ -769,8 +769,116 @@ bool ClothSystem::Initialize(const Sheet& sheet, const ModelConfig& config, std:
 			addedMassLength_[q] = au > 0 && av > 0 ? au*av/std::sqrt(au*au + av*av) : 0.0;
 		}
 	}
+	// m3a.12: each vertex's added-mass patch, the vertices within half its added-mass length along u and v
+	// (the extent of the sheet whose motion the air it carries sees; a vertex on an edge, whose length is
+	// below a cell, has itself alone), and the patch's area at the start (the sum of its vertices' |a_j|).
+	{
+		const std::uint32_t nu = sheet.spec.verticesU, nv = sheet.spec.verticesV;
+		massPatch_.assign(4*static_cast<std::size_t>(n), 0);
+		for (std::uint32_t q = 0; q < n; ++q) {
+			const std::uint32_t i = q % nu, j = q / nu;
+			const auto half = [&](double cell) { return static_cast<std::uint32_t>(std::floor(0.5*addedMassLength_[q]/cell + 0.5)); };
+			const std::uint32_t ru = half(sheet.hu), rv = half(sheet.hv);
+			std::uint32_t* b = &massPatch_[4*static_cast<std::size_t>(q)];
+			b[0] = i > ru ? i - ru : 0; b[1] = std::min(nu - 1, i + ru);
+			b[2] = j > rv ? j - rv : 0; b[3] = std::min(nv - 1, j + rv);
+		}
+		std::vector<double> area, length(3*static_cast<std::size_t>(n), 0.0), sum;
+		AreaVectors(sheet.initial, nullptr, area, nullptr);
+		for (std::uint32_t q = 0; q < n; ++q) length[3*static_cast<std::size_t>(q)] = std::sqrt(Dot(At(area, q), At(area, q)));
+		PatchSum(length, sum);
+		massPatchArea_.assign(n, 0.0);
+		for (std::uint32_t q = 0; q < n; ++q) massPatchArea_[q] = sum[3*static_cast<std::size_t>(q)];
+	}
 	Reset(0);
 	return true;
+}
+
+void ClothSystem::AreaVectors(const std::vector<double>& pos, const std::vector<double>* vel, std::vector<double>& area,
+	std::vector<double>* rate) const
+{
+	area.assign(pos.size(), 0.0);
+	if (rate) rate->assign(pos.size(), 0.0);
+	for (const auto& t : sheet_.triangles) {
+		const V3 x0 = At(pos, t.v[0]), e1 = Sub(At(pos, t.v[1]), x0), e2 = Sub(At(pos, t.v[2]), x0);
+		const V3 a = Mul(Cross(e1, e2), 1.0/6.0);
+		for (int k = 0; k < 3; ++k) Accumulate(area, t.v[k], a);
+		if (rate && vel) {
+			const V3 v0 = At(*vel, t.v[0]), d1 = Sub(At(*vel, t.v[1]), v0), d2 = Sub(At(*vel, t.v[2]), v0);
+			const V3 r = Mul(Add(Cross(d1, e2), Cross(e1, d2)), 1.0/6.0);
+			for (int k = 0; k < 3; ++k) Accumulate(*rate, t.v[k], r);
+		}
+	}
+}
+
+// Patch sums by a summed-area table over the grid (row-major, (nu + 1) x (nv + 1) with a zero border).
+void ClothSystem::PatchSum(const std::vector<double>& in, std::vector<double>& out) const
+{
+	const std::uint32_t nu = sheet_.spec.verticesU, nv = sheet_.spec.verticesV, n = sheet_.Vertices();
+	const std::size_t w = nu + 1;
+	std::vector<double> table(3*w*(nv + 1), 0.0);
+	for (std::uint32_t j = 0; j < nv; ++j)
+		for (std::uint32_t i = 0; i < nu; ++i)
+			for (int r = 0; r < 3; ++r) {
+				const std::size_t c = 3*((j + 1)*w + i + 1) + r;
+				table[c] = in[3*static_cast<std::size_t>(sheet_.Index(i, j)) + r] + table[c - 3] + table[c - 3*w] - table[c - 3*w - 3];
+			}
+	out.assign(3*static_cast<std::size_t>(n), 0.0);
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const std::uint32_t* b = &massPatch_[4*static_cast<std::size_t>(q)];
+		const std::size_t lo = b[0], hi = b[1] + 1, jl = b[2], jh = b[3] + 1;
+		for (int r = 0; r < 3; ++r)
+			out[3*static_cast<std::size_t>(q) + r] = table[3*(jh*w + hi) + r] - table[3*(jl*w + hi) + r] - table[3*(jh*w + lo) + r] +
+				table[3*(jl*w + lo) + r];
+	}
+}
+
+// The transpose of PatchSum: each patch's value added over its rectangle by a difference table.
+void ClothSystem::PatchSpread(const std::vector<double>& in, std::vector<double>& out) const
+{
+	const std::uint32_t nu = sheet_.spec.verticesU, nv = sheet_.spec.verticesV, n = sheet_.Vertices();
+	const std::size_t w = nu + 1;
+	std::vector<double> diff(3*w*(nv + 1), 0.0);
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const std::uint32_t* b = &massPatch_[4*static_cast<std::size_t>(q)];
+		const std::size_t lo = b[0], hi = b[1] + 1, jl = b[2], jh = b[3] + 1;
+		for (int r = 0; r < 3; ++r) {
+			const double d = in[3*static_cast<std::size_t>(q) + r];
+			if (d == 0) continue;
+			diff[3*(jl*w + lo) + r] += d; diff[3*(jl*w + hi) + r] -= d;
+			diff[3*(jh*w + lo) + r] -= d; diff[3*(jh*w + hi) + r] += d;
+		}
+	}
+	out.assign(3*static_cast<std::size_t>(n), 0.0);
+	std::vector<double> row(3*w, 0.0);   // the running column sums of the rows so far
+	for (std::uint32_t j = 0; j < nv; ++j) {
+		double run[3] = {0, 0, 0};
+		for (std::uint32_t i = 0; i < nu; ++i)
+			for (int r = 0; r < 3; ++r) {
+				row[3*i + r] += diff[3*(j*w + i) + r];
+				run[r] += row[3*i + r];
+				out[3*static_cast<std::size_t>(sheet_.Index(i, j)) + r] = run[r];
+			}
+	}
+}
+
+// m3a.12: the share of a patch's added mass by the ratio r = |abar| / P of its vector area to its area: 1 for
+// r >= 1/2 (any patch that is not folded on itself: its curvature and stretch do not change it), 4 r (1 - r)
+// below (continuous with its slope at 1/2), vanishing with the net area of a patch whose faces' normals
+// cancel, whose entrained flow has no direction.
+double ClothSystem::PatchCoherence(double r, double* slope)
+{
+	if (r >= 0.5) { if (slope) *slope = 0; return 1; }
+	if (slope) *slope = 4 - 8*r;
+	return 4*r*(1 - r);
+}
+
+double ClothSystem::BaseAddedMass(std::uint32_t q) const
+{
+	if (fixed_[q] || config_.airModel != AirModel::Plate || !(config_.dragCoefficient > 0) || !(config_.airDensity > 0)) return 0;
+	const double rho = portAirDensity.empty() ? config_.airDensity : portAirDensity[q];
+	if (!(rho > 0) || !std::isfinite(rho)) return 0;
+	return config_.addedMass*rho*addedMassLength_[q]*sheet_.area[q];
 }
 
 bool ClothSystem::PlateAirActive() const
@@ -861,46 +969,61 @@ void ClothSystem::PlateAirTerms(const std::vector<double>& pos, const std::vecto
 		a.friction = rho*A;
 		a.nuOverL = mu/rho/chord;
 		a.cf = config_.skinFriction;
-		addedMass[q] = config_.addedMass*rho*addedMassLength_[q]*sheet_.area[q];
+	}
+	// m3a.12: the added mass along the patch's normal, scaled by its coherence.
+	std::vector<double> patch;
+	PatchSum(area, patch);
+	for (std::uint32_t q = 0; q < n; ++q) {
+		const double base = BaseAddedMass(q);
+		const V3 ab = At(patch, q);
+		const double l = std::sqrt(Dot(ab, ab));
+		if (!(base > 0) || !(l > 0) || !(massPatchArea_[q] > 0)) continue;
+		air[q].massNormal = Mul(ab, 1/l);
+		addedMass[q] = base*PatchCoherence(l/massPatchArea_[q], nullptr);
 	}
 }
 
-void ClothSystem::AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, const std::vector<double>& addedMass,
-	std::vector<double>& force) const
+void ClothSystem::AddedMassForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& force) const
 {
 	const std::uint32_t n = sheet_.Vertices();
 	force.assign(3*static_cast<std::size_t>(n), 0.0);
-	// Area vectors a_q (6 a_q = sum of the incident triangles' e1 x e2) and their rates.
-	std::vector<double> area(force.size(), 0.0), rate(force.size(), 0.0);
-	for (const auto& t : sheet_.triangles) {
-		const V3 x0 = At(pos, t.v[0]), e1 = Sub(At(pos, t.v[1]), x0), e2 = Sub(At(pos, t.v[2]), x0);
-		const V3 v0 = At(vel, t.v[0]), d1 = Sub(At(vel, t.v[1]), v0), d2 = Sub(At(vel, t.v[2]), v0);
-		const V3 a = Mul(Cross(e1, e2), 1.0/6.0), r = Mul(Add(Cross(d1, e2), Cross(e1, d2)), 1.0/6.0);
-		for (int k = 0; k < 3; ++k) { Accumulate(area, t.v[k], a); Accumulate(rate, t.v[k], r); }
-	}
-	// Per vertex: -(dM/dt) v = -m_a (n (ndot . v) + w ndot) on itself, and d_q = d(n_q . c_q)/d(a_q) with
-	// c_q = m_a w v_q, which dT_a/dx spreads over the incident triangles' vertices.
+	// Area vectors a_j (6 a_j = sum of the incident triangles' e1 x e2) and their rates, summed over each
+	// vertex's patch: abar_q and its rate.
+	std::vector<double> area, rate, patch, patchRate;
+	AreaVectors(pos, &vel, area, &rate);
+	PatchSum(area, patch);
+	PatchSum(rate, patchRate);
+	// Per vertex, T_q = 1/2 m_a s(r) wbar^2 with nbar = abar / |abar|, wbar = nbar . v, r = |abar| / P and
+	// s = PatchCoherence: -(dM/dt) v = -m_a (sdot wbar nbar + s (wbar ndot + nbar (ndot . v))) on itself, with
+	// ndot = (I - nbar nbar^T) abar_dot / |abar| and sdot = s'(r) nbar . abar_dot / P; and
+	// d_q = dT_q/d(abar_q) = m_a (s wbar (v - wbar nbar) / |abar| + 1/2 wbar^2 s'(r) nbar / P), which the
+	// patch spreads over its vertices' a_j and dT_a/dx over the incident triangles' vertices.
 	std::vector<double> dq(force.size(), 0.0);
 	bool any = false;
 	for (std::uint32_t q = 0; q < n; ++q) {
-		const double m = q < addedMass.size() ? addedMass[q] : 0.0;
-		if (!(m > 0)) continue;
-		const V3 an = At(area, q);
-		const double la = std::sqrt(Dot(an, an));
-		if (!(la > 0)) continue;
-		const V3 nq = Mul(an, 1/la), vq = At(vel, q), ar = At(rate, q);
-		const double w = Dot(nq, vq);
-		const V3 nd = Mul(Sub(ar, Mul(nq, Dot(nq, ar))), 1/la);
-		Accumulate(force, q, Mul(Add(Mul(nq, Dot(nd, vq)), Mul(nd, w)), -m));
-		const V3 c = Mul(vq, m*w);
-		Put(dq, q, Mul(Sub(c, Mul(nq, Dot(nq, c))), 1/la));
+		const double base = BaseAddedMass(q), P = massPatchArea_[q];
+		if (!(base > 0) || !(P > 0)) continue;
+		const V3 ab = At(patch, q);
+		const double l = std::sqrt(Dot(ab, ab));
+		if (!(l > 0)) continue;
+		double slope = 0;
+		const double sh = PatchCoherence(l/P, &slope);
+		const V3 nb = Mul(ab, 1/l), vq = At(vel, q), rb = At(patchRate, q);
+		const double w = Dot(nb, vq), rn = Dot(nb, rb);
+		const V3 nd = Mul(Sub(rb, Mul(nb, rn)), 1/l);
+		const double sdot = slope*rn/P;
+		const V3 mdv = Mul(Add(Mul(nb, sdot*w), Mul(Add(Mul(nd, w), Mul(nb, Dot(nd, vq))), sh)), base);
+		Accumulate(force, q, Mul(mdv, -1));
+		Put(dq, q, Mul(Add(Mul(Sub(vq, Mul(nb, w)), sh*w/l), Mul(nb, 0.5*w*w*slope/P)), base));
 		any = true;
 	}
 	if (!any) return;
+	std::vector<double> spread;
+	PatchSpread(dq, spread);
 	for (const auto& t : sheet_.triangles) {
 		const V3 x0 = At(pos, t.v[0]), e1 = Sub(At(pos, t.v[1]), x0), e2 = Sub(At(pos, t.v[2]), x0);
 		V3 d{{0, 0, 0}};
-		for (int k = 0; k < 3; ++k) d = Add(d, At(dq, t.v[k]));   // each incident vertex's d_q, on this triangle's a
+		for (int k = 0; k < 3; ++k) d = Add(d, At(spread, t.v[k]));   // each incident vertex's dT/da_j, on this triangle's a
 		const V3 g1 = Mul(Cross(e2, d), 1.0/6.0), g2 = Mul(Cross(d, e1), 1.0/6.0);
 		Accumulate(force, t.v[1], g1);
 		Accumulate(force, t.v[2], g2);
@@ -1071,10 +1194,11 @@ double ClothSystem::Evaluate(const Potential& p, const std::vector<double>& pos,
 				if (gradient) (*gradient)[k] += w*d;
 			}
 			if (hessian) { double* b = hessian->Block(hessian->DiagonalSlot(q)); b[0] += w; b[4] += w; b[8] += w; }
-			// m3a.11: the added air mass along the step's frozen normal, (m I + m_a n n^T).
+			// m3a.11: the added air mass along the step's frozen normal, (m I + m_a n n^T) (m3a.12: the
+			// normal of the vertex's added-mass patch).
 			if (!p.addedMass.empty() && p.addedMass[q] > 0) {
 				const double wa = p.inertia*p.addedMass[q];
-				const V3& nq = p.air[q].normal;
+				const V3& nq = p.air[q].massNormal;
 				const std::size_t k = 3*static_cast<std::size_t>(q);
 				const double dn = (pos[k] - p.xHat[k])*nq[0] + (pos[k+1] - p.xHat[k+1])*nq[1] + (pos[k+2] - p.xHat[k+2])*nq[2];
 				s += wa*dn*dn;
@@ -1579,8 +1703,8 @@ bool ClothSystem::StepOnce(double h, Scheme scheme, const NewtonOptions& options
 				const double tau = h/hPrev;
 				std::vector<double> xe(dofs), ve(dofs);
 				for (std::size_t k = 0; k < dofs; ++k) { xe[k] = x[k] + tau*(x[k] - xPrev[k]); ve[k] = v[k] + tau*(v[k] - vPrev[k]); }
-				AddedMassForce(xe, ve, p.addedMass, g);
-			} else AddedMassForce(x, v, p.addedMass, g);
+				AddedMassForce(xe, ve, g);
+			} else AddedMassForce(x, v, g);
 			for (std::size_t k = 0; k < g.size(); ++k) p.force[k] += g[k];
 		}
 	}
@@ -1798,8 +1922,14 @@ bool ClothSystem::KinematicStages(Potential& p, double tNext, std::vector<double
 		if (stalled >= 3) {
 			// No progress for three stages: relax fully against these kinematics; if
 			// there is still no room to advance, the prescribed motion is infeasible.
+			// m3a.12: fully means to convergence even when the step's own solves are
+			// truncated (interactive mode, 3 iterations): a truncated iterate can leave
+			// the cloth pressed into the barrier far from its equilibrium gap, and the
+			// test below then refused motions the relaxed cloth makes room for.
+			NewtonOptions settle = options;
+			if (!settle.requireConvergence) settle.maxIterations = std::max(settle.maxIterations, NewtonOptions{}.maxIterations);
 			StepStats full;
-			if (!Newton(p, cur, options, false, full, error)) return false;
+			if (!Newton(p, cur, settle, false, full, error)) return false;
 			stats.newtonIterations += full.newtonIterations; stats.cgIterations += full.cgIterations;
 			stats.directSolves += full.directSolves; stats.projections += full.projections; stats.ccdLimited += full.ccdLimited;
 			stage.t0 = s;

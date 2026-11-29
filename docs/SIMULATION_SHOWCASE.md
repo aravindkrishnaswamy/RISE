@@ -13,6 +13,12 @@ same machine, measured 2026-11-29; `conjurer`'s m3a.11 bake beside a test run): 
 canopy's normal inertia now includes about 0.6 kg of air against the 1 and 1.2 kg props; inferred, not measured: the group's
 sub-iterations converge more slowly; over the first 16 frames, the expensive part, m3a.10 84 s, `air_model normal` 83 s, `added_mass 0` 101 s,
 `added_mass 0.2` 81 s; the group's rollbacks reset the cloth's counters, so no Newton totals); `hearth`'s pennant 33 s (below).
+**cloth.shell m3a.12 (2026-11-29): every cloth key changes again**; cloth with added mass (the default air) gets new frames
+(the added mass acts along each vertex's patch normal; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C). The m3a.11
+`conjurer` final failed (below); with m3a.12 it bakes, and `unveiling` and `hearth`'s pennant bake to new frames (not
+re-rendered; measured finals beside other bakes: `unveiling` 157 s, Newton 12,332, 1 halving, none unconverged;
+`hearth`'s pennant against the cached tier-8 fire, a cache hit, 58 s, Newton 14,922, no halving); `honey`, `monsoon` (the
+linear model) and `tide` are unaffected but for the key.
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
 coupling the engine has. Each section gives the idea, what it demonstrates, the design history (what was tried and
@@ -171,6 +177,23 @@ m3a.8 one; the canopy sags the same way). Animation 960 x 540, 64 spp, temporal 
 round-1 one `previous/conjurer_v1.mp4`; the m3a.8 frames `rendered/showcase/conjurer/final_m3a8/`). Contact sheet
 `movies/sheets/conjurer_m3a9.png`: the canopy rises as the props hit it, then settles into a steady sag; nothing exploded.
 Flicker (`flick seq`, mean frame-to-frame change in 8-bit luma, frames 60-88, the curtain at left): 0.041 (m3a.8) -> 0.012.
+
+**m3a.11 final failed; fixed in the solver, m3a.12 (2026-11-29, measured).** At the final settings the m3a.11 bake stopped:
+`member silk at t = 0.266667: cloth contact: the kinematic stages did not reach the end of the step (400 stages)` (1,445 s on
+a shared machine; reproduced, 1,135 s; the proof at 31 x 31 baked). Bisected over the first 12 frames at 61 x 61:
+`added_mass 0` and `air_model normal` bake; lift and skin friction off (`lift_slope 0`, `skin_friction 0`) with the added
+mass still fails (a pinch by the cube at 0.243 s); the added mass with its explicit configuration term switched off (a
+diagnostic build) bakes, and so does the term taken at the step's start instead of BDF2's extrapolated state. Logged in
+the failing run: the term's largest acceleration rose from about 1e4 m/s^2 when the props reached the canopy (0.18 s) to
+1.8e6 m/s^2, and the fastest silk vertex from 4 to 23 m/s (the props move at about 4 m/s), until the silk sat 4e-7 m from
+the cube's corner and the stages advanced 0.25% each. The term turned with each vertex's own normal, at the cell's rate
+where the props dented the silk; m3a.12 turns it with the normal of the vertex's added-mass patch (Parsers README,
+"Cloth that reads as fabric"). The candidates that did not hold: the plate's lift and friction Hessian (failing without
+them), the added mass's inertia alone (bakes without the term), and the coupling's accounting (the reaction offered to the
+props is the barrier's force on the cloth, whatever the cloth's inertia: consistent by construction). **Final, m3a.12:**
+61 x 61, 91 frames, all sealed, **1,272 s** wall (the first minutes beside two other bakes and a test suite), 0.67 GB RSS;
+the silk's last progress `newton 30, cg 120, halvings 0, unconverged 0, projected 0` (the group's rollbacks reset these
+counters, so they are not totals); the fastest silk vertex 4.5 m/s (frame 6). Not re-rendered.
 
 ## tide (liquid + rigid) — final
 

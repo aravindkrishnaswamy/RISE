@@ -543,9 +543,9 @@ void Description()
 	const double t0 = Seconds();
 	Check(solver->Configure(Map(SmallNormal()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.11" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.12" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.11)");
+		"cloth describes one mesh.v2 output (version m3a.12)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -901,14 +901,15 @@ void MovingColliders()
 // at t = 0.34 s after four halvings ("cloth Newton did not reach its tolerance (residual 5.98
 // m/s^2)"); m3a.10 solves the projected system by block-Jacobi CG and bakes every frame without
 // a halving.  (The 61 x 61 final of scenes/Showcase/Simulation/unveiling.RISEscene failed the same
-// way at t = 0.085 s.)
+// way at t = 0.085 s.)  In m3a.10's air (air_model normal), the conditions it was found in: the default
+// plate air (m3a.12) takes a path through this drape that needs no fallback; it must bake it too.
 class LastDetail final : public IProgress {
 public:
 	std::string detail;
 	bool Report(double, double, const std::string& d) override { detail = d; return true; }
 };
 
-void CrumpledSelfContact()
+void CrumpledSelfContact(bool plateAir)
 {
 	std::string error;
 	NoSceneInputs inputs;
@@ -923,7 +924,7 @@ void CrumpledSelfContact()
 		{"origin", Vec(-0.5, 0.7, -0.25)}, {"axis_u", Vec(1, 0, 0)}, {"axis_v", Vec(0, 0, 1)},
 		{"material", V::String("silk-charmeuse")}, {"substeps", V::Unsigned(16)}, {"newton_iterations", V::Unsigned(100)},
 		{"pins", V::ArrayValue({Map({{"select", V::String("v0")}})})}, {"self_collision", V::Bool(true)},
-		{"friction", V::Float(0.25)},
+		{"friction", V::Float(0.25)}, {"air_model", V::String(plateAir ? "plate" : "normal")},
 		{"colliders", V::ArrayValue({Map({{"type", V::String("plane")}, {"point", Vec(0, 0, 0)}, {"normal", Vec(0, 1, 0)}}),
 			Map({{"type", V::String("box")}, {"min", Vec(-0.18, 0, -0.18)}, {"max", Vec(0.18, 0.4, 0.18)}}),
 			Map({{"type", V::String("sphere")}, {"center", Vec(0, 0.528, 0)}, {"radius", V::Float(0.128)}})})}});
@@ -931,8 +932,8 @@ void CrumpledSelfContact()
 	while (!solver->Position().finished && solver->Advance(AdvanceRequest{}, sink, nullptr, &progress, r, error)) {}
 	Check(error.empty() && sink.frames.size() == 12, "a gathered sheet crumpling onto a sphere with self-collision bakes", error);
 	Check(progress.detail.find("halvings 0, unconverged 0") != std::string::npos &&
-		progress.detail.find("block-Jacobi fallbacks") != std::string::npos,
-		"through the block-Jacobi fallback, without a halving", progress.detail);
+		(plateAir || progress.detail.find("block-Jacobi fallbacks") != std::string::npos),
+		plateAir ? "in the plate air, without a halving" : "through the block-Jacobi fallback, without a halving", progress.detail);
 	bool clear = true;
 	for (const auto& f : sink.frames) {
 		MeshFrame m;
@@ -943,7 +944,8 @@ void CrumpledSelfContact()
 		}
 	}
 	Check(clear, "the crumpled sheet stays outside the sphere");
-	std::printf("crumpled self-contact, 21 x 21, 12 frames at 16 substeps: %.2f s (%s)\n", Seconds() - t0, progress.detail.c_str());
+	std::printf("crumpled self-contact, 21 x 21, 12 frames at 16 substeps, %s air: %.2f s (%s)\n", plateAir ? "plate" : "normal",
+		Seconds() - t0, progress.detail.c_str());
 }
 
 // Macro steps on the output grid equal free stepping exactly; half-interval
@@ -1323,7 +1325,8 @@ int Run()
 		}
 		Threads();
 		MovingColliders();
-		CrumpledSelfContact();
+		CrumpledSelfContact(false);
+		CrumpledSelfContact(true);
 		MacroSteps();
 		PortFeed();
 		StickyStop();
@@ -2517,7 +2520,8 @@ namespace Suite_ClothAirTest {
 //               C_N = C_La sin cos + C_D sin^2 and the skin friction rho A C_f(Re) (U cos)^2 (laminar and
 //               turbulent); the lift's centre of pressure at the quarter chord within the bound h / (2 L)
 //   added mass  a strip's row sums are pi b^2 rho / 4 per unit span (within the bound of the
-//               two-direction combination)
+//               two-direction combination); its configuration dependence (Lagrange's terms, energy on a
+//               spinning sheet) and, at a prop's punch, bounded by rho U^2 / m'' at every resolution (m3a.12)
 //   falls       the plate evidence over the records and integrators (terminal states to the Newton
 //               tolerance); a 15 g/m^2 sheet edge-on against U_t = (m'' g sqrt(L) / (1.328 rho sqrt(nu)))^(2/3);
 //               a stiff sheet's broadside approach against v_t tanh(g_eff t / v_t), g_eff = g M / (M + M_a)
@@ -2825,7 +2829,8 @@ void Falls()
 
 // ---------------------------------------------------------------- the added mass's configuration dependence
 
-// The air's kinetic energy T_a = sum 1/2 m_a (n_q(x) . v_q)^2 with the model's normals and added masses.
+// The air's kinetic energy T_a = sum 1/2 m_a (n_q(x) . v_q)^2 with the model's added masses and their normals
+// (m3a.12: the added mass m_a,q c_q along the normal of q's patch, both of the configuration).
 double AirKinetic(const ClothSystem& s, const std::vector<double>& x, const std::vector<double>& v)
 {
 	std::vector<PlateAir> air;
@@ -2834,7 +2839,8 @@ double AirKinetic(const ClothSystem& s, const std::vector<double>& x, const std:
 	double t = 0;
 	for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
 		const std::size_t k = 3*std::size_t(q);
-		const double w = air[q].normal[0]*v[k] + air[q].normal[1]*v[k + 1] + air[q].normal[2]*v[k + 2];
+		const V3& n = air[q].massNormal;
+		const double w = n[0]*v[k] + n[1]*v[k + 1] + n[2]*v[k + 2];
 		t += 0.5*ma[q]*w*w;
 	}
 	return t;
@@ -2866,7 +2872,7 @@ void AddedMassDynamics()
 	std::vector<PlateAir> air;
 	std::vector<double> ma, g;
 	s.PlateAirTerms(x, v, air, ma);
-	s.AddedMassForce(x, v, ma, g);
+	s.AddedMassForce(x, v, g);
 	double worst = 0, scale = 0;
 	const double e = 1e-6;
 	for (std::size_t k = 0; k < x.size(); ++k) {
@@ -2885,10 +2891,11 @@ void AddedMassDynamics()
 		s.PlateAirTerms(xm, v, am, mm);
 		for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
 			const std::size_t k = 3*std::size_t(q);
-			const double wp = ap[q].normal[0]*v[k] + ap[q].normal[1]*v[k + 1] + ap[q].normal[2]*v[k + 2];
-			const double wm = am[q].normal[0]*v[k] + am[q].normal[1]*v[k + 1] + am[q].normal[2]*v[k + 2];
+			const V3 &np = ap[q].massNormal, &nm = am[q].massNormal;
+			const double wp = np[0]*v[k] + np[1]*v[k + 1] + np[2]*v[k + 2];
+			const double wm = nm[0]*v[k] + nm[1]*v[k + 1] + nm[2]*v[k + 2];
 			for (int r = 0; r < 3; ++r) {
-				const double mdot = ma[q]*(wp*ap[q].normal[r] - wm*am[q].normal[r])/(2*e);
+				const double mdot = (mp[q]*wp*np[r] - mm[q]*wm*nm[r])/(2*e);
 				worst = std::max(worst, std::fabs(g[k + r] + mdot));
 				scale = std::max(scale, std::fabs(mdot));
 			}
@@ -2929,6 +2936,46 @@ void AddedMassDynamics()
 	std::printf("  spinning sheet with its added mass, 1 s, implicit midpoint: largest |H/H0 - 1| %.2e (h 1/480 s), %.2e (h 1/960 s)\n",
 		drift[0], drift[1]);
 	Check(drift[0] < 1e-2 && drift[1] < 0.6*drift[0], "the air's inertia exchanges energy with the sheet without creating it (first-order drift)");
+}
+
+// The added mass's configuration dependence at a prop's punch (m3a.12; conjurer's silk under m3a.11): a disc
+// (radius 0.1 m) of a flat 1 m silk sheet moving broadside at U = 4 m/s, the rest still, at three resolutions.
+// The explicit correction AddedMassForce turns with the patch's normal, whose rate is set by the patch, not
+// the cell: its largest acceleration stays at the scale rho U^2 / m'' and converges under refinement.  m3a.11
+// turned each vertex's own normal at the cell's rate, 1.2e3 / 1.9e3 / 3.9e3 m/s^2 here (9 to 28 times rho U^2 / m'',
+// doubling with each refinement), and explicit over the step it diverged where a prop dented the canopy
+// (accelerations of 1e6 m/s^2 and vertices at 23 m/s within 0.06 s, until the contact stages stalled).
+void AddedMassRefinement()
+{
+	std::string error;
+	Material silk;
+	FindMaterial("silk-charmeuse", silk);
+	const double U = 4, scale = StillAirDensity*U*U/silk.density;
+	double worst[3] = {0, 0, 0};
+	const std::uint32_t sizes[3] = {21, 41, 81};
+	for (int level = 0; level < 3; ++level) {
+		SheetSpec spec;
+		spec.sizeU = spec.sizeV = 1; spec.verticesU = spec.verticesV = sizes[level];
+		spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}}; spec.origin = {{-0.5, 1.0, -0.5}};
+		ClothSystem s;
+		Check(Make(spec, PlateAirConfig(silk), s, error), "punched sheet builds", error);
+		std::vector<double> v(s.x.size(), 0.0), g;
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
+			const std::size_t k = 3*std::size_t(q);
+			const double dx = s.x[k] - 0.38, dz = s.x[k + 2] + 0.2;
+			if (dx*dx + dz*dz < 0.1*0.1) v[k + 1] = U;
+		}
+		s.AddedMassForce(s.x, v, g);
+		for (std::uint32_t q = 0; q < s.Vertices(); ++q) {
+			const std::size_t k = 3*std::size_t(q);
+			worst[level] = std::max(worst[level], std::sqrt(g[k]*g[k] + g[k + 1]*g[k + 1] + g[k + 2]*g[k + 2])/s.GetSheet().mass[q]);
+		}
+	}
+	std::printf("  punched disc at 4 m/s: largest added-mass correction %.3e / %.3e / %.3e m/s^2 at 21 / 41 / 81 vertices a side "
+		"(rho U^2 / m'' = %.3e)\n", worst[0], worst[1], worst[2], scale);
+	Check(std::max(worst[0], std::max(worst[1], worst[2])) <= 2*scale && worst[2] <= 1.25*worst[1],
+		"the added mass's correction at a punch is bounded by rho U^2 / m'' and does not grow with the resolution",
+		std::to_string(worst[0]) + " " + std::to_string(worst[1]) + " " + std::to_string(worst[2]));
 }
 
 // ---------------------------------------------------------------- pendulum
@@ -3094,7 +3141,7 @@ void Solver()
 	const PortDeclaration* load = FindPort(d, "surface_load");
 	// gas_sample version 2 (M2) added the optional turbulence channel to the declaration (the version is unchanged:
 	// no cloth result changes; the declaration is not keyed).
-	Check(d.version == "m3a.11" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
+	Check(d.version == "m3a.12" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
 		air->domain == load->domain && air->channels.size() == 4 && air->channels[0].name == "density" &&
 		air->channels[0].units == "kg/m^3" && air->channels[1].name == "temperature" && air->channels[1].units == "K" &&
 		air->channels[2].name == "turbulence" && air->channels[2].units == "m^2/s^2" && air->channels[2].components == 1 &&
@@ -3397,6 +3444,7 @@ int Run()
 	Kernel();
 	HeldPlate();
 	AddedMassDynamics();
+	AddedMassRefinement();
 	Falls();
 	Pendulum();
 	Solver();
