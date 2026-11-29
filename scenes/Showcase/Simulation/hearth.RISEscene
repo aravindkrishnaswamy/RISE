@@ -84,8 +84,8 @@ animation_options
 
 pinhole_camera
 {
-	location		1.95 -1.05 0.50
-	lookat			1.10 1.12 0.75
+	location		2.12 -1.48 0.40
+	lookat			1.10 1.12 1.06
 	up				0 0 1
 	fov				50.0
 }
@@ -127,30 +127,37 @@ global_medium
 }
 
 #############################################################################################################
-# The pennant: silk chiffon (silk-lightweight at 30 g/m^2), a narrow 0.30 x 0.58 m strip pinned along its lower edge to a rod
-# over the plume's axis (the plume axis is at x = y = 1.04, the flame tips stay below 1.0 m) and stood up in the updraft,
-# leaning 30 degrees towards the camera at the start.  The plume is a narrow jet (about 4 m/s on the axis, 0.25 m wide)
-# that lifts such a sheet several times its weight; a level sheet or one hung from a rod beside the jet is thrown over
-# its rod and then hangs limp outside the jet, but a light strip pinned inside it stays up, leaning to either side with
-# the puffs (about 2.5 Hz) and flicking its tip.
+# The pennant: silk chiffon (silk-lightweight at 15 g/m^2), a 0.38 x 0.58 m strip pinned along its lower edge to a rod
+# 1.55 m up over the plume's axis (x = y = 1.04; the tier-8 plume's axis is at 1.057) and stood up in the updraft, leaning 30
+# degrees towards the camera at the start.  The tier-8 flame is taller than tier 6's: gas above 1000 K reaches 1.39 m
+# (fire time 3.0 s), so the rod is 0.14 m above it and the silk never meets flame (nothing in the model burns silk).  The
+# plume above the flame is a narrow jet (about 4 m/s on the axis, 0.18 m half-width, 460-540 K at 1.5-2.0 m) that lifts such
+# a sheet several times its weight; a level sheet or one hung from a rod beside the jet is thrown over its rod and then
+# hangs limp outside the jet, but a light strip pinned inside it stays up, leaning to either side with the puffs (about
+# 2.5 Hz) and flicking its tip.  A 30 g/m^2 strip at 17 x 31 once stopped at 2.1 s ("cloth Newton did not reach its tolerance",
+# residual 64 m/s^2): with self-collision on, some self-contact pairs made the multigrid preconditioner set-up fail and the
+# solver fell back to gradient steps (fixed in cloth.shell m3a.10 by a block-Jacobi CG fallback).  The strip is now 15 g/m^2
+# and stays straighter; `substeps 16`, `newton_iterations 100` are the other showcase cloth's settings.
 
 cloth_simulation
 {
 	name			pennant
 	material		silk-lightweight
-	material_density	0.03
-	size_u			0.30
+	material_density	0.015
+	size_u			0.38
 	size_v			0.58
-	vertices_u		17		# proof 9
+	vertices_u		19		# proof 11
 	vertices_v		31		# proof 17
 	frames			241
 	frame_rate		60
-	origin			0.89 1.04 1.15
+	origin			0.85 1.04 1.55
 	axis_u			1 0 0
 	axis_v			0 -0.5 0.866
 	gravity			0 0 -9.81
 	pin				v0
 	self_collision	TRUE
+	substeps		16
+	newton_iterations	100
 	drag_coefficient	0		# the room's air reaches the silk through aerodynamic_drag (drag on the velocity relative to the gas); cloth.shell's still-air default would count it twice
 	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 2.5
 }
@@ -165,13 +172,13 @@ simulated_mesh_geometry
 uniformcolor_painter
 {
 	name			pnt_silk_warp
-	color			0.85 0.45 0.10
+	color			0.95 0.55 0.15
 }
 
 uniformcolor_painter
 {
 	name			pnt_silk_weft
-	color			0.95 0.72 0.30
+	color			1.0 0.80 0.40
 }
 
 weave_material
@@ -222,7 +229,7 @@ standard_object
 	name			rod
 	geometry		geo_rod
 	material		mat_iron
-	position		1.04 1.04 1.158
+	position		1.04 1.04 1.558
 }
 
 #############################################################################################################
@@ -303,14 +310,14 @@ clippedplane_geometry
 	name			geo_wall
 	pta				-8 2.6 0
 	ptb				 8 2.6 0
-	ptc				 8 2.6 5
-	ptd				-8 2.6 5
+	ptc				 8 2.6 9
+	ptd				-8 2.6 9
 }
 
 uniformcolor_painter
 {
 	name			pnt_plaster
-	color			0.42 0.36 0.30
+	color			0.36 0.31 0.26
 }
 
 orennayar_material
@@ -466,4 +473,17 @@ directional_light
 	power			0.0012
 	color			0.55 0.65 1.0
 	direction		0.4 -0.8 0.45
+}
+
+# A cool window light between the wall and the pennant, aimed back at it: a subtle back-light that makes the silk
+# read against the dark wall.  The flame stays the dominant light.
+spot_light
+{
+	name			pennant_rim
+	position		1.15 1.75 2.15
+	target			1.04 1.04 1.85
+	color			0.85 0.88 1.0
+	power			0.0065
+	inner			10
+	outer			38
 }

@@ -64,7 +64,12 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // alternating triangulation's vertices in a 2:1 checkerboard), and the held drag is limited to what
 // stops a vertex's normal motion within a step (ClothModel.cpp ExternalForce).  A built-in record
 // silk-charmeuse.  Every run with drag (now the default) differs from m3a.8; with drag 0 the frames do not.
-constexpr const char* SolverVersion = "m3a.9";
+// m3a.10: a projected Hessian whose pattern part admits no multigrid (cloth-cloth pairs only partly
+// in the element pattern, under a stiff barrier) is solved by block-Jacobi CG on the whole matrix
+// instead of giving Newton no direction (ClothModel.cpp Solve; it fell back to a scaled gradient step
+// and stalled in crumpled self-contact).  Only runs that reach that case change (the progress detail
+// then counts "block-Jacobi fallbacks"); every other run gives the frames of m3a.9.
+constexpr const char* SolverVersion = "m3a.10";
 constexpr const char* StateFormat = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
@@ -1671,6 +1676,7 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 				std::ostringstream detail;
 				detail << "newton " << stats_.newtonIterations << ", cg " << stats_.cgIterations << ", direct "
 					<< stats_.directSolves << ", halvings " << stats_.halvings << ", unconverged " << stats_.unconverged << ", projected " << stats_.projections;
+				if (stats_.preconditionerFallbacks) detail << ", block-Jacobi fallbacks " << stats_.preconditionerFallbacks;
 				if (!progress->Report(t_, end, detail.str())) return Done(result, AdvanceResult::Status::Stopped);
 			}
 			const double tn = segJ_ + 1 == segN_ ? segTarget_ :

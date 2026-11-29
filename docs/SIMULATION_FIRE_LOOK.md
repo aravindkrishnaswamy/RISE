@@ -475,7 +475,14 @@ livelier pilot phase: 2042 K, tip sd 0.25 m.)
   peaks at about 38 mg at 2.5 s and then falls slowly to 26 mg as smoke leaves the top. Heat release holds at 30–34 kW; the pilot at
   13.5–16.3 kW with no trend.
 - **Stable.** No retries, no step halvings, no refusal over 3655 steps; cost per step as the look study's C.
-- Not run: the same without soot radiation coupling (G plus the pilot); a tier-8 check.
+- Not run: the same without soot radiation coupling (G plus the pilot).
+- **Tier 8 (`hearth`'s final settings, measured 2026-11-28, window 2.5-6.5 s, 65 frames).** Bake 95 min of Metal, 4052
+  steps, 2.94 GB, no retries, pilot 10.3 kW = 33% of the fire's 30.7 kW at the end. The flame is taller than tier 6's:
+  the highest gas above 1000 K is 1.39 m (fire time 2.94-3.0 s; 1.36 m at 2.62 s, 1.33 m at 4.94 s), median 0.93 m, mean
+  0.96 m, above 1.0 m in 21 of 65 frames and above 1.2 m in 5 (tier 6: 1.04 m at most over the same window).
+  Above the flame the plume is a narrow jet centred at x = y = 1.057 m (the 3.24 m domain lets it run to the top): on the
+  axis 4.1 m/s at 1.5 m (1.4-7.3 over time) and 540 K (360-780 K), 3.8 m/s (2.0-6.0) and 460 K at 2.0 m; the time-mean
+  half-width is 0.16 m at 1.45-1.65 m (2.7, 1.7 and 0.9 m/s at 0.09, 0.15 and 0.21 m from the axis at 1.55 m).
 
 **Images** (`rendered/fire_look/sustained/`, git-ignored): `SP_y0.10_cap0.45_sa1_pilot16_t{1.5,2.5,3.5,4.5,5.5}_spectral_ev3.0_common.png`
 (the look study's camera and set, common EV 3), linear EXRs in `raw/`, and `sustained_contact_sheet.png`: the
@@ -486,8 +493,8 @@ sustained strip above C's own strip (1.5, 2.5, 3.0 s) at the same exposure. Scen
 it, steadily for at least 4 s, at no extra cost. It does not keep the start-up's 0.5–1.1 m tongues: those need the
 starting plume as well. For `hearth` that is enough to replace the quarter-speed slow motion with a real-time shot:
 the scene now uses `pilot_duration 16` and fire time 2.5-6.5 s (proof baked at tier 6: 49 min, no retries; five proof
-frames show the bright flame throughout). Its pennant, laid out for the start-up plume, folds over its rod in the
-steady plume and hangs limp from about 4.5 s: a cloth set-up question, open (SIMULATION_SHOWCASE.md "hearth").
+frames show the bright flame throughout). Its pennant, laid out for the start-up plume, folded over its rod in the
+steady plume and hung limp from about 4.5 s; it is now a strip above the tier-8 flame (SIMULATION_SHOWCASE.md "hearth").
 
 ### Route B scoped: certifying a larger fire on this burner (not done)
 

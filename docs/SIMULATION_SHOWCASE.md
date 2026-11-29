@@ -1,7 +1,7 @@
 # Simulation showcase scenes
 
 2026-11-27/28. Branch `simulation-liquid`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
-`cloth.shell` m3a.8 for the finals below (m3a.9 since 2026-11-28: still air by default and `silk-charmeuse`; the cloth scenes are re-baked after it), `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
+`cloth.shell` m3a.9 (2026-11-28: still air by default and `silk-charmeuse`) for the `conjurer`, `honey` and `monsoon` finals below; `unveiling`'s final is m3a.10 (its m3a.9 bake failed; the m3a.10 solver fix changes no frame of the others, but the version makes their caches stale by key, see its section) and `hearth`'s is not part of that re-bake, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
 coupling the engine has. Each section gives the idea, what it demonstrates, the design history (what was tried and
@@ -14,12 +14,12 @@ first. So they get their own folder, `scenes/Showcase/Simulation/`, driven by `s
 
 | Scene | Idea | Solvers | Coupling | Hero (final) |
 |---|---|---|---|---|
-| `unveiling` | silk drawn off a crystal orb | cloth | cloth with analytic colliders, a keyframed pin, self-collision | `rendered/showcase/unveiling/final/unveiling_denoised0085.png` |
+| `unveiling` | silk drawn off a crystal orb | cloth | cloth with analytic colliders, a keyframed pin, self-collision | `rendered/showcase/unveiling/final/unveiling_denoised0085.png` (m3a.10 final) |
 | `conjurer` | two props tossed up into a silk canopy | cloth + rigid | implicit cloth-rigid (analytic bodies with coupling surfaces), body-body contact | `rendered/showcase/conjurer/final/conjurer_denoised0022.png` |
 | `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | `rendered/showcase/tide/final/tide_denoised0010.png` |
 | `honey` | honey drizzled from a dipper onto stretched linen | viscous liquid + cloth | an inflow source; owned implicit sheet with viscosity | `rendered/showcase/honey/final/honey_denoised0070.png` |
 | `monsoon` | rain fills an awning that spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; drop source and drain | `rendered/showcase/monsoon/final/monsoon_denoised0075.png` |
-| `hearth` | a sooty pool fire held bright by a sustained pilot (scene restaged 2026-11-28; final below is the earlier slow-motion cut), a pennant riding its updraft | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0036.png` |
+| `hearth` | a sooty pool fire held bright by a sustained pilot (real time, restaged 2026-11-28; the earlier slow-motion cut is `final_slowmo_16fps/`), a pennant riding its updraft above the flame | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0048.png` |
 
 Every solver: cloth (`unveiling`, `conjurer`, `honey`, `monsoon`, `hearth`), rigid (`conjurer`, `tide`, `monsoon`),
 liquid (`tide`, `honey`, `monsoon`), fire (`hearth`). Every coupling: cloth-rigid (`conjurer`), liquid-rigid (`tide`),
@@ -63,7 +63,7 @@ scripts/simulation_showcase.sh proof all
 crystal orb on it; after 1.8 s the rod rises and draws back, the silk's hem slides over the orb and lifts away.
 
 **Demonstrates.** cloth.shell alone: a heavy silk satin (the built-in `silk-charmeuse`, 0.14 kg/m², since m3a.9;
-the finals below used the same mass and bending as overrides on silk-lightweight with `drag_coefficient 1.0`) in still
+the m3a.8 final below used the same mass and bending as overrides on silk-lightweight with `drag_coefficient 1.0`) in still
 air (the m3a.9 default), gathered onto the rod (1.11 m on 1.0 m, so it hangs in folds), barrier contact with three analytic colliders
 (the floor plane, the plinth box, the orb sphere), self-collision, friction, a pinned edge that follows a keyframed
 scene object (`pin v0 follow rod`, the rod's `timeline`). Renderer: `weave_material` silk with thin transmission, a
@@ -78,13 +78,39 @@ later than the proof: 86 at proof, **85** at final).
 **Proof.** 31 × 31 vertices (cloth-weight round): **30 s**, 0.18 GB, 1 step halving, none unconverged; the proof frames
 listed are the round-2 ones (silk-lightweight, no air), not re-rendered. Frames `rendered/showcase/unveiling/proof/unveiling_denoised00{20,60,86,110,150}.png`.
 
-**Final (measured).** 61 × 61 vertices, 151 frames: **370 s** wall, **0.55 GB** RSS, 13 step halvings (the gathered
+**Final, m3a.8 (measured).** 61 × 61 vertices, 151 frames: **370 s** wall, **0.55 GB** RSS, 13 step halvings (the gathered
 start), none unconverged, no warning. Hero 1920 × 1080, 512 spp: 5 min 49 s (349 s) →
-**`rendered/showcase/unveiling/final/unveiling_denoised0085.png`**. Animation 960 × 540, 64 spp, 151 frames: 30 min (1,823 s)
-→ `rendered/showcase/unveiling/final/anim/`, `rendered/showcase/movies/unveiling.mp4`. The first final (silk-lightweight,
+`rendered/showcase/unveiling/final_m3a8/unveiling_denoised0085.png` (moved from `final/` on 2026-11-28). Animation 960 × 540, 64 spp, 151 frames: 30 min (1,823 s)
+→ `rendered/showcase/unveiling/final_m3a8/anim/`, `rendered/showcase/movies/previous/unveiling_m3a8.mp4`. The first final (silk-lightweight,
 no air, flat on the rod: 119 s) is kept in `rendered/showcase/unveiling/final_previous/` and
 `rendered/showcase/movies/previous/unveiling.mp4`; why it changed: "Cloth weight and shimmer" below. Improve: the
 orb's dispersion shows as colour in its body but the caustic on the plinth stays faint.
+
+**m3a.9 final bake failed; fixed in the solver, m3a.10 (2026-11-28).** `silk-charmeuse` with the default air at 61 x 61,
+the scene as committed: m3a.9 stopped after 101 s with "cloth Newton did not reach its tolerance (residual 10.197870
+m/s^2)", 3 of 151 frames written (log: `rendered/showcase/unveiling/final_m3a9_failed_bake/`). Not the air: the same
+scene fails with `drag_coefficient 0` (residual 1.35, in m3a.8 and m3a.9 alike), with m3a.8's air (C_d 1.0, rho 1.2)
+under m3a.9's drag area (44), at 41 x 41 (0.063) and 51 x 51 (7.0), with 32 substeps (157) and with half the gather
+(`stretch_u 0.95`, frame 9); m3a.8's final had passed by chance under its checkerboard drag area, already at 13 halvings.
+The cause, from a per-iteration Newton trace: the fall onto the orb crumples the sheet into self-contact, and a cloth-cloth
+pair whose points are only partly neighbours in the element pattern leaves an indefinite piece of its (projected,
+positive definite) block in the pattern part that the multigrid is built on; the multigrid set-up then failed on the
+projected Hessian itself, Newton was given no direction, fell back to scaled gradient steps and stalled (t = 0.085 s, h
+down to 1.3e-4 s). m3a.10 solves that system by block-Jacobi CG on the whole matrix ([contract](SIMULATION_SOLVER_CONTRACT.md),
+Appendix C); runs that never reach that case keep their frames (`conjurer`'s m3a.10 bake: all 91 silk and props frames
+byte-identical to its m3a.9 cache). The scene is unchanged. Note that the gathered start (the whole sheet compressed 10 %
+along u) stores about 4 J of membrane energy, ten times the drape's drop, so the silk crumples at up to 5.5 m/s in frames
+1-6 before it unfurls over the orb; the m3a.8 final shows the same.
+
+**Final, m3a.10 (measured, 2026-11-28).** 61 × 61, 151 frames: **753 s** wall (the first minutes beside another bake),
+**0.57 GB** RSS, 16 step halvings (the crumple, frames 0-3), none unconverged, 102 block-Jacobi fallbacks, no warning; the
+sheet stays outside the orb's 2 mm offset in every frame (nearest 0.1302 m from its centre, radius 0.128).
+Hero frame 85 (the hem halfway across the orb, as before) 1920 × 1080, 512 spp: 10 min (600 s, machine shared) →
+**`rendered/showcase/unveiling/final/unveiling_denoised0085.png`**. Animation 960 × 540, 64 spp, temporal filter smooth,
+151 frames: 49 min (2,933 s, shared) → `rendered/showcase/unveiling/final/anim/`, `rendered/showcase/movies/unveiling.mp4`
+(the m3a.8 movie is `movies/previous/unveiling_m3a8.mp4`). Contact sheet `movies/sheets/unveiling_m3a9.png` (every 9th
+frame): the brief crumple onto the orb, the drape, the hem sliding off as the rod rises, the silk hanging in folds; nothing
+exploded or passed through the orb.
 
 ## conjurer (cloth + rigid) — final
 
@@ -125,6 +151,15 @@ Hero 1920 × 1080, 512 spp, 6 min 31 s (391 s) → **`rendered/showcase/conjurer
 animation 960 × 540, 64 spp, 91 frames, 21 min (1,256 s) → `rendered/showcase/conjurer/final/anim/`,
 `rendered/showcase/movies/conjurer.mp4`. The round-2 final (silk-lightweight, no air, 49 × 49, the spot through the
 canopy: 402 s) is kept in `rendered/showcase/conjurer/final_previous/` and `rendered/showcase/movies/previous/`.
+
+**Final, m3a.9 (2026-11-28, `silk-charmeuse`, default air).** The same scene (61 x 61): **471 s** wall, **0.66 GB** RSS; the
+silk `newton 30, cg 135, halvings 0, unconverged 0, projected 0`. Hero frame **22** unchanged, 1920 x 1080, 512 spp, 577 s
+(the machine was shared) → `rendered/showcase/conjurer/final/conjurer_denoised0022.png` (practically the same picture as the
+m3a.8 one; the canopy sags the same way). Animation 960 x 540, 64 spp, temporal filter smooth, 91 frames, 1,652 s →
+`rendered/showcase/conjurer/final/anim/`, `movies/conjurer.mp4` (the m3a.8 movie is `movies/previous/conjurer.mp4`, the
+round-1 one `previous/conjurer_v1.mp4`; the m3a.8 frames `rendered/showcase/conjurer/final_m3a8/`). Contact sheet
+`movies/sheets/conjurer_m3a9.png`: the canopy rises as the props hit it, then settles into a steady sag; nothing exploded.
+Flicker (`flick seq`, mean frame-to-frame change in 8-bit luma, frames 60-88, the curtain at left): 0.041 (m3a.8) -> 0.012.
 
 ## tide (liquid + rigid) — final
 
@@ -167,6 +202,12 @@ lower blocks and topples the ball, and the stack drifts off afloat rather than b
 meeting the standing tower) 1920 × 1080, 512 spp → **`rendered/showcase/tide/final/tide_denoised0010.png`**;
 animation 960 × 540, 64 spp → `rendered/showcase/tide/final/anim/`. Render times: hero 12 min (732 s), animation 47 min (2,815 s).
 
+**Re-rendered 2026-11-28 (no re-bake).** `tide` has no cloth: the cache of the final above reports `complete` under the m3a.9
+binaries, so only the renders were redone, with the frame default of fixed sample patterns and the temporal filter (cache
+read from the previous round's scratch folder). Hero frame 10 unchanged, 656 s; animation 3,399 s (shared machine) →
+`rendered/showcase/tide/final/`, `movies/tide.mp4` (before: `movies/previous/tide.mp4`, frames `tide/final_m3a8/`); sheet
+`movies/sheets/tide_m3a9.png`. Flicker, frames 90-115 over the still backdrop at the left and top: 0.235 -> 0.090.
+
 ## honey (viscous liquid + cloth) — a real pour (M9)
 
 **Idea.** Honey drizzled from a wooden dipper onto a linen napkin stretched in a square walnut frame: the rope thins
@@ -195,7 +236,12 @@ floor) and the linen at **1.0 kg/m²**: **2,982 s** (50 min) wall, **1.16 GB** R
 linearisation correction up to 0.18% (no warning), barrier holes 0, no clamped faces; the source added 0.4497 L, the
 liquid within 0.0001 L of its target. Hero (the rope landing on its spreading pool) 1920 × 1080, 512 spp →
 **`rendered/showcase/honey/final/honey_denoised0070.png`**; animation 960 × 540, 64 spp, 151 frames →
-`rendered/showcase/honey/final/anim/`. Render times: hero 6 min 5 s (365 s), animation 36 min (2,177 s). Improve: no coiling (needs a rope several cells across
+`rendered/showcase/honey/final/anim/`. Render times: hero 6 min 5 s (365 s), animation 36 min (2,177 s) (these are the m3a.8 numbers; the m3a.9 re-bake is below). **m3a.9 re-bake (2026-11-28, linen in default air, same scene):** **3,174 s** (53 min) wall, **1.17 GB** RSS; 4,801 steps; rotation stretch up to
+0.15%, linearisation correction up to 0.16% (no warning), linen no halving, none unconverged, barrier holes 0, no clamped
+faces; source added 0.4497 L, liquid volume 0.4547 L. Hero frame 70 unchanged (480 s; practically identical to the m3a.8
+one), animation 2,724 s, flicker (frames 100-130, backdrop at upper left) 0.100 -> 0.030; movie `movies/honey.mp4`, before
+`movies/previous/honey.mp4`, m3a.8 frames `rendered/showcase/honey/final_m3a8/`, sheet `movies/sheets/honey_m3a9.png`
+(the pour, the pool, the taper-off read as before). Improve: no coiling (needs a rope several cells across
 where it buckles: a finer grid than a warning-free bake allowed here); the pool's rim is smooth at 96 cells.
 
 ## monsoon (liquid + cloth + rigid, one group) — real rain (M9)
@@ -240,15 +286,23 @@ spill over the low edge with the rain still falling and a crater where it lands)
 rotation stretch up to 0.44%, linearisation correction up to 0.18% (no warning), barrier holes 0 (5 faces not
 judged), no clamped faces; rain added 21.61 L, the drain removed 2.92 L, liquid volume within 0.01 L of its target.
 Hero 1920 × 1080, 512 spp, 9 min 29 s → **`rendered/showcase/monsoon/final/monsoon_denoised0075.png`**; animation
-960 × 540, 64 spp, 121 frames, 42 min → `rendered/showcase/monsoon/final/anim/`. Improve: the ground and sky are
+960 × 540, 64 spp, 121 frames, 42 min → `rendered/showcase/monsoon/final/anim/` (m3a.8 numbers; the m3a.9 re-bake is below).
+**m3a.9 re-bake (2026-11-28, awning in default air, same scene):** **1,577 s** (26 min; the machine was less busy) wall,
+**2.54 GB** RSS; 3,386 steps; awning no halving, none unconverged; sheet rotation stretch up to **0.95%** (was 0.44%: under
+the 1% warning threshold but close; a note for the cloth/liquid owners), linearisation correction up to 0.45%, barrier
+holes 0 (5 faces not judged), no clamped faces; rain added 21.61 L, drain removed 2.764 L, liquid volume 68.24 L (target
+68.24 L). Hero frame 75 unchanged (493 s): the same spill; the awning is a little steeper-edged and the floats sit
+differently. Animation 2,046 s; flicker (frames 90-115, whole frame) 6.44 -> 5.76, the still backdrop 0.154; movie
+`movies/monsoon.mp4`, before `movies/previous/monsoon.mp4`, m3a.8 frames `rendered/showcase/monsoon/final_m3a8/`, sheet
+`movies/sheets/monsoon_m3a9.png`. Improve: the ground and sky are
 still plain (an environment map or a courtyard set would finish it).
 
 ## hearth (fire + cloth) — final
 
 **Idea.** A fire-lit still life (real time since 2026-11-28; slow motion before). A pool fire burns in a ring of firebrick on a slate floor and is the
 room's only key light: a yellow-orange flame on a blue base, puffing, under a dark smoke column. A saffron silk
-pennant, pinned along one edge to an iron rod behind the fire and laid out over the plume, is lifted and tossed by the
-updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
+pennant, pinned along its lower edge to an iron rod 1.55 m up and standing in the plume's jet above the flame, is
+tossed by the updraft; a heavy glass tumbler of water on a low oak stool catches the flame; a faint cool moonlight is the only other
 light.
 
 **Demonstrates.** fire.methane version 4 (the certified 0.30 m / 33 kW burner, tier 6 proof / tier 8 final, fast mode)
@@ -289,6 +343,7 @@ set readable, ACES rolls the flame core off); the EXR is the primary output.
 | **pennant 4** | the rod raised to 1.42 m | the tier-8 pilot flame is taller than tier 6's (to about 1.4 m in the biggest puffs): at 1.22 m it licked the silk, which nothing in the model burns |
 | **round 3** (2026-11-28) | `pilot_duration 16`, window 2.5-6.5 s, real time: 96 frames 1/24 s apart (`time_end` 3.958), pennant 241 frames at 60 Hz, `time_offset` 2.5; showcase frames hero 48, 12 36 60 84 | the owner wants the tall flame sustained; the sustained pilot holds the bright flame through 6 s; the pennant, laid out for the start-up plume, was folded over the rod by about 1.5 s and from about 2 s of the shot hung limp below it (resolved by the next row) |
 | **pennant 5** (2026-11-28) | a 0.30 x 0.58 m strip, 30 g/m², pinned along its lower edge to a rod 1.15 m up directly over the plume axis (x = y = 1.04), standing up and leaning 30 degrees towards the camera | the sustained plume is a narrow jet (about 4 m/s on the axis, 0.25 m wide, 2-6 m/s with the puffs) that lifts a level sheet 5-25 times its weight: the sheet is thrown over a rod beside the jet (1.36 m from the axis) and then hangs limp outside it, at every density from 25 to 70 g/m² and every rod height from 1.0 to 1.42 m tried. A light strip pinned inside the jet stays up (free edge 1.38-1.70 m, never below the rod, 0.17 m or more clear of the 1000 K gas), leaning either way with the puffs and flicking its tip |
+| **pennant 6** (2026-11-28) | tier-8 fire; a 0.38 x 0.58 m strip, **15 g/m^2**, pinned to a rod **1.55 m** up over the axis, leaning 30 degrees; `substeps 16`, `newton_iterations 100`; camera pulled back and up (`location` 2.12 -1.48 0.40, `lookat` z 1.06, `fov` 50), the rim spot moved up 0.40 m with it, the wall raised to 9 m | at tier 8 the gas above 1000 K reaches 1.39 m (fire time 3.0 s) and the rod at 1.15 m sat in it; the 17 x 31 bake of the 0.30 m, 30 g/m^2 strip stopped at 2.117 s (residual 64 m/s^2). Scratch tests: self-collision off converged, 16 substeps converged, 100 Newton iterations alone failed (16.6); the coordinator's diagnosis: with self-collision on, some self-contact pairs made the multigrid preconditioner set-up fail and the solver fell back to gradient steps, fixed in cloth.shell m3a.10 (block-Jacobi CG fallback): the original 17 x 31 strip then bakes with default settings (88 s, 2376 fallbacks, none unconverged). A rod 0.14 m above the flame holds the silk clear and the jet there (4 m/s, 0.16 m half-width) keeps it up. Tried (bake 36-72 s each, all 241 frames): rod 1.50 m (failed at 2.18 s, residual 0.002), 1.55 m, 1.60 m; widths 0.30, 0.34, 0.38 m; 15, 20, 30, 36, 40 g/m^2 (the heavier the strip, the more it crumples: centreline chord/arc 0.77 at 40 g/m^2, 0.85 at 30, 0.91 at 15) |
 
 **Proof.** Tier 6 fire, window to 2.07 s, 18 frames: **954 s** (16 min), 1.45 GB RSS; pennant 13 × 25 at 60 Hz: 3 s.
 Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR beside each; pennant 3, rod at 1.22 m).
@@ -298,8 +353,28 @@ Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR 
 13 s each) `rendered/showcase/hearth/proof/hearth_denoised00{12,36,48,60,84}.png` and the strip
 `hearth_sustained_proof_sheet.png`: a bright yellow flame with a blue rim in every frame. With pennant 5 (the cloth alone re-baked against the cached fire: 9 × 17, 16 s, 0.24 GB) the same frames are re-rendered and the strip is
 `hearth_pennant_proof_sheet.png` (`hearth_sustained_proof_sheet.png` keeps the earlier pennant); the pennant stands over the rod in every frame.
-The tier-8 final bake and the animation are **not** redone (they wait for the new animation-rendering method); the
-final paragraph below is the earlier slow-motion cut.
+**Look pass (2026-11-28).** At pennant 5 the strip was small, dim and lost against the dark wall. Changes (no fire or cloth
+change): the camera aims higher and is slightly tighter (`lookat` z 0.90, `fov` 48: the ring and the pennant's 1.70 m free
+edge both stay in frame), the silk painters are brighter (warp 0.95 0.55 0.15, weft 1.0 0.80 0.40), the plaster is a little darker
+(0.36 0.31 0.26), and a faint cool `spot_light` (`pennant_rim`, power 0.0065, between the wall and the pennant, aimed back at it)
+back-lights the silk; it reads in frames 12 36 48 60 84 with the flame still the dominant light. Tried and dropped: a
+narrow cone (4 deg inner, power 0.0045: pennant dim again) and a hard 20 deg cone (a visible disc of haze round the pennant).
+**Tier-8 sustained fire bake (final settings, window 2.5-6.5 s, 65 frames):** 5,688 s (95 min) of Metal, 4052 steps,
+2.94 GB RSS, no retries, no solver warnings, pilot 10.3 kW = 33% of 30.7 kW at the end. The tier-8 flame is taller than tier 6's
+(gas above 1000 K up to 1.39 m at fire time 3.0 s, median 0.93 m; SIMULATION_FIRE_LOOK.md "Sustained pilot"), which is why the pennant moved up.
+**Final (2026-11-28, real time, measured).** Fire tier 8, fast mode, `pilot_duration 16`, window 2.5-6.5 s (the bake above, a cache hit:
+key `33c865aaf9a0` unchanged); pennant 19 x 31 (589 vertices) at 60 Hz, 241 frames, rebaked against the cached fire in **54 s**, 0.59 GB (cloth.shell m3a.10; the m3a.9 bake of the same scene has byte-identical frames), Newton
+12,710 iterations, no halving, none unconverged, no projected steps, no block-Jacobi fallbacks. **Clearance** (the cloth's vertices against the cell boxes of the cached
+fire's gas above 1000 K, for each of the 96 rendered frames and the fire frames either side of it): **minimum 0.142 m, mean 0.493 m**; the minimum is the
+rod line against the 1.39 m puff at 0.5 s of the shot. The strip stands the whole shot: 59-88 degrees above horizontal seen from its rod (mean 80), free edge 1.95-2.10 m,
+highest vertex 2.12 m, nothing below the rod, free-edge sway 0.3 m. Hero (frame 48) and frames 12 36 60 84, 1920 x 1080, spectral, 256 spp, 16 wavelengths, OIDN: 16 min 4 s for frame 48 (14.5-25 min for the others, on a shared machine) -> **`rendered/showcase/hearth/final/hearth_denoised0048.png`** (and `.exr`; `hearth_denoised00{12,36,60,84}.png`);
+animation 1920 x 1080, 16 spp (the same samples per frame as the 960 x 540, 64 spp animations), 96 frames, `temporal_filter smooth`, fixed sample pattern: 1 h 38 min -> `rendered/showcase/hearth/final/anim/` and
+**`rendered/showcase/movies/hearth_1080.mp4`** (24 fps, 4 s, the encoding above); contact sheet `rendered/showcase/hearth/final/hearth_contact_sheet.png`.
+Framing: camera `2.12 -1.48 0.40` looking at `1.10 1.12 1.06`, `fov` 50 (the ring and the pennant's 2.12 m top in frame, 14% headroom). The faint
+moonlight casts the rod's and the pennant's shadows on the wall (down and to the left of them); they are physical, part of the look pass, and sit just
+above the flame tip in the hero. The silk's cool halo is the rim spot in the haze. Not done: the silk is not lit from the flame as strongly as the old
+1.15 m rod allowed (it is 1.5-2.1 m up); a larger pennant than 0.38 x 0.58 m would leave the jet.
+The paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
 
 **Final (measured).** Fire tier 8 (69 × 69 × 106), fast mode, window to 2.07 s, 18 frames: **1,698 s** (28 min) of Metal,
 **2.65 GB** RSS, no retries; pennant 19 × 37 at 60 Hz, 64 frames: 8 s, 0.55 GB, Newton converged every step (no
@@ -375,8 +450,10 @@ leaves the orb the silk swings to 10.8 degrees past hanging, then -2.2, -3.5, +2
 pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; `monsoon` 272 s, 1.0 GB, the awning no
 halving, rotation stretch up to 0.38%; `honey` 903 s, 0.65 GB, the linen no halving, rotation stretch up to 0.089%.
 No warnings. A stiffer charmeuse (stretch 1600 / 1200 N/m) failed `unveiling`'s gathered start in its first Newton
-solve, so the record keeps silk-lightweight's stretch and shear. The finals and movies above are still the m3a.8 ones;
-they are re-baked and re-rendered with the animation work.
+solve, so the record keeps silk-lightweight's stretch and shear. Final re-bake (2026-11-28/29): `conjurer`, `honey` and
+`monsoon` re-baked and re-rendered with the animation work (their sections above); `tide` re-rendered only; **`unveiling`'s
+final bake fails** (Newton residual 10.2 m/s^2 at frame 3 of 151), so its final, hero and movie are still the m3a.8 ones;
+`hearth` was not touched.
 
 ## Engine requests
 
@@ -420,16 +497,18 @@ All on the 16-core machine, binaries of `cc746ac42` (M9) and, for `unveiling` an
 round, `0e911fac8`; liquid bakes with `threads 8`; RSS is `/usr/bin/time -l`'s peak. Every animation is numbered PNG
 frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` and an MP4 in
 `rendered/showcase/movies/` (`ffmpeg -framerate 30 ... -c:v libx264 -pix_fmt yuv420p -crf 16 -preset slow -movflags
-+faststart`; `hearth` at 16 fps); the movies before the cloth-weight round are in `rendered/showcase/movies/previous/`.
++faststart`; `hearth_slowmo_16fps` at 16 fps, `hearth_1080` at 24 fps); the movies before the cloth-weight round are in `rendered/showcase/movies/previous/`.
 
 | Scene | Final simulation | Bake (wall) | Peak RSS | Progress detail | Hero (1920 × 1080, 512 spp) | Animation (960 × 540, 64 spp) |
 |---|---|---|---|---|---|---|
-| `unveiling` | satin 0.14 kg/m², drag 1.0, gathered, 61 × 61, 151 frames | 370 s | 0.55 GB | 13 halvings, none unconverged, no warning | frame 85, 5 min 49 s | 151 frames, 30 min |
-| `conjurer` | satin 0.14 kg/m², drag 1.0, 61 × 61, 91 frames | 528 s | 0.64 GB | no halving, none unconverged | frame 22, 6 min 31 s | 91 frames, 21 min |
-| `tide` | 128 cells, 121 frames | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 12 min | 121 frames, 47 min |
-| `monsoon` | 128 cells, awning 41 × 35, 121 frames | 3,247 s | 2.75 GB | rotation 0.44%, linearisation 0.18%, holes 0 | frame 75, 9 min 29 s | 121 frames, 42 min |
-| `honey` | 96 cells, linen 33 × 33 at 1.0 kg/m², 151 frames | 2,982 s | 1.16 GB | rotation 0.18%, linearisation 0.18% (the 128-cell bake warned at 1.8%: not shipped) | frame 70, 6 min 5 s | 151 frames, 36 min |
-| `hearth` | fire tier 8, window 1.0-2.07 s, 18 frames; pennant 19 × 37 at 60 Hz | 1,698 s (fire, Metal) + 8 s | 2.65 GB | fire: no retries; pennant: no halving, none unconverged | frame 36, 13 min | 64 frames (32 spp), 30 min |
+| `unveiling` | `silk-charmeuse` 0.14 kg/m², default air (C_d 1.2), gathered, 61 × 61, 151 frames (m3a.10; m3a.8: 370 s, 13 halvings; m3a.9 failed at frame 3) | 753 s | 0.57 GB | 16 halvings, none unconverged, 102 block-Jacobi fallbacks, no warning | frame 85, 10 min (shared) | 151 frames, 49 min (shared) |
+| `conjurer` | `silk-charmeuse`, default air, 61 × 61, 91 frames (m3a.9) | 471 s | 0.66 GB | no halving, none unconverged | frame 22, 9 min 37 s | 91 frames, 28 min (temporal filter) |
+| `tide` | 128 cells, 121 frames (cache kept; re-rendered 2026-11-28) | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 11 min | 121 frames, 57 min (temporal filter) |
+| `monsoon` | 128 cells, awning 41 × 35, default air, 121 frames (m3a.9) | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
+| `honey` | 96 cells, linen 33 × 33 at 1.0 kg/m², default air, 151 frames (m3a.9) | 3,174 s | 1.17 GB | rotation 0.15%, linearisation 0.16% (the 128-cell bake warned at 1.8%: not shipped) | frame 70, 8 min | 151 frames, 45 min (temporal filter) |
+| `hearth` | fire tier 8, window 2.5-6.5 s, 65 frames (sustained pilot); pennant 19 × 31 at 60 Hz | 5,688 s (fire, Metal) + 54 s | 2.94 GB | fire: no retries; pennant: no halving, none unconverged; clearance to 1000 K gas 0.142 m min | frame 48, 256 spp, 16 min | 96 frames, 1920 × 1080, 16 spp, 1 h 38 min |
+
+The `hearth` row is the 2026-11-28 real-time restage; the earlier slow-motion cut: fire tier 8, window 1.0-2.07 s, 18 frames, 1,698 s of Metal, 2.65 GB; pennant 19 × 37, 8 s; hero frame 36, 13 min; animation 64 frames (32 spp), 30 min.
 
 ## Tests and the corpus
 
@@ -454,10 +533,8 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
   contact sheets, not by the owner); that the `tide` corner film is a numerical wall jet rather than physics (from its thinness and its
   appearance only at 128 cells); that the `honey` warning at 128 cells comes from the rope's landing (the only impact).
 - **Not done.** A `honey` rope that coils (needs a finer grid
-  than a warning-free bake allowed); a sustained flame for `hearth` at final quality (the
-  sustained pilot is in and proofed, round 3; the larger certified fire is scoped in SIMULATION_FIRE_LOOK.md, not
-  done); the `hearth` pennant in the steady plume (limp from about 4.5 s); the round-1/2 proof frames of `hearth`
-  show the pennant at its earlier 1.22 m rod height.
+  than a warning-free bake allowed); the larger certified fire for `hearth` (scoped in SIMULATION_FIRE_LOOK.md, not
+  done); the round-1/2 proof frames of `hearth` show the pennant at its earlier 1.22 m rod height.
 - **Builds.** Proof and final caches were baked with four binary copies (`cc071c604`, `1b4f924db`, `cc746ac42` for
   the M9 scenes, and the fire-version-4 thin-LTO build of `65e4b5838` for `hearth`); non-fire bytes are the same across
   them, but a partial cache resumes only with its own build.
