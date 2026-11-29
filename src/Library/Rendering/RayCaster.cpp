@@ -1688,7 +1688,10 @@ bool RayCaster::CastRayImpl_(
 						{
 							// Sample from guiding distribution.
 							Scalar guidePdf = 0;
-							const Point2 xi2D( mediumSampler.Get1D(), mediumSampler.Get1D() );
+							// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+							const Scalar xi2DU = mediumSampler.Get1D();
+							const Scalar xi2DV = mediumSampler.Get1D();
+							const Point2 xi2D( xi2DU, xi2DV );
 							wi = rc.pGuidingField->SampleVolume( volGuideHandle, xi2D, guidePdf );
 
 							if( guidePdf > 0 )
@@ -2645,7 +2648,9 @@ bool RayCaster::CastRayNMImpl_(
 								1,std::memory_order_relaxed);
 						}
 							Scalar guidePdf = 0;
-							const Point2 xi2D( mediumSampler.Get1D(), mediumSampler.Get1D() );
+							const Scalar xi2DU = mediumSampler.Get1D();
+							const Scalar xi2DV = mediumSampler.Get1D();
+							const Point2 xi2D( xi2DU, xi2DV );
 							wi = rc.pGuidingField->SampleVolume( volGuideHandleNM, xi2D, guidePdf );
 
 							if( guidePdf > 0 )

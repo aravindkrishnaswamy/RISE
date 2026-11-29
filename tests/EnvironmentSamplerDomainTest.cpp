@@ -50,14 +50,15 @@ class PairSequence final:public ISampler {
 public:
     PairSequence(double u,double v):a(u),b(v){}
     Scalar Get1D() override {++index;return index==1?.5:index==2?a:index==3?b:.37;}
-    Point2 Get2D() override {return Point2(Get1D(),Get1D());}
+    // Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+    Point2 Get2D() override {const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV );}
 };
 class RootSequence final:public ISampler {
     bool initial=true;double first;
 public:
     explicit RootSequence(double u):first(u){}
     Scalar Get1D() override {if(initial){initial=false;return first;}return .37;}
-    Point2 Get2D() override {return Point2(Get1D(),Get1D());}
+    Point2 Get2D() override {const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV );}
 };
 class UnitBSDF final:public IBSDF,public Reference {
 public:
@@ -194,7 +195,7 @@ class DirectSequence final:public ISampler {
 public:
     DirectSequence(double u,double v,bool hasFinite):a(u),b(v),finite(hasFinite){}
     Scalar Get1D() override {const unsigned int i=index++;return finite?(i==0?.5:i==1?a:i==2?b:.37):(i==0?a:i==1?b:.37);}
-    Point2 Get2D() override {return Point2(Get1D(),Get1D());}
+    Point2 Get2D() override {const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV );}
 };
 void BetweenProbeDirectControls(){
     // Real direct-only NEE path: no BSDF continuation can recover missed source

@@ -220,7 +220,10 @@ void CoatedSPF::ScatterImpl(
 		//     broad field the substrate's own sampler cannot reach once its
 		//     lobe is narrow; this caps M's sample weight.  Tagged diffuse:
 		//     it is what the recycled light is.
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		wo = GeometricUtilities::CreateDiffuseVector( onb, ptrand );
 		const bool   valid = ( Vector3Ops::Dot( wo, n ) > 0 ) && ( Vector3Ops::Dot( wo, geomN ) > 0 );
 		const Scalar q = valid ? PdfImpl( ri, wo, nm, ior_stack ) : Scalar(0);

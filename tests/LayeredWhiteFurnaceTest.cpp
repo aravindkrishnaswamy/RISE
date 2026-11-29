@@ -197,7 +197,10 @@ static double DirectionalAlbedo(
 		// AVERAGED OVER POSITIONS.  Its rows move the shading point every
 		// draw (a flat, uniform fixture, so nothing else changes).
 		if( jitterPosition ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			ri.ptIntersection = p;
 			ri.ray.origin = Point3( rayOrigin0.x + p.x, rayOrigin0.y + p.y, rayOrigin0.z );
 		}

@@ -691,8 +691,11 @@ class MultiLobeSPF : public virtual ISPF, public virtual Reference
 		ScatteredRay s;
 		s.type = ScatteredRay::eRayDiffuse;
 		s.isDelta = false;
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar xi2U = sampler.Get1D();
+		const Scalar xi2V = sampler.Get1D();
 		s.ray.Set( ri.ptIntersection,
-			SampleCosPower( axis, n, sampler.Get1D(), sampler.Get1D() ) );
+			SampleCosPower( axis, n, xi2U, xi2V ) );
 		s.pdf = CosPowerPdf( Vector3Ops::Dot( s.ray.Dir(), axis ), n );
 		s.kray = RISEPel( kray, kray, kray );
 		s.krayNM = kray;
@@ -711,8 +714,10 @@ class MultiLobeSPF : public virtual ISPF, public virtual Reference
 		ScatteredRay s;
 		s.type = ScatteredRay::eRayDiffuse;
 		s.isDelta = false;
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
 		s.ray.Set( ri.ptIntersection,
-			SampleCosPower( axis, n, sampler.Get1D(), sampler.Get1D() ) );
+			SampleCosPower( axis, n, xiU, xiV ) );
 		s.pdf = MultiLobeAggregatePdf( Vector3Ops::Dot( s.ray.Dir(), axis ) );
 		s.kray = RISEPel( 1, 1, 1 );
 		s.krayNM = 1;
@@ -1212,8 +1217,10 @@ class HWSSMultiLobeSPF : public virtual ISPF, public virtual Reference
 			ScatteredRay s;
 			s.type = ScatteredRay::eRayDiffuse;
 			s.isDelta = false;
+			const Scalar xi2U = sampler.Get1D();
+			const Scalar xi2V = sampler.Get1D();
 			s.ray.Set( ri.ptIntersection,
-				SampleCosPower( axis, kLobeAPower, sampler.Get1D(), sampler.Get1D() ) );
+				SampleCosPower( axis, kLobeAPower, xi2U, xi2V ) );
 			s.pdf = CosPowerPdf( Vector3Ops::Dot( s.ray.Dir(), axis ), kLobeAPower );
 			s.kray = RISEPel( cA, cA, cA );
 			s.krayNM = cA;
@@ -1223,8 +1230,10 @@ class HWSSMultiLobeSPF : public virtual ISPF, public virtual Reference
 			ScatteredRay s;
 			s.type = ScatteredRay::eRayReflection;
 			s.isDelta = false;
+			const Scalar xiU = sampler.Get1D();
+			const Scalar xiV = sampler.Get1D();
 			s.ray.Set( ri.ptIntersection,
-				SampleCosPower( axis, kLobeBPower, sampler.Get1D(), sampler.Get1D() ) );
+				SampleCosPower( axis, kLobeBPower, xiU, xiV ) );
 			s.pdf = CosPowerPdf( Vector3Ops::Dot( s.ray.Dir(), axis ), kLobeBPower );
 			s.kray = RISEPel( cB, cB, cB );
 			s.krayNM = cB;

@@ -2769,7 +2769,10 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 										1,std::memory_order_relaxed);
 								}
 								Scalar guidePdf = 0;
-								const Point2 xi2D( sampler.Get1D(), sampler.Get1D() );
+								// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+								const Scalar xi2DU = sampler.Get1D();
+								const Scalar xi2DV = sampler.Get1D();
+								const Point2 xi2D( xi2DU, xi2DV );
 								const Vector3 guidedDir =
 									rc.pGuidingField->SampleVolume( volGuideHandle, xi2D, guidePdf );
 								if( guidePdf > 0 )
@@ -5148,7 +5151,9 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					rc.guidingAlpha > NEARZERO && depth <= rc.maxGuidingDepth;
 #endif
 				const Scalar xiLobe = sampler.Get1D();
-				const Point2 xiDirection( sampler.Get1D(), sampler.Get1D() );
+				const Scalar xiDirectionU = sampler.Get1D();
+				const Scalar xiDirectionV = sampler.Get1D();
+				const Point2 xiDirection( xiDirectionU, xiDirectionV );
 				// A total-depth terminal segment has no ordinary continuation
 				// roulette event, so it must not consume a roulette draw.
 				const Scalar xiRoulette = sourceOnlySegment ? 0.0 : sampler.Get1D();
@@ -5206,9 +5211,11 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 									c.guidePdf = rc.pGuidingField->Pdf(
 										closureGuideDist,c.direction);
 								} else {
+									const Scalar xi2U = sampler.Get1D();
+									const Scalar xi2V = sampler.Get1D();
 									c.direction = rc.pGuidingField->Sample(
 										closureGuideDist,
-										Point2(sampler.Get1D(),sampler.Get1D()),
+										Point2(xi2U,xi2V),
 										c.guidePdf);
 								}
 								c.bsdfEval = closure->EvaluateSubset(
@@ -5247,9 +5254,11 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						} else if( PathTransportUtilities::ShouldUseGuidedSample(
 							guideAlpha,sampler.Get1D()) ) {
 							Scalar guidePdf = 0.0;
+							const Scalar xiU = sampler.Get1D();
+							const Scalar xiV = sampler.Get1D();
 							selectedDirection = rc.pGuidingField->Sample(
 								closureGuideDist,
-								Point2(sampler.Get1D(),sampler.Get1D()),guidePdf);
+								Point2(xiU,xiV),guidePdf);
 							conditionalPdf =
 								PathTransportUtilities::GuidingSelectedMixturePdf(
 									guideAlpha,guidePdf,
@@ -5574,7 +5583,9 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					Vector3 d1( 0, 0, 0 );
 					{
 						Scalar guidePdf = 0;
-						const Point2 xi2d( sampler.Get1D(), sampler.Get1D() );
+						const Scalar xi2d2U = sampler.Get1D();
+						const Scalar xi2d2V = sampler.Get1D();
+						const Point2 xi2d( xi2d2U, xi2d2V );
 						d1 = rc.pGuidingField->Sample( guideDist, xi2d, guidePdf );
 						// `> 0`: `g` divides out of this contribution.
 						if( guidePdf > 0 )
@@ -5648,7 +5659,9 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 					if( PathTransportUtilities::ShouldUseGuidedSample( alphaV, xiG ) )
 					{
 						Scalar guidePdf = 0;
-						const Point2 xi2d( sampler.Get1D(), sampler.Get1D() );
+						const Scalar xi2dU = sampler.Get1D();
+						const Scalar xi2dV = sampler.Get1D();
+						const Point2 xi2d( xi2dU, xi2dV );
 						const Vector3 guidedDir = rc.pGuidingField->Sample( guideDist, xi2d, guidePdf );
 
 						// `> 0`: `g` divides out of `f cos W_g / (g a)`.
@@ -6709,9 +6722,11 @@ PathTracingIntegrator::IntegrateRayTemplated(
 								1,std::memory_order_relaxed);
 						}
 						Scalar guidePdf = 0;
+						const Scalar guidedDirU = sampler.Get1D();
+						const Scalar guidedDirV = sampler.Get1D();
 						const Vector3 guidedDir = rc.pGuidingField->SampleVolume(
 							cameraVolumeGuideHandle,
-							Point2( sampler.Get1D(), sampler.Get1D() ), guidePdf );
+							Point2( guidedDirU, guidedDirV ), guidePdf );
 						if( guidePdf > 0 ) {
 							wi = guidedDir;
 							phasePdf = Traits::is_pel ?

@@ -187,7 +187,10 @@ void CookTorranceSPF::Scatter(
 	if( uLobe < pDiffuseSelect )
 	{
 		// --- Diffuse lobe: cosine hemisphere sampling ---
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		const Vector3 wo = GeometricUtilities::CreateDiffuseVector( myonb, ptrand );
 		const Scalar cosTheta = Vector3Ops::Dot( wo, n );
 
@@ -405,7 +408,9 @@ void CookTorranceSPF::ScatterNM(
 	if( uLobe < pDiffuseSelect )
 	{
 		// --- Diffuse lobe ---
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		const Vector3 wo = GeometricUtilities::CreateDiffuseVector( myonb, ptrand );
 		const Scalar cosTheta = Vector3Ops::Dot( wo, n );
 

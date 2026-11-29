@@ -152,7 +152,10 @@ public:
 	{
 		m_count += 2;
 		if( m_count > m_peak ) m_peak = m_count;
-		return Point2( m_rng.CanonicalRandom(), m_rng.CanonicalRandom() );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double xiU = m_rng.CanonicalRandom();
+		const double xiV = m_rng.CanonicalRandom();
+		return Point2( xiU, xiV );
 	}
 
 	/// Counts stream switches as well as dimensions: debt 28's

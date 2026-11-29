@@ -335,7 +335,10 @@ void DiffuseTransmissionSPF::Scatter(
 	const Scalar pRefl = wR / wSum;
 	const Scalar pTrans = wT / wSum;
 	const bool chooseRefl = ( sampler.Get1D() < pRefl );
-	const Point2 xi( sampler.Get1D(), sampler.Get1D() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	const Point2 xi( xiU, xiV );
 
 	if( chooseRefl && pRefl > Scalar(0) ) {
 		ScatteredRay refl;
@@ -399,7 +402,9 @@ void DiffuseTransmissionSPF::ScatterNM(
 	}
 
 	const bool chooseRefl = ( sampler.Get1D() < pRefl );
-	const Point2 xi( sampler.Get1D(), sampler.Get1D() );
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	const Point2 xi( xiU, xiV );
 
 	if( chooseRefl && pRefl > Scalar(0) ) {
 		ScatteredRay refl;

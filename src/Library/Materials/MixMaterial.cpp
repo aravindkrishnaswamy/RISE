@@ -360,7 +360,14 @@ void MixMaterial::ResolveMixHit( RayIntersection& ri, ISampler* pSampler ) const
 	ri.mixConnectible = q;
 
 	// Round 3 §3: per-hit stochastic draw from active sampler (fallback hash only when null).
-	Scalar u = pSampler ? pSampler->Get1D() : DeterministicFallbackLeafDraw( ri.geometric );
+	// The leaf pick is an intersection-time decision, like stochastic alpha,
+	// so it draws from the sampler's reserved alpha lane: a Get1D() here
+	// consumed the first dimension of the bounce stream the integrator then
+	// RESTARTS at this hit (StartStream(16 + d)), so the leaf pick and the
+	// vertex's first scattering/light draw were the SAME value.  The estimate
+	// stayed unbiased in total but split energy between leaves by that
+	// correlation (a 50/50 red/blue furnace rendered R 0.47, B 0.33).
+	Scalar u = pSampler ? pSampler->GetAlpha1D() : DeterministicFallbackLeafDraw( ri.geometric );
 	if( !IsFiniteDouble( static_cast<double>( u ) ) || u < Scalar( 0 ) ) u = Scalar( 0 );
 	if( u >= Scalar( 1 ) ) u = std::nextafter( Scalar( 1 ), Scalar( 0 ) );
 

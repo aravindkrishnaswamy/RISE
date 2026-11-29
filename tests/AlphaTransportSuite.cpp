@@ -324,7 +324,8 @@ struct Decisions : ISampler {
     std::vector<Scalar> values; size_t count=0; int normalDraws=0;
     explicit Decisions(std::initializer_list<Scalar> v):values(v){}
     Scalar Get1D() override { ++normalDraws; return .5; }
-    Point2 Get2D() override { return Point2(Get1D(),Get1D()); }
+    // Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+    Point2 Get2D() override { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
     Scalar GetAlpha1D() override { return count<values.size()?values[count++]: (++count,.9); }
 };
 class ContextCoverage:public UniformScalarPainter {
@@ -425,7 +426,7 @@ struct Decisions : ISampler {
     std::vector<Scalar> values; size_t count=0; int normalDraws=0;
     explicit Decisions(std::initializer_list<Scalar> v):values(v){}
     Scalar Get1D() override { ++normalDraws; return .5; }
-    Point2 Get2D() override { return Point2(Get1D(),Get1D()); }
+    Point2 Get2D() override { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
     Scalar GetAlpha1D() override { return count<values.size()?values[count++]: (++count,.9); }
 };
 int Run() {

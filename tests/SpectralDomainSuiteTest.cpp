@@ -786,13 +786,14 @@ class Samples final: public ISampler {
     std::mt19937_64 rng{1234567};
 public:
     Scalar Get1D() override { return std::generate_canonical<double,53>(rng); }
-    Point2 Get2D() override { return Point2(Get1D(),Get1D()); }
+    // Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+    Point2 Get2D() override { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 };
 class FixedSamples final: public ISampler {
 public:
     double first=.5,rest=.37;
     Scalar Get1D() override { const auto r=first; first=rest; return r; }
-    Point2 Get2D() override { return Point2(Get1D(),Get1D()); }
+    Point2 Get2D() override { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 };
 class PairSamples final: public ISampler {
     unsigned int index=0;
@@ -800,7 +801,7 @@ class PairSamples final: public ISampler {
 public:
     PairSamples(double a,double b):first(a),second(b) {}
     Scalar Get1D() override {++index;return index==1?first:index==2?second:.37;}
-    Point2 Get2D() override {return Point2(Get1D(),Get1D());}
+    Point2 Get2D() override {const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV );}
 };
 class UnitBSDF final: public IBSDF, public Reference {
 public:
@@ -1061,7 +1062,7 @@ void EnvironmentControls() {
     Check(!es->SpectralPower().positive,"fixture intentionally misses map patch in quadrature");
     Near(es->Pdf(Vector3(1,0,0)),1/(4*PI),"missed patch gets world sphere density");Samples random;
     double sphereIntegral=0,mx=0,my=0,mz=0,mzz=0;unsigned int cap=0;
-    for(unsigned int i=0;i<10000;++i){Vector3 dir;double pdf;es->Sample(random.Get1D(),random.Get1D(),dir,pdf);Near(pdf,es->Pdf(dir),"environment sample/query agreement");sphereIntegral+=pdf*4*PI;mx+=dir.x;my+=dir.y;mz+=dir.z;mzz+=dir.z*dir.z;if(dir.z>.5)++cap;}
+    for(unsigned int i=0;i<10000;++i){Vector3 dir;double pdf;const double xiU=random.Get1D();const double xiV=random.Get1D();es->Sample(xiU,xiV,dir,pdf);Near(pdf,es->Pdf(dir),"environment sample/query agreement");sphereIntegral+=pdf*4*PI;mx+=dir.x;my+=dir.y;mz+=dir.z;mzz+=dir.z*dir.z;if(dir.z>.5)++cap;}
     Near(mx/10000,0,"world-sphere sampled x moment",.025);Near(my/10000,0,"world-sphere sampled y moment",.025);Near(mz/10000,0,"world-sphere sampled z moment",.025);
     Near(mzz/10000,1.0/3,"world-sphere sampled quadratic moment",.02);Near(double(cap)/10000,.25,"world-sphere cap probability",.02);
     Vector3 pole;double polePdf;es->Sample(0,0,pole,polePdf);Near(pole.z,1,"uniform sphere north endpoint");

@@ -9130,15 +9130,20 @@ namespace
 			bool normalized = surfaceReady && volumeReady;
 			for( unsigned int i=0; i<4096 && normalized; ++i ) {
 				Scalar surfacePdf = 0.0;
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const double surfaceDirectionU = normalizationRng.CanonicalRandom();
+				const double surfaceDirectionV = normalizationRng.CanonicalRandom();
 				const Vector3 surfaceDirection = guiding->Sample(
 					surfaceDistribution,
-					Point2(normalizationRng.CanonicalRandom(),
-						normalizationRng.CanonicalRandom()),surfacePdf);
+					Point2(surfaceDirectionU,
+						surfaceDirectionV),surfacePdf);
 				Scalar volumePdf = 0.0;
+				const double volumeDirectionU = normalizationRng.CanonicalRandom();
+				const double volumeDirectionV = normalizationRng.CanonicalRandom();
 				const Vector3 volumeDirection = guiding->SampleVolume(
 					volumeDistribution,
-					Point2(normalizationRng.CanonicalRandom(),
-						normalizationRng.CanonicalRandom()),volumePdf);
+					Point2(volumeDirectionU,
+						volumeDirectionV),volumePdf);
 				normalized = std::fabs(
 					Vector3Ops::Magnitude(surfaceDirection)-1.0)<1e-14 &&
 					std::fabs(Vector3Ops::Magnitude(volumeDirection)-1.0)<1e-14 &&

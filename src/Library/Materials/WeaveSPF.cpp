@@ -408,7 +408,10 @@ void WeaveSPF::ScatterImpl(
 		// extra random number on a `transmission none` material.
 		const bool transmitBranch = ( p.thin && T.transmit > 0 && sampler.Get1D() < T.transmit );
 
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		const Vector3 localWi = GeometricUtilities::CreateDiffuseVector( onb, ptrand );
 		if( transmitBranch ) {
 			wi       = -localWi;

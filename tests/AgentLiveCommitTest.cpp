@@ -5161,6 +5161,13 @@ static void TestExternalStageBaseVersionCoherentUnderConcurrency()
 		std::atomic<int> stageOk( 0 );
 		std::atomic<int> incoherentUuid( 0 );
 		std::atomic<int> futureRevision( 0 );
+		// Owner calls started / fully published (publish included).  Any
+		// commit a stage can observe was made inside an owner call that had
+		// STARTED before the stage returned, so once every such call has
+		// published, the bound covers every revision the stage could
+		// legitimately have seen.
+		std::atomic<int> ownerStarted( 0 );
+		std::atomic<int> ownerPublished( 0 );
 
 		// Owner thread: hammer DIRECT commits (bumping mCstHeadVersion.revision
 		// under the controller's mMutex on every clean apply) -- this is the
@@ -5168,6 +5175,7 @@ static void TestExternalStageBaseVersionCoherentUnderConcurrency()
 		std::thread ownerThread( [&]{
 			for( int i = 0; i < kIters; ++i )
 			{
+				ownerStarted.fetch_add( 1 );
 				char v[32];
 				std::snprintf( v, sizeof(v), "%.3f", 2.0 + ( i % 7 ) );
 				Agent::AgentSetPatch p;
@@ -5189,6 +5197,7 @@ static void TestExternalStageBaseVersionCoherentUnderConcurrency()
 					while( r.headVersion.revision > prev &&
 					       !highestCommittedRevision.compare_exchange_weak( prev, r.headVersion.revision ) ) {}
 				}
+				ownerPublished.fetch_add( 1 );
 			}
 		} );
 
@@ -5207,22 +5216,19 @@ static void TestExternalStageBaseVersionCoherentUnderConcurrency()
 				{
 					stageOk.fetch_add( 1 );
 					if( r.headVersion.uuid != startHead.uuid ) incoherentUuid.fetch_add( 1 );
-					// Allow a small race window: the owner thread's
-					// publish (above) happens AFTER its ProposePatch call
+					// The owner publishes AFTER its ProposePatch call
 					// returns, so a stage that interleaved between the
-					// owner's internal commit and its publish could
-					// legitimately see a revision the bound hasn't
-					// published yet.  Poll briefly for the bound to catch
-					// up before judging "from the future" -- this keeps the
-					// assertion honest (a REAL torn/garbage read will not
-					// self-correct by waiting) without making the test
-					// flaky on the ordinary publish-lag race.
-					std::uint64_t bound = highestCommittedRevision.load();
-					for( int spin = 0; r.headVersion.revision > bound && spin < 1000; ++spin )
-					{
-						std::this_thread::yield();
-						bound = highestCommittedRevision.load();
-					}
+					// owner's internal commit and its publish can
+					// legitimately see a revision the bound has not
+					// published yet.  Wait until every owner call that had
+					// started by now has published (a bounded wait: at most
+					// the one in-flight call), then judge.  The bound then
+					// covers every revision this stage could have seen, so
+					// a revision past it is a torn/garbage read, with no
+					// scheduling-dependent spin budget.
+					const int started = ownerStarted.load();
+					while( ownerPublished.load() < started ) std::this_thread::yield();
+					const std::uint64_t bound = highestCommittedRevision.load();
 					if( r.headVersion.revision > bound ) futureRevision.fetch_add( 1 );
 				}
 			}
@@ -6400,6 +6406,14 @@ static void TestReadVerbsBindDocumentToHeadVersion()
 		// Split, the read_document reader races the writer directly.
 		const int kReads           = 4000;
 		const int kWriterSafetyCap = 400000;   // never spin forever if a reader dies
+		// A reader stops only after kReads reads AND kMinCommits writer
+		// commits, so its reads overlap a moving head however the scheduler
+		// starts the threads: with a bare read count, a loaded machine (the
+		// parallel test runner) let both readers finish all 4000 reads before
+		// the writer's first commit landed (commits=30, distinctRevisions=1).
+		// kReadSafetyCap bounds a reader if the writer dies.
+		const int kMinCommits      = 8;
+		const int kReadSafetyCap   = 400000;
 		std::atomic<int>  commitOk( 0 );
 		std::atomic<int>  readersDone( 0 );
 
@@ -6427,7 +6441,7 @@ static void TestReadVerbsBindDocumentToHeadVersion()
 		int reads = 0, foreignUuid = 0, notHead = 0;
 		std::vector<std::pair<std::uint64_t, std::string> > observed;
 		std::thread docReader( [&]{
-			for( int i = 0; i < kReads; ++i )
+			for( int i = 0; ( i < kReads || commitOk.load() < kMinCommits ) && i < kReadSafetyCap; ++i )
 			{
 				const std::string resp = readDisp.HandleLine(
 					"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_document\"}" );
@@ -6482,7 +6496,7 @@ static void TestReadVerbsBindDocumentToHeadVersion()
 		std::string firstNotClean;                       // dumped on failure
 		std::set<std::string> advisorySignatures;
 		std::thread validateReader( [&]{
-			for( int i = 0; i < kReads; ++i )
+			for( int i = 0; ( i < kReads || commitOk.load() < kMinCommits ) && i < kReadSafetyCap; ++i )
 			{
 				const std::string vResp = validateDisp.HandleLine(
 					"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"validate\",\"params\":{}}" );

@@ -139,7 +139,10 @@ namespace RISE
 
 			Point3 GetSamplePoint( ) const
 			{
-				Point2 ran( rng.CanonicalRandom(), rng.CanonicalRandom() );
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const double ranU = rng.CanonicalRandom();
+				const double ranV = rng.CanonicalRandom();
+				Point2 ran( ranU, ranV );
 				Point2 ptDisk = GeometricUtilities::PointOnDisk( radius, ran );
 
 				Point3 pt = Point3( ptDisk.x, ptDisk.y, 0 );

@@ -662,7 +662,10 @@ void DielectricSPF::Scatter(
 
 	if( !disperse ) {
 		// No dispersion
-		DoSingleRGBComponent( ri, Point2(sampler.Get1D(),sampler.Get1D()), scattered, ior_stack, false, iorVals.v[0], scatVals.v[0], cosine, -1.0 );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		DoSingleRGBComponent( ri, Point2(xiU,xiV), scattered, ior_stack, false, iorVals.v[0], scatVals.v[0], cosine, -1.0 );
 	} else {
 		// We have dispersion, so we must process each component seperately.
 		// The per-channel representative wavelengths (used here for the
@@ -673,7 +676,9 @@ void DielectricSPF::Scatter(
 		// be a private `kARChannelNM` copy here; keeping one array means
 		// the painter's triple and this loop can never describe two
 		// different sets of wavelengths.
-		Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		Point2 ptrand( ptrandU, ptrandV );
 		for( int i=0; i<3; i++ ) {
 			DoSingleRGBComponent( ri, ptrand, scattered, ior_stack, i+1, iorVals.v[i], scatVals.v[i], cosine, ScalarPainterRGB::kChannelNM[i] );
 		}
@@ -707,7 +712,9 @@ void DielectricSPF::ScatterNM(
 	}
 
 	bool bDielectric, bFresnel;
-	const Scalar ref = GenerateScatteredRay( dielectric, fresnel, bDielectric, bFresnel, bFromInside, ri, Point2(sampler.Get1D(),sampler.Get1D()), pScat->GetValueAtNM( ri, nm ), pRIndex->GetValueAtNM( ri, nm ), nm, ior_stack );
+	const Scalar refU = sampler.Get1D();
+	const Scalar refV = sampler.Get1D();
+	const Scalar ref = GenerateScatteredRay( dielectric, fresnel, bDielectric, bFresnel, bFromInside, ri, Point2(refU,refV), pScat->GetValueAtNM( ri, nm ), pRIndex->GetValueAtNM( ri, nm ), nm, ior_stack );
 
 	// No eta^2 on krayNM either -- same contract as the Pel twin above.
 	// The per-wavelength IOR is already in the stack this ray carries

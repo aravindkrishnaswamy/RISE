@@ -964,6 +964,24 @@ bool SceneIsMachineSpecific( const std::string& scenePath ) {
 	return false;
 }
 
+// A build compiled with NO_TIFF_SUPPORT (the Windows library and test builds)
+// has a TIFF reader that loads nothing and only logs, so a scene reading a TIFF
+// derives a texture-less painter there -- a different dump from the golden,
+// which is recorded on a TIFF-capable build -- with no derive diagnostic to
+// classify it by.  Classified by the PROPERTY (a `.tif` / `.tiff` file
+// reference in the scene source), like SceneIsMachineSpecific; only the
+// verify loop skips it, and only in such a build.
+bool SceneReadsTiff( const std::string& scenePath ) {
+	std::string text = ReadFile( scenePath );
+	for( char& c : text ) c = static_cast<char>( std::tolower( (unsigned char)c ) );
+	for( size_t p = text.find( ".tif" ); p != std::string::npos; p = text.find( ".tif", p + 1 ) ) {
+		size_t e = p + 4;
+		if( e < text.size() && text[e] == 'f' ) ++e;
+		if( e >= text.size() || std::isspace( (unsigned char)text[e] ) || text[e] == '"' ) return true;
+	}
+	return false;
+}
+
 // The CST-derive pipeline -- IDENTICAL to the equivalence oracle's CST side, so
 // the golden captured here is exactly the legacy-validated CST state.
 // Returns the canonical DumpJob string; `outDiagCount` (optional) receives the
@@ -1183,6 +1201,12 @@ int Verify( bool fullCorpus ) {
 	for( size_t i = 0; i < golden.size(); ++i ) {
 		if( !deriveSelected[i] ) continue;
 		const GoldenEntry& e = golden[i];
+#ifdef NO_TIFF_SUPPORT
+		if( SceneReadsTiff( e.path ) ) {
+			std::printf( "  SKIP (this build has no TIFF reader -- NO_TIFF_SUPPORT) %s\n", e.path.c_str() );
+			continue;
+		}
+#endif
 		const std::string dump = DeriveDump( e.path );
 		const std::string digest = Sha256Hex( dump );
 		if( digest == e.digest ) { ++ok; }

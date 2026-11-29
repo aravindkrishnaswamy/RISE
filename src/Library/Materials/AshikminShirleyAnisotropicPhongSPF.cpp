@@ -554,7 +554,9 @@ void AshikminShirleyAnisotropicPhongSPF::Scatter(
 	if( !pNu->HasPerChannelVariation() && !pNv->HasPerChannelVariation() )
 	{
 		Scalar diffuseFactor_unused=0, specFactor=0;
-		if( GenerateSpecularRay( specular, diffuseFactor_unused, specFactor, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), NU[0], NV[0], ColorMath::MaxValue(rho) ) ) {
+		const Scalar specXiU = sampler.Get1D();
+		const Scalar specXiV = sampler.Get1D();
+		if( GenerateSpecularRay( specular, diffuseFactor_unused, specFactor, myonb, ri, Point2(specXiU,specXiV), NU[0], NV[0], ColorMath::MaxValue(rho) ) ) {
 			// specFactor = brdf_spec/pdf.  For correct IS: kray = BRDF*cos/pdf.
 			// specularFactor already includes Fresnel (which contains Rs),
 			// so no extra Rs multiplication.  Add cos_o for the missing cosine.
@@ -578,7 +580,10 @@ void AshikminShirleyAnisotropicPhongSPF::Scatter(
 	}
 	else
 	{
-		const Point2 ptrand(sampler.Get1D(),sampler.Get1D());
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand(ptrandU,ptrandV);
 		for( int i=0; i<3; i++ ) {
 			Scalar specFactor=0;
 			Scalar df_unused=0;
@@ -596,7 +601,9 @@ void AshikminShirleyAnisotropicPhongSPF::Scatter(
 	ScatteredRay	diffuse;
 	diffuse.type = ScatteredRay::eRayDiffuse;
 	diffuse.isDelta = false;
-	diffuse.ray.Set( ri.ptIntersection, GeometricUtilities::CreateDiffuseVector( myonb, Point2(sampler.Get1D(),sampler.Get1D()) ) );
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	diffuse.ray.Set( ri.ptIntersection, GeometricUtilities::CreateDiffuseVector( myonb, Point2(xiU,xiV) ) );
 
 	// Both cosines are against `myonb.w()`, the frame the diffuse lobe was
 	// sampled around (see the specular site above): against the raw
@@ -655,7 +662,9 @@ void AshikminShirleyAnisotropicPhongSPF::ScatterNM(
 
 	const Scalar rho = ReflectanceColorNM( *pRs, ri, nm );
 
-	if( GenerateSpecularRay( specular, diffuseFactor, specFactor, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), NU, NV, rho ) ) {
+	const Scalar specXiU = sampler.Get1D();
+	const Scalar specXiV = sampler.Get1D();
+	if( GenerateSpecularRay( specular, diffuseFactor, specFactor, myonb, ri, Point2(specXiU,specXiV), NU, NV, rho ) ) {
 		// specFactor already includes Fresnel (which contains Rs) — no extra rho.
 		// Add cos_o for correct IS weight.  `myonb.w()`, not `ri.onb.w()`
 		// -- same back-face sign bug as Scatter()'s RGB twin; see the
@@ -670,7 +679,9 @@ void AshikminShirleyAnisotropicPhongSPF::ScatterNM(
 		ScatteredRay	diffuse;
 		diffuse.type = ScatteredRay::eRayDiffuse;
 		diffuse.isDelta = false;
-		diffuse.ray.Set( ri.ptIntersection, GeometricUtilities::CreateDiffuseVector( myonb, Point2(sampler.Get1D(),sampler.Get1D()) ) );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		diffuse.ray.Set( ri.ptIntersection, GeometricUtilities::CreateDiffuseVector( myonb, Point2(xiU,xiV) ) );
 		// `myonb.w()` for both cosines -- see Scatter()'s RGB twin.
 		const Scalar cos_o_diff = Vector3Ops::Dot( diffuse.ray.Dir(), myonb.w() );
 		diffuse.pdf = r_max( 0.0, cos_o_diff ) * INV_PI;

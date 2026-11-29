@@ -48,7 +48,10 @@ namespace RISE
 			//! Returns a 2D uniform random sample in [0,1)^2
 			Point2 Get2D()
 			{
-				return Point2( random.CanonicalRandom(), random.CanonicalRandom() );
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const double xiU = random.CanonicalRandom();
+				const double xiV = random.CanonicalRandom();
+				return Point2( xiU, xiV );
 			}
 
 			//! No-op for independent sampling

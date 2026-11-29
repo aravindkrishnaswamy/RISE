@@ -987,7 +987,11 @@ void BDPTRasterizerBase::RasterizeScene(
 			// Mirrors the bracketing in
 			// `PixelBasedRasterizerHelper::PrepareImageForNewRender`.
 			FrameStoreBulkBracket bracket( mFrameStore, *pImage );
-			pImage->Clear( RISEColor( GlobalRNG().CanonicalRandom()*0.6+0.3, GlobalRNG().CanonicalRandom()*0.6+0.3, GlobalRNG().CanonicalRandom()*0.6+0.3, 1.0 ), pRect );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double xiU = GlobalRNG().CanonicalRandom();
+			const double xiV = GlobalRNG().CanonicalRandom();
+			const double xiW = GlobalRNG().CanonicalRandom();
+			pImage->Clear( RISEColor( xiU*0.6+0.3, xiV*0.6+0.3, xiW*0.6+0.3, 1.0 ), pRect );
 		}
 
 		ForEachRasterizerOutput([&]( IRasterizerOutput* output ) {

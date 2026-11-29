@@ -1063,7 +1063,10 @@ void SchlickSPF::Scatter(
 	}
 
 	ScatteredRay d;
-	GenerateDiffuseRay( d, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()) );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( d, myonb, ri, Point2(xi2U,xi2V) );
 
 	// Accept-check tests myonb.w() (the frame lobes are actually sampled
 	// around, post-FlipW) rather than the raw ri.onb.w() -- on a back-face
@@ -1087,7 +1090,9 @@ void SchlickSPF::Scatter(
 	{
 		ScatteredRay s;
 		Scalar fresnel = 0;
-		GenerateSpecularRay( s, fresnel, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), rt.v[0], it.v[0] );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		GenerateSpecularRay( s, fresnel, myonb, ri, Point2(xiU,xiV), rt.v[0], it.v[0] );
 
 		// Accept-check uses myonb.w() -- see the diffuse-lobe comment above.
 		if( Vector3Ops::Dot( s.ray.Dir(), myonb.w() ) > 0.0 && Vector3Ops::Dot( s.ray.Dir(), geomN ) > 0.0 ) {
@@ -1104,7 +1109,9 @@ void SchlickSPF::Scatter(
 	}
 	else
 	{
-		const Point2 ptrand( sampler.Get1D(),sampler.Get1D() );
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU,ptrandV );
 		const RISEPel rho = ReflectanceColor( *pSpecular, ri );
 
 		for( int i=0; i<3; i++ ) {
@@ -1172,8 +1179,12 @@ void SchlickSPF::ScatterNM(
 		roughnessNM = r_min( roughnessNM + ri.glossyFilterWidth, Scalar(1.0) );
 	}
 
-	GenerateDiffuseRay( d, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()) );
-	GenerateSpecularRay( s, fresnel, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), roughnessNM, isotropyNM );
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( d, myonb, ri, Point2(xi2U,xi2V) );
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	GenerateSpecularRay( s, fresnel, myonb, ri, Point2(xiU,xiV), roughnessNM, isotropyNM );
 
 	// Accept-checks use myonb.w() -- see Scatter()'s comment: it is the
 	// frame lobes are actually sampled around (post-FlipW), not the raw

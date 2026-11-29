@@ -51,8 +51,11 @@ void PoissonDiskSampling2D::GenerateSamplePoints( const RandomNumberGenerator& r
 
 	while( samplePoints.size() < numSamples )
 	{
-		Point2		v  = Point2( random.CanonicalRandom()*dSpaceWidth, 
-								  random.CanonicalRandom()*dSpaceHeight );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double vU = random.CanonicalRandom();
+		const double vV = random.CanonicalRandom();
+		Point2		v  = Point2( vU*dSpaceWidth, 
+								  vV*dSpaceHeight );
 
 		// Go through and check against all the other points to make sure its not
 		// too close

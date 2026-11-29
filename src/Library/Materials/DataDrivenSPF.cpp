@@ -65,7 +65,10 @@ void DataDrivenSPF::Scatter(
 {
 	// Always consume the same two canonical numbers, whether or not a ray is
 	// emitted (HasFixedDimensionBudget-style stability for QMC samplers).
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 
 	OrthonormalBasis3D myonb;
 	Vector3 geomN;
@@ -101,7 +104,9 @@ void DataDrivenSPF::ScatterNM(
 	const IORStack& ior_stack
 	) const
 {
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 
 	OrthonormalBasis3D myonb;
 	Vector3 geomN;

@@ -4222,13 +4222,17 @@ bool MultichannelHeterogeneousMedium::SampleThermalEmission(
 	const unsigned int rem = binIndex - z * xy;
 	const unsigned int y = rem / m_volWidth;
 	const unsigned int x = rem - y * m_volWidth;
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	const Scalar xiW = sampler.Get1D();
 	point = Point3(
 		SampleHalfOpenBinCoordinate( m_bboxMin.x, m_bboxMax.x,
-			m_emissionBinSize.x, x, m_volWidth, sampler.Get1D() ),
+			m_emissionBinSize.x, x, m_volWidth, xiU ),
 		SampleHalfOpenBinCoordinate( m_bboxMin.y, m_bboxMax.y,
-			m_emissionBinSize.y, y, m_volHeight, sampler.Get1D() ),
+			m_emissionBinSize.y, y, m_volHeight, xiV ),
 		SampleHalfOpenBinCoordinate( m_bboxMin.z, m_bboxMax.z,
-			m_emissionBinSize.z, z, m_volDepth, sampler.Get1D() ) );
+			m_emissionBinSize.z, z, m_volDepth, xiW ) );
 	pdf = ThermalEmissionPdf( point );
 	return pdf > 0.0 && RISE::IsFiniteDouble( pdf );
 }

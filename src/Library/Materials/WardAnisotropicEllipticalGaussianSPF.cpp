@@ -175,7 +175,10 @@ void WardAnisotropicEllipticalGaussianSPF::Scatter(
 	const Vector3 geomN = ( Vector3Ops::Dot( geomNRaw, ri.ray.Dir() ) < 0 ) ? geomNRaw : -geomNRaw;
 
 	ScatteredRay d;
-	GenerateDiffuseRay( d, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()) );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( d, myonb, ri, Point2(xi2U,xi2V) );
 
 	// Accept-check tests myonb.w() (the frame lobes are actually sampled
 	// around, post-FlipW) rather than the raw ri.onb.w() -- on a back-face
@@ -201,7 +204,9 @@ void WardAnisotropicEllipticalGaussianSPF::Scatter(
 	{
 		ScatteredRay s;
 		Scalar ratio = 0;
-		GenerateSpecularRay( s, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), axt.v[0], ayt.v[0], ratio );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		GenerateSpecularRay( s, myonb, ri, Point2(xiU,xiV), axt.v[0], ayt.v[0], ratio );
 
 		// Accept-check uses myonb.w() -- see the diffuse-lobe comment above.
 		if( Vector3Ops::Dot( s.ray.Dir(), myonb.w() ) > 0.0 && Vector3Ops::Dot( s.ray.Dir(), geomN ) > 0.0 ) {
@@ -213,7 +218,9 @@ void WardAnisotropicEllipticalGaussianSPF::Scatter(
 	}
 	else
 	{
-		const Point2 ptrand( sampler.Get1D(),sampler.Get1D() );
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU,ptrandV );
 		const RISEPel spec = ReflectanceColor( *pSpecular, ri );
 		for( int i=0; i<3; i++ ) {
 			// DL-101: a FRESH ScatteredRay every iteration -- see
@@ -261,8 +268,12 @@ void WardAnisotropicEllipticalGaussianSPF::ScatterNM(
 
 	ScatteredRay d, s;
 	Scalar sRatio = 0;
-	GenerateDiffuseRay( d, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()) );
-	GenerateSpecularRay( s, myonb, ri, Point2(sampler.Get1D(),sampler.Get1D()), pAlphaX->GetValueAtNM(ri,nm), pAlphaY->GetValueAtNM(ri,nm), sRatio );
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( d, myonb, ri, Point2(xi2U,xi2V) );
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	GenerateSpecularRay( s, myonb, ri, Point2(xiU,xiV), pAlphaX->GetValueAtNM(ri,nm), pAlphaY->GetValueAtNM(ri,nm), sRatio );
 
 	// Accept-checks use myonb.w() -- see Scatter()'s comment: it is the
 	// frame lobes are actually sampled around (post-FlipW), not the raw

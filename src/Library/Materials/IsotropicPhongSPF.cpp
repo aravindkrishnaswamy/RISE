@@ -366,7 +366,10 @@ void IsotropicPhongSPF::Scatter(
 	const Scalar N[3] = { Nt.v[0], Nt.v[1], Nt.v[2] };
 
 	ScatteredRay diffuse, specular;
-	GenerateDiffuseRay( diffuse, rdotn, ri,  Point2( sampler.Get1D(), sampler.Get1D() ) );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( diffuse, rdotn, ri,  Point2( xi2U, xi2V ) );
 
 	// Set PDF for diffuse ray: cosine-weighted hemisphere sampling
 	{
@@ -376,7 +379,9 @@ void IsotropicPhongSPF::Scatter(
 	}
 
 	if( !pExponent->HasPerChannelVariation() ) {
-		GenerateSpecularRay( specular, n, reflected, ri,  Point2( sampler.Get1D(), sampler.Get1D() ), N[0] );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		GenerateSpecularRay( specular, n, reflected, ri,  Point2( xiU, xiV ), N[0] );
 
 		// kray = BRDF * cos_o / pdf = Rs * (N+2)/(2*pi) * cos^N(alpha) * cos_o
 		//        / [(N+1)/(2*pi) * cos^N(alpha)]
@@ -399,7 +404,9 @@ void IsotropicPhongSPF::Scatter(
 		}
 	} else {
 		const RISEPel spec = ReflectanceColor( *pRs, ri );
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		for( int i=0; i<3; i++ ) {
 			GenerateSpecularRay( specular, n, reflected, ri,  ptrand, N[i] );
 
@@ -460,8 +467,12 @@ void IsotropicPhongSPF::ScatterNM(
 
 	ScatteredRay diffuse, specular;
 	const Scalar N = pExponent->GetValueAtNM(ri,nm);
-	GenerateDiffuseRay( diffuse, rdotn, ri,  Point2( sampler.Get1D(), sampler.Get1D() ) );
-	GenerateSpecularRay( specular, n, reflected, ri,  Point2( sampler.Get1D(), sampler.Get1D() ),  N );
+	const Scalar xi2U = sampler.Get1D();
+	const Scalar xi2V = sampler.Get1D();
+	GenerateDiffuseRay( diffuse, rdotn, ri,  Point2( xi2U, xi2V ) );
+	const Scalar xiU = sampler.Get1D();
+	const Scalar xiV = sampler.Get1D();
+	GenerateSpecularRay( specular, n, reflected, ri,  Point2( xiU, xiV ),  N );
 
 	diffuse.krayNM = ReflectanceColorNM( *pRd, ri, nm );
 	{

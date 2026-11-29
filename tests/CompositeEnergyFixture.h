@@ -236,7 +236,10 @@ static inline FurnaceStats Furnace(
 		RISEPel sum( 0, 0, 0 );
 		double sumNM = 0;
 		for( int i = 0; i < perBatch; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			ri.ptIntersection = p;
 			ri.ray.origin = Point3( origin0.x + p.x, origin0.y + p.y, origin0.z );
 			ScatteredRayContainer sc;

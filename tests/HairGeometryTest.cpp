@@ -502,10 +502,17 @@ static void BuildRays( std::vector<Ray>& rays, const int count, const Point3& lo
 		// Inflate the target box by 15% so a good share of rays graze
 		// or miss entirely.
 		const double ix = ( hi.x - lo.x )*0.15, iy = ( hi.y - lo.y )*0.15, iz = ( hi.z - lo.z )*0.15;
+		// Draw x, y, z as separate statements: constructor ARGUMENTS are
+		// evaluated in an unspecified order (Clang left to right, MSVC right
+		// to left), which handed the platforms different ray sets from one
+		// seed.
+		const double tx = rng.CanonicalRandom();
+		const double ty = rng.CanonicalRandom();
+		const double tz = rng.CanonicalRandom();
 		const Point3 tgt(
-			lo.x - ix + rng.CanonicalRandom()*( hi.x - lo.x + 2*ix ),
-			lo.y - iy + rng.CanonicalRandom()*( hi.y - lo.y + 2*iy ),
-			lo.z - iz + rng.CanonicalRandom()*( hi.z - lo.z + 2*iz ) );
+			lo.x - ix + tx*( hi.x - lo.x + 2*ix ),
+			lo.y - iy + ty*( hi.y - lo.y + 2*iy ),
+			lo.z - iz + tz*( hi.z - lo.z + 2*iz ) );
 
 		rays.push_back( Ray( o, Vector3Ops::Normalize( Vector3Ops::mkVector3( tgt, o ) ) ) );
 	}
@@ -1257,9 +1264,16 @@ static void RunDegenerates()
 		int anyHit = 0;
 		RandomNumberGenerator rng( kSeed + 99u );
 		for( int i = 0; i < 200; ++i ) {
-			const Point3 o( rng.CanonicalRandom()*4-2, rng.CanonicalRandom()*4-2, rng.CanonicalRandom()*4-2 );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double oU = rng.CanonicalRandom();
+			const double oV = rng.CanonicalRandom();
+			const double oW = rng.CanonicalRandom();
+			const Point3 o( oU*4-2, oV*4-2, oW*4-2 );
+			const double dirU = rng.CanonicalRandom();
+			const double dirV = rng.CanonicalRandom();
+			const double dirW = rng.CanonicalRandom();
 			const Vector3 dir = Vector3Ops::Normalize( Vector3Ops::mkVector3(
-				Point3( rng.CanonicalRandom()*4-2, rng.CanonicalRandom()*4-2, rng.CanonicalRandom()*4-2 ), o ) );
+				Point3( dirU*4-2, dirV*4-2, dirW*4-2 ), o ) );
 			const Ray ray( o, dir );
 			RayIntersectionGeometric ri( ray, nullRasterizerState );
 			g->IntersectRay( ri, true, true, true );

@@ -817,8 +817,14 @@ namespace
 		// Pure VM-only test (point light + NO env map -> s=0 is zero, VC is off,
 		// so 100% of radiance comes strictly from VCM photon merges!):
 		// Compare plain 0.20 Lambertian vs `0.25 * 0.8 + 0.75 none` mix.
+		// 1024 spp (~1 s each): the mix deposits on only a quarter of light
+		// hits, so at 64 spp its centre mean's sd is ~0.1 -- the size of the
+		// 15% band -- and a fair render fails it by noise alone; at 1024 spp
+		// the pair agree to ~2% and the band is ~4 sd, while the 4x
+		// over-bright regression this guards (0.75 -> 3.0) still misses it by
+		// a factor of ~20.
 		const std::string vmOnlyPointBlock =
-			"vcm_pel_rasterizer\n{\n\tsamples 64\n\tmax_eye_depth 4\n\tmax_light_depth 4\n\tmerge_radius 0.5\n\tvc_enabled FALSE\n\tvm_enabled TRUE\n\tdefaultshader s_def\n\toidn_denoise FALSE\n}\n";
+			"vcm_pel_rasterizer\n{\n\tsamples 1024\n\tmax_eye_depth 4\n\tmax_light_depth 4\n\tmerge_radius 0.5\n\tvc_enabled FALSE\n\tvm_enabled TRUE\n\tdefaultshader s_def\n\toidn_denoise FALSE\n}\n";
 		const std::string pointLightChunk =
 			"omni_light\n{\n\tname l_pt\n\tposition 0 0 2\n\tpower 50.26548245743669\n\tcolor 1 1 1\n}\n";
 		const std::string plain020Scene = pointLightChunk +
@@ -892,10 +898,13 @@ namespace
 			"R1 A-P1-1: VCM VM-only with zero-alpha cutout child matches plain 0.40 (NOT 2x dark 0.20)" );
 
 		// Case E (Spectral PT + Spectral VCM parity on 0.25*0.8 + 0.75 none):
+		// 256 spp (~0.5 s each): at 32 spp the spectral VCM centre mean's sd
+		// is ~0.020 (measured), so the 0.04 band was only 2 sd and a fair
+		// render missed it ~5% of the time; at 256 spp it is ~5.7 sd.
 		const std::string ptSpecBlock =
-			"pathtracing_spectral_rasterizer\n{\n\tsamples 32\n\tdefaultshader s_def\n\tradiance_map p_env\n\toidn_denoise FALSE\n}\n";
+			"pathtracing_spectral_rasterizer\n{\n\tsamples 256\n\tdefaultshader s_def\n\tradiance_map p_env\n\toidn_denoise FALSE\n}\n";
 		const std::string vcmSpecBlock =
-			"vcm_spectral_rasterizer\n{\n\tsamples 32\n\tmax_eye_depth 4\n\tmax_light_depth 4\n\tmerge_radius 0.5\n\tvc_enabled TRUE\n\tvm_enabled TRUE\n\tdefaultshader s_def\n\tradiance_map p_env\n\toidn_denoise FALSE\n}\n";
+			"vcm_spectral_rasterizer\n{\n\tsamples 256\n\tmax_eye_depth 4\n\tmax_light_depth 4\n\tmerge_radius 0.5\n\tvc_enabled TRUE\n\tvm_enabled TRUE\n\tdefaultshader s_def\n\tradiance_map p_env\n\toidn_denoise FALSE\n}\n";
 		const RISEPel ptSpecAbs  = RenderCstScene( absorberScene, ptSpecBlock, "pt_spec_abs" );
 		const RISEPel vcmSpecAbs = RenderCstScene( absorberScene, vcmSpecBlock, "vcm_spec_abs" );
 		CheckClose( ptSpecAbs[0],  0.20, 0.04, "Spectral PT (HWSS) 0.25*0.8 + 0.75 none == 0.20" );

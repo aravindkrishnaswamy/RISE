@@ -459,7 +459,10 @@ void ThinLensCamera::EmitRayThroughLens(
 
 bool ThinLensCamera::GenerateRay( const RuntimeContext& rc, Ray& r, const Point2& ptOnScreen ) const
 {
-	const Point2 uv( rc.random.CanonicalRandom(), rc.random.CanonicalRandom() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const double uvU = rc.random.CanonicalRandom();
+	const double uvV = rc.random.CanonicalRandom();
+	const Point2 uv( uvU, uvV );
 	const Point2 xy = SampleAperture( halfAperture, apertureBlades, apertureRotation, anamorphicSqueeze, uv );
 
 	// Pre-divide aperture X by pixelAR — see header `pixelARInv` doc.

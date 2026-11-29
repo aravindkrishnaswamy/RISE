@@ -762,7 +762,8 @@ namespace
 			return random_.CanonicalRandom();
 		}
 
-		Point2 Get2D() override { return Point2(Get1D(),Get1D()); }
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		Point2 Get2D() override { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 	};
 
 	Scalar ReferencePhiAwareSigmaT( const Scalar x )

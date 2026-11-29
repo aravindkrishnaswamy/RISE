@@ -1008,7 +1008,8 @@ namespace
 	public:
 		explicit TestSampler( const unsigned int seed ) : rng( seed ) {}
 		Scalar Get1D() { return rng.CanonicalRandom(); }
-		Point2 Get2D() { return Point2( Get1D(), Get1D() ); }
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		Point2 Get2D() { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 	};
 
 	// The chromatic medium of the DL-374 report.
@@ -1389,7 +1390,7 @@ class TestSampler : public ISampler
 public:
 	TestSampler( unsigned int seed ) : m_rng( seed ) {}
 	Scalar Get1D() { return m_rng.CanonicalRandom(); }
-	Point2 Get2D() { return Point2( Get1D(), Get1D() ); }
+	Point2 Get2D() { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 };
 
 /// Create a unit sphere centered at origin as an IObject

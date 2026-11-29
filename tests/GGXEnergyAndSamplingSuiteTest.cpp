@@ -2236,7 +2236,8 @@ namespace
 		ScriptedSampler( const Scalar* s, unsigned int count, Scalar tailVal )
 			: seq( s ), n( count ), idx( 0 ), tail( tailVal ) {}
 		Scalar Get1D() { return idx < n ? seq[idx++] : tail; }
-		Point2 Get2D() { return Point2( Get1D(), Get1D() ); }
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		Point2 Get2D() { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 		void StartStream( int ) {}
 	};
 

@@ -210,7 +210,11 @@ void SubSurfaceScatteringShaderOp::PerformOperation(
 				if( low_discrepancy ) {
 					random_variables = Point3( mh.mod1(mh.halton(0,i)), mh.mod1(mh.halton(1,i)), mh.mod1(mh.halton(2,i)) );
 				} else {
-					random_variables = Point3( buildRng.CanonicalRandom(), buildRng.CanonicalRandom(), buildRng.CanonicalRandom() );
+					// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+					const double xiU = buildRng.CanonicalRandom();
+					const double xiV = buildRng.CanonicalRandom();
+					const double xiW = buildRng.CanonicalRandom();
+					random_variables = Point3( xiU, xiV, xiW );
 				}
 
 				ri.pObject->UniformRandomPoint( &sp.ptPosition, &normal, &sampleCoord, random_variables );
