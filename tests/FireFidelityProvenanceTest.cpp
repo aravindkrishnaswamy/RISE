@@ -239,15 +239,6 @@ namespace
 		return RISEColor( RISEPel( rr, gg, bb ), 1.0 );
 	}
 
-	void FillLegacyImage( RasterImage_Template<RISEPel>& img )
-	{
-		for ( unsigned int y = 0; y < kImgH; ++y ) {
-			for ( unsigned int x = 0; x < kImgW; ++x ) {
-				img.SetPEL( x, y, PatternPixel( x, y ) );
-			}
-		}
-	}
-
 	// Read a file's bytes into a vector.
 	bool ReadFileAllBytes( const std::string& path, std::vector<unsigned char>& out )
 	{

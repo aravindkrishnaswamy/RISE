@@ -971,6 +971,7 @@ bool SceneIsMachineSpecific( const std::string& scenePath ) {
 // classify it by.  Classified by the PROPERTY (a `.tif` / `.tiff` file
 // reference in the scene source), like SceneIsMachineSpecific; only the
 // verify loop skips it, and only in such a build.
+#ifdef NO_TIFF_SUPPORT
 bool SceneReadsTiff( const std::string& scenePath ) {
 	std::string text = ReadFile( scenePath );
 	for( char& c : text ) c = static_cast<char>( std::tolower( (unsigned char)c ) );
@@ -981,6 +982,7 @@ bool SceneReadsTiff( const std::string& scenePath ) {
 	}
 	return false;
 }
+#endif
 
 // The CST-derive pipeline -- IDENTICAL to the equivalence oracle's CST side, so
 // the golden captured here is exactly the legacy-validated CST state.
