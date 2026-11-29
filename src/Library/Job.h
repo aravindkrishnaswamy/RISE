@@ -510,6 +510,15 @@ namespace RISE
 
 		ANIMATION_OPTIONS animOptions;
 
+		//! The animation's temporal settings (SetAnimationTemporalOptions) and
+		//! the serial that tells the rasterizer one animation render from the
+		//! next (ApplyAnimationTemporalConfig).
+		AnimationTemporalConfig animTemporal;
+		std::uint64_t animSequenceSerial = 0;
+
+		//! Hands animTemporal, with a fresh sequence serial, to the rasterizer.
+		void ApplyAnimationTemporalConfig();
+
 	public:
 		Job( );
 
@@ -3081,6 +3090,10 @@ namespace RISE
 		//! Installs a dedicated raw radiometric fixed-wavelength hyperspectral rasterizer.
 		bool SetHyperspectralRadiometricRasterizer(
 			const HyperspectralRadiometricConfig& config
+			);
+
+		bool SetAnimationTemporalOptions(
+			const AnimationTemporalConfig& config
 			);
 
 		bool SetPathTracingSpectralRasterizer(

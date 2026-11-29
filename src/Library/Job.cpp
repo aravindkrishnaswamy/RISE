@@ -16707,6 +16707,7 @@ bool Job::RasterizeAnimationOwned(
 			"Job::RasterizeAnimation: zero-frame animations are invalid");
 		return false;
 	}
+	ApplyAnimationTemporalConfig();
 	if( HasTimeVaryingAssets() ) {
 		FrameRenderRollback sequenceRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
 		for( unsigned int frame=0; frame<num_frames; ++frame ) {
@@ -20608,6 +20609,28 @@ bool Job::SetAnimationOptions(
 	return true;
 }
 
+bool Job::SetAnimationTemporalOptions(
+	const AnimationTemporalConfig& config
+	)
+{
+	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
+	if( config.historyFrames == 0u || !( config.tolerance > 0.0 ) ) {
+		RISE::SetFinalizeDiagIfEmpty( "animation_options: temporal_frames must be >= 1 and temporal_tolerance > 0" );
+		return false;
+	}
+	animTemporal = config;
+	return true;
+}
+
+void Job::ApplyAnimationTemporalConfig()
+{
+	if( !pRasterizer ) return;
+	AnimationTemporalConfig config = animTemporal;
+	config.sequenceSerial = ++animSequenceSerial;
+	pRasterizer->SetAnimationTemporalConfig( config );
+}
+
 bool Job::GetAnimationOptions(
 	double& time_start,
 	double& time_end,
@@ -20763,6 +20786,7 @@ bool Job::RasterizeAnimationUsingOptions(
 	GetAnimationOptions( aTs, aTe, aNf, aDf, aInvf );
 	if( !fireSequenceControllers.empty() || !ActiveTimeVaryingAssets().empty() )
 		return RasterizeAnimationOwned(aTs,aTe,aNf,aDf,aInvf);
+	ApplyAnimationTemporalConfig();
 	FrameRenderRollback metadataRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
 	ResolvedRasterSequence resolvedSequence;
 	if( !pRasterizer || !PrepareFireRenderFidelityMetadata(aTs,aTe,aNf,aDf,aInvf,
@@ -20819,6 +20843,7 @@ bool Job::RasterizeAnimationUsingOptions(
 	FrameRenderRollback metadataRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
 	double aTs=0, aTe=1; unsigned int aNf=30; bool aDf=false, aInvf=false;
 	GetAnimationOptions( aTs, aTe, aNf, aDf, aInvf );
+	ApplyAnimationTemporalConfig();
 	if( HasTimeVaryingAssets() ) {
 		if( frame >= aNf ) return false;
 		FrameRenderRollback sequenceRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);

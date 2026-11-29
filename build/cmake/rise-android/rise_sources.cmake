@@ -417,6 +417,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Rendering/MLTRasterizer.cpp"
     "${RISE_LIB}/Rendering/MLTSpectralRasterizer.cpp"
     "${RISE_LIB}/Rendering/AOVBuffers.cpp"
+    "${RISE_LIB}/Rendering/TemporalStabilizer.cpp"
     "${RISE_LIB}/Rendering/OIDNDenoiser.cpp"
     "${RISE_LIB}/Rendering/FrameStoreColorSpace.cpp"
     "${RISE_LIB}/Rendering/TargetFormat.cpp"

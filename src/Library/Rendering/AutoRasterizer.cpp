@@ -2029,6 +2029,7 @@ void AutoRasterizer::RasterizeSceneAnimation(
 	IRasterizer* delegate = RetainDelegate();
 	try {
 		if( delegate ) {
+			delegate->SetAnimationTemporalConfig( mAnimationTemporal );
 			delegate->RasterizeSceneAnimation( pScene, time_start, time_end, num_frames,
 				do_fields, invert_fields, pRect, specificFrame, pRasterSequence );
 		}
@@ -2050,8 +2051,10 @@ void AutoRasterizer::RasterizeSceneAnimationPrepared(
 	EnsureResolved(&scene);
 	SyncDelegateFrameStore();
 	IRasterizer* delegate = RetainDelegate();
-	try { if( delegate ) delegate->RasterizeSceneAnimationPrepared(scene,timeStart,timeEnd,
-		frameCount,fields,invertFields,controller,rect,frame,sequence); }
+	try { if( delegate ) {
+		delegate->SetAnimationTemporalConfig( mAnimationTemporal );
+		delegate->RasterizeSceneAnimationPrepared(scene,timeStart,timeEnd,
+			frameCount,fields,invertFields,controller,rect,frame,sequence); } }
 	catch( ... ) { safe_release(delegate); throw; }
 	safe_release(delegate);
 }

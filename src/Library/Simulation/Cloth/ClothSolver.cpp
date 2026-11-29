@@ -56,7 +56,15 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // (self-stick, self-slide) starts with the upper layer aligned in plan after its settle, which
 // removed a neutral in-plane mode that let round-off choose the result; self-slide's tolerance is
 // re-derived by the same 1.25 x rule (4.8e-3 to 4.6e-3), self-stick's stays 1.6e-2.
-constexpr const char* SolverVersion = "m3a.8";
+// m3a.9: a cloth is in still air unless it says otherwise: drag_coefficient defaults to 1.2 (was 0,
+// a vacuum) and air_density to 1.225 kg/m^3 (was 1.2; ClothModel.h StillAirDragCoefficient); an
+// explicit drag_coefficient 0 is still a vacuum.  The drag joins the predictive conditions with its
+// own evidence (a flat sheet's terminal velocity, an edge-on fall); the drag's area is the vertex's
+// lumped area scaled by the change of its area vector (was the triangles' thirds, which pushed the
+// alternating triangulation's vertices in a 2:1 checkerboard), and the held drag is limited to what
+// stops a vertex's normal motion within a step (ClothModel.cpp ExternalForce).  A built-in record
+// silk-charmeuse.  Every run with drag (now the default) differs from m3a.8; with drag 0 the frames do not.
+constexpr const char* SolverVersion = "m3a.9";
 constexpr const char* StateFormat = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
@@ -520,7 +528,7 @@ struct EvidenceSpec {
 	double tolerance[3]; // by integrator: backward Euler, BDF2, implicit midpoint
 };
 // Tolerances: 1.25 x the largest error observed at the stated resolution over
-// the four built-in records for that integrator, rounded up
+// the built-in records for that integrator, rounded up (m3a.9: five records; silk-charmeuse moved none)
 // (tests/ClothValidationTest.cpp "Evidence resolutions"; docs/SIMULATION_SOLVER_CONTRACT.md).
 // The order cases require an observed order of at least 1.8.
 const EvidenceSpec EvidenceSpecs[] = {
@@ -581,6 +589,18 @@ const EvidenceSpec SelfSpecs[] = {
 		{0.5, 0.5, 0.5}},
 };
 
+// Air drag (m3a.9; only when the run has drag; tests/ClothValidationTest.cpp "Drag evidence" over
+// the built-in records and the three integrators at the default air): the terminal state is exact up
+// to the Newton tolerance (largest observed 2.8e-9, also over C_d 0.3-2; its tolerance is a
+// solver-tolerance level, as contact-rest's); the edge-on fall is 1.25 x the largest observed, rounded up
+// (the mass damping's discretisation, the same for every record).
+const EvidenceSpec DragSpecs[] = {
+	{"drag-flat-n8", "sheet falling broadside in still air to its terminal state (12 time constants, at least 1.5 s): |v - closed form (gravity, quadratic drag, mass damping)| / terminal velocity",
+		{1e-8, 1e-8, 1e-8}},
+	{"drag-edge-n8", "sheet falling edge-on in still air, 1 s: relative velocity error vs the fall without air (the drag is along the normal)",
+		{1.3e-4, 7.8e-7, 4.5e-9}},
+};
+
 struct EvidenceKey {
 	Material material;
 	Triangulation triangulation;
@@ -590,6 +610,7 @@ struct EvidenceKey {
 	bool self = false;             // and the self-collision cases
 	BarrierSettings barrier;
 	double thickness = 0;
+	double drag = 0, airDensity = 0;   // the drag cases (only when drag > 0)
 };
 
 V EvidenceConfiguration(const EvidenceKey& k, const char* id, int resolution)
@@ -604,11 +625,16 @@ V EvidenceConfiguration(const EvidenceKey& k, const char* id, int resolution)
 			{"friction_velocity", V::Float(k.barrier.frictionVelocity)}, {"contact_thickness", V::Float(k.thickness)}}));
 	if (k.contact && k.self)
 		m.emplace_back("self_collision", V::MapValue({{"self_friction", V::Float(k.barrier.selfFriction)}}));
+	if (k.drag > 0)
+		m.emplace_back("drag", V::MapValue({{"air_density", V::Float(k.airDensity)}, {"drag_coefficient", V::Float(k.drag)}}));
 	return V::MapValue(m);
 }
 
-// The canonical cases (contact off in k), or only the contact cases.
-std::vector<EvidenceCase> RunEvidence(const EvidenceKey& k, bool contactPart)
+// The parts of the evidence: the canonical cases (contact and drag off in k), the contact cases, the drag cases.
+enum class EvidencePart { Canonical, Contact, Drag };
+const char* PartName(EvidencePart p) { return p == EvidencePart::Canonical ? "all" : p == EvidencePart::Contact ? "contact" : "drag"; }
+
+std::vector<EvidenceCase> RunEvidence(const EvidenceKey& k, EvidencePart part)
 {
 	CaseSettings s;
 	s.material = k.material;
@@ -635,7 +661,17 @@ std::vector<EvidenceCase> RunEvidence(const EvidenceKey& k, bool contactPart)
 		t.resolution = resolution;
 		return std::async(std::launch::async, [t, fn]() { return fn(t); });
 	};
-	if (!contactPart) {
+	if (part == EvidencePart::Drag) {
+		const double cd = k.drag, rho = k.airDensity;
+		auto fFlat = launch(8, [cd, rho](const CaseSettings& t) { return RunDragFall(t, cd, rho, false); });
+		auto fEdge = launch(8, [cd, rho](const CaseSettings& t) { return RunDragFall(t, cd, rho, true); });
+		const CaseResult flat = fFlat.get();
+		add(DragSpecs[0], 8, flat, flat.error);
+		const CaseResult edge = fEdge.get();
+		add(DragSpecs[1], 8, edge, edge.error);
+		return out;
+	}
+	if (part == EvidencePart::Canonical) {
 		const int levels[3] = {10, 20, 40};
 		auto fCat = launch(20, [](const CaseSettings& t) { return RunCatenary(t); });
 		std::future<CaseResult> fCw[3];
@@ -726,13 +762,13 @@ std::vector<EvidenceCase> RunEvidence(const EvidenceKey& k, bool contactPart)
 }
 
 // Deterministic, so a process-wide memo is exact.
-std::vector<EvidenceCase> Memoised(const EvidenceKey& k, bool contactPart)
+std::vector<EvidenceCase> Memoised(const EvidenceKey& k, EvidencePart part)
 {
 	static std::mutex mutex;
 	static std::map<std::string, std::vector<EvidenceCase>> memo;
 	Bytes key;
 	std::string ignored;
-	RISECBOR64::Encode(EvidenceConfiguration(k, contactPart ? "contact" : "all", 0), key, &ignored);
+	RISECBOR64::Encode(EvidenceConfiguration(k, PartName(part), 0), key, &ignored);
 	const std::string digest = RISECBOR64::SHA256Hex(key);
 	{
 		std::lock_guard<std::mutex> hold(mutex);
@@ -741,12 +777,12 @@ std::vector<EvidenceCase> Memoised(const EvidenceKey& k, bool contactPart)
 	}
 	// A2: across processes, the store keyed by the same configuration (solver id and version included)
 	// and bound to the build; a loaded entry holds exactly the cases computed before.
-	const V storeKey = EvidenceConfiguration(k, contactPart ? "contact" : "all", 0);
+	const V storeKey = EvidenceConfiguration(k, PartName(part), 0);
 	Evidence stored;
 	std::vector<EvidenceCase> cases;
 	if (LoadPersistedEvidence(ClothSolverId, storeKey, stored)) cases = std::move(stored.cases);
 	else {
-		cases = RunEvidence(k, contactPart);
+		cases = RunEvidence(k, part);
 		stored.cases = cases;
 		PersistEvidence(ClothSolverId, storeKey, stored);
 	}
@@ -755,15 +791,24 @@ std::vector<EvidenceCase> Memoised(const EvidenceKey& k, bool contactPart)
 	return cases;
 }
 
-// The canonical cases (bound to the configuration without contact), then the
-// contact cases when the run has barrier contact.
+// The canonical cases (bound to the configuration without contact or drag), then the
+// contact cases when the run has barrier contact, then the drag cases when it has air.
 std::vector<EvidenceCase> Evidence(const EvidenceKey& k)
 {
 	EvidenceKey base = k;
 	base.contact = false;
-	std::vector<EvidenceCase> cases = Memoised(base, false);
+	base.drag = base.airDensity = 0;
+	std::vector<EvidenceCase> cases = Memoised(base, EvidencePart::Canonical);
 	if (k.contact) {
-		const std::vector<EvidenceCase> more = Memoised(k, true);
+		EvidenceKey contact = k;
+		contact.drag = contact.airDensity = 0;
+		const std::vector<EvidenceCase> more = Memoised(contact, EvidencePart::Contact);
+		cases.insert(cases.end(), more.begin(), more.end());
+	}
+	if (k.drag > 0) {
+		EvidenceKey air = k;
+		air.contact = air.self = false;
+		const std::vector<EvidenceCase> more = Memoised(air, EvidencePart::Drag);
 		cases.insert(cases.end(), more.begin(), more.end());
 	}
 	return cases;
@@ -1045,8 +1090,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	model.barrier.selfCollision = p.Bool("self_collision", false);
 	model.barrier.selfFriction = p.Real("self_friction", 0.3);
 	model.pressure = p.Real("pressure", 0.0);
-	model.dragCoefficient = p.Real("drag_coefficient", 0.0);
-	model.airDensity = p.Real("air_density", 1.2);
+	model.dragCoefficient = p.Real("drag_coefficient", StillAirDragCoefficient);
+	model.airDensity = p.Real("air_density", StillAirDensity);
 	model.damping = p.Bool("damping", true);
 	NewtonOptions newton;
 	newton.tolerance = p.Real("newton_tolerance", interactive ? 1e-2 : 1e-3);
@@ -1181,19 +1226,18 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	// Wall s per simulated s: per vertex-substep 12 us in bake mode (measured 7-23 us),
 	// 3 us interactive (2.5-3.3 us), M1 Max, default threads.  Approximate.  Not keyed.
 	caps.costEstimate = (interactive ? 3e-6 : 12e-6) * double(n) * double(substeps) * rate;
-	// predictive needs bake mode, no air drag, no motion sampled from the scene,
-	// and contact (if any) by barrier; the contact cases (and with
-	// self-collision the self-collision cases) then join the evidence.
+	// predictive needs bake mode, no motion sampled from the scene, and contact
+	// (if any) by barrier; the contact cases (and with self-collision the
+	// self-collision cases) then join the evidence, and with air (m3a.9: the
+	// default) the drag cases.
 	const bool barrierContact = model.contact == ContactModel::Barrier && anyContact;
 	const bool sceneMotion = !scene.tracks.empty();
-	const bool predictiveConditions = !interactive && model.dragCoefficient == 0 && !sceneMotion &&
-		(!anyContact || barrierContact);
+	const bool predictiveConditions = !interactive && !sceneMotion && (!anyContact || barrierContact);
 	candidate.evidence.fidelity = predictiveConditions ? "predictive" : "preview";
 	caps.earnableFidelity = predictiveConditions ? std::vector<std::string>{"preview", "predictive"} :
 		std::vector<std::string>{"preview"};
 	if (!predictiveConditions)
 		caps.fidelityLimit = interactive ? "interactive mode accepts truncated Newton iterates" :
-			model.dragCoefficient > 0 ? "air drag is explicit and unvalidated" :
 			sceneMotion ? "motion sampled from the scene is not covered by the validation cases" :
 			"penalty contact has no collision detection";
 	// What the label covers (docs/SIMULATION_SOLVER_CONTRACT.md section 5), as
@@ -1214,7 +1258,7 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			{"bending", {bending}},
 			{"colliders", colliders},
 			{"contact", {!anyContact ? "none" : model.contact == ContactModel::Barrier ? "barrier" : "penalty"}},
-			{"drag", {model.dragCoefficient > 0 ? "quadratic" : "none"}},
+			{"drag", {model.dragCoefficient > 0 ? "quadratic-normal-still-air" : "none"}},
 			{"integrator", {integrator}},
 			{"material", {model.material.name}},
 			{"mesh", {"structured-sheet"}},
@@ -1233,9 +1277,12 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 			"intersection-free tumble, no energy gain";
 		if (barrierContact && model.barrier.selfCollision) scope += "; layers' force balance, friction between layers, an "
 			"intersection-free fold";
+		if (model.dragCoefficient > 0) scope += "; in still air, a flat sheet's terminal velocity and an edge-on fall";
 		scope += "); it does not bound the error of a given bake and does not "
-			"cover air drag, imported irregular meshes, measured fabric behaviour, deforming "
+			"cover imported irregular meshes, measured fabric behaviour, deforming "
 			"colliders or motion sampled from the scene";
+		if (model.dragCoefficient > 0) scope += ", nor the air beyond its model (quadratic pressure drag along the normal "
+			"against still air: no skin friction, no added mass of the air, no wake, flutter or wind)";
 		if (barrierContact && model.barrier.selfCollision) scope += ", nor the shape of a self-contact fold (no analytic "
 			"reference; self-convergence only)";
 		scope += ".";
@@ -1292,6 +1339,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	key.self = barrierContact && model.barrier.selfCollision;
 	key.barrier = model.barrier;
 	key.thickness = model.contactThickness;
+	key.drag = model.dragCoefficient;
+	key.airDensity = model.dragCoefficient > 0 ? model.airDensity : 0;
 	candidate.evidence.cases = Evidence(key);
 	candidate.notes.push_back("material " + model.material.name + ": " + model.material.source);
 	candidate.notes.push_back("Rayleigh damping is calibrated, not measured");
@@ -1302,7 +1351,12 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 		candidate.notes.push_back("barrier contact with continuous collision detection and lagged smoothed friction");
 	if (barrierContact && model.barrier.selfCollision)
 		candidate.notes.push_back("cloth-cloth barrier contact with lagged smoothed friction between layers (self_friction)");
-	if (model.dragCoefficient > 0) candidate.notes.push_back("air drag is explicit and unvalidated: preview only");
+	if (model.dragCoefficient > 0) {
+		std::ostringstream air;
+		air << "still air: quadratic normal drag, C_d " << model.dragCoefficient << ", rho " << model.airDensity
+			<< " kg/m^3 (no skin friction or added mass)";
+		candidate.notes.push_back(air.str());
+	} else candidate.notes.push_back("no air (drag_coefficient 0): the cloth moves as in a vacuum");
 	for (const auto& note : deforming) candidate.notes.push_back(note);
 	d = std::move(candidate);
 	return true;

@@ -196,6 +196,7 @@ void VCMPelRasterizer::IntegratePixel(
 		pixelSeed = SobolSequence::HashCombine(
 			static_cast<uint32_t>( x ), static_cast<uint32_t>( y ) );
 	}
+	pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 	BDPTIntegrator* pGen = pIntegrator ? pIntegrator->GetGenerator() : 0;
 	if( !pGen ) {

@@ -736,8 +736,10 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 1 && !completed.Find("backend"),
-		"completion states every schema parameter but backend (keyed only as cpu)", error);
+		completed.GetMap().size() == schema.parameters.size() - 2 && !completed.Find("backend") &&
+		!completed.Find("pilot_duration"),
+		"completion states every schema parameter but backend (keyed only as cpu) and pilot_duration (keyed only "
+		"when set)", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
 		completed.Find("pool_diameter_m") && completed.Find("pool_diameter_m")->GetFloat() == 0.3,
@@ -775,6 +777,10 @@ void TestFire(const fs::path& root)
 	for (const std::string& change : {"\tmode\tfast\n", "\ttier\t6\n", "\tinert_plume\tTRUE\n", "\tadvective_cfl\t0.4\n",
 		"\tsoot_self_absorption\t1\n", "\tvreman_zone\tbelow:16:0.2857\n\tcompact_viscous_stencil\tTRUE\n"})
 		Check(keyOf(window + change) != base, "the key follows " + change.substr(1, change.find('\t', 1) - 1));
+	// The sustained pilot (docs/SIMULATION_FIRE_LOOK.md): keyed only when set, so the pins above hold.
+	const std::string pilotKey = keyOf(window + "\tpilot_duration\t3\n");
+	Check(pilotKey.size() == 64 && pilotKey != base && keyOf(window + "\tpilot_duration\t16\n") != pilotKey,
+		"pilot_duration has its own key per value", pilotKey);
 	// Without the window the key is unknown until the first bake (not a failure).
 	{
 		WriteText(dir/"nowindow.RISEscene", FireScene(""));
@@ -797,6 +803,9 @@ void TestFire(const fs::path& root)
 	Check(refused("pool", FireScene(window + "\tpool_diameter_m\t0.4\n")), "a pool other than 0.30 m is refused");
 	Check(refused("mode", FireScene(window + "\tmode\tturbo\n")), "an unknown mode is refused");
 	Check(refused("backend", FireScene(window + "\tbackend\tgpu\n")), "an unknown backend is refused");
+	Check(refused("pilot1", FireScene(window + "\tpilot_duration\t1\n")) &&
+		refused("pilot17", FireScene(window + "\tpilot_duration\t17\n")),
+		"pilot_duration outside (1, 16] is refused (1 is stated by leaving it out)");
 	Check(refused("predictive", FireScene(window, "\tfidelity_mode\tpredictive\n")), "a predictive fire with no cache fails closed");
 	// Legality across producers and consumers.
 	Check(refused("fire_to_mesh", FireScene(window) + Consumer("geo", "campfire.volume")),

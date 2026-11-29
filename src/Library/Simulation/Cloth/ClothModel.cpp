@@ -1147,7 +1147,8 @@ void ClothSystem::RoundState()
 	for (double& c : v) c = RoundF32(c);
 }
 
-void ClothSystem::ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports) const
+void ClothSystem::ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports,
+	double h) const
 {
 	const std::uint32_t n = sheet_.Vertices();
 	f.assign(3*static_cast<std::size_t>(n), 0.0);
@@ -1156,10 +1157,21 @@ void ClothSystem::ExternalForce(const std::vector<double>& pos, const std::vecto
 	const bool drag = config_.dragCoefficient > 0;
 	if (pressure || drag) {
 		std::vector<double> area(f.size(), 0.0); // vector area per vertex (current)
+		// m3a.9: the drag's area is the vertex's lumped area (the one its mass and a port's traction
+		// use) scaled by the change of its area vector from the rest sheet: the triangles' thirds
+		// alone give a structured sheet's vertices 2/3 to 4/3 of their lumped area (a checkerboard
+		// under the alternating triangulation), so a uniform flow pushed neighbours unequally.
+		std::vector<double> rest(drag ? n : 0, 0.0);
 		for (const auto& t : sheet_.triangles) {
 			const V3 x0 = At(pos, t.v[0]);
 			const V3 nrm = Mul(Cross(Sub(At(pos, t.v[1]), x0), Sub(At(pos, t.v[2]), x0)), 1.0/6.0);
 			for (int a = 0; a < 3; ++a) Accumulate(area, t.v[a], nrm);
+			if (drag) {
+				const double du1 = sheet_.materialU[t.v[1]] - sheet_.materialU[t.v[0]], dv1 = sheet_.materialV[t.v[1]] - sheet_.materialV[t.v[0]];
+				const double du2 = sheet_.materialU[t.v[2]] - sheet_.materialU[t.v[0]], dv2 = sheet_.materialV[t.v[2]] - sheet_.materialV[t.v[0]];
+				const double third = std::fabs(du1*dv2 - du2*dv1)/6.0;
+				for (int a = 0; a < 3; ++a) rest[t.v[a]] += third;
+			}
 		}
 		for (std::uint32_t q = 0; q < n; ++q) {
 			const V3 an = At(area, q);
@@ -1169,10 +1181,17 @@ void ClothSystem::ExternalForce(const std::vector<double>& pos, const std::vecto
 			}
 			if (drag) {
 				const double la = std::sqrt(Dot(an, an));
-				if (la > 0) {
+				if (la > 0 && rest[q] > 0) {
 					const V3 nh = Mul(an, 1/la);
 					const double vn = Dot(At(vel, q), nh);
-					Accumulate(f, q, Mul(nh, -0.5*config_.airDensity*config_.dragCoefficient*la*vn*std::fabs(vn)));
+					const double aq = sheet_.area[q]*(la/rest[q]);
+					// The drag is evaluated at the step's start and held over it.  m3a.9: limited to the
+					// force that stops the normal motion within the step, as the drag alone never
+					// reverses it (without the limit the held force overshoots when h k |v_n| > 1 and
+					// diverges past 2, k = rho C_d / (2 m''): interactive steps, light fabric, fast motion).
+					double c = 0.5*config_.airDensity*config_.dragCoefficient*aq*std::fabs(vn);
+					if (h > 0 && c*h > sheet_.mass[q]) c = sheet_.mass[q]/h;
+					Accumulate(f, q, Mul(nh, -c*vn));
 				}
 			}
 		}
@@ -1207,7 +1226,7 @@ bool ClothSystem::StepOnce(double h, Scheme scheme, const NewtonOptions& options
 	Potential p;
 	p.traceH = h;
 	p.xRef = x;
-	ExternalForce(x, v, p.force);
+	ExternalForce(x, v, p.force, true, h);
 	const bool bdf2 = scheme == Scheme::BDF2 && havePrev;
 	double a = 1/h, b = -1/h, c = 0;
 	if (bdf2) {

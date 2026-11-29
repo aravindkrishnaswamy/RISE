@@ -314,6 +314,7 @@ void PathTracingSpectralRasterizer::IntegratePixel(
 					static_cast<uint32_t>(x), static_cast<uint32_t>(y) );
 			}
 		}
+		pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 		// PBRT-v4 RGBFilm-style accumulator: XYZ throughout, deferred
 		// XYZ->ROMM RGB conversion at the per-pixel resolve below.
@@ -468,6 +469,7 @@ void PathTracingSpectralRasterizer::IntegratePixel(
 				static_cast<uint32_t>(x), static_cast<uint32_t>(y) );
 			pixelSeed = SobolSequence::HashCombine( mortonIndex, 0u );
 		}
+		pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 		SobolSampler stdSampler( 0, pixelSeed );
 		ZSobolSampler zSampler( 0, mortonIndex, 0, pixelSeed );

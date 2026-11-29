@@ -210,7 +210,7 @@ namespace RISE
 			  progressWeight( progressWeight_ ),
 			  progressTotal( progressTotal_ ),
 			  lastReportedNum( 0 ),
-			  tileSeedBase( LockedLibcRand() )
+			  tileSeedBase( rasterizer_.NextTileSeedBase() )
 			{
 				numTiles = seq_.NumRegions();
 				tiles.reserve( numTiles );

@@ -55,7 +55,7 @@ BidirectionalTextureFootprintParityTest	wide:7	18	128x96 renders (PT 64 spp, BDP
 CallbackOutputRenderScopeTest	wide:5	2	4.7 cores (measured)
 ClothRigidPrimitiveTest	pool	90	one core (M9: analytic bodies two-way coupled to cloth with body-body contact; implicit Gauss-Seidel sub-iterations)
 ClothSolverTest	pool	7
-ClothValidationTest	pool	25
+ClothValidationTest	pool	40	one core (m3a.9 added the air-drag cases and a fifth material record: estimated from 25; 113 s measured beside the full fast tier on a loaded machine)
 CompositeEnergyConservationTest	pool	8
 ConnectionTypeSplitTest	pool	14
 CstDeriveGoldenTest	pool	22

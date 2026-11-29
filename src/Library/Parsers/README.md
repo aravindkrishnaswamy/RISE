@@ -288,6 +288,9 @@ fire_simulation                       # solver fire.methane (case + result-affec
     tier            6
     mode            fast
     backend         metal             # metal (default) | cpu: the experimental CPU backend; keyed only as cpu
+    pilot_duration  16                # optional, 1 < x <= 16 flow-through times (16 = whole window): keeps the
+                                      # 900 K ignition pilot on; SYNTHETIC_NON_PREDICTIVE (10-16 kW not from the
+                                      # fuel, a different case); keyed only when set (docs/SIMULATION_FIRE_LOOK.md)
     frame_origin_s  1.0               # state the window so the scene can key the fire before a bake
     end_time_s      3.0
 }
@@ -329,26 +332,44 @@ fire_medium { name flame   fidelity_mode preview   source campfire.volume   chan
 ### Cloth that reads as fabric (weight, air, light)
 
 Measured on the showcase scenes (docs/SIMULATION_SHOWCASE.md, "Cloth weight and shimmer"); gravity, mass
-and the drag law of `cloth.shell` check out (a sheet dropped flat with `drag_coefficient 1.2` reaches
-0.980 m/s against the predicted sqrt(2 m'' g / (rho C_d)) = 0.977 m/s; edge-on it falls at g; a sheet
-hung from an edge comes to rest vertical).  What made cloth look weightless was the authoring:
+and the drag law of `cloth.shell` check out, and since m3a.9 the drag is validated by the solver's own evidence
+cases (a flat sheet's terminal velocity against the closed form, an edge-on fall at the vacuum rate).
 
-- **`drag_coefficient` defaults to 0: the cloth swings in a vacuum.**  With no air a released sheet is a
-  rigid-looking pendulum: hung from an edge and let go from level it swings to 77 degrees on the far side and
-  keeps swinging at about 60 degrees for seconds (the Rayleigh mass damping, 0.05/s, has a 20 s time
-  constant), and stays a flat panel because nothing pushes on its face.  Real fabric is dominated by air
-  broadside (the drag pressure at 1.5 m/s, 1.6 Pa, is more than twice the weight of a 70 g/m^2 silk).  Set
-  `drag_coefficient` (about 1.0-1.2, a flat plate broadside; the model pushes only along the normal, so a
-  sheet still slices edge-on) for any cloth that moves through open air.  Drag marks the cache preview.
+- **Air is the default (cloth.shell m3a.9).**  `drag_coefficient` defaults to **1.2** and `air_density` to
+  **1.225 kg/m^3**: still air at sea level.  1.2 is the drag coefficient of a thin flat plate broadside to the
+  flow at the Reynolds numbers of cloth (1e3-1e5: 1.17-1.18 square or disc, about 1.2 at aspect ratio 5;
+  Hoerner, *Fluid-Dynamic Drag*, 1965, from memory, not checked), and the `aerodynamic_drag` adapter's default;
+  1.225 is the ISA density at 15 C (room air at 20 C is 1.204).  The force per vertex is
+  -1/2 rho C_d A (v.n)|v.n| n against still air, A the vertex's lumped area scaled by the change of its area
+  vector (so a crumpled patch catches less air), held over each step and limited to what stops the vertex's
+  normal motion within it (only active for light fabric, fast motion and long steps: h rho C_d |v.n| / (2 m'') > 1).
+  **`drag_coefficient 0` is a vacuum** (the default before m3a.9; set it explicitly for a validation that
+  assumes no air).  Air does not change the label: drag joins the predictive conditions with its own evidence
+  cases (`drag-flat-n8`, `drag-edge-n8`).  Without air a released sheet is a rigid-looking pendulum: a 0.5 m
+  sheet hinged along an edge and let go from level swings 73-79 degrees past vertical and keeps swinging; in air
+  10-21 degrees, then half that (`tests/ClothValidationTest.cpp`).
+- **What the air model leaves out.**  Only the normal (pressure) drag: no skin friction (laminar, both faces, about
+  1.328 / sqrt(Re) each, 0.01 at Re 7e4: an edge-on sheet slices through), **no added mass** (a sheet accelerating
+  through air carries air with it, about rho L / 2 per unit area for a panel of size L moving as a whole: 0.6 kg/m^2 for a 1 m panel,
+  several times a silk's own mass, less for short folds; the model's light fabric starts and stops faster than
+  real fabric, while its steady speeds are right), no wake, flutter or porosity, and no wind (the air is still).
+- **A coupling that supplies the air.**  `aerodynamic_drag` (e.g. a fire plume through `port_source`) takes the
+  drag on the velocity *relative to the gas*, so it already includes the still-air drag: set `drag_coefficient 0`
+  on that cloth, or the air is counted twice (the group notes it).  A cloth loaded by a liquid keeps the default:
+  the air acts on its dry part and is a thousandth of the liquid's load on the wet part.
 - **Weight is mass relative to drag.**  Without drag the areal density cancels out of the motion; with it,
   light fabric is genuinely floaty (70 g/m^2 at C_d 1.2: falls from level to hanging in 1 s with no
-  overshoot).  For a "heavy, swinging" drape use 0.1-0.2 kg/m^2 (charmeuse, satin, crepe; `material_density`
+  overshoot).  For a "heavy, swinging" drape use 0.1-0.2 kg/m^2 (charmeuse, satin, crepe: `silk-charmeuse`, or `material_density`
   with `material_bend_*` around 2-4e-6 N m): at 0.15 kg/m^2 and C_d 1.0 the same sheet reaches vertical in 0.7 s,
   overshoots by 16 degrees and settles in two swings.  Keep the Rayleigh damping small: it damps rigid
   motion too (free fall is 2.5% slow after 1 s at 0.05/s), so a larger `material_damping_mass` reads as syrup.
 - **A corner-pinned canopy bounces like a trampoline without drag** (`conjurer` before: the centre rose and
   fell at 2 Hz, still 0.16 m peak to peak after 3 s; with `drag_coefficient 1.0` and a 0.14 kg/m^2 satin,
   0.04 m).
+- **Built-in records:** `cotton-plain-weave` (0.15 kg/m^2, the default), `denim-twill` (0.33), `silk-lightweight`
+  (0.07), `polyester-knit` (0.18), and since m3a.9 `silk-charmeuse` (0.14 kg/m^2, a heavy silk satin: twice
+  silk-lightweight's mass, bending 3e-6 / 2.5e-6 N m, its stretch and shear), all representative literature-range values, not
+  measured fabrics.  Use `silk-charmeuse` for a silk drape that should swing with weight.
 - **A sheet pinned flat along a straight edge hangs as a flat panel.**  Curtains and banners hang in folds
   because their heading is gathered: author the sheet wider than the rod and gather it (`size_u 1.111`,
   `stretch_u 0.9` holds 1.11 m of fabric on 1.0 m; the pinned edge stays gathered).  The start is then a

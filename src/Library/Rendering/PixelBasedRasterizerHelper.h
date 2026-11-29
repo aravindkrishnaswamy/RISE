@@ -25,6 +25,7 @@
 #include "../Utilities/RuntimeContext.h"
 #include "../Utilities/ProgressiveConfig.h"
 #include "TimeIndexedMotionBlur.h"
+#include "TemporalStabilizer.h"
 #include "../Utilities/Transformable.h"
 #include <atomic>
 #include <utility>
@@ -259,6 +260,31 @@ namespace RISE
 			mutable bool				mPerPassShutterTimeCandidate = false;
 			mutable bool				mTimeIndexedFallbackLogged = false;
 
+			//! Animation sample-pattern state for the frame being rendered
+			//! (docs/RENDERING_INTEGRATORS.md, "Animation frames"): the salt
+			//! PrepareRuntimeContext hands every worker, and whether block
+			//! dispatchers draw their tile-seed base from a frame-derived
+			//! sequence instead of libc rand().  Zero / false outside
+			//! RasterizeSceneAnimation, so stills are unaffected.
+			mutable unsigned int		mSampleSeedSalt = 0;
+			mutable bool				mDeterministicTileSeeds = false;
+			mutable unsigned int		mTileSeedState = 0;
+
+			//! Temporal stabilisation history (AnimationTemporalFilter); empty
+			//! until the first stabilised frame.
+			mutable TemporalStabilizer	mTemporalStabilizer;
+
+#ifdef RISE_ENABLE_OIDN
+			//! Runs the configured temporal filter and OIDN on a completed
+			//! animation frame (full image, denoising enabled).
+			void DenoiseAnimationFrame(
+				IRasterImage& image,
+				unsigned int width,
+				unsigned int height,
+				unsigned int frameIndex
+				) const;
+#endif
+
 			mutable AOVBuffers*		pAOVBuffers;		///< Planned first-hit AOV sidecar (OIDN and/or FrameStore consumers)
 			mutable std::atomic<bool>	mLastRenderCompleted;
 
@@ -409,6 +435,11 @@ namespace RISE
 			IRayCaster* GetRayCaster() const { return pCaster; }
 
 			virtual void PrepareRuntimeContext( RuntimeContext& rc ) const;
+
+			//! Seed base for a block dispatcher: libc rand() (historical) for
+			//! stills, a frame-derived sequence for animation frames.
+			unsigned int NextTileSeedBase() const;
+			unsigned int SampleSeedSalt() const { return mSampleSeedSalt; }
 			virtual unsigned int GetProgressiveTotalSPP() const;
 
 			/// True when ProgressiveFilm::Resolve should emit the adaptive sample-count heatmap.

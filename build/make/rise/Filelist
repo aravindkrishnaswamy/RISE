@@ -463,6 +463,7 @@ SRCLIBRENDERING =\
 	$(PATHLIBRARY)Rendering/MLTRasterizer.cpp								\
 	$(PATHLIBRARY)Rendering/MLTSpectralRasterizer.cpp						\
 	$(PATHLIBRARY)Rendering/AOVBuffers.cpp									\
+	$(PATHLIBRARY)Rendering/TemporalStabilizer.cpp									\
 	$(PATHLIBRARY)Rendering/OIDNDenoiser.cpp								\
 	$(PATHLIBRARY)Rendering/FrameStoreColorSpace.cpp						\
 	$(PATHLIBRARY)Rendering/TargetFormat.cpp								\

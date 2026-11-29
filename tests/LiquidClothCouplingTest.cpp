@@ -109,7 +109,10 @@ std::unique_ptr<SimulationGroup> FlapGroupUnstarted(const FlapCase& c, std::stri
 	liquid.emplace_back("sheets", V::ArrayValue({V::MapValue(sheet)}));
 	V::Members cloth{{"frames", V::Unsigned(frames)}, {"threads", V::Unsigned(c.clothThreads)},
 		{"vertices_u", V::Unsigned(std::uint64_t(c.vertices))}, {"vertices_v", V::Unsigned(std::uint64_t(c.vertices))},
-		{"damping", V::Bool(c.damping)}, {"substeps", V::Unsigned(std::uint64_t(c.substeps))}, {"integrator", V::String(c.integrator)}};
+		{"damping", V::Bool(c.damping)}, {"substeps", V::Unsigned(std::uint64_t(c.substeps))}, {"integrator", V::String(c.integrator)},
+		// a vacuum above the liquid: the momentum and frequency audits count gravity and the liquid's load
+		// only (cloth.shell m3a.9 defaults to still air)
+		{"drag_coefficient", V::Float(0)}};
 	{
 		V::Members mat{{"base", V::String("cotton-plain-weave")}, {"density", V::Float(c.density)}};
 		if (c.bend > 0) { mat.emplace_back("bend_warp", V::Float(c.bend)); mat.emplace_back("bend_weft", V::Float(c.bend)); }
@@ -497,7 +500,7 @@ V::Members MembraneCloth(const MembraneCase& c, double hz, std::uint64_t frames)
 		{"origin", Vec(0, c.ym, hz)}, {"axis_u", Vec(1, 0, 0)}, {"axis_v", Vec(0, 0, -1)},
 		{"stretch_u", V::Float(c.stretch)}, {"gravity", Vec(0, -c.g, 0)}, {"pressure", V::Float(c.pressure)},
 		{"damping", V::Bool(false)}, {"threads", V::Unsigned(2)}, {"substeps", V::Unsigned(std::uint64_t(c.substeps))},
-		{"integrator", V::String(c.integrator)},
+		{"integrator", V::String(c.integrator)}, {"drag_coefficient", V::Float(0)},   // a vacuum: the analytic references have no air
 		{"material", V::MapValue({{"base", V::String("cotton-plain-weave")}, {"density", V::Float(c.sigma)},
 			{"stretch_warp", V::Float(c.E)}, {"stretch_weft", V::Float(c.E)}})},
 		{"pins", V::ArrayValue({V::MapValue({{"select", V::String("u0")}}), V::MapValue({{"select", V::String("u1")}})})}};

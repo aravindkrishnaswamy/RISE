@@ -899,6 +899,11 @@ Silicon (RISE's primary platform per [CLAUDE.md](../CLAUDE.md))**, and
   off-the-shelf model handles poorly.
 - **OIDN-P3-2 — Temporal denoising.** OIDN's RT filter is explicitly not
   temporally stable per upstream README. No upstream support to ship against.
+  RISE's own answer (2026-11-28) sits around OIDN rather than in it: a fixed
+  per-frame sample pattern and the gated `temporal_filter smooth` average of
+  the denoised frames ([RENDERING_INTEGRATORS.md](RENDERING_INTEGRATORS.md)
+  §6.2, measurements and guidance there).  Feeding OIDN a temporally
+  accumulated noisy input was measured and rejected (§6.2).
 - **OIDN-P3-3 — Manual tiling with `tileAlignment`/`tileOverlap`.** Only
   matters at >8K resolution on memory-constrained hardware; OIDN's internal
   tiling on GPU already handles the interesting cases.

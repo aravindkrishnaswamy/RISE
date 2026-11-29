@@ -328,6 +328,7 @@ void PathTracingPelRasterizer::IntegratePixel(
 		pixelSeed = SobolSequence::HashCombine(
 			static_cast<uint32_t>(x), static_cast<uint32_t>(y) );
 	}
+	pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 	RISEPel colAccrued( 0, 0, 0 );
 	Scalar weights = 0;

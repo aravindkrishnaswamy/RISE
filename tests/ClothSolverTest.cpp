@@ -189,9 +189,9 @@ void Description()
 	const double t0 = Seconds();
 	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.8" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.9" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.8)");
+		"cloth describes one mesh.v2 output (version m3a.9)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -237,6 +237,26 @@ void Description()
 	RISE::RISECBOR64::Encode(d.effectiveParameters, a, &error);
 	RISE::RISECBOR64::Encode(again.effectiveParameters, b, &error);
 	Check(a == b && again.evidence.cases.size() == d.evidence.cases.size(), "reconfigured description matches");
+	// m3a.9: a cloth that says nothing about air is in still air (C_d 1.2, 1.225 kg/m^3) and earns
+	// predictive with the drag cases; an explicit drag_coefficient 0 is a vacuum (no drag cases).
+	{
+		const V* cd = d.effectiveParameters.Find("drag_coefficient");
+		const V* rho = d.effectiveParameters.Find("air_density");
+		std::size_t dragCases = 0;
+		for (const auto& e : d.evidence.cases) if (e.id.rfind("drag-", 0) == 0) ++dragCases;
+		bool dragCondition = false;
+		for (const auto& k : d.evidence.conditions)
+			dragCondition = dragCondition || (k.first == "drag" && k.second == std::vector<std::string>{"quadratic-normal-still-air"});
+		Check(cd && cd->GetType() == V::Float64 && cd->GetFloat() == 1.2 && rho && rho->GetType() == V::Float64 &&
+			rho->GetFloat() == 1.225 && dragCases == 2 && dragCondition, "the default is still air, covered by the drag cases");
+		SolverDescription vacuum;
+		Check(other->Configure(With(Small(), "drag_coefficient", V::Float(0)), inputs, vacuum, error) &&
+			vacuum.evidence.fidelity == "predictive" && vacuum.evidence.cases.size() == d.evidence.cases.size() - 2 &&
+			vacuum.effectiveParameters.Find("drag_coefficient")->GetFloat() == 0,
+			"drag_coefficient 0 is a vacuum: predictive without the drag cases", error);
+		PrepareCacheDescription(vacuum, inputs, "", error);
+		Check(vacuum.cache.key != d.cache.key, "air enters the key");
+	}
 	Check(!other->Configure(With(Small(), "no_such_parameter", V::Unsigned(1)), inputs, again, error) &&
 		error.find("unknown parameter") != std::string::npos, "unknown parameters refused", error);
 	Check(!other->Configure(With(Small(), "material", V::String("unobtainium")), inputs, again, error), "unknown material refused");

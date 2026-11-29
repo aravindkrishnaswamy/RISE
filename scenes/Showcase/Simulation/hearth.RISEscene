@@ -146,6 +146,7 @@ cloth_simulation
 	gravity			0 0 -9.81
 	pin				v0
 	self_collision	TRUE
+	drag_coefficient	0		# the room's air reaches the silk through aerodynamic_drag (drag on the velocity relative to the gas); cloth.shell's still-air default would count it twice
 	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 1.0
 }
 

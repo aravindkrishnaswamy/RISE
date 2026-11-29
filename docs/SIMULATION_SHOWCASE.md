@@ -1,7 +1,7 @@
 # Simulation showcase scenes
 
 2026-11-27/28. Branch `simulation-liquid`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
-`cloth.shell` m3a.8, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
+`cloth.shell` m3a.8 for the finals below (m3a.9 since 2026-11-28: still air by default and `silk-charmeuse`; the cloth scenes are re-baked after it), `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
 coupling the engine has. Each section gives the idea, what it demonstrates, the design history (what was tried and
@@ -33,7 +33,7 @@ export RISE_BIN=/path/to/copy/of/rise RISE_SIM_BIN=/path/to/copy/of/rise_sim   #
 scripts/simulation_showcase.sh proof tide               # bake, then render the hero frame and the others
 scripts/simulation_showcase.sh final tide bake          # bake only
 scripts/simulation_showcase.sh final tide render        # the hero frame at final quality
-scripts/simulation_showcase.sh final tide render animation   # every frame at 960 x 540, 64 spp (SHOWCASE_ANIM_WIDTH/HEIGHT/SAMPLES)
+scripts/simulation_showcase.sh final tide render animation   # every frame at 960 x 540, 64 spp, temporal_filter smooth (SHOWCASE_ANIM_WIDTH/HEIGHT/SAMPLES/TEMPORAL)
 scripts/simulation_showcase.sh proof all
 ```
 
@@ -47,6 +47,13 @@ scripts/simulation_showcase.sh proof all
   Logs: `rendered/showcase/<scene>/<mode>/bake_<target>.log` (with `/usr/bin/time -l`), `status.txt`, and one
   `render_<frame>.log` per frame. Frames: `rendered/showcase/<scene>/<mode>/<scene>[_denoised]NNNN.png`.
 - **Hero and other frames** come from each scene's header line `# showcase: hero <n> frames <a b c ...>`.
+- **Animations are temporally stabilised** (2026-11-28): the animation copy gets `animation_options`
+  `temporal_filter smooth` (a scene's own `temporal_filter` wins; `SHOWCASE_ANIM_TEMPORAL=none` turns it off) on top of
+  the default fixed per-frame sample pattern. The cloth shimmer the owner saw in `unveiling` was OIDN's frame-to-frame
+  residual, not the solver; more samples barely help (1024 spp: -12 %). Measurements, guidance and the motion-vector
+  design: [RENDERING_INTEGRATORS.md](RENDERING_INTEGRATORS.md) §6.2 (draped silk 3.0 -> 1.4, background 0.45 -> 0.16).
+  `rendered/showcase/movies/unveiling_stable.mp4` (960 x 540), `unveiling_1080.mp4`, before | after
+  `unveiling_stable_vs_previous.mp4`. MP4s: `-c:v libx264 -pix_fmt yuv420p -crf 16 -preset slow -movflags +faststart`.
 - Fire: never run two fire bakes at once (`rise_sim --gpu-lock` exists for that); the fire scene's primary output is
   a linear 32-bit EXR, with a PNG beside it.
 
@@ -55,8 +62,9 @@ scripts/simulation_showcase.sh proof all
 **Idea.** An unveiling. Crimson silk hangs from a brass rod just behind a black marble plinth and falls over the
 crystal orb on it; after 1.8 s the rod rises and draws back, the silk's hem slides over the orb and lifts away.
 
-**Demonstrates.** cloth.shell alone: a heavy silk satin (0.14 kg/m², overrides on silk-lightweight) in still air
-(`drag_coefficient 1.0`), gathered onto the rod (1.11 m on 1.0 m, so it hangs in folds), barrier contact with three analytic colliders
+**Demonstrates.** cloth.shell alone: a heavy silk satin (the built-in `silk-charmeuse`, 0.14 kg/m², since m3a.9;
+the finals below used the same mass and bending as overrides on silk-lightweight with `drag_coefficient 1.0`) in still
+air (the m3a.9 default), gathered onto the rod (1.11 m on 1.0 m, so it hangs in folds), barrier contact with three analytic colliders
 (the floor plane, the plinth box, the orb sphere), self-collision, friction, a pinned edge that follows a keyframed
 scene object (`pin v0 follow rod`, the rod's `timeline`). Renderer: `weave_material` silk with thin transmission, a
 dielectric orb with per-channel IOR (1.50 / 1.53 / 1.57: exaggerated dispersion), coated black marble, a brass collar.
@@ -89,8 +97,8 @@ curtain.
 halving on non-convergence): each prop is an **analytic** body (sphere, box: its own mass, plane contact and
 **body-body contact**) whose coupling surface is its scene object's mesh (M9: `body ... surface <object>` with the
 cloth's `collider_port <object>`), moved as a mesh collider of the cloth (`rigid_surface`); the cloth's contact
-reaction is the bodies' load (`contact_reaction targets=ball,cube`). The silk is a heavy satin (0.14 kg/m²) in
-still air (`drag_coefficient 1.0`). Renderer: translucent silk weave, a metallic
+reaction is the bodies' load (`contact_reaction targets=ball,cube`). The silk is a heavy satin (`silk-charmeuse`,
+0.14 kg/m², since m3a.9; the finals below: overrides and `drag_coefficient 1.0`) in still air (the m3a.9 default). Renderer: translucent silk weave, a metallic
 gold GGX (Schlick, dark diffuse), coated emerald.
 
 **Art direction (round 2).** The first final was too dark and read as a dark-blue shape on a dark-red backdrop
@@ -333,13 +341,29 @@ In the movies (960 x 540, 8-bit luma), the mean frame-to-frame change over the c
 (was 11.1); `unveiling` draped at rest (frames 30-50), whole frame, 0.27 (was 0.36). Contact sheets before and after:
 `rendered/showcase/movies/sheets/{before,after}_{unveiling,conjurer}.png` (every 6th frame).
 
-**Recommended solver changes (not made: each changes `cloth.shell` bytes, so it needs a version bump and re-recorded
-pins).** (1) Default `drag_coefficient` to about 1.0 (air at 1.2 kg/m^3) rather than 0, so a cloth in open air is
+**Recommended solver changes** (at the time not made; (1) and (2) are **done in `cloth.shell` m3a.9**, 2026-11-28:
+`drag_coefficient` defaults to 1.2 and `air_density` to 1.225 kg/m^3, drag is a predictive condition with its own
+evidence, and `silk-charmeuse` is a built-in record (0.14 kg/m^2, bending 3e-6 / 2.5e-6 N m, stretch and shear as silk-lightweight: a
+stiffer membrane, tried first at 1600 / 1200 N/m, failed the gathered `unveiling` start's first Newton solve); [Parsers README](../src/Library/Parsers/README.md) "Cloth that reads as fabric"). (1) Default `drag_coefficient` to about 1.0 (air at 1.2 kg/m^3) rather than 0, so a cloth in open air is
 in air unless the author says otherwise; the drag law already matches the terminal-velocity check above, so it could
 also lose its "explicit and unvalidated: preview only" note (the predictive conditions would then need drag on their
 list). (2) A heavier silk record beside silk-lightweight (e.g. `silk-charmeuse`: 0.14 kg/m^2, bending 3e-6 / 2.5e-6
 N m, stretch and shear as silk-lightweight), since a heavy drape is the common use. (3) Optionally drop the mass
 term of the default Rayleigh damping (alpha 0.05/s slows a free fall); it is too small to matter here.
+
+**cloth.shell m3a.9 (2026-11-28): the scenes on the new default.** `unveiling` and `conjurer` take `material
+silk-charmeuse` and the default air (C_d 1.2, 1.225 kg/m^3; were overrides on silk-lightweight and C_d 1.0 at 1.2 kg/m^3);
+`honey`'s linen and `monsoon`'s awning take the default air (they are loaded by liquid; the air acts on their dry
+side); `hearth`'s pennant sets `drag_coefficient 0` because `aerodynamic_drag` already takes the drag on the velocity
+relative to the room's gas (the default would count the air twice). Proof bakes with m3a.9 (scratch caches, machine
+shared with other work, no renders): `unveiling` 31 x 31, 56 s, 0.18 GB, 1 step halving, none unconverged; after the hem
+leaves the orb the silk swings to 10.8 degrees past hanging, then -2.2, -3.5, +2.4 (settles); `conjurer` 31 x 31,
+191 s, 0.23 GB, no halving, the canopy centre's bounce after 1 s 0.78-0.88 m, from 2 s within 0.79-0.84 m; `hearth`
+pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; `monsoon` 272 s, 1.0 GB, the awning no
+halving, rotation stretch up to 0.38%; `honey` 903 s, 0.65 GB, the linen no halving, rotation stretch up to 0.089%.
+No warnings. A stiffer charmeuse (stretch 1600 / 1200 N/m) failed `unveiling`'s gathered start in its first Newton
+solve, so the record keeps silk-lightweight's stretch and shear. The finals and movies above are still the m3a.8 ones;
+they are re-baked and re-rendered with the animation work.
 
 ## Engine requests
 

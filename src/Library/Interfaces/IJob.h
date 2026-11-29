@@ -40,6 +40,7 @@
 #include "../Utilities/SpectralConfig.h"
 #include "../Utilities/RadianceMapConfig.h"
 #include "../Utilities/OidnConfig.h"
+#include "../Utilities/AnimationTemporalConfig.h"
 #include "../Utilities/RasterizerDefaults.h"   // AutoIntegratorChoice (auto_rasterizer dispatcher)
 
 namespace RISE
@@ -5109,6 +5110,13 @@ namespace RISE
 		//! (`hyperspectral_radiometric_rasterizer`).
 		//! NB: appended at the IJob tail (append-only ABI convention).
 		virtual bool SetHyperspectralRadiometricRasterizer(const HyperspectralRadiometricConfig&) { return false; }
+
+		//! Sets the animation's temporal settings (`animation_options`
+		//! `sample_seed` / `temporal_filter` / `temporal_frames` /
+		//! `temporal_tolerance`; Utilities/AnimationTemporalConfig.h), handed
+		//! to the rasterizer before every animation render.
+		//! NB: appended at the IJob tail (append-only ABI convention).
+		virtual bool SetAnimationTemporalOptions(const AnimationTemporalConfig&) { return false; }
 
 	};
 

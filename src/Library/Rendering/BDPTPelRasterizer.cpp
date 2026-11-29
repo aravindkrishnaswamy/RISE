@@ -283,6 +283,7 @@ void BDPTPelRasterizer::IntegratePixel(
 		pixelSeed = SobolSequence::HashCombine(
 			static_cast<uint32_t>(x), static_cast<uint32_t>(y) );
 	}
+	pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 	// In progressive mode, restore persistent state from the film.
 	// Accumulate ONLY this pass's RGB samples into `colAccrued` and add the

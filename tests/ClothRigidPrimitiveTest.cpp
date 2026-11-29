@@ -126,7 +126,8 @@ V ClothParameters(const Scenario& sc)
 	V::Members m{{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(sc.vertices)}, {"vertices_v", V::Unsigned(sc.vertices)},
 		{"size_u", V::Float(sc.sheetSize)}, {"size_v", V::Float(sc.sheetSize)}, {"origin", Vec(-0.5*sc.sheetSize, sc.sheetY, 0.5*sc.sheetSize)},
 		{"frames", V::Unsigned(sc.frames)}, {"frame_rate", V::Float(sc.rate)}, {"substeps", V::Unsigned(sc.substeps)},
-		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue(colliders)}};
+		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue(colliders)},
+		{"drag_coefficient", V::Float(0)}};   // a vacuum: the momentum audits count gravity and contact only (m3a.9 defaults to still air)
 	if (sc.pins) {
 		V::Values pins;
 		for (const char* corner : {"u0v0", "u1v0", "u0v1", "u1v1"}) pins.push_back(V::MapValue({{"select", V::String(corner)}}));
