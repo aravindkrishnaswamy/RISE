@@ -188,6 +188,11 @@ bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSim
 //! downstream of port_source lines), and the group spec (if any) a simulation belongs to.
 std::vector<std::string> SceneGroupLiveMembers(const SceneSimulationSpec& spec);
 const SceneSimulationSpec* SceneGroupOf(const std::vector<SceneSimulationSpec>& specs, const std::string& simulation);
+//! cloth.shell m3a.11: the coupling checks that need no upstream cache, made before anything is baked
+//! (an upstream fire can take hours): a cloth that cannot take a gas (air_model normal, or a vacuum)
+//! connected to surface_air.  `spec` is a port_source simulation or a simulation_group; false with the
+//! reason.  (The group's Configure makes the same check again.)
+bool SceneCouplingPreflight(const SceneSimulationSpec& spec, const std::vector<SceneSimulationSpec>& specs, std::string& error);
 
 } }
 #endif

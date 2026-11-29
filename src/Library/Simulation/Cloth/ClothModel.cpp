@@ -838,13 +838,13 @@ void ClothSystem::PlateAirTerms(const std::vector<double>& pos, const std::vecto
 			const double wu = (i == 0 || i + 1 == nu) ? 0.5*sheet_.hu : sheet_.hu, wv = (j == 0 || j + 1 == nv) ? 0.5*sheet_.hv : sheet_.hv;
 			const double pu = sheet_.materialU[q] + (i == 0 ? 0.5*wu : i + 1 == nu ? -0.5*wu : 0.0);
 			const double pv = sheet_.materialV[q] + (j == 0 ? 0.5*wv : j + 1 == nv ? -0.5*wv : 0.0);
-			auto exit = [&](double su, double sv) {
+			auto chordExit = [&](double su, double sv) {
 				double t = std::numeric_limits<double>::infinity();
 				if (su > 0) t = std::min(t, (Lu - pu)/su); else if (su < 0) t = std::min(t, -pu/su);
 				if (sv > 0) t = std::min(t, (Lv - pv)/sv); else if (sv < 0) t = std::min(t, -pv/sv);
 				return std::max(0.0, t);
 			};
-			const double trailing = exit(cu, cv), leading = exit(-cu, -cv);
+			const double trailing = chordExit(cu, cv), leading = chordExit(-cu, -cv);
 			if (leading + trailing > 0) {
 				chord = leading + trailing;
 				const double half = 0.5*(wu*std::fabs(cu) + wv*std::fabs(cv))/chord;
@@ -1098,8 +1098,8 @@ double ClothSystem::Evaluate(const Potential& p, const std::vector<double>& pos,
 			if (fixed_[q] || (a.lift == 0 && a.drag == 0 && a.friction == 0)) continue;
 			const std::size_t k = 3*static_cast<std::size_t>(q);
 			const V3 vq{{c*(pos[k] - p.xTilde[k]), c*(pos[k+1] - p.xTilde[k+1]), c*(pos[k+2] - p.xTilde[k+2])}};
-			V3 gq;
-			double hq[9];
+			V3 gq{{0, 0, 0}};
+			double hq[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
 			e += PlateAirPotential(a, vq, gradient ? &gq : nullptr, hessian ? hq : nullptr);
 			if (gradient) for (int r = 0; r < 3; ++r) (*gradient)[k + static_cast<std::size_t>(r)] += gq[r];
 			if (hessian) {

@@ -436,6 +436,11 @@ public:
 		std::string& error) override;
 	PortStatus ResolveStatic(const std::string& digest, std::size_t budget, std::shared_ptr<const Bytes>& payload,
 		std::string& error) override;
+	// cloth.shell m3a.11 (gas_sample time reconstruction; additive): Accept's entry (the latest at or
+	// before `time`) and the earliest entry after it, with their times; `after` stays null past the
+	// last entry.  Unavailable when nothing is cached at or before `time`.
+	PortStatus AcceptBracket(const std::string& port, double time, std::shared_ptr<const Bytes>& before, double& beforeTime,
+		std::shared_ptr<const Bytes>& after, double& afterTime, std::string& error);
 private:
 	std::shared_ptr<const IReadOnlyCacheSnapshot> snapshot_;
 	std::size_t budget_;

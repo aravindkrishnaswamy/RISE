@@ -519,6 +519,34 @@ PortStatus CachedPortFeed::Accept(const std::string& port,double time,std::share
 	return PortStatus::Ready;
 }
 
+PortStatus CachedPortFeed::AcceptBracket(const std::string& port,double time,std::shared_ptr<const Bytes>& before,
+	double& beforeTime,std::shared_ptr<const Bytes>& after,double& afterTime,std::string& error)
+{
+	before.reset();
+	after.reset();
+	const auto binding=std::find_if(bindings_.begin(),bindings_.end(),[&](const auto& b){return b.first==port;});
+	if (binding==bindings_.end() || !snapshot_) { error="port not bound: "+port; return PortStatus::Unbound; }
+	const CacheEntry *lo=nullptr,*hi=nullptr;
+	for (const auto& e : snapshot_->Entries()) {
+		if (e.output!=binding->second) continue;
+		if (e.time<=time) { if (!lo || e.time>lo->time) lo=&e; }
+		else if (!hi || e.time<hi->time) hi=&e;
+	}
+	if (!lo) { error="no cached value at or before requested time"; return PortStatus::Unavailable; }
+	const auto status=snapshot_->Read(lo->index,lo->output,budget_,before,error);
+	if (status==FrameStatus::Unavailable) return PortStatus::Unavailable;
+	if (status!=FrameStatus::Ready) return PortStatus::Failed;
+	if (hi) {
+		// A later entry that cannot be read leaves the latest one held (as Accept serves it).
+		const auto next=snapshot_->Read(hi->index,hi->output,budget_,after,error);
+		if (next!=FrameStatus::Ready && next!=FrameStatus::Unavailable) return PortStatus::Failed;
+		if (next!=FrameStatus::Ready) { after.reset(); error.clear(); }
+	}
+	beforeTime=lo->time;
+	afterTime=after ? hi->time : lo->time;
+	return PortStatus::Ready;
+}
+
 // ---------------------------------------------------------------- streamed checkpoints (M7 prerequisites)
 
 bool MemoryCheckpointSink::Write(const std::uint8_t* data, std::size_t size, std::string& error)

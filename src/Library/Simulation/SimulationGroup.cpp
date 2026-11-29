@@ -18,6 +18,7 @@
 #include "SimulationMesh.h"
 #include "SimulationPortAdapters.h"
 #include "SimulationTransform.h"
+#include "Cloth/ClothSolver.h"
 
 #include <algorithm>
 #include <cmath>
@@ -330,6 +331,9 @@ struct SimulationGroup::Link {
 	// Conversion memo: the last raw input pointers and their result.
 	std::shared_ptr<const Bytes> memoRaw, memoOut;
 	std::vector<std::shared_ptr<const Bytes>> memoAux;
+	// m3a.11: a bracketing adapter's memo also holds the later payload and the times.
+	std::shared_ptr<const Bytes> memoAfter;
+	double memoTimes[3] = {0, 0, 0};
 	std::string identity;
 };
 
@@ -550,6 +554,13 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		for (const auto& p : to.description.ports) if (p.name == c.toPort && !p.offers) accept = &p;
 		if (!accept) return Fail(error, to.name + " accepts no port " + c.toPort);
 		l->accept = *accept;
+		// cloth.shell m3a.11: a cloth that cannot take a gas (air_model normal, or a vacuum) refuses a
+		// connection to surface_air here, before any step (and before the scene bakes anything upstream:
+		// SceneCouplingPreflight), not at its first Accept.
+		if (c.toPort == ClothAirPortName && to.description.solverId == ClothSolverId) {
+			std::string why;
+			if (!ClothAcceptsGas(to.description.effectiveParameters, why)) return Fail(error, to.name + ": " + why);
+		}
 		const CacheDescription* offering = nullptr;
 		if (from.cached) {
 			const auto& outs = from.snapshot->Description().outputs;
@@ -900,7 +911,35 @@ bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::s
 		// M7e: a port that reads its source's state at the macro step's start gets it in any order.
 		l.accept.startOfStep ? stepStart_ : (jacobi && iteration_ == 0 ? stepStart_ : stepEnd_);
 	std::shared_ptr<const Bytes> raw;
-	if (!Latest(*members_[l.from], l.c.fromPort, limit, raw)) return true;   // nothing yet: Unavailable
+	IPortAdapter::Bracket bracket;
+	const bool bracketed = l.adapter && l.adapter->WantsBracket();
+	if (bracketed) {
+		// m3a.11 (contract Appendix C, additive): the payloads bracketing the middle of the macro step,
+		// which the accepting member holds over [stepStart, stepEnd].  From a cache: its entries around
+		// the midpoint in cache time (group time + the member's offset); from a live member: its latest
+		// offer up to the usual limit, alone (no later value exists yet).
+		const Member& src = *members_[l.from];
+		if (src.cached) {
+			bracket.time = 0.5*(stepStart_ + stepEnd_) + src.timeOffset;
+			bracket.holdBegin = stepStart_ + src.timeOffset;
+			bracket.holdEnd = stepEnd_ + src.timeOffset;
+			std::string why;
+			const PortStatus st = src.feed->AcceptBracket(l.c.fromPort, bracket.time, bracket.before, bracket.beforeTime,
+				bracket.after, bracket.afterTime, why);
+			if (st == PortStatus::Failed) return Fail(error, l.c.fromMember + "." + l.c.fromPort + ": " + why);
+			if (st != PortStatus::Ready) return true;   // nothing at or before: Unavailable
+		} else {
+			const auto it = src.offers.find(l.c.fromPort);
+			if (it == src.offers.end()) return true;
+			for (auto e = it->second.rbegin(); e != it->second.rend(); ++e)
+				if (e->first <= limit) { bracket.before = e->second; bracket.beforeTime = bracket.afterTime = e->first; break; }
+			if (!bracket.before) return true;
+			bracket.time = limit;
+			bracket.holdBegin = stepStart_;
+			bracket.holdEnd = stepEnd_;
+		}
+		raw = bracket.before;
+	} else if (!Latest(*members_[l.from], l.c.fromPort, limit, raw)) return true;   // nothing yet: Unavailable
 	if (!l.adapter) { value = raw; return true; }
 	std::vector<std::shared_ptr<const Bytes>> aux;
 	for (const auto& a : l.aux) {
@@ -908,14 +947,21 @@ bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::s
 		Latest(*members_[a.first], a.second, limit, x);
 		aux.push_back(x);
 	}
-	if (l.memoOut && l.memoRaw == raw && l.memoAux == aux) { value = l.memoOut; return true; }
+	if (l.memoOut && l.memoRaw == raw && l.memoAux == aux && (!bracketed || (l.memoAfter == bracket.after &&
+		l.memoTimes[0] == bracket.time && l.memoTimes[1] == bracket.holdBegin && l.memoTimes[2] == bracket.holdEnd))) {
+		value = l.memoOut;
+		return true;
+	}
 	const StaticPayloadResolver resolve = [this](const std::string& d, std::size_t b, std::shared_ptr<const Bytes>& p, std::string& e) {
 		return ResolveStatic(d, b, p, e) == PortStatus::Ready;
 	};
 	std::shared_ptr<const Bytes> out;
-	if (!l.adapter->ConvertWithAuxiliary(l.offer, l.accept, *raw, aux, resolve, out, error))
+	if (bracketed ? !l.adapter->ConvertBracketed(l.offer, l.accept, bracket, aux, resolve, out, error) :
+		!l.adapter->ConvertWithAuxiliary(l.offer, l.accept, *raw, aux, resolve, out, error))
 		return Fail(error, l.c.fromMember + "." + l.c.fromPort + " -> " + l.c.toMember + "." + l.c.toPort + ": " + error);
 	l.memoRaw = raw; l.memoAux = aux; l.memoOut = out;
+	l.memoAfter = bracket.after;
+	l.memoTimes[0] = bracket.time; l.memoTimes[1] = bracket.holdBegin; l.memoTimes[2] = bracket.holdEnd;
 	value = out;
 	return true;
 }

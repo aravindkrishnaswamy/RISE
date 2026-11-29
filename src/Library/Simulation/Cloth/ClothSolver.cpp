@@ -994,6 +994,7 @@ struct ClothState {
 	std::uint64_t stepCursor = 0, segmentOrdinal = 0;
 	std::vector<double> linearX0;    // M7e: the linear model's origin (empty: none)
 	std::vector<double> airDensity, airTemperature, airVelocity;   // m3a.11: the held surface_air gas (empty: none)
+	std::vector<double> airTurbulence;                            // m3a.11: its optional turbulence channel (empty: none)
 };
 
 struct ClothToken final : SolverStateToken {
@@ -1068,6 +1069,10 @@ private:
 	MeshStaticRecord staticRecord_;           // mesh.topology.v1 bytes and digests, encoded once per configuration
 	std::shared_ptr<const Bytes> staticPayload_; // the same bytes, shared with sinks and port relays
 	StepStats stats_;
+	// m3a.11: macro steps whose bound surface_air had no gas (still air instead), and the first such time;
+	// reported once in the progress detail (a diagnostic; never in the frames or the checkpoint).
+	std::uint64_t airUnavailable_ = 0;
+	double airUnavailableFrom_ = 0;
 	std::atomic<bool> stop_{false};
 };
 
@@ -1192,8 +1197,14 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	if (!(rate > 0)) return Fail(error, "frame_rate must be positive");
 	if (!(model.contactStiffness >= 0) || !(model.contactThickness >= 0) || !(model.dragCoefficient >= 0) ||
 		!(model.airDensity >= 0)) return Fail(error, "contact and drag parameters must not be negative");
-	if (!(model.airViscosity > 0) || !(model.addedMass >= 0))
-		return Fail(error, "air_viscosity must be positive and added_mass not negative");
+	// Physical ranges (m3a.11): a gas's viscosity (hydrogen at 100 K is about 4e-6 Pa s, air at 2500 K about 8e-5),
+	// added mass as a scale of the potential-flow estimate, a flat plate's lift slope at most the thin
+	// aerofoil's 2 pi, a skin-friction coefficient at most Blasius' at Re 176 (below which a plate has no
+	// boundary layer to speak of).
+	if (!(model.airViscosity >= 1e-6 && model.airViscosity <= 1e-3) || !(model.addedMass >= 0 && model.addedMass <= 10))
+		return Fail(error, "air_viscosity must be a gas's, in [1e-6, 1e-3] Pa s, and added_mass a scale in [0, 10]");
+	if (model.liftSlope > MaxLiftSlope || model.skinFriction > MaxSkinFriction)
+		return Fail(error, "lift_slope must be auto or in [0, 2 pi] (the thin aerofoil's slope) and skin_friction auto or in [0, 0.1]");
 	const bool anyContact = !model.colliders.empty() || !model.meshColliders.empty() ||
 		(model.contact == ContactModel::Barrier && model.barrier.selfCollision);
 	if (model.contact == ContactModel::Penalty && (!model.meshColliders.empty() || model.barrier.selfCollision))
@@ -1281,7 +1292,8 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 		{StepsPort, "surface load steps", "N s", "field.v1", false, "",
 			{{"impulse", "impulse", "N s", 3}, {"segment", "index", "1", 1}}, ""},
 		{AirPort, "surface air", "m/s", "field.v1", false, "",
-			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1}, {"velocity", "velocity", "m/s", 3}},
+			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1},
+			 {"turbulence", "turbulent kinetic energy", "m^2/s^2", 1}, {"velocity", "velocity", "m/s", 3}},   // turbulence: optional
 			topology_}};
 	// M6: each port-driven collider accepts its surface; the reactions on all of them are offered.
 	for (const auto& pc : colliders_)
@@ -1491,10 +1503,12 @@ bool ClothSolver::Start(std::string& error)
 	system_.portPressure.clear();
 	system_.portTraction.clear();
 	system_.portAirDensity.clear(); system_.portAirTemperature.clear(); system_.portAirVelocity.clear();
+	system_.portAirTurbulence.clear();
 	t_ = 0; next_ = 0; finished_ = count_ == 0; segN_ = segJ_ = 0; segStart_ = segTarget_ = 0;
 	held_ = false; heldFor_ = 0;
 	staticSent_ = false;
 	stats_ = StepStats{};
+	airUnavailable_ = 0; airUnavailableFrom_ = 0;
 	started_ = true;
 	return TrackFailure(error);
 }
@@ -1676,18 +1690,26 @@ bool ClothSolver::AcceptLoads(double time, IPortExchange* ports, std::string& er
 	return true;
 }
 
-// m3a.11: surface_air: field.v1 over the sheet's vertices (domain: the topology digest) with exactly the
-// channels density (kg/m^3), temperature (K) and velocity (m/s x3); unbound or unavailable: still air.
-// Only the plate air model takes a gas.
+// m3a.11: surface_air: field.v1 over the sheet's vertices (domain: the topology digest) with the channels
+// density (kg/m^3), temperature (K) and velocity (m/s x3), and optionally turbulence (m^2/s^2, the sub-grid
+// kinetic energy: gas_sample version 2); unbound or unavailable: still air (unavailable while bound is
+// counted for the progress detail).  Only the plate air model takes a gas (the group refuses the
+// connection at Configure otherwise: ClothAcceptsGas).
 bool ClothSolver::AcceptAir(double time, IPortExchange* ports, std::string& error)
 {
 	system_.portAirDensity.clear();
 	system_.portAirTemperature.clear();
 	system_.portAirVelocity.clear();
+	system_.portAirTurbulence.clear();
 	if (!ports) return true;
 	std::shared_ptr<const Bytes> bytes;
 	const auto status = ports->Accept(AirPort, time, bytes, error);
-	if (status == PortStatus::Unbound || status == PortStatus::Unavailable) { error.clear(); return true; }
+	if (status == PortStatus::Unavailable) {
+		if (airUnavailable_++ == 0) airUnavailableFrom_ = time;
+		error.clear();
+		return true;
+	}
+	if (status == PortStatus::Unbound) { error.clear(); return true; }
 	if (status != PortStatus::Ready) return false;
 	if (model_.airModel != AirModel::Plate)
 		return Fail(error, std::string(AirPort) + " is connected but air_model is normal (m3a.10's still-air drag): the gas needs air_model plate");
@@ -1698,28 +1720,40 @@ bool ClothSolver::AcceptAir(double time, IPortExchange* ports, std::string& erro
 	const std::uint32_t n = system_.Vertices();
 	if (f.domain != topology_ || f.count != n)
 		return Fail(error, std::string(AirPort) + " must be a field.v1 over the sheet's vertices (domain: its topology digest)");
-	const FieldChannel *rho = nullptr, *temp = nullptr, *vel = nullptr;
+	const FieldChannel *rho = nullptr, *temp = nullptr, *vel = nullptr, *turb = nullptr;
 	for (const auto& c : f.channels) {
-		if (c.name == "density" && c.components == 1 && c.units == "kg/m^3") rho = &c;
-		else if (c.name == "temperature" && c.components == 1 && c.units == "K") temp = &c;
-		else if (c.name == "velocity" && c.components == 3 && c.units == "m/s") vel = &c;
-		else return Fail(error, std::string(AirPort) + " channels are density (1, kg/m^3), temperature (1, K) and velocity (3, m/s)");
+		const FieldChannel** slot = c.name == "density" && c.components == 1 && c.units == "kg/m^3" ? &rho :
+			c.name == "temperature" && c.components == 1 && c.units == "K" ? &temp :
+			c.name == "velocity" && c.components == 3 && c.units == "m/s" ? &vel :
+			c.name == "turbulence" && c.components == 1 && c.units == "m^2/s^2" ? &turb : nullptr;
+		if (!slot || *slot)
+			return Fail(error, std::string(AirPort) + " channels are density (1, kg/m^3), temperature (1, K), velocity (3, m/s) "
+				"and optionally turbulence (1, m^2/s^2), each once");
+		*slot = &c;
 	}
 	if (!rho || !temp || !vel) return Fail(error, std::string(AirPort) + " needs its density, temperature and velocity channels");
-	std::vector<double> d(n), t(n), u(3*std::size_t(n));
+	std::vector<double> d(n), t(n), u(3*std::size_t(n)), k;
 	for (std::uint32_t q = 0; q < n; ++q) {
 		d[q] = FromF32(rho->values[q]);
 		t[q] = FromF32(temp->values[q]);
 		if (!(d[q] >= 0) || !std::isfinite(d[q]) || !(t[q] > 0) || !std::isfinite(t[q]))
 			return Fail(error, std::string(AirPort) + ": a density must be finite and not negative, a temperature finite and positive");
 	}
-	for (std::size_t k = 0; k < u.size(); ++k) {
-		u[k] = FromF32(vel->values[k]);
-		if (!std::isfinite(u[k])) return Fail(error, std::string(AirPort) + ": velocities must be finite");
+	for (std::size_t j = 0; j < u.size(); ++j) {
+		u[j] = FromF32(vel->values[j]);
+		if (!std::isfinite(u[j])) return Fail(error, std::string(AirPort) + ": velocities must be finite");
+	}
+	if (turb) {
+		k.resize(n);
+		for (std::uint32_t q = 0; q < n; ++q) {
+			k[q] = FromF32(turb->values[q]);
+			if (!(k[q] >= 0) || !std::isfinite(k[q])) return Fail(error, std::string(AirPort) + ": a turbulence energy must be finite and not negative");
+		}
 	}
 	system_.portAirDensity.swap(d);
 	system_.portAirTemperature.swap(t);
 	system_.portAirVelocity.swap(u);
+	system_.portAirTurbulence.swap(k);
 	return true;
 }
 
@@ -1829,6 +1863,8 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 				detail << "newton " << stats_.newtonIterations << ", cg " << stats_.cgIterations << ", direct "
 					<< stats_.directSolves << ", halvings " << stats_.halvings << ", unconverged " << stats_.unconverged << ", projected " << stats_.projections;
 				if (stats_.preconditionerFallbacks) detail << ", block-Jacobi fallbacks " << stats_.preconditionerFallbacks;
+				if (airUnavailable_) detail << "; " << AirPort << " had no gas at " << airUnavailable_ << " macro steps from t = " <<
+					airUnavailableFrom_ << " s (still air there)";
 				if (!progress->Report(t_, end, detail.str())) return Done(result, AdvanceResult::Status::Stopped);
 			}
 			const double tn = segJ_ + 1 == segN_ ? segTarget_ :
@@ -1981,6 +2017,7 @@ ClothState ClothSolver::Capture() const
 	c.stepImpulse = stepImpulse_; c.stepSegment = stepSegment_; c.stepCursor = stepCursor_; c.segmentOrdinal = segmentOrdinal_;
 	if (system_.Linear()) c.linearX0 = system_.LinearOrigin();
 	c.airDensity = system_.portAirDensity; c.airTemperature = system_.portAirTemperature; c.airVelocity = system_.portAirVelocity;
+	c.airTurbulence = system_.portAirTurbulence;
 	c.colliders = SaveColliders();
 	return c;
 }
@@ -1999,14 +2036,23 @@ bool ClothSolver::Apply(ClothState&& c, std::string& error)
 		(!c.vPrev.empty() && c.vPrev.size() != dofs) || (!c.pressure.empty() && c.pressure.size() != dofs/3) ||
 		(!c.traction.empty() && c.traction.size() != dofs) || (!c.force.empty() && c.force.size() != dofs) ||
 		(!c.airDensity.empty() && (c.airDensity.size() != dofs/3 || c.airTemperature.size() != dofs/3 || c.airVelocity.size() != dofs)) ||
-		(c.airDensity.empty() && (!c.airTemperature.empty() || !c.airVelocity.empty())) ||
+		(c.airDensity.empty() && (!c.airTemperature.empty() || !c.airVelocity.empty() || !c.airTurbulence.empty())) ||
+		(!c.airTurbulence.empty() && c.airTurbulence.size() != dofs/3) ||
 		(c.havePrev && (c.xPrev.empty() || c.vPrev.empty())))
 		return Fail(error, "cloth solver state does not match the configured sheet");
+	// m3a.11: a held gas must be one AcceptAir would have taken.
+	for (std::size_t q = 0; q < c.airDensity.size(); ++q)
+		if (!(c.airDensity[q] >= 0) || !std::isfinite(c.airDensity[q]) || !(c.airTemperature[q] > 0) || !std::isfinite(c.airTemperature[q]) ||
+			(!c.airTurbulence.empty() && (!(c.airTurbulence[q] >= 0) || !std::isfinite(c.airTurbulence[q]))))
+			return Fail(error, "cloth solver state holds an invalid surface_air gas (non-finite, negative or a temperature not above 0)");
+	for (double u : c.airVelocity)
+		if (!std::isfinite(u)) return Fail(error, "cloth solver state holds an invalid surface_air gas (non-finite velocity)");
 	system.x.swap(c.x); system.v.swap(c.v); system.xPrev.swap(c.xPrev); system.vPrev.swap(c.vPrev);
 	system.hPrev = c.hPrev; system.havePrev = c.havePrev; system.time = c.time;
 	system.portPressure.swap(c.pressure); system.portTraction.swap(c.traction);
 	system.portForce.swap(c.force);
 	system.portAirDensity.swap(c.airDensity); system.portAirTemperature.swap(c.airTemperature); system.portAirVelocity.swap(c.airVelocity);
+	system.portAirTurbulence.swap(c.airTurbulence);
 	if (!c.linearX0.empty()) {
 		if (c.linearX0.size() != dofs) return Fail(error, "cloth solver state does not match the configured sheet (linear model)");
 		system.BeginLinearAt(c.linearX0);
@@ -2053,6 +2099,8 @@ bool ClothSolver::Checkpoint(Bytes& state, std::string& error)
 		m.emplace_back("air_gas_density", V::BytesValue(PackDoubles(system_.portAirDensity)));
 		m.emplace_back("air_gas_temperature", V::BytesValue(PackDoubles(system_.portAirTemperature)));
 		m.emplace_back("air_gas_velocity", V::BytesValue(PackDoubles(system_.portAirVelocity)));
+		// gas_sample version 2's turbulence channel, only when held (earlier states are unchanged).
+		if (!system_.portAirTurbulence.empty()) m.emplace_back("air_gas_turbulence", V::BytesValue(PackDoubles(system_.portAirTurbulence)));
 	}
 	return RISECBOR64::Encode(V::MapValue(m), state, &error);
 }
@@ -2098,7 +2146,10 @@ bool ClothSolver::Restore(const Bytes& state, std::string& error)
 		 !UnpackDoubles(v.Find("air_gas_temperature"), dofs/3, c.airTemperature, false) ||
 		 !UnpackDoubles(v.Find("air_gas_velocity"), dofs, c.airVelocity, false)))
 		return Fail(error, "cloth solver state does not match the configured sheet (surface_air)");
+	if (v.Find("air_gas_turbulence") && (!v.Find("air_gas_density") || !UnpackDoubles(v.Find("air_gas_turbulence"), dofs/3, c.airTurbulence, false)))
+		return Fail(error, "cloth solver state does not match the configured sheet (surface_air turbulence)");
 	if (!Apply(std::move(c), error)) return false;
+	airUnavailable_ = 0; airUnavailableFrom_ = 0;   // a diagnostic of this run (a rollback keeps it)
 	staticSent_ = false;
 	return true;
 }
@@ -2123,6 +2174,28 @@ bool ClothSolver::RestoreState(const SolverStateToken& token, std::string& error
 } // namespace
 
 const char* ClothSolverVersion() { return SolverVersion; }
+
+bool ClothAcceptsGas(const V& parameters, std::string& why)
+{
+	// Absent keys take the defaults (the plate model in the standard atmosphere).
+	auto real = [&](const char* key, double fallback) {
+		const V* v = parameters.GetType() == V::Map ? parameters.Find(key) : nullptr;
+		double x = fallback;
+		if (!v) return x;
+		if (v->GetType() == V::Text) {
+			char* end = nullptr;
+			const double y = std::strtod(v->GetText().c_str(), &end);
+			if (end && *end == '\0' && !v->GetText().empty()) x = y;
+		} else if (!Number(*v, x)) x = fallback;
+		return x;
+	};
+	const V* model = parameters.GetType() == V::Map ? parameters.Find("air_model") : nullptr;
+	if (model && model->GetType() == V::Text && model->GetText() == "normal")
+		return Fail(why, std::string(AirPort) + " is connected but air_model is normal (m3a.10's still-air drag): the gas needs air_model plate");
+	if (!(real("drag_coefficient", StillAirDragCoefficient) > 0) || !(real("air_density", StillAirDensity) > 0))
+		return Fail(why, std::string(AirPort) + " is connected to a cloth in a vacuum (drag_coefficient 0 or air_density 0)");
+	return true;
+}
 
 bool RegisterClothSolver(std::string& error)
 {

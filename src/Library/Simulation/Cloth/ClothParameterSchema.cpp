@@ -11,6 +11,7 @@
 #include "pch.h"
 #include "ClothParameterSchema.h"
 #include "ClothSolver.h"
+#include "ClothModel.h"
 
 #include <algorithm>
 #include <cmath>
@@ -230,11 +231,16 @@ bool Translate(const SchemaFieldValues& values, SchemaTranslation& out, std::str
 	return true;
 }
 
-// m3a.11: lift_slope and skin_friction: "auto" or a non-negative number.
-bool AutoOrNonNegative(const std::string& text)
+// m3a.11: lift_slope and skin_friction: "auto" or a number in their physical range.
+bool LiftSlopeText(const std::string& text)
 {
 	double x = 0;
-	return text == "auto" || (Real(text, x) && x >= 0);
+	return text == "auto" || (Real(text, x) && x >= 0 && x <= Cloth::MaxLiftSlope);
+}
+bool SkinFrictionText(const std::string& text)
+{
+	double x = 0;
+	return text == "auto" || (Real(text, x) && x >= 0 && x <= Cloth::MaxSkinFriction);
 }
 
 // ------------------------------------------------------------------ schema definition
@@ -297,15 +303,15 @@ ParameterSchema Build()
 		"broadside drag, skin friction, added mass; preview); normal: m3a.10's explicit quadratic drag along the normal "
 		"against still air"); p.values = {"plate", "normal"}; }
 	{ auto& p = P("lift_slope", SchemaType::Text, "auto", "1/rad", "Plate model: attached-flow lift slope dC_N/d(alpha); auto = "
-		"Helmbold's 2 pi AR / (2 + sqrt(AR^2 + 4)) of the rest sheet's aspect ratio seen along the local flow");
-	  p.validText = AutoOrNonNegative; }
+		"Helmbold's 2 pi AR / (2 + sqrt(AR^2 + 4)) of the rest sheet's aspect ratio seen along the local flow; at most 2 pi");
+	  p.validText = LiftSlopeText; }
 	{ auto& p = P("skin_friction", SchemaType::Text, "auto", "", "Plate model: skin-friction coefficient per face; auto = laminar "
-		"Blasius 1.328 / sqrt(Re) to Re 5e5, then the mixed turbulent law (Re on the rest chord along the flow)");
-	  p.validText = AutoOrNonNegative; }
-	P("air_viscosity", SchemaType::Real, "1.789e-05", "Pa s", "Plate model: air's dynamic viscosity at 288.15 K (ISA); a gas "
-		"on surface_air scales it by Sutherland's law (S = 110.4 K) at its temperature");
-	P("added_mass", SchemaType::Real, "1", "", "Plate model: scale of the added air mass along the normal (1 = the local "
-		"potential-flow estimate, 0 = none)");
+		"Blasius 1.328 / sqrt(Re) to Re 5e5, then the mixed turbulent law (Re on the rest chord along the flow); at most 0.1");
+	  p.validText = SkinFrictionText; }
+	{ auto& p = P("air_viscosity", SchemaType::Real, "1.789e-05", "Pa s", "Plate model: air's dynamic viscosity at 288.15 K (ISA); a gas "
+		"on surface_air scales it by Sutherland's law (S = 110.4 K) at its temperature"); range(p, 1e-6, 1e-3); }
+	{ auto& p = P("added_mass", SchemaType::Real, "1", "", "Plate model: scale of the added air mass along the normal (1 = the local "
+		"potential-flow estimate, 0 = none)"); range(p, 0, 10); }
 	P("damping", SchemaType::Bool, "TRUE", "", "Rayleigh damping from the material record");
 	{ auto& p = P("newton_tolerance", SchemaType::Real, "0.001", "", "Newton residual tolerance"); p.modeDefaults = "interactive: 0.01"; }
 	{ auto& p = P("newton_iterations", SchemaType::Count, "50", "", "Newton iteration limit"); range(p, 1, 1000); p.modeDefaults = "interactive: 3"; }

@@ -377,7 +377,15 @@ normal drag, m3a.11: the plate model below).
 - **A coupling that supplies the air.**  Give the cloth the gas, not a load: `port_source surface_air from
   fire.volume via gas_sample time_offset s` samples the cache's velocity and temperature (density by the ideal gas
   law, or `density_channel=`) at the cloth's vertices (its `surface_state`, attached automatically) and the plate
-  model makes the load; the air is counted once by construction.  The legacy `aerodynamic_drag` into `surface_load`
+  model makes the load; the air is counted once by construction.  Between the cache's frames (16 Hz for a fire)
+  `gas_sample` interpolates to the middle of each macro step, advected with the gas (`time_interpolation=advected`,
+  the default; `linear`; `hold` is m3a.11's sample and hold), and by default adds a **synthetic** sub-grid velocity
+  from a Smagorinsky estimate of the unresolved turbulence (`turbulence=synthetic`; `none` for the resolved gas
+  alone, which keeps the link exact; `turbulence_time=` the eddies' Lagrangian time at the grid's cutoff, default
+  0.1 s; `seed=`).  The synthetic part is statistically plausible, not a prediction (preview).  At a fire's tier-8
+  resolution the sub-grid eddies sweep past a cloth in a 4 m/s jet at 65-100 Hz and average out over a 1/60 s
+  macro step, so they add little visible motion there; they matter more for slow gas or a coarse fire.  A cloth
+  with `air_model normal` or a vacuum connected to `surface_air` is refused before anything is baked.  The legacy `aerodynamic_drag` into `surface_load`
   still works (an explicit traction held over the macro step; set `drag_coefficient 0` there, or the air is counted
   twice, which the group notes).  A cloth implicitly coupled to a liquid (`surface_load_steps`) keeps m3a.10's
   explicit still-air drag in its linear model, which the liquid's copy of the cloth integrates (frames unchanged
@@ -632,7 +640,8 @@ One-way from another simulation's cache, on the downstream (any solver chunk):
 `port_source <port> from <simulation>.<output> [via <adapter> [key=value ...]] [aux <member>.<port>] [time_offset s]`,
 e.g. `port_source surface_air from fire.volume via gas_sample` (cloth.shell m3a.11: the gas at the cloth's vertices;
 `gas_sample` takes `velocity_channel`, `temperature_channel` (default `temperature`, empty for none),
-`density_channel`, `ambient_temperature`, `ambient_pressure`, `molar_mass`) or the legacy
+`density_channel`, `ambient_temperature`, `ambient_pressure`, `molar_mass`, and since its version 2
+`time_interpolation` (`advected`, `linear`, `hold`), `turbulence` (`synthetic`, `none`), `turbulence_time`, `seed`) or the legacy
 `port_source surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature`.  `aerodynamic_drag`
 and `gas_sample` read the downstream's own `surface_state` unless an `aux` is given.  The upstream
 is baked first; its key and the adapter's identity enter the downstream's key.

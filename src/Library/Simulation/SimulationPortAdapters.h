@@ -23,14 +23,20 @@
 //   gas_sample        grid.v1 gas velocity, temperature (and density, or the ideal gas law)
 //                     + a surface_state mesh (auxiliary) -> field.v1 per-vertex gas
 //                     (density, temperature, velocity: cloth.shell's surface_air).  No
-//                     model: exact up to trilinear sampling.
+//                     load model.  Version 2 (m3a.11 M2): from a cache, the frames that
+//                     bracket the accepting member's macro step, interpolated in time
+//                     (advected by default; linear; or held), and by default a SYNTHETIC
+//                     sub-grid velocity from a Smagorinsky estimate (channel turbulence):
+//                     preview then; `turbulence none` keeps it predictive.
 //   contact_reaction  field.v1 per-collider reaction (force, point, torque) ->
 //                     field.v1 body_load over a body set.  Exact transfer.
 #ifndef RISE_SIMULATION_PORT_ADAPTERS_H
 #define RISE_SIMULATION_PORT_ADAPTERS_H
 
 #include "SimulationHost.h"
+#include <cstdint>
 #include <functional>
+#include <vector>
 
 namespace RISE { namespace Simulation {
 
@@ -64,6 +70,41 @@ std::vector<std::string> RegisteredPortAdapterFactories();
 //! field_relabel) also with RegisterPortAdapter so FindPortAdapter finds
 //! them.  Idempotent.
 bool RegisterBuiltinPortAdapters(std::string& error);
+
+//! gas_sample's Smagorinsky estimate (m3a.11): the sub-grid kinetic energy (m^2/s^2) below a grid of
+//! spacing `cell` (m) for the resolved strain-rate norm |S| = sqrt(2 S_ij S_ij) (1/s): Lilly's
+//! equilibrium with C_s 0.17 and the Kolmogorov spectrum (C_K 1.6) above the cutoff pi / cell,
+//! k = (3/2) C_K C_s^(4/3) pi^(-2/3) cell^2 |S|^2 (about 0.105 cell^2 |S|^2).
+double SmagorinskySubgridEnergy(double cell, double strainNorm);
+
+//! gas_sample's synthetic sub-grid velocity (m3a.11): random Fourier modes (Kraichnan's kinematic
+//! turbulence), each divergence-free, on Shells logarithmic shells over [kc, Band kc] (kc = the grid's
+//! cutoff pi / cell, rad/m) with the Kolmogorov -5/3 spectrum's shares (the last shell takes the tail),
+//! Directions modes per shell; swept by the local resolved velocity and renewed over each shell's
+//! Lagrangian integral time integralTime (kc / k)^(2/3) by overlapping realisations (sin^2 + cos^2
+//! weights, so the variance is constant); each mode filtered by the vertex's patch (side `spacing`)
+//! along the surface.  Every draw comes from a counter-based hash of (seed, shell, direction, window):
+//! stateless, deterministic, independent of evaluation order and thread count.  Constructed for one
+//! hold window [t0, t1] (a point in time when t1 <= t0); Velocity gives the field's mean over it (m/s)
+//! at x for a sub-grid energy `energy` (m^2/s^2), the resolved velocity `mean` (m/s) and the surface's
+//! unit normal (null: filter in 3-D).  A synthetic field: its statistics are the model's, its phases
+//! are random (not a prediction of the unresolved flow).
+class SubgridVelocityField {
+public:
+	static constexpr int Shells = 24;
+	static constexpr int Directions = 4;
+	static constexpr double Band = 64;
+	SubgridVelocityField(double cutoff, double spacing, double integralTime, std::uint64_t seed, double t0, double t1);
+	void Velocity(const double x[3], const double mean[3], const double* normal, double energy, double out[3]) const;
+	std::size_t Modes() const { return modes_.size(); }
+private:
+	struct Mode {
+		double wave[3], polarisation[3];
+		double phase, amplitude, rate, s0, s1;
+	};
+	std::vector<Mode> modes_;
+	double spacing_ = 0, t0_ = 0, t1_ = 0;
+};
 
 //! SHA-256 of canonical CBOR ["rise.simulation.adapter.v1", id, version, parameters].
 std::string PortAdapterIdentity(const std::string& id, const std::string& version, const RISECBOR64::Value& parameters);

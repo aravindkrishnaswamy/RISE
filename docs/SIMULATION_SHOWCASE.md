@@ -408,6 +408,25 @@ self-excited flapping needs the reactive terms (option E), and the 16 Hz steps o
 motion (M2). Staging: nothing has to change for M1 (the clearance is the rod's, the strip stays within 60-89 degrees);
 after M2 a longer or lighter strip, or a rod slightly off the plume's axis so the strip sits in the jet's shear, would
 show more of the new lift.
+**M2: time reconstruction and sub-grid turbulence (2026-11-29; re-baked against the cached fire, not re-rendered).**
+`gas_sample` version 2 interpolates the fire's 16 Hz frames to the middle of each 1/60 s step, advected with the gas, and
+by default adds a synthetic sub-grid velocity from a Smagorinsky estimate. Measured the same way (t >= 0.5 s, free-edge
+mean; m3a.11 as committed / + time interpolation / + turbulence, the 0.58 m strip on the axis): edge height range 0.174 /
+0.163 / 0.162 m; lean 63-89 / 64-90 / 64-89 degrees (mean 81, 81, 81); high-passed sway 0.095 / 0.094 / 0.096 m rms;
+share of the height's variance above 3 Hz 0.53 / 0.55 / 0.52, above 8 Hz 0.012 / 0.010 / 0.011 (4.0 / 3.4 / 3.8 mm rms);
+clearance to gas above 1000 K 0.142 m in all three (the rod). Bake 31 / 35 / 40 s (the turbulence adds about 15 %).
+`time_interpolation=hold turbulence=none` bakes the committed m3a.11 frames exactly. So the 16 Hz steps were not what
+held the pennant still: interpolation removes a little content above 8 Hz and the turbulence returns about as much. The
+Smagorinsky energy around the pennant is about 0.07 m^2/s^2 (median; 0.22 at the 90th percentile), about 0.2 m/s per
+component, but those eddies are smaller than one 3 cm cell and are carried past the strip at 30-65 Hz, so over a 1/60 s
+step they mostly average out (inferred from the estimate, consistent with the measurement). **Restaged:** the strip is
+0.68 m long (36 rows) and its rod 0.06 m off the plume's axis (y = 1.10), so it stands in the jet's shear: sway 0.108 m
+rms, lean 60-89 degrees (mean 79), edge height range 0.25 m, lateral range 0.20 x 0.45 m, share above 3 Hz 0.11 (the
+motion moves to larger, slower sways), highest vertex 2.23 m, clearance 0.145 m; bake 45 s, 241 frames.
+A 0.75 m strip (on the axis, or 0.06 m off it) sways a little more (0.12 m rms) but reaches 2.29 m, close to the top of the
+frame; 10 g/m^2 instead of 15 changes almost nothing (the added air mass is about ten times the silk's), and a 0.75 m,
+10 g/m^2 strip stopped at 0.35 s in crumpled self-contact (Newton residual 2e8 m/s^2; it finishes without
+self-collision, with 135 halvings). Still no flapping: that needs the reactive terms (option E).
 **Look pass 2 (2026-11-29; no fire or cloth change, both caches hit).** The first final had a hard shadow of the rod and pennant on the wall at flame height
 (the moon directional light, a ghost pennant behind the flame), a cool halo beside the silk (the `pennant_rim` spot in the haze), a small pale pennant and a frame
 too dark to read. Changes: the moon and the spot are removed; the soot above the flame shades the silk from the flame's direct light, so the silk is lit by a

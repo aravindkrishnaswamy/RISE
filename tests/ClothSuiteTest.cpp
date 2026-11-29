@@ -952,20 +952,20 @@ void MacroSteps()
 {
 	std::string error;
 	NoSceneInputs inputs;
-	InProcessHost free(Make()), aligned(Make()), half(Make());
+	InProcessHost freeRun(Make()), aligned(Make()), half(Make());
 	const V params = Map(Small());
-	Check(free.Configure(params, inputs, error) && free.Start(error) && free.StepToIndex(1000, error), "free run", error);
+	Check(freeRun.Configure(params, inputs, error) && freeRun.Start(error) && freeRun.StepToIndex(1000, error), "free run", error);
 	Check(aligned.Configure(params, inputs, error) && aligned.Start(error) && half.Configure(params, inputs, error) && half.Start(error),
 		"macro hosts", error);
 	const auto& c = aligned.Description().cache;
 	AdvanceResult r;
 	for (std::uint64_t k = 0; k < c.count; ++k)
 		if (!aligned.Step({AdvanceRequest::Mode::MacroStep, c.startTime + static_cast<double>(k)*c.interval}, r, error)) { Check(false, "aligned macro step", error); break; }
-	Check(aligned.Position().finished && Digests(*aligned.Snapshot()) == Digests(*free.Snapshot()),
+	Check(aligned.Position().finished && Digests(*aligned.Snapshot()) == Digests(*freeRun.Snapshot()),
 		"macro steps on the output grid equal free stepping byte for byte");
 	for (std::uint64_t j = 0; j <= 2*(c.count - 1); ++j)
 		if (!half.Step({AdvanceRequest::Mode::MacroStep, c.startTime + static_cast<double>(j)*(c.interval/2)}, r, error)) { Check(false, "half macro step", error); break; }
-	const auto a = half.Snapshot(), b = free.Snapshot();
+	const auto a = half.Snapshot(), b = freeRun.Snapshot();
 	double worst = 0;
 	for (std::size_t i = 0; i < a->Entries().size() && i < b->Entries().size(); ++i) {
 		std::shared_ptr<const Bytes> x, y;
@@ -3027,16 +3027,23 @@ const PortDeclaration* FindPort(const SolverDescription& d, const std::string& n
 // A uniform gas on surface_air for every Accept (everything else unbound).
 class GasPort final : public IPortExchange {
 public:
-	GasPort(const std::string& domain, std::uint32_t n, float density, float temperature, std::array<float,3> velocity) {
+	GasPort(const std::string& domain, std::uint32_t n, float density, float temperature, std::array<float,3> velocity,
+		const float* turbulence = nullptr) {
 		FieldFrame f;
 		f.domain = domain;
 		f.count = n;
 		auto bits = [](float x) { std::uint32_t b; std::memcpy(&b, &x, 4); return b; };
 		f.channels.push_back({"density", "kg/m^3", 1, std::vector<std::uint32_t>(n, bits(density))});
 		f.channels.push_back({"temperature", "K", 1, std::vector<std::uint32_t>(n, bits(temperature))});
+		if (turbulence) f.channels.push_back({"turbulence", "m^2/s^2", 1, std::vector<std::uint32_t>(n, bits(*turbulence))});
 		std::vector<std::uint32_t> v;
 		for (std::uint32_t q = 0; q < n; ++q) for (float c : velocity) v.push_back(bits(c));
 		f.channels.push_back({"velocity", "m/s", 3, v});
+		Set(f);
+	}
+	// An arbitrary payload (refusal checks).
+	explicit GasPort(const FieldFrame& f) { Set(f); }
+	void Set(const FieldFrame& f) {
 		auto bytes = std::make_shared<Bytes>();
 		std::string error;
 		ok = EncodeField(f, budget, *bytes, error);
@@ -3046,9 +3053,11 @@ public:
 	PortStatus Accept(const std::string& port, double, std::shared_ptr<const Bytes>& encoded, std::string&) override {
 		if (port != "surface_air") return PortStatus::Unbound;
 		++accepts;
+		if (unavailable) return PortStatus::Unavailable;
 		encoded = payload;
 		return PortStatus::Ready;
 	}
+	bool unavailable = false;   // bound, but no gas (e.g. past a cache's range)
 	bool OfferStatic(const std::string&, std::shared_ptr<const Bytes>, std::string&) override { return true; }
 	bool ok = false;
 	int accepts = 0;
@@ -3083,11 +3092,14 @@ void Solver()
 	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
 	const PortDeclaration* air = FindPort(d, "surface_air");
 	const PortDeclaration* load = FindPort(d, "surface_load");
+	// gas_sample version 2 (M2) added the optional turbulence channel to the declaration (the version is unchanged:
+	// no cloth result changes; the declaration is not keyed).
 	Check(d.version == "m3a.11" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
-		air->domain == load->domain && air->channels.size() == 3 && air->channels[0].name == "density" &&
+		air->domain == load->domain && air->channels.size() == 4 && air->channels[0].name == "density" &&
 		air->channels[0].units == "kg/m^3" && air->channels[1].name == "temperature" && air->channels[1].units == "K" &&
-		air->channels[2].name == "velocity" && air->channels[2].units == "m/s" && air->channels[2].components == 3,
-		"m3a.11 accepts a live-only field.v1 surface_air (density, temperature, velocity) on its vertices");
+		air->channels[2].name == "turbulence" && air->channels[2].units == "m^2/s^2" && air->channels[2].components == 1 &&
+		air->channels[3].name == "velocity" && air->channels[3].units == "m/s" && air->channels[3].components == 3,
+		"m3a.11 accepts a live-only field.v1 surface_air (density, temperature, optional turbulence, velocity) on its vertices");
 	// The defaults: the plate model, physically plausible air, a preview label with its plate cases.
 	auto text = [&](const char* k) { const V* v = d.effectiveParameters.Find(k); return v && v->GetType() == V::Text ? v->GetText() : std::string(); };
 	auto real = [&](const SolverDescription& x, const char* k) { const V* v = x.effectiveParameters.Find(k); return v && v->GetType() == V::Float64 ? v->GetFloat() : -1.0; };
@@ -3124,6 +3136,17 @@ void Solver()
 		!other->Configure(With(Small(), "air_viscosity", V::Float(0)), inputs, again, error) &&
 		!other->Configure(With(Small(), "added_mass", V::Float(-1)), inputs, again, error) &&
 		!other->Configure(With(Small(), "air_model", V::String("wind")), inputs, again, error), "invalid air parameters are refused");
+	// Physical bounds: a gas's viscosity in [1e-6, 1e-3] Pa s, added mass a scale in [0, 10], a lift slope at most a
+	// thin aerofoil's 2 pi, a skin-friction coefficient at most 0.1; the bounds themselves are accepted.
+	Check(!other->Configure(With(Small(), "added_mass", V::Float(11)), inputs, again, error) &&
+		!other->Configure(With(Small(), "air_viscosity", V::Float(1e-2)), inputs, again, error) &&
+		!other->Configure(With(Small(), "air_viscosity", V::Float(1e-7)), inputs, again, error) &&
+		!other->Configure(With(Small(), "lift_slope", V::Float(7)), inputs, again, error) &&
+		!other->Configure(With(Small(), "lift_slope", V::String("6.3")), inputs, again, error) &&
+		!other->Configure(With(Small(), "skin_friction", V::Float(0.2)), inputs, again, error), "non-physical air parameters are refused");
+	Check(other->Configure(With(With(With(Small(), "added_mass", V::Float(10)).GetMap(), "lift_slope", V::Float(2*Pi)).GetMap(),
+		"skin_friction", V::Float(0.1)), inputs, again, error) &&
+		other->Configure(With(Small(), "air_viscosity", V::Float(1e-3)), inputs, again, error), "the bounds themselves are accepted", error);
 
 	// Still gas through the port equals the same still air as parameters, byte for byte (288 K and 1.25 kg/m^3 are
 	// binary32 values; the viscosity then is Sutherland's at 288 K).
@@ -3193,15 +3216,38 @@ void Solver()
 			runs.push_back(sink.frames);
 		}
 		Check(runs[0] == runs[1] && runs[0] == all.frames, "1 and 4 threads publish identical frames in a gas");
-		InProcessHost free(MakeSolver()), aligned(MakeSolver());
-		free.SetPorts(&wind);
+		// The 9 x 9 sheet has fewer elements than one parallel chunk (128), so the pool does not split it: a 33 x 33
+		// sheet (2048 triangles, 16 chunks per colour family) in a gas engages it.
+		{
+			V::Members big = Small();
+			for (auto& m : big) {
+				if (m.first == "vertices_u" || m.first == "vertices_v") m.second = V::Unsigned(33);
+				if (m.first == "frames") m.second = V::Unsigned(4);
+			}
+			const std::uint32_t nb = 33*33;
+			std::vector<std::vector<Bytes>> bigRuns;
+			for (unsigned threads : {1u, 4u}) {
+				auto s = MakeSolver();
+				SolverDescription dt;
+				FrameSink sink;
+				Check(s->Configure(With(big, "threads", V::Unsigned(threads)), inputs, dt, error), "a 33 x 33 sheet", error);
+				const PortDeclaration* bigAir = FindPort(dt, "surface_air");
+				GasPort bigWind(bigAir ? bigAir->domain : std::string(), nb, 0.7f, 500.0f, {{1, 0.5f, 2}});
+				Check(bigWind.ok && s->Start(error), "threaded 33 x 33 gas run", error);
+				while (!s->Position().finished && s->Advance(AdvanceRequest{}, sink, &bigWind, nullptr, r, error)) {}
+				bigRuns.push_back(sink.frames);
+			}
+			Check(bigRuns[0].size() == 4 && bigRuns[0] == bigRuns[1], "1 and 4 threads publish identical frames for a 33 x 33 sheet in a gas");
+		}
+		InProcessHost freeRun(MakeSolver()), aligned(MakeSolver());
+		freeRun.SetPorts(&wind);
 		aligned.SetPorts(&wind);
-		Check(free.Configure(params, inputs, error) && free.Start(error) && free.StepToIndex(1000, error) &&
+		Check(freeRun.Configure(params, inputs, error) && freeRun.Start(error) && freeRun.StepToIndex(1000, error) &&
 			aligned.Configure(params, inputs, error) && aligned.Start(error), "free and macro-stepped gas runs", error);
 		const auto& c = aligned.Description().cache;
 		for (std::uint64_t k = 0; k < c.count; ++k)
 			if (!aligned.Step({AdvanceRequest::Mode::MacroStep, c.startTime + static_cast<double>(k)*c.interval}, r, error)) { Check(false, "macro step", error); break; }
-		Check(Digests(*aligned.Snapshot()) == Digests(*free.Snapshot()), "macro steps on the output grid equal free stepping in a gas");
+		Check(Digests(*aligned.Snapshot()) == Digests(*freeRun.Snapshot()), "macro steps on the output grid equal free stepping in a gas");
 	}
 	// Refusals: the gas needs the plate model and air.
 	{
@@ -3218,6 +3264,126 @@ void Solver()
 		bad.SetPorts(&wrong);
 		Check(bad.Configure(Map(Small()), inputs, error) && bad.Start(error) && !bad.StepToIndex(100, error) &&
 			error.find("domain") != std::string::npos, "a gas on another domain is refused", error);
+		// Malformed gases: a missing or an extra channel, a duplicate, a NaN or a zero temperature, a negative turbulence.
+		auto bits = [](float x) { std::uint32_t b; std::memcpy(&b, &x, 4); return b; };
+		auto gas = [&](const std::vector<FieldChannel>& channels) {
+			FieldFrame f;
+			f.domain = domain;
+			f.count = 81;
+			f.channels = channels;
+			return f;
+		};
+		const FieldChannel rho{"density", "kg/m^3", 1, std::vector<std::uint32_t>(81, bits(1.2f))},
+			temp{"temperature", "K", 1, std::vector<std::uint32_t>(81, bits(300.0f))},
+			vel{"velocity", "m/s", 3, std::vector<std::uint32_t>(243, bits(1.0f))},
+			nanTemp{"temperature", "K", 1, std::vector<std::uint32_t>(81, bits(std::nanf("")))},
+			zeroTemp{"temperature", "K", 1, std::vector<std::uint32_t>(81, bits(0.0f))},
+			badTurbulence{"turbulence", "m^2/s^2", 1, std::vector<std::uint32_t>(81, bits(-1.0f))},
+			unknown{"pressure", "Pa", 1, std::vector<std::uint32_t>(81, bits(101325.0f))};
+		const std::vector<std::pair<const char*, FieldFrame>> malformed = {
+			{"two channels (no velocity)", gas({rho, temp})}, {"an unknown fourth channel", gas({rho, unknown, temp, vel})},
+			{"a duplicate channel", gas({rho, temp, temp, vel})}, {"a NaN temperature", gas({rho, nanTemp, vel})},
+			{"a zero temperature", gas({rho, zeroTemp, vel})}, {"a negative turbulence energy", gas({rho, temp, badTurbulence, vel})}};
+		// (field.v1 itself cannot carry a duplicate channel or a NaN: those are refused at encoding, before the cloth.)
+		for (const auto& m : malformed) {
+			GasPort port(m.second);
+			const bool codecRefuses = !port.ok;
+			InProcessHost host(MakeSolver());
+			host.SetPorts(&port);
+			std::printf("  surface_air with %s: refused by %s\n", m.first, codecRefuses ? "the field codec" : "the cloth");
+			Check(codecRefuses || (host.Configure(Map(Small()), inputs, error) && host.Start(error) && !host.StepToIndex(100, error) &&
+				error.find("surface_air") != std::string::npos), std::string("surface_air refuses ") + m.first, error);
+		}
+	}
+	// gas_sample version 2's optional turbulence channel: held and checkpointed with the gas, not read by the air model
+	// (its synthetic velocity is already in `velocity`), so the frames equal the three-channel gas's.
+	{
+		const float k = 0.02f;
+		GasPort three(domain, 81, 0.7f, 500.0f, {{1, 0.5f, 2}}), four(domain, 81, 0.7f, 500.0f, {{1, 0.5f, 2}}, &k);
+		InProcessHost a(MakeSolver()), b(MakeSolver());
+		a.SetPorts(&three);
+		b.SetPorts(&four);
+		Check(a.Configure(Map(Small()), inputs, error) && a.Start(error) && a.StepToIndex(100, error) &&
+			b.Configure(Map(Small()), inputs, error) && b.Start(error) && b.StepToIndex(100, error) &&
+			Digests(*a.Snapshot()) == Digests(*b.Snapshot()), "a turbulence channel is taken and leaves the frames unchanged", error);
+		// A checkpoint inside a segment holds it (air_gas_turbulence) and resumes byte for byte; a state with only some
+		// of the gas keys, or with an invalid gas value, is refused.
+		const V params = Map(Small());
+		auto whole = MakeSolver(), first = MakeSolver(), second = MakeSolver();
+		SolverDescription d0, d1, d2;
+		FrameSink all, head, tail;
+		AdvanceResult r;
+		Check(whole->Configure(params, inputs, d0, error) && whole->Start(error), "reference run (turbulence)", error);
+		while (!whole->Position().finished && whole->Advance(AdvanceRequest{}, all, &four, nullptr, r, error)) {}
+		StopAfter stopper(3);
+		Bytes state;
+		Check(first->Configure(params, inputs, d1, error) && first->Start(error) &&
+			first->Advance(AdvanceRequest{}, head, &four, nullptr, r, error) &&
+			first->Advance(AdvanceRequest{}, head, &four, &stopper, r, error) && r.status == AdvanceResult::Status::Stopped &&
+			first->Checkpoint(state, error), "stop mid-segment holding a turbulent gas", error);
+		V v;
+		Check(RISE::RISECBOR64::DecodeCanonical(state, v, &error) && v.Find("air_gas_turbulence") && v.Find("air_gas_density"),
+			"the checkpoint holds the gas with its turbulence", error);
+		Check(second->Configure(params, inputs, d2, error) && second->Restore(state, error), "restore the turbulent gas", error);
+		while (!second->Position().finished && second->Advance(AdvanceRequest{}, tail, &four, nullptr, r, error)) {}
+		std::vector<Bytes> joined = head.frames;
+		joined.insert(joined.end(), tail.frames.begin(), tail.frames.end());
+		Check(joined == all.frames, "a checkpoint holding the turbulent gas resumes byte for byte");
+		auto without = [&](std::initializer_list<const char*> keys) {
+			V::Members m;
+			for (const auto& e : v.GetMap()) {
+				bool drop = false;
+				for (const char* key : keys) drop = drop || e.first == key;
+				if (!drop) m.push_back(e);
+			}
+			Bytes out;
+			RISE::RISECBOR64::Encode(V::MapValue(m), out, nullptr);
+			return out;
+		};
+		auto replaced = [&](const char* key, double value) {
+			V::Members m;
+			for (const auto& e : v.GetMap()) {
+				if (e.first != key) { m.push_back(e); continue; }
+				Bytes raw = e.second.GetBytes();
+				std::memcpy(raw.data(), &value, 8);   // the first vertex's value (little-endian doubles)
+				m.emplace_back(e.first, V::BytesValue(raw));
+			}
+			Bytes out;
+			RISE::RISECBOR64::Encode(V::MapValue(m), out, nullptr);
+			return out;
+		};
+		auto refused = [&](const Bytes& bad) { auto s = MakeSolver(); SolverDescription dd; return s->Configure(params, inputs, dd, error) && !s->Restore(bad, error); };
+		Check(refused(without({"air_gas_temperature"})) && refused(without({"air_gas_velocity"})) &&
+			refused(without({"air_gas_density", "air_gas_temperature", "air_gas_velocity"})),
+			"a state with only some of the gas keys is refused (turbulence alone included)");
+		Check(refused(replaced("air_gas_density", -1)) && refused(replaced("air_gas_temperature", 0)) &&
+			refused(replaced("air_gas_velocity", std::nan(""))) && refused(replaced("air_gas_turbulence", std::numeric_limits<double>::infinity())),
+			"a state holding a negative, zero-temperature or non-finite gas is refused");
+		Check(!refused(without({"air_gas_turbulence"})), "a state without the optional turbulence restores", error);
+	}
+	// A bound surface_air with no gas (unavailable, e.g. past a cache's range): still air, and one note in the progress
+	// detail, not a failure.
+	{
+		GasPort none(domain, 81, 1.2f, 300.0f, {{1, 0, 0}});
+		none.unavailable = true;
+		auto s = MakeSolver();
+		SolverDescription dn;
+		FrameSink sink;
+		AdvanceResult r;
+		class Detail final : public IProgress {
+		public:
+			bool Report(double, double, const std::string& d) override { last = d; return true; }
+			std::string last;
+		} detail;
+		Check(s->Configure(Map(Small()), inputs, dn, error) && s->Start(error), "unavailable gas run", error);
+		while (!s->Position().finished && s->Advance(AdvanceRequest{}, sink, &none, &detail, r, error)) {}
+		InProcessHost calm(MakeSolver());
+		Check(calm.Configure(Map(Small()), inputs, error) && calm.Start(error) && calm.StepToIndex(100, error), "still air", error);
+		std::vector<std::string> calmFrames, noneFrames;
+		for (const auto& e : calm.Snapshot()->Entries()) calmFrames.push_back(e.digest);
+		for (const auto& f : sink.frames) noneFrames.push_back(RISE::RISECBOR64::SHA256Hex(f));
+		Check(s->Position().finished && none.accepts > 0 && detail.last.find("surface_air had no gas at") != std::string::npos &&
+			noneFrames == calmFrames, "an unavailable gas is still air (the same frames) with a note in the progress detail", detail.last);
 	}
 }
 } // namespace

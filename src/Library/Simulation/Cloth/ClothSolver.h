@@ -51,6 +51,14 @@ const char* ClothSolverVersion();
 //! Registers the cloth solver factory under "cloth.shell".  Idempotent.
 bool RegisterClothSolver(std::string& error);
 
+//! Whether a cloth with these parameters (a scene's, or a Configure's effective ones; absent keys take
+//! the defaults) can take a gas on "surface_air": only the plate air model with air (air_model plate,
+//! drag_coefficient > 0, air_density > 0) does.  False with the reason.  For a check before any bake
+//! (an upstream fire may take hours) as well as at the group's Configure.
+bool ClothAcceptsGas(const RISECBOR64::Value& parameters, std::string& why);
+//! The accepted gas port's name ("surface_air").
+constexpr const char* ClothAirPortName = "surface_air";
+
 } }
 
 #endif

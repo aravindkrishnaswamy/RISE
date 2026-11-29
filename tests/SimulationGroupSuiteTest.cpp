@@ -6,8 +6,10 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include "../src/Library/Simulation/SimulationGroup.h"
 #include "../src/Library/Simulation/SimulationPortAdapters.h"
 #include "../src/Library/Simulation/SimulationField.h"
@@ -661,6 +663,30 @@ int Run()
 		Check(Find(st, "sheet")->state == SceneSimulationState::Stale && Find(st, "sheet")->expectedKey != before,
 			"a cache-fed port enters the downstream key: an upstream change makes it stale");
 	}
+	// ---------------------------------------------------------------- a cloth that cannot take a gas (cloth.shell m3a.11)
+	{
+		// air_model normal (or a vacuum) with surface_air connected is refused before anything is baked: the upstream
+		// (here a cheap rigid drop; in a showcase an hours-long fire) is not baked first only to fail at the first step.
+		const fs::path pre = root/"preflight";
+		fs::create_directories(pre, ec);
+		for (const std::string& extra : {std::string("\tair_model\tnormal\n"), std::string("\tdrag_coefficient\t0\n")}) {
+			WriteText(pre/"s.RISEscene", SceneText("0.05", "", extra + "\tport_source\tsurface_air from drop.bodies via gas_sample\n"));
+			std::string out;
+			Check(Worker({"bake", (pre/"s.RISEscene").string(), "sheet"}, &out) == WorkerFailed &&
+				(out.find("air_model plate") != std::string::npos || out.find("vacuum") != std::string::npos) &&
+				!fs::exists(Default(pre/"s.RISEscene", "drop")), "a cloth that cannot take a gas is refused before its upstream bakes", out);
+			Scene s;
+			Check(Load(pre/"s.RISEscene", s), "load the preflight scene");
+			std::string why;
+			Check(!SceneCouplingPreflight(s.J()->SimulationSpecs()[1], s.J()->SimulationSpecs(), why) && why.find("sheet: surface_air") == 0,
+				"SceneCouplingPreflight names the cloth and the reason", why);
+		}
+		WriteText(pre/"s.RISEscene", SceneText("0.05", "", "\tport_source\tsurface_air from drop.bodies via gas_sample\n"));
+		Scene ok;
+		std::string why;
+		Check(Load(pre/"s.RISEscene", ok) && SceneCouplingPreflight(ok.J()->SimulationSpecs()[1], ok.J()->SimulationSpecs(), why),
+			"the default plate model passes the preflight", why);
+	}
 	// ---------------------------------------------------------------- the sample scene round-trips
 	{
 		const fs::path sample = fs::current_path()/"scenes"/"Tests"/"Simulation"/"rigid_cloth_trampoline.RISEscene";
@@ -1210,6 +1236,401 @@ GridChannel Uniform(const char* name, const char* units, std::vector<double> val
 	c.blocks.push_back(b);
 	return c;
 }
+
+// A dense grid channel of n^3 samples (spacing h from `o`) with each sample's value f(world point).
+GridChannel Sampled(const char* name, const char* units, unsigned components, const std::function<void(const double*, double*)>& f,
+	unsigned n, double h, const double o[3])
+{
+	GridChannel c;
+	c.name = name; c.units = units;
+	c.components = static_cast<std::uint8_t>(components);
+	c.dimensions = {n, n, n};
+	c.indexToWorld = {h, 0, 0, o[0], 0, h, 0, o[1], 0, 0, h, o[2], 0, 0, 0, 1};
+	GridBlock b;
+	b.dimensions = c.dimensions;
+	const std::size_t cells = std::size_t(n)*n*n;
+	b.active.assign((cells + 7)/8, 0xff);
+	if (cells % 8) b.active.back() = static_cast<std::uint8_t>((1u << (cells % 8)) - 1);
+	for (unsigned k = 0; k < n; ++k) for (unsigned j = 0; j < n; ++j) for (unsigned i = 0; i < n; ++i) {
+		const double x[3] = {o[0] + h*i, o[1] + h*j, o[2] + h*k};
+		double v[3] = {0, 0, 0};
+		f(x, v);
+		for (unsigned q = 0; q < components; ++q) b.values.push_back(Bits(v[q]));
+	}
+	c.blocks.push_back(b);
+	return c;
+}
+
+// A surface of the given points (one triangle per three; the last triangle repeats points as needed).
+std::shared_ptr<Bytes> Surface(const std::vector<std::array<double,3>>& points, std::string& domain)
+{
+	MeshFrame m;
+	for (const auto& p : points) for (double x : p) m.positions.push_back(Bits(x));
+	for (std::uint32_t i = 0; i + 2 < points.size(); i += 3) m.indices.insert(m.indices.end(), {i, i + 1, i + 2});
+	if (points.size() % 3) m.indices.insert(m.indices.end(), {0, 1, static_cast<std::uint32_t>(points.size() - 1)});
+	auto bytes = std::make_shared<Bytes>();
+	std::string error;
+	EncodeMesh(m, Budget, *bytes, error);
+	domain = MeshTopologyDigest(static_cast<std::uint32_t>(points.size()), m.indices);
+	return bytes;
+}
+
+// Version 2 of gas_sample (cloth.shell m3a.11's M2): the time reconstruction between two cached frames, the
+// missing-data rule, the Smagorinsky estimate and the synthetic sub-grid field, against closed forms.
+void GasSampleTimeAndTurbulence(const PortDeclaration& offer, const PortDeclaration& acceptTemplate)
+{
+	std::string error;
+	using Bracket = IPortAdapter::Bracket;
+	auto declaration = [&](const std::string& domain) { PortDeclaration a = acceptTemplate; a.domain = domain; return a; };
+	auto adapterOf = [&](const PortDeclaration& accept, V::Members params) {
+		PortAdapterContext ctx; ctx.offer = &offer; ctx.accept = &accept;
+		return CreatePortAdapter(GasSampleAdapterId, V::MapValue(params), ctx, error);
+	};
+	auto frame = [&](const GridFrame& g) { auto b = std::make_shared<Bytes>(); EncodeGrid(g, Budget, *b, error); return std::shared_ptr<const Bytes>(b); };
+	auto convert = [&](const IPortAdapter& a, const PortDeclaration& accept, const Bracket& b, const std::shared_ptr<Bytes>& surface,
+		FieldFrame& f) {
+		std::shared_ptr<const Bytes> out;
+		return a.ConvertBracketed(offer, accept, b, {surface}, NoStatics, out, error) && DecodeField(*out, Budget, f, error);
+	};
+	auto channel = [](const FieldFrame& f, const char* name) -> const FieldChannel* {
+		for (const auto& c : f.channels) if (c.name == name) return &c;
+		return nullptr;
+	};
+	const double R = 8.314462618, pM = 101325*0.028964;
+	const double o[3] = {-0.5, -0.5, -0.5};
+	std::string dom;
+	const auto surface = Surface({{{0.25, 0.25, 0.5}}, {{0.75, 0.25, 0.5}}, {{0.75, 0.75, 0.5}}, {{0.25, 0.75, 0.5}}}, dom);
+	const auto accept = declaration(dom);
+	const std::array<std::array<double,3>,4> pts = {{{{0.25, 0.25, 0.5}}, {{0.75, 0.25, 0.5}}, {{0.75, 0.75, 0.5}}, {{0.25, 0.75, 0.5}}}};
+
+	// ---- A uniformly translating field: T(x, t) = 600 + 50 (x - 2 t)(y + 1.5 t) in a uniform gas (2, -1.5, 0.5) m/s.
+	// Bilinear in space (trilinear sampling is exact), quadratic in time: the advected form reproduces it between
+	// the frames; plain linear interpolation is off by 150 tau (D - tau) K.
+	{
+		const double U[3] = {2, -1.5, 0.5};
+		auto at = [&](double t) {
+			GridFrame g;
+			g.channels = {Sampled("temperature", "K", 1, [&](const double* x, double* v) { v[0] = 600 + 50*(x[0] - U[0]*t)*(x[1] - U[1]*t); }, 17, 0.125, o),
+				Sampled("velocity", "m/s", 3, [&](const double*, double* v) { v[0] = U[0]; v[1] = U[1]; v[2] = U[2]; }, 17, 0.125, o)};
+			return frame(g);
+		};
+		const double t0 = 1.0, D = 0.0625;
+		const auto f0 = at(t0), f1 = at(t0 + D);
+		auto advected = adapterOf(accept, {{"turbulence", V::String("none")}});
+		auto linear = adapterOf(accept, {{"turbulence", V::String("none")}, {"time_interpolation", V::String("linear")}});
+		auto hold = adapterOf(accept, {{"turbulence", V::String("none")}, {"time_interpolation", V::String("hold")}});
+		Check(advected && linear && hold && advected->WantsBracket() && linear->WantsBracket() && !hold->WantsBracket(),
+			"gas_sample v2: advected and linear interpolation want the bracketing frames; hold (m3a.11's) does not", error);
+		if (!advected || !linear || !hold) return;
+		double worstAdvected = 0, worstLinear = 0, worstDensity = 0;
+		for (double tau : {0.01, 0.5*D, 0.05}) {
+			Bracket b;
+			b.before = f0; b.after = f1; b.beforeTime = t0; b.afterTime = t0 + D; b.time = b.holdBegin = b.holdEnd = t0 + tau;
+			FieldFrame fa, fl;
+			Check(convert(*advected, accept, b, surface, fa) && convert(*linear, accept, b, surface, fl), "interpolated conversions", error);
+			const FieldChannel *ta = channel(fa, "temperature"), *tl = channel(fl, "temperature"), *da = channel(fa, "density");
+			if (!ta || !tl || !da) { Check(false, "interpolated channels"); return; }
+			for (std::size_t q = 0; q < 4; ++q) {
+				const double t = t0 + tau, exact = 600 + 50*(pts[q][0] - U[0]*t)*(pts[q][1] - U[1]*t);
+				worstAdvected = std::max(worstAdvected, std::fabs(Float(ta->values[q]) - exact));
+				worstLinear = std::max(worstLinear, std::fabs(Float(tl->values[q]) - exact));
+				worstDensity = std::max(worstDensity, std::fabs(Float(da->values[q]) - pM/(R*exact))/(pM/(R*exact)));
+			}
+		}
+		std::printf("  translating field: worst temperature error advected %.2e K, linear %.2e K (closed form 150 tau (D - tau) <= %.3f K)\n",
+			worstAdvected, worstLinear, 150*D*D/4);
+		Check(worstAdvected < 2e-3 && worstDensity < 1e-6, "advected time interpolation reproduces a uniformly translating field",
+			std::to_string(worstAdvected));
+		Check(worstLinear > 0.1, "plain linear interpolation does not (the test discriminates)", std::to_string(worstLinear));
+		// At the frame times: the frames themselves, byte for byte (m3a.11's sampling of that frame).
+		for (int end = 0; end < 2; ++end) {
+			Bracket b;
+			b.before = f0; b.after = f1; b.beforeTime = t0; b.afterTime = t0 + D; b.time = b.holdBegin = b.holdEnd = end ? t0 + D : t0;
+			std::shared_ptr<const Bytes> interpolated, alone;
+			Check(advected->ConvertBracketed(offer, accept, b, {surface}, NoStatics, interpolated, error) &&
+				hold->ConvertWithAuxiliary(offer, accept, end ? *f1 : *f0, {surface}, NoStatics, alone, error) && *interpolated == *alone,
+				end ? "at the later frame's time: that frame exactly" : "at the earlier frame's time: that frame exactly", error);
+		}
+		// Hold: the earlier frame, whatever follows (m3a.11's sample and hold, unchanged).
+		{
+			Bracket b;
+			b.before = f0; b.after = f1; b.beforeTime = t0; b.afterTime = t0 + D; b.time = t0 + 0.03;
+			std::shared_ptr<const Bytes> held, alone;
+			Check(hold->ConvertBracketed(offer, accept, b, {surface}, NoStatics, held, error) &&
+				hold->ConvertWithAuxiliary(offer, accept, *f0, {surface}, NoStatics, alone, error) && *held == *alone,
+				"time_interpolation hold samples the earlier frame alone", error);
+			// Past the last frame (no later one): held, not extrapolated.
+			Bracket last;
+			last.before = f1; last.beforeTime = last.afterTime = t0 + D; last.time = t0 + 5*D;
+			std::shared_ptr<const Bytes> past, f1alone;
+			Check(advected->ConvertBracketed(offer, accept, last, {surface}, NoStatics, past, error) &&
+				hold->ConvertWithAuxiliary(offer, accept, *f1, {surface}, NoStatics, f1alone, error) && *past == *f1alone,
+				"past the last cached frame the last one is held (nothing extrapolated)", error);
+		}
+		// Where a displaced sample leaves the data: plain linear interpolation at the vertex.
+		std::string edgeDom;
+		const auto edge = Surface({{{1.45, 0.5, 0.5}}, {{0.5, 0.5, 0.5}}, {{0.5, 0.6, 0.5}}}, edgeDom);
+		const auto edgeAccept = declaration(edgeDom);
+		auto advectedEdge = adapterOf(edgeAccept, {{"turbulence", V::String("none")}});
+		auto linearEdge = adapterOf(edgeAccept, {{"turbulence", V::String("none")}, {"time_interpolation", V::String("linear")}});
+		Bracket b;
+		b.before = f0; b.after = f1; b.beforeTime = t0; b.afterTime = t0 + D; b.time = b.holdBegin = b.holdEnd = t0 + 0.02;
+		FieldFrame fa, fl;
+		Check(advectedEdge && linearEdge && convert(*advectedEdge, edgeAccept, b, edge, fa) && convert(*linearEdge, edgeAccept, b, edge, fl) &&
+			channel(fa, "temperature")->values[0] == channel(fl, "temperature")->values[0] &&
+			channel(fa, "temperature")->values[1] != channel(fl, "temperature")->values[1],
+			"a vertex whose displaced sample leaves the grid falls back to plain linear interpolation; the others are advected", error);
+	}
+	// ---- Second-order convergence for a smooth unsteady (not translating) field: T = 600 + 100 sin(4 t) (1 + x + y/2) in a
+	// uniform gas (1, 0.5, 0) m/s, frames at t_c -+ D/2, sampled at t_c: the error falls as D^2.
+	{
+		const double U[3] = {1, 0.5, 0}, tc = 1.0;
+		auto exactT = [&](const double* x, double t) { return 600 + 100*std::sin(4*t)*(1 + x[0] + 0.5*x[1]); };
+		auto at = [&](double t) {
+			GridFrame g;
+			g.channels = {Sampled("temperature", "K", 1, [&](const double* x, double* v) { v[0] = exactT(x, t); }, 17, 0.125, o),
+				Sampled("velocity", "m/s", 3, [&](const double*, double* v) { v[0] = U[0]; v[1] = U[1]; v[2] = U[2]; }, 17, 0.125, o)};
+			return frame(g);
+		};
+		auto advected = adapterOf(accept, {{"turbulence", V::String("none")}});
+		std::vector<double> errors;
+		for (double D : {0.2, 0.1, 0.05}) {
+			Bracket b;
+			b.before = at(tc - D/2); b.after = at(tc + D/2); b.beforeTime = tc - D/2; b.afterTime = tc + D/2;
+			b.time = b.holdBegin = b.holdEnd = tc;
+			FieldFrame f;
+			double worst = 0;
+			if (advected && convert(*advected, accept, b, surface, f) && channel(f, "temperature"))
+				for (std::size_t q = 0; q < 4; ++q) worst = std::max(worst, std::fabs(Float(channel(f, "temperature")->values[q]) - exactT(pts[q].data(), tc)));
+			errors.push_back(worst);
+		}
+		std::printf("  unsteady field: errors %.4e %.4e %.4e K at D = 0.2, 0.1, 0.05 s (ratios %.3f %.3f; second order: 4)\n",
+			errors[0], errors[1], errors[2], errors[0]/errors[1], errors[1]/errors[2]);
+		Check(errors[2] > 1e-2 && errors[0]/errors[1] > 3.6 && errors[0]/errors[1] < 4.4 && errors[1]/errors[2] > 3.6 && errors[1]/errors[2] < 4.4,
+			"advected time interpolation converges at second order for a smooth unsteady field");
+	}
+	// ---- Missing data: a temperature block's neighbour that holds no block takes the ambient gas (288.15 K), not the
+	// grid's "no data" background 0 (which would make cold, dense gas); a density grid's outside takes the ambient
+	// density, not a vacuum; a background that is a gas state (300 K) is kept.
+	{
+		auto partial = [&](const char* name, const char* units, double value, double background) {
+			GridChannel c;
+			c.name = name; c.units = units; c.components = 1;
+			c.dimensions = {8, 8, 8};
+			c.indexToWorld = {0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 0.25, 0, 0, 0, 0, 1};
+			c.background = {Bits(background), 0, 0};
+			GridBlock b;
+			b.dimensions = {4, 4, 4};
+			b.constant = true;
+			b.active = {1};
+			b.values = {Bits(value)};
+			c.blocks.push_back(b);
+			return c;
+		};
+		std::string d2;
+		// x = 0.875: halfway between the block's last sample (index 3) and the missing index 4; x = 1.125: half a cell
+		// beyond the uniform density grid's last sample at 1.0.
+		const auto s2 = Surface({{{0.875, 0.375, 0.375}}, {{0.375, 0.375, 0.375}}, {{1.125, 0.5, 0.5}}}, d2);
+		const auto a2 = declaration(d2);
+		GridFrame g;
+		g.channels = {partial("temperature", "K", 600, 0), Uniform("velocity", "m/s", {0, 0, 1})};
+		FieldFrame f;
+		Bracket b;
+		b.before = frame(g);
+		auto plain = adapterOf(a2, {{"turbulence", V::String("none")}});
+		Check(plain && convert(*plain, a2, b, s2, f) && std::fabs(Float(channel(f, "temperature")->values[0]) - (0.5*600 + 0.5*288.15)) < 1e-3 &&
+			Float(channel(f, "temperature")->values[1]) == 600.0f,
+			"a missing temperature block blends as the ambient gas, not as its 0 K background", error);
+		GridFrame g300;
+		g300.channels = {partial("temperature", "K", 600, 300), Uniform("velocity", "m/s", {0, 0, 1})};
+		b.before = frame(g300);
+		Check(convert(*plain, a2, b, s2, f) && std::fabs(Float(channel(f, "temperature")->values[0]) - 450) < 1e-3,
+			"a gas-state background (300 K) is the missing block's gas", error);
+		GridFrame gd;
+		gd.channels = {Uniform("density", "kg/m^3", {0.4}), Uniform("velocity", "m/s", {0, 0, 1})};
+		b.before = frame(gd);
+		auto withDensity = adapterOf(a2, {{"turbulence", V::String("none")}, {"density_channel", V::String("density")},
+			{"temperature_channel", V::String("")}});
+		Check(withDensity && convert(*withDensity, a2, b, s2, f) &&
+			std::fabs(Float(channel(f, "density")->values[2]) - (0.5*0.4 + 0.5*pM/(R*288.15))) < 1e-6,
+			"outside a density grid (background 0) the ambient density, not a vacuum", error);
+	}
+	// ---- The Smagorinsky estimate on an analytic shear u = (3 z, 0, 0) /s: |S| = 3 /s, k = (3/2) C_K C_s^(4/3) pi^(-2/3) h^2 |S|^2
+	// with C_K 1.6, C_s 0.17, h the grid spacing 0.125 m; a uniform gas has none (and no synthetic velocity).
+	{
+		const double gamma = 3, h = 0.125;
+		GridFrame g;
+		g.channels = {Uniform("temperature", "K", {500}),
+			Sampled("velocity", "m/s", 3, [&](const double* x, double* v) { v[0] = gamma*x[2]; v[1] = 0; v[2] = 0; }, 9, h, std::array<double,3>{{0, 0, 0}}.data())};
+		const double expected = 1.5*1.6*std::pow(0.17, 4.0/3.0)*std::pow(3.14159265358979323846, -2.0/3.0)*h*h*gamma*gamma;
+		auto turbulent = adapterOf(accept, {});
+		Bracket b;
+		b.before = frame(g);
+		b.time = b.holdBegin = 2.0; b.holdEnd = 2.0;   // a point in time: the field unaveraged
+		FieldFrame f;
+		bool ok = turbulent && convert(*turbulent, accept, b, surface, f) && f.channels.size() == 4 && channel(f, "turbulence") &&
+			channel(f, "turbulence")->units == "m^2/s^2" && f.channels[2].name == "turbulence";
+		double worst = 0;
+		for (std::size_t q = 0; ok && q < 4; ++q) worst = std::max(worst, std::fabs(Float(channel(f, "turbulence")->values[q]) - expected)/expected);
+		// On a fine patch (2 cm edges, about the grid's cutoff) the synthetic velocity is of the sub-grid energy's order.
+		std::string fineDom;
+		std::vector<std::array<double,3>> finePts;
+		for (int q = 0; q < 24; ++q) finePts.push_back({{0.3 + 0.017*q, 0.5 + 0.02*(q % 3), 0.4 + 0.013*q}});
+		const auto fine = Surface(finePts, fineDom);
+		const auto fineAccept = declaration(fineDom);
+		auto turbulentFine = adapterOf(fineAccept, {});
+		FieldFrame ff;
+		double rms = 0;
+		const bool fineOk = turbulentFine && convert(*turbulentFine, fineAccept, b, fine, ff) && channel(ff, "velocity");
+		for (std::size_t q = 0; fineOk && q < finePts.size(); ++q) {
+			const double du[3] = {Float(channel(ff, "velocity")->values[3*q]) - gamma*finePts[q][2], Float(channel(ff, "velocity")->values[3*q + 1]),
+				Float(channel(ff, "velocity")->values[3*q + 2])};
+			rms += (du[0]*du[0] + du[1]*du[1] + du[2]*du[2])/static_cast<double>(finePts.size());
+		}
+		std::printf("  Smagorinsky on a 3 /s shear: k %.6e m^2/s^2 (closed form %.6e); synthetic velocity rms on a 2 cm patch %.4f m/s "
+			"(sqrt(2 k / 3) %.4f)\n", ok ? Float(channel(f, "turbulence")->values[0]) : 0.0, expected, std::sqrt(rms), std::sqrt(2*expected/3));
+		Check(ok && worst < 1e-5, "the turbulence channel is the Smagorinsky energy of the resolved shear", std::to_string(worst));
+		Check(fineOk && std::sqrt(rms) > 0.1*std::sqrt(expected) && std::sqrt(rms) < 3*std::sqrt(expected),
+			"the synthetic sub-grid velocity is added to the gas's velocity, of the sub-grid energy's order", std::to_string(std::sqrt(rms)));
+		GridFrame calm;
+		calm.channels = {Uniform("temperature", "K", {500}), Uniform("velocity", "m/s", {0.5, 0, 2})};
+		b.before = frame(calm);
+		FieldFrame fc, fn;
+		auto none = adapterOf(accept, {{"turbulence", V::String("none")}});
+		Check(convert(*turbulent, accept, b, surface, fc) && none && convert(*none, accept, b, surface, fn) &&
+			Float(channel(fc, "turbulence")->values[0]) == 0 && channel(fc, "velocity")->values == channel(fn, "velocity")->values,
+			"a uniform gas has no sub-grid energy and no synthetic velocity", error);
+		// The same inputs give the same bytes; another seed another field.
+		b.before = frame(g);
+		std::shared_ptr<const Bytes> one, two, other;
+		auto seeded = adapterOf(accept, {{"seed", V::Unsigned(7)}});
+		Check(turbulent->ConvertBracketed(offer, accept, b, {surface}, NoStatics, one, error) &&
+			turbulent->ConvertBracketed(offer, accept, b, {surface}, NoStatics, two, error) && *one == *two && seeded &&
+			seeded->ConvertBracketed(offer, accept, b, {surface}, NoStatics, other, error) && *other != *one &&
+			seeded->Identity() != turbulent->Identity(), "the synthetic field is a pure function of its inputs and its seed", error);
+		Check(!adapterOf(accept, {{"turbulence", V::String("loud")}}) && !adapterOf(accept, {{"time_interpolation", V::String("cubic")}}) &&
+			!adapterOf(accept, {{"turbulence_time", V::Float(0)}}) && !adapterOf(accept, {{"seed", V::Float(1.5)}}),
+			"invalid time and turbulence parameters are refused");
+	}
+	// ---- The synthetic field itself (SubgridVelocityField): divergence-free, its energy and its correlation time against
+	// the model's continuous spectrum (computed here by quadrature, not from the implementation's shells), the hold's
+	// mean against quadrature of point values.
+	{
+		const double Pi = 3.14159265358979323846, kc = Pi/0.0306, tauc = 0.1;
+		// E(k) ~ k^(-5/3) above kc; the patch filter's square averaged over directions (in-plane filter about a normal).
+		auto target = [&](double h, bool inPlane, bool timeWeighted) {
+			double num = 0, den = 0;
+			const int N = 20000;
+			const double top = std::log(4096.0);
+			for (int i = 0; i <= N; ++i) {
+				const double xi = top*i/N, k = kc*std::exp(xi), w = (i == 0 || i == N ? 0.5 : 1)*std::pow(k, -2.0/3.0);   // k^(-5/3) dk = k^(-2/3) dxi
+				double g2 = 0;
+				if (inPlane) { const int M = 400; for (int j = 0; j < M; ++j) { const double mu = (j + 0.5)/M; g2 += std::exp(-k*k*h*h*(1 - mu*mu)/12)/M; } }
+				else g2 = std::exp(-k*k*h*h/12);
+				num += w*g2*(timeWeighted ? tauc*std::pow(kc/k, 2.0/3.0) : 1.0);
+				den += timeWeighted ? w*g2 : w;
+			}
+			return num/den;
+		};
+		// Divergence by central differences (a point in time and a hold's mean), in a sweeping mean flow.
+		for (double window : {0.0, 1.0/60}) {
+			SubgridVelocityField field(kc, 0.0, tauc, 3, 0.37, 0.37 + window);
+			const double mean[3] = {1, 2, -0.5};
+			double worst = 0;
+			for (int p = 0; p < 12; ++p) {
+				const double x[3] = {0.1*p, 0.37 - 0.05*p, 1.3 + 0.07*p}, d = 1e-7;
+				double grad = 0, div = 0;
+				for (int j = 0; j < 3; ++j) {
+					double xp[3] = {x[0], x[1], x[2]}, xm[3] = {x[0], x[1], x[2]}, up[3], um[3];
+					xp[j] += d; xm[j] -= d;
+					field.Velocity(xp, mean, nullptr, 0.05, up);
+					field.Velocity(xm, mean, nullptr, 0.05, um);
+					for (int i = 0; i < 3; ++i) grad += std::pow((up[i] - um[i])/(2*d), 2);
+					div += (up[j] - um[j])/(2*d);
+				}
+				worst = std::max(worst, std::fabs(div)/std::sqrt(grad));
+			}
+			std::printf("  synthetic field (%s): |div u| / |grad u| <= %.2e over 12 points\n", window > 0 ? "hold mean" : "point", worst);
+			Check(field.Modes() > 0 && worst < 1e-5, "the synthetic sub-grid velocity is divergence-free", std::to_string(worst));
+		}
+		// Energy: (1/2) <|u|^2> over many points and realisations = k times the filtered spectrum's share.
+		for (int c = 0; c < 3; ++c) {
+			const double h = c == 0 ? 0.0 : 0.02;
+			const double normal[3] = {0, 0, 1}, mean[3] = {c == 2 ? 3.0 : 0.0, 0, 0}, k = 0.04;
+			double e = 0;
+			int samples = 0;
+			for (int it = 0; it < 4000; ++it) {
+				const double t = 0.02*it;
+				SubgridVelocityField field(kc, h, tauc, 11, t, t);
+				for (int p = 0; p < 32; ++p) {
+					const double x[3] = {0.53*p, 0.31*p - 2, 0.17*p + 1};
+					double u[3];
+					field.Velocity(x, mean, c == 1 ? normal : nullptr, k, u);
+					e += 0.5*(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
+					++samples;
+				}
+			}
+			e /= samples;
+			const double want = k*target(h, c == 1, false);
+			std::printf("  synthetic energy (%s): %.5f m^2/s^2, model %.5f (ratio %.4f)\n",
+				c == 0 ? "no patch filter" : c == 1 ? "2 cm patch, in-plane filter" : "2 cm patch, swept at 3 m/s", e, want, e/want);
+			Check(std::fabs(e/want - 1) < 0.05, "the synthetic field carries the target sub-grid energy", std::to_string(e/want));
+		}
+		// Correlation time at rest: the integral of the normalised autocorrelation = the spectrum-weighted Lagrangian
+		// time tau_c (kc / k)^(2/3).
+		{
+			const double h = 0.02, dt = tauc/40, mean[3] = {0, 0, 0};
+			const int steps = 8000, lags = 140, points = 16;
+			std::vector<std::array<double,3>> series(std::size_t(steps)*points);
+			for (int it = 0; it < steps; ++it) {
+				SubgridVelocityField field(kc, h, tauc, 5, it*dt, it*dt);
+				for (int p = 0; p < points; ++p) {
+					const double x[3] = {0.71*p, -0.43*p, 0.29*p};
+					field.Velocity(x, mean, nullptr, 1.0, series[std::size_t(it)*points + p].data());
+				}
+			}
+			double integral = 0, r0 = 0;
+			std::vector<double> r(lags + 1, 0.0);
+			for (int l = 0; l <= lags; ++l) {
+				double s = 0;
+				int n = 0;
+				for (int it = 0; it + l < steps; ++it) for (int p = 0; p < points; ++p) {
+					const auto& a = series[std::size_t(it)*points + p];
+					const auto& b2 = series[std::size_t(it + l)*points + p];
+					s += a[0]*b2[0] + a[1]*b2[1] + a[2]*b2[2];
+					++n;
+				}
+				r[l] = s/n;
+			}
+			r0 = r[0];
+			for (int l = 0; l < lags; ++l) integral += 0.5*(r[l] + r[l + 1])/r0*dt;
+			const double want = target(h, false, true);
+			std::printf("  synthetic correlation time at rest: %.4f s, model %.4f s (ratio %.4f)\n", integral, want, integral/want);
+			Check(std::fabs(integral/want - 1) < 0.1, "the synthetic field's integral time is the model's Lagrangian time", std::to_string(integral/want));
+		}
+		// The hold's mean (closed form) against a fine midpoint rule of point values, swept at 4 m/s (to about 100 Hz).
+		{
+			const double t0 = 0.5, t1 = 0.5 + 1.0/60, mean[3] = {0, 4, 0}, normal[3] = {1, 0, 0};
+			SubgridVelocityField held(kc, 0.02, tauc, 9, t0, t1);
+			double worst = 0, scale = 0;
+			for (int p = 0; p < 8; ++p) {
+				const double x[3] = {0.2*p, 1 + 0.1*p, 0.3};
+				double u[3], q[3] = {0, 0, 0};
+				held.Velocity(x, mean, normal, 0.03, u);
+				const int M = 4000;
+				for (int i = 0; i < M; ++i) {
+					const double t = t0 + (i + 0.5)*(t1 - t0)/M;
+					SubgridVelocityField point(kc, 0.02, tauc, 9, t, t);
+					double v[3];
+					point.Velocity(x, mean, normal, 0.03, v);
+					for (int c = 0; c < 3; ++c) q[c] += v[c]/M;
+				}
+				for (int c = 0; c < 3; ++c) { worst = std::max(worst, std::fabs(u[c] - q[c])); scale = std::max(scale, std::fabs(q[c])); }
+			}
+			Check(worst < 1e-4*std::max(scale, 1e-3), "the hold's mean is the mean of the field over the hold", std::to_string(worst) + " of " + std::to_string(scale));
+		}
+	}
+}
 }
 
 int Run()
@@ -1394,9 +1815,16 @@ int Run()
 			{{"density", "density", "kg/m^3", 1}, {"temperature", "temperature", "K", 1}, {"velocity", "velocity", "m/s", 3}},
 			MeshTopologyDigest(4, sheet.indices));
 		PortAdapterContext ctx; ctx.offer = &offer; ctx.accept = &accept;
+		// These checks are of the sampling itself (m3a.11's three channels), so they set `turbulence none`
+		// (adapter version 2's default adds the synthetic sub-grid velocity and a fourth channel: checked below).
+		auto plain = [](const V& params) {
+			V::Members m = params.GetMap();
+			m.emplace_back("turbulence", V::String("none"));
+			return V::MapValue(m);
+		};
 		auto sample = [&](const GridFrame& g, const V& params, FieldFrame& f) {
 			Bytes in; EncodeGrid(g, Budget, in, error);
-			auto adapter = CreatePortAdapter(GasSampleAdapterId, params, ctx, error);
+			auto adapter = CreatePortAdapter(GasSampleAdapterId, plain(params), ctx, error);
 			std::shared_ptr<const Bytes> out;
 			return adapter && adapter->ConvertWithAuxiliary(offer, accept, in, {surface}, NoStatics, out, error) &&
 				DecodeField(*out, Budget, f, error) && f.channels.size() == 3 && f.channels[0].name == "density" &&
@@ -1427,9 +1855,14 @@ int Run()
 		Check(adapter && !adapter->ConvertWithAuxiliary(offer, accept, in, {}, NoStatics, out, error), "gas_sample needs the surface");
 		Check(!CreatePortAdapter(GasSampleAdapterId, V::MapValue({{"normal_coefficient", V::Float(1)}}), ctx, error),
 			"gas_sample has no load coefficients (unknown parameters refused)");
-		Check(adapter && adapter->Fidelity() == "predictive" &&
-			CreatePortAdapter(GasSampleAdapterId, V::MapValue({{"ambient_pressure", V::Float(9e4)}}), ctx, error)->Identity() !=
-			adapter->Identity(), "gas_sample: exact sampling (predictive); its parameters enter the identity");
+		// Version 2: the synthetic turbulence (the default) is a model, so preview; without it the sampling is
+		// exact (predictive) as in m3a.11.
+		auto exactAdapter = CreatePortAdapter(GasSampleAdapterId, plain(V::MapValue({})), ctx, error);
+		Check(adapter && exactAdapter && adapter->Fidelity() == "preview" && exactAdapter->Fidelity() == "predictive" &&
+			CreatePortAdapter(GasSampleAdapterId, plain(V::MapValue({{"ambient_pressure", V::Float(9e4)}})), ctx, error)->Identity() !=
+			exactAdapter->Identity() && exactAdapter->Identity() != adapter->Identity(),
+			"gas_sample: exact sampling (predictive) without the synthetic turbulence; its parameters enter the identity");
+		GasSampleTimeAndTurbulence(offer, accept);
 	}
 	// ---------------------------------------------------------------- contact_reaction
 	{

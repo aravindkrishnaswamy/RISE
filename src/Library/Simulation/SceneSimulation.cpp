@@ -4,6 +4,7 @@
 #include "SimulationWorker.h"
 #include "SimulationParameterSchema.h"
 #include "SimulationGroup.h"
+#include "Cloth/ClothSolver.h"
 
 #include <cstdlib>
 #include <sstream>
@@ -251,6 +252,32 @@ bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSim
 	}
 	for (const auto& c : connections) if (!group.Connect(c, error)) return false;
 	return group.Configure(policy, EmptySceneInputs(), error);
+}
+
+bool SceneCouplingPreflight(const SceneSimulationSpec& spec, const std::vector<SceneSimulationSpec>& specs, std::string& error)
+{
+	std::vector<PortConnection> connections;
+	if (spec.keyword == kSimulationGroupKeyword) {
+		for (const auto& line : TextList(spec.parameters.Find("connect"))) {
+			PortConnection c;
+			if (ParseConnect(line, c, error)) connections.push_back(c);   // a malformed line fails where the group is built
+		}
+	} else for (const auto& line : spec.portSources) {
+		PortConnection c;
+		if (ParsePortSource(line, spec.name, c, error)) connections.push_back(c);
+	}
+	error.clear();
+	for (const auto& c : connections) {
+		if (c.toPort != ClothAirPortName) continue;
+		const SceneSimulationSpec* to = nullptr;
+		for (const auto& s : specs) if (s.name == c.toMember) to = &s;
+		if (!to || to->solverId != ClothSolverId) continue;
+		V parameters;
+		std::string why;
+		if (!SceneSimulationParameters(*to, parameters, why)) continue;   // refused when it is configured
+		if (!ClothAcceptsGas(parameters, why)) return Fail(error, to->name + ": " + why);
+	}
+	return true;
 }
 
 const char* SceneSimulationStateName(SceneSimulationState s)

@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <map>
 
 namespace {
 using namespace RISE::Simulation;
@@ -113,6 +114,66 @@ bool CreateSyntheticUpdraftCache(const std::filesystem::path& dir, std::string& 
 		if (!writer.Append(idx, "volume", idx * desc.interval, payload, error)) return false;
 	}
 	return writer.Seal(error);
+}
+
+// cloth.shell m3a.11 M2 (gas_sample version 2): an unsteady cache with 16 Hz frames: a uniform temperature rising
+// linearly in time (T = 400 + 200 t K) in a sheared updraft (u = (0, 2.5 + 2 x, 0) m/s: |S| = 2 /s), 17^3 samples
+// 0.125 m apart over [-1, 1] x [0, 2] x [-1, 1].
+bool CreateUnsteadyCache(const std::filesystem::path& dir, std::string& error)
+{
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	std::filesystem::create_directories(dir.parent_path(), ec);
+	AddTrustedCacheRoot(dir.parent_path(), error);
+	error.clear();
+	CacheDescription desc;
+	desc.key = std::string(64, 'c');
+	desc.epoch = std::string(64, 'd');
+	desc.producer = "synthetic.unsteady";
+	desc.producerVersion = "v1";
+	desc.firstIndex = 0;
+	desc.count = 15;
+	desc.startTime = 0.0;
+	desc.interval = 1.0/16.0;
+	desc.fidelity = "preview";
+	desc.outputs = {{"volume", "grid.v1", {{"temperature", "K", "f32"}, {"velocity", "m/s", "f32x3"}}}};
+	CacheWriter writer;
+	if (!writer.Begin(dir, desc, "", false, Budget, error)) return false;
+	const unsigned n = 17;
+	const double h = 0.125;
+	for (std::int64_t idx = 0; idx < 15; ++idx) {
+		const double t = static_cast<double>(idx)*desc.interval;
+		GridFrame g;
+		for (int which = 0; which < 2; ++which) {
+			GridChannel c;
+			c.name = which ? "velocity" : "temperature";
+			c.units = which ? "m/s" : "K";
+			c.components = which ? 3 : 1;
+			c.dimensions = {{n, n, n}};
+			c.indexToWorld = {{h, 0, 0, -1.0, 0, h, 0, 0.0, 0, 0, h, -1.0, 0, 0, 0, 1.0}};
+			GridBlock b;
+			b.dimensions = c.dimensions;
+			const std::size_t cells = std::size_t(n)*n*n;
+			b.active.assign((cells + 7)/8, 0xff);
+			if (cells % 8) b.active.back() = static_cast<std::uint8_t>((1u << (cells % 8)) - 1);
+			for (unsigned k = 0; k < n; ++k) for (unsigned j = 0; j < n; ++j) for (unsigned i = 0; i < n; ++i) {
+				const double x = -1.0 + h*i;
+				if (which) { b.values.push_back(FloatBits(0.0f)); b.values.push_back(FloatBits(static_cast<float>(2.5 + 2*x))); b.values.push_back(FloatBits(0.0f)); }
+				else b.values.push_back(FloatBits(static_cast<float>(400 + 200*t)));
+			}
+			c.blocks.push_back(b);
+			g.channels.push_back(c);
+		}
+		Bytes payload;
+		if (!EncodeGrid(g, Budget, payload, error) || !writer.Append(idx, "volume", t, payload, error)) return false;
+	}
+	return writer.Seal(error);
+}
+std::map<std::pair<std::int64_t,std::string>,std::string> Digests(const IReadOnlyCacheSnapshot& s)
+{
+	std::map<std::pair<std::int64_t,std::string>,std::string> out;
+	for (const auto& e : s.Entries()) out[{e.index, e.output}] = e.digest;
+	return out;
 }
 }
 
@@ -262,6 +323,93 @@ int main()
 		Check(inGas > inStill, "the plume's updraft, through gas_sample, lifts the plate banner above its still-air sag");
 		Check(gas.MemberFidelity("banner") == "preview" && gas.Description("banner")->cache.key != calm.Description().cache.key,
 			"the gas link is keyed and the plate model preview");
+	}
+	// cloth.shell m3a.11 M2 (gas_sample version 2) through a group from a cached member: the served gas is the frames
+	// bracketing each macro step's midpoint, interpolated (a uniform T = 400 + 200 t: exactly T at the midpoint), with the
+	// Smagorinsky energy of the cache's shear in its turbulence channel; the bake does not depend on the thread count and
+	// resumes from a group checkpoint byte for byte.
+	{
+		const std::filesystem::path udir = RISE::TestSupport::ScratchPath("rise_plume_banner_unsteady");
+		Check(CreateUnsteadyCache(udir, error), "create the unsteady cache", error);
+		auto unsteady = std::make_shared<CacheSnapshot>();
+		Check(CacheSnapshot::Open(udir, std::size_t(256) << 20, *unsteady, error), "open the unsteady cache", error);
+		auto sheet = [&](unsigned vertices, unsigned threads) {
+			return V::MapValue({{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(vertices)}, {"vertices_v", V::Unsigned(vertices)},
+				{"size_u", V::Float(0.4)}, {"size_v", V::Float(0.4)}, {"origin", Vec(-0.2, 1.0, 0.2)}, {"frames", V::Unsigned(13)},
+				{"material", V::String("silk-lightweight")}, {"threads", V::Unsigned(threads)},
+				{"pins", V::ArrayValue({V::MapValue({{"select", V::String("u0")}}), V::MapValue({{"select", V::String("u1")}})})}});
+		};
+		auto make = [&](SimulationGroup& group, unsigned vertices, unsigned threads, const V& params) {
+			PortConnection c;
+			c.fromMember = "fire"; c.fromPort = "volume"; c.toMember = "banner"; c.toPort = "surface_air";
+			c.adapter = GasSampleAdapterId;
+			c.adapterParameters = params;
+			c.auxiliary = {{"banner", "surface_state"}};
+			return group.AddCachedMember("fire", unsteady, true, error) && group.AddMember("banner", CreateSolver(ClothSolverId, error),
+				sheet(vertices, threads), error) && group.Connect(c, error) && group.Configure(p, EmptySceneInputs(), error);
+		};
+		const double kExpected = SmagorinskySubgridEnergy(0.125, 2.0), dt = 1.0/30;
+		SimulationGroup g1;
+		double worstT = 0, worstK = 0;
+		int served = 0;
+		g1.SetStepObserver([&](double t, const SimulationGroup& grp) {
+			FieldFrame f;
+			std::string e;
+			if (!grp.ServedValue(0) || !DecodeField(*grp.ServedValue(0), Budget, f, e) || f.channels.size() != 4) return;
+			const double mid = t - 0.5*dt;   // the observer sees the step's end
+			for (std::size_t q = 0; q < f.count; ++q) {
+				worstT = std::max(worstT, std::fabs(Float(f.channels[1].values[q]) - (400 + 200*mid)));
+				worstK = std::max(worstK, std::fabs(Float(f.channels[2].values[q]) - kExpected)/kExpected);
+			}
+			++served;
+		});
+		Check(make(g1, 11, 1, V::MapValue({})) && g1.Start(error) && g1.Run(error), "the banner in the unsteady cached gas", error);
+		std::printf("unsteady cache through gas_sample: %d macro steps served; worst temperature error at the midpoint %.2e K, "
+			"worst turbulence error %.2e (k = %.4e m^2/s^2)\n", served, worstT, worstK, kExpected);
+		Check(served >= 12 && worstT < 1e-3, "the group serves the cached gas interpolated to each macro step's midpoint", std::to_string(worstT));
+		Check(served >= 12 && worstK < 1e-5, "the served turbulence is the cache's Smagorinsky energy", std::to_string(worstK));
+		{
+			std::string e;
+			auto synthetic = CreatePortAdapter(GasSampleAdapterId, V::MapValue({}), PortAdapterContext{}, e);
+			auto exact = CreatePortAdapter(GasSampleAdapterId, V::MapValue({{"turbulence", V::String("none")}}), PortAdapterContext{}, e);
+			Check(g1.MemberFidelity("banner") == "preview" && synthetic && synthetic->Fidelity() == "preview" && exact &&
+				exact->Fidelity() == "predictive", "the synthetic turbulence makes the gas link a model (preview); without it exact", e);
+		}
+		// Thread counts (a 25 x 25 banner: the pool splits it) and a group checkpoint after 5 macro steps.
+		SimulationGroup one, four, head, tail;
+		Check(make(one, 25, 1, V::MapValue({})) && one.Start(error) && one.Run(error) &&
+			make(four, 25, 4, V::MapValue({})) && four.Start(error) && four.Run(error), "1 and 4 threads in the unsteady gas", error);
+		Check(Digests(*one.Snapshot("banner")) == Digests(*four.Snapshot("banner")) && one.Snapshot("banner")->EntryCount() == 13,
+			"1 and 4 threads give identical frames in the interpolated, turbulent gas");
+		Bytes state;
+		bool stepped = make(head, 25, 4, V::MapValue({})) && head.Start(error);
+		for (int k = 0; stepped && k < 5; ++k) stepped = head.StepMacro(error);
+		Check(stepped && head.Checkpoint(state, error) && make(tail, 25, 4, V::MapValue({})) && tail.Restore(state, error) && tail.Run(error),
+			"checkpoint the group after 5 macro steps and resume", error);
+		auto a = Digests(*one.Snapshot("banner")), b = Digests(*head.Snapshot("banner")), c = Digests(*tail.Snapshot("banner"));
+		b.insert(c.begin(), c.end());
+		Check(a == b, "a group checkpoint resumes the interpolated, turbulent gas byte for byte");
+		// m3a.11's sample and hold (time_interpolation hold, turbulence none) takes the unbracketed path, unchanged.
+		SimulationGroup held, other;
+		Check(make(held, 11, 1, V::MapValue({{"time_interpolation", V::String("hold")}, {"turbulence", V::String("none")}})) &&
+			held.Start(error) && held.Run(error) && make(other, 11, 1, V::MapValue({{"turbulence", V::String("none")}})) &&
+			other.Start(error) && other.Run(error), "held and interpolated gas without turbulence", error);
+		Check(Digests(*held.Snapshot("banner")) != Digests(*other.Snapshot("banner")) &&
+			held.Description("banner")->cache.key != other.Description("banner")->cache.key &&
+			other.Description("banner")->cache.key != g1.Description("banner")->cache.key,
+			"the time reconstruction and the turbulence change the gas and enter the key");
+		// A cloth that cannot take a gas refuses surface_air at Configure (before any step).
+		SimulationGroup normal;
+		PortConnection cn;
+		cn.fromMember = "fire"; cn.fromPort = "volume"; cn.toMember = "banner"; cn.toPort = "surface_air";
+		cn.adapter = GasSampleAdapterId; cn.auxiliary = {{"banner", "surface_state"}};
+		V::Members np = sheet(11, 1).GetMap();
+		np.emplace_back("air_model", V::String("normal"));
+		Check(normal.AddCachedMember("fire", unsteady, true, error) && normal.AddMember("banner", CreateSolver(ClothSolverId, error),
+			V::MapValue(np), error) && normal.Connect(cn, error) && !normal.Configure(p, EmptySceneInputs(), error) &&
+			error.find("air_model plate") != std::string::npos, "air_model normal refuses surface_air at the group's Configure", error);
+		std::error_code ec;
+		std::filesystem::remove_all(udir, ec);
 	}
 	if (!syntheticDir.empty()) {
 		std::error_code ec;

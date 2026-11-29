@@ -235,6 +235,15 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 		for (auto it = plans.rbegin(); it != plans.rend(); ++it)
 			if (wanted.count(it->spec->name)) for (const auto& u : it->upstream) wanted.insert(u);
 	}
+	// m3a.11: coupling checks that need no upstream cache, before anything is baked.
+	if (command == "bake" || command == "resume")
+		for (const auto& p : plans) {
+			const SceneSimulationSpec& s = *p.spec;
+			const bool relevant = wanted.count(s.name) || (s.keyword == kSimulationGroupKeyword &&
+				[&] { for (const auto& m : SceneGroupLiveMembers(s)) if (wanted.count(m)) return true; return false; }());
+			if (!relevant || (s.keyword != kSimulationGroupKeyword && s.portSources.empty())) continue;
+			if (!SceneCouplingPreflight(s, specs, error)) { err << "rise-sim: " << s.name << ": " << error << "\n"; return WorkerFailed; }
+		}
 	// M5: --expect-key names simulations of this scene; each is checked when it
 	// is planned for its bake, before its cache is touched.
 	for (const auto& e : options.expectKeys)

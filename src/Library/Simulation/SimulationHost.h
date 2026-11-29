@@ -312,6 +312,27 @@ public:
 		(void)auxiliary;
 		return Convert(offer, accept, offered, resolve, accepted, error);
 	}
+	// Time reconstruction (additive, contract Appendix C; cloth.shell m3a.11's gas_sample): an adapter
+	// that answers WantsBracket() true is given, instead of the latest payload, the payloads that
+	// bracket a sample time and the window over which the accepting member holds the result.  For a
+	// connection from a cached member: `before` is the latest entry at or before `time`, `after` the
+	// earliest entry after it (null past the last one); for a live source: `before` is the latest
+	// offer, `after` null.  Times are the source's (a cached member's: group time + its offset).
+	// Defaults keep every other adapter on the latest payload (ConvertWithAuxiliary of `before`).
+	struct Bracket {
+		std::shared_ptr<const Bytes> before, after;
+		double beforeTime = 0, afterTime = 0;
+		double time = 0;                  // the sample time
+		double holdBegin = 0, holdEnd = 0; // the window the accepting member holds the value over
+	};
+	virtual bool WantsBracket() const { return false; }
+	virtual bool ConvertBracketed(const PortDeclaration& offer, const PortDeclaration& accept, const Bracket& bracket,
+		const std::vector<std::shared_ptr<const Bytes>>& auxiliary, const StaticPayloadResolver& resolve,
+		std::shared_ptr<const Bytes>& accepted, std::string& error) const
+	{
+		if (!bracket.before) { error = "nothing to convert"; return false; }
+		return ConvertWithAuxiliary(offer, accept, *bracket.before, auxiliary, resolve, accepted, error);
+	}
 };
 // Process-wide, thread-safe adapter registry; a duplicate id is refused.
 bool RegisterPortAdapter(const std::string& id, std::shared_ptr<const IPortAdapter> adapter, std::string& error);

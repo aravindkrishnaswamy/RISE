@@ -127,9 +127,9 @@ global_medium
 }
 
 #############################################################################################################
-# The pennant: silk chiffon (silk-lightweight at 15 g/m^2), a 0.38 x 0.58 m strip pinned along its lower edge to a rod
-# 1.55 m up over the plume's axis (x = y = 1.04; the tier-8 plume's axis is at 1.057) and stood up in the updraft, leaning 30
-# degrees towards the camera at the start.  The tier-8 flame is taller than tier 6's: gas above 1000 K reaches 1.39 m
+# The pennant: silk chiffon (silk-lightweight at 15 g/m^2), a 0.38 x 0.68 m strip pinned along its lower edge to a rod
+# 1.55 m up, 0.06 m off the plume's axis (x = 1.04, y = 1.10; the tier-8 plume's axis is at 1.057) so the strip stands in the
+# jet's shear, stood up in the updraft, leaning 30 degrees towards the camera at the start.  The tier-8 flame is taller than tier 6's: gas above 1000 K reaches 1.39 m
 # (fire time 3.0 s), so the rod is 0.14 m above it and the silk never meets flame (nothing in the model burns silk).  The
 # plume above the flame is a narrow jet (about 4 m/s on the axis, 0.18 m half-width, 460-540 K at 1.5-2.0 m) that lifts such
 # a sheet several times its weight; a level sheet or one hung from a rod beside the jet is thrown over its rod and then
@@ -140,6 +140,11 @@ global_medium
 # and stays straighter; `substeps 16`, `newton_iterations 100` are the other showcase cloth's settings.  Since cloth.shell
 # m3a.11 the silk takes the fire's gas (`gas_sample` into `surface_air`) and makes its own load with the default plate air
 # model (lift linear in the tilt, broadside drag, skin friction, added mass); it no longer needs `drag_coefficient 0`.
+# gas_sample (version 2) interpolates the 16 Hz fire frames to each 1/60 s step, advected with the gas, and adds a
+# synthetic sub-grid turbulence (both its defaults).  The strip was lengthened from 0.58 m and moved off the axis for
+# more sway and lean (0.096 -> 0.108 m rms, lean 64-89 -> 60-89 degrees); a lighter strip barely changes (the added
+# air mass is about ten times the silk's), and a 0.75 m, 10 g/m^2 strip stopped at 0.35 s in crumpled self-contact.
+# The rod's clearance to gas above 1000 K stays 0.145 m.
 
 cloth_simulation
 {
@@ -147,12 +152,12 @@ cloth_simulation
 	material		silk-lightweight
 	material_density	0.015
 	size_u			0.38
-	size_v			0.58
+	size_v			0.68
 	vertices_u		19		# proof 11
-	vertices_v		31		# proof 17
+	vertices_v		36		# proof 20
 	frames			241
 	frame_rate		60
-	origin			0.85 1.04 1.55
+	origin			0.85 1.10 1.55
 	axis_u			1 0 0
 	axis_v			0 -0.5 0.866
 	gravity			0 0 -9.81

@@ -254,6 +254,8 @@ enum class AirModel { Normal, Plate };
 const char* AirModelName(AirModel a);
 constexpr double StillAirViscosity = 1.789e-5;       // Pa s: ISA dynamic viscosity at 288.15 K
 constexpr double StillAirTemperature = 288.15;       // K: ISA sea level
+constexpr double MaxLiftSlope = 6.283185307179586;   // 1/rad: the thin aerofoil's 2 pi, a flat plate's upper bound (m3a.11)
+constexpr double MaxSkinFriction = 0.1;             // Blasius 1.328 / sqrt(Re) at Re 176 (m3a.11 bound)
 constexpr double SutherlandTemperature = 110.4;      // K: Sutherland's constant for air
 constexpr double FrictionTransitionReynolds = 5e5;   // laminar -> turbulent mean skin friction
 //! Sutherland's law: mu(T) = mu_288 (T/288.15)^(3/2) (288.15 + S)/(T + S).
@@ -392,6 +394,10 @@ public:
 	//! m3a.11: the gas at each vertex for the plate air model (the cloth's surface_air port): density
 	//! kg/m^3, temperature K, velocity m/s (3 per vertex).  Empty: still air (airDensity, airViscosity).
 	std::vector<double> portAirDensity, portAirTemperature, portAirVelocity;
+	//! m3a.11 (gas_sample version 2): the sub-grid kinetic energy (m^2/s^2) the gas carries at each vertex,
+	//! when its `turbulence` channel is present (empty: none).  Held and checkpointed with the gas, not
+	//! read by the air model: a synthetic sub-grid velocity is already part of portAirVelocity.
+	std::vector<double> portAirTurbulence;
 	//! m3a.11: the plate air model acts on this system's steps (Plate, with air, outside the linear model).
 	bool PlateAirActive() const;
 	//! m3a.11 (diagnostics and validation): each vertex's air over a step that starts at (pos, vel), and
