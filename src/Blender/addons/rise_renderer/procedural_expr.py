@@ -518,7 +518,15 @@ def _canonical_output_name(node, out_sock_or_name) -> str:
     bl = getattr(node, "bl_idname", "")
     if getattr(node, "mute", False) or bl in ("ShaderNodeGroup", "NodeGroupInput"):
         return ident or name
-    if bl in ("ShaderNodeTexNoise", "ShaderNodeAttribute", "ShaderNodeTexGradient", "ShaderNodeTexBrick"):
+    if bl in (
+        "ShaderNodeTexNoise",
+        "ShaderNodeAttribute",
+        "ShaderNodeTexGradient",
+        "ShaderNodeTexBrick",
+        "ShaderNodeTexChecker",
+        "ShaderNodeTexWave",
+        "ShaderNodeTexMagic",
+    ):
         if name == "Factor" or ident == "Fac":
             return "Fac"
     return name
@@ -1360,6 +1368,166 @@ class _Compiler:
             mc, mcd = self.eval_input(_input_by_name(node, "Mortar"), "vec3", depth, missing_default=(0.0, 0.0, 0.0))
             col_expr = f"mix(mix({c1}, {c2}, {bvar}.x), {mc}, {bvar}.y)"
             return self._emit_result(key, col_expr, "vec3", max(c1d, c2d, mcd, bd) + 2)
+
+        if bl == "ShaderNodeTexChecker":
+            if output_name not in ("Color", "Fac"):
+                raise _UnsupportedGraph(f"unsupported TexChecker output {output_name}")
+            shared_key = (self._scoped_nid(node), "__checker_fac")
+            if shared_key in self._cache:
+                fvar, _, fd = self._cache[shared_key]
+            else:
+                vec_sock = _input_by_name(node, "Vector")
+                if vec_sock is not None and _live_links(vec_sock):
+                    vec, vd = self.eval_input(vec_sock, "vec3", depth)
+                else:
+                    vec, _, vd = self._generated_coord()
+                scale, sd = self.eval_input(_input_by_name(node, "Scale"), "scalar", depth, missing_default=5.0)
+                p_expr = f"((({vec}) * ({scale}) + vec3(0.000001, 0.000001, 0.000001)) * 0.999999)"
+                pvar, _, pd = self._bind(p_expr, "vec3")
+                s_expr = f"abs(floor({pvar}.x) + floor({pvar}.y) + floor({pvar}.z))"
+                svar, _, s_d = self._bind(s_expr, "scalar")
+                # Exact integer parity matching Cycles kernel/svm/checker.h:
+                # 0 on even sum (Color2), 1 on odd sum (Color1).
+                fac_expr = f"({svar} - 2 * floor({svar} * 0.5))"
+                fvar, _, fd = self._bind(fac_expr, "scalar")
+                self._record_depth(max(vd, sd, pd, s_d) + 2)
+                self._cache[shared_key] = (fvar, "scalar", fd)
+            if output_name == "Fac":
+                return (fvar, "scalar", fd)
+            c1, c1d = self.eval_input(_input_by_name(node, "Color1"), "vec3", depth, missing_default=(0.8, 0.8, 0.8))
+            c2, c2d = self.eval_input(_input_by_name(node, "Color2"), "vec3", depth, missing_default=(0.2, 0.2, 0.2))
+            return self._emit_result(key, f"mix({c2}, {c1}, {fvar})", "vec3", max(c1d, c2d, fd) + 1)
+
+        if bl == "ShaderNodeTexWave":
+            if output_name not in ("Color", "Fac"):
+                raise _UnsupportedGraph(f"unsupported TexWave output {output_name}")
+            shared_key = (self._scoped_nid(node), "__wave_fac")
+            if shared_key in self._cache:
+                wvar, _, wd = self._cache[shared_key]
+            else:
+                wave_type = str(getattr(node, "wave_type", "BANDS"))
+                wave_profile = str(getattr(node, "wave_profile", "SIN"))
+                if wave_type not in ("BANDS", "RINGS") or wave_profile not in ("SIN", "SAW", "TRI"):
+                    raise _UnsupportedGraph(f"unsupported TexWave mode {wave_type}/{wave_profile}")
+                vec_sock = _input_by_name(node, "Vector")
+                if vec_sock is not None and _live_links(vec_sock):
+                    vec, vd = self.eval_input(vec_sock, "vec3", depth)
+                else:
+                    vec, _, vd = self._generated_coord()
+                scale, sd = self.eval_input(_input_by_name(node, "Scale"), "scalar", depth, missing_default=5.0)
+                dist, dd = self.eval_input(_input_by_name(node, "Distortion"), "scalar", depth, missing_default=0.0)
+                detail, detd = self.eval_input(_input_by_name(node, "Detail"), "scalar", depth, missing_default=2.0)
+                det_scale, dsd = self.eval_input(_input_by_name(node, "Detail Scale"), "scalar", depth, missing_default=1.0)
+                det_rough, drd = self.eval_input(_input_by_name(node, "Detail Roughness"), "scalar", depth, missing_default=0.5)
+                phase, phd = self.eval_input(_input_by_name(node, "Phase Offset"), "scalar", depth, missing_default=0.0)
+                pvar, _, pd = self._bind(f"((({vec}) * ({scale}) + vec3(0.000001, 0.000001, 0.000001)) * 0.999999)", "vec3")
+
+                if wave_type == "BANDS":
+                    bdir = str(getattr(node, "bands_direction", "X"))
+                    if bdir == "X":
+                        n_base = f"({pvar}.x * 20)"
+                    elif bdir == "Y":
+                        n_base = f"({pvar}.y * 20)"
+                    elif bdir == "Z":
+                        n_base = f"({pvar}.z * 20)"
+                    elif bdir == "DIAGONAL":
+                        n_base = f"(({pvar}.x + {pvar}.y + {pvar}.z) * 10)"
+                    else:
+                        raise _UnsupportedGraph(f"unsupported TexWave bands_direction {bdir}")
+                else:
+                    rdir = str(getattr(node, "rings_direction", "X"))
+                    if rdir == "X":
+                        n_base = f"(sqrt({pvar}.y * {pvar}.y + {pvar}.z * {pvar}.z) * 20)"
+                    elif rdir == "Y":
+                        n_base = f"(sqrt({pvar}.x * {pvar}.x + {pvar}.z * {pvar}.z) * 20)"
+                    elif rdir == "Z":
+                        n_base = f"(sqrt({pvar}.x * {pvar}.x + {pvar}.y * {pvar}.y) * 20)"
+                    elif rdir == "SPHERICAL":
+                        n_base = f"(sqrt({pvar}.x * {pvar}.x + {pvar}.y * {pvar}.y + {pvar}.z * {pvar}.z) * 20)"
+                    else:
+                        raise _UnsupportedGraph(f"unsupported TexWave rings_direction {rdir}")
+
+                dist_sock = _input_by_name(node, "Distortion")
+                dist_zero = (dist_sock is None or not _live_links(dist_sock)) and abs(_default_scalar(dist_sock, 0.0)) < 1.0e-7
+                if dist_zero:
+                    n_expr = f"({n_base} + ({phase}))"
+                else:
+                    noise_call = (
+                        f"osl_noise_texture(({pvar}) * ({det_scale}), 0, 3, 1, "
+                        f"{detail}, clamp({det_rough}, 0, 1), 2, 0, 1, 0, 1)"
+                    )
+                    n_expr = f"({n_base} + ({phase}) + ({dist}) * (({noise_call}) * 2 - 1))"
+                nvar, _, nd = self._bind(n_expr, "scalar")
+
+                if wave_profile == "SIN":
+                    prof_expr = f"(0.5 + 0.5 * sin({nvar} - 1.57079632679))"
+                elif wave_profile == "SAW":
+                    tvar, _, _ = self._bind(f"({nvar} * 0.15915494309)", "scalar")
+                    prof_expr = f"({tvar} - floor({tvar}))"
+                else:  # TRI
+                    tvar, _, _ = self._bind(f"({nvar} * 0.15915494309)", "scalar")
+                    fvar2, _, _ = self._bind(f"({tvar} - floor({tvar}))", "scalar")
+                    prof_expr = f"(1 - abs(2 * {fvar2} - 1))"
+
+                wvar, _, wd = self._bind(prof_expr, "scalar")
+                self._record_depth(max(vd, sd, dd, detd, dsd, drd, phd, pd, nd) + 2)
+                self._cache[shared_key] = (wvar, "scalar", wd)
+            if output_name == "Fac":
+                return (wvar, "scalar", wd)
+            return self._emit_result(key, f"vec3({wvar}, {wvar}, {wvar})", "vec3", wd + 1)
+
+        if bl == "ShaderNodeTexMagic":
+            if output_name not in ("Color", "Fac"):
+                raise _UnsupportedGraph(f"unsupported TexMagic output {output_name}")
+            shared_key = (self._scoped_nid(node), "__magic_col")
+            if shared_key in self._cache:
+                cvar, _, cd = self._cache[shared_key]
+            else:
+                turb = max(0, min(10, int(getattr(node, "turbulence_depth", 2))))
+                vec_sock = _input_by_name(node, "Vector")
+                if vec_sock is not None and _live_links(vec_sock):
+                    vec, vd = self.eval_input(vec_sock, "vec3", depth)
+                else:
+                    vec, _, vd = self._generated_coord()
+                scale, sd = self.eval_input(_input_by_name(node, "Scale"), "scalar", depth, missing_default=5.0)
+                dist, dd = self.eval_input(_input_by_name(node, "Distortion"), "scalar", depth, missing_default=1.0)
+                pvar, _, pd = self._bind(f"(({vec}) * ({scale}))", "vec3")
+                xvar, _, _ = self._bind(f"sin(({pvar}.x + {pvar}.y + {pvar}.z) * 5)", "scalar")
+                yvar, _, _ = self._bind(f"cos((-{pvar}.x + {pvar}.y - {pvar}.z) * 5)", "scalar")
+                zvar, _, _ = self._bind(f"(-cos((-{pvar}.x - {pvar}.y + {pvar}.z) * 5))", "scalar")
+                dvar, _, _ = self._bind(f"({dist})", "scalar")
+                if turb > 0:
+                    xvar, _, _ = self._bind(f"({xvar} * {dvar})", "scalar")
+                    yvar, _, _ = self._bind(f"({yvar} * {dvar})", "scalar")
+                    zvar, _, _ = self._bind(f"({zvar} * {dvar})", "scalar")
+                    yvar, _, _ = self._bind(f"((-cos({xvar} - {yvar} + {zvar})) * {dvar})", "scalar")
+                    if turb > 1:
+                        xvar, _, _ = self._bind(f"(cos({xvar} - {yvar} - {zvar}) * {dvar})", "scalar")
+                        if turb > 2:
+                            zvar, _, _ = self._bind(f"(sin(-{xvar} - {yvar} - {zvar}) * {dvar})", "scalar")
+                            if turb > 3:
+                                xvar, _, _ = self._bind(f"((-cos(-{xvar} + {yvar} - {zvar})) * {dvar})", "scalar")
+                                if turb > 4:
+                                    yvar, _, _ = self._bind(f"((-sin(-{xvar} + {yvar} + {zvar})) * {dvar})", "scalar")
+                                    if turb > 5:
+                                        yvar, _, _ = self._bind(f"((-cos(-{xvar} + {yvar} + {zvar})) * {dvar})", "scalar")
+                                        if turb > 6:
+                                            zvar, _, _ = self._bind(f"(cos({xvar} + {yvar} + {zvar}) * {dvar})", "scalar")
+                                            if turb > 7:
+                                                xvar, _, _ = self._bind(f"(sin({xvar} + {yvar} - {zvar}) * {dvar})", "scalar")
+                                                if turb > 8:
+                                                    zvar, _, _ = self._bind(f"((-cos(-{xvar} - {yvar} + {zvar})) * {dvar})", "scalar")
+                                                    if turb > 9:
+                                                        yvar, _, _ = self._bind(f"((-sin({xvar} - {yvar} + {zvar})) * {dvar})", "scalar")
+                # Matches Cycles svm_magic: if (dist != 0) { dist *= 2; x/=dist; y/=dist; z/=dist; }
+                inv_d, _, _ = self._bind(f"select(abs({dvar}) > 1e-12, 0.5 / {dvar}, 1)", "scalar")
+                c_expr = f"vec3(0.5 - {xvar} * {inv_d}, 0.5 - {yvar} * {inv_d}, 0.5 - {zvar} * {inv_d})"
+                cvar, _, cd = self._bind(c_expr, "vec3")
+                self._record_depth(max(vd, sd, dd, pd) + 2)
+                self._cache[shared_key] = (cvar, "vec3", cd)
+            if output_name == "Color":
+                return (cvar, "vec3", cd)
+            return self._emit_result(key, f"(({cvar}.x + {cvar}.y + {cvar}.z) * 0.33333333333)", "scalar", cd + 1)
 
         if bl == "ShaderNodeUVMap":
             if getattr(node, "from_instancer", False):

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+import types
 from dataclasses import dataclass, field
 
 import bpy
@@ -89,6 +90,11 @@ MATERIAL_PBR_METALLIC_ROUGHNESS = 3
 MATERIAL_RANDOMWALK_SSS = 4
 # ABI v21 — RISE `mix_material` for native ShaderNodeMixShader trees.
 MATERIAL_MIX = 5
+# ABI v24 — RISE `rough_dielectric_material`, `diffuse_transmission_material`,
+# and energy-preserving Oren-Nayar (`orennayar_material` `model="energy_preserving"`).
+MATERIAL_ROUGH_DIELECTRIC = 6
+MATERIAL_DIFFUSE_TRANSMISSION = 7
+MATERIAL_OREN_NAYAR_EON = 8
 
 # ABI v14 (DL-193, docs/DEBT_LEDGER.md) -- rise_blender_alpha_mode.
 ALPHA_MODE_OPAQUE = 0
@@ -194,6 +200,8 @@ class RenderSettingsData:
     region_right: int = 0
     region_bottom: int = 0
     film_transparent: bool = False
+    # ABI v26: bitmask of requested first-hit AOV passes (`bridge.AOV_*`).
+    aov_mask: int = 0
 
 
 @dataclass
@@ -3305,13 +3313,13 @@ def _export_simple_bsdf_leaf(
         return _add_expression_painter(state, f"{label_prefix}_{suffix}", compiled.expression)
 
     if leaf.kind == "diffuse":
-        diff_rough = _socket_default_float(node, "Roughness", 0.0)
+        diff_rough = _clamp01(_socket_default_float(node, "Roughness", 0.0))
         diff_rough_sock = _node_input(node, "Roughness")
-        if diff_rough > 1e-4 or (diff_rough_sock is not None and diff_rough_sock.is_linked):
-            _warn_once(
-                state,
-                f"RISE approximates Diffuse BSDF Roughness as Lambertian on '{material.name_full}'.",
-            )
+        diff_rough_has_links = bool(
+            diff_rough_sock is not None
+            and diff_rough_sock.is_linked
+            and any(not getattr(lk, "is_muted", False) for lk in diff_rough_sock.links)
+        )
         col = _socket_default_color(node, "Color", (0.8, 0.8, 0.8))
         col_sock = _node_input(node, "Color")
         col_expr = None if _is_direct_simple_image_socket(col_sock) else _leaf_expr("Color", "diff_expr", "vec3")
@@ -3337,12 +3345,165 @@ def _export_simple_bsdf_leaf(
         if norm_gen:
             used_generated = True
         mat_name = _unique_name(state, "mat", label_prefix)
+        # ABI v24: route Roughness > 0 (or linked) to RISE's energy-preserving
+        # Oren-Nayar (EON) instead of dropping Roughness to Lambertian.
+        if diff_rough > 1e-4 or diff_rough_has_links:
+            rough_expr = None if _is_direct_simple_image_socket(diff_rough_sock) else _leaf_expr("Roughness", "diff_rough_expr", "scalar")
+            rough_tex = None if rough_expr is not None else _maybe_resolve_socket_texture(node, "Roughness", None, colorspace_is_data=True)
+            if diff_rough_has_links and rough_expr is None and rough_tex is None:
+                _warn_once(
+                    state,
+                    f"RISE reads Diffuse BSDF Roughness on '{material.name_full}' at its socket default; "
+                    f"the linked graph could not be translated.",
+                )
+            if rough_expr is not None:
+                rough_spec = rough_expr
+            elif rough_tex is not None:
+                rough_spec = _scalar_or_texture_painter(
+                    state, f"{label_prefix}_diff_rough", diff_rough, texture_wrapper=rough_tex
+                )
+            else:
+                rough_spec = f"{diff_rough:.6f}"
+            state.materials.append(MaterialData(
+                name=mat_name,
+                model=MATERIAL_OREN_NAYAR_EON,
+                diffuse_painter_name=col_painter,
+                roughness_painter_name=rough_spec,
+                double_sided=double_sided,
+            ))
+        else:
+            state.materials.append(MaterialData(
+                name=mat_name,
+                model=MATERIAL_LAMBERT,
+                diffuse_painter_name=col_painter,
+                double_sided=double_sided,
+            ))
+        return (mat_name, mod_name, used_generated, mesh_attrs)
+
+    if leaf.kind == "translucent":
+        # ABI v24: ShaderNodeBsdfTranslucent -> RISE `diffuse_transmission_material`
+        # (pure diffuse transmission: reflectance="none", transmittance=Color).
+        col = _socket_default_color(node, "Color", (0.8, 0.8, 0.8))
+        col_sock = _node_input(node, "Color")
+        col_expr = None if _is_direct_simple_image_socket(col_sock) else _leaf_expr("Color", "trans_expr", "vec3")
+        col_tex = None if col_expr is not None else _maybe_resolve_socket_texture(node, "Color", None, colorspace_is_data=False)
+        if col_tex is None and col_expr is None and col_sock is not None and any(
+            not getattr(lk, "is_muted", False) for lk in col_sock.links
+        ):
+            _warn_once(
+                state,
+                f"RISE could not translate the linked Translucent Color on '{material.name_full}'; using its default value.",
+            )
+        col_painter = col_expr if col_expr is not None else _color_or_texture_painter(
+            state, f"{label_prefix}_trans", col, texture_wrapper=col_tex
+        )
+        norm_gen = []
+        mod_name = _direct_normal_modifier_for_node(
+            material, node, state,
+            bbox_min=bbox_min, bbox_max=bbox_max,
+            material_pass_index=material_pass_index,
+            used_generated_out=norm_gen, mesh_attrs_out=mesh_attrs,
+            attr_types=attr_types,
+        )
+        if norm_gen:
+            used_generated = True
+        mat_name = _unique_name(state, "mat", label_prefix)
         state.materials.append(MaterialData(
             name=mat_name,
-            model=MATERIAL_LAMBERT,
-            diffuse_painter_name=col_painter,
+            model=MATERIAL_DIFFUSE_TRANSMISSION,
+            diffuse_painter_name="none",
+            tau_painter_name=col_painter,
             double_sided=double_sided,
         ))
+        return (mat_name, mod_name, used_generated, mesh_attrs)
+
+    if leaf.kind == "glass":
+        # ABI v24: standalone ShaderNodeBsdfGlass -> RoughDielectricMaterial
+        # when rough & uncolored white, else DielectricMaterial.
+        col = _socket_default_color(node, "Color", (1.0, 1.0, 1.0))
+        col_sock = _node_input(node, "Color")
+        col_expr = None if _is_direct_simple_image_socket(col_sock) else _leaf_expr("Color", "glass_col_expr", "vec3")
+        col_tex = None if col_expr is not None else _maybe_resolve_socket_texture(node, "Color", None, colorspace_is_data=False)
+        col_has_links = bool(col_sock is not None and col_sock.is_linked and any(not getattr(lk, "is_muted", False) for lk in col_sock.links))
+        if col_has_links and col_expr is None and col_tex is None:
+            _warn_once(
+                state,
+                f"RISE reads Glass BSDF Color on '{material.name_full}' at its socket default; "
+                f"the linked graph could not be translated.",
+            )
+        distribution = str(getattr(node, "distribution", "MULTI_GGX"))
+        if distribution == "SHARP":
+            rough = 0.0
+            rough_expr = None
+            rough_tex = None
+            rough_is_driven = False
+        else:
+            rough = _clamp01(_socket_default_float(node, "Roughness", 0.0))
+            rough_sock = _node_input(node, "Roughness")
+            rough_expr = None if _is_direct_simple_image_socket(rough_sock) else _leaf_expr("Roughness", "glass_rough_expr", "scalar")
+            rough_tex = None if rough_expr is not None else _maybe_resolve_socket_texture(node, "Roughness", None, colorspace_is_data=True)
+            rough_has_links = bool(rough_sock is not None and rough_sock.is_linked and any(not getattr(lk, "is_muted", False) for lk in rough_sock.links))
+            if rough_has_links and rough_expr is None and rough_tex is None:
+                _warn_once(
+                    state,
+                    f"RISE reads Glass BSDF Roughness on '{material.name_full}' at its socket default; "
+                    f"the linked graph could not be translated.",
+                )
+            rough_is_driven = (rough_expr is not None) or (rough_tex is not None)
+        ior_sock = _node_input(node, "IOR")
+        if ior_sock is not None and ior_sock.is_linked and any(not getattr(lk, "is_muted", False) for lk in ior_sock.links):
+            _warn_once(
+                state,
+                f"RISE currently ignores linked Glass BSDF IOR on '{material.name_full}'; using the uniform value.",
+            )
+        ior_val = max(1.0, float(_socket_default_float(node, "IOR", 1.45)))
+        ior_inline = f"{ior_val:.6f}"
+        norm_gen = []
+        mod_name = _direct_normal_modifier_for_node(
+            material, node, state,
+            bbox_min=bbox_min, bbox_max=bbox_max,
+            material_pass_index=material_pass_index,
+            used_generated_out=norm_gen, mesh_attrs_out=mesh_attrs,
+            attr_types=attr_types,
+        )
+        if norm_gen:
+            used_generated = True
+        mat_name = _unique_name(state, "mat", label_prefix)
+        is_uncolored = (col_expr is None) and (col_tex is None) and all(c >= 0.99 for c in col)
+        if is_uncolored and (rough_is_driven or rough > 1.0e-4):
+            if rough_expr is not None:
+                alpha_spec = rough_expr
+            elif rough_tex is not None:
+                alpha_spec = _scalar_or_texture_painter(
+                    state, f"{label_prefix}_glass_rough", rough, texture_wrapper=rough_tex
+                )
+            else:
+                alpha_val = max(1.0e-4, min(1.0, rough * rough))
+                alpha_spec = f"{alpha_val:.6f}"
+            state.materials.append(MaterialData(
+                name=mat_name,
+                model=MATERIAL_ROUGH_DIELECTRIC,
+                ior_painter_name=ior_inline,
+                alpha_x_painter_name=alpha_spec,
+                alpha_y_painter_name=alpha_spec,
+                double_sided=double_sided,
+            ))
+        else:
+            if col_expr is not None:
+                tau_spec = col_expr
+            elif col_tex is not None:
+                tau_spec = _color_or_texture_painter(state, f"{label_prefix}_glass_tau", col, texture_wrapper=col_tex)
+            else:
+                tau_spec = f"{col[0]:.6f} {col[1]:.6f} {col[2]:.6f}"
+            scatter_val = 1.0e6 if rough < 1.0e-4 else max(1.0, min(1.0e6, 1.0 / (rough * rough) - 1.0))
+            state.materials.append(MaterialData(
+                name=mat_name,
+                model=MATERIAL_DIELECTRIC,
+                tau_painter_name=tau_spec,
+                ior_painter_name=ior_inline,
+                scatter_painter_name=f"{scatter_val:.6f}",
+                double_sided=double_sided,
+            ))
         return (mat_name, mod_name, used_generated, mesh_attrs)
 
     if leaf.kind == "glossy":
@@ -4594,34 +4755,63 @@ def _export_principled_binding(
         # random refraction, which scrambled every camera ray and
         # produced a dark "ripples" surface where Cycles cleanly
         # showed the pebbles below.
-        if roughness < 1.0e-4:
-            scatter_value = 1.0e6   # essentially delta (sharp glass)
-        else:
-            # GGX-to-Phong-ish conversion: n = 1/α² - 1 with α = roughness.
-            # Caps at 1.0e6 to match the production-scene convention
-            # and avoid overflow / under-precision in the acos branch.
-            scatter_value = max(1.0, min(1.0e6, 1.0 / (roughness * roughness) - 1.0))
-        scatter_inline = f"{scatter_value:.6f}"
-
-        payload = MaterialData(
-            name=_unique_name(state, "mat", label_prefix),
-            model=MATERIAL_DIELECTRIC,
-            tau_painter_name=tau_spec,
-            ior_painter_name=ior_inline,
-            scatter_painter_name=scatter_inline,
-            emission_painter_name=emission_painter,
-            double_sided=double_sided,
-            # ABI v18: the film is a one-layer AR coating on the
-            # dielectric interface; dispersion turns `ior` into a
-            # Cauchy curve pinned at n(587.6 nm) = IOR.
-            thin_film_thickness=thin_film_thickness_value,
-            thin_film_ior=thin_film_ior_value,
-            dispersion_abbe=dispersion_abbe_value,
-            alpha=alpha_value,
-            alpha_texture_painter_name=alpha_texture_painter,
-            alpha_mode=alpha_mode_value,
-            alpha_threshold=alpha_threshold_value,
+        roughness_is_driven = ("Roughness" in translated_sockets) or (roughness_texture is not None)
+        is_uncolored_glass = (
+            base_expr is None
+            and base_color_texture is None
+            and all(c * transmission_value >= 0.99 for c in base_color)
         )
+        if thin_film_thickness_value <= 0.0 and is_uncolored_glass and (roughness_is_driven or roughness > 1.0e-4):
+            # ABI v24: true GGX microfacet rough dielectric with reciprocal
+            # multiscatter energy compensation (replaces Phong scatter approx).
+            if roughness_is_driven:
+                alpha_spec = roughness_painter
+            else:
+                alpha_val = max(1.0e-4, min(1.0, roughness * roughness))
+                alpha_spec = f"{alpha_val:.6f}"
+            payload = MaterialData(
+                name=_unique_name(state, "mat", label_prefix),
+                model=MATERIAL_ROUGH_DIELECTRIC,
+                ior_painter_name=ior_inline,
+                alpha_x_painter_name=alpha_spec,
+                alpha_y_painter_name=alpha_spec,
+                emission_painter_name=emission_painter,
+                double_sided=double_sided,
+                dispersion_abbe=dispersion_abbe_value,
+                alpha=alpha_value,
+                alpha_texture_painter_name=alpha_texture_painter,
+                alpha_mode=alpha_mode_value,
+                alpha_threshold=alpha_threshold_value,
+            )
+        else:
+            if roughness < 1.0e-4:
+                scatter_value = 1.0e6   # essentially delta (sharp glass)
+            else:
+                # GGX-to-Phong-ish conversion: n = 1/α² - 1 with α = roughness.
+                # Caps at 1.0e6 to match the production-scene convention
+                # and avoid overflow / under-precision in the acos branch.
+                scatter_value = max(1.0, min(1.0e6, 1.0 / (roughness * roughness) - 1.0))
+            scatter_inline = f"{scatter_value:.6f}"
+
+            payload = MaterialData(
+                name=_unique_name(state, "mat", label_prefix),
+                model=MATERIAL_DIELECTRIC,
+                tau_painter_name=tau_spec,
+                ior_painter_name=ior_inline,
+                scatter_painter_name=scatter_inline,
+                emission_painter_name=emission_painter,
+                double_sided=double_sided,
+                # ABI v18: the film is a one-layer AR coating on the
+                # dielectric interface; dispersion turns `ior` into a
+                # Cauchy curve pinned at n(587.6 nm) = IOR.
+                thin_film_thickness=thin_film_thickness_value,
+                thin_film_ior=thin_film_ior_value,
+                dispersion_abbe=dispersion_abbe_value,
+                alpha=alpha_value,
+                alpha_texture_painter_name=alpha_texture_painter,
+                alpha_mode=alpha_mode_value,
+                alpha_threshold=alpha_threshold_value,
+            )
     elif subsurface_heavy:
         # Subsurface -> randomwalk_sss_material, a SEPARATE model (see
         # MATERIAL_RANDOMWALK_SSS's own comment above) -- replaces the
@@ -5306,7 +5496,30 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
         raise RuntimeError("The RISE renderer requires an active scene camera.")
 
     camera_data = camera_object.data
-    if camera_data.type not in {"PERSP", "ORTHO"}:
+    projection_type = 0
+    fisheye_fov_radians = math.pi
+    if camera_data.type == "ORTHO":
+        projection_type = 1
+    elif camera_data.type == "PANO":
+        pano_type = str(getattr(camera_data, "panorama_type", "FISHEYE_EQUISOLID"))
+        if pano_type in {"FISHEYE_EQUISOLID", "FISHEYE_EQUIDISTANT", "FISHEYE_LENS_POLYNOMIAL"}:
+            projection_type = 2
+            raw_fov = float(getattr(camera_data, "fisheye_fov", math.pi))
+            if not math.isfinite(raw_fov) or raw_fov <= 0.0:
+                raw_fov = math.pi
+            elif raw_fov > math.pi + 1.0e-3:
+                _warn_once(
+                    state,
+                    f"RISE fisheye camera supports up to 180 deg FOV; clamping '{camera_object.name}' "
+                    f"({math.degrees(raw_fov):.1f} deg) to 180 deg.",
+                )
+            fisheye_fov_radians = max(1.0e-3, min(math.pi, raw_fov))
+        else:
+            _warn_once(
+                state,
+                f"Panoramic camera mode '{pano_type}' is not supported directly; falling back to a perspective camera.",
+            )
+    elif camera_data.type != "PERSP":
         _warn_once(
             state,
             f"Camera type '{camera_data.type}' is not supported directly; falling back to a perspective camera.",
@@ -5316,8 +5529,6 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
     location = matrix_world.translation
     forward = (-matrix_world.col[2].to_3d()).normalized()
     up = matrix_world.col[1].to_3d().normalized()
-
-    projection_type = 1 if camera_data.type == "ORTHO" else 0
 
     # Derive the vertical FOV from Blender's actual view-frame.
     # `camera_data.angle_y` only describes the *sensor*-based vertical
@@ -5336,10 +5547,9 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
     # producing a FOV that's too wide by the shift amount (lone-monk
     # has shift_y = 0.071 → 64° instead of the correct 56°).  Use
     # `(max_y - min_y) / 2` instead so the half-height is centred on
-    # the actual viewport mid-line regardless of lens-shift.  RISE's
-    # ``AddPinholeCamera`` doesn't currently honour the principal-
-    # point offset itself; the resulting render will still be a few
-    # pixels off-centre vs Cycles, but the FOV is now correct.
+    # the actual viewport mid-line regardless of lens-shift.  Since
+    # ABI v25 the native bridge also honours `shift_x`/`shift_y` on
+    # non-DOF perspective cameras via a pinhole-aperture thinlens.
     if projection_type == 0:
         try:
             frame = camera_data.view_frame(scene=bpy.context.scene)
@@ -5352,6 +5562,8 @@ def _camera_payload(camera_object, render_settings: RenderSettingsData, state: _
         half_height = (max(ys) - min(ys)) * 0.5
         depth = max(abs(frame[0].z), 1e-8)
         fov_y_radians = 2.0 * math.atan(half_height / depth)
+    elif projection_type == 2:
+        fov_y_radians = fisheye_fov_radians
     else:
         fov_y_radians = float(getattr(camera_data, "angle_y", 0.78539816339))
 
@@ -6998,13 +7210,97 @@ def _cycles_object_random(name: str, is_instance: bool, random_id: int) -> float
     return float(struct.unpack("<f", struct.pack("<f", f_rid * inv_u32))[0])
 
 
-def export_scene(depsgraph) -> tuple[SceneData, RenderSettingsData]:
+def export_viewport_camera(region, rv3d, space_data, scene, width: int | None = None, height: int | None = None) -> CameraData:
+    """Build a ``CameraData`` matching Blender's 3D Viewport ``region_3d``.
+
+    Supports ``PERSP``, ``ORTHO``, and ``CAMERA`` viewport perspectives so
+    ``RISEBlenderRenderEngine.view_draw`` tracks interactive orbiting, panning,
+    zooming, and camera-view framing without re-exporting the scene.
+    """
+    w = max(1, int(width if width is not None else getattr(region, "width", 1)))
+    h = max(1, int(height if height is not None else getattr(region, "height", 1)))
+    view_perspective = str(getattr(rv3d, "view_perspective", "PERSP"))
+
+    if view_perspective == "CAMERA" and getattr(scene, "camera", None) is not None:
+        rs = types.SimpleNamespace(width=w, height=h, pixel_aspect=1.0)
+        return _camera_payload(scene.camera, rs, _ExportState())
+
+    cam_matrix = rv3d.view_matrix.inverted()
+    location = cam_matrix.translation
+    forward = (-cam_matrix.col[2].to_3d()).normalized()
+    up = cam_matrix.col[1].to_3d().normalized()
+
+    clip_start = max(0.0, float(getattr(space_data, "clip_start", 0.0)))
+    lens = max(1.0, float(getattr(space_data, "lens", 50.0)))
+    sensor_w = 72.0  # Blender 3D View uses a 72mm virtual sensor width (2x36mm).
+    sensor_h = sensor_w * (float(h) / float(w))
+
+    if view_perspective == "ORTHO":
+        projection_type = 1
+        view_dist = max(1.0e-4, float(getattr(rv3d, "view_distance", 10.0)))
+        ortho_scale = view_dist * (sensor_w / lens)
+        fov_y = 0.78539816339
+    else:
+        projection_type = 0
+        ortho_scale = 1.0
+        # Blender's 3D Viewport fits horizontally against the 72mm virtual sensor
+        # when landscape and vertically when portrait (same AUTO fit rule).
+        if w >= h:
+            eff_h = sensor_w * (float(h) / float(w))
+        else:
+            eff_h = sensor_w
+        fov_y = 2.0 * math.atan(eff_h / (2.0 * lens))
+
+    return CameraData(
+        projection_type=projection_type,
+        location=(float(location.x), float(location.y), float(location.z)),
+        forward=(float(forward.x), float(forward.y), float(forward.z)),
+        up=(float(up.x), float(up.y), float(up.z)),
+        fov_y_radians=fov_y,
+        ortho_scale=ortho_scale,
+        width=w,
+        height=h,
+        pixel_aspect=1.0,
+        shift_x=0.0,
+        shift_y=0.0,
+        focal_length_mm=lens,
+        sensor_width_mm=sensor_w,
+        sensor_height_mm=sensor_h,
+        sensor_fit_vertical=0 if w >= h else 1,
+        use_dof=0,
+        fstop=0.0,
+        focus_distance=0.0,
+        aperture_blades=0,
+        aperture_rotation_radians=0.0,
+        aperture_ratio=1.0,
+        iso=0.0,
+        scene_unit_meters=1.0,
+        clip_start=clip_start,
+    )
+
+
+def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[SceneData, RenderSettingsData]:
     scene = depsgraph.scene
     render_settings = build_render_settings(scene)
     state = _ExportState()
 
     camera_object = scene.camera.evaluated_get(depsgraph) if scene.camera else None
-    camera = _camera_payload(camera_object, render_settings, state)
+    if camera_object is None and allow_missing_camera:
+        camera = CameraData(
+            projection_type=0,
+            location=(0.0, -5.0, 0.0),
+            forward=(0.0, 1.0, 0.0),
+            up=(0.0, 0.0, 1.0),
+            fov_y_radians=0.78539816339,
+            ortho_scale=1.0,
+            width=max(1, int(render_settings.width)),
+            height=max(1, int(render_settings.height)),
+            pixel_aspect=1.0,
+            shift_x=0.0,
+            shift_y=0.0,
+        )
+    else:
+        camera = _camera_payload(camera_object, render_settings, state)
 
     mesh_instances = []
     lights: list[LightData] = []

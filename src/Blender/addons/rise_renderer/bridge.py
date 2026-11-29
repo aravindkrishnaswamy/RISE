@@ -6,7 +6,11 @@ import sys
 from dataclasses import dataclass, field
 
 
-_EXPECTED_API_VERSION = 23
+_EXPECTED_API_VERSION = 27
+
+AOV_DEPTH = 1 << 0
+AOV_NORMAL = 1 << 1
+AOV_ALBEDO = 1 << 2
 
 # Hair colour tiers -- must match `enum rise_blender_hair_tier` in
 # rise_blender_bridge.h.  The exporter's HairMaterialData.tier is the
@@ -23,6 +27,11 @@ _HAIR_TIER_BY_NAME = {
 
 
 class BridgeError(RuntimeError):
+    pass
+
+
+class BridgeBusyError(BridgeError):
+    """Raised when a non-blocking viewport call finds the RISE engine busy."""
     pass
 
 
@@ -49,6 +58,10 @@ class RenderImage:
     # image (e.g. one groom whose .hair file went missing).  engine.py
     # reports these as Blender WARNINGs, alongside the exporter's own.
     warnings: list[str] = field(default_factory=list)
+    # ABI v26: optional first-hit AOV planes (top-down row order).
+    aov_depth: list[float] | None = None
+    aov_normal: list[float] | None = None
+    aov_albedo: list[float] | None = None
 
 
 class _Camera(ctypes.Structure):
@@ -413,6 +426,8 @@ class _RenderSettings(ctypes.Structure):
         ("region_right", ctypes.c_uint32),
         ("region_bottom", ctypes.c_uint32),
         ("film_transparent", ctypes.c_int),
+        # ABI v26 -- bitmask of requested first-hit AOV passes.
+        ("aov_mask", ctypes.c_uint32),
     ]
 
 
@@ -471,6 +486,10 @@ class _RenderResult(ctypes.Structure):
         # ABI v9 — newline-separated non-fatal warnings from a render
         # that still succeeded.
         ("warnings", ctypes.c_char * 2048),
+        # ABI v26 — optional first-hit AOV planes.
+        ("aov_depth", ctypes.POINTER(ctypes.c_float)),
+        ("aov_normal", ctypes.POINTER(ctypes.c_float)),
+        ("aov_albedo", ctypes.POINTER(ctypes.c_float)),
     ]
 
 
@@ -632,6 +651,24 @@ def _load_library(preferred_path: str | None = None):
     library.rise_blender_render_scene_ex.restype = ctypes.c_int
     library.rise_blender_free_render_result.argtypes = [ctypes.POINTER(_RenderResult)]
     library.rise_blender_free_render_result.restype = None
+    library.rise_blender_viewport_create.argtypes = [
+        ctypes.POINTER(_Scene),
+        ctypes.POINTER(_RenderSettings),
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_viewport_create.restype = ctypes.c_void_p
+    library.rise_blender_viewport_render.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_Camera),
+        ctypes.c_int,
+        ctypes.POINTER(_RenderResult),
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_viewport_render.restype = ctypes.c_int
+    library.rise_blender_viewport_destroy.argtypes = [ctypes.c_void_p]
+    library.rise_blender_viewport_destroy.restype = None
     library.rise_blender_shutdown.argtypes = []
     library.rise_blender_shutdown.restype = None
 
@@ -1137,6 +1174,7 @@ class _SceneHandle:
         payload.region_right = int(getattr(settings, "region_right", 0))
         payload.region_bottom = int(getattr(settings, "region_bottom", 0))
         payload.film_transparent = int(bool(getattr(settings, "film_transparent", False)))
+        payload.aov_mask = int(getattr(settings, "aov_mask", 0))
         return payload
 
 
@@ -1253,15 +1291,102 @@ def render_scene(
 
         array_type = ctypes.c_float * value_count
         rgba = list(ctypes.cast(result.rgba, ctypes.POINTER(array_type)).contents)
+        pixel_count = int(result.width) * int(result.height)
+        aov_depth = None
+        if result.aov_depth and pixel_count > 0:
+            aov_depth = list(ctypes.cast(result.aov_depth, ctypes.POINTER(ctypes.c_float * pixel_count)).contents)
+        aov_normal = None
+        if result.aov_normal and pixel_count > 0:
+            aov_normal = list(ctypes.cast(result.aov_normal, ctypes.POINTER(ctypes.c_float * (pixel_count * 3))).contents)
+        aov_albedo = None
+        if result.aov_albedo and pixel_count > 0:
+            aov_albedo = list(ctypes.cast(result.aov_albedo, ctypes.POINTER(ctypes.c_float * (pixel_count * 3))).contents)
         return RenderImage(
             width=int(result.width), height=int(result.height), rgba=rgba,
             is_auto=bool(result.is_auto),
             resolved_integrator=result.resolved_integrator.decode("utf-8", "replace"),
             resolve_reason=result.resolve_reason.decode("utf-8", "replace"),
             warnings=warnings,
+            aov_depth=aov_depth,
+            aov_normal=aov_normal,
+            aov_albedo=aov_albedo,
         )
     finally:
         library.rise_blender_free_render_result(ctypes.byref(result))
+
+
+class ViewportSession:
+    """Persistent native RISE viewport session (ABI v27).
+
+    Builds the RISE scene and TLAS once via ``rise_blender_viewport_create``
+    and renders arbitrary viewport camera poses via ``render()`` without
+    re-exporting meshes or materials.
+    """
+
+    def __init__(self, scene_data, render_settings, bridge_path: str | None = None):
+        self._library = _load_library(bridge_path)
+        self._session = None
+        handle = _SceneHandle(scene_data, render_settings)
+        error_buffer = ctypes.create_string_buffer(2048)
+        session = self._library.rise_blender_viewport_create(
+            ctypes.byref(handle.scene),
+            ctypes.byref(handle.settings),
+            error_buffer,
+            len(error_buffer),
+        )
+        if not session:
+            message = _decode_error(error_buffer) or "Failed to create RISE viewport session."
+            if "engine busy" in message.lower():
+                raise BridgeBusyError(message)
+            raise BridgeError(message)
+        self._session = session
+
+    def render(self, camera_data, *, use_polish: bool = False) -> RenderImage:
+        if not self._session:
+            raise BridgeError("RISE viewport session has been closed.")
+        camera = _SceneHandle._marshal_camera(None, camera_data)
+        result = _RenderResult()
+        error_buffer = ctypes.create_string_buffer(2048)
+        ok = self._library.rise_blender_viewport_render(
+            self._session,
+            ctypes.byref(camera),
+            1 if use_polish else 0,
+            ctypes.byref(result),
+            error_buffer,
+            len(error_buffer),
+        )
+        if not ok:
+            message = _decode_error(error_buffer) or "RISE viewport render failed."
+            if "engine busy" in message.lower():
+                raise BridgeBusyError(message)
+            raise BridgeError(message)
+        try:
+            warnings = _decode_bridge_warnings(result)
+            value_count = int(result.width) * int(result.height) * 4
+            if value_count == 0 or not result.rgba:
+                return RenderImage(width=0, height=0, rgba=[], warnings=warnings)
+            array_type = ctypes.c_float * value_count
+            rgba = list(ctypes.cast(result.rgba, ctypes.POINTER(array_type)).contents)
+            return RenderImage(
+                width=int(result.width),
+                height=int(result.height),
+                rgba=rgba,
+                warnings=warnings,
+            )
+        finally:
+            self._library.rise_blender_free_render_result(ctypes.byref(result))
+
+    def close(self):
+        session = self._session
+        self._session = None
+        if session and self._library is not None:
+            self._library.rise_blender_viewport_destroy(session)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def shutdown():

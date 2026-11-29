@@ -25,6 +25,7 @@
 #include <Interfaces/ILog.h>
 #include <Interfaces/IJobPriv.h>
 #include <Interfaces/IRasterizer.h>
+#include <Interfaces/IRasterizerOutput.h>
 #include <Interfaces/IJobRasterizerOutput.h>
 #include <Interfaces/ILightManager.h>
 #include <Interfaces/IMaterialManager.h>
@@ -35,9 +36,13 @@
 #include <Interfaces/IPhaseFunction.h>
 #include <Interfaces/IScalarPainter.h>
 #include <Interfaces/IScalarPainterManager.h>
+#include <Interfaces/IScenePriv.h>
+#include <Interfaces/IShaderManager.h>
 #include <Interfaces/ITriangleMeshGeometry.h>
 #include <Interfaces/IProgressCallback.h>
 #include <Managers/GenericManager.h>
+#include <Rendering/AOVBuffers.h>
+#include <Rendering/InteractivePelRasterizer.h>
 #include <Shaders/AdvancedShaderWiring.h>
 #include <Utilities/AdaptiveSamplingConfig.h>
 #include <Utilities/Math3D/Math3D.h>
@@ -975,22 +980,50 @@ namespace
 			return true;
 		}
 
-		// Realistic-camera dispatch (ABI v7): when Blender's DOF is
-		// enabled on the camera data, route through AddThinlensCamera
-		// so focal length / sensor size / fstop / focus distance /
-		// aperture blades / anamorphic squeeze / tilt-shift all apply.
-		// Otherwise the pinhole path preserves the v6 behaviour bit-
-		// identically — fov_y already encodes (focal, sensor) for
-		// the simple optical model.
-		//
-		// ISO / fstop / shift can ALSO drive the pinhole path: when
-		// iso > 0 we forward iso + fstop into AddPinholeCamera for
-		// the EV-compensation pipeline (Landing 5), so users who
-		// want physical exposure without DOF still get it.  The
-		// shift_x/shift_y mm-conversion uses sensor_width as the
-		// reference dimension (Blender stores shift as a fraction
-		// of the sensor dimension, regardless of sensor_fit).
-		const bool use_thinlens = ( camera.use_dof != 0 );
+		if( camera.projection_type == RISE_BLENDER_CAMERA_FISHEYE ) {
+			const double clamped_fov = std::max(
+				1.0e-3,
+				std::min( RISE::PI, double( camera.fov_y_radians > 0.0f ? camera.fov_y_radians : float( RISE::PI ) ) ) );
+			const double scale = std::max( 1.0e-4, std::min( 2.0, 2.0 * std::sin( 0.5 * clamped_fov ) ) );
+			if( !job.AddFisheyeCamera(
+				"default",
+				location,
+				lookat,
+				up,
+				0.0,
+				0.0,
+				0.0,
+				orientation,
+				target_orientation,
+				scale ) )
+			{
+				write_error( error_message, error_message_size, "Failed to configure the fisheye camera" );
+				return false;
+			}
+
+			if( camera.clip_start > 0.0f ) {
+				job.SetCameraNearClip( "default", double( camera.clip_start ) );
+			}
+			return true;
+		}
+
+		// Realistic-camera dispatch (ABI v7 + v25):
+		//   1. When Blender's DOF is enabled (`use_dof != 0`), route through
+		//      AddThinlensCamera with full optical DOF + lens shift.
+		//   2. ABI v25: when `use_dof == 0` but non-zero principal-point lens
+		//      shift (`shift_x` / `shift_y`) is authored with valid focal/sensor
+		//      dimensions, route through AddThinlensCamera with a pinhole-sized
+		//      aperture (`fstop = 1e6`) so architectural / tilt-shift framing
+		//      matches Cycles without introducing blur.
+		//   3. Otherwise take the pinhole path bit-identically.
+		const bool has_lens_shift =
+			std::isfinite( camera.shift_x ) && std::isfinite( camera.shift_y ) &&
+			( std::fabs( camera.shift_x ) > 1.0e-6f || std::fabs( camera.shift_y ) > 1.0e-6f ) &&
+			std::isfinite( camera.focal_length_mm ) && camera.focal_length_mm > 0.0f &&
+			std::isfinite( camera.sensor_width_mm ) && camera.sensor_width_mm > 0.0f &&
+			std::isfinite( camera.sensor_height_mm ) && camera.sensor_height_mm > 0.0f;
+		const bool use_thinlens = ( camera.use_dof != 0 ) || has_lens_shift;
+		const bool pinhole_shift_mode = ( camera.use_dof == 0 ) && has_lens_shift;
 		const double scene_unit_meters =
 			( camera.scene_unit_meters > 0.0f )
 				? double( camera.scene_unit_meters )
@@ -1053,6 +1086,21 @@ namespace
 					? double( camera.aperture_ratio )
 					: 1.0;
 
+			const double effective_fstop = pinhole_shift_mode
+				? 1.0e6
+				: double( camera.fstop );
+			const double focal_scene_units =
+				double( camera.focal_length_mm ) * ( 0.001 / scene_unit_meters );
+			const double effective_focus_distance = pinhole_shift_mode
+				? std::max( 1.0e4, 1.0e6 * focal_scene_units )
+				: double( camera.focus_distance );
+			const unsigned int effective_blades = pinhole_shift_mode
+				? 0u
+				: static_cast<unsigned int>( camera.aperture_blades < 0 ? 0 : camera.aperture_blades );
+			const double effective_aperture_ratio = pinhole_shift_mode
+				? 1.0
+				: aperture_ratio;
+
 			if( !job.AddThinlensCamera(
 				"default",
 				location,
@@ -1060,22 +1108,22 @@ namespace
 				up,
 				sensor_size_mm,
 				double( camera.focal_length_mm ),
-				double( camera.fstop ),
-				double( camera.focus_distance ),
+				effective_fstop,
+				effective_focus_distance,
 				scene_unit_meters,
 				0.0,	// exposure (Cycles has no native shutter time → 0)
 				0.0,	// scanningRate
 				0.0,	// pixelRate
 				orientation,
 				target_orientation,
-				static_cast<unsigned int>( camera.aperture_blades < 0 ? 0 : camera.aperture_blades ),
-				double( camera.aperture_rotation_radians ),
-				aperture_ratio,
+				effective_blades,
+				pinhole_shift_mode ? 0.0 : double( camera.aperture_rotation_radians ),
+				effective_aperture_ratio,
 				0.0,	// tiltX — Blender's camera has no native tilt
 				0.0,	// tiltY
 				shift_x_mm,
 				shift_y_mm,
-				double( camera.iso ) ) )
+				pinhole_shift_mode ? 0.0 : double( camera.iso ) ) )
 			{
 				write_error( error_message, error_message_size,
 					"Failed to configure the thin-lens (DOF) camera" );
@@ -1575,6 +1623,59 @@ namespace
 		return true;
 	}
 
+	//! ABI v24: wraps a colour IPainter carrying Blender perceptual roughness
+	//! into a strictly-positive GGX alpha IScalarPainter in [1e-4, 1.0].
+	//! Clamps out-of-range and non-finite inputs so RoughDielectricSurface's
+	//! `ax > 0 && ax <= 1` validity check can never silently drop a texel or
+	//! unclamped expression value to pure black.
+	class ClampedRoughnessToAlphaScalarPainter :
+		public virtual RISE::IScalarPainter,
+		public virtual RISE::Implementation::Reference
+	{
+		const RISE::IPainter& source;
+	protected:
+		~ClampedRoughnessToAlphaScalarPainter() override { source.release(); }
+	public:
+		explicit ClampedRoughnessToAlphaScalarPainter( const RISE::IPainter& src ) : source( src )
+		{
+			source.addref();
+		}
+
+		RISE::Scalar EvalAlpha( const RISE::RayIntersectionGeometric& ri ) const
+		{
+			const RISE::RISEPel c = source.GetColor( ri );
+			const double raw = double( c[0] );
+			const double r = std::isfinite( raw ) ? std::max( 0.0, std::min( 1.0, raw ) ) : 0.5;
+			const double a = 0.01 + 0.99 * r;
+			return RISE::Scalar( a * a );
+		}
+
+		RISE::ScalarTriple GetValuesAt( const RISE::RayIntersectionGeometric& ri ) const override
+		{
+			const RISE::Scalar v = EvalAlpha( ri );
+			return RISE::ScalarTriple( v, v, v );
+		}
+
+		RISE::Scalar GetValueAtNM( const RISE::RayIntersectionGeometric& ri, const RISE::Scalar ) const override
+		{
+			return EvalAlpha( ri );
+		}
+
+		unsigned int GetPathDependence() const override
+		{
+			return source.GetPathDependence();
+		}
+	};
+
+	//! Forward declaration -- defined below, near its hair-path sibling
+	//! `resolve_hair_scalar_slot` (ABI v12 / DL-18).
+	std::string resolve_material_scalar_slot(
+		RISE::IJobPriv& job,
+		const char* painterName,
+		const std::string& fallbackLiteral,
+		const bool square = false
+	);
+
 	bool create_surface_material(
 		RISE::IJobPriv& job,
 		const rise_blender_material& material,
@@ -1695,23 +1796,154 @@ namespace
 			write_error( error_message, error_message_size, "Failed to create a dielectric material" );
 			return false;
 		}
+
+		case RISE_BLENDER_MATERIAL_ROUGH_DIELECTRIC:
+		{
+			if( !material.ior_painter_name || !material.ior_painter_name[0] ||
+				!material.alpha_x_painter_name || !material.alpha_x_painter_name[0] ||
+				!material.alpha_y_painter_name || !material.alpha_y_painter_name[0] )
+			{
+				write_error( error_message, error_message_size,
+					"Rough dielectric material requires ior, alpha_x, and alpha_y" );
+				return false;
+			}
+
+			std::string iorName = material.ior_painter_name;
+			if( material.dispersion_abbe > 0.0 ) {
+				double n_d = 0.0;
+				if( !parse_scalar_literal( material.ior_painter_name, n_d ) || !( n_d > 0.0 ) ) {
+					write_error( error_message, error_message_size,
+						"Rough dielectric dispersion needs a single numeric IOR literal" );
+					return false;
+				}
+				std::string why;
+				iorName = register_cauchy_ior_painter( job, material_name, n_d, material.dispersion_abbe, why );
+				if( iorName.empty() ) {
+					const std::string message = "Failed to create the dispersive (Cauchy) IOR painter: " + why;
+					write_error( error_message, error_message_size, message.c_str() );
+					return false;
+				}
+			} else {
+				double n_d = 0.0;
+				if( parse_scalar_literal( material.ior_painter_name, n_d ) && !( n_d > 0.0 ) ) {
+					write_error( error_message, error_message_size,
+						"Rough dielectric IOR literal must be finite and > 0" );
+					return false;
+				}
+			}
+
+			// Resolve an alpha_x / alpha_y slot:
+			//  - If it names a registered colour IPainter (Blender perceptual
+			//    roughness [0, 1]), wrap channel R in ClampedRoughnessToAlphaScalarPainter
+			//    so every texel/expression (even out-of-range or NaN) clamps to [0, 1]
+			//    and maps via (0.01 + 0.99*r)^2 into [1e-4, 1.0].
+			//  - Otherwise pass inline GGX alpha literals (clamped to [1e-4, 1.0])
+			//    or registered IScalarPainter names directly.
+			auto resolve_rd_alpha = [&]( const char* slotSpec, std::string& outName ) -> bool {
+				RISE::IScalarPainterManager* smgr = job.GetScalarPainters();
+				RISE::IPainterManager* pmgr = job.GetPainters();
+				if( smgr && smgr->GetItem( slotSpec ) ) {
+					outName = slotSpec;
+					return true;
+				}
+				if( pmgr && smgr ) {
+					RISE::IPainter* pColor = pmgr->GetItem( slotSpec );
+					if( pColor ) {
+						const std::string sqName = std::string( slotSpec ) + "::rd_alpha";
+						if( !smgr->GetItem( sqName.c_str() ) ) {
+							RISE::IScalarPainter* pClamped = new ClampedRoughnessToAlphaScalarPainter( *pColor );
+							const bool added = smgr->AddItem( pClamped, sqName.c_str() );
+							pClamped->release();
+							if( !added ) {
+								write_error( error_message, error_message_size,
+									"Failed to register clamped alpha wrapper for rough dielectric" );
+								return false;
+							}
+						}
+						outName = sqName;
+						return true;
+					}
+				}
+				double litVal = 0.0;
+				if( parse_scalar_literal( slotSpec, litVal ) ) {
+					const double clamped = std::max( 1.0e-4, std::min( 1.0, litVal ) );
+					char buf[64];
+					std::snprintf( buf, sizeof( buf ), "%.9g", clamped );
+					outName = buf;
+					return true;
+				}
+				const std::string msg = std::string( "Rough dielectric alpha '" ) + slotSpec +
+					"' is neither a registered painter nor a finite numeric literal";
+				write_error( error_message, error_message_size, msg.c_str() );
+				return false;
+			};
+
+			std::string alphaXName;
+			std::string alphaYName;
+			if( !resolve_rd_alpha( material.alpha_x_painter_name, alphaXName ) ||
+				!resolve_rd_alpha( material.alpha_y_painter_name, alphaYName ) )
+			{
+				return false;
+			}
+
+			if( job.AddRoughDielectricMaterial(
+				material_name, iorName.c_str(), alphaXName.c_str(), alphaYName.c_str() ) )
+			{
+				return true;
+			}
+			write_error( error_message, error_message_size, "Failed to create a rough dielectric material" );
+			return false;
+		}
+
+		case RISE_BLENDER_MATERIAL_DIFFUSE_TRANSMISSION:
+		{
+			const char* reflName = ( material.diffuse_painter_name && material.diffuse_painter_name[0] )
+				? material.diffuse_painter_name : "none";
+			const char* transName = ( material.tau_painter_name && material.tau_painter_name[0] )
+				? material.tau_painter_name : "none";
+			if( job.AddDiffuseTransmissionMaterial( material_name, reflName, transName ) ) {
+				return true;
+			}
+			write_error( error_message, error_message_size, "Failed to create a diffuse transmission material" );
+			return false;
+		}
+
+		case RISE_BLENDER_MATERIAL_OREN_NAYAR_EON:
+		{
+			if( !material.diffuse_painter_name || !material.diffuse_painter_name[0] ||
+				!material.roughness_painter_name || !material.roughness_painter_name[0] )
+			{
+				write_error( error_message, error_message_size,
+					"Energy-preserving Oren-Nayar material requires diffuse and roughness painters" );
+				return false;
+			}
+
+			std::string roughArg = material.roughness_painter_name;
+			{
+				RISE::IScalarPainterManager* smgr = job.GetScalarPainters();
+				RISE::IPainterManager* pmgr = job.GetPainters();
+				if( smgr && !smgr->GetItem( material.roughness_painter_name ) &&
+					pmgr && pmgr->GetItem( material.roughness_painter_name ) )
+				{
+					roughArg = resolve_material_scalar_slot(
+						job, material.roughness_painter_name, "0.5", /*square=*/false );
+				}
+			}
+
+			if( job.AddOrenNayarMaterialModel(
+				material_name, material.diffuse_painter_name, roughArg.c_str(), "energy_preserving" ) )
+			{
+				return true;
+			}
+			write_error( error_message, error_message_size,
+				"Failed to create an energy-preserving Oren-Nayar material" );
+			return false;
+		}
 		}
 
 		write_error( error_message, error_message_size, "Encountered an unsupported material model" );
 		return false;
 	}
-
-	//! Forward declaration -- defined below, near its hair-path sibling
-	//! `resolve_hair_scalar_slot` (ABI v12 / DL-18; see that function's
-	//! own banner and this one's definition for the wrapper mechanism).
-	//! `square` (ABI v13 / DL-186 review P1) -- see the definition's own
-	//! banner.
-	std::string resolve_material_scalar_slot(
-		RISE::IJobPriv& job,
-		const char* painterName,
-		const std::string& fallbackLiteral,
-		const bool square = false
-	);
 
 	//! Name of a shared uniform colour painter, registered on first use.
 	std::string ensure_uniform_color_painter( RISE::IJobPriv& job, const char* name, const double value )
@@ -4147,6 +4379,34 @@ extern "C" int rise_blender_render_scene(
 		error_message_size );
 }
 
+namespace {
+
+	// Process-wide engine lock.  RISE's GlobalThreadPool (g_renderParallelDepth),
+	// ExpressionMemo, and TriangleMeshGeometryIndexed::AddNamedCornerAttribute /
+	// InvalidateSignalBakes require scene building/teardown and parallel rendering
+	// to be mutually exclusive process-wide.  Final/preview renders
+	// (`rise_blender_render_scene_ex`, called on a background thread) acquire this
+	// mutex for their full job lifetime; interactive viewport calls (called on
+	// Blender's main UI thread) use `try_to_lock` so they never block the UI while
+	// an F12 render is in flight.
+	std::mutex g_bridge_engine_mutex;
+	std::mutex g_deferred_viewport_destroy_mutex;
+	std::vector<rise_blender_viewport_session*> g_deferred_viewport_destroys;
+
+	// Defined after `struct rise_blender_viewport_session` below.
+	void drain_deferred_viewport_destroys_locked();
+
+	struct DeferredDestroyDrainer {
+		~DeferredDestroyDrainer() noexcept {
+			try {
+				drain_deferred_viewport_destroys_locked();
+			} catch( ... ) {
+			}
+		}
+	};
+
+} // namespace
+
 extern "C" int rise_blender_render_scene_ex(
 	const rise_blender_scene* scene,
 	const rise_blender_render_settings* settings,
@@ -4163,6 +4423,9 @@ extern "C" int rise_blender_render_scene_ex(
 
 	if( result ) {
 		result->rgba = 0;
+		result->aov_depth = 0;
+		result->aov_normal = 0;
+		result->aov_albedo = 0;
 		result->width = 0;
 		result->height = 0;
 		result->warnings[0] = 0;
@@ -4172,6 +4435,9 @@ extern "C" int rise_blender_render_scene_ex(
 		write_error( error_message, error_message_size, "rise_blender_render_scene received null input" );
 		return 0;
 	}
+
+	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
+	DeferredDestroyDrainer drain_on_exit;
 
 	RISE::IJobPriv* job = 0;
 	try {
@@ -4347,6 +4613,8 @@ extern "C" int rise_blender_render_scene_ex(
 		}
 
 		bool raster_ok = false;
+		RISE::Rect region_rect( 0, 0, 0, 0 );
+		const RISE::Rect* active_region = 0;
 		if( settings->use_region != 0 &&
 			active_rasterizer &&
 			active_rasterizer->HonorsRegion() &&
@@ -4355,6 +4623,12 @@ extern "C" int rise_blender_render_scene_ex(
 			settings->region_right < settings->width &&
 			settings->region_bottom < settings->height )
 		{
+			region_rect = RISE::Rect(
+				settings->region_top,
+				settings->region_left,
+				settings->region_bottom,
+				settings->region_right );
+			active_region = &region_rect;
 			raster_ok = job->RasterizeRegion(
 				settings->region_left,
 				settings->region_top,
@@ -4379,6 +4653,74 @@ extern "C" int rise_blender_render_scene_ex(
 			write_error( error_message, error_message_size, "RISE did not produce an image buffer" );
 			RISE::safe_release( job );
 			return 0;
+		}
+
+		// ABI v26 — Collect requested first-hit AOV render passes (Depth, Normal,
+		// Albedo) via RISE's shared AOVBuffers / CollectFirstHitAOVs pipeline.
+		if( settings->aov_mask != 0 && result->width > 0 && result->height > 0 ) {
+			const bool want_depth  = ( settings->aov_mask & RISE_BLENDER_AOV_DEPTH ) != 0;
+			const bool want_normal = ( settings->aov_mask & RISE_BLENDER_AOV_NORMAL ) != 0;
+			const bool want_albedo = ( settings->aov_mask & RISE_BLENDER_AOV_ALBEDO ) != 0;
+			if( want_depth || want_normal || want_albedo ) {
+				const RISE::IScene* pScene = job->GetScene();
+				RISE::IShaderManager* pShaderMgr = job->GetShaders();
+				RISE::IShader* pDefaultShader = pShaderMgr ? pShaderMgr->GetItem( kShaderName ) : 0;
+				struct CasterGuard {
+					RISE::IRayCaster* ptr;
+					explicit CasterGuard() : ptr( 0 ) {}
+					~CasterGuard() { RISE::safe_release( ptr ); }
+				} caster_guard;
+				if( pScene && pDefaultShader &&
+					RISE::RISE_API_CreateRayCaster( &caster_guard.ptr, false, 4, *pDefaultShader, settings->show_lights != 0 ) &&
+					caster_guard.ptr )
+				{
+					caster_guard.ptr->AttachScene( pScene );
+					const RISE::Implementation::AOVBuffers::Plan plan( want_albedo, want_normal, want_depth );
+					// Use result->width/height (already validated by checked_rgba_storage<float>
+					// so pixel_count * 4 * sizeof(float) fits in size_t without overflow).
+					RISE::Implementation::AOVBuffers aov_buffers( result->width, result->height, plan );
+					// OidnPrefilter::Fast uses the direct first-hit IntersectRaySampled +
+					// EvaluateMaterialAOVGuides path, which works identically across all
+					// integrators (PT/BDPT/VCM/MLT/Auto/PixelPel) and honors near_clip + modifiers.
+					RISE::Implementation::CollectFirstHitAOVs(
+						*pScene, *caster_guard.ptr, aov_buffers, 4u, RISE::OidnPrefilter::Fast, active_region );
+
+					const size_t pixel_count = size_t( result->width ) * size_t( result->height );
+					if( want_depth && aov_buffers.GetDepthPtr() ) {
+						const size_t bytes = pixel_count * sizeof( float );
+						result->aov_depth = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_depth ) {
+							const float* src = aov_buffers.GetDepthPtr();
+							for( size_t i = 0; i < pixel_count; ++i ) {
+								// Blender's Depth pass uses 1e10 for background misses.
+								result->aov_depth[i] = ( src[i] > 0.0f && std::isfinite( src[i] ) ) ? src[i] : 1.0e10f;
+							}
+						} else {
+							warnings.push_back( "RISE: failed to allocate Depth AOV buffer." );
+						}
+					}
+					if( want_normal && aov_buffers.GetNormalPtr() ) {
+						const size_t bytes = pixel_count * 3u * sizeof( float );
+						result->aov_normal = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_normal ) {
+							std::memcpy( result->aov_normal, aov_buffers.GetNormalPtr(), bytes );
+						} else {
+							warnings.push_back( "RISE: failed to allocate Normal AOV buffer." );
+						}
+					}
+					if( want_albedo && aov_buffers.GetAlbedoPtr() ) {
+						const size_t bytes = pixel_count * 3u * sizeof( float );
+						result->aov_albedo = static_cast<float*>( std::malloc( bytes ) );
+						if( result->aov_albedo ) {
+							std::memcpy( result->aov_albedo, aov_buffers.GetAlbedoPtr(), bytes );
+						} else {
+							warnings.push_back( "RISE: failed to allocate Albedo AOV buffer." );
+						}
+					}
+				} else {
+					warnings.push_back( "RISE: failed to create ray caster for AOV pass collection." );
+				}
+			}
 		}
 
 		// Auto-dispatcher resolution (ABI v8): if the active rasterizer is the
@@ -4438,13 +4780,368 @@ extern "C" void rise_blender_free_render_result( rise_blender_render_result* res
 	if( result->rgba ) {
 		std::free( result->rgba );
 	}
+	if( result->aov_depth ) {
+		std::free( result->aov_depth );
+	}
+	if( result->aov_normal ) {
+		std::free( result->aov_normal );
+	}
+	if( result->aov_albedo ) {
+		std::free( result->aov_albedo );
+	}
 
 	result->rgba = 0;
+	result->aov_depth = 0;
+	result->aov_normal = 0;
+	result->aov_albedo = 0;
 	result->width = 0;
 	result->height = 0;
 }
 
+namespace {
+
+	class ViewportRasterizerOutput :
+		public virtual RISE::IRasterizerOutput,
+		public virtual RISE::Implementation::Reference
+	{
+		std::vector<float> rgba_;
+		uint32_t width_ = 0;
+		uint32_t height_ = 0;
+	protected:
+		~ViewportRasterizerOutput() override {}
+	public:
+		void OutputIntermediateImage( const RISE::IRasterImage&, const RISE::Rect* ) override {}
+
+		void OutputImage( const RISE::IRasterImage& pImage, const RISE::Rect*, const unsigned int ) override
+		{
+			const unsigned int w = pImage.GetWidth();
+			const unsigned int h = pImage.GetHeight();
+			if( w == 0 || h == 0 ) {
+				return;
+			}
+			const RGBAStorageLayout layout = checked_rgba_storage<float>( w, h );
+			rgba_.resize( layout.values );
+			width_ = w;
+			height_ = h;
+			for( unsigned int y = 0; y < h; ++y ) {
+				for( unsigned int x = 0; x < w; ++x ) {
+					const RISE::RISEColor c = pImage.GetPEL( x, y );
+					const size_t idx = rgba_value_offset( y, x, w );
+					rgba_[idx + 0] = static_cast<float>( c.base[0] );
+					rgba_[idx + 1] = static_cast<float>( c.base[1] );
+					rgba_[idx + 2] = static_cast<float>( c.base[2] );
+					rgba_[idx + 3] = static_cast<float>( c.a );
+				}
+			}
+		}
+
+		bool CopyToResult( rise_blender_render_result& result ) const
+		{
+			if( width_ == 0 || height_ == 0 || rgba_.empty() ) {
+				return false;
+			}
+			const RGBAStorageLayout layout = checked_rgba_storage<float>( width_, height_ );
+			float* buffer = static_cast<float*>( std::malloc( layout.bytes ) );
+			if( !buffer ) {
+				return false;
+			}
+			std::memcpy( buffer, rgba_.data(), layout.bytes );
+			result.rgba = buffer;
+			result.width = width_;
+			result.height = height_;
+			return true;
+		}
+	};
+
+} // namespace
+
+struct rise_blender_viewport_session
+{
+	RISE::IJobPriv* job = 0;
+	RISE::IRasterizer* rasterizer = 0;
+	RISE::IRayCaster* preview_caster = 0;
+	RISE::IRayCaster* polish_caster = 0;
+	VolumeCacheGuard volume_cache_guard;
+	std::vector<std::string> warnings;
+	std::mutex mutex;
+
+	~rise_blender_viewport_session()
+	{
+		if( rasterizer ) {
+			rasterizer->FreeRasterizerOutputs();
+		}
+		RISE::safe_release( rasterizer );
+		RISE::safe_release( preview_caster );
+		RISE::safe_release( polish_caster );
+		RISE::safe_release( job );
+	}
+};
+
+namespace {
+
+	void drain_deferred_viewport_destroys_locked()
+	{
+		std::vector<rise_blender_viewport_session*> pending;
+		{
+			std::lock_guard<std::mutex> lock( g_deferred_viewport_destroy_mutex );
+			pending.swap( g_deferred_viewport_destroys );
+		}
+		for( rise_blender_viewport_session* s : pending ) {
+			delete s;
+		}
+	}
+
+} // namespace
+
+extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( !scene || !scene->camera || !settings ) {
+		write_error( error_message, error_message_size, "rise_blender_viewport_create received null input" );
+		return 0;
+	}
+
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( !engine_lock.owns_lock() ) {
+		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		return 0;
+	}
+	DeferredDestroyDrainer drain_on_exit;
+
+	std::unique_ptr<rise_blender_viewport_session> session( new rise_blender_viewport_session() );
+	try {
+		if( !RISE::RISE_CreateJobPriv( &session->job ) || !session->job ) {
+			write_error( error_message, error_message_size, "Failed to create a RISE job for viewport" );
+			return 0;
+		}
+		RISE::IJobPriv& job = *session->job;
+
+		if( !configure_camera( job, *scene->camera, error_message, error_message_size ) ) {
+			return 0;
+		}
+
+		std::unordered_set<std::string> expression_painters;
+		for( uint32_t i = 0; i < scene->num_painters; ++i ) {
+			if( !add_painter( job, scene->painters[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+			if( scene->painters[i].kind == RISE_BLENDER_PAINTER_EXPRESSION && scene->painters[i].name ) {
+				expression_painters.insert( scene->painters[i].name );
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_modifiers; ++i ) {
+			if( !add_modifier( job, scene->modifiers[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_materials; ++i ) {
+			if( !add_material( job, scene->materials[i], error_message, error_message_size, &expression_painters ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_meshes; ++i ) {
+			if( !add_mesh( job, scene->meshes[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_objects; ++i ) {
+			if( !add_object( job, scene->objects[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		for( uint32_t i = 0; i < scene->num_hair_materials; ++i ) {
+			(void)add_hair_material( job, scene->hair_materials[i], session->warnings );
+		}
+		for( uint32_t i = 0; i < scene->num_hair_objects; ++i ) {
+			(void)add_hair_object( job, scene->hair_objects[i], session->warnings );
+		}
+		if( !create_and_assign_media( job, *scene, *settings, session->volume_cache_guard, error_message, error_message_size ) ) {
+			return 0;
+		}
+		for( uint32_t i = 0; i < scene->num_lights; ++i ) {
+			if( !add_light( job, scene->lights[i], error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+		if( scene->use_world_ambient && scene->world_strength > 1e-6f && color_non_zero( scene->world_color ) ) {
+			rise_blender_light ambient;
+			std::memset( &ambient, 0, sizeof( ambient ) );
+			ambient.name = "rise_blender_world_ambient";
+			ambient.type = RISE_BLENDER_LIGHT_AMBIENT;
+			ambient.color[0] = scene->world_color[0];
+			ambient.color[1] = scene->world_color[1];
+			ambient.color[2] = scene->world_color[2];
+			ambient.intensity = scene->world_strength;
+			if( !add_light( job, ambient, error_message, error_message_size ) ) {
+				return 0;
+			}
+		}
+
+		// Attach world radiance map if authored so environment lighting shows in viewport.
+		RISE::IScenePriv* pScenePriv = job.GetScene();
+		if( pScenePriv && scene->world_radiance_painter_name && scene->world_radiance_painter_name[0] ) {
+			RISE::IPainterManager* pmgr = job.GetPainters();
+			RISE::IPainter* pEnv = pmgr ? pmgr->GetItem( scene->world_radiance_painter_name ) : 0;
+			if( pEnv ) {
+				RISE::IRadianceMap* pRm = 0;
+				if( RISE::RISE_API_CreateRadianceMap( &pRm, *pEnv, double( scene->world_radiance_scale ) ) && pRm ) {
+					pRm->SetOrientation( RISE::Vector3(
+						double( scene->world_radiance_orientation[0] ),
+						double( scene->world_radiance_orientation[1] ),
+						double( scene->world_radiance_orientation[2] ) ) );
+					pScenePriv->SetGlobalRadianceMap( pRm );
+					pRm->release();
+				}
+			}
+		}
+
+		if( !RISE::Implementation::CreateInteractiveMaterialPreviewPipeline(
+				&session->rasterizer, &session->preview_caster, &session->polish_caster ) ||
+			!session->rasterizer )
+		{
+			write_error( error_message, error_message_size, "Failed to create interactive preview rasterizer" );
+			return 0;
+		}
+
+		if( pScenePriv && pScenePriv->GetObjects() ) {
+			pScenePriv->GetObjects()->PrepareForRendering();
+		}
+
+		return session.release();
+	} catch( const std::exception& failure ) {
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		write_error( error_message, error_message_size, "Unexpected error creating RISE viewport session" );
+		return 0;
+	}
+}
+
+extern "C" int rise_blender_viewport_render(
+	rise_blender_viewport_session* session,
+	const rise_blender_camera* camera,
+	int use_polish,
+	rise_blender_render_result* result,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( result ) {
+		result->rgba = 0;
+		result->aov_depth = 0;
+		result->aov_normal = 0;
+		result->aov_albedo = 0;
+		result->width = 0;
+		result->height = 0;
+		result->is_auto = 0;
+		result->resolved_integrator[0] = '\0';
+		result->resolve_reason[0] = '\0';
+		result->warnings[0] = '\0';
+	}
+	if( !session || !session->job || !session->rasterizer || !camera || !result ) {
+		write_error( error_message, error_message_size, "rise_blender_viewport_render received null input" );
+		return 0;
+	}
+
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( !engine_lock.owns_lock() ) {
+		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		return 0;
+	}
+	DeferredDestroyDrainer drain_on_exit;
+
+	std::lock_guard<std::mutex> lock( session->mutex );
+	try {
+		(void)session->job->RemoveCamera( "default" );
+		if( !configure_camera( *session->job, *camera, error_message, error_message_size ) ) {
+			return 0;
+		}
+
+		RISE::IScenePriv* pScene = session->job->GetScene();
+		if( !pScene ) {
+			write_error( error_message, error_message_size, "Viewport session has no active RISE scene" );
+			return 0;
+		}
+
+		auto* ipr = dynamic_cast<RISE::Implementation::InteractivePelRasterizer*>( session->rasterizer );
+		if( ipr ) {
+			if( use_polish != 0 ) {
+				ipr->SetIdleMode( true );
+				ipr->SetSampleCount( 4u );
+				ipr->SetPreviewDenoiseMode( RISE::Implementation::InteractivePelRasterizer::PreviewDenoise_Fast );
+			} else {
+				ipr->SetIdleMode( false );
+				ipr->SetSampleCount( 1u );
+				ipr->SetPreviewDenoiseMode( RISE::Implementation::InteractivePelRasterizer::PreviewDenoise_Off );
+			}
+		}
+
+		struct OutputGuard {
+			RISE::IRasterizer* rast;
+			ViewportRasterizerOutput* out;
+			OutputGuard( RISE::IRasterizer* r, ViewportRasterizerOutput* o ) : rast( r ), out( o ) {}
+			~OutputGuard() {
+				if( rast ) rast->FreeRasterizerOutputs();
+				RISE::safe_release( out );
+			}
+		} out_guard( session->rasterizer, new ViewportRasterizerOutput() );
+		session->rasterizer->FreeRasterizerOutputs();
+		session->rasterizer->AddRasterizerOutput( out_guard.out );
+		session->rasterizer->AttachToScene( pScene );
+		session->rasterizer->RasterizeScene( *pScene, 0, 0 );
+
+		const bool copied = out_guard.out->CopyToResult( *result );
+		if( !copied ) {
+			write_error( error_message, error_message_size, "Viewport rasterizer did not produce an image buffer" );
+			return 0;
+		}
+
+		pack_warnings( session->warnings, result->warnings, sizeof( result->warnings ) );
+		return 1;
+	} catch( const std::exception& failure ) {
+		rise_blender_free_render_result( result );
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		rise_blender_free_render_result( result );
+		write_error( error_message, error_message_size, "Unexpected error during RISE viewport render" );
+		return 0;
+	}
+}
+
+extern "C" void rise_blender_viewport_destroy( rise_blender_viewport_session* session )
+{
+	if( !session ) {
+		return;
+	}
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( engine_lock.owns_lock() ) {
+		delete session;
+		drain_deferred_viewport_destroys_locked();
+	} else {
+		{
+			std::lock_guard<std::mutex> defer_lock( g_deferred_viewport_destroy_mutex );
+			g_deferred_viewport_destroys.push_back( session );
+		}
+		// Close the unlock race window: if the engine became free right after
+		// our first try_to_lock failed, drain immediately so the session does
+		// not linger until the next bridge call.
+		std::unique_lock<std::mutex> retry_lock( g_bridge_engine_mutex, std::try_to_lock );
+		if( retry_lock.owns_lock() ) {
+			drain_deferred_viewport_destroys_locked();
+		}
+	}
+}
+
 extern "C" void rise_blender_shutdown( void )
 {
+	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
+	drain_deferred_viewport_destroys_locked();
 	RISE::GlobalLogCleanupAndShutdown();
 }

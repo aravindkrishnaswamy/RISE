@@ -84,6 +84,15 @@ class RISE_RENDER_PT_settings(_RISEPanel):
             sub.prop(settings, "mlt_large_step_prob")
 
 
+def sms_panel_enabled(rasterizer_type) -> bool:
+    """Return True when the active rasterizer consumes SMS settings.
+
+    Only Path Tracing (Pel = "1", Spectral = "2") passes ``sms_config`` to
+    RISE; BDPT, VCM, MLT, Auto, and legacy Pixel Rasterizer do not.
+    """
+    return str(rasterizer_type) in ("1", "2")
+
+
 class RISE_RENDER_PT_path_tracing(_RISEPanel):
     bl_label = "Path Tracing"
     bl_options = {"DEFAULT_CLOSED"}
@@ -94,10 +103,18 @@ class RISE_RENDER_PT_path_tracing(_RISEPanel):
         layout.use_property_decorate = False
 
         settings = context.scene.rise
-        layout.enabled = settings.use_path_tracing
-        layout.prop(settings, "sms_enabled")
+        enabled = sms_panel_enabled(settings.rasterizer_type)
+        if not enabled:
+            layout.label(
+                text="SMS applies to Path Tracing (Pel / Spectral) only.",
+                icon="INFO",
+            )
 
-        sms_col = layout.column()
+        sms_root = layout.column()
+        sms_root.enabled = enabled
+        sms_root.prop(settings, "sms_enabled")
+
+        sms_col = sms_root.column()
         sms_col.enabled = settings.sms_enabled
         sms_col.prop(settings, "sms_seeding_mode")
         sms_col.prop(settings, "sms_target_bounces")
@@ -240,6 +257,9 @@ class RISE_RENDER_PT_output(_RISEPanel):
         filter_col.prop(settings, "pixel_filter_width")
         filter_col.prop(settings, "pixel_filter_param_a")
         filter_col.prop(settings, "pixel_filter_param_b")
+
+        layout.separator()
+        layout.operator("rise.export_risescene", icon="EXPORT")
 
 
 class RISE_RENDER_PT_bridge(_RISEPanel):
@@ -553,7 +573,55 @@ class RISE_CAMERA_PT_photographic(bpy.types.Panel):
             info.label(text="DOF: (no dof sub-struct)")
 
 
+class RISE_OT_export_risescene(bpy.types.Operator):
+    """Export the active Blender scene to a native v7 .RISEscene file."""
+
+    bl_idname = "rise.export_risescene"
+    bl_label = "Export .RISEscene"
+    bl_description = "Export the evaluated Blender scene to a native RISE ASCII SCENE 7 file"
+    bl_options = {"REGISTER"}
+
+    filepath: bpy.props.StringProperty(
+        name="File Path",
+        subtype="FILE_PATH",
+        default="scene.RISEscene",
+    )
+    filter_glob: bpy.props.StringProperty(
+        default="*.RISEscene",
+        options={"HIDDEN"},
+    )
+
+    def invoke(self, context, _event):
+        if not self.filepath or not self.filepath.lower().endswith(".risescene"):
+            self.filepath = "scene.RISEscene"
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        import os
+        from . import exporter, scene_writer
+
+        resolved = bpy.path.abspath(self.filepath) if hasattr(bpy, "path") else self.filepath
+        if not resolved or os.path.isdir(resolved):
+            self.report({"ERROR"}, "RISE export requires a valid destination file path.")
+            return {"CANCELLED"}
+        if not resolved.lower().endswith(".risescene"):
+            resolved += ".RISEscene"
+
+        depsgraph = context.evaluated_depsgraph_get()
+        try:
+            scene_data, render_settings = exporter.export_scene(depsgraph)
+            out_path = scene_writer.write_risescene(scene_data, render_settings, resolved)
+        except Exception as exc:
+            self.report({"ERROR"}, f"RISE export failed: {exc}")
+            return {"CANCELLED"}
+
+        self.report({"INFO"}, f"RISE: exported scene to {out_path}")
+        return {"FINISHED"}
+
+
 CUSTOM_PANELS = (
+    RISE_OT_export_risescene,
     RISE_OT_bake_materials,
     RISE_OT_clear_baked_materials,
     RISE_RENDER_PT_settings,
@@ -571,7 +639,6 @@ CUSTOM_PANELS = (
 def _builtin_panels():
     exclude_panels = {
         "VIEWLAYER_PT_filter",
-        "VIEWLAYER_PT_layer_passes",
     }
 
     panels = []

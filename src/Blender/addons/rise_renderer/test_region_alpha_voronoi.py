@@ -257,7 +257,7 @@ class RenderRegionTest(unittest.TestCase):
 
 class BridgeAbiV20Test(unittest.TestCase):
     def test_abi_v20_fields_present(self):
-        self.assertEqual(bridge._EXPECTED_API_VERSION, 23)
+        self.assertEqual(bridge._EXPECTED_API_VERSION, 27)
         self.assertEqual(exporter.MODIFIER_RELIEF, 2)
         painter_fields = [f[0] for f in bridge._Painter._fields_]
         self.assertIn("expression", painter_fields)
@@ -472,9 +472,9 @@ class ProceduralExprTest(unittest.TestCase):
         self.assertIn("osl_mix_color(9,", res.expression)
 
     def test_unsupported_node_fails_closed(self):
-        chk = _FakeNode("ShaderNodeTexChecker", outputs=[_FakeSocket("Color", "RGBA")])
+        ies = _FakeNode("ShaderNodeTexIES", outputs=[_FakeSocket("Fac", "VALUE")])
         dst = _FakeSocket("Base Color", "RGBA")
-        dst.links.append(_FakeLink(chk, chk.outputs["Color"]))
+        dst.links.append(_FakeLink(ies, ies.outputs["Fac"]))
         self.assertIsNone(procedural_expr.compile_socket_expression(dst, want_type="vec3"))
 
     def test_combine_and_separate_color_real_blender_rgb_socket_names_in_hsv_hsl(self):

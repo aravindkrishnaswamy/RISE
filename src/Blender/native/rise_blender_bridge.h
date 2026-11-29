@@ -10,7 +10,7 @@
 #define RISE_BLENDER_EXPORT
 #endif
 
-#define RISE_BLENDER_API_VERSION 23
+#define RISE_BLENDER_API_VERSION 27
 
 #ifdef __cplusplus
 extern "C" {
@@ -18,7 +18,11 @@ extern "C" {
 
 enum rise_blender_projection_type {
 	RISE_BLENDER_CAMERA_PERSPECTIVE = 0,
-	RISE_BLENDER_CAMERA_ORTHOGRAPHIC = 1
+	RISE_BLENDER_CAMERA_ORTHOGRAPHIC = 1,
+	// ABI v25 — RISE `fisheye_camera` (sine-projection hemisphere up to 180 deg).
+	// `fov_y_radians` carries the fisheye angular FOV in (0, pi]; the bridge
+	// converts it to `scale = 2 * sin(fov / 2)`.
+	RISE_BLENDER_CAMERA_FISHEYE = 2
 };
 
 enum rise_blender_light_type {
@@ -119,7 +123,24 @@ enum rise_blender_material_model {
 	// `num_mix_children`, and `mix_passthrough_painter_name` below.
 	// Child materials and modifiers must appear earlier in the scene
 	// arrays than the mix material that references them.
-	RISE_BLENDER_MATERIAL_MIX = 5
+	RISE_BLENDER_MATERIAL_MIX = 5,
+	// ABI v24 — RISE `rough_dielectric_material`: non-absorbing GGX
+	// dielectric with reciprocal multiscatter energy compensation.
+	// Reads `ior_painter_name` (supports `dispersion_abbe` Cauchy curve),
+	// `alpha_x_painter_name`, and `alpha_y_painter_name` (inline GGX alpha
+	// in (0, 1], registered IScalarPainter, or registered colour IPainter
+	// carrying Blender perceptual roughness [0, 1] mapped to (0.01+0.99*r)^2).
+	RISE_BLENDER_MATERIAL_ROUGH_DIELECTRIC = 6,
+	// ABI v24 — RISE `diffuse_transmission_material`: thin two-sided diffuse
+	// reflection + diffuse transmission (ShaderNodeBsdfTranslucent).
+	// Reads `diffuse_painter_name` (reflectance IPainter or NULL/"none") and
+	// `tau_painter_name` (transmittance IPainter or NULL/"none").
+	RISE_BLENDER_MATERIAL_DIFFUSE_TRANSMISSION = 7,
+	// ABI v24 — RISE `orennayar_material` with `model = "energy_preserving"`
+	// (EON, linear roughness in [0, 1]).  Reads `diffuse_painter_name`
+	// (reflectance IPainter) and `roughness_painter_name` (inline numeric
+	// literal, IScalarPainter, or registered colour IPainter).
+	RISE_BLENDER_MATERIAL_OREN_NAYAR_EON = 8
 };
 
 // Which of `hair_material`'s three mutually-exclusive colour tiers a
@@ -887,7 +908,16 @@ typedef struct rise_blender_render_settings {
 	uint32_t region_right;
 	uint32_t region_bottom;
 	int film_transparent;
+	// ABI v26 — Bitmask of requested first-hit AOV render passes
+	// (`RISE_BLENDER_AOV_*`).  0 = Combined only (zero overhead).
+	uint32_t aov_mask;
 } rise_blender_render_settings;
+
+enum rise_blender_aov_flags {
+	RISE_BLENDER_AOV_DEPTH  = 1u << 0,	// 1 float/pixel (hit distance, 1e10 on miss)
+	RISE_BLENDER_AOV_NORMAL = 1u << 1,	// 3 floats/pixel (world-space unit normal XYZ)
+	RISE_BLENDER_AOV_ALBEDO = 1u << 2	// 3 floats/pixel (linear RGB first-hit albedo)
+};
 
 typedef struct rise_blender_scene {
 	const rise_blender_camera* camera;
@@ -960,6 +990,12 @@ typedef struct rise_blender_render_result {
 	// a trailing note) rather than grown; this is a report channel, not
 	// a log.
 	char warnings[2048];
+	// ABI v26 — Optional first-hit AOV buffers populated when requested via
+	// `settings->aov_mask`.  Allocated by the bridge and freed by
+	// `rise_blender_free_render_result`.  NULL when not requested.
+	float* aov_depth;	// width * height floats (1e10f on background miss)
+	float* aov_normal;	// width * height * 3 floats (world XYZ unit normal)
+	float* aov_albedo;	// width * height * 3 floats (linear RGB albedo)
 } rise_blender_render_result;
 
 typedef int (*rise_blender_progress_callback)(void* user_data, float progress, const char* title);
@@ -1020,6 +1056,32 @@ RISE_BLENDER_EXPORT int rise_blender_render_scene_ex(
 );
 
 RISE_BLENDER_EXPORT void rise_blender_free_render_result(rise_blender_render_result* result);
+
+// ABI v27 — Interactive 3D Viewport session backed by RISE's shared
+// InteractivePelRasterizer (`CreateInteractiveMaterialPreviewPipeline`).
+// Builds the RISE scene & TLAS once in `create`, then renders arbitrary
+// camera poses via `render` without re-exporting geometry or materials.
+typedef struct rise_blender_viewport_session rise_blender_viewport_session;
+
+RISE_BLENDER_EXPORT rise_blender_viewport_session* rise_blender_viewport_create(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	char* error_message,
+	size_t error_message_size
+);
+
+RISE_BLENDER_EXPORT int rise_blender_viewport_render(
+	rise_blender_viewport_session* session,
+	const rise_blender_camera* camera,
+	int use_polish,
+	rise_blender_render_result* result,
+	char* error_message,
+	size_t error_message_size
+);
+
+RISE_BLENDER_EXPORT void rise_blender_viewport_destroy(
+	rise_blender_viewport_session* session
+);
 
 RISE_BLENDER_EXPORT void rise_blender_shutdown(void);
 
