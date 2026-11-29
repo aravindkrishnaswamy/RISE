@@ -433,7 +433,10 @@ void TranslucentSPF::Scatter(
 			} else {
 				RISEPel p = trans.kray;
 				trans.kray = 0;
-				Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const Scalar ptrand2U = sampler.Get1D();
+				const Scalar ptrand2V = sampler.Get1D();
+				Point2 ptrand( ptrand2U, ptrand2V );
 				for( int i=0; i<3; i++ ) {
 					Scalar transPdf = 0;
 					if( !SampleClippedPhong( nEnter, intoSolid, Nfactor[i], ptrand.x, ptrand.y, rv, transPdf ) ) {
@@ -501,7 +504,9 @@ void TranslucentSPF::Scatter(
 					trans.kray = 0;
 					// Zero once before loop: front.kray accumulates all 3 channels for the single exit ray below.
 					front.kray = 0;
-					Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+					const Scalar ptrandU = sampler.Get1D();
+					const Scalar ptrandV = sampler.Get1D();
+					Point2 ptrand( ptrandU, ptrandV );
 					for( int i=0; i<3; i++ ) {
 						Scalar backPdf = 0;
 						if( SampleClippedPhong( nBack, stayInside, Nfactor[i], ptrand.x, ptrand.y, rv, backPdf ) ) {

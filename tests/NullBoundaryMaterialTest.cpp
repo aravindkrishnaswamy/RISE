@@ -116,7 +116,10 @@ namespace
 		Scalar Get1D() override { return random.CanonicalRandom(); }
 		Point2 Get2D() override
 		{
-			return Point2( random.CanonicalRandom(), random.CanonicalRandom() );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double xiU = random.CanonicalRandom();
+			const double xiV = random.CanonicalRandom();
+			return Point2( xiU, xiV );
 		}
 		void StartStream( int ) override { ++streamStarts; }
 		unsigned int StreamStarts() const { return streamStarts; }

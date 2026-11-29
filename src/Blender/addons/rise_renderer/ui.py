@@ -306,6 +306,19 @@ class RISE_RENDER_PT_bridge(_RISEPanel):
         )
 
 
+def _job_running(job_type: str) -> bool:
+    """``bpy.app.is_job_running``, tolerant of a Blender without it or one
+    that no longer knows ``job_type`` (it raises TypeError for an unknown
+    name): an unknown job type is not running."""
+    is_job_running = getattr(bpy.app, "is_job_running", None)
+    if is_job_running is None:
+        return False
+    try:
+        return bool(is_job_running(job_type))
+    except (TypeError, ValueError):
+        return False
+
+
 class RISE_OT_bake_materials(bpy.types.Operator):
     """Explicit manual DIFFUSE COLOR / Roughness / Normal approximation.
 
@@ -357,7 +370,23 @@ class RISE_OT_bake_materials(bpy.types.Operator):
     def execute(self, context):
         scene = context.scene
         prev_engine = scene.render.engine
-        scene.render.engine = "CYCLES"
+        switch = prev_engine != "CYCLES"
+        # The bake runs through the scene's own Render (RE_NewSceneRender),
+        # which a running render, bake or compositor job is using: an exec
+        # bake from Python skips Blender's job queue and would drive -- and
+        # free -- that job's engine.
+        for job_type, what in (("RENDER", "render"), ("OBJECT_BAKE", "bake"), ("COMPOSITE", "compositor job")):
+            if _job_running(job_type):
+                self.report({"ERROR"}, f"RISE bake: wait for the running {what} to finish.")
+                return {"CANCELLED"}
+        # Switching the engine kills and JOINS running preview jobs while this
+        # operator holds the Python GIL; a RISE preview's render() needs the
+        # GIL to finish, so that would hang Blender (as for the export).
+        if switch and _job_running("RENDER_PREVIEW"):
+            self.report({"ERROR"}, "RISE bake: wait for the material previews to finish rendering.")
+            return {"CANCELLED"}
+        if switch:
+            scene.render.engine = "CYCLES"
         try:
             count = material_bake.bake_complex_materials_in_scene(
                 scene,
@@ -366,7 +395,8 @@ class RISE_OT_bake_materials(bpy.types.Operator):
                 report=lambda msg: self.report({"INFO"}, msg),
             )
         finally:
-            scene.render.engine = prev_engine
+            if switch:
+                scene.render.engine = prev_engine
 
         if count == 0:
             self.report(
@@ -599,7 +629,7 @@ class RISE_OT_export_risescene(bpy.types.Operator):
 
     def execute(self, context):
         import os
-        from . import exporter, scene_writer
+        from . import engine as engine_module
 
         resolved = bpy.path.abspath(self.filepath) if hasattr(bpy, "path") else self.filepath
         if not resolved or os.path.isdir(resolved):
@@ -608,16 +638,475 @@ class RISE_OT_export_risescene(bpy.types.Operator):
         if not resolved.lower().endswith(".risescene"):
             resolved += ".RISEscene"
 
-        depsgraph = context.evaluated_depsgraph_get()
+        # Export through a render pass: Blender only builds a RENDER-mode
+        # depsgraph (render modifier levels and visibility) for an engine's
+        # render(), and the file must match what F12 renders.  Compositing
+        # and the sequencer are switched off for the pass, since nothing is
+        # rendered for them to process.
+        if _job_running("RENDER"):
+            # The running render's next view-layer pass could take the
+            # armed export (Blender reuses the scene's Render for exec).
+            self.report({"ERROR"}, "RISE export: wait for the running render to finish.")
+            return {"CANCELLED"}
+        if _job_running("OBJECT_BAKE"):
+            # A bake renders through the SAME scene Render (RE_NewSceneRender):
+            # the exec pass would drive -- and then free -- the bake's engine.
+            self.report({"ERROR"}, "RISE export: wait for the running bake to finish.")
+            return {"CANCELLED"}
+        if _job_running("COMPOSITE"):
+            # The compositor job reads the scene Render's size and then writes
+            # into its result without a lock: the export pass replacing that
+            # result (at a new size) would take the composite -- or be over-read.
+            self.report({"ERROR"}, "RISE export: wait for the running compositor job to finish.")
+            return {"CANCELLED"}
+
+        scene = context.scene
+        render = scene.render
+        view_layer = context.view_layer
+        # Under `blender -b` (no window) the context's view layer can be one
+        # with "Use for Rendering" OFF, which `blender -b -f` would not render:
+        # export the first enabled layer instead, as that render would.
+        if getattr(bpy.app, "background", False) and not view_layer.use:
+            view_layer = next((layer for layer in scene.view_layers if layer.use), view_layer)
+        # Only settings that differ are written (and restored): assigning
+        # render.engine runs ED_render_engine_changed even when unchanged,
+        # which ends every Rendered viewport and rebuilds depsgraphs.
+        changes = {}
+        # Freestyle too: with it on, Blender computes a view map and renders a
+        # stroke scene in the pass, for nothing.
+        for attr, value in (("engine", RISEBlenderRenderEngine.bl_idname),
+                            ("use_compositing", False), ("use_sequencer", False),
+                            ("use_freestyle", False)):
+            if getattr(render, attr) != value:
+                changes[attr] = getattr(render, attr)
+        # Switching the engine runs ED_render_engine_changed, which kills
+        # and JOINS running preview jobs while this operator holds the
+        # Python GIL -- a (Python) preview render needs the GIL to finish,
+        # so that could hang Blender.  Ask for the previews to finish first.
+        if "engine" in changes and _job_running("RENDER_PREVIEW"):
+            self.report({"ERROR"}, "RISE export: wait for the material previews to finish rendering.")
+            return {"CANCELLED"}
+        # The pass writes an empty image into the active Render Result slot;
+        # run it in a slot of its own so the user's last render survives.
+        # RenderSlots has no remove(), so the "RISE export" slot is created
+        # once and reused by every later export.
+        render_image = next((image for image in bpy.data.images
+                             if getattr(image, "type", None) == "RENDER_RESULT"), None)
+        slots = getattr(render_image, "render_slots", None) if render_image is not None else None
+        saved_slot = slots.active_index if slots is not None and len(slots) else None
+        export_slot_index = None
+        # ...and when no layer is enabled at all, enable the chosen one for
+        # the pass so the armed export actually gets one (under -b Blender
+        # renders only enabled layers, ignoring layer=).
+        enabled_layer = bool(getattr(bpy.app, "background", False)) and not view_layer.use
+        # Under -b every OTHER enabled layer would still get a pass -- a full
+        # RENDER-mode depsgraph evaluation (render-level modifiers, Geometry
+        # Nodes, particles) before claim() skips it: switch them off for the
+        # pass too, and back on after.
+        silenced_layers = [layer for layer in scene.view_layers
+                           if getattr(bpy.app, "background", False) and layer.use and layer != view_layer]
+        pending = engine_module.request_scene_export(resolved, view_layer.name)
         try:
-            scene_data, render_settings = exporter.export_scene(depsgraph)
-            out_path = scene_writer.write_risescene(scene_data, render_settings, resolved)
+            for attr in changes:
+                setattr(render, attr, {"engine": RISEBlenderRenderEngine.bl_idname}.get(attr, False))
+            if enabled_layer:
+                view_layer.use = True
+            for layer in silenced_layers:
+                layer.use = False
+            if saved_slot is not None:
+                export_slot_index = _export_render_slot(slots, saved_slot)
+                slots.active_index = export_slot_index
+            # One pass, for the chosen view layer: `layer=` limits a GUI render
+            # to it, and under `blender -b` (which ignores `layer=`) the other
+            # layers were switched off above.  The armed export runs in this
+            # layer's pass; engine._PendingSceneExport.claim makes any other
+            # pass that still arrives return without rendering.  The scene is
+            # the context scene (the operator's default).
+            bpy.ops.render.render(layer=view_layer.name)
         except Exception as exc:
             self.report({"ERROR"}, f"RISE export failed: {exc}")
             return {"CANCELLED"}
+        finally:
+            engine_module.cancel_scene_export()
+            if enabled_layer:
+                try:
+                    view_layer.use = False
+                except Exception:
+                    pass
+            for layer in silenced_layers:
+                try:
+                    layer.use = True
+                except Exception:
+                    pass
+            for attr, value in changes.items():
+                try:
+                    setattr(render, attr, value)
+                except Exception:
+                    pass
+            if export_slot_index is not None:
+                try:
+                    slots.active_index = saved_slot
+                except Exception:
+                    pass
 
-        self.report({"INFO"}, f"RISE: exported scene to {out_path}")
+        if not pending.ran:
+            self.report({"ERROR"}, "RISE export failed: Blender did not run the render pass that carries the export.")
+            return {"CANCELLED"}
+        if pending.error:
+            self.report({"ERROR"}, f"RISE export failed: {pending.error}")
+            return {"CANCELLED"}
+        for warning in pending.warnings:
+            print("RISE export warning:", warning)
+        if pending.warnings:
+            self.report({"WARNING"}, f"RISE: exported {pending.out_path} with {len(pending.warnings)} warning(s); "
+                                     "see the system console for the list.")
+        else:
+            self.report({"INFO"}, f"RISE: exported scene to {pending.out_path}")
         return {"FINISHED"}
+
+
+EXPORT_RENDER_SLOT_NAME = "RISE export"
+
+
+# The Render Result slots that have received a REAL render (not an export
+# pass), by RNA pointer (stable when other slots are removed): render_pre
+# records them.  A render kept in one of them -- the newest, or an older one
+# BKE_image_backup_render swapped there -- must never be overwritten by an
+# export pass, so the export only reuses "RISE export" slots NOT in this set.
+_REAL_RENDER_SLOTS: set = set()
+
+
+def _render_result_slots():
+    image = next((image for image in bpy.data.images if getattr(image, "type", None) == "RENDER_RESULT"), None)
+    return getattr(image, "render_slots", None) if image is not None else None
+
+
+_persistent = getattr(getattr(getattr(bpy, "app", None), "handlers", None), "persistent", lambda fn: fn)
+
+
+def _slot_key(slot):
+    from .blender_compat import rna_key
+    return rna_key(slot)
+
+
+def _rename_rendered_export_slot(key):
+    """Main thread (a bpy.app.timers callback): a real render went into a
+    "RISE export" slot, so rename it -- the name is the mark that survives
+    undo (which re-reads slots, changing their pointers) and add-on reloads
+    (which empty _REAL_RENDER_SLOTS), so the export never picks it again."""
+    try:
+        slots = _render_result_slots()
+        for index, slot in enumerate(slots or ()):
+            if _slot_key(slot) == key and getattr(slot, "name", "") == EXPORT_RENDER_SLOT_NAME:
+                slot.name = "Slot %d" % (index + 1)
+    except Exception:
+        pass
+    return None  # one shot
+
+
+# Slot keys waiting for _rename_rendered_export_slot.  render_pre runs on
+# the render JOB thread for an F12, where registering a bpy.app timer is not
+# safe (Blender's timer list is unlocked): the handler only queues the key,
+# and _drain_slot_renames -- a timer registered on the main thread with the
+# add-on -- does the rename.
+import threading as _threading
+_PENDING_SLOT_RENAMES: list = []
+_PENDING_SLOT_RENAMES_LOCK = _threading.Lock()
+
+
+def _drain_slot_renames():
+    with _PENDING_SLOT_RENAMES_LOCK:
+        keys = list(_PENDING_SLOT_RENAMES)
+        _PENDING_SLOT_RENAMES.clear()
+    for key in keys:
+        _rename_rendered_export_slot(key)
+    return 0.5  # keep running (persistent, registered in register())
+
+
+@_persistent
+def _track_real_render_slot(scene, *_args):
+    from . import engine as engine_module
+    if engine_module._PendingSceneExport._armed is not None:
+        return  # the export pass itself
+    try:
+        slots = _render_result_slots()
+        if slots is not None and len(slots):
+            slot = slots[slots.active_index]
+            key = _slot_key(slot)
+            _REAL_RENDER_SLOTS.add(key)
+            if getattr(slot, "name", "") == EXPORT_RENDER_SLOT_NAME:
+                with _PENDING_SLOT_RENAMES_LOCK:
+                    _PENDING_SLOT_RENAMES.append(key)
+    except Exception:
+        pass
+
+
+def _export_render_slot(slots, active_index=None):
+    """Index of the Render Result slot the export pass renders into.
+
+    Reuses the slot an earlier export made (Blender's RenderSlots can add a
+    slot but not remove one), so repeated exports do not grow the list --
+    but never the ACTIVE slot, nor one a real render ever went into
+    (_track_real_render_slot): either may hold a render the export must not
+    overwrite, and then a further "RISE export" slot is made.
+    """
+    for index, slot in enumerate(slots):
+        if getattr(slot, "name", "") == EXPORT_RENDER_SLOT_NAME and index != active_index and \
+                _slot_key(slot) not in _REAL_RENDER_SLOTS:
+            return index
+    slots.new(name=EXPORT_RENDER_SLOT_NAME)
+    return len(slots) - 1
+
+
+def _draw_node_view(layout, ntree, output_node, input_name):
+    """Draw the node-view template for one output socket.
+
+    The output node is the one the exporter itself translates (material:
+    the CYCLES-targeted output, mirroring ``ntreeShaderOutputNode``; world:
+    the active World Output), so the panel never shows a different graph
+    from the one RISE renders.
+    """
+    from bpy_extras.node_utils import find_node_input
+
+    if ntree is None or output_node is None:
+        layout.label(text="No output node")
+        return
+    socket = find_node_input(output_node, input_name)
+    if socket is None:
+        layout.label(text="Incompatible output node")
+        return
+    layout.template_node_view(ntree, output_node, socket)
+
+
+def _draw_use_nodes_fallback(layout, idblock) -> bool:
+    """Blender 4.x only: offer Use Nodes when the datablock has none.
+
+    Returns True when the caller should stop drawing.  On 5.x node trees are
+    mandatory and ``use_nodes`` is deprecated, so it is never read there.
+    """
+    from .blender_compat import uses_nodes
+
+    if uses_nodes(idblock):
+        return False
+    if tuple(bpy.app.version) < (5, 0, 0) and hasattr(idblock, "use_nodes"):
+        layout.prop(idblock, "use_nodes", icon="NODETREE")
+    else:
+        layout.label(text="No node tree")
+    return True
+
+
+class RISE_MATERIAL_PT_surface(bpy.types.Panel):
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "material"
+    bl_label = "Surface"
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        mat = getattr(context, "material", None)
+        return mat is not None and context.engine in cls.COMPAT_ENGINES and not getattr(mat, "grease_pencil", None)
+
+    def draw(self, context):
+        from .tangent_bake import find_material_output
+
+        layout = self.layout
+        layout.use_property_split = True
+        mat = context.material
+        if _draw_use_nodes_fallback(layout, mat):
+            return
+        _draw_node_view(layout, mat.node_tree, find_material_output(mat), "Surface")
+
+
+class RISE_MATERIAL_PT_volume(bpy.types.Panel):
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "material"
+    bl_label = "Volume"
+    bl_options = {"DEFAULT_CLOSED"}
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        mat = getattr(context, "material", None)
+        if mat is None or context.engine not in cls.COMPAT_ENGINES or getattr(mat, "grease_pencil", None):
+            return False
+        from .blender_compat import uses_nodes
+        return uses_nodes(mat)
+
+    def draw(self, context):
+        from .tangent_bake import find_material_output
+
+        layout = self.layout
+        layout.use_property_split = True
+        mat = context.material
+        _draw_node_view(layout, mat.node_tree, find_material_output(mat), "Volume")
+
+
+class RISE_WORLD_PT_surface(bpy.types.Panel):
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "world"
+    bl_label = "Surface"
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context, "world", None) is not None and context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        from .exporter import _find_world_output
+
+        layout = self.layout
+        layout.use_property_split = True
+        world = context.world
+        if _draw_use_nodes_fallback(layout, world):
+            # A node-less 4.x world still exports its colour as a uniform
+            # environment light, so keep that colour editable here.
+            layout.prop(world, "color")
+            return
+        _draw_node_view(layout, world.node_tree, _find_world_output(world), "Surface")
+
+
+class RISE_WORLD_PT_volume(bpy.types.Panel):
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "world"
+    bl_label = "Volume"
+    bl_options = {"DEFAULT_CLOSED"}
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None)
+        if world is None or context.engine not in cls.COMPAT_ENGINES:
+            return False
+        from .blender_compat import uses_nodes
+        return uses_nodes(world)
+
+    def draw(self, context):
+        from .exporter import _find_world_output
+
+        layout = self.layout
+        layout.use_property_split = True
+        world = context.world
+        _draw_node_view(layout, world.node_tree, _find_world_output(world), "Volume")
+
+
+class RISE_LIGHT_PT_light(bpy.types.Panel):
+    """The light fields the exporter reads (see exporter.py / light_math.py).
+
+    Blender's only BLENDER_RENDER-compatible light panel (DATA_PT_light)
+    draws nothing but the type row, and the full panels are EEVEE/Cycles
+    only, so without this RISE users could not edit power, colour, radius,
+    angle or area size at all.
+    """
+
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "data"
+    bl_label = "Light"
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context, "light", None) is not None and context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        light = context.light
+
+        layout.row().prop(light, "type", expand=True)
+        layout.use_property_split = True
+
+        col = layout.column()
+        if hasattr(light, "use_temperature"):
+            heading = col.column(align=True, heading="Temperature")
+            row = heading.row(align=True)
+            row.use_property_decorate = False
+            row.prop(light, "use_temperature", text="")
+            sub = row.row()
+            sub.active = light.use_temperature
+            sub.prop(light, "temperature", text="")
+            col.prop(light, "color", text="Tint" if light.use_temperature else "Color")
+        else:
+            col.prop(light, "color")
+
+        layout.separator()
+        col = layout.column()
+        col.prop(light, "energy")
+        for name in ("exposure", "normalize"):
+            if hasattr(light, name):
+                col.prop(light, name)
+
+        layout.separator()
+        col = layout.column()
+        if light.type in {"POINT", "SPOT"}:
+            col.prop(light, "shadow_soft_size", text="Radius")
+        elif light.type == "SUN":
+            col.prop(light, "angle")
+        elif light.type == "AREA":
+            col.prop(light, "shape")
+            sub = col.column(align=True)
+            if light.shape in {"SQUARE", "DISK"}:
+                sub.prop(light, "size")
+            else:
+                sub.prop(light, "size", text="Size X")
+                sub.prop(light, "size_y", text="Y")
+            if hasattr(light, "spread"):
+                col.prop(light, "spread")
+        if light.type in {"POINT", "SPOT", "SUN"}:
+            col.label(text="RISE lights are deltas: size only rescales power when Normalize is off.", icon="INFO")
+
+
+class RISE_LIGHT_PT_beam_shape(bpy.types.Panel):
+    # Stock DATA_PT_spot is parented to DATA_PT_EEVEE_light, which never
+    # shows under RISE, so its spot cone controls would be unreachable.
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "data"
+    bl_label = "Beam Shape"
+    bl_parent_id = "RISE_LIGHT_PT_light"
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        light = getattr(context, "light", None)
+        return light is not None and light.type == "SPOT" and context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        light = context.light
+        col = layout.column()
+        col.prop(light, "spot_size", text="Spot Size")
+        col.prop(light, "spot_blend", text="Blend", slider=True)
+        col.prop(light, "show_cone")
+
+
+class RISE_VIEWLAYER_PT_passes(bpy.types.Panel):
+    """The passes RISE writes (see engine.compute_aov_mask / update_render_passes)."""
+
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "view_layer"
+    bl_label = "Passes"
+    COMPAT_ENGINES = {RISEBlenderRenderEngine.bl_idname}
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine in cls.COMPAT_ENGINES
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        view_layer = context.view_layer
+        col = layout.column(heading="Include", align=True)
+        col.prop(view_layer, "use_pass_combined")
+        col.prop(view_layer, "use_pass_z")
+        col.prop(view_layer, "use_pass_normal")
+        col.prop(view_layer, "use_pass_diffuse_color", text="Albedo")
 
 
 CUSTOM_PANELS = (
@@ -633,20 +1122,67 @@ CUSTOM_PANELS = (
     RISE_RENDER_PT_bridge,
     RISE_RENDER_PT_materials,
     RISE_CAMERA_PT_photographic,
+    RISE_MATERIAL_PT_surface,
+    RISE_MATERIAL_PT_volume,
+    RISE_WORLD_PT_surface,
+    RISE_WORLD_PT_volume,
+    RISE_LIGHT_PT_light,
+    RISE_LIGHT_PT_beam_shape,
+    RISE_VIEWLAYER_PT_passes,
+)
+
+
+# Engine-agnostic stock panels whose COMPAT_ENGINES omit BLENDER_RENDER but
+# that draw nothing renderer-specific: the material slot list, the material
+# preview (fed by bl_use_preview), and the camera depth-of-field panels the
+# exporter reads (focus object / distance, f-stop).  Surface / Volume /
+# World / Light / Passes get RISE-specific panels above instead, because the
+# stock ones pick EEVEE-targeted outputs or show passes RISE does not write.
+_EXTRA_STOCK_PANELS = (
+    "EEVEE_MATERIAL_PT_context_material",
+    "MATERIAL_PT_preview",
+    "DATA_PT_camera_dof",
+    "DATA_PT_camera_dof_aperture",
 )
 
 
 def _builtin_panels():
     exclude_panels = {
         "VIEWLAYER_PT_filter",
+        # Draws only the light type row; RISE_LIGHT_PT_light replaces it.
+        "DATA_PT_light",
+        # Child of DATA_PT_EEVEE_light; RISE_LIGHT_PT_beam_shape replaces it.
+        "DATA_PT_spot",
     }
 
-    panels = []
-    for panel in bpy.types.Panel.__subclasses__():
+    subclasses = bpy.types.Panel.__subclasses__()
+    # Some stock panels reuse another panel's COMPAT_ENGINES *set object*
+    # (NODE_DATA_PT_light assigns DATA_PT_light's), so adding the engine to
+    # one adds it to both.  Find every panel sharing an excluded panel's set
+    # by marking those sets with a sentinel for the duration of the scan.
+    sentinel = "__RISE_EXCLUDED_PANEL_PROBE__"
+    marked = []
+    for panel in subclasses:
         compat_engines = getattr(panel, "COMPAT_ENGINES", None)
-        if compat_engines and "BLENDER_RENDER" in compat_engines and panel.__name__ not in exclude_panels:
-            panels.append(panel)
+        if panel.__name__ in exclude_panels and isinstance(compat_engines, set):
+            compat_engines.add(sentinel)
+            marked.append(compat_engines)
+    try:
+        panels = []
+        for panel in subclasses:
+            compat_engines = getattr(panel, "COMPAT_ENGINES", None)
+            if not compat_engines or panel.__name__ in exclude_panels or sentinel in compat_engines:
+                continue
+            if "BLENDER_RENDER" in compat_engines or panel.__name__ in _EXTRA_STOCK_PANELS:
+                panels.append(panel)
+    finally:
+        for compat_engines in marked:
+            compat_engines.discard(sentinel)
     return panels
+
+
+def _export_menu_entry(self, context):
+    self.layout.operator(RISE_OT_export_risescene.bl_idname, text="RISE Scene (.RISEscene)")
 
 
 def register():
@@ -656,8 +1192,29 @@ def register():
     for panel in _builtin_panels():
         panel.COMPAT_ENGINES.add(RISEBlenderRenderEngine.bl_idname)
 
+    export_menu = getattr(bpy.types, "TOPBAR_MT_file_export", None)
+    if export_menu is not None:
+        export_menu.append(_export_menu_entry)
+
+    handlers = getattr(getattr(bpy.app, "handlers", None), "render_pre", None)
+    if handlers is not None and _track_real_render_slot not in handlers:
+        handlers.append(_track_real_render_slot)
+    timers = getattr(getattr(bpy, "app", None), "timers", None)
+    if timers is not None and not timers.is_registered(_drain_slot_renames):
+        timers.register(_drain_slot_renames, first_interval=0.5, persistent=True)
+
 
 def unregister():
+    timers = getattr(getattr(bpy, "app", None), "timers", None)
+    if timers is not None and timers.is_registered(_drain_slot_renames):
+        timers.unregister(_drain_slot_renames)
+    handlers = getattr(getattr(bpy.app, "handlers", None), "render_pre", None)
+    if handlers is not None and _track_real_render_slot in handlers:
+        handlers.remove(_track_real_render_slot)
+    export_menu = getattr(bpy.types, "TOPBAR_MT_file_export", None)
+    if export_menu is not None:
+        export_menu.remove(_export_menu_entry)
+
     for panel in _builtin_panels():
         panel.COMPAT_ENGINES.discard(RISEBlenderRenderEngine.bl_idname)
 

@@ -444,10 +444,16 @@ static void PartB_HandReflectedTwin()
 	// the twin must hit the mirrored object at the same point with the same
 	// normals -- and the front-faces-only flags mean a handedness defect shows
 	// up as a MISS, not merely as a shading difference.
+	//
+	// The grid is offset (0.0137, 0.0037) off the round lattice so that no
+	// cell lands on the fan apex (-0.55, 0.45): the unshifted cell
+	// `-1.25 + 5*0.14` sits within an ulp of it, where the hit face -- and so
+	// the geometric normal -- is a tie-break that differs between the two
+	// meshes (see the back-face block below), and it failed on MSVC.
 	for( int iy = 0; iy < 9; ++iy ) {
 		for( int ix = 0; ix < 9; ++ix ) {
-			const double x = -1.25 + ix * 0.14;
-			const double y =  0.06 + iy * 0.13;
+			const double x = -1.2363 + ix * 0.14;
+			const double y =  0.0637 + iy * 0.13;
 			const Ray ray( Point3( x, y, 4.0 ), Vector3( 0, 0, -1 ) );
 
 			RayIntersection riT( ray, nullRasterizerState );
@@ -524,8 +530,9 @@ static void PartB_HandReflectedTwin()
 	// non-coplanar faces the geometric normal is genuinely four-valued, and no
 	// intersector can make two differently-built meshes -- or, for the twin,
 	// two different traversal orders of the SAME mesh -- agree on which face
-	// owns it.  The front-face grid above escapes the same trap only by
-	// rounding luck (its cell `-1.25 + 5*0.14` lands 1.1e-16 short of -0.55).
+	// owns it.  The front-face grid above escaped the same trap only by
+	// rounding luck (its cell `-1.25 + 5*0.14` lands 1.1e-16 short of -0.55)
+	// until that luck ran out on MSVC; it is now offset off the apex.
 	// The probes below are therefore placed strictly INTERIOR to each of the
 	// four fan triangles -- off every vertex and every shared edge -- which
 	// also turns one probe into four and gives every face back-face coverage

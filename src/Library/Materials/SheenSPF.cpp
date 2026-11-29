@@ -70,7 +70,10 @@ void SheenSPF::Scatter(
 	}
 	const Vector3 n = myonb.w();
 
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 	const Vector3 wo = GeometricUtilities::CreateDiffuseVector( myonb, ptrand );
 
 	const Scalar nDotL = Vector3Ops::Dot( wo, n );
@@ -132,7 +135,9 @@ void SheenSPF::ScatterNM(
 	}
 	const Vector3 n = myonb.w();
 
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 	const Vector3 wo = GeometricUtilities::CreateDiffuseVector( myonb, ptrand );
 
 	const Scalar nDotL = Vector3Ops::Dot( wo, n );

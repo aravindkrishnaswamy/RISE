@@ -816,7 +816,10 @@ static void Test4_FootprintFade()
 		RandomNumberGenerator rng( 12345 );
 		Scalar acc = 0;
 		for( int i = 0; i < N; i++ ) {
-			const Point3 p( rng.CanonicalRandom() * 2 - 1, rng.CanonicalRandom() * 2 - 1, 0 );
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 2 - 1, pV * 2 - 1, 0 );
 			RayIntersectionGeometric ri = MakeRI( p );
 			ri.txFootprint.widthValid = true;	// the flag the step rule keys on
 			ri.txFootprint.valid = true;
@@ -1423,8 +1426,10 @@ static void Test7_Handedness()
 	int kept = 0, probes = 0, actuallyPerturbed = 0;
 	RandomNumberGenerator rng( 4242 );
 	for( int i = 0; i < 500; i++ ) {
+		const double riU = rng.CanonicalRandom();
+		const double riV = rng.CanonicalRandom();
 		RayIntersectionGeometric ri = MakeRI( Point3(
-			rng.CanonicalRandom() * 2 - 1, rng.CanonicalRandom() * 2 - 1, 0 ) );
+			riU * 2 - 1, riV * 2 - 1, 0 ) );
 
 		// A geometry-supplied tangent (so the projection branch runs) plus
 		// the deliberate FlipV that Object::IntersectRay applies to a

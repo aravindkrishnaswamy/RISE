@@ -9338,11 +9338,15 @@ ManifoldSolver::SMSContribution ManifoldSolver::EvaluateAtShadingPoint(
 			Point3 sp;
 			Vector3 sn;
 			Point2 sc;
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const Scalar xi2U = loopSampler.Get1D();
+			const Scalar xi2V = loopSampler.Get1D();
+			const Scalar xi2W = loopSampler.Get1D();
 			pMirrorCaster->UniformRandomPoint(
 				&sp, &sn, &sc,
-				Point3( loopSampler.Get1D(),
-				        loopSampler.Get1D(),
-				        loopSampler.Get1D() ) );
+				Point3( xi2U,
+				        xi2V,
+				        xi2W ) );
 
 			std::vector<ManifoldVertex> mirrorChain;
 			const unsigned int mirrorLen = BuildSeedChain(
@@ -9742,9 +9746,12 @@ ManifoldSolver::SMSContribution ManifoldSolver::EvaluateAtShadingPoint(
 			Point3 sp;
 			Vector3 sn;
 			Point2 sc;
+			const Scalar xiU = loopSampler.Get1D();
+			const Scalar xiV = loopSampler.Get1D();
+			const Scalar xiW = loopSampler.Get1D();
 			pFirstCaster->UniformRandomPoint(
 				&sp, &sn, &sc,
-				Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+				Point3( xiU, xiV, xiW ) );
 			ManifoldVertex mv = baseSeedChain[0];
 			mv.position = sp;
 			mv.normal   = sn;
@@ -10267,9 +10274,12 @@ ManifoldSolver::SMSContribution ManifoldSolver::EvaluateAtShadingPointUniform(
 		Point3 sp;
 		Vector3 sn;
 		Point2 sc;
+		const Scalar xi3U = loopSampler.Get1D();
+		const Scalar xi3V = loopSampler.Get1D();
+		const Scalar xi3W = loopSampler.Get1D();
 		pCasterObj->UniformRandomPoint(
 			&sp, &sn, &sc,
-			Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+			Point3( xi3U, xi3V, xi3W ) );
 		trialSeed.clear();
 		// Uniform mode: sp is the direction probe, NOT the emitter.
 		// Disable BuildSeedChain's emitter-projection stop so the
@@ -10298,9 +10308,12 @@ ManifoldSolver::SMSContribution ManifoldSolver::EvaluateAtShadingPointUniform(
 		Point3 sp;
 		Vector3 sn;
 		Point2 sc;
+		const Scalar xi2U = loopSampler.Get1D();
+		const Scalar xi2V = loopSampler.Get1D();
+		const Scalar xi2W = loopSampler.Get1D();
 		pCasterObj->UniformRandomPoint(
 			&sp, &sn, &sc,
-			Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+			Point3( xi2U, xi2V, xi2W ) );
 		outSeeds.clear();
 		BuildSeedChainBranching( pos, sp, scene, caster, loopSampler, outSeeds,
 			/*applyEmitterStop=*/ false, pIorStack );	// DL-290
@@ -10450,9 +10463,12 @@ ManifoldSolver::SMSContribution ManifoldSolver::EvaluateAtShadingPointUniform(
 				Point3 sp_t;
 				Vector3 sn_t;
 				Point2 sc_t;
+				const Scalar xiU = loopSampler.Get1D();
+				const Scalar xiV = loopSampler.Get1D();
+				const Scalar xiW = loopSampler.Get1D();
 				pCasterObj->UniformRandomPoint(
 					&sp_t, &sn_t, &sc_t,
-					Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+					Point3( xiU, xiV, xiW ) );
 
 				std::vector<ManifoldVertex> trialChain;
 				bool match = false;
@@ -10732,9 +10748,12 @@ ManifoldSolver::SMSContributionNM ManifoldSolver::EvaluateAtShadingPointNMUnifor
 		Point3 sp;
 		Vector3 sn;
 		Point2 sc;
+		const Scalar xi3U = loopSampler.Get1D();
+		const Scalar xi3V = loopSampler.Get1D();
+		const Scalar xi3W = loopSampler.Get1D();
 		pCasterObj->UniformRandomPoint(
 			&sp, &sn, &sc,
-			Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+			Point3( xi3U, xi3V, xi3W ) );
 		trialSeed.clear();
 		// Uniform mode — see RGB variant comment.  applyEmitterStop=false.
 		const unsigned int chainLen = BuildSeedChain(
@@ -10755,9 +10774,12 @@ ManifoldSolver::SMSContributionNM ManifoldSolver::EvaluateAtShadingPointNMUnifor
 		Point3 sp;
 		Vector3 sn;
 		Point2 sc;
+		const Scalar xi2U = loopSampler.Get1D();
+		const Scalar xi2V = loopSampler.Get1D();
+		const Scalar xi2W = loopSampler.Get1D();
 		pCasterObj->UniformRandomPoint(
 			&sp, &sn, &sc,
-			Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+			Point3( xi2U, xi2V, xi2W ) );
 		outSeeds.clear();
 		BuildSeedChainBranching( pos, sp, scene, caster, loopSampler, outSeeds,
 			/*applyEmitterStop=*/ false, pIorStack );	// DL-290
@@ -10869,9 +10891,12 @@ ManifoldSolver::SMSContributionNM ManifoldSolver::EvaluateAtShadingPointNMUnifor
 				Point3 sp_t;
 				Vector3 sn_t;
 				Point2 sc_t;
+				const Scalar xiU = loopSampler.Get1D();
+				const Scalar xiV = loopSampler.Get1D();
+				const Scalar xiW = loopSampler.Get1D();
 				pCasterObj->UniformRandomPoint(
 					&sp_t, &sn_t, &sc_t,
-					Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+					Point3( xiU, xiV, xiW ) );
 
 				std::vector<ManifoldVertex> trialChain;
 				bool match = false;
@@ -11374,8 +11399,11 @@ ManifoldSolver::SMSContributionNM ManifoldSolver::EvaluateAtShadingPointNM(
         if(!ProbeIsPureMirrorCaster(mirror)) continue;
         for(unsigned m=0;m<std::max(config.multiTrials,1u);++m) {
             Point3 point;Vector3 normal;Point2 uv;
+            const Scalar xi2U = loopSampler.Get1D();
+            const Scalar xi2V = loopSampler.Get1D();
+            const Scalar xi2W = loopSampler.Get1D();
             mirror->UniformRandomPoint(&point,&normal,&uv,
-                Point3(loopSampler.Get1D(),loopSampler.Get1D(),loopSampler.Get1D()));
+                Point3(xi2U,xi2V,xi2W));
             std::vector<ManifoldVertex> chain;
             if(BuildSeedChain(pos,point,scene,caster,chain,false,pIorStack,&sampler)>0
                 && !chain.empty() && chain.front().pObject==mirror) {
@@ -11512,9 +11540,12 @@ ManifoldSolver::SMSContributionNM ManifoldSolver::EvaluateAtShadingPointNM(
 			Point3 sp;
 			Vector3 sn;
 			Point2 sc;
+			const Scalar xiU = loopSampler.Get1D();
+			const Scalar xiV = loopSampler.Get1D();
+			const Scalar xiW = loopSampler.Get1D();
 			pFirstCaster->UniformRandomPoint(
 				&sp, &sn, &sc,
-				Point3( loopSampler.Get1D(), loopSampler.Get1D(), loopSampler.Get1D() ) );
+				Point3( xiU, xiV, xiW ) );
 			ManifoldVertex mv = baseSeedChain[0];
 			mv.position = sp;
 			mv.normal   = sn;

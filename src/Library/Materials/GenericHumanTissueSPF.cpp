@@ -171,9 +171,12 @@ void GenericHumanTissueSPF::Scatter(
 			// Scattering
 			if( diffuse ) {
 				// Just diffusely scatter the ray and send it on its way
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const Scalar xi2U = sampler.Get1D();
+				const Scalar xi2V = sampler.Get1D();
 				trans.ray.SetDir(GeometricUtilities::Perturb( ri.ray.Dir(),
-					acos( sqrt(sampler.Get1D()) ),
-					sampler.Get1D() * TWO_PI
+					acos( sqrt(xi2U) ),
+					xi2V * TWO_PI
 				));
 			} else {
 				// Apply the henyey-greenstein phase function for the scattering
@@ -191,9 +194,11 @@ void GenericHumanTissueSPF::Scatter(
 	} else{
 		if( diffuse ) {
 			// Just diffusely scatter the ray and send it on its way
+			const Scalar xiU = sampler.Get1D();
+			const Scalar xiV = sampler.Get1D();
 			trans.ray.SetDir(GeometricUtilities::Perturb( ri.ray.Dir(),
-				acos( sqrt(sampler.Get1D()) ),
-				sampler.Get1D() * TWO_PI
+				acos( sqrt(xiU) ),
+				xiV * TWO_PI
 			));
 		} else {
 			// Apply the henyey-greenstein phase function for the scattering
@@ -241,9 +246,11 @@ void GenericHumanTissueSPF::ScatterNM(
 			// Scattering
 			if( diffuse ) {
 				// Just diffusely scatter the ray and send it on its way
+				const Scalar xi2U = sampler.Get1D();
+				const Scalar xi2V = sampler.Get1D();
 				trans.ray.SetDir(GeometricUtilities::Perturb( ri.ray.Dir(),
-					acos( sqrt(sampler.Get1D()) ),
-					sampler.Get1D() * TWO_PI
+					acos( sqrt(xi2U) ),
+					xi2V * TWO_PI
 				));
 			} else {
 				// Apply the henyey-greenstein phase function for the scattering
@@ -263,9 +270,11 @@ void GenericHumanTissueSPF::ScatterNM(
 	} else{
 		if( diffuse ) {
 			// Just diffusely scatter the ray and send it on its way
+			const Scalar xiU = sampler.Get1D();
+			const Scalar xiV = sampler.Get1D();
 			trans.ray.SetDir(GeometricUtilities::Perturb( ri.ray.Dir(),
-				acos( sqrt(sampler.Get1D()) ),
-				sampler.Get1D() * TWO_PI
+				acos( sqrt(xiU) ),
+				xiV * TWO_PI
 			));
 		} else {
 			// Apply the henyey-greenstein phase function for the scattering

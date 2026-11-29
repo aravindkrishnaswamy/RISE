@@ -197,7 +197,10 @@ void FabricSPF::ScatterImpl(
 		//     than adopted.  REFLECTION-ONLY: a cosine draw about the
 		//     ray-facing normal is above that normal by construction, so
 		//     this branch is untouched by P1.1.
-		const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Point2 ptrand( ptrandU, ptrandV );
 		const Vector3 wo = GeometricUtilities::CreateDiffuseVector( onb, ptrand );
 
 		const Scalar cosWo = Vector3Ops::Dot( wo, n );

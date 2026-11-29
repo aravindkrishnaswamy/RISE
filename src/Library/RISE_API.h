@@ -2384,6 +2384,25 @@ namespace RISE
 								Scalar               bias			///< [in] additive offset
 								);
 
+	//! The extended form of RISE_API_CreatePainterChannelScalarPainter:
+	//! `v = bias + scale * raw`, where with `clamp` the raw channel value is
+	//! first clamped to [clampMin, clampMax] (a non-finite one replaced by
+	//! `nanValue`), and with `square` the result is v * v from ONE source
+	//! evaluation (the `scalar_painter` `painter` form's `clamp_min` /
+	//! `clamp_max` / `nan_value` / `square`).  Refuses clampMin > clampMax.
+	bool RISE_API_CreateClampedPainterChannelScalarPainter(
+								IScalarPainter**     ppi,			///< [out] Pointer to receive the painter
+								const IPainter&      source,		///< [in] Any colour painter (addref'd)
+								unsigned int         channel,		///< [in] 0=R, 1=G, 2=B, 3=A
+								Scalar               scale,		///< [in] multiplier on the (clamped) channel
+								Scalar               bias,			///< [in] additive offset
+								bool                 clamp,			///< [in] clamp the raw channel value
+								Scalar               clampMin,		///< [in] lower clamp of the raw channel
+								Scalar               clampMax,		///< [in] upper clamp of the raw channel
+								Scalar               nanValue,		///< [in] replaces a non-finite raw value (clamp only)
+								bool                 square			///< [in] square the remapped value
+								);
+
 	//! Creates a 3-channel RGB bridge from any IPainter to IScalarPainter
 	//! (`scalar_painter { painter ... channel RGB }`).  Forwards all three RGB
 	//! channels of `source.GetColor(ri)` remapped as `bias + scale * c[i]`,

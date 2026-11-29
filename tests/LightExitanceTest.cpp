@@ -257,8 +257,12 @@ static void TestSpotLight( const Scalar innerDeg, const Scalar outerDeg )
 	int outsideCone = 0;
 	for( int i = 0; i < gPhotonSamples; i++ )
 	{
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double photonU = rng.CanonicalRandom();
+		const double photonV = rng.CanonicalRandom();
+		const double photonW = rng.CanonicalRandom();
 		const Ray photon = pLight->generateRandomPhoton( Point3(
-			rng.CanonicalRandom(), rng.CanonicalRandom(), rng.CanonicalRandom() ) );
+			photonU, photonV, photonW ) );
 		const Scalar cosAngle = Vector3Ops::Dot( photon.Dir(), dir );
 		const Scalar angle = acos( r_min( 1.0, cosAngle ) );
 		if( angle > halfOuter + 1e-6 ) {
@@ -383,8 +387,11 @@ static void TestPhotonPowerWeighting( const char* label, ILightPriv& light )
 
 	for( int i = 0; i < N; i++ )
 	{
+		const double photonU = rng.CanonicalRandom();
+		const double photonV = rng.CanonicalRandom();
+		const double photonW = rng.CanonicalRandom();
 		const Ray photon = light.generateRandomPhoton( Point3(
-			rng.CanonicalRandom(), rng.CanonicalRandom(), rng.CanonicalRandom() ) );
+			photonU, photonV, photonW ) );
 		const Scalar pdf = light.pdfDirection( photon.Dir() );
 		if( pdf > 0 ) {
 			sumWeightedPower = sumWeightedPower + light.emittedRadiance( photon.Dir() ) * (1.0 / pdf);

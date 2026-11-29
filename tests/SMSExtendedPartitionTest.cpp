@@ -1022,7 +1022,11 @@ static bool g_ballMeasure=false;
 static void BallLensFixture(bool dielectric)
 {
     const std::string label=dielectric?"DL-379 ball lens dielectric scattering 1e5":"DL-372 ball lens perfect refractor";
-    const unsigned spp=g_quick?16:32, n=4;
+    // n = 8, not 4: the extended image is heavy-tailed, and 4 salted renders
+    // both read low and under-state their own se -- n 4 read ext/PT 0.961
+    // with se 0.14 (5.8 combined se), while n 12 at 64 spp reads 0.991 +-
+    // 0.014 (per-image sd ~5 %).  n 8 at 32 spp: 0.982, 1.5 combined se.
+    const unsigned spp=g_quick?16:32, n=8;
     // DL-372 gates extended vs PT; DL-379 pins extended vs VCM.
     const bool wantPT=g_ballMeasure||!dielectric, wantVCM=g_ballMeasure||dielectric;
     std::vector<double> ext,legacy,kept,pt,vcm,extSeconds,legacySeconds;

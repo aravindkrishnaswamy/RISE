@@ -307,10 +307,14 @@ static void RunDifferential(
 
 	DiffResult local;
 	for( unsigned int i = 0; i < nPoints; ++i ) {
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			lo.x + ( hi.x - lo.x ) * rng.CanonicalRandom(),
-			lo.y + ( hi.y - lo.y ) * rng.CanonicalRandom(),
-			lo.z + ( hi.z - lo.z ) * rng.CanonicalRandom() );
+			lo.x + ( hi.x - lo.x ) * pU,
+			lo.y + ( hi.y - lo.y ) * pV,
+			lo.z + ( hi.z - lo.z ) * pW );
 
 		const Scalar r = radii[ i % 3 ];
 
@@ -605,10 +609,13 @@ static void TestConcurrency( const TriangleMeshGeometryIndexed* mesh )
 	RandomNumberGenerator rng( 98765u );
 	const BoundingBox bb = mesh->GenerateBoundingBox();
 	for( unsigned int i = 0; i < N; ++i ) {
+		const double xiU = rng.CanonicalRandom();
+		const double xiV = rng.CanonicalRandom();
+		const double xiW = rng.CanonicalRandom();
 		pts.push_back( Point3(
-			bb.ll.x - 0.5 + ( bb.ur.x - bb.ll.x + 1.0 ) * rng.CanonicalRandom(),
-			bb.ll.y - 0.5 + ( bb.ur.y - bb.ll.y + 1.0 ) * rng.CanonicalRandom(),
-			bb.ll.z - 0.5 + ( bb.ur.z - bb.ll.z + 1.0 ) * rng.CanonicalRandom() ) );
+			bb.ll.x - 0.5 + ( bb.ur.x - bb.ll.x + 1.0 ) * xiU,
+			bb.ll.y - 0.5 + ( bb.ur.y - bb.ll.y + 1.0 ) * xiV,
+			bb.ll.z - 0.5 + ( bb.ur.z - bb.ll.z + 1.0 ) * xiW ) );
 	}
 
 	std::vector<Scalar> serial( N, Scalar( -1 ) );
@@ -823,10 +830,13 @@ static void TestCandidateSourcesAgree()
 	unsigned int mismatch = 0, agreedAnswered = 0, agreedFar = 0;
 	const Scalar radii[3] = { Scalar( 0.25 ), Scalar( 1.0 ), Scalar( 4.0 ) };
 	for( unsigned int i = 0; i < N; ++i ) {
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			-8.0 + 14.0 * rng.CanonicalRandom(),
-			-2.0 +  6.0 * rng.CanonicalRandom(),
-			-4.0 +  8.0 * rng.CanonicalRandom() );
+			-8.0 + 14.0 * pU,
+			-2.0 +  6.0 * pV,
+			-4.0 +  8.0 * pW );
 		// Rotate `self` through the set too, so the self-exclusion rule is
 		// exercised on both paths and not only the geometry lookup.
 		const IObject* self = objs[ i % objs.size() ];

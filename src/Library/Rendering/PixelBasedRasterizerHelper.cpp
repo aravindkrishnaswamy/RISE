@@ -3288,10 +3288,14 @@ void PixelBasedRasterizerHelper::PrepareImageForNewRender( IRasterImage& img, co
 		// locks.  No-op when `img` isn't the FrameStore beauty view.
 		FrameStoreBulkBracket bracket( mFrameStore, img );
 		// GlobalRNG is fine here — single-threaded prelude.
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double xiU = GlobalRNG().CanonicalRandom();
+		const double xiV = GlobalRNG().CanonicalRandom();
+		const double xiW = GlobalRNG().CanonicalRandom();
 		img.Clear( RISEColor(
-			GlobalRNG().CanonicalRandom()*0.6+0.3,
-			GlobalRNG().CanonicalRandom()*0.6+0.3,
-			GlobalRNG().CanonicalRandom()*0.6+0.3,
+			xiU*0.6+0.3,
+			xiV*0.6+0.3,
+			xiW*0.6+0.3,
 			1.0 ), pRect );
 	}
 

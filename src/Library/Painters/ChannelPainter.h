@@ -139,6 +139,8 @@ namespace RISE
 			void SetIntermediateValue( const IKeyframeParameter& val ) { (void)val; };
 			void RegenerateData( ) {};
 			unsigned int GetPathDependence() const { return source.GetPathDependence(); }
+			//! DL-292: reads P when an operand does.
+			bool ReadsWorldPosition() const { return source.ReadsWorldPosition(); }
 		};
 	}
 }

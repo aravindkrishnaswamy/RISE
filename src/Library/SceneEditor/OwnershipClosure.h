@@ -34,6 +34,7 @@
 #include "../Parsers/ChunkDescriptor.h"
 #include "../Utilities/RString.h"
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -162,10 +163,17 @@ namespace RISE
 			std::map<Cst::NodeId, const SceneReferenceGraph::DocumentChunk*> byId;
 			std::map<Cst::NodeId, std::set<Cst::NodeId> > rev;   //!< target -> referrers
 			std::map<Cst::NodeId, std::set<Cst::NodeId> > fwd;   //!< referrer -> targets (`Compute` only)
+			//! The chunks `byId` points into when `BuildAdjacencyFor` scanned
+			//! `doc` itself (no `prescanned`); null when the caller's
+			//! `prescanned` backs `byId`.  Shared so a copied or moved
+			//! Adjacency keeps pointing at live chunks.
+			std::shared_ptr<const std::vector<SceneReferenceGraph::DocumentChunk> > ownedChunks;
 		};
 
 		//! Build `Adjacency` once for `doc`. Optional `prescanned`/`snapshot`, when non-null,
-		//! MUST come from `SceneReferenceGraph::AllChunks(doc)` / `EdgesAndDangling(doc, prescanned)`.
+		//! MUST come from `SceneReferenceGraph::AllChunks(doc)` / `EdgesAndDangling(doc, prescanned)`,
+		//! and a caller-supplied `prescanned` must outlive the returned Adjacency (`byId` points
+		//! into it).  Without `prescanned` the Adjacency owns its own scan (`ownedChunks`).
 		static Adjacency BuildAdjacencyFor(
 			const Cst::Document& doc,
 			const std::vector<SceneReferenceGraph::DocumentChunk>* prescanned = nullptr,

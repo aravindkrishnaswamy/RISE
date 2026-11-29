@@ -3479,6 +3479,144 @@ int main()
 			"resident projected-Heun owner routes every copy/read through its measured transfer ledger" );
 	}
 
+	// (9) Unsequenced random draws.  Two or more sampler / RNG draws in
+	// DIFFERENT argument slots of one call or constructor --
+	// `Point2( s.Get1D(), s.Get1D() )` -- are evaluated in an unspecified
+	// order: Clang goes left to right, MSVC (and GCC) right to left, so one
+	// seed hands the slots different values per compiler and Windows renders
+	// a different Monte Carlo realization from the macOS one every golden
+	// and statistical tolerance was recorded on (and a scripted test sampler
+	// hands its values to the wrong slots).  Hoist each draw into its own
+	// statement, in left-to-right order.  Opt out with `// HYGIENE-OK:
+	// <reason>` on the call's line.
+	{
+		static const char* const kDraws[] = { "Get1D", "Get2D", "GetAlpha1D", "CanonicalRandom",
+			"RandomScalar", "RandomInt", "NextIndependent", "genrand_res53", "genrand_real2" };
+		auto isIdent = []( char c ) { return std::isalnum( (unsigned char)c ) != 0 || c == '_'; };
+		// Length up to and excluding the call's '(' if a draw call starts at i, else 0.
+		auto drawAt = [&]( const std::string& s, std::size_t i ) -> std::size_t {
+			if( i > 0 && isIdent( s[i - 1] ) ) return 0;
+			for( const char* d : kDraws ) {
+				const std::size_t len = std::strlen( d );
+				if( s.compare( i, len, d ) != 0 ) continue;
+				if( i + len < s.size() && isIdent( s[i + len] ) ) continue;
+				std::size_t j = i + len;
+				while( j < s.size() && std::isspace( (unsigned char)s[j] ) ) ++j;
+				if( j < s.size() && s[j] == '(' ) return j - i;
+			}
+			return 0;
+		};
+		struct Frame { std::size_t open; int slot; std::set<int> drawSlots; bool paren; };
+		std::vector<std::string> unsequenced;
+		int filesScanned = 0;
+		auto scanFile = [&]( const fs::path& f, const std::string& label ) {
+			const std::string raw = SlurpFile( f );
+			std::string code = StripCommentsPreservingLayout( raw );
+			// Blank string / char literal contents (the stripper keeps them).
+			for( std::size_t i = 0; i < code.size(); ++i ) {
+				if( code[i] != '"' && code[i] != '\'' ) continue;
+				const char quote = code[i];
+				std::size_t j = i + 1;
+				while( j < code.size() && code[j] != quote && code[j] != '\n' ) {
+					if( code[j] == '\\' && j + 1 < code.size() ) { code[j] = ' '; ++j; }
+					code[j] = ' ';
+					++j;
+				}
+				i = j;
+			}
+			++filesScanned;
+			std::vector<Frame> stack;
+			for( std::size_t i = 0; i < code.size(); ++i ) {
+				const char c = code[i];
+				if( c == ';' ) { stack.clear(); continue; }   // a full-expression ends
+				if( const std::size_t len = drawAt( code, i ) ) {
+					for( Frame& fr : stack ) fr.drawSlots.insert( fr.slot );
+					i += len;   // now on the draw call's '('
+					stack.push_back( Frame{ i, 0, {}, true } );
+					continue;
+				}
+				if( c == '(' || c == '{' ) { stack.push_back( Frame{ i, 0, {}, c == '(' } ); continue; }
+				if( ( c == ')' || c == '}' ) && !stack.empty() ) {
+					const Frame fr = stack.back();
+					stack.pop_back();
+					// A braced init-list IS evaluated left to right; only (...) is unspecified.
+					if( fr.paren && fr.drawSlots.size() >= 2 ) {
+						const std::size_t lineNo = 1 + std::count( code.begin(), code.begin() + fr.open, '\n' );
+						const std::size_t ls = raw.rfind( '\n', fr.open );
+						const std::size_t le = raw.find( '\n', fr.open );
+						const std::string line = raw.substr( ls == std::string::npos ? 0 : ls + 1,
+							( le == std::string::npos ? raw.size() : le ) - ( ls == std::string::npos ? 0 : ls + 1 ) );
+						if( line.find( "HYGIENE-OK" ) == std::string::npos )
+							unsequenced.push_back( label + ":" + std::to_string( lineNo ) );
+					}
+					continue;
+				}
+				if( c == ',' && !stack.empty() ) ++stack.back().slot;
+			}
+		};
+		for( const fs::path& root : { repoRoot / "src" / "Library", testsDir } ) {
+			for( const auto& entry : fs::recursive_directory_iterator( root ) ) {
+				if( !entry.is_regular_file() ) continue;
+				const fs::path& f = entry.path();
+				const std::string ext = f.extension().string();
+				if( ext != ".cpp" && ext != ".h" && ext != ".hpp" && ext != ".inl" ) continue;
+				if( f.filename() == "AbiAndCodeInvariantsTest.cpp" ) continue;
+				scanFile( f, f.lexically_relative( repoRoot ).generic_string() );
+			}
+		}
+		Check( filesScanned > 100, "(9) scanned src/Library and tests/ for unsequenced random draws" );
+		for( const std::string& o : unsequenced ) {
+			std::cout << "  UNSEQUENCED random draws (argument order is compiler-specific): " << o << std::endl;
+		}
+		Check( unsequenced.empty(),
+		       "(9) no call or constructor takes two or more random draws as separate arguments "
+		       "(hoist each draw into its own statement, left to right)" );
+	}
+
+	// DL-292: a painter that forwards another painter's GetPathDependence()
+	// is a composite, and must forward ReadsWorldPosition() too -- or a
+	// P-reading painter wrapped in it slips past
+	// RefuseUngradableWorldPositionIor as a silently ungraded `ior`.
+	{
+		const fs::path paintersDir = testsDir.parent_path() / "src" / "Library" / "Painters";
+		std::vector<std::string> missing;
+		std::error_code ec;
+		size_t composites = 0;
+		for( const fs::directory_entry& e : fs::directory_iterator( paintersDir, ec ) ) {
+			if( !e.is_regular_file() || e.path().extension() != ".h" ) {
+				continue;
+			}
+			std::ifstream in( e.path() );
+			std::stringstream text;
+			text << in.rdbuf();
+			const std::string t = text.str();
+			const bool forwards = t.find( "GetPathDependence() const" ) != std::string::npos &&
+				( t.find( ".GetPathDependence()" ) != std::string::npos || t.find( "->GetPathDependence()" ) != std::string::npos ||
+				  t.find( "CompositeGetPathDependence(" ) != std::string::npos );
+			if( !forwards ) {
+				continue;
+			}
+			++composites;
+			// A forward (an operand's ReadsWorldPosition() is called) or an
+			// unconditional `return true`; a `return false` override does not
+			// count.  TEXTUAL: a mention in a comment would count, and so would
+			// a composite forwarding only some operands (every current header
+			// forwards all) -- a guard against forgetting, not a proof.
+			const bool reports = t.find( ".ReadsWorldPosition()" ) != std::string::npos ||
+				t.find( "->ReadsWorldPosition()" ) != std::string::npos ||
+				t.find( "CompositeReadsWorldPosition(" ) != std::string::npos ||
+				t.find( "ReadsWorldPosition() const { return true; }" ) != std::string::npos;
+			if( !reports ) {
+				missing.push_back( e.path().filename().string() );
+			}
+		}
+		for( const std::string& m : missing ) {
+			std::cout << "  dl292-forwarding: " << m << " forwards GetPathDependence() but not ReadsWorldPosition()" << std::endl;
+		}
+		Check( composites > 20 && missing.empty(),
+			"dl292-forwarding: every Painters/*.h composite (forwards GetPathDependence) also mentions an operand's ReadsWorldPosition() (or returns true)" );
+	}
+
 	std::cout << std::endl
 	          << "(scanned " << scanned << " test files) "
 	          << passCount << " passed, " << failCount << " failed." << std::endl;

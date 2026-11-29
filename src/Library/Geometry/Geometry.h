@@ -20,6 +20,7 @@
 
 #include "../Interfaces/IGeometry.h"
 #include "../Utilities/Reference.h"
+#include "../Intersection/RayPrimitiveIntersections.h"	// ImplicitSelfHitBand (ImplicitSurfaceRootFloor)
 
 #include <algorithm>	// std::max (BoundingBoxRootFloor)
 #include <atomic>		// m_shapeRevision (DL-626)
@@ -93,6 +94,24 @@ namespace RISE
 			}
 
 		protected:
+
+			//! Shared helper for `IGeometry::SelfHitRootFloor` on a single
+			//! implicit (quadric) surface -- sphere, ellipsoid, cylinder --
+			//! whose intersection routine drops the origin's own root by
+			//! surface DISTANCE (QuadricSelfRoot, band ImplicitSelfHitBand) as
+			//! well as by the t-floor `NEARZERO * (1 + scale)`.  The band maps
+			//! to range the way BoxGeometry::SelfHitRootFloor maps its face
+			//! band: a ray leaving along `localDir` covers it after
+			//! `band / |localDir . localNormal|`, the cosine clamped at 1/20.
+			static Scalar ImplicitSurfaceRootFloor( const Scalar coordScale,
+				const Vector3& localDir, const Vector3& localNormal )
+			{
+				const Scalar rootFloor = NEARZERO * ( Scalar(1) + coordScale );
+				const Scalar cosI = std::max(
+					std::fabs( localDir.x * localNormal.x + localDir.y * localNormal.y + localDir.z * localNormal.z ),
+					Scalar(0.05) );
+				return std::max( rootFloor, ImplicitSelfHitBand( coordScale ) / cosI );
+			}
 
 			//! Shared helper for `IGeometry::SelfHitRootFloor` on geometries
 			//! that hold a COLLECTION of primitives (triangle meshes, patch

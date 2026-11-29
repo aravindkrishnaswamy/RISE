@@ -1,6 +1,6 @@
 # Blender Procedural Shader Translation — Design
 
-> **Shipped status (2026-11-27, Blender C ABI v23):** Substantial parts of this design have shipped on `master`. `src/Blender/addons/rise_renderer/procedural_expr.py` now natively compiles **42** Cycles shader node types into RISE `expression_painter`, `mix_material`, `diffuse_transmission_material`, `ReliefModifier`, `ModifierStack`, and `BlendedModifier` (including Noise/Voronoi/White Noise/Brick/Gradient/Image textures, Math/VectorMath/Mix/ColorRamp/RGBCurve/HSV/Mapping, `ShaderNodeGroup`, `ShaderNodeBump`, `ShaderNodeMixShader`, `ShaderNodeAmbientOcclusion` [`osl_ao`], `ShaderNodeLayerWeight` [`osl_layer_weight`], `ShaderNodeFresnel` [`osl_fresnel`], `ShaderNodeLightPath` [`osl_is_camera_ray`], `ShaderNodeNewGeometry` [`osl_backfacing` etc.], `ShaderNodeAttribute`, `ShaderNodeUVMap`, `ShaderNodeVertexColor`, and `ShaderNodeParticleInfo`), alongside `RISE::PathDependence` containment and camera `near_clip`. See [BLENDER_MATERIAL_TRANSLATION.md](BLENDER_MATERIAL_TRANSLATION.md) for the current shipped translation surface; the draft text below is retained as architectural design record.
+> **Shipped status (2026-11-28, Blender C ABI v28):** Substantial parts of this design have shipped on `master`. `src/Blender/addons/rise_renderer/procedural_expr.py` and the exporter now natively compile **45** Cycles shader node types (Checker / Wave / Magic included) into RISE `expression_painter`, `mix_material`, `diffuse_transmission_material`, `ReliefModifier`, `ModifierStack`, and `BlendedModifier` (including Noise/Voronoi/White Noise/Brick/Gradient/Image textures, Math/VectorMath/Mix/ColorRamp/RGBCurve/HSV/Mapping, `ShaderNodeGroup`, `ShaderNodeBump`, `ShaderNodeMixShader`, `ShaderNodeAmbientOcclusion` [`osl_ao`], `ShaderNodeLayerWeight` [`osl_layer_weight`], `ShaderNodeFresnel` [`osl_fresnel`], `ShaderNodeLightPath` [`osl_is_camera_ray`], `ShaderNodeNewGeometry` [`osl_backfacing` etc.], `ShaderNodeAttribute`, `ShaderNodeUVMap`, `ShaderNodeVertexColor`, and `ShaderNodeParticleInfo`), alongside `RISE::PathDependence` containment and camera `near_clip`. See [BLENDER_MATERIAL_TRANSLATION.md](BLENDER_MATERIAL_TRANSLATION.md) for the current shipped translation surface; the draft text below is retained as architectural design record.
 
 **Original draft record (draft 6, 2026-11-14):** Early implementation landed constant-reflectance GGX and energy-preserving Oren-Nayar (2026-11-19, §5.6), core procedural builtins (gradient/fractal/Voronoi/White Noise, color conversions, Mix Color, Math/Vector Math/Clamp/Map Range, vec3 ops, Vector Rotate, object/world/camera transforms), `DiffuseTransmissionMaterial`, and DL-633. Draft 4 and draft 5 were reviewed by independent reviewers (review outcomes consolidated into §10 and [MIX_MATERIAL_PATH_STATE_AO_DESIGN.md](MIX_MATERIAL_PATH_STATE_AO_DESIGN.md)).
 **After round 3 (2026-11-16).** A third review
@@ -1399,7 +1399,7 @@ review round 1:
   ray.
 - There is no `mix_material`; `composite_material` is a layer stack.
 - The bridge carries painters by name; painter kinds today are uniform,
-  PNG / EXR / HDR / TIFF / JPEG, blend and UV transform.
+  PNG / EXR / HDR / TIFF / JPEG, blend, UV transform and expression.
 
 Checked after review round 2:
 

@@ -504,12 +504,18 @@ unsigned int SMSPhotonMap::Build(
 			Ray r;
 			Vector3 normal;
 			Point2 coord;
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double xiU = geomRng.CanonicalRandom();
+			const double xiV = geomRng.CanonicalRandom();
+			const double xiW = geomRng.CanonicalRandom();
 			i->pLum->UniformRandomPoint( &r.origin, &normal, &coord,
-				Point3( geomRng.CanonicalRandom(), geomRng.CanonicalRandom(), geomRng.CanonicalRandom() ) );
+				Point3( xiU, xiV, xiW ) );
 
 			// DL-320: the emitting face, chosen by remapping the first
 			// direction coordinate (no extra draw).
-			Point2 dirRand( geomRng.CanonicalRandom(), geomRng.CanonicalRandom() );
+			const double dirRandU = geomRng.CanonicalRandom();
+			const double dirRandV = geomRng.CanonicalRandom();
+			Point2 dirRand( dirRandU, dirRandV );
 			if( twoSided ) {
 				if( dirRand.x < 0.5 ) {
 					dirRand.x = dirRand.x * 2.0;
@@ -566,8 +572,11 @@ unsigned int SMSPhotonMap::Build(
 
 		unsigned int shotThisLight = 0;
 		while( shotThisLight < target ) {
+			const double rU = geomRng.CanonicalRandom();
+			const double rV = geomRng.CanonicalRandom();
+			const double rW = geomRng.CanonicalRandom();
 			Ray r = l->generateRandomPhoton(
-				Point3( geomRng.CanonicalRandom(), geomRng.CanonicalRandom(), geomRng.CanonicalRandom() ) );
+				Point3( rU, rV, rW ) );
 
 			const Scalar pdf = l->pdfDirection( r.Dir() );
 			const RISEPel power = ( pdf > 0 ) ?

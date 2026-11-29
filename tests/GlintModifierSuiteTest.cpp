@@ -125,10 +125,14 @@ namespace
 		RandomNumberGenerator rng( 7 );
 		for( int i = 0; i < samples; i++ )
 		{
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double p2U = rng.CanonicalRandom();
+			const double p2V = rng.CanonicalRandom();
+			const double p2W = rng.CanonicalRandom();
 			const Point3 p(
-				rng.CanonicalRandom() * 40.0,
-				rng.CanonicalRandom() * 40.0,
-				rng.CanonicalRandom() * 40.0 );
+				p2U * 40.0,
+				p2V * 40.0,
+				p2W * 40.0 );
 			const GlintFacet fa = a.FindFacet( p );
 			const GlintFacet fb = b.FindFacet( p );
 			if( fa.found != fb.found ) return false;
@@ -146,10 +150,13 @@ namespace
 		RandomNumberGenerator rng( 9 );
 		for( int i = 0; i < 5000; i++ )
 		{
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const double pW = rng.CanonicalRandom();
 			const Point3 p(
-				rng.CanonicalRandom() * 40.0,
-				rng.CanonicalRandom() * 40.0,
-				rng.CanonicalRandom() * 40.0 );
+				pU * 40.0,
+				pV * 40.0,
+				pW * 40.0 );
 			if( m.FindFacet( p ).found ) return true;
 		}
 		return false;
@@ -465,10 +472,13 @@ static double MeasureCoverage( const GlintModifier& mod, int samples, unsigned i
 	int covered = 0;
 	for( int i = 0; i < samples; i++ )
 	{
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			pU * 40.0,
+			pV * 40.0,
+			pW * 40.0 );
 		if( mod.FindFacet( p ).found ) {
 			covered++;
 		}
@@ -491,7 +501,9 @@ static void TestDeterminism()
 
 	for( int i = 0; i < 2000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 30.0, rng.CanonicalRandom() * 30.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 30.0, pV * 30.0, 0.0 );
 
 		// Two different view rays at the SAME surface point.
 		RayIntersectionGeometric riA = MakeRI( p, Vector3Ops::Normalize( Vector3(  0.3, 0.1, -1 ) ) );
@@ -582,10 +594,13 @@ static void TestTiltStatistics()
 
 	for( int i = 0; i < 100000; i++ )
 	{
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 60.0,
-			rng.CanonicalRandom() * 60.0,
-			rng.CanonicalRandom() * 60.0 );
+			pU * 60.0,
+			pV * 60.0,
+			pW * 60.0 );
 		const GlintFacet f = mod.FindFacet( p );
 		if( !f.found ) continue;
 
@@ -635,10 +650,13 @@ static void TestBoundaryIntegrity()
 
 	for( int i = 0; i < 30000 && facets < 800; i++ )
 	{
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 50.0,
-			rng.CanonicalRandom() * 50.0,
-			rng.CanonicalRandom() * 50.0 );
+			pU * 50.0,
+			pV * 50.0,
+			pW * 50.0 );
 		const GlintFacet f = mod.FindFacet( p );
 		if( !f.found ) continue;
 		facets++;
@@ -651,10 +669,13 @@ static void TestBoundaryIntegrity()
 		for( int k = 0; k < 20; k++ )
 		{
 			// Uniform direction, radius biased toward the rim (worst case).
+			const double dU = rng.CanonicalRandom();
+			const double dV = rng.CanonicalRandom();
+			const double dW = rng.CanonicalRandom();
 			Vector3 d(
-				rng.CanonicalRandom() * 2.0 - 1.0,
-				rng.CanonicalRandom() * 2.0 - 1.0,
-				rng.CanonicalRandom() * 2.0 - 1.0 );
+				dU * 2.0 - 1.0,
+				dV * 2.0 - 1.0,
+				dW * 2.0 - 1.0 );
 			const Scalar m = Vector3Ops::Magnitude( d );
 			if( m < 1e-6 ) continue;
 			const Scalar rad = r * ( 0.5 + 0.5 * rng.CanonicalRandom() ) * 0.98;
@@ -708,7 +729,9 @@ static void TestModifyGuards()
 
 	for( int i = 0; i < 20000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double p3U = rng.CanonicalRandom();
+		const double p3V = rng.CanonicalRandom();
+		const Point3 p( p3U * 40.0, p3V * 40.0, 0.0 );
 
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 		hostile.Modify( ri );
@@ -750,7 +773,9 @@ static void TestModifyGuards()
 	int coherent = 0, facetHits = 0;
 	for( int i = 0; i < 20000 && facetHits < 2000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double p2U = rng.CanonicalRandom();
+		const double p2V = rng.CanonicalRandom();
+		const Point3 p( p2U * 40.0, p2V * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 		ri.onb.CreateFromWU( Vector3( 0, 0, 1 ), baseTangent );
 		const Vector3 oldU = ri.onb.u();
@@ -779,7 +804,9 @@ static void TestModifyGuards()
 	int rejected5b = 0, perturbed5b = 0;
 	for( int i = 0; i < 20000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 		// Shading normal leans 50 degrees off the geometric +Z.
@@ -844,7 +871,9 @@ static void TestGGXConsistencyAtPerturbedHits()
 
 	for( int i = 0; i < 40000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double p2U = rng.CanonicalRandom();
+		const double p2V = rng.CanonicalRandom();
+		const Point3 p( p2U * 40.0, p2V * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.45, 0.1, -0.9 ) ) );
 		mod.Modify( ri );
 
@@ -902,7 +931,9 @@ static void TestGGXConsistencyAtPerturbedHits()
 
 	for( int i = 0; i < 40000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.45, 0.1, -0.9 ) ) );
 		mod.Modify( ri );
 
@@ -971,10 +1002,13 @@ static void TestSeedScaleShift()
 	const int NS = 20000;
 	for( int i = 0; i < NS; i++ )
 	{
+		const double p3U = rng.CanonicalRandom();
+		const double p3V = rng.CanonicalRandom();
+		const double p3W = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			p3U * 40.0,
+			p3V * 40.0,
+			p3W * 40.0 );
 		const GlintFacet a = seedA.FindFacet( p );
 		const GlintFacet b = seedB.FindFacet( p );
 		if( a.found != b.found ||
@@ -994,10 +1028,13 @@ static void TestSeedScaleShift()
 	int checkedShift = 0;
 	for( int i = 0; i < 20000; i++ )
 	{
+		const double p2U = rng.CanonicalRandom();
+		const double p2V = rng.CanonicalRandom();
+		const double p2W = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			p2U * 40.0,
+			p2V * 40.0,
+			p2W * 40.0 );
 		const GlintFacet a = shifted.FindFacet( p );
 		const GlintFacet b = unshifted.FindFacet( Point3( p.x + s.x, p.y + s.y, p.z + s.z ) );
 		CHECK( a.found == b.found, "shift does not translate the field (found mismatch at i=" << i << ")" );
@@ -1018,10 +1055,13 @@ static void TestSeedScaleShift()
 	int transX = 0, transY = 0;
 	for( int line = 0; line < 300; line++ )
 	{
+		const double oU = rng.CanonicalRandom();
+		const double oV = rng.CanonicalRandom();
+		const double oW = rng.CanonicalRandom();
 		const Point3 o(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			oU * 40.0,
+			oV * 40.0,
+			oW * 40.0 );
 		bool prevX = aniso.FindFacet( o ).found;
 		bool prevY = prevX;
 		for( int k = 1; k <= 200; k++ )
@@ -1052,10 +1092,13 @@ static void TestSeedScaleShift()
 	int checkedComposed = 0;
 	for( int i = 0; i < 20000; i++ )
 	{
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const double pW = rng.CanonicalRandom();
 		const Point3 p(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			pU * 40.0,
+			pV * 40.0,
+			pW * 40.0 );
 		const GlintFacet a = composed.FindFacet( p );
 		const GlintFacet b = composedRef.FindFacet( Point3( p.x + 0.25, p.y + 0.25, p.z - 0.75 ) );
 		CHECK( a.found == b.found, "scale+shift composition order wrong (found mismatch at i=" << i << ")" );
@@ -1091,10 +1134,13 @@ static void TestNearestWins()
 
 	for( int line = 0; line < 600; line++ )
 	{
+		const double oU = rng.CanonicalRandom();
+		const double oV = rng.CanonicalRandom();
+		const double oW = rng.CanonicalRandom();
 		const Point3 o(
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0,
-			rng.CanonicalRandom() * 40.0 );
+			oU * 40.0,
+			oV * 40.0,
+			oW * 40.0 );
 
 		GlintFacet prev = mod.FindFacet( o );
 		for( int k = 1; k <= 300; k++ )
@@ -1150,7 +1196,9 @@ static void TestFlippedOrientationGuard()
 
 	for( int i = 0; i < 20000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 		ri.vNormal = lean;
@@ -1207,7 +1255,9 @@ static void TestDielectricAtPerturbedHits()
 
 	for( int i = 0; i < 20000 && facetHits < 4000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, inDir );
 		mod.Modify( ri );
 		if( Vector3Ops::Dot( ri.vNormal, Vector3( 0, 0, 1 ) ) > 1.0 - 1e-12 ) continue;
@@ -1481,7 +1531,9 @@ static void TestZeroGeomNormalFallback()
 	int perturbed = 0;
 	for( int i = 0; i < 5000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 		ri.vGeomNormal = Vector3( 0, 0, 0 );
 
@@ -1712,7 +1764,9 @@ static void TestMirroredHandednessPreserved()
 	int facetHits = 0, preserved = 0;
 	for( int i = 0; i < 20000 && facetHits < 2000; i++ )
 	{
-		const Point3 p( rng.CanonicalRandom() * 40.0, rng.CanonicalRandom() * 40.0, 0.0 );
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU * 40.0, pV * 40.0, 0.0 );
 		RayIntersectionGeometric ri = MakeRI( p, Vector3Ops::Normalize( Vector3( 0.2, -0.3, -1 ) ) );
 
 		// Build a DELIBERATELY LEFT-HANDED incoming ONB -- exactly what

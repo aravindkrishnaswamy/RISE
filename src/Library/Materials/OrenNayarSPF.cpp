@@ -58,7 +58,10 @@ void OrenNayarSPF::Scatter(
 	const IORStack& ior_stack								///< [in] Index of refraction stack
 	) const
 {
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 
 	ScatteredRay	diffuse;
 	diffuse.type = ScatteredRay::eRayDiffuse;
@@ -119,7 +122,9 @@ void OrenNayarSPF::ScatterNM(
 	const IORStack& ior_stack								///< [in] Index of refraction stack
 	) const
 {
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 
 	ScatteredRay	diffuse;
 	diffuse.type = ScatteredRay::eRayDiffuse;

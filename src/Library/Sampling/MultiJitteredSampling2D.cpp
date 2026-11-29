@@ -49,9 +49,12 @@ void MultiJitteredSampling2D::GenerateSamplePoints( const RandomNumberGenerator&
 	
 	for( i=0; i<m; i++ ) {
 		for( j=0; j<n; j++ ) {
+			// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+			const double xiU = random.CanonicalRandom();
+			const double xiV = random.CanonicalRandom();
 			samplePoints[i*n+j] = Point2( 
-				i*n*subcell_width + j*subcell_width + random.CanonicalRandom()*subcell_width,
-				j*m*subcell_width + i*subcell_width + random.CanonicalRandom()*subcell_width );
+				i*n*subcell_width + j*subcell_width + xiU*subcell_width,
+				j*m*subcell_width + i*subcell_width + xiV*subcell_width );
 		}
 	}
 

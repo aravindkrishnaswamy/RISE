@@ -2339,10 +2339,14 @@ bool LightSampler::SampleLight(
 		sample.isDelta = true;
 
 		// Generate a random photon using the light's own method
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const Scalar ptrandU = sampler.Get1D();
+		const Scalar ptrandV = sampler.Get1D();
+		const Scalar ptrandW = sampler.Get1D();
 		const Point3 ptrand(
-			sampler.Get1D(),
-			sampler.Get1D(),
-			sampler.Get1D()
+			ptrandU,
+			ptrandV,
+			ptrandW
 			);
 		const Ray photonRay = l->generateRandomPhoton( ptrand );
 
@@ -2370,10 +2374,13 @@ bool LightSampler::SampleLight(
 		const Scalar area = lumEntry.pLum->GetArea();
 
 		// Sample a uniform random point on the luminary surface
+		const Scalar prandU = sampler.Get1D();
+		const Scalar prandV = sampler.Get1D();
+		const Scalar prandW = sampler.Get1D();
 		const Point3 prand(
-			sampler.Get1D(),
-			sampler.Get1D(),
-			sampler.Get1D()
+			prandU,
+			prandV,
+			prandW
 			);
 		Point2 coord;
 		lumEntry.pLum->UniformRandomPoint(
@@ -3350,7 +3357,10 @@ RISEPel LightSampler::EvaluateDirectLighting(
 			const Scalar area = lumEntry.pLum->GetArea();
 
 			// Sample a uniform random point on the luminary surface
-			const Point3 ptRand( sampler.Get1D(), sampler.Get1D(), sampler.Get1D() );
+			const Scalar ptRandU = sampler.Get1D();
+			const Scalar ptRandV = sampler.Get1D();
+			const Scalar ptRandW = sampler.Get1D();
+			const Point3 ptRand( ptRandU, ptRandV, ptRandW );
 			Point3 ptOnLum;
 			Vector3 lumNormal;
 			Point2 lumCoord;
@@ -3683,7 +3693,9 @@ RISEPel LightSampler::EvaluateDirectLighting(
 	{
 		Vector3 envDir;
 		Scalar envPdf;
-		pEnvSampler->Sample( sampler.Get1D(), sampler.Get1D(), envDir, envPdf );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		pEnvSampler->Sample( xiU, xiV, envDir, envPdf );
 
 		const Scalar cosEnvSigned = isVolumeScatter ? Scalar(1.0) :
 			ri.RayFacingShadingCosine( envDir );
@@ -4588,7 +4600,10 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 
 		const Scalar area = lumEntry.pLum->GetArea();
 
-		const Point3 ptRand( sampler.Get1D(), sampler.Get1D(), sampler.Get1D() );
+		const Scalar ptRandU = sampler.Get1D();
+		const Scalar ptRandV = sampler.Get1D();
+		const Scalar ptRandW = sampler.Get1D();
+		const Point3 ptRand( ptRandU, ptRandV, ptRandW );
 		Point3 ptOnLum;
 		Vector3 lumNormal;
 		Point2 lumCoord;
@@ -4778,7 +4793,9 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 	{
 		Vector3 envDir;
 		Scalar envPdf;
-		pEnvSampler->Sample( sampler.Get1D(), sampler.Get1D(), envDir, envPdf );
+		const Scalar xiU = sampler.Get1D();
+		const Scalar xiV = sampler.Get1D();
+		pEnvSampler->Sample( xiU, xiV, envDir, envPdf );
 
 		const Scalar cosEnvSigned = isVolumeScatter ? Scalar(1.0) :
 			ri.RayFacingShadingCosine( envDir );

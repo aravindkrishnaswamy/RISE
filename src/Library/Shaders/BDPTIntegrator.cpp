@@ -951,7 +951,10 @@ namespace
 			Scalar sum1 = 0;
 			{
 				Scalar gPdf = 0;
-				const Point2 xi2d( sampler.Get1D(), sampler.Get1D() );
+				// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+				const Scalar xi2d2U = sampler.Get1D();
+				const Scalar xi2d2V = sampler.Get1D();
+				const Point2 xi2d( xi2d2U, xi2d2V );
 				dir1 = field.Sample( dist, xi2d, gPdf );
 				// `> 0`: `g` divides out of candidate 1's contribution
 				// `f cos W_g / g = f cos / (g + p_agg)`.
@@ -1010,7 +1013,9 @@ namespace
 		if( PathTransportUtilities::ShouldUseGuidedSample( a, xi ) )
 		{
 			Scalar gPdf = 0;
-			const Point2 xi2d( sampler.Get1D(), sampler.Get1D() );
+			const Scalar xi2dU = sampler.Get1D();
+			const Scalar xi2dV = sampler.Get1D();
+			const Point2 xi2d( xi2dU, xi2dV );
 			const Vector3 gDir = field.Sample( dist, xi2d, gPdf );
 			// `> 0`: `g` divides out of `f cos W_g / (g a) = f cos / p_mix`.
 			if( gPdf > 0 )

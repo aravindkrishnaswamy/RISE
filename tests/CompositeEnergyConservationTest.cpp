@@ -365,7 +365,10 @@ static void SectionE2( Fixtures& f )
 	int up = 0, recon = 0, declined = 0, mism = 0, walkerDeclined = 0;
 	double worst = 0;
 	for( int i = 0; i < 200000; ++i ) {
-		const Point3 p( rng.CanonicalRandom(), rng.CanonicalRandom(), 0 );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double pU = rng.CanonicalRandom();
+		const double pV = rng.CanonicalRandom();
+		const Point3 p( pU, pV, 0 );
 		const Ray r( Point3( p.x - d.x, p.y, 1.0 ), d );
 		const RasterizerState rs = { 0, 0 };
 		RayIntersectionGeometric ri( r, rs );
@@ -419,7 +422,9 @@ static FurnaceStats JitteredFurnace( const ISPF& spf, double thetaDeg, int batch
 		RISEPel sum( 0, 0, 0 );
 		for( int i = 0; i < perBatch; ++i ) {
 			RayIntersectionGeometric ri = MakeIntersection( thetaDeg * kPi / 180.0 );
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			ri.ptIntersection = p;
 			ri.ray.origin = Point3( p.x + std::sin( thetaDeg * kPi / 180.0 ), p.y, 1.0 );
 			IORStack stack = MakeTestIORStack( g_stub );
@@ -496,7 +501,9 @@ static void SectionH( Fixtures& f )
 			double sum = 0, sum2 = 0;
 			const int N = 100000;
 			for( int i = 0; i < N; ++i ) {
-				const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+				const double p3U = rng.CanonicalRandom();
+				const double p3V = rng.CanonicalRandom();
+				const Point3 p( p3U * 10, p3V * 10, 0 );
 				const RasterizerState rs = { 0, 0 };
 				RayIntersectionGeometric ri( Ray( Point3( p.x - d.x, p.y, -1.0 ), d ), rs );
 				ri.bHit = true; ri.range = 1.0; ri.ptIntersection = p;
@@ -539,7 +546,9 @@ static void SectionH( Fixtures& f )
 			double sum = 0, sum2 = 0;
 			const int N = 200000;
 			for( int i = 0; i < N; ++i ) {
-				const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+				const double p2U = rng.CanonicalRandom();
+				const double p2V = rng.CanonicalRandom();
+				const Point3 p( p2U * 10, p2V * 10, 0 );
 				const RasterizerState rs = { 0, 0 };
 				RayIntersectionGeometric ri( Ray( Point3( p.x - d.x, p.y, -1.0 ), d ), rs );
 				ri.bHit = true; ri.range = 1.0; ri.ptIntersection = p;
@@ -574,7 +583,9 @@ static void SectionH( Fixtures& f )
 					const double th = thDeg * kPi / 180.0;
 					const Vector3 d( std::sin( th ), 0, side == 0 ? -std::cos( th ) : std::cos( th ) );
 					for( int i = 0; i < N; ++i ) {
-						const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+						const double pU = rng.CanonicalRandom();
+						const double pV = rng.CanonicalRandom();
+						const Point3 p( pU * 10, pV * 10, 0 );
 						const RasterizerState rs = { 0, 0 };
 						RayIntersectionGeometric ri( Ray( Point3( p.x - d.x, p.y, -d.z ), d ), rs );
 						ri.bHit = true; ri.range = 1.0; ri.ptIntersection = p;
@@ -687,7 +698,9 @@ static FurnaceStats TiltedFurnace( const ISPF* composite, const ISPF* top, const
 		IndependentSampler smp( rng );
 		RISEPel sum( 0, 0, 0 );
 		for( int i = 0; i < perBatch; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			const RayIntersectionGeometric ri = MakeTiltedIntersection( thDeg, p, tiltDeg );
 			if( composite ) {
 				IORStack st = MakeTestIORStack( g_stub );
@@ -778,7 +791,9 @@ static void SectionT( Fixtures& f )
 		int up = 0, recon = 0, declined = 0, mism = 0;
 		double worst = 0;
 		for( int i = 0; i < 100000; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			const RayIntersectionGeometric ri = MakeTiltedIntersection( 30.0, p, 20.0 );
 			IORStack st = MakeTestIORStack( g_stub );
 			ScatteredRayContainer sc;
@@ -831,7 +846,9 @@ static void WarpHistogram( const ISPF* composite, const ISPF* top, const ISPF* b
 		IndependentSampler smp( rng );
 		double acc[kWarpBins] = { 0 };
 		for( int i = 0; i < perBatch; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			const RayIntersectionGeometric ri = MakeTiltedIntersection( thDeg, p, 0.0 );
 			if( composite ) {
 				IORStack st = MakeTestIORStack( g_stub );
@@ -917,7 +934,9 @@ static void WarpHistogramChannels( const ISPF* composite, const ISPF* top, const
 		IndependentSampler smp( rng );
 		double acc[3][kWarpBins] = { { 0 } };
 		for( int i = 0; i < perBatch; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			const RayIntersectionGeometric ri = MakeTiltedIntersection( thDeg, p, 0.0 );
 			if( composite ) {
 				IORStack st = MakeTestIORStack( g_stub );
@@ -3128,7 +3147,9 @@ static void SectionW2Back( Fixtures& f )
             RandomNumberGenerator rng(480001u+7919u*batch+101u*(mode+1)); IndependentSampler sampler(rng);
             double sum[3][kWarpBins]{};
             for(int sample=0;sample<draws;++sample) {
-                const Point3 p(rng.CanonicalRandom()*10,rng.CanonicalRandom()*10,0);
+                const double pU = rng.CanonicalRandom();
+                const double pV = rng.CanonicalRandom();
+                const Point3 p(pU*10,pV*10,0);
                 auto ri=MakeSheetIntersection(Vector3(0,0,1),p);
                 auto record=[&](const ScatteredRay& ray,const RISEPel& beta) {
                     const Vector3 d=Vector3Ops::Normalize(ray.ray.Dir());
@@ -3194,7 +3215,9 @@ static void RunSectionR( const char* label, const IMaterial& m, const bool gateR
 		double sF = 0, sB = 0, sF2 = 0, sB2 = 0;
 		const int N = 40000;
 		for( int i = 0; i < N; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double p2U = rng.CanonicalRandom();
+			const double p2V = rng.CanonicalRandom();
+			const Point3 p( p2U * 10, p2V * 10, 0 );
 			IORStack st = MakeTestIORStack( g_stub );
 			const RayIntersectionGeometric rf = MakeSheetIntersection( -a, p );
 			const RayIntersectionGeometric rb = MakeSheetIntersection( -b, p );
@@ -3223,7 +3246,9 @@ static void RunSectionR( const char* label, const IMaterial& m, const bool gateR
 		double sum = 0;
 		const int N = 40000;
 		for( int i = 0; i < N; ++i ) {
-			const Point3 p( rng.CanonicalRandom() * 10, rng.CanonicalRandom() * 10, 0 );
+			const double pU = rng.CanonicalRandom();
+			const double pV = rng.CanonicalRandom();
+			const Point3 p( pU * 10, pV * 10, 0 );
 			const RayIntersectionGeometric ri = MakeSheetIntersection( inDir, p );
 			IORStack st = MakeTestIORStack( g_stub );
 			ScatteredRayContainer sc;

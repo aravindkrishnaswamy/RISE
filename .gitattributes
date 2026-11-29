@@ -16,3 +16,9 @@ tools/fire_gas_opacity.py text eol=lf
 tools/fire_gas_opacity_native.py text eol=lf
 tools/fire_gas_opacity_native.cpp text eol=lf
 tools/build_fire_gas_opacity_native.py text eol=lf
+
+# A HyLIoS specimen's content identity (`sem=` in the CST derive dump, and the
+# asset's semantic SHA-256) hashes the file's bytes, so a CRLF checkout drifts
+# every scene that loads one.
+scenes/**/HyLIoS/*.json text eol=lf
+data/hylios/*.json text eol=lf

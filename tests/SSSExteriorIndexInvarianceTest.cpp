@@ -228,7 +228,8 @@ namespace
 	public:
 		explicit TestSampler( const unsigned int seed ) : rng( seed ) {}
 		Scalar Get1D() { return rng.CanonicalRandom(); }
-		Point2 Get2D() { return Point2( Get1D(), Get1D() ); }
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		Point2 Get2D() { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 	};
 
 	//! A front-face hit at the bottom of the unit sphere, ray travelling +Y.
@@ -870,7 +871,10 @@ namespace
 		RandomNumberGenerator rng( 291 );
 		for( int i = 0; i < 2000; ++i ) {
 			PointSetOctree::SamplePoint sp;
-			sp.ptPosition = Point3( rng.CanonicalRandom(), rng.CanonicalRandom(), rng.CanonicalRandom() );
+			const double xiU = rng.CanonicalRandom();
+			const double xiV = rng.CanonicalRandom();
+			const double xiW = rng.CanonicalRandom();
+			sp.ptPosition = Point3( xiU, xiV, xiW );
 			sp.irrad = RISEPel( 1, 1, 1 );
 			points.push_back( sp );
 			bbox.Include( sp.ptPosition );

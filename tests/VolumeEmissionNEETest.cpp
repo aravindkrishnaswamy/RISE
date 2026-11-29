@@ -215,7 +215,9 @@ namespace
 			++index;
 			return value;
 		}
-		Point2 Get2D() override { return Point2( Get1D(), Get1D() ); }
+		// Two statements: Point2( Get1D(), Get1D() ) evaluates its arguments
+		// in an unspecified order, and MSVC swapped the scripted pair.
+		Point2 Get2D() override { const Scalar a = Get1D(); const Scalar b = Get1D(); return Point2( a, b ); }
 		unsigned int Consumed() const { return index; }
 	private:
 		std::vector<Scalar> values;
@@ -234,7 +236,9 @@ namespace
 			values.push_back( value );
 			return value;
 		}
-		Point2 Get2D() override { return Point2( Get1D(), Get1D() ); }
+		// Two statements: Point2( Get1D(), Get1D() ) evaluates its arguments
+		// in an unspecified order, and MSVC swapped the scripted pair.
+		Point2 Get2D() override { const Scalar a = Get1D(); const Scalar b = Get1D(); return Point2( a, b ); }
 		const std::vector<Scalar>& Values() const { return values; }
 	private:
 		RandomNumberGenerator rng;

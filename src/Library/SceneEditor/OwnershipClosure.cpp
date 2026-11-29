@@ -196,12 +196,20 @@ namespace RISE
 		const std::vector<SceneReferenceGraph::DocumentChunk>* prescanned,
 		const SceneReferenceGraph::Snapshot* snapshot )
 	{
-		std::vector<DocumentChunk> localChunks;
-		if( !prescanned ) { localChunks = SceneReferenceGraph::AllChunks( doc ); prescanned = &localChunks; }
+		// `byId` stores POINTERS into the chunk vector, so a scan made here
+		// must live as long as the returned Adjacency: it used to be a local,
+		// leaving `byId` dangling the moment this returned (a use-after-free
+		// that RewireConnectionTest PART 7 tripped intermittently).
+		std::shared_ptr<std::vector<DocumentChunk> > owned;
+		if( !prescanned ) {
+			owned = std::make_shared<std::vector<DocumentChunk> >( SceneReferenceGraph::AllChunks( doc ) );
+			prescanned = owned.get();
+		}
 		SceneReferenceGraph::Snapshot localSnap;
 		if( !snapshot ) { localSnap = SceneReferenceGraph::EdgesAndDangling( doc, prescanned ); snapshot = &localSnap; }
 
 		Adjacency adj;
+		adj.ownedChunks = owned;
 		adj.byId = IndexById( *prescanned );
 		adj.rev  = BuildReverse( snapshot->edges );
 		adj.fwd  = BuildForward( snapshot->edges );

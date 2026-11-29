@@ -130,12 +130,18 @@ namespace RISE
 						Ray	r;
 						Vector3 normal;
 						Point2 coord;
-						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom() ) );
+						// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+						const double xiU = geomsampler.CanonicalRandom();
+						const double xiV = geomsampler.CanonicalRandom();
+						const double xiW = geomsampler.CanonicalRandom();
+						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ) );
 						
 						// DL-320: the emitting face, chosen by remapping the
 						// first direction coordinate (no extra draw), so a
 						// face selection does not require another draw.
-						Point2 dirRand( geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom() );
+						const double dirRandU = geomsampler.CanonicalRandom();
+						const double dirRandV = geomsampler.CanonicalRandom();
+						Point2 dirRand( dirRandU, dirRandV );
 						if( twoSided ) {
 							if( dirRand.x < 0.5 ) {
 								dirRand.x = dirRand.x * 2.0;
@@ -238,7 +244,7 @@ namespace RISE
 					return false;
 				}
 
-                if(!pPhotonMap->ConfigureWavelengthSampling(nm_begin,nm_end,num_wavelengths)){
+                if(!pPhotonMap->ConfigureWavelengthSampling(nm_begin,nm_end,static_cast<unsigned int>( num_wavelengths ))){
                     GlobalLog()->PrintEasyError("TracePhotons:: invalid wavelength sampling law");safe_release(pPhotonMap);return false;
                 }
 

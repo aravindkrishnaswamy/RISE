@@ -959,8 +959,15 @@ static void RowH()
 			Print( l, st );
 			const double ratio = none.mean > 0 ? st.mean / none.mean : 0.0;
 			std::printf( "    ratio to no cap %.4f (no-cap less glossy-labelled bounces: floor glossy lobe + glass reflections)\n", ratio );
-			Check( none.ok && st.ok && ratio > 0.93 && st.mean < none.mean,
-				std::string( l ) + ": the caustic survives (ratio in (0.93, 1))" );
+			// The cap can only remove energy, but the deficit it removes is
+			// small (n = 32 repeats: BDPT 0.962 +- 0.006, VCM 0.974 +- 0.006
+			// of the no-cap image) against a per-render VCM sd of 2-4%, so
+			// at the default n = 4 a bare `st.mean < none.mean` is a coin
+			// flip on the realization (the inert max_glossy_bounce 100 cap
+			// itself reads 1.009 there).  Bound it by what n can resolve.
+			const double capSe = std::sqrt( st.se() * st.se() + none.se() * none.se() );
+			Check( none.ok && st.ok && ratio > 0.93 && st.mean < none.mean + 3.0 * capSe,
+				std::string( l ) + ": the caustic survives (ratio in (0.93, 1 + 3 combined se))" );
 			if( kind == std::string( "bdpt" ) ) {
 				glossy0Bdpt = st;
 			} else if( glossy0Bdpt.ok ) {

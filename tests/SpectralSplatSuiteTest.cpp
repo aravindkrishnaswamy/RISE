@@ -543,8 +543,13 @@ int Run()
 
 	// ---- the money rows: one half's bundles terminate, the other's
 	// do not, and both halves must read the same hwss baseline.
+	// BDPT rows run at 4x the VCM rows' samples: at 128 / 64 spp the
+	// money row's balance scattered with sd ~0.055 across seed bases
+	// (0.847, 0.972, 0.956, 0.921 on Windows), so 0.85 sat 2.4 sd under
+	// its converged ~0.98 (8x: 0.979, 0.991).  At 4x the band edge is
+	// ~4.6 sd away; the pre-fix ~1/N dilution is still 10+ sd outside.
 	RunLadder( "BDPT spectral pure-splat (eye0), dispersive + flat slabs",
-		BdptRasterizer( false, 128, 0 ), BdptRasterizer( true, 64, 0 ),
+		BdptRasterizer( false, 512, 0 ), BdptRasterizer( true, 256, 0 ),
 		SceneBody( true, false ), 0.85, 1.15 );
 
 	RunLadder( "VCM spectral pure-splat (eye0), dispersive + flat slabs",
@@ -566,7 +571,7 @@ int Run()
 	// proves the money rows' signal is termination and not "a render
 	// with glass in it".
 	RunLadder( "CONTROL BDPT spectral pure-splat (eye0), both slabs flat",
-		BdptRasterizer( false, 128, 0 ), BdptRasterizer( true, 64, 0 ),
+		BdptRasterizer( false, 512, 0 ), BdptRasterizer( true, 256, 0 ),
 		SceneBody( false, false ), 0.85, 1.15 );
 
 	std::cout << std::endl;

@@ -1,4 +1,5 @@
-"""Unit tests for ABI v27 interactive viewport camera export and dirty-key tracking."""
+"""Unit tests for ABI v27 interactive viewport camera export (and the
+bpy / mathutils stubs test_viewport_v28.py reuses)."""
 
 import math
 import os

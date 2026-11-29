@@ -3,9 +3,13 @@
 //  PainterChannelScalarPainter.h - the P2.1 any-painter -> scalar
 //  bridge (doc 88 S3).  scalar_painter { painter <name> channel
 //  <R|G|B|A> scale <s> bias <b> } generalizes the existing raster-only
-//  `texture` form of scalar_painter to ANY colour painter -- all 36
-//  painter kinds plus expression_painter become bindable to every
-//  physical-scalar slot with one small chunk form.
+//  `texture` form of scalar_painter to ANY colour painter -- every
+//  painter kind, expression_painter included, becomes bindable to every
+//  physical-scalar slot with one small chunk form.  An R/G/B/A form can
+//  also clamp the RAW channel value before scale/bias and square the
+//  result (clamp_min / clamp_max / nan_value / square; the bridge's
+//  roughness -> GGX alpha).  A source that reads the world position is
+//  refused as a REFRACTIVE ior (DL-292; ReadsWorldPosition below).
 //
 //  SEMANTIC CAVEAT (the same one PainterToScalarAdapter.h carries --
 //  read that file's header comment for the fuller version): `source`
@@ -13,7 +17,7 @@
 //  already gone through the colour pipe's post-colourspace Rec.709-
 //  linear representation; reading a channel of it here is fine for
 //  procedural masks and spatially-varying fields (roughness
-//  modulation, IOR variation driven by a noise field, etc.), but a
+//  modulation, a GGX conductor IOR driven by a UV noise field, etc.), but a
 //  spectral-file (`spectral_painter`)-backed source's RGB projection
 //  has already collapsed through the same colourspace conversion any
 //  RGB rendering path takes -- this is NOT a spectral-fidelity path.
@@ -56,6 +60,17 @@ namespace RISE
 			//   out = bias + scale * rawChannel
 			const Scalar     scale;
 			const Scalar     bias;
+			//! Optional clamp of the RAW channel value, before scale and
+			//! bias; a non-finite raw value becomes `nanValue`.  Off by
+			//! default (the unclamped historical behaviour).
+			const bool       clampRaw;
+			const Scalar     clampMin;
+			const Scalar     clampMax;
+			const Scalar     nanValue;
+			//! Square the remapped value (one source evaluation, unlike a
+			//! self-product of two views) -- e.g. perceptual roughness to a
+			//! GGX alpha.
+			const bool       squareOutput;
 
 			virtual ~PainterChannelScalarPainter()
 			{
@@ -74,10 +89,35 @@ namespace RISE
 				return c[ (unsigned int)channel ];
 			}
 
+			Scalar ClampedRawAt( const RayIntersectionGeometric& ri ) const
+			{
+				const Scalar raw = RawAt( ri );
+				if( !clampRaw ) {
+					return raw;
+				}
+				if( !RISE::IsFiniteDouble( raw ) ) {
+					return nanValue;
+				}
+				return raw < clampMin ? clampMin : ( raw > clampMax ? clampMax : raw );
+			}
+
 		public:
 			PainterChannelScalarPainter( const IPainter& source_, const Channel channel_,
 				const Scalar scale_, const Scalar bias_ )
-				: source( source_ ), channel( channel_ ), scale( scale_ ), bias( bias_ )
+				: source( source_ ), channel( channel_ ), scale( scale_ ), bias( bias_ ),
+				  clampRaw( false ), clampMin( 0 ), clampMax( 0 ), nanValue( 0 ), squareOutput( false )
+			{
+				source.addref();
+			}
+
+			//! The extended form: value = bias + scale * clamp(raw, lo, hi) when
+			//! `clamp_` (a non-finite raw value replaced by `nan_` first), then
+			//! squared when `square_`.
+			PainterChannelScalarPainter( const IPainter& source_, const Channel channel_,
+				const Scalar scale_, const Scalar bias_, const bool clamp_, const Scalar lo, const Scalar hi,
+				const Scalar nan_, const bool square_ )
+				: source( source_ ), channel( channel_ ), scale( scale_ ), bias( bias_ ),
+				  clampRaw( clamp_ ), clampMin( lo ), clampMax( hi ), nanValue( nan_ ), squareOutput( square_ )
 			{
 				source.addref();
 			}
@@ -87,6 +127,11 @@ namespace RISE
 			Channel GetChannel() const { return channel; }
 			Scalar GetScale() const { return scale; }
 			Scalar GetBias() const { return bias; }
+			bool IsClamped() const { return clampRaw; }
+			Scalar GetClampMin() const { return clampMin; }
+			Scalar GetClampMax() const { return clampMax; }
+			Scalar GetNanValue() const { return nanValue; }
+			bool IsSquared() const { return squareOutput; }
 
 			// A single selected channel is replicated to all three slots --
 			// this painter reads ONE channel of `source`, not three, so the
@@ -94,7 +139,8 @@ namespace RISE
 			// convention, not PainterToScalarAdapter's per-channel-triple one).
 			ScalarTriple GetValuesAt( const RayIntersectionGeometric& ri ) const override
 			{
-				return ScalarTriple( bias + scale * RawAt( ri ) );
+				const Scalar v = bias + scale * ClampedRawAt( ri );
+				return ScalarTriple( squareOutput ? v * v : v );
 			}
 
 			// GetValueAtNM falls through to the default (GetValuesAt().v[0]):

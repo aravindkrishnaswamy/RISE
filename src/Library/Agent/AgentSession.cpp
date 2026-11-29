@@ -7073,7 +7073,7 @@ namespace RISE
 			//! param": a `checker_painter` / `perlin3d_painter` /
 			//! `voronoi3d_painter` also names `colora`/`colorb` painters,
 			//! but generates its OWN spatial pattern between them -- two
-			//! uniform inputs still give a chequerboard.  Only these four
+			//! uniform inputs still give a chequerboard.  Only these five
 			//! kinds have no pattern of their own:
 			//!   * `blend_painter`   -- the mask carries every bit of the
 			//!                          variation (colora * mask + colorb *
@@ -7082,6 +7082,8 @@ namespace RISE
 			//!   * `ramp_painter`    -- remaps ONE channel of `input` through
 			//!                          the stop list, so a constant input
 			//!                          selects one constant output colour;
+			//!   * `uv_transform_painter` -- an affine remap of `source`'s UV,
+			//!                          which likewise adds no pattern;
 			//!   * `mapping_painter` -- transforms the DOMAIN `source` is
 			//!                          evaluated at, which cannot make a
 			//!                          constant vary;
@@ -7098,6 +7100,7 @@ namespace RISE
 					out["blend_painter"]   = { "colora", "colorb", "mask" };
 					out["ramp_painter"]    = { "input" };
 					out["mapping_painter"] = { "source" };
+					out["uv_transform_painter"] = { "source" };
 					out["channel_painter"] = { "source" };
 					return out;
 				}();
@@ -43060,8 +43063,8 @@ namespace RISE
 					// IsColorCapable` is the shared predicate the S17
 					// connection-legality validator itself uses for every
 					// Color-pipe slot (ConnectionLegality.cpp's
-					// `CheckColorPipe`) -- true for all 36 colour-painter
-					// kinds plus `expression_painter`, and for
+					// `CheckColorPipe`) -- true for every colour-painter
+					// kind, `expression_painter` included, and for
 					// `piecewise_linear_function` (Job.cpp dual-registers
 					// it into the colour-painter manager too), false for
 					// `scalar_painter`, every other Function chunk, and

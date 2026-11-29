@@ -1135,7 +1135,10 @@ static void RunRealizeContract()
 	int hitsBefore = 0;
 	std::vector<Ray> probes;
 	for( int i = 0; i < 400; ++i ) {
-		const Point3 o( rng.CanonicalRandom(), rng.CanonicalRandom(), -1.0 );
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		const double oU = rng.CanonicalRandom();
+		const double oV = rng.CanonicalRandom();
+		const Point3 o( oU, oV, -1.0 );
 		const Vector3 d = Vector3Ops::Normalize( Vector3( 0, 0, 1 ) );
 		probes.push_back( Ray( o, d ) );
 	}

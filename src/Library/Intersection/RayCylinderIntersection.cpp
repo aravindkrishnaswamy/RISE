@@ -60,12 +60,19 @@ namespace RISE
 		Scalar inva = 1/a;
 		Scalar sqrad = sqrt(rad);
 		Scalar t = (-b - sqrad) * inva;
+
+		// The t-floor cannot reject a self root at a grazing exit; an origin
+		// published from this wall drops the root at its own surface by
+		// DISTANCE (QuadricSelfRoot; f = c, |grad f| = 2 |radial offset|).
+		const int self = QuadricSelfRoot( c, 2 * sqrt( oc1 * oc1 + oc2 * oc2 ),
+			ImplicitSelfHitBand( fabs( o.x ) + fabs( o.y ) + fabs( o.z ) + fabs( radius ) ),
+			t, (-b + sqrad) * inva );
 		Scalar t2 = t;
 		Scalar x = ray.origin.x + t * ray.Dir().x;
 
 		// Check if the first hit is ok... 
 		bool	bFirstHit = true;
-		if ( x < xMin || x > xMax || t < tMin)
+		if ( x < xMin || x > xMax || t < tMin || self == 0 )
 		{
 			// First hit no, good, that means we are inside the cylinder now
 			// for there to be a hit
@@ -75,7 +82,7 @@ namespace RISE
 		}
 
 		// Check if the ray hits the cylinder, no dice here either, there's no hit
-		if ( x < xMin || x > xMax || t < tMin) {
+		if ( x < xMin || x > xMax || t < tMin || ( self == 1 && !bFirstHit ) ) {
 			return;
 		}
 	    
@@ -127,12 +134,19 @@ namespace RISE
 		Scalar inva = 1/a;
 		Scalar sqrad = sqrt(rad);
 		Scalar t = (-b - sqrad) * inva;
+
+		// The t-floor cannot reject a self root at a grazing exit; an origin
+		// published from this wall drops the root at its own surface by
+		// DISTANCE (QuadricSelfRoot; f = c, |grad f| = 2 |radial offset|).
+		const int self = QuadricSelfRoot( c, 2 * sqrt( oc1 * oc1 + oc2 * oc2 ),
+			ImplicitSelfHitBand( fabs( o.x ) + fabs( o.y ) + fabs( o.z ) + fabs( radius ) ),
+			t, (-b + sqrad) * inva );
 		Scalar t2 = t;
 		Scalar y = ray.origin.y + t * ray.Dir().y;
 
 		// Check if the first hit is ok... 
 		bool	bFirstHit = true;
-		if ( y < yMin || y > yMax || t < tMin)
+		if ( y < yMin || y > yMax || t < tMin || self == 0 )
 		{
 			// First hit no, good, that means we are inside the cylinder now
 			// for there to be a hit
@@ -142,7 +156,7 @@ namespace RISE
 		}
 
 		// Check if the ray hits the cylinder, no dice here either, there's no hit
-		if ( y < yMin || y > yMax || t < tMin) {
+		if ( y < yMin || y > yMax || t < tMin || ( self == 1 && !bFirstHit ) ) {
 			return;
 		}
 	    
@@ -194,12 +208,19 @@ namespace RISE
 		Scalar inva = 1/a;
 		Scalar sqrad = sqrt(rad);
 		Scalar t = (-b - sqrad) * inva;
+
+		// The t-floor cannot reject a self root at a grazing exit; an origin
+		// published from this wall drops the root at its own surface by
+		// DISTANCE (QuadricSelfRoot; f = c, |grad f| = 2 |radial offset|).
+		const int self = QuadricSelfRoot( c, 2 * sqrt( oc1 * oc1 + oc2 * oc2 ),
+			ImplicitSelfHitBand( fabs( o.x ) + fabs( o.y ) + fabs( o.z ) + fabs( radius ) ),
+			t, (-b + sqrad) * inva );
 		Scalar t2 = t;
 		Scalar z = ray.origin.z + t * ray.Dir().z;
 
 		// Check if the first hit is ok... 
 		bool	bFirstHit = true;
-		if ( z < zMin || z > zMax || t < tMin)
+		if ( z < zMin || z > zMax || t < tMin || self == 0 )
 		{
 			// First hit no, good, that means we are inside the cylinder now
 			// for there to be a hit
@@ -209,7 +230,7 @@ namespace RISE
 		}
 
 		// Check if the ray hits the cylinder, no dice here either, there's no hit
-		if ( z < zMin || z > zMax || t < tMin) {
+		if ( z < zMin || z > zMax || t < tMin || ( self == 1 && !bFirstHit ) ) {
 			return;
 		}
 	    

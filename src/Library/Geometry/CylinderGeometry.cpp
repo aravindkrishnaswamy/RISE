@@ -230,9 +230,14 @@ bool CylinderGeometry::IntersectCappedSolid( const Ray& ray, Scalar& tNear, int&
 			const Scalar sq   = sqrt( disc );
 			const Scalar inva = 1.0 / A;
 			const Scalar tt[2] = { (-B - sq)*inva, (-B + sq)*inva };
+			// Drop the wall root at the origin's own surface by DISTANCE --
+			// the t-floor cannot at a grazing exit (QuadricSelfRoot; f = C,
+			// |grad f| = 2 |radial offset|).
+			const int selfSide = QuadricSelfRoot( C, 2 * sqrt( raO*raO + rbO*rbO ),
+				ImplicitSelfHitBand( coordScale ), tt[0], tt[1] );
 			for( int i = 0; i < 2; i++ ) {
 				const Scalar t = tt[i];
-				if( t > tMin ) {
+				if( t > tMin && i != selfSide ) {
 					const Scalar ax = axO + t*axD;
 					if( ax >= m_dAxisMin && ax <= m_dAxisMax ) {
 						candT[n] = t; candS[n] = SURF_SIDE; n++;
@@ -248,9 +253,12 @@ bool CylinderGeometry::IntersectCappedSolid( const Ray& ray, Scalar& tNear, int&
 		const Scalar planes[2] = { m_dAxisMin, m_dAxisMax };
 		const int    surfs[2]  = { SURF_CAPMIN, SURF_CAPMAX };
 		const Scalar r2        = m_dRadius*m_dRadius;
+		// A cap is a plane: an origin published from it sits within the
+		// box's plane-distance band of it (BoxGeometry::DropSelfHitRoot).
+		const Scalar capBand = ImplicitSelfHitBand( fabs( axO ) );
 		for( int i = 0; i < 2; i++ ) {
 			const Scalar t = (planes[i] - axO)*invAxD;
-			if( t > tMin ) {
+			if( t > tMin && fabs( axO - planes[i] ) > capBand ) {
 				const Scalar ra = raO + t*raD;
 				const Scalar rb = rbO + t*rbD;
 				if( ra*ra + rb*rb <= r2 ) {

@@ -170,7 +170,8 @@ namespace
 	public:
 		explicit TestSampler( const unsigned int seed ) : rng( seed ) {}
 		Scalar Get1D() { return rng.CanonicalRandom(); }
-		Point2 Get2D() { return Point2( Get1D(), Get1D() ); }
+		// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+		Point2 Get2D() { const Scalar xiU = Get1D(); const Scalar xiV = Get1D(); return Point2( xiU, xiV ); }
 	};
 
 	//! A hit at the origin with shading/geometric normal +Z, a tangent
@@ -1774,7 +1775,9 @@ namespace {
    double a=0,b=0;
    for(unsigned sample=0;sample<4096;++sample) {
     SobolSampler sr(sample,29),sn(sample,29);
-    const Point3 pos(-3+6*sr.Get1D(),0,-3+6*sr.Get1D());sn.Get1D();sn.Get1D();
+    const Scalar posU = sr.Get1D();
+    const Scalar posW = sr.Get1D();
+    const Point3 pos(-3+6*posU,0,-3+6*posW);sn.Get1D();sn.Get1D();
     const Vector3 normal(0,1,0),wo=Vector3Ops::Normalize(Vector3Ops::mkVector3(Point3(0,2.2,3.4),pos));
     OrthonormalBasis3D onb;onb.CreateFromW(normal);
     const auto r=solver->EvaluateAtShadingPoint(pos,normal,normal,onb,floor->GetMaterial(),wo,*job->GetScene(),*caster,sr,&air);

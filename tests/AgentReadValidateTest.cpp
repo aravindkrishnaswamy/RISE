@@ -2045,6 +2045,28 @@ static void RunFlatReliefScanTest()
 		       "naming the blend" );
 	}
 
+	// (l2) The same for `uv_transform_painter` (a pass-through wrapper
+	// since 2026-11-28): over a uniform source it is a flat colour.
+	{
+		const std::string docConstantUv = kPreamble +
+			"uv_transform_painter\n{\n\tname flat_uv\n\tsource flat_pnt\n\tscale_u 4\n}\n\n"
+			"lambertian_material\n{\n\tname vessel_mat\n\treflectance flat_uv\n}\n\n"
+			"standard_object\n{\n\tname vessel_obj\n\tgeometry vessel_geo\n\tmaterial vessel_mat\n}\n";
+		Check( !hasCode( AgentSession::ValidateText( docConstantUv ), "DESIGN_FLAT_RELIEF" ),
+		       "(l2) GREEN-PROVE: a uv_transform_painter over a uniform source is CONSTANT -- silent" );
+		const std::string docVaryingUv = kPreamble +
+			"uv_transform_painter\n{\n\tname varying_uv\n\tsource relief_field\n\tscale_u 4\n}\n\n"
+			"lambertian_material\n{\n\tname vessel_mat\n\treflectance varying_uv\n}\n\n"
+			"standard_object\n{\n\tname vessel_obj\n\tgeometry vessel_geo\n\tmaterial vessel_mat\n}\n";
+		const std::vector<AgentDiagnostic> varyingUvDiags = AgentSession::ValidateText( docVaryingUv );
+		const AgentDiagnostic* d = findCode( varyingUvDiags, "DESIGN_FLAT_RELIEF" );
+		if( !d || d->message.find( "`varying_uv`" ) == std::string::npos ) {
+			for( const AgentDiagnostic& g : varyingUvDiags ) std::printf( "    diag %s: %s\n", g.code.c_str(), g.message.c_str() );
+		}
+		Check( d != nullptr && d->message.find( "`varying_uv`" ) != std::string::npos,
+		       "(l2) RED-PROVE: the same wrapper over a varying source is Varying -- fires, naming it" );
+	}
+
 	//--------------------------------------------------------------
 	// (m) P2-2(a): a WRAPPER material.  `coated_material` has no
 	// colour slot of its own that varies, so the pre-fix scan saw a

@@ -432,7 +432,10 @@ void HyLIoSLocalSPF::Scatter(
 	if( !frame.valid ) {
 		return;
 	}
-	const Point2 ptrand( sampler.Get1D(), sampler.Get1D() );
+	// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+	const Scalar ptrandU = sampler.Get1D();
+	const Scalar ptrandV = sampler.Get1D();
+	const Point2 ptrand( ptrandU, ptrandV );
 	OrthonormalBasis3D onb;
 	onb.CreateFromW( frame.N );
 	const Vector3 dir = GeometricUtilities::CreateDiffuseVector( onb, ptrand );
@@ -811,8 +814,11 @@ namespace
 			for( std::uint64_t h = 0; h < kHistoriesPerNode; ++h ) {
 				ForwardExperimentRandom rng( kGuideSeed ^ ( static_cast<std::uint64_t>( k + 1 ) * 0x9e3779b97f4a7c15ULL ) ^ ( h * 0xbf58476d1ce4e5b9ULL ) );
 				// Normal-incidence exterior ray: woLocal = (0, 0, +1)
+				const double entryU = rng.Get1D();
+				const double entryV = rng.Get1D();
+				const double entryW = rng.Get1D();
 				const ReciprocalBoundarySample entry = boundary.SampleFull(
-					{ 0.0, 0.0, 1.0 }, rng.Get1D(), rng.Get1D(), rng.Get1D() );
+					{ 0.0, 0.0, 1.0 }, entryU, entryV, entryW );
 				if( !entry.valid || !( entry.weight > 0.0 ) ) {
 					continue;
 				}
@@ -841,8 +847,11 @@ namespace
 					if( adv.kind == ForwardAdvanceKind::OuterBoundaryEncounter ) {
 						const SlabBoundaryEncounter enc = state.PendingBoundary();
 						const SlabVector woInt{ -enc.incidentDirection.x, enc.incidentDirection.y, enc.incidentDirection.z };
+						const Scalar exitStepU = rng.Get1D();
+						const Scalar exitStepV = rng.Get1D();
+						const Scalar exitStepW = rng.Get1D();
 						const ReciprocalBoundarySample exitStep = boundary.SampleFull(
-							woInt, rng.Get1D(), rng.Get1D(), rng.Get1D() );
+							woInt, exitStepU, exitStepV, exitStepW );
 						if( !exitStep.valid || !( exitStep.weight > 0.0 ) ) {
 							kernel.StopForBudget( state );
 							break;
@@ -1098,11 +1107,14 @@ bool HyLIoSSkinMaterial::SampleNonlocalNM(
 		hitRoughness, pNonlocal->exteriorIOR, etaSC );
 
 	// Step 1: Outer boundary interaction at entry point.
+	const Scalar entryStepU = sampler.Get1D();
+	const Scalar entryStepV = sampler.Get1D();
+	const Scalar entryStepW = sampler.Get1D();
 	const ReciprocalBoundarySample entryStep = boundary.SampleFull(
 		woLocal,
-		static_cast<double>( sampler.Get1D() ),
-		static_cast<double>( sampler.Get1D() ),
-		static_cast<double>( sampler.Get1D() ) );
+		static_cast<double>( entryStepU ),
+		static_cast<double>( entryStepV ),
+		static_cast<double>( entryStepW ) );
 	if( !entryStep.valid || !( entryStep.weight > 0.0 ) ) {
 		return false;
 	}
@@ -1392,8 +1404,11 @@ bool HyLIoSSkinMaterial::SampleNonlocalNM(
 				onInteriorBoundaryEncounter( exitEnc );
 			}
 
+			const Scalar exitStepU = kernelRng.Get1D();
+			const Scalar exitStepV = kernelRng.Get1D();
+			const Scalar exitStepW = kernelRng.Get1D();
 			const ReciprocalBoundarySample exitStep = exitBoundary.SampleFull(
-				woInt, kernelRng.Get1D(), kernelRng.Get1D(), kernelRng.Get1D() );
+				woInt, exitStepU, exitStepV, exitStepW );
 			if( !exitStep.valid || !( exitStep.weight > 0.0 ) ) {
 				kernel.StopForBudget( state );
 				return false;

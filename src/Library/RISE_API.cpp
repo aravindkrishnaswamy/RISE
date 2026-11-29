@@ -7395,6 +7395,30 @@ namespace RISE
 		return true;
 	}
 
+	bool RISE_API_CreateClampedPainterChannelScalarPainter(
+		IScalarPainter** ppi,
+		const IPainter& source,
+		unsigned int channel,
+		Scalar scale,
+		Scalar bias,
+		bool clamp,
+		Scalar clampMin,
+		Scalar clampMax,
+		Scalar nanValue,
+		bool square
+		)
+	{
+		if( !ppi || ( clamp && !( clampMin <= clampMax ) ) ) return false;
+		const Implementation::PainterChannelScalarPainter::Channel ch =
+			channel == 1 ? Implementation::PainterChannelScalarPainter::Channel_G :
+			channel == 2 ? Implementation::PainterChannelScalarPainter::Channel_B :
+			channel == 3 ? Implementation::PainterChannelScalarPainter::Channel_A :
+			               Implementation::PainterChannelScalarPainter::Channel_R;
+		*ppi = new Implementation::PainterChannelScalarPainter( source, ch, scale, bias, clamp, clampMin, clampMax, nanValue, square );
+		GlobalLog()->PrintNew( *ppi, __FILE__, __LINE__, "clamped painter channel scalar painter" );
+		return true;
+	}
+
 	bool RISE_API_CreatePainterRGBScalarPainter(
 		IScalarPainter** ppi,
 		const IPainter& source,

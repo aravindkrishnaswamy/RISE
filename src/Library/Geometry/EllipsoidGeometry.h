@@ -84,6 +84,17 @@ namespace RISE
 			bool SignedDistanceLower( const Point3& ptObject, const Scalar maxDistObject,
 				Scalar& outSigned, bool& outExact ) const override;
 
+			//! IGeometry::SelfHitRootFloor -- RayQuadricIntersection's two
+			//! gates: the root floor `NEARZERO * (1 + |origin|_1)` (the
+			//! generic default) and the surface-distance self-root band
+			//! (ImplicitSurfaceRootFloor).
+			Scalar SelfHitRootFloor( const Point3& localOrigin, const Vector3& localDir, const Vector3& localNormal ) const override
+			{
+				return ImplicitSurfaceRootFloor(
+					std::fabs( localOrigin.x ) + std::fabs( localOrigin.y ) + std::fabs( localOrigin.z ),
+					localDir, localNormal );
+			}
+
 			// Smoothing is a no-op on ellipsoids — there's no high-frequency
 			// detail to attenuate.  Same analytical formulas at any s.
 			bool ComputeAnalyticalDerivatives(

@@ -135,12 +135,18 @@ namespace RISE
 						Ray	r;
 						Vector3 normal;
 						Point2 coord;
-						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom() ) );
+						// Draws hoisted: argument evaluation order is unspecified (Clang L->R, MSVC R->L).
+						const double xiU = geomsampler.CanonicalRandom();
+						const double xiV = geomsampler.CanonicalRandom();
+						const double xiW = geomsampler.CanonicalRandom();
+						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ) );
 
 						// DL-320: the emitting face.  The first direction
 						// coordinate is remapped to pick it (no extra draw),
 						// without an additional face-selection draw.
-						Point2 dirRand( geomsampler.CanonicalRandom(), geomsampler.CanonicalRandom() );
+						const double dirRandU = geomsampler.CanonicalRandom();
+						const double dirRandV = geomsampler.CanonicalRandom();
+						Point2 dirRand( dirRandU, dirRandV );
 						if( twoSided ) {
 							if( dirRand.x < 0.5 ) {
 								dirRand.x = dirRand.x * 2.0;
@@ -201,7 +207,10 @@ namespace RISE
 
                     } else {
                         const ILightPriv* light = selected->light;
-                        const Ray ray = light->generateRandomPhoton(Point3(geomsampler.CanonicalRandom(),geomsampler.CanonicalRandom(),geomsampler.CanonicalRandom()));
+                        const double rayU = geomsampler.CanonicalRandom();
+                        const double rayV = geomsampler.CanonicalRandom();
+                        const double rayW = geomsampler.CanonicalRandom();
+                        const Ray ray = light->generateRandomPhoton(Point3(rayU,rayV,rayW));
                         const Scalar pdf = light->pdfDirection(ray.Dir());
                         const RISEPel power = pdf > 0 ? light->emittedRadiance(ray.Dir())*(dPowerScale*batchWeight/(q*pdf)) : RISEPel(0,0,0);
                         IORStack stack(1.0);IORStackSeeding::SeedFromPoint(stack,ray.origin,*pScene);

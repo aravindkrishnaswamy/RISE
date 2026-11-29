@@ -63,8 +63,22 @@ namespace RISE
 
 		if( hit.bHit ) {
 			discriminant = sqrt( discriminant );
-			const Scalar t0 = (-k1 - discriminant) / (2.0*k2);
-			const Scalar t1 = (-k1 + discriminant) / (2.0*k2);
+			Scalar t0 = (-k1 - discriminant) / (2.0*k2);
+			Scalar t1 = (-k1 + discriminant) / (2.0*k2);
+
+			// Drop the root at the origin's own surface by DISTANCE, which
+			// the t-floor cannot do at a grazing exit (QuadricSelfRoot):
+			// f(o) = k0, grad f(o) from the same coefficients.
+			const Scalar gx = 2.0*qa*ray.origin.x + qb*ray.origin.y + qc*ray.origin.z + qd;
+			const Scalar gy = qb*ray.origin.x + 2.0*qe*ray.origin.y + qf*ray.origin.z + qg;
+			const Scalar gz = qc*ray.origin.x + qf*ray.origin.y + 2.0*qh*ray.origin.z + qi;
+			const int self = QuadricSelfRoot( k0, sqrt( gx*gx + gy*gy + gz*gz ),
+				ImplicitSelfHitBand( coordScale ), t0, t1 );
+			if( self == 0 ) {
+				t0 = -RISE_INFINITY;
+			} else if( self == 1 ) {
+				t1 = -RISE_INFINITY;
+			}
 
 			if( t0 > tMin ) {
 				hit.dRange = t0;
