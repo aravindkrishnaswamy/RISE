@@ -127,24 +127,27 @@ global_medium
 }
 
 #############################################################################################################
-# The pennant: silk chiffon (silk-lightweight at 25 g/m^2) pinned along one edge to a rod behind the fire and laid out level over the plume,
-# so the updraft meets its face (a pennant hanging edge-on in an updraft feels only the small tangential drag and
-# stays limp); gravity pulls it down, the plume pushes it up, and it rides the puffs.
+# The pennant: silk chiffon (silk-lightweight at 30 g/m^2), a narrow 0.30 x 0.58 m strip pinned along its lower edge to a rod
+# over the plume's axis (the plume axis is at x = y = 1.04, the flame tips stay below 1.0 m) and stood up in the updraft,
+# leaning 30 degrees towards the camera at the start.  The plume is a narrow jet (about 4 m/s on the axis, 0.25 m wide)
+# that lifts such a sheet several times its weight; a level sheet or one hung from a rod beside the jet is thrown over
+# its rod and then hangs limp outside the jet, but a light strip pinned inside it stays up, leaning to either side with
+# the puffs (about 2.5 Hz) and flicking its tip.
 
 cloth_simulation
 {
 	name			pennant
 	material		silk-lightweight
-	material_density	0.025
-	size_u			0.46
+	material_density	0.03
+	size_u			0.30
 	size_v			0.58
-	vertices_u		19		# proof 13
-	vertices_v		37		# proof 25
+	vertices_u		17		# proof 9
+	vertices_v		31		# proof 17
 	frames			241
 	frame_rate		60
-	origin			0.83 1.36 1.42
+	origin			0.89 1.04 1.15
 	axis_u			1 0 0
-	axis_v			0 -1 0
+	axis_v			0 -0.5 0.866
 	gravity			0 0 -9.81
 	pin				v0
 	self_collision	TRUE
@@ -190,7 +193,7 @@ standard_object
 	material		mat_pennant
 }
 
-# The iron rod the pennant hangs from, on a wall bracket out of frame.
+# The iron rod the pennant is pinned to, on a wall bracket out of frame.
 cylinder_geometry
 {
 	name			geo_rod
@@ -219,7 +222,7 @@ standard_object
 	name			rod
 	geometry		geo_rod
 	material		mat_iron
-	position		1.06 1.36 1.428
+	position		1.04 1.04 1.158
 }
 
 #############################################################################################################

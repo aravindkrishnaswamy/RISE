@@ -287,7 +287,8 @@ set readable, ACES rolls the flame core off); the EXR is the primary output.
 | pennant 2 | laid out level over the plume from a rod behind the fire, 1.45 m up, silk-lightweight (70 g/m²) | the updraft meets its face, but at 1.45 m the hot, thin gas only about balanced its weight: it drooped |
 | pennant 3 | silk chiffon (25 g/m²), 0.46 × 0.58 m, the rod 1.22 m up, saffron colours | proof: lifted and tossed by the puffs, lit warm by the flame below |
 | **pennant 4** | the rod raised to 1.42 m | the tier-8 pilot flame is taller than tier 6's (to about 1.4 m in the biggest puffs): at 1.22 m it licked the silk, which nothing in the model burns |
-| **round 3** (2026-11-28) | `pilot_duration 16`, window 2.5-6.5 s, real time: 96 frames 1/24 s apart (`time_end` 3.958), pennant 241 frames at 60 Hz, `time_offset` 2.5; showcase frames hero 48, 12 36 60 84 | the owner wants the tall flame sustained; the sustained pilot holds the bright flame through 6 s. **Open:** the pennant, laid out for the start-up plume, is folded over the rod by about 4 s and from about 4.5 s hangs limp below it (proof frames 48-84) |
+| **round 3** (2026-11-28) | `pilot_duration 16`, window 2.5-6.5 s, real time: 96 frames 1/24 s apart (`time_end` 3.958), pennant 241 frames at 60 Hz, `time_offset` 2.5; showcase frames hero 48, 12 36 60 84 | the owner wants the tall flame sustained; the sustained pilot holds the bright flame through 6 s; the pennant, laid out for the start-up plume, was folded over the rod by about 1.5 s and from about 2 s of the shot hung limp below it (resolved by the next row) |
+| **pennant 5** (2026-11-28) | a 0.30 x 0.58 m strip, 30 g/m², pinned along its lower edge to a rod 1.15 m up directly over the plume axis (x = y = 1.04), standing up and leaning 30 degrees towards the camera | the sustained plume is a narrow jet (about 4 m/s on the axis, 0.25 m wide, 2-6 m/s with the puffs) that lifts a level sheet 5-25 times its weight: the sheet is thrown over a rod beside the jet (1.36 m from the axis) and then hangs limp outside it, at every density from 25 to 70 g/m² and every rod height from 1.0 to 1.42 m tried. A light strip pinned inside the jet stays up (free edge 1.38-1.70 m, never below the rod, 0.17 m or more clear of the 1000 K gas), leaning either way with the puffs and flicking its tip |
 
 **Proof.** Tier 6 fire, window to 2.07 s, 18 frames: **954 s** (16 min), 1.45 GB RSS; pennant 13 × 25 at 60 Hz: 3 s.
 Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR beside each; pennant 3, rod at 1.22 m).
@@ -295,7 +296,8 @@ Frames `rendered/showcase/hearth/proof/hearth_denoised00{20,28,44,63}.png` (EXR 
 (49 min) of Metal, 3962 steps, no retries, 1.41 GB RSS; pilot 15.4 kW = 48% of the fire's 31.9 kW at the end; pennant
 13 × 25 at 60 Hz, 241 frames: 16 s, no halving, none unconverged, 470 projected steps. Frames (640 × 360, 32 spp,
 13 s each) `rendered/showcase/hearth/proof/hearth_denoised00{12,36,48,60,84}.png` and the strip
-`hearth_sustained_proof_sheet.png`: a bright yellow flame with a blue rim in every frame; the pennant problem above.
+`hearth_sustained_proof_sheet.png`: a bright yellow flame with a blue rim in every frame. With pennant 5 (the cloth alone re-baked against the cached fire: 9 × 17, 16 s, 0.24 GB) the same frames are re-rendered and the strip is
+`hearth_pennant_proof_sheet.png` (`hearth_sustained_proof_sheet.png` keeps the earlier pennant); the pennant stands over the rod in every frame.
 The tier-8 final bake and the animation are **not** redone (they wait for the new animation-rendering method); the
 final paragraph below is the earlier slow-motion cut.
 
