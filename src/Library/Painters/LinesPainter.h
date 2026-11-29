@@ -60,6 +60,8 @@ namespace RISE
 			//! comment for the full rationale and which composites do NOT recurse.
 			bool IsSpectrallyDefined() const { return a.IsSpectrallyDefined() || b.IsSpectrallyDefined(); }
 			unsigned int GetPathDependence() const { return a.GetPathDependence() | b.GetPathDependence(); }
+			//! DL-292: reads P when an operand does.
+			bool ReadsWorldPosition() const { return a.ReadsWorldPosition() || b.ReadsWorldPosition(); }
 		};
 	}
 }

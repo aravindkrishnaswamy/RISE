@@ -30,8 +30,8 @@ int main()
 {
 	std::cout << "=== BlenderBridgeAOVTest (ABI v26) ===" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
-	Check( rise_blender_api_version() == 27, "rise_blender_api_version() == 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
+	Check( rise_blender_api_version() == 28, "rise_blender_api_version() == 28" );
 
 	// Build a minimal scene: a 2x2 red Lambert quad at y = 0 facing -Y,
 	// viewed from (0, -4, 0) looking +Y, plus a white point light.

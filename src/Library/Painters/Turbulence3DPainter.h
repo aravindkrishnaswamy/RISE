@@ -47,6 +47,10 @@ namespace RISE
 			Turbulence3DPainter( const Scalar dPersistence, const unsigned int nOctaves, const IPainter& cA_, const IPainter& cB_, const Vector3& vScale_, const Vector3& vShift_ );
 
 			RISEPel							GetColor( const RayIntersectionGeometric& ri  ) const;
+
+			//! DL-292: the field is a function of the hit position, so an
+			//! `ior` driven by it is refused as an ungradable index.
+			bool							ReadsWorldPosition() const { return true; }
 			Scalar							GetColorNM( const RayIntersectionGeometric& ri, const Scalar nm ) const;
 
 			// Keyframable interface

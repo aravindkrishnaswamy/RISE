@@ -225,10 +225,20 @@ Useful filename families:
   (Principled Thin Film -> `ggx_material` `thinfilm` base / dielectric AR layer, and
   Blender 5.3 transmission dispersion -> a Cauchy IOR painter, ABI v18 -- reads back the
   constructed painters, AR layer, Fresnel mode and substrate, plus a thickness-dependent
-  reflected hue). The matching Python-side
-  exporter (socket-reading) contract lives in
-  `src/Blender/addons/rise_renderer/test_hair_export.py`, run separately
-  since it needs no C++ build.
+  reflected hue), `BlenderBridgeExportTest` (the ABI v28 native `.RISEscene`
+  export: every registered entity reloads by name and the export renders the
+  bridge's image, across material models, painters, cameras, media, hair and
+  every rasterizer kind, plus the export's file-safety guarantees),
+  `BlenderBridgeViewportTest` (the ABI v27/v28 viewport session: in-place
+  transform batches, busy and deferred-destroy behaviour), `PainterExtensionsTest`
+  (expression/UV-transform/Object Info painters and the DL-292
+  world-position forwarding rows) and `FileRasterizerOutputAbsolutePatternTest`
+  (an absolute `file_rasterizeroutput` pattern is used as written; a relative
+  one is resolved against the media or output folder). The Python-side
+  exporter and add-on contracts live in `src/Blender/addons/rise_renderer/test_*.py`
+  (plain-`python3` ones such as `test_hair_export.py`, `test_viewport_v28.py`
+  and `test_ui_and_preview.py` need no C++ build; the `*_blender_runtime.py`
+  ones run inside Blender), run separately from this suite.
 - `ProceduralNoise3DTest.cpp` and `InterpolatedNoiseTest.cpp`: consolidated unit
   coverage for all 10 active 3D procedural generators and their painters (bounds,
   determinism, analytic degenerate collapses, RGB/NM painter parity) plus
@@ -1538,7 +1548,7 @@ so a visited-set keyed on `id(node)` (or an `is` between two nodes) treats
 unvisited nodes as seen. Five cases (classifier, Principled behind reroutes, Bump
 behind reroutes, image behind pass-through nodes, a cyclic world graph), each with
 a control that swaps `id` back in and requires the wrong answer to reappear.
-The production addon must be rebuilt with native/Python ABI v16 together.
+The production addon must be rebuilt with native/Python at the same ABI version (v28 today) together.
 `BlenderShaderDirectionTest` adds independent coat/base normal-map UV separation,
 canonical mirror/front/back rotation, RGB/NM value/Pdf/Scatter, nested CSG, hit
 lifecycle, interpolated raw vectors, CSG cavity complements, immutable original

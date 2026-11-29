@@ -60,7 +60,7 @@ inline const IPainter& Voronoi3DPainter::ComputeWhich( const RayIntersectionGeom
 	/*
 	if( ri.ptObjIntersec.x <= border_size ||
 		ri.ptObjIntersec.y <= border_size ||
-		ri.ptObjIntersec.y <= border_size ||
+		ri.ptObjIntersec.z <= border_size ||
 		ri.ptObjIntersec.x >= 1.0-border_size ||
 		ri.ptObjIntersec.y >= 1.0-border_size ||
 		ri.ptObjIntersec.z >= 1.0-border_size ) {

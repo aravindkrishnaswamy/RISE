@@ -327,6 +327,13 @@ inline void DumpScalarPainterComposition( std::ostream& o, const IScalarPainter*
 	} else if( const PainterChannelScalarPainter* pc = dynamic_cast<const PainterChannelScalarPainter*>( p ) ) {
 		char v[96]; std::snprintf( v, sizeof(v), " painterchannel(channel=%d scale=%.9g bias=%.9g source=",
 			(int)pc->GetChannel(), (double)pc->GetScale(), (double)pc->GetBias() ); o << v;
+		// The clamp/square extension (2026-11-28) prints only when used, so
+		// pre-existing dumps stay byte-identical.
+		if( pc->IsClamped() || pc->IsSquared() ) {
+			char x[128]; std::snprintf( x, sizeof(x), "clamp=%d[%.9g..%.9g] nan=%.9g square=%d ",
+				pc->IsClamped() ? 1 : 0, (double)pc->GetClampMin(), (double)pc->GetClampMax(),
+				(double)pc->GetNanValue(), pc->IsSquared() ? 1 : 0 ); o << x;
+		}
 		DumpPainterComposition( o, &pc->GetSource(), visited, probe ); o << ")";
 	} else if( const PainterRGBScalarPainter* prgb = dynamic_cast<const PainterRGBScalarPainter*>( p ) ) {
 		char v[96]; std::snprintf( v, sizeof(v), " painterrgb(scale=%.9g bias=%.9g source=",
@@ -613,6 +620,19 @@ inline std::string DumpJob( Job& job )
 			o << " radiance_map="; if( ob->GetRadianceMap() ) DumpRadianceMap( o, ob->GetRadianceMap(), job ); else o << "(none)";
 			o << " interior_medium=" << ReverseMediumName( job, ob->GetInteriorMedium() );
 			o << " visible=" << ( ob->IsWorldVisible() ? "1" : "0" );
+			// Object Info (2026-11-28 standard_object params): printed only when
+			// set, so pre-existing dumps stay byte-identical.
+			if( const ObjectInfoData* info = ob->GetObjectInfo() ) {
+				if( info->color[0] != 0.0f || info->color[1] != 0.0f || info->color[2] != 0.0f || info->alpha != 0.0f ||
+					info->objectIndex != 0.0f || info->random != 0.0f || info->particleRandom != 0.0f )
+				{
+					char oi[192];
+					std::snprintf( oi, sizeof(oi), " object_info=[%.9g %.9g %.9g %.9g idx=%.9g rnd=%.9g prnd=%.9g]",
+						(double)info->color[0], (double)info->color[1], (double)info->color[2], (double)info->alpha,
+						(double)info->objectIndex, (double)info->random, (double)info->particleRandom );
+					o << oi;
+				}
+			}
 			BoundingBox bb = ob->getBoundingBox();
 			char b[160];
 			std::snprintf( b, sizeof(b), " bbox=[%.9g %.9g %.9g .. %.9g %.9g %.9g]",

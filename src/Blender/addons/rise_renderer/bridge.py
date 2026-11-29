@@ -3,10 +3,11 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
 from dataclasses import dataclass, field
 
 
-_EXPECTED_API_VERSION = 27
+_EXPECTED_API_VERSION = 28
 
 AOV_DEPTH = 1 << 0
 AOV_NORMAL = 1 << 1
@@ -520,6 +521,7 @@ _IMAGE_CALLBACK = ctypes.CFUNCTYPE(
 _LOADED_LIBRARY = None
 _LOADED_PATH = None
 _LOADED_CAPABILITIES = None
+_LIBRARY_LOCK = threading.RLock()
 
 
 RASTERIZER_KIND_PIXELPEL = 0   # RISE_BLENDER_RASTERIZER_PIXELPEL
@@ -604,6 +606,13 @@ def bridge_status(preferred_path: str | None = None) -> tuple[str | None, str | 
 
 
 def _load_library(preferred_path: str | None = None):
+    # The final-render thread, the viewport worker thread and the main thread
+    # all reach this; the loaded-library globals must be set exactly once.
+    with _LIBRARY_LOCK:
+        return _load_library_locked(preferred_path)
+
+
+def _load_library_locked(preferred_path: str | None):
     global _LOADED_LIBRARY, _LOADED_PATH, _LOADED_CAPABILITIES
 
     bridge_path = resolve_bridge_path(preferred_path)
@@ -667,8 +676,27 @@ def _load_library(preferred_path: str | None = None):
         ctypes.c_size_t,
     ]
     library.rise_blender_viewport_render.restype = ctypes.c_int
+    library.rise_blender_viewport_set_object_transforms.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_char_p),
+        ctypes.POINTER(ctypes.c_float),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_viewport_set_object_transforms.restype = ctypes.c_int
     library.rise_blender_viewport_destroy.argtypes = [ctypes.c_void_p]
     library.rise_blender_viewport_destroy.restype = None
+    library.rise_blender_export_scene.argtypes = [
+        ctypes.POINTER(_Scene),
+        ctypes.POINTER(_RenderSettings),
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_char),
+        ctypes.c_size_t,
+    ]
+    library.rise_blender_export_scene.restype = ctypes.c_int
     library.rise_blender_shutdown.argtypes = []
     library.rise_blender_shutdown.restype = None
 
@@ -1315,18 +1343,66 @@ def render_scene(
         library.rise_blender_free_render_result(ctypes.byref(result))
 
 
+def export_scene(scene, settings, scene_path: str, bridge_path: str | None = None) -> list[str]:
+    """Write the scene as a native .RISEscene (ABI v28); returns the
+    bridge's warnings about what the scene language could not carry.
+
+    The bridge builds the job exactly as a render would and records the
+    scene-language chunk for everything it registers, so the file is the
+    render's own translation.  Waits for the engine while a render holds
+    it (the export is not refused as busy); raises BridgeError on failure.
+    """
+    library = _load_library(bridge_path)
+    handle = _SceneHandle(scene, settings)
+    error_buffer = ctypes.create_string_buffer(4096)
+    warnings_buffer = ctypes.create_string_buffer(65536)
+    ok = library.rise_blender_export_scene(
+        ctypes.byref(handle.scene),
+        ctypes.byref(handle.settings),
+        os.fsencode(os.path.abspath(scene_path)),
+        warnings_buffer,
+        len(warnings_buffer),
+        error_buffer,
+        len(error_buffer),
+    )
+    if not ok:
+        # The export waits for the engine (it is never refused as busy).
+        raise BridgeError(_decode_error(error_buffer) or "RISE scene export failed.")
+    text = warnings_buffer.value.decode("utf-8", errors="replace")
+    return [line for line in (part.strip() for part in text.split("\n")) if line]
+
+
 class ViewportSession:
-    """Persistent native RISE viewport session (ABI v27).
+    """Persistent native RISE viewport session (ABI v27/v28).
 
     Builds the RISE scene and TLAS once via ``rise_blender_viewport_create``
     and renders arbitrary viewport camera poses via ``render()`` without
-    re-exporting meshes or materials.
+    re-exporting meshes or materials.  ``set_object_transforms`` (ABI v28)
+    moves objects in place.
+
+    Thread contract: one thread at a time may call ``render`` /
+    ``set_object_transforms`` (the viewport worker), while ``close`` may be
+    called from any thread at any time.  A ``close`` that lands while a
+    native call is in flight is deferred to the end of that call, so the
+    native session pointer is never destroyed under a running call (the
+    native destroy only defers on the ENGINE lock, which a call that has
+    passed the Python-side check but not yet taken that lock does not hold).
     """
 
-    def __init__(self, scene_data, render_settings, bridge_path: str | None = None):
+    def __init__(self, scene_data, render_settings, bridge_path: str | None = None, prepared: dict | None = None):
         self._library = _load_library(bridge_path)
         self._session = None
-        handle = _SceneHandle(scene_data, render_settings)
+        self._lock = threading.Lock()
+        self._in_call = False
+        self._close_pending = False
+        # `prepared` (optional) caches the marshalled scene across retries of
+        # a build that found the engine busy, so a busy retry does not
+        # marshal the scene again.
+        handle = prepared.get("handle") if prepared is not None else None
+        if handle is None:
+            handle = _SceneHandle(scene_data, render_settings)
+            if prepared is not None:
+                prepared["handle"] = handle
         error_buffer = ctypes.create_string_buffer(2048)
         session = self._library.rise_blender_viewport_create(
             ctypes.byref(handle.scene),
@@ -1341,46 +1417,106 @@ class ViewportSession:
             raise BridgeError(message)
         self._session = session
 
+    @property
+    def closed(self) -> bool:
+        return self._session is None or self._close_pending
+
+    def _begin_call(self):
+        with self._lock:
+            if not self._session or self._close_pending:
+                raise BridgeError("RISE viewport session has been closed.")
+            if self._in_call:
+                raise BridgeError("RISE viewport session is already in use by another thread.")
+            self._in_call = True
+            return self._session
+
+    def _end_call(self):
+        destroy = None
+        with self._lock:
+            self._in_call = False
+            if self._close_pending:
+                destroy, self._session = self._session, None
+                self._close_pending = False
+        if destroy:
+            self._library.rise_blender_viewport_destroy(destroy)
+
     def render(self, camera_data, *, use_polish: bool = False) -> RenderImage:
-        if not self._session:
-            raise BridgeError("RISE viewport session has been closed.")
-        camera = _SceneHandle._marshal_camera(None, camera_data)
-        result = _RenderResult()
-        error_buffer = ctypes.create_string_buffer(2048)
-        ok = self._library.rise_blender_viewport_render(
-            self._session,
-            ctypes.byref(camera),
-            1 if use_polish else 0,
-            ctypes.byref(result),
-            error_buffer,
-            len(error_buffer),
-        )
-        if not ok:
-            message = _decode_error(error_buffer) or "RISE viewport render failed."
-            if "engine busy" in message.lower():
-                raise BridgeBusyError(message)
-            raise BridgeError(message)
+        session = self._begin_call()
         try:
-            warnings = _decode_bridge_warnings(result)
-            value_count = int(result.width) * int(result.height) * 4
-            if value_count == 0 or not result.rgba:
-                return RenderImage(width=0, height=0, rgba=[], warnings=warnings)
-            array_type = ctypes.c_float * value_count
-            rgba = list(ctypes.cast(result.rgba, ctypes.POINTER(array_type)).contents)
-            return RenderImage(
-                width=int(result.width),
-                height=int(result.height),
-                rgba=rgba,
-                warnings=warnings,
+            camera = _SceneHandle._marshal_camera(None, camera_data)
+            result = _RenderResult()
+            error_buffer = ctypes.create_string_buffer(2048)
+            ok = self._library.rise_blender_viewport_render(
+                session,
+                ctypes.byref(camera),
+                1 if use_polish else 0,
+                ctypes.byref(result),
+                error_buffer,
+                len(error_buffer),
             )
+            if not ok:
+                message = _decode_error(error_buffer) or "RISE viewport render failed."
+                if "engine busy" in message.lower():
+                    raise BridgeBusyError(message)
+                raise BridgeError(message)
+            try:
+                warnings = _decode_bridge_warnings(result)
+                value_count = int(result.width) * int(result.height) * 4
+                if value_count == 0 or not result.rgba:
+                    return RenderImage(width=0, height=0, rgba=[], warnings=warnings)
+                # A ctypes float array, not a list: it supports the buffer
+                # protocol, so gpu.types.Buffer takes it with one memcpy
+                # instead of a Python float object per channel.
+                rgba = (ctypes.c_float * value_count)()
+                ctypes.memmove(rgba, result.rgba, value_count * ctypes.sizeof(ctypes.c_float))
+                return RenderImage(
+                    width=int(result.width),
+                    height=int(result.height),
+                    rgba=rgba,
+                    warnings=warnings,
+                )
+            finally:
+                self._library.rise_blender_free_render_result(ctypes.byref(result))
         finally:
-            self._library.rise_blender_free_render_result(ctypes.byref(result))
+            self._end_call()
+
+    def set_object_transforms(self, transforms) -> None:
+        """Move objects in place; ``transforms`` maps RISE object name -> 16 floats (row-major)."""
+        items = list(transforms.items()) if hasattr(transforms, "items") else list(transforms)
+        if not items:
+            return
+        session = self._begin_call()
+        try:
+            count = len(items)
+            names = (ctypes.c_char_p * count)(*[str(name).encode("utf-8") for name, _ in items])
+            flat = []
+            for name, matrix in items:
+                values = [float(v) for v in matrix]
+                if len(values) != 16:
+                    raise BridgeError(f"Viewport transform for '{name}' has {len(values)} values, expected 16.")
+                flat.extend(values)
+            matrices = (ctypes.c_float * len(flat))(*flat)
+            error_buffer = ctypes.create_string_buffer(2048)
+            ok = self._library.rise_blender_viewport_set_object_transforms(
+                session, names, matrices, count, error_buffer, len(error_buffer)
+            )
+            if not ok:
+                message = _decode_error(error_buffer) or "RISE viewport transform update failed."
+                if "engine busy" in message.lower():
+                    raise BridgeBusyError(message)
+                raise BridgeError(message)
+        finally:
+            self._end_call()
 
     def close(self):
-        session = self._session
-        self._session = None
-        if session and self._library is not None:
-            self._library.rise_blender_viewport_destroy(session)
+        destroy = None
+        with self._lock:
+            if self._in_call:
+                self._close_pending = True
+                return
+            destroy, self._session = self._session, None
+        if destroy and self._library is not None:
+            self._library.rise_blender_viewport_destroy(destroy)
 
     def __del__(self):
         try:

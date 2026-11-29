@@ -580,6 +580,31 @@ class HairObjectData:
 
 
 @dataclass
+class ViewportInstanceRecord:
+    """One depsgraph instance as the interactive viewport tracks it (ABI v28).
+
+    ``key`` identifies the instance across depsgraph evaluations
+    (``viewport_instance_key``); ``object_names`` are the RISE objects it
+    became (one per material bucket); ``transform`` is the row-major matrix
+    they were exported with.  ``updatable`` is False when moving the
+    instance changes more than its RISE objects' transforms -- a hair
+    groom, a volume, an area-light panel (exitance is per world area), or a
+    mesh whose Tangent graph is baked in world space -- so a move of such an
+    instance needs a full re-export instead of
+    ``rise_blender_viewport_set_object_transforms``.  A point / spot / sun
+    light is not tracked at all (``_viewport_tracks``): the viewport cannot
+    show it, so adding, moving, editing or removing one needs nothing -- and
+    an area light turned into one leaves the snapshot, which forces the full
+    export that removes its panel.
+    """
+
+    key: tuple
+    object_names: list[str]
+    transform: list[float]
+    updatable: bool
+
+
+@dataclass
 class SceneData:
     camera: CameraData
     painters: list[PainterData]
@@ -601,6 +626,10 @@ class SceneData:
     # Hair/fur grooms -- see HairObjectData / HairMaterialData above.
     hair_objects: list[HairObjectData] = field(default_factory=list)
     hair_materials: list[HairMaterialData] = field(default_factory=list)
+    # ABI v28 interactive viewport: every tracked depsgraph instance, in
+    # export order.  Empty when keys collided (see export_scene), which
+    # disables the transform fast path for that export.
+    viewport_instances: list[ViewportInstanceRecord] = field(default_factory=list)
 
 
 @dataclass
@@ -633,6 +662,10 @@ class _VolumeSpec:
 
 class _ExportState:
     def __init__(self):
+        # "VIEWPORT" / "RENDER" (the depsgraph's mode): keeps the two exports'
+        # staged files apart -- a viewport build must never read the groom an
+        # F12 export just wrote at render resolution, or the reverse.
+        self.depsgraph_mode = ""
         self.painters: list[PainterData] = []
         self.modifiers: list[ModifierData] = []
         self.materials: list[MaterialData] = []
@@ -822,9 +855,12 @@ def _unpack_image_to_disk(image, state: _ExportState | None) -> str | None:
 
     try:
         # PackedFile.data is a bytes-like attribute in Blender 3.x+;
-        # `bytes(...)` works on it directly.
-        with open(out_path, "wb") as handle:
-            handle.write(bytes(image.packed_file.data))
+        # `bytes(...)` works on it directly.  Every export (viewport, F12,
+        # material preview) stages the same path, which a viewport build may
+        # be decoding: skip identical bytes, rename changed ones into place.
+        from .staged_file import write_staged_file
+
+        write_staged_file(out_path, bytes(image.packed_file.data))
     except OSError as exc:
         if state is not None:
             _warn_once(state, f"RISE could not unpack image '{image.name_full}' to disk: {exc}.")
@@ -5054,6 +5090,15 @@ def _extract_curves_arrays(curves_data):
     return positions.tolist(), offsets, radii
 
 
+def _hair_file_path(out_dir: str, original_object, depsgraph_mode) -> str:
+    """The staged ``.hair`` file for one CURVES object.  A VIEWPORT-mode
+    export writes its own file (``_vp``): the viewport's groom (viewport
+    child counts / display settings) must never overwrite -- or be read in
+    place of -- the file an F12 render built for the same object."""
+    mode_tag = "_vp" if depsgraph_mode == "VIEWPORT" else ""
+    return os.path.join(out_dir, f"{_safe_name(original_object.name_full)}_{rna_key(original_object):x}{mode_tag}.hair")
+
+
 def _export_hair_object(object_instance, original_object, state: _ExportState):
     """Export one Blender Curves object as a RISE hair groom: write its
     strands to a Cem Yuksel `.hair` file in the add-on's staging
@@ -5090,8 +5135,7 @@ def _export_hair_object(object_instance, original_object, state: _ExportState):
             f"'{original_object.name_full}'.",
         )
         return
-    safe_stem = _safe_name(original_object.name_full)
-    file_path = os.path.join(out_dir, f"{safe_stem}_{rna_key(original_object):x}.hair")
+    file_path = _hair_file_path(out_dir, original_object, state.depsgraph_mode)
     try:
         hair_file_writer.write_hair_file(
             file_path,
@@ -6198,7 +6242,23 @@ def _extract_named_mesh_attributes(
     return extracted
 
 
-def _mesh_buckets(eval_object, state: _ExportState, matrix_world=None, instance_info=None) -> list[tuple[int, str, _MaterialBinding]]:
+def _has_linked_tangent(eval_object) -> bool:
+    """True when a material on ``eval_object`` drives Principled Tangent from a graph.
+
+    Such a mesh's shader directions are baked per instance against its
+    ``matrix_world`` (tangent_bake.corner_tangents), so the geometry cache
+    is bypassed and a viewport move cannot be a transform-only update.
+    """
+    from . import tangent_bake
+    data_obj = getattr(eval_object, "data", None)
+    materials = [slot.material for slot in eval_object.material_slots]
+    materials.extend(getattr(data_obj, "materials", []))
+    return any((socket := tangent_bake.find_tangent_socket(mat)) is not None
+               and socket.is_linked for mat in materials)
+
+
+def _mesh_buckets(eval_object, state: _ExportState, matrix_world=None, instance_info=None,
+                  linked_tangent=None) -> list[tuple[int, str, _MaterialBinding]]:
     # GeometryNodes-instanced geometry reuses a small pool of
     # eval_object prototypes across many instances and rebinds their
     # materials in-place during depsgraph iteration.  Caching by
@@ -6211,10 +6271,8 @@ def _mesh_buckets(eval_object, state: _ExportState, matrix_world=None, instance_
     data_ptr = data_obj.as_pointer() if (data_obj is not None and hasattr(data_obj, "as_pointer")) else 0
     data_mat_sig = tuple(_pointer_key(m) for m in getattr(data_obj, "materials", ()))
     from . import tangent_bake
-    materials = [slot.material for slot in eval_object.material_slots]
-    materials.extend(getattr(data_obj, "materials", []))
-    linked_tangent = any((socket := tangent_bake.find_tangent_socket(mat)) is not None
-                         and socket.is_linked for mat in materials)
+    if linked_tangent is None:  # the caller may already have walked the graphs
+        linked_tangent = _has_linked_tangent(eval_object)
     matrix_world = matrix_world if matrix_world is not None else eval_object.matrix_world
     # Object/world-dependent graph bakes are instance-local, including identical
     # transforms. Generated mesh materials also participate in this decision.
@@ -7221,9 +7279,13 @@ def export_viewport_camera(region, rv3d, space_data, scene, width: int | None = 
     h = max(1, int(height if height is not None else getattr(region, "height", 1)))
     view_perspective = str(getattr(rv3d, "view_perspective", "PERSP"))
 
-    if view_perspective == "CAMERA" and getattr(scene, "camera", None) is not None:
-        rs = types.SimpleNamespace(width=w, height=h, pixel_aspect=1.0)
-        return _camera_payload(scene.camera, rs, _ExportState())
+    if view_perspective == "CAMERA":
+        # The camera the view looks through: the 3D View's local camera
+        # when use_local_camera is set, else the scene's.
+        camera_object = _viewport_camera_object(space_data, scene)
+        if camera_object is not None and getattr(camera_object, "type", "CAMERA") == "CAMERA":
+            rs = types.SimpleNamespace(width=w, height=h, pixel_aspect=1.0)
+            return _camera_payload(camera_object, rs, _ExportState())
 
     cam_matrix = rv3d.view_matrix.inverted()
     location = cam_matrix.translation
@@ -7279,33 +7341,121 @@ def export_viewport_camera(region, rv3d, space_data, scene, width: int | None = 
     )
 
 
-def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[SceneData, RenderSettingsData]:
+def _fit_render_size(width: float, height: float, max_dim: int) -> tuple[int, int]:
+    """Scale (width, height) down so the longer edge is at most ``max_dim``."""
+    w = max(1.0, float(width))
+    h = max(1.0, float(height))
+    longest = max(w, h)
+    scale = min(1.0, float(max_dim) / longest) if max_dim > 0 else 1.0
+    return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+
+
+def _viewport_camera_object(space_data, scene):
+    """The camera a 3D View looks through in camera view: its local camera
+    when ``use_local_camera`` is set, else the scene camera (Blender's
+    ``v3d->camera`` / ``scene->camera`` choice)."""
+    if getattr(space_data, "use_local_camera", False) and getattr(space_data, "camera", None) is not None:
+        return space_data.camera
+    return getattr(scene, "camera", None)
+
+
+def viewport_camera_border(region, rv3d, camera_object, scene):
+    """The camera frame's rectangle in region pixels, ``(x, y, w, h)`` from
+    the region's lower-left corner, or None when it cannot be projected.
+
+    Projects the camera's own ``view_frame`` corners through the region's
+    current view, so it includes everything Blender's camera-view border
+    does (``ED_view3d_calc_camera_border``): camera zoom and pan
+    (``view_camera_zoom`` / ``view_camera_offset``), the render aspect and
+    pixel aspect, sensor fit and lens shift.
+    """
+    from bpy_extras import view3d_utils
+
+    frame = camera_object.data.view_frame(scene=scene)
+    matrix_world = camera_object.matrix_world
+    points = [view3d_utils.location_3d_to_region_2d(region, rv3d, matrix_world @ corner) for corner in frame]
+    if any(point is None for point in points):
+        return None
+    xs = [float(point.x) for point in points]
+    ys = [float(point.y) for point in points]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if not all(math.isfinite(v) for v in (x0, x1, y0, y1)) or x1 - x0 < 1.0 or y1 - y0 < 1.0:
+        return None
+    return (x0, y0, x1 - x0, y1 - y0)
+
+
+def viewport_render_view(region, rv3d, space_data, depsgraph, max_dim: int = 960):
+    """What the Rendered viewport should render and where to draw it.
+
+    Returns ``(CameraData, (x, y, w, h))``.  In camera view the render is
+    the camera's own image at the render aspect, drawn into the camera
+    border so it lines up with the passepartout, overlays and gizmos;
+    otherwise it is the region's view drawn over the whole region.  The
+    render size is capped at ``max_dim`` on its longer edge and the GPU
+    blit scales it up.
+    """
+    region_w = max(1, int(getattr(region, "width", 1)))
+    region_h = max(1, int(getattr(region, "height", 1)))
     scene = depsgraph.scene
-    render_settings = build_render_settings(scene)
-    state = _ExportState()
+    if str(getattr(rv3d, "view_perspective", "PERSP")) == "CAMERA":
+        camera_object = _viewport_camera_object(space_data, scene)
+        if camera_object is not None and getattr(camera_object, "type", "CAMERA") == "CAMERA":
+            camera_eval = camera_object.evaluated_get(depsgraph) if hasattr(camera_object, "evaluated_get") else camera_object
+            border = viewport_camera_border(region, rv3d, camera_eval, scene)
+            if border is not None:
+                render_w, render_h = _fit_render_size(border[2], border[3], max_dim)
+                rs = types.SimpleNamespace(width=render_w, height=render_h, pixel_aspect=1.0)
+                return _camera_payload(camera_eval, rs, _ExportState()), border
+    render_w, render_h = _fit_render_size(region_w, region_h, max_dim)
+    camera = export_viewport_camera(region, rv3d, space_data, scene, width=render_w, height=render_h)
+    return camera, (0.0, 0.0, float(region_w), float(region_h))
 
-    camera_object = scene.camera.evaluated_get(depsgraph) if scene.camera else None
-    if camera_object is None and allow_missing_camera:
-        camera = CameraData(
-            projection_type=0,
-            location=(0.0, -5.0, 0.0),
-            forward=(0.0, 1.0, 0.0),
-            up=(0.0, 0.0, 1.0),
-            fov_y_radians=0.78539816339,
-            ortho_scale=1.0,
-            width=max(1, int(render_settings.width)),
-            height=max(1, int(render_settings.height)),
-            pixel_aspect=1.0,
-            shift_x=0.0,
-            shift_y=0.0,
-        )
-    else:
-        camera = _camera_payload(camera_object, render_settings, state)
 
-    mesh_instances = []
-    lights: list[LightData] = []
-    global_medium_name = _world_volume_medium(scene, state)
+# Object types whose instances the interactive viewport tracks for moves.
+_VIEWPORT_TRACKED_TYPES = GEOMETRY_TYPES | {"CURVES", "LIGHT", "VOLUME"}
 
+
+def _instance_kind(object_instance, original_object):
+    """The object type of what this depsgraph instance renders.
+
+    Usually the original's.  But a Geometry Nodes component of another type
+    -- a mesh realized from a Grease Pencil object, curves or a volume joined
+    onto a mesh -- arrives as an instance of its OWNER whose evaluated
+    ``object`` has the component's own type (checked in Blender 5.3: a mesh
+    whose GN joins a curve line yields a CURVE-typed object with
+    ``instance_object`` = the mesh), so the evaluated type decides, as it
+    does for Cycles.
+    """
+    return getattr(getattr(object_instance, "object", None), "type", None) or getattr(original_object, "type", None)
+
+
+def _viewport_tracks(original_object, kind=None) -> bool:
+    """Whether the interactive viewport records / scans this object.
+
+    ``kind``: the instance's type (``_instance_kind``), when it differs from
+    the original's.  Not a point / spot / sun light: the Rendered viewport's
+    material-preview look (InteractiveMaterialPreviewPipeline -- albedo + AO,
+    no scene lights, no radiance map) cannot show one.  An area light is
+    tracked (its panel is geometry).  Revisit if the viewport ever renders
+    scene lighting.
+    """
+    if kind is None:
+        kind = getattr(original_object, "type", None)
+    if kind not in _VIEWPORT_TRACKED_TYPES:
+        return False
+    if kind == "LIGHT":
+        return getattr(getattr(original_object, "data", None), "type", "AREA") not in ("POINT", "SPOT", "SUN")
+    return True
+
+
+def _iter_render_instances(depsgraph):
+    """Yield ``(object_instance, is_instance, original_object)`` for every
+    depsgraph instance ``export_scene`` considers, after its visibility and
+    collection-skip filters.  Shared with ``scan_viewport_instance_transforms``
+    so the viewport's transform scan sees exactly the instances the export
+    recorded.
+    """
+    scene = depsgraph.scene
     # Collection-skip list from the RISE addon settings.  Lower-cased
     # for case-insensitive comparison.  Used to filter out low-poly
     # proxy / AO-baking shells (e.g. the lone-monk demo's `blocks`
@@ -7361,18 +7511,226 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
         # render its own mesh either.
         if _object_in_skipped_collection(original_object):
             continue
+        yield object_instance, is_instance, original_object
 
-        if original_object.type in GEOMETRY_TYPES:
+
+def _pointer_or_zero(struct) -> int:
+    if struct is None:
+        return 0
+    return int(rna_key(getattr(struct, "original", struct)))
+
+
+def viewport_instance_key(object_instance, original_object, is_instance: bool) -> tuple:
+    """Identity of one depsgraph instance across evaluations.
+
+    A real object is its original datablock; an instance (collection,
+    particle, Geometry Nodes) is its instancer plus Blender's
+    ``persistent_id``, the same pair Cycles keys its object sync on.
+    """
+    if not is_instance:
+        return (0, _pointer_or_zero(original_object))
+    parent = getattr(object_instance, "parent", None)
+    persistent = tuple(int(v) for v in (getattr(object_instance, "persistent_id", None) or ()))
+    return (1, _pointer_or_zero(parent), persistent, _pointer_or_zero(original_object))
+
+
+_SHADING_VISIBILITY_ATTRS = ("hide_render", "visible_camera", "visible_diffuse", "visible_glossy",
+                             "visible_transmission", "visible_volume_scatter", "visible_shadow",
+                             "is_shadow_catcher", "is_holdout")
+
+
+def _object_shading_fingerprint(obj) -> tuple:
+    """The object-level inputs a SHADING-only depsgraph tag can change: Object
+    Info (colour, pass index) and the material slots, which the export reads,
+    plus the ray-visibility / holdout / shadow-catcher flags, which it does
+    not read today -- included conservatively (an animated one costs a
+    needless full export, never a missed edit).  Lets a frame change (whose ANIMATION flag Blender
+    reports as shading on every animated object) move objects in place, while
+    a real shading edit still forces a full export."""
+    def read(attr, default=None):
+        try:
+            return getattr(obj, attr, default)
+        except Exception:
+            return default
+
+    color = read("color")
+    try:
+        color = tuple(round(float(c), 7) for c in color) if color is not None else None
+    except Exception:
+        color = None
+    slots = []
+    for slot in read("material_slots", ()) or ():
+        material = getattr(slot, "material", None)
+        slots.append((getattr(slot, "link", None), rna_key(material) if material is not None else 0))
+    return (color, read("pass_index"), tuple(read(a) for a in _SHADING_VISIBILITY_ATTRS), tuple(slots))
+
+
+def scan_viewport_instance_snapshot(depsgraph) -> tuple:
+    """``(viewport_instance_key, row-major matrix_world, shading fingerprint)``
+    for every instance ``export_scene`` would record, in depsgraph order,
+    duplicates included, without exporting anything.
+
+    Run on every transform-only depsgraph update; it reads no mesh data.
+    Measured 2026-11-29 (Blender 5.2 source build, Apple silicon), shading
+    fingerprint included: 8.6-8.8 us per instance -- 8.8 ms at 1k instances,
+    86 ms at 10k -- so in very large scenes each drag step pays that on the
+    main thread.  Method: in `blender -b --factory-startup`, link N copies of
+    the default cube into the scene, then time the mean of 3 calls of this
+    function on `bpy.context.evaluated_depsgraph_get()` after one warm-up.  Two equal snapshots mean no tracked instance appeared,
+    disappeared, moved or changed its object-level shading inputs -- which
+    holds even when keys collide, so the viewport can ignore a selection
+    click in any scene.
+    """
+    snapshot = []
+    for object_instance, is_instance, original_object in _iter_render_instances(depsgraph):
+        kind = _instance_kind(object_instance, original_object)
+        if not _viewport_tracks(original_object, kind):
+            continue
+        if kind in GEOMETRY_TYPES and object_instance.object is None:
+            continue
+        key = viewport_instance_key(object_instance, original_object, is_instance)
+        snapshot.append((key, _flatten_matrix(object_instance.matrix_world.copy()),
+                         _object_shading_fingerprint(object_instance.object or original_object)))
+    return tuple(snapshot)
+
+
+def viewport_snapshot_instancers(snapshot):
+    """The original-object pointers (``rna_key``) of every object that
+    generated an instance in ``snapshot`` (a Geometry Nodes / particle /
+    collection instancer, or the owner of a Geometry Nodes component), or
+    None when there is no snapshot (unknown)."""
+    if snapshot is None:
+        return None
+    return frozenset(entry[0][1] for entry in snapshot if entry and entry[0] and entry[0][0] == 1)
+
+
+def viewport_transforms_from_snapshot(snapshot) -> dict:
+    """Map key -> matrix; a duplicated key maps to None so the caller falls
+    back to a full export."""
+    transforms: dict = {}
+    for entry in snapshot:
+        key, transform = entry[0], entry[1]
+        transforms[key] = None if key in transforms else transform
+    return transforms
+
+
+def viewport_shading_changed(old_snapshot, new_snapshot) -> bool:
+    """True unless both snapshots list the same instances with the same
+    shading fingerprints (transforms may differ)."""
+    if old_snapshot is None or len(old_snapshot) != len(new_snapshot):
+        return True
+    for old, new in zip(old_snapshot, new_snapshot):
+        if old[0] != new[0] or old[2:] != new[2:]:
+            return True
+    return False
+
+
+def scan_viewport_instance_transforms(depsgraph) -> dict:
+    """``viewport_transforms_from_snapshot(scan_viewport_instance_snapshot(depsgraph))``."""
+    return viewport_transforms_from_snapshot(scan_viewport_instance_snapshot(depsgraph))
+
+
+def plan_viewport_transform_update(records, scanned) -> dict | None:
+    """Decide whether a transform-only depsgraph update can move objects in place.
+
+    ``records`` are the last export's ``SceneData.viewport_instances`` with
+    their transforms kept current by the caller; ``scanned`` is
+    ``scan_viewport_instance_transforms``'s result.  Returns ``{RISE object
+    name: matrix}`` for the objects to move (empty: nothing moved), or None
+    when only a full re-export is correct: an instance appeared or
+    disappeared, keys collided, or a non-``updatable`` instance moved.
+    """
+    if not records:
+        return None
+    if any(value is None for value in scanned.values()):
+        return None
+    if len(scanned) != len(records):
+        return None
+    moves: dict = {}
+    for record in records:
+        transform = scanned.get(record.key)
+        if transform is None:
+            return None
+        if transform == record.transform:
+            continue
+        if not record.updatable:
+            return None
+        for name in record.object_names:
+            moves[name] = transform
+    return moves
+
+
+def export_scene(depsgraph, *, allow_missing_camera: bool = False, camera_override=None) -> tuple[SceneData, RenderSettingsData]:
+    """``camera_override``: the camera a render was asked to use instead of
+    the scene's (``RenderEngine.camera_override`` -- the 3D View's local
+    camera for an F12 made over that view, as Cycles honours it)."""
+    scene = depsgraph.scene
+    render_settings = build_render_settings(scene)
+    state = _ExportState()
+    state.depsgraph_mode = str(getattr(depsgraph, "mode", "") or "")
+
+    camera_source = camera_override if camera_override is not None else scene.camera
+    camera_object = camera_source.evaluated_get(depsgraph) if camera_source else None
+    if camera_object is None and allow_missing_camera:
+        camera = CameraData(
+            projection_type=0,
+            location=(0.0, -5.0, 0.0),
+            forward=(0.0, 1.0, 0.0),
+            up=(0.0, 0.0, 1.0),
+            fov_y_radians=0.78539816339,
+            ortho_scale=1.0,
+            width=max(1, int(render_settings.width)),
+            height=max(1, int(render_settings.height)),
+            pixel_aspect=1.0,
+            shift_x=0.0,
+            shift_y=0.0,
+        )
+    else:
+        camera = _camera_payload(camera_object, render_settings, state)
+
+    mesh_instances = []
+    lights: list[LightData] = []
+    global_medium_name = _world_volume_medium(scene, state)
+
+    viewport_records: list[ViewportInstanceRecord] = []
+    viewport_keys: set = set()
+    viewport_keys_unique = True
+
+    def _record_viewport_instance(key, transform, updatable) -> ViewportInstanceRecord:
+        nonlocal viewport_keys_unique
+        if key in viewport_keys:
+            viewport_keys_unique = False
+        viewport_keys.add(key)
+        record = ViewportInstanceRecord(key=key, object_names=[], transform=transform, updatable=updatable)
+        viewport_records.append(record)
+        return record
+
+    for object_instance, is_instance, original_object in _iter_render_instances(depsgraph):
+        kind = _instance_kind(object_instance, original_object)
+        if kind in _VIEWPORT_TRACKED_TYPES:
+            instance_key = viewport_instance_key(object_instance, original_object, is_instance)
+            instance_transform = _flatten_matrix(object_instance.matrix_world.copy())
+        else:
+            instance_key = None
+        if kind in GEOMETRY_TYPES:
             eval_object = object_instance.object
             if eval_object is None:
                 continue
+            # Recorded before the bucket export so the key set matches what
+            # scan_viewport_instance_transforms sees, which does not look at
+            # mesh contents (an instance with no triangles still has a key).
+            # One walk of the material graphs per instance, shared with
+            # _mesh_buckets below.
+            linked_tangent = _has_linked_tangent(eval_object)
+            record = _record_viewport_instance(instance_key, instance_transform, not linked_tangent)
 
             _warn_legacy_particle_hair(original_object, state)
 
             mesh_buckets = _mesh_buckets(eval_object, state, object_instance.matrix_world.copy(), {"is_instance": object_instance.is_instance, "random_id": object_instance.random_id,
                 "orco": tuple(object_instance.orco), "uv": tuple(object_instance.uv), "parent": object_instance.parent,
                 "particle_settings": object_instance.particle_system.settings if object_instance.particle_system else None,
-                "private_instance_attributes": bool(object_instance.is_instance and object_instance.parent and any(m.type == 'NODES' for m in object_instance.parent.modifiers))})
+                "private_instance_attributes": bool(object_instance.is_instance and object_instance.parent and any(m.type == 'NODES' for m in object_instance.parent.modifiers))},
+                linked_tangent=linked_tangent)
             if not mesh_buckets:
                 continue
 
@@ -7393,6 +7751,7 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
 
             mesh_instances.append(
                 {
+                    "viewport_record": record,
                     "mesh_buckets": list(mesh_buckets),
                     "object_name": original_object.name_full,
                     "transform": _flatten_matrix(object_instance.matrix_world.copy()),
@@ -7402,9 +7761,12 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
                     "particle_random": obj_particle_random,
                 }
             )
-        elif original_object.type == "CURVES":
+        elif kind == "CURVES":
+            _record_viewport_instance(instance_key, instance_transform, False)
             _export_hair_object(object_instance, original_object, state)
-        elif original_object.type == "LIGHT":
+        elif kind == "LIGHT":
+            if _viewport_tracks(original_object, kind):
+                _record_viewport_instance(instance_key, instance_transform, False)
             light_data = _light_payload(object_instance.object, object_instance.matrix_world.copy(), state)
             if light_data is not None:
                 lights.append(light_data)
@@ -7417,7 +7779,8 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
                     object_instance.matrix_world.copy(),
                     state,
                 )
-        elif original_object.type == "VOLUME":
+        elif kind == "VOLUME":
+            _record_viewport_instance(instance_key, instance_transform, False)
             _volume_object_medium(original_object, object_instance.object, object_instance.matrix_world.copy(), state)
 
     for index, mesh_instance in enumerate(mesh_instances):
@@ -7430,9 +7793,11 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
         obj_particle_random = mesh_instance["particle_random"]
 
         for material_index, mesh_name, binding in mesh_buckets:
+            rise_object_name = _unique_name(state, "obj", f"{object_name}_{index}_m{material_index}")
+            mesh_instance["viewport_record"].object_names.append(rise_object_name)
             state.objects.append(
                 ObjectData(
-                    name=_unique_name(state, "obj", f"{object_name}_{index}_m{material_index}"),
+                    name=rise_object_name,
                     geometry_name=mesh_name,
                     material_name=binding.surface_material_name,
                     transform=transform,
@@ -7512,6 +7877,9 @@ def export_scene(depsgraph, *, allow_missing_camera: bool = False) -> tuple[Scen
         warnings=state.warnings,
         hair_objects=state.hair_objects,
         hair_materials=state.hair_materials,
+        # A key collision would make the fast path move the wrong RISE
+        # objects, so it is disabled for this export (every move re-exports).
+        viewport_instances=viewport_records if viewport_keys_unique else [],
     )
 
     return scene_data, render_settings

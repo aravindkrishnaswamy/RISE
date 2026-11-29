@@ -2,10 +2,9 @@
 (cemyuksel.com/research/hairmodels).
 
 Deliberately **bpy-free** so it is importable and unit-testable with a
-plain ``python3`` interpreter (see ``test_hair_file_writer.py`` in this
-directory, run with ``python3 -m unittest
-src.Blender.addons.rise_renderer.test_hair_file_writer`` or directly as
-a script — see that file's own header for the exact invocation).  The
+plain ``python3`` interpreter (see the ``HairFileWriter*Test`` classes
+in ``test_hair_export.py`` in this directory, run directly as a script:
+``python3 src/Blender/addons/rise_renderer/test_hair_export.py``).  The
 bpy-dependent glue that pulls point/radius arrays out of a Blender
 ``Curves`` datablock lives in ``exporter.py`` and calls into
 ``build_hair_strands_from_curve_arrays`` below with plain lists, so the
@@ -272,6 +271,12 @@ def write_hair_file(
             for t in strand["thickness"]:
                 body += struct.pack("<f", t)
 
-    with open(path, "wb") as handle:
-        handle.write(header)
-        handle.write(body)
+    # A native build on another thread may be reading the previous groom:
+    # identical bytes are not rewritten, changed ones are renamed into place
+    # (staged_file.write_staged_file).
+    try:
+        from .staged_file import write_staged_file
+    except ImportError:  # loaded as a standalone module (the unit tests)
+        from staged_file import write_staged_file
+
+    write_staged_file(path, bytes(header) + bytes(body))

@@ -324,6 +324,42 @@ class HairFileWriterRoundtripTest(unittest.TestCase):
         self.assertEqual(result["info"], "unit test")
 
 
+class HairFileWriterReplaceTest(unittest.TestCase):
+    """A rewrite replaces the file by rename (a concurrent reader sees the
+    old or the new groom, never a truncated one) and skips identical data."""
+
+    def test_replace_and_identical_skip(self):
+        import tempfile
+        directory = tempfile.mkdtemp()
+        path = os.path.join(directory, "groom.hair")
+        a = [{"points": [(0.0, 0.0, 0.0), (0.0, 1.0, 0.0)], "thickness": None}]
+        b = [{"points": [(0.0, 0.0, 0.0), (0.0, 2.0, 0.0)], "thickness": None}]
+        try:
+            hfw.write_hair_file(path, a)
+            first = os.stat(path).st_ino
+            with open(path, "rb") as reader:  # a reader holding the old file
+                hfw.write_hair_file(path, b)
+                old = reader.read()
+            if os.name == "nt":
+                # Windows refuses the rename while a reader has the file open:
+                # staged_file falls back to the in-place rewrite (documented).
+                self.assertEqual(_read_hair_file(path)["strands"][0][1][1], 2.0)
+                return
+            self.assertNotEqual(os.stat(path).st_ino, first, "a changed groom is renamed into place")
+            self.assertEqual(_read_hair_file(path)["strands"][0][1][1], 2.0, "the NEW groom (y = 2) is in place")
+            hfw.write_hair_file(os.path.join(directory, "a_ref.hair"), a)
+            with open(os.path.join(directory, "a_ref.hair"), "rb") as ref:
+                self.assertEqual(old, ref.read(), "the reader still sees the complete OLD groom")
+            os.remove(os.path.join(directory, "a_ref.hair"))
+            second = os.stat(path).st_ino
+            hfw.write_hair_file(path, b)
+            self.assertEqual(os.stat(path).st_ino, second, "an identical groom is not rewritten")
+            self.assertEqual([n for n in os.listdir(directory) if n.endswith(".tmp")], [], "no temporary file is left")
+        finally:
+            import shutil
+            shutil.rmtree(directory, ignore_errors=True)
+
+
 class HairFileWriterErrorTest(unittest.TestCase):
     def test_empty_strand_list_rejected(self):
         with self.assertRaises(hfw.HairFileError):
@@ -759,7 +795,7 @@ class BridgeAbiLayoutTest(unittest.TestCase):
         match = re.search(r"#define RISE_BLENDER_API_VERSION\s+(\d+)", self.source)
         self.assertIsNotNone(match)
         self.assertEqual(int(match.group(1)), bridge._EXPECTED_API_VERSION)
-        self.assertEqual(bridge._EXPECTED_API_VERSION, 27)
+        self.assertEqual(bridge._EXPECTED_API_VERSION, 28)
 
     def test_progress_info_struct_matches(self):
         self._assert_matches(bridge._ProgressInfo, "rise_blender_progress_info")

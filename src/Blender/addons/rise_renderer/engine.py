@@ -4,7 +4,7 @@ import math
 import threading
 import time
 
-from . import bridge, exporter, material_bake
+from . import bridge, exporter, material_bake, viewport
 from .properties import addon_preferences
 
 
@@ -13,17 +13,38 @@ from .properties import addon_preferences
 # not saved); set after each render in RISEBlenderRenderEngine.render().
 _LAST_AUTO_RESOLUTION = {"is_auto": False, "integrator": "", "reason": ""}
 
-# Process-wide count of active `render()` worker threads (F12 or material
-# preview).  While > 0, interactive 3D Viewport `view_update`/`view_draw`
-# skips re-exporting and re-rendering and redraws its cached GPU texture so
-# Blender's main UI thread never contends with RISE's engine lock.
+# Process-wide count of active FINAL renders (F12 / animation / export
+# pass; material previews are not counted, see render()).  While > 0, the
+# interactive 3D Viewport's `view_update` defers re-exporting (it retries
+# when the render ends) and `view_draw` keeps drawing its cached frame.
 _ACTIVE_RENDERS_LOCK = threading.Lock()
 _ACTIVE_RENDERS = 0
+# Every render() call and every render worker (which can outlive its call),
+# material previews included (which _ACTIVE_RENDERS leaves out):
+# unregister() must not tear the native bridge down under one.
+_NATIVE_RENDER_WORKERS = 0
+
+
+def _scene_frame(scene):
+    """(frame, subframe), or None when the scene cannot say."""
+    try:
+        return (int(scene.frame_current), round(float(scene.frame_subframe), 6))
+    except Exception:
+        return None
 
 
 def _is_render_active() -> bool:
     with _ACTIVE_RENDERS_LOCK:
         return _ACTIVE_RENDERS > 0
+
+
+# Held while anything runs exporter.export_scene.  A final render's job
+# thread and the viewport's main-thread view_update must never export at
+# the same time (both read datablocks, and a linked-Tangent bake creates
+# and removes scenes in bpy.data): render() waits for it, view_update only
+# tries it and defers when it is taken.  _is_render_active() alone is a
+# check, not exclusion -- an F12 can start after view_update has checked.
+_EXPORT_LOCK = threading.Lock()
 
 
 def get_last_auto_resolution():
@@ -173,6 +194,11 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
     bl_idname = "RISE_RENDER"
     bl_label = "RISE"
     bl_use_preview = True
+    # RISE translates the stock Cycles/EEVEE shader-node graphs, so the
+    # Shader Editor must stay available.  The RNA default is True ("custom
+    # nodes"), and Blender's shader_tree_poll then hides every shader node
+    # tree for any engine other than Cycles.
+    bl_use_shading_nodes_custom = False
 
     @staticmethod
     def _set_pass_rect(render_pass, pixels, channels: int = 4):
@@ -325,8 +351,44 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             self.register_pass(scene, render_layer, "DiffCol", 3, "RGB", "COLOR")
 
     def render(self, depsgraph):
+        # Counted for the WHOLE call, export phase included: the viewport's
+        # view_update must not run the exporter while this render's own
+        # export reads the same data (it defers instead).  The worker thread
+        # keeps its own count too, for the case where the poll loop exits
+        # early and leaves the worker running.  A MATERIAL PREVIEW is not
+        # counted: it exports the preview scene (its own Main), _EXPORT_LOCK
+        # already keeps the two exports apart, and counting it would defer --
+        # and so turn into full re-exports -- every viewport edit made while
+        # the frequent preview / icon jobs run.
+        global _ACTIVE_RENDERS, _NATIVE_RENDER_WORKERS
+        counted = not bool(getattr(self, "is_preview", False))
+        with _ACTIVE_RENDERS_LOCK:
+            _NATIVE_RENDER_WORKERS += 1
+            if counted:
+                _ACTIVE_RENDERS += 1
+        try:
+            return self._render(depsgraph)
+        finally:
+            with _ACTIVE_RENDERS_LOCK:
+                _NATIVE_RENDER_WORKERS = max(0, _NATIVE_RENDER_WORKERS - 1)
+                if counted:
+                    _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
+
+    def _render(self, depsgraph):
         preferences = addon_preferences()
         bridge_path = preferences.bridge_library_path if preferences else None
+
+        # A material-preview render must not consume an armed export.
+        pending_export, skip_pass = (None, False) if bool(getattr(self, "is_preview", False)) else \
+            _PendingSceneExport.claim(depsgraph)
+        if skip_pass:
+            return  # another view layer of the export pass: no real render
+        if pending_export is not None:
+            # rise.export_risescene runs the export as a render pass: only
+            # here does Blender hand over a RENDER-mode depsgraph (render
+            # modifier levels, render visibility), so the file matches F12.
+            pending_export.run(depsgraph, bridge_path, camera_override=getattr(self, "camera_override", None))
+            return
 
         try:
             # Material-bake gate: detect complex Cycles material graphs
@@ -374,7 +436,9 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
                 return
 
             self.update_stats("", "Exporting scene")
-            scene_data, render_settings = exporter.export_scene(depsgraph)
+            with _EXPORT_LOCK:
+                scene_data, render_settings = exporter.export_scene(
+                    depsgraph, camera_override=getattr(self, "camera_override", None))
             if is_preview:
                 apply_preview_overrides(render_settings)
                 render_settings.aov_mask = 0
@@ -460,7 +524,7 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             return not cancel_requested.is_set()
 
         def _render_worker():
-            global _ACTIVE_RENDERS
+            global _ACTIVE_RENDERS, _NATIVE_RENDER_WORKERS
             try:
                 image = bridge.render_scene(
                     scene_data,
@@ -478,17 +542,23 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
                     final_state["done"] = True
             finally:
                 with _ACTIVE_RENDERS_LOCK:
-                    _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
+                    _NATIVE_RENDER_WORKERS = max(0, _NATIVE_RENDER_WORKERS - 1)
+                    if not is_preview:
+                        _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
 
-        global _ACTIVE_RENDERS
+        global _ACTIVE_RENDERS, _NATIVE_RENDER_WORKERS
         worker = threading.Thread(target=_render_worker, name="RISEBridgeRender", daemon=True)
         with _ACTIVE_RENDERS_LOCK:
-            _ACTIVE_RENDERS += 1
+            _NATIVE_RENDER_WORKERS += 1
+            if not is_preview:
+                _ACTIVE_RENDERS += 1
         try:
             worker.start()
         except Exception:
             with _ACTIVE_RENDERS_LOCK:
-                _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
+                _NATIVE_RENDER_WORKERS = max(0, _NATIVE_RENDER_WORKERS - 1)
+                if not is_preview:
+                    _ACTIVE_RENDERS = max(0, _ACTIVE_RENDERS - 1)
             raise
 
         last_progress_seq = -1
@@ -669,74 +739,219 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
             self.update_stats("", f"RISE  \u00b7  {image.width} x {image.height}")
 
     # ------------------------------------------------------------------
-    # ABI v27 — Interactive 3D Viewport rendering (view_update / view_draw)
+    # Interactive 3D Viewport rendering (view_update / view_draw): the
+    # session since ABI v27, in-place moves since v28 (viewport.py)
     # ------------------------------------------------------------------
 
     @staticmethod
     def _viewport_camera_key(cam) -> tuple:
-        return (
-            int(cam.projection_type),
-            tuple(round(v, 5) for v in cam.location),
-            tuple(round(v, 5) for v in cam.forward),
-            tuple(round(v, 5) for v in cam.up),
-            round(float(cam.fov_y_radians), 5),
-            round(float(cam.ortho_scale), 5),
-            int(cam.width),
-            int(cam.height),
-            round(float(cam.shift_x), 5),
-            round(float(cam.shift_y), 5),
-            round(float(cam.clip_start), 5),
-        )
+        """Every field of the camera payload, floats rounded to 5 places.
 
-    def _close_viewport_session(self):
-        session = getattr(self, "_viewport_session", None)
-        if session is not None:
-            session.close()
-            self._viewport_session = None
-        self._viewport_cam_key = None
-        self._viewport_image = None
-        self._viewport_texture = None
+        Camera-view renders carry the camera's DOF, exposure and focus, so
+        the key must change when any of them does (a camera datablock edit
+        is not a depsgraph rebuild trigger: the view is re-read each draw).
+        """
+        import dataclasses
+
+        def norm(value):
+            if isinstance(value, float):
+                return round(value, 5)
+            if isinstance(value, (tuple, list)):
+                return tuple(norm(v) for v in value)
+            return value
+
+        if dataclasses.is_dataclass(cam):
+            return tuple(norm(v) for v in dataclasses.astuple(cam))
+        return tuple(norm(v) for v in vars(cam).values())
+
+    def _stop_viewport_renderer(self):
+        # Called through the class (never self.method): an engine Blender
+        # has freed raises ReferenceError on ANY attribute lookup.
+        state = _engine_state(self)
+        renderer = state.pop("_viewport_renderer", None)
+        for name in ("_viewport_records", "_viewport_settings", "_viewport_texture", "_viewport_texture_serial"):
+            state[name] = None
+        if renderer is not None:
+            renderer.stop()
+
 
     def __del__(self):
         try:
-            self._close_viewport_session()
+            RISEBlenderRenderEngine._stop_viewport_renderer(self)
         except Exception:
             pass
 
+    def _ensure_viewport_renderer(self, context):
+        renderer = getattr(self, "_viewport_renderer", None)
+        if renderer is None or not renderer.alive:
+            preferences = addon_preferences(context) if context is not None else None
+            bridge_path = preferences.bridge_library_path if preferences else None
+            renderer = viewport.ViewportRenderer(bridge_path=bridge_path)
+            self._viewport_renderer = renderer
+            self._viewport_records = None
+            # A new worker has no session: nothing may skip its first export.
+            self._viewport_failed_snapshot = None
+            self._viewport_export_snapshot = None
+            # A new worker's frame serials restart at 1: never let one match
+            # the texture uploaded from the previous worker.
+            self._viewport_texture = None
+            self._viewport_texture_serial = None
+            _RedrawPump.add(self)
+        return renderer
+
+    def _plan_viewport_update(self, depsgraph):
+        """``None`` (nothing to do), a ``{RISE object: matrix}`` move map, or
+        ``"full"`` -- see viewport.classify_depsgraph_updates and
+        exporter.plan_viewport_transform_update."""
+        records = getattr(self, "_viewport_records", None)
+        renderer = getattr(self, "_viewport_renderer", None)
+        if records is None or renderer is None or renderer.build_failed:
+            # No export to move objects in, or the last one never became a
+            # session (moves would wait forever): only a full export helps --
+            # unless the last export FAILED on this very state and nothing
+            # it reads has changed (a selection click, a no-op drag step),
+            # when it would only fail the same way again.
+            failed = getattr(self, "_viewport_failed_snapshot", None)
+            if renderer is not None and renderer.build_failed:
+                # The snapshot of the export that was SUBMITTED (moves planned
+                # while it built advance _viewport_snapshot, but were lost).
+                failed = getattr(self, "_viewport_export_snapshot", None)
+            if failed is not None and renderer is not None:
+                frame = _scene_frame(depsgraph.scene)
+                frame_changed = frame != getattr(self, "_viewport_frame", None)
+                self._viewport_frame = frame
+                kind = viewport.classify_depsgraph_updates(depsgraph.updates, frame_changed=frame_changed,
+                                                           instancers=lambda: exporter.viewport_snapshot_instancers(failed))
+                if kind != viewport.UPDATE_FULL and \
+                        _render_settings_fingerprint(depsgraph.scene) == getattr(self, "_viewport_settings", None) and \
+                        exporter.scan_viewport_instance_snapshot(depsgraph) == failed:
+                    return None
+            return "full"
+        frame = _scene_frame(depsgraph.scene)
+        frame_changed = frame != getattr(self, "_viewport_frame", None)
+        self._viewport_frame = frame
+        kind = viewport.classify_depsgraph_updates(
+            depsgraph.updates, frame_changed=frame_changed,
+            # Lazy: built only for a Grease Pencil update.
+            instancers=lambda: exporter.viewport_snapshot_instancers(getattr(self, "_viewport_snapshot", None)))
+        if kind == viewport.UPDATE_FULL:
+            return "full"
+        if kind == viewport.UPDATE_NONE:
+            return None
+        if _render_settings_fingerprint(depsgraph.scene) != getattr(self, "_viewport_settings", None):
+            return "full"
+        snapshot = exporter.scan_viewport_instance_snapshot(depsgraph)
+        previous = getattr(self, "_viewport_snapshot", None)
+        if snapshot == previous:
+            return None  # nothing tracked moved (a selection click), colliding keys or not
+        if exporter.viewport_shading_changed(previous, snapshot):
+            return "full"  # an object-level shading input changed (or the instance set did)
+        scanned = exporter.viewport_transforms_from_snapshot(snapshot)
+        moves = exporter.plan_viewport_transform_update(records, scanned)
+        if moves is None:
+            return "full"
+        self._viewport_snapshot = snapshot
+        if not moves:
+            return None
+        for record in records:
+            record.transform = scanned[record.key]
+        return moves
+
     def view_update(self, context, depsgraph):
-        """Rebuild the persistent native RISE viewport session on scene changes."""
-        if _is_render_active():
-            self._viewport_needs_update = True
+        """Bring the viewport's native scene up to date with the depsgraph.
+
+        Runs on Blender's main thread, so it only exports: a transform-only
+        change becomes an in-place move (ABI v28), anything else a full
+        export handed to the background worker, and a change the viewport
+        cannot see (a selection) nothing at all.
+        """
+        if _is_render_active() or not _EXPORT_LOCK.acquire(blocking=False):
+            self._defer_viewport_update()
             return
-        preferences = addon_preferences(context)
-        bridge_path = preferences.bridge_library_path if preferences else None
         try:
-            scene_data, render_settings = exporter.export_scene(
-                depsgraph, allow_missing_camera=True
-            )
-            new_session = bridge.ViewportSession(
-                scene_data, render_settings, bridge_path=bridge_path
-            )
-            self._close_viewport_session()
-            self._viewport_session = new_session
-            self._viewport_error = None
-            self._viewport_needs_update = False
-        except bridge.BridgeBusyError:
-            self._viewport_needs_update = True
+            self._view_update_locked(context, depsgraph)
+        finally:
+            _EXPORT_LOCK.release()
+
+    def _defer_viewport_update(self):
+        # The exporter must not run while a final render is exporting or
+        # rendering; _RedrawPump asks Blender for a fresh view_update once it
+        # ends.  That retry cannot see THIS update (Blender clears
+        # depsgraph.updates once the update is delivered), so it must
+        # export in full.
+        self._viewport_needs_update = True
+        self._viewport_records = None
+        self._viewport_failed_snapshot = None  # the unseen update may have fixed it
+        self._viewport_snapshot = None          # ...or changed anything: compare against nothing
+        self._viewport_export_snapshot = None
+        _RedrawPump.add(self)
+
+    def _view_update_locked(self, context, depsgraph):
+        self._viewport_needs_update = False
+        renderer = self._ensure_viewport_renderer(context)
+        try:
+            plan = self._plan_viewport_update(depsgraph)
+        except Exception:
+            plan = "full"  # an unexpected depsgraph shape: a full export is always correct
+        if plan is None:
+            return
+        if plan != "full":
+            renderer.submit_moves(plan)
+            return
+        try:
+            scene_data, render_settings = exporter.export_scene(depsgraph, allow_missing_camera=True)
         except Exception as exc:
-            self._close_viewport_session()
+            self._viewport_records = None
+            try:
+                self._viewport_failed_snapshot = exporter.scan_viewport_instance_snapshot(depsgraph)
+                self._viewport_settings = _render_settings_fingerprint(depsgraph.scene)
+                self._viewport_frame = _scene_frame(depsgraph.scene)
+            except Exception:
+                self._viewport_failed_snapshot = None
             self._viewport_error = str(exc)
-            self._viewport_needs_update = False
             self.update_stats("", f"RISE Viewport error: {exc}")
+            return
+        self._viewport_error = None
+        self._viewport_failed_snapshot = None
+        self._viewport_records = list(scene_data.viewport_instances)
+        try:
+            self._viewport_snapshot = exporter.scan_viewport_instance_snapshot(depsgraph)
+        except Exception:
+            self._viewport_snapshot = None
+        self._viewport_export_snapshot = self._viewport_snapshot
+        self._viewport_frame = _scene_frame(depsgraph.scene)
+        self._viewport_settings = _render_settings_fingerprint(depsgraph.scene)
+        renderer.submit_scene(scene_data, render_settings)
 
     def view_draw(self, context, depsgraph):
-        """Render the current 3D Viewport pose and draw via Blender's GPU API."""
-        render_active = _is_render_active()
-        if not render_active and getattr(self, "_viewport_needs_update", False):
-            self.view_update(context, depsgraph)
-
-        session = getattr(self, "_viewport_session", None)
-        if session is None:
+        """Request the current view from the worker and draw the newest frame."""
+        renderer = getattr(self, "_viewport_renderer", None)
+        if renderer is not None and not renderer.alive:
+            # The worker died (an uncaught error): drop it so the full
+            # export view_update now runs builds a fresh one.
+            self._viewport_renderer = None
+            self._viewport_records = None
+            self._viewport_failed_snapshot = None
+            self._viewport_export_snapshot = None
+            self._viewport_needs_update = True
+            renderer = None
+        elif renderer is not None and renderer.take_needs_full_export():
+            self._viewport_records = None
+            self._viewport_failed_snapshot = None
+            self._viewport_snapshot = None
+            self._viewport_export_snapshot = None
+            self._viewport_needs_update = True
+        if getattr(self, "_viewport_needs_update", False) and not _is_render_active():
+            # Never export from here: view_draw runs where Blender forbids
+            # writing datablocks (no FUNC_ALLOW_WRITE), which a linked-
+            # Tangent bake does.  tag_update() has Blender call view_update
+            # in its writable context; with no records it exports in full.
+            # Throttled like _RedrawPump's re-tag (each redraw lands here).
+            now = time.monotonic()
+            if now - getattr(self, "_viewport_last_tag_update", 0.0) >= 0.25:
+                self._viewport_last_tag_update = now
+                self.tag_update()
+        if renderer is None:
             err = getattr(self, "_viewport_error", None)
             if err:
                 self.update_stats("", f"RISE Viewport error: {err}")
@@ -744,62 +959,292 @@ class RISEBlenderRenderEngine(bpy.types.RenderEngine):
 
         region = context.region
         rv3d = context.region_data
-        space_data = context.space_data
         if region is None or rv3d is None or region.width <= 0 or region.height <= 0:
             return
 
-        # Render interactive viewport at up to 960px on the longest edge for
-        # responsive orbiting, scaled cleanly by the GPU texture blit.
-        w, h = int(region.width), int(region.height)
-        max_dim = max(w, h)
-        if max_dim > 960:
-            scale = 960.0 / float(max_dim)
-            rw = max(1, int(round(w * scale)))
-            rh = max(1, int(round(h * scale)))
-        else:
-            rw, rh = w, h
+        camera, rect = exporter.viewport_render_view(region, rv3d, context.space_data, depsgraph)
+        renderer.request(camera, self._viewport_camera_key(camera))
 
-        if not render_active:
-            cam = exporter.export_viewport_camera(region, rv3d, space_data, depsgraph.scene, width=rw, height=rh)
-            cam_key = self._viewport_camera_key(cam)
-            if cam_key != getattr(self, "_viewport_cam_key", None):
-                try:
-                    img = session.render(cam, use_polish=False)
-                    self._viewport_image = img
-                    self._viewport_cam_key = cam_key
-                    self._viewport_texture = None
-                    self.update_stats("", f"RISE Viewport  \u00b7  {img.width} x {img.height}")
-                except bridge.BridgeBusyError:
-                    pass
-                except Exception as exc:
-                    self.update_stats("", f"RISE Viewport error: {exc}")
-                    return
-
-        img = getattr(self, "_viewport_image", None)
-        if img is None or img.width <= 0 or img.height <= 0 or not img.rgba:
+        frame = renderer.latest_frame()
+        error = renderer.error or getattr(self, "_viewport_error", None)
+        if error:
+            self.update_stats("", f"RISE Viewport error: {error}")
+        if frame is None:
             return
+        if not error:
+            state = "polished" if frame.polished else "1 spp"
+            busy = "  \u00b7  waiting for render" if _is_render_active() else ""
+            self.update_stats("", f"RISE Viewport  \u00b7  {frame.image.width} x {frame.image.height}  \u00b7  {state}{busy}")
 
         import gpu
-        from gpu_extras.presets import draw_texture_2d
 
-        tex = getattr(self, "_viewport_texture", None)
-        if tex is None:
-            flipped = self._flip_full_image_rows(img.rgba, img.width, img.height)
-            buf = gpu.types.Buffer("FLOAT", len(flipped), flipped)
-            tex = gpu.types.GPUTexture((img.width, img.height), format="RGBA16F", data=buf)
-            self._viewport_texture = tex
+        if getattr(self, "_viewport_texture_serial", None) != frame.serial:
+            image = frame.image
+            buf = gpu.types.Buffer("FLOAT", image.width * image.height * 4, image.rgba)
+            self._viewport_texture = gpu.types.GPUTexture((image.width, image.height), format="RGBA16F", data=buf)
+            self._viewport_texture_serial = frame.serial
 
         self.bind_display_space_shader(depsgraph.scene)
         try:
-            draw_texture_2d(tex, (0, 0), w, h)
+            _draw_texture_top_down(self._viewport_texture, rect)
         finally:
             self.unbind_display_space_shader()
 
+
+class _PendingSceneExport:
+    """One `.RISEscene` export waiting for the render pass that carries it.
+
+    The operator (ui.RISE_OT_export_risescene) arms it, then calls
+    ``bpy.ops.render.render(layer=...)``; ``render()`` for THAT view layer
+    takes it and writes the file instead of rendering.  It stays armed until
+    the operator disarms it, and while it is armed every other final-render
+    ``render()`` (material previews never take or skip it)
+    call returns at once: under ``blender -b`` Blender ignores ``layer=`` and
+    calls ``render()`` once per enabled view layer, and none of those may
+    become a real final render.  Single-slot: exports run one at a time on
+    the main thread.
+    """
+
+    _armed = None
+    _lock = threading.Lock()
+
+    def __init__(self, path: str, layer: str | None = None):
+        self.path = path
+        self.layer = layer
+        self.out_path = None
+        self.warnings: list[str] = []
+        self.error: str | None = None
+        self.ran = False
+        self.skipped_passes = 0
+
+    @classmethod
+    def arm(cls, path: str, layer: str | None = None) -> "_PendingSceneExport":
+        with cls._lock:
+            cls._armed = cls(path, layer)
+            return cls._armed
+
+    @classmethod
+    def claim(cls, depsgraph):
+        """For a final render(): ``(pending, skip)``.  ``pending`` is the
+        export to run in this pass (its layer, not yet run); ``skip`` is True
+        for any other pass while an export is armed."""
+        with cls._lock:
+            pending = cls._armed
+            if pending is None:
+                return None, False
+            layer = getattr(getattr(depsgraph, "view_layer", None), "name", None)
+            if not pending.ran and (pending.layer is None or layer == pending.layer):
+                pending.ran = True
+                return pending, False
+            pending.skipped_passes += 1
+            return None, True
+
+    @classmethod
+    def disarm(cls):
+        with cls._lock:
+            cls._armed = None
+
+    def run(self, depsgraph, bridge_path, camera_override=None):
+        self.ran = True  # (claim() already set it)
+        try:
+            with _EXPORT_LOCK:
+                scene_data, render_settings = exporter.export_scene(depsgraph, camera_override=camera_override)
+            warnings = list(scene_data.warnings)
+            needing_bake = [mat.name for mat in material_bake.materials_needing_bake(depsgraph.scene, depsgraph=depsgraph)]
+            if needing_bake:
+                warnings.append("Materials a render would ask you to bake first (exported with their direct translation): "
+                                + ", ".join(needing_bake))
+            warnings.extend(bridge.export_scene(scene_data, render_settings, self.path, bridge_path=bridge_path))
+            self.warnings = warnings
+            self.out_path = self.path
+        except Exception as exc:
+            self.error = str(exc)
+
+
+def request_scene_export(path: str, layer: str | None = None) -> _PendingSceneExport:
+    return _PendingSceneExport.arm(path, layer)
+
+
+def cancel_scene_export() -> None:
+    _PendingSceneExport.disarm()
+
+
+def _render_settings_fingerprint(scene):
+    """Everything ``build_render_settings`` reads, as a comparable value.
+
+    A Scene datablock update says nothing about what changed, so the
+    viewport compares this before deciding a scene update was transform-only.
+    """
+    import dataclasses
+    from .blender_compat import rna_key
+
+    # A world swap arrives as a Scene update; the world's own edits arrive
+    # as World updates (a full export), but swapping to an untouched world
+    # only shows here.
+    world = getattr(scene, "world", None)
+    world = getattr(world, "original", world)  # stable across depsgraph rebuilds
+    return dataclasses.astuple(exporter.build_render_settings(scene)) + (rna_key(world) if world is not None else 0,)
+
+
+_TEXTURE_BATCH = None
+
+
+def _draw_texture_top_down(texture, rect):
+    """Draw a texture whose rows are stored top-down (RISE's order) into
+    ``rect`` = (x, y, w, h) region pixels, flipping V instead of the pixels."""
+    global _TEXTURE_BATCH
+    import gpu
+    from gpu_extras.batch import batch_for_shader
+
+    shader = gpu.shader.from_builtin("IMAGE")
+    if _TEXTURE_BATCH is None:
+        _TEXTURE_BATCH = batch_for_shader(
+            shader, "TRIS",
+            {
+                "pos": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
+                "texCoord": ((0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)),
+            },
+            indices=((0, 1, 2), (2, 3, 0)),
+        )
+    x, y, w, h = rect
+    with gpu.matrix.push_pop():
+        gpu.matrix.translate((x, y))
+        gpu.matrix.scale((w, h))
+        shader.uniform_sampler("image", texture)
+        _TEXTURE_BATCH.draw(shader)
+
+
+def _engine_state(engine) -> dict:
+    """An engine's Python-side attributes, read without touching RNA.
+
+    Once Blender frees the engine (RE_engine_free) the struct is invalidated
+    and ordinary attribute access raises ReferenceError -- while the Python
+    object can live on (a traceback holding it), so __del__ and the redraw
+    pump still need to reach the viewport worker.
+    """
+    return object.__getattribute__(engine, "__dict__")
+
+
+class _RedrawPump:
+    """Main-thread bridge from viewport workers to ``tag_redraw()``.
+
+    Worker threads must not call into bpy, so they raise a flag that this
+    ``bpy.app.timers`` callback checks every ``INTERVAL`` seconds while any
+    viewport engine is alive.  It also re-runs a ``view_update`` that was
+    deferred while a final render was active, so the viewport refreshes
+    when that render ends instead of on the next mouse move.  An engine
+    Blender has freed (its struct invalidated) has its worker stopped here.
+    """
+
+    INTERVAL = 0.05
+    _engines = None
+
+    @classmethod
+    def add(cls, engine):
+        import weakref
+
+        if cls._engines is None:
+            cls._engines = weakref.WeakSet()
+        cls._engines.add(engine)
+        timers = getattr(getattr(bpy, "app", None), "timers", None)
+        # Blender keys timers on the function object, so this must be the
+        # one module-level function (a bound classmethod is a new object on
+        # every access and would register a fresh timer each time).
+        if timers is not None and not timers.is_registered(_redraw_pump_tick):
+            timers.register(_redraw_pump_tick, first_interval=cls.INTERVAL, persistent=True)
+
+    @classmethod
+    def tick(cls):
+        engines = list(cls._engines or ())
+        render_active = _is_render_active()
+        for engine in engines:
+            try:
+                state = _engine_state(engine)
+            except Exception:
+                continue
+            renderer = state.get("_viewport_renderer")
+            if renderer is not None:
+                try:
+                    engine.is_preview  # any RNA read: raises once Blender freed the engine
+                except ReferenceError:
+                    try:
+                        RISEBlenderRenderEngine._stop_viewport_renderer(engine)
+                    except Exception:
+                        pass
+                    cls._engines.discard(engine)
+                    continue
+                except Exception:
+                    pass
+            wants = renderer.take_redraw() if renderer is not None else False
+            needs_update = state.get("_viewport_needs_update", False) and not render_active
+            if not wants and not needs_update:
+                continue
+            try:
+                if needs_update:
+                    # Blender runs view_update (writable context) for the
+                    # deferred export -- but only for a viewport on an active
+                    # screen, so re-tag at most once a second, not every tick.
+                    now = time.monotonic()
+                    if now - state.get("_viewport_last_tag_update", 0.0) >= 1.0:
+                        engine._viewport_last_tag_update = now
+                        engine.tag_update()
+                engine.tag_redraw()
+            except ReferenceError:
+                # Freed by Blender but kept alive (e.g. by a traceback):
+                # nothing will ever draw it again, so release its worker.
+                try:
+                    RISEBlenderRenderEngine._stop_viewport_renderer(engine)
+                except Exception:
+                    pass
+                cls._engines.discard(engine)
+            except Exception:
+                continue
+        return cls.INTERVAL if cls._engines else None
+
+    @classmethod
+    def stop_all(cls, join_timeout: float = 30.0):
+        """Stop every viewport worker and wait for it (add-on unregister)."""
+        timers = getattr(getattr(bpy, "app", None), "timers", None)
+        if timers is not None and timers.is_registered(_redraw_pump_tick):
+            timers.unregister(_redraw_pump_tick)
+        for engine in list(cls._engines or ()):
+            try:
+                RISEBlenderRenderEngine._stop_viewport_renderer(engine)
+            except Exception:
+                continue
+        cls._engines = None
+        return viewport.stop_all_renderers(join_timeout=join_timeout)
+
+
+def _redraw_pump_tick():
+    return _RedrawPump.tick()
 
 def register():
     bpy.utils.register_class(RISEBlenderRenderEngine)
 
 
+def _native_render_running() -> bool:
+    """A final render, material preview or .RISEscene export is in (or may
+    yet enter) the native bridge: a render() call or a render worker."""
+    with _ACTIVE_RENDERS_LOCK:
+        return _NATIVE_RENDER_WORKERS > 0
+
+
 def unregister():
-    bridge.shutdown()
+    # Close every viewport session (each worker closes its own on exit)
+    # before the bridge tears down RISE's global log.
+    viewports_closed = _RedrawPump.stop_all()
+    if viewports_closed and not _native_render_running():
+        bridge.shutdown()
+    else:
+        # A viewport worker or a render / preview worker is still inside a
+        # native call (a large scene's build can outlast the wait): tearing
+        # the bridge's globals down under it would crash.  Leave the library
+        # loaded; the process exit (or a re-register) finds it intact.
+        print("RISE: a render or viewport worker is still running; the native bridge is left loaded.")
+    # Known limitation: unregister_class runs ED_render_engine_changed, which
+    # joins running preview jobs under the GIL -- a RISE material preview
+    # still rendering then cannot finish (its render() needs the GIL), and
+    # Blender hangs.  Python cannot release the GIL around that call; disable
+    # the add-on only with no material preview rendering.
     bpy.utils.unregister_class(RISEBlenderRenderEngine)

@@ -161,6 +161,9 @@ namespace RISE
 			//! comment for the full rationale and which composites do NOT recurse.
 			bool IsSpectrallyDefined() const { return a.IsSpectrallyDefined() || b.IsSpectrallyDefined() || mask.IsSpectrallyDefined(); }
 			unsigned int GetPathDependence() const { return a.GetPathDependence() | b.GetPathDependence() | mask.GetPathDependence(); }
+			//! DL-292: forwards, so a scalar view of this blend still reaches
+			//! RefuseUngradableWorldPositionIor when an input reads `P`.
+			bool ReadsWorldPosition() const { return a.ReadsWorldPosition() || b.ReadsWorldPosition() || mask.ReadsWorldPosition(); }
 		};
 	}
 }

@@ -1,7 +1,7 @@
 # Facet 6 — Supersession Inventory, Migration Path & Risk Register
 
 > **Status (updated 2026-11):** **CUTOVER COMPLETE; HYBRID SUPERSESSION SHIPPED.**
-> - **Shipped:** v6→v7 corpus migration; native v7-only CST runtime (`Cst.{h,cpp}`) and **193** registered
+> - **Shipped:** v6→v7 corpus migration; native v7-only CST runtime (`Cst.{h,cpp}`) and **194** registered
 >   chunk keywords in [`ChunkParserRegistry.cpp`](../../src/Library/Parsers/ChunkParserRegistry.cpp);
 >   deletion of `AsciiSceneParser`, legacy streaming/macro/`FOR` machinery, `SaveEngine` byte-splice,
 >   `SourceSpanIndex`, and `OverrideSpanIndex`; CST-native atomic CAS `SaveEngine`; and the full
