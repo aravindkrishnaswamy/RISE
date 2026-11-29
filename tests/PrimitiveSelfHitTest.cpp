@@ -142,6 +142,7 @@
 #include "../src/Library/Utilities/Reference.h"
 #include "../src/Library/Utilities/Color/Color_Template.h"
 #include "TestTempDir.h"
+#include "../src/Library/Utilities/SobolSampler.h"	// SobolSamplerTestHooks::ValueSalt
 
 using namespace RISE;
 using namespace RISE::Implementation;
@@ -449,6 +450,13 @@ static std::string AssembleScene( const std::string& common, const std::string& 
 //   box (control)          0.96754 0.96972 0.97150 0.96735 0.97010  0.96924  0.00158   0.03265 (3.26%)
 //   clippedplane (control) 1.00000 1.00000 1.00000 1.00000 1.00000  1.00000  0.00000   0.00000 (0.00%)
 //
+// NOTE (2026-11-29): these five seed bases re-seed libc rand only; the
+// Sobol scramble is keyed on the pixel, so they share ONE QMC realization
+// and the sigma column understates the real spread.  The rows are now the
+// mean of 8 ValueSalt replicates at 256 spp (see the loop below), and the
+// curved shells' self-hit gate is a surface-distance band
+// (QuadricSelfRoot), which lifted Windows' sphere 1.06 -> 1.00.
+//
 // The four CLOSED-SHELL rows (sphere, ellipsoid, capped cylinder, open
 // tube) share the box control's documented ~3% BDPT/VCM-under-PT
 // residual (docs/CLOTH_FABRIC_DESIGN.md section 15 debt 25's "What this
@@ -545,7 +553,8 @@ static void TestTransmissiveCrossingAllPrimitives()
 	std::cout << "=== 1. Transmissive-crossing self-hit (debt 25 sibling audit) ===" << std::endl;
 
 	const unsigned int W = 16, H = 16;
-	const unsigned int samples = 64;
+	const unsigned int samples = 256;
+	const unsigned int kSaltReplicates = 8;
 
 	// Written once, shared by the mesh row's PT and BDPT renders.
 	const std::string plyPath = WritePlyQuadToTempFile();
@@ -558,10 +567,33 @@ static void TestTransmissiveCrossingAllPrimitives()
 		std::snprintf( tagPt, sizeof(tagPt), "%s_pt",   row.tag );
 		std::snprintf( tagBd, sizeof(tagBd), "%s_bdpt", row.tag );
 
-		const ImageStats sPt = RenderAndComputeStats(
-			AssembleScene( common, RasterizerPTRgbNoEnv( samples, 8 ) ), tagPt );
-		const ImageStats sBdpt = RenderAndComputeStats(
-			AssembleScene( common, RasterizerBDPTRgbNoEnv( samples, 8, 8 ) ), tagBd );
+		// The mean over kSaltReplicates RANDOMIZED-QMC replicates, not one
+		// render.  A still render's Owen scramble is keyed on the pixel
+		// alone, so the seed base (libc rand) moves only the non-Sobol
+		// draws and every seed base renders nearly the SAME QMC
+		// realization: one 64-spp realization of the open tube read
+		// BDPT/PT 1.08-1.11 at seed bases 1000-3000 (Windows), while 8
+		// ValueSalt replicates average 0.989 at 16 and 64 spp alike (PT
+		// 0.002360 / 0.002347, single replicates 0.00221-0.00248).  Salt
+		// each replicate's scramble so the ratio is a real expectation.
+		// 256 spp x 8 replicates: over seed bases 1000-5000 the closed
+		// shells then read 0.985-1.030 (sd ~0.013, the 0.08 band > 5 sd);
+		// at 64 spp x 8 the tube alone spread 0.962-1.039.
+		ImageStats sPt = {}, sBdpt = {};
+		sPt.valid = sBdpt.valid = true;
+		for( unsigned int k = 0; k < kSaltReplicates; ++k ) {
+			RISE::Implementation::SobolSamplerTestHooks::ValueSalt().store(
+				RISE::SobolSequence::HashCombine( 0x25u + k, g_seedBase ) );
+			const ImageStats pt = RenderAndComputeStats(
+				AssembleScene( common, RasterizerPTRgbNoEnv( samples, 8 ) ), tagPt );
+			const ImageStats bd = RenderAndComputeStats(
+				AssembleScene( common, RasterizerBDPTRgbNoEnv( samples, 8, 8 ) ), tagBd );
+			sPt.valid = sPt.valid && pt.valid;
+			sBdpt.valid = sBdpt.valid && bd.valid;
+			sPt.luminance += pt.luminance / kSaltReplicates;
+			sBdpt.luminance += bd.luminance / kSaltReplicates;
+		}
+		RISE::Implementation::SobolSamplerTestHooks::ValueSalt().store( 0u );
 
 		std::snprintf( buf, sizeof(buf), "%s: PT render produced output", row.label );
 		Check( sPt.valid, buf );

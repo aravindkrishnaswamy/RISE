@@ -244,7 +244,7 @@ namespace RISE
 					return false;
 				}
 
-                if(!pPhotonMap->ConfigureWavelengthSampling(nm_begin,nm_end,num_wavelengths)){
+                if(!pPhotonMap->ConfigureWavelengthSampling(nm_begin,nm_end,static_cast<unsigned int>( num_wavelengths ))){
                     GlobalLog()->PrintEasyError("TracePhotons:: invalid wavelength sampling law");safe_release(pPhotonMap);return false;
                 }
 

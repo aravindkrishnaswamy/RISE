@@ -95,13 +95,15 @@ namespace RISE
 			//! Ray{X,Y,Z}CylinderIntersection apply,
 			//! `NEARZERO * (1 + |origin|_1 + radius)` (the axis passes through
 			//! this frame's origin, so their axO/raO/rbO split is exactly the
-			//! origin's L1).  Direction-independent.
+			//! origin's L1), plus the surface-distance self-root band both
+			//! apply to the wall and the capped path applies to each cap
+			//! (ImplicitSurfaceRootFloor; the cap band's scale |axO| is
+			//! within the wall's).
 			Scalar SelfHitRootFloor( const Point3& localOrigin, const Vector3& localDir, const Vector3& localNormal ) const override
 			{
-				(void)localDir; (void)localNormal;
-				return NEARZERO * ( Scalar(1) +
+				return ImplicitSurfaceRootFloor(
 					std::fabs( localOrigin.x ) + std::fabs( localOrigin.y ) + std::fabs( localOrigin.z ) +
-					std::fabs( m_dRadius ) );
+					std::fabs( m_dRadius ), localDir, localNormal );
 			}
 
 			// Keyframable interface

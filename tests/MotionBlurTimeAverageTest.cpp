@@ -314,8 +314,10 @@ static int IntegratorMask( const int mask )
 }
 
 static void RunCase( const char* label, const std::string& body, const bool floor = true, const int times = 8, const int mask = 0, const double mergeRadius = 0,
-	const bool crossCheck = false, const double refFloor = 0, const int adaptiveMax = 0, const int sppOverride = 0 )
+	const bool crossCheck = false, const double refFloor = 0, const int adaptiveMax = 0, const int sppOverride = 0,
+	const int blurRepeatsOverride = 0 )
 {
+	const int blurRepeats = blurRepeatsOverride > 0 ? blurRepeatsOverride : g_blurRepeats;
 	std::vector<std::pair<const char*, Stat> > blurred;
 	const double kFrame = 0.5, kExposure = 1.0;
 	struct Integrator { const char* name; std::string ras; };
@@ -326,7 +328,7 @@ static void RunCase( const char* label, const std::string& body, const bool floo
 	if( m & kBDPT ) integrators.push_back( { "BDPT", RasBDPT( !floor, spp ) } );
 	if( m & kVCM ) integrators.push_back( { "VCM", RasVCM( !floor, mergeRadius, adaptiveMax, spp ) } );
 	for( const auto& ig : integrators ) {
-		const Stat blur = RenderN( Scene( body, ig.ras, kExposure, floor ), kFrame, g_blurRepeats );
+		const Stat blur = RenderN( Scene( body, ig.ras, kExposure, floor ), kFrame, blurRepeats );
 		const int refRepeats = times >= 32 ? 2 : g_repeats;
 		double refMean = 0, refVar = 0, refDofDen = 0;
 		bool ok = blur.ok;
@@ -343,7 +345,7 @@ static void RunCase( const char* label, const std::string& body, const bool floo
 		// independent per-time variance estimates.
 		const double vb = blur.se * blur.se;
 		const double var = vb + refVar;
-		const double dofDen = vb * vb / ( g_blurRepeats - 1 ) + refDofDen;
+		const double dofDen = vb * vb / ( blurRepeats - 1 ) + refDofDen;
 		const double dof = dofDen > 0 ? var * var / dofDen : 1e6;
 		const double se = std::sqrt( var );
 		const double z = se > 0 ? ( blur.mean - refMean ) / se : 0;
@@ -373,7 +375,7 @@ static void RunCase( const char* label, const std::string& body, const bool floo
 			const Stat& b = blurred[i].second;
 			const double va = a.se * a.se, vb = b.se * b.se;
 			const double se = std::sqrt( va + vb );
-			const double dofDen = va * va / ( g_blurRepeats - 1 ) + vb * vb / ( g_blurRepeats - 1 );
+			const double dofDen = va * va / ( blurRepeats - 1 ) + vb * vb / ( blurRepeats - 1 );
 			const double dof = dofDen > 0 ? ( va + vb ) * ( va + vb ) / dofDen : 1e6;
 			const double z = se > 0 ? ( a.mean - b.mean ) / se : 0;
 			const double crit = CriticalT( kFamilyAlpha / g_comparisons, dof );
@@ -398,6 +400,7 @@ struct Case
 	double refFloor = 0;		//!< > 0: the time-average must exceed this
 	int adaptiveMax = 0;		//!< > 0: VCM adaptive_max_samples
 	int sppOverride = 0;		//!< > 0: per-row sample count override (when CLI doesn't override)
+	int blurRepeats = 0;		//!< > 0: per-row blurred renders per frame (when CLI doesn't override)
 };
 
 int main( int argc, char** argv )
@@ -446,7 +449,15 @@ int main( int argc, char** argv )
 			std::string( "dielectric_material\n{\n\tname glass\n\ttau 1 1 1\n\tior 1.5\n\tscattering 1000000\n}\n\n" ) +
 			Sphere( "ball", "glass", "-6 0 0.55", "0.4 0.4 0.4" ) +
 			Timeline( "object", "ball", "position", "-6 0 0.55", "6 0 0.55" ) +
-			Sphere( "e", "lum", "0 0 3", "0.15 0.15 0.15" ), true, 16, kVCM, 0.05 },
+			// 32 reference times, not 16: the caustic exists only while the
+			// ball passes under the luminary, a peak a few steps wide in
+			// shutter time (the ball moves 0.75 per step at 16, radius 0.4),
+			// and the 16-point midpoint rule read it ~3 % low -- blurred /
+			// time-average 1.033 mean over 6 seed bases, 1.005-1.017 at 64
+			// times.  16 blurred renders, not 8: the caustic's blurred se
+			// alone (crit 6.1 at dof 7) broke the 22 % precision cap on
+			// some realizations.
+			Sphere( "e", "lum", "0 0 3", "0.15 0.15 0.15" ), true, 32, kVCM, 0.05, false, 0, 0, 0, 16 },
 		// DL-463 review P1: adaptive VCM (merging forced on, so the
 		// per-pass shutter time engages; up to 128 passes) with a flat black
 		// occluder that sweeps into view only in the last ~30 % of the
@@ -556,7 +567,7 @@ int main( int argc, char** argv )
 	}
 	if( g_comparisons == 0 ) g_comparisons = 1;
 	for( const Case& c : cases ) {
-		if( only == "all" || only.find( c.key ) != std::string::npos ) RunCase( c.label, c.body, c.floor, c.times, c.mask, c.mergeRadius, c.crossCheck, c.refFloor, c.adaptiveMax, cliSpp ? 0 : c.sppOverride );
+		if( only == "all" || only.find( c.key ) != std::string::npos ) RunCase( c.label, c.body, c.floor, c.times, c.mask, c.mergeRadius, c.crossCheck, c.refFloor, c.adaptiveMax, cliSpp ? 0 : c.sppOverride, argc > 4 ? 0 : c.blurRepeats );
 	}
 	std::cout << "\n" << passCount << " passed, " << failCount << " failed\n";
 	return failCount == 0 ? 0 : 1;

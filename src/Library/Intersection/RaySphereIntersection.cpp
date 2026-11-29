@@ -66,6 +66,18 @@ namespace RISE
 
 		int			numSolutions = Polynomial::SolveQuadric( coeffs, solutions );
 
+		// The t-floor above cannot reject a self root at a grazing exit
+		// (t = depth / |cos out| is unbounded): an origin published from
+		// this sphere drops the root at its own surface by distance instead
+		// (QuadricSelfRoot; f = |o - c|^2 - r^2, |grad f| = 2 |o - c|).
+		if( numSolutions == 2 ) {
+			const int self = QuadricSelfRoot( coeffs[2], 2 * Vector3Ops::Magnitude( vTemp ),
+				ImplicitSelfHitBand( coordScale ), solutions[0], solutions[1] );
+			if( self >= 0 ) {
+				solutions[self] = -RISE_INFINITY;
+			}
+		}
+
 		switch( numSolutions )
 		{
 		default:
@@ -158,6 +170,18 @@ namespace RISE
 		const Scalar tMin = NEARZERO * ( Scalar(1) + coordScale );
 
 		int			numSolutions = Polynomial::SolveQuadric( coeffs, solutions );
+
+		// The t-floor above cannot reject a self root at a grazing exit
+		// (t = depth / |cos out| is unbounded): an origin published from
+		// this sphere drops the root at its own surface by distance instead
+		// (QuadricSelfRoot; f = |o - c|^2 - r^2, |grad f| = 2 |o - c|).
+		if( numSolutions == 2 ) {
+			const int self = QuadricSelfRoot( coeffs[2], 2 * Vector3Ops::Magnitude( d ),
+				ImplicitSelfHitBand( coordScale ), solutions[0], solutions[1] );
+			if( self >= 0 ) {
+				solutions[self] = -RISE_INFINITY;
+			}
+		}
 
 		switch( numSolutions )
 		{

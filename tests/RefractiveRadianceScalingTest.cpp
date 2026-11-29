@@ -738,7 +738,15 @@ static void RunRowD()
 	const ImageStats ptPlain = RenderAndComputeStats( head + RasterizerPT( "32" ) + common, "rowD" );
 	const ImageStats ptTs    = RenderAndComputeStats(
 		head + RasterizerPT( "256", /*transparentShadows*/ true ) + common, "rowD" );
-	const ImageStats vcm     = RenderAndComputeStats( head + RasterizerVCM( "512", kSlabDepth ) + common, "rowD" );
+	// Fixed merge radius 0.01, not the auto radius (0.0027 here): this
+	// caustic reaches the floor only by merging, and at the auto radius
+	// VCM is heavy-tailed -- six salted 2048-spp renders read 0.353 to
+	// 0.460, and the 512-spp render this row used to gate on drew 0.487
+	// (PTts/VCM 0.835).  At 0.01, six 512-spp renders: sd 2.7 %, PTts/VCM
+	// 0.954 mean (the documented 0.949).  The floor irradiance from a
+	// point source through flat water is smooth on that scale, so the
+	// kernel bias is negligible: radius 0.02 reads the same within 1.6 se.
+	const ImageStats vcm     = RenderAndComputeStats( head + RasterizerVCM( "512", kSlabDepth, "0.01" ) + common, "rowD" );
 
 	Check( ptPlain.valid && ptTs.valid && vcm.valid, "row D: all three renders produced output" );
 	if( !ptPlain.valid || !ptTs.valid || !vcm.valid ) return;

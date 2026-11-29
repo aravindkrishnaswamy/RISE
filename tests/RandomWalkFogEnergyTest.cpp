@@ -72,7 +72,12 @@ static void FogParity(const std::string& model)
 {
     const unsigned spp = (model == "diffusion") ? 128u : 64u;
     FogStats reference[2];
-    const bool ok=FogMeans(model,"fog",false,1,spp,reference);
+    // The diffusion model's BDPT reference is the noisy side: at 128 spp
+    // its region-0 sd over the 4 salted renders measured 14% of the mean
+    // (rw: 2%), which alone breaks the 25% precision cap.  4x its samples
+    // measured sd 4% and a band of 14% of the reference.
+    const unsigned refSpp = (model == "diffusion") ? 4u * spp : spp;
+    const bool ok=FogMeans(model,"fog",false,1,refSpp,reference);
     Check(ok,"DL-416 independent BDPT fog reference");
     if(!ok) return;
     const int modes[2] = { 0, 2 };

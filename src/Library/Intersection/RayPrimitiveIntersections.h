@@ -20,6 +20,7 @@
 #include "../Utilities/Ray.h"
 #include "../Polygon.h"
 #include "../Interfaces/IFunction2D.h"
+#include <cmath>
 
 namespace RISE
 {
@@ -39,6 +40,42 @@ namespace RISE
 
 		BOX_HIT( ) : sideA( 0 ), sideB( 0 ) {}
 	};
+
+	//! Self-hit band for implicit (quadric) surfaces: the largest distance
+	//! from the surface at which a ray origin is taken to have been
+	//! PUBLISHED from it.  Object::IntersectRay backs a hit point off by
+	//! SURFACE_INTERSEC_ERROR = 1e-12 along the incoming ray, so a point
+	//! published from a surface sits <= 1e-12 off it, plus the coordinates'
+	//! own round-off.  The same band BoxGeometry::DropSelfHitRoot applies on
+	//! a face's axis: 4 * NEARZERO + 64 ulps of the coordinate scale.
+	inline Scalar ImplicitSelfHitBand( const Scalar coordScale )
+	{
+		constexpr Scalar kUlpFactor = 64.0 * 2.2204460492503131e-16;   // 64 * DBL_EPSILON
+		return Scalar(4) * NEARZERO + kUlpFactor * coordScale;
+	}
+
+	//! Which of a quadric's two roots is the origin's OWN surface: when the
+	//! origin lies within `band` of the surface f = 0 (|f(o)| / |grad f(o)|,
+	//! the first-order distance), the root nearer t = 0 is that surface --
+	//! returns 0 or 1 -- else -1.
+	//!
+	//! Why a distance band and not a floor on t: a ray leaving a point that
+	//! sits `d` off the surface re-crosses it at t = d / |cos out|, which is
+	//! UNBOUNDED as the ray grazes, so no t-floor rejects every self-root.
+	//! Measured (tests/PrimitiveSelfHitTest, transmissive weave shells lit
+	//! from behind, Windows): under the t-floor NEARZERO * (1 + scale) PT
+	//! still read BDPT/PT 1.06 (sphere) .. 1.10-1.14 (open tube), PT's
+	//! inner-face shadow rays self-occluding at grazing exits.  The far
+	//! root is untouched: a chord through the origin's own surface is a
+	//! real crossing unless it, too, is within the band (a tangent ray).
+	inline int QuadricSelfRoot( const Scalar f, const Scalar gradMag, const Scalar band,
+		const Scalar t0, const Scalar t1 )
+	{
+		if( !( gradMag > 0 ) || std::fabs( f ) > band * gradMag ) {
+			return -1;
+		}
+		return std::fabs( t0 ) <= std::fabs( t1 ) ? 0 : 1;
+	}
 
 	struct TRIANGLE_HIT : public HIT
 	{
