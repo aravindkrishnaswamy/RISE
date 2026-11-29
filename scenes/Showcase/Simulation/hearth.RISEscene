@@ -65,7 +65,7 @@ file_rasterizeroutput
 	type			PNG
 	bpp				8
 	color_space		sRGB
-	exposure		8.0
+	exposure		9.3
 	display_transform	aces
 }
 
@@ -84,10 +84,10 @@ animation_options
 
 pinhole_camera
 {
-	location		2.12 -1.48 0.40
-	lookat			1.10 1.12 1.06
+	location		1.95 -1.10 0.40
+	lookat			1.50 1.10 0.95
 	up				0 0 1
-	fov				50.0
+	fov				54.0
 }
 
 #############################################################################################################
@@ -172,13 +172,13 @@ simulated_mesh_geometry
 uniformcolor_painter
 {
 	name			pnt_silk_warp
-	color			0.95 0.55 0.15
+	color			1.0 0.50 0.08
 }
 
 uniformcolor_painter
 {
 	name			pnt_silk_weft
-	color			1.0 0.80 0.40
+	color			1.0 0.72 0.22
 }
 
 weave_material
@@ -308,10 +308,10 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_wall
-	pta				-8 2.6 0
-	ptb				 8 2.6 0
-	ptc				 8 2.6 9
-	ptd				-8 2.6 9
+	pta				-8 2.2 0
+	ptb				 8 2.2 0
+	ptc				 8 2.2 9
+	ptd				-8 2.2 9
 }
 
 uniformcolor_painter
@@ -466,24 +466,17 @@ standard_object
 	position		1.60 0.55 0.42
 }
 
-# A faint cool moonlight from a window behind the camera: the only light that is not the fire.
-directional_light
+# Warm bounce from the lit floor in front of the hearth: a large, low, soft source facing up, out of frame below the
+# camera's view.  It lights the silk's underside the way the floor and the hearth ring, lit by the flame, would (the
+# model's own soot above the flame shades the pennant from the flame's direct light), and, being large and far below,
+# its shadows of the rod and the pennant fall high on the wall, soft and out of frame.  There is no moon or window
+# light: those threw hard shadows of the rod and pennant onto the wall and a cool halo in the haze.
+rect_light
 {
-	name			moon
-	power			0.0012
-	color			0.55 0.65 1.0
-	direction		0.4 -0.8 0.45
-}
-
-# A cool window light between the wall and the pennant, aimed back at it: a subtle back-light that makes the silk
-# read against the dark wall.  The flame stays the dominant light.
-spot_light
-{
-	name			pennant_rim
-	position		1.15 1.75 2.15
-	target			1.04 1.04 1.85
-	color			0.85 0.88 1.0
-	power			0.0065
-	inner			10
-	outer			38
+	name			floor_bounce
+	center			1.60 -0.70 0.05
+	size			0.90 0.50
+	facing			0 0 1
+	color			1.0 0.55 0.2
+	exitance		0.18
 }
