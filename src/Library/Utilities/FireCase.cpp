@@ -139,6 +139,37 @@ namespace
 			{"emissivity",Value::Float(d.floorEmissivity)},
 			{"model_version",Value::String(d.floorRadiationModelVersion)}})});
 	}
+
+	// The sustained pilot stays out of line for the same reason as the floor.
+	// It only lengthens the r57 pilot (the ring, setpoint and ramp are the
+	// canonical ones); the heat it adds is not from the fuel.
+	RISE_FIRECASE_NOINLINE bool DeriveSustainedPilotV1(const RISE::FireCase::AuthoredV1& a,
+		RISE::FireCase::DerivedV1& d,std::string& error)
+	{
+		if(!std::isfinite(a.pilotDurationMultiplier)||!(a.pilotDurationMultiplier>1.0)||
+			a.pilotDurationMultiplier>RISE::FireCase::SustainedPilotMaximumMultiplier) {
+			error="fire case pilot duration multiplier is invalid (must lie in (1, 16])"; return false;
+		}
+		if(!a.domainStudy.empty()) {
+			error="fire case domain studies keep the one-flow-through pilot"; return false;
+		}
+		d.pilotDurationMultiplier=a.pilotDurationMultiplier;
+		return true;
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendSustainedPilotAuthoredV1(const RISE::FireCase::AuthoredV1& a,
+		Value::Members& members)
+	{
+		members.push_back({"pilot_duration_multiplier_t_ft",Value::Float(a.pilotDurationMultiplier)});
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendSustainedPilotDerivedV1(Value::Members& members)
+	{
+		members.push_back({"sustained_pilot",Value::MapValue({
+			{"heat_source",Value::String("burner_rim_ring_held_at_pilot_setpoint_not_fuel")},
+			{"model_version",Value::String("r57_pilot_held_past_one_flow_through_v1")},
+			{"record_class",Value::String("SYNTHETIC_NON_PREDICTIVE")}})});
+	}
 }
 
 // Selects cell centers within the equivalent burner circle, applies zero-mean
@@ -523,6 +554,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(!RISECBOR64::Encode(Value::ArrayValue(activePattern),patternBytes,&error)) return false;
 	d.perturbationDigest=RISECBOR64::SHA256Hex(patternBytes);
 	if(a.hasFloorEmissivity&&!DeriveFloorRadiationV1(a,d,error)) return false;
+	if(a.hasPilotDurationMultiplier&&!DeriveSustainedPilotV1(a,d,error)) return false;
 
 	Value::Values knots; for(const EnvelopeKnot& k:envelope) knots.push_back(Value::MapValue({
 		{"time_s",Value::Float(k.timeS)},{"value",Value::Float(k.value)}}));
@@ -556,6 +588,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 		{"quality",quality}, {"seed",Value::Unsigned(a.seed)}, {"source",source} };
 	if(!a.domainStudy.empty()) authoredMembers.push_back({"domain_study",Value::String(a.domainStudy)});
 	if(a.hasFloorEmissivity) AppendFloorAuthoredV1(a,authoredMembers);
+	if(a.hasPilotDurationMultiplier) AppendSustainedPilotAuthoredV1(a,authoredMembers);
 	const Value authored=Value::MapValue(authoredMembers);
 	Value::Members derivedMembers={
 		{"ambient_cp_J_per_kg_K",Value::Float(d.ambientCpJPerKGK)},
@@ -597,6 +630,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 			{"reference_flow_through_time_s",Value::Float(d.matchedScheduleFlowThroughTimeS)}
 		})});
 	if(a.hasFloorEmissivity) AppendFloorDerivedV1(d,derivedMembers);
+	if(a.hasPilotDurationMultiplier) AppendSustainedPilotDerivedV1(derivedMembers);
 	const Value derived=Value::MapValue(derivedMembers);
 	const Value payload=Value::MapValue({{"authored",authored},{"derived",derived},
 		{"record_kind",Value::String("fire-case-v1")},{"referenced_record_ids",Value::ArrayValue(refs)},
@@ -641,6 +675,8 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 		"intensity","output_frames_per_s","plume_law","quality","seed","source"};
 	if(authored&&authored->Find("domain_study")) authoredKeys.push_back("domain_study");
 	if(authored&&authored->Find("floor_emissivity")) authoredKeys.push_back("floor_emissivity");
+	if(authored&&authored->Find("pilot_duration_multiplier_t_ft"))
+		authoredKeys.push_back("pilot_duration_multiplier_t_ft");
 	if(!authored || !ExactKeys(*authored,authoredKeys) ||
 		!refs || refs->GetType()!=Value::Array) return Fail(error,
 		"fire case methane authored schema is not exact v1");
@@ -699,6 +735,11 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 		if(!ReadFloat(floor,parsed.floorEmissivity)) return Fail(error,
 			"fire case methane floor emissivity is malformed");
 		parsed.hasFloorEmissivity=true;
+	}
+	if(const Value* pilot=authored->Find("pilot_duration_multiplier_t_ft")) {
+		if(!ReadFloat(pilot,parsed.pilotDurationMultiplier)) return Fail(error,
+			"fire case methane pilot duration is malformed");
+		parsed.hasPilotDurationMultiplier=true;
 	}
 	const Value* knots=authored->Find("envelope");
 	if(!knots || knots->GetType()!=Value::Array) return Fail(error,

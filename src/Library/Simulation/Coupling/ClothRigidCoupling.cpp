@@ -98,6 +98,9 @@ V Members(V::Members m) { return V::MapValue(m); }
 
 // ------------------------------------------------------------------ canonical scenarios
 
+// The scenarios below are momentum audits of the exchange (the coupling's evidence): the cloth is in a
+// vacuum (drag_coefficient 0; cloth.shell m3a.9's default still air is an external force on the sheet).
+
 // Free spinning box impacting an unpinned sheet in zero gravity (conservation benchmark).
 bool ZeroGravitySpinScenario(std::uint64_t substeps, std::uint64_t frames, ClothRigidScenario& out, std::string& error,
 	std::uint32_t vertices)
@@ -114,7 +117,8 @@ bool ZeroGravitySpinScenario(std::uint64_t substeps, std::uint64_t frames, Cloth
 		{"gravity", Vec(0, 0, 0)}, {"vertices_u", V::Unsigned(vertices)}, {"vertices_v", V::Unsigned(vertices)},
 		{"size_u", V::Float(0.6)}, {"size_v", V::Float(0.6)}, {"origin", Vec(-0.3, 0.16, 0.3)},
 		{"frames", V::Unsigned(frames)}, {"frame_rate", V::Float(rate)}, {"substeps", V::Unsigned(substeps)},
-		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue({collider})}});
+		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue({collider})},
+		{"drag_coefficient", V::Float(0)}});
 	out.clothMasses = SheetMasses(0.6, vertices);
 	out.duration = static_cast<double>(frames - 1)/rate;
 	return true;
@@ -132,7 +136,8 @@ bool FloatingBoxScenario(double mass, std::uint64_t frames, ClothRigidScenario& 
 	out.cloth = Members({{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(15)}, {"vertices_v", V::Unsigned(15)},
 		{"size_u", V::Float(0.7)}, {"size_v", V::Float(0.7)}, {"origin", Vec(-0.35, 0.18, 0.35)},
 		{"frames", V::Unsigned(frames)}, {"frame_rate", V::Float(30)}, {"substeps", V::Unsigned(8)},
-		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue({collider})}});
+		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue({collider})},
+		{"drag_coefficient", V::Float(0)}});
 	out.clothMasses = SheetMasses(0.7, 15);
 	out.duration = static_cast<double>(frames - 1)/30;
 	return true;
@@ -152,7 +157,8 @@ bool TrampolineScenario(double mass, std::uint64_t frames, ClothRigidScenario& o
 	out.cloth = Members({{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(15)}, {"vertices_v", V::Unsigned(15)},
 		{"size_u", V::Float(0.8)}, {"size_v", V::Float(0.8)}, {"origin", Vec(-0.4, 0, 0.4)},
 		{"frames", V::Unsigned(frames)}, {"frame_rate", V::Float(30)}, {"substeps", V::Unsigned(8)},
-		{"material", V::String("cotton-plain-weave")}, {"pins", V::ArrayValue(pins)}, {"colliders", V::ArrayValue({collider})}});
+		{"material", V::String("cotton-plain-weave")}, {"pins", V::ArrayValue(pins)}, {"colliders", V::ArrayValue({collider})},
+		{"drag_coefficient", V::Float(0)}});
 	out.clothMasses = SheetMasses(0.8, 15);
 	out.duration = static_cast<double>(frames - 1)/30;
 	return true;

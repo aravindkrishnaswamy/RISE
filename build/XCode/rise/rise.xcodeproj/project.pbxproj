@@ -1897,6 +1897,7 @@
 		F2A00000000000000000001E /* SMSPhotonMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2A00000000000000000001F /* SMSPhotonMap.cpp */; };
 		F2A000000000000000000020 /* SMSPhotonMap.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2A00000000000000000001F /* SMSPhotonMap.cpp */; };
 		F2A5C0D12FB30E000077A171 /* OidnConfig.h in Headers */ = {isa = PBXBuildFile; fileRef = F2A5C0D02FB30E000077A171 /* OidnConfig.h */; };
+		7B34DA3D19E99261C6E0480F /* AnimationTemporalConfig.h in Headers */ = {isa = PBXBuildFile; fileRef = 6DE04C2AD7ADA06216135144 /* AnimationTemporalConfig.h */; };
 		F2A5C0E12FC50E000077A171 /* RasterizerDefaults.h in Headers */ = {isa = PBXBuildFile; fileRef = F2A5C0E02FC50E000077A171 /* RasterizerDefaults.h */; };
 		F2ADD0000000000000000003 /* ProceduralNoiseCore.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2ADD0000000000000000002 /* ProceduralNoiseCore.cpp */; };
 		F2ADD0000000000000000004 /* ProceduralNoiseCore.h in Headers */ = {isa = PBXBuildFile; fileRef = F2ADD0000000000000000001 /* ProceduralNoiseCore.h */; };
@@ -2012,10 +2013,13 @@
 		F2C7C8E72F777BD60030CB78 /* SobolSampling2D.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8E52F777BD60030CB78 /* SobolSampling2D.cpp */; };
 		F2C7C8E82F777BD60030CB78 /* SobolSampling2D.h in Headers */ = {isa = PBXBuildFile; fileRef = F2C7C8E42F777BD60030CB78 /* SobolSampling2D.h */; };
 		F2C7C8ED2F7881E80030CB78 /* AOVBuffers.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EA2F7881E80030CB78 /* AOVBuffers.cpp */; };
+		AF457C4D056F8D4D6C1EC724 /* TemporalStabilizer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 22CB6AF0FCD51C5F2C7C1C13 /* TemporalStabilizer.cpp */; };
 		F2C7C8EE2F7881E80030CB78 /* OIDNDenoiser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EC2F7881E80030CB78 /* OIDNDenoiser.cpp */; };
 		F2C7C8EF2F7881E80030CB78 /* OIDNDenoiser.h in Headers */ = {isa = PBXBuildFile; fileRef = F2C7C8EB2F7881E80030CB78 /* OIDNDenoiser.h */; };
 		F2C7C8F02F7881E80030CB78 /* AOVBuffers.h in Headers */ = {isa = PBXBuildFile; fileRef = F2C7C8E92F7881E80030CB78 /* AOVBuffers.h */; };
+		6A2923FB87BE3F9DC67E2948 /* TemporalStabilizer.h in Headers */ = {isa = PBXBuildFile; fileRef = 0868B1E98020F46CC287E9CF /* TemporalStabilizer.h */; };
 		F2C7C8F12F7881E80030CB78 /* AOVBuffers.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EA2F7881E80030CB78 /* AOVBuffers.cpp */; };
+		607269CA13D0989AB8E8AC78 /* TemporalStabilizer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 22CB6AF0FCD51C5F2C7C1C13 /* TemporalStabilizer.cpp */; };
 		F2C7C8F22F7881E80030CB78 /* OIDNDenoiser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EC2F7881E80030CB78 /* OIDNDenoiser.cpp */; };
 		F2C7C8F52F78B0A70030CB78 /* PathGuidingField.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8F42F78B0A70030CB78 /* PathGuidingField.cpp */; };
 		F2C7C8F62F78B0A70030CB78 /* PathGuidingField.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8F42F78B0A70030CB78 /* PathGuidingField.cpp */; };
@@ -2499,6 +2503,7 @@
 		33BB2A6D2E9298ABA21F61B0 /* SphericalUVGenerator.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F27F083B069C428F0069C9E5 /* SphericalUVGenerator.cpp */; };
 		5370E9761C3058C1FF024EBC /* TorusGeometry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F27F083D069C428F0069C9E5 /* TorusGeometry.cpp */; };
 		FBDC32B1EA97C48B75BCAB43 /* AOVBuffers.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EA2F7881E80030CB78 /* AOVBuffers.cpp */; };
+		2193999392338C5CEEE99F26 /* TemporalStabilizer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 22CB6AF0FCD51C5F2C7C1C13 /* TemporalStabilizer.cpp */; };
 		22028C54EEB2D0D9AACC64BC /* OIDNDenoiser.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F2C7C8EC2F7881E80030CB78 /* OIDNDenoiser.cpp */; };
 		35CFBEA8F3B2C1B9B6EF5579 /* FrameStoreColorSpace.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA00000000000000000000F2 /* FrameStoreColorSpace.cpp */; };
 		CBA1EBED13B552EF149B57CF /* TargetFormat.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA00000000000000000000F7 /* TargetFormat.cpp */; };
@@ -4001,6 +4006,7 @@
 		F2A00000000000000000001D /* SMSPhotonMap.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SMSPhotonMap.h; sourceTree = "<group>"; };
 		F2A00000000000000000001F /* SMSPhotonMap.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = SMSPhotonMap.cpp; sourceTree = "<group>"; };
 		F2A5C0D02FB30E000077A171 /* OidnConfig.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = OidnConfig.h; sourceTree = "<group>"; };
+		6DE04C2AD7ADA06216135144 /* AnimationTemporalConfig.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AnimationTemporalConfig.h; sourceTree = "<group>"; };
 		F2A5C0E02FC50E000077A171 /* RasterizerDefaults.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = RasterizerDefaults.h; sourceTree = "<group>"; };
 		F2ADD0000000000000000001 /* ProceduralNoiseCore.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = ProceduralNoiseCore.h; sourceTree = "<group>"; };
 		05C1A0000000000000000001 /* OslNoise.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = OslNoise.h; sourceTree = "<group>"; };
@@ -4087,7 +4093,9 @@
 		F2C7C9A12F9000010030CB78 /* SobolDirectionNumbers.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = SobolDirectionNumbers.cpp; sourceTree = "<group>"; };
 		F2C7C8E52F777BD60030CB78 /* SobolSampling2D.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = SobolSampling2D.cpp; sourceTree = "<group>"; };
 		F2C7C8E92F7881E80030CB78 /* AOVBuffers.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AOVBuffers.h; sourceTree = "<group>"; };
+		0868B1E98020F46CC287E9CF /* TemporalStabilizer.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TemporalStabilizer.h; sourceTree = "<group>"; };
 		F2C7C8EA2F7881E80030CB78 /* AOVBuffers.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = AOVBuffers.cpp; sourceTree = "<group>"; };
+		22CB6AF0FCD51C5F2C7C1C13 /* TemporalStabilizer.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = TemporalStabilizer.cpp; sourceTree = "<group>"; };
 		F2C7C8EB2F7881E80030CB78 /* OIDNDenoiser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = OIDNDenoiser.h; sourceTree = "<group>"; };
 		F2C7C8EC2F7881E80030CB78 /* OIDNDenoiser.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = OIDNDenoiser.cpp; sourceTree = "<group>"; };
 		F2C7C8F32F78B0A70030CB78 /* PathGuidingField.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PathGuidingField.h; sourceTree = "<group>"; };
@@ -5427,7 +5435,9 @@
 				A6D60201A1B2C3D4E5F60101 /* SpectralSourceDomain.h */,
 				F24C54382F7B30B3009AF16D /* EnvironmentSampler.cpp */,
 				F2C7C8E92F7881E80030CB78 /* AOVBuffers.h */,
+				0868B1E98020F46CC287E9CF /* TemporalStabilizer.h */,
 				F2C7C8EA2F7881E80030CB78 /* AOVBuffers.cpp */,
+				22CB6AF0FCD51C5F2C7C1C13 /* TemporalStabilizer.cpp */,
 				F2C7C8EB2F7881E80030CB78 /* OIDNDenoiser.h */,
 				F2C7C8EC2F7881E80030CB78 /* OIDNDenoiser.cpp */,
 				FA00000000000000000000F1 /* FrameStoreColorSpace.h */,
@@ -5781,6 +5791,7 @@
 				F2D9B0CB2F8A8DEC0077A171 /* PathVertexEval.h */,
 				F2D9B0C42F89F7B40077A171 /* AdaptiveSamplingConfig.h */,
 				F2A5C0D02FB30E000077A171 /* OidnConfig.h */,
+				6DE04C2AD7ADA06216135144 /* AnimationTemporalConfig.h */,
 				F2A5C0E02FC50E000077A171 /* RasterizerDefaults.h */,
 				F2D9B0C52F89F7B40077A171 /* AliasTable.h */,
 				F2D9B0C62F89F7B40077A171 /* BDPTUtilities.h */,
@@ -6409,6 +6420,7 @@
 				F27F0AF5069C42910069C9E5 /* IRasterImageReader.h in Headers */,
 				F2D9B0C72F89F7B40077A171 /* AdaptiveSamplingConfig.h in Headers */,
 				F2A5C0D12FB30E000077A171 /* OidnConfig.h in Headers */,
+				7B34DA3D19E99261C6E0480F /* AnimationTemporalConfig.h in Headers */,
 				F2A5C0E12FC50E000077A171 /* RasterizerDefaults.h in Headers */,
 				F2D9B0C82F89F7B40077A171 /* AliasTable.h in Headers */,
 				F2D9B0C92F89F7B40077A171 /* BDPTUtilities.h in Headers */,
@@ -6933,6 +6945,7 @@
 				F27F0CA9069C42910069C9E5 /* VolumeOp_AlphaScaledComposite.h in Headers */,
 				F2C7C8EF2F7881E80030CB78 /* OIDNDenoiser.h in Headers */,
 				F2C7C8F02F7881E80030CB78 /* AOVBuffers.h in Headers */,
+				6A2923FB87BE3F9DC67E2948 /* TemporalStabilizer.h in Headers */,
 				FA00000000000000000000F5 /* FrameStoreColorSpace.h in Headers */,
 				FA00000000000000000000FA /* TargetFormat.h in Headers */,
 				FA00000000000000000000FF /* ViewTransform.h in Headers */,
@@ -7300,6 +7313,7 @@
 				F27F0AA8069C42910069C9E5 /* SphericalUVGenerator.cpp in Sources */,
 				F27F0AAA069C42910069C9E5 /* TorusGeometry.cpp in Sources */,
 				F2C7C8ED2F7881E80030CB78 /* AOVBuffers.cpp in Sources */,
+				AF457C4D056F8D4D6C1EC724 /* TemporalStabilizer.cpp in Sources */,
 				F2C7C8EE2F7881E80030CB78 /* OIDNDenoiser.cpp in Sources */,
 				FA00000000000000000000F3 /* FrameStoreColorSpace.cpp in Sources */,
 				FA00000000000000000000F8 /* TargetFormat.cpp in Sources */,
@@ -8420,6 +8434,7 @@
 				F24B73782F52A632008304C4 /* ReadOnlyRasterImage.h in Sources */,
 				F24B73792F52A632008304C4 /* RGBEAWriter.cpp in Sources */,
 				F2C7C8F12F7881E80030CB78 /* AOVBuffers.cpp in Sources */,
+				607269CA13D0989AB8E8AC78 /* TemporalStabilizer.cpp in Sources */,
 				F2C7C8F22F7881E80030CB78 /* OIDNDenoiser.cpp in Sources */,
 				FA00000000000000000000F4 /* FrameStoreColorSpace.cpp in Sources */,
 				FA00000000000000000000F9 /* TargetFormat.cpp in Sources */,
@@ -8911,6 +8926,7 @@
 				33BB2A6D2E9298ABA21F61B0 /* SphericalUVGenerator.cpp in Sources */,
 				5370E9761C3058C1FF024EBC /* TorusGeometry.cpp in Sources */,
 				FBDC32B1EA97C48B75BCAB43 /* AOVBuffers.cpp in Sources */,
+				2193999392338C5CEEE99F26 /* TemporalStabilizer.cpp in Sources */,
 				22028C54EEB2D0D9AACC64BC /* OIDNDenoiser.cpp in Sources */,
 				35CFBEA8F3B2C1B9B6EF5579 /* FrameStoreColorSpace.cpp in Sources */,
 				CBA1EBED13B552EF149B57CF /* TargetFormat.cpp in Sources */,

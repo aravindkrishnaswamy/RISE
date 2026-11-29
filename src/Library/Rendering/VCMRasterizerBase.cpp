@@ -186,6 +186,7 @@ namespace
 		// which tile depended on scheduling.  One value is read on the
 		// constructing thread; each tile reseeds from (value, tile corner).
 		const unsigned int		tileSeedBase;
+		const unsigned int		sampleSeedSalt;		// animation frame salt (0 for stills)
 
 		// Per-thread output buffers (one per worker).
 		std::vector<std::vector<LightVertex>>	perThreadOutput;
@@ -216,7 +217,9 @@ namespace
 			const unsigned int maxLightDepth_,
 			const uint32_t baseSampleIndex_,
 			const unsigned int samplesPerSuperIter_,
-			const unsigned int numWorkers
+			const unsigned int numWorkers,
+			const unsigned int tileSeedBase_,
+			const unsigned int sampleSeedSalt_
 			) :
 			scene( scene_ ),
 			caster( caster_ ),
@@ -228,7 +231,8 @@ namespace
 			baseSampleIndex( baseSampleIndex_ ),
 			samplesPerSuperIter( std::max( 1u, samplesPerSuperIter_ ) ),
 			nextTile( 0 ),
-			tileSeedBase( LockedLibcRand() ),
+			tileSeedBase( tileSeedBase_ ),
+			sampleSeedSalt( sampleSeedSalt_ ),
 			perThreadOutput( numWorkers ),
 			perThreadStepBlocks( numWorkers ),
 			perThreadPathsShot( numWorkers, 0 )
@@ -295,7 +299,7 @@ namespace
 				{
 					for( unsigned int x = rect.left; x <= rect.right; x++ )
 					{
-						const uint32_t pixelSeed = y * width + x;
+						const uint32_t pixelSeed = TemporalSampleSeed( y * width + x, sampleSeedSalt );
 
 						// Generate K sub-samples per pixel for this
 						// super-iteration.  Each sub-sample uses a
@@ -748,7 +752,7 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 			{
 				for( unsigned int x = 0; x < width; x++ )
 				{
-					const uint32_t pixelSeed = y * width + x;
+					const uint32_t pixelSeed = TemporalSampleSeed( y * width + x, rc.sampleSeedSalt );
 					const uint32_t sampleIndex = s;
 					SobolSampler sampler( sampleIndex, pixelSeed );
 
@@ -1053,7 +1057,9 @@ void VCMRasterizerBase::PreRenderSetup( const IScene& pScene, const Rect* pRect 
 			width, height, pIntegrator->GetMaxLightDepth(),
 			/*baseSampleIndex=*/ 0,
 			samplesPerSuperIter,
-			numWorkers );
+			numWorkers,
+			NextTileSeedBase(),
+			SampleSeedSalt() );
 
 		pathsShot = RunLightPassParallel( dispatcher, numWorkers );
 
@@ -1268,7 +1274,9 @@ void VCMRasterizerBase::OnProgressivePassBegin(
 			width, height, pIntegrator->GetMaxLightDepth(),
 			baseSampleIndex,
 			samplesPerSuperIter,
-			numWorkers );
+			numWorkers,
+			NextTileSeedBase(),
+			SampleSeedSalt() );
 
 		pathsShot = RunLightPassParallel( dispatcher, numWorkers );
 

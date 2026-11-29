@@ -151,6 +151,10 @@ namespace RISE
 		std::string burnerFixtureQ0SHA,burnerFixtureAcceptedSHA;
 		std::vector<std::string> burnerFixtureInputSHA;
 		bool burnerFixtureVelocityMutantDetected=false;
+		// Diagnostic, not in the checkpoint: every accepted step's heat release (J) since
+		// this driver call began (zero again after a resume), for the solver's progress
+		// detail (pilot heat as a share of the fire's).
+		double runHeatReleaseJ=0.0;
 	};
 
 	//! Selects CheckpointWriter's in-memory file: the bytes are exactly the file

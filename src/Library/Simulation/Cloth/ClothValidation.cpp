@@ -582,6 +582,142 @@ CaseResult RunEnergyDrift(const CaseSettings& settings)
 	return r;
 }
 
+// ---------------------------------------------------------------- air drag cases (m3a.9)
+
+namespace {
+ModelConfig DragConfig(const CaseSettings& settings, double dragCoefficient, double airDensity)
+{
+	ModelConfig config;
+	config.material = settings.material;
+	config.gravity = {{0, -Gravity, 0}};
+	config.dragCoefficient = dragCoefficient;
+	config.airDensity = airDensity;
+	return config;
+}
+
+double MeanVertical(const ClothSystem& system, const std::vector<double>& v)
+{
+	double s = 0, m = 0;
+	const auto& mass = system.GetSheet().mass;
+	for (std::uint32_t q = 0; q < system.Vertices(); ++q) { s += mass[q]*v[3*static_cast<std::size_t>(q) + 1]; m += mass[q]; }
+	return s/m;
+}
+}
+
+CaseResult RunDragFall(const CaseSettings& settings, double dragCoefficient, double airDensity, bool edgeOn)
+{
+	const Material& mat = settings.material;
+	const double size = 0.5, sigma = mat.density, alpha = mat.dampingMass;
+	if (!(dragCoefficient > 0 && airDensity > 0)) return Failed("the drag cases need air");
+	SheetSpec spec;
+	spec.triangulation = settings.triangulation; spec.bending = settings.bending;
+	spec.sizeU = spec.sizeV = size;
+	spec.verticesU = spec.verticesV = static_cast<std::uint32_t>(settings.resolution + 1);
+	spec.axisU = {{1, 0, 0}};
+	spec.axisV = edgeOn ? V3{{0, 1, 0}} : V3{{0, 0, 1}};
+	spec.origin = {{-0.5*size, 0, -0.5*size}};
+	const ModelConfig config = DragConfig(settings, dragCoefficient, airDensity);
+	ClothSystem system;
+	std::string error;
+	if (!Build(spec, config, system, error)) return Failed(error);
+	NewtonOptions newton = settings.newton;
+	newton.tolerance = 1e-9*Gravity;
+	// Broadside: dv/dt = -k (v - v1)(v - v2), k = rho C_d / (2 sigma), v1 > 0 > v2 the roots of
+	// k v^2 + alpha v - g; from rest (v - v1)/(v - v2) = (v1/v2) e^(-k (v1 - v2) t).  The run lasts
+	// at least 12 time constants v1 / g, so the held drag's lag in the transient (first order in the
+	// step) has decayed and the comparison is of the terminal state.
+	const double k = 0.5*airDensity*dragCoefficient/sigma;
+	const double disc = std::sqrt(alpha*alpha + 4*k*Gravity);
+	const double v1 = (-alpha + disc)/(2*k), v2 = (-alpha - disc)/(2*k);
+	const double dt = 1.0/240, T = edgeOn ? 1.0 : std::max(1.5, std::ceil(12*v1/Gravity*4)/4);
+	const int steps = static_cast<int>(std::lround(T/dt));
+	auto broadside = [&](double t) {
+		const double ce = (v1/v2)*std::exp(-k*(v1 - v2)*t);
+		return (v1 - v2*ce)/(1 - ce);
+	};
+	auto edge = [&](double t) { return alpha > 0 ? Gravity/alpha*(1 - std::exp(-alpha*t)) : Gravity*t; };
+	CaseResult r;
+	r.resolution = settings.resolution;
+	double tilt = 0, normalSpeed = 0;
+	std::vector<double> normals;
+	for (int s = 0; s < steps; ++s) {
+		if (!system.Step(dt, settings.scheme, newton, r.stats, error)) return Failed(error);
+		system.VertexNormals(system.x, normals);
+		for (std::uint32_t q = 0; q < system.Vertices(); ++q) {
+			const std::size_t b = 3*static_cast<std::size_t>(q);
+			const double ny = std::fabs(normals[b + 1]);
+			// The broadside normal is vertical, the edge-on one horizontal (along z).
+			tilt = std::max(tilt, std::acos(std::min(1.0, edgeOn ? std::fabs(normals[b + 2]) : ny)));
+			if (edgeOn)
+				normalSpeed = std::max(normalSpeed, std::fabs(system.v[b]*normals[b] + system.v[b + 1]*normals[b + 1] +
+					system.v[b + 2]*normals[b + 2]));
+		}
+	}
+	const double v = -MeanVertical(system, system.v);
+	r.ok = true;
+	r.measured = v;
+	if (edgeOn) {
+		r.reference = edge(T);
+		r.error = std::fabs(v - r.reference)/r.reference;
+		r.secondary = normalSpeed;
+		r.detail = Format("edge-on: v(%.2f s) %.6f m/s vs g/alpha (1 - e^-alpha t) %.6f", T, v, r.reference) +
+			Format("; largest normal speed %.2e m/s, tilt %.2e rad", normalSpeed, tilt);
+	} else {
+		r.reference = v1;
+		r.error = std::fabs(v - broadside(T))/v1;
+		r.secondary = tilt;
+		r.detail = Format("broadside: v(%.2f s) %.6f m/s vs %.6f (terminal %.6f); largest normal tilt %.2e rad", T, v, broadside(T), v1) +
+			Format(" (sigma %.3f kg/m^2, C_d %.3f, rho %.4f)", sigma, dragCoefficient, airDensity);
+	}
+	return r;
+}
+
+CaseResult RunDragSwing(const CaseSettings& settings, double dragCoefficient, double airDensity, double duration)
+{
+	const double size = 0.5;
+	SheetSpec spec;
+	spec.triangulation = settings.triangulation; spec.bending = settings.bending;
+	spec.sizeU = spec.sizeV = size;
+	spec.verticesU = spec.verticesV = static_cast<std::uint32_t>(settings.resolution + 1);
+	spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}};   // level, hinged along v = 0 (the x axis)
+	spec.origin = {{-0.5*size, 0, 0}};
+	ModelConfig config = DragConfig(settings, dragCoefficient, airDensity);
+	PinGroup hinge;
+	for (std::uint32_t i = 0; i < spec.verticesU; ++i) hinge.vertices.push_back(i);
+	config.pins.push_back(hinge);
+	ClothSystem system;
+	std::string error;
+	if (!Build(spec, config, system, error)) return Failed(error);
+	NewtonOptions newton = settings.newton;
+	newton.tolerance = 1e-6*Gravity;
+	const double dt = 1.0/240;
+	const int steps = static_cast<int>(std::lround(duration/dt));
+	// The angle past vertical of the free edge's midpoint (positive toward -z, the far side).
+	const std::uint32_t tip = system.GetSheet().Index(spec.verticesU/2, spec.verticesV - 1);
+	std::vector<double> peaks;
+	double last = 0, best = -1e300;
+	bool rising = false;
+	CaseResult r;
+	r.resolution = settings.resolution;
+	for (int s = 0; s < steps; ++s) {
+		if (!system.Step(dt, settings.scheme, newton, r.stats, error)) return Failed(error);
+		const std::size_t b = 3*static_cast<std::size_t>(tip);
+		const double z = system.x[b + 2], y = system.x[b + 1];
+		const double past = std::atan2(-z, -y)*180/Pi;   // 0 hanging, positive swung through to the far side
+		// Extremes of |angle| on alternate sides: the first is the far side.
+		const double side = peaks.size() % 2 == 0 ? past : -past;
+		if (side > best) { best = side; rising = true; }
+		else if (rising && side < best - 0.5) { peaks.push_back(best); best = -1e300; rising = false; }
+		last = past;
+	}
+	r.ok = true;
+	r.measured = peaks.size() > 0 ? peaks[0] : 0;
+	r.secondary = peaks.size() > 1 ? peaks[1] : 0;
+	r.detail = Format("first swing past vertical %.2f deg, then %.2f, %.2f; final angle %.2f", r.measured, r.secondary,
+		peaks.size() > 2 ? peaks[2] : 0.0, last);
+	return r;
+}
+
 // ---------------------------------------------------------------- contact cases
 
 double BarrierEquilibriumGap(double pressure, double kappa, double dhat)

@@ -146,6 +146,14 @@ namespace RISE
 		/// is disabled.
 		unsigned int											totalProgressiveSPP;
 
+		/// Animation sample-pattern salt (docs/RENDERING_INTEGRATORS.md, "Animation frames").  0 for
+		/// still renders: the per-pixel Sobol / ZSobol scramble seed is then
+		/// exactly the historical one.  Animation frames rendered under the
+		/// `frame` seed policy carry a non-zero, frame-indexed salt that
+		/// IntegratePixel folds into that seed (TemporalSampleSeed), so
+		/// consecutive frames draw independent sample patterns.
+		unsigned int											sampleSeedSalt;
+
 		/// OIDN aux-buffer source mode.  Read by integrators that
 		/// inline-accumulate AOVs to decide where along the path to
 		/// record the first sample:
@@ -233,6 +241,7 @@ namespace RISE
 		  pOptimalMIS( 0 ),
 		  pProgressiveFilm( 0 ),
 		  totalProgressiveSPP( 0 ),
+		  sampleSeedSalt( 0 ),
 		  aovPrefilterMode( OidnPrefilter::Fast ),
 		  pAOV( 0 )
 #ifdef RISE_ENABLE_OPENPGL
@@ -298,6 +307,15 @@ namespace RISE
 			return pCache->HasStateChanged( c, pObject, rast, referenceRadiance, mode );
 		}
 	};
+
+	//! Folds RuntimeContext::sampleSeedSalt into a per-pixel scramble seed.
+	//! The identity for salt 0 (every still render), so stills keep exactly
+	//! their historical sample patterns.
+	inline uint32_t TemporalSampleSeed( const uint32_t pixelSeed, const unsigned int salt )
+	{
+		return salt ? static_cast<uint32_t>( DeriveSeed( salt, pixelSeed ) ) : pixelSeed;
+	}
+
 	// RuntimeContext is worker-local. Restore the caller's mode on every exit,
 	// including nested casts and exceptions; do not copy its owning caches.
 	class SMSReferenceRadianceScope

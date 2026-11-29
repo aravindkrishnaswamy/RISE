@@ -92,6 +92,8 @@ bool PositiveCap(const std::string& t) { double x; return ParseDouble(t,x) && !s
 bool UnitInterval(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1.0; }
 bool OpenUnit(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<1.0; }
 bool SootYield(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.5; }
+// The sustained pilot only lengthens the pilot (FireCase::SustainedPilotMaximumMultiplier).
+bool PilotDuration(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>1.0 && x<=16.0; }
 bool NonNegativeFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>=0.0f; }
 bool UnitFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>0.0f && x<=1.0f; }
 bool ZeroOrOne(const std::string& t) { return t=="0" || t=="1"; }
@@ -136,6 +138,7 @@ const std::vector<OptionSpec>& Options()
 		{"compact_viscous_stencil","RISE_FIRE_COMPACT_VISCOUS_STENCIL",Kind::Flag,0,"",nullptr},
 		{"near_wall_wale","RISE_FIRE_NEAR_WALL_WALE",Kind::Flag,0,"",nullptr},
 		{"hyper_vreman","RISE_FIRE_HYPER_VREMAN",Kind::Text,0,"",UnitFloat},
+		{"pilot_duration","RISE_FIRE_PILOT_DURATION",Kind::Text,0,"",PilotDuration},
 	};
 	return options;
 }
@@ -478,7 +481,7 @@ private:
 	V effective_;
 	std::vector<std::pair<std::string,std::string>> environment_;     // variable -> applied text ("" unset)
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
-	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false;
+	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false;
 	std::string metalDetail_;
 	std::uint64_t frames_=0;
 	fs::path side_;
@@ -499,6 +502,11 @@ private:
 	std::chrono::steady_clock::time_point wallStart_;
 	bool threadStarted_=false;
 	std::function<void()> body_;
+	// Pilot heat for the progress detail: the driver's cumulative pilot energy and heat
+	// release at the last step, and the rates over the last >= 1/16 s of fire time.
+	bool energySeen_=false;
+	double pilotJ_=0, heatJ_=0, windowTime_=0, windowPilotJ_=0, windowHeatJ_=0;
+	std::string pilotDetail_;
 #if !defined(_WIN32)
 	pthread_t thread_{};
 #endif
@@ -514,6 +522,9 @@ FireSolver::FireSolver()
 	// parameter defaults; explicit parameters win.
 	V::Members members;
 	for (const auto& o : Options()) {
+		// Not a legacy default (like backend): an option keyed only when set comes from the
+		// parameter alone, so a scene that leaves it out is never changed by the environment.
+		if (FireSolverOptionKeyedOnlyWhenSet(o.parameter)) continue;
 		const char* text=std::getenv(o.environment);
 		if (!text || !*text) continue;
 		V value;
@@ -604,6 +615,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		mode=v->GetText();
 	}
 	fast_=mode=="fast";
+	sustainedPilot_=false;
 	// M8b: the backend the step runs on. Absent = "metal" (unchanged keys); "cpu" selects the
 	// experimental CPU backend and enters the effective parameters (the bytes differ).
 	cpu_=false;
@@ -639,6 +651,10 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!compact && (!option("vreman_zone").GetText().empty() || option("near_wall_wale").GetBoolean() ||
 		!option("hyper_vreman").GetText().empty()))
 		return Fail(error,"vreman_zone, near_wall_wale and hyper_vreman need compact_viscous_stencil");
+	const std::string pilotDuration=option("pilot_duration").GetText();
+	sustainedPilot_=!pilotDuration.empty();
+	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
+		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
 
 	// TRANSITIONAL (M2): the fire library still reads these options from the
 	// process environment, much of it once per process, below this adapter.
@@ -661,6 +677,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!EnvironmentMatches(environment_,error)) return false;
 	notes.push_back("transitional: the result-affecting options are applied to the process environment "
 		"(RISE_FIRE_*) once per process; the fire library still reads them there");
+	if (!pilotDuration.empty())
+		notes.push_back("SYNTHETIC_NON_PREDICTIVE: pilot_duration "+pilotDuration+" holds the ignition pilot (the "
+			"burner-rim ring of floor cells at 900 K) for "+pilotDuration+" flow-through times instead of 1. It is a "
+			"numerical ignition aid kept on, not a burner feature: it heats the entrained air by about 15 kW at tier 6 "
+			"(half the fire's own heat release), heat that is not from the fuel. The case (its ID) is not the certified 33 kW case and the flame is "
+			"not a prediction of one; the progress detail reports the pilot's heat");
 
 	FireProductionComputeCapability capability;
 	QueryFireProductionComputeCapability(capability);
@@ -694,7 +716,10 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		{"heat_release_rate_kw",V::Float(hrr)},{"mode",V::String(mode)},{"pool_diameter_m",V::Float(diameter)},
 		{"tier",V::Unsigned(static_cast<std::uint64_t>(tier_))}};
 	if (cpu_) members.emplace_back("backend",V::String("cpu"));
-	for (auto& m : options) members.push_back(m);
+	// An option keyed only when set (pilot_duration) is left out unset, so every
+	// existing fire configuration keeps its effective parameters and key.
+	for (auto& m : options)
+		if (!(FireSolverOptionKeyedOnlyWhenSet(m.first) && m.second.GetText().empty())) members.push_back(m);
 	effective_=V::MapValue(members);
 
 	Bytes envelope;
@@ -896,6 +921,26 @@ bool FireSolver::OnStep(const FireRun::FireRunStepRendezvous& step)
 	std::unique_lock<std::mutex> lock(mutex_);
 	time_=step.simulationTimeS;
 	steps_=step.acceptedSteps;
+	if (step.values) {
+		pilotJ_=step.values->pilotEnergyJ;
+		heatJ_=step.values->runHeatReleaseJ;
+		if (!energySeen_ || heatJ_<windowHeatJ_) {   // first step, or a resume restarted the heat sum
+			energySeen_=true; windowTime_=time_; windowPilotJ_=pilotJ_; windowHeatJ_=heatJ_;
+		} else if (time_-windowTime_>=capstoneCadenceS) {
+			const double span=time_-windowTime_, pilotW=(pilotJ_-windowPilotJ_)/span, heatW=(heatJ_-windowHeatJ_)/span;
+			std::ostringstream detail;
+			detail<<std::fixed<<std::setprecision(1);
+			if (pilotW>0.0) {
+				detail<<"; pilot "<<pilotW/1000.0<<" kW";
+				if (heatW>0.0) detail<<" = "<<std::setprecision(0)<<100.0*pilotW/heatW<<"% of the fire's "
+					<<std::setprecision(1)<<heatW/1000.0<<" kW";
+				detail<<" (last "<<std::setprecision(3)<<span<<" s; "<<std::setprecision(0)<<pilotJ_/1000.0<<
+					" kJ in all; not from the fuel)";
+			} else if (sustainedPilot_) detail<<"; pilot off";
+			pilotDetail_=detail.str();
+			windowTime_=time_; windowPilotJ_=pilotJ_; windowHeatJ_=heatJ_;
+		}
+	}
 	if (abandon_) return false;
 	// Rebuilding from the seed recreates the legacy file. The cache already owns this frame.
 	if (step.framePublished && step.acceptedSteps==0 && next_==1) return true;
@@ -993,7 +1038,8 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 		if (phase_==Phase::Running) {
 			if (progress) {
 				std::ostringstream detail;
-				detail<<"accepted step "<<steps_<<", t="<<std::setprecision(6)<<time_<<" s, frame "<<next_<<"/"<<frames_;
+				detail<<"accepted step "<<steps_<<", t="<<std::setprecision(6)<<time_<<" s, frame "<<next_<<"/"<<frames_
+					<<pilotDetail_;
 				const double now=time_;
 				lock.unlock();
 				const bool go=progress->Report(now,endS_,detail.str());
@@ -1134,6 +1180,11 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 		out.push_back({o.parameter,o.environment,o.kind==Kind::Flag ? "flag" : o.kind==Kind::Level ? "level" : "text",
 			o.defaultText,o.maxLevel,o.valid});
 	return out;
+}
+
+bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
+{
+	return parameter=="pilot_duration";
 }
 
 std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()

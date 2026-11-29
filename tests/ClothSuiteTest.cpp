@@ -151,7 +151,8 @@ V ClothParameters(const Scenario& sc)
 	V::Members m{{"mode", V::String("bake")}, {"vertices_u", V::Unsigned(sc.vertices)}, {"vertices_v", V::Unsigned(sc.vertices)},
 		{"size_u", V::Float(sc.sheetSize)}, {"size_v", V::Float(sc.sheetSize)}, {"origin", Vec(-0.5*sc.sheetSize, sc.sheetY, 0.5*sc.sheetSize)},
 		{"frames", V::Unsigned(sc.frames)}, {"frame_rate", V::Float(sc.rate)}, {"substeps", V::Unsigned(sc.substeps)},
-		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue(colliders)}};
+		{"material", V::String("cotton-plain-weave")}, {"colliders", V::ArrayValue(colliders)},
+		{"drag_coefficient", V::Float(0)}};   // a vacuum: the momentum audits count gravity and contact only (m3a.9 defaults to still air)
 	if (sc.pins) {
 		V::Values pins;
 		for (const char* corner : {"u0v0", "u1v0", "u0v1", "u1v1"}) pins.push_back(V::MapValue({{"select", V::String(corner)}}));
@@ -527,9 +528,9 @@ void Description()
 	const double t0 = Seconds();
 	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.8" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.9" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.8)");
+		"cloth describes one mesh.v2 output (version m3a.9)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -575,6 +576,26 @@ void Description()
 	RISE::RISECBOR64::Encode(d.effectiveParameters, a, &error);
 	RISE::RISECBOR64::Encode(again.effectiveParameters, b, &error);
 	Check(a == b && again.evidence.cases.size() == d.evidence.cases.size(), "reconfigured description matches");
+	// m3a.9: a cloth that says nothing about air is in still air (C_d 1.2, 1.225 kg/m^3) and earns
+	// predictive with the drag cases; an explicit drag_coefficient 0 is a vacuum (no drag cases).
+	{
+		const V* cd = d.effectiveParameters.Find("drag_coefficient");
+		const V* rho = d.effectiveParameters.Find("air_density");
+		std::size_t dragCases = 0;
+		for (const auto& e : d.evidence.cases) if (e.id.rfind("drag-", 0) == 0) ++dragCases;
+		bool dragCondition = false;
+		for (const auto& k : d.evidence.conditions)
+			dragCondition = dragCondition || (k.first == "drag" && k.second == std::vector<std::string>{"quadratic-normal-still-air"});
+		Check(cd && cd->GetType() == V::Float64 && cd->GetFloat() == 1.2 && rho && rho->GetType() == V::Float64 &&
+			rho->GetFloat() == 1.225 && dragCases == 2 && dragCondition, "the default is still air, covered by the drag cases");
+		SolverDescription vacuum;
+		Check(other->Configure(With(Small(), "drag_coefficient", V::Float(0)), inputs, vacuum, error) &&
+			vacuum.evidence.fidelity == "predictive" && vacuum.evidence.cases.size() == d.evidence.cases.size() - 2 &&
+			vacuum.effectiveParameters.Find("drag_coefficient")->GetFloat() == 0,
+			"drag_coefficient 0 is a vacuum: predictive without the drag cases", error);
+		PrepareCacheDescription(vacuum, inputs, "", error);
+		Check(vacuum.cache.key != d.cache.key, "air enters the key");
+	}
 	Check(!other->Configure(With(Small(), "no_such_parameter", V::Unsigned(1)), inputs, again, error) &&
 		error.find("unknown parameter") != std::string::npos, "unknown parameters refused", error);
 	Check(!other->Configure(With(Small(), "material", V::String("unobtainium")), inputs, again, error), "unknown material refused");
@@ -2250,6 +2271,134 @@ void SelfEvidenceFamily()
 		worst[2], worst[3]);
 	Check(worst[0] <= 1e-8 && worst[1] <= 1.6e-2 && worst[2] <= 4.6e-3 && worst[3] < 0.5, "self-collision evidence within the solver's tolerances");
 }
+// ---------------------------------------------------------------- air drag (m3a.9)
+
+// The drag evidence over the built-in records and the three integrators at the
+// solver's default air, the resolution independence of the fall, the swing in air
+// against a vacuum, and the held drag's limiter.
+void Drag()
+{
+	std::printf("\nAir drag (still air, C_d %.3f, rho %.4f kg/m^3; the solver's tolerances are 1.25 x the largest)\n",
+		StillAirDragCoefficient, StillAirDensity);
+	const double t0 = Seconds();
+	double worst[3][2] = {{0, 0}, {0, 0}, {0, 0}}, tilt = 0, normalSpeed = 0;
+	for (const auto& m : BuiltInMaterials())
+		for (int k = 0; k < 3; ++k) {
+			CaseSettings s;
+			s.material = m;
+			s.scheme = static_cast<Scheme>(k);
+			s.resolution = 8;
+			const CaseResult flat = RunDragFall(s, StillAirDragCoefficient, StillAirDensity, false);
+			const CaseResult edge = RunDragFall(s, StillAirDragCoefficient, StillAirDensity, true);
+			std::printf("  %-20s %-17s flat %.3e (v %.5f, terminal %.5f m/s)  edge %.3e (v %.5f vs %.5f)\n", m.name.c_str(),
+				SchemeName(s.scheme), flat.error, flat.measured, flat.reference, edge.error, edge.measured, edge.reference);
+			Check(flat.ok && edge.ok, "drag evidence cases run for " + m.name, flat.failure + edge.failure);
+			worst[k][0] = std::max(worst[k][0], flat.error);
+			worst[k][1] = std::max(worst[k][1], edge.error);
+			tilt = std::max(tilt, flat.secondary);
+			normalSpeed = std::max(normalSpeed, edge.secondary);
+		}
+	for (int k = 0; k < 3; ++k)
+		std::printf("  largest %-17s flat %.3e  edge %.3e\n", SchemeName(static_cast<Scheme>(k)), worst[k][0], worst[k][1]);
+	std::printf("  largest broadside normal tilt %.2e rad, edge-on normal speed %.2e m/s\n", tilt, normalSpeed);
+	// The solver's tolerances (ClothSolver.cpp DragSpecs), by integrator.  Observed (m3a.9, five records):
+	// flat 2.761e-9, 5.568e-10, 2.062e-11 (the terminal state, exact up to the Newton tolerance: the
+	// tolerance 1e-8 is a solver-tolerance level); edge 1.016e-4, 6.209e-7, 3.527e-9 (the same for every
+	// record: the mass damping's discretisation; 1.25 x, rounded up).
+	const double flatTol[3] = {1e-8, 1e-8, 1e-8}, edgeTol[3] = {1.3e-4, 7.8e-7, 4.5e-9};
+	for (int k = 0; k < 3; ++k)
+		Check(worst[k][0] <= flatTol[k] && worst[k][1] <= edgeTol[k], std::string("drag evidence within the solver's tolerances, ") +
+			SchemeName(static_cast<Scheme>(k)));
+	// A flat sheet stays flat (the drag's area is lumped like the mass) and an edge-on one has no normal motion.
+	Check(tilt < 1e-6, "a sheet falling broadside stays flat", std::to_string(tilt));
+	Check(normalSpeed < 1e-9, "a sheet falling edge-on has no normal velocity", std::to_string(normalSpeed));
+
+	// Other air: the terminal state stays at the Newton tolerance (observed up to 1.2e-9).
+	for (double cd : {0.3, 0.6, 2.0})
+		for (const char* name : {"silk-lightweight", "denim-twill"}) {
+			CaseSettings s;
+			FindMaterial(name, s.material);
+			s.resolution = 8;
+			const CaseResult flat = RunDragFall(s, cd, StillAirDensity, false);
+			std::printf("  C_d %.1f %-18s bdf2 flat %.3e (terminal %.4f m/s)\n", cd, name, flat.error, flat.reference);
+			Check(flat.ok && flat.error <= 1e-8, std::string("the terminal state at other air, ") + name, std::to_string(flat.error));
+		}
+	// The fall does not depend on the mesh.
+	{
+		CaseSettings s;
+		s.material = Cotton();
+		double lo = 1e300, hi = -1e300;
+		for (int n : {4, 8, 16}) {
+			s.resolution = n;
+			const CaseResult r = RunDragFall(s, StillAirDragCoefficient, StillAirDensity, false);
+			lo = std::min(lo, r.measured); hi = std::max(hi, r.measured);
+		}
+		std::printf("  broadside terminal v at 4/8/16 cells: spread %.2e m/s\n", hi - lo);
+		Check(hi - lo < 1e-6*hi, "the broadside fall does not depend on the mesh", std::to_string(hi - lo));
+	}
+
+	// A sheet hinged along an edge and released level swings like a board in a vacuum and
+	// falls, overshoots a little and settles in air.  Observed (m3a.9): first swing past
+	// vertical in air 10.3-20.8 degrees, in a vacuum 72.7-78.5; second / first in air at most
+	// 0.54 (a vacuum 0.79-0.81).  Gates: 1.25 x the largest in air, the smallest in a vacuum / 1.25.
+	std::printf("  hinged sheet released level, 0.5 m, 10 cells, 2 s (angles past vertical, degrees):\n");
+	double airFirst = 0, vacuumFirst = 1e300, airRatio = 0;
+	for (const char* name : {"silk-lightweight", "silk-charmeuse", "cotton-plain-weave"})
+		for (Scheme sc : {Scheme::BDF2, Scheme::BackwardEuler}) {
+			CaseSettings s;
+			FindMaterial(name, s.material);
+			s.scheme = sc;
+			s.resolution = 10;
+			const CaseResult air = RunDragSwing(s, StillAirDragCoefficient, StillAirDensity, 2.0);
+			const CaseResult vac = RunDragSwing(s, 0, StillAirDensity, 2.0);
+			std::printf("    %-20s %-15s air %6.2f, %6.2f  vacuum %6.2f, %6.2f\n", name, SchemeName(sc), air.measured, air.secondary,
+				vac.measured, vac.secondary);
+			Check(air.ok && vac.ok, std::string("swing runs for ") + name, air.failure + vac.failure);
+			airFirst = std::max(airFirst, air.measured);
+			vacuumFirst = std::min(vacuumFirst, vac.measured);
+			if (air.measured > 0) airRatio = std::max(airRatio, air.secondary/air.measured);
+		}
+	std::printf("  largest first swing in air %.2f deg, smallest in a vacuum %.2f deg; largest second / first in air %.2f\n",
+		airFirst, vacuumFirst, airRatio);
+	Check(airFirst < 26 && vacuumFirst > 58, "air damps the swing of a hinged sheet");
+	Check(airRatio < 0.68, "in air the swing decays");
+
+	// The held drag never reverses the motion: a light sheet thrown broadside at 30 m/s and
+	// stepped at 1/30 s (h k |v| = 9 without the limit) stops without overshooting.
+	{
+		Material silk;
+		FindMaterial("silk-lightweight", silk);
+		SheetSpec spec;
+		spec.sizeU = spec.sizeV = 0.5; spec.verticesU = spec.verticesV = 5;
+		spec.axisU = {{1, 0, 0}}; spec.axisV = {{0, 0, 1}};
+		ModelConfig config;
+		config.material = silk;
+		config.gravity = {{0, 0, 0}};
+		config.dragCoefficient = StillAirDragCoefficient;
+		config.airDensity = StillAirDensity;
+		config.damping = false;
+		ClothSystem system;
+		std::string error;
+		Sheet sheet;
+		Check(BuildSheet(spec, silk, sheet, error) && system.Initialize(sheet, config, error), "thrown sheet builds", error);
+		for (std::uint32_t q = 0; q < system.Vertices(); ++q) system.v[3*static_cast<std::size_t>(q) + 1] = 30;
+		NewtonOptions newton;
+		StepStats stats;
+		double previous = 30, lowest = 30;
+		bool monotone = true;
+		for (int k = 0; k < 10; ++k) {
+			Check(system.Step(1.0/30, Scheme::BackwardEuler, newton, stats, error), "thrown sheet steps", error);
+			double vy = 0;
+			for (std::uint32_t q = 0; q < system.Vertices(); ++q) vy += system.v[3*static_cast<std::size_t>(q) + 1]/system.Vertices();
+			monotone = monotone && vy <= previous + 1e-9;
+			lowest = std::min(lowest, vy);
+			previous = vy;
+		}
+		std::printf("  thrown broadside at 30 m/s, h = 1/30 s: after 10 steps %.4f m/s, lowest %.4f\n", previous, lowest);
+		Check(monotone && lowest >= -1e-9 && previous < 30, "the held drag stops a fast sheet without reversing it");
+	}
+	std::printf("  air drag: %.1f s\n", Seconds() - t0);
+}
 } // namespace
 
 int Run(int argc, char** argv)
@@ -2272,6 +2421,7 @@ int Run(int argc, char** argv)
 	MovingColliders(extended);
 	SelfCollision(extended);
 	SelfEvidenceFamily();
+	Drag();
 	std::printf("\ntotal %.1f s\n", Seconds() - t0);
 	if (failures) { std::cerr << failures << " cloth validation check(s) failed\n"; return 1; }
 	std::cout << "Cloth validation passed\n";

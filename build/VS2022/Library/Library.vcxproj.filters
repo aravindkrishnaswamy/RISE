@@ -1663,6 +1663,9 @@
     <ClCompile Include="..\..\..\src\Library\Rendering\AOVBuffers.cpp">
       <Filter>Rendering</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Rendering\TemporalStabilizer.cpp">
+      <Filter>Rendering</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Rendering\BDPTPelRasterizer.cpp">
       <Filter>Rendering\Rasterizers\Pixel Pel</Filter>
     </ClCompile>
@@ -4016,6 +4019,9 @@
     <ClInclude Include="..\..\..\src\Library\Rendering\AOVBuffers.h">
       <Filter>Rendering</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Rendering\TemporalStabilizer.h">
+      <Filter>Rendering</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Rendering\FrameStoreColorSpace.h">
       <Filter>Rendering</Filter>
     </ClInclude>
@@ -4242,6 +4248,9 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Utilities\OidnConfig.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\AnimationTemporalConfig.h">
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Utilities\OptimalMISAccumulator.h">

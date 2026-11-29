@@ -35,6 +35,7 @@
 #include "HilbertRasterizeSequence.h"
 #include "MortonRasterizeSequence.h"
 #include "ProgressiveFilm.h"
+#include "../Utilities/SobolSampler.h"
 #include "../RISE_API.h"
 #include "../Interfaces/IScenePriv.h"
 #include "../Utilities/RenderParallelScope.h"
@@ -367,6 +368,20 @@ void PixelBasedRasterizerHelper::PrepareRuntimeContext( RuntimeContext& rc ) con
 	// OIDN, so preserve the requested semantic mode in no-OIDN builds too.
 	// The field is harmless on integrators that don't read it.
 	rc.aovPrefilterMode = mDenoisingPrefilter;
+	rc.sampleSeedSalt = mSampleSeedSalt;
+}
+
+unsigned int PixelBasedRasterizerHelper::NextTileSeedBase() const
+{
+	if( !mDeterministicTileSeeds ) {
+		return LockedLibcRand();
+	}
+	// Each dispatcher of the frame (progressive passes, training passes,
+	// light passes) takes the next value of a sequence that restarts at
+	// every frame from the frame's own seed: a pure function of the frame
+	// and the call order on the (single) driving thread.
+	mTileSeedState = DeriveSeed( mTileSeedState, 0x7E3A5u );
+	return mTileSeedState;
 }
 
 void PixelBasedRasterizerHelper::PrepareAOVBuffers_( unsigned int width, unsigned int height ) const
@@ -2827,6 +2842,27 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 	for( unsigned int i=0; i<total_frames && !cancelled; i++ )
 	{
 		const unsigned int currentFrameIndex = specificFrame ? *specificFrame : i;
+
+		// The frame's sample pattern (AnimationSampleSeed, docs/RENDERING_INTEGRATORS.md
+		// "Animation frames"): a deterministic function of the frame index -- the same
+		// every frame (`fixed`, the default: the steadiest noise) or independent per frame
+		// (`frame`) -- in place of the libc rand() stream a still render draws its tile
+		// seeds from.
+		{
+			const bool fixedPattern = GetAnimationTemporalConfig().sampleSeed == AnimationSampleSeed::Fixed;
+			const unsigned int salt = fixedPattern ? 0u : DeriveSeed( 0xA41F7u, currentFrameIndex );
+			mSampleSeedSalt = fixedPattern ? 0u : ( salt ? salt : 1u );
+			// SobolSamplerTestHooks::ValueSalt (0 outside tests) separates the
+			// salted replicates statistical tests render, as it does for the
+			// Sobol values themselves.
+			mTileSeedState = DeriveSeed( 0x5EEDu ^ SobolSamplerTestHooks::ValueSalt().load( std::memory_order_relaxed ),
+				fixedPattern ? 0ull : 1ull + currentFrameIndex );
+			mDeterministicTileSeeds = true;
+		}
+		RasterizerScopeExit frameSeedScope( [this]() {
+			mSampleSeedSalt = 0;
+			mDeterministicTileSeeds = false;
+		} );
 #ifdef RISE_ENABLE_OIDN
 		const unsigned int fallbackSPP = GetDenoiseAOVSamplesPerPixel();
 #else
@@ -2995,7 +3031,10 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 				FrameStoreBulkBracket bracket( mFrameStore, *pImage );
 				const double renderElapsedSeconds = GetRenderElapsedSeconds();
 				OnBeforeDenoise( renderElapsedSeconds );
-				if( pRect ) {
+				if( !pRect && !do_fields &&
+					GetAnimationTemporalConfig().filter != AnimationTemporalFilter::None ) {
+					DenoiseAnimationFrame( *pImage, width, height, frameIdx );
+				} else if( pRect ) {
 					mDenoiser->ApplyDenoiseRegion( *pImage, *pAOVBuffers, width, height,
 						pRect->left, pRect->top, pRect->right, pRect->bottom,
 						mDenoisingQuality, mDenoisingDevice, mDenoisingPrefilter,
@@ -3050,6 +3089,44 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 	mLastRenderCompleted.store(!cancelled,std::memory_order_release);
 	aovUnwindGuard.Dismiss();
 }
+
+#ifdef RISE_ENABLE_OIDN
+void PixelBasedRasterizerHelper::DenoiseAnimationFrame(
+	IRasterImage& image,
+	const unsigned int width,
+	const unsigned int height,
+	const unsigned int frameIndex
+	) const
+{
+	// Temporal stabilisation (AnimationTemporalFilter::Smooth; TemporalStabilizer.h,
+	// docs/RENDERING_INTEGRATORS.md "Animation frames").  The frame is denoised on
+	// its own; that result is both the colour gate's view of what the pixel shows
+	// now and the frame averaged into the history.  (Averaging the noisy frames
+	// before OIDN instead was measured and lost: OIDN turns each new frame's rare
+	// bright paths into blotches even at 1/8 weight.)
+	const AnimationTemporalConfig& temporal = GetAnimationTemporalConfig();
+	mDenoiser->ApplyDenoise( image, *pAOVBuffers, width, height,
+		mDenoisingQuality, mDenoisingDevice, mDenoisingPrefilter,
+		EstimateDenoiseWorkPerMegapixel() );
+	std::vector<float> result( static_cast<std::size_t>( width ) * height * 3 );
+	OIDNDenoiser::ImageToFloatBuffer( image, result.data(), width, height );
+
+	TemporalStabilizer::Settings settings;
+	settings.historyFrames = temporal.historyFrames;
+	settings.tolerance = static_cast<float>( temporal.tolerance );
+	mTemporalStabilizer.BeginFrame( temporal.sequenceSerial, frameIndex, width, height,
+		result.data(), pAOVBuffers->GetAlbedoPtr(), pAOVBuffers->GetNormalPtr(), settings );
+	const TemporalStabilizer::FrameStats& stats = mTemporalStabilizer.Stats();
+
+	mTemporalStabilizer.Accumulate( result.data() );
+	OIDNDenoiser::FloatBufferToImage( result.data(), image, width, height );
+	mTemporalStabilizer.SetReference( result.data() );
+	GlobalLog()->PrintEx( eLog_Event,
+		"Temporal smooth: frame %u, %s, mean history %.2f frames, %.1f%% of pixels fully kept",
+		frameIndex, stats.hadHistory ? "continuing" : "new sequence",
+		stats.meanHistory, 100.0 * stats.openFraction );
+}
+#endif
 
 void PixelBasedRasterizerHelper::RasterizeSceneAnimationPrepared(
 	const IScene& scene, const Scalar timeStart, const Scalar timeEnd,

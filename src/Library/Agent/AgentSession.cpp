@@ -2129,12 +2129,26 @@ namespace RISE
 			// message: the user selects any rasterizer they like.
 			//----------------------------------------------------------------
 
-			//! The FOUR integrator kinds an agent may select.
+			//! The FIVE rasterizer kinds an agent may select: the four general
+			//! integrators (PT and VCM, pel and spectral) plus the HyLIoS
+			//! radiometric measurement rasterizer.
+			//!
+			//! hyperspectral_radiometric_rasterizer (HyLIoS P6b) is a
+			//! quantitative radiometric measurement rasterizer for HyLIoS-style
+			//! fixed-wavelength sweeps.  It was blocked at first and is ALLOWED
+			//! for agents by OWNER DECISION (2026-11-28).  It stays a
+			//! specialised tool, not a general integrator: it runs strict
+			//! preflight checks that REFUSE unsuitable scenes, and an agent
+			//! chooses PT or VCM for ordinary image rendering and reaches for
+			//! this one only when the user asks for a fixed-wavelength
+			//! radiometric measurement.  When its preflight refuses a scene the
+			//! agent must surface that refusal to the user, not work around it.
 			const char* const kAgentAllowedRasterizers_[] = {
 				"pathtracing_pel_rasterizer",
 				"pathtracing_spectral_rasterizer",
 				"vcm_pel_rasterizer",
 				"vcm_spectral_rasterizer",
+				"hyperspectral_radiometric_rasterizer",
 			};
 
 			//! (Legacy-deprecation Phase 1, 2026-10-09: the former
@@ -2152,11 +2166,6 @@ namespace RISE
 			//! AgentRasterizerKindIsExplicitlyClassified can tell "blocked
 			//! because we decided to" apart from "blocked because nobody has
 			//! looked at it yet", which is what the coverage test asserts.
-			//! HyLIoS P6b (2026-11): hyperspectral_radiometric_rasterizer, the
-			//! fixed-wavelength raw radiometric rasterizer, is a specialised
-			//! measurement tool (strict preflight refusals, EXR + manifest
-			//! output, checkpoint resume), not a general-purpose integrator, so
-			//! the PT-and-VCM-only directive blocks it like the others.
 			const char* const kAgentBlockedRasterizers_[] = {
 				"bdpt_pel_rasterizer",
 				"bdpt_spectral_rasterizer",
@@ -2166,7 +2175,6 @@ namespace RISE
 				"auto_spectral_rasterizer",
 				"pixelpel_rasterizer",
 				"pixelintegratingspectral_rasterizer",
-				"hyperspectral_radiometric_rasterizer",
 			};
 
 			//! Is `kw` a real rasterizer CHUNK?  Two conditions, both from the
@@ -2273,7 +2281,10 @@ namespace RISE
 					std::string( frozen ? "a LEGACY, UNSUPPORTED (frozen 2026-10-09) rasterizer" : "a SPECIALIZED rasterizer" ) +
 					" that a scene-editing agent may not "
 					"select. The only rasterizers this surface may select are " + allowed + " -- PT for "
-					"general scenes, VCM for caustic / refractive / dispersive transport. There is NO "
+					"general scenes, VCM for caustic / refractive / dispersive transport, and "
+					"`hyperspectral_radiometric_rasterizer` only for a fixed-wavelength radiometric "
+					"measurement the user asked for (it refuses unsuitable scenes in its own "
+					"preflight; report that refusal to the user rather than working around it). There is NO "
 					"override parameter on this refusal: if the scene genuinely needs `" + rejected + "`, "
 					"the USER selects it themselves (the GUI's rasterizer accordion, or by authoring the "
 					"chunk into the scene file), and the agent then keeps editing the scene around it "

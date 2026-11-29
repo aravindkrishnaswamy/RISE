@@ -108,6 +108,11 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	out << "rise-sim: " << spec.name << ": " << (resume ? "resuming" : "baking") << " the coupled run of";
 	for (const auto& m : members) out << " " << m << " (" << group.MemberFidelity(m) << ")";
 	out << ", macro step " << group.MacroStep() << " s\n";
+	// The members' configuration notes, as a single producer's bake prints them (the group adds its
+	// own, e.g. the coupling's limit or air counted twice).
+	for (const auto& m : members)
+		if (const SolverDescription* d = group.Description(m))
+			for (const auto& note : d->notes) out << "rise-sim: " << spec.name << ": " << m << ": note: " << note << "\n";
 	const auto started = std::chrono::steady_clock::now();
 	auto status = [&](const char* st, const std::string& why) {
 		for (const auto& m : members) {

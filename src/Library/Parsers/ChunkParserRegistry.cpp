@@ -15091,7 +15091,34 @@ namespace RISE
 					bool         do_fields     = bag.GetBool(   "do_fields",     false );
 					bool         invert_fields = bag.GetBool(   "invert_fields", false );
 
-					return pJob.SetAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields );
+					if( !pJob.SetAnimationOptions( time_start, time_end, num_frames, do_fields, invert_fields ) ) {
+						return false;
+					}
+					// Temporal settings (docs/RENDERING_INTEGRATORS.md, "Animation frames").
+					// Only a chunk that authors one of them calls the setter, so the
+					// derive of every existing scene is unchanged.
+					if( !bag.Has( "sample_seed" ) && !bag.Has( "temporal_filter" ) &&
+						!bag.Has( "temporal_frames" ) && !bag.Has( "temporal_tolerance" ) ) {
+						return true;
+					}
+					AnimationTemporalConfig temporal;
+					const std::string seed = bag.GetString( "sample_seed", "fixed" );
+					if( seed == "fixed" )       temporal.sampleSeed = AnimationSampleSeed::Fixed;
+					else if( seed == "frame" )  temporal.sampleSeed = AnimationSampleSeed::Frame;
+					else {
+						GlobalLog()->PrintEx( eLog_Error, "ChunkParser:: Unknown sample_seed `%s` (expected: fixed|frame)", seed.c_str() );
+						return false;
+					}
+					const std::string filter = bag.GetString( "temporal_filter", "none" );
+					if( filter == "none" )            temporal.filter = AnimationTemporalFilter::None;
+					else if( filter == "smooth" )     temporal.filter = AnimationTemporalFilter::Smooth;
+					else {
+						GlobalLog()->PrintEx( eLog_Error, "ChunkParser:: Unknown temporal_filter `%s` (expected: none|smooth)", filter.c_str() );
+						return false;
+					}
+					temporal.historyFrames = bag.GetUInt( "temporal_frames", temporal.historyFrames );
+					temporal.tolerance = bag.GetDouble( "temporal_tolerance", temporal.tolerance );
+					return pJob.SetAnimationTemporalOptions( temporal );
 				}
 
 				const ChunkDescriptor& Describe() const override {
@@ -15105,6 +15132,10 @@ namespace RISE
 						{ auto& p = P(); p.name = "num_frames";    p.kind = ValueKind::UInt;   p.description = "Number of frames to render"; p.defaultValueHint = "30"; }
 						{ auto& p = P(); p.name = "do_fields";     p.kind = ValueKind::Bool;   p.description = "Emit interlaced fields"; p.defaultValueHint = "FALSE"; }
 						{ auto& p = P(); p.name = "invert_fields"; p.kind = ValueKind::Bool;   p.description = "Invert field order"; p.defaultValueHint = "FALSE"; }
+						{ auto& p = P(); p.name = "sample_seed";   p.kind = ValueKind::Enum;   p.enumValues = {"fixed","frame"}; p.description = "Per-frame sample pattern of renderanimation: fixed = the same pattern every frame (the steadiest noise), frame = an independent deterministic pattern per frame index"; p.defaultValueHint = "fixed"; }
+						{ auto& p = P(); p.name = "temporal_filter"; p.kind = ValueKind::Enum; p.enumValues = {"none","smooth"}; p.description = "Temporal stabilisation of denoised animation frames (needs oidn_denoise): smooth = gated average of a pixel's denoised frames while its surface and light hold still"; p.defaultValueHint = "none"; }
+						{ auto& p = P(); p.name = "temporal_frames"; p.kind = ValueKind::UInt; p.description = "Most frames a pixel's temporal history averages"; p.defaultValueHint = "8"; }
+						{ auto& p = P(); p.name = "temporal_tolerance"; p.kind = ValueKind::Double; p.description = "Relative luminance change at which the temporal history starts to be distrusted (the per-pixel threshold adapts to the measured noise, up to 4x)"; p.defaultValueHint = "0.1"; }
 						return cd;
 					}();
 					return d;

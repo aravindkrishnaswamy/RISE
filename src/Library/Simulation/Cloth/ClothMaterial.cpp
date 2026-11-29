@@ -41,6 +41,13 @@ const std::vector<Material>& BuiltInMaterials()
 		Make("denim-twill",                 0.33,  8000.0, 5000.0, 150.0, 0.20, 8.0e-5, 5.0e-5, 0.05, 2.0e-4),
 		Make("silk-lightweight",            0.07,  800.0,  600.0,  10.0, 0.20, 2.0e-6, 1.5e-6, 0.05, 2.0e-4),
 		Make("polyester-knit",              0.18,  150.0,  100.0,  5.0,  0.30, 4.0e-6, 3.0e-6, 0.05, 2.0e-4),
+		// m3a.9: a heavy silk satin (about 30-32 momme charmeuse) for a drape that swings: twice
+		// silk-lightweight's mass, bending 3e-6 / 2.5e-6 N m (about 0.03 gf cm^2/cm, the KES range of silk
+		// satins; from memory, not checked); stretch and shear as silk-lightweight (a satin's long floats
+		// and crimp keep it about as extensible per width as the lighter plain silk; the drape's membrane
+		// strain under its own weight is under 0.2% either way, and a stiffer membrane made the gathered
+		// start of a showcase drape fail its first Newton solve).
+		Make("silk-charmeuse",              0.14,  800.0,  600.0,  10.0, 0.20, 3.0e-6, 2.5e-6, 0.05, 2.0e-4),
 	};
 	return records;
 }

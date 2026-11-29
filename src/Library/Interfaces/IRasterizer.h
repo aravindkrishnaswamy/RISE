@@ -24,6 +24,7 @@
 #include "IEnumCallback.h"
 #include "IProgressCallback.h"
 #include "IRenderPreparationController.h"
+#include "../Utilities/AnimationTemporalConfig.h"
 
 namespace RISE
 {
@@ -248,6 +249,14 @@ namespace RISE
 		//! rasterizer) ignore this setting.
 		virtual void SetTransparentBackground( bool ) {}
 		virtual bool GetTransparentBackground() const { return false; }
+
+		//! Hands the rasterizer the animation's temporal settings (per-frame
+		//! sample-pattern policy, optional temporal stabilisation; see
+		//! Utilities/AnimationTemporalConfig.h).  The Job calls it before
+		//! every animation render; still renders never read it.  Defaulted +
+		//! declared last -> ABI-stable; rasterizers that do not render
+		//! animations through PixelBasedRasterizerHelper ignore it.
+		virtual void SetAnimationTemporalConfig( const AnimationTemporalConfig& ) {}
 
 	};
 

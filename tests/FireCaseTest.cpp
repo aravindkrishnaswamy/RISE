@@ -305,6 +305,52 @@ int main(int argc,char** argv)
 		Check(!FireCase::BuildMethaneV1(badFloor,fuel,{fuel.RecordId()},refused,error),
 			"r270 floor emissivity outside (0,1] is refused");
 	}
+	// The sustained ignition pilot (scene option pilot_duration): identity-bearing, labelled
+	// non-predictive in the record, and on past the canonical one-flow-through end.
+	Check(!record.authored.hasPilotDurationMultiplier&&record.derived.pilotDurationMultiplier==1.0,
+		"an unauthored pilot duration keeps the canonical one-flow-through pilot");
+	{
+		FireCase::AuthoredV1 pilotCase=authored; pilotCase.hasPilotDurationMultiplier=true;
+		pilotCase.pilotDurationMultiplier=3.0; FireCase::RecordV1 sustained,sustainedParsed;
+		Check(FireCase::BuildMethaneV1(pilotCase,fuel,{fuel.RecordId()},sustained,error) &&
+			sustained.derived.pilotDurationMultiplier==3.0 &&
+			sustained.caseRecordId!=record.caseRecordId &&
+			sustained.derived.perturbationDigest==record.derived.perturbationDigest &&
+			sustained.derived.nx==record.derived.nx && sustained.derived.nz==record.derived.nz &&
+			sustained.derived.flowThroughTimeS==record.derived.flowThroughTimeS,
+			"a sustained pilot is identity-bearing and changes nothing else of the case");
+		Check(FireCase::ValidateMethaneEnvelopeV1(sustained.envelopeBytes,fuel,sustainedParsed,error) &&
+			sustainedParsed.caseRecordId==sustained.caseRecordId &&
+			sustainedParsed.authored.hasPilotDurationMultiplier &&
+			sustainedParsed.authored.pilotDurationMultiplier==3.0,
+			"a sustained pilot round-trips through the methane envelope");
+		RISECBOR64::Value sustainedEnvelope;
+		const RISECBOR64::Value* label=nullptr;
+		if(RISECBOR64::DecodeCanonical(sustained.envelopeBytes,sustainedEnvelope,&error)) {
+			const RISECBOR64::Value* p=sustainedEnvelope.Find("payload");
+			const RISECBOR64::Value* d=p?p->Find("derived"):nullptr;
+			const RISECBOR64::Value* s=d?d->Find("sustained_pilot"):nullptr;
+			label=s?s->Find("record_class"):nullptr;
+		}
+		Check(label&&label->GetType()==RISECBOR64::Value::Text&&label->GetText()=="SYNTHETIC_NON_PREDICTIVE",
+			"the sustained pilot is labelled SYNTHETIC_NON_PREDICTIVE in the case record");
+		const double tFt=record.derived.flowThroughTimeS;
+		double held=0.0,canonical=-1.0,ended=-1.0;
+		Check(FireCase::EvaluatePilotSetpointTemperatureK(sustained.derived,true,1.5*tFt,1.5*tFt+0.001,held,error)&&
+			held==sustained.derived.pilotSetpointTemperatureK&&
+			FireCase::EvaluatePilotSetpointTemperatureK(record.derived,true,1.5*tFt,1.5*tFt+0.001,canonical,error)&&
+			canonical==0.0&&
+			FireCase::EvaluatePilotSetpointTemperatureK(sustained.derived,true,3.0*tFt,3.0*tFt,ended,error)&&
+			ended==0.0,
+			"the sustained pilot holds its 900 K setpoint at 1.5 flow-through times (the canonical one is off) and "
+			"ends at its authored multiple");
+		for(const double invalid:{1.0,0.5,16.5}){
+			FireCase::AuthoredV1 badPilot=authored; badPilot.hasPilotDurationMultiplier=true;
+			badPilot.pilotDurationMultiplier=invalid; FireCase::RecordV1 refused;
+			Check(!FireCase::BuildMethaneV1(badPilot,fuel,{fuel.RecordId()},refused,error),
+				"a pilot duration outside (1,16] is refused");
+		}
+	}
 	FireCase::AuthoredV1 patchCase=authored;
 	patchCase.sourceKind="patch"; patchCase.patchXM=0.03; patchCase.patchZM=0.02;
 	patchCase.poolDiameterM=0.0; patchCase.intensityKind="mass_flux";

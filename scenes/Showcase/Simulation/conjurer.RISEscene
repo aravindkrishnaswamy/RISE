@@ -108,13 +108,7 @@ cloth_simulation
 	pin				u1v0
 	pin				u0v1
 	pin				u1v1
-	material		silk-lightweight
-	material_name	silk-charmeuse
-	material_source	scene override: a heavy silk satin, about 32 momme; bending in the Kawabata range for satin
-	material_density	0.14
-	material_bend_warp	3e-6
-	material_bend_weft	2.5e-6
-	drag_coefficient	1.0
+	material		silk-charmeuse	# a heavy silk satin (0.14 kg/m^2), in still air (cloth.shell's default drag)
 	substeps		16
 	newton_iterations	100
 	self_collision	TRUE

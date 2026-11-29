@@ -32,6 +32,15 @@ themselves.
 > insert them, and their ledger rows close won't-fix.  Removal is on hold (owner ruling).
 > Use PT / BDPT / VCM / auto.  Tiers: [SCENE_CONVENTIONS.md](SCENE_CONVENTIONS.md) §11.4;
 > rulings: [LEGACY_DEPRECATION_ASSESSMENT.md](LEGACY_DEPRECATION_ASSESSMENT.md) §13.
+>
+> **Agent rasterizer policy (2026-11-28):** the in-app AI agent (chat and MCP) may insert
+> only `pathtracing_pel_rasterizer`, `pathtracing_spectral_rasterizer`, `vcm_pel_rasterizer`,
+> `vcm_spectral_rasterizer` and `hyperspectral_radiometric_rasterizer` (owner decision; the
+> last is a specialised HyLIoS fixed-wavelength measurement tool whose strict preflight
+> refuses unsuitable scenes, which the agent reports to the user rather than working around).
+> The other eight (BDPT, MLT, auto, the two frozen pixel rasterizers) are user-selected only;
+> a scene that already contains one stays fully editable.  Source of truth:
+> `kAgentAllowedRasterizers_` / `kAgentBlockedRasterizers_` in `src/Library/Agent/AgentSession.cpp`.
 
 ## 1. Two render pipelines
 
@@ -515,6 +524,137 @@ expression, aperture area and all having cancelled.
 No MIS heuristic changed: BDPT is still power-2, VCM still balance
 (see [MIS_HEURISTICS.md](MIS_HEURISTICS.md), and do not propose
 "fixing" that asymmetry).
+
+## 6.2 Animation frames: sample patterns, denoising and temporal stability
+
+What `renderanimation` does to make a sequence of frames steady, what it measured, and how to
+set it up.  Measured on the simulation showcase's `unveiling` (crimson silk over a dispersive
+crystal orb, 960 x 540, `pathtracing_pel_rasterizer`, 64 spp, OIDN on, 2026-11-28).
+
+**What a frame gets.**  Each animation frame is rendered and denoised on its own: OIDN `RT`,
+HDR (before the output's tone mapping), beauty + first-hit albedo + normal accumulated inline
+over the frame's samples (`cleanAux`; `oidn_prefilter accurate` prefilters them),
+`oidn_quality auto` (BALANCED here), Metal on Apple Silicon.  OIDN has no temporal mode: the
+vendored 2.4.1 README says of `RT` that "it is *not* temporally stable"
+([OIDN.md](OIDN.md), OIDN-P3-2).
+
+**Sample patterns (`animation_options sample_seed`).**  Before 2026-11-28 an animation frame
+drew its path dimensions from a per-pixel (Z)Sobol scramble that was the same every frame and
+its sub-pixel positions from a libc `rand()` stream seeded by the wall clock: partly fixed,
+partly random, and not reproducible.  Now every frame's pattern is a deterministic function of
+the frame index (`RuntimeContext::sampleSeedSalt`, folded into the per-pixel seed by
+`TemporalSampleSeed` in PT, BDPT and VCM, Pel and spectral NM/HWSS, and the VCM light pass;
+tile seeds from `PixelBasedRasterizerHelper::NextTileSeedBase`):
+
+- `fixed` (default): the same pattern every frame.  A still part of the frame renders
+  bit-identically from frame to frame (no flicker at all); noise on moving surfaces stays put on
+  the screen while the surface moves under it.
+- `frame`: an independent pattern per frame index.  Every frame's noise is new.
+
+Stills (`render`) keep the salt 0, i.e. exactly their old samples.  The frozen pixel
+rasterizers take the deterministic tile seeds but no salt (their path dimensions stay fixed
+per pixel, as before); MLT and the hyperspectral radiometric rasterizer keep their own
+seeding.  Statistical tests that salt replicates through `SobolSamplerTestHooks::ValueSalt`
+get independent animation replicates (the salt also enters the frame's tile seeds).
+
+**Temporal stabilisation (`temporal_filter smooth`).**  `TemporalStabilizer`
+(`src/Library/Rendering/TemporalStabilizer.h`) averages each pixel's denoised frames while the
+pixel shows the same surface in the same light: a geometry gate (first-hit albedo / normal
+agree with the previous frame, eroded 3x3) and a colour gate (the frame's own denoised value
+against the history's output over 5x5 boxes, within a per-pixel tolerance that follows the
+pixel's measured frame-to-frame noise: 2.5 sigma clamped to [`temporal_tolerance`, 4x]); at
+most `temporal_frames` (8) frames.  No reprojection: it steadies what stands still in screen
+space and leaves what moves to the single-frame result.  Animation only (off for `render`,
+for fields and for region renders); needs `oidn_denoise`.  Cost: one image pass per frame
+(tens of ms at 960 x 540).  The history lives for one `renderanimation`: a full-range render
+is deterministic (B2 in `tests/TemporalStabilizerTest.cpp`), `renderanimation N` renders
+frame N without history.
+
+**Measurements.**  Metric: per-pixel change of the displayed 8-bit luma, as a sigma
+(RMS frame-to-frame difference / sqrt 2), on the silk and on the background separately
+(masks with a 3-px band at edges excluded).  "Static" = one frame rendered repeatedly (pure
+rendering flicker, no motion); "drape" = frames 38-54, silk nearly at rest on the orb.
+
+| Method | Cost / frame | Silk | Background | Artefacts |
+|---|---|---|---|---|
+| Before (64 spp, old seeding), static repeats | 13.9 s | 2.65 | 0.35 | |
+| Before, drape (frames 25-52 of the old movie) | 13.9 s | 3.00 | 0.45 | |
+| 256 spp, static repeats | 50 s | 2.68 | 0.36 | |
+| 1024 spp, static repeats | 204 s | 2.32 | 0.31 | |
+| 64 spp, `oidn_quality high` / `oidn_prefilter accurate` / no blue-noise, static | 14 s | 2.84 / 2.51 / 2.62 | 0.44 / 0.44 / 0.52 | |
+| 64 spp, `indirect_clamp` 10 / 3 / 1, static | 13 s | 2.53 / 2.58 / 2.58 | 0.37 / 0.34 / 0.37 | |
+| `sample_seed frame`, no filter: static / drape | 13 s | 4.26 / 4.11 | 0.69 / 0.65 | the most flicker |
+| `sample_seed fixed`, no filter: static / drape | 13 s | 0 / 2.29 | 0 / 0.15 | noise fixed to the screen on moving silk |
+| `frame` + `smooth` (tolerance 0.1): static / drape | 13 s | 2.38 / 2.59 | 0.47 / 0.41 | none seen |
+| `frame` + `smooth` (tolerance 0.25): static / drape | 13 s | 1.08 / 1.79 | 0.14 / 0.22 | slight softening of fold detail while the silk slides |
+| `frame` + noisy-radiance accumulation before OIDN (tolerance 0.25), static | 13 s | 1.43 | 0.19 | (dropped: OIDN still blotches each new frame's bright paths) |
+| **`fixed` + `smooth` (tolerance 0.1): drape** | 13 s | **1.37** | **0.09** | none seen; the shipped showcase setting |
+| ffmpeg on the old movie, drape: `hqdn3d=0:0:6:6` / `atadenoise` / `tmedian=radius=2` | -- | 2.48 / 2.78 / 0.93 | 0.41 / 0.42 / 0.17 | comparison only, not renderer features; the 5-frame median also halves the lift's real motion (silk 2.6 vs 5.5): judder and smeared highlights |
+
+Findings: (1) the flicker is the denoiser's residual, not the simulation: on the drape, 78 % of
+the silk's frame-to-frame variance is there when the same frame is re-rendered; (2) samples
+buy almost nothing -- 16x the samples (1024 spp, 15x the time) lowers it by 12 %; the error is
+dominated by rare, bright paths (the key light through the dispersive orb, satin glints) that
+OIDN spreads into blotches, and neither OIDN settings nor clamps change that; (3) the sample
+pattern matters most: the old half-fixed pattern was already steadier than independent
+patterns, and a fully fixed one removes the flicker from everything that stands still;
+(4) averaging the denoised frames removes most of what is left on slowly moving surfaces.
+During the lift (frames 54-74) motion dominates the metric (silk 6.2 before, 5.2 with `fixed` +
+`smooth`) and the geometry gate keeps the moving silk sharp (no trails seen at 0.1 or 0.25).
+
+**On the whole movie** (`unveiling`, 151 frames, 960 x 540, 64 spp, `fixed` + `smooth`; the same
+metric, old movie vs new): drape frames 25-52 silk 3.00 -> 1.41, background 0.45 -> 0.16;
+frames 38-54 silk 2.86 -> 0.95, background 0.42 -> 0.08; the lift (54-74, motion-dominated)
+silk 5.55 -> 5.10; the last second (120-150, the silk still rising with the rod) 9.70 -> 9.15.
+Render time 14.3 s per frame (36 min, while other jobs ran), as before.
+`rendered/showcase/movies/unveiling_stable.mp4`; before | after:
+`unveiling_stable_vs_previous.mp4`; their frame-to-frame differences x6:
+`unveiling_flicker_vs_previous.mp4`.  The same at 1920 x 1080: `unveiling_1080.mp4`, 53 s per
+frame (2 h 14 min for 151 frames).
+
+**Guidance.**
+
+- Animations: `animation_options { ... temporal_filter smooth }` (`sample_seed fixed` is the
+  default).  `scripts/simulation_showcase.sh ... animation` does this for the showcase.
+- Keep 64 spp for 960 x 540 previews; more samples are not the cure for denoiser shimmer.
+- `temporal_tolerance` (default 0.1): larger steadies more and lets slow lighting changes lag up
+  to `temporal_frames` frames; with `sample_seed frame` use about 0.25.
+- `sample_seed frame` when the noise must not stick to the screen (a moving camera with
+  large uniform surfaces) or when averaged frames should also converge (it trades steadiness
+  for an error that falls with the frames averaged).
+- Expect: static surfaces rock steady; slowly moving cloth steady; fast motion (a cloth being
+  pulled away) still shows single-frame noise, which motion masks.
+
+### Designed, not built: motion-vector reprojection
+
+`temporal_filter` reuses a pixel's history only where the pixel still shows the same thing in
+screen space.  Anything that moves -- the camera, a keyframed object, a simulated mesh -- closes
+the geometry gate and renders from its own frame.  The full solution reprojects the history
+along screen-space motion vectors (the TAA / SVGF scheme), so a moving surface keeps its
+history too:
+
+1. **Motion AOV** (2 floats per pixel, `AOVBuffers` plane `motion`, planned only when a temporal
+   filter is on).  At the primary hit each integrator's inline AOV hook (the one that already
+   records albedo / normal for OIDN, in PT / BDPT / VCM, Pel / NM / HWSS) records the hit's
+   object and object-space position (meshes: triangle index + barycentrics).
+2. **Previous-frame position.**  Keyframed objects and cameras: evaluate the element's transform
+   at `t - 1/fps` through the animator without reposing the scene (a const
+   `EvaluateTransformAtTime` query per element; the camera's previous view-projection likewise).
+   Simulated meshes: `SimulatedMeshGeometry` keeps the previous cache frame's vertex positions
+   resident next to the current ones (the cache already stores every frame), so the previous
+   position of a hit is the same triangle and barycentrics on the previous frame's vertices.
+   Project with the previous camera; the motion vector is the screen-space difference.
+3. **Reprojection** in `TemporalStabilizer`: fetch the history (colour, count, guides) bilinearly
+   at `p - motion`, run the same geometry gate against the *reprojected* guides (plus a depth
+   test for disocclusion) and the same colour gate; out-of-frame lookups start fresh.
+4. **Tests**: a translating textured quad (history survives the motion, no smear at the
+   disocclusion edge), a rotating camera, a simulated-mesh case from a tiny cloth cache.
+
+Effort: about 5-7 days (AOV plane and integrator hooks 1 day; previous-pose queries for
+keyframed elements and the camera 1-1.5 days; previous-frame vertices for simulated meshes
+1-2 days; bilinear reprojection and disocclusion in the stabilizer 0.5-1 day; tests and the
+three wavelength variants 1-1.5 days).  Static-camera scenes like the simulation showcase gain
+on the moving cloth itself; the still parts of the frame already gain today.
 
 ## 7. Known limitations
 

@@ -45,6 +45,7 @@ cloth_simulation
 	origin			0.84 1.14 2.29
 	pin				u0
 	pin				u1
+	drag_coefficient	0		# the air is the plume's: aerodynamic_drag takes the drag on the velocity relative to the gas (cloth.shell m3a.9's still-air default would count it twice)
 	port_source		surface_load from fire.volume via aerodynamic_drag temperature_channel=temperature time_offset 10.466
 }
 

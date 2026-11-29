@@ -669,6 +669,18 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 			continue;
 		}
 		m.coupled = true;
+		// cloth.shell m3a.9 is in still air by default; aerodynamic_drag already takes the drag on the
+		// velocity relative to the gas, so with both the air is counted twice.
+		for (const Link* l : into) {
+			if (l->to != mi || l->c.adapter != AerodynamicDragAdapterId) continue;
+			const V* drag = m.description.effectiveParameters.Find("drag_coefficient");
+			if (drag && drag->GetType() == V::Float64 && drag->GetFloat() > 0) {
+				m.description.notes.push_back("air counted twice: " + m.name + " has its own still-air drag (drag_coefficient) "
+					"and is loaded through aerodynamic_drag, which takes the drag on the velocity relative to the gas; "
+					"set drag_coefficient 0");
+				break;
+			}
+		}
 		std::vector<std::string> bases;
 		for (std::size_t k : closure) bases.push_back(members_[k]->name + ":" + members_[k]->baseIdentity);
 		std::sort(bases.begin(), bases.end());

@@ -37,7 +37,9 @@ namespace RISE
 		// Test-only hooks (read once at SobolSampler construction; set only
 		// between renders):
 		//   ValueSalt   - XORed into the value-side Owen scramble seed for
-		//                 independent randomized-QMC replicates.
+		//                 independent randomized-QMC replicates (animation
+		//                 frames also fold it into their deterministic tile
+		//                 seeds, PixelBasedRasterizerHelper::RasterizeSceneAnimation).
 		//   Independent - Replaces draws with stateful splitmix64 while
 		//                 preserving stream/dimension bookkeeping.
 		struct SobolSamplerTestHooks

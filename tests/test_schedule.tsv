@@ -54,7 +54,7 @@ BidirectionalTextureFootprintParityTest	wide:7	18	128x96 renders (PT 64 spp, BDP
 BlenderBridgeViewportTest	pool	115	Interactive viewport session render/serialization suite (measured ~115 s on Windows)
 BuildParityTest	pool	6	Cross-platform build-project parity, PCH, and Win32 portability scan
 CallbackOutputRenderScopeTest	wide:5	2	4.7 cores (measured)
-ClothSuiteTest	pool	122	one core (M9: analytic bodies two-way coupled to cloth with body-body contact; implicit Gauss-Seidel sub-iterations)
+ClothSuiteTest	pool	137	one core (M9 rigid coupling 90 + solver 7 + validation 40; m3a.9 added the air-drag cases and a fifth material record)
 CompositeEnergyConservationTest	pool	8
 CstDeriveAndResolverSuiteTest	pool	22
 DoubleSidedEmitterTest	pool	5

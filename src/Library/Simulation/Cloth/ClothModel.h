@@ -228,6 +228,15 @@ struct BarrierSettings {
 	double selfFriction = 0.3;       // Coulomb coefficient between cloth layers (self-collision)
 };
 
+// m3a.9: the cloth solver's default air (cloth_simulation's drag_coefficient and air_density).
+// C_d of a thin flat plate broadside to the flow at the Reynolds numbers of cloth (1e3-1e5),
+// where separation is fixed at the sharp edges: 1.17-1.18 square or disc, rising to about 1.2
+// at aspect ratio 5 (Hoerner, Fluid-Dynamic Drag, 1965, ch. 3; from memory, not checked);
+// the aerodynamic_drag adapter's normal coefficient is the same 1.2.  rho: the ISA sea-level
+// density at 15 C and 101325 Pa.
+constexpr double StillAirDragCoefficient = 1.2;
+constexpr double StillAirDensity = 1.225;   // kg/m^3
+
 struct ModelConfig {
 	Material material;
 	V3 gravity{{0, -9.81, 0}};
@@ -239,6 +248,9 @@ struct ModelConfig {
 	double contactStiffness = 1e5;  // penalty: N/m^3 (per unit vertex area per unit depth)
 	double contactThickness = 0.002; // m: penalty offset; barrier: the cloth's distance offset xi
 	double pressure = 0;            // Pa on the front face, pushing along -normal
+	// Quadratic normal air drag against still air, -1/2 rho C_d |A_q| (v.n)|v.n| n per vertex (A_q the
+	// vertex's area vector).  0 here (a model in vacuum, as the validation cases build it); the
+	// solver's default is still air (StillAirDragCoefficient, StillAirDensity).
 	double dragCoefficient = 0, airDensity = 1.2;
 	bool damping = true;            // apply the material's Rayleigh damping
 };
@@ -425,7 +437,10 @@ private:
 		const ContactPair& blocking, double t) const;
 	bool StepRecursive(double h, Scheme scheme, const NewtonOptions& options, int depth, StepStats& stats,
 		std::string& error);
-	void ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports = true) const;
+	//! h > 0: the step the force is held over; the drag on a vertex is then limited to what stops its
+	//! normal motion in that step (m3a.9; inactive unless h rho C_d |v.n| / (2 m''_q) > 1).
+	void ExternalForce(const std::vector<double>& pos, const std::vector<double>& vel, std::vector<double>& f, bool ports = true,
+		double h = 0) const;
 	void PinTargets(double t, std::vector<double>& pos, std::vector<double>* vel) const;
 	void MaskFixed(BlockMatrix& h) const;
 

@@ -97,6 +97,27 @@ CaseResult RunPlate(const CaseSettings& settings, bool clamped);
 //! |measured - reference| (absolute, in units of the oscillation energy).
 CaseResult RunEnergyDrift(const CaseSettings& settings);
 
+// ---------------------------------------------------------------- air drag cases (m3a.9)
+//
+// Quadratic normal drag against still air (ModelConfig::dragCoefficient), the
+// material's Rayleigh damping on, no contact:
+//   flat       square sheet (0.5 m) released from rest broadside to gravity:
+//              m'' dv/dt = m'' g - rho C_d v^2 / 2 - alpha m'' v, in closed form
+//              (v -> the terminal velocity, the positive root); error = |v(T) -
+//              closed form| / terminal at T = max(1.5 s, 12 v_t / g) (`measured` v(T), `reference`
+//              the terminal velocity, `secondary` the largest tilt of a vertex
+//              normal, rad).
+//   edge       the same sheet released edge-on (gravity in its plane): the drag
+//              is along the normal only, so it falls as without air,
+//              v = g/alpha (1 - e^(-alpha t)); error = relative velocity error at
+//              T = 1 s (`secondary` the largest normal velocity, m/s).
+//   swing      a square sheet pinned along one edge, released level: `measured`
+//              the angle past vertical of the first swing, `secondary` the
+//              second's, degrees (no analytic reference; the solver tests compare
+//              it with and without air).
+CaseResult RunDragFall(const CaseSettings& settings, double dragCoefficient, double airDensity, bool edgeOn);
+CaseResult RunDragSwing(const CaseSettings& settings, double dragCoefficient, double airDensity, double duration);
+
 //! Observed order from errors at successive refinements by a factor 2.
 double ObservedOrder(double coarse, double fine);
 

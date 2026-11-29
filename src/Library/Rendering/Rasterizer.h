@@ -168,6 +168,9 @@ namespace RISE
 			OidnPrefilter							mDenoisingPrefilter;
 			bool									bTransparentBackground = false;
 
+			//! The animation's temporal settings (IRasterizer::SetAnimationTemporalConfig).
+			AnimationTemporalConfig					mAnimationTemporal;
+
 #ifdef RISE_ENABLE_OIDN
 			bool									bDenoisingEnabled;
 			OidnQuality								mDenoisingQuality;
@@ -344,6 +347,8 @@ namespace RISE
 			OidnPrefilter GetDenoisingPrefilter() const { return mDenoisingPrefilter; }
 			void SetTransparentBackground( bool enabled ) override { bTransparentBackground = enabled; }
 			bool GetTransparentBackground() const override { return bTransparentBackground; }
+			void SetAnimationTemporalConfig( const AnimationTemporalConfig& config ) override { mAnimationTemporal = config; }
+			const AnimationTemporalConfig& GetAnimationTemporalConfig() const { return mAnimationTemporal; }
 		};
 	}
 }

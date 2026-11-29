@@ -280,8 +280,9 @@ ParameterSchema Build()
 	P("self_collision", SchemaType::Bool, "FALSE", "", "Barrier self-collision (cloth-cloth contact)");
 	P("self_friction", SchemaType::Real, "0.3", "", "Coulomb friction coefficient between cloth layers (self-collision)");
 	P("pressure", SchemaType::Real, "0", "Pa", "Uniform pressure on the front face");
-	P("drag_coefficient", SchemaType::Real, "0", "", "Quadratic air drag coefficient (explicit, unvalidated)");
-	P("air_density", SchemaType::Real, "1.2", "kg/m^3", "Air density for the drag");
+	P("drag_coefficient", SchemaType::Real, "1.2", "", "Still-air drag coefficient along the normal (quadratic; 1.2: a flat "
+		"plate broadside); 0 = vacuum.  Set 0 when a coupling (aerodynamic_drag) supplies the air");
+	P("air_density", SchemaType::Real, "1.225", "kg/m^3", "Air density for the drag (1.225: sea-level standard atmosphere, 15 C)");
 	P("damping", SchemaType::Bool, "TRUE", "", "Rayleigh damping from the material record");
 	{ auto& p = P("newton_tolerance", SchemaType::Real, "0.001", "", "Newton residual tolerance"); p.modeDefaults = "interactive: 0.01"; }
 	{ auto& p = P("newton_iterations", SchemaType::Count, "50", "", "Newton iteration limit"); range(p, 1, 1000); p.modeDefaults = "interactive: 3"; }
@@ -299,7 +300,8 @@ ParameterSchema Build()
 		return f;
 	};
 	{ auto& f = F("material", SchemaChunkField::Kind::Text, false, "Built-in material record (the base for any material_* override)");
-	  f.defaultText = "cotton-plain-weave"; f.values = {"cotton-plain-weave", "denim-twill", "silk-lightweight", "polyester-knit"}; }
+	  f.defaultText = "cotton-plain-weave"; f.values = {"cotton-plain-weave", "denim-twill", "silk-lightweight", "polyester-knit",
+	  "silk-charmeuse"}; }
 	F("material_name", SchemaChunkField::Kind::Text, false, "Material override: record name (default: base + \" (modified)\")");
 	F("material_source", SchemaChunkField::Kind::Text, false, "Material override: where the numbers come from");
 	F("material_density", SchemaChunkField::Kind::Text, false, "Material override: areal density, kg/m^2");

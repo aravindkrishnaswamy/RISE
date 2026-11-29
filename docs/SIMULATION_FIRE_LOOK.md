@@ -1,6 +1,6 @@
 # Fire look options (soot settings for the showcase fire)
 
-Last updated 2026-11-27. Owner remark that started it: "The fire seems too blue". A methane flame with soot off has
+Last updated 2026-11-28 (sustained pilot, last section). Owner remark that started it: "The fire seems too blue". A methane flame with soot off has
 only the blue chemistry light. Soot is already in the solver and renderer but is off by default. These are look
 proofs of soot settings, made so a look can be chosen from pictures. No source, scene or test changed. Fire solver
 version 4 (uncommitted working tree on `simulation-liquid`, `cc746ac42` + diff), binaries copied once at 20:30
@@ -364,7 +364,8 @@ Ranked by cost.
      - So at tier 6, early in the window, it makes the flame slightly shorter and steadier.
    - The r272 gain is measured only at tier 8, over 10.5–25 s, and with the floor on. Before relying on it for
      `hearth`, bake one tier-8 fast window (about 75–90 min) and check the 1–4.5 s heights. Not run here.
-3. **Solver option: let the pilot run longer.** Small code, owner decision, labelled non-physical.
+3. **Solver option: let the pilot run longer.** Small code, owner decision, labelled non-physical. **Done
+   2026-11-28 as `pilot_duration`; see "Sustained pilot" below.**
    - The look the owner liked is the pilot flame. A scene parameter such as `pilot_duration_multiplier` (default 1)
      would keep it for the whole window.
    - The change is a few lines: a new `FireSolver` option feeding `d.pilotDurationMultiplier` in `FireCase.cpp`
@@ -401,3 +402,144 @@ Ranked by cost.
 - Boundary mass fluxes from frames use ρ = ρ∞·300/T, with ambient molar mass. The checkpoint values use exact density
   and agree to a few per cent.
 - The real-fire pulsing range (0.4–1 m) is the coordinator's figure, not measured here.
+
+## Sustained pilot (`pilot_duration`)
+
+Added 2026-11-28. Owner decision: "Yes I think we do want a sustained tall flame beyond the one second pilot phase".
+Route A of the options above, implemented; route B scoped at the end of this section.
+
+**The option.** `fire_simulation` parameter `pilot_duration`: the ignition pilot's length in flow-through times,
+1 < x ≤ 16 (1 = 2.106 s, the certified case; 16 = 33.7 s, past the 25.2 s case target, i.e. "the whole window").
+Unset = today's pilot. It feeds `FireCase` `pilotDurationMultiplier`; the ring, the 900 K setpoint and the ramp are
+unchanged.
+
+**What the pilot is, and how it is labelled.** The pilot is the ring of floor-layer cells just outside the burner
+(radius D/2 to D/2 + 2 dx, about 8 cm wide at tier 6), whose gas the source step lifts to 900 K every step (heat in
+only; a cell already hotter gets none). It is not a burner feature. A real burner's lip does warm up, but it gives
+the entrained air well under a kilowatt, and a real pilot flame is a few per cent of the fire. This one heats every
+parcel of entrained air crossing the ring to 900 K. The source ledger (new in the progress detail) measures **15.3 kW
+at tier 6 (13.5–16.6 kW), 46–48% of the fire's own 32 kW of heat release**, the same in the pilot phase and over
+2.5–6 s (18 kW, 60%, while the flame is still lighting at 0.5–1.0 s). That confirms the diagnosis's 12–16 kW
+estimate. It is a numerical ignition aid kept on. So:
+
+- The case record carries it: authored `pilot_duration_multiplier_t_ft`, derived `sustained_pilot` with
+  `record_class` `SYNTHETIC_NON_PREDICTIVE` (like the chemistry light). Every value is its own case ID and its own
+  cache key; the cache stays preview fidelity.
+- `Configure` adds a `SYNTHETIC_NON_PREDICTIVE` note saying it is not the certified 33 kW case and not a
+  prediction; the progress detail (and the last line a `rise-sim` bake prints) reports the pilot's heat in kW, as a
+  share of the fire's heat release, and the energy so far, "not from the fuel".
+- Certified mode **allows** it: "certified" is the integrator's bit-reproducibility (r274), which still holds, and
+  the different case ID keeps it from ever being mistaken for the certified case's evidence. It is refused with
+  `inert_plume` (no pilot) and for the r244/r246 domain studies (case-side).
+- Not a legacy default: `RISE_FIRE_PILOT_DURATION` only carries the value from `Configure` to the library; set in
+  the environment it changes nothing (a scene that leaves the option out is never changed by the environment).
+- Rim temperature was not made a parameter (not needed for the look).
+
+**Defaults unchanged, proved.** The option enters the key only when set (schema completion and `Configure` leave it
+out unset). `SimulationSceneTest` J's pinned fire keys hold (`6d51da16…` base, `b3a96f73…` options); a tier-6
+certified 2-frame window baked with the build before and after the change has the same case ID (`b61385e5…`) and
+byte-identical frames (native `.frame` and legacy VDBs; the manifests differ only in the producer build and
+executable records). `FireCase.cpp` keeps its fast-math, non-LTO flags; the new code sits in out-of-line helpers
+like the r270 floor's, and the r57 source-pattern digest is unchanged (`FireCaseTest`). Mirrors regenerated
+(`FireCase` digests), both `--check`s pass.
+
+**What it gives (task measurement).** Tier 6, Metal, fast mode, soot variant C (`methane_soot_yield 0.1`,
+`soot_radiative_fraction_cap 0.45`, `soot_self_absorption 1`) plus `pilot_duration 16`, fire time 0.0625–6.0 s,
+frames every 1/16 s (`SP`). Bake: **50.8 min**, 3655 steps, **no retries or step halvings**
+(`hard_bound_retries=0`, `physical_projection_retries=0`, empty retry trajectory), 1.45 GB RSS, case ID
+`d6081c2a…`. Frame statistics with the diagnosis tools (`fdiag`, `stats.py`, `vdbstat`); light is the 99.9th-percentile
+pixel of the spectral render at 960×540, 64 spp.
+
+| Window | Peak T (K) | Gas > 1300 K (L) | Heat release (kW) | H99 (m) | 1300 K tip mean / sd / p10–p90 / range (m) | Puffing (H99 periodogram, 1–6 Hz) | Light (p99.9) |
+|---|---|---|---|---|---|---|---|
+| C, pilot phase 1.0–2.0 s (look study) | 1822 | 8.2 | 32.9 | 0.83 | 0.68 / 0.16 / 0.53–0.87 / — | 3.8 Hz, share 0.30 | 0.195 (1.5 s) |
+| C, settled 2.5–3.0 s (look study) | 1588 | 3.2 | 29.7 | 0.68 | 0.35 / 0.07 / 0.29–0.45 / — | — (window too short) | 0.024 (3.0 s) |
+| **SP, pilot phase 1.0–2.0 s** | 1810 | 8.2 | 32.8 | 0.82 | 0.65 / 0.16 / 0.51–0.79 / 0.33–1.06 | 3.8 Hz, 0.30 | 0.23 (1.5 s) |
+| **SP, sustained 2.5–6.0 s** | **1859** | **7.7** | 30.7 | 0.80 | **0.57 / 0.09 / 0.47–0.67 / 0.41–0.86** | 2.5 Hz, 0.20 (0.37–0.40 in 1.5–2 s sub-windows) | **0.28–0.65** (2.5–5.5 s) |
+| SP, 2.5–4.0 s / 4.0–6.0 s | 1855 / 1860 | 7.6 / 7.7 | 30.6 / 30.7 | 0.82 / 0.79 | 0.60 / 0.10, 0.56 / 0.08 | 2.6 / 2.4 Hz | — |
+
+(The C rows are recomputed from the look study's frames with the same tools; the soot-free T6 of §1 has a hotter,
+livelier pilot phase: 2042 K, tip sd 0.25 m.)
+
+- **The hot, bright flame holds.** Peak temperature (1859 K) and hot gas (7.7 L) stay at the pilot phase's level for
+  the whole 2.5–6 s, with no drift between 2.5–4 and 4–6 s; the settled no-pilot flame is 1588 K and 3.2 L. As a light
+  source it is 12–28 times the settled C flame and 1.4–3 times its own pilot phase (the base burns brighter).
+- **It is not the start-up's tallest, liveliest flame.** Once the starting plume has left (about 2.3 s) the 1300 K tip
+  drops from 0.65 to 0.57 m mean, and its spread halves (sd 0.16 → 0.09 m; range 0.41–0.86 against 0.33–1.06). The
+  detached tongues of the 1.0–2.0 s frames are gone; the flame is a bright, bushy 0.4–0.6 m body with a puffing tip at
+  about 2.5 Hz (the correlation's 2.7 Hz), steadier than the start-up but about a third livelier than settled
+  (sd 0.09 against 0.07 m in C; 0.09 in the soot-free settled flame). Image height above 3% of the frame's peak is
+  0.31–0.40 m against 0.61 m at 1.5 s, because the base brightens. So part of the pilot phase's height and flicker was
+  the starting plume, not the pilot.
+- **No accumulation or runaway.** Soot carbon below 0.8 m stays at about 9 mg from 1.5 to 6 s; the column above 1.6 m
+  peaks at about 38 mg at 2.5 s and then falls slowly to 26 mg as smoke leaves the top. Heat release holds at 30–34 kW; the pilot at
+  13.5–16.3 kW with no trend.
+- **Stable.** No retries, no step halvings, no refusal over 3655 steps; cost per step as the look study's C.
+- Not run: the same without soot radiation coupling (G plus the pilot); a tier-8 check.
+
+**Images** (`rendered/fire_look/sustained/`, git-ignored): `SP_y0.10_cap0.45_sa1_pilot16_t{1.5,2.5,3.5,4.5,5.5}_spectral_ev3.0_common.png`
+(the look study's camera and set, common EV 3), linear EXRs in `raw/`, and `sustained_contact_sheet.png`: the
+sustained strip above C's own strip (1.5, 2.5, 3.0 s) at the same exposure. Scene and scripts:
+`/Volumes/SSD/claude-tmp/firepilot-scratch/` (scratch).
+
+**Verdict for the look.** The sustained pilot keeps the bright, hot, yellow flame that disappears at 2.1 s without
+it, steadily for at least 4 s, at no extra cost. It does not keep the start-up's 0.5–1.1 m tongues: those need the
+starting plume as well. For `hearth` that is enough to replace the quarter-speed slow motion with a real-time shot:
+the scene now uses `pilot_duration 16` and fire time 2.5-6.5 s (proof baked at tier 6: 49 min, no retries; five proof
+frames show the bright flame throughout). Its pennant, laid out for the start-up plume, folds over its rod in the
+steady plume and hangs limp from about 4.5 s: a cloth set-up question, open (SIMULATION_SHOWCASE.md "hearth").
+
+### Route B scoped: certifying a larger fire on this burner (not done)
+
+What a bigger certified fire would take, so the owner can weigh it against the sustained pilot. Grid numbers are
+the case rules (`FireCase::BuildMethaneV1`: D* = (Q / (ρ c_p T √g))^0.4, dx = D*/tier, lateral 7D, height 5 L_f);
+costs are scaled from measured runs and are **estimates**.
+
+| Case | Heskestad L_f | D* | Tier 6 grid (D/dx) | Tier 8 grid (D/dx) | t_ft | Case target |
+|---|---|---|---|---|---|---|
+| 33 kW (certified) | 0.65 m | 0.245 m | 52×52×80 (7.4) | 69×69×106 (9.8) | 2.11 s | 25.2 s |
+| 57.5 kW | 0.88 m | 0.31 m | — | — | — | — |
+| **73 kW** | **1.00 m** | 0.336 m | 38×38×90 (5.3) | 50×50×120 (7.1) | 2.78 s | 28.5 s |
+
+- **The physical trade.** 73 kW on the 0.30 m burner is Q* ≈ 1.3 (33 kW: 0.6), fuel flux 2.2×, still a buoyant
+  pool fire; Heskestad gives a 1.0 m mean flame and the puffing stays at 1.5/√D = 2.7 Hz. A larger burner is the
+  wrong way to a taller flame: at a fixed height it needs *more* heat (a 1 m mean flame on a 0.5 m burner needs
+  about 105 kW) and gives a broader, slower-puffing (2.1 Hz) flame. A middle option is **57.5 kW**, which (from
+  memory of McCaffrey's NBSIR 79-1910 series on a 0.30 m burner: 14.4–57.5 kW, which includes today's 33 kW) is
+  the largest case with McCaffrey centreline data: a 0.88 m mean flame. Check the series before relying on it.
+- **Resolution moves the wrong way.** D* grows with Q, so at a given tier the burner gets *fewer* cells: 73 kW at
+  tier 8 resolves the burner like 33 kW at tier 6 (7.1 against 7.4 cells across). Keeping today's tier-8 burner
+  resolution needs tier 11 (about 0.8 M cells). The tier tables, the D/4 admissibility rule and the domain rules
+  carry over unchanged; the cell counts fall at equal tier.
+- **What changes in code.**
+  - The guards: `FireSolver::Configure` and the schema range (`pool_diameter_m`, `heat_release_rate_kw` are pinned
+    to 0.30 / 33), `FireRun` passes the `CapstonePoolDiameterM` / `CapstoneHeatReleaseRateKW` constants into every
+    launch, manifest and window plan (`FireRunFrames.h`, `FireRun.cpp`; 18 uses), and `FireEstimateCapabilities`
+    hard-codes the tier grids. Lifting them means a case table of admitted (D, Q) pairs, not an open range.
+  - The case record is general already (it derives any pool and HRR); new cases get new case IDs, so existing keys
+    and caches are not touched.
+  - Only-33-kW pieces to extend or leave diagnostic: McCaffrey plume stations (`EvaluateMcCaffreyPlumeStations`
+    runs only at 33 kW), the r271 inert-plume heat profile (an FDS r263 table at 33 kW, diagnostic), the r245/r246
+    study gates (tier-8/6 33 kW only, diagnostic).
+  - The ignition: the pilot is the same 900 K ring for one flow-through time (2.78 s at 73 kW). The fuel flux is
+    2.2× higher, so ignition should be quicker; `pilot_window_expired_without_ignition` would catch a failure. Needs
+    a check, not a recalibration, unless it fails.
+  - Calibration fixtures (`FireProductionCalibrationTest`, the fp64 mirror, the roundoff trace) bind the
+    production *kernels*, not the case, so they do not move; `FireCaseTest` gains pins for the new case.
+- **Validation needed for "certified"** (the bar the 33 kW case met: r251/r255/r264/r272): a from-zero certified
+  run to the case target at the final tier, with its statistics window (H99 against Heskestad 1.0 m, McCaffrey
+  centreline scaled to Q^0.4 heights, puffing 2.7 Hz, radiative fraction, no retries), and an FDS run on the same
+  grid as the reference (the r255/r263 comparisons). Plus the CPU/Metal agreement and identity checks at the new
+  case (cheap).
+- **Metal time (estimated from measured tier-8 33 kW runs: about 820 s of Metal per fire-second in fast mode,
+  `hearth` final; certified about 2.1× that, the r275 cost table; per-step cost ∝ cells, step size about 1.1× larger
+  at 73 kW).**
+  - Tier 8 at 73 kW (0.30 M cells): about 450 s/fire-s fast, 950 s/fire-s certified → the 28.5 s certified
+    validation run **≈ 7.5 h**.
+  - Tier 10 at 73 kW (0.59 M cells, burner 8.9 cells): ≈ 870 / 1,830 s per fire-s → certified window **≈ 14.5 h**.
+  - A tier-6 shakedown (ignition, stability): about 1 h.
+  - Realistic total with one repeat: **25–35 h of Metal**, plus an FDS reference run on CPU (hours, not measured
+    here), so **3–5 days elapsed** including two review rounds (case-table change, then the validation evidence).
+- **What it would not fix.** The settled flame would be about 1 m tall but just as steady: the weak near-base
+  puffing (r271 §22–§31) is a solver trait at every tier and is not a heat-release question. The sustained pilot's
+  lively 0.5–1.1 m pulsing comes from forcing the base harder; a 73 kW flame would be taller, not livelier.

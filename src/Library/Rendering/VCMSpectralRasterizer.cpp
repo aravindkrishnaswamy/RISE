@@ -201,6 +201,7 @@ void VCMSpectralRasterizer::IntegratePixel(
 		pixelSeed = SobolSequence::HashCombine(
 			static_cast<uint32_t>( x ), static_cast<uint32_t>( y ) );
 	}
+	pixelSeed = TemporalSampleSeed( pixelSeed, rc.sampleSeedSalt );
 
 	// Load persistent state from the progressive film.
 	// PBRT-v4 RGBFilm-style accumulator: XYZ throughout, deferred

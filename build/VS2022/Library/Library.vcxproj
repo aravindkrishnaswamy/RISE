@@ -418,6 +418,7 @@
     <ClCompile Include="..\..\..\src\Library\RasterImages\TIFFReader.cpp" />
     <ClCompile Include="..\..\..\src\Library\RasterImages\TIFFWriter.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\AOVBuffers.cpp" />
+    <ClCompile Include="..\..\..\src\Library\Rendering\TemporalStabilizer.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\BDPTPelRasterizer.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\BDPTRasterizerBase.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\BidirectionalRasterizerBase.cpp" />
@@ -1515,6 +1516,7 @@
     <ClInclude Include="..\..\..\src\Library\Painters\Simplex3DPainter.h" />
     <ClInclude Include="..\..\..\src\Library\Painters\Wavelet3DPainter.h" />
     <ClInclude Include="..\..\..\src\Library\Rendering\AOVBuffers.h" />
+    <ClInclude Include="..\..\..\src\Library\Rendering\TemporalStabilizer.h" />
     <ClInclude Include="..\..\..\src\Library\Rendering\AdaptiveTileSizer.h" />
     <ClInclude Include="..\..\..\src\Library\Rendering\BDPTPelRasterizer.h" />
     <ClInclude Include="..\..\..\src\Library\Rendering\BDPTRasterizerBase.h" />
@@ -1592,6 +1594,7 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\ThinFilm.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\MortonCode.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\OidnConfig.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\AnimationTemporalConfig.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\OptimalMISAccumulator.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\PSSMLTSampler.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\PathGuidingField.h" />
