@@ -62,8 +62,31 @@ FileRasterizerOutput::FileRasterizerOutput(
 	// First check to see if we should just stick stuff using a rendered subfolder from the media location
 	const bool bUseMediaFolder = options.ReadBool( "rendered_output_in_rise_media_folder", false );
 	const std::string authoredPattern = szPattern_ ? szPattern_ : "";
+	// An ABSOLUTE authored pattern names its file exactly: prefixing the
+	// media path or the output folder to it gives a wrong location -- a
+	// double-rooted path ("/media//abs/dir/name"): on POSIX it lands inside
+	// the media folder when that folder tree exists and otherwise the write
+	// fails; on Windows it is malformed ("C:\\media\\C:\\...").  The test is
+	// LEXICAL -- no std::filesystem conversion, which can throw on bytes the
+	// Windows narrow code page rejects -- and follows the platform's rule: a
+	// leading '/' on POSIX; a drive ("C:\\" or "C:/") or UNC ("\\\\server")
+	// prefix on Windows, where a root-relative "\\foo" has no drive and
+	// stays prefixed.
+	const auto isAbsolute = []( const std::string& p ) {
+#ifdef _WIN32
+		const bool drive = p.size() >= 3 && ( ( p[0] >= 'A' && p[0] <= 'Z' ) || ( p[0] >= 'a' && p[0] <= 'z' ) ) &&
+			p[1] == ':' && ( p[2] == '\\' || p[2] == '/' );
+		const bool unc = p.size() >= 2 && ( p[0] == '\\' || p[0] == '/' ) && ( p[1] == '\\' || p[1] == '/' );
+		return drive || unc;
+#else
+		return !p.empty() && p[0] == '/';
+#endif
+	};
+	const bool authoredIsAbsolute = isAbsolute( authoredPattern );
 
-	if( bUseMediaFolder ) {
+	if( authoredIsAbsolute ) {
+		// outputPattern stays empty: the pattern is used as written.
+	} else if( bUseMediaFolder ) {
 		const char* szmediapath = getenv( "RISE_MEDIA_PATH" );
 		if( szmediapath ) {
 			outputPattern = szmediapath;

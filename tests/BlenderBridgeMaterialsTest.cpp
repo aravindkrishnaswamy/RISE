@@ -256,7 +256,7 @@ void TestAbiVersionAndLayout()
 {
 	std::cout << "Test: ABI version 13 and append-only v13 coat/subsurface fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 
@@ -1039,7 +1039,7 @@ void TestAbiVersionAndCoatNormalFields()
 {
 	std::cout << "Test: ABI version 16 and preserved append-only v14 coat-normal fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 
@@ -1662,7 +1662,7 @@ void TestAbiVersionAndLayout()
 {
 	std::cout << "Test: ABI version 12 and append-only v12 sheen fields" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 
@@ -2330,7 +2330,7 @@ void TestAbiVersionAndLayout()
 	// sheen fields to `rise_blender_material`, not to any struct this
 	// file's own v9/v10/v11 checks below cover -- the version constant
 	// moves to 12, but the growth this function pins is unaffected.
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 
@@ -3394,7 +3394,7 @@ void TestAbiModelEnumerator()
 {
 	std::cout << "Test: RISE_BLENDER_MATERIAL_RANDOMWALK_SSS is a distinct v13 model value" << std::endl;
 
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( RISE_BLENDER_MATERIAL_RANDOMWALK_SSS == 4,
 		"RISE_BLENDER_MATERIAL_RANDOMWALK_SSS is appended after RISE_BLENDER_MATERIAL_PBR_METALLIC_ROUGHNESS (3)" );
 	Check( RISE_BLENDER_MATERIAL_RANDOMWALK_SSS != RISE_BLENDER_MATERIAL_LAMBERT &&
@@ -3773,7 +3773,7 @@ void CauchyReference( const double n_d, const double abbe, double& A, double& B 
 void TestAbiVersionAndLayout()
 {
 	std::cout << "Test: ABI version 18 and append-only v18 fields" << std::endl;
-	Check( RISE_BLENDER_API_VERSION == 27, "RISE_BLENDER_API_VERSION is 27" );
+	Check( RISE_BLENDER_API_VERSION == 28, "RISE_BLENDER_API_VERSION is 28" );
 	Check( rise_blender_api_version() == RISE_BLENDER_API_VERSION,
 		"rise_blender_api_version() reports the compiled-in constant" );
 	Check( offsetof( rise_blender_material, thin_film_thickness ) >

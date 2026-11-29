@@ -155,7 +155,7 @@ Per-facet headline:
   (dissolving composites/transactions/rollback/atomicity/identity-serial); lossless round-trip is
   automatic (untouched nodes shared ⇒ byte-identical serialize ⇒ no SaveEngine).
 - **F4 (UI):** `render(UiModel::Build(CST, descriptors))` — a widget per parameter dispatched on
-  each chunk's `Describe()`; adaptive for free (all 193 registered chunks get UI with zero new code);
+  each chunk's `Describe()`; adaptive for free (all 194 registered chunks get UI with zero new code);
   binding is name-path→`EditIntent`→F3's pathway; split form/source via spans; the bridge
   boundary-enum becomes generated (kills `case 5:` drift).
 - **F5 (Agent):** thin surface — one mutating verb (`propose_patch`, structured or text, both →

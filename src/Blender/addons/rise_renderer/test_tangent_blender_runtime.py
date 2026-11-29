@@ -39,6 +39,19 @@ try:run('failure');raise AssertionError('expected failure')
 except RuntimeError as e:assert 'injected' in str(e)
 finally:tangent_bake.subprocess.run=old
 assert snapshot()==original;print('RESTORATION PASS',flush=True)
+# The parent never switches the temporary bake scene's render engine: that
+# assignment runs ED_render_engine_changed, which frees every Rendered
+# viewport engine -- including a RISE viewport whose view_update is baking.
+# The child process switches it to Cycles instead (tangent_bake._run_bake).
+seen_engines=[]
+def watch(*a,**kw):
+ seen_engines.extend(sc.render.engine for sc in bpy.data.scenes if sc.name.startswith('RISE temporary tangent bake'))
+ return old(*a,**kw)
+bpy.context.scene.render.engine='BLENDER_WORKBENCH';tangent_bake.subprocess.run=watch;original=snapshot()
+try:run('engine-untouched')
+finally:tangent_bake.subprocess.run=old
+assert seen_engines and all(e=='BLENDER_WORKBENCH' for e in seen_engines),seen_engines
+assert snapshot()==original;print('ENGINE UNTOUCHED PASS',flush=True)
 
 # Exercise the same production export from an actual RenderEngine.render callback.
 class TangentContextProbe(bpy.types.RenderEngine):

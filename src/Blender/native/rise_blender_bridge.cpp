@@ -12,14 +12,25 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <limits>
 #include <stdexcept>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <RISE_API.h>
+#include <Parsers/ChunkParserRegistry.h>
+#include <Parsers/ChunkDescriptor.h>
+#include <Utilities/DiskFileWriteBuffer.h>
+#include <Utilities/MediaPathLocator.h>
 #include <Interfaces/IFunction2DManager.h>
 #include <Interfaces/IGeometryManager.h>
 #include <Interfaces/ILog.h>
@@ -42,6 +53,7 @@
 #include <Interfaces/IProgressCallback.h>
 #include <Managers/GenericManager.h>
 #include <Rendering/AOVBuffers.h>
+#include <Scene.h>
 #include <Rendering/InteractivePelRasterizer.h>
 #include <Shaders/AdvancedShaderWiring.h>
 #include <Utilities/AdaptiveSamplingConfig.h>
@@ -547,6 +559,14 @@ namespace
 		}
 	};
 
+	// ASCII-only character classes.  <cctype>'s are locale-dependent: under
+	// the UTF-8 LC_CTYPE Blender's Python sets on macOS they classify bytes
+	// 0x80-0xFF as Latin-1, which would keep half of a UTF-8 sequence and
+	// rewrite the other half.
+	inline bool ascii_space( const unsigned char c ) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; }
+	inline bool ascii_alnum( const unsigned char c ) { return ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ); }
+	inline char ascii_lower( const char c ) { return ( c >= 'A' && c <= 'Z' ) ? static_cast<char>( c - 'A' + 'a' ) : c; }
+
 	std::string normalize_progress_title( const char* raw )
 	{
 		if( !raw ) {
@@ -554,13 +574,13 @@ namespace
 		}
 		std::string s( raw );
 		size_t start = 0;
-		while( start < s.size() && std::isspace( static_cast<unsigned char>( s[start] ) ) ) {
+		while( start < s.size() && ascii_space( static_cast<unsigned char>( s[start] ) ) ) {
 			++start;
 		}
 		size_t end = s.size();
 		while( end > start ) {
 			const unsigned char ch = static_cast<unsigned char>( s[end - 1] );
-			if( std::isspace( ch ) || ch == ':' ) {
+			if( ascii_space( ch ) || ch == ':' ) {
 				--end;
 			} else {
 				break;
@@ -736,6 +756,22 @@ namespace
 		}
 	};
 
+#ifdef RISE_BLENDER_ENABLE_OPENVDB
+	//! `text` with every '%' doubled, so it is literal inside a printf format.
+	std::string escape_printf_percent( const std::string& text )
+	{
+		std::string out;
+		out.reserve( text.size() );
+		for( const char c : text ) {
+			out.push_back( c );
+			if( c == '%' ) {
+				out.push_back( '%' );
+			}
+		}
+		return out;
+	}
+#endif
+
 	struct SliceStackInfo
 	{
 		std::filesystem::path directory;
@@ -839,7 +875,10 @@ namespace
 			return false;
 		}
 
-		stack_info.file_pattern = ( stack_info.directory / "slice_%04d.raw" ).string();
+		// The pattern is a printf format (the slice writer here and RISE's
+		// heterogeneous-medium reader both expand it), so a '%' in the
+		// directory -- a temp folder like "50% off" -- must be escaped.
+		stack_info.file_pattern = escape_printf_percent( stack_info.directory.string() ) + "/slice_%04d.raw";
 
 		typename GridT::ConstAccessor accessor = grid->getConstAccessor();
 		const int min_x = bbox.min().x();
@@ -929,6 +968,1911 @@ namespace
 	}
 #endif
 
+	//////////////////////////////////////////////////////////////////////
+	// ABI v28 `.RISEscene` export.
+	//
+	// The export does NOT have its own translation.  `rise_blender_export_scene`
+	// runs the very build a render runs (build_render_job below) with a
+	// SceneTextRecorder installed, and every translation step that registers
+	// something in the job also appends the scene-language chunk that
+	// registers the same thing.  Each chunk is committed only after the job
+	// call it mirrors succeeded, so the file lists what the job holds --
+	// minus what the export reports as a warning (an object hidden from rays,
+	// a render-only setting such as transparent film or a region) -- in the
+	// order the job got it (references always point backwards).
+	//
+	// Scene-language constraints the recorder enforces (src/Library/Cst lexer):
+	// a value is every token to the end of its line and a token stops at
+	// whitespace, `#`, `{`, `}` and `/*`.  Entity names therefore go through
+	// one sanitising map (every reference is rewritten through the same map,
+	// so renames are consistent), and a value that would need one of those
+	// characters fails the export with a message instead of writing a file
+	// that parses differently.  External files are copied into
+	// `<stem>_assets/` beside the scene and referenced by absolute path
+	// (a relative path in a scene resolves against the working directory,
+	// then RISE_MEDIA_PATH -- MediaPathLocator::Find -- never the scene's
+	// own folder).
+	//////////////////////////////////////////////////////////////////////
+
+	class SceneTextRecorder
+	{
+	public:
+		//! Assets are written to a per-process staging folder.  Commit()
+		//! publishes the scene file and the assets together (a short sequence
+		//! of renames, not one atomic step): the scene goes
+		//! to a partial file first, the previous assets folder is moved aside,
+		//! the staging folder and then the scene are renamed into place, and
+		//! only then is the previous folder deleted.  A failure rolls back;
+		//! if the rollback itself cannot put the previous folder back (a file
+		//! locked by another program), the error says where it now is and
+		//! nothing deletes it.  An export with no assets of its own still
+		//! moves the previous folder away, so the published folder only ever
+		//! holds this export's files.  The assets folder carries a marker file
+		//! naming the scene file it belongs to; a same-named folder WITHOUT it
+		//! (the user's own `scene_assets/`), or one that belongs to another
+		//! scene file with the same stem (`shot.RISEscene` vs `shot.rise`), is
+		//! never replaced (CheckDestination).
+		//! The scene text always references the FINAL folder.
+		SceneTextRecorder( const std::filesystem::path& scene_path )
+			: scene_path_( scene_path )
+		{
+			stem_ = ExportStem( scene_path.stem().u8string() );
+			const std::string pid = std::to_string( ProcessId() );
+			assets_dir_ = scene_path.parent_path() / ( stem_ + "_assets" );
+			stage_dir_ = scene_path.parent_path() / ( stem_ + "_assets.partial-" + pid );
+			old_dir_ = scene_path.parent_path() / ( stem_ + "_assets.old-" + pid );
+			// A staging folder left by an earlier export of a process with
+			// this id carries the staging marker (or, if it died inside
+			// Commit, the assets marker) and is ours to clear; any other
+			// folder at that path is not, and is never touched.
+			std::error_code ec;
+			if( std::filesystem::exists( stage_dir_, ec ) ) {
+				if( std::filesystem::exists( stage_dir_ / StagingMarker(), ec ) ||
+					std::filesystem::exists( stage_dir_ / AssetsMarker(), ec ) ) {
+					std::filesystem::remove_all( stage_dir_, ec );
+				} else {
+					Fail( "export: '" + stage_dir_.u8string() + "' already exists and was not made by a RISE export; "
+						"move that folder or export under another name" );
+				}
+			}
+		}
+
+		~SceneTextRecorder()
+		{
+			if( owns_stage_ ) {
+				std::error_code ec;
+				std::filesystem::remove_all( stage_dir_, ec );	// no-op after a successful Commit()
+			}
+		}
+
+		//! The marker a RISE export writes into its staging folder.
+		static const char* StagingMarker() { return ".rise_blender_staging"; }
+
+		//! The marker a RISE export writes into its assets folder.
+		static const char* AssetsMarker() { return ".rise_blender_export"; }
+
+		//! The file-name stem every exported file uses: the scene stem
+		//! sanitised, plus a hash of the raw stem when sanitising changed it,
+		//! so "my scene" and "my_scene" (or two non-ASCII names) practically
+		//! never share an assets folder or an output image (the low 32 bits
+		//! of a 64-bit FNV-1a hash; a collision is also caught by the
+		//! folder's owner marker).
+		static std::string ExportStem( const std::string& raw )
+		{
+			const std::string clean = SanitizeFileStem( raw );
+			if( clean == raw ) {
+				return clean;
+			}
+			unsigned long long h = 1469598103934665603ull;	// FNV-1a
+			for( const unsigned char c : raw ) {
+				h = ( h ^ c ) * 1099511628211ull;
+			}
+			char suffix[24];
+			std::snprintf( suffix, sizeof( suffix ), "-%08llx", h & 0xffffffffull );
+			return clean + suffix;
+		}
+
+		const std::string& stem() const { return stem_; }
+
+		//! Refuse to replace a folder at the assets path that a RISE export
+		//! did not write.
+		bool CheckDestination()
+		{
+			std::error_code ec;
+			if( !std::filesystem::exists( assets_dir_, ec ) ) {
+				return true;
+			}
+			if( !std::filesystem::is_directory( assets_dir_, ec ) ||
+				!std::filesystem::exists( assets_dir_ / AssetsMarker(), ec ) )
+			{
+				Fail( "export: '" + assets_dir_.u8string() + "' already exists and was not written by a RISE export; "
+					"export under another name or move that folder" );
+				return false;
+			}
+			std::ifstream marker( assets_dir_ / AssetsMarker() );
+			std::string line;
+			std::getline( marker, line );
+			if( !line.empty() && line.back() == '\r' ) {
+				line.pop_back();	// written on Windows, read elsewhere
+			}
+			const std::string owner = MarkerLine();
+			// Every RISE export writes the owner line, so an empty or unreadable
+			// one is not proof of ownership: refuse rather than replace.
+			if( line != owner && !SameFileDifferentCase( line ) ) {
+				Fail( "export: '" + assets_dir_.u8string() + "' belongs to another export (" + line +
+					"); export under another name" );
+				return false;
+			}
+			return true;
+		}
+
+		//! A marker naming this scene file in a different letter case: the
+		//! same file only where the filesystem folds case ("shot.RISEscene"
+		//! is "shot.risescene" on default APFS / NTFS).  On a case-sensitive
+		//! one they are two scene files sharing the stem's folder (the stem,
+		//! and so `shot_assets/`, is the same), and the other's assets must
+		//! not be replaced.
+		bool SameFileDifferentCase( const std::string& markerLine ) const
+		{
+			const std::string prefix = "Written by the RISE Blender export for ";
+			if( markerLine.compare( 0, prefix.size(), prefix ) != 0 ) {
+				return false;
+			}
+			const std::string other = markerLine.substr( prefix.size() );
+			const std::string mine = scene_path_.filename().u8string();
+			if( Fold( other ) != Fold( mine ) ) {
+				return false;
+			}
+			std::error_code ec;
+			const std::filesystem::path otherPath = scene_path_.parent_path() / std::filesystem::u8path( other );
+			const std::filesystem::path minePath = scene_path_.parent_path() / std::filesystem::u8path( mine );
+			if( !std::filesystem::exists( otherPath, ec ) ) {
+				// The other scene file is gone from here (deleted, or moved --
+				// a moved one still names this folder by absolute path, and
+				// loses its assets, as any re-export of its stem would).
+				return true;
+			}
+			return std::filesystem::exists( minePath, ec ) && std::filesystem::equivalent( otherPath, minePath, ec ) && !ec;
+		}
+
+		//! The marker's first line: names the scene file the folder belongs to.
+		std::string MarkerLine() const
+		{
+			return "Written by the RISE Blender export for " + scene_path_.filename().u8string();
+		}
+
+		//! Write `text` as the scene file and publish the assets with it.
+		bool Commit( const std::string& text )
+		{
+			// Again: the build (minutes, for a large scene) ran since the
+			// export's first check, and a folder another program or export
+			// made in that time is not ours to replace.
+			if( !CheckDestination() ) {
+				return false;
+			}
+			std::error_code ec;
+			const std::filesystem::path partial = scene_path_.parent_path() /
+				( scene_path_.filename().u8string() + ".partial-" + std::to_string( ProcessId() ) );
+			{
+				std::ofstream file( partial, std::ios::binary | std::ios::trunc );
+				file.write( text.data(), static_cast<std::streamsize>( text.size() ) );
+				file.close();
+				if( !file ) {
+					std::filesystem::remove( partial, ec );
+					Fail( "export: cannot write '" + partial.u8string() + "'" );
+					return false;
+				}
+			}
+			// The previous export's assets go aside whether or not this export
+			// has any (CheckDestination proved the folder is a RISE export's),
+			// so the published folder only ever holds this export's assets.
+			const bool haveAssets = owns_stage_ && std::filesystem::exists( stage_dir_, ec );
+			bool movedOld = false;
+			if( haveAssets ) {
+				std::filesystem::remove( stage_dir_ / StagingMarker(), ec );
+				std::ofstream marker( stage_dir_ / AssetsMarker(), std::ios::trunc );
+				marker << MarkerLine() << "\n";
+				marker.close();
+				if( !marker ) {
+					// A published folder without its marker would block every
+					// later export to this path.
+					std::filesystem::remove( partial, ec );
+					Fail( "export: cannot write the assets folder's marker in '" + stage_dir_.u8string() + "'" );
+					return false;
+				}
+			}
+			// A leftover from an earlier failed rollback may hold the only copy
+			// of a previous export's assets: never delete it, pick a free name.
+			for( int n = 1; std::filesystem::exists( old_dir_, ec ); ++n ) {
+				old_dir_ = scene_path_.parent_path() /
+					( stem_ + "_assets.old-" + std::to_string( ProcessId() ) + "-" + std::to_string( n ) );
+			}
+			if( std::filesystem::exists( assets_dir_, ec ) ) {
+				ec.clear();
+				std::filesystem::rename( assets_dir_, old_dir_, ec );
+				if( ec ) {
+					std::filesystem::remove( partial, ec );
+					Fail( "export: cannot move the previous assets aside: " + ec.message() );
+					return false;
+				}
+				movedOld = true;
+			}
+			if( haveAssets ) {
+				ec.clear();
+				std::filesystem::rename( stage_dir_, assets_dir_, ec );
+				if( ec ) {
+					const std::string why = ec.message();
+					std::filesystem::remove( partial, ec );
+					Fail( "export: cannot move the assets into place: " + why + RestoreOld( movedOld ) );
+					return false;
+				}
+			}
+			ec.clear();
+			std::filesystem::rename( partial, scene_path_, ec );
+			if( ec ) {
+				const std::string why = ec.message();
+				if( haveAssets ) {
+					std::filesystem::remove_all( assets_dir_, ec );
+				}
+				std::filesystem::remove( partial, ec );
+				Fail( "export: cannot write '" + scene_path_.u8string() + "': " + why + RestoreOld( movedOld ) );
+				return false;
+			}
+			if( movedOld ) {
+				ec.clear();
+				std::filesystem::remove_all( old_dir_, ec );
+				if( ec ) {
+					// The export stands; only the previous export's copy is left.
+					Warn( "The previous export's assets could not be deleted (" + ec.message() + "); they remain in '" +
+						old_dir_.u8string() + "'." );
+				}
+			}
+			return true;
+		}
+
+		//! Rollback: put the previous assets folder back.  Returns text for
+		//! the error message when it cannot (the folder is then left where it
+		//! is, never deleted).
+		std::string RestoreOld( const bool movedOld )
+		{
+			if( !movedOld ) {
+				return std::string();
+			}
+			std::error_code ec;
+			std::filesystem::rename( old_dir_, assets_dir_, ec );
+			if( ec ) {
+				return "; the previous export's assets could not be put back (" + ec.message() + ") and are in '" +
+					old_dir_.u8string() + "'";
+			}
+			return std::string();
+		}
+
+		static unsigned long ProcessId()
+		{
+#ifdef _WIN32
+			return static_cast<unsigned long>( _getpid() );
+#else
+			return static_cast<unsigned long>( getpid() );
+#endif
+		}
+
+		bool ok() const { return error_.empty(); }
+		const std::string& error() const { return error_; }
+		const std::vector<std::string>& warnings() const { return warnings_; }
+		const std::filesystem::path& assets_dir() const { return assets_dir_; }
+
+		void Fail( const std::string& message ) {
+			if( error_.empty() ) {
+				error_ = message;
+			}
+		}
+
+		void Warn( const std::string& message ) {
+			for( const std::string& w : warnings_ ) {
+				if( w == message ) {
+					return;
+				}
+			}
+			warnings_.push_back( message );
+		}
+
+		//! Record a finished chunk under `key` (category + bridge name, e.g.
+		//! "material/Glass").  A later Amend() of the same key finds it.
+		void Append( const std::string& key, const std::string& text )
+		{
+			entries_.push_back( Entry{ key, text } );
+		}
+
+		//! Record a chunk just before the last one recorded under `before`
+		//! (appended when there is none) -- for a dependency recorded only
+		//! once its dependent has succeeded.
+		void InsertBefore( const std::string& before, const std::string& key, const std::string& text )
+		{
+			for( size_t i = entries_.size(); i-- > 0; ) {
+				if( entries_[i].key == before ) {
+					entries_.insert( entries_.begin() + static_cast<std::ptrdiff_t>( i ), Entry{ key, text } );
+					return;
+				}
+			}
+			entries_.push_back( Entry{ key, text } );
+		}
+
+		//! Add param lines to an already-recorded chunk and move it to the
+		//! end, after anything recorded since (so a param may reference an
+		//! entity registered after the chunk itself -- material alpha binds a
+		//! coverage painter the bridge registers after the material).
+		bool Amend( const std::string& key, const std::string& lines )
+		{
+			for( size_t i = entries_.size(); i-- > 0; ) {
+				if( entries_[i].key != key ) {
+					continue;
+				}
+				Entry entry = entries_[i];
+				const size_t close = entry.text.rfind( "}\n" );
+				if( close == std::string::npos ) {
+					return false;
+				}
+				entry.text.insert( close, lines );
+				entries_.erase( entries_.begin() + static_cast<std::ptrdiff_t>( i ) );
+				entries_.push_back( entry );
+				return true;
+			}
+			return false;
+		}
+
+		//! The sanitised scene-language name for a bridge entity name.  Stable
+		//! (the same input always maps to the same output) and injective
+		//! (two different inputs never share an output).
+		//! `category` (a ChunkCategory, or -1) is the kind of entity being
+		//! named, so a Ref() can tell whether a slot could resolve it.
+		std::string Name( const char* raw, const int category = -1 )
+		{
+			const std::string key = raw ? raw : "";
+			if( category >= 0 ) {
+				categories_[key].insert( category );	// one name can be a material AND a painter
+			}
+			const auto found = names_.find( key );
+			if( found != names_.end() ) {
+				return found->second;
+			}
+			std::string clean;
+			clean.reserve( key.size() );
+			for( const char c : key ) {
+				const unsigned char u = static_cast<unsigned char>( c );
+				clean.push_back( ( ascii_alnum( u ) || c == '_' || c == '.' || c == ':' || c == '-' || c == '+' ) ? c : '_' );
+			}
+			// A name must never read as a numeric literal or as "none", which
+			// Reference params treat specially.
+			double ignored = 0.0;
+			if( clean.empty() || clean == "none" || ParseNumber( clean, ignored ) ) {
+				clean = "n_" + clean;
+			}
+			// A name that needed no change keeps itself whenever it can; one
+			// that was rewritten gets a `__rs` marker, so it cannot later
+			// take a valid name another entity already uses verbatim.
+			const bool changed = clean != key;
+			std::string unique = changed ? clean + "__rs" : clean;
+			for( int suffix = 2; used_.count( unique ); ++suffix ) {
+				unique = ( changed ? clean + "__rs" : clean ) + std::to_string( suffix );
+			}
+			used_.insert( unique );
+			names_.emplace( key, unique );
+			if( unique != key ) {
+				Warn( "'" + key + "' is exported as '" + unique + "' (a .RISEscene name cannot hold that character or collides); "
+					"expressions that name it in their text are not rewritten." );
+			}
+			return unique;
+		}
+
+		//! A Reference-kind value: "none", an inline numeric literal (one or
+		//! more numbers, passed through), or an entity name (sanitised).
+		//! `slotCategories` are the categories the slot resolves (null:
+		//! unknown); see below.
+		std::string Ref( const char* raw, const std::vector<int>* slotCategories = nullptr )
+		{
+			if( !raw || !raw[0] ) {
+				return "none";
+			}
+			const std::string value( raw );
+			// "none" is a sentinel to every Job slot, checked before any
+			// lookup; otherwise an entity the export already named wins over
+			// a literal reading (Job resolves a name first, then a literal) --
+			// but only an entity the SLOT resolves: Job looks the value up in
+			// the slot's own managers, so a material named "0.5" leaves a
+			// painter slot's "0.5" a literal.
+			if( value == "none" ) {
+				return value;
+			}
+			const auto named = names_.find( value );
+			if( named != names_.end() ) {
+				const auto category = categories_.find( value );
+				bool slotResolves = !slotCategories || category == categories_.end();
+				for( const int c : category != categories_.end() ? category->second : std::set<int>() ) {
+					slotResolves = slotResolves ||
+						std::find( slotCategories->begin(), slotCategories->end(), c ) != slotCategories->end();
+				}
+				if( slotResolves || !IsNumberList( value ) ) {
+					return named->second;
+				}
+			}
+			if( IsNumberList( value ) ) {
+				return value;
+			}
+			return Name( raw );
+		}
+
+		//! Ref() for a slot of one known category.
+		std::string RefOf( const char* raw, const RISE::ChunkCategory category )
+		{
+			const std::vector<int> cats( 1, static_cast<int>( category ) );
+			return Ref( raw, &cats );
+		}
+
+		//! Ref() for a scalar-painter slot (see kScalarPainterCategory).
+		std::string RefOfScalar( const char* raw );
+
+		//! Copy `source` into the assets folder once and return the absolute
+		//! path the scene should reference.
+		std::string Asset( const char* source )
+		{
+			if( !source || !source[0] ) {
+				Fail( "export: a file reference is empty" );
+				return std::string();
+			}
+			const std::string key( source );
+			const auto found = assets_.find( key );
+			if( found != assets_.end() ) {
+				return found->second;
+			}
+			// A relative path is resolved the way the job resolved it when it
+			// loaded the file (MediaPathLocator::Find: the path as given,
+			// i.e. against the working directory, then each media path), so
+			// the copy is the file the render used.
+			std::filesystem::path src = std::filesystem::u8path( source );
+			if( src.is_relative() ) {
+				const RISE::String found = RISE::GlobalMediaPathLocator().Find( source );
+				src = std::filesystem::u8path( found.c_str() );
+			}
+			std::string finalPath;
+			const std::filesystem::path dest = NewAssetPath( src.stem().u8string(), src.extension().u8string(), finalPath );
+			if( dest.empty() ) {
+				return std::string();
+			}
+			std::error_code ec;
+			std::filesystem::copy_file( src, dest, std::filesystem::copy_options::overwrite_existing, ec );
+			if( ec ) {
+				Fail( "export: cannot copy '" + key + "' into the assets folder: " + ec.message() );
+				return std::string();
+			}
+			assets_.emplace( key, finalPath );
+			return finalPath;
+		}
+
+		//! A fresh file name in the assets folder.  Returns the STAGING path
+		//! the caller writes to (empty on failure) and sets `finalPath` to the
+		//! absolute path the scene text must reference.  Uniqueness ignores
+		//! case: macOS and Windows filesystems would fold "Wood.png" and
+		//! "wood.png" into one file.
+		std::filesystem::path NewAssetPath( const std::string& stem_hint, const std::string& ext, std::string& finalPath )
+		{
+			if( !ok() ) {
+				return std::filesystem::path();
+			}
+			std::error_code ec;
+			if( !owns_stage_ ) {
+				// Created here, exactly once: never write into a folder this
+				// export did not make (the constructor refused a foreign one).
+				if( !std::filesystem::create_directory( stage_dir_, ec ) || ec ) {
+					Fail( "export: cannot create the assets folder '" + stage_dir_.u8string() + "': " +
+						( ec ? ec.message() : std::string( "it already exists" ) ) );
+					return std::filesystem::path();
+				}
+				owns_stage_ = true;
+				std::ofstream marker( stage_dir_ / StagingMarker(), std::ios::trunc );
+				marker << "RISE Blender export staging folder\n";
+			}
+			const std::string stem = SanitizeFileStem( stem_hint );
+			std::string file = stem + ext;
+			for( int suffix = 2; used_assets_.count( Fold( file ) ); ++suffix ) {
+				file = stem + "_" + std::to_string( suffix ) + ext;
+			}
+			used_assets_.insert( Fold( file ) );
+			finalPath = std::filesystem::absolute( assets_dir_ / file, ec ).lexically_normal().u8string();
+			return stage_dir_ / file;
+		}
+
+		static std::string Fold( std::string text )
+		{
+			for( char& c : text ) {
+				c = ascii_lower( c );
+			}
+			return text;
+		}
+
+		//! The full scene text: header, then every committed chunk.
+		std::string Text() const
+		{
+			return std::string( "RISE ASCII SCENE 7\n"
+				"# Exported from Blender by the RISE Render Engine add-on (bridge ABI v" ) +
+				std::to_string( RISE_BLENDER_API_VERSION ) + ").\n"
+				"# Built by the same translation as a render: see rise_blender_export_scene.\n\n" + Body();
+		}
+
+		std::string Body() const
+		{
+			std::string out;
+			for( const Entry& e : entries_ ) {
+				out += e.text;
+			}
+			return out;
+		}
+
+		//! True when `value` can be written as a param value verbatim.
+		static bool ValueIsWritable( const std::string& value )
+		{
+			if( value.empty() ) {
+				return false;
+			}
+			if( value.find_first_of( "#{}\n\r" ) != std::string::npos || value.find( "/*" ) != std::string::npos ) {
+				return false;
+			}
+			// The lexer splits a value at whitespace and rejoins the tokens with
+			// ONE space, so a tab or a run of spaces would not survive the
+			// round trip (a path "My  Renders" would load as "My Renders").
+			if( value.find( '\t' ) != std::string::npos || value.find( "  " ) != std::string::npos ) {
+				return false;
+			}
+			return !ascii_space( static_cast<unsigned char>( value.front() ) ) &&
+				!ascii_space( static_cast<unsigned char>( value.back() ) );
+		}
+
+		static bool ParseNumber( const std::string& token, double& out )
+		{
+			if( token.empty() ) {
+				return false;
+			}
+			char* end = 0;
+			out = std::strtod( token.c_str(), &end );
+			return end && *end == '\0' && end != token.c_str();
+		}
+
+		static bool IsNumberList( const std::string& value )
+		{
+			size_t pos = 0;
+			bool any = false;
+			while( pos < value.size() ) {
+				while( pos < value.size() && ascii_space( static_cast<unsigned char>( value[pos] ) ) ) {
+					++pos;
+				}
+				if( pos >= value.size() ) {
+					break;
+				}
+				size_t end = pos;
+				while( end < value.size() && !ascii_space( static_cast<unsigned char>( value[end] ) ) ) {
+					++end;
+				}
+				double ignored = 0.0;
+				if( !ParseNumber( value.substr( pos, end - pos ), ignored ) ) {
+					return false;
+				}
+				any = true;
+				pos = end;
+			}
+			return any;
+		}
+
+		static std::string SanitizeFileStem( const std::string& raw )
+		{
+			std::string out;
+			for( const char c : raw ) {
+				const unsigned char u = static_cast<unsigned char>( c );
+				out.push_back( ( ascii_alnum( u ) || c == '_' || c == '-' || c == '.' ) ? c : '_' );
+			}
+			if( out.empty() ) {
+				return std::string( "asset" );
+			}
+			// Windows reserves these device names in every folder, with or
+			// without an extension ("CON.risemesh" cannot be created).
+			std::string base = out.substr( 0, out.find( '.' ) );
+			for( char& ch : base ) ch = ascii_lower( ch );
+			static const char* const kReserved[] = { "con", "prn", "aux", "nul",
+				"com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+				"lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9" };
+			for( const char* reserved : kReserved ) {
+				if( base == reserved ) {
+					return "_" + out;
+				}
+			}
+			return out;
+		}
+
+	private:
+		struct Entry {
+			std::string key;
+			std::string text;
+		};
+		std::filesystem::path scene_path_;
+		std::filesystem::path assets_dir_;
+		std::filesystem::path stage_dir_;
+		bool owns_stage_ = false;	// this export created stage_dir_
+		std::filesystem::path old_dir_;
+		std::string stem_;
+		std::vector<Entry> entries_;
+		std::string error_;
+		std::vector<std::string> warnings_;
+		std::map<std::string, std::string> names_;
+		std::map<std::string, std::set<int>> categories_;	// raw name -> ChunkCategories of the entities so named
+		std::unordered_set<std::string> used_;
+		std::map<std::string, std::string> assets_;
+		std::unordered_set<std::string> used_assets_;
+	};
+
+	//! Non-null only while rise_blender_export_scene runs (on its thread).
+	thread_local SceneTextRecorder* t_scene_recorder = 0;
+
+	//! Every chunk keyword's parameter names and default hints, from the
+	//! parsers themselves (ChunkParserRegistry::Describe()), so the export
+	//! checks each line it writes against what the chunk really accepts.
+	const std::map<std::string, std::map<std::string, std::string>>& ChunkParameterTable()
+	{
+		static const std::map<std::string, std::map<std::string, std::string>> table = [] {
+			std::map<std::string, std::map<std::string, std::string>> out;
+			for( const RISE::ChunkParserEntry& entry : RISE::CreateAllChunkParsers() ) {
+				std::map<std::string, std::string>& params = out[entry.keyword];
+				for( const RISE::ParameterDescriptor& p : entry.parser->Describe().parameters ) {
+					params.emplace( p.name, p.defaultValueHint );
+				}
+			}
+			return out;
+		}();
+		return table;
+	}
+
+	//! keyword -> its chunk category; keyword -> param -> the categories a
+	//! Reference param resolves (from the chunk descriptors).  Colour and
+	//! scalar painters share ChunkCategory::Painter but live in different
+	//! Job managers (a scalar slot resolves scalar painters only), so a
+	//! `scalar_painter` and a Scalar-pipe slot use a category of their own.
+	constexpr int kScalarPainterCategory = 1000;
+
+	inline std::string SceneTextRecorder::RefOfScalar( const char* raw )
+	{
+		const std::vector<int> cats( 1, kScalarPainterCategory );
+		return Ref( raw, &cats );
+	}
+
+	struct ChunkReferenceInfo {
+		std::map<std::string, int> category;
+		std::map<std::string, std::map<std::string, std::vector<int>>> slots;
+	};
+
+	const ChunkReferenceInfo& ChunkReferenceTable()
+	{
+		static const ChunkReferenceInfo info = [] {
+			ChunkReferenceInfo out;
+			for( const RISE::ChunkParserEntry& entry : RISE::CreateAllChunkParsers() ) {
+				const RISE::ChunkDescriptor& d = entry.parser->Describe();
+				out.category[entry.keyword] = entry.keyword == "scalar_painter" ? kScalarPainterCategory : static_cast<int>( d.category );
+				for( const RISE::ParameterDescriptor& p : d.parameters ) {
+					if( p.kind != RISE::ValueKind::Reference ) {
+						continue;
+					}
+					std::vector<int>& cats = out.slots[entry.keyword][p.name];
+					if( p.semantics.pipe == RISE::ParameterPipe::Scalar ) {
+						cats.push_back( kScalarPainterCategory );
+						continue;
+					}
+					for( const RISE::ChunkCategory c : p.referenceCategories ) {
+						cats.push_back( static_cast<int>( c ) );
+					}
+					// Declared on the Color pipe, but Job resolves them scalar
+					// painter first (ResolveRotationPainterDual): both apply.
+					if( p.name == "tangent_rotation" || p.name == "anisotropy_rotation" ) {
+						cats.push_back( kScalarPainterCategory );
+					}
+				}
+			}
+			return out;
+		}();
+		return info;
+	}
+
+	bool SameAsDefault( const std::string& value, const std::string& hint );
+
+	//! For a parameter a lenient chunk lacks: is the bridge's value the one
+	//! every chunk that HAS the parameter defaults to (so dropping it loses
+	//! nothing)?  Looked up across all rasterizer chunks.
+	bool IsRendererDefault( const char* param, const std::string& value )
+	{
+		bool any = false;
+		for( const auto& chunk : ChunkParameterTable() ) {
+			const std::string& kw = chunk.first;
+			if( kw.size() < 11 || kw.compare( kw.size() - 11, 11, "_rasterizer" ) != 0 ) {
+				continue;
+			}
+			const auto known = chunk.second.find( param );
+			if( known != chunk.second.end() && !known->second.empty() ) {
+				if( !SameAsDefault( value, known->second ) ) {
+					return false;	// some chunk that has it defaults to something else
+				}
+				any = true;
+			}
+		}
+		return any;
+	}
+
+	bool SameAsDefault( const std::string& value, const std::string& hint )
+	{
+		if( hint.empty() ) {
+			return false;
+		}
+		std::string a = value, b = hint;
+		for( char& c : a ) c = ascii_lower( c );
+		for( char& c : b ) c = ascii_lower( c );
+		if( a == b ) {
+			return true;
+		}
+		// to_hint() writes UINT_MAX (a bounce cap's "no limit") as "unlimited".
+		if( b == "unlimited" ) {
+			return a == std::to_string( UINT_MAX );
+		}
+		std::istringstream va( value ), vb( hint );
+		double x = 0.0, y = 0.0;
+		bool any = false;
+		while( va >> x ) {
+			if( !( vb >> y ) || x != y ) {
+				return false;
+			}
+			any = true;
+		}
+		// The hint must hold nothing after its numbers: one with trailing
+		// prose ("0.0001 (grow) / 1.0 (file)") is not a plain default.
+		vb >> std::ws;
+		return any && va.eof() && vb.eof();
+	}
+
+	//! One chunk under construction.  Nothing reaches the scene text until
+	//! Commit(), which the translation calls after the job call it mirrors
+	//! succeeded; an abandoned chunk (a failure path) leaves no trace.
+	class ChunkText
+	{
+	public:
+		ChunkText( SceneTextRecorder& rec, const char* keyword )
+			: rec_( rec ), keyword_( keyword ? keyword : "" )
+		{
+			text_ = keyword_ + "\n{\n";
+		}
+
+		//! Rasterizer chunks differ in which shared parameter groups they
+		//! accept; a lenient chunk drops a line its keyword does not accept
+		//! (warning when the bridge's value is not that chunk's default)
+		//! instead of failing the export.
+		ChunkText& Lenient() { lenient_ = true; return *this; }
+
+		ChunkText& Raw( const char* param, const std::string& value )
+		{
+			if( !keyword_.empty() ) {
+				const auto& table = ChunkParameterTable();
+				const auto chunk = table.find( keyword_ );
+				if( chunk == table.end() ) {
+					rec_.Fail( "export: internal error: no chunk parser for `" + keyword_ + "`" );
+					return *this;
+				}
+				const auto known = chunk->second.find( param );
+				if( known == chunk->second.end() ) {
+					if( !lenient_ ) {
+						rec_.Fail( "export: internal error: `" + keyword_ + "` has no parameter `" + param + "`" );
+					} else if( !IsRendererDefault( param, value ) ) {
+						rec_.Warn( "The " + keyword_ + " chunk has no `" + param + "` setting; the render's value (" + value +
+							") is not carried by the exported scene." );
+					}
+					return *this;
+				}
+				if( lenient_ && SameAsDefault( value, known->second ) ) {
+					return *this;	// the parser default: keep the file short
+				}
+			}
+			if( !SceneTextRecorder::ValueIsWritable( value ) ) {
+				rec_.Fail( std::string( "export: the value of `" ) + param + "` cannot be written in a .RISEscene (it is empty, or contains '#', '{', '}', '/*', a line break, a tab or two spaces in a row): " + value );
+				return *this;
+			}
+			text_ += "\t";
+			text_ += param;
+			text_ += "\t";
+			text_ += value;
+			text_ += "\n";
+			return *this;
+		}
+
+		ChunkText& Name( const char* param, const char* entity )
+		{
+			const auto& categories = ChunkReferenceTable().category;
+			const auto found = categories.find( keyword_ );
+			return Raw( param, rec_.Name( entity, found == categories.end() ? -1 : found->second ) );
+		}
+		ChunkText& Ref( const char* param, const char* value )
+		{
+			const auto& slots = ChunkReferenceTable().slots;
+			const auto chunk = slots.find( keyword_ );
+			const std::vector<int>* cats = nullptr;
+			if( chunk != slots.end() ) {
+				const auto slot = chunk->second.find( param );
+				cats = slot == chunk->second.end() ? nullptr : &slot->second;
+			}
+			return Raw( param, rec_.Ref( value, cats ) );
+		}
+		ChunkText& Str( const char* param, const std::string& value ) { return Raw( param, value ); }
+		ChunkText& File( const char* param, const char* source ) { return Raw( param, rec_.Asset( source ) ); }
+		ChunkText& Bool( const char* param, const bool value ) { return Raw( param, value ? "TRUE" : "FALSE" ); }
+		ChunkText& UInt( const char* param, const unsigned long long value ) { return Raw( param, std::to_string( value ) ); }
+
+		ChunkText& Num( const char* param, const double value )
+		{
+			if( !std::isfinite( value ) ) {
+				rec_.Fail( std::string( "export: `" ) + param + "` is not a finite number" );
+				return *this;
+			}
+			return Raw( param, Format( value ) );
+		}
+
+		ChunkText& Vec( const char* param, const double* values, const int count )
+		{
+			std::string text;
+			for( int i = 0; i < count; ++i ) {
+				if( !std::isfinite( values[i] ) ) {
+					rec_.Fail( std::string( "export: `" ) + param + "` has a non-finite component" );
+					return *this;
+				}
+				if( i ) {
+					text += " ";
+				}
+				text += Format( values[i] );
+			}
+			return Raw( param, text );
+		}
+
+		//! `key` names the entity for a later SceneTextRecorder::Amend.
+		void Commit( const std::string& key = std::string() ) { rec_.Append( key, text_ + "}\n\n" ); }
+		void CommitBefore( const std::string& before ) { rec_.InsertBefore( before, std::string(), text_ + "}\n\n" ); }
+
+		//! The param lines alone, for SceneTextRecorder::Amend.
+		std::string Lines() const
+		{
+			const size_t open = text_.find( "{\n" );
+			return open == std::string::npos ? std::string() : text_.substr( open + 2 );
+		}
+
+		//! A decimal that reads back to the same double: 17 significant digits
+		//! always round-trip (not the SHORTEST such string -- 0.1 is written
+		//! 0.10000000000000001), so the derived job gets identical bits.
+		static std::string Format( const double value )
+		{
+			char buffer[64];
+			std::snprintf( buffer, sizeof( buffer ), "%.17g", value );
+			return buffer;
+		}
+
+	private:
+		SceneTextRecorder& rec_;
+		std::string keyword_;
+		std::string text_;
+		bool lenient_ = false;
+	};
+
+	//! `rec::` wraps each IJobPriv registration the translation uses: it makes
+	//! the call and, when it succeeds during an export, records the chunk
+	//! whose parser (ChunkParserRegistry.cpp) makes the SAME call with the
+	//! SAME arguments.  One mapping per job method, defined here once.  The
+	//! record_* functions cover objects the translation registers in a
+	//! manager directly (scalar-painter wrappers, piecewise curves, the bump
+	//! modifier); they only record, after the caller's own AddItem worked.
+	namespace rec
+	{
+		SceneTextRecorder* Active() { return t_scene_recorder; }
+		std::string DegreesExact( const double radians );
+
+		const char* TextureColorSpaceName( const char code )
+		{
+			switch( code ) {
+			case 1: return "sRGB";
+			case 2: return "ROMMRGB_Linear";
+			case 3: return "ProPhotoRGB";
+			default: return "Rec709RGB_Linear";
+			}
+		}
+
+		void TextureSampling( ChunkText& c, const char filter_type, const bool lowmemory,
+			const double scale[3], const double shift[3], const char wrap_s, const char wrap_t )
+		{
+			static const char* const kFilters[] = { "nearest", "bilinear", "catmull-rom", "cubic-bspline" };
+			static const char* const kWraps[] = { "clamp", "repeat", "mirrored_repeat" };
+			if( filter_type < 0 || filter_type > 3 ) {
+				Active()->Fail( "export: texture filter type " + std::to_string( int( filter_type ) ) + " has no scene-language name" );
+				return;
+			}
+			c.Str( "filter_type", kFilters[int( filter_type )] );
+			c.Bool( "lowmemory", lowmemory );
+			c.Vec( "scale", scale, 3 );
+			c.Vec( "shift", shift, 3 );
+			c.Str( "wrap_s", kWraps[( wrap_s >= 0 && wrap_s <= 2 ) ? wrap_s : 0] );
+			c.Str( "wrap_t", kWraps[( wrap_t >= 0 && wrap_t <= 2 ) ? wrap_t : 0] );
+		}
+
+		// ---- painters -------------------------------------------------------
+
+		bool AddUniformColorPainter( RISE::IJobPriv& job, const char* name, const double pel[3], const char* cspace )
+		{
+			if( !job.AddUniformColorPainter( name, pel, cspace ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "uniformcolor_painter" );
+				c.Name( "name", name ).Vec( "color", pel, 3 ).Str( "colorspace", cspace ? cspace : "Rec709RGB_Linear" );
+				c.Commit();
+			}
+			return true;
+		}
+
+		template<class Add>
+		bool TexturePainter( const char* keyword, const bool has_color_space, Add add,
+			const char* name, const char* filename, const char color_space, const char filter_type, const bool lowmemory,
+			const double scale[3], const double shift[3], const char wrap_s, const char wrap_t )
+		{
+			if( !add() ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, keyword );
+				c.Name( "name", name ).File( "file", filename );
+				if( has_color_space ) {
+					c.Str( "color_space", TextureColorSpaceName( color_space ) );
+				}
+				TextureSampling( c, filter_type, lowmemory, scale, shift, wrap_s, wrap_t );
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddPNGTexturePainter( RISE::IJobPriv& job, const char* name, const char* file, const char cs, const char ft,
+			const bool lowmem, const double scale[3], const double shift[3], const char ws, const char wt )
+		{
+			return TexturePainter( "png_painter", true, [&] { return job.AddPNGTexturePainter( name, file, cs, ft, lowmem, scale, shift, ws, wt ); },
+				name, file, cs, ft, lowmem, scale, shift, ws, wt );
+		}
+		bool AddJPEGTexturePainter( RISE::IJobPriv& job, const char* name, const char* file, const char cs, const char ft,
+			const bool lowmem, const double scale[3], const double shift[3], const char ws, const char wt )
+		{
+			return TexturePainter( "jpg_painter", true, [&] { return job.AddJPEGTexturePainter( name, file, cs, ft, lowmem, scale, shift, ws, wt ); },
+				name, file, cs, ft, lowmem, scale, shift, ws, wt );
+		}
+#ifndef NO_EXR_SUPPORT
+		bool AddEXRTexturePainter( RISE::IJobPriv& job, const char* name, const char* file, const char cs, const char ft,
+			const bool lowmem, const double scale[3], const double shift[3], const char ws, const char wt )
+		{
+			return TexturePainter( "exr_painter", true, [&] { return job.AddEXRTexturePainter( name, file, cs, ft, lowmem, scale, shift, ws, wt ); },
+				name, file, cs, ft, lowmem, scale, shift, ws, wt );
+		}
+#endif
+#ifndef NO_TIFF_SUPPORT
+		bool AddTIFFTexturePainter( RISE::IJobPriv& job, const char* name, const char* file, const char cs, const char ft,
+			const bool lowmem, const double scale[3], const double shift[3], const char ws, const char wt )
+		{
+			return TexturePainter( "tiff_painter", true, [&] { return job.AddTIFFTexturePainter( name, file, cs, ft, lowmem, scale, shift, ws, wt ); },
+				name, file, cs, ft, lowmem, scale, shift, ws, wt );
+		}
+#endif
+		bool AddHDRTexturePainter( RISE::IJobPriv& job, const char* name, const char* file, const char ft,
+			const bool lowmem, const double scale[3], const double shift[3], const char ws, const char wt )
+		{
+			return TexturePainter( "hdr_painter", false, [&] { return job.AddHDRTexturePainter( name, file, ft, lowmem, scale, shift, ws, wt ); },
+				name, file, 0, ft, lowmem, scale, shift, ws, wt );
+		}
+
+		bool AddBlendPainter( RISE::IJobPriv& job, const char* name, const char* a, const char* b, const char* mask )
+		{
+			if( !job.AddBlendPainter( name, a, b, mask ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "blend_painter" );
+				c.Name( "name", name ).Ref( "colora", a ).Ref( "colorb", b ).Ref( "mask", mask );
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddUVTransformPainter( RISE::IJobPriv& job, const char* name, const char* source,
+			const double ou, const double ov, const double rotation, const double su, const double sv )
+		{
+			if( !job.AddUVTransformPainter( name, source, ou, ov, rotation, su, sv ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "uv_transform_painter" );
+				c.Name( "name", name ).Ref( "source", source ).Num( "offset_u", ou ).Num( "offset_v", ov )
+					.Str( "rotation", DegreesExact( rotation ) ).Num( "scale_u", su ).Num( "scale_v", sv );
+				c.Commit();
+			}
+			return true;
+		}
+
+		//! Expression whitespace outside string literals is not significant,
+		//! but the scene lexer collapses runs of it (and ValueIsWritable then
+		//! refuses the value): collapse them to one space and trim, leaving
+		//! the inside of "..." untouched.
+		std::string ExpressionText( const char* raw )
+		{
+			std::string out;
+			bool inString = false, pendingSpace = false;
+			for( const char* p = raw ? raw : ""; *p; ++p ) {
+				const char c = *p;
+				if( inString ) {
+					out.push_back( c );
+					if( c == '\\' && p[1] ) {
+						out.push_back( *++p );
+					} else if( c == '"' ) {
+						inString = false;
+					}
+					continue;
+				}
+				if( c == ' ' || c == '\t' ) {
+					pendingSpace = !out.empty();
+					continue;
+				}
+				if( pendingSpace ) {
+					out.push_back( ' ' );
+					pendingSpace = false;
+				}
+				out.push_back( c );
+				inString = c == '"';
+			}
+			return out;
+		}
+
+		bool AddExpressionPainter( RISE::IJobPriv& job, const char* name, const char* expr,
+			const char* const* defs, const unsigned int numDefs )
+		{
+			if( !job.AddExpressionPainter( name, expr, nullptr, 0, defs, numDefs, 0.0, 0.0 ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "expression_painter" );
+				c.Name( "name", name );
+				for( unsigned int i = 0; i < numDefs; ++i ) {
+					c.Str( "def", ExpressionText( defs[i] ) );
+				}
+				c.Str( "expr", ExpressionText( expr ) );
+				c.Commit();
+			}
+			return true;
+		}
+
+		// ---- scalar painters (record-only: the caller registered them) -----
+
+		void RecordChannelScalar( const std::string& name, const char* source, const unsigned int channel,
+			const double scale, const double bias )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				static const char* const kChannels[] = { "R", "G", "B", "A" };
+				ChunkText c( *r, "scalar_painter" );
+				c.Name( "name", name.c_str() ).Ref( "painter", source ).Str( "channel", kChannels[channel < 4 ? channel : 0] )
+					.Num( "scale", scale ).Num( "bias", bias );
+				c.Commit();
+			}
+		}
+
+		void RecordRGBScalar( const std::string& name, const char* source, const double scale, const double bias )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "scalar_painter" );
+				c.Name( "name", name.c_str() ).Ref( "painter", source ).Str( "channel", "RGB" )
+					.Num( "scale", scale ).Num( "bias", bias );
+				c.Commit();
+			}
+		}
+
+		void RecordClampedChannelScalar( const std::string& name, const char* source, const unsigned int channel,
+			const double scale, const double bias, const double lo, const double hi, const double nanValue, const bool square )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				static const char* const kChannels[] = { "R", "G", "B", "A" };
+				ChunkText c( *r, "scalar_painter" );
+				c.Name( "name", name.c_str() ).Ref( "painter", source ).Str( "channel", kChannels[channel < 4 ? channel : 0] )
+					.Num( "scale", scale ).Num( "bias", bias ).Num( "clamp_min", lo ).Num( "clamp_max", hi ).Num( "nan_value", nanValue )
+					.Bool( "square", square );
+				c.Commit();
+			}
+		}
+
+		void RecordMultiplyScalar( const std::string& name, const std::string& a, const std::string& b )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "scalar_painter" );
+				c.Name( "name", name.c_str() ).Str( "multiply", r->Name( a.c_str() ) + " " + r->Name( b.c_str() ) );
+				c.Commit();
+			}
+		}
+
+		void RecordFunction2DScalar( const std::string& name, const char* function2d )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "scalar_painter" );
+				c.Name( "name", name.c_str() ).Ref( "function2d", function2d );
+				c.Commit();
+			}
+		}
+
+		//! A piecewise-linear spectral curve has no inline form; its samples
+		//! go to a two-column `nm value` sidecar (the `scalar_painter file`
+		//! form), written with 17 significant digits so they read back exactly.
+		void RecordPiecewiseScalar( const std::string& name, const std::vector<std::pair<RISE::Scalar, RISE::Scalar>>& samples )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			std::string finalPath;
+			const std::filesystem::path file = r->NewAssetPath( name, ".spd", finalPath );
+			if( file.empty() ) {
+				return;
+			}
+			{
+				std::ofstream out( file, std::ios::trunc );
+				out << "# piecewise-linear samples (nm value), written by the RISE Blender export\n";
+				char line[96];
+				for( const auto& sample : samples ) {
+					std::snprintf( line, sizeof( line ), "%.17g %.17g\n", double( sample.first ), double( sample.second ) );
+					out << line;
+				}
+				if( !out ) {
+					r->Fail( "export: cannot write the spectral curve file '" + file.string() + "'" );
+					return;
+				}
+			}
+			ChunkText c( *r, "scalar_painter" );
+			c.Name( "name", name.c_str() ).Str( "file", finalPath );
+			c.Commit();
+		}
+
+		bool AddPainterChannelScalarPainter( RISE::IJobPriv& job, const char* name, const char* source,
+			const char channel, const double scale, const double bias )
+		{
+			if( !job.AddPainterChannelScalarPainter( name, source, channel, scale, bias ) ) return false;
+			RecordChannelScalar( name, source, static_cast<unsigned int>( channel ), scale, bias );
+			return true;
+		}
+
+		// ---- modifiers ------------------------------------------------------
+
+		bool AddNormalMapModifier( RISE::IJobPriv& job, const char* name, const char* painter, const double scale )
+		{
+			if( !job.AddNormalMapModifier( name, painter, scale ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "normal_map_modifier" );
+				c.Name( "name", name ).Ref( "normal_map", painter ).Num( "scale", scale );
+				c.Commit();
+			}
+			return true;
+		}
+
+		void RecordReliefModifier( const char* name, const char* height, const double scale, const char* domain, const double step )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "relief_modifier" );
+				c.Name( "name", name ).Ref( "height", height ).Num( "scale", scale ).Str( "domain", domain ).Num( "step", step );
+				c.Commit();
+			}
+		}
+
+		bool AddReliefModifier( RISE::IJobPriv& job, const char* name, const char* height, const double scale,
+			const char* domain, const double step )
+		{
+			if( !job.AddReliefModifier( name, height, scale, domain, step ) ) return false;
+			RecordReliefModifier( name, height, scale, domain, step );
+			return true;
+		}
+
+		bool AddModifierStack( RISE::IJobPriv& job, const char* name, const char** members, const unsigned int count )
+		{
+			if( !job.AddModifierStack( name, members, count ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "modifier_stack" );
+				c.Name( "name", name );
+				for( unsigned int i = 0; i < count; ++i ) {
+					c.Ref( "modifier", members[i] );
+				}
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddBlendedModifier( RISE::IJobPriv& job, const char* name, const char* a, const char* b, const char* weight )
+		{
+			if( !job.AddBlendedModifier( name, a, b, weight ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "blended_modifier" );
+				c.Name( "name", name ).Ref( "modifier_a", a ).Ref( "modifier_b", b ).Ref( "weight", weight );
+				c.Commit();
+			}
+			return true;
+		}
+
+		// ---- materials ------------------------------------------------------
+
+		std::string MaterialKey( const char* name ) { return std::string( "material/" ) + ( name ? name : "" ); }
+
+		bool AddNullBoundaryMaterial( RISE::IJobPriv& job, const char* name )
+		{
+			if( !job.AddNullBoundaryMaterial( name ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "null_boundary_material" );
+				c.Name( "name", name );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddLambertianMaterial( RISE::IJobPriv& job, const char* name, const char* ref )
+		{
+			if( !job.AddLambertianMaterial( name, ref ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "lambertian_material" );
+				c.Name( "name", name ).Ref( "reflectance", ref );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		void GGXChunk( const char* name, const char* rd, const char* rs, const char* ax, const char* ay,
+			const char* ior, const char* ext, const char* emissive, const double emissive_scale,
+			const char* fresnel, const char* tangent, const char* film_ior, const char* film_ext, const char* film_thick )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) return;
+			ChunkText c( *r, "ggx_material" );
+			c.Name( "name", name ).Ref( "rd", rd ).Ref( "rs", rs ).Ref( "alphax", ax ).Ref( "alphay", ay )
+				.Ref( "ior", ior ).Ref( "extinction", ext );
+			if( emissive && std::strcmp( emissive, "none" ) != 0 ) {
+				c.Ref( "emissive", emissive ).Num( "emissive_scale", emissive_scale );
+			}
+			c.Str( "fresnel_mode", fresnel ? fresnel : "conductor" );
+			c.Ref( "tangent_rotation", tangent ).Ref( "film_ior", film_ior ).Ref( "film_extinction", film_ext )
+				.Ref( "film_thickness", film_thick );
+			c.Commit( MaterialKey( name ) );
+		}
+
+		bool AddGGXMaterial( RISE::IJobPriv& job, const char* name, const char* rd, const char* rs, const char* ax,
+			const char* ay, const char* ior, const char* ext )
+		{
+			if( !job.AddGGXMaterial( name, rd, rs, ax, ay, ior, ext ) ) return false;
+			GGXChunk( name, rd, rs, ax, ay, ior, ext, "none", 1.0, "conductor", "none", "none", "none", "none" );
+			return true;
+		}
+
+		bool AddGGXEmissiveMaterial( RISE::IJobPriv& job, const char* name, const char* rd, const char* rs, const char* ax,
+			const char* ay, const char* ior, const char* ext, const char* emissive, const double emissive_scale,
+			const char* fresnel, const char* tangent, const char* film_ior, const char* film_ext, const char* film_thick )
+		{
+			if( !job.AddGGXEmissiveMaterial( name, rd, rs, ax, ay, ior, ext, emissive, emissive_scale,
+					fresnel, tangent, film_ior, film_ext, film_thick ) ) return false;
+			// With emissive "none" the parser takes AddGGXMaterial, whose
+			// material is bit-identical (GGXMaterial's emissive constructor
+			// with no emitter); only the job's composed-material bookkeeping
+			// differs, which nothing in a render reads.
+			GGXChunk( name, rd, rs, ax, ay, ior, ext, emissive, emissive_scale, fresnel, tangent, film_ior, film_ext, film_thick );
+			return true;
+		}
+
+		bool AddDielectricMaterial( RISE::IJobPriv& job, const char* name, const char* tau, const char* ior, const char* scat,
+			const bool hg, const RISE::Scalar* arN = 0, const RISE::Scalar* arK = 0, const RISE::Scalar* arT = 0,
+			const unsigned int layers = 0 )
+		{
+			if( !job.AddDielectricMaterial( name, tau, ior, scat, hg, arN, arK, arT, layers ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "dielectric_material" );
+				c.Name( "name", name ).Ref( "tau", tau ).Ref( "ior", ior ).Ref( "scattering", scat ).Bool( "henyey-greenstein", hg );
+				for( unsigned int i = 0; i < layers; ++i ) {
+					const double layer[3] = { double( arN[i] ), double( arT[i] ), double( arK[i] ) };
+					c.Vec( "ar_layer", layer, 3 );
+				}
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddRoughDielectricMaterial( RISE::IJobPriv& job, const char* name, const char* ior, const char* ax, const char* ay )
+		{
+			if( !job.AddRoughDielectricMaterial( name, ior, ax, ay ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "rough_dielectric_material" );
+				c.Name( "name", name ).Ref( "ior", ior ).Ref( "alphax", ax ).Ref( "alphay", ay );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddDiffuseTransmissionMaterial( RISE::IJobPriv& job, const char* name, const char* refl, const char* trans )
+		{
+			if( !job.AddDiffuseTransmissionMaterial( name, refl, trans ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "diffuse_transmission_material" );
+				c.Name( "name", name ).Ref( "reflectance", refl ).Ref( "transmittance", trans );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddOrenNayarMaterialModel( RISE::IJobPriv& job, const char* name, const char* refl, const char* rough, const char* model )
+		{
+			if( !job.AddOrenNayarMaterialModel( name, refl, rough, model ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "orennayar_material" );
+				c.Name( "name", name ).Ref( "reflectance", refl ).Ref( "roughness", rough ).Str( "model", model );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddPBRMetallicRoughnessMaterial( RISE::IJobPriv& job, const char* name, const char* base, const char* metallic,
+			const char* rough, const double ior, const char* emissive, const double emissive_scale,
+			const char* spec_factor, const char* spec_color, const char* aniso, const char* aniso_rot )
+		{
+			if( !job.AddPBRMetallicRoughnessMaterial( name, base, metallic, rough, ior, emissive, emissive_scale,
+					spec_factor, spec_color, aniso, aniso_rot ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "pbr_metallic_roughness_material" );
+				c.Name( "name", name ).Ref( "base_color", base ).Ref( "metallic", metallic ).Ref( "roughness", rough )
+					.Num( "ior", ior ).Ref( "emissive", emissive ).Num( "emissive_scale", emissive_scale )
+					.Ref( "specular_factor", spec_factor ).Ref( "specular_color", spec_color )
+					.Ref( "anisotropy_factor", aniso ).Ref( "anisotropy_rotation", aniso_rot );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddFabricMaterial( RISE::IJobPriv& job, const char* name, const char* fabric, const char* base,
+			const char* sheen_color, const char* sheen_rough, const char* weave )
+		{
+			if( !job.AddFabricMaterial( name, fabric, base, sheen_color, sheen_rough, weave ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "fabric_material" );
+				c.Name( "name", name ).Str( "fabric", fabric ).Ref( "base", base ).Ref( "sheen_color", sheen_color )
+					.Ref( "sheen_roughness", sheen_rough ).Ref( "weave_rotation", weave );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddCoatedMaterialEx( RISE::IJobPriv& job, const char* name, const char* base, const char* weight,
+			const char* ior, const char* rough, const char* thickness, const char* absorption, const char* tint,
+			const char* normal, const double normal_scale )
+		{
+			if( !job.AddCoatedMaterialEx( name, base, weight, ior, rough, thickness, absorption, tint, normal, normal_scale ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "coated_material" );
+				c.Name( "name", name ).Ref( "base", base ).Ref( "coat_weight", weight ).Ref( "coat_ior", ior )
+					.Ref( "coat_roughness", rough ).Ref( "coat_thickness", thickness ).Ref( "coat_absorption", absorption )
+					.Ref( "coat_tint", tint ).Ref( "coat_normal", normal ).Num( "coat_normal_scale", normal_scale );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddLambertianLuminaireMaterial( RISE::IJobPriv& job, const char* name, const char* exitance,
+			const char* material, const double scale )
+		{
+			if( !job.AddLambertianLuminaireMaterial( name, exitance, material, scale ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "lambertian_luminaire_material" );
+				c.Name( "name", name ).Ref( "exitance", exitance ).Ref( "material", material ).Num( "scale", scale );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddRandomWalkSSSMaterial( RISE::IJobPriv& job, const char* name, const char* ior, const char* absorption,
+			const char* scattering, const char* g, const char* roughness, const char* maxBounces )
+		{
+			if( !job.AddRandomWalkSSSMaterial( name, ior, absorption, scattering, g, roughness, maxBounces ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "randomwalk_sss_material" );
+				c.Name( "name", name ).Ref( "ior", ior ).Ref( "absorption", absorption ).Ref( "scattering", scattering )
+					.Str( "g", g ).Str( "roughness", roughness ).Str( "max_bounces", maxBounces );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		bool AddMixMaterial( RISE::IJobPriv& job, const char* name, const char* const* children, const char* const* weights,
+			const char* const* modifiers, const unsigned int count, const char* passthrough )
+		{
+			if( !job.AddMixMaterial( name, children, weights, modifiers, count, passthrough ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "mix_material" );
+				c.Name( "name", name );
+				for( unsigned int i = 0; i < count; ++i ) {
+					std::string line = r->RefOf( children[i], RISE::ChunkCategory::Material ) + " weight " +
+						r->RefOfScalar( weights[i] );
+					if( modifiers && modifiers[i] && modifiers[i][0] && std::strcmp( modifiers[i], "none" ) != 0 ) {
+						line += " modifier " + r->RefOf( modifiers[i], RISE::ChunkCategory::Modifier );
+					}
+					c.Str( "child", line );
+				}
+				if( passthrough && passthrough[0] ) {
+					c.Str( "passthrough", "weight " + r->RefOfScalar( passthrough ) );
+				}
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+
+		//! Material alpha is a param of the material chunk itself (every
+		//! material parser is wrapped by AlphaMaterialParser), so it amends the
+		//! chunk already recorded under `material`.
+		bool SetMaterialAlpha( RISE::IJobPriv& job, const char* material, const char* alpha, const char* mode, const double cutoff )
+		{
+			if( !job.SetMaterialAlpha( material, alpha, mode, cutoff ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText lines( *r, "" );
+				// An amend has no chunk keyword for Ref() to read the slot's
+				// categories from: name it (a scalar slot, as Job resolves it).
+				lines.Raw( "alpha_coverage", r->RefOfScalar( alpha ) ).Str( "alpha_mode", mode ).Num( "alpha_cutoff", cutoff );
+				if( !r->Amend( MaterialKey( material ), lines.Lines() ) ) {
+					r->Fail( std::string( "export: material alpha has no recorded material chunk for " ) + material );
+				}
+			}
+			return true;
+		}
+
+		// ---- shaders --------------------------------------------------------
+
+		bool AddAdvancedShader( RISE::IJobPriv& job, const char* name, const unsigned int count, const char** ops,
+			const unsigned int* lo, const unsigned int* hi, const char* operations )
+		{
+			if( !job.AddAdvancedShader( name, count, ops, lo, hi, operations ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "advanced_shader" );
+				c.Name( "name", name );
+				for( unsigned int i = 0; i < count; ++i ) {
+					c.Str( "shaderop", r->RefOf( ops[i], RISE::ChunkCategory::ShaderOp ) + " " + std::to_string( lo[i] ) + " " + std::to_string( hi[i] ) +
+						" " + std::string( 1, operations[i] ) );
+				}
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddStandardShader( RISE::IJobPriv& job, const char* name, const unsigned int count, const char** ops )
+		{
+			if( !job.AddStandardShader( name, count, ops ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "standard_shader" );
+				c.Name( "name", name );
+				for( unsigned int i = 0; i < count; ++i ) {
+					c.Ref( "shaderop", ops[i] );
+				}
+				c.Commit();
+			}
+			return true;
+		}
+
+		// ---- film and cameras ----------------------------------------------
+
+		//! The decimal degrees whose parse (strtod * DEG_TO_RAD, as every
+		//! angle parser does) gives back exactly `radians`, nudging the
+		//! decimal by ulps when the plain conversion is one off.
+		std::string DegreesExact( const double radians )
+		{
+			double degrees = radians * ( 180.0 / RISE::PI );
+			for( int attempt = 0; attempt < 16; ++attempt ) {
+				const std::string text = ChunkText::Format( degrees );
+				const double back = std::strtod( text.c_str(), nullptr ) * RISE::DEG_TO_RAD;
+				if( back == radians ) {
+					return text;
+				}
+				degrees = std::nextafter( degrees, back < radians ? HUGE_VAL : -HUGE_VAL );
+			}
+			if( SceneTextRecorder* r = Active() ) {
+				r->Warn( "An angle could not be written as degrees that read back bit-exactly; it may differ in the last digit." );
+			}
+			return ChunkText::Format( radians * ( 180.0 / RISE::PI ) );
+		}
+
+		std::string DegreesVec( const double radians[3] )
+		{
+			return DegreesExact( radians[0] ) + " " + DegreesExact( radians[1] ) + " " + DegreesExact( radians[2] );
+		}
+
+		void SetFilm( RISE::IJobPriv& job, const unsigned int width, const unsigned int height, const double pixel_aspect )
+		{
+			job.SetFilm( width, height, pixel_aspect );
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "film" );
+				c.UInt( "width", width ).UInt( "height", height ).Num( "pixelAR", pixel_aspect );
+				c.Commit();
+			}
+		}
+
+		void CameraFrame( ChunkText& c, const double location[3], const double lookat[3], const double up[3] )
+		{
+			c.Vec( "location", location, 3 ).Vec( "lookat", lookat, 3 ).Vec( "up", up, 3 );
+		}
+
+		bool AddPinholeCamera( RISE::IJobPriv& job, const char* name, const double location[3], const double lookat[3],
+			const double up[3], const double fov, const double exposure, const double scanning, const double pixel_rate,
+			const double orientation[3], const double target[2], const double iso, const double fstop )
+		{
+			if( !job.AddPinholeCamera( name, location, lookat, up, fov, exposure, scanning, pixel_rate, orientation, target, iso, fstop ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "pinhole_camera" );
+				CameraFrame( c, location, lookat, up );
+				c.Str( "fov", DegreesExact( fov ) );
+				// The bridge passes iso/fstop with zero exposure: the camera
+				// treats that as 0 EV (PinholeCamera), which is also what no
+				// iso gives, so they are left out (the parser refuses iso
+				// without an exposure time).
+				c.Commit( "camera/default" );
+			}
+			return true;
+		}
+
+		bool AddOrthographicCamera( RISE::IJobPriv& job, const char* name, const double location[3], const double lookat[3],
+			const double up[3], const double vp_scale[2], const double exposure, const double scanning, const double pixel_rate,
+			const double orientation[3], const double target[2] )
+		{
+			if( !job.AddOrthographicCamera( name, location, lookat, up, vp_scale, exposure, scanning, pixel_rate, orientation, target ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "orthographic_camera" );
+				CameraFrame( c, location, lookat, up );
+				c.Vec( "viewport_scale", vp_scale, 2 );
+				c.Commit( "camera/default" );
+			}
+			return true;
+		}
+
+		bool AddFisheyeCamera( RISE::IJobPriv& job, const char* name, const double location[3], const double lookat[3],
+			const double up[3], const double exposure, const double scanning, const double pixel_rate,
+			const double orientation[3], const double target[2], const double scale )
+		{
+			if( !job.AddFisheyeCamera( name, location, lookat, up, exposure, scanning, pixel_rate, orientation, target, scale ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "fisheye_camera" );
+				CameraFrame( c, location, lookat, up );
+				c.Num( "scale", scale );
+				c.Commit( "camera/default" );
+			}
+			return true;
+		}
+
+		bool AddThinlensCamera( RISE::IJobPriv& job, const char* name, const double location[3], const double lookat[3],
+			const double up[3], const double sensor, const double focal, const double fstop, const double focus,
+			const double scene_unit_meters, const double exposure, const double scanning, const double pixel_rate,
+			const double orientation[3], const double target[2], const unsigned int blades, const double rotation,
+			const double squeeze, const double tilt_x, const double tilt_y, const double shift_x, const double shift_y,
+			const double iso )
+		{
+			if( !job.AddThinlensCamera( name, location, lookat, up, sensor, focal, fstop, focus, scene_unit_meters, exposure,
+					scanning, pixel_rate, orientation, target, blades, rotation, squeeze, tilt_x, tilt_y, shift_x, shift_y, iso ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				// The parser validates what Job does not: say so instead of
+				// writing a camera the scene would refuse.
+				if( !( fstop > 0.0 ) || !( focus > focal * 0.001 / scene_unit_meters ) ) {
+					r->Fail( "export: the depth-of-field camera's f-stop or focus distance is outside what a .RISEscene camera accepts "
+						"(f-stop must be > 0 and the focus distance beyond the focal length)" );
+					return true;
+				}
+				if( scene_unit_meters != 1.0 ) {
+					ChunkText options( *r, "scene_options" );
+					options.Num( "scene_unit", scene_unit_meters );
+					options.Commit();
+				}
+				ChunkText c( *r, "thinlens_camera" );
+				CameraFrame( c, location, lookat, up );
+				c.Num( "sensor_size", sensor ).Num( "focal_length", focal ).Num( "fstop", fstop ).Num( "focus_distance", focus )
+					.UInt( "aperture_blades", blades ).Str( "aperture_rotation", DegreesExact( rotation ) )
+					.Num( "anamorphic_squeeze", squeeze ).Num( "shift_x", shift_x ).Num( "shift_y", shift_y );
+				c.Commit( "camera/default" );
+			}
+			return true;
+		}
+
+		bool SetCameraNearClip( RISE::IJobPriv& job, const char* name, const double near_clip )
+		{
+			if( !job.SetCameraNearClip( name, near_clip ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText lines( *r, "" );
+				lines.Num( "near_clip", near_clip );
+				if( !r->Amend( "camera/default", lines.Lines() ) ) {
+					r->Fail( "export: the camera near clip has no recorded camera chunk" );
+				}
+			}
+			return true;
+		}
+
+		// ---- lights ---------------------------------------------------------
+
+		bool AddPointOmniLight( RISE::IJobPriv& job, const char* name, const double power, const double color[3],
+			const char* cs, const double position[3], const bool shoot )
+		{
+			if( !job.AddPointOmniLight( name, power, color, cs, position, shoot ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "omni_light" );
+				c.Name( "name", name ).Num( "power", power ).Vec( "color", color, 3 ).Str( "colorspace", cs )
+					.Vec( "position", position, 3 ).Bool( "shootphotons", shoot );
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddPointSpotLight( RISE::IJobPriv& job, const char* name, const double power, const double color[3],
+			const char* cs, const double focus[3], const double inner, const double outer, const double position[3], const bool shoot )
+		{
+			if( !job.AddPointSpotLight( name, power, color, cs, focus, inner, outer, position, shoot ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "spot_light" );
+				c.Name( "name", name ).Num( "power", power ).Vec( "color", color, 3 ).Str( "colorspace", cs )
+					.Vec( "position", position, 3 ).Vec( "target", focus, 3 )
+					.Str( "inner", DegreesExact( inner ) ).Str( "outer", DegreesExact( outer ) ).Bool( "shootphotons", shoot );
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddDirectionalLight( RISE::IJobPriv& job, const char* name, const double power, const double color[3],
+			const char* cs, const double direction[3] )
+		{
+			if( !job.AddDirectionalLight( name, power, color, cs, direction ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "directional_light" );
+				c.Name( "name", name ).Num( "power", power ).Vec( "color", color, 3 ).Str( "colorspace", cs ).Vec( "direction", direction, 3 );
+				c.Commit();
+			}
+			return true;
+		}
+
+		bool AddAmbientLight( RISE::IJobPriv& job, const char* name, const double power, const double color[3], const char* cs )
+		{
+			if( !job.AddAmbientLight( name, power, color, cs ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "ambient_light" );
+				c.Name( "name", name ).Num( "power", power ).Vec( "color", color, 3 ).Str( "colorspace", cs );
+				c.Commit();
+			}
+			return true;
+		}
+
+		// ---- geometry and objects -------------------------------------------
+
+		bool AddBoxGeometry( RISE::IJobPriv& job, const char* name, const double w, const double h, const double d )
+		{
+			if( !job.AddBoxGeometry( name, w, h, d ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "box_geometry" );
+				c.Name( "name", name ).Num( "width", w ).Num( "height", h ).Num( "depth", d );
+				c.Commit();
+			}
+			return true;
+		}
+
+		//! Write a built indexed mesh as a .risemesh (TriangleMeshGeometry-
+		//! Indexed::Serialize: positions, normals, UVs, per-corner indices,
+		//! face-normal and double-sided flags) and record its chunk.
+		void RecordMesh( RISE::IJobPriv& job, const rise_blender_mesh& mesh )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			if( mesh.num_named_attributes > 0 ) {
+				r->Warn( std::string( "Mesh '" ) + mesh.name + "': named per-corner attributes (Attribute / Color Attribute nodes) "
+					"have no .RISEscene carrier and are not exported; materials reading them see their defaults." );
+			}
+			if( mesh.num_tangents > 0 && mesh.tangent_is_shader_direction ) {
+				r->Warn( std::string( "Mesh '" ) + mesh.name + "': per-corner shader directions (a linked Tangent) have no "
+					".RISEscene carrier and are not exported; anisotropy uses the default tangent frame." );
+			} else if( mesh.num_tangents > 0 ) {
+				r->Warn( std::string( "Mesh '" ) + mesh.name + "': UV tangents are not exported; the scene rebuilds the default tangent frame." );
+			}
+			RISE::IGeometryManager* gmgr = job.GetGeometries();
+			RISE::ITriangleMeshGeometryIndexed* geometry = gmgr ?
+				dynamic_cast<RISE::ITriangleMeshGeometryIndexed*>( gmgr->GetItem( mesh.name ) ) : 0;
+			if( !geometry ) {
+				r->Fail( std::string( "export: mesh '" ) + mesh.name + "' is not an indexed triangle mesh" );
+				return;
+			}
+			std::string finalPath;
+			const std::filesystem::path file = r->NewAssetPath( mesh.name, ".risemesh", finalPath );
+			if( file.empty() ) {
+				return;
+			}
+			RISE::Implementation::DiskFileWriteBuffer* out = new RISE::Implementation::DiskFileWriteBuffer( file.u8string().c_str() );
+			bool saved = false;
+			if( out->ReadyToWrite() ) {
+				geometry->Serialize( *out );
+				saved = out->Finish( true );
+			}
+			out->release();
+			if( !saved ) {
+				r->Fail( "export: cannot write the mesh file '" + file.u8string() + "'" );
+				return;
+			}
+			ChunkText c( *r, "risemesh_geometry" );
+			c.Name( "name", mesh.name ).Str( "file", finalPath ).Bool( "face_normals", mesh.use_face_normals != 0 );
+			c.Commit();
+		}
+
+		std::string ObjectKey( const char* name ) { return std::string( "object/" ) + ( name ? name : "" ); }
+
+		//! Recorded only after the groom's object was placed (and recorded),
+		//! just before that object's chunk: a groom that fails, or whose
+		//! object is left out of the export (hidden), leaves no orphan
+		//! chunk and copies no .hair file.
+		void RecordHairGeometry( const char* name, const char* file, const double width_root, const double width_tip,
+			const char* objectName )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "hair_geometry" );
+				c.Name( "name", name ).File( "file", file ).Num( "width_root", width_root ).Num( "width_tip", width_tip );
+				c.CommitBefore( ObjectKey( objectName ) );
+			}
+		}
+
+		//! An object placed by a full matrix (rise_blender_object.transform,
+		//! row-major).  The `matrix` param lists Blender's matrix column by
+		//! column (Job::AddObjectMatrix reads m[4i+j] into _ij, where
+		//! blender_matrix_to_rise_matrix puts transform[4j+i]).
+		void RecordObject( const rise_blender_object& object, const char* shaderName )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			if( object.visible == 0 ) {
+				r->Warn( std::string( "Object '" ) + object.name + "' is hidden from rays in the render; the scene language "
+					"cannot hide an object, so it is left out of the export." );
+				return;
+			}
+			double m[16];
+			for( int row = 0; row < 4; ++row ) {
+				for( int col = 0; col < 4; ++col ) {
+					m[4 * col + row] = double( object.transform[4 * row + col] );
+				}
+			}
+			ChunkText c( *r, "standard_object" );
+			c.Name( "name", object.name ).Ref( "geometry", object.geometry_name ).Ref( "material", object.material_name )
+				.Ref( "modifier", object.modifier_name ).Ref( "shader", shaderName ).Vec( "matrix", m, 16 )
+				.Bool( "casts_shadows", object.casts_shadows != 0 ).Bool( "receives_shadows", object.receives_shadows != 0 );
+			const double color[4] = { object.object_color[0], object.object_color[1], object.object_color[2], object.object_color[3] };
+			c.Vec( "object_color", color, 4 ).Num( "object_index", object.object_index )
+				.Num( "object_random", object.object_random ).Num( "particle_random", object.particle_random );
+			c.Commit( ObjectKey( object.name ) );
+		}
+
+		//! The volume boundary box an imported VDB medium lives in.
+		void RecordPositionedObject( const char* name, const char* geometry, const char* material, const double position[3],
+			const bool casts_shadows )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			ChunkText c( *r, "standard_object" );
+			c.Name( "name", name ).Ref( "geometry", geometry ).Ref( "material", material ).Vec( "position", position, 3 )
+				.Bool( "casts_shadows", casts_shadows );
+			c.Commit( ObjectKey( name ) );
+		}
+
+		void RecordInteriorMedium( const char* object, const char* medium )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText lines( *r, "" );
+				lines.Raw( "interior_medium", r->RefOf( medium, RISE::ChunkCategory::Medium ) );
+				if( !r->Amend( ObjectKey( object ), lines.Lines() ) ) {
+					r->Warn( std::string( "The interior medium of '" ) + object + "' is not exported (its object is not in the scene)." );
+				}
+			}
+		}
+
+		// ---- media ----------------------------------------------------------
+
+		std::string PhaseText( const rise_blender_medium& medium )
+		{
+			if( medium.phase_type == RISE_BLENDER_PHASE_HG ) {
+				return "hg " + ChunkText::Format( clamp_value<double>( medium.phase_g, -0.99, 0.99 ) );
+			}
+			return "isotropic";
+		}
+
+		void RecordHomogeneousMedium( const rise_blender_medium& medium )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			if( color_non_zero( medium.emission ) ) {
+				r->Warn( std::string( "Medium '" ) + medium.name + "': homogeneous_medium has no emission; the volume's "
+					"emission is not exported." );
+			}
+			const double a[3] = { medium.sigma_a[0], medium.sigma_a[1], medium.sigma_a[2] };
+			const double sc[3] = { medium.sigma_s[0], medium.sigma_s[1], medium.sigma_s[2] };
+			ChunkText c( *r, "homogeneous_medium" );
+			c.Name( "name", medium.name ).Vec( "absorption", a, 3 ).Vec( "scattering", sc, 3 ).Str( "phase", PhaseText( medium ) );
+			c.Commit();
+		}
+
+#ifdef RISE_BLENDER_ENABLE_OPENVDB
+		//! The slice stack lives in a temporary cache the render deletes, so
+		//! the export copies it into the assets folder first.
+		void RecordHeterogeneousMedium( const rise_blender_medium& medium, const SliceStackInfo& stack,
+			const double sigma_a[3], const double sigma_s[3], const double emission[3] )
+		{
+			SceneTextRecorder* r = Active();
+			if( !r ) {
+				return;
+			}
+			std::string finalDir;
+			const std::filesystem::path dir = r->NewAssetPath( std::string( medium.name ) + "_slices", "", finalDir );
+			if( dir.empty() ) {
+				return;
+			}
+			std::error_code ec;
+			std::filesystem::create_directories( dir, ec );
+			if( ec ) {
+				r->Fail( "export: cannot create the volume slice folder '" + dir.u8string() + "'" );
+				return;
+			}
+			// Both patterns are printf formats: escape the directory part.
+			const std::string src_pattern = stack.file_pattern;
+			const std::string dst_pattern = escape_printf_percent( dir.u8string() ) + "/slice_%04d.raw";
+			const std::string scene_pattern = escape_printf_percent( finalDir ) + "/slice_%04d.raw";
+			for( unsigned int z = stack.start_z; z <= stack.end_z; ++z ) {
+				char src[4096], dst[4096];
+				const int src_len = std::snprintf( src, sizeof( src ), src_pattern.c_str(), z );
+				const int dst_len = std::snprintf( dst, sizeof( dst ), dst_pattern.c_str(), z );
+				if( src_len < 0 || size_t( src_len ) >= sizeof( src ) || dst_len < 0 || size_t( dst_len ) >= sizeof( dst ) ) {
+					r->Fail( "export: a volume slice path is too long to copy" );
+					return;
+				}
+				// The source slice was written (and is read by the library's
+				// heterogeneous medium) through the NARROW path, so it is opened
+				// the same way; the destination is this export's own UTF-8 path.
+				std::filesystem::copy_file( std::filesystem::path( src ), std::filesystem::u8path( dst ),
+					std::filesystem::copy_options::overwrite_existing, ec );
+				if( ec ) {
+					r->Fail( std::string( "export: cannot copy volume slice '" ) + src + "': " + ec.message() );
+					return;
+				}
+			}
+			const double lo[3] = { medium.bbox_min[0], medium.bbox_min[1], medium.bbox_min[2] };
+			const double hi[3] = { medium.bbox_max[0], medium.bbox_max[1], medium.bbox_max[2] };
+			const double no_emission[3] = { 0.0, 0.0, 0.0 };
+			ChunkText c( *r, "heterogeneous_medium" );
+			c.Name( "name", medium.name ).Vec( "absorption", sigma_a, 3 ).Vec( "scattering", sigma_s, 3 )
+				.Vec( "emission", color_non_zero( medium.emission ) ? emission : no_emission, 3 )
+				.Str( "phase", PhaseText( medium ) ).Str( "volume_pattern", scene_pattern )
+				.UInt( "volume_width", stack.width ).UInt( "volume_height", stack.height )
+				.UInt( "volume_startz", stack.start_z ).UInt( "volume_endz", stack.end_z ).Str( "accessor", "t" )
+				.Vec( "bbox_min", lo, 3 ).Vec( "bbox_max", hi, 3 );
+			c.Commit();
+		}
+
+#endif
+
+		void RecordGlobalMedium( const char* medium )
+		{
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "global_medium" );
+				c.Ref( "medium", medium );
+				c.Commit();
+			}
+		}
+
+		bool AddHairMaterial( RISE::IJobPriv& job, const char* name, const char* color, const char* sigma_a,
+			const char* eumelanin, const char* pheomelanin, const char* beta_m, const char* beta_n,
+			const char* alpha, const char* ior )
+		{
+			if( !job.AddHairMaterial( name, color, sigma_a, eumelanin, pheomelanin, beta_m, beta_n, alpha, ior ) ) return false;
+			if( SceneTextRecorder* r = Active() ) {
+				ChunkText c( *r, "hair_material" );
+				c.Name( "name", name ).Ref( "color", color ).Ref( "sigma_a", sigma_a ).Ref( "eumelanin", eumelanin )
+					.Ref( "pheomelanin", pheomelanin ).Ref( "beta_m", beta_m ).Ref( "beta_n", beta_n )
+					.Ref( "alpha", alpha ).Ref( "ior", ior );
+				c.Commit( MaterialKey( name ) );
+			}
+			return true;
+		}
+	} // namespace rec
+
 	bool configure_camera( RISE::IJobPriv& job, const rise_blender_camera& camera, char* error_message, const size_t error_message_size )
 	{
 		double location[3] = { camera.location[0], camera.location[1], camera.location[2] };
@@ -949,7 +2893,7 @@ namespace
 		// dims BEFORE adding the camera.  Job::Add*Camera reads
 		// xres/yres/pixelAR from the active Film at construction; no
 		// need to thread them through the call.
-		job.SetFilm( camera.width, camera.height, camera.pixel_aspect );
+		rec::SetFilm( job, camera.width, camera.height, camera.pixel_aspect );
 
 		if( camera.projection_type == RISE_BLENDER_CAMERA_ORTHOGRAPHIC ) {
 			const double square_dimension = std::max<unsigned int>( camera.width, camera.height );
@@ -958,7 +2902,7 @@ namespace
 				double( camera.ortho_scale ) * ( double( camera.height ) / square_dimension ) * 0.5
 			};
 
-			if( !job.AddOrthographicCamera(
+			if( !rec::AddOrthographicCamera( job,
 				"default",
 				location,
 				lookat,
@@ -975,7 +2919,7 @@ namespace
 			}
 
 			if( camera.clip_start > 0.0f ) {
-				job.SetCameraNearClip( "default", double( camera.clip_start ) );
+				rec::SetCameraNearClip( job, "default", double( camera.clip_start ) );
 			}
 			return true;
 		}
@@ -985,7 +2929,7 @@ namespace
 				1.0e-3,
 				std::min( RISE::PI, double( camera.fov_y_radians > 0.0f ? camera.fov_y_radians : float( RISE::PI ) ) ) );
 			const double scale = std::max( 1.0e-4, std::min( 2.0, 2.0 * std::sin( 0.5 * clamped_fov ) ) );
-			if( !job.AddFisheyeCamera(
+			if( !rec::AddFisheyeCamera( job,
 				"default",
 				location,
 				lookat,
@@ -1002,7 +2946,7 @@ namespace
 			}
 
 			if( camera.clip_start > 0.0f ) {
-				job.SetCameraNearClip( "default", double( camera.clip_start ) );
+				rec::SetCameraNearClip( job, "default", double( camera.clip_start ) );
 			}
 			return true;
 		}
@@ -1101,7 +3045,7 @@ namespace
 				? 1.0
 				: aperture_ratio;
 
-			if( !job.AddThinlensCamera(
+			if( !rec::AddThinlensCamera( job,
 				"default",
 				location,
 				lookat,
@@ -1131,7 +3075,7 @@ namespace
 			}
 
 			if( camera.clip_start > 0.0f ) {
-				job.SetCameraNearClip( "default", double( camera.clip_start ) );
+				rec::SetCameraNearClip( job, "default", double( camera.clip_start ) );
 			}
 			return true;
 		}
@@ -1139,7 +3083,7 @@ namespace
 		// Pinhole fallback — forward iso / fstop so the EV pipeline
 		// still applies when the user wants physical exposure without
 		// aperture-disc DOF.
-		if( !job.AddPinholeCamera(
+		if( !rec::AddPinholeCamera( job,
 			"default",
 			location,
 			lookat,
@@ -1158,7 +3102,7 @@ namespace
 		}
 
 		if( camera.clip_start > 0.0f ) {
-			job.SetCameraNearClip( "default", double( camera.clip_start ) );
+			rec::SetCameraNearClip( job, "default", double( camera.clip_start ) );
 		}
 		return true;
 	}
@@ -1187,14 +3131,14 @@ namespace
 		switch( painter.kind )
 		{
 		case RISE_BLENDER_PAINTER_UNIFORM:
-			if( !job.AddUniformColorPainter( painter.name, color, uniform_color_space_name( painter.color_space ) ) ) {
+			if( !rec::AddUniformColorPainter( job, painter.name, color, uniform_color_space_name( painter.color_space ) ) ) {
 				write_error( error_message, error_message_size, "Failed to create a uniform painter" );
 				return false;
 			}
 			return true;
 
 		case RISE_BLENDER_PAINTER_TEXTURE_PNG:
-			if( !painter.path || !job.AddPNGTexturePainter( painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
+			if( !painter.path || !rec::AddPNGTexturePainter( job, painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
 				write_error( error_message, error_message_size, "Failed to create a PNG texture painter" );
 				return false;
 			}
@@ -1205,7 +3149,7 @@ namespace
 			write_error( error_message, error_message_size, "This build of RISE does not include EXR texture support" );
 			return false;
 #else
-			if( !painter.path || !job.AddEXRTexturePainter( painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
+			if( !painter.path || !rec::AddEXRTexturePainter( job, painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
 				write_error( error_message, error_message_size, "Failed to create an EXR texture painter" );
 				return false;
 			}
@@ -1213,7 +3157,7 @@ namespace
 #endif
 
 		case RISE_BLENDER_PAINTER_TEXTURE_HDR:
-			if( !painter.path || !job.AddHDRTexturePainter( painter.name, painter.path, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
+			if( !painter.path || !rec::AddHDRTexturePainter( job, painter.name, painter.path, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
 				write_error( error_message, error_message_size, "Failed to create an HDR texture painter" );
 				return false;
 			}
@@ -1224,7 +3168,7 @@ namespace
 			write_error( error_message, error_message_size, "This build of RISE does not include TIFF texture support" );
 			return false;
 #else
-			if( !painter.path || !job.AddTIFFTexturePainter( painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
+			if( !painter.path || !rec::AddTIFFTexturePainter( job, painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
 				write_error( error_message, error_message_size, "Failed to create a TIFF texture painter" );
 				return false;
 			}
@@ -1233,7 +3177,7 @@ namespace
 
 		case RISE_BLENDER_PAINTER_BLEND:
 			if( !painter.painter_a_name || !painter.painter_b_name || !painter.mask_painter_name ||
-				!job.AddBlendPainter( painter.name, painter.painter_a_name, painter.painter_b_name, painter.mask_painter_name ) )
+				!rec::AddBlendPainter( job, painter.name, painter.painter_a_name, painter.painter_b_name, painter.mask_painter_name ) )
 			{
 				write_error( error_message, error_message_size, "Failed to create a blend painter" );
 				return false;
@@ -1241,7 +3185,7 @@ namespace
 			return true;
 
 		case RISE_BLENDER_PAINTER_TEXTURE_JPEG:
-			if( !painter.path || !job.AddJPEGTexturePainter( painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
+			if( !painter.path || !rec::AddJPEGTexturePainter( job, painter.name, painter.path, color_space, filter_type, painter.lowmemory != 0, scale, shift, wrap_mode, wrap_mode ) ) {
 				write_error( error_message, error_message_size, "Failed to create a JPEG texture painter" );
 				return false;
 			}
@@ -1255,7 +3199,7 @@ namespace
 			// rotation, scale_u, scale_v} tuple comes from the
 			// Mapping node's Location.xy / Rotation.z / Scale.xy.
 			if( !painter.painter_a_name ||
-				!job.AddUVTransformPainter(
+				!rec::AddUVTransformPainter( job,
 					painter.name,
 					painter.painter_a_name,
 					painter.uv_offset_u,
@@ -1316,15 +3260,12 @@ namespace
 					~DiagSinkGuard() { RISE::g_cstFinalizeDiagSink = prev; }
 				} diag_guard( compile_diag );
 				const bool ok = !final_expr.empty() &&
-					job.AddExpressionPainter(
+					rec::AddExpressionPainter(
+						job,
 						painter.name,
 						final_expr.c_str(),
-						nullptr,
-						0,
 						def_ptrs.empty() ? nullptr : def_ptrs.data(),
-						static_cast<unsigned int>( def_ptrs.size() ),
-						0.0,
-						0.0 );
+						static_cast<unsigned int>( def_ptrs.size() ) );
 				if( !ok ) {
 					std::string msg = "Failed to create an expression painter";
 					if( !compile_diag.empty() ) {
@@ -1400,6 +3341,18 @@ namespace
 					write_error( error_message, error_message_size, "Failed to create a bump modifier" );
 					return false;
 				}
+				// RISE_API_CreateBumpMapModifierEx is a uv-domain ReliefModifier
+				// over a Function2DScalarPainter of the source with the
+				// amplitude folded in (RISE_API.cpp): its scene form is a
+				// `function2d` scalar_painter and a `relief_modifier domain uv`.
+				if( rec::Active() ) {
+					const double scale = modifier.scale;
+					const double window = modifier.window;
+					const double folded = window > 0.0 ? ( modifier.normalize != 0 ? -scale : -scale * 2.0 * window ) : 0.0;
+					const std::string heightName = std::string( modifier.name ) + "::bumpheight";
+					rec::RecordFunction2DScalar( heightName, modifier.source_painter_name );
+					rec::RecordReliefModifier( modifier.name, heightName.c_str(), folded, "uv", window );
+				}
 			}
 			return true;
 
@@ -1408,7 +3361,7 @@ namespace
 			// normalTexture.scale.  The painter must have been
 			// registered with Rec709RGB_Linear (RISE_BLENDER_COLOR_LINEAR)
 			// colour space so the encoded surface tangent stays bit-exact.
-			if( !job.AddNormalMapModifier( modifier.name, modifier.source_painter_name, modifier.scale ) ) {
+			if( !rec::AddNormalMapModifier( job, modifier.name, modifier.source_painter_name, modifier.scale ) ) {
 				write_error( error_message, error_message_size, "Failed to create a normal-map modifier" );
 				return false;
 			}
@@ -1453,6 +3406,7 @@ namespace
 							write_error( error_message, error_message_size, "Failed to register scalar height wrapper for relief modifier" );
 							return false;
 						}
+						rec::RecordChannelScalar( heightName, modifier.source_painter_name, 0, 1.0, 0.0 );
 					}
 				} else if( smgr->GetItem( modifier.source_painter_name ) ) {
 					heightName = modifier.source_painter_name;
@@ -1461,7 +3415,7 @@ namespace
 					return false;
 				}
 
-				if( !job.AddReliefModifier( modifier.name, heightName.c_str(), double( modifier.scale ), "surface", double( modifier.window ) ) ) {
+				if( !rec::AddReliefModifier( job, modifier.name, heightName.c_str(), double( modifier.scale ), "surface", double( modifier.window ) ) ) {
 					write_error( error_message, error_message_size, "Failed to create a relief modifier" );
 					return false;
 				}
@@ -1484,7 +3438,7 @@ namespace
 					}
 					members.push_back( m );
 				}
-				if( !job.AddModifierStack( modifier.name, members.data(), static_cast<unsigned int>( members.size() ) ) ) {
+				if( !rec::AddModifierStack( job, modifier.name, members.data(), static_cast<unsigned int>( members.size() ) ) ) {
 					write_error( error_message, error_message_size, "Failed to create a modifier stack" );
 					return false;
 				}
@@ -1521,10 +3475,11 @@ namespace
 								write_error( error_message, error_message_size, "Failed to register scalar weight wrapper for blended modifier" );
 								return false;
 							}
+							rec::RecordChannelScalar( weightSpec, rawW, 0, 1.0, 0.0 );
 						}
 					}
 				}
-				if( !job.AddBlendedModifier( modifier.name, modA, modB, weightSpec.c_str() ) ) {
+				if( !rec::AddBlendedModifier( job, modifier.name, modA, modB, weightSpec.c_str() ) ) {
 					write_error( error_message, error_message_size, "Failed to create a blended modifier" );
 					return false;
 				}
@@ -1598,6 +3553,7 @@ namespace
 			why = "the painter could not be registered";
 			return std::string();
 		}
+		rec::RecordPiecewiseScalar( name, samples );
 		return name;
 	}
 
@@ -1613,7 +3569,7 @@ namespace
 		if( end == text ) {
 			return false;
 		}
-		while( *end && std::isspace( static_cast<unsigned char>( *end ) ) ) {
+		while( *end && ascii_space( static_cast<unsigned char>( *end ) ) ) {
 			++end;
 		}
 		if( *end || !std::isfinite( value ) ) {
@@ -1622,50 +3578,6 @@ namespace
 		out = value;
 		return true;
 	}
-
-	//! ABI v24: wraps a colour IPainter carrying Blender perceptual roughness
-	//! into a strictly-positive GGX alpha IScalarPainter in [1e-4, 1.0].
-	//! Clamps out-of-range and non-finite inputs so RoughDielectricSurface's
-	//! `ax > 0 && ax <= 1` validity check can never silently drop a texel or
-	//! unclamped expression value to pure black.
-	class ClampedRoughnessToAlphaScalarPainter :
-		public virtual RISE::IScalarPainter,
-		public virtual RISE::Implementation::Reference
-	{
-		const RISE::IPainter& source;
-	protected:
-		~ClampedRoughnessToAlphaScalarPainter() override { source.release(); }
-	public:
-		explicit ClampedRoughnessToAlphaScalarPainter( const RISE::IPainter& src ) : source( src )
-		{
-			source.addref();
-		}
-
-		RISE::Scalar EvalAlpha( const RISE::RayIntersectionGeometric& ri ) const
-		{
-			const RISE::RISEPel c = source.GetColor( ri );
-			const double raw = double( c[0] );
-			const double r = std::isfinite( raw ) ? std::max( 0.0, std::min( 1.0, raw ) ) : 0.5;
-			const double a = 0.01 + 0.99 * r;
-			return RISE::Scalar( a * a );
-		}
-
-		RISE::ScalarTriple GetValuesAt( const RISE::RayIntersectionGeometric& ri ) const override
-		{
-			const RISE::Scalar v = EvalAlpha( ri );
-			return RISE::ScalarTriple( v, v, v );
-		}
-
-		RISE::Scalar GetValueAtNM( const RISE::RayIntersectionGeometric& ri, const RISE::Scalar ) const override
-		{
-			return EvalAlpha( ri );
-		}
-
-		unsigned int GetPathDependence() const override
-		{
-			return source.GetPathDependence();
-		}
-	};
 
 	//! Forward declaration -- defined below, near its hair-path sibling
 	//! `resolve_hair_scalar_slot` (ABI v12 / DL-18).
@@ -1687,7 +3599,7 @@ namespace
 		switch( material.model )
 		{
 		case RISE_BLENDER_MATERIAL_LAMBERT:
-			if( material.diffuse_painter_name && job.AddLambertianMaterial( material_name, material.diffuse_painter_name ) ) {
+			if( material.diffuse_painter_name && rec::AddLambertianMaterial( job, material_name, material.diffuse_painter_name ) ) {
 				return true;
 			}
 			write_error( error_message, error_message_size, "Failed to create a Lambertian material" );
@@ -1696,7 +3608,7 @@ namespace
 		case RISE_BLENDER_MATERIAL_GGX:
 			if( material.diffuse_painter_name && material.specular_painter_name && material.alpha_x_painter_name &&
 				material.alpha_y_painter_name && material.ior_painter_name && material.extinction_painter_name &&
-				job.AddGGXMaterial(
+				rec::AddGGXMaterial( job,
 					material_name,
 					material.diffuse_painter_name,
 					material.specular_painter_name,
@@ -1750,6 +3662,7 @@ namespace
 									"Failed to register RGB scalar wrapper for dielectric tau painter" );
 								return false;
 							}
+							rec::RecordRGBScalar( rgbWrapperName, material.tau_painter_name, 1.0, 0.0 );
 						}
 						tauName = rgbWrapperName;
 					}
@@ -1782,11 +3695,11 @@ namespace
 				const RISE::Scalar arN[1] = { RISE::Scalar( material.thin_film_ior > 0.0 ? material.thin_film_ior : 1.33 ) };
 				const RISE::Scalar arK[1] = { RISE::Scalar( 0.0 ) };
 				const RISE::Scalar arT[1] = { RISE::Scalar( material.thin_film_thickness ) };
-				ok = job.AddDielectricMaterial(
+				ok = rec::AddDielectricMaterial( job,
 					material_name, tauName.c_str(), iorName.c_str(),
 					material.scatter_painter_name, false, arN, arK, arT, 1u );
 			} else {
-				ok = job.AddDielectricMaterial(
+				ok = rec::AddDielectricMaterial( job,
 					material_name, tauName.c_str(), iorName.c_str(),
 					material.scatter_painter_name, false );
 			}
@@ -1834,7 +3747,7 @@ namespace
 
 			// Resolve an alpha_x / alpha_y slot:
 			//  - If it names a registered colour IPainter (Blender perceptual
-			//    roughness [0, 1]), wrap channel R in ClampedRoughnessToAlphaScalarPainter
+			//    roughness [0, 1]), wrap channel R in a clamped, squared channel view
 			//    so every texel/expression (even out-of-range or NaN) clamps to [0, 1]
 			//    and maps via (0.01 + 0.99*r)^2 into [1e-4, 1.0].
 			//  - Otherwise pass inline GGX alpha literals (clamped to [1e-4, 1.0])
@@ -1849,16 +3762,25 @@ namespace
 				if( pmgr && smgr ) {
 					RISE::IPainter* pColor = pmgr->GetItem( slotSpec );
 					if( pColor ) {
+						// alpha = (0.01 + 0.99 * clamp(R, 0, 1))^2 with a non-finite
+						// R reading as 0.5: one clamped, squared channel view (a
+						// single source evaluation per lookup), which the
+						// `scalar_painter` `painter` form also expresses, so a
+						// .RISEscene export rebuilds exactly this.
 						const std::string sqName = std::string( slotSpec ) + "::rd_alpha";
 						if( !smgr->GetItem( sqName.c_str() ) ) {
-							RISE::IScalarPainter* pClamped = new ClampedRoughnessToAlphaScalarPainter( *pColor );
-							const bool added = smgr->AddItem( pClamped, sqName.c_str() );
-							pClamped->release();
+							RISE::IScalarPainter* pAlpha = 0;
+							RISE::RISE_API_CreateClampedPainterChannelScalarPainter(
+								&pAlpha, *pColor, 0, RISE::Scalar( 0.99 ), RISE::Scalar( 0.01 ),
+								true, RISE::Scalar( 0.0 ), RISE::Scalar( 1.0 ), RISE::Scalar( 0.5 ), true );
+							const bool added = pAlpha && smgr->AddItem( pAlpha, sqName.c_str() );
+							RISE::safe_release( pAlpha );
 							if( !added ) {
 								write_error( error_message, error_message_size,
 									"Failed to register clamped alpha wrapper for rough dielectric" );
 								return false;
 							}
+							rec::RecordClampedChannelScalar( sqName, slotSpec, 0, 0.99, 0.01, 0.0, 1.0, 0.5, true );
 						}
 						outName = sqName;
 						return true;
@@ -1886,7 +3808,7 @@ namespace
 				return false;
 			}
 
-			if( job.AddRoughDielectricMaterial(
+			if( rec::AddRoughDielectricMaterial( job,
 				material_name, iorName.c_str(), alphaXName.c_str(), alphaYName.c_str() ) )
 			{
 				return true;
@@ -1901,7 +3823,7 @@ namespace
 				? material.diffuse_painter_name : "none";
 			const char* transName = ( material.tau_painter_name && material.tau_painter_name[0] )
 				? material.tau_painter_name : "none";
-			if( job.AddDiffuseTransmissionMaterial( material_name, reflName, transName ) ) {
+			if( rec::AddDiffuseTransmissionMaterial( job, material_name, reflName, transName ) ) {
 				return true;
 			}
 			write_error( error_message, error_message_size, "Failed to create a diffuse transmission material" );
@@ -1930,7 +3852,7 @@ namespace
 				}
 			}
 
-			if( job.AddOrenNayarMaterialModel(
+			if( rec::AddOrenNayarMaterialModel( job,
 				material_name, material.diffuse_painter_name, roughArg.c_str(), "energy_preserving" ) )
 			{
 				return true;
@@ -1953,7 +3875,7 @@ namespace
 			return name;
 		}
 		double rgb[3] = { value, value, value };
-		return job.AddUniformColorPainter( name, rgb, "Rec709RGB_Linear" ) ? std::string( name ) : std::string();
+		return rec::AddUniformColorPainter( job, name, rgb, "Rec709RGB_Linear" ) ? std::string( name ) : std::string();
 	}
 
 	//! Cycles' estimate of a metal's complex index once a thin film is
@@ -2013,8 +3935,8 @@ namespace
 		const std::string tintName = registerName + "::tf_tint";
 		double f0Rgb[3] = { f0[0], f0[1], f0[2] };
 		double tintRgb[3] = { tint[0], tint[1], tint[2] };
-		if( !job.AddUniformColorPainter( f0Name.c_str(), f0Rgb, "Rec709RGB_Linear" ) ||
-		    !job.AddUniformColorPainter( tintName.c_str(), tintRgb, "Rec709RGB_Linear" ) ) {
+		if( !rec::AddUniformColorPainter( job, f0Name.c_str(), f0Rgb, "Rec709RGB_Linear" ) ||
+		    !rec::AddUniformColorPainter( job, tintName.c_str(), tintRgb, "Rec709RGB_Linear" ) ) {
 			return false;
 		}
 		const RISE::IPainter* f0Painter = pmgr->GetItem( f0Name.c_str() );
@@ -2050,6 +3972,10 @@ namespace
 		if( ok ) ok = smgr->AddItem( kPainter, kName.c_str() );
 		if( nPainter ) nPainter->release();
 		if( kPainter ) kPainter->release();
+		if( ok ) {
+			rec::RecordPiecewiseScalar( nName, nSamples );
+			rec::RecordPiecewiseScalar( kName, kSamples );
+		}
 		return ok;
 	}
 
@@ -2099,7 +4025,7 @@ namespace
 				rgb[1] = rgb[2] = rgb[0];
 			}
 			baseColor = registerName + "::tf_base";
-			if( got == 0 || !job.AddUniformColorPainter( baseColor.c_str(), rgb, "Rec709RGB_Linear" ) ) {
+			if( got == 0 || !rec::AddUniformColorPainter( job, baseColor.c_str(), rgb, "Rec709RGB_Linear" ) ) {
 				write_error( error_message, error_message_size, "Thin-film material's base_color is neither a registered painter nor a colour literal" );
 				return false;
 			}
@@ -2144,7 +4070,7 @@ namespace
 		char filmThickness[64];
 		std::snprintf( filmThickness, sizeof( filmThickness ), "%.9g", material.thin_film_thickness );
 
-		if( !job.AddGGXEmissiveMaterial(
+		if( !rec::AddGGXEmissiveMaterial( job,
 			registerName.c_str(),
 			diffuse.c_str(),
 			specular.c_str(),
@@ -2279,7 +4205,7 @@ namespace
 				return false;
 			}
 		}
-		else if( !job.AddPBRMetallicRoughnessMaterial(
+		else if( !rec::AddPBRMetallicRoughnessMaterial( job,
 			pbrRegisterName.c_str(),
 			base_color,
 			metallic,
@@ -2357,7 +4283,7 @@ namespace
 			const char* coatNormal = ( material.coat_normal_painter_name && material.coat_normal_painter_name[0] )
 				? material.coat_normal_painter_name : "none";
 
-			return job.AddCoatedMaterialEx(
+			return rec::AddCoatedMaterialEx( job,
 				coatOutputName.c_str(),
 				substrateName.c_str(),
 				coatWeight.c_str(),
@@ -2402,7 +4328,7 @@ namespace
 			// (Blender's Sheen model has no weave-direction concept
 			// either; the anisotropic-GGX case above already carries
 			// its own `tangent_rotation`).
-			if( !job.AddFabricMaterial(
+			if( !rec::AddFabricMaterial( job,
 				fabricRegisterName.c_str(),
 				"custom",
 				pbrRegisterName.c_str(),
@@ -2452,7 +4378,7 @@ namespace
 		// Re-attach the emission the PBR base above deliberately did
 		// NOT bake in, now that the sheen/coat wrap is a legal
 		// (non-emissive) IMaterial to layer it over.
-		if( !job.AddLambertianLuminaireMaterial(
+		if( !rec::AddLambertianLuminaireMaterial( job,
 			finalName.c_str(),
 			material.emission_painter_name,
 			wrapRegisterName.c_str(),
@@ -2501,7 +4427,7 @@ namespace
 		char roughLiteral[64];
 		std::snprintf( roughLiteral, sizeof( roughLiteral ), "%.9g", material.subsurface_roughness );
 
-		if( !job.AddRandomWalkSSSMaterial(
+		if( !rec::AddRandomWalkSSSMaterial( job,
 			sssRegisterName.c_str(),
 			iorLiteral,
 			material.subsurface_absorption,
@@ -2518,7 +4444,7 @@ namespace
 			return true;
 		}
 
-		if( !job.AddLambertianLuminaireMaterial(
+		if( !rec::AddLambertianLuminaireMaterial( job,
 			finalName.c_str(),
 			material.emission_painter_name,
 			sssRegisterName.c_str(),
@@ -2556,12 +4482,12 @@ namespace
             // whereas RGBA image textures carry coverage in channel 3 (CHAN_A).
             const unsigned int alphaChannel =
                 (expression_painters && expression_painters->count(material.alpha_texture_painter_name)) ? 0u : 3u;
-            if (!job.AddPainterChannelScalarPainter(alpha.c_str(), material.alpha_texture_painter_name, alphaChannel, 1, 0)) {
+            if (!rec::AddPainterChannelScalarPainter( job, alpha.c_str(), material.alpha_texture_painter_name, alphaChannel, 1, 0)) {
                 write_error(error_message, error_message_size, "Failed to bind scalar alpha texture");
                 return false;
             }
         }
-        if (!job.SetMaterialAlpha(matName.c_str(), alpha.c_str(),
+        if (!rec::SetMaterialAlpha( job, matName.c_str(), alpha.c_str(),
             material.alpha_mode == RISE_BLENDER_ALPHA_CLIP ? "mask" : "blend", material.alpha_threshold)) {
             write_error(error_message, error_message_size, "Failed to bind material alpha coverage");
             return false;
@@ -2571,7 +4497,7 @@ namespace
         const char* ops[] = {"DefaultEmission", "DefaultDirectLighting"};
         const unsigned int lo[] = {0,0}, hi[] = {100,100};
         const char operations[] = {'+','+'};
-        if (!job.AddAdvancedShader((matName + ".shader").c_str(), 2, ops, lo, hi, operations)) {
+        if (!rec::AddAdvancedShader( job, (matName + ".shader").c_str(), 2, ops, lo, hi, operations)) {
             write_error(error_message, error_message_size, "Failed to register material alpha compatibility shader");
             return false;
         }
@@ -2625,6 +4551,7 @@ namespace
 							"Failed to register scalar wrapper for mix weight painter" );
 						return false;
 					}
+					rec::RecordChannelScalar( wrapperName, slotSpec, 0, 1.0, 0.0 );
 				}
 				outName = wrapperName;
 				return true;
@@ -2710,7 +4637,7 @@ namespace
 			~MixDiagSinkGuard() { RISE::g_cstFinalizeDiagSink = prev; }
 		} diagGuard( mixDiag );
 
-		if( !job.AddMixMaterial(
+		if( !rec::AddMixMaterial( job,
 			material.name,
 			matPtrs.data(),
 			weightPtrs.data(),
@@ -2762,7 +4689,7 @@ namespace
 			const std::string surface_name = std::string( material.name ) + "::surface";
 			if( !create_surface_material( job, material, surface_name.c_str(), error_message, error_message_size ) ) {
 				base_ok = false;
-			} else if( !job.AddLambertianLuminaireMaterial( material.name, material.emission_painter_name, surface_name.c_str(), 1.0 ) ) {
+			} else if( !rec::AddLambertianLuminaireMaterial( job, material.name, material.emission_painter_name, surface_name.c_str(), 1.0 ) ) {
 				write_error( error_message, error_message_size, "Failed to create an emissive material wrapper" );
 				base_ok = false;
 			} else {
@@ -2854,6 +4781,7 @@ namespace
 			}
 		}
 
+		rec::RecordMesh( job, mesh );
 		return true;
 	}
 
@@ -2880,11 +4808,16 @@ namespace
 		// material) -- NULL/empty (the pre-v14 default) keeps the
 		// renderer's default per-rasterizer shader, exactly as before.
 		const char* shaderName = ( object.shader_name && object.shader_name[0] ) ? object.shader_name : 0;
+		// `material "none"` means NO material, as the scene parser reads it
+		// (not the job's registered NullMaterial, which IOR-stack seeding
+		// treats differently): the export then reloads the same object.
+		const char* materialName = ( object.material_name && std::strcmp( object.material_name, "none" ) != 0 ) ?
+			object.material_name : 0;
 
 		if( !job.AddObject(
 			object.name,
 			object.geometry_name,
-			object.material_name,
+			materialName,
 			object.modifier_name,
 			shaderName,
 			object_radiance_map,
@@ -2894,7 +4827,10 @@ namespace
 			object.casts_shadows != 0,
 			object.receives_shadows != 0 ) )
 		{
-			write_error( error_message, error_message_size, "Failed to create an object instance in the RISE job" );
+			const std::string message = std::string( "Failed to create the RISE object '" ) + object.name +
+				"' (geometry '" + object.geometry_name + "', material '" + object.material_name + "', modifier '" +
+				( object.modifier_name ? object.modifier_name : "none" ) + "', shader '" + ( shaderName ? shaderName : "none" ) + "')";
+			write_error( error_message, error_message_size, message.c_str() );
 			return false;
 		}
 
@@ -2919,6 +4855,7 @@ namespace
 		objInfo.random = object.object_random;
 		objInfo.particleRandom = object.particle_random;
 		rise_object->SetObjectInfo( objInfo );
+		rec::RecordObject( object, shaderName );
 		return true;
 	}
 
@@ -2975,8 +4912,9 @@ namespace
 	// physical-anchoring alternative would silently re-light their
 	// asset.  Per-material and switchable: clear
 	// `apply_melanin_parity_rescale` to get RISE's own OMLC-anchored
-	// absorption instead.  A future .RISEscene export path would NOT
-	// apply it -- a scene file is authored in RISE's own units.
+	// absorption instead.  The .RISEscene export (rise_blender_export_scene)
+	// runs this same translation, so the exported `hair_material` carries
+	// the RESCALED concentrations: the file renders what the bridge renders.
 	const double kEumelaninBlenderParityScale   = 0.841 / 0.697;	// ~1.2066
 	const double kPheomelaninBlenderParityScale = 0.733 / 0.400;	// ~1.8325
 
@@ -3113,6 +5051,9 @@ namespace
 			// scalar_painter chunk uses.
 			const bool added = smgr->AddItem( wrapper, wrapperName.c_str() );
 			wrapper->release();
+			if( added ) {
+				rec::RecordChannelScalar( wrapperName, painterName, 0, 1.0, 0.0 );
+			}
 
 			if( !added ) {
 				record_warning( warnings,
@@ -3204,6 +5145,7 @@ namespace
 			if( !added ) {
 				return fallbackLiteral;
 			}
+			rec::RecordChannelScalar( wrapperName, painterName, 0, 1.0, 0.0 );
 		}
 
 		if( !square ) {
@@ -3228,6 +5170,7 @@ namespace
 			if( !added ) {
 				return fallbackLiteral;
 			}
+			rec::RecordMultiplyScalar( squaredName, wrapperName, wrapperName );
 		}
 
 		return squaredName;
@@ -3386,7 +5329,7 @@ namespace
 			job, material.ior_texture_painter_name, "ior (IOR)",
 			who, scalar_literal( material.ior ), warnings );
 
-		if( !job.AddHairMaterial(
+		if( !rec::AddHairMaterial( job,
 			material.name,
 			color.c_str(),
 			sigma_a.c_str(),
@@ -3465,7 +5408,8 @@ namespace
 		descriptor.widthRootScale = double( object.width_root_scale );
 		descriptor.widthTipScale = double( object.width_tip_scale );
 
-		if( !job.AddHairGeometryFromFile( geometry_name.c_str(), descriptor ) ) {
+		const bool hair_added = job.AddHairGeometryFromFile( geometry_name.c_str(), descriptor );
+		if( !hair_added ) {
 			// HairFileLoader logged the specific reason: missing file,
 			// bad magic, truncated arrays, counts over its caps, every
 			// strand rejected.
@@ -3507,6 +5451,9 @@ namespace
 				"'): " + ( object_error[0] ? object_error : "unknown error" ) + "." );
 			return false;
 		}
+		if( object.visible != 0 ) {	// RecordObject leaves a hidden object out of the export
+			rec::RecordHairGeometry( geometry_name.c_str(), object.file_path, descriptor.widthRootScale, descriptor.widthTipScale, object.name );
+		}
 
 		return true;
 	}
@@ -3535,7 +5482,7 @@ namespace
 		case RISE_BLENDER_LIGHT_AREA:
 		{
 			double position[3] = { light.position[0], light.position[1], light.position[2] };
-			if( !job.AddPointOmniLight( light.name, light.intensity, color, kLinear, position, false ) ) {
+			if( !rec::AddPointOmniLight( job, light.name, light.intensity, color, kLinear, position, false ) ) {
 				write_error( error_message, error_message_size, "Failed to add a point light" );
 				return false;
 			}
@@ -3553,7 +5500,7 @@ namespace
 			};
 			const double outer_angle = clamp_value<float>( light.spot_size, 0.0f, float( kPi ) );
 			const double inner_angle = outer_angle * ( 1.0 - clamp_value<float>( light.spot_blend, 0.0f, 1.0f ) );
-			if( !job.AddPointSpotLight( light.name, light.intensity, color, kLinear, focus, inner_angle, outer_angle, position, false ) ) {
+			if( !rec::AddPointSpotLight( job, light.name, light.intensity, color, kLinear, focus, inner_angle, outer_angle, position, false ) ) {
 				write_error( error_message, error_message_size, "Failed to add a spot light" );
 				return false;
 			}
@@ -3563,7 +5510,7 @@ namespace
 		{
 			double direction[3] = { -light.direction[0], -light.direction[1], -light.direction[2] };
 			normalize3( direction );
-			if( !job.AddDirectionalLight( light.name, light.intensity, color, kLinear, direction ) ) {
+			if( !rec::AddDirectionalLight( job, light.name, light.intensity, color, kLinear, direction ) ) {
 				write_error( error_message, error_message_size, "Failed to add a directional light" );
 				return false;
 			}
@@ -3571,7 +5518,7 @@ namespace
 		}
 		case RISE_BLENDER_LIGHT_AMBIENT:
 		default:
-			if( !job.AddAmbientLight( light.name, light.intensity, color, kLinear ) ) {
+			if( !rec::AddAmbientLight( job, light.name, light.intensity, color, kLinear ) ) {
 				write_error( error_message, error_message_size, "Failed to add an ambient light" );
 				return false;
 			}
@@ -3643,6 +5590,7 @@ namespace
 			write_error( error_message, error_message_size, "Failed to create a homogeneous medium" );
 			return false;
 		}
+		rec::RecordHomogeneousMedium( medium );
 
 		(*out_medium) = created_medium;
 		return true;
@@ -3740,6 +5688,12 @@ namespace
 			write_error( error_message, error_message_size, "Failed to create a heterogeneous medium" );
 			return false;
 		}
+		{
+			const double a[3] = { sigma_a[0], sigma_a[1], sigma_a[2] };
+			const double sc[3] = { sigma_s[0], sigma_s[1], sigma_s[2] };
+			const double em[3] = { emission[0], emission[1], emission[2] };
+			rec::RecordHeterogeneousMedium( medium, stack_info, a, sc, em );
+		}
 
 		(*out_medium) = created_medium;
 		return true;
@@ -3766,9 +5720,21 @@ namespace
 		double one[3] = { 1.0, 1.0, 1.0 };
 		const std::string geometry_name = std::string( medium.name ) + "::boundary_geom";
 		const std::string object_name = std::string( medium.name ) + "::boundary_obj";
+		const std::string material_name = std::string( medium.name ) + "::boundary_mat";
 
-		if( !job.AddBoxGeometry( geometry_name.c_str(), width, height, depth ) ) {
+		if( !rec::AddBoxGeometry( job, geometry_name.c_str(), width, height, depth ) ) {
 			write_error( error_message, error_message_size, "Failed to create the heterogeneous volume boundary geometry" );
+			return false;
+		}
+
+		// The box is a pure medium boundary: a null_boundary_material (rays
+		// cross it unchanged; only the enclosure -- and so the active medium
+		// -- changes).  NOT "none" / no material, which TERMINATES paths:
+		// the volume would render as an opaque black box.  It casts no
+		// shadow of its own: the shadow walk attenuates through the medium
+		// (an opaque shadow test would black out everything behind it).
+		if( !rec::AddNullBoundaryMaterial( job, material_name.c_str() ) ) {
+			write_error( error_message, error_message_size, "Failed to create the heterogeneous volume boundary material" );
 			return false;
 		}
 
@@ -3777,14 +5743,14 @@ namespace
 		if( !job.AddObject(
 			object_name.c_str(),
 			geometry_name.c_str(),
-			"none",
+			material_name.c_str(),
 			0,
 			0,
 			volume_object_radiance_map,
 			center,
 			zero,
 			one,
-			true,
+			false,
 			true ) )
 		{
 			write_error( error_message, error_message_size, "Failed to create the heterogeneous volume boundary object" );
@@ -3796,6 +5762,8 @@ namespace
 			write_error( error_message, error_message_size, "Failed to assign the heterogeneous interior medium to its boundary object" );
 			return false;
 		}
+		rec::RecordPositionedObject( object_name.c_str(), geometry_name.c_str(), material_name.c_str(), center, false );
+		rec::RecordInteriorMedium( object_name.c_str(), medium.name );
 
 		return true;
 	}
@@ -3809,12 +5777,31 @@ namespace
 		const size_t error_message_size
 	)
 	{
-		std::map<std::string, const RISE::IMedium*> media;
+		// Every exit -- the refusals and failures included -- releases the
+		// references this function took (the job keeps its own).
+		struct MediaRefs {
+			std::map<std::string, const RISE::IMedium*> map;
+			~MediaRefs() {
+				for( auto& entry : map ) {
+					RISE::IMedium* medium = const_cast<RISE::IMedium*>( entry.second );
+					RISE::safe_release( medium );
+				}
+			}
+		} refs;
+		std::map<std::string, const RISE::IMedium*>& media = refs.map;
 
 		for( uint32_t i = 0; i < scene.num_mediums; ++i ) {
 			const rise_blender_medium& medium = scene.mediums[i];
 			if( !medium.name || !medium.name[0] ) {
 				write_error( error_message, error_message_size, "Encountered a participating medium with no name" );
+				return false;
+			}
+			// A repeated name is ambiguous to every reference (and an export
+			// would write two chunks the load refuses): a hard error, as for
+			// every other RISE entity.
+			if( media.count( medium.name ) ) {
+				const std::string message = std::string( "Two participating media share the name '" ) + medium.name + "'";
+				write_error( error_message, error_message_size, message.c_str() );
 				return false;
 			}
 
@@ -3853,6 +5840,7 @@ namespace
 				return false;
 			}
 			job.GetScene()->SetGlobalMedium( found->second );
+			rec::RecordGlobalMedium( scene.global_medium_name );
 		}
 
 		for( uint32_t i = 0; i < scene.num_objects; ++i ) {
@@ -3867,16 +5855,27 @@ namespace
 				return false;
 			}
 
+			// The containment rule (Object::AssignInteriorMedium for a render,
+			// Job::SetObjectInteriorMedium for a scene load): a mix material
+			// cannot host an interior medium.  Checked here first so the
+			// render and the export both fail with the reason.
+			for( uint32_t m = 0; m < scene.num_materials; ++m ) {
+				const rise_blender_material& mat = scene.materials[m];
+				if( mat.model == RISE_BLENDER_MATERIAL_MIX && mat.name && object.material_name &&
+					std::strcmp( mat.name, object.material_name ) == 0 )
+				{
+					const std::string message = std::string( "Object '" ) + object.name +
+						"' uses a mix material and cannot host an interior medium";
+					write_error( error_message, error_message_size, message.c_str() );
+					return false;
+				}
+			}
 			RISE::IObjectPriv* rise_object = job.GetObjects()->GetItem( object.name );
 			if( !rise_object || !rise_object->AssignInteriorMedium( *( found->second ) ) ) {
 				write_error( error_message, error_message_size, "Failed to assign an interior medium to an object" );
 				return false;
 			}
-		}
-
-		for( std::map<std::string, const RISE::IMedium*>::const_iterator it = media.begin(); it != media.end(); ++it ) {
-			RISE::IMedium* medium = const_cast<RISE::IMedium*>( it->second );
-			RISE::safe_release( medium );
+			rec::RecordInteriorMedium( object.name, object.interior_medium_name );
 		}
 
 		return true;
@@ -3898,7 +5897,7 @@ namespace
 			"DefaultRefraction"
 		};
 
-		if( !job.AddStandardShader( kShaderName, 4, shader_ops ) ) {
+		if( !rec::AddStandardShader( job, kShaderName, 4, shader_ops ) ) {
 			write_error( error_message, error_message_size, "Failed to assemble the RISE shader stack" );
 			return false;
 		}
@@ -4057,6 +6056,130 @@ namespace
 		radiance_map_config.isBackground = scene.world_radiance_is_background != 0;
 	}
 
+	//! Records the rasterizer chunk configure_rasterizer just installed.
+	//! Every shared parameter group is offered and the chunk's own
+	//! descriptor keeps what that rasterizer accepts (ChunkText::Lenient),
+	//! warning when a dropped value is not the default.
+	struct RasterizerRecord
+	{
+		const char* keyword;
+		uint32_t pixel_samples, light_samples, max_recursion, eye_depth, light_depth;
+		bool pixelpel, bidir, vcm, mlt, autoDispatch;
+		uint32_t mlt_bootstrap, mlt_chains, mlt_mutations;
+		double mlt_large_step;
+		bool vc, vm;
+	};
+
+	void record_rasterizer(
+		const RasterizerRecord& rr,
+		const rise_blender_render_settings& settings,
+		const RISE::SMSConfig& sms,
+		const RISE::PathGuidingConfig& guiding,
+		const RISE::AdaptiveSamplingConfig& adaptive,
+		const RISE::StabilityConfig& stability,
+		const RISE::ProgressiveConfig& progressive,
+		const RISE::PixelFilterConfig& filter,
+		const RISE::RadianceMapConfig& radiance )
+	{
+		SceneTextRecorder* r = rec::Active();
+		if( !r ) {
+			return;
+		}
+		static const char* const kQuality[] = { "auto", "high", "balanced", "fast" };
+		static const char* const kDevice[] = { "auto", "cpu", "gpu" };
+		ChunkText c( *r, rr.keyword );
+		c.Lenient();
+		if( !rr.mlt ) {
+			c.UInt( "samples", rr.pixel_samples );
+		}
+		c.Ref( "defaultshader", kShaderName ).Bool( "show_luminaires", settings.show_lights != 0 )
+			.Bool( "oidn_denoise", settings.oidn_denoise != 0 )
+			.Str( "oidn_quality", kQuality[settings.oidn_quality <= 3 ? settings.oidn_quality : 0] )
+			.Str( "oidn_device", kDevice[settings.oidn_device <= 2 ? settings.oidn_device : 0] )
+			.Str( "oidn_prefilter", settings.oidn_prefilter == 1 ? "accurate" : "fast" );
+		if( rr.pixelpel ) {
+			c.UInt( "max_recursion", rr.max_recursion ).UInt( "lum_samples", rr.light_samples ).Num( "luminary_sampler_param", 0.0 );
+		}
+		if( rr.bidir || rr.mlt ) {
+			c.UInt( "max_eye_depth", rr.eye_depth ).UInt( "max_light_depth", rr.light_depth );
+		}
+		if( rr.vcm ) {
+			c.Num( "merge_radius", settings.vcm_merge_radius ).Bool( "vc_enabled", rr.vc ).Bool( "vm_enabled", rr.vm );
+		}
+		if( rr.mlt ) {
+			c.UInt( "bootstrap_samples", rr.mlt_bootstrap ).UInt( "chains", rr.mlt_chains )
+				.UInt( "mutations_per_pixel", rr.mlt_mutations ).Num( "large_step_prob", rr.mlt_large_step );
+		}
+		if( rr.autoDispatch ) {
+			c.Str( "integrator", "auto" ).Bool( "probe", true );
+		}
+		if( !rr.mlt && !( radiance.name == "none" ) && radiance.name.size() ) {
+			const double orient[3] = { radiance.orientation[0], radiance.orientation[1], radiance.orientation[2] };
+			c.Ref( "radiance_map", radiance.name.c_str() ).Num( "radiance_scale", radiance.scale )
+				.Str( "radiance_orient", rec::DegreesVec( orient ) ).Bool( "radiance_background", radiance.isBackground );
+		}
+		c.Str( "pixel_filter", filter.filter.c_str() ).Num( "pixel_filter_width", filter.width )
+			.Num( "pixel_filter_height", filter.height ).Num( "pixel_filter_paramA", filter.paramA )
+			.Num( "pixel_filter_paramB", filter.paramB );
+		// MLT is built without an adaptive or progressive config
+		// (SetMLTRasterizer takes neither), so those settings never reach
+		// its render: nothing to record, nothing to warn about.
+		if( !rr.mlt ) {
+			c.UInt( "adaptive_max_samples", adaptive.maxSamples ).Num( "adaptive_threshold", adaptive.threshold )
+				.Bool( "show_adaptive_map", adaptive.showMap );
+		}
+		c.Num( "direct_clamp", stability.directClamp ).Num( "indirect_clamp", stability.indirectClamp )
+			.Num( "filter_glossy", stability.filterGlossy ).UInt( "rr_min_depth", stability.rrMinDepth )
+			.Num( "rr_threshold", stability.rrThreshold )
+			.UInt( "max_diffuse_bounce", stability.maxDiffuseBounce ).UInt( "max_glossy_bounce", stability.maxGlossyBounce )
+			.UInt( "max_transmission_bounce", stability.maxTransmissionBounce )
+			.UInt( "max_translucent_bounce", stability.maxTranslucentBounce )
+			.UInt( "max_volume_bounce", stability.maxVolumeBounce ).Bool( "light_bvh", stability.useLightBVH )
+			.Bool( "optimal_mis", stability.optimalMIS );
+		// Sub-settings of a feature that is off are irrelevant to the image,
+		// so they are only offered (and only warned about) when it is on.
+		if( stability.optimalMIS ) {
+			c.UInt( "optimal_mis_training_iterations", stability.optimalMISTrainingIterations )
+				.UInt( "optimal_mis_tile_size", stability.optimalMISTileSize );
+		}
+		if( !rr.mlt ) {
+			c.Bool( "progressive_rendering", progressive.enabled ).UInt( "progressive_samples_per_pass", progressive.samplesPerPass );
+		}
+		const bool spectral_pt = std::strcmp( rr.keyword, "pathtracing_spectral_rasterizer" ) == 0;
+		if( ( std::strcmp( rr.keyword, "pathtracing_pel_rasterizer" ) == 0 || spectral_pt ) && sms.enabled ) {
+			c.Bool( "sms_enabled", sms.enabled ).UInt( "sms_max_iterations", sms.maxIterations ).Num( "sms_threshold", sms.threshold )
+				.UInt( "sms_max_chain_depth", sms.maxChainDepth ).Bool( "sms_biased", sms.biased )
+				.UInt( "sms_bernoulli_trials", sms.bernoulliTrials ).UInt( "sms_multi_trials", sms.multiTrials )
+				.UInt( "sms_photon_count", sms.photonCount ).Bool( "sms_two_stage", sms.twoStage )
+				.Str( "sms_seeding", sms.seedingMode == RISE::SMSSeedingMode::Uniform ? "uniform" : "snell" )
+				.UInt( "sms_target_bounces", sms.targetBounces ).Bool( "sms_extended", sms.extended );
+			const RISE::SMSConfig defaults;
+			if( sms.maxPhotonSeedsPerShadingPoint != defaults.maxPhotonSeedsPerShadingPoint ||
+				sms.useLevenbergMarquardt != defaults.useLevenbergMarquardt )
+			{
+				r->Warn( "SMS photon-seed and Levenberg-Marquardt settings have no .RISEscene parameter; the exported scene uses their defaults." );
+			}
+		}
+		const bool auto_spectral = std::strcmp( rr.keyword, "auto_spectral_rasterizer" ) == 0;
+		if( !spectral_pt && !auto_spectral && !rr.mlt && guiding.enabled ) {
+			c.Bool( "pathguiding", guiding.enabled ).UInt( "pathguiding_iterations", guiding.trainingIterations )
+				.UInt( "pathguiding_spp", guiding.trainingSPP ).Bool( "pathguiding_combine_training", guiding.combineTrainingIterations )
+				.Bool( "pathguiding_online", guiding.online ).UInt( "pathguiding_warmup_iterations", guiding.warmupIterations )
+				.Num( "pathguiding_alpha", guiding.alpha ).Bool( "pathguiding_learned_alpha", guiding.learnedAlpha )
+				.UInt( "pathguiding_max_depth", guiding.maxGuidingDepth ).UInt( "pathguiding_light_max_depth", guiding.maxLightGuidingDepth )
+				.Str( "pathguiding_sampling_type", guiding.samplingType == RISE::eGuidingRIS ? "ris" : "OneSampleMIS" )
+				.UInt( "pathguiding_ris_candidates", guiding.risCandidates );
+		}
+		if( settings.use_region != 0 ) {
+			r->Warn( "Render region (Crop to Render Region) is a render-time option; the exported scene renders the full frame." );
+		}
+		if( settings.film_transparent != 0 ) {
+			r->Warn( "Transparent film is a render-time option with no .RISEscene equivalent; the exported scene renders an "
+				"opaque background (the world is still hidden from camera rays)." );
+		}
+		c.Commit();
+	}
+
 	bool configure_rasterizer(
 		RISE::IJobPriv& job,
 		const rise_blender_render_settings& settings,
@@ -4143,6 +6266,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the pixel rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "pixelpel_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, true, false, false, false, false, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 
 		case RISE_BLENDER_RASTERIZER_PT_PEL:
@@ -4155,6 +6282,10 @@ namespace
 			{
 				write_error( error_message, error_message_size, "Failed to create the PT-pel rasterizer" );
 				return false;
+			}
+			{
+				RasterizerRecord rr = { "pathtracing_pel_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, false, false, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
 			}
 			return true;
 
@@ -4170,6 +6301,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the PT-spectral rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "pathtracing_spectral_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, false, false, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 
 		case RISE_BLENDER_RASTERIZER_BDPT_PEL:
@@ -4183,6 +6318,10 @@ namespace
 			{
 				write_error( error_message, error_message_size, "Failed to create the BDPT-pel rasterizer" );
 				return false;
+			}
+			{
+				RasterizerRecord rr = { "bdpt_pel_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, true, false, false, false, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
 			}
 			return true;
 
@@ -4198,6 +6337,10 @@ namespace
 			{
 				write_error( error_message, error_message_size, "Failed to create the BDPT-spectral rasterizer" );
 				return false;
+			}
+			{
+				RasterizerRecord rr = { "bdpt_spectral_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, true, false, false, false, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
 			}
 			return true;
 
@@ -4221,6 +6364,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the VCM-pel rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "vcm_pel_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, true, true, false, false, 0u, 0u, 0u, 0.0, enable_vc, enable_vm };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 		}
 
@@ -4241,6 +6388,10 @@ namespace
 			{
 				write_error( error_message, error_message_size, "Failed to create the VCM-spectral rasterizer" );
 				return false;
+			}
+			{
+				RasterizerRecord rr = { "vcm_spectral_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, true, true, false, false, 0u, 0u, 0u, 0.0, enable_vc, enable_vm };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
 			}
 			return true;
 		}
@@ -4264,6 +6415,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the MLT-pel rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "mlt_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, true, false, n_bootstrap, n_chains, mutations, large_step, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 		}
 
@@ -4285,6 +6440,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the MLT-spectral rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "mlt_spectral_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, true, false, n_bootstrap, n_chains, mutations, large_step, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 		}
 
@@ -4301,6 +6460,10 @@ namespace
 				write_error( error_message, error_message_size, "Failed to create the auto rasterizer" );
 				return false;
 			}
+			{
+				RasterizerRecord rr = { "auto_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, false, true, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
+			}
 			return true;
 
 		case RISE_BLENDER_RASTERIZER_AUTO_SPECTRAL:
@@ -4316,6 +6479,10 @@ namespace
 			{
 				write_error( error_message, error_message_size, "Failed to create the auto-spectral rasterizer" );
 				return false;
+			}
+			{
+				RasterizerRecord rr = { "auto_spectral_rasterizer", pixel_samples, light_samples, max_recursion, bidir_eye, bidir_light, false, false, false, false, true, 0u, 0u, 0u, 0.0, false, false };
+				record_rasterizer( rr, settings, sms_config, guiding_config, adaptive_config, stability_config, progressive_config, pixel_filter_config, radiance_map_config );
 			}
 			return true;
 
@@ -4395,15 +6562,175 @@ namespace {
 
 	// Defined after `struct rise_blender_viewport_session` below.
 	void drain_deferred_viewport_destroys_locked();
+	void release_engine_lock_draining( std::unique_lock<std::mutex>& engine_lock ) noexcept;
 
-	struct DeferredDestroyDrainer {
-		~DeferredDestroyDrainer() noexcept {
-			try {
-				drain_deferred_viewport_destroys_locked();
-			} catch( ... ) {
+	//! Owns the release of `g_bridge_engine_mutex` for one bridge call.
+	//!
+	//! A viewport destroy that finds the engine busy queues its session for
+	//! the current holder to delete.  The holder's last act is to check that
+	//! queue and unlock the engine as ONE step under
+	//! `g_deferred_viewport_destroy_mutex` (release_engine_lock_draining), and
+	//! the destroyer queues under that same mutex, so a queued session is
+	//! always seen by some holder -- it is not stranded between the holder's
+	//! final drain and its unlock (barring a spurious try_lock failure, which
+	//! the standard permits and pthread / SRWLOCK do not exhibit; then it is
+	//! deleted by the next bridge call or shutdown).
+	//! Declare it right after the lock: objects declared later (the job, the
+	//! session mutex guard) are destroyed first, still under the engine lock.
+	struct EngineLockScope {
+		std::unique_lock<std::mutex>& lock;
+		explicit EngineLockScope( std::unique_lock<std::mutex>& l ) : lock( l ) {}
+		EngineLockScope( const EngineLockScope& ) = delete;
+		EngineLockScope& operator=( const EngineLockScope& ) = delete;
+		~EngineLockScope() noexcept { release_engine_lock_draining( lock ); }
+	};
+
+} // namespace
+
+namespace {
+
+	//! The scene build a final render runs, from the camera through the
+	//! rasterizer.  ABI v28: shared by rise_blender_render_scene_ex and
+	//! rise_blender_export_scene, so an export is the render's own
+	//! translation rather than a second one.  `progress` may be null (no
+	//! cancellation polling).  On failure `error_message` is set and the
+	//! caller releases the job.
+	bool build_render_job(
+		RISE::IJobPriv& job,
+		const rise_blender_scene& scene,
+		const rise_blender_render_settings& settings,
+		ProgressBridge* progress,
+		VolumeCacheGuard& volume_cache_guard,
+		std::vector<std::string>& warnings,
+		char* error_message,
+		const size_t error_message_size
+	)
+	{
+		// Top-level BVH for the scene's objects.  CLAUDE.md documents the
+		// production default as (leaf=4, depth=32) — same as
+		// `InitializeContainers` installs; we re-call to be explicit and to
+		// keep this on the documented path.  The previous (leaf=100,
+		// depth=8) silently overflowed for any scene with > 25k objects:
+		// 2^8 leaves × 100 objects/leaf = 25,600 max-addressable objects.
+		// Real Blender scenes (Geometry-Nodes scatters, packed grass,
+		// foliage instancing) routinely exceed 80k objects; the overflow
+		// collapsed traversal so that primary rays never found a hit, and
+		// the whole frame rendered as just the world IBL.  See the
+		// lone-monk scene (≈ 87,800 objects) which failed silently under
+		// the old caps.
+		job.SetPrimaryAcceleration( true, false, 4, 32 );
+
+		if( !configure_camera( job, *scene.camera, error_message, error_message_size ) ) {
+			return false;
+		}
+
+		std::unordered_set<std::string> expression_painters;
+		for( uint32_t i = 0; i < scene.num_painters; ++i ) {
+			if( progress && progress->PollStageCancel() ) {
+				write_error( error_message, error_message_size, "RISE render canceled" );
+				return false;
+			}
+			if( !add_painter( job, scene.painters[i], error_message, error_message_size ) ) {
+				return false;
+			}
+			if( scene.painters[i].kind == RISE_BLENDER_PAINTER_EXPRESSION &&
+				scene.painters[i].name && scene.painters[i].name[0] )
+			{
+				expression_painters.insert( scene.painters[i].name );
 			}
 		}
-	};
+
+		for( uint32_t i = 0; i < scene.num_modifiers; ++i ) {
+			if( !add_modifier( job, scene.modifiers[i], error_message, error_message_size ) ) {
+				return false;
+			}
+		}
+
+		// DL-193 (docs/DEBT_LEDGER.md): tracked here, from the SCENE struct
+		// directly rather than from anything `add_material` decides, since
+		// `alpha_mode` is authoritative regardless of which model branch a
+		// material takes.  Consumed after `configure_rasterizer` below.
+		for( uint32_t i = 0; i < scene.num_materials; ++i ) {
+			if( !add_material( job, scene.materials[i], error_message, error_message_size, &expression_painters ) ) {
+				return false;
+			}
+
+		}
+
+		for( uint32_t i = 0; i < scene.num_meshes; ++i ) {
+			if( progress && progress->PollStageCancel() ) {
+				write_error( error_message, error_message_size, "RISE render canceled" );
+				return false;
+			}
+			if( !add_mesh( job, scene.meshes[i], error_message, error_message_size ) ) {
+				return false;
+			}
+		}
+
+		for( uint32_t i = 0; i < scene.num_objects; ++i ) {
+			if( ( i & 63u ) == 0u && progress && progress->PollStageCancel() ) {
+				write_error( error_message, error_message_size, "RISE render canceled" );
+				return false;
+			}
+			if( !add_object( job, scene.objects[i], error_message, error_message_size ) ) {
+				return false;
+			}
+		}
+
+		// Hair / fur grooms (ABI v9).  Materials first -- a hair object
+		// names one.  Both loops are non-fatal: a failure skips that groom
+		// and records a warning for the result struct (see the hair block
+		// in the anonymous namespace above for why).
+		for( uint32_t i = 0; i < scene.num_hair_materials; ++i ) {
+			(void)add_hair_material( job, scene.hair_materials[i], warnings );
+		}
+
+		for( uint32_t i = 0; i < scene.num_hair_objects; ++i ) {
+			if( progress && progress->PollStageCancel() ) {
+				write_error( error_message, error_message_size, "RISE render canceled" );
+				return false;
+			}
+			(void)add_hair_object( job, scene.hair_objects[i], warnings );
+		}
+
+		if( !create_and_assign_media( job, scene, settings, volume_cache_guard, error_message, error_message_size ) ) {
+			return false;
+		}
+
+		for( uint32_t i = 0; i < scene.num_lights; ++i ) {
+			if( !add_light( job, scene.lights[i], error_message, error_message_size ) ) {
+				return false;
+			}
+		}
+
+		if( scene.use_world_ambient && scene.world_strength > 1e-6f && color_non_zero( scene.world_color ) ) {
+			rise_blender_light ambient;
+			std::memset( &ambient, 0, sizeof( ambient ) );
+			ambient.name = "rise_blender_world_ambient";
+			ambient.type = RISE_BLENDER_LIGHT_AMBIENT;
+			ambient.color[0] = scene.world_color[0];
+			ambient.color[1] = scene.world_color[1];
+			ambient.color[2] = scene.world_color[2];
+			ambient.intensity = scene.world_strength;
+			if( !add_light( job, ambient, error_message, error_message_size ) ) {
+				return false;
+			}
+		}
+
+		if( !configure_shader( job, settings, error_message, error_message_size ) ) {
+			return false;
+		}
+
+		if( !configure_rasterizer( job, settings, scene, error_message, error_message_size ) ) {
+			return false;
+		}
+
+		RISE::IRasterizer* active_rasterizer = job.GetRasterizer();
+		if( settings.film_transparent != 0 && active_rasterizer ) {
+			active_rasterizer->SetTransparentBackground( true );
+		}
+		return true;
+	}
 
 } // namespace
 
@@ -4436,8 +6763,8 @@ extern "C" int rise_blender_render_scene_ex(
 		return 0;
 	}
 
-	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
-	DeferredDestroyDrainer drain_on_exit;
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex );
+	EngineLockScope engine_scope( engine_lock );
 
 	RISE::IJobPriv* job = 0;
 	try {
@@ -4471,140 +6798,12 @@ extern "C" int rise_blender_render_scene_ex(
 			write_error( error_message, error_message_size, "RISE render canceled" );
 			return 0;
 		}
-		// Top-level BVH for the scene's objects.  CLAUDE.md documents the
-		// production default as (leaf=4, depth=32) — same as
-		// `InitializeContainers` installs; we re-call to be explicit and to
-		// keep this on the documented path.  The previous (leaf=100,
-		// depth=8) silently overflowed for any scene with > 25k objects:
-		// 2^8 leaves × 100 objects/leaf = 25,600 max-addressable objects.
-		// Real Blender scenes (Geometry-Nodes scatters, packed grass,
-		// foliage instancing) routinely exceed 80k objects; the overflow
-		// collapsed traversal so that primary rays never found a hit, and
-		// the whole frame rendered as just the world IBL.  See the
-		// lone-monk scene (≈ 87,800 objects) which failed silently under
-		// the old caps.
-		job->SetPrimaryAcceleration( true, false, 4, 32 );
-
-		if( !configure_camera( *job, *scene->camera, error_message, error_message_size ) ) {
-			RISE::safe_release( job );
+		if( !build_render_job( *job, *scene, *settings, &progress, volume_cache_guard, warnings,
+				error_message, error_message_size ) )
+		{
 			return 0;
 		}
-
-		std::unordered_set<std::string> expression_painters;
-		for( uint32_t i = 0; i < scene->num_painters; ++i ) {
-			if( progress.PollStageCancel() ) {
-				write_error( error_message, error_message_size, "RISE render canceled" );
-				return 0;
-			}
-			if( !add_painter( *job, scene->painters[i], error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-			if( scene->painters[i].kind == RISE_BLENDER_PAINTER_EXPRESSION &&
-				scene->painters[i].name && scene->painters[i].name[0] )
-			{
-				expression_painters.insert( scene->painters[i].name );
-			}
-		}
-
-		for( uint32_t i = 0; i < scene->num_modifiers; ++i ) {
-			if( !add_modifier( *job, scene->modifiers[i], error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-		}
-
-		// DL-193 (docs/DEBT_LEDGER.md): tracked here, from the SCENE struct
-		// directly rather than from anything `add_material` decides, since
-		// `alpha_mode` is authoritative regardless of which model branch a
-		// material takes.  Consumed after `configure_rasterizer` below.
-		for( uint32_t i = 0; i < scene->num_materials; ++i ) {
-			if( !add_material( *job, scene->materials[i], error_message, error_message_size, &expression_painters ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-
-		}
-
-		for( uint32_t i = 0; i < scene->num_meshes; ++i ) {
-			if( progress.PollStageCancel() ) {
-				write_error( error_message, error_message_size, "RISE render canceled" );
-				return 0;
-			}
-			if( !add_mesh( *job, scene->meshes[i], error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-		}
-
-		for( uint32_t i = 0; i < scene->num_objects; ++i ) {
-			if( ( i & 63u ) == 0u && progress.PollStageCancel() ) {
-				write_error( error_message, error_message_size, "RISE render canceled" );
-				return 0;
-			}
-			if( !add_object( *job, scene->objects[i], error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-		}
-
-		// Hair / fur grooms (ABI v9).  Materials first -- a hair object
-		// names one.  Both loops are non-fatal: a failure skips that groom
-		// and records a warning for the result struct (see the hair block
-		// in the anonymous namespace above for why).
-		for( uint32_t i = 0; i < scene->num_hair_materials; ++i ) {
-			(void)add_hair_material( *job, scene->hair_materials[i], warnings );
-		}
-
-		for( uint32_t i = 0; i < scene->num_hair_objects; ++i ) {
-			if( progress.PollStageCancel() ) {
-				write_error( error_message, error_message_size, "RISE render canceled" );
-				return 0;
-			}
-			(void)add_hair_object( *job, scene->hair_objects[i], warnings );
-		}
-
-		if( !create_and_assign_media( *job, *scene, *settings, volume_cache_guard, error_message, error_message_size ) ) {
-			RISE::safe_release( job );
-			return 0;
-		}
-
-		for( uint32_t i = 0; i < scene->num_lights; ++i ) {
-			if( !add_light( *job, scene->lights[i], error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-		}
-
-		if( scene->use_world_ambient && scene->world_strength > 1e-6f && color_non_zero( scene->world_color ) ) {
-			rise_blender_light ambient;
-			std::memset( &ambient, 0, sizeof( ambient ) );
-			ambient.name = "rise_blender_world_ambient";
-			ambient.type = RISE_BLENDER_LIGHT_AMBIENT;
-			ambient.color[0] = scene->world_color[0];
-			ambient.color[1] = scene->world_color[1];
-			ambient.color[2] = scene->world_color[2];
-			ambient.intensity = scene->world_strength;
-			if( !add_light( *job, ambient, error_message, error_message_size ) ) {
-				RISE::safe_release( job );
-				return 0;
-			}
-		}
-
-		if( !configure_shader( *job, *settings, error_message, error_message_size ) ) {
-			RISE::safe_release( job );
-			return 0;
-		}
-
-		if( !configure_rasterizer( *job, *settings, *scene, error_message, error_message_size ) ) {
-			RISE::safe_release( job );
-			return 0;
-		}
-
 		RISE::IRasterizer* active_rasterizer = job->GetRasterizer();
-		if( settings->film_transparent != 0 && active_rasterizer ) {
-			active_rasterizer->SetTransparentBackground( true );
-		}
 
 		if( !job->AddCallbackRasterizerOutput( &raster_output ) ) {
 			write_error( error_message, error_message_size, "Failed to attach the rasterizer callback output" );
@@ -4891,6 +7090,32 @@ namespace {
 		}
 	}
 
+	void release_engine_lock_draining( std::unique_lock<std::mutex>& engine_lock ) noexcept
+	{
+		if( !engine_lock.owns_lock() ) {
+			return;
+		}
+		for( ;; ) {
+			std::vector<rise_blender_viewport_session*> pending;
+			{
+				std::lock_guard<std::mutex> defer_lock( g_deferred_viewport_destroy_mutex );
+				if( g_deferred_viewport_destroys.empty() ) {
+					// Unlock while still holding the deferral mutex: a destroy
+					// that queues after this point finds the engine free.
+					engine_lock.unlock();
+					return;
+				}
+				pending.swap( g_deferred_viewport_destroys );
+			}
+			for( rise_blender_viewport_session* s : pending ) {
+				try {
+					delete s;
+				} catch( ... ) {
+				}
+			}
+		}
+	}
+
 } // namespace
 
 extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
@@ -4908,13 +7133,14 @@ extern "C" rise_blender_viewport_session* rise_blender_viewport_create(
 
 	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
 	if( !engine_lock.owns_lock() ) {
-		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		write_error( error_message, error_message_size, "RISE engine busy (another call -- a render, export, preview or viewport build -- holds the engine)" );
 		return 0;
 	}
-	DeferredDestroyDrainer drain_on_exit;
+	EngineLockScope engine_scope( engine_lock );
 
-	std::unique_ptr<rise_blender_viewport_session> session( new rise_blender_viewport_session() );
+	std::unique_ptr<rise_blender_viewport_session> session;
 	try {
+		session.reset( new rise_blender_viewport_session() );
 		if( !RISE::RISE_CreateJobPriv( &session->job ) || !session->job ) {
 			write_error( error_message, error_message_size, "Failed to create a RISE job for viewport" );
 			return 0;
@@ -5051,10 +7277,10 @@ extern "C" int rise_blender_viewport_render(
 
 	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
 	if( !engine_lock.owns_lock() ) {
-		write_error( error_message, error_message_size, "RISE engine busy (render in progress)" );
+		write_error( error_message, error_message_size, "RISE engine busy (another call -- a render, export, preview or viewport build -- holds the engine)" );
 		return 0;
 	}
-	DeferredDestroyDrainer drain_on_exit;
+	EngineLockScope engine_scope( engine_lock );
 
 	std::lock_guard<std::mutex> lock( session->mutex );
 	try {
@@ -5115,33 +7341,273 @@ extern "C" int rise_blender_viewport_render(
 	}
 }
 
+extern "C" int rise_blender_viewport_set_object_transforms(
+	rise_blender_viewport_session* session,
+	const char* const* names,
+	const float* matrices,
+	uint32_t count,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( !session || !session->job || ( count > 0 && ( !names || !matrices ) ) ) {
+		write_error( error_message, error_message_size, "rise_blender_viewport_set_object_transforms received null input" );
+		return 0;
+	}
+
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+	if( !engine_lock.owns_lock() ) {
+		write_error( error_message, error_message_size, "RISE engine busy (another call -- a render, export, preview or viewport build -- holds the engine)" );
+		return 0;
+	}
+	EngineLockScope engine_scope( engine_lock );
+
+	std::lock_guard<std::mutex> lock( session->mutex );
+	try {
+		RISE::IObjectManager* objects = session->job->GetObjects();
+		if( !objects ) {
+			write_error( error_message, error_message_size, "Viewport session has no object manager" );
+			return 0;
+		}
+
+		// Validate everything first: the edit is all-or-nothing, so a bad
+		// name or matrix leaves the session exactly as it was.
+		std::vector<RISE::IObjectPriv*> targets( count, 0 );
+		for( uint32_t i = 0; i < count; ++i ) {
+			if( !names[i] ) {
+				write_error( error_message, error_message_size, "Viewport transform update has a null object name" );
+				return 0;
+			}
+			targets[i] = objects->GetItem( names[i] );
+			if( !targets[i] ) {
+				const std::string message = std::string( "Viewport transform update names an unknown object: " ) + names[i];
+				write_error( error_message, error_message_size, message.c_str() );
+				return 0;
+			}
+			for( uint32_t k = 0; k < 16; ++k ) {
+				if( !std::isfinite( matrices[size_t( i ) * 16u + k] ) ) {
+					const std::string message = std::string( "Viewport transform update has a non-finite matrix for object: " ) + names[i];
+					write_error( error_message, error_message_size, message.c_str() );
+					return 0;
+				}
+			}
+		}
+
+		// The same chain SceneEditor runs for a live transform edit
+		// (SceneEditor.cpp header: finalize, reset runtime data, invalidate
+		// the spatial structure), then rebuild the TLAS once for the batch.
+		bool movedEmitter = false;
+		for( uint32_t i = 0; i < count; ++i ) {
+			RISE::IObjectPriv* object = targets[i];
+			object->ClearAllTransforms();
+			object->PushTopTransStack( blender_matrix_to_rise_matrix( matrices + size_t( i ) * 16u ) );
+			object->FinalizeTransformations();
+			object->ResetRuntimeData();
+			const RISE::IMaterial* material = object->GetMaterial();
+			movedEmitter = movedEmitter || ( material && material->GetEmitter() );
+		}
+		if( count > 0 ) {
+			objects->InvalidateSpatialStructure();
+			objects->PrepareForRendering();
+		}
+		// A moved EMISSIVE object changes its luminary's area and position,
+		// which the light sampler caches when a caster attaches; bump the
+		// light topology generation so the next attach rebuilds it
+		// (SceneEditor::BumpSceneLightGenerationIfMaterialEmits).
+		if( movedEmitter ) {
+			if( RISE::Implementation::Scene* concrete = dynamic_cast<RISE::Implementation::Scene*>( session->job->GetScene() ) ) {
+				concrete->BumpLightTopologyGeneration();
+			}
+		}
+		return 1;
+	} catch( const std::exception& failure ) {
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		write_error( error_message, error_message_size, "Unexpected error updating RISE viewport transforms" );
+		return 0;
+	}
+}
+
 extern "C" void rise_blender_viewport_destroy( rise_blender_viewport_session* session )
 {
 	if( !session ) {
 		return;
 	}
-	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
-	if( engine_lock.owns_lock() ) {
-		delete session;
-		drain_deferred_viewport_destroys_locked();
-	} else {
-		{
-			std::lock_guard<std::mutex> defer_lock( g_deferred_viewport_destroy_mutex );
+	// Lock order: the deferral mutex, THEN a non-blocking try on the engine
+	// lock.  A holder takes them the other way round only in
+	// release_engine_lock_draining, where it BLOCKS on the deferral mutex
+	// while we never block on the engine, so there is no deadlock -- and
+	// because the holder unlocks the engine under the deferral mutex, a
+	// session queued here is always drained by that holder or a later one.
+	// A destroy reached on the thread that itself HOLDS the engine (a Python
+	// __del__ run from a render callback) try-locks a mutex it owns: formally
+	// undefined in the standard, in practice a failed try on pthread and
+	// SRWLOCK, so the session is queued and drained when that call returns.
+	try {
+		std::unique_lock<std::mutex> defer_lock( g_deferred_viewport_destroy_mutex );
+		std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex, std::try_to_lock );
+		if( !engine_lock.owns_lock() ) {
 			g_deferred_viewport_destroys.push_back( session );
+			return;
 		}
-		// Close the unlock race window: if the engine became free right after
-		// our first try_to_lock failed, drain immediately so the session does
-		// not linger until the next bridge call.
-		std::unique_lock<std::mutex> retry_lock( g_bridge_engine_mutex, std::try_to_lock );
-		if( retry_lock.owns_lock() ) {
-			drain_deferred_viewport_destroys_locked();
+		defer_lock.unlock();
+		EngineLockScope engine_scope( engine_lock );
+		delete session;
+	} catch( ... ) {
+		// push_back failed to allocate: leak the session rather than delete
+		// it under a render that may still be using RISE's shared state.
+	}
+}
+
+extern "C" int rise_blender_export_scene(
+	const rise_blender_scene* scene,
+	const rise_blender_render_settings* settings,
+	const char* scene_path,
+	char* warnings_out,
+	size_t warnings_size,
+	char* error_message,
+	size_t error_message_size
+)
+{
+	write_error( error_message, error_message_size, "" );
+	if( warnings_out && warnings_size ) {
+		warnings_out[0] = '\0';
+	}
+	if( !scene || !scene->camera || !settings || !scene_path || !scene_path[0] ) {
+		write_error( error_message, error_message_size, "rise_blender_export_scene received null input" );
+		return 0;
+	}
+
+	// Blocking, deliberately: an export is a one-off user action that must
+	// not fail just because the engine is in use.  It can wait for a whole
+	// viewport build, an object move's TLAS rebuild, or a material-preview
+	// render (each holds the engine); none of those holders waits on the
+	// caller, and ctypes releases the GIL while this waits, so the wait is
+	// bounded by that work and cannot deadlock.  (A final render cannot
+	// overlap it: the export runs as Blender's one render pass.)
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex );
+	EngineLockScope engine_scope( engine_lock );
+
+	RISE::IJobPriv* job = 0;
+	try {
+		std::error_code ec;
+		// UTF-8 from the add-on on every platform (u8path, not the narrow
+		// constructor that Windows reads in the ANSI code page).
+		const std::filesystem::path path = std::filesystem::absolute( std::filesystem::u8path( scene_path ), ec ).lexically_normal();
+		if( ec || path.filename().empty() ) {
+			write_error( error_message, error_message_size, "export: the destination path is not a file path" );
+			return 0;
 		}
+		SceneTextRecorder recorder( path );
+		if( !SceneTextRecorder::ValueIsWritable( recorder.assets_dir().u8string() ) ) {
+			write_error( error_message, error_message_size,
+				"export: the destination folder's path contains '#', '{', '}', '/*', a tab or two spaces in a row, which a .RISEscene file reference cannot hold" );
+			return 0;
+		}
+#ifdef _WIN32
+		// The export writes through wide-character paths, but RISE's file
+		// readers (DiskFileReadBuffer, the scalar_painter `file` form) open
+		// their narrow path through the ANSI code page: a scene in a
+		// non-ASCII folder could not load its own assets.  Refuse it.
+		{
+			// The whole path: the scene file itself is opened the same way.
+			const std::string destination = path.u8string();
+			for( const char c : destination ) {
+				if( static_cast<unsigned char>( c ) >= 0x80 ) {
+					write_error( error_message, error_message_size,
+						"export: on Windows the destination path must be ASCII (RISE's readers open files through the "
+						"ANSI code page, so RISE could not open the exported scene or its assets there)" );
+					return 0;
+				}
+			}
+		}
+#endif
+		if( !recorder.CheckDestination() || !recorder.ok() ) {
+			write_error( error_message, error_message_size, recorder.error().c_str() );
+			return 0;
+		}
+		struct RecorderScope {
+			explicit RecorderScope( SceneTextRecorder* r ) { t_scene_recorder = r; }
+			~RecorderScope() { t_scene_recorder = 0; }
+		} recorder_scope( &recorder );
+
+		// Same lifetime order as rise_blender_render_scene_ex: the job is
+		// released before the volume cache it may have read from.
+		VolumeCacheGuard volume_cache_guard;
+		struct JobRelease {
+			RISE::IJobPriv*& job;
+			~JobRelease() { RISE::safe_release( job ); }
+		} release{ job };
+
+		if( !RISE::RISE_CreateJobPriv( &job ) || !job ) {
+			write_error( error_message, error_message_size, "Failed to create a RISE job" );
+			return 0;
+		}
+
+		std::vector<std::string> warnings;
+		if( !build_render_job( *job, *scene, *settings, 0, volume_cache_guard, warnings, error_message, error_message_size ) ) {
+			return 0;
+		}
+
+		// The render's image goes back to Blender through a callback; a
+		// standalone scene writes it next to itself instead.
+		{
+			const std::filesystem::path rendered = path.parent_path() / "rendered";
+			ChunkText output( recorder, "file_rasterizeroutput" );
+			output.Str( "pattern", ( rendered / recorder.stem() ).u8string() );
+			output.Str( "type", "PNG" );
+			output.Str( "bpp", "8" );
+			output.Str( "color_space", "sRGB" );
+			output.Commit();
+		}
+
+		for( const std::string& w : warnings ) {
+			recorder.Warn( w );
+		}
+		if( !recorder.ok() ) {
+			write_error( error_message, error_message_size, recorder.error().c_str() );
+			return 0;
+		}
+
+		if( !recorder.Commit( recorder.Text() ) ) {
+			write_error( error_message, error_message_size, recorder.error().c_str() );
+			return 0;
+		}
+		// The output folder the scene names, made only once the export
+		// stands (a failed export leaves nothing new behind).  A failure here
+		// does not undo the export -- the scene is written -- but is reported:
+		// its render would have nowhere to write.
+		ec.clear();
+		std::filesystem::create_directories( path.parent_path() / "rendered", ec );
+		if( ec || !std::filesystem::is_directory( path.parent_path() / "rendered", ec ) ) {
+			recorder.Warn( "Could not create the '" + ( path.parent_path() / "rendered" ).u8string() +
+				"' folder the exported scene renders into; create it before rendering the scene." );
+		}
+
+		// Logged in full, and packed with a truncation note when they do
+		// not fit the caller's buffer (as a render's warnings are).
+		for( const std::string& w : recorder.warnings() ) {
+			RISE::GlobalLog()->PrintEx( RISE::eLog_Warning, "RISE export: %s", w.c_str() );
+		}
+		pack_warnings( recorder.warnings(), warnings_out, warnings_size );
+		return 1;
+	} catch( const std::exception& failure ) {
+		write_error( error_message, error_message_size, failure.what() );
+		return 0;
+	} catch( ... ) {
+		write_error( error_message, error_message_size, "Unexpected error exporting the RISE scene" );
+		return 0;
 	}
 }
 
 extern "C" void rise_blender_shutdown( void )
 {
-	std::lock_guard<std::mutex> engine_lock( g_bridge_engine_mutex );
+	std::unique_lock<std::mutex> engine_lock( g_bridge_engine_mutex );
+	// Released through the draining scope, like every other holder, so a
+	// viewport destroy queued while this runs is still deleted.
+	EngineLockScope engine_scope( engine_lock );
 	drain_deferred_viewport_destroys_locked();
 	RISE::GlobalLogCleanupAndShutdown();
 }

@@ -46,7 +46,7 @@ current references, active plans, and historical design records.
 - `docs/`: focused design notes, debt ledger, engineering skills (`docs/skills/`), and roadmaps
 - `build/make/rise/`: canonical GNU make build; `build/XCode/rise/`, `build/VS2022/`, `build/cmake/`: macOS GUI, Windows GUI/CLI, and Android/Windows-test CMake projects
 - `android/`: Android Kotlin/Compose + NDK viewport and editor app
-- `src/Blender/`: Blender 4.x–5.3 render-engine add-on and native C ABI bridge (v23)
+- `src/Blender/`: Blender 4.x–5.3 render-engine add-on and native C ABI bridge (v28)
 - `textures/`, `models/`, `colors/`, `data/`, `volume/`, `lightprobes/`, `media/`: scene data, optical/spectral/thin-film curves (`data/hylios/`, `colors/`), and media
 - `extlib/`: third-party dependencies and submodules (including OIDN and Jakob-Hanika spectral uplift LUTs)
 - `tools/` and `scripts/`: offline LUT generators, migration/validation scripts, red-proof runner, and release packaging

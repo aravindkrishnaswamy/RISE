@@ -278,6 +278,7 @@ namespace
 		{ "schlick_material", "isotropy", "Scalar", false, false, "%s" },
 		{ "ramp_painter", "input", "Color", false, false, "%s" },
 		{ "mapping_painter", "source", "Color", false, false, "%s" },
+		{ "uv_transform_painter", "source", "Color", false, false, "%s" },
 		{ "stochastic_tile_painter", "source", "Color", false, false, "%s" },
 		{ "scatter_painter", "source", "Color", false, false, "%s" },
 		{ "scatter_painter", "background", "Color", false, false, "%s" },

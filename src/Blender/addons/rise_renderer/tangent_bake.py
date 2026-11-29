@@ -298,8 +298,11 @@ def _bake_graph(mesh, material, matrix_world, source_object, instance_info, used
         obj.matrix_parent_inverse = matrix_world
         obj.matrix_basis = Matrix.Identity(4)
         obj['rise_expected_world_matrix'] = [value for row in matrix_world for value in row]
-        scene.render.engine = "CYCLES"
-        scene.cycles.samples = 1
+        # The render engine is switched to Cycles in the CHILD process
+        # (_run_bake), never here: assigning `render.engine` runs
+        # ED_render_engine_changed, which stops and frees every Rendered
+        # viewport's engine -- including the RISE engine whose view_update
+        # is running this bake.
         with tempfile.TemporaryDirectory(prefix="rise-tangent-") as directory:
             blend = os.path.join(directory, "source.blend")
             result = os.path.join(directory, "directions.json")
@@ -341,6 +344,8 @@ def _run_bake(output_path):
     import bpy
     scene = next(s for s in bpy.data.scenes if s.name.startswith("RISE temporary tangent bake"))
     bpy.context.window.scene = scene
+    scene.render.engine = "CYCLES"
+    scene.cycles.samples = 1
     obj = next(o for o in scene.objects if o.get("rise_bake_target", False))
     for other in scene.objects:
         other.select_set(False)

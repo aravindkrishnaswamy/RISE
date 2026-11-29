@@ -51,10 +51,11 @@ all of them; the decision map below is the shortcut.
 | A pattern over UV only, as maths | `expression_function2d` | The older UV-only evaluator (`u`, `v`, no noise builtins).  It remains valid for **UV-domain displacement** -- `displaced_geometry`'s `displacement` slot, `function2d_painter`, `composite_function2d_painter`, or the `scalar_painter { function2d ... }` bridge that feeds one of those -- and is the right answer when the field genuinely IS a function of texcoords.  It is no longer the ONLY route into displacement: since 2026-09-06 `displaced_geometry` also takes `height <a scalar_painter>`, evaluated as a 3D field (row below).  It does **not** drive the shading normal, even though the removed `bumpmap_modifier` (removed 2026-09-06; migrate an old scene with `tools/migrate_scenes_relief.py`) used to sample it for exactly that; do not point a normal-perturbation ask at it -- `relief_modifier` is the route. |
 | Displace geometry with a **3D** field (and/or share one field between coarse shape and fine relief) | `displaced_geometry { height <scalar_painter> }` | Since 2026-09-06.  `height` takes an `IScalarPainter` evaluated as a FIELD at each vertex, so `expression`, `voronoi3d`, ramps and noise all drive displacement -- a 3D painter bound to `displacement` instead goes through a fake hit and is a **constant**.  Mutually exclusive with `displacement` (spelling both is a parse error).  **The pattern this exists for:** bind ONE `scalar_painter` to `displaced_geometry { height F  disp_scale S }` AND to `relief_modifier { height F }` on the same object -- coarse silhouette + fine normal relief from one field, so the grain follows the lumps.  **Author the field against `Po`, not `P`**: the mesh is baked before the geometry is bound to an object, so `P` and `Po` coincide there and a `P`-authored field will not follow the object's placement (while the relief half, which runs at hit time, would) -- the two would silently disagree once the object moves. |
 | Turn a grey field into real colour (terrain bands, patina, rust-to-metal) | `ramp_painter` | Multi-stop colour ramp driven by any painter's channel.  The universal scalar -> colour remap; see "The composition boundary" below. |
-| Drive a PHYSICAL SCALAR from any colour painter you already have | `scalar_painter { painter <name> channel <R\|G\|B\|A\|RGB> scale <s> bias <b> }` | The any-painter -> scalar bridge: binds ANY of the painter kinds above (a worley field, an image, an expression) to roughness / IOR / scattering (`channel RGB` produces a per-channel `PainterRGBScalarPainter`). |
+| Drive a PHYSICAL SCALAR from any colour painter you already have | `scalar_painter { painter <name> channel <R\|G\|B\|A\|RGB> scale <s> bias <b> }` | The any-painter -> scalar bridge: binds ANY of the painter kinds above (a worley field, an image, an expression) to roughness / IOR / scattering (`channel RGB` produces a per-channel `PainterRGBScalarPainter`).  **Except a refractive `ior`**: a painter that reads the world position -- any 3-D field (worley3d, perlin3d, ...), `mapping_painter` in world / object / triplanar projection, or a wrapper over either -- is REFUSED there (DL-292: the index would be undefined inside the medium).  For `dielectric_material` / `perfectrefractor_material` write a graded index as a scalar `expression` of `P` alone instead; `rough_dielectric_material` accepts NO world-position `ior` at all (not even that expression) -- give it a constant, a spectral curve, or a UV / surface-driven painter.  GGX conductor `ior` / `extinction` and roughness are not affected. |
 | Tilt or blend the SHADING NORMAL from scalar fields / normal maps | `relief_modifier { height <scalar_painter> }`, `modifier_stack`, `blended_modifier { modifier_a <a> modifier_b <b> weight <scalar> }` | Not a painter -- a **modifier**, bound on the object via `modifier <name>` (or per leaf on `mix_material`), not a material slot.  See "Adding relief" below. |
 | Spatially mix multiple materials (e.g. wear mask, decals, transparency) | `mix_material { child <mat\|none> weight <scalar> [modifier <mod>] ... [passthrough weight <scalar>] }` | Bounded N-ary material mixer (weights sum <= 1; shortfall absorbs as `none`).  Also `diffuse_transmission_material { reflectance <p> transmittance <p> }` for thin two-sided diffuse reflection + transmission. |
 | Retile, rotate, or reproject an existing painter without rebuilding it | `mapping_painter { source <name> projection uv\|world\|object\|triplanar scale rotate translate }` | Wraps ANY painter and transforms the DOMAIN it is evaluated at before delegating -- the general-purpose scale/rotate/offset tool.  `triplanar` is also how a UV-only painter (a `png_painter`, `checker_painter`, ...) gets projected onto UV-less geometry (an `sdf_geometry`, a heavily displaced mesh) via three axis-blended samples. |
+| Scale / rotate / offset an image's UVs and keep its mip filtering | `uv_transform_painter { source <name> offset_u offset_v rotation scale_u scale_v }` | The Blender Mapping-node / glTF KHR_texture_transform UV affine (scale, then rotate -- degrees, positive turns the image clockwise -- then offset).  Unlike `mapping_painter projection uv` it transforms the texture footprint with the UV, so a tiled-up raster keeps correct mip selection instead of falling back to bilinear base. |
 | Kill the visible repeat of a small tiling photo/scan (bark, plaster, rust, fabric) | `stochastic_tile_painter { source <name> tile_scale <n> mean <r g b> }` | Hex-tiles `source` with histogram-preserving blending (Heitz & Neyret 2018) -- one small photo covers an unbounded area with no grid repetition.  `mean` is AUTHOR-SUPPLIED (match the source's actual average value); there is no auto-estimation.  UV only -- wrap in `mapping_painter { projection triplanar }` for UV-less geometry. |
 | Scatter discrete elements (rivets, leaves, scratches, stains, decals) that noise cannot produce | `scatter_painter { source <stamp> background <name> cell_scale stamp_scale jitter_position jitter_rotation jitter_scale probability }` | Texture-bombing: stamps `source` on a jittered lattice over `background`, alpha-gated (an RGBA cutout stamp shows background through its transparent pixels).  `stamp_scale * (1 + jitter_scale)` is capped at sqrt(2) -- the parser rejects an oversized stamp. |
 
@@ -189,12 +190,14 @@ painter sampling (`sample(name)`, `sample_alpha(name)`, `sample_scalar(name)`,
 non-physical view/ray shading signals (`osl_layer_weight(blend, normal, flags)`,
 `osl_fresnel(ior, normal, has_normal)`, `osl_is_camera_ray()`, `osl_backfacing()` — contained to
 Path Tracing and refused by BDPT/VCM/MLT, routed to PT by `auto_rasterizer`).
-Programmatic / Blender-bridge-populated per-object and mesh attributes
-(`osl_object_color()`, `osl_object_alpha()`, `osl_object_index()`,
-`osl_object_random()`, `osl_particle_random()`, `mesh_attr3("name")`,
-`mesh_attr_alpha("name")`) are NOT `.RISEscene`-authorable yet (they read
-neutral defaults unless populated via `Object::SetObjectInfo` or
-`TriangleMeshGeometryIndexed::AddNamedCornerAttribute`).  `dims`, `type`, `feature`, `metric`,
+Per-object Object Info values (`osl_object_color()`, `osl_object_alpha()`,
+`osl_object_index()`, `osl_object_random()`, `osl_particle_random()`) are
+authored on `standard_object` (`object_color r g b a`, `object_index`,
+`object_random`, `particle_random`; all-zero when absent).  Named mesh
+attributes (`mesh_attr3("name")`, `mesh_attr_alpha("name")`) are NOT
+`.RISEscene`-authorable yet (they read neutral defaults unless populated via
+`TriangleMeshGeometryIndexed::AddNamedCornerAttribute`, e.g. by the Blender
+bridge).  `dims`, `type`, `feature`, `metric`,
 `normalize`, `mode`, `op`, `clamp`, `clamp_factor`, `clamp_result`,
 `invert`, `samples`, `flags`, `has_normal`, `offset_freq`, and `squash_freq` are integer
 literals (full list: `src/Library/Painters/ExpressionOslBuiltins.h`).  For hand-authored cells
@@ -961,7 +964,13 @@ uplift).  See docs/ISCALARPAINTER_REFACTOR.md.
    already declared (a worley field, a `domainwarp3d`, an
    `expression_painter`), as `out = bias + scale * channel(source)`.  It
    reads a POST-colourspace value, which is fine for a procedural mask and
-   is not a spectral-fidelity path.
+   is not a spectral-fidelity path.  With an R/G/B/A channel it also takes
+   `clamp_min <lo> clamp_max <hi>` (both, or neither), which clamp the RAW
+   channel value BEFORE scale and bias (`out = bias + scale * clamp(raw)`),
+   `nan_value <x>` (inside the clamp range; default `clamp_min`), the raw
+   value used for a non-finite sample, and `square TRUE`, which squares `out`
+   in the same evaluation (roughness -> GGX alpha:
+   `scale 0.99 bias 0.01 clamp_min 0 clamp_max 1 square TRUE`).
 3. `scalar_painter { function2d <name> scale <s> bias <b> }` -- wraps a
    named `IFunction2D` and evaluates it at the surface UV, as
    `out = bias + scale * f(u,v)`.  Author the field with
@@ -1514,7 +1523,7 @@ instancing, when **every operand** of a `csg_object` binds one, or when an
 an instancing copy clears the inherited one, so such a copy does fire.)
 
 It will not fire on a colour that only looks varying: an all-uniform
-`blend_painter`/`ramp_painter`/`mapping_painter`/`channel_painter` chain
+`blend_painter`/`ramp_painter`/`mapping_painter`/`channel_painter`/`uv_transform_painter` chain
 is a flat colour, a slot `add_wetness` rewrote is a wet film (a film
 conforms to relief rather than adding it), and a varying `emissive` is a
 painted glow — none of them is a relief cue. It DOES look through a

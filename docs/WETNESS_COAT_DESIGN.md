@@ -711,8 +711,8 @@ class to use as a *coat* on an otherwise-diffuse material.
   > and a **`painter` form** — the P2.1 any-painter bridge
   > ([PainterChannelScalarPainter.h](../src/Library/Painters/PainterChannelScalarPainter.h),
   > descriptor at
-  > [ChunkParserRegistry.cpp:1605](../src/Library/Parsers/ChunkParserRegistry.cpp))
-  > which accepts **any** of the 36 colour painters and channel-selects R/G/B/A.
+  > [ChunkParserRegistry.cpp:1979](../src/Library/Parsers/ChunkParserRegistry.cpp))
+  > which accepts **any** colour painter and channel-selects R/G/B/A.
   > A `perlin2d_painter` bound to `tau` through the `painter` form works today.
   > **Spatially varying coat coverage on `polished_material` is available in the
   > current tree** — nobody has assembled it. That is precisely the thesis of §1,

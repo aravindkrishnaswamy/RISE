@@ -277,7 +277,15 @@ def _fmt_vec3(xyz) -> str:
 
 def _escape_expr_string(name: str) -> str:
     """Escape a UTF-8 attribute name for RISE ExpressionEval's string literal syntax
-    (supported escapes: \\", \\\\, \\t, \\xHH; empty and NUL are forbidden)."""
+    (supported escapes: \\", \\\\, \\t, \\xHH; empty and NUL are forbidden).
+
+    Characters the .RISEscene lexer would cut or rewrite are escaped too,
+    so an expression survives a scene export byte-for-byte: `{`, `}` and
+    `#` end a token, `/` can open a `/*` comment, and a space is escaped
+    because the scene loader joins value tokens with single spaces (a run
+    of spaces would collapse).  The escapes decode to the same bytes.
+    """
+
     try:
         raw = name.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -292,7 +300,7 @@ def _escape_expr_string(name: str) -> str:
             out.append('\\"')
         elif b == ord("\t"):
             out.append("\\t")
-        elif b < 0x20 or b == 0x7F or b >= 0x80 or b in (ord("{"), ord("}"), ord("#")):
+        elif b < 0x20 or b == 0x7F or b >= 0x80 or b in (ord("{"), ord("}"), ord("#"), ord("/"), ord(" ")):
             out.append(f"\\x{b:02x}")
         else:
             out.append(chr(b))

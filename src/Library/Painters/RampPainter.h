@@ -152,6 +152,8 @@ namespace RISE
 			void SetIntermediateValue( const IKeyframeParameter& ) override {}
 			void RegenerateData() override {}
 			unsigned int GetPathDependence() const override { return input.GetPathDependence(); }
+			//! DL-292: reads P when an operand does.
+			bool ReadsWorldPosition() const override { return input.ReadsWorldPosition(); }
 		};
 	}
 }

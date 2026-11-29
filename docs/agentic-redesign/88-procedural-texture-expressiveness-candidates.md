@@ -199,6 +199,9 @@ the chunk DAG remains the structural layer, per the VOPs/VEX precedent).
    domain of a wrapped painter, plus `projection uv|world|object|triplanar`
    (blend-weighted triplanar for image painters on UV-less geometry).  Also
    finally registers the existing `UVTransformPainter` surface (G3).
+   *(2026-11-28 note: `mapping_painter` did NOT register it; the
+   `uv_transform_painter` chunk, added for the Blender `.RISEscene`
+   export, does.)*
    Cost: **M** (triplanar is the real work).
 4. **Blend modes on `blend_painter`** (`mode multiply|screen|overlay|add`,
    default `mix`) *(SHIPPED)*.  Cost: **S**.
