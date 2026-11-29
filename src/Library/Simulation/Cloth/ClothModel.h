@@ -288,6 +288,7 @@ struct StepStats {
 	int ccdLimited = 0;             // line searches whose first trial CCD shortened
 	int carried = 0;                // steps that carried vertices with a moving collider
 	int stages = 0;                 // kinematic stages (moving pins or colliders with barrier contact)
+	int preconditionerFallbacks = 0; // m3a.10: projected solves by block-Jacobi CG (no multigrid on the pattern part)
 	double residual = 0;            // last residual (m/s^2)
 	double residualSum = 0;         // sum of the final residuals of finished solves
 	std::string lastHalving;        // why the latest halved step failed, and when (log)
@@ -295,7 +296,7 @@ struct StepStats {
 		newtonIterations += o.newtonIterations; cgIterations += o.cgIterations; directSolves += o.directSolves;
 		halvings += o.halvings; unconverged += o.unconverged; projections += o.projections; residual = o.residual;
 		solves += o.solves; residualSum += o.residualSum; ccdLimited += o.ccdLimited; carried += o.carried;
-		stages += o.stages;
+		stages += o.stages; preconditionerFallbacks += o.preconditionerFallbacks;
 		if (!o.lastHalving.empty()) lastHalving = o.lastHalving;
 	}
 };

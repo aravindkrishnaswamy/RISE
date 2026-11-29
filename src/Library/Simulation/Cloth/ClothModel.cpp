@@ -847,10 +847,25 @@ bool ClothSystem::Solve(const BlockMatrix& a, const std::vector<double>& b, std:
 	if (options.solver == LinearSolver::ConjugateGradient)
 		ok = SolveConjugateGradient(a, b, solution, options.cgTolerance, options.cgIterations, ls);
 	else if (!reuse && !multigrid_.Setup(a)) {
-		// The coarsest Galerkin operator (or a line block) is not positive definite: so is not A.
-		if (indefinite) *indefinite = true;
-		solution.assign(b.size(), 0.0);
-		return false;
+		// The coarsest Galerkin operator (or a line block) is not positive definite.  The multigrid
+		// is built on the pattern part only: without cloth-cloth contact that is A, which then is
+		// not positive definite either, and the caller that can (the exact Hessian) turns to the
+		// projected one.
+		if (indefinite) {
+			*indefinite = true;
+			solution.assign(b.size(), 0.0);
+			return false;
+		}
+		// m3a.10: the caller has no fallback, as for the projected Hessian, which is positive definite
+		// by construction.  Its pattern part need not be: a cloth-cloth pair whose points are only partly
+		// neighbours in the element pattern leaves a non-principal part of its (projected) block there,
+		// the rest going to the extension, and a stiff barrier makes that part indefinite.  Before, the
+		// solve returned no direction and Newton fell back to a diagonally scaled gradient step, which
+		// stalls in a crumpled self-contact (the unveiling drape at 61 x 61, tests/ClothSolverTest.cpp
+		// CrumpledSelfContact).  CG on the whole matrix with block-Jacobi preconditioning instead (its
+		// diagonal blocks are those of a positive definite matrix).
+		ok = SolveConjugateGradient(a, b, solution, options.cgTolerance, options.cgIterations, ls, Preconditioner::BlockJacobi);
+		++stats.preconditionerFallbacks;
 	} else ok = SolveConjugateGradient(a, b, solution, options.cgTolerance, options.cgIterations, ls, multigrid_);
 	stats.cgIterations += ls.iterations;
 	if (!ok && indefinite) *indefinite = true;
@@ -926,7 +941,8 @@ bool ClothSystem::Newton(const Potential& p, std::vector<double>& pos, const New
 		++stats.newtonIterations;
 		for (std::size_t k = 0; k < dofs; ++k) rhs[k] = -g[k];
 		bool indefinite = false, projectedNow = !exactFirst, gradientNow = false;
-		Solve(h, rhs, dx, options, preferDirect, stats, &indefinite, !hFresh);
+		// A projected matrix (projected first) has no fallback: Solve then solves it as it can (m3a.10).
+		Solve(h, rhs, dx, options, preferDirect, stats, exactFirst ? &indefinite : nullptr, !hFresh);
 		hFresh = false;
 		double slope = 0;
 		for (std::size_t k = 0; k < dofs; ++k) slope += g[k]*dx[k];

@@ -189,9 +189,9 @@ void Description()
 	const double t0 = Seconds();
 	Check(solver->Configure(Map(Small()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.9" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.10" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.9)");
+		"cloth describes one mesh.v2 output (version m3a.10)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -533,6 +533,59 @@ void MovingColliders()
 			"a ball pressing into a pinned edge fails with the pinch diagnostic", error);
 		std::printf("pinch through the contract: %s\n", error.c_str());
 	}
+}
+
+// m3a.10 regression: the unveiling drape at 21 x 21.  A gathered silk-charmeuse sheet (1.11 m on
+// 0.89 m, stretch_u 0.8) pinned along v0 falls onto a sphere on a box with self-collision; it
+// buckles at once and crumples onto the orb.  The crumpled self-contact puts cloth-cloth pairs
+// partly inside the element pattern, whose projected Hessian's pattern part then admits no
+// multigrid; m3a.9 gave Newton no direction there, fell back to scaled gradient steps and failed
+// at t = 0.34 s after four halvings ("cloth Newton did not reach its tolerance (residual 5.98
+// m/s^2)"); m3a.10 solves the projected system by block-Jacobi CG and bakes every frame without
+// a halving.  (The 61 x 61 final of scenes/Showcase/Simulation/unveiling.RISEscene failed the same
+// way at t = 0.085 s.)
+class LastDetail final : public IProgress {
+public:
+	std::string detail;
+	bool Report(double, double, const std::string& d) override { detail = d; return true; }
+};
+
+void CrumpledSelfContact()
+{
+	std::string error;
+	NoSceneInputs inputs;
+	const double t0 = Seconds();
+	auto solver = Make();
+	SolverDescription d;
+	CountingSink sink;
+	AdvanceResult r;
+	LastDetail progress;
+	const V params = Map({{"vertices_u", V::Unsigned(21)}, {"vertices_v", V::Unsigned(21)}, {"frames", V::Unsigned(12)},
+		{"size_u", V::Float(1.111)}, {"size_v", V::Float(0.9)}, {"stretch_u", V::Float(0.8)},
+		{"origin", Vec(-0.5, 0.7, -0.25)}, {"axis_u", Vec(1, 0, 0)}, {"axis_v", Vec(0, 0, 1)},
+		{"material", V::String("silk-charmeuse")}, {"substeps", V::Unsigned(16)}, {"newton_iterations", V::Unsigned(100)},
+		{"pins", V::ArrayValue({Map({{"select", V::String("v0")}})})}, {"self_collision", V::Bool(true)},
+		{"friction", V::Float(0.25)},
+		{"colliders", V::ArrayValue({Map({{"type", V::String("plane")}, {"point", Vec(0, 0, 0)}, {"normal", Vec(0, 1, 0)}}),
+			Map({{"type", V::String("box")}, {"min", Vec(-0.18, 0, -0.18)}, {"max", Vec(0.18, 0.4, 0.18)}}),
+			Map({{"type", V::String("sphere")}, {"center", Vec(0, 0.528, 0)}, {"radius", V::Float(0.128)}})})}});
+	Check(solver->Configure(params, inputs, d, error) && solver->Start(error), "crumpled self-contact configures", error);
+	while (!solver->Position().finished && solver->Advance(AdvanceRequest{}, sink, nullptr, &progress, r, error)) {}
+	Check(error.empty() && sink.frames.size() == 12, "a gathered sheet crumpling onto a sphere with self-collision bakes", error);
+	Check(progress.detail.find("halvings 0, unconverged 0") != std::string::npos &&
+		progress.detail.find("block-Jacobi fallbacks") != std::string::npos,
+		"through the block-Jacobi fallback, without a halving", progress.detail);
+	bool clear = true;
+	for (const auto& f : sink.frames) {
+		MeshFrame m;
+		if (!DecodeMesh(*f.second, budget, sink.Resolver(), m, error)) { clear = false; break; }
+		for (std::size_t q = 0; 3*q < m.positions.size(); ++q) {
+			const double x = F(m.positions[3*q]), y = F(m.positions[3*q+1]) - 0.528, z = F(m.positions[3*q+2]);
+			clear = clear && std::isfinite(x + y + z) && std::sqrt(x*x + y*y + z*z) > 0.128;
+		}
+	}
+	Check(clear, "the crumpled sheet stays outside the sphere");
+	std::printf("crumpled self-contact, 21 x 21, 12 frames at 16 substeps: %.2f s (%s)\n", Seconds() - t0, progress.detail.c_str());
 }
 
 // Macro steps on the output grid equal free stepping exactly; half-interval
@@ -912,6 +965,7 @@ int main()
 		}
 		Threads();
 		MovingColliders();
+		CrumpledSelfContact();
 		MacroSteps();
 		PortFeed();
 		StickyStop();
