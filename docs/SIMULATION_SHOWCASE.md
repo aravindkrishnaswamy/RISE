@@ -455,8 +455,9 @@ self-collision, with 135 halvings). Still no flapping: that needs the reactive t
 too dark to read. Changes: the moon and the spot are removed; the soot above the flame shades the silk from the flame's direct light, so the silk is lit by a
 large, low, soft warm `rect_light` (`floor_bounce`, exitance 0.18, facing up in front of the hearth, below the frame: a stand-in for floor and hearth bounce, not
 a solved light), whose shadows of the rod and pennant fall high on the wall and out of frame; the wall moves from y 2.6 to 2.2 so the flame's glow reads on it; the
-silk is a deeper saffron (warp 1.0 0.50 0.08, weft 1.0 0.72 0.22); PNG exposure +9.3 EV (was +8); camera `1.95 -1.10 0.40` looking at `1.50 1.10 0.95`, `fov` 54 (fire
-left of centre, ring and the pennant's 2.12 m top in frame, about 90% of the height). Tried and dropped: an omni light at the flame tip (a bright ball in the
+silk is a deeper saffron (warp 1.0 0.50 0.08, weft 1.0 0.72 0.22); PNG exposure +9.3 EV (was +8); camera `1.95 -1.10 0.40` looking at `1.50 1.10 1.02`, `fov` 57.5 (fire
+left of centre, ring and the pennant's top in frame; the look-at and `fov` were 0.95 and 54 until the pennant was lengthened to 0.68 m, whose top, 2.22 m at its highest in the
+animation, then left the picture: the shift and the wider `fov` keep the top 5% of the height below the edge with the ring as far from the bottom as before). Tried and dropped: an omni light at the flame tip (a bright ball in the
 medium), an omni light in front (a second hard pennant shadow beside the first), a camera-side moon (flat). Still not done: the pennant is small and about 0.5 m above
 the flame tip, which the fixed rod height and strip size leave. Renders (same method, caches of `hearth8-scratch/cache10`): stills 14 min each (256 spp, 1920 x 1080), animation 1 h 35 min;
 the previous look is in `rendered/showcase/hearth/final_look1/` and `movies/previous/hearth_1080_look1.mp4`.
