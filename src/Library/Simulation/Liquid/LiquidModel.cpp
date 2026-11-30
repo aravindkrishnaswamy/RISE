@@ -796,12 +796,17 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	// momentum advection constant, which keeps under-resolved films stable
 	// (a linear extrapolation ahead of a dam-break front made its film
 	// accelerate without bound; docs/SIMULATION_SOLVER_CONTRACT.md section 2).
-	const std::vector<double> phiStart = sheets.empty() ? std::vector<double>() : phi;   // m7d
+	// The step's big temporaries come from scratch_ (given back as they go out of use).
+	Scratch* scratch = &scratch_;
+	const std::vector<double> none;
+	ScratchArray<double> phiStartArray(scratch, sheets.empty() ? none : phi);   // m7d
+	const std::vector<double>& phiStart = phiStartArray.v;
 	sweptCells_.clear();
-	MacField ui = u;
+	ScratchField uiField(scratch, u);
+	MacField& ui = uiField.field;
 	{
-		FaceMask known = valid;
-		ExtrapolateVelocity(g, ui, known, options_.interfaceExtrapolationLayers, InterfaceLinearLayers(), pool);
+		ScratchFaces<std::uint8_t> known(scratch, valid);
+		ExtrapolateVelocity(g, ui, known.f, options_.interfaceExtrapolationLayers, InterfaceLinearLayers(), pool);
 	}
 	// m7c, no slip: in the momentum field, closed faces and cut faces too narrow
 	// to be transported (minTransportFraction) take the solids' velocity (at rest,
@@ -830,19 +835,17 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	double t1 = Now();
 	stats.extrapolate = t1 - t0;
 	if (options_.particles) {
-		std::vector<V3> before;
-		if (!sheetFaces_.empty()) {
-			const auto& ps = particles.Particles();
-			before.resize(ps.size());
-			ForRows(pool, ps.size(), 16384, [&](std::size_t a, std::size_t b) { for (std::size_t i = a; i < b; ++i) before[i] = ps[i].x; });
-		}
-		particles.Advect(g, [&](double) -> const MacField& { return ui; }, 0.0, dt, pool);
+		// With sheets, the positions before the step (Advect's stage array).
+		ScratchArray<V3> beforeArray(scratch, ScratchRoom(), sheetFaces_.empty() ? 0 : particles.Particles().size());
+		std::vector<V3>& before = beforeArray.v;
+		particles.Advect(g, [&](double) -> const MacField& { return ui; }, 0.0, dt, pool, scratch, sheetFaces_.empty() ? nullptr : &before);
 		if (!sheetFaces_.empty()) {
 			// m7d: marker particles carried through a sheet are removed (on the far side they
 			// corrected the level set there and seeded liquid on a dry side).  Each particle's
 			// test is its own (in parallel); the survivors keep their order.
 			auto& ps = particles.Particles();
-			std::vector<std::uint8_t> keep(ps.size());
+			ScratchArray<std::uint8_t> keepArray(scratch, ps.size());
+			std::vector<std::uint8_t>& keep = keepArray.v;
 			ForRows(pool, ps.size(), 4096, [&](std::size_t a, std::size_t b) {
 				for (std::size_t i = a; i < b; ++i) keep[i] = i >= before.size() || !CrossesSheets(g, sheetFaces_, before[i], ps[i].x);
 			});
@@ -856,10 +859,14 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		t1 = t0;
 	}
 	{
-		std::array<std::vector<double>,3> c;
-		CellVelocity(g, ui, c, pool);
 		if (stageHook) stageHook("guards");   // m7i diagnostic: the previous step's guards and the macro start, apart from the advection
-		AdvectLevelSet(g, phi, [&](double, std::array<std::vector<double>,3>& v) { v = c; }, 0.0, dt, pool, &barrier_);
+		// The cell velocity once, into AdvectLevelSet's arrays (the same at its three stages).
+		bool filled = false;
+		AdvectLevelSet(g, phi, [&](double, std::array<std::vector<double>,3>& v) {
+			if (!filled) CellVelocity(g, ui, v, pool);
+			filled = true;
+		}, 0.0, dt, pool, &barrier_, scratch);
+		uiField.Release();
 	}
 	if (stageHook) stageHook("advected");
 	t0 = Now();
@@ -882,7 +889,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 			std::vector<Rigid::M3> R;
 			for (const LiquidBody& b : bodies) R.push_back(Rigid::QMatrix(b.state.q));
 			// Each particle's test in parallel; the survivors keep their order (as remove_if's).
-			std::vector<std::uint8_t> inside(ps.size());
+			ScratchArray<std::uint8_t> insideArray(scratch, ps.size());
+			std::vector<std::uint8_t>& inside = insideArray.v;
 			ForRows(pool, ps.size(), 4096, [&](std::size_t a, std::size_t b) {
 				for (std::size_t k = a; k < b; ++k) {
 					const MarkerParticles::Particle& p = ps[k];
@@ -926,8 +934,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		stats.bodies += t0 - t1;
 		t1 = t0;
 	}
-	const MacField un = u;   // the extrapolated step-start velocity (advected below)
-	if (options_.particles) stats.escaped = particles.Correct(g, phi, pool);
+	const MacField& un = u;   // the extrapolated step-start velocity (advected below; u is replaced only at the step's end)
+	if (options_.particles) stats.escaped = particles.Correct(g, phi, pool, scratch);
 	t0 = Now();
 	stats.particles += t0 - t1;
 	stats.reinitialised = options_.reinit != ReinitScheme::None &&
@@ -937,14 +945,14 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	// (LiquidLevelSet.h Reinitialize): with the linear ones a false interface spread along the
 	// walls below a sagging sheet.  Other runs keep m7a's linear ghosts (their bytes).
 	if (stats.reinitialised) Reinitialize(g, phi, options_.reinit, options_.reinitIterations, options_.reinitCfl, pool, &barrier_,
-		coupledSheets ? Extension::Constant : Extension::Linear);
+		coupledSheets ? Extension::Constant : Extension::Linear, scratch);
 	if (stageHook) stageHook("reinitialised");
 	t1 = Now();
 	stats.levelSet += t1 - t0;
 	if (options_.particles) {
-		particles.Correct(g, phi, pool);
-		particles.AdjustRadii(g, phi, pool);
-		if ((steps + 1) % std::uint64_t(std::max(1, options_.particle.reseedInterval)) == 0) particles.Reseed(g, phi, steps + 1, pool);
+		particles.Correct(g, phi, pool, scratch);
+		particles.AdjustRadii(g, phi, pool, scratch);
+		if ((steps + 1) % std::uint64_t(std::max(1, options_.particle.reseedInterval)) == 0) particles.Reseed(g, phi, steps + 1, pool, scratch);
 	}
 	t0 = Now();
 	stats.particles += t0 - t1;
@@ -976,6 +984,7 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		for (const SheetCrossing& c : sheetFaces_) if (!sheets[c.sheet].Coupled()) others.push_back(c);
 		stats.sheetCellsKept += BlockSheetLeaks(g, others, fraction, phiStart, phi, pool);
 	}
+	phiStartArray.Release();   // its last use
 	if (coupledSheets && stageHook) stageHook("held");   // m7l diagnostic: after the guards that hold cells
 	// M9: the sources refill their regions and the drains empty theirs; the target volume follows.
 	if (!setup_.sources.empty()) ApplySources(time_, dt);
@@ -998,7 +1007,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	// before the projection, which then solves for the whole pressure (the
 	// incremental pressure-correction scheme): a steady Stokes flow is its fixed
 	// point.  Without viscosity the arithmetic is m7b's.
-	const std::vector<double> qPrev = viscous && lastDt_ > 0 ? q_ : std::vector<double>();
+	const ScratchArray<double> qPrevArray(scratch, viscous && lastDt_ > 0 ? q_ : none);
+	const std::vector<double>& qPrev = qPrevArray.v;
 	const double prevDt = lastDt_;
 	// m7m: the coupled sheets' face liquid (their step matrices' blocks F and right-hand sides) of the step.
 	std::vector<std::vector<SheetBlock>> sheetFaceMass;
@@ -1006,12 +1016,12 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	auto viscousStep = [&](MacField& s, std::vector<Vec6>& w, double gravityWeight, const std::vector<double>* stagePart,
 		const std::vector<Vec6>* stageImpulse, std::vector<std::vector<double>>* vStar) -> bool {
 		const double tv = Now();
-		std::vector<double> qp;
+		ScratchArray<double> qpArray(scratch, qPrev);
+		std::vector<double>& qp = qpArray.v;
 		// The predictor's gradient carries the surface-tension jump of this stage's share
 		// (a drop's Laplace pressure is no gradient at its surface).
 		const PressureOptions pg = WithJump(options_.pressure, dt, stagePart ? 0.5 : 1.0);
 		if (!qPrev.empty()) {
-			qp = qPrev;
 			const double r = dt/prevDt;
 			for (std::size_t c = 0; c < qp.size(); ++c) qp[c] = qp[c]*r - (stagePart ? (*stagePart)[c] : 0.0);
 			SubtractPressureGradient(g, phi, fraction, pg, qp, 1.0, s, pool, true);
@@ -1060,9 +1070,11 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		}
 	};
 	const bool weno = options_.momentum == MomentumScheme::Weno5;
-	MacField s1;
-	if (options_.momentumStages <= 1) AdvectVelocity(g, un, dt, options_.momentum, s1, pool);
-	else if (weno) LimitedAdvectionStage(g, un, dt, s1, pool);
+	ScratchField s1Field(scratch);
+	MacField& s1 = s1Field.field;
+	s1Field.Room(g);
+	if (options_.momentumStages <= 1) AdvectVelocity(g, un, dt, options_.momentum, s1, pool, scratch);
+	else if (weno) LimitedAdvectionStage(g, un, dt, s1, pool, scratch);
 	else AdvectFieldAlong(g, un, un, dt, options_.momentum, s1, pool);
 	// Bodies: predicted velocities w* (free degrees of freedom gain dt F_ext / m).
 	std::vector<Vec6> w0, w1star, impulse1, impulse2;
@@ -1130,11 +1142,11 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		if (!ProjectCoupled(s1, po, w1star, v1star, impulse1, sheetImp1, stats.pressure, error)) return false;
 	} else if (hasBodies) {
 		if (!ProjectBodies(s1, po, w1star, impulse1, stats.pressure, error)) return false;
-	} else if (!Project(g, phi, fraction, sheetSolid, po, {}, s1, q_, valid, stats.pressure, pool, error)) return false;
+	} else if (!Project(g, phi, fraction, sheetSolid, po, {}, s1, q_, valid, stats.pressure, pool, error, scratch)) return false;
 	t1 = Now();
 	stats.project += t1 - t0;
 	if (options_.momentumStages <= 1) {
-		u = std::move(s1);
+		std::swap(u, s1);   // the step-start field's arrays go back to the scratch with s1Field
 		if (coupledSheets) sheetUpdate(v1star, sheetImp1, 1.0, sheetNew);
 		if (hasBodies)
 			for (std::size_t i = 0; i < bodies.size(); ++i) {
@@ -1149,9 +1161,11 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 			}
 	} else {
 		ExtrapolateVelocity(g, s1, valid, options_.extrapolationLayers, 0, pool);
-		MacField s2;
+		ScratchField s2Field(scratch);
+		MacField& s2 = s2Field.field;
+		s2Field.Room(g);
 		if (weno) {
-			LimitedAdvectionStage(g, s1, dt, s2, pool);
+			LimitedAdvectionStage(g, s1, dt, s2, pool, scratch);
 			for (int a = 0; a < 3; ++a) if (g.n[a] > 1) {
 				std::vector<double>& x = s2.u[a];
 				const std::vector<double>& x0 = un.u[a];
@@ -1163,6 +1177,7 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 			for (int a = 0; a < 3; ++a) for (std::size_t c = 0; c < mid.u[a].size(); ++c) mid.u[a][c] = 0.5*(un.u[a][c] + s1.u[a][c]);
 			AdvectFieldAlong(g, un, mid, dt, options_.momentum, s2, pool);
 		}
+		s1Field.Release();   // its last use (its arrays serve the second projection)
 		// Bodies: w*2 = w*1 + M^-1 I1 / 2 for coupled bodies under Heun (the midpoint scheme: w*1).
 		std::vector<Vec6> w2star = w1star;
 		if (hasBodies)
@@ -1179,8 +1194,9 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		if (coupledSheets && weno) sheetUpdate(v1star, sheetImp1, 0.5, v2star);
 		if (viscous) {
 			// Heun: s2 holds q1 / 2 already (through s1); the midpoint scheme none.
-			std::vector<double> half;
-			if (weno) { half = q_; for (double& x : half) x *= 0.5; }
+			ScratchArray<double> halfArray(scratch, weno ? q_ : none);
+			std::vector<double>& half = halfArray.v;
+			if (weno) for (double& x : half) x *= 0.5;
 			if (!viscousStep(s2, w2star, weno ? 0.5 : 1.0, weno ? &half : nullptr, weno && hasBodies ? &impulse1 : nullptr,
 				coupledSheets ? &v2star : nullptr)) return false;
 		} else addGravity(s2, weno ? 0.5 : 1.0);
@@ -1189,7 +1205,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		stats.momentum += t0 - t1;
 		// The step's pressure impulse is q1/2 + q2 (Heun) or q2 (midpoint);
 		// q2 starts from q1/2 (Heun) or q1.
-		const std::vector<double> q1 = q_;
+		const ScratchArray<double> q1Array(scratch, q_);
+		const std::vector<double>& q1 = q1Array.v;
 		for (double& x : q_) x *= weno ? 0.5 : 1.0;
 		po = WithJump(FinalPressure(), dt, weno ? 0.5 : 1.0);
 		po.warmStart = true;
@@ -1213,12 +1230,12 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 				for (int m = 0; m < 6; ++m) w[std::size_t(m)] += dw[std::size_t(m)];
 				SetBodyVelocity(i, w);
 			}
-		} else if (!Project(g, phi, fraction, sheetSolid, po, {}, s2, q_, valid, second, pool, error)) return false;
+		} else if (!Project(g, phi, fraction, sheetSolid, po, {}, s2, q_, valid, second, pool, error, scratch)) return false;
 		if (weno) for (std::size_t c = 0; c < q_.size(); ++c) q_[c] += 0.5*q1[c];
 		stats.pressure.iterations += second.iterations;
 		stats.pressure.residual = std::max(stats.pressure.residual, second.residual);
 		stats.pressure.seconds += second.seconds;
-		u = std::move(s2);
+		std::swap(u, s2);   // the step-start field's arrays go back to the scratch with s2Field
 		t1 = t0;
 	}
 	if (coupledSheets) CloseUnwetted();   // m7g
@@ -1867,6 +1884,7 @@ void LiquidModel::BuildBarrier()
 	// fold, two sheets) has none.  The band cells' second value is the other side's level set
 	// extended to them along the normal of the nearest such crossing (ExtensionRecipe, from 1.5 h
 	// beyond its plane).
+	std::vector<std::int32_t> slots = std::move(barrier_.second.slotOf);   // its array reused (refilled below)
 	barrier_.Clear();
 	secondRef_.clear();
 	if (!CoupledSheets()) return;
@@ -1910,6 +1928,7 @@ void LiquidModel::BuildBarrier()
 		i = j;
 	}
 	const std::size_t nb = second.cells.size();
+	second.slotOf = std::move(slots);
 	second.IndexSlots(g.Cells());
 	second.valid.assign(nb, 0);
 	second.reach.assign(nb, 0.0);
@@ -2028,7 +2047,8 @@ void LiquidModel::CountSheetCrossings(const std::vector<double>& phiStart, const
 	// liquid that would have passed the sheet; one with no wet neighbour at all is an artefact of
 	// the level set's corrections.  Both are counted before the guard holds them.
 	const Grid& g = setup_.grid;
-	std::vector<std::uint8_t> swept(g.Cells(), 0);
+	ScratchArray<std::uint8_t> sweptArray(&scratch_, g.Cells(), 0);
+	std::vector<std::uint8_t>& swept = sweptArray.v;
 	for (std::size_t c : sweptCells_) swept[c] = 1;
 	std::array<std::vector<std::uint8_t>,3> sheetFace;
 	for (const std::vector<SheetCrossing>* list : {&facesBefore, static_cast<const std::vector<SheetCrossing>*>(&sheetFaces_)})
@@ -2281,7 +2301,8 @@ void LiquidModel::ExtrapolateEnclosed()
 	const Grid& g = setup_.grid;
 	const auto& E = geometry_.EnclosedCells();
 	if (E.empty()) return;
-	const std::vector<double> old = phi;
+	const ScratchArray<double> oldArray(&scratch_, phi);
+	const std::vector<double>& old = oldArray.v;
 	std::vector<Rigid::M3> R;
 	for (const LiquidBody& b : bodies) R.push_back(Rigid::QMatrix(b.state.q));
 	auto distance = [&](std::size_t i, const V3& p) {
@@ -2339,7 +2360,7 @@ bool LiquidModel::ProjectBodies(MacField& s, const PressureOptions& po, const st
 		if (bodies[i].Coupled()) coupled.push_back(couplings.back().get());
 		else kinematic = true;
 	}
-	if (!Project(g, phi, fraction, &solidVelocity_, po, coupled, s, q_, valid, stats, pool, error)) return false;
+	if (!Project(g, phi, fraction, &solidVelocity_, po, coupled, s, q_, valid, stats, pool, error, &scratch_)) return false;
 	std::vector<std::uint8_t> active;
 	if (kinematic) ActiveCells(g, phi, fraction, active, pool);
 	impulse.assign(bodies.size(), Vec6{{0, 0, 0, 0, 0, 0}});
@@ -2374,7 +2395,7 @@ bool LiquidModel::ProjectCoupled(MacField& s, const PressureOptions& po, const s
 	SheetFreeSurface(surface);
 	PressureOptions pt = po;
 	pt.faceTheta = &surface;
-	if (!Project(g, phi, fraction, &solidVelocity_, pt, coupled, s, q_, valid, stats, pool, error)) return false;
+	if (!Project(g, phi, fraction, &solidVelocity_, pt, coupled, s, q_, valid, stats, pool, error, &scratch_)) return false;
 	std::vector<std::uint8_t> active;
 	if (kinematic) ActiveCells(g, phi, fraction, active, pool);
 	impulse.assign(bodies.size(), Vec6{{0, 0, 0, 0, 0, 0}});
@@ -2550,7 +2571,8 @@ std::pair<std::size_t, std::size_t> LiquidModel::SweepSheetCells(const std::vect
 		}
 		std::sort(swept.begin(), swept.end(), [](const SweptCell& p, const SweptCell& q) { return p.cell < q.cell; });
 	}
-	const std::vector<double> old = phi;
+	const ScratchArray<double> oldArray(&scratch_, phi);
+	const std::vector<double>& old = oldArray.v;
 	for (const SweptCell& c : swept) sweptCells_.push_back(c.cell);   // m7g (CountSheetCrossings)
 	// m7l: a swept cell takes its new side's level set extended to it along the normal of the sheet's
 	// new nearest crossing (ExtensionRecipe from 2 h beyond the plane on that side, which no cell the
@@ -2591,7 +2613,8 @@ std::pair<std::size_t, std::size_t> LiquidModel::SweepSheetCells(const std::vect
 	if (options_.particles) {
 		// The cells whose particles go, as flags (a sorted list of them with duplicates was a few percent
 		// of a coupled step).
-		std::vector<std::uint8_t> drop(g.Cells(), 0);
+		ScratchArray<std::uint8_t> dropArray(&scratch_, g.Cells(), 0);
+		std::vector<std::uint8_t>& drop = dropArray.v;
 		for (const SweptCell& c : swept) drop[c.cell] = 1;
 		for (const std::vector<SheetCrossing>* list : {&facesBefore, static_cast<const std::vector<SheetCrossing>*>(&sheetFaces_)})
 			for (const SheetCrossing& c : *list) {
@@ -2795,14 +2818,12 @@ double LiquidModel::FluidMass(int axis) const
 
 // ------------------------------------------------------------------ outputs
 
-MacField LiquidModel::OutputVelocity() const
+void LiquidModel::OutputVelocity(MacField& v) const
 {
 	// The field the next step's interface moves with: invalid faces (air, and
 	// narrow cut faces whose projected speed is not transported) re-extrapolated.
-	MacField v = u;
-	FaceMask known = valid;
-	ExtrapolateVelocity(setup_.grid, v, known, options_.interfaceExtrapolationLayers, InterfaceLinearLayers(), pool_.get());
-	return v;
+	ScratchFaces<std::uint8_t> known(&scratch_, valid);
+	ExtrapolateVelocity(setup_.grid, v, known.f, options_.interfaceExtrapolationLayers, InterfaceLinearLayers(), pool_.get());
 }
 
 bool LiquidModel::Surface(MeshFrame& frame, std::string& error) const
@@ -2810,7 +2831,8 @@ bool LiquidModel::Surface(MeshFrame& frame, std::string& error) const
 	const Grid& g = setup_.grid;
 	Pool* pool = pool_.get();
 	const std::array<int,3> d{{g.n[0] + 2, g.n[1] + 2, g.n[2] + 2}};
-	std::vector<double> f(std::size_t(d[0])*std::size_t(d[1])*std::size_t(d[2]));
+	ScratchArray<double> fArray(&scratch_, std::size_t(d[0])*std::size_t(d[1])*std::size_t(d[2]));
+	std::vector<double>& f = fArray.v;
 	const bool solids = HasSolids();
 	// Interior: phi with the solids carved out half a cell inside their surface;
 	// the ghost layer |phi| of the nearest cell closes the surface on the walls.
@@ -2842,7 +2864,9 @@ bool LiquidModel::Surface(MeshFrame& frame, std::string& error) const
 	frame.positions.resize(3*nv);
 	frame.velocities.resize(3*nv);
 	frame.normals.resize(3*nv);
-	const MacField vf = OutputVelocity();
+	ScratchField vfField(&scratch_, u);
+	OutputVelocity(vfField.field);
+	const MacField& vf = vfField.field;
 	const std::size_t strides[3] = {1, std::size_t(d[0]), std::size_t(d[0])*std::size_t(d[1])};
 	auto gradient = [&](std::size_t s, V3& gr) {
 		const int idx[3] = {int(s % std::size_t(d[0])), int((s/std::size_t(d[0])) % std::size_t(d[1])),
@@ -2980,8 +3004,13 @@ bool LiquidModel::Fields(GridFrame& frame, std::string& error) const
 	};
 	channel("phi", "m", 1, [&](std::size_t i, int) { return phi[i]; });
 	channel("pressure", "Pa", 1, [&](std::size_t i, int) { return Pressure(i); });
-	std::array<std::vector<double>,3> c;
-	CellVelocity(g, OutputVelocity(), c, pool_.get());
+	ScratchFaces<double> cArrays(&scratch_, ScratchRoom(), std::array<std::size_t,3>{{n, n, n}});   // sized by CellVelocity
+	std::array<std::vector<double>,3>& c = cArrays.f;
+	{
+		ScratchField vf(&scratch_, u);
+		OutputVelocity(vf.field);
+		CellVelocity(g, vf.field, c, pool_.get());
+	}
 	channel("velocity", "m/s", 3, [&](std::size_t i, int m) { return c[std::size_t(m)][i]; });
 	(void)error;
 	return true;
@@ -2996,7 +3025,9 @@ bool LiquidModel::Points(PointsFrame& frame, std::string& error) const
 	if (ps.empty()) { (void)error; return true; }
 	frame.velocityUnits = "m/s";
 	PointAttribute sign{"sign", "1", 1, {}};
-	const MacField vf = OutputVelocity();
+	ScratchField vfField(&scratch_, u);
+	OutputVelocity(vfField.field);
+	const MacField& vf = vfField.field;
 	for (const auto& p : ps) {
 		const V3 v = SampleVelocity(g, vf, p.x);
 		for (int a = 0; a < 3; ++a) { frame.positions.push_back(Bits(p.x[a])); frame.velocities.push_back(Bits(v[a])); }

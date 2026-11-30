@@ -28,6 +28,7 @@
 
 #include "../Cloth/ClothParallel.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -71,6 +72,142 @@ struct Grid {
 struct MacField {
 	std::array<std::vector<double>,3> u;
 	void Resize(const Grid& g, double value = 0) { for (int a = 0; a < 3; ++a) u[a].assign(g.Faces(a), value); }
+};
+
+// ------------------------------------------------------------------ scratch arrays
+
+//! Arrays kept for reuse.  A step's big temporaries (grid fields, per-particle arrays) are taken
+//! from here and given back, so they are allocated once instead of every step: freed every step,
+//! the allocator kept most of them as cached free blocks (about 0.85 GB late in a 128-cell
+//! monsoon bake), the more so as the particle arrays change size from step to step.  A taken
+//! array holds exactly the values asked for (n copies of a value, or a copy of another array),
+//! like a new one; nothing carries over from an earlier use.
+template <class T>
+class ScratchPool {
+public:
+	std::vector<T> Take(std::size_t n, const T& value) { std::vector<T> v = Pick(n); v.assign(n, value); return v; }
+	std::vector<T> Copy(const std::vector<T>& from) { std::vector<T> v = Pick(from.size()); v.assign(from.begin(), from.end()); return v; }
+	//! An empty array with room for n (for code that sizes it itself).
+	std::vector<T> Room(std::size_t n) { return Pick(n); }
+	void Give(std::vector<T>&& v) { if (v.capacity() > 0) free_.push_back(std::move(v)); }
+private:
+	// An empty array with room for n: the smallest free one holding n without reallocating (at
+	// most about twice n, so a small request does not hold a big array), else the biggest smaller
+	// one, grown geometrically like a vector (the per-particle arrays grow over a run; a grown
+	// array's old block is freed, and only the part of the new one that is used is resident).
+	std::vector<T> Pick(std::size_t n)
+	{
+		const std::size_t none = free_.size();
+		std::size_t fit = none, grow = none;
+		for (std::size_t i = 0; i < free_.size(); ++i) {
+			const std::size_t c = free_[i].capacity();
+			if (c >= n) { if (c <= 2*n + 1024 && (fit == none || c < free_[fit].capacity())) fit = i; }
+			else if (grow == none || c > free_[grow].capacity()) grow = i;
+		}
+		const std::size_t pick = fit != none ? fit : grow;
+		std::vector<T> v;
+		if (pick != none) {
+			v = std::move(free_[pick]);
+			if (pick + 1 != free_.size()) free_[pick] = std::move(free_.back());
+			free_.pop_back();
+		}
+		v.clear();
+		if (v.capacity() < n) {
+			const std::size_t room = v.capacity() > 0 ? std::max(n, 2*v.capacity()) : n;
+			v.shrink_to_fit();
+			v.reserve(room);
+		}
+		return v;
+	}
+	std::vector<std::vector<T>> free_;
+};
+
+struct Scratch {
+	ScratchPool<double> doubles;
+	ScratchPool<std::uint8_t> bytes;
+	ScratchPool<std::int32_t> ints;
+	ScratchPool<V3> points;
+	template <class T> ScratchPool<T>& Of();
+};
+template <> inline ScratchPool<double>& Scratch::Of<double>() { return doubles; }
+template <> inline ScratchPool<std::uint8_t>& Scratch::Of<std::uint8_t>() { return bytes; }
+template <> inline ScratchPool<std::int32_t>& Scratch::Of<std::int32_t>() { return ints; }
+template <> inline ScratchPool<V3>& Scratch::Of<V3>() { return points; }
+
+//! Tag: an empty array with room (for code that sizes it itself).
+struct ScratchRoom {};
+
+//! An array taken from `scratch` (a new one when it is null) and given back when this goes.
+template <class T>
+class ScratchArray {
+public:
+	ScratchArray(Scratch* scratch, std::size_t n, const T& value = T()) : s_(scratch), v(scratch ? scratch->Of<T>().Take(n, value) : std::vector<T>(n, value)) {}
+	ScratchArray(Scratch* scratch, ScratchRoom, std::size_t n) : s_(scratch), v(scratch ? scratch->Of<T>().Room(n) : std::vector<T>()) {}
+	ScratchArray(Scratch* scratch, const std::vector<T>& from) : s_(scratch), v(scratch ? scratch->Of<T>().Copy(from) : from) {}
+	~ScratchArray() { Release(); }
+	ScratchArray(const ScratchArray&) = delete;
+	ScratchArray& operator=(const ScratchArray&) = delete;
+	//! Gives the array back now (it is empty afterwards).
+	void Release() { if (s_) s_->Of<T>().Give(std::move(v)); v = std::vector<T>(); }
+private:
+	Scratch* s_;
+public:
+	std::vector<T> v;
+};
+
+//! Three arrays (a copy of a face mask, or room for three arrays) taken from `scratch` and given back when this goes.
+template <class T>
+class ScratchFaces {
+public:
+	//! Empty arrays with room for `sizes` (for code that sizes them itself).
+	ScratchFaces(Scratch* scratch, ScratchRoom, const std::array<std::size_t,3>& sizes) : s_(scratch)
+	{
+		if (scratch) for (int a = 0; a < 3; ++a) f[std::size_t(a)] = scratch->Of<T>().Room(sizes[std::size_t(a)]);
+	}
+	ScratchFaces(Scratch* scratch, const std::array<std::vector<T>,3>& from) : s_(scratch)
+	{
+		for (int a = 0; a < 3; ++a) f[std::size_t(a)] = scratch ? scratch->Of<T>().Copy(from[std::size_t(a)]) : from[std::size_t(a)];
+	}
+	~ScratchFaces() { Release(); }
+	ScratchFaces(const ScratchFaces&) = delete;
+	ScratchFaces& operator=(const ScratchFaces&) = delete;
+	void Release() { for (auto& x : f) { if (s_) s_->Of<T>().Give(std::move(x)); x = std::vector<T>(); } }
+private:
+	Scratch* s_;
+public:
+	std::array<std::vector<T>,3> f;
+};
+
+//! A face field's arrays given back to `scratch` (no-op when it is null); the field is empty afterwards.
+inline void GiveField(Scratch* scratch, MacField& field)
+{
+	for (auto& x : field.u) { if (scratch) scratch->doubles.Give(std::move(x)); x = std::vector<double>(); }
+}
+
+//! A velocity field taken from `scratch` (a copy of another, or empty to be sized by its user) and
+//! given back when this goes.
+class ScratchField {
+public:
+	explicit ScratchField(Scratch* scratch) : s_(scratch) {}
+	ScratchField(Scratch* scratch, const MacField& from) : s_(scratch)
+	{
+		for (int a = 0; a < 3; ++a) field.u[std::size_t(a)] = scratch ? scratch->doubles.Copy(from.u[std::size_t(a)]) : from.u[std::size_t(a)];
+	}
+	~ScratchField() { GiveField(s_, field); }
+	ScratchField(const ScratchField&) = delete;
+	ScratchField& operator=(const ScratchField&) = delete;
+	//! Empty arrays with room for a field of g (for code that sizes it, as MacField::Resize).
+	void Room(const Grid& g)
+	{
+		if (!s_) return;
+		GiveField(s_, field);
+		for (int a = 0; a < 3; ++a) field.u[std::size_t(a)] = s_->doubles.Room(g.Faces(a));
+	}
+	void Release() { GiveField(s_, field); }
+private:
+	Scratch* s_;
+public:
+	MacField field;
 };
 
 // ------------------------------------------------------------------ parallel loops

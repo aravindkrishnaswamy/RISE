@@ -128,25 +128,32 @@ struct LevelSetBarrier {
 //! `barrier` (m7f; cell-centred f only, Linear extension): closed faces as walls.
 //! `second` (m7l): the barrier's second values of f (LevelSetBarrier::Second::Evaluate;
 //! null: evaluated here when the barrier's stencils read them).
+//! `spans` (two per row: the first index and one past the last): the derivatives only
+//! there, the same values as without (each is its own stencil's); rows with an empty
+//! span are not emitted.
 void OneSidedDerivatives(const std::array<int,3>& d, double h, const std::vector<double>& f, int axis,
 	const std::array<Extension,3>& ext, Pool* pool,
 	const std::function<void(std::size_t row, const double* dm, const double* dp)>& emit,
-	const LevelSetBarrier* barrier = nullptr, const std::vector<double>* second = nullptr);
+	const LevelSetBarrier* barrier = nullptr, const std::vector<double>* second = nullptr,
+	const std::vector<std::int32_t>* spans = nullptr);
 
 //! rhs = -(c . grad f) with upwinded WENO5 derivatives (`assign`: rhs is
 //! overwritten, else accumulated).  c: three arrays of f's dimensions.
+//! `spans` (OneSidedDerivatives): rhs only there (zero elsewhere).
 void UpwindAdvectionRhs(const std::array<int,3>& d, double h, const std::vector<double>& f,
 	const std::array<const std::vector<double>*,3>& c, const std::array<Extension,3>& ext,
-	std::vector<double>& rhs, Pool* pool, const LevelSetBarrier* barrier = nullptr);
+	std::vector<double>& rhs, Pool* pool, const LevelSetBarrier* barrier = nullptr,
+	const std::vector<std::int32_t>* spans = nullptr);
 
 //! The cell-centred advecting velocity at a (stage) time.
 using CellVelocityAt = std::function<void(double time, std::array<std::vector<double>,3>& velocity)>;
 
 //! One SSP-RK3 step of phi_t + u . grad phi = 0 over [t, t + dt]; the
 //! velocity is asked for at the stage times t, t + dt, t + dt/2 (a solver
-//! passes the same field each time).
+//! passes the same field each time).  The velocity's arrays are the same ones at every call (a
+//! caller may fill them once).  Temporaries from `scratch` when given.
 void AdvectLevelSet(const Grid& g, std::vector<double>& phi, const CellVelocityAt& velocity, double t, double dt, Pool* pool,
-	const LevelSetBarrier* barrier = nullptr);
+	const LevelSetBarrier* barrier = nullptr, Scratch* scratch = nullptr);
 
 enum class ReinitScheme { None, Sussman, RussoSmereka, RussoSmerekaCentral, Subcell, Frozen };
 
@@ -181,8 +188,9 @@ enum class ReinitScheme { None, Sussman, RussoSmereka, RussoSmerekaCentral, Subc
 //! with its zero on the wall plane (measured beside the walls below a sagging
 //! sheet, 1.5% of the volume at 40 cells; docs/SIMULATION_SOLVER_CONTRACT.md).
 //! Constant: zero normal slope at the walls (a 90 degree contact angle).
+//! Temporaries from `scratch` when given.
 void Reinitialize(const Grid& g, std::vector<double>& phi, ReinitScheme scheme, int iterations, double cfl, Pool* pool,
-	const LevelSetBarrier* barrier = nullptr, Extension wall = Extension::Linear);
+	const LevelSetBarrier* barrier = nullptr, Extension wall = Extension::Linear, Scratch* scratch = nullptr);
 
 //! The largest | |grad phi| - 1 | (central differences) over cells within
 //! `band` cells of the interface: the trigger for reinitialisation.
@@ -235,15 +243,18 @@ class MarkerParticles {
 public:
 	struct Particle { V3 x; double radius; double sign; std::uint64_t id; };
 	void Seed(const Grid& g, const std::vector<double>& phi, const ParticleOptions& options, std::uint64_t step, Pool* pool);
-	//! RK3 (Shu-Osher) with the MAC velocity from `velocityAt(time)`.
-	void Advect(const Grid& g, const std::function<const MacField&(double)>& velocityAt, double t, double dt, Pool* pool);
+	//! RK3 (Shu-Osher) with the MAC velocity from `velocityAt(time)`.  The methods below take their
+	//! temporaries from `scratch` when given.  `start` (when given) receives each particle's
+	//! position before the step (the stages' array: no temporary of its own).
+	void Advect(const Grid& g, const std::function<const MacField&(double)>& velocityAt, double t, double dt, Pool* pool,
+		Scratch* scratch = nullptr, std::vector<V3>* start = nullptr);
 	//! Corrects phi from the escaped particles; returns how many escaped.
-	std::size_t Correct(const Grid& g, std::vector<double>& phi, Pool* pool) const;
+	std::size_t Correct(const Grid& g, std::vector<double>& phi, Pool* pool, Scratch* scratch = nullptr) const;
 	//! After reinitialisation: radii from phi, particles far on the wrong side deleted.
-	void AdjustRadii(const Grid& g, const std::vector<double>& phi, Pool* pool);
+	void AdjustRadii(const Grid& g, const std::vector<double>& phi, Pool* pool, Scratch* scratch = nullptr);
 	//! Adds particles to band cells below half the target count and deletes
 	//! non-escaped particles outside the band (ids stay increasing).
-	void Reseed(const Grid& g, const std::vector<double>& phi, std::uint64_t step, Pool* pool);
+	void Reseed(const Grid& g, const std::vector<double>& phi, std::uint64_t step, Pool* pool, Scratch* scratch = nullptr);
 	const std::vector<Particle>& Particles() const { return particles_; }
 	std::vector<Particle>& Particles() { return particles_; }
 	std::uint64_t NextId() const { return nextId_; }

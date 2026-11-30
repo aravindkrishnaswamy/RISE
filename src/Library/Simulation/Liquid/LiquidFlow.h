@@ -65,8 +65,9 @@ enum class MomentumScheme { SemiLagrangian, MacCormack, Weno5 };
 //!                   grid: WENO5 upwind derivatives, the advecting velocity
 //!                   averaged to the face, SSP-RK3 (the advecting field
 //!                   recomputed at each stage) of LimitedAdvectionStage.
-//! Components along a one-cell axis stay zero.
-void AdvectVelocity(const Grid& g, const MacField& u, double dt, MomentumScheme scheme, MacField& out, Pool* pool);
+//! Components along a one-cell axis stay zero.  Weno5's temporaries from `scratch` when given.
+void AdvectVelocity(const Grid& g, const MacField& u, double dt, MomentumScheme scheme, MacField& out, Pool* pool,
+	Scratch* scratch = nullptr);
 //! The semi-Lagrangian or MacCormack step of the field `f` along the
 //! velocity `v` (a second stage advects u^n along the stage average).
 void AdvectFieldAlong(const Grid& g, const MacField& f, const MacField& v, double dt, MomentumScheme scheme, MacField& out, Pool* pool);
@@ -82,8 +83,12 @@ void VelocityAdvectionRate(const Grid& g, const MacField& u, MacField& rate, Poo
 //! or two cells thick every candidate stencil is non-smooth and the
 //! derivative took the wrong sign, so the unlimited stage raised the peak
 //! by about 10% a step (docs/SIMULATION_SOLVER_CONTRACT.md section 13).  In
-//! smooth flow the bound is inactive except at extrema.
-void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool);
+//! smooth flow the bound is inactive except at extrema.  A face whose limiting
+//! neighbourhood (the 3 x 3 x 3 faces around it) holds only +0 comes out +0
+//! whatever its rate (the limit's range is [+0, +0]), so those faces (the
+//! still far field the extrapolation leaves at zero) are set without
+//! evaluating the operator.  Temporaries from `scratch` when given.
+void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch = nullptr);
 
 //! A rigid body's degrees of freedom in the pressure solve (LiquidBodies.h
 //! BodyCoupling): Project calls Begin with the active cells once they are
@@ -170,10 +175,12 @@ struct PressureStats {
 //! between liquid cells; the ghost-fluid update is that minimiser).  Faces with no open part
 //! take the solid velocity (zero when `solid` is null); domain boundary
 //! faces are valid, others invalid (to extrapolate).  `q` receives the
-//! scaled pressure (0 outside the liquid).
+//! scaled pressure (0 outside the liquid).  Temporaries (the system and the
+//! multigrid levels) from `scratch` when given.
 bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std::vector<double>,3>& fraction,
 	const MacField* solid, const PressureOptions& options, const std::vector<IPressureCoupling*>& couplings,
-	MacField& u, std::vector<double>& q, FaceMask& valid, PressureStats& stats, Pool* pool, std::string& error);
+	MacField& u, std::vector<double>& q, FaceMask& valid, PressureStats& stats, Pool* pool, std::string& error,
+	Scratch* scratch = nullptr);
 
 //! u -= scale G q on every face Project updates (an open part next to a liquid
 //! cell of the system phi and the fractions give), G Project's gradient

@@ -868,32 +868,47 @@ private:
 			const auto D = g.FaceDims(a);
 			mass[a].assign(g.Faces(a), 0.0);
 			if (n[a] == 1) { std::fill(kind[a].begin(), kind[a].end(), std::uint8_t(Wall)); continue; }
-			for (int k = 0; k < D[2]; ++k) for (int j = 0; j < D[1]; ++j) for (int i = 0; i < D[0]; ++i) {
-				const std::size_t f = Index(D, i, j, k);
-				if (kind[a][f] != Unknown) continue;
-				const int idx[3] = {i, j, k};
-				double w = 0;
-				const double A = fraction_[a][f];
-				if (A > 0) {
-					int lo[3] = {i, j, k};
-					--lo[a];
-					const bool hasL = idx[a] > 0, hasR = idx[a] < n[a];
-					const double pl = hasL ? phi_[g.C(lo[0], lo[1], lo[2])] : 1.0, pr = hasR ? phi_[g.C(i, j, k)] : 1.0;
-					if (hasL && hasR) {
-						if (pl < 0 && pr < 0) w = A;
-						else if (pl < 0) w = A*Clamp(pl/(pl - pr), o_.massThetaMin, 1.0);
-						else if (pr < 0) w = A*Clamp(pr/(pr - pl), o_.massThetaMin, 1.0);
-					} else if (hasL && pl < 0) w = A*Clamp(-pl/g.h, o_.massThetaMin, 0.5);   // open top
+			// Each face's kind and mass are its own (rows in parallel); the count is an integer sum.
+			const std::size_t rows = RowsOf(D), grain = RowGrain(D[0]);
+			std::vector<std::size_t> counts(Cloth::Chunks(rows, grain), 0);
+			Cloth::ParallelFor(pool_, counts.size(), [&](std::size_t ch) {
+				for (std::size_t r = ch*grain; r < std::min(rows, (ch + 1)*grain); ++r) {
+					const int j = int(r % std::size_t(D[1])), k = int(r/std::size_t(D[1]));
+					for (int i = 0; i < D[0]; ++i) {
+						const std::size_t f = Index(D, i, j, k);
+						if (kind[a][f] != Unknown) continue;
+						const int idx[3] = {i, j, k};
+						double w = 0;
+						const double A = fraction_[a][f];
+						if (A > 0) {
+							int lo[3] = {i, j, k};
+							--lo[a];
+							const bool hasL = idx[a] > 0, hasR = idx[a] < n[a];
+							const double pl = hasL ? phi_[g.C(lo[0], lo[1], lo[2])] : 1.0, pr = hasR ? phi_[g.C(i, j, k)] : 1.0;
+							if (hasL && hasR) {
+								if (pl < 0 && pr < 0) w = A;
+								else if (pl < 0) w = A*Clamp(pl/(pl - pr), o_.massThetaMin, 1.0);
+								else if (pr < 0) w = A*Clamp(pr/(pr - pl), o_.massThetaMin, 1.0);
+							} else if (hasL && pl < 0) w = A*Clamp(-pl/g.h, o_.massThetaMin, 0.5);   // open top
+						}
+						if (!(w > 0) && !(sq[a][f] > 0)) { kind[a][f] = Inactive; continue; }
+						mass[a][f] = w > 0 ? w : o_.massFloor;
+						++counts[ch];
+					}
 				}
-				if (!(w > 0) && !(sq[a][f] > 0)) { kind[a][f] = Inactive; continue; }
-				mass[a][f] = w > 0 ? w : o_.massFloor;
-				++unknowns;
-			}
+			});
+			for (std::size_t c : counts) unknowns += c;
 		}
 		// The diagonal (demoting a face changes no other face's coefficients).
 		for (int a = 0; a < 3; ++a) {
 			diag[a].assign(g.Faces(a), 1.0);
-			for (std::size_t f = 0; f < diag[a].size(); ++f) if (kind[a][f] == Unknown) diag[a][f] = mass[a][f] + scale_*sq[a][f];
+			std::vector<double>& da = diag[a];
+			const std::vector<double>& ma = mass[a];
+			const std::vector<double>& sa = sq[a];
+			const std::vector<std::uint8_t>& ka = kind[a];
+			ForRows(pool_, da.size(), 4096, [&](std::size_t f0, std::size_t f1) {
+				for (std::size_t f = f0; f < f1; ++f) if (ka[f] == Unknown) da[f] = ma[f] + scale_*sa[f];
+			});
 		}
 		SheetStrainList();
 		// 4. Coupled bodies: the strains that reach them, and their diagonal.
@@ -1318,13 +1333,22 @@ bool ViscousStep(const Grid& g, const std::vector<double>& phi, const std::array
 				xb[k] = vstar[k];
 			}
 	}
+	// Per face (in parallel: each face's values are its own).
 	for (int a = 0; a < 3; ++a) {
 		x[a].assign(g.Faces(a), 0.0);
-		for (std::size_t f = 0; f < b[a].size(); ++f) {
-			if (s.kind[a][f] != 1) { b[a][f] = 0; continue; }
-			b[a][f] = s.mass[a][f]*ustar.u[a][f] - s.Scale()*b[a][f];
-			x[a][f] = ustar.u[a][f];
-		}
+		std::vector<double>& ba = b[a];
+		std::vector<double>& xa = x[a];
+		const std::vector<double>& ua = ustar.u[a];
+		const std::vector<double>& ma = s.mass[a];
+		const std::vector<std::uint8_t>& ka = s.kind[a];
+		const double scale = s.Scale();
+		ForRows(pool, ba.size(), 4096, [&](std::size_t f0, std::size_t f1) {
+			for (std::size_t f = f0; f < f1; ++f) {
+				if (ka[f] != 1) { ba[f] = 0; continue; }
+				ba[f] = ma[f]*ua[f] - scale*ba[f];
+				xa[f] = ua[f];
+			}
+		});
 	}
 	const double bnorm = norm(b, bb);
 	if (bnorm > 0) {
@@ -1332,7 +1356,15 @@ bool ViscousStep(const Grid& g, const std::vector<double>& phi, const std::array
 		for (int a = 0; a < 3; ++a) {
 			r[a].assign(g.Faces(a), 0.0);
 			z[a].assign(g.Faces(a), 0.0);
-			for (std::size_t f = 0; f < r[a].size(); ++f) if (s.kind[a][f] == 1) { r[a][f] = b[a][f] - Ap[a][f]; z[a][f] = r[a][f]/s.diag[a][f]; }
+			std::vector<double>& ra = r[a];
+			std::vector<double>& za = z[a];
+			const std::vector<double>& ba = b[a];
+			const std::vector<double>& Apa = Ap[a];
+			const std::vector<double>& da = s.diag[a];
+			const std::vector<std::uint8_t>& ka = s.kind[a];
+			ForRows(pool, ra.size(), 4096, [&](std::size_t f0, std::size_t f1) {
+				for (std::size_t f = f0; f < f1; ++f) if (ka[f] == 1) { ra[f] = ba[f] - Apa[f]; za[f] = ra[f]/da[f]; }
+			});
 			p[a] = z[a];
 		}
 		for (std::size_t q = 0; q < nx; ++q) if (freeX[q]) rb[q] = bb[q] - Apb[q];
@@ -1387,8 +1419,12 @@ bool ViscousStep(const Grid& g, const std::vector<double>& phi, const std::array
 			std::to_string(stats.residual) + ")";
 		return false;
 	}
-	for (int a = 0; a < 3; ++a)
-		for (std::size_t f = 0; f < u.u[a].size(); ++f) if (s.kind[a][f] == 1) u.u[a][f] = x[a][f];
+	for (int a = 0; a < 3; ++a) {
+		std::vector<double>& ua = u.u[a];
+		const std::vector<double>& xa = x[a];
+		const std::vector<std::uint8_t>& ka = s.kind[a];
+		ForRows(pool, ua.size(), 4096, [&](std::size_t f0, std::size_t f1) { for (std::size_t f = f0; f < f1; ++f) if (ka[f] == 1) ua[f] = xa[f]; });
+	}
 	// Forces: the strains of the solution with the boundary values.
 	if (s.AnyCoupled()) s.WB().assign(xb.begin(), xb.begin() + std::ptrdiff_t(nq));
 	if (s.AnySheetCoupled()) toSheets(xb);

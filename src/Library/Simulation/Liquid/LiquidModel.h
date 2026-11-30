@@ -377,7 +377,8 @@ private:
 	void ClearSheets(const std::array<int,3>& d, const std::vector<double>& f, IsoSurface& iso) const;
 	//! The velocity the outputs sample: u with its invalid faces extrapolated
 	//! as for the interface (the field the next step moves the surface with).
-	MacField OutputVelocity() const;
+	//! `v` (a copy of u) becomes the output velocity.
+	void OutputVelocity(MacField& v) const;
 	//! Bodies: poses at the end of a step of length dt (Dynamic and coupled
 	//! Port bodies drift with their step-start velocity; prescribed ones
 	//! follow their motion; kinematic Port bodies their port velocity).
@@ -452,6 +453,9 @@ private:
 	LiquidSetup setup_;
 	SolverOptions options_;
 	std::unique_ptr<Pool> pool_;
+	//! The steps' and the outputs' big temporaries, kept for reuse (LiquidGrid.h Scratch; never
+	//! state; the model is used from one thread at a time).
+	mutable Scratch scratch_;
 	double depth_ = 1;    // the domain's extent along gravity (wave limit)
 	double time_ = 0;     // accumulated by Run
 };

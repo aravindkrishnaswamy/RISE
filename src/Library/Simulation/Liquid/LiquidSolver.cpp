@@ -2706,10 +2706,19 @@ bool LiquidSolver::CheckpointTo(ICheckpointSink& sink, std::string& error)
 		!w.Doubles(model_.phi, error) || !w.Doubles(model_.q_, error)) return false;
 	for (int a = 0; a < 3; ++a) if (!w.Doubles(model_.u.u[a], error)) return false;
 	for (int a = 0; a < 3; ++a) if (!w.Raw(model_.valid[a].data(), model_.valid[a].size(), error)) return false;
+	// The particles' five doubles each, a chunk of particles at a time (the same bytes as one array of
+	// them all, without a copy of every particle).
+	constexpr std::size_t ParticleChunk = std::size_t(1) << 16;
 	std::vector<double> pd;
-	pd.reserve(5*ps.size());
-	for (const auto& q : ps) { pd.push_back(q.x[0]); pd.push_back(q.x[1]); pd.push_back(q.x[2]); pd.push_back(q.radius); pd.push_back(q.sign); }
-	if (!w.Doubles(pd, error)) return false;
+	pd.reserve(5*std::min(ps.size(), ParticleChunk));
+	for (std::size_t p0 = 0; p0 < ps.size(); p0 += ParticleChunk) {
+		pd.clear();
+		for (std::size_t p = p0; p < std::min(ps.size(), p0 + ParticleChunk); ++p) {
+			const auto& q = ps[p];
+			pd.push_back(q.x[0]); pd.push_back(q.x[1]); pd.push_back(q.x[2]); pd.push_back(q.radius); pd.push_back(q.sign);
+		}
+		if (!w.Doubles(pd, error)) return false;
+	}
 	for (const auto& q : ps) if (!w.U64(q.id, error)) return false;
 	for (std::size_t i = 0; i < model_.sheets.size(); ++i) {
 		const LiquidSheet& sh = model_.sheets[i];

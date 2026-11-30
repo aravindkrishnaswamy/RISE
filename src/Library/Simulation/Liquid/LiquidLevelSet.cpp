@@ -269,7 +269,7 @@ void LevelSetBarrier::Build(const Grid& g, const std::array<std::vector<std::pai
 void OneSidedDerivatives(const std::array<int,3>& d, double h, const std::vector<double>& f, int axis,
 	const std::array<Extension,3>& ext, Pool* pool,
 	const std::function<void(std::size_t row, const double* dm, const double* dp)>& emit,
-	const LevelSetBarrier* barrier, const std::vector<double>* second)
+	const LevelSetBarrier* barrier, const std::vector<double>* second, const std::vector<std::int32_t>* spans)
 {
 	const int n0 = d[0];
 	const double inv = 1/h;
@@ -283,6 +283,8 @@ void OneSidedDerivatives(const std::array<int,3>& d, double h, const std::vector
 		std::vector<double> dm(static_cast<std::size_t>(n0)), dp(static_cast<std::size_t>(n0));
 		const double* P[7];
 		for (std::size_t r = r0; r < r1; ++r) {
+			const int lo = spans ? (*spans)[2*r] : 0, hi = spans ? (*spans)[2*r + 1] : n0;
+			if (lo >= hi) continue;
 			const std::size_t base = std::size_t(n0)*r;
 			const double* row = &f[base];
 			if (axis == 0) {
@@ -311,7 +313,7 @@ void OneSidedDerivatives(const std::array<int,3>& d, double h, const std::vector
 					P[m] = gr;
 				}
 			}
-			for (int i = 0; i < n0; ++i) {
+			for (int i = lo; i < hi; ++i) {
 				const double q0 = (P[1][i] - P[0][i])*inv, q1 = (P[2][i] - P[1][i])*inv, q2 = (P[3][i] - P[2][i])*inv;
 				const double q3 = (P[4][i] - P[3][i])*inv, q4 = (P[5][i] - P[4][i])*inv, q5 = (P[6][i] - P[5][i])*inv;
 				dm[std::size_t(i)] = Weno5(q0, q1, q2, q3, q4);
@@ -340,7 +342,7 @@ void OneSidedDerivatives(const std::array<int,3>& d, double h, const std::vector
 // Assembles upwind advection RHS (-u . grad phi) using D^- for v > 0 and D^+ for v <= 0.
 void UpwindAdvectionRhs(const std::array<int,3>& d, double h, const std::vector<double>& f,
 	const std::array<const std::vector<double>*,3>& c, const std::array<Extension,3>& ext,
-	std::vector<double>& rhs, Pool* pool, const LevelSetBarrier* barrier)
+	std::vector<double>& rhs, Pool* pool, const LevelSetBarrier* barrier, const std::vector<std::int32_t>* spans)
 {
 	rhs.assign(f.size(), 0.0);
 	const int n0 = d[0];
@@ -350,23 +352,29 @@ void UpwindAdvectionRhs(const std::array<int,3>& d, double h, const std::vector<
 		if (d[axis] == 1) continue;   // thin axis: no variation
 		const std::vector<double>& s = *c[axis];
 		OneSidedDerivatives(d, h, f, axis, ext, pool, [&](std::size_t base, const double* dm, const double* dp) {
-			for (int i = 0; i < n0; ++i) {
+			const std::size_t r = base/std::size_t(n0);
+			const int lo = spans ? (*spans)[2*r] : 0, hi = spans ? (*spans)[2*r + 1] : n0;
+			for (int i = lo; i < hi; ++i) {
 				const double v = s[base + std::size_t(i)];
 				rhs[base + std::size_t(i)] -= v*(v > 0 ? dm[i] : dp[i]);
 			}
-		}, barrier, barrier && barrier->ReadsSecond() ? &second : nullptr);
+		}, barrier, barrier && barrier->ReadsSecond() ? &second : nullptr, spans);
 	}
 }
 
 // Advances phi over dt with 3-stage SSP/TVD Runge-Kutta (Shu-Osher) over WENO5 upwinding.
 void AdvectLevelSet(const Grid& g, std::vector<double>& phi, const CellVelocityAt& velocity, double t, double dt, Pool* pool,
-	const LevelSetBarrier* barrier)
+	const LevelSetBarrier* barrier, Scratch* scratch)
 {
 	if (barrier && barrier->Empty()) barrier = nullptr;
 	const std::array<Extension,3> ext{{Extension::Linear, Extension::Linear, Extension::Linear}};
-	std::array<std::vector<double>,3> c;
-	std::vector<double> rhs, p1(phi.size()), p2(phi.size());
 	const std::size_t n = phi.size();
+	ScratchFaces<double> velocityArrays(scratch, ScratchRoom(), std::array<std::size_t,3>{{n, n, n}});   // sized by the caller
+	std::array<std::vector<double>,3>& c = velocityArrays.f;
+	ScratchArray<double> rhsArray(scratch, ScratchRoom(), n), p1Array(scratch, n), p2Array(scratch, n);
+	std::vector<double>& rhs = rhsArray.v;
+	std::vector<double>& p1 = p1Array.v;
+	std::vector<double>& p2 = p2Array.v;
 	const std::array<const std::vector<double>*,3> cp{{&c[0], &c[1], &c[2]}};
 	velocity(t, c);
 	UpwindAdvectionRhs(g.n, g.h, phi, cp, ext, rhs, pool, barrier);
@@ -388,20 +396,24 @@ void AdvectLevelSet(const Grid& g, std::vector<double>& phi, const CellVelocityA
 // Restores |grad phi| = 1 via TVD-RK3 pseudo-time integration of the Godunov upwind Eikonal
 // PDE; supports Sussman, Russo-Smereka, Min-Gibou subcell crossing fixes, and frozen cells.
 void Reinitialize(const Grid& g, std::vector<double>& phi, ReinitScheme scheme, int iterations, double cfl, Pool* pool,
-	const LevelSetBarrier* barrier, Extension wall)
+	const LevelSetBarrier* barrier, Extension wall, Scratch* scratch)
 {
 	if (barrier && barrier->Empty()) barrier = nullptr;
 	if (scheme == ReinitScheme::None || iterations <= 0) return;
 	const std::size_t n = phi.size();
-	const std::vector<double> phi0 = phi;
+	const ScratchArray<double> phi0Array(scratch, phi);
+	const std::vector<double>& phi0 = phi0Array.v;
 	const double h = g.h;
-	std::vector<double> sgn(n), dtau(n, cfl*h);
+	ScratchArray<double> sgnArray(scratch, n), dtauArray(scratch, n, cfl*h);
+	std::vector<double>& sgn = sgnArray.v;
+	std::vector<double>& dtau = dtauArray.v;
 	// Cells with a sign change to a face neighbour: their index into `nearData`.
 	struct Near {
 		double dist = 0;        // Russo-Smereka distance estimate
 		double dm[3], dp[3];    // Subcell: distance to the crossing on the minus / plus side (0: none)
 	};
-	std::vector<std::int32_t> nearId(n, -1);
+	ScratchArray<std::int32_t> nearIdArray(scratch, n, -1);
+	std::vector<std::int32_t>& nearId = nearIdArray.v;
 	std::vector<Near> nearData;
 	for (int k = 0; k < g.n[2]; ++k) for (int j = 0; j < g.n[1]; ++j) for (int i = 0; i < g.n[0]; ++i) {
 		const std::size_t c = g.C(i, j, k);
@@ -473,7 +485,12 @@ void Reinitialize(const Grid& g, std::vector<double>& phi, ReinitScheme scheme, 
 		if (scheme == ReinitScheme::Frozen) dtau[c] = 0;
 	}
 	const std::array<Extension,3> ext{{wall, wall, wall}};
-	std::vector<double> g2(n), rhs(n), p1(n), p2(n), second;
+	ScratchArray<double> g2Array(scratch, n), rhsArray(scratch, n), p1Array(scratch, n), p2Array(scratch, n);
+	std::vector<double>& g2 = g2Array.v;
+	std::vector<double>& rhs = rhsArray.v;
+	std::vector<double>& p1 = p1Array.v;
+	std::vector<double>& p2 = p2Array.v;
+	std::vector<double> second;
 	const bool subcell = scheme == ReinitScheme::Subcell, frozen = scheme == ReinitScheme::RussoSmereka || scheme == ReinitScheme::RussoSmerekaCentral;
 	const bool reads = barrier && barrier->ReadsSecond();
 	auto L = [&](const std::vector<double>& f) {
@@ -683,10 +700,17 @@ void MarkerParticles::Seed(const Grid& g, const std::vector<double>& phi, const 
 }
 
 // Advects marker particles over dt using 3-stage TVD-RK3 with trilinear MAC velocity sampling.
-void MarkerParticles::Advect(const Grid& g, const std::function<const MacField&(double)>& velocityAt, double t, double dt, Pool* pool)
+void MarkerParticles::Advect(const Grid& g, const std::function<const MacField&(double)>& velocityAt, double t, double dt, Pool* pool,
+	Scratch* scratch, std::vector<V3>* start)
 {
 	const std::size_t n = particles_.size();
-	std::vector<V3> x1(n), x2(n);
+	// One array for the stages: the second stage's positions overwrite the first's in place (each
+	// particle's from its own).  With `start` it is the caller's, and each particle's start position
+	// replaces its second-stage position once the last stage has read that.
+	ScratchArray<V3> stageArray(scratch, start ? 0 : n);
+	if (start) start->resize(n);
+	std::vector<V3>& x1 = start ? *start : stageArray.v;
+	std::vector<V3>& x2 = x1;
 	{
 		const MacField& u = velocityAt(t);
 		ForRows(pool, n, 1024, [&](std::size_t a, std::size_t b) {
@@ -710,7 +734,9 @@ void MarkerParticles::Advect(const Grid& g, const std::function<const MacField&(
 		ForRows(pool, n, 1024, [&](std::size_t a, std::size_t b) {
 			for (std::size_t p = a; p < b; ++p) {
 				const V3 v = SampleVelocity(g, u, x2[p]);
-				for (int d = 0; d < 3; ++d) particles_[p].x[d] = particles_[p].x[d]/3 + 2.0/3.0*(x2[p][d] + dt*v[d]);
+				const V3 x0 = particles_[p].x;
+				for (int d = 0; d < 3; ++d) particles_[p].x[d] = x0[d]/3 + 2.0/3.0*(x2[p][d] + dt*v[d]);
+				if (start) x2[p] = x0;
 			}
 		});
 	}
@@ -718,22 +744,25 @@ void MarkerParticles::Advect(const Grid& g, const std::function<const MacField&(
 
 // Enright particle-level-set error correction: escaped particles splat sphere SDFs into
 // separate plus/minus buffers and each touched cell keeps the smaller-magnitude value.
-std::size_t MarkerParticles::Correct(const Grid& g, std::vector<double>& phi, Pool* pool) const
+std::size_t MarkerParticles::Correct(const Grid& g, std::vector<double>& phi, Pool* pool, Scratch* scratch) const
 {
 	const std::size_t n = particles_.size();
-	std::vector<std::uint8_t> escaped(n, 0);
+	ScratchArray<std::uint8_t> escapedArray(scratch, n, 0);
+	std::vector<std::uint8_t>& escaped = escapedArray.v;
 	ForRows(pool, n, 1024, [&](std::size_t a, std::size_t b) {
 		for (std::size_t p = a; p < b; ++p) {
 			const Particle& q = particles_[p];
 			escaped[p] = q.sign*SampleCells(g, phi, q.x) < -q.radius;
 		}
 	});
-	std::vector<double> plus, minus;
+	ScratchArray<double> plusArray(scratch, ScratchRoom(), phi.size()), minusArray(scratch, ScratchRoom(), phi.size());
+	std::vector<double>& plus = plusArray.v;
+	std::vector<double>& minus = minusArray.v;
 	std::vector<std::size_t> touched;
 	std::size_t count = 0;
 	for (std::size_t p = 0; p < n; ++p) {
 		if (!escaped[p]) continue;
-		if (plus.empty()) { plus = phi; minus = phi; }
+		if (count == 0) { plus.assign(phi.begin(), phi.end()); minus.assign(phi.begin(), phi.end()); }
 		++count;
 		const Particle& q = particles_[p];
 		int i0[3];
@@ -760,10 +789,11 @@ std::size_t MarkerParticles::Correct(const Grid& g, std::vector<double>& phi, Po
 }
 
 // Updates particle radii to |phi(x)| clamped to [rmin*h, rmax*h] and culls escaped/outside particles.
-void MarkerParticles::AdjustRadii(const Grid& g, const std::vector<double>& phi, Pool* pool)
+void MarkerParticles::AdjustRadii(const Grid& g, const std::vector<double>& phi, Pool* pool, Scratch* scratch)
 {
 	const std::size_t n = particles_.size();
-	std::vector<std::uint8_t> keep(n, 1);
+	ScratchArray<std::uint8_t> keepArray(scratch, n, 1);
+	std::vector<std::uint8_t>& keep = keepArray.v;
 	const double rmin = options_.rmin*g.h, rmax = options_.rmax*g.h;
 	ForRows(pool, n, 1024, [&](std::size_t a, std::size_t b) {
 		for (std::size_t p = a; p < b; ++p) {
@@ -780,12 +810,14 @@ void MarkerParticles::AdjustRadii(const Grid& g, const std::vector<double>& phi,
 }
 
 // Prunes far-band particles and replenishes narrow-band cells with fewer than perCell / 2 particles.
-void MarkerParticles::Reseed(const Grid& g, const std::vector<double>& phi, std::uint64_t step, Pool* pool)
+void MarkerParticles::Reseed(const Grid& g, const std::vector<double>& phi, std::uint64_t step, Pool* pool, Scratch* scratch)
 {
 	(void)pool;
 	const double band = options_.band*g.h;
-	std::vector<int> count(phi.size(), 0);
-	std::vector<std::uint8_t> keep(particles_.size(), 1);
+	ScratchArray<std::int32_t> countArray(scratch, phi.size(), 0);
+	std::vector<std::int32_t>& count = countArray.v;
+	ScratchArray<std::uint8_t> keepArray(scratch, particles_.size(), 1);
+	std::vector<std::uint8_t>& keep = keepArray.v;
 	for (std::size_t p = 0; p < particles_.size(); ++p) {
 		const Particle& q = particles_[p];
 		int c3[3];

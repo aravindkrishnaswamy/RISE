@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 
 namespace RISE { namespace Simulation { namespace Liquid {
 
@@ -55,21 +56,23 @@ void StencilRange(const Grid& g, int a, const std::vector<double>& f, const V3& 
 	}
 }
 
-// Advecting velocity of component a's faces: the face's own component and
-// the average of the four neighbouring faces of each other component.
-void FaceAdvectingVelocity(const Grid& g, const MacField& u, int a, std::array<std::vector<double>,3>& c, Pool* pool)
+// Advecting velocity of component a's faces: the face's own component (u.u[a]
+// itself, which the callers read in place) and in c[b] the average of the four
+// neighbouring faces of each other component b.  `spans` (two per row): only there.
+void FaceAdvectingVelocity(const Grid& g, const MacField& u, int a, std::array<std::vector<double>,3>& c, Pool* pool,
+	const std::vector<std::int32_t>* spans = nullptr)
 {
 	const auto d = g.FaceDims(a);
 	const std::size_t count = g.Faces(a);
-	for (int b = 0; b < 3; ++b) c[b].resize(count);
-	c[a] = u.u[a];
+	for (int b = 0; b < 3; ++b) if (b != a) c[b].resize(count);
 	for (int b = 0; b < 3; ++b) {
 		if (b == a) continue;
 		const auto db = g.FaceDims(b);
 		ForRows(pool, RowsOf(d), RowGrain(d[0]), [&](std::size_t r0, std::size_t r1) {
 			for (std::size_t r = r0; r < r1; ++r) {
 				const int j = int(r % std::size_t(d[1])), k = int(r/std::size_t(d[1]));
-				for (int i = 0; i < d[0]; ++i) {
+				const int lo = spans ? (*spans)[2*r] : 0, hi = spans ? (*spans)[2*r + 1] : d[0];
+				for (int i = lo; i < hi; ++i) {
 					int idx[3] = {i, j, k};
 					double s = 0;
 					for (int m = 0; m < 4; ++m) {
@@ -101,6 +104,23 @@ struct Level {
 	// coarse index (Multigrid::FineLists), built once by Coarsen.
 	std::vector<std::vector<std::pair<int,double>>> fineLists[3];
 	std::size_t Cells() const { return std::size_t(n[0])*std::size_t(n[1])*std::size_t(n[2]); }
+	//! Room for the arrays of `cells` cells from `scratch` (no-op when null); the code sizes them as before.
+	void Room(Scratch* scratch, std::size_t cells, bool withTop) {
+		if (!scratch) return;
+		active = scratch->bytes.Room(cells);
+		diag = scratch->doubles.Room(cells);
+		for (int a = 0; a < 3; ++a) { w[a] = scratch->doubles.Room(cells); open[a] = scratch->doubles.Room(cells); }
+		if (withTop) top = scratch->doubles.Room(cells);
+		b = scratch->doubles.Room(cells);
+		x = scratch->doubles.Room(cells);
+		r = scratch->doubles.Room(cells);
+	}
+	//! The arrays given back to `scratch`.
+	void Give(Scratch* scratch) {
+		if (!scratch) return;
+		scratch->bytes.Give(std::move(active));
+		for (std::vector<double>* v : {&diag, &w[0], &w[1], &w[2], &open[0], &open[1], &open[2], &top, &b, &x, &r}) scratch->doubles.Give(std::move(*v));
+	}
 	void Ranges() {
 		const std::size_t rows = std::size_t(n[1])*std::size_t(n[2]);
 		lo.assign(rows, 0);
@@ -163,6 +183,7 @@ public:
 	std::vector<Level> levels;
 	int smoothing = 2;
 	Pool* pool = nullptr;
+	Scratch* scratch = nullptr;   // the levels' arrays (given back by the owner)
 
 	void Apply(const Level& L, const std::vector<double>& x, std::vector<double>& y) const
 	{
@@ -350,6 +371,7 @@ public:
 		bool co[3];
 		for (int a = 0; a < 3; ++a) { co[a] = F.n[a] > 1; C.n[a] = co[a] ? (F.n[a] + 1)/2 : 1; }
 		const std::size_t nc = C.Cells();
+		C.Room(scratch, nc, openTop);
 		C.active.assign(nc, 0);
 		C.diag.assign(nc, 0.0);
 		for (int a = 0; a < 3; ++a) { C.w[a].assign(nc, 0.0); C.open[a].assign(nc, 0.0); }
@@ -567,38 +589,90 @@ void VelocityAdvectionRate(const Grid& g, const MacField& u, MacField& rate, Poo
 		FaceAdvectingVelocity(g, u, a, c, pool);
 		std::array<Extension,3> ext{{Extension::Constant, Extension::Constant, Extension::Constant}};
 		ext[a] = Extension::Linear;
-		const std::array<const std::vector<double>*,3> cp{{&c[0], &c[1], &c[2]}};
+		std::array<const std::vector<double>*,3> cp{{&c[0], &c[1], &c[2]}};
+		cp[std::size_t(a)] = &u.u[a];
 		UpwindAdvectionRhs(g.FaceDims(a), g.h, u.u[a], cp, ext, rate.u[a], pool);
 	}
 }
 
-void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool)
+namespace {
+bool PositiveZero(double x)
+{
+	std::uint64_t bits;
+	std::memcpy(&bits, &x, sizeof bits);
+	return bits == 0;
+}
+} // namespace
+
+void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch)
 {
 	out.Resize(g);
 	for (int a = 0; a < 3; ++a) {
 		if (g.n[a] == 1) continue;
 		const auto d = g.FaceDims(a);
-		std::array<std::vector<double>,3> c;
-		FaceAdvectingVelocity(g, u, a, c, pool);
-		std::array<Extension,3> ext{{Extension::Constant, Extension::Constant, Extension::Constant}};
-		ext[a] = Extension::Linear;
-		const std::array<const std::vector<double>*,3> cp{{&c[0], &c[1], &c[2]}};
-		std::vector<double> rate;
-		UpwindAdvectionRhs(d, g.h, u.u[a], cp, ext, rate, pool);
 		const std::vector<double>& f = u.u[a];
-		std::vector<double>& o = out.u[a];
-		const std::size_t strides[3] = {1, std::size_t(d[0]), std::size_t(d[0])*std::size_t(d[1])};
-		ForRows(pool, FaceRows(g, a), RowGrain(d[0]), [&](std::size_t r0, std::size_t r1) {
+		const std::size_t rows = FaceRows(g, a), count = g.Faces(a);
+		// The faces to evaluate: per row, the span of the faces that are not +0 (bitwise), grown by
+		// one face and taken over the row and the eight rows beside it (j and k within one).  A
+		// face outside its row's span has only +0 in its 3 x 3 x 3 neighbourhood, which holds every
+		// face the limit reads (the corners of its upwind cell), so its value is
+		// min(+0, max(+0, anything)) = +0 (std::max(lo, x) returns lo unless lo < x, std::min(hi, y)
+		// returns hi unless y < hi; a NaN gives lo), as out.Resize left it; its advecting velocity
+		// and rate are not needed.  Inside the spans every value is computed as before.
+		ScratchArray<std::int32_t> nonzero(scratch, 2*rows), spans(scratch, 2*rows);
+		ForRows(pool, rows, RowGrain(d[0]), [&](std::size_t r0, std::size_t r1) {
+			for (std::size_t r = r0; r < r1; ++r) {
+				const double* row = &f[std::size_t(d[0])*r];
+				int lo = 0, hi = d[0];
+				while (lo < hi && PositiveZero(row[lo])) ++lo;
+				while (hi > lo && PositiveZero(row[hi - 1])) --hi;
+				nonzero.v[2*r] = lo;
+				nonzero.v[2*r + 1] = hi;
+			}
+		});
+		ForRows(pool, rows, RowGrain(d[0]), [&](std::size_t r0, std::size_t r1) {
 			for (std::size_t r = r0; r < r1; ++r) {
 				const int j = int(r % std::size_t(d[1])), k = int(r/std::size_t(d[1]));
-				for (int i = 0; i < d[0]; ++i) {
+				int lo = d[0], hi = 0;
+				for (int kk = std::max(0, k - 1); kk <= std::min(d[2] - 1, k + 1); ++kk)
+					for (int jj = std::max(0, j - 1); jj <= std::min(d[1] - 1, j + 1); ++jj) {
+						const std::size_t q = std::size_t(jj) + std::size_t(d[1])*std::size_t(kk);
+						if (nonzero.v[2*q] >= nonzero.v[2*q + 1]) continue;
+						lo = std::min(lo, nonzero.v[2*q] - 1);
+						hi = std::max(hi, nonzero.v[2*q + 1] + 1);
+					}
+				lo = std::max(lo, 0);
+				hi = std::min(hi, d[0]);
+				if (lo >= hi) lo = hi = 0;
+				spans.v[2*r] = lo;
+				spans.v[2*r + 1] = hi;
+			}
+		});
+		std::array<std::size_t,3> sizes{{count, count, count}};
+		sizes[std::size_t(a)] = 0;
+		ScratchFaces<double> cArrays(scratch, ScratchRoom(), sizes);   // sized by FaceAdvectingVelocity
+		std::array<std::vector<double>,3>& c = cArrays.f;
+		FaceAdvectingVelocity(g, u, a, c, pool, &spans.v);
+		std::array<Extension,3> ext{{Extension::Constant, Extension::Constant, Extension::Constant}};
+		ext[a] = Extension::Linear;
+		std::array<const std::vector<double>*,3> cp{{&c[0], &c[1], &c[2]}};
+		cp[std::size_t(a)] = &f;
+		ScratchArray<double> rateArray(scratch, ScratchRoom(), count);   // sized by UpwindAdvectionRhs
+		std::vector<double>& rate = rateArray.v;
+		UpwindAdvectionRhs(d, g.h, f, cp, ext, rate, pool, nullptr, &spans.v);
+		std::vector<double>& o = out.u[a];
+		const std::size_t strides[3] = {1, std::size_t(d[0]), std::size_t(d[0])*std::size_t(d[1])};
+		ForRows(pool, rows, RowGrain(d[0]), [&](std::size_t r0, std::size_t r1) {
+			for (std::size_t r = r0; r < r1; ++r) {
+				const int j = int(r % std::size_t(d[1])), k = int(r/std::size_t(d[1]));
+				for (int i = spans.v[2*r]; i < spans.v[2*r + 1]; ++i) {
 					const std::size_t id = Index(d, i, j, k);
 					const int idx[3] = {i, j, k};
 					// The upwind cell of the face: one step against the advecting velocity
 					// on each axis (none where it is zero or the step leaves the array).
 					std::ptrdiff_t step[3] = {0, 0, 0};
 					for (int b = 0; b < 3; ++b) {
-						const double v = c[b][id];
+						const double v = (*cp[std::size_t(b)])[id];
 						const int to = v > 0 ? idx[b] - 1 : v < 0 ? idx[b] + 1 : idx[b];
 						if (to >= 0 && to < d[b] && to != idx[b]) step[b] = (to - idx[b])*std::ptrdiff_t(strides[b]);
 					}
@@ -649,7 +723,7 @@ void AdvectFieldAlong(const Grid& g, const MacField& f, const MacField& v, doubl
 	}
 }
 
-void AdvectVelocity(const Grid& g, const MacField& u, double dt, MomentumScheme scheme, MacField& out, Pool* pool)
+void AdvectVelocity(const Grid& g, const MacField& u, double dt, MomentumScheme scheme, MacField& out, Pool* pool, Scratch* scratch)
 {
 	if (scheme != MomentumScheme::Weno5) { AdvectFieldAlong(g, u, u, dt, scheme, out, pool); return; }
 	// SSP-RK3 of u_t = -(u . grad) u from limited forward-Euler stages (each
@@ -657,12 +731,12 @@ void AdvectVelocity(const Grid& g, const MacField& u, double dt, MomentumScheme 
 	// the range of its upwind values).
 	out.Resize(g);
 	MacField s1, s2, e;
-	LimitedAdvectionStage(g, u, dt, s1, pool);
-	LimitedAdvectionStage(g, s1, dt, e, pool);
+	LimitedAdvectionStage(g, u, dt, s1, pool, scratch);
+	LimitedAdvectionStage(g, s1, dt, e, pool, scratch);
 	s2.Resize(g);
 	for (int a = 0; a < 3; ++a) if (g.n[a] > 1)
 		for (std::size_t c = 0; c < s2.u[a].size(); ++c) s2.u[a][c] = 0.75*u.u[a][c] + 0.25*e.u[a][c];
-	LimitedAdvectionStage(g, s2, dt, e, pool);
+	LimitedAdvectionStage(g, s2, dt, e, pool, scratch);
 	for (int a = 0; a < 3; ++a) if (g.n[a] > 1)
 		for (std::size_t c = 0; c < out.u[a].size(); ++c) out.u[a][c] = u.u[a][c]/3 + 2.0/3.0*e.u[a][c];
 }
@@ -768,16 +842,32 @@ void Assemble(const Grid& g, const std::vector<double>& phi, const std::array<st
 
 bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std::vector<double>,3>& fraction,
 	const MacField* solid, const PressureOptions& options, const std::vector<IPressureCoupling*>& couplings,
-	MacField& u, std::vector<double>& q, FaceMask& valid, PressureStats& stats, Pool* pool, std::string& error)
+	MacField& u, std::vector<double>& q, FaceMask& valid, PressureStats& stats, Pool* pool, std::string& error, Scratch* scratch)
 {
 	const double start = Now();
 	stats = PressureStats();
 	const std::size_t n = g.Cells();
 	const auto& N = g.n;
 	const std::size_t strides[3] = {1, std::size_t(N[0]), std::size_t(N[0])*std::size_t(N[1])};
+	Multigrid mg;
+	// The system's and the levels' arrays come from the scratch and go back to it on return.
+	struct GiveBack {
+		Scratch* scratch;
+		Multigrid& mg;
+		std::vector<std::uint8_t> dirichlet;
+		std::vector<double> b;
+		~GiveBack() {
+			if (!scratch) return;
+			for (Level& L : mg.levels) L.Give(scratch);
+			scratch->bytes.Give(std::move(dirichlet));
+			scratch->doubles.Give(std::move(b));
+		}
+	} arrays{scratch, mg, {}, {}};
 	Level fine;
-	std::vector<std::uint8_t> dirichlet;
-	std::vector<double> b;
+	fine.Room(scratch, n, options.openTop);
+	std::vector<std::uint8_t>& dirichlet = arrays.dirichlet;
+	std::vector<double>& b = arrays.b;
+	if (scratch) { dirichlet = scratch->bytes.Room(n); b = scratch->doubles.Room(n); }
 	Assemble(g, phi, fraction, solid, options, couplings, u, fine, b, dirichlet, pool);
 	double mark = Now();
 	stats.assemble = mark - start;
@@ -789,7 +879,8 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 	// at zero mean there.
 	std::vector<std::vector<std::size_t>> singular;
 	if (couplings.empty()) {   // only a run without couplings keeps a component (below): with them the labelling is skipped
-		std::vector<std::int32_t> label(n, -1);
+		ScratchArray<std::int32_t> labelArray(scratch, n, -1);
+		std::vector<std::int32_t>& label = labelArray.v;
 		std::vector<std::size_t> stack, members;
 		for (std::size_t c0 = 0; c0 < n; ++c0) {
 			if (!fine.active[c0] || label[c0] >= 0) continue;
@@ -828,13 +919,17 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 	stats.components = Now() - mark;
 	mark = Now();
 	// Hierarchy.
-	Multigrid mg;
 	mg.pool = pool;
+	mg.scratch = scratch;
 	mg.smoothing = options.smoothing;
 	fine.Ranges();
 	mg.levels.push_back(std::move(fine));
 	while (mg.levels.back().Cells() > 512 && (mg.levels.back().n[0] > 2 || mg.levels.back().n[1] > 2 || mg.levels.back().n[2] > 2))
 		mg.Coarsen(options.openTop);
+	// The open fractions served the coarsening only: their arrays go back for the solve's.
+	if (scratch)
+		for (Level& L : mg.levels)
+			for (std::vector<double>* v : {&L.open[0], &L.open[1], &L.open[2], &L.top}) { scratch->doubles.Give(std::move(*v)); *v = std::vector<double>(); }
 	stats.levels = int(mg.levels.size());
 	stats.hierarchy = Now() - mark;
 	mark = Now();
@@ -865,7 +960,11 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 	}
 	const double bnorm = normInf(b);
 	if (bnorm > 0) {
-		std::vector<double> r = b, z(n, 0.0), p(n, 0.0), Ap(n, 0.0);
+		ScratchArray<double> rArray(scratch, b), zArray(scratch, n), pArray(scratch, n), ApArray(scratch, n);
+		std::vector<double>& r = rArray.v;
+		std::vector<double>& z = zArray.v;
+		std::vector<double>& p = pArray.v;
+		std::vector<double>& Ap = ApArray.v;
 		if (warm) {
 			removeMean(q);
 			apply(q, Ap);
