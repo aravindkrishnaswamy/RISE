@@ -773,20 +773,82 @@ bool BandedCholesky::Factor(const BlockMatrix& a, const std::vector<std::uint32_
 				band_[gi*w + (gi - gj)] = b[3*r + c];
 			}
 		}
-	for (std::size_t j = 0; j < n_; ++j) {
-		const std::size_t k0 = j > bw_ ? j - bw_ : 0;
-		double s = band_[j*w];
-		for (std::size_t k = k0; k < j; ++k) { const double l = band_[j*w + (j-k)]; s -= l*l; }
+	// Entry (i, c) of L: t = A_ic - sum_k L_ik L_ck over k ascending from the band's start, then
+	// t / L_cc; the diagonal s = A_cc - sum_k L_ck^2.  Every entry is that one serial sum, in that
+	// order, so the factor is bitwise the loop's of one column and one row at a time.  The work is
+	// arranged for the core, not for the arithmetic: two columns (a, a + 1) per pass share each
+	// load of L_ik (column a + 1's sum takes the term k = a last, from the entry just computed),
+	// and four rows run side by side (eight independent sums instead of one dependent chain).
+	double* const L = band_.data();
+	auto first = [&](std::size_t i) { return i > bw_ ? i - bw_ : std::size_t(0); };
+	auto entry = [&](std::size_t i, std::size_t c, std::size_t from, double d) {
+		double* const Li = L + i*w;
+		const double* const Lc = L + c*w;
+		double t = Li[i-c];
+		for (std::size_t k = from; k < c; ++k) t -= Li[i-k]*Lc[c-k];
+		Li[i-c] = t/d;
+	};
+	auto diagonal = [&](std::size_t c) {
+		double* const Lc = L + c*w;
+		double s = Lc[0];
+		for (std::size_t k = first(c); k < c; ++k) { const double l = Lc[c-k]; s -= l*l; }
 		if (!(s > 0) || !std::isfinite(s)) return false;
-		const double ljj = std::sqrt(s);
-		band_[j*w] = ljj;
-		const std::size_t iEnd = std::min(n_ - 1, j + bw_);
-		for (std::size_t i = j + 1; i <= iEnd; ++i) {
-			const std::size_t m0 = i > bw_ ? i - bw_ : 0;
-			double t = band_[i*w + (i-j)];
-			for (std::size_t k = std::max(k0, m0); k < j; ++k) t -= band_[i*w + (i-k)]*band_[j*w + (j-k)];
-			band_[i*w + (i-j)] = t/ljj;
+		Lc[0] = std::sqrt(s);
+		return true;
+	};
+	std::size_t j = 0;
+	for (; bw_ >= 2 && j + 1 < n_; j += 2) {
+		const std::size_t a = j, b = j + 1, ka = first(a), kb = first(b);
+		if (!diagonal(a)) return false;
+		const double la = L[a*w];
+		entry(b, a, std::max(ka, first(b)), la);
+		if (!diagonal(b)) return false;
+		const double lb = L[b*w];
+		const double* const La = L + a*w;   // La[a - k] = L_ak
+		const double* const Lb = L + b*w;
+		const std::size_t endA = std::min(n_ - 1, a + bw_), endB = std::min(n_ - 1, b + bw_);
+		std::size_t i = b + 1;
+		for (; i + 3 <= endA; i += 4) {
+			double* R[4];          // R[r][-k] = L_(i+r)k
+			std::size_t from[4];   // the row's first k in column a
+			double ta[4], tb[4];
+			for (int r = 0; r < 4; ++r) {
+				R[r] = L + (i + std::size_t(r))*w + i + std::size_t(r);
+				from[r] = std::max(ka, first(i + std::size_t(r)));
+				ta[r] = R[r][-std::ptrdiff_t(a)];
+				tb[r] = R[r][-std::ptrdiff_t(b)];
+			}
+			// Leading terms the four rows and two columns do not all have; then the shared ones.
+			const std::size_t shared = std::max(kb, from[3]);
+			for (int r = 0; r < 4; ++r) {
+				for (std::size_t k = from[r]; k < shared; ++k) ta[r] -= R[r][-std::ptrdiff_t(k)]*La[a-k];
+				for (std::size_t k = std::max(kb, from[r]); k < shared; ++k) tb[r] -= R[r][-std::ptrdiff_t(k)]*Lb[b-k];
+			}
+			for (std::size_t k = shared; k < a; ++k) {
+				const double xa = La[a-k], xb = Lb[b-k];
+				for (int r = 0; r < 4; ++r) {
+					const double l = R[r][-std::ptrdiff_t(k)];
+					ta[r] -= l*xa;
+					tb[r] -= l*xb;
+				}
+			}
+			for (int r = 0; r < 4; ++r) {
+				const double lia = ta[r]/la;
+				R[r][-std::ptrdiff_t(a)] = lia;
+				tb[r] -= lia*Lb[b-a];
+				R[r][-std::ptrdiff_t(b)] = tb[r]/lb;
+			}
 		}
+		for (; i <= endA; ++i) {
+			entry(i, a, std::max(ka, first(i)), la);
+			entry(i, b, std::max(kb, first(i)), lb);
+		}
+		for (; i <= endB; ++i) entry(i, b, std::max(kb, first(i)), lb);
+	}
+	for (; j < n_; ++j) {
+		if (!diagonal(j)) return false;
+		const double lj = L[j*w];
+		for (std::size_t i = j + 1; i <= std::min(n_ - 1, j + bw_); ++i) entry(i, j, std::max(first(j), first(i)), lj);
 	}
 	return true;
 }
@@ -798,8 +860,43 @@ void BandedCholesky::Solve(const std::vector<double>& b, std::vector<double>& x)
 	std::vector<double> y(n_);
 	for (std::uint32_t v = 0; v < position_.size(); ++v)
 		for (int c = 0; c < 3; ++c) y[3*static_cast<std::size_t>(position_[v]) + c] = b[3*static_cast<std::size_t>(v) + c];
-	for (std::size_t i = 0; i < n_; ++i) {
-		const std::size_t k0 = i > bw_ ? i - bw_ : 0;
+	// L y = P b: row i's sum over k ascending, then the division.  Four rows at a time share
+	// the terms whose y is known (each row's own sum in the same order, so y is bitwise the
+	// same), then finish in turn with the block's own earlier rows.
+	const double* const L = band_.data();
+	auto first = [&](std::size_t i) { return i > bw_ ? i - bw_ : std::size_t(0); };
+	std::size_t i = 0;
+	if (bw_ >= 4)
+		for (; i + 4 <= n_; i += 4) {
+			const double* const L0 = L + i*w;
+			const double* const L1 = L0 + w;
+			const double* const L2 = L1 + w;
+			const double* const L3 = L2 + w;
+			const std::size_t f3 = first(i + 3);   // <= i (bw_ >= 3)
+			double s0 = y[i], s1 = y[i+1], s2 = y[i+2], s3 = y[i+3];
+			for (std::size_t k = first(i); k < f3; ++k) s0 -= L0[i-k]*y[k];
+			for (std::size_t k = first(i + 1); k < f3; ++k) s1 -= L1[i+1-k]*y[k];
+			for (std::size_t k = first(i + 2); k < f3; ++k) s2 -= L2[i+2-k]*y[k];
+			for (std::size_t k = f3; k < i; ++k) {
+				const double yk = y[k];
+				s0 -= L0[i-k]*yk;
+				s1 -= L1[i+1-k]*yk;
+				s2 -= L2[i+2-k]*yk;
+				s3 -= L3[i+3-k]*yk;
+			}
+			y[i] = s0/L0[0];
+			s1 -= L1[1]*y[i];
+			y[i+1] = s1/L1[0];
+			s2 -= L2[2]*y[i];
+			s2 -= L2[1]*y[i+1];
+			y[i+2] = s2/L2[0];
+			s3 -= L3[3]*y[i];
+			s3 -= L3[2]*y[i+1];
+			s3 -= L3[1]*y[i+2];
+			y[i+3] = s3/L3[0];
+		}
+	for (; i < n_; ++i) {
+		const std::size_t k0 = first(i);
 		double s = y[i];
 		for (std::size_t k = k0; k < i; ++k) s -= band_[i*w + (i-k)]*y[k];
 		y[i] = s/band_[i*w];

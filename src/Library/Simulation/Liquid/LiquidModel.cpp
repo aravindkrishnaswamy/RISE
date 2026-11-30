@@ -831,14 +831,23 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 	stats.extrapolate = t1 - t0;
 	if (options_.particles) {
 		std::vector<V3> before;
-		if (!sheetFaces_.empty()) for (const auto& p : particles.Particles()) before.push_back(p.x);
+		if (!sheetFaces_.empty()) {
+			const auto& ps = particles.Particles();
+			before.resize(ps.size());
+			ForRows(pool, ps.size(), 16384, [&](std::size_t a, std::size_t b) { for (std::size_t i = a; i < b; ++i) before[i] = ps[i].x; });
+		}
 		particles.Advect(g, [&](double) -> const MacField& { return ui; }, 0.0, dt, pool);
 		if (!sheetFaces_.empty()) {
 			// m7d: marker particles carried through a sheet are removed (on the far side they
-			// corrected the level set there and seeded liquid on a dry side).
+			// corrected the level set there and seeded liquid on a dry side).  Each particle's
+			// test is its own (in parallel); the survivors keep their order.
 			auto& ps = particles.Particles();
+			std::vector<std::uint8_t> keep(ps.size());
+			ForRows(pool, ps.size(), 4096, [&](std::size_t a, std::size_t b) {
+				for (std::size_t i = a; i < b; ++i) keep[i] = i >= before.size() || !CrossesSheets(g, sheetFaces_, before[i], ps[i].x);
+			});
 			std::size_t out = 0;
-			for (std::size_t i = 0; i < ps.size(); ++i) if (i >= before.size() || !CrossesSheets(g, sheetFaces_, before[i], ps[i].x)) ps[out++] = ps[i];
+			for (std::size_t i = 0; i < ps.size(); ++i) if (keep[i]) ps[out++] = ps[i];
 			stats.sheetParticlesRemoved = ps.size() - out;
 			ps.resize(out);
 		}
@@ -872,13 +881,22 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 			auto& ps = particles.Particles();
 			std::vector<Rigid::M3> R;
 			for (const LiquidBody& b : bodies) R.push_back(Rigid::QMatrix(b.state.q));
-			ps.erase(std::remove_if(ps.begin(), ps.end(), [&](const MarkerParticles::Particle& p) {
-				for (std::size_t i = 0; i < bodies.size(); ++i) {
-					const V3 d{{p.x[0] - bodies[i].state.x[0], p.x[1] - bodies[i].state.x[1], p.x[2] - bodies[i].state.x[2]}};
-					if (bodies[i].shape.Distance(Rigid::ApplyT(R[i], d)) < 0) return true;
+			// Each particle's test in parallel; the survivors keep their order (as remove_if's).
+			std::vector<std::uint8_t> inside(ps.size());
+			ForRows(pool, ps.size(), 4096, [&](std::size_t a, std::size_t b) {
+				for (std::size_t k = a; k < b; ++k) {
+					const MarkerParticles::Particle& p = ps[k];
+					std::uint8_t in = 0;
+					for (std::size_t i = 0; i < bodies.size() && !in; ++i) {
+						const V3 d{{p.x[0] - bodies[i].state.x[0], p.x[1] - bodies[i].state.x[1], p.x[2] - bodies[i].state.x[2]}};
+						in = bodies[i].shape.Distance(Rigid::ApplyT(R[i], d)) < 0;
+					}
+					inside[k] = in;
 				}
-				return false;
-			}), ps.end());
+			});
+			std::size_t out = 0;
+			for (std::size_t k = 0; k < ps.size(); ++k) if (!inside[k]) ps[out++] = ps[k];
+			ps.resize(out);
 		}
 		t0 = Now();
 		stats.bodies += t0 - t1;
@@ -1001,7 +1019,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		for (int a = 0; a < 3; ++a) {
 			if (g.n[a] == 1) continue;
 			const double dv = gravityWeight*dt*setup_.gravity[a];
-			for (double& x : s.u[a]) x += dv;
+			std::vector<double>& x = s.u[a];
+			ForRows(pool, x.size(), 16384, [&](std::size_t c0, std::size_t c1) { for (std::size_t c = c0; c < c1; ++c) x[c] += dv; });
 		}
 		// Coupled bodies are unknowns of the viscous solve (implicit), starting from their
 		// predicted velocity with the previous step's pressure impulse (less the part
@@ -1036,7 +1055,8 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		for (int a = 0; a < 3; ++a) {
 			if (g.n[a] == 1) continue;
 			const double dv = scale*dt*setup_.gravity[a];
-			for (double& x : f.u[a]) x += dv;
+			std::vector<double>& x = f.u[a];
+			ForRows(pool, x.size(), 16384, [&](std::size_t c0, std::size_t c1) { for (std::size_t c = c0; c < c1; ++c) x[c] += dv; });
 		}
 	};
 	const bool weno = options_.momentum == MomentumScheme::Weno5;
@@ -1132,8 +1152,11 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		MacField s2;
 		if (weno) {
 			LimitedAdvectionStage(g, s1, dt, s2, pool);
-			for (int a = 0; a < 3; ++a) if (g.n[a] > 1)
-				for (std::size_t c = 0; c < s2.u[a].size(); ++c) s2.u[a][c] = 0.5*un.u[a][c] + 0.5*s2.u[a][c];
+			for (int a = 0; a < 3; ++a) if (g.n[a] > 1) {
+				std::vector<double>& x = s2.u[a];
+				const std::vector<double>& x0 = un.u[a];
+				ForRows(pool, x.size(), 16384, [&](std::size_t c0, std::size_t c1) { for (std::size_t c = c0; c < c1; ++c) x[c] = 0.5*x0[c] + 0.5*x[c]; });
+			}
 		} else {
 			MacField mid;
 			mid.Resize(g);
@@ -1209,17 +1232,27 @@ bool LiquidModel::Step(double dt, StepStats& stats, std::string& error)
 		const double u0 = std::sqrt(setup_.initialVelocity[0]*setup_.initialVelocity[0] + setup_.initialVelocity[1]*setup_.initialVelocity[1] +
 			setup_.initialVelocity[2]*setup_.initialVelocity[2]);
 		const double limit = options_.speedLimit*std::max(std::sqrt(2*gn*depth_), u0);
+		// Each face's clamp is its own; the counts are integers (in parallel chunks, the same result).
 		bool finite = true;
 		for (int a = 0; a < 3; ++a) {
 			std::vector<double>& f = u.u[a];
 			const std::vector<std::uint8_t>& ok = valid[a];
-			for (std::size_t c = 0; c < f.size(); ++c) {
-				double& x = f[c];
-				if (!std::isfinite(x)) { finite = false; continue; }
-				if (limit > 0 && ok[c] && std::fabs(x) > limit) { x = x > 0 ? limit : -limit; ++stats.clamped; }
-			}
+			constexpr std::size_t Grain = 16384;
+			std::vector<std::size_t> clamped(Cloth::Chunks(f.size(), Grain), 0);
+			std::vector<std::uint8_t> bad(clamped.size(), 0);
+			Cloth::ParallelFor(pool, clamped.size(), [&](std::size_t ch) {
+				for (std::size_t c = ch*Grain; c < std::min(f.size(), (ch + 1)*Grain); ++c) {
+					double& x = f[c];
+					if (!std::isfinite(x)) { bad[ch] = 1; continue; }
+					if (limit > 0 && ok[c] && std::fabs(x) > limit) { x = x > 0 ? limit : -limit; ++clamped[ch]; }
+				}
+			});
+			for (std::size_t ch = 0; ch < clamped.size(); ++ch) { stats.clamped += clamped[ch]; finite = finite && !bad[ch]; }
 		}
-		if (finite) for (double x : phi) if (!std::isfinite(x)) { finite = false; break; }
+		if (finite) finite = MaxRows(pool, phi.size(), 16384, [&](std::size_t a, std::size_t b) {
+			for (std::size_t c = a; c < b; ++c) if (!std::isfinite(phi[c])) return 1.0;
+			return 0.0;
+		}) == 0;
 		if (!finite) { error = "the liquid simulation diverged (non-finite velocity or level set) at step " + std::to_string(steps + 1); return false; }
 		clampedFaces += stats.clamped;
 		clampedSteps += stats.clamped > 0;

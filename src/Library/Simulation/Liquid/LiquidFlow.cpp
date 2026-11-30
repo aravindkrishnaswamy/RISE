@@ -188,6 +188,32 @@ public:
 		});
 	}
 
+	// r = b - A x over the active spans: Apply's sum, then one subtraction (an inactive cell's
+	// A x is 0), in one pass instead of Apply's and the subtraction's.
+	void Residual(Level& L) const
+	{
+		const auto& n = L.n;
+		L.r.resize(L.Cells());
+		const std::size_t sx = 1, sy = std::size_t(n[0]), sz = std::size_t(n[0])*std::size_t(n[1]);
+		ForRows(PoolFor(L), RowsOf(n), RowGrain(n[0]), [&](std::size_t r0, std::size_t r1) {
+			for (std::size_t r = r0; r < r1; ++r) {
+				const int j = int(r % std::size_t(n[1])), k = int(r/std::size_t(n[1]));
+				for (int i = L.lo[r]; i < L.hi[r]; ++i) {
+					const std::size_t c = Index(n, i, j, k);
+					if (!L.active[c]) { L.r[c] = L.b[c] - 0.0; continue; }
+					double s = L.diag[c]*L.x[c];
+					if (i + 1 < n[0]) s -= L.w[0][c]*L.x[c + sx];
+					if (i > 0) s -= L.w[0][c - sx]*L.x[c - sx];
+					if (j + 1 < n[1]) s -= L.w[1][c]*L.x[c + sy];
+					if (j > 0) s -= L.w[1][c - sy]*L.x[c - sy];
+					if (k + 1 < n[2]) s -= L.w[2][c]*L.x[c + sz];
+					if (k > 0) s -= L.w[2][c - sz]*L.x[c - sz];
+					L.r[c] = L.b[c] - s;
+				}
+			}
+		});
+	}
+
 	void HalfSweep(Level& L, int colour) const
 	{
 		const auto& n = L.n;
@@ -298,8 +324,7 @@ public:
 			return;
 		}
 		for (int s = 0; s < smoothing; ++s) { HalfSweep(L, 0); HalfSweep(L, 1); }
-		Apply(L, L.x, L.r);
-		ForActive(PoolFor(L), L, [&](std::size_t a, std::size_t b) { for (std::size_t c = a; c < b; ++c) L.r[c] = L.b[c] - L.r[c]; });
+		Residual(L);
 		Restrict(L, levels[l + 1]);
 		Cycle(l + 1);
 		Prolong(levels[l + 1], L);
@@ -485,7 +510,10 @@ void ExtrapolateVelocity(const Grid& g, MacField& u, FaceMask& valid, int layers
 					value[e] = s/m;   // m >= 1 on the front
 				}
 			});
-			for (std::size_t e = 0; e < front.size(); ++e) { f[front[e]] = value[e]; known[front[e]] = 1; }
+			// The front's faces are distinct: their writes split into chunks like the values.
+			Cloth::ParallelFor(pool, Cloth::Chunks(front.size(), FrontGrain), [&](std::size_t ch) {
+				for (std::size_t e = ch*FrontGrain; e < std::min(front.size(), (ch + 1)*FrontGrain); ++e) { f[front[e]] = value[e]; known[front[e]] = 1; }
+			});
 			if (layer + 1 == layers) break;
 			// The next front: the unknown neighbours of the faces just filled (sorted, unique).  The front
 			// is sorted, so the neighbours along each of the six directions are too: a six-way merge gives
@@ -524,7 +552,7 @@ void ExtrapolateVelocity(const Grid& g, MacField& u, FaceMask& valid, int layers
 			}
 			front.swap(next);
 		}
-		for (std::size_t c = 0; c < f.size(); ++c) if (!known[c]) f[c] = 0;
+		ForRows(pool, f.size(), 16384, [&](std::size_t c0, std::size_t c1) { for (std::size_t c = c0; c < c1; ++c) if (!known[c]) f[c] = 0; });
 	}
 }
 
@@ -760,7 +788,7 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 	// them (constant null space); b and the preconditioned residual are kept
 	// at zero mean there.
 	std::vector<std::vector<std::size_t>> singular;
-	{
+	if (couplings.empty()) {   // only a run without couplings keeps a component (below): with them the labelling is skipped
 		std::vector<std::int32_t> label(n, -1);
 		std::vector<std::size_t> stack, members;
 		for (std::size_t c0 = 0; c0 < n; ++c0) {
@@ -831,7 +859,10 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 	};
 	const bool warm = options.warmStart && q.size() == n;
 	if (!warm) q.assign(n, 0.0);
-	else for (std::size_t c = 0; c < n; ++c) if (!mg.levels[0].active[c]) q[c] = 0;
+	else {
+		const std::vector<std::uint8_t>& act = mg.levels[0].active;
+		ForRows(pool, n, 16384, [&](std::size_t c0, std::size_t c1) { for (std::size_t c = c0; c < c1; ++c) if (!act[c]) q[c] = 0; });
+	}
 	const double bnorm = normInf(b);
 	if (bnorm > 0) {
 		std::vector<double> r = b, z(n, 0.0), p(n, 0.0), Ap(n, 0.0);
