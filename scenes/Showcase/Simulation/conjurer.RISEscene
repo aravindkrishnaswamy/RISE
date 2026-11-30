@@ -19,6 +19,9 @@ RISE ASCII SCENE 7
 #   Limits:         a free silk dropped over the props and pinched between a landing prop and the stage     #
 #                   failed the cloth's Newton solve in five attempts (docs/SIMULATION_SHOWCASE.md), so the  #
 #                   silk is held above them; `on_non_convergence halve` for the coupling (M9's advice).     #
+#   Set:            stage boards with real joints, a pleated velvet backcloth, a swagged velvet valance     #
+#                   with a gilt braid and tassels, gilt cords rigging the canopy's pinned corners (render   #
+#                   only).                                                                                  #
 #   Frame:          y up, metres.                                                                           #
 #   Time:           3 s at 30 fps (91 frames).                                                              #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
@@ -204,10 +207,24 @@ coated_material
 	coat_roughness	0.06
 }
 
-uniformcolor_painter
+# Stage boards: dark-stained deal, grain along z, per-board rings (Po + object_random).
+expression_painter
 {
 	name			pnt_stage
-	color			0.10 0.06 0.04
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 1, rnd*3.7, rnd*5.3)
+	def			py -0.06 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.z*5, q.y*45.0, q.x*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.z*1.2, q.y*9.0, q.x*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.x - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.005
+	def			t frac(ph)
+	def			lw 0.22 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.z*2.5, q.y*120.0, q.x*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	expr			mix(vec3(0.13, 0.075, 0.045), vec3(0.045, 0.024, 0.014), k)*(1.0 - 0.25*0.5 + 0.25*frac(rnd*5.1))
 }
 
 orennayar_material
@@ -222,7 +239,7 @@ coated_material
 	name			mat_stage
 	base			mat_stage_base
 	coat_ior		1.5
-	coat_roughness	0.18
+	coat_roughness			0.2
 }
 
 uniformcolor_painter
@@ -231,11 +248,24 @@ uniformcolor_painter
 	color			0.10 0.015 0.03
 }
 
-orennayar_material
+lambertian_material
+{
+	name			mat_curtain_base
+	reflectance		pnt_curtain
+}
+
+uniformcolor_painter
+{
+	name			pnt_velvet_sheen
+	color			0.55 0.16 0.18
+}
+
+fabric_material
 {
 	name			mat_curtain
-	reflectance		pnt_curtain
-	roughness		0.9
+	fabric			velvet
+	base			mat_curtain_base
+	sheen_color		pnt_velvet_sheen
 }
 
 #############################################################################################################
@@ -290,26 +320,68 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_stage
-	pta				-6 0 -6
-	ptb				 6 0 -6
-	ptc				 6 0  6
-	ptd				-6 0  6
+	pta			-6 -0.014 -6
+	ptb			 6 -0.014 -6
+	ptc			 6 -0.014  6
+	ptd			-6 -0.014  6
+}
+
+uniformcolor_painter
+{
+	name			pnt_gaps
+	color			0.006 0.004 0.003
+}
+
+lambertian_material
+{
+	name			mat_gaps
+	reflectance		pnt_gaps
 }
 
 standard_object
 {
 	name			stage
 	geometry		geo_stage
-	material		mat_stage
+	material		mat_gaps
+}
+
+# The backcloth: 6.4 m x 4.2 m of velvet hung in 29 deep pleats, fuller toward the floor (displaced plane).
+expression_function2d
+{
+	name			fn_pleats
+	param			nu 29.0
+	def			ph tau*nu*u + 0.9*sin(tau*2.3*u) + 0.5*sin(tau*5.1*u + 1.0)
+	def			full 0.55 + 0.45*(1.0 - v)
+	def			p 0.5 + 0.5*sin(ph + 0.35*sin(ph))
+	def			wob 0.06*sin(tau*(3.0*u + 1.7*v))
+	expr			clamp(full*p + wob + 0.05, 0, 1)
+}
+
+function2d_painter
+{
+	name			pnt_pleats
+	function2d		fn_pleats
+	scale			1.0
+	bias			0.0
 }
 
 clippedplane_geometry
 {
+	name			geo_backcloth_base
+	pta			-3.2 -0.01 -1.75
+	ptb			 3.2 -0.01 -1.75
+	ptc			 3.2 4.2 -1.75
+	ptd			-3.2 4.2 -1.75
+}
+
+displaced_geometry
+{
 	name			geo_backcloth
-	pta				-6 0 -1.6
-	ptb				 6 0 -1.6
-	ptc				 6 4 -1.6
-	ptd				-6 4 -1.6
+	base_geometry		geo_backcloth_base
+	displacement		pnt_pleats
+	disp_scale		0.13
+	detail			448
+	uv_seam_fold		FALSE
 }
 
 standard_object
@@ -364,4 +436,192 @@ rect_light
 	facing			0 -1 0.9
 	color			0.65 0.75 1.0
 	exitance		45
+}
+
+#############################################################################################################
+# Set dressing (render only: no simulation reads any of it; `rise_sim status` keys are unchanged).
+
+# Stage boards: 11 cm wide, running toward the audience, 1.2-2.4 m long, 3 mm gaps; tops at y = 0.
+box_geometry
+{
+	name			geo_board
+	width			0.107
+	height			0.012
+	depth			1.0
+}
+
+# The template board, parked out of sight under the floor; the array below places the copies.
+standard_object
+{
+	name			board_template
+	geometry		geo_board
+	material		mat_stage
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			boards
+	source			board_template
+	count_u			4
+	count_v			55
+	position		expr(-3 + (j + 0.5)*0.11) -0.006 expr(-3.9 - (1.2 + 1.2*frac(sin(j*12.9898 + 11)*43758.5453))*frac(sin(j*78.233 + 12)*43758.5453) + (i + 0.5)*(1.2 + 1.2*frac(sin(j*12.9898 + 11)*43758.5453)))
+	scale			1 1 expr((1.2 + 1.2*frac(sin(j*12.9898 + 11)*43758.5453)) - 0.003)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 13)*43758.5453))
+}
+
+# The canopy rigging: a gilt cord from each pinned corner up into the flies, a gilt bead at each corner.
+lathe_geometry
+{
+	name			geo_cord
+	axis			y
+	n_radial		16
+	profile_point		0 -0.011
+	profile_point		0.0055 -0.0095
+	profile_point		0.0095 -0.0055
+	profile_point		0.011 0
+	profile_point		0.0095 0.0055
+	profile_point		0.0055 0.0095
+	profile_point		0.0035 0.0105
+	profile_point		0.0035 2
+	profile_point		0 2
+}
+
+standard_object
+{
+	name			cord
+	geometry		geo_cord
+	material		mat_gold
+	position		-0.5 1.006 -0.5
+}
+
+standard_object
+{
+	name			cords
+	source			cord
+	count_u			3
+	position		expr(0.5 - mod(i, 2)) 1.006 expr(-0.5 + min(i, 1))
+}
+
+# A swagged velvet valance across the top of the proscenium, with a gilt tassel fringe along its scallops.
+expression_function2d
+{
+	name			fn_swag
+	param			ns 7
+	def			s frac(u*ns)
+	def			fold 0.5 + 0.5*sin(tau*(v*9.0 + 0.6*sin(tau*s)))
+	def			belly sin(pi*s)
+	expr			clamp(0.35*belly + 0.45*fold + 0.1, 0, 1)
+}
+
+function2d_painter
+{
+	name			pnt_swag
+	function2d		fn_swag
+	scale			1.0
+	bias			0.0
+}
+
+clippedplane_geometry
+{
+	name			geo_valance_base
+	pta			-3.2 1.87 -1.45
+	ptb			3.2 1.87 -1.45
+	ptc			3.2 2.3 -1.45
+	ptd			-3.2 2.3 -1.45
+}
+
+displaced_geometry
+{
+	name			geo_valance
+	base_geometry		geo_valance_base
+	displacement		pnt_swag
+	disp_scale		0.035
+	detail			256
+	uv_seam_fold		FALSE
+}
+
+standard_object
+{
+	name			valance
+	geometry		geo_valance
+	material		mat_curtain
+}
+
+sweep_geometry
+{
+	name			geo_braid
+	profile_circle		0.009 12
+	point			-3.2000 2.0000 -1.4050
+	point			-2.9714 1.9293 -1.4050
+	point			-2.7429 1.9000 -1.4050
+	point			-2.5143 1.9293 -1.4050
+	point			-2.2857 2.0000 -1.4050
+	point			-2.0571 1.9293 -1.4050
+	point			-1.8286 1.9000 -1.4050
+	point			-1.6000 1.9293 -1.4050
+	point			-1.3714 2.0000 -1.4050
+	point			-1.1429 1.9293 -1.4050
+	point			-0.9143 1.9000 -1.4050
+	point			-0.6857 1.9293 -1.4050
+	point			-0.4571 2.0000 -1.4050
+	point			-0.2286 1.9293 -1.4050
+	point			0.0000 1.9000 -1.4050
+	point			0.2286 1.9293 -1.4050
+	point			0.4571 2.0000 -1.4050
+	point			0.6857 1.9293 -1.4050
+	point			0.9143 1.9000 -1.4050
+	point			1.1429 1.9293 -1.4050
+	point			1.3714 2.0000 -1.4050
+	point			1.6000 1.9293 -1.4050
+	point			1.8286 1.9000 -1.4050
+	point			2.0571 1.9293 -1.4050
+	point			2.2857 2.0000 -1.4050
+	point			2.5143 1.9293 -1.4050
+	point			2.7429 1.9000 -1.4050
+	point			2.9714 1.9293 -1.4050
+	point			3.2000 2.0000 -1.4050
+	n_len			448
+}
+
+standard_object
+{
+	name			braid
+	geometry		geo_braid
+	material		mat_gold
+}
+
+lathe_geometry
+{
+	name			geo_tassel
+	axis			y
+	n_radial		24
+	profile_point		0 0
+	profile_point		0.004 0
+	profile_point		0.0095 0.006
+	profile_point		0.01 0.018
+	profile_point		0.0075 0.03
+	profile_point		0.004 0.034
+	profile_point		0.006 0.04
+	profile_point		0.0075 0.047
+	profile_point		0.006 0.054
+	profile_point		0.0025 0.058
+	profile_point		0.0015 0.075
+	profile_point		0 0.078
+}
+
+standard_object
+{
+	name			tassel
+	geometry		geo_tassel
+	material		mat_gold
+	position		-3.12381 1.796 -1.43
+}
+
+standard_object
+{
+	name			tassels
+	source			tassel
+	count_u			41
+	position		expr(-2.97143 + i*0.152381) 1.796 -1.43
 }

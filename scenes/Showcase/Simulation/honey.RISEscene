@@ -16,6 +16,8 @@ RISE ASCII SCENE 7
 #                   (M9): a nozzle 1.4 cm in radius (3 cells at the final 96, 2 at the proof's 64, where    #
 #                   the rope's tip erodes: the parser README's inflow limits) emitting into air             #
 #                   26 cm above the linen; no coiling is expected at these resolutions.                    #
+#   Set:            a mitred, moulded walnut frame on turned legs, a grooved dipper with a skin of honey,   #
+#                   an oak table, a tiled splashback with an oak rail, lime plaster (render only).          #
 #   Frame:          y up, metres; liquid domain 0..0.4 x 0..0.45 x 0..0.4.                                  #
 #   Time:           5 s at 30 fps (151 frames).                                                             #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
@@ -160,10 +162,24 @@ weave_material
 	weft_transmit	0.2
 }
 
-uniformcolor_painter
+# Walnut: rings about a pith along each piece's local x (the bars are one geometry turned about the centre).
+expression_painter
 {
 	name			pnt_walnut
-	color			0.16 0.08 0.04
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 4, rnd*3.7, rnd*5.3)
+	def			py -0.05 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.x*8.33333, q.y*45.0, q.z*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.x*2, q.y*9.0, q.z*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.z - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.0035
+	def			t frac(ph)
+	def			lw 0.22 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.x*4.16667, q.y*120.0, q.z*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	expr			mix(vec3(0.20, 0.10, 0.05), vec3(0.075, 0.035, 0.018), k)
 }
 
 orennayar_material
@@ -181,10 +197,24 @@ coated_material
 	coat_roughness	0.12
 }
 
-uniformcolor_painter
+# The table: scrubbed oak boards (grain along x) with joints onto a dark ground.
+expression_painter
 {
 	name			pnt_table
-	color			0.32 0.30 0.27
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 1, rnd*3.7, rnd*5.3)
+	def			py -0.06 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.x*5, q.y*45.0, q.z*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.x*1.2, q.y*9.0, q.z*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.z - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.005
+	def			t frac(ph)
+	def			lw 0.22 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.x*2.5, q.y*120.0, q.z*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	expr			mix(vec3(0.4, 0.31, 0.21), vec3(0.21, 0.14, 0.08), k)*(1.0 - 0.18*0.5 + 0.18*frac(rnd*5.1))
 }
 
 orennayar_material
@@ -194,10 +224,28 @@ orennayar_material
 	roughness		0.7
 }
 
-uniformcolor_painter
+expression_painter
 {
 	name			pnt_wall
-	color			0.45 0.42 0.38
+	def			n fbm(P*4.0, 4, 0.5, 2.0)
+	def			n2 fbm(P*40.0, 3, 0.5, 2.0)
+	expr			vec3(0.45, 0.42, 0.38)*(0.9 + 0.1*n + 0.04*n2)
+}
+
+scalar_painter
+{
+	name			sp_plaster_h
+	expression		ridged(vec3(P.x*3.0, P.y*6.0, P.z*3.0), 3, 0.5, 2.0)
+}
+
+relief_modifier
+{
+	name			rel_plaster
+	height			sp_plaster_h
+	domain			surface
+	scale			0.002
+	step			0
+	max_slope		0.2
 }
 
 orennayar_material
@@ -247,61 +295,76 @@ standard_object
 }
 
 # The walnut frame: four bars whose inner edges hold the linen's pinned boundary (y = 0.14).
-box_geometry
+# The walnut frame: one mitred, moulded bar (SDF: base, round bead, rebate lip over the linen's pinned edge,
+# chamfered outer arris; the 45-degree mitre is an intersect with a wedge), placed four times about the centre.
+sdf_geometry
 {
-	name			geo_bar_x
-	width			0.38
-	height			0.028
-	depth			0.03
+	name			geo_bar_sdf
+	part			box union 0  0 -0.0125 0.175  0 0 0  1 1 1  0.2 0.0115 0.015  0
+	part			capsule smin 0.004  0 -0.002 0.179  0 0 90  1 1 1  0.0085 0.2 0  0
+	part			roundbox smin 0.002  0 0.0012 0.1625  0 0 0  1 1 1  0.2 0.003 0.0028  0.0012
+	part			box subtract 0.002  0 0.0045 0.1685  0 0 0  1 1 1  0.21 0.004 0.0025  0
+	part			box subtract 0  0 0 0.1971  45 0 0  1 1 1  0.21 0.01 0.01  0
+	part			box intersect 0  0 0 0.7071  0 45 0  1 1 1  0.5 0.5 0.5  0
+	maxsteps		192
 }
 
-box_geometry
+displaced_geometry
 {
-	name			geo_bar_z
-	width			0.03
-	height			0.028
-	depth			0.32
+	name			geo_bar
+	base_geometry		geo_bar_sdf
+	height			0
+	disp_scale		0.0
+	detail			128
 }
+
 
 standard_object
 {
 	name			bar_front
-	geometry		geo_bar_x
+	geometry		geo_bar
 	material		mat_walnut
-	position		0.20 0.131 0.375
+	position		0.20 0.14 0.20
+	object_random	0.1
 }
 
 standard_object
 {
-	name			bar_back
-	geometry		geo_bar_x
-	material		mat_walnut
-	position		0.20 0.131 0.025
-}
-
-standard_object
-{
-	name			bar_left
-	geometry		geo_bar_z
-	material		mat_walnut
-	position		0.025 0.131 0.20
-}
-
-standard_object
-{
-	name			bar_right
-	geometry		geo_bar_z
-	material		mat_walnut
-	position		0.375 0.131 0.20
+	name			bars
+	source			bar_front
+	count_u			3
+	position		0.20 0.14 0.20
+	orientation		0 expr(90 + i*90) 0
+	object_random		expr(0.35 + i*0.25)
 }
 
 # Four turned legs lift the frame off the table.
-cylinder_geometry
+# Turned walnut legs: bun foot, vase taper, rings, collar.
+lathe_geometry
 {
 	name			geo_leg
 	axis			y
-	radius			0.012
-	height			0.117
+	n_radial		48
+	profile_point		0 0
+	profile_point		0.009 0
+	profile_point		0.0125 0.004
+	profile_point		0.013 0.009
+	profile_point		0.0105 0.014
+	profile_point		0.0075 0.018
+	profile_point		0.0085 0.021
+	profile_point		0.0075 0.024
+	profile_point		0.0085 0.045
+	profile_point		0.011 0.07
+	profile_point		0.0125 0.085
+	profile_point		0.0115 0.093
+	profile_point		0.0085 0.097
+	profile_point		0.0105 0.101
+	profile_point		0.0105 0.104
+	profile_point		0.0085 0.106
+	profile_point		0.0115 0.109
+	profile_point		0.0125 0.113
+	profile_point		0.0125 0.117
+	profile_point		0 0.117
 }
 
 standard_object
@@ -309,7 +372,7 @@ standard_object
 	name			leg_a
 	geometry		geo_leg
 	material		mat_walnut
-	position		0.025 0.0585 0.025
+	position			0.025 0 0.025
 }
 
 standard_object
@@ -317,7 +380,7 @@ standard_object
 	name			leg_b
 	geometry		geo_leg
 	material		mat_walnut
-	position		0.375 0.0585 0.025
+	position			0.375 0 0.025
 }
 
 standard_object
@@ -325,7 +388,7 @@ standard_object
 	name			leg_c
 	geometry		geo_leg
 	material		mat_walnut
-	position		0.025 0.0585 0.375
+	position			0.025 0 0.375
 }
 
 standard_object
@@ -333,30 +396,62 @@ standard_object
 	name			leg_d
 	geometry		geo_leg
 	material		mat_walnut
-	position		0.375 0.0585 0.375
+	position			0.375 0 0.375
 }
 
 # The honey dipper the pour comes from (render only: the stream is the source below its grooved head).
+# The dipper: a rounded nose and seven deep turned grooves, a collar, a beaded handle.
 lathe_geometry
 {
 	name			geo_dipper
 	axis			y
-	n_radial		64
-	profile_point	0.0 0.0
-	profile_point	0.012 0.0
-	profile_point	0.020 0.004
-	profile_point	0.024 0.008
-	profile_point	0.019 0.012
-	profile_point	0.024 0.017
-	profile_point	0.019 0.022
-	profile_point	0.024 0.027
-	profile_point	0.019 0.032
-	profile_point	0.022 0.037
-	profile_point	0.012 0.044
-	profile_point	0.006 0.05
-	profile_point	0.006 0.22
-	profile_point	0.009 0.23
-	profile_point	0.0 0.235
+	n_radial		96
+	profile_point		0 0
+	profile_point		0.008 0.0005
+	profile_point		0.0165 0.003
+	profile_point		0.021 0.007
+	profile_point		0.0235 0.009
+	profile_point		0.0235 0.0108
+	profile_point		0.0155 0.0118
+	profile_point		0.0155 0.0132
+	profile_point		0.0235 0.0142
+	profile_point		0.0235 0.016
+	profile_point		0.0155 0.017
+	profile_point		0.0155 0.0184
+	profile_point		0.0235 0.0194
+	profile_point		0.0235 0.0212
+	profile_point		0.0155 0.0222
+	profile_point		0.0155 0.0236
+	profile_point		0.0235 0.0246
+	profile_point		0.0235 0.0264
+	profile_point		0.0155 0.0274
+	profile_point		0.0155 0.0288
+	profile_point		0.0235 0.0298
+	profile_point		0.0235 0.0316
+	profile_point		0.0155 0.0326
+	profile_point		0.0155 0.034
+	profile_point		0.0235 0.035
+	profile_point		0.0235 0.0368
+	profile_point		0.0155 0.0378
+	profile_point		0.0155 0.0392
+	profile_point		0.0235 0.0402
+	profile_point		0.0235 0.042
+	profile_point		0.0155 0.043
+	profile_point		0.0155 0.0444
+	profile_point		0.0235 0.0454
+	profile_point		0.0235 0.0474
+	profile_point		0.017 0.0514
+	profile_point		0.009 0.0564
+	profile_point		0.0062 0.0614
+	profile_point		0.0062 0.12
+	profile_point		0.0078 0.124
+	profile_point		0.0078 0.128
+	profile_point		0.0058 0.131
+	profile_point		0.0058 0.215
+	profile_point		0.0085 0.222
+	profile_point		0.009 0.229
+	profile_point		0.0045 0.235
+	profile_point		0 0.236
 }
 
 standard_object
@@ -416,17 +511,29 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_table
-	pta				-6 0 -6
-	ptb				 6 0 -6
-	ptc				 6 0  6
-	ptd				-6 0  6
+	pta			-6 -0.02 -6
+	ptb			 6 -0.02 -6
+	ptc			 6 -0.02  6
+	ptd			-6 -0.02  6
+}
+
+uniformcolor_painter
+{
+	name			pnt_tgap
+	color			0.02 0.015 0.01
+}
+
+lambertian_material
+{
+	name			mat_tgap
+	reflectance		pnt_tgap
 }
 
 standard_object
 {
 	name			table
 	geometry		geo_table
-	material		mat_table
+	material		mat_tgap
 }
 
 clippedplane_geometry
@@ -443,6 +550,7 @@ standard_object
 	name			wall
 	geometry		geo_wall
 	material		mat_wall
+	modifier			rel_plaster
 }
 
 #############################################################################################################
@@ -466,4 +574,151 @@ rect_light
 	facing			-1 -0.5 -1
 	color			0.8 0.87 1.0
 	exitance		5
+}
+
+#############################################################################################################
+# Set dressing (render only: no simulation reads any of it; `rise_sim status` keys are unchanged).
+
+# A skin of honey over the dipper's head (it has just been lifted from the jar), drawn to a point over the nozzle.
+lathe_geometry
+{
+	name			geo_dipper_honey
+	axis			y
+	n_radial		96
+	profile_point		0 -0.0045
+	profile_point		0.003 -0.004
+	profile_point		0.006 -0.0015
+	profile_point		0.0115 0.0002
+	profile_point		0.0185 0.0035
+	profile_point		0.0228 0.008
+	profile_point		0.0245 0.016
+	profile_point		0.0247 0.026
+	profile_point		0.0242 0.034
+	profile_point		0.0215 0.04
+	profile_point		0.0175 0.043
+	profile_point		0 0.043
+}
+
+standard_object
+{
+	name			dipper_honey
+	geometry		geo_dipper_honey
+	material		mat_honey
+	position		0.20 0.418 0.20
+}
+
+# Table boards: 19 cm wide, 1.4-2.2 m long, butt joints staggered; tops at y = 0.
+box_geometry
+{
+	name			geo_tboard
+	width			1.0
+	height			0.02
+	depth			0.1875
+}
+
+# The template board, parked out of sight under the floor; the array below places the copies.
+standard_object
+{
+	name			tboard_template
+	geometry		geo_tboard
+	material		mat_table
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			tboards
+	source			tboard_template
+	count_u			5
+	count_v			15
+	position		expr(-3.2 - (1.4 + 0.8*frac(sin(j*12.9898 + 3)*43758.5453))*frac(sin(j*78.233 + 4)*43758.5453) + (i + 0.5)*(1.4 + 0.8*frac(sin(j*12.9898 + 3)*43758.5453))) -0.01 expr(-0.7 + (j + 0.5)*0.19)
+	scale			expr((1.4 + 0.8*frac(sin(j*12.9898 + 3)*43758.5453)) - 0.0025) 1 1
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 5)*43758.5453))
+}
+
+# A splashback of glazed bevelled tiles (SDF), running bond, 6 mm proud of the grout (the wall plane).
+sdf_geometry
+{
+	name			geo_tile_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.0735 0.0355 0.004  0.0032
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_tile
+	base_geometry		geo_tile_sdf
+	height			0
+	disp_scale		0.0
+	detail			48
+}
+
+
+expression_painter
+{
+	name			pnt_tile
+	def			r osl_object_random()
+	def			n fbm(P*60.0, 2, 0.5, 2.0)
+	expr			vec3(0.13, 0.19, 0.14)*(0.85 + 0.3*r + 0.06*n)
+}
+
+lambertian_material
+{
+	name			mat_tile_base
+	reflectance		pnt_tile
+}
+
+coated_material
+{
+	name			mat_tile
+	base			mat_tile_base
+	coat_ior		1.52
+	coat_roughness	0.04
+}
+
+# The template tile, parked behind the wall; two arrays lay the even and the odd courses.
+standard_object
+{
+	name			tile
+	geometry		geo_tile
+	material		mat_tile
+	position		0 0.2 -0.8
+}
+
+standard_object
+{
+	name			tiles_even
+	source			tile
+	count_u			30
+	count_v			3
+	position		expr(-2.6 + i*0.15) expr(0.039 + j*0.15) -0.696
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 11)*43758.5453))
+}
+
+standard_object
+{
+	name			tiles_odd
+	source			tile
+	count_u			30
+	count_v			3
+	position		expr(-2.525 + i*0.15) expr(0.114 + j*0.15) -0.696
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 12)*43758.5453))
+}
+
+# An oak capping rail along the top of the tiles.
+box_geometry
+{
+	name			geo_cap_rail
+	width			5.2
+	height			0.022
+	depth			0.028
+}
+
+standard_object
+{
+	name			cap_rail
+	geometry		geo_cap_rail
+	material		mat_table
+	position		0.1 0.462 -0.686
+	object_random	0.42
 }

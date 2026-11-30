@@ -578,6 +578,61 @@ final bake fails** (Newton residual 10.2 m/s^2 at frame 3 of 151), so its final,
    group refuses sub-iterations there). `monsoon`'s 862 barrier holes were the check misjudging faces a sagging sheet
    crosses twice, not holes (the check was fixed with the inflow sources; it now reports 0).
 
+## Set dressing (2026-11-30)
+
+The plain sets (boxes, planes, a plain pedestal, tank, kerb and stool) were replaced with modelled ones. All of it is
+**render only**: no simulation reads any of it, every `rise_sim status` key is unchanged (checked against the final
+caches for all six scenes), so the existing caches still serve and nothing is re-baked. Dressing near simulated
+motion stays inside the colliders or bodies, or outside the liquid domain. This was checked against every cached
+frame of every scene: a render of every 5th frame plus direct distance tests on the cached cloth and liquid meshes.
+
+- `unveiling`: a moulded black-marble pedestal (SDF, tessellated once) whose outer envelope is exactly the silk's box
+  collider (base and cap fill it, the panelled shaft is set in 2 cm), a turned brass cradle under the orb, turned
+  finials parented to the rod (they ride its timeline; the silk never comes within 0.1 m of them), dark oak boards
+  with real 3 mm joints (tops on the floor collider), a panelled dado and lime plaster on the far wall.
+- `conjurer`: stage boards with real joints, a 29-pleat displaced velvet backcloth (`fabric_material velvet`), a
+  swagged velvet valance with a gilt braid and tassels, gilt cords and beads rigging the four pinned corners (no
+  silk triangle crosses a cord, cord radius + 4 mm, in any of the 91 frames). The props are unchanged: their meshes
+  are the coupling surfaces.
+- `tide`: toy blocks with eased edges and a turned spool, a moulded toy boat (all inside their bodies' shapes; paint
+  worn to beech on the arrises via `convexity`), rippled sand (shading relief only: the sand is the liquid's floor),
+  an oak-and-iron frame round the glass, oak table boards.
+- `honey`: a mitred, moulded walnut frame (one SDF bar turned four ways) whose rebate lip covers the linen's pinned
+  edge, turned legs, a dipper with seven deep grooves and a skin of honey on its head, oak table boards, a tiled
+  splashback with an oak rail, lime plaster (the honey pool stays within 0.105 m of the centre; the lip starts at 0.16 m).
+- `monsoon`: two courses of ashlar with a bullnosed coping, a zellige tile lining flush with the liquid domain's floor
+  and walls, sandstone paving, a moulded toy boat, banded floats, and an iron frame for the awning. Its side rails and
+  posts stand outside the domain (|z| = 0.27): the bag's water spills over the canvas's side edges out to the domain
+  walls, so a rail along the canvas edge stood in water in about 90 frames.
+- `hearth`: limewashed brick (about 2,000 instanced bricks) with soot above the fire, slate flags, a ring of twelve
+  firestone voussoirs, a turned oak stool with splayed legs and stretchers, wrought-iron arms carrying the pennant rod
+  from the wall (0.27 m or more from the pennant in every frame). The fire setup is untouched.
+
+Repeated pieces are instanced (`source` with `count_u`/`count_v` and per-copy `expr()` positions, scales and
+`object_random`); a template that is not itself one of the copies is parked out of sight under the floor or behind
+the wall. Board and flag courses each take one length and joint offset per row, hashed from the row index. SDF parts
+seen large are tessellated once through a zero-amplitude `displaced_geometry`, which renders the same and costs less.
+
+Per-frame render time, 960 × 540, 64 spp (`hearth`: spectral, 16 spp), 7 threads, before and after renders of the
+same frame back to back on a shared machine:
+
+| Scene | Before (s) | After (s) | Ratio |
+|---|---|---|---|
+| `unveiling` | 32 | 55 | 1.7 |
+| `conjurer` | 32 | 58 | 1.8 |
+| `tide` | 41 | 45 | 1.1 |
+| `honey` | 37 | 85 | 2.3 |
+| `monsoon` | 62 | 127.5 | 2.05 (two pairs, heavier load) |
+| `hearth` | 52.5 | 59 | 1.1 (two pairs, heavier load) |
+
+The machine was shared, so absolute times vary by up to about 2x between passes; the ratios held within about 0.3
+across three passes. The instanced scene text renders in the same time as the same set written out object by object
+(`unveiling` 70 s and 70 s back to back). Most of the added cost is the procedural wood, stone and plaster colour
+fields on large surfaces, evaluated at every bounce, not the geometry. The board floors carry no grain relief: at
+these distances it was invisible, and dropping it cut `unveiling` by about 16 %. Applied to the 1080p animations of
+2026-11-29/30, the ratios put `honey` near 5.5 h, `monsoon` near 4 h, `unveiling` near 4 h, `conjurer` near 3 h,
+`tide` near 3 h and `hearth` near 2 h on the same machine.
+
 ## Final round: measured (summary)
 
 All on the 16-core machine, binaries of `cc746ac42` (M9) and, for `unveiling` and `conjurer` after the cloth-weight
@@ -596,12 +651,16 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
 | `hearth` | fire tier 8, window 2.5-6.5 s, 65 frames (sustained pilot); pennant 19 × 31 at 60 Hz | 5,688 s (fire, Metal) + 54 s | 2.94 GB | fire: no retries; pennant: no halving, none unconverged; clearance to 1000 K gas 0.142 m min | frame 48, 256 spp, 16 min | 96 frames, 1920 × 1080, 16 spp, 1 h 38 min |
 
 The `hearth` row is the 2026-11-28 real-time restage; the earlier slow-motion cut: fire tier 8, window 1.0-2.07 s, 18 frames, 1,698 s of Metal, 2.65 GB; pennant 19 × 37, 8 s; hero frame 36, 13 min; animation 64 frames (32 spp), 30 min.
+The hero and animation times above are for the sets before the 2026-11-30 set dressing (see "Set dressing" for the
+per-frame cost now).
 
 ## Tests and the corpus
 
 - `tests/data/cst_derive_golden.txt`: one line per new scene (regenerated with `CstDeriveGoldenTest --generate`, no
   cache directory exported, so the scenes derive unbaked; only the six Showcase lines change). A scene edit changes its
-  line: regenerate after editing a showcase scene.
+  line: regenerate after editing a showcase scene (2026-11-30, the set dressing: the six Showcase lines regenerated
+  from the repository root with `RISE_MEDIA_PATH` the repository root and no cache directory exported; only those
+  six lines moved, and `--full` verify reports 511 match, 0 drift).
 - Scene sweeps: `CstDeriveGoldenTest` enumerates tracked `scenes/*.RISEscene` (derive only, no bake, no render);
   `run_scenes.sh` covers `scenes/FeatureBased/` only, so these scenes are not rendered by it.
 

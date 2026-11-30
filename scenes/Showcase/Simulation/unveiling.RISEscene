@@ -10,6 +10,9 @@ RISE ASCII SCENE 7
 #                   drag), barrier contact with the plinth, the orb and the floor (analytic colliders),     #
 #                   self-collision on, its back edge gathered onto the rod (1.11 m of silk on 1.0 m) and    #
 #                   pinned to it (`pin v0 follow rod`: the rod's keyframed transform drives the edge).      #
+#   Set:            a moulded black-marble pedestal (its envelope is the silk's box collider) with a brass  #
+#                   cradle for the orb, turned finials on the rod, dark oak floor boards with real joints,  #
+#                   a panelled dado and lime plaster on the far wall (render only).                         #
 #   Frame:          y up, metres.                                                                           #
 #   Time:           5 s at 30 fps (151 frames).                                                             #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
@@ -191,18 +194,44 @@ timeline
 #############################################################################################################
 # The plinth and the orb
 
-box_geometry
+# A moulded pedestal (SDF): foot, torus step, panelled shaft set in 2 cm, neck ring, cap; the outer envelope
+# is the silk's box collider.
+sdf_geometry
 {
-	name			geo_plinth
-	width			0.36
-	height			0.4
-	depth			0.36
+	name			geo_plinth_sdf
+	part			roundbox union 0  0 0.02 0  0 0 0  1 1 1  0.18 0.02 0.18  0.003
+	part			roundbox smin 0.004  0 0.05 0  0 0 0  1 1 1  0.172 0.012 0.172  0.01
+	part			roundbox smin 0.006  0 0.199 0  0 0 0  1 1 1  0.16 0.137 0.16  0.004
+	part			roundbox subtract 0.002  0 0.199 0.172  0 0 0  1 1 1  0.105 0.105 0.018  0.004
+	part			roundbox subtract 0.002  0 0.199 -0.172  0 0 0  1 1 1  0.105 0.105 0.018  0.004
+	part			roundbox subtract 0.002  0.172 0.199 0  0 0 0  1 1 1  0.018 0.105 0.105  0.004
+	part			roundbox subtract 0.002  -0.172 0.199 0  0 0 0  1 1 1  0.018 0.105 0.105  0.004
+	part			roundbox smin 0.004  0 0.343 0  0 0 0  1 1 1  0.168 0.008 0.168  0.007
+	part			roundbox smin 0.003  0 0.377 0  0 0 0  1 1 1  0.18 0.023 0.18  0.004
+	maxsteps		192
 }
 
-uniformcolor_painter
+displaced_geometry
+{
+	name			geo_plinth
+	base_geometry		geo_plinth_sdf
+	height			0
+	disp_scale		0.0
+	detail			128
+}
+
+
+expression_painter
 {
 	name			pnt_marble
-	color			0.025 0.025 0.03
+	def			w fbm(P*7.0 + vec3(3.0, 1.0, 2.0), 5, 0.5, 2.0)
+	def			w2 fbm(P*23.0 + vec3(1.0, 9.0, 4.0), 4, 0.5, 2.0)
+	def			v abs(sin((P.x*0.8 + P.y*1.9 - P.z*0.6)*9.0 + w*5.5))
+	def			vein 1.0 - smoothstep(0.0, 0.06 + 0.05*w2, v)
+	def			v2 abs(sin((P.x*-1.3 + P.y*0.7 + P.z*1.1)*15.0 + w2*6.0))
+	def			thin (1.0 - smoothstep(0.0, 0.025, v2))*smoothstep(0.45, 0.7, w)
+	def			m clamp(vein*0.8 + thin*0.45, 0, 1)
+	expr			mix(vec3(0.022, 0.022, 0.026), vec3(0.62, 0.57, 0.50), m) + vec3(0.006, 0.006, 0.007)*w2
 }
 
 lambertian_material
@@ -224,7 +253,7 @@ standard_object
 	name			plinth
 	geometry		geo_plinth
 	material		mat_marble
-	position		0 0.2 0
+	position			0 0 0
 }
 
 sphere_geometry
@@ -252,11 +281,26 @@ standard_object
 }
 
 # A brass collar the orb sits in.
-torus_geometry
+lathe_geometry
 {
 	name			geo_collar
-	majorradius		0.06
-	minorratio		0.18
+	axis			y
+	n_radial		96
+	profile_point		0 0
+	profile_point		0.084 0
+	profile_point		0.086 0.0015
+	profile_point		0.084 0.0035
+	profile_point		0.078 0.0045
+	profile_point		0.074 0.006
+	profile_point		0.0745 0.008
+	profile_point		0.071 0.0095
+	profile_point		0.066 0.011
+	profile_point		0.063 0.0145
+	profile_point		0.06 0.0165
+	profile_point		0.056 0.0158
+	profile_point		0.05 0.012
+	profile_point		0.03 0.0062
+	profile_point		0 0.0025
 }
 
 standard_object
@@ -264,8 +308,7 @@ standard_object
 	name			collar
 	geometry		geo_collar
 	material		mat_brass
-	position		0 0.408 0
-	orientation		90 0 0
+	position		0 0.4 0
 }
 
 #############################################################################################################
@@ -275,16 +318,30 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_floor
-	pta				-5 0 -5
-	ptb				 5 0 -5
-	ptc				 5 0  5
-	ptd				-5 0  5
+	pta			-5 -0.012 -5
+	ptb			 5 -0.012 -5
+	ptc			 5 -0.012  5
+	ptd			-5 -0.012  5
 }
 
-uniformcolor_painter
+# Dark oak boards: rings about a per-board pith (Po + object_random).
+expression_painter
 {
 	name			pnt_floor
-	color			0.09 0.085 0.08
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 1, rnd*3.7, rnd*5.3)
+	def			py -0.06 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.x*5, q.y*45.0, q.z*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.x*1.2, q.y*9.0, q.z*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.z - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.0045
+	def			t frac(ph)
+	def			lw 0.22 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.x*2.5, q.y*120.0, q.z*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	expr			mix(vec3(0.15, 0.09, 0.05), vec3(0.05, 0.028, 0.015), k)*(1.0 - 0.25*0.5 + 0.25*frac(rnd*5.1))
 }
 
 lambertian_material
@@ -298,14 +355,26 @@ coated_material
 	name			mat_floor
 	base			mat_floor_base
 	coat_ior		1.5
-	coat_roughness	0.25
+	coat_roughness			0.14
+}
+
+uniformcolor_painter
+{
+	name			pnt_subfloor
+	color			0.008 0.006 0.005
+}
+
+lambertian_material
+{
+	name			mat_subfloor
+	reflectance		pnt_subfloor
 }
 
 standard_object
 {
 	name			floor
 	geometry		geo_floor
-	material		mat_floor
+	material		mat_subfloor
 }
 
 clippedplane_geometry
@@ -317,10 +386,28 @@ clippedplane_geometry
 	ptd				-5 4 -2.2
 }
 
-uniformcolor_painter
+expression_painter
 {
 	name			pnt_wall
-	color			0.12 0.12 0.13
+	def			n fbm(P*3.0, 4, 0.5, 2.0)
+	def			n2 fbm(P*31.0 + vec3(4.0, 2.0, 7.0), 3, 0.5, 2.0)
+	expr			vec3(0.12, 0.118, 0.125)*(0.9 + 0.12*n + 0.05*n2)
+}
+
+scalar_painter
+{
+	name			sp_plaster_h
+	expression		ridged(vec3(P.x*2.2, P.y*5.0, P.z*2.2), 3, 0.5, 2.0)
+}
+
+relief_modifier
+{
+	name			rel_plaster
+	height			sp_plaster_h
+	domain			surface
+	scale			0.0025
+	step			0
+	max_slope		0.2
 }
 
 lambertian_material
@@ -334,6 +421,7 @@ standard_object
 	name			wall
 	geometry		geo_wall
 	material		mat_wall
+	modifier			rel_plaster
 }
 
 rect_light
@@ -377,4 +465,197 @@ rect_light
 	facing			-1 -0.3 -1
 	color			0.75 0.82 1.0
 	exitance		3
+}
+
+#############################################################################################################
+# Set dressing (render only: no simulation reads any of it; `rise_sim status` keys are unchanged).
+
+# Turned brass finials on the rod: children of `rod`, so they ride its timeline.
+lathe_geometry
+{
+	name			geo_finial
+	axis			x
+	n_radial		64
+	profile_point		0 0
+	profile_point		0.011 0
+	profile_point		0.013 0.004
+	profile_point		0.01 0.008
+	profile_point		0.0105 0.011
+	profile_point		0.016 0.016
+	profile_point		0.0185 0.024
+	profile_point		0.0175 0.032
+	profile_point		0.013 0.038
+	profile_point		0.007 0.043
+	profile_point		0.0045 0.048
+	profile_point		0.006 0.051
+	profile_point		0 0.054
+}
+
+standard_object
+{
+	name			finial_r
+	parent			rod
+	geometry		geo_finial
+	material		mat_brass
+	position		0.55 0 0
+}
+
+standard_object
+{
+	name			finial_l
+	parent			rod
+	geometry		geo_finial
+	material		mat_brass
+	position		-0.55 0 0
+	orientation		0 180 0
+}
+
+# Floor boards: 13 cm wide, 0.9-1.9 m long, broken joints, 3 mm gaps onto the black subfloor; tops at y = 0.
+box_geometry
+{
+	name			geo_board
+	width			1.0
+	height			0.022
+	depth			0.127
+}
+
+# The template board, parked out of sight under the floor; the array below places the copies.
+standard_object
+{
+	name			board_template
+	geometry		geo_board
+	material		mat_floor
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			boards
+	source			board_template
+	count_u			9
+	count_v			37
+	position		expr(-4.7 - (0.9 + 1*frac(sin(j*12.9898 + 7)*43758.5453))*frac(sin(j*78.233 + 8)*43758.5453) + (i + 0.5)*(0.9 + 1*frac(sin(j*12.9898 + 7)*43758.5453))) -0.011 expr(-2.2 + (j + 0.5)*0.13)
+	scale			expr((0.9 + 1*frac(sin(j*12.9898 + 7)*43758.5453)) - 0.003) 1 1
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 9)*43758.5453))
+}
+
+# A panelled dado on the far wall: fielded panels (SDF bays), a moulded skirting and a dado rail, in a satin
+# charcoal paint; lime plaster above.
+uniformcolor_painter
+{
+	name			pnt_panel
+	color			0.045 0.05 0.058
+}
+
+lambertian_material
+{
+	name			mat_panel_base
+	reflectance		pnt_panel
+}
+
+coated_material
+{
+	name			mat_panel
+	base			mat_panel_base
+	coat_ior		1.5
+	coat_roughness	0.3
+}
+
+sdf_geometry
+{
+	name			geo_bay_sdf
+	part			box union 0  0 0 0  0 0 0  1 1 1  0.31 0.36 0.012  0
+	part			roundbox subtract 0.003  0 0 0.024  0 0 0  1 1 1  0.255 0.29 0.02  0.004
+	part			roundbox smin 0.006  0 0 -0.002  0 0 0  1 1 1  0.215 0.25 0.013  0.011
+	maxsteps		160
+}
+
+displaced_geometry
+{
+	name			geo_bay
+	base_geometry		geo_bay_sdf
+	height			0
+	disp_scale		0.0
+	detail			96
+}
+
+
+standard_object
+{
+	name			bay
+	geometry		geo_bay
+	material		mat_panel
+	position		-4.96 0.54 -2.188
+}
+
+standard_object
+{
+	name			bays
+	source			bay
+	count_u			16
+	position		expr(-4.34 + i*0.62) 0.54 -2.188
+}
+
+box_geometry
+{
+	name			geo_skirt
+	width			10.6
+	height			0.17
+	depth			0.034
+}
+
+standard_object
+{
+	name			skirt
+	geometry		geo_skirt
+	material		mat_panel
+	position		0 0.085 -2.183
+}
+
+cylinder_geometry
+{
+	name			geo_bead_s
+	axis			x
+	radius			0.012
+	height			10.6
+}
+
+standard_object
+{
+	name			skirt_bead
+	geometry		geo_bead_s
+	material		mat_panel
+	position		0 0.17 -2.178
+}
+
+box_geometry
+{
+	name			geo_rail
+	width			10.6
+	height			0.05
+	depth			0.03
+}
+
+standard_object
+{
+	name			dado
+	geometry		geo_rail
+	material		mat_panel
+	position		0 0.925 -2.185
+}
+
+cylinder_geometry
+{
+	name			geo_bead_d
+	axis			x
+	radius			0.016
+	height			10.6
+}
+
+standard_object
+{
+	name			dado_bead
+	geometry		geo_bead_d
+	material		mat_panel
+	position		0 0.94 -2.172
 }

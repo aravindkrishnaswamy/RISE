@@ -19,6 +19,9 @@ RISE ASCII SCENE 7
 #                   the awning, in a box tilted with it, at 0.5 m/s (released 5 cm above its high edge at    #
 #                   1.2 m/s the drops kicked it past the 1% rotation indicator); an overflow drain in a     #
 #                   corner keeps the basin below its kerb.                                                  #
+#   Set:            an ashlar kerb with a bullnosed coping, a zellige tile lining flush with the liquid     #
+#                   domain, sandstone paving, an iron frame for the awning on posts outside the domain, a   #
+#                   moulded toy boat (render only).                                                         #
 #   Frame:          y up, metres; liquid domain -0.45..0.45 x 0..0.6 x -0.25..0.25 (the basin's inside).    #
 #   Time:           4 s at 30 fps (121 frames).                                                             #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
@@ -193,10 +196,24 @@ weave_material
 	weft_transmit	0.25
 }
 
-uniformcolor_painter
+expression_painter
 {
 	name			pnt_wood
-	color			0.55 0.36 0.18
+	def			rnd osl_object_random()
+	def			q Po + vec3(rnd*13.1 + 6, rnd*3.7, rnd*5.3)
+	def			py -0.04 - 0.05*frac(rnd*7.7)
+	def			pc (frac(rnd*3.3) - 0.5)*0.10
+	def			wob fbm(vec3(q.x*10, q.y*45.0, q.z*45.0), 2, 0.5, 2.0)
+	def			wan fbm(vec3(q.x*2.4, q.y*9.0, q.z*9.0) + vec3(7.0, 3.0, 1.0), 2, 0.5, 2.0)
+	def			rr length(vec3(0.0, q.y - py, q.z - pc)) + 0.0012*wob + 0.006*wan
+	def			ph rr/0.003
+	def			t frac(ph)
+	def			lw 0.22 + 0.12*cellhash(ph + 17.0)
+	def			late smoothstep(1.0 - lw, 1.0 - lw*0.4, t)
+	def			streak fbm(vec3(q.x*5, q.y*120.0, q.z*120.0), 2, 0.5, 2.0)
+	def			k clamp(0.30 + 0.42*late*(0.55 + 0.7*cellhash(ph)) + 0.16*streak, 0, 1)
+	def			band smoothstep(0.004, 0.0035, abs(Po.y))
+	expr			mix(mix(vec3(0.62, 0.42, 0.22), vec3(0.40, 0.24, 0.11), k), vec3(0.65, 0.07, 0.04), band)
 }
 
 orennayar_material
@@ -234,23 +251,66 @@ coated_material
 	coat_roughness	0.08
 }
 
-uniformcolor_painter
+# Weathered sandstone: banding, iron staining, lichen-dark pits; the same field pits the relief.
+expression_painter
 {
 	name			pnt_stone
-	color			0.30 0.28 0.25
+	def			r osl_object_random()
+	def			b fbm(vec3(P.x*3.0, P.y*28.0, P.z*3.0) + vec3(r*17.0, 0.0, r*9.0), 3, 0.5, 2.0)
+	def			m fbm(P*9.0 + vec3(r*31.0, 2.0, 5.0), 4, 0.5, 2.0)
+	def			pit smoothstep(0.08, 0.0, worley_f1(P*70.0, 1.0))
+	def			base mix(vec3(0.44, 0.40, 0.33), vec3(0.36, 0.31, 0.25), clamp(0.5 + 0.8*b, 0, 1))
+	expr			base*(0.66 + 0.22*m + 0.3*r)*(1.0 - 0.35*pit)
+}
+
+scalar_painter
+{
+	name			sp_stone_h
+	def			m fbm(P*14.0, 4, 0.5, 2.0)
+	def			pit worley_f1(P*70.0, 1.0)
+	expression		0.0012*m + 0.0009*smoothstep(0.0, 0.1, pit)
+}
+
+relief_modifier
+{
+	name			rel_stone
+	height			sp_stone_h
+	domain			surface
+	scale			1.0
+	step			0
+	max_slope		0.4
 }
 
 orennayar_material
 {
 	name			mat_stone
 	reflectance		pnt_stone
-	roughness		0.8
+	roughness			0.85
 }
 
-uniformcolor_painter
+# Zellige glaze: each 5 cm tile its own shade (hashed from its cell), pooled darker toward its edges.
+expression_painter
 {
 	name			pnt_tile
-	color			0.10 0.32 0.36
+	def			c cellhash(floor(P.x*20.0 + 50.0)*7.31 + floor(P.y*20.0 + 50.0)*3.17 + floor(P.z*20.0 + 50.0)*1.91)
+	def			n fbm(P*90.0, 2, 0.5, 2.0)
+	expr			mix(vec3(0.06, 0.27, 0.31), vec3(0.13, 0.40, 0.42), c)*(0.9 + 0.15*n)
+}
+
+scalar_painter
+{
+	name			sp_glaze_h
+	expression		fbm(P*60.0, 3, 0.5, 2.0)
+}
+
+relief_modifier
+{
+	name			rel_glaze
+	height			sp_glaze_h
+	domain			surface
+	scale			0.0004
+	step			0
+	max_slope		0.15
 }
 
 lambertian_material
@@ -357,19 +417,45 @@ standard_object
 	transform_source	floats.bodies[float_c]
 }
 
-box_geometry
+# The boat: a moulded hull within the body's box (elliptical plan, rounded bilge, sunk deck, cabin).
+sdf_geometry
 {
 	name			geo_boat
-	width			0.12
-	height			0.035
-	depth			0.05
+	part			roundbox union 0  0 -0.0045 0  0 0 0  1 1 1  0.06 0.013 0.025  0.004
+	part			superellipsoid intersect 0.003  0 0.006 0  0 0 0  0.062 0.033 0.0255  1 0.45 1  0
+	part			roundbox subtract 0.002  0.004 0.012 0  0 0 0  1 1 1  0.046 0.004 0.018  0.004
+	part			roundbox smin 0.002  -0.011 0.0105 0  0 0 0  1 1 1  0.02 0.007 0.014  0.003
+	part			roundbox union 0  -0.011 0.017 0  0 0 0  1 1 1  0.022 0.0012 0.016  0.001
+	maxsteps		192
+}
+
+expression_painter
+{
+	name			pnt_boat
+	def			wl smoothstep(-0.0042, -0.0038, Po.y)*(1.0 - smoothstep(-0.0008, -0.0004, Po.y))
+	def			deck smoothstep(0.0067, 0.0073, Po.y)
+	expr			mix(mix(vec3(0.08, 0.22, 0.45), vec3(0.62, 0.06, 0.04), wl), vec3(0.78, 0.72, 0.60), deck)
+}
+
+lambertian_material
+{
+	name			mat_boat_base
+	reflectance		pnt_boat
+}
+
+coated_material
+{
+	name			mat_boat
+	base			mat_boat_base
+	coat_ior		1.5
+	coat_roughness	0.08
 }
 
 standard_object
 {
 	name			boat
 	geometry		geo_boat
-	material		mat_paint
+	material			mat_boat
 	position		0.33 0.125 0.12
 	transform_source	floats.bodies[boat]
 }
@@ -378,81 +464,57 @@ standard_object
 clippedplane_geometry
 {
 	name			geo_basin_floor
-	pta				-0.45 -0.0005 -0.25
-	ptb				 0.45 -0.0005 -0.25
-	ptc				 0.45 -0.0005  0.25
-	ptd				-0.45 -0.0005  0.25
+	pta			-0.45 -0.0045 -0.25
+	ptb			 0.45 -0.0045 -0.25
+	ptc			 0.45 -0.0045  0.25
+	ptd			-0.45 -0.0045  0.25
+}
+
+uniformcolor_painter
+{
+	name			pnt_grout
+	color			0.50 0.48 0.43
+}
+
+lambertian_material
+{
+	name			mat_grout
+	reflectance		pnt_grout
 }
 
 standard_object
 {
 	name			basin_floor
 	geometry		geo_basin_floor
-	material		mat_tile
-}
-
-box_geometry
-{
-	name			geo_kerb_x
-	width			1.02
-	height			0.15
-	depth			0.06
-}
-
-box_geometry
-{
-	name			geo_kerb_z
-	width			0.06
-	height			0.15
-	depth			0.5
-}
-
-standard_object
-{
-	name			kerb_front
-	geometry		geo_kerb_x
-	material		mat_stone
-	position		0 0.075 0.281
-}
-
-standard_object
-{
-	name			kerb_back
-	geometry		geo_kerb_x
-	material		mat_stone
-	position		0 0.075 -0.281
-}
-
-standard_object
-{
-	name			kerb_left
-	geometry		geo_kerb_z
-	material		mat_stone
-	position		-0.481 0.075 0
-}
-
-standard_object
-{
-	name			kerb_right
-	geometry		geo_kerb_z
-	material		mat_stone
-	position		0.481 0.075 0
+	material		mat_grout
 }
 
 clippedplane_geometry
 {
 	name			geo_ground
-	pta				-4 -0.002 -4
-	ptb				 4 -0.002 -4
-	ptc				 4 -0.002  4
-	ptd				-4 -0.002  4
+	pta			-4 -0.03 -4
+	ptb			 4 -0.03 -4
+	ptc			 4 -0.03  4
+	ptd			-4 -0.03  4
+}
+
+uniformcolor_painter
+{
+	name			pnt_joint
+	color			0.12 0.11 0.09
+}
+
+lambertian_material
+{
+	name			mat_joint
+	reflectance		pnt_joint
 }
 
 standard_object
 {
 	name			ground
 	geometry		geo_ground
-	material		mat_stone
+	material		mat_joint
 }
 
 directional_light
@@ -461,4 +523,626 @@ directional_light
 	power			2.4
 	color			1.0 0.86 0.68
 	direction		-0.5 0.55 0.6
+}
+
+#############################################################################################################
+# Set dressing (render only: no simulation reads any of it; `rise_sim status` keys are unchanged).  Nothing
+# stands inside the liquid domain (x +/-0.45, z +/-0.25, y >= 0): the lining's faces are flush with its walls.
+
+# The kerb: two courses of ashlar (meshed SDF blocks, eased arrises, 5 mm joints), joints broken between courses,
+# inner faces 8 mm behind the domain walls (the tile lining fills that); the lower course is bedded 3 cm into the
+# paving.  Each block shape has a template parked under the ground; the arrays place both sides at once.
+sdf_geometry
+{
+	name			geo_kerb_long0_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.125 0.05 0.026  0.006
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_kerb_long0
+	base_geometry		geo_kerb_long0_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			kerb_long0
+	geometry		geo_kerb_long0
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+sdf_geometry
+{
+	name			geo_kerb_long1_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.125 0.035 0.026  0.006
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_kerb_long1
+	base_geometry		geo_kerb_long1_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			kerb_long1
+	geometry		geo_kerb_long1
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+sdf_geometry
+{
+	name			geo_kerb_half1_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.06125 0.035 0.026  0.006
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_kerb_half1
+	base_geometry		geo_kerb_half1_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			kerb_half1
+	geometry		geo_kerb_half1
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+sdf_geometry
+{
+	name			geo_kerb_short0_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.026 0.05 0.1265  0.006
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_kerb_short0
+	base_geometry		geo_kerb_short0_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			kerb_short0
+	geometry		geo_kerb_short0
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+sdf_geometry
+{
+	name			geo_kerb_short1_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.026 0.035 0.0835  0.006
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_kerb_short1
+	base_geometry		geo_kerb_short1_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			kerb_short1
+	geometry		geo_kerb_short1
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			kerb_long0s
+	source			kerb_long0
+	count_u			4
+	count_v			2
+	position		expr(-0.3825 + i*0.255) 0.0225 expr(0.284 - j*0.568)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 1)*43758.5453))
+}
+
+standard_object
+{
+	name			kerb_long1s
+	source			kerb_long1
+	count_u			3
+	count_v			2
+	position		expr(-0.255 + i*0.255) 0.1125 expr(0.284 - j*0.568)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 2)*43758.5453))
+}
+
+standard_object
+{
+	name			kerb_half1s
+	source			kerb_half1
+	count_u			2
+	count_v			2
+	position		expr(-0.44625 + i*0.8925) 0.1125 expr(0.284 - j*0.568)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 3)*43758.5453))
+}
+
+standard_object
+{
+	name			kerb_short0s
+	source			kerb_short0
+	count_u			2
+	count_v			2
+	position		expr(0.484 - j*0.968) 0.0225 expr(-0.129 + i*0.258)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 4)*43758.5453))
+}
+
+standard_object
+{
+	name			kerb_short1s
+	source			kerb_short1
+	count_u			3
+	count_v			2
+	position		expr(0.484 - j*0.968) 0.1125 expr(-0.172 + i*0.172)
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 5)*43758.5453))
+}
+
+# The coping: bullnosed sandstone slabs (rounded outer arris), flush with the domain walls inside, 2 cm overhang;
+# three slabs on each long side, one on each short side, the far side turned 180 degrees.
+sdf_geometry
+{
+	name			geo_coping_long_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.17417 0.015 0.04  0.003
+	part			capsule smin 0.006  0 0 0.032  0 0 90  1 1 1  0.0155 0.16217 0  0
+	maxsteps		128
+}
+
+displaced_geometry
+{
+	name			geo_coping_long
+	base_geometry		geo_coping_long_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+sdf_geometry
+{
+	name			geo_coping_short_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.04 0.015 0.2475  0.003
+	part			capsule smin 0.006  0.032 0 0  90 0 0  1 1 1  0.0155 0.2355 0  0
+	maxsteps		128
+}
+
+displaced_geometry
+{
+	name			geo_coping_short
+	base_geometry		geo_coping_short_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			coping_long
+	geometry		geo_coping_long
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			coping_short
+	geometry		geo_coping_short
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			copings_long
+	source			coping_long
+	count_u			3
+	count_v			2
+	position		expr(-0.353333 + i*0.353333) 0.165 expr(0.29 - j*0.58)
+	orientation		0 expr(j*180) 0
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 6)*43758.5453))
+}
+
+standard_object
+{
+	name			copings_short
+	source			coping_short
+	count_u			2
+	position		expr(0.49 - i*0.98) 0.165 0
+	orientation		0 expr(i*180) 0
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 7)*43758.5453))
+}
+
+# The lining: 5 cm zellige tiles with 3 mm joints, faces flush with the domain's floor and walls (instanced grids).
+sdf_geometry
+{
+	name			geo_ztile_y_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.0235 0.004 0.0235  0.0018
+	maxsteps		64
+}
+
+displaced_geometry
+{
+	name			geo_ztile_y
+	base_geometry		geo_ztile_y_sdf
+	height			0
+	disp_scale		0.0
+	detail			24
+}
+
+
+sdf_geometry
+{
+	name			geo_ztile_z_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.0235 0.0235 0.004  0.0018
+	maxsteps		64
+}
+
+displaced_geometry
+{
+	name			geo_ztile_z
+	base_geometry		geo_ztile_z_sdf
+	height			0
+	disp_scale		0.0
+	detail			24
+}
+
+
+sdf_geometry
+{
+	name			geo_ztile_x_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.004 0.0235 0.0235  0.0018
+	maxsteps		64
+}
+
+displaced_geometry
+{
+	name			geo_ztile_x
+	base_geometry		geo_ztile_x_sdf
+	height			0
+	disp_scale		0.0
+	detail			24
+}
+
+
+standard_object
+{
+	name			src_tile_y
+	geometry		geo_ztile_y
+	material		mat_tile
+	modifier		rel_glaze
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			src_tile_z
+	geometry		geo_ztile_z
+	material		mat_tile
+	modifier		rel_glaze
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			src_tile_x
+	geometry		geo_ztile_x
+	material		mat_tile
+	modifier		rel_glaze
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			tiles_floor
+	source			src_tile_y
+	count_u			18
+	count_v			10
+	position		expr(-0.425 + i*0.05) -0.0045 expr(-0.225 + j*0.05)
+}
+
+standard_object
+{
+	name			tiles_back
+	source			src_tile_z
+	count_u			18
+	count_v			3
+	position		expr(-0.425 + i*0.05) expr(0.025 + j*0.05) -0.254
+}
+
+standard_object
+{
+	name			tiles_front
+	source			src_tile_z
+	count_u			18
+	count_v			3
+	position		expr(-0.425 + i*0.05) expr(0.025 + j*0.05) 0.254
+}
+
+standard_object
+{
+	name			tiles_left
+	source			src_tile_x
+	count_u			10
+	count_v			3
+	position		-0.454 expr(0.025 + j*0.05) expr(-0.225 + i*0.05)
+}
+
+standard_object
+{
+	name			tiles_right
+	source			src_tile_x
+	count_u			10
+	count_v			3
+	position		0.454 expr(0.025 + j*0.05) expr(-0.225 + i*0.05)
+}
+
+# A bronze overflow grille in the lining over the drain.
+uniformcolor_painter
+{
+	name			pnt_bronze
+	color			0.45 0.30 0.16
+}
+
+ggx_material
+{
+	name			mat_bronze
+	rd			pnt_iron
+	rs			pnt_bronze
+	alphax			0.25
+	alphay			0.25
+}
+
+torus_geometry
+{
+	name			geo_grille
+	majorradius		0.018
+	minorratio		0.18
+}
+
+standard_object
+{
+	name			grille
+	geometry		geo_grille
+	material		mat_bronze
+	position		0.4535 0.128 -0.22
+	orientation		0 0 90
+}
+
+# The awning's frame: iron rails along its high edge and both sides (none at the spilling low edge), on four
+# posts standing on the coping.  The side rails and posts are outside the liquid domain (|z| = 0.27): the bag's
+# water spills over the canvas's side edges out to the domain walls.  The high rail is 15 mm clear of the water.
+sweep_geometry
+{
+	name			geo_rail_hi
+	profile_circle		0.007 16
+	point			-0.4407 0.5027 0.27
+	point			-0.4407 0.5027 -0.27
+	n_len			8
+}
+
+standard_object
+{
+	name			rail_hi
+	geometry		geo_rail_hi
+	material		mat_iron
+}
+
+sweep_geometry
+{
+	name			geo_rail_side
+	profile_circle		0.007 16
+	point			-0.4407 0.5027 0
+	point			0.0544 0.3763 0
+	n_len			8
+}
+
+standard_object
+{
+	name			rail_side
+	geometry		geo_rail_side
+	material		mat_iron
+	position		0 0 0.27
+}
+
+standard_object
+{
+	name			rail_side_far
+	source			rail_side
+	position		0 0 -0.27
+}
+
+sphere_geometry
+{
+	name			geo_knob
+	radius			0.012
+}
+
+cylinder_geometry
+{
+	name			geo_post0
+	axis			y
+	radius			0.009
+	height			0.3307
+}
+
+standard_object
+{
+	name			post0
+	geometry		geo_post0
+	material		mat_iron
+	position		-0.4407 0.3454 0.27
+}
+
+standard_object
+{
+	name			post0_far
+	source			post0
+	position		-0.4407 0.3454 -0.27
+}
+
+standard_object
+{
+	name			knob0
+	geometry		geo_knob
+	material		mat_iron
+	position		-0.4407 0.5087 0.27
+}
+
+standard_object
+{
+	name			knob0_far
+	source			knob0
+	position		-0.4407 0.5087 -0.27
+}
+
+cylinder_geometry
+{
+	name			geo_post1
+	axis			y
+	radius			0.009
+	height			0.2043
+}
+
+standard_object
+{
+	name			post1
+	geometry		geo_post1
+	material		mat_iron
+	position		0.0544 0.2822 0.27
+}
+
+standard_object
+{
+	name			post1_far
+	source			post1
+	position		0.0544 0.2822 -0.27
+}
+
+standard_object
+{
+	name			knob1
+	geometry		geo_knob
+	material		mat_iron
+	position		0.0544 0.3823 0.27
+}
+
+standard_object
+{
+	name			knob1_far
+	source			knob1
+	position		0.0544 0.3823 -0.27
+}
+
+# The courtyard: sandstone flags (meshed SDF, eased arrises) in courses 0.48 and 0.56 m deep, each course its own
+# flag length (0.45-0.95 m) and joint offset, 6 mm joints, each flag a millimetre proud or sunk.  Their tops sit just
+# below the basin's grout, so the ones under the basin stay hidden; templates parked under the ground.
+sdf_geometry
+{
+	name			geo_flag0_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.5 0.012 0.237  0.005
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_flag0
+	base_geometry		geo_flag0_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			flag0
+	geometry		geo_flag0
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			flags0
+	source			flag0
+	count_u			17
+	count_v			6
+	position		expr(-3.6 - (0.45 + 0.5*frac(sin(j*12.9898 + 3)*43758.5453))*frac(sin(j*78.233 + 5)*43758.5453) + (i + 0.5)*(0.45 + 0.5*frac(sin(j*12.9898 + 3)*43758.5453))) expr(-0.0185 - 0.0012*frac(sin(i*3.1 + j*5.7 + 9)*43758.5453)) expr(-2.96 + j*1.04)
+	scale			expr((0.45 + 0.5*frac(sin(j*12.9898 + 3)*43758.5453)) - 0.006) 1 1
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 10)*43758.5453))
+}
+
+sdf_geometry
+{
+	name			geo_flag1_sdf
+	part			roundbox union 0  0 0 0  0 0 0  1 1 1  0.5 0.012 0.277  0.005
+	maxsteps		96
+}
+
+displaced_geometry
+{
+	name			geo_flag1
+	base_geometry		geo_flag1_sdf
+	height			0
+	disp_scale		0.0
+	detail			64
+}
+
+
+standard_object
+{
+	name			flag1
+	geometry		geo_flag1
+	material		mat_stone
+	modifier		rel_stone
+	position		0 -1 0
+}
+
+standard_object
+{
+	name			flags1
+	source			flag1
+	count_u			17
+	count_v			6
+	position		expr(-3.6 - (0.45 + 0.5*frac(sin(j*12.9898 + 4)*43758.5453))*frac(sin(j*78.233 + 6)*43758.5453) + (i + 0.5)*(0.45 + 0.5*frac(sin(j*12.9898 + 4)*43758.5453))) expr(-0.0185 - 0.0012*frac(sin(i*3.1 + j*5.7 + 10)*43758.5453)) expr(-2.44 + j*1.04)
+	scale			expr((0.45 + 0.5*frac(sin(j*12.9898 + 4)*43758.5453)) - 0.006) 1 1
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 11)*43758.5453))
 }
