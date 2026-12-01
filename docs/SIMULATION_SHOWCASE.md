@@ -1,10 +1,10 @@
 # Simulation showcase scenes
 
 2026-11-27/28. Branch `simulation-liquid`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
-`cloth.shell` m3a.9 (2026-11-28: still air by default and `silk-charmeuse`) for the `conjurer`, `honey` and `monsoon` finals below; `unveiling`'s final is m3a.10 (its m3a.9 bake failed; the m3a.10 solver fix changes no frame of the others, but the version makes their caches stale by key, see its section) and `hearth`'s is not part of that re-bake, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
+`cloth.shell` m3a.9 (2026-11-28: still air by default and `silk-charmeuse`) for the `conjurer`, `honey` and `cascade` finals below; `unveiling`'s final is m3a.10 (its m3a.9 bake failed; the m3a.10 solver fix changes no frame of the others, but the version makes their caches stale by key, see its section) and `hearth`'s is not part of that re-bake, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
 **cloth.shell m3a.11 (2026-11-29): every showcase cloth cache is stale by key** (the inclined-plate air model with added
 mass is the new default; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C): `unveiling`, `conjurer` and `hearth`'s pennant
-bake to new frames and are not re-baked or re-rendered here; `honey`'s linen and `monsoon`'s canvas (implicitly coupled, so
+bake to new frames and are not re-baked or re-rendered here; `honey`'s linen and `cascade`'s canvas (implicitly coupled, so
 m3a.10's air in the linear model) would bake the frames of m3a.10 under the new key (checked on
 `scenes/Tests/Simulation/liquid_honey_cloth.RISEscene`: cloth and liquid frames equal by content-addressed name); `tide` has
 no cloth. The fire caches are unchanged (the `hearth` tier-8 fire key is still a hit). Proof bakes, m3a.10 -> m3a.11 (the
@@ -17,7 +17,7 @@ sub-iterations converge more slowly; over the first 16 frames, the expensive par
 (the added mass acts along each vertex's patch normal; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C). The m3a.11
 `conjurer` final failed (below); with m3a.12 it bakes, and `unveiling` and `hearth`'s pennant bake to new frames (not
 re-rendered; measured finals beside other bakes: `unveiling` 157 s, Newton 12,332, 1 halving, none unconverged;
-`hearth`'s pennant against the cached tier-8 fire, a cache hit, 58 s, Newton 14,922, no halving); `honey`, `monsoon` (the
+`hearth`'s pennant against the cached tier-8 fire, a cache hit, 58 s, Newton 14,922, no halving); `honey`, `cascade` (the
 linear model) and `tide` are unaffected but for the key.
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
@@ -35,12 +35,12 @@ first. So they get their own folder, `scenes/Showcase/Simulation/`, driven by `s
 | `conjurer` | two props tossed up into a silk canopy | cloth + rigid | implicit cloth-rigid (analytic bodies with coupling surfaces), body-body contact | `rendered/showcase/conjurer/final/conjurer_denoised0022.png` |
 | `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | `rendered/showcase/tide/final/tide_denoised0010.png` |
 | `honey` | honey drizzled from a dipper onto stretched linen | viscous liquid + cloth | an inflow source; owned implicit sheet with viscosity | `rendered/showcase/honey/final/honey_denoised0070.png` |
-| `monsoon` | rain fills an awning that spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; drop source and drain | `rendered/showcase/monsoon/final/monsoon_denoised0075.png` |
+| `cascade` | water poured along an awning's high edge runs down it as a film and spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; box inflow source, surface tension and drain | `rendered/showcase/cascade/final/cascade_denoised0075.png` |
 | `hearth` | a sooty pool fire held bright by a sustained pilot (real time, restaged 2026-11-28; the earlier slow-motion cut is `final_slowmo_16fps/`), a pennant riding its updraft above the flame | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0048.png` |
 
-Every solver: cloth (`unveiling`, `conjurer`, `honey`, `monsoon`, `hearth`), rigid (`conjurer`, `tide`, `monsoon`),
-liquid (`tide`, `honey`, `monsoon`), fire (`hearth`). Every coupling: cloth-rigid (`conjurer`), liquid-rigid (`tide`),
-liquid-cloth with viscosity (`honey`), liquid-cloth-rigid in one group (`monsoon`), fire-to-cloth one way (`hearth`).
+Every solver: cloth (`unveiling`, `conjurer`, `honey`, `cascade`, `hearth`), rigid (`conjurer`, `tide`, `cascade`),
+liquid (`tide`, `honey`, `cascade`), fire (`hearth`). Every coupling: cloth-rigid (`conjurer`), liquid-rigid (`tide`),
+liquid-cloth with viscosity (`honey`), liquid-cloth-rigid in one group (`cascade`), fire-to-cloth one way (`hearth`).
 
 ## How to bake and render
 
@@ -278,19 +278,34 @@ one), animation 2,724 s, flicker (frames 100-130, backdrop at upper left) 0.100 
 (the pour, the pool, the taper-off read as before). Improve: no coiling (needs a rope several cells across
 where it buckles: a finer grid than a warning-free bake allowed here); the pool's rim is smooth at 96 cells.
 
-## monsoon (liquid + cloth + rigid, one group) — real rain (M9)
+## cascade (liquid + cloth + rigid, one group) — a pour at 192 cells
 
-**Idea.** A cloudburst over a courtyard basin. Heavy rain falls on a striped awning held in a frame tilted over a
-raised stone basin; the awning bellies under the weight into a bag, fills, and the water runs over its low edge in a
-clear sheet into the basin, where two wooden floats, a painted ball and a toy boat rock in the waves and knock
-together.
+Named `monsoon` and staged as rain until 2026-11-30; the rain rounds below are that staging, and their frames and
+movies keep the old name (`rendered/showcase/monsoon/`, `movies/monsoon*.mp4`).
+
+**Idea.** Water sluiced onto a striped awning held in a frame tilted over a raised stone basin. A narrow sheet of
+water is poured along the awning's high edge and runs down the cloth as a thin film; the awning bellies under the
+weight and the water spills over its low edge in a wide curtain that breaks into filaments, into the basin, where two
+wooden floats, a painted ball and a toy boat rock in the waves and knock together.
 
 **Demonstrates.** All three non-fire solvers in **one** `simulation_group` (`courtyard`): liquid.mac owns both
 exchanges, the awning is an implicitly coupled sheet and the floats are rigid.bodies bodies in the same pressure
-system; rigid.bodies owns their contact. Rain is an M9 drop source (`source rain box ... drops 5 4 0.028 0.22`, 2.8 cm
-drops: 2 cells at the proof's 64, 4 at the final 128, released 3.5 cm above the awning in a box tilted with it, at
-0.5 m/s, for 2.6 s: 21.6 L) and an overflow `drain` in a corner keeps the basin below its kerb. Renderer: a striped
-`weave_material` driven by an `expression_painter` on the cloth's UVs, tinted water, coated tiles.
+system; rigid.bodies owns their contact. The inflow is a box `source` (`source pour box -0.340 0.5274 0.0 0.03 0.014
+0.38 ... speed 0.75`, 3 cm wide and 1.4 cm thick across the high edge, tilted with the awning, for 2.6 s), the water
+has its real density and surface tension (`density 1000`, `surface_tension 0.072`), and an overflow `drain` in a
+corner keeps the basin below its kerb. Renderer: a striped `weave_material` driven by an `expression_painter` on the
+cloth's UVs, tinted water, coated tiles.
+
+**Why a pour and not rain (2026-11-30).** With no wetting model a drop that lands on the cloth stays a bead: at 64,
+128 and 192 cells the rain read as glass beads on the awning for the first half of the shot (a drop under 2 cells in
+radius evaporates, so the smallest drop is 2.8 cm across at 64, 1.4 cm at 128 and 0.95 cm at 192). Surface tension
+costs nothing measurable and rounds the spill; viscosity added 55% to the bake for no visible gain and is not used.
+A source refills its box every step, so a wide or slow one leaves a standing slab on the cloth; the narrow, fast
+strip gives a film with the stripes showing through, and the small lip at the high edge is gone by frame 90.
+
+**Final (measured, 192 cells, 4.7 mm).** 121 frames: **99 min** wall on a shared machine, about 5 GB RSS; sheet
+rotation stretch up to 0.03% (the rain at 128 read 0.95%), 4 clamped faces, no warning, no water through the cloth.
+The proof setting is 128 cells.
 
 **Rain (round 2).** The first rain (the same drops released 5 cm above the awning's high edge, so up to 17 cm above
 its low end, at 1.2 m/s) kicked the awning to a rotation stretch of 2.2% (warning). Tilting the release box with the
@@ -316,7 +331,7 @@ rotation stretch 0.45%, linearisation 0.14%, barrier holes 0 (20 faces not judge
 2.7 L. Frames `rendered/showcase/monsoon/proof/monsoon_denoised00{15,30,45,75}.png`, `..._0110.png`; hero 75 (the
 spill over the low edge with the rain still falling and a crater where it lands).
 
-**Final (measured).** 128 cells (7 mm), awning 41 × 35, 121 frames: **3,247 s** (54 min) wall, **2.75 GB** RSS;
+**Rain final (measured).** 128 cells (7 mm), awning 41 × 35, 121 frames: **3,247 s** (54 min) wall, **2.75 GB** RSS;
 rotation stretch up to 0.44%, linearisation correction up to 0.18% (no warning), barrier holes 0 (5 faces not
 judged), no clamped faces; rain added 21.61 L, the drain removed 2.92 L, liquid volume within 0.01 L of its target.
 Hero 1920 × 1080, 512 spp, 9 min 29 s → **`rendered/showcase/monsoon/final/monsoon_denoised0075.png`**; animation
@@ -502,8 +517,8 @@ frames).**
 - `conjurer`: the same satin and drag; the silk mesh 49 x 49 to 61 x 61; relit: the spot comes from the front low
   enough that its cone passes under the canopy (its pool now lies on the boards and the curtain base behind the
   props), and a soft box above the front (`canopy_key`, 1.2 x 0.8 m) keys the silk. Footlights and rim unchanged.
-- `hearth`, `honey`, `monsoon`: unchanged. `hearth`'s chiffon pennant already has air (the fire's gas through
-  `aerodynamic_drag`, normal coefficient 1.2; since m3a.11 through `gas_sample` and the plate model) and is meant to be tossed; `honey`'s linen and `monsoon`'s awning are
+- `hearth`, `honey`, `cascade`: unchanged. `hearth`'s chiffon pennant already has air (the fire's gas through
+  `aerodynamic_drag`, normal coefficient 1.2; since m3a.11 through `gas_sample` and the plate model) and is meant to be tossed; `honey`'s linen and `cascade`'s awning are
   pinned all round and loaded by liquid, and are still (median normal change 0.01 and 0.1 degrees per frame).
 
 **Result (final caches).** `unveiling`: after the hem leaves the orb (3.0 s) the silk reaches vertical in 0.4 s, overshoots by
@@ -528,17 +543,17 @@ term of the default Rayleigh damping (alpha 0.05/s slows a free fall); it is too
 
 **cloth.shell m3a.9 (2026-11-28): the scenes on the new default.** `unveiling` and `conjurer` take `material
 silk-charmeuse` and the default air (C_d 1.2, 1.225 kg/m^3; were overrides on silk-lightweight and C_d 1.0 at 1.2 kg/m^3);
-`honey`'s linen and `monsoon`'s awning take the default air (they are loaded by liquid; the air acts on their dry
+`honey`'s linen and `cascade`'s awning take the default air (they are loaded by liquid; the air acts on their dry
 side); `hearth`'s pennant sets `drag_coefficient 0` because `aerodynamic_drag` already takes the drag on the velocity
 relative to the room's gas (the default would count the air twice). Proof bakes with m3a.9 (scratch caches, machine
 shared with other work, no renders): `unveiling` 31 x 31, 56 s, 0.18 GB, 1 step halving, none unconverged; after the hem
 leaves the orb the silk swings to 10.8 degrees past hanging, then -2.2, -3.5, +2.4 (settles); `conjurer` 31 x 31,
 191 s, 0.23 GB, no halving, the canopy centre's bounce after 1 s 0.78-0.88 m, from 2 s within 0.79-0.84 m; `hearth`
-pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; `monsoon` 272 s, 1.0 GB, the awning no
+pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; `cascade` 272 s, 1.0 GB, the awning no
 halving, rotation stretch up to 0.38%; `honey` 903 s, 0.65 GB, the linen no halving, rotation stretch up to 0.089%.
 No warnings. A stiffer charmeuse (stretch 1600 / 1200 N/m) failed `unveiling`'s gathered start in its first Newton
 solve, so the record keeps silk-lightweight's stretch and shear. Final re-bake (2026-11-28/29): `conjurer`, `honey` and
-`monsoon` re-baked and re-rendered with the animation work (their sections above); `tide` re-rendered only; **`unveiling`'s
+`cascade` re-baked and re-rendered with the animation work (their sections above); `tide` re-rendered only; **`unveiling`'s
 final bake fails** (Newton residual 10.2 m/s^2 at frame 3 of 151), so its final, hero and movie are still the m3a.8 ones;
 `hearth` was not touched.
 
@@ -570,12 +585,12 @@ final bake fails** (Newton residual 10.2 m/s^2 at frame 3 of 151), so its final,
    place the burner.
 4. **Fire light under the Pel path tracer** (or a loud warning): with zero soot the Pel integrator draws the fire black
    while the log only says it uses "the approximate Pel preview".
-5. **Cloth-body contact inside a liquid group.** In `monsoon` the floats and the awning never touch; a body falling on
+5. **Cloth-body contact inside a liquid group.** In `cascade` the floats and the awning never touch; a body falling on
    a sheet inside liquid passes through it (there is no contact between them in the liquid group).
    **Open (assessed by the M9 engine agent, 2026-11-27; [proposal §5](SIMULATION_IN_RISE_PROPOSAL.md)):** not contained;
    needs a second load input on `rigid.bodies` (the liquid already feeds `body_load`), the cloth's collider contact
    inside the liquid's linearised copy of the cloth, and implicit cloth-body iteration beside an owned exchange (the
-   group refuses sub-iterations there). `monsoon`'s 862 barrier holes were the check misjudging faces a sagging sheet
+   group refuses sub-iterations there). `cascade`'s 862 barrier holes were the check misjudging faces a sagging sheet
    crosses twice, not holes (the check was fixed with the inflow sources; it now reports 0).
 
 ## Set dressing (2026-11-30)
@@ -600,7 +615,7 @@ frame of every scene: a render of every 5th frame plus direct distance tests on 
 - `honey`: a mitred, moulded walnut frame (one SDF bar turned four ways) whose rebate lip covers the linen's pinned
   edge, turned legs, a dipper with seven deep grooves and a skin of honey on its head, oak table boards, a tiled
   splashback with an oak rail, lime plaster (the honey pool stays within 0.105 m of the centre; the lip starts at 0.16 m).
-- `monsoon`: two courses of ashlar with a bullnosed coping, a zellige tile lining flush with the liquid domain's floor
+- `cascade`: two courses of ashlar with a bullnosed coping, a zellige tile lining flush with the liquid domain's floor
   and walls, sandstone paving, a moulded toy boat, banded floats, and an iron frame for the awning. Its side rails and
   posts stand outside the domain (|z| = 0.27): the bag's water spills over the canvas's side edges out to the domain
   walls, so a rail along the canvas edge stood in water in about 90 frames.
@@ -622,7 +637,7 @@ same frame back to back on a shared machine:
 | `conjurer` | 32 | 58 | 1.8 |
 | `tide` | 41 | 45 | 1.1 |
 | `honey` | 37 | 85 | 2.3 |
-| `monsoon` | 62 | 127.5 | 2.05 (two pairs, heavier load) |
+| `cascade` | 62 | 127.5 | 2.05 (two pairs, heavier load) |
 | `hearth` | 52.5 | 59 | 1.1 (two pairs, heavier load) |
 
 The machine was shared, so absolute times vary by up to about 2x between passes; the ratios held within about 0.3
@@ -630,7 +645,7 @@ across three passes. The instanced scene text renders in the same time as the sa
 (`unveiling` 70 s and 70 s back to back). Most of the added cost is the procedural wood, stone and plaster colour
 fields on large surfaces, evaluated at every bounce, not the geometry. The board floors carry no grain relief: at
 these distances it was invisible, and dropping it cut `unveiling` by about 16 %. Applied to the 1080p animations of
-2026-11-29/30, the ratios put `honey` near 5.5 h, `monsoon` near 4 h, `unveiling` near 4 h, `conjurer` near 3 h,
+2026-11-29/30, the ratios put `honey` near 5.5 h, `cascade` near 4 h, `unveiling` near 4 h, `conjurer` near 3 h,
 `tide` near 3 h and `hearth` near 2 h on the same machine.
 
 ## Final round: measured (summary)
@@ -646,7 +661,7 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
 | `unveiling` | `silk-charmeuse` 0.14 kg/m², default air (C_d 1.2), gathered, 61 × 61, 151 frames (m3a.10; m3a.8: 370 s, 13 halvings; m3a.9 failed at frame 3) | 753 s | 0.57 GB | 16 halvings, none unconverged, 102 block-Jacobi fallbacks, no warning | frame 85, 10 min (shared) | 151 frames, 49 min (shared) |
 | `conjurer` | `silk-charmeuse`, default air, 61 × 61, 91 frames (m3a.9) | 471 s | 0.66 GB | no halving, none unconverged | frame 22, 9 min 37 s | 91 frames, 28 min (temporal filter) |
 | `tide` | 128 cells, 121 frames (cache kept; re-rendered 2026-11-28) | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 11 min | 121 frames, 57 min (temporal filter) |
-| `monsoon` | 128 cells, awning 41 × 35, default air, 121 frames (m3a.9) | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
+| `cascade` | rain staging (then `monsoon`): 128 cells, awning 41 × 35, default air, 121 frames (m3a.9); the 192-cell pour is in its section | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
 | `honey` | 96 cells, linen 33 × 33 at 1.0 kg/m², default air, 151 frames (m3a.9) | 3,174 s | 1.17 GB | rotation 0.15%, linearisation 0.16% (the 128-cell bake warned at 1.8%: not shipped) | frame 70, 8 min | 151 frames, 45 min (temporal filter) |
 | `hearth` | fire tier 8, window 2.5-6.5 s, 65 frames (sustained pilot); pennant 19 × 31 at 60 Hz | 5,688 s (fire, Metal) + 54 s | 2.94 GB | fire: no retries; pennant: no halving, none unconverged; clearance to 1000 K gas 0.142 m min | frame 48, 256 spp, 16 min | 96 frames, 1920 × 1080, 16 spp, 1 h 38 min |
 

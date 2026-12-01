@@ -1,24 +1,26 @@
 RISE ASCII SCENE 7
 #############################################################################################################
 #                                                                                                           #
-#   File:           monsoon.RISEscene                                                                       #
-#   Idea:           A cloudburst over a courtyard basin.  Heavy rain falls on a striped awning held in a    #
-#                   frame tilted over the basin; the awning bellies under the weight, fills, and the water  #
-#                   runs over its low edge in a sheet into the basin, where wooden floats, a ball and a toy #
-#                   boat rock in the waves and knock against each other.                                    #
-#   Simulations:    three solvers in ONE simulation_group `courtyard`: liquid.mac `rain` (owner of both     #
+#   File:           cascade.RISEscene                                                                       #
+#   Idea:           Water sluiced onto a striped awning over a courtyard basin.  A narrow sheet of water    #
+#                   is poured along the awning's high edge; it runs down the cloth as a thin film, the      #
+#                   awning bellies under the weight, and the water spills over the low edge in a wide       #
+#                   curtain into the basin, where wooden floats, a ball and a toy boat rock in the waves    #
+#                   and knock against each other.                                                           #
+#   Simulations:    three solvers in ONE simulation_group `courtyard`: liquid.mac `water` (owner of both    #
 #                   exchanges), cloth.shell `canvas` (an implicitly coupled sheet: the liquid solves the    #
 #                   canvas's linearised response in its pressure solve) and rigid.bodies `floats` (bodies   #
 #                   solved in the same pressure system; rigid.bodies owns their body-body and basin-wall    #
 #                   contact).  The canvas and the bodies never touch each other (there is no cloth-body     #
 #                   contact inside a liquid group); they meet only through the water.                       #
-#   Limits:         the canvas is pinned on all four edges, so no free edge meets the waterline, and it     #
-#                   holds the water as a bag several cells deep (docs/SIMULATION_SOLVER_CONTRACT.md §6,     #
-#                   known limits).  The rain is an M9 drop source (5 x 4 columns, 2.8 cm drops: 2 cells at  #
-#                   proof's 64, 4 at the final 128; src/Library/Parsers/README.md), released 3.5 cm above   #
-#                   the awning, in a box tilted with it, at 0.5 m/s (released 5 cm above its high edge at    #
-#                   1.2 m/s the drops kicked it past the 1% rotation indicator); an overflow drain in a     #
-#                   corner keeps the basin below its kerb.                                                  #
+#   Limits:         the canvas is pinned on all four edges, so no free edge meets the waterline             #
+#                   (docs/SIMULATION_SOLVER_CONTRACT.md §6, known limits).  The inflow is a box source      #
+#                   (src/Library/Parsers/README.md) 3 cm wide and 1.4 cm thick across the awning's high     #
+#                   edge, tilted with it, at 0.75 m/s.  A source refills its box every step, so a wide or   #
+#                   slow one leaves a standing slab on the cloth; narrow and fast gives a film.  Rain was   #
+#                   tried first: with no wetting model, drops sit on the cloth as beads at every            #
+#                   resolution up to 192.  Water has its real density and surface tension (0.072 N/m);      #
+#                   an overflow drain in a corner keeps the basin below its kerb.                           #
 #   Set:            an ashlar kerb with a bullnosed coping, a zellige tile lining flush with the liquid     #
 #                   domain, sandstone paving, an iron frame for the awning on posts outside the domain, a   #
 #                   moulded toy boat (render only).                                                         #
@@ -26,7 +28,7 @@ RISE ASCII SCENE 7
 #   Time:           4 s at 30 fps (121 frames).                                                             #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
 #                   simulation_showcase.sh proof substitutes the proof value.                               #
-#   Bake/render:    scripts/simulation_showcase.sh proof|final monsoon   (docs/SIMULATION_SHOWCASE.md)       #
+#   Bake/render:    scripts/simulation_showcase.sh proof|final cascade   (docs/SIMULATION_SHOWCASE.md)       #
 #   showcase:       hero 75 frames 15 30 45 110                                                             #
 #                                                                                                           #
 #############################################################################################################
@@ -54,7 +56,7 @@ pathtracing_pel_rasterizer
 
 file_rasterizeroutput
 {
-	pattern			rendered/showcase/monsoon/final/monsoon		# proof rendered/showcase/monsoon/proof/monsoon
+	pattern			rendered/showcase/cascade/final/cascade		# proof rendered/showcase/cascade/proof/cascade
 	multiple		TRUE
 	type			PNG
 	bpp				8
@@ -87,7 +89,7 @@ pinhole_camera
 # Simulations
 
 # The awning: a 0.5 m by 0.42 m frame tilted down toward +x, a stretchy knit (polyester-knit, its membrane
-# stiffened to 600/500 N/m and made heavier) pinned on all four edges, so the rain's weight pulls it into a bag that holds the water
+# stiffened to 600/500 N/m and made heavier) pinned on all four edges, so the water's weight pulls it into a bag that holds the water
 # deep before it brims over the low edge.
 cloth_simulation
 {
@@ -125,14 +127,15 @@ rigid_simulation
 
 liquid_simulation
 {
-	name			rain
+	name			water
 	frames			121
 	domain_min		-0.45 0 -0.25
 	domain_size		0.9 0.6 0.5
-	resolution		128		# proof 64
-	threads			8
+	density			1000
+	surface_tension	0.072
+	resolution		192		# proof 128
 	liquid			fill 0.11
-	source			rain box -0.188 0.488 0.0 0.46 0.03 0.38 orientation 0.9922 0 0 -0.1247 speed 0.5 start 0.0 end 2.6 drops 5 4 0.028 0.22
+	source			pour box -0.340 0.5274 0.0 0.03 0.014 0.38 orientation 0.9922 0 0 -0.1247 speed 0.75 start 0.0 end 2.6
 	drain			overflow box 0.42 0.135 -0.22 0.05 0.03 0.05
 	sheet			canvas port coupling implicit
 	body			float_a sphere 0.032 motion port at 0.20 0.14 0.08
@@ -144,23 +147,23 @@ liquid_simulation
 simulation_group
 {
 	name			courtyard
-	members			rain
+	members			water
 	members			canvas
 	members			floats
-	connect			canvas.surface_state -> rain.sheet_state
-	connect			canvas.surface_mechanics -> rain.sheet_mechanics
-	connect			canvas.surface_stiffness -> rain.sheet_stiffness
-	connect			canvas.surface_elements -> rain.sheet_elements
-	connect			rain.sheet_load -> canvas.surface_load
-	connect			rain.sheet_load_steps -> canvas.surface_load_steps
-	connect			floats.body_state -> rain.body_state
-	connect			floats.body_mass_properties -> rain.body_mass_properties
-	connect			floats.body_contact -> rain.body_contact
-	connect			rain.body_load -> floats.body_load
+	connect			canvas.surface_state -> water.sheet_state
+	connect			canvas.surface_mechanics -> water.sheet_mechanics
+	connect			canvas.surface_stiffness -> water.sheet_stiffness
+	connect			canvas.surface_elements -> water.sheet_elements
+	connect			water.sheet_load -> canvas.surface_load
+	connect			water.sheet_load_steps -> canvas.surface_load_steps
+	connect			floats.body_state -> water.body_state
+	connect			floats.body_mass_properties -> water.body_mass_properties
+	connect			floats.body_contact -> water.body_contact
+	connect			water.body_load -> floats.body_load
 	policy			staggered
 	order			gauss-seidel
-	member_order	rain canvas floats
-	owned			rain canvas floats
+	member_order	water canvas floats
+	owned			water canvas floats
 	macro_step		0.004166666666666667
 }
 
@@ -348,7 +351,7 @@ ggx_material
 simulated_mesh_geometry
 {
 	name			geo_water
-	source			rain.surface
+	source			water.surface
 }
 
 standard_object

@@ -79,7 +79,7 @@ struct MacField {
 //! Arrays kept for reuse.  A step's big temporaries (grid fields, per-particle arrays) are taken
 //! from here and given back, so they are allocated once instead of every step: freed every step,
 //! the allocator kept most of them as cached free blocks (about 0.85 GB late in a 128-cell
-//! monsoon bake), the more so as the particle arrays change size from step to step.  A taken
+//! cascade bake), the more so as the particle arrays change size from step to step.  A taken
 //! array holds exactly the values asked for (n copies of a value, or a copy of another array),
 //! like a new one; nothing carries over from an earlier use.
 template <class T>

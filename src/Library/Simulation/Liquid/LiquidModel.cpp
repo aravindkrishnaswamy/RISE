@@ -2112,7 +2112,7 @@ long long LiquidModel::SheetBarrierHoles(long long* unjudged) const
 		// M9: a face's two cells take sides only when the segment between their centres crosses the
 		// sheet once (counted against the crossed triangle's one-ring): where a sagging sheet's lowest
 		// point lies within a cell of a lattice line, a segment crosses it twice, both cells are on the
-		// same side and the crossed triangle's normal named one of them wrongly (monsoon's 862 "holes":
+		// same side and the crossed triangle's normal named one of them wrongly (cascade's 862 "holes":
 		// no path through the sheet, the check misjudging such faces; the faces stay closed).  Rim
 		// triangles' faces crossed once mark a cell they contradict as both (they label no cell).
 		std::vector<std::vector<std::uint32_t>> around(sh.Vertices());
