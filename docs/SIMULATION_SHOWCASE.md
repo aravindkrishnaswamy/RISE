@@ -242,6 +242,23 @@ read from the previous round's scratch folder). Hero frame 10 unchanged, 656 s; 
 `rendered/showcase/tide/final/`, `movies/tide.mp4` (before: `movies/previous/tide.mp4`, frames `tide/final_m3a8/`); sheet
 `movies/sheets/tide_m3a9.png`. Flicker, frames 90-115 over the still backdrop at the left and top: 0.235 -> 0.090.
 
+**Slow motion (2026-11-30).** A 0.8 m tank is tabletop scale, and at that size the water sloshes too fast to read in real
+time, so the scene is now shown at half speed: the same 4 s of simulated time is sampled at 60 frames per simulated
+second (241 frames) and played at 30 fps, an 8 s clip. The scene changes: `num_frames 241` (`time_start 0`, `time_end 4`
+unchanged), `frames 241` **and `frame_rate 60`** on both simulations (the rate defaults to 30, so without it 241 frames
+would span 8 s of simulated time), and the rigid `substeps` 16 -> 8, which keeps its step at 1/480 s; the header's hero
+frame and stills (10 and 0 20 40 110) become 20 and 0 40 80 220, the same instants. The group's macro step halves with
+the frame interval (1/30 -> 1/60 s), so this is a re-bake, not a resampling: frame 2k of the new bake is not the state
+of frame k of the old one (in a 64-cell proof pair only a handful of frames have equal content-addressed names), though
+the sequence of events is the same in stills at the same instants (64 and 128 cells; the blocks' small positions differ,
+as two bakes of a chaotic splash do). Bake (128 cells, 8 threads, shared machine): **2,502 s** wall, **1.52 GB**
+RSS, 4,535 liquid steps (old: 4,283), no clamped faces, no warning; the rim drain removed **1.05 L** (old: 0.21 L; 5% of
+the 20.66 L, finer sampling meeting more of the corner film and spray at the rim, not examined further). Animation: 241
+frames at 1920 x 1080, 64 spp, `temporal_filter smooth` (the method of the 1080p `tide_1080.mp4`), 30,488 s (8 h 28 min) on a heavily shared machine, 1.06 GB RSS, every frame read from the cache,
+`rendered/showcase/tide/final_1080_slowmo/`, encoded at 30 fps to `rendered/showcase/movies/tide_1080_slowmo.mp4`
+(`scripts/simulation_showcase.sh ... animation` would encode at 60 fps, the sampling rate; the slow-motion encode is
+by hand, as `hearth_slowmo_16fps`).
+
 ## honey (viscous liquid + cloth) — a real pour (M9)
 
 **Idea.** Honey drizzled from a wooden dipper onto a linen napkin stretched in a square walnut frame: the rope thins
