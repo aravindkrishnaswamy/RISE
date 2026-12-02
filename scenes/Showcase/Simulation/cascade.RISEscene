@@ -25,11 +25,11 @@ RISE ASCII SCENE 7
 #                   domain, sandstone paving, an iron frame for the awning on posts outside the domain, a   #
 #                   moulded toy boat (render only).                                                         #
 #   Frame:          y up, metres; liquid domain -0.45..0.45 x 0..0.6 x -0.25..0.25 (the basin's inside).    #
-#   Time:           4 s at 30 fps (121 frames).                                                             #
+#   Time:           4 s simulated, 241 frames (60 per s), played at 30 fps: 2x slow motion, 8 s.            #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
 #                   simulation_showcase.sh proof substitutes the proof value.                               #
 #   Bake/render:    scripts/simulation_showcase.sh proof|final cascade   (docs/SIMULATION_SHOWCASE.md)       #
-#   showcase:       hero 75 frames 15 30 45 110                                                             #
+#   showcase:       hero 150 frames 30 60 90 220                                                            #
 #                                                                                                           #
 #############################################################################################################
 
@@ -74,7 +74,7 @@ animation_options
 {
 	time_start		0
 	time_end		4
-	num_frames		121
+	num_frames		241
 }
 
 pinhole_camera
@@ -94,7 +94,9 @@ pinhole_camera
 cloth_simulation
 {
 	name			canvas
-	frames			121
+	frames			241
+	frame_rate		60
+	substeps		4
 	size_u			0.5
 	size_v			0.42
 	vertices_u		41		# proof 21
@@ -112,8 +114,9 @@ cloth_simulation
 rigid_simulation
 {
 	name			floats
-	frames			121
-	substeps		16
+	frames			241
+	frame_rate		60
+	substeps		8
 	body			float_a sphere 0.032 density 450 at 0.20 0.14 0.08 restitution 0.3 friction 0.4
 	body			float_b sphere 0.028 density 450 at 0.30 0.14 -0.06 restitution 0.3 friction 0.4
 	body			float_c sphere 0.03 density 450 at 0.12 0.14 -0.12 restitution 0.3 friction 0.4
@@ -128,7 +131,8 @@ rigid_simulation
 liquid_simulation
 {
 	name			water
-	frames			121
+	frames			241
+	frame_rate		60
 	domain_min		-0.45 0 -0.25
 	domain_size		0.9 0.6 0.5
 	density			1000

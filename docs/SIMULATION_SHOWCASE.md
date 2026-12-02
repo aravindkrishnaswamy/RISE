@@ -324,6 +324,25 @@ strip gives a film with the stripes showing through, and the small lip at the hi
 rotation stretch up to 0.03% (the rain at 128 read 0.95%), 4 clamped faces, no warning, no water through the cloth.
 The proof setting is 128 cells.
 
+**Slow motion (2026-12-01).** As for `tide`, the same 4 s of simulated time is sampled at 60 frames per simulated second
+(241 frames) and played at 30 fps, an 8 s clip at half speed, so the spill and the floats can be followed. The scene
+changes: `num_frames 241` (`time_start 0`, `time_end 4` unchanged), `frames 241` **and `frame_rate 60`** on all three
+simulations (the rate defaults to 30), the rigid `substeps` 16 -> 8 and the cloth's default 8 written as `substeps 4`,
+which keep their steps at 1/480 s and 1/240 s; the liquid has no substep setting. The group's `macro_step` (1/240 s),
+the pour's `start`/`end` (seconds) and every physical setting are unchanged; the header's hero frame and stills (75 and
+15 30 45 110) become 150 and 30 60 90 220, the same instants. Even with the macro step unchanged this is a re-bake, not a
+resampling: frame 2k of the new bake is not the state of frame k of the old one (only 6 of the water's 246 cache entry
+names are shared between the old and new bake, at 128 cells and again at 192; the liquid's own steps are cut at the
+frame boundaries, which moved), though the sequence of events is the same in stills at the same instants, with the
+floats in different places as two bakes of a chaotic splash differ. Bake (192 cells, 8 threads, shared machine): **4,183 s**
+wall (old: 7,142 s), **3.28 GB** RSS (old: 3.59 GB), 5,656 steps (old: 5,648), 1 clamped face (old: 4), sheet rotation
+stretch up to 0.028% (old: 0.028%), linearisation correction up to 0.011%, barrier holes 0, no warning; the pour added
+24.27 L, the drain removed **4.61 L** (old: 4.10 L), liquid volume 69.30 L (target 69.30 L; old 69.8 L). Proof (128/21 x 18
+cells): 1,086 s, 3,425 steps (old proof: 3,394), no clamped faces, rotation stretch 0.01%. Animation: 241 frames at
+1920 x 1080, 64 spp, `temporal_filter smooth` (the method of `cascade_1080.mp4`), 34,445 s (9 h 34 min) on a shared machine
+(old, 121 frames: 17,368 s), 1.82 GB RSS, every frame read from the cache, `rendered/showcase/cascade/final_1080_slowmo/`,
+encoded by hand at 30 fps to `rendered/showcase/movies/cascade_1080_slowmo.mp4`.
+
 **Rain (round 2).** The first rain (the same drops released 5 cm above the awning's high edge, so up to 17 cm above
 its low end, at 1.2 m/s) kicked the awning to a rotation stretch of 2.2% (warning). Tilting the release box with the
 awning and slowing the drops to 0.5 m/s: 0.45% / 0.14%, no warning. The M9 barrier-hole fix reads 0 holes.
