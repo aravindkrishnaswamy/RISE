@@ -1,6 +1,6 @@
 # Simulation showcase scenes
 
-2026-11-27/28. Branch `simulation-liquid`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
+2026-11-27 to 2026-12-02, on `master`. Solver versions: `liquid.mac` m7m.1 (with the inflow sources and drains),
 `cloth.shell` m3a.9 (2026-11-28: still air by default and `silk-charmeuse`) for the `conjurer`, `honey` and `cascade` finals below; `unveiling`'s final is m3a.10 (its m3a.9 bake failed; the m3a.10 solver fix changes no frame of the others, but the version makes their caches stale by key, see its section) and `hearth`'s is not part of that re-bake, `rigid.bodies` m6.2 (with coupling surfaces on analytic bodies), `fire.methane` version 4.
 **cloth.shell m3a.11 (2026-11-29): every showcase cloth cache is stale by key** (the inclined-plate air model with added
 mass is the new default; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C): `unveiling`, `conjurer` and `hearth`'s pennant
@@ -19,6 +19,13 @@ sub-iterations converge more slowly; over the first 16 frames, the expensive par
 re-rendered; measured finals beside other bakes: `unveiling` 157 s, Newton 12,332, 1 halving, none unconverged;
 `hearth`'s pennant against the cached tier-8 fire, a cache hit, 58 s, Newton 14,922, no halving); `honey`, `cascade` (the
 linear model) and `tide` are unaffected but for the key.
+**cloth.shell m3a.13 (2026-12-02): every cloth key changes again**; only implicitly coupled sheets get new frames. Such a
+sheet now continues from the binary32 state it offers at the end of every macro step, also when that time is an output
+frame; m3a.12 did so only at macro ends that were not frames, so a coupled group's result depended on its frame rate (see
+`cascade`'s slow motion; [contract](SIMULATION_SOLVER_CONTRACT.md) Appendix C). `honey`'s linen and `cascade`'s awning, and
+their water, bake to new frames: **the `honey` and `cascade` bake numbers and renders below were made before this fix** and
+have not been re-baked. `unveiling`, `conjurer` and `hearth`'s pennant compute what m3a.12 computed under the new key; `tide`
+has no cloth.
 
 Six scenes in `scenes/Showcase/Simulation/`, each with one idea, that together exercise every solver and every
 coupling the engine has. Each section gives the idea, what it demonstrates, the design history (what was tried and
@@ -33,9 +40,9 @@ first. So they get their own folder, `scenes/Showcase/Simulation/`, driven by `s
 |---|---|---|---|---|
 | `unveiling` | silk drawn off a crystal orb | cloth | cloth with analytic colliders, a keyframed pin, self-collision | `rendered/showcase/unveiling/final/unveiling_denoised0085.png` (m3a.10 final) |
 | `conjurer` | two props tossed up into a silk canopy | cloth + rigid | implicit cloth-rigid (analytic bodies with coupling surfaces), body-body contact | `rendered/showcase/conjurer/final/conjurer_denoised0022.png` |
-| `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | `rendered/showcase/tide/final/tide_denoised0010.png` |
+| `tide` | a wave meets a tower of toy blocks | liquid + rigid | owned liquid-rigid, body-body stacking and collisions, a static solid, a drain | frame 20: `rendered/showcase/tide/final_1080_slowmo/tide_denoised0020.png` (an animation frame, 64 spp; the 512 spp hero `final/tide_denoised0010.png` is the same instant in the 121-frame bake) |
 | `honey` | honey drizzled from a dipper onto stretched linen | viscous liquid + cloth | an inflow source; owned implicit sheet with viscosity | `rendered/showcase/honey/final/honey_denoised0070.png` |
-| `cascade` | water poured along an awning's high edge runs down it as a film and spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; box inflow source, surface tension and drain | `rendered/showcase/cascade/final/cascade_denoised0075.png` |
+| `cascade` | water poured along an awning's high edge runs down it as a film and spills into a basin with floats | liquid + cloth + rigid | one group: implicit sheet and owned bodies; box inflow source, surface tension and drain | frame 150: `rendered/showcase/cascade/final_1080_slowmo/cascade_denoised0150.png` (an animation frame, 64 spp) |
 | `hearth` | a sooty pool fire held bright by a sustained pilot (real time, restaged 2026-11-28; the earlier slow-motion cut is `final_slowmo_16fps/`), a pennant riding its updraft above the flame | fire + cloth | one-way fire to cloth (aerodynamic drag) | `rendered/showcase/hearth/final/hearth_denoised0048.png` |
 
 Every solver: cloth (`unveiling`, `conjurer`, `honey`, `cascade`, `hearth`), rigid (`conjurer`, `tide`, `cascade`),
@@ -63,7 +70,10 @@ scripts/simulation_showcase.sh proof all
 - **What is baked:** every `simulation_group` and every producer that is no group's member (`awk` over the copy).
   Logs: `rendered/showcase/<scene>/<mode>/bake_<target>.log` (with `/usr/bin/time -l`), `status.txt`, and one
   `render_<frame>.log` per frame. Frames: `rendered/showcase/<scene>/<mode>/<scene>[_denoised]NNNN.png`.
-- **Hero and other frames** come from each scene's header line `# showcase: hero <n> frames <a b c ...>`.
+- **Hero and other frames** come from each scene's header line `# showcase: hero <n> frames <a b c ...> [playback <fps>]`.
+  The optional `playback <fps>` is the rate `animation` encodes the movie at; without it the movie plays in real time,
+  (num_frames - 1) / (time_end - time_start) frames per second. `tide` and `cascade` sample 60 frames per simulated second
+  and set `playback 30` (2x slow motion).
 - **Animations are temporally stabilised** (2026-11-28): the animation copy gets `animation_options`
   `temporal_filter smooth` (a scene's own `temporal_filter` wins; `SHOWCASE_ANIM_TEMPORAL=none` turns it off) on top of
   the default fixed per-frame sample pattern. The cloth shimmer the owner saw in `unveiling` was OIDN's frame-to-frame
@@ -247,17 +257,21 @@ time, so the scene is now shown at half speed: the same 4 s of simulated time is
 second (241 frames) and played at 30 fps, an 8 s clip. The scene changes: `num_frames 241` (`time_start 0`, `time_end 4`
 unchanged), `frames 241` **and `frame_rate 60`** on both simulations (the rate defaults to 30, so without it 241 frames
 would span 8 s of simulated time), and the rigid `substeps` 16 -> 8, which keeps its step at 1/480 s; the header's hero
-frame and stills (10 and 0 20 40 110) become 20 and 0 40 80 220, the same instants. The group's macro step halves with
-the frame interval (1/30 -> 1/60 s), so this is a re-bake, not a resampling: frame 2k of the new bake is not the state
+frame and stills (10 and 0 20 40 110) become 20 and 0 40 80 220, the same instants. The step lengths did not all stay the
+same: the scene wrote no `macro_step`, so the group's coupling step was the frame interval and **halved** with it (1/30 ->
+1/60 s): the liquid and the blocks exchange loads and states twice as often, a finer-coupled bake rather than the old run
+sampled more finely (the scene now writes `macro_step 0.016666666666666666`, the value it already had: `rise_sim status`
+gives the same keys and still reports the 241-frame cache complete). Frame 2k of the new bake is not the state
 of frame k of the old one (in a 64-cell proof pair only a handful of frames have equal content-addressed names), though
 the sequence of events is the same in stills at the same instants (64 and 128 cells; the blocks' small positions differ,
 as two bakes of a chaotic splash do). Bake (128 cells, 8 threads, shared machine): **2,502 s** wall, **1.52 GB**
 RSS, 4,535 liquid steps (old: 4,283), no clamped faces, no warning; the rim drain removed **1.05 L** (old: 0.21 L; 5% of
-the 20.66 L, finer sampling meeting more of the corner film and spray at the rim, not examined further). Animation: 241
+the 20.66 L). The drain runs at every liquid step whatever the frame rate, so the difference is not the sampling: it comes
+with the changed coupled trajectory (more of the corner film and spray reaching the rim); the cause was not isolated. Animation: 241
 frames at 1920 x 1080, 64 spp, `temporal_filter smooth` (the method of the 1080p `tide_1080.mp4`), 30,488 s (8 h 28 min) on a heavily shared machine, 1.06 GB RSS, every frame read from the cache,
 `rendered/showcase/tide/final_1080_slowmo/`, encoded at 30 fps to `rendered/showcase/movies/tide_1080_slowmo.mp4`
-(`scripts/simulation_showcase.sh ... animation` would encode at 60 fps, the sampling rate; the slow-motion encode is
-by hand, as `hearth_slowmo_16fps`).
+(by hand: `scripts/simulation_showcase.sh ... animation` then encoded at the sampling rate, 60 fps; it now honours the
+header's `playback 30`).
 
 ## honey (viscous liquid + cloth) — a real pour (M9)
 
@@ -316,13 +330,16 @@ cloth's UVs, tinted water, coated tiles.
 **Why a pour and not rain (2026-11-30).** With no wetting model a drop that lands on the cloth stays a bead: at 64,
 128 and 192 cells the rain read as glass beads on the awning for the first half of the shot (a drop under 2 cells in
 radius evaporates, so the smallest drop is 2.8 cm across at 64, 1.4 cm at 128 and 0.95 cm at 192). Surface tension
-costs nothing measurable and rounds the spill; viscosity added 55% to the bake for no visible gain and is not used.
+rounds the spill; bake times with and without it were within run-to-run variation on a shared machine (not separately
+profiled). Viscosity added 55% to the bake for no visible gain and is not used.
 A source refills its box every step, so a wide or slow one leaves a standing slab on the cloth; the narrow, fast
-strip gives a film with the stripes showing through, and the small lip at the high edge is gone by frame 90.
+strip gives a film with the stripes showing through, and the small lip at the high edge is gone by 3.0 s (frame 180 of
+the 241-frame scene).
 
-**Final (measured, 192 cells, 4.7 mm).** 121 frames: **99 min** wall on a shared machine, about 5 GB RSS; sheet
-rotation stretch up to 0.03% (the rain at 128 read 0.95%), 4 clamped faces, no warning, no water through the cloth.
-The proof setting is 128 cells.
+**Final (measured, 192 cells, 4.7 mm), 121 frames at 30 per s.** The committed scene's bake: **7,142 s** wall, **3.59 GB**
+RSS, 5,648 steps; sheet rotation stretch up to 0.028% (the rain at 128 read 0.95%), 4 clamped faces, no warning, no water
+through the cloth; the drain removed 4.10 L, liquid volume 69.8 L. (A first scratch bake of the pour, on a heavily loaded
+machine, took 99 min wall and about 5 GB RSS.) The proof setting is 128 cells.
 
 **Slow motion (2026-12-01).** As for `tide`, the same 4 s of simulated time is sampled at 60 frames per simulated second
 (241 frames) and played at 30 fps, an 8 s clip at half speed, so the spill and the floats can be followed. The scene
@@ -330,14 +347,22 @@ changes: `num_frames 241` (`time_start 0`, `time_end 4` unchanged), `frames 241`
 simulations (the rate defaults to 30), the rigid `substeps` 16 -> 8 and the cloth's default 8 written as `substeps 4`,
 which keep their steps at 1/480 s and 1/240 s; the liquid has no substep setting. The group's `macro_step` (1/240 s),
 the pour's `start`/`end` (seconds) and every physical setting are unchanged; the header's hero frame and stills (75 and
-15 30 45 110) become 150 and 30 60 90 220, the same instants. Even with the macro step unchanged this is a re-bake, not a
-resampling: frame 2k of the new bake is not the state of frame k of the old one (only 6 of the water's 246 cache entry
-names are shared between the old and new bake, at 128 cells and again at 192; the liquid's own steps are cut at the
-frame boundaries, which moved), though the sequence of events is the same in stills at the same instants, with the
-floats in different places as two bakes of a chaotic splash differ. Bake (192 cells, 8 threads, shared machine): **4,183 s**
-wall (old: 7,142 s), **3.28 GB** RSS (old: 3.59 GB), 5,656 steps (old: 5,648), 1 clamped face (old: 4), sheet rotation
-stretch up to 0.028% (old: 0.028%), linearisation correction up to 0.011%, barrier holes 0, no warning; the pour added
-24.27 L, the drain removed **4.61 L** (old: 4.10 L), liquid volume 69.30 L (target 69.30 L; old 69.8 L). Proof (128/21 x 18
+15 30 45 110) become 150 and 30 60 90 220, the same instants. Even with the macro step unchanged this was a re-bake, not
+a resampling: frame 2k of the new bake is not the state of frame k of the old one (only 6 of the water's 246 cache entry
+names are shared between the old and new bake, at 128 cells and again at 192), though the sequence of events is the same
+in stills at the same instants, with the floats in different places as two bakes of a chaotic splash differ. The cause
+was the cloth (cloth.shell m3a.12): at the end of a macro step an implicitly coupled sheet went on from the binary32 state
+it offers to the liquid's linear copy, except when that time was an output frame, where it went on unrounded, so which
+macro ends were frames changed the run. Fixed in m3a.13 (2026-12-02): the sheet rounds at every macro end, and a coupled
+liquid + cloth group at a fixed macro step now gives the same bytes at 30 and 60 frames per second
+(`LiquidClothCouplingTest` O; `LiquidRigidTest` F shows that the liquid with owned rigid bodies already did; on the
+first 0.23 s of this scene's proof, 8 frames at 30 and 16 at 60 frames per second, every 30-fps cache entry of the water,
+the awning and the floats is also in the 60-fps cache, against 1 or 2 per member before the fix). The numbers in this
+section were measured before the fix. Bake (192 cells, the solvers' default thread counts, as the scene
+no longer pins them: `liquid.mac` uses min(16, hardware threads), 16 on the 16-core machine; shared machine): **4,183 s**
+wall, **3.28 GB** RSS, 5,656 steps, 1 clamped face, sheet rotation stretch up to 0.028%, linearisation correction up to
+0.011%, barrier holes 0, no warning; the pour added 24.27 L, the drain removed **4.61 L**, liquid volume 69.30 L (target
+69.30 L); the 121-frame bake's figures are in "Final" above. Proof (128/21 x 18
 cells): 1,086 s, 3,425 steps (old proof: 3,394), no clamped faces, rotation stretch 0.01%. Animation: 241 frames at
 1920 x 1080, 64 spp, `temporal_filter smooth` (the method of `cascade_1080.mp4`), 34,445 s (9 h 34 min) on a shared machine
 (old, 121 frames: 17,368 s), 1.82 GB RSS, every frame read from the cache, `rendered/showcase/cascade/final_1080_slowmo/`,
@@ -510,7 +535,7 @@ silk is a deeper saffron (warp 1.0 0.50 0.08, weft 1.0 0.72 0.22); PNG exposure 
 left of centre, ring and the pennant's top in frame; the look-at and `fov` were 0.95 and 54 until the pennant was lengthened to 0.68 m, whose top, 2.22 m at its highest in the
 animation, then left the picture: the shift and the wider `fov` keep the top 5% of the height below the edge with the ring as far from the bottom as before). Tried and dropped: an omni light at the flame tip (a bright ball in the
 medium), an omni light in front (a second hard pennant shadow beside the first), a camera-side moon (flat). Still not done: the pennant is small and about 0.5 m above
-the flame tip, which the fixed rod height and strip size leave. Renders (same method, caches of `hearth8-scratch/cache10`): stills 14 min each (256 spp, 1920 x 1080), animation 1 h 35 min;
+the flame tip, which the fixed rod height and strip size leave. Renders (same method, from that bake's scratch caches): stills 14 min each (256 spp, 1920 x 1080), animation 1 h 35 min;
 the previous look is in `rendered/showcase/hearth/final_look1/` and `movies/previous/hearth_1080_look1.mp4`.
 The paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
 
@@ -585,7 +610,7 @@ relative to the room's gas (the default would count the air twice). Proof bakes 
 shared with other work, no renders): `unveiling` 31 x 31, 56 s, 0.18 GB, 1 step halving, none unconverged; after the hem
 leaves the orb the silk swings to 10.8 degrees past hanging, then -2.2, -3.5, +2.4 (settles); `conjurer` 31 x 31,
 191 s, 0.23 GB, no halving, the canopy centre's bounce after 1 s 0.78-0.88 m, from 2 s within 0.79-0.84 m; `hearth`
-pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; `cascade` 272 s, 1.0 GB, the awning no
+pennant 13 x 25 against the existing proof fire cache, 4.5 s, no halving; the rain-staged `cascade` (then named `monsoon`) 272 s, 1.0 GB, the awning no
 halving, rotation stretch up to 0.38%; `honey` 903 s, 0.65 GB, the linen no halving, rotation stretch up to 0.089%.
 No warnings. A stiffer charmeuse (stretch 1600 / 1200 N/m) failed `unveiling`'s gathered start in its first Newton
 solve, so the record keeps silk-lightweight's stretch and shear. Final re-bake (2026-11-28/29): `conjurer`, `honey` and
@@ -626,7 +651,7 @@ final bake fails** (Newton residual 10.2 m/s^2 at frame 3 of 151), so its final,
    **Open (assessed by the M9 engine agent, 2026-11-27; [proposal §5](SIMULATION_IN_RISE_PROPOSAL.md)):** not contained;
    needs a second load input on `rigid.bodies` (the liquid already feeds `body_load`), the cloth's collider contact
    inside the liquid's linearised copy of the cloth, and implicit cloth-body iteration beside an owned exchange (the
-   group refuses sub-iterations there). `cascade`'s 862 barrier holes were the check misjudging faces a sagging sheet
+   group refuses sub-iterations there). The 862 barrier holes of the rain-staged `cascade` (then named `monsoon`) were the check misjudging faces a sagging sheet
    crosses twice, not holes (the check was fixed with the inflow sources; it now reports 0).
 
 ## Set dressing (2026-11-30)
@@ -696,8 +721,8 @@ frames (`<scene>_denoisedNNNN.png`) in `rendered/showcase/<scene>/final/anim/` a
 |---|---|---|---|---|---|---|
 | `unveiling` | `silk-charmeuse` 0.14 kg/m², default air (C_d 1.2), gathered, 61 × 61, 151 frames (m3a.10; m3a.8: 370 s, 13 halvings; m3a.9 failed at frame 3) | 753 s | 0.57 GB | 16 halvings, none unconverged, 102 block-Jacobi fallbacks, no warning | frame 85, 10 min (shared) | 151 frames, 49 min (shared) |
 | `conjurer` | `silk-charmeuse`, default air, 61 × 61, 91 frames (m3a.9) | 471 s | 0.66 GB | no halving, none unconverged | frame 22, 9 min 37 s | 91 frames, 28 min (temporal filter) |
-| `tide` | 128 cells, 121 frames (cache kept; re-rendered 2026-11-28) | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 11 min | 121 frames, 57 min (temporal filter) |
-| `cascade` | rain staging (then `monsoon`): 128 cells, awning 41 × 35, default air, 121 frames (m3a.9); the 192-cell pour is in its section | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
+| `tide` | earlier round: 128 cells, 121 frames at 30 per s (cache kept; re-rendered 2026-11-28); the 241-frame slow motion (2,502 s, 1.52 GB) is in its section | 3,106 s | 4.97 GB | no warning, no clamped faces; rim drain 0.21 L | frame 10, 11 min | 121 frames, 57 min (temporal filter) |
+| `cascade` | earlier round, the rain staging (then `monsoon`): 128 cells, awning 41 × 35, default air, 121 frames (m3a.9); the 192-cell pour is in its section | 1,577 s | 2.54 GB | rotation 0.95%, linearisation 0.45%, holes 0 | frame 75, 8 min 13 s | 121 frames, 34 min (temporal filter) |
 | `honey` | 96 cells, linen 33 × 33 at 1.0 kg/m², default air, 151 frames (m3a.9) | 3,174 s | 1.17 GB | rotation 0.15%, linearisation 0.16% (the 128-cell bake warned at 1.8%: not shipped) | frame 70, 8 min | 151 frames, 45 min (temporal filter) |
 | `hearth` | fire tier 8, window 2.5-6.5 s, 65 frames (sustained pilot); pennant 19 × 31 at 60 Hz | 5,688 s (fire, Metal) + 54 s | 2.94 GB | fire: no retries; pennant: no halving, none unconverged; clearance to 1000 K gas 0.142 m min | frame 48, 256 spp, 16 min | 96 frames, 1920 × 1080, 16 spp, 1 h 38 min |
 

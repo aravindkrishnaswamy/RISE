@@ -28,8 +28,8 @@ RISE ASCII SCENE 7
 #   Time:           4 s simulated, 241 frames (60 per s), played at 30 fps: 2x slow motion, 8 s.            #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
 #                   simulation_showcase.sh proof substitutes the proof value.                               #
-#   Bake/render:    scripts/simulation_showcase.sh proof|final cascade   (docs/SIMULATION_SHOWCASE.md)       #
-#   showcase:       hero 150 frames 30 60 90 220                                                            #
+#   Bake/render:    scripts/simulation_showcase.sh proof|final cascade   (docs/SIMULATION_SHOWCASE.md)      #
+#   showcase:       hero 150 frames 30 60 90 220 playback 30                                                #
 #                                                                                                           #
 #############################################################################################################
 

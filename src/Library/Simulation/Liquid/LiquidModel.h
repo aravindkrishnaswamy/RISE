@@ -341,6 +341,8 @@ public:
 	bool Points(PointsFrame& frame, std::string& error) const;
 
 	Pool* ThreadPool() const { return pool_.get(); }
+	//! Tests only: the scratch pool (to poison its free arrays between steps).
+	Scratch& ScratchForTests() const { return scratch_; }
 	//! m7l: per face the sheets close (SheetFaces order), the liquid fraction of the segment between its
 	//! two cells that moves with the sheet (the face mass's theta; 0 where neither cell is wet).
 	void SheetFaceTheta(std::vector<double>& theta) const;

@@ -34,6 +34,8 @@
 #include "../src/Library/Simulation/SimulationGroup.h"
 #include "../src/Library/Simulation/SimulationParameterSchema.h"
 #include "../src/Library/Simulation/SimulationTransform.h"
+#include <algorithm>
+#include <limits>
 #include <random>
 
 // ============================================================================
@@ -554,6 +556,76 @@ void ViscosityAndSurfaceTension()
 		"the repeated macro step is identical (m7c)");
 }
 
+// ---------------------------------------------------------------- I
+
+// Above the parallel gates: 36^3 cells (46,656; the whole-grid loops run in parallel from 32,768 cells,
+// the row loops in chunks of 16,384 faces), viscosity, surface tension and a dynamic body: 1 and 8
+// threads publish the same bytes.  A streamed checkpoint in the middle of the second segment (more than
+// 65,536 particles: the particle stream in several chunks) restored and continued equals the run.
+void AboveTheGates()
+{
+	std::printf("I: above the parallel gates (36^3 cells), checkpoint of more than 65,536 particles\n");
+	std::string error;
+	V::Members m = Physics();
+	for (auto& e : m) {
+		if (e.first == "frames") e.second = V::Unsigned(3);
+		else if (e.first == "domain_size") e.second = Vec(0.36, 0.36, 0.36);
+		else if (e.first == "resolution") e.second = V::Unsigned(36);
+		else if (e.first == "liquid")
+			e.second = V::ArrayValue({V::MapValue({{"type", V::String("box")}, {"min", Vec(-1, -1, -1)}, {"max", Vec(0.2, 0.16, 1)}})});
+		else if (e.first == "bodies")
+			e.second = V::ArrayValue({V::MapValue({{"name", V::String("ball")}, {"shape", V::String("sphere")}, {"radius", V::Float(0.04)},
+				{"motion", V::String("dynamic")}, {"density", V::Float(500)}, {"position", Vec(0.27, 0.1, 0.18)}})});
+	}
+	m.emplace_back("publish_particles", V::Bool(true));
+	std::vector<DigestSink> runs(2);
+	const unsigned threads[2] = {1, 8};
+	for (int r = 0; r < 2; ++r) {
+		const double t0 = Seconds();
+		auto s = Make();
+		SolverDescription d;
+		Check(s->Configure(With(m, "threads", V::Unsigned(threads[r])), EmptySceneInputs(), d, error) && s->Start(error) &&
+			RunAll(*s, runs[std::size_t(r)], error), "run above the gates with " + std::to_string(threads[r]) + " threads", error);
+		std::printf("  %u thread(s): %.1f s\n", threads[r], Seconds() - t0);
+	}
+	std::size_t particles[2] = {0, 0};
+	for (int f = 0; f < 2; ++f) {
+		PointsFrame p;
+		const auto it = runs[1].payloads.find({f, "particles"});
+		if (it != runs[1].payloads.end() && DecodePoints(*it->second, budget, p, error)) particles[f] = p.Count();
+	}
+	std::printf("  %zu, %zu particles at frames 0, 1\n", particles[0], particles[1]);
+	Check(runs[0].digests.size() == 9 && runs[0].digests == runs[1].digests,
+		"1 and 8 threads publish identical frames above the parallel gates (viscosity, surface tension, a body)");
+	Check(particles[0] > 65536 && particles[1] > 65536, "the run carries more than one checkpoint chunk of particles");
+	// The streamed checkpoint mid-segment, restored into a new instance, continued.
+	auto a = Make();
+	SolverDescription d;
+	DigestSink first;
+	AdvanceResult r;
+	Check(a->Configure(With(m, "threads", V::Unsigned(8)), EmptySceneInputs(), d, error) && a->Start(error) &&
+		a->Advance(AdvanceRequest{}, first, nullptr, nullptr, r, error) && a->Advance(AdvanceRequest{}, first, nullptr, nullptr, r, error),
+		"the first two frames", error);
+	class StopAfter final : public IProgress {
+	public:
+		int calls = 0;
+		bool Report(double, double, const std::string&) override { return ++calls < 2; }
+	} stop;
+	Check(a->Advance(AdvanceRequest{}, first, nullptr, &stop, r, error) && r.status == AdvanceResult::Status::Stopped, "stopped mid-segment", error);
+	MemoryCheckpointSink sink;
+	Check(a->CheckpointTo(sink, error), "streamed checkpoint", error);
+	auto b = Make();
+	SolverDescription d2;
+	MemoryCheckpointSource source(sink.bytes);
+	Check(b->Configure(With(m, "threads", V::Unsigned(8)), EmptySceneInputs(), d2, error) && b->RestoreFrom(source, error), "streamed restore", error);
+	DigestSink rest;
+	Check(RunAll(*b, rest, error), "finish after restore", error);
+	auto merged = first.digests;
+	for (const auto& e : rest.digests) merged[e.first] = e.second;
+	std::printf("  streamed checkpoint %zu bytes\n", sink.bytes.size());
+	Check(merged == runs[1].digests, "a checkpoint of more than 65,536 particles restored and continued equals the uninterrupted run");
+}
+
 // ---------------------------------------------------------------- G
 
 int Worker(const std::vector<std::string>& args, std::string* output = nullptr)
@@ -626,6 +698,7 @@ int Run()
 	StopRestore(Map(Small()), "with marker particles (the default)");
 	MacroAndRollback();
 	ViscosityAndSurfaceTension();
+	AboveTheGates();
 	WorkerHost(RISE::TestSupport::ScratchRunDir("rise_liquid_solver_", "worker"));
 	std::printf("%s (%d failures, %.1f s)\n", failures ? "FAILED" : "PASSED", failures, Seconds() - t0);
 	return failures ? 1 : 0;
@@ -1188,6 +1261,81 @@ void SolverLevel()
 }
 }
 
+// ---------------------------------------------------------------- F
+
+// The scratch pool (LiquidGrid.h): a taken array holds exactly what was asked for.  A model whose pool's
+// free arrays are filled with NaN (doubles, points) and 0xA5 bytes (bytes, integers) before every step, and
+// which is given spare poisoned arrays of other sizes, computes the bytes of a fresh model, over rain whose
+// particle count and liquid region (the multigrid's active cells) change from step to step.
+void ScratchPoison()
+{
+	std::printf("F: scratch pool poisoned between steps\n");
+	std::string error;
+	const double h = 0.3/20;
+	LiquidSetup s = Tank(20, 20, 20, h, {{-0.15, 0, -0.15}});
+	s.liquid.push_back(Fill(0.03));
+	LiquidSource r;
+	r.name = "rain";
+	r.type = LiquidSource::Type::Box;
+	r.center = {{0, 0.25, 0}};
+	r.half = {{0.1, 0.02, 0.1}};
+	r.direction = {{0, -1, 0}};
+	r.speed = 1.5;
+	r.dropsX = r.dropsZ = 3;
+	r.dropRadius = 0.03;
+	r.dropPeriod = 0.05;
+	r.end = 0.25;
+	s.sources.push_back(r);
+	LiquidModel fresh, poisoned;
+	if (!fresh.Initialize(s, Options(), 4, error) || !poisoned.Initialize(s, Options(), 4, error)) { Check(false, "scratch models", error); return; }
+	const double nan = std::numeric_limits<double>::quiet_NaN();
+	std::int32_t a5;
+	std::memset(&a5, 0xA5, sizeof a5);
+	auto poison = [&]() {
+		Scratch& x = poisoned.ScratchForTests();
+		x.doubles.Poison(nan);
+		x.bytes.Poison(0xA5);
+		x.ints.Poison(a5);
+		x.points.Poison(V3{{nan, nan, nan}});
+	};
+	{
+		// Spare arrays of other sizes, so the pool hands out arrays a fresh one would not have.
+		Scratch& x = poisoned.ScratchForTests();
+		for (std::size_t n : {std::size_t(7), std::size_t(1000), std::size_t(9261), std::size_t(30000), std::size_t(200000)}) {
+			x.doubles.Give(std::vector<double>(n, nan));
+			x.bytes.Give(std::vector<std::uint8_t>(n, 0xA5));
+			x.ints.Give(std::vector<std::int32_t>(n, a5));
+			x.points.Give(std::vector<V3>(n, V3{{nan, nan, nan}}));
+		}
+	}
+	poison();
+	std::vector<std::size_t> counts;
+	const double T = 0.3;
+	const bool ok = fresh.Run(T, 1.0/60, [&](double, const StepStats&) { counts.push_back(fresh.particles.Particles().size()); }, error) &&
+		poisoned.Run(T, 1.0/60, [&](double, const StepStats&) { poison(); }, error);
+	Check(ok, "scratch runs", error);
+	if (!ok) return;
+	auto same = [](const auto& x, const auto& y) {
+		return x.size() == y.size() && (x.empty() || std::memcmp(x.data(), y.data(), x.size()*sizeof(x[0])) == 0);
+	};
+	bool equal = fresh.steps == poisoned.steps && same(fresh.phi, poisoned.phi);
+	for (int a = 0; a < 3; ++a) equal = equal && same(fresh.u.u[a], poisoned.u.u[a]);
+	const auto& p = fresh.particles.Particles();
+	const auto& q = poisoned.particles.Particles();
+	equal = equal && p.size() == q.size();
+	for (std::size_t k = 0; equal && k < p.size(); ++k)
+		equal = std::memcmp(p[k].x.data(), q[k].x.data(), sizeof(V3)) == 0 && std::memcmp(&p[k].radius, &q[k].radius, sizeof(double)) == 0 &&
+			std::memcmp(&p[k].sign, &q[k].sign, sizeof(double)) == 0 && p[k].id == q[k].id;
+	std::size_t changes = 0;
+	for (std::size_t k = 1; k < counts.size(); ++k) changes += counts[k] != counts[k - 1];
+	const auto range = counts.empty() ? std::make_pair(std::size_t(0), std::size_t(0)) :
+		std::make_pair(*std::min_element(counts.begin(), counts.end()), *std::max_element(counts.begin(), counts.end()));
+	std::printf("  %llu steps; particles %zu to %zu, the count changed in %zu steps\n", (unsigned long long)fresh.steps,
+		range.first, range.second, changes);
+	Check(changes > 3, "the particle count changes from step to step");
+	Check(equal, "a pool poisoned between steps gives the bytes of a fresh one (phi, velocity, particles)");
+}
+
 int Run(int argc, char** argv)
 {
 	const double t0 = Seconds();
@@ -1197,6 +1345,7 @@ int Run(int argc, char** argv)
 	if (only.empty() || only == "C") Rain();
 	if (only.empty() || only == "D") WithBodyAndSheet();
 	if (only.empty() || only == "E") SolverLevel();
+	if (only.empty() || only == "F") ScratchPoison();
 	std::printf("%s (%.1f s)\n", failures ? "FAILED" : "all passed", Seconds() - t0);
 	return failures ? 1 : 0;
 }
@@ -1961,6 +2110,54 @@ void Surface(Pool* pool)
 }
 } // namespace
 
+// LimitedAdvectionStage's zero-region skip against every face evaluated: a field that is bitwise +0
+// except in a few patches (a patch touching each domain boundary, one in the middle), whose advected
+// component holds -0.0, NaN, +0 and tiny values next to large tangential components; every face equal
+// bit for bit, threaded and not.
+void SkipZero(Pool* pool)
+{
+	std::printf("\nZero-region skip of the limited advection stage against the full evaluation\n");
+	Grid g;
+	g.n = {{19, 14, 11}};
+	g.h = 0.01;
+	g.origin = {{0, 0, 0}};
+	MacField u;
+	u.Resize(g);
+	std::mt19937_64 rng(7);
+	std::uniform_real_distribution<double> big(-3, 3);
+	const double nan = std::numeric_limits<double>::quiet_NaN();
+	// Patches (in cells): a corner at the low faces, one at the high faces, one in the middle, a slab on a side.
+	const int patch[4][6] = {{0, 0, 0, 3, 3, 3}, {15, 10, 7, 19, 14, 11}, {8, 6, 4, 11, 8, 6}, {0, 13, 0, 19, 14, 2}};
+	for (int a = 0; a < 3; ++a) {
+		const auto d = g.FaceDims(a);
+		for (const auto& P : patch)
+			for (int k = P[2]; k < std::min(P[5] + (a == 2), d[2]); ++k)
+				for (int j = P[1]; j < std::min(P[4] + (a == 1), d[1]); ++j)
+					for (int i = P[0]; i < std::min(P[3] + (a == 0), d[0]); ++i)
+						u.u[a][std::size_t(i) + std::size_t(d[0])*(std::size_t(j) + std::size_t(d[1])*std::size_t(k))] = big(rng);
+		// The advected component's specials beside the patches and in the zero region.
+		const std::size_t specials[] = {0, 1, std::size_t(d[0]) - 1, u.u[a].size()/2, u.u[a].size() - 1, u.u[a].size() - 2, std::size_t(d[0])*5 + 9};
+		const double values[] = {-0.0, nan, 0.0, -0.0, nan, 1e-300, -1e-300};
+		for (std::size_t s = 0; s < sizeof specials/sizeof specials[0]; ++s) u.u[a][specials[s]] = values[s];
+	}
+	int compared = 0, differ = 0;
+	for (Pool* p : {static_cast<Pool*>(nullptr), pool})
+		for (double dt : {0.002, 0.004}) {
+			MacField skipped, full;
+			LimitedAdvectionStage(g, u, dt, skipped, p, nullptr, true);
+			LimitedAdvectionStage(g, u, dt, full, p, nullptr, false);
+			for (int a = 0; a < 3; ++a) {
+				++compared;
+				if (skipped.u[a].size() != full.u[a].size() ||
+					std::memcmp(skipped.u[a].data(), full.u[a].data(), full.u[a].size()*sizeof(double)) != 0) ++differ;
+			}
+		}
+	std::size_t zero = 0, faces = 0;
+	for (int a = 0; a < 3; ++a) for (double x : u.u[a]) { ++faces; zero += x == 0 && !std::signbit(x); }
+	std::printf("  %zu of %zu faces +0; %d components compared, %d differ\n", zero, faces, compared, differ);
+	Check(differ == 0 && zero > faces/2, "the zero-region skip gives the bytes of the full evaluation (-0.0, NaN, boundary rows)");
+}
+
 int Run(int argc, char** argv)
 {
 	bool extended = false;
@@ -1970,6 +2167,7 @@ int Run(int argc, char** argv)
 	const double t0 = Seconds();
 	std::printf("Liquid validation (%s; 8 threads; results do not depend on the count)\n", extended ? "extended" : "fast tier");
 	Surface(&pool);
+	SkipZero(&pool);
 	Transport(extended, &pool);
 	ReinitSchemes(&pool);
 	Hydrostatic(&pool);

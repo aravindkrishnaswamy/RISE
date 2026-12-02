@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 
 namespace RISE { namespace Simulation { namespace Liquid {
 
@@ -604,7 +605,7 @@ bool PositiveZero(double x)
 }
 } // namespace
 
-void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch)
+void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch, bool skipZero)
 {
 	out.Resize(g);
 	for (int a = 0; a < 3; ++a) {
@@ -641,8 +642,8 @@ void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField
 						lo = std::min(lo, nonzero.v[2*q] - 1);
 						hi = std::max(hi, nonzero.v[2*q + 1] + 1);
 					}
-				lo = std::max(lo, 0);
-				hi = std::min(hi, d[0]);
+				lo = skipZero ? std::max(lo, 0) : 0;
+				hi = skipZero ? std::min(hi, d[0]) : d[0];
 				if (lo >= hi) lo = hi = 0;
 				spans.v[2*r] = lo;
 				spans.v[2*r + 1] = hi;
@@ -901,7 +902,7 @@ bool Project(const Grid& g, const std::vector<double>& phi, const std::array<std
 					if (idx[a] > 0 && fine.w[a][c - strides[a]] > 0 && label[c - strides[a]] < 0) { label[c - strides[a]] = 0; stack.push_back(c - strides[a]); }
 				}
 			}
-			if (!hasDirichlet && couplings.empty()) {
+			if (!hasDirichlet) {
 				std::sort(members.begin(), members.end());
 				singular.push_back(members);
 			}

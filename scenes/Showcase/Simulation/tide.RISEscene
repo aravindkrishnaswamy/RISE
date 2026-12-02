@@ -15,15 +15,15 @@ RISE ASCII SCENE 7
 #   Set:            toy blocks with eased edges, a turned spool, a moulded toy boat (all inside their       #
 #                   bodies' shapes), rippled sand, an oak-and-iron aquarium frame, an oak table (render     #
 #                   only).                                                                                  #
-#   Frame:          y up, metres; the tank's inside is the liquid domain, x -0.4..0.4, z -0.2..0.2, 0.7 m    #
+#   Frame:          y up, metres; the tank's inside is the liquid domain, x -0.4..0.4, z -0.2..0.2, 0.7 m   #
 #                   tall; a sand beach slopes up to the far wall and takes the wave's run-up, and the tank  #
 #                   is open: a drain along the rim (the top 2 cm) removes the thin film that the final grid #
 #                   still sends up the far corner, so nothing collects on the domain's ceiling.             #
 #   Time:           4 s simulated, 241 frames (60 per s), played at 30 fps: 2x slow motion, 8 s.            #
 #   Proof/final:    a value followed by `# proof <value>` is the final setting; scripts/                    #
 #                   simulation_showcase.sh proof substitutes the proof value.                               #
-#   Bake/render:    scripts/simulation_showcase.sh proof|final tide   (docs/SIMULATION_SHOWCASE.md)          #
-#   showcase:       hero 20 frames 0 40 80 220                                                                #
+#   Bake/render:    scripts/simulation_showcase.sh proof|final tide   (docs/SIMULATION_SHOWCASE.md)         #
+#   showcase:       hero 20 frames 0 40 80 220 playback 30                                                  #
 #                                                                                                           #
 #############################################################################################################
 
@@ -138,6 +138,7 @@ simulation_group
 	order			gauss-seidel
 	member_order	water blocks
 	owned			water blocks
+	macro_step		0.016666666666666666
 }
 
 #############################################################################################################

@@ -895,6 +895,59 @@ void Groups()
 		}
 	}
 }
+
+// ---------------------------------------------------------------- F
+
+// Frame-rate invariance: the owned group at a fixed macro step (1/60 s) and 30 and 60 frames per second
+// (the rigid body's substeps per frame halved) publishes the same bytes at the times both output.
+void FrameRate()
+{
+	std::printf("F: frame-rate invariance at a fixed macro step (owned rigid body)\n");
+	const int n = 24;
+	const double ratio = 0.5, T = 0.3, y0 = FloatY(ratio) + 0.015;
+	std::unique_ptr<SimulationGroup> groups[2];
+	const double rates[2] = {30, 60};
+	for (int r = 0; r < 2; ++r) {
+		std::string e;
+		const auto frames = std::uint64_t(std::llround(T*rates[r])) + 1;
+		V::Members liquid = Tank(n, frames);
+		liquid.emplace_back("frame_rate", V::Float(rates[r]));
+		liquid.emplace_back("bodies", V::ArrayValue({Cylinder("float", n, y0, {{"motion", V::String("port")}, {"coupling", V::String("implicit")}})}));
+		V::Members rigid = RigidParams(n, ratio, y0, frames);
+		rigid.emplace_back("frame_rate", V::Float(rates[r]));
+		for (auto& m : rigid) if (m.first == "substeps") m.second = V::Unsigned(r == 0 ? 8 : 4);
+		GroupPolicy p;
+		p.order = ExchangeOrder::GaussSeidel;
+		p.memberOrder = {"pool", "drop"};
+		p.ownedExchanges = {{"pool", {"drop"}}};
+		p.macroStep = 1.0/60;
+		auto g = std::make_unique<SimulationGroup>();
+		const bool ok = g->AddMember("pool", Make(LiquidSolverId), V::MapValue(liquid), e) &&
+			g->AddMember("drop", Make(RigidSolverId), V::MapValue(rigid), e) &&
+			g->Connect({"drop", "body_state", "pool", "body_state"}, e) &&
+			g->Connect({"drop", "body_mass_properties", "pool", "body_mass_properties"}, e) &&
+			g->Connect({"pool", "body_load", "drop", "body_load"}, e) && g->Configure(p, EmptySceneInputs(), e) && g->Start(e);
+		Check(ok, "frame-rate group", e);
+		while (ok && !g->Finished()) if (!g->StepMacro(e)) { Check(false, "frame-rate step", e); break; }
+		if (ok) groups[r] = std::move(g);
+	}
+	if (!groups[0] || !groups[1]) return;
+	for (const char* member : {"pool", "drop"}) {
+		std::map<std::pair<std::int64_t,std::string>,std::string> a, b;
+		for (const auto& en : groups[0]->Snapshot(member)->Entries()) a[{en.index, en.output}] = en.digest;
+		for (const auto& en : groups[1]->Snapshot(member)->Entries()) b[{en.index, en.output}] = en.digest;
+		std::size_t shared = 0, differ = 0;
+		for (const auto& x : a) {
+			const auto y = b.find({2*x.first.first, x.first.second});
+			if (y == b.end()) continue;
+			++shared;
+			differ += y->second != x.second;
+		}
+		std::printf("  %s: %zu frames at 30 Hz, %zu at 60 Hz; %zu shared, %zu differ\n", member, a.size(), b.size(), shared, differ);
+		Check(shared == a.size() && shared >= 10 && differ == 0,
+			std::string("30 and 60 frames per second publish the same bytes at the shared times: ") + member);
+	}
+}
 }
 
 // ---------------------------------------------------------------- m7g probe: a dense sphere settling on the floor
@@ -1086,6 +1139,7 @@ int Run(int argc, char** argv)
 	Determinism();
 	StopRestore();
 	Groups();
+	FrameRate();
 	Collision();
 	std::printf("LiquidRigidTest: %.1f s\n", Seconds() - t0);
 	if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }

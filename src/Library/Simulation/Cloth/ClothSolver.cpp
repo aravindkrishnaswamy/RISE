@@ -89,7 +89,11 @@ constexpr std::size_t CodecBudget = std::size_t(256) << 20;
 // air_model normal, a vacuum and the linear model give m3a.11's frames.  Also m3a.12: stalled kinematic
 // stages relax the cloth to convergence before declaring the motion infeasible, in interactive mode too
 // (its truncated solve could leave the cloth pressed into the barrier; bakes already converged there).
-constexpr const char* SolverVersion = "m3a.12";
+// m3a.13: an implicitly coupled sheet (a partner's linear copy) continues from its binary32 state at the
+// end of every macro step, also when that time is an output frame (m3a.12 rounded only at macro ends that
+// were not frames, so a group at a fixed macro step gave different frames at 30 and 60 frames per second).
+// Only implicitly coupled sheets change; every other run gives m3a.12's frames.
+constexpr const char* SolverVersion = "m3a.13";
 constexpr const char* StateFormat = "cloth.shell.state.v2";
 constexpr const char* LoadPort = "surface_load";
 constexpr const char* StatePort = "surface_state";
@@ -1813,6 +1817,10 @@ bool ClothSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPort
 	if (!macro) held_ = false;
 	bool offered = false;
 	for (;;) {
+		// m3a.13: at the end of a macro step with a partner's linear copy the cloth continues from the binary32
+		// state it offers (OfferState), also when the time is an output frame, whose Publish offers it instead:
+		// m3a.12 rounded only at macro ends that were not frames, so the run depended on the frame rate.
+		if (macro && t_ == request.macroEnd && segN_ == 0 && system_.Linear()) system_.RoundState();
 		while (!finished_ && t_ == OutputTime(next_)) {
 			if (!Publish(next_, t_, sink, ports, error)) return false;
 			offered = true;

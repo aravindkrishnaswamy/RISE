@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace RISE { namespace Simulation { namespace Liquid {
@@ -78,10 +79,10 @@ struct MacField {
 
 //! Arrays kept for reuse.  A step's big temporaries (grid fields, per-particle arrays) are taken
 //! from here and given back, so they are allocated once instead of every step: freed every step,
-//! the allocator kept most of them as cached free blocks (about 0.85 GB late in a 128-cell
-//! cascade bake), the more so as the particle arrays change size from step to step.  A taken
-//! array holds exactly the values asked for (n copies of a value, or a copy of another array),
-//! like a new one; nothing carries over from an earlier use.
+//! the allocator kept most of them as cached free blocks (about 0.85 GB late in a 128-cell bake of
+//! the rain-staged cascade showcase, then named monsoon), the more so as the particle arrays change
+//! size from step to step.  A taken array holds exactly the values asked for (n copies of a
+//! value, or a copy of another array), like a new one; nothing carries over from an earlier use.
 template <class T>
 class ScratchPool {
 public:
@@ -90,6 +91,8 @@ public:
 	//! An empty array with room for n (for code that sizes it itself).
 	std::vector<T> Room(std::size_t n) { return Pick(n); }
 	void Give(std::vector<T>&& v) { if (v.capacity() > 0) free_.push_back(std::move(v)); }
+	//! Tests: every free array filled to its capacity with `value` (which no taken array may show).
+	void Poison(const T& value) { for (auto& v : free_) v.assign(v.capacity(), value); }
 private:
 	// An empty array with room for n: the smallest free one holding n without reallocating (at
 	// most about twice n, so a small request does not hold a big array), else the biggest smaller

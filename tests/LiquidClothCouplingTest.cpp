@@ -71,6 +71,7 @@ struct FlapCase {
 	unsigned liquidThreads = 8, clothThreads = 4;
 	std::vector<std::string> order{"pool", "flap"};
 	bool jacobi = false;
+	double hz = 30;            // both members' frame_rate (output frames per second)
 };
 
 struct FlapResult {
@@ -94,8 +95,8 @@ std::unique_ptr<SimulationGroup> FlapGroup(const FlapCase& c, std::string& error
 
 std::unique_ptr<SimulationGroup> FlapGroupUnstarted(const FlapCase& c, std::string& error)
 {
-	const auto frames = std::uint64_t(std::ceil(c.T*30 - 1e-9)) + 1;
-	V::Members liquid{{"frames", V::Unsigned(frames)}, {"domain_min", Vec(0, 0, 0)}, {"domain_size", Vec(1, 0.6, 0.4)},
+	const auto frames = std::uint64_t(std::ceil(c.T*c.hz - 1e-9)) + 1;
+	V::Members liquid{{"frames", V::Unsigned(frames)}, {"frame_rate", V::Float(c.hz)}, {"domain_min", Vec(0, 0, 0)}, {"domain_size", Vec(1, 0.6, 0.4)},
 		{"resolution", V::Unsigned(std::uint64_t(c.cells))}, {"threads", V::Unsigned(c.liquidThreads)}};
 	if (c.dam)
 		liquid.emplace_back("liquid", V::ArrayValue({V::MapValue({{"type", V::String("box")}, {"min", Vec(-1, -1, -1)}, {"max", Vec(0.3, 0.45 + 1e-4*c.jitter, 2)}})}));
@@ -107,7 +108,7 @@ std::unique_ptr<SimulationGroup> FlapGroupUnstarted(const FlapCase& c, std::stri
 		sheet.emplace_back("response", V::String(c.response));
 	} else if (c.relaxation != 1) sheet.emplace_back("relaxation", V::Float(c.relaxation));
 	liquid.emplace_back("sheets", V::ArrayValue({V::MapValue(sheet)}));
-	V::Members cloth{{"frames", V::Unsigned(frames)}, {"threads", V::Unsigned(c.clothThreads)},
+	V::Members cloth{{"frames", V::Unsigned(frames)}, {"frame_rate", V::Float(c.hz)}, {"threads", V::Unsigned(c.clothThreads)},
 		{"vertices_u", V::Unsigned(std::uint64_t(c.vertices))}, {"vertices_v", V::Unsigned(std::uint64_t(c.vertices))},
 		{"damping", V::Bool(c.damping)}, {"substeps", V::Unsigned(std::uint64_t(c.substeps))}, {"integrator", V::String(c.integrator)},
 		// a vacuum above the liquid: the momentum and frequency audits count gravity and the liquid's load
@@ -1438,6 +1439,40 @@ void Determinism()
 	std::printf("  twins, threads and the group checkpoint compared\n");
 }
 
+// O: frame-rate invariance.  At a fixed macro step what is simulated must not depend on which macro
+// steps end on an output frame: the group at 30 and at 60 frames per second (the cloth's substeps per
+// frame halved, so its nominal step is the same) publishes the same bytes at the times both output.
+// (cloth.shell m3a.12 continued from the binary32 state it offers only at macro ends that were not
+// output frames, so 30 and 60 Hz differed from the first shared frame after t = 0.)
+void FrameRate()
+{
+	std::printf("O: frame-rate invariance at a fixed macro step\n");
+	std::string e;
+	auto run = [&](double hz, int substeps) {
+		FlapCase c;
+		c.cells = 24; c.T = 0.3; c.density = 0.2; c.macro = 1.0/60; c.hz = hz; c.substeps = substeps;
+		auto g = FlapGroup(c, e);
+		Check(g != nullptr, "frame-rate group", e);
+		while (g && !g->Finished()) if (!g->StepMacro(e)) { Check(false, "frame-rate step", e); break; }
+		return g;
+	};
+	auto at30 = run(30, 8), at60 = run(60, 4);
+	if (!at30 || !at60) return;
+	for (const char* m : {"pool", "flap"}) {
+		const auto a = Digests(*at30, m), b = Digests(*at60, m);
+		std::size_t shared = 0, differ = 0;
+		for (const auto& x : a) {
+			const auto y = b.find({2*x.first.first, x.first.second});
+			if (y == b.end()) continue;
+			++shared;
+			differ += y->second != x.second;
+		}
+		std::printf("  %s: %zu frames at 30 Hz, %zu at 60 Hz; %zu shared, %zu differ\n", m, a.size(), b.size(), shared, differ);
+		Check(shared == a.size() && shared >= 10 && differ == 0,
+			std::string("30 and 60 frames per second publish the same bytes at the shared times: ") + m);
+	}
+}
+
 // H: the guards: a macro step a few ulp short of dividing the frame interval runs as fast as
 // the exact one (no sliver segments), and a staggered sheet whose cloth steps first reads the
 // cloth's state at the macro step's start (the bytes of the Jacobi order).
@@ -1808,6 +1843,7 @@ int main()
 	run('N', ThinLayers);
 	run('L', Rotation);
 	run('M', Watertight);
+	run('O', FrameRate);
 	std::printf("LiquidClothCouplingTest: %.1f s\n", Seconds() - t0);
 	if (failures) { std::fprintf(stderr, "%d failure(s)\n", failures); return 1; }
 	std::printf("LiquidClothCouplingTest: all checks passed\n");

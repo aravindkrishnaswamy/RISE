@@ -16,6 +16,11 @@
 #           it off; docs/RENDERING_INTEGRATORS.md "Animation frames"), assembled into <scene>.mp4 when
 #           ffmpeg is installed.
 #
+# The header line `# showcase: hero <n> frames <a b c ...> [playback <fps>]` names the frames; the optional
+# `playback <fps>` is the rate the animation is encoded at (a slow-motion scene sampled at 60 frames per
+# simulated second sets `playback 30` to play at half speed).  Without it the movie plays in real time:
+# (num_frames - 1) / (time_end - time_start) frames per second.
+#
 # Each mode writes its own copy of the scene, rendered/showcase/<scene>/<scene>.<mode>.RISEscene,
 # bakes it with rise_sim and renders it with rise from the same path (the default cache folder of a
 # simulation is keyed by the scene's path, so bake and render must read the same file).  Caches go to
@@ -80,6 +85,7 @@ for scene in $scenes; do
   header=$(grep -m1 '#[[:space:]]*showcase:' $src || true)
   hero=$(print -r -- $header | sed -nE 's/.*hero[[:space:]]+([0-9]+).*/\1/p')
   others=($(print -r -- $header | sed -nE 's/.*frames[[:space:]]+([0-9 ]+).*/\1/p'))
+  playback=$(print -r -- $header | sed -nE 's/.*playback[[:space:]]+([0-9.]+).*/\1/p')
 
   if [[ $step != render ]]; then
     for target in $(bake_targets $work); do
@@ -122,8 +128,11 @@ for scene in $scenes; do
       print "== $scene ($mode): render every frame at ${SHOWCASE_ANIM_WIDTH:-960} x ${SHOWCASE_ANIM_HEIGHT:-540}"
       printf "renderanimation\nquit\n" | $rise $anim > $out_dir/$mode/anim/render_animation.log 2>&1
       grep -E "Total Rasterization Time|rror" $out_dir/$mode/anim/render_animation.log | tail -3 || true
+      # The header's `playback` rate, else real time.
+      rate=${playback:-$(awk '$1=="time_end"{e=$2} $1=="time_start"{s=$2} $1=="num_frames"{n=$2} END{print (n-1)/(e-s)}' $work)}
       if command -v ffmpeg >/dev/null; then
-        ffmpeg -y -loglevel error -framerate $(awk '$1=="time_end"{e=$2} $1=="time_start"{s=$2} $1=="num_frames"{n=$2} END{print (n-1)/(e-s)}' $work) \
+        print "== $scene ($mode): encode at $rate fps"
+        ffmpeg -y -loglevel error -framerate $rate \
           -i $out_dir/$mode/anim/${scene}_denoised%04d.png -c:v libx264 -pix_fmt yuv420p -crf 16 -preset slow \
           -movflags +faststart $out_dir/$mode/$scene.mp4
       else

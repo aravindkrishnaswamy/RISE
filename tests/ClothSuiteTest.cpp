@@ -543,9 +543,9 @@ void Description()
 	const double t0 = Seconds();
 	Check(solver->Configure(Map(SmallNormal()), inputs, d, error), "cloth configures", error);
 	const double first = Seconds() - t0;
-	Check(d.solverId == ClothSolverId && d.version == "m3a.12" && d.cache.outputs.size() == 1 &&
+	Check(d.solverId == ClothSolverId && d.version == "m3a.13" && d.cache.outputs.size() == 1 &&
 		d.cache.outputs[0].name == "surface" && d.cache.outputs[0].type == "mesh.v2" && d.cache.count == 10,
-		"cloth describes one mesh.v2 output (version m3a.12)");
+		"cloth describes one mesh.v2 output (version m3a.13)");
 	const PortDeclaration* offer = nullptr; const PortDeclaration* accept = nullptr;
 	for (const auto& p : d.ports) {
 		if (p.name == "surface_state") offer = &p;
@@ -2477,6 +2477,109 @@ void Drag()
 }
 } // namespace
 
+// The library's cloth sources compile with strict IEEE arithmetic (no contraction, no reassociation) and
+// this file with fast-math: the reference's products and quotients go through volatile temporaries, so
+// each is rounded on its own as in the library (no fused multiply-subtract, no reciprocal).
+#if defined(__clang__) || defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#endif
+double StrictProduct(double a, double b) { volatile double p = a*b; return p; }
+double StrictQuotient(double a, double b) { volatile double q = a/b; return q; }
+#if defined(__clang__) || defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
+
+// The banded factor's blocked loops (two columns and four rows per pass in Factor, four rows in Solve's
+// forward sweep) against the textbook loops (one column and one row at a time, each sum over k ascending):
+// both form every entry as the same serial sum, so the solutions agree bit for bit.  Block half-bandwidths
+// 0-4 and 9 (scalar 2, 5, 8, 11, 14, 29), block counts that are odd, even, below and above the band and not
+// multiples of the four-row blocks, in the identity and the reversed order.
+void BandedBlocks()
+{
+	std::printf("banded Cholesky: blocked loops against the one-row-at-a-time reference\n");
+	std::mt19937_64 rng(20261202);
+	std::uniform_real_distribution<double> jitter(-1, 1);
+	int cases = 0, mismatches = 0;
+	for (std::uint32_t band : {0u, 1u, 2u, 3u, 4u, 9u})
+		for (std::uint32_t nb : {1u, 2u, 3u, 5u, 6u, 7u, 11u, 13u, 31u})
+			for (int reversed = 0; reversed < 2; ++reversed) {
+				std::vector<std::pair<std::uint32_t,std::uint32_t>> pairs;
+				for (std::uint32_t i = 0; i < nb; ++i)
+					for (std::uint32_t j = i + 1; j < nb && j <= i + band; ++j) pairs.emplace_back(i, j);
+				BlockMatrix a;
+				a.Build(nb, pairs);
+				// A symmetric, diagonally dominant matrix: random blocks, their transposes, a heavy diagonal.
+				const std::size_t n = 3*std::size_t(nb);
+				std::vector<double> dense(n*n, 0.0);
+				for (std::uint32_t i = 0; i < nb; ++i)
+					for (std::uint32_t j = i; j < nb && j <= i + band; ++j)
+						for (int r = 0; r < 3; ++r)
+							for (int c = 0; c < 3; ++c) {
+								const std::size_t gi = 3*std::size_t(i) + std::size_t(r), gj = 3*std::size_t(j) + std::size_t(c);
+								if (i == j && c < r) continue;
+								double v = jitter(rng);
+								if (gi == gj) v = 4.0*double(3*band + 3) + v;
+								dense[gi*n + gj] = dense[gj*n + gi] = v;
+							}
+				for (std::uint32_t i = 0; i < nb; ++i)
+					for (std::uint32_t j = 0; j < nb; ++j) {
+						if ((i > j ? i - j : j - i) > band) continue;
+						double* b = a.Block(a.Slot(i, j));
+						for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c)
+							b[3*r + c] = dense[(3*std::size_t(i) + std::size_t(r))*n + 3*std::size_t(j) + std::size_t(c)];
+					}
+				std::vector<std::uint32_t> order(nb);
+				for (std::uint32_t k = 0; k < nb; ++k) order[k] = reversed ? nb - 1 - k : k;
+				std::vector<double> rhs(n), x;
+				for (double& v : rhs) v = jitter(rng);
+				BandedCholesky factor;
+				const bool ok = factor.Factor(a, order);
+				if (ok) factor.Solve(rhs, x);
+				// The reference: the permuted matrix's band, factored and solved one entry at a time.
+				std::vector<std::uint32_t> position(nb);
+				for (std::uint32_t k = 0; k < nb; ++k) position[order[k]] = k;
+				const std::size_t bw = BandedCholesky::Bandwidth(a, order);
+				auto first = [&](std::size_t i) { return i > bw ? i - bw : std::size_t(0); };
+				std::vector<double> L(n*n, 0.0), y(n), z(n);
+				auto P = [&](std::size_t g) { return 3*std::size_t(position[g/3]) + g%3; };
+				for (std::size_t gi = 0; gi < n; ++gi)
+					for (std::size_t gj = 0; gj < n; ++gj)
+						if (P(gj) <= P(gi) && P(gi) - P(gj) <= bw) L[P(gi)*n + P(gj)] = dense[gi*n + gj];
+				bool refOk = true;
+				for (std::size_t c = 0; c < n && refOk; ++c) {
+					double s = L[c*n + c];
+					for (std::size_t k = first(c); k < c; ++k) { const double l = L[c*n + k]; s -= StrictProduct(l, l); }
+					if (!(s > 0)) { refOk = false; break; }
+					L[c*n + c] = std::sqrt(s);
+					for (std::size_t i = c + 1; i <= std::min(n - 1, c + bw); ++i) {
+						double t = L[i*n + c];
+						for (std::size_t k = std::max(first(c), first(i)); k < c; ++k) t -= StrictProduct(L[i*n + k], L[c*n + k]);
+						L[i*n + c] = StrictQuotient(t, L[c*n + c]);
+					}
+				}
+				for (std::size_t g = 0; g < n; ++g) y[P(g)] = rhs[g];
+				for (std::size_t i = 0; i < n; ++i) {
+					double s = y[i];
+					for (std::size_t k = first(i); k < i; ++k) s -= StrictProduct(L[i*n + k], y[k]);
+					y[i] = StrictQuotient(s, L[i*n + i]);
+				}
+				for (std::size_t i = n; i-- > 0;) {
+					double s = y[i];
+					for (std::size_t k = i + 1; k <= std::min(n - 1, i + bw); ++k) s -= StrictProduct(L[k*n + i], y[k]);
+					y[i] = StrictQuotient(s, L[i*n + i]);
+				}
+				for (std::size_t g = 0; g < n; ++g) z[g] = y[P(g)];
+				++cases;
+				if (!ok || !refOk || x.size() != n || std::memcmp(x.data(), z.data(), n*sizeof(double)) != 0) {
+					++mismatches;
+					std::printf("  block band %u, %u blocks%s: %s\n", band, nb, reversed ? " (reversed)" : "",
+						!ok || !refOk ? "factor failed" : "solutions differ");
+				}
+			}
+	std::printf("  %d cases, %d mismatches\n", cases, mismatches);
+	Check(cases > 0 && mismatches == 0, "the blocked banded factor and solve equal the one-row-at-a-time loops bit for bit");
+}
+
 int Run(int argc, char** argv)
 {
 	const bool extended = (argc == 2 && std::strcmp(argv[1], "--extended") == 0) ||
@@ -2484,6 +2587,7 @@ int Run(int argc, char** argv)
 	const double t0 = Seconds();
 	std::printf("Cloth validation (%s)\n", extended ? "extended" : "fast");
 	ElementChecks();
+	BandedBlocks();
 	References();
 	Catenary(extended);
 	Cantilever(extended);
@@ -3141,7 +3245,7 @@ void Solver()
 	const PortDeclaration* load = FindPort(d, "surface_load");
 	// gas_sample version 2 (M2) added the optional turbulence channel to the declaration (the version is unchanged:
 	// no cloth result changes; the declaration is not keyed).
-	Check(d.version == "m3a.12" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
+	Check(d.version == "m3a.13" && air && load && !air->offers && air->codec == "field.v1" && air->output.empty() &&
 		air->domain == load->domain && air->channels.size() == 4 && air->channels[0].name == "density" &&
 		air->channels[0].units == "kg/m^3" && air->channels[1].name == "temperature" && air->channels[1].units == "K" &&
 		air->channels[2].name == "turbulence" && air->channels[2].units == "m^2/s^2" && air->channels[2].components == 1 &&

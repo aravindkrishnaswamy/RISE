@@ -87,8 +87,10 @@ void VelocityAdvectionRate(const Grid& g, const MacField& u, MacField& rate, Poo
 //! neighbourhood (the 3 x 3 x 3 faces around it) holds only +0 comes out +0
 //! whatever its rate (the limit's range is [+0, +0]), so those faces (the
 //! still far field the extrapolation leaves at zero) are set without
-//! evaluating the operator.  Temporaries from `scratch` when given.
-void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch = nullptr);
+//! evaluating the operator (`skipZero` false: every face evaluated, the reference the tests compare
+//! with).  Temporaries from `scratch` when given.
+void LimitedAdvectionStage(const Grid& g, const MacField& u, double dt, MacField& out, Pool* pool, Scratch* scratch = nullptr,
+	bool skipZero = true);
 
 //! A rigid body's degrees of freedom in the pressure solve (LiquidBodies.h
 //! BodyCoupling): Project calls Begin with the active cells once they are

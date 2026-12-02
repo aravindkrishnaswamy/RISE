@@ -809,34 +809,34 @@ bool BandedCholesky::Factor(const BlockMatrix& a, const std::vector<std::uint32_
 		const std::size_t endA = std::min(n_ - 1, a + bw_), endB = std::min(n_ - 1, b + bw_);
 		std::size_t i = b + 1;
 		for (; i + 3 <= endA; i += 4) {
-			double* R[4];          // R[r][-k] = L_(i+r)k
+			double* R[4];          // R[r][b - k] = L_(i+r)k (based at column b, so every index is >= 0)
 			std::size_t from[4];   // the row's first k in column a
 			double ta[4], tb[4];
 			for (int r = 0; r < 4; ++r) {
-				R[r] = L + (i + std::size_t(r))*w + i + std::size_t(r);
+				R[r] = L + (i + std::size_t(r))*w + (i + std::size_t(r) - b);
 				from[r] = std::max(ka, first(i + std::size_t(r)));
-				ta[r] = R[r][-std::ptrdiff_t(a)];
-				tb[r] = R[r][-std::ptrdiff_t(b)];
+				ta[r] = R[r][b-a];
+				tb[r] = R[r][0];
 			}
 			// Leading terms the four rows and two columns do not all have; then the shared ones.
 			const std::size_t shared = std::max(kb, from[3]);
 			for (int r = 0; r < 4; ++r) {
-				for (std::size_t k = from[r]; k < shared; ++k) ta[r] -= R[r][-std::ptrdiff_t(k)]*La[a-k];
-				for (std::size_t k = std::max(kb, from[r]); k < shared; ++k) tb[r] -= R[r][-std::ptrdiff_t(k)]*Lb[b-k];
+				for (std::size_t k = from[r]; k < shared; ++k) ta[r] -= R[r][b-k]*La[a-k];
+				for (std::size_t k = std::max(kb, from[r]); k < shared; ++k) tb[r] -= R[r][b-k]*Lb[b-k];
 			}
 			for (std::size_t k = shared; k < a; ++k) {
 				const double xa = La[a-k], xb = Lb[b-k];
 				for (int r = 0; r < 4; ++r) {
-					const double l = R[r][-std::ptrdiff_t(k)];
+					const double l = R[r][b-k];
 					ta[r] -= l*xa;
 					tb[r] -= l*xb;
 				}
 			}
 			for (int r = 0; r < 4; ++r) {
 				const double lia = ta[r]/la;
-				R[r][-std::ptrdiff_t(a)] = lia;
+				R[r][b-a] = lia;
 				tb[r] -= lia*Lb[b-a];
-				R[r][-std::ptrdiff_t(b)] = tb[r]/lb;
+				R[r][0] = tb[r]/lb;
 			}
 		}
 		for (; i <= endA; ++i) {
