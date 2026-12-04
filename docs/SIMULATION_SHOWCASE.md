@@ -537,6 +537,11 @@ animation, then left the picture: the shift and the wider `fov` keep the top 5% 
 medium), an omni light in front (a second hard pennant shadow beside the first), a camera-side moon (flat). Still not done: the pennant is small and about 0.5 m above
 the flame tip, which the fixed rod height and strip size leave. Renders (same method, from that bake's scratch caches): stills 14 min each (256 spp, 1920 x 1080), animation 1 h 35 min;
 the previous look is in `rendered/showcase/hearth/final_look1/` and `movies/previous/hearth_1080_look1.mp4`.
+**Look pass 3 (2026-12-04; no fire or cloth change; the pennant re-baked under `cloth.shell m3a.13` is byte-identical to the cached one).** "Why no visible black smoke?": the soot column is dark against a dark wall, and a soot
+stain was painted on the brick behind it. Tested: a soft warm wall wash from above (a `rect_light` out of frame, exitance 0.01-0.5) brightens the wall but erases the column
+(the wash is not shadowed by the smoke), and even a bright wall shows no dark column in the camera's line, so the smoke is thin across its width; what shows is its shadow on
+the wall lit by the flame (the flame sits in the column, so the shadow falls behind it). So the stain is removed from the brick painter and the PNG exposure is +10.0 EV (was +9.3):
+the smoke reads as a dark column above and behind the pennant, the flame is not blown out and the room is still fire-lit. It does not show as a dark body between the flame tip and the pennant.
 The paragraph below is the earlier slow-motion cut (kept in `rendered/showcase/hearth/final_slowmo_16fps/` and `movies/hearth_slowmo_16fps.mp4`).
 
 **Final (measured).** Fire tier 8 (69 × 69 × 106), fast mode, window to 2.07 s, 18 frames: **1,698 s** (28 min) of Metal,
@@ -680,7 +685,7 @@ frame of every scene: a render of every 5th frame plus direct distance tests on 
   and walls, sandstone paving, a moulded toy boat, banded floats, and an iron frame for the awning. Its side rails and
   posts stand outside the domain (|z| = 0.27): the bag's water spills over the canvas's side edges out to the domain
   walls, so a rail along the canvas edge stood in water in about 90 frames.
-- `hearth`: limewashed brick (about 2,000 instanced bricks) with soot above the fire, slate flags, a ring of twelve
+- `hearth`: limewashed brick (about 2,000 instanced bricks), slate flags, a ring of twelve
   firestone voussoirs, a turned oak stool with splayed legs and stretchers, wrought-iron arms carrying the pennant rod
   from the wall (0.27 m or more from the pennant in every frame). The fire setup is untouched.
 
