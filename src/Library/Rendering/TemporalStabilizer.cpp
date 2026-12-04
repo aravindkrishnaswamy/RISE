@@ -60,6 +60,14 @@ namespace
 		return Ramp( 1.0f - c, 0.004f, 0.03f );
 	}
 
+	// The guide albedo of a delta (specular / transmissive) first hit:
+	// exactly white in every channel (EvaluateMaterialAOVGuides).
+	inline bool WhiteGuide( const float* a )
+	{
+		return std::fabs( a[0] - 1.0f ) < 1e-4f && std::fabs( a[1] - 1.0f ) < 1e-4f &&
+			std::fabs( a[2] - 1.0f ) < 1e-4f;
+	}
+
 	// In-place 5x5 box filter of a scalar plane; negative entries mark
 	// invalid pixels and poison every window that contains them.
 	void BoxFilter5( std::vector<float>& v, const unsigned int w, const unsigned int h )
@@ -177,14 +185,45 @@ void TemporalStabilizer::BeginFrame(
 			}
 		}
 
+		// Where the guides are blind.  A delta first hit -- a glass pane,
+		// a mirror, a water surface -- reports the guide albedo exactly white
+		// (EvaluateMaterialAOVGuides, the OIDN convention; `oidn_prefilter
+		// fast`, the default, takes the guides at the first hit), so the
+		// guides there stay put while whatever is seen through or in the
+		// surface moves, and the geometry gate cannot close.  Those pixels
+		// (dilated over 3x3, in this frame or the last) get the stricter
+		// colour gate below; without an albedo guide every pixel does.
+		std::vector<unsigned char> blind( n, useAlbedo ? 0 : 1 );
+		if( useAlbedo ) {
+			scratch.assign( n, 0.0f );
+			for( std::size_t p = 0; p < n; ++p ) {
+				if( WhiteGuide( albedo + 3*p ) || WhiteGuide( &prevAlbedo[3*p] ) ) scratch[p] = 1.0f;
+			}
+			for( unsigned int y = 0; y < height_; ++y ) {
+				const unsigned int y0 = y > 0 ? y - 1 : 0;
+				const unsigned int y1 = y + 1 < height_ ? y + 1 : y;
+				for( unsigned int x = 0; x < width_; ++x ) {
+					const unsigned int x0 = x > 0 ? x - 1 : 0;
+					const unsigned int x1 = x + 1 < width_ ? x + 1 : x;
+					unsigned char b = 0;
+					for( unsigned int yy = y0; yy <= y1 && !b; ++yy ) {
+						for( unsigned int xx = x0; xx <= x1; ++xx ) {
+							if( scratch[static_cast<std::size_t>( yy ) * width_ + xx] > 0.0f ) { b = 1; break; }
+						}
+					}
+					blind[static_cast<std::size_t>( y ) * width_ + x] = b;
+				}
+			}
+		}
+
 		// Colour gate: the relative change between the frame's estimate and
 		// the history's output, both box-filtered over 5x5 (the denoiser's
 		// residual is a few pixels wide; a real change -- a shadow edge, a
 		// caustic -- is not averaged away), against a per-pixel tolerance that
 		// follows the measured frame-to-frame noise of that pixel: 2.5 sigma,
-		// between `tolerance` and 4x it.  The noise estimate learns only from
-		// changes the gate accepted (clipped at 1.5x the threshold), so a
-		// persistent real change cannot talk the gate open.
+		// between `tolerance` and 4x it.  The noise estimate learns from the
+		// changes the gate accepted (clipped at 1.5x the threshold); where the
+		// guides are blind, only from changes accepted in full (below).
 		std::vector<float> lumE( n ), lumR( n );
 		for( std::size_t p = 0; p < n; ++p ) {
 			const float le = Luma( estimate + 3*p );
@@ -192,6 +231,60 @@ void TemporalStabilizer::BeginFrame(
 			lumE[p] = std::isfinite( le ) ? std::max( le, 0.0f ) : -1.0f;
 			lumR[p] = std::isfinite( lr ) ? std::max( lr, 0.0f ) : -1.0f;
 		}
+
+		// Neighbourhood test (blind pixels only), per pixel and per channel,
+		// before the boxes blur it away: the history's output must lie within
+		// the range the frame's estimate spans over the pixel's 3x3
+		// neighbourhood, and the estimate within the history's range there.
+		// A surface that slides by a pixel or more leaves the history's value
+		// outside the new range -- its edge was here, now nothing near is
+		// that colour -- while noise and a static texture stay inside it.
+		// This is what removes a moving object's trail where the geometry
+		// gate cannot see the motion: behind a glass pane, in a mirror or a
+		// water surface the guides describe the static delta surface in
+		// front (the box comparison below dilutes a one- or two-pixel edge
+		// five-fold and lets it through).  `outside` is the worst channel's
+		// distance outside the range (linear units), `mid` the pixel's own
+		// luminance scale; -1 marks a non-finite neighbourhood.  Its margin is
+		// `tolerance` itself, not the noise-adapted threshold: the 3x3 range
+		// already absorbs the pixel noise, and the adapted threshold is
+		// highest exactly where things keep moving.
+		std::vector<float> outside( n, 0.0f ), mid( n, 0.0f );
+		for( unsigned int y = 0; y < height_; ++y ) {
+			const unsigned int y0 = y > 0 ? y - 1 : 0;
+			const unsigned int y1 = y + 1 < height_ ? y + 1 : y;
+			for( unsigned int x = 0; x < width_; ++x ) {
+				const unsigned int x0 = x > 0 ? x - 1 : 0;
+				const unsigned int x1 = x + 1 < width_ ? x + 1 : x;
+				const std::size_t p = static_cast<std::size_t>( y ) * width_ + x;
+				if( !blind[p] ) continue;
+				float worst = 0.0f;
+				bool bad = false;
+				for( int c = 0; c < 3 && !bad; ++c ) {
+					float loE = estimate[3*p + c], hiE = loE;
+					float loR = reference[3*p + c], hiR = loR;
+					for( unsigned int yy = y0; yy <= y1; ++yy ) {
+						for( unsigned int xx = x0; xx <= x1; ++xx ) {
+							const std::size_t q = static_cast<std::size_t>( yy ) * width_ + xx;
+							const float e = estimate[3*q + c], r = reference[3*q + c];
+							loE = std::min( loE, e ); hiE = std::max( hiE, e );
+							loR = std::min( loR, r ); hiR = std::max( hiR, r );
+						}
+					}
+					const float e = estimate[3*p + c], r = reference[3*p + c];
+					const float o = std::max( std::max( loE - r, r - hiE ), std::max( loR - e, e - hiR ) );
+					if( !std::isfinite( o ) || !std::isfinite( loE + hiE + loR + hiR ) ) bad = true;
+					else worst = std::max( worst, o );
+				}
+				if( bad || lumE[p] < 0 || lumR[p] < 0 ) {
+					outside[p] = -1.0f;
+				} else {
+					outside[p] = worst;
+					mid[p] = 0.5f * ( lumE[p] + lumR[p] );
+				}
+			}
+		}
+
 		BoxFilter5( lumE, width_, height_ );
 		BoxFilter5( lumR, width_, height_ );
 
@@ -211,15 +304,31 @@ void TemporalStabilizer::BeginFrame(
 		std::size_t open = 0;
 		for( std::size_t p = 0; p < n; ++p ) {
 			float g = gate[p];
-			if( lumE[p] < 0 || lumR[p] < 0 ) {
+			if( lumE[p] < 0 || lumR[p] < 0 || ( blind[p] && outside[p] < 0 ) ) {
 				g = 0.0f;	// a non-finite estimate or history nearby
 			} else {
 				const float d = std::fabs( lumE[p] - lumR[p] ) / ( 0.5f * ( lumE[p] + lumR[p] ) + floorLuma );
 				const float t = std::min( std::max( 2.5f * noise[p], tol ), 4.0f * tol );
-				const float gc = Ramp( d, t, 2.0f * t );
-				if( g > 0.5f && gc > 0.0f ) {
-					const float c = std::min( d, 1.5f * t );
-					noise[p] = std::sqrt( 0.8f * noise[p] * noise[p] + 0.2f * c * c );
+				float gc = Ramp( d, t, 2.0f * t );
+				if( !blind[p] ) {
+					// The geometry gate sees motion here; the colour gate only has
+					// to catch lighting changes, and its threshold may rise with
+					// what it accepted (a sliding satin fold stays steady).
+					if( g > 0.5f && gc > 0.0f ) {
+						const float c = std::min( d, 1.5f * t );
+						noise[p] = std::sqrt( 0.8f * noise[p] * noise[p] + 0.2f * c * c );
+					}
+				} else {
+					// Blind guides: the colour gate is all that sees motion.  The
+					// neighbourhood test applies, and the noise estimate learns
+					// only from changes accepted in full -- learning from the
+					// partly accepted band (clipped at 1.5x, times 2.5) lets
+					// persistent motion ratchet the threshold to its 4x cap.
+					const float gn = Ramp( outside[p] / ( mid[p] + floorLuma ), tol, 2.0f * tol );
+					if( g > 0.5f && d <= t && gn >= 1.0f ) {
+						noise[p] = std::sqrt( 0.8f * noise[p] * noise[p] + 0.2f * d * d );
+					}
+					gc *= gn;
 				}
 				g *= gc;
 			}

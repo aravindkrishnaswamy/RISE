@@ -570,6 +570,28 @@ for fields and for region renders); needs `oidn_denoise`.  Cost: one image pass 
 is deterministic (B2 in `tests/TemporalStabilizerTest.cpp`), `renderanimation N` renders
 frame N without history.
 
+**Blind guides (glass, mirrors, water).**  The guides describe the first surface the camera
+ray hits (`oidn_prefilter fast`, the default), and a delta first hit -- a glass pane, a mirror,
+a water surface -- reports a white albedo and its own normal, which stay put while whatever is
+seen through or in it moves.  There the geometry gate cannot close, and the colour gate alone
+used to let motion into the history: its 5x5 boxes dilute a one- or two-pixel edge five-fold,
+and its noise estimate, learning from partly accepted changes (clipped at 1.5x the threshold,
+times 2.5), ratchets the threshold to its 4x cap wherever something keeps moving.  In `tide`
+(everything in the tank is seen through the front pane) the moving blocks and the falling ball
+left a comb of thin lines and a smear of their top faces at every position their edges had
+held, fading only at the history's 1/8 per frame.  Pixels whose guide is a delta first hit
+(white guide albedo, dilated 3x3, this frame or the last; every pixel when there is no albedo
+guide) therefore get a stricter colour gate: a per-pixel neighbourhood test (in every channel
+the history's output must lie within the range the frame spans over the pixel's 3x3
+neighbourhood, and the frame within the history's, to `temporal_tolerance`; it closes where an
+edge moved by a pixel or more) and a noise estimate that learns only from changes accepted in
+full.  All other pixels keep the gates above unchanged, so a frame with no delta first hit
+renders bit-identically to before (`unveiling` was checked).  Motion behind a delta surface
+slower than about a pixel per frame is still averaged, as a lag of up to `temporal_frames`
+frames rather than a trail.  `oidn_prefilter accurate` takes the guides at the first non-delta
+hit, which lets the geometry gate itself see through glass.  Test: A7 in
+`tests/TemporalStabilizerTest.cpp`.
+
 **Measurements.**  Metric: per-pixel change of the displayed 8-bit luma, as a sigma
 (RMS frame-to-frame difference / sqrt 2), on the silk and on the background separately
 (masks with a 3-px band at edges excluded).  "Static" = one frame rendered repeatedly (pure
@@ -623,7 +645,8 @@ frame (2 h 14 min for 151 frames).
   large uniform surfaces) or when averaged frames should also converge (it trades steadiness
   for an error that falls with the frames averaged).
 - Expect: static surfaces rock steady; slowly moving cloth steady; fast motion (a cloth being
-  pulled away) still shows single-frame noise, which motion masks.
+  pulled away) still shows single-frame noise, which motion masks.  Objects moving behind
+  glass or water render from their own frame once they move a pixel or more per frame.
 
 ### Designed, not built: motion-vector reprojection
 

@@ -21,7 +21,18 @@
 //      over 5x5 boxes, within a tolerance that tracks the pixel's own
 //      measured frame-to-frame noise (2.5 sigma, clamped to
 //      [tolerance, 4 x tolerance]) -- a moving shadow, highlight or
-//      caustic on a static surface closes it.
+//      caustic on a static surface closes it;
+//    - where the guides are blind (a delta first hit: glass, a mirror, a
+//      water surface reports a white guide albedo that stays put while
+//      what is seen through it moves), a stricter colour gate: per pixel
+//      and per channel the history's output must lie within the range
+//      the estimate spans over the 3x3 neighbourhood and vice versa,
+//      within `tolerance` (an edge that moved a pixel or more closes it),
+//      and the noise estimate learns only from changes accepted in full.
+//      Without it the 5x5 boxes let a thin moving edge into the history
+//      and the threshold ratcheted up under persistent motion: a trail of
+//      lines behind objects moving behind glass.  Other pixels are
+//      untouched by this rule.
 //
 //  The accepted history length per pixel is capped (historyFrames), so
 //  a slow change lags by at most that many frames.  There is no

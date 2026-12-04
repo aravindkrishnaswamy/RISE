@@ -14,7 +14,10 @@
 //        neighbourhood (geometry gate + erosion), the rest keep history;
 //     A5 a new sequence serial or a skipped frame starts over;
 //     A6 a non-finite input never leaks into the history of its
-//        neighbours, and the call is bit-deterministic.
+//        neighbours, and the call is bit-deterministic;
+//     A7 a block sliding behind a static glass pane (guides that never
+//        change) leaves no trail of its edges where it has passed, and
+//        the untouched rows still average their noise.
 //  B. End to end through IJob on a small static scene (PT, OIDN):
 //     B1 a still render with the temporal animation_options matches a
 //        plain still (statistically: stills draw libc rand() tile seeds);
@@ -38,6 +41,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -240,6 +244,73 @@ namespace
 			for( size_t k = 0; same && k < o1.size(); ++k ) same = ( o1[k] == o2[k] );
 			Check( finite, "A6 a NaN input does not persist in the history" );
 			Check( same, "A6 bit-deterministic" );
+		}
+
+		// A7: a dark block slides across a grey background behind a static
+		// glass pane.  The guides describe the pane (white albedo, one
+		// normal) in every frame, so only the colour gate can see the
+		// motion.  Where the block has left, the output must be the
+		// background again: no trail of its antialiased edges (the comb of
+		// lines the box-filtered colour gate used to leave), while the rows
+		// it never touched still average their noise.
+		for( const double speed : { 2.6, 4.7 } ) {
+			const unsigned int bw = 64, bh = 16;
+			const size_t bn = size_t( bw ) * bh;
+			const std::vector<float> glassAlbedo( 3 * bn, 1.0f );
+			std::vector<float> glassNormal( 3 * bn, 0.0f );
+			for( size_t p = 0; p < bn; ++p ) glassNormal[3*p+2] = 1.0f;
+			const float bg = 0.5f, block = 0.12f;
+			const double width = 10.0, startX = 50.0;
+			const unsigned int rowTop = 4, rowBottom = 12;		// block rows [rowTop, rowBottom)
+			TemporalStabilizer ts;
+			Lcg rng( 71 );
+			std::vector<char> everCovered( bn, 0 );
+			double worstTrail = 0;
+			std::vector<std::vector<float>> staticIn, staticOut;	// row 0 over the run
+			for( unsigned int f = 0; ; ++f ) {
+				const double left = startX - speed * f;
+				if( left + width < 2.0 ) break;
+				std::vector<float> rgb( 3 * bn );
+				std::vector<char> covered( bn, 0 );
+				for( unsigned int y = 0; y < bh; ++y ) for( unsigned int x = 0; x < bw; ++x ) {
+					const size_t p = size_t( y ) * bw + x;
+					double c = 0;
+					if( y >= rowTop && y < rowBottom ) {
+						c = std::min( double( x + 1 ), left + width ) - std::max( double( x ), left );
+						c = std::min( 1.0, std::max( 0.0, c ) );
+					}
+					covered[p] = c > 0;
+					const float v = float( ( 1.0 - c ) * bg + c * block ) * float( 1.0 + 0.01 * rng.Next() );
+					rgb[3*p] = rgb[3*p+1] = rgb[3*p+2] = v;
+				}
+				staticIn.push_back( std::vector<float>( rgb.begin(), rgb.begin() + 3 * bw ) );
+				ts.BeginFrame( 11, f, bw, bh, rgb.data(), glassAlbedo.data(), glassNormal.data(), settings );
+				ts.Accumulate( rgb.data() );
+				ts.SetReference( rgb.data() );
+				staticOut.push_back( std::vector<float>( rgb.begin(), rgb.begin() + 3 * bw ) );
+				for( size_t p = 0; p < bn; ++p ) {
+					if( !covered[p] && everCovered[p] ) {
+						worstTrail = std::max( worstTrail, double( std::fabs( rgb[3*p] - bg ) ) / bg );
+					}
+					if( covered[p] ) everCovered[p] = 1;
+				}
+			}
+			double varIn = 0, varOut = 0;
+			const size_t frames = staticIn.size();
+			for( size_t k = 0; k < 3 * size_t( bw ); ++k ) {
+				double mi = 0, mo = 0;
+				for( size_t f = 8; f < frames; ++f ) { mi += staticIn[f][k]; mo += staticOut[f][k]; }
+				mi /= double( frames - 8 ); mo /= double( frames - 8 );
+				for( size_t f = 8; f < frames; ++f ) {
+					varIn += ( staticIn[f][k] - mi ) * ( staticIn[f][k] - mi );
+					varOut += ( staticOut[f][k] - mo ) * ( staticOut[f][k] - mo );
+				}
+			}
+			const double ratio = varIn > 0 ? std::sqrt( varOut / varIn ) : 1.0;
+			std::printf( "  A7 block behind glass at %.1f px/frame: worst trail %.3f of the background, static rows std ratio %.3f\n",
+				speed, worstTrail, ratio );
+			Check( worstTrail < 0.05, "A7 a block moving behind a static glass pane leaves no trail" );
+			Check( ratio <= 0.5, "A7 the static rows still average their noise" );
 		}
 	}
 
