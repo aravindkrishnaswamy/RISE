@@ -204,10 +204,19 @@ Per-field ranking (all access-verified by download this session):
   cell, so the record **must** embed a justified published estimation route
   (Růžička–Domalski group additivity, open JPCRD) certified in-record as an
   estimate with bounds.
-- **Wood-volatiles surrogate**: Ritchie et al. 1997 (IAFSS, open)
-  C₃.₄H₆.₂O₂.₅ with Δh_c = 17.7 MJ/kg — the canonical FDS-lineage lumped
-  species; CRECK biomass mechanisms (open GitHub) if a multi-species
-  mixture is ever wanted.
+- **Wood-volatiles surrogate**: Ritchie et al. 1997 (*Fire Safety Science*
+  5:177–188, open) C₃.₄H₆.₂O₂.₅ for Douglas-fir volatiles, with a calculated
+  heat of combustion of 12.6 kJ/g (12.0 kJ/g measured in the cone) and the
+  vapour's specific heat taken as heptane's. (Corrected 2026-12-05: this
+  entry used to give Δh_c = 17.7 MJ/kg. That figure is not in the paper; it
+  is what the oxygen-consumption rule, about 13 MJ per kg O₂, gives for
+  the formula, and it circulates in FDS example inputs.) Current FDS
+  documentation uses other wood-gas formulas (CH₁.₇O₀.₇₄N₀.₀₀₂ at
+  16.4 MJ/kg in the User Guide). CRECK biomass mechanisms (GitHub; the
+  repository carries no licence file) if a multi-species mixture is ever
+  wanted. A mixture of light gases alone (CO, H₂, CH₄, C₂H₄, CO₂, H₂O)
+  with this formula's C:H:O ratio cannot go below about 17.9 MJ/kg, so
+  matching a measured heat of combustion needs a tar species.
 
 **Owner resolution (2026-08-11)**: the open CEA CH₂-increment route above
 replaces the Burcat pentacosane estimate and closes its low-temperature flag.

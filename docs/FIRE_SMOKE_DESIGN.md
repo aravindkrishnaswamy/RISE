@@ -5622,7 +5622,7 @@ medium in Phase C.
    (a) **measured per-fuel properties** — T_AIT (methane 810 K, Zabetakis
    Bulletin 627 Table 4; apparatus-dependent, and Robinson & Smith 1984
    argue experimentally for 873 K, so the record carries the 810–873 K
-   spread) and y_s (methane **0.00**, measured — Köylü/Sivathanu/Faeth
+   spread) and net y_s (methane **0.00**, measured — Köylü/Sivathanu/Faeth
    IAFSS FSS-3 Table 3 report the flames "emitted no soot"; FDS ships no
    per-fuel soot yield at all and its 0.01 input value is a modelling
    convention, not a measurement); (b) **model closure constants with no
@@ -5653,10 +5653,22 @@ medium in Phase C.
    that scales radiance is precisely the drift the pin prevents. Methane's
    drafted record is
    [fire_fuel_methane_v1.draft.json](data/fire_fuel_methane_v1.draft.json).
-   Consequence worth stating: with y_s = 0, a predictive methane flame emits
-   almost no visible thermal continuum — correct physics (methane burns
-   blue), which makes methane an excellent *solver* bring-up fuel and a poor
-   *visual* one until §4.4 chem is enabled.
+   Consequence worth stating: with soot formation off, the modelled methane
+   flame emits almost no visible thermal continuum, which makes methane an
+   excellent *solver* bring-up fuel and a poor *visual* one until §4.4 chem
+   is enabled. That is a property of the zero-formation model, not of real
+   methane fires at this scale (corrected 2026-12-05; this paragraph and the
+   record's `visual_consequence_flagged` text used to say "methane burns
+   blue"). The measured 0.00 is the *net* yield, soot leaving the fire. Soot
+   forms inside a buoyant methane fire of tens of kW and oxidises before it
+   escapes: the NIST 37 cm, 34 kW methane fire has a centreline soot mass
+   fraction rising to about 8e-4 near z = 0.14 m and falling to zero by
+   0.6 m (the profile the r272 fit uses), NIST TN 2162r1 describes only its
+   methanol fire as "purely blue", and McCaffrey (NBSIR 79-1910) calls his
+   natural-gas flame "very luminous". A real fire of this kind is luminous
+   yellow; reproducing that needs in-flame soot that is formed and then
+   consumed (gross formation with oxidation, the opt-in r272/r273 path), not
+   a non-zero net yield.
 6. **(thermochemistry)** Freeze the baseline air plus per-fuel
    `gas_thermochemistry` records required by §3.3 and the carbon/condensed
    `aerosol_thermochemistry` record required by §3.4: source/provenance for every

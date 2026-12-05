@@ -102,7 +102,9 @@ blue base; with soot on it is no longer black. The RGB renders took 5–9 min ag
 - Renders as in `hearth` final: 1920×1080, spectral, 256 spp. These 960×540, 64 spp proofs took 2–3 min per frame on
   8 threads, so expect roughly 30–45 min per frame (extrapolated).
 
-**Not physically methane.** NIST measures no escaping methane soot.
+**Not physically methane.** NIST measures no escaping methane soot. A real methane fire of this size is still luminous
+yellow: soot forms in the flame and burns out before it leaves (NIST's 34 kW methane fire, the profile r272 fits). The
+soot-off flame's blue is the model with no soot formation, not what real methane looks like.
 
 - Yield 0.03 (B) is the r272 least-squares fit, but even B lets about half its soot escape (r272).
 - Yield 0.1 is a surrogate: about three times methane's fitted soot.

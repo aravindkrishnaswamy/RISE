@@ -427,7 +427,7 @@ chemiluminescence, which only the spectral integrator evaluates; soot glows in e
 key light on silk, glass, stool and floor.
 
 **Honesty.** Yield 0.1 is a sooty-fuel look on methane chemistry: about three times methane's fitted soot, and real
-methane makes far less (the smoke column is not methane's). The tall, bright, puffing flame is the certified burner's
+methane lets almost none escape (the smoke column is not methane's; the yellow flame is). The tall, bright, puffing flame is the certified burner's
 **ignition-pilot phase**, fire time 1.0-2.06 s; at about 2.1 s the pilot ends and the flame settles to 0.4-0.5 m, 8-16
 times dimmer (SIMULATION_FIRE_LOOK.md, second section). Since 2026-11-28 the scene holds the pilot on (`pilot_duration 16`) and
 shoots fire time 2.5-6.5 s: the pilot is a non-physical heat input of about 15 kW, half the fire's own, recorded as
