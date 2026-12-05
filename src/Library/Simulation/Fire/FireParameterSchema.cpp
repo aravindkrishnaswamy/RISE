@@ -148,6 +148,11 @@ ParameterSchema Build()
 				"about 15 kW at tier 6, half the fire's own (not from the fuel), that keeps the bright pilot-phase flame; labelled "
 				"SYNTHETIC_NON_PREDICTIVE "
 				"and a different case ID.  Unset = the certified pilot; keyed only when set (legacy " + o.environment + ")";
+		else if (o.parameter == "soot_lsp_prefactor")
+			doc = "Yao/Delichatsios/Beji (2011) Laminar Smoke Point rich-window soot formation prefactor A_f "
+				"(0 < A_f <= 1000 m^3/(kg*s), paired with Lee-Thring-Beer 1962 surface oxidation at d_p = 20 nm; "
+				"docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  Mutually exclusive with methane_soot_yield and "
+				"soot_sheet_oxidation.  Unset = legacy r272 closure; keyed only when set (legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {

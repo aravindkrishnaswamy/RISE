@@ -385,7 +385,8 @@ namespace RISE
 					fuel,fuel,opacity,packets,factor,error,request.workerCount,!inertPlume,
 					MethaneSootRadiativeFractionCapSetting(),MethaneSootSheetOxidationSetting(),0,
 					MethaneSootSelfAbsorptionSetting(),request.shape.nx,request.shape.ny,
-					request.shape.nz,floorRadiation?&floorSources:nullptr))return false;
+					request.shape.nz,floorRadiation?&floorSources:nullptr,
+					MethaneSootLspPrefactorSetting()))return false;
 				// r270: the radiatively adiabatic floor returns its convective flux
 				// to the first gas layer as a frozen energy dose, q/dz, before the
 				// expansion target is derived from the packet.

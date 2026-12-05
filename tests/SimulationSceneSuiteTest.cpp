@@ -759,10 +759,9 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 2 && !completed.Find("backend") &&
-		!completed.Find("pilot_duration"),
-		"completion states every schema parameter but backend (keyed only as cpu) and pilot_duration (keyed only "
-		"when set)", error);
+		completed.GetMap().size() == schema.parameters.size() - 3 && !completed.Find("backend") &&
+		!completed.Find("pilot_duration") && !completed.Find("soot_lsp_prefactor"),
+		"completion states every schema parameter but backend (keyed only as cpu) and keyed-only-when-set options", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
 		completed.Find("pool_diameter_m") && completed.Find("pool_diameter_m")->GetFloat() == 0.3,

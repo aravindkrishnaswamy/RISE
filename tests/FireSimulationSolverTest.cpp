@@ -6092,6 +6092,205 @@ int main()
 				unitSelfApplied,unitDepositApplied,ledgerResidual(unitDeposit));
 			Check(unitDepositOK,
 				"r273 deposit: the hot cell loses more, the cooler soot cell gains, the domain loss stays near the escaping emission and the ledger closes");
+			// Phase 1a LSP rich-window formation + Lee-Thring-Beer surface oxidation closure.
+			Check(ParseMethaneSootLspPrefactor(0)==-1.0&&
+				ParseMethaneSootLspPrefactor("0.68")==0.68&&
+				ParseMethaneSootLspPrefactor("1000")==1000.0&&
+				std::isnan(ParseMethaneSootLspPrefactor("0"))&&
+				std::isnan(ParseMethaneSootLspPrefactor("-1"))&&
+				std::isnan(ParseMethaneSootLspPrefactor("1000.1"))&&
+				std::isnan(ParseMethaneSootLspPrefactor(""))&&
+				std::isnan(ParseMethaneSootLspPrefactor("abc")),
+				"LSP soot prefactor parser accepts (0, 1000], treats unset as -1 and fails closed on malformed values");
+			// Build states strictly on RISE's certified elemental affine manifold (unburned + burnedFraction*primary - sootExtent*sootOx).
+			auto manifoldState=[&](const double z,const double T,const double burnFracOfO2,
+				const double sootFracOfCO2,
+				const FireStateProducerPrecision prec=FireStateProducerPrecision::Binary64){
+				std::array<double,MethaneSpeciesCount> mass={};
+				for(std::size_t s=0;s<MethaneSpeciesCount;++s)
+					mass[s]=(1.0-z)*fuel.AmbientMassFractions()[s]+z*fuel.InjectedMassFractions()[s];
+				const double maxFuelBurn=std::min(mass[MethaneCH4],
+					mass[MethaneO2]/fuel.StoichiometricOxygenKGPerKGFuel());
+				const double reacted=burnFracOfO2*maxFuelBurn;
+				for(std::size_t s=0;s<MethaneSpeciesCount;++s)
+					mass[s]+=reacted*fuel.PrimaryReactionDelta()[s];
+				const double carbonExtent=sootFracOfCO2*mass[MethaneCO2]/fuel.SootCO2KGPerKGCarbon();
+				for(std::size_t s=0;s<MethaneSpeciesCount;++s)
+					mass[s]-=carbonExtent*fuel.SootOxidationDelta()[s];
+				MethaneCellState st=StateAtTemperature(mass,z,T,thermochemistry);
+				st.producerPrecision=prec;
+				return st;
+			};
+			const double yO2Inf=fuel.AmbientMassFractions()[MethaneO2];
+			const double zSt=yO2Inf/(yO2Inf+fuel.StoichiometricOxygenKGPerKGFuel());
+			const MethaneCellState lspLean=manifoldState(0.8*zSt,1450.0,0.0,0.0);
+			const MethaneCellState lspBelowWin=manifoldState(1.4*zSt,1450.0,0.0,0.0);
+			const MethaneCellState lspCore=manifoldState(2.1*zSt,1450.0,0.5,0.0);
+			const MethaneCellState lspAboveWin=manifoldState(3.0*zSt,1450.0,0.0,0.0);
+			const MethaneCellState lspCold=manifoldState(2.1*zSt,950.0,0.5,0.0);
+			Check(EvaluateMethaneSootLspFormationRateKGPerM3S(lspLean,fuel,0.68)==0.0&&
+				EvaluateMethaneSootLspFormationRateKGPerM3S(lspBelowWin,fuel,0.68)==0.0&&
+				EvaluateMethaneSootLspFormationRateKGPerM3S(lspCore,fuel,0.68)>0.0&&
+				EvaluateMethaneSootLspFormationRateKGPerM3S(lspAboveWin,fuel,0.68)==0.0&&
+				EvaluateMethaneSootLspFormationRateKGPerM3S(lspCold,fuel,0.68)==0.0,
+				"Yao-Delichatsios LSP formation is strictly confined to the hot rich window (1.5..2.8 Z_st, T>1000 K)");
+			const MethaneCellState ltb1500=manifoldState(0.5*zSt,1500.0,0.8,0.1);
+			const MethaneCellState ltb1300=manifoldState(0.5*zSt,1300.0,0.8,0.1);
+			const MethaneCellState ltb1100=manifoldState(0.5*zSt,1100.0,0.8,0.1);
+			const double k1500=EvaluateMethaneSootLtbOxidationRatePerS(ltb1500,fuel);
+			const double k1300=EvaluateMethaneSootLtbOxidationRatePerS(ltb1300,fuel);
+			const double k1100=EvaluateMethaneSootLtbOxidationRatePerS(ltb1100,fuel);
+			Check(k1500>k1300&&k1300>k1100&&k1100>0.0&&k1500/k1300>6.0&&k1500/k1100>50.0,
+				"Lee-Thring-Beer surface oxidation is smooth, monotone in T and strongly quenched by ~200 K radiative cooling");
+			MethaneReactionStep lspStep=sootStep;
+			lspStep.deltaTimeS=0.0016;lspStep.mixingTimeS=0.04;
+			lspStep.primaryEligible=true;lspStep.sootOxidationEnabled=true;
+			MethaneSourcePacket lspCorePkt,lspIneligiblePkt,lspStarvedPkt,lspOxOnlyPkt;
+			MethaneCellState lspCoreEnd,lspStarvedEnd,lspOxEnd;
+			MethaneReactionStep lspIneligibleStep=lspStep;lspIneligibleStep.primaryEligible=false;
+			// Starvation stress: 99% O2 burned + 10% CO2 held as soot on the exact manifold, with A_f=500.
+			const MethaneCellState lspStarved=manifoldState(2.1*zSt,1450.0,0.99,0.10);
+			const bool lspPacketsBuilt=
+				BuildMethaneReactionPacket(lspCore,fuel,lspStep,lspCorePkt,&error,&lspCoreEnd,-1.0,0.68)&&
+				BuildMethaneReactionPacket(lspCore,fuel,lspIneligibleStep,lspIneligiblePkt,&error,0,-1.0,0.68)&&
+				BuildMethaneReactionPacket(lspStarved,fuel,lspStep,lspStarvedPkt,&error,&lspStarvedEnd,-1.0,500.0)&&
+				BuildMethaneReactionPacket(ltb1500,fuel,lspIneligibleStep,lspOxOnlyPkt,&error,&lspOxEnd,-1.0,0.68);
+			auto checkLspPacket=[&](const MethaneCellState& st,const MethaneReactionStep& rs,
+				const MethaneSourcePacket& p){
+				double mass=0.0;for(const double d:p.constituentDelta)mass+=d;
+				const double expectedE=p.reactedFuelKGPerM3*fuel.LowerHeatingValueJPerKG()+
+					(p.oxidizedCarbonKGPerM3-p.grossCarbonFormedKGPerM3)*fuel.SootHeatReleaseJPerKGCarbon();
+				const double eRatio=std::fabs(p.sensibleEnergyDeltaJPerM3-expectedE)/
+					std::max(1.0,std::fabs(st.sensibleEnergyJPerM3)+std::fabs(expectedE));
+				std::string lerr;
+				const bool ok=std::fabs(mass)<1.0e-14&&MaximumElementResidual(fuel,p.constituentDelta)<1.0e-14&&
+					eRatio<1.0e-14&&p.constituentDelta[MethaneCO2]>=-1.0e-16&&
+					ValidateFrozenMethaneSourcePacketLedger(st,rs,fuel,p,&lerr);
+				if(!ok)std::printf("LSP packet check fail: mass=%.3e elem=%.3e eRatio=%.3e dCO2=%.3e ledger=%s\n",
+					mass,MaximumElementResidual(fuel,p.constituentDelta),eRatio,p.constituentDelta[MethaneCO2],lerr.c_str());
+				return ok;
+			};
+			if(!lspPacketsBuilt)std::printf("LSP build fail: %s\n",error.c_str());
+			Check(lspPacketsBuilt&&
+				lspCorePkt.grossCarbonFormedKGPerM3>0.0&&lspCorePkt.oxidizedCarbonKGPerM3==0.0&&
+				lspCoreEnd.constituent[MethaneCarbon]>0.0&&
+				lspIneligiblePkt.grossCarbonFormedKGPerM3==0.0&&
+				lspStarvedPkt.grossCarbonFormedKGPerM3>0.0&&lspStarvedPkt.oxidizedCarbonKGPerM3>0.0&&
+				lspStarvedEnd.constituent[MethaneCH4]>=-1.0e-15&&lspStarvedEnd.constituent[MethaneO2]>=-1.0e-15&&
+				lspStarvedEnd.constituent[MethaneCarbon]>=-1.0e-15&&
+				lspOxOnlyPkt.grossCarbonFormedKGPerM3==0.0&&lspOxOnlyPkt.oxidizedCarbonKGPerM3>0.0&&
+				checkLspPacket(lspCore,lspStep,lspCorePkt)&&
+				checkLspPacket(lspStarved,lspStep,lspStarvedPkt)&&
+				checkLspPacket(ltb1500,lspIneligibleStep,lspOxOnlyPkt),
+				"LSP formation and LTB oxidation conserve mass, elements, O2, non-negative CO2 and energy under normal and starved conditions");
+			// Grid pass with six-flux soot deposit + Binary32 certificate + fail-closed guards.
+			const std::vector<MethaneCellState> lspGrid={
+				manifoldState(2.1*zSt,1450.0,0.5,0.05,FireStateProducerPrecision::Binary32),
+				manifoldState(0.5*zSt,1500.0,0.8,0.10,FireStateProducerPrecision::Binary32)};
+			const std::vector<MethaneReactionStep> lspGridSteps={lspStep,lspStep};
+			std::vector<MethaneSourcePacket> lspGridOut,lspBadOut;
+			RadiationEscapeFactor lspGridFactor,lspBadFactor;
+			const bool lspGridBuilt=BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,
+				300.0,600.0,chi,false,fuel,thermochemistry,opacity,lspGridOut,lspGridFactor,&error,1u,true,
+				0.45,0,0,2,2u,1u,1u,nullptr,0.68);
+			Check(lspGridBuilt&&
+				lspGridOut[0].grossCarbonFormedKGPerM3>0.0&&lspGridOut[1].grossCarbonFormedKGPerM3==0.0&&
+				lspGridOut[1].oxidizedCarbonKGPerM3>0.0&&
+				!BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspBadOut,lspBadFactor,0,1u,true,0.45,1,0,2,2u,1u,1u,nullptr,0.68)&&
+				!BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspBadOut,lspBadFactor,0,1u,true,-1.0,0,0,0,0u,0u,0u,nullptr,0.0)&&
+				!BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspBadOut,lspBadFactor,0,1u,true,-1.0,0,0,0,0u,0u,0u,nullptr,
+					std::numeric_limits<double>::quiet_NaN()),
+				"LSP grid pass closes Binary32 ledger with six-flux self-absorption and fails closed on invalid or conflicting settings");
+			// Shared oxygen limiter: the starved packet's three demands exceed the oxygen left, so it
+			// takes all of it (and no more) while primary combustion, formation and oxidation all keep a share.
+			const double starvedO2=lspStarved.constituent[MethaneO2];
+			const double lspCarbonFraction=fuel.PrimaryReactionDelta()[MethaneCO2]/fuel.SootCO2KGPerKGCarbon();
+			const double starvedPrimary=lspStarvedPkt.reactedFuelKGPerM3-
+				lspStarvedPkt.grossCarbonFormedKGPerM3/lspCarbonFraction;
+			const bool lspOxygenShared=lspPacketsBuilt&&
+				std::fabs(-lspStarvedPkt.constituentDelta[MethaneO2]-starvedO2)<=1.0e-12*starvedO2&&
+				starvedPrimary>1.0e-3*lspStarvedPkt.reactedFuelKGPerM3&&
+				lspStarvedPkt.grossCarbonFormedKGPerM3<starvedO2/
+					(fuel.StoichiometricOxygenKGPerKGFuel()/lspCarbonFraction-fuel.SootOxygenKGPerKGCarbon());
+			if(!lspOxygenShared)std::printf("LSP oxygen share: dO2=%.17g O2=%.17g primary=%.17g reacted=%.17g formed=%.17g\n",
+				lspStarvedPkt.constituentDelta[MethaneO2],starvedO2,starvedPrimary,
+				lspStarvedPkt.reactedFuelKGPerM3,lspStarvedPkt.grossCarbonFormedKGPerM3);
+			Check(lspOxygenShared,
+				"LSP shared oxygen limiter: an oxygen-short cell spends exactly its oxygen across primary, formation and oxidation");
+			// Shared fuel limiter: an unburned cell at the lean edge of the window with a long step and
+			// A_f=1000 asks for more fuel than it holds.  It reacts all of its fuel and no more;
+			// fuel, oxygen and CO2 stay non-negative and the ledger closes.
+			const MethaneCellState lspFuelShort=manifoldState(1.6*zSt,1050.0,0.0,0.0);
+			MethaneReactionStep lspLongStep=lspStep;lspLongStep.deltaTimeS=0.02;
+			MethaneSourcePacket lspFuelShortPkt;MethaneCellState lspFuelShortEnd;
+			const bool lspFuelShortBuilt=BuildMethaneReactionPacket(lspFuelShort,fuel,lspLongStep,
+				lspFuelShortPkt,&error,&lspFuelShortEnd,-1.0,1000.0);
+			const double fuelShortCH4=lspFuelShort.constituent[MethaneCH4];
+			const bool lspFuelShared=lspFuelShortBuilt&&
+				lspFuelShortPkt.grossCarbonFormedKGPerM3>0.0&&
+				lspFuelShortPkt.reactedFuelKGPerM3<=fuelShortCH4*(1.0+1.0e-12)&&
+				lspFuelShortPkt.reactedFuelKGPerM3>=fuelShortCH4*(1.0-1.0e-12)&&
+				lspFuelShortPkt.grossCarbonFormedKGPerM3/lspCarbonFraction<=
+					lspFuelShortPkt.reactedFuelKGPerM3*(1.0+1.0e-12)&&
+				lspFuelShortEnd.constituent[MethaneCH4]>=-1.0e-15&&
+				lspFuelShortEnd.constituent[MethaneO2]>=-1.0e-15&&
+				lspFuelShortEnd.constituent[MethaneCO2]>=-1.0e-15&&
+				lspFuelShortEnd.temperatureK<fuel.TemperatureMaxK()&&
+				checkLspPacket(lspFuelShort,lspLongStep,lspFuelShortPkt);
+			if(!lspFuelShared)std::printf("LSP fuel share: built=%d error=%s reacted=%.17g fuel=%.17g formed=%.17g endT=%.17g\n",
+				lspFuelShortBuilt?1:0,error.c_str(),lspFuelShortPkt.reactedFuelKGPerM3,fuelShortCH4,
+				lspFuelShortPkt.grossCarbonFormedKGPerM3,lspFuelShortEnd.temperatureK);
+			Check(lspFuelShared,
+				"LSP shared fuel limiter: a fuel-short cell reacts exactly the fuel it holds and its ledger closes");
+			// Temperature-ceiling bisection (extent < 1): a ceiling halfway up the full packet's
+			// temperature rise scales primary, formation and oxidation by one extent.
+			MethaneReactionStep lspCappedStep=lspStep;
+			lspCappedStep.maximumAcceptedTemperatureK=
+				0.5*(lspCore.temperatureK+lspCoreEnd.temperatureK);
+			MethaneSourcePacket lspCappedPkt;MethaneCellState lspCappedEnd;
+			const bool lspCappedBuilt=lspPacketsBuilt&&lspCoreEnd.temperatureK>lspCore.temperatureK&&
+				BuildMethaneReactionPacket(lspCore,fuel,lspCappedStep,lspCappedPkt,&error,&lspCappedEnd,-1.0,0.68);
+			const double fullFormedShare=lspCorePkt.grossCarbonFormedKGPerM3/lspCorePkt.reactedFuelKGPerM3;
+			const bool lspBisected=lspCappedBuilt&&
+				lspCappedPkt.reactedFuelKGPerM3>0.0&&
+				lspCappedPkt.reactedFuelKGPerM3<lspCorePkt.reactedFuelKGPerM3&&
+				lspCappedPkt.grossCarbonFormedKGPerM3>0.0&&
+				lspCappedPkt.grossCarbonFormedKGPerM3<lspCorePkt.grossCarbonFormedKGPerM3&&
+				std::fabs(lspCappedPkt.grossCarbonFormedKGPerM3/lspCappedPkt.reactedFuelKGPerM3-
+					fullFormedShare)<=1.0e-12*fullFormedShare&&
+				lspCappedEnd.temperatureK<lspCappedStep.maximumAcceptedTemperatureK&&
+				checkLspPacket(lspCore,lspCappedStep,lspCappedPkt);
+			if(!lspBisected)std::printf("LSP bisection: built=%d error=%s reacted=%.17g/%.17g formed=%.17g/%.17g endT=%.17g cap=%.17g\n",
+				lspCappedBuilt?1:0,error.c_str(),lspCappedPkt.reactedFuelKGPerM3,lspCorePkt.reactedFuelKGPerM3,
+				lspCappedPkt.grossCarbonFormedKGPerM3,lspCorePkt.grossCarbonFormedKGPerM3,
+				lspCappedEnd.temperatureK,lspCappedStep.maximumAcceptedTemperatureK);
+			Check(lspBisected,
+				"LSP packet under the temperature ceiling keeps its formed share at a reduced extent and its ledger closes");
+			// Soot radiation modes: formation and oxidation are decided before radiation, so the
+			// reaction ledger entries are the same with soot radiation off, optically thin (0),
+			// self-absorbed (1) and deposited (2).
+			std::vector<MethaneSourcePacket> lspNoRad,lspThin,lspSelf;
+			RadiationEscapeFactor lspModeFactor;
+			const bool lspModesBuilt=lspGridBuilt&&
+				BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspNoRad,lspModeFactor,&error,1u,true,-1.0,0,0,0,0u,0u,0u,nullptr,0.68)&&
+				BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspThin,lspModeFactor,&error,1u,true,0.45,0,0,0,2u,1u,1u,nullptr,0.68)&&
+				BuildFrozenMethaneSourcePackets(lspGrid,lspGridSteps,unitVolumes,300.0,600.0,chi,false,
+					fuel,thermochemistry,opacity,lspSelf,lspModeFactor,&error,1u,true,0.45,0,0,1,2u,1u,1u,nullptr,0.68);
+			bool lspModesAgree=lspModesBuilt;
+			if(lspModesBuilt)for(std::size_t cell=0;cell<lspGrid.size();++cell)
+				for(const std::vector<MethaneSourcePacket>* mode:{&lspNoRad,&lspThin,&lspSelf})
+					lspModesAgree=lspModesAgree&&
+						(*mode)[cell].reactedFuelKGPerM3==lspGridOut[cell].reactedFuelKGPerM3&&
+						(*mode)[cell].grossCarbonFormedKGPerM3==lspGridOut[cell].grossCarbonFormedKGPerM3&&
+						(*mode)[cell].oxidizedCarbonKGPerM3==lspGridOut[cell].oxidizedCarbonKGPerM3;
+			if(!lspModesAgree)std::printf("LSP radiation modes: built=%d error=%s\n",lspModesBuilt?1:0,error.c_str());
+			Check(lspModesAgree,
+				"LSP formation and oxidation are identical with soot radiation off and in self-absorption modes 0, 1 and 2");
 	}
 	RadiationEscapeFactor previewUnderOpaque,overflowBetaEscape;
 	Check(ComputeRadiationEscapeFactor(2.0,100.0,1.0,{0.5},{1.0},false,

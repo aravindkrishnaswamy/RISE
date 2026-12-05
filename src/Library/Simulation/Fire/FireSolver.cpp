@@ -92,6 +92,7 @@ bool PositiveCap(const std::string& t) { double x; return ParseDouble(t,x) && !s
 bool UnitInterval(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1.0; }
 bool OpenUnit(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<1.0; }
 bool SootYield(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.5; }
+bool SootLspPrefactor(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1000.0; }
 // The sustained pilot only lengthens the pilot (FireCase::SustainedPilotMaximumMultiplier).
 bool PilotDuration(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>1.0 && x<=16.0; }
 bool NonNegativeFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>=0.0f; }
@@ -129,6 +130,7 @@ const std::vector<OptionSpec>& Options()
 		{"soot_radiative_fraction_cap","RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP",Kind::Text,0,"",UnitInterval},
 		{"soot_sheet_oxidation","RISE_FIRE_SOOT_SHEET_OXIDATION",Kind::Flag,0,"",nullptr},
 		{"soot_self_absorption","RISE_FIRE_SOOT_SELF_ABSORPTION",Kind::Level,2,"",nullptr},
+		{"soot_lsp_prefactor","RISE_FIRE_SOOT_LSP_PREFACTOR",Kind::Text,0,"",SootLspPrefactor},
 		{"scalar_vreman_cv","RISE_FIRE_SCALAR_VREMAN_CV",Kind::Text,0,"",NonNegativeFloat},
 		{"fct_alpha","RISE_FIRE_FCT_ALPHA_ONE",Kind::Text,0,"",ZeroOrOne},
 		{"scalar_slope","RISE_FIRE_SCALAR_SLOPE",Kind::Text,0,"",ScalarSlope},
@@ -655,6 +657,17 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	sustainedPilot_=!pilotDuration.empty();
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
+	const std::string sootLsp=option("soot_lsp_prefactor").GetText();
+	if (!sootLsp.empty()) {
+		if (option("inert_plume").GetBoolean())
+			return Fail(error,"soot_lsp_prefactor has no effect on the inert plume");
+		if (option("soot_sheet_oxidation").GetBoolean())
+			return Fail(error,"soot_lsp_prefactor cannot be combined with soot_sheet_oxidation");
+		const std::string yieldText=option("methane_soot_yield").GetText();
+		double yieldVal=0.0;
+		if (!yieldText.empty() && (!ParseDouble(yieldText,yieldVal) || yieldVal!=0.0))
+			return Fail(error,"soot_lsp_prefactor cannot be combined with nonzero methane_soot_yield");
+	}
 
 	// TRANSITIONAL (M2): the fire library still reads these options from the
 	// process environment, much of it once per process, below this adapter.
@@ -1184,7 +1197,7 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
-	return parameter=="pilot_duration";
+	return parameter=="pilot_duration" || parameter=="soot_lsp_prefactor";
 }
 
 std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()
