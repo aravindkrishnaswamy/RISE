@@ -1,6 +1,6 @@
-# Fire Soot Closure Analysis: LSP Rich-Window Formation & Lee–Thring–Beér Oxidation (Phase 1a → 1b)
+# Fire Soot Closure Analysis: LSP Rich-Window Formation & Lee–Thring–Beér Oxidation (Phase 1a → 1c)
 
-**Status:** Phase 1b implemented and reviewed as opt-in (`soot_lsp_prefactor`, plus keyed-when-set `soot_ltb_mixing_cap` and `soot_ltb_diameter_nm`; unset leaves `fire.methane` v4 bit-identical). Safe to commit as an opt-in; **not yet ready to become the `fire.methane` v5 default**. Settled `3.0 s` coupled tier-8 runs resolve $\mathrm{O}_2$ theft, improve the NIST luminous-zone profile from 7–20× to ~1.8–2.2× in physical $z$, and demonstrate monotone radiative escape-fraction growth (`11.7% → 15.9% → 30.6%`), while grid-convergence across tiers 6/8/10, certified non-fast-mode confirmation, longer $5+\text{ s}$ high-$A_f$ runs, and lineage/case-ID hashing remain required before v5 promotion (§5b).
+**Status:** Phase 1b committed as opt-in (`feeb81ee3`; `soot_lsp_prefactor`, `soot_ltb_mixing_cap`, `soot_ltb_diameter_nm` keyed only when set; unset leaves `fire.methane` v4 bit-identical). **Phase 1c empirical qualification reviewed (§5c):** the empirical gate is cleared to begin `fire.methane` v5 code/contract implementation (lineage hashing, radiative-coupling policy, fuel-record plumbing, stop/resume bit-identity), with tier-dependence caveats and pre-flip notes documented in §5c.
 
 **Related docs:** [FIRE_SMOKE_STATUS.md](FIRE_SMOKE_STATUS.md), [FIRE_SMOKE_DESIGN.md](FIRE_SMOKE_DESIGN.md), [FIRE_SMOKE_SOLVER_SPEC.md](FIRE_SMOKE_SOLVER_SPEC.md).
 
@@ -144,7 +144,7 @@ Physical $z$ is the primary comparison (Heskestad gives RISE a taller flame, $0.
 
 | Arm / Dataset | Scale | `0.02 m` | `0.06 m` | `0.14 m` | `0.20 m` | `0.30 m` | `0.45 m` | `0.60 m` | `0.75 m` |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **NIST TN 2082e2 (measured CH₄)** | physical $z$ | `~1.0` | `5.0` | **`8.0`** | **`5.0`** | **`2.0`** | `1.0` | `0.0` | `0.0` |
+| **NIST TN 2082e2 ([CSV](data/fire_r252/soot_nist37_species_source.csv))** | physical $z$ | `2.0` (`1.0` at `1 cm`) | `5.0` | **`8.0`** | **`5.0`** | **`2.0`** | `1.0` | `0.0` | `0.0` |
 | Phase 1a tier-6 (`A_f = 0.68`, uncapped) | physical $z$ | `5.57` | `4.41` | `1.15` | `0.49` | `0.09` | — | `0.03` | `0.02` |
 | **`t8_m068_mixcap`** ($A_f = 0.68$, $\min(k, 1/\tau)$) | **physical $z$** | `4.45` | **`4.75`** | **`3.57`** | **`2.33`** | **`1.14`** | **`0.45`** | `0.24` | `0.16` |
 | `t8_m068_mixcap` ($A_f = 0.68$, $\min(k, 1/\tau)$) | $z/D$ ref | `4.40` | `4.78` | `4.13` | `3.08` | `1.70` | `0.74` | `0.38` | `0.24` |
@@ -163,23 +163,67 @@ Physical $z$ is the primary comparison (Heskestad gives RISE a taller flame, $0.
 ### Assessment Against the Four Phase 1a Review Findings
 
 1. **$\mathrm{O}_2$ theft and kinetic heat release (P1 #1 — closed):** $\text{CH}_4 + \text{CO}_2 \to 2\,\text{C} + 2\,\text{H}_2\text{O}$ consumes zero $\mathrm{O}_2$ by construction (covered by unit test), releases 53× less heat (`0.647 MJ/kg C`), works in $\mathrm{O}_2$-free rich cores, and distinguishes methane (`0.14%` smoke yield), moderate sooty (`0.98%`), and heavy sooty (`3.26%`) fuels via radiative cooling rather than leaked-$\mathrm{O}_2$ saturation.
-2. **Grid sensitivity of oxidation (P1 #2 — partially addressed, cross-tier test still open):** On tier 8, `mixcap = 1` (`min(k_LTB, 1/tau_mix)`) changes escaping flux by `2.8×` vs uncapped (`0.894` vs `0.321 mg/s`), retains `1.5–1.9×` more luminous-zone soot, and shows `±8%` escaping-flux sensitivity over `d_p = 15–25 nm` in the `0.5–1.5 s` post-branch window (a short-window lower bound). However, all six arms are tier 8 and $\tau_{\text{mix}}$ is itself grid-dependent; coupled tier-6 and tier-10 runs are still needed to measure cross-tier sensitivity directly.
-3. **NIST methane centerline profile (P1 #3 — substantially improved, limits remain):** Over `0.14–0.30 m` in physical $z$, `t8_m068_mixcap` closes the Phase 1a tier-6 deficit from `7–20×` down to **`1.75–2.2×`** (`3.57 / 2.33 / 1.14` vs NIST `8.0 / 5.0 / 2.0 × 10⁻⁴`, with `chi_rad = 0.2124` and `HRR = 32.82 kW`). Remaining limits: the profile is flat over the bottom three cells (`4.38 / 4.78 / 4.69 × 10⁻⁴`, ~4.4× high at `0.02 m` due to `r271` bottom-cell radial inflow across `dx = 3.06 cm`) and peaks near `0.05 m` (~60% of NIST's `8.0` at `0.14 m`) rather than rising to `0.14 m`.
-4. **Radiative smoke-point breakthrough (P1 #4 — demonstrated in escape fraction, nuances noted):** True escaping fraction `flux(1.0 m) / gross_formed` jumps monotonically from **`11.73% → 15.87% → 30.59%`** (`2.61×`, stable from the first `0.5 s` in each arm) as `chi_rad` climbs `0.212 → 0.265 → 0.308` and `Tc(0.3 m)` cools `1383 → 1308 → 1181 K`, with `HRR` holding at `32.82 → 32.48 → 32.00 kW`. Nuances: escaping flux per unit $A_f$ is `1.31 → 0.94 → 1.06 mg/s`, so the full `0.68 → 20` sweep is slightly sub-linear in $A_f$ (`23.7×` flux for `29.4×` $A_f$) while the `6.8 → 20` step is faster than $A_f$ (`3.32×` vs `2.94×`, and `1.93×` faster than gross-formation growth `1.72×`). In addition, `A_f = 20` is still gently drifting by quarter (`18.6 / 21.4 / 22.1 / 22.6 mg/s`), and `Tc(0.1 m) ≈ 1280 K` sits inside the `[1000, 1300 K]` formation ramp, so a longer (`5+ s`) run is needed to confirm final equilibrium and rule out slow drift.
+2. **Grid sensitivity of oxidation (P1 #2 — measured across tiers 6/8/10 in §5c):** On tier 8, `mixcap = 1` (`min(k_LTB, 1/tau_mix)`) changes escaping flux by `2.8×` vs uncapped (`0.894` vs `0.321 mg/s`), retains `1.5–1.9×` more luminous-zone soot, and shows `±8%` escaping-flux sensitivity over `d_p = 15–25 nm` in the `0.5–1.5 s` post-branch window (a short-window lower bound). Cross-tier runs at tiers 6, 8, and 10 are reported in §5c (formation and $\chi_{\text{rad}}$ converge between tiers 8 and 10, while escaping smoke and upper-flame $Y_{\text{soot}}$ remain tier-dependent).
+3. **NIST methane centerline profile (P1 #3 — substantially improved, model-form limits remain):** Verified directly against [soot_nist37_species_source.csv](data/fire_r252/soot_nist37_species_source.csv) (byte-identical to the MaCFP data file; TN 2082e2 itself only plots methane soot in Fig. 12 / Fig. H.7, and the CSV is rounded to `1e-4`, so `2.0` at `0.30 m` spans `1.5–2.5`). Over `0.14–0.30 m` in physical $z$, `t8_m068_mixcap` closes the Phase 1a tier-6 deficit from `7–20×` down to **`1.75–2.2×`** (`3.57 / 2.33 / 1.14` vs NIST `8.0 / 5.0 / 2.0 × 10⁻⁴`, and `3.48 / 2.78 / 1.65` at tier 10, §5c). Remaining known limits: the `2.3×` deficit at NIST's `0.14 m` peak does not close with grid refinement (`3.57 → 3.48`, a model-form limit), the profile is flat over the bottom three cells (`2.2×` NIST `2.0e-4` at `0.02 m` on tier 8, `1.9×` on tier 10), and the peak sits near `0.05–0.06 m` rather than `0.14 m`.
+4. **Radiative smoke-point breakthrough (P1 #4 — demonstrated in escape fraction, extended to `5.5 s` in §5c):** True escaping fraction `flux(1.0 m) / gross_formed` jumps monotonically from **`11.73% → 15.87% → 30.59%`** (`2.61×`, stable from the first `0.5 s` in each arm) as `chi_rad` climbs `0.212 → 0.265 → 0.308` and `Tc(0.3 m)` cools `1383 → 1308 → 1181 K`, with `HRR` holding at `32.82 → 32.48 → 32.00 kW`. Nuances: escaping flux per unit $A_f$ is `1.31 → 0.94 → 1.06 mg/s`, so the full `0.68 → 20` sweep is slightly sub-linear in $A_f$ (`23.7×` flux for `29.4×` $A_f$) while the `6.8 → 20` step is faster than $A_f$ (`3.32×` vs `2.94×`, and `1.93×` faster than gross-formation growth `1.72×`). At `A_f = 20`, `Tc(0.1 m) ≈ 1280 K` sits inside the `[1000, 1300 K]` formation ramp, so the ramp bounds shape that regime; `5.5 s` stability runs confirming flat escaping flux and zero collapse are reported in §5c.
 5. **Spectral path-tracer visual check** (`pathtracing_spectral_rasterizer`, HWSS + OIDN, `16` samples, preview fidelity, `--width 320 --height 480` override on `r273_sooty_showcase.RISEscene.in`, settled frame `110` at `t = 17.34 s`, flame ~`35×90 px`):
    - `A_f = 0.68`: bright yellow-white incandescent flame with a faint bluish base fringe and no visible smoke against the gray wall.
    - `A_f = 6.8`: slightly deeper yellow-orange flame with a barely visible smoke wisp above the tip.
    - `A_f = 20.0`: noticeably cooler orange-red flame topped by a translucent gray smoke column rising the full `3.2 m` domain height.
 
-### Required Before Flipping to the `fire.methane` v5 Default
+### 5c. Phase 1c Qualification Matrix (Cross-Tier 6/8/10 Sensitivity, 5.5 s Stability, and Certified Non-Fast-Mode)
 
-1. Include the active soot closure (prefactor, mixing cap, $d_p$) in the solver version, `sourceInputIdentity_`, and `caseRecordId` so caches and checkpoints cannot silently cross closures.
-2. Run certified non-fast-mode confirmations (`1.646 ms` step cap, floor on) at `A_f = 0.68` and `20.0` over at least a `2 s` settled tail.
-3. Run coupled **tier-6** and **tier-10** arms with Phase 1b to measure cross-tier grid sensitivity directly.
-4. Run longer (`5+ s`) windows at `A_f = 6.8` and `20.0` to settle the slow drift and rule out late radiative collapse.
-5. Decide radiative coupling: either the v5 default enables `soot_radiative_fraction_cap = 0.45` + `soot_self_absorption = 2`, or LSP refuses to run without a radiative cap.
-6. Move the sooting prefactor (and $d_p$) into the fuel record for multi-fuel support (Step 2/3), and guard $r_F\,\text{LHV} - \Delta h_C \ge 0$ per fuel record.
-7. Address or explicitly document the base-cell soot excess (`4.4×` at `0.02 m`) and `0.05 m` peak location in physical $z$, and verify the NIST TN 2082e2 centerline figures directly against the source publication.
+Seven reported qualification arms (each with retained `.log`, `soot_budget.tsv`, VDB frames, and `workers` / `source_step_cap_s` / `fast_mode` / `floor_emissivity` recorded in `result.txt`; zero retries across the seven reported runs; artifacts retained outside git under `r273_poor_burn/lsp_phase1c/`) address the empirical prerequisites from the Phase 1b review.
+
+**Flux measurement method note:** Vertical soot fluxes in Tables 5b-1 through 5c-3 evaluate $\sum_{x,y} c(x,y,z)\,w(x+1,y+1,z+1)\,\Delta x^2$ (matching `tools/fire/r272/soot_flux.cpp`'s `+1` index offset for the frame's cell-registered `velocity` grid). Using an un-offset `c(x,y,z) * w(x,y,z)` product reads 6–16% low depending on tier; an independent control-volume balance (integrated `net_unox` minus inventory change below the plane) agrees with the `+1`-offset fluxes to within 1.5% on every arm.
+
+#### Table 5c-1: Cross-Tier Grid Sensitivity (Tiers 6, 8, and 10; `A_f = 0.68`, `d_p = 20 nm`, `cap = 0.45`, `sa = 2`, `floor = 1`, `3.0 s` runs, settled tail `[1.03–1.06 s, 2.96–3.00 s]`, `32` frames)
+
+| Arm (`dx`) | `mixcap` | `dt_cap` | Wall (min) | Gross formed (mg/s) | Oxidized (mg/s, %) | **`flux(1.0 m)` (mg/s)** | **`flux(1.0 m)` / formed** | `HRR` (kW) | `chi_rad` | `hot_L` (`>1300 K`, L) | $Y_{\text{soot}}$ (phys $z$, $\times 10^{-4}$) at `0.02 / 0.06 / 0.14 / 0.20 / 0.30 / 0.45 m` |
+|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| `t6_m068_mixcap` (`4.08 cm`) | 1 | `inf` | 11.8 | 4.651 | 3.964 (`85.2%`) | 0.686 | `14.75%` | 32.68 | 0.2067 | 4.31 | `3.45 / 2.76 / 1.23 / 0.69 / 0.31 / 0.17` |
+| `t6_m068_uncap` (`4.08 cm`) | 0 | `inf` | 12.4 | 4.783 | 4.568 (`95.5%`) | 0.221 | `4.62%` | 32.67 | 0.2033 | 4.35 | `2.65 / 1.95 / 0.62 / 0.26 / 0.08 / 0.04` |
+| `t8_m068_mixcap` (`3.06 cm`) | 1 | `inf` | 37.4 | 7.620 | 6.715 (`88.1%`) | 0.894 | `11.73%` | 32.82 | 0.2124 | 5.34 | `4.45 / 4.75 / 3.57 / 2.33 / 1.14 / 0.45` |
+| **`t10_m068_mixcap`** (`2.45 cm`) | 1 | `1.646 ms` | 91.1 | **8.192** | 7.451 (`91.0%`) | **0.731** | **`8.92%`** | **33.03** | **0.2141** | 6.19 | **`3.84 / 4.26 / 3.48 / 2.78 / 1.65 / 0.61`** |
+| **NIST TN 2082e2 reference**† | — | — | — | — | `>95%` | `<0.65` | low | 34.5 | 0.20 | — | `2.0 / 5.0 / 8.0 / 5.0 / 2.0 / 1.0` |
+
+*(†In the NIST row, only the centerline $Y_{\text{soot}}$ profile comes from [soot_nist37_species_source.csv](data/fire_r252/soot_nist37_species_source.csv) [MaCFP data release, rounded to `1e-4`; TN 2082e2 only plots methane soot]; the global burnout / `chi_rad` / `34.5 kW` reference values come from NIST TN 2082e2 / TN 2162r1 text.)*
+
+**Cross-tier caveats and findings:**
+- **Formation converges between tiers 8 and 10; escaping smoke and upper-flame profile do not:** Tier 8 → 10 gives `gross_formed` `+7.5%`, `chi_rad` `+0.0017`, and `Y_soot(0.14 m)` `-2.5%`, whereas `flux(1.0 m)` drops `-18%` (`0.894 → 0.731 mg/s`), `Y_soot` at `0.20 / 0.30 / 0.45 m` rises `+19% / +45% / +36%`, escaping fraction falls ~`3 pp` per tier (`14.75% → 11.73% → 8.92%`) without levelling, and the underlying flame's `> 1300 K` volume continues growing (`4.31 → 5.34 → 6.19 L`).
+- **Peak deficit is a model-form limit:** At NIST's peak (`0.14 m`) and `0.06 m`, `Y_soot` moves slightly *down* from tier 8 to tier 10 (`3.57 → 3.48` vs `8.0`, `4.75 → 4.26` vs `5.0`), showing the `2.3×` peak deficit does not respond to grid refinement; only the `0.02 m` base (`4.45 → 3.84` vs `2.0`) and upper-flame `0.20–0.45 m` stations move toward NIST.
+- **Tier 6 differs visibly from tier 8:** Tier 6 forms 39% less soot (`4.65` vs `7.62 mg/s`) and carries `2.9–3.7×` less luminous-zone soot than tier 8 (`mixcap = 1` reduces tier-6/tier-8 luminous-zone spread vs uncapped `3.7–6.1×`, but a v5 default of `A_f = 0.68` will still give visibly tier-dependent smoke/luminance; this must be stated in the v5 contract).
+- **Tier-10 start-state provenance & two failed pre-`r264` probes:** Two initial tier-10 probes (`probe_t10_cap`, `probe_t10_fast`) starting from the older `r237_tier10_full_window.v1` step-6489 checkpoint (`t = 10.47 s`, pre-`r264` numerics; ran at ~84 kW, `chi_rad = 0.048`) failed after 7–8 steps with `projected-Heun resident stage device validation failed` and a production rejection. The reported `t10_m068_mixcap` arm instead resumed from `r262_combined/onset_tier10/final.checkpoint` (`t = 3.0 s`, so its `4.06–6.0 s` tail sits ~`2.2 s` after pilot-off, similar to tier 6's `3.4–5.4 s` window, whereas tier 8 samples `15.7–17.7 s`; no thermal transient appeared in HRR, `chi_rad`, `hot_L`, or `Tc` from the first `0.5 s`, and one stray budget row at `3.06358 s` lies outside the tail). Tier 10 also used the `1.646 ms` step cap while tiers 6 and 8 ran uncapped (bounded to `≤ 3%` by Table 5c-3).
+
+#### Table 5c-2: Long-Window `5.5 s` High-$A_f$ Stability (~16 Puff Cycles, Tier 8, `[2.54 s, 5.48 s]` tail, `48` frames)
+
+| Arm (`mixcap = 1, d_p = 20 nm`) | Wall (min) | Gross formed (mg/s) | Oxidized (mg/s, %) | Net unox (mg/s) | `flux(1.0 / 1.5 m)` (mg/s) | **`flux(1.0 m)` / formed** | `flux(1.0 m)` 1st vs 2nd half (mg/s) | `HRR` (kW) | `chi_rad` | `hot_L` (L) | `Tc(0.1/0.3/0.6 m)` (K) |
+|---|---:|---:|---|---:|---|---:|---|---:|---:|---:|---|
+| **`t8_m680_5s`** ($A_f = 6.8$) | 61.1 | 40.400 | 33.763 (`83.6%`) | 6.637 | `6.732 / 6.615` | **`16.66%`** | `6.776 vs 6.688` (`-1.3%`) | 32.63 | 0.2650 | 4.43 | `1421 / 1299 / 958` |
+| **`t8_m2000_5s`** ($A_f = 20.0$) | 57.8 | 69.540 | 47.029 (`67.6%`) | 22.511 | `22.400 / 22.491` | **`32.21%`** | `22.186 vs 22.615` (`+1.9%`) | 32.01 | 0.3086 | 2.72 | `1297 / 1177 / 861` |
+
+Both high-$A_f$ arms show stationary escaping flux over `[2.54 s, 5.48 s]` (`-1.3%` and `+1.9%` half-to-half), close mass balance (`net_unox` vs `flux(1.5 m)`) to `< 0.2 pp`, and show zero late radiative collapse in `HRR`, `hot_L`, or `Tc` over `5.5 s`. Note that at `A_f = 20`, `chi_rad` (`0.3056 → 0.3131`), formation (`68.6 → 73.1 mg/s`), and inventory (`40.6 → 43.1 mg`) still show mild quarter-to-quarter creep (~`2×` the `A_f = 6.8` quarter noise).
+
+#### Table 5c-3: Certified Non-Fast-Mode Tier-8 Confirmations (`fast_mode` unset, `dt_cap = 1.646 ms`, `floor = 1`, `[1.04 s, 2.98 s]`, `32` frames)
+
+| Arm (`mixcap = 1, d_p = 20 nm`) | Mode / `dt_cap` | Wall (min) | Gross formed (mg/s) | Oxidized (mg/s, %) | `flux(1.0 m)` (mg/s) | **`flux(1.0 m)` / formed** | `HRR` (kW) | `chi_rad` | `hot_L` (L) | $Y_{\text{soot}}$ (phys $z$, $\times 10^{-4}$) at `0.02 / 0.06 / 0.14 / 0.20 / 0.30 m` |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| `t8_m068_mixcap` ($A_f = 0.68$) | fast / `inf` | 37.4 | 7.620 | 6.715 (`88.1%`) | 0.894 | `11.73%` | 32.82 | 0.2124 | 5.34 | `4.45 / 4.75 / 3.57 / 2.33 / 1.14` |
+| **`t8_m068_cert`** ($A_f = 0.68$) | **certified / `1.646 ms`** | 97.4 | **7.505** (`-1.5%`) | **6.602** (`88.0%`) | **0.877** (`-1.9%`) | **`11.69%`** (`-0.04 pp`) | **32.67** | **0.2125** | **5.33** | **`4.44 / 4.68 / 3.56 / 2.47 / 1.15`** |
+| `t8_m2000_mixcap` ($A_f = 20.0$) | fast / `inf` | 33.4 | 69.207 | 46.955 (`67.8%`) | 21.173 | `30.59%` | 32.00 | 0.3080 | 2.75 | `88.51 / 73.93 / 39.32 / 26.65 / 16.42` |
+| **`t8_m2000_cert`** ($A_f = 20.0$) | **certified / `1.646 ms`** | 95.7 | **71.226** (`+2.9%`) | **49.168** (`69.0%`) | **21.037** (`-0.6%`) | **`29.54%`** (`-1.05 pp`) | **31.98** | **0.3107** | **2.77** | **`89.39 / 75.02 / 40.63 / 26.85 / 17.02`** |
+
+Certified non-fast-mode runs (confirmed by `fast_mode unset`, absence of the fast-mode banner, all 1824 accepted steps at `dt = 0.0016462659696117043`, and zero rejections; logs do not print explicit per-step seal lines) reproduce the fast-mode uncapped-CFL results within `0.04–1.05 pp` in escaping fraction, `0.0001–0.0027` in `chi_rad`, `0.06–0.5%` in `HRR`, `0.6–1.9%` in escaping flux, and `1–6%` in centerline $Y_{\text{soot}}(z)$ (`+6%` at `0.20 m` for `A_f = 0.68`).
+
+### Remaining Code / Contract Items Before Flipping to the `fire.methane` v5 Default
+
+The empirical gate is cleared to start v5 code/contract implementation. Required before flipping the default:
+
+1. Include the active soot closure (prefactor, mixing cap, $d_p$, radiative cap, self-absorption) in the solver version (`v5`), `sourceInputIdentity_`, and `caseRecordId` so caches and checkpoints cannot silently cross closures (today all runs share one case ID across $A_f$ values).
+2. Decide and implement radiative coupling policy: either v5 default enables `soot_radiative_fraction_cap = 0.45` + `soot_self_absorption = 2` together with `soot_lsp_prefactor = 0.68`, or LSP refuses to run without a radiative cap.
+3. Move the sooting prefactor (and $d_p$) into the fuel record for multi-fuel support (Step 2/3), and guard $r_F\,\text{LHV} - \Delta h_C \ge 0$ per fuel record.
+4. Document the measured cross-tier soot/luminance dependence (Table 5c-1) explicitly in the v5 solver contract, and (ideally) confirm one tier-10 run from a settled late-window state before the default flips.
+5. Re-pin v5 fixtures (`FireProductionSolverTest`, `SimulationSceneSuiteTest`, `FireSolverTest`) and verify stop/resume bit-identity with LSP active.
 
 ---
 

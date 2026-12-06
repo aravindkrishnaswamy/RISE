@@ -21,7 +21,7 @@ using namespace RISE::FireRun;
 int main(int argc,char** argv){
  if(argc!=5)return 1;
  const std::filesystem::path checkpoint=argv[1],out=argv[2];const double window=std::stod(argv[3]),tier=std::stod(argv[4]);
- if(!(window>0.&&window<=10.)||(tier!=6.&&tier!=8.))return 1;
+ if(!(window>0.&&window<=10.)||(tier!=6.&&tier!=8.&&tier!=10.))return 1;
  const char* origin=std::getenv("RISE_R273_FRAME_ORIGIN_S");
  if(!origin){std::cerr<<"RISE_R273_FRAME_ORIGIN_S is required\n";return 1;}
  if(std::filesystem::exists(out))return 91;
@@ -60,7 +60,8 @@ int main(int argc,char** argv){
  const unsigned workers=FireRunWorkerCount(8u);
  const double stepCap=FireProductionSourceStepCapS(p.maximumProductionSourceStepS);
  std::cerr<<"R275_AB_OPTIONS workers="<<workers<<" source_step_cap_s="<<stepCap<<'\n';
- const auto r=RunFireMethaneDriver(workers,1u,0.,tier==6.?25.156864278900095:25.091040127156969,16.,tier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,p);
+ const double targetS=tier==6.?25.156864278900095:(tier==8.?25.091040127156969:25.05154563611109);
+ const auto r=RunFireMethaneDriver(workers,1u,0.,targetS,16.,tier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,p);
  std::ofstream f(out/"result.txt");f<<std::setprecision(17)<<"succeeded "<<r.succeeded<<"\nerror "<<r.structuredError
   <<"\ncheckpoint "<<checkpoint.string()<<"\nstart_step "<<start.acceptedSteps<<"\nstart_time_s "<<start.simulationTimeS<<"\nend_time_s "<<r.simulatedTimeS
   <<"\nwindow_s "<<window<<"\ntier "<<tier<<"\nworkers "<<workers<<"\nsource_step_cap_s "<<stepCap
