@@ -122,11 +122,17 @@ namespace RISE
 		return true;
 	}
 
-	// Canonical CBOR64 record describing the solid C(gr) soot phase for methane (zero organic yield).
-	RISECBOR64::Bytes AerosolRecord()
+	// Canonical CBOR64 record describing the solid C(gr) soot phase for gaseous fuels (zero organic yield).
+	RISECBOR64::Bytes AerosolRecord(const FireSimulationMethaneRecord& fuel)
 	{
 		RISECBOR64::Bytes bytes; std::string error;
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const bool isMethane = fuel.FuelId().empty() || fuel.FuelId() == "methane";
+		const char* reason = isMethane
+			? "methane_has_no_condensable_organic_stream"
+			: "gaseous_fuel_has_no_condensable_organic_stream";
+		const char* status = isMethane
+			? "preview_methane_zero_yield"
+			: "preview_gas_zero_condensable";
 		Check(RISECBOR64::Encode(RISECBOR64::Value::MapValue({
 			{"carbon_phase",RISECBOR64::Value::MapValue({
 				{"common_T_ref_K",RISECBOR64::Value::Float(fuel.ReferenceTemperatureK())},
@@ -137,11 +143,11 @@ namespace RISE
 			})},
 			{"condensable_stream",RISECBOR64::Value::MapValue({
 				{"kind",RISECBOR64::Value::String("none")},
-				{"reason",RISECBOR64::Value::String("methane_has_no_condensable_organic_stream")}
+				{"reason",RISECBOR64::Value::String(reason)}
 			})},
 			{"record_kind",RISECBOR64::Value::String("fire-aerosol-thermochemistry-v1")},
 			{"schema_version",RISECBOR64::Value::Unsigned(1)},
-			{"status",RISECBOR64::Value::String("preview_methane_zero_yield")},
+			{"status",RISECBOR64::Value::String(status)},
 			{"temperature_domain_K",RISECBOR64::Value::ArrayValue({
 				RISECBOR64::Value::Float(fuel.TemperatureMinK()),
 				RISECBOR64::Value::Float(fuel.TemperatureMaxK())})}
@@ -238,10 +244,15 @@ namespace RISE
 		const std::vector<std::pair<std::string,std::string> >& sequenceFrames,
 		const double authoredCaseDurationS,const double authoredCaseFramesPerS,
 		const bool prescribedProductionBurner,const bool r244LateralDouble,
-		const bool r246TopDouble)
+		const bool r246TopDouble,const std::string& fuelId)
 	{
 		using RISECBOR64::Value;
 		std::string error;
+		const FireSimulationMethaneRecord* pFuelRecord = fuelId.empty()
+			? &FireSimulationMethaneRecord::PhysicalV1()
+			: FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId);
+		if(!pFuelRecord)return {};
+		const FireSimulationMethaneRecord& fuelRecord = *pFuelRecord;
 		RISECBOR64::Bytes build; std::string buildId;
 		Check(CurrentRendererBuildIdentity(build,buildId),
 			"sequence producer embeds the current executable build identity");
@@ -249,16 +260,16 @@ namespace RISE
 		const RISECBOR64::Bytes thermo =
 			FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes();
 		const RISECBOR64::Bytes transport =
-			FireSimulationTransportRecord::OpenV1().RecordBytes();
-		const RISECBOR64::Bytes aerosol = AerosolRecord();
+			FireSimulationTransportRecord::ForFuel(fuelRecord).RecordBytes();
+		const RISECBOR64::Bytes aerosol = AerosolRecord(fuelRecord);
 		const RISECBOR64::Bytes opacity =
 			FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes();
 		const RISECBOR64::Bytes chem = syntheticChem ? SyntheticChemRecord() : ChemNoneRecord();
-		const RISECBOR64::Bytes fuel = FireSimulationMethaneRecord::PhysicalV1().RecordBytes();
+		const RISECBOR64::Bytes fuel = fuelRecord.RecordBytes();
 		const RISECBOR64::Bytes gateEvidenceBytes={'p','h','a','s','e','_','c','_','r','5','3'};
 		const std::string gateEvidenceId=RISECBOR64::SHA256Hex(gateEvidenceBytes);
 		FireCase::AuthoredV1 caseAuthored;
-		caseAuthored.fuelRecordId=FireSimulationMethaneRecord::PhysicalV1().RecordId();
+		caseAuthored.fuelRecordId=fuelRecord.RecordId();
 		caseAuthored.poolDiameterM=casePoolDiameterM;
 		caseAuthored.heatReleaseRateKW=caseHeatReleaseRateKW;
 		caseAuthored.envelope={{0.0,1.0}};
@@ -284,7 +295,7 @@ namespace RISE
 			 RISECBOR64::SHA256Hex(fuel)};
 		if(prescribedProductionBurner)caseReferences.push_back(ProductionBurnerPolicyId());
 		const bool caseBuilt=FireCase::BuildMethaneV1(caseAuthored,
-			FireSimulationMethaneRecord::PhysicalV1(),caseReferences,caseRecord,error);
+			fuelRecord,caseReferences,caseRecord,error);
 		Check(caseBuilt,"test sequence case record derives canonically");
 		Value::Values channels={
 			Channel("carbon","float32","g/m3","frozen_material_advection",{0.0},scalarDimensions,voxelSize),
@@ -389,7 +400,8 @@ namespace RISE
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(
 		const std::filesystem::path& runDirectory,const std::filesystem::path& frameDirectory,
 		const double resolutionTier,const double frameCadenceS,const double targetTimeS,
-		const bool r244LateralDouble,const bool r246TopDouble)
+		const bool r244LateralDouble,const bool r246TopDouble,
+		const double poolDiameterM,const double heatReleaseRateKW,const std::string& fuelId)
 	{
 		if(!PartialTemporalManifestEnabled())return std::function<bool(const SolverFrameValues&,std::uint64_t)>();
 		return [=](const SolverFrameValues& values,const std::uint64_t frameIndex)->bool{
@@ -408,9 +420,9 @@ namespace RISE
 			const std::array<std::uint64_t,3> dimensions={{values.dimensions[0],values.dimensions[1],
 				values.dimensions[2]}};
 			const RISECBOR64::Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,
-				values.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,true,CapstonePoolDiameterM,
-				CapstoneHeatReleaseRateKW,false,0.0,resolutionTier,true,manifestFrames,targetTimeS,
-				1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble);
+				values.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,true,poolDiameterM,
+				heatReleaseRateKW,false,0.0,resolutionTier,true,manifestFrames,targetTimeS,
+				1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,fuelId);
 			if(manifest.empty())return false;
 			FireSequenceManifest verified;std::string error;
 			if(!verified.LoadCanonicalEnvelope(manifest,runDirectory.string(),error)||

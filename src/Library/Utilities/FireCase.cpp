@@ -756,6 +756,9 @@ bool RISE::FireCase::ValidateEnvelopeV1(const RISECBOR64::Bytes& bytes,
 		return Fail(error,"fire case payload is outside schema v1");
 	if(!RISECBOR64::Encode(*payload,output.payloadBytes,&error) ||
 		RISECBOR64::SHA256Hex(output.payloadBytes)!=id->GetText()) return Fail(error,"fire case identity mismatch");
+	if(const Value* authored=payload->Find("authored"))
+		if(const Value* fuelId=authored->Find("fuel_record_id"); fuelId && fuelId->GetType()==Value::Text)
+			output.authored.fuelRecordId=fuelId->GetText();
 	output.envelopeBytes=bytes; output.caseRecordId=id->GetText(); return true;
 }
 

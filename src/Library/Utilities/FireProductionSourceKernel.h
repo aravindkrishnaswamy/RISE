@@ -376,6 +376,19 @@ namespace RISE
 		}
 
 		inline std::vector<std::pair<std::string,double> > ThermochemicalDensities(
+			const MethaneCellState& state,
+			const FireSimulationMethaneRecord& fuel
+			)
+		{
+			std::vector<std::pair<std::string,double> > result;
+			if( fuel.SpeciesOrder().size() != MethaneSpeciesCount ) return result;
+			for( std::size_t index=0; index<MethaneSpeciesCount; ++index ) {
+				result.push_back(std::make_pair(fuel.SpeciesOrder()[index],state.constituent[index]));
+			}
+			return result;
+		}
+
+		inline std::vector<std::pair<std::string,double> > ThermochemicalDensities(
 			const MethaneCellState& state
 			)
 		{
@@ -553,10 +566,8 @@ namespace RISE
 		{
 			if(producerPrecision!=state.producerPrecision)return Fail(error,
 				"fire solver EOS precision metadata mismatch");
-			static const char* names[MethaneCarbon] = {
-				"CH4", "O2", "N2", "CO2", "H2O", "CO"
-			};
-			if( !thermochemistry.IsValid() || !std::isfinite(state.temperatureK) ||
+			if( !thermochemistry.IsValid() || thermochemistry.SpeciesOrder().size() != MethaneSpeciesCount ||
+				!std::isfinite(state.temperatureK) ||
 				state.temperatureK <= 0.0 || !std::isfinite(state.rhoTotalZ) ) return Fail(error,
 				"fire solver EOS state is invalid");
 			std::array<double,MethaneSpeciesCount> lowerEnthalpy,upperEnthalpy;
@@ -572,7 +583,7 @@ namespace RISE
 			if(!PositivePartThermochemicalDensitiesOrdered(state,propertyDensities,error))return false;
 			for( std::size_t species=0; species<MethaneCarbon; ++species ) {
 				const FireThermochemistrySpecies* property =
-					thermochemistry.FindSpecies(names[species]);
+					thermochemistry.FindSpecies(thermochemistry.SpeciesOrder()[species].c_str());
 				if( !property ) return Fail(error,"fire solver EOS lacks a gas species");
 				gasDensity += propertyDensities[species];
 				molarDensityKMolPerM3 += propertyDensities[species]/
@@ -1117,7 +1128,7 @@ namespace RISE
 		// in-flame soot closure. Formation is the exact inverse of the record's
 		// carbon oxidation: formed carbon withholds its CO2, its oxygen and its
 		// oxidation heat from the primary step and returns them when it burns out.
-		inline double MethaneGrossSootYieldKGPerKGFuel(const FireSimulationMethaneRecord& fuel)
+		inline double MethaneGrossSootYieldOverrideKGPerKGFuel()
 		{
 			static const double overrideYield=[](){
 				const char* text=std::getenv("RISE_FIRE_METHANE_SOOT_YIELD");
@@ -1125,7 +1136,12 @@ namespace RISE
 				char* end=0;const double value=std::strtod(text,&end);
 				return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=0.0&&value<=0.5?
 					value:std::numeric_limits<double>::quiet_NaN();}();
-			return overrideYield<0.0?fuel.SootYieldKGPerKGFuel():overrideYield;
+			return overrideYield;
+		}
+		inline double MethaneGrossSootYieldKGPerKGFuel(const FireSimulationMethaneRecord& fuel)
+		{
+			const double overrideYield=MethaneGrossSootYieldOverrideKGPerKGFuel();
+			return overrideYield<0.0?(fuel.FuelId()=="methane"?fuel.SootYieldKGPerKGFuel():0.0):overrideYield;
 		}
 
 		// r273 poor-burn closure (docs/FIRE_SMOKE_STATUS.md). Two opt-ins,
@@ -1547,11 +1563,15 @@ namespace RISE
 			if( primary.size() != MethaneSpeciesCount ) {
 				return Fail(error,"fire solver methane reaction vector has the wrong dimension");
 			}
-			const double sootYield=MethaneGrossSootYieldKGPerKGFuel(fuel);
+			const double sootYieldOverride=MethaneGrossSootYieldOverrideKGPerKGFuel();
+			if(!std::isfinite(sootYieldOverride))
+				return Fail(error,"RISE_FIRE_METHANE_SOOT_YIELD must be a number in 0..0.5");
+			if(useLspSoot && sootYieldOverride > 0.0)
+				return Fail(error,"RISE_FIRE_SOOT_LSP_PREFACTOR cannot be combined with RISE_FIRE_METHANE_SOOT_YIELD");
+			const double sootYield=useLspSoot ? 0.0 :
+				(sootYieldOverride<0.0 ? (fuel.FuelId()=="methane" ? fuel.SootYieldKGPerKGFuel() : 0.0) : sootYieldOverride);
 			if(!std::isfinite(sootYield))
 				return Fail(error,"RISE_FIRE_METHANE_SOOT_YIELD must be a number in 0..0.5");
-			if(useLspSoot && sootYield != 0.0)
-				return Fail(error,"RISE_FIRE_SOOT_LSP_PREFACTOR cannot be combined with RISE_FIRE_METHANE_SOOT_YIELD");
 			double fullReacted = 0.0;
 			double fullPrimary = 0.0;
 			double fullFormed = 0.0;
@@ -1837,7 +1857,8 @@ namespace RISE
 			std::string* error = 0
 			)
 		{
-			static const char* names[MethaneCarbon]={"CH4","O2","N2","CO2","H2O","CO"};
+			if( !thermochemistry.IsValid() || thermochemistry.SpeciesOrder().size() != MethaneSpeciesCount )
+				return Fail(error,"fire solver finite-increment divergence lacks valid fuel record");
 			MethaneCellState state=FromConservativeVector(stateVector,producerPrecision);
 			double temperatureK=0.0;
 			if(!InvertMethaneTemperatureWithinAcceptedEnvelope(state,
@@ -1847,7 +1868,8 @@ namespace RISE
 			if(!PositivePartThermochemicalDensitiesOrdered(state,propertyDensities,error))return false;
 			double molarDensity=0.0;
 			for(std::size_t species=0;species<MethaneCarbon;++species){
-				const FireThermochemistrySpecies* property=thermochemistry.FindSpecies(names[species]);
+				const FireThermochemistrySpecies* property=thermochemistry.FindSpecies(
+					thermochemistry.SpeciesOrder()[species].c_str());
 				if(!property)return Fail(error,"fire solver finite-increment divergence lacks a gas species");
 				molarDensity+=propertyDensities[species]/property->molecularWeightKGPerKMol;
 			}
@@ -2313,12 +2335,12 @@ namespace RISE
 			const FireSimulationMethaneRecord& thermochemistry
 			)
 		{
-			static const char* names[MethaneSpeciesCount] = {
-				"CH4", "O2", "N2", "CO2", "H2O", "CO", "C(gr)"
-			};
+			if( !thermochemistry.IsValid() || thermochemistry.SpeciesOrder().size() != MethaneSpeciesCount )
+				return -1.0;
 			double result = 0.0;
 			for( std::size_t index=0; index<MethaneSpeciesCount; ++index ) {
-				const FireThermochemistrySpecies* species = thermochemistry.FindSpecies(names[index]);
+				const FireThermochemistrySpecies* species = thermochemistry.FindSpecies(
+					thermochemistry.SpeciesOrder()[index].c_str());
 				if( !species ) return -1.0;
 				double speciesLower = std::numeric_limits<double>::infinity();
 				double speciesUpper = 0.0;

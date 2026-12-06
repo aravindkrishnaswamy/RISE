@@ -64,6 +64,7 @@ TRANSPORT_NAMES = ("Ar", "CH4", "CH3OH", "CO", "CO2", "H2O", "N2", "O2")
 FORMULAS = {
     "Ar": {"Ar": 1.0},
     "CH4": {"C": 1.0, "H": 4.0},
+    "C3H8": {"C": 3.0, "H": 8.0},
     "CH3OH": {"C": 1.0, "H": 4.0, "O": 1.0},
     "CO": {"C": 1.0, "O": 1.0},
     "CO2": {"C": 1.0, "O": 2.0},
@@ -80,7 +81,11 @@ FORMULAS = {
 }
 
 METHANE_SPECIES = ("CH4", "O2", "N2", "CO2", "H2O", "CO", "C(gr)")
+PROPANE_SPECIES = ("C3H8", "O2", "N2", "CO2", "H2O", "CO", "C(gr)")
+PROPANE_TRANSPORT_NAMES = TRANSPORT_NAMES + ("C3H8",)
 METHANE_ELEMENTS = ("C", "H", "O", "N")
+PROPANE_DEFAULT_LSP_PREFACTOR = 15.0
+PROPANE_DEFAULT_LTB_DIAMETER_NM = 20.0
 
 
 def sha256(path: Path) -> str:
@@ -201,7 +206,7 @@ def extract_levoglucosan_cp(source: dict) -> dict:
     }
 
 
-def cantera_transport_tables(gri_yaml: Path) -> dict:
+def cantera_transport_table_for(gri_yaml: Path, species_names: tuple[str, ...]) -> dict:
     try:
         import cantera as ct
     except ImportError as exc:
@@ -214,7 +219,7 @@ def cantera_transport_tables(gri_yaml: Path) -> dict:
         raise ValueError(f"pinned GRI phase domain changed to [{gas.min_temp},{gas.max_temp}] K")
     temperatures = [300.0 + 25.0 * index for index in range(109)]
     result = {}
-    for name in TRANSPORT_NAMES:
+    for name in species_names:
         cantera_name = aliases.get(name, name)
         viscosity = []
         conductivity = []
@@ -230,6 +235,39 @@ def cantera_transport_tables(gri_yaml: Path) -> dict:
             "conductivity_interpolation": tabulated_spectrum(temperatures, conductivity),
         }
     return {"cantera_version": ct.__version__, "tables": result}
+
+
+def cantera_transport_tables(gri_yaml: Path) -> dict:
+    return cantera_transport_table_for(gri_yaml, TRANSPORT_NAMES)
+
+
+def extract_propane_source(thermo: Path, gri_yaml: Path, output: Path) -> None:
+    forbidden = "burcat" in str(thermo).lower()
+    if forbidden:
+        raise ValueError("Burcat-derived bytes are license-gated and forbidden")
+    thermo_hash = require_source_digest(thermo, "nasa_cea_thermo")
+    gri_yaml_hash = require_source_digest(gri_yaml, "cantera_gri30_yaml")
+    thermo_lines = thermo.read_text(encoding="ascii").splitlines(keepends=True)
+    snapshot = {
+        "schema_version": 1,
+        "source_kind": "fire_sim_propane_open_source_snapshot",
+        "nasa_cea": {
+            "repository": "https://github.com/nasa/cea",
+            "revision": CEA_REVISION,
+            "license": "Apache-2.0",
+            "thermo_inp_sha256": thermo_hash,
+            "thermochemistry": [parse_thermo(thermo_lines, "C3H8")],
+        },
+        "gri_mech_3": {
+            "cantera_gri30_yaml_sha256": gri_yaml_hash,
+            "cantera_version": "3.1.0",
+            "cantera_source_revision": "v3.1.0",
+            "license": ("Cantera gri30.yaml is BSD-3-Clause; original GRI-Mech "
+                        "transport.dat redistribution terms are not separately stated"),
+            **cantera_transport_table_for(gri_yaml, ("C3H8",)),
+        },
+    }
+    output.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def extract_sources(thermo: Path, transport: Path, thermoml: Path,
@@ -1587,6 +1625,342 @@ def solver_fixture_payloads() -> list[tuple[str, dict]]:
     ]
 
 
+def propane_payload(snapshot: dict, propane_source: dict, constants: dict,
+                    constants_sha256: str) -> dict:
+    common_min, common_max, reference = 300.0, 5000.0, 300.0
+    sources = {entry["name"]: entry
+               for entry in snapshot["nasa_cea"]["thermochemistry"]}
+    for entry in propane_source["nasa_cea"]["thermochemistry"]:
+        sources[entry["name"]] = entry
+    species = [clipped_thermo_species(sources[name], common_min, common_max,
+                                      reference)
+               for name in PROPANE_SPECIES]
+    molecular_weights = {name: fraction(sources[name]["molecular_weight_kg_per_kmol"])
+                         for name in PROPANE_SPECIES}
+    for encoded_species, name in zip(species, PROPANE_SPECIES):
+        encoded_species["molecular_weight_kg_per_kmol"]["exact_rational"] = rational(
+            molecular_weights[name])
+        encoded_species["formation_enthalpy_J_per_kmol_298p15K"]["exact_rational"] = rational(
+            fraction(sources[name]["formation_enthalpy_J_per_kmol_298p15K"]))
+    atomic_weights = {
+        "C": molecular_weights["C(gr)"],
+        "O": molecular_weights["O2"] / 2,
+        "N": molecular_weights["N2"] / 2,
+        "H": (molecular_weights["H2O"] - molecular_weights["O2"] / 2) / 2,
+    }
+    for name in PROPANE_SPECIES:
+        formula_weight = sum(atomic_weights[element] * fraction(count)
+                             for element, count in FORMULAS[name].items())
+        if formula_weight != molecular_weights[name]:
+            raise ValueError(f"NASA formula arithmetic does not reproduce W for {name}")
+    element_matrix = [[atomic_weights[element] * fraction(FORMULAS[name].get(element, 0)) /
+                       molecular_weights[name] for name in PROPANE_SPECIES]
+                      for element in METHANE_ELEMENTS]
+
+    ambient_moles = {"O2": Fraction(21, 100), "N2": Fraction(79, 100)}
+    ambient_mass_total = sum(ambient_moles[name] * molecular_weights[name]
+                             for name in ambient_moles)
+    ambient_mass = [ambient_moles.get(name, Fraction(0)) * molecular_weights[name] /
+                    ambient_mass_total for name in PROPANE_SPECIES]
+    injected_mass = [Fraction(int(name == "C3H8")) for name in PROPANE_SPECIES]
+    ambient_elements = [sum(element_matrix[row][column] * ambient_mass[column]
+                            for column in range(len(PROPANE_SPECIES)))
+                        for row in range(len(METHANE_ELEMENTS))]
+    injected_elements = [sum(element_matrix[row][column] * injected_mass[column]
+                             for column in range(len(PROPANE_SPECIES)))
+                         for row in range(len(METHANE_ELEMENTS))]
+
+    hf = {name: fraction(sources[name]["formation_enthalpy_J_per_kmol_298p15K"])
+          for name in PROPANE_SPECIES}
+    # C3H8 + 5 O2 -> 3 CO2 + 4 H2O
+    reaction_enthalpy = 3 * hf["CO2"] + 4 * hf["H2O"] - hf["C3H8"]
+    if reaction_enthalpy >= 0:
+        raise ValueError("propane source formation enthalpies do not yield exothermic combustion")
+    lhv = -reaction_enthalpy / molecular_weights["C3H8"]
+    stoichiometric_oxygen = 5 * molecular_weights["O2"] / molecular_weights["C3H8"]
+    product_co2 = 3 * molecular_weights["CO2"] / molecular_weights["C3H8"]
+    product_h2o = 4 * molecular_weights["H2O"] / molecular_weights["C3H8"]
+    soot_oxygen = molecular_weights["O2"] / molecular_weights["C(gr)"]
+    soot_product_co2 = molecular_weights["CO2"] / molecular_weights["C(gr)"]
+    soot_heat = -(hf["CO2"] - hf["C(gr)"] - hf["O2"]) / molecular_weights["C(gr)"]
+    if Fraction(1) + stoichiometric_oxygen != product_co2 + product_h2o:
+        raise ValueError("propane primary reaction mass balance failed")
+    lsp_form_heat = (soot_oxygen / stoichiometric_oxygen) * lhv - soot_heat
+    if lsp_form_heat < 0:
+        raise ValueError("propane O2-free soot formation heat guard failed")
+    reaction_delta = [Fraction(-1), -stoichiometric_oxygen, Fraction(0),
+                      product_co2, product_h2o, Fraction(0), Fraction(0)]
+    soot_oxidation_delta = [Fraction(0), -soot_oxygen, Fraction(0),
+                            soot_product_co2, Fraction(0), Fraction(0), Fraction(-1)]
+    for direction in (reaction_delta, soot_oxidation_delta):
+        for row in range(len(METHANE_ELEMENTS)):
+            if sum(element_matrix[row][column] * direction[column]
+                   for column in range(len(PROPANE_SPECIES))) != 0:
+                raise ValueError("propane physical direction element balance failed")
+        if sum(direction, Fraction(0)) != 0:
+            raise ValueError("propane physical direction mass balance failed")
+
+    state_order = ["rho_tot_Z"] + [f"q:{name}" for name in PROPANE_SPECIES]
+    full_reconstruction = [[-(injected_elements[row] - ambient_elements[row])] +
+                           [element_matrix[row][column] - ambient_elements[row]
+                            for column in range(len(PROPANE_SPECIES))]
+                           for row in range(len(METHANE_ELEMENTS))]
+    physical_directions = [
+        {"name": "injected_minus_ambient_stream",
+         "state_delta": [Fraction(1)] +
+                        [injected_mass[index] - ambient_mass[index]
+                         for index in range(len(PROPANE_SPECIES))]},
+        {"name": "primary_combustion",
+         "state_delta": [Fraction(0)] + reaction_delta},
+        {"name": "withheld_soot_complete_oxidation",
+         "state_delta": [Fraction(0)] + soot_oxidation_delta},
+    ]
+    verify_exact_physical_directions(full_reconstruction, physical_directions)
+    reconstruction, reconstruction_rows = maximal_independent_rows(
+        full_reconstruction, list(METHANE_ELEMENTS))
+    if reconstruction_rows != ["C", "H", "O"]:
+        raise ValueError("propane canonical independent element row set changed")
+
+    flux_projection = reconstruction + [[Fraction(0)] +
+                                        [Fraction(1)] * len(PROPANE_SPECIES)]
+    reconstruction_certificate = nullspace_certificate(
+        "conservative_reconstruction_v1", reconstruction_rows, state_order,
+        reconstruction)
+    flux_certificate = nullspace_certificate(
+        "nonadvective_flux_projection_v1",
+        reconstruction_rows + ["sum_constituent_flux"], state_order,
+        flux_projection)
+
+    feasibility_certificate = accepted_state_feasibility_certificate()
+    validate_accepted_state_feasibility_certificate(feasibility_certificate)
+
+    constant_values = constants["values"]
+    autoignition = measured_or_config_envelope(constant_values["T_AIT"])
+    oxidation = measured_or_config_envelope(constant_values["T_ox"])
+    oxidation["uncertainty"]["basis"] = oxidation["uncertainty"]["note"]
+    radiative_fraction = measured_or_config_envelope(constant_values["chi_r"])
+    radiative_fraction["override_policy"] = (
+        "case_record_whole_record_override_with_case_record_id")
+    soot_yield = measured_or_config_envelope(constant_values["y_s"])
+    pilot_source = constant_values["T_pilot"]
+    pilot_gate = {
+        "value": float(pilot_source["value"]),
+        "unit": pilot_source["unit"],
+        "uncertainty": dict(pilot_source["uncertainty"]),
+        "applicability": pilot_source["applicability"],
+        "model_basis": {
+            "kind": "design_gate_not_measured_property",
+            "design_locator": pilot_source["provenance"]["locator"],
+            "structural_requirement": pilot_source["provenance"][
+                "structural_requirement"],
+        },
+    }
+    if not pilot_gate["value"] < autoignition["value"]:
+        raise ValueError("propane T_pilot must be strictly below T_AIT")
+    combined_source_sha = hashlib.sha256(encode({
+        "base": snapshot,
+        "propane": propane_source,
+    })).hexdigest()
+    return {
+        "schema_version": 1,
+        "version": "1.0.0-preview.1",
+        "record_kind": "fire_sim_fuel_closure",
+        "fuel_id": "propane",
+        "record_name": "fire-sim-propane-physical-v1",
+        "record_status": "preview_only",
+        "record_class": "physical_fuel_preset",
+        "provenance_schema": "fire-optics-canonical-provenance-schema-v1",
+        "source_snapshot_sha256": combined_source_sha,
+        "operational_constants_source": {
+            "record_name": constants["record_name"],
+            "source_file_sha256": constants_sha256,
+            "design_revision": 52,
+        },
+        "common_temperature_domain_K": [common_min, common_max],
+        "reference_temperature_K": exact(reference, "FIRE_SMOKE_DESIGN.md SS3.3", "all species"),
+        "thermodynamic_pressure_Pa": exact(101325.0, "FIRE_SMOKE_DESIGN.md SS3.2", "open-domain propane fire"),
+        "species_order": list(PROPANE_SPECIES),
+        "element_order": list(METHANE_ELEMENTS),
+        "atomic_weights_kg_per_kmol": {key: rational(value)
+                                        for key, value in atomic_weights.items()},
+        "physical_kernel_consistency": {
+            "certificate_version": "physical_kernel_consistency_v1",
+            "atomic_weight_source": {
+                "kind": "pinned_nasa_formula_weight_exact_rational_v1",
+                "source_snapshot_sha256": combined_source_sha,
+                "values_kg_per_kmol": {key: rational(value)
+                                        for key, value in atomic_weights.items()},
+            },
+            "stored_independent_constraint_rows": reconstruction_rows,
+            "symbolic_derived_constraints": {
+                "omitted_element_row": "N=-(C+H+O)",
+                "mass": "sum_element_mass_fractions=1",
+                "b_of_Z": "b(Z)=b_ambient+Z*(b_injected-b_ambient)",
+            },
+            "physical_directions": [{
+                "name": direction["name"],
+                "state_delta": [rational(value) for value in direction["state_delta"]],
+                "exact_A_Q_residual": [rational(Fraction(0))
+                                         for _ in full_reconstruction],
+            } for direction in physical_directions],
+        },
+        "accepted_state_feasibility_envelope": feasibility_certificate,
+        "element_mass_fraction_matrix": rational_matrix(element_matrix),
+        "species": species,
+        "ambient_state": {
+            "temperature_K": exact(reference, "FIRE_SMOKE_DESIGN.md SS3.9 case declaration", "propane fire"),
+            "mole_fractions": {name: rational(ambient_moles.get(name, Fraction(0)))
+                               for name in PROPANE_SPECIES},
+            "mass_fractions": [rational(value) for value in ambient_mass],
+            "element_mass_fractions": [rational(value) for value in ambient_elements],
+        },
+        "injected_fuel_state": {
+            "temperature_K": exact(reference, "FIRE_SMOKE_DESIGN.md SS3.9 case declaration", "propane fire"),
+            "mass_fractions": [rational(value) for value in injected_mass],
+            "element_mass_fractions": [rational(value) for value in injected_elements],
+        },
+        "fuel_formula": FORMULAS["C3H8"],
+        "lower_heating_value_J_per_kg": {
+            "value": float(lhv),
+            "exact_rational": rational(lhv),
+            "derivation": "-(3*hf_CO2+4*hf_H2O-hf_C3H8)/W_C3H8; all gases in NASA reference states",
+            "provenance": provenance(
+                f"NASA CEA {CEA_REVISION} data/thermo.inp formation enthalpies",
+                "https://github.com/nasa/cea"),
+        },
+        "primary_reaction": {
+            "equation": "C3H8+5O2->3CO2+4H2O",
+            "stoichiometric_oxygen_kg_per_kg_fuel": rational(stoichiometric_oxygen),
+            "product_coefficients_kg_per_kg_fuel": {
+                "CO2": rational(product_co2), "H2O": rational(product_h2o),
+                "CO": rational(Fraction(0)), "C(gr)": rational(Fraction(0)),
+            },
+            "constituent_delta_kg_per_kg_fuel": [rational(value) for value in reaction_delta],
+            "reaction_enthalpy_J_per_kmol": rational(reaction_enthalpy),
+            "gross_soot_yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "condensable_yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "effective_stoichiometric_oxygen_kg_per_kg_fuel": rational(stoichiometric_oxygen),
+            "effective_heat_release_J_per_kg_fuel": rational(lhv),
+            "admissibility_proof": {
+                "all_product_coefficients_nonnegative": True,
+                "gross_soot_yield_nonnegative": True,
+                "condensable_yield_nonnegative": True,
+                "effective_stoichiometric_oxygen_positive": True,
+                "effective_heat_release_positive": True,
+                "exact_mass_residual": rational(Fraction(0)),
+                "exact_element_residuals": [rational(Fraction(0))
+                                            for _ in METHANE_ELEMENTS],
+            },
+        },
+        "soot_oxidation": {
+            "equation": "C(gr)+O2->CO2",
+            "oxygen_kg_per_kg_carbon": rational(soot_oxygen),
+            "co2_kg_per_kg_carbon": rational(soot_product_co2),
+            "heat_release_J_per_kg_carbon": rational(soot_heat),
+            "exact_mass_residual": rational(Fraction(1) + soot_oxygen - soot_product_co2),
+            "activation_temperature_K": oxidation,
+        },
+        "soot_lsp_defaults": {
+            "default_prefactor_m3_per_kg_s": PROPANE_DEFAULT_LSP_PREFACTOR,
+            "default_ltb_diameter_nm": PROPANE_DEFAULT_LTB_DIAMETER_NM,
+        },
+        "ignition_gate": {
+            "pilot_temperature_K": pilot_gate,
+            "autoignition_temperature_K": autoignition,
+        },
+        "gross_soot_yield_kg_per_kg_fuel": soot_yield,
+        "radiative_fraction_default": radiative_fraction,
+        "soot_density_reference": {
+            "optics_preset_record_name": PREDICTIVE_FIRE_OPTICS_RECORD_NAME,
+            "optics_preset_record_id": PREDICTIVE_FIRE_OPTICS_RECORD_SHA256,
+            "component_record_name": SOOT_DENSITY_COMPONENT_RECORD_NAME,
+            "field_path": "effective_absorption.pinned_density_g_cm3",
+            "conversion": "kg_per_m3=1000*g_per_cm3",
+        },
+        "conservative_reconstruction_v1": reconstruction_certificate,
+        "nonadvective_flux_projection_v1": flux_certificate,
+        "condensable_stream": {
+            "kind": "none",
+            "yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "owner_gated_thermochemistry_required": False,
+        },
+        "predictive_blockers": [
+            "thermochemistry_source_fit_uncertainties_unpublished",
+            "propane_chem_radiant_source_record_not_present",
+        ],
+    }
+
+
+def propane_transport_payload(snapshot: dict, propane_source: dict) -> dict:
+    payload = transport_payload(snapshot)
+    combined_source_sha = hashlib.sha256(encode({
+        "base": snapshot,
+        "propane": propane_source,
+    })).hexdigest()
+    source = propane_source["gri_mech_3"]["tables"]["C3H8"]
+    source_citation = ("Cantera 3.1.0 gri30.yaml GRI-Mech transport parameters "
+                       "evaluated by its mixture-averaged pure-species implementation; "
+                       "original GRI-Mech 3.0 transport.dat hash archived separately")
+    payload["record_name"] = "fire-sim-transport-propane-v1"
+    payload["source_snapshot_sha256"] = combined_source_sha
+    payload["species"] = list(payload["species"]) + [{
+        "species_id": "C3H8",
+        "viscosity_model": {
+            "kind": "pchip_monotone_c1_v1",
+            "columns": source["columns"],
+            "rows": source["rows"],
+            "interpolation": source["viscosity_interpolation"],
+            "value_column": 1,
+            "table_metadata": {"uncertainty": {"kind": "computed_range_from_input_sensitivity", "magnitude": [0.0, 0.0],
+                                               "basis": "deterministic evaluation of the pinned GRI/Cantera parameters; physical source-fit uncertainty is not published",
+                                               "scope": "binary64 evaluation and tabulation only"},
+                               "provenance": provenance(source_citation,
+                                   "http://combustion.berkeley.edu/gri-mech/version30/files30/transport.dat"),
+                               "applicability": "dilute gas",
+                               "out_of_domain_policy": "reject"},
+        },
+        "conductivity_model": {
+            "kind": "pchip_monotone_c1_v1",
+            "columns": source["columns"],
+            "rows": source["rows"],
+            "interpolation": source["conductivity_interpolation"],
+            "value_column": 2,
+            "table_metadata": {"uncertainty": {"kind": "computed_range_from_input_sensitivity", "magnitude": [0.0, 0.0],
+                                               "basis": "deterministic evaluation of the pinned GRI/Cantera parameters; physical source-fit uncertainty is not published",
+                                               "scope": "binary64 evaluation and tabulation only"},
+                               "provenance": provenance(source_citation,
+                                   "http://combustion.berkeley.edu/gri-mech/version30/files30/transport.dat"),
+                               "applicability": "dilute gas",
+                               "out_of_domain_policy": "reject"},
+        },
+    }]
+    return payload
+
+
+def generate_propane(snapshot_path: Path, propane_source_path: Path,
+                     propane_constants_path: Path) -> str:
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    snapshot_id = hashlib.sha256(encode(snapshot)).hexdigest()
+    if snapshot_id != EXPECTED_SOURCE_SNAPSHOT_SHA256:
+        raise ValueError(
+            f"open-source snapshot identity mismatch: expected "
+            f"{EXPECTED_SOURCE_SNAPSHOT_SHA256}, got {snapshot_id}"
+        )
+    propane_source = json.loads(propane_source_path.read_text(encoding="utf-8"))
+    propane_constants = json.loads(propane_constants_path.read_text(encoding="utf-8"))
+    constants_sha256 = sha256(propane_constants_path)
+    if "burcat" in json.dumps(propane_source).lower() or "hitemp" in json.dumps(propane_source).lower():
+        raise ValueError("license-gated Burcat/HITEMP bytes are forbidden in this generator")
+    propane = encode(propane_payload(snapshot, propane_source, propane_constants, constants_sha256))
+    transport = encode(propane_transport_payload(snapshot, propane_source))
+    target = io.StringIO(newline="\n")
+    target.write("// Generated from docs/data/source_pulls/fire_sim_open_sources_v1.json and "
+                 "docs/data/source_pulls/fire_sim_propane_source_v1.json.\n\n")
+    emit_array(target, "kFireSimPropanePhysicalV1", propane)
+    emit_array(target, "kFireSimTransportPropaneV1", transport)
+    return target.getvalue()
+
+
 def generate(snapshot_path: Path, methane_constants_path: Path) -> str:
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     methane_constants = load_methane_constants(methane_constants_path)
@@ -1614,6 +1988,7 @@ def generate(snapshot_path: Path, methane_constants_path: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--extract-sources", action="store_true")
+    parser.add_argument("--extract-propane-source", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--thermo", type=Path)
     parser.add_argument("--transport", type=Path)
@@ -1628,10 +2003,17 @@ def main() -> None:
     parser.add_argument("--fds-data", type=Path)
     parser.add_argument("--fds-license", type=Path)
     parser.add_argument("--methane-constants", type=Path)
+    parser.add_argument("--propane-source", type=Path)
+    parser.add_argument("--propane-constants", type=Path)
     parser.add_argument("source_snapshot", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
     validate_unicode17_authority()
+    if args.extract_propane_source:
+        if not args.thermo or not args.gri_yaml:
+            parser.error("--extract-propane-source requires --thermo and --gri-yaml")
+        extract_propane_source(args.thermo, args.gri_yaml, args.source_snapshot)
+        return
     if args.extract_sources:
         if (not args.thermo or not args.transport or not args.thermoml or
                 not args.gri_transport or not args.gri_yaml or not args.idaes_wms or
@@ -1646,9 +2028,14 @@ def main() -> None:
         return
     if not args.output:
         parser.error("output is required unless --extract-sources is used")
-    if not args.methane_constants:
-        parser.error("--methane-constants is required for physical methane generation")
-    generated = generate(args.source_snapshot,args.methane_constants)
+    if args.propane_source or args.propane_constants:
+        if not args.propane_source or not args.propane_constants:
+            parser.error("--propane-source and --propane-constants must be supplied together")
+        generated = generate_propane(args.source_snapshot, args.propane_source, args.propane_constants)
+    else:
+        if not args.methane_constants:
+            parser.error("--methane-constants is required for physical methane generation")
+        generated = generate(args.source_snapshot,args.methane_constants)
     if args.check:
         if not args.output.is_file() or args.output.read_text(encoding="utf-8") != generated:
             raise SystemExit(f"{args.output} is stale")

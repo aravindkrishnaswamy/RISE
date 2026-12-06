@@ -73,11 +73,32 @@ namespace RISE
 		// kinematic viscosity the stress operator consumes.  Same evaluation as the
 		// r190 calibration reference (tests/FireSequenceTest.cpp ResidentOwnerTransportFP32),
 		// which the Metal transport authority is qualified against.
+		const FireSimulationMethaneRecord* ResolveCPUFuel(
+			const RISECBOR64::Bytes& caseEnvelope,std::string* error)
+		{
+			FireCase::RecordV1 structuralCase;std::string structuralError;
+			if(!FireCase::ValidateEnvelopeV1(caseEnvelope,structuralCase,structuralError)){
+				if(error)*error="CPU fire owner case envelope is invalid: "+structuralError;
+				return nullptr;
+			}
+			const FireSimulationMethaneRecord* fuel=
+				FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+					structuralCase.authored.fuelRecordId);
+			if(!fuel){
+				if(error)*error="CPU fire owner fuel record is unknown";
+				return nullptr;
+			}
+			return fuel;
+		}
+
 		class CPUTransportProvider final : public FireProductionProjectedHeunTransportProvider
 		{
 		public:
 			CPUTransportProvider(const FireProductionResidentPhysicalFluxComparatorRequest& fixture,
-				const unsigned int workers) : fixture_(fixture),workers_(workers==0u?1u:workers) {}
+				const FireSimulationMethaneRecord& fuel,
+				const FireSimulationTransportRecord& transport,
+				const unsigned int workers) : fixture_(fixture),fuel_(fuel),transport_(transport),
+				workers_(workers==0u?1u:workers) {}
 			bool Evaluate(const FireProductionProjectedHeunTransportContext& context,
 				FireProductionProjectedHeunTransportCoefficients& result,std::string* error) const override
 			{
@@ -126,10 +147,10 @@ namespace RISE
 				std::vector<CellMolecularTransportEvaluation> molecular;
 				std::vector<double> diffusivity,conductivity,effectiveViscosity;
 				if(!BuildCellMolecularTransportEvaluations3D(state,temperature,
-					FireSimulationMethaneRecord::PhysicalV1(),FireSimulationTransportRecord::OpenV1(),
+					fuel_,transport_,
 					FireStateProducerPrecision::Binary32,molecular,error,workers_))return false;
 				if(!BuildOpenStageTransport3D(shape,state,temperature,velocity,boundary,false,
-					FireSimulationMethaneRecord::PhysicalV1(),FireSimulationTransportRecord::OpenV1(),
+					fuel_,transport_,
 					FireStateProducerPrecision::Binary32,diffusivity,conductivity,effectiveViscosity,error,
 					workers_,&molecular))return false;
 				result.stage=context.stage;result.attemptIdentity=context.attemptIdentity;
@@ -148,6 +169,8 @@ namespace RISE
 			}
 		private:
 			const FireProductionResidentPhysicalFluxComparatorRequest& fixture_;
+			const FireSimulationMethaneRecord& fuel_;
+			const FireSimulationTransportRecord& transport_;
 			unsigned int workers_;
 		};
 
@@ -160,10 +183,13 @@ namespace RISE
 			owner=FireProductionProjectedHeunOwnerRequest();
 			const auto& eos=metal.lineage.eos;const auto& flux=eos.physicalFlux;
 			const FireProductionProjectionShape& shape=flux.transport.shape;
-			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+			const FireSimulationMethaneRecord* pFuel=ResolveCPUFuel(eos.caseRecordEnvelope,error);
+			if(!pFuel)return false;
+			const FireSimulationMethaneRecord& fuel=*pFuel;
 			owner.attemptIdentity=metal.lineage.frozenSource.AttemptIdentity();
 			owner.source=metal.lineage.frozenSource;
 			owner.caseRecordEnvelope=eos.caseRecordEnvelope;
+			owner.physicalContract.fuelRecordId=fuel.RecordId();
 			owner.beginningConservativeValues=flux.transport.conservativeValues;
 			owner.scalarContract.shape=shape;owner.physicalContract.shape=shape;owner.forceContract.shape=shape;
 			owner.scalarContract.timeStepS=eos.candidateTimeStepS;owner.forceContract.timeStepS=eos.candidateTimeStepS;
@@ -254,9 +280,13 @@ namespace RISE
 			if(!AttemptFireProductionProjectedHeunMetalOwner(traced,metal,&error)){
 				std::fprintf(stderr,"BISECT_CPU metal_trace_refused=%s\n",error.c_str());return;}
 			std::fprintf(stderr,"BISECT_CPU final_state_equal=%d\n",metal.conservativeValues==owner.conservativeValues?1:0);
+			const FireSimulationMethaneRecord* pBisectFuel=
+				ResolveCPUFuel(request.lineage.eos.caseRecordEnvelope,nullptr);
+			const FireSimulationMethaneRecord& bisectFuel=
+				pBisectFuel?*pBisectFuel:FireSimulationMethaneRecord::PhysicalV1();
 			FireCase::RecordV1 sealedCase;std::string caseError;
 			FireCase::ValidateMethaneEnvelopeV1(request.lineage.eos.caseRecordEnvelope,
-				FireSimulationMethaneRecord::PhysicalV1(),sealedCase,caseError);
+				bisectFuel,sealedCase,caseError);
 			const double caseLowerK=sealedCase.derived.pilotAmbientTemperatureK,
 				caseUpperK=sealedCase.derived.maximumAcceptedTemperatureK;
 			const char* dumpName=std::getenv("RISE_FIRE_CPU_BISECT_DUMP");
@@ -310,7 +340,7 @@ namespace RISE
 									// The canonical inversion of the CPU tuple over both brackets, and in binary64.
 									std::array<double,9> tuple={{}};
 									for(std::size_t q=0u;q<9u;++q)tuple[q]=double(c.acceptedConservativeValues[q*cells+i]);
-									const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+									const FireSimulationMethaneRecord& fuel=bisectFuel;
 									double t[2]={0.0,0.0},r[2]={0.0,0.0};
 									fuel.InvertAcceptedConservativeStateByComponentOrder(tuple.data(),9u,fuel.TemperatureMinK(),
 										fuel.TemperatureMaxK(),FireStateProducerPrecision::Binary32,t[0],r[0],0);
@@ -466,11 +496,17 @@ namespace RISE
 			const FireProductionProjectionShape& shape=request.lineage.eos.physicalFlux.transport.shape;
 			const std::size_t cells=shape.CellCount();
 			if(!FireRun::FireCPUBackendAdmits(shape,reason))return Fail(error,reason);
+			const FireSimulationMethaneRecord* pFuel=
+				ResolveCPUFuel(request.lineage.eos.caseRecordEnvelope,error);
+			if(!pFuel)return false;
+			const FireSimulationMethaneRecord& fuel=*pFuel;
+			const FireSimulationTransportRecord& transportRecord=
+				FireSimulationTransportRecord::ForFuel(fuel);
 			FireProductionProjectedHeunOwnerRequest ownerRequest;
 			if(!BuildCPUOwnerRequest(request,ownerRequest,error))return false;
 			const bool bisect=EnvironmentIs("RISE_FIRE_CPU_BISECT","1");
 			ownerRequest.qualificationCaptureIterationTrace=bisect;
-			CPUTransportProvider transport(request.lineage.eos.physicalFlux,workers);
+			CPUTransportProvider transport(request.lineage.eos.physicalFlux,fuel,transportRecord,workers);
 			FireProductionProjectedHeunOwnerResult owner;
 			{
 				FireProductionProjectedHeunCPUOwner cpu;
@@ -500,7 +536,7 @@ namespace RISE
 			// inversion over the case bounds, as the Metal EOS and the owner's EOS acceptance).
 			FireCase::RecordV1 sealedCase;std::string caseError;
 			if(!FireCase::ValidateMethaneEnvelopeV1(request.lineage.eos.caseRecordEnvelope,
-				FireSimulationMethaneRecord::PhysicalV1(),sealedCase,caseError))
+				fuel,sealedCase,caseError))
 				return Fail(error,"CPU projected-Heun owner case record is invalid: "+caseError);
 			const double caseLowerK=sealedCase.derived.pilotAmbientTemperatureK,
 				caseUpperK=sealedCase.derived.maximumAcceptedTemperatureK;
@@ -511,7 +547,7 @@ namespace RISE
 					for(std::size_t component=0u;component<9u;++component)tuple[component]=
 						static_cast<double>(owner.conservativeValues[component*cells+cell]);
 					double value=0.0,temperatureK=0.0;
-					if(!FireSimulationMethaneRecord::PhysicalV1().InvertAcceptedConservativeStateByComponentOrder(
+					if(!fuel.InvertAcceptedConservativeStateByComponentOrder(
 						tuple.data(),tuple.size(),caseLowerK,caseUpperK,FireStateProducerPrecision::Binary32,
 						temperatureK,value,0)||!std::isfinite(value)){
 						ratioOK[cell]=0u;continue;}

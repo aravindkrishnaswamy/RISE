@@ -26,6 +26,7 @@
 #include "../src/Library/Simulation/SimulationHost.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
+#include "../src/Library/Simulation/Fire/FireParameterSchema.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
@@ -379,6 +380,64 @@ void Configuration(const fs::path& root, bool metal)
 		ltbDpNum.code == 0 && ltbDpText.code == 0 && ltbDpNum.key == ltbDpText.key && ltbDpNum.key != base.key,
 		"soot_ltb_mixing_cap and soot_ltb_diameter_nm require active soot_lsp_prefactor and validate range",
 		ltbOffCap.output + ltbOffDp.output + ltbBadCap.output + ltbBadDp.output + ltbDpNum.output);
+
+	// Multi-fuel selection (fuel "methane" [default, omitted from key] vs "propane" [keyed, LSP default 15]).
+	const auto explicitMethane = Configure(root, Window({{"fuel", V::String("methane")}}));
+	const auto propaneDefault = Configure(root, Window({{"fuel", V::String("propane")}}));
+	const auto propaneExplicitLsp = Configure(root, Window({
+		{"fuel", V::String("propane")}, {"soot_lsp_prefactor", V::String("15")}}));
+	const auto propaneNist37 = Configure(root, Window({
+		{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}));
+	const auto propaneSootOff = Configure(root, Window({
+		{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)},
+		{"soot_lsp_prefactor", V::String("off")}}));
+	const auto badFuel = Configure(root, Window({{"fuel", V::String("wood")}}));
+	const auto emptyFuel = Configure(root, Window({{"fuel", V::String("")}}));
+	const auto emptyFuelPropaneGeom = Configure(root, Window({
+		{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}));
+	const auto badPropaneGeom = Configure(root, Window({
+		{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(33.0)}}));
+	const auto badMethaneGeom = Configure(root, Window({
+		{"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}));
+	Check(explicitMethane.code == 0 && explicitMethane.key == base.key &&
+		explicitMethane.effective == base.effective &&
+		propaneDefault.code == 0 && propaneDefault.key != base.key &&
+		propaneExplicitLsp.code == 0 && propaneExplicitLsp.key == propaneDefault.key &&
+		propaneNist37.code == 0 && propaneNist37.key != propaneDefault.key &&
+		propaneSootOff.code == 0 && propaneSootOff.key != propaneNist37.key &&
+		badFuel.code != 0 && emptyFuel.code != 0 && emptyFuelPropaneGeom.code != 0 &&
+		badPropaneGeom.code != 0 && badMethaneGeom.code != 0,
+		"fuel methane keeps historical key, fuel propane keys distinctly with LSP default 15 and NIST 37 cm cases, and empty/invalid fuel or geometry pairs are refused",
+		explicitMethane.output + propaneDefault.output + propaneExplicitLsp.output + propaneNist37.output +
+		propaneSootOff.output + badFuel.output + emptyFuel.output + emptyFuelPropaneGeom.output +
+		badPropaneGeom.output + badMethaneGeom.output);
+	// Complete-vs-Configure key parity for propane (both default LSP=15 and soot_lsp_prefactor="off")
+	// plus schema-level refusal of empty fuel and unsupported (pool_diameter_m, heat_release_rate_kw) pairs.
+	{
+		const ParameterSchema& schema = FireParameterSchema();
+		auto completeKey = [&](const V::Members& authored, std::string& keyOut, std::string& errOut) {
+			V completed;
+			return schema.completeParameters(V::MapValue(authored), completed, errOut) &&
+				MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut);
+		};
+		std::string kNist, kOff, err;
+		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}}), kNist, err) && kNist == propaneNist37.key,
+			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane", err + " " + kNist);
+		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}, {"soot_lsp_prefactor", V::String("off")}}), kOff, err) &&
+			kOff == propaneSootOff.key,
+			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off",
+			err + " " + kOff);
+		std::string kBad;
+		Check(!completeKey(Window({{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
+			!completeKey(Window({{"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.33)}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+				{"heat_release_rate_kw", V::Float(33.0)}}), kBad, err),
+			"FireParameterSchema::Complete refuses empty fuel and unsupported fuel/pool/HRR pairs");
+	}
 
 	// Environment: workers do not enter the key; legacy values are defaults.
 	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});

@@ -261,6 +261,8 @@ namespace RISE
 		//! enthalpy, so the two brackets give different temperatures within ~0.7 K of
 		//! the lower bound (docs/SIMULATION_SOLVER_CONTRACT.md section 12.1).
 		double canonicalInversionLowerK=0.0,canonicalInversionUpperK=0.0;
+		//! Fuel thermochemistry record ID (empty defaults to PhysicalV1 methane).
+		std::string fuelRecordId;
 
 		FireProductionScalarPhysicalFluxPrerequisiteRequest() : ambientTemperatureK(0.0f)
 		{
@@ -689,6 +691,7 @@ namespace RISE
 		std::uint64_t attemptIdentity_;
 		FireProductionScalarDivergenceTargetRole role_;
 		std::array<FireProductionProjectionBoundary,6> boundary_;
+		std::string methaneRecordId_;
 		std::vector<float> targetPerS_;
 		std::uint64_t baseTargetIdentity_;
 		std::uint64_t parentTargetIdentity_;
@@ -710,6 +713,7 @@ namespace RISE
 		FireProductionScalarDivergenceTargetRole Role() const { return role_; }
 		const std::array<FireProductionProjectionBoundary,6>& Boundary() const
 			{ return boundary_; }
+		const std::string& MethaneRecordId() const { return methaneRecordId_; }
 		const std::vector<float>& TargetPerS() const { return targetPerS_; }
 		std::uint64_t BaseTargetIdentity() const { return baseTargetIdentity_; }
 		std::uint64_t ParentTargetIdentity() const { return parentTargetIdentity_; }

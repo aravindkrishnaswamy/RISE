@@ -421,6 +421,43 @@ int main(int argc,char** argv)
 	Check(!FireCase::BuildMethaneV1(inadmissible,fuel,{fuel.RecordId()},rejected,error)&&
 		error.find("smallest admissible dstar tier is")!=std::string::npos,
 		"r57 rejects the archived 10 mm tier-6 extinguished case at generation and names the admissible tier");
+	// Propane case derivation (0.30 m / 33 kW and NIST TN 2162r1 0.37 m / 34.4 kW).
+	{
+		const FireSimulationMethaneRecord& propane = FireSimulationMethaneRecord::PhysicalPropaneV1();
+		const FireSimulationTransportRecord& propaneTransport =
+			FireSimulationTransportRecord::ForFuel(propane);
+		FireCase::AuthoredV1 pAuthored = authored;
+		pAuthored.fuelRecordId = propane.RecordId();
+		pAuthored.poolDiameterM = 0.30;
+		pAuthored.heatReleaseRateKW = 33.0;
+		pAuthored.quality = "dstar";
+		pAuthored.numericDStarTier = 6.0;
+		pAuthored.plumeLaw = true;
+		FireCase::RecordV1 p30, p30Decoded, p30Struct;
+		Check(FireCase::BuildMethaneV1(pAuthored, propane,
+			{propane.RecordId(), propaneTransport.RecordId()}, p30, error) &&
+			p30.caseRecordId != record.caseRecordId &&
+			p30.derived.effectiveRadiativeFraction == propane.DefaultRadiativeFraction() &&
+			FireCase::ValidateEnvelopeV1(p30.envelopeBytes, p30Struct, error) &&
+			p30Struct.authored.fuelRecordId == propane.RecordId() &&
+			FireCase::ValidateMethaneEnvelopeV1(p30.envelopeBytes, propane, p30Decoded, error) &&
+			p30Decoded.caseRecordId == p30.caseRecordId &&
+			!FireCase::ValidateMethaneEnvelopeV1(p30.envelopeBytes, fuel, p30Decoded, error),
+			"propane 0.30 m / 33 kW case builds, round-trips, populates fuelRecordId in ValidateEnvelopeV1, and rejects methane cross-validation");
+		FireCase::AuthoredV1 nist37 = pAuthored;
+		nist37.poolDiameterM = 0.37;
+		nist37.heatReleaseRateKW = 34.4;
+		FireCase::RecordV1 p37, p37Decoded;
+		Check(FireCase::BuildMethaneV1(nist37, propane,
+			{propane.RecordId(), propaneTransport.RecordId()}, p37, error) &&
+			p37.caseRecordId != p30.caseRecordId &&
+			p37.derived.nx > 0 && p37.derived.ny > 0 && p37.derived.nz > 0 &&
+			std::fabs(p37.derived.nominalFuelFluxKGPerM2S * p37.derived.sourceAreaM2 *
+				propane.LowerHeatingValueJPerKG() - 34400.0) < 1.0e-6 &&
+			FireCase::ValidateMethaneEnvelopeV1(p37.envelopeBytes, propane, p37Decoded, error) &&
+			p37Decoded.caseRecordId == p37.caseRecordId,
+			"NIST TN 2162r1 0.37 m / 34.4 kW propane case derives exact fuel mass flow and round-trips");
+	}
 	RISECBOR64::Bytes corrupt=record.envelopeBytes; if(!corrupt.empty()) corrupt.back()^=1;
 	Check(!FireCase::ValidateEnvelopeV1(corrupt,decoded,error),"case byte mutation rejects");
 	RISECBOR64::Value envelope;

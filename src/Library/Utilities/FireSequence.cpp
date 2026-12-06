@@ -119,9 +119,13 @@ namespace RISE
 				const Value* interpolation=carbon ? carbon->Find("interpolation") : nullptr;
 				const Value* commonReference=carbon ? carbon->Find("common_T_ref_K") : nullptr;
 				double referenceK=0.0, cp=0.0, sensible=0.0;
+				const bool isMethane = (fuel.FuelId() == "methane");
+				const std::string expectedStatus = isMethane ? "preview_methane_zero_yield" : "preview_gas_zero_condensable";
+				const std::string expectedReason = isMethane ?
+					"methane_has_no_condensable_organic_stream" : "gaseous_fuel_has_no_condensable_organic_stream";
 				if( !kind || kind->GetType()!=Value::Text || kind->GetText()!="fire-aerosol-thermochemistry-v1" ||
 					!schema || schema->GetType()!=Value::UnsignedInteger || schema->GetIntegerArgument()!=1u ||
-					!status || status->GetType()!=Value::Text || status->GetText()!="preview_methane_zero_yield" ||
+					!status || status->GetType()!=Value::Text || status->GetText()!=expectedStatus ||
 					!carbon || !ExactKeys(*carbon,{"common_T_ref_K","interpolation","phase",
 						"source_fuel_record_id","species_id"}) ||
 					!species || species->GetType()!=Value::Text || species->GetText()!="C(gr)" ||
@@ -134,7 +138,7 @@ namespace RISE
 					!condensable->Find("kind") || condensable->Find("kind")->GetType()!=Value::Text ||
 						condensable->Find("kind")->GetText()!="none" ||
 					!condensable->Find("reason") || condensable->Find("reason")->GetType()!=Value::Text ||
-						condensable->Find("reason")->GetText()!="methane_has_no_condensable_organic_stream" ||
+						condensable->Find("reason")->GetText()!=expectedReason ||
 					!ReadFloatArray(domain,limits) || limits[0]!=fuel.TemperatureMinK() ||
 					limits[1]!=fuel.TemperatureMaxK() ||
 					!fuel.CpJPerKGK("C(gr)",referenceK,cp,&error) ||

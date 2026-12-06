@@ -924,6 +924,58 @@ int main()
 		!invalidatedOpacity.FindSpecies("H2O"),
 		"failed reload clears all previously valid Planck-mean state");
 
+	// Propane (C3H8) physical fuel and Cantera 3.1.0 transport records + multi-fuel dispatch.
+	const FireSimulationMethaneRecord& propane = FireSimulationMethaneRecord::PhysicalPropaneV1();
+	Check(propane.IsValid() && propane.FuelId() == "propane" &&
+		propane.FuelSpeciesName() == "C3H8" && propane.SpeciesOrder().size() == 7 &&
+		propane.SpeciesOrder()[0] == "C3H8" && propane.RecordId() != methane.RecordId(),
+		"physical propane record loads with distinct canonical ID and C3H8 species order");
+	auto nearVal = [](double a, double b, double tol) { return std::fabs(a - b) <= tol; };
+	Check(nearVal(propane.LowerHeatingValueJPerKG(), 46.3346246e6, 1.0e4) &&
+		nearVal(propane.StoichiometricOxygenKGPerKGFuel(), 5.0 * 31.9988 / 44.09562, 1.0e-5) &&
+		propane.SootLspFormationHeatJPerKGCarbon() > 1.0e6 &&
+		nearVal(propane.DefaultRadiativeFraction(), 0.20, 1.0e-9) &&
+		nearVal(propane.DefaultSootLspPrefactorM3PerKGS(), 15.0, 1.0e-9) &&
+		nearVal(propane.DefaultSootLtbDiameterNM(), 20.0, 1.0e-9),
+		"propane LHV, stoichiometry, positive O2-free formation heat (+1.26 MJ/kg C), and defaults match pinned sources");
+	Check(FireSimulationMethaneRecord::FindPhysicalFuelById("") == &methane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelById("methane") == &methane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelById("propane") == &propane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelById("wood") == nullptr &&
+		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId("") == &methane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(methane.RecordId()) == &methane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(propane.RecordId()) == &propane &&
+		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(std::string(64,'0')) == nullptr,
+		"multi-fuel physical record lookup resolves methane/propane and fails closed on unknown ids");
+	FireSimulationMethaneRecord reloadedPropane;
+	Check(reloadedPropane.LoadCanonicalRecord(propane.RecordBytes()) &&
+		reloadedPropane.RecordId() == propane.RecordId() &&
+		reloadedPropane.FuelId() == "propane",
+		"propane physical record round-trips through LoadCanonicalRecord");
+	const FireSimulationTransportRecord& propaneTransport =
+		FireSimulationTransportRecord::OpenPropaneV1();
+	FireSimulationMethaneRecord unknownFuel;
+	Check(propaneTransport.IsValid() &&
+		propaneTransport.RecordId() != transport.RecordId() &&
+		&FireSimulationTransportRecord::ForFuel(methane) == &transport &&
+		&FireSimulationTransportRecord::ForFuel(propane) == &propaneTransport &&
+		!FireSimulationTransportRecord::ForFuel(unknownFuel).IsValid() &&
+		propaneTransport.FindSpecies("C3H8") != nullptr &&
+		propaneTransport.FindSpecies("O2") != nullptr &&
+		propaneTransport.FindSpecies("N2") != nullptr,
+		"propane transport record loads with C3H8 curves, dispatches via ForFuel, and fails closed on unknown fuel");
+	double c3h8Mu300 = 0.0, c3h8K300 = 0.0, c3h8Cp300 = 0.0;
+	Check(propaneTransport.ViscosityPaS("C3H8", 300.0, c3h8Mu300) &&
+		propaneTransport.ConductivityWPerMK("C3H8", 300.0, c3h8K300) &&
+		nearVal(c3h8Mu300, 8.21e-6, 3.0e-7) && nearVal(c3h8K300, 0.0183, 1.5e-3) &&
+		propane.CpJPerKGK("C3H8", 300.0, c3h8Cp300) && nearVal(c3h8Cp300, 1679.0, 25.0),
+		"C3H8 300 K viscosity, conductivity, and cp match NASA CEA / Cantera physical values");
+	std::array<double,7> propaneEnth300{{}}, propaneEnth1500{{}};
+	Check(propane.SensibleEnthalpiesBySpeciesOrderJPerKG(300.0, propaneEnth300.data(), 7) &&
+		propane.SensibleEnthalpiesBySpeciesOrderJPerKG(1500.0, propaneEnth1500.data(), 7) &&
+		propaneEnth1500[0] > 3.0e6,
+		"propane species-order sensible enthalpy evaluation succeeds across temperature range");
+
 	if( failures ) {
 		std::printf("FireSimulationRecordsTest: %d failure(s)\n",failures);
 		return 1;

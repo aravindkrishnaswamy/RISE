@@ -13,6 +13,7 @@
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireProductionForce.h"   // M5c: the owner working-set certificate
 #include "FireCPUBackend.h"                          // M8b
+#include "../../Utilities/FireSimulationRecords.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -54,13 +55,31 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	V::Members m;
 	for (const auto& member : authored.GetMap())
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
+			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
 				member.second.GetText().empty()) &&
 			!(IsSootClosureTextOption(member.first) && member.second.GetType() == V::Text &&
 				member.second.GetText().empty()))
 			m.push_back(member);
+	// Validate fuel and (pool_diameter_m, heat_release_rate_kw) pair before completing so
+	// scene load and `rise-sim status` fail closed on unsupported combinations just like Configure.
+	std::string fuelId = "methane";
+	if (const V* v = authored.Find("fuel")) {
+		if (v->GetType() != V::Text || v->GetText().empty() ||
+			!FireSimulationMethaneRecord::FindPhysicalFuelById(v->GetText()))
+			return Fail(error, "parameter fuel must be \"methane\" or \"propane\"");
+		fuelId = v->GetText();
+	}
+	double diameter = 0.30, hrr = 33.0;
+	if (const V* v = authored.Find("pool_diameter_m"); v && !Number(v, diameter))
+		return Fail(error, "parameter pool_diameter_m must be a finite number");
+	if (const V* v = authored.Find("heat_release_rate_kw"); v && !Number(v, hrr))
+		return Fail(error, "parameter heat_release_rate_kw must be a finite number");
+	if (!FireFuelPoolCaseSupported(fuelId, diameter, hrr, error)) return false;
+
 	// Resolve v5 soot-closure defaults with the exact same rule FireSolver::Configure uses.
 	FireSootOptionResolution soot;
+	soot.fuelId = fuelId;
 	if (const V* v = authored.Find("inert_plume"); v && v->GetType() == V::Boolean)
 		soot.inertPlume = v->GetBoolean();
 	if (const V* v = authored.Find("soot_sheet_oxidation"); v && v->GetType() == V::Boolean)
@@ -85,9 +104,10 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	if (const V* v = authored.Find("soot_self_absorption"); v && v->GetType() == V::UnsignedInteger) {
 		soot.hasSootSelfAbsorption = true; soot.sootSelfAbsorption = v->GetIntegerArgument();
 	}
-	ResolveFireSootDefaults(soot);
+	if (!ResolveFireSootDefaults(soot))
+		return Fail(error, "parameter fuel must be \"methane\" or \"propane\"");
 	for (const auto& p : schema.parameters) {
-		if (p.name == "backend" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
+		if (p.name == "backend" || p.name == "fuel" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
 		if (p.name == "soot_lsp_prefactor") { if (!soot.hasSootLspPrefactor) m.emplace_back(p.name, V::String(soot.sootLspPrefactor)); continue; }
 		if (p.name == "soot_ltb_mixing_cap") { if (!soot.hasSootLtbMixingCap) m.emplace_back(p.name, V::String(soot.sootLtbMixingCap)); continue; }
 		if (p.name == "soot_ltb_diameter_nm") { if (!soot.hasSootLtbDiameterNM) m.emplace_back(p.name, V::String(soot.sootLtbDiameterNM)); continue; }
@@ -154,8 +174,9 @@ ParameterSchema Build()
 	ParameterSchema s;
 	s.solverId = Implementation::FireMethaneSolverId;
 	s.solverVersion = Implementation::FireMethaneSolverVersion;
-	s.summary = "A methane pool fire simulated by the fire.methane solver (the production capstone case: a "
-		"0.30 m pool at 33 kW; Metal, or the experimental CPU backend with `backend cpu`; baked by `rise-sim bake <scene>`, never live).  Publishes `volume` "
+	s.summary = "A methane or propane pool fire simulated by the fire.methane solver (default: methane 0.30 m "
+		"pool at 33 kW; propane also supports NIST TN 2162r1 0.37 m at 20.7 / 34.4 / 50.1 kW; Metal, or the "
+		"experimental CPU backend with `backend cpu`; baked by `rise-sim bake <scene>`, never live).  Publishes `volume` "
 		"(grid.v1: carbon, temperature and the chemistry channels a fire_medium binds).  Parameters and their "
 		"legacy environment names: docs/SIMULATION_SOLVER_CONTRACT.md.  A scene bake passes every option "
 		"explicitly, so the legacy RISE_FIRE_* environment never changes a scene's fire.";
@@ -173,8 +194,15 @@ ParameterSchema Build()
 		"5 flow-through times, derived by the solver)");
 	P("end_time_s", SchemaType::Real, "", "s", "Absolute end of the window, in fire time (default: the window target, "
 		"derived by the solver); shorter = a bounded window");
-	{ auto& p = P("pool_diameter_m", SchemaType::Real, "0.3", "m", "Pool diameter (only the certified 0.30 m)"); range(p, 0.3, 0.3); }
-	{ auto& p = P("heat_release_rate_kw", SchemaType::Real, "33", "kW", "Heat release rate (only the certified 33 kW)"); range(p, 33, 33); }
+	{ auto& p = P("pool_diameter_m", SchemaType::Real, "0.3", "m",
+		"Pool diameter (0.30 m for methane; 0.30 m or NIST TN 2162r1 0.37 m for propane)"); range(p, 0.3, 0.37); }
+	{ auto& p = P("heat_release_rate_kw", SchemaType::Real, "33", "kW",
+		"Heat release rate (33 kW for methane; 33 kW at 0.30 m or 20.7 / 34.4 / 50.1 kW at 0.37 m for propane)");
+	  range(p, 20.7, 50.1); }
+	{ auto& p = P("fuel", SchemaType::Enum, "methane", "",
+		"Gaseous hydrocarbon fuel: methane (default, CH4) or propane (C3H8, pinned NASA CEA + Cantera 3.1.0). "
+		"Enters the cache key only when non-default");
+	  p.values = {"methane", "propane"}; }
 	{ auto& p = P("mode", SchemaType::Enum, "certified", "", "certified (bit-reproducible) or fast (r275 uncertified fast mode)");
 	  p.values = {"certified", "fast"}; }
 	// M8d: scene selection of the backend; keyed only when cpu (Complete above).
@@ -190,6 +218,10 @@ ParameterSchema Build()
 				"about 15 kW at tier 6, half the fire's own (not from the fuel), that keeps the bright pilot-phase flame; labelled "
 				"SYNTHETIC_NON_PREDICTIVE "
 				"and a different case ID.  Unset = the certified pilot; keyed only when set (legacy " + o.environment + ")";
+		else if (o.parameter == "methane_soot_yield")
+			doc = "Legacy fixed gross soot yield override in [0, 0.5] kg carbon per kg fuel (applies to any fuel; "
+				"mutually exclusive with active soot_lsp_prefactor; unset = 0 when soot_lsp_prefactor is off; "
+				"legacy " + o.environment + ")";
 		else if (o.parameter == "soot_radiative_fraction_cap")
 			doc = "Soot-plus-gas radiative fraction cap in (0, 1], or \"off\" (v5 default \"0.45\" for reacting "
 				"methane; \"off\" for inert_plume).  Required when soot_lsp_prefactor or soot_self_absorption "
@@ -200,8 +232,8 @@ ParameterSchema Build()
 				"0 when off or inert_plume; legacy " + o.environment + ")";
 		else if (o.parameter == "soot_lsp_prefactor")
 			doc = "Laminar Smoke Point rich-window soot formation prefactor A_f in (0, 1000] m^3/(kg*s), or \"off\" "
-				"(v5 default \"0.68\" for reacting methane; O2-free CH4+CO2->2C+2H2O stoichiometry paired with "
-				"mixing-capped Lee-Thring-Beer 1962 oxidation; docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  "
+				"(v5 default \"0.68\" for reacting methane, \"15\" for reacting propane; O2-free nullspace formation "
+				"paired with mixing-capped Lee-Thring-Beer 1962 oxidation; docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  "
 				"Requires soot_radiative_fraction_cap; mutually exclusive with nonzero methane_soot_yield and "
 				"soot_sheet_oxidation (defaults to \"off\" when those or inert_plume are set).  "
 				"Note: soot inventory and luminous intensity are resolution-tier-dependent (tier 6 carries less soot "

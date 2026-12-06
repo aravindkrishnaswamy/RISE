@@ -210,7 +210,11 @@ namespace RISE
 	// Checks that all cells are binary64-admissible and reproduce stored temperatureK via EOS inversion.
 	bool Binary64CheckpointStateAdmissible(const MethaneRunCheckpoint& checkpoint)
 	{
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord* pFuel=checkpoint.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(checkpoint.fuelId);
+		if(!pFuel)return false;
+		const FireSimulationMethaneRecord& fuel=*pFuel;
 		for(const MethaneCellState& state:checkpoint.states){
 			double reconstructedTemperatureK=0.0;
 			if(state.producerPrecision!=FireStateProducerPrecision::Binary64||
@@ -225,7 +229,11 @@ namespace RISE
 
 	bool CanonicalizeLegacyBinary64CheckpointTemperature(MethaneRunCheckpoint& checkpoint)
 	{
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord* pFuel=checkpoint.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(checkpoint.fuelId);
+		if(!pFuel)return false;
+		const FireSimulationMethaneRecord& fuel=*pFuel;
 		for(MethaneCellState& state:checkpoint.states){
 			double reconstructedTemperatureK=0.0;
 			if(state.producerPrecision!=FireStateProducerPrecision::Binary64||
@@ -301,7 +309,11 @@ namespace RISE
 		}
 		std::vector<double> reconstructedTemperature;
 		std::string inversionError;
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord* pFuel=checkpoint.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(checkpoint.fuelId);
+		if(!pFuel)return false;
+		const FireSimulationMethaneRecord& fuel=*pFuel;
 		if(!InvertPeriodicTemperaturesWithinBounds(conservativeByCell,fuel,
 			fuel.TemperatureMinK(),fuel.TemperatureMaxK(),
 			FireStateProducerPrecision::Binary32,reconstructedTemperature,&inversionError,1u,false)||
@@ -954,7 +966,8 @@ namespace RISE
 	// Loads and validates a v5..v13 checkpoint: checks exact size, FNV-1a checksum,
 	// timeline/precision/authority invariants, manifold access, and optional v2 Merkle sidecar.
 	bool LoadMethaneRunCheckpoint(const std::filesystem::path& path,
-		MethaneRunCheckpoint& checkpoint,std::string& error)
+		MethaneRunCheckpoint& checkpoint,std::string& error,
+		const std::string& fuelId)
 	{
 		std::error_code sizeError;
 		const std::uintmax_t exactFileBytes=std::filesystem::file_size(path,sizeError);
@@ -972,6 +985,7 @@ namespace RISE
 			error="run checkpoint header is invalid";return false;}
 		if(!VerifyCheckpointPayloadChecksum(path,payloadBytes,checksum,error))return false;
 		reader.SetLimit(payloadBytes);MethaneRunCheckpoint decoded;
+		decoded.fuelId=fuelId;
 		if(!ReadCheckpointPayload(reader,decoded,version)||!reader.Finished(checksum)){
 			error="run checkpoint payload is incomplete or corrupt";return false;}
 		FireStateProducerPrecision precision=FireStateProducerPrecision::Unknown;

@@ -6952,6 +6952,107 @@ int main()
 		growthStep.seconds==1.1*0.02 && growthStep.activeLimit=="growth_limit",
 		"r54 production timestep selector enforces the x1.1 growth limit");
 
+	// Propane (C3H8) multi-fuel reaction & O2-free LSP soot formation conservation check:
+	// C3H8 + 2 CO2 -> 5 C(gr) + 4 H2O must conserve total mass, C/H/O/N, leave O2 delta == 0,
+	// keep CO2 non-negative, produce non-negative gas heat release (+1.26 MJ/kg C), and close
+	// ValidateFrozenMethaneSourcePacketLedger in Binary32.
+	{
+		const FireSimulationMethaneRecord& propane = FireSimulationMethaneRecord::PhysicalPropaneV1();
+		const FireSimulationTransportRecord& propaneTransport =
+			FireSimulationTransportRecord::ForFuel(propane);
+		// Build a truly O2-free rich state on the exact propane conservative manifold (A*q == 0):
+		// mix Z = 2.0 * Z_st with ambient air and react 100% of O2 via primary combustion.
+		const double zStPropane = propane.AmbientMassFractions()[MethaneO2] /
+			(propane.StoichiometricOxygenKGPerKGFuel() + propane.AmbientMassFractions()[MethaneO2]);
+		const double zRich = 2.0 * zStPropane;
+		MethaneCellState richPropane;
+		richPropane.temperatureK = 1550.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			richPropane.constituent[s] = zRich * propane.InjectedMassFractions()[s] +
+				(1.0 - zRich) * propane.AmbientMassFractions()[s];
+		const double fuelBurnedY = richPropane.constituent[MethaneO2] /
+			propane.StoichiometricOxygenKGPerKGFuel();
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			richPropane.constituent[s] += fuelBurnedY * propane.PrimaryReactionDelta()[s];
+		richPropane.constituent[MethaneO2] = 0.0;
+		double invW = 0.0;
+		for( std::size_t s = 0; s < MethaneCarbon; ++s ) {
+			const auto* sp = propane.FindSpecies(propane.SpeciesOrder()[s].c_str());
+			invW += richPropane.constituent[s] / sp->molecularWeightKGPerKMol;
+		}
+		const double rhoRich = propane.ThermodynamicPressurePa() / (8314.46261815324 * richPropane.temperatureK * invW);
+		for( double& q : richPropane.constituent ) q *= rhoRich;
+		richPropane.rhoTotalZ = zRich * rhoRich;
+		Check(propane.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(richPropane, propane),
+			richPropane.temperatureK, richPropane.sensibleEnergyJPerM3, &error),
+			"propane rich O2-free cell closes thermochemistry");
+		MethaneReactionStep lspStep;
+		lspStep.deltaTimeS = 0.001;
+		lspStep.mixingTimeS = 0.05;
+		lspStep.primaryEligible = true;
+		lspStep.sootOxidationEnabled = true;
+		lspStep.maximumAcceptedTemperatureK = 2300.0;
+		MethaneSourcePacket pPacket;
+		MethaneCellState postPropane;
+		Check(BuildMethaneReactionPacket(richPropane, propane, lspStep, pPacket, &error,
+			&postPropane, -1.0, propane.DefaultSootLspPrefactorM3PerKGS(), 1,
+			propane.DefaultSootLtbDiameterNM()) &&
+			pPacket.grossCarbonFormedKGPerM3 > 0.0 &&
+			pPacket.constituentDelta[MethaneO2] == 0.0 &&
+			pPacket.constituentDelta[MethaneCO2] < 0.0 &&
+			richPropane.constituent[MethaneCO2] + pPacket.constituentDelta[MethaneCO2] >= -1.0e-12 &&
+			pPacket.gasHeatReleaseWPerM3 >= 0.0 &&
+			ValidateFrozenMethaneSourcePacketLedger(richPropane, lspStep, propane, pPacket, &error),
+			"propane O2-free LSP forms soot via C3H8+2CO2->5C+4H2O with zero O2 delta, non-negative gas HRR, and closed ledger");
+		double dMass = 0.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s ) dMass += pPacket.constituentDelta[s];
+		Check(std::fabs(dMass) < 1.0e-12, "propane O2-free LSP packet is mass-neutral");
+		const auto& emat = propane.ElementMassFractionMatrix();
+		for( unsigned int el = 0; el < 4; ++el ) {
+			double dEl = 0.0;
+			for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+				dEl += emat[el * 7u + s] * pPacket.constituentDelta[s];
+			Check(std::fabs(dEl) < 1.0e-12, "propane O2-free LSP packet conserves C, H, O, N");
+		}
+		MethaneCellState appliedPropane;
+		Check(ApplySourcePacket(richPropane, pPacket, propane, appliedPropane, &error) &&
+			appliedPropane.constituent[MethaneCarbon] > 0.0,
+			"propane O2-free LSP source packet applies cleanly");
+		CellMolecularTransportEvaluation pMol;
+		Check(EvaluateCellMolecularTransport(richPropane, propane, propaneTransport,
+			FireStateProducerPrecision::Binary64, pMol, &error) &&
+			pMol.molecularViscosityPaS > 0.0 && pMol.molecularConductivityWPerMK > 0.0,
+			"propane molecular transport evaluates cleanly from propane transport record");
+		// Propane with soot_lsp_prefactor off (-1.0) and unset RISE_FIRE_METHANE_SOOT_YIELD
+		// must form exact 0.0 soot (must NOT fall back to the record's 0.0046 NIST net yield).
+		MethaneCellState reactingPropane;
+		reactingPropane.temperatureK = 1400.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			reactingPropane.constituent[s] = zStPropane * propane.InjectedMassFractions()[s] +
+				(1.0 - zStPropane) * propane.AmbientMassFractions()[s];
+		double invWReact = 0.0;
+		for( std::size_t s = 0; s < MethaneCarbon; ++s ) {
+			const auto* sp = propane.FindSpecies(propane.SpeciesOrder()[s].c_str());
+			invWReact += reactingPropane.constituent[s] / sp->molecularWeightKGPerKMol;
+		}
+		const double rhoReact = propane.ThermodynamicPressurePa() /
+			(8314.46261815324 * reactingPropane.temperatureK * invWReact);
+		for( double& q : reactingPropane.constituent ) q *= rhoReact;
+		reactingPropane.rhoTotalZ = zStPropane * rhoReact;
+		Check(propane.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(reactingPropane, propane),
+			reactingPropane.temperatureK, reactingPropane.sensibleEnergyJPerM3, &error),
+			"propane reacting stoichiometric cell closes thermochemistry");
+		MethaneSourcePacket pOffPacket;
+		MethaneCellState postOffPropane;
+		Check(BuildMethaneReactionPacket(reactingPropane, propane, lspStep, pOffPacket, &error,
+			&postOffPropane, -1.0, -1.0, 1, propane.DefaultSootLtbDiameterNM()) &&
+			pOffPacket.constituentDelta[MethaneCH4] < 0.0 &&
+			pOffPacket.grossCarbonFormedKGPerM3 == 0.0 &&
+			pOffPacket.constituentDelta[MethaneCarbon] == 0.0 &&
+			MethaneGrossSootYieldKGPerKGFuel(propane) == 0.0,
+			"propane with soot_lsp_prefactor off forms exact 0.0 soot (does not inject NIST net yield 0.0046)");
+	}
+
 	if( failures ) {
 		std::printf("FireSimulationSolverTest: %d failure(s)\n",failures);
 		return 1;

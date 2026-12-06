@@ -2282,10 +2282,13 @@ namespace RISEFireProductionFP64
 			const std::size_t cells=shape.CellCount();
 			std::uint64_t ownerWorkingSetBytes=0u;
 			RISE::FireCase::RecordV1 sealedCase;std::string caseError;
-			const RISE::FireSimulationMethaneRecord& methane=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
 			if(!FireProductionFrozenSourcePacketSealMatches(request.source,error))
 				return Fail(error,"projected-Heun owner source is invalid");
+			const RISE::FireSimulationMethaneRecord* pFuel=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+					request.source.MethaneRecordId());
+			if(!pFuel)return Fail(error,"projected-Heun owner fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& methane=*pFuel;
 			if(!FireProductionProjectedHeunCPUOwnerWorkingSetBytes(shape,ownerWorkingSetBytes,
 				!request.physicalContract.bottomFuelMassFluxKGPerM2S.empty()))
 				return Fail(error,"projected-Heun owner working-set query failed");
@@ -2445,7 +2448,9 @@ namespace RISEFireProductionFP64
 				scalar.sourceDelta=request_.source.SourceDelta();
 				scalar.frozenVelocityMPerS=projection.velocityMPerS;
 				scalar.pressureOpenInflow=projection.pressureOpenInflow;
-				physical=request_.physicalContract;physical.conservativeValues=state;
+				physical=request_.physicalContract;
+				if(physical.fuelRecordId.empty())physical.fuelRecordId=request_.source.MethaneRecordId();
+				physical.conservativeValues=state;
 				physical.temperatureK=temperatureK;
 				physical.diffusivityM2PerS=coefficients.diffusivityM2PerS;
 				physical.conductivityWPerMK=coefficients.conductivityWPerMK;
@@ -2623,7 +2628,11 @@ namespace RISEFireProductionFP64
 				for(std::size_t cell=0u;cell<cells;++cell){std::array<double,9> tuple={{}};
 					for(std::size_t component=0u;component<9u;++component)tuple[component]=
 						static_cast<double>(scalarAcceptance.accepted[component*cells+cell]);
-					double ratio=0.0;RISE::FireSimulationMethaneRecord::PhysicalV1().
+					double ratio=0.0;
+					const RISE::FireSimulationMethaneRecord* pTraceFuel=
+						RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+							request_.source.MethaneRecordId());
+					(pTraceFuel?*pTraceFuel:RISE::FireSimulationMethaneRecord::PhysicalV1()).
 						AcceptedConservativeVolumeRatioByComponentOrder(tuple.data(),tuple.size(),
 							RISE::FireStateProducerPrecision::Binary32,ratio,0);
 					trace.representedPressureRatio[cell]=static_cast<double>(ratio);}
@@ -3274,6 +3283,7 @@ namespace RISEFireProductionFP64
 					return Fail(error,"projected-Heun R2 transport payload differs");
 				FireProductionScalarPhysicalFluxPrerequisiteRequest physical=
 					request_.physicalContract;
+				if(physical.fuelRecordId.empty())physical.fuelRecordId=request_.source.MethaneRecordId();
 				physical.conservativeValues=work_.conservativeValues;
 				physical.temperatureK=work_.committedEOS.temperatureK;
 				physical.diffusivityM2PerS=coefficients.diffusivityM2PerS;
@@ -3376,7 +3386,11 @@ namespace RISEFireProductionFP64
 				for(std::size_t cell=0u;cell<cells;++cell){std::array<double,9> tuple={{}};
 					for(std::size_t component=0u;component<9u;++component)tuple[component]=
 						static_cast<double>(work_.conservativeValues[component*cells+cell]);
-					double ratio=0.0;RISE::FireSimulationMethaneRecord::PhysicalV1().
+					double ratio=0.0;
+					const RISE::FireSimulationMethaneRecord* pR2Fuel=
+						RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+							request_.source.MethaneRecordId());
+					(pR2Fuel?*pR2Fuel:RISE::FireSimulationMethaneRecord::PhysicalV1()).
 						AcceptedConservativeVolumeRatioByComponentOrder(tuple.data(),tuple.size(),
 							RISE::FireStateProducerPrecision::Binary32,ratio,0);
 					trace.representedPressureRatio[cell]=static_cast<double>(ratio);}

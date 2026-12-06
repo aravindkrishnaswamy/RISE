@@ -137,6 +137,8 @@ V Parameters(double tier, bool cpu, bool fast, double endS)
 	if (fast && std::getenv("RISE_M8B_FIXED_VCYCLES")) m.emplace_back("fast_fixed_vcycles", V::Bool(true));
 	// The sustained ignition pilot on both backends (its case record, validated on each).
 	if (const char* pilot = std::getenv("RISE_M8B_PILOT_DURATION")) m.emplace_back("pilot_duration", V::String(pilot));
+	// Multi-fuel selection (e.g., "propane") on both backends.
+	if (const char* fuel = std::getenv("RISE_M8B_FUEL")) m.emplace_back("fuel", V::String(fuel));
 	return V::MapValue(m);
 }
 
@@ -150,7 +152,8 @@ bool FireState(const Bytes& checkpoint, const fs::path& scratch, FireRun::Methan
 	if (length > checkpoint.size()-16) { error = "bad trailer"; return false; }
 	const std::size_t fire = checkpoint.size() - 16 - static_cast<std::size_t>(length);
 	WriteBytes(scratch, Bytes(checkpoint.begin(), checkpoint.begin() + static_cast<std::ptrdiff_t>(fire)));
-	return FireRun::LoadMethaneRunCheckpoint(scratch, state, error);
+	const char* fuel = std::getenv("RISE_M8B_FUEL");
+	return FireRun::LoadMethaneRunCheckpoint(scratch, state, error, fuel ? fuel : "methane");
 }
 
 // One line per accepted state: time, then every cell's 9 binary32 conservative words and
@@ -672,6 +675,41 @@ void CPUOnly(const fs::path& root)
 	const State sr = Load(root/"resume"/"state.txt");
 	Check(resumed == 0 && SameBits(s1, sr), "restoring the step-1 checkpoint and taking one step reproduces step 2 "
 		"bit for bit (4 workers after 1)", d);
+	// Propane (C3H8) stop/resume bit-identity across worker counts + cross-fuel checkpoint refusal.
+	{
+		std::string pa, pr, badPropaneRestore, badMethaneRestore;
+		const int pRun = SolverRun(root/"propane_w2", kTier, true, true, kEnd, steps, 1, "-",
+			{"RISE_FIRE_WORKERS=2", "RISE_M8B_FUEL=propane"}, pa);
+		fs::create_directories(root/"propane_resume");
+		fs::copy(root/"propane_w2"/"legacy", root/"propane_resume"/"legacy", fs::copy_options::recursive);
+		const int pResumed = SolverRun(root/"propane_resume", kTier, true, true, kEnd, steps - 1, 0,
+			(root/"propane_w2"/"checkpoint.bin").string(), {"RISE_FIRE_WORKERS=4", "RISE_M8B_FUEL=propane"}, pr);
+		const State sp = Load(root/"propane_w2"/"state.txt"), spr = Load(root/"propane_resume"/"state.txt");
+		Check(pRun == 0 && pResumed == 0 && SameBits(sp, spr),
+			"propane CPU stop/resume reproduces step 2 bit for bit (4 workers after 2)", pa + pr);
+		// Cross-fuel checkpoint refusal through FireSolver::Restore (both directions).
+		fs::create_directories(root/"cross_p_from_m");
+		fs::copy(root/"w1"/"legacy", root/"cross_p_from_m"/"legacy", fs::copy_options::recursive);
+		const int pFromM = SolverRun(root/"cross_p_from_m", kTier, true, true, kEnd, 1, 0,
+			(root/"w1"/"checkpoint.bin").string(), {"RISE_FIRE_WORKERS=2", "RISE_M8B_FUEL=propane"}, badPropaneRestore);
+		fs::create_directories(root/"cross_m_from_p");
+		fs::copy(root/"propane_w2"/"legacy", root/"cross_m_from_p"/"legacy", fs::copy_options::recursive);
+		const int mFromP = SolverRun(root/"cross_m_from_p", kTier, true, true, kEnd, 1, 0,
+			(root/"propane_w2"/"checkpoint.bin").string(), {"RISE_FIRE_WORKERS=2"}, badMethaneRestore);
+		Check(pFromM != 0 && badPropaneRestore.find("ERROR restore") != std::string::npos &&
+			mFromP != 0 && badMethaneRestore.find("ERROR restore") != std::string::npos,
+			"FireSolver::Restore refuses cross-fuel checkpoints in both directions (methane<->propane)",
+			badPropaneRestore + badMethaneRestore);
+		// Direct LoadMethaneRunCheckpoint cross-fuel refusal (default "methane" rejects propane checkpoint, and vice versa).
+		FireRun::MethaneRunCheckpoint loaded;
+		std::string ckErr;
+		const bool pAsMethane = FireRun::LoadMethaneRunCheckpoint(root/"propane_w2"/"fire.checkpoint", loaded, ckErr);
+		const bool pAsPropane = FireRun::LoadMethaneRunCheckpoint(root/"propane_w2"/"fire.checkpoint", loaded, ckErr, "propane");
+		const bool mAsPropane = FireRun::LoadMethaneRunCheckpoint(root/"w1"/"fire.checkpoint", loaded, ckErr, "propane");
+		Check(!pAsMethane && pAsPropane && loaded.fuelId == "propane" && !mAsPropane,
+			"LoadMethaneRunCheckpoint refuses cross-fuel checkpoints (default methane rejects propane; propane rejects methane)",
+			ckErr);
+	}
 	// Physical sanity: finite, positive densities, ambient far field, fuel entering at the burner,
 	// the gas warming near it and moving up.
 	bool finite = s1.ok, positive = s1.ok;
@@ -986,6 +1024,8 @@ int main(int argc, char** argv)
 				// pilot_duration 16 (a different, SYNTHETIC_NON_PREDICTIVE case): both backends take it and
 				// agree over the first steps. Its sustained phase (past 2.106 s) is far beyond this test.
 				if (!curve) Agreement(root/"pilot", 3, true, {"RISE_M8B_PILOT_DURATION=16"}, false);
+				// Multi-fuel propane (C3H8): both Metal and CPU backends run it and agree to binary32 rounding.
+				if (!curve) Agreement(root/"propane", 3, true, {"RISE_M8B_FUEL=propane"}, false);
 			}
 		}
 	} catch (const std::exception& e) {

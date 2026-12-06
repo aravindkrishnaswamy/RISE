@@ -759,9 +759,9 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 2 && !completed.Find("backend") &&
-		!completed.Find("pilot_duration"),
-		"completion states every schema parameter but backend (keyed only as cpu) and keyed-only-when-set options", error);
+		completed.GetMap().size() == schema.parameters.size() - 3 && !completed.Find("backend") &&
+		!completed.Find("fuel") && !completed.Find("pilot_duration"),
+		"completion states every schema parameter but backend/fuel (keyed only when non-default) and keyed-only-when-set options", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
 		completed.Find("pool_diameter_m") && completed.Find("pool_diameter_m")->GetFloat() == 0.3,
@@ -800,6 +800,23 @@ void TestFire(const fs::path& root)
 	Check(keyOf(window + "\tbackend\tmetal\n") == base, "backend metal (the default) keys like backend left out");
 	const std::string cpuKey = keyOf(window + "\tbackend\tcpu\n");
 	Check(!cpuKey.empty() && cpuKey != base && cpuKey.size() == 64, "backend cpu has its own key", cpuKey);
+	Check(keyOf(window + "\tfuel\tmethane\n") == base, "fuel methane (the default) keys like fuel left out");
+	const std::string propaneKey = keyOf(window + "\tfuel\tpropane\n");
+	Check(!propaneKey.empty() && propaneKey != base && propaneKey.size() == 64, "fuel propane has its own key", propaneKey);
+	const std::string propaneNistKey = keyOf(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t34.4\n");
+	Check(!propaneNistKey.empty() && propaneNistKey != propaneKey && propaneNistKey.size() == 64,
+		"NIST 0.37 m / 34.4 kW propane scene parses and gets its own key", propaneNistKey);
+	{
+		WriteText(dir/"propane_defaults.RISEscene", FireScene(window + "\tfuel\tpropane\n"));
+		Scene pv;
+		V pCompleted;
+		std::string pErr;
+		Check(Load(dir/"propane_defaults.RISEscene", pv) && pv.J() && pv.J()->SimulationSpecs().size() == 1 &&
+			schema.completeParameters(pv.J()->SimulationSpecs()[0].parameters, pCompleted, pErr) &&
+			pCompleted.Find("fuel") && pCompleted.Find("fuel")->GetText() == "propane" &&
+			pCompleted.Find("soot_lsp_prefactor") && pCompleted.Find("soot_lsp_prefactor")->GetText() == "15",
+			"fuel propane completes soot_lsp_prefactor to 15 from PhysicalPropaneV1", pErr);
+	}
 	for (const std::string& change : {"\tmode\tfast\n", "\ttier\t6\n", "\tinert_plume\tTRUE\n", "\tadvective_cfl\t0.4\n",
 		"\tsoot_self_absorption\t1\n", "\tvreman_zone\tbelow:16:0.2857\n\tcompact_viscous_stencil\tTRUE\n"})
 		Check(keyOf(window + change) != base, "the key follows " + change.substr(1, change.find('\t', 1) - 1));
@@ -872,8 +889,13 @@ void TestFire(const fs::path& root)
 	Check(refused("zone", FireScene(window + "\tvreman_zone\tsideways\n")), "a malformed vreman_zone is refused");
 	Check(refused("level", FireScene(window + "\tsoot_self_absorption\t3\n")), "soot_self_absorption 3 is refused (0..2)");
 	Check(refused("pool", FireScene(window + "\tpool_diameter_m\t0.4\n")), "a pool other than 0.30 m is refused");
+	Check(refused("methane_37", FireScene(window + "\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t34.4\n")) &&
+		refused("propane_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.33\n")) &&
+		refused("propane_37_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t33\n")),
+		"unsupported (fuel, pool_diameter_m, heat_release_rate_kw) pairs are refused at scene load");
 	Check(refused("mode", FireScene(window + "\tmode\tturbo\n")), "an unknown mode is refused");
 	Check(refused("backend", FireScene(window + "\tbackend\tgpu\n")), "an unknown backend is refused");
+	Check(refused("fuel", FireScene(window + "\tfuel\tkero\n")), "an unknown fuel is refused");
 	Check(refused("pilot1", FireScene(window + "\tpilot_duration\t1\n")) &&
 		refused("pilot17", FireScene(window + "\tpilot_duration\t17\n")),
 		"pilot_duration outside (1, 16] is refused (1 is stated by leaving it out)");

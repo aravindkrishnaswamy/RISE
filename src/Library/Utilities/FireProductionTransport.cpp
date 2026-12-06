@@ -1274,9 +1274,12 @@ namespace RISE
 			sourceInputIdentity_==0u||globalRadiationIdentity_==0u||
 			packetContentIdentity_==0u||packetIdentity_==0u)
 			return Fail(error,"canonical frozen source-packet seal metadata is invalid");
+		const RISE::FireSimulationMethaneRecord* pFuel=
+			RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(methaneRecordId_);
+		if(!pFuel)return Fail(error,"canonical frozen source-packet seal fuel record is unknown");
 		for(const float value:beginningTemperatureK_)if(!std::isfinite(value)||
-			value<RISE::FireSimulationMethaneRecord::PhysicalV1().TemperatureMinK()||
-			value>RISE::FireSimulationMethaneRecord::PhysicalV1().TemperatureMaxK())return Fail(error,
+			value<pFuel->TemperatureMinK()||
+			value>pFuel->TemperatureMaxK())return Fail(error,
 				"production canonical source beginning temperature is invalid");
 		for(const float value:sourceDelta_)if(!std::isfinite(value)||
 			(value==0.0f&&std::signbit(static_cast<double>(value))))return Fail(error,
@@ -2263,8 +2266,11 @@ namespace RISE
 		result=FireProductionScalarPhysicalFluxPrerequisiteResult();
 		try {
 			const FireProductionProjectionShape& shape=request.shape;
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=request.fuelRecordId.empty()?
+				&RISE::FireSimulationMethaneRecord::PhysicalV1():
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(request.fuelRecordId);
+			if(!pRecord)return Fail(error,"physical scalar-flux prerequisite fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			const RISE::FireCertifiedNullspace& projection=record.NonadvectiveFluxProjection();
 			if(shape.nx<4u||shape.nx>1024u||shape.ny<4u||shape.ny>1024u||
 				shape.nz<4u||shape.nz>1024u||!(shape.cellWidthM>0.0f)||
@@ -2569,7 +2575,8 @@ namespace RISE
 				((stage.role==FireProductionScalarHeunFluxRole::HeunAverage)!=
 					(stage.parentCompositionIdentity[0]!=0u&&
 					 stage.parentCompositionIdentity[1]!=0u))||
-				stage.methaneRecordId!=RISE::FireSimulationMethaneRecord::PhysicalV1().RecordId())
+				stage.methaneRecordId.empty()||
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(stage.methaneRecordId)==nullptr)
 				return Fail(error,"scalar Heun flux-stage identity is invalid");
 			std::array<std::size_t,3> expectedOffset={{0u,
 				FireProductionProjectionFaceCount(shape,0u),0u}};
@@ -2647,8 +2654,11 @@ namespace RISE
 						}
 				}
 			}
+			const RISE::FireSimulationMethaneRecord* pStageFuel=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(stage.methaneRecordId);
+			if(!pStageFuel)return Fail(error,"scalar Heun flux-stage fuel record is unknown");
 			const RISE::FireCertifiedNullspace& projection=
-				RISE::FireSimulationMethaneRecord::PhysicalV1().NonadvectiveFluxProjection();
+				pStageFuel->NonadvectiveFluxProjection();
 			// Validate retained operands in place: validation must not allocate
 			// an unaccounted fourth inlet payload while averaging three stages.
 			if(!ValidPrescribedInlet(stage,shape,pair.boundary,error))return false;
@@ -2743,8 +2753,11 @@ namespace RISE
 			expectedOffset[2]=expectedOffset[1]+FireProductionProjectionFaceCount(shape,1u);
 			const std::size_t allFaces=expectedOffset[2]+
 				FireProductionProjectionFaceCount(shape,2u);
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=physicalRequest.fuelRecordId.empty()?
+				&RISE::FireSimulationMethaneRecord::PhysicalV1():
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(physicalRequest.fuelRecordId);
+			if(!pRecord)return Fail(error,"scalar Heun flux-stage fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			if(!(advectiveFluxPair.timeStepS>0.0f)||!std::isfinite(
 				advectiveFluxPair.timeStepS)||advectiveFluxPair.packedFaceOffset!=expectedOffset||
 				advectiveFluxPair.lowFlux.size()!=9u*allFaces||
@@ -2877,7 +2890,8 @@ namespace RISE
 			!(seal.TimeStepS()>0.0f)||!std::isfinite(seal.TimeStepS())||
 			seal.AttemptIdentity()==0u||!ValidDivergenceTargetRole(seal.Role())||
 			!ValidProjectionBoundaryTopology(seal.Boundary())||
-			seal.MethaneRecordId()!=RISE::FireSimulationMethaneRecord::PhysicalV1().RecordId()||
+			seal.MethaneRecordId().empty()||
+			RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(seal.MethaneRecordId())==nullptr||
 			seal.TargetPerS().size()!=shape.CellCount()||seal.SourcePacketIdentity()==0u||
 			seal.FluxCompositionIdentity()==0u||!std::isfinite(
 				seal.MaximumScaledExpansion()))return Fail(error,
@@ -2927,8 +2941,10 @@ namespace RISE
 			FireProductionScalarHeunFluxStage stage;
 			if(!ComposeFireProductionScalarHeunFluxStageCPU(attemptIdentity,fluxRole,
 				advectiveRequest,physicalRequest,stage,error))return false;
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(source.MethaneRecordId());
+			if(!pRecord)return Fail(error,"scalar base divergence-target fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			if(stage.methaneRecordId!=source.MethaneRecordId()||
 				stage.methaneRecordId!=record.RecordId())return Fail(error,
 					"scalar base divergence-target record identity differs");
@@ -3083,7 +3099,8 @@ namespace RISE
 			FireProductionScalarProjectionTargetSeal computed;
 			computed.shape_=base.Shape();computed.timeStepS_=base.TimeStepS();
 			computed.attemptIdentity_=base.AttemptIdentity();computed.role_=base.Role();
-			computed.boundary_=base.Boundary();computed.targetPerS_=base.TargetPerS();
+			computed.boundary_=base.Boundary();computed.methaneRecordId_=base.MethaneRecordId();
+			computed.targetPerS_=base.TargetPerS();
 			bool pressureOpen=false;
 			for(const FireProductionProjectionBoundary value:computed.boundary_)
 				pressureOpen=pressureOpen||value==FireProductionProjectionPressureOpen;
@@ -3164,8 +3181,11 @@ namespace RISE
 				current.CorrectionIteration()==std::numeric_limits<std::uint32_t>::max()||
 				acceptedCandidate.size()!=9u*current.Shape().CellCount())return Fail(error,
 					"projected-Heun r70 candidate lineage is invalid");
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=current.MethaneRecordId().empty()?
+				&RISE::FireSimulationMethaneRecord::PhysicalV1():
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(current.MethaneRecordId());
+			if(!pRecord)return Fail(error,"projected-Heun r70 target fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			const std::size_t cells=current.Shape().CellCount();
 			std::vector<double> correction(cells,0.0);
 			std::vector<double> corrected(cells,0.0);
@@ -3191,7 +3211,8 @@ namespace RISE
 			FireProductionScalarProjectionTargetSeal computed;
 			computed.shape_=current.Shape();computed.timeStepS_=current.TimeStepS();
 			computed.attemptIdentity_=current.AttemptIdentity();computed.role_=current.Role();
-			computed.boundary_=current.Boundary();computed.targetPerS_.resize(cells);
+			computed.boundary_=current.Boundary();computed.methaneRecordId_=current.MethaneRecordId();
+			computed.targetPerS_.resize(cells);
 			computed.baseTargetIdentity_=current.BaseTargetIdentity();
 			computed.parentTargetIdentity_=current.TargetIdentity();
 			computed.acceptedCandidateIdentity_=acceptedCandidateIdentity;
@@ -3236,13 +3257,17 @@ namespace RISE
 				endpointFlux.physicalEnergyFluxWPerM2.size()!=allFaces||
 				!endpointFlux.fp64ReferenceIdentityVerified)return Fail(error,
 					"projected-Heun endpoint physical flux is invalid");
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(source.MethaneRecordId());
+			if(!pRecord||endpointFlux.methaneRecordId!=source.MethaneRecordId())
+				return Fail(error,"projected-Heun endpoint fuel record is invalid");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			FireProductionScalarProjectionTargetSeal computed;
 			computed.shape_=shape;computed.timeStepS_=source.TimeStepS();
 			computed.attemptIdentity_=source.AttemptIdentity();
 			computed.role_=FireProductionScalarDivergenceTargetRole::R1Base;
 			computed.boundary_=endpointFlux.boundary;
+			computed.methaneRecordId_=source.MethaneRecordId();
 			computed.targetPerS_.assign(cells,0.0f);
 			std::uint64_t baseHash=UINT64_C(14695981039346656037);
 			static const char domain[]="RISE projected-Heun endpoint base target v1";
@@ -3414,8 +3439,11 @@ namespace RISE
 					second.advectiveGasFluxDeltaKGPerM2S[axis],
 					computed.advectiveGasFluxDeltaKGPerM2S[axis]))return Fail(error,
 						"scalar Heun averaged gas flux is nonfinite");
+			const RISE::FireSimulationMethaneRecord* pAvgFuel=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(first.methaneRecordId);
+			if(!pAvgFuel)return Fail(error,"scalar Heun flux-stage average fuel record is unknown");
 			const RISE::FireCertifiedNullspace& projection=
-				RISE::FireSimulationMethaneRecord::PhysicalV1().NonadvectiveFluxProjection();
+				pAvgFuel->NonadvectiveFluxProjection();
 			const double epsilon64=std::numeric_limits<double>::epsilon(),
 				gamma64=(8.0*epsilon64)/(1.0-8.0*epsilon64);
 			for(std::size_t face=0u;face<allFaces;++face)
@@ -3507,8 +3535,10 @@ namespace RISE
 	{
 		result=FireProductionScalarEOSAcceptanceResult();
 		try {
-			const RISE::FireSimulationMethaneRecord& record=
-				RISE::FireSimulationMethaneRecord::PhysicalV1();
+			const RISE::FireSimulationMethaneRecord* pRecord=
+				RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(request.methaneRecordId);
+			if(!pRecord)return Fail(error,"scalar EOS acceptance fuel record is unknown");
+			const RISE::FireSimulationMethaneRecord& record=*pRecord;
 			RISE::FireCase::RecordV1 sealedCase;std::string caseError;
 			if(!record.IsValid()||request.methaneRecordId!=record.RecordId()||
 				!CanonicalEOSRecordId(request.methaneRecordId)||
@@ -3614,8 +3644,10 @@ namespace RISE
 		const FireProductionScalarEOSAcceptanceRequest& request,
 		const FireProductionScalarEOSAcceptanceResult& result )
 	{
-		const RISE::FireSimulationMethaneRecord& record=
-			RISE::FireSimulationMethaneRecord::PhysicalV1();
+		const RISE::FireSimulationMethaneRecord* pRecord=
+			RISE::FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(request.methaneRecordId);
+		if(!pRecord)return false;
+		const RISE::FireSimulationMethaneRecord& record=*pRecord;
 		RISE::FireCase::RecordV1 sealedCase;std::string caseError;
 		if(!result.accepted||!ValidEOSStage(request.stage)||!record.IsValid()||
 			request.methaneRecordId!=record.RecordId()||

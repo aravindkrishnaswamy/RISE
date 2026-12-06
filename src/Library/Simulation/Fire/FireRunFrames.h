@@ -86,7 +86,8 @@ namespace RISE
 	bool ApplyFloorEmissivityOption(FireCase::AuthoredV1& authored);
 	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored);
 	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored);
-	RISECBOR64::Bytes AerosolRecord();
+	RISECBOR64::Bytes AerosolRecord(
+		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1());
 	RISECBOR64::Bytes SyntheticChemRecord();
 	RISECBOR64::Bytes ManifestBytes( const std::string& firstDigest,
 		const std::string& secondDigest, const char* endPolicy="hold",
@@ -103,12 +104,15 @@ namespace RISE
 		const std::vector<std::pair<std::string,std::string> >& sequenceFrames={},
 		const double authoredCaseDurationS=0.0,const double authoredCaseFramesPerS=0.0,
 		const bool prescribedProductionBurner=false,const bool r244LateralDouble=false,
-		const bool r246TopDouble=false );
+		const bool r246TopDouble=false,const std::string& fuelId="methane" );
 	bool PartialTemporalManifestEnabled();
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(
 		const std::filesystem::path& runDirectory,const std::filesystem::path& frameDirectory,
 		const double resolutionTier,const double frameCadenceS,const double targetTimeS,
-		const bool r244LateralDouble,const bool r246TopDouble);
+		const bool r244LateralDouble,const bool r246TopDouble,
+		const double poolDiameterM=CapstonePoolDiameterM,
+		const double heatReleaseRateKW=CapstoneHeatReleaseRateKW,
+		const std::string& fuelId="methane");
 	bool CurrentExecutableDigest(const RISECBOR64::Bytes& buildRecord,
 		std::string& digest,std::string& error);
 	}

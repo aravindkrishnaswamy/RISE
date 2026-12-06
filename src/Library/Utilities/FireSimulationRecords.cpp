@@ -27,6 +27,7 @@ namespace RISE
 	namespace
 	{
 #include "FireSimulationRecordData.inc"
+#include "FireSimulationPropaneRecordData.inc"
 #include "FireGasOpacityRecordData.inc"
 
 		const double kUniversalGasConstantJPerKMolK = 8314.46261815324;
@@ -1937,7 +1938,7 @@ namespace RISE
 	// FireSimulationMethaneRecord: r51 methane substrate and r60 gate
 	// ==================================================================
 	FireSimulationMethaneRecord::FireSimulationMethaneRecord() :
-		m_valid(false), m_temperatureMinK(0.0), m_temperatureMaxK(0.0),
+		m_valid(false), m_fuelId("methane"), m_temperatureMinK(0.0), m_temperatureMaxK(0.0),
 		m_referenceTemperatureK(0.0), m_pressurePa(0.0),
 		m_lowerHeatingValueJPerKG(0.0), m_stoichiometricOxygenKGPerKGFuel(0.0),
 		m_sootOxygenKGPerKGCarbon(0.0), m_sootCO2KGPerKGCarbon(0.0),
@@ -1959,17 +1960,12 @@ namespace RISE
 		std::string* error
 		)
 	{
-		const std::vector<std::string> expectedSpecies = {
-			"CH4", "O2", "N2", "CO2", "H2O", "CO", "C(gr)"
-		};
 		const std::vector<std::string> expectedElements = {"C", "H", "O", "N"};
-		const std::vector<std::string> expectedState = {
-			"rho_tot_Z", "q:CH4", "q:O2", "q:N2", "q:CO2", "q:H2O", "q:CO", "q:C(gr)"
-		};
 		std::string version, kind, status, recordClass, schema, sourceSnapshot;
 		if( !ValidateSchemaHeader(record,error) ||
 			!ReadText(record,"version",version,error) || version != "1.0.0-preview.1" ||
-			!ReadText(record,"record_kind",kind,error) || kind != "fire_sim_methane_fuel_closure" ||
+			!ReadText(record,"record_kind",kind,error) ||
+			(kind != "fire_sim_methane_fuel_closure" && kind != "fire_sim_fuel_closure") ||
 			!ReadText(record,"record_name",m_recordName,error) ||
 			!ReadText(record,"record_status",status,error) || status != "preview_only" ||
 			!ReadText(record,"record_class",recordClass,error) || recordClass != "physical_fuel_preset" ||
@@ -1984,25 +1980,48 @@ namespace RISE
 			!ReadEnvelope(record,"thermodynamic_pressure_Pa",m_pressurePa,error) ||
 			m_pressurePa != 101325.0 ||
 			!ReadTextArray(record,"species_order",m_speciesOrder,16,error) ||
-			m_speciesOrder != expectedSpecies ||
+			m_speciesOrder.size() != 7u ||
 			!ReadTextArray(record,"element_order",m_elementOrder,16,error) ||
 			m_elementOrder != expectedElements ||
 			!ReadBlockers(record,m_predictiveBlockers,error) ) {
-			return Fail(error,"fire-simulation methane record header is invalid");
+			return Fail(error,"fire-simulation fuel record header is invalid");
 		}
+		const bool isLegacyMethane = (kind == "fire_sim_methane_fuel_closure");
+		if( isLegacyMethane ) {
+			m_fuelId = "methane";
+			if( m_speciesOrder[0] != "CH4" ) {
+				return Fail(error,"fire-simulation methane record species_order[0] is not CH4");
+			}
+		} else {
+			if( !ReadText(record,"fuel_id",m_fuelId,error) || m_fuelId.empty() ||
+				m_speciesOrder[0].empty() ) {
+				return Fail(error,"fire-simulation fuel record is missing fuel_id or fuel species");
+			}
+		}
+		const std::vector<std::string> expectedSpecies = {
+			m_speciesOrder[0], "O2", "N2", "CO2", "H2O", "CO", "C(gr)"
+		};
+		if( m_speciesOrder != expectedSpecies ) {
+			return Fail(error,"fire-simulation fuel record species_order is invalid");
+		}
+		const std::vector<std::string> expectedState = {
+			"rho_tot_Z", std::string("q:") + m_speciesOrder[0], "q:O2", "q:N2", "q:CO2", "q:H2O", "q:CO", "q:C(gr)"
+		};
 		const RISECBOR64::Value* constantsSource = Required(
 			record,"operational_constants_source",RISECBOR64::Value::Map,error);
 		std::string constantsName, constantsDigest;
 		double constantsRevision = 0.0;
 		if( !constantsSource || constantsSource->GetMap().size() != 3 ||
 			!ReadText(*constantsSource,"record_name",constantsName,error) ||
-			constantsName != "fire-fuel-methane-v1" ||
+			constantsName.empty() ||
 			!ReadText(*constantsSource,"source_file_sha256",constantsDigest,error) ||
-			constantsDigest != "be8c6642d306361a6aae36f7d648399f21232dc52490b3db0114a853b37f3307" ||
+			constantsDigest.size() != 64 ||
 			!constantsSource->Find("design_revision") ||
 			!ReadNumber(*constantsSource->Find("design_revision"),constantsRevision,error) ||
-			constantsRevision != 52.0 ) {
-			return Fail(error,"fire-simulation methane operational-constants authority is invalid");
+			constantsRevision != 52.0 ||
+			(isLegacyMethane && (constantsName != "fire-fuel-methane-v1" ||
+				constantsDigest != "be8c6642d306361a6aae36f7d648399f21232dc52490b3db0114a853b37f3307")) ) {
+			return Fail(error,"fire-simulation fuel operational-constants authority is invalid");
 		}
 
 		auto readOperationalEnvelope = [error](
@@ -2045,9 +2064,11 @@ namespace RISE
 			basisKind != "design_gate_not_measured_property" ||
 			!readOperationalEnvelope(*autoignition,"K","range",
 				m_autoignitionTemperatureK) ||
-			m_pilotTemperatureK != 600.0 || m_autoignitionTemperatureK != 810.4 ||
-			!(m_pilotTemperatureK < m_autoignitionTemperatureK) ) {
-			return Fail(error,"fire-simulation methane ignition taxonomy is invalid");
+			m_pilotTemperatureK != 600.0 ||
+			(isLegacyMethane && m_autoignitionTemperatureK != 810.4) ||
+			!(m_pilotTemperatureK < m_autoignitionTemperatureK) ||
+			!(m_autoignitionTemperatureK < 1500.0) ) {
+			return Fail(error,"fire-simulation fuel ignition taxonomy is invalid");
 		}
 
 		const RISECBOR64::Value* encodedSpecies = Required(
@@ -2055,8 +2076,8 @@ namespace RISE
 		const RISECBOR64::Value* formula = Required(
 			record,"fuel_formula",RISECBOR64::Value::Map,error);
 		if( !encodedSpecies || encodedSpecies->GetArray().size() != expectedSpecies.size() ||
-			!formula || formula->GetMap().size() != 2 ) {
-			return Fail(error,"fire-simulation methane species payload is incomplete");
+			!formula || formula->GetMap().size() < 2 || formula->GetMap().size() > 3 ) {
+			return Fail(error,"fire-simulation fuel species payload is incomplete");
 		}
 		for( std::size_t index=0; index<expectedSpecies.size(); ++index ) {
 			FireThermochemistrySpecies species;
@@ -2065,11 +2086,32 @@ namespace RISE
 				m_referenceTemperatureK,species,error) ) return false;
 			m_thermochemistrySpecies.push_back(species);
 		}
-		double carbonCount = 0.0, hydrogenCount = 0.0;
+		double carbonCount = 0.0, hydrogenCount = 0.0, oxygenCount = 0.0;
 		if( !formula->Find("C") || !formula->Find("H") ||
-			!ReadNumber(*formula->Find("C"),carbonCount,error) || carbonCount != 1.0 ||
-			!ReadNumber(*formula->Find("H"),hydrogenCount,error) || hydrogenCount != 4.0 ) {
+			!ReadNumber(*formula->Find("C"),carbonCount,error) ||
+			!ReadNumber(*formula->Find("H"),hydrogenCount,error) ||
+			carbonCount < 1.0 || std::floor(carbonCount) != carbonCount ||
+			hydrogenCount < 2.0 || std::floor(hydrogenCount) != hydrogenCount ||
+			static_cast<unsigned int>(hydrogenCount) % 2u != 0u ) {
+			return Fail(error,"fire-simulation fuel formula is invalid");
+		}
+		if( formula->Find("O") ) {
+			if( !ReadNumber(*formula->Find("O"),oxygenCount,error) ||
+				oxygenCount < 0.0 || std::floor(oxygenCount) != oxygenCount ) {
+				return Fail(error,"fire-simulation fuel formula oxygen count is invalid");
+			}
+		} else if( formula->GetMap().size() != 2 ) {
+			return Fail(error,"fire-simulation fuel formula has unexpected element");
+		}
+		const unsigned int fuelC = static_cast<unsigned int>(carbonCount);
+		const unsigned int fuelH = static_cast<unsigned int>(hydrogenCount);
+		const unsigned int fuelO = static_cast<unsigned int>(oxygenCount);
+		if( isLegacyMethane && (fuelC != 1u || fuelH != 4u || fuelO != 0u) ) {
 			return Fail(error,"fire-simulation methane formula is invalid");
+		}
+		const int oxygenQuarterNumerator = static_cast<int>(4u * fuelC + fuelH) - static_cast<int>(2u * fuelO);
+		if( oxygenQuarterNumerator <= 0 ) {
+			return Fail(error,"fire-simulation fuel formula has non-positive stoichiometric oxygen");
 		}
 
 		const RISECBOR64::Value* atomicWeights = Required(
@@ -2093,7 +2135,7 @@ namespace RISE
 			}
 		}
 		const unsigned int formulaCounts[7][4] = {
-			{1,4,0,0}, {0,0,2,0}, {0,0,0,2}, {1,0,2,0},
+			{fuelC,fuelH,fuelO,0}, {0,0,2,0}, {0,0,0,2}, {1,0,2,0},
 			{0,2,1,0}, {1,0,1,0}, {1,0,0,0}
 		};
 		std::vector<ExactRational> exactWeights(expectedSpecies.size());
@@ -2192,19 +2234,26 @@ namespace RISE
 			*radiativeEnvelope,"uncertainty",RISECBOR64::Value::Map,error) : 0;
 		std::vector<double> radiativeRange;
 		std::string overridePolicy;
-		if( !sootYieldEnvelope || !radiativeEnvelope || !radiativeUncertainty ||
-			!readOperationalEnvelope(*sootYieldEnvelope,"kg soot / kg fuel",
-				"measured_1sigma",m_sootYieldKGPerKGFuel) ||
-			m_sootYieldKGPerKGFuel != 0.0 ||
+		const bool sootYieldOk = sootYieldEnvelope &&
+			(readOperationalEnvelope(*sootYieldEnvelope,"kg soot / kg fuel",
+				isLegacyMethane ? "measured_1sigma" : "range",m_sootYieldKGPerKGFuel) ||
+			 (!isLegacyMethane && readOperationalEnvelope(*sootYieldEnvelope,"kg soot / kg fuel",
+				"measured_1sigma",m_sootYieldKGPerKGFuel)));
+		if( !sootYieldOk || !radiativeEnvelope || !radiativeUncertainty ||
+			(isLegacyMethane && m_sootYieldKGPerKGFuel != 0.0) ||
+			m_sootYieldKGPerKGFuel < 0.0 || m_sootYieldKGPerKGFuel > 0.5 ||
 			!readOperationalEnvelope(*radiativeEnvelope,"dimensionless","range",
 				m_defaultRadiativeFraction) ||
 			!ReadText(*radiativeEnvelope,"override_policy",overridePolicy,error) ||
 			overridePolicy != "case_record_whole_record_override_with_case_record_id" ||
 			!radiativeUncertainty->Find("magnitude") ||
 			!ReadFloatArray(*radiativeUncertainty->Find("magnitude"),radiativeRange,error) ||
-			radiativeRange.size() != 2 || radiativeRange[0] != 0.07 ||
-			radiativeRange[1] != 0.28 || m_defaultRadiativeFraction != 0.2 ) {
-			return Fail(error,"fire-simulation methane soot/radiative taxonomy is invalid");
+			radiativeRange.size() != 2 ||
+			!(radiativeRange[0] > 0.0 && radiativeRange[0] <= m_defaultRadiativeFraction &&
+				m_defaultRadiativeFraction <= radiativeRange[1] && radiativeRange[1] <= 1.0) ||
+			(isLegacyMethane && (radiativeRange[0] != 0.07 || radiativeRange[1] != 0.28 ||
+				m_defaultRadiativeFraction != 0.2)) ) {
+			return Fail(error,"fire-simulation fuel soot/radiative taxonomy is invalid");
 		}
 		m_radiativeFractionMinimum = radiativeRange[0];
 		m_radiativeFractionMaximum = radiativeRange[1];
@@ -2265,14 +2314,15 @@ namespace RISE
 			!ReadText(*heating,"derivation",derivation,error) ||
 			!ValidateProvenance(*heatingProvenance,error) ||
 			!ReadExactRational(*exactHeatingValue,exactHeating,error) ||
-			!ReadText(*reaction,"equation",equation,error) || equation != "CH4+2O2->CO2+2H2O" ||
+			!ReadText(*reaction,"equation",equation,error) ||
+			(isLegacyMethane ? (equation != "CH4+2O2->CO2+2H2O") : equation.empty()) ||
 			!ReadExactRational(*oxygenValue,oxygen,error) || oxygen.numerator.negative || oxygen.IsZero() ||
 			!ReadExactRational(*reactionEnthalpyValue,reactionEnthalpy,error) ||
 				!reactionEnthalpy.numerator.negative || reactionEnthalpy.IsZero() ||
 			!ReadExactRational(*effectiveOxygenValue,effectiveOxygen,error) ||
 			!ReadExactRational(*effectiveHeatValue,effectiveHeat,error) ||
 			!ReadExactRational(*sootYieldValue,sootYield,error) || !sootYield.IsZero() ||
-			static_cast<double>(sootYield.ToLongDouble()) != m_sootYieldKGPerKGFuel ||
+			(isLegacyMethane && static_cast<double>(sootYield.ToLongDouble()) != m_sootYieldKGPerKGFuel) ||
 			!ReadExactRational(*condensableYieldValue,condensableYield,error) || !condensableYield.IsZero() ||
 			!ReadRationalArray(*reaction,"constituent_delta_kg_per_kg_fuel",reactionDelta,
 				m_primaryReactionDelta,7,error) ||
@@ -2280,11 +2330,16 @@ namespace RISE
 			!ExactRational::Equal(exactHeating,effectiveHeat) ||
 			!ExactRational::Equal(oxygen,effectiveOxygen) ||
 			m_lowerHeatingValueJPerKG != static_cast<double>(exactHeating.ToLongDouble()) ) {
-			return Fail(error,"fire-simulation methane reaction closure is malformed");
+			return Fail(error,"fire-simulation fuel reaction closure is malformed");
 		}
-		ExactRational two; two.numerator = ExactSigned(ExactUnsigned(2));
+		ExactRational nuCO2; nuCO2.numerator = ExactSigned(ExactUnsigned(fuelC));
+		ExactRational nuH2O; nuH2O.numerator = ExactSigned(ExactUnsigned(fuelH / 2u));
+		ExactRational nuO2Num; nuO2Num.numerator = ExactSigned(ExactUnsigned(static_cast<unsigned int>(oxygenQuarterNumerator)));
+		ExactRational four; four.numerator = ExactSigned(ExactUnsigned(4u));
+		const ExactRational nuO2 = ExactRational::Divide(nuO2Num,four);
 		ExactRational expectedReactionEnthalpy = ExactRational::Add(
-			exactFormationEnthalpies[3],ExactRational::Multiply(two,exactFormationEnthalpies[4]));
+			ExactRational::Multiply(nuCO2,exactFormationEnthalpies[3]),
+			ExactRational::Multiply(nuH2O,exactFormationEnthalpies[4]));
 		ExactRational negativeFuelFormation = exactFormationEnthalpies[0];
 		negativeFuelFormation.numerator.negative = !negativeFuelFormation.IsZero() &&
 			!negativeFuelFormation.numerator.negative;
@@ -2296,10 +2351,11 @@ namespace RISE
 		const ExactRational expectedHeating = ExactRational::Divide(
 			releasedHeat,exactWeights[0]);
 		const ExactRational expectedOxygen = ExactRational::Divide(
-			ExactRational::Multiply(two,exactWeights[1]),exactWeights[0]);
-		const ExactRational expectedCO2 = ExactRational::Divide(exactWeights[3],exactWeights[0]);
+			ExactRational::Multiply(nuO2,exactWeights[1]),exactWeights[0]);
+		const ExactRational expectedCO2 = ExactRational::Divide(
+			ExactRational::Multiply(nuCO2,exactWeights[3]),exactWeights[0]);
 		const ExactRational expectedH2O = ExactRational::Divide(
-			ExactRational::Multiply(two,exactWeights[4]),exactWeights[0]);
+			ExactRational::Multiply(nuH2O,exactWeights[4]),exactWeights[0]);
 		ExactRational productCO2, productH2O, productCO, productCarbon;
 		if( !productCoefficients->Find("CO2") || !productCoefficients->Find("H2O") ||
 			!productCoefficients->Find("CO") || !productCoefficients->Find("C(gr)") ||
@@ -2389,6 +2445,18 @@ namespace RISE
 		}
 		m_defaultSootLspPrefactorM3PerKGS = DefaultMethaneSootLspPrefactorM3PerKGS;
 		m_defaultSootLtbDiameterNM = DefaultMethaneSootLtbDiameterNM;
+		if( const RISECBOR64::Value* lspDefaults = record.Find("soot_lsp_defaults") ) {
+			double prefactor = 0.0, diameterNM = 0.0;
+			if( lspDefaults->GetType() != RISECBOR64::Value::Map ||
+				!ReadFloat(*lspDefaults,"default_prefactor_m3_per_kg_s",prefactor,error) ||
+				!(prefactor > 0.0 && prefactor <= 1000.0) ||
+				!ReadFloat(*lspDefaults,"default_ltb_diameter_nm",diameterNM,error) ||
+				!(diameterNM >= 5.0 && diameterNM <= 100.0) ) {
+				return Fail(error,"fire-simulation fuel soot_lsp_defaults are invalid");
+			}
+			m_defaultSootLspPrefactorM3PerKGS = prefactor;
+			m_defaultSootLtbDiameterNM = diameterNM;
+		}
 
 		const RISECBOR64::Value* physicalKernel = Required(
 			record,"physical_kernel_consistency",RISECBOR64::Value::Map,error);
@@ -2629,7 +2697,8 @@ namespace RISE
 	{
 		FireSimulationMethaneRecord candidate;
 		const std::string identity = RISECBOR64::SHA256Hex(bytes);
-		if( identity != kFireSimMethanePhysicalV1SHA256 ) {
+		if( identity != kFireSimMethanePhysicalV1SHA256 &&
+			identity != kFireSimPropanePhysicalV1SHA256 ) {
 			*this = FireSimulationMethaneRecord();
 			return Fail(error,"fire-simulation methane record is not the adopted physical preset");
 		}
@@ -2653,6 +2722,31 @@ namespace RISE
 				kFireSimMethanePhysicalV1,kFireSimMethanePhysicalV1Size,
 				kFireSimMethanePhysicalV1SHA256);
 		return record;
+	}
+
+	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalPropaneV1()
+	{
+		static const FireSimulationMethaneRecord record =
+			LoadEmbedded<FireSimulationMethaneRecord>(
+				kFireSimPropanePhysicalV1,kFireSimPropanePhysicalV1Size,
+				kFireSimPropanePhysicalV1SHA256);
+		return record;
+	}
+
+	const FireSimulationMethaneRecord* FireSimulationMethaneRecord::FindPhysicalFuelById(
+		const std::string& fuelId )
+	{
+		if( fuelId.empty() || fuelId == "methane" ) return &PhysicalV1();
+		if( fuelId == "propane" ) return &PhysicalPropaneV1();
+		return 0;
+	}
+
+	const FireSimulationMethaneRecord* FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+		const std::string& recordId )
+	{
+		if( recordId.empty() || recordId == PhysicalV1().RecordId() ) return &PhysicalV1();
+		if( recordId == PhysicalPropaneV1().RecordId() ) return &PhysicalPropaneV1();
+		return 0;
 	}
 
 	const FireThermochemistrySpecies* FireSimulationMethaneRecord::FindSpecies(
@@ -2954,9 +3048,8 @@ namespace RISE
 		const FireStateProducerPrecision producerPrecision,double& result,
 		std::string* error ) const
 	{
-		static const char* names[7]={"CH4","O2","N2","CO2","H2O","CO","C(gr)"};
 		result=0.0;
-		if(!state||!rate||stateCount!=9u||rateCount!=9u||
+		if(!m_valid||m_speciesOrder.size()!=7u||!state||!rate||stateCount!=9u||rateCount!=9u||
 			!std::isfinite(temperatureK)||temperatureK<=0.0)return Fail(error,
 				"methane discrete-rate divergence input is invalid");
 		std::array<double,7> lowerEnthalpy,upperEnthalpy;
@@ -2985,8 +3078,8 @@ namespace RISE
 		double heatCapacity=0.0;
 		for(std::size_t species=0u;species<propertyDensities.size();++species){
 			double cp=0.0;
-			if(!CpJPerKGK(names[species],temperatureK,cp,error)||
-				!SensibleEnthalpyJPerKG(names[species],temperatureK,enthalpy[species],error))
+			if(!CpJPerKGK(m_speciesOrder[species].c_str(),temperatureK,cp,error)||
+				!SensibleEnthalpyJPerKG(m_speciesOrder[species].c_str(),temperatureK,enthalpy[species],error))
 				return false;
 			heatCapacity+=propertyDensities[species]*cp;
 		}
@@ -2996,7 +3089,7 @@ namespace RISE
 		double candidate=rate[8u]/heatCapacityTemperature;
 		for(std::size_t species=0u;species<6u;++species)
 			candidate+=(meanWeight/(gasDensity*
-				FindSpecies(names[species])->molecularWeightKGPerKMol)-
+				FindSpecies(m_speciesOrder[species].c_str())->molecularWeightKGPerKMol)-
 				enthalpy[species]/heatCapacityTemperature)*rate[1u+species];
 		candidate-=enthalpy[6u]/heatCapacityTemperature*rate[7u];
 		if(!std::isfinite(candidate))return Fail(error,
@@ -3711,6 +3804,26 @@ namespace RISE
 				kFireSimTransportOpenV1,kFireSimTransportOpenV1Size,
 				kFireSimTransportOpenV1SHA256);
 		return record;
+	}
+
+	const FireSimulationTransportRecord& FireSimulationTransportRecord::OpenPropaneV1()
+	{
+		static const FireSimulationTransportRecord record =
+			LoadEmbedded<FireSimulationTransportRecord>(
+				kFireSimTransportPropaneV1,kFireSimTransportPropaneV1Size,
+				kFireSimTransportPropaneV1SHA256);
+		return record;
+	}
+
+	const FireSimulationTransportRecord& FireSimulationTransportRecord::ForFuel(
+		const FireSimulationMethaneRecord& fuel )
+	{
+		if( fuel.IsValid() ) {
+			if( fuel.FuelId() == "methane" ) return OpenV1();
+			if( fuel.FuelId() == "propane" ) return OpenPropaneV1();
+		}
+		static const FireSimulationTransportRecord invalid;
+		return invalid;
 	}
 
 	const FireTransportSpecies* FireSimulationTransportRecord::FindSpecies(

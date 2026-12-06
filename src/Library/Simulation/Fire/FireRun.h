@@ -54,6 +54,9 @@ namespace RISE
 		double resolutionTier=8.0;
 		double frameCadenceS=0.0625;
 		std::filesystem::path outputDirectory;
+		std::string fuelId="methane";
+		double poolDiameterM=CapstonePoolDiameterM;
+		double heatReleaseRateKW=CapstoneHeatReleaseRateKW;
 		bool r244LateralDouble=false,r245AcceptedBudget=false,r246TopDouble=false;
 		//! r246 only: the sealed manifest's domain check (the test supplies
 		//! its TemporalManifestDomainMatches).  Without it an r246 launch
@@ -110,7 +113,8 @@ namespace RISE
 
 	bool ProductionTemporalCapstoneTierSupported(const double resolutionTier);
 	bool BuildProductionTemporalWindowPlan(const SolverFrameValues& geometry,
-		const double frameCadenceS,const bool r246TopDouble,ProductionTemporalWindowPlan& plan);
+		const double frameCadenceS,const bool r246TopDouble,ProductionTemporalWindowPlan& plan,
+		const double poolDiameterM=CapstonePoolDiameterM);
 	void WriteR246WindowIdentity(std::ostream& output,const SolverFrameValues& geometry,
 		const ProductionTemporalWindowPlan& plan);
 	bool ProductionTemporalEnvironmentAccepted();

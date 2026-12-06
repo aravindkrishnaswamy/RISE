@@ -379,6 +379,56 @@ class MethaneRecordGeneratorTest(unittest.TestCase):
         self.assertEqual(committed, generated)
         self.assertIn("kFireSimMethanePhysicalV1SHA256", generated)
 
+    def test_propane_generated_include_and_exact_certificates(self) -> None:
+        propane_source = ROOT / "docs/data/source_pulls/fire_sim_propane_source_v1.json"
+        propane_constants = ROOT / "docs/data/fire_fuel_propane_v1.draft.json"
+        generated = records.generate_propane(self.snapshot_path, propane_source, propane_constants)
+        committed = (ROOT / "src/Library/Utilities/FireSimulationPropaneRecordData.inc").read_text(
+            encoding="utf-8")
+        self.assertEqual(committed, generated)
+        self.assertIn("kFireSimPropanePhysicalV1SHA256", generated)
+        self.assertIn("kFireSimTransportPropaneV1SHA256", generated)
+        snapshot_data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+        source_data = json.loads(propane_source.read_text(encoding="utf-8"))
+        constants_data = json.loads(propane_constants.read_text(encoding="utf-8"))
+        propane = records.propane_payload(
+            snapshot_data, source_data, constants_data,
+            records.hashlib.sha256(propane_constants.read_bytes()).hexdigest())
+        self.assertEqual("fire_sim_fuel_closure", propane["record_kind"])
+        self.assertEqual("propane", propane["fuel_id"])
+        self.assertEqual({"C": 3.0, "H": 8.0}, propane["fuel_formula"])
+        self.assertEqual("C3H8", propane["species_order"][0])
+        def dec_frac(entry: dict) -> Fraction:
+            return Fraction(int(entry["numerator"]), int(entry["denominator"]))
+
+        lhv_q = dec_frac(propane["primary_reaction"]["effective_heat_release_J_per_kg_fuel"])
+        self.assertAlmostEqual(46.3346246e6, float(lhv_q), delta=1.0e4)
+        # Verify exact rational stoichiometry C3H8 + 5 O2 -> 3 CO2 + 4 H2O and O2-free formation heat > 0.
+        s_st = dec_frac(propane["primary_reaction"]["stoichiometric_oxygen_kg_per_kg_fuel"])
+        s_c = dec_frac(propane["soot_oxidation"]["oxygen_kg_per_kg_carbon"])
+        dh_c = dec_frac(propane["soot_oxidation"]["heat_release_J_per_kg_carbon"])
+        form_heat = float((s_c / s_st) * lhv_q - dh_c)
+        self.assertGreater(form_heat, 1.0e6)
+        self.assertEqual(
+            records.PROPANE_DEFAULT_LSP_PREFACTOR,
+            propane["soot_lsp_defaults"]["default_prefactor_m3_per_kg_s"],
+        )
+        # Verify exact rational nullspace certificates: A * N_exact == 0 with certified ranks 3 and 4.
+        for key, expected_rank in (
+                ("conservative_reconstruction_v1", 3),
+                ("nonadvective_flux_projection_v1", 4)):
+            cert = propane[key]
+            self.assertEqual(expected_rank, cert["declared_rank"])
+            a_mat = decoded_matrix(cert["constraint_matrix"])
+            n_mat = decoded_matrix(cert["exact_nullspace"]["basis"])
+            self.assertEqual(len(a_mat[0]) - expected_rank, len(n_mat[0]))
+            prod = records.matrix_multiply(a_mat, n_mat)
+            self.assertTrue(all(v == Fraction(0) for row in prod for v in row))
+        transport = records.propane_transport_payload(snapshot_data, source_data)
+        species_ids = {entry["species_id"] for entry in transport["species"]}
+        self.assertIn("C3H8", species_ids)
+        self.assertIn("CH4", species_ids)
+
     def test_r69_manifold_restoration_has_no_zero_increment_bypass(self) -> None:
         core = fire_core_sources()
         start = core.index("inline bool DivergenceFromDiscreteIncrement(")

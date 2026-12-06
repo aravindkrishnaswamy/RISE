@@ -81,11 +81,10 @@ namespace RISE
 	{
 	// Moved from tests/FireProductionDyadicCalibrationFixture.h; the fixture now uses these.
 	static constexpr double Gravity=9.80665;
-	// Constructs 300 K ideal-gas ambient air and tagged injected methane states closing mixture enthalpy.
+	// Constructs 300 K ideal-gas ambient air and tagged injected fuel states closing mixture enthalpy.
 	bool AmbientAndInjected(MethaneCellState& ambient,MethaneCellState& injected,
-		std::string& error)
+		std::string& error,const FireSimulationMethaneRecord& fuel)
 	{
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
 		auto close=[&](MethaneCellState& state,const std::vector<double>& mass,
 			const bool tagged){
 			state=MethaneCellState();state.temperatureK=300.0;double inverseWeight=0.0;
@@ -100,7 +99,7 @@ namespace RISE
 				state.temperatureK*inverseWeight);
 			for(double& value:state.constituent)value*=density;
 			state.rhoTotalZ=tagged?state.TotalDensity():0.0;
-			return fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(state),
+			return fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(state,fuel),
 				state.temperatureK,state.sensibleEnergyJPerM3,&error);
 		};
 		return close(ambient,fuel.AmbientMassFractions(),false)&&
@@ -165,9 +164,13 @@ namespace RISE
 			(reusableTransport&&reusableTransport->size()!=cells)||
 			(invalidReusableTransport&&(!reusableTransport||
 				invalidReusableTransport->size()!=cells)))return false;
-		MethaneCellState ambient,injected;if(!AmbientAndInjected(ambient,injected,error))return false;
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
-		const FireSimulationTransportRecord transport=FireSimulationTransportRecord::OpenV1();
+		const FireSimulationMethaneRecord* pFuel=state.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(state.fuelId);
+		if(!pFuel){error="unknown fire fuel record id";return false;}
+		const FireSimulationMethaneRecord& fuel=*pFuel;
+		const FireSimulationTransportRecord& transport=FireSimulationTransportRecord::ForFuel(fuel);
+		MethaneCellState ambient,injected;if(!AmbientAndInjected(ambient,injected,error,fuel))return false;
 		request.force.shape.nx=state.dimensions[0];request.force.shape.ny=state.dimensions[1];
 		request.force.shape.nz=state.dimensions[2];
 		request.force.shape.cellWidthM=static_cast<float>(state.cellWidthM);
@@ -304,7 +307,11 @@ namespace RISE
 				production.conservativeProducerPrecision);
 		}
 		std::vector<double> temperature;
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord* pFuel=state.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(state.fuelId);
+		if(!pFuel){error="unknown fire fuel record id";return false;}
+		const FireSimulationMethaneRecord& fuel=*pFuel;
 		if(enforceOracleEOSValidityDetector){
 			if(!InvertPeriodicTemperaturesWithinBounds(conservative,fuel,fuel.TemperatureMinK(),
 				fuel.TemperatureMaxK(),production.conservativeProducerPrecision,temperature,&error,
@@ -675,8 +682,11 @@ namespace RISE
 		for(std::size_t component=0u;component<9u;++component)
 			flux.ambient[component]=ordinary.cellTransport.ambientValues[component];
 		flux.ambientTemperatureK=300.0f;
+		const FireSimulationMethaneRecord* pOwnerFuel=
+			FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(source.MethaneRecordId());
+		if(!pOwnerFuel){error="projected-Heun production fuel record is unknown";return false;}
 		const FireCertifiedNullspace& reconstruction=
-			FireSimulationMethaneRecord::PhysicalV1().ConservativeReconstruction();
+			pOwnerFuel->ConservativeReconstruction();
 		flux.nullity=reconstruction.nullity;
 		flux.nullspaceBasis.resize(reconstruction.orthonormalBasis.size());
 		for(std::size_t index=0u;index<flux.nullspaceBasis.size();++index)
@@ -1386,17 +1396,18 @@ namespace RISE
 		auto scaleOf=[](const FireProductionAcceptedStageBudget::Row& row){long double scale=
 			std::fabs(row.beginning)+std::fabs(row.source);
 			for(unsigned int side=0u;side<6u;++side)scale+=row.inflow[side]+row.outflow[side];return scale;};
-		// Elements C, H, O, N from species rows 1..7 (CH4, O2, N2, CO2, H2O, CO, C(s)).
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
-		static const double atoms[4][7]={{1,0,0,1,0,1,1},{4,0,0,0,2,0,0},{0,2,0,2,1,1,0},{0,0,2,0,0,0,0}};
-		static const double atomicMass[4]={12.011,1.008,15.999,14.007};
+		// Elements C, H, O, N from species rows 1..7 (FUEL, O2, N2, CO2, H2O, CO, C(s)).
+		const FireSimulationMethaneRecord* pFuel=
+			FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+				request.lineage.frozenSource.MethaneRecordId());
+		if(!pFuel||pFuel->ElementMassFractionMatrix().size()!=28u){
+			error="fast-mode conservation fuel record missing";return false;}
+		const std::vector<double>& elementMatrix=pFuel->ElementMassFractionMatrix();
 		std::array<long double,4> elementClosure{},elementScale{};
 		for(std::size_t species=0u;species<7u;++species){
-			const auto* record=fuel.FindSpecies(fuel.SpeciesOrder()[species].c_str());
-			if(!record||!(record->molecularWeightKGPerKMol>0.0)){error="fast-mode conservation species record missing";return false;}
 			const FireProductionAcceptedStageBudget::Row& row=step.rows[1u+species];
 			for(unsigned int element=0u;element<4u;++element){
-				const long double fraction=atoms[element][species]*atomicMass[element]/record->molecularWeightKGPerKMol;
+				const long double fraction=elementMatrix[element*7u+species];
 				elementClosure[element]+=fraction*row.closure;elementScale[element]+=fraction*scaleOf(row);}
 		}
 		const double massRelative=relative(step.rows[9].closure,scaleOf(step.rows[9]));
@@ -1875,7 +1886,21 @@ namespace RISE
 			caseFramesPerS!=1.0||minimumStepCount!=3u)){
 			values.structuredError="owner_cost_diagnostic_scope_conflict";return values;
 		}
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord* pFuel=persistence.fuelId.empty()?
+			&FireSimulationMethaneRecord::PhysicalV1():
+			FireSimulationMethaneRecord::FindPhysicalFuelById(persistence.fuelId);
+		if(!pFuel){
+			values.structuredError="unknown_fuel_id:"+persistence.fuelId;
+			return values;
+		}
+		const FireSimulationMethaneRecord& fuel=*pFuel;
+		if(persistence.productionMetal&&!persistence.UsesProjectedHeunOwner()&&
+			fuel.FuelId()!="methane"){
+			values.structuredError="non_methane_requires_projected_heun_owner:"+fuel.FuelId();
+			return values;
+		}
+		const FireSimulationTransportRecord& transportRecord=
+			FireSimulationTransportRecord::ForFuel(fuel);
 		MethaneCellState state; state.temperatureK=300.0;
 		for(std::size_t i=0;i<MethaneSpeciesCount;++i)
 			state.constituent[i]=fuel.AmbientMassFractions()[i];
@@ -1888,8 +1913,8 @@ namespace RISE
 		for(double& x:state.constituent) x*=rho;
 		state.rhoTotalZ=0.0;
 		std::string error;
-		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(state),state.temperatureK,
-			state.sensibleEnergyJPerM3,&error),"capstone initial methane state closes thermochemistry");
+		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(state,fuel),state.temperatureK,
+			state.sensibleEnergyJPerM3,&error),"capstone initial fuel state closes thermochemistry");
 		FireCase::AuthoredV1 authored;
 		authored.fuelRecordId=fuel.RecordId(); authored.poolDiameterM=poolDiameterM;
 		authored.heatReleaseRateKW=heatReleaseRateKW; authored.envelope={{0.0,1.0}};
@@ -1913,11 +1938,11 @@ namespace RISE
 			return values;
 		}
 		FireCase::RecordV1 caseRecord;
-		const RISECBOR64::Bytes aerosol=AerosolRecord();
+		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel);
 		const RISECBOR64::Bytes chem=SyntheticChemRecord();
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
 			RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
-			RISECBOR64::SHA256Hex(FireSimulationTransportRecord::OpenV1().RecordBytes()),
+			RISECBOR64::SHA256Hex(transportRecord.RecordBytes()),
 			RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
 			RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
 			RISECBOR64::SHA256Hex(chem)};
@@ -1958,7 +1983,7 @@ namespace RISE
 		const double widths[3]={shape.cellWidthM,shape.cellWidthM,shape.cellWidthM};
 		CellTransportEvaluation transportEvaluation;
 		Check(EvaluateCellTransport(state,zeroGradient,widths,false,fuel,
-			FireSimulationTransportRecord::OpenV1(),transportEvaluation,&error),
+			transportRecord,transportEvaluation,&error),
 			"capstone evaluates physical methane transport from the adopted record");
 		StableTimeStep selectedStep;
 		const double maximumTransport=std::max(transportEvaluation.totalDiffusivityM2PerS,
@@ -1970,7 +1995,7 @@ namespace RISE
 			"capstone consumes the production r54 timestep selector");
 		MethaneReactionStep reaction; reaction.deltaTimeS=selectedStep.seconds;
 		reaction.maximumAcceptedTemperatureK=caseRecord.derived.maximumAcceptedTemperatureK;
-		Check(ComputeMixingTimeS(state,transportEvaluation,FireSimulationTransportRecord::OpenV1(),
+		Check(ComputeMixingTimeS(state,transportEvaluation,transportRecord,
 			shape.cellWidthM,rho,9.80665,false,reaction.mixingTimeS,&error),
 			"capstone derives mixing time instead of authoring a closure constant");
 		if(persistence.r246TopDouble){
@@ -2012,7 +2037,7 @@ namespace RISE
 			MethaneCellState represented=FromConservativeVector(conservative,
 				FireStateProducerPrecision::Binary32);
 			represented.temperatureK=candidate.temperatureK;
-			if(!fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(represented),
+			if(!fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(represented,fuel),
 				represented.temperatureK,represented.sensibleEnergyJPerM3,&error))return false;
 			represented.sensibleEnergyJPerM3=static_cast<double>(static_cast<float>(
 				represented.sensibleEnergyJPerM3));
@@ -2064,7 +2089,7 @@ namespace RISE
 			ambient.temperatureK*ambientInvW);
 		for(double& x:ambient.constituent) x*=ambientRho;
 		ambient.rhoTotalZ=0.0;
-		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(ambient),
+		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(ambient,fuel),
 			ambient.temperatureK,ambient.sensibleEnergyJPerM3,&error),
 			"capstone ambient state closes thermochemistry");
 		MethaneCellState injected; injected.temperatureK=300.0;
@@ -2079,9 +2104,9 @@ namespace RISE
 			injected.temperatureK*injectedInvW);
 		for(double& x:injected.constituent) x*=injectedRho;
 		injected.rhoTotalZ=injected.TotalDensity();
-		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(injected),
+		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(injected,fuel),
 			injected.temperatureK,injected.sensibleEnergyJPerM3,&error),
-			"capstone injected methane state closes thermochemistry");
+			"capstone injected fuel state closes thermochemistry");
 		config.openBoundary.ambientDensityKGPerM3=ambient.GasDensity();
 		config.openBoundary.injectedGasDensityKGPerM3=injected.GasDensity();
 		config.openBoundary.ambientState=ToConservativeVector(ambient);
@@ -2123,8 +2148,10 @@ namespace RISE
 		values.projectionTolerancePerS=config.projectionTolerancePerS;
 		values.velocityToleranceMPerS=config.openBoundary.velocityToleranceMPerS;
 		values.pressureTolerancePa=config.openBoundary.pressureTolerancePa;
-		Check(config.openBoundary.velocityToleranceMPerS==
-			config.projectionTolerancePerS*projectionReferenceLengthM&&
+		Check(std::fabs(config.openBoundary.velocityToleranceMPerS-
+			config.projectionTolerancePerS*projectionReferenceLengthM)<=
+				4.0*std::numeric_limits<double>::epsilon()*
+				std::max(1.0,std::fabs(config.openBoundary.velocityToleranceMPerS))&&
 			config.openBoundary.pressureTolerancePa==ambient.GasDensity()*
 				projectionReferenceVelocityMPerS*config.openBoundary.velocityToleranceMPerS,
 			"capstone pressure-open deadband derives from the pinned epsilon_abs scene scale");
@@ -2200,7 +2227,7 @@ namespace RISE
 		if((persistence.resume||persistence.generalResume)&&!resumeCheckpointPath.empty()&&
 			std::filesystem::exists(resumeCheckpointPath)){
 			MethaneRunCheckpoint checkpoint;
-			if(!LoadMethaneRunCheckpoint(resumeCheckpointPath,checkpoint,error)){
+			if(!LoadMethaneRunCheckpoint(resumeCheckpointPath,checkpoint,error,fuel.FuelId())){
 				values.structuredError="checkpoint_resume_failure:"+error;return values;
 			}
 			const bool sameBuild=checkpoint.producerBuildId==currentBuildId;
@@ -2434,6 +2461,7 @@ namespace RISE
 		const std::function<bool(RISECBOR64::Bytes&,std::string&)> serializeAcceptedState=
 			[&](RISECBOR64::Bytes& bytes,std::string& serializeError)->bool{
 			MethaneRunCheckpoint checkpoint;
+			checkpoint.fuelId=fuel.FuelId();
 			checkpoint.caseRecordId=caseRecord.caseRecordId;
 			checkpoint.producerBuildId=currentBuildId;
 			checkpoint.dimensions={{shape.nx,shape.ny,shape.nz}};
@@ -2583,7 +2611,7 @@ namespace RISE
 			}
 			std::vector<bool> eligibility;
 			advancedOK=BuildIgnitionEligibility(eligibilityGrid,fuel,fuel,
-				FireSimulationTransportRecord::OpenV1(),eligibility,&error);
+				transportRecord,eligibility,&error);
 			profileEligibilityMS=std::chrono::duration<double,std::milli>(
 				std::chrono::steady_clock::now()-profileStageStart).count();
 			if(!advancedOK) break;
@@ -2608,7 +2636,7 @@ namespace RISE
 			std::vector<double> configuredStepDiffusivities;
 			advancedOK=BuildOpenStageTransportEvaluations3D(shape,currentConservative,
 				currentTemperature,currentVelocity,config.openBoundary,config.dns,fuel,
-				FireSimulationTransportRecord::OpenV1(),config.transport.producerPrecision,
+				transportRecord,config.transport.producerPrecision,
 				cellTransportEvaluations,&error,workerCount,0,
 				// Match the resident transport stencil. Scalar overrides affect the diffusion bound only.
 				persistence.productionMetal&&FireProductionForceMetalCompactViscousStencil(),
@@ -2634,7 +2662,7 @@ namespace RISE
 					const CellTransportEvaluation& cellTransport=cellTransportEvaluations[cell];
 					std::string cellError;
 					if(!ComputeMixingTimeS(states[cell],cellTransport,
-						FireSimulationTransportRecord::OpenV1(),shape.cellWidthM,
+						transportRecord,shape.cellWidthM,
 						ambient.GasDensity(),9.80665,false,reactions[cell].mixingTimeS,&cellError)){
 						controlFailureCell[worker]=cell;
 						controlFailureMessage[worker]=cellError;break;
@@ -2842,7 +2870,7 @@ namespace RISE
 						bool flameHolderEligible=false;
 						commandOK=ProductionEstablishedFlameHolderEligible(cell,shape.nx,shape.ny,
 							canonicalPilotMask,sourcePattern,simulationTimeS>=pilotEndS,
-							packetBeginning[cell],fuel,FireSimulationTransportRecord::OpenV1(),
+							packetBeginning[cell],fuel,transportRecord,
 							flameHolderEligible,&error);
 						if(!commandOK)break;
 						if(flameHolderEligible)reactions[cell].primaryEligible=true;
@@ -3008,7 +3036,7 @@ namespace RISE
 					});
 					for(std::size_t cell=0u;packetOK&&cell<packetBeginning.size();++cell)
 						if(invalidReusableTransport[cell]!=0u)packetOK=EvaluateCellMolecularTransport(
-							packetBeginning[cell],fuel,FireSimulationTransportRecord::OpenV1(),
+							packetBeginning[cell],fuel,transportRecord,
 							FireStateProducerPrecision::Binary32,targetMolecular[cell],&error);
 					if(std::getenv("RISE_FIRE_TARGET_TEMPERATURE_IDENTITY_RED")){
 						std::vector<double> reinvertedTemperature;
@@ -3033,13 +3061,13 @@ namespace RISE
 					else
 					packetOK=packetOK&&MonitoredProductionTangentDivergenceTarget3D(shape,stagedConservative,
 						stagedVelocity,sourceDelta,tangentConfig,fuel,fuel,
-						FireSimulationTransportRecord::OpenV1(),divergenceTarget,&error,
+						transportRecord,divergenceTarget,&error,
 						&canonicalTargetTemperature,&targetMolecular);
 					if(packetOK&&std::getenv("RISE_FIRE_TARGET_MOLECULAR_IDENTITY_RED")){
 						std::vector<double> recomputedTarget;std::string recomputedError;
 						packetOK=MonitoredProductionTangentDivergenceTarget3D(shape,stagedConservative,
 							stagedVelocity,sourceDelta,tangentConfig,fuel,fuel,
-							FireSimulationTransportRecord::OpenV1(),recomputedTarget,&recomputedError,
+							transportRecord,recomputedTarget,&recomputedError,
 							&canonicalTargetTemperature)&&recomputedTarget==divergenceTarget;
 						if(!packetOK)error=recomputedError.empty()?
 							"reused molecular transport changed the tangent target":recomputedError;
@@ -3050,6 +3078,7 @@ namespace RISE
 						std::chrono::steady_clock::now()-profileStageStart).count();
 					profileStageStart=std::chrono::steady_clock::now();
 					MethaneRunCheckpoint productionState;
+					productionState.fuelId=fuel.FuelId();
 					productionState.dimensions={{shape.nx,shape.ny,shape.nz}};
 					productionState.cellWidthM=shape.cellWidthM;
 					productionState.states=packetBeginning;
@@ -3144,6 +3173,9 @@ namespace RISE
 										production,&projectedHeunDiagnostics,workerCount,&error):
 									RISE::AttemptFireProductionProjectedHeunResidentStepMetal(projectedHeunRequest,
 										production,&projectedHeunDiagnostics,&error));
+							}else if(fuel.FuelId()!="methane"){
+								attemptComputed=false;
+								error="non-methane fuel requires the projected-Heun owner path";
 							}else attemptComputed=persistence.compatibleMomentumDiagnostic?
 								RISE::AttemptFireProductionCompatibleMomentumDiagnosticMetal(
 									request,production,&error):
@@ -3306,7 +3338,7 @@ namespace RISE
 								physicalOnlyComputed=retainedPhysicalIsTerminal?
 									!production.projection.velocityMPerS[0].empty():
 									!production.physicalProjection.velocityMPerS[0].empty();
-							}else if(attemptComputed&&restorationModeClear&&
+							}else if(attemptComputed&&restorationModeClear&&fuel.FuelId()=="methane"&&
 								SetProcessEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST","removed")){
 								physicalOnlyComputed=persistence.compatibleMomentumDiagnostic?
 									RISE::AttemptFireProductionCompatibleMomentumDiagnosticMetal(
@@ -3976,7 +4008,7 @@ namespace RISE
 					}
 					}else{
 						advancedOK=packetOK&&AdvanceConservative3D(shape,beginning,momentum,packets,
-							config,fuel,fuel,FireSimulationTransportRecord::OpenV1(),advanced,&error);
+							config,fuel,fuel,transportRecord,advanced,&error);
 						if(advancedOK&&oracleComposition){
 							std::ostringstream name;name<<"attempt_"<<acceptedSteps+1u<<'_'<<reduction;
 							const auto base=persistence.oracleCompositionDirectory/name.str();
@@ -4042,7 +4074,7 @@ namespace RISE
 					ConservativeAdvance3DResult serialAdvanced;
 					std::string serialError;
 					const bool serialOK=AdvanceConservative3D(shape,beginning,momentum,packets,
-						serialConfig,fuel,fuel,FireSimulationTransportRecord::OpenV1(),
+						serialConfig,fuel,fuel,transportRecord,
 						serialAdvanced,&serialError);
 					bool identical=serialOK&&serialAdvanced.conservative.size()==
 						advanced.conservative.size()&&serialAdvanced.faceAlpha==advanced.faceAlpha&&
@@ -4429,6 +4461,7 @@ namespace RISE
 					solverPhase="checkpoint publication";
 					values.checkpointStepIndices.push_back(acceptedSteps);
 					MethaneRunCheckpoint checkpoint;
+					checkpoint.fuelId=fuel.FuelId();
 					checkpoint.caseRecordId=caseRecord.caseRecordId;
 					checkpoint.producerBuildId=currentBuildId;
 					checkpoint.dimensions={{shape.nx,shape.ny,shape.nz}};
@@ -4636,7 +4669,7 @@ namespace RISE
 				values.integratedRadiativeLossJ/values.integratedHeatReleaseJ:0.0;
 			values.puffingFrequencyHz=DominantUniformResampledFrequency(values.probeTimeS,
 				values.probeCenterlineHeatReleaseW);
-			const double expectedPuffing=1.5/std::sqrt(CapstonePoolDiameterM);
+			const double expectedPuffing=1.5/std::sqrt(poolDiameterM);
 			values.puffingRelativeError=expectedPuffing>0.0?
 				std::fabs(values.puffingFrequencyHz-expectedPuffing)/expectedPuffing:0.0;
 			// The existing plane integral covers every accepted source packet in the

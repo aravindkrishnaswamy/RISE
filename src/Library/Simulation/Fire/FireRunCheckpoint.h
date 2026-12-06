@@ -336,6 +336,8 @@ namespace RISE
 		std::uint64_t acceptedSteps=0u;
 		FireProductionAcceptedManifoldObservation productionManifoldObservation;
 		Binary64CheckpointAuthority binary64CheckpointAuthority;
+		//! Runtime fuel selector (not part of the v13 wire layout; bound via caseRecordId).
+		std::string fuelId="methane";
 	};
 
 	template<typename Field> bool WriteMACField(CheckpointWriter& writer,const Field& field)
@@ -422,7 +424,8 @@ namespace RISE
 	bool VerifyCheckpointPayloadChecksum(const std::filesystem::path& path,
 		const std::uint64_t payloadBytes,const std::uint64_t expected,std::string& error);
 	bool LoadMethaneRunCheckpoint(const std::filesystem::path& path,
-		MethaneRunCheckpoint& checkpoint,std::string& error);
+		MethaneRunCheckpoint& checkpoint,std::string& error,
+		const std::string& fuelId="methane");
 	std::string DigestFile( const std::filesystem::path& path );
 	RISECBOR64::Bytes ReadFileBytes( const std::filesystem::path& path );
 	}

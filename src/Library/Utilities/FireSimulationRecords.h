@@ -137,6 +137,7 @@ namespace RISE
 	class FireSimulationMethaneRecord
 	{
 		bool m_valid;
+		std::string m_fuelId;
 		std::string m_recordName;
 		std::string m_recordId;
 		RISECBOR64::Bytes m_recordBytes;
@@ -193,11 +194,25 @@ namespace RISE
 
 		//! Built-in embedded methane record (preview_only; verified against pinned SHA-256).
 		static const FireSimulationMethaneRecord& PhysicalV1();
+		//! Built-in embedded propane (C3H8) record (preview_only; verified against pinned SHA-256).
+		static const FireSimulationMethaneRecord& PhysicalPropaneV1();
+		//! Resolves a built-in physical fuel record by fuel id ("methane" or "propane";
+		//! empty defaults to methane); returns nullptr on unknown fuel ids.
+		static const FireSimulationMethaneRecord* FindPhysicalFuelById( const std::string& fuelId );
+		//! Resolves a built-in physical fuel record by its canonical 64-hex SHA-256 record ID
+		//! (empty defaults to methane for backwards compatibility); returns nullptr if unknown.
+		static const FireSimulationMethaneRecord* FindPhysicalFuelByRecordId( const std::string& recordId );
 
 		bool IsValid() const { return m_valid; }
 		bool IsPredictiveQualified() const
 		{
 			return m_valid && m_predictiveBlockers.empty();
+		}
+		const std::string& FuelId() const { return m_fuelId; }
+		const std::string& FuelSpeciesName() const
+		{
+			static const std::string empty;
+			return m_speciesOrder.empty() ? empty : m_speciesOrder[0];
 		}
 		const std::string& RecordName() const { return m_recordName; }
 		const std::string& RecordId() const { return m_recordId; }
@@ -486,6 +501,9 @@ namespace RISE
 			);
 
 		static const FireSimulationTransportRecord& OpenV1();
+		static const FireSimulationTransportRecord& OpenPropaneV1();
+		//! Returns the transport record matching the given fuel (OpenV1 for methane, OpenPropaneV1 for propane).
+		static const FireSimulationTransportRecord& ForFuel( const FireSimulationMethaneRecord& fuel );
 
 		bool IsValid() const { return m_valid; }
 		bool IsPredictiveQualified() const

@@ -481,15 +481,33 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 		constexpr std::size_t MetalManifoldQuantileControlOffset=
 			3u*MetalManifoldQuantileBins*sizeof(std::uint32_t);
 
+		const FireSimulationMethaneRecord* ResolveFuelFromCaseEnvelope(
+			const RISECBOR64::Bytes& envelope, std::string* error )
+		{
+			FireCase::RecordV1 structuralCase; std::string structuralError;
+			if(!FireCase::ValidateEnvelopeV1(envelope,structuralCase,structuralError)){
+				if(error)*error="production resident case envelope is invalid";
+				return nullptr;
+			}
+			const FireSimulationMethaneRecord* fuel=
+				FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+					structuralCase.authored.fuelRecordId);
+			if(!fuel){
+				if(error)*error="production resident fuel record is unknown";
+				return nullptr;
+			}
+			return fuel;
+		}
+
 		bool PackMetalMethaneThermochemistry(
 			std::array<float,MetalManifoldCertificateValues>& packed,
 			MetalManifoldParameters& parameters,
 			std::array<double,7>& lowerEnthalpy,
 			std::array<double,7>& upperEnthalpy,
-			std::string* error )
+			std::string* error,
+			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1() )
 		{
 			packed.fill(0.0f);
-			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
 			if(!fuel.IsValid()||fuel.SpeciesOrder().size()!=7u||
 				!fuel.SensibleEnthalpiesBySpeciesOrderJPerKG(fuel.TemperatureMinK(),
 					lowerEnthalpy.data(),lowerEnthalpy.size(),error)||
@@ -542,10 +560,10 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 		}
 
 		bool PackMetalEOSDoubleDoubleThermochemistry(
-			std::array<float,MetalEOSThermochemistryValues>& packed )
+			std::array<float,MetalEOSThermochemistryValues>& packed,
+			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1() )
 		{
-			packed.fill(0.0f);const FireSimulationMethaneRecord& fuel=
-				FireSimulationMethaneRecord::PhysicalV1();
+			packed.fill(0.0f);
 			auto split=[](const double value,float* destination){const float high=
 				static_cast<float>(value);destination[0]=high;
 				const double firstResidual=value-static_cast<double>(high);
@@ -600,13 +618,12 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 		bool PackMetalResidentTransport(
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride>& packed,
-			MetalResidentTransportParameters& parameters,std::string* error )
+			MetalResidentTransportParameters& parameters,std::string* error,
+			const FireSimulationMethaneRecord& thermochemistry=FireSimulationMethaneRecord::PhysicalV1() )
 		{
 			packed.fill(0.0f);
-			const FireSimulationMethaneRecord& thermochemistry=
-				FireSimulationMethaneRecord::PhysicalV1();
 			const FireSimulationTransportRecord& transport=
-				FireSimulationTransportRecord::OpenV1();
+				FireSimulationTransportRecord::ForFuel(thermochemistry);
 			if(!thermochemistry.IsValid()||!transport.IsValid()||
 				thermochemistry.SpeciesOrder().size()<MetalResidentTransportSpeciesCount){
 				if(error)*error="production resident transport records are unavailable";
@@ -665,9 +682,9 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 		bool PackMetalSingleStageFCTCertificate(
 			std::vector<float>& basis,std::vector<float>& coordinateProjector,
 			std::array<float,14>& enthalpyBounds,std::vector<float>& affine,
-			float& feasibility,float& assemblyReserve,std::string* error )
+			float& feasibility,float& assemblyReserve,std::string* error,
+			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1() )
 		{
-			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
 			const FireCertifiedNullspace& reconstruction=fuel.ConservativeReconstruction();
 			std::array<double,7> lower,upper;
 			if(!fuel.IsValid()||reconstruction.stateDimension!=8u||
@@ -731,13 +748,13 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 
 		bool ValidateFireProductionCellSourceIncrement(
 			const std::vector<float>& source,const std::size_t cells,
-			const bool thermochemicalTerminalValidation,std::string* error )
+			const bool thermochemicalTerminalValidation,std::string* error,
+			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1() )
 		{
 			if(source.size()!=9u*cells||cells==0u){
 				if(error)*error="production resident step cell source shape is invalid";
 				return false;
 			}
-			const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
 			const FireCertifiedNullspace& closure=fuel.ConservativeReconstruction();
 			if(!fuel.IsValid()||closure.stateDimension!=8u||
 				closure.constraintMatrix.size()!=closure.constraintRows*closure.stateDimension){
@@ -8218,6 +8235,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			// the host thermochemistry words it was keyed on.
 			id<MTLBuffer> eosPrefixTable_=nil;
 			std::array<float,MetalEOSThermochemistryValues> eosThermoHost_{};
+			const FireSimulationMethaneRecord* fuelRecord_=nullptr;
 			bool AcquireEOSPrefixTable(const unsigned int stage,std::string* error)
 			{
 				EOSPrefixTableCache& cache=SharedEOSPrefixTableCache();
@@ -8696,7 +8714,8 @@ kernel void refusal_temperature_trace(device const float* state [[buffer(0)]],
 				std::array<double,9> candidate;
 				for(std::size_t component=0u;component<candidate.size();++component)
 					candidate[component]=values[component];
-				const FireSimulationMethaneRecord& record=FireSimulationMethaneRecord::PhysicalV1();
+				const FireSimulationMethaneRecord& record=
+					fuelRecord_?*fuelRecord_:FireSimulationMethaneRecord::PhysicalV1();
 				if(predicateTemperature>0.0){std::array<double,7> enthalpy;std::string energyError;
 					if(record.SensibleEnthalpiesBySpeciesOrderJPerKG(predicateTemperature,
 						enthalpy.data(),enthalpy.size(),&energyError)){
@@ -9689,7 +9708,11 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			shape_=request_.lineage.eos.physicalFlux.transport.shape;cells_=shape_.CellCount();
 			boundaryFaces_=packedFuel.size();
 			const auto& eosRequest=request_.lineage.eos;
-			const auto& methane=FireSimulationMethaneRecord::PhysicalV1();
+			const FireSimulationMethaneRecord* pFuel=
+				ResolveFuelFromCaseEnvelope(eosRequest.caseRecordEnvelope,error);
+			if(!pFuel)return false;
+			fuelRecord_=pFuel;
+			const auto& methane=*pFuel;
 			FireCase::RecordV1 sourceCase;std::string sourceCaseError;
 			if(!FireProductionFrozenSourcePacketSealMatchesBeginningState(sourceSnapshot_,shape_,
 				eosRequest.physicalFlux.transport.conservativeValues,
@@ -9723,11 +9746,11 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			MetalManifoldParameters manifold={};std::array<double,7> lower,upper;
 			std::vector<float> fctBasis,fctProjector,affine;
 			std::array<float,14> enthalpy={{}};float feasibility=0.0f,reserve=0.0f;
-			if(!PackMetalResidentTransport(packedTransport,transportMetadata_,error)||
-				!PackMetalMethaneThermochemistry(packedThermo,manifold,lower,upper,error)||
-				!PackMetalEOSDoubleDoubleThermochemistry(packedEOSThermo)||
+			if(!PackMetalResidentTransport(packedTransport,transportMetadata_,error,methane)||
+				!PackMetalMethaneThermochemistry(packedThermo,manifold,lower,upper,error,methane)||
+				!PackMetalEOSDoubleDoubleThermochemistry(packedEOSThermo,methane)||
 				!PackMetalSingleStageFCTCertificate(fctBasis,fctProjector,enthalpy,affine,
-					feasibility,reserve,error))return false;
+					feasibility,reserve,error,methane))return false;
 			eosThermoHost_=packedEOSThermo;
 			const auto& flux=request_.lineage.eos.physicalFlux;
 			if(!flux.bottomFuelMassFluxKGPerM2S.empty()){
@@ -11528,12 +11551,12 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::array<std::size_t,3>& faceOffset,std::size_t& allFaces,
 			std::vector<unsigned char>& packedFuelInlet,
 			std::vector<unsigned char>& packedPressureInflow,
-			std::vector<float>& physicalBasis,std::string* error )
+			std::vector<float>& physicalBasis,std::string* error,
+			const FireSimulationMethaneRecord& record=FireSimulationMethaneRecord::PhysicalV1() )
 		{
 			if(!PrepareResidentTransportRequest(request.transport,transportParameters,
 				faceOffset,allFaces,packedFuelInlet,error))return false;
 			const FireProductionProjectionShape& shape=request.transport.shape;
-			const FireSimulationMethaneRecord& record=FireSimulationMethaneRecord::PhysicalV1();
 			const FireCertifiedNullspace& physical=record.NonadvectiveFluxProjection();
 			if(!request.bottomFuelMassFluxKGPerM2S.empty()){
 				const std::size_t bottomFaces=shape.nx*shape.ny;
@@ -11629,10 +11652,13 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				if(error)*error="production prescribed flux EOS/owner integration is not yet implemented";
 				return false;
 			}
+			const FireSimulationMethaneRecord* pFuel=
+				ResolveFuelFromCaseEnvelope(request.caseRecordEnvelope,error);
+			if(!pFuel)return false;
+			const FireSimulationMethaneRecord& record=*pFuel;
 			if(!PrepareResidentPhysicalFluxRequest(request.physicalFlux,transportParameters,
 				physicalParameters,faceOffset,allFaces,packedFuelInlet,packedPressureInflow,
-				physicalBasis,error))return false;
-			const FireSimulationMethaneRecord& record=FireSimulationMethaneRecord::PhysicalV1();
+				physicalBasis,error,record))return false;
 			RISE::FireCase::RecordV1 sealedCase;std::string caseError;
 			const std::size_t cells=request.physicalFlux.transport.shape.CellCount();
 			if(request.producingStage!=FireProductionScalarEOSStage::QStar||
@@ -13227,19 +13253,22 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				deviceEOSParameters.padding[1]|=2u;
 			MetalResidentEOSParameters candidateEOSParameters=deviceEOSParameters;
 			if(request.qualificationMismatchedDeviceCase)++candidateEOSParameters.caseIdentity;
+			const FireSimulationMethaneRecord* pEOSFuel=
+				ResolveFuelFromCaseEnvelope(request.caseRecordEnvelope,error);
+			if(!pEOSFuel)return false;
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,transportParameters,error))return false;
+			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,*pEOSFuel))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			std::array<float,MetalEOSThermochemistryValues> packedEOSThermochemistry;
 			MetalManifoldParameters manifoldParameters={};std::array<double,7> lower,upper;
 			if(!PackMetalMethaneThermochemistry(packedThermochemistry,manifoldParameters,
-				lower,upper,error)||!PackMetalEOSDoubleDoubleThermochemistry(
-					packedEOSThermochemistry))return false;
+				lower,upper,error,*pEOSFuel)||!PackMetalEOSDoubleDoubleThermochemistry(
+					packedEOSThermochemistry,*pEOSFuel))return false;
 			std::vector<float> fctBasis,fctProjector,affine;
 			std::array<float,14> enthalpyBounds={{}};float feasibility=0.0f,assemblyReserve=0.0f;
 			if(!PackMetalSingleStageFCTCertificate(fctBasis,fctProjector,enthalpyBounds,affine,
-				feasibility,assemblyReserve,error))return false;
+				feasibility,assemblyReserve,error,*pEOSFuel))return false;
 			MetalSingleStageFCTParameters fctParameters={static_cast<std::uint32_t>(
 				request.physicalFlux.transport.shape.nx),static_cast<std::uint32_t>(
 				request.physicalFlux.transport.shape.ny),static_cast<std::uint32_t>(
@@ -13562,7 +13591,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			const std::size_t cells=shape.CellCount();
 			const FireProductionFrozenSourcePacketSeal& frozenSource=request.frozenSource;
 			const FireProductionProjectionShape& sourceShape=frozenSource.Shape();
-			const FireSimulationMethaneRecord& methane=FireSimulationMethaneRecord::PhysicalV1();
+			const FireSimulationMethaneRecord* pTargetFuel=
+				ResolveFuelFromCaseEnvelope(request.eos.caseRecordEnvelope,error);
+			if(!pTargetFuel)return false;
+			const FireSimulationMethaneRecord& methane=*pTargetFuel;
 			RISE::FireCase::RecordV1 targetCase;std::string caseError;
 			if(!FireProductionFrozenSourcePacketSealMatches(frozenSource,error)||
 				!FireProductionFrozenSourcePacketSealMatchesBeginningState(frozenSource,shape,
@@ -13589,17 +13621,17 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				}
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,transportParameters,error))return false;
+			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,methane))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			std::array<float,MetalEOSThermochemistryValues> packedEOSThermochemistry;
 			MetalManifoldParameters manifoldParameters={};std::array<double,7> lower,upper;
 			if(!PackMetalMethaneThermochemistry(packedThermochemistry,manifoldParameters,
-				lower,upper,error)||!PackMetalEOSDoubleDoubleThermochemistry(
-					packedEOSThermochemistry))return false;
+				lower,upper,error,methane)||!PackMetalEOSDoubleDoubleThermochemistry(
+					packedEOSThermochemistry,methane))return false;
 			std::vector<float> fctBasis,fctProjector,affine;
 			std::array<float,14> enthalpyBounds={{}};float feasibility=0.0f,assemblyReserve=0.0f;
 			if(!PackMetalSingleStageFCTCertificate(fctBasis,fctProjector,enthalpyBounds,affine,
-				feasibility,assemblyReserve,error))return false;
+				feasibility,assemblyReserve,error,methane))return false;
 			MetalSingleStageFCTParameters fctParameters={static_cast<std::uint32_t>(shape.nx),
 				static_cast<std::uint32_t>(shape.ny),static_cast<std::uint32_t>(shape.nz),
 				static_cast<std::uint32_t>(cells),9u,11u,

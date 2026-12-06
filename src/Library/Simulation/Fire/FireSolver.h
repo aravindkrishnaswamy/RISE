@@ -67,6 +67,7 @@ bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter);
 //! FireParameterSchema::Complete so scene key prediction and solver configuration
 //! produce identical effective parameters.
 struct FireSootOptionResolution {
+	std::string fuelId = "methane";
 	bool inertPlume = false;
 	bool sootSheetOxidation = false;
 	bool nonzeroMethaneSootYield = false;
@@ -81,7 +82,12 @@ struct FireSootOptionResolution {
 	bool hasSootSelfAbsorption = false;
 	std::uint64_t sootSelfAbsorption = 0;
 };
-void ResolveFireSootDefaults(FireSootOptionResolution& resolution);
+bool ResolveFireSootDefaults(FireSootOptionResolution& resolution);
+
+//! Validates the authored (fuel, pool_diameter_m, heat_release_rate_kw) triple.
+//! Shared by FireParameterSchema::Complete (scene parse and status) and FireSolver::Configure.
+bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,
+	std::string& error);
 
 } }
 

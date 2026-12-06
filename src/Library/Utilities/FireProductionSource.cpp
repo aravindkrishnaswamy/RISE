@@ -188,8 +188,16 @@ namespace RISE
 					 request.sourceBoundaryContactMask.size()!=cells)||
 					request.mixingTimeS.size()!=cells)
 					return Fail(error,"production canonical source request is malformed");
-				const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
-				const FireSimulationTransportRecord& transport=FireSimulationTransportRecord::OpenV1();
+				FireCase::RecordV1 structuralCase;std::string structuralError;
+				if(!FireCase::ValidateEnvelopeV1(request.caseRecordEnvelope,structuralCase,structuralError))
+					return Fail(error,"production canonical source records are invalid");
+				const FireSimulationMethaneRecord* pFuel=
+					FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(
+						structuralCase.authored.fuelRecordId);
+				if(!pFuel)return Fail(error,"production canonical source fuel record is unknown");
+				const FireSimulationMethaneRecord& fuel=*pFuel;
+				const FireSimulationTransportRecord& transport=
+					FireSimulationTransportRecord::ForFuel(fuel);
 				const FireSimulationGasOpacityRecord& opacity=
 					FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1();
 				FireCase::RecordV1 fireCase;std::string caseError;

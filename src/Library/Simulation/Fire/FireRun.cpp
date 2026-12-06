@@ -42,18 +42,20 @@ namespace RISE
 	}
 
 	bool BuildProductionTemporalWindowPlan(const SolverFrameValues& geometry,
-		const double frameCadenceS,const bool r246TopDouble,ProductionTemporalWindowPlan& plan)
+		const double frameCadenceS,const bool r246TopDouble,ProductionTemporalWindowPlan& plan,
+		const double poolDiameterM)
 	{
 		plan=ProductionTemporalWindowPlan();
 		if(!geometry.succeeded||frameCadenceS!=0.0625||
-			!(geometry.flowThroughTimeS>0.0)||!std::isfinite(geometry.flowThroughTimeS))return false;
+			!(geometry.flowThroughTimeS>0.0)||!std::isfinite(geometry.flowThroughTimeS)||
+			!(poolDiameterM>0.0)||!std::isfinite(poolDiameterM))return false;
 		const double clock=r246TopDouble?geometry.matchedScheduleFlowThroughTimeS:geometry.flowThroughTimeS;
 		if(r246TopDouble&&(geometry.dimensions!=std::array<std::size_t,3>{{104u,104u,160u}}||
 			clock!=0x1.0d9da03060ef6p+1||geometry.flowThroughTimeS!=2.0*clock||
 			geometry.statisticsStartS!=5.0*clock))return false;
 		plan.scheduleFlowThroughTimeS=clock;
 		plan.statisticsStartS=5.0*clock;
-		plan.statisticsDurationS=std::ceil((40.0/(1.5/std::sqrt(CapstonePoolDiameterM)))/
+		plan.statisticsDurationS=std::ceil((40.0/(1.5/std::sqrt(poolDiameterM)))/
 			frameCadenceS)*frameCadenceS;
 		plan.targetTimeS=plan.statisticsStartS+plan.statisticsDurationS;
 		plan.frameCadenceS=frameCadenceS;
@@ -146,11 +148,14 @@ namespace RISE
 		geometryOptions.r246TopDouble=r246TopDouble;
 		geometryOptions.productionMetal=r246TopDouble;
 		geometryOptions.portedProductionTransport=r246TopDouble;
+		geometryOptions.fuelId=options.fuelId;
+		const double poolDiameterM=options.poolDiameterM;
+		const double heatReleaseRateKW=options.heatReleaseRateKW;
 		const SolverFrameValues beginning=RunFireMethaneDriver(1u,0u,0.0,
 			r246TopDouble?25.156864278900095:1.0,r246TopDouble?16.0:1.0,
-			resolutionTier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,geometryOptions);
+			resolutionTier,poolDiameterM,heatReleaseRateKW,geometryOptions);
 		ProductionTemporalWindowPlan& window=launch.window;
-		if(!BuildProductionTemporalWindowPlan(beginning,frameCadenceS,r246TopDouble,window))return 93;
+		if(!BuildProductionTemporalWindowPlan(beginning,frameCadenceS,r246TopDouble,window,poolDiameterM))return 93;
 		const double targetTimeS=window.targetTimeS;
 		// The geometry probe uses the original window identity for r246, and a
 		// one-second case for historical paths. The launch case binds publication.
@@ -159,10 +164,11 @@ namespace RISE
 		persistence.portedProductionTransport=true;
 		// M8b: RISE_FIRE_BACKEND=cpu (the solver's backend parameter) selects the CPU step.
 		persistence.cpuBackend=FireCPUBackendRequested();
+		persistence.fuelId=options.fuelId;
 		persistence.r244LateralDouble=r244LateralDouble;
 		persistence.r246TopDouble=r246TopDouble;
 		launch.launchCase=RunFireMethaneDriver(1u,0u,0.0,targetTimeS,1.0/frameCadenceS,
-			resolutionTier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,persistence);
+			resolutionTier,poolDiameterM,heatReleaseRateKW,persistence);
 		const SolverFrameValues& launchCase=launch.launchCase;
 		if(!launchCase.succeeded||launchCase.flowThroughTimeS!=beginning.flowThroughTimeS||
 			(r246TopDouble&&(launchCase.caseRecordId!=beginning.caseRecordId||
@@ -178,7 +184,7 @@ namespace RISE
 		persistence.temporalSnapshotCadenceS=frameCadenceS;
 		persistence.temporalFrameObserver=MakePartialTemporalManifestObserver(outputDirectory,
 			persistence.temporalSnapshotDirectory,resolutionTier,frameCadenceS,targetTimeS,
-			r244LateralDouble,r246TopDouble);
+			r244LateralDouble,r246TopDouble,poolDiameterM,heatReleaseRateKW,options.fuelId);
 		// M2: bounded runs, observers and requests for identity drivers and the generic host.
 		persistence.windowS=options.windowS;
 		persistence.hasTemporalFrameOrigin=options.hasTemporalFrameOrigin;
@@ -231,6 +237,7 @@ namespace RISE
 		if(FireSim::FireFastMode())receipt<<"fast_mode r275-uncertified-v1\n";
 		// M8b: the CPU backend's step is not byte-identical to Metal's; the receipt says which ran.
 		if(persistence.cpuBackend)receipt<<"backend cpu-m8-v1\n";
+		if(!options.fuelId.empty()&&options.fuelId!="methane")receipt<<"fuel "<<options.fuelId<<"\n";
 		// r271 A/B: the opt-in compact viscous stencil does not change the case, and both
 		// settings share one kernel source text, so the receipt records the selection.
 		// v2 adds the compact-diagonal nu_t for heat, species and the combustion mixing
@@ -280,8 +287,8 @@ namespace RISE
 		const double targetTimeS=launch.window.targetTimeS;
 		const auto wallStart=std::chrono::steady_clock::now();
 		const SolverFrameValues result=RunFireMethaneDriver(launch.workers,1u,targetTimeS,
-			targetTimeS,1.0/options.frameCadenceS,options.resolutionTier,CapstonePoolDiameterM,
-			CapstoneHeatReleaseRateKW,launch.persistence);
+			targetTimeS,1.0/options.frameCadenceS,options.resolutionTier,options.poolDiameterM,
+			options.heatReleaseRateKW,launch.persistence);
 		const double wallS=std::chrono::duration<double>(
 			std::chrono::steady_clock::now()-wallStart).count();
 		return FinishProductionTemporalRun(options,launch,result,wallS);
@@ -349,8 +356,9 @@ namespace RISE
 				result.dimensions[1],result.dimensions[2]}};
 			const RISECBOR64::Bytes manifest=ManifestBytes("","","hold",true,true,
 				dimensions,result.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,
-				true,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,false,0.0,
-				resolutionTier,true,manifestFrames,targetTimeS,1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble);
+				true,options.poolDiameterM,options.heatReleaseRateKW,false,0.0,
+				resolutionTier,true,manifestFrames,targetTimeS,1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,
+				options.fuelId);
 			const std::filesystem::path manifestPath=
 				outputDirectory/"sequence_manifest.rise-fire.cbor";
 			std::ofstream manifestOutput(manifestPath,std::ios::binary|std::ios::trunc);
@@ -438,6 +446,7 @@ namespace RISE
 			bool receiptCompact=false,receiptFDSMixing=false,receiptInert=false;double receiptSeed=0.0;
 			while(receipt>>key>>value){
 				if(key=="domain_study")return 91;
+				if(key=="fuel"&&value!="methane")return 91;
 				if(key=="case_record_id")receiptCaseId=value;
 				// A superseded stencil (v1, momentum only) cannot be rebuilt by this build.
 				if(key=="viscous_stencil"){if(value!="r271-compact-mac-v2")return 91;receiptCompact=true;}

@@ -433,14 +433,15 @@ bool RestoreSupplement(const V& s,SolverFrameValues& v,std::string& error)
 // Sequence envelope without a frame list: the capstone's sealed manifest for
 // this case and frame clock, minus "frames", "frame_count", "first_frame_index"
 // and "last_frame_index" (FireSequenceManifest::LoadFrameTemplate).
-bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,double tier,double originS,double cadenceS,
-	Bytes& envelope,std::string& error)
+bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapstoneOptions& capstone,
+	double originS,double cadenceS,Bytes& envelope,std::string& error)
 {
 	const auto& c=launch.launchCase;
 	const std::array<std::uint64_t,3> dimensions={{c.dimensions[0],c.dimensions[1],c.dimensions[2]}};
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
-		true,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,false,0.0,tier,true,
-		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false);
+		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
+		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
+		capstone.fuelId);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -619,13 +620,21 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!environmentError_.empty()) return Fail(error,environmentError_);
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
-		"heat_release_rate_kw","mode","backend"};
+		"heat_release_rate_kw","mode","backend","fuel"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
 	auto given=[&](const char* key) { return parameters.Find(key); };
 
-	// The case.  Only the production capstone's case is supported for now.
+	// The fuel record. Absent or "methane" keeps historical keys unchanged; "propane" enters effective parameters.
+	std::string fuelId="methane";
+	if (const V* v=given("fuel")) {
+		if (v->GetType()!=V::Text || v->GetText().empty() || !FireSimulationMethaneRecord::FindPhysicalFuelById(v->GetText()))
+			return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+		fuelId=v->GetText();
+	}
+
+	// The case.
 	double x=8;
 	// M8b: tier 4 is a coarse smoke tier (35 x 35 x 53 cells) for the CPU backend's tests and the
 	// Metal/CPU agreement check; it is not a capstone tier and scenes do not offer it.
@@ -636,10 +645,11 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (const V* v=given("frame_cadence_s"); v && (!Number(v,cadence) || cadence!=capstoneCadenceS))
 		return Fail(error,"parameter frame_cadence_s must be 0.0625 (the production frame cadence)");
 	double diameter=0.30, hrr=33.0;
-	if (const V* v=given("pool_diameter_m"); v && (!Number(v,diameter) || diameter!=0.30))
-		return Fail(error,"parameter pool_diameter_m: only the certified 0.30 m pool is supported");
-	if (const V* v=given("heat_release_rate_kw"); v && (!Number(v,hrr) || hrr!=33.0))
-		return Fail(error,"parameter heat_release_rate_kw: only the certified 33 kW fire is supported");
+	if (const V* v=given("pool_diameter_m"); v && !Number(v,diameter))
+		return Fail(error,"parameter pool_diameter_m must be a finite number");
+	if (const V* v=given("heat_release_rate_kw"); v && !Number(v,hrr))
+		return Fail(error,"parameter heat_release_rate_kw must be a finite number");
+	if (!FireFuelPoolCaseSupported(fuelId,diameter,hrr,error)) return false;
 	std::string mode="certified";
 	if (const V* v=given("mode") ? given("mode") : defaults_.Find("mode")) {
 		if (v->GetType()!=V::Text || (v->GetText()!="certified" && v->GetText()!="fast"))
@@ -661,6 +671,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	std::vector<std::pair<std::string,std::string>> environment;
 	std::vector<std::string> notes;
 	FireSootOptionResolution soot;
+	soot.fuelId=fuelId;
 	for (const auto& o : Options()) {
 		V value;
 		bool explicitOrEnv=false;
@@ -699,7 +710,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		}
 		options.emplace_back(o.parameter,value);
 	}
-	ResolveFireSootDefaults(soot);
+	if (!ResolveFireSootDefaults(soot))
+		return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
 	for (auto& m : options) {
 		if (m.first=="soot_lsp_prefactor") m.second=V::String(soot.sootLspPrefactor);
 		else if (m.first=="soot_ltb_mixing_cap") m.second=V::String(soot.sootLtbMixingCap);
@@ -785,6 +797,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	capstone_.resolutionTier=tier_;
 	capstone_.frameCadenceS=cadence;
 	capstone_.outputDirectory=fs::path("unbound-side-output");
+	capstone_.fuelId=fuelId;
+	capstone_.poolDiameterM=diameter;
+	capstone_.heatReleaseRateKW=hrr;
 	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch_);
 	if (planned==91) return Fail(error,"the production fire launch refuses this environment (diagnostic RISE_FIRE_* "
 		"variables such as RISE_FIRE_TEMPORAL_RESUME or RISE_FIRE_PROFILE are set) or tier");
@@ -808,6 +823,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		{"heat_release_rate_kw",V::Float(hrr)},{"mode",V::String(mode)},{"pool_diameter_m",V::Float(diameter)},
 		{"tier",V::Unsigned(static_cast<std::uint64_t>(tier_))}};
 	if (cpu_) members.emplace_back("backend",V::String("cpu"));
+	if (fuelId!="methane") members.emplace_back("fuel",V::String(fuelId));
 	// An option keyed only when set (pilot_duration) is left out unset, so every
 	// existing fire configuration keeps its effective parameters and key.
 	for (auto& m : options)
@@ -815,7 +831,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	effective_=V::MapValue(members);
 
 	Bytes envelope;
-	if (!BuildFrameTemplate(launch_,tier_,originS_,cadence,envelope,error)) return false;
+	if (!BuildFrameTemplate(launch_,capstone_,originS_,cadence,envelope,error)) return false;
 	if (!template_.LoadFrameTemplate(envelope,error)) return Fail(error,"fire sequence record refused: "+error);
 
 	SolverDescription out;
@@ -1055,7 +1071,7 @@ bool FireSolver::LaunchThread(std::string& error)
 	body_=[this]{
 		const double cadence=capstone_.frameCadenceS;
 		auto result=FireRun::RunFireMethaneDriver(launch_.workers,1u,targetS_,targetS_,1.0/cadence,tier_,
-			FireRun::CapstonePoolDiameterM,FireRun::CapstoneHeatReleaseRateKW,launch_.persistence);
+			capstone_.poolDiameterM,capstone_.heatReleaseRateKW,launch_.persistence);
 		std::lock_guard<std::mutex> lock(mutex_);
 		returned_=std::move(result);
 		phase_=Phase::Returned;
@@ -1279,9 +1295,41 @@ bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 	return parameter=="pilot_duration";
 }
 
-void ResolveFireSootDefaults(FireSootOptionResolution& r)
+bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,
+	std::string& error)
 {
-	const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+	if (fuelId.empty() || !FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId))
+		return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+	if (!std::isfinite(poolDiameterM))
+		return Fail(error,"parameter pool_diameter_m must be a finite number");
+	if (!std::isfinite(heatReleaseRateKW))
+		return Fail(error,"parameter heat_release_rate_kw must be a finite number");
+	if (fuelId=="methane") {
+		if (poolDiameterM!=0.30)
+			return Fail(error,"parameter pool_diameter_m: only the certified 0.30 m pool is supported for methane");
+		if (heatReleaseRateKW!=33.0)
+			return Fail(error,"parameter heat_release_rate_kw: only the certified 33 kW fire is supported for methane");
+		return true;
+	}
+	if (fuelId=="propane") {
+		const bool standardCase = (poolDiameterM==0.30 && heatReleaseRateKW==33.0);
+		const bool nist37Case = (poolDiameterM==0.37 &&
+			(heatReleaseRateKW==20.7 || heatReleaseRateKW==34.4 || heatReleaseRateKW==50.1));
+		if (!standardCase && !nist37Case)
+			return Fail(error,"parameter pool_diameter_m / heat_release_rate_kw for propane: supported pairs are "
+				"(0.30 m, 33 kW) or NIST TN 2162r1 (0.37 m, 20.7 / 34.4 / 50.1 kW)");
+		return true;
+	}
+	return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+}
+
+bool ResolveFireSootDefaults(FireSootOptionResolution& r)
+{
+	const FireSimulationMethaneRecord* pFuel=r.fuelId.empty()
+		? &FireSimulationMethaneRecord::PhysicalV1()
+		: FireSimulationMethaneRecord::FindPhysicalFuelById(r.fuelId);
+	if (!pFuel) return false;
+	const FireSimulationMethaneRecord& fuel=*pFuel;
 	const std::string defaultLsp=ShortestText(fuel.DefaultSootLspPrefactorM3PerKGS());
 	const std::string defaultDp=ShortestText(fuel.DefaultSootLtbDiameterNM());
 
@@ -1302,6 +1350,7 @@ void ResolveFireSootDefaults(FireSootOptionResolution& r)
 		r.sootLtbMixingCap=lspActive ? "1" : "";
 	if (!r.hasSootLtbDiameterNM)
 		r.sootLtbDiameterNM=lspActive ? defaultDp : "";
+	return true;
 }
 
 std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()

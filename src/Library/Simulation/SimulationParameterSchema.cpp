@@ -169,6 +169,10 @@ bool TranslateSchemaChunk(const ParameterSchema& schema, const SchemaFieldValues
 	V candidate = V::MapValue(members);
 	RISECBOR64::Bytes probe;
 	if (!RISECBOR64::Encode(candidate, probe, &error)) return false;   // duplicate or non-NFC keys
+	if (schema.completeParameters) {
+		V completedProbe;
+		if (!schema.completeParameters(candidate, completedProbe, error)) return false;
+	}
 	parameters = std::move(candidate);
 	sceneInputs = std::move(translation.sceneInputs);
 	return true;

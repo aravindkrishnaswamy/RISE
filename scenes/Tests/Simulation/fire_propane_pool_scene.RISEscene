@@ -1,0 +1,72 @@
+RISE ASCII SCENE 7
+#############################################################################################################
+#                                                                                                           #
+#   File:           fire_propane_pool_scene.RISEscene                                                       #
+#   Description:    NIST TN 2162r1 / MaCFP 37 cm, 34.4 kW propane (C3H8) pool fire declared through         #
+#                   `fire_simulation` (`fuel propane`) and bound to `fire_medium` (`volume` output).        #
+#                   Uses the pinned NASA CEA thermo.inp + Cantera 3.1.0 gri30.yaml propane fuel/transport   #
+#                   records and the O2-free LSP soot closure (C3H8 + 2 CO2 -> 5 C(gr) + 4 H2O, default      #
+#                   A_f = 15 m^3/(kg*s), mixing-capped LTB oxidation at d_p = 20 nm, six-flux radiation).   #
+#                                                                                                           #
+#   Bake:           bin/tools/rise_sim bake <this scene> propane_pool                                       #
+#   Render:         after the bake, bin/rise: `load <this scene>` then `render`                             #
+#                                                                                                           #
+#############################################################################################################
+
+standard_shader
+{
+	name			global
+	shaderop		DefaultPathTracing
+}
+
+pathtracing_pel_rasterizer
+{
+	samples			16
+}
+
+file_rasterizeroutput
+{
+	pattern			rendered/fire_propane_pool_scene
+	type			EXR
+	bpp				32
+	color_space		Rec709RGB_Linear
+}
+
+pinhole_camera
+{
+	location		1.31 -3.0 0.8
+	lookat			1.31 1.31 0.8
+	up				0 0 1
+	fov				40.0
+}
+
+fire_simulation
+{
+	name					propane_pool
+	fuel					propane
+	pool_diameter_m			0.37
+	heat_release_rate_kw	34.4
+	tier					6
+	mode					fast
+	frame_origin_s			2.5
+	end_time_s				4.5
+}
+
+fire_medium
+{
+	name				flame
+	fidelity_mode		preview
+	source				propane_pool.volume
+	channel_carbon		carbon
+	channel_temperature	temperature
+	channel_chem_ch		chem_CH
+	channel_chem_c2		chem_C2
+	channel_chem_co2	chem_CO2
+	channel_reaction	reaction
+	channel_velocity	velocity
+}
+
+global_medium
+{
+	medium			flame
+}
