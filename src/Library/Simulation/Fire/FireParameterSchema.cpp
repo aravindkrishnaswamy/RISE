@@ -15,6 +15,7 @@
 #include "FireCPUBackend.h"                          // M8b
 
 #include <algorithm>
+#include <cstdlib>
 
 namespace RISE { namespace Simulation {
 namespace {
@@ -35,6 +36,12 @@ bool Number(const V* v, double& x)
 	return true;
 }
 
+bool IsSootClosureTextOption(const std::string& name)
+{
+	return name == "soot_lsp_prefactor" || name == "soot_ltb_mixing_cap" ||
+		name == "soot_ltb_diameter_nm" || name == "soot_radiative_fraction_cap";
+}
+
 // Every default the schema states, made explicit.
 bool Complete(const ParameterSchema& schema, const V& authored, V& completed, std::string& error)
 {
@@ -43,14 +50,49 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	// out, or stated as its default, it is not completed, so every existing fire scene keeps
 	// its key (docs/SIMULATION_SOLVER_CONTRACT.md section 12.4).
 	// pilot_duration enters it only when set (FireSolverOptionKeyedOnlyWhenSet), the same way.
+	// Empty text on a soot closure option means "use the v5 default", matching FireSolver::Configure.
 	V::Members m;
 	for (const auto& member : authored.GetMap())
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
+				member.second.GetText().empty()) &&
+			!(IsSootClosureTextOption(member.first) && member.second.GetType() == V::Text &&
 				member.second.GetText().empty()))
 			m.push_back(member);
+	// Resolve v5 soot-closure defaults with the exact same rule FireSolver::Configure uses.
+	FireSootOptionResolution soot;
+	if (const V* v = authored.Find("inert_plume"); v && v->GetType() == V::Boolean)
+		soot.inertPlume = v->GetBoolean();
+	if (const V* v = authored.Find("soot_sheet_oxidation"); v && v->GetType() == V::Boolean)
+		soot.sootSheetOxidation = v->GetBoolean();
+	if (const V* v = authored.Find("methane_soot_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		char* end = nullptr;
+		const double y = std::strtod(v->GetText().c_str(), &end);
+		soot.nonzeroMethaneSootYield = (!end || *end != '\0' || y != 0.0);
+	}
+	if (const V* v = authored.Find("soot_lsp_prefactor"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		soot.hasSootLspPrefactor = true; soot.sootLspPrefactor = v->GetText();
+	}
+	if (const V* v = authored.Find("soot_ltb_mixing_cap"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		soot.hasSootLtbMixingCap = true; soot.sootLtbMixingCap = v->GetText();
+	}
+	if (const V* v = authored.Find("soot_ltb_diameter_nm"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		soot.hasSootLtbDiameterNM = true; soot.sootLtbDiameterNM = v->GetText();
+	}
+	if (const V* v = authored.Find("soot_radiative_fraction_cap"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		soot.hasSootRadiativeFractionCap = true; soot.sootRadiativeFractionCap = v->GetText();
+	}
+	if (const V* v = authored.Find("soot_self_absorption"); v && v->GetType() == V::UnsignedInteger) {
+		soot.hasSootSelfAbsorption = true; soot.sootSelfAbsorption = v->GetIntegerArgument();
+	}
+	ResolveFireSootDefaults(soot);
 	for (const auto& p : schema.parameters) {
 		if (p.name == "backend" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
+		if (p.name == "soot_lsp_prefactor") { if (!soot.hasSootLspPrefactor) m.emplace_back(p.name, V::String(soot.sootLspPrefactor)); continue; }
+		if (p.name == "soot_ltb_mixing_cap") { if (!soot.hasSootLtbMixingCap) m.emplace_back(p.name, V::String(soot.sootLtbMixingCap)); continue; }
+		if (p.name == "soot_ltb_diameter_nm") { if (!soot.hasSootLtbDiameterNM) m.emplace_back(p.name, V::String(soot.sootLtbDiameterNM)); continue; }
+		if (p.name == "soot_radiative_fraction_cap") { if (!soot.hasSootRadiativeFractionCap) m.emplace_back(p.name, V::String(soot.sootRadiativeFractionCap)); continue; }
+		if (p.name == "soot_self_absorption") { if (!soot.hasSootSelfAbsorption) m.emplace_back(p.name, V::Unsigned(soot.sootSelfAbsorption)); continue; }
 		if (authored.Find(p.name)) continue;
 		V value;
 		if (SchemaDefaultValue(p, value)) m.emplace_back(p.name, value);
@@ -148,22 +190,35 @@ ParameterSchema Build()
 				"about 15 kW at tier 6, half the fire's own (not from the fuel), that keeps the bright pilot-phase flame; labelled "
 				"SYNTHETIC_NON_PREDICTIVE "
 				"and a different case ID.  Unset = the certified pilot; keyed only when set (legacy " + o.environment + ")";
+		else if (o.parameter == "soot_radiative_fraction_cap")
+			doc = "Soot-plus-gas radiative fraction cap in (0, 1], or \"off\" (v5 default \"0.45\" for reacting "
+				"methane; \"off\" for inert_plume).  Required when soot_lsp_prefactor or soot_self_absorption "
+				"is active (legacy " + o.environment + ")";
+		else if (o.parameter == "soot_self_absorption")
+			doc = "Six-flux soot radiative self-absorption level (0 = optically thin / off, 1 = attenuated loss, "
+				"2 = attenuated loss + deposition; v5 default 2 when soot_radiative_fraction_cap is active, "
+				"0 when off or inert_plume; legacy " + o.environment + ")";
 		else if (o.parameter == "soot_lsp_prefactor")
-			doc = "Laminar Smoke Point rich-window soot formation prefactor A_f "
-				"(0 < A_f <= 1000 m^3/(kg*s), O2-free CH4+CO2->2C+2H2O stoichiometry, paired with "
-				"mixing-capped Lee-Thring-Beer 1962 surface oxidation at d_p = 20 nm; "
-				"docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  Mutually exclusive with methane_soot_yield and "
-				"soot_sheet_oxidation.  Unset = legacy r272 closure; keyed only when set (legacy " + o.environment + ")";
+			doc = "Laminar Smoke Point rich-window soot formation prefactor A_f in (0, 1000] m^3/(kg*s), or \"off\" "
+				"(v5 default \"0.68\" for reacting methane; O2-free CH4+CO2->2C+2H2O stoichiometry paired with "
+				"mixing-capped Lee-Thring-Beer 1962 oxidation; docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  "
+				"Requires soot_radiative_fraction_cap; mutually exclusive with nonzero methane_soot_yield and "
+				"soot_sheet_oxidation (defaults to \"off\" when those or inert_plume are set).  "
+				"Note: soot inventory and luminous intensity are resolution-tier-dependent (tier 6 carries less soot "
+				"than tiers 8 and 10; legacy " + o.environment + ")";
 		else if (o.parameter == "soot_ltb_mixing_cap")
-			doc = "Lee-Thring-Beer soot oxidation mixing-rate cap (\"0\" = uncapped k_LTB, \"1\" = min(k_LTB, 1/tau_mix), "
-				"default \"1\" when unset).  Requires soot_lsp_prefactor; keyed only when set (legacy " + o.environment + ")";
+			doc = "Lee-Thring-Beer soot oxidation mixing-rate cap (\"0\" = uncapped k_LTB, \"1\" = min(k_LTB, 1/tau_mix); "
+				"v5 default \"1\" when soot_lsp_prefactor is active, empty when \"off\").  "
+				"Requires active soot_lsp_prefactor (legacy " + o.environment + ")";
 		else if (o.parameter == "soot_ltb_diameter_nm")
-			doc = "Primary soot spherule diameter in nm for Lee-Thring-Beer oxidation ([5, 100], default 20 nm when unset).  "
-				"Requires soot_lsp_prefactor; keyed only when set (legacy " + o.environment + ")";
+			doc = "Primary soot spherule diameter in nm for Lee-Thring-Beer oxidation ([5, 100]; "
+				"v5 default \"20\" when soot_lsp_prefactor is active, empty when \"off\").  "
+				"Requires active soot_lsp_prefactor (legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {
-			auto& p = P(o.parameter.c_str(), SchemaType::Count, "0", "", doc + "; 0 = unset");
+			const char* def = o.defaultText.empty() ? "0" : o.defaultText.c_str();
+			auto& p = P(o.parameter.c_str(), SchemaType::Count, def, "", doc + "; 0 = off");
 			range(p, 0, o.maxLevel);
 		} else {
 			auto& p = P(o.parameter.c_str(), SchemaType::Text, o.defaultText.c_str(), "",

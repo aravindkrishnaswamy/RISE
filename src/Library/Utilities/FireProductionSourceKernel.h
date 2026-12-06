@@ -1225,7 +1225,7 @@ namespace RISE
 		}
 		inline double ParseMethaneSootLtbDiameterNM(const char* text)
 		{
-			if(!text)return 20.0;
+			if(!text)return FireSimulationMethaneRecord::DefaultMethaneSootLtbDiameterNM;
 			char* end=0;const double value=std::strtod(text,&end);
 			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=5.0&&value<=100.0?
 				value:std::numeric_limits<double>::quiet_NaN();
@@ -1276,12 +1276,11 @@ namespace RISE
 		// Lee, Thring & Beer (1962) Combust. Flame 6:137-145 surface oxidation rate
 		// constant k_ox (1/s) using primary spherule diameter d_p (default 20 nm,
 		// Koylu & Faeth 1992) and SootEmissionDensityKGPerM3 = 1800 kg/m^3.
-		static const double SootLtbPrimaryDiameterM=20.0e-9;
 		static const double SootLtbPreExponentialKGM2SAtmSqrtK=1.085e5;
 		static const double SootLtbActivationTemperatureK=19780.0;
 		inline double EvaluateMethaneSootLtbOxidationRatePerS(
 			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel,
-			const double primaryDiameterNM = 20.0)
+			const double primaryDiameterNM = FireSimulationMethaneRecord::DefaultMethaneSootLtbDiameterNM)
 		{
 			if(!(state.constituent[MethaneO2]>0.0)||!(state.temperatureK>0.0)||
 				!(primaryDiameterNM>0.0)||!std::isfinite(primaryDiameterNM))return 0.0;
@@ -1581,8 +1580,11 @@ namespace RISE
 					fuel.StoichiometricOxygenKGPerKGFuel();
 				formCO2PerKGCarbon = fuel.SootCO2KGPerKGCarbon()-
 					formFuelPerKGCarbon*primary[MethaneCO2];
+				const double formHeatPerKGCarbon = formFuelPerKGCarbon*fuel.LowerHeatingValueJPerKG()-
+					fuel.SootHeatReleaseJPerKGCarbon();
 				if(!std::isfinite(formFuelPerKGCarbon)||!(formFuelPerKGCarbon>0.0)||
-					!std::isfinite(formCO2PerKGCarbon)||!(formCO2PerKGCarbon>0.0))
+					!std::isfinite(formCO2PerKGCarbon)||!(formCO2PerKGCarbon>0.0)||
+					!std::isfinite(formHeatPerKGCarbon)||!(formHeatPerKGCarbon>=0.0))
 					return Fail(error,"fire solver LSP O2-free soot stoichiometry is invalid");
 				const double co2Density = std::max(0.0,beginning.constituent[MethaneCO2]);
 				double formCandidate = 0.0;

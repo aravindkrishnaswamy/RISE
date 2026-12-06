@@ -15,6 +15,7 @@
 #include "../SimulationGrid.h"
 #include "../../Utilities/FireProductionCompute.h"
 #include "../../Utilities/FireSequence.h"
+#include "../../Utilities/FireSimulationRecords.h"
 #if defined(RISE_ENABLE_OPENVDB)
 #include "FireRun.h"
 #include "FireParameterSchema.h"   // M5c: FireEstimateCapabilities
@@ -92,7 +93,13 @@ bool PositiveCap(const std::string& t) { double x; return ParseDouble(t,x) && !s
 bool UnitInterval(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1.0; }
 bool OpenUnit(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<1.0; }
 bool SootYield(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.5; }
-bool SootLspPrefactor(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1000.0; }
+bool SootRadiativeFractionCap(const std::string& t) { return t=="off" || UnitInterval(t); }
+bool SootLspPrefactor(const std::string& t)
+{
+	if (t=="off") return true;
+	double x;
+	return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1000.0;
+}
 bool SootLtbDiameterNM(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=5.0 && x<=100.0; }
 // The sustained pilot only lengthens the pilot (FireCase::SustainedPilotMaximumMultiplier).
 bool PilotDuration(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>1.0 && x<=16.0; }
@@ -101,6 +108,29 @@ bool UnitFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::i
 bool ZeroOrOne(const std::string& t) { return t=="0" || t=="1"; }
 bool ScalarSlope(const std::string& t) { return t=="central" || t=="superbee"; }
 bool WallSlope(const std::string& t) { return t=="linear"; }
+std::string ShortestText(double x)
+{
+	if (std::isfinite(x) && x>=0.0 && x<1e15 && std::floor(x)==x)
+		return std::to_string(static_cast<std::uint64_t>(x));
+	char buffer[40];
+	for (int precision=1;precision<=17;++precision) {
+		std::snprintf(buffer,sizeof(buffer),"%.*g",precision,x);
+		if (std::strtod(buffer,nullptr)==x) break;
+	}
+	return buffer;
+}
+bool IsSootClosureOption(const std::string& parameter)
+{
+	return parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
+		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
+		parameter=="soot_self_absorption";
+}
+bool SkipLegacyEnvironmentDefault(const std::string& parameter)
+{
+	return FireSolverOptionKeyedOnlyWhenSet(parameter) ||
+		parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
+		parameter=="soot_ltb_diameter_nm";
+}
 bool VremanZone(const std::string& t)
 {
 	// The two forms FireProductionForceMac.mm accepts, consumed completely.
@@ -128,12 +158,12 @@ const std::vector<OptionSpec>& Options()
 		{"fast_fixed_vcycles","RISE_FIRE_FAST_FIXED_VCYCLES",Kind::Flag,0,"",nullptr},
 		{"fds_mixing_time","RISE_FIRE_FDS_MIXING_TIME",Kind::Flag,0,"",nullptr},
 		{"methane_soot_yield","RISE_FIRE_METHANE_SOOT_YIELD",Kind::Text,0,"",SootYield},
-		{"soot_radiative_fraction_cap","RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP",Kind::Text,0,"",UnitInterval},
+		{"soot_radiative_fraction_cap","RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP",Kind::Text,0,"0.45",SootRadiativeFractionCap},
 		{"soot_sheet_oxidation","RISE_FIRE_SOOT_SHEET_OXIDATION",Kind::Flag,0,"",nullptr},
-		{"soot_self_absorption","RISE_FIRE_SOOT_SELF_ABSORPTION",Kind::Level,2,"",nullptr},
-		{"soot_lsp_prefactor","RISE_FIRE_SOOT_LSP_PREFACTOR",Kind::Text,0,"",SootLspPrefactor},
-		{"soot_ltb_mixing_cap","RISE_FIRE_SOOT_LTB_MIXING_CAP",Kind::Text,0,"",ZeroOrOne},
-		{"soot_ltb_diameter_nm","RISE_FIRE_SOOT_LTB_DIAMETER_NM",Kind::Text,0,"",SootLtbDiameterNM},
+		{"soot_self_absorption","RISE_FIRE_SOOT_SELF_ABSORPTION",Kind::Level,2,"2",nullptr},
+		{"soot_lsp_prefactor","RISE_FIRE_SOOT_LSP_PREFACTOR",Kind::Text,0,"0.68",SootLspPrefactor},
+		{"soot_ltb_mixing_cap","RISE_FIRE_SOOT_LTB_MIXING_CAP",Kind::Text,0,"1",ZeroOrOne},
+		{"soot_ltb_diameter_nm","RISE_FIRE_SOOT_LTB_DIAMETER_NM",Kind::Text,0,"20",SootLtbDiameterNM},
 		{"scalar_vreman_cv","RISE_FIRE_SCALAR_VREMAN_CV",Kind::Text,0,"",NonNegativeFloat},
 		{"fct_alpha","RISE_FIRE_FCT_ALPHA_ONE",Kind::Text,0,"",ZeroOrOne},
 		{"scalar_slope","RISE_FIRE_SCALAR_SLOPE",Kind::Text,0,"",ScalarSlope},
@@ -179,19 +209,15 @@ std::string EnvironmentText(const OptionSpec& o,const V& value)
 	switch (o.kind) {
 	case Kind::Flag: return value.GetBoolean() ? "1" : "";
 	case Kind::Level: return value.GetIntegerArgument()==0 ? "" : std::to_string(value.GetIntegerArgument());
-	case Kind::Text: return value.GetText()==o.defaultText ? std::string() : value.GetText();
+	case Kind::Text: {
+		const std::string& text=value.GetText();
+		if (text.empty() || text=="off") return {};
+		// advective_cfl=0.5 is the fire library's own compiled-in default, so leave the variable unset.
+		if (std::strcmp(o.parameter,"advective_cfl")==0 && text==o.defaultText) return {};
+		return text;
+	}
 	}
 	return {};
-}
-
-std::string ShortestText(double x)
-{
-	char buffer[40];
-	for (int precision=1;precision<=17;++precision) {
-		std::snprintf(buffer,sizeof(buffer),"%.*g",precision,x);
-		if (std::strtod(buffer,nullptr)==x) break;
-	}
-	return buffer;
 }
 
 // Legacy environment value -> parameter value; false: malformed.
@@ -527,9 +553,10 @@ FireSolver::FireSolver()
 	// parameter defaults; explicit parameters win.
 	V::Members members;
 	for (const auto& o : Options()) {
-		// Not a legacy default (like backend): an option keyed only when set comes from the
-		// parameter alone, so a scene that leaves it out is never changed by the environment.
-		if (FireSolverOptionKeyedOnlyWhenSet(o.parameter)) continue;
+		// Not a legacy default (like backend): pilot_duration and the Phase 1a/1b LSP/LTB
+		// options come from the parameter alone (or v5 defaults), so a stray environment
+		// variable never silently changes a scene's fire.
+		if (SkipLegacyEnvironmentDefault(o.parameter)) continue;
 		const char* text=std::getenv(o.environment);
 		if (!text || !*text) continue;
 		V value;
@@ -629,21 +656,59 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"parameter backend must be \"metal\" or \"cpu\"");
 		cpu_=v->GetText()=="cpu";
 	}
-	// Result-affecting options: explicit > legacy environment > library default.
+	// Result-affecting options: explicit > legacy environment > v5/library default.
 	V::Members options;
 	std::vector<std::pair<std::string,std::string>> environment;
 	std::vector<std::string> notes;
+	FireSootOptionResolution soot;
 	for (const auto& o : Options()) {
 		V value;
-		if (const V* v=given(o.parameter)) { if (!FromParameter(o,*v,value,error)) return false; }
-		else if (const V* v=defaults_.Find(o.parameter)) {
+		bool explicitOrEnv=false;
+		if (const V* v=given(o.parameter)) {
+			if (IsSootClosureOption(o.parameter) && o.kind==Kind::Text &&
+				v->GetType()==V::Text && v->GetText().empty()) {
+				// Empty text for a soot closure option means "use the v5 default".
+				value=V::String("");
+			} else {
+				if (!FromParameter(o,*v,value,error)) return false;
+				explicitOrEnv=true;
+			}
+		} else if (const V* v=defaults_.Find(o.parameter)) {
 			value=*v;
+			explicitOrEnv=true;
 			for (const auto& f : fromEnvironment_) if (f.first==o.parameter) notes.push_back(std::string(o.parameter)+" from legacy "+f.second);
+		} else {
+			value=o.kind==Kind::Flag ? V::Bool(false) : o.kind==Kind::Level ? V::Unsigned(0) : V::String(o.defaultText);
 		}
-		else value=o.kind==Kind::Flag ? V::Bool(false) : o.kind==Kind::Level ? V::Unsigned(0) : V::String(o.defaultText);
+		if (std::strcmp(o.parameter,"inert_plume")==0) soot.inertPlume=value.GetBoolean();
+		else if (std::strcmp(o.parameter,"soot_sheet_oxidation")==0) soot.sootSheetOxidation=value.GetBoolean();
+		else if (std::strcmp(o.parameter,"methane_soot_yield")==0) {
+			double yieldVal=0.0;
+			soot.nonzeroMethaneSootYield=!value.GetText().empty() &&
+				(!ParseDouble(value.GetText(),yieldVal) || yieldVal!=0.0);
+		} else if (std::strcmp(o.parameter,"soot_lsp_prefactor")==0 && explicitOrEnv) {
+			soot.hasSootLspPrefactor=true; soot.sootLspPrefactor=value.GetText();
+		} else if (std::strcmp(o.parameter,"soot_ltb_mixing_cap")==0 && explicitOrEnv) {
+			soot.hasSootLtbMixingCap=true; soot.sootLtbMixingCap=value.GetText();
+		} else if (std::strcmp(o.parameter,"soot_ltb_diameter_nm")==0 && explicitOrEnv) {
+			soot.hasSootLtbDiameterNM=true; soot.sootLtbDiameterNM=value.GetText();
+		} else if (std::strcmp(o.parameter,"soot_radiative_fraction_cap")==0 && explicitOrEnv) {
+			soot.hasSootRadiativeFractionCap=true; soot.sootRadiativeFractionCap=value.GetText();
+		} else if (std::strcmp(o.parameter,"soot_self_absorption")==0 && explicitOrEnv) {
+			soot.hasSootSelfAbsorption=true; soot.sootSelfAbsorption=value.GetIntegerArgument();
+		}
 		options.emplace_back(o.parameter,value);
-		environment.emplace_back(o.environment,EnvironmentText(o,value));
 	}
+	ResolveFireSootDefaults(soot);
+	for (auto& m : options) {
+		if (m.first=="soot_lsp_prefactor") m.second=V::String(soot.sootLspPrefactor);
+		else if (m.first=="soot_ltb_mixing_cap") m.second=V::String(soot.sootLtbMixingCap);
+		else if (m.first=="soot_ltb_diameter_nm") m.second=V::String(soot.sootLtbDiameterNM);
+		else if (m.first=="soot_radiative_fraction_cap") m.second=V::String(soot.sootRadiativeFractionCap);
+		else if (m.first=="soot_self_absorption") m.second=V::Unsigned(soot.sootSelfAbsorption);
+	}
+	for (std::size_t i=0;i<Options().size();++i)
+		environment.emplace_back(Options()[i].environment,EnvironmentText(Options()[i],options[i].second));
 	if (!given("mode")) for (const auto& f : fromEnvironment_) if (f.first=="mode") notes.push_back("mode from legacy "+f.second);
 	environment.emplace_back(fastModeEnvironment,fast_ ? "1" : "");
 	environment.emplace_back(backendEnvironment,cpu_ ? "cpu" : "");
@@ -661,10 +726,16 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
 	const std::string sootLsp=option("soot_lsp_prefactor").GetText();
-	if (sootLsp.empty() && (!option("soot_ltb_mixing_cap").GetText().empty() ||
+	const bool lspActive=!sootLsp.empty() && sootLsp!="off";
+	const std::string sootRadCap=option("soot_radiative_fraction_cap").GetText();
+	const bool radCapActive=!sootRadCap.empty() && sootRadCap!="off";
+	const std::uint64_t sootSelfAbs=option("soot_self_absorption").GetIntegerArgument();
+	if (sootSelfAbs>=1 && !radCapActive)
+		return Fail(error,"soot_self_absorption requires soot_radiative_fraction_cap");
+	if (!lspActive && (!option("soot_ltb_mixing_cap").GetText().empty() ||
 		!option("soot_ltb_diameter_nm").GetText().empty()))
 		return Fail(error,"soot_ltb_mixing_cap and soot_ltb_diameter_nm require soot_lsp_prefactor");
-	if (!sootLsp.empty()) {
+	if (lspActive) {
 		if (option("inert_plume").GetBoolean())
 			return Fail(error,"soot_lsp_prefactor has no effect on the inert plume");
 		if (option("soot_sheet_oxidation").GetBoolean())
@@ -673,6 +744,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		double yieldVal=0.0;
 		if (!yieldText.empty() && (!ParseDouble(yieldText,yieldVal) || yieldVal!=0.0))
 			return Fail(error,"soot_lsp_prefactor cannot be combined with nonzero methane_soot_yield");
+		if (!radCapActive)
+			return Fail(error,"soot_lsp_prefactor requires soot_radiative_fraction_cap");
 	}
 
 	// TRANSITIONAL (M2): the fire library still reads these options from the
@@ -1203,8 +1276,32 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
-	return parameter=="pilot_duration" || parameter=="soot_lsp_prefactor" ||
-		parameter=="soot_ltb_mixing_cap" || parameter=="soot_ltb_diameter_nm";
+	return parameter=="pilot_duration";
+}
+
+void ResolveFireSootDefaults(FireSootOptionResolution& r)
+{
+	const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1();
+	const std::string defaultLsp=ShortestText(fuel.DefaultSootLspPrefactorM3PerKGS());
+	const std::string defaultDp=ShortestText(fuel.DefaultSootLtbDiameterNM());
+
+	if (!r.hasSootRadiativeFractionCap)
+		r.sootRadiativeFractionCap=r.inertPlume ? "off" : "0.45";
+	const bool radCapOff=r.sootRadiativeFractionCap.empty() || r.sootRadiativeFractionCap=="off";
+
+	if (!r.hasSootSelfAbsorption)
+		r.sootSelfAbsorption=(r.inertPlume || radCapOff) ? 0u : 2u;
+
+	if (!r.hasSootLspPrefactor) {
+		const bool fallbackOff=r.inertPlume || r.sootSheetOxidation || r.nonzeroMethaneSootYield || radCapOff;
+		r.sootLspPrefactor=fallbackOff ? "off" : defaultLsp;
+	}
+	const bool lspActive=!r.sootLspPrefactor.empty() && r.sootLspPrefactor!="off";
+
+	if (!r.hasSootLtbMixingCap)
+		r.sootLtbMixingCap=lspActive ? "1" : "";
+	if (!r.hasSootLtbDiameterNM)
+		r.sootLtbDiameterNM=lspActive ? defaultDp : "";
 }
 
 std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()

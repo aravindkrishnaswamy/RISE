@@ -1943,7 +1943,10 @@ namespace RISE
 		m_sootOxygenKGPerKGCarbon(0.0), m_sootCO2KGPerKGCarbon(0.0),
 		m_sootHeatReleaseJPerKGCarbon(0.0), m_pilotTemperatureK(0.0),
 		m_autoignitionTemperatureK(0.0), m_sootOxidationTemperatureK(0.0),
-		m_sootYieldKGPerKGFuel(0.0), m_defaultRadiativeFraction(0.0),
+		m_sootYieldKGPerKGFuel(0.0),
+		m_defaultSootLspPrefactorM3PerKGS(DefaultMethaneSootLspPrefactorM3PerKGS),
+		m_defaultSootLtbDiameterNM(DefaultMethaneSootLtbDiameterNM),
+		m_defaultRadiativeFraction(0.0),
 		m_radiativeFractionMinimum(0.0), m_radiativeFractionMaximum(0.0)
 	{
 	}
@@ -2379,6 +2382,13 @@ namespace RISE
 		m_sootOxygenKGPerKGCarbon = static_cast<double>(sootOxygen.ToLongDouble());
 		m_sootCO2KGPerKGCarbon = static_cast<double>(sootCO2.ToLongDouble());
 		m_sootHeatReleaseJPerKGCarbon = static_cast<double>(sootHeat.ToLongDouble());
+		if( !(m_sootHeatReleaseJPerKGCarbon > 0.0) ||
+			!std::isfinite(SootLspFormationHeatJPerKGCarbon()) ||
+			!(SootLspFormationHeatJPerKGCarbon() >= 0.0) ) {
+			return Fail(error,"fire-simulation fuel record fails non-negative O2-free soot formation heat guard");
+		}
+		m_defaultSootLspPrefactorM3PerKGS = DefaultMethaneSootLspPrefactorM3PerKGS;
+		m_defaultSootLtbDiameterNM = DefaultMethaneSootLtbDiameterNM;
 
 		const RISECBOR64::Value* physicalKernel = Required(
 			record,"physical_kernel_consistency",RISECBOR64::Value::Map,error);

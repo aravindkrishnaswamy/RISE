@@ -618,6 +618,19 @@ namespace RISE
 						HashDomain(candidate.sourceInputIdentity_,"RISE canonical frozen source r271 inert seed v1");
 						HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeSeedAmplitude());}
 				}
+				const double sootLsp=MethaneSootLspPrefactorSetting();
+				const double sootRadCap=MethaneSootRadiativeFractionCapSetting();
+				const int sootSelfAbs=MethaneSootSelfAbsorptionSetting();
+				if((sootLsp>0.0)||(sootRadCap>0.0)||(sootSelfAbs>0)){
+					HashDomain(candidate.sourceInputIdentity_,"RISE canonical frozen source soot closure v1");
+					HashDouble(candidate.sourceInputIdentity_,sootLsp);
+					HashUInt64(candidate.sourceInputIdentity_,
+						static_cast<std::uint64_t>(sootLsp>0.0?MethaneSootLtbMixingCapSetting():0));
+					HashDouble(candidate.sourceInputIdentity_,
+						sootLsp>0.0?MethaneSootLtbDiameterNMSetting():0.0);
+					HashDouble(candidate.sourceInputIdentity_,sootRadCap);
+					HashUInt64(candidate.sourceInputIdentity_,static_cast<std::uint64_t>(sootSelfAbs));
+				}
 				candidate.FinalizeIdentities();
 				if(!candidate.Matches(error))return false;
 				result=std::move(candidate);return true;

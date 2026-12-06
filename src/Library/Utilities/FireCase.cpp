@@ -170,6 +170,103 @@ namespace
 			{"model_version",Value::String("r57_pilot_held_past_one_flow_through_v1")},
 			{"record_class",Value::String("SYNTHETIC_NON_PREDICTIVE")}})});
 	}
+
+	// v5 soot closure stays out of line for the same reason as the floor and sustained pilot:
+	// absent keeps BuildMethaneV1's historical r57/r270 canonical bytes and case ID bit-identical.
+	RISE_FIRECASE_NOINLINE bool DeriveSootClosureV1(const RISE::FireCase::AuthoredV1& a,
+		RISE::FireCase::DerivedV1& d,std::string& error)
+	{
+		if(a.hasSootLspPrefactor) {
+			if(!std::isfinite(a.sootLspPrefactor)||!(a.sootLspPrefactor>0.0)||
+				a.sootLspPrefactor>1000.0) {
+				error="fire case soot LSP prefactor is invalid (must lie in (0, 1000])"; return false;
+			}
+			if(a.sootLtbMixingCap!=0&&a.sootLtbMixingCap!=1) {
+				error="fire case soot LTB mixing cap must be 0 or 1"; return false;
+			}
+			if(!std::isfinite(a.sootLtbDiameterNM)||a.sootLtbDiameterNM<5.0||
+				a.sootLtbDiameterNM>100.0) {
+				error="fire case soot LTB spherule diameter must lie in [5, 100] nm"; return false;
+			}
+		}
+		if(a.hasSootRadiativeFractionCap) {
+			if(!std::isfinite(a.sootRadiativeFractionCap)||!(a.sootRadiativeFractionCap>0.0)||
+				a.sootRadiativeFractionCap>1.0) {
+				error="fire case soot radiative fraction cap must lie in (0, 1]"; return false;
+			}
+		}
+		if(a.sootSelfAbsorption<0||a.sootSelfAbsorption>2) {
+			error="fire case soot self-absorption level must be 0, 1 or 2"; return false;
+		}
+		if(a.sootSelfAbsorption>=1&&!a.hasSootRadiativeFractionCap) {
+			error="fire case soot self-absorption requires soot radiative fraction cap"; return false;
+		}
+		if(!a.hasSootLspPrefactor&&!a.hasSootRadiativeFractionCap&&a.sootSelfAbsorption==0) {
+			error="fire case soot closure flag set without any active soot parameter"; return false;
+		}
+		d.sootClosureModelVersion=a.hasSootLspPrefactor?
+			"lsp_o2free_ltb_v1":"r273_soot_radiation_v1";
+		return true;
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendSootClosureAuthoredV1(const RISE::FireCase::AuthoredV1& a,
+		Value::Members& members)
+	{
+		members.push_back({"soot_closure",Value::MapValue({
+			{"lsp_prefactor_m3_per_kg_s",a.hasSootLspPrefactor?Value::Float(a.sootLspPrefactor):Value()},
+			{"ltb_diameter_nm",Value::Float(a.hasSootLspPrefactor?a.sootLtbDiameterNM:
+				RISE::FireSimulationMethaneRecord::DefaultMethaneSootLtbDiameterNM)},
+			{"ltb_mixing_cap",Value::Unsigned(static_cast<std::uint64_t>(a.hasSootLspPrefactor?a.sootLtbMixingCap:1))},
+			{"radiative_fraction_cap",a.hasSootRadiativeFractionCap?Value::Float(a.sootRadiativeFractionCap):Value()},
+			{"self_absorption",Value::Unsigned(static_cast<std::uint64_t>(a.sootSelfAbsorption))}})});
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendSootClosureDerivedV1(const RISE::FireCase::AuthoredV1& a,
+		const RISE::FireCase::DerivedV1& d,Value::Members& members)
+	{
+		members.push_back({"soot_closure",Value::MapValue({
+			{"lsp_active",Value::Bool(a.hasSootLspPrefactor)},
+			{"model_version",Value::String(d.sootClosureModelVersion)},
+			{"self_absorption",Value::Unsigned(static_cast<std::uint64_t>(a.sootSelfAbsorption))}})});
+	}
+
+	RISE_FIRECASE_NOINLINE bool ParseSootClosureAuthoredV1(const Value& soot,
+		RISE::FireCase::AuthoredV1& parsed,std::string& error)
+	{
+		if(!ExactKeys(soot,{"lsp_prefactor_m3_per_kg_s","ltb_diameter_nm","ltb_mixing_cap",
+			"radiative_fraction_cap","self_absorption"})) {
+			error="fire case soot_closure schema is malformed"; return false;
+		}
+		parsed.hasSootClosure=true;
+		const Value* lsp=soot.Find("lsp_prefactor_m3_per_kg_s");
+		if(lsp && lsp->GetType()!=Value::Null) {
+			if(!ReadFloat(lsp,parsed.sootLspPrefactor)) {
+				error="fire case soot_closure lsp_prefactor is malformed"; return false;
+			}
+			parsed.hasSootLspPrefactor=true;
+		}
+		if(!ReadFloat(soot.Find("ltb_diameter_nm"),parsed.sootLtbDiameterNM)) {
+			error="fire case soot_closure ltb_diameter_nm is malformed"; return false;
+		}
+		const Value* cap=soot.Find("ltb_mixing_cap");
+		if(!cap || cap->GetType()!=Value::UnsignedInteger || cap->GetIntegerArgument()>1u) {
+			error="fire case soot_closure ltb_mixing_cap is malformed"; return false;
+		}
+		parsed.sootLtbMixingCap=static_cast<int>(cap->GetIntegerArgument());
+		const Value* rad=soot.Find("radiative_fraction_cap");
+		if(rad && rad->GetType()!=Value::Null) {
+			if(!ReadFloat(rad,parsed.sootRadiativeFractionCap)) {
+				error="fire case soot_closure radiative_fraction_cap is malformed"; return false;
+			}
+			parsed.hasSootRadiativeFractionCap=true;
+		}
+		const Value* sa=soot.Find("self_absorption");
+		if(!sa || sa->GetType()!=Value::UnsignedInteger || sa->GetIntegerArgument()>2u) {
+			error="fire case soot_closure self_absorption is malformed"; return false;
+		}
+		parsed.sootSelfAbsorption=static_cast<int>(sa->GetIntegerArgument());
+		return true;
+	}
 }
 
 // Selects cell centers within the equivalent burner circle, applies zero-mean
@@ -555,6 +652,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	d.perturbationDigest=RISECBOR64::SHA256Hex(patternBytes);
 	if(a.hasFloorEmissivity&&!DeriveFloorRadiationV1(a,d,error)) return false;
 	if(a.hasPilotDurationMultiplier&&!DeriveSustainedPilotV1(a,d,error)) return false;
+	if(a.hasSootClosure&&!DeriveSootClosureV1(a,d,error)) return false;
 
 	Value::Values knots; for(const EnvelopeKnot& k:envelope) knots.push_back(Value::MapValue({
 		{"time_s",Value::Float(k.timeS)},{"value",Value::Float(k.value)}}));
@@ -589,6 +687,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(!a.domainStudy.empty()) authoredMembers.push_back({"domain_study",Value::String(a.domainStudy)});
 	if(a.hasFloorEmissivity) AppendFloorAuthoredV1(a,authoredMembers);
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotAuthoredV1(a,authoredMembers);
+	if(a.hasSootClosure) AppendSootClosureAuthoredV1(a,authoredMembers);
 	const Value authored=Value::MapValue(authoredMembers);
 	Value::Members derivedMembers={
 		{"ambient_cp_J_per_kg_K",Value::Float(d.ambientCpJPerKGK)},
@@ -631,6 +730,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 		})});
 	if(a.hasFloorEmissivity) AppendFloorDerivedV1(d,derivedMembers);
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotDerivedV1(derivedMembers);
+	if(a.hasSootClosure) AppendSootClosureDerivedV1(a,d,derivedMembers);
 	const Value derived=Value::MapValue(derivedMembers);
 	const Value payload=Value::MapValue({{"authored",authored},{"derived",derived},
 		{"record_kind",Value::String("fire-case-v1")},{"referenced_record_ids",Value::ArrayValue(refs)},
@@ -677,6 +777,7 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	if(authored&&authored->Find("floor_emissivity")) authoredKeys.push_back("floor_emissivity");
 	if(authored&&authored->Find("pilot_duration_multiplier_t_ft"))
 		authoredKeys.push_back("pilot_duration_multiplier_t_ft");
+	if(authored&&authored->Find("soot_closure")) authoredKeys.push_back("soot_closure");
 	if(!authored || !ExactKeys(*authored,authoredKeys) ||
 		!refs || refs->GetType()!=Value::Array) return Fail(error,
 		"fire case methane authored schema is not exact v1");
@@ -740,6 +841,9 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 		if(!ReadFloat(pilot,parsed.pilotDurationMultiplier)) return Fail(error,
 			"fire case methane pilot duration is malformed");
 		parsed.hasPilotDurationMultiplier=true;
+	}
+	if(const Value* soot=authored->Find("soot_closure")) {
+		if(!ParseSootClosureAuthoredV1(*soot,parsed,error)) return false;
 	}
 	const Value* knots=authored->Find("envelope");
 	if(!knots || knots->GetType()!=Value::Array) return Fail(error,

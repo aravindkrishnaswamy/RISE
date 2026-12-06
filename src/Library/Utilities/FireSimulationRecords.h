@@ -153,6 +153,8 @@ namespace RISE
 		double m_autoignitionTemperatureK;
 		double m_sootOxidationTemperatureK;
 		double m_sootYieldKGPerKGFuel;
+		double m_defaultSootLspPrefactorM3PerKGS;
+		double m_defaultSootLtbDiameterNM;
 		double m_defaultRadiativeFraction;
 		double m_radiativeFractionMinimum;
 		double m_radiativeFractionMaximum;
@@ -177,6 +179,9 @@ namespace RISE
 			);
 
 	public:
+		static constexpr double DefaultMethaneSootLspPrefactorM3PerKGS = 0.68;
+		static constexpr double DefaultMethaneSootLtbDiameterNM = 20.0;
+
 		FireSimulationMethaneRecord();
 
 		//! Decodes and verifies canonical CBOR64 bytes against the pinned adopted
@@ -216,6 +221,18 @@ namespace RISE
 		double AutoignitionTemperatureK() const { return m_autoignitionTemperatureK; }
 		double SootOxidationTemperatureK() const { return m_sootOxidationTemperatureK; }
 		double SootYieldKGPerKGFuel() const { return m_sootYieldKGPerKGFuel; }
+		//! Calibrated LSP rich-window prefactor A_f (m^3/(kg*s)) and primary spherule
+		//! diameter d_p (nm) for the fire.methane v5 soot closure (docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).
+		double DefaultSootLspPrefactorM3PerKGS() const { return m_defaultSootLspPrefactorM3PerKGS; }
+		double DefaultSootLtbDiameterNM() const { return m_defaultSootLtbDiameterNM; }
+		//! Reaction heat (J/kg C) of the O2-free nullspace formation vector (s_C/s_st)*primary - sootOx.
+		//! Must be non-negative so gasHeatReleaseWPerM3 stays non-negative for every fuel record.
+		double SootLspFormationHeatJPerKGCarbon() const
+		{
+			if( !(m_stoichiometricOxygenKGPerKGFuel > 0.0) ) return -1.0;
+			return (m_sootOxygenKGPerKGCarbon / m_stoichiometricOxygenKGPerKGFuel) *
+				m_lowerHeatingValueJPerKG - m_sootHeatReleaseJPerKGCarbon;
+		}
 		double DefaultRadiativeFraction() const { return m_defaultRadiativeFraction; }
 		//! Returns default chi_r unless hasCaseOverride is set with a valid 64-hex
 		//! caseRecordId and caseOverride in [0, 1].

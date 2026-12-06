@@ -63,6 +63,26 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos();
 //! (pilot_duration; the schema's completion leaves it out the same way).
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter);
 
+//! Canonical v5 soot-closure default resolution shared by FireSolver::Configure and
+//! FireParameterSchema::Complete so scene key prediction and solver configuration
+//! produce identical effective parameters.
+struct FireSootOptionResolution {
+	bool inertPlume = false;
+	bool sootSheetOxidation = false;
+	bool nonzeroMethaneSootYield = false;
+	bool hasSootLspPrefactor = false;
+	std::string sootLspPrefactor;
+	bool hasSootLtbMixingCap = false;
+	std::string sootLtbMixingCap;
+	bool hasSootLtbDiameterNM = false;
+	std::string sootLtbDiameterNM;
+	bool hasSootRadiativeFractionCap = false;
+	std::string sootRadiativeFractionCap;
+	bool hasSootSelfAbsorption = false;
+	std::uint64_t sootSelfAbsorption = 0;
+};
+void ResolveFireSootDefaults(FireSootOptionResolution& resolution);
+
 } }
 
 #endif

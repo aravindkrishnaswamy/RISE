@@ -351,6 +351,56 @@ int main(int argc,char** argv)
 				"a pilot duration outside (1,16] is refused");
 		}
 	}
+	// v5 soot closure lineage: active LSP/radiative/self-absorption options are identity-bearing
+	// so checkpoints cannot silently cross closures, while unauthored cases keep r57 identity.
+	Check(!record.authored.hasSootClosure && record.derived.sootClosureModelVersion.empty(),
+		"an unauthored soot closure keeps the pre-v5 r57 case identity");
+	{
+		FireCase::AuthoredV1 v5=authored;
+		v5.hasSootClosure=true;
+		v5.hasSootLspPrefactor=true; v5.sootLspPrefactor=0.68;
+		v5.sootLtbMixingCap=1; v5.sootLtbDiameterNM=20.0;
+		v5.hasSootRadiativeFractionCap=true; v5.sootRadiativeFractionCap=0.45;
+		v5.sootSelfAbsorption=2;
+		FireCase::RecordV1 v5Rec,v5Parsed;
+		Check(FireCase::BuildMethaneV1(v5,fuel,{fuel.RecordId()},v5Rec,error) &&
+			v5Rec.caseRecordId!=record.caseRecordId &&
+			!v5Rec.derived.sootClosureModelVersion.empty() &&
+			v5Rec.derived.nx==record.derived.nx && v5Rec.derived.nz==record.derived.nz &&
+			v5Rec.derived.flowThroughTimeS==record.derived.flowThroughTimeS,
+			"v5 soot closure is identity-bearing and leaves case geometry/window unchanged");
+		Check(FireCase::ValidateMethaneEnvelopeV1(v5Rec.envelopeBytes,fuel,v5Parsed,error) &&
+			v5Parsed.caseRecordId==v5Rec.caseRecordId &&
+			v5Parsed.authored.hasSootClosure &&
+			v5Parsed.authored.hasSootLspPrefactor && v5Parsed.authored.sootLspPrefactor==0.68 &&
+			v5Parsed.authored.sootLtbMixingCap==1 && v5Parsed.authored.sootLtbDiameterNM==20.0 &&
+			v5Parsed.authored.hasSootRadiativeFractionCap && v5Parsed.authored.sootRadiativeFractionCap==0.45 &&
+			v5Parsed.authored.sootSelfAbsorption==2,
+			"v5 soot closure round-trips byte-identically through the methane envelope");
+		auto distinctId=[&](auto mutate,const char* label){
+			FireCase::AuthoredV1 mod=v5; mutate(mod);
+			FireCase::RecordV1 modRec;
+			Check(FireCase::BuildMethaneV1(mod,fuel,{fuel.RecordId()},modRec,error) &&
+				modRec.caseRecordId!=v5Rec.caseRecordId && modRec.caseRecordId!=record.caseRecordId,label);
+		};
+		distinctId([](FireCase::AuthoredV1& a){a.sootLspPrefactor=6.8;},"soot_lsp_prefactor changes caseRecordId");
+		distinctId([](FireCase::AuthoredV1& a){a.sootLtbMixingCap=0;},"soot_ltb_mixing_cap changes caseRecordId");
+		distinctId([](FireCase::AuthoredV1& a){a.sootLtbDiameterNM=15.0;},"soot_ltb_diameter_nm changes caseRecordId");
+		distinctId([](FireCase::AuthoredV1& a){a.sootRadiativeFractionCap=0.35;},"soot_radiative_fraction_cap changes caseRecordId");
+		distinctId([](FireCase::AuthoredV1& a){a.sootSelfAbsorption=1;},"soot_self_absorption changes caseRecordId");
+		auto refusedSoot=[&](auto mutate,const char* label){
+			FireCase::AuthoredV1 bad=v5; mutate(bad);
+			FireCase::RecordV1 refused;
+			Check(!FireCase::BuildMethaneV1(bad,fuel,{fuel.RecordId()},refused,error),label);
+		};
+		refusedSoot([](FireCase::AuthoredV1& a){a.sootLspPrefactor=0.0;},"soot_lsp_prefactor=0 is refused in FireCase");
+		refusedSoot([](FireCase::AuthoredV1& a){a.sootLtbMixingCap=2;},"soot_ltb_mixing_cap=2 is refused in FireCase");
+		refusedSoot([](FireCase::AuthoredV1& a){a.sootLtbDiameterNM=2.0;},"soot_ltb_diameter_nm=2 is refused in FireCase");
+		refusedSoot([](FireCase::AuthoredV1& a){a.hasSootRadiativeFractionCap=false;a.sootSelfAbsorption=2;},
+			"soot_self_absorption without radiative cap is refused in FireCase");
+		refusedSoot([](FireCase::AuthoredV1& a){a.hasSootLspPrefactor=false;a.hasSootRadiativeFractionCap=false;a.sootSelfAbsorption=0;},
+			"empty hasSootClosure is refused in FireCase");
+	}
 	FireCase::AuthoredV1 patchCase=authored;
 	patchCase.sourceKind="patch"; patchCase.patchXM=0.03; patchCase.patchZM=0.02;
 	patchCase.poolDiameterM=0.0; patchCase.intensityKind="mass_flux";

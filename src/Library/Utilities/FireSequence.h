@@ -45,9 +45,14 @@ namespace RISE
 		// optics, sequence and schema sources compile with strict IEEE arithmetic instead
 		// of fast-math (docs/BUILD_FLAGS.md), so their bytes no longer depend on the LTO
 		// mode; the solver's results move by rounding.  Version 3 caches stay playable.
-		constexpr const char* FireMethaneSolverVersion = "4";
+		// Version 5 (docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md, docs/SIMULATION_SOLVER_CONTRACT.md):
+		// promotes the O2-free LSP rich-window soot closure (A_f = 0.68 m^3/(kg*s), CH4+CO2->2C+2H2O,
+		// mixing-capped Lee-Thring-Beer oxidation at d_p = 20 nm, soot_radiative_fraction_cap = 0.45,
+		// soot_self_absorption = 2) to the fire.methane default and hashes active soot closure
+		// lineage into FireCase::caseRecordId and sourceInputIdentity_.  Versions 1..4 stay playable.
+		constexpr const char* FireMethaneSolverVersion = "5";
 		inline bool FireMethaneSolverCacheVersionPlayable(const std::string& version)
-			{ return version=="1" || version=="2" || version=="3" || version==FireMethaneSolverVersion; }
+			{ return version=="1" || version=="2" || version=="3" || version=="4" || version==FireMethaneSolverVersion; }
 		constexpr const char* FireMethaneFrameReceiptFormat = "rise.fire.methane.frame.v1";
 
 		//! Serializes the running renderer's canonical build identity (CBOR64)

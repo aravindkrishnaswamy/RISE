@@ -89,6 +89,39 @@ namespace RISE
 		return true;
 	}
 
+	// v5 soot closure lineage: any active LSP prefactor, radiative cap, or self-absorption
+	// option is identity-bearing in the case record so checkpoints cannot cross closures.
+	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored)
+	{
+		const double lsp=ParseMethaneSootLspPrefactor(std::getenv("RISE_FIRE_SOOT_LSP_PREFACTOR"));
+		if(std::isnan(lsp))return false;
+		const int mixcap=ParseMethaneSootLtbMixingCap(std::getenv("RISE_FIRE_SOOT_LTB_MIXING_CAP"));
+		if(mixcap<0)return false;
+		const double dp=ParseMethaneSootLtbDiameterNM(std::getenv("RISE_FIRE_SOOT_LTB_DIAMETER_NM"));
+		if(std::isnan(dp))return false;
+		const double radCap=ParseMethaneSootRadiativeFractionCap(
+			std::getenv("RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP"));
+		if(std::isnan(radCap))return false;
+		const int selfAbs=ParseMethaneSootSelfAbsorption(
+			std::getenv("RISE_FIRE_SOOT_SELF_ABSORPTION"));
+		if(selfAbs<0)return false;
+		if(selfAbs>=1&&!(radCap>0.0))return false;
+		if(!(lsp>0.0)&&!(radCap>0.0)&&selfAbs==0)return true;
+		authored.hasSootClosure=true;
+		if(lsp>0.0){
+			authored.hasSootLspPrefactor=true;
+			authored.sootLspPrefactor=lsp;
+			authored.sootLtbMixingCap=mixcap;
+			authored.sootLtbDiameterNM=dp;
+		}
+		if(radCap>0.0){
+			authored.hasSootRadiativeFractionCap=true;
+			authored.sootRadiativeFractionCap=radCap;
+		}
+		authored.sootSelfAbsorption=selfAbs;
+		return true;
+	}
+
 	// Canonical CBOR64 record describing the solid C(gr) soot phase for methane (zero organic yield).
 	RISECBOR64::Bytes AerosolRecord()
 	{
@@ -242,7 +275,8 @@ namespace RISE
 		// The production manifest must carry the run's case, floor included;
 		// non-production callers never derive the floor case.
 		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(caseAuthored)||
-			!ApplyPilotDurationOption(caseAuthored)))return {};
+			!ApplyPilotDurationOption(caseAuthored)||
+			!ApplySootClosureOptions(caseAuthored)))return {};
 		FireCase::RecordV1 caseRecord;
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(thermo),RISECBOR64::SHA256Hex(transport),
 			 RISECBOR64::SHA256Hex(opacity),RISECBOR64::SHA256Hex(optics),

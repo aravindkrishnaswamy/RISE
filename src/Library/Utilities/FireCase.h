@@ -64,6 +64,17 @@ namespace RISE
 			// in the case as SYNTHETIC_NON_PREDICTIVE (docs/SIMULATION_FIRE_LOOK.md).
 			bool hasPilotDurationMultiplier=false;
 			double pilotDurationMultiplier=0.0;
+			// v5 soot closure (absent retains historical r57/r270 canonical bytes and case ID).
+			// Records any active LSP prefactor, LTB oxidation overrides, radiative cap, or
+			// self-absorption level in the case record so checkpoints cannot cross closures.
+			bool hasSootClosure=false;
+			bool hasSootLspPrefactor=false;
+			double sootLspPrefactor=0.0;
+			int sootLtbMixingCap=1;
+			double sootLtbDiameterNM=20.0;
+			bool hasSootRadiativeFractionCap=false;
+			double sootRadiativeFractionCap=0.0;
+			int sootSelfAbsorption=0;
 		};
 
 		//! Deterministically derived r54 physical, grid (nx,ny,nz, cellWidthM in m),
@@ -94,6 +105,8 @@ namespace RISE
 			// Zero with an empty model version unless the case authors floor_emissivity.
 			double floorEmissivity=0.0;
 			std::string floorRadiationModelVersion;
+			// Empty unless the case authors a soot closure (v5 LSP+LTB or r273 soot radiation).
+			std::string sootClosureModelVersion;
 		};
 
 		//! Complete canonical fire-case-v1 record with serialized CBOR64 payload/envelope

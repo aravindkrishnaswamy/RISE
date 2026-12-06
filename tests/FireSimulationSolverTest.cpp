@@ -6092,7 +6092,11 @@ int main()
 				unitSelfApplied,unitDepositApplied,ledgerResidual(unitDeposit));
 			Check(unitDepositOK,
 				"r273 deposit: the hot cell loses more, the cooler soot cell gains, the domain loss stays near the escaping emission and the ledger closes");
-			// Phase 1a LSP rich-window formation + Lee-Thring-Beer surface oxidation closure.
+			// Phase 1a/1b/v5 LSP rich-window formation + Lee-Thring-Beer surface oxidation closure.
+			Check(fuel.DefaultSootLspPrefactorM3PerKGS()==0.68&&
+				fuel.DefaultSootLtbDiameterNM()==20.0&&
+				fuel.SootLspFormationHeatJPerKGCarbon()>0.0,
+				"fuel record exposes v5 LSP defaults (0.68 m^3/(kg*s), 20 nm) and non-negative formation heat release");
 			Check(ParseMethaneSootLspPrefactor(0)==-1.0&&
 				ParseMethaneSootLspPrefactor("0.68")==0.68&&
 				ParseMethaneSootLspPrefactor("1000")==1000.0&&

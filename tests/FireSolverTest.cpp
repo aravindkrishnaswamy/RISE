@@ -273,15 +273,14 @@ void Configuration(const fs::path& root, bool metal)
 	// another one are compared against a base that has it).
 	const auto compact = Configure(root, Window({{"compact_viscous_stencil", V::Bool(true)}}));
 	const auto fast = Configure(root, Window({{"mode", V::String("fast")}}));
-	const auto lspBase = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}));
 	Check(fast.output.find("DETERMINISTIC 0") != std::string::npos, "fast mode is declared nondeterministic", fast.output);
 	struct Change { const char* name; V value; const Configured* against; };
 	const std::vector<Change> changes{
 		{"source_step_cap_s", V::String("0.001"), &base}, {"floor_emissivity", V::String("1"), &base},
 		{"inert_plume", V::Bool(true), &base}, {"inert_seed", V::String("0.01"), &base},
 		{"advective_cfl", V::String("0.4"), &base}, {"fds_mixing_time", V::Bool(true), &base},
-		{"methane_soot_yield", V::String("0.3"), &base}, {"soot_radiative_fraction_cap", V::String("0.45"), &base},
-		{"soot_sheet_oxidation", V::Bool(true), &base}, {"soot_self_absorption", V::Unsigned(2), &base},
+		{"methane_soot_yield", V::String("0.3"), &base}, {"soot_radiative_fraction_cap", V::String("0.35"), &base},
+		{"soot_sheet_oxidation", V::Bool(true), &base}, {"soot_self_absorption", V::Unsigned(1), &base},
 		{"scalar_vreman_cv", V::String("0.1"), &base}, {"fct_alpha", V::String("1"), &base},
 		{"scalar_slope", V::String("central"), &base}, {"wall_slope", V::String("linear"), &base},
 		{"limited_momentum_carrier", V::Bool(true), &base}, {"compact_viscous_stencil", V::Bool(true), &base},
@@ -289,16 +288,15 @@ void Configuration(const fs::path& root, bool metal)
 		{"vreman_zone", V::String("below:16:0.2857"), &compact}, {"near_wall_wale", V::Bool(true), &compact},
 		{"hyper_vreman", V::String("0.5"), &compact}, {"fast_fixed_vcycles", V::Bool(true), &fast},
 		{"pilot_duration", V::String("3"), &base},
-		{"soot_lsp_prefactor", V::String("0.68"), &base},
-		{"soot_ltb_mixing_cap", V::String("0"), &lspBase},
-		{"soot_ltb_diameter_nm", V::String("15"), &lspBase}};
+		{"soot_lsp_prefactor", V::String("6.8"), &base},
+		{"soot_ltb_mixing_cap", V::String("0"), &base},
+		{"soot_ltb_diameter_nm", V::String("15"), &base}};
 	const auto names = FireSolverEnvironmentOptions();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
 		V::Members m = Window({{c.name, c.value}});
 		if (c.against == &compact && std::string(c.name) != "compact_viscous_stencil") m.emplace_back("compact_viscous_stencil", V::Bool(true));
 		if (c.against == &fast && std::string(c.name) != "mode") m.emplace_back("mode", V::String("fast"));
-		if (c.against == &lspBase && std::string(c.name) != "soot_lsp_prefactor") m.emplace_back("soot_lsp_prefactor", V::String("0.68"));
 		const auto changed = Configure(root, m);
 		Check(changed.code == 0 && changed.key.size() == 64 && changed.key != c.against->key &&
 			changed.key != base.key, std::string("cache key changes with ") + c.name, changed.output);
@@ -328,50 +326,59 @@ void Configuration(const fs::path& root, bool metal)
 		"pilot_duration 1 (the default is stated by leaving it out) and a pilot on the inert plume are refused",
 		pilotOne.output + pilotInert.output);
 
-	// Phase 1a LSP soot prefactor: keyed only when set, not a legacy default, mutually exclusive with r272/r273 sheet.
+	// v5 default soot closure: LSP prefactor 0.68, LTB mixing cap 1, d_p 20 nm, radiative cap 0.45,
+	// self-absorption 2. Explicit defaults normalize identically to omitted defaults; stray LSP/LTB
+	// env vars are never legacy defaults; active LSP requires radiative coupling and refuses conflicts.
 	std::string lspName;
 	for (unsigned char c : std::string("soot_lsp_prefactor")) { char hex[3]; std::snprintf(hex, sizeof hex, "%02x", c); lspName += hex; }
-	const auto lsp = Configure(root, Window({{"soot_lsp_prefactor", V::Float(0.68)}}));
-	const auto lspEnv = Configure(root, Window(), {"RISE_FIRE_SOOT_LSP_PREFACTOR=0.68"});
-	Check(base.effective.find(lspName) == std::string::npos && lsp.code == 0 &&
-		lsp.effective.find(lspName) != std::string::npos && lsp.key != base.key &&
-		lspEnv.code == 0 && lspEnv.key == base.key && lspEnv.effective == base.effective,
-		"soot_lsp_prefactor enters the effective parameters only when set and is not a legacy default",
-		lsp.output + lspEnv.output);
+	const auto explicitV5 = Configure(root, Window({
+		{"soot_lsp_prefactor", V::Float(0.68)}, {"soot_ltb_mixing_cap", V::String("1")},
+		{"soot_ltb_diameter_nm", V::Unsigned(20)}, {"soot_radiative_fraction_cap", V::Float(0.45)},
+		{"soot_self_absorption", V::Unsigned(2)}}));
+	const auto lspEnv = Configure(root, Window(), {
+		"RISE_FIRE_SOOT_LSP_PREFACTOR=6.8", "RISE_FIRE_SOOT_LTB_MIXING_CAP=0", "RISE_FIRE_SOOT_LTB_DIAMETER_NM=15"});
+	const auto lspOff = Configure(root, Window({{"soot_lsp_prefactor", V::String("off")}}));
+	const auto lspOffRadOff = Configure(root, Window({
+		{"soot_lsp_prefactor", V::String("off")}, {"soot_radiative_fraction_cap", V::String("off")}}));
+	Check(base.effective.find(lspName) != std::string::npos &&
+		explicitV5.code == 0 && explicitV5.key == base.key && explicitV5.effective == base.effective &&
+		lspEnv.code == 0 && lspEnv.key == base.key && lspEnv.effective == base.effective &&
+		lspOff.code == 0 && lspOff.key != base.key &&
+		lspOffRadOff.code == 0 && lspOffRadOff.key != lspOff.key && lspOffRadOff.key != base.key,
+		"v5 soot closure defaults normalize identically to explicit values, ignore stray LSP/LTB env vars, and support \"off\" opt-out",
+		explicitV5.output + lspEnv.output + lspOff.output + lspOffRadOff.output);
 	const auto lspZero = Configure(root, Window({{"soot_lsp_prefactor", V::String("0")}}));
 	const auto lspHuge = Configure(root, Window({{"soot_lsp_prefactor", V::String("1001")}}));
 	const auto lspYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"methane_soot_yield", V::String("0.03")}}));
 	const auto lspSheet = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_sheet_oxidation", V::Bool(true)}}));
 	const auto lspInert = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"inert_plume", V::Bool(true)}}));
-	Check(lspZero.code != 0 && lspHuge.code != 0 && lspYield.code != 0 && lspSheet.code != 0 && lspInert.code != 0,
-		"soot_lsp_prefactor outside (0, 1000] or combined with methane_soot_yield, soot_sheet_oxidation or inert_plume is refused",
-		lspZero.output + lspHuge.output + lspYield.output + lspSheet.output + lspInert.output);
-	// The legacy environment still supplies methane_soot_yield and soot_sheet_oxidation as defaults,
-	// so a conflicting value there is refused too; an explicit zero yield is not a conflict.
+	const auto lspUncoupled = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_radiative_fraction_cap", V::String("off")}}));
+	const auto saUncoupled = Configure(root, Window({{"soot_radiative_fraction_cap", V::String("off")}, {"soot_self_absorption", V::Unsigned(1)}}));
+	Check(lspZero.code != 0 && lspHuge.code != 0 && lspYield.code != 0 && lspSheet.code != 0 &&
+		lspInert.code != 0 && lspUncoupled.code != 0 && saUncoupled.code != 0,
+		"soot_lsp_prefactor outside (0, 1000] or combined with conflicts or radiative opt-out is refused fail-closed",
+		lspZero.output + lspHuge.output + lspYield.output + lspSheet.output + lspInert.output + lspUncoupled.output + saUncoupled.output);
+	// Legacy environment still supplies methane_soot_yield and soot_sheet_oxidation as defaults,
+	// so explicit soot_lsp_prefactor conflicts with them; an explicit zero yield is not a conflict.
 	const auto lspEnvYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_METHANE_SOOT_YIELD=0.03"});
 	const auto lspEnvSheet = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_SOOT_SHEET_OXIDATION=1"});
 	const auto lspZeroYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"methane_soot_yield", V::String("0")}}));
 	const auto lspText = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}));
-	Check(lspEnvYield.code != 0 && lspEnvSheet.code != 0 && lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == lsp.key,
+	Check(lspEnvYield.code != 0 && lspEnvSheet.code != 0 && lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == base.key,
 		"soot_lsp_prefactor is refused against a legacy-environment soot yield or sheet oxidation, accepts an explicit zero "
-		"yield, and keys the number 0.68 and the text \"0.68\" alike",
+		"yield, and keys the text \"0.68\" identically to the v5 default",
 		lspEnvYield.output + lspEnvSheet.output + lspZeroYield.output + lspText.output);
-	// Phase 1b LTB overrides: keyed only when set, not legacy defaults, require soot_lsp_prefactor.
-	const auto ltbEnvUnset = Configure(root, Window(), {"RISE_FIRE_SOOT_LTB_MIXING_CAP=0", "RISE_FIRE_SOOT_LTB_DIAMETER_NM=15"});
-	const auto ltbEnvWithLsp = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}),
-		{"RISE_FIRE_SOOT_LTB_MIXING_CAP=0", "RISE_FIRE_SOOT_LTB_DIAMETER_NM=15"});
-	const auto ltbNoLspCap = Configure(root, Window({{"soot_ltb_mixing_cap", V::String("0")}}));
-	const auto ltbNoLspDp = Configure(root, Window({{"soot_ltb_diameter_nm", V::String("15")}}));
-	const auto ltbBadCap = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_mixing_cap", V::String("2")}}));
-	const auto ltbBadDp = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::String("2")}}));
-	const auto ltbDpNum = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::Unsigned(15)}}));
-	const auto ltbDpText = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::String("15")}}));
-	Check(ltbEnvUnset.code == 0 && ltbEnvUnset.key == base.key && ltbEnvUnset.effective == base.effective &&
-		ltbEnvWithLsp.code == 0 && ltbEnvWithLsp.key == lsp.key && ltbEnvWithLsp.effective == lsp.effective &&
-		ltbNoLspCap.code != 0 && ltbNoLspDp.code != 0 && ltbBadCap.code != 0 && ltbBadDp.code != 0 &&
-		ltbDpNum.code == 0 && ltbDpText.code == 0 && ltbDpNum.key == ltbDpText.key && ltbDpNum.key != lsp.key,
-		"soot_ltb_mixing_cap and soot_ltb_diameter_nm are keyed only when set, not legacy defaults, require soot_lsp_prefactor, and validate range",
-		ltbEnvUnset.output + ltbEnvWithLsp.output + ltbNoLspCap.output + ltbNoLspDp.output + ltbBadCap.output + ltbBadDp.output + ltbDpNum.output);
+	// LTB overrides: require active soot_lsp_prefactor, validate range, normalize numeric and text equally.
+	const auto ltbOffCap = Configure(root, Window({{"soot_lsp_prefactor", V::String("off")}, {"soot_ltb_mixing_cap", V::String("0")}}));
+	const auto ltbOffDp = Configure(root, Window({{"soot_lsp_prefactor", V::String("off")}, {"soot_ltb_diameter_nm", V::String("15")}}));
+	const auto ltbBadCap = Configure(root, Window({{"soot_ltb_mixing_cap", V::String("2")}}));
+	const auto ltbBadDp = Configure(root, Window({{"soot_ltb_diameter_nm", V::String("2")}}));
+	const auto ltbDpNum = Configure(root, Window({{"soot_ltb_diameter_nm", V::Unsigned(15)}}));
+	const auto ltbDpText = Configure(root, Window({{"soot_ltb_diameter_nm", V::String("15")}}));
+	Check(ltbOffCap.code != 0 && ltbOffDp.code != 0 && ltbBadCap.code != 0 && ltbBadDp.code != 0 &&
+		ltbDpNum.code == 0 && ltbDpText.code == 0 && ltbDpNum.key == ltbDpText.key && ltbDpNum.key != base.key,
+		"soot_ltb_mixing_cap and soot_ltb_diameter_nm require active soot_lsp_prefactor and validate range",
+		ltbOffCap.output + ltbOffDp.output + ltbBadCap.output + ltbBadDp.output + ltbDpNum.output);
 
 	// Environment: workers do not enter the key; legacy values are defaults.
 	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});
@@ -675,10 +682,13 @@ void BakeAndResume(const fs::path& root, bool extended)
 
 	if (!extended) return;
 #if defined(RISE_ENABLE_OPENVDB)
-	// The pre-existing capstone path for the same window writes the same frames.
+	// The pre-existing capstone path for the same window with v5 soot defaults writes the same frames.
 	const auto capstone = root/"capstone";
 	t0 = std::chrono::steady_clock::now();
-	const int capstoneCode = Run({"--capstone-child", capstone.string()}, {}, root/"capstone.log");
+	const int capstoneCode = Run({"--capstone-child", capstone.string()}, {
+		"RISE_FIRE_SOOT_LSP_PREFACTOR=0.68", "RISE_FIRE_SOOT_LTB_MIXING_CAP=1",
+		"RISE_FIRE_SOOT_LTB_DIAMETER_NM=20", "RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP=0.45",
+		"RISE_FIRE_SOOT_SELF_ABSORPTION=2"}, root/"capstone.log");
 	std::cout << "capstone run: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() << " s\n";
 	auto legacy = LegacyFrames(reference/"legacy"), plain = LegacyFrames(capstone);
 	const auto capstoneLog = ReadText(root/"capstone.log");

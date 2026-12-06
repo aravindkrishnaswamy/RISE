@@ -759,9 +759,8 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 5 && !completed.Find("backend") &&
-		!completed.Find("pilot_duration") && !completed.Find("soot_lsp_prefactor") &&
-		!completed.Find("soot_ltb_mixing_cap") && !completed.Find("soot_ltb_diameter_nm"),
+		completed.GetMap().size() == schema.parameters.size() - 2 && !completed.Find("backend") &&
+		!completed.Find("pilot_duration"),
 		"completion states every schema parameter but backend (keyed only as cpu) and keyed-only-when-set options", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
@@ -782,18 +781,22 @@ void TestFire(const fs::path& root)
 		return st.size() == 1 ? st[0].expectedKey : std::string();
 	};
 	const std::string base = keyOf(window);
-	Check(!base.empty() && base == keyOf(window + "\tadvective_cfl\t0.5\n\tmode\tcertified\n\tinert_plume\tFALSE\n"),
+	Check(!base.empty() && base == keyOf(window + "\tadvective_cfl\t0.5\n\tmode\tcertified\n\tinert_plume\tFALSE\n"
+		"\tsoot_lsp_prefactor\t0.68\n\tsoot_ltb_mixing_cap\t1\n\tsoot_ltb_diameter_nm\t20\n"
+		"\tsoot_radiative_fraction_cap\t0.45\n\tsoot_self_absorption\t2\n"),
 		"an option given its default value keys like the option left out");
 	// M8d: scene selection of the CPU backend (docs/SIMULATION_SOLVER_CONTRACT.md section 12.4). These
 	// keys were recorded with the build before `backend` became a scene parameter (f005c0ac...df27,
 	// 5b419d96...712f) and re-pinned at the fire solver version bump 2 -> 3 (section 13: the
-	// rim-ignition witness, 4a205582...bc58, 1394dc8b...798d) and again at 3 -> 4 (section 15: strict
-	// IEEE compilation of the fire tables and records), each of which changes every fire key: a fire
-	// scene keeps its key byte for byte across scene-schema changes, and so does one that states the default.
-	const std::string pinnedBase = "6d51da161270d493f5e58b8a0ecaf20b84a21812f05693600fc3f47b5b119e6b", pinnedOptions = "b3a96f73aa30d35b89835f776b4d096e033e1be9aa600eb360029f1e1d3f41b2";
+	// rim-ignition witness, 4a205582...bc58, 1394dc8b...798d), 3 -> 4 (section 15: strict IEEE
+	// compilation of the fire tables and records, 6d51da16...9e6b, b3a96f73...41b2), and 4 -> 5
+	// (v5 default O2-free LSP + mixing-capped LTB + six-flux soot closure, docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md),
+	// each of which changes every fire key: a fire scene keeps its key byte for byte across
+	// scene-schema changes, and so does one that states the default.
+	const std::string pinnedBase = "6f2c8ca7e599bb7cca1ed59cb98d290a8fc356ba38c20dfc3c618309c521f5fd", pinnedOptions = "51a3628894f862073213810a01ad6fd64d95e66817202fd61f215bebdaee9950";
 	std::printf("fire keys: base %s options %s\n", base.c_str(), key.c_str());
 	Check(base == pinnedBase && key == pinnedOptions, "existing fire scenes keep their keys (pinned at "
-		"fire solver version 4)", base + " " + key);
+		"fire solver version 5)", base + " " + key);
 	Check(keyOf(window + "\tbackend\tmetal\n") == base, "backend metal (the default) keys like backend left out");
 	const std::string cpuKey = keyOf(window + "\tbackend\tcpu\n");
 	Check(!cpuKey.empty() && cpuKey != base && cpuKey.size() == 64, "backend cpu has its own key", cpuKey);
@@ -804,6 +807,51 @@ void TestFire(const fs::path& root)
 	const std::string pilotKey = keyOf(window + "\tpilot_duration\t3\n");
 	Check(pilotKey.size() == 64 && pilotKey != base && keyOf(window + "\tpilot_duration\t16\n") != pilotKey,
 		"pilot_duration has its own key per value", pilotKey);
+	// v5 soot-closure scene-level fallback and programmatic empty-string parity with FireSolver::Configure.
+	{
+		auto completeScene = [&](const std::string& fields, V& out) {
+			WriteText(dir/"fallback.RISEscene", FireScene(window + fields));
+			Scene v;
+			std::string err;
+			return Load(dir/"fallback.RISEscene", v) && v.J() && v.J()->SimulationSpecs().size() == 1 &&
+				schema.completeParameters(v.J()->SimulationSpecs()[0].parameters, out, err);
+		};
+		auto textIs = [](const V& m, const char* k, const char* want) {
+			const V* v = m.Find(k);
+			return v && v->GetType() == V::Text && v->GetText() == want;
+		};
+		auto uintIs = [](const V& m, const char* k, std::uint64_t want) {
+			const V* v = m.Find(k);
+			return v && v->GetType() == V::UnsignedInteger && v->GetIntegerArgument() == want;
+		};
+		V cInert, cYield, cSheet, cRadOff, cBase, cEmpty;
+		Check(completeScene("\tinert_plume\tTRUE\n", cInert) &&
+			textIs(cInert, "soot_lsp_prefactor", "off") && textIs(cInert, "soot_ltb_mixing_cap", "") &&
+			textIs(cInert, "soot_ltb_diameter_nm", "") && textIs(cInert, "soot_radiative_fraction_cap", "off") &&
+			uintIs(cInert, "soot_self_absorption", 0),
+			"scene completion falls soot closure back to off/0 for inert_plume");
+		Check(completeScene("\tmethane_soot_yield\t0.1\n", cYield) &&
+			textIs(cYield, "soot_lsp_prefactor", "off") && textIs(cYield, "soot_ltb_mixing_cap", "") &&
+			textIs(cYield, "soot_ltb_diameter_nm", "") && textIs(cYield, "soot_radiative_fraction_cap", "0.45") &&
+			uintIs(cYield, "soot_self_absorption", 2),
+			"scene completion falls LSP back to off for nonzero methane_soot_yield while keeping v5 radiative defaults");
+		Check(completeScene("\tsoot_sheet_oxidation\tTRUE\n", cSheet) &&
+			textIs(cSheet, "soot_lsp_prefactor", "off") && textIs(cSheet, "soot_ltb_mixing_cap", "") &&
+			textIs(cSheet, "soot_ltb_diameter_nm", ""),
+			"scene completion falls LSP back to off for soot_sheet_oxidation");
+		Check(completeScene("\tsoot_radiative_fraction_cap\toff\n", cRadOff) &&
+			textIs(cRadOff, "soot_lsp_prefactor", "off") && textIs(cRadOff, "soot_ltb_mixing_cap", "") &&
+			textIs(cRadOff, "soot_ltb_diameter_nm", "") && uintIs(cRadOff, "soot_self_absorption", 0),
+			"scene completion falls LSP and self-absorption back to off/0 for soot_radiative_fraction_cap off");
+		const V authoredEmpty = V::MapValue({
+			{"end_time_s", V::Float(2.0)}, {"frame_origin_s", V::Float(1.0)},
+			{"soot_lsp_prefactor", V::String("")}, {"soot_ltb_mixing_cap", V::String("")},
+			{"soot_ltb_diameter_nm", V::String("")}, {"soot_radiative_fraction_cap", V::String("")}});
+		std::string emptyErr;
+		Check(completeScene("", cBase) && schema.completeParameters(authoredEmpty, cEmpty, emptyErr) &&
+			Encoded(cEmpty) == Encoded(cBase),
+			"programmatic empty text on soot closure options completes identically to omitted defaults", emptyErr);
+	}
 	// Without the window the key is unknown until the first bake (not a failure).
 	{
 		WriteText(dir/"nowindow.RISEscene", FireScene(""));

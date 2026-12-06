@@ -1908,6 +1908,10 @@ namespace RISE
 			values.structuredError="case_derivation_failure:pilot duration is invalid";
 			return values;
 		}
+		if(!ApplySootClosureOptions(authored)){
+			values.structuredError="case_derivation_failure:soot closure options are invalid";
+			return values;
+		}
 		FireCase::RecordV1 caseRecord;
 		const RISECBOR64::Bytes aerosol=AerosolRecord();
 		const RISECBOR64::Bytes chem=SyntheticChemRecord();
