@@ -93,6 +93,7 @@ bool UnitInterval(const std::string& t) { double x; return ParseDouble(t,x) && s
 bool OpenUnit(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<1.0; }
 bool SootYield(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.5; }
 bool SootLspPrefactor(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>0.0 && x<=1000.0; }
+bool SootLtbDiameterNM(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=5.0 && x<=100.0; }
 // The sustained pilot only lengthens the pilot (FireCase::SustainedPilotMaximumMultiplier).
 bool PilotDuration(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>1.0 && x<=16.0; }
 bool NonNegativeFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>=0.0f; }
@@ -131,6 +132,8 @@ const std::vector<OptionSpec>& Options()
 		{"soot_sheet_oxidation","RISE_FIRE_SOOT_SHEET_OXIDATION",Kind::Flag,0,"",nullptr},
 		{"soot_self_absorption","RISE_FIRE_SOOT_SELF_ABSORPTION",Kind::Level,2,"",nullptr},
 		{"soot_lsp_prefactor","RISE_FIRE_SOOT_LSP_PREFACTOR",Kind::Text,0,"",SootLspPrefactor},
+		{"soot_ltb_mixing_cap","RISE_FIRE_SOOT_LTB_MIXING_CAP",Kind::Text,0,"",ZeroOrOne},
+		{"soot_ltb_diameter_nm","RISE_FIRE_SOOT_LTB_DIAMETER_NM",Kind::Text,0,"",SootLtbDiameterNM},
 		{"scalar_vreman_cv","RISE_FIRE_SCALAR_VREMAN_CV",Kind::Text,0,"",NonNegativeFloat},
 		{"fct_alpha","RISE_FIRE_FCT_ALPHA_ONE",Kind::Text,0,"",ZeroOrOne},
 		{"scalar_slope","RISE_FIRE_SCALAR_SLOPE",Kind::Text,0,"",ScalarSlope},
@@ -658,6 +661,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
 	const std::string sootLsp=option("soot_lsp_prefactor").GetText();
+	if (sootLsp.empty() && (!option("soot_ltb_mixing_cap").GetText().empty() ||
+		!option("soot_ltb_diameter_nm").GetText().empty()))
+		return Fail(error,"soot_ltb_mixing_cap and soot_ltb_diameter_nm require soot_lsp_prefactor");
 	if (!sootLsp.empty()) {
 		if (option("inert_plume").GetBoolean())
 			return Fail(error,"soot_lsp_prefactor has no effect on the inert plume");
@@ -1197,7 +1203,8 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
-	return parameter=="pilot_duration" || parameter=="soot_lsp_prefactor";
+	return parameter=="pilot_duration" || parameter=="soot_lsp_prefactor" ||
+		parameter=="soot_ltb_mixing_cap" || parameter=="soot_ltb_diameter_nm";
 }
 
 std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()

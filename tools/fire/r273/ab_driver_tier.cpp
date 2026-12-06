@@ -42,14 +42,33 @@ int main(int argc,char** argv){
  const char* yield=std::getenv("RISE_FIRE_METHANE_SOOT_YIELD");const char* cap=std::getenv("RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP");
  const char* sheet=std::getenv("RISE_FIRE_SOOT_SHEET_OXIDATION");const char* self=std::getenv("RISE_FIRE_SOOT_SELF_ABSORPTION");
  const char* lsp=std::getenv("RISE_FIRE_SOOT_LSP_PREFACTOR");
+ const char* mixcap=std::getenv("RISE_FIRE_SOOT_LTB_MIXING_CAP");const char* dp=std::getenv("RISE_FIRE_SOOT_LTB_DIAMETER_NM");
+ const char* floorEps=std::getenv("RISE_FIRE_FLOOR_EMISSIVITY");const char* fastMode=std::getenv("RISE_FIRE_FAST_MODE");
+ std::ofstream budgetLog(out/"soot_budget.tsv");
+ budgetLog<<"# frame\ttime_s\tcum_formed_mg\tcum_oxidized_mg\tcum_hrr_j\tcum_rad_loss_j\tcum_soot_hrr_j\n";
+ p.temporalFrameObserver=[&](const SolverFrameValues& v,std::uint64_t frameIndex)->bool{
+  budgetLog<<std::setprecision(12)<<frameIndex<<'\t'<<v.simulatedTimeS<<'\t'
+   <<v.runGrossCarbonFormedKG*1e6<<'\t'<<v.runOxidizedCarbonKG*1e6<<'\t'
+   <<v.runHeatReleaseJ<<'\t'<<v.runRadiativeLossJ<<'\t'
+   <<v.runSootHeatReleaseJ<<'\n';
+  budgetLog.flush();
+  return true;
+ };
  std::cerr<<"R273_AB_BEGIN step="<<start.acceptedSteps<<" time="<<std::setprecision(17)<<start.simulationTimeS
-  <<" window_s="<<window<<" tier="<<tier<<" yield="<<(yield?yield:"unset")<<" cap="<<(cap?cap:"unset")<<" sheet="<<(sheet?sheet:"unset")<<" self_absorption="<<(self?self:"unset")<<" lsp_prefactor="<<(lsp?lsp:"unset")<<'\n';
+  <<" window_s="<<window<<" tier="<<tier<<" yield="<<(yield?yield:"unset")<<" cap="<<(cap?cap:"unset")<<" sheet="<<(sheet?sheet:"unset")<<" self_absorption="<<(self?self:"unset")<<" lsp_prefactor="<<(lsp?lsp:"unset")<<" ltb_mixcap="<<(mixcap?mixcap:"unset")<<" ltb_dp_nm="<<(dp?dp:"unset")<<" floor_emissivity="<<(floorEps?floorEps:"unset")<<" fast_mode="<<(fastMode?fastMode:"unset")<<'\n';
  const auto wall=std::chrono::steady_clock::now();
- std::cerr<<"R275_AB_OPTIONS workers="<<FireRunWorkerCount(8u)<<" source_step_cap_s="<<FireProductionSourceStepCapS(p.maximumProductionSourceStepS)<<'\n';
- const auto r=RunFireMethaneDriver(FireRunWorkerCount(8u),1u,0.,tier==6.?25.156864278900095:25.091040127156969,16.,tier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,p);
+ const unsigned workers=FireRunWorkerCount(8u);
+ const double stepCap=FireProductionSourceStepCapS(p.maximumProductionSourceStepS);
+ std::cerr<<"R275_AB_OPTIONS workers="<<workers<<" source_step_cap_s="<<stepCap<<'\n';
+ const auto r=RunFireMethaneDriver(workers,1u,0.,tier==6.?25.156864278900095:25.091040127156969,16.,tier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,p);
  std::ofstream f(out/"result.txt");f<<std::setprecision(17)<<"succeeded "<<r.succeeded<<"\nerror "<<r.structuredError
   <<"\ncheckpoint "<<checkpoint.string()<<"\nstart_step "<<start.acceptedSteps<<"\nstart_time_s "<<start.simulationTimeS<<"\nend_time_s "<<r.simulatedTimeS
-  <<"\nwindow_s "<<window<<"\ntier "<<tier<<"\nyield "<<(yield?yield:"unset")<<"\ncap "<<(cap?cap:"unset")<<"\nsheet "<<(sheet?sheet:"unset")<<"\nself_absorption "<<(self?self:"unset")<<"\nlsp_prefactor "<<(lsp?lsp:"unset")
+  <<"\nwindow_s "<<window<<"\ntier "<<tier<<"\nworkers "<<workers<<"\nsource_step_cap_s "<<stepCap
+  <<"\nfast_mode "<<(fastMode?fastMode:"unset")<<"\nfloor_emissivity "<<(floorEps?floorEps:"unset")
+  <<"\nyield "<<(yield?yield:"unset")<<"\ncap "<<(cap?cap:"unset")<<"\nsheet "<<(sheet?sheet:"unset")<<"\nself_absorption "<<(self?self:"unset")<<"\nlsp_prefactor "<<(lsp?lsp:"unset")<<"\nltb_mixcap "<<(mixcap?mixcap:"unset")<<"\nltb_dp_nm "<<(dp?dp:"unset")
+  <<"\ngross_carbon_formed_mg "<<r.runGrossCarbonFormedKG*1e6<<"\noxidized_carbon_mg "<<r.runOxidizedCarbonKG*1e6
+  <<"\nrun_hrr_j "<<r.runHeatReleaseJ<<"\nrun_radiative_loss_j "<<r.runRadiativeLossJ<<"\nrun_soot_hrr_j "<<r.runSootHeatReleaseJ
+  <<"\nradiative_fraction "<<(r.runHeatReleaseJ>0.?r.runRadiativeLossJ/r.runHeatReleaseJ:0.)
   <<"\ncase_record_id "<<r.caseRecordId<<"\nwall_s "<<std::chrono::duration<double>(std::chrono::steady_clock::now()-wall).count()<<'\n';
  return r.succeeded&&r.simulatedTimeS>=start.simulationTimeS+window?0:5;
 }

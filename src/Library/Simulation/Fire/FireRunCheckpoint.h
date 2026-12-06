@@ -155,6 +155,10 @@ namespace RISE
 		// this driver call began (zero again after a resume), for the solver's progress
 		// detail (pilot heat as a share of the fire's).
 		double runHeatReleaseJ=0.0;
+		double runRadiativeLossJ=0.0;
+		double runGrossCarbonFormedKG=0.0;
+		double runOxidizedCarbonKG=0.0;
+		double runSootHeatReleaseJ=0.0;
 	};
 
 	//! Selects CheckpointWriter's in-memory file: the bytes are exactly the file

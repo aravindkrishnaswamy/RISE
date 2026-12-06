@@ -4243,12 +4243,16 @@ namespace RISE
 				profileStageStart=std::chrono::steady_clock::now();
 				solverPhase="accepted-state statistics";
 				momentum=advanced.momentumKGPerM2S;
-				double stepHeatReleaseW=0.0,stepRadiativeLossW=0.0;
+				double stepHeatReleaseW=0.0,stepRadiativeLossW=0.0,stepSootHeatReleaseW=0.0;
+				double stepGrossCarbonFormedKG=0.0,stepOxidizedCarbonKG=0.0;
 				double stepFuelConsumptionKGPerS=0.0,centerlineHeatReleaseW=0.0;
 				for(const MethaneSourcePacket& acceptedPacket:packets) {
 					values.pilotEnergyJ+=acceptedPacket.pilotEnergyDeltaJPerM3*cellVolume;
 					stepHeatReleaseW+=acceptedPacket.TotalHeatReleaseWPerM3()*cellVolume;
 					stepRadiativeLossW+=acceptedPacket.radiativeCoolingWPerM3*cellVolume;
+					stepSootHeatReleaseW+=acceptedPacket.sootHeatReleaseWPerM3*cellVolume;
+					stepGrossCarbonFormedKG+=acceptedPacket.grossCarbonFormedKGPerM3*cellVolume;
+					stepOxidizedCarbonKG+=acceptedPacket.oxidizedCarbonKGPerM3*cellVolume;
 					stepFuelConsumptionKGPerS+=-acceptedPacket.constituentDelta[MethaneCH4]*
 						cellVolume/reaction.deltaTimeS;
 					if(acceptedPacket.reactedFuelKGPerM3>0.0) {
@@ -4262,6 +4266,10 @@ namespace RISE
 						centerlineHeatReleaseW+=packets[center].TotalHeatReleaseWPerM3()*cellVolume/
 							centerSampleCount;}
 				values.runHeatReleaseJ+=stepHeatReleaseW*reaction.deltaTimeS;
+				values.runRadiativeLossJ+=stepRadiativeLossW*reaction.deltaTimeS;
+				values.runGrossCarbonFormedKG+=stepGrossCarbonFormedKG;
+				values.runOxidizedCarbonKG+=stepOxidizedCarbonKG;
+				values.runSootHeatReleaseJ+=stepSootHeatReleaseW*reaction.deltaTimeS;
 				const double stepEndS=simulationTimeS+reaction.deltaTimeS;
 				// The r271 inert plume never ignites.
 				if(stepEndS>=pilotEndS&&!values.ignitedDuringPilot&&!FireCase::InertPlumeSelected()) {

@@ -1207,13 +1207,45 @@ namespace RISE
 				std::getenv("RISE_FIRE_SOOT_LSP_PREFACTOR"));
 			return setting;
 		}
-		// Yao / Delichatsios / Beji (2011) Laminar Smoke Point rich-window soot
-		// formation rate (kg/(m^3*s)) in the normalized rich window [1.5, 2.8] * Z_st.
+		// Phase 1b diagnostic A/B controls for Lee-Thring-Beer oxidation:
+		// RISE_FIRE_SOOT_LTB_MIXING_CAP=0 disables the 1/tau_mix cap (1/unset = min(k_LTB, 1/tau_mix),
+		// validated in Phase 1b tier-8 coupled A/B to prevent coarse-grid exponential oxidation).
+		// RISE_FIRE_SOOT_LTB_DIAMETER_NM=<d_p> overrides the primary soot spherule
+		// diameter in nm (default 20 nm, Koylu & Faeth 1992; allowed [5, 100]).
+		inline int ParseMethaneSootLtbMixingCap(const char* text)
+		{
+			if(!text)return 1;
+			return text[0]!='\0'&&text[1]=='\0'&&(text[0]=='0'||text[0]=='1')?text[0]-'0':-1;
+		}
+		inline int MethaneSootLtbMixingCapSetting()
+		{
+			static const int setting=ParseMethaneSootLtbMixingCap(
+				std::getenv("RISE_FIRE_SOOT_LTB_MIXING_CAP"));
+			return setting;
+		}
+		inline double ParseMethaneSootLtbDiameterNM(const char* text)
+		{
+			if(!text)return 20.0;
+			char* end=0;const double value=std::strtod(text,&end);
+			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=5.0&&value<=100.0?
+				value:std::numeric_limits<double>::quiet_NaN();
+		}
+		inline double MethaneSootLtbDiameterNMSetting()
+		{
+			static const double setting=ParseMethaneSootLtbDiameterNM(
+				std::getenv("RISE_FIRE_SOOT_LTB_DIAMETER_NM"));
+			return setting;
+		}
+		// Rich-window Laminar Smoke Point soot formation rate (kg/(m^3*s)) in the
+		// normalized rich window [1.5, 2.8] * Z_st with a C1 cubic Hermite turn-on
+		// ramp over [1000 K, 1300 K] (zero jump at 1000 K). Uses the O2-free
+		// CH4 + CO2 -> 2 C(gr) + 2 H2O nullspace vector, so CO2 (not O2) is required.
 		static const double SootLspZLowerRatio=1.5;
 		static const double SootLspZUpperRatio=2.8;
 		static const double SootLspReferenceTemperatureK=1500.0;
 		static const double SootLspActivationTemperatureK=2000.0;
 		static const double SootLspMinimumTemperatureK=1000.0;
+		static const double SootLspRampTopTemperatureK=1300.0;
 		inline double EvaluateMethaneSootLspFormationRateKGPerM3S(
 			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel,
 			const double prefactor)
@@ -1221,7 +1253,7 @@ namespace RISE
 			if(!(prefactor>0.0)||!std::isfinite(prefactor)||
 				!(state.temperatureK>SootLspMinimumTemperatureK)||
 				!(state.constituent[MethaneCH4]>0.0)||
-				!(state.constituent[MethaneO2]>0.0))return 0.0;
+				!(state.constituent[MethaneCO2]>0.0))return 0.0;
 			const double totalDensity=state.TotalDensity();
 			if(!(totalDensity>0.0))return 0.0;
 			const double yO2Ambient=fuel.AmbientMassFractions()[MethaneO2];
@@ -1232,22 +1264,27 @@ namespace RISE
 			if(!(mixtureFraction>zLower)||!(mixtureFraction<zUpper))return 0.0;
 			const double u=(mixtureFraction-zLower)/(zUpper-zLower);
 			const double fZ=4.0*u*(1.0-u);
+			const double tNorm=std::min(1.0,(state.temperatureK-SootLspMinimumTemperatureK)/
+				(SootLspRampTopTemperatureK-SootLspMinimumTemperatureK));
+			const double tRamp=tNorm*tNorm*(3.0-2.0*tNorm);
 			const double gasDensity=state.GasDensity();
 			const double tRatio=state.temperatureK/SootLspReferenceTemperatureK;
-			const double rate=prefactor*gasDensity*gasDensity*fZ*
+			const double rate=prefactor*gasDensity*gasDensity*fZ*tRamp*
 				std::pow(tRatio,2.25)*std::exp(-SootLspActivationTemperatureK/state.temperatureK);
 			return std::isfinite(rate)&&rate>0.0?rate:0.0;
 		}
 		// Lee, Thring & Beer (1962) Combust. Flame 6:137-145 surface oxidation rate
-		// constant k_ox (1/s) using primary spherule diameter d_p = 20 nm (Koylu &
-		// Faeth 1992) and SootEmissionDensityKGPerM3 = 1800 kg/m^3.
+		// constant k_ox (1/s) using primary spherule diameter d_p (default 20 nm,
+		// Koylu & Faeth 1992) and SootEmissionDensityKGPerM3 = 1800 kg/m^3.
 		static const double SootLtbPrimaryDiameterM=20.0e-9;
 		static const double SootLtbPreExponentialKGM2SAtmSqrtK=1.085e5;
 		static const double SootLtbActivationTemperatureK=19780.0;
 		inline double EvaluateMethaneSootLtbOxidationRatePerS(
-			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel)
+			const MethaneCellState& state,const FireSimulationMethaneRecord& fuel,
+			const double primaryDiameterNM = 20.0)
 		{
-			if(!(state.constituent[MethaneO2]>0.0)||!(state.temperatureK>0.0))return 0.0;
+			if(!(state.constituent[MethaneO2]>0.0)||!(state.temperatureK>0.0)||
+				!(primaryDiameterNM>0.0)||!std::isfinite(primaryDiameterNM))return 0.0;
 			const FireThermochemistrySpecies* o2=fuel.FindSpecies("O2");
 			const double o2MolecularWeight=o2&&o2->molecularWeightKGPerKMol>0.0?
 				o2->molecularWeightKGPerKMol:31.9988;
@@ -1257,7 +1294,7 @@ namespace RISE
 			const double surfaceFlux=SootLtbPreExponentialKGM2SAtmSqrtK*
 				(pO2Atm/std::sqrt(state.temperatureK))*
 				std::exp(-SootLtbActivationTemperatureK/state.temperatureK);
-			const double specificArea=6.0/(SootEmissionDensityKGPerM3*SootLtbPrimaryDiameterM);
+			const double specificArea=6.0/(SootEmissionDensityKGPerM3*(primaryDiameterNM*1.0e-9));
 			const double rate=specificArea*surfaceFlux;
 			return std::isfinite(rate)&&rate>0.0?rate:0.0;
 		}
@@ -1456,7 +1493,9 @@ namespace RISE
 			std::string* error = 0,
 			MethaneCellState* acceptedEndpoint = 0,
 			const double sootSheetRadiativeLossFraction = -1.0,
-			const double sootLspPrefactor = MethaneSootLspPrefactorSetting()
+			const double sootLspPrefactor = MethaneSootLspPrefactorSetting(),
+			const int sootLtbMixingCap = MethaneSootLtbMixingCapSetting(),
+			const double sootLtbDiameterNM = MethaneSootLtbDiameterNMSetting()
 			)
 		{
 			packet = MethaneSourcePacket();
@@ -1478,6 +1517,12 @@ namespace RISE
 			const bool useLspSoot = sootLspPrefactor > 0.0;
 			if( useLspSoot && sootSheetRadiativeLossFraction >= 0.0 ) {
 				return Fail(error,"RISE_FIRE_SOOT_LSP_PREFACTOR cannot be combined with RISE_FIRE_SOOT_SHEET_OXIDATION");
+			}
+			if( useLspSoot && sootLtbMixingCap != 0 && sootLtbMixingCap != 1 ) {
+				return Fail(error,"RISE_FIRE_SOOT_LTB_MIXING_CAP must be 0 or 1");
+			}
+			if( useLspSoot && (!std::isfinite(sootLtbDiameterNM) || sootLtbDiameterNM < 5.0 || sootLtbDiameterNM > 100.0) ) {
+				return Fail(error,"RISE_FIRE_SOOT_LTB_DIAMETER_NM must be in [5, 100]");
 			}
 			const double maximumAcceptedTemperatureK=step.maximumAcceptedTemperatureK>0.0?
 				step.maximumAcceptedTemperatureK:fuel.TemperatureMaxK();
@@ -1512,7 +1557,7 @@ namespace RISE
 			double fullPrimary = 0.0;
 			double fullFormed = 0.0;
 			double fullOxidized = 0.0;
-			double formOxygenPerKGCarbon = 0.0;
+			double formCO2PerKGCarbon = 0.0;
 			if( !useLspSoot ) {
 				bool oxidizes = step.sootOxidationEnabled &&
 					beginning.temperatureK > fuel.SootOxidationTemperatureK();
@@ -1530,29 +1575,33 @@ namespace RISE
 				fullReacted = theta*primaryCandidate;
 				fullOxidized = theta*sootCandidate;
 			} else {
-				const double carbonFractionInFuel = primary[MethaneCO2]/fuel.SootCO2KGPerKGCarbon();
-				if(!std::isfinite(carbonFractionInFuel)||!(carbonFractionInFuel>0.0)||
-					carbonFractionInFuel>1.0)
-					return Fail(error,"fire solver fuel carbon fraction is invalid for LSP soot closure");
-				formOxygenPerKGCarbon = fuel.StoichiometricOxygenKGPerKGFuel()/carbonFractionInFuel-
-					fuel.SootOxygenKGPerKGCarbon();
-				if(!std::isfinite(formOxygenPerKGCarbon)||formOxygenPerKGCarbon<0.0)
-					return Fail(error,"fire solver LSP soot partial-oxidation oxygen stoichiometry is invalid");
+				// O2-free nullspace vector: (s_C/s_st) * primary - sootOxidation
+				// For CH4: CH4 + CO2 -> 2 C(gr) + 2 H2O (zero O2 consumed, ~15.3 kJ/mol).
+				const double formFuelPerKGCarbon = fuel.SootOxygenKGPerKGCarbon()/
+					fuel.StoichiometricOxygenKGPerKGFuel();
+				formCO2PerKGCarbon = fuel.SootCO2KGPerKGCarbon()-
+					formFuelPerKGCarbon*primary[MethaneCO2];
+				if(!std::isfinite(formFuelPerKGCarbon)||!(formFuelPerKGCarbon>0.0)||
+					!std::isfinite(formCO2PerKGCarbon)||!(formCO2PerKGCarbon>0.0))
+					return Fail(error,"fire solver LSP O2-free soot stoichiometry is invalid");
+				const double co2Density = std::max(0.0,beginning.constituent[MethaneCO2]);
 				double formCandidate = 0.0;
 				if(step.primaryEligible) {
 					const double formRate = EvaluateMethaneSootLspFormationRateKGPerM3S(
 						beginning,fuel,sootLspPrefactor);
 					if(formRate > 0.0) {
 						formCandidate = std::min(formRate*step.deltaTimeS,
-							carbonFractionInFuel*fuelDensity);
-						if(formOxygenPerKGCarbon > 0.0)
-							formCandidate = std::min(formCandidate,oxygen/formOxygenPerKGCarbon);
+							std::min(fuelDensity/formFuelPerKGCarbon,
+								co2Density/formCO2PerKGCarbon));
 					}
 				}
 				double sootCandidate = 0.0;
 				if(step.sootOxidationEnabled && beginning.constituent[MethaneCarbon] > 0.0 &&
 					oxygen > 0.0) {
-					const double ltbRate = EvaluateMethaneSootLtbOxidationRatePerS(beginning,fuel);
+					double ltbRate = EvaluateMethaneSootLtbOxidationRatePerS(
+						beginning,fuel,sootLtbDiameterNM);
+					if(sootLtbMixingCap == 1)
+						ltbRate = std::min(ltbRate, 1.0/step.mixingTimeS);
 					if(ltbRate > 0.0) {
 						const double ltbRelaxation = -std::expm1(-ltbRate*step.deltaTimeS);
 						sootCandidate = ltbRelaxation*std::min(
@@ -1560,18 +1609,20 @@ namespace RISE
 							oxygen/fuel.SootOxygenKGPerKGCarbon());
 					}
 				}
-				const double fuelDemand = primaryCandidate + formCandidate/carbonFractionInFuel;
+				// Shared fuel allocator between primary combustion and O2-free formation.
+				const double fuelDemand = primaryCandidate + formFuelPerKGCarbon*formCandidate;
 				const double thetaFuel = fuelDemand > 0.0 ? std::min(1.0,fuelDensity/fuelDemand) : 1.0;
 				const double fuelScaledPrimary = thetaFuel*primaryCandidate;
 				const double fuelScaledForm = thetaFuel*formCandidate;
+				// Shared O2 allocator ONLY between primary combustion and soot oxidation
+				// (O2-free formation consumes zero O2).
 				const double oxygenDemand = fuel.StoichiometricOxygenKGPerKGFuel()*fuelScaledPrimary+
-					formOxygenPerKGCarbon*fuelScaledForm+
 					fuel.SootOxygenKGPerKGCarbon()*sootCandidate;
 				const double thetaO2 = oxygenDemand > 0.0 ? std::min(1.0,oxygen/oxygenDemand) : 1.0;
 				fullPrimary = thetaO2*fuelScaledPrimary;
-				fullFormed = thetaO2*fuelScaledForm;
+				fullFormed = fuelScaledForm;
 				fullOxidized = thetaO2*sootCandidate;
-				fullReacted = fullPrimary + fullFormed/carbonFractionInFuel;
+				fullReacted = fullPrimary + formFuelPerKGCarbon*fullFormed;
 			}
 			MethanePilotProjectionMap pilotMap;
 			if(!ComputeMethanePilotProjectionMap(beginning,fuel,
@@ -1592,11 +1643,12 @@ namespace RISE
 				candidate.constituentDelta[MethaneCarbon]-=netOxidized;
 				if(useLspSoot) {
 					const double prim=extent==1.0?fullPrimary:extent*fullPrimary;
-					candidate.constituentDelta[MethaneO2]=-(prim*fuel.StoichiometricOxygenKGPerKGFuel()+
-						candidate.grossCarbonFormedKGPerM3*formOxygenPerKGCarbon+
-						oxidized*fuel.SootOxygenKGPerKGCarbon());
+					const double o2Consumed=prim*fuel.StoichiometricOxygenKGPerKGFuel()+
+						oxidized*fuel.SootOxygenKGPerKGCarbon();
+					candidate.constituentDelta[MethaneO2]=o2Consumed>0.0?-o2Consumed:0.0;
 					candidate.constituentDelta[MethaneCO2]=prim*primary[MethaneCO2]+
-						oxidized*fuel.SootCO2KGPerKGCarbon();
+						oxidized*fuel.SootCO2KGPerKGCarbon()-
+						candidate.grossCarbonFormedKGPerM3*formCO2PerKGCarbon;
 				} else {
 					candidate.constituentDelta[MethaneO2]-=
 						fuel.SootOxygenKGPerKGCarbon()*netOxidized;
@@ -2774,7 +2826,9 @@ namespace RISE
 			const std::size_t gridNy = 0u,
 			const std::size_t gridNz = 0u,
 			MethaneFloorRadiationSources* floorSources = nullptr,
-			const double sootLspPrefactor = MethaneSootLspPrefactorSetting()
+			const double sootLspPrefactor = MethaneSootLspPrefactorSetting(),
+			const int sootLtbMixingCap = MethaneSootLtbMixingCapSetting(),
+			const double sootLtbDiameterNM = MethaneSootLtbDiameterNMSetting()
 			)
 		{
 			const std::size_t count = beginning.size();
@@ -2795,6 +2849,10 @@ namespace RISE
 				return Fail(error,"RISE_FIRE_SOOT_LSP_PREFACTOR must be a positive number in (0, 1000]");
 			if(sootLspPrefactor>0.0&&sootSheetOxidation!=0)return Fail(error,
 				"RISE_FIRE_SOOT_LSP_PREFACTOR cannot be combined with RISE_FIRE_SOOT_SHEET_OXIDATION");
+			if(sootLspPrefactor>0.0&&sootLtbMixingCap!=0&&sootLtbMixingCap!=1)return Fail(error,
+				"RISE_FIRE_SOOT_LTB_MIXING_CAP must be 0 or 1");
+			if(sootLspPrefactor>0.0&&(!std::isfinite(sootLtbDiameterNM)||sootLtbDiameterNM<5.0||sootLtbDiameterNM>100.0))
+				return Fail(error,"RISE_FIRE_SOOT_LTB_DIAMETER_NM must be in [5, 100]");
 			const bool sootRadiation=gasRadiation&&sootRadiativeFractionCap>0.0;
 			const bool sootSelfAbsorbed=sootRadiation&&sootSelfAbsorption>=1;
 			const bool sootDeposited=sootRadiation&&sootSelfAbsorption==2;
@@ -2852,7 +2910,8 @@ namespace RISE
 					}
 				}
 				if( !BuildMethaneReactionPacket(beginning[cell],fuel,reactionStep[cell],
-					reaction[cell],&cellError,&postReaction[cell],sheetLoss,sootLspPrefactor) ) {
+					reaction[cell],&cellError,&postReaction[cell],sheetLoss,sootLspPrefactor,
+					sootLtbMixingCap,sootLtbDiameterNM) ) {
 					failureCell[worker]=cell;failureMessage[worker]=cellError;break;
 				}
 				// r271 inert plume: no gas radiation, so every cell takes the zero-exchange branch below.

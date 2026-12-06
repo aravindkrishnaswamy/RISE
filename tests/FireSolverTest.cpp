@@ -273,6 +273,7 @@ void Configuration(const fs::path& root, bool metal)
 	// another one are compared against a base that has it).
 	const auto compact = Configure(root, Window({{"compact_viscous_stencil", V::Bool(true)}}));
 	const auto fast = Configure(root, Window({{"mode", V::String("fast")}}));
+	const auto lspBase = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}));
 	Check(fast.output.find("DETERMINISTIC 0") != std::string::npos, "fast mode is declared nondeterministic", fast.output);
 	struct Change { const char* name; V value; const Configured* against; };
 	const std::vector<Change> changes{
@@ -288,13 +289,16 @@ void Configuration(const fs::path& root, bool metal)
 		{"vreman_zone", V::String("below:16:0.2857"), &compact}, {"near_wall_wale", V::Bool(true), &compact},
 		{"hyper_vreman", V::String("0.5"), &compact}, {"fast_fixed_vcycles", V::Bool(true), &fast},
 		{"pilot_duration", V::String("3"), &base},
-		{"soot_lsp_prefactor", V::String("0.68"), &base}};
+		{"soot_lsp_prefactor", V::String("0.68"), &base},
+		{"soot_ltb_mixing_cap", V::String("0"), &lspBase},
+		{"soot_ltb_diameter_nm", V::String("15"), &lspBase}};
 	const auto names = FireSolverEnvironmentOptions();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
 		V::Members m = Window({{c.name, c.value}});
 		if (c.against == &compact && std::string(c.name) != "compact_viscous_stencil") m.emplace_back("compact_viscous_stencil", V::Bool(true));
 		if (c.against == &fast && std::string(c.name) != "mode") m.emplace_back("mode", V::String("fast"));
+		if (c.against == &lspBase && std::string(c.name) != "soot_lsp_prefactor") m.emplace_back("soot_lsp_prefactor", V::String("0.68"));
 		const auto changed = Configure(root, m);
 		Check(changed.code == 0 && changed.key.size() == 64 && changed.key != c.against->key &&
 			changed.key != base.key, std::string("cache key changes with ") + c.name, changed.output);
@@ -352,6 +356,22 @@ void Configuration(const fs::path& root, bool metal)
 		"soot_lsp_prefactor is refused against a legacy-environment soot yield or sheet oxidation, accepts an explicit zero "
 		"yield, and keys the number 0.68 and the text \"0.68\" alike",
 		lspEnvYield.output + lspEnvSheet.output + lspZeroYield.output + lspText.output);
+	// Phase 1b LTB overrides: keyed only when set, not legacy defaults, require soot_lsp_prefactor.
+	const auto ltbEnvUnset = Configure(root, Window(), {"RISE_FIRE_SOOT_LTB_MIXING_CAP=0", "RISE_FIRE_SOOT_LTB_DIAMETER_NM=15"});
+	const auto ltbEnvWithLsp = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}),
+		{"RISE_FIRE_SOOT_LTB_MIXING_CAP=0", "RISE_FIRE_SOOT_LTB_DIAMETER_NM=15"});
+	const auto ltbNoLspCap = Configure(root, Window({{"soot_ltb_mixing_cap", V::String("0")}}));
+	const auto ltbNoLspDp = Configure(root, Window({{"soot_ltb_diameter_nm", V::String("15")}}));
+	const auto ltbBadCap = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_mixing_cap", V::String("2")}}));
+	const auto ltbBadDp = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::String("2")}}));
+	const auto ltbDpNum = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::Unsigned(15)}}));
+	const auto ltbDpText = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"soot_ltb_diameter_nm", V::String("15")}}));
+	Check(ltbEnvUnset.code == 0 && ltbEnvUnset.key == base.key && ltbEnvUnset.effective == base.effective &&
+		ltbEnvWithLsp.code == 0 && ltbEnvWithLsp.key == lsp.key && ltbEnvWithLsp.effective == lsp.effective &&
+		ltbNoLspCap.code != 0 && ltbNoLspDp.code != 0 && ltbBadCap.code != 0 && ltbBadDp.code != 0 &&
+		ltbDpNum.code == 0 && ltbDpText.code == 0 && ltbDpNum.key == ltbDpText.key && ltbDpNum.key != lsp.key,
+		"soot_ltb_mixing_cap and soot_ltb_diameter_nm are keyed only when set, not legacy defaults, require soot_lsp_prefactor, and validate range",
+		ltbEnvUnset.output + ltbEnvWithLsp.output + ltbNoLspCap.output + ltbNoLspDp.output + ltbBadCap.output + ltbBadDp.output + ltbDpNum.output);
 
 	// Environment: workers do not enter the key; legacy values are defaults.
 	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});

@@ -149,10 +149,17 @@ ParameterSchema Build()
 				"SYNTHETIC_NON_PREDICTIVE "
 				"and a different case ID.  Unset = the certified pilot; keyed only when set (legacy " + o.environment + ")";
 		else if (o.parameter == "soot_lsp_prefactor")
-			doc = "Yao/Delichatsios/Beji (2011) Laminar Smoke Point rich-window soot formation prefactor A_f "
-				"(0 < A_f <= 1000 m^3/(kg*s), paired with Lee-Thring-Beer 1962 surface oxidation at d_p = 20 nm; "
+			doc = "Laminar Smoke Point rich-window soot formation prefactor A_f "
+				"(0 < A_f <= 1000 m^3/(kg*s), O2-free CH4+CO2->2C+2H2O stoichiometry, paired with "
+				"mixing-capped Lee-Thring-Beer 1962 surface oxidation at d_p = 20 nm; "
 				"docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  Mutually exclusive with methane_soot_yield and "
 				"soot_sheet_oxidation.  Unset = legacy r272 closure; keyed only when set (legacy " + o.environment + ")";
+		else if (o.parameter == "soot_ltb_mixing_cap")
+			doc = "Lee-Thring-Beer soot oxidation mixing-rate cap (\"0\" = uncapped k_LTB, \"1\" = min(k_LTB, 1/tau_mix), "
+				"default \"1\" when unset).  Requires soot_lsp_prefactor; keyed only when set (legacy " + o.environment + ")";
+		else if (o.parameter == "soot_ltb_diameter_nm")
+			doc = "Primary soot spherule diameter in nm for Lee-Thring-Beer oxidation ([5, 100], default 20 nm when unset).  "
+				"Requires soot_lsp_prefactor; keyed only when set (legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {
