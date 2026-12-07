@@ -1937,8 +1937,13 @@ namespace RISE
 			values.structuredError="case_derivation_failure:soot closure options are invalid";
 			return values;
 		}
+		if(!ApplyCondensableYieldOption(authored)){
+			values.structuredError="case_derivation_failure:condensable yield option is invalid";
+			return values;
+		}
 		FireCase::RecordV1 caseRecord;
-		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel);
+		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
+			authored.hasCondensableYield?authored.condensableYield:0.0);
 		const RISECBOR64::Bytes chem=SyntheticChemRecord();
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
 			RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
@@ -1968,6 +1973,16 @@ namespace RISE
 		}
 		PeriodicMACShape shape; shape.nx=caseRecord.derived.nx;shape.ny=caseRecord.derived.ny;
 		shape.nz=caseRecord.derived.nz;shape.cellWidthM=caseRecord.derived.cellWidthM;
+		// Stage W2 companion condensable-organics state (allocated only when condensable_yield > 0).
+		FireCondensableFieldState condensableState;
+		std::array<double,6> invGasSpeciesMW={{0.0,0.0,0.0,0.0,0.0,0.0}};
+		if(authored.hasCondensableYield&&authored.condensableYield>0.0){
+			condensableState.Reset({{shape.nx,shape.ny,shape.nz}},shape.cellWidthM,authored.condensableYield);
+			for(std::size_t k=0u;k<6u;++k){
+				const FireThermochemistrySpecies* sp=fuel.FindSpecies(fuel.SpeciesOrder()[k].c_str());
+				invGasSpeciesMW[k]=(sp&&sp->molecularWeightKGPerKMol>0.0)?(1.0/sp->molecularWeightKGPerKMol):0.0;
+			}
+		}
 		const std::array<std::size_t,2> centerXIndex={{(shape.nx-1u)/2u,shape.nx/2u}},
 			centerYIndex={{(shape.ny-1u)/2u,shape.ny/2u}};
 		const std::size_t centerXCount=centerXIndex[0]==centerXIndex[1]?1u:2u,
@@ -2308,6 +2323,19 @@ namespace RISE
 				values.structuredError="checkpoint_resume_failure:checkpoint MAC shape mismatch";
 				return values;
 			}
+			if(authored.hasCondensableYield&&authored.condensableYield>0.0){
+				if(!checkpoint.condensableState.Active()||
+					checkpoint.condensableState.yieldKGPerKGFuel!=authored.condensableYield||
+					checkpoint.condensableState.vaporKGPerM3.size()!=shape.CellCount()||
+					checkpoint.condensableState.condensedKGPerM3.size()!=shape.CellCount()){
+					values.structuredError="checkpoint_resume_failure:condensable organics state mismatch";
+					return values;
+				}
+				condensableState=std::move(checkpoint.condensableState);
+			}else if(checkpoint.condensableState.Active()){
+				values.structuredError="checkpoint_resume_failure:unexpected condensable organics state in checkpoint";
+				return values;
+			}
 			states=std::move(checkpoint.states);momentum=std::move(checkpoint.momentum);
 			productionManifoldObservation=checkpoint.productionManifoldObservation;
 			config.transport.producerPrecision=checkpointPrecision;
@@ -2413,6 +2441,8 @@ namespace RISE
 			values.dimensions={{shape.nx,shape.ny,shape.nz}};values.cellWidthM=shape.cellWidthM;
 			values.caseRecordId=caseRecord.caseRecordId;values.temperature.resize(shape.CellCount());
 			values.reaction.resize(shape.CellCount());values.carbon.resize(shape.CellCount());
+			if(condensableState.Active())values.condensed.resize(shape.CellCount());
+			else values.condensed.clear();
 			values.velocity.resize(shape.CellCount());
 			for(std::size_t cell=0u;cell<shape.CellCount();++cell){
 				values.temperature[cell]=static_cast<float>(states[cell].temperatureK);
@@ -2420,6 +2450,9 @@ namespace RISE
 					packets[cell].gasHeatReleaseWPerM3);
 				values.carbon[cell]=static_cast<float>(std::max(0.0,
 					states[cell].constituent[MethaneCarbon]));
+				if(condensableState.Active())
+					values.condensed[cell]=static_cast<float>(std::max(0.0,
+						condensableState.condensedKGPerM3[cell]));
 				// The initial gas is at rest. The CPU path first produces MAC velocities on step one.
 				if(acceptedSteps==0u){values.velocity[cell]={};continue;}
 				for(unsigned int axis=0u;axis<3u;++axis){
@@ -2478,6 +2511,7 @@ namespace RISE
 			checkpoint.lastAcceptedStepS=reaction.deltaTimeS;
 			checkpoint.acceptedSteps=acceptedSteps;
 			checkpoint.productionManifoldObservation=productionManifoldObservation;
+			checkpoint.condensableState=std::move(condensableState);
 			bool serialized=false;
 			try{
 				FireStateProducerPrecision precision=FireStateProducerPrecision::Unknown;
@@ -2489,6 +2523,7 @@ namespace RISE
 			states=std::move(checkpoint.states);momentum=std::move(checkpoint.momentum);
 			advanced.velocityMPerS=std::move(checkpoint.velocity);
 			values=std::move(checkpoint.values);
+			condensableState=std::move(checkpoint.condensableState);
 			centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 			centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 			planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);
@@ -4220,6 +4255,69 @@ namespace RISE
 				}
 				if(advancedOK){
 					states=std::move(acceptedStates);
+					if(condensableState.Active()){
+						const std::size_t cellCount=shape.CellCount();
+						std::vector<double> condDiff(cellCount,0.0),condTau(cellCount,0.0),
+							condRhoG(cellCount,0.0),condWc(cellCount,28.97),
+							condTemp(cellCount,300.0),condReacted(cellCount,0.0);
+						for(std::size_t c=0u;c<cellCount;++c){
+							condDiff[c]=cellTransportEvaluations[c].totalDiffusivityM2PerS;
+							condTau[c]=reactions[c].mixingTimeS;
+							const double rhoG=states[c].GasDensity();
+							condRhoG[c]=rhoG;
+							double molarSum=0.0;
+							for(std::size_t k=0u;k<6u;++k)molarSum+=states[c].constituent[k]*invGasSpeciesMW[k];
+							condWc[c]=(molarSum>0.0&&rhoG>0.0)?(rhoG/molarSum):28.97;
+							condTemp[c]=states[c].temperatureK;
+							condReacted[c]=packets[c].reactedFuelKGPerM3;
+						}
+						FireCondensableStepInput condInput;
+						condInput.dimensions={{shape.nx,shape.ny,shape.nz}};
+						condInput.cellWidthM=shape.cellWidthM;
+						for(unsigned int side=0u;side<6u;++side)
+							condInput.boundary[side]=(config.openBoundary.kind[side]==AdiabaticWallBoundary3D)?
+								FireCondensableBoundaryAdiabaticWall:FireCondensableBoundaryPressureOpen;
+						for(unsigned int axis=0u;axis<3u;++axis)
+							condInput.faceVelocityMPerS[axis]=&advanced.velocityMPerS.component[axis];
+						condInput.diffusivityM2PerS=&condDiff;
+						condInput.mixingTimeS=&condTau;
+						condInput.carrierGasDensityKGPerM3=&condRhoG;
+						condInput.carrierMolarMassKGPerKMol=&condWc;
+						condInput.temperatureK=&condTemp;
+						condInput.reactedFuelKGPerM3=&condReacted;
+						condInput.dtS=reaction.deltaTimeS;
+						condInput.workerCount=workerCount;
+						if(!AdvanceCondensableStreamStep(condensableState,condInput,
+							FireCondensableSurrogateSpec::LevoglucosanPreviewV1(),&error)){
+							advancedOK=false;break;
+						}else if((acceptedSteps%10u)==0u){
+							const double irBoundW=EstimateCondensedOrganicsMidIRUpperBoundW(
+								condensableState,condTemp,fuel.ReferenceTemperatureK());
+							double burnedFuelInDomainKG=0.0;
+							const double cellVol=shape.cellWidthM*shape.cellWidthM*shape.cellWidthM;
+							for(std::size_t c=0u;c<cellCount;++c){
+								const double burned=states[c].rhoTotalZ-states[c].constituent[MethaneCH4];
+								if(burned>0.0)burnedFuelInDomainKG+=burned*cellVol;
+							}
+							const double expectedInDomainKG=condensableState.yieldKGPerKGFuel*burnedFuelInDomainKG;
+							const double actualInDomainKG=condensableState.TotalInventoryMassKG();
+							const double transportRatio=(expectedInDomainKG>1.0e-12)?
+								(actualInDomainKG/expectedInDomainKG):1.0;
+							std::fprintf(stderr,"CONDENSABLE_CONSERVATION step=%llu time=%.9f "
+								"vapor_mg=%.6g condensed_mg=%.6g produced_mg=%.6g outflow_mg=%.6g "
+								"rel_err=%.3e vs_burned=%.4f ir_bound_W=%.4g\n",
+								static_cast<unsigned long long>(acceptedSteps+1u),
+								simulationTimeS+reaction.deltaTimeS,
+								condensableState.TotalVaporMassKG()*1.0e6,
+								condensableState.TotalCondensedMassKG()*1.0e6,
+								condensableState.cumulativeProducedKG*1.0e6,
+								(condensableState.cumulativeOutflowVaporKG+
+									condensableState.cumulativeOutflowCondensedKG)*1.0e6,
+								condensableState.lastConservationResidualRel,
+								transportRatio,
+								irBoundW);
+						}
+					}
 					config.transport.producerPrecision=advanceOutputPrecision;
 					values.maximumAcceptedEOSResidual=std::max(
 						values.maximumAcceptedEOSResidual,stepAcceptedEOSMaximum);
@@ -4478,6 +4576,7 @@ namespace RISE
 					checkpoint.lastAcceptedStepS=reaction.deltaTimeS;
 					checkpoint.acceptedSteps=acceptedSteps;
 					checkpoint.productionManifoldObservation=productionManifoldObservation;
+					checkpoint.condensableState=std::move(condensableState);
 					std::filesystem::path checkpointOutput=finalCheckpointDue?
 						persistence.finalCheckpointPath:persistence.checkpointPath;
 					if(equivalenceSnapshotDue){
@@ -4541,6 +4640,7 @@ namespace RISE
 					states=std::move(checkpoint.states);momentum=std::move(checkpoint.momentum);
 					advanced.velocityMPerS=std::move(checkpoint.velocity);
 					values=std::move(checkpoint.values);
+					condensableState=std::move(checkpoint.condensableState);
 					centerlineTemperatureIntegral=std::move(checkpoint.centerlineTemperatureIntegral);
 					centerlineVelocityIntegral=std::move(checkpoint.centerlineVelocityIntegral);
 					planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);

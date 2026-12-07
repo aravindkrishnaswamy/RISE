@@ -1,0 +1,220 @@
+RISE ASCII SCENE 7
+#############################################################################################################
+#                                                                                                           #
+#   File:           fire_wood_smoke_scene.RISEscene                                                         #
+#   Description:    Stage W2 wood campfire with condensed organic smoke (`fuel wood`, 0.40 m bed, 50 kW,    #
+#                   `condensable_yield "0.015"`) declared through `fire_simulation` and bound to            #
+#                   `fire_medium` with `channel_condensed condensed`, paired with a render-only 1050 K      #
+#                   blackbody glowing char bed (visual surface emission outside the simulated fluid energy  #
+#                   budget) and charred crib logs at (x = y = 1.42 m, z = 0).                               #
+#                                                                                                           #
+#                   Uses the pinned 9-species 25-mol wood volatiles surrogate (`WOOD_VOL`, preview_only)    #
+#                   plus the Stage W2 companion levoglucosan (C6H10O5, Oja & Suuberg 1999 Clausius-         #
+#                   Clapeyron saturation, one-way coupled preview_only) condensable-organics stream,        #
+#                   rendered through FireOpticsPreset::PredictiveV1()'s Mie fresh-flaming wood smoke        #
+#                   condensed-organics optical channel (k_ext(550) = 4.31 m^2/g, omega = 0.976, g = 0.621). #
+#                                                                                                           #
+#   Bake:           bin/tools/rise_sim bake <this scene> wood_smoke                                         #
+#   Render:         after the bake, bin/rise: `load <this scene>` then `render`                             #
+#                                                                                                           #
+#############################################################################################################
+
+scene_options
+{
+	scene_unit		1
+	fidelity_mode	preview
+}
+
+standard_shader
+{
+	name			global
+	shaderop		DefaultPathTracing
+}
+
+pathtracing_spectral_rasterizer
+{
+	samples				16
+	nmbegin				380
+	nmend				780
+	num_wavelengths		32
+	spectral_samples	1
+	hwss				true
+	pixel_filter		box
+	oidn_denoise		true
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/fire_wood_smoke_scene
+	type				EXR
+	bpp					32
+	color_space			Rec709RGB_Linear
+}
+
+pinhole_camera
+{
+	location		1.42 -2.9 0.85
+	lookat			1.42 1.42 0.65
+	up				0 0 1
+	fov				40.0
+}
+
+##################################################
+# Glowing Char Bed (1050 K blackbody) & Charred Logs
+##################################################
+
+uniformcolor_painter
+{
+	name			char_albedo
+	color			0.035 0.030 0.028
+}
+
+uniformcolor_painter
+{
+	name			hearth_albedo
+	color			0.08 0.075 0.07
+}
+
+blackbody_painter
+{
+	name			ember_glow
+	temperature		1050
+	scale			1.0
+}
+
+lambertian_material
+{
+	name			charred_wood_mat
+	reflectance		char_albedo
+}
+
+lambertian_material
+{
+	name			hearth_mat
+	reflectance		hearth_albedo
+}
+
+lambertian_luminaire_material
+{
+	name			glowing_char_mat
+	exitance		ember_glow
+	scale			1.0
+	material		charred_wood_mat
+}
+
+cylinder_geometry
+{
+	name			ember_bed_geom
+	axis			z
+	radius			0.20
+	height			0.016
+}
+
+cylinder_geometry
+{
+	name			crib_log_x_geom
+	axis			x
+	radius			0.032
+	height			0.44
+}
+
+cylinder_geometry
+{
+	name			crib_log_y_geom
+	axis			y
+	radius			0.032
+	height			0.44
+}
+
+cylinder_geometry
+{
+	name			hearth_geom
+	axis			z
+	radius			1.20
+	height			0.008
+}
+
+standard_object
+{
+	name			hearth
+	geometry		hearth_geom
+	position		1.42 1.42 -0.004
+	material		hearth_mat
+}
+
+standard_object
+{
+	name			glowing_char_bed
+	geometry		ember_bed_geom
+	position		1.42 1.42 0.008
+	material		glowing_char_mat
+}
+
+standard_object
+{
+	name			log_bottom_south
+	geometry		crib_log_x_geom
+	position		1.42 1.30 0.036
+	material		charred_wood_mat
+}
+
+standard_object
+{
+	name			log_bottom_north
+	geometry		crib_log_x_geom
+	position		1.42 1.54 0.036
+	material		charred_wood_mat
+}
+
+standard_object
+{
+	name			log_top_west
+	geometry		crib_log_y_geom
+	position		1.30 1.42 0.096
+	material		charred_wood_mat
+}
+
+standard_object
+{
+	name			log_top_east
+	geometry		crib_log_y_geom
+	position		1.54 1.42 0.096
+	material		charred_wood_mat
+}
+
+##################################################
+# Stage W2 Wood Fire with Condensed Organic Smoke
+##################################################
+
+fire_simulation
+{
+	name					wood_smoke
+	fuel					wood
+	pool_diameter_m			0.40
+	heat_release_rate_kw	50
+	condensable_yield		0.015
+	tier					6
+	mode					fast
+	frame_origin_s			2.5
+	end_time_s				4.5
+}
+
+fire_medium
+{
+	name				flame
+	fidelity_mode		preview
+	source				wood_smoke.volume
+	channel_carbon		carbon
+	channel_temperature	temperature
+	channel_condensed	condensed
+	channel_chem_ch		chem_CH
+	channel_chem_c2		chem_C2
+	channel_chem_co2	chem_CO2
+	channel_reaction	reaction
+	channel_velocity	velocity
+}
+
+global_medium
+{
+	medium			flame
+}

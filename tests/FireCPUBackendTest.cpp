@@ -27,6 +27,7 @@
 #include "../src/Library/Simulation/Fire/FireParameterSchema.h"
 #include "../src/Library/Simulation/SimulationCache.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
+#include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireProductionAdvection.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
 #include "../src/Library/Interfaces/ILogPriv.h"
@@ -139,6 +140,8 @@ V Parameters(double tier, bool cpu, bool fast, double endS)
 	if (const char* pilot = std::getenv("RISE_M8B_PILOT_DURATION")) m.emplace_back("pilot_duration", V::String(pilot));
 	// Multi-fuel selection (e.g., "propane") on both backends.
 	if (const char* fuel = std::getenv("RISE_M8B_FUEL")) m.emplace_back("fuel", V::String(fuel));
+	// Stage W2 wood condensable organic yield.
+	if (const char* cond = std::getenv("RISE_M8B_CONDENSABLE_YIELD")) m.emplace_back("condensable_yield", V::String(cond));
 	return V::MapValue(m);
 }
 
@@ -616,6 +619,79 @@ void CommittedCampfireScene(const fs::path& root, const fs::path& tool, const st
 		"a medium that says `chem_model none` (or leaves reaction/velocity out) over that cache is refused with the chunk and the channels named", refusedLog);
 }
 
+// Stage W2: the committed `fire_wood_smoke_scene` (`fuel wood`, `condensable_yield 0.015`,
+// `channel_condensed condensed`) bakes on CPU, exports the `"condensed"` VDB channel in the
+// sealed manifest (`preview_wood_condensable_w2`), loads cleanly into `fire_medium`, and
+// renders a primary linear EXR via `bin/rise` while failing closed under `fidelity_mode predictive`.
+void CommittedWoodSmokeScene(const fs::path& root, const fs::path& tool, const std::vector<std::string>& trust)
+{
+	const fs::path dir = root/"committed_wood_smoke";
+	fs::create_directories(dir);
+	const fs::path source = self.parent_path().parent_path().parent_path()/"scenes"/"Tests"/"Simulation"/"fire_wood_smoke_scene.RISEscene";
+	std::string text = ReadText(source);
+	const auto replaceLine = [&text](const std::string& key, const std::string& with) {
+		const std::size_t at = text.find("\n\t" + key);
+		if (at == std::string::npos) return false;
+		const std::size_t end = text.find('\n', at + 1);
+		text.replace(at + 1, end - at, with);
+		return true;
+	};
+	const bool patterned = !text.empty() && replaceLine("pattern", "\tpattern\t" + (dir/"wood_smoke_frame").string() + "\n");
+	const bool windowed = patterned && replaceLine("frame_origin_s", "\tcache\tcache_wood_smoke\n\tbackend\tcpu\n\tframe_origin_s\t0\n") &&
+		replaceLine("end_time_s", "\tend_time_s\t0.001\n");
+	Check(windowed, "the committed fire_wood_smoke_scene is readable and states its window", source.string());
+	if (!windowed) return;
+	WriteBytes(dir/"wood_smoke.RISEscene", Bytes(text.begin(), text.end()));
+	const int baked = RunTool(tool, {"bake", (dir/"wood_smoke.RISEscene").string(), "wood_smoke"}, trust, dir/"bake.log");
+	Check(baked == 0, "the committed fire_wood_smoke_scene (window shortened, CPU backend) bakes a Stage W2 wood smoke cache", ReadText(dir/"bake.log"));
+	if (baked != 0) return;
+	Implementation::FireSequenceManifest manifest;
+	std::string mErr;
+	const bool manifestOk = manifest.LoadPlaybackFile((dir/"cache_wood_smoke"/"manifest.cbor").string(), mErr) &&
+		manifest.IsValid() && manifest.IsComplete() &&
+		manifest.SourceQualification() == "preview_only" &&
+		std::any_of(manifest.Channels().begin(), manifest.Channels().end(),
+			[](const Implementation::FireSequenceChannelDescriptor& ch) { return ch.name == "condensed"; });
+	Check(manifestOk, "Stage W2 wood smoke manifest seals preview_only with the condensed VDB channel", mErr);
+	const auto load = [&](const fs::path& scene, const std::string& tag) {
+		RunTool(self, {"--load-fire-scene-child", scene.string()}, trust, dir/(tag + ".log"));
+		return ReadText(dir/(tag + ".log"));
+	};
+	const std::string good = load(dir/"wood_smoke.RISEscene", "load_good");
+	Check(Field(good, "LOADED") == "1" && Field(good, "FIRE") == "1",
+		"the committed fire_wood_smoke_scene loads its Stage W2 cache with channel_condensed condensed", good);
+	{
+		const fs::path commands = dir/"render_commands.txt";
+		const std::string script = "load " + (dir/"wood_smoke.RISEscene").string() + "\nrender\nquit\n";
+		WriteBytes(commands, Bytes(script.begin(), script.end()));
+		const fs::path rise = self.parent_path().parent_path()/"rise";
+		const int drew = RunTool(rise, {"--width", "64", "--height", "64"}, trust, dir/"render.log", commands);
+		Check(drew == 0 && fs::exists(dir/"wood_smoke_frame.exr"),
+			"the CLI `render` command draws the Stage W2 wood smoke scene (primary linear 32-bit EXR) with channel_condensed",
+			ReadText(dir/"render.log"));
+	}
+	// Predictive fidelity mode must refuse the preview_only Stage W2 wood smoke cache fail-closed.
+	{
+		std::string predText = ReadText(dir/"wood_smoke.RISEscene");
+		std::size_t pos = 0;
+		int replaced = 0;
+		while ((pos = predText.find("fidelity_mode\t\tpreview", pos)) != std::string::npos) {
+			predText.replace(pos, std::strlen("fidelity_mode\t\tpreview"), "fidelity_mode\t\tpredictive");
+			++replaced;
+		}
+		pos = 0;
+		while ((pos = predText.find("fidelity_mode\tpreview", pos)) != std::string::npos) {
+			predText.replace(pos, std::strlen("fidelity_mode\tpreview"), "fidelity_mode\tpredictive");
+			++replaced;
+		}
+		Check(replaced >= 1, "Stage W2 predictive-refusal scene mutated fidelity_mode to predictive");
+		WriteBytes(dir/"wood_smoke_predictive.RISEscene", Bytes(predText.begin(), predText.end()));
+		const std::string predLog = load(dir/"wood_smoke_predictive.RISEscene", "load_predictive");
+		Check(Field(predLog, "LOADED") != "1",
+			"fidelity_mode predictive refuses the preview_only Stage W2 wood smoke cache fail-closed", predLog);
+	}
+}
+
 void SceneSelection(const fs::path& root)
 {
 	const fs::path dir = root/"scene";
@@ -645,6 +721,7 @@ void SceneSelection(const fs::path& root)
 		"the same scene parameters run on the CPU backend through the in-process host, under the scene's predicted key",
 		in + " status key " + shown);
 	CommittedCampfireScene(root, tool, trust);
+	CommittedWoodSmokeScene(root, tool, trust);
 }
 
 void CPUOnly(const fs::path& root)
@@ -733,6 +810,44 @@ void CPUOnly(const fs::path& root)
 			!wAsMethane && wAsWood && loaded.fuelId == "wood",
 			"wood cross-fuel checkpoints are refused by FireSolver::Restore and LoadMethaneRunCheckpoint",
 			badWoodRestore + ckErr);
+
+		// Stage W2 wood condensable organics (v14 checkpoint) CPU post-ignition stop/resume bit-identity
+		// + non-zero vapor/condensate verification + cross-yield refusal.
+		// Runs past pilot ignition (~0.138 s, ~step 85 at tier 4) so the checkpoint carries live non-zero vapor and condensate.
+		std::string w2a, w2r, badW2Restore;
+		const double kW2End = 0.50;
+		const int kW2StopStep = 92;
+		const int kW2TotalSteps = 96;
+		const int w2Run = SolverRun(root/"wood_w2_cond", kTier, true, true, kW2End, kW2TotalSteps, kW2StopStep, "-",
+			{"RISE_FIRE_WORKERS=8", "RISE_M8B_FUEL=wood", "RISE_M8B_CONDENSABLE_YIELD=0.02"}, w2a);
+		fs::create_directories(root/"wood_w2_cond_resume");
+		fs::copy(root/"wood_w2_cond"/"legacy", root/"wood_w2_cond_resume"/"legacy", fs::copy_options::recursive);
+		const int w2Resumed = SolverRun(root/"wood_w2_cond_resume", kTier, true, true, kW2End, kW2TotalSteps - kW2StopStep, 0,
+			(root/"wood_w2_cond"/"checkpoint.bin").string(),
+			{"RISE_FIRE_WORKERS=4", "RISE_M8B_FUEL=wood", "RISE_M8B_CONDENSABLE_YIELD=0.02"}, w2r);
+		const State sw2 = Load(root/"wood_w2_cond"/"state.txt"), sw2r = Load(root/"wood_w2_cond_resume"/"state.txt");
+		FireRun::MethaneRunCheckpoint ckW2A, ckW2B;
+		const bool ckW2Loaded = FireRun::LoadMethaneRunCheckpoint(root/"wood_w2_cond"/"fire.checkpoint", ckW2A, ckErr, "wood") &&
+			FireRun::LoadMethaneRunCheckpoint(root/"wood_w2_cond_resume"/"fire.checkpoint", ckW2B, ckErr, "wood");
+		double maxVapor = 0.0, maxCondensed = 0.0;
+		for (const double v : ckW2A.condensableState.vaporKGPerM3) maxVapor = std::max(maxVapor, v);
+		for (const double c : ckW2A.condensableState.condensedKGPerM3) maxCondensed = std::max(maxCondensed, c);
+		Check(w2Run == 0 && w2Resumed == 0 && SameBits(sw2, sw2r) && ckW2Loaded &&
+			ckW2A.checkpointFormatVersion == 14u && ckW2A.condensableState.Active() &&
+			ckW2A.condensableState.yieldKGPerKGFuel == 0.02 &&
+			maxVapor > 0.0 && maxCondensed > 0.0 &&
+			ckW2A.condensableState.vaporKGPerM3 == ckW2B.condensableState.vaporKGPerM3 &&
+			ckW2A.condensableState.condensedKGPerM3 == ckW2B.condensableState.condensedKGPerM3,
+			"Stage W2 wood condensable v14 post-ignition checkpoint stop/resume is bit-identical across worker counts with non-zero vapor and condensate",
+			w2a + w2r + ckErr);
+		fs::create_directories(root/"cross_w2_from_w1");
+		fs::copy(root/"wood_w2"/"legacy", root/"cross_w2_from_w1"/"legacy", fs::copy_options::recursive);
+		const int w2FromW1 = SolverRun(root/"cross_w2_from_w1", kTier, true, true, kEnd, 1, 0,
+			(root/"wood_w2"/"checkpoint.bin").string(),
+			{"RISE_FIRE_WORKERS=2", "RISE_M8B_FUEL=wood", "RISE_M8B_CONDENSABLE_YIELD=0.02"}, badW2Restore);
+		Check(w2FromW1 != 0 && badW2Restore.find("ERROR restore") != std::string::npos,
+			"Stage W2 wood condensable refuses a Stage W1 wood checkpoint without condensable_yield",
+			badW2Restore);
 	}
 	// Physical sanity: finite, positive densities, ambient far field, fuel entering at the burner,
 	// the gas warming near it and moving up.

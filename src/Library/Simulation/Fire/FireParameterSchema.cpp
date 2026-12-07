@@ -53,7 +53,15 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	// pilot_duration enters it only when set (FireSolverOptionKeyedOnlyWhenSet), the same way.
 	// Empty text on a soot closure option means "use the v5 default", matching FireSolver::Configure.
 	V::Members m;
-	for (const auto& member : authored.GetMap())
+	for (const auto& member : authored.GetMap()) {
+		if (member.first == "condensable_yield") {
+			if (member.second.GetType() == V::Text) {
+				const std::string& txt = member.second.GetText();
+				char* end = nullptr;
+				const double yv = txt.empty() ? 0.0 : std::strtod(txt.c_str(), &end);
+				if (txt.empty() || txt == "off" || (end && *end == '\0' && yv == 0.0)) continue;
+			}
+		}
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
@@ -61,6 +69,7 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 			!(IsSootClosureTextOption(member.first) && member.second.GetType() == V::Text &&
 				member.second.GetText().empty()))
 			m.push_back(member);
+	}
 	// Validate fuel and (pool_diameter_m, heat_release_rate_kw) pair before completing so
 	// scene load and `rise-sim status` fail closed on unsupported combinations just like Configure.
 	std::string fuelId = "methane";
@@ -76,6 +85,20 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	if (const V* v = authored.Find("heat_release_rate_kw"); v && !Number(v, hrr))
 		return Fail(error, "parameter heat_release_rate_kw must be a finite number");
 	if (!FireFuelPoolCaseSupported(fuelId, diameter, hrr, error)) return false;
+	if (const V* v = authored.Find("condensable_yield"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		const std::string& txt = v->GetText();
+		char* end = nullptr;
+		const double yv = std::strtod(txt.c_str(), &end);
+		const bool isOff = (txt == "off") || (end && *end == '\0' && yv == 0.0);
+		if (!isOff) {
+			if (!end || *end != '\0' || !std::isfinite(yv) || yv < 0.0 || yv > 0.10)
+				return Fail(error, "parameter condensable_yield must be \"off\" or a number in [0, 0.10]");
+			if (fuelId != "wood")
+				return Fail(error, "parameter condensable_yield requires fuel \"wood\"");
+			if (const V* inert = authored.Find("inert_plume"); inert && inert->GetType() == V::Boolean && inert->GetBoolean())
+				return Fail(error, "parameter condensable_yield has no effect on the inert plume");
+		}
+	}
 
 	// Resolve v5 soot-closure defaults with the exact same rule FireSolver::Configure uses.
 	FireSootOptionResolution soot;
@@ -251,6 +274,11 @@ ParameterSchema Build()
 			doc = "Primary soot spherule diameter in nm for Lee-Thring-Beer oxidation ([5, 100]; "
 				"v5 default \"20\" when soot_lsp_prefactor is active, empty when \"off\").  "
 				"Requires active soot_lsp_prefactor (legacy " + o.environment + ")";
+		else if (o.parameter == "condensable_yield")
+			doc = "Stage W2 wood-smoke condensable organic yield y_cond [kg vapor / kg fuel reacted] "
+				"(\"off\"/\"0\" = disabled, or (0, 0.10] for fuel \"wood\" only; preview_only "
+				"one-way companion levoglucosan C6H10O5 Clausius-Clapeyron stream exporting the "
+				"`condensed` VDB channel; legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {

@@ -276,6 +276,7 @@ void Configuration(const fs::path& root, bool metal)
 	const auto fast = Configure(root, Window({{"mode", V::String("fast")}}));
 	Check(fast.output.find("DETERMINISTIC 0") != std::string::npos, "fast mode is declared nondeterministic", fast.output);
 	struct Change { const char* name; V value; const Configured* against; };
+	const auto woodBase = Configure(root, Window({{"fuel", V::String("wood")}}));
 	const std::vector<Change> changes{
 		{"source_step_cap_s", V::String("0.001"), &base}, {"floor_emissivity", V::String("1"), &base},
 		{"inert_plume", V::Bool(true), &base}, {"inert_seed", V::String("0.01"), &base},
@@ -291,13 +292,15 @@ void Configuration(const fs::path& root, bool metal)
 		{"pilot_duration", V::String("3"), &base},
 		{"soot_lsp_prefactor", V::String("6.8"), &base},
 		{"soot_ltb_mixing_cap", V::String("0"), &base},
-		{"soot_ltb_diameter_nm", V::String("15"), &base}};
+		{"soot_ltb_diameter_nm", V::String("15"), &base},
+		{"condensable_yield", V::String("0.015"), &woodBase}};
 	const auto names = FireSolverEnvironmentOptions();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
 		V::Members m = Window({{c.name, c.value}});
 		if (c.against == &compact && std::string(c.name) != "compact_viscous_stencil") m.emplace_back("compact_viscous_stencil", V::Bool(true));
 		if (c.against == &fast && std::string(c.name) != "mode") m.emplace_back("mode", V::String("fast"));
+		if (c.against == &woodBase) m.emplace_back("fuel", V::String("wood"));
 		const auto changed = Configure(root, m);
 		Check(changed.code == 0 && changed.key.size() == 64 && changed.key != c.against->key &&
 			changed.key != base.key, std::string("cache key changes with ") + c.name, changed.output);
@@ -462,6 +465,45 @@ void Configuration(const fs::path& root, bool metal)
 			!completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.37)},
 				{"heat_release_rate_kw", V::Float(50.1)}}), kBad, err),
 			"FireParameterSchema::Complete refuses empty fuel and unsupported fuel/pool/HRR pairs");
+
+		// Stage W2 condensable_yield: Complete-vs-Configure key parity & fail-closed guards.
+		const auto woodSmoke = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("0.015")}}));
+		const auto woodCondOff = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("off")}}));
+		const auto woodCondZero = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("0")}}));
+		const auto badMethaneCond = Configure(root, Window({{"condensable_yield", V::String("0.015")}}));
+		const auto badPropaneCond = Configure(root, Window({{"fuel", V::String("propane")},
+			{"condensable_yield", V::String("0.015")}}));
+		const auto badWoodCondHigh = Configure(root, Window({{"fuel", V::String("wood")},
+			{"condensable_yield", V::String("0.20")}}));
+		const auto badWoodCondInert = Configure(root, Window({{"fuel", V::String("wood")},
+			{"inert_plume", V::Bool(true)}, {"condensable_yield", V::String("0.015")}}));
+		std::string kWoodSmoke, kWoodCondOff, kWoodCondZero;
+		Check(woodSmoke.code == 0 && woodSmoke.key != woodCampfire.key &&
+			woodCondOff.code == 0 && woodCondOff.key == woodCampfire.key &&
+			woodCondZero.code == 0 && woodCondZero.key == woodCampfire.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("0.015")}}), kWoodSmoke, err) &&
+			kWoodSmoke == woodSmoke.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("off")}}), kWoodCondOff, err) &&
+			kWoodCondOff == woodCampfire.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("0")}}), kWoodCondZero, err) &&
+			kWoodCondZero == woodCampfire.key &&
+			badMethaneCond.code != 0 && badPropaneCond.code != 0 && badWoodCondHigh.code != 0 && badWoodCondInert.code != 0 &&
+			!completeKey(Window({{"condensable_yield", V::String("0.015")}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("propane")}, {"condensable_yield", V::String("0.015")}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("wood")}, {"condensable_yield", V::String("0.20")}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("wood")}, {"inert_plume", V::Bool(true)},
+				{"condensable_yield", V::String("0.015")}}), kBad, err),
+			"Stage W2 condensable_yield keys cleanly for wood, normalizes off/0 to Stage W1 key, and fails closed on methane/propane/inert/out-of-range in Complete and Configure",
+			woodSmoke.output + woodCondOff.output + badMethaneCond.output + badPropaneCond.output + badWoodCondHigh.output);
 	}
 
 	// Environment: workers do not enter the key; legacy values are defaults.

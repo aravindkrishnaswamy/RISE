@@ -1,5 +1,6 @@
 #include "../src/Library/Utilities/FireCase.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/Simulation/Fire/FireCondensableStream.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -580,6 +581,179 @@ int main(int argc,char** argv)
 		FireCase::RecordV1 wrongFuel;
 		Check(!FireCase::ValidateMethaneEnvelopeV1(woodRec.envelopeBytes, fuel, wrongFuel, error),
 			"methane fuel record refuses wood case envelope");
+
+		// Stage W2 condensable organics (levoglucosan C6H10O5) case lineage & fail-closed validation.
+		FireCase::AuthoredV1 woodSmokeAuthored = woodAuthored;
+		woodSmokeAuthored.hasCondensableYield = true;
+		woodSmokeAuthored.condensableYield = 0.015;
+		FireCase::RecordV1 woodSmokeRec, woodSmokeParsed;
+		Check(FireCase::BuildMethaneV1(woodSmokeAuthored, wood, {wood.RecordId()}, woodSmokeRec, error) &&
+			woodSmokeRec.caseRecordId != woodRec.caseRecordId &&
+			woodSmokeRec.derived.condensableOrganicsModelVersion == "condensable_organics_w2_v1" &&
+			FireCase::ValidateMethaneEnvelopeV1(woodSmokeRec.envelopeBytes, wood, woodSmokeParsed, error) &&
+			woodSmokeParsed.caseRecordId == woodSmokeRec.caseRecordId &&
+			woodSmokeParsed.authored.hasCondensableYield &&
+			woodSmokeParsed.authored.condensableYield == 0.015,
+			"Stage W2 wood condensable_yield is identity-bearing and round-trips through FireCase");
+		FireCase::AuthoredV1 badMethaneCond = authored;
+		badMethaneCond.hasCondensableYield = true; badMethaneCond.condensableYield = 0.015;
+		FireCase::AuthoredV1 badWoodCondHigh = woodAuthored;
+		badWoodCondHigh.hasCondensableYield = true; badWoodCondHigh.condensableYield = 0.15;
+		FireCase::RecordV1 badCondOut;
+		Check(!FireCase::BuildMethaneV1(badMethaneCond, fuel, {fuel.RecordId()}, badCondOut, error) &&
+			!FireCase::BuildMethaneV1(badWoodCondHigh, wood, {wood.RecordId()}, badCondOut, error),
+			"FireCase refuses condensable_yield on non-wood fuels or above 0.10");
+
+		// Stage W2 FireCondensableStream unit gates: Clausius-Clapeyron saturation,
+		// cool->reheat->cool conservation, dt-halving convergence, 3D finite-volume conservation,
+		// and Oxford ARIA mid-IR upper bound.
+		using namespace RISE::FireSim;
+		const FireCondensableSurrogateSpec& spec = FireCondensableSurrogateSpec::LevoglucosanPreviewV1();
+		const double x300 = ComputeCondensableSaturationMoleFraction(300.0, spec);
+		const double x400 = ComputeCondensableSaturationMoleFraction(400.0, spec);
+		const double x650 = ComputeCondensableSaturationMoleFraction(650.0, spec);
+		const double y1800 = ComputeCondensableSaturationMassFraction(1800.0, 28.97, spec);
+		Check(x300 > 0.0 && x300 < 1.0e-7 &&
+			std::fabs(x400 - spec.pSatRefPa / spec.referencePressurePa) < 1.0e-12 &&
+			x650 == 1.0 && y1800 == 1.0,
+			"Oja & Suuberg levoglucosan saturation curve hits p_sat,ref at 400 K, ~0 at 300 K, and 1.0 in flame");
+		// Cool -> reheat -> cool conservation gate (FIRE_SMOKE_DESIGN.md §3.4).
+		double qCv = 2.0e-3, cCond = 0.0, latentJ = 0.0, deltaC = 0.0;
+		const double totalInit = qCv + cCond;
+		for (int i = 0; i < 40; ++i)
+			Check(ApplyCondensablePhaseStepCell(qCv, cCond, 1.0, 28.97, 350.0, 0.02, 0.005, spec, latentJ, deltaC, &error),
+				"cool condensation step succeeds");
+		const double cooledCond = cCond;
+		const double errCool1 = std::fabs((qCv + cCond) - totalInit);
+		for (int i = 0; i < 40; ++i)
+			Check(ApplyCondensablePhaseStepCell(qCv, cCond, 0.4, 28.97, 900.0, 0.02, 0.005, spec, latentJ, deltaC, &error),
+				"reheat evaporation step succeeds");
+		const double reheatedCond = cCond;
+		const double errReheat = std::fabs((qCv + cCond) - totalInit);
+		for (int i = 0; i < 40; ++i)
+			Check(ApplyCondensablePhaseStepCell(qCv, cCond, 1.0, 28.97, 350.0, 0.02, 0.005, spec, latentJ, deltaC, &error),
+				"re-cool condensation step succeeds");
+		const double recooledCond = cCond;
+		const double errCool2 = std::fabs((qCv + cCond) - totalInit);
+		Check(cooledCond > 1.9e-3 && reheatedCond < 1.0e-12 && recooledCond > 1.9e-3 &&
+			errCool1 < 1.0e-15 && errReheat < 1.0e-15 && errCool2 < 1.0e-15,
+			"cool->reheat->cool phase cycle condenses, re-evaporates completely, and conserves total mass to <1e-15");
+		// Constant-T semigroup exactness + time-varying-T Lie-splitting dt-halving convergence (FIRE_SMOKE_DESIGN.md §3.4).
+		auto runConstantT = [&](int nSteps) {
+			double v = 2.0e-3, c = 0.0, lj = 0.0, dc = 0.0;
+			const double dt = 0.02 / static_cast<double>(nSteps);
+			for (int i = 0; i < nSteps; ++i)
+				ApplyCondensablePhaseStepCell(v, c, 1.0, 28.97, 380.0, 0.03, dt, spec, lj, dc, nullptr);
+			return c;
+		};
+		auto runCoolingLieSplit = [&](int nSteps) {
+			double v = 2.0e-3, c = 0.0, lj = 0.0, dc = 0.0;
+			const double totalT = 0.02;
+			const double dt = totalT / static_cast<double>(nSteps);
+			for (int i = 0; i < nSteps; ++i) {
+				const double tStart = 470.0 - 100.0 * (static_cast<double>(i) * dt / totalT);
+				ApplyCondensablePhaseStepCell(v, c, 1.0, 28.97, tStart, 0.01, dt, spec, lj, dc, nullptr);
+			}
+			return c;
+		};
+		const double cConst1 = runConstantT(1), cConst8 = runConstantT(8);
+		const double cLie2 = runCoolingLieSplit(2), cLie4 = runCoolingLieSplit(4),
+			cLie8 = runCoolingLieSplit(8), cLie16 = runCoolingLieSplit(16);
+		Check(std::fabs(cConst1 - cConst8) < 1.0e-14 &&
+			std::fabs(cLie8 - cLie16) < 0.6 * std::fabs(cLie4 - cLie8) &&
+			std::fabs(cLie4 - cLie8) < 0.6 * std::fabs(cLie2 - cLie4),
+			"condensable phase-transfer step is semigroup-exact at constant T and O(dt) Lie-splitting convergent across dew-point cooling");
+		// 3D finite-volume advection + diffusion + phase transfer conservation & spatial separation.
+		const std::array<std::size_t,3> dims = {{6u, 6u, 8u}};
+		const std::size_t nCells = dims[0] * dims[1] * dims[2];
+		const double dx = 0.05;
+		FireCondensableFieldState field;
+		field.Reset(dims, dx, 0.02);
+		std::vector<double> uFace((dims[0] + 1u) * dims[1] * dims[2], 0.0);
+		std::vector<double> vFace(dims[0] * (dims[1] + 1u) * dims[2], 0.0);
+		std::vector<double> wFace(dims[0] * dims[1] * (dims[2] + 1u), 1.2);
+		for (std::size_t y = 0; y < dims[1]; ++y)
+			for (std::size_t x = 0; x < dims[0]; ++x)
+				wFace[y * dims[0] + x] = 0.0;
+		std::vector<double> diff(nCells, 0.004), tau(nCells, 0.02), rhoG(nCells, 0.7), wc(nCells, 28.97);
+		std::vector<double> temp(nCells, 350.0), reacted(nCells, 0.0);
+		for (std::size_t z = 0; z < dims[2]; ++z)
+			for (std::size_t y = 0; y < dims[1]; ++y)
+				for (std::size_t x = 0; x < dims[0]; ++x) {
+					const std::size_t idx = (z * dims[1] + y) * dims[0] + x;
+					temp[idx] = (z < 3u) ? 1600.0 : 360.0;
+					rhoG[idx] = (z < 3u) ? 0.22 : 0.98;
+					if (z == 1u && x >= 2u && x <= 3u && y >= 2u && y <= 3u) reacted[idx] = 0.05;
+				}
+		FireCondensableStepInput stepIn;
+		stepIn.dimensions = dims; stepIn.cellWidthM = dx;
+		stepIn.faceVelocityMPerS = {{&uFace, &vFace, &wFace}};
+		stepIn.diffusivityM2PerS = &diff; stepIn.mixingTimeS = &tau;
+		stepIn.carrierGasDensityKGPerM3 = &rhoG; stepIn.carrierMolarMassKGPerKMol = &wc;
+		stepIn.temperatureK = &temp; stepIn.reactedFuelKGPerM3 = &reacted;
+		stepIn.dtS = 0.01;
+		bool advOk = true;
+		for (int s = 0; s < 25 && advOk; ++s)
+			advOk = AdvanceCondensableStreamStep(field, stepIn, spec, &error);
+		double hotCondMax = 0.0, coolCondMax = 0.0;
+		bool allNonNeg = true;
+		for (std::size_t z = 0; z < dims[2]; ++z)
+			for (std::size_t y = 0; y < dims[1]; ++y)
+				for (std::size_t x = 0; x < dims[0]; ++x) {
+					const std::size_t idx = (z * dims[1] + y) * dims[0] + x;
+					if (field.vaporKGPerM3[idx] < 0.0 || field.condensedKGPerM3[idx] < 0.0) allNonNeg = false;
+					if (z < 3u) hotCondMax = std::max(hotCondMax, field.condensedKGPerM3[idx]);
+					else coolCondMax = std::max(coolCondMax, field.condensedKGPerM3[idx]);
+				}
+		const double irBoundW = EstimateCondensedOrganicsMidIRUpperBoundW(field, temp, 300.0);
+		Check(advOk && allNonNeg && hotCondMax == 0.0 && coolCondMax > 1.0e-5 &&
+			field.ConservationRelativeError() < 1.0e-12 &&
+			std::isfinite(irBoundW) && irBoundW > 0.0 && irBoundW < 500.0,
+			"3D condensable advection/diffusion/phase-transfer conserves mass (<1e-12), stays zero in 1600 K flame, condenses in 360 K plume, and bounds mid-IR cooling");
+		// Mass-fraction diffusion (rho*D*grad(Y)) and zero-gradient open boundaries:
+		// a uniform mass fraction Y = 1e-3 across a 1600 K / 300 K density jump with zero velocity
+		// must stay uniform (zero drift) and produce zero open-boundary diffusive loss.
+		{
+			const std::array<std::size_t,3> dDims = {{4u, 4u, 6u}};
+			const std::size_t dCells = dDims[0] * dDims[1] * dDims[2];
+			FireCondensableFieldState uniField;
+			uniField.Reset(dDims, 0.05, 0.02);
+			std::vector<double> u0((dDims[0] + 1u) * dDims[1] * dDims[2], 0.0);
+			std::vector<double> v0(dDims[0] * (dDims[1] + 1u) * dDims[2], 0.0);
+			std::vector<double> w0(dDims[0] * dDims[1] * (dDims[2] + 1u), 0.0);
+			std::vector<double> dDiff(dCells, 0.01), dTau(dCells, 1.0e9), dRho(dCells, 1.18), dWc(dCells, 28.97);
+			std::vector<double> dTemp(dCells, 1600.0), dReact(dCells, 0.0);
+			const double yUniform = 1.0e-3;
+			for (std::size_t z = 0; z < dDims[2]; ++z)
+				for (std::size_t y = 0; y < dDims[1]; ++y)
+					for (std::size_t x = 0; x < dDims[0]; ++x) {
+						const std::size_t idx = (z * dDims[1] + y) * dDims[0] + x;
+						dTemp[idx] = (z < 3u) ? 1600.0 : 300.0;
+						dRho[idx] = (z < 3u) ? 0.22 : 1.18;
+						uniField.vaporKGPerM3[idx] = yUniform * dRho[idx];
+					}
+			uniField.cumulativeProducedKG = uniField.TotalVaporMassKG();
+			FireCondensableStepInput dIn;
+			dIn.dimensions = dDims; dIn.cellWidthM = 0.05;
+			dIn.faceVelocityMPerS = {{&u0, &v0, &w0}};
+			dIn.diffusivityM2PerS = &dDiff; dIn.mixingTimeS = &dTau;
+			dIn.carrierGasDensityKGPerM3 = &dRho; dIn.carrierMolarMassKGPerKMol = &dWc;
+			dIn.temperatureK = &dTemp; dIn.reactedFuelKGPerM3 = &dReact;
+			dIn.dtS = 0.01;
+			bool uniOk = true;
+			for (int s = 0; s < 10 && uniOk; ++s)
+				uniOk = AdvanceCondensableStreamStep(uniField, dIn, spec, &error);
+			double maxYDrift = 0.0;
+			for (std::size_t i = 0; i < dCells; ++i) {
+				const double yVal = (uniField.vaporKGPerM3[i] + uniField.condensedKGPerM3[i]) / dRho[i];
+				maxYDrift = std::max(maxYDrift, std::fabs(yVal - yUniform));
+			}
+			Check(uniOk && maxYDrift < 1.0e-12 &&
+				uniField.cumulativeOutflowVaporKG == 0.0 && uniField.cumulativeOutflowCondensedKG == 0.0,
+				"condensable rho*D*grad(Y) diffusion preserves uniform mass fraction across 1600/300 K density jump with zero open-boundary diffusive loss");
+		}
+		Check(std::fabs(spec.pSatRefPa - std::exp(31.19 - 12066.0 / 400.0)) < 1.0e-15,
+			"levoglucosan p_sat,ref literal matches exp(31.19 - 12066/400) to IEEE-754 precision");
 	}
 	std::printf("FireCaseTest: %d failures\n",failures);
 	return failures?1:0;

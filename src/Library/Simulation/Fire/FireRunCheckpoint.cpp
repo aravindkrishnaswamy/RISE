@@ -503,13 +503,32 @@ namespace RISE
 			writer.Pod(checkpoint.values.activeSetThreadIdentity)&&
 			writer.Pod(checkpoint.values.activeSetThreadIdentityChecked);
 		if(!activeSetWritten)return false;
-		return version<8u||writer.String(checkpoint.values.priorActiveSetAlgorithmVersion);
+		if(version>=8u&&!writer.String(checkpoint.values.priorActiveSetAlgorithmVersion))return false;
+		if(version>=14u){
+			const FireCondensableFieldState& cs=checkpoint.condensableState;
+			const unsigned char active=cs.Active()?1u:0u;
+			if(!writer.Pod(active))return false;
+			if(active){
+				const std::size_t cells=checkpoint.dimensions[0]*checkpoint.dimensions[1]*checkpoint.dimensions[2];
+				if(cs.vaporKGPerM3.size()!=cells||cs.condensedKGPerM3.size()!=cells||
+					!std::isfinite(cs.yieldKGPerKGFuel)||!(cs.yieldKGPerKGFuel>0.0))return false;
+				if(!writer.Pod(cs.yieldKGPerKGFuel)||
+					!writer.Pod(cs.cumulativeProducedKG)||
+					!writer.Pod(cs.cumulativeOutflowVaporKG)||
+					!writer.Pod(cs.cumulativeOutflowCondensedKG)||
+					!writer.Pod(cs.cumulativeNetCondensedKG)||
+					!WriteArithmeticVector(writer,cs.vaporKGPerM3)||
+					!WriteArithmeticVector(writer,cs.condensedKGPerM3))return false;
+			}
+		}
+		return true;
 	}
 
 	std::uint64_t Binary64CheckpointPayloadDigest(const MethaneRunCheckpoint& checkpoint)
 	{
 		CheckpointWriter writer;
-		if(!WriteCheckpointSerializedPrefix(writer,checkpoint,13u))return 0u;
+		const std::uint64_t digestVersion=checkpoint.condensableState.Active()?14u:13u;
+		if(!WriteCheckpointSerializedPrefix(writer,checkpoint,digestVersion))return 0u;
 		const std::uint64_t digest=writer.Checksum();
 		return digest==0u?1u:digest;
 	}
@@ -640,6 +659,31 @@ namespace RISE
 			!reader.Pod(checkpoint.values.activeSetThreadIdentity)||
 			!reader.Pod(checkpoint.values.activeSetThreadIdentityChecked)))return false;
 		if(version>=8u&&!reader.String(checkpoint.values.priorActiveSetAlgorithmVersion))return false;
+		checkpoint.condensableState.Clear();
+		if(version>=14u){
+			unsigned char active=0u;
+			if(!reader.Pod(active)||active>1u)return false;
+			if(active){
+				FireCondensableFieldState cs;
+				cs.dimensions=checkpoint.dimensions;
+				cs.cellWidthM=checkpoint.cellWidthM;
+				if(!reader.Pod(cs.yieldKGPerKGFuel)||
+					!reader.Pod(cs.cumulativeProducedKG)||
+					!reader.Pod(cs.cumulativeOutflowVaporKG)||
+					!reader.Pod(cs.cumulativeOutflowCondensedKG)||
+					!reader.Pod(cs.cumulativeNetCondensedKG)||
+					!ReadArithmeticVector(reader,cs.vaporKGPerM3,100000000u)||
+					!ReadArithmeticVector(reader,cs.condensedKGPerM3,100000000u))return false;
+				const std::size_t cells=checkpoint.dimensions[0]*checkpoint.dimensions[1]*checkpoint.dimensions[2];
+				if(!std::isfinite(cs.yieldKGPerKGFuel)||!(cs.yieldKGPerKGFuel>0.0)||
+					cs.yieldKGPerKGFuel>0.10||cs.vaporKGPerM3.size()!=cells||
+					cs.condensedKGPerM3.size()!=cells)return false;
+				for(const double v:cs.vaporKGPerM3)if(!std::isfinite(v)||v<0.0)return false;
+				for(const double v:cs.condensedKGPerM3)if(!std::isfinite(v)||v<0.0)return false;
+				cs.lastConservationResidualRel=cs.ConservationRelativeError();
+				checkpoint.condensableState=std::move(cs);
+			}
+		}
 		if(version>=10u){unsigned char manifoldAvailable=0u;double timeStepS=0.0;
 			double maximumGeneration=0.0,restorationDrainFraction=0.0;
 			if(!reader.Pod(manifoldAvailable)||manifoldAvailable>1u||!reader.Pod(timeStepS)||
@@ -871,9 +915,11 @@ namespace RISE
 	// plus payload to a PID-scoped temp file, syncs, and atomically replaces target.
 	bool SaveMethaneRunCheckpoint(const std::filesystem::path& path,
 		const MethaneRunCheckpoint& checkpoint,std::string& error,
-		const std::uint64_t version)
+		const std::uint64_t requestedVersion)
 	{
-		if(version<5u||version>13u){error="run checkpoint output version is invalid";return false;}
+		const std::uint64_t version=(requestedVersion==13u&&checkpoint.condensableState.Active())?
+			14u:requestedVersion;
+		if(version<5u||version>14u){error="run checkpoint output version is invalid";return false;}
 		if(path.has_parent_path())std::filesystem::create_directories(path.parent_path());
 #if defined(_WIN32)
 		const long long processId=static_cast<long long>(::_getpid());
@@ -902,9 +948,11 @@ namespace RISE
 	// Same writes, in the same order, as SaveMethaneRunCheckpoint, into an
 	// in-memory file instead of a temporary path (no publication).
 	bool SerializeMethaneRunCheckpoint(const MethaneRunCheckpoint& checkpoint,
-		RISECBOR64::Bytes& file,std::string& error,const std::uint64_t version)
+		RISECBOR64::Bytes& file,std::string& error,const std::uint64_t requestedVersion)
 	{
-		if(version<5u||version>13u){error="run checkpoint output version is invalid";return false;}
+		const std::uint64_t version=(requestedVersion==13u&&checkpoint.condensableState.Active())?
+			14u:requestedVersion;
+		if(version<5u||version>14u){error="run checkpoint output version is invalid";return false;}
 		RISECBOR64::Bytes candidate;
 		CheckpointWriter writer(InMemoryCheckpointFile{},candidate);
 		const char magic[16]={'R','I','S','E','F','I','R','E','C','H','K','P','T','1',0,0};
@@ -977,7 +1025,7 @@ namespace RISE
 		if(!reader.HeaderBytes(magic,sizeof(magic))||std::memcmp(magic,expected,sizeof(magic))!=0||
 			!reader.HeaderBytes(&version,sizeof(version))||
 				(version!=5u&&version!=6u&&version!=7u&&version!=8u&&version!=9u&&
-					version!=10u&&version!=11u&&version!=12u&&version!=13u)||
+					version!=10u&&version!=11u&&version!=12u&&version!=13u&&version!=14u)||
 			!reader.HeaderBytes(&endian,sizeof(endian))||endian!=0x0102030405060708ull||
 			!reader.HeaderBytes(&payloadBytes,sizeof(payloadBytes))||
 			!reader.HeaderBytes(&checksum,sizeof(checksum))||payloadBytes>64ull*1024ull*1024ull*1024ull||

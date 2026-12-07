@@ -17,6 +17,7 @@
 #include "../Simulation/SimulationGrid.h"
 #include "FireCase.h"
 #include "FireSimulationRecords.h"
+#include "../Simulation/Fire/FireCondensableStream.h"
 #include "../Rendering/FrameStore.h"
 
 #include <algorithm>
@@ -102,8 +103,9 @@ namespace RISE
 			bool ValidateAerosolThermochemistryRecord(
 				const RISECBOR64::Bytes& bytes,
 				const FireSimulationMethaneRecord& fuel,
-				double& minimumK, double& maximumK, std::string& error )
+				double& minimumK, double& maximumK, bool& hasCondensableStream, std::string& error )
 			{
+				hasCondensableStream=false;
 				Value record;
 				if( !RISECBOR64::DecodeCanonical(bytes,record,&error) ||
 					!ExactKeys(record,{"carbon_phase","condensable_stream","record_kind",
@@ -123,9 +125,12 @@ namespace RISE
 				const std::string expectedStatus = isMethane ? "preview_methane_zero_yield" : "preview_gas_zero_condensable";
 				const std::string expectedReason = isMethane ?
 					"methane_has_no_condensable_organic_stream" : "gaseous_fuel_has_no_condensable_organic_stream";
+				const bool isWoodCondensable = (fuel.FuelId() == "wood") && status &&
+					status->GetType()==Value::Text && status->GetText()=="preview_wood_condensable_w2";
 				if( !kind || kind->GetType()!=Value::Text || kind->GetText()!="fire-aerosol-thermochemistry-v1" ||
 					!schema || schema->GetType()!=Value::UnsignedInteger || schema->GetIntegerArgument()!=1u ||
-					!status || status->GetType()!=Value::Text || status->GetText()!=expectedStatus ||
+					!status || status->GetType()!=Value::Text ||
+						(!isWoodCondensable && status->GetText()!=expectedStatus) ||
 					!carbon || !ExactKeys(*carbon,{"common_T_ref_K","interpolation","phase",
 						"source_fuel_record_id","species_id"}) ||
 					!species || species->GetType()!=Value::Text || species->GetText()!="C(gr)" ||
@@ -134,17 +139,45 @@ namespace RISE
 					!interpolation || interpolation->GetType()!=Value::Text ||
 						interpolation->GetText()!="nasa9_piecewise_cp_hs" ||
 					!ReadFinite(commonReference,referenceK) || referenceK!=fuel.ReferenceTemperatureK() ||
-					!condensable || !ExactKeys(*condensable,{"kind","reason"}) ||
-					!condensable->Find("kind") || condensable->Find("kind")->GetType()!=Value::Text ||
-						condensable->Find("kind")->GetText()!="none" ||
-					!condensable->Find("reason") || condensable->Find("reason")->GetType()!=Value::Text ||
-						condensable->Find("reason")->GetText()!=expectedReason ||
+					!condensable ||
 					!ReadFloatArray(domain,limits) || limits[0]!=fuel.TemperatureMinK() ||
 					limits[1]!=fuel.TemperatureMaxK() ||
 					!fuel.CpJPerKGK("C(gr)",referenceK,cp,&error) ||
 					!fuel.SensibleEnthalpyJPerKG("C(gr)",referenceK,sensible,&error) ||
 					!std::isfinite(cp) || cp<=0.0 || !std::isfinite(sensible) ) return Fail(error,
 						"fire sequence aerosol thermochemistry record semantics are invalid");
+				if( isWoodCondensable ) {
+					const FireSim::FireCondensableSurrogateSpec& spec =
+						FireSim::FireCondensableSurrogateSpec::LevoglucosanPreviewV1();
+					double yieldVal=0.0, mwVal=0.0, tSatVal=0.0, pSatVal=0.0, lCvVal=0.0;
+					if( !ExactKeys(*condensable,{"coupling","formula","kind","latent_heat_J_per_kg",
+							"molar_mass_kg_per_kmol","p_sat_ref_Pa","t_sat_ref_K","yield_kg_per_kg_fuel"}) ||
+						!condensable->Find("kind") || condensable->Find("kind")->GetType()!=Value::Text ||
+							condensable->Find("kind")->GetText()!=spec.id ||
+						!condensable->Find("formula") || condensable->Find("formula")->GetType()!=Value::Text ||
+							condensable->Find("formula")->GetText()!=spec.formula ||
+						!condensable->Find("coupling") || condensable->Find("coupling")->GetType()!=Value::Text ||
+							condensable->Find("coupling")->GetText()!="one_way_companion_preview" ||
+						!ReadFinite(condensable->Find("yield_kg_per_kg_fuel"),yieldVal) ||
+							!(yieldVal>0.0) || yieldVal>spec.maxAllowedYieldKGPerKGFuel ||
+						!ReadFinite(condensable->Find("molar_mass_kg_per_kmol"),mwVal) ||
+							mwVal!=spec.molarMassKGPerKMol ||
+						!ReadFinite(condensable->Find("t_sat_ref_K"),tSatVal) ||
+							tSatVal!=spec.tSatRefK ||
+						!ReadFinite(condensable->Find("p_sat_ref_Pa"),pSatVal) ||
+							pSatVal!=spec.pSatRefPa ||
+						!ReadFinite(condensable->Find("latent_heat_J_per_kg"),lCvVal) ||
+							lCvVal!=spec.latentHeatJPerKG )
+						return Fail(error,"fire sequence wood condensable_stream metadata is invalid");
+					hasCondensableStream=true;
+				} else {
+					if( !ExactKeys(*condensable,{"kind","reason"}) ||
+						!condensable->Find("kind") || condensable->Find("kind")->GetType()!=Value::Text ||
+							condensable->Find("kind")->GetText()!="none" ||
+						!condensable->Find("reason") || condensable->Find("reason")->GetType()!=Value::Text ||
+							condensable->Find("reason")->GetText()!=expectedReason )
+						return Fail(error,"fire sequence aerosol thermochemistry record semantics are invalid");
+				}
 				minimumK=limits[0]; maximumK=limits[1]; return true;
 			}
 
@@ -679,12 +712,15 @@ namespace RISE
 			}
 			const double ambientTemperatureK = fuelRecord.ReferenceTemperatureK();
 			double aerosolMinimumK=0.0,aerosolMaximumK=0.0;
+			bool hasCondensableStream=false;
 			if( !ValidateAerosolThermochemistryRecord(
 				embeddedRecords_["aerosol_thermochemistry_record"],fuelRecord,aerosolMinimumK,
-				aerosolMaximumK,error) || !ValidateChemRecord(embeddedRecords_["chem_record"],
+				aerosolMaximumK,hasCondensableStream,error) || !ValidateChemRecord(embeddedRecords_["chem_record"],
 				hasChemChannels_,chemNormalizationIntervalsNM_,error) ) return false;
 			if( hasChemChannels_ && sourceQualification_!="preview_only" ) return Fail(error,
 				"synthetic chemistry fixture cannot qualify a predictive sequence");
+			if( hasCondensableStream && sourceQualification_!="preview_only" ) return Fail(error,
+				"condensable organics preview surrogate cannot qualify a predictive sequence (condensed_organics_ir_unclosed)");
 			if( !ReadFinite(payload->Find("scene_unit_meters"),sceneUnitMeters_) ||
 				sceneUnitMeters_ <= 0.0 ||
 				!ReadFloatArray(payload->Find("scene_translation_m"),sceneTranslation_) ) {
@@ -859,6 +895,9 @@ namespace RISE
 				"fire sequence chem channels are not the required all-or-none triplet");
 			if( anyChem != hasChemChannels_ ) return Fail(error,
 				"fire sequence chem channels do not match the embedded chem record variant");
+			const bool hasCondensedChannel = channelNames.count("condensed") != 0u;
+			if( hasCondensedChannel != hasCondensableStream ) return Fail(error,
+				"fire sequence condensed channel does not match the embedded aerosol condensable_stream variant");
 			const auto channelByName = [this](const char* name) -> const FireSequenceChannelDescriptor* {
 				for( const FireSequenceChannelDescriptor& channel : channels_ )
 					if( channel.name == name ) return &channel;

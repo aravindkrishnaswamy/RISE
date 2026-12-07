@@ -327,6 +327,9 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSequence.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
@@ -1859,6 +1862,9 @@
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h">
       <Filter>Utilities</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h">
+      <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.h">
       <Filter>Simulation\Fire</Filter>

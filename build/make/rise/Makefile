@@ -291,7 +291,7 @@ TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/Utilities/, \
 	OslNoise.o OslVoronoi.o OslColor.o OslMath.o OslVector.o OslShaderNodes.o)
 # M2 track B: the fire run driver moved out of tests/FireSequenceTest.cpp.
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Fire/, \
-	FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
+	FireCondensableStream.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
 # M3a: the cloth solver (strict IEEE arithmetic for reproducible checkpoints and evidence).
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Cloth/, \
 	ClothMaterial.o ClothLinearAlgebra.o ClothModel.o ClothParallel.o ClothContact.o ClothValidation.o ClothSolver.o)
@@ -709,6 +709,9 @@ $(PATHLIBRARY)Utilities/FireProductionForceMac.o : $(PATHLIBRARY)Utilities/FireP
 # M2 track B: the production fire driver moved out of tests/FireSequenceTest.cpp
 # keeps that translation unit's flags exactly (no fast-math, no FP contraction),
 # so its accepted states and frames stay byte-identical.
+$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.o : $(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp
+	@echo "Compiling (strict fire driver): $<"
+	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 $(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.o : $(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp
 	@echo "Compiling (strict fire driver): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@

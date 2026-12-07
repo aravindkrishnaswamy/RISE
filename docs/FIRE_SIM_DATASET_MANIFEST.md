@@ -198,12 +198,12 @@ Per-field ranking (all access-verified by download this session):
   has no license; no RMG bytes or coefficients enter the operational record.
 - **Condensed-organics c_p**: Kabo 2015 measurement 5–370 K — paper
   paywalled but the **raw data is open in the NIST ThermoML archive**
-  (verified, 45 C_p points). **Genuine gap: no measurement above 370 K
-  exists anywhere** — and §3.3's no-extrapolation rule would cap the common
-  certified interval at 370 K and break enthalpy inversion in every flame
-  cell, so the record **must** embed a justified published estimation route
-  (Růžička–Domalski group additivity, open JPCRD) certified in-record as an
-  estimate with bounds.
+  (verified, 45 C_p points extending to 384 K). **Genuine gap: no high-temperature
+  gas-phase measurement above 384 K exists anywhere** — and §3.3's no-extrapolation
+  rule would cap the common certified interval at 384 K and break enthalpy inversion
+  in every flame cell, so any certified/predictive record **must** embed a justified
+  published estimation route (Růžička–Domalski group additivity, open JPCRD)
+  certified in-record as an estimate with bounds.
 - **Wood-volatiles surrogate**: Ritchie et al. 1997 (*Fire Safety Science*
   5:177–188, open) C₃.₄H₆.₂O₂.₅ for Douglas-fir volatiles, with a calculated
   heat of combustion of 12.6 kJ/g (12.0 kJ/g measured in the cone) and the
@@ -218,13 +218,20 @@ Per-field ranking (all access-verified by download this session):
   with this formula's C:H:O ratio cannot go below about 17.9 MJ/kg, so
   matching a measured heat of combustion needs a tar species.
 
-**Owner resolution (2026-08-11)**: the open CEA CH₂-increment route above
-replaces the Burcat pentacosane estimate and closes its low-temperature flag.
-Levoglucosan vapor remains owner-gated and must stay a fail-closed missing
-record with no placeholder values.  The condensed-organics route above 370 K
-also remains owner-gated while the NIST source is unavailable; consumers that
-require either missing record reject, while other fuels may proceed under the
-existing preview label.
+**Owner resolution (2026-08-11; updated 2026-12-06 for Stage W2 `preview_only`):**
+the open CEA CH₂-increment route above replaces the Burcat pentacosane estimate
+and closes its low-temperature flag. For any `predictive_qualified` / certified
+wood record, levoglucosan vapor and high-temperature condensed-organics gas
+thermochemistry remain owner-gated fail-closed missing records with no
+placeholder values (`condensed_organics_ir_unclosed` and the >384 K gas $c_p$
+gap both block `predictive_qualified`). Under the **2026-12-06 Stage W2
+`preview_only` exception**, opt-in `condensable_yield` on `fuel wood` is
+permitted to run a one-way companion levoglucosan ($\text{C}_6\text{H}_{10}\text{O}_5$)
+surrogate (`levoglucosan_clausius_clapeyron_preview_v1`, `one_way_companion_preview`)
+using Oja & Suuberg (1999) crystal II vapor pressure (`386–405 K` fit,
+extrapolated below `386 K`) strictly under `source_qualification = "preview_only"`
+(`FireSequenceManifest` refuses `"predictive_qualified"` whenever a condensable
+stream is present; consumers requiring a predictive record still reject).
 
 ---
 

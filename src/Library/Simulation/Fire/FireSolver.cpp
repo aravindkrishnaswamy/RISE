@@ -103,6 +103,12 @@ bool SootLspPrefactor(const std::string& t)
 bool SootLtbDiameterNM(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>=5.0 && x<=100.0; }
 // The sustained pilot only lengthens the pilot (FireCase::SustainedPilotMaximumMultiplier).
 bool PilotDuration(const std::string& t) { double x; return ParseDouble(t,x) && std::isfinite(x) && x>1.0 && x<=16.0; }
+bool CondensableYield(const std::string& t)
+{
+	if (t=="off" || t=="0") return true;
+	double x;
+	return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.10;
+}
 bool NonNegativeFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>=0.0f; }
 bool UnitFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>0.0f && x<=1.0f; }
 bool ZeroOrOne(const std::string& t) { return t=="0" || t=="1"; }
@@ -174,6 +180,7 @@ const std::vector<OptionSpec>& Options()
 		{"near_wall_wale","RISE_FIRE_NEAR_WALL_WALE",Kind::Flag,0,"",nullptr},
 		{"hyper_vreman","RISE_FIRE_HYPER_VREMAN",Kind::Text,0,"",UnitFloat},
 		{"pilot_duration","RISE_FIRE_PILOT_DURATION",Kind::Text,0,"",PilotDuration},
+		{"condensable_yield","RISE_FIRE_CONDENSABLE_YIELD",Kind::Text,0,"",CondensableYield},
 	};
 	return options;
 }
@@ -691,6 +698,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		} else {
 			value=o.kind==Kind::Flag ? V::Bool(false) : o.kind==Kind::Level ? V::Unsigned(0) : V::String(o.defaultText);
 		}
+		if (std::strcmp(o.parameter,"condensable_yield")==0) {
+			const std::string& txt=value.GetText();
+			double yv=0.0;
+			if (txt=="off" || (!txt.empty() && ParseDouble(txt,yv) && yv==0.0))
+				value=V::String("");
+		}
 		if (std::strcmp(o.parameter,"inert_plume")==0) soot.inertPlume=value.GetBoolean();
 		else if (std::strcmp(o.parameter,"soot_sheet_oxidation")==0) soot.sootSheetOxidation=value.GetBoolean();
 		else if (std::strcmp(o.parameter,"methane_soot_yield")==0) {
@@ -737,6 +750,13 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	sustainedPilot_=!pilotDuration.empty();
 	if (!pilotDuration.empty() && option("inert_plume").GetBoolean())
 		return Fail(error,"pilot_duration has no effect on the inert plume (it has no pilot)");
+	const std::string condYield=option("condensable_yield").GetText();
+	if (!condYield.empty()) {
+		if (fuelId!="wood")
+			return Fail(error,"condensable_yield requires fuel \"wood\"");
+		if (option("inert_plume").GetBoolean())
+			return Fail(error,"condensable_yield has no effect on the inert plume");
+	}
 	const std::string sootLsp=option("soot_lsp_prefactor").GetText();
 	const bool lspActive=!sootLsp.empty() && sootLsp!="off";
 	const std::string sootRadCap=option("soot_radiative_fraction_cap").GetText();
@@ -1292,7 +1312,7 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
-	return parameter=="pilot_duration";
+	return parameter=="pilot_duration" || parameter=="condensable_yield";
 }
 
 bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,

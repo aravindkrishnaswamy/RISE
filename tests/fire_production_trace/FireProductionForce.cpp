@@ -145,7 +145,7 @@ namespace RISEFireProductionTrace
 	{
 		result.Clear();
 		constexpr std::uint64_t RecordBytes=41u;
-		if((version!=12u&&version!=13u)||payloadBytes<RecordBytes||
+		if((version!=12u&&version!=13u&&version!=14u)||payloadBytes<RecordBytes||
 			!lifecycle.acceptedTimeStepHistoryS||
 			(lifecycle.productionState&&lifecycle.acceptedSteps>0u&&
 				(!state.conservativeValues||!state.momentum||!state.velocity)))

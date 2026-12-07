@@ -759,8 +759,8 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 3 && !completed.Find("backend") &&
-		!completed.Find("fuel") && !completed.Find("pilot_duration"),
+		completed.GetMap().size() == schema.parameters.size() - 4 && !completed.Find("backend") &&
+		!completed.Find("fuel") && !completed.Find("pilot_duration") && !completed.Find("condensable_yield"),
 		"completion states every schema parameter but backend/fuel (keyed only when non-default) and keyed-only-when-set options", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
@@ -823,6 +823,12 @@ void TestFire(const fs::path& root)
 	const std::string woodCampfireKey = keyOf(window + "\tfuel\twood\n\tpool_diameter_m\t0.40\n\theat_release_rate_kw\t50\n");
 	Check(!woodCampfireKey.empty() && woodCampfireKey != woodKey && woodCampfireKey.size() == 64,
 		"0.40 m / 50 kW wood campfire scene parses and gets its own key", woodCampfireKey);
+	const std::string woodSmokeKey = keyOf(window + "\tfuel\twood\n\tpool_diameter_m\t0.40\n\theat_release_rate_kw\t50\n\tcondensable_yield\t0.015\n");
+	const std::string woodSmokeOffKey = keyOf(window + "\tfuel\twood\n\tpool_diameter_m\t0.40\n\theat_release_rate_kw\t50\n\tcondensable_yield\toff\n");
+	Check(!woodSmokeKey.empty() && woodSmokeKey != woodCampfireKey && woodSmokeKey.size() == 64 &&
+		woodSmokeOffKey == woodCampfireKey,
+		"Stage W2 wood condensable_yield keys distinctly and condensable_yield off matches Stage W1 wood key",
+		woodSmokeKey + " vs " + woodSmokeOffKey);
 	{
 		WriteText(dir/"wood_defaults.RISEscene", FireScene(window + "\tfuel\twood\n"));
 		Scene wv;
@@ -911,6 +917,11 @@ void TestFire(const fs::path& root)
 		refused("propane_37_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t33\n")) &&
 		refused("wood_37_50", FireScene(window + "\tfuel\twood\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t50.1\n")),
 		"unsupported (fuel, pool_diameter_m, heat_release_rate_kw) pairs are refused at scene load");
+	Check(refused("cond_methane", FireScene(window + "\tcondensable_yield\t0.015\n")) &&
+		refused("cond_propane", FireScene(window + "\tfuel\tpropane\n\tcondensable_yield\t0.015\n")) &&
+		refused("cond_high", FireScene(window + "\tfuel\twood\n\tcondensable_yield\t0.25\n")) &&
+		refused("cond_inert", FireScene(window + "\tfuel\twood\n\tinert_plume\tTRUE\n\tcondensable_yield\t0.015\n")),
+		"condensable_yield is refused at scene load for methane, propane, inert_plume, or out-of-range values");
 	Check(refused("mode", FireScene(window + "\tmode\tturbo\n")), "an unknown mode is refused");
 	Check(refused("backend", FireScene(window + "\tbackend\tgpu\n")), "an unknown backend is refused");
 	Check(refused("fuel", FireScene(window + "\tfuel\tkero\n")), "an unknown fuel is refused");

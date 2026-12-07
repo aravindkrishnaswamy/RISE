@@ -86,8 +86,10 @@ namespace RISE
 	bool ApplyFloorEmissivityOption(FireCase::AuthoredV1& authored);
 	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored);
 	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored);
+	bool ApplyCondensableYieldOption(FireCase::AuthoredV1& authored);
 	RISECBOR64::Bytes AerosolRecord(
-		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1());
+		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1(),
+		double condensableYieldKGPerKGFuel=0.0);
 	RISECBOR64::Bytes SyntheticChemRecord();
 	RISECBOR64::Bytes ManifestBytes( const std::string& firstDigest,
 		const std::string& secondDigest, const char* endPolicy="hold",

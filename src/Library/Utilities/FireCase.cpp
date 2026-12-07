@@ -267,6 +267,58 @@ namespace
 		parsed.sootSelfAbsorption=static_cast<int>(sa->GetIntegerArgument());
 		return true;
 	}
+
+	// Stage W2 companion condensable organics (out of line so absent retains bit-identical
+	// BuildMethaneV1 bytes and case ID for methane, propane, and Stage W1 wood).
+	RISE_FIRECASE_NOINLINE bool DeriveCondensableOrganicsV1(const RISE::FireCase::AuthoredV1& a,
+		const RISE::FireSimulationMethaneRecord& fuel,
+		RISE::FireCase::DerivedV1& d,std::string& error)
+	{
+		if(fuel.FuelId()!="wood") {
+			error="fire case condensable_yield requires fuel \"wood\""; return false;
+		}
+		if(!std::isfinite(a.condensableYield)||!(a.condensableYield>0.0)||
+			a.condensableYield>0.10) {
+			error="fire case condensable_yield must lie in (0, 0.10]"; return false;
+		}
+		d.condensableOrganicsModelVersion="condensable_organics_w2_v1";
+		return true;
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendCondensableOrganicsAuthoredV1(const RISE::FireCase::AuthoredV1& a,
+		Value::Members& members)
+	{
+		members.push_back({"condensable_organics",Value::MapValue({
+			{"surrogate_id",Value::String("levoglucosan_clausius_clapeyron_preview_v1")},
+			{"yield_kg_per_kg_fuel",Value::Float(a.condensableYield)}})});
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendCondensableOrganicsDerivedV1(const RISE::FireCase::DerivedV1& d,
+		Value::Members& members)
+	{
+		members.push_back({"condensable_organics",Value::MapValue({
+			{"coupling",Value::String("one_way_companion_preview")},
+			{"formula",Value::String("C6H10O5")},
+			{"model_version",Value::String(d.condensableOrganicsModelVersion)}})});
+	}
+
+	RISE_FIRECASE_NOINLINE bool ParseCondensableOrganicsAuthoredV1(const Value& cond,
+		RISE::FireCase::AuthoredV1& parsed,std::string& error)
+	{
+		if(!ExactKeys(cond,{"surrogate_id","yield_kg_per_kg_fuel"})) {
+			error="fire case condensable_organics schema is malformed"; return false;
+		}
+		const Value* surrogate=cond.Find("surrogate_id");
+		if(!surrogate || surrogate->GetType()!=Value::Text ||
+			surrogate->GetText()!="levoglucosan_clausius_clapeyron_preview_v1") {
+			error="fire case condensable_organics surrogate_id is unknown"; return false;
+		}
+		if(!ReadFloat(cond.Find("yield_kg_per_kg_fuel"),parsed.condensableYield)) {
+			error="fire case condensable_organics yield is malformed"; return false;
+		}
+		parsed.hasCondensableYield=true;
+		return true;
+	}
 }
 
 // Selects cell centers within the equivalent burner circle, applies zero-mean
@@ -653,6 +705,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasFloorEmissivity&&!DeriveFloorRadiationV1(a,d,error)) return false;
 	if(a.hasPilotDurationMultiplier&&!DeriveSustainedPilotV1(a,d,error)) return false;
 	if(a.hasSootClosure&&!DeriveSootClosureV1(a,d,error)) return false;
+	if(a.hasCondensableYield&&!DeriveCondensableOrganicsV1(a,fuel,d,error)) return false;
 
 	Value::Values knots; for(const EnvelopeKnot& k:envelope) knots.push_back(Value::MapValue({
 		{"time_s",Value::Float(k.timeS)},{"value",Value::Float(k.value)}}));
@@ -688,6 +741,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasFloorEmissivity) AppendFloorAuthoredV1(a,authoredMembers);
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotAuthoredV1(a,authoredMembers);
 	if(a.hasSootClosure) AppendSootClosureAuthoredV1(a,authoredMembers);
+	if(a.hasCondensableYield) AppendCondensableOrganicsAuthoredV1(a,authoredMembers);
 	const Value authored=Value::MapValue(authoredMembers);
 	Value::Members derivedMembers={
 		{"ambient_cp_J_per_kg_K",Value::Float(d.ambientCpJPerKGK)},
@@ -731,6 +785,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasFloorEmissivity) AppendFloorDerivedV1(d,derivedMembers);
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotDerivedV1(derivedMembers);
 	if(a.hasSootClosure) AppendSootClosureDerivedV1(a,d,derivedMembers);
+	if(a.hasCondensableYield) AppendCondensableOrganicsDerivedV1(d,derivedMembers);
 	const Value derived=Value::MapValue(derivedMembers);
 	const Value payload=Value::MapValue({{"authored",authored},{"derived",derived},
 		{"record_kind",Value::String("fire-case-v1")},{"referenced_record_ids",Value::ArrayValue(refs)},
@@ -781,6 +836,7 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	if(authored&&authored->Find("pilot_duration_multiplier_t_ft"))
 		authoredKeys.push_back("pilot_duration_multiplier_t_ft");
 	if(authored&&authored->Find("soot_closure")) authoredKeys.push_back("soot_closure");
+	if(authored&&authored->Find("condensable_organics")) authoredKeys.push_back("condensable_organics");
 	if(!authored || !ExactKeys(*authored,authoredKeys) ||
 		!refs || refs->GetType()!=Value::Array) return Fail(error,
 		"fire case methane authored schema is not exact v1");
@@ -847,6 +903,9 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	}
 	if(const Value* soot=authored->Find("soot_closure")) {
 		if(!ParseSootClosureAuthoredV1(*soot,parsed,error)) return false;
+	}
+	if(const Value* cond=authored->Find("condensable_organics")) {
+		if(!ParseCondensableOrganicsAuthoredV1(*cond,parsed,error)) return false;
 	}
 	const Value* knots=authored->Find("envelope");
 	if(!knots || knots->GetType()!=Value::Array) return Fail(error,

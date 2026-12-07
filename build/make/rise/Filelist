@@ -96,6 +96,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/FireProductionForce.cpp	\
 	$(PATHLIBRARY)Utilities/FireCase.cpp			\
 	$(PATHLIBRARY)Utilities/FireSequence.cpp			\
+	$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp	\
 	$(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunFrames.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunDriver.cpp		\

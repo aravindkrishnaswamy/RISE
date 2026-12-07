@@ -72,6 +72,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Utilities/FireProductionAdvectionUnsupported.cpp"
     "${RISE_LIB}/Utilities/FireCase.cpp"
     "${RISE_LIB}/Utilities/FireSequence.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireCondensableStream.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunCheckpoint.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunFrames.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunDriver.cpp"

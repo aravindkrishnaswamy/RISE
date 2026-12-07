@@ -75,6 +75,10 @@ namespace RISE
 			bool hasSootRadiativeFractionCap=false;
 			double sootRadiativeFractionCap=0.0;
 			int sootSelfAbsorption=0;
+			// Stage W2 companion condensable-organics stream (absent retains historical
+			// canonical bytes and case ID for methane, propane, and Stage W1 wood).
+			bool hasCondensableYield=false;
+			double condensableYield=0.0;
 		};
 
 		//! Deterministically derived r54 physical, grid (nx,ny,nz, cellWidthM in m),
@@ -107,6 +111,8 @@ namespace RISE
 			std::string floorRadiationModelVersion;
 			// Empty unless the case authors a soot closure (v5 LSP+LTB or r273 soot radiation).
 			std::string sootClosureModelVersion;
+			// Empty unless the case authors Stage W2 condensable organics (fuel wood).
+			std::string condensableOrganicsModelVersion;
 		};
 
 		//! Complete canonical fire-case-v1 record with serialized CBOR64 payload/envelope

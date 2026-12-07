@@ -13,6 +13,7 @@
 
 #include "pch.h"
 #include "FireRunFrames.h"
+#include "FireCondensableStream.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireOptics.h"
 #include <algorithm>
@@ -122,17 +123,50 @@ namespace RISE
 		return true;
 	}
 
-	// Canonical CBOR64 record describing the solid C(gr) soot phase for gaseous fuels (zero organic yield).
-	RISECBOR64::Bytes AerosolRecord(const FireSimulationMethaneRecord& fuel)
+	bool ApplyCondensableYieldOption(FireCase::AuthoredV1& authored)
+	{
+		double y=0.0;
+		bool explicitlySet=false;
+		std::string err;
+		if(!ReadCondensableYieldEnvironment(y,explicitlySet,&err))return false;
+		if(y>0.0){
+			authored.hasCondensableYield=true;
+			authored.condensableYield=y;
+		}
+		return true;
+	}
+
+	// Canonical CBOR64 record describing the solid C(gr) soot phase (and optional Stage W2
+	// preview_only levoglucosan condensable organics stream for fuel wood).
+	RISECBOR64::Bytes AerosolRecord(
+		const FireSimulationMethaneRecord& fuel,
+		const double condensableYieldKGPerKGFuel)
 	{
 		RISECBOR64::Bytes bytes; std::string error;
+		const bool hasWoodCondensable = (fuel.FuelId() == "wood") && (condensableYieldKGPerKGFuel > 0.0);
 		const bool isMethane = fuel.FuelId().empty() || fuel.FuelId() == "methane";
 		const char* reason = isMethane
 			? "methane_has_no_condensable_organic_stream"
 			: "gaseous_fuel_has_no_condensable_organic_stream";
-		const char* status = isMethane
-			? "preview_methane_zero_yield"
-			: "preview_gas_zero_condensable";
+		const char* status = hasWoodCondensable
+			? "preview_wood_condensable_w2"
+			: (isMethane ? "preview_methane_zero_yield" : "preview_gas_zero_condensable");
+		const FireCondensableSurrogateSpec& spec = FireCondensableSurrogateSpec::LevoglucosanPreviewV1();
+		const RISECBOR64::Value condensableMap = hasWoodCondensable
+			? RISECBOR64::Value::MapValue({
+				{"coupling",RISECBOR64::Value::String("one_way_companion_preview")},
+				{"formula",RISECBOR64::Value::String(spec.formula)},
+				{"kind",RISECBOR64::Value::String(spec.id)},
+				{"latent_heat_J_per_kg",RISECBOR64::Value::Float(spec.latentHeatJPerKG)},
+				{"molar_mass_kg_per_kmol",RISECBOR64::Value::Float(spec.molarMassKGPerKMol)},
+				{"p_sat_ref_Pa",RISECBOR64::Value::Float(spec.pSatRefPa)},
+				{"t_sat_ref_K",RISECBOR64::Value::Float(spec.tSatRefK)},
+				{"yield_kg_per_kg_fuel",RISECBOR64::Value::Float(condensableYieldKGPerKGFuel)}
+			})
+			: RISECBOR64::Value::MapValue({
+				{"kind",RISECBOR64::Value::String("none")},
+				{"reason",RISECBOR64::Value::String(reason)}
+			});
 		Check(RISECBOR64::Encode(RISECBOR64::Value::MapValue({
 			{"carbon_phase",RISECBOR64::Value::MapValue({
 				{"common_T_ref_K",RISECBOR64::Value::Float(fuel.ReferenceTemperatureK())},
@@ -141,10 +175,7 @@ namespace RISE
 				{"source_fuel_record_id",RISECBOR64::Value::String(fuel.RecordId())},
 				{"species_id",RISECBOR64::Value::String("C(gr)")}
 			})},
-			{"condensable_stream",RISECBOR64::Value::MapValue({
-				{"kind",RISECBOR64::Value::String("none")},
-				{"reason",RISECBOR64::Value::String(reason)}
-			})},
+			{"condensable_stream",condensableMap},
 			{"record_kind",RISECBOR64::Value::String("fire-aerosol-thermochemistry-v1")},
 			{"schema_version",RISECBOR64::Value::Unsigned(1)},
 			{"status",RISECBOR64::Value::String(status)},
@@ -261,7 +292,6 @@ namespace RISE
 			FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes();
 		const RISECBOR64::Bytes transport =
 			FireSimulationTransportRecord::ForFuel(fuelRecord).RecordBytes();
-		const RISECBOR64::Bytes aerosol = AerosolRecord(fuelRecord);
 		const RISECBOR64::Bytes opacity =
 			FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes();
 		const RISECBOR64::Bytes chem = syntheticChem ? SyntheticChemRecord() : ChemNoneRecord();
@@ -287,7 +317,11 @@ namespace RISE
 		// non-production callers never derive the floor case.
 		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(caseAuthored)||
 			!ApplyPilotDurationOption(caseAuthored)||
-			!ApplySootClosureOptions(caseAuthored)))return {};
+			!ApplySootClosureOptions(caseAuthored)||
+			!ApplyCondensableYieldOption(caseAuthored)))return {};
+		const bool hasCondensable=caseAuthored.hasCondensableYield&&caseAuthored.condensableYield>0.0;
+		const RISECBOR64::Bytes aerosol = AerosolRecord(
+			fuelRecord,hasCondensable?caseAuthored.condensableYield:0.0);
 		FireCase::RecordV1 caseRecord;
 		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(thermo),RISECBOR64::SHA256Hex(transport),
 			 RISECBOR64::SHA256Hex(opacity),RISECBOR64::SHA256Hex(optics),
@@ -303,12 +337,15 @@ namespace RISE
 			Channel("reaction","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize),
 			Channel("velocity","vec3_float32","m/s","frozen_material_advection",{0.0,0.0,0.0},scalarDimensions,voxelSize)
 		};
+		if( hasCondensable ) {
+			channels.push_back(Channel("condensed","float32","g/m3","frozen_material_advection",{0.0},scalarDimensions,voxelSize));
+		}
 		if( syntheticChem ) {
 			channels.push_back(Channel("chem_CH","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 			channels.push_back(Channel("chem_C2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 			channels.push_back(Channel("chem_CO2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 		}
-		const bool preview=useProductionOptics || syntheticChem;
+		const bool preview=useProductionOptics || syntheticChem || hasCondensable;
 		Value::Values encodedFrames;
 		std::uint64_t firstFrameIndex=4u,lastFrameIndex=5u;
 		if(sequenceFrames.empty()){
@@ -482,12 +519,14 @@ namespace RISE
 		openvdb::FloatGrid::Ptr carbon = openvdb::FloatGrid::create(0.0f);
 		openvdb::FloatGrid::Ptr temperature = openvdb::FloatGrid::create(300.0f);
 		openvdb::FloatGrid::Ptr reaction = openvdb::FloatGrid::create(0.0f);
+		openvdb::FloatGrid::Ptr condensed = openvdb::FloatGrid::create(0.0f);
 		openvdb::FloatGrid::Ptr chemCH = openvdb::FloatGrid::create(0.0f);
 		openvdb::FloatGrid::Ptr chemC2 = openvdb::FloatGrid::create(0.0f);
 		openvdb::FloatGrid::Ptr chemCO2 = openvdb::FloatGrid::create(0.0f);
 		openvdb::Vec3fGrid::Ptr velocity = openvdb::Vec3fGrid::create(openvdb::Vec3f(0));
 		for( const auto& grid : {openvdb::GridBase::Ptr(carbon),openvdb::GridBase::Ptr(temperature),
-			openvdb::GridBase::Ptr(reaction),openvdb::GridBase::Ptr(chemCH),
+			openvdb::GridBase::Ptr(reaction),openvdb::GridBase::Ptr(condensed),
+			openvdb::GridBase::Ptr(chemCH),
 			openvdb::GridBase::Ptr(chemC2),openvdb::GridBase::Ptr(chemCO2)} ) {
 			grid->setTransform(transform->copy());
 		}
@@ -495,8 +534,10 @@ namespace RISE
 		velocityTransform->postTranslate(openvdb::Vec3d(-voxelSize));
 		velocity->setTransform(velocityTransform);
 		carbon->setName("carbon"); temperature->setName("temperature");
-		reaction->setName("reaction"); velocity->setName("velocity");
+		reaction->setName("reaction"); condensed->setName("condensed"); velocity->setName("velocity");
 		chemCH->setName("chem_CH"); chemC2->setName("chem_C2"); chemCO2->setName("chem_CO2");
+		const bool includeCondensed = solverGrid &&
+			solver.condensed.size() == solver.dimensions[0]*solver.dimensions[1]*solver.dimensions[2];
 		if(solverGrid && solver.temperature.size()==solver.dimensions[0]*solver.dimensions[1]*
 			solver.dimensions[2] && solver.reaction.size()==solver.temperature.size() &&
 			solver.carbon.size()==solver.temperature.size() &&
@@ -512,6 +553,9 @@ namespace RISE
 					carbon->tree().setValueOn(scalar,1000.0f*solver.carbon[index]);
 					temperature->tree().setValueOn(scalar,solver.temperature[index]);
 					reaction->tree().setValueOn(scalar,solver.reaction[index]);
+					if( includeCondensed ) {
+						condensed->tree().setValueOn(scalar,1000.0f*solver.condensed[index]);
+					}
 					const std::array<float,3>& v=solver.velocity[index];
 					velocity->tree().setValueOn(openvdb::Coord(static_cast<int>(x+1),
 						static_cast<int>(y+1),static_cast<int>(z+1)),openvdb::Vec3f(v[0],v[1],v[2]));
@@ -561,6 +605,9 @@ namespace RISE
 		if(mutation)mutation->Mutate(FireLegacyFrameGrids{carbon,temperature,reaction,velocity,
 			chemCH,chemC2,chemCO2});
 		openvdb::GridPtrVec grids{carbon,temperature,reaction,velocity};
+		if( includeCondensed ) {
+			grids.push_back(condensed);
+		}
 		if( includeChem ) {
 			grids.push_back(chemCH); grids.push_back(chemC2); grids.push_back(chemCO2);
 		}
