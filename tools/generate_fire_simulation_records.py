@@ -77,15 +77,44 @@ FORMULAS = {
     "C5H12,n-pentane": {"C": 5.0, "H": 12.0},
     "C6H14,n-hexane": {"C": 6.0, "H": 14.0},
     "C8H18,n-octane": {"C": 8.0, "H": 18.0},
+    "CH3CHO,ethanal": {"C": 2.0, "H": 4.0, "O": 1.0},
+    "HCHO,formaldehy": {"C": 1.0, "H": 2.0, "O": 1.0},
+    "C2H4": {"C": 2.0, "H": 4.0},
+    "H2": {"H": 2.0},
     PENTACOSANE_NAME: {"C": 25.0, "H": 52.0},
 }
 
 METHANE_SPECIES = ("CH4", "O2", "N2", "CO2", "H2O", "CO", "C(gr)")
 PROPANE_SPECIES = ("C3H8", "O2", "N2", "CO2", "H2O", "CO", "C(gr)")
+WOOD_SPECIES = ("WOOD_VOL", "O2", "N2", "CO2", "H2O", "CO", "C(gr)")
+WOOD_VOLATILE_MOLES = (
+    ("CH3CHO,ethanal", 4),
+    ("HCHO,formaldehy", 3),
+    ("CH3OH", 2),
+    ("CO", 5),
+    ("CO2", 3),
+    ("H2O", 4),
+    ("CH4", 2),
+    ("C2H4", 1),
+    ("H2", 1),
+)
+WOOD_CEA_TO_CANTERA = {
+    "CH3CHO,ethanal": "CH3CHO",
+    "HCHO,formaldehy": "CH2O",
+    "CH3OH": "CH3OH",
+    "CO": "CO",
+    "CO2": "CO2",
+    "H2O": "H2O",
+    "CH4": "CH4",
+    "C2H4": "C2H4",
+    "H2": "H2",
+}
 PROPANE_TRANSPORT_NAMES = TRANSPORT_NAMES + ("C3H8",)
 METHANE_ELEMENTS = ("C", "H", "O", "N")
 PROPANE_DEFAULT_LSP_PREFACTOR = 15.0
 PROPANE_DEFAULT_LTB_DIAMETER_NM = 20.0
+WOOD_DEFAULT_LSP_PREFACTOR = 30.0
+WOOD_DEFAULT_LTB_DIAMETER_NM = 20.0
 
 
 def sha256(path: Path) -> str:
@@ -239,6 +268,109 @@ def cantera_transport_table_for(gri_yaml: Path, species_names: tuple[str, ...]) 
 
 def cantera_transport_tables(gri_yaml: Path) -> dict:
     return cantera_transport_table_for(gri_yaml, TRANSPORT_NAMES)
+
+
+def cantera_mixture_transport_table(gri_yaml: Path, label: str,
+                                    mole_fractions: dict[str, float]) -> dict:
+    try:
+        import cantera as ct
+    except ImportError as exc:
+        raise ValueError("source extraction requires Cantera on PYTHONPATH") from exc
+    if ct.__version__ != "3.1.0":
+        raise ValueError(f"source extraction requires Cantera 3.1.0, got {ct.__version__}")
+    gas = ct.Solution(str(gri_yaml))
+    if gas.min_temp != 300.0 or gas.max_temp != 3000.0:
+        raise ValueError(f"pinned GRI phase domain changed to [{gas.min_temp},{gas.max_temp}] K")
+    temperatures = [300.0 + 25.0 * index for index in range(109)]
+    viscosity = []
+    conductivity = []
+    for temperature in temperatures:
+        gas.TPX = temperature, 101325.0, mole_fractions
+        viscosity.append(float(gas.viscosity))
+        conductivity.append(float(gas.thermal_conductivity))
+    return {
+        "cantera_version": ct.__version__,
+        "tables": {
+            label: {
+                "columns": ["temperature_K", "viscosity_Pa_s", "conductivity_W_m_K"],
+                "rows": [[temperatures[i], viscosity[i], conductivity[i]]
+                         for i in range(len(temperatures))],
+                "viscosity_interpolation": tabulated_spectrum(temperatures, viscosity),
+                "conductivity_interpolation": tabulated_spectrum(temperatures, conductivity),
+            }
+        },
+    }
+
+
+def extract_wood_source(thermo: Path, gri_yaml: Path, output: Path) -> None:
+    if "burcat" in str(thermo).lower():
+        raise ValueError("Burcat-derived bytes are license-gated and forbidden")
+    thermo_hash = require_source_digest(thermo, "nasa_cea_thermo")
+    gri_yaml_hash = require_source_digest(gri_yaml, "cantera_gri30_yaml")
+    thermo_lines = thermo.read_text(encoding="ascii").splitlines(keepends=True)
+    components = [parse_thermo(thermo_lines, name) for name, _ in WOOD_VOLATILE_MOLES]
+    by_name = {entry["name"]: entry for entry in components}
+    total_moles = sum(count for _, count in WOOD_VOLATILE_MOLES)
+    mole_fractions_cantera = {
+        WOOD_CEA_TO_CANTERA[name]: count / float(total_moles)
+        for name, count in WOOD_VOLATILE_MOLES
+    }
+    # Combine exact NASA-9 polynomials on the shared [300, 1000] K and [1000, 6000] K intervals.
+    # For an ideal-gas fixed-composition mixture, Cp_mix/R = sum x_k (Cp_k/R) and H_mix/RT = sum x_k (H_k/RT)
+    # are exact linear combinations of the component NASA-9 coefficients.
+    combined_segments = []
+    for seg_index, (t_lo, t_hi) in enumerate(((300.0, 1000.0), (1000.0, 6000.0))):
+        coeffs = [0.0] * 9
+        for name, count in WOOD_VOLATILE_MOLES:
+            weight = count / float(total_moles)
+            seg = by_name[name]["segments"][seg_index]
+            if seg["temperature_min_K"] > t_lo or seg["temperature_max_K"] < t_hi:
+                raise ValueError(f"component {name} does not cover [{t_lo}, {t_hi}] K")
+            for idx in range(9):
+                coeffs[idx] += weight * seg["coefficients"][idx]
+        combined_segments.append({
+            "temperature_min_K": t_lo,
+            "temperature_max_K": t_hi,
+            "coefficients": coeffs,
+        })
+    mw_mix = sum((count / float(total_moles)) * by_name[name]["molecular_weight_kg_per_kmol"]
+                 for name, count in WOOD_VOLATILE_MOLES)
+    hf_mix = sum((count / float(total_moles)) * by_name[name]["formation_enthalpy_J_per_kmol_298p15K"]
+                 for name, count in WOOD_VOLATILE_MOLES)
+    wood_entry = {
+        "name": "WOOD_VOL",
+        "source_header": ("Composite 25-mol dry wood pyrolysis surrogate: " +
+                          ", ".join(f"{count}/{total_moles} {name}" for name, count in WOOD_VOLATILE_MOLES)),
+        "formula": {"C": 1.0, "H": 52.0 / 25.0, "O": 24.0 / 25.0},
+        "molecular_weight_kg_per_kmol": mw_mix,
+        "formation_enthalpy_J_per_kmol_298p15K": hf_mix,
+        "segments": combined_segments,
+    }
+    snapshot = {
+        "schema_version": 1,
+        "source_kind": "fire_sim_wood_open_source_snapshot",
+        "surrogate_composition": {
+            "total_moles": total_moles,
+            "mole_counts": {name: count for name, count in WOOD_VOLATILE_MOLES},
+        },
+        "nasa_cea": {
+            "repository": "https://github.com/nasa/cea",
+            "revision": CEA_REVISION,
+            "license": "Apache-2.0",
+            "thermo_inp_sha256": thermo_hash,
+            "component_thermochemistry": components,
+            "thermochemistry": [wood_entry],
+        },
+        "gri_mech_3": {
+            "cantera_gri30_yaml_sha256": gri_yaml_hash,
+            "cantera_version": "3.1.0",
+            "cantera_source_revision": "v3.1.0",
+            "license": ("Cantera gri30.yaml is BSD-3-Clause; original GRI-Mech "
+                        "transport.dat redistribution terms are not separately stated"),
+            **cantera_mixture_transport_table(gri_yaml, "WOOD_VOL", mole_fractions_cantera),
+        },
+    }
+    output.write_text(json.dumps(snapshot, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def extract_propane_source(thermo: Path, gri_yaml: Path, output: Path) -> None:
@@ -1937,6 +2069,392 @@ def propane_transport_payload(snapshot: dict, propane_source: dict) -> dict:
     return payload
 
 
+def wood_payload(snapshot: dict, wood_source: dict, constants: dict,
+                 constants_sha256: str) -> dict:
+    common_min, common_max, reference = 300.0, 5000.0, 300.0
+    sources = {entry["name"]: entry
+               for entry in snapshot["nasa_cea"]["thermochemistry"]}
+    component_sources = {entry["name"]: entry
+                         for entry in wood_source["nasa_cea"]["component_thermochemistry"]}
+    for entry in wood_source["nasa_cea"]["thermochemistry"]:
+        sources[entry["name"]] = entry
+
+    # Exact rational atomic weights from the pinned NASA CEA reference species.
+    base_weights = {name: fraction(sources[name]["molecular_weight_kg_per_kmol"])
+                    for name in WOOD_SPECIES if name != "WOOD_VOL"}
+    atomic_weights = {
+        "C": base_weights["C(gr)"],
+        "O": base_weights["O2"] / 2,
+        "N": base_weights["N2"] / 2,
+        "H": (base_weights["H2O"] - base_weights["O2"] / 2) / 2,
+    }
+    total_moles = sum(count for _, count in WOOD_VOLATILE_MOLES)
+    fuel_c = sum(Fraction(count, total_moles) * fraction(FORMULAS[name].get("C", 0))
+                 for name, count in WOOD_VOLATILE_MOLES)
+    fuel_h = sum(Fraction(count, total_moles) * fraction(FORMULAS[name].get("H", 0))
+                 for name, count in WOOD_VOLATILE_MOLES)
+    fuel_o = sum(Fraction(count, total_moles) * fraction(FORMULAS[name].get("O", 0))
+                 for name, count in WOOD_VOLATILE_MOLES)
+    wood_formula_exact = {"C": fuel_c, "H": fuel_h, "O": fuel_o}
+    wood_mw_exact = (fuel_c * atomic_weights["C"] +
+                     fuel_h * atomic_weights["H"] +
+                     fuel_o * atomic_weights["O"])
+    if abs(float(wood_mw_exact) - sources["WOOD_VOL"]["molecular_weight_kg_per_kmol"]) > 1.0e-3:
+        raise ValueError("WOOD_VOL molecular weight differs from exact atomic weights")
+    wood_hf_exact = sum(
+        Fraction(count, total_moles) *
+        fraction(component_sources[name]["formation_enthalpy_J_per_kmol_298p15K"])
+        for name, count in WOOD_VOLATILE_MOLES
+    )
+    wood_source_exact = dict(sources["WOOD_VOL"])
+    wood_source_exact["molecular_weight_kg_per_kmol"] = float(wood_mw_exact)
+    wood_source_exact["formation_enthalpy_J_per_kmol_298p15K"] = float(wood_hf_exact)
+    sources["WOOD_VOL"] = wood_source_exact
+
+    species = [clipped_thermo_species(sources[name], common_min, common_max,
+                                      reference)
+               for name in WOOD_SPECIES]
+    molecular_weights = dict(base_weights)
+    molecular_weights["WOOD_VOL"] = wood_mw_exact
+    hf = {name: fraction(sources[name]["formation_enthalpy_J_per_kmol_298p15K"])
+          for name in WOOD_SPECIES if name != "WOOD_VOL"}
+    hf["WOOD_VOL"] = wood_hf_exact
+    for encoded_species, name in zip(species, WOOD_SPECIES):
+        encoded_species["molecular_weight_kg_per_kmol"]["value"] = float(molecular_weights[name])
+        encoded_species["molecular_weight_kg_per_kmol"]["exact_rational"] = rational(
+            molecular_weights[name])
+        encoded_species["formation_enthalpy_J_per_kmol_298p15K"]["value"] = float(hf[name])
+        encoded_species["formation_enthalpy_J_per_kmol_298p15K"]["exact_rational"] = rational(
+            hf[name])
+
+    formulas_exact = {
+        name: ({k: fraction(v) for k, v in FORMULAS[name].items()}
+               if name != "WOOD_VOL" else wood_formula_exact)
+        for name in WOOD_SPECIES
+    }
+    for name in WOOD_SPECIES:
+        formula_weight = sum(atomic_weights[element] * count
+                             for element, count in formulas_exact[name].items())
+        if formula_weight != molecular_weights[name]:
+            raise ValueError(f"NASA formula arithmetic does not reproduce W for {name}")
+    element_matrix = [[atomic_weights[element] * formulas_exact[name].get(element, Fraction(0)) /
+                       molecular_weights[name] for name in WOOD_SPECIES]
+                      for element in METHANE_ELEMENTS]
+
+    ambient_moles = {"O2": Fraction(21, 100), "N2": Fraction(79, 100)}
+    ambient_mass_total = sum(ambient_moles[name] * molecular_weights[name]
+                             for name in ambient_moles)
+    ambient_mass = [ambient_moles.get(name, Fraction(0)) * molecular_weights[name] /
+                    ambient_mass_total for name in WOOD_SPECIES]
+    injected_mass = [Fraction(int(name == "WOOD_VOL")) for name in WOOD_SPECIES]
+    ambient_elements = [sum(element_matrix[row][column] * ambient_mass[column]
+                            for column in range(len(WOOD_SPECIES)))
+                        for row in range(len(METHANE_ELEMENTS))]
+    injected_elements = [sum(element_matrix[row][column] * injected_mass[column]
+                             for column in range(len(WOOD_SPECIES)))
+                         for row in range(len(METHANE_ELEMENTS))]
+
+    nu_co2 = fuel_c
+    nu_h2o = fuel_h / 2
+    nu_o2 = fuel_c + fuel_h / 4 - fuel_o / 2
+    if nu_o2 <= 0:
+        raise ValueError("wood volatile formula has non-positive stoichiometric oxygen")
+    reaction_enthalpy = nu_co2 * hf["CO2"] + nu_h2o * hf["H2O"] - hf["WOOD_VOL"]
+    if reaction_enthalpy >= 0:
+        raise ValueError("wood volatile formation enthalpies do not yield exothermic combustion")
+    lhv = -reaction_enthalpy / molecular_weights["WOOD_VOL"]
+    stoichiometric_oxygen = nu_o2 * molecular_weights["O2"] / molecular_weights["WOOD_VOL"]
+    product_co2 = nu_co2 * molecular_weights["CO2"] / molecular_weights["WOOD_VOL"]
+    product_h2o = nu_h2o * molecular_weights["H2O"] / molecular_weights["WOOD_VOL"]
+    soot_oxygen = molecular_weights["O2"] / molecular_weights["C(gr)"]
+    soot_product_co2 = molecular_weights["CO2"] / molecular_weights["C(gr)"]
+    soot_heat = -(hf["CO2"] - hf["C(gr)"] - hf["O2"]) / molecular_weights["C(gr)"]
+    if Fraction(1) + stoichiometric_oxygen != product_co2 + product_h2o:
+        raise ValueError("wood primary reaction mass balance failed")
+    lsp_form_heat = (soot_oxygen / stoichiometric_oxygen) * lhv - soot_heat
+    if lsp_form_heat < 0:
+        raise ValueError("wood O2-free soot formation heat guard failed")
+    reaction_delta = [Fraction(-1), -stoichiometric_oxygen, Fraction(0),
+                      product_co2, product_h2o, Fraction(0), Fraction(0)]
+    soot_oxidation_delta = [Fraction(0), -soot_oxygen, Fraction(0),
+                            soot_product_co2, Fraction(0), Fraction(0), Fraction(-1)]
+    for direction in (reaction_delta, soot_oxidation_delta):
+        for row in range(len(METHANE_ELEMENTS)):
+            if sum(element_matrix[row][column] * direction[column]
+                   for column in range(len(WOOD_SPECIES))) != 0:
+                raise ValueError("wood physical direction element balance failed")
+        if sum(direction, Fraction(0)) != 0:
+            raise ValueError("wood physical direction mass balance failed")
+
+    state_order = ["rho_tot_Z"] + [f"q:{name}" for name in WOOD_SPECIES]
+    full_reconstruction = [[-(injected_elements[row] - ambient_elements[row])] +
+                           [element_matrix[row][column] - ambient_elements[row]
+                            for column in range(len(WOOD_SPECIES))]
+                           for row in range(len(METHANE_ELEMENTS))]
+    physical_directions = [
+        {"name": "injected_minus_ambient_stream",
+         "state_delta": [Fraction(1)] +
+                        [injected_mass[index] - ambient_mass[index]
+                         for index in range(len(WOOD_SPECIES))]},
+        {"name": "primary_combustion",
+         "state_delta": [Fraction(0)] + reaction_delta},
+        {"name": "withheld_soot_complete_oxidation",
+         "state_delta": [Fraction(0)] + soot_oxidation_delta},
+    ]
+    verify_exact_physical_directions(full_reconstruction, physical_directions)
+    reconstruction, reconstruction_rows = maximal_independent_rows(
+        full_reconstruction, list(METHANE_ELEMENTS))
+    if reconstruction_rows != ["C", "H", "O"]:
+        raise ValueError("wood canonical independent element row set changed")
+
+    flux_projection = reconstruction + [[Fraction(0)] +
+                                        [Fraction(1)] * len(WOOD_SPECIES)]
+    reconstruction_certificate = nullspace_certificate(
+        "conservative_reconstruction_v1", reconstruction_rows, state_order,
+        reconstruction)
+    flux_certificate = nullspace_certificate(
+        "nonadvective_flux_projection_v1",
+        reconstruction_rows + ["sum_constituent_flux"], state_order,
+        flux_projection)
+
+    feasibility_certificate = accepted_state_feasibility_certificate()
+    validate_accepted_state_feasibility_certificate(feasibility_certificate)
+
+    constant_values = constants["values"]
+    autoignition = measured_or_config_envelope(constant_values["T_AIT"])
+    injected_temp = measured_or_config_envelope(constant_values["T_inj"])
+    oxidation = measured_or_config_envelope(constant_values["T_ox"])
+    oxidation["uncertainty"]["basis"] = oxidation["uncertainty"]["note"]
+    radiative_fraction = measured_or_config_envelope(constant_values["chi_r"])
+    radiative_fraction["override_policy"] = (
+        "case_record_whole_record_override_with_case_record_id")
+    soot_yield = measured_or_config_envelope(constant_values["y_s"])
+    pilot_source = constant_values["T_pilot"]
+    pilot_gate = {
+        "value": float(pilot_source["value"]),
+        "unit": pilot_source["unit"],
+        "uncertainty": dict(pilot_source["uncertainty"]),
+        "applicability": pilot_source["applicability"],
+        "model_basis": {
+            "kind": "design_gate_not_measured_property",
+            "design_locator": pilot_source["provenance"]["locator"],
+            "structural_requirement": pilot_source["provenance"][
+                "structural_requirement"],
+        },
+    }
+    if not (pilot_gate["value"] < autoignition["value"] and
+            reference <= injected_temp["value"] < autoignition["value"]):
+        raise ValueError("wood T_pilot/T_inj must be strictly below T_AIT")
+    combined_source_sha = hashlib.sha256(encode({
+        "base": snapshot,
+        "wood": wood_source,
+    })).hexdigest()
+    return {
+        "schema_version": 1,
+        "version": "1.0.0-preview.1",
+        "record_kind": "fire_sim_fuel_closure",
+        "fuel_id": "wood",
+        "record_name": "fire-sim-wood-physical-v1",
+        "record_status": "preview_only",
+        "record_class": "physical_fuel_preset",
+        "provenance_schema": "fire-optics-canonical-provenance-schema-v1",
+        "source_snapshot_sha256": combined_source_sha,
+        "operational_constants_source": {
+            "record_name": constants["record_name"],
+            "source_file_sha256": constants_sha256,
+            "design_revision": 52,
+        },
+        "common_temperature_domain_K": [common_min, common_max],
+        "reference_temperature_K": exact(reference, "FIRE_SMOKE_DESIGN.md SS3.3", "all species"),
+        "thermodynamic_pressure_Pa": exact(101325.0, "FIRE_SMOKE_DESIGN.md SS3.2", "open-domain wood fire"),
+        "species_order": list(WOOD_SPECIES),
+        "element_order": list(METHANE_ELEMENTS),
+        "atomic_weights_kg_per_kmol": {key: rational(value)
+                                        for key, value in atomic_weights.items()},
+        "physical_kernel_consistency": {
+            "certificate_version": "physical_kernel_consistency_v1",
+            "atomic_weight_source": {
+                "kind": "pinned_nasa_formula_weight_exact_rational_v1",
+                "source_snapshot_sha256": combined_source_sha,
+                "values_kg_per_kmol": {key: rational(value)
+                                        for key, value in atomic_weights.items()},
+            },
+            "stored_independent_constraint_rows": reconstruction_rows,
+            "symbolic_derived_constraints": {
+                "omitted_element_row": "N=-(C+H+O)",
+                "mass": "sum_element_mass_fractions=1",
+                "b_of_Z": "b(Z)=b_ambient+Z*(b_injected-b_ambient)",
+            },
+            "physical_directions": [{
+                "name": direction["name"],
+                "state_delta": [rational(value) for value in direction["state_delta"]],
+                "exact_A_Q_residual": [rational(Fraction(0))
+                                         for _ in full_reconstruction],
+            } for direction in physical_directions],
+        },
+        "accepted_state_feasibility_envelope": feasibility_certificate,
+        "element_mass_fraction_matrix": rational_matrix(element_matrix),
+        "species": species,
+        "ambient_state": {
+            "temperature_K": exact(reference, "FIRE_SMOKE_DESIGN.md SS3.9 case declaration", "wood fire"),
+            "mole_fractions": {name: rational(ambient_moles.get(name, Fraction(0)))
+                               for name in WOOD_SPECIES},
+            "mass_fractions": [rational(value) for value in ambient_mass],
+            "element_mass_fractions": [rational(value) for value in ambient_elements],
+        },
+        "injected_fuel_state": {
+            "temperature_K": injected_temp,
+            "mass_fractions": [rational(value) for value in injected_mass],
+            "element_mass_fractions": [rational(value) for value in injected_elements],
+        },
+        "fuel_formula": {
+            "C": rational(fuel_c),
+            "H": rational(fuel_h),
+            "O": rational(fuel_o),
+        },
+        "lower_heating_value_J_per_kg": {
+            "value": float(lhv),
+            "exact_rational": rational(lhv),
+            "derivation": "-(1*hf_CO2+(26/25)*hf_H2O-hf_WOOD_VOL)/W_WOOD_VOL; exact 25-mol NASA CEA composite",
+            "provenance": provenance(
+                f"NASA CEA {CEA_REVISION} data/thermo.inp formation enthalpies (9-species wood volatile surrogate)",
+                "https://github.com/nasa/cea"),
+        },
+        "primary_reaction": {
+            "equation": "WOOD_VOL+(26/25)O2->CO2+(26/25)H2O",
+            "stoichiometric_oxygen_kg_per_kg_fuel": rational(stoichiometric_oxygen),
+            "product_coefficients_kg_per_kg_fuel": {
+                "CO2": rational(product_co2), "H2O": rational(product_h2o),
+                "CO": rational(Fraction(0)), "C(gr)": rational(Fraction(0)),
+            },
+            "constituent_delta_kg_per_kg_fuel": [rational(value) for value in reaction_delta],
+            "reaction_enthalpy_J_per_kmol": rational(reaction_enthalpy),
+            "gross_soot_yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "condensable_yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "effective_stoichiometric_oxygen_kg_per_kg_fuel": rational(stoichiometric_oxygen),
+            "effective_heat_release_J_per_kg_fuel": rational(lhv),
+            "admissibility_proof": {
+                "all_product_coefficients_nonnegative": True,
+                "gross_soot_yield_nonnegative": True,
+                "condensable_yield_nonnegative": True,
+                "effective_stoichiometric_oxygen_positive": True,
+                "effective_heat_release_positive": True,
+                "exact_mass_residual": rational(Fraction(0)),
+                "exact_element_residuals": [rational(Fraction(0))
+                                            for _ in METHANE_ELEMENTS],
+            },
+        },
+        "soot_oxidation": {
+            "equation": "C(gr)+O2->CO2",
+            "oxygen_kg_per_kg_carbon": rational(soot_oxygen),
+            "co2_kg_per_kg_carbon": rational(soot_product_co2),
+            "heat_release_J_per_kg_carbon": rational(soot_heat),
+            "exact_mass_residual": rational(Fraction(1) + soot_oxygen - soot_product_co2),
+            "activation_temperature_K": oxidation,
+        },
+        "soot_lsp_defaults": {
+            "default_prefactor_m3_per_kg_s": WOOD_DEFAULT_LSP_PREFACTOR,
+            "default_ltb_diameter_nm": WOOD_DEFAULT_LTB_DIAMETER_NM,
+        },
+        "ignition_gate": {
+            "pilot_temperature_K": pilot_gate,
+            "autoignition_temperature_K": autoignition,
+        },
+        "gross_soot_yield_kg_per_kg_fuel": soot_yield,
+        "radiative_fraction_default": radiative_fraction,
+        "soot_density_reference": {
+            "optics_preset_record_name": PREDICTIVE_FIRE_OPTICS_RECORD_NAME,
+            "optics_preset_record_id": PREDICTIVE_FIRE_OPTICS_RECORD_SHA256,
+            "component_record_name": SOOT_DENSITY_COMPONENT_RECORD_NAME,
+            "field_path": "effective_absorption.pinned_density_g_cm3",
+            "conversion": "kg_per_m3=1000*g_per_cm3",
+        },
+        "conservative_reconstruction_v1": reconstruction_certificate,
+        "nonadvective_flux_projection_v1": flux_certificate,
+        "condensable_stream": {
+            "kind": "none",
+            "yield_kg_per_kg_fuel": rational(Fraction(0)),
+            "owner_gated_thermochemistry_required": False,
+        },
+        "predictive_blockers": [
+            "thermochemistry_source_fit_uncertainties_unpublished",
+            "wood_surrogate_volatile_composition_not_measured_single_species",
+            "wood_condensable_organics_stream_omitted_stage_w1",
+            "wood_chem_radiant_source_record_not_present",
+        ],
+    }
+
+
+def wood_transport_payload(snapshot: dict, wood_source: dict) -> dict:
+    payload = transport_payload(snapshot)
+    combined_source_sha = hashlib.sha256(encode({
+        "base": snapshot,
+        "wood": wood_source,
+    })).hexdigest()
+    source = wood_source["gri_mech_3"]["tables"]["WOOD_VOL"]
+    source_citation = ("Cantera 3.1.0 gri30.yaml GRI-Mech transport parameters "
+                       "evaluated by its mixture-averaged multicomponent implementation "
+                       "for the 9-species 25-mol dry wood volatile surrogate")
+    payload["record_name"] = "fire-sim-transport-wood-v1"
+    payload["source_snapshot_sha256"] = combined_source_sha
+    payload["species"] = list(payload["species"]) + [{
+        "species_id": "WOOD_VOL",
+        "viscosity_model": {
+            "kind": "pchip_monotone_c1_v1",
+            "columns": source["columns"],
+            "rows": source["rows"],
+            "interpolation": source["viscosity_interpolation"],
+            "value_column": 1,
+            "table_metadata": {"uncertainty": {"kind": "computed_range_from_input_sensitivity", "magnitude": [0.0, 0.0],
+                                               "basis": "deterministic evaluation of the pinned GRI/Cantera parameters; physical source-fit uncertainty is not published",
+                                               "scope": "binary64 evaluation and tabulation only"},
+                               "provenance": provenance(source_citation,
+                                   "http://combustion.berkeley.edu/gri-mech/version30/files30/transport.dat"),
+                               "applicability": "dilute gas wood volatile surrogate",
+                               "out_of_domain_policy": "reject"},
+        },
+        "conductivity_model": {
+            "kind": "pchip_monotone_c1_v1",
+            "columns": source["columns"],
+            "rows": source["rows"],
+            "interpolation": source["conductivity_interpolation"],
+            "value_column": 2,
+            "table_metadata": {"uncertainty": {"kind": "computed_range_from_input_sensitivity", "magnitude": [0.0, 0.0],
+                                               "basis": "deterministic evaluation of the pinned GRI/Cantera parameters; physical source-fit uncertainty is not published",
+                                               "scope": "binary64 evaluation and tabulation only"},
+                               "provenance": provenance(source_citation,
+                                   "http://combustion.berkeley.edu/gri-mech/version30/files30/transport.dat"),
+                               "applicability": "dilute gas wood volatile surrogate",
+                               "out_of_domain_policy": "reject"},
+        },
+    }]
+    return payload
+
+
+def generate_wood(snapshot_path: Path, wood_source_path: Path,
+                  wood_constants_path: Path) -> str:
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    snapshot_id = hashlib.sha256(encode(snapshot)).hexdigest()
+    if snapshot_id != EXPECTED_SOURCE_SNAPSHOT_SHA256:
+        raise ValueError(
+            f"open-source snapshot identity mismatch: expected "
+            f"{EXPECTED_SOURCE_SNAPSHOT_SHA256}, got {snapshot_id}"
+        )
+    wood_source = json.loads(wood_source_path.read_text(encoding="utf-8"))
+    wood_constants = json.loads(wood_constants_path.read_text(encoding="utf-8"))
+    constants_sha256 = sha256(wood_constants_path)
+    if "burcat" in json.dumps(wood_source).lower() or "hitemp" in json.dumps(wood_source).lower():
+        raise ValueError("license-gated Burcat/HITEMP bytes are forbidden in this generator")
+    wood = encode(wood_payload(snapshot, wood_source, wood_constants, constants_sha256))
+    transport = encode(wood_transport_payload(snapshot, wood_source))
+    target = io.StringIO(newline="\n")
+    target.write("// Generated from docs/data/source_pulls/fire_sim_open_sources_v1.json and "
+                 "docs/data/source_pulls/fire_sim_wood_source_v1.json.\n\n")
+    emit_array(target, "kFireSimWoodPhysicalV1", wood)
+    emit_array(target, "kFireSimTransportWoodV1", transport)
+    return target.getvalue()
+
+
 def generate_propane(snapshot_path: Path, propane_source_path: Path,
                      propane_constants_path: Path) -> str:
     snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
@@ -1989,6 +2507,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--extract-sources", action="store_true")
     parser.add_argument("--extract-propane-source", action="store_true")
+    parser.add_argument("--extract-wood-source", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--thermo", type=Path)
     parser.add_argument("--transport", type=Path)
@@ -2005,6 +2524,8 @@ def main() -> None:
     parser.add_argument("--methane-constants", type=Path)
     parser.add_argument("--propane-source", type=Path)
     parser.add_argument("--propane-constants", type=Path)
+    parser.add_argument("--wood-source", type=Path)
+    parser.add_argument("--wood-constants", type=Path)
     parser.add_argument("source_snapshot", type=Path)
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
@@ -2013,6 +2534,11 @@ def main() -> None:
         if not args.thermo or not args.gri_yaml:
             parser.error("--extract-propane-source requires --thermo and --gri-yaml")
         extract_propane_source(args.thermo, args.gri_yaml, args.source_snapshot)
+        return
+    if args.extract_wood_source:
+        if not args.thermo or not args.gri_yaml:
+            parser.error("--extract-wood-source requires --thermo and --gri-yaml")
+        extract_wood_source(args.thermo, args.gri_yaml, args.source_snapshot)
         return
     if args.extract_sources:
         if (not args.thermo or not args.transport or not args.thermoml or
@@ -2032,6 +2558,10 @@ def main() -> None:
         if not args.propane_source or not args.propane_constants:
             parser.error("--propane-source and --propane-constants must be supplied together")
         generated = generate_propane(args.source_snapshot, args.propane_source, args.propane_constants)
+    elif args.wood_source or args.wood_constants:
+        if not args.wood_source or not args.wood_constants:
+            parser.error("--wood-source and --wood-constants must be supplied together")
+        generated = generate_wood(args.source_snapshot, args.wood_source, args.wood_constants)
     else:
         if not args.methane_constants:
             parser.error("--methane-constants is required for physical methane generation")

@@ -709,6 +709,30 @@ void CPUOnly(const fs::path& root)
 		Check(!pAsMethane && pAsPropane && loaded.fuelId == "propane" && !mAsPropane,
 			"LoadMethaneRunCheckpoint refuses cross-fuel checkpoints (default methane rejects propane; propane rejects methane)",
 			ckErr);
+		// Stage W1 wood (WOOD_VOL, T_inj = 623.15 K) CPU stop/resume bit-identity + cross-fuel refusal.
+		std::string wa, wr, badWoodRestore;
+		const int wRun = SolverRun(root/"wood_w2", kTier, true, true, kEnd, steps, 1, "-",
+			{"RISE_FIRE_WORKERS=2", "RISE_M8B_FUEL=wood"}, wa);
+		fs::create_directories(root/"wood_resume");
+		fs::copy(root/"wood_w2"/"legacy", root/"wood_resume"/"legacy", fs::copy_options::recursive);
+		const int wResumed = SolverRun(root/"wood_resume", kTier, true, true, kEnd, steps - 1, 0,
+			(root/"wood_w2"/"checkpoint.bin").string(), {"RISE_FIRE_WORKERS=4", "RISE_M8B_FUEL=wood"}, wr);
+		const State sw = Load(root/"wood_w2"/"state.txt"), swr = Load(root/"wood_resume"/"state.txt");
+		double woodMaxT = 0.0;
+		for (const auto& cell : sw.cells) woodMaxT = std::max(woodMaxT, cell[9]);
+		Check(wRun == 0 && wResumed == 0 && SameBits(sw, swr) && woodMaxT > 300.0 && woodMaxT < 700.0,
+			"wood CPU stop/resume reproduces step 2 bit for bit with hot pyrolysis T_inj=623.15 K (4 workers after 2)",
+			wa + wr);
+		fs::create_directories(root/"cross_w_from_m");
+		fs::copy(root/"w1"/"legacy", root/"cross_w_from_m"/"legacy", fs::copy_options::recursive);
+		const int wFromM = SolverRun(root/"cross_w_from_m", kTier, true, true, kEnd, 1, 0,
+			(root/"w1"/"checkpoint.bin").string(), {"RISE_FIRE_WORKERS=2", "RISE_M8B_FUEL=wood"}, badWoodRestore);
+		const bool wAsMethane = FireRun::LoadMethaneRunCheckpoint(root/"wood_w2"/"fire.checkpoint", loaded, ckErr);
+		const bool wAsWood = FireRun::LoadMethaneRunCheckpoint(root/"wood_w2"/"fire.checkpoint", loaded, ckErr, "wood");
+		Check(wFromM != 0 && badWoodRestore.find("ERROR restore") != std::string::npos &&
+			!wAsMethane && wAsWood && loaded.fuelId == "wood",
+			"wood cross-fuel checkpoints are refused by FireSolver::Restore and LoadMethaneRunCheckpoint",
+			badWoodRestore + ckErr);
 	}
 	// Physical sanity: finite, positive densities, ambient far field, fuel entering at the burner,
 	// the gas warming near it and moving up.
@@ -1024,8 +1048,9 @@ int main(int argc, char** argv)
 				// pilot_duration 16 (a different, SYNTHETIC_NON_PREDICTIVE case): both backends take it and
 				// agree over the first steps. Its sustained phase (past 2.106 s) is far beyond this test.
 				if (!curve) Agreement(root/"pilot", 3, true, {"RISE_M8B_PILOT_DURATION=16"}, false);
-				// Multi-fuel propane (C3H8): both Metal and CPU backends run it and agree to binary32 rounding.
+				// Multi-fuel propane (C3H8) & wood (WOOD_VOL, T_inj=623.15 K): both Metal and CPU agree to binary32 rounding.
 				if (!curve) Agreement(root/"propane", 3, true, {"RISE_M8B_FUEL=propane"}, false);
+				if (!curve) Agreement(root/"wood", 3, true, {"RISE_M8B_FUEL=wood"}, false);
 			}
 		}
 	} catch (const std::exception& e) {

@@ -87,7 +87,7 @@ namespace RISE
 	{
 		auto close=[&](MethaneCellState& state,const std::vector<double>& mass,
 			const bool tagged){
-			state=MethaneCellState();state.temperatureK=300.0;double inverseWeight=0.0;
+			state=MethaneCellState();state.temperatureK=tagged?fuel.InjectedTemperatureK():fuel.ReferenceTemperatureK();double inverseWeight=0.0;
 			for(std::size_t species=0u;species<MethaneSpeciesCount;++species){
 				state.constituent[species]=mass[species];
 				if(species<MethaneCarbon){const FireThermochemistrySpecies* record=
@@ -2076,8 +2076,8 @@ namespace RISE
 		config.periodicBoundaries=false;
 		config.retainStageDiagnostics=RetainOracleMomentumOperands(persistence.productionMetal,
 			oracleComposition,std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")!=nullptr);
-		config.injectedTemperatureK=300.0;
-		MethaneCellState ambient; ambient.temperatureK=300.0;
+		config.injectedTemperatureK=fuel.InjectedTemperatureK();
+		MethaneCellState ambient; ambient.temperatureK=fuel.ReferenceTemperatureK();
 		for(std::size_t i=0;i<MethaneSpeciesCount;++i)
 			ambient.constituent[i]=fuel.AmbientMassFractions()[i];
 		double ambientInvW=0.0;
@@ -2092,7 +2092,7 @@ namespace RISE
 		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(ambient,fuel),
 			ambient.temperatureK,ambient.sensibleEnergyJPerM3,&error),
 			"capstone ambient state closes thermochemistry");
-		MethaneCellState injected; injected.temperatureK=300.0;
+		MethaneCellState injected; injected.temperatureK=fuel.InjectedTemperatureK();
 		for(std::size_t i=0;i<MethaneSpeciesCount;++i)
 			injected.constituent[i]=fuel.InjectedMassFractions()[i];
 		double injectedInvW=0.0;

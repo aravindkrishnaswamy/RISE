@@ -941,7 +941,7 @@ int main()
 	Check(FireSimulationMethaneRecord::FindPhysicalFuelById("") == &methane &&
 		FireSimulationMethaneRecord::FindPhysicalFuelById("methane") == &methane &&
 		FireSimulationMethaneRecord::FindPhysicalFuelById("propane") == &propane &&
-		FireSimulationMethaneRecord::FindPhysicalFuelById("wood") == nullptr &&
+		FireSimulationMethaneRecord::FindPhysicalFuelById("kerosene") == nullptr &&
 		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId("") == &methane &&
 		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(methane.RecordId()) == &methane &&
 		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(propane.RecordId()) == &propane &&
@@ -975,6 +975,50 @@ int main()
 		propane.SensibleEnthalpiesBySpeciesOrderJPerKG(1500.0, propaneEnth1500.data(), 7) &&
 		propaneEnth1500[0] > 3.0e6,
 		"propane species-order sensible enthalpy evaluation succeeds across temperature range");
+
+	// Stage W1 dry flaming wood volatiles surrogate (WOOD_VOL) physical & transport records.
+	const FireSimulationMethaneRecord& wood = FireSimulationMethaneRecord::PhysicalWoodV1();
+	Check(wood.IsValid() && wood.FuelId() == "wood" &&
+		wood.FuelSpeciesName() == "WOOD_VOL" && wood.SpeciesOrder().size() == 7 &&
+		wood.SpeciesOrder()[0] == "WOOD_VOL" &&
+		wood.RecordId() != methane.RecordId() && wood.RecordId() != propane.RecordId() &&
+		FireSimulationMethaneRecord::FindPhysicalFuelById("wood") == &wood &&
+		FireSimulationMethaneRecord::FindPhysicalFuelByRecordId(wood.RecordId()) == &wood,
+		"physical wood record loads with distinct canonical ID and WOOD_VOL species order");
+	Check(nearVal(wood.LowerHeatingValueJPerKG(), 16.202e6, 1.0e4) &&
+		nearVal(wood.StoichiometricOxygenKGPerKGFuel(), 1.1294, 5.0e-4) &&
+		nearVal(wood.InjectedTemperatureK(), 623.15, 1.0e-9) &&
+		nearVal(methane.InjectedTemperatureK(), 300.0, 1.0e-9) &&
+		nearVal(propane.InjectedTemperatureK(), 300.0, 1.0e-9) &&
+		wood.SootLspFormationHeatJPerKGCarbon() > 5.0e6 &&
+		nearVal(wood.DefaultRadiativeFraction(), 0.20, 1.0e-9) &&
+		nearVal(wood.DefaultSootLspPrefactorM3PerKGS(), 30.0, 1.0e-9) &&
+		nearVal(wood.DefaultSootLtbDiameterNM(), 20.0, 1.0e-9),
+		"wood LHV (16.20 MJ/kg), stoichiometry, T_inj (623.15 K), positive O2-free formation heat (+5.46 MJ/kg C), and defaults match pinned sources");
+	FireSimulationMethaneRecord reloadedWood;
+	Check(reloadedWood.LoadCanonicalRecord(wood.RecordBytes()) &&
+		reloadedWood.RecordId() == wood.RecordId() &&
+		reloadedWood.FuelId() == "wood" &&
+		reloadedWood.InjectedTemperatureK() == 623.15,
+		"wood physical record round-trips through LoadCanonicalRecord");
+	const FireSimulationTransportRecord& woodTransport = FireSimulationTransportRecord::OpenWoodV1();
+	Check(woodTransport.IsValid() &&
+		woodTransport.RecordId() != transport.RecordId() &&
+		woodTransport.RecordId() != propaneTransport.RecordId() &&
+		&FireSimulationTransportRecord::ForFuel(wood) == &woodTransport &&
+		woodTransport.FindSpecies("WOOD_VOL") != nullptr,
+		"wood transport record loads with WOOD_VOL curves and dispatches cleanly via ForFuel");
+	double woodMu300 = 0.0, woodK300 = 0.0, woodCp300 = 0.0;
+	Check(woodTransport.ViscosityPaS("WOOD_VOL", 300.0, woodMu300) &&
+		woodTransport.ConductivityWPerMK("WOOD_VOL", 300.0, woodK300) &&
+		nearVal(woodMu300, 1.207e-5, 5.0e-7) && nearVal(woodK300, 0.0250, 2.0e-3) &&
+		wood.CpJPerKGK("WOOD_VOL", 300.0, woodCp300) && nearVal(woodCp300, 1292.0, 25.0),
+		"WOOD_VOL 300 K viscosity, conductivity, and cp match NASA CEA / Cantera physical values");
+	std::array<double,7> woodEnth300{{}}, woodEnth1500{{}};
+	Check(wood.SensibleEnthalpiesBySpeciesOrderJPerKG(300.0, woodEnth300.data(), 7) &&
+		wood.SensibleEnthalpiesBySpeciesOrderJPerKG(1500.0, woodEnth1500.data(), 7) &&
+		woodEnth1500[0] > 2.0e6,
+		"wood species-order sensible enthalpy evaluation succeeds across temperature range");
 
 	if( failures ) {
 		std::printf("FireSimulationRecordsTest: %d failure(s)\n",failures);

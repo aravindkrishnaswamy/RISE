@@ -7053,6 +7053,101 @@ int main()
 			"propane with soot_lsp_prefactor off forms exact 0.0 soot (does not inject NIST net yield 0.0046)");
 	}
 
+	// Stage W1 dry flaming wood volatiles (WOOD_VOL) reaction, O2-free LSP soot formation,
+	// soot-off zero-yield check, and molecular transport check.
+	{
+		const FireSimulationMethaneRecord& wood = FireSimulationMethaneRecord::PhysicalWoodV1();
+		const FireSimulationTransportRecord& woodTransport = FireSimulationTransportRecord::ForFuel(wood);
+		const double zStWood = wood.AmbientMassFractions()[MethaneO2] /
+			(wood.StoichiometricOxygenKGPerKGFuel() + wood.AmbientMassFractions()[MethaneO2]);
+		const double zRich = 2.0 * zStWood;
+		MethaneCellState richWood;
+		richWood.temperatureK = 1550.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			richWood.constituent[s] = zRich * wood.InjectedMassFractions()[s] +
+				(1.0 - zRich) * wood.AmbientMassFractions()[s];
+		const double fuelBurnedY = richWood.constituent[MethaneO2] /
+			wood.StoichiometricOxygenKGPerKGFuel();
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			richWood.constituent[s] += fuelBurnedY * wood.PrimaryReactionDelta()[s];
+		richWood.constituent[MethaneO2] = 0.0;
+		double invW = 0.0;
+		for( std::size_t s = 0; s < MethaneCarbon; ++s ) {
+			const auto* sp = wood.FindSpecies(wood.SpeciesOrder()[s].c_str());
+			invW += richWood.constituent[s] / sp->molecularWeightKGPerKMol;
+		}
+		const double rhoRich = wood.ThermodynamicPressurePa() / (8314.46261815324 * richWood.temperatureK * invW);
+		for( double& q : richWood.constituent ) q *= rhoRich;
+		richWood.rhoTotalZ = zRich * rhoRich;
+		Check(wood.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(richWood, wood),
+			richWood.temperatureK, richWood.sensibleEnergyJPerM3, &error),
+			"wood rich O2-free cell closes thermochemistry");
+		MethaneReactionStep lspStep;
+		lspStep.deltaTimeS = 0.001;
+		lspStep.mixingTimeS = 0.05;
+		lspStep.primaryEligible = true;
+		lspStep.sootOxidationEnabled = true;
+		lspStep.maximumAcceptedTemperatureK = 2300.0;
+		MethaneSourcePacket wPacket;
+		MethaneCellState postWood;
+		Check(BuildMethaneReactionPacket(richWood, wood, lspStep, wPacket, &error,
+			&postWood, -1.0, wood.DefaultSootLspPrefactorM3PerKGS(), 1,
+			wood.DefaultSootLtbDiameterNM()) &&
+			wPacket.grossCarbonFormedKGPerM3 > 0.0 &&
+			wPacket.constituentDelta[MethaneO2] == 0.0 &&
+			wPacket.constituentDelta[MethaneCO2] < 0.0 &&
+			richWood.constituent[MethaneCO2] + wPacket.constituentDelta[MethaneCO2] >= -1.0e-12 &&
+			wPacket.gasHeatReleaseWPerM3 >= 0.0 &&
+			ValidateFrozenMethaneSourcePacketLedger(richWood, lspStep, wood, wPacket, &error),
+			"wood O2-free LSP forms soot with zero O2 delta, non-negative gas HRR, and closed ledger");
+		double dMass = 0.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s ) dMass += wPacket.constituentDelta[s];
+		Check(std::fabs(dMass) < 1.0e-12, "wood O2-free LSP packet is mass-neutral");
+		const auto& emat = wood.ElementMassFractionMatrix();
+		for( unsigned int el = 0; el < 4; ++el ) {
+			double dEl = 0.0;
+			for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+				dEl += emat[el * 7u + s] * wPacket.constituentDelta[s];
+			Check(std::fabs(dEl) < 1.0e-12, "wood O2-free LSP packet conserves C, H, O, N");
+		}
+		MethaneCellState appliedWood;
+		Check(ApplySourcePacket(richWood, wPacket, wood, appliedWood, &error) &&
+			appliedWood.constituent[MethaneCarbon] > 0.0,
+			"wood O2-free LSP source packet applies cleanly");
+		CellMolecularTransportEvaluation wMol;
+		Check(EvaluateCellMolecularTransport(richWood, wood, woodTransport,
+			FireStateProducerPrecision::Binary64, wMol, &error) &&
+			wMol.molecularViscosityPaS > 0.0 && wMol.molecularConductivityWPerMK > 0.0,
+			"wood molecular transport evaluates cleanly from wood transport record");
+		// Wood with soot_lsp_prefactor off (-1.0) must form exact 0.0 soot (does not inject 0.0020).
+		MethaneCellState reactingWood;
+		reactingWood.temperatureK = 1400.0;
+		for( std::size_t s = 0; s < MethaneSpeciesCount; ++s )
+			reactingWood.constituent[s] = zStWood * wood.InjectedMassFractions()[s] +
+				(1.0 - zStWood) * wood.AmbientMassFractions()[s];
+		double invWReact = 0.0;
+		for( std::size_t s = 0; s < MethaneCarbon; ++s ) {
+			const auto* sp = wood.FindSpecies(wood.SpeciesOrder()[s].c_str());
+			invWReact += reactingWood.constituent[s] / sp->molecularWeightKGPerKMol;
+		}
+		const double rhoReact = wood.ThermodynamicPressurePa() /
+			(8314.46261815324 * reactingWood.temperatureK * invWReact);
+		for( double& q : reactingWood.constituent ) q *= rhoReact;
+		reactingWood.rhoTotalZ = zStWood * rhoReact;
+		Check(wood.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(reactingWood, wood),
+			reactingWood.temperatureK, reactingWood.sensibleEnergyJPerM3, &error),
+			"wood reacting stoichiometric cell closes thermochemistry");
+		MethaneSourcePacket wOffPacket;
+		MethaneCellState postOffWood;
+		Check(BuildMethaneReactionPacket(reactingWood, wood, lspStep, wOffPacket, &error,
+			&postOffWood, -1.0, -1.0, 1, wood.DefaultSootLtbDiameterNM()) &&
+			wOffPacket.constituentDelta[MethaneCH4] < 0.0 &&
+			wOffPacket.grossCarbonFormedKGPerM3 == 0.0 &&
+			wOffPacket.constituentDelta[MethaneCarbon] == 0.0 &&
+			MethaneGrossSootYieldKGPerKGFuel(wood) == 0.0,
+			"wood with soot_lsp_prefactor off forms exact 0.0 soot (does not inject NIST crib yield 0.0020)");
+	}
+
 	if( failures ) {
 		std::printf("FireSimulationSolverTest: %d failure(s)\n",failures);
 		return 1;

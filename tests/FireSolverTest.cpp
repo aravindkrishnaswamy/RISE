@@ -391,7 +391,7 @@ void Configuration(const fs::path& root, bool metal)
 	const auto propaneSootOff = Configure(root, Window({
 		{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)},
 		{"soot_lsp_prefactor", V::String("off")}}));
-	const auto badFuel = Configure(root, Window({{"fuel", V::String("wood")}}));
+	const auto badFuel = Configure(root, Window({{"fuel", V::String("kerosene")}}));
 	const auto emptyFuel = Configure(root, Window({{"fuel", V::String("")}}));
 	const auto emptyFuelPropaneGeom = Configure(root, Window({
 		{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}));
@@ -399,19 +399,33 @@ void Configuration(const fs::path& root, bool metal)
 		{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(33.0)}}));
 	const auto badMethaneGeom = Configure(root, Window({
 		{"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}));
+	const auto woodDefault = Configure(root, Window({{"fuel", V::String("wood")}}));
+	const auto woodExplicitLsp = Configure(root, Window({
+		{"fuel", V::String("wood")}, {"soot_lsp_prefactor", V::String("30")}}));
+	const auto woodCampfire = Configure(root, Window({
+		{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)}}));
+	const auto woodSootOff = Configure(root, Window({
+		{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+		{"soot_lsp_prefactor", V::String("off")}}));
+	const auto badWoodGeom = Configure(root, Window({
+		{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(50.1)}}));
 	Check(explicitMethane.code == 0 && explicitMethane.key == base.key &&
 		explicitMethane.effective == base.effective &&
 		propaneDefault.code == 0 && propaneDefault.key != base.key &&
 		propaneExplicitLsp.code == 0 && propaneExplicitLsp.key == propaneDefault.key &&
 		propaneNist37.code == 0 && propaneNist37.key != propaneDefault.key &&
 		propaneSootOff.code == 0 && propaneSootOff.key != propaneNist37.key &&
+		woodDefault.code == 0 && woodDefault.key != base.key && woodDefault.key != propaneDefault.key &&
+		woodExplicitLsp.code == 0 && woodExplicitLsp.key == woodDefault.key &&
+		woodCampfire.code == 0 && woodCampfire.key != woodDefault.key &&
+		woodSootOff.code == 0 && woodSootOff.key != woodCampfire.key &&
 		badFuel.code != 0 && emptyFuel.code != 0 && emptyFuelPropaneGeom.code != 0 &&
-		badPropaneGeom.code != 0 && badMethaneGeom.code != 0,
-		"fuel methane keeps historical key, fuel propane keys distinctly with LSP default 15 and NIST 37 cm cases, and empty/invalid fuel or geometry pairs are refused",
+		badPropaneGeom.code != 0 && badMethaneGeom.code != 0 && badWoodGeom.code != 0,
+		"fuel methane keeps historical key, propane and wood key distinctly with their LSP defaults and pool cases, and empty/invalid fuel or geometry pairs are refused",
 		explicitMethane.output + propaneDefault.output + propaneExplicitLsp.output + propaneNist37.output +
-		propaneSootOff.output + badFuel.output + emptyFuel.output + emptyFuelPropaneGeom.output +
-		badPropaneGeom.output + badMethaneGeom.output);
-	// Complete-vs-Configure key parity for propane (both default LSP=15 and soot_lsp_prefactor="off")
+		propaneSootOff.output + woodDefault.output + woodCampfire.output + badFuel.output +
+		emptyFuel.output + emptyFuelPropaneGeom.output + badPropaneGeom.output + badMethaneGeom.output + badWoodGeom.output);
+	// Complete-vs-Configure key parity for propane and wood (both default LSP and soot_lsp_prefactor="off")
 	// plus schema-level refusal of empty fuel and unsupported (pool_diameter_m, heat_release_rate_kw) pairs.
 	{
 		const ParameterSchema& schema = FireParameterSchema();
@@ -420,7 +434,7 @@ void Configuration(const fs::path& root, bool metal)
 			return schema.completeParameters(V::MapValue(authored), completed, errOut) &&
 				MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut);
 		};
-		std::string kNist, kOff, err;
+		std::string kNist, kOff, kWood, kWoodOff, err;
 		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
 			{"heat_release_rate_kw", V::Float(34.4)}}), kNist, err) && kNist == propaneNist37.key,
 			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane", err + " " + kNist);
@@ -429,13 +443,24 @@ void Configuration(const fs::path& root, bool metal)
 			kOff == propaneSootOff.key,
 			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off",
 			err + " " + kOff);
+		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}}), kWood, err) && kWood == woodCampfire.key,
+			"FireParameterSchema::Complete produces the exact Configure cache key for 0.40 m / 50 kW wood campfire",
+			err + " " + kWood);
+		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}, {"soot_lsp_prefactor", V::String("off")}}), kWoodOff, err) &&
+			kWoodOff == woodSootOff.key,
+			"FireParameterSchema::Complete produces the exact Configure cache key for wood with soot_lsp_prefactor off",
+			err + " " + kWoodOff);
 		std::string kBad;
 		Check(!completeKey(Window({{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)},
 			{"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
 			!completeKey(Window({{"pool_diameter_m", V::Float(0.37)}, {"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
 			!completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.33)}}), kBad, err) &&
 			!completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
-				{"heat_release_rate_kw", V::Float(33.0)}}), kBad, err),
+				{"heat_release_rate_kw", V::Float(33.0)}}), kBad, err) &&
+			!completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.37)},
+				{"heat_release_rate_kw", V::Float(50.1)}}), kBad, err),
 			"FireParameterSchema::Complete refuses empty fuel and unsupported fuel/pool/HRR pairs");
 	}
 

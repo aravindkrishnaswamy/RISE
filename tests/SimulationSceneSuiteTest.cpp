@@ -817,6 +817,23 @@ void TestFire(const fs::path& root)
 			pCompleted.Find("soot_lsp_prefactor") && pCompleted.Find("soot_lsp_prefactor")->GetText() == "15",
 			"fuel propane completes soot_lsp_prefactor to 15 from PhysicalPropaneV1", pErr);
 	}
+	const std::string woodKey = keyOf(window + "\tfuel\twood\n");
+	Check(!woodKey.empty() && woodKey != base && woodKey != propaneKey && woodKey.size() == 64,
+		"fuel wood has its own key", woodKey);
+	const std::string woodCampfireKey = keyOf(window + "\tfuel\twood\n\tpool_diameter_m\t0.40\n\theat_release_rate_kw\t50\n");
+	Check(!woodCampfireKey.empty() && woodCampfireKey != woodKey && woodCampfireKey.size() == 64,
+		"0.40 m / 50 kW wood campfire scene parses and gets its own key", woodCampfireKey);
+	{
+		WriteText(dir/"wood_defaults.RISEscene", FireScene(window + "\tfuel\twood\n"));
+		Scene wv;
+		V wCompleted;
+		std::string wErr;
+		Check(Load(dir/"wood_defaults.RISEscene", wv) && wv.J() && wv.J()->SimulationSpecs().size() == 1 &&
+			schema.completeParameters(wv.J()->SimulationSpecs()[0].parameters, wCompleted, wErr) &&
+			wCompleted.Find("fuel") && wCompleted.Find("fuel")->GetText() == "wood" &&
+			wCompleted.Find("soot_lsp_prefactor") && wCompleted.Find("soot_lsp_prefactor")->GetText() == "30",
+			"fuel wood completes soot_lsp_prefactor to 30 from PhysicalWoodV1", wErr);
+	}
 	for (const std::string& change : {"\tmode\tfast\n", "\ttier\t6\n", "\tinert_plume\tTRUE\n", "\tadvective_cfl\t0.4\n",
 		"\tsoot_self_absorption\t1\n", "\tvreman_zone\tbelow:16:0.2857\n\tcompact_viscous_stencil\tTRUE\n"})
 		Check(keyOf(window + change) != base, "the key follows " + change.substr(1, change.find('\t', 1) - 1));
@@ -891,7 +908,8 @@ void TestFire(const fs::path& root)
 	Check(refused("pool", FireScene(window + "\tpool_diameter_m\t0.4\n")), "a pool other than 0.30 m is refused");
 	Check(refused("methane_37", FireScene(window + "\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t34.4\n")) &&
 		refused("propane_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.33\n")) &&
-		refused("propane_37_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t33\n")),
+		refused("propane_37_33", FireScene(window + "\tfuel\tpropane\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t33\n")) &&
+		refused("wood_37_50", FireScene(window + "\tfuel\twood\n\tpool_diameter_m\t0.37\n\theat_release_rate_kw\t50.1\n")),
 		"unsupported (fuel, pool_diameter_m, heat_release_rate_kw) pairs are refused at scene load");
 	Check(refused("mode", FireScene(window + "\tmode\tturbo\n")), "an unknown mode is refused");
 	Check(refused("backend", FireScene(window + "\tbackend\tgpu\n")), "an unknown backend is refused");

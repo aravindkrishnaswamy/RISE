@@ -429,6 +429,60 @@ class MethaneRecordGeneratorTest(unittest.TestCase):
         self.assertIn("C3H8", species_ids)
         self.assertIn("CH4", species_ids)
 
+    def test_wood_generated_include_and_exact_certificates(self) -> None:
+        wood_source = ROOT / "docs/data/source_pulls/fire_sim_wood_source_v1.json"
+        wood_constants = ROOT / "docs/data/fire_fuel_wood_v1.draft.json"
+        generated = records.generate_wood(self.snapshot_path, wood_source, wood_constants)
+        committed = (ROOT / "src/Library/Utilities/FireSimulationWoodRecordData.inc").read_text(
+            encoding="utf-8")
+        self.assertEqual(committed, generated)
+        self.assertIn("kFireSimWoodPhysicalV1SHA256", generated)
+        self.assertIn("kFireSimTransportWoodV1SHA256", generated)
+        snapshot_data = json.loads(self.snapshot_path.read_text(encoding="utf-8"))
+        source_data = json.loads(wood_source.read_text(encoding="utf-8"))
+        constants_data = json.loads(wood_constants.read_text(encoding="utf-8"))
+        wood = records.wood_payload(
+            snapshot_data, source_data, constants_data,
+            records.sha256(wood_constants))
+        self.assertEqual("fire_sim_fuel_closure", wood["record_kind"])
+        self.assertEqual("wood", wood["fuel_id"])
+        self.assertEqual("WOOD_VOL", wood["species_order"][0])
+        self.assertAlmostEqual(623.15, wood["injected_fuel_state"]["temperature_K"]["value"], places=6)
+        self.assertEqual("range", wood["injected_fuel_state"]["temperature_K"]["uncertainty"]["kind"])
+        self.assertEqual([593.15, 653.15], wood["injected_fuel_state"]["temperature_K"]["uncertainty"]["magnitude"])
+
+        def dec_frac(entry: dict) -> Fraction:
+            return Fraction(int(entry["numerator"]), int(entry["denominator"]))
+
+        self.assertEqual(Fraction(1, 1), dec_frac(wood["fuel_formula"]["C"]))
+        self.assertEqual(Fraction(52, 25), dec_frac(wood["fuel_formula"]["H"]))
+        self.assertEqual(Fraction(24, 25), dec_frac(wood["fuel_formula"]["O"]))
+        lhv_q = dec_frac(wood["primary_reaction"]["effective_heat_release_J_per_kg_fuel"])
+        self.assertAlmostEqual(16.202e6, float(lhv_q), delta=1.0e4)
+        s_st = dec_frac(wood["primary_reaction"]["stoichiometric_oxygen_kg_per_kg_fuel"])
+        s_c = dec_frac(wood["soot_oxidation"]["oxygen_kg_per_kg_carbon"])
+        dh_c = dec_frac(wood["soot_oxidation"]["heat_release_J_per_kg_carbon"])
+        form_heat = float((s_c / s_st) * lhv_q - dh_c)
+        self.assertGreater(form_heat, 5.0e6)
+        self.assertEqual(
+            records.WOOD_DEFAULT_LSP_PREFACTOR,
+            wood["soot_lsp_defaults"]["default_prefactor_m3_per_kg_s"],
+        )
+        for key, expected_rank in (
+                ("conservative_reconstruction_v1", 3),
+                ("nonadvective_flux_projection_v1", 4)):
+            cert = wood[key]
+            self.assertEqual(expected_rank, cert["declared_rank"])
+            a_mat = decoded_matrix(cert["constraint_matrix"])
+            n_mat = decoded_matrix(cert["exact_nullspace"]["basis"])
+            self.assertEqual(len(a_mat[0]) - expected_rank, len(n_mat[0]))
+            prod = records.matrix_multiply(a_mat, n_mat)
+            self.assertTrue(all(v == Fraction(0) for row in prod for v in row))
+        transport = records.wood_transport_payload(snapshot_data, source_data)
+        species_ids = {entry["species_id"] for entry in transport["species"]}
+        self.assertIn("WOOD_VOL", species_ids)
+        self.assertIn("CH4", species_ids)
+
     def test_r69_manifold_restoration_has_no_zero_increment_bypass(self) -> None:
         core = fire_core_sources()
         start = core.index("inline bool DivergenceFromDiscreteIncrement(")

@@ -1,0 +1,152 @@
+{
+ "compiled": "2026-12-06",
+ "design_revision_evaluated_against": 52,
+ "fuel": "wood (dry flaming wood pyrolysis volatiles surrogate WOOD_VOL: C_1 H_(52/25) O_(24/25))",
+ "purpose": "Per-fuel operational constants for dry flaming wood pyrolysis volatiles (Stage W1, preview_only), companion to the pinned 9-species NASA CEA thermochemistry composite and Cantera 3.1.0 gri30.yaml mixture-averaged transport record. Mirrors fire_fuel_methane_v1.draft.json and fire_fuel_propane_v1.draft.json with primary citations from Neves et al. (2011), Drysdale (2011), Babrauskas (2003), NIST FCD wood cribs, NIST TN 2327r1 (Douglas fir), and FDS User Guide wood gas.",
+ "record_kind": "fuel_operational_constants",
+ "record_name": "fire-fuel-wood-v1",
+ "record_status": "DRAFT_FOR_OWNER_REVIEW__NOT_ADOPTED",
+ "schema_version": "draft-1",
+ "surrogate_composition": {
+  "basis": "Chosen 25-mole fixed-composition dry wood pyrolysis surrogate built from 9 species present in both pinned Apache-2.0 NASA CEA thermo.inp and BSD-3-Clause Cantera 3.1.0 gri30.yaml: oxygenated organics (CH3CHO 16%, CH2O 12%, CH3OH 8% mol; 44.8 wt% standing in for aldehydes/alcohols/acids/oxygenated tars), CO (20% mol, 19.0 wt%), CO2 (12% mol, 17.9 wt%), H2O (16% mol, 9.8 wt%), and light hydrocarbons/H2 (CH4 8%, C2H4 4%, H2 4% mol; 8.4 wt%). Selected to approximate FDS wood-gas LHV (16.20 vs 16.4 MJ/kg) and rough Neves et al. (2011, Prog. Energy Combust. Sci. 37:611-630) volatile functional-group mass shares (not drawn from a specific measured table); its O/C ratio (0.96) is higher than FDS wood gas (0.74) and Ritchie (0.735). Explicitly a preview_only surrogate (omits condensed-organics phase transport and high-molecular-weight tar records).",
+  "exact_formula": {
+   "C": "1",
+   "H": "52/25",
+   "O": "24/25"
+  },
+  "mole_counts": {
+   "C2H4": 1,
+   "CH3CHO,ethanal": 4,
+   "CH3OH": 2,
+   "CH4": 2,
+   "CO": 5,
+   "CO2": 3,
+   "H2": 1,
+   "H2O": 4,
+   "HCHO,formaldehy": 3
+  },
+  "total_moles": 25
+ },
+ "values": {
+  "T_AIT": {
+   "applicability": "spontaneous-ignition route of SS3.3's two-route gate, 1 atm, air",
+   "provenance": {
+    "access": "open / standard fire-science handbook values",
+    "citation": "Drysdale, 'An Introduction to Fire Dynamics', 3rd ed. (2011), Ch. 6; Babrauskas, 'Ignition Handbook' (2003), Ch. 7 (dry wood flaming autoignition)",
+    "locator": "Dry wood flaming autoignition figure 400-450 C (673-723 K) chosen so T_inj < T_AIT; not the autoignition temperature of the 16 mol% acetaldehyde surrogate gas",
+    "secondary_source": true
+   },
+   "uncertainty": {
+    "kind": "range",
+    "magnitude": [
+     673.15,
+     723.15
+    ],
+    "note": "Solid dry-wood flaming autoignition spans ~400-450 C; pinned at 700.0 K so hot pyrolyzate at 623.15 K requires the pilot/flame sheet rather than spontaneously igniting on step 1 (note: this is a solid-wood gate value, not the lower gas-phase AIT of pure acetaldehyde)."
+   },
+   "unit": "K",
+   "value": 700.0
+  },
+  "T_inj": {
+   "applicability": "pyrolysis volatile gas injection temperature at the flaming wood surface, SS3.9 boundary state",
+   "provenance": {
+    "access": "standard fire-science handbook values",
+    "citation": "Drysdale, 'An Introduction to Fire Dynamics', 3rd ed. (2011), Ch. 6; Babrauskas, 'Ignition Handbook' (2003); Quintiere, 'Fundamentals of Fire Phenomena' (2006)",
+    "locator": "Flaming wood pyrolysis surface / volatile release temperature ~320-380 C (593-653 K); midpoint pinned at 350 C = 623.15 K",
+    "secondary_source": true
+   },
+   "uncertainty": {
+    "kind": "range",
+    "magnitude": [
+     593.15,
+     653.15
+    ],
+    "note": "Dry flaming wood pyrolysis gas exits the charring surface around 320-380 C; pinned at 623.15 K (350 C, strictly below T_AIT = 700 K). Because 623.15 K exceeds T_pilot (600 K), unburnt fuel-rich cells above 600 K already pass the BFS warm-vertex test without waiting for pilot heating; ignition still requires a seed from the pilot rim ramp."
+   },
+   "unit": "K",
+   "value": 623.15
+  },
+  "T_ox": {
+   "applicability": "soot oxidation activation threshold, SS3.4; fuel-independent to first order",
+   "provenance": {
+    "access": "both PAYWALLED - values via abstracts/secondary",
+    "citation": "Kent & Wagner, Combust. Sci. Technol. 41(5-6):245-269 (1984); Glassman, 22nd Symp. (Int.) Combust. (1988)",
+    "locator": "as cited",
+    "secondary_source": true
+   },
+   "uncertainty": {
+    "kind": "assumption_bound",
+    "magnitude": [
+     1273.0,
+     1400.0
+    ],
+    "note": "Same fuel-independent burnout quench threshold as fire-fuel-methane-v1."
+   },
+   "unit": "K",
+   "value": 1300.0
+  },
+  "T_pilot": {
+   "applicability": "piloted route of SS3.3's ignition gate; numerical closure, applies to the resolved-T field near the pilot mask",
+   "provenance": {
+    "access": "in-repo design document",
+    "citation": "FIRE_SMOKE_DESIGN.md SS3.3 (T_pilot ~ 600 K)",
+    "locator": "design text; gate constant",
+    "secondary_source": false,
+    "structural_requirement": "must lie strictly below T_AIT for the two-route gate to be meaningful; 600 K < 700 K holds"
+   },
+   "uncertainty": {
+    "kind": "design_pinned_exact",
+    "magnitude": 0,
+    "note": "Model gate constant, identical to fire-fuel-methane-v1."
+   },
+   "unit": "K",
+   "value": 600.0
+  },
+  "chi_r": {
+   "applicability": "SS3.5's gas-band radiative budget baseline beta = chi_r*Qdot_tot/Sum(e*V); under v5 LSP + six-flux soot radiation, soot continuum emission adds physically above this gas baseline up to soot_radiative_fraction_cap (0.45)",
+   "provenance": {
+    "access": "open (NIST TN 2327r1 CSV in docs/data/source_pulls/p6_nist_tn2327r1_douglas_fir.csv)",
+    "citation": "NIST Technical Note 2327r1 (dry Douglas-fir trees: mean total chi_rad = 0.30 +- 0.03, per-tree range 0.22-0.31); FDS Source/data.f90 wood defaults",
+    "locator": "docs/data/source_pulls/p6_nist_tn2327r1_douglas_fir.csv (trees 1-6: 0.22-0.31); gas-band CO2/H2O baseline pinned at 0.20 so soot continuum radiation adds physically without double-counting",
+    "secondary_source": false
+   },
+   "uncertainty": {
+    "kind": "range",
+    "magnitude": [
+     0.18,
+     0.33
+    ],
+    "note": "Total measured gas+soot radiative fraction for flaming wood spans 0.22-0.31 (NIST TN 2327r1 mean 0.30 +- 0.03). Keeping the gas-band baseline at 0.20 lets physical six-flux soot emission add on top without double-counting."
+   },
+   "unit": "dimensionless",
+   "value": 0.2
+  },
+  "rho_soot": {
+   "policy": "REFERENCED, NOT DUPLICATED. Same pinned optics record density as fire-fuel-methane-v1.",
+   "provenance_via_optics_record": "Bond & Bergstrom 2006 SS9.2 p.58 (measured range 1.7-1.9 g/cm3)",
+   "reference": "fire-optics-mac-equivalent-e-v1 (docs/data/fire_optics_mac_equivalent_e.draft.json), pinned_density_g_cm3 = 1.8",
+   "unit": "kg/m^3",
+   "value_for_convenience": 1800.0
+  },
+  "y_s": {
+   "applicability": "well-ventilated dry flaming wood escaping soot yield reference; SS3.4 soot ledger",
+   "provenance": {
+    "access": "open (NIST FCD wood cribs + NIST TN 2327r1 CSV in docs/data/source_pulls/p6_nist_tn2327r1_douglas_fir.csv)",
+    "citation": "NIST Fire Calorimetry Database (FCD) dry pine wood cribs (0.00195 +- 0.00031 kg/kg mass lost); NIST TN 2327r1 dry Douglas-fir trees (mean 0.00455 +- 0.00085 kg/kg mass lost across trees 1-6, range 0.00344-0.00543)",
+    "locator": "NIST FCD wood crib reference 0.0020 kg/kg (primary well-ventilated crib target); TN 2327r1 trees 1-6 range up to 0.00543 kg/kg",
+    "secondary_source": false
+   },
+   "uncertainty": {
+    "kind": "range",
+    "magnitude": [
+     0.0016,
+     0.0055
+    ],
+    "note": "Well-ventilated dry wood cribs (NIST FCD) emit ~0.0020 kg soot/kg solid mass lost; larger Douglas-fir trees (NIST TN 2327r1, p6_nist_tn2327r1_douglas_fir.csv) average 0.00455 +- 0.00085 kg/kg solid mass lost. Note basis difference: solver y_s is per kg of injected volatiles, whereas NIST yields are per kg of solid wood mass lost. Reference only (not a fixed fallback yield when LSP is off)."
+   },
+   "unit": "kg soot / kg fuel",
+   "value": 0.002
+  }
+ },
+ "version": "1.0.0-draft"
+}

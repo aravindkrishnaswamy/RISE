@@ -558,6 +558,29 @@ int main(int argc,char** argv)
 				"r75 rejects a self-consistent reaction headroom model mutation");
 		}
 	}
+	// Multi-fuel wood (WOOD_VOL) campfire case (0.40 m, 50 kW) builds and round-trips cleanly.
+	{
+		const FireSimulationMethaneRecord& wood = FireSimulationMethaneRecord::PhysicalWoodV1();
+		FireCase::AuthoredV1 woodAuthored = authored;
+		woodAuthored.fuelRecordId = wood.RecordId();
+		woodAuthored.poolDiameterM = 0.40;
+		woodAuthored.heatReleaseRateKW = 50.0;
+		woodAuthored.numericDStarTier = 6.0;
+		FireCase::RecordV1 woodRec, woodParsed;
+		const double expectedArea = 0.25 * 3.14159265358979323846 * 0.40 * 0.40;
+		const double expectedFlux = 50000.0 / (expectedArea * wood.LowerHeatingValueJPerKG());
+		Check(FireCase::BuildMethaneV1(woodAuthored, wood, {wood.RecordId()}, woodRec, error) &&
+			woodRec.caseRecordId != record.caseRecordId &&
+			std::fabs(woodRec.derived.nominalFuelFluxKGPerM2S - expectedFlux) <= 1.0e-12 * expectedFlux &&
+			FireCase::ValidateMethaneEnvelopeV1(woodRec.envelopeBytes, wood, woodParsed, error) &&
+			woodParsed.caseRecordId == woodRec.caseRecordId &&
+			woodParsed.authored.fuelRecordId == wood.RecordId(),
+			"wood campfire (0.40 m, 50 kW) case derives flux from WOOD_VOL LHV and round-trips cleanly");
+		// Cross-fuel validation must fail closed: methane record rejects wood case envelope.
+		FireCase::RecordV1 wrongFuel;
+		Check(!FireCase::ValidateMethaneEnvelopeV1(woodRec.envelopeBytes, fuel, wrongFuel, error),
+			"methane fuel record refuses wood case envelope");
+	}
 	std::printf("FireCaseTest: %d failures\n",failures);
 	return failures?1:0;
 }

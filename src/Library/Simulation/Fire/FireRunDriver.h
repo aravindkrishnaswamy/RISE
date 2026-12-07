@@ -105,7 +105,7 @@ namespace RISE
 		// M8b: run the production projected-Heun step on the CPU backend
 		// (FireCPUBackend.h) instead of Metal. Everything else is shared.
 		bool cpuBackend=false;
-		//! Fuel identifier ("methane" [default] or "propane").
+		//! Fuel identifier ("methane" [default], "propane", or "wood").
 		std::string fuelId="methane";
 		// r212 engineering adoption. Historical baseline/replay flags remain
 		// explicit; the temporal production entry selects this full owner.

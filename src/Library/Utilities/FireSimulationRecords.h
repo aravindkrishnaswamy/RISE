@@ -144,6 +144,7 @@ namespace RISE
 		double m_temperatureMinK;
 		double m_temperatureMaxK;
 		double m_referenceTemperatureK;
+		double m_injectedTemperatureK;
 		double m_pressurePa;
 		double m_lowerHeatingValueJPerKG;
 		double m_stoichiometricOxygenKGPerKGFuel;
@@ -196,7 +197,9 @@ namespace RISE
 		static const FireSimulationMethaneRecord& PhysicalV1();
 		//! Built-in embedded propane (C3H8) record (preview_only; verified against pinned SHA-256).
 		static const FireSimulationMethaneRecord& PhysicalPropaneV1();
-		//! Resolves a built-in physical fuel record by fuel id ("methane" or "propane";
+		//! Built-in embedded dry flaming wood volatiles surrogate (WOOD_VOL) record (preview_only; verified against pinned SHA-256).
+		static const FireSimulationMethaneRecord& PhysicalWoodV1();
+		//! Resolves a built-in physical fuel record by fuel id ("methane", "propane", or "wood";
 		//! empty defaults to methane); returns nullptr on unknown fuel ids.
 		static const FireSimulationMethaneRecord* FindPhysicalFuelById( const std::string& fuelId );
 		//! Resolves a built-in physical fuel record by its canonical 64-hex SHA-256 record ID
@@ -220,6 +223,7 @@ namespace RISE
 		double TemperatureMinK() const { return m_temperatureMinK; }
 		double TemperatureMaxK() const { return m_temperatureMaxK; }
 		double ReferenceTemperatureK() const { return m_referenceTemperatureK; }
+		double InjectedTemperatureK() const { return m_injectedTemperatureK; }
 		double ThermodynamicPressurePa() const { return m_pressurePa; }
 		double LowerHeatingValueJPerKG() const { return m_lowerHeatingValueJPerKG; }
 		double StoichiometricOxygenKGPerKGFuel() const
@@ -502,7 +506,8 @@ namespace RISE
 
 		static const FireSimulationTransportRecord& OpenV1();
 		static const FireSimulationTransportRecord& OpenPropaneV1();
-		//! Returns the transport record matching the given fuel (OpenV1 for methane, OpenPropaneV1 for propane).
+		static const FireSimulationTransportRecord& OpenWoodV1();
+		//! Returns the transport record matching the given fuel (OpenV1 for methane, OpenPropaneV1 for propane, OpenWoodV1 for wood).
 		static const FireSimulationTransportRecord& ForFuel( const FireSimulationMethaneRecord& fuel );
 
 		bool IsValid() const { return m_valid; }

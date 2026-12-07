@@ -626,11 +626,11 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
 	auto given=[&](const char* key) { return parameters.Find(key); };
 
-	// The fuel record. Absent or "methane" keeps historical keys unchanged; "propane" enters effective parameters.
+	// The fuel record. Absent or "methane" keeps historical keys unchanged; non-default fuels enter effective parameters.
 	std::string fuelId="methane";
 	if (const V* v=given("fuel")) {
 		if (v->GetType()!=V::Text || v->GetText().empty() || !FireSimulationMethaneRecord::FindPhysicalFuelById(v->GetText()))
-			return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+			return Fail(error,"parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 		fuelId=v->GetText();
 	}
 
@@ -711,7 +711,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		options.emplace_back(o.parameter,value);
 	}
 	if (!ResolveFireSootDefaults(soot))
-		return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+		return Fail(error,"parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 	for (auto& m : options) {
 		if (m.first=="soot_lsp_prefactor") m.second=V::String(soot.sootLspPrefactor);
 		else if (m.first=="soot_ltb_mixing_cap") m.second=V::String(soot.sootLtbMixingCap);
@@ -1299,7 +1299,7 @@ bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, 
 	std::string& error)
 {
 	if (fuelId.empty() || !FireSimulationMethaneRecord::FindPhysicalFuelById(fuelId))
-		return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+		return Fail(error,"parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 	if (!std::isfinite(poolDiameterM))
 		return Fail(error,"parameter pool_diameter_m must be a finite number");
 	if (!std::isfinite(heatReleaseRateKW))
@@ -1320,7 +1320,16 @@ bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, 
 				"(0.30 m, 33 kW) or NIST TN 2162r1 (0.37 m, 20.7 / 34.4 / 50.1 kW)");
 		return true;
 	}
-	return Fail(error,"parameter fuel must be \"methane\" or \"propane\"");
+	if (fuelId=="wood") {
+		const bool standardCase = (poolDiameterM==0.30 && heatReleaseRateKW==33.0);
+		const bool nist37Case = (poolDiameterM==0.37 && heatReleaseRateKW==34.4);
+		const bool crib40Case = (poolDiameterM==0.40 && heatReleaseRateKW==50.0);
+		if (!standardCase && !nist37Case && !crib40Case)
+			return Fail(error,"parameter pool_diameter_m / heat_release_rate_kw for wood: supported pairs are "
+				"(0.30 m, 33 kW), (0.37 m, 34.4 kW), or (0.40 m, 50 kW)");
+		return true;
+	}
+	return Fail(error,"parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 }
 
 bool ResolveFireSootDefaults(FireSootOptionResolution& r)

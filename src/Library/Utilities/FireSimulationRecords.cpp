@@ -28,6 +28,7 @@ namespace RISE
 	{
 #include "FireSimulationRecordData.inc"
 #include "FireSimulationPropaneRecordData.inc"
+#include "FireSimulationWoodRecordData.inc"
 #include "FireGasOpacityRecordData.inc"
 
 		const double kUniversalGasConstantJPerKMolK = 8314.46261815324;
@@ -1939,7 +1940,7 @@ namespace RISE
 	// ==================================================================
 	FireSimulationMethaneRecord::FireSimulationMethaneRecord() :
 		m_valid(false), m_fuelId("methane"), m_temperatureMinK(0.0), m_temperatureMaxK(0.0),
-		m_referenceTemperatureK(0.0), m_pressurePa(0.0),
+		m_referenceTemperatureK(0.0), m_injectedTemperatureK(300.0), m_pressurePa(0.0),
 		m_lowerHeatingValueJPerKG(0.0), m_stoichiometricOxygenKGPerKGFuel(0.0),
 		m_sootOxygenKGPerKGCarbon(0.0), m_sootCO2KGPerKGCarbon(0.0),
 		m_sootHeatReleaseJPerKGCarbon(0.0), m_pilotTemperatureK(0.0),
@@ -2086,31 +2087,43 @@ namespace RISE
 				m_referenceTemperatureK,species,error) ) return false;
 			m_thermochemistrySpecies.push_back(species);
 		}
-		double carbonCount = 0.0, hydrogenCount = 0.0, oxygenCount = 0.0;
+		auto readFormulaCount = [error]( const RISECBOR64::Value& encoded, ExactRational& out ) {
+			if( encoded.GetType() == RISECBOR64::Value::Map ) {
+				return ReadExactRational(encoded,out,error) && !out.numerator.negative;
+			}
+			double count = 0.0;
+			if( !ReadNumber(encoded,count,error) || count < 0.0 || count > 1.0e6 || std::floor(count) != count ) {
+				return Fail(error,"fire-simulation fuel formula count is invalid");
+			}
+			out = ExactRational();
+			out.numerator = ExactSigned(ExactUnsigned(static_cast<unsigned int>(count)));
+			return true;
+		};
+		ExactRational fuelC, fuelH, fuelO;
 		if( !formula->Find("C") || !formula->Find("H") ||
-			!ReadNumber(*formula->Find("C"),carbonCount,error) ||
-			!ReadNumber(*formula->Find("H"),hydrogenCount,error) ||
-			carbonCount < 1.0 || std::floor(carbonCount) != carbonCount ||
-			hydrogenCount < 2.0 || std::floor(hydrogenCount) != hydrogenCount ||
-			static_cast<unsigned int>(hydrogenCount) % 2u != 0u ) {
+			!readFormulaCount(*formula->Find("C"),fuelC) || fuelC.IsZero() ||
+			!readFormulaCount(*formula->Find("H"),fuelH) || fuelH.IsZero() ) {
 			return Fail(error,"fire-simulation fuel formula is invalid");
 		}
 		if( formula->Find("O") ) {
-			if( !ReadNumber(*formula->Find("O"),oxygenCount,error) ||
-				oxygenCount < 0.0 || std::floor(oxygenCount) != oxygenCount ) {
+			if( !readFormulaCount(*formula->Find("O"),fuelO) ) {
 				return Fail(error,"fire-simulation fuel formula oxygen count is invalid");
 			}
 		} else if( formula->GetMap().size() != 2 ) {
 			return Fail(error,"fire-simulation fuel formula has unexpected element");
 		}
-		const unsigned int fuelC = static_cast<unsigned int>(carbonCount);
-		const unsigned int fuelH = static_cast<unsigned int>(hydrogenCount);
-		const unsigned int fuelO = static_cast<unsigned int>(oxygenCount);
-		if( isLegacyMethane && (fuelC != 1u || fuelH != 4u || fuelO != 0u) ) {
+		ExactRational one; one.numerator = ExactSigned(ExactUnsigned(1u));
+		ExactRational two; two.numerator = ExactSigned(ExactUnsigned(2u));
+		ExactRational four; four.numerator = ExactSigned(ExactUnsigned(4u));
+		if( isLegacyMethane && (!ExactRational::Equal(fuelC,one) ||
+			!ExactRational::Equal(fuelH,four) || !fuelO.IsZero()) ) {
 			return Fail(error,"fire-simulation methane formula is invalid");
 		}
-		const int oxygenQuarterNumerator = static_cast<int>(4u * fuelC + fuelH) - static_cast<int>(2u * fuelO);
-		if( oxygenQuarterNumerator <= 0 ) {
+		ExactRational negHalfO = ExactRational::Divide(fuelO,two);
+		negHalfO.numerator.negative = !negHalfO.IsZero();
+		const ExactRational nuO2 = ExactRational::Add(
+			ExactRational::Add(fuelC,ExactRational::Divide(fuelH,four)),negHalfO);
+		if( nuO2.numerator.negative || nuO2.IsZero() ) {
 			return Fail(error,"fire-simulation fuel formula has non-positive stoichiometric oxygen");
 		}
 
@@ -2134,19 +2147,20 @@ namespace RISE
 				return Fail(error,"fire-simulation methane atomic weight is invalid");
 			}
 		}
-		const unsigned int formulaCounts[7][4] = {
-			{fuelC,fuelH,fuelO,0}, {0,0,2,0}, {0,0,0,2}, {1,0,2,0},
-			{0,2,1,0}, {1,0,1,0}, {1,0,0,0}
+		const ExactRational zeroCount;
+		const ExactRational formulaCounts[7][4] = {
+			{fuelC,fuelH,fuelO,zeroCount}, {zeroCount,zeroCount,two,zeroCount},
+			{zeroCount,zeroCount,zeroCount,two}, {one,zeroCount,two,zeroCount},
+			{zeroCount,two,one,zeroCount}, {one,zeroCount,one,zeroCount},
+			{one,zeroCount,zeroCount,zeroCount}
 		};
 		std::vector<ExactRational> exactWeights(expectedSpecies.size());
 		std::vector<ExactRational> exactFormationEnthalpies(expectedSpecies.size());
 		for( std::size_t speciesIndex=0; speciesIndex<expectedSpecies.size(); ++speciesIndex ) {
 			ExactRational formulaWeight;
 			for( std::size_t element=0; element<4; ++element ) {
-				ExactRational count;
-				count.numerator = ExactSigned(ExactUnsigned(formulaCounts[speciesIndex][element]));
 				formulaWeight = ExactRational::Add(formulaWeight,
-					ExactRational::Multiply(atomic[element],count));
+					ExactRational::Multiply(atomic[element],formulaCounts[speciesIndex][element]));
 			}
 			const RISECBOR64::Value* weightEnvelope = encodedSpecies->GetArray()[speciesIndex].Find(
 				"molecular_weight_kg_per_kmol");
@@ -2167,10 +2181,8 @@ namespace RISE
 				return Fail(error,"methane molecular weight does not match its exact formula");
 			}
 			for( std::size_t element=0; element<4; ++element ) {
-				ExactRational count;
-				count.numerator = ExactSigned(ExactUnsigned(formulaCounts[speciesIndex][element]));
 				const ExactRational expectedFraction = ExactRational::Multiply(
-					atomic[element],count);
+					atomic[element],formulaCounts[speciesIndex][element]);
 				if( !ExactRational::Equal(expectedFraction,
 					ExactRational::Multiply(elementMatrix.At(element,speciesIndex),
 						exactWeights[speciesIndex])) ) {
@@ -2193,19 +2205,23 @@ namespace RISE
 		if( !ambient || !injected ||
 			!ReadEnvelope(*ambient,"temperature_K",ambientTemperature,error) ||
 			!ReadEnvelope(*injected,"temperature_K",injectedTemperature,error) ||
-			ambientTemperature != m_referenceTemperatureK || injectedTemperature != m_referenceTemperatureK ||
+			ambientTemperature != m_referenceTemperatureK ||
+			(isLegacyMethane ? (injectedTemperature != m_referenceTemperatureK) :
+				!(injectedTemperature >= m_referenceTemperatureK &&
+					injectedTemperature < m_autoignitionTemperatureK &&
+					injectedTemperature <= m_temperatureMaxK)) ||
 			!ReadRationalArray(*ambient,"mass_fractions",ambientMass,m_ambientMassFractions,7,error) ||
 			!ReadRationalArray(*injected,"mass_fractions",injectedMass,m_injectedMassFractions,7,error) ||
 			!ReadRationalArray(*ambient,"element_mass_fractions",ambientElements,ignored,4,error) ||
 			!ReadRationalArray(*injected,"element_mass_fractions",injectedElements,ignored,4,error) ) {
 			return Fail(error,"fire-simulation methane boundary states are malformed");
 		}
+		m_injectedTemperatureK = injectedTemperature;
 		ExactRational massSum, injectionSum;
 		for( std::size_t column=0; column<7; ++column ) {
 			massSum = ExactRational::Add(massSum,ambientMass[column]);
 			injectionSum = ExactRational::Add(injectionSum,injectedMass[column]);
 		}
-		ExactRational one; one.numerator = ExactSigned(ExactUnsigned(1));
 		if( !ExactRational::Equal(massSum,one) || !ExactRational::Equal(injectionSum,one) ||
 			!ExactRational::Equal(injectedMass[0],one) ) {
 			return Fail(error,"fire-simulation methane boundary mass fractions do not sum exactly");
@@ -2332,11 +2348,8 @@ namespace RISE
 			m_lowerHeatingValueJPerKG != static_cast<double>(exactHeating.ToLongDouble()) ) {
 			return Fail(error,"fire-simulation fuel reaction closure is malformed");
 		}
-		ExactRational nuCO2; nuCO2.numerator = ExactSigned(ExactUnsigned(fuelC));
-		ExactRational nuH2O; nuH2O.numerator = ExactSigned(ExactUnsigned(fuelH / 2u));
-		ExactRational nuO2Num; nuO2Num.numerator = ExactSigned(ExactUnsigned(static_cast<unsigned int>(oxygenQuarterNumerator)));
-		ExactRational four; four.numerator = ExactSigned(ExactUnsigned(4u));
-		const ExactRational nuO2 = ExactRational::Divide(nuO2Num,four);
+		const ExactRational nuCO2 = fuelC;
+		const ExactRational nuH2O = ExactRational::Divide(fuelH,two);
 		ExactRational expectedReactionEnthalpy = ExactRational::Add(
 			ExactRational::Multiply(nuCO2,exactFormationEnthalpies[3]),
 			ExactRational::Multiply(nuH2O,exactFormationEnthalpies[4]));
@@ -2698,7 +2711,8 @@ namespace RISE
 		FireSimulationMethaneRecord candidate;
 		const std::string identity = RISECBOR64::SHA256Hex(bytes);
 		if( identity != kFireSimMethanePhysicalV1SHA256 &&
-			identity != kFireSimPropanePhysicalV1SHA256 ) {
+			identity != kFireSimPropanePhysicalV1SHA256 &&
+			identity != kFireSimWoodPhysicalV1SHA256 ) {
 			*this = FireSimulationMethaneRecord();
 			return Fail(error,"fire-simulation methane record is not the adopted physical preset");
 		}
@@ -2733,11 +2747,21 @@ namespace RISE
 		return record;
 	}
 
+	const FireSimulationMethaneRecord& FireSimulationMethaneRecord::PhysicalWoodV1()
+	{
+		static const FireSimulationMethaneRecord record =
+			LoadEmbedded<FireSimulationMethaneRecord>(
+				kFireSimWoodPhysicalV1,kFireSimWoodPhysicalV1Size,
+				kFireSimWoodPhysicalV1SHA256);
+		return record;
+	}
+
 	const FireSimulationMethaneRecord* FireSimulationMethaneRecord::FindPhysicalFuelById(
 		const std::string& fuelId )
 	{
 		if( fuelId.empty() || fuelId == "methane" ) return &PhysicalV1();
 		if( fuelId == "propane" ) return &PhysicalPropaneV1();
+		if( fuelId == "wood" ) return &PhysicalWoodV1();
 		return 0;
 	}
 
@@ -2746,6 +2770,7 @@ namespace RISE
 	{
 		if( recordId.empty() || recordId == PhysicalV1().RecordId() ) return &PhysicalV1();
 		if( recordId == PhysicalPropaneV1().RecordId() ) return &PhysicalPropaneV1();
+		if( recordId == PhysicalWoodV1().RecordId() ) return &PhysicalWoodV1();
 		return 0;
 	}
 
@@ -3815,12 +3840,22 @@ namespace RISE
 		return record;
 	}
 
+	const FireSimulationTransportRecord& FireSimulationTransportRecord::OpenWoodV1()
+	{
+		static const FireSimulationTransportRecord record =
+			LoadEmbedded<FireSimulationTransportRecord>(
+				kFireSimTransportWoodV1,kFireSimTransportWoodV1Size,
+				kFireSimTransportWoodV1SHA256);
+		return record;
+	}
+
 	const FireSimulationTransportRecord& FireSimulationTransportRecord::ForFuel(
 		const FireSimulationMethaneRecord& fuel )
 	{
 		if( fuel.IsValid() ) {
 			if( fuel.FuelId() == "methane" ) return OpenV1();
 			if( fuel.FuelId() == "propane" ) return OpenPropaneV1();
+			if( fuel.FuelId() == "wood" ) return OpenWoodV1();
 		}
 		static const FireSimulationTransportRecord invalid;
 		return invalid;

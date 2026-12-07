@@ -67,7 +67,7 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 	if (const V* v = authored.Find("fuel")) {
 		if (v->GetType() != V::Text || v->GetText().empty() ||
 			!FireSimulationMethaneRecord::FindPhysicalFuelById(v->GetText()))
-			return Fail(error, "parameter fuel must be \"methane\" or \"propane\"");
+			return Fail(error, "parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 		fuelId = v->GetText();
 	}
 	double diameter = 0.30, hrr = 33.0;
@@ -105,7 +105,7 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 		soot.hasSootSelfAbsorption = true; soot.sootSelfAbsorption = v->GetIntegerArgument();
 	}
 	if (!ResolveFireSootDefaults(soot))
-		return Fail(error, "parameter fuel must be \"methane\" or \"propane\"");
+		return Fail(error, "parameter fuel must be \"methane\", \"propane\", or \"wood\"");
 	for (const auto& p : schema.parameters) {
 		if (p.name == "backend" || p.name == "fuel" || FireSolverOptionKeyedOnlyWhenSet(p.name)) continue;
 		if (p.name == "soot_lsp_prefactor") { if (!soot.hasSootLspPrefactor) m.emplace_back(p.name, V::String(soot.sootLspPrefactor)); continue; }
@@ -174,8 +174,9 @@ ParameterSchema Build()
 	ParameterSchema s;
 	s.solverId = Implementation::FireMethaneSolverId;
 	s.solverVersion = Implementation::FireMethaneSolverVersion;
-	s.summary = "A methane or propane pool fire simulated by the fire.methane solver (default: methane 0.30 m "
-		"pool at 33 kW; propane also supports NIST TN 2162r1 0.37 m at 20.7 / 34.4 / 50.1 kW; Metal, or the "
+	s.summary = "A methane, propane, or dry flaming wood fire simulated by the fire.methane solver (default: "
+		"methane 0.30 m pool at 33 kW; propane also supports NIST TN 2162r1 0.37 m at 20.7 / 34.4 / 50.1 kW; "
+		"wood supports 0.30 m / 33 kW, 0.37 m / 34.4 kW, or 0.40 m / 50 kW; Metal, or the "
 		"experimental CPU backend with `backend cpu`; baked by `rise-sim bake <scene>`, never live).  Publishes `volume` "
 		"(grid.v1: carbon, temperature and the chemistry channels a fire_medium binds).  Parameters and their "
 		"legacy environment names: docs/SIMULATION_SOLVER_CONTRACT.md.  A scene bake passes every option "
@@ -195,14 +196,17 @@ ParameterSchema Build()
 	P("end_time_s", SchemaType::Real, "", "s", "Absolute end of the window, in fire time (default: the window target, "
 		"derived by the solver); shorter = a bounded window");
 	{ auto& p = P("pool_diameter_m", SchemaType::Real, "0.3", "m",
-		"Pool diameter (0.30 m for methane; 0.30 m or NIST TN 2162r1 0.37 m for propane)"); range(p, 0.3, 0.37); }
+		"Pool/bed diameter (0.30 m for methane; 0.30 m or 0.37 m for propane; 0.30 m, 0.37 m, or 0.40 m for wood)");
+	  range(p, 0.3, 0.4); }
 	{ auto& p = P("heat_release_rate_kw", SchemaType::Real, "33", "kW",
-		"Heat release rate (33 kW for methane; 33 kW at 0.30 m or 20.7 / 34.4 / 50.1 kW at 0.37 m for propane)");
+		"Heat release rate (33 kW for methane; 33 kW at 0.30 m or 20.7 / 34.4 / 50.1 kW at 0.37 m for propane; "
+		"33 kW at 0.30 m, 34.4 kW at 0.37 m, or 50 kW at 0.40 m for wood)");
 	  range(p, 20.7, 50.1); }
 	{ auto& p = P("fuel", SchemaType::Enum, "methane", "",
-		"Gaseous hydrocarbon fuel: methane (default, CH4) or propane (C3H8, pinned NASA CEA + Cantera 3.1.0). "
+		"Gaseous/volatile fuel: methane (default, CH4), propane (C3H8), or wood (Stage W1 dry flaming wood "
+		"pyrolysis volatiles surrogate WOOD_VOL at T_inj=623.15 K, pinned NASA CEA + Cantera 3.1.0, preview_only). "
 		"Enters the cache key only when non-default");
-	  p.values = {"methane", "propane"}; }
+	  p.values = {"methane", "propane", "wood"}; }
 	{ auto& p = P("mode", SchemaType::Enum, "certified", "", "certified (bit-reproducible) or fast (r275 uncertified fast mode)");
 	  p.values = {"certified", "fast"}; }
 	// M8d: scene selection of the backend; keyed only when cpu (Complete above).
@@ -232,8 +236,9 @@ ParameterSchema Build()
 				"0 when off or inert_plume; legacy " + o.environment + ")";
 		else if (o.parameter == "soot_lsp_prefactor")
 			doc = "Laminar Smoke Point rich-window soot formation prefactor A_f in (0, 1000] m^3/(kg*s), or \"off\" "
-				"(v5 default \"0.68\" for reacting methane, \"15\" for reacting propane; O2-free nullspace formation "
-				"paired with mixing-capped Lee-Thring-Beer 1962 oxidation; docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  "
+				"(v5 default \"0.68\" for reacting methane, \"15\" for reacting propane, \"30\" for reacting wood; "
+				"O2-free nullspace formation paired with mixing-capped Lee-Thring-Beer 1962 oxidation; "
+				"docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md).  "
 				"Requires soot_radiative_fraction_cap; mutually exclusive with nonzero methane_soot_yield and "
 				"soot_sheet_oxidation (defaults to \"off\" when those or inert_plume are set).  "
 				"Note: soot inventory and luminous intensity are resolution-tier-dependent (tier 6 carries less soot "
