@@ -68,6 +68,15 @@ namespace
 			std::fabs( a[2] - 1.0f ) < 1e-4f;
 	}
 
+	// Background / sky miss pixel: zero guide albedo and zero guide normal
+	// (no surface geometry for the geometry gate to track).
+	inline bool MissGuide( const float* a, const float* n )
+	{
+		const float la = a[0]*a[0] + a[1]*a[1] + a[2]*a[2];
+		const float ln = n[0]*n[0] + n[1]*n[1] + n[2]*n[2];
+		return la < 1e-8f && ln < 0.25f;
+	}
+
 	// In-place 5x5 box filter of a scalar plane; negative entries mark
 	// invalid pixels and poison every window that contains them.
 	void BoxFilter5( std::vector<float>& v, const unsigned int w, const unsigned int h )
@@ -188,16 +197,23 @@ void TemporalStabilizer::BeginFrame(
 		// Where the guides are blind.  A delta first hit -- a glass pane,
 		// a mirror, a water surface -- reports the guide albedo exactly white
 		// (EvaluateMaterialAOVGuides, the OIDN convention; `oidn_prefilter
-		// fast`, the default, takes the guides at the first hit), so the
-		// guides there stay put while whatever is seen through or in the
-		// surface moves, and the geometry gate cannot close.  Those pixels
-		// (dilated over 3x3, in this frame or the last) get the stricter
-		// colour gate below; without an albedo guide every pixel does.
-		std::vector<unsigned char> blind( n, useAlbedo ? 0 : 1 );
-		if( useAlbedo ) {
+		// fast`, the default, takes the guides at the first hit); a miss
+		// pixel reports zero albedo and normal; and when `settings.guidesBlind`
+		// is set (e.g., participating media such as fire or smoke), first-hit
+		// surface guides walk through the medium to the static geometry behind
+		// it.  In all those cases the geometry gate cannot close, so those
+		// pixels (dilated over 3x3, in this frame or the last; every pixel
+		// when there is no albedo guide or `settings.guidesBlind` is true) get
+		// the stricter blind-guide colour gate below.
+		const bool allBlind = settings.guidesBlind || !useAlbedo;
+		std::vector<unsigned char> blind( n, allBlind ? 1 : 0 );
+		if( !allBlind ) {
 			scratch.assign( n, 0.0f );
 			for( std::size_t p = 0; p < n; ++p ) {
-				if( WhiteGuide( albedo + 3*p ) || WhiteGuide( &prevAlbedo[3*p] ) ) scratch[p] = 1.0f;
+				const bool isWhite = WhiteGuide( albedo + 3*p ) || WhiteGuide( &prevAlbedo[3*p] );
+				const bool isMiss = useNormal &&
+					( MissGuide( albedo + 3*p, normal + 3*p ) || MissGuide( &prevAlbedo[3*p], &prevNormal[3*p] ) );
+				if( isWhite || isMiss ) scratch[p] = 1.0f;
 			}
 			for( unsigned int y = 0; y < height_; ++y ) {
 				const unsigned int y0 = y > 0 ? y - 1 : 0;
@@ -302,6 +318,7 @@ void TemporalStabilizer::BeginFrame(
 
 		double sumCount = 0;
 		std::size_t open = 0;
+		bool anyBlind = false;
 		for( std::size_t p = 0; p < n; ++p ) {
 			float g = gate[p];
 			if( lumE[p] < 0 || lumR[p] < 0 || ( blind[p] && outside[p] < 0 ) ) {
@@ -319,20 +336,60 @@ void TemporalStabilizer::BeginFrame(
 						noise[p] = std::sqrt( 0.8f * noise[p] * noise[p] + 0.2f * c * c );
 					}
 				} else {
-					// Blind guides: the colour gate is all that sees motion.  The
-					// neighbourhood test applies, and the noise estimate learns
-					// only from changes accepted in full -- learning from the
-					// partly accepted band (clipped at 1.5x, times 2.5) lets
-					// persistent motion ratchet the threshold to its 4x cap.
+					anyBlind = true;
+					// Blind guides: the colour gate is all that sees motion.  In
+					// addition to the 3x3 neighbourhood test (`gn`), apply a direct
+					// per-pixel max-channel RGB change gate (`gp`) so smooth
+					// volumetric gradients (fire edges, drifting smoke) and
+					// chrominance-dominated shifts (orange red, blue Mie smoke)
+					// cannot slip through the 3x3 spatial range or 5x5 luminance
+					// box.  The noise estimate learns only from changes accepted in
+					// full so persistent motion cannot ratchet `t` to its 4x cap.
 					const float gn = Ramp( outside[p] / ( mid[p] + floorLuma ), tol, 2.0f * tol );
-					if( g > 0.5f && d <= t && gn >= 1.0f ) {
+					float pixDiff = 0.0f;
+					float maxChanMid = mid[p];
+					for( int c = 0; c < 3; ++c ) {
+						const float e = estimate[3*p + c];
+						const float r = reference[3*p + c];
+						pixDiff = std::max( pixDiff, std::fabs( e - r ) );
+						maxChanMid = std::max( maxChanMid, 0.5f * ( std::max( e, 0.0f ) + std::max( r, 0.0f ) ) );
+					}
+					const float gp = Ramp( pixDiff / ( maxChanMid + floorLuma ), t, 2.0f * t );
+					if( g > 0.5f && d <= t && gn >= 1.0f && gp >= 1.0f ) {
 						noise[p] = std::sqrt( 0.8f * noise[p] * noise[p] + 0.2f * d * d );
 					}
-					gc *= gn;
+					gc *= gn * gp;
 				}
 				g *= gc;
 			}
 			gate[p] = g;
+		}
+		// Erode the gate over 3x3 on blind pixels (matching the geometry gate's
+		// 3x3 erosion on non-blind pixels) so moving volumetric edges and glass
+		// silhouettes do not leave 1-pixel fringes or isolated gate-flip speckles.
+		// Non-blind pixels are untouched and remain bit-identical.
+		if( anyBlind ) {
+			scratch = gate;
+			for( unsigned int y = 0; y < height_; ++y ) {
+				const unsigned int y0 = y > 0 ? y - 1 : 0;
+				const unsigned int y1 = y + 1 < height_ ? y + 1 : y;
+				for( unsigned int x = 0; x < width_; ++x ) {
+					const std::size_t p = static_cast<std::size_t>( y ) * width_ + x;
+					if( !blind[p] ) continue;
+					const unsigned int x0 = x > 0 ? x - 1 : 0;
+					const unsigned int x1 = x + 1 < width_ ? x + 1 : x;
+					float g = scratch[p];
+					for( unsigned int yy = y0; yy <= y1; ++yy ) {
+						for( unsigned int xx = x0; xx <= x1; ++xx ) {
+							g = std::min( g, scratch[static_cast<std::size_t>( yy ) * width_ + xx] );
+						}
+					}
+					gate[p] = g;
+				}
+			}
+		}
+		for( std::size_t p = 0; p < n; ++p ) {
+			const float g = gate[p];
 			if( g >= 1.0f ) ++open;
 			sumCount += 1.0 + g * std::min( count[p], float( historyCap - 1u ) );
 		}

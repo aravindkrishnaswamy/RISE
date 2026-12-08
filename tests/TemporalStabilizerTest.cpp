@@ -17,7 +17,13 @@
 //        neighbours, and the call is bit-deterministic;
 //     A7 a block sliding behind a static glass pane (guides that never
 //        change) leaves no trail of its edges where it has passed, and
-//        the untouched rows still average their noise.
+//        the untouched rows still average their noise;
+//     A8 a moving volumetric orange flame and soft blue smoke over a
+//        static floor (`guidesBlind = true`, representing participating
+//        media) leave no ghost trail while untouched static floor pixels
+//        still average their noise;
+//     A9 a moving plume over background miss pixels (zero albedo and
+//        normal, `guidesBlind = false`) leaves no ghost trail.
 //  B. End to end through IJob on a small static scene (PT, OIDN):
 //     B1 a still render with the temporal animation_options matches a
 //        plain still (statistically: stills draw libc rand() tile seeds);
@@ -311,6 +317,141 @@ namespace
 				speed, worstTrail, ratio );
 			Check( worstTrail < 0.05, "A7 a block moving behind a static glass pane leaves no trail" );
 			Check( ratio <= 0.5, "A7 the static rows still average their noise" );
+		}
+
+		// A8: moving volumetric orange flame and soft blue smoke gradient over a
+		// static diffuse floor (`guidesBlind = true`, representing participating
+		// media whose first-hit AOV guides stay put on the floor/sky behind).
+		// Both the sharp flickering flame and soft moving smoke must stay free of
+		// ghost trails, while untouched static floor pixels still average noise.
+		{
+			const unsigned int vw = 64, vh = 32;
+			const size_t vn = size_t( vw ) * vh;
+			std::vector<float> staticAlbedo( 3 * vn, 0.0f ), staticNormal( 3 * vn, 0.0f );
+			for( unsigned int y = vh / 2; y < vh; ++y ) for( unsigned int x = 0; x < vw; ++x ) {
+				const size_t p = size_t( y ) * vw + x;
+				staticAlbedo[3*p] = 0.05f; staticAlbedo[3*p+1] = 0.045f; staticAlbedo[3*p+2] = 0.04f;
+				staticNormal[3*p+2] = 1.0f;
+			}
+			TemporalStabilizer::Settings medSettings = settings;
+			medSettings.guidesBlind = true;
+			TemporalStabilizer ts;
+			Lcg rng( 83 );
+			double worstFlameErr = 0.0, worstSmokeErr = 0.0;
+			std::vector<std::vector<float>> floorIn, floorOut;
+			for( unsigned int f = 0; f < 16; ++f ) {
+				std::vector<float> rgb( 3 * vn, 0.0f ), refClean( 3 * vn, 0.0f );
+				const double fx = 16.0 + 2.4 * f;	// moving orange flame tongue
+				const double sy = 14.0 - 0.8 * f;	// rising soft blue smoke band
+				for( unsigned int y = 0; y < vh; ++y ) for( unsigned int x = 0; x < vw; ++x ) {
+					const size_t p = size_t( y ) * vw + x;
+					float r = 0.0f, g = 0.0f, b = 0.0f;
+					if( y >= vh / 2 ) {
+						r = 0.0030f; g = 0.0028f; b = 0.0025f;
+					}
+					// Flickering orange flame over floor (rows 18..28)
+					if( y >= 18 && y <= 28 ) {
+						const double dx = double( x ) - fx;
+						const double prof = std::exp( -( dx * dx ) / 6.0 );
+						r += float( 0.25 * prof );
+						g += float( 0.05 * prof );
+						b += float( 0.002 * prof );
+					}
+					// Soft rising blue smoke over sky (rows 0..15)
+					if( y < 16 ) {
+						const double dy = double( y ) - sy;
+						const double prof = std::exp( -( dy * dy ) / 10.0 );
+						r += float( 0.006 * prof );
+						g += float( 0.009 * prof );
+						b += float( 0.015 * prof );
+					}
+					refClean[3*p] = r; refClean[3*p+1] = g; refClean[3*p+2] = b;
+					const float nscale = float( 1.0 + 0.015 * rng.Next() );
+					rgb[3*p] = r * nscale; rgb[3*p+1] = g * nscale; rgb[3*p+2] = b * nscale;
+				}
+				// Untouched static floor corner (x < 8, y >= 24)
+				std::vector<float> fIn, fOut;
+				for( unsigned int y = 24; y < vh; ++y ) for( unsigned int x = 0; x < 8; ++x ) {
+					const size_t p = size_t( y ) * vw + x;
+					fIn.push_back( rgb[3*p] );
+				}
+				ts.BeginFrame( 12, f, vw, vh, rgb.data(), staticAlbedo.data(), staticNormal.data(), medSettings );
+				ts.Accumulate( rgb.data() );
+				ts.SetReference( rgb.data() );
+				for( unsigned int y = 24; y < vh; ++y ) for( unsigned int x = 0; x < 8; ++x ) {
+					const size_t p = size_t( y ) * vw + x;
+					fOut.push_back( rgb[3*p] );
+				}
+				floorIn.push_back( std::move( fIn ) );
+				floorOut.push_back( std::move( fOut ) );
+				if( f >= 6 ) {
+					for( unsigned int y = 18; y <= 28; ++y ) for( unsigned int x = 10; x < vw - 2; ++x ) {
+						const size_t p = size_t( y ) * vw + x;
+						// Check wake behind moving flame (at least 4 px behind center)
+						if( double( x ) < fx - 4.0 ) {
+							worstFlameErr = std::max( worstFlameErr,
+								double( std::fabs( rgb[3*p] - refClean[3*p] ) ) / 0.25 );
+						}
+					}
+					for( unsigned int y = 0; y < 16; ++y ) for( unsigned int x = 8; x < vw - 8; ++x ) {
+						const size_t p = size_t( y ) * vw + x;
+						worstSmokeErr = std::max( worstSmokeErr,
+							double( std::fabs( rgb[3*p+2] - refClean[3*p+2] ) ) / 0.015 );
+					}
+				}
+			}
+			double varIn = 0.0, varOut = 0.0;
+			const size_t nFloor = floorIn[0].size();
+			for( size_t k = 0; k < nFloor; ++k ) {
+				double mi = 0.0, mo = 0.0;
+				for( size_t f = 8; f < floorIn.size(); ++f ) { mi += floorIn[f][k]; mo += floorOut[f][k]; }
+				mi /= double( floorIn.size() - 8 ); mo /= double( floorIn.size() - 8 );
+				for( size_t f = 8; f < floorIn.size(); ++f ) {
+					varIn += ( floorIn[f][k] - mi ) * ( floorIn[f][k] - mi );
+					varOut += ( floorOut[f][k] - mo ) * ( floorOut[f][k] - mo );
+				}
+			}
+			const double floorRatio = varIn > 0.0 ? std::sqrt( varOut / varIn ) : 1.0;
+			std::printf( "  A8 volumetric flame+smoke (guidesBlind): worst flame wake %.4f, worst smoke err %.4f, static floor std ratio %.3f\n",
+				worstFlameErr, worstSmokeErr, floorRatio );
+			Check( worstFlameErr < 0.05, "A8 moving volumetric flame leaves no ghost wake with guidesBlind" );
+			Check( worstSmokeErr < 0.25, "A8 moving soft blue smoke gradient stays free of severe ghosting" );
+			Check( floorRatio <= 0.5, "A8 untouched static floor pixels still average their noise" );
+		}
+
+		// A9: moving plume over background miss pixels (zero albedo and zero normal,
+		// guidesBlind = false) must still trigger blind-guide protection with no trail.
+		{
+			const unsigned int mw = 48, mh = 16;
+			const size_t mn = size_t( mw ) * mh;
+			const std::vector<float> zeroAlbedo( 3 * mn, 0.0f );
+			const std::vector<float> zeroNormal( 3 * mn, 0.0f );
+			TemporalStabilizer ts;
+			double worstTrail = 0.0;
+			for( unsigned int f = 0; f < 12; ++f ) {
+				std::vector<float> rgb( 3 * mn, 0.0f );
+				const double cx = 8.0 + 3.0 * f;
+				for( unsigned int y = 4; y < 12; ++y ) for( unsigned int x = 0; x < mw; ++x ) {
+					const size_t p = size_t( y ) * mw + x;
+					const double dx = double( x ) - cx;
+					const float v = float( 0.20 * std::exp( -( dx * dx ) / 4.0 ) );
+					rgb[3*p] = v; rgb[3*p+1] = 0.4f * v; rgb[3*p+2] = 0.05f * v;
+				}
+				std::vector<float> clean = rgb;
+				ts.BeginFrame( 13, f, mw, mh, rgb.data(), zeroAlbedo.data(), zeroNormal.data(), settings );
+				ts.Accumulate( rgb.data() );
+				ts.SetReference( rgb.data() );
+				if( f >= 4 ) {
+					for( unsigned int y = 4; y < 12; ++y ) for( unsigned int x = 0; x < mw; ++x ) {
+						if( double( x ) < cx - 5.0 ) {
+							const size_t p = size_t( y ) * mw + x;
+							worstTrail = std::max( worstTrail, double( std::fabs( rgb[3*p] - clean[3*p] ) ) / 0.20 );
+						}
+					}
+				}
+			}
+			std::printf( "  A9 moving plume over miss pixels: worst trail %.4f\n", worstTrail );
+			Check( worstTrail < 0.03, "A9 moving plume over zero-albedo/zero-normal miss pixels leaves no trail" );
 		}
 	}
 

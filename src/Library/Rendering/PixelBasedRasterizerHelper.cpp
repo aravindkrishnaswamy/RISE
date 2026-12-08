@@ -3033,7 +3033,7 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 				OnBeforeDenoise( renderElapsedSeconds );
 				if( !pRect && !do_fields &&
 					GetAnimationTemporalConfig().filter != AnimationTemporalFilter::None ) {
-					DenoiseAnimationFrame( *pImage, width, height, frameIdx );
+					DenoiseAnimationFrame( pScene, *pImage, width, height, frameIdx );
 				} else if( pRect ) {
 					mDenoiser->ApplyDenoiseRegion( *pImage, *pAOVBuffers, width, height,
 						pRect->left, pRect->top, pRect->right, pRect->bottom,
@@ -3091,7 +3091,39 @@ void PixelBasedRasterizerHelper::RasterizeSceneAnimation(
 }
 
 #ifdef RISE_ENABLE_OIDN
+namespace
+{
+	// First-hit surface AOV guides walk through participating media (global media
+	// and null-boundary or fire medium containers) to the static surface or sky
+	// behind them, leaving the geometry gate blind to volumetric motion.
+	bool SceneHasBlindMediumGuides( const IScene& scene )
+	{
+		if( scene.GetGlobalMedium() != 0 ) return true;
+		const IObjectManager* objects = scene.GetObjects();
+		if( !objects ) return false;
+		struct Collector : public IEnumCallback<const char*>
+		{
+			const IObjectManager& objects;
+			bool found = false;
+			explicit Collector( const IObjectManager& src ) : objects( src ) {}
+			bool operator()( const char* const& name ) override
+			{
+				const IObject* obj = objects.GetItem( name );
+				const IMedium* med = obj ? obj->GetInteriorMedium() : 0;
+				if( med && ( obj->GetMaterial() == 0 || med->IsFireMedium() ) ) {
+					found = true;
+					return false;
+				}
+				return true;
+			}
+		} collector( *objects );
+		objects->EnumerateItemNames( collector );
+		return collector.found;
+	}
+}
+
 void PixelBasedRasterizerHelper::DenoiseAnimationFrame(
+	const IScene& scene,
 	IRasterImage& image,
 	const unsigned int width,
 	const unsigned int height,
@@ -3114,6 +3146,7 @@ void PixelBasedRasterizerHelper::DenoiseAnimationFrame(
 	TemporalStabilizer::Settings settings;
 	settings.historyFrames = temporal.historyFrames;
 	settings.tolerance = static_cast<float>( temporal.tolerance );
+	settings.guidesBlind = SceneHasBlindMediumGuides( scene );
 	mTemporalStabilizer.BeginFrame( temporal.sequenceSerial, frameIndex, width, height,
 		result.data(), pAOVBuffers->GetAlbedoPtr(), pAOVBuffers->GetNormalPtr(), settings );
 	const TemporalStabilizer::FrameStats& stats = mTemporalStabilizer.Stats();

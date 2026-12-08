@@ -24,15 +24,19 @@
 //      caustic on a static surface closes it;
 //    - where the guides are blind (a delta first hit: glass, a mirror, a
 //      water surface reports a white guide albedo that stays put while
-//      what is seen through it moves), a stricter colour gate: per pixel
-//      and per channel the history's output must lie within the range
-//      the estimate spans over the 3x3 neighbourhood and vice versa,
-//      within `tolerance` (an edge that moved a pixel or more closes it),
-//      and the noise estimate learns only from changes accepted in full.
-//      Without it the 5x5 boxes let a thin moving edge into the history
-//      and the threshold ratcheted up under persistent motion: a trail of
-//      lines behind objects moving behind glass.  Other pixels are
-//      untouched by this rule.
+//      what is seen through it moves; a background miss with zero albedo
+//      and normal; or a scene with participating media where first-hit
+//      surface guides walk through the medium to the static geometry
+//      behind it), a stricter colour gate: per pixel and per channel the
+//      history's output must lie within the range the estimate spans over
+//      the 3x3 neighbourhood and vice versa within `tolerance`, the direct
+//      per-pixel max-channel RGB difference must stay within the colour
+//      threshold (catching smooth volumetric gradients and chrominance
+//      shifts like orange flames or blue smoke that sit inside the 3x3
+//      range and get diluted by 5x5 luminance boxes), the blind pixel's
+//      colour gate is eroded over 3x3 so moving edges do not leave halos
+//      or contour ribbons, and the noise estimate learns only from changes
+//      accepted in full.  Other pixels are untouched by this rule.
 //
 //  The accepted history length per pixel is capped (historyFrames), so
 //  a slow change lags by at most that many frames.  There is no
@@ -68,6 +72,7 @@ namespace RISE
 			{
 				unsigned int historyFrames = 8;		///< cap on the frames a pixel averages (>= 1)
 				float tolerance = 0.1f;				///< relative luminance change that starts closing the colour gate
+				bool guidesBlind = false;			///< true when first-hit surface guides cannot see motion (e.g., participating media)
 			};
 
 			struct FrameStats

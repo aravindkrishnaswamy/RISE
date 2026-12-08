@@ -570,27 +570,31 @@ for fields and for region renders); needs `oidn_denoise`.  Cost: one image pass 
 is deterministic (B2 in `tests/TemporalStabilizerTest.cpp`), `renderanimation N` renders
 frame N without history.
 
-**Blind guides (glass, mirrors, water).**  The guides describe the first surface the camera
-ray hits (`oidn_prefilter fast`, the default), and a delta first hit -- a glass pane, a mirror,
+**Blind guides (glass, mirrors, water, participating media, background misses).**  The guides describe the first surface the camera
+ray hits (`oidn_prefilter fast`, the default).  A delta first hit -- a glass pane, a mirror,
 a water surface -- reports a white albedo and its own normal, which stay put while whatever is
-seen through or in it moves.  There the geometry gate cannot close, and the colour gate alone
-used to let motion into the history: its 5x5 boxes dilute a one- or two-pixel edge five-fold,
-and its noise estimate, learning from partly accepted changes (clipped at 1.5x the threshold,
+seen through or in it moves; a background miss reports zero albedo and zero normal; and in a
+scene with participating media (`global_medium`, a null-boundary medium container, or a fire
+medium) first-hit AOV capture resolves through the medium to the static geometry or sky behind
+it (`TemporalStabilizer::Settings::guidesBlind`).  There the geometry gate cannot close, and the
+5x5-box luminance gate alone lets motion into the history: its 5x5 boxes dilute thin moving
+edges and chrominance-dominated shifts (orange flames in red, blue Mie wood smoke in blue), and
+its noise estimate, learning from partly accepted changes (clipped at 1.5x the threshold,
 times 2.5), ratchets the threshold to its 4x cap wherever something keeps moving.  In `tide`
-(everything in the tank is seen through the front pane) the moving blocks and the falling ball
-left a comb of thin lines and a smear of their top faces at every position their edges had
-held, fading only at the history's 1/8 per frame.  Pixels whose guide is a delta first hit
-(white guide albedo, dilated 3x3, this frame or the last; every pixel when there is no albedo
-guide) therefore get a stricter colour gate: a per-pixel neighbourhood test (in every channel
-the history's output must lie within the range the frame spans over the pixel's 3x3
-neighbourhood, and the frame within the history's, to `temporal_tolerance`; it closes where an
-edge moved by a pixel or more) and a noise estimate that learns only from changes accepted in
-full.  All other pixels keep the gates above unchanged, so a frame with no delta first hit
-renders bit-identically to before (`unveiling` was checked).  Motion behind a delta surface
-slower than about a pixel per frame is still averaged, as a lag of up to `temporal_frames`
-frames rather than a trail.  `oidn_prefilter accurate` takes the guides at the first non-delta
-hit, which lets the geometry gate itself see through glass.  Test: A7 in
-`tests/TemporalStabilizerTest.cpp`.
+(everything in the tank is seen through the front pane) moving blocks left a comb of thin lines;
+in animated fire/smoke scenes moving flame tongues left double-edged ghost silhouettes and moving
+smoke wisps left dark/light gate-contour ribbons.  Pixels whose guide is blind (white guide
+albedo or zero-albedo/zero-normal miss, dilated 3x3, this frame or the last; every pixel when
+there is no albedo guide or `guidesBlind` is true) therefore get a stricter colour gate: a
+per-pixel 3x3 neighbourhood range test in every channel (`tolerance`), a direct per-pixel
+max-channel RGB change gate (catching smooth volumetric gradients and chrominance shifts that
+sit inside the 3x3 spatial range and get diluted by 5x5 luminance boxes), 3x3 spatial erosion of
+the resulting blind-pixel gate (matching the geometry gate's 3x3 erosion so moving edges do not
+leave 1-pixel halos or isolated gate-flip speckles), and a noise estimate that learns only from
+changes accepted in full.  All other pixels keep the gates above unchanged, so a frame with no
+delta first hit, miss, or participating medium renders bit-identically to before (`unveiling` was
+checked).  `oidn_prefilter accurate` takes the guides at the first non-delta hit, which lets the
+geometry gate itself see through glass.  Tests: A7–A9 in `tests/TemporalStabilizerTest.cpp`.
 
 **Measurements.**  Metric: per-pixel change of the displayed 8-bit luma, as a sigma
 (RMS frame-to-frame difference / sqrt 2), on the silk and on the background separately

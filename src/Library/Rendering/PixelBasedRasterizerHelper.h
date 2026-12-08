@@ -278,6 +278,7 @@ namespace RISE
 			//! Runs the configured temporal filter and OIDN on a completed
 			//! animation frame (full image, denoising enabled).
 			void DenoiseAnimationFrame(
+				const IScene& scene,
 				IRasterImage& image,
 				unsigned int width,
 				unsigned int height,
