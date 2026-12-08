@@ -4030,6 +4030,8 @@ static bool ResolveEquiangularSegmentInterval(
 			tNear = fmax(0.0,tEntry);
 			tFar = fmin(maxDist,tExit);
 			bounded = true;
+		} else {
+			bounded = false;
 		}
 	}
 	return bounded && tFar > tNear;

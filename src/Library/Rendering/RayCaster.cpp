@@ -1425,6 +1425,10 @@ bool RayCaster::CastRayImpl_(
 						eqTFar = fmin( maxDist, tExit );
 						equiangularSegmentBounded = true;
 					}
+					else
+					{
+						equiangularSegmentBounded = false;
+					}
 				}
 			}
 
@@ -2362,6 +2366,8 @@ bool RayCaster::CastRayNMImpl_(
 						eqTNear = fmax( 0.0, tEntry );
 						eqTFar = fmin( maxDist, tExit );
 						equiangularSegmentBounded = true;
+					} else {
+						equiangularSegmentBounded = false;
 					}
 				}
 			}

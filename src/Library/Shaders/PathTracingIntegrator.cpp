@@ -553,6 +553,10 @@ namespace
 					eqTFar = fmin( maxDist, tExit );
 					equiangularSegmentBounded = true;
 				}
+				else
+				{
+					equiangularSegmentBounded = false;
+				}
 			}
 		}
 
@@ -723,6 +727,10 @@ namespace
 					eqTNear = fmax( 0.0, tEntry );
 					eqTFar = fmin( maxDist, tExit );
 					equiangularSegmentBounded = true;
+				}
+				else
+				{
+					equiangularSegmentBounded = false;
 				}
 			}
 		}
