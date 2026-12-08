@@ -109,6 +109,12 @@ bool CondensableYield(const std::string& t)
 	double x;
 	return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=0.10;
 }
+bool EnclosureSkirtM(const std::string& t)
+{
+	if (t=="off" || t=="0") return true;
+	double x;
+	return ParseDouble(t,x) && std::isfinite(x) && x>=0.0 && x<=1.5;
+}
 bool NonNegativeFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>=0.0f; }
 bool UnitFloat(const std::string& t) { float x; return ParseFloat(t,x) && std::isfinite(x) && x>0.0f && x<=1.0f; }
 bool ZeroOrOne(const std::string& t) { return t=="0" || t=="1"; }
@@ -181,6 +187,7 @@ const std::vector<OptionSpec>& Options()
 		{"hyper_vreman","RISE_FIRE_HYPER_VREMAN",Kind::Text,0,"",UnitFloat},
 		{"pilot_duration","RISE_FIRE_PILOT_DURATION",Kind::Text,0,"",PilotDuration},
 		{"condensable_yield","RISE_FIRE_CONDENSABLE_YIELD",Kind::Text,0,"",CondensableYield},
+		{"enclosure_skirt_m","RISE_FIRE_ENCLOSURE_SKIRT_M",Kind::Text,0,"",EnclosureSkirtM},
 	};
 	return options;
 }
@@ -702,6 +709,12 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			const std::string& txt=value.GetText();
 			double yv=0.0;
 			if (txt=="off" || (!txt.empty() && ParseDouble(txt,yv) && yv==0.0))
+				value=V::String("");
+		}
+		if (std::strcmp(o.parameter,"enclosure_skirt_m")==0) {
+			const std::string& txt=value.GetText();
+			double sv=0.0;
+			if (txt=="off" || (!txt.empty() && ParseDouble(txt,sv) && sv==0.0))
 				value=V::String("");
 		}
 		if (std::strcmp(o.parameter,"inert_plume")==0) soot.inertPlume=value.GetBoolean();
@@ -1312,7 +1325,8 @@ std::vector<FireSolverOptionInfo> FireSolverOptionInfos()
 
 bool FireSolverOptionKeyedOnlyWhenSet(const std::string& parameter)
 {
-	return parameter=="pilot_duration" || parameter=="condensable_yield";
+	return parameter=="pilot_duration" || parameter=="condensable_yield" ||
+		parameter=="enclosure_skirt_m";
 }
 
 bool FireFuelPoolCaseSupported(const std::string& fuelId, double poolDiameterM, double heatReleaseRateKW,

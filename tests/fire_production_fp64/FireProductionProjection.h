@@ -21,6 +21,7 @@
 #ifndef FP64_FIREPRODUCTIONPROJECTION_
 #define FP64_FIREPRODUCTIONPROJECTION_
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -78,10 +79,40 @@ namespace RISEFireProductionFP64
 	{
 		std::size_t nx,ny,nz;
 		double cellWidthM;
+		//! Optional bottom-vented enclosure skirt height in z-cells (0 = disabled).
+		//! When > 0, pressure-open side faces (sides 0..3: -x,+x,-y,+y) act as solid
+		//! adiabatic walls for z >= sideWallMinZ and stay pressure-open for z < sideWallMinZ.
+		std::size_t sideWallMinZ;
 
-		FireProductionProjectionShape() : nx(0),ny(0),nz(0),cellWidthM(0.0) {}
+		FireProductionProjectionShape() : nx(0),ny(0),nz(0),cellWidthM(0.0),sideWallMinZ(0) {}
 		std::size_t CellCount() const {return nx*ny*nz;}
 	};
+
+	//! Per-cell effective boundary kind supporting optional bottom-vented enclosures.
+	//! When sideWallMinZ == 0 this returns boundary[side] identically.
+	inline FireProductionProjectionBoundary EffectiveFireBoundary(
+		const std::array<FireProductionProjectionBoundary,6>& boundary,
+		const unsigned int side,
+		const std::size_t z,
+		const std::size_t sideWallMinZ )
+	{
+		return (sideWallMinZ > 0u && side < 4u && z >= sideWallMinZ &&
+			boundary[side] == FireProductionProjectionPressureOpen)
+			? FireProductionProjectionWall
+			: boundary[side];
+	}
+
+	//! Coarsened multigrid skirt threshold preserving at least one open bottom z-layer.
+	inline std::size_t CoarseFireSideWallMinZ(
+		const std::size_t fineSideWallMinZ,
+		const std::size_t fineNz,
+		const std::size_t coarseNz )
+	{
+		if( fineSideWallMinZ == 0u ) return 0u;
+		if( coarseNz <= 1u ) return coarseNz;
+		const std::size_t scaled = (fineSideWallMinZ * coarseNz + fineNz / 2u) / fineNz;
+		return std::max<std::size_t>(1u, std::min<std::size_t>(coarseNz - 1u, scaled));
+	}
 
 	//! Complete inputs for one variable-density MAC projection solve: cell gas
 	//! density, provisional face momenta, divergence target, boundaries, optional

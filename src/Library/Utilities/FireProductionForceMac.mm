@@ -97,8 +97,9 @@ namespace RISE
 			float cellWidthM,timeStepS,ambientDensityKGPerM3,vremanCoefficient;
 			float gravity[3],padding1;
 			std::uint32_t boundary[6],faceOffset[3],totalFaces;
+			std::uint32_t sideWallMinZ,padding2;
 		};
-		static_assert(sizeof(ForceParameters)==88u,
+		static_assert(sizeof(ForceParameters)==96u,
 			"force Metal resource certificate binds the parameter bytes");
 
 		bool Fail( std::string* error, const char* message ) noexcept
@@ -125,9 +126,9 @@ namespace RISE
 						const std::size_t face=axis==0u?(z*shape.ny+y)*(shape.nx+1u)+x:
 							(axis==1u?(z*(shape.ny+1u)+y)*shape.nx+x:
 								(z*shape.ny+y)*shape.nx+x);
-						const bool wall=(normal==0u&&request.boundary[2u*axis]==
+						const bool wall=(normal==0u&&EffectiveFireBoundary(request.boundary,2u*axis,z,shape.sideWallMinZ)==
 							FireProductionProjectionWall)||(normal==extent&&
-							request.boundary[2u*axis+1u]==FireProductionProjectionWall);
+							EffectiveFireBoundary(request.boundary,2u*axis+1u,z,shape.sideWallMinZ)==FireProductionProjectionWall);
 						result.gravityMomentumRateKGPerM2S2[axis][face]=wall?0.0f:
 							(request.faceDensityKGPerM3[axis][face]-
 								request.ambientDensityKGPerM3)*request.gravityMPerS2[axis];
@@ -158,7 +159,11 @@ using namespace metal;
 struct Params {
  uint nx,ny,nz,burnerFaces;float dx,dt,ambient,cv;float3 gravity;
  uint boundary[6];uint faceOffset[3];uint totalFaces;
+ uint sideWallMinZ,padding2;
 };
+inline uint eff_boundary(constant Params& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
 inline uint cell_index(constant Params& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
 inline uint extent(constant Params& p,uint axis){return axis==0u?p.nx:(axis==1u?p.ny:p.nz);}
 inline uint face_count(constant Params& p,uint axis){
@@ -184,7 +189,7 @@ kernel void setup_face_velocity(device const float* density [[buffer(0)]],
  uint gid [[thread_position_in_grid]]){
  if(gid>=p.totalFaces)return;uint axis=face_axis(p,gid),local=gid-p.faceOffset[axis];
  uint x,y,z;face_coordinate(p,axis,local,x,y,z);uint c=axis==0u?x:(axis==1u?y:z);
- bool wall=(c==0u&&p.boundary[2u*axis]==2u)||(c==extent(p,axis)&&p.boundary[2u*axis+1u]==2u);
+ bool wall=(c==0u&&eff_boundary(p,2u*axis,z)==2u)||(c==extent(p,axis)&&eff_boundary(p,2u*axis+1u,z)==2u);
  bool inlet=p.burnerFaces!=0u&&axis==2u&&c==0u&&burner[y*p.nx+x]!=0u;
  velocity[gid]=wall&&!inlet?0.0f:momentum[gid]/density[gid];
 }
@@ -202,7 +207,7 @@ inline float neighbor_velocity(device const float* velocity,constant Params& p,u
  uint coordinate=derivative==0u?x:(derivative==1u?y:z),n=extent(p,derivative);
  if(direction<0&&coordinate>0u){if(derivative==0u)--x;if(derivative==1u)--y;if(derivative==2u)--z;}
  else if(direction>0&&coordinate+1u<n){if(derivative==0u)++x;if(derivative==1u)++y;if(derivative==2u)++z;}
- else {uint side=2u*derivative+(direction>0?1u:0u),b=p.boundary[side];
+ else {uint side=2u*derivative+(direction>0?1u:0u),b=eff_boundary(p,side,z);
   uint cell=cell_index(p,x,y,z),cells=p.nx*p.ny*p.nz;
   if(b==2u)return -velocity[component*cells+cell];if(b==1u)return velocity[component*cells+cell];
   if(derivative==0u)x=direction<0?p.nx-1u:0u;if(derivative==1u)y=direction<0?p.ny-1u:0u;
@@ -255,8 +260,8 @@ kernel void build_face_force(device const float* faceDensity [[buffer(0)]],
  if(gid>=p.totalFaces)return;uint component=face_axis(p,gid),local=gid-p.faceOffset[component];
  uint x,y,z;face_coordinate(p,component,local,x,y,z);uint xyz[3]={x,y,z};
  uint normal=xyz[component],n=extent(p,component);bool periodic=p.boundary[2u*component]==0u;
- if(periodic&&normal==n)return;bool wall=(normal==0u&&p.boundary[2u*component]==2u)||
-  (normal==n&&p.boundary[2u*component+1u]==2u);
+ if(periodic&&normal==n)return;bool wall=(normal==0u&&eff_boundary(p,2u*component,z)==2u)||
+  (normal==n&&eff_boundary(p,2u*component+1u,z)==2u);
  bool inlet=p.burnerFaces!=0u&&component==2u&&normal==0u&&burner[y*p.nx+x]!=0u;
  float gravityValue=wall&&!inlet?0.0f:p.dt*(faceDensity[gid]-p.ambient)*p.gravity[component];gravity[gid]=gravityValue;
  float value=0.0f;
@@ -288,8 +293,8 @@ kernel void build_phase_source_rate(device const float* cellPhaseSource [[buffer
  if(gid>=p.totalFaces)return;uint axis=face_axis(p,gid),local=gid-p.faceOffset[axis];
  uint x,y,z;face_coordinate(p,axis,local,x,y,z);uint xyz[3]={x,y,z};
  uint normal=xyz[axis],n=extent(p,axis);bool periodic=p.boundary[2u*axis]==0u;
- if(periodic&&normal==n)return;bool wall=(normal==0u&&p.boundary[2u*axis]==2u)||
-  (normal==n&&p.boundary[2u*axis+1u]==2u);float restricted=0.0f;
+ if(periodic&&normal==n)return;bool wall=(normal==0u&&eff_boundary(p,2u*axis,z)==2u)||
+  (normal==n&&eff_boundary(p,2u*axis+1u,z)==2u);float restricted=0.0f;
  if(p.burnerFaces!=0u&&axis==2u&&normal==0u&&burner[y*p.nx+x]!=0u)wall=false;
  if(!wall){if(normal>0u){uint left[3]={x,y,z};left[axis]=normal-1u;
    restricted+=0.5f*cellPhaseSource[cell_index(p,left[0],left[1],left[2])];}
@@ -343,8 +348,8 @@ inline float near_wall_wale_nu(thread const float (&g)[3][3],float dx){
  return denominator>0.0f?width*width*pow(sd2,1.5f)/denominator:0.0f;
 }
 inline bool near_wall_cell(constant Params& p,uint x,uint y,uint z){uint xyz[3]={x,y,z};
- for(uint a=0u;a<3u;++a){if(xyz[a]==0u&&p.boundary[2u*a]==2u)return true;
-  if(xyz[a]+1u==extent(p,a)&&p.boundary[2u*a+1u]==2u)return true;}return false;}
+ for(uint a=0u;a<3u;++a){if(xyz[a]==0u&&eff_boundary(p,2u*a,z)==2u)return true;
+  if(xyz[a]+1u==extent(p,a)&&eff_boundary(p,2u*a+1u,z)==2u)return true;}return false;}
 inline void stress_compact_cell(device const float* cellVelocity,device const float* cellDensity,
  device const float* molecularNu,device float* eddy,device float* muOut,device float* stress,
  constant Params& p,device const float* faceVelocity,uint gid,bool nearWallWale){
@@ -405,7 +410,7 @@ kernel void build_stress_fixed_mu_compact(device const float* cellVelocity [[buf
 // On a wall edge du_d/dx_c is zero, as in FDS (velo.f90 DUIDXJ_USE=0 at walls).
 inline float compact_edge_shear(device const float* faceVelocity,device const float* mu,
  constant Params& p,uint c,uint d,thread const uint (&right)[3],thread const uint (&left)[3],uint e){
- uint n=extent(p,d),bLow=p.boundary[2u*d],bHigh=p.boundary[2u*d+1u];
+ uint n=extent(p,d),bLow=eff_boundary(p,2u*d,right[2]),bHigh=eff_boundary(p,2u*d+1u,right[2]);
  uint plusXYZ[3]={right[0],right[1],right[2]},minusXYZ[3]={right[0],right[1],right[2]};
  bool plusExists=e<n||bHigh==0u,minusExists=e>0u||bLow==0u;
  plusXYZ[d]=e<n?e:0u;minusXYZ[d]=e>0u?e-1u:n-1u;
@@ -434,8 +439,8 @@ kernel void build_face_force_compact(device const float* faceDensity [[buffer(0)
  if(gid>=p.totalFaces)return;uint component=face_axis(p,gid),local=gid-p.faceOffset[component];
  uint x,y,z;face_coordinate(p,component,local,x,y,z);uint xyz[3]={x,y,z};
  uint normal=xyz[component],n=extent(p,component);bool periodic=p.boundary[2u*component]==0u;
- if(periodic&&normal==n)return;bool wall=(normal==0u&&p.boundary[2u*component]==2u)||
-  (normal==n&&p.boundary[2u*component+1u]==2u);
+ if(periodic&&normal==n)return;bool wall=(normal==0u&&eff_boundary(p,2u*component,z)==2u)||
+  (normal==n&&eff_boundary(p,2u*component+1u,z)==2u);
  bool inlet=p.burnerFaces!=0u&&component==2u&&normal==0u&&burner[y*p.nx+x]!=0u;
  float gravityValue=wall&&!inlet?0.0f:p.dt*(faceDensity[gid]-p.ambient)*p.gravity[component];gravity[gid]=gravityValue;
  float value=0.0f;
@@ -496,7 +501,7 @@ kernel void update_viscous_momentum(device float* momentum [[buffer(0)]],
  if(gid>=p.totalFaces)return;uint axis=face_axis(p,gid),local=gid-p.faceOffset[axis];
  uint x,y,z;face_coordinate(p,axis,local,x,y,z);uint coordinate=axis==0u?x:(axis==1u?y:z);
  uint n=extent(p,axis);bool periodic=p.boundary[2u*axis]==0u;if(periodic&&coordinate==n)return;
- bool wall=(coordinate==0u&&p.boundary[2u*axis]==2u)||(coordinate==n&&p.boundary[2u*axis+1u]==2u);
+ bool wall=(coordinate==0u&&eff_boundary(p,2u*axis,z)==2u)||(coordinate==n&&eff_boundary(p,2u*axis+1u,z)==2u);
  float value=wall?0.0f:momentum[gid]+dtSub*rate[gid];momentum[gid]=value;
  if(periodic&&coordinate==0u){uint xyz[3]={x,y,z};xyz[axis]=n;
   momentum[face_index(p,axis,xyz[0],xyz[1],xyz[2])]=value;}
@@ -507,7 +512,7 @@ kernel void add_gravity_momentum(device float* momentum [[buffer(0)]],
  if(gid>=p.totalFaces)return;uint axis=face_axis(p,gid),local=gid-p.faceOffset[axis];
  uint x,y,z;face_coordinate(p,axis,local,x,y,z);uint coordinate=axis==0u?x:(axis==1u?y:z);
  uint n=extent(p,axis);bool periodic=p.boundary[2u*axis]==0u;if(periodic&&coordinate==n)return;
- bool wall=(coordinate==0u&&p.boundary[2u*axis]==2u)||(coordinate==n&&p.boundary[2u*axis+1u]==2u);
+ bool wall=(coordinate==0u&&eff_boundary(p,2u*axis,z)==2u)||(coordinate==n&&eff_boundary(p,2u*axis+1u,z)==2u);
  float value=wall?0.0f:momentum[gid]+gravity[gid];momentum[gid]=value;
  if(periodic&&coordinate==0u){uint xyz[3]={x,y,z};xyz[axis]=n;
   momentum[face_index(p,axis,xyz[0],xyz[1],xyz[2])]=value;}
@@ -779,7 +784,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					{request.gravityMPerS2[0],request.gravityMPerS2[1],request.gravityMPerS2[2]},0.0f,
 					{}, {0u,static_cast<std::uint32_t>(faceCounts[0]),
 						static_cast<std::uint32_t>(faceCounts[0]+faceCounts[1])},
-					static_cast<std::uint32_t>(faces)};
+					static_cast<std::uint32_t>(faces),static_cast<std::uint32_t>(shape.sideWallMinZ),0u};
 				for( unsigned int side=0u;side<6u;++side ) p.boundary[side]=request.boundary[side];
 				id<MTLBuffer> rho=[context.device newBufferWithBytes:request.cellGasDensityKGPerM3.data()
 					length:cellBytes options:MTLResourceStorageModeShared];
@@ -979,7 +984,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					{input.gravityMPerS2[0],input.gravityMPerS2[1],input.gravityMPerS2[2]},0.0f,{},
 					{0u,static_cast<std::uint32_t>(faceCounts[0]),
 						static_cast<std::uint32_t>(faceCounts[0]+faceCounts[1])},
-					static_cast<std::uint32_t>(faces)};
+					static_cast<std::uint32_t>(faces),static_cast<std::uint32_t>(shape.sideWallMinZ),0u};
 				for( unsigned int side=0u;side<6u;++side ) p.boundary[side]=input.boundary[side];
 				p.burnerFaces=input.bottomFuelMask?static_cast<std::uint32_t>(shape.nx*shape.ny):0u;
 				id<MTLBuffer> parameters=[context.device newBufferWithBytes:&p length:sizeof(p)
@@ -1454,7 +1459,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					{request.gravityMPerS2[0],request.gravityMPerS2[1],request.gravityMPerS2[2]},0.0f,
 					{}, {0u,static_cast<std::uint32_t>(faceCounts[0]),
 						static_cast<std::uint32_t>(faceCounts[0]+faceCounts[1])},
-					static_cast<std::uint32_t>(faces)};
+					static_cast<std::uint32_t>(faces),static_cast<std::uint32_t>(shape.sideWallMinZ),0u};
 				for( unsigned int side=0u;side<6u;++side ) p.boundary[side]=request.boundary[side];
 				std::uint64_t trackedAllocationBytes=0u,trackedAllocationCount=0u;
 				auto recordAllocation=[&](id<MTLBuffer> buffer) -> id<MTLBuffer> {

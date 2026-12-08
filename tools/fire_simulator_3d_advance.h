@@ -1207,7 +1207,7 @@
 				const std::size_t y,const std::size_t z){
 				const std::size_t first=side<2?y:x,second=side<4?z:y;
 				const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-				unsigned int kind=boundary.kind[side];
+				unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,z);
 				if(side==4&&!boundary.bottomFuelMask.empty()&&boundary.bottomFuelMask[index])
 					kind=FuelInletBoundary3D;
 				return kind;
@@ -1281,8 +1281,8 @@
 				const std::size_t extent[]={shape.nx,shape.ny,shape.nz};
 				bool wall=false;
 				if(nearWallWale)for(unsigned axis=0;axis<3;++axis)
-					wall=wall||(xyz[axis]==0&&boundary.kind[2*axis]==AdiabaticWallBoundary3D)||
-						(xyz[axis]+1==extent[axis]&&boundary.kind[2*axis+1]==AdiabaticWallBoundary3D);
+					wall=wall||(xyz[axis]==0&&EffectiveOpenBoundaryKind3D(boundary,2*axis,xyz[2])==AdiabaticWallBoundary3D)||
+						(xyz[axis]+1==extent[axis]&&EffectiveOpenBoundaryKind3D(boundary,2*axis+1,xyz[2])==AdiabaticWallBoundary3D);
 				const double momentumEddy=wall?WallEddyViscosity3D(gradient,shape.cellWidthM):
 					evaluation.eddyViscosityM2PerS;
 				double scalarEddy=momentumEddy;
@@ -1414,7 +1414,7 @@
 				const std::size_t first=axis==0?y:x;
 				const std::size_t second=axis==2?y:z;
 				const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-				unsigned int kind=boundary.kind[side];
+				unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,z);
 				if(side==4&&!boundary.bottomFuelMask.empty()&&boundary.bottomFuelMask[index])
 					kind=FuelInletBoundary3D;
 				if(kind==FuelInletBoundary3D) return boundary.injectedState;
@@ -1976,7 +1976,7 @@
 								const std::size_t first=side<2?cellY:cellX;
 								const std::size_t second=side<4?cellZ:cellY;
 								const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-								unsigned int kind=boundary->kind[side];
+								unsigned int kind=EffectiveOpenBoundaryKind3D(*boundary,side,cellZ);
 								if(side==4&&!boundary->bottomFuelMask.empty()&&
 									boundary->bottomFuelMask[index])kind=FuelInletBoundary3D;
 								return kind!=PressureOpenBoundary3D;
@@ -2002,7 +2002,7 @@
 						if(lowerBoundary||upperBoundary){
 							const unsigned int side=2*component+(upperBoundary?1u:0u);
 							const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-							unsigned int kind=boundary->kind[side];
+							unsigned int kind=EffectiveOpenBoundaryKind3D(*boundary,side,std::min(z,shape.nz-1));
 							if(side==4&&!boundary->bottomFuelMask.empty()&&
 								boundary->bottomFuelMask[index])kind=FuelInletBoundary3D;
 							if(kind!=PressureOpenBoundary3D)divergence=0.0;
@@ -2446,7 +2446,7 @@
 				const std::size_t first=side<2?y:x;
 				const std::size_t second=side<4?z:y;
 				const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-				unsigned int kind=config.openBoundary.kind[side];
+				unsigned int kind=EffectiveOpenBoundaryKind3D(config.openBoundary,side,z);
 				if(side==4&&!config.openBoundary.bottomFuelMask.empty()&&
 					config.openBoundary.bottomFuelMask[index])kind=FuelInletBoundary3D;
 				return kind;

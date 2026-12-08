@@ -126,6 +126,8 @@ namespace RISE
 				FireCondensableBoundaryPressureOpen, FireCondensableBoundaryPressureOpen,
 				FireCondensableBoundaryPressureOpen, FireCondensableBoundaryPressureOpen,
 				FireCondensableBoundaryAdiabaticWall, FireCondensableBoundaryPressureOpen}};
+			//! Optional bottom-vented enclosure skirt z-cell threshold (0 = disabled).
+			std::size_t sideWallMinZ = 0u;
 			//! Staggered MAC face velocities (m/s), x-fast:
 			//! axis 0: (nx+1)*ny*nz, axis 1: nx*(ny+1)*nz, axis 2: nx*ny*(nz+1).
 			std::array<const std::vector<double>*,3> faceVelocityMPerS = {{nullptr, nullptr, nullptr}};

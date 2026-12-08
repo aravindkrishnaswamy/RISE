@@ -1,0 +1,1085 @@
+RISE ASCII SCENE 7
+#############################################################################################################
+#                                                                                                           #
+#   File:           fire_wood_acrylic_box_scene.RISEscene                                                   #
+#   Description:    Stage W2 wood campfire (0.30 m, 33 kW, `condensable_yield 0.015`) enclosed inside a     #
+#                   2.12 x 2.12 x 3.26 m clear cast-acrylic box (`dielectric_material`, ior 1.49) raised    #
+#                   0.224 m off the slate floor (`enclosure_skirt_m 0.25`, sideWallMinZ = 6).  Fresh room   #
+#                   air feeds under the open bottom skirt while rising smoke hits the clear acrylic         #
+#                   ceiling, spreads radially, curls into corner vortices, and fills the chamber.           #
+#                                                                                                           #
+#   Bake:           bin/tools/rise_sim bake <this scene> wood_box                                           #
+#   Render:         after the bake, bin/rise: `load <this scene>` then `render`                             #
+#                                                                                                           #
+#############################################################################################################
+
+scene_options
+{
+	scene_unit		1
+	fidelity_mode	preview
+}
+
+standard_shader
+{
+	name		global
+	shaderop	DefaultPathTracing
+}
+
+pathtracing_spectral_rasterizer
+{
+	samples				32
+	nmbegin				380
+	nmend				780
+	num_wavelengths		32
+	spectral_samples	1
+	hwss				true
+	pixel_filter		box
+	oidn_denoise		true
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/fire_wood_acrylic_box_linear
+	multiple			FALSE
+	type				EXR
+	bpp					32
+	color_space			Rec709RGB_Linear
+	exposure			0
+	display_transform	none
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/fire_wood_acrylic_box_aces
+	multiple			FALSE
+	type				PNG
+	bpp					16
+	color_space			sRGB
+	exposure			3.90
+	display_transform	aces
+}
+
+film
+{
+	width	768
+	height	960
+}
+
+animation_options
+{
+	time_start		5.0000
+	time_end		5.0000
+	num_frames		1
+	sample_seed		fixed
+}
+
+# 3/4 view framing the entire 2.12 x 2.12 x 3.26 m clear acrylic test chamber
+pinhole_camera
+{
+	name			camera
+	location		-0.509834 -4.359834 1.58
+	lookat			1.040166 1.040166 1.66
+	up				0 0 1
+	fov				46
+	exposure		0
+	scanning_rate	0
+	pixel_rate		0
+}
+
+
+################################################################################
+# DARK SLATE STUDIO FLOOR & BACKDROP
+################################################################################
+
+uniformcolor_painter
+{
+	name	pnt_mortar_bed
+	color	0.015 0.014 0.013
+}
+
+lambertian_material
+{
+	name		mat_mortar_bed
+	reflectance	pnt_mortar_bed
+}
+
+clippedplane_geometry
+{
+	name		geo_subfloor
+	pta			-7.9598 -4.9598 -0.008
+	ptb			10.0402 -4.9598 -0.008
+	ptc			10.0402 11.0402 -0.008
+	ptd			-7.9598 11.0402 -0.008
+	doublesided	true
+}
+
+standard_object
+{
+	name		subfloor
+	geometry	geo_subfloor
+	material	mat_mortar_bed
+}
+
+expression_painter
+{
+	name	pnt_slate_flag
+	def		r osl_object_random()
+	def		q P - vec3(1.040166, 1.040166, 0.0)
+	def		l fbm(vec3(q.x*5.5, q.y*5.5, 0.0) + vec3(r*23.0, r*11.0, 0.0), 4, 0.5, 2.0)
+	def		b smoothstep(0.58, 0.82, fbm(q*2.2 + vec3(r*7.0, 3.0, 0.0), 3, 0.5, 2.0))
+	expr	mix(vec3(0.052, 0.055, 0.062), vec3(0.068, 0.060, 0.052), b)*(0.84 + 0.30*r + 0.20*l)
+}
+
+scalar_painter
+{
+	name		sp_slate_h
+	def			q P - vec3(1.040166, 1.040166, 0.0)
+	def			l ridged(q*6.5, 4, 0.5, 2.0)
+	def			f fbm(q*55.0, 2, 0.5, 2.0)
+	expression	0.0014*l + 0.00025*f
+}
+
+relief_modifier
+{
+	name		rel_slate
+	height		sp_slate_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.25
+}
+
+orennayar_material
+{
+	name		mat_slate_base
+	reflectance	pnt_slate_flag
+	roughness	0.65
+}
+
+coated_material
+{
+	name			mat_slate
+	base			mat_slate_base
+	coat_ior		1.48
+	coat_roughness	0.28
+}
+
+box_geometry
+{
+	name	geo_flag_even
+	width	1.0
+	height	0.455
+	depth	0.020
+}
+
+standard_object
+{
+	name		flag_even_src
+	geometry	geo_flag_even
+	material	mat_slate
+	modifier	rel_slate
+	position	1.040166 1.040166 -1.0
+}
+
+standard_object
+{
+	name			flags_even
+	source			flag_even_src
+	count_u			15
+	count_v			12
+	position		expr(1.040166 - 4.88 + (i + 0.5)*0.68 - 0.18*frac(sin(j*12.9898 + 3.0)*43758.5453)) expr(1.040166 - 5.34 + j*0.92) expr(-0.0102 + 0.0014*frac(sin(i*3.1 + j*5.7 + 9.0)*43758.5453))
+	scale			0.674 1.0 1.0
+	object_random	expr(frac(sin(i*7.13 + j*3.71 + 12.0)*43758.5453))
+}
+
+box_geometry
+{
+	name	geo_flag_odd
+	width	1.0
+	height	0.455
+	depth	0.020
+}
+
+standard_object
+{
+	name		flag_odd_src
+	geometry	geo_flag_odd
+	material	mat_slate
+	modifier	rel_slate
+	position	1.040166 1.040166 -1.0
+}
+
+standard_object
+{
+	name			flags_odd
+	source			flag_odd_src
+	count_u			15
+	count_v			12
+	position		expr(1.040166 - 5.22 + (i + 0.5)*0.68 + 0.14*frac(sin(j*78.233 + 5.0)*43758.5453)) expr(1.040166 - 4.88 + j*0.92) expr(-0.0102 + 0.0014*frac(sin(i*4.3 + j*6.1 + 11.0)*43758.5453))
+	scale			0.674 1.0 1.0
+	object_random	expr(frac(sin(i*5.91 + j*2.83 + 19.0)*43758.5453))
+}
+
+expression_painter
+{
+	name	pnt_wall
+	def		q P - vec3(1.040166, 1.040166, 0.0)
+	def		n fbm(q*1.0, 3, 0.5, 2.0)
+	expr	vec3(0.068, 0.072, 0.080)*(0.96 + 0.08*n)
+}
+
+orennayar_material
+{
+	name		mat_wall
+	reflectance	pnt_wall
+	roughness	0.92
+}
+
+clippedplane_geometry
+{
+	name		geo_wall_back
+	pta			-8.9598 6.5402 0.0
+	ptb			11.0402 6.5402 0.0
+	ptc			11.0402 6.5402 12.0
+	ptd			-8.9598 6.5402 12.0
+	doublesided	true
+}
+
+standard_object
+{
+	name		wall_back
+	geometry	geo_wall_back
+	material	mat_wall
+}
+
+clippedplane_geometry
+{
+	name		geo_wall_right
+	pta			7.5402 -4.9598 0.0
+	ptb			7.5402 7.0402 0.0
+	ptc			7.5402 7.0402 12.0
+	ptd			7.5402 -4.9598 12.0
+	doublesided	true
+}
+
+standard_object
+{
+	name		wall_right
+	geometry	geo_wall_right
+	material	mat_wall
+}
+
+# Studio lighting: 2-light sculptural rig (crisp cool top-right rim + warm front-left fill)
+# Strong directional rim sculpts 3D smoke vortex folds and rolling ceiling-jet crests
+omni_light
+{
+	name		studio_key
+	power		1.6
+	position	-2.1598 -2.7598 4.20
+	color		1.0 0.97 0.94
+}
+
+omni_light
+{
+	name		smoke_rim
+	power		5.2
+	position	4.1402 3.6402 3.80
+	color		0.85 0.93 1.0
+}
+
+
+################################################################################
+# CLEAR CAST-ACRYLIC ENCLOSURE BOX (IOR 1.49, 22.4 cm VENTED BOTTOM SKIRT)
+################################################################################
+
+dielectric_material
+{
+	name		mat_clear_acrylic
+	tau			0.992
+	ior			1.49
+	scattering	1000000
+}
+
+# Front (south) clear acrylic wall: z in [Z_RIM, Z_MAX], inner face at Y_MIN
+box_geometry
+{
+	name	geo_acrylic_front
+	width	2.149123
+	height	0.014000
+	depth	3.018521
+}
+
+standard_object
+{
+	name			acrylic_front
+	geometry		geo_acrylic_front
+	material		mat_clear_acrylic
+	casts_shadows	FALSE
+	position		1.040166 -0.027395 1.733610
+}
+
+# Back (north) clear acrylic wall: inner face at Y_MAX
+standard_object
+{
+	name			acrylic_back
+	geometry		geo_acrylic_front
+	material		mat_clear_acrylic
+	casts_shadows	FALSE
+	position		1.040166 2.107727 1.733610
+}
+
+# Left (west) & Right (east) clear acrylic walls: inner faces at X_MIN, X_MAX
+box_geometry
+{
+	name	geo_acrylic_side
+	width	0.014000
+	height	2.121123
+	depth	3.018521
+}
+
+standard_object
+{
+	name			acrylic_left
+	geometry		geo_acrylic_side
+	material		mat_clear_acrylic
+	casts_shadows	FALSE
+	position		-0.027395 1.040166 1.733610
+}
+
+standard_object
+{
+	name			acrylic_right
+	geometry		geo_acrylic_side
+	material		mat_clear_acrylic
+	casts_shadows	FALSE
+	position		2.107727 1.040166 1.733610
+}
+
+# Top clear acrylic ceiling panel: inner face at Z_MAX
+box_geometry
+{
+	name	geo_acrylic_top
+	width	2.149123
+	height	2.149123
+	depth	0.014000
+}
+
+standard_object
+{
+	name			acrylic_top
+	geometry		geo_acrylic_top
+	material		mat_clear_acrylic
+	casts_shadows	FALSE
+	position		1.040166 1.040166 3.249870
+}
+
+# Dark brushed anodized-aluminum corner posts & slim skirt/ceiling rails
+uniformcolor_painter
+{
+	name	pnt_frame_alu
+	color	0.20 0.21 0.24
+}
+
+pbr_metallic_roughness_material
+{
+	name		mat_frame_alu
+	base_color	pnt_frame_alu
+	metallic	0.85
+	roughness	0.28
+}
+
+box_geometry
+{
+	name	geo_corner_post
+	width	0.0260
+	height	0.0260
+	depth	3.264870
+}
+
+standard_object
+{
+	name		post_sw
+	geometry	geo_corner_post
+	material	mat_frame_alu
+	position	-0.043395 -0.043395 1.632435
+}
+
+standard_object
+{
+	name		post_se
+	geometry	geo_corner_post
+	material	mat_frame_alu
+	position	2.123727 -0.043395 1.632435
+}
+
+standard_object
+{
+	name		post_nw
+	geometry	geo_corner_post
+	material	mat_frame_alu
+	position	-0.043395 2.123727 1.632435
+}
+
+standard_object
+{
+	name		post_ne
+	geometry	geo_corner_post
+	material	mat_frame_alu
+	position	2.123727 2.123727 1.632435
+}
+
+# Lower skirt trim rails at z = Z_RIM (frames the 22.4 cm open intake rim cleanly)
+box_geometry
+{
+	name	geo_rail_x
+	width	2.175123
+	height	0.0180
+	depth	0.0180
+}
+
+box_geometry
+{
+	name	geo_rail_y
+	width	0.0180
+	height	2.175123
+	depth	0.0180
+}
+
+standard_object
+{
+	name		skirt_rail_s
+	geometry	geo_rail_x
+	material	mat_frame_alu
+	position	1.040166 -0.043395 0.215350
+}
+
+standard_object
+{
+	name		skirt_rail_n
+	geometry	geo_rail_x
+	material	mat_frame_alu
+	position	1.040166 2.123727 0.215350
+}
+
+standard_object
+{
+	name		skirt_rail_w
+	geometry	geo_rail_y
+	material	mat_frame_alu
+	position	-0.043395 1.040166 0.215350
+}
+
+standard_object
+{
+	name		skirt_rail_e
+	geometry	geo_rail_y
+	material	mat_frame_alu
+	position	2.123727 1.040166 0.215350
+}
+
+# Top ceiling perimeter rails at z = Z_MAX + THICK
+box_geometry
+{
+	name	geo_top_rail_x
+	width	2.175123
+	height	0.0220
+	depth	0.0220
+}
+
+box_geometry
+{
+	name	geo_top_rail_y
+	width	0.0220
+	height	2.175123
+	depth	0.0220
+}
+
+standard_object
+{
+	name		top_rail_s
+	geometry	geo_top_rail_x
+	material	mat_frame_alu
+	position	1.040166 -0.043395 3.256870
+}
+
+standard_object
+{
+	name		top_rail_n
+	geometry	geo_top_rail_x
+	material	mat_frame_alu
+	position	1.040166 2.123727 3.256870
+}
+
+standard_object
+{
+	name		top_rail_w
+	geometry	geo_top_rail_y
+	material	mat_frame_alu
+	position	-0.043395 1.040166 3.256870
+}
+
+standard_object
+{
+	name		top_rail_e
+	geometry	geo_top_rail_y
+	material	mat_frame_alu
+	position	2.123727 1.040166 3.256870
+}
+
+
+################################################################################
+# WOOD CAMPFIRE BASE (0.30 m Stone Ring + 1050 K Char Bed + Charred Logs)
+################################################################################
+
+expression_painter
+{
+	name	pnt_wood_ash
+	def		q P - vec3(1.040166, 1.040166, 0.0)
+	def		n fbm(q*24.0, 4, 0.5, 2.0)
+	def		r length(vec3(q.x, q.y, 0.0))
+	def		edge smoothstep(0.26, 0.16, r)
+	expr	mix(vec3(0.048, 0.047, 0.046), vec3(0.095, 0.091, 0.086), edge*(0.45 + 0.55*n))
+}
+
+orennayar_material
+{
+	name		mat_wood_ash
+	reflectance	pnt_wood_ash
+	roughness	0.96
+}
+
+lathe_geometry
+{
+	name			geo_ash_apron
+	axis			z
+	n_radial		64
+	profile_point	0.000 0.000
+	profile_point	0.275 0.000
+	profile_point	0.255 0.003
+	profile_point	0.210 0.005
+	profile_point	0.000 0.005
+}
+
+standard_object
+{
+	name		wood_ash_apron
+	geometry	geo_ash_apron
+	material	mat_wood_ash
+	position	1.040166 1.040166 0.0
+}
+
+blackbody_painter
+{
+	name		ember_glow
+	temperature	1050
+	scale		1.0
+}
+
+expression_painter
+{
+	name	pnt_charred_wood
+	def		r osl_object_random()
+	def		q P - vec3(1.040166, 1.040166, 0.0)
+	def		cr worley_f1(q*85.0 + vec3(r*5.0, r*7.0, 0.0), 1.0)
+	def		gr fbm(vec3(q.x*18.0, q.y*65.0, q.z*65.0) + vec3(r*11.0, 0.0, 0.0), 3, 0.5, 2.0)
+	def		dist smoothstep(0.11, 0.23, length(vec3(q.x, q.y, 0.0)))
+	def		char_col vec3(0.022, 0.020, 0.019)*(0.70 + 0.55*smoothstep(0.08, 0.55, cr))
+	def		bark_col vec3(0.075, 0.052, 0.036)*(0.75 + 0.45*gr)
+	expr	mix(char_col, bark_col, dist*0.58)
+}
+
+scalar_painter
+{
+	name		sp_char_h
+	def			q P - vec3(1.040166, 1.040166, 0.0)
+	expression	0.0020*fbm(q*55.0, 3, 0.5, 2.0) - 0.0022*smoothstep(0.28, 0.0, worley_f1(q*90.0, 1.0))
+}
+
+relief_modifier
+{
+	name		rel_char
+	height		sp_char_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.50
+}
+
+orennayar_material
+{
+	name		mat_charred_wood
+	reflectance	pnt_charred_wood
+	roughness	0.92
+}
+
+lambertian_luminaire_material
+{
+	name		glowing_char_mat
+	exitance	ember_glow
+	scale		1.0
+	material	mat_charred_wood
+}
+
+cylinder_geometry
+{
+	name	geo_ember_bed
+	axis	z
+	radius	0.155
+	height	0.014
+}
+
+standard_object
+{
+	name		glowing_char_bed
+	geometry	geo_ember_bed
+	material	glowing_char_mat
+	position	1.040166 1.040166 0.007
+}
+
+ellipsoid_geometry
+{
+	name	geo_coal_chunk
+	radii	0.024 0.016 0.010
+}
+
+standard_object
+{
+	name		coal_chunk_src
+	geometry	geo_coal_chunk
+	material	mat_charred_wood
+	modifier	rel_char
+	position	1.040166 1.040166 -1.0
+}
+
+standard_object
+{
+	name			coal_chunk_00
+	source			coal_chunk_src
+	position		1.075166 1.040166 0.014000
+	orientation		0 0 0.0
+	scale			0.650 0.650 0.600
+	object_random	0.8541
+}
+standard_object
+{
+	name			coal_chunk_01
+	source			coal_chunk_src
+	position		1.114848 1.048135 0.014718
+	orientation		0 0 53.0
+	scale			0.900 0.836 0.726
+	object_random	0.4721
+}
+standard_object
+{
+	name			coal_chunk_02
+	source			coal_chunk_src
+	position		1.090916 1.143599 0.012606
+	orientation		0 0 106.0
+	scale			0.799 0.672 0.851
+	object_random	0.0902
+}
+standard_object
+{
+	name			coal_chunk_03
+	source			coal_chunk_src
+	position		1.063618 1.084686 0.015989
+	orientation		0 0 159.0
+	scale			0.699 0.858 0.677
+	object_random	0.7082
+}
+standard_object
+{
+	name			coal_chunk_04
+	source			coal_chunk_src
+	position		1.060194 1.128346 0.011532
+	orientation		0 0 212.0
+	scale			0.948 0.693 0.803
+	object_random	0.3262
+}
+standard_object
+{
+	name			coal_chunk_05
+	source			coal_chunk_src
+	position		0.951997 1.136420 0.016805
+	orientation		0 0 265.0
+	scale			0.848 0.879 0.628
+	object_random	0.9443
+}
+standard_object
+{
+	name			coal_chunk_06
+	source			coal_chunk_src
+	position		1.002691 1.094055 0.011022
+	orientation		0 0 318.0
+	scale			0.747 0.715 0.754
+	object_random	0.5623
+}
+standard_object
+{
+	name			coal_chunk_07
+	source			coal_chunk_src
+	position		0.949317 1.094281 0.016978
+	orientation		0 0 11.0
+	scale			0.997 0.901 0.880
+	object_random	0.1803
+}
+standard_object
+{
+	name			coal_chunk_08
+	source			coal_chunk_src
+	position		1.001707 1.026392 0.011194
+	orientation		0 0 64.0
+	scale			0.896 0.737 0.706
+	object_random	0.7984
+}
+standard_object
+{
+	name			coal_chunk_09
+	source			coal_chunk_src
+	position		0.960021 1.028721 0.016470
+	orientation		0 0 117.0
+	scale			0.796 0.923 0.831
+	object_random	0.4164
+}
+standard_object
+{
+	name			coal_chunk_10
+	source			coal_chunk_src
+	position		0.949942 0.959443 0.012009
+	orientation		0 0 170.0
+	scale			0.696 0.759 0.657
+	object_random	0.0344
+}
+standard_object
+{
+	name			coal_chunk_11
+	source			coal_chunk_src
+	position		1.035788 0.984166 0.015396
+	orientation		0 0 223.0
+	scale			0.945 0.944 0.783
+	object_random	0.6525
+}
+standard_object
+{
+	name			coal_chunk_12
+	source			coal_chunk_src
+	position		1.011139 0.948369 0.013280
+	orientation		0 0 276.0
+	scale			0.845 0.780 0.608
+	object_random	0.2705
+}
+standard_object
+{
+	name			coal_chunk_13
+	source			coal_chunk_src
+	position		1.097033 0.916204 0.014003
+	orientation		0 0 329.0
+	scale			0.744 0.966 0.734
+	object_random	0.8885
+}
+standard_object
+{
+	name			coal_chunk_14
+	source			coal_chunk_src
+	position		1.102130 1.004511 0.014715
+	orientation		0 0 22.0
+	scale			0.994 0.802 0.860
+	object_random	0.5066
+}
+standard_object
+{
+	name			coal_chunk_15
+	source			coal_chunk_src
+	position		1.123119 0.965517 0.012609
+	orientation		0 0 75.0
+	scale			0.893 0.988 0.685
+	object_random	0.1246
+}
+
+# Natural cleft fire-ring stones
+expression_painter
+{
+	name	pnt_stone
+	def		r osl_object_random()
+	def		q P - vec3(1.040166, 1.040166, 0.0)
+	def		n fbm(q*14.0 + vec3(r*13.0, r*7.0, 0.0), 4, 0.5, 2.0)
+	def		soot smoothstep(0.29, 0.20, length(vec3(q.x, q.y, 0.0)))
+	def		rock mix(vec3(0.085, 0.082, 0.078), vec3(0.118, 0.105, 0.092), r)*(0.80 + 0.35*n)
+	expr	mix(rock, vec3(0.032, 0.030, 0.029), soot*0.65)
+}
+
+scalar_painter
+{
+	name		sp_stone_h
+	def			q P - vec3(1.040166, 1.040166, 0.0)
+	expression	0.0032*ridged(q*18.0, 4, 0.5, 2.0)
+}
+
+relief_modifier
+{
+	name		rel_stone
+	height		sp_stone_h
+	domain		surface
+	scale		1.0
+	step		0
+	max_slope	0.40
+}
+
+orennayar_material
+{
+	name		mat_stone
+	reflectance	pnt_stone
+	roughness	0.88
+}
+
+ellipsoid_geometry
+{
+	name	geo_stone
+	radii	0.065 0.050 0.040
+}
+
+standard_object
+{
+	name		stone_src
+	geometry	geo_stone
+	material	mat_stone
+	modifier	rel_stone
+	position	1.040166 1.040166 -1.0
+}
+
+standard_object
+{
+	name			stone_00
+	source			stone_src
+	position		1.300620 1.057674 0.030000
+	orientation		0.00 5.00 93.85
+	scale			1.2615 1.0000 1.2000
+	object_random	0.0000
+}
+standard_object
+{
+	name			stone_01
+	source			stone_src
+	position		1.242677 1.144350 0.022671
+	orientation		-3.18 -4.85 106.11
+	scale			0.9026 1.0083 0.8692
+	object_random	0.6180
+}
+standard_object
+{
+	name			stone_02
+	source			stone_src
+	position		1.195205 1.241383 0.035875
+	orientation		5.39 4.43 133.99
+	scale			1.0220 0.9834 0.7523
+	object_random	0.2361
+}
+standard_object
+{
+	name			stone_03
+	source			stone_src
+	position		1.044654 1.289293 0.032620
+	orientation		-5.97 -3.74 183.73
+	scale			1.2218 1.0249 1.1587
+	object_random	0.8541
+}
+standard_object
+{
+	name			stone_04
+	source			stone_src
+	position		0.987987 1.264098 0.022025
+	orientation		4.73 2.84 205.11
+	scale			0.8362 0.9669 1.0128
+	object_random	0.4721
+}
+standard_object
+{
+	name			stone_05
+	source			stone_src
+	position		0.821330 1.185519 0.033773
+	orientation		-2.05 -1.77 240.72
+	scale			1.1503 1.0413 0.7007
+	object_random	0.0902
+}
+standard_object
+{
+	name			stone_06
+	source			stone_src
+	position		0.820739 1.122473 0.034951
+	orientation		-1.24 0.60 240.70
+	scale			1.1174 0.9506 1.0484
+	object_random	0.7082
+}
+standard_object
+{
+	name			stone_07
+	source			stone_src
+	position		0.809358 0.964985 0.022258
+	orientation		4.16 0.60 277.13
+	scale			0.8471 1.0574 1.1357
+	object_random	0.3262
+}
+standard_object
+{
+	name			stone_08
+	source			stone_src
+	position		0.843773 0.871438 0.031255
+	orientation		-5.82 -1.77 311.16
+	scale			1.2401 0.9347 0.7316
+	object_random	0.9443
+}
+standard_object
+{
+	name			stone_09
+	source			stone_src
+	position		0.950034 0.831776 0.036736
+	orientation		5.71 2.84 347.90
+	scale			0.9867 1.0731 0.9055
+	object_random	0.5623
+}
+standard_object
+{
+	name			stone_10
+	source			stone_src
+	position		1.095963 0.789146 0.023346
+	orientation		-3.86 -3.74 380.57
+	scale			0.9314 0.9192 1.1972
+	object_random	0.1803
+}
+standard_object
+{
+	name			stone_11
+	source			stone_src
+	position		1.151896 0.821768 0.028598
+	orientation		0.84 4.43 381.89
+	scale			1.2585 1.0883 0.8346
+	object_random	0.7984
+}
+standard_object
+{
+	name			stone_12
+	source			stone_src
+	position		1.258954 0.961824 0.037778
+	orientation		2.43 -4.85 418.32
+	scale			0.8779 0.9043 0.7774
+	object_random	0.4164
+}
+
+# Charred crib logs scaled to the 0.30 m campfire
+cylinder_geometry
+{
+	name	geo_log_base
+	axis	x
+	radius	0.028
+	height	0.34
+}
+
+cylinder_geometry
+{
+	name	geo_log_med
+	axis	x
+	radius	0.025
+	height	0.31
+}
+
+cylinder_geometry
+{
+	name	geo_log_short
+	axis	x
+	radius	0.022
+	height	0.24
+}
+
+standard_object
+{
+	name			wood_log_01
+	geometry		geo_log_base
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.020166 0.925166 0.028
+	orientation		0 2 12
+	object_random	0.17
+}
+
+standard_object
+{
+	name			wood_log_02
+	geometry		geo_log_base
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.055166 1.152166 0.029
+	orientation		0 -2 -14
+	object_random	0.43
+}
+
+standard_object
+{
+	name			wood_log_03
+	geometry		geo_log_med
+	material		mat_charred_wood
+	modifier		rel_char
+	position		0.935166 1.055166 0.052
+	orientation		0 -5 78
+	object_random	0.68
+}
+
+standard_object
+{
+	name			wood_log_04
+	geometry		geo_log_med
+	material		mat_charred_wood
+	modifier		rel_char
+	position		1.148166 1.028166 0.054
+	orientation		0 6 -104
+	object_random	0.82
+}
+
+standard_object
+{
+	name			wood_log_05
+	geometry		geo_log_short
+	material		mat_charred_wood
+	modifier		rel_char
+	position		0.975166 1.128166 0.060
+	orientation		0 8 -28
+	object_random	0.29
+}
+
+
+################################################################################
+# TRAPPED STAGE W2 WOOD FIRE & CONDENSED SMOKE VOLUME
+################################################################################
+
+fire_simulation
+{
+	name					wood_box
+	fuel					wood
+	pool_diameter_m			0.30
+	heat_release_rate_kw	33
+	condensable_yield		0.015
+	enclosure_skirt_m		0.25
+	tier					6
+	mode					fast
+	frame_origin_s			0.5
+	end_time_s				8.0
+}
+
+fire_medium
+{
+	name				sequence_fire
+	fidelity_mode		preview
+	source				wood_box.volume
+	channel_carbon		carbon
+	channel_temperature	temperature
+	channel_condensed	condensed
+	channel_reaction	reaction
+	channel_chem_ch		chem_CH
+	channel_chem_c2		chem_C2
+	channel_chem_co2	chem_CO2
+	channel_velocity	velocity
+}
+
+global_medium
+{
+	medium	sequence_fire
+}

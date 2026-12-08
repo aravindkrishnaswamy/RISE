@@ -604,6 +604,31 @@ int main(int argc,char** argv)
 			!FireCase::BuildMethaneV1(badWoodCondHigh, wood, {wood.RecordId()}, badCondOut, error),
 			"FireCase refuses condensable_yield on non-wood fuels or above 0.10");
 
+		// Opt-in vented-skirt clear enclosure: identity-bearing, round-trips, fails closed.
+		FireCase::AuthoredV1 enclosedAuthored = woodSmokeAuthored;
+		enclosedAuthored.hasEnclosureSkirtM = true;
+		enclosedAuthored.enclosureSkirtM = 0.25;
+		FireCase::RecordV1 enclosedRec, enclosedParsed;
+		Check(FireCase::BuildMethaneV1(enclosedAuthored, wood, {wood.RecordId()}, enclosedRec, error) &&
+			enclosedRec.caseRecordId != woodSmokeRec.caseRecordId &&
+			enclosedRec.derived.enclosureModelVersion == "enclosure_vented_skirt_v1" &&
+			enclosedRec.derived.enclosureSkirtM == 0.25 &&
+			enclosedRec.derived.enclosureSideWallMinZ >= 1u &&
+			enclosedRec.derived.enclosureSideWallMinZ < enclosedRec.derived.nz - 1u &&
+			FireCase::ValidateMethaneEnvelopeV1(enclosedRec.envelopeBytes, wood, enclosedParsed, error) &&
+			enclosedParsed.caseRecordId == enclosedRec.caseRecordId &&
+			enclosedParsed.authored.hasEnclosureSkirtM &&
+			enclosedParsed.authored.enclosureSkirtM == 0.25,
+			"enclosure_skirt_m is identity-bearing, derives side_wall_min_z, and round-trips through FireCase");
+		FireCase::AuthoredV1 badEncHigh = woodAuthored;
+		badEncHigh.hasEnclosureSkirtM = true; badEncHigh.enclosureSkirtM = 2.0;
+		FireCase::AuthoredV1 badEncZero = woodAuthored;
+		badEncZero.hasEnclosureSkirtM = true; badEncZero.enclosureSkirtM = 0.0;
+		FireCase::RecordV1 badEncOut;
+		Check(!FireCase::BuildMethaneV1(badEncHigh, wood, {wood.RecordId()}, badEncOut, error) &&
+			!FireCase::BuildMethaneV1(badEncZero, wood, {wood.RecordId()}, badEncOut, error),
+			"FireCase refuses enclosure_skirt_m outside (0, 1.5]");
+
 		// Stage W2 FireCondensableStream unit gates: Clausius-Clapeyron saturation,
 		// cool->reheat->cool conservation, dt-halving convergence, 3D finite-volume conservation,
 		// and Oxford ARIA mid-IR upper bound.
@@ -754,6 +779,46 @@ int main(int argc,char** argv)
 		}
 		Check(std::fabs(spec.pSatRefPa - std::exp(31.19 - 12066.0 / 400.0)) < 1.0e-15,
 			"levoglucosan p_sat,ref literal matches exp(31.19 - 12066/400) to IEEE-754 precision");
+		// Vented-skirt enclosure in FireCondensableStream: solid ceiling + side walls for z >= 2
+		// must trap 100% of upward/lateral smoke in the upper box with zero outflow.
+		{
+			const std::array<std::size_t,3> eDims = {{6u, 6u, 6u}};
+			const std::size_t eCells = eDims[0] * eDims[1] * eDims[2];
+			FireCondensableFieldState encField;
+			encField.Reset(eDims, 0.05, 0.02);
+			std::vector<double> eu((eDims[0] + 1u) * eDims[1] * eDims[2], 0.0);
+			std::vector<double> ev(eDims[0] * (eDims[1] + 1u) * eDims[2], 0.0);
+			std::vector<double> ew(eDims[0] * eDims[1] * (eDims[2] + 1u), 0.0);
+			for (std::size_t z = 2u; z < eDims[2]; ++z)
+				for (std::size_t y = 0; y < eDims[1]; ++y)
+					for (std::size_t x = 0; x <= eDims[0]; ++x)
+						eu[(z * eDims[1] + y) * (eDims[0] + 1u) + x] = (x >= eDims[0] / 2u) ? 0.4 : -0.4;
+			for (std::size_t z = 1u; z < eDims[2]; ++z)
+				for (std::size_t y = 0; y < eDims[1]; ++y)
+					for (std::size_t x = 0; x < eDims[0]; ++x)
+						ew[(z * eDims[1] + y) * eDims[0] + x] = 0.6;
+			std::vector<double> eDiff(eCells, 0.005), eTau(eCells, 0.02), eRho(eCells, 1.0), eWc(eCells, 28.97);
+			std::vector<double> eTemp(eCells, 340.0), eReact(eCells, 0.0);
+			eReact[(3u * eDims[1] + 3u) * eDims[0] + 3u] = 0.05;
+			FireCondensableStepInput eIn;
+			eIn.dimensions = eDims; eIn.cellWidthM = 0.05;
+			eIn.boundary[5] = FireCondensableBoundaryAdiabaticWall;
+			eIn.sideWallMinZ = 2u;
+			eIn.faceVelocityMPerS = {{&eu, &ev, &ew}};
+			eIn.diffusivityM2PerS = &eDiff; eIn.mixingTimeS = &eTau;
+			eIn.carrierGasDensityKGPerM3 = &eRho; eIn.carrierMolarMassKGPerKMol = &eWc;
+			eIn.temperatureK = &eTemp; eIn.reactedFuelKGPerM3 = &eReact;
+			eIn.dtS = 0.01;
+			bool encOk = true;
+			for (int s = 0; s < 15 && encOk; ++s)
+				encOk = AdvanceCondensableStreamStep(encField, eIn, spec, &error);
+			Check(encOk &&
+				encField.cumulativeOutflowVaporKG == 0.0 &&
+				encField.cumulativeOutflowCondensedKG == 0.0 &&
+				encField.TotalCondensedMassKG() > 1.0e-7 &&
+				encField.ConservationRelativeError() < 1.0e-12,
+				"vented-skirt enclosure traps condensable smoke at ceiling and upper side walls with zero outflow");
+		}
 	}
 	std::printf("FireCaseTest: %d failures\n",failures);
 	return failures?1:0;

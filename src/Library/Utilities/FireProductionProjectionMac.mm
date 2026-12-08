@@ -147,8 +147,9 @@ namespace RISE
 			std::uint32_t sideOffset[6];
 			std::uint32_t burnerFaces;
 			float injectedDensity;
+			std::uint32_t sideWallMinZ;
 		};
-		static_assert(sizeof(MetalLevelParameters)==96u,
+		static_assert(sizeof(MetalLevelParameters)==100u,
 			"P2 working-set certificate binds the serialized Metal level payload");
 
 		struct MetalAxisParameters
@@ -190,8 +191,11 @@ namespace RISE
 using namespace metal;
 struct LevelParams {
  uint nx,ny,nz,nullspace;float sx,sy,sz,ambient,dt;uint restoration;uint boundary[6];uint sideOffset[6];
- uint burnerFaces;float injectedDensity;
+ uint burnerFaces;float injectedDensity;uint sideWallMinZ;
 };
+inline uint eff_boundary(constant LevelParams& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
 struct AxisParams {uint axis,storeDensity,side,padding;};
 struct ReductionParams {uint count,width,offset,diagnosticIndex;};
 inline uint cell_index(constant LevelParams& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
@@ -216,14 +220,15 @@ inline float stored_face_density(device const float* rho,constant LevelParams& p
  if(coordinate>0u&&coordinate<extent){if(axis==0u)--lx;if(axis==1u)--ly;if(axis==2u)--lz;
   return 0.5f*rho[cell_index(p,lx,ly,lz)]+0.5f*rho[cell_index(p,hx,hy,hz)];}
  uint side=2u*axis+(coordinate?1u:0u);
- if(p.boundary[side]==0u){
+ uint eff=eff_boundary(p,side,z);
+ if(eff==0u){
   if(axis==0u){lx=p.nx-1u;hx=0u;}if(axis==1u){ly=p.ny-1u;hy=0u;}
   if(axis==2u){lz=p.nz-1u;hz=0u;}
   return 0.5f*rho[cell_index(p,lx,ly,lz)]+0.5f*rho[cell_index(p,hx,hy,hz)];
  }
  if(axis==0u)hx=coordinate?p.nx-1u:0u;if(axis==1u)hy=coordinate?p.ny-1u:0u;
  if(axis==2u)hz=coordinate?p.nz-1u:0u;float interior=rho[cell_index(p,hx,hy,hz)];
- return p.boundary[side]==1u?0.5f*interior+0.5f*p.ambient:interior;
+ return eff==1u?0.5f*interior+0.5f*p.ambient:interior;
 }
 inline bool burner_face(device const float* burner,constant LevelParams& p,
  uint axis,uint x,uint y,uint z){return p.burnerFaces!=0u&&axis==2u&&z==0u&&
@@ -236,7 +241,7 @@ kernel void build_faces(device const float* rho [[buffer(0)]],device float* beta
  uint coordinate=a.axis==0u?x:(a.axis==1u?y:z),extent=a.axis==0u?p.nx:(a.axis==1u?p.ny:p.nz);
  uint side=2u*a.axis+(coordinate?1u:0u);float d=stored_face_density(rho,p,a.axis,x,y,z);
  if(burner_face(burner,p,a.axis,x,y,z))d=0.5f*p.injectedDensity+0.5f*rho[cell_index(p,x,y,0u)];
- bool wall=(coordinate==0u||coordinate==extent)&&p.boundary[side]==2u;
+ bool wall=(coordinate==0u||coordinate==extent)&&eff_boundary(p,side,z)==2u;
  beta[gid]=wall?0.0f:1.0f/d;if(a.storeDensity!=0u)stored[gid]=d;
 }
 kernel void build_diagonal(device const float* bx [[buffer(0)]],device const float* by [[buffer(1)]],
@@ -248,8 +253,9 @@ kernel void build_diagonal(device const float* bx [[buffer(0)]],device const flo
   uint hx=x,hy=y,hz=z;if(axis==0u)++hx;if(axis==1u)++hy;if(axis==2u)++hz;
   float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz),scale=1.0f/(spacing*spacing);
   float lo=beta[axis][face_index(p,axis,x,y,z)]*scale,hi=beta[axis][face_index(p,axis,hx,hy,hz)]*scale;
-  value+=(c>0u||p.boundary[2u*axis]==0u)?lo:(p.boundary[2u*axis]==1u?2.0f*lo:0.0f);
-  value+=(c+1u<n||p.boundary[2u*axis+1u]==0u)?hi:(p.boundary[2u*axis+1u]==1u?2.0f*hi:0.0f);
+  uint effLo=eff_boundary(p,2u*axis,z),effHi=eff_boundary(p,2u*axis+1u,z);
+  value+=(c>0u||effLo==0u)?lo:(effLo==1u?2.0f*lo:0.0f);
+  value+=(c+1u<n||effHi==0u)?hi:(effHi==1u?2.0f*hi:0.0f);
  }
  diagonal[gid]=value;
 }
@@ -270,7 +276,7 @@ kernel void setup_velocity(device const float* momentumIn [[buffer(0)]],device c
  uint gid [[thread_position_in_grid]]){
  if(gid>=face_count(p,a.axis))return;uint x,y,z;face_coordinate(p,a.axis,gid,x,y,z);
  uint coordinate=a.axis==0u?x:(a.axis==1u?y:z),extent=a.axis==0u?p.nx:(a.axis==1u?p.ny:p.nz);
- uint side=2u*a.axis+(coordinate?1u:0u);bool wall=(coordinate==0u||coordinate==extent)&&p.boundary[side]==2u;
+ uint side=2u*a.axis+(coordinate?1u:0u);bool wall=(coordinate==0u||coordinate==extent)&&eff_boundary(p,side,z)==2u;
  if(burner_face(burner,p,a.axis,x,y,z)){momentumOut[gid]=burner[p.burnerFaces+y*p.nx+x];
  velocity[gid]=momentumOut[gid]/stored[gid];return;}
  momentumOut[gid]=wall?0.0f:momentumIn[gid];velocity[gid]=wall?0.0f:momentumIn[gid]/stored[gid];
@@ -292,6 +298,7 @@ kernel void classify_open(device const float* vx [[buffer(0)]],device const floa
  uint cx=axis==0u?(positive?p.nx-1u:0u):x,cy=axis==1u?(positive?p.ny-1u:0u):y;
  uint cz=axis==2u?(positive?p.nz-1u:0u):z;uint inflowIndex=p.sideOffset[side]+gid;
  bool sealedClass=(a.padding&1u)!=0u,sealedHead=(a.padding&2u)!=0u;
+ if(eff_boundary(p,side,cz)!=1u){if(!sealedClass)inflow[inflowIndex]=0u;if(!sealedHead)pb[p.sideOffset[side]+gid]=0.0f;return;}
  bool inside=sealedClass?inflow[inflowIndex]!=0u:outward<0.0f;
  if(!sealedClass)inflow[inflowIndex]=inside?1u:0u;
  if(!sealedHead){float pressure=0.0f;if(inside&&p.restoration==0u){float speed2=normal*normal;
@@ -307,7 +314,10 @@ kernel void classify_endpoint(device const float* vx [[buffer(0)]],device const 
  if(axis==0u){x=positive?p.nx:0u;y=u;z=v;}if(axis==1u){x=u;y=positive?p.ny:0u;z=v;}
  if(axis==2u){x=u;y=v;z=positive?p.nz:0u;}device const float* vel[3]={vx,vy,vz};
  float outward=(positive?1.0f:-1.0f)*vel[axis][face_index(p,axis,x,y,z)];
- uint index=p.sideOffset[side]+gid;if(outward < -tolerance)inflow[index]=1u;
+ uint index=p.sideOffset[side]+gid;
+ uint cz=axis==2u?(positive?p.nz-1u:0u):z;
+ if(eff_boundary(p,side,cz)!=1u){inflow[index]=0u;return;}
+ if(outward < -tolerance)inflow[index]=1u;
  else if(outward > tolerance)inflow[index]=0u;
 }
 kernel void build_rhs(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
@@ -324,7 +334,7 @@ kernel void build_rhs(device const float* vx [[buffer(0)]],device const float* v
  float value=-residual/p.dt;absoluteResidual[gid]=abs(residual);
  device const float* beta[3]={bx,by,bz};uint coordinate[3]={x,y,z},extent[3]={p.nx,p.ny,p.nz};
  for(uint axis=0u;axis<3u;++axis)for(uint high=0u;high<2u;++high){uint side=2u*axis+high;
-  if(p.restoration!=0u||p.boundary[side]!=1u||coordinate[axis]!=(high?extent[axis]-1u:0u))continue;
+  if(p.restoration!=0u||eff_boundary(p,side,z)!=1u||coordinate[axis]!=(high?extent[axis]-1u:0u))continue;
   uint fx=x,fy=y,fz=z;if(axis==0u&&high!=0u)++fx;if(axis==1u&&high!=0u)++fy;if(axis==2u&&high!=0u)++fz;
   uint sideIndex=side<2u?z*p.ny+y:(side<4u?z*p.nx+x:y*p.nx+x);
   float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz);
@@ -339,16 +349,17 @@ inline float apply_operator(device const float* pressure,device const float* bx,
  for(uint axis=0u;axis<3u;++axis){uint hx=x,hy=y,hz=z;if(axis==0u)++hx;if(axis==1u)++hy;if(axis==2u)++hz;
   float spacing=axis==0u?p.sx:(axis==1u?p.sy:p.sz),scale=1.0f/(spacing*spacing);
   float lo=beta[axis][face_index(p,axis,x,y,z)]*scale,hi=beta[axis][face_index(p,axis,hx,hy,hz)]*scale;
+  uint effLo=eff_boundary(p,2u*axis,z),effHi=eff_boundary(p,2u*axis+1u,z);
   if(coordinate[axis]>0u){uint px=x,py=y,pz=z;if(axis==0u)--px;if(axis==1u)--py;if(axis==2u)--pz;
    value+=lo*(pressure[cell]-pressure[cell_index(p,px,py,pz)]);
-  }else if(p.boundary[2u*axis]==0u){uint px=x,py=y,pz=z;if(axis==0u)px=p.nx-1u;if(axis==1u)py=p.ny-1u;if(axis==2u)pz=p.nz-1u;
+  }else if(effLo==0u){uint px=x,py=y,pz=z;if(axis==0u)px=p.nx-1u;if(axis==1u)py=p.ny-1u;if(axis==2u)pz=p.nz-1u;
    value+=lo*(pressure[cell]-pressure[cell_index(p,px,py,pz)]);
-  }else if(p.boundary[2u*axis]==1u)value+=2.0f*lo*pressure[cell];
+  }else if(effLo==1u)value+=2.0f*lo*pressure[cell];
   if(coordinate[axis]+1u<extent[axis]){uint px=x,py=y,pz=z;if(axis==0u)++px;if(axis==1u)++py;if(axis==2u)++pz;
    value+=hi*(pressure[cell]-pressure[cell_index(p,px,py,pz)]);
-  }else if(p.boundary[2u*axis+1u]==0u){uint px=x,py=y,pz=z;if(axis==0u)px=0u;if(axis==1u)py=0u;if(axis==2u)pz=0u;
+  }else if(effHi==0u){uint px=x,py=y,pz=z;if(axis==0u)px=0u;if(axis==1u)py=0u;if(axis==2u)pz=0u;
    value+=hi*(pressure[cell]-pressure[cell_index(p,px,py,pz)]);
-  }else if(p.boundary[2u*axis+1u]==1u)value+=2.0f*hi*pressure[cell];
+  }else if(effHi==1u)value+=2.0f*hi*pressure[cell];
  }return value;
 }
 kernel void jacobi(device const float* pressure [[buffer(0)]],device const float* rhs [[buffer(1)]],
@@ -415,7 +426,7 @@ kernel void correct_faces(device const float* provisional [[buffer(0)]],device c
  velocity[gid]=momentum[gid]/stored[gid];return;}
  if(coordinate>0u&&coordinate<extent){uint lx=x,ly=y,lz=z;if(a.axis==0u)--lx;if(a.axis==1u)--ly;if(a.axis==2u)--lz;
   gradient=(pressure[cell_index(p,x,y,z)]-pressure[cell_index(p,lx,ly,lz)])/(a.axis==0u?p.sx:(a.axis==1u?p.sy:p.sz));
- }else if(p.boundary[side]==2u){momentum[gid]=0.0f;velocity[gid]=0.0f;return;
+ }else if(eff_boundary(p,side,z)==2u){momentum[gid]=0.0f;velocity[gid]=0.0f;return;
  }else{uint cx=x,cy=y,cz=z;if(a.axis==0u)cx=coordinate?p.nx-1u:0u;if(a.axis==1u)cy=coordinate?p.ny-1u:0u;
   if(a.axis==2u)cz=coordinate?p.nz-1u:0u;float spacing=a.axis==0u?p.sx:(a.axis==1u?p.sy:p.sz);
   if(p.boundary[side]==0u){uint ox=cx,oy=cy,oz=cz;if(a.axis==0u){cx=p.nx-1u;ox=0u;}
@@ -444,7 +455,7 @@ inline float prescribed_provisional_velocity(device const float* momentum,device
  uint side=2u*axis+(coordinate==extent?1u:0u);
  if(burner_face(burner,p,axis,x,y,z))return burner[p.burnerFaces+y*p.nx+x]/
  stored[face_index(p,axis,x,y,z)];
- return (coordinate==0u||coordinate==extent)&&p.boundary[side]==2u?0.0f:
+ return (coordinate==0u||coordinate==extent)&&eff_boundary(p,side,z)==2u?0.0f:
   momentum[face_index(p,axis,x,y,z)]/stored[face_index(p,axis,x,y,z)];
 }
 kernel void cell_post_residual(device const float* vx [[buffer(0)]],device const float* vy [[buffer(1)]],
@@ -481,10 +492,11 @@ kernel void cell_validation_metrics(device const float* px [[buffer(0)]],
  float mv=0.0f,mc=0.0f;for(uint axis=0u;axis<3u;++axis)for(uint high=0u;high<2u;++high){
   uint fx=x,fy=y,fz=z;if(axis==0u&&high!=0u)++fx;if(axis==1u&&high!=0u)++fy;if(axis==2u&&high!=0u)++fz;
   uint face=face_index(p,axis,fx,fy,fz),side=2u*axis+high;
-  bool endpoint=coordinate[axis]==(high?extent[axis]-1u:0u),wall=endpoint&&p.boundary[side]==2u;
+  uint eff=eff_boundary(p,side,z);
+  bool endpoint=coordinate[axis]==(high?extent[axis]-1u:0u),wall=endpoint&&eff==2u;
   if(!wall)mv=max(mv,abs(provisional[axis][face]/stored[axis][face]));
   float finalVelocity=velocity[axis][face];mv=max(mv,abs(finalVelocity));
-  if(endpoint&&p.boundary[side]==1u){uint sideIndex=side<2u?z*p.ny+y:(side<4u?z*p.nx+x:y*p.nx+x);
+  if(endpoint&&eff==1u){uint sideIndex=side<2u?z*p.ny+y:(side<4u?z*p.nx+x:y*p.nx+x);
    bool inside=inflow[p.sideOffset[side]+sideIndex]!=0u;float outward=(high?1.0f:-1.0f)*finalVelocity;
    mc=max(mc,inside?max(0.0f,outward):max(0.0f,-outward));}
  }
@@ -520,7 +532,8 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
  hash^=ulong(p.nx);hash*=1099511628211ul;hash^=ulong(p.ny);hash*=1099511628211ul;
  hash^=ulong(p.nz);hash*=1099511628211ul;hash^=ulong(as_type<uint>(p.sx));hash*=1099511628211ul;
  hash^=ulong(as_type<uint>(p.dt));hash*=1099511628211ul;for(uint side=0u;side<6u;++side){
-  hash^=ulong(p.boundary[side]);hash*=1099511628211ul;}identity[0]=hash==0ul?1ul:hash;
+  hash^=ulong(p.boundary[side]);hash*=1099511628211ul;}if(p.sideWallMinZ>0u){
+  hash^=ulong(p.sideWallMinZ);hash*=1099511628211ul;}identity[0]=hash==0ul?1ul:hash;
 }
 )METAL";
 		}
@@ -684,6 +697,8 @@ kernel void identify_resident_projection(device const float* target [[buffer(0)]
 				level.ny==request.shape.ny&&level.nz==request.shape.nz?
 				static_cast<std::uint32_t>(request.bottomFuelMask.size()):0u;
 			p.injectedDensity=request.injectedGasDensityKGPerM3;
+			p.sideWallMinZ=static_cast<std::uint32_t>(CoarseFireSideWallMinZ(
+				request.shape.sideWallMinZ,request.shape.nz,level.nz));
 			std::uint32_t offset=0u;
 			for( unsigned int side=0;side<6u;++side ) {
 				p.boundary[side]=static_cast<std::uint32_t>(request.boundary[side]);p.sideOffset[side]=offset;

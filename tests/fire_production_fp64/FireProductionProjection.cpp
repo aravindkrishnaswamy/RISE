@@ -35,6 +35,7 @@ namespace RISEFireProductionFP64
 		struct Level
 		{
 			std::size_t nx,ny,nz;
+			std::size_t sideWallMinZ=0u;
 			double spacing[3];
 			std::vector<double> density,rhs,pressure,temporary,residual,diagonal;
 			std::array<std::vector<double>,3> inverseFaceDensity;
@@ -146,7 +147,7 @@ namespace RISEFireProductionFP64
 				if( !AddMetalBufferBytes(xFaces,sizeof(double),total)||
 					!AddMetalBufferBytes(yFaces,sizeof(double),total)||
 					!AddMetalBufferBytes(zFaces,sizeof(double),total)||
-					!AddMetalBufferBytes(96u,1u,total) ) return false;
+					!AddMetalBufferBytes(100u,1u,total) ) return false;
 				if( nx<=4u&&ny<=4u&&nz<=4u ) break;
 				nx=nx>4u?(nx+1u)/2u:nx;ny=ny>4u?(ny+1u)/2u:ny;
 				nz=nz>4u?(nz+1u)/2u:nz;
@@ -239,7 +240,9 @@ namespace RISEFireProductionFP64
 					highX,highY,highZ)]);
 			}
 			const unsigned int side=2u*axis+(coordinate?1u:0u);
-			if( boundary[side]==FireProductionProjectionPeriodic ) {
+			const FireProductionProjectionBoundary eff=EffectiveFireBoundary(
+				boundary,side,z,level.sideWallMinZ);
+			if( eff==FireProductionProjectionPeriodic ) {
 				if( axis==0u ) {lowX=level.nx-1u;highX=0u;}
 				if( axis==1u ) {lowY=level.ny-1u;highY=0u;}
 				if( axis==2u ) {lowZ=level.nz-1u;highZ=0u;}
@@ -252,7 +255,7 @@ namespace RISEFireProductionFP64
 			if( axis==2u ) highZ=coordinate?level.nz-1u:0u;
 			const double interior=level.density[CellIndex(level.nx,level.ny,
 				highX,highY,highZ)];
-			return boundary[side]==FireProductionProjectionPressureOpen?
+			return eff==FireProductionProjectionPressureOpen?
 				ArithmeticMean(interior,ambientDensity):interior;
 		}
 
@@ -275,11 +278,13 @@ namespace RISEFireProductionFP64
 						StoredFaceDensity(level,boundary,ambientDensity,0u,x,y,z);
 					else {
 						const unsigned int side=x?1u:0u;
-						if( boundary[side]==FireProductionProjectionPeriodic ) {
+						const FireProductionProjectionBoundary eff=EffectiveFireBoundary(
+							boundary,side,z,level.sideWallMinZ);
+						if( eff==FireProductionProjectionPeriodic ) {
 							const double value=1.0/
 								StoredFaceDensity(level,boundary,ambientDensity,0u,x,y,z);
 							level.inverseFaceDensity[0][face]=value;
-						} else if( boundary[side]==FireProductionProjectionPressureOpen ) {
+						} else if( eff==FireProductionProjectionPressureOpen ) {
 							level.inverseFaceDensity[0][face]=1.0/
 								StoredFaceDensity(level,boundary,ambientDensity,0u,x,y,z);
 						}
@@ -292,10 +297,12 @@ namespace RISEFireProductionFP64
 						StoredFaceDensity(level,boundary,ambientDensity,1u,x,y,z);
 					else {
 						const unsigned int side=y?3u:2u;
-						if( boundary[side]==FireProductionProjectionPeriodic ) {
+						const FireProductionProjectionBoundary eff=EffectiveFireBoundary(
+							boundary,side,z,level.sideWallMinZ);
+						if( eff==FireProductionProjectionPeriodic ) {
 							level.inverseFaceDensity[1][face]=1.0/
 								StoredFaceDensity(level,boundary,ambientDensity,1u,x,y,z);
-						} else if( boundary[side]==FireProductionProjectionPressureOpen ) {
+						} else if( eff==FireProductionProjectionPressureOpen ) {
 							level.inverseFaceDensity[1][face]=1.0/
 								StoredFaceDensity(level,boundary,ambientDensity,1u,x,y,z);
 						}
@@ -333,12 +340,16 @@ namespace RISEFireProductionFP64
 							axis,lowX,lowY,lowZ)]*inverseSpacing2;
 						const double high=level.inverseFaceDensity[axis][FaceIndex(nx,ny,
 							axis,highX,highY,highZ)]*inverseSpacing2;
+						const FireProductionProjectionBoundary effLo=EffectiveFireBoundary(
+							boundary,2u*axis,z,level.sideWallMinZ);
+						const FireProductionProjectionBoundary effHi=EffectiveFireBoundary(
+							boundary,2u*axis+1u,z,level.sideWallMinZ);
 						diagonal+=(coordinate[axis]>0u||
-							boundary[2u*axis]==FireProductionProjectionPeriodic)?low:
-							(boundary[2u*axis]==FireProductionProjectionPressureOpen?2.0*low:0.0);
+							effLo==FireProductionProjectionPeriodic)?low:
+							(effLo==FireProductionProjectionPressureOpen?2.0*low:0.0);
 						diagonal+=(coordinate[axis]+1u<extent[axis]||
-							boundary[2u*axis+1u]==FireProductionProjectionPeriodic)?high:
-							(boundary[2u*axis+1u]==FireProductionProjectionPressureOpen?2.0*high:0.0);
+							effHi==FireProductionProjectionPeriodic)?high:
+							(effHi==FireProductionProjectionPressureOpen?2.0*high:0.0);
 					}
 					level.diagonal[CellIndex(nx,ny,x,y,z)]=diagonal;
 				}
@@ -371,25 +382,29 @@ namespace RISEFireProductionFP64
 							axis,lx,ly,lz)]*scale;
 						const double high=level.inverseFaceDensity[axis][FaceIndex(nx,ny,
 							axis,hx,hy,hz)]*scale;
+						const FireProductionProjectionBoundary effLo=EffectiveFireBoundary(
+							boundary,2u*axis,z,level.sideWallMinZ);
+						const FireProductionProjectionBoundary effHi=EffectiveFireBoundary(
+							boundary,2u*axis+1u,z,level.sideWallMinZ);
 						if( coordinate[axis]>0u ) {
 							std::size_t px=x,py=y,pz=z;
 							if( axis==0u ) --px;if( axis==1u ) --py;if( axis==2u ) --pz;
 							value+=low*(pressure[cell]-pressure[CellIndex(nx,ny,px,py,pz)]);
-						} else if( boundary[2u*axis]==FireProductionProjectionPeriodic ) {
+						} else if( effLo==FireProductionProjectionPeriodic ) {
 							std::size_t px=x,py=y,pz=z;
 							if( axis==0u ) px=nx-1u;if( axis==1u ) py=ny-1u;if( axis==2u ) pz=nz-1u;
 							value+=low*(pressure[cell]-pressure[CellIndex(nx,ny,px,py,pz)]);
-						} else if( boundary[2u*axis]==FireProductionProjectionPressureOpen )
+						} else if( effLo==FireProductionProjectionPressureOpen )
 							value+=2.0*low*pressure[cell];
 						if( coordinate[axis]+1u<extent[axis] ) {
 							std::size_t px=x,py=y,pz=z;
 							if( axis==0u ) ++px;if( axis==1u ) ++py;if( axis==2u ) ++pz;
 							value+=high*(pressure[cell]-pressure[CellIndex(nx,ny,px,py,pz)]);
-						} else if( boundary[2u*axis+1u]==FireProductionProjectionPeriodic ) {
+						} else if( effHi==FireProductionProjectionPeriodic ) {
 							std::size_t px=x,py=y,pz=z;
 							if( axis==0u ) px=0u;if( axis==1u ) py=0u;if( axis==2u ) pz=0u;
 							value+=high*(pressure[cell]-pressure[CellIndex(nx,ny,px,py,pz)]);
-						} else if( boundary[2u*axis+1u]==FireProductionProjectionPressureOpen )
+						} else if( effHi==FireProductionProjectionPressureOpen )
 							value+=2.0*high*pressure[cell];
 					}
 					output[cell]=value;
@@ -754,7 +769,7 @@ namespace RISEFireProductionFP64
 		if( !ValidateFireProductionProjectionRequest(request,error) ) return false;
 		const FireProductionProjectionShape& shape=request.shape;
 		const std::size_t nx=shape.nx,ny=shape.ny,nz=shape.nz,cells=shape.CellCount();
-		Level fine;fine.nx=nx;fine.ny=ny;fine.nz=nz;
+		Level fine;fine.nx=nx;fine.ny=ny;fine.nz=nz;fine.sideWallMinZ=shape.sideWallMinZ;
 		fine.spacing[0]=shape.cellWidthM;fine.spacing[1]=shape.cellWidthM;
 		fine.spacing[2]=shape.cellWidthM;fine.density=request.gasDensityKGPerM3;
 		BuildLevelCoefficients(fine,request.boundary,request.ambientDensityKGPerM3);
@@ -779,7 +794,7 @@ namespace RISEFireProductionFP64
 					const std::size_t extent=axis==0u?nx:(axis==1u?ny:nz);
 					const unsigned int side=2u*axis+(coordinate?1u:0u);
 					const bool wall=(coordinate==0u||coordinate==extent)&&
-						request.boundary[side]==FireProductionProjectionWall;
+						EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall;
 					result.velocityMPerS[axis][face]=burner?
 						request.bottomFuelMassFluxKGPerM2S[y*nx+x]/density:wall?0.0:
 						request.provisionalMomentumKGPerM2S[axis][face]/density;
@@ -817,7 +832,8 @@ namespace RISEFireProductionFP64
 					const std::size_t cy=axis==1u?(positive?ny-1u:0u):y;
 					const std::size_t cz=axis==2u?(positive?nz-1u:0u):z;
 					const std::size_t index=SideFaceIndex(shape,side,cx,cy,cz);
-					if(BurnerFace(request,side,cx,cy)){
+					if(BurnerFace(request,side,cx,cy)||
+						EffectiveFireBoundary(request.boundary,side,cz,shape.sideWallMinZ)!=FireProductionProjectionPressureOpen){
 						result.pressureOpenInflow[side][index]=0u;
 						boundaryPressure[side][index]=0.0;continue;
 					}
@@ -864,7 +880,7 @@ namespace RISEFireProductionFP64
 				for( unsigned int axis=0;axis<3u;++axis ) for( unsigned int high=0;high<2u;++high ) {
 					const unsigned int side=2u*axis+high;
 					if( execution==CPUProjectionRestoration||
-						request.boundary[side]!=FireProductionProjectionPressureOpen||
+						EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)!=FireProductionProjectionPressureOpen||
 						coordinate[axis]!=(high?extent[axis]-1u:0u) ) continue;
 					std::size_t fx=x,fy=y,fz=z;if( axis==0u&&high ) ++fx;
 					if( axis==1u&&high ) ++fy;if( axis==2u&&high ) ++fz;
@@ -885,6 +901,7 @@ namespace RISEFireProductionFP64
 			coarse.nx=parent.nx>4u?(parent.nx+1u)/2u:parent.nx;
 			coarse.ny=parent.ny>4u?(parent.ny+1u)/2u:parent.ny;
 			coarse.nz=parent.nz>4u?(parent.nz+1u)/2u:parent.nz;
+			coarse.sideWallMinZ=CoarseFireSideWallMinZ(shape.sideWallMinZ,nz,coarse.nz);
 			coarse.spacing[0]=parent.spacing[0]*static_cast<double>(parent.nx)/
 				static_cast<double>(coarse.nx);
 			coarse.spacing[1]=parent.spacing[1]*static_cast<double>(parent.ny)/
@@ -928,7 +945,7 @@ namespace RISEFireProductionFP64
 							velocityOut[axis][face]=momentumOut[axis][face]/
 								result.faceDensityKGPerM3[axis][face];continue;
 						}
-						if( request.boundary[side]==FireProductionProjectionWall ) {
+						if( EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall ) {
 							momentumOut[axis][face]=0.0;
 							velocityOut[axis][face]=0.0;continue;
 						}
@@ -1036,7 +1053,8 @@ namespace RISEFireProductionFP64
 						const std::size_t cy=axis==1u?(positive?ny-1u:0u):y;
 						const std::size_t cz=axis==2u?(positive?nz-1u:0u):z;
 						const std::size_t index=SideFaceIndex(shape,side,cx,cy,cz);
-						if(BurnerFace(request,side,cx,cy)){
+						if(BurnerFace(request,side,cx,cy)||
+							EffectiveFireBoundary(request.boundary,side,cz,shape.sideWallMinZ)!=FireProductionProjectionPressureOpen){
 							result.pressureOpenInflow[side][index]=0u;continue;
 						}
 						const double outward=(positive?1.0:-1.0)*result.velocityMPerS[axis][
@@ -1064,7 +1082,7 @@ namespace RISEFireProductionFP64
 						beginningVelocity[axis][face]=axis==2u&&z==0u&&BurnerFace(request,4u,x,y)?
 							request.bottomFuelMassFluxKGPerM2S[y*nx+x]/result.faceDensityKGPerM3[axis][face]:
 							(coordinate==0u||coordinate==extent)&&
-							request.boundary[side]==FireProductionProjectionWall?0.0:
+							EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall?0.0:
 							request.provisionalMomentumKGPerM2S[axis][face]/
 							result.faceDensityKGPerM3[axis][face];
 					}
@@ -1097,7 +1115,8 @@ namespace RISEFireProductionFP64
 					const std::size_t cy=axis==1u?(positive?ny-1u:0u):y;
 					const std::size_t cz=axis==2u?(positive?nz-1u:0u):z;
 					const bool inflow=result.pressureOpenInflow[side][SideFaceIndex(shape,side,cx,cy,cz)]!=0u;
-					if(BurnerFace(request,side,cx,cy))continue;
+					if(BurnerFace(request,side,cx,cy)||
+						EffectiveFireBoundary(request.boundary,side,cz,shape.sideWallMinZ)!=FireProductionProjectionPressureOpen)continue;
 					const double discrepancy=inflow?std::max(0.0,outward):std::max(0.0,-outward);
 					result.maximumOpenComplementarityDiscrepancyMPerS=std::max(
 						result.maximumOpenComplementarityDiscrepancyMPerS,discrepancy);

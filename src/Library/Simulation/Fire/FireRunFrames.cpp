@@ -136,6 +136,22 @@ namespace RISE
 		return true;
 	}
 
+	bool ApplyEnclosureSkirtOption(FireCase::AuthoredV1& authored)
+	{
+		const char* env=std::getenv("RISE_FIRE_ENCLOSURE_SKIRT_M");
+		if(!env||!*env)return true;
+		const std::string txt(env);
+		if(txt=="off")return true;
+		char* end=nullptr;
+		const double skirt=std::strtod(txt.c_str(),&end);
+		if(end==txt.c_str()||*end!='\0'||!std::isfinite(skirt)||skirt<0.0||skirt>1.5)return false;
+		if(skirt>0.0){
+			authored.hasEnclosureSkirtM=true;
+			authored.enclosureSkirtM=skirt;
+		}
+		return true;
+	}
+
 	// Canonical CBOR64 record describing the solid C(gr) soot phase (and optional Stage W2
 	// preview_only levoglucosan condensable organics stream for fuel wood).
 	RISECBOR64::Bytes AerosolRecord(
@@ -318,8 +334,10 @@ namespace RISE
 		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(caseAuthored)||
 			!ApplyPilotDurationOption(caseAuthored)||
 			!ApplySootClosureOptions(caseAuthored)||
-			!ApplyCondensableYieldOption(caseAuthored)))return {};
+			!ApplyCondensableYieldOption(caseAuthored)||
+			!ApplyEnclosureSkirtOption(caseAuthored)))return {};
 		const bool hasCondensable=caseAuthored.hasCondensableYield&&caseAuthored.condensableYield>0.0;
+		const bool hasEnclosure=caseAuthored.hasEnclosureSkirtM&&caseAuthored.enclosureSkirtM>0.0;
 		const RISECBOR64::Bytes aerosol = AerosolRecord(
 			fuelRecord,hasCondensable?caseAuthored.condensableYield:0.0);
 		FireCase::RecordV1 caseRecord;
@@ -345,7 +363,7 @@ namespace RISE
 			channels.push_back(Channel("chem_C2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 			channels.push_back(Channel("chem_CO2","float32","W/m3","derived_eulerian_source",{0.0},scalarDimensions,voxelSize));
 		}
-		const bool preview=useProductionOptics || syntheticChem || hasCondensable;
+		const bool preview=useProductionOptics || syntheticChem || hasCondensable || hasEnclosure;
 		Value::Values encodedFrames;
 		std::uint64_t firstFrameIndex=4u,lastFrameIndex=5u;
 		if(sequenceFrames.empty()){

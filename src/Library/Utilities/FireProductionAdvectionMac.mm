@@ -399,6 +399,7 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 			std::uint32_t nx,ny,nz,cells,components,inequalities,nullity,affineRows;
 			std::uint32_t boundary[6],sideOffset[6];
 			float cellWidthM,timeStepS,feasibility,assemblyReserve;
+			std::uint32_t sideWallMinZ;
 		};
 
 		struct MetalResidentTransportParameters
@@ -410,6 +411,7 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 			float cellWidthM,turbulentPrandtl,turbulentSchmidt,vremanCoefficient;
 			std::uint64_t attemptIdentity,parentCandidateIdentity,projectionIdentity;
 			std::uint64_t thermochemistryIdentity,transportIdentity;
+			std::uint32_t sideWallMinZ,sideWallPad;
 		};
 
 		struct MetalResidentPhysicalFluxParameters
@@ -1815,7 +1817,11 @@ using namespace metal;
 struct FCTParams {
  uint nx;uint ny;uint nz;uint cells;uint components;uint inequalities;uint nullity;uint affineRows;
  uint boundary[6];uint sideOffset[6];float dx;float dt;float feasibility;float assemblyReserve;
+ uint sideWallMinZ;
 };
+inline uint fct_eff_boundary(constant FCTParams& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
 inline uint fct_cell(constant FCTParams& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
 inline uint fct_extent(constant FCTParams& p,uint a){return a==0u?p.nx:(a==1u?p.ny:p.nz);}
 inline uint fct_face_count(constant FCTParams& p,uint a){return a==0u?(p.nx+1u)*p.ny*p.nz:
@@ -1846,7 +1852,7 @@ inline float fct_stage_value(device const float* q,device const float* ambient,
  int coordinate=int(fct_coordinate(axis,x,y,z))+shift,intExtent=int(fct_extent(p,axis));
  if(coordinate>=0&&coordinate<intExtent){fct_set_coordinate(axis,uint(coordinate),x,y,z);
   return q[component*p.cells+fct_cell(p,x,y,z)];}
- uint side=2u*axis+(coordinate>=intExtent?1u:0u),kind=p.boundary[side];
+ uint side=2u*axis+(coordinate>=intExtent?1u:0u),kind=fct_eff_boundary(p,side,z);
  if(kind==0u){uint wrapped=coordinate<0?fct_extent(p,axis)-1u:0u;
   fct_set_coordinate(axis,wrapped,x,y,z);return q[component*p.cells+fct_cell(p,x,y,z)];}
  uint nearest=coordinate<0?0u:fct_extent(p,axis)-1u;fct_set_coordinate(axis,nearest,x,y,z);
@@ -1885,9 +1891,10 @@ kernel void fct_build_flux_pair(device const float* q [[buffer(0)]],
  uint packed=gid-component*all,axis,x,y,z;fct_decode_face(p,packed,axis,x,y,z);
  uint coordinate=fct_coordinate(axis,x,y,z),extent=fct_extent(p,axis);
  device const float* velocity=axis==0u?ux:(axis==1u?uy:uz);float u=velocity[packed-fct_face_offset(p,axis)];
- if((coordinate==0u||coordinate==extent)&&p.boundary[2u*axis+(coordinate==extent?1u:0u)]==2u){
+ uint effSide=2u*axis+(coordinate==extent?1u:0u);
+ if((coordinate==0u||coordinate==extent)&&fct_eff_boundary(p,effSide,z)==2u){
   low[gid]=0.0f;delta[gid]=0.0f;return;}
- if((coordinate==0u||coordinate==extent)&&p.boundary[2u*axis+(coordinate==extent?1u:0u)]!=0u){
+ if((coordinate==0u||coordinate==extent)&&fct_eff_boundary(p,effSide,z)!=0u){
   int donorShift=u>=0.0f?-1:0;uint bx=x,by=y,bz=z;if(coordinate==extent)donorShift=u>=0.0f?-1:0;
   float donor=fct_stage_value(q,ambient,inflow,p,component,bx,by,bz,axis,donorShift);
   low[gid]=u*donor;delta[gid]=0.0f;return;}
@@ -2063,7 +2070,7 @@ kernel void fct_centered_momentum_carrier(device const float* low [[buffer(0)]],
 inline float fct_velocity(device const float* ux,device const float* uy,device const float* uz,
  constant FCTParams& p,uint component,uint x,uint y,uint z){device const float* values=
  component==0u?ux:(component==1u?uy:uz);return values[fct_face(p,component,x,y,z)];}
-inline bool fct_prescribed(constant FCTParams& p,uint side){return p.boundary[side]==2u;}
+inline bool fct_prescribed(constant FCTParams& p,uint side,uint z){return fct_eff_boundary(p,side,z)==2u;}
 kernel void fct_compatible_stage_rate(device const float* low [[buffer(0)]],
  device const float* delta [[buffer(1)]],device const float* alpha [[buffer(2)]],
  device const float* ux [[buffer(3)]],device const float* uy [[buffer(4)]],
@@ -2157,11 +2164,11 @@ kernel void fct_compatible_stage_rate(device const float* low [[buffer(0)]],
     fct_velocity(ux,uy,uz,p,component,x,y,z));
    float upper=0.25f*upperMass*(fct_velocity(ux,uy,uz,p,component,x,y,z)+
     fct_velocity(ux,uy,uz,p,component,nx,ny,nz));
-   if(position==0u&&fct_prescribed(p,2u*derivative))lower=0.0f;
-   if(position+1u==derivativeExtent&&fct_prescribed(p,2u*derivative+1u))upper=0.0f;
+   if(position==0u&&fct_prescribed(p,2u*derivative,z))lower=0.0f;
+   if(position+1u==derivativeExtent&&fct_prescribed(p,2u*derivative+1u,z))upper=0.0f;
    divergence+=(upper-lower)/p.dx;}}
  bool boundaryFace=normal==0u||normal==componentExtent;if(boundaryFace){uint side=2u*component+
-  (normal==componentExtent?1u:0u);if(fct_prescribed(p,side))divergence=0.0f;
+  (normal==componentExtent?1u:0u);if(fct_prescribed(p,side,z))divergence=0.0f;
   else divergence*=0.5f;}
  if(!isfinite(divergence))atomic_fetch_or_explicit(failure,32u,memory_order_relaxed);
  rate[gid]=divergence;
@@ -2218,7 +2225,7 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
  fct_decode_face(p,gid,component,x,y,z);uint normal=fct_coordinate(component,x,y,z),
   extent=fct_extent(p,component);bool boundaryFace=normal==0u||normal==extent;
  uint side=2u*component+(normal==extent?1u:0u);
- if(boundaryFace&&p.boundary[side]==2u){
+ if(boundaryFace&&fct_eff_boundary(p,side,z)==2u){
   if(as_type<uint>(unitVelocityRate[gid])!=0u)
    atomic_fetch_or_explicit(failure,4096u,memory_order_relaxed);return;}
  // Form the integrated-source restriction directly so the ambient boundary
@@ -2244,7 +2251,7 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
  for(uint derivative=0u;derivative<3u;++derivative){if(derivative==component)continue;
   uint position=fct_coordinate(derivative,x,y,z),derivativeExtent=fct_extent(p,derivative);
   for(uint upper=0u;upper<2u;++upper){uint derivativeSide=2u*derivative+upper;
-   if(p.boundary[derivativeSide]!=2u||(upper?position+1u!=derivativeExtent:position!=0u))continue;
+   if(fct_eff_boundary(p,derivativeSide,z)!=2u||(upper?position+1u!=derivativeExtent:position!=0u))continue;
    uint lx=x,ly=y,lz=z,hx=x,hy=y,hz=z;
    fct_set_coordinate(component,normal?normal-1u:0u,lx,ly,lz);
    fct_set_coordinate(component,normal<extent?normal:extent-1u,hx,hy,hz);
@@ -2426,7 +2433,10 @@ inline uint resident_record_obligation(device atomic_uint* location,uint mask,me
 }
 struct TransportParams {uint nx;uint ny;uint nz;uint cells;uint boundary[6];uint sideOffset[6];uint faceOffset[3];
  uint stage;float dx;float Pr;float Sc;float Cv;ulong attempt;ulong parent;ulong projection;
- ulong thermochemistry;ulong transport;};
+ ulong thermochemistry;ulong transport;uint sideWallMinZ;uint sideWallPad;};
+inline uint tr_eff_boundary(constant TransportParams& p,uint side,uint z){
+ return (p.sideWallMinZ>0u&&side<4u&&z>=p.sideWallMinZ&&p.boundary[side]==1u)?2u:p.boundary[side];
+}
 constant uint transport_max_knots=128u;
 constant uint transport_stride=1u+5u*transport_max_knots;
 inline uint tr_cell(constant TransportParams& p,uint x,uint y,uint z){return (z*p.ny+y)*p.nx+x;}
@@ -2498,13 +2508,15 @@ inline void resident_transport_cell(device const float* state,device const float
    tr_set(derivative,previous,px,py,pz);tr_set(derivative,next,nx,ny,nz);
    float pv=tr_cell_velocity(velocity,p,component,px,py,pz),nv=tr_cell_velocity(velocity,p,component,nx,ny,nz);
    if(coordinate==0u&&p.boundary[2u*derivative]!=0u){uint side=2u*derivative;
-    bool inlet=tr_inlet(inflow,p,side,x,y,z);uint kind=inlet?2u:p.boundary[side];
+    uint eff=tr_eff_boundary(p,side,z);
+    bool inlet=tr_inlet(inflow,p,side,x,y,z);uint kind=inlet?2u:eff;
     atomic_fetch_or_explicit(obligations,1u<<(kind==1u?9u:10u),memory_order_relaxed);
     if(inlet)atomic_fetch_or_explicit(obligations,1u<<18u,memory_order_relaxed);
     pv=kind==1u?tr_cell_velocity(velocity,p,component,x,y,z):
      2.0f*tr_boundary_velocity(velocity,p,side,component,x,y,z)-tr_cell_velocity(velocity,p,component,x,y,z);}
    if(coordinate+1u==extent&&p.boundary[2u*derivative+1u]!=0u){uint side=2u*derivative+1u;
-    bool inlet=tr_inlet(inflow,p,side,x,y,z);uint kind=inlet?2u:p.boundary[side];
+    uint eff=tr_eff_boundary(p,side,z);
+    bool inlet=tr_inlet(inflow,p,side,x,y,z);uint kind=inlet?2u:eff;
     atomic_fetch_or_explicit(obligations,1u<<(kind==1u?9u:10u),memory_order_relaxed);
     if(inlet)atomic_fetch_or_explicit(obligations,1u<<18u,memory_order_relaxed);
     nv=kind==1u?tr_cell_velocity(velocity,p,component,x,y,z):
@@ -2527,7 +2539,7 @@ inline void resident_transport_cell(device const float* state,device const float
  float eddy=alpha2==0.0f?0.0f:p.Cv*sqrt(max(0.0f,rawB)/alpha2);
  // r271 opt-in (RISE_FIRE_NEAR_WALL_WALE=1): FDS's WALE nu_t (C_WALE 0.60) in cells with a wall face, as momentum.
  if(nearWallWale){bool wallCell=false;uint xyz[3]={x,y,z};for(uint a=0u;a<3u;++a){
-   if(xyz[a]==0u&&p.boundary[2u*a]==2u)wallCell=true;if(xyz[a]+1u==tr_extent(p,a)&&p.boundary[2u*a+1u]==2u)wallCell=true;}
+   if(xyz[a]==0u&&tr_eff_boundary(p,2u*a,z)==2u)wallCell=true;if(xyz[a]+1u==tr_extent(p,a)&&tr_eff_boundary(p,2u*a+1u,z)==2u)wallCell=true;}
   if(wallCell){float s[3][3],o[3][3],s2=0.0f,o2=0.0f,iv=0.0f;
    for(uint i=0u;i<3u;++i)for(uint j=0u;j<3u;++j){s[i][j]=0.5f*(gradient[i][j]+gradient[j][i]);
     o[i][j]=0.5f*(gradient[i][j]-gradient[j][i]);s2+=s[i][j]*s[i][j];o2+=o[i][j]*o[i][j];}
@@ -2611,6 +2623,7 @@ struct EOSParams {uint cells;uint stage;uint precision;uint affineRowCount;
 struct EOSFCTParams {
  uint nx;uint ny;uint nz;uint cells;uint components;uint inequalities;uint nullity;uint affineRows;
  uint boundary[6];uint sideOffset[6];float dx;float dt;float feasibility;float assemblyReserve;
+ uint sideWallMinZ;
 };
 struct TargetParams {uint nx;uint ny;uint nz;uint cells;uint faceOffset[3];uint boundary[6];
  float dx;float dt;float tailThreshold;uint preauthored;uint policyVersion;uint pad0;uint pad1;
@@ -2635,9 +2648,10 @@ inline float pf_stage_value(device const float* q,device const float* ambient,
  uint axis,int shift){int coordinate=int(pf_coordinate(axis,x,y,z))+shift;
  int extent=int(tr_extent(p,axis));if(coordinate>=0&&coordinate<extent){tr_set(axis,uint(coordinate),x,y,z);
   return q[component*p.cells+tr_cell(p,x,y,z)];}uint side=2u*axis+(coordinate>=extent?1u:0u);
- if(p.boundary[side]==0u){tr_set(axis,coordinate<0?uint(extent-1):0u,x,y,z);
+ uint eff=tr_eff_boundary(p,side,z);
+ if(eff==0u){tr_set(axis,coordinate<0?uint(extent-1):0u,x,y,z);
   return q[component*p.cells+tr_cell(p,x,y,z)];}tr_set(axis,coordinate<0?0u:uint(extent-1),x,y,z);
- float interior=q[component*p.cells+tr_cell(p,x,y,z)];return p.boundary[side]==1u&&
+ float interior=q[component*p.cells+tr_cell(p,x,y,z)];return eff==1u&&
   inflow[pf_side_index(p,side,x,y,z)]!=0u?ambient[component]:interior;}
 inline float pf_mc(float backward,float forward){if(backward*forward<=0.0f)return 0.0f;
  float centered=0.5f*(backward+forward),sign=centered<0.0f?-1.0f:1.0f;
@@ -2724,7 +2738,7 @@ kernel void evaluate_resident_physical_flux(device const float* state [[buffer(0
  uint lx=x,ly=y,lz=z,rx=x,ry=y,rz=z,left=0u,right=0u;bool leftAmbient=false,rightAmbient=false;
  float leftT=0.0f,rightT=0.0f,rhoD=0.0f,k=0.0f,distance=p.dx;bool valid=true;
  if(boundary){bool upper=coordinate==extent;uint side=2u*axis+(upper?1u:0u);
-  if(p.boundary[side]==2u){atomic_fetch_or_explicit(obligations,1u<<2u,memory_order_relaxed);return;}
+  if(tr_eff_boundary(p,side,z)==2u){atomic_fetch_or_explicit(obligations,1u<<2u,memory_order_relaxed);return;}
   if(inflow[pf_side_index(p,side,x,y,z)]==0u){atomic_fetch_or_explicit(obligations,1u<<3u,memory_order_relaxed);return;}
   atomic_fetch_or_explicit(obligations,1u<<4u,memory_order_relaxed);uint normal=upper?extent-1u:0u;
   tr_set(axis,normal,x,y,z);left=right=tr_cell(p,x,y,z);leftAmbient=!upper;rightAmbient=upper;
@@ -2771,9 +2785,10 @@ kernel void evaluate_resident_advective_pair(device const float* state [[buffer(
  uint coordinate=pf_coordinate(axis,x,y,z),extent=tr_extent(p,axis);float u=velocity[packed];
  if(pf_burner(ambient,p,extra,axis,x,y,z)){
   donorOutput[gid]=u*state[component*p.cells+tr_cell(p,x,y,0u)];highOutput[gid]=0.0f;return;}
- if((coordinate==0u||coordinate==extent)&&p.boundary[2u*axis+(coordinate==extent?1u:0u)]==2u){
+ uint effSide=2u*axis+(coordinate==extent?1u:0u);
+ if((coordinate==0u||coordinate==extent)&&tr_eff_boundary(p,effSide,z)==2u){
   donorOutput[gid]=0.0f;highOutput[gid]=0.0f;return;}
- if((coordinate==0u||coordinate==extent)&&p.boundary[2u*axis+(coordinate==extent?1u:0u)]!=0u){
+ if((coordinate==0u||coordinate==extent)&&tr_eff_boundary(p,effSide,z)!=0u){
   float donor=pf_stage_value(state,ambient,inflow,p,component,x,y,z,axis,u>=0.0f?-1:0);
   donorOutput[gid]=u*donor;highOutput[gid]=0.0f;
   atomic_fetch_or_explicit(obligations,1u<<11u,memory_order_relaxed);return;}
@@ -3977,7 +3992,9 @@ kernel void owner_next_open_class(device const uchar* used [[buffer(0)]],
  bool positive=(side&1u)!=0u;uint local=gid-t.sideOffset[side];uint firstCount=axis==0u?t.ny:t.nx;
  uint first=local%firstCount,second=local/firstCount,x=0u,y=0u,z=0u;
  if(axis==0u){x=positive?t.nx:0u;y=first;z=second;}else if(axis==1u){x=first;y=positive?t.ny:0u;z=second;}
- else{x=first;y=second;z=positive?t.nz:0u;}uint face=tr_face(t,axis,x,y,z)-t.faceOffset[axis];
+ else{x=first;y=second;z=positive?t.nz:0u;}
+ if(tr_eff_boundary(t,side,z)!=1u){next[gid]=0u;return;}
+ uint face=tr_face(t,axis,x,y,z)-t.faceOffset[axis];
  float velocity=axis==0u?vx[face]:(axis==1u?vy[face]:vz[face]);float outward=(positive?1.0f:-1.0f)*velocity;
  if(outward < -p.endpointTolerance)next[gid]=1u;else if(outward > p.endpointTolerance)next[gid]=0u;
  bool firstOpen=true;for(uint earlier=0u;earlier<side;++earlier)
@@ -4039,6 +4056,7 @@ kernel void owner_integrated_open_head(device const float* velocity0 [[buffer(0)
  if(axis==0u){x=positive?p.nx:0u;y=first;z=second;cx=positive?p.nx-1u:0u;cy=y;cz=z;}
  else if(axis==1u){x=first;y=positive?p.ny:0u;z=second;cx=x;cy=positive?p.ny-1u:0u;cz=z;}
  else{x=first;y=second;z=positive?p.nz:0u;cx=x;cy=y;cz=positive?p.nz-1u:0u;}
+ if(tr_eff_boundary(p,side,cz)!=1u){head[gid]=0.0f;return;}
  uint face=tr_face(p,axis,x,y,z);float u0=velocity0[face],u1=velocity1[face];
  float speed0=u0*u0,speed1=u1*u1;for(uint tangent=0u;tangent<3u;++tangent)if(tangent!=axis){
   float t0=tr_cell_velocity(velocity0,p,tangent,cx,cy,cz);
@@ -4115,13 +4133,13 @@ kernel void owner_issue_publication(device const ulong* p0 [[buffer(0)]],
 				// interior difference rather than zero (the wall face itself still carries no flux).
 				static const std::string walled=[](){const char* value=std::getenv("RISE_FIRE_WALL_SLOPE");
 					if(!value||std::string(value)!="linear")return selected;
-					const std::string ghost=" float interior=q[component*p.cells+tr_cell(p,x,y,z)];return p.boundary[side]==1u&&";
+					const std::string ghost=" float interior=q[component*p.cells+tr_cell(p,x,y,z)];return eff==1u&&";
 					std::string out=selected;const std::size_t at=out.find(ghost);
 					if(at==std::string::npos||out.find(ghost,at+1u)!=std::string::npos)return selected;
 					out.replace(at,ghost.size()," float interior=q[component*p.cells+tr_cell(p,x,y,z)];\n"
-						" if(p.boundary[side]==2u&&extent>1){tr_set(axis,coordinate<0?1u:uint(extent-2),x,y,z);\n"
+						" if(eff==2u&&extent>1){tr_set(axis,coordinate<0?1u:uint(extent-2),x,y,z);\n"
 						"  return 2.0f*interior-q[component*p.cells+tr_cell(p,x,y,z)];}\n"
-						" return p.boundary[side]==1u&&");
+						" return eff==1u&&");
 					return out;}();
 				return walled.c_str();
 			}
@@ -8133,6 +8151,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			parameters.attemptIdentity=request.attemptIdentity;
 			parameters.parentCandidateIdentity=request.parentCandidateIdentity;
 			parameters.projectionIdentity=request.projectionIdentity;
+			parameters.sideWallMinZ=static_cast<std::uint32_t>(shape.sideWallMinZ);
+			parameters.sideWallPad=0u;
 			return true;
 		}
 
@@ -9766,7 +9786,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			fctMetadata_={static_cast<std::uint32_t>(shape_.nx),static_cast<std::uint32_t>(shape_.ny),
 				static_cast<std::uint32_t>(shape_.nz),static_cast<std::uint32_t>(cells_),9u,11u,
 				static_cast<std::uint32_t>(flux.nullity),static_cast<std::uint32_t>(affine.size()/8u),
-				{},{},shape_.cellWidthM,request_.lineage.eos.candidateTimeStepS,feasibility,reserve};
+				{},{},shape_.cellWidthM,request_.lineage.eos.candidateTimeStepS,feasibility,reserve,
+				static_cast<std::uint32_t>(shape_.sideWallMinZ)};
 			std::size_t sideOffset=0u;for(unsigned int side=0u;side<6u;++side){
 				fctMetadata_.boundary[side]=static_cast<std::uint32_t>(flux.transport.boundary[side]);
 				fctMetadata_.sideOffset[side]=static_cast<std::uint32_t>(sideOffset);
@@ -11918,7 +11939,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				static_cast<std::uint32_t>(shape.ny),static_cast<std::uint32_t>(shape.nz),
 				static_cast<std::uint32_t>(cells),9u,11u,
 				static_cast<std::uint32_t>(request.nullity),0u,{},{},shape.cellWidthM,
-				request.timeStepS,request.feasibilityFactor,request.assemblyReserveFactor};
+				request.timeStepS,request.feasibilityFactor,request.assemblyReserveFactor,
+				static_cast<std::uint32_t>(shape.sideWallMinZ)};
 			std::size_t sideOffset=0u;packedInflow.clear();
 			for(unsigned int side=0u;side<6u;++side){
 				parameters.boundary[side]=static_cast<std::uint32_t>(request.boundary[side]);
@@ -11952,7 +11974,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			MetalSingleStageFCTParameters parameters={static_cast<std::uint32_t>(shape.nx),
 				static_cast<std::uint32_t>(shape.ny),static_cast<std::uint32_t>(shape.nz),
 				static_cast<std::uint32_t>(shape.CellCount()),9u,11u,0u,0u,{},{},
-				shape.cellWidthM,pair.timeStepS,0.0f,0.0f};
+				shape.cellWidthM,pair.timeStepS,0.0f,0.0f,
+				static_cast<std::uint32_t>(shape.sideWallMinZ)};
 			std::size_t sideOffset=0u;
 			for(unsigned int side=0u;side<6u;++side){
 				parameters.boundary[side]=static_cast<std::uint32_t>(pair.boundary[side]);
@@ -13277,7 +13300,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				static_cast<std::uint32_t>(request.physicalFlux.nullity),
 				static_cast<std::uint32_t>(affine.size()/8u),{},{},
 				request.physicalFlux.transport.shape.cellWidthM,request.candidateTimeStepS,
-				feasibility,assemblyReserve};
+				feasibility,assemblyReserve,
+				static_cast<std::uint32_t>(request.physicalFlux.transport.shape.sideWallMinZ)};
 			std::size_t fctSideOffset=0u;for(unsigned int side=0u;side<6u;++side){
 				fctParameters.boundary[side]=static_cast<std::uint32_t>(
 					request.physicalFlux.transport.boundary[side]);
@@ -13637,7 +13661,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				static_cast<std::uint32_t>(cells),9u,11u,
 				static_cast<std::uint32_t>(request.eos.physicalFlux.nullity),
 				static_cast<std::uint32_t>(affine.size()/8u),{},{},shape.cellWidthM,
-				request.eos.candidateTimeStepS,feasibility,assemblyReserve};
+				request.eos.candidateTimeStepS,feasibility,assemblyReserve,
+				static_cast<std::uint32_t>(shape.sideWallMinZ)};
 			std::size_t fctSideOffset=0u;for(unsigned int side=0u;side<6u;++side){
 				fctParameters.boundary[side]=static_cast<std::uint32_t>(
 					request.eos.physicalFlux.transport.boundary[side]);
@@ -14863,7 +14888,8 @@ kernel void r222_temperature(device const float* state [[buffer(0)]],
 			static_cast<std::uint32_t>(cells),9u,11u,
 			static_cast<std::uint32_t>(reconstruction.nullity),
 			static_cast<std::uint32_t>(reconstruction.constraintRows),{},{},
-			shape.cellWidthM,request.force.timeStepS,feasibility,assemblyReserve};
+			shape.cellWidthM,request.force.timeStepS,feasibility,assemblyReserve,
+			static_cast<std::uint32_t>(shape.sideWallMinZ)};
 		std::size_t sideOffset=0u;for(unsigned int side=0u;side<6u;++side){
 			parameters.boundary[side]=static_cast<std::uint32_t>(request.force.boundary[side]);
 			parameters.sideOffset[side]=static_cast<std::uint32_t>(sideOffset);

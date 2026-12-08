@@ -319,6 +319,56 @@ namespace
 		parsed.hasCondensableYield=true;
 		return true;
 	}
+
+	// Opt-in vented-skirt enclosure (out of line so absent retains bit-identical
+	// BuildMethaneV1 bytes and case ID for all existing open-air runs).
+	RISE_FIRECASE_NOINLINE bool DeriveEnclosureSkirtV1(const RISE::FireCase::AuthoredV1& a,
+		RISE::FireCase::DerivedV1& d,std::string& error)
+	{
+		if(!std::isfinite(a.enclosureSkirtM)||!(a.enclosureSkirtM>0.0)||
+			a.enclosureSkirtM>1.5) {
+			error="fire case enclosure_skirt_m must lie in (0, 1.5]"; return false;
+		}
+		if(!(d.cellWidthM>0.0)||d.nz<4u||a.enclosureSkirtM>=d.extentZM-2.0*d.cellWidthM) {
+			error="fire case enclosure_skirt_m exceeds domain height margin"; return false;
+		}
+		const double rounded=std::floor(a.enclosureSkirtM/d.cellWidthM+0.5);
+		const std::uint64_t raw=rounded<1.0?1u:static_cast<std::uint64_t>(rounded);
+		d.enclosureSkirtM=a.enclosureSkirtM;
+		d.enclosureSideWallMinZ=std::min<std::uint64_t>(std::max<std::uint64_t>(raw,1u),d.nz-2u);
+		d.enclosureModelVersion="enclosure_vented_skirt_v1";
+		return true;
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendEnclosureSkirtAuthoredV1(const RISE::FireCase::AuthoredV1& a,
+		Value::Members& members)
+	{
+		members.push_back({"enclosure_skirt",Value::MapValue({
+			{"skirt_height_m",Value::Float(a.enclosureSkirtM)}})});
+	}
+
+	RISE_FIRECASE_NOINLINE void AppendEnclosureSkirtDerivedV1(const RISE::FireCase::DerivedV1& d,
+		Value::Members& members)
+	{
+		members.push_back({"enclosure",Value::MapValue({
+			{"ceiling_kind",Value::String("adiabatic_wall")},
+			{"model_version",Value::String(d.enclosureModelVersion)},
+			{"side_wall_min_z",Value::Unsigned(d.enclosureSideWallMinZ)},
+			{"skirt_height_m",Value::Float(d.enclosureSkirtM)}})});
+	}
+
+	RISE_FIRECASE_NOINLINE bool ParseEnclosureSkirtAuthoredV1(const Value& enc,
+		RISE::FireCase::AuthoredV1& parsed,std::string& error)
+	{
+		if(!ExactKeys(enc,{"skirt_height_m"})) {
+			error="fire case enclosure_skirt schema is malformed"; return false;
+		}
+		if(!ReadFloat(enc.Find("skirt_height_m"),parsed.enclosureSkirtM)) {
+			error="fire case enclosure_skirt height is malformed"; return false;
+		}
+		parsed.hasEnclosureSkirtM=true;
+		return true;
+	}
 }
 
 // Selects cell centers within the equivalent burner circle, applies zero-mean
@@ -706,6 +756,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasPilotDurationMultiplier&&!DeriveSustainedPilotV1(a,d,error)) return false;
 	if(a.hasSootClosure&&!DeriveSootClosureV1(a,d,error)) return false;
 	if(a.hasCondensableYield&&!DeriveCondensableOrganicsV1(a,fuel,d,error)) return false;
+	if(a.hasEnclosureSkirtM&&!DeriveEnclosureSkirtV1(a,d,error)) return false;
 
 	Value::Values knots; for(const EnvelopeKnot& k:envelope) knots.push_back(Value::MapValue({
 		{"time_s",Value::Float(k.timeS)},{"value",Value::Float(k.value)}}));
@@ -742,6 +793,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotAuthoredV1(a,authoredMembers);
 	if(a.hasSootClosure) AppendSootClosureAuthoredV1(a,authoredMembers);
 	if(a.hasCondensableYield) AppendCondensableOrganicsAuthoredV1(a,authoredMembers);
+	if(a.hasEnclosureSkirtM) AppendEnclosureSkirtAuthoredV1(a,authoredMembers);
 	const Value authored=Value::MapValue(authoredMembers);
 	Value::Members derivedMembers={
 		{"ambient_cp_J_per_kg_K",Value::Float(d.ambientCpJPerKGK)},
@@ -786,6 +838,7 @@ bool RISE::FireCase::BuildMethaneV1(const AuthoredV1& a,
 	if(a.hasPilotDurationMultiplier) AppendSustainedPilotDerivedV1(derivedMembers);
 	if(a.hasSootClosure) AppendSootClosureDerivedV1(a,d,derivedMembers);
 	if(a.hasCondensableYield) AppendCondensableOrganicsDerivedV1(d,derivedMembers);
+	if(a.hasEnclosureSkirtM) AppendEnclosureSkirtDerivedV1(d,derivedMembers);
 	const Value derived=Value::MapValue(derivedMembers);
 	const Value payload=Value::MapValue({{"authored",authored},{"derived",derived},
 		{"record_kind",Value::String("fire-case-v1")},{"referenced_record_ids",Value::ArrayValue(refs)},
@@ -837,6 +890,7 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 		authoredKeys.push_back("pilot_duration_multiplier_t_ft");
 	if(authored&&authored->Find("soot_closure")) authoredKeys.push_back("soot_closure");
 	if(authored&&authored->Find("condensable_organics")) authoredKeys.push_back("condensable_organics");
+	if(authored&&authored->Find("enclosure_skirt")) authoredKeys.push_back("enclosure_skirt");
 	if(!authored || !ExactKeys(*authored,authoredKeys) ||
 		!refs || refs->GetType()!=Value::Array) return Fail(error,
 		"fire case methane authored schema is not exact v1");
@@ -906,6 +960,9 @@ bool RISE::FireCase::ValidateMethaneEnvelopeV1(const RISECBOR64::Bytes& bytes,
 	}
 	if(const Value* cond=authored->Find("condensable_organics")) {
 		if(!ParseCondensableOrganicsAuthoredV1(*cond,parsed,error)) return false;
+	}
+	if(const Value* enc=authored->Find("enclosure_skirt")) {
+		if(!ParseEnclosureSkirtAuthoredV1(*enc,parsed,error)) return false;
 	}
 	const Value* knots=authored->Find("envelope");
 	if(!knots || knots->GetType()!=Value::Array) return Fail(error,

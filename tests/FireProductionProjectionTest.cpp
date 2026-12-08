@@ -1716,6 +1716,80 @@ int main()
 		"P2 Metal tier-10 device and completed-call timings are finite");
 #endif
 
+	// Vented-skirt clear enclosure projection gate (solid ceiling + side walls for z >= sideWallMinZ,
+	// bottom rim z < sideWallMinZ pressure-open): CPU and Metal must agree and enforce zero normal
+	// velocity across the entire ceiling and upper side walls while allowing intake/exhaust at the rim.
+	{
+		FireProductionProjectionRequest encReq=EmptyRequest(12u,12u,16u);
+		SetBoundary(encReq,FireProductionProjectionPressureOpen);
+		encReq.boundary[4]=FireProductionProjectionWall;
+		encReq.boundary[5]=FireProductionProjectionWall;
+		encReq.shape.sideWallMinZ=4u;
+		for( std::size_t z=0;z<encReq.shape.nz;++z )
+			for( std::size_t y=0;y<encReq.shape.ny;++y )
+				for( std::size_t x=0;x<encReq.shape.nx;++x ) {
+					const float dx=static_cast<float>(x)-5.5f;
+					const float dy=static_cast<float>(y)-5.5f;
+					const float r2=dx*dx+dy*dy;
+					encReq.gasDensityKGPerM3[Cell(encReq.shape,x,y,z)]=
+						r2<9.0f?0.45f:1.15f;
+					if( z>0u && z<encReq.shape.nz )
+						encReq.provisionalMomentumKGPerM2S[2][Face(encReq.shape,2u,x,y,z)]=
+							r2<9.0f?1.2f:0.05f;
+				}
+		FireProductionProjectionResult encCPU;
+		Check(ProjectFireProductionCPU(encReq,encCPU,&error)&&encCPU.validationPassed,
+			"vented-skirt enclosure CPU projection converges and passes validation");
+		float maxWallNormalCPU=0.0f,maxRimNormalCPU=0.0f;
+		for( std::size_t y=0;y<encReq.shape.ny;++y )
+			for( std::size_t x=0;x<encReq.shape.nx;++x )
+				maxWallNormalCPU=std::max(maxWallNormalCPU,
+					std::fabs(encCPU.velocityMPerS[2][Face(encReq.shape,2u,x,y,encReq.shape.nz)]));
+		for( std::size_t z=0;z<encReq.shape.nz;++z ) {
+			for( std::size_t y=0;y<encReq.shape.ny;++y ) {
+				const float u0=std::fabs(encCPU.velocityMPerS[0][Face(encReq.shape,0u,0u,y,z)]);
+				const float u1=std::fabs(encCPU.velocityMPerS[0][Face(encReq.shape,0u,encReq.shape.nx,y,z)]);
+				if( z>=encReq.shape.sideWallMinZ ) maxWallNormalCPU=std::max({maxWallNormalCPU,u0,u1});
+				else maxRimNormalCPU=std::max({maxRimNormalCPU,u0,u1});
+			}
+			for( std::size_t x=0;x<encReq.shape.nx;++x ) {
+				const float v0=std::fabs(encCPU.velocityMPerS[1][Face(encReq.shape,1u,x,0u,z)]);
+				const float v1=std::fabs(encCPU.velocityMPerS[1][Face(encReq.shape,1u,x,encReq.shape.ny,z)]);
+				if( z>=encReq.shape.sideWallMinZ ) maxWallNormalCPU=std::max({maxWallNormalCPU,v0,v1});
+				else maxRimNormalCPU=std::max({maxRimNormalCPU,v0,v1});
+			}
+		}
+		Check(maxWallNormalCPU==0.0f && maxRimNormalCPU>1.0e-3f,
+			"vented-skirt CPU projection seals ceiling and upper side walls (u.n == 0) while venting bottom rim");
+#ifdef __APPLE__
+		FireProductionProjectionResult encMetal;
+		Check(ProjectFireProductionMetal(encReq,encMetal,&error)&&encMetal.validationPassed,
+			"vented-skirt enclosure Metal projection converges and passes validation");
+		float maxPDelta=0.0f,maxUDelta=0.0f,maxWallNormalMetal=0.0f;
+		for( std::size_t i=0;i<encCPU.pressurePa.size();++i )
+			maxPDelta=std::max(maxPDelta,std::fabs(encCPU.pressurePa[i]-encMetal.pressurePa[i]));
+		for( unsigned int a=0;a<3u;++a )
+			for( std::size_t i=0;i<encCPU.velocityMPerS[a].size();++i )
+				maxUDelta=std::max(maxUDelta,std::fabs(encCPU.velocityMPerS[a][i]-encMetal.velocityMPerS[a][i]));
+		for( std::size_t y=0;y<encReq.shape.ny;++y )
+			for( std::size_t x=0;x<encReq.shape.nx;++x )
+				maxWallNormalMetal=std::max(maxWallNormalMetal,
+					std::fabs(encMetal.velocityMPerS[2][Face(encReq.shape,2u,x,y,encReq.shape.nz)]));
+		for( std::size_t z=encReq.shape.sideWallMinZ;z<encReq.shape.nz;++z ) {
+			for( std::size_t y=0;y<encReq.shape.ny;++y )
+				maxWallNormalMetal=std::max({maxWallNormalMetal,
+					std::fabs(encMetal.velocityMPerS[0][Face(encReq.shape,0u,0u,y,z)]),
+					std::fabs(encMetal.velocityMPerS[0][Face(encReq.shape,0u,encReq.shape.nx,y,z)])});
+			for( std::size_t x=0;x<encReq.shape.nx;++x )
+				maxWallNormalMetal=std::max({maxWallNormalMetal,
+					std::fabs(encMetal.velocityMPerS[1][Face(encReq.shape,1u,x,0u,z)]),
+					std::fabs(encMetal.velocityMPerS[1][Face(encReq.shape,1u,x,encReq.shape.ny,z)])});
+		}
+		Check(maxWallNormalMetal==0.0f && maxPDelta<1.0e-3f && maxUDelta<1.0e-4f,
+			"vented-skirt Metal projection matches CPU and seals ceiling and upper side walls (u.n == 0)");
+#endif
+	}
+
 	if( failures==0 ) {
 		std::cout << "FireProductionProjectionTest passed: post_residual=" <<
 			manufacturedResult.maximumPostProjectionResidualPerS <<

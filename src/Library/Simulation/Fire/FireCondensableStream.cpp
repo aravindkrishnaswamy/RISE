@@ -90,6 +90,7 @@ namespace RISE
 				const double dx,
 				const double subDtS,
 				const std::array<FireCondensableBoundaryKind,6>& boundary,
+				const std::size_t sideWallMinZ,
 				const std::array<const std::vector<double>*,3>& vel,
 				const std::vector<double>& rho,
 				const std::vector<double>& diff,
@@ -119,7 +120,8 @@ namespace RISE
 						{
 							const std::size_t fi = FaceIndexX(0, y, z, nx, ny);
 							const std::size_t ci = CellIndex(0, y, z, nx, ny);
-							if( boundary[0] == FireCondensableBoundaryAdiabaticWall ) {
+							if( boundary[0] == FireCondensableBoundaryAdiabaticWall ||
+								(sideWallMinZ > 0u && z >= sideWallMinZ) ) {
 								fluxX[fi] = 0.0;
 							} else {
 								const double uf = u[fi];
@@ -154,7 +156,8 @@ namespace RISE
 						{
 							const std::size_t fi = FaceIndexX(nx, y, z, nx, ny);
 							const std::size_t ci = CellIndex(nx - 1, y, z, nx, ny);
-							if( boundary[1] == FireCondensableBoundaryAdiabaticWall ) {
+							if( boundary[1] == FireCondensableBoundaryAdiabaticWall ||
+								(sideWallMinZ > 0u && z >= sideWallMinZ) ) {
 								fluxX[fi] = 0.0;
 							} else {
 								const double uf = u[fi];
@@ -171,7 +174,8 @@ namespace RISE
 						{
 							const std::size_t fi = FaceIndexY(x, 0, z, nx, ny);
 							const std::size_t ci = CellIndex(x, 0, z, nx, ny);
-							if( boundary[2] == FireCondensableBoundaryAdiabaticWall ) {
+							if( boundary[2] == FireCondensableBoundaryAdiabaticWall ||
+								(sideWallMinZ > 0u && z >= sideWallMinZ) ) {
 								fluxY[fi] = 0.0;
 							} else {
 								const double vf = v[fi];
@@ -206,7 +210,8 @@ namespace RISE
 						{
 							const std::size_t fi = FaceIndexY(x, ny, z, nx, ny);
 							const std::size_t ci = CellIndex(x, ny - 1, z, nx, ny);
-							if( boundary[3] == FireCondensableBoundaryAdiabaticWall ) {
+							if( boundary[3] == FireCondensableBoundaryAdiabaticWall ||
+								(sideWallMinZ > 0u && z >= sideWallMinZ) ) {
 								fluxY[fi] = 0.0;
 							} else {
 								const double vf = v[fi];
@@ -660,11 +665,11 @@ namespace RISE
 			std::vector<double> outFluxSum(cells, 0.0);
 			for( unsigned int s = 0u; s < substeps; ++s ) {
 				AdvectDiffuseScalarSubstep(
-					input.dimensions, dx, subDt, input.boundary, input.faceVelocityMPerS,
+					input.dimensions, dx, subDt, input.boundary, input.sideWallMinZ, input.faceVelocityMPerS,
 					rhoG, diff, state.vaporKGPerM3, fluxX, fluxY, fluxZ, outFluxSum,
 					state.cumulativeOutflowVaporKG);
 				AdvectDiffuseScalarSubstep(
-					input.dimensions, dx, subDt, input.boundary, input.faceVelocityMPerS,
+					input.dimensions, dx, subDt, input.boundary, input.sideWallMinZ, input.faceVelocityMPerS,
 					rhoG, diff, state.condensedKGPerM3, fluxX, fluxY, fluxZ, outFluxSum,
 					state.cumulativeOutflowCondensedKG);
 			}

@@ -87,6 +87,7 @@ namespace RISE
 	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored);
 	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored);
 	bool ApplyCondensableYieldOption(FireCase::AuthoredV1& authored);
+	bool ApplyEnclosureSkirtOption(FireCase::AuthoredV1& authored);
 	RISECBOR64::Bytes AerosolRecord(
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1(),
 		double condensableYieldKGPerKGFuel=0.0);

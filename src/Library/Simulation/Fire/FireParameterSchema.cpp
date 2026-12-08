@@ -62,6 +62,14 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 				if (txt.empty() || txt == "off" || (end && *end == '\0' && yv == 0.0)) continue;
 			}
 		}
+		if (member.first == "enclosure_skirt_m") {
+			if (member.second.GetType() == V::Text) {
+				const std::string& txt = member.second.GetText();
+				char* end = nullptr;
+				const double sv = txt.empty() ? 0.0 : std::strtod(txt.c_str(), &end);
+				if (txt.empty() || txt == "off" || (end && *end == '\0' && sv == 0.0)) continue;
+			}
+		}
 		if (!(member.first == "backend" && member.second.GetType() == V::Text && member.second.GetText() == "metal") &&
 			!(member.first == "fuel" && member.second.GetType() == V::Text && member.second.GetText() == "methane") &&
 			!(FireSolverOptionKeyedOnlyWhenSet(member.first) && member.second.GetType() == V::Text &&
@@ -97,6 +105,16 @@ bool Complete(const ParameterSchema& schema, const V& authored, V& completed, st
 				return Fail(error, "parameter condensable_yield requires fuel \"wood\"");
 			if (const V* inert = authored.Find("inert_plume"); inert && inert->GetType() == V::Boolean && inert->GetBoolean())
 				return Fail(error, "parameter condensable_yield has no effect on the inert plume");
+		}
+	}
+	if (const V* v = authored.Find("enclosure_skirt_m"); v && v->GetType() == V::Text && !v->GetText().empty()) {
+		const std::string& txt = v->GetText();
+		char* end = nullptr;
+		const double sv = std::strtod(txt.c_str(), &end);
+		const bool isOff = (txt == "off") || (end && *end == '\0' && sv == 0.0);
+		if (!isOff) {
+			if (!end || *end != '\0' || !std::isfinite(sv) || !(sv > 0.0) || sv > 1.5)
+				return Fail(error, "parameter enclosure_skirt_m must be \"off\" or a number in (0, 1.5]");
 		}
 	}
 
@@ -279,6 +297,11 @@ ParameterSchema Build()
 				"(\"off\"/\"0\" = disabled, or (0, 0.10] for fuel \"wood\" only; preview_only "
 				"one-way companion levoglucosan C6H10O5 Clausius-Clapeyron stream exporting the "
 				"`condensed` VDB channel; legacy " + o.environment + ")";
+		else if (o.parameter == "enclosure_skirt_m")
+			doc = "Vented-skirt clear enclosure height in meters (\"off\"/\"0\" = open-air default, or "
+				"(0, 1.5] m: seals the top ceiling and all four side walls at z >= enclosure_skirt_m "
+				"as adiabatic no-slip walls while leaving the bottom rim z < enclosure_skirt_m open "
+				"for fresh air intake; keyed only when set; legacy " + o.environment + ")";
 		if (o.kind == "flag") {
 			P(o.parameter.c_str(), SchemaType::Bool, "FALSE", "", doc);
 		} else if (o.kind == "level") {

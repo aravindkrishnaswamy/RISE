@@ -122,6 +122,7 @@ namespace RISE
 				for(unsigned int side=0u;side<6u;++side)boundary.kind[side]=
 					fixture_.transport.boundary[side]==FireProductionProjectionPressureOpen?
 						PressureOpenBoundary3D:AdiabaticWallBoundary3D;
+				boundary.sideWallMinZ=fixture_.transport.shape.sideWallMinZ;
 				for(std::size_t component=0u;component<9u;++component){
 					boundary.ambientState[component]=fixture_.ambient[component];
 					boundary.injectedState[component]=fixture_.ambient[component];}

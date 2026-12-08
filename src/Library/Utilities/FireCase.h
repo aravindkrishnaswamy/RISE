@@ -79,6 +79,10 @@ namespace RISE
 			// canonical bytes and case ID for methane, propane, and Stage W1 wood).
 			bool hasCondensableYield=false;
 			double condensableYield=0.0;
+			// Opt-in vented-skirt enclosure (solid ceiling + side walls for z >= sideWallMinZ,
+			// bottom rim open for air intake; absent retains historical open-air bytes/ID).
+			bool hasEnclosureSkirtM=false;
+			double enclosureSkirtM=0.0;
 		};
 
 		//! Deterministically derived r54 physical, grid (nx,ny,nz, cellWidthM in m),
@@ -113,6 +117,10 @@ namespace RISE
 			std::string sootClosureModelVersion;
 			// Empty unless the case authors Stage W2 condensable organics (fuel wood).
 			std::string condensableOrganicsModelVersion;
+			// Zero / empty unless the case authors enclosure_skirt_m.
+			double enclosureSkirtM=0.0;
+			std::uint64_t enclosureSideWallMinZ=0;
+			std::string enclosureModelVersion;
 		};
 
 		//! Complete canonical fire-case-v1 record with serialized CBOR64 payload/envelope

@@ -531,6 +531,7 @@ namespace RISE
 		for(unsigned int side=0u;side<6u;++side)flux.transport.boundary[side]=
 			boundary.kind[side]==AdiabaticWallBoundary3D?RISE::FireProductionProjectionWall:
 				RISE::FireProductionProjectionPressureOpen;
+		flux.transport.shape.sideWallMinZ=boundary.sideWallMinZ;
 		flux.transport.fuelInletBoundaryFace[4]=std::move(mask);
 		flux.bottomFuelMassFluxKGPerM2S=std::move(representedFlux);
 		flux.injectedConservative=injected;error.clear();return true;
@@ -1941,6 +1942,10 @@ namespace RISE
 			values.structuredError="case_derivation_failure:condensable yield option is invalid";
 			return values;
 		}
+		if(!ApplyEnclosureSkirtOption(authored)){
+			values.structuredError="case_derivation_failure:enclosure skirt option is invalid";
+			return values;
+		}
 		FireCase::RecordV1 caseRecord;
 		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
 			authored.hasCondensableYield?authored.condensableYield:0.0);
@@ -2127,6 +2132,11 @@ namespace RISE
 		config.openBoundary.ambientState=ToConservativeVector(ambient);
 		config.openBoundary.injectedState=ToConservativeVector(injected);
 		config.openBoundary.fuelMassFluxKGPerM2S=0.0;
+		if(authored.hasEnclosureSkirtM&&authored.enclosureSkirtM>0.0){
+			config.openBoundary.kind[5]=AdiabaticWallBoundary3D;
+			config.openBoundary.sideWallMinZ=static_cast<std::size_t>(
+				caseRecord.derived.enclosureSideWallMinZ);
+		}
 		std::vector<double> sourcePattern;
 		Check(FireCase::BuildSourcePattern(authored,caseRecord.derived,sourcePattern,error),
 			"capstone solver installs the case's exact SplitMix64 source pattern");
@@ -2933,6 +2943,7 @@ namespace RISE
 					sourceRequest.shape.nx=shape.nx;sourceRequest.shape.ny=shape.ny;
 					sourceRequest.shape.nz=shape.nz;
 					sourceRequest.shape.cellWidthM=static_cast<float>(shape.cellWidthM);
+					sourceRequest.shape.sideWallMinZ=config.openBoundary.sideWallMinZ;
 					sourceRequest.timeStepS=static_cast<float>(trialStep);
 					sourceRequest.beginningTimeS=simulationTimeS;
 					sourceRequest.caseRecordEnvelope=caseRecord.envelopeBytes;
@@ -4277,6 +4288,7 @@ namespace RISE
 						for(unsigned int side=0u;side<6u;++side)
 							condInput.boundary[side]=(config.openBoundary.kind[side]==AdiabaticWallBoundary3D)?
 								FireCondensableBoundaryAdiabaticWall:FireCondensableBoundaryPressureOpen;
+						condInput.sideWallMinZ=config.openBoundary.sideWallMinZ;
 						for(unsigned int axis=0u;axis<3u;++axis)
 							condInput.faceVelocityMPerS[axis]=&advanced.velocityMPerS.component[axis];
 						condInput.diffusivityM2PerS=&condDiff;

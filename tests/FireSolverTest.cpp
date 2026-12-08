@@ -293,7 +293,8 @@ void Configuration(const fs::path& root, bool metal)
 		{"soot_lsp_prefactor", V::String("6.8"), &base},
 		{"soot_ltb_mixing_cap", V::String("0"), &base},
 		{"soot_ltb_diameter_nm", V::String("15"), &base},
-		{"condensable_yield", V::String("0.015"), &woodBase}};
+		{"condensable_yield", V::String("0.015"), &woodBase},
+		{"enclosure_skirt_m", V::String("0.25"), &base}};
 	const auto names = FireSolverEnvironmentOptions();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
@@ -504,6 +505,40 @@ void Configuration(const fs::path& root, bool metal)
 				{"condensable_yield", V::String("0.015")}}), kBad, err),
 			"Stage W2 condensable_yield keys cleanly for wood, normalizes off/0 to Stage W1 key, and fails closed on methane/propane/inert/out-of-range in Complete and Configure",
 			woodSmoke.output + woodCondOff.output + badMethaneCond.output + badPropaneCond.output + badWoodCondHigh.output);
+
+		// Vented-skirt enclosure_skirt_m: Complete-vs-Configure key parity & fail-closed guards.
+		const auto woodEnclosed = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("0.015")}, {"enclosure_skirt_m", V::String("0.25")}}));
+		const auto woodEncOff = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("0.015")}, {"enclosure_skirt_m", V::String("off")}}));
+		const auto woodEncZero = Configure(root, Window({{"fuel", V::String("wood")},
+			{"pool_diameter_m", V::Float(0.40)}, {"heat_release_rate_kw", V::Float(50.0)},
+			{"condensable_yield", V::String("0.015")}, {"enclosure_skirt_m", V::String("0")}}));
+		const auto badEncHigh = Configure(root, Window({{"enclosure_skirt_m", V::String("2.0")}}));
+		const auto badEncNeg = Configure(root, Window({{"enclosure_skirt_m", V::String("-0.1")}}));
+		std::string kWoodEnc, kWoodEncOff, kWoodEncZero;
+		Check(woodEnclosed.code == 0 && woodEnclosed.key != woodSmoke.key &&
+			woodEncOff.code == 0 && woodEncOff.key == woodSmoke.key &&
+			woodEncZero.code == 0 && woodEncZero.key == woodSmoke.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("0.015")},
+				{"enclosure_skirt_m", V::String("0.25")}}), kWoodEnc, err) &&
+			kWoodEnc == woodEnclosed.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("0.015")},
+				{"enclosure_skirt_m", V::String("off")}}), kWoodEncOff, err) &&
+			kWoodEncOff == woodSmoke.key &&
+			completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+				{"heat_release_rate_kw", V::Float(50.0)}, {"condensable_yield", V::String("0.015")},
+				{"enclosure_skirt_m", V::String("0")}}), kWoodEncZero, err) &&
+			kWoodEncZero == woodSmoke.key &&
+			badEncHigh.code != 0 && badEncNeg.code != 0 &&
+			!completeKey(Window({{"enclosure_skirt_m", V::String("2.0")}}), kBad, err) &&
+			!completeKey(Window({{"enclosure_skirt_m", V::String("-0.1")}}), kBad, err),
+			"enclosure_skirt_m keys cleanly, normalizes off/0 to open-air key, and fails closed outside (0, 1.5] in Complete and Configure",
+			woodEnclosed.output + woodEncOff.output + badEncHigh.output + badEncNeg.output);
 	}
 
 	// Environment: workers do not enter the key; legacy values are defaults.

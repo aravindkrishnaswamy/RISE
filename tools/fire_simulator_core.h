@@ -716,6 +716,7 @@ namespace RISE
 		struct OpenBoundaryConfig3D
 		{
 			std::array<unsigned int,6> kind;
+			std::size_t sideWallMinZ;
 			std::array<std::vector<bool>,6> priorInflow;
 			std::vector<bool> bottomFuelMask;
 			std::vector<double> bottomFuelMassFluxKGPerM2S;
@@ -726,7 +727,7 @@ namespace RISE
 			double fuelMassFluxKGPerM2S;
 			double velocityToleranceMPerS;
 			double pressureTolerancePa;
-			OpenBoundaryConfig3D() : ambientDensityKGPerM3(0.0),
+			OpenBoundaryConfig3D() : sideWallMinZ(0u),ambientDensityKGPerM3(0.0),
 				injectedGasDensityKGPerM3(0.0),fuelMassFluxKGPerM2S(0.0),
 				velocityToleranceMPerS(0.0),pressureTolerancePa(0.0)
 			{
@@ -734,6 +735,18 @@ namespace RISE
 				kind[4] = AdiabaticWallBoundary3D;
 			}
 		};
+
+		inline unsigned int EffectiveOpenBoundaryKind3D(
+			const OpenBoundaryConfig3D& boundary,
+			const unsigned int side,
+			const std::size_t z )
+		{
+			const unsigned int kind = boundary.kind[side];
+			if( side < 4u && kind == PressureOpenBoundary3D &&
+				boundary.sideWallMinZ > 0u && z >= boundary.sideWallMinZ )
+				return AdiabaticWallBoundary3D;
+			return kind;
+		}
 
 		inline double OpenBoundaryFuelMassFluxKGPerM2S(
 			const OpenBoundaryConfig3D& boundary,
@@ -1010,7 +1023,7 @@ namespace RISE
 					std::size_t first=0; first<firstCount; ++first ) {
 					const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,
 						first,second);
-					unsigned int kind=boundary.kind[side];
+					unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u);
 					if( side==4u && !boundary.bottomFuelMask.empty() &&
 						boundary.bottomFuelMask[index] ) kind=FuelInletBoundary3D;
 					if( kind!=PressureOpenBoundary3D ) continue;
@@ -1123,7 +1136,7 @@ namespace RISE
 					const std::size_t cell=shape.Index(cx,cy,cz);
 					const std::size_t boundaryIndex=OpenBoundaryFaceLinearIndex3D(
 						shape,side,first,second);
-					unsigned int kind=boundary.kind[side];
+					unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,cz);
 					if(side==4 && !boundary.bottomFuelMask.empty() &&
 						boundary.bottomFuelMask[boundaryIndex]) kind=FuelInletBoundary3D;
 					const std::size_t face=OpenMACFaceIndex3D(shape,axis,x,y,z);
@@ -1697,7 +1710,7 @@ namespace RISE
 					if(axis==1){x=first;y=positive?shape.ny-1:0;z=second;}
 					if(axis==2){x=first;y=second;z=positive?shape.nz-1:0;}
 					const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-					unsigned int kind=boundary.kind[side];
+					unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,z);
 					if( side==4 && !boundary.bottomFuelMask.empty() &&
 						boundary.bottomFuelMask[index] ) kind=FuelInletBoundary3D;
 					if( kind==PressureOpenBoundary3D ) for( unsigned int local=0; local<2;
@@ -1871,7 +1884,7 @@ namespace RISE
 						for( std::size_t second=0; second<secondCount; ++second ) for(
 							std::size_t first=0; first<firstCount; ++first ) {
 							const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-							unsigned int kind=boundary.kind[side];
+							unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u);
 							if(side==4 && !boundary.bottomFuelMask.empty() &&
 								boundary.bottomFuelMask[index]) kind=FuelInletBoundary3D;
 							if(kind==PressureOpenBoundary3D) continue;
@@ -1904,7 +1917,7 @@ namespace RISE
 							const std::size_t cell=shape.Index(cx,cy,cz);
 							const std::size_t boundaryIndex=OpenBoundaryFaceLinearIndex3D(
 								shape,side,first,second);
-							unsigned int kind=boundary.kind[side];
+							unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,cz);
 							if( side==4 && !boundary.bottomFuelMask.empty() &&
 								boundary.bottomFuelMask[boundaryIndex] ) kind=FuelInletBoundary3D;
 							const double sign=positive?1.0:-1.0;
@@ -2041,6 +2054,7 @@ namespace RISE
 					const std::size_t secondCount=side<4?shape.nz:shape.ny;
 					for( std::size_t second=0; second<secondCount; ++second ) for(
 						std::size_t first=0; first<firstCount; ++first ) {
+						if( EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u)!=PressureOpenBoundary3D ) continue;
 						std::size_t x=0,y=0,z=0;
 						if(axis==0){x=positive?shape.nx:0;y=first;z=second;}
 						if(axis==1){x=first;y=positive?shape.ny:0;z=second;}
@@ -2086,11 +2100,15 @@ namespace RISE
 		{
 			layout.unknownCount=shape.CellCount();
 			for( unsigned int side=0; side<6; ++side ) {
+				const std::size_t firstCount=side<2?shape.ny:shape.nx;
+				const std::size_t secondCount=side<4?shape.nz:shape.ny;
 				const std::size_t count=OpenBoundaryFaceCount3D(shape,side);
 				layout.boundaryUnknown[side].assign(count,
 					std::numeric_limits<std::size_t>::max());
-				for( std::size_t index=0; index<count; ++index ) {
-					unsigned int kind=boundary.kind[side];
+				for( std::size_t second=0; second<secondCount; ++second ) for(
+					std::size_t first=0; first<firstCount; ++first ) {
+					const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
+					unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u);
 					if(side==4 && !boundary.bottomFuelMask.empty() &&
 						boundary.bottomFuelMask[index]) kind=FuelInletBoundary3D;
 					if(kind==PressureOpenBoundary3D) layout.boundaryUnknown[side][index]=
@@ -2331,7 +2349,7 @@ namespace RISE
 						std::size_t x=0,y=0,z=0;if(axis==0){x=positive?shape.nx:0;y=first;z=second;}
 						if(axis==1){x=first;y=positive?shape.ny:0;z=second;}if(axis==2){x=first;y=second;z=positive?shape.nz:0;}
 						const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-						unsigned int kind=boundary.kind[side];
+						unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u);
 						if(side==4&&!boundary.bottomFuelMask.empty()&&
 							boundary.bottomFuelMask[index]) kind=FuelInletBoundary3D;
 						const std::size_t f=
@@ -2606,7 +2624,7 @@ namespace RISE
 				for( std::size_t second=0; second<secondCount; ++second ) for(
 					std::size_t first=0; first<firstCount; ++first ) {
 					const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-					unsigned int kind=boundary.kind[side];
+					unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u);
 					if( side==4 && !boundary.bottomFuelMask.empty() &&
 						boundary.bottomFuelMask[index] ) kind=FuelInletBoundary3D;
 					if( kind!=PressureOpenBoundary3D ) continue;
@@ -2691,7 +2709,7 @@ namespace RISE
 						const std::size_t cz=axis==2?(positive?shape.nz-1:0):z;
 						const std::size_t cell=shape.Index(cx,cy,cz);
 						const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-						unsigned int kind=boundary.kind[side];
+						unsigned int kind=EffectiveOpenBoundaryKind3D(boundary,side,cz);
 						if(side==4 && !boundary.bottomFuelMask.empty() &&
 							boundary.bottomFuelMask[index]) kind=FuelInletBoundary3D;
 						const double sign=positive?1.0:-1.0;
@@ -2750,7 +2768,7 @@ namespace RISE
 				for( std::size_t second=0; second<secondCount; ++second ) for(
 					std::size_t first=0; first<firstCount; ++first ) {
 					const std::size_t index=OpenBoundaryFaceLinearIndex3D(shape,side,first,second);
-					if(boundary.kind[side]!=PressureOpenBoundary3D){result.inflow[side][index]=false;continue;}
+					if(EffectiveOpenBoundaryKind3D(boundary,side,side<4u?second:0u)!=PressureOpenBoundary3D){result.inflow[side][index]=false;continue;}
 					std::size_t x=0,y=0,z=0;
 					if(axis==0){x=positive?shape.nx:0;y=first;z=second;}
 					if(axis==1){x=first;y=positive?shape.ny:0;z=second;}
