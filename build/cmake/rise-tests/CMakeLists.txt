@@ -354,6 +354,7 @@ foreach(test_src ${TEST_SOURCES})
 	   test_name STREQUAL "FireOpticsPresetTest" OR
 	   test_name STREQUAL "PremixedFlame1DTest" OR
 	   test_name STREQUAL "PremixedBurner3DTest" OR
+	   test_name STREQUAL "PremixedChemQuadratureTest" OR
 	   test_name STREQUAL "HyLIoSGeometrySumTest" OR
 	   test_name STREQUAL "HyLIoSParticleGeometrySuiteTest" OR
 	   test_name STREQUAL "HyLIoSAdjointAndSourceSuiteTest" OR

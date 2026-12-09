@@ -974,7 +974,9 @@ bool RISE::FrameStoreOutput::IsAllowedFireRenderReasonCode(
 		"radiance_clamp_enabled", "path_regularization_enabled", "sms_unqualified",
 		"continuation_closure_unsupported", "sss_volume_nee_unsupported", "gate_failure",
 		"output_provenance_unavailable", "condensed_organics_ir_unclosed",
-		"unsupported_integrator_for_fire_media"
+		"unsupported_integrator_for_fire_media",
+		"premixed_kinetics_preview", "premixed_chem_closure_preview",
+		"premixed_venturi_preview"
 	};
 	for( const char* value : allowed ) {
 		if( reason == value ) return true;

@@ -95,10 +95,11 @@ namespace RISE
 		double flashbackOmega1Threshold = 0.05; //!< [kmol/(m^3*s)] at inflow-adjacent cells
 		double portExitZ = 0.0;             //!< Reference z-height [m] of port exit lip for liftoff check
 
-		// Chemiluminescence preview_only scaling constants (Stage P2 calibrated)
+		// Chemiluminescence preview_only scaling constants (Stage P2 calibrated on Lai phi=1.25, 1.50)
+		// Fixed lean flammability threshold phi_LFL = 0.50; C2* ~ c_C2 * hrr1 * max(0, phi - 0.50)^gamma.
 		double chemScaleCH = 1.9e-6;        //!< Anchored to FIRE_CHEM_RECORDS_V1.md §1.7 (CH* W/W_HRR at phi=1)
-		double chemScaleC2 = 0.45e-6;       //!< C2* prefactor (Stage P2 fits c_C2 and gamma on Lai phi=1.25,1.50)
-		double chemGammaC2 = 3.2;           //!< C2* phi_local exponent
+		double chemScaleC2 = 4.7772e-6;     //!< C2* prefactor (fitted on Lai 2025 phi=1.25, 1.50; 16.3% held-out RMS)
+		double chemGammaC2 = 2.0526;        //!< C2* (phi_local - 0.50) exponent (bimolecular CH+CH ~ 2)
 		double chemScaleCO2 = 1.0;          //!< Multiplier on absolute Slack-Grillo [380, 600] nm visible continuum
 
 		//! Compute canonical inlet thickening ceiling F0 = max(1, 4.5 * dx / delta_L(phi))

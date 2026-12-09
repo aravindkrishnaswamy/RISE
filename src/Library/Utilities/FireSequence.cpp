@@ -181,11 +181,16 @@ namespace RISE
 				minimumK=limits[0]; maximumK=limits[1]; return true;
 			}
 
-			// Accepts either fire-chem-none-v1 (no chem channels) or the approved
-			// synthetic non-predictive CH/C2/CO2 band fixture within [380, 780] nm.
+			// Accepts fire-chem-none-v1 (no chem channels), fire-chem-synthetic-fixture-v1
+			// (uniform unit fixture), or premixed_spectral_chem_preview_v1 (embedded CH*/C2*/CO2*
+			// band SPDs within [380, 780] nm + opt-in exact 2-point Gauss quadrature).
 			bool ValidateChemRecord( const RISECBOR64::Bytes& bytes, bool& hasChem,
-				std::array<std::array<double,2>,3>& intervalsNM, std::string& error )
+				std::array<std::array<double,2>,3>& intervalsNM,
+				std::array<FireSequenceChemBandSPD,3>& bandSPDs,
+				bool& exactChemQuadrature, std::string& error )
 			{
+				bandSPDs = {};
+				exactChemQuadrature = false;
 				Value record;
 				if( !RISECBOR64::DecodeCanonical(bytes,record,&error) || record.GetType()!=Value::Map )
 					return Fail(error,"fire sequence chem record schema is invalid");
@@ -203,6 +208,70 @@ namespace RISE
 						return Fail(error,"fire sequence chem-none record semantics are invalid");
 					hasChem=false;
 					intervalsNM={{{{0.0,0.0}},{{0.0,0.0}},{{0.0,0.0}}}};
+					return true;
+				}
+				if( kind->GetText()==FirePremixedChemRecordKind ) {
+					if( !ExactKeys(record,{"absolute_calibration","bands","exact_chem_quadrature",
+						"provenance","record_class","record_kind","schema_version","state_domain","wavelength_unit"}) )
+						return Fail(error,"fire sequence premixed chem record schema is invalid");
+					const Value* recordClass=record.Find("record_class");
+					const Value* bands=record.Find("bands");
+					const Value* calibration=record.Find("absolute_calibration");
+					const Value* provenance=record.Find("provenance");
+					const Value* stateDomain=record.Find("state_domain");
+					const Value* wavelengthUnit=record.Find("wavelength_unit");
+					const Value* exactQuad=record.Find("exact_chem_quadrature");
+					if( !recordClass || recordClass->GetType()!=Value::Text ||
+						recordClass->GetText()!="PREVIEW_ONLY" || !bands ||
+						bands->GetType()!=Value::Array || bands->GetArray().size()!=3u ||
+						!calibration || calibration->GetType()!=Value::Text ||
+						calibration->GetText()!="input_absolute_band_power_W_per_m3" ||
+						!provenance || provenance->GetType()!=Value::Text || provenance->GetText().empty() ||
+						!stateDomain || stateDomain->GetType()!=Value::Text ||
+						stateDomain->GetText()!="finite_nonnegative_absolute_channel_values" ||
+						!wavelengthUnit || wavelengthUnit->GetType()!=Value::Text ||
+						wavelengthUnit->GetText()!="nm" ||
+						!exactQuad || exactQuad->GetType()!=Value::Boolean )
+						return Fail(error,"fire sequence premixed chem record classification is invalid");
+					static const char* names[3]={"CH","C2","CO2"};
+					for( unsigned int band=0; band<3u; ++band ) {
+						const Value& entry=bands->GetArray()[band];
+						if( !ExactKeys(entry,{"band","normalization_interval_nm","normalization_rule",
+							"spd_shape","wavelengths_nm","weights"}) )
+							return Fail(error,"fire sequence premixed chem band schema is invalid");
+						const Value* name=entry.Find("band"),*shape=entry.Find("spd_shape"),
+							*interval=entry.Find("normalization_interval_nm"),
+							*normalization=entry.Find("normalization_rule"),
+							*wls=entry.Find("wavelengths_nm"),*wts=entry.Find("weights");
+						if( !name || name->GetType()!=Value::Text || name->GetText()!=names[band] ||
+							!shape || shape->GetType()!=Value::Text || shape->GetText()!="piecewise_linear_spd" ||
+							!normalization || normalization->GetType()!=Value::Text ||
+							normalization->GetText()!="trapezoid_1nm_then_divide_once" ||
+							!interval || interval->GetType()!=Value::Array || interval->GetArray().size()!=2u ||
+							!ReadFinite(&interval->GetArray()[0],intervalsNM[band][0]) ||
+							!ReadFinite(&interval->GetArray()[1],intervalsNM[band][1]) ||
+							intervalsNM[band][0]<380.0 || intervalsNM[band][1]>780.0 ||
+							intervalsNM[band][1]<=intervalsNM[band][0] ||
+							!wls || wls->GetType()!=Value::Array || !wts || wts->GetType()!=Value::Array ||
+							wls->GetArray().size()<2u || wls->GetArray().size()!=wts->GetArray().size() )
+							return Fail(error,"fire sequence premixed chem band semantics are invalid");
+						FireSequenceChemBandSPD& spd = bandSPDs[band];
+						spd.wavelengthsNM.resize(wls->GetArray().size());
+						spd.weights.resize(wts->GetArray().size());
+						double maxWt = 0.0;
+						for( std::size_t k=0; k<wls->GetArray().size(); ++k ) {
+							if( !ReadFinite(&wls->GetArray()[k],spd.wavelengthsNM[k]) ||
+								!ReadFinite(&wts->GetArray()[k],spd.weights[k]) ||
+								spd.wavelengthsNM[k]<380.0 || spd.wavelengthsNM[k]>780.0 ||
+								spd.weights[k]<0.0 ||
+								(k>0u && spd.wavelengthsNM[k]<=spd.wavelengthsNM[k-1u]) )
+								return Fail(error,"fire sequence premixed chem SPD knot is invalid");
+							maxWt = std::max(maxWt,spd.weights[k]);
+						}
+						if( maxWt<=0.0 ) return Fail(error,"fire sequence premixed chem SPD is identically zero");
+					}
+					exactChemQuadrature = exactQuad->GetBoolean();
+					hasChem=true;
 					return true;
 				}
 				if( kind->GetText()!="fire-chem-synthetic-fixture-v1" ||
@@ -604,8 +673,9 @@ namespace RISE
 				"fire sequence payload is outside schema_version 1");
 			const Value* schema = payload->Find("schema_version");
 			if( !schema || schema->GetType() != Value::UnsignedInteger ||
-				schema->GetIntegerArgument() != 1u ) return Fail(error,
+				(schema->GetIntegerArgument() != 1u && schema->GetIntegerArgument() != 2u) ) return Fail(error,
 				"fire sequence schema_version is unsupported");
+			schemaVersion_ = schema->GetIntegerArgument();
 
 			const Value* sourceKind = payload->Find("source_kind");
 			const Value* mapping = payload->Find("physical_mapping");
@@ -716,7 +786,9 @@ namespace RISE
 			if( !ValidateAerosolThermochemistryRecord(
 				embeddedRecords_["aerosol_thermochemistry_record"],fuelRecord,aerosolMinimumK,
 				aerosolMaximumK,hasCondensableStream,error) || !ValidateChemRecord(embeddedRecords_["chem_record"],
-				hasChemChannels_,chemNormalizationIntervalsNM_,error) ) return false;
+				hasChemChannels_,chemNormalizationIntervalsNM_,chemBandSPDs_,exactChemQuadrature_,error) ) return false;
+			if( schemaVersion_ == 1u && (exactChemQuadrature_ || chemBandSPDs_[0].IsPopulated()) )
+				return Fail(error,"schema_version 1 fire sequence cannot carry premixed spectral chem SPDs");
 			if( hasChemChannels_ && sourceQualification_!="preview_only" ) return Fail(error,
 				"synthetic chemistry fixture cannot qualify a predictive sequence");
 			if( hasCondensableStream && sourceQualification_!="preview_only" ) return Fail(error,
@@ -1376,6 +1448,113 @@ namespace RISE
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			return activeRenderLeases_ != 0u;
+		}
+
+		std::array<std::array<double,2>,3> FireSequenceManifest::PremixedChemIntervalsNM()
+		{
+			return {{
+				{{ 380.0, 460.0 }},
+				{{ 450.0, 620.0 }},
+				{{ 380.0, 600.0 }}
+			}};
+		}
+
+		std::array<FireSequenceChemBandSPD,3> FireSequenceManifest::BuildPremixedChemBandSPDs()
+		{
+			auto normalizeSpd = []( FireSequenceChemBandSPD& spd ) {
+				double area = 0.0;
+				for( std::size_t i = 0; i + 1u < spd.wavelengthsNM.size(); ++i ) {
+					const double d = spd.wavelengthsNM[i + 1u] - spd.wavelengthsNM[i];
+					area += 0.5 * d * ( spd.weights[i] + spd.weights[i + 1u] );
+				}
+				if( area > 0.0 ) {
+					for( double& w : spd.weights ) w /= area;
+				}
+			};
+			auto asymPeak = []( double wl, double center, double sigBlue, double sigRed, double amp ) {
+				const double d = wl - center;
+				const double sig = ( d < 0.0 ) ? sigBlue : sigRed;
+				return amp * std::exp( -0.5 * ( d / sig ) * ( d / sig ) );
+			};
+
+			std::array<FireSequenceChemBandSPD,3> out;
+
+			// Band 0: CH* (A2Delta-X2Pi at 431.4 nm + B2Sigma-X2Pi at 388.9 nm) on [380, 460] nm
+			for( int wl = 380; wl <= 460; ++wl ) {
+				const double l = static_cast<double>( wl );
+				const double val =
+					asymPeak( l, 431.4, 3.2, 1.4, 1.00 ) +
+					asymPeak( l, 438.5, 2.5, 1.8, 0.14 ) +
+					asymPeak( l, 388.9, 2.8, 2.0, 0.16 );
+				out[0].wavelengthsNM.push_back( l );
+				out[0].weights.push_back( val );
+			}
+			normalizeSpd( out[0] );
+
+			// Band 1: C2* Swan (d3Pi_g - a3Pi_u: 473.7, 516.5, 563.5, 619.1 nm) on [450, 620] nm
+			for( int wl = 450; wl <= 620; ++wl ) {
+				const double l = static_cast<double>( wl );
+				const double val =
+					asymPeak( l, 473.7, 4.0, 1.4, 0.45 ) +
+					asymPeak( l, 516.5, 3.8, 1.3, 1.00 ) +
+					asymPeak( l, 512.9, 2.5, 1.2, 0.18 ) +
+					asymPeak( l, 563.5, 5.0, 1.5, 0.48 ) +
+					asymPeak( l, 558.5, 3.0, 1.2, 0.14 ) +
+					asymPeak( l, 619.1, 4.0, 1.4, 0.08 );
+				out[1].wavelengthsNM.push_back( l );
+				out[1].weights.push_back( val );
+			}
+			normalizeSpd( out[1] );
+
+			// Band 2: CO2* visible broadband continuum on [380, 600] nm
+			for( int wl = 380; wl <= 600; wl += 2 ) {
+				const double l = static_cast<double>( wl );
+				const double d = ( l - 425.0 ) / 95.0;
+				const double taper = ( l > 560.0 ) ? std::max( 0.0, ( 600.0 - l ) / 40.0 ) : 1.0;
+				const double val = std::exp( -0.5 * d * d ) * taper;
+				out[2].wavelengthsNM.push_back( l );
+				out[2].weights.push_back( val );
+			}
+			normalizeSpd( out[2] );
+
+			return out;
+		}
+
+		bool FireSequenceManifest::BuildPremixedChemRecordV1( RISECBOR64::Bytes& outBytes, std::string& error )
+		{
+			const auto intervals = PremixedChemIntervalsNM();
+			const auto spds = BuildPremixedChemBandSPDs();
+			static const char* names[3] = { "CH", "C2", "CO2" };
+			Value::Values bands;
+			for( unsigned int b = 0u; b < 3u; ++b ) {
+				Value::Values wls, wts;
+				wls.reserve( spds[b].wavelengthsNM.size() );
+				wts.reserve( spds[b].weights.size() );
+				for( std::size_t k = 0; k < spds[b].wavelengthsNM.size(); ++k ) {
+					wls.push_back( Value::Float( spds[b].wavelengthsNM[k] ) );
+					wts.push_back( Value::Float( spds[b].weights[k] ) );
+				}
+				bands.push_back( Value::MapValue({
+					{ "band", Value::String( names[b] ) },
+					{ "normalization_interval_nm", Value::ArrayValue({ Value::Float( intervals[b][0] ), Value::Float( intervals[b][1] ) }) },
+					{ "normalization_rule", Value::String( "trapezoid_1nm_then_divide_once" ) },
+					{ "spd_shape", Value::String( "piecewise_linear_spd" ) },
+					{ "wavelengths_nm", Value::ArrayValue( std::move( wls ) ) },
+					{ "weights", Value::ArrayValue( std::move( wts ) ) }
+				}) );
+			}
+			const Value record = Value::MapValue({
+				{ "absolute_calibration", Value::String( "input_absolute_band_power_W_per_m3" ) },
+				{ "bands", Value::ArrayValue( std::move( bands ) ) },
+				{ "exact_chem_quadrature", Value::Bool( true ) },
+				{ "provenance", Value::String( "Lai et al. (2025) Fuel 393:135057 + Slack-Grillo (1985) visible [380,600] nm preview_only" ) },
+				{ "record_class", Value::String( "PREVIEW_ONLY" ) },
+				{ "record_kind", Value::String( FirePremixedChemRecordKind ) },
+				{ "schema_version", Value::Unsigned( 1u ) },
+				{ "state_domain", Value::String( "finite_nonnegative_absolute_channel_values" ) },
+				{ "wavelength_unit", Value::String( "nm" ) }
+			});
+			return RISECBOR64::Encode( record, outBytes, &error );
 		}
 	}
 }

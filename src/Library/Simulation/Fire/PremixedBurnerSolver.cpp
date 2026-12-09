@@ -1445,8 +1445,12 @@ namespace RISE
 			// 1. CH* (431.4 nm A-X band, anchored to 1.9e-6 W/W_HRR at phi=1)
 			outChemCH[c] = static_cast<float>( m_cfg.chemScaleCH * hrr1WPerM3 );
 
-			// 2. C2* (Swan bands 473/516.5/563.5 nm, 2-parameter preview_only scaling c_C2 * omega1 * phi^gamma)
-			outChemC2[c] = static_cast<float>( m_cfg.chemScaleC2 * hrr1WPerM3 * std::pow( phiLoc, m_cfg.chemGammaC2 ) );
+			// 2. C2* (Swan bands 473/516.5/563.5 nm, 2-parameter preview_only scaling
+			//    c_C2 * hrr1 * max(0, phi - phi_LFL)^gamma with fixed lean threshold phi_LFL = 0.50)
+			const double phiExcess = std::max( 0.0, phiLoc - 0.50 );
+			outChemC2[c] = ( phiExcess > 0.0 )
+				? static_cast<float>( m_cfg.chemScaleC2 * hrr1WPerM3 * std::pow( phiExcess, m_cfg.chemGammaC2 ) )
+				: 0.0f;
 
 			// 3. CO2* visible [380, 600] nm continuum from [CO] * [O]_eq with [O]_eq = KcO(T) * sqrt([O2])
 			const double cCO = rho * Y[PremixedStateIndex::kCO] / wCO;

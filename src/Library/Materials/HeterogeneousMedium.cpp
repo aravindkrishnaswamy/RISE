@@ -80,6 +80,32 @@ namespace
 		return function;
 	}
 
+	class PiecewiseLinearChemSpectralFunction :
+		public virtual IFunction1D,
+		public virtual Implementation::Reference
+	{
+		std::vector<double> m_wl;
+		std::vector<double> m_wt;
+	public:
+		PiecewiseLinearChemSpectralFunction(
+			const std::vector<double>& wavelengthsNM,
+			const std::vector<double>& weights ) :
+			m_wl(wavelengthsNM), m_wt(weights) {}
+		~PiecewiseLinearChemSpectralFunction() override = default;
+		Scalar Evaluate( const Scalar nm ) const override
+		{
+			if( m_wl.size() < 2u || m_wl.size() != m_wt.size() ) return 0.0;
+			if( nm < m_wl.front() || nm > m_wl.back() ) return 0.0;
+			auto it = std::lower_bound(m_wl.begin(), m_wl.end(), nm);
+			if( it == m_wl.begin() ) return m_wt.front();
+			if( it == m_wl.end() ) return m_wt.back();
+			const std::size_t idx = static_cast<std::size_t>(it - m_wl.begin());
+			const double x0 = m_wl[idx - 1u], x1 = m_wl[idx];
+			const double t = (x1 > x0) ? ((nm - x0) / (x1 - x0)) : 0.0;
+			return m_wt[idx - 1u] * (1.0 - t) + m_wt[idx] * t;
+		}
+	};
+
 	static unsigned long long NextOpticsEpoch()
 	{
 		static std::atomic<unsigned long long> counter( 0 );
@@ -2239,6 +2265,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_chemIntervalMin{ chemCHIntervalMin, chemC2IntervalMin, chemCO2IntervalMin },
 	  m_chemIntervalMax{ chemCHIntervalMax, chemC2IntervalMax, chemCO2IntervalMax },
 	  m_chemSPDArea{ 0.0, 0.0, 0.0 },
+	  m_exactChemQuadrature( false ),
 	  m_optics( optics ),
 	  m_hasNonzeroCondensedInventory( false ),
   m_sceneUnitMeters( sceneUnitMeters ),
@@ -2478,6 +2505,20 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		volWidth,volHeight,volDepth,bboxMin,bboxMax,sceneUnitMeters,optics,phase )
 {
 	m_sequenceBacked = true;
+	m_exactChemQuadrature = frame.exactChemQuadrature;
+	// If schema_version = 2 provided per-band spectral SPDs, replace SequenceUnitSPD() with them.
+	// schema_version = 1 frames leave chemBandSPDs empty and remain bit-for-bit untouched.
+	for( unsigned int band = 0u; band < 3u; ++band ) {
+		if( m_pChemAccessor[band] && frame.chemBandSPDs[band].IsPopulated() ) {
+			auto* customSpd = new PiecewiseLinearChemSpectralFunction(
+				frame.chemBandSPDs[band].wavelengthsNM,
+				frame.chemBandSPDs[band].weights );
+			safe_release( m_pChemSPD[band] );
+			m_pChemSPD[band] = customSpd;
+			m_chemSPDArea[band] = NormalizeChemSPD(
+				*m_pChemSPD[band], m_chemIntervalMin[band], m_chemIntervalMax[band] );
+		}
+	}
 	if( m_valid && !InstallPreparedFireSequenceFrame(frame) ) m_valid = false;
 }
 
@@ -2519,6 +2560,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 	decltype(m_flatCellOccupied) flatCellOccupied{};
 	decltype(m_flatCellChemOccupied) flatCellChemOccupied{};
 	decltype(m_flatCurrent) flatCurrent{};
+	decltype(m_hasAnyExtinction) hasAnyExtinction{};
 	~FrameStorage()
 	{
 		delete pMajorantGrid;
@@ -2554,6 +2596,7 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		swap(flatCellOccupied,medium.m_flatCellOccupied);
 		swap(flatCellChemOccupied,medium.m_flatCellChemOccupied);
 		swap(flatCurrent,medium.m_flatCurrent);
+		swap(hasAnyExtinction,medium.m_hasAnyExtinction);
 	}
 };
 
@@ -3279,6 +3322,10 @@ void MultichannelHeterogeneousMedium::BuildFlatGrids()
 				}
 			}
 		} );
+	m_hasAnyExtinction = false;
+	for( const unsigned char occ : m_flatCellOccupied ) {
+		if( occ != 0 ) { m_hasAnyExtinction = true; break; }
+	}
 	m_flatCurrent = true;
 }
 
@@ -4186,6 +4233,54 @@ Scalar MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentNM(
 	std::sort(boundaries.begin(),boundaries.end());
 	boundaries.erase(std::unique(boundaries.begin(),boundaries.end()),boundaries.end());
 	if( boundaries.size() < 2u ) return 0.0;
+
+	// Opt-in exact per-cell 2-point Gauss-Legendre quadrature (schema_version = 2 premixed flames).
+	// For sigma_t = 0 (m_sigma_t_majorant <= 0), a trilinear voxel field restricted to one cell
+	// along a ray is a cubic polynomial, so 2-point Gauss-Legendre is mathematically exact
+	// (zero bias, zero variance) and short-circuits EvalDeterministicOpticalDepthNM to 0.
+	// For sigma_t > 0, stratified jittered quadrature per occupied panel stays strictly unbiased.
+	if( m_exactChemQuadrature ) {
+		Scalar tBoxEntry = 0.0, tBoxExit = 0.0;
+		if( !IntersectBBox( ray, tBoxEntry, tBoxExit ) ) return 0.0;
+		const Scalar clippedStart = fmax( segmentStart, tBoxEntry );
+		const Scalar clippedEnd   = fmin( segmentEnd,   tBoxExit );
+		if( clippedEnd <= clippedStart ) return 0.0;
+
+		std::vector<Scalar> clippedBounds;
+		clippedBounds.reserve( 16 );
+		clippedBounds.push_back( clippedStart );
+		AppendChemPanelBreakpoints( ray, clippedStart, clippedEnd, clippedBounds );
+		clippedBounds.push_back( clippedEnd );
+		std::sort( clippedBounds.begin(), clippedBounds.end() );
+		clippedBounds.erase( std::unique( clippedBounds.begin(), clippedBounds.end() ), clippedBounds.end() );
+
+		const bool zeroExtinction = ( m_flatCurrent && !m_hasAnyExtinction ) || ( m_sigma_t_majorant <= 0.0 );
+		static constexpr Scalar kInvSqrt3 = 0.57735026918962576451;
+		Scalar totalEmission = 0.0;
+		for( size_t panel = 0; panel+1u < clippedBounds.size(); ++panel ) {
+			const Scalar a = clippedBounds[panel];
+			const Scalar b = clippedBounds[panel+1u];
+			const Scalar len = b - a;
+			if( len <= 0.0 ) continue;
+			if( ChemPanelSupport(ray, a, b) <= 0.0 ) continue;
+			if( zeroExtinction ) {
+				const Scalar mid = 0.5 * ( a + b );
+				const Scalar half = 0.5 * len;
+				const Scalar off = half * kInvSqrt3;
+				const Scalar e1 = GetChemEmissionNM( ray.PointAtLength( mid - off ), nm );
+				const Scalar e2 = GetChemEmissionNM( ray.PointAtLength( mid + off ), nm );
+				totalEmission += half * ( e1 + e2 );
+			} else {
+				const Scalar sampleT = a + sampler.Get1D() * len;
+				const Scalar eps = GetChemEmissionNM( ray.PointAtLength( sampleT ), nm );
+				if( eps > 0.0 ) {
+					const Scalar tau = EvalDeterministicOpticalDepthNM( ray, sampleT, nm );
+					totalEmission += len * exp( -tau ) * eps;
+				}
+			}
+		}
+		return RISE::IsFiniteDouble( totalEmission ) && totalEmission > 0.0 ? totalEmission : 0.0;
+	}
 
 	std::vector<Scalar> support;
 	support.reserve(boundaries.size()-1u);

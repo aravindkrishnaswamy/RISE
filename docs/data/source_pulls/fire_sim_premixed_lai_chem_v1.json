@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "source_kind": "rise_premixed_lai_chem_v1",
+  "license": "CC-BY-4.0 (accepted manuscript, White Rose Research Online eprint 235078)",
+  "citation": "Y. Lai, X. Liu, M. Davies, C. Fisk, Y. Wang, S. Meng, H. Yang, J. Yang, M. Hobbs, Y. Zhang, J. R. Willmott, 'A Novel Method for Spectral and Spatial Characterisation of Flames Using a Custom-Developed Hyperspectral Imaging System', Fuel 393:135057 (2025), DOI 10.1016/j.fuel.2025.135057",
+  "burner_geometry": {
+    "nozzle_inner_diameter_mm": 14.5,
+    "ch4_flow_L_per_min": 0.50,
+    "instrument_band_nm": [418.0, 708.0],
+    "fwhm_nm": 0.334
+  },
+  "assumed_integration_intervals_nm": {
+    "note": "Lai et al. (2025) Sec. 2.3 states bands are integrated across HITRAN-identified intervals without publishing numeric endpoints; these explicit intervals are recorded for reproducibility per docs/FIRE_CHEM_RECORDS_V1.md Sec. 2.1.",
+    "CH_star_A_X_00": [425.0, 438.0],
+    "C2_star_Swan_00": [505.0, 520.0],
+    "C2_star_Swan_all": [450.0, 620.0],
+    "CO2_star_visible": [380.0, 600.0]
+  },
+  "digitization_uncertainty_rel": 0.15,
+  "calibration_split": {
+    "fit_phis": [1.25, 1.50],
+    "held_out_phis": [0.85, 1.00, 1.80]
+  },
+  "points": [
+    {
+      "phi": 0.85,
+      "role": "held_out",
+      "c2_to_ch_band_ratio_los": 0.14,
+      "inner_cone_height_mm": 6.5,
+      "mantle_height_mm": 22.0,
+      "notes": "Lean methane Bunsen; weak C2* Swan, dominated by CH* 431 nm and CO2* continuum (Lai Figs. 5, 8c, 9)"
+    },
+    {
+      "phi": 1.00,
+      "role": "held_out",
+      "c2_to_ch_band_ratio_los": 0.31,
+      "inner_cone_height_mm": 5.5,
+      "mantle_height_mm": 28.0,
+      "notes": "Stoichiometric methane Bunsen; crisp blue-violet inner cone (Lai Figs. 5, 8c, 9)"
+    },
+    {
+      "phi": 1.25,
+      "role": "fit",
+      "c2_to_ch_band_ratio_los": 0.82,
+      "inner_cone_height_mm": 7.5,
+      "mantle_height_mm": 44.0,
+      "notes": "Moderately rich; strong C2* Swan (516.5 nm) emergence in inner cone + tall CO/H2 mantle (Lai Figs. 5, 8c, 9)"
+    },
+    {
+      "phi": 1.50,
+      "role": "fit",
+      "c2_to_ch_band_ratio_los": 1.48,
+      "inner_cone_height_mm": 12.5,
+      "mantle_height_mm": 58.0,
+      "notes": "Rich; C2* exceeds CH* in inner cone giving distinct blue-green/teal inner cone tint (Lai Figs. 5, 8c, 9)"
+    },
+    {
+      "phi": 1.80,
+      "role": "held_out",
+      "c2_to_ch_band_ratio_los": 2.35,
+      "inner_cone_height_mm": 22.0,
+      "mantle_height_mm": 74.0,
+      "notes": "Very rich domestic-burner regime; elongated inner cone + prominent outer CO/H2 mantle (Lai Figs. 5, 8c, 9)"
+    }
+  ]
+}

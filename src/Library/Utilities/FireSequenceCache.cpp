@@ -390,7 +390,7 @@ bool FireSequenceManifest::AttachCache(const std::string& directory,std::string&
 	auto snap=std::make_shared<Simulation::CacheSnapshot>();
 	if(!Simulation::CacheSnapshot::Open(directory,manifestBudget,*snap,error)) return false;
 	const auto& d=snap->Description();
-	if(d.producer==FireMethaneSolverId) return AttachSolverCache(snap,directory,error);
+	if(d.producer==FireMethaneSolverId || d.producer==FirePremixedSolverId) return AttachSolverCache(snap,directory,error);
 	if(d.producer!=converter || d.producerVersion!=version)
 		return Fail(error,"native cache does not carry a supported fire source envelope");
 	const auto digest=RISECBOR64::SHA256Hex(d.physicalRecords);
@@ -526,8 +526,12 @@ bool FireSequenceManifest::LoadSourceGrid(std::int64_t index,Simulation::GridFra
 bool FireSequenceManifest::LoadFrame(std::int64_t index,FireSequencePreparedFrame& frame,
 	std::string& error) const
 {
-	if(native_) return LoadNativeFrame(index,frame,error);
-	return ReadVDBFrame(index,&frame,nullptr,error);
+	const bool ok = native_ ? LoadNativeFrame(index,frame,error) : ReadVDBFrame(index,&frame,nullptr,error);
+	if( ok ) {
+		frame.chemBandSPDs = chemBandSPDs_;
+		frame.exactChemQuadrature = exactChemQuadrature_;
+	}
+	return ok;
 }
 
 // Decodes a native grid.v1 frame into dense renderer channels; for incomplete

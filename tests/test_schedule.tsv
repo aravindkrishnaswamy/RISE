@@ -109,6 +109,7 @@ PTGuidingMISPartitionTest	pool	15
 PathTracingThermalEmissionTest	pool	7
 PhysicalLightSpectrumTest	pool	2
 PremixedBurner3DTest	exclusive	32	Metal GPU-resident premixed burner solver gates and throughput benchmark (Stage P1; 32 s measured)
+PremixedChemQuadratureTest	normal	5	Premixed spectral chem SPDs, exact 2-pt Gauss-Legendre quadrature, and Lai calibration (Stage P2)
 PremixedFlame1DTest	wide:4	42	4-thread 0D/1D premixed flame calibration and conservation suite (Stage P0; 42 s measured)
 RadiometricPrimitivesTest	pool	10	Scheduling estimate; scalar primitive checks, no renderer or timing assertion
 RandomWalkFogEnergyTest	pool	50

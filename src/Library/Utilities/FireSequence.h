@@ -55,6 +55,25 @@ namespace RISE
 			{ return version=="1" || version=="2" || version=="3" || version=="4" || version==FireMethaneSolverVersion; }
 		constexpr const char* FireMethaneFrameReceiptFormat = "rise.fire.methane.frame.v1";
 
+		// Opt-in premixed gas burner solver (docs/PREMIXED_BURNER_SOLVER_DESIGN.md).
+		// Uses schema_version = 2 manifests and premixed_spectral_chem_preview_v1 SPDs,
+		// leaving schema_version = 1 (fire.methane) bit-for-bit untouched.
+		constexpr const char* FirePremixedSolverId = "fire.premixed";
+		constexpr const char* FirePremixedSolverVersion = "1";
+		constexpr const char* FirePremixedChemRecordKind = "premixed_spectral_chem_preview_v1";
+
+		//! Piecewise-linear spectral power distribution for one chemiluminescence band
+		//! (wavelengths in nm, strictly increasing within [380, 780] nm; non-negative weights).
+		struct FireSequenceChemBandSPD
+		{
+			std::vector<double> wavelengthsNM;
+			std::vector<double> weights;
+			bool IsPopulated() const
+			{
+				return wavelengthsNM.size() >= 2u && wavelengthsNM.size() == weights.size();
+			}
+		};
+
 		//! Serializes the running renderer's canonical build identity (CBOR64)
 		//! and its SHA-256 hex digest.
 		bool CurrentRendererBuildIdentity(
@@ -133,6 +152,10 @@ namespace RISE
 			std::map<std::string,FireSequenceDenseChannel> channels;
 			bool available = true;
 			std::string coverageDigest;
+			// Opt-in schema_version = 2 premixed spectral chem SPDs & exact 2-pt Gauss quadrature.
+			// Empty / false for all schema_version = 1 (fire.methane) frames.
+			std::array<FireSequenceChemBandSPD,3> chemBandSPDs;
+			bool exactChemQuadrature = false;
 		};
 
 		//! Validated fire sequence manifest supporting both sealed canonical CBOR64
@@ -182,8 +205,11 @@ namespace RISE
 			std::map<std::string,RISECBOR64::Bytes> embeddedRecords_;
 			RISECBOR64::Bytes canonicalPayload_;
 			bool hasChemChannels_ = false;
+			std::uint64_t schemaVersion_ = 1u;
 			std::array<std::array<double,2>,3> chemNormalizationIntervalsNM_{{
 				{{0.0,0.0}},{{0.0,0.0}},{{0.0,0.0}} }};
+			std::array<FireSequenceChemBandSPD,3> chemBandSPDs_;
+			bool exactChemQuadrature_ = false;
 
 		public:
 			//! Decodes and cryptographically validates a canonical {payload, sequence_id}
@@ -262,10 +288,19 @@ namespace RISE
 			const std::string& OutsideHaloPolicy() const { return outsideHaloPolicy_; }
 			const FireSequenceTimeMap& TimeMap() const { return timeMap_; }
 			bool HasChemChannels() const { return hasChemChannels_; }
+			std::uint64_t SchemaVersion() const { return schemaVersion_; }
+			bool ExactChemQuadrature() const { return exactChemQuadrature_; }
+			const std::array<FireSequenceChemBandSPD,3>& ChemBandSPDs() const { return chemBandSPDs_; }
 			const std::array<std::array<double,2>,3>& ChemNormalizationIntervalsNM() const
 			{
 				return chemNormalizationIntervalsNM_;
 			}
+
+			//! Build canonical premixed_spectral_chem_preview_v1 band SPDs (CH*, C2* Swan, CO2* visible)
+			//! normalized on [380, 460], [450, 620], and [380, 600] nm respectively.
+			static std::array<FireSequenceChemBandSPD,3> BuildPremixedChemBandSPDs();
+			static std::array<std::array<double,2>,3> PremixedChemIntervalsNM();
+			static bool BuildPremixedChemRecordV1( RISECBOR64::Bytes& outBytes, std::string& error );
 		};
 
 		//! Scene-time shutter interval (s) hashed into the prepared-input identity and

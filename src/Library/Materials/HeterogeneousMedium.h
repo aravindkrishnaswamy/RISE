@@ -431,6 +431,7 @@ namespace RISE
 		Scalar m_chemIntervalMin[3];
 		Scalar m_chemIntervalMax[3];
 		Scalar m_chemSPDArea[3];
+		bool m_exactChemQuadrature;
 		FireOpticsPreset m_optics;
 		FireFidelityEvaluation m_previewFidelity;
 		FireFidelityEvaluation m_predictiveFidelity;
@@ -500,6 +501,7 @@ namespace RISE
 		std::vector<unsigned char> m_flatCellOccupied;	///< carbon/condensed nonzero at any of a cell's 8 corners
 		std::vector<unsigned char> m_flatCellChemOccupied;
 		bool m_flatCurrent;
+		bool m_hasAnyExtinction = true;	///< true iff any cell in m_flatCellOccupied is nonzero (carbon or condensed > 0)
 		/// Unique id naming the current optics/ablation state, used to key
 		/// the per-thread wavelength-constant cache.
 		unsigned long long m_opticsEpoch;
@@ -884,6 +886,14 @@ namespace RISE
 			) const
 		{
 			return band < 3u ? m_chemSPDArea[band] : 0.0;
+		}
+		bool UsesExactChemQuadrature() const
+		{
+			return m_exactChemQuadrature;
+		}
+		void SetExactChemQuadrature( const bool enabled )
+		{
+			m_exactChemQuadrature = enabled;
 		}
 		Scalar EstimateChemEmissionSegmentNM(
 			const Ray& ray,

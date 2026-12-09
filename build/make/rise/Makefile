@@ -504,6 +504,10 @@ $(PATHTESTS)PremixedBurner3DTest.o : $(PATHTESTS)PremixedBurner3DTest.cpp $(TEST
 	@echo "Compiling (strict premixed 3D test): $<"
 	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedBurner3DTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedBurner3DTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
+$(PATHTESTS)PremixedChemQuadratureTest.o : $(PATHTESTS)PremixedChemQuadratureTest.cpp $(TEST_MODE_STAMP)
+	@echo "Compiling (strict premixed chem test): $<"
+	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedChemQuadratureTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedChemQuadratureTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+
 # The internal geometry-sum regression includes its strict implementation TU.
 $(PATHTESTS)HyLIoSGeometrySumTest.o : $(PATHTESTS)HyLIoSGeometrySumTest.cpp $(TEST_MODE_STAMP)
 	@echo "Compiling strict geometry sum regression: $<"
