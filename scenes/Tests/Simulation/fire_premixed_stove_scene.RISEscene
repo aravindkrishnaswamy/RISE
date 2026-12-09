@@ -1,0 +1,379 @@
+RISE ASCII SCENE 7
+#############################################################################################################
+#                                                                                                           #
+#   File:           fire_premixed_stove_scene.RISEscene                                                     #
+#   Description:    Premixed domestic gas stove burner (Stage P3/P4): 24-port 65 mm cast-iron burner crown  #
+#                   with overhanging cap, 4-finger spider grate, and brushed stainless cooktop deck.        #
+#                   Declared via `premixed_burner_simulation` (`fire.premixed` solver: analytic Venturi /   #
+#                   air-shutter model, 4-step reduced kinetics, cut-cell MGCG, dynamic flame thickening,    #
+#                   and schema_version=2 CH*/C2*/CO2* spectral chemiluminescence) and bound to              #
+#                   `fire_medium` rendered with `pathtracing_spectral_rasterizer`.                          #
+#                                                                                                           #
+#############################################################################################################
+
+film
+{
+	width				960
+	height				640
+}
+
+standard_shader
+{
+	name				global
+	shaderop			DefaultPathTracing
+}
+
+pathtracing_spectral_rasterizer
+{
+	samples				48
+	pixel_filter		gaussian
+	nmbegin				380
+	nmend				720
+	num_wavelengths		24
+	spectral_samples	1
+	hwss				false
+	oidn_denoise		true
+	oidn_prefilter		accurate
+	max_diffuse_bounce	3
+	max_glossy_bounce	3
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/fire_premixed_stove_scene
+	type				EXR
+	bpp					32
+	color_space			Rec709RGB_Linear
+}
+
+file_rasterizeroutput
+{
+	pattern				rendered/fire_premixed_stove_scene_srgb
+	type				PNG
+	bpp					8
+	color_space			sRGB
+	exposure			6.4
+	display_transform	agx
+}
+
+pinhole_camera
+{
+	location			0.0 -0.145 0.072
+	lookat				0.0 0.0 0.020
+	up					0 0 1
+	fov					38.0
+}
+
+##################################################
+# Materials: Brushed Stainless Deck & Matte Cast Iron
+##################################################
+
+uniformcolor_painter
+{
+	name				p_steel_diff
+	color				0.015 0.017 0.020
+}
+
+uniformcolor_painter
+{
+	name				p_steel_spec
+	color				0.55 0.57 0.60
+}
+
+uniformcolor_painter
+{
+	name				p_iron_diff
+	color				0.028 0.027 0.026
+}
+
+uniformcolor_painter
+{
+	name				p_iron_spec
+	color				0.14 0.14 0.15
+}
+
+uniformcolor_painter
+{
+	name				p_cap_diff
+	color				0.018 0.018 0.019
+}
+
+uniformcolor_painter
+{
+	name				p_cap_spec
+	color				0.10 0.10 0.11
+}
+
+uniformcolor_painter
+{
+	name				p_rim_light
+	color				0.18 0.20 0.24
+}
+
+ggx_material
+{
+	name				mat_stainless_deck
+	rd					p_steel_diff
+	rs					p_steel_spec
+	alphax				0.16
+	alphay				0.32
+	fresnel_mode		schlick_f0
+}
+
+ggx_material
+{
+	name				mat_cast_iron
+	rd					p_iron_diff
+	rs					p_iron_spec
+	alphax				0.42
+	alphay				0.42
+	fresnel_mode		schlick_f0
+}
+
+ggx_material
+{
+	name				mat_burner_cap
+	rd					p_cap_diff
+	rs					p_cap_spec
+	alphax				0.35
+	alphay				0.35
+	fresnel_mode		schlick_f0
+}
+
+lambertian_luminaire_material
+{
+	name				mat_soft_rim
+	exitance			p_rim_light
+	scale				0.032
+}
+
+##################################################
+# Cooktop Deck, Backsplash & Soft Rim Card
+##################################################
+
+box_geometry
+{
+	name				deck_geom
+	width				0.50
+	height				0.50
+	depth				0.012
+}
+
+standard_object
+{
+	name				cooktop_deck
+	geometry			deck_geom
+	position			0.0 0.0 -0.006
+	material			mat_stainless_deck
+}
+
+box_geometry
+{
+	name				backsplash_geom
+	width				0.60
+	height				0.012
+	depth				0.30
+}
+
+standard_object
+{
+	name				backsplash
+	geometry			backsplash_geom
+	position			0.0 0.18 0.14
+	material			mat_stainless_deck
+}
+
+box_geometry
+{
+	name				rim_card_geom
+	width				0.28
+	height				0.004
+	depth				0.12
+}
+
+standard_object
+{
+	name				studio_rim_light
+	geometry			rim_card_geom
+	position			0.08 0.14 0.16
+	orientation			-32 0 -18
+	material			mat_soft_rim
+}
+
+##################################################
+# 65 mm Cast-Iron Burner Crown, 68 mm Cap & 4-Finger Grate
+##################################################
+
+cylinder_geometry
+{
+	name				crown_body_geom
+	axis				z
+	radius				0.0322
+	height				0.0160
+}
+
+standard_object
+{
+	name				burner_crown
+	geometry			crown_body_geom
+	position			0.0 0.0 0.0080
+	material			mat_cast_iron
+}
+
+cylinder_geometry
+{
+	name				cap_geom
+	axis				z
+	radius				0.0342
+	height				0.0042
+}
+
+standard_object
+{
+	name				burner_cap
+	geometry			cap_geom
+	position			0.0 0.0 0.0181
+	material			mat_burner_cap
+}
+
+circulardisk_geometry
+{
+	name				cap_top_disk_geom
+	radius				0.0342
+	axis				z
+}
+
+standard_object
+{
+	name				burner_cap_top
+	geometry			cap_top_disk_geom
+	position			0.0 0.0 0.0202
+	material			mat_burner_cap
+}
+
+box_geometry
+{
+	name				grate_finger_geom
+	width				0.056
+	height				0.0065
+	depth				0.0075
+}
+
+box_geometry
+{
+	name				grate_post_geom
+	width				0.008
+	height				0.008
+	depth				0.032
+}
+
+standard_object
+{
+	name				grate_finger_1
+	geometry			grate_finger_geom
+	position			0.054 0.054 0.0285
+	orientation			0 0 45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_finger_2
+	geometry			grate_finger_geom
+	position			-0.054 0.054 0.0285
+	orientation			0 0 -45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_finger_3
+	geometry			grate_finger_geom
+	position			0.054 -0.054 0.0285
+	orientation			0 0 -45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_finger_4
+	geometry			grate_finger_geom
+	position			-0.054 -0.054 0.0285
+	orientation			0 0 45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_post_1
+	geometry			grate_post_geom
+	position			0.072 0.072 0.016
+	orientation			0 0 45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_post_2
+	geometry			grate_post_geom
+	position			-0.072 0.072 0.016
+	orientation			0 0 -45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_post_3
+	geometry			grate_post_geom
+	position			0.072 -0.072 0.016
+	orientation			0 0 -45
+	material			mat_cast_iron
+}
+
+standard_object
+{
+	name				grate_post_4
+	geometry			grate_post_geom
+	position			-0.072 -0.072 0.016
+	orientation			0 0 45
+	material			mat_cast_iron
+}
+
+##################################################
+# Premixed Gas Stove Burner Simulation & Medium
+##################################################
+
+premixed_burner_simulation
+{
+	name				stove
+	fuel				methane
+	geometry_mode		domestic_crown
+	valve_throttle		0.40
+	air_shutter			0.88
+	port_count			24
+	crown_diameter_mm	65.0
+	dx_mm				0.50
+	nxy					128
+	nz					128
+	duration_s			0.05
+	frames_per_s		60.0
+}
+
+fire_medium
+{
+	name				stove_flame
+	fidelity_mode		preview
+	source				stove.volume
+	channel_carbon		carbon
+	channel_temperature	temperature
+	channel_chem_ch		chem_CH
+	channel_chem_c2		chem_C2
+	channel_chem_co2	chem_CO2
+	channel_reaction	reaction
+	channel_velocity	velocity
+}
+
+global_medium
+{
+	medium				stove_flame
+}

@@ -2965,7 +2965,7 @@ namespace RISE
 
 				SchemaOutput vol;
 				vol.name = "volume";
-				vol.codec = "fire.sequence.v2";
+				vol.codec = "grid.v1";
 				vol.doc = "Sealed schema_version=2 premixed fire sequence (temperature, carbon=0, reaction, velocity, chem_CH, chem_C2, chem_CO2)";
 				s.outputs.push_back( std::move( vol ) );
 				return s;
