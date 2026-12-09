@@ -182,6 +182,28 @@ namespace RISE
 			return MakeLogDensityFromLogValue(value);
 		}
 
+		inline LogDensity WeightedMixtureLogDensity(
+			const Scalar wFirst,
+			const LogDensity& first,
+			const Scalar wSecond,
+			const LogDensity& second
+			)
+		{
+			if( wFirst == 0.5 && wSecond == 0.5 ) {
+				return EqualMixtureLogDensity( first, second );
+			}
+			const bool hasFirst = first.hasSupport && RISE::IsFiniteDouble(wFirst) && wFirst > 0.0;
+			const bool hasSecond = second.hasSupport && RISE::IsFiniteDouble(wSecond) && wSecond > 0.0;
+			if( !hasFirst && !hasSecond ) return LogDensity();
+			if( !hasFirst ) return MakeLogDensityFromLogValue( second.value + log(wSecond) );
+			if( !hasSecond ) return MakeLogDensityFromLogValue( first.value + log(wFirst) );
+			const Scalar a = first.value + log(wFirst);
+			const Scalar b = second.value + log(wSecond);
+			const Scalar maximum = fmax( a, b );
+			return MakeLogDensityFromLogValue(
+				maximum + log( exp(a - maximum) + exp(b - maximum) ) );
+		}
+
 		/// Power-2 family weight with stable ratio scaling.  This is the
 		/// NEE-side weight for thermal-volume emission when both pV and pMarch
 		/// describe the same endpoint in scene-volume measure.

@@ -560,12 +560,15 @@ namespace
 			}
 		}
 
-		if( !equiangularSegmentBounded || eqTFar <= eqTNear )
+		const Scalar wEq = ( equiangularSegmentBounded && eqTFar > eqTNear ) ?
+			pMedium->EvalEquiangularStrategyWeight( ray, eqTNear, eqTFar ) : 0.0;
+		if( !(wEq > 0.0) )
 		{
-			// Medium AABB does not intersect the ray segment — plain delta tracking.
+			// Medium AABB does not intersect active extinction along the ray — plain delta tracking.
 			out.t = pMedium->SampleDistance( ray, maxDist, sampler, out.scattered );
 			return out;
 		}
+		const Scalar wDt = 1.0 - wEq;
 
 		VolumeEmissionPivotState pivots;
 		Point3 selectedPivot;
@@ -579,7 +582,7 @@ namespace
 
 		const Scalar xiStrategy = sampler.Get1D();
 
-		if( xiStrategy < 0.5 )
+		if( xiStrategy < wDt )
 		{
 			// Delta tracking strategy with PDF.
 			IMedium::DistanceSample ds = pMedium->SampleDistanceWithPdf(
@@ -592,17 +595,15 @@ namespace
 				const Scalar pdf_dt = pMedium->EvalDistancePdf( ray, out.t, true, maxDist );
 				const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 					pivots, ray, eqTNear, eqTFar, true, out.t );
-				out.combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+				out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 				out.useExplicitThroughput = true;
 			}
 			else
 			{
 				// No-scatter outcome under equiangular MIS.  Equiangular ONLY
 				// proposes scatter events, so a no-scatter outcome can arise
-				// ONLY from this delta-tracking strategy, which is chosen with
-				// prob 0.5.  Its true mixture probability is 0.5*pSurvival, so
-				// the no-scatter survival sites must divide by that extra 0.5.
-				out.noScatterPdfScale = 0.5;
+				// ONLY from this delta-tracking strategy, chosen with prob wDt.
+				out.noScatterPdfScale = wDt;
 			}
 		}
 		else
@@ -625,7 +626,7 @@ namespace
 					const Scalar pdf_dt = pMedium->EvalDistancePdf( ray, out.t, true, maxDist );
 					const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 						pivots, ray, eqTNear, eqTFar, true, out.t );
-					out.combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+					out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 					out.useExplicitThroughput = true;
 				}
 				else
@@ -735,11 +736,14 @@ namespace
 			}
 		}
 
-		if( !equiangularSegmentBounded || eqTFar <= eqTNear )
+		const Scalar wEq = ( equiangularSegmentBounded && eqTFar > eqTNear ) ?
+			pMedium->EvalEquiangularStrategyWeight( ray, eqTNear, eqTFar ) : 0.0;
+		if( !(wEq > 0.0) )
 		{
 			out.t = pMedium->SampleDistanceNM( ray, maxDist, nm, sampler, out.scattered );
 			return out;
 		}
+		const Scalar wDt = 1.0 - wEq;
 
 		VolumeEmissionPivotState pivots;
 		Point3 selectedPivot;
@@ -754,7 +758,7 @@ namespace
 
 		const Scalar xiStrategy = sampler.Get1D();
 
-		if( xiStrategy < 0.5 )
+		if( xiStrategy < wDt )
 		{
 			IMedium::DistanceSample ds = pMedium->SampleDistanceWithPdfNM(
 				ray, maxDist, nm, sampler );
@@ -767,7 +771,7 @@ namespace
 					ray, out.t, true, maxDist, nm );
 				const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 					pivots, ray, eqTNear, eqTFar, true, out.t );
-				out.combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+				out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 				const MISWeights::LogDensity logDensity =
 					pLS->EvaluateVolumeEmissionDistanceLogDensityNM(
 						*pMedium,ray,maxDist,surfaceBounded,&pivots,nm,out.t,true);
@@ -778,10 +782,9 @@ namespace
 			else
 			{
 				// No-scatter outcome under equiangular MIS: reachable only via
-				// this delta-tracking strategy (chosen with prob 0.5).  See the
-				// RGB variant for the rationale — the survival sites divide by
-				// the extra 0.5.
-				out.noScatterPdfScale = 0.5;
+				// this delta-tracking strategy (chosen with prob wDt).  See the
+				// RGB variant for the rationale — the survival sites divide by wDt.
+				out.noScatterPdfScale = wDt;
 			}
 		}
 		else
@@ -803,7 +806,7 @@ namespace
 						ray, out.t, true, maxDist, nm );
 					const Scalar pdf_eq = pLS->EquiangularDistancePdf(
 						pivots, ray, eqTNear, eqTFar, true, out.t );
-					out.combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+					out.combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 					const MISWeights::LogDensity logDensity =
 						pLS->EvaluateVolumeEmissionDistanceLogDensityNM(
 							*pMedium,ray,maxDist,surfaceBounded,&pivots,nm,out.t,true);
@@ -7652,10 +7655,10 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 		// wavelengths by the wrong density for chromatic fire.  Disable HWSS
 		// for the whole requested path before any medium proposal or phase
 		// lookup; each wavelength follows the already-correct NM integrator.
-		// Delegated exactly as master's Fallback 1 below delegates: each
-		// lane replays its own physical containment (a dispersive ambient
-		// must not inherit the hero index) and forwards the incoming MIS
-		// partner, cast-level RR compensation and SMS hand-off mode.
+		// Correlate the per-lane PRNG and medium tile seed across the bundle's
+		// wavelengths (Common Random Numbers): unbiased by linearity of
+		// expectation while eliminating uncorrelated chromatic speckle on
+		// neutral surfaces and achromatic Mie smoke.
 		std::optional<HWSSLaneSeeds> fireLaneSeeds;
 		if( !preseededOriginLanes_ ) {
 			fireLaneSeeds.emplace( initialIorStack, swl,
@@ -7663,11 +7666,41 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 				Point3Ops::mkPoint3( firstHit.geometric.ray.origin, firstHit.geometric.ray.Dir() * ( firstHit.geometric.range * 0.5 ) ),
 				scene, true );
 		}
+		const unsigned int laneSeed = static_cast<unsigned int>(
+			rc.random.CanonicalRandom() * 4294967296.0 );
+		RandomNumberGenerator laneRng( laneSeed );
+		RuntimeContext laneRc( laneRng, rc.pass, rc.bThreaded );
+		laneRc.pSampler = rc.pSampler;
+		laneRc.bFastPreview = rc.bFastPreview;
+		laneRc.smsForceLegacy = rc.smsForceLegacy;
+		laneRc.hasPathTracingVariantConfig = rc.hasPathTracingVariantConfig;
+		laneRc.pathTracingMaxDepth = rc.pathTracingMaxDepth;
+		laneRc.pathTracingIndirectOnly = rc.pathTracingIndirectOnly;
+		laneRc.pathTracingClayOverride = rc.pathTracingClayOverride;
+		laneRc.pNativePTSubsurfaceBounceCap = rc.pNativePTSubsurfaceBounceCap;
+		laneRc.pStabilityConfig = rc.pStabilityConfig;
+		laneRc.pOptimalMIS = rc.pOptimalMIS;
+		laneRc.pProgressiveFilm = rc.pProgressiveFilm;
+		laneRc.totalProgressiveSPP = rc.totalProgressiveSPP;
+		laneRc.sampleSeedSalt = rc.sampleSeedSalt;
+		laneRc.aovPrefilterMode = rc.aovPrefilterMode;
+		laneRc.pAOV = rc.pAOV;
+#ifdef RISE_ENABLE_OPENPGL
+		laneRc.pGuidingField = rc.pGuidingField;
+		laneRc.guidingAlpha = rc.guidingAlpha;
+		laneRc.guidingLearnedAlpha = rc.guidingLearnedAlpha;
+		laneRc.maxGuidingDepth = rc.maxGuidingDepth;
+		laneRc.guidingSamplingType = rc.guidingSamplingType;
+		laneRc.guidingRISCandidates = rc.guidingRISCandidates;
+#endif
 		for( unsigned int i = 0; i < SampledWavelengths::N; ++i ) {
 			if( !swl.terminated[i] ) {
 				IORStack laneStack = preseededOriginLanes_ ? IORStack( preseededOriginLanes_[i] ) : std::move( fireLaneSeeds->s[i] );
 				GradedIndexMedium::AdoptTrackedTop( laneStack, initialIorStack );
-				hwssResult[i] = IntegrateFromHitNM( rc, rast, firstHit,
+				laneRng.Reseed( laneSeed );
+				ScopedMediumTileSeed laneMediumSeed( laneSeed );
+				laneRc.smsReferenceRadiance = false;
+				hwssResult[i] = IntegrateFromHitNM( laneRc, rast, firstHit,
 					swl.lambda[i], scene, caster, sampler, pRadianceMap,
 					startDepth, laneStack, bsdfPdf, 0,
 					considerEmission, importance, rayType,
@@ -7675,6 +7708,9 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					translucentBounces, volumeBounces, glossyFilterWidth,
 					false, false, i == 0 ? pAOV : 0, bsdfMisPdf,
 					castRRCompensation_, false, nullptr, smsLegacyHandOff );
+				if( laneRc.smsReferenceRadiance ) {
+					rc.smsReferenceRadiance = true;
+				}
 			}
 		}
 		return;
@@ -9652,12 +9688,46 @@ void PathTracingIntegrator::IntegrateRayHWSS(
 	{
 		// Fire is chromatic and the legacy HWSS medium proposal is hero-driven;
 		// its companion division is biased.  Until Phase D replaces that
-		// proposal, an HWSS request is four independent, correct NM paths.
-		// Route before distance sampling or any legacy phase lookup.
+		// proposal, an HWSS request runs four exact NM paths correlated via
+		// Common Random Numbers (unbiased by linearity of expectation, while
+		// eliminating chromatic speckle on neutral surfaces and Mie smoke).
+		const unsigned int laneSeed = static_cast<unsigned int>(
+			rc.random.CanonicalRandom() * 4294967296.0 );
+		RandomNumberGenerator laneRng( laneSeed );
+		RuntimeContext laneRc( laneRng, rc.pass, rc.bThreaded );
+		laneRc.pSampler = rc.pSampler;
+		laneRc.bFastPreview = rc.bFastPreview;
+		laneRc.smsForceLegacy = rc.smsForceLegacy;
+		laneRc.hasPathTracingVariantConfig = rc.hasPathTracingVariantConfig;
+		laneRc.pathTracingMaxDepth = rc.pathTracingMaxDepth;
+		laneRc.pathTracingIndirectOnly = rc.pathTracingIndirectOnly;
+		laneRc.pathTracingClayOverride = rc.pathTracingClayOverride;
+		laneRc.pNativePTSubsurfaceBounceCap = rc.pNativePTSubsurfaceBounceCap;
+		laneRc.pStabilityConfig = rc.pStabilityConfig;
+		laneRc.pOptimalMIS = rc.pOptimalMIS;
+		laneRc.pProgressiveFilm = rc.pProgressiveFilm;
+		laneRc.totalProgressiveSPP = rc.totalProgressiveSPP;
+		laneRc.sampleSeedSalt = rc.sampleSeedSalt;
+		laneRc.aovPrefilterMode = rc.aovPrefilterMode;
+		laneRc.pAOV = rc.pAOV;
+#ifdef RISE_ENABLE_OPENPGL
+		laneRc.pGuidingField = rc.pGuidingField;
+		laneRc.guidingAlpha = rc.guidingAlpha;
+		laneRc.guidingLearnedAlpha = rc.guidingLearnedAlpha;
+		laneRc.maxGuidingDepth = rc.maxGuidingDepth;
+		laneRc.guidingSamplingType = rc.guidingSamplingType;
+		laneRc.guidingRISCandidates = rc.guidingRISCandidates;
+#endif
 		for( unsigned int w = 0; w < SampledWavelengths::N; ++w ) {
 			if( !swl.terminated[w] ) {
-				result[w] = IntegrateRayNM( rc, rast, cameraRay, swl.lambda[w],
+				laneRng.Reseed( laneSeed );
+				ScopedMediumTileSeed laneMediumSeed( laneSeed );
+				laneRc.smsReferenceRadiance = false;
+				result[w] = IntegrateRayNM( laneRc, rast, cameraRay, swl.lambda[w],
 					scene, caster, sampler, pRadianceMap, w == 0 ? pAOV : 0 );
+				if( laneRc.smsReferenceRadiance ) {
+					rc.smsReferenceRadiance = true;
+				}
 			}
 		}
 		return;

@@ -1432,13 +1432,16 @@ bool RayCaster::CastRayImpl_(
 				}
 			}
 
-			if( !equiangularSegmentBounded || eqTFar <= eqTNear )
+			const Scalar wEq = ( equiangularSegmentBounded && eqTFar > eqTNear ) ?
+				pMedium->EvalEquiangularStrategyWeight( ray, eqTNear, eqTFar ) : 0.0;
+			if( !(wEq > 0.0) )
 			{
-				// Medium AABB doesn't intersect ray — fall back to plain delta tracking
+				// Medium AABB doesn't intersect active extinction — fall back to plain delta tracking
 				t_m = pMedium->SampleDistance( ray, maxDist, mediumSampler, scattered );
 			}
 			else
 			{
+				const Scalar wDt = 1.0 - wEq;
 				Point3 selectedPivot;
 				Scalar selectedPivotPdf = 0.0;
 				const bool selectedPivotOk = pLightSampler->SampleEquiangularPivot(
@@ -1451,7 +1454,7 @@ bool RayCaster::CastRayImpl_(
 					t_m = pMedium->SampleDistance(
 						ray, maxDist, mediumSampler, scattered );
 				}
-				else if( xiStrategy < 0.5 )
+				else if( xiStrategy < wDt )
 				{
 					// Delta tracking strategy
 					IMedium::DistanceSample ds = pMedium->SampleDistanceWithPdf(
@@ -1471,15 +1474,15 @@ bool RayCaster::CastRayImpl_(
 						const Scalar pdf_eq = pLightSampler->EquiangularDistancePdf(
 							equiangularPivots, ray, eqTNear, eqTFar, true, t_m );
 
-						combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+						combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 						useExplicitThroughput = true;
 					}
 					else
 					{
 						// No-scatter outcome under equiangular MIS: reachable only
-						// via this delta-tracking strategy (chosen with prob 0.5).
-						// The survival sites divide by the extra 0.5.
-						noScatterPdfScale = 0.5;
+						// via this delta-tracking strategy (chosen with prob wDt).
+						// The survival sites divide by wDt.
+						noScatterPdfScale = wDt;
 					}
 				}
 				else
@@ -1510,7 +1513,7 @@ bool RayCaster::CastRayImpl_(
 							const Scalar pdf_eq = pLightSampler->EquiangularDistancePdf(
 								equiangularPivots, ray, eqTNear, eqTFar, true, t_m );
 
-							combinedPdf = 0.5 * pdf_dt + 0.5 * pdf_eq;
+							combinedPdf = wDt * pdf_dt + wEq * pdf_eq;
 							useExplicitThroughput = true;
 						}
 						else
@@ -2372,12 +2375,15 @@ bool RayCaster::CastRayNMImpl_(
 				}
 			}
 
-			if( !equiangularSegmentBounded || eqTFar <= eqTNear )
+			const Scalar wEq = ( equiangularSegmentBounded && eqTFar > eqTNear ) ?
+				pMedium->EvalEquiangularStrategyWeight( ray, eqTNear, eqTFar ) : 0.0;
+			if( !(wEq > 0.0) )
 			{
 				t_m = pMedium->SampleDistanceNM( ray, maxDist, nm, mediumSampler, scattered );
 			}
 			else
 			{
+				const Scalar wDt = 1.0 - wEq;
 				Point3 selectedPivot;
 				Scalar selectedPivotPdf = 0.0;
 				const bool selectedPivotOk = pLightSampler->SampleEquiangularPivot(
@@ -2390,7 +2396,7 @@ bool RayCaster::CastRayNMImpl_(
 					t_m = pMedium->SampleDistanceNM(
 						ray, maxDist, nm, mediumSampler, scattered );
 				}
-				else if( xiStrategy < 0.5 )
+				else if( xiStrategy < wDt )
 				{
 					IMedium::DistanceSample ds = pMedium->SampleDistanceWithPdfNM(
 						ray, maxDist, nm, mediumSampler );
@@ -2403,7 +2409,7 @@ bool RayCaster::CastRayNMImpl_(
 							ray, t_m, true, maxDist, nm );
 						const Scalar pdf_eq = pLightSampler->EquiangularDistancePdf(
 							equiangularPivots_NM, ray, eqTNear, eqTFar, true, t_m );
-						combinedPdf_NM = 0.5 * pdf_dt + 0.5 * pdf_eq;
+						combinedPdf_NM = wDt * pdf_dt + wEq * pdf_eq;
 						const MISWeights::LogDensity logDensity =
 							pLightSampler->EvaluateVolumeEmissionDistanceLogDensityNM(
 								*pMedium,ray,maxDist,bHit,&equiangularPivots_NM,
@@ -2415,8 +2421,8 @@ bool RayCaster::CastRayNMImpl_(
 					else
 					{
 						// No-scatter outcome under equiangular MIS: reachable only
-						// via this delta-tracking strategy (chosen with prob 0.5).
-						noScatterPdfScale_NM = 0.5;
+						// via this delta-tracking strategy (chosen with prob wDt).
+						noScatterPdfScale_NM = wDt;
 					}
 				}
 				else
@@ -2441,7 +2447,7 @@ bool RayCaster::CastRayNMImpl_(
 							const Scalar pdf_eq = pLightSampler->EquiangularDistancePdf(
 								equiangularPivots_NM, ray, eqTNear, eqTFar, true, t_m );
 
-							combinedPdf_NM = 0.5 * pdf_dt + 0.5 * pdf_eq;
+							combinedPdf_NM = wDt * pdf_dt + wEq * pdf_eq;
 							const MISWeights::LogDensity logDensity =
 								pLightSampler->EvaluateVolumeEmissionDistanceLogDensityNM(
 									*pMedium,ray,maxDist,bHit,&equiangularPivots_NM,

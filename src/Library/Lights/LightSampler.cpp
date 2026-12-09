@@ -4064,15 +4064,18 @@ MISWeights::LogDensity LightSampler::EvaluateVolumeEmissionDistanceLogDensityNM(
 		equiangularPivotAlias.Size() > 0 &&
 		ResolveEquiangularSegmentInterval(
 			medium,ray,proposalMaxDist,surfaceBounded,tNear,tFar);
-	if( !useEquiangular ) return deltaTracking;
+	const Scalar wEq = useEquiangular ?
+		medium.EvalEquiangularStrategyWeight(ray,tNear,tFar) : 0.0;
+	if( !(wEq > 0.0) ) return deltaTracking;
+	const Scalar wDt = 1.0 - wEq;
 	if( !scattered ) {
 		return deltaTracking.hasSupport ? MISWeights::LogDensity(
-			true,deltaTracking.value-log(2.0)) : MISWeights::LogDensity();
+			true,deltaTracking.value+log(wDt)) : MISWeights::LogDensity();
 	}
 	const Scalar equiangularPdf = EquiangularDistancePdf(
 		*pivots,ray,tNear,tFar,true,eventDistance);
-	return MISWeights::EqualMixtureLogDensity(
-		deltaTracking,MISWeights::MakeLogDensity(equiangularPdf));
+	return MISWeights::WeightedMixtureLogDensity(
+		wDt,deltaTracking,wEq,MISWeights::MakeLogDensity(equiangularPdf));
 }
 
 bool LightSampler::EvaluateVolumeEmissionConnectionNM(

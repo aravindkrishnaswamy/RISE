@@ -396,6 +396,12 @@ namespace RISE
 			Point3& bbMin,
 			Point3& bbMax
 			) const override;
+
+		Scalar EvalEquiangularStrategyWeight(
+			const Ray& ray,
+			const Scalar tStart,
+			const Scalar tEnd
+			) const override;
 	};
 
 	/// Painter-baked Phase-A fire/smoke medium carrying carbon and optional
@@ -826,6 +832,15 @@ namespace RISE
 		MediumCoefficients GetCoefficients( const Point3& pt ) const override;
 		MediumCoefficientsNM GetCoefficientsNM(
 			const Point3& pt,
+			const Scalar nm
+			) const override;
+		RISEPel EvalTransmittance(
+			const Ray& ray,
+			const Scalar dist
+			) const override;
+		Scalar EvalTransmittanceNM(
+			const Ray& ray,
+			const Scalar dist,
 			const Scalar nm
 			) const override;
 

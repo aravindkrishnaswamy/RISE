@@ -421,6 +421,21 @@ namespace RISE
 			const Scalar /*maximumNM*/ ) const { return false; }
 		virtual bool IsTimeVaryingMedium() const { return false; }
 
+		/// Returns the deterministic equiangular-strategy selection probability
+		/// w_eq in [0, 0.5] for the ray segment [tStart, tEnd] within this
+		/// medium; delta tracking receives (1 - w_eq) in [0.5, 1.0].
+		/// Default returns 0.5 (classic equal mixture for homogeneous/unbounded
+		/// media).  Heterogeneous media scale w_eq down with their MajorantGrid
+		/// optical depth along [tStart, tEnd] so empty or optically thin cells
+		/// preserve surface-transmission survival instead of suffering 50%
+		/// zero-contribution path death.  Shared identically between collision
+		/// marches and VolumeEmissionNEE.  Appended at the absolute vtable tail.
+		virtual Scalar EvalEquiangularStrategyWeight(
+			const Ray& /*ray*/,
+			const Scalar /*tStart*/,
+			const Scalar /*tEnd*/
+			) const { return 0.5; }
+
 	};
 }
 

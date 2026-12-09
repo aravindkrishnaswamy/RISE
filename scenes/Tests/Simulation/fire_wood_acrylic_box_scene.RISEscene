@@ -27,14 +27,18 @@ standard_shader
 
 pathtracing_spectral_rasterizer
 {
-	samples				32
+	samples				48
 	nmbegin				380
 	nmend				780
 	num_wavelengths		32
 	spectral_samples	1
 	hwss				true
 	pixel_filter		box
+	direct_clamp		12
+	indirect_clamp		6
 	oidn_denoise		true
+	oidn_quality		high
+	oidn_prefilter		accurate
 }
 
 file_rasterizeroutput
@@ -161,7 +165,7 @@ coated_material
 	name			mat_slate
 	base			mat_slate_base
 	coat_ior		1.48
-	coat_roughness	0.28
+	coat_roughness	0.42
 }
 
 box_geometry
@@ -632,7 +636,7 @@ standard_object
 {
 	name		glowing_char_bed
 	geometry	geo_ember_bed
-	material	glowing_char_mat
+	material	mat_charred_wood
 	position	1.040166 1.040166 0.007
 }
 

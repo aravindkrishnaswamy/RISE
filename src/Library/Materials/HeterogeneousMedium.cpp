@@ -2042,6 +2042,43 @@ bool HeterogeneousMedium::GetBoundingBox(
 	return true;
 }
 
+Scalar HeterogeneousMedium::EvalEquiangularStrategyWeight(
+	const Ray& ray,
+	const Scalar tStart,
+	const Scalar tEnd
+	) const
+{
+	if( m_sigma_t_majorant <= 0.0 || tEnd <= tStart ) {
+		return 0.0;
+	}
+	if( !m_pMajorantGrid ) {
+		return 0.5;
+	}
+	struct MajorantTauVisitor
+	{
+		Scalar tau;
+		bool operator()( Scalar tEntry, Scalar tExit, Scalar cellMajorant )
+		{
+			if( cellMajorant > 0.0 && tExit > tEntry ) {
+				tau += cellMajorant * ( tExit - tEntry );
+				if( tau >= 1.0 ) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+	MajorantTauVisitor visitor = { 0.0 };
+	m_pMajorantGrid->TraverseRay( ray, tStart, tEnd, visitor );
+	if( visitor.tau <= 0.0 ) {
+		return 0.0;
+	}
+	if( visitor.tau >= 1.0 ) {
+		return 0.5;
+	}
+	return fmax( Scalar( 1e-4 ), Scalar( 0.5 ) * visitor.tau );
+}
+
 
 Scalar MultichannelHeterogeneousMedium::ComputeHotAbsorptionMass633(
 	Scalar sootEm,
@@ -3955,6 +3992,32 @@ MediumCoefficientsNM MultichannelHeterogeneousMedium::GetCoefficientsNM(
 	c.sigma_t = sigmaA + sigmaS;
 	c.sigma_s = sigmaS;
 	return c;
+}
+
+RISEPel MultichannelHeterogeneousMedium::EvalTransmittance(
+	const Ray& ray,
+	const Scalar dist
+	) const
+{
+	if( !g_ratioTrackingTestState.active && m_flatCurrent ) {
+		return EvalDeterministicTransmittancePel( ray, dist );
+	}
+	return HeterogeneousMedium::EvalTransmittance( ray, dist );
+}
+
+Scalar MultichannelHeterogeneousMedium::EvalTransmittanceNM(
+	const Ray& ray,
+	const Scalar dist,
+	const Scalar nm
+	) const
+{
+	if( !g_ratioTrackingTestState.active ) {
+		Scalar tau = 0.0;
+		if( EvalDeterministicOpticalDepthNMFast( ray, dist, nm, tau ) ) {
+			return exp( -tau );
+		}
+	}
+	return HeterogeneousMedium::EvalTransmittanceNM( ray, dist, nm );
 }
 
 const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosure(
