@@ -99,6 +99,8 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/FireSequence.cpp			\
 	$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp	\
 	$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp		\
+	$(PATHLIBRARY)Simulation/Fire/PremixedProjection.cpp		\
+	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunFrames.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunDriver.cpp		\
@@ -192,12 +194,14 @@ SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionComputeMac.mm
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionAdvectionMac.mm
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionProjectionMac.mm
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionForceMac.mm
+SRCLIBUTILITIES += $(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.mm
 else
 SRCLIBUTILITIES += $(PATHLIBRARY)Agent/TlsTransportUnsupported.cpp
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionComputeUnsupported.cpp
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionAdvectionUnsupported.cpp
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionProjectionUnsupported.cpp
 SRCLIBUTILITIES += $(PATHLIBRARY)Utilities/FireProductionForceUnsupported.cpp
+SRCLIBUTILITIES += $(PATHLIBRARY)Simulation/Fire/PremixedBurnerUnsupported.cpp
 endif
 
 # Noise

@@ -336,6 +336,15 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerUnsupported.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
@@ -1876,6 +1885,12 @@
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.h">

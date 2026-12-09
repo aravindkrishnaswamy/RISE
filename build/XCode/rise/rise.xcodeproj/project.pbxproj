@@ -948,6 +948,9 @@
 		5C490F40C995DC0DFEE03E6F /* FireRunCheckpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 78EBA9DD70DDA5157074DD46 /* FireRunCheckpoint.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		C1D2E3F405162738495A6B03 /* FireCondensableStream.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C1D2E3F405162738495A6B01 /* FireCondensableStream.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		F0A1B2C3D4E5F60718293B03 /* PremixedChemistry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293B01 /* PremixedChemistry.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293C03 /* PremixedProjection.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293C01 /* PremixedProjection.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293D03 /* PremixedBurnerSolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293D01 /* PremixedBurnerSolver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293E03 /* PremixedBurnerMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293E01 /* PremixedBurnerMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc -fno-fast-math -ffp-contract=off"; }; };
 		B5BF69B8B297EE485BC0F8AA /* FireRunFrames.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B7D4B26CB11ED8357134BC04 /* FireRunFrames.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		45442A37E9DCB1FCE32C852A /* FireRunDriver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5A5C30D5617B8A2B21FFD034 /* FireRunDriver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		F5EAF8098A45004B8CC2542C /* FireRun.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 027EAD51B3C9501735854804 /* FireRun.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -1713,6 +1716,9 @@
 		83D45841399CB11814756776 /* FireRunCheckpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 78EBA9DD70DDA5157074DD46 /* FireRunCheckpoint.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		C1D2E3F405162738495A6B04 /* FireCondensableStream.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C1D2E3F405162738495A6B01 /* FireCondensableStream.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		F0A1B2C3D4E5F60718293B04 /* PremixedChemistry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293B01 /* PremixedChemistry.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293C04 /* PremixedProjection.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293C01 /* PremixedProjection.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293D04 /* PremixedBurnerSolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293D01 /* PremixedBurnerSolver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293E04 /* PremixedBurnerMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293E01 /* PremixedBurnerMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc -fno-fast-math -ffp-contract=off"; }; };
 		FFA01D2415A12FB5DB7E7A99 /* FireRunFrames.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B7D4B26CB11ED8357134BC04 /* FireRunFrames.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		00C10732F96A8F6A100187BF /* FireRunDriver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5A5C30D5617B8A2B21FFD034 /* FireRunDriver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		05F7F3997CB782000CF75A5F /* FireRun.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 027EAD51B3C9501735854804 /* FireRun.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -1805,6 +1811,8 @@
 		FA79058A63C0E9D2053FA048 /* FireRunCheckpoint.h in Headers */ = {isa = PBXBuildFile; fileRef = 465AB2ABDE8F84C26D9032FC /* FireRunCheckpoint.h */; };
 		C1D2E3F405162738495A6B06 /* FireCondensableStream.h in Headers */ = {isa = PBXBuildFile; fileRef = C1D2E3F405162738495A6B02 /* FireCondensableStream.h */; };
 		F0A1B2C3D4E5F60718293B06 /* PremixedChemistry.h in Headers */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293B02 /* PremixedChemistry.h */; };
+		F0A1B2C3D4E5F60718293C06 /* PremixedProjection.h in Headers */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293C02 /* PremixedProjection.h */; };
+		F0A1B2C3D4E5F60718293D06 /* PremixedBurnerSolver.h in Headers */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293D02 /* PremixedBurnerSolver.h */; };
 		8A6ED508402DB1AF9E3B09B7 /* FireRunFrames.h in Headers */ = {isa = PBXBuildFile; fileRef = 903132B8D9393D3FFBB2A168 /* FireRunFrames.h */; };
 		56980E261FB5C2E2BEA6AC3E /* FireRunDriver.h in Headers */ = {isa = PBXBuildFile; fileRef = 375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */; };
 		B80864811244EB7EA5E77382 /* FireRun.h in Headers */ = {isa = PBXBuildFile; fileRef = F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */; };
@@ -2804,6 +2812,9 @@
 		1D159EB2BED54E7879F4D898 /* FireRunCheckpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 78EBA9DD70DDA5157074DD46 /* FireRunCheckpoint.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		C1D2E3F405162738495A6B05 /* FireCondensableStream.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C1D2E3F405162738495A6B01 /* FireCondensableStream.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		F0A1B2C3D4E5F60718293B05 /* PremixedChemistry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293B01 /* PremixedChemistry.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293C05 /* PremixedProjection.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293C01 /* PremixedProjection.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293D05 /* PremixedBurnerSolver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293D01 /* PremixedBurnerSolver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
+		F0A1B2C3D4E5F60718293E05 /* PremixedBurnerMac.mm in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293E01 /* PremixedBurnerMac.mm */; settings = {COMPILER_FLAGS = "-fobjc-arc -fno-fast-math -ffp-contract=off"; }; };
 		EB363B99D8182915FA67D431 /* FireRunFrames.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B7D4B26CB11ED8357134BC04 /* FireRunFrames.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		281F924C2A9FD5231AD2EF9E /* FireRunDriver.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5A5C30D5617B8A2B21FFD034 /* FireRunDriver.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		D9099A356A92E6622F1B9D14 /* FireRun.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 027EAD51B3C9501735854804 /* FireRun.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -3890,6 +3901,9 @@
 		78EBA9DD70DDA5157074DD46 /* FireRunCheckpoint.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireRunCheckpoint.cpp; sourceTree = "<group>"; };
 		C1D2E3F405162738495A6B01 /* FireCondensableStream.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireCondensableStream.cpp; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293B01 /* PremixedChemistry.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = PremixedChemistry.cpp; sourceTree = "<group>"; };
+		F0A1B2C3D4E5F60718293C01 /* PremixedProjection.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = PremixedProjection.cpp; sourceTree = "<group>"; };
+		F0A1B2C3D4E5F60718293D01 /* PremixedBurnerSolver.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = PremixedBurnerSolver.cpp; sourceTree = "<group>"; };
+		F0A1B2C3D4E5F60718293E01 /* PremixedBurnerMac.mm */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.objcpp; path = PremixedBurnerMac.mm; sourceTree = "<group>"; };
 		B7D4B26CB11ED8357134BC04 /* FireRunFrames.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireRunFrames.cpp; sourceTree = "<group>"; };
 		5A5C30D5617B8A2B21FFD034 /* FireRunDriver.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireRunDriver.cpp; sourceTree = "<group>"; };
 		027EAD51B3C9501735854804 /* FireRun.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireRun.cpp; sourceTree = "<group>"; };
@@ -3900,6 +3914,8 @@
 		465AB2ABDE8F84C26D9032FC /* FireRunCheckpoint.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunCheckpoint.h; sourceTree = "<group>"; };
 		C1D2E3F405162738495A6B02 /* FireCondensableStream.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireCondensableStream.h; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293B02 /* PremixedChemistry.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = PremixedChemistry.h; sourceTree = "<group>"; };
+		F0A1B2C3D4E5F60718293C02 /* PremixedProjection.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = PremixedProjection.h; sourceTree = "<group>"; };
+		F0A1B2C3D4E5F60718293D02 /* PremixedBurnerSolver.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = PremixedBurnerSolver.h; sourceTree = "<group>"; };
 		903132B8D9393D3FFBB2A168 /* FireRunFrames.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunFrames.h; sourceTree = "<group>"; };
 		375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunDriver.h; sourceTree = "<group>"; };
 		F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRun.h; sourceTree = "<group>"; };
@@ -5746,6 +5762,9 @@
 				78EBA9DD70DDA5157074DD46 /* FireRunCheckpoint.cpp */,
 				C1D2E3F405162738495A6B01 /* FireCondensableStream.cpp */,
 				F0A1B2C3D4E5F60718293B01 /* PremixedChemistry.cpp */,
+				F0A1B2C3D4E5F60718293C01 /* PremixedProjection.cpp */,
+				F0A1B2C3D4E5F60718293D01 /* PremixedBurnerSolver.cpp */,
+				F0A1B2C3D4E5F60718293E01 /* PremixedBurnerMac.mm */,
 				B7D4B26CB11ED8357134BC04 /* FireRunFrames.cpp */,
 				5A5C30D5617B8A2B21FFD034 /* FireRunDriver.cpp */,
 				027EAD51B3C9501735854804 /* FireRun.cpp */,
@@ -5756,6 +5775,8 @@
 				465AB2ABDE8F84C26D9032FC /* FireRunCheckpoint.h */,
 				C1D2E3F405162738495A6B02 /* FireCondensableStream.h */,
 				F0A1B2C3D4E5F60718293B02 /* PremixedChemistry.h */,
+				F0A1B2C3D4E5F60718293C02 /* PremixedProjection.h */,
+				F0A1B2C3D4E5F60718293D02 /* PremixedBurnerSolver.h */,
 				903132B8D9393D3FFBB2A168 /* FireRunFrames.h */,
 				375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */,
 				F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */,
@@ -6877,6 +6898,8 @@
 				FA79058A63C0E9D2053FA048 /* FireRunCheckpoint.h in Headers */,
 				C1D2E3F405162738495A6B06 /* FireCondensableStream.h in Headers */,
 				F0A1B2C3D4E5F60718293B06 /* PremixedChemistry.h in Headers */,
+				F0A1B2C3D4E5F60718293C06 /* PremixedProjection.h in Headers */,
+				F0A1B2C3D4E5F60718293D06 /* PremixedBurnerSolver.h in Headers */,
 				8A6ED508402DB1AF9E3B09B7 /* FireRunFrames.h in Headers */,
 				56980E261FB5C2E2BEA6AC3E /* FireRunDriver.h in Headers */,
 				B80864811244EB7EA5E77382 /* FireRun.h in Headers */,
@@ -7648,6 +7671,9 @@
 				83D45841399CB11814756776 /* FireRunCheckpoint.cpp in Sources */,
 				C1D2E3F405162738495A6B04 /* FireCondensableStream.cpp in Sources */,
 				F0A1B2C3D4E5F60718293B04 /* PremixedChemistry.cpp in Sources */,
+				F0A1B2C3D4E5F60718293C04 /* PremixedProjection.cpp in Sources */,
+				F0A1B2C3D4E5F60718293D04 /* PremixedBurnerSolver.cpp in Sources */,
+				F0A1B2C3D4E5F60718293E04 /* PremixedBurnerMac.mm in Sources */,
 				FFA01D2415A12FB5DB7E7A99 /* FireRunFrames.cpp in Sources */,
 				00C10732F96A8F6A100187BF /* FireRunDriver.cpp in Sources */,
 				05F7F3997CB782000CF75A5F /* FireRun.cpp in Sources */,
@@ -8756,6 +8782,9 @@
 				5C490F40C995DC0DFEE03E6F /* FireRunCheckpoint.cpp in Sources */,
 				C1D2E3F405162738495A6B03 /* FireCondensableStream.cpp in Sources */,
 				F0A1B2C3D4E5F60718293B03 /* PremixedChemistry.cpp in Sources */,
+				F0A1B2C3D4E5F60718293C03 /* PremixedProjection.cpp in Sources */,
+				F0A1B2C3D4E5F60718293D03 /* PremixedBurnerSolver.cpp in Sources */,
+				F0A1B2C3D4E5F60718293E03 /* PremixedBurnerMac.mm in Sources */,
 				B5BF69B8B297EE485BC0F8AA /* FireRunFrames.cpp in Sources */,
 				45442A37E9DCB1FCE32C852A /* FireRunDriver.cpp in Sources */,
 				F5EAF8098A45004B8CC2542C /* FireRun.cpp in Sources */,
@@ -9251,6 +9280,9 @@
 				1D159EB2BED54E7879F4D898 /* FireRunCheckpoint.cpp in Sources */,
 				C1D2E3F405162738495A6B05 /* FireCondensableStream.cpp in Sources */,
 				F0A1B2C3D4E5F60718293B05 /* PremixedChemistry.cpp in Sources */,
+				F0A1B2C3D4E5F60718293C05 /* PremixedProjection.cpp in Sources */,
+				F0A1B2C3D4E5F60718293D05 /* PremixedBurnerSolver.cpp in Sources */,
+				F0A1B2C3D4E5F60718293E05 /* PremixedBurnerMac.mm in Sources */,
 				EB363B99D8182915FA67D431 /* FireRunFrames.cpp in Sources */,
 				281F924C2A9FD5231AD2EF9E /* FireRunDriver.cpp in Sources */,
 				D9099A356A92E6622F1B9D14 /* FireRun.cpp in Sources */,

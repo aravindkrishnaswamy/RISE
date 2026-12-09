@@ -608,6 +608,13 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
     </ClCompile>
@@ -1365,6 +1372,8 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunFrames.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunDriver.h" />

@@ -6,6 +6,7 @@
 #include "SimulationParameterSchema.h"
 #include "Fire/FireSolver.h"
 #include "Fire/FireParameterSchema.h"
+#include "Fire/PremixedBurnerSolver.h"
 #include "Rigid/RigidSolver.h"
 #include "Rigid/RigidParameterSchema.h"
 #include "Liquid/LiquidSolver.h"
@@ -32,6 +33,9 @@ bool RegisterBuiltinSolvers( std::string& error )
 	e.clear();
 	if( !RegisterSolverSchema( Implementation::FireMethaneSolverId, &FireParameterSchema, e ) )
 		failures += ( failures.empty() ? "" : "; " ) + e;
+	e.clear();
+	if( !RegisterPremixedBurnerSolver( e ) )
+		failures += ( failures.empty() ? "" : "; " ) + std::string( "fire.premixed: " ) + e;
 	// M6: the rigid-body solver and the port adapters.
 	e.clear();
 	if( !RegisterRigidSolver( e ) ) failures += ( failures.empty() ? "" : "; " ) + std::string( "rigid.bodies: " ) + e;

@@ -1379,6 +1379,7 @@ int main()
 				"Utilities/FireProductionForceMac.mm",
 				"Utilities/FireProductionProjectionMac.mm",
 				"Utilities/FireProductionAdvectionMac.mm",
+				"Simulation/Fire/PremixedBurnerMac.mm",
 				"Agent/TlsTransportWin.cpp",
 				"DetectorSpheres/AdaptiveDetectorSphere.cpp",
 				"DetectorSpheres/CircularDiskDetector.cpp",
@@ -1408,6 +1409,7 @@ int main()
 				"Utilities/FireProductionForceMac.mm",
 				"Utilities/FireProductionProjectionMac.mm",
 				"Utilities/FireProductionAdvectionMac.mm",
+				"Simulation/Fire/PremixedBurnerMac.mm",
 				"Agent/TlsTransportUnsupported.cpp",
 				"ManagedJob.cpp"
 			};
@@ -1418,6 +1420,7 @@ int main()
 				"Utilities/FireProductionForceUnsupported.cpp",
 				"Utilities/FireProductionProjectionUnsupported.cpp",
 				"Utilities/FireProductionAdvectionUnsupported.cpp",
+				"Simulation/Fire/PremixedBurnerUnsupported.cpp",
 				"Agent/TlsTransportWin.cpp",
 				"ManagedJob.cpp",
 				"Rendering/PixelBasedSpectralIntegratingRasterizerRGB.cpp",
@@ -1642,13 +1645,15 @@ int main()
 	{
 		const std::string pbxTxt = SlurpFile( repoRoot / "build" / "XCode" / "rise" / "rise.xcodeproj" / "project.pbxproj" );
 		const char* kArcFiles[] = {
-			"FireProductionAdvectionMac.mm",
-			"FireProductionProjectionMac.mm",
-			"FireProductionForceMac.mm",
-			"FireProductionComputeMac.mm"
+			"Utilities/FireProductionAdvectionMac.mm",
+			"Utilities/FireProductionProjectionMac.mm",
+			"Utilities/FireProductionForceMac.mm",
+			"Utilities/FireProductionComputeMac.mm",
+			"Simulation/Fire/PremixedBurnerMac.mm"
 		};
-		for( const char* fname : kArcFiles ) {
-			const std::string src = SlurpFile( repoRoot / "src" / "Library" / "Utilities" / fname );
+		for( const char* relPath : kArcFiles ) {
+			const std::string src = SlurpFile( repoRoot / "src" / "Library" / relPath );
+			const std::string fname = fs::path( relPath ).filename().string();
 			const std::size_t impPos = src.find( "#import <Foundation/Foundation.h>" );
 			const std::size_t arcPos = src.find( "#if !__has_feature(objc_arc)" );
 			Check( impPos != std::string::npos && arcPos != std::string::npos && arcPos < impPos,
