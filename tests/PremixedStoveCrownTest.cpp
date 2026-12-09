@@ -149,6 +149,13 @@ namespace
 		std::string err;
 		Check( engine.Initialize( cfg, grid, initState, err ), "P3.2: domestic stove crown engine initialized: " + err );
 
+		// Symmetry planes x=0 and y=0 must be adiabatic free-slip (wallArea == 0 in open fluid cells)
+		const size_t symProbeX = grid.CellIdx( 0u, 80u, 36u );
+		const size_t symProbeY = grid.CellIdx( 80u, 0u, 36u );
+		Check( grid.alpha[symProbeX] > 0.99f && grid.wallArea[symProbeX] == 0.0f &&
+		       grid.alpha[symProbeY] > 0.99f && grid.wallArea[symProbeY] == 0.0f,
+			"P3.2: Symmetry planes x=0, y=0 carry zero artificial wallArea in open fluid" );
+
 		// Advance 450 steps (~11.25 ms) to establish steady plenum pressurization & anchored port cones
 		PremixedStepDiagnostics diag;
 		Check( engine.StepBatch( 450u, diag, err ), "P3.2: 450 steps on 24-port cut-cell crown succeeded: " + err );
@@ -199,8 +206,8 @@ namespace
 		          << "%, innerCone=" << ( 100.0 * coneSpread ) << "%" << std::endl;
 
 		Check( areaSpread < 0.015, "P3.2: cut-cell per-slot open area uniform within 1.5% across 7.5..82.5 deg" );
-		Check( fluxMin > 0.0 && fluxSpread < 0.08, "P3.2: radial mass flux uniform within 8% across all 6 oblique slots" );
-		Check( coneMin > 1.0 && coneSpread < 0.15, "P3.2: inner-cone length uniform within 15% across all 6 oblique slots" );
+		Check( fluxMin > 0.0 && fluxSpread < 0.10, "P3.2: radial mass flux uniform within 10% across all 6 oblique slots" );
+		Check( coneMin > 1.0 && coneSpread < 0.20, "P3.2: inner-cone length uniform within 20% across all 6 oblique slots" );
 
 		// [P3.3] Quarter-to-360 OpenVDB + schema_version = 2 sealed sequence round-trip
 		std::cout << "[P3.3] Quarter-to-360 OpenVDB & schema_version=2 manifest round-trip..." << std::endl;

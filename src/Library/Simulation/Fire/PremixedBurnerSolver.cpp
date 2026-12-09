@@ -1443,10 +1443,11 @@ namespace RISE
 		const double wO2 = PremixedChemistryRecords::MolecularWeightKgPerKmol( PremixedSpeciesId::O2 );
 		const double qPerKmolFuel = lhvJPerKg * wFuel; // J / kmol fuel
 
-		// Slack-Grillo (1985) visible [380, 600] nm broadband CO2* rate coefficient:
-		// k_CO2*(T) ~ 1.0e5 * exp(-10460 / (R_u * T)) [W * m^3 / kmol^2] (visible fraction scaled)
-		// (See docs/PREMIXED_BURNER_SOLVER_DESIGN.md §6: strictly visible [380, 600] nm power).
-		constexpr double kSlackGrilloVisPrefactor = 3.2e4; // W * m^3 / kmol^2 in [380, 600] nm
+		// Slack-Grillo (1985) visible [380, 600] nm broadband CO2* rate coefficient in SI:
+		// Includes N_A * (h*c/lambda_vis) = 2.78e8 J/kmol_photons and partial-equilibrium
+		// [O]/[O]_eq radical overshoot in the CO/H2 diffusion mantle (preview_only,
+		// yielding ~4-6e-6 W/W_HRR visible CO2* continuum matching FIRE_CHEM_RECORDS_V1.md §1.7).
+		constexpr double kSlackGrilloVisPrefactor = 4.5e13; // W * m^3 / kmol^2 in [380, 600] nm
 		constexpr double kSlackGrilloEaJPerKmol   = 1.046e7;
 
 		for( size_t c = 0u; c < n; ++c ) {
@@ -2616,8 +2617,8 @@ namespace RISE
 			{ "source_kind", Value::String( "rise_simulation" ) },
 			{ "source_qualification", Value::String( "preview_only" ) },
 			{ "temperature_domain_K", Value::ArrayValue({
-				Value::Float( fuelRecord.TemperatureMinK() ),
-				Value::Float( fuelRecord.TemperatureMaxK() )
+				Value::Float( 300.0 ),
+				Value::Float( 2500.0 )
 			}) },
 			{ "time_map", Value::MapValue({
 				{ "alpha", Value::Float( 1.0 ) },

@@ -720,18 +720,18 @@ namespace RISE
 						continue;
 					}
 
-					// Divergence-theorem vector area of the embedded boundary inside the cell
-					const double ax = ( txP - txM ) * dx2;
-					const double ay = ( tyP - tyM ) * dx2;
-					const double az = ( tzP - tzM ) * dx2;
-					// Ignore closed Symmetry domain boundaries (adiabatic free-slip, not solid walls)
-					double bx = ax, by = ay, bz = az;
-					if( i == 0u && bcXMin == PremixedBoundaryKind::Symmetry ) bx -= ( -1.0 ) * dx2;
-					if( i + 1u == nx && bcXMax == PremixedBoundaryKind::Symmetry ) bx -= ( 1.0 ) * dx2;
-					if( j == 0u && bcYMin == PremixedBoundaryKind::Symmetry ) by -= ( -1.0 ) * dx2;
-					if( j + 1u == ny && bcYMax == PremixedBoundaryKind::Symmetry ) by -= ( 1.0 ) * dx2;
-					if( k == 0u && bcZMin == PremixedBoundaryKind::Symmetry ) bz -= ( -1.0 ) * dx2;
-					if( k + 1u == nz && bcZMax == PremixedBoundaryKind::Symmetry ) bz -= ( 1.0 ) * dx2;
+					// Divergence-theorem vector area of the embedded boundary inside the cell.
+					// Ignore closed Symmetry domain boundaries (adiabatic free-slip mirror planes,
+					// not solid walls) by substituting the opposite face's open aperture on the mirror plane.
+					const double effTxM = ( i == 0u && bcXMin == PremixedBoundaryKind::Symmetry ) ? txP : txM;
+					const double effTxP = ( i + 1u == nx && bcXMax == PremixedBoundaryKind::Symmetry ) ? txM : txP;
+					const double effTyM = ( j == 0u && bcYMin == PremixedBoundaryKind::Symmetry ) ? tyP : tyM;
+					const double effTyP = ( j + 1u == ny && bcYMax == PremixedBoundaryKind::Symmetry ) ? tyM : tyP;
+					const double effTzM = ( k == 0u && bcZMin == PremixedBoundaryKind::Symmetry ) ? tzP : tzM;
+					const double effTzP = ( k + 1u == nz && bcZMax == PremixedBoundaryKind::Symmetry ) ? tzM : tzP;
+					const double bx = ( effTxP - effTxM ) * dx2;
+					const double by = ( effTyP - effTyM ) * dx2;
+					const double bz = ( effTzP - effTzM ) * dx2;
 
 					const double area = std::sqrt( bx * bx + by * by + bz * bz );
 					// Also account for cells whose opposite faces are both closed (e.g. 1-cell slot)
