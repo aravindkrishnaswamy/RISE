@@ -28,9 +28,11 @@
 #include "../../Utilities/PremixedChemistryRecords.h"
 #include "PremixedChemistry.h"
 #include "PremixedProjection.h"
+#include "PremixedVenturiModel.h"
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace RISE
@@ -187,6 +189,58 @@ namespace RISE
 		std::string& error );
 	void PremixedMetalDestroy( PremixedMetalSession* session );
 
+	//! Parameters defining a 3D cut-cell domestic multi-port gas stove crown (Stage P3).
+	struct PremixedDomesticCrownParams
+	{
+		PremixedFuelKind fuel = PremixedFuelKind::Methane;
+
+		//! If true, derive (phi, portVelocity) from EvaluatePremixedVenturi(venturiInputs).
+		//! If false, use overridePhi and overridePortVelocityMPerS directly.
+		bool useVenturiModel = true;
+		PremixedVenturiInputs venturiInputs = PremixedVenturiInputs::DomesticDefaults( PremixedFuelKind::Methane );
+		double overridePhi = 1.65;
+		double overridePortVelocityMPerS = 0.90;
+
+		//! Crown & port geometry (default: 65 mm cast-iron domestic burner head, 24 radial slots)
+		uint32_t totalPorts = 24u;           //!< Must be divisible by 4 when quarterSymmetry is true
+		double crownDiameterMm = 65.0;       //!< Outer crown cylinder diameter [mm]
+		double capDiameterMm = 68.0;         //!< Overhanging cast-iron cap diameter [mm]
+		double plenumInnerDiameterMm = 58.0; //!< Inner hollow plenum diameter [mm] (3.5 mm cast-iron skirt depth)
+		double mixingTubeDiameterMm = 30.0;  //!< Bottom vertical plenum feed disk diameter [mm]
+		double slotWidthMm = 2.5;            //!< Tangential width of each radial flame port [mm]
+		double slotHeightMm = 5.0;           //!< Vertical height of each radial flame port [mm]
+		double slotBottomZMm = 10.0;         //!< Bottom elevation of ports above cooktop deck [mm]
+		double crownRimThicknessMm = 1.0;    //!< Solid rim above port mouths beneath cap [mm]
+		double capThicknessMm = 4.0;         //!< Cast-iron burner cap thickness [mm]
+		double portTiltDeg = 10.0;           //!< Upward radial port tilt [deg]
+		double wallTempK = 480.0;            //!< Cast-iron crown/cap temperature [K]
+		double deckTempK = 340.0;            //!< Stainless cooktop deck temperature [K]
+
+		//! Optional isothermal pot underside suspended above the burner crown
+		bool enablePotUnderside = false;
+		double potBottomZMm = 38.0;          //!< Elevation of pot underside above cooktop deck [mm]
+		double potTempK = 380.0;             //!< Pot underside temperature [K]
+
+		//! Grid & discretization
+		double dx = 0.0005;                  //!< Cell size [m] (0.50 mm free; 0.60 mm pot)
+		uint32_t nxy = 128u;                 //!< Quarter-domain horizontal cells (mirrors 2x -> 256)
+		uint32_t nz = 192u;                  //!< Vertical cells
+		uint32_t subSamples = 8u;            //!< Cut-cell SDF sub-sampling (8 -> < 1% oblique area error)
+		bool quarterSymmetry = true;         //!< Quarter-domain [0,Lx]x[0,Ly] with Symmetry BCs on x=0, y=0
+	};
+
+	//! Per-slot physical measurements on the domestic stove crown (Gate P3).
+	struct PremixedCrownSlotMetrics
+	{
+		uint32_t slotIndex = 0u;
+		double angleDeg = 0.0;
+		double openAreaMm2 = 0.0;       //!< Cut-cell integrated open cross-section of port [mm^2]
+		double massFluxMgPerS = 0.0;    //!< Outward radial mass flux through port exit [mg/s]
+		double innerConeLengthMm = 0.0; //!< Radial extent of primary reaction front outside crown [mm]
+		double standoffMm = 0.0;        //!< Quenching standoff from crown rim to reaction front [mm]
+		double peakTempK = 300.0;       //!< Peak gas temperature in slot sector [K]
+	};
+
 	//! Unified 3D premixed burner simulation engine (CPU reference + Metal resident).
 	class PremixedBurnerEngine
 	{
@@ -278,6 +332,42 @@ namespace RISE
 			PremixedCutCellGrid& outGrid,
 			PremixedBurnerState& outState );
 
+		//! Build a 3D cut-cell domestic multi-port stove crown (quarter-symmetry or full 360) (Stage P3).
+		static void BuildDomesticCrownCase(
+			const PremixedDomesticCrownParams& params,
+			PremixedBurnerConfig& outCfg,
+			PremixedCutCellGrid& outGrid,
+			PremixedBurnerState& outState,
+			PremixedVenturiOperatingPoint* outVenturi = nullptr );
+
+		//! Measure per-slot open area, radial mass flux, inner-cone length, and quenching standoff.
+		void MeasureCrownSlotMetrics(
+			const PremixedDomesticCrownParams& params,
+			std::vector<PremixedCrownSlotMetrics>& outSlots ) const;
+
+		//! Export current host state as a canonical OpenVDB fire frame (optionally mirroring
+		//! quarter-symmetry [0..nx)x[0..ny) into full 360-degree [0..2*nx)x[0..2*ny)).
+		//! Outputs the canonical file SHA-256 hex digest.
+		bool ExportPremixedVDBFrame(
+			const std::string& vdbPath,
+			bool mirrorQuarterToFull360,
+			std::string& outSha256,
+			std::string& error ) const;
+
+		//! Write a cryptographically sealed schema_version = 2 premixed fire sequence manifest.cbor
+		//! referencing the exported VDB frames (ready for fire_sequence_medium & pathtracing_spectral_rasterizer).
+		static bool WritePremixedSequenceManifestV2(
+			const std::string& manifestPath,
+			PremixedFuelKind fuel,
+			double voxelSizeM,
+			uint32_t fullNx,
+			uint32_t fullNy,
+			uint32_t fullNz,
+			double frameStepSeconds,
+			double referencePowerKw,
+			const std::vector<std::pair<std::string, std::string>>& relativeFramePathsAndSha256,
+			std::string& error );
+
 	private:
 		void StepOneCPU( double dtS, PremixedStepDiagnostics& outDiag );
 		void UpdateDynamicThickeningCPU();
@@ -301,12 +391,17 @@ namespace RISE
 
 	namespace Simulation
 	{
+		struct ParameterSchema;
+
 		//! Canonical solver ID for the premixed gas burner solver (distinct from "fire.methane").
 		constexpr const char* PremixedBurnerSolverId = "fire.premixed";
 
 		//! Registers the "fire.premixed" solver factory in the global simulation registry.
 		//! Idempotent; leaves "fire.methane" completely untouched.
 		bool RegisterPremixedBurnerSolver( std::string& error );
+
+		//! Parameter schema for the `premixed_burner_simulation` scene chunk (Stage P3).
+		const ParameterSchema& PremixedBurnerParameterSchema();
 	}
 }
 

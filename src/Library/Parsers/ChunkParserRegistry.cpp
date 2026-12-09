@@ -78,6 +78,7 @@
 #include "../Simulation/SimulationParameterSchema.h"	// Simulation M4: producer chunk descriptors
 #include "../Simulation/Cloth/ClothParameterSchema.h"
 #include "../Simulation/Fire/FireParameterSchema.h"
+#include "../Simulation/Fire/PremixedBurnerSolver.h"
 #include "../Simulation/Rigid/RigidParameterSchema.h"
 #include "../Simulation/Liquid/LiquidParameterSchema.h"
 #include "../Simulation/SceneSimulation.h"
@@ -7058,6 +7059,18 @@ namespace RISE
 				}
 				const ChunkDescriptor& Describe() const override {
 					static const ChunkDescriptor d = SimulationChunks::Build( "fire_simulation", Simulation::FireParameterSchema() );
+					return d;
+				}
+			};
+
+			struct PremixedBurnerSimulationAsciiChunkParser : public IAsciiChunkParser
+			{
+				bool Finalize( const ParseStateBag& bag, IJob& pJob ) const override
+				{
+					return SimulationChunks::FinalizeSolverChunk( Describe(), Simulation::PremixedBurnerParameterSchema(), bag, pJob );
+				}
+				const ChunkDescriptor& Describe() const override {
+					static const ChunkDescriptor d = SimulationChunks::Build( "premixed_burner_simulation", Simulation::PremixedBurnerParameterSchema() );
 					return d;
 				}
 			};
@@ -15653,6 +15666,7 @@ namespace RISE
 		// Simulations (M4; ChunkCategory::Simulation)
 		add( "cloth_simulation",                      std::make_unique<ClothSimulationAsciiChunkParser>() );
 		add( "fire_simulation",                       std::make_unique<FireSimulationAsciiChunkParser>() );
+		add( "premixed_burner_simulation",            std::make_unique<PremixedBurnerSimulationAsciiChunkParser>() );
 		add( "simulation_cache",                      std::make_unique<SimulationCacheAsciiChunkParser>() );
 		add( "rigid_simulation",                      std::make_unique<RigidSimulationAsciiChunkParser>() );   // M6
 		add( "simulation_group",                      std::make_unique<SimulationGroupAsciiChunkParser>() );   // M6

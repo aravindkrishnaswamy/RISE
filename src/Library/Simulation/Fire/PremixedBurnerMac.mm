@@ -169,8 +169,8 @@ namespace RISE
 			id<MTLBuffer> x = nil, b = nil, r = nil;
 		};
 
-		// ---- Embedded strict-IEEE Metal Shading Language source ----
-		static const char* kPremixedMetalShaderSource = R"MSL(
+		// ---- Embedded strict-IEEE Metal Shading Language source (split under 64 KB literal limit) ----
+		static const char* kPremixedMetalShaderPart1 = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
 
@@ -918,6 +918,8 @@ kernel void k_chemistry_and_div(
 	cellMuOut[c] = max(1e-6f, muSum);
 }
 
+)MSL";
+		static const char* kPremixedMetalShaderPart2 = R"MSL(
 // ---- Kernel 4: Staggered MAC Momentum Predictor (X, Y, Z) ----
 
 kernel void k_momentum_x(
@@ -959,12 +961,18 @@ kernel void k_momentum_x(
 	uint kp = wrapOrClamp(int(tid.z) + 1, u.nz, perZ);
 
 	float uC = uX[fi];
-	float uL = uX[faceXIdx(iM, tid.y, tid.z, u.nx, u.ny)];
-	float uR = uX[faceXIdx(iP, tid.y, tid.z, u.nx, u.ny)];
-	float uD = uX[faceXIdx(tid.x, jm, tid.z, u.nx, u.ny)];
-	float uU = uX[faceXIdx(tid.x, jp, tid.z, u.nx, u.ny)];
-	float uB = uX[faceXIdx(tid.x, tid.y, km, u.nx, u.ny)];
-	float uT = uX[faceXIdx(tid.x, tid.y, kp, u.nx, u.ny)];
+	uint fL = faceXIdx(iM, tid.y, tid.z, u.nx, u.ny);
+	uint fR = faceXIdx(iP, tid.y, tid.z, u.nx, u.ny);
+	uint fD = faceXIdx(tid.x, jm, tid.z, u.nx, u.ny);
+	uint fU = faceXIdx(tid.x, jp, tid.z, u.nx, u.ny);
+	uint fB = faceXIdx(tid.x, tid.y, km, u.nx, u.ny);
+	uint fT = faceXIdx(tid.x, tid.y, kp, u.nx, u.ny);
+	float uL = (thetaX[fL] > 0.0f) ? uX[fL] : uC;
+	float uR = (thetaX[fR] > 0.0f) ? uX[fR] : uC;
+	float uD = (thetaX[fD] > 0.0f) ? uX[fD] : uC;
+	float uU = (thetaX[fU] > 0.0f) ? uX[fU] : uC;
+	float uB = (thetaX[fB] > 0.0f) ? uX[fB] : uC;
+	float uT = (thetaX[fT] > 0.0f) ? uX[fT] : uC;
 
 	float vAtX = 0.25f * (
 		uY[faceYIdx(cLi, tid.y, tid.z, u.nx, u.ny)] + uY[faceYIdx(cLi, tid.y + 1, tid.z, u.nx, u.ny)] +
@@ -1029,12 +1037,18 @@ kernel void k_momentum_y(
 	uint kp = wrapOrClamp(int(tid.z) + 1, u.nz, perZ);
 
 	float vC = uY[fi];
-	float vL = uY[faceYIdx(im, tid.y, tid.z, u.nx, u.ny)];
-	float vR = uY[faceYIdx(ip, tid.y, tid.z, u.nx, u.ny)];
-	float vD = uY[faceYIdx(tid.x, jM, tid.z, u.nx, u.ny)];
-	float vU = uY[faceYIdx(tid.x, jP, tid.z, u.nx, u.ny)];
-	float vB = uY[faceYIdx(tid.x, tid.y, km, u.nx, u.ny)];
-	float vT = uY[faceYIdx(tid.x, tid.y, kp, u.nx, u.ny)];
+	uint fL = faceYIdx(im, tid.y, tid.z, u.nx, u.ny);
+	uint fR = faceYIdx(ip, tid.y, tid.z, u.nx, u.ny);
+	uint fD = faceYIdx(tid.x, jM, tid.z, u.nx, u.ny);
+	uint fU = faceYIdx(tid.x, jP, tid.z, u.nx, u.ny);
+	uint fB = faceYIdx(tid.x, tid.y, km, u.nx, u.ny);
+	uint fT = faceYIdx(tid.x, tid.y, kp, u.nx, u.ny);
+	float vL = (thetaY[fL] > 0.0f) ? uY[fL] : vC;
+	float vR = (thetaY[fR] > 0.0f) ? uY[fR] : vC;
+	float vD = (thetaY[fD] > 0.0f) ? uY[fD] : vC;
+	float vU = (thetaY[fU] > 0.0f) ? uY[fU] : vC;
+	float vB = (thetaY[fB] > 0.0f) ? uY[fB] : vC;
+	float vT = (thetaY[fT] > 0.0f) ? uY[fT] : vC;
 
 	float uAtY = 0.25f * (
 		uX[faceXIdx(tid.x, cLj, tid.z, u.nx, u.ny)] + uX[faceXIdx(tid.x + 1, cLj, tid.z, u.nx, u.ny)] +
@@ -1099,12 +1113,18 @@ kernel void k_momentum_z(
 	uint kP = (tid.z < u.nz) ? (tid.z + 1) : 1;
 
 	float wC = uZ[fi];
-	float wL = uZ[faceZIdx(im, tid.y, tid.z, u.nx, u.ny)];
-	float wR = uZ[faceZIdx(ip, tid.y, tid.z, u.nx, u.ny)];
-	float wD = uZ[faceZIdx(tid.x, jm, tid.z, u.nx, u.ny)];
-	float wU = uZ[faceZIdx(tid.x, jp, tid.z, u.nx, u.ny)];
-	float wB = uZ[faceZIdx(tid.x, tid.y, kM, u.nx, u.ny)];
-	float wT = uZ[faceZIdx(tid.x, tid.y, kP, u.nx, u.ny)];
+	uint fL = faceZIdx(im, tid.y, tid.z, u.nx, u.ny);
+	uint fR = faceZIdx(ip, tid.y, tid.z, u.nx, u.ny);
+	uint fD = faceZIdx(tid.x, jm, tid.z, u.nx, u.ny);
+	uint fU = faceZIdx(tid.x, jp, tid.z, u.nx, u.ny);
+	uint fB = faceZIdx(tid.x, tid.y, kM, u.nx, u.ny);
+	uint fT = faceZIdx(tid.x, tid.y, kP, u.nx, u.ny);
+	float wL = (thetaZ[fL] > 0.0f) ? uZ[fL] : wC;
+	float wR = (thetaZ[fR] > 0.0f) ? uZ[fR] : wC;
+	float wD = (thetaZ[fD] > 0.0f) ? uZ[fD] : wC;
+	float wU = (thetaZ[fU] > 0.0f) ? uZ[fU] : wC;
+	float wB = (thetaZ[fB] > 0.0f) ? uZ[fB] : wC;
+	float wT = (thetaZ[fT] > 0.0f) ? uZ[fT] : wC;
 
 	float uAtZ = 0.25f * (
 		uX[faceXIdx(tid.x, tid.y, cLk, u.nx, u.ny)] + uX[faceXIdx(tid.x + 1, tid.y, cLk, u.nx, u.ny)] +
@@ -2274,7 +2294,7 @@ kernel void k_advect_and_refresh(
 				opts.fastMathEnabled = NO;
 #pragma clang diagnostic pop
 			}
-			NSString* src = [NSString stringWithUTF8String:kPremixedMetalShaderSource];
+			NSString* src = [NSString stringWithFormat:@"%s%s", kPremixedMetalShaderPart1, kPremixedMetalShaderPart2];
 			NSError* nsErr = nil;
 			id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&nsErr];
 			if( !lib ) {
@@ -2900,7 +2920,7 @@ kernel void k_advect_and_refresh(
 					DispatchReduceDot( enc, s, N, s->bPcgR, L0.x, 0u ); // rzOld = r . z
 
 					// Fixed-count GPU-resident PCG loop (zero host sync!)
-					const uint32_t pcgIters = std::max( 4u, std::min( 20u, s->cfg.mgMaxIterations ) );
+					const uint32_t pcgIters = std::max( 4u, std::min( 40u, s->cfg.mgMaxIterations ) );
 					for( uint32_t pi = 0u; pi < pcgIters; ++pi ) {
 						[enc setComputePipelineState:s->pMgApplyA];
 						[enc setBytes:&lp0 length:sizeof( lp0 ) atIndex:0];
@@ -3030,7 +3050,7 @@ kernel void k_advect_and_refresh(
 			outLastDiag.stepIndex = s->stepIndex;
 			outLastDiag.simTimeS = s->simTimeS;
 			outLastDiag.dtS = fixedDtS;
-			outLastDiag.projectionIters = std::max( 4u, std::min( 20u, s->cfg.mgMaxIterations ) );
+			outLastDiag.projectionIters = std::max( 4u, std::min( 40u, s->cfg.mgMaxIterations ) );
 			const MetalPcgScalars* sc = reinterpret_cast<const MetalPcgScalars*>( [s->bPcgScalars contents] );
 			outLastDiag.projectionRelRes = ( sc->bNorm2 > 1e-30f ) ? std::sqrt( static_cast<double>( sc->rNorm2 / sc->bNorm2 ) ) : 0.0;
 
@@ -3041,7 +3061,7 @@ kernel void k_advect_and_refresh(
 			const double wFuel = PremixedChemistryRecords::MolecularWeightKgPerKmol(
 				PremixedChemistryRecords::SpeciesForSlot( s->cfg.fuel, PremixedStateIndex::kFuel ) );
 
-			double tMax = 0.0, totalHrr = 0.0, totalFuel = 0.0;
+			double tMax = 0.0, totalHrr = 0.0, totalFuel = 0.0, totalWallLoss = 0.0;
 			double zMin = 1e9, zMax = 0.0;
 			bool anyNaN = false, flashback = false;
 			for( uint32_t k = 0u; k < nz; ++k ) {
@@ -3058,6 +3078,14 @@ kernel void k_advect_and_refresh(
 						const double vol = static_cast<double>( a ) * dx3;
 						totalHrr += static_cast<double>( hrrPtr[c] ) * vol;
 						totalFuel += static_cast<double>( ov ) * wFuel * vol;
+						const float wA = s->grid.wallArea[c];
+						if( wA > 0.0f ) {
+							const double dW = std::max( 0.25 * s->grid.dx, static_cast<double>( s->grid.wallDist[c] ) );
+							const double tWall = static_cast<double>( s->grid.wallTempK[c] );
+							const double kApprox = PremixedChemistryRecords::SpeciesConductivityWMK(
+								PremixedSpeciesId::N2, 0.5 * ( static_cast<double>( tv ) + tWall ) );
+							totalWallLoss += kApprox * static_cast<double>( wA ) * ( static_cast<double>( tv ) - tWall ) / dW;
+						}
 						if( tv > 1200.0f || ov > s->uniforms.flashbackOmega1Thresh ) {
 							zMin = std::min( zMin, zc );
 							zMax = std::max( zMax, zc );
@@ -3081,6 +3109,7 @@ kernel void k_advect_and_refresh(
 			outLastDiag.maxVelocityMPerS = uMax;
 			outLastDiag.totalHrrW = totalHrr;
 			outLastDiag.totalFuelConsumedKgPerS = totalFuel;
+			outLastDiag.totalWallHeatLossW = totalWallLoss;
 			outLastDiag.flameBaseMinZM = zMin;
 			outLastDiag.flameTipMaxZM = zMax;
 			if( anyNaN ) s->statusFlags |= kPremixedStatusNonFinite;

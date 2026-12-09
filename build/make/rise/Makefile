@@ -294,7 +294,7 @@ TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/Utilities/, \
 	OslNoise.o OslVoronoi.o OslColor.o OslMath.o OslVector.o OslShaderNodes.o)
 # M2 track B: the fire run driver moved out of tests/FireSequenceTest.cpp.
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Fire/, \
-	FireCondensableStream.o PremixedChemistry.o PremixedProjection.o PremixedBurnerSolver.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
+	FireCondensableStream.o PremixedChemistry.o PremixedProjection.o PremixedBurnerSolver.o PremixedVenturiModel.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
 # M3a: the cloth solver (strict IEEE arithmetic for reproducible checkpoints and evidence).
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Cloth/, \
 	ClothMaterial.o ClothLinearAlgebra.o ClothModel.o ClothParallel.o ClothContact.o ClothValidation.o ClothSolver.o)
@@ -507,6 +507,10 @@ $(PATHTESTS)PremixedBurner3DTest.o : $(PATHTESTS)PremixedBurner3DTest.cpp $(TEST
 $(PATHTESTS)PremixedChemQuadratureTest.o : $(PATHTESTS)PremixedChemQuadratureTest.cpp $(TEST_MODE_STAMP)
 	@echo "Compiling (strict premixed chem test): $<"
 	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedChemQuadratureTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedChemQuadratureTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+
+$(PATHTESTS)PremixedStoveCrownTest.o : $(PATHTESTS)PremixedStoveCrownTest.cpp $(TEST_MODE_STAMP)
+	@echo "Compiling (strict premixed crown test): $<"
+	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedStoveCrownTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedStoveCrownTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
 # The internal geometry-sum regression includes its strict implementation TU.
 $(PATHTESTS)HyLIoSGeometrySumTest.o : $(PATHTESTS)HyLIoSGeometrySumTest.cpp $(TEST_MODE_STAMP)
@@ -735,6 +739,9 @@ $(PATHLIBRARY)Simulation/Fire/PremixedProjection.o : $(PATHLIBRARY)Simulation/Fi
 	@echo "Compiling (strict premixed fire): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 $(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.o : $(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp
+	@echo "Compiling (strict premixed fire): $<"
+	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+$(PATHLIBRARY)Simulation/Fire/PremixedVenturiModel.o : $(PATHLIBRARY)Simulation/Fire/PremixedVenturiModel.cpp
 	@echo "Compiling (strict premixed fire): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 $(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.o : $(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.mm

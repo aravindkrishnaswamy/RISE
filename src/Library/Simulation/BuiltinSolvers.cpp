@@ -36,6 +36,9 @@ bool RegisterBuiltinSolvers( std::string& error )
 	e.clear();
 	if( !RegisterPremixedBurnerSolver( e ) )
 		failures += ( failures.empty() ? "" : "; " ) + std::string( "fire.premixed: " ) + e;
+	e.clear();
+	if( !RegisterSolverSchema( PremixedBurnerSolverId, &PremixedBurnerParameterSchema, e ) )
+		failures += ( failures.empty() ? "" : "; " ) + e;
 	// M6: the rigid-body solver and the port adapters.
 	e.clear();
 	if( !RegisterRigidSolver( e ) ) failures += ( failures.empty() ? "" : "; " ) + std::string( "rigid.bodies: " ) + e;

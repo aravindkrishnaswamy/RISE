@@ -101,6 +101,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedProjection.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp		\
+	$(PATHLIBRARY)Simulation/Fire/PremixedVenturiModel.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunFrames.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunDriver.cpp		\

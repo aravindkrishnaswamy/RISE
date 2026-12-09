@@ -77,6 +77,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Simulation/Fire/PremixedChemistry.cpp"
     "${RISE_LIB}/Simulation/Fire/PremixedProjection.cpp"
     "${RISE_LIB}/Simulation/Fire/PremixedBurnerSolver.cpp"
+    "${RISE_LIB}/Simulation/Fire/PremixedVenturiModel.cpp"
     "${RISE_LIB}/Simulation/Fire/PremixedBurnerUnsupported.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunCheckpoint.cpp"
     "${RISE_LIB}/Simulation/Fire/FireRunFrames.cpp"

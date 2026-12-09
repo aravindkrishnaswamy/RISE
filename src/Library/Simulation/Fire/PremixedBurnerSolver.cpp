@@ -10,14 +10,24 @@
 
 #include "pch.h"
 #include "PremixedBurnerSolver.h"
+#include "../SimulationParameterSchema.h"
 #include "../SimulationSolver.h"
+#include "../../Utilities/FireCase.h"
+#include "../../Utilities/FireOptics.h"
+#include "../../Utilities/FireSequence.h"
+#include "../../Utilities/FireSimulationRecords.h"
 #include "../../Utilities/RISECBOR64.h"
+
+#if defined(RISE_ENABLE_OPENVDB)
+#include <openvdb/openvdb.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -948,12 +958,16 @@ namespace RISE
 					const double uC = static_cast<double>( m_state.uX[fi] );
 					const uint32_t iM = ( i > 0u ) ? ( i - 1u ) : ( nx - 1u );
 					const uint32_t iP = ( i < nx ) ? ( i + 1u ) : 1u;
-					const double uL = static_cast<double>( m_state.uX[m_grid.FaceXIdx( iM, j, k )] );
-					const double uR = static_cast<double>( m_state.uX[m_grid.FaceXIdx( iP, j, k )] );
-					const double uD = static_cast<double>( m_state.uX[m_grid.FaceXIdx( i, jm, k )] );
-					const double uU = static_cast<double>( m_state.uX[m_grid.FaceXIdx( i, jp, k )] );
-					const double uB = static_cast<double>( m_state.uX[m_grid.FaceXIdx( i, j, km )] );
-					const double uT = static_cast<double>( m_state.uX[m_grid.FaceXIdx( i, j, kp )] );
+					auto sampleUX = [&]( uint32_t ii, uint32_t jj, uint32_t kk ) {
+						const size_t nf = m_grid.FaceXIdx( ii, jj, kk );
+						return ( m_grid.thetaX[nf] > 0.0f ) ? static_cast<double>( m_state.uX[nf] ) : uC;
+					};
+					const double uL = sampleUX( iM, j, k );
+					const double uR = sampleUX( iP, j, k );
+					const double uD = sampleUX( i, jm, k );
+					const double uU = sampleUX( i, jp, k );
+					const double uB = sampleUX( i, j, km );
+					const double uT = sampleUX( i, j, kp );
 
 					const double vAtX = 0.25 * (
 						m_state.uY[m_grid.FaceYIdx( cLi, j, k )] + m_state.uY[m_grid.FaceYIdx( cLi, j + 1u, k )] +
@@ -1008,12 +1022,16 @@ namespace RISE
 					const double vC = static_cast<double>( m_state.uY[fi] );
 					const uint32_t jM = ( j > 0u ) ? ( j - 1u ) : ( ny - 1u );
 					const uint32_t jP = ( j < ny ) ? ( j + 1u ) : 1u;
-					const double vL = static_cast<double>( m_state.uY[m_grid.FaceYIdx( im, j, k )] );
-					const double vR = static_cast<double>( m_state.uY[m_grid.FaceYIdx( ip, j, k )] );
-					const double vD = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, jM, k )] );
-					const double vU = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, jP, k )] );
-					const double vB = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, j, km )] );
-					const double vT = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, j, kp )] );
+					auto sampleUY = [&]( uint32_t ii, uint32_t jj, uint32_t kk ) {
+						const size_t nf = m_grid.FaceYIdx( ii, jj, kk );
+						return ( m_grid.thetaY[nf] > 0.0f ) ? static_cast<double>( m_state.uY[nf] ) : vC;
+					};
+					const double vL = sampleUY( im, j, k );
+					const double vR = sampleUY( ip, j, k );
+					const double vD = sampleUY( i, jM, k );
+					const double vU = sampleUY( i, jP, k );
+					const double vB = sampleUY( i, j, km );
+					const double vT = sampleUY( i, j, kp );
 
 					const double uAtY = 0.25 * (
 						m_state.uX[m_grid.FaceXIdx( i, cLj, k )] + m_state.uX[m_grid.FaceXIdx( i + 1u, cLj, k )] +
@@ -1067,12 +1085,16 @@ namespace RISE
 					const double wC = static_cast<double>( m_state.uZ[fi] );
 					const uint32_t kM = ( k > 0u ) ? ( k - 1u ) : ( nz - 1u );
 					const uint32_t kP = ( k < nz ) ? ( k + 1u ) : 1u;
-					const double wL = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( im, j, k )] );
-					const double wR = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( ip, j, k )] );
-					const double wD = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, jm, k )] );
-					const double wU = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, jp, k )] );
-					const double wB = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, j, kM )] );
-					const double wT = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, j, kP )] );
+					auto sampleUZ = [&]( uint32_t ii, uint32_t jj, uint32_t kk ) {
+						const size_t nf = m_grid.FaceZIdx( ii, jj, kk );
+						return ( m_grid.thetaZ[nf] > 0.0f ) ? static_cast<double>( m_state.uZ[nf] ) : wC;
+					};
+					const double wL = sampleUZ( im, j, k );
+					const double wR = sampleUZ( ip, j, k );
+					const double wD = sampleUZ( i, jm, k );
+					const double wU = sampleUZ( i, jp, k );
+					const double wB = sampleUZ( i, j, kM );
+					const double wT = sampleUZ( i, j, kP );
 
 					const double uAtZ = 0.25 * (
 						m_state.uX[m_grid.FaceXIdx( i, j, cLk )] + m_state.uX[m_grid.FaceXIdx( i + 1u, j, cLk )] +
@@ -1899,6 +1921,744 @@ namespace RISE
 		}
 	}
 
+	void PremixedBurnerEngine::BuildDomesticCrownCase(
+		const PremixedDomesticCrownParams& params,
+		PremixedBurnerConfig& outCfg,
+		PremixedCutCellGrid& outGrid,
+		PremixedBurnerState& outState,
+		PremixedVenturiOperatingPoint* outVenturi )
+	{
+		const PremixedFuelKind fuel = params.fuel;
+		const uint32_t totalPorts = std::max( 4u, params.quarterSymmetry ? ( ( params.totalPorts + 3u ) & ~3u ) : params.totalPorts );
+		const double slotAreaMm2 = params.slotWidthMm * params.slotHeightMm;
+		const double totalPortAreaMm2 = static_cast<double>( totalPorts ) * slotAreaMm2;
+
+		double phi = params.overridePhi;
+		double uPort = params.overridePortVelocityMPerS;
+		PremixedVenturiOperatingPoint venturiOp;
+		if( params.useVenturiModel ) {
+			PremixedVenturiInputs vin = params.venturiInputs;
+			vin.fuel = fuel;
+			vin.totalPortAreaMm2 = totalPortAreaMm2;
+			venturiOp = EvaluatePremixedVenturi( vin );
+			if( venturiOp.valid ) {
+				phi = venturiOp.phiPrimary;
+				uPort = venturiOp.portVelocityMPerS;
+			}
+		}
+		if( outVenturi ) *outVenturi = venturiOp;
+
+		const double dx = params.dx;
+		const uint32_t nxy = params.nxy;
+		const uint32_t nz  = params.nz;
+
+		const double rCrown = 0.5 * params.crownDiameterMm * 1e-3;
+		const double rCap   = 0.5 * params.capDiameterMm * 1e-3;
+		const double rIn    = 0.5 * params.plenumInnerDiameterMm * 1e-3;
+		const double rTube  = std::min( rIn - 2.0 * dx, 0.5 * params.mixingTubeDiameterMm * 1e-3 );
+		const double wSlot  = params.slotWidthMm * 1e-3;
+		const double hSlot  = params.slotHeightMm * 1e-3;
+		const double zSlot0 = params.slotBottomZMm * 1e-3;
+		const double zSlotMid = zSlot0 + 0.5 * hSlot;
+		const double zCrownTop = zSlot0 + hSlot + params.crownRimThicknessMm * 1e-3;
+		const double zCapTop   = zCrownTop + params.capThicknessMm * 1e-3;
+		const double tiltRad   = params.portTiltDeg * kPi / 180.0;
+		const double tanTilt   = std::tan( tiltRad );
+		const double zPot      = params.potBottomZMm * 1e-3;
+
+		outCfg = PremixedBurnerConfig();
+		outCfg.fuel = fuel;
+		outCfg.phiPrimary = phi;
+		outCfg.pressurePa = 101325.0;
+		outCfg.inletTempK = 300.0;
+		outCfg.ambientTempK = 300.0;
+		outCfg.kinetics = PremixedKineticsParams::DefaultFor( fuel );
+		outCfg.thickeningF0 = PremixedBurnerConfig::ComputeRecommendedF0( fuel, phi, dx );
+		outCfg.enableDynamicThickening = true;
+		outCfg.deltaLRefM = PremixedBurnerConfig::EstimateDeltaLM( fuel, phi );
+		outCfg.enableRadiation = true;
+		outCfg.enableVremanSGS = true;
+		const double targetDt = std::min( 25e-6, 0.35 * dx / std::max( 1.0, uPort * 2.5 ) );
+		outCfg.rkcStages = PremixedBurnerConfig::ComputeRecommendedRkcStages( outCfg.thickeningF0, dx, targetDt );
+		outCfg.maxDtS = std::min( targetDt, 0.90 * PremixedBurnerConfig::ComputeMaxSafeRkcDtS( outCfg.rkcStages, outCfg.thickeningF0, dx ) );
+		outCfg.portHydraulicDiamM = 2.0 * wSlot * hSlot / std::max( 1e-6, wSlot + hSlot );
+		outCfg.portExitZ = zSlot0;
+		outCfg.mgMaxIterations = 32u;
+		outCfg.mgMaxLevels = 5u;
+		outCfg.mgRelTol = 1e-5;
+
+		outGrid = PremixedCutCellGrid();
+		double ox = 0.0, oy = 0.0;
+		if( params.quarterSymmetry ) {
+			outGrid.bcXMin = PremixedBoundaryKind::Symmetry;
+			outGrid.bcYMin = PremixedBoundaryKind::Symmetry;
+			outGrid.bcXMax = PremixedBoundaryKind::OpenOutflow;
+			outGrid.bcYMax = PremixedBoundaryKind::OpenOutflow;
+			ox = 0.0;
+			oy = 0.0;
+		} else {
+			outGrid.bcXMin = outGrid.bcXMax = PremixedBoundaryKind::OpenOutflow;
+			outGrid.bcYMin = outGrid.bcYMax = PremixedBoundaryKind::OpenOutflow;
+			ox = -0.5 * static_cast<double>( nxy ) * dx;
+			oy = -0.5 * static_cast<double>( nxy ) * dx;
+		}
+		outGrid.bcZMin = PremixedBoundaryKind::SolidWall;
+		outGrid.bcZMax = params.enablePotUnderside ? PremixedBoundaryKind::SolidWall : PremixedBoundaryKind::OpenOutflow;
+		outGrid.InitializeOpen( nxy, nxy, nz, dx, ox, oy, 0.0 );
+
+		// Precompute port angles (for quarter symmetry: N/4 interior slots cleanly away from x=0 and y=0)
+		const uint32_t domainPorts = params.quarterSymmetry ? ( totalPorts / 4u ) : totalPorts;
+		const double dTheta = ( params.quarterSymmetry ? ( 0.5 * kPi ) : ( 2.0 * kPi ) ) / static_cast<double>( domainPorts );
+		std::vector<double> cosT( domainPorts ), sinT( domainPorts );
+		for( uint32_t p = 0u; p < domainPorts; ++p ) {
+			const double th = ( static_cast<double>( p ) + 0.5 ) * dTheta;
+			cosT[p] = std::cos( th );
+			sinT[p] = std::sin( th );
+		}
+
+		const double zPlenumTop = zCrownTop - 0.5 * params.crownRimThicknessMm * 1e-3;
+		const double sRadMin = rIn - 1.5 * dx;
+		const double sRadMax = rCrown + 1.5 * dx;
+		const double halfW = 0.5 * wSlot;
+		const double halfH = 0.5 * hSlot;
+
+		auto sdf = [&]( double x, double y, double z ) -> double {
+			const double r = std::hypot( x, y );
+			// Solid burner body (negative inside solid, positive in fluid)
+			const double dCrown = std::max( r - rCrown, z - zCrownTop );
+			const double dCap   = std::max( r - rCap, std::max( zCrownTop - z, z - zCapTop ) );
+			double d = std::min( dCrown, dCap );
+
+			// Carve hollow central plenum (fluid-positive inside r < rIn, z < zPlenumTop)
+			const double dPlenum = std::min( rIn - r, zPlenumTop - z );
+			d = std::max( d, dPlenum );
+
+			// Carve radial flame slots through crown wall
+			if( r >= sRadMin - dx && r <= sRadMax + dx && z >= zSlot0 - 2.0 * dx && z <= zCrownTop + 2.0 * dx ) {
+				for( uint32_t p = 0u; p < domainPorts; ++p ) {
+					const double sRad = x * cosT[p] + y * sinT[p];
+					if( sRad < sRadMin - dx || sRad > sRadMax + dx ) continue;
+					const double sTan = -x * sinT[p] + y * cosT[p];
+					const double zLoc = ( z - zSlotMid ) - tanTilt * ( sRad - rIn );
+					const double dSlot = std::min(
+						std::min( sRad - sRadMin, sRadMax - sRad ),
+						std::min( halfW - std::fabs( sTan ), halfH - std::fabs( zLoc ) ) );
+					d = std::max( d, dSlot );
+				}
+			}
+
+			// Optional flat pot underside above zPot
+			if( params.enablePotUnderside ) {
+				d = std::min( d, zPot - z );
+			}
+			return d;
+		};
+
+		auto wallTempFn = [&]( double /*x*/, double /*y*/, double z ) -> double {
+			if( params.enablePotUnderside && z >= zPot - 1.5 * dx ) return params.potTempK;
+			if( z <= 1.5 * dx ) return params.deckTempK;
+			return params.wallTempK;
+		};
+
+		outGrid.BuildFromSignedDistance( sdf, wallTempFn, std::max( 2u, params.subSamples ) );
+
+		// Mixing-tube inflow disk at z = 0 feeding the hollow plenum uniformly.
+		// Match total volumetric flow through the domain's ports: Q_domain = domainPorts * slotArea * uPort.
+		std::vector<PremixedInflowFace> inflows;
+		double inflowAreaM2 = 0.0;
+		for( uint32_t j = 0u; j < nxy; ++j ) {
+			for( uint32_t i = 0u; i < nxy; ++i ) {
+				const double cx = outGrid.originX + ( static_cast<double>( i ) + 0.5 ) * dx;
+				const double cy = outGrid.originY + ( static_cast<double>( j ) + 0.5 ) * dx;
+				if( cx * cx + cy * cy <= rTube * rTube ) {
+					const size_t c = outGrid.CellIdx( i, j, 0u );
+					if( outGrid.alpha[c] > 0.5f ) {
+						const float th = outGrid.thetaZ[outGrid.FaceZIdx( i, j, 1u )];
+						if( th > 0.5f ) {
+							outGrid.thetaZ[outGrid.FaceZIdx( i, j, 0u )] = th;
+							PremixedInflowFace f;
+							f.axis = 2u;
+							f.i = i;
+							f.j = j;
+							f.k = 0u;
+							f.fluidSide = +1;
+							f.portId = 0u;
+							inflows.push_back( f );
+							inflowAreaM2 += static_cast<double>( th ) * dx * dx;
+						}
+					}
+				}
+			}
+		}
+		const double qDomainM3PerS = static_cast<double>( domainPorts ) * ( wSlot * hSlot ) * uPort;
+		const double uTube = ( inflowAreaM2 > 0.0 ) ? ( qDomainM3PerS / inflowAreaM2 ) : uPort;
+		for( auto& f : inflows ) f.velocityMPerS = static_cast<float>( uTube );
+		outGrid.SetInflowFaces( inflows );
+
+		// Compute unburnt premixed state, ambient air, and hot equilibrium pilot ring
+		double yUnb[PremixedStateIndex::kCount], yAmb[PremixedStateIndex::kCount];
+		PremixedChemistryRecords::BuildFuelAirMassFractions( fuel, phi, yUnb );
+		PremixedChemistryRecords::BuildFuelAirMassFractions( fuel, 0.0, yAmb );
+		const double rhoUnb = PremixedChemistryRecords::IdealGasDensityKgPerM3( fuel, yUnb, outCfg.inletTempK, outCfg.pressurePa );
+		const double hUnb   = PremixedChemistryRecords::MixtureTotalEnthalpyJPerKg( fuel, yUnb, outCfg.inletTempK );
+
+		outCfg.nominalInflowHrrW = rhoUnb * yUnb[PremixedStateIndex::kFuel] * qDomainM3PerS * FuelLowerHeatingValueJPerKg( fuel );
+		outCfg.omega1Ref = ( fuel == PremixedFuelKind::Propane ) ? 2.0 : 3.5;
+
+		// Use phi = min(phi, 1.35) for pilot ring so even very rich domestic mixtures ignite cleanly on step 0
+		double yPilotIn[PremixedStateIndex::kCount];
+		PremixedChemistryRecords::BuildFuelAirMassFractions( fuel, std::min( phi, 1.35 ), yPilotIn );
+		const PremixedEquilibriumResult eqHot = PremixedChemistry::SolveRestrictedEquilibriumHP(
+			fuel, yPilotIn, outCfg.inletTempK, outCfg.pressurePa );
+		const double tPilot = std::max( 1650.0, 0.90 * eqHot.temperatureK );
+		const double rhoHot = PremixedChemistryRecords::IdealGasDensityKgPerM3( fuel, eqHot.Y, tPilot, outCfg.pressurePa );
+		const double hHot   = PremixedChemistryRecords::MixtureTotalEnthalpyJPerKg( fuel, eqHot.Y, tPilot );
+
+		outState.FillUniformState( outGrid, fuel, yAmb, outCfg.ambientTempK, outCfg.pressurePa );
+
+		for( uint32_t k = 0u; k < nz; ++k ) {
+			const double cz = outGrid.originZ + ( static_cast<double>( k ) + 0.5 ) * dx;
+			for( uint32_t j = 0u; j < nxy; ++j ) {
+				const double cy = outGrid.originY + ( static_cast<double>( j ) + 0.5 ) * dx;
+				for( uint32_t i = 0u; i < nxy; ++i ) {
+					const double cx = outGrid.originX + ( static_cast<double>( i ) + 0.5 ) * dx;
+					const size_t c = outGrid.CellIdx( i, j, k );
+					if( outGrid.alpha[c] <= 0.0f ) continue;
+
+					const double r = std::hypot( cx, cy );
+					const bool inPlenumOrSlot = ( r <= rCrown + 0.5 * dx && cz <= zCrownTop );
+					const bool inPilotRing =
+						( r > rCrown + 0.5 * dx && r <= rCrown + 0.0085 &&
+						  cz >= zSlot0 - 0.001 && cz <= zSlot0 + hSlot + 0.007 );
+
+					if( inPlenumOrSlot ) {
+						for( unsigned int s = 0u; s < PremixedStateIndex::kCount; ++s )
+							outState.rhoY[s][c] = static_cast<float>( rhoUnb * yUnb[s] );
+						outState.H[c] = static_cast<float>( rhoUnb * hUnb );
+						outState.T[c] = static_cast<float>( outCfg.inletTempK );
+					} else if( inPilotRing ) {
+						for( unsigned int s = 0u; s < PremixedStateIndex::kCount; ++s )
+							outState.rhoY[s][c] = static_cast<float>( rhoHot * eqHot.Y[s] );
+						outState.H[c] = static_cast<float>( rhoHot * hHot );
+						outState.T[c] = static_cast<float>( tPilot );
+					}
+				}
+			}
+		}
+	}
+
+	void PremixedBurnerEngine::MeasureCrownSlotMetrics(
+		const PremixedDomesticCrownParams& params,
+		std::vector<PremixedCrownSlotMetrics>& outSlots ) const
+	{
+		outSlots.clear();
+		const uint32_t totalPorts = std::max( 4u, params.quarterSymmetry ? ( ( params.totalPorts + 3u ) & ~3u ) : params.totalPorts );
+		const uint32_t domainPorts = params.quarterSymmetry ? ( totalPorts / 4u ) : totalPorts;
+		const double dTheta = ( params.quarterSymmetry ? ( 0.5 * kPi ) : ( 2.0 * kPi ) ) / static_cast<double>( domainPorts );
+		const double rCrown = 0.5 * params.crownDiameterMm * 1e-3;
+		const double rIn    = 0.5 * params.plenumInnerDiameterMm * 1e-3;
+		const double wSlot  = params.slotWidthMm * 1e-3;
+		const double hSlot  = params.slotHeightMm * 1e-3;
+		const double zSlotMid = params.slotBottomZMm * 1e-3 + 0.5 * hSlot;
+		const double tanTilt  = std::tan( params.portTiltDeg * kPi / 180.0 );
+		const double dx = m_grid.dx;
+		const uint32_t nx = m_grid.nx, ny = m_grid.ny, nz = m_grid.nz;
+
+		// Global peak omega1 outside crown for consistent reaction-front threshold
+		double maxOm1 = 0.0;
+		for( size_t c = 0u; c < m_grid.NumCells(); ++c ) {
+			if( m_grid.alpha[c] > 0.0f ) {
+				maxOm1 = std::max( maxOm1, static_cast<double>( m_state.omega1[c] ) );
+			}
+		}
+		const double omThresh = std::max( 0.02, 0.12 * maxOm1 );
+
+		auto sampleTrilin = [&]( const std::vector<float>& field, double x, double y, double z ) -> double {
+			const double fx = ( x - m_grid.originX ) / dx - 0.5;
+			const double fy = ( y - m_grid.originY ) / dx - 0.5;
+			const double fz = ( z - m_grid.originZ ) / dx - 0.5;
+			const int ix0 = std::max( 0, std::min( static_cast<int>( nx ) - 1, static_cast<int>( std::floor( fx ) ) ) );
+			const int iy0 = std::max( 0, std::min( static_cast<int>( ny ) - 1, static_cast<int>( std::floor( fy ) ) ) );
+			const int iz0 = std::max( 0, std::min( static_cast<int>( nz ) - 1, static_cast<int>( std::floor( fz ) ) ) );
+			const int ix1 = std::min( static_cast<int>( nx ) - 1, ix0 + 1 );
+			const int iy1 = std::min( static_cast<int>( ny ) - 1, iy0 + 1 );
+			const int iz1 = std::min( static_cast<int>( nz ) - 1, iz0 + 1 );
+			const double tx = std::max( 0.0, std::min( 1.0, fx - ix0 ) );
+			const double ty = std::max( 0.0, std::min( 1.0, fy - iy0 ) );
+			const double tz = std::max( 0.0, std::min( 1.0, fz - iz0 ) );
+			auto at = [&]( int i, int j, int k ) { return static_cast<double>( field[m_grid.CellIdx( static_cast<uint32_t>( i ), static_cast<uint32_t>( j ), static_cast<uint32_t>( k ) )] ); };
+			const double c00 = at( ix0, iy0, iz0 ) * ( 1.0 - tx ) + at( ix1, iy0, iz0 ) * tx;
+			const double c10 = at( ix0, iy1, iz0 ) * ( 1.0 - tx ) + at( ix1, iy1, iz0 ) * tx;
+			const double c01 = at( ix0, iy0, iz1 ) * ( 1.0 - tx ) + at( ix1, iy0, iz1 ) * tx;
+			const double c11 = at( ix0, iy1, iz1 ) * ( 1.0 - tx ) + at( ix1, iy1, iz1 ) * tx;
+			const double c0  = c00 * ( 1.0 - ty ) + c10 * ty;
+			const double c1  = c01 * ( 1.0 - ty ) + c11 * ty;
+			return c0 * ( 1.0 - tz ) + c1 * tz;
+		};
+
+		outSlots.resize( domainPorts );
+		for( uint32_t p = 0u; p < domainPorts; ++p ) {
+			const double th = ( static_cast<double>( p ) + 0.5 ) * dTheta;
+			const double ct = std::cos( th );
+			const double st = std::sin( th );
+
+			PremixedCrownSlotMetrics m;
+			m.slotIndex = p;
+			m.angleDeg = th * 180.0 / kPi;
+
+			// 1. Cut-cell integrated open cross-section & radial mass flux at mid-channel r = 0.5*(rIn + rCrown).
+			//    Use a smooth C1 tent kernel in sRad over [rIn + 0.25*dx, rCrown - 0.25*dx] so integer
+			//    cell-center snapping does not jitter oblique 37.5/52.5-deg vs 7.5/82.5-deg slots.
+			const double rMid = 0.5 * ( rIn + rCrown );
+			const double halfSpan = std::max( dx, 0.5 * ( rCrown - rIn ) - 0.25 * dx );
+			const double zSlot0 = params.slotBottomZMm * 1e-3;
+			const double zCrownTop = zSlot0 + hSlot + params.crownRimThicknessMm * 1e-3;
+			double openVol = 0.0;
+			double fluxVolSum = 0.0;
+			for( uint32_t k = 0u; k < nz; ++k ) {
+				const double cz = m_grid.originZ + ( static_cast<double>( k ) + 0.5 ) * dx;
+				if( cz < zSlot0 - 1.5 * dx || cz > zCrownTop - 0.25 * dx ) continue;
+				for( uint32_t j = 0u; j < ny; ++j ) {
+					const double cy = m_grid.originY + ( static_cast<double>( j ) + 0.5 ) * dx;
+					for( uint32_t i = 0u; i < nx; ++i ) {
+						const double cx = m_grid.originX + ( static_cast<double>( i ) + 0.5 ) * dx;
+						const double sRad = cx * ct + cy * st;
+						const double distMid = std::fabs( sRad - rMid );
+						if( distMid >= halfSpan ) continue;
+						const double sTan = -cx * st + cy * ct;
+						if( std::fabs( sTan ) > 0.5 * wSlot + 1.5 * dx ) continue;
+						const size_t c = m_grid.CellIdx( i, j, k );
+						const double a = static_cast<double>( m_grid.alpha[c] );
+						if( a <= 0.0 ) continue;
+						// Normalized tent kernel: integral_{-halfSpan}^{+halfSpan} (1 - |u|/halfSpan) / halfSpan du == 1
+						const double wRad = ( 1.0 - distMid / halfSpan ) / halfSpan;
+						const double wVol = a * dx * dx * dx * wRad;
+						openVol += wVol;
+						double rho = 0.0;
+						for( unsigned int s = 0u; s < PremixedStateIndex::kCount; ++s )
+							rho += std::max( 0.0, static_cast<double>( m_state.rhoY[s][c] ) );
+						const double ux = 0.5 * ( m_state.uX[m_grid.FaceXIdx( i, j, k )] + m_state.uX[m_grid.FaceXIdx( i + 1u, j, k )] );
+						const double uy = 0.5 * ( m_state.uY[m_grid.FaceYIdx( i, j, k )] + m_state.uY[m_grid.FaceYIdx( i, j + 1u, k )] );
+						const double uRad = ux * ct + uy * st;
+						fluxVolSum += rho * uRad * wVol;
+					}
+				}
+			}
+			m.openAreaMm2 = openVol * 1e6;
+			m.massFluxMgPerS = fluxVolSum * 1e6; // kg/s -> mg/s
+
+			// 2. Ray-march outward along slot centerline (searching vertical +/- 3 mm to follow buoyant lift)
+			//    to measure quenching standoff, inner-cone length, and peak temperature.
+			double firstHitMm = -1.0;
+			double lastHitMm = 0.0;
+			double peakT = 300.0;
+			const double dr = 0.25 * dx;
+			const double maxReach = std::min( 0.035, static_cast<double>( nx ) * dx - rCrown - dx );
+			for( double dist = 0.0; dist <= maxReach; dist += dr ) {
+				const double rr = rCrown + dist;
+				const double rx = rr * ct;
+				const double ry = rr * st;
+				const double zCenter = zSlotMid + tanTilt * ( rr - rIn );
+				double localOm = 0.0;
+				for( int dz = -6; dz <= 24; ++dz ) {
+					const double rz = zCenter + static_cast<double>( dz ) * 0.5 * dx;
+					if( rz < 0.0 || rz >= static_cast<double>( nz ) * dx ) continue;
+					localOm = std::max( localOm, sampleTrilin( m_state.omega1, rx, ry, rz ) );
+					peakT   = std::max( peakT,   sampleTrilin( m_state.T, rx, ry, rz ) );
+				}
+				if( localOm >= omThresh ) {
+					if( firstHitMm < 0.0 ) firstHitMm = dist * 1e3;
+					lastHitMm = dist * 1e3;
+				}
+			}
+			m.standoffMm = ( firstHitMm >= 0.0 ) ? firstHitMm : 0.0;
+			m.innerConeLengthMm = lastHitMm;
+			m.peakTempK = peakT;
+			outSlots[p] = m;
+		}
+	}
+
+	bool PremixedBurnerEngine::ExportPremixedVDBFrame(
+		const std::string& vdbPath,
+		const bool mirrorQuarterToFull360,
+		std::string& outSha256,
+		std::string& error ) const
+	{
+		outSha256.clear();
+#if !defined(RISE_ENABLE_OPENVDB)
+		(void)vdbPath;
+		(void)mirrorQuarterToFull360;
+		error = "ExportPremixedVDBFrame: RISE built without OpenVDB support";
+		return false;
+#else
+		if( m_metalSession ) {
+			std::string syncErr;
+			if( !const_cast<PremixedBurnerEngine*>( this )->SyncToHost( syncErr ) ) {
+				error = "ExportPremixedVDBFrame: GPU sync failed: " + syncErr;
+				return false;
+			}
+		}
+		if( m_grid.nx == 0u || m_grid.ny == 0u || m_grid.nz == 0u ) {
+			error = "ExportPremixedVDBFrame: uninitialized solver grid";
+			return false;
+		}
+
+		std::vector<float> chemCH, chemC2, chemCO2;
+		ComputeChemiluminescenceFields( chemCH, chemC2, chemCO2 );
+
+		const uint32_t qnx = m_grid.nx, qny = m_grid.ny, qnz = m_grid.nz;
+		const uint32_t fnx = mirrorQuarterToFull360 ? ( 2u * qnx ) : qnx;
+		const uint32_t fny = mirrorQuarterToFull360 ? ( 2u * qny ) : qny;
+		const uint32_t fnz = qnz;
+		const double dx = m_grid.dx;
+		const double qPerKmolFuel = ( m_cfg.fuel == PremixedFuelKind::Propane )
+			? ( 46.357e6 * PremixedChemistryRecords::MolecularWeightKgPerKmol( PremixedSpeciesId::C3H8 ) )
+			: ( 50.009e6 * PremixedChemistryRecords::MolecularWeightKgPerKmol( PremixedSpeciesId::CH4 ) );
+
+		openvdb::initialize();
+		const openvdb::math::Transform::Ptr transform = openvdb::math::Transform::createLinearTransform( dx );
+		openvdb::FloatGrid::Ptr carbon      = openvdb::FloatGrid::create( 0.0f );
+		openvdb::FloatGrid::Ptr temperature = openvdb::FloatGrid::create( 300.0f );
+		openvdb::FloatGrid::Ptr reaction    = openvdb::FloatGrid::create( 0.0f );
+		openvdb::FloatGrid::Ptr gChemCH     = openvdb::FloatGrid::create( 0.0f );
+		openvdb::FloatGrid::Ptr gChemC2     = openvdb::FloatGrid::create( 0.0f );
+		openvdb::FloatGrid::Ptr gChemCO2    = openvdb::FloatGrid::create( 0.0f );
+		openvdb::Vec3fGrid::Ptr velocity    = openvdb::Vec3fGrid::create( openvdb::Vec3f( 0.0f ) );
+
+		for( const auto& g : { openvdb::GridBase::Ptr( carbon ), openvdb::GridBase::Ptr( temperature ),
+			openvdb::GridBase::Ptr( reaction ), openvdb::GridBase::Ptr( gChemCH ),
+			openvdb::GridBase::Ptr( gChemC2 ), openvdb::GridBase::Ptr( gChemCO2 ) } ) {
+			g->setTransform( transform->copy() );
+		}
+		openvdb::math::Transform::Ptr velTransform = transform->copy();
+		velTransform->postTranslate( openvdb::Vec3d( -dx ) );
+		velocity->setTransform( velTransform );
+
+		carbon->setName( "carbon" );
+		temperature->setName( "temperature" );
+		reaction->setName( "reaction" );
+		gChemCH->setName( "chem_CH" );
+		gChemC2->setName( "chem_C2" );
+		gChemCO2->setName( "chem_CO2" );
+		velocity->setName( "velocity" );
+
+		auto tAcc  = temperature->getAccessor();
+		auto rAcc  = reaction->getAccessor();
+		auto chAcc = gChemCH->getAccessor();
+		auto c2Acc = gChemC2->getAccessor();
+		auto coAcc = gChemCO2->getAccessor();
+		auto vAcc  = velocity->getAccessor();
+
+		// Stamp one active zero voxel on carbon so grid bounds are well-formed (pure blue premixed flame: zero soot).
+		carbon->tree().setValueOn( openvdb::Coord( 0, 0, 0 ), 0.0f );
+
+		for( uint32_t k = 0u; k < qnz; ++k ) {
+			for( uint32_t j = 0u; j < qny; ++j ) {
+				for( uint32_t i = 0u; i < qnx; ++i ) {
+					const size_t c = m_grid.CellIdx( i, j, k );
+					if( m_grid.alpha[c] <= 0.0f ) continue;
+
+					const float tVal = std::max( 300.0f, std::min( 3500.0f, m_state.T[c] ) );
+					const float hrr  = static_cast<float>( std::max( 0.0, static_cast<double>( m_state.omega1[c] ) * qPerKmolFuel ) );
+					const float vCH  = std::max( 0.0f, chemCH[c] );
+					const float vC2  = std::max( 0.0f, chemC2[c] );
+					const float vCO2 = std::max( 0.0f, chemCO2[c] );
+					const float ux   = 0.5f * ( m_state.uX[m_grid.FaceXIdx( i, j, k )] + m_state.uX[m_grid.FaceXIdx( i + 1u, j, k )] );
+					const float uy   = 0.5f * ( m_state.uY[m_grid.FaceYIdx( i, j, k )] + m_state.uY[m_grid.FaceYIdx( i, j + 1u, k )] );
+					const float uz   = 0.5f * ( m_state.uZ[m_grid.FaceZIdx( i, j, k )] + m_state.uZ[m_grid.FaceZIdx( i, j, k + 1u )] );
+
+					const bool activeT  = ( tVal > 300.5f );
+					const bool activeR  = ( hrr > 1.0f );
+					const bool activeCH = ( vCH > 1e-6f );
+					const bool activeC2 = ( vC2 > 1e-6f );
+					const bool activeCO = ( vCO2 > 1e-6f );
+					const bool activeV  = ( ux * ux + uy * uy + uz * uz > 1e-6f );
+					if( !activeT && !activeR && !activeCH && !activeC2 && !activeCO && !activeV ) continue;
+
+					auto writeOne = [&]( int ox, int oy, int oz, float sx, float sy ) {
+						const openvdb::Coord crd( ox, oy, oz );
+						if( activeT )  tAcc.setValueOn( crd, tVal );
+						if( activeR )  rAcc.setValueOn( crd, hrr );
+						if( activeCH ) chAcc.setValueOn( crd, vCH );
+						if( activeC2 ) c2Acc.setValueOn( crd, vC2 );
+						if( activeCO ) coAcc.setValueOn( crd, vCO2 );
+						if( activeV )  vAcc.setValueOn( openvdb::Coord( ox + 1, oy + 1, oz + 1 ), openvdb::Vec3f( sx * ux, sy * uy, uz ) );
+					};
+
+					if( mirrorQuarterToFull360 ) {
+						const int ixPos = static_cast<int>( qnx + i );
+						const int ixNeg = static_cast<int>( qnx - 1u - i );
+						const int iyPos = static_cast<int>( qny + j );
+						const int iyNeg = static_cast<int>( qny - 1u - j );
+						const int iz    = static_cast<int>( k );
+						writeOne( ixPos, iyPos, iz, +1.0f, +1.0f );
+						writeOne( ixNeg, iyPos, iz, -1.0f, +1.0f );
+						writeOne( ixPos, iyNeg, iz, +1.0f, -1.0f );
+						writeOne( ixNeg, iyNeg, iz, -1.0f, -1.0f );
+					} else {
+						writeOne( static_cast<int>( i ), static_cast<int>( j ), static_cast<int>( k ), +1.0f, +1.0f );
+					}
+				}
+			}
+		}
+		(void)fnx;
+		(void)fny;
+		(void)fnz;
+
+		std::filesystem::path outP( vdbPath );
+		if( outP.has_parent_path() ) {
+			std::error_code ec;
+			std::filesystem::create_directories( outP.parent_path(), ec );
+		}
+		openvdb::GridPtrVec grids{ carbon, temperature, reaction, velocity, gChemCH, gChemC2, gChemCO2 };
+		openvdb::io::File file( vdbPath );
+		file.write( grids );
+		file.close();
+
+		if( !Implementation::CanonicalizeOpenVDBFileIdentity( vdbPath, error ) ) {
+			return false;
+		}
+		std::ifstream in( vdbPath, std::ios::binary );
+		if( !in ) {
+			error = "ExportPremixedVDBFrame: failed to reopen " + vdbPath;
+			return false;
+		}
+		const RISECBOR64::Bytes bytes( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+		outSha256 = RISECBOR64::SHA256Hex( bytes );
+		return true;
+#endif
+	}
+
+	bool PremixedBurnerEngine::WritePremixedSequenceManifestV2(
+		const std::string& manifestPath,
+		const PremixedFuelKind fuel,
+		const double voxelSizeM,
+		const uint32_t fullNx,
+		const uint32_t fullNy,
+		const uint32_t fullNz,
+		const double frameStepSeconds,
+		const double referencePowerKw,
+		const std::vector<std::pair<std::string, std::string>>& relativeFramePathsAndSha256,
+		std::string& error )
+	{
+		using RISECBOR64::Value;
+		if( relativeFramePathsAndSha256.empty() || voxelSizeM <= 0.0 ||
+			fullNx < 2u || fullNy < 2u || fullNz < 2u || frameStepSeconds <= 0.0 ) {
+			error = "WritePremixedSequenceManifestV2: invalid manifest parameters";
+			return false;
+		}
+
+		const FireSimulationMethaneRecord* pFuelRecord = ( fuel == PremixedFuelKind::Propane )
+			? FireSimulationMethaneRecord::FindPhysicalFuelById( "propane" )
+			: &FireSimulationMethaneRecord::PhysicalV1();
+		if( !pFuelRecord ) pFuelRecord = &FireSimulationMethaneRecord::PhysicalV1();
+		const FireSimulationMethaneRecord& fuelRecord = *pFuelRecord;
+
+		RISECBOR64::Bytes buildBytes;
+		std::string buildId;
+		if( !Implementation::CurrentRendererBuildIdentity( buildBytes, buildId ) ) {
+			error = "WritePremixedSequenceManifestV2: failed to capture current renderer build identity";
+			return false;
+		}
+
+		const RISECBOR64::Bytes optics    = FireOpticsPreset::PredictiveV1().RecordBytes();
+		const RISECBOR64::Bytes thermo    = FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes();
+		const RISECBOR64::Bytes transport = FireSimulationTransportRecord::ForFuel( fuelRecord ).RecordBytes();
+		const RISECBOR64::Bytes opacity   = FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes();
+		const RISECBOR64::Bytes fuelBytes = fuelRecord.RecordBytes();
+
+		RISECBOR64::Bytes chemBytes;
+		if( !Implementation::FireSequenceManifest::BuildPremixedChemRecordV1( chemBytes, error ) ) {
+			return false;
+		}
+
+		const bool isMethaneFuel = ( fuelRecord.FuelId() == "methane" );
+		RISECBOR64::Bytes aerosolBytes;
+		const Value aerosolVal = Value::MapValue({
+			{ "carbon_phase", Value::MapValue({
+				{ "common_T_ref_K", Value::Float( fuelRecord.ReferenceTemperatureK() ) },
+				{ "interpolation", Value::String( "nasa9_piecewise_cp_hs" ) },
+				{ "phase", Value::String( "solid" ) },
+				{ "source_fuel_record_id", Value::String( fuelRecord.RecordId() ) },
+				{ "species_id", Value::String( "C(gr)" ) }
+			}) },
+			{ "condensable_stream", Value::MapValue({
+				{ "kind", Value::String( "none" ) },
+				{ "reason", Value::String( isMethaneFuel ? "methane_has_no_condensable_organic_stream" : "gaseous_fuel_has_no_condensable_organic_stream" ) }
+			}) },
+			{ "record_kind", Value::String( "fire-aerosol-thermochemistry-v1" ) },
+			{ "schema_version", Value::Unsigned( 1u ) },
+			{ "status", Value::String( isMethaneFuel ? "preview_methane_zero_yield" : "preview_gas_zero_condensable" ) },
+			{ "temperature_domain_K", Value::ArrayValue({
+				Value::Float( fuelRecord.TemperatureMinK() ),
+				Value::Float( fuelRecord.TemperatureMaxK() )
+			}) }
+		});
+		if( !RISECBOR64::Encode( aerosolVal, aerosolBytes, &error ) ) return false;
+
+		FireCase::AuthoredV1 caseAuthored;
+		caseAuthored.fuelRecordId = fuelRecord.RecordId();
+		caseAuthored.poolDiameterM = 0.065;
+		caseAuthored.heatReleaseRateKW = std::max( 0.1, referencePowerKw );
+		caseAuthored.envelope = { { 0.0, 1.0 } };
+		caseAuthored.durationS = std::max( frameStepSeconds, static_cast<double>( relativeFramePathsAndSha256.size() ) * frameStepSeconds );
+		caseAuthored.quality = "standard";
+		caseAuthored.numericDStarTier = 0.0;
+		caseAuthored.seed = 1234;
+		caseAuthored.outputFramesPerS = 1.0 / frameStepSeconds;
+		caseAuthored.plumeLaw = false;
+
+		std::vector<std::string> caseRefs = {
+			RISECBOR64::SHA256Hex( thermo ),
+			RISECBOR64::SHA256Hex( transport ),
+			RISECBOR64::SHA256Hex( opacity ),
+			RISECBOR64::SHA256Hex( optics ),
+			RISECBOR64::SHA256Hex( aerosolBytes ),
+			RISECBOR64::SHA256Hex( chemBytes ),
+			RISECBOR64::SHA256Hex( fuelBytes )
+		};
+		FireCase::RecordV1 caseRecord;
+		if( !FireCase::BuildMethaneV1( caseAuthored, fuelRecord, caseRefs, caseRecord, error ) ) {
+			return false;
+		}
+		const double qdotRefW = caseAuthored.heatReleaseRateKW * 1000.0;
+
+		auto makeChannel = [&]( const char* name, const char* type, const char* units,
+			const char* semantics, const std::vector<double>& bgVals ) -> Value {
+			Value::Values bg;
+			for( double v : bgVals ) bg.push_back( Value::Float( v ) );
+			const bool isVel = ( std::strcmp( name, "velocity" ) == 0 );
+			const double origin = isVel ? -voxelSizeM : 0.0;
+			const double lower = -0.5 * voxelSizeM;
+			return Value::MapValue({
+				{ "background_value", Value::ArrayValue( std::move( bg ) ) },
+				{ "core_face_bounds_m", Value::ArrayValue({
+					Value::Float( lower ), Value::Float( lower ), Value::Float( lower ),
+					Value::Float( ( static_cast<double>( fullNx ) - 0.5 ) * voxelSizeM ),
+					Value::Float( ( static_cast<double>( fullNy ) - 0.5 ) * voxelSizeM ),
+					Value::Float( ( static_cast<double>( fullNz ) - 0.5 ) * voxelSizeM )
+				}) },
+				{ "dimensions", Value::ArrayValue({
+					Value::Unsigned( static_cast<uint64_t>( fullNx ) + ( isVel ? 2u : 0u ) ),
+					Value::Unsigned( static_cast<uint64_t>( fullNy ) + ( isVel ? 2u : 0u ) ),
+					Value::Unsigned( static_cast<uint64_t>( fullNz ) + ( isVel ? 2u : 0u ) )
+				}) },
+				{ "name", Value::String( name ) },
+				{ "origin_m", Value::ArrayValue({ Value::Float( origin ), Value::Float( origin ), Value::Float( origin ) }) },
+				{ "temporal_semantics", Value::String( semantics ) },
+				{ "units", Value::String( units ) },
+				{ "value_type", Value::String( type ) },
+				{ "voxel_size_m", Value::ArrayValue({ Value::Float( voxelSizeM ), Value::Float( voxelSizeM ), Value::Float( voxelSizeM ) }) }
+			});
+		};
+
+		Value::Values channels = {
+			makeChannel( "carbon",      "float32",      "g/m3", "frozen_material_advection", { 0.0 } ),
+			makeChannel( "temperature", "float32",      "K",    "frozen_material_advection", { fuelRecord.ReferenceTemperatureK() } ),
+			makeChannel( "reaction",    "float32",      "W/m3", "derived_eulerian_source",   { 0.0 } ),
+			makeChannel( "velocity",    "vec3_float32", "m/s",  "frozen_material_advection", { 0.0, 0.0, 0.0 } ),
+			makeChannel( "chem_CH",     "float32",      "W/m3", "derived_eulerian_source",   { 0.0 } ),
+			makeChannel( "chem_C2",     "float32",      "W/m3", "derived_eulerian_source",   { 0.0 } ),
+			makeChannel( "chem_CO2",    "float32",      "W/m3", "derived_eulerian_source",   { 0.0 } )
+		};
+
+		Value::Values frames;
+		frames.reserve( relativeFramePathsAndSha256.size() );
+		for( std::size_t idx = 0u; idx < relativeFramePathsAndSha256.size(); ++idx ) {
+			frames.push_back( Value::MapValue({
+				{ "index", Value::Unsigned( static_cast<uint64_t>( idx ) ) },
+				{ "path", Value::String( relativeFramePathsAndSha256[idx].first ) },
+				{ "sha256", Value::String( relativeFramePathsAndSha256[idx].second ) }
+			}) );
+		}
+
+		// Center X,Y around 0 and align Z bottom face at z = 0 in scene meters
+		const double transX = -0.5 * static_cast<double>( fullNx - 1u ) * voxelSizeM;
+		const double transY = -0.5 * static_cast<double>( fullNy - 1u ) * voxelSizeM;
+		const double transZ =  0.5 * voxelSizeM;
+
+		const Value payload = Value::MapValue({
+			{ "aerosol_thermochemistry_record", Value::BytesValue( aerosolBytes ) },
+			{ "aerosol_thermochemistry_record_id", Value::String( RISECBOR64::SHA256Hex( aerosolBytes ) ) },
+			{ "case_record", Value::BytesValue( caseRecord.envelopeBytes ) },
+			{ "case_record_id", Value::String( caseRecord.caseRecordId ) },
+			{ "channels", Value::ArrayValue( std::move( channels ) ) },
+			{ "chem_record", Value::BytesValue( chemBytes ) },
+			{ "chem_record_id", Value::String( RISECBOR64::SHA256Hex( chemBytes ) ) },
+			{ "end_policy", Value::String( "hold" ) },
+			{ "first_frame_index", Value::Unsigned( 0u ) },
+			{ "frame_count", Value::Unsigned( static_cast<uint64_t>( relativeFramePathsAndSha256.size() ) ) },
+			{ "frame_encoding", Value::String( "openvdb-v1" ) },
+			{ "frames", Value::ArrayValue( std::move( frames ) ) },
+			{ "fuel_record", Value::BytesValue( fuelBytes ) },
+			{ "fuel_record_id", Value::String( RISECBOR64::SHA256Hex( fuelBytes ) ) },
+			{ "gas_opacity_record", Value::BytesValue( opacity ) },
+			{ "gas_opacity_record_id", Value::String( RISECBOR64::SHA256Hex( opacity ) ) },
+			{ "gas_thermochemistry_record", Value::BytesValue( thermo ) },
+			{ "gas_thermochemistry_record_id", Value::String( RISECBOR64::SHA256Hex( thermo ) ) },
+			{ "gate_evidence_ids", Value::ArrayValue({}) },
+			{ "last_frame_index", Value::Unsigned( static_cast<uint64_t>( relativeFramePathsAndSha256.size() - 1u ) ) },
+			{ "optical_record", Value::BytesValue( optics ) },
+			{ "optical_record_id", Value::String( RISECBOR64::SHA256Hex( optics ) ) },
+			{ "outside_halo_policy", Value::String( "reject_outside_declared_halo" ) },
+			{ "physical_mapping", Value::String( "absolute_si" ) },
+			{ "producer_build_id", Value::String( buildId ) },
+			{ "producer_build_v1", Value::BytesValue( buildBytes ) },
+			{ "producer_reason_codes", Value::ArrayValue({
+				Value::String( "premixed_chem_closure_preview" ),
+				Value::String( "premixed_kinetics_preview" ),
+				Value::String( "premixed_venturi_preview" )
+			}) },
+			{ "qdot_ref_W", Value::Float( qdotRefW ) },
+			{ "scene_translation_m", Value::ArrayValue({ Value::Float( transX ), Value::Float( transY ), Value::Float( transZ ) }) },
+			{ "scene_unit_meters", Value::Float( 1.0 ) },
+			{ "schema_version", Value::Unsigned( 2u ) },
+			{ "source_kind", Value::String( "rise_simulation" ) },
+			{ "source_qualification", Value::String( "preview_only" ) },
+			{ "temperature_domain_K", Value::ArrayValue({
+				Value::Float( fuelRecord.TemperatureMinK() ),
+				Value::Float( fuelRecord.TemperatureMaxK() )
+			}) },
+			{ "time_map", Value::MapValue({
+				{ "alpha", Value::Float( 1.0 ) },
+				{ "delta_t_frame", Value::Float( frameStepSeconds ) },
+				{ "i0", Value::Unsigned( 0u ) },
+				{ "t0", Value::Float( 0.0 ) },
+				{ "t_scene_0", Value::Float( 0.0 ) }
+			}) },
+			{ "transport_closure_record", Value::BytesValue( transport ) },
+			{ "transport_closure_record_id", Value::String( RISECBOR64::SHA256Hex( transport ) ) },
+			{ "velocity_halo_width_m", Value::Float( voxelSizeM ) }
+		});
+
+		RISECBOR64::Bytes payloadBytes;
+		if( !RISECBOR64::Encode( payload, payloadBytes, &error ) ) return false;
+		const std::string seqId = RISECBOR64::SHA256Hex( payloadBytes );
+		const Value envelope = Value::MapValue({
+			{ "payload", payload },
+			{ "sequence_id", Value::String( seqId ) }
+		});
+		RISECBOR64::Bytes envBytes;
+		if( !RISECBOR64::Encode( envelope, envBytes, &error ) ) return false;
+
+		std::filesystem::path mp( manifestPath );
+		if( mp.has_parent_path() ) {
+			std::error_code ec;
+			std::filesystem::create_directories( mp.parent_path(), ec );
+		}
+		std::ofstream os( manifestPath, std::ios::binary | std::ios::trunc );
+		if( !os ) {
+			error = "WritePremixedSequenceManifestV2: cannot write " + manifestPath;
+			return false;
+		}
+		os.write( reinterpret_cast<const char*>( envBytes.data() ), static_cast<std::streamsize>( envBytes.size() ) );
+		if( !os.good() ) {
+			error = "WritePremixedSequenceManifestV2: write error on " + manifestPath;
+			return false;
+		}
+		return true;
+	}
+
 	// ---- RISE::Simulation::ISimulationSolver wrapper for "fire.premixed" ----
 
 	namespace Simulation
@@ -1919,24 +2679,71 @@ namespace RISE
 					m_configured = false;
 
 					std::string fuelStr = "methane";
-					double phi = 1.6;
-					double dx = 0.0005;
-					double vel = 1.2;
-					uint32_t nxy = 64u, nz = 128u;
+					std::string geomMode = "domestic_crown";
+					double valveThrottle = 0.60;
+					double airShutter = 0.70;
+					double supplyPressurePa = 0.0;   // 0 = use fuel domestic default (1740 CH4 / 2740 C3H8)
+					double orificeDiameterMm = 0.0;  // 0 = use fuel domestic default (1.40 CH4 / 1.00 C3H8)
+					uint32_t portCount = 24u;
+					double crownDiameterMm = 65.0;
+					double potHeightMm = 0.0;        // 0 = free-burning crown (no pot underside)
+					double dxMm = 0.50;
+					double phiOverride = 0.0;        // 0 = use Venturi operating point
+					double velOverride = 0.0;        // 0 = use Venturi operating point
+					uint32_t nxy = 128u, nz = 192u;
 					if( parameters.GetType() == RISECBOR64::Value::Type::Map ) {
 						for( const auto& kv : parameters.GetMap() ) {
 							const std::string& key = kv.first;
 							if( key == "fuel" && kv.second.GetType() == RISECBOR64::Value::Type::Text ) fuelStr = kv.second.GetText();
-							else if( key == "phi_primary" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) phi = kv.second.GetFloat();
-							else if( key == "dx_m" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) dx = kv.second.GetFloat();
-							else if( key == "slot_velocity_m_per_s" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) vel = kv.second.GetFloat();
+							else if( key == "geometry_mode" && kv.second.GetType() == RISECBOR64::Value::Type::Text ) geomMode = kv.second.GetText();
+							else if( key == "valve_throttle" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) valveThrottle = kv.second.GetFloat();
+							else if( key == "air_shutter" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) airShutter = kv.second.GetFloat();
+							else if( key == "supply_pressure_pa" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) supplyPressurePa = kv.second.GetFloat();
+							else if( key == "orifice_diameter_mm" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) orificeDiameterMm = kv.second.GetFloat();
+							else if( key == "port_count" && kv.second.GetType() == RISECBOR64::Value::Type::UnsignedInteger ) portCount = static_cast<uint32_t>( kv.second.GetIntegerArgument() );
+							else if( key == "crown_diameter_mm" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) crownDiameterMm = kv.second.GetFloat();
+							else if( key == "pot_height_mm" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) potHeightMm = kv.second.GetFloat();
+							else if( key == "dx_mm" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) dxMm = kv.second.GetFloat();
+							else if( key == "dx_m" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) dxMm = kv.second.GetFloat() * 1e3;
+							else if( key == "phi_primary" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) phiOverride = kv.second.GetFloat();
+							else if( key == "port_velocity_m_per_s" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) velOverride = kv.second.GetFloat();
+							else if( key == "slot_velocity_m_per_s" && kv.second.GetType() == RISECBOR64::Value::Type::Float64 ) velOverride = kv.second.GetFloat();
 							else if( key == "nxy" && kv.second.GetType() == RISECBOR64::Value::Type::UnsignedInteger ) nxy = static_cast<uint32_t>( kv.second.GetIntegerArgument() );
 							else if( key == "nz" && kv.second.GetType() == RISECBOR64::Value::Type::UnsignedInteger ) nz = static_cast<uint32_t>( kv.second.GetIntegerArgument() );
 						}
 					}
 
 					const PremixedFuelKind fk = ( fuelStr == "propane" ) ? PremixedFuelKind::Propane : PremixedFuelKind::Methane;
-					PremixedBurnerEngine::BuildSingleSlotCase( fk, phi, vel, dx, nxy, nz, 0.0, 450.0, m_cfg, m_grid, m_initState );
+					const double dxM = std::max( 0.0001, dxMm * 1e-3 );
+					if( geomMode == "single_slot" ) {
+						const double usePhi = ( phiOverride > 0.0 ) ? phiOverride : 1.60;
+						const double useVel = ( velOverride > 0.0 ) ? velOverride : 1.00;
+						PremixedBurnerEngine::BuildSingleSlotCase( fk, usePhi, useVel, dxM, std::min( nxy, 128u ), std::min( nz, 256u ), 0.0, 450.0, m_cfg, m_grid, m_initState );
+					} else if( geomMode == "lai_bunsen" ) {
+						const double usePhi = ( phiOverride > 0.0 ) ? phiOverride : 1.25;
+						PremixedBurnerEngine::BuildLaiBunsenCase( fk, usePhi, 0.50, dxM, nxy, nz, m_cfg, m_grid, m_initState );
+					} else {
+						PremixedDomesticCrownParams cp;
+						cp.fuel = fk;
+						cp.venturiInputs = PremixedVenturiInputs::DomesticDefaults( fk );
+						cp.venturiInputs.valveThrottle = valveThrottle;
+						cp.venturiInputs.airShutterOpenFraction = airShutter;
+						if( supplyPressurePa > 0.0 ) cp.venturiInputs.supplyPressurePa = supplyPressurePa;
+						if( orificeDiameterMm > 0.0 ) cp.venturiInputs.orificeDiameterMm = orificeDiameterMm;
+						cp.useVenturiModel = ( phiOverride <= 0.0 && velOverride <= 0.0 );
+						if( phiOverride > 0.0 ) cp.overridePhi = phiOverride;
+						if( velOverride > 0.0 ) cp.overridePortVelocityMPerS = velOverride;
+						cp.totalPorts = portCount;
+						cp.crownDiameterMm = crownDiameterMm;
+						cp.capDiameterMm = crownDiameterMm + 3.0;
+						cp.plenumInnerDiameterMm = std::max( 20.0, crownDiameterMm - 7.0 );
+						cp.enablePotUnderside = ( potHeightMm > 0.0 );
+						if( potHeightMm > 0.0 ) cp.potBottomZMm = potHeightMm;
+						cp.dx = dxM;
+						cp.nxy = nxy;
+						cp.nz = nz;
+						PremixedBurnerEngine::BuildDomesticCrownCase( cp, m_cfg, m_grid, m_initState );
+					}
 
 					description = SolverDescription();
 					description.solverId = PremixedBurnerSolverId;
@@ -2105,6 +2912,64 @@ namespace RISE
 				error );
 			if( ok ) registered = true;
 			return ok;
+		}
+
+		const ParameterSchema& PremixedBurnerParameterSchema()
+		{
+			static const ParameterSchema schema = []() {
+				ParameterSchema s;
+				s.solverId = PremixedBurnerSolverId;
+				s.summary = "3D cut-cell low-Mach premixed / partially-premixed gas burner simulation (Methane / Propane) "
+				            "with analytic Venturi air-shutter model, 4-step reduced kinetics, dynamic flame thickening, "
+				            "and spectral CH*/C2*/CO2* chemiluminescence output (schema_version 2, preview_only).";
+
+				auto addReal = [&]( const char* name, const char* def, double lo, double hi, const char* units, const char* doc ) {
+					SchemaParameter p;
+					p.name = name; p.type = SchemaType::Real; p.defaultText = def;
+					p.hasRange = true; p.minimum = lo; p.maximum = hi;
+					p.units = units; p.doc = doc;
+					s.parameters.push_back( std::move( p ) );
+				};
+				auto addCount = [&]( const char* name, const char* def, double lo, double hi, const char* units, const char* doc ) {
+					SchemaParameter p;
+					p.name = name; p.type = SchemaType::Count; p.defaultText = def;
+					p.hasRange = true; p.minimum = lo; p.maximum = hi;
+					p.units = units; p.doc = doc;
+					s.parameters.push_back( std::move( p ) );
+				};
+				auto addEnum = [&]( const char* name, const char* def, std::vector<std::string> vals, const char* doc ) {
+					SchemaParameter p;
+					p.name = name; p.type = SchemaType::Enum; p.defaultText = def;
+					p.values = std::move( vals ); p.doc = doc;
+					s.parameters.push_back( std::move( p ) );
+				};
+
+				addEnum( "fuel", "methane", { "methane", "propane" }, "Premixed fuel gas species (natural gas CH4 or LPG C3H8)" );
+				addEnum( "geometry_mode", "domestic_crown", { "domestic_crown", "single_slot", "lai_bunsen" },
+					"Cut-cell burner geometry preset (24-port stove crown, isolated slot, or 14.5 mm Lai Bunsen)" );
+				addReal( "valve_throttle", "0.6", 0.1, 1.0, "", "Burner knob valve throttle (scales fuel flow linearly across 4:1 turndown)" );
+				addReal( "air_shutter", "0.7", 0.15, 1.0, "", "Venturi primary air-shutter open fraction (0.7 nominal domestic blue flame)" );
+				addReal( "supply_pressure_pa", "0.0", 0.0, 10000.0, "Pa", "Supply manifold gauge pressure (0 = fuel default: 1740 Pa CH4, 2740 Pa C3H8)" );
+				addReal( "orifice_diameter_mm", "0.0", 0.0, 5.0, "mm", "Brass injector spud orifice diameter (0 = fuel default: 1.40 mm CH4, 1.00 mm C3H8)" );
+				addCount( "port_count", "24", 4, 64, "", "Total burner crown radial flame ports (rounded up to multiple of 4 for quarter symmetry)" );
+				addReal( "crown_diameter_mm", "65.0", 25.0, 150.0, "mm", "Outer cast-iron burner crown diameter" );
+				addReal( "pot_height_mm", "0.0", 0.0, 120.0, "mm", "Optional isothermal pot underside height above deck (0 = free-burning crown)" );
+				addReal( "dx_mm", "0.5", 0.1, 2.0, "mm", "Uniform Cartesian cell spacing" );
+				addCount( "nxy", "128", 32, 256, "", "Quarter-domain horizontal resolution (mirrors 2x to full 360 crown)" );
+				addCount( "nz", "192", 32, 384, "", "Vertical grid resolution" );
+				addReal( "phi_primary", "0.0", 0.0, 3.0, "", "Optional direct primary equivalence ratio override (0 = derive from Venturi)" );
+				addReal( "port_velocity_m_per_s", "0.0", 0.0, 10.0, "m/s", "Optional direct port exit velocity override (0 = derive from Venturi)" );
+				addReal( "duration_s", "0.25", 0.001, 10.0, "s", "Simulated physical burn duration" );
+				addReal( "frames_per_s", "60.0", 1.0, 240.0, "Hz", "Exported OpenVDB fire sequence frame rate" );
+
+				SchemaOutput vol;
+				vol.name = "volume";
+				vol.codec = "fire.sequence.v2";
+				vol.doc = "Sealed schema_version=2 premixed fire sequence (temperature, carbon=0, reaction, velocity, chem_CH, chem_C2, chem_CO2)";
+				s.outputs.push_back( std::move( vol ) );
+				return s;
+			}();
+			return schema;
 		}
 	}
 }
