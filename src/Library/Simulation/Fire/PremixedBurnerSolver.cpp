@@ -2507,6 +2507,7 @@ namespace RISE
 		caseAuthored.numericDStarTier = 0.0;
 		caseAuthored.seed = 1234;
 		caseAuthored.outputFramesPerS = 1.0 / frameStepSeconds;
+		const double exactFrameStepS = 1.0 / caseAuthored.outputFramesPerS;
 		caseAuthored.plumeLaw = false;
 
 		std::vector<std::string> caseRefs = {
@@ -2622,7 +2623,7 @@ namespace RISE
 			}) },
 			{ "time_map", Value::MapValue({
 				{ "alpha", Value::Float( 1.0 ) },
-				{ "delta_t_frame", Value::Float( frameStepSeconds ) },
+				{ "delta_t_frame", Value::Float( exactFrameStepS ) },
 				{ "i0", Value::Unsigned( 0u ) },
 				{ "t0", Value::Float( 0.0 ) },
 				{ "t_scene_0", Value::Float( 0.0 ) }
