@@ -8,3 +8,5 @@ native/*.dylib
 native/*.lib
 native/*.exp
 native/*.pdb
+native/_out/
+native/runtime_dlls/

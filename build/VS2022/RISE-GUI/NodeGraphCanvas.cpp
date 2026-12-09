@@ -765,7 +765,7 @@ private:
         connect(m_categoryCombo, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged),
                 this, [this](int) { reloadKeywords(); });
         connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString&) { applyFilter(); });
-        connect(m_showLegacyCheck, &QCheckBox::stateChanged, this, [this](int) { applyFilter(); });
+        connect(m_showLegacyCheck, &QCheckBox::toggled, this, [this](bool) { applyFilter(); });
         connect(m_keywordList, &QListWidget::itemActivated, this, [this](QListWidgetItem* item) {
             selectKeyword(item->data(Qt::UserRole).toString());
         });

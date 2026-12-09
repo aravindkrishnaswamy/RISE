@@ -242,7 +242,7 @@ bool TriangleMeshLoader3DS::GetFaces( IndexTriangleListType& vec, unsigned int o
 	unsigned char countBytes[2];
 	if( !pBuffer->getBytes( countBytes, sizeof(countBytes) ) ) return false;
 	const auto count = DecodeLittleEndian<unsigned short, std::uint16_t>( countBytes );
-	if( size - 2 < count * 8 ) return false;
+	if( size - 2 < static_cast<unsigned int>(count) * 8u ) return false;
 	vec.reserve( count );
 	for( unsigned int i = 0; i < count; ++i ) {
 		unsigned char record[8];
