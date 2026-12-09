@@ -576,6 +576,9 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\RISECBOR64.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireOptics.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSimulationRecords.cpp" />
+    <ClCompile Include="..\..\..\src\Library\Utilities\PremixedChemistryRecords.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionTables.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionComputeUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionAdvection.cpp">
@@ -600,6 +603,9 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionAdvectionUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSequence.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
@@ -1354,9 +1360,11 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireProductionForce.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireOptics.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSimulationRecords.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\PremixedChemistryRecords.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireFastMode.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunFrames.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunDriver.h" />

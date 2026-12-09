@@ -294,6 +294,9 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSimulationRecords.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Utilities\PremixedChemistryRecords.cpp">
+      <Filter>Utilities</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionTables.cpp">
       <Filter>Utilities</Filter>
     </ClCompile>
@@ -328,6 +331,9 @@
       <Filter>Utilities</Filter>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.cpp">
+      <Filter>Simulation\Fire</Filter>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
@@ -1836,6 +1842,9 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSimulationRecords.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\PremixedChemistryRecords.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Utilities\FireFastMode.h">
       <Filter>Utilities</Filter>
     </ClInclude>
@@ -1864,6 +1873,9 @@
       <Filter>Utilities</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.h">

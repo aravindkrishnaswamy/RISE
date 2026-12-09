@@ -352,6 +352,7 @@ foreach(test_src ${TEST_SOURCES})
 	if(test_name STREQUAL "FireProductionCalibrationTest" OR
 	   test_name STREQUAL "FireSequenceTest" OR
 	   test_name STREQUAL "FireOpticsPresetTest" OR
+	   test_name STREQUAL "PremixedFlame1DTest" OR
 	   test_name STREQUAL "HyLIoSGeometrySumTest" OR
 	   test_name STREQUAL "HyLIoSParticleGeometrySuiteTest" OR
 	   test_name STREQUAL "HyLIoSAdjointAndSourceSuiteTest" OR

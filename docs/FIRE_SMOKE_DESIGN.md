@@ -59,14 +59,23 @@ f_v≈10⁻⁵ can reach ~9 % loading and are outside this arc's one-fluid momen
 model even though their optics remain useful renderer fixtures. §3.2 makes an
 exceedance a hard predictive error; Phase D owns two-way aerosol momentum.
 
-**Non-goals (this arc):**
+**Non-goals (this diffusion-flame arc — `fire.methane` v5):**
 - Premixed-combustion engineering (engines, detonation). Premixed chemistry
-  appears only insofar as it explains blue chemiluminescent flames, which we
-  model radiometrically, not kinetically.
-- Detailed chemical kinetics (GRI-Mech-class mechanisms). The design adopts
-  the mixing-limited fast-chemistry closure (§3.1). Consequence, stated
-  honestly: finite-rate phenomena — liftoff, local extinction beyond the
-  simple ignition criterion of §3.3, blow-off — are out of regime.
+  appears in the `fire.methane` diffusion-flame arc only insofar as it explains
+  blue chemiluminescent flames, which are modeled radiometrically rather than
+  kinetically. **Amendment (2026-12-09):** Atmospheric/forced-air premixed and
+  partially-premixed gas burner stoves (finite-rate 4-step reduced kinetics with
+  $\text{H}_2$, cut-cell solid burner geometry, and opt-in `schema_version = 2`
+  spectral chemiluminescence) are now pursued as a separate, opt-in solver arc
+  (`fire.premixed`) documented in
+  [PREMIXED_BURNER_SOLVER_DESIGN.md](PREMIXED_BURNER_SOLVER_DESIGN.md), leaving
+  all `fire.methane` v5 records, cache keys, checkpoints, and `schema_version = 1`
+  sequences bit-for-bit untouched.
+- Detailed chemical kinetics (GRI-Mech-class mechanisms). The `fire.methane`
+  design adopts the mixing-limited fast-chemistry closure (§3.1). Consequence,
+  stated honestly: finite-rate phenomena — liftoff, local extinction beyond the
+  simple ignition criterion of §3.3, blow-off — are out of regime for
+  `fire.methane` (handled by `fire.premixed` for premixed burner stoves).
 - Solid-phase spread prediction (char, ignition, fire-safety engineering).
   Pyrolysis appears only as a boundary condition / source term.
 - Wind/cross-flow. Quiescent ambient only for this arc; co-flow BCs are a

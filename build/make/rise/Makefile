@@ -237,6 +237,7 @@ librise : $(LIBRISE_A)
 # rebuilds them; dry runs leave the record alone (but see the stamp rule for
 # -t), and `clean` deletes it.
 FIRE_ADJACENT_STRICT_SRCS = Utilities/FireOptics.cpp Utilities/FireSimulationRecords.cpp \
+	Utilities/PremixedChemistryRecords.cpp \
 	Utilities/FireProductionTables.cpp Utilities/FireSequence.cpp Utilities/FireSequenceCache.cpp \
 	Simulation/Fire/FireParameterSchema.cpp
 FIRE_ADJACENT_STRICT_OBJS = $(addprefix $(PATHLIBRARY), $(FIRE_ADJACENT_STRICT_SRCS:.cpp=.o))
@@ -291,7 +292,7 @@ TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/Utilities/, \
 	OslNoise.o OslVoronoi.o OslColor.o OslMath.o OslVector.o OslShaderNodes.o)
 # M2 track B: the fire run driver moved out of tests/FireSequenceTest.cpp.
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Fire/, \
-	FireCondensableStream.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
+	FireCondensableStream.o PremixedChemistry.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
 # M3a: the cloth solver (strict IEEE arithmetic for reproducible checkpoints and evidence).
 TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Cloth/, \
 	ClothMaterial.o ClothLinearAlgebra.o ClothModel.o ClothParallel.o ClothContact.o ClothValidation.o ClothSolver.o)
@@ -491,6 +492,10 @@ $(PATHTESTS)FireSequenceTest.o : $(PATHTESTS)FireSequenceTest.cpp
 $(PATHTESTS)FireOpticsPresetTest.o : $(PATHTESTS)FireOpticsPresetTest.cpp $(TEST_MODE_STAMP)
 	@echo "Compiling (strict fire optics mirror): $<"
 	@$(CXX) $(TEST_CPPFLAGS) $(filter-out -ffast-math,$(TEST_CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+
+$(PATHTESTS)PremixedFlame1DTest.o : $(PATHTESTS)PremixedFlame1DTest.cpp $(TEST_MODE_STAMP)
+	@echo "Compiling (strict premixed 1D test): $<"
+	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedFlame1DTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedFlame1DTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
 # The internal geometry-sum regression includes its strict implementation TU.
 $(PATHTESTS)HyLIoSGeometrySumTest.o : $(PATHTESTS)HyLIoSGeometrySumTest.cpp $(TEST_MODE_STAMP)
@@ -711,6 +716,9 @@ $(PATHLIBRARY)Utilities/FireProductionForceMac.o : $(PATHLIBRARY)Utilities/FireP
 # so its accepted states and frames stay byte-identical.
 $(PATHLIBRARY)Simulation/Fire/FireCondensableStream.o : $(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp
 	@echo "Compiling (strict fire driver): $<"
+	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.o : $(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp
+	@echo "Compiling (strict premixed fire): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 $(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.o : $(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp
 	@echo "Compiling (strict fire driver): $<"

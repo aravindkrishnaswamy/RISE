@@ -88,6 +88,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/RISECBOR64.cpp				\
 	$(PATHLIBRARY)Utilities/FireOptics.cpp				\
 	$(PATHLIBRARY)Utilities/FireSimulationRecords.cpp		\
+	$(PATHLIBRARY)Utilities/PremixedChemistryRecords.cpp		\
 	$(PATHLIBRARY)Utilities/FireProductionTables.cpp		\
 	$(PATHLIBRARY)Utilities/FireProductionAdvection.cpp	\
 	$(PATHLIBRARY)Utilities/FireProductionProjection.cpp	\
@@ -97,6 +98,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Utilities/FireCase.cpp			\
 	$(PATHLIBRARY)Utilities/FireSequence.cpp			\
 	$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp	\
+	$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunFrames.cpp		\
 	$(PATHLIBRARY)Simulation/Fire/FireRunDriver.cpp		\
