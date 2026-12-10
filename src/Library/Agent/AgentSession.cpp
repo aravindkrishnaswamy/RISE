@@ -821,23 +821,40 @@ namespace RISE
 		                                                              std::size_t* outNonChunkBytes )
 		{
 			std::vector<AgentDocChunk> out;
-			std::size_t chunkBytes = 0;
+			std::string lead;            // non-chunk bytes waiting for the next chunk
+			std::size_t nonChunk = 0;
 			const RISE::Cst::Document doc = RISE::Cst::ParseToCst( text );
 			const int n = RISE::Cst::DocItemCount( doc );
 			for( int i = 0; i < n; ++i ) {
 				const RISE::Cst::NodeRef item =
 					RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
-				if( !item || item->kind != RISE::Cst::NodeKind::Chunk ) continue;
+				if( !item ) continue;
+				const std::string bytes = RISE::Cst::SerializeNode( item );
+				if( item->kind != RISE::Cst::NodeKind::Chunk ) {
+					lead += bytes;
+					nonChunk += bytes.size();
+					continue;
+				}
 				AgentDocChunk c;
 				c.keyword = item->role;
 				const std::string path = RISE::Cst::ChunkNamePath( item );   // "keyword/name" or ""
 				if( path.size() > c.keyword.size() + 1 ) c.name = path.substr( c.keyword.size() + 1 );
-				c.text  = RISE::Cst::SerializeNode( item );
+				c.leadBytes = lead.size();
+				c.text  = lead + bytes;
 				c.bytes = c.text.size();
-				chunkBytes += c.bytes;
+				c.index = out.size();
+				lead.clear();
 				out.push_back( std::move( c ) );
 			}
-			if( outNonChunkBytes ) *outNonChunkBytes = text.size() >= chunkBytes ? text.size() - chunkBytes : 0;
+			if( !lead.empty() ) {                         // trailing non-chunk bytes: the tail piece
+				AgentDocChunk t;
+				t.leadBytes = lead.size();
+				t.text  = lead;
+				t.bytes = t.text.size();
+				t.index = out.size();
+				out.push_back( std::move( t ) );
+			}
+			if( outNonChunkBytes ) *outNonChunkBytes = nonChunk;
 			return out;
 		}
 

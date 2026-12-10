@@ -538,9 +538,9 @@ namespace RISE
 			//! generates it and AgentViewModeRenderTest pins every mode name).
 			struct CompactToolDoc { const char* tool; const char* text; };
 			const CompactToolDoc kCompactToolDocs[] = {
-				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head. Large scenes: 'outline' lists chunks; 'chunks'/'kinds' return only those; a bare read over 48 KB returns the outline (truncated:true)." },
+				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head. Over 32 KB: outline page 1 (truncated:true); page text via offset+next, or pick kinds/chunks." },
 				{ "read_schema", "Read chunk JSON Schemas. 'keywords' (array, max 24) fetches several in one call, positionally aligned; 'keyword' fetches one; 'category' lists kinds cheaply; no arguments returns the whole grammar (large). Stateless; the schema is exactly what the parser accepts." },
-				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill ('section' = one ## heading slug; a skill over 40 KB returns its section index). Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
+				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill ('section' = one ## heading slug; a skill over 32 KB returns its section index). Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
 				{ "validate", "Validate a scene with no side effects; returns diagnostics {severity,code,message,offset,length}. No arguments checks the CURRENT scene (the normal post-edit check; do not re-send it). 'text' checks a candidate statelessly. Empty diagnostics is not a load guarantee (the header is not checked). A staged edit is not yet in the head." },
 				{ "propose_patch", "Set one parameter on one named entity. status: applied, rejected, diagnosed (document changed but re-derive complained: treat as failure), conflict (stale baseHeadVersion: re-read) or staged (queued for approval). Unnamed singletons (camera, film): empty target, pass `kind`. Repeatable params need `occurrence`." },
 				{ "propose_patches", "Apply many parameter edits in one call, in order, best-effort: a rejected element does not stop the rest. Each results[i] has propose_patch's shape. baseHeadVersion is checked against the first element only; a stale one conflicts the whole batch. A diagnosed element IS in the document: do not resubmit it." },
@@ -589,9 +589,12 @@ namespace RISE
 				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
 				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
 				{ "read_skill.section", "OPTIONAL ## heading slug: fetch just that section (see the section index of a large skill)." },
-				{ "read_document.outline", "OPTIONAL: list chunks as {keyword,name,bytes} instead of text. Combine with kinds; not with chunks." },
+				{ "read_document.outline", "OPTIONAL: list pieces as {index,keyword,name,bytes} instead of text. Takes kinds/chunks/offset too." },
 				{ "read_document.chunks", "OPTIONAL chunk names (or keyword/name): return only those chunks' text." },
-				{ "read_document.kinds", "OPTIONAL chunk keywords: return every chunk of those kinds." },
+				{ "read_document.kinds", "OPTIONAL chunk keywords (e.g. film): return every chunk of those kinds." },
+				{ "read_document.offset", "OPTIONAL first piece to return; pass back next.offset from the previous page." },
+				{ "read_document.limit", "OPTIONAL maximum pieces per page (default: as many as fit)." },
+				{ "read_document.byteOffset", "OPTIONAL byte position in the piece at offset (continue a sliced piece): next.byteOffset." },
 				{ "validate.text", "OPTIONAL candidate scene text to validate INSTEAD of the current scene. Omit to check the current one." },
 				{ "propose_patch.target", "Entity NAME to edit. Empty for an unnamed singleton (camera, film, rasterizer): pass `kind`. Not a chunk keyword." },
 				{ "propose_patch.occurrence", "OPTIONAL 0-based index of the line to edit when `param` repeats (joint, part), in document order." },
@@ -705,9 +708,12 @@ namespace RISE
 
 				// read_document
 				JsonValue rdProps = JsonValue::MakeObject();
-				rdProps.set( "outline", BoolProp( "OPTIONAL, default false: return the chunk outline {keyword,name,bytes} per chunk instead of the text. Combine with 'kinds' to list a subset; not with 'chunks'." ) );
-				rdProps.set( "chunks", StringArrayProp( "OPTIONAL chunk NAMES (or \"keyword/name\"): return only those chunks' verbatim text, each with its keyword, name and bytes. Names that match nothing come back in 'unmatched'." ) );
-				rdProps.set( "kinds", StringArrayProp( "OPTIONAL chunk keywords (e.g. \"standard_object\"): return every chunk of those kinds. Combined with 'chunks' it selects named chunks of those kinds only." ) );
+				rdProps.set( "outline", BoolProp( "OPTIONAL, default false: list the pieces as {index,keyword,name,bytes} instead of returning text. Takes kinds/chunks/offset/limit too." ) );
+				rdProps.set( "chunks", StringArrayProp( "OPTIONAL chunk NAMES (or \"keyword/name\"): return only those chunks' verbatim text. Names that match nothing come back in 'unmatched'." ) );
+				rdProps.set( "offset", NumberProp( "OPTIONAL index of the first piece (of the selection) to return; pass back next.offset from the previous page." ) );
+				rdProps.set( "limit", NumberProp( "OPTIONAL maximum number of pieces in this page (default: as many as fit)." ) );
+				rdProps.set( "byteOffset", NumberProp( "OPTIONAL byte position inside the piece at `offset`, to continue a sliced piece; pass back next.byteOffset." ) );
+				rdProps.set( "kinds", StringArrayProp( "OPTIONAL chunk keywords (e.g. \"standard_object\", \"film\"): return every chunk of those kinds. With 'chunks', only named ones of those kinds." ) );
 				tools.push_back( MakeTool( "read_document",
 					"Read the current scene head as canonical .RISEscene text, plus its "
 					"optimistic-concurrency headVersion {uuid,revision}. Works with NO scene "
@@ -716,9 +722,11 @@ namespace RISE
 					"baseHeadVersion on any of the 6 mutating tools "
 					"(propose_patch/propose_patches/insert_chunk/insert_chunks/remove_chunk/remove_chunks) "
 					"to guard against editing a stale head. A large scene does not have to come back "
-					"whole: 'outline' lists every chunk as {keyword,name,bytes}; 'chunks' (names) and "
-					"'kinds' (chunk keywords) return only those chunks' text. On external MCP sessions "
-					"a bare read of a document over 48 KB returns the outline with truncated:true.",
+					"whole: the document is a list of pieces (a chunk plus the comments/blank lines before it); "
+					"'outline' lists them as {index,keyword,name,bytes}; 'chunks' (names), 'kinds' (chunk keywords) "
+					"and 'offset' return text, in pages that end with next:{offset,byteOffset} until the whole "
+					"document has been read (a piece bigger than a page comes in slices). On external MCP "
+					"sessions a bare read over 32 KB returns outline page 1 with truncated:true.",
 					ObjectProp( "", rdProps, std::vector<std::string>() ) ) );
 
 				// read_schema
@@ -742,7 +750,7 @@ namespace RISE
 				{
 					JsonValue props = JsonValue::MakeObject();
 					props.set( "name", StringProp( "OPTIONAL bare skill name (no '/', '\\\\', or \"..\"). Omit for the INDEX of all available skills ({name,title,hook} each); a name fetches that skill's full markdown." ) );
-					props.set( "section", StringProp( "OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. \"three-point-lighting\"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 40 KB returns its section index instead (truncated:true)." ) );
+					props.set( "section", StringProp( "OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. \"three-point-lighting\"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 32 KB returns its section index instead (truncated:true)." ) );
 					tools.push_back( MakeTool( "read_skill",
 						"Progressive-disclosure scene-authoring skills. STATELESS, like read_schema "
 						"-- works with no scene loaded. Omit 'name' to list the index; pass a listed "
@@ -3242,6 +3250,8 @@ namespace RISE
 			struct RiseUri
 			{
 				std::string kind, name, section;
+				bool        hasQuery = false;   //!< scene only: ?offset=N&byteOffset=M
+				std::size_t offset = 0, byteOffset = 0;
 			};
 
 			bool ParseRiseUri( const std::string& uri, RiseUri& out, std::string& err )
@@ -3252,6 +3262,31 @@ namespace RISE
 					return false;
 				}
 				std::string rest = uri.substr( kScheme.size() );
+				const std::size_t qmark = rest.find( '?' );
+				if( qmark != std::string::npos ) {
+					// rise://scene/document?offset=N&byteOffset=M -- the only URI with a query.
+					const std::string q = rest.substr( qmark + 1 );
+					rest.erase( qmark );
+					out.hasQuery = true;
+					std::size_t pos = 0;
+					while( pos <= q.size() && !q.empty() ) {
+						std::size_t amp = q.find( '&', pos );
+						if( amp == std::string::npos ) amp = q.size();
+						const std::string kv = q.substr( pos, amp - pos );
+						const std::size_t eq = kv.find( '=' );
+						const std::string key = kv.substr( 0, eq == std::string::npos ? kv.size() : eq );
+						const std::string val = eq == std::string::npos ? std::string() : kv.substr( eq + 1 );
+						bool digits = !val.empty() && val.size() <= 15;
+						for( char c : val ) if( c < '0' || c > '9' ) digits = false;
+						if( !digits || ( key != "offset" && key != "byteOffset" ) ) {
+							err = "unknown resource '" + uri + "': the query is ?offset=N&byteOffset=M (non-negative integers)";
+							return false;
+						}
+						( key == "offset" ? out.offset : out.byteOffset ) = static_cast<std::size_t>( std::stoull( val ) );
+						pos = amp + 1;
+						if( amp == q.size() ) break;
+					}
+				}
 				const std::size_t hash = rest.find( '#' );
 				if( hash != std::string::npos ) {
 					out.section = rest.substr( hash + 1 );
@@ -3264,6 +3299,7 @@ namespace RISE
 				}
 				out.kind = rest.substr( 0, slash );
 				out.name = rest.substr( slash + 1 );
+				if( out.hasQuery && out.kind != "scene" ) { err = "unknown resource '" + uri + "'"; return false; }
 				if( out.kind == "scene" ) {
 					if( out.name != "document" || hash != std::string::npos ) { err = "unknown resource '" + uri + "'"; return false; }
 					return true;
@@ -3273,6 +3309,8 @@ namespace RISE
 					return true;
 				}
 				if( out.kind == "skills" ) {
+					// Tool guides are rise://tools/<verb> only; no rise://skills/tool:<verb> alias.
+					if( out.name.compare( 0, 5, "tool:" ) == 0 ) { err = "unknown resource '" + uri + "': tool guides are rise://tools/<verb>"; return false; }
 					if( out.name.empty() ) { err = "unknown resource '" + uri + "': a skill resource needs a name"; return false; }
 					if( hash != std::string::npos && out.section.empty() ) { err = "unknown resource '" + uri + "': empty #section"; return false; }
 					return true;
@@ -3328,9 +3366,22 @@ namespace RISE
 				return arr;
 			}
 
-			std::string BuildScenePromptText( const std::string& description )
+			//! What this session can do with an edit: Commit applies it, Stage queues a
+			//! proposal the user approves in the window (GuiReview / InProcess at
+			//! Propose), ReadOnly refuses (Read autonomy, or Headless at Propose,
+			//! which has no review queue).
+			enum class EditPosture { Commit, Stage, ReadOnly };
+
+			EditPosture PostureFor( McpSessionClass cls, AgentAutonomy autonomy )
 			{
-				return
+				if( autonomy == AgentAutonomy::Commit ) return EditPosture::Commit;
+				if( autonomy == AgentAutonomy::Propose && cls != McpSessionClass::Headless ) return EditPosture::Stage;
+				return EditPosture::ReadOnly;
+			}
+
+			std::string BuildScenePromptText( const std::string& description, EditPosture posture )
+			{
+				std::string t =
 					"Build this RISE scene: " + description + "\n\n"
 					"Method (clean-room construction):\n"
 					"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
@@ -3340,13 +3391,38 @@ namespace RISE
 					"centred on x = 0, z = 0), +Y up, facing +Z, about the height you decide for it. Lift and placement come later, not in construction.\n"
 					"3. Prefix EVERY chunk name of an element with `<element>_` (painters, materials, geometry, object). "
 					"An element is self-contained: its own painters and materials, ending in at least one standard_object. "
-					"Do NOT put cameras, lights, film, rasterizers, a ground plane or any world placement inside an element.\n"
-					"4. Insert each element with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
-					"then validate. Fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
-					"5. Compose: place each element with its transform (position it at (x, 0, z); scale and rotate as needed), then add ground, "
-					"area-light key and fill lights, and the camera. scene_inventory shows where everything landed.\n"
-					"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
-					"revert_to_revision backs out a bad edit.\n";
+					"Do NOT put cameras, lights, film, rasterizers, a ground plane or any world placement inside an element.\n";
+				switch( posture ) {
+					case EditPosture::Commit:
+						t +=
+							"4. Insert each element with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
+							"then validate. Fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
+							"5. Compose: place each element by setting its standard_object `position` (and `orientation`, `scale`) with propose_patch "
+							"(target the object's name, param `position`, value \"x y z\": put it at (x, 0, z)), then add ground, "
+							"area-light key and fill lights, and the camera. scene_inventory shows where everything landed.\n"
+							"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
+							"revert_to_revision backs out a bad edit.\n";
+						break;
+					case EditPosture::Stage:
+						t +=
+							"4. This session is in REVIEW: edits are STAGED as proposals the user approves in the RISE window; nothing lands until then. "
+							"Stage each element with insert_chunks (referenced chunks BEFORE their referrers), then ask the user to approve, "
+							"re-read the document, and validate. Fix rejected chunks and resubmit them whole once.\n"
+							"5. Compose the same way, in later proposals: place each element by setting its standard_object `position` (and `orientation`, `scale`) "
+							"with propose_patch (target the object's name, param `position`, value \"x y z\"), then add ground, lights and the camera.\n"
+							"6. After approval, look: render{imageMaxEdge:256}, and propose the fix for the biggest problem first.\n";
+						break;
+					case EditPosture::ReadOnly:
+						t +=
+							"4. NOTE: this session cannot edit the document (read-only posture: edits are refused, and there is no review queue). "
+							"Do not call insert_chunks or propose_patch. Instead write the element plan and the chunk text you WOULD insert, "
+							"validate{text} each candidate chunk set, and tell the user to relaunch with --agent-autonomy=commit (or open the scene in the "
+							"RISE app) to apply it.\n"
+							"5. Compose on paper: for each element give its standard_object `position` (x, 0, z), then the ground, key and fill area lights, and the camera.\n"
+							"6. render shows the CURRENT scene only; use it to check the starting point.\n";
+						break;
+				}
+				return t;
 			}
 
 			std::string ReviewRenderPromptText()
@@ -3468,7 +3544,7 @@ namespace RISE
 			// historic 60 s.  The HTTP transport additionally lowers any adapter
 			// it fronts to its own cap.
 			// Doc 92 S4: every external class guards the two unbounded reads
-			// (a whole document over 48 KB, a whole skill over 40 KB).  InProcess
+			// (a whole document or skill whose result would exceed 32 KB).  InProcess
 			// (tests, in-app chat) keeps both unguarded.
 			if( sessionClass != McpSessionClass::InProcess )
 				mDispatcher->SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes,
@@ -3702,11 +3778,14 @@ namespace RISE
 					const AgentSkillResult idx = AgentSession::ReadSkill();
 					for( const AgentSkillEntry& e : idx.index )
 						arr.push_back( MakeResourceEntry( "rise://skills/" + e.name, e.name, e.title, e.hook, "text/markdown" ) );
-					for( const std::string& v : AgentSession::ListToolGuides() )
+					for( const std::string& v : AgentSession::ListToolGuides() ) {
+						// Only guides for tools this session class can route (the tools/list predicate).
+						if( !IsRoutableTool( v, mSessionClass, mAutonomy, mDispatcher->Session() ) ) continue;
 						arr.push_back( MakeResourceEntry( "rise://tools/" + v, "tool:" + v, std::string(),
 							"Full guide for the " + v + " tool.", "text/markdown" ) );
+					}
 					arr.push_back( MakeResourceEntry( "rise://scene/document", "scene", "Current scene document",
-						"The scene as canonical .RISEscene text (the outline when it is too large to send whole).", "text/plain" ) );
+						"The scene as canonical .RISEscene text; one too large for a single result comes as JSON pages (nextUri).", "text/plain" ) );
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "resources", arr );
 					return MakeSuccess( idValue, result );
@@ -3720,6 +3799,12 @@ namespace RISE
 					t.set( "mimeType", JsonValue::MakeString( "text/markdown" ) );
 					JsonValue arr = JsonValue::MakeArray();
 					arr.push_back( t );
+					JsonValue t2 = JsonValue::MakeObject();
+					t2.set( "uriTemplate", JsonValue::MakeString( "rise://scene/document{?offset,byteOffset}" ) );
+					t2.set( "name", JsonValue::MakeString( "scene-page" ) );
+					t2.set( "description", JsonValue::MakeString( "A page of a large scene document: pass back the next piece offset and byteOffset." ) );
+					t2.set( "mimeType", JsonValue::MakeString( "application/json" ) );
+					arr.push_back( t2 );
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "resourceTemplates", arr );
 					return MakeSuccess( idValue, result );
@@ -3739,6 +3824,10 @@ namespace RISE
 					std::string verb;
 					if( ru.kind == "scene" ) {
 						verb = "read_document";
+						if( ru.hasQuery ) {
+							args.set( "offset", JsonValue::MakeNumber( static_cast<double>( ru.offset ) ) );
+							if( ru.byteOffset != 0 ) args.set( "byteOffset", JsonValue::MakeNumber( static_cast<double>( ru.byteOffset ) ) );
+						}
 					} else {
 						verb = "read_skill";
 						args.set( "name", JsonValue::MakeString( ru.kind == "tools" ? "tool:" + ru.name : ru.name ) );
@@ -3753,9 +3842,29 @@ namespace RISE
 						const std::string msg = ie.get( "message" ).isString() ? ie.get( "message" ).asString() : JsonSerialize( ie );
 						return MakeError( idValue, kInvalidParams, msg );
 					}
-					const JsonValue& r = innerEnv.get( "result" );
+					// Name safety and existence were enforced by the read above; now hide
+					// guides of tools this class does not route (the tools/list predicate).
+					if( ru.kind == "tools" && !IsRoutableTool( ru.name, mSessionClass, mAutonomy, mDispatcher->Session() ) )
+						return MakeError( idValue, kInvalidParams, "Invalid params: unknown resource '" + uri + "'" );
+					JsonValue r = innerEnv.get( "result" );
+					if( ru.kind == "scene" && !ru.hasQuery && r.get( "truncated" ).asBool( false ) ) {
+						// Too large to send whole: the resource is the first TEXT page, not the outline.
+						args.set( "offset", JsonValue::MakeNumber( 0 ) );
+						JsonValue pageEnv;
+						if( JsonParse( mDispatcher->HandleLine( BuildInternalRequest( verb, args ) ), pageEnv, innerErr ) && !pageEnv.has( "error" ) )
+							r = pageEnv.get( "result" );
+					}
 					std::string text, mime = "text/markdown";
-					if( r.get( "truncated" ).asBool( false ) ) {
+					if( ru.kind == "scene" && ( ru.hasQuery || r.has( "chunks" ) ) ) {
+						// A page of a large scene: JSON, with the URI of the next page.
+						if( const JsonValue* nx = r.find( "next" ) ) {
+							r.set( "nextUri", JsonValue::MakeString( "rise://scene/document?offset=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "offset" ).asNumber() ) ) + "&byteOffset=" +
+								std::to_string( static_cast<std::size_t>( nx->get( "byteOffset" ).asNumber() ) ) ) );
+						}
+						text = JsonSerialize( r );
+						mime = "application/json";
+					} else if( r.get( "truncated" ).asBool( false ) ) {
 						// Over the S4 guard: the outline / section index (with its
 						// paging note) as JSON, never the oversized text.
 						text = JsonSerialize( r );
@@ -3818,7 +3927,7 @@ namespace RISE
 						if( d.size() > kMaxPromptDescriptionBytes )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' is over " +
 								std::to_string( kMaxPromptDescriptionBytes ) + " bytes" );
-						text = BuildScenePromptText( d );
+						text = BuildScenePromptText( d, PostureFor( mSessionClass, mAutonomy ) );
 						desc = "Clean-room recipe for building: " + d;
 					} else if( pname == "rise_review_render" ) {
 						if( !pargs.members().empty() )

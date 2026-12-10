@@ -2048,16 +2048,23 @@ namespace RISE
 			std::size_t bytes = 0;
 		};
 
-		//! Doc 92 S4: one top-level chunk of a document, as `read_document`'s
-		//! outline / chunks / kinds selection sees it.  `name` is the chunk's
-		//! `name` parameter ("" for an unnamed singleton), `text` its verbatim
-		//! bytes, `bytes == text.size()`.
+		//! Doc 92 S4: one PIECE of a document, as `read_document`'s outline /
+		//! chunks / kinds paging sees it.  The pieces partition the document: each
+		//! chunk piece is the chunk's verbatim bytes PRECEDED by whatever non-chunk
+		//! bytes (header, comments, blank lines) sit between it and the previous
+		//! chunk; a final piece with an empty keyword carries any trailing
+		//! non-chunk bytes.  Concatenating every piece's `text` in order is the
+		//! document, byte for byte.  `name` is the chunk's `name` parameter ("" for
+		//! an unnamed singleton or the tail), `bytes == text.size()`, `index` the
+		//! piece's position in document order.
 		struct AgentDocChunk
 		{
 			std::string keyword;
 			std::string name;
 			std::string text;
 			std::size_t bytes = 0;
+			std::size_t index = 0;
+			std::size_t leadBytes = 0;   //!< of `bytes`, the non-chunk bytes before the chunk
 		};
 
 		//! Facet 5 slice S1: the result of ReadSkill.  Progressive
@@ -3076,10 +3083,10 @@ namespace RISE
 			//! "" restores the real one).  Process-global; tests only.
 			static void SetSkillsExeDirOverrideForTest( const std::string& exeDir );
 
-			//! Doc 92 S4: split document `text` into its top-level chunks (document
-			//! order, each with verbatim bytes).  `*outNonChunkBytes`, when non-null,
-			//! receives the bytes that belong to no chunk (header, comments,
-			//! whitespace), so sum(chunk bytes) + nonChunkBytes == text.size().
+			//! Doc 92 S4: split document `text` into pieces (see AgentDocChunk): the
+			//! pieces partition `text`, so their texts concatenate to it exactly.
+			//! `*outNonChunkBytes`, when non-null, receives how many of those bytes
+			//! are non-chunk (header, comments, whitespace).
 			static std::vector<AgentDocChunk> SplitDocumentChunks( const std::string& text,
 			                                                       std::size_t* outNonChunkBytes = nullptr );
 

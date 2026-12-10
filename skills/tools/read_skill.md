@@ -10,8 +10,8 @@ Progressive-disclosure scene-authoring skills. STATELESS, like read_schema -- wo
 ## Parameters
 
 - `name` (string): OPTIONAL bare skill name (no '/', '\\', or ".."). Omit for the INDEX of all available skills ({name,title,hook} each); a name fetches that skill's full markdown. `tool:<verb>` fetches a tool guide.
-- `section` (string): OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. "three-point-lighting"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 40 KB returns its section index instead (truncated:true).
+- `section` (string): OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. "three-point-lighting"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 32 KB returns its section index instead (truncated:true).
 
 ## Sections
 
-A skill over 40 KB answers `{name, truncated:true, totalBytes, sections:[{section,title,bytes}...]}` with no markdown. Pass a `section` slug from that list to read one part; a `###` heading stays inside its `##` section. An unknown slug is an error that lists the valid ones.
+A skill over 32 KB answers `{name, truncated:true, totalBytes, sections:[{section,title,bytes}...]}` with no markdown. Pass a `section` slug from that list to read one part; a `###` heading stays inside its `##` section. An unknown slug is an error that lists the valid ones.

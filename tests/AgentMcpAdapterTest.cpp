@@ -1748,6 +1748,30 @@ int main()
 			}
 		}
 
+		// P3: tool guides follow the tools this class routes; no skills/tool: alias
+		{
+			auto listUris = [&]( McpSessionClass cls, AgentAutonomy aut ) {
+				AgentMcpAdapter x( nullptr, aut, cls );
+				JsonValue env = ParseResponse( x.HandleLine( Req( 9990, "resources/list", JsonValue::MakeObject() ) ), 9990 );
+				std::set<std::string> u;
+				for( std::size_t i = 0; i < env.get( "result" ).get( "resources" ).size(); ++i )
+					u.insert( env.get( "result" ).get( "resources" ).at( i ).get( "uri" ).asString() );
+				return u;
+			};
+			const std::set<std::string> head = listUris( McpSessionClass::Headless, AgentAutonomy::Commit );
+			const std::set<std::string> rev  = listUris( McpSessionClass::GuiReview, AgentAutonomy::Propose );
+			const std::set<std::string> inp  = listUris( McpSessionClass::InProcess, AgentAutonomy::Commit );
+			Check( head.count( "rise://tools/render" ) == 1 && head.count( "rise://tools/list_proposals" ) == 0 &&
+			       head.count( "rise://tools/compare_to_reference" ) == 0, "P3 Headless lists guides for routable tools only (no list_proposals, no compare_to_reference)" );
+			Check( rev.count( "rise://tools/list_proposals" ) == 1 && rev.count( "rise://tools/add_wear" ) == 0 && rev.count( "rise://tools/propose_patch" ) == 1,
+			       "P3 GuiReview lists list_proposals and propose_patch but not add_wear" );
+			Check( inp.count( "rise://tools/list_proposals" ) == 1 && inp.count( "rise://tools/add_wear" ) == 1, "P3 InProcess lists every guide" );
+			JsonValue env = resRead( rid, "rise://tools/list_proposals" ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "P3 reading a hidden tool's guide is -32602" );
+			env = resRead( rid, "rise://skills/tool:render" ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "P3 there is no rise://skills/tool:<verb> alias" );
+		}
+
 		// prompts
 		{
 			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "prompts/list", JsonValue::MakeObject() ) ), rid ); ++rid;
@@ -1786,6 +1810,32 @@ int main()
 			JsonValue extra = JsonValue::MakeObject(); extra.set( "description", JsonValue::MakeString( "x" ) ); extra.set( "bogus", JsonValue::MakeString( "y" ) );
 			Check( promptGet( rid++, "rise_build_scene", extra, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown argument is -32602" );
 			Check( promptGet( rid++, "no_such_prompt", none, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown prompt is -32602" );
+
+			// P2-3: the recipe follows what the session can do.
+			{
+				auto build = [&]( McpSessionClass cls, AgentAutonomy aut ) {
+					AgentMcpAdapter x( nullptr, aut, cls );
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+					p.set( "arguments", args );
+					JsonValue e = ParseResponse( x.HandleLine( Req( 9991, "prompts/get", p ) ), 9991 );
+					return e.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString();
+				};
+				const std::string commit = build( McpSessionClass::Headless, AgentAutonomy::Commit );
+				const std::string read   = build( McpSessionClass::Headless, AgentAutonomy::Read );
+				const std::string hprop  = build( McpSessionClass::Headless, AgentAutonomy::Propose );
+				const std::string review = build( McpSessionClass::GuiReview, AgentAutonomy::Propose );
+				Check( commit.find( "revert_to_revision" ) != std::string::npos && commit.find( "insert_chunks" ) != std::string::npos &&
+				       commit.find( "propose_patch" ) != std::string::npos && commit.find( "`position`" ) != std::string::npos,
+				       "P2 the Commit recipe names insert_chunks, revert_to_revision and propose_patch on `position`" );
+				for( const std::string* t : { &read, &hprop } ) {
+					Check( t->find( "revert_to_revision" ) == std::string::npos && t->find( "cannot edit" ) != std::string::npos &&
+					       t->find( "Do not call insert_chunks" ) != std::string::npos && t->find( "base-centre" ) != std::string::npos,
+					       "P2 a read-only recipe (Read, Headless+Propose) says it cannot edit, offers no editing or revert verbs, keeps the clean-room rules" );
+				}
+				Check( review.find( "STAGED" ) != std::string::npos && review.find( "revert_to_revision" ) == std::string::npos &&
+				       review.find( "insert_chunks" ) != std::string::npos, "P2 the review recipe stages proposals and has no revert" );
+			}
 
 			JsonValue rv = promptGet( rid++, "rise_review_render", none, false );
 			Check( !rv.has( "error" ) && rv.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString().find( "render" ) != std::string::npos,

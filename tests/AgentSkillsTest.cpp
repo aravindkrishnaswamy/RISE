@@ -1826,6 +1826,22 @@ static void TestSectionsGuardAndRootOrder()
 		Check( call( guarded, "{\"name\":\"lighting-recipes\",\"section\":3}" ).second.has( "error" ), "a non-string section is refused" );
 	}
 
+	// No dead ends: every section of every skill, as a read_skill result, fits the result budget
+	// (a section the guard would refuse has no smaller part to fall back to).
+	{
+		AgentRpcDispatcher guarded( std::unique_ptr<AgentSession>( nullptr ) );
+		guarded.SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes, AgentRpcDispatcher::kExternalSkillGuardBytes );
+		bool allFit = true; std::size_t worst = 0; std::string worstName;
+		for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) {
+			for( const AgentSkillSection& sec : AgentSession::ReadSkill( e.name ).sections ) {
+				const std::string raw = guarded.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":{\"name\":\"" + e.name + "\",\"section\":\"" + sec.slug + "\"}}" );
+				if( raw.size() > worst ) { worst = raw.size(); worstName = e.name + "#" + sec.slug; }
+				if( raw.size() > AgentRpcDispatcher::kExternalSkillGuardBytes + 2048 ) allFit = false;
+			}
+		}
+		Check( allFit, "every skill section fits the result budget (worst " + worstName + ": " + std::to_string( worst ) + " B)" );
+	}
+
 	// Root order: an exe-relative root beats ./skills/agent (the harness's cwd),
 	// loses to the two environment tiers.
 	{
@@ -1872,9 +1888,11 @@ static void TestResourcesMatchSkillIndex()
 	std::printf( "S5: resources/list == read_skill index...\n" );
 	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
 	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+	// InProcess lists every tool guide (a Headless session lists only those of tools it routes).
+	AgentMcpAdapter ip( std::unique_ptr<AgentSession>( nullptr ), AgentAutonomy::Read, McpSessionClass::InProcess );
 	AgentMcpAdapter a( std::unique_ptr<AgentSession>( nullptr ), AgentAutonomy::Read, McpSessionClass::Headless );
 	JsonValue env; std::string perr;
-	JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}" ), env, perr );
+	JsonParse( ip.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}" ), env, perr );
 	const JsonValue& res = env.get( "result" ).get( "resources" );
 	std::vector<std::string> skillUris, toolUris;
 	bool sceneSeen = false;
@@ -1895,9 +1913,12 @@ static void TestResourcesMatchSkillIndex()
 		JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"rise://skills/" + n + "\"}}" ), r, perr );
 		const std::string text = r.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString();
 		const AgentSkillResult sk = AgentSession::ReadSkill( n );
-		const bool big = sk.totalBytes > AgentRpcDispatcher::kExternalSkillGuardBytes;
-		Check( big ? ( text.find( "\"truncated\":true" ) != std::string::npos ) : ( text == sk.markdown ),
-		       "resources/read rise://skills/" + n + ( big ? " is the section index over the guard" : " equals read_skill's markdown" ) );
+		// Either the whole skill, or (over the 32 KB result budget) its section index -- never both, never oversized.
+		const bool whole = ( text == sk.markdown );
+		const bool index = text.find( "\"truncated\":true" ) != std::string::npos;
+		Check( whole != index, "resources/read rise://skills/" + n + " is the whole skill or its section index" );
+		Check( whole || sk.totalBytes > 24 * 1024, "resources/read rise://skills/" + n + ": a small skill is served whole" );
+		Check( text.size() < AgentRpcDispatcher::kExternalSkillGuardBytes + 4096, "resources/read rise://skills/" + n + " stays near the result budget (" + std::to_string( text.size() ) + " B)" );
 	}
 }
 

@@ -305,9 +305,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     `RISE_SKILLS_PATH` from it the way `RISEApp.swift` does, so a repo the harness runs in can't
     plant skills.
 - **Behaviour.**
-  - In the non-`InProcess` classes, a bare `read_document` over 48 KB returns the outline, a
+  - In the non-`InProcess` classes, a bare `read_document` over 32 KB returns outline page 1, a
     `truncated:true` flag and how to page.
-  - A whole-skill read over 40 KB returns the skill's section index.
+  - A whole-skill read over 32 KB returns the skill's section index.
   - `InProcess` behaviour is unchanged.
 - **Tests.**
   - `AgentReadValidateTest`: outline, chunks and kinds; `sombrero` stays under the cap; byte-equal
@@ -319,18 +319,28 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Risks.** Harnesses that ignore `truncated`. The outline text says how to page.
 - **Try it.** Open `scenes/FeatureBased/Parser/sombrero.RISEscene` and ask "what's in this
   scene?". It answers from the outline and then pages.
-- **As built (2026-12-10).**
+- **As built (2026-12-10, revised after review).**
   - The guard lives on `AgentRpcDispatcher` (`SetOutputGuards`; 0 = off). `AgentMcpAdapter` turns it
-    on for every non-`InProcess` class (48 KB document, 40 KB skill). The in-app chat's dispatcher
-    never sets it, and the in-app tool table (`kToolDefs`) is untouched, so in-app behaviour is
-    byte-identical.
-  - `sombrero` is 1.36 MB / 11,170 chunks, not "~100 KB" (F14): even its outline would be ~800 KB, so
-    when the per-chunk outline exceeds 36 KB the result carries `outlineSummarized:true` and a
-    per-kind `kindSummary` `[{keyword,count,bytes}]`; page with `kinds` (and `outline:true` +
-    `kinds` for a subset). A `chunks`/`kinds` selection is budgeted on its serialized size (48 KB),
-    omitting whole chunks (first 100 named in `omitted`, plus `omittedCount`).
-  - `chunks` matches a bare name or `keyword/name`; `chunks` + `kinds` intersect; `outline` +
-    `chunks` is refused (-32602).
+    on for every non-`InProcess` class. The in-app chat's dispatcher never sets it and its tool table
+    (`kToolDefs`) is untouched, so in-app behaviour is byte-identical.
+  - **The budget is the final serialized result, 32 KB** (not the raw text, not 48 KB): the wrapper,
+    the `next` cursor and the note are counted, and the MCP envelope re-escapes the text, so a
+    32 KB result is about 38 KB on the wire (about 13k tokens, against Claude Code's 25k cap). The
+    same rule governs the whole-skill guard (32 KB of the serialized `{name,markdown}`);
+    `AgentSkillsTest` also asserts every individual skill section fits.
+  - **A document is a list of pieces that partition it**: each chunk plus the non-chunk text
+    (header, comments, blank lines) before it, and a final tail piece with an empty keyword. Their
+    texts concatenate to the document byte for byte. `sombrero` is 1.36 MB / 11,170 chunks, not
+    "~100 KB" (F14), so this had to be complete: it reads back in 84 pages.
+  - Parameters: `outline`, `chunks` (bare name or `keyword/name`), `kinds`, `offset` + `limit` (a
+    cursor over the selection), `byteOffset`. Every page of a selection or outline ends with
+    `next:{offset,byteOffset}` until exhausted. A piece larger than a page is returned in
+    line-aligned slices (`partial:true`, entry `byteOffset`, never splitting a UTF-8 sequence).
+    `{offset:0}` with no selector pages the whole document.
+  - A bare read whose result would exceed the budget answers outline page 1 (`truncated:true`,
+    `kindSummary`, `next`, and a note on how to page), never the text and never an error.
+  - Unnamed singletons (`film`, `camera`) are reached with `kinds`; a `chunks` name that is really
+    such a keyword is listed in `unmatched` with that hint.
   - Skills-root order: `$RISE_SKILLS_PATH`, `$RISE_MEDIA_PATH/skills/agent/`, then
     `<exe>/../Resources/skills/agent/`, `<exe>/../skills/agent/`, `<exe>/skills/agent/` (each only if
     the directory exists), then `./skills/agent/`. `rise mcp` does not exist yet (S8), so nothing sets
@@ -347,7 +357,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Resources:
     - `rise://skills/<name>[#section]`;
     - `rise://tools/<verb>`;
-    - `rise://scene/document`, the outline when over 48 KB, as in S4.
+    - `rise://scene/document`, paged as in S4 when over 32 KB.
   - Prompts:
     - `rise_build_scene{description}` gives the clean-room recipe for harness subagents: local
       frame, base at origin, `<element>_` prefixes (doc 79 §2.1).
@@ -360,17 +370,23 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Risks.** A harness that auto-attaches every resource. S12 checks this.
 - **Try it.** In Claude Code, `@rise:` attaches `skills/lighting-recipes`, and
   `/mcp__rise__rise_build_scene "a lighthouse"` runs the prompt.
-- **As built (2026-12-10).**
-  - `resources/list` serves every skill, every tool guide (`rise://tools/<verb>`, named
-    `tool:<verb>`) and `rise://scene/document`; `resources/templates/list` offers
-    `rise://skills/{name}`. Capabilities are `{tools:{}, resources:{}, prompts:{}}` in every class.
-  - Every `resources/read` goes through the dispatcher's `read_skill` / `read_document`, so the
-    `IsSafeSkillName` / `IsSafeToolVerb` checks and the S4 guards are the same code, not a copy: a
-    whole skill over 40 KB, or a scene over 48 KB, reads as its JSON section index / outline
-    (`application/json`). No URL decoding is done, so an encoded traversal is just an unsafe name.
+- **As built (2026-12-10, revised after review).**
+  - `resources/list` serves every skill, the tool guides of the tools this session class routes
+    (`rise://tools/<verb>`, the `IsRoutableTool` predicate, also applied on read) and
+    `rise://scene/document`; `resources/templates/list` offers `rise://skills/{name}` and
+    `rise://scene/document{?offset,byteOffset}`. There is no `rise://skills/tool:<verb>` alias.
+    Capabilities are `{tools:{}, resources:{}, prompts:{}}` in every class.
+  - Reads go through the dispatcher's `read_skill` / `read_document`, so `IsSafeSkillName` /
+    `IsSafeToolVerb` and the S4 budgets are the same code. A skill over the budget reads as its JSON
+    section index. A scene over the budget reads as its first TEXT page (JSON with `chunks`,
+    `next` and `nextUri`); following `nextUri` (`?offset=N&byteOffset=M`) reconstructs the whole
+    document. No URL decoding, so an encoded traversal is just an unsafe name.
   - Errors are -32602 for an unknown or unsafe URI, as specified (MCP's own example is -32002).
   - `rise_build_scene` requires a `description` (non-blank, at most 2,000 bytes; unknown arguments
-    refused); `rise_review_render` takes none. The instructions string is unchanged.
+    refused) and its recipe follows the session: Commit gets `insert_chunks`, `propose_patch` on
+    `position` and `revert_to_revision`; GuiReview (and InProcess at Propose) is told edits are
+    staged for approval; Read and Headless+Propose are told the session cannot edit and are given a
+    plan-only recipe. `rise_review_render` takes no arguments. The instructions string is unchanged.
 
 ### S6 — HTTP transport fitness and per-client sessions
 
