@@ -1,8 +1,9 @@
 # Connecting an external harness to RISE
 
-Status: S12 second pass (doc 92 slices S1-S6 and S8 landed; later slices are marked
-**Coming**). Numbers and outputs below were measured on a build at `f48022ab9` plus the
-`--read-only` wording fix. Everything
+Status: doc 92 slices S1-S14 are on master. The wire numbers and outputs in sections 6-7 were
+measured on a build at `f48022ab9` plus the `--read-only` wording fix, before the render-job
+verbs and Full control landed, so the tool counts and byte sizes there predate them and will
+have grown. Everything
 harness-specific (Claude Code, Codex CLI, Gemini CLI flags, config keys, file paths) is marked
 **verify against the harness's current docs**: those tools change quickly and only the Claude Code
 `claude mcp add --help` text was checked here (v2.1.337).
@@ -81,7 +82,7 @@ Gemini (`settings.json`, `mcpServers`):
 | Command | `rise mcp --scene <file> [--read-only] [--root <dir>]`, or `rise mcp --new <file> [--root <dir>]` | `rise mcp [--pid <n>] [--match <substr>]` |
 | Whose scene | An in-memory document loaded from the file (`--new` creates the file from the empty starter first; it must not exist) | The open window's document |
 | Edits | Committed at once (`--read-only` refuses them) | Staged as proposals you approve in the app |
-| Needs | Just the binary | RISE-GUI running, Settings, Harness access = Review |
+| Needs | Just the binary | RISE-GUI running, Settings, Harness access = Review (or Full, section 5) |
 | Save | `save_scene` (in place, or `copyTo` a new file under the project root); `new_scene` switches to a new file | You save in the app |
 
 Window selection: with several RISE windows serving access, `--match <substr>` matches the open
@@ -117,12 +118,14 @@ or a directory that holds unrelated work.
 
 Posture per class (doc 92 section 3.2, as built):
 
-| | Headless | GUI Review | GUI Full (S9, **Coming**) |
+| | Headless | GUI Review | GUI Full (S9) |
 |---|---|---|---|
 | Authority | Owner, Commit | External, Propose | Owner, Commit |
 | Mutations | commit; `revert_to_revision` backs out | the propose-safe verbs stage, you approve; other mutators hidden | commit through the app's undo |
 | `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
 | `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
+| `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
+| `sim_cancel` / `sim_live_start` / `sim_live_stop` / `sim_seek` | shown | shown | hidden |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -150,13 +153,26 @@ after 5 s; call again.
   refuses a server that cannot prove (by `X-RISE-Proof`) that it is RISE. The token is never shown
   in the UI or put on a command line. A process running as you can read the record: this is
   same-user trust, not a boundary against your own account.
-- **Off vs Review.** Harness access defaults to **Off**: no endpoint, no record. **Review** lets
-  a harness read the scene and propose edits; only you approve them. Switching to **Off** is the
-  revoke: the record is removed and every harness session is dropped. (**Full control** is S9,
-  **Coming**.)
-- **Path rule (S7, landing, not yet on master).** Harness-authored outputs must land under
-  `<project>/rendered/` or `<project>/caches/`: relative paths, no `..`, no symlink escapes.
-  <!-- TODO(S7): confirm wording and the enforced extensions against the landed ProjectRootJail. -->
+- **Off, Review, Full.** The setting is the **Harness access (MCP)** control in the app's
+  settings panel (Off / Review / Full). It defaults to **Off**: no endpoint, no record.
+  **Review** lets a harness read the scene and propose edits; only you approve them. **Full**
+  lets it commit edits directly. Choosing Full the first time asks for a one-time confirmation
+  (it is remembered; the choice persists across launches). While Full is on, each harness edit is
+  one step on the window's undo stack (Cmd-Z undoes it), labelled with the client's name and the
+  verb, and is listed under **Harness activity** in the panel. A pill in the top bar shows
+  "<client> - full control" with a **Revoke** button. Switching to **Off** (or Revoke, which
+  sets Off) is the revoke: no harness edit lands after it begins, the record is removed, every
+  harness session is dropped, and render jobs the harness started are cancelled (queued ones
+  end at once, running ones are interrupted and then killed). Moving from Full to Review does
+  the same cancellation. Jobs started in the app or by a headless session are not touched.
+- **Path rule (S7).** A NEW output location a harness writes into scene text (a render
+  `pattern`, a hyperspectral prefix, a simulation `cache`) must land strictly inside the project
+  root's `rendered/` (file outputs) or `caches/` (simulation caches), with no `..` and no `~`;
+  a cache directory must not exist yet or be empty (or already be a RISE cache). Anything else
+  is refused at commit time with a message that says where to put it. Output paths already in
+  the scene when the session started stay as they are and may be restored, but are not
+  multiplied. In the GUI the root is the open scene's directory, so an **untitled scene has no
+  root and every new output path is refused** until you save it.
 - **What a harness can never do**, in any class (doc 92 section 3.2 retained list): run a shell, read or write arbitrary files,
   load another scene in the GUI, use `ambient_light` or the frozen/deprecated chunk parameters,
   use `>` directives, pick a rasterizer outside the allowlist, or render above 256 px / 16 spp
@@ -178,7 +194,7 @@ after 5 s; call again.
   Nothing was applied. Check RISE is running with Harness access on.
 - **Large outputs / missing images.** `render` returns an image only if you pass
   `imageMaxEdge` (about 192), once, as an image block. A harness that drops image blocks sees
-  only the numbers (**Coming**: an `imageFile` fallback if the matrix finds one). Long guidance is
+  only the numbers (there is no `imageFile` fallback; it is not built). Long guidance is
   not in `tools/list`: call `read_skill{name:"tool:<verb>"}` (section 7 covers paging).
 - **Stderr noise.** Headless `rise mcp --scene` prints renderer log lines on stderr. stdout is
   protocol only. Do not merge them.
@@ -297,12 +313,30 @@ needs no cooperation.
 Because a headless session is in-memory, the scenario's scene is copied and the original is never
 modified. Scenarios that attach images or need `propose` autonomy cannot run this way.
 
-## 8. Coming (placeholders)
+## 8. Render jobs and not-built items
 
-- **S7**: project-root jail and the output-path rule enforced for every class. <!-- TODO -->
-- **S9**: Harness access = Full control (commits through the app, with undo and an activity log).
-- **S11**: production render jobs (`render_job_start/status/wait/cancel`).
-- **`rise mcp --print-http-config`**: not implemented; use the `--agent-http` stderr banner.
+Production render jobs (S11) render a snapshot of the scene's current head in a separate `rise`
+process at real size and sample count, so a long render neither blocks the endpoint nor trips
+the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Review.
+
+- `render_job_start{width?, height?, samples?, format?, output?, pixelSampleBudget?, timeLimitSeconds?}`
+  returns `{ok, jobId}` at once. `width` and `height` (16-8192) come as a pair; omit both for the
+  scene's film. `samples` is 1-16384. `format` is `png` (default), `exr`, `hdr` or `tif`.
+  `output` is a new file name under `rendered/`; the default is `rendered/<scene>-<jobId>.<ext>`
+  and nothing is ever overwritten. `pixelSampleBudget` caps width x height x effective samples
+  (default 2^30, max 2^34); `timeLimitSeconds` defaults to 7200 (2 h), max 86400. One job runs per
+  scene, at most 4 are queued or running, and a job's directory is capped at 8 GiB.
+- `render_job_status{jobId?}` (omit `jobId` to list), `render_job_wait{jobId, timeoutMs?}`
+  (bounded by the session's wait cap: 25 s headless, 5 s GUI) and `render_job_cancel{jobId}`.
+  States: queued, running, cancelling, finished, failed, cancelled. A finished job reports its
+  `outputs` and carries a preview image of at most 512 px (an image block, never the full image).
+- A session sees, waits on and cancels only the jobs it started. A closed MCP session does not
+  cancel its jobs; revoking Full control does (section 5). Quitting the app kills every job.
+- The worker never writes under your project: it renders into a private per-user job directory
+  and RISE copies the result into `<root>/rendered/`. The scene needs a project root, so an
+  untitled scene is refused. Start is also refused while any simulation in the scene is not
+  baked and current; `sim_bake` is hidden from external sessions, so bake in the app first.
+- Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)
 
@@ -322,6 +356,6 @@ note for anything odd.
 | Review: stage a proposal, approve in app | | | |
 | "No RISE window" with app closed | | | |
 | Scene switch gives the reset error | | | |
-| Full control: commit and undo (S9) | | | |
-| `save_scene` (S10) | | | |
-| Render job; revoke cancels it (S11) | | | |
+| Full control: commit and undo | | | |
+| `save_scene` | | | |
+| Render job; revoke cancels it | | | |
