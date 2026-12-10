@@ -17298,6 +17298,251 @@ static int RunFireCachePlaybackContract()
 	std::fprintf(stderr,"Fire native cache contract: %s\n",prepared && failures==0 ? "PASS" : "FAIL");
 	return prepared && failures==0 ? 0 : 1;
 }
+
+// Slice 2b (lane L4): the predictive fidelity chain through Job.
+// AddFireMediumBound -> predictive medium -> Job status "predictive" ->
+// predictive_primary sidecar -> VerifyFireProvenanceEXR, plus the monotonic
+// aggregation over two active media, preview_only producer reasons and the
+// manifest-vs-medium qualification cross-check.  The sealed VDB manifest from
+// ManifestBytes() with default arguments is predictive_qualified, uses the
+// PredictiveV1 optics and carries neither chem nor condensed channels.
+static void RunPredictiveFidelityJobChain()
+{
+	const auto root=std::filesystem::temp_directory_path()/("rise-fire-predictive-chain-"+
+		std::to_string(static_cast<unsigned long long>(
+			std::chrono::steady_clock::now().time_since_epoch().count())));
+	std::error_code rootError;
+	if(!std::filesystem::create_directories(root,rootError)){
+		Check(false,"predictive chain stages a fresh directory");
+		return;
+	}
+	const char* savedMediaPath=std::getenv("RISE_MEDIA_PATH");
+	const std::string savedMediaPathValue=savedMediaPath?savedMediaPath:"";
+	setenv("RISE_MEDIA_PATH",(root.string()+"/").c_str(),1);
+	const auto frame4=root/"frame4.vdb",frame5=root/"frame5.vdb";
+	Check(WriteFrame(frame4,FrameMutation{},1.0f)&&WriteFrame(frame5,FrameMutation{},2.0f),
+		"predictive chain writes two sealed VDB frames");
+	const auto writeBytes=[](const std::filesystem::path& path,const RISECBOR64::Bytes& bytes){
+		std::ofstream output(path,std::ios::binary|std::ios::trunc);
+		output.write(reinterpret_cast<const char*>(bytes.data()),
+			static_cast<std::streamsize>(bytes.size()));
+		return output.good();
+	};
+	const auto qualifiedPath=root/"qualified.rise-fire.cbor";
+	const auto previewPath=root/"preview_only.rise-fire.cbor";
+	std::string error;
+	FireSequenceManifest qualifiedManifest,previewManifest;
+	const RISECBOR64::Bytes qualifiedEnvelope=ManifestBytes(DigestFile(frame4),DigestFile(frame5));
+	const RISECBOR64::Bytes previewEnvelope=ManifestBytes(DigestFile(frame4),DigestFile(frame5),
+		"hold",true);
+	Check(writeBytes(qualifiedPath,qualifiedEnvelope)&&writeBytes(previewPath,previewEnvelope)&&
+		qualifiedManifest.LoadCanonicalEnvelope(qualifiedEnvelope,root.string(),error)&&
+		previewManifest.LoadCanonicalEnvelope(previewEnvelope,root.string(),error)&&
+		qualifiedManifest.SourceQualification()=="predictive_qualified"&&
+		previewManifest.SourceQualification()=="preview_only",
+		"predictive chain fixtures are one predictive_qualified and one preview_only sequence");
+
+	// kind: "qualified" / "preview_only" sequence, or "static" painter-baked medium.
+	const auto mediumChunk=[&](const std::string& name,const std::string& kind,
+		const std::string& mode)->std::string{
+		if(kind=="static")
+			return "scalar_painter\n{\nname "+name+"_carbon\nvalue 0.01\n}\n\n"
+				"scalar_painter\n{\nname "+name+"_temperature\nvalue 800\n}\n\n"
+				"multichannel_heterogeneous_medium\n{\nname "+name+"\nchannel_carbon painter "+
+				name+"_carbon\nchannel_temperature painter "+name+"_temperature\nchem_model none\n"
+				"bake_resolution 2 2 2\nbbox_min -1 -1 -1\nbbox_max 1 1 1\noptical_record fire_optics_v1\n}\n\n";
+		return "fire_medium\n{\nname "+name+"\nfidelity_mode "+mode+"\nsequence_manifest "+
+			(kind=="qualified"?qualifiedPath:previewPath).string()+
+			"\nchannel_carbon carbon\nchannel_temperature temperature\nchannel_reaction reaction\n"
+			"channel_velocity velocity\nchem_model none\n}\n\n";
+	};
+	unsigned int sceneSerial=0u;
+	// first/second are declared in that order; first is the global medium and
+	// second (when given) the interior medium of an off-camera sphere.
+	const auto loadScene=[&](const std::string& mode,const std::string& stem,
+		const std::pair<std::string,std::string>& first,
+		const std::pair<std::string,std::string>* second,IJobPriv*& job)->bool{
+		job=nullptr;
+		const auto scenePath=root/("chain_"+std::to_string(sceneSerial++)+".RISEscene");
+		{
+			std::ofstream scene(scenePath,std::ios::trunc);
+			scene<<"RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode "<<mode<<"\n}\n\n"
+				<<"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+				<<"pathtracing_spectral_rasterizer\n{\nsamples 1\nnmbegin 380\nnmend 780\n"
+				<<"num_wavelengths 1\nspectral_samples 1\nhwss false\npixel_filter box\n"
+				<<"oidn_denoise false\n}\n\nfile_rasterizeroutput\n{\npattern "<<stem
+				<<"\ntype EXR\nbpp 32\ncolor_space Rec709RGB_Linear\nexposure 0\n"
+				<<"display_transform none\nexr_compression piz\n}\n\nfilm\n{\nwidth 3\nheight 3\n}\n\n"
+				<<"pinhole_camera\n{\nname camera\nlocation 0.25 0.25 -1.5\nlookat 0.25 0.25 0.25\n"
+				<<"up 0 1 0\nfov 45\n}\n\n"
+				<<mediumChunk(first.first,first.second,mode);
+			if(second){
+				scene<<mediumChunk(second->first,second->second,mode)
+					<<"sphere_geometry\n{\nname interior_ball\nradius 0.2\n}\n\n"
+					<<"standard_object\n{\nname interior_holder\ngeometry interior_ball\n"
+					<<"position 50 50 50\ninterior_medium "<<second->first<<"\n}\n\n";
+			}
+			scene<<"global_medium\n{\nmedium "<<first.first<<"\n}\n";
+			if(!scene.good())return false;
+		}
+		if(!RISE_CreateJobPriv(&job)||!job)return false;
+		if(job->LoadAsciiSceneViaCst(scenePath.string().c_str())&&
+			job->SetAnimationOptions(10.0,10.0,1,false,false))return true;
+		job->release();job=nullptr;
+		return false;
+	};
+	const auto metadataOf=[](IJobPriv* job)->FrameStore::Metadata{
+		const IRasterizer* rasterizer=job?job->GetRasterizer():nullptr;
+		const FrameStore* store=rasterizer?rasterizer->GetFrameStore():nullptr;
+		return store?store->Meta():FrameStore::Metadata();
+	};
+	const auto generationOf=[](IJobPriv* job)->std::uint64_t{
+		const IRasterizer* rasterizer=job?job->GetRasterizer():nullptr;
+		const FrameStore* store=rasterizer?rasterizer->GetFrameStore():nullptr;
+		return store?store->Generation():0u;
+	};
+	// File outputs publish on encoder observers; admit only a complete,
+	// verifiable pair (bounded wait) and return its decoded payload.
+	const auto verifiedPrimary=[&](const std::string& stem,RISECBOR64::Value& envelope)->bool{
+		for(unsigned int attempt=0u;attempt<3000u;++attempt){
+			const RISECBOR64::Bytes artifact=ReadFileBytes(root/(stem+".exr"));
+			const RISECBOR64::Bytes sidecar=ReadFileBytes(root/(stem+".exr.provenance.cbor"));
+			std::string verifyError;
+			if(!artifact.empty()&&!sidecar.empty()&&
+				VerifyFireProvenanceEXR(artifact,sidecar,verifyError)&&
+				RISECBOR64::DecodeCanonical(sidecar,envelope,&verifyError))return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		return false;
+	};
+	const auto hasReason=[](const FrameStore::Metadata& metadata,const char* reason){
+		return std::find(metadata.renderReasonCodes.begin(),metadata.renderReasonCodes.end(),
+			reason)!=metadata.renderReasonCodes.end();
+	};
+
+	// (a) fidelity_mode predictive renders and publishes a verified predictive_primary.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("predictive","predictive_primary",{"fire","qualified"},nullptr,job);
+		Check(loaded,"a predictive_qualified chem-none sequence loads under fidelity_mode predictive");
+		const MultichannelHeterogeneousMedium* medium=job?
+			dynamic_cast<const MultichannelHeterogeneousMedium*>(job->GetMedium("fire")):nullptr;
+		Check(medium&&medium->FireSequenceSourceQualification()=="predictive_qualified"&&
+			medium->FirePredictiveAllowed()&&
+			std::string(medium->GetFireRenderFidelityStatus(true))=="predictive",
+			"AddFireMediumBound builds a predictive medium from the bound manifest's qualification");
+		const bool rendered=loaded&&job->Rasterize();
+		const FrameStore::Metadata metadata=metadataOf(job);
+		Check(rendered&&metadata.renderFidelityStatus=="predictive"&&
+			metadata.renderReasonCodes.empty()&&metadata.activeFireMedia.size()==1u&&
+			metadata.activeFireMedia[0].mediaKind=="sequence_backed"&&
+			metadata.primaryArtifactFidelity=="predictive_primary",
+			"a predictive fire render completes with status predictive and no reason codes");
+		RISECBOR64::Value envelope;
+		const bool verified=rendered&&verifiedPrimary("predictive_primary",envelope);
+		const RISECBOR64::Value* payload=verified?envelope.Find("payload"):nullptr;
+		Check(payload&&payload->Find("artifact_fidelity")&&
+			payload->Find("artifact_fidelity")->GetText()=="predictive_primary"&&
+			payload->Find("render_fidelity_status")&&
+			payload->Find("render_fidelity_status")->GetText()=="predictive"&&
+			payload->Find("render_reason_codes")&&
+			payload->Find("render_reason_codes")->GetArray().empty(),
+			"the predictive render's EXR verifies as predictive_primary");
+
+		// The cross-check: a medium whose qualification no longer matches its
+		// bound manifest fails closed before workers launch.
+		MultichannelHeterogeneousMedium* mutableMedium=
+			const_cast<MultichannelHeterogeneousMedium*>(medium);
+		if(mutableMedium&&rendered){
+			const std::uint64_t generation=generationOf(job);
+			mutableMedium->ForTest_SetFireSequenceSourceQualification("preview_only");
+			Check(!job->Rasterize()&&generationOf(job)==generation,
+				"a medium/manifest qualification mismatch refuses the render before workers launch");
+			mutableMedium->ForTest_SetFireSequenceSourceQualification("predictive_qualified");
+			Check(job->Rasterize()&&metadataOf(job).renderFidelityStatus=="predictive",
+				"restoring the bound qualification restores the predictive render");
+		}
+		if(job)job->release();
+	}
+
+	// (b) monotonic aggregation over two active media, both declaration orders.
+	{
+		const std::pair<std::string,std::string> qualifiedA{"fire_a","qualified"};
+		const std::pair<std::string,std::string> qualifiedB{"fire_b","qualified"};
+		const std::pair<std::string,std::string> staticMedium{"fire_static","static"};
+		for(unsigned int order=0u;order<2u;++order){
+			const auto& first=order==0u?qualifiedA:staticMedium;
+			const auto& second=order==0u?staticMedium:qualifiedA;
+			const std::string label=order==0u?" (sequence global, static interior)":
+				" (static global, sequence interior)";
+			IJobPriv* job=nullptr;
+			const bool loaded=loadScene("predictive","mixed_predictive_"+std::to_string(order),
+				first,&second,job);
+			const std::uint64_t generation=generationOf(job);
+			const FrameStore::Metadata before=metadataOf(job);
+			Check(loaded&&!job->Rasterize()&&generationOf(job)==generation&&
+				metadataOf(job).renderFidelityStatus==before.renderFidelityStatus,
+				("one preview medium makes a predictive request fail closed"+label).c_str());
+			if(job)job->release();
+			job=nullptr;
+			const bool previewLoaded=loadScene("preview","mixed_preview_"+std::to_string(order),
+				first,&second,job);
+			const bool previewRendered=previewLoaded&&job->Rasterize();
+			const FrameStore::Metadata mixed=metadataOf(job);
+			Check(previewRendered&&mixed.renderFidelityStatus=="preview"&&
+				mixed.activeFireMedia.size()==2u&&hasReason(mixed,"producer_unqualified")&&
+				hasReason(mixed,"chem_none_unqualified")&&hasReason(mixed,"requested_preview")&&
+				mixed.primaryArtifactFidelity=="preview_primary",
+				("a qualified sequence and a static medium aggregate to preview"+label).c_str());
+			if(job)job->release();
+			job=nullptr;
+			const auto& predictiveFirst=order==0u?qualifiedA:qualifiedB;
+			const auto& predictiveSecond=order==0u?qualifiedB:qualifiedA;
+			const bool bothLoaded=loadScene("predictive","both_predictive_"+std::to_string(order),
+				predictiveFirst,&predictiveSecond,job);
+			const bool bothRendered=bothLoaded&&job->Rasterize();
+			const FrameStore::Metadata both=metadataOf(job);
+			Check(bothRendered&&both.renderFidelityStatus=="predictive"&&
+				both.renderReasonCodes.empty()&&both.activeFireMedia.size()==2u&&
+				both.primaryArtifactFidelity=="predictive_primary",
+				("two qualified sequences aggregate to predictive"+label).c_str());
+			if(job)job->release();
+		}
+	}
+
+	// (c) producer reasons in preview: preview_only keeps them; a qualified
+	// sequence now records only requested_preview.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("preview","preview_only_primary",{"fire","preview_only"},nullptr,job);
+		const bool rendered=loaded&&job->Rasterize();
+		const FrameStore::Metadata metadata=metadataOf(job);
+		RISECBOR64::Value envelope;
+		Check(rendered&&metadata.renderFidelityStatus=="preview"&&
+			hasReason(metadata,"producer_unqualified")&&hasReason(metadata,"chem_none_unqualified")&&
+			hasReason(metadata,"requested_preview")&&verifiedPrimary("preview_only_primary",envelope)&&
+			envelope.Find("payload")&&envelope.Find("payload")->Find("artifact_fidelity")&&
+			envelope.Find("payload")->Find("artifact_fidelity")->GetText()=="preview_primary",
+			"a preview_only sequence keeps producer_unqualified and chem_none_unqualified");
+		if(job)job->release();
+		job=nullptr;
+		Check(!loadScene("predictive","preview_only_refused",{"fire","preview_only"},nullptr,job),
+			"a preview_only sequence is refused under fidelity_mode predictive");
+		if(job)job->release();
+		job=nullptr;
+		const bool qualifiedLoaded=loadScene("preview","qualified_preview",{"fire","qualified"},nullptr,job);
+		const bool qualifiedRendered=qualifiedLoaded&&job->Rasterize();
+		const FrameStore::Metadata qualified=metadataOf(job);
+		Check(qualifiedRendered&&qualified.renderFidelityStatus=="preview"&&
+			qualified.renderReasonCodes==std::vector<std::string>{"requested_preview"},
+			"a predictive_qualified sequence rendered in preview records only requested_preview");
+		if(job)job->release();
+	}
+
+	if(savedMediaPath)setenv("RISE_MEDIA_PATH",savedMediaPathValue.c_str(),1);
+	else unsetenv("RISE_MEDIA_PATH");
+	std::filesystem::remove_all(root,rootError);
+}
 #endif
 
 int main(int argc,char** argv)
@@ -17321,6 +17566,10 @@ int main(int argc,char** argv)
 		return RunFireCachePlaybackContract();
 	if(argc==2&&std::strcmp(argv[1],"--fire-fast-mode-conservation-child")==0)
 		return RunFastModeConservationChild();
+	if(argc==2&&std::strcmp(argv[1],"--fire-predictive-fidelity-chain")==0){
+		RunPredictiveFidelityJobChain();
+		return failures?1:0;
+	}
 #endif
 	if(argc==2&&std::strcmp(argv[1],"--fire-production-event-step-test")==0)
 		return ProductionEventStepRegression()?0:1;
@@ -18320,6 +18569,7 @@ int main(int argc,char** argv)
 		("rise-fire-sequence-test-"+std::to_string(static_cast<unsigned long long>(
 			std::chrono::high_resolution_clock::now().time_since_epoch().count())));
 	std::filesystem::create_directories(root);
+	RunPredictiveFidelityJobChain();
 	const std::filesystem::path checkpointFixture=root/"checkpoint_fixture";
 	std::filesystem::create_directories(checkpointFixture);
 	RunPersistenceOptions identityMismatchPersistence;
