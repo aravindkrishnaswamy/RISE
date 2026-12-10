@@ -2650,7 +2650,7 @@ namespace RISE
 		//! above (R1c(i)) for rasterizer KINDS.
 		bool AgentIntegratorPinIsExplicitlyClassified( const std::string& pin );
 
-		class AgentSession
+		class AgentSession : private ICstCommitVeto   // Doc 92 S7 round 2: the commit veto (IJobPriv.h)
 		{
 		public:
 			//! Load `path` into a fresh Job via the canonical CST path and
@@ -2751,6 +2751,11 @@ namespace RISE
 			{
 				return CheckOutputPathDeltaForCandidate_( candidateText );
 			}
+
+			//! Test seam (doc 92 S7 round 2): turn OFF the pre-commit output-path checks (the per-funnel
+			//! checks and the propose_patches up-front scan), leaving ONLY the commit veto, so a test can
+			//! prove the veto alone stops what actually lands.  Never called outside tests.
+			void ForTest_SetOutputPathPrechecks( bool enabled ) { mOutputPathPrechecks = enabled; }
 
 			//! Fix-round-1 P1-A: drains any OUTSTANDING async render before
 			//! this session is destroyed.  RenderAsync's submitted closure
@@ -9395,6 +9400,7 @@ namespace RISE
 			//! session serves a request (AgentMcpAdapter's constructor), and
 			//! never mutated concurrently with a commit.
 			bool                  mOutputPathArmed = false;
+			bool                  mOutputPathPrechecks = true;   //!< ForTest_SetOutputPathPrechecks
 			OutputPathContext     mOutputPathContext;
 			OutputPathKeyCounts   mOutputPathBaseline;   //!< OutputPathValueKey() counts of the armed document
 
@@ -9414,6 +9420,22 @@ namespace RISE
 			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
 			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
 			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
+
+			//! Doc 92 S7 round 2 (ICstCommitVeto): the output-path delta on the EXACT document a Job commit is
+			//! about to retain -- after batch isolation, on the per-element fallback, on the live (controller)
+			//! and headless paths alike -- judged on the tree AND on its re-parse.  "" when unarmed.
+			std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const override;
+
+			//! Installs this session's commit veto on the calling thread for one agent call (a no-op when
+			//! unarmed) and, when `foldInto` is given, appends the veto's refusal to that message on exit.
+			struct CommitVetoScope_
+			{
+				CommitVetoScope_( const AgentSession& s, std::string* foldInto );
+				~CommitVetoScope_();
+				ScopedCstCommitVeto scope;
+				std::string*        fold;
+				bool                armed;
+			};
 
 			//! compare_to_reference: the HOST-registered reference set (see
 			//! SetReferenceImages's doc).  Empty until a host registers at

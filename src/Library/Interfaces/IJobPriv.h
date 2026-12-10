@@ -187,6 +187,39 @@ namespace RISE
 	//! must fall back to committing the elements one at a time through the single primitives.
 	const int kCstEditBatchNeedsSequential = -3;
 
+	//! Doc 92 S7 review round 2: a COMMIT VETO.  An agent session that polices what may be committed (output-path
+	//! containment) installs one on ITS OWN THREAD for the duration of an agent call (ScopedCstCommitVeto).  Every
+	//! Job commit point an agent edit can reach -- the shared full re-derive (RederiveCstDocumentFull_: inserts,
+	//! removes, whole-document swaps, batches, D2 param edits, the isolation commit and the per-element fallback)
+	//! and the param-edit entry (DeriveEditedCstDocument_, before its incremental fast path touches the live Job)
+	//! -- asks it about the EXACT document it is about to retain, after any batch isolation has dropped elements.
+	//! Thread-local, so a GUI user's own edits on another thread are never judged by it; the SceneEditController
+	//! commits an agent's edits on the calling thread, so the live (GUI) and headless paths both pass through it.
+	//! "" = allow; otherwise the commit is refused (head and live scene untouched).
+	class ICstCommitVeto
+	{
+	public:
+		virtual ~ICstCommitVeto() {}
+		virtual std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const = 0;
+	};
+	//! The veto installed on the calling thread (null when none).
+	const ICstCommitVeto* CurrentCstCommitVeto();
+	//! Install `veto` (may be null = none) for this scope on this thread; restores the previous one on exit.
+	class ScopedCstCommitVeto
+	{
+	public:
+		explicit ScopedCstCommitVeto( const ICstCommitVeto* veto );
+		~ScopedCstCommitVeto();
+	private:
+		ScopedCstCommitVeto( const ScopedCstCommitVeto& );             // deleted
+		ScopedCstCommitVeto& operator=( const ScopedCstCommitVeto& );  // deleted
+		const ICstCommitVeto* mPrev;
+	};
+	//! The last refusal a veto gave on this thread, and clears it ("" when none since the last call).
+	std::string TakeLastCstCommitVetoMessage();
+	//! How many commits a veto has refused on this thread (monotonic; a caller compares before/after).
+	unsigned long CstCommitVetoRefusalCount();
+
 	//! The ONE wording (and raw code) of a chunk insert that landed cleanly through a full re-derive -- written by
 	//! the headless fold (AgentSession.cpp FoldChunkCode) and every controller fold (SceneEditController.cpp), and
 	//! read by the agent wire's clean-success classifier (AgentRpc.cpp IsCleanChunkSuccess, docs/agentic-redesign/

@@ -23166,7 +23166,13 @@ static void TestOutputPathCommentSplice()
 {
 	std::printf( "S7-P1: comment splicing across edits, and the RISE output subdirectories...\n" );
 	const char* const kEvil = "/tmp/rise_s7_p1_outside/evil";
-	const std::string plant = std::string( "file_rasterizeroutput\n{\n\tmultiple TRUE\n\ttype PNG\n\t# */ pattern " ) + kEvil + "\n}\n";
+	// The planted chunk carries its OWN legitimate pattern (round 2: an ABSENT pattern is judged at the
+	// writer's default `none`, which an armed session may not introduce), then the commented-out evil one.
+	auto plantFor = [&]( const std::string& root ) {
+		return std::string( "file_rasterizeroutput\n{\n\tpattern " ) +
+		       ( root.empty() ? std::string( "rendered/p1/frame" ) : root + "/rendered/p1/frame" ) +
+		       "\n\tmultiple TRUE\n\ttype PNG\n\t# */ pattern " + kEvil + "\n}\n";
+	};
 
 	for( int armed = 1; armed >= 0; --armed ) {
 		const std::string tag = armed ? "S7-P1 armed: " : "S7-P1 InProcess control: ";
@@ -23178,7 +23184,7 @@ static void TestOutputPathCommentSplice()
 		if( armed ) s->ArmOutputPathContainment();
 
 		// THE REVIEWER'S EXACT SEQUENCE.  Step 1 is a comment: it lands.
-		const Agent::AgentChunkResult r1 = s->InsertChunk( plant );
+		const Agent::AgentChunkResult r1 = s->InsertChunk( plantFor( s->ProjectRoot() ) );
 		Check( r1.applied, tag + "step 1 (a `# */ pattern <outside>` COMMENT inside a file output) lands (" + r1.message + ")" );
 		Check( !S7Live( s->ReadDocument(), kEvil ), tag + "after step 1 the planted pattern is not live" );
 		// Step 2 opens a block comment through a Bool value.
@@ -23237,12 +23243,12 @@ static void TestOutputPathCommentSplice()
 			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
 			s->ArmOutputPathContainment();
 			( void )s->InsertChunk( "uniformcolor_painter\n{\n\tname s7_rev_open\n\tcolor 0.2 0.2 0.2\n}\n/*" );
-			( void )s->InsertChunk( plant );
+			( void )s->InsertChunk( plantFor( s->ProjectRoot() ) );
 			Check( !S7Live( s->ReadDocument(), kEvil ),
 			       "S7-P1 reverse order (`/*` planted first by an insert, `*/ pattern` second): no live outside pattern" );
 			std::vector<std::string> batch;
 			batch.push_back( "uniformcolor_painter\n{\n\tname s7_rev_b\n\tcolor 0.3 0.3 0.3\n}\n/*" );
-			batch.push_back( plant );
+			batch.push_back( plantFor( s->ProjectRoot() ) );
 			( void )s->InsertChunks( batch );
 			Check( !S7Live( s->ReadDocument(), kEvil ), "S7-P1 both halves in ONE insert_chunks batch: no live outside pattern" );
 			s.reset();
@@ -23285,6 +23291,158 @@ static void TestOutputPathCommentSplice()
 	}
 }
 
+//----------------------------------------------------------------------
+// Doc 92 S7 review round 2.
+//
+// P1 -- the propose_patches BATCH BYPASS.  Element 0 renames `flag` to an
+// illegal simulation name: it passes the batch preview, fails the derive
+// and is DROPPED at flush.  Element 1 sets `flag`'s cache to an absolute
+// path: against the preview (where `flag` is already renamed) it "did not
+// apply" and was waved through, and at flush it re-landed on the real head.
+// Three layers now stop it: the up-front scan against the real head, the
+// refusal of an element that does not apply, and the COMMIT VETO that judges
+// the document a Job commit actually retains (after isolation drops an
+// element, and on the per-element fallback).  ForTest_SetOutputPathPrechecks
+// switches the first two off so each veto path is proved on its own.
+//
+// P2 -- the TREE and its RE-PARSE disagree: a user scene ending in an
+// unterminated `/* ...` loads; a chunk spliced in after it is live in the
+// tree but swallowed by the comment in the bytes.
+//----------------------------------------------------------------------
+static const char* const kS7BatchEvil = "/tmp/rise_s7_r2_batch_evil";
+
+static bool S7TreeOrBytesCarry( Job* pJob, const std::string& needle )
+{
+	const RISE::Cst::Document* d = pJob->GetCstDocument();
+	if( !d ) return false;
+	for( const Agent::OutputPathValue& v : Agent::CollectOutputPathValues( *d ) )
+		if( v.value.find( needle ) != std::string::npos ) return true;
+	return S7Live( RISE::Cst::SerializeCst( *d ), needle );
+}
+
+static void TestOutputPathBatchCommitVeto()
+{
+	std::printf( "S7-R2: propose_patches batch bypass (commit veto) and tree/re-parse divergence...\n" );
+	const std::string simScene = std::string( kScene ) +
+		"\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
+		"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+
+	auto makePatches = []( bool middle ) {
+		std::vector<Agent::AgentSetPatch> ps;
+		if( middle ) {
+			Agent::AgentSetPatch r; r.target = "sph"; r.kind = "sphere_geometry"; r.param = "radius"; r.value = "0.9";
+			ps.push_back( r );
+		}
+		Agent::AgentSetPatch rn; rn.target = "flag"; rn.kind = "cloth_simulation"; rn.param = "name"; rn.value = "flag.x";
+		Agent::AgentSetPatch ca; ca.target = "flag"; ca.kind = "cloth_simulation"; ca.param = "cache"; ca.value = kS7BatchEvil;
+		ps.push_back( rn );
+		ps.push_back( ca );
+		if( middle ) std::swap( ps[0], ps[1] );   // [rename, radius, cache]: the dropped element is NOT last
+		return ps;
+	};
+
+	struct Case { const char* label; bool armed; bool prechecks; bool controller; int budget; bool middle; bool expectLand; };
+	const Case cases[] = {
+		{ "unarmed control (headless) -- the bypass is real",                false, true,  false, -1, false, true  },
+		{ "armed, the exact 2-element repro (headless)",                     true,  true,  false, -1, false, false },
+		{ "armed, 3 elements, the dropped one in the MIDDLE (headless)",     true,  true,  false, -1, true,  false },
+		{ "armed, the exact repro through a live controller",                true,  true,  true,  -1, false, false },
+		{ "VETO ONLY, headless batch isolation",                             true,  false, false, -1, false, false },
+		{ "VETO ONLY, headless per-element fallback (isolation budget 0)",   true,  false, false,  0, false, false },
+		{ "VETO ONLY, 3 elements (middle drop), headless isolation",         true,  false, false, -1, true,  false },
+		{ "VETO ONLY, controller batch isolation",                           true,  false, true,  -1, false, false },
+		{ "VETO ONLY, controller per-element fallback (isolation budget 0)", true,  false, true,   0, false, false },
+	};
+	int idx = 0;
+	for( const Case& cs : cases ) {
+		const std::string tag = std::string( "S7-R2 " ) + cs.label + ": ";
+		char name[64]; std::snprintf( name, sizeof( name ), "agentcrud_s7r2_%d.RISEscene", idx++ );
+		const std::string tmp = TempPath( name );
+		Job* pJob = LoadScene( simScene.c_str(), tmp );
+		Check( pJob != nullptr, tag + "fixture loads" );
+		if( !pJob ) continue;
+		if( cs.budget >= 0 ) pJob->ForTest_SetCstBatchIsolationBudget( cs.budget );
+		{
+			std::unique_ptr<TestController> c;
+			if( cs.controller ) { c.reset( new TestController( *pJob, /*simulatedRenderMs*/ 0 ) ); c->Start(); }
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			if( c ) s->AttachController( c.get() );
+			if( cs.armed ) { s->ArmOutputPathContainment(); s->ForTest_SetOutputPathPrechecks( cs.prechecks ); }
+			const std::vector<Agent::AgentPatchResult> rs = s->ProposePatches( makePatches( cs.middle ), nullptr );
+			const bool landed = S7TreeOrBytesCarry( pJob, kS7BatchEvil );
+			if( cs.expectLand )
+				Check( landed, tag + "the absolute cache LANDS on an unarmed session (so the armed cases test a real path)" );
+			else {
+				Check( !landed, tag + "MONEY: the absolute cache never reaches the committed document" );
+				bool cacheApplied = false;
+				for( const auto& r : rs ) if( r.applied && r.message.find( "cache" ) != std::string::npos ) cacheApplied = true;
+				Check( !cacheApplied, tag + "no element reports the cache as applied" );
+				bool named = false;
+				for( const auto& r : rs ) if( S7Refused( r.message ) ) named = true;
+				Check( named, tag + "the refusal names the output-path rule" );
+			}
+			if( c ) { s->AttachController( nullptr ); c->Stop(); }
+			s.reset();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	// P2: a user scene ENDING in an unterminated block comment.
+	for( int prechecks = 1; prechecks >= 0; --prechecks ) {
+		const std::string tag = prechecks ? "S7-R2/P2 armed: " : "S7-R2/P2 VETO ONLY: ";
+		const std::string tmp = TempPath( prechecks ? "agentcrud_s7r2_p2a.RISEscene" : "agentcrud_s7r2_p2b.RISEscene" );
+		const std::string scene = std::string( kScene ) + "\n/* the user's notes, never closed\n";
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, tag + "a scene ending in an unterminated `/*` loads" );
+		if( !pJob ) continue;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		s->ArmOutputPathContainment();
+		s->ForTest_SetOutputPathPrechecks( prechecks != 0 );
+		const Agent::AgentChunkResult r = s->InsertChunk(
+			"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r2_p2/out\n\ttype PNG\n}\n" );
+		Check( !r.applied, tag + "an insert that would be live in the TREE but swallowed in the BYTES is refused (" +
+		       r.message.substr( 0, 200 ) + ")" );
+		Check( !S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r2_p2" ), tag + "MONEY: the live tree carries no outside pattern" );
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+	{
+		// InProcess control: the same insert lands in the tree (today's behaviour).
+		const std::string tmp = TempPath( "agentcrud_s7r2_p2c.RISEscene" );
+		const std::string scene = std::string( kScene ) + "\n/* the user's notes, never closed\n";
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			const Agent::AgentChunkResult r = s->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r2_p2/out\n\ttype PNG\n}\n" );
+			Check( r.applied && S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r2_p2" ),
+			       "S7-R2/P2 InProcess control: the insert lands in the tree, so the armed refusal is not vacuous" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// P3: an ABSENT pattern is judged at the writer's default (`none`, cwd- or folder-relative).
+	{
+		const std::string tmp = TempPath( "agentcrud_s7r2_p3.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			const Agent::AgentChunkResult r = s->InsertChunk( "file_rasterizeroutput\n{\n\ttype PNG\n}\n" );
+			Check( !r.applied && S7Refused( r.message ) && r.message.find( "none" ) != std::string::npos,
+			       "S7-R2/P3 a file output with NO pattern (writer default `none`) is judged and refused (" +
+			       r.message.substr( 0, 200 ) + ")" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -23299,6 +23457,7 @@ int main()
 	TestHeadlessInsert();
 	TestOutputPathContainment();
 	TestOutputPathCommentSplice();
+	TestOutputPathBatchCommitVeto();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

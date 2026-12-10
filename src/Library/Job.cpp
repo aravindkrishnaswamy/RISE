@@ -18212,6 +18212,8 @@ int Job::ApplyCstParamRemoveChecked( const char* entityName, const char* entityK
 int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId id, const char* entityName, const char* role, bool requireFullDerivability )
 {
 	RISE::Cst::Document d1 = std::move( d1in );
+	// Doc 92 S7 round 2: the commit veto, BEFORE DeriveToJobIncremental can touch the live Job.
+	if( CstCommitVetoed_( d1, role ) ) return 0;
 	std::vector<RISE::Cst::NodeId> closure = RISE::Cst::DocEditClosure( d1, id );
 	if( closure.empty() ) return 0;   // id resolved but produced no closure (should not happen)
 
@@ -18262,6 +18264,32 @@ int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId
 // inserted chunk IS a rasterizer, so the document-derived activation (last rasterizer chunk in document
 // order = the appended insert) stands and the live active integrator matches what a save+reload would
 // activate.  Restoring the pre-insert rasterizer there would silently diverge live from reload.
+// Doc 92 S7 round 2: the per-thread commit veto (see IJobPriv.h ICstCommitVeto).
+namespace
+{
+	thread_local const RISE::ICstCommitVeto* tCstCommitVeto = nullptr;
+	thread_local std::string                 tCstCommitVetoMessage;
+	thread_local unsigned long               tCstCommitVetoRefusals = 0;
+}
+
+const RISE::ICstCommitVeto* RISE::CurrentCstCommitVeto() { return tCstCommitVeto; }
+RISE::ScopedCstCommitVeto::ScopedCstCommitVeto( const ICstCommitVeto* veto ) : mPrev( tCstCommitVeto ) { tCstCommitVeto = veto; }
+RISE::ScopedCstCommitVeto::~ScopedCstCommitVeto() { tCstCommitVeto = mPrev; }
+std::string RISE::TakeLastCstCommitVetoMessage() { std::string m; m.swap( tCstCommitVetoMessage ); return m; }
+unsigned long RISE::CstCommitVetoRefusalCount() { return tCstCommitVetoRefusals; }
+
+bool Job::CstCommitVetoed_( const RISE::Cst::Document& candidate, const char* ctx ) const
+{
+	const RISE::ICstCommitVeto* veto = tCstCommitVeto;
+	if( !veto || !pCstDocument ) return false;
+	const std::string why = veto->VetoCstCommit( *pCstDocument, candidate );
+	if( why.empty() ) return false;
+	tCstCommitVetoMessage = why;
+	++tCstCommitVetoRefusals;
+	GlobalLog()->PrintEx( eLog_Warning, "Job:: %s refused by the commit veto: %s", ctx ? ctx : "(edit)", why.c_str() );
+	return true;
+}
+
 int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* diagContext, std::string* outFirstDryRunDiag, bool restoreActiveRasterizer )
 {
 	return RederiveCstDocumentFull_( std::move( editedDoc ), diagContext, outFirstDryRunDiag, restoreActiveRasterizer, /*skipDryRun*/ false );
@@ -18273,6 +18301,8 @@ int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* 
 int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* diagContext, std::string* outFirstDryRunDiag, bool restoreActiveRasterizer, bool skipDryRun )
 {
 	RISE::Cst::Document d1 = std::move( editedDoc );
+	// Doc 92 S7 round 2: the calling thread's commit veto judges the EXACT document about to be retained.
+	if( CstCommitVetoed_( d1, diagContext ) ) return 0;   // head + live scene untouched
 	char vbuf[256]; vbuf[0] = '\0';
 	const bool hasVar = GetActiveSceneVariant( vbuf, sizeof( vbuf ) );
 	const char* activeVariant = ( hasVar && vbuf[0] ) ? vbuf : "none";
@@ -19609,8 +19639,15 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 	std::snprintf( ctx, sizeof( ctx ), "edit batch (%u elements)", static_cast<unsigned int>( n ) );
 	std::string firstDiag;
 	const std::chrono::steady_clock::time_point wholeT0 = std::chrono::steady_clock::now();
+	const unsigned long vetoesBefore = RISE::CstCommitVetoRefusalCount();
 	int code = RederiveCstDocumentFull_( std::move( whole ), ctx, &firstDiag,
 	                                     /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ false );
+	if( code == 0 && RISE::CstCommitVetoRefusalCount() != vetoesBefore ) {
+		// Doc 92 S7 round 2: the commit veto refused the batch -- refuse EVERY element, commit nothing.  (The
+		// isolation path below is not entered: its final commit would be vetoed again anyway.)
+		for( std::size_t i = 0; i < n; ++i ) { outcomes[i].code = 0; outcomes[i].insertedAt = -1; outcomes[i].diag = "refused by the commit veto"; }
+		return 0;
+	}
 	// When it fails this was ONLY the (cold, whole-batch) dry-run -- the realistic unit cost of an isolation step.
 	const double wholeDryRunSeconds =
 		std::chrono::duration<double>( std::chrono::steady_clock::now() - wholeT0 ).count();

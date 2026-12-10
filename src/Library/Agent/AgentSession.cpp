@@ -3531,12 +3531,40 @@ namespace RISE
 			if( !mOutputPathArmed ) return std::string();
 			const OutputPathKeyCounts allowed =
 				MaxOutputPathKeyCounts( mOutputPathBaseline, OutputPathValueKeyCounts( CollectOutputPathValues( head ) ) );
-			return CheckOutputPathDelta( CollectOutputPathValues( candidate ), allowed, OutputPathContextNow_() );
+			const OutputPathContext ctx = OutputPathContextNow_();
+			// BOTH readings of the candidate (review round 2, P2): the TREE is what the live scene derives
+			// from now; its RE-PARSE is what the next save / reload / bake derives from.  They differ when a
+			// comment swallows (or releases) text -- e.g. a chunk spliced in after a user's unterminated `/*`.
+			std::string why = CheckOutputPathDelta( CollectOutputPathValues( candidate ), allowed, ctx );
+			if( why.empty() )
+				why = CheckOutputPathDelta( CollectOutputPathValues(
+					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( candidate ) ) ), allowed, ctx );
+			return why;
+		}
+
+		std::string AgentSession::VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const
+		{
+			return CheckOutputPathDelta_( head, candidate );
+		}
+
+		AgentSession::CommitVetoScope_::CommitVetoScope_( const AgentSession& s, std::string* foldInto )
+		: scope( s.mOutputPathArmed ? static_cast<const ICstCommitVeto*>( &s ) : nullptr )
+		, fold( foldInto )
+		, armed( s.mOutputPathArmed )
+		{
+			if( armed ) ( void )TakeLastCstCommitVetoMessage();   // start clean
+		}
+
+		AgentSession::CommitVetoScope_::~CommitVetoScope_()
+		{
+			if( !armed || !fold ) return;
+			const std::string why = TakeLastCstCommitVetoMessage();
+			if( !why.empty() ) *fold += " -- refused at commit (output-path containment): " + why;
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
 		{
-			if( !mOutputPathArmed ) return std::string();
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
 			// The FULL document after the inserts, re-parsed from its bytes --
 			// never the fragment alone: a fragment can carry one half of a
 			// comment pair whose other half is already in the document.
@@ -3550,12 +3578,12 @@ namespace RISE
 				e.chunkText = t;
 				( void )ApplyEditToDocumentCopy_( work, e );   // a refused element would not land either
 			}
-			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( work ) ) );
+			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse (CheckOutputPathDelta_)
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const
 		{
-			if( !mOutputPathArmed ) return std::string();
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
 			// NO pre-filter (review P1-1): a value of ANY parameter can open a
 			// comment that swallows text after it, so every patch is judged on
 			// the full re-parsed document it would produce.
@@ -3570,13 +3598,18 @@ namespace RISE
 			e.value        = patch.value;
 			e.occ          = patch.hasOccurrence ? patch.occurrence : 0;
 			e.occAddressed = patch.hasOccurrence;
-			if( !ApplyEditToDocumentCopy_( work, e ) ) return std::string();   // does not apply: the commit refuses it too
-			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( work ) ) );
+			// Review round 2 (P1): a patch that does not apply to the document it is judged against is REFUSED,
+			// not waved through -- in a batch that document is the preview, and an element that does not apply
+			// there can still land on the real head at flush when an earlier element is dropped.
+			if( !ApplyEditToDocumentCopy_( work, e ) )
+				return "this edit does not apply to the document it would commit to (entity/param not found, or an "
+				       "earlier element of this batch changed its target), so its output paths cannot be checked";
+			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const
 		{
-			if( !mOutputPathArmed ) return std::string();
+			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
 			const Document headDoc = snap.hasDocument ? RISE::Cst::ParseToCst( snap.document ) : Document();
 			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( candidateText ) );
@@ -11054,6 +11087,7 @@ namespace RISE
 			// Cheap on the common path -- see CaptureHeadRevisionSnapshot_.
 			CaptureHeadRevisionSnapshot_();
 			AgentPatchResult r;
+			CommitVetoScope_ vetoScope( *this, &r.message );   // Doc 92 S7 round 2: the commit veto for this call
 			BuildPlanGiveUpFold_ g2Fold{ r.message, std::string() };
 			// S1 (2026-08-11): the phase machinery's own give-up fold (a second
 			// instance, never a shared field -- see InsertChunk's identical
@@ -13162,6 +13196,46 @@ namespace RISE
 			// element carrying the caller's base version commits immediately,
 			// which keeps the stale-base-is-batch-fatal rule below unchanged.
 			FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+
+			// Doc 92 S7 review round 2 (P1): an UP-FRONT scan of every element against the REAL head, on its
+			// own, mirroring InsertChunks' whole-batch scan: one escaping element refuses the whole batch.
+			// (Each element is judged again against the batch preview as it is deferred, and the commit veto
+			// judges the final document at flush, after any element is dropped.)  An element that does not
+			// apply to the real head on its own (it depends on an earlier element) is left to those two.
+			if( mOutputPathArmed && mOutputPathPrechecks ) {
+				const AgentDocumentSnapshot real = ReadDocumentSnapshot();
+				if( real.hasDocument ) {
+					const Document headDoc = RISE::Cst::ParseToCst( real.document );
+					for( std::size_t i = 0; i < patches.size(); ++i ) {
+						Document work = headDoc;
+						CstBatchEdit e;
+						e.entityName   = patches[i].target;
+						e.entityKind   = patches[i].kind;
+						e.role         = patches[i].param;
+						e.value        = patches[i].value;
+						e.occ          = patches[i].hasOccurrence ? patches[i].occurrence : 0;
+						e.occAddressed = patches[i].hasOccurrence;
+						if( !ApplyEditToDocumentCopy_( work, e ) ) continue;
+						const std::string clause = CheckOutputPathDelta_( headDoc, work );
+						if( clause.empty() ) continue;
+						char buf[96];
+						std::snprintf( buf, sizeof( buf ), "propose_patches refused: NOTHING was applied (patches[%d]) -- ",
+						               static_cast<int>( i ) );
+						for( std::size_t j = 0; j < patches.size(); ++j ) {
+							AgentPatchResult e2;
+							e2.applied     = false;
+							e2.retriable   = false;
+							e2.rawCode     = 0;
+							e2.status      = "rejected";
+							e2.headVersion = real.headVersion;
+							e2.message     = std::string( buf ) + clause;
+							out.push_back( e2 );
+						}
+						return out;
+					}
+				}
+			}
+
 			EditBatchCollector_ batch;
 			batch.patchOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -13326,6 +13400,11 @@ namespace RISE
 		void AgentSession::FlushEditBatch_()
 		{
 			if( !mEditBatch || mEditBatch->pending.empty() ) return;
+			// Doc 92 S7 round 2: the commit veto judges what ACTUALLY lands (the batch's final document after
+			// isolation drops an element, or each per-element fallback commit).  Its refusal is folded into
+			// every element's message below.
+			CommitVetoScope_ vetoScope( *this, nullptr );
+			const unsigned long vetoesBefore = CstCommitVetoRefusalCount();
 			EditBatchCollector_& batch = *mEditBatch;
 			// Take the elements OUT first: from here on ReadDocumentSnapshot reads the REAL head again, which
 			// is what every post-commit analysis below must see.
@@ -13342,7 +13421,15 @@ namespace RISE
 				if( !field.empty() ) field += "  ";
 				field += notice;
 			};
+			std::string vetoWhy;
+			bool        vetoRead = false;
+			auto foldVeto = [&]( std::string& msg, bool applied ) {
+				if( !vetoRead ) { vetoRead = true; if( CstCommitVetoRefusalCount() != vetoesBefore ) vetoWhy = TakeLastCstCommitVetoMessage(); }
+				if( !applied && !vetoWhy.empty() )
+					msg += " -- refused at commit (output-path containment): " + vetoWhy;
+			};
 			auto finishInsert = [&]( AgentChunkResult& r, PendingBatchEdit_& p ) {
+				foldVeto( r.message, r.applied );
 				r.message += p.autoParentNotice;                                   // AutoParentNoticeFold_
 				if( ResultMutatedDocument_( r ) )                                  // AttributeOnApply_
 					AttributeChunkToActiveElement_( r.name, r.kind );
@@ -13352,6 +13439,7 @@ namespace RISE
 					( *batch.chunkOut )[ p.outIndex ] = r;
 			};
 			auto finishPatch = [&]( AgentPatchResult& r, PendingBatchEdit_& p ) {
+				foldVeto( r.message, r.applied );
 				if( ResultMutatedDocument_( r ) && !p.attrName.empty() )           // AttributePatchOnApply_
 					AttributeChunkToActiveElement_( p.attrName, p.attrKind );
 				foldNotice( r.message, p.s1Notice );                               // s1Fold
@@ -13641,6 +13729,7 @@ namespace RISE
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
 			AgentChunkResult r;
+			CommitVetoScope_ vetoScope( *this, &r.message );   // Doc 92 S7 round 2: the commit veto for this call
 			BuildPlanGiveUpFold_ g2Fold{ r.message, std::string() };
 			// S1 (2026-08-11): the phase machinery's OWN give-up fold, a second
 			// instance of the same destructor-time appender rather than a reuse
@@ -17373,6 +17462,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -19535,6 +19625,7 @@ namespace RISE
 		                                            const std::string& kind,
 		                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			CommitVetoScope_ vetoScope( *this, nullptr );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -19720,6 +19811,7 @@ namespace RISE
 		AgentSession::AgentRemoveBatchResult AgentSession::RemoveChunks( const std::vector<std::string>& targets,
 		                                                                const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			CommitVetoScope_ vetoScope( *this, nullptr );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -39884,6 +39976,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -40322,6 +40415,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -41436,6 +41530,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -42041,6 +42136,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -43801,6 +43897,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -44556,6 +44653,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -45103,6 +45201,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -45589,6 +45688,7 @@ namespace RISE
 			}
 
 
+			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{

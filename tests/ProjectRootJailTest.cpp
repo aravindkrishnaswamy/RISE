@@ -315,6 +315,12 @@ static void TestCollect()
 		Check( v[1].name == "last" && v[2].name == "last", "the chunk name is the LAST `name` (the derive's bag rule)" );
 		Check( v[1].value == "caches/a" && v[2].value == "/tmp/second", "both `cache` lines are seen (the bag keeps the last)" );
 	}
+	const std::vector<OutputPathValue> absent = CollectOutputPathValuesInText( "file_rasterizeroutput\n{\n\ttype\tPNG\n}\n" );
+	Check( absent.size() == 1 && absent[0].param == "pattern" && absent[0].value == "none",
+	       "an ABSENT pattern is collected at the writer's default `none` (round 2)" );
+	const std::vector<OutputPathValue> absentHs = CollectOutputPathValuesInText(
+		"hyperspectral_radiometric_rasterizer\n{\n\tspp\t1\n}\n" );
+	Check( absentHs.empty(), "absent hyperspectral prefixes write nothing, so nothing is collected" );
 	const std::vector<OutputPathValue> multi = CollectOutputPathValuesInText( "file_rasterizeroutput\n{\n\tpattern\ta  b\n}\n" );
 	Check( multi.size() == 1 && multi[0].value == "a b", "a multi-token value is joined with one space, like ChunkParamPairs" );
 }
@@ -375,7 +381,8 @@ static void TestContainment( const fs::path& base )
 	// cache (SceneDirectory).
 	Check( ok( "cloth_simulation", "cache", "caches/new_one", S, ctx ), "cache: a new directory under caches/ is accepted" );
 	Check( ok( "cloth_simulation", "cache", "caches/empty", S, ctx ), "cache: an empty existing directory is accepted" );
-	Check( ok( "cloth_simulation", "cache", "caches/rise_cache", S, ctx ), "cache: an existing RISE cache (manifest.cbor) is accepted" );
+	Check( !ok( "cloth_simulation", "cache", "caches/rise_cache", S, ctx ),
+	       "cache: an existing RISE cache (manifest.cbor) is NOT adoptable by a new value (round 2: it would be retired)" );
 	Check( ok( "cloth_simulation", "cache", root + "/caches/new_abs", S, ctx ), "cache: an absolute path inside caches/ is accepted" );
 	for( const char* bad : { "caches/userdata", "caches/afile", ".", "textures", "caches", "caches/../textures", "/tmp/x", "~/x" } )
 		Check( !ok( "cloth_simulation", "cache", bad, S, ctx ), std::string( "cache refused: `" ) + bad + "`" );

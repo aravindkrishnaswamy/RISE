@@ -416,6 +416,26 @@ namespace RISE
 					o.base    = p->second;
 					mine.push_back( o );
 				}
+				// An ABSENT flagged parameter still writes, at the writer's own default (review round 2): a
+				// `file_rasterizeroutput` with no `pattern` writes `<output folder or cwd>none.<ext>`
+				// (bag.GetString( "pattern", "none" )).  The hyperspectral prefixes have no write when absent
+				// (an empty output_prefix is refused by the rasterizer; no checkpoint_prefix = no checkpoints),
+				// and a simulation with no `cache` uses the per-user RISE cache (an accepted residual, §3.4).
+				struct AbsentDefault_ { const char* keyword; const char* param; const char* value; };
+				static const AbsentDefault_ kAbsent[] = { { "file_rasterizeroutput", "pattern", "none" } };
+				for( const AbsentDefault_& d : kAbsent ) {
+					if( c->role != d.keyword ) continue;
+					bool present = false;
+					for( const OutputPathValue& o : mine ) if( o.param == d.param ) present = true;
+					const auto p = kw->second.find( d.param );
+					if( present || p == kw->second.end() ) continue;
+					OutputPathValue o;
+					o.keyword = c->role;
+					o.param   = d.param;
+					o.value   = d.value;
+					o.base    = p->second;
+					mine.push_back( o );
+				}
 				for( OutputPathValue& o : mine ) { o.name = chunkName; out.push_back( o ); }
 			}
 
@@ -551,9 +571,12 @@ namespace RISE
 				return b == OutputPathBase::SceneDirectory ? kOutputPathCachesSubdir : kOutputPathRenderedSubdir;
 			}
 
-			//! A cache directory a bake may take over: missing, empty, or a
-			//! RISE cache (manifest.cbor).  Anything else is user data that
-			//! the side-output and checkpoint clean-up could delete.
+			//! A cache directory a NEW value may name: missing or empty.  An
+			//! existing RISE cache is NOT adoptable either (review round 2):
+			//! a harness simulation pointed at the user's baked cache would
+			//! retire it (the worker replaces a cache of another key, and the
+			//! side-output / checkpoint clean-up deletes inside it).  A cache
+			//! the user authored stays allowed through the baseline.
 			std::string WhyCacheNotAdoptable_( const std::string& dir )
 			{
 				std::error_code ec;
@@ -565,11 +588,8 @@ namespace RISE
 				std::filesystem::directory_iterator it( dir, ec ), end;
 				if( ec ) return "it cannot be listed";
 				if( it == end ) return std::string();   // empty
-				const std::filesystem::file_status m =
-					std::filesystem::symlink_status( std::filesystem::path( dir ) / "manifest.cbor", ec );
-				if( m.type() == std::filesystem::file_type::regular ) return std::string();
-				return "it is an existing directory that is not empty and holds no RISE `manifest.cbor`; a bake "
-				       "may delete inside its cache directory";
+				return "it is an existing directory that is not empty (a bake replaces and deletes inside its cache "
+				       "directory, so a new cache must name a directory that does not exist yet or is empty)";
 			}
 
 			std::string WhyOneSpelling_( const std::string& spelling, const OutputPathValue& v, const OutputPathContext& ctx )

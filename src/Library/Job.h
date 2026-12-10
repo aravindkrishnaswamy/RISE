@@ -4074,6 +4074,9 @@ namespace RISE
 		//! active variant forced).  True iff it derived with NO diagnostic; else `outFirstDiag` (if non-null)
 		//! receives the first one.  Mutates nothing on this Job.
 		bool DryRunCstDocument_( const RISE::Cst::Document& doc, std::string* outFirstDiag );
+		//! Doc 92 S7 round 2: true (and logged, and recorded for TakeLastCstCommitVetoMessage) when the calling
+		//! thread's ICstCommitVeto refuses retaining `candidate` in place of the current head.
+		bool CstCommitVetoed_( const RISE::Cst::Document& candidate, const char* ctx ) const;
 		//! Batched agent edits (2026-10-16): the parse/refusal half of ApplyCstInsertChunk, against an
 		//! ARBITRARY base document (the retained head for the single verb, the batch's evolving document for
 		//! ApplyCstEditBatch) -- one copy of every refusal rule so the two can never drift.  Returns 1 when
