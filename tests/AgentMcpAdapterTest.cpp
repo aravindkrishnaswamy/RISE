@@ -1833,6 +1833,9 @@ int main()
 					       t->find( "Do not call insert_chunks" ) != std::string::npos && t->find( "base-centre" ) != std::string::npos,
 					       "P2 a read-only recipe (Read, Headless+Propose) says it cannot edit, offers no editing or revert verbs, keeps the clean-room rules" );
 				}
+				const std::string guiRead = build( McpSessionClass::GuiFull, AgentAutonomy::Read );
+				Check( read.find( "--agent-autonomy=commit" ) != std::string::npos && guiRead.find( "--agent-autonomy" ) == std::string::npos &&
+				       guiRead.find( "Harness access" ) != std::string::npos, "P3 the read-only recipe points a GUI session at Harness access, a headless one at --agent-autonomy" );
 				Check( review.find( "STAGED" ) != std::string::npos && review.find( "revert_to_revision" ) == std::string::npos &&
 				       review.find( "insert_chunks" ) != std::string::npos, "P2 the review recipe stages proposals and has no revert" );
 			}

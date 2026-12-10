@@ -23,7 +23,7 @@
 //
 //    Method groups (mapped to AgentSession):
 //      Read / inspection / validation:
-//        read_document      {outline?, chunks?, kinds?, offset?, limit?, byteOffset?}
+//        read_document      {outline?, chunks?, kinds?, offset?, limit?, byteOffset?, ifHeadVersion?}
 //                           -> {document, hasDocument, headVersion:{uuid,revision}}
 //                           (doc 92 S4: the document is a list of pieces (a chunk plus the
 //                           non-chunk text before it); outline -> {index,keyword,name,bytes} per
@@ -36,7 +36,7 @@
 //                           across `keywords` + `keyword`.  Stateless.
 //        read_skill         {name?, section?} -> index {skills:[...], note?} or {name, markdown};
 //                           `section` = a `##` heading slug (doc 92 S4); external MCP classes
-//                           answer a whole-skill read over 32 KB with its section index.
+//                           answer a whole-skill read over 36 KB (wire) with its section index.
 //                           bare skill names only (no path separators / "..").  Stateless.
 //        validate           {text?} -> {diagnostics:[...], validated:"head"|"text", headVersion?};
 //                           validates candidate text (stateless) or retained head.
@@ -181,8 +181,8 @@ namespace RISE
 			//! with truncated:true.  `skillBytes`: a whole-skill read_skill over
 			//! this answers the section index with truncated:true.  Never
 			//! RPC-reachable.
-			static const std::size_t kExternalDocumentGuardBytes = 32 * 1024;
-			static const std::size_t kExternalSkillGuardBytes    = 32 * 1024;
+			static const std::size_t kExternalDocumentGuardBytes = 36 * 1024;
+			static const std::size_t kExternalSkillGuardBytes    = 36 * 1024;
 			void SetOutputGuards( std::size_t documentBytes, std::size_t skillBytes )
 			{ mDocumentGuardBytes = documentBytes; mSkillGuardBytes = skillBytes; }
 			std::size_t DocumentGuardBytes() const { return mDocumentGuardBytes; }

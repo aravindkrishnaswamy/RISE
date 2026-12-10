@@ -22,6 +22,7 @@
 #include "SchemaGen.h"
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
 #include <cerrno>   // P1-B: errno for the strtod ERANGE overflow check
@@ -424,14 +425,26 @@ namespace RISE
 				return true;
 			}
 
-			//! The serialized size of read_skill's whole-skill answer (the budget is on
-			//! the final result text, not the raw markdown, which JSON escaping grows).
+			//! The bytes `v` adds to the FINAL MCP response line: the MCP envelope carries
+			//! the result as a JSON STRING (content[0].text), so it is escaped a second
+			//! time.  Budgets are measured here, on the doubly-escaped size, not on the
+			//! inner result (backslash- and quote-dense text quadruples; a newline triples).
+			std::size_t WireCost( const JsonValue& v )
+			{
+				return JsonSerialize( JsonValue::MakeString( JsonSerialize( v ) ) ).size() - 2;
+			}
+
+			//! Fixed allowance on top of a page's measured content: the MCP / resource
+			//! envelope, the array brackets, the offset / next / nextUri keys.
+			const std::size_t kWireSlack = 768;
+
+			//! The wire size of read_skill's whole-skill answer (see WireCost).
 			std::size_t SkillWholeResultSize( const AgentSkillResult& sr )
 			{
 				JsonValue r = JsonValue::MakeObject();
 				r.set( "name",     JsonValue::MakeString( sr.name ) );
 				r.set( "markdown", JsonValue::MakeString( sr.markdown ) );
-				return JsonSerialize( r ).size();
+				return WireCost( r ) + 256;
 			}
 
 			//! Doc 92 S4: parse an OPTIONAL non-negative integer param.
@@ -461,16 +474,17 @@ namespace RISE
 				return e;
 			}
 
-			//! The largest prefix length of `text` (<= text.size()) whose JSON-string
-			//! form is at most `maxSerialized` bytes, cut at a line boundary when one
+			//! The largest prefix length of a piece's text (<= text.size()) whose wire
+			//! cost (`costOfLen`) is at most `maxCost`, cut at a line boundary when one
 			//! lies in the back half of the prefix and never inside a UTF-8 sequence.
 			//! At least one whole character is always taken.
-			std::size_t FittingPrefix( const std::string& text, std::size_t maxSerialized )
+			std::size_t FittingPrefix( const std::string& text, std::size_t maxCost,
+			                           const std::function<std::size_t( std::size_t )>& costOfLen )
 			{
-				std::size_t lo = 0, hi = std::min( text.size(), maxSerialized );
-				while( lo < hi ) {                      // largest len whose serialization fits
+				std::size_t lo = 0, hi = std::min( text.size(), maxCost );
+				while( lo < hi ) {                      // largest len whose cost fits
 					const std::size_t mid = lo + ( hi - lo + 1 ) / 2;
-					if( JsonSerialize( JsonValue::MakeString( text.substr( 0, mid ) ) ).size() <= maxSerialized ) lo = mid;
+					if( costOfLen( mid ) <= maxCost ) lo = mid;
 					else hi = mid - 1;
 				}
 				std::size_t len = lo;
@@ -489,17 +503,17 @@ namespace RISE
 			//! Doc 92 S4: fill one PAGE of `picked` (pieces in document order) into
 			//! `result`: `outline` (entries without text) or `chunks` (with text),
 			//! starting at piece `offset`, `byteOffset` bytes into it, at most
-			//! `limit` pieces (0 = no limit), within `guard` bytes of FINAL
-			//! serialized result (0 = unbounded).  When more remains the result
-			//! carries `next:{offset,byteOffset}`; a piece larger than the budget is
-			//! returned in byte-range slices (`partial:true`, `byteOffset` on the
-			//! entry).  The caller must have set every other result field first, so
-			//! the budget accounts for them.
+			//! `limit` pieces (0 = no limit), within `guard` bytes of the FINAL MCP
+			//! response line (doubly-escaped; 0 = unbounded).  When more remains the
+			//! result carries `next:{offset,byteOffset,ifHeadVersion}`; a piece larger
+			//! than the budget is returned in byte-range slices (`partial`, entry
+			//! `byteOffset`).  The caller must have set every other result field first,
+			//! so the budget accounts for them.
 			void FillDocPage( JsonValue& result, const std::vector<const AgentDocChunk*>& picked, bool outline,
-			                  std::size_t offset, std::size_t byteOffset, std::size_t limit, std::size_t guard )
+			                  std::size_t offset, std::size_t byteOffset, std::size_t limit, std::size_t guard,
+			                  const RISE::Cst::CstHeadVersion& head )
 			{
-				const std::size_t kSlack = 160;   // the array brackets and the offset / next keys
-				std::size_t used = JsonSerialize( result ).size() + kSlack;
+				std::size_t used = WireCost( result ) + kWireSlack;
 				JsonValue arr = JsonValue::MakeArray();
 				bool haveNext = false;
 				std::size_t nextOffset = 0, nextByte = 0;
@@ -509,7 +523,7 @@ namespace RISE
 					const std::size_t b = ( i == offset ) ? byteOffset : 0;
 					JsonValue e = ChunkOutlineEntry( c );
 					if( outline ) {
-						const std::size_t cost = JsonSerialize( e ).size() + 1;
+						const std::size_t cost = WireCost( e ) + 1;
 						if( guard != 0 && used + cost > guard && arr.size() > 0 ) { haveNext = true; nextOffset = i; break; }
 						used += cost;
 						arr.push_back( e );
@@ -519,7 +533,8 @@ namespace RISE
 					const std::string rest = c.text.substr( b );
 					JsonValue whole = e;
 					whole.set( "text", JsonValue::MakeString( rest ) );
-					const std::size_t cost = JsonSerialize( whole ).size() + 1;
+					if( b != 0 ) whole.set( "partial", JsonValue::MakeBool( false ) );   // the last slice of a sliced piece
+					const std::size_t cost = WireCost( whole ) + 1;
 					if( guard == 0 || used + cost <= guard ) {
 						used += cost;
 						arr.push_back( whole );
@@ -527,15 +542,19 @@ namespace RISE
 					}
 					if( arr.size() > 0 ) { haveNext = true; nextOffset = i; nextByte = 0; break; }
 					// A piece bigger than a whole page: take a slice of it.
-					const std::size_t overhead = JsonSerialize( e ).size() + 32;   // keys, quotes, "partial"
-					const std::size_t room = guard > used + overhead ? guard - used - overhead : 1;
-					const std::size_t len = FittingPrefix( rest, room );
+					const std::size_t room = guard > used ? guard - used : 1;
+					auto costOfLen = [&]( std::size_t len ) {
+						JsonValue t = e;
+						t.set( "text", JsonValue::MakeString( rest.substr( 0, len ) ) );
+						t.set( "partial", JsonValue::MakeBool( true ) );
+						return WireCost( t ) + 1;
+					};
+					const std::size_t len = FittingPrefix( rest, room, costOfLen );
 					e.set( "text", JsonValue::MakeString( rest.substr( 0, len ) ) );
-					e.set( "partial", JsonValue::MakeBool( true ) );
+					e.set( "partial", JsonValue::MakeBool( len < rest.size() ) );
 					arr.push_back( e );
-					haveNext = true;
-					if( len < rest.size() ) { nextOffset = i; nextByte = b + len; }
-					else { nextOffset = i + 1; nextByte = 0; haveNext = ( i + 1 < picked.size() ); }
+					if( len < rest.size() ) { haveNext = true; nextOffset = i; nextByte = b + len; }
+					else if( i + 1 < picked.size() ) { haveNext = true; nextOffset = i + 1; nextByte = 0; }
 					break;
 				}
 				result.set( "offset", JsonValue::MakeNumber( static_cast<double>( offset ) ) );
@@ -544,6 +563,7 @@ namespace RISE
 					JsonValue nx = JsonValue::MakeObject();
 					nx.set( "offset",     JsonValue::MakeNumber( static_cast<double>( nextOffset ) ) );
 					nx.set( "byteOffset", JsonValue::MakeNumber( static_cast<double>( nextByte ) ) );
+					nx.set( "ifHeadVersion", HeadVersionJson( head ) );
 					result.set( "next", nx );
 				}
 			}
@@ -559,18 +579,19 @@ namespace RISE
 			//! double; the monotonic-from-1 counters never approach it).
 			int ParseBaseHeadVersionParam( const JsonValue& params,
 			                               RISE::Cst::CstHeadVersion& outBase,
-			                               std::string& outErr )
+			                               std::string& outErr,
+			                               const char* key = "baseHeadVersion" )
 			{
-				const JsonValue* bhv = params.find( "baseHeadVersion" );
+				const JsonValue* bhv = params.find( key );
 				if( !bhv || bhv->isNull() ) return 0;
 				if( !bhv->isObject() ) {
-					outErr = "Invalid params: 'baseHeadVersion' must be an object {uuid,revision}";
+					outErr = std::string( "Invalid params: '" ) + key + "' must be an object {uuid,revision}";
 					return -1;
 				}
 				const JsonValue* u = bhv->find( "uuid" );
 				const JsonValue* rv = bhv->find( "revision" );
 				if( !u || !u->isNumber() || !rv || !rv->isNumber() ) {
-					outErr = "Invalid params: 'baseHeadVersion' needs numeric 'uuid' and 'revision'";
+					outErr = std::string( "Invalid params: '" ) + key + "' needs numeric 'uuid' and 'revision'";
 					return -1;
 				}
 				const double ud = u->asNumber();
@@ -578,7 +599,7 @@ namespace RISE
 				if( !RISE::IsFiniteDouble( ud ) || !RISE::IsFiniteDouble( rd ) ||
 					!( ud >= 0.0 && ud <= 9007199254740992.0 && ud == std::floor( ud ) &&
 					   rd >= 0.0 && rd <= 9007199254740992.0 && rd == std::floor( rd ) ) ) {
-					outErr = "Invalid params: 'baseHeadVersion' uuid/revision must be finite non-negative integers";
+					outErr = std::string( "Invalid params: '" ) + key + "' uuid/revision must be finite non-negative integers";
 					return -1;
 				}
 				outBase.uuid     = static_cast<std::uint64_t>( ud );
@@ -1826,8 +1847,14 @@ namespace RISE
 					bool haveNames = false, haveKinds = false, wantOutline = false;
 					std::size_t offset = 0, byteOffset = 0, limit = 0;
 					bool haveOffset = false, haveByte = false, haveLimit = false;
+					RISE::Cst::CstHeadVersion ifHead; bool haveIf = false;
 					{
 						std::string perr;
+						{
+							const int ib = ParseBaseHeadVersionParam( params, ifHead, perr, "ifHeadVersion" );
+							if( ib < 0 ) return MakeError( idValue, kInvalidParams, perr );
+							haveIf = ( ib == 1 );
+						}
 						if( !ParseStringArrayParam( params, "chunks", wantNames, haveNames, perr ) ||
 						    !ParseStringArrayParam( params, "kinds",  wantKinds, haveKinds, perr ) ||
 						    !ParseUIntParam( params, "offset",     offset,     haveOffset, perr ) ||
@@ -1844,7 +1871,7 @@ namespace RISE
 						if( wantOutline && haveByte )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' pages chunk text and cannot be combined with 'outline'" );
 					}
-					const bool paged = wantOutline || haveNames || haveKinds || haveOffset || haveByte || haveLimit;
+					const bool paged = wantOutline || haveNames || haveKinds || haveOffset || haveByte || haveLimit || haveIf;
 
 					if( !s ) {
 						result.set( "document", JsonValue::MakeString( "" ) );
@@ -1861,13 +1888,29 @@ namespace RISE
 					const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
 					const std::size_t guard = mDocumentGuardBytes;
 
+					// A cursor carries the version of the page it continues (ifHeadVersion): if the
+					// head moved, answer a conflict instead of a page spliced from two versions.
+					if( haveIf && snap.headVersion != ifHead ) {
+						JsonValue c = JsonValue::MakeObject();
+						c.set( "status", JsonValue::MakeString( "conflict" ) );
+						c.set( "conflict", JsonValue::MakeBool( true ) );
+						c.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
+						c.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+						c.set( "ifHeadVersion", HeadVersionJson( ifHead ) );
+						c.set( "message", JsonValue::MakeString( snap.headVersion.uuid != ifHead.uuid
+							? std::string( "document was reloaded since page 1; restart from offset 0" )
+							: "document changed since page 1 (rev " + std::to_string( ifHead.revision ) + " -> " +
+							  std::to_string( snap.headVersion.revision ) + "); restart from offset 0" ) );
+						return MakeSuccess( idValue, c );
+					}
+
 					bool truncatedBare = false;
 					if( !paged ) {
 						result.set( "document", JsonValue::MakeString( snap.document ) );
 						result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
 						result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
 						// Budget on the FINAL serialized result, not on the raw text.
-						if( guard == 0 || JsonSerialize( result ).size() <= guard )
+						if( guard == 0 || WireCost( result ) + 256 <= guard )
 							return MakeSuccess( idValue, result );
 						truncatedBare = true;
 						result = JsonValue::MakeObject();
@@ -1902,6 +1945,10 @@ namespace RISE
 					if( haveByte && offset < picked.size() && byteOffset > picked[offset]->bytes )
 						return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' " + std::to_string( byteOffset ) +
 							" is past the end of that piece (" + std::to_string( picked[offset]->bytes ) + " bytes)" );
+					if( haveByte && offset < picked.size() && byteOffset < picked[offset]->bytes &&
+					    ( static_cast<unsigned char>( picked[offset]->text[byteOffset] ) & 0xC0 ) == 0x80 )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'byteOffset' " + std::to_string( byteOffset ) +
+							" falls inside a UTF-8 character; use the next.byteOffset a previous page returned" );
 
 					result.set( "totalBytes", JsonValue::MakeNumber( static_cast<double>( snap.document.size() ) ) );
 					result.set( "pieceCount", JsonValue::MakeNumber( static_cast<double>( all.size() ) ) );
@@ -1912,9 +1959,10 @@ namespace RISE
 						note = "The document is " + std::to_string( snap.document.size() ) + " bytes, too large for one result, so its text is NOT "
 						       "included; this is page 1 of its outline. Pieces partition the document: each is one chunk preceded by the "
 						       "comments/blank lines before it (the header rides on the first). Read text with read_document{offset:N} "
-						       "(pages of consecutive pieces; pass back next.offset and next.byteOffset until next is absent), "
+						       "(pages of consecutive pieces; pass back next.offset, next.byteOffset and next.ifHeadVersion until next is absent), "
 						       "read_document{kinds:[keyword,...]} or {chunks:[name,...]} for selected ones (same offset paging), "
-						       "{outline:true,offset:N} for the rest of the outline. A piece bigger than a page comes in slices (partial:true).";
+						       "{outline:true,offset:N} for the rest of the outline. A piece bigger than a page comes in slices (partial:true). "
+						       "ifHeadVersion makes a continuation fail with a conflict if the document was edited between pages.";
 					}
 					if( wantOutline && offset == 0 ) {
 						// Orientation on a big scene: per-kind totals over the selection.
@@ -1954,7 +2002,7 @@ namespace RISE
 						note += hints;
 					}
 					if( !note.empty() ) result.set( "note", JsonValue::MakeString( note ) );
-					FillDocPage( result, picked, wantOutline, offset, byteOffset, limit, guard );
+					FillDocPage( result, picked, wantOutline, offset, byteOffset, limit, guard, snap.headVersion );
 					return MakeSuccess( idValue, result );
 				}
 

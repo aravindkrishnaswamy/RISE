@@ -305,9 +305,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     `RISE_SKILLS_PATH` from it the way `RISEApp.swift` does, so a repo the harness runs in can't
     plant skills.
 - **Behaviour.**
-  - In the non-`InProcess` classes, a bare `read_document` over 32 KB returns outline page 1, a
+  - In the non-`InProcess` classes, a bare `read_document` whose MCP response exceeds 36 KB returns outline page 1, a
     `truncated:true` flag and how to page.
-  - A whole-skill read over 32 KB returns the skill's section index.
+  - A whole-skill read over 36 KB (wire) returns the skill's section index.
   - `InProcess` behaviour is unchanged.
 - **Tests.**
   - `AgentReadValidateTest`: outline, chunks and kinds; `sombrero` stays under the cap; byte-equal
@@ -323,19 +323,27 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - The guard lives on `AgentRpcDispatcher` (`SetOutputGuards`; 0 = off). `AgentMcpAdapter` turns it
     on for every non-`InProcess` class. The in-app chat's dispatcher never sets it and its tool table
     (`kToolDefs`) is untouched, so in-app behaviour is byte-identical.
-  - **The budget is the final serialized result, 32 KB** (not the raw text, not 48 KB): the wrapper,
-    the `next` cursor and the note are counted, and the MCP envelope re-escapes the text, so a
-    32 KB result is about 38 KB on the wire (about 13k tokens, against Claude Code's 25k cap). The
-    same rule governs the whole-skill guard (32 KB of the serialized `{name,markdown}`);
-    `AgentSkillsTest` also asserts every individual skill section fits.
+  - **The budget is the final MCP response line, 36 KB, measured doubly escaped**: the envelope
+    JSON-escapes the result again inside `content[0].text`, so a backslash or quote costs four bytes
+    and a newline three. Each entry, the page wrapper and a fixed envelope allowance are counted on
+    that doubly-escaped size (`WireCost`). The same rule governs the whole-skill guard.
+    `AgentSkillsTest` asserts every skill section fits and every whole-skill answer is within the
+    budget; `AgentReadValidateTest` pages backslash-, quote-, mixed-escape- and blank-line-dense
+    scenes (worst case 36,450 B on the wire, cap asserted 40,960 B), through `tools/call` and
+    `resources/read`.
+  - **Cursors are version-checked.** Every `next` carries `ifHeadVersion` (and `nextUri` carries
+    `uuid`/`rev`); passing it back answers `status:"conflict"` if the head moved, instead of a page
+    spliced from two versions. A continuation without it is unchecked.
   - **A document is a list of pieces that partition it**: each chunk plus the non-chunk text
     (header, comments, blank lines) before it, and a final tail piece with an empty keyword. Their
     texts concatenate to the document byte for byte. `sombrero` is 1.36 MB / 11,170 chunks, not
     "~100 KB" (F14), so this had to be complete: it reads back in 84 pages.
   - Parameters: `outline`, `chunks` (bare name or `keyword/name`), `kinds`, `offset` + `limit` (a
-    cursor over the selection), `byteOffset`. Every page of a selection or outline ends with
+    cursor over the selection; an outline entry's `index` is the position in the whole document),
+    `byteOffset` (must lie on a UTF-8 boundary, else -32602), `ifHeadVersion`. A piece's text includes
+    its leading comments/blank lines (strip them before `insert_chunk`). Every page of a selection or outline ends with
     `next:{offset,byteOffset}` until exhausted. A piece larger than a page is returned in
-    line-aligned slices (`partial:true`, entry `byteOffset`, never splitting a UTF-8 sequence).
+    line-aligned slices (`partial:true`, entry `byteOffset`; the slice that ends a piece says `partial:false`; never splitting a UTF-8 sequence).
     `{offset:0}` with no selector pages the whole document.
   - A bare read whose result would exceed the budget answers outline page 1 (`truncated:true`,
     `kindSummary`, `next`, and a note on how to page), never the text and never an error.
@@ -357,7 +365,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Resources:
     - `rise://skills/<name>[#section]`;
     - `rise://tools/<verb>`;
-    - `rise://scene/document`, paged as in S4 when over 32 KB.
+    - `rise://scene/document`, paged as in S4 when over 36 KB.
   - Prompts:
     - `rise_build_scene{description}` gives the clean-room recipe for harness subagents: local
       frame, base at origin, `<element>_` prefixes (doc 79 §2.1).
@@ -386,7 +394,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     refused) and its recipe follows the session: Commit gets `insert_chunks`, `propose_patch` on
     `position` and `revert_to_revision`; GuiReview (and InProcess at Propose) is told edits are
     staged for approval; Read and Headless+Propose are told the session cannot edit and are given a
-    plan-only recipe. `rise_review_render` takes no arguments. The instructions string is unchanged.
+    plan-only recipe (GUI classes are pointed at the app's Harness access setting, headless ones at `--agent-autonomy=commit`). `rise_review_render` takes no arguments. The instructions string is unchanged.
 
 ### S6 — HTTP transport fitness and per-client sessions
 

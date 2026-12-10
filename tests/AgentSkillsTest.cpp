@@ -1847,7 +1847,9 @@ static void TestSectionsGuardAndRootOrder()
 			const std::string raw = guarded.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":{\"name\":\"" + e.name + "\"}}" );
 			if( raw.find( "\"markdown\"" ) != std::string::npos ) {
 				++sawWhole;
-				if( raw.size() > AgentRpcDispatcher::kExternalSkillGuardBytes + 80 ) { wholeOk = false; wholeBad = e.name + " (" + std::to_string( raw.size() ) + " B)"; }
+				// the MCP envelope escapes the result a second time: measure THAT
+				const std::size_t wire = JsonSerialize( JsonValue::MakeString( raw ) ).size();
+				if( wire > AgentRpcDispatcher::kExternalSkillGuardBytes ) { wholeOk = false; wholeBad = e.name + " (" + std::to_string( wire ) + " B doubly escaped)"; }
 			} else ++sawIndex;
 		}
 		Check( wholeOk && sawWhole > 0 && sawIndex > 0, "a whole-skill answer is within the serialized budget " + wholeBad );
