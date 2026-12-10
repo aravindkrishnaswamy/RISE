@@ -8,7 +8,7 @@ Start with [README.md](README.md) for the repo map, [AGENTS.md](AGENTS.md) for t
 - Linux/macOS single test: `make -C build/make/rise build-test/<TestName>` (note: `make all` does not relink tests; rebuild the test target after library edits)
 - Linux/macOS tests: `make -C build/make/rise -j8 tests` then `./run_all_tests.sh` (`--tier all|fast|extended` [default `all`], `--filter "<glob>"`, `--timeout <sec>`, `--jobs <n>` [default: one test per core; tests marked `exclusive` in `tests/test_schedule.tsv` run alone])
 - Stash-based red-proof helper: `tools/red_prove.sh [--args "<test-args>"] <TestName> <marker> <src-file>...`
-- Windows tests: `cmake -S build/cmake/rise-tests -B build/cmake/rise-tests/_out -A x64` then `cmake --build build/cmake/rise-tests/_out --config Release --target rise_all_tests --parallel` then `.\run_all_tests.ps1` (`-Tier all|fast|extended`, `-Filter "<glob>"`, `-TimeoutSeconds <sec>`, `-Jobs <n>`, `-Config Debug`)
+- Windows tests (UNMAINTAINED, best effort, not gated): `cmake -S build/cmake/rise-tests -B build/cmake/rise-tests/_out -A x64` then `cmake --build build/cmake/rise-tests/_out --config Release --target rise_all_tests --parallel` then `.\run_all_tests.ps1` (`-Tier all|fast|extended`, `-Filter "<glob>"`, `-TimeoutSeconds <sec>`, `-Jobs <n>`, `-Config Debug`)
 - Sample render:
 
 ```sh
@@ -41,14 +41,14 @@ pwsh -File extlib\oidn\build.ps1     # add -EnableCuda / -EnableHip / -EnableSyc
 
 All three populate `extlib/oidn/install/`, which RISE's Makefile, Xcode project, and VS2022 projects prefer over system OIDN. Skipping this step is fine for development (CPU fallback), but `scripts/create_macos_release.sh` requires a Metal-capable install.
 
-## Source-file add/remove — touch ALL five build projects
+## Source-file add/remove — touch the four maintained build projects
 
-When adding or removing any `.cpp` / `.h` under `src/Library/`, update every one of these (mechanically enforced by `tests/BuildParityTest.cpp`):
+When adding or removing any `.cpp` / `.h` under `src/Library/`, update the maintained ones (mechanically enforced by `tests/BuildParityTest.cpp`). Windows/VS2022 is unmaintained: items 3-4 are optional, best effort, and their drift is only printed (informational) by the test:
 
 1. `build/make/rise/Filelist` (Unix/Linux, canonical)
 2. `build/cmake/rise-android/rise_sources.cmake` (Android NDK)
-3. `build/VS2022/Library/Library.vcxproj` (Windows `<ClCompile>` / `<ClInclude>`)
-4. `build/VS2022/Library/Library.vcxproj.filters` (Windows Solution Explorer filters)
+3. *(optional, unmaintained)* `build/VS2022/Library/Library.vcxproj` (Windows `<ClCompile>` / `<ClInclude>`)
+4. *(optional, unmaintained)* `build/VS2022/Library/Library.vcxproj.filters` (Windows Solution Explorer filters)
 5. `build/XCode/rise/rise.xcodeproj/project.pbxproj` (`PBXBuildFile`, `PBXFileReference`, `PBXGroup`, and `Sources` / `Headers` build phases across library + GUI targets)
 
 Full rules, exclusions, and related surfaces (API, parser chunks, tests, scenes) are in [AGENTS.md](AGENTS.md) → "Change Checklist".

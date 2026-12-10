@@ -1,3 +1,4 @@
+# NOTE: the Windows job is UNMAINTAINED (owner directive): kept, best effort, not gated.  Android is unaffected.
 # Cross-platform COMPILE-ONLY check for the RISE library on Windows (MSVC) and
 # Android (NDK, arm64-v8a).  Manual trigger only; no tests are run and no GUI is
 # built.  See docs/CROSS_PLATFORM_CI.md for how to trigger and read it.

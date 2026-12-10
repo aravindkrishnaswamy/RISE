@@ -2,13 +2,14 @@
 //
 //  BuildParityTest.cpp - Cross-platform build-system and portability
 //    invariants:
+//      (Windows/VS2022 checks are informational only: Windows is unmaintained)
 //      1. MSVC /Yu PCH include-order audit (Library.vcxproj)
 //      2. DL-632 Windows/MSVC portability scanner for tests/ (with self-tests)
 //      3. Optional image-encoder fail-closed build-macro guards
 //      4. Renderer build-identity flags across all 4 build systems
 //      5. Starter-template byte-identity (canonical vs macOS Resources)
 //      6. Windows Qt6 Theme:: symbol cross-check
-//      7. Five-project src/Library/ parity + MSVC /utf-8/ODR flags +
+//      7. Four-project (+ informational VS2022) src/Library/ parity + MSVC /utf-8/ODR flags +
 //         project.pbxproj graph integrity
 //      8. Metal ARC contract on FireProduction*Mac.mm in project.pbxproj
 //
@@ -42,6 +43,14 @@ static void Check( bool condition, const std::string& testName )
 {
 	if( condition ) { passCount++; }
 	else { failCount++; std::cout << "  FAIL: " << testName << std::endl; }
+}
+
+// Windows is UNMAINTAINED (kept in tree, best effort, not gated).  A Windows-only
+// parity result is printed but never counted as a failure.
+static void WindowsInfo( bool condition, const std::string& testName )
+{
+	if( condition ) { std::cout << "  [windows-unmaintained] ok: " << testName << std::endl; }
+	else { std::cout << "  [windows-unmaintained] DRIFT (informational, not a failure): " << testName << std::endl; }
 }
 
 static fs::path FindTestsDir()
@@ -133,7 +142,7 @@ int main()
         const fs::path vcxDir = testsDir.parent_path() / "build/VS2022/Library";
         std::ifstream vcxIn( vcxDir / "Library.vcxproj" );
         const std::string vcxAll( ( std::istreambuf_iterator<char>( vcxIn ) ), std::istreambuf_iterator<char>() );
-        Check( !vcxAll.empty(), "Library.vcxproj readable for /Yu PCH audit" );
+        WindowsInfo( !vcxAll.empty(), "Library.vcxproj readable for /Yu PCH audit" );
         std::vector<std::string> pchViolations;
         std::size_t pos = 0;
         while( ( pos = vcxAll.find( "<ClCompile Include=\"", pos ) ) != std::string::npos ) {
@@ -232,7 +241,7 @@ int main()
         for( const std::string& v : pchViolations ) {
             std::cout << "  pch-violation: " << v << std::endl;
         }
-        Check( pchViolations.empty(),
+        WindowsInfo( pchViolations.empty(),
                "Library.vcxproj /Yu PCH hygiene: every /Yu ClCompile TU includes \"pch.h\" before any other #include or declaration" );
     }
 
@@ -939,13 +948,15 @@ int main()
 		for( const char* option : { "--fp-contraction", "--optimization-mode", "--lto-mode" } ) {
 			Check( generator.find(option) != std::string::npos &&
 				makefile.find(option) != std::string::npos && android.find(option) != std::string::npos &&
-				visualStudio.find(option) != std::string::npos && xcode.find(option) != std::string::npos,
-				std::string("every build system pins renderer identity option ")+option );
+				xcode.find(option) != std::string::npos,
+				std::string("every maintained build system pins renderer identity option ")+option );
+			WindowsInfo( visualStudio.find(option) != std::string::npos,
+				std::string("VS2022 pins renderer identity option ")+option );
 		}
 		Check( android.find("add_custom_target(rise_renderer_build_identity") != std::string::npos &&
 			android.find("add_dependencies(rise rise_renderer_build_identity)") != std::string::npos,
 			"Android regenerates build identity per build" );
-		Check( visualStudio.find("<DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>") != std::string::npos &&
+		WindowsInfo( visualStudio.find("<DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>") != std::string::npos &&
 			visualStudio.find("generate_renderer_build_identity_header.py") != std::string::npos,
 			"Windows referenced-library builds always regenerate checkout-wide build identity" );
 	}
@@ -1039,12 +1050,12 @@ int main()
 			for( const std::string& b : badThemeRefs ) {
 				std::cout << "  win-gui-theme-token unknown symbol: " << b << std::endl;
 			}
-			Check( !themeSymbols.empty() && badThemeRefs.empty(),
+			WindowsInfo( !themeSymbols.empty() && badThemeRefs.empty(),
 			       "win-gui-parity: every Theme::<ident> reference in build/VS2022/RISE-GUI/*.{h,cpp} is declared in Theme.h" );
 		}
 
 		const std::string cmakeTests = SlurpFile( repoRoot / "build" / "cmake" / "rise-tests" / "CMakeLists.txt" );
-		Check( cmakeTests.find( "\"${VCPKG_INCLUDE}/OpenEXR\"" ) != std::string::npos
+		WindowsInfo( cmakeTests.find( "\"${VCPKG_INCLUDE}/OpenEXR\"" ) != std::string::npos
 		       && cmakeTests.find( "\"${VCPKG_INCLUDE}/Imath\"" ) != std::string::npos
 		       && cmakeTests.find( "/UNDEBUG" ) != std::string::npos
 		       && cmakeTests.find( "/utf-8" ) != std::string::npos,
@@ -1060,7 +1071,7 @@ int main()
 			const std::string cliVcx = SlurpFile( repoRoot / "build" / "VS2022" / "RISE-CLI" / "RISE-CLI.vcxproj" );
 			const std::string pbxTxt = SlurpFile( repoRoot / "build" / "XCode" / "rise" / "rise.xcodeproj" / "project.pbxproj" );
 
-			Check( libVcx.find( "/utf-8" ) != std::string::npos
+			WindowsInfo( libVcx.find( "/utf-8" ) != std::string::npos
 			       && cliVcx.find( "/utf-8" ) != std::string::npos
 			       && vcxproj.find( "/utf-8" ) != std::string::npos
 			       && cliVcx.find( "RISE_ENABLE_OIDN" ) != std::string::npos
@@ -1091,8 +1102,8 @@ int main()
 			parseVcxSet( libVcx, "ClInclude", vcxH );
 			parseVcxSet( libFlt, "ClCompile", fltCpp );
 			parseVcxSet( libFlt, "ClInclude", fltH );
-			Check( !vcxCpp.empty() && vcxCpp == fltCpp && !vcxH.empty() && vcxH == fltH,
-			       "five-project-parity: Library.vcxproj and Library.vcxproj.filters match 1-to-1 on ClCompile and ClInclude" );
+			WindowsInfo( !vcxCpp.empty() && vcxCpp == fltCpp && !vcxH.empty() && vcxH == fltH,
+			       "vs2022-parity: Library.vcxproj and Library.vcxproj.filters match 1-to-1 on ClCompile and ClInclude" );
 
 			// Expand `PATH* = $(PATHLIBRARY)...` in `build/make/rise/Filelist`.
 			std::map<std::string, std::string> pathVars;
@@ -1632,11 +1643,21 @@ int main()
 					}
 				}
 			}
+			// VS2022 (Windows) is unmaintained: its drift is informational only.
+			std::vector<std::string> maintainedMissing, windowsMissing;
 			for( const std::string& m : missingBuildRefs ) {
+				( m.find( "Library.vcxproj" ) != std::string::npos ? windowsMissing : maintainedMissing ).push_back( m );
+			}
+			for( const std::string& m : maintainedMissing ) {
 				std::cout << "  build-parity: " << m << std::endl;
 			}
-			Check( missingBuildRefs.empty(),
-			       "five-project-parity: every non-exempt src/Library/**/*.{cpp,mm,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, Library.vcxproj, Library.vcxproj.filters, and project.pbxproj (refs + Sources phases)" );
+			for( const std::string& m : windowsMissing ) {
+				std::cout << "  build-parity (windows, informational): " << m << std::endl;
+			}
+			Check( maintainedMissing.empty(),
+			       "four-project-parity: every non-exempt src/Library/**/*.{cpp,mm,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, and project.pbxproj (refs + Sources phases)" );
+			WindowsInfo( windowsMissing.empty(),
+			       "vs2022-parity: every src/Library/**/*.{cpp,h} is present in Library.vcxproj" );
 		}
 	}
 

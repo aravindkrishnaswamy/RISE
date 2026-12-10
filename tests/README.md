@@ -73,7 +73,9 @@ To produce auditable RED → GREEN regression evidence without leaving the worki
 
 `red_prove.sh` `git stash`es only the listed `<src-file>...` paths (keep the test file out of the stash list), rebuilds `build-test/<TestBinaryName>`, runs the test (with any optional `--args "<test-args>"`) and asserts `<assertion-marker-substring>` FAILS (RED), then pops the stash, rebuilds, and asserts `<assertion-marker-substring>` PASSES (GREEN).
 
-### Windows
+### Windows (UNMAINTAINED: best effort, not gated)
+
+Windows is unmaintained by owner directive; these instructions are kept for reference and `BuildParityTest` / `AbiAndCodeInvariantsTest` report Windows-side drift as informational only.
 
 ```powershell
 # One-time configure:
@@ -97,7 +99,7 @@ Built binaries land in `bin/tests/` (Release) or `dbin/tests/` (Debug).
 
 #### Windows build status
 
-All 365 CMake `rise_all_tests` targets (`build/cmake/rise-tests`), including
+Historical note (unmaintained): all 365 CMake `rise_all_tests` targets (at the time) (`build/cmake/rise-tests`), including
 `ExpressionMemoTest.cpp`'s `_WIN32` branch and the 14 cross-journey suites
 (`J1`–`J14`), compile and link cleanly under MSVC v145 (`ExpressionMemoTest`
 builds with `/Od` in Release). Note that compiling/linking cleanly does not mean
