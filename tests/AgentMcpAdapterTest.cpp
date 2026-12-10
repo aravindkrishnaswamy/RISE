@@ -1291,12 +1291,14 @@ int main()
 		for( const Row& r : kRows ) {
 			JsonValue params = JsonValue::MakeObject();
 			params.set( "protocolVersion", JsonValue::MakeString( r.ask ) );
-			JsonValue env = ParseResponse( mcp.HandleLine( Req( ++id, "initialize", params ) ), id );
+			++id;
+			JsonValue env = ParseResponse( mcp.HandleLine( Req( id, "initialize", params ) ), id );
 			Check( env.get( "result" ).get( "protocolVersion" ).asString() == r.answer,
 			       std::string( "S1 initialize(" ) + r.ask + ") answers " + r.answer );
 		}
 		// No protocolVersion at all -> latest.
-		JsonValue env = ParseResponse( mcp.HandleLine( Req( ++id, "initialize", JsonValue::MakeObject() ) ), id );
+		++id;
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( id, "initialize", JsonValue::MakeObject() ) ), id );
 		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-06-18",
 		       "S1 initialize without protocolVersion answers 2025-06-18" );
 	}
