@@ -432,7 +432,7 @@ identity records the mode, so the producer build ID of every cache changes with 
 Single sources of truth, all enforced by `tests/BuildParityTest.cpp` ("strict-fp" checks):
 
 - **Library TUs.** `STRICT_FP_LIB_SRCS` (`.cpp`) and `STRICT_FP_LIB_MM_SRCS` (macOS `.mm`) in
-  `build/make/rise/Makefile`: one sorted path per line, assigned once with plain `=`. Two static pattern rules compile
+  `build/make/rise/Makefile`: sorted, assigned once with plain `=` (the test checks sortedness and the single canonical assignment, not one path per line; `STRICT_FP_*` / `TEST_SAFE_FP32_*` may not be extended or reassigned anywhere, and `-fno-fast-math` / `-ffp-contract` may appear only in the known strict recipes). Two static pattern rules compile
   every entry with `-fno-fast-math -ffp-contract=off` for the production objects (`librise.a`), and
   `TEST_SAFE_FP32_OBJS` / `TEST_SAFE_FP32_MM_OBJS` derive from the same lists for the test library. Adding a strict
   source means adding one line there and mirroring it in the projects below.
@@ -453,3 +453,7 @@ Single sources of truth, all enforced by `tests/BuildParityTest.cpp` ("strict-fp
   link the full LTO library objects use the library flags) equals `RISE_STRICT_FP_TESTS` in
   `rise-tests/CMakeLists.txt` (`/fp:strict`). `FireSimulationSolverTest` and `SSSNearUnityFresnelTest` stay out of it
   on purpose (`TESTS_LINK_LTO`, FMA-pinned).
+  `FireProductionSolverTest` is also excluded: built strict, its inputs differ by about 1 ulp and expose a CPU-oracle
+  versus Metal `sharedLimiterAlpha` disagreement (7.45e-5 against a 3e-5 tolerance at face 14) while values and fluxes
+  still agree to about 1e-7. Follow-up: make the alpha comparison condition-aware, or pin the inputs bitwise, then add
+  the test to both strict lists.
