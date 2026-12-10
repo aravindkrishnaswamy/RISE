@@ -19,12 +19,13 @@
 //  and a restored run continues the same window exactly (frame numbering,
 //  frame clock, statistics, manifests).
 //
-//  Its run settings are a FireRunConfig built here from the parameters and
-//  passed down explicitly (the fire library never reads the process
-//  environment).  One fire solver per process until slice 1c: the fire
-//  library still keeps per-run state in the process (the noncanonical-detail
-//  memory, the fast-mode counters).  The run-control parameter `workers`
-//  sets the CPU worker count and never enters the cache key.
+//  Any number of fire solvers can exist in one process: each owns its run
+//  (FireStepRunner.h) -- its FireRunConfig, built here from the parameters
+//  and passed down explicitly (the fire library never reads the process
+//  environment), and the run's mutable state.  A host that sets no
+//  side-output directory gets an in-memory run (no legacy OpenVDB export) in
+//  the runner's private working directory.  The run-control parameter
+//  `workers` sets the CPU worker count and never enters the cache key.
 //
 //  Parameters and the run settings they set (named after the historical
 //  RISE_FIRE_* variables): docs/SIMULATION_SOLVER_CONTRACT.md.

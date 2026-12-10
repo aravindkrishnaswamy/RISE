@@ -1917,6 +1917,9 @@
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireSolver.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireStepRunner.h">
+      <Filter>Simulation\Fire</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireParameterSchema.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>

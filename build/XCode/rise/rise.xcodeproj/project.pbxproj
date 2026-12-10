@@ -1822,6 +1822,7 @@
 		56980E261FB5C2E2BEA6AC3E /* FireRunDriver.h in Headers */ = {isa = PBXBuildFile; fileRef = 375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */; };
 		B80864811244EB7EA5E77382 /* FireRun.h in Headers */ = {isa = PBXBuildFile; fileRef = F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */; };
 		0273E2AFA42EAB62FF0AC547 /* FireSolver.h in Headers */ = {isa = PBXBuildFile; fileRef = BF7F2C96B42CF67630134748 /* FireSolver.h */; };
+		F1A57E9000000000000000A2 /* FireStepRunner.h in Headers */ = {isa = PBXBuildFile; fileRef = F1A57E9000000000000000A1 /* FireStepRunner.h */; };
 		EC1545E36E7C227C9E74391F /* FireParameterSchema.h in Headers */ = {isa = PBXBuildFile; fileRef = 122135E9D28B11F3D3B70860 /* FireParameterSchema.h */; };
 		B7A412F5D57741FF0A555854 /* FireCPUBackend.h in Headers */ = {isa = PBXBuildFile; fileRef = AA3B4E6B5AE235E1C0D7C498 /* FireCPUBackend.h */; };
 		20869C80EB77B43D3229E786 /* FireRunHostMemory.h in Headers */ = {isa = PBXBuildFile; fileRef = 3B91B33F567812A35FDD65AA /* FireRunHostMemory.h */; };
@@ -3929,6 +3930,7 @@
 		375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunDriver.h; sourceTree = "<group>"; };
 		F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRun.h; sourceTree = "<group>"; };
 		BF7F2C96B42CF67630134748 /* FireSolver.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireSolver.h; sourceTree = "<group>"; };
+		F1A57E9000000000000000A1 /* FireStepRunner.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireStepRunner.h; sourceTree = "<group>"; };
 		122135E9D28B11F3D3B70860 /* FireParameterSchema.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireParameterSchema.h; sourceTree = "<group>"; };
 		3B91B33F567812A35FDD65AA /* FireRunHostMemory.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunHostMemory.h; sourceTree = "<group>"; };
 		42A7A691CF6A4F369E402CC0 /* ClothMaterial.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = ClothMaterial.cpp; sourceTree = "<group>"; };
@@ -5792,6 +5794,7 @@
 				375F25CCAB6D2DD2C91C3EF1 /* FireRunDriver.h */,
 				F171F7FE1DC0B53FBC16ACA4 /* FireRun.h */,
 				BF7F2C96B42CF67630134748 /* FireSolver.h */,
+				F1A57E9000000000000000A1 /* FireStepRunner.h */,
 				122135E9D28B11F3D3B70860 /* FireParameterSchema.h */,
 				3B91B33F567812A35FDD65AA /* FireRunHostMemory.h */,
 				2BEDC33C00ADE5DE06EF93F4 /* FireProductionAcceptedStageBudget.h */,
@@ -6918,6 +6921,7 @@
 				56980E261FB5C2E2BEA6AC3E /* FireRunDriver.h in Headers */,
 				B80864811244EB7EA5E77382 /* FireRun.h in Headers */,
 				0273E2AFA42EAB62FF0AC547 /* FireSolver.h in Headers */,
+				F1A57E9000000000000000A2 /* FireStepRunner.h in Headers */,
 				EC1545E36E7C227C9E74391F /* FireParameterSchema.h in Headers */,
 				B7A412F5D57741FF0A555854 /* FireCPUBackend.h in Headers */,
 				20869C80EB77B43D3229E786 /* FireRunHostMemory.h in Headers */,

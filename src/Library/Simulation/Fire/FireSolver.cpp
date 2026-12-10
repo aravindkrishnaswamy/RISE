@@ -19,6 +19,7 @@
 #include "FireRun.h"
 #include "FireParameterSchema.h"   // M5c: FireEstimateCapabilities
 #include "FireCPUBackend.h"        // M8b
+#include "FireStepRunner.h"        // Phase 0 slice 1c: the run's own state
 
 #include <algorithm>
 #include <atomic>
@@ -247,19 +248,10 @@ bool FromParameter(const OptionSpec& o,const V& input,V& value,std::string& erro
 	return Fail(error,name+" is not understood");
 }
 
-// ---------------------------------------------------------------- process-wide state
-
-// The fire solver holds no process-wide state: its run settings are this
-// instance's FireRunConfig, passed down explicitly to the fire library.
-struct ProcessState {
-	int live=0;
-	std::mutex mutex;
-};
-ProcessState& Process()
-{
-	static ProcessState state;
-	return state;
-}
+// The fire solver holds no process-wide state: each instance owns its run
+// (FireRun::FireStepRunner: the run's FireRunConfig, its mutable state and,
+// without a side-output directory, its working directory), so any number of
+// fire solvers can exist, configure and run in one process.
 
 // ---------------------------------------------------------------- little codecs
 
@@ -461,6 +453,11 @@ private:
 	enum class Phase { Unconfigured, Configured, Ready, Running, Parked, Returned, Finished, Failed };
 
 	bool Startable(std::string& error) const;
+	//! The driver's run directory: the host's side-output directory, or the
+	//! runner's private working directory when the host keeps none.
+	bool RunDirectory(fs::path& directory,std::string& error);
+	//! The legacy OpenVDB export runs only into a host side-output directory.
+	bool LegacyExport() const { return !side_.empty() && FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
 	void JoinThread();
 	void WaitForDriverThread();
@@ -476,6 +473,7 @@ private:
 	FireRun::SolverFrameValues returned_;
 	Implementation::FireSequenceManifest template_;
 	// configuration
+	std::unique_ptr<FireRun::FireStepRunner> runner_;   // the run (settings, state, working directory)
 	V effective_;
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
 	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false;
@@ -513,17 +511,11 @@ private:
 
 FireSolver::FireSolver()
 {
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		++Process().live;
-	}
 }
 
 FireSolver::~FireSolver()
 {
 	JoinThread();
-	std::lock_guard<std::mutex> hold(Process().mutex);
-	--Process().live;
 }
 
 void FireSolver::JoinThread()
@@ -561,10 +553,6 @@ std::string FireSolver::ConfigurationDigest() const
 
 bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescription& d,std::string& error)
 {
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		if (Process().live>1) return Fail(error,"only one fire solver may exist in a process (the fire library keeps process-wide state)");
-	}
 	if (phase_!=Phase::Unconfigured && phase_!=Phase::Configured) return Fail(error,"fire solver is already running");
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
@@ -750,8 +738,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	metal_=capability.available;
 	metalDetail_=capability.available ? capability.deviceName : capability.structuredError;
 
+	runner_.reset(new FireRun::FireStepRunner(runConfig));
 	capstone_=FireRun::FireCapstoneOptions();
-	capstone_.config=runConfig;
+	capstone_.config=runner_->Config();
 	capstone_.resolutionTier=tier_;
 	capstone_.frameCadenceS=cadence;
 	capstone_.outputDirectory=fs::path("unbound-side-output");
@@ -844,9 +833,9 @@ bool FireSolver::SetSideOutputDirectory(const fs::path& directory,std::string& e
 
 bool FireSolver::Startable(std::string& error) const
 {
-	if (phase_!=Phase::Configured) return Fail(error,"fire solver must be configured once before Start or Restore");
-	if (side_.empty()) return Fail(error,"the fire solver needs a side-output directory for its legacy frames "
-		"(run it through rise-sim)");
+	if (phase_!=Phase::Configured || !runner_) return Fail(error,"fire solver must be configured once before Start or Restore");
+	// Slice 1c: a side-output directory is needed only for the legacy OpenVDB export
+	// (LegacyExport); without one the run works in the runner's private directory.
 	if (cpu_) {
 		std::string why;
 		if (!FireRun::FireCPUBackendOptionsSupported(capstone_.config,why)) return Fail(error,why);
@@ -855,9 +844,18 @@ bool FireSolver::Startable(std::string& error) const
 	return true;
 }
 
+bool FireSolver::RunDirectory(fs::path& directory,std::string& error)
+{
+	if (!side_.empty()) { directory=side_; return true; }
+	if (!runner_) return Fail(error,"fire solver is not configured");
+	return runner_->ScratchDirectory(directory,error);
+}
+
 bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 {
-	capstone_.outputDirectory=side_;
+	fs::path run;
+	if (!RunDirectory(run,error)) return false;
+	capstone_.outputDirectory=run;
 	capstone_.sealPartialWindow=partialWindow_;
 	const auto configured=launch_;
 	FireRun::ProductionTemporalLaunch launch;
@@ -877,40 +875,43 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	p.acceptedStepRendezvous=[this](const FireRun::FireRunStepRendezvous& step) { return OnStep(step); };
 	// Version 6: native frames come from the rendezvous.  The legacy OpenVDB
 	// run directory (frames, partial and sealed manifests) is still written
-	// where this build can write it.
-	p.legacyFrameExport=FireRun::LegacyFrameExportAvailable();
+	// where this build can write it and the host keeps a side-output directory.
+	p.legacyFrameExport=LegacyExport();
 	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
+	runner_->Bind(p);
 	std::error_code ec;
-	if (fresh) {
-		if (fs::directory_iterator(side_,ec)!=fs::directory_iterator() || ec)
-			return Fail(error,"the legacy side-output directory is not empty: "+side_.string());
-		for (const char* sub : {"checkpoints","frames","budgets"}) fs::create_directories(side_/sub,ec);
+	// The runner's private directory starts empty for a restore too: it holds only
+	// the staged checkpoint, so the run directory is laid out afresh around it.
+	const bool privateRestore=!fresh && side_.empty();
+	if (fresh || privateRestore) {
+		if (fresh && (fs::directory_iterator(run,ec)!=fs::directory_iterator() || ec))
+			return Fail(error,"the legacy side-output directory is not empty: "+run.string());
+		for (const char* sub : {"checkpoints","frames","budgets"}) fs::create_directories(run/sub,ec);
 		if (ec) return Fail(error,"cannot create the legacy run directory: "+ec.message());
-		launch_=launch;
-		if (FireRun::WriteProductionTemporalLaunchReceipt(capstone_,launch_)!=0)
+		if (FireRun::WriteProductionTemporalLaunchReceipt(capstone_,launch)!=0)
 			return Fail(error,"cannot publish the legacy launch receipt");
-		return true;
+		if (fresh) { launch_=launch; return true; }
 	}
-	if (!fs::is_regular_file(side_/"window_launch.v1") || !fs::is_directory(side_/"checkpoints"))
-		return Fail(error,"the legacy run directory of this cache is missing or incomplete: "+side_.string());
-	if (fs::exists(side_/"sequence_manifest.rise-fire.cbor") || fs::exists(side_/"production_capstone_summary.txt"))
+	if (!fs::is_regular_file(run/"window_launch.v1") || !fs::is_directory(run/"checkpoints"))
+		return Fail(error,"the legacy run directory of this cache is missing or incomplete: "+run.string());
+	if (fs::exists(run/"sequence_manifest.rise-fire.cbor") || fs::exists(run/"production_capstone_summary.txt"))
 		return Fail(error,"the legacy export was already sealed but the cache was not; rebake with --force");
 	// Outputs past the restored state belong to the interrupted continuation
 	// and are produced again (identically in certified mode).
 	for (std::uint64_t index=static_cast<std::uint64_t>(next_);;++index) {
 		std::ostringstream stem;
 		stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
-		const auto vdb=side_/"checkpoints"/(stem.str()+".vdb");
-		if (!fs::exists(vdb) && !fs::exists(side_/"checkpoints"/(stem.str()+".time"))) break;
+		const auto vdb=run/"checkpoints"/(stem.str()+".vdb");
+		if (!fs::exists(vdb) && !fs::exists(run/"checkpoints"/(stem.str()+".time"))) break;
 		RemoveWithSidecar(vdb);
-		RemoveWithSidecar(side_/"checkpoints"/(stem.str()+".time"));
+		RemoveWithSidecar(run/"checkpoints"/(stem.str()+".time"));
 	}
-	RemoveWithSidecar(side_/"production_final.checkpoint");
+	RemoveWithSidecar(run/"production_final.checkpoint");
 	p.generalResume=true;
-	p.generalResumeCheckpointPath=side_/restoreName;
-	p.restoreValues=[this](FireRun::SolverFrameValues& values,std::string& why) {
+	p.generalResumeCheckpointPath=run/restoreName;
+	p.restoreValues=[this,run](FireRun::SolverFrameValues& values,std::string& why) {
 		std::error_code ignored;
-		fs::remove(side_/restoreName,ignored);
+		fs::remove(run/restoreName,ignored);
 		V supplement;
 		if (!RISECBOR64::DecodeCanonical(supplement_,supplement,&why) || !RestoreSupplement(supplement,values,why))
 			return false;
@@ -957,8 +958,10 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 		if (fireBytes!=0 || steps!=0 || time!=0.0 || (next!=0 && !(originS_==0.0 && next==1)))
 			return Fail(error,"invalid initial fire solver checkpoint");
 		// Nothing was accepted yet: begin the run again from an empty directory.
+		fs::path run;
+		if (!RunDirectory(run,error)) return false;
 		std::error_code ec;
-		for (const auto& entry : fs::directory_iterator(side_,ec)) fs::remove_all(entry.path(),ec);
+		for (const auto& entry : fs::directory_iterator(run,ec)) fs::remove_all(entry.path(),ec);
 		if (!Start(error)) return false;
 		std::lock_guard<std::mutex> lock(mutex_);
 		next_=static_cast<std::int64_t>(next);
@@ -966,8 +969,10 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 	}
 	if (kind!="running" || fireBytes==0 || next>frames_) return Fail(error,"invalid fire solver checkpoint state");
 	if (!RISECBOR64::Encode(*t.Find("values"),supplement_,&error)) return false;
+	fs::path run;
+	if (!RunDirectory(run,error)) return false;
 	{
-		std::ofstream out(side_/restoreName,std::ios::binary|std::ios::trunc);
+		std::ofstream out(run/restoreName,std::ios::binary|std::ios::trunc);
 		out.write(reinterpret_cast<const char*>(checkpoint.data()),static_cast<std::streamsize>(fireBytes));
 		out.close();
 		if (!out) return Fail(error,"cannot stage the fire checkpoint for the driver");
@@ -975,7 +980,7 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 	next_=static_cast<std::int64_t>(next); time_=time; steps_=steps; finished_=false;
 	if (!PrepareLaunch(false,error)) {
 		std::error_code ignored;
-		fs::remove(side_/restoreName,ignored);
+		fs::remove(run/restoreName,ignored);
 		return false;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1032,8 +1037,9 @@ bool FireSolver::LaunchThread(std::string& error)
 {
 	body_=[this]{
 		const double cadence=capstone_.frameCadenceS;
-		auto result=FireRun::RunFireMethaneDriver(launch_.workers,1u,targetS_,targetS_,1.0/cadence,tier_,
-			capstone_.poolDiameterM,capstone_.heatReleaseRateKW,launch_.persistence);
+		// The runner drives this run synchronously on the driver thread.
+		auto result=runner_->Run(launch_,targetS_,1.0/cadence,tier_,
+			capstone_.poolDiameterM,capstone_.heatReleaseRateKW);
 		std::lock_guard<std::mutex> lock(mutex_);
 		returned_=std::move(result);
 		phase_=Phase::Returned;
@@ -1215,7 +1221,9 @@ bool FireSolver::Checkpoint(Bytes& state,std::string& error)
 		return AppendTrailer(state,"initial",V::MapValue({}),0,error);
 	if (phase_==Phase::Ready) {
 		// Restored but not advanced yet: the staged bytes are the state.
-		std::ifstream in(side_/restoreName,std::ios::binary);
+		fs::path run;
+		if (!RunDirectory(run,error)) return false;
+		std::ifstream in(run/restoreName,std::ios::binary);
 		state.assign(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());
 		V supplement;
 		if (state.empty() || !RISECBOR64::DecodeCanonical(supplement_,supplement,&error))

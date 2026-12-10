@@ -150,18 +150,41 @@ int StartMismatchChild(const char* parameterFile, const char* side)
 	return 1;
 }
 
-// Child entry: a second live fire solver in one process is refused.
-int SecondInstanceChild(const char* parameterFile)
+struct CountingSink final : IFrameSink {
+	std::int64_t frames = 0;
+	bool Publish(std::int64_t, const std::string&, double, std::shared_ptr<const Bytes>, const Bytes&, std::string&) override
+		{ ++frames; return true; }
+};
+
+// Child entry (Phase 0 slice 1c): two fire solvers live in one process at once,
+// configure with different run settings (the second in fast mode), and each
+// runs in memory -- no side-output directory, so no legacy export, in its
+// runner's private working directory -- to its first frame.
+int TwoSolversChild(const char* parameterFile)
 {
 	std::string error;
 	V parameters;
 	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
+	V::Members fastMembers = parameters.GetMap();
+	fastMembers.emplace_back("mode", V::String("fast"));
+	const V fastParameters = V::MapValue(fastMembers);
 	auto first = CreateSolver("fire.methane", error), second = CreateSolver("fire.methane", error);
-	SolverDescription d;
+	SolverDescription a, b;
 	NoSceneInputs inputs;
-	if (!first || !second || second->Configure(parameters, inputs, d, error)) return 1;
-	std::cout << "SECOND_REFUSED " << error << "\n";
-	return 0;
+	if (!first || !second || !first->Configure(parameters, inputs, a, error) ||
+		!PrepareCacheDescription(a, inputs, "", error) || !second->Configure(fastParameters, inputs, b, error) ||
+		!PrepareCacheDescription(b, inputs, "", error)) {
+		std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 1; }
+	std::cout << "BOTH_CONFIGURED " << a.cache.key << " " << b.cache.key << "\n";
+	if (!first->Start(error) || !second->Start(error)) { std::cout << "START_REFUSED " << error << "\n"; return 2; }
+	CountingSink firstSink, secondSink;
+	AdvanceRequest request;
+	AdvanceResult firstResult, secondResult;
+	if (!first->Advance(request, firstSink, nullptr, nullptr, firstResult, error) ||
+		!second->Advance(request, secondSink, nullptr, nullptr, secondResult, error)) {
+		std::cout << "ADVANCE_FAILED " << error << "\n"; return 3; }
+	std::cout << "BOTH_ADVANCED " << firstSink.frames << " " << secondSink.frames << "\n";
+	return 0;   // both runs are abandoned and joined as the solvers are destroyed
 }
 
 #if defined(RISE_ENABLE_OPENVDB)
@@ -573,9 +596,23 @@ void Configuration(const fs::path& root, bool metal)
 	Check(metal ? (mismatch == 0 && mismatchLog.find("STARTED") != std::string::npos) :
 		mismatchLog.find("Metal") != std::string::npos,
 		"Start does not depend on the process environment after Configure", mismatchLog);
-	const int second = Run({"--second-instance-child", (root/"window.cbor").string()}, {}, root/"second.log");
-	Check(second == 0 && ReadText(root/"second.log").find("only one fire solver") != std::string::npos,
-		"a second live fire solver in one process is refused", ReadText(root/"second.log"));
+	// Slice 1c: no process-wide fire state -- two solvers configure with different
+	// settings and both run in memory (no side-output directory) to their first frame.
+	V::Members zero{{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(6)}};
+	if (!metal) zero.emplace_back("backend", V::String("cpu"));
+	RISECBOR64::Encode(V::MapValue(zero), bytes, &error);
+	WriteBytes(root/"zero.cbor", bytes);
+	const int two = Run({"--two-solvers-child", (root/"zero.cbor").string()}, {}, root/"two.log");
+	const std::string twoLog = ReadText(root/"two.log");
+	std::string keyA, keyB;
+	{
+		const auto at = twoLog.find("BOTH_CONFIGURED ");
+		if (at != std::string::npos) std::istringstream(twoLog.substr(at + 16)) >> keyA >> keyB;
+	}
+	const bool twoOK = two == 0 && keyA.size() == 64 && keyB.size() == 64 && keyA != keyB &&
+		twoLog.find("BOTH_ADVANCED 1 1") != std::string::npos;
+	Check(twoOK, "two fire solvers exist in one process, configure with different settings and each runs in memory "
+		"(no side-output directory) to its first frame", twoLog);
 	std::cout << "configuration checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()
 		<< " s\n";
 }
@@ -960,7 +997,7 @@ int main(int argc, char** argv)
 	if (argc >= 2 && std::strcmp(argv[1], "--worker") == 0) return WorkerChild(argc - 2, argv + 2);
 	if (argc == 3 && std::strcmp(argv[1], "--configure-child") == 0) return ConfigureChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--start-mismatch-child") == 0) return StartMismatchChild(argv[2], argv[3]);
-	if (argc == 3 && std::strcmp(argv[1], "--second-instance-child") == 0) return SecondInstanceChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--two-solvers-child") == 0) return TwoSolversChild(argv[2]);
 #if defined(RISE_ENABLE_OPENVDB)
 	if (argc == 3 && std::strcmp(argv[1], "--capstone-child") == 0) return CapstoneChild(argv[2]);
 #endif
