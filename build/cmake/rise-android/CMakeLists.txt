@@ -122,113 +122,70 @@ target_compile_options(rise PRIVATE
     -Wno-misleading-indentation
 )
 
-# Compensated beauty moments preserve binary64 error-free transforms.
-set_source_files_properties(
-    "${RISE_LIB}/Rendering/BeautyMoments.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-# Certified HYLIOS overlap bounds require strict binary64 arithmetic.
-set_source_files_properties(
-    "${RISE_LIB}/Materials/HyLIoS/HyLIoSParticleOverlap.cpp"
+# Strict-FP library translation units: no fast-math, no FP contraction.  The same set as the strict
+# TUs of the other build projects (the Makefile's STRICT_FP_LIB_SRCS, Library.vcxproj, project.pbxproj);
+# tests/BuildParityTest.cpp compares them.  Why: Cycles-port scalar math (Osl*), compensated HyLIoS and
+# beauty-moment arithmetic, the recorded binary32 fire production operators, the fire driver and CPU
+# backend, and the cloth / liquid / coupling solvers (thread-count-independent, reproducible checkpoints
+# and evidence digests) must not be reassociated or contracted.
+#
+# NOT yet strict here (strict in the Makefile and Xcode project; moving them changes this build's fire
+# numerics, so it needs the owner's approval; BuildParityTest lists them as known gaps):
+#   Simulation/Fire/FireCondensableStream, FireParameterSchema, PremixedBurnerSolver, PremixedChemistry,
+#   PremixedProjection, PremixedVenturiModel; Utilities/FireOptics, FireProductionTables, FireSequence,
+#   FireSequenceCache, FireSimulationRecords, PremixedChemistryRecords.
+set(RISE_STRICT_FP_LIB_SRCS
     "${RISE_LIB}/Materials/HyLIoS/HyLIoSComplexLayout.cpp"
-    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSurfaceBoundary.cpp"
     "${RISE_LIB}/Materials/HyLIoS/HyLIoSLocalBake.cpp"
-    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSkinMaterial.cpp"
-    "${RISE_LIB}/Materials/HyLIoS/HyLIoSReciprocalBoundary.cpp"
-    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSpatialGeometry.cpp"
-    "${RISE_LIB}/Rendering/HyperspectralRadiometricRasterizer.cpp"
     "${RISE_LIB}/Materials/HyLIoS/HyLIoSParticleGeometry.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslNoise.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslVoronoi.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslColor.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslMath.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslVector.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/OslShaderNodes.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/FireProductionAdvection.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/FireProductionProjection.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/FireProductionTransport.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/FireProductionSource.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-set_source_files_properties(
-    "${RISE_LIB}/Utilities/FireProductionForce.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-# M2 track B: the fire run driver moved out of tests/FireSequenceTest.cpp keeps its strict flags.
-set_source_files_properties(
-    "${RISE_LIB}/Simulation/Fire/FireRunCheckpoint.cpp"
-    "${RISE_LIB}/Simulation/Fire/FireRunFrames.cpp"
-    "${RISE_LIB}/Simulation/Fire/FireRunDriver.cpp"
-    "${RISE_LIB}/Simulation/Fire/FireRun.cpp"
-    "${RISE_LIB}/Simulation/Fire/FireSolver.cpp"
-    "${RISE_LIB}/Simulation/Fire/FireCPUBackend.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-# M3a: the cloth solver's checkpoints and evidence digests must not depend on
-# fast-math reassociation or FP contraction.
-set_source_files_properties(
-    "${RISE_LIB}/Simulation/Cloth/ClothMaterial.cpp"
+    "${RISE_LIB}/Materials/HyLIoS/HyLIoSParticleOverlap.cpp"
+    "${RISE_LIB}/Materials/HyLIoS/HyLIoSReciprocalBoundary.cpp"
+    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSkinMaterial.cpp"
+    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSpatialGeometry.cpp"
+    "${RISE_LIB}/Materials/HyLIoS/HyLIoSSurfaceBoundary.cpp"
+    "${RISE_LIB}/Rendering/BeautyMoments.cpp"
+    "${RISE_LIB}/Rendering/HyperspectralRadiometricRasterizer.cpp"
+    "${RISE_LIB}/Simulation/Cloth/ClothContact.cpp"
     "${RISE_LIB}/Simulation/Cloth/ClothLinearAlgebra.cpp"
+    "${RISE_LIB}/Simulation/Cloth/ClothMaterial.cpp"
     "${RISE_LIB}/Simulation/Cloth/ClothModel.cpp"
     "${RISE_LIB}/Simulation/Cloth/ClothParallel.cpp"
-    "${RISE_LIB}/Simulation/Cloth/ClothContact.cpp"
-    "${RISE_LIB}/Simulation/Cloth/ClothValidation.cpp"
     "${RISE_LIB}/Simulation/Cloth/ClothSolver.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
-)
-
-# M6: coupling sources (group host, adapters, transform codec, rigid bodies): no fast-math or FP contraction.
-set_source_files_properties(
-    "${RISE_LIB}/Simulation/SimulationTransform.cpp"
+    "${RISE_LIB}/Simulation/Cloth/ClothValidation.cpp"
+    "${RISE_LIB}/Simulation/Coupling/ClothRigidCoupling.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireCPUBackend.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireRun.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireRunCheckpoint.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireRunDriver.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireRunFrames.cpp"
+    "${RISE_LIB}/Simulation/Fire/FireSolver.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidBodies.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidFlow.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidGrid.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidLevelSet.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidModel.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidSheets.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidSolver.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidValidation.cpp"
+    "${RISE_LIB}/Simulation/Liquid/LiquidViscosity.cpp"
     "${RISE_LIB}/Simulation/Rigid/RigidBody.cpp"
     "${RISE_LIB}/Simulation/Rigid/RigidSolver.cpp"
     "${RISE_LIB}/Simulation/SimulationGroup.cpp"
     "${RISE_LIB}/Simulation/SimulationPortAdapters.cpp"
-    "${RISE_LIB}/Simulation/Coupling/ClothRigidCoupling.cpp"
-    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
+    "${RISE_LIB}/Simulation/SimulationTransform.cpp"
+    "${RISE_LIB}/Utilities/FireProductionAdvection.cpp"
+    "${RISE_LIB}/Utilities/FireProductionForce.cpp"
+    "${RISE_LIB}/Utilities/FireProductionProjection.cpp"
+    "${RISE_LIB}/Utilities/FireProductionSource.cpp"
+    "${RISE_LIB}/Utilities/FireProductionTransport.cpp"
+    "${RISE_LIB}/Utilities/OslColor.cpp"
+    "${RISE_LIB}/Utilities/OslMath.cpp"
+    "${RISE_LIB}/Utilities/OslNoise.cpp"
+    "${RISE_LIB}/Utilities/OslShaderNodes.cpp"
+    "${RISE_LIB}/Utilities/OslVector.cpp"
+    "${RISE_LIB}/Utilities/OslVoronoi.cpp"
 )
-
-# M7: the liquid solver: no fast-math or FP contraction (thread-count-independent, reproducible results).
-set_source_files_properties(
-    "${RISE_LIB}/Simulation/Liquid/LiquidGrid.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidLevelSet.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidFlow.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidBodies.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidViscosity.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidSheets.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidModel.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidValidation.cpp"
-    "${RISE_LIB}/Simulation/Liquid/LiquidSolver.cpp"
+set_source_files_properties(${RISE_STRICT_FP_LIB_SRCS}
     PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off"
 )
 
