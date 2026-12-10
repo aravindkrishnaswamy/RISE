@@ -233,9 +233,11 @@ scene's own file, and create files under the project root without per-edit appro
     - The fire-sequence import cache.
     - Both are RISE's own per-user cache folders, keyed so a scene cannot name another's
       directory.
-  - **Not closed.** A no-`cache` simulation in an UNTITLED GUI scene falls back to
-    `caches/<name>` relative to the process cwd (relevant to S9). Raw `--agent-stdio` (no
-    `--mcp`) belongs to no session class and is never armed.
+  - **Not closed.** A no-`cache` simulation in an UNTITLED GUI scene keys the per-user cache on the
+    app bundle's starter path, shared by every untitled scene. This was earlier described as
+    "`caches/<name>` relative to the process cwd"; S10 verified the actual behaviour (see S10 As
+    built), and it is relevant to S9. Raw `--agent-stdio` (no `--mcp`) belongs to no session class
+    and is never armed (S10's verbs refuse an unarmed session).
 
 ### 3.5 Threat model (loopback HTTP, proportionate)
 
@@ -836,6 +838,75 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Risks.** Untitled-scene UX. `.bak` clutter (one file).
 - **Try it.** Headless: `rise mcp --new ~/Scenes/demo.RISEscene`, build, "save it". GUI Full:
   "save a copy as variants/gold.RISEscene"; the title bar still shows the original, unsaved.
+- **As built (2026-12-10).** `AgentSession::SaveScene` / `NewScene` / `CreateFromStarter` live in
+  the new `src/Library/Agent/AgentSceneLifecycle.cpp`; gate `AgentSaveSceneTest` (one suite for
+  the whole slice, instead of spreading cases over the four suites named above). Where it differs
+  from, or adds to, the plan:
+  - **What is written is vetted at save time.** The Document a save writes is the head snapshot
+    that call took (`CopyAgentHeadDocument` with a controller, the Job's copy headless). No verb
+    takes text. That exact Document must pass the new `OutputPathCommitVeto::CheckForSave`: every
+    flagged value is in the armed BASELINE (no more often than there) or lies inside
+    `<root>/rendered` or `<root>/caches`. The check is location-only, because a cache the session
+    introduced may have been baked into since. The live head is deliberately NOT an allowance.
+    An armed session's own commits all passed the commit veto, but a value can reach the head
+    without it: a user's GUI edit, or an unarmed session sharing the Job. Such a document is refused
+    ("the user can save it from RISE"). The in-place GUI save passes the judged head version to
+    `RequestSave(path, &expected)`, so the bytes written are the bytes judged. This closes S7's
+    `sim_bake` condition (1).
+  - **Exclusive publish.** The `(dirfd, leaf)` `SaveEngine` overload writes an `O_EXCL|O_NOFOLLOW`
+    temporary and publishes it with `renameatx_np(RENAME_EXCL)` on macOS (`linkat` + `unlinkat`
+    elsewhere), not a plain `renameat`. A plain rename would replace a leaf raced in after the
+    jail's look. **SaveLease:** the lease serialises identity validation and publication for one
+    path between in-process savers. A new exclusive file has no identity to validate, and two
+    writers of one new leaf cannot both win (the loser gets `EEXIST`). A path-based save that
+    lands first simply makes the copy refuse. So dropping the lease is safe, as planned.
+  - **copyTo** creates missing directories inside the jail (`MkdirsUnder`) and accepts only
+    `.RISEscene`. A repeated copyTo is refused, so the tool is not idempotent: `idempotentHint` was
+    `true` for `save_scene` before this slice and is now `false`. `new_scene` is `destructiveHint`
+    (discardUnsaved) and not idempotent.
+  - **Results.** Refusals are `ok:false` success results with `message` (the `revert_to_revision`
+    convention). `status` is `saved`, `unchanged` (byte-identical file: no write, no backup) or
+    `conflict`.
+  - **`.harness-bak`.** The first in-place save of a SESSION copies the file's current bytes to
+    `<scene>.harness-bak`, `O_EXCL` through the jail. A backup left by an earlier session is kept,
+    never overwritten, so it holds the oldest pre-harness state. The backup is made before the
+    write and survives a failed save.
+  - **In place** requires the open scene to lie inside the project root. Headless refreshes the
+    load identity after a write, so the next save's external-modification guard does not mistake
+    the harness's own write.
+  - **Visibility.** `save_scene`: Headless and GuiFull. `new_scene`: Headless only. Both are
+    hidden in GuiReview, under every Propose posture (the dispatcher refuses them, with a
+    Propose-specific message), and in InProcess (never armed; the session refuses an unarmed
+    call too). Under Read they are listed with the read note. Byte gate after S10:
+    - Headless/Commit 39 tools, 47,541 B;
+    - GuiFull/Commit 38 tools, 46,774 B;
+    - Headless/Read 39 tools, 51,573 B (all three within ≤ 52,000);
+    - Headless/Propose 31 tools, 40,645 B;
+    - GuiReview 22 tools, 29,090 B (≤ 30,000).
+
+    Tool guides: `skills/tools/save_scene.md`, `new_scene.md`. The Headless and GuiFull
+    `instructions` now point at `save_scene`.
+  - **`new_scene` and `rise mcp --new` / `--root`.** The dispatcher swaps in the session
+    `NewScene` returns. It keeps the authority and label, is pinned Refining, and is RE-ARMED on
+    the SAME root with the new file's directory and its own baseline. The root stays fixed for the
+    process: `--root`, else the first scene's directory. An earlier draft would have re-rooted at
+    each new file's directory, which narrows the root so the harness could never return to its
+    parent. The template comes from `$RISE_MEDIA_PATH/scenes/Templates/empty_starter.RISEscene`,
+    else a compiled-in copy that a test pins to the canonical file. A template naming any output
+    location is refused, because the session's baseline would otherwise adopt it as "user-authored".
+    `rise mcp --new <file> [--root <dir>]` creates the file on the first tool call. It refuses an
+    existing file and points at `--scene`. `--root <dir>` also works with `--scene`; the scene
+    must lie inside it. `--new` refuses `--read-only`, and `--root` alone is refused. `--root` is
+    implemented here (S8 had deferred it to "S7 (the root jail)").
+  - **The untitled residual (§3.4 "Not closed"), verified.** Headless sessions always load from a
+    file, and `new_scene` writes the file and then loads it. The Job's simulation scene file, and so
+    the per-user default cache key, is therefore always the real file, never the cwd. The doc's
+    description of the GUI case is inaccurate. An untitled GUI scene is loaded from the bundle's
+    starter by path (`LoadAsciiSceneAuto`), so a no-`cache` simulation keys the per-user cache on
+    the BUNDLE's starter path, shared by every untitled scene, not on `caches/<name>` under the
+    cwd. The cwd fallback applies only to a Job with no scene file, which no session class has.
+    The shared key is S9's to resolve. A harness cannot save an untitled GUI scene in place (no
+    path) or copy it (no root).
 
 ### S11 — Production render jobs (real resolution and spp, out of process)
 

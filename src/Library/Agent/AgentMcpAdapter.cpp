@@ -215,8 +215,9 @@ namespace RISE
 				// MCP tool annotations (hints for the client's permission UX).
 				// readOnlyHint is the dispatcher's own read-safe predicate (one
 				// source of truth); destructiveHint marks verbs that remove
-				// content or rewrite history (save_scene arrives in a later
-				// slice and is listed so the hint is right when it does).
+				// content or rewrite history, and the doc 92 S10 lifecycle verbs
+				// (save_scene overwrites the scene file; new_scene can discard the
+				// open scene's unsaved edits).
 				// Read-safe by the dispatcher's predicate, EXCEPT verbs that
 				// change per-session state (build plan / element phase, the
 				// imagined target, the render anchor, job cancellation): a
@@ -233,14 +234,16 @@ namespace RISE
 					"propose_patch", "propose_patches", "replace_geometry_scaffold",
 					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-					"resolve_proposal"
+					"resolve_proposal", "new_scene"
 				};
 				bool destructive = false;
 				for( const char* d : kDestructive ) if( name == d ) destructive = true;
 				JsonValue ann = JsonValue::MakeObject();
 				ann.set( "readOnlyHint", JsonValue::MakeBool( readSafe ) );
 				ann.set( "destructiveHint", JsonValue::MakeBool( destructive ) );
-				ann.set( "idempotentHint", JsonValue::MakeBool( readSafe || name == "save_scene" ) );
+				// Doc 92 S1/S10: idempotent only for reads -- NOT save_scene (a
+				// repeated copyTo is refused: the file exists) nor new_scene.
+				ann.set( "idempotentHint", JsonValue::MakeBool( readSafe ) );
 				ann.set( "openWorldHint", JsonValue::MakeBool( false ) );
 				tool.set( "annotations", ann );
 				return tool;
@@ -548,6 +551,8 @@ namespace RISE
 				{ "insert_chunks", "Add several chunks in one call, in array order: a referenced chunk must come BEFORE its referrer. Best-effort: a rejected element does not stop the rest. Returns {applied,total,results[]} in insert_chunk's shape; check every element's status. Same rasterizer allowlist as insert_chunk." },
 				{ "insert_material_scaffold", "Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required. The same name reproduces identical chunks. A bad param or a name collision refuses the whole call." },
 				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
+				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session keeps <scene>.harness-bak). copyTo: a NEW .RISEscene path relative to the project root; never overwrites, and the open scene keeps its path and unsaved state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused (see message)." },
+				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch this session to it. Refused while the open scene has unsaved changes unless discardUnsaved:true. The new scene has a new headVersion: re-read before editing. ok:false is a refusal (see message)." },
 				{ "revert_to_revision", "Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted). Use revision numbers reported by renders and edit results. Refuses the current head, a future revision, or one no longer retained (the refusal names the oldest). Branch on `applied`." },
 				{ "insert_geometry_scaffold", "Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals). family, name, size required; aspect required except blended_chain and quadruped." },
 				{ "replace_geometry_scaffold", "Replace an existing object's form: expands a geometry family (as insert_geometry_scaffold; no volume_bank) and rebinds `target`, a standard_object (not a geometry chunk). Placement and material are preserved. Atomic: one undo step; any refusal changes nothing. Old geometry goes unless still referenced; orphans are reported." },
@@ -3090,6 +3095,36 @@ namespace RISE
 						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
 				}
 
+				// save_scene / new_scene (doc 92 S10; hidden for InProcess and GuiReview, see IsRoutableTool)
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "copyTo", StringProp( "OPTIONAL new .RISEscene path RELATIVE to the project root (no `..`, no symlinks); must not exist." ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );
+					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
+						"Write the scene to disk. With no arguments the open scene is saved in place (the open scene's "
+						"own file is the only file this verb overwrites; the first in-place save of a session keeps the "
+						"previous file as <scene>.harness-bak). With copyTo, the document is written as a NEW file at "
+						"that path relative to the project root, created exclusively (an existing file is never "
+						"overwritten) without changing the open scene's path or unsaved state. The document must carry "
+						"only output locations this session vetted. Returns {ok,status,path,copy,headVersion,"
+						"backupPath?,backupCreated?,retriable,message}; status is saved, unchanged or conflict." );
+					tools.push_back( MakeTool( "save_scene", desc, ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "path", StringProp( "REQUIRED new .RISEscene path RELATIVE to the project root; must not exist." ) );
+					props.set( "template", StringProp( "OPTIONAL starter template; the only one is \"empty\" (the default)." ) );
+					props.set( "discardUnsaved", BoolProp( "OPTIONAL, default false: switch even though the open scene has unsaved changes." ) );
+					std::vector<std::string> required;
+					required.push_back( "path" );
+					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
+						"Create a new scene file from the empty starter (shader, rasterizer, film, camera; nothing "
+						"else) at `path`, relative to the project root and not yet existing, and switch this session "
+						"to it. The project root does not change. Refused while the open scene has unsaved changes "
+						"unless discardUnsaved is true. Returns {ok,path,root,headVersion,message}." );
+					tools.push_back( MakeTool( "new_scene", desc, ObjectProp( "", props, required ) ) );
+				}
+
 				// resolve_proposal (Secure-MCP slice 5b)
 				{
 					JsonValue props = JsonValue::MakeObject();
@@ -3194,7 +3229,14 @@ namespace RISE
 			JsonValue BuildToolsList( AgentAutonomy autonomy, McpSessionClass cls, const AgentSession* session )
 			{
 				const JsonValue full = BuildToolsListFull( autonomy );
-				if( cls == McpSessionClass::InProcess ) return full;
+				if( cls == McpSessionClass::InProcess ) {
+					// Long text, unfiltered -- except the doc 92 S10 lifecycle verbs, which an
+					// InProcess (never armed) session cannot route (advertised <=> routable).
+					JsonValue in = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < full.size(); ++i )
+						if( IsRoutableTool( full.at( i ).get( "name" ).asString(), cls, autonomy, session ) ) in.push_back( full.at( i ) );
+					return in;
+				}
 				JsonValue out = JsonValue::MakeArray();
 				for( std::size_t i = 0; i < full.size(); ++i ) {
 					const JsonValue& t = full.at( i );
@@ -3507,7 +3549,8 @@ namespace RISE
 					"environment_scene", // Arc 83 slice 5 (2026-08-13): MUTATING, the clean-room environment pass
 					"frame_scene",       // Arc 83 slice 6 (2026-08-13): MUTATING, the clean-room framing pass
 					"compare_to_reference",
-					"list_proposals", "resolve_proposal"
+					"list_proposals", "resolve_proposal",
+					"save_scene", "new_scene"   // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
 				};
 				for( const char* n : kNames ) if( name == n ) return true;
 				return false;
@@ -3520,6 +3563,18 @@ namespace RISE
 			bool IsRoutableTool( const std::string& name, McpSessionClass cls, AgentAutonomy autonomy, const AgentSession* session )
 			{
 				if( !IsKnownToolName( name ) ) return false;
+				// Doc 92 S10: the lifecycle verbs write files through the project-root
+				// jail, so only an ARMED external class can use them.  InProcess
+				// (tests, in-app: never armed) and every Propose posture (the
+				// dispatcher refuses them) do not see them; new_scene is headless only
+				// (a RISE window's scene is opened by the user, §6.3).  GuiReview is
+				// covered by both rules.
+				if( name == "save_scene" || name == "new_scene" ) {
+					if( cls == McpSessionClass::InProcess || cls == McpSessionClass::GuiReview ) return false;
+					if( autonomy == AgentAutonomy::Propose ) return false;
+					if( name == "new_scene" ) return cls == McpSessionClass::Headless;
+					return true;
+				}
 				if( cls == McpSessionClass::InProcess ) return true;
 				static const char* const kHiddenExternal[] = {
 					// provider verbs (F17): need a SetTextCompleter / SetImageGenerator
@@ -3615,10 +3670,12 @@ namespace RISE
 					break;
 				case McpSessionClass::GuiFull:
 					t += "Posture: FULL CONTROL. Edits commit immediately and appear live in the user's "
-					     "window; the user can undo them. revert_to_revision backs out.\n";
+					     "window; the user can undo them. revert_to_revision backs out. save_scene saves the "
+					     "window's scene; its copyTo writes a copy and leaves the window as it is.\n";
 					break;
 				case McpSessionClass::Headless:
-					t += "Posture: headless, in-memory document of the scene given at launch. By "
+					t += "Posture: headless, in-memory document of the scene given at launch; save_scene "
+					     "writes it (copyTo: a new file under the project root), new_scene starts another. By "
 					     "autonomy: read refuses edits; propose refuses them headless (no review queue); "
 					     "commit applies them (`rise mcp --scene` commits unless --read-only; "
 					     "--agent-stdio --mcp defaults to read). revert_to_revision backs out.\n";

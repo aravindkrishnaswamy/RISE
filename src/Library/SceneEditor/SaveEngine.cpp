@@ -46,6 +46,8 @@
 #else
 #include <unistd.h>
 #include <fcntl.h>
+#include <cerrno>
+#include <stdio.h>     // renameatx_np / RENAME_EXCL (macOS)
 #endif
 
 namespace RISE
@@ -294,10 +296,110 @@ SaveEngine::SaveEngine(
 {
 }
 
+namespace
+{
+    // The dirfd overload has no loaded file; mLoadedFileIdentity must still bind to something.
+    const FileIdentity& NoLoadedIdentity_()
+    {
+        static const FileIdentity none;
+        return none;
+    }
+}
+
+SaveEngine::SaveEngine(
+    const Cst::Document& document,
+    int dirFd,
+    const std::string& leaf,
+    const std::string& displayPath )
+    : mDocument( document )
+    , mLoadedFileIdentity( NoLoadedIdentity_() )
+    , mFilePath( displayPath )
+    , mDirFd( dirFd )
+    , mLeaf( leaf )
+{
+}
+
 SaveEngine::~SaveEngine() = default;
+
+SaveResult SaveEngine::SaveNewInDirectory_()
+{
+    SaveResult result;
+    result.filePath = mFilePath;
+#if defined(_WIN32)
+    result.status = SaveResult::Status::Failed;
+    result.errorMessage = "a directory-relative save is not available on this platform";
+    return result;
+#else
+    if( mDirFd < 0 || mLeaf.empty() || mLeaf.find( '/' ) != std::string::npos || mLeaf == "." || mLeaf == ".." ) {
+        result.status = SaveResult::Status::Refused;
+        result.errorMessage = "save refused: invalid directory-relative target";
+        return result;
+    }
+    const std::string text = RISE::Cst::SerializeCst( mDocument );
+
+    // The temporary: O_EXCL | O_NOFOLLOW in the SAME directory descriptor, so the
+    // final rename never crosses a directory the caller did not verify.
+    static std::atomic<unsigned long long> nextTmpId{ 1 };
+    std::string tmp;
+    int fd = -1;
+    for( int attempt = 0; attempt < 16 && fd < 0; ++attempt ) {
+        tmp = "." + mLeaf + ".rise-save-" + std::to_string( static_cast<long long>( ::getpid() ) ) + "-" +
+              std::to_string( nextTmpId.fetch_add( 1, std::memory_order_relaxed ) );
+        fd = ::openat( mDirFd, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 );
+        if( fd < 0 && errno != EEXIST ) break;
+    }
+    if( fd < 0 ) {
+        result.status = SaveResult::Status::Failed;
+        result.errorMessage = std::string( "could not create a temporary beside '" ) + mFilePath + "': " + std::strerror( errno );
+        return result;
+    }
+    std::size_t off = 0;
+    bool ok = true;
+    int writeErrno = 0;
+    while( off < text.size() ) {
+        const ssize_t n = ::write( fd, text.data() + off, text.size() - off );
+        if( n < 0 ) {
+            if( errno == EINTR ) continue;
+            writeErrno = errno;
+            ok = false;
+            break;
+        }
+        off += static_cast<std::size_t>( n );
+    }
+    if( ok && ::fsync( fd ) != 0 ) { writeErrno = errno; ok = false; }
+    ::close( fd );
+    if( !ok ) {
+        ::unlinkat( mDirFd, tmp.c_str(), 0 );
+        result.status = SaveResult::Status::Failed;
+        result.errorMessage = std::string( "write to temp file failed: " ) + std::strerror( writeErrno );
+        return result;
+    }
+
+    // The EXCLUSIVE publish: never replaces an entry already at the leaf.
+#if defined(__APPLE__)
+    const bool published = ::renameatx_np( mDirFd, tmp.c_str(), mDirFd, mLeaf.c_str(), RENAME_EXCL ) == 0;
+#else
+    const bool published = ::linkat( mDirFd, tmp.c_str(), mDirFd, mLeaf.c_str(), 0 ) == 0;
+#endif
+    const int publishErrno = errno;
+    ::unlinkat( mDirFd, tmp.c_str(), 0 );   // ENOENT after a rename; drops the temp name after a link
+    if( !published ) {
+        result.status = publishErrno == EEXIST ? SaveResult::Status::Refused : SaveResult::Status::Failed;
+        result.errorMessage = publishErrno == EEXIST
+            ? "save refused: '" + mFilePath + "' already exists (a new file is never written over an existing one)"
+            : std::string( "could not publish '" ) + mFilePath + "': " + std::strerror( publishErrno );
+        return result;
+    }
+    ::fsync( mDirFd );   // best effort, as AtomicWrite's directory fsync
+    result.status = SaveResult::Status::Saved;
+    return result;
+#endif
+}
 
 SaveResult SaveEngine::Save()
 {
+    if( mDirFd >= 0 ) return SaveNewInDirectory_();
+
     SaveResult result;
     result.filePath = mFilePath;
 

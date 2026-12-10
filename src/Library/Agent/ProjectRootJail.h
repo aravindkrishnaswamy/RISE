@@ -152,6 +152,12 @@ namespace RISE
 			//! OpenOwnForReplace minus the ownership test.
 			bool AdoptOwnFile( const std::string& rel, std::string& error );
 
+			//! Doc 92 S10: does `rel` name an existing entry of ANY kind (a
+			//! symlink included, never followed)?  Walks the parent like every
+			//! other operation (so a symlinked or missing parent is an error,
+			//! not "absent").  False + `error` on a walk failure.
+			bool LeafExists( const std::string& rel, bool& exists, std::string& error ) const;
+
 		private:
 			ProjectRootJail() {}
 			ProjectRootJail( const ProjectRootJail& );             // deleted
@@ -252,7 +258,12 @@ namespace RISE
 		//! exist yet, be empty, or already hold a RISE `manifest.cbor` (the
 		//! bake's side-output and checkpoint clean-up then only ever touch a
 		//! RISE cache).
-		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx );
+		//! `requireFreshCache` (default true) applies the cache-directory
+		//! STATE rule (new or empty); doc 92 S10's save-time check passes
+		//! false: a cache the session introduced (and vetted) may since have
+		//! been baked into, and saving the document changes nothing about it.
+		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx,
+		                                      bool requireFreshCache = true );
 
 		//! THE DELTA.  "" when every value in `candidate` is acceptable
 		//! (WhyOutputPathUncontained) or its key is already authored --
@@ -262,7 +273,8 @@ namespace RISE
 		//! value and the rule.
 		std::string CheckOutputPathDelta( const std::vector<OutputPathValue>& candidate,
 		                                  const OutputPathKeyCounts& allowed,
-		                                  const OutputPathContext& ctx );
+		                                  const OutputPathContext& ctx,
+		                                  bool requireFreshCache = true );
 
 		//! The parameter names that carry the flag on any chunk.
 		const std::set<std::string>& OutputPathParameterNames();
@@ -284,6 +296,17 @@ namespace RISE
 			{
 				return Check( head, candidate );
 			}
+			//! Doc 92 S10: "" when `document` -- the exact Document a save is about
+			//! to write -- carries only output locations this armed context VETTED:
+			//! each flagged value is in the armed BASELINE (what the user's scene
+			//! carried when the session armed; no more often than there) or lies
+			//! strictly inside <root>/rendered or <root>/caches (location only: a
+			//! cache it introduced may have been baked into since).  Judged as a
+			//! TREE and as its re-parse, like Check.  Unlike Check, the live head
+			//! is NOT an allowance: a value that reached the head without this
+			//! session's veto (a user edit in the GUI, another session) is not
+			//! written by a harness save; the user saves it themselves.
+			std::string CheckForSave( const RISE::Cst::Document& document ) const;
 			//! The armed context with the file-output pattern prefix read NOW from the writer's own
 			//! resolver (Rendering/FileRasterizerOutput.h ResolveFileOutputPattern).
 			OutputPathContext ContextNow() const;

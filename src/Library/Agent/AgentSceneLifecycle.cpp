@@ -1,0 +1,421 @@
+//////////////////////////////////////////////////////////////////////
+//
+//  AgentSceneLifecycle.cpp - doc 92 S10: the scene lifecycle verbs
+//    save_scene and new_scene (AgentSession::SaveScene / NewScene /
+//    CreateFromStarter), the first users of ProjectRootJail's WRITE
+//    half (docs/agentic-redesign/92-external-harness-surface.md §3.4,
+//    S10).
+//
+//    WHAT A SAVE WRITES.  Always the head Document this call snapshots
+//    (SceneEditController::CopyAgentHeadDocument with a live GUI, the
+//    Job's own copy headless) -- never caller-supplied text; neither
+//    verb takes any.  Before anything is written that exact Document is
+//    judged by OutputPathCommitVeto::CheckForSave: every flagged output
+//    location must be one the user's scene carried when the session
+//    armed, or lie inside <root>/rendered or <root>/caches.  Every agent
+//    commit of an armed session already passed the commit veto, so for a
+//    harness-only history this re-check is redundant by construction; it
+//    is what stops a value that reached the head WITHOUT this session's
+//    veto (a user's GUI edit, an unarmed session sharing the Job) from
+//    being written to disk by the harness, where a later bake or render
+//    would act on it.  The in-place GUI save then passes the judged head
+//    version to RequestSave(path, &expected), which refuses (conflict)
+//    if the head moved in between, so the bytes written are the bytes
+//    judged.
+//
+//    WHERE.  In place: the open scene file (the only file the harness may
+//    overwrite, §3.4), through the existing leased, identity-guarded
+//    SaveEngine -- the GUI via RequestSave, headless directly.  copyTo: a
+//    NEW file under the project root through ProjectRootJail (relative
+//    path, openat(O_NOFOLLOW) per component, `.RISEscene` only) and the
+//    SaveEngine dirfd overload (an O_EXCL temporary published by an
+//    EXCLUSIVE rename, so an existing entry -- file, symlink, hard link --
+//    is never replaced).  copyTo never calls RequestSave, which would
+//    re-root the window and clear its dirty state (F13, §6 ruling 3).
+//
+//  Author: Aravind Krishnaswamy
+//  Tabs: 4
+//
+//  License Information: Please see the attached LICENSE.TXT file
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "pch.h"
+#include "AgentSession.h"
+#include "ProjectRootJail.h"
+
+#include "../Cst/Cst.h"
+#include "../Interfaces/IJobPriv.h"
+#include "../SceneEditor/FileIdentity.h"
+#include "../SceneEditor/SaveEngine.h"
+#include "../SceneEditor/SceneEditController.h"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <system_error>
+
+namespace RISE
+{
+	namespace Agent
+	{
+		namespace
+		{
+			const char* const kSceneExtension = ".RISEscene";
+			const char* const kBackupExtension = ".harness-bak";
+
+			//! Byte-identical to scenes/Templates/empty_starter.RISEscene
+			//! (AgentSaveSceneTest pins it).
+			const char* const kEmptyStarter =
+				"RISE ASCII SCENE 7\n"
+				"#############################################################################\n"
+				"#                          RISE Ascii Scene File                            #\n"
+				"#                                                                           #\n"
+				"#   File:           empty_starter.RISEscene                                 #\n"
+				"#   Description:    The agent-path starter scene.  Loaded (from the app    #\n"
+				"#                   bundle / build-output copy) when the user creates a    #\n"
+				"#                   scene from a prompt on the start screen.  Deliberately #\n"
+				"#                   the STRUCTURAL MINIMUM for a loadable scene: shader,   #\n"
+				"#                   rasterizer, film, camera -- ZERO objects, lights, or   #\n"
+				"#                   environment.  It renders black by design (start-screen #\n"
+				"#                   spec decision 2, 2026-07-15); the agent constructs     #\n"
+				"#                   everything.  Do NOT add scaffold geometry here -- the  #\n"
+				"#                   agent harness owns empty-scene competence.             #\n"
+				"#                                                                           #\n"
+				"#                   Canonical copy: scenes/Templates/empty_starter         #\n"
+				"#                   .RISEscene (this file).  The GUI builds copy it into   #\n"
+				"#                   their resources; a test asserts the copies stay        #\n"
+				"#                   identical.  See docs/gui/START_SCREEN.md.              #\n"
+				"#   Author:         Aravind Krishnaswamy                                    #\n"
+				"#                                                                           #\n"
+				"#############################################################################\n"
+				"\n"
+				"standard_shader\n"
+				"{\n"
+				"\tname\t\t\t\tglobal\n"
+				"\tshaderop\t\t\tDefaultPathTracing\n"
+				"}\n"
+				"\n"
+				"pathtracing_pel_rasterizer\n"
+				"{\n"
+				"\tsamples\t\t\t\t16\n"
+				"\tpixel_filter\t\tbox\n"
+				"}\n"
+				"\n"
+				"film\n"
+				"{\n"
+				"\twidth\t\t\t\t800\n"
+				"\theight\t\t\t\t600\n"
+				"}\n"
+				"\n"
+				"pinhole_camera\n"
+				"{\n"
+				"\tlocation\t\t\t0 1 5\n"
+				"\tlookat\t\t\t\t0 0 0\n"
+				"\tup\t\t\t\t\t0 1 0\n"
+				"\tfov\t\t\t\t\t45.0\n"
+				"}\n";
+
+			bool ReadWholeFile_( const std::string& path, std::string& out )
+			{
+				std::ifstream in( path.c_str(), std::ios::binary );
+				if( !in ) return false;
+				out.assign( std::istreambuf_iterator<char>( in ), std::istreambuf_iterator<char>() );
+				return true;
+			}
+
+			std::string Canonical_( const std::string& p )
+			{
+				if( p.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path a = std::filesystem::absolute( p, ec );
+				if( ec ) return std::string();
+				const std::filesystem::path c = std::filesystem::weakly_canonical( a, ec );
+				std::string out = ( ec ? a.lexically_normal() : c ).string();
+				while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+				return out;
+			}
+
+			bool EndsWithNoCase_( const std::string& s, const std::string& suffix )
+			{
+				if( s.size() < suffix.size() ) return false;
+				for( std::size_t i = 0; i < suffix.size(); ++i ) {
+					const char a = static_cast<char>( std::tolower( static_cast<unsigned char>( s[s.size() - suffix.size() + i] ) ) );
+					const char b = static_cast<char>( std::tolower( static_cast<unsigned char>( suffix[i] ) ) );
+					if( a != b ) return false;
+				}
+				return true;
+			}
+
+			//! The directory part of a jail-relative path ("" for a bare leaf).
+			std::string RelParent_( const std::string& rel )
+			{
+				const std::size_t slash = rel.rfind( '/' );
+				return slash == std::string::npos ? std::string() : rel.substr( 0, slash );
+			}
+
+			//! Lexical gate + extension + jail open + missing parents made
+			//! inside the jail.  Nothing is created when the lexical checks fail.
+			std::unique_ptr<ProjectRootJail> OpenJailForNewScene_( const std::string& root, const std::string& rel,
+			                                                     std::string& error )
+			{
+				const std::string why = ProjectRootJail::ValidateRelativePath( rel );
+				if( !why.empty() ) { error = "`" + rel + "`: " + why; return nullptr; }
+				if( !EndsWithNoCase_( rel, kSceneExtension ) || rel.size() <= std::string( kSceneExtension ).size() ||
+				    rel[rel.size() - std::string( kSceneExtension ).size() - 1] == '/' ) {
+					error = "`" + rel + "` must name a .RISEscene file";
+					return nullptr;
+				}
+				if( root.empty() ) { error = "this session has no project root"; return nullptr; }
+				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
+				if( !jail ) return nullptr;
+				bool exists = false;
+				const std::string parent = RelParent_( rel );
+				if( !parent.empty() && !jail->MkdirsUnder( parent, error ) ) return nullptr;
+				if( !jail->LeafExists( rel, exists, error ) ) return nullptr;
+				if( exists ) {
+					error = "`" + rel + "` already exists under the project root; a new file is never written over an "
+					        "existing one (pick another name)";
+					return nullptr;
+				}
+				return jail;
+			}
+		}
+
+		const char* AgentSession::EmptyStarterSceneText()
+		{
+			return kEmptyStarter;
+		}
+
+		//==================================================================
+		// save_scene
+		//==================================================================
+
+		AgentSession::AgentSaveSceneResult AgentSession::SaveScene( const RISE::Cst::CstHeadVersion* expected,
+		                                                            const std::string& copyTo )
+		{
+			AgentSaveSceneResult r;
+			r.copy = !copyTo.empty();
+			if( mAuthority != AgentAuthority::Owner ) {
+				r.message = "save_scene is not available to a proposing (review) session";
+				return r;
+			}
+			if( !mOutputPathArmed || !mOutputPathVeto || mOutputPathContext.root.empty() ) {
+				r.message = mOutputPathArmed
+					? "this scene has no project root (an untitled scene): save it once from RISE (File > Save As) first"
+					: "save_scene is available only to an external MCP session with a project root";
+				return r;
+			}
+			if( !mJob ) { r.message = "no scene is loaded"; return r; }
+
+			// The ONE snapshot this call judges and writes.
+			bool hasDocument = false;
+			RISE::Cst::Document doc;
+			RISE::Cst::CstHeadVersion version;
+			if( mController ) mController->CopyAgentHeadDocument( hasDocument, doc, version );
+			else {
+				hasDocument = mJob->CopyCstDocument( doc );
+				version = mJob->GetCstHeadVersion();
+			}
+			if( !hasDocument ) { r.message = "the scene has no retained document to save"; return r; }
+			r.headVersion = version;
+			if( expected && !( *expected == version ) ) {
+				r.ok = true;
+				r.status = "conflict";
+				r.message = "baseHeadVersion is not the current head; nothing was written -- re-read and retry";
+				return r;
+			}
+			{
+				const std::string why = mOutputPathVeto->CheckForSave( doc );
+				if( !why.empty() ) {
+					r.message = "save_scene refused: the document carries an output location this session did not "
+					            "vet, so the harness will not write it (the user can save it from RISE). " + why;
+					return r;
+				}
+			}
+
+			const std::string root = mOutputPathContext.root;
+
+			//-------------------------------------------------------------- copyTo
+			if( r.copy ) {
+				std::string error;
+				std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, copyTo, error );
+				if( !jail ) { r.message = "copyTo refused: " + error; return r; }
+				JailTarget target;
+				if( !jail->OpenForCreate( copyTo, std::vector<std::string>{ kSceneExtension }, target, error ) ) {
+					r.message = "copyTo refused: " + error;
+					return r;
+				}
+				r.path = jail->CanonicalRoot() + "/" + copyTo;
+				SaveEngine engine( doc, target.dir.Get(), target.leaf, r.path );
+				const SaveResult sr = engine.Save();
+				if( sr.status != SaveResult::Status::Saved ) {
+					r.message = "copyTo failed: " + sr.errorMessage;
+					return r;
+				}
+				r.ok = true;
+				r.status = "saved";
+				r.message = "wrote a copy; the open scene's path and unsaved state are unchanged";
+				return r;
+			}
+
+			//-------------------------------------------------------------- in place
+			std::string scene;
+			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
+			else                          scene = mJob->GetCstLoadFileIdentity().filePath;
+			if( scene.empty() ) {
+				r.message = "this scene is untitled: there is no file to save in place (ask the user to save it from "
+				            "RISE first; copyTo needs a project root, which an untitled scene does not have)";
+				return r;
+			}
+			const std::string sceneCanon = Canonical_( scene );
+			if( !PathIsWithin( sceneCanon, root ) || sceneCanon == root ) {
+				r.message = "the open scene " + sceneCanon + " is not inside the project root " + root;
+				return r;
+			}
+			r.path = scene;
+
+			const std::string text = RISE::Cst::SerializeCst( doc );
+			std::string onDisk;
+			const bool haveDisk = ReadWholeFile_( scene, onDisk );
+			if( haveDisk && onDisk == text ) {
+				r.ok = true;
+				r.status = "unchanged";
+				r.message = "the file already holds this document";
+				return r;
+			}
+
+			// The first in-place save of this session keeps the original bytes.
+			const std::string backupRel = sceneCanon.substr( root.size() + 1 ) + kBackupExtension;
+			r.backupPath = root + "/" + backupRel;
+			if( !mHarnessBackupDone && haveDisk ) {
+				std::string error;
+				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
+				bool exists = false;
+				if( !jail || !jail->LeafExists( backupRel, exists, error ) ) {
+					r.message = "save refused: cannot place the backup " + r.backupPath + ": " + error;
+					return r;
+				}
+				if( !exists ) {
+					if( !jail->CreateNewFile( backupRel, std::vector<std::string>{ kBackupExtension }, onDisk, error ) ) {
+						r.message = "save refused: cannot write the backup " + r.backupPath + ": " + error;
+						return r;
+					}
+					r.backupCreated = true;
+				}
+				mHarnessBackupDone = true;
+			}
+			else if( !haveDisk ) r.backupPath.clear();
+
+			SaveResult sr;
+			if( mController ) {
+				// The judged head, or nothing: RequestSave refuses (conflict) if the head moved.
+				sr = mController->RequestSave( scene, &version );
+				if( sr.conflict ) {
+					r.ok = true;
+					r.status = "conflict";
+					r.headVersion = mController->ReadAgentHeadVersion();
+					r.message = "the document changed while saving; nothing was written -- re-read and retry";
+					return r;
+				}
+			} else {
+				const FileIdentity identity = mJob->GetCstLoadFileIdentity();
+				SaveEngine engine( doc, identity, scene );
+				sr = engine.Save();
+				if( Succeeded( sr.status ) ) mJob->RefreshCstLoadFileIdentity( scene.c_str() );
+			}
+			if( !Succeeded( sr.status ) ) {
+				r.message = "save failed: " + sr.errorMessage;
+				r.retriable = mController && sr.status == SaveResult::Status::Refused &&
+				              sr.errorMessage.find( "in progress" ) != std::string::npos;
+				return r;
+			}
+			r.ok = true;
+			r.status = sr.status == SaveResult::Status::NoOp ? "unchanged" : "saved";
+			r.message = r.backupCreated ? "saved; the previous file is kept as " + r.backupPath : "saved";
+			return r;
+		}
+
+		//==================================================================
+		// new_scene
+		//==================================================================
+
+		std::unique_ptr<AgentSession> AgentSession::CreateFromStarter( const std::string& root, const std::string& rel,
+		                                                               AgentAuthority authority, AgentSessionMode mode,
+		                                                               std::string& outAbsPath, std::string& error )
+		{
+			outAbsPath.clear();
+			std::string text;
+			std::string source = "the compiled-in empty starter";
+			if( const char* media = std::getenv( "RISE_MEDIA_PATH" ) ) {
+				if( *media ) {
+					const std::filesystem::path p =
+						std::filesystem::path( media ) / "scenes" / "Templates" / "empty_starter.RISEscene";
+					if( ReadWholeFile_( p.string(), text ) && !text.empty() ) source = p.string();
+					else text.clear();
+				}
+			}
+			if( text.empty() ) text = kEmptyStarter;
+			// A new scene starts with NO output location: what the session arms on becomes its baseline
+			// ("user-authored"), and a template is not the user's authorship.
+			const std::vector<OutputPathValue> outputs = CollectOutputPathValuesInText( text );
+			if( !outputs.empty() ) {
+				error = "the starter template (" + source + ") names an output location (`" + outputs.front().keyword +
+				        "`.`" + outputs.front().param + "`); a new scene must not start with one";
+				return nullptr;
+			}
+			std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, rel, error );
+			if( !jail ) return nullptr;
+			if( !jail->CreateNewFile( rel, std::vector<std::string>{ kSceneExtension }, text, error ) ) return nullptr;
+			outAbsPath = jail->CanonicalRoot() + "/" + rel;
+			std::unique_ptr<AgentSession> s = LoadFromFile( outAbsPath, authority, mode );
+			if( !s ) error = "created " + outAbsPath + " but it failed to load (template: " + source + ")";
+			return s;
+		}
+
+		std::unique_ptr<AgentSession> AgentSession::NewScene( const std::string& rel, const std::string& templateName,
+		                                                      bool discardUnsaved, AgentNewSceneResult& out )
+		{
+			out = AgentNewSceneResult();
+			if( mController || mHasDeclaredScenePath ) {
+				out.message = "new_scene is available only to a headless session (`rise mcp --scene/--new`); a RISE "
+				              "window's scene is opened and created by the user";
+				return nullptr;
+			}
+			if( mAuthority != AgentAuthority::Owner ) { out.message = "new_scene is not available to a proposing session"; return nullptr; }
+			if( !mOutputPathArmed || mOutputPathContext.root.empty() ) {
+				out.message = "new_scene is available only to an external MCP session with a project root";
+				return nullptr;
+			}
+			if( !templateName.empty() && templateName != "empty" ) {
+				out.message = "unknown template `" + templateName + "`; the only template is \"empty\"";
+				return nullptr;
+			}
+			if( !discardUnsaved && mJob && mJob->HasRetainedCstDocument() ) {
+				const std::string loaded = mJob->GetCstLoadFileIdentity().filePath;
+				std::string onDisk;
+				const RISE::Cst::Document* doc = mJob->GetCstDocument();
+				if( loaded.empty() || !doc || !ReadWholeFile_( loaded, onDisk ) || onDisk != RISE::Cst::SerializeCst( *doc ) ) {
+					out.message = "the open scene has unsaved changes: save_scene first, or pass discardUnsaved:true to drop them";
+					return nullptr;
+				}
+			}
+			const std::string root = mOutputPathContext.root;
+			std::string abs, error;
+			std::unique_ptr<AgentSession> fresh = CreateFromStarter( root, rel, mAuthority, AgentSessionMode::Refining, abs, error );
+			if( !fresh ) { out.message = "new_scene refused: " + error; out.path = abs; return nullptr; }
+			fresh->mSessionLabel        = mSessionLabel;
+			fresh->mOutputPathPrechecks = mOutputPathPrechecks;
+			// Re-arm on the NEW identity: the same root, the new file's directory, its (output-free) baseline.
+			fresh->ArmOutputPathContainment( root );
+			out.ok          = true;
+			out.path        = abs;
+			out.root        = fresh->ProjectRoot();
+			out.headVersion = fresh->HeadVersion();
+			out.message     = "created and opened " + abs;
+			return fresh;
+		}
+	}
+}

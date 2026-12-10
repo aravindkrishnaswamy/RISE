@@ -11226,6 +11226,12 @@ void SceneEditController::KickRender()
 // while IO runs, and the version comparison keeps that newer head dirty.
 SaveResult SceneEditController::RequestSave( const std::string& filePath )
 {
+	return RequestSave( filePath, nullptr );
+}
+
+SaveResult SceneEditController::RequestSave( const std::string& filePath,
+                                             const RISE::Cst::CstHeadVersion* expected )
+{
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) {  // render-owns-scene guard
 		SaveResult roR; roR.status = SaveResult::Status::Refused;
 		roR.filePath = filePath; roR.errorMessage = "save refused: a render is in progress";
@@ -11268,6 +11274,18 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath )
 			interruptedPass = true;
 		}
 		mCV.wait( lk, [&]{ return !mRendering.load(); } );
+		// Doc 92 S10: a stale expected head refuses here, under the parked mutex, before mSaving is
+		// claimed -- so the head checked is exactly the head that would have been serialized.
+		if( expected && !( *expected == mJob.GetCstHeadVersion() ) ) {
+			if( interruptedPass ) mEditPending.store( true, std::memory_order_release );
+			mCV.notify_one();
+			SaveResult stale;
+			stale.status = SaveResult::Status::Refused;
+			stale.conflict = true;
+			stale.filePath = filePath;
+			stale.errorMessage = "save refused: the document changed since the expected head version";
+			return stale;
+		}
 		mSaving.store( true, std::memory_order_release );
 		// Round-5 review P0: remember WHICH head the engine is about to
 		// serialize.  Step 3 baselines "clean" ONLY if the head is still this

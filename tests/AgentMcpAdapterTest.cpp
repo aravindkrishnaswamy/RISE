@@ -178,7 +178,7 @@ static const std::set<std::string> kExpectDestructive = {
 	"propose_patch", "propose_patches", "replace_geometry_scaffold",
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-	"resolve_proposal" };
+	"resolve_proposal", "new_scene" };
 
 int main()
 {
@@ -1456,15 +1456,17 @@ int main()
 			"sim_bake", "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache",
 			"sim_param_get", "sim_param_set", "read_image", "read_viewport", "query_object_at",
 			"scene_inventory", "light_scene", "populate_scene", "environment_scene", "frame_scene",
-			"compare_to_reference", "list_proposals", "resolve_proposal" };
+			"compare_to_reference", "list_proposals", "resolve_proposal",
+			"save_scene", "new_scene" };   // doc 92 S10: external classes only (InProcess hides them)
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 54, "S3 literal tool roster has 54 names" );
+		Check( kAllCount == 56, "S3 literal tool roster has 56 names (54 + the two S10 lifecycle verbs)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  37, 52000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  37, 52000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    37, 52000 },
+			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  39, 52000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  38, 52000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    39, 52000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 31, 52000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 

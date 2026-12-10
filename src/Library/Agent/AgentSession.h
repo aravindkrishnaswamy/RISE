@@ -2764,6 +2764,80 @@ namespace RISE
 			//! prove the veto alone stops what actually lands.  Never called outside tests.
 			void ForTest_SetOutputPathPrechecks( bool enabled ) { mOutputPathPrechecks = enabled; }
 
+			//==============================================================
+			// Doc 92 S10: scene lifecycle verbs (AgentSceneLifecycle.cpp).
+			// Both need an ARMED session (an external MCP class: a project
+			// root and the output-path veto) at Owner authority; an unarmed
+			// session -- in-app, tests, raw --agent-stdio -- refuses them.
+			//==============================================================
+
+			//! save_scene's outcome.  `ok` false = refused (`message` says
+			//! why; nothing written).  Otherwise `status` is "saved",
+			//! "unchanged" (the file already holds these bytes) or "conflict"
+			//! (the head is not `expected`; nothing written).
+			struct AgentSaveSceneResult
+			{
+				bool                      ok = false;
+				std::string               status;
+				std::string               message;
+				std::string               path;            //!< the file written (absolute)
+				bool                      copy = false;    //!< copyTo (a new file) vs in place
+				RISE::Cst::CstHeadVersion headVersion;     //!< the head written (the current one on conflict)
+				std::string               backupPath;      //!< in place: <scene>.harness-bak ("" if none)
+				bool                      backupCreated = false;
+				bool                      retriable = false;   //!< a transient GUI gate refused (render / save in flight)
+			};
+
+			//! save_scene{baseHeadVersion?, copyTo?}.  The Document written is
+			//! the head snapshot this call judged with
+			//! OutputPathCommitVeto::CheckForSave -- never caller-supplied
+			//! text.  In place: the open scene (a GUI scene through
+			//! SceneEditController::RequestSave(path, &judgedVersion), so the
+			//! external-modification guard, dirty state and load identity
+			//! behave as a user save; headless through SaveEngine on the
+			//! session path, then the load identity is refreshed).  The first
+			//! in-place save of a session keeps the file's current bytes as
+			//! <scene>.harness-bak (created O_EXCL through the jail; an
+			//! existing one is kept, never overwritten).  An untitled scene
+			//! (declared path "") is refused.  copyTo: a path RELATIVE to the
+			//! project root, `.RISEscene`, created through ProjectRootJail
+			//! (O_NOFOLLOW per component, missing directories made inside the
+			//! jail) and the SaveEngine dirfd overload (exclusive publish:
+			//! never over an existing entry).  copyTo never touches the
+			//! window's path, dirty state or load identity.
+			AgentSaveSceneResult SaveScene( const RISE::Cst::CstHeadVersion* expected, const std::string& copyTo );
+
+			//! new_scene's outcome (the replacement session is returned
+			//! separately).
+			struct AgentNewSceneResult
+			{
+				bool                      ok = false;
+				std::string               message;
+				std::string               path;    //!< the created file (absolute)
+				std::string               root;    //!< the project root (unchanged)
+				RISE::Cst::CstHeadVersion headVersion;
+			};
+
+			//! new_scene{path, template?, discardUnsaved?}: create `rel`
+			//! (relative to this session's project root, `.RISEscene`, must
+			//! not exist) from the empty starter and return a NEW session on
+			//! it -- same authority, pinned Refining, same label, armed on the
+			//! SAME root with the new file's directory and its baseline.  The
+			//! caller (AgentRpcDispatcher) swaps it in.  Null + `out.message`
+			//! on refusal: a GUI (controller / declared-path) session, an
+			//! unarmed or non-Owner session, unsaved changes without
+			//! `discardUnsaved`, a template other than "empty", or a jail
+			//! refusal.
+			std::unique_ptr<AgentSession> NewScene( const std::string& rel, const std::string& templateName,
+			                                        bool discardUnsaved, AgentNewSceneResult& out );
+
+			//! (CreateFromStarter, declared after AgentSessionMode, is the
+			//! file-creating primitive NewScene and `rise mcp --new` share.)
+
+			//! The compiled-in empty starter (byte-identical to
+			//! scenes/Templates/empty_starter.RISEscene; a test pins it).
+			static const char* EmptyStarterSceneText();
+
 			//! Fix-round-1 P1-A: drains any OUTSTANDING async render before
 			//! this session is destroyed.  RenderAsync's submitted closure
 			//! captures a raw `this` and runs on the controller's dedicated
@@ -4781,6 +4855,20 @@ namespace RISE
 			static std::unique_ptr<AgentSession> LoadFromFile( const std::string& path,
 			                                                    AgentAuthority authority,
 			                                                    AgentSessionMode mode );
+
+			//! Doc 92 S10 (AgentSceneLifecycle.cpp).
+			//! The `new_scene` / `rise mcp --new` primitive: create `rel` under
+			//! `root` from the empty starter (O_EXCL through ProjectRootJail;
+			//! missing directories made inside the jail) and load it.  The
+			//! template is $RISE_MEDIA_PATH/scenes/Templates/empty_starter.RISEscene
+			//! when readable, else the compiled-in copy (EmptyStarterSceneText);
+			//! a template naming any output location is refused.  The session
+			//! is NOT armed (the caller arms it).  Null + `error` on failure;
+			//! `outAbsPath` is set once the file exists.
+			static std::unique_ptr<AgentSession> CreateFromStarter( const std::string& root, const std::string& rel,
+			                                                         AgentAuthority authority, AgentSessionMode mode,
+			                                                         std::string& outAbsPath, std::string& error );
+
 
 			//! The structured result of FinishElement.  `ok` false means the
 			//! call did nothing at all -- no phase change, no attribution
@@ -9415,6 +9503,9 @@ namespace RISE
 			std::shared_ptr<const OutputPathCommitVeto> mOutputPathVeto;
 			bool                  mHasDeclaredScenePath = false;
 			std::string           mDeclaredScenePath;
+			//! Doc 92 S10: set once this session's first in-place save made (or
+			//! found) <scene>.harness-bak.
+			bool                  mHarnessBackupDone = false;
 			//! The head the last pre-commit output-path check judged (the staging pin, round 3 P2-a(2)).
 			mutable bool                      mHaveOutputPathCheckHead = false;
 			mutable RISE::Cst::CstHeadVersion mOutputPathCheckHead;

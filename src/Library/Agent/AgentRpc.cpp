@@ -1819,6 +1819,12 @@ namespace RISE
 							"propose_patch/propose_patches/remove_chunk/remove_chunks remain available under Propose "
 							"and STAGE proposals as usual" );
 					}
+					if( m == "save_scene" || m == "new_scene" ) {
+						return MakeProposeAutonomyRefusedError( idValue, m,
+							"refused: this session runs with --agent-autonomy=propose; " + m +
+							" writes files and is unavailable at this posture (the document owner saves; a "
+							"headless session launched at --agent-autonomy=commit or `rise mcp --scene` can)" );
+					}
 					if( m == "build_element" || m == "place_element" ) {
 						return MakeProposeAutonomyRefusedError( idValue, m,
 							"refused: this session runs with --agent-autonomy=propose; " + m +
@@ -4596,6 +4602,96 @@ namespace RISE
 						for( const std::string& nm : cir.removedObjects ) arr.push_back( JsonValue::MakeString( nm ) );
 						result.set( "removedObjects", arr );
 					}
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// save_scene {baseHeadVersion?, copyTo?}
+				//   -> {ok,status,path,copy,headVersion,backupPath?,backupCreated?,
+				//       retriable,message}
+				//   Doc 92 S10: write the head in place (the open scene's own
+				//   file) or as a NEW file `copyTo` (relative to the project
+				//   root, through ProjectRootJail) -- see AgentSession::SaveScene.
+				//   status is "saved", "unchanged" or "conflict" (a stale
+				//   baseHeadVersion, nothing written); a refusal is ok=false with
+				//   the reason in `message`, a SUCCESSFUL response (the
+				//   revert_to_revision convention).  Not idempotent: a repeated
+				//   copyTo is refused (the file exists).
+				//--------------------------------------------------------------
+				if( m == "save_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					std::string copyTo;
+					if( const JsonValue* ct = params.find( "copyTo" ) ) {
+						if( !ct->isNull() ) {
+							if( !ct->isString() || ct->asString().empty() )
+								return MakeError( idValue, kInvalidParams,
+									"Invalid params: 'copyTo' must be a non-empty path relative to the project root" );
+							copyTo = ct->asString();
+						}
+					}
+					RISE::Cst::CstHeadVersion base;
+					std::string bErr;
+					const int b = ParseBaseHeadVersionParam( params, base, bErr );
+					if( b < 0 ) return MakeError( idValue, kInvalidParams, bErr );
+					const AgentSession::AgentSaveSceneResult sr = s->SaveScene( ( b == 1 ) ? &base : nullptr, copyTo );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok",          JsonValue::MakeBool( sr.ok ) );
+					result.set( "status",      JsonValue::MakeString( sr.status ) );
+					result.set( "copy",        JsonValue::MakeBool( sr.copy ) );
+					if( !sr.path.empty() ) result.set( "path", JsonValue::MakeString( sr.path ) );
+					result.set( "headVersion", HeadVersionJson( sr.headVersion ) );
+					if( !sr.backupPath.empty() ) {
+						result.set( "backupPath",    JsonValue::MakeString( sr.backupPath ) );
+						result.set( "backupCreated", JsonValue::MakeBool( sr.backupCreated ) );
+					}
+					result.set( "retriable",   JsonValue::MakeBool( sr.retriable ) );
+					if( !sr.message.empty() ) result.set( "message", JsonValue::MakeString( sr.message ) );
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// new_scene {path, template?, discardUnsaved?}
+				//   -> {ok,path,root,headVersion,message}
+				//   Doc 92 S10, headless only: create `path` (relative to the
+				//   project root, .RISEscene, must not exist) from the empty
+				//   starter and RE-TARGET this dispatcher onto it -- the session
+				//   is replaced by AgentSession::NewScene's (same authority,
+				//   pinned Refining, re-armed on the same root).  A refusal is
+				//   ok=false (the old session stays).
+				//--------------------------------------------------------------
+				if( m == "new_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError,
+						"no session loaded: new_scene needs a project root (launch `rise mcp --new <file>`)" );
+					const JsonValue* pv = params.find( "path" );
+					if( !pv || !pv->isString() || pv->asString().empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'path' (string, a new .RISEscene path relative to the project root) is required" );
+					std::string templ;
+					if( const JsonValue* tv = params.find( "template" ) ) {
+						if( !tv->isNull() ) {
+							if( !tv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'template' must be a string" );
+							templ = tv->asString();
+						}
+					}
+					bool discard = false;
+					if( const JsonValue* dv = params.find( "discardUnsaved" ) ) {
+						if( !dv->isNull() ) {
+							if( !dv->isBool() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'discardUnsaved' must be a boolean" );
+							discard = dv->asBool( false );
+						}
+					}
+					AgentSession::AgentNewSceneResult nr;
+					std::unique_ptr<AgentSession> fresh = s->NewScene( pv->asString(), templ, discard, nr );
+					if( fresh ) {
+						s = nullptr;
+						mSession = std::move( fresh );   // the old session (and its Job) is released here
+					}
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok", JsonValue::MakeBool( nr.ok ) );
+					if( !nr.path.empty() ) result.set( "path", JsonValue::MakeString( nr.path ) );
+					if( !nr.root.empty() ) result.set( "root", JsonValue::MakeString( nr.root ) );
+					result.set( "headVersion", HeadVersionJson( nr.headVersion ) );
+					if( !nr.message.empty() ) result.set( "message", JsonValue::MakeString( nr.message ) );
 					return MakeSuccess( idValue, result );
 				}
 

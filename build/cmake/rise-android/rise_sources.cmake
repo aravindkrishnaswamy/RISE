@@ -380,6 +380,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Agent/InMemoryRasterizerOutput.cpp"
     "${RISE_LIB}/Agent/Json.cpp"
     "${RISE_LIB}/Agent/ProjectRootJail.cpp"
+    "${RISE_LIB}/Agent/AgentSceneLifecycle.cpp"
     "${RISE_LIB}/Agent/SchemaGen.cpp"
     # Eval-harness slice E4: Android has no in-tree platform-TLS leg (no
     # CFNetwork/WinHTTP), so it compiles the honest "unsupported" stub -- the

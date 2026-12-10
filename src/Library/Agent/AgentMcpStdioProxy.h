@@ -51,12 +51,17 @@
 //      the client last received; when they differ it emits
 //      `notifications/tools/list_changed` before the response.
 //
-//    HEADLESS (`rise mcp --scene <file> [--read-only]`)
+//    HEADLESS (`rise mcp --scene <file> [--read-only] [--root <dir>]`,
+//              `rise mcp --new <file> [--root <dir>]`)
 //      An in-process AgentMcpAdapter (McpSessionClass::Headless, session
 //      pinned to Refining, Owner/Commit; --read-only gives Read).
 //      `initialize` and `tools/list` answer at once; the scene loads on the
 //      first `tools/call` (harness startup timeouts are ~10 s).  A scene
 //      that fails to load leaves every tool call answering why.
+//      Doc 92 S10: --new creates <file> (it must not exist) from the empty
+//      starter at that first call, O_EXCL through ProjectRootJail.  The
+//      project root is the scene's directory; --root <dir> overrides it
+//      (the scene must lie inside it) and the session is re-armed on it.
 //
 //    Single-threaded: one HandleLine at a time.  POSIX for the proxy's
 //    HTTP client; on Windows proxy mode reports itself unsupported.
@@ -92,7 +97,9 @@ namespace RISE
 		{
 			bool          help = false;
 			// Headless
-			std::string   scenePath;      //!< non-empty = headless
+			std::string   scenePath;      //!< non-empty = headless (--scene, or --new's file)
+			bool          createNew = false;   //!< doc 92 S10: --new <file> (create it from the empty starter)
+			std::string   root;           //!< doc 92 S10: --root <dir> ("" = the scene's directory)
 			bool          readOnly = false;
 			//! Doc 92 S14: with --scene, record this session's server-side
 			//! trajectory (+ a final-scene sidecar) under this directory.
@@ -206,7 +213,11 @@ namespace RISE
 		class AgentMcpHeadlessHost
 		{
 		public:
-			AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir = std::string() );
+			//! Doc 92 S10: `createNew` creates `scenePath` from the empty starter
+			//! (refused if it exists); `root` ("" = the scene's directory) is the
+			//! project root the session is armed on.
+			AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir = std::string(),
+			                      bool createNew = false, const std::string& root = std::string() );
 			~AgentMcpHeadlessHost();
 
 			//! "" for a notification.
@@ -228,6 +239,8 @@ namespace RISE
 			void WriteSidecar( const std::string& text );   //!< atomic: temp file + rename
 			void AttachTrajectory();
 			std::string                       mScenePath;
+			bool                              mCreateNew;
+			std::string                       mRoot;
 			AgentAutonomy                     mAutonomy;
 			std::unique_ptr<AgentMcpAdapter>  mAdapter;   //!< null-session until the first tools/call
 			bool                              mLoaded;

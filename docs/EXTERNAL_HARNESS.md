@@ -78,15 +78,35 @@ Gemini (`settings.json`, `mcpServers`):
 
 | | Headless | GUI, Review |
 |---|---|---|
-| Command | `rise mcp --scene <file> [--read-only]` | `rise mcp [--pid <n>] [--match <substr>]` |
-| Whose scene | A private in-memory copy loaded from the file | The open window's document |
+| Command | `rise mcp --scene <file> [--read-only] [--root <dir>]`, or `rise mcp --new <file> [--root <dir>]` | `rise mcp [--pid <n>] [--match <substr>]` |
+| Whose scene | An in-memory document loaded from the file (`--new` creates the file from the empty starter first; it must not exist) | The open window's document |
 | Edits | Committed at once (`--read-only` refuses them) | Staged as proposals you approve in the app |
 | Needs | Just the binary | RISE-GUI running, Settings, Harness access = Review |
-| Save | Not yet (see **Coming**) | You save in the app |
+| Save | `save_scene` (in place, or `copyTo` a new file under the project root); `new_scene` switches to a new file | You save in the app |
 
 Window selection: with several RISE windows serving access, `--match <substr>` matches the open
 scene path, `--pid <n>` matches the process; with neither, the newest window wins. `--pid` and
 `--match` do not combine with `--scene`.
+
+**Saving (doc 92 S10).** The project root is the scene's directory, or `--root <dir>` (the scene
+must be inside it); there is never a working-directory default.
+
+- `save_scene{}` rewrites the open scene's own file, the only existing file a harness may
+  overwrite. The first in-place save of a session keeps the previous file as
+  `<scene>.harness-bak` (an existing backup is kept, not replaced).
+- `save_scene{copyTo:"variants/gold.RISEscene"}` writes a NEW file at that path relative to the
+  root. No absolute paths, no `..` or `~`, no symlinks below the root, `.RISEscene` only; missing
+  directories are created. It never overwrites anything (a repeated `copyTo` is refused), and the
+  open scene keeps its path and unsaved state.
+- `baseHeadVersion` makes either form answer `status:"conflict"` instead of saving a newer head.
+- A save only writes a document whose output locations (render `pattern`, simulation `cache`,
+  radiometric prefixes) the scene already had when the session started, or that lie inside the
+  root's `rendered/` or `caches/`.
+- `new_scene{path}` (headless only) creates a new scene from the empty starter under the root and
+  switches to it. It is refused while there are unsaved changes, unless you pass
+  `discardUnsaved:true`.
+- `--new <file>` creates the file on the first tool call. A second launch with the same `--new`
+  refuses, because the file exists; relaunch with `--scene` to keep working on it.
 
 Posture per class (doc 92 section 3.2, as built):
 
@@ -95,6 +115,7 @@ Posture per class (doc 92 section 3.2, as built):
 | Authority | Owner, Commit | External, Propose | Owner, Commit |
 | Mutations | commit; `revert_to_revision` backs out | the propose-safe verbs stage, you approve; other mutators hidden | commit through the app's undo |
 | `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
+| `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -273,8 +294,6 @@ modified. Scenarios that attach images or need `propose` autonomy cannot run thi
 
 - **S7**: project-root jail and the output-path rule enforced for every class. <!-- TODO -->
 - **S9**: Harness access = Full control (commits through the app, with undo and an activity log).
-- **S10**: `save_scene` / `new_scene` (until then headless edits are in-memory only; the file is
-  not rewritten, and `--new` / `--root` do not exist).
 - **S11**: production render jobs (`render_job_start/status/wait/cancel`).
 - **`rise mcp --print-http-config`**: not implemented; use the `--agent-http` stderr banner.
 

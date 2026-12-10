@@ -1671,7 +1671,7 @@ static void TestToolGuides()
 		"revert_to_revision", "set_render_anchor", "render", "sim_list", "sim_status", "sim_wait",
 		"sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache", "sim_param_get",
 		"sim_param_set", "read_image", "read_viewport", "query_object_at", "scene_inventory",
-		"compare_to_reference", "list_proposals" };
+		"compare_to_reference", "list_proposals", "save_scene", "new_scene" };
 	for( const char* v : kGuided ) {
 		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
 		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,
@@ -1919,7 +1919,12 @@ static void TestResourcesMatchSkillIndex()
 	for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) idx.push_back( e.name );
 	std::sort( skillUris.begin(), skillUris.end() );
 	Check( !idx.empty() && skillUris == idx, "the skill resources are exactly the read_skill index" );
-	Check( !toolUris.empty() && toolUris == AgentSession::ListToolGuides(), "the tool resources are exactly the tool guides" );
+	// Doc 92 S10: InProcess cannot route save_scene / new_scene (never armed), so their guides are
+	// served only to the external classes that can.
+	std::vector<std::string> guides;
+	for( const std::string& g : AgentSession::ListToolGuides() )
+		if( g != "save_scene" && g != "new_scene" ) guides.push_back( g );
+	Check( !toolUris.empty() && toolUris == guides, "the tool resources are exactly the tool guides (InProcess: minus the S10 lifecycle verbs)" );
 	Check( sceneSeen, "rise://scene/document is listed" );
 	for( const std::string& n : idx ) {
 		JsonValue r;

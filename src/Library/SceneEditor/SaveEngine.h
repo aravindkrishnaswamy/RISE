@@ -52,6 +52,11 @@ namespace RISE
         Status      status = Status::Failed;
         std::string filePath;
         std::string errorMessage;          ///< populated on Refused / Failed
+        /// Doc 92 S10: true when a save with an expected head version
+        /// (SceneEditController::RequestSave(path, expected)) was refused
+        /// because the live head is no longer that version.  Status is
+        /// Refused; nothing was written.
+        bool        conflict = false;
     };
 
     /// True iff the status indicates a successful (file-state-coherent)
@@ -82,16 +87,40 @@ namespace RISE
             const Cst::Document& document,
             const FileIdentity& loadedFileIdentity,
             const std::string& filePath );
+
+        /// Doc 92 S10: write `document` as a NEW file `leaf` inside the open
+        /// directory `dirFd` (borrowed; a ProjectRootJail target).  An O_EXCL
+        /// temporary beside it is fsync'd and then moved into place with an
+        /// EXCLUSIVE rename (renameatx_np RENAME_EXCL on macOS, linkat +
+        /// unlinkat elsewhere): an entry already at `leaf` -- a file, a
+        /// symlink, a hard link -- is never replaced or written through, and
+        /// the save is Refused instead.  No external-modification guard (there
+        /// is no loaded file) and NO SaveLease: the lease serialises identity
+        /// validation and publication for one target path between in-process
+        /// savers, and an exclusive create has neither -- two writers of the
+        /// same new leaf cannot both succeed (the loser gets EEXIST), and a
+        /// path-based save that lands first simply makes this one refuse.
+        /// `displayPath` is for the result and messages only.  POSIX only
+        /// (Failed on Windows).
+        SaveEngine(
+            const Cst::Document& document,
+            int dirFd,
+            const std::string& leaf,
+            const std::string& displayPath );
         ~SaveEngine();
 
         SaveResult Save();
 
     private:
+        SaveResult SaveNewInDirectory_();
+
         const Cst::Document& mDocument;
         const FileIdentity&  mLoadedFileIdentity;
         std::string          mFilePath;          ///< user-requested path (result/diagnostics)
         std::string          mResolvedFilePath;  ///< canonical IO target (preserves final symlink)
         std::unique_ptr<SaveLease> mLease;
+        int                  mDirFd = -1;        ///< doc 92 S10 overload: borrowed parent directory
+        std::string          mLeaf;              ///< doc 92 S10 overload: the new file's name in mDirFd
     };
 }
 

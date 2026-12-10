@@ -156,14 +156,18 @@ namespace RISE
 		{
 			return
 				"usage: rise mcp [--pid <n>] [--match <scene-substring>]\n"
-				"       rise mcp --scene <file.RISEscene> [--read-only] [--trajectory-dir <dir>]\n"
+				"       rise mcp --scene <file.RISEscene> [--read-only] [--root <dir>] [--trajectory-dir <dir>]\n"
+				"       rise mcp --new <file.RISEscene> [--root <dir>] [--trajectory-dir <dir>]\n"
 				"\n"
 				"  Speaks MCP (newline-delimited JSON-RPC) on stdin/stdout.\n"
 				"  Without --scene: proxies to the running RISE window's harness endpoint\n"
 				"  (Settings -> Harness access), found through its discovery record.  With\n"
 				"  several windows, --pid or --match picks one; otherwise the newest wins.\n"
 				"  With --scene: a headless session on that file (commits by default;\n"
-				"  --read-only refuses every edit).  --trajectory-dir (or the\n"
+				"  --read-only refuses every edit).  With --new: the same, on a NEW file\n"
+				"  created from the empty starter (it must not exist yet).  The project\n"
+				"  root (where save_scene{copyTo} and new_scene may write) is the scene's\n"
+				"  directory; --root <dir> overrides it.  --trajectory-dir (or the\n"
 				"  RISE_MCP_TRAJECTORY_DIR environment variable) records the session's\n"
 				"  tool calls as a trajectory plus a final-scene file, for eval grading.\n"
 				"\n"
@@ -173,6 +177,7 @@ namespace RISE
 		bool ParseMcpSubcommandArgs( const std::vector<std::string>& args, McpSubcommandOptions& out, std::string& error )
 		{
 			McpSubcommandOptions o;
+			int sceneCount = 0, newCount = 0;
 			for( std::size_t i = 0; i < args.size(); ++i ) {
 				const std::string& a = args[i];
 				auto takeValue = [&]( const char* flag, std::string& v ) -> bool {
@@ -190,6 +195,17 @@ namespace RISE
 				else if( is( "--scene" ) ) {
 					if( !takeValue( "--scene", o.scenePath ) ) return false;
 					if( o.scenePath.empty() ) { error = "--scene needs a file"; return false; }
+					++sceneCount;
+				}
+				else if( is( "--new" ) ) {
+					if( !takeValue( "--new", o.scenePath ) ) return false;
+					if( o.scenePath.empty() ) { error = "--new needs a file"; return false; }
+					o.createNew = true;
+					++newCount;
+				}
+				else if( is( "--root" ) ) {
+					if( !takeValue( "--root", o.root ) ) return false;
+					if( o.root.empty() ) { error = "--root needs a directory"; return false; }
 				}
 				else if( a == "--read-only" ) { o.readOnly = true; }
 				else if( is( "--trajectory-dir" ) ) {
@@ -210,10 +226,13 @@ namespace RISE
 				}
 				else { error = "unknown argument `" + a + "`"; return false; }
 			}
+			if( sceneCount + newCount > 1 ) { error = "give one of --scene or --new, once"; return false; }
+			if( o.createNew && o.readOnly ) { error = "--read-only cannot create a scene; drop --read-only, or use --scene"; return false; }
+			if( !o.root.empty() && o.scenePath.empty() ) { error = "--root applies only with --scene or --new"; return false; }
 			if( o.readOnly && o.scenePath.empty() ) { error = "--read-only applies only with --scene"; return false; }
-			if( !o.trajectoryDir.empty() && o.scenePath.empty() ) { error = "--trajectory-dir applies only with --scene"; return false; }
+			if( !o.trajectoryDir.empty() && o.scenePath.empty() ) { error = "--trajectory-dir applies only with --scene or --new"; return false; }
 			if( !o.scenePath.empty() && ( o.pid != 0 || !o.match.empty() ) ) {
-				error = "--pid/--match select a RISE window; they do not combine with --scene";
+				error = "--pid/--match select a RISE window; they do not combine with --scene or --new";
 				return false;
 			}
 			out = o;
@@ -707,8 +726,11 @@ namespace RISE
 		// Headless
 		//////////////////////////////////////////////////////////////////
 
-		AgentMcpHeadlessHost::AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir )
+		AgentMcpHeadlessHost::AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir,
+		                                            bool createNew, const std::string& root )
 			: mScenePath( scenePath )
+			, mCreateNew( createNew )
+			, mRoot( root )
 			, mAutonomy( readOnly ? AgentAutonomy::Read : AgentAutonomy::Commit )
 			, mLoaded( false )
 			, mLoadAttempted( false )
@@ -805,10 +827,50 @@ namespace RISE
 			// call loads it.
 			if( !mLoadAttempted && PeekMethod( line ) == "tools/call" ) {
 				mLoadAttempted = true;
-				std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile(
-					mScenePath, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+				// Doc 92 S10: the project root -- --root, else the scene's own directory (never the cwd).
+				std::string why;
+				std::string root, sceneAbs;
+				// A plain --scene needs no root check here: the adapter arms on the loaded scene's
+				// directory.  --new and --root do.
+				if( mCreateNew || !mRoot.empty() ) {
+					std::error_code ec;
+					const std::filesystem::path abs = std::filesystem::absolute( mScenePath, ec );
+					if( ec ) why = "cannot resolve the scene path '" + mScenePath + "'";
+					else {
+						const std::filesystem::path canon = std::filesystem::weakly_canonical( abs, ec );
+						sceneAbs = ( ec ? abs.lexically_normal() : canon ).string();
+						const std::filesystem::path r = mRoot.empty() ? std::filesystem::path( sceneAbs ).parent_path()
+						                                              : std::filesystem::absolute( mRoot, ec );
+						const std::filesystem::path rc = std::filesystem::weakly_canonical( r, ec );
+						root = ( ec ? r.lexically_normal() : rc ).string();
+						while( root.size() > 1 && root.back() == '/' ) root.pop_back();
+						if( !std::filesystem::is_directory( root, ec ) )
+							why = "the project root '" + root + "' is not an existing directory";
+						else if( sceneAbs.size() <= root.size() + 1 || sceneAbs.compare( 0, root.size(), root ) != 0 ||
+						         ( root != "/" && sceneAbs[root.size()] != '/' ) )
+							why = "the scene '" + sceneAbs + "' is not inside the project root '" + root + "'";
+					}
+				}
+				std::unique_ptr<AgentSession> session;
+				if( why.empty() && mCreateNew ) {
+					const std::string rel = sceneAbs.substr( root == "/" ? 1 : root.size() + 1 );
+					std::string created, error;
+					session = AgentSession::CreateFromStarter( root, rel, AgentAuthority::Owner,
+						AgentSession::AgentSessionMode::Refining, created, error );
+					if( !session ) why = "could not create the new scene '" + mScenePath + "': " + error +
+						( error.find( "already exists" ) != std::string::npos
+							? " (to keep working on it, launch with --scene instead of --new)" : "" );
+					else mNotes += "rise mcp: created " + created + "\n";
+				}
+				else if( why.empty() ) {
+					session = AgentSession::LoadFromFile( mScenePath, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+					if( !session ) why = "could not load scene '" + mScenePath +
+						"' (not a native-v7 .RISEscene, or a derive error); fix it and restart this MCP server";
+				}
 				if( session ) {
 					mAdapter.reset( new AgentMcpAdapter( std::move( session ), mAutonomy, McpSessionClass::Headless ) );
+					// The adapter armed on the scene's directory; --root re-arms on the declared root.
+					if( !mRoot.empty() ) mAdapter->Session()->ArmOutputPathContainment( root );
 					mAdapter->SetReadOnlyFlagWording( mAutonomy == AgentAutonomy::Read );
 					AttachTrajectory();
 					mLoaded = true;
@@ -818,8 +880,6 @@ namespace RISE
 						WriteSidecar( mAdapter->Session()->ReadDocument() );
 					}
 				} else {
-					const std::string why = "could not load scene '" + mScenePath +
-						"' (not a native-v7 .RISEscene, or a derive error); fix it and restart this MCP server";
 					mAdapter->SetNoSessionMessage( why );
 					mNotes += "rise mcp: " + why + "\n";
 				}
@@ -851,7 +911,7 @@ namespace RISE
 				if( opt.trajectoryDir.empty() ) {
 					if( const char* envDir = std::getenv( "RISE_MCP_TRAJECTORY_DIR" ) ) opt.trajectoryDir = envDir;
 				}
-				AgentMcpHeadlessHost host( opt.scenePath, opt.readOnly, opt.trajectoryDir );
+				AgentMcpHeadlessHost host( opt.scenePath, opt.readOnly, opt.trajectoryDir, opt.createNew, opt.root );
 				{ const std::string n = host.TakeNotes(); if( !n.empty() ) err << n << std::flush; }
 				while( std::getline( in, line ) ) {
 					if( IsBlank( line ) ) continue;

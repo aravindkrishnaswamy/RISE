@@ -1274,6 +1274,12 @@ namespace RISE
 		//! then clears dirty only if live head still matches the saved snapshot.
 		SaveResult RequestSave( const std::string& filePath );
 
+		//! Doc 92 S10: RequestSave that refuses (Refused, `conflict` = true, nothing written) unless the
+		//! live head is still `*expected` when the snapshot is taken under the parked mutex.  Null
+		//! `expected` is RequestSave(filePath).  The harness's in-place save passes the head version
+		//! whose Document its output-path check judged, so the bytes written are the ones it vetted.
+		SaveResult RequestSave( const std::string& filePath, const RISE::Cst::CstHeadVersion* expected );
+
 		//! True while disk I/O of RequestSave is in flight (blocks new interactive passes).
 		bool IsSaving() const { return mSaving.load(); }
 

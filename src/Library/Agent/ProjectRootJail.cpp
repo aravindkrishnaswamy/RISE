@@ -330,6 +330,18 @@ namespace RISE
 			mOwn.insert( std::make_pair( dev, ino ) );
 			return true;
 		}
+
+		bool ProjectRootJail::LeafExists( const std::string& rel, bool& exists, std::string& error ) const
+		{
+			exists = false;
+			JailTarget t;
+			if( !WalkToParent_( rel, t, error ) ) return false;
+			struct stat st;
+			if( ::fstatat( t.dir.Get(), t.leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW ) == 0 ) { exists = true; return true; }
+			if( errno == ENOENT ) return true;
+			error = Errno_( "cannot inspect", rel );
+			return false;
+		}
 #else
 		//==================================================================
 		// Windows (unmaintained): the jail refuses everything.
@@ -346,6 +358,7 @@ namespace RISE
 		bool ProjectRootJail::CreateNewFile( const std::string&, const std::vector<std::string>&, const std::string&, std::string& error ) { error = kNoJail_; return false; }
 		bool ProjectRootJail::ReplaceOwnFile( const std::string&, const std::string&, std::string& error ) { error = kNoJail_; return false; }
 		bool ProjectRootJail::AdoptOwnFile( const std::string&, std::string& error ) { error = kNoJail_; return false; }
+		bool ProjectRootJail::LeafExists( const std::string&, bool& exists, std::string& error ) const { exists = false; error = kNoJail_; return false; }
 #endif
 
 		//==================================================================
@@ -593,7 +606,8 @@ namespace RISE
 				       "directory, so a new cache must name a directory that does not exist yet or is empty)";
 			}
 
-			std::string WhyOneSpelling_( const std::string& spelling, const OutputPathValue& v, const OutputPathContext& ctx )
+			std::string WhyOneSpelling_( const std::string& spelling, const OutputPathValue& v, const OutputPathContext& ctx,
+			                             bool requireFreshCache )
 			{
 				std::string resolved;
 				const std::string why = ResolveSpelling_( spelling, v.base, ctx, resolved );
@@ -602,7 +616,7 @@ namespace RISE
 				const std::string designated = ctx.root + "/" + DesignatedSubdir_( v.base );
 				if( !PathIsWithin( resolved, designated ) || resolved == designated )
 					return "it resolves to " + resolved + ", which is not inside " + designated + "/";
-				if( v.base == OutputPathBase::SceneDirectory ) {
+				if( v.base == OutputPathBase::SceneDirectory && requireFreshCache ) {
 					const std::string c = WhyCacheNotAdoptable_( resolved );
 					if( !c.empty() ) return resolved + ": " + c;
 				}
@@ -615,17 +629,18 @@ namespace RISE
 			return ResolveSpelling_( v.value, v.base, ctx, outResolved );
 		}
 
-		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx )
+		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx, bool requireFreshCache )
 		{
-			std::string why = WhyOneSpelling_( v.value, v, ctx );
+			std::string why = WhyOneSpelling_( v.value, v, ctx, requireFreshCache );
 			const std::string unquoted = StripQuotes_( v.value );
-			if( why.empty() && unquoted != v.value ) why = WhyOneSpelling_( unquoted, v, ctx );
+			if( why.empty() && unquoted != v.value ) why = WhyOneSpelling_( unquoted, v, ctx, requireFreshCache );
 			return why;
 		}
 
 		std::string CheckOutputPathDelta( const std::vector<OutputPathValue>& candidate,
 		                                  const OutputPathKeyCounts& allowed,
-		                                  const OutputPathContext& ctx )
+		                                  const OutputPathContext& ctx,
+		                                  bool requireFreshCache )
 		{
 			const OutputPathKeyCounts have = OutputPathValueKeyCounts( candidate );
 			for( const OutputPathValue& v : candidate ) {
@@ -634,7 +649,7 @@ namespace RISE
 				const auto h = have.find( key );
 				if( a != allowed.end() && h != have.end() && h->second <= a->second )
 					continue;   // already authored (head or armed baseline), and not multiplied
-				const std::string why = WhyOutputPathUncontained( v, ctx );
+				const std::string why = WhyOutputPathUncontained( v, ctx, requireFreshCache );
 				if( why.empty() ) continue;
 				const std::string root = ctx.root.empty() ? std::string( "(none set)" ) : ctx.root;
 				const bool more = a != allowed.end();
@@ -686,6 +701,19 @@ namespace RISE
 			if( why.empty() )
 				why = CheckOutputPathDelta( CollectOutputPathValues(
 					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( candidate ) ) ), allowed, ctx );
+			return why;
+		}
+
+		std::string OutputPathCommitVeto::CheckForSave( const RISE::Cst::Document& document ) const
+		{
+			// The BASELINE alone is the allowance (see the header): the head is what is being judged.
+			const OutputPathContext ctx = ContextNow();
+			std::string why = CheckOutputPathDelta( CollectOutputPathValues( document ), mBaseline, ctx,
+			                                        /*requireFreshCache*/ false );
+			if( why.empty() )
+				why = CheckOutputPathDelta( CollectOutputPathValues(
+					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( document ) ) ), mBaseline, ctx,
+					/*requireFreshCache*/ false );
 			return why;
 		}
 	}
