@@ -2624,9 +2624,13 @@ int main()
 			macChatCode, "private static let editRetryBackoffMs" );
 		const std::string winBackoff = numbersAfterAssignment(
 			winChatCode, "const int kEditRetryBackoffMs" );
+		Check( !macAttempts.empty(),
+		       "macOS driver declares an edit-retry ATTEMPT BOUND" );
 		WindowsInfo( !macAttempts.empty() && macAttempts == winAttempts,
 		       "edit-retry ATTEMPT BOUND matches across the two drivers (macOS \"" + macAttempts
 		       + "\" vs Windows \"" + winAttempts + "\")" );
+		Check( !macBackoff.empty(),
+		       "macOS driver declares an edit-retry BACKOFF TABLE" );
 		WindowsInfo( !macBackoff.empty() && macBackoff == winBackoff,
 		       "edit-retry BACKOFF TABLE matches across the two drivers (macOS \"" + macBackoff
 		       + "\" vs Windows \"" + winBackoff + "\")" );
@@ -2712,8 +2716,10 @@ int main()
 			/ "RISE-GUI" / "ChatPanel.cpp" );
 		const std::string loopHeader = slurp( repoRoot / "src" / "Library" / "Agent"
 			/ "AgentChatLoop.h" );
-		WindowsInfo( !macBridge.empty() && !winChat.empty() && !loopHeader.empty(),
-		       "context-budget wiring: read both GUI chat drivers and AgentChatLoop.h" );
+		Check( !macBridge.empty() && !loopHeader.empty(),
+		       "context-budget wiring: read the macOS chat driver and AgentChatLoop.h" );
+		WindowsInfo( !winChat.empty(),
+		       "context-budget wiring: read the Windows chat driver" );
 
 		// The constants must EXIST in the header the drivers cite.  This is
 		// NOT what stops a bare-literal driver -- the two driver checks below
@@ -2820,7 +2826,7 @@ int main()
 		// erased transcript ENTRIES; one compacted span is a user message
 		// plus every round it provoked, so calling them "turns" overstates
 		// the loss.  Windows already says "transcript row(s)"; both must.
-		WindowsInfo( macVm.find( "earlier transcript row(s)" ) != std::string::npos &&
+		Check( macVm.find( "earlier transcript row(s)" ) != std::string::npos &&
 		       macVm.find( "earlier turn(s)" ) == std::string::npos,
 		       "macOS compaction notice reports ENTRIES (\"transcript row(s)\"), matching "
 		       "what CompactedEntryCount counts and what Windows says" );
