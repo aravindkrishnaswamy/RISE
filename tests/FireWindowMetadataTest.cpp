@@ -250,7 +250,7 @@ FireCapstoneOptions Options(const FuelCase& f, double tier)
 // launch plan the allocator hands them memory it kept, which would hide the difference.
 // In the child the metadata planner's threshold offset is found by bisection (it allocates
 // no field, so the process stays fresh); then one launch plan runs:
-//   below: 4 MiB below that threshold the launch plan must plan, so wherever the launch plan
+//   below: 3 MiB below that threshold the launch plan must plan, so wherever the launch plan
 //          refuses the metadata planner refuses too (to within that sampling tolerance);
 //   above: 64 MiB past it the launch plan must refuse, so the metadata planner is not much
 //          stricter than the launch plan.
@@ -306,13 +306,20 @@ int AdmissionChild(const std::size_t index, const std::string& mode)
 		const std::int64_t middle = accepted + (refused - accepted) / 2;
 		(metadataRefuses(middle) ? refused : accepted) = middle;
 	}
-	// `below` allows 4 MiB of sampling noise: the two planners sample the process's memory in
-	// different processes, a few pages apart in allocator rounding and kernel footprint
-	// accounting.  4 MiB is far under every field term the check exists to catch (the
-	// probe's fields, about 13 MiB at tier 4 and 200 MiB at tier 10; the geometry frame,
-	// 12 MiB at tier 8; the condensable companion, 18 MiB at wood tier 10), and the
-	// metadata planner itself carries no slack.
-	const std::int64_t tolerance = 4 * mib;
+	// `below` allows 3 MiB.  The bisection and the launch plan run in this same fresh process,
+	// but the launch plan samples after its geometry probe has allocated and freed its fields,
+	// so its sample can carry a little allocator retention and page rounding the metadata
+	// planner's earlier samples do not.  Measured (review round 3, both planners bisected to
+	// 0.25 MiB in fresh processes for these six cases): the metadata planner refuses 0 to
+	// 2.5 MiB before the launch plan, never after; 3 MiB covers jitter of that size.  The planner itself
+	// carries no slack.  What this check catches: the probe's large fields (cell states,
+	// reaction steps, momentum and velocity faces: about 13 MiB at tier 4, 200 MiB at tier
+	// 10), the geometry frame at tiers 8 and 10 (about 12 and 22 MiB) and the
+	// condensable companion (18 MiB at wood tier 10).  What it cannot catch, being under the
+	// tolerance: the pilot mask, the source/fuel planes, the centerline integrals and the
+	// FCT inflow flags (together about 1.2 MiB at tier 10) and the tier-4 geometry frame
+	// (about 1.5 MiB); ProbeFieldBytes counts them from the driver's own types and shapes.
+	const std::int64_t tolerance = 3 * mib;
 	const std::int64_t offset = mode == "below" ? accepted - tolerance : refused + 64 * mib;
 	overrides.sampleOffsetBytes.store(offset);
 	ProductionTemporalLaunch l;
@@ -359,8 +366,13 @@ int main(int argc, char** argv)
 				Settings soot = SootDefaults(f.fuel);
 				soot.insert(soot.end(), backend.begin(), backend.end());
 				ExpectPlan(Compare(name.str() + " soot defaults", o, soot, tally, &sootId), name.str() + " soot defaults: plans");
-				Check(!bareId.empty() && !sootId.empty() && sootId != bareId,
-					name.str() + ": the soot defaults reach the case (its record ID changes)");
+				// Required at tier 4 (it plans even on a 16 GiB host, about 3.3 GiB under the memory
+				// admission) and on hosts where every case plans; elsewhere a larger tier may be
+				// refused by both planners' memory admission and has no case to compare.
+				const bool requireIds = tier == 4.0 || PlansOnThisHost();
+				if (requireIds || (!bareId.empty() && !sootId.empty()))
+					Check(!bareId.empty() && !sootId.empty() && sootId != bareId,
+						name.str() + ": the soot defaults reach the case (its record ID changes)");
 				// The other identity-bearing options cost a tier-10 launch plan each; tiers 4 and 6 cover them.
 				if (tier > 6.0) continue;
 				Settings all = soot;
@@ -369,8 +381,9 @@ int main(int argc, char** argv)
 				all.push_back({"RISE_FIRE_ENCLOSURE_SKIRT_M", "0.5"});
 				if (std::string(f.fuel) == "wood") all.push_back({"RISE_FIRE_CONDENSABLE_YIELD", "0.1"});
 				ExpectPlan(Compare(name.str() + " all options", o, all, tally, &allId), name.str() + " all options: plans");
-				Check(!allId.empty() && allId != bareId && allId != sootId,
-					name.str() + ": the other options reach the case (its record ID changes)");
+				if (requireIds || (!allId.empty() && !bareId.empty() && !sootId.empty()))
+					Check(!allId.empty() && !bareId.empty() && allId != bareId && allId != sootId,
+						name.str() + ": the other options reach the case (its record ID changes)");
 			}
 		}
 	}
