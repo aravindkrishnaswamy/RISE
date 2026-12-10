@@ -21,6 +21,8 @@
 #include "Json.h"
 #include "SchemaGen.h"
 
+#include <algorithm>
+#include <map>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
 #include <cerrno>   // P1-B: errno for the strtod ERANGE overflow check
 #include <cmath>
@@ -395,6 +397,81 @@ namespace RISE
 				o.set( "uuid",     JsonValue::MakeNumber( static_cast<double>( hv.uuid ) ) );
 				o.set( "revision", JsonValue::MakeNumber( static_cast<double>( hv.revision ) ) );
 				return o;
+			}
+
+			//! Doc 92 S4: parse an OPTIONAL array-of-strings param.  Absent or
+			//! null -> outPresent=false.  Returns false (and `err`) for a
+			//! non-array or a non-string element.
+			bool ParseStringArrayParam( const JsonValue& params, const char* key,
+			                            std::vector<std::string>& out, bool& outPresent, std::string& err )
+			{
+				outPresent = false;
+				out.clear();
+				const JsonValue* v = params.find( key );
+				if( !v || v->isNull() ) return true;
+				if( !v->isArray() ) {
+					err = std::string( "Invalid params: '" ) + key + "' must be an array of strings";
+					return false;
+				}
+				outPresent = true;
+				for( std::size_t i = 0; i < v->size(); ++i ) {
+					if( !v->at( i ).isString() ) {
+						err = std::string( "Invalid params: '" ) + key + "' must be an array of strings";
+						return false;
+					}
+					out.push_back( v->at( i ).asString() );
+				}
+				return true;
+			}
+
+			//! Doc 92 S4: {keyword,name,bytes} for one chunk.
+			JsonValue ChunkOutlineEntry( const AgentDocChunk& c )
+			{
+				JsonValue e = JsonValue::MakeObject();
+				e.set( "keyword", JsonValue::MakeString( c.keyword ) );
+				e.set( "name",    JsonValue::MakeString( c.name ) );
+				e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( c.bytes ) ) );
+				return e;
+			}
+
+			//! Doc 92 S4: the outline fields of a read_document result.  The
+			//! per-chunk list is bounded by `budgetBytes` (0 = unbounded): past
+			//! it the result carries per-kind {keyword,count,bytes} totals
+			//! instead (`outlineSummarized:true`) -- page those with `kinds`.
+			void SetOutlineFields( JsonValue& result, const std::vector<AgentDocChunk>& chunks,
+			                       std::size_t nonChunkBytes, std::size_t totalBytes, std::size_t budgetBytes )
+			{
+				JsonValue arr = JsonValue::MakeArray();
+				std::size_t approx = 0;
+				for( const AgentDocChunk& c : chunks ) {
+					JsonValue e = ChunkOutlineEntry( c );
+					approx += JsonSerialize( e ).size() + 1;
+					arr.push_back( e );
+				}
+				result.set( "totalBytes",    JsonValue::MakeNumber( static_cast<double>( totalBytes ) ) );
+				result.set( "nonChunkBytes", JsonValue::MakeNumber( static_cast<double>( nonChunkBytes ) ) );
+				result.set( "chunkCount",    JsonValue::MakeNumber( static_cast<double>( chunks.size() ) ) );
+				if( budgetBytes != 0 && approx > budgetBytes ) {
+					std::vector<std::string> order;
+					std::map<std::string, std::pair<std::size_t,std::size_t> > per;   // keyword -> {count, bytes}
+					for( const AgentDocChunk& c : chunks ) {
+						if( per.find( c.keyword ) == per.end() ) order.push_back( c.keyword );
+						per[c.keyword].first  += 1;
+						per[c.keyword].second += c.bytes;
+					}
+					JsonValue kinds = JsonValue::MakeArray();
+					for( const std::string& k : order ) {
+						JsonValue e = JsonValue::MakeObject();
+						e.set( "keyword", JsonValue::MakeString( k ) );
+						e.set( "count",   JsonValue::MakeNumber( static_cast<double>( per[k].first ) ) );
+						e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( per[k].second ) ) );
+						kinds.push_back( e );
+					}
+					result.set( "outlineSummarized", JsonValue::MakeBool( true ) );
+					result.set( "kindSummary", kinds );
+				} else {
+					result.set( "outline", arr );
+				}
 			}
 
 			//! Model-B F5 slice S2: parse the OPTIONAL `baseHeadVersion` param
@@ -1668,6 +1745,28 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "read_document" ) {
 					JsonValue result = JsonValue::MakeObject();
+
+					// Doc 92 S4 selection params (all optional; absent = the old
+					// whole-document answer).
+					std::vector<std::string> wantNames, wantKinds;
+					bool haveNames = false, haveKinds = false, wantOutline = false;
+					{
+						std::string perr;
+						if( !ParseStringArrayParam( params, "chunks", wantNames, haveNames, perr ) ||
+						    !ParseStringArrayParam( params, "kinds",  wantKinds, haveKinds, perr ) )
+							return MakeError( idValue, kInvalidParams, perr );
+						if( const JsonValue* ov = params.find( "outline" ) ) {
+							if( ov->isBool() ) wantOutline = ov->asBool();
+							else if( !ov->isNull() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'outline' must be a boolean" );
+						}
+						if( wantOutline && haveNames )
+							return MakeError( idValue, kInvalidParams,
+								"Invalid params: 'outline' lists chunks without their text and cannot be combined with "
+								"'chunks' (use 'kinds' to narrow the outline, or drop 'outline' to read chunk text)" );
+					}
+					const bool paged = wantOutline || haveNames || haveKinds;
+
 					if( !s ) {
 						result.set( "document", JsonValue::MakeString( "" ) );
 						result.set( "hasDocument", JsonValue::MakeBool( false ) );
@@ -1681,9 +1780,102 @@ namespace RISE
 					// a version that does not match the bytes turns the
 					// optimistic-concurrency gate into a rubber stamp.
 					const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
-					result.set( "document", JsonValue::MakeString( snap.document ) );
+					const std::size_t guard = mDocumentGuardBytes;
+
+					if( !paged ) {
+						if( guard != 0 && snap.document.size() > guard ) {
+							// Doc 92 S4: too big for one tool result.  Answer the
+							// outline (never an error: the caller still learns what
+							// is in the scene) and say how to page.
+							std::size_t nonChunk = 0;
+							const std::vector<AgentDocChunk> chunks =
+								AgentSession::SplitDocumentChunks( snap.document, &nonChunk );
+							result.set( "document", JsonValue::MakeString( "" ) );
+							result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
+							result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+							result.set( "truncated", JsonValue::MakeBool( true ) );
+							SetOutlineFields( result, chunks, nonChunk, snap.document.size(), guard / 4 * 3 );
+							result.set( "note", JsonValue::MakeString(
+								"The document is " + std::to_string( snap.document.size() ) + " bytes, over the " +
+								std::to_string( guard ) + "-byte limit for one result, so its text is NOT included. "
+								"Page it: read_document{chunks:[name,...]} returns those chunks' text; "
+								"read_document{kinds:[keyword,...]} returns every chunk of those kinds; "
+								"read_document{outline:true,kinds:[...]} re-lists a subset. Combine chunks and kinds "
+								"to pick a named chunk of one kind. Results over the limit omit whole chunks and name them." ) );
+							return MakeSuccess( idValue, result );
+						}
+						result.set( "document", JsonValue::MakeString( snap.document ) );
+						result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
+						result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+						return MakeSuccess( idValue, result );
+					}
+
+					// Paged forms.
 					result.set( "hasDocument", JsonValue::MakeBool( snap.hasDocument ) );
 					result.set( "headVersion", HeadVersionJson( snap.headVersion ) );
+					std::size_t nonChunk = 0;
+					const std::vector<AgentDocChunk> all =
+						snap.hasDocument ? AgentSession::SplitDocumentChunks( snap.document, &nonChunk )
+						                 : std::vector<AgentDocChunk>();
+					// Selection: `kinds` filters by keyword, `chunks` by bare name or
+					// "keyword/name"; both given = the intersection.
+					std::vector<const AgentDocChunk*> picked;
+					for( const AgentDocChunk& c : all ) {
+						if( haveKinds && std::find( wantKinds.begin(), wantKinds.end(), c.keyword ) == wantKinds.end() ) continue;
+						if( haveNames ) {
+							bool hit = false;
+							for( const std::string& w : wantNames )
+								if( !c.name.empty() && ( w == c.name || w == c.keyword + "/" + c.name ) ) { hit = true; break; }
+							if( !hit ) continue;
+						}
+						picked.push_back( &c );
+					}
+					if( wantOutline ) {
+						std::vector<AgentDocChunk> subset;
+						for( const AgentDocChunk* c : picked ) { AgentDocChunk o = *c; o.text.clear(); subset.push_back( o ); }
+						SetOutlineFields( result, subset, nonChunk, snap.document.size(), guard / 4 * 3 );
+						return MakeSuccess( idValue, result );
+					}
+					JsonValue out = JsonValue::MakeArray();
+					JsonValue omitted = JsonValue::MakeArray();
+					std::size_t used = 0, omittedTotal = 0;
+					for( const AgentDocChunk* c : picked ) {
+						JsonValue e = ChunkOutlineEntry( *c );
+						e.set( "text", JsonValue::MakeString( c->text ) );
+						// Budget on the SERIALIZED entry (escaped text plus the
+						// keyword/name/bytes wrapper), which is what the client pays.
+						const std::size_t cost = JsonSerialize( e ).size();
+						if( guard != 0 && used + cost > guard ) {
+							// Listing is bounded too: a kinds sweep over a 10k-chunk
+							// scene must not turn the omission list into the problem.
+							if( omitted.size() < 100 ) omitted.push_back( ChunkOutlineEntry( *c ) );
+							++omittedTotal;
+							continue;
+						}
+						used += cost;
+						out.push_back( e );
+					}
+					result.set( "chunks", out );
+					result.set( "matched", JsonValue::MakeNumber( static_cast<double>( picked.size() ) ) );
+					result.set( "totalBytes", JsonValue::MakeNumber( static_cast<double>( snap.document.size() ) ) );
+					if( omitted.size() > 0 ) {
+						result.set( "truncated", JsonValue::MakeBool( true ) );
+						result.set( "omitted", omitted );
+						result.set( "omittedCount", JsonValue::MakeNumber( static_cast<double>( omittedTotal ) ) );
+						result.set( "note", JsonValue::MakeString(
+							"'omittedCount' chunks (the first 100 listed in 'omitted') would push this result past " +
+							std::to_string( guard ) + " bytes and are not included: request them in smaller calls (chunks:[name])." ) );
+					}
+					if( haveNames ) {
+						JsonValue unmatched = JsonValue::MakeArray();
+						for( const std::string& w : wantNames ) {
+							bool found = false;
+							for( const AgentDocChunk* c : picked )
+								if( w == c->name || w == c->keyword + "/" + c->name ) { found = true; break; }
+							if( !found ) unmatched.push_back( JsonValue::MakeString( w ) );
+						}
+						if( unmatched.size() > 0 ) result.set( "unmatched", unmatched );
+					}
 					return MakeSuccess( idValue, result );
 				}
 
@@ -1833,7 +2025,15 @@ namespace RISE
 						else if( !nv->isNull() )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'name' must be a string" );
 					}
-					const AgentSkillResult sr = AgentSession::ReadSkill( name );
+					std::string section;
+					if( const JsonValue* sv = params.find( "section" ) ) {
+						if( sv->isString() ) section = sv->asString();
+						else if( !sv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'section' must be a string" );
+					}
+					if( !section.empty() && name.empty() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'section' needs a skill 'name'" );
+					const AgentSkillResult sr = AgentSession::ReadSkill( name, section );
 					if( !sr.ok ) {
 						return MakeError( idValue, kInvalidParams, "Invalid params: " + sr.error );
 					}
@@ -1856,8 +2056,30 @@ namespace RISE
 						if( !sr.note.empty() )
 							result.set( "note", JsonValue::MakeString( sr.note ) );
 					}
+					else if( section.empty() && mSkillGuardBytes != 0 && sr.markdown.size() > mSkillGuardBytes ) {
+						// Doc 92 S4: a whole skill over the guard is a section index,
+						// not 77 KB of text.
+						result.set( "name",       JsonValue::MakeString( sr.name ) );
+						result.set( "truncated",  JsonValue::MakeBool( true ) );
+						result.set( "totalBytes", JsonValue::MakeNumber( static_cast<double>( sr.totalBytes ) ) );
+						JsonValue arr = JsonValue::MakeArray();
+						for( const AgentSkillSection& sec : sr.sections ) {
+							JsonValue e = JsonValue::MakeObject();
+							e.set( "section", JsonValue::MakeString( sec.slug ) );
+							e.set( "title",   JsonValue::MakeString( sec.title ) );
+							e.set( "bytes",   JsonValue::MakeNumber( static_cast<double>( sec.bytes ) ) );
+							arr.push_back( e );
+						}
+						result.set( "sections", arr );
+						result.set( "note", JsonValue::MakeString(
+							"This skill is " + std::to_string( sr.totalBytes ) + " bytes, over the " +
+							std::to_string( mSkillGuardBytes ) + "-byte limit for one result, so its text is NOT included. "
+							"Read one part with read_skill{name:\"" + sr.name + "\", section:<section>} "
+							"using a slug from 'sections'." ) );
+					}
 					else {
 						result.set( "name",     JsonValue::MakeString( sr.name ) );
+						if( !sr.section.empty() ) result.set( "section", JsonValue::MakeString( sr.section ) );
 						result.set( "markdown", JsonValue::MakeString( sr.markdown ) );
 					}
 					return MakeSuccess( idValue, result );

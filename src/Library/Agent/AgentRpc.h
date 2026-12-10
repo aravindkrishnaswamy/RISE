@@ -23,12 +23,17 @@
 //
 //    Method groups (mapped to AgentSession):
 //      Read / inspection / validation:
-//        read_document      -> {document, hasDocument, headVersion:{uuid,revision}}
+//        read_document      {outline?, chunks?, kinds?} -> {document, hasDocument, headVersion:{uuid,revision}}
+//                           (doc 92 S4: outline -> per-chunk {keyword,name,bytes}; chunks/kinds
+//                           -> only the selected chunks' verbatim text; external MCP classes
+//                           answer a bare read over 48 KB with the outline + truncated:true)
 //        read_schema        {keyword?, keywords?, category?} -> {schema:...};
 //                           batch `keywords` preserves order (unmatched slots carry
 //                           {keyword, error}), allowing at most 24 chunk keywords
 //                           across `keywords` + `keyword`.  Stateless.
-//        read_skill         {name?} -> index {skills:[...], note?} or {name, markdown};
+//        read_skill         {name?, section?} -> index {skills:[...], note?} or {name, markdown};
+//                           `section` = a `##` heading slug (doc 92 S4); external MCP classes
+//                           answer a whole-skill read over 40 KB with its section index.
 //                           bare skill names only (no path separators / "..").  Stateless.
 //        validate           {text?} -> {diagnostics:[...], validated:"head"|"text", headVersion?};
 //                           validates candidate text (stateless) or retained head.
@@ -98,6 +103,7 @@
 #ifndef RISE_AGENT_AGENTRPC_
 #define RISE_AGENT_AGENTRPC_
 
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -166,6 +172,19 @@ namespace RISE
 			void SetWaitCapMs( unsigned int ms ) { mWaitCapMs = ms; }
 			unsigned int WaitCapMs() const { return mWaitCapMs; }
 
+			//! Doc 92 S4: output-size guards for the external (non-InProcess) MCP
+			//! classes; 0 (the default, and what the in-app chat gets) means OFF.
+			//! `documentBytes`: a bare read_document over this answers the outline
+			//! with truncated:true.  `skillBytes`: a whole-skill read_skill over
+			//! this answers the section index with truncated:true.  Never
+			//! RPC-reachable.
+			static const std::size_t kExternalDocumentGuardBytes = 48 * 1024;
+			static const std::size_t kExternalSkillGuardBytes    = 40 * 1024;
+			void SetOutputGuards( std::size_t documentBytes, std::size_t skillBytes )
+			{ mDocumentGuardBytes = documentBytes; mSkillGuardBytes = skillBytes; }
+			std::size_t DocumentGuardBytes() const { return mDocumentGuardBytes; }
+			std::size_t SkillGuardBytes() const { return mSkillGuardBytes; }
+
 		private:
 			AgentRpcDispatcher( const AgentRpcDispatcher& );             // deleted
 			AgentRpcDispatcher& operator=( const AgentRpcDispatcher& );  // deleted
@@ -173,6 +192,8 @@ namespace RISE
 			std::unique_ptr<AgentSession> mSession;
 			AgentAutonomy                  mAutonomy;
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
+			std::size_t                    mDocumentGuardBytes = 0;
+			std::size_t                    mSkillGuardBytes    = 0;
 		};
 	}
 }

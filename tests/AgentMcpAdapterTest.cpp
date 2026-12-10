@@ -1628,6 +1628,36 @@ int main()
 	}
 
 	//----------------------------------------------------------------------
+	// S4 (doc 92): output-size fitness schemas.
+	//----------------------------------------------------------------------
+	std::printf( "[S4/S5] paging schemas, resources, prompts\n" );
+	{
+		// S4: the schemas advertise the paging params in every class.
+		for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiReview, McpSessionClass::GuiFull } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9600, "tools/list", JsonValue::MakeObject() ) ), 9600 );
+			const JsonValue& t = env.get( "result" ).get( "tools" );
+			bool sawDoc = false, sawSkill = false;
+			for( std::size_t i = 0; i < t.size(); ++i ) {
+				const std::string n = t.at( i ).get( "name" ).asString();
+				const JsonValue& pr = t.at( i ).get( "inputSchema" ).get( "properties" );
+				if( n == "read_document" ) {
+					sawDoc = true;
+					Check( pr.get( "outline" ).get( "type" ).asString() == "boolean" && pr.get( "chunks" ).get( "type" ).asString() == "array" &&
+					       pr.get( "kinds" ).get( "type" ).asString() == "array", "S4 read_document advertises outline/chunks/kinds" );
+					Check( !t.at( i ).get( "inputSchema" ).has( "required" ) || t.at( i ).get( "inputSchema" ).get( "required" ).size() == 0,
+					       "S4 read_document's new params are all optional" );
+				}
+				if( n == "read_skill" ) {
+					sawSkill = true;
+					Check( pr.get( "section" ).get( "type" ).asString() == "string", "S4 read_skill advertises section" );
+				}
+			}
+			Check( sawDoc && sawSkill, "S4 read_document and read_skill are listed" );
+		}
+	}
+
+	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL
 	// session still speaks valid MCP (initialize/tools/list work; a
 	// session-backed tools/call reports a TOOL-EXECUTION error, not a

@@ -538,9 +538,9 @@ namespace RISE
 			//! generates it and AgentViewModeRenderTest pins every mode name).
 			struct CompactToolDoc { const char* tool; const char* text; };
 			const CompactToolDoc kCompactToolDocs[] = {
-				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head." },
+				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head. Large scenes: 'outline' lists chunks; 'chunks'/'kinds' return only those; a bare read over 48 KB returns the outline (truncated:true)." },
 				{ "read_schema", "Read chunk JSON Schemas. 'keywords' (array, max 24) fetches several in one call, positionally aligned; 'keyword' fetches one; 'category' lists kinds cheaply; no arguments returns the whole grammar (large). Stateless; the schema is exactly what the parser accepts." },
-				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill. Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
+				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill ('section' = one ## heading slug; a skill over 40 KB returns its section index). Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
 				{ "validate", "Validate a scene with no side effects; returns diagnostics {severity,code,message,offset,length}. No arguments checks the CURRENT scene (the normal post-edit check; do not re-send it). 'text' checks a candidate statelessly. Empty diagnostics is not a load guarantee (the header is not checked). A staged edit is not yet in the head." },
 				{ "propose_patch", "Set one parameter on one named entity. status: applied, rejected, diagnosed (document changed but re-derive complained: treat as failure), conflict (stale baseHeadVersion: re-read) or staged (queued for approval). Unnamed singletons (camera, film): empty target, pass `kind`. Repeatable params need `occurrence`." },
 				{ "propose_patches", "Apply many parameter edits in one call, in order, best-effort: a rejected element does not stop the rest. Each results[i] has propose_patch's shape. baseHeadVersion is checked against the first element only; a stale one conflicts the whole batch. A diagnosed element IS in the document: do not resubmit it." },
@@ -588,6 +588,10 @@ namespace RISE
 				{ "read_schema.keywords", "Chunk keywords (max 24) fetched in ONE call; 'schema' is positionally aligned, bad keywords give {keyword,error}." },
 				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
 				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
+				{ "read_skill.section", "OPTIONAL ## heading slug: fetch just that section (see the section index of a large skill)." },
+				{ "read_document.outline", "OPTIONAL: list chunks as {keyword,name,bytes} instead of text. Combine with kinds; not with chunks." },
+				{ "read_document.chunks", "OPTIONAL chunk names (or keyword/name): return only those chunks' text." },
+				{ "read_document.kinds", "OPTIONAL chunk keywords: return every chunk of those kinds." },
 				{ "validate.text", "OPTIONAL candidate scene text to validate INSTEAD of the current scene. Omit to check the current one." },
 				{ "propose_patch.target", "Entity NAME to edit. Empty for an unnamed singleton (camera, film, rasterizer): pass `kind`. Not a chunk keyword." },
 				{ "propose_patch.occurrence", "OPTIONAL 0-based index of the line to edit when `param` repeats (joint, part), in document order." },
@@ -700,6 +704,10 @@ namespace RISE
 					( autonomy == AgentAutonomy::Read || autonomy == AgentAutonomy::Propose );
 
 				// read_document
+				JsonValue rdProps = JsonValue::MakeObject();
+				rdProps.set( "outline", BoolProp( "OPTIONAL, default false: return the chunk outline {keyword,name,bytes} per chunk instead of the text. Combine with 'kinds' to list a subset; not with 'chunks'." ) );
+				rdProps.set( "chunks", StringArrayProp( "OPTIONAL chunk NAMES (or \"keyword/name\"): return only those chunks' verbatim text, each with its keyword, name and bytes. Names that match nothing come back in 'unmatched'." ) );
+				rdProps.set( "kinds", StringArrayProp( "OPTIONAL chunk keywords (e.g. \"standard_object\"): return every chunk of those kinds. Combined with 'chunks' it selects named chunks of those kinds only." ) );
 				tools.push_back( MakeTool( "read_document",
 					"Read the current scene head as canonical .RISEscene text, plus its "
 					"optimistic-concurrency headVersion {uuid,revision}. Works with NO scene "
@@ -707,8 +715,11 @@ namespace RISE
 					"scratch calls this first. Pass the returned headVersion back as "
 					"baseHeadVersion on any of the 6 mutating tools "
 					"(propose_patch/propose_patches/insert_chunk/insert_chunks/remove_chunk/remove_chunks) "
-					"to guard against editing a stale head.",
-					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+					"to guard against editing a stale head. A large scene does not have to come back "
+					"whole: 'outline' lists every chunk as {keyword,name,bytes}; 'chunks' (names) and "
+					"'kinds' (chunk keywords) return only those chunks' text. On external MCP sessions "
+					"a bare read of a document over 48 KB returns the outline with truncated:true.",
+					ObjectProp( "", rdProps, std::vector<std::string>() ) ) );
 
 				// read_schema
 				{
@@ -731,6 +742,7 @@ namespace RISE
 				{
 					JsonValue props = JsonValue::MakeObject();
 					props.set( "name", StringProp( "OPTIONAL bare skill name (no '/', '\\\\', or \"..\"). Omit for the INDEX of all available skills ({name,title,hook} each); a name fetches that skill's full markdown." ) );
+					props.set( "section", StringProp( "OPTIONAL `##` heading slug (lowercase, dash-joined, e.g. \"three-point-lighting\"): fetch only that section of the named skill. On external MCP sessions a whole-skill read over 40 KB returns its section index instead (truncated:true)." ) );
 					tools.push_back( MakeTool( "read_skill",
 						"Progressive-disclosure scene-authoring skills. STATELESS, like read_schema "
 						"-- works with no scene loaded. Omit 'name' to list the index; pass a listed "
@@ -3323,6 +3335,12 @@ namespace RISE
 			// classes (served over the serial HTTP loop) 5 s, InProcess the
 			// historic 60 s.  The HTTP transport additionally lowers any adapter
 			// it fronts to its own cap.
+			// Doc 92 S4: every external class guards the two unbounded reads
+			// (a whole document over 48 KB, a whole skill over 40 KB).  InProcess
+			// (tests, in-app chat) keeps both unguarded.
+			if( sessionClass != McpSessionClass::InProcess )
+				mDispatcher->SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes,
+				                              AgentRpcDispatcher::kExternalSkillGuardBytes );
 			switch( sessionClass ) {
 				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
 				case McpSessionClass::GuiReview:

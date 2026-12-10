@@ -2037,6 +2037,29 @@ namespace RISE
 			std::string hook;
 		};
 
+		//! Doc 92 S4: one `##` section of a skill -- `slug` is the lowercase
+		//! dash-joined heading (the `section` argument), `title` the heading
+		//! text, `bytes` the section's size (heading line through the line
+		//! before the next `##` heading; fenced code never counts as a heading).
+		struct AgentSkillSection
+		{
+			std::string slug;
+			std::string title;
+			std::size_t bytes = 0;
+		};
+
+		//! Doc 92 S4: one top-level chunk of a document, as `read_document`'s
+		//! outline / chunks / kinds selection sees it.  `name` is the chunk's
+		//! `name` parameter ("" for an unnamed singleton), `text` its verbatim
+		//! bytes, `bytes == text.size()`.
+		struct AgentDocChunk
+		{
+			std::string keyword;
+			std::string name;
+			std::string text;
+			std::size_t bytes = 0;
+		};
+
 		//! Facet 5 slice S1: the result of ReadSkill.  Progressive
 		//! disclosure: an EMPTY requested name returns the INDEX (`index`
 		//! filled, `markdown` empty); a named request returns the full
@@ -2047,7 +2070,10 @@ namespace RISE
 			bool                         ok = false;
 			std::string                  error;      //!< filled iff !ok
 			std::string                  name;       //!< the requested name (named fetch)
-			std::string                  markdown;   //!< the full skill markdown (named fetch)
+			std::string                  markdown;   //!< the skill markdown (named fetch): the whole file, or just the requested `section`
+			std::string                  section;    //!< doc 92 S4: the requested `##` section slug (empty for a whole-file fetch)
+			std::size_t                  totalBytes = 0;                //!< doc 92 S4: whole-file size (named fetch), whatever `markdown` holds
+			std::vector<AgentSkillSection> sections;                    //!< doc 92 S4: the file's `##` section index (named fetch; empty for a tool guide with no sections)
 			std::vector<AgentSkillEntry> index;      //!< the index (empty-name fetch)
 			std::string                  note;       //!< index-only advisory: set whenever the index comes back EMPTY (never silent -- an empty index means a miswired install), and worded to distinguish a MISSING skills root from a present-but-empty one
 		};
@@ -3021,7 +3047,36 @@ namespace RISE
 			//! *.md file in that directory (same membership gate).  The long
 			//! prose the MCP tools/list diet removed from descriptions lives
 			//! there.
-			static AgentSkillResult ReadSkill( const std::string& name = std::string() );
+			//!
+			//! SECTIONS (doc 92 S4): a named fetch always fills `sections` (the
+			//! `##` index) and `totalBytes`.  A non-empty `section` (a `##`
+			//! heading slug) narrows `markdown` to that one section; an unknown
+			//! slug is ok=false and lists the valid ones.  The size guard for
+			//! whole-skill reads lives in the transport (AgentRpcDispatcher),
+			//! not here, so in-process callers keep the whole file.
+			static AgentSkillResult ReadSkill( const std::string& name = std::string(),
+			                                   const std::string& section = std::string() );
+
+			//! Doc 92 S4: the resolved skills root (always ends in '/'), the SAME
+			//! precedence ReadSkill uses: $RISE_SKILLS_PATH, then $RISE_MEDIA_PATH
+			//! + "skills/agent/", then the EXECUTABLE-relative roots
+			//! (<exe>/../Resources/skills/agent/ in a macOS bundle,
+			//! <exe>/../skills/agent/ for bin/rise, <exe>/skills/agent/), and only
+			//! last "./skills/agent/" -- the caller's cwd, which a harness-run
+			//! repo can plant.  The exe-relative tier requires the directory to
+			//! exist.
+			static std::string SkillsRootPath();
+
+			//! TEST HOOK: pretend the executable lives in `exeDir` (a directory;
+			//! "" restores the real one).  Process-global; tests only.
+			static void SetSkillsExeDirOverrideForTest( const std::string& exeDir );
+
+			//! Doc 92 S4: split document `text` into its top-level chunks (document
+			//! order, each with verbatim bytes).  `*outNonChunkBytes`, when non-null,
+			//! receives the bytes that belong to no chunk (header, comments,
+			//! whitespace), so sum(chunk bytes) + nonChunkBytes == text.size().
+			static std::vector<AgentDocChunk> SplitDocumentChunks( const std::string& text,
+			                                                       std::size_t* outNonChunkBytes = nullptr );
 
 			//! S0.2: the SINGLE-SOURCE rendering of a ReadSkill("") index
 			//! into the stable "name -- hook" lines (one per entry,

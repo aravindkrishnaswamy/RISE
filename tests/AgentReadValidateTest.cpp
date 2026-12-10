@@ -24,6 +24,7 @@
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/AgentDiagnostic.h"
 #include "../src/Library/Agent/AgentRpc.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"   // doc 92 S4: the class-aware guard rides the adapter
 #include "../src/Library/Agent/SchemaGen.h"
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Cst/Cst.h"
@@ -33,6 +34,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -2850,6 +2852,195 @@ static void RunEnvReflectionScanTest()
 	}
 }
 
+
+//----------------------------------------------------------------------
+// Doc 92 S4: read_document paging -- outline / chunks / kinds, and the
+// size guard external MCP classes put on a bare read.
+//
+// WHAT MUST HOLD:
+//   (a) Unchanged by default: the old call ({}), through a dispatcher
+//       with NO guard (what the in-app chat gets), returns the whole
+//       text byte-for-byte, whatever its size.
+//   (b) The outline lists every chunk as {keyword,name,bytes}; its
+//       bytes plus nonChunkBytes equal totalBytes; the chunks selected
+//       by name reassemble, in order, into exactly the document minus
+//       the non-chunk bytes (byte-equal: each piece is a verbatim
+//       substring at the position the outline implies).
+//   (c) THE GUARD: an external-class adapter answers a bare read of a
+//       >48 KB document with truncated:true, an EMPTY document string
+//       and the outline -- and the whole tool result stays under the
+//       cap, even for the 1.3 MB sombrero scene (11k chunks), where the
+//       per-chunk outline would itself be too big and the per-kind
+//       summary takes its place.
+//   (d) The InProcess adapter keeps the old whole-document answer.
+//   (e) chunks/kinds/outline validate their types; chunks+outline is
+//       refused; unmatched names are reported, not silently dropped.
+//----------------------------------------------------------------------
+static JsonValue PagingCall( const std::string& line, const std::function<std::string(const std::string&)>& h )
+{
+	JsonValue env; std::string perr;
+	Check( JsonParse( h( line ), env, perr ), "paging response parses as JSON" );
+	return env;
+}
+
+static void RunReadDocumentPagingTest()
+{
+	std::printf( "[read_document] paging: outline / chunks / kinds + the external size guard\n" );
+
+	const std::size_t kTriples = 300;
+	// A synthetic scene comfortably over the 48 KB guard: kTriples triples of
+	// painter + material + geometry, each with a padded name.
+	std::string scene = "RISE ASCII SCENE 7\n# a comment that belongs to no chunk\n";
+	for( std::size_t i = 0; i < kTriples; ++i ) {
+		char nm[64]; std::snprintf( nm, sizeof( nm ), "part_%03d_padding_padding_padding_padding", static_cast<int>( i ) );
+		scene += std::string( "uniformcolor_painter\n{\n\tname\t\t" ) + nm + "_pnt\n\tcolor\t\t0.5 0.5 0.5\n}\n";
+		scene += std::string( "lambertian_material\n{\n\tname\t\t" ) + nm + "_mat\n\treflectance\t" + nm + "_pnt\n}\n";
+		scene += std::string( "sphere_geometry\n{\n\tname\t\t" ) + nm + "_geo\n\tradius\t\t0.5\n}\n";
+	}
+	Check( scene.size() > 48 * 1024, "the synthetic scene is over the 48 KB guard" );
+	const std::string path = WriteTemp( "rise_agent_s4_paging.RISEscene", scene );
+	std::unique_ptr<AgentSession> loaded = AgentSession::LoadFromFile( path );
+	Check( loaded != nullptr, "the synthetic scene loads" );
+	if( !loaded ) return;
+	const std::string headText = loaded->ReadDocument();
+
+	// (a) a dispatcher with NO guard: the whole text, as before.
+	AgentRpcDispatcher unguarded( std::move( loaded ) );
+	auto callU = [&unguarded]( const std::string& params ) {
+		return PagingCall( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_document\",\"params\":" + params + "}",
+			[&unguarded]( const std::string& l ) { return unguarded.HandleLine( l ); } );
+	};
+	{
+		const JsonValue r = callU( "{}" ).get( "result" );
+		Check( r.get( "document" ).asString() == headText && !r.has( "truncated" ),
+		       "(a) an unguarded bare read returns the whole document, no truncated flag" );
+	}
+
+	// (b) outline + chunks reassemble.
+	std::size_t total = 0, nonChunk = 0;
+	std::vector<std::pair<std::string,std::string> > order;   // keyword, name
+	{
+		const JsonValue r = callU( "{\"outline\":true}" ).get( "result" );
+		const JsonValue& o = r.get( "outline" );
+		Check( o.isArray() && o.size() == 3 * kTriples, "(b) the outline lists every chunk" );
+		total    = static_cast<std::size_t>( r.get( "totalBytes" ).asNumber() );
+		nonChunk = static_cast<std::size_t>( r.get( "nonChunkBytes" ).asNumber() );
+		std::size_t sum = 0;
+		for( std::size_t i = 0; i < o.size(); ++i ) {
+			sum += static_cast<std::size_t>( o.at( i ).get( "bytes" ).asNumber() );
+			order.push_back( std::make_pair( o.at( i ).get( "keyword" ).asString(), o.at( i ).get( "name" ).asString() ) );
+		}
+		Check( total == headText.size() && sum + nonChunk == total,
+		       "(b) outline bytes + nonChunkBytes == totalBytes == the document size" );
+		Check( r.get( "headVersion" ).get( "revision" ).asNumber() >= 1.0, "(b) the outline carries headVersion" );
+	}
+	{
+		// Every chunk, requested by keyword/name: each text is a verbatim
+		// substring of the document, at increasing offsets, and the bytes
+		// between them are exactly the non-chunk bytes.
+		std::string names = "[";
+		for( std::size_t i = 0; i < order.size(); ++i ) {
+			if( i ) names += ',';
+			names += "\"" + order[i].first + "/" + order[i].second + "\"";
+		}
+		names += "]";
+		const JsonValue r = callU( "{\"chunks\":" + names + "}" ).get( "result" );
+		const JsonValue& cs = r.get( "chunks" );
+		Check( cs.isArray() && cs.size() == 3 * kTriples && !r.has( "truncated" ), "(b) every chunk comes back, unguarded" );
+		std::size_t cursor = 0, sum = 0; bool inOrder = true;
+		for( std::size_t i = 0; i < cs.size(); ++i ) {
+			const std::string t = cs.at( i ).get( "text" ).asString();
+			const std::size_t at = headText.find( t, cursor );
+			if( at == std::string::npos ) { inOrder = false; break; }
+			cursor = at + t.size(); sum += t.size();
+		}
+		Check( inOrder && sum + nonChunk == headText.size(),
+		       "(b) byte-equal reassembly: every chunk is a verbatim, in-order slice; the rest is nonChunkBytes" );
+	}
+	{
+		const JsonValue r = callU( "{\"kinds\":[\"sphere_geometry\"]}" ).get( "result" );
+		Check( r.get( "chunks" ).size() == kTriples && r.get( "matched" ).asNumber() == static_cast<double>( kTriples ), "kinds selects every chunk of that keyword" );
+		const JsonValue one = callU( "{\"chunks\":[\"part_007_padding_padding_padding_padding_geo\",\"nope\"],\"kinds\":[\"sphere_geometry\"]}" ).get( "result" );
+		Check( one.get( "chunks" ).size() == 1 && one.get( "chunks" ).at( 0 ).get( "keyword" ).asString() == "sphere_geometry",
+		       "chunks + kinds intersect" );
+		Check( one.get( "unmatched" ).isArray() && one.get( "unmatched" ).size() == 1 &&
+		       one.get( "unmatched" ).at( 0 ).asString() == "nope", "an unmatched name is reported, not dropped" );
+		const JsonValue sub = callU( "{\"outline\":true,\"kinds\":[\"lambertian_material\"]}" ).get( "result" );
+		Check( sub.get( "outline" ).size() == kTriples, "outline + kinds lists just that subset" );
+	}
+
+	// (e) validation.
+	{
+		Check( callU( "{\"chunks\":\"x\"}" ).has( "error" ), "(e) chunks must be an array" );
+		Check( callU( "{\"kinds\":[1]}" ).has( "error" ), "(e) kinds must hold strings" );
+		Check( callU( "{\"outline\":\"yes\"}" ).has( "error" ), "(e) outline must be a boolean" );
+		Check( callU( "{\"outline\":true,\"chunks\":[\"a\"]}" ).has( "error" ), "(e) outline + chunks is refused" );
+	}
+
+	const std::size_t kCapBytes = 72 * 1024;   // ~25k tokens at ~3 B/token: Claude Code's MCP output cap
+	// (c)/(d) the class-aware guard.  Fresh sessions: the dispatcher above owns its.
+	auto adapterFor = [&path]( McpSessionClass cls ) {
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( path );
+		return std::unique_ptr<AgentMcpAdapter>( new AgentMcpAdapter( std::move( sess ), AgentAutonomy::Read, cls ) );
+	};
+	auto readDoc = []( AgentMcpAdapter& a, const std::string& args ) {
+		JsonValue env; std::string perr;
+		const std::string raw = a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"read_document\",\"arguments\":" + args + "}}" );
+		JsonParse( raw, env, perr );
+		JsonValue inner; JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, perr );
+		return std::make_pair( raw.size(), inner );
+	};
+	{
+		std::unique_ptr<AgentMcpAdapter> a = adapterFor( McpSessionClass::Headless );
+		const auto g = readDoc( *a, "{}" );
+		Check( g.second.get( "truncated" ).asBool( false ) && g.second.get( "document" ).asString().empty(),
+		       "(c) a Headless bare read over 48 KB answers truncated:true and no text" );
+		// 900 chunks: the per-chunk outline would be ~65 KB, so the per-kind summary stands in.
+		Check( g.second.get( "outlineSummarized" ).asBool( false ) && g.second.get( "kindSummary" ).size() == 3 &&
+		       g.second.get( "chunkCount" ).asNumber() == static_cast<double>( 3 * kTriples ),
+		       "(c) 900 chunks -> the per-kind summary (3 kinds) with the chunk count" );
+		Check( g.second.get( "note" ).asString().find( "chunks:[" ) != std::string::npos,
+		       "(c) the note says how to page" );
+		Check( g.first < kCapBytes, "(c) the whole tool result stays under the cap (" + std::to_string( g.first ) + " B)" );
+		const auto sub = readDoc( *a, "{\"outline\":true,\"kinds\":[\"sphere_geometry\"]}" );
+		Check( sub.second.get( "outline" ).size() == kTriples && !sub.second.get( "outlineSummarized" ).asBool( false ) && sub.first < kCapBytes,
+		       "(c) a per-kind outline (300 chunks) is the full per-chunk list, under the cap" );
+		const auto paged = readDoc( *a, "{\"chunks\":[\"part_007_padding_padding_padding_padding_geo\"]}" );
+		Check( paged.second.get( "chunks" ).size() == 1 && !paged.second.has( "truncated" ),
+		       "(c) paging by name still works through the adapter" );
+		const auto big = readDoc( *a, "{\"kinds\":[\"uniformcolor_painter\",\"lambertian_material\",\"sphere_geometry\"]}" );
+		Check( big.first < kCapBytes, "(c) a kinds selection over the cap stays bounded" );
+		Check( big.second.get( "truncated" ).asBool( false ) && big.second.get( "omitted" ).isArray() &&
+		       big.second.get( "omittedCount" ).asNumber() > 0.0,
+		       "(c) ...by omitting whole chunks and naming them (omitted, omittedCount)" );
+	}
+	{
+		std::unique_ptr<AgentMcpAdapter> a = adapterFor( McpSessionClass::InProcess );
+		const auto g = readDoc( *a, "{}" );
+		Check( !g.second.has( "truncated" ) && g.second.get( "document" ).asString() == headText,
+		       "(d) an InProcess bare read is unchanged: the whole document" );
+	}
+
+	// (c) the big one: the repo's 1.3 MB sombrero scene through a Headless adapter.
+	{
+		std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( "scenes/FeatureBased/Parser/sombrero.RISEscene" );
+		Check( sess != nullptr, "sombrero loads" );
+		if( sess ) {
+			AgentMcpAdapter a( std::move( sess ), AgentAutonomy::Read, McpSessionClass::Headless );
+			const auto g = readDoc( a, "{}" );
+			Check( g.second.get( "truncated" ).asBool( false ), "(c) sombrero: a bare read is truncated" );
+			Check( g.first < kCapBytes,
+			       "(c) sombrero: the bare-read tool result stays under the output cap (got " + std::to_string( g.first ) + " B)" );
+			Check( g.second.get( "outlineSummarized" ).asBool( false ) && g.second.get( "kindSummary" ).isArray(),
+			       "(c) sombrero: 11k chunks -> the per-kind summary replaces the per-chunk outline" );
+			const auto k = readDoc( a, "{\"kinds\":[\"sphere_geometry\"]}" );
+			Check( k.second.get( "chunks" ).size() == 1, "sombrero: a kinds page reaches a single chunk" );
+			const auto o = readDoc( a, "{\"outline\":true,\"kinds\":[\"standard_object\"]}" );
+			Check( o.first < kCapBytes, "sombrero: even a 3.7k-chunk outline stays under the cap (got " + std::to_string( o.first ) + " B)" );
+		}
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -3533,6 +3724,7 @@ int main()
 	}
 
 	RunReadSchemaBatchTest();
+	RunReadDocumentPagingTest();
 	RunDesignNoteScanTest();
 	RunDesignRepeatedCopiesScanTest();
 	RunValidateDesignDiagnosticsScanTest();

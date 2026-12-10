@@ -42,12 +42,14 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "pch.h"
+#include <filesystem>
 #include <type_traits>   // static_assert guarding the RISEPel == Rec709RGBPel decode assumption
 #include "AgentSession.h"
 #include "SchemaGen.h"
 #include "InMemoryRasterizerOutput.h"
 
 #include "../Cst/Cst.h"
+#include "../Simulation/SimulationProcess.h"   // doc 92 S4: CurrentExecutablePath for the exe-relative skills root
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IJob.h"
 #include "../Interfaces/IRasterizer.h"
@@ -400,9 +402,53 @@ namespace RISE
 			// path-safety contract).
 			//----------------------------------------------------------------
 
+			//! TEST HOOK (AgentSession::SetSkillsExeDirOverrideForTest): a
+			//! directory standing in for the executable's.  Process-global.
+			std::string& SkillsExeDirOverride()
+			{
+				static std::string s;
+				return s;
+			}
+
+			bool IsDirectoryPath( const std::string& p )
+			{
+				std::error_code ec;
+				return std::filesystem::is_directory( std::filesystem::path( p ), ec );
+			}
+
+			//! The first existing executable-relative skills root, WITH a
+			//! trailing slash, or "".  Doc 92 S4: the installation owns this
+			//! tier, never the caller's cwd.  Order: the macOS bundle
+			//! (<exe>/../Resources/skills/agent), bin/rise in a source tree
+			//! (<exe>/../skills/agent), then next to the binary.
+			std::string ExeRelativeSkillsRoot()
+			{
+				std::filesystem::path exeDir;
+				const std::string& ov = SkillsExeDirOverride();
+				if( !ov.empty() ) {
+					exeDir = std::filesystem::path( ov );
+				} else {
+					static const std::filesystem::path real = []() {
+						const std::filesystem::path exe = RISE::Simulation::CurrentExecutablePath();
+						return exe.empty() ? std::filesystem::path() : exe.parent_path();
+					}();
+					exeDir = real;
+				}
+				if( exeDir.empty() ) return std::string();
+				const char* const rel[] = { "../Resources/skills/agent", "../skills/agent", "skills/agent" };
+				for( const char* r : rel ) {
+					std::error_code ec;
+					const std::filesystem::path cand = ( exeDir / r ).lexically_normal();
+					std::string c = cand.generic_string();
+					if( !c.empty() && c[c.size()-1] != '/' ) c += '/';
+					if( IsDirectoryPath( c ) ) return c;
+				}
+				return std::string();
+			}
+
 			//! The skills root, WITH a trailing slash.  First hit wins:
 			//! $RISE_SKILLS_PATH -> $RISE_MEDIA_PATH + "skills/agent/" ->
-			//! "./skills/agent/".
+			//! the executable-relative roots (doc 92 S4) -> "./skills/agent/".
 			std::string SkillsRoot()
 			{
 				const char* sp = std::getenv( "RISE_SKILLS_PATH" );
@@ -417,6 +463,8 @@ namespace RISE
 					if( r[r.size()-1] != '/' && r[r.size()-1] != '\\' ) r += '/';
 					return r + "skills/agent/";
 				}
+				const std::string exeRoot = ExeRelativeSkillsRoot();
+				if( !exeRoot.empty() ) return exeRoot;
 				return "./skills/agent/";
 			}
 
@@ -490,6 +538,111 @@ namespace RISE
 				}
 			}
 
+			//! Doc 92 S4: the heading slug of a `##` title -- lowercase ASCII
+			//! letters/digits, every other run of characters one '-', no
+			//! leading or trailing '-'.
+			std::string SectionSlug( const std::string& title )
+			{
+				std::string out;
+				bool pendingDash = false;
+				for( char c : title ) {
+					const unsigned char u = static_cast<unsigned char>( c );
+					if( ( u >= 'a' && u <= 'z' ) || ( u >= '0' && u <= '9' ) ) {
+						if( pendingDash && !out.empty() ) out += '-';
+						pendingDash = false;
+						out += c;
+					} else if( u >= 'A' && u <= 'Z' ) {
+						if( pendingDash && !out.empty() ) out += '-';
+						pendingDash = false;
+						out += static_cast<char>( u - 'A' + 'a' );
+					} else {
+						pendingDash = true;
+					}
+				}
+				return out;
+			}
+
+			//! Doc 92 S4: split skill markdown at its `##` headings (a `###` stays
+			//! inside its parent; a `##` inside a fenced code block is not a
+			//! heading).  Fills `outSections` (slug/title/bytes) and the byte
+			//! range [begin,end) of each in `outRanges`.  Duplicate slugs get
+			//! "-2", "-3"... so every section is addressable.
+			void SplitSkillSections( const std::string& md,
+			                         std::vector<AgentSkillSection>& outSections,
+			                         std::vector<std::pair<std::size_t,std::size_t> >& outRanges )
+			{
+				outSections.clear();
+				outRanges.clear();
+				bool fenced = false;
+				std::size_t pos = 0;
+				std::vector<std::size_t> starts;
+				std::vector<std::string> titles;
+				while( pos < md.size() ) {
+					std::size_t eol = md.find( '\n', pos );
+					const std::size_t next = ( eol == std::string::npos ) ? md.size() : eol + 1;
+					if( eol == std::string::npos ) eol = md.size();
+					const std::string line = md.substr( pos, eol - pos );
+					if( line.compare( 0, 3, "```" ) == 0 || line.compare( 0, 3, "~~~" ) == 0 ) {
+						fenced = !fenced;
+					} else if( !fenced && line.compare( 0, 3, "## " ) == 0 ) {
+						std::string t = line.substr( 3 );
+						if( !t.empty() && t[t.size()-1] == '\r' ) t.erase( t.size()-1 );
+						starts.push_back( pos );
+						titles.push_back( t );
+					}
+					pos = next;
+				}
+				for( std::size_t i = 0; i < starts.size(); ++i ) {
+					const std::size_t end = ( i + 1 < starts.size() ) ? starts[i+1] : md.size();
+					AgentSkillSection sec;
+					sec.title = titles[i];
+					std::string slug = SectionSlug( titles[i] );
+					if( slug.empty() ) slug = "section";
+					const std::string base = slug;
+					for( int n = 2; ; ++n ) {
+						bool dup = false;
+						for( const AgentSkillSection& o : outSections ) if( o.slug == slug ) { dup = true; break; }
+						if( !dup ) break;
+						slug = base + "-" + std::to_string( n );
+					}
+					sec.slug  = slug;
+					sec.bytes = end - starts[i];
+					outSections.push_back( sec );
+					outRanges.push_back( std::make_pair( starts[i], end ) );
+				}
+			}
+
+			//! Fill a named-fetch result: the section index and sizes always, and
+			//! `markdown` narrowed to `section` when one was asked for.
+			AgentSkillResult& FinishNamedSkill( AgentSkillResult& r, const std::string& name,
+			                                    const std::string& text, const std::string& section )
+			{
+				std::vector<std::pair<std::size_t,std::size_t> > ranges;
+				SplitSkillSections( text, r.sections, ranges );
+				r.name       = name;
+				r.totalBytes = text.size();
+				if( section.empty() ) {
+					r.ok = true;
+					r.markdown = text;
+					return r;
+				}
+				for( std::size_t i = 0; i < r.sections.size(); ++i ) {
+					if( r.sections[i].slug == section ) {
+						r.ok       = true;
+						r.section  = section;
+						r.markdown = text.substr( ranges[i].first, ranges[i].second - ranges[i].first );
+						return r;
+					}
+				}
+				std::string valid;
+				for( const AgentSkillSection& sec : r.sections ) valid += ( valid.empty() ? "" : ", " ) + sec.slug;
+				r.ok = false;
+				r.error = "unknown section '" + section + "' in '" + name + "'" +
+				          ( valid.empty() ? std::string( " (it has no ## sections)" )
+				                          : "; sections: " + valid );
+				return r;
+			}
+
 			//! The bare skill names (*.md, suffix stripped) under `root`,
 			//! sorted byte-wise so the index order is deterministic across
 			//! platforms and readdir orderings.  Only REGULAR files index
@@ -551,7 +704,7 @@ namespace RISE
 			}
 		}
 
-		AgentSkillResult AgentSession::ReadSkill( const std::string& name )
+		AgentSkillResult AgentSession::ReadSkill( const std::string& name, const std::string& section )
 		{
 			AgentSkillResult r;
 			const std::string root = SkillsRoot();
@@ -610,10 +763,7 @@ namespace RISE
 					r.error = "no tool guide for '" + verb + "'";
 					return r;
 				}
-				r.ok = true;
-				r.name = name;
-				r.markdown = text;
-				return r;
+				return FinishNamedSkill( r, name, text, section );
 			}
 
 			// Tier 2: a named fetch.  Path safety FIRST -- a rejected name
@@ -646,10 +796,41 @@ namespace RISE
 				          "' -- call read_skill with no name for the index";
 				return r;
 			}
-			r.ok = true;
-			r.name = name;
-			r.markdown = text;
-			return r;
+			return FinishNamedSkill( r, name, text, section );
+		}
+
+		std::string AgentSession::SkillsRootPath()
+		{
+			return SkillsRoot();
+		}
+
+		void AgentSession::SetSkillsExeDirOverrideForTest( const std::string& exeDir )
+		{
+			SkillsExeDirOverride() = exeDir;
+		}
+
+		std::vector<AgentDocChunk> AgentSession::SplitDocumentChunks( const std::string& text,
+		                                                              std::size_t* outNonChunkBytes )
+		{
+			std::vector<AgentDocChunk> out;
+			std::size_t chunkBytes = 0;
+			const RISE::Cst::Document doc = RISE::Cst::ParseToCst( text );
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef item =
+					RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( !item || item->kind != RISE::Cst::NodeKind::Chunk ) continue;
+				AgentDocChunk c;
+				c.keyword = item->role;
+				const std::string path = RISE::Cst::ChunkNamePath( item );   // "keyword/name" or ""
+				if( path.size() > c.keyword.size() + 1 ) c.name = path.substr( c.keyword.size() + 1 );
+				c.text  = RISE::Cst::SerializeNode( item );
+				c.bytes = c.text.size();
+				chunkBytes += c.bytes;
+				out.push_back( std::move( c ) );
+			}
+			if( outNonChunkBytes ) *outNonChunkBytes = text.size() >= chunkBytes ? text.size() - chunkBytes : 0;
+			return out;
 		}
 
 		std::string AgentSession::RenderSkillIndex( const AgentSkillResult& skills )
