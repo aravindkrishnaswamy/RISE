@@ -118,19 +118,67 @@ scene's own file, and create files under the project root without per-edit appro
   (`.RISEscene`, `.png/.exr/.hdr/.tif`). The only overwrites are the open scene via
   `save_scene{}` and files this session's jobs created. The first in-place harness save keeps
   `<scene>.harness-bak`.
-- **Scene-named write locations (F18).** Parameter descriptors gain an `outputPath` flag, set
-  on: `file_rasterizeroutput.pattern`, the hyperspectral `output_prefix`/`checkpoint_prefix`,
-  and every simulation chunk's `cache`. In the non-`InProcess` classes, any commit that
-  introduces or changes a flagged value is refused unless the value is relative with no `..`
-  component (a delta rule, like the ambient ban, so a user-authored absolute path stays
-  editable). The check runs at every commit funnel: insert, patch, batch, whole-document swaps,
-  `sim_param_set`, `revert_to_revision`, and proposal staging. Relative `pattern`s land in the
-  user-configured output base (`RISE_MEDIA_PATH` / `rendered_output_folder`, which comes from
-  the global-options file, not scene text). `sim_bake` stays hidden from external classes until
-  S7 lands.
-- **Residuals.** Chunk-embedded *read* paths stay unjailed (reads only). A symlink the user
-  already planted under the root is followed by path-opening workers; anyone able to plant it
-  already has the write.
+- **Scene-named write locations (F18), as implemented (S7 + review round 1).**
+  - **The flag.** `ParameterDescriptor::outputPath` is an `OutputPathBase` saying where a
+    relative value lands. It is set on `file_rasterizeroutput.pattern` (the writer's output
+    folder), the hyperspectral `output_prefix`/`checkpoint_prefix` (the process cwd), and the
+    `cache` of every simulation chunk: `cloth`, `fire`, `premixed_burner`, `rigid`, `liquid`,
+    `simulation_group`, `simulation_cache` (the scene's directory). `AbiAndCodeInvariantsTest`
+    trips on an output-looking `Filename`/`String` parameter without it.
+  - **Who.** `AgentMcpAdapter` arms every non-`InProcess` session in its constructor;
+    `McpSessionClass` is a required constructor argument, so a new host fails to compile rather
+    than defaulting to unarmed. Arming records the root (the loaded scene's directory, resolved
+    once), the scene directory, and a **baseline**: per key (keyword, chunk `name`, param,
+    value), how many times the document carries each flagged value.
+  - **The rule.** Every commit funnel judges the FULL candidate document re-parsed from its
+    bytes. For each flagged value, either:
+    - (a) it is **already authored**: its key is in the head or the baseline, and the candidate
+      carries it no more often than the larger of the two counts. A user-authored path stays
+      editable and restorable, but an added unnamed chunk cannot reuse it. Or
+    - (b) it is **acceptable as new**: no `~`, drive, or `..` component, and, resolved exactly as
+      the writer resolves it, the location lies **strictly inside a RISE subdirectory of the
+      root**. That is `<root>/rendered/` for `pattern` and the hyperspectral prefixes, and
+      `<root>/caches/` for `cache`.
+    - Resolving "exactly as the writer" means: absolute values are taken as written; a relative
+      `cache` is joined to the scene directory; a relative `pattern` is
+      `ResolveFileOutputPattern`'s prefix plus the pattern, plain string concatenation. That is
+      the same function `FileRasterizerOutput` writes through, so `/u/renders` + `_x/a` is
+      `/u/renders_x/a`. A cwd-relative value is never accepted: a pattern with no absolute
+      configured folder, or a relative hyperspectral prefix.
+    - A new `cache` directory must also not exist yet, be empty, or already hold a RISE
+      `manifest.cbor`. A bake's side-output `remove_all` and checkpoint clean-up then only ever
+      touch a RISE cache.
+    - Both the raw and the quote-stripped spelling must pass.
+  - **The funnels.**
+    - insert (and the whole-batch scan of `insert_chunks`, which refuses the batch);
+    - patch, which covers `propose_patches`, `sim_param_set` and every internal patch;
+    - proposal staging, which is checked before `StageProposal`;
+    - the nine whole-document swaps, `revert_to_revision` included.
+    - Removal cannot add a value.
+  - **Patch values must round-trip (every session).** `ProposePatchImpl_` refuses a value whose
+    tokens do not read back identically: a `/*`, `#`, `{` or `}` that the next parse would turn
+    into a comment or a chunk boundary. This closes the comment-splice exploit (a planted
+    `# */ pattern <outside>` closed by `multiple FALSE /*`), and the same hole in the
+    `}`-pre-filtered ambient, frozen-chunk and deprecated-parameter bans. Chunk creation through
+    a patch value is therefore no longer possible on any path.
+  - **`sim_bake`** stays hidden for external classes; see S7 for what remains before unhiding.
+- **Residuals.**
+  - Chunk-embedded *read* paths stay unjailed (reads only).
+  - A symlink the user already planted under the root (or under `rendered/`/`caches/`) is
+    followed by path-opening workers. Anyone able to plant it already has the write.
+  - The commit-time cache-directory state can change before a bake runs (TOCTOU). A directory
+    the user fills after the commit is the user's own act.
+  - **Accepted (review round 1): writes outside the root to RISE-owned locations with bounded
+    names.**
+    - A simulation with NO `cache` in a titled scene bakes to `DefaultSimulationCachePath`
+      (`~/Library/Caches/RISE/scene-caches/<stem>-<sha256[:16]>/<name>`; the name may not contain
+      `/ \ : .`).
+    - The fire-sequence import cache.
+    - Both are RISE's own per-user cache folders, keyed so a scene cannot name another's
+      directory.
+  - **Not closed.** A no-`cache` simulation in an UNTITLED GUI scene falls back to
+    `caches/<name>` relative to the process cwd (relevant to S9). Raw `--agent-stdio` (no
+    `--mcp`) belongs to no session class and is never armed.
 
 ### 3.5 Threat model (loopback HTTP, proportionate)
 
@@ -442,36 +490,60 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 
 ### S7 — `ProjectRootJail` and output-path containment (before full control)
 
-- **Goal.** Close F18 so that no Commit-class session can write outside the root (§3.4), and
-  provide the jail that S10/S11 use.
+- **Status.** Implemented; review round 1 fixed (P1 comment splicing, P2 writer/check resolver
+  parity, P2 in-root overwrite/delete, P3s). The rule text is §3.4.
+- **Goal.** Close F18 so that no Commit-class session can write outside the root, or over
+  non-RISE data inside it (§3.4), and provide the jail that S10/S11 use.
 - **Files/symbols.**
-  - New `src/Library/Agent/ProjectRootJail.{h,cpp}`: `Open(root)`, `OpenForCreate(rel, exts) →
-    (dirfd, leaf)`, `OpenOwnForReplace(rel)`, `MkdirsUnder(rel)`. It walks with
-    `openat(O_NOFOLLOW|O_DIRECTORY)` and fstat-verifies the device.
-  - `ParameterDescriptor` (`ChunkDescriptor.h`) gains an `outputPath` flag, set in
-    `ChunkParserRegistry.cpp` on `pattern`, `output_prefix`, `checkpoint_prefix` and every
-    simulation chunk's `cache`.
-  - New `AgentSession::CheckOutputPathDelta_` is called from the common commit funnel and from
-    the staging path (before `SceneEditController::StageProposal`).
-  - `AgentMcpAdapter.cpp`: `sim_bake` visible again for Headless and GuiFull.
-- **Behaviour.** As in §3.4. The refusal text names the parameter and the rule. `InProcess` is
-  unaffected.
+  - `src/Library/Agent/ProjectRootJail.{h,cpp}`:
+    - `ProjectRootJail::Open(root)`, `OpenForCreate`, `OpenOwnForReplace`, `MkdirsUnder`,
+      `CreateNewFile`, `ReplaceOwnFile`, `AdoptOwnFile`.
+    - The walk uses `openat(O_NOFOLLOW|O_DIRECTORY)` per component with an `st_dev` check.
+      Creates use `O_EXCL|O_NOFOLLOW`. Own files are tracked by `(dev, ino)` and replaced by an
+      `O_EXCL` temporary plus `renameat`; `st_nlink != 1` is refused.
+    - The root's own spelling may pass through a symlink; it is resolved once at `Open`, and the
+      jail stays pinned to that descriptor.
+    - The output-path policy: `CollectOutputPathValues`, `WhyOutputPathUncontained`,
+      `CheckOutputPathDelta`.
+  - `ParameterDescriptor::outputPath` (`OutputPathBase`), set in `ChunkParserRegistry.cpp`.
+  - `Rendering/FileRasterizerOutput.h` `ResolveFileOutputPattern`: the one resolver the writer
+    and the check share.
+  - `AgentSession::ArmOutputPathContainment` and `CheckOutputPathDelta*_`, plus the universal
+    `WhyPatchValueDoesNotRoundTrip`.
+  - `AgentMcpAdapter`: the class is required and arms non-`InProcess` sessions. `sim_bake` stays
+    hidden (see below).
 - **Tests.**
-  - New `ProjectRootJailTest`: absolute paths, `..`, an intermediate symlink, a final symlink, a
-    symlink swapped after `Open`, a bad extension, and an existing file are all refused.
-  - `AgentChunkCrudTest`: an insert with `cache /tmp/x`, a patch of `pattern` to an absolute
-    path, and an `output_prefix` with `..` are refused in a Headless-class session, while a
-    user-authored absolute `cache` stays editable.
-  - `AgentRevertRevisionTest`: reverting to a revision whose output path changed is checked.
-  - `AbiAndCodeInvariantsTest`: every `Filename` descriptor whose description says
-    "output"/"prefix" carries the flag (a drift tripwire).
-- **Red-proof.** Skip the funnel check for `insert_chunks`: the batch case writes `cache /tmp/x`
-  and fails. Replace the per-component walk with `realpath`-then-check: the swapped-symlink case
-  escapes.
-- **Risks.** Output-path params added later without the flag (the tripwire). Composite verbs
-  that build output chunks (none known today).
-- **Try it.** Headless: ask the harness to "add a fluid sim caching to /tmp/evil". It is refused
-  with the rule.
+  - `ProjectRootJailTest`:
+    - jail refusals: absolute, `..`, intermediate, final and dangling symlinks, a symlink swapped
+      in after `Open`, a bad extension, an existing file, a hard link, a case variant (APFS), and
+      the root reached through a symlink;
+    - policy cases: designated subdirectories, the writer's concatenation, cwd bases, cache
+      state, and the unnamed-chunk count.
+  - `AgentChunkCrudTest`:
+    - every funnel, for a `String` param (`cache`) and a `Filename` param (`pattern`, prefixes);
+    - staging and `sim_param_set`;
+    - the reviewer's comment-splice sequence, both orders, `#` and unterminated `/*`;
+    - an `InProcess` control.
+  - `AgentRevertRevisionTest`: a revert to a co-edited outside path is refused; a baseline path
+    is restored.
+  - `AgentMcpAdapterTest`: per-class arming.
+  - `AbiAndCodeInvariantsTest`: the flag tripwire.
+- **Red-proofs.**
+  - Drop `O_NOFOLLOW`: the symlink cases escape.
+  - Skip the `insert_chunks` batch arm: the batch partly lands.
+  - Restore the patch pre-filter and drop the round-trip rule: the reviewer's sequence leaves a
+    live outside pattern.
+  - Do not arm in the adapter: the Headless/GuiFull insert lands.
+- **`sim_bake` (still hidden).** It may be unhidden for Headless/GuiFull once:
+  - (1) S10's save path writes only S7-checked documents (the worker bakes the scene FILE, so
+    until then every path it bakes is user-authored);
+  - (2) the bake manager's own writes (stop files, monitoring) keep using the in-memory cache
+    directory, which is now checked;
+  - (3) an untitled-scene, no-`cache` simulation is refused or given a root-relative default
+    (its fallback is cwd-relative);
+  - (4) revoke can stop harness-started bakes (S9).
+- **Try it.** Headless: ask the harness to "add a fluid sim caching to /tmp/evil". It is refused,
+  and the refusal names `<root>/caches/`.
 
 ### S8 — One-line connect: app-level endpoint, discovery record, `rise mcp`
 
@@ -624,6 +696,12 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - `AgentViewportReadTest`: `viewportCamera`.
 - **Red-proof.** Take `mMutex` in `ListAgentActivity`: the poll times out. Route
   `resolve_proposal` for `GuiFull`: the unroutable check fails.
+- **S7 re-arm (review round 1).** A GUI session's output-path containment is keyed to the document
+  it was armed on. When the document identity changes, the session must RE-ARM
+  (`ArmOutputPathContainment`: root, scene directory and baseline). That covers a new or reopened
+  scene, Save As, and a first save of an untitled scene. Otherwise its root and baseline describe
+  the wrong file: a stale baseline would let paths the NEW scene never authored pass as
+  user-authored.
 - **Risks.** Two agents editing concurrently (CAS, visible in the feed). A missed pill (the first
   commit also posts a banner).
 - **Try it.** Set Full control, then "make the sphere gold". The viewport updates, the activity
