@@ -17389,7 +17389,8 @@ bool Job::RemoveScalarPainter(
 {
 	if( !name || !name[0] || !pScalarPntManager->GetItem( name ) ) {
 		char msg[256];
-		std::snprintf( msg, sizeof( msg ), "remove scalar painter: `%s` not found", name ? name : "" );
+		if( name && name[0] ) std::snprintf( msg, sizeof( msg ), "remove scalar painter: `%s` not found", name );
+		else std::snprintf( msg, sizeof( msg ), "remove scalar painter: no name given" );
 		GlobalLog()->PrintEx( eLog_Error, "Job::RemoveScalarPainter:: %s", msg );
 		RISE::SetFinalizeDiagIfEmpty( msg );
 		return false;

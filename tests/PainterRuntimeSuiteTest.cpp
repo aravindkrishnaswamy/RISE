@@ -888,6 +888,18 @@ static void TestRemoveScalarPainter()
 	Check( InPainters( job, "src" ), "colour painter untouched" );
 	Check( ij->AddPainterChannelScalarPainter( "sp", "src", 0, 1.0, 0.0 ), "re-add sp under the same name" );
 
+	// Colour and scalar painters live in separate managers and may share a name.
+	Check( AddPainter( job, "x" ), "add colour painter x" );
+	Check( ij->AddPainterChannelScalarPainter( "x", "src", 0, 1.0, 0.0 ), "add scalar painter x (same name)" );
+	Check( ij->RemoveScalarPainter( "x" ), "RemoveScalarPainter(x) succeeds" );
+	Check( job->GetScalarPainters()->GetItem( "x" ) == nullptr, "scalar x gone" );
+	Check( InPainters( job, "x" ), "same-named colour painter x still in pPntManager" );
+	Check( InFunc2D( job, "x" ), "same-named colour painter x still in function-2D index" );
+	Check( ij->AddPainterChannelScalarPainter( "x", "src", 0, 1.0, 0.0 ), "re-add scalar x" );
+	Check( job->RemovePainter( "x" ), "RemovePainter(x) succeeds" );
+	Check( !InPainters( job, "x" ), "colour x gone" );
+	Check( job->GetScalarPainters()->GetItem( "x" ) != nullptr, "RemovePainter(x) leaves scalar x in place" );
+
 	std::string diag;
 	g_cstFinalizeDiagSink = &diag;
 	Check( !ij->RemoveScalarPainter( "nope" ), "RemoveScalarPainter(unknown) returns false" );
@@ -899,9 +911,17 @@ static void TestRemoveScalarPainter()
 	Check( job->GetScalarPainters()->GetItem( "sp" ) != nullptr, "unrelated removal did not disturb sp" );
 
 	Check( ij->AddIsotropicPhongMaterial( "mat", "src", "src", "sp" ), "material using sp" );
+	Check( job->GetMaterials()->GetItem( "mat" ) != nullptr, "material registered" );
+	IScalarPainter* held = job->GetScalarPainters()->GetItem( "sp" );
+	Check( held != nullptr, "sp resolvable before removal" );
+	held->addref();
+	const unsigned int before = held->refcount();
 	Check( ij->RemoveScalarPainter( "sp" ), "RemoveScalarPainter succeeds while a material holds sp" );
 	Check( job->GetScalarPainters()->GetItem( "sp" ) == nullptr, "sp gone from manager" );
-	Check( job->GetMaterials()->GetItem( "mat" ) != nullptr, "material survives (holds its own reference)" );
+	Check( held->refcount() + 1 == before, "removal released exactly the manager's one reference" );
+	Check( held->refcount() >= 2, "material's reference and ours remain" );
+	held->release();
+	Check( job->GetMaterials()->GetItem( "mat" ) != nullptr, "material survives" );
 
 	job->release();
 }
