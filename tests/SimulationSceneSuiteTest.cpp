@@ -1998,6 +1998,32 @@ void TestLiveRefusesCoupled( const fs::path& scratch )
 		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
 		Check( v.ctrl->LiveSimulationDetach( "ball", error ), "detach the upstream", error );
 	}
+	{
+		// A live run that an edit makes coupled stops (the resync refuses it as an attach does).
+		using Cat = SceneEditController::Category;
+		const std::string pair = "cloth_simulation\n{\n\tname spare\n\tsize_u 0.6\n\tsize_v 0.6\n\tvertices_u 9\n"
+			"\tvertices_v 9\n\tframes 7\n\tcache caches/spare\n\torigin -0.3 0.5 0.3\n}\n\n"
+			"simulation_group\n{\n\tname pair\n\tcache caches/pair\n\tmembers sheet\n\tmembers spare\n}\n\n";
+		Viewport v( CoupledSceneText( pair, "" ), dir );
+		if( !v.ctrl ) { Check( false, "the resync scene loads and the viewport starts" ); return; }
+		std::string error;
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "an uncoupled rigid simulation goes live", error );
+		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
+		Check( v.ctrl->SetSelection( Cat::Simulation, String( "pair" ) ), "select the group" );
+		v.ctrl->RefreshProperties();
+		Check( v.ctrl->SetPropertyForCategory( Cat::Simulation, String( "members[1]" ), String( "drop" ) ),
+			"make the live simulation a member of the group" );
+		Check( WaitFor( [&]{ return v.ctrl->LiveSimulationCount() == 0; }, 30.0 ),
+			"the resync stops the live run that became coupled",
+			std::to_string( v.ctrl->LiveSimulationCount() ) );
+		error.clear();
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "drop", error ) &&
+			error.find( "member of simulation_group `pair`" ) != std::string::npos, "and it cannot go live again", error );
+		Check( v.ctrl->Undo(), "undo the membership" );
+		error.clear();
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "uncoupled again, it goes live", error );
+		Check( v.ctrl->LiveSimulationDetach( "ball", error ), "detach", error );
+	}
 }
 
 int Run()
