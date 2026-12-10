@@ -69,7 +69,7 @@ Status legend: **done** (implemented and verified where stated), **partial**
    real proof that version 6 frames carry the same payload version 5 published,
    and it has never run.
 3. Complete Slice 1 (`1b` with the `.mm` sites, then `1c`, then `1f`), then
-   Slice 2 (`schema_version: 3`, provenance, 8 tail-appended `IJob` virtuals),
+   Slice 2 (`schema_version: 3`, provenance, the `RemoveScalarPainter` `IJob` slot),
    then the macOS/Unix + `BuildParityTest` parts of Slice 3 (`STRICT_FP_LIB_SRCS`,
    `STRICT_FP_TESTS`, Unix `rise_sim` order-only prereq). Slice 4 (Win32
    `SimulationProcess` / `SimulationBakeManager` parity) is deferred and
@@ -120,6 +120,23 @@ Status legend: **done** (implemented and verified where stated), **partial**
    - Open question on premixed Windows test failures: out of scope for this
      effort (Windows-only, predates branch; see
      [premixed check](#premixed-burner-tests-on-plain-master)).
+
+5. **`IJob` slots are appended per phase, not all 8 in Phase 0** (owner, 2026-12-10).
+   - Appendix A §5.1 item 2 names 8 methods but gives a parameter list for none of
+     them; only `RemoveScalarPainter(name)` is determined (by §5.3 and its
+     `RemovePainter` sibling). `IJob` is append-only, so a guessed signature would be
+     permanent.
+   - Phase 0 appends `RemoveScalarPainter` only. `AddFireMediumBoundV2`,
+     `AddFireMediumFromSimulationV2`, `AddBlackBodyPainterV2` (Phase 2/3),
+     `AddSimulatedGridScalarPainter`, `AddSimulatedGridScalarPainterFromSimulation`
+     (Phase 1/2), `AddSimulatedPointsGeometryV2` and
+     `AddSimulatedPointsGeometryFromSimulationV2` (Phase 1) are appended at the start
+     of the phase that builds them, once their parameters are designed. Their open
+     choices: steam channel and `thermal_cutoff_kelvin` (fire media), temperature
+     painter, `units` and cutoff (blackbody), output/channel/time map (grid painter),
+     new parameters versus the V1 cache-or-source form (points).
+   - "exposed in `RISE_API.{h,cpp}`" in Appendix A does not apply: `RISE_API` holds
+     factory functions and the scene-editor API, and wraps no `IJob` method.
 
 **Mac/Metal checks never run on this branch:**
 
@@ -234,7 +251,7 @@ The `FireSolverTest` work:
 | `MultichannelHeterogeneousMedium::RecomputeFireFidelity()` + `FrameStorage` snapshot/swap | not started |
 | `FireOpticsPreset::EvaluateFidelity` recognizing `PredictiveWithWaterMistV2()` | not started |
 | Monotonic fidelity `status` across `activeMedia` in `Job.cpp` | not started |
-| 8 tail-appended `IJob` virtuals + `RISE_API` + `tests/IJobVtableManifest.txt` | not started |
+| `IJob` tail slots + `tests/IJobVtableManifest.txt` | **done for Phase 0** (decision 5): `IJob::RemoveScalarPainter(const char*)` appended and implemented (`5d330404d`, `cbf3be611`); the other 7 slots are appended in the phases that build them |
 
 #### Slice 3: build parity (spec §5.1 item 3, first three bullets)
 
