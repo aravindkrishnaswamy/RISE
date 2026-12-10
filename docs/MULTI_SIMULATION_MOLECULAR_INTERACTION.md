@@ -255,30 +255,45 @@ The `FireSolverTest` work:
 
 #### Slice 3: build parity (spec §5.1 item 3, first three bullets)
 
-Nothing in this slice has started:
+**Done for macOS/Unix** (`52411f094`..`8a160827d`); production compile lines
+are byte-identical to before for every object in every LTO mode. Details:
+[BUILD_FLAGS.md](BUILD_FLAGS.md) §9.
 
-- **Required for Phase 0 exit:**
-  - Unified `STRICT_FP_LIB_SRCS` (+ `_MM_`) across all 5 build projects
-    (`BuildParityTest` parity; `Library.vcxproj` gets `Strict` FP **and**
-    `NotUsing` PCH).
-  - Explicit `STRICT_FP_TESTS` across the `Makefile` and `rise-tests/CMakeLists.txt`.
-  - Unix `rise_sim` order-only prerequisite in `Makefile`.
-- **Deferred / best-effort (Windows-only; decision 4):**
-  - `rise_sim` / `simulation_cache_import` CMake/MSVC targets and Release/Debug
-    `stage_rise_{test,tool}_dlls`.
-  - `RISE.sln` targets and `-NoBuild`-safe `run_all_tests.ps1` tool preflight.
+- One `STRICT_FP_LIB_SRCS` / `STRICT_FP_LIB_MM_SRCS` list in the `Makefile`
+  drives both the production and the test-library strict-FP rules (66 TUs),
+  mirrored in Xcode (already identical), `Library.vcxproj` (`Strict` FP and
+  `NotUsing` PCH; the 5 `Premixed*.cpp` TUs gained `NotUsing`, which removes their
+  C4651-C4653 warnings), Android and `rise-tests/CMakeLists.txt`.
+- One `STRICT_FP_TESTS` list (22 tests, including every `Fire*Test` except the
+  two below) in the `Makefile` and `rise-tests/CMakeLists.txt`.
+- `$(PATHTOOLDEST)rise_sim` is an order-only prerequisite of every Unix test
+  link, beside `simulation_cache_import`.
+- `BuildParityTest` enforces all of it with allow-lists (single canonical list
+  assignments, full rule recipes, no fast-math re-enabled on a strict TU in any
+  project, known gaps must stay a subset of the strict list).
 
-The five upstream `Premixed*.cpp` files show why the `NotUsing` PCH rule in
-`Library.vcxproj` is clean to keep alongside `STRICT_FP_LIB_SRCS`:
+Deviations (owner decisions, 2026-12-10):
 
-- In `Library.vcxproj` they set a strict FP model but still use the
-  precompiled header, so MSVC warns C4651, C4652 and C4653 on each.
-- `PremixedChemistryRecords.cpp`, `PremixedChemistry.cpp`,
-  `PremixedProjection.cpp`, `PremixedBurnerSolver.cpp` and
-  `PremixedVenturiModel.cpp` all warn.
-- Adding `NotUsing` PCH fixes those warnings; they belong in `STRICT_FP_LIB_SRCS`.
-  (If Windows is ever re-tested after Slice 3, re-check the baseline
-  `FireCaseTest` / `FireSimulationSolverTest` FP failures.)
+- **Android and Windows keep their current flags.** 12 fire/premixed TUs are not
+  strict on Android and 6 fire-adjacent TUs are not strict on Windows
+  (`FireOptics`, `FireParameterSchema`, `FireProductionTables`, `FireSequence`,
+  `FireSequenceCache`, `FireSimulationRecords`; Android adds
+  `FireCondensableStream`, `PremixedChemistryRecords` and the four premixed solver
+  TUs). Making them strict would change fire numbers on those platforms;
+  `BuildParityTest` lists them as known gaps and fails if one is closed without
+  deleting its entry.
+- **`FireProductionSolverTest` is not in `STRICT_FP_TESTS`** (Appendix A excludes
+  only the FMA-pinned `FireSimulationSolverTest`). Built strict, its inputs differ
+  by about 1 ulp, which exposes a CPU-oracle versus Metal disagreement in the
+  `sharedLimiterAlpha` diagnostic ("Metal applies one shared tuple limiter to a
+  cancellation-sensitive affine row": 7.45e-5 against a 3e-5 tolerance at face 14)
+  while the remapped values and fluxes agree to about 1e-7. Fire output is not
+  affected. Follow-up: make the alpha comparison condition-aware, or pin the
+  test inputs bitwise, then make the test strict.
+- **Deferred / best-effort (Windows-only; decision 4):** `rise_sim` /
+  `simulation_cache_import` CMake/MSVC targets and Release/Debug
+  `stage_rise_{test,tool}_dlls`; `RISE.sln` targets and a `-NoBuild`-safe
+  `run_all_tests.ps1` tool preflight.
 
 #### Slice 4: Win32 `SimulationProcess` / `SimulationBakeManager` parity (deferred / non-blocking; decision 4)
 
@@ -301,11 +316,11 @@ only (decision 4).
 
 | Gate | macOS (authoritative) | Windows MSVC (reference / best-effort) |
 |---|---|---|
-| `FireSolverTest` | not run | **pass**: 66/66, full bake + stop/resume byte identity (61 min, before the master sync); after the sync `--configuration-only` passes |
+| `FireSolverTest` | **pass** on Metal (2026-12-10, `a0f3f7ee8`, 230 s): each native frame byte-identical to the legacy import of the same VDB frame; stop/resume byte identity; final checkpoint equal | **pass**: 66/66, full bake + stop/resume byte identity (61 min, before the master sync); after the sync `--configuration-only` passes |
 | Other fire unit/solver/CPU tests | not run | **partial**: see the [Windows baseline](#windows-test-baseline); `FireCaseTest` and `FireSimulationSolverTest` fail on clean master too; Metal-only tests skip |
 | `SimulationBakeManagerTest` (incl. `TestGpuLock`) | not run | **deferred** (4 pre-existing Win32 failures; Slice 4 deferred) |
-| `BuildParityTest` | not run | **pass** (44/0 after the sync) |
-| `AbiAndCodeInvariantsTest` | not run | **pass** (470/0); the `RISE_FIRE_*` ban is not added yet |
+| `BuildParityTest` | **pass** (76/0 at `8a160827d`, with the slice 3 strict-FP checks) | **pass** (44/0 after the sync) |
+| `AbiAndCodeInvariantsTest` | **pass** (470/0 at `8a160827d`; ban not added yet) | **pass** (470/0); the `RISE_FIRE_*` ban is not added yet |
 | Native `grid.v1` `fire_medium` render | not run (the frames load; no render yet) | not run |
 | Clean warning-free build (`make`, Xcode) | not run | Release and Debug `RISE.lib` built clean before the sync; Release clean of this branch's code after the sync |
 | `schema_version: 1` dry v5 caches bit-identical | not run | **partial**: legacy writer bytes unchanged by construction; `FireCachePlaybackTest` and `SimulationGoldenCacheTest` pass |
