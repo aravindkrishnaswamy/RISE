@@ -758,6 +758,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - render job;
   - revoke cancels the job;
   - scene switch gives the reset error.
+- **Written (first pass, 2026-12-10).** [../EXTERNAL_HARNESS.md](../EXTERNAL_HARNESS.md), linked
+  from `docs/README.md`. `--new`/`--root` (S10/S7) and `rise mcp --print-http-config` do not exist
+  yet; the guide says so.
 - **Tests.** None. Linked from `README.md`, `docs/README.md` and `AGENTS.md`. Ships with S8 and is
   completed after S11.
 

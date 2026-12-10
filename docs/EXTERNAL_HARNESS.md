@@ -1,0 +1,209 @@
+# Connecting an external harness to RISE
+
+Status: S12 first pass (doc 92 slices S1, S2, S3, S6, S8 landed; later slices are marked
+**Coming**). Numbers and outputs below were measured on a build at `d3513fc69`. Everything
+harness-specific (Claude Code, Codex CLI, Gemini CLI flags, config keys, file paths) is marked
+**verify against the harness's current docs**: those tools change quickly and only the Claude Code
+`claude mcp add --help` text was checked here (v2.1.337).
+
+Design and rationale: [agentic-redesign/92-external-harness-surface.md](agentic-redesign/92-external-harness-surface.md).
+
+## 1. What this is
+
+`rise mcp` makes the RISE binary a local [MCP](https://modelcontextprotocol.io) server. Any
+local harness (Claude Code, Codex CLI, Gemini CLI, ...) can read and edit a `.RISEscene`,
+validate it and render previews through RISE's typed verbs, using **the harness's own model and
+token quota**. RISE needs no API key for this. There are two ways in:
+
+- **Headless**: `rise mcp --scene <file>`. RISE loads the file itself. No GUI needed.
+- **GUI-attached**: `rise mcp` with no `--scene` finds a running RISE-GUI window and proxies
+  to it, so the harness edits the scene you are looking at.
+
+## 2. Quick start: Claude Code
+
+```sh
+# GUI-attached (the app's Harness access panel shows this exact command, with a copy button):
+claude mcp add -s user rise -- "/Applications/RISE-GUI.app/Contents/MacOS/rise" mcp
+# Headless, project scope:
+claude mcp add -s project rise -- /path/to/rise mcp --scene /path/to/scene.RISEscene
+```
+
+`claude mcp add [options] <name> <commandOrUrl> [args...]`; `-s/--scope` takes `local`, `user`
+or `project`; `--` separates RISE's own flags (checked with `claude mcp add --help`, 2.1.337).
+The app panel's command uses the default (local) scope; add `-s user` to make it global.
+
+- **The CLI may not be on PATH.** The Claude desktop app bundles its own at
+  `~/Library/Application Support/Claude/claude-code/<version>/<hash>/claude.app/Contents/MacOS/claude`.
+  Call it by full path, or symlink it. `which claude` finding nothing is normal.
+- **Desktop app, Code tab.** The same registration applies to sessions started in that folder.
+  MCP servers attach at **session start**: add the server, then start a new session.
+- **Approvals.** Allow the whole server as `mcp__rise`, or list explicit tool names
+  (`mcp__rise__read_document`, ...). Do not rely on prefix globs such as `mcp__rise__read_*`.
+  **Verify against current docs.**
+- Check: ask "what's in my scene?". With RISE closed you get "No RISE window is serving harness
+  access". That is the expected waiting-mode answer (section 6).
+
+The embedded CLI lives at `RISE-GUI.app/Contents/MacOS/rise`. A source build has it at
+`bin/rise`.
+
+## 3. Quick start: Codex CLI and Gemini CLI
+
+Both are **verify against current docs**; these are the shapes doc 92 plans, not tested here.
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.rise]
+command = "/Applications/RISE-GUI.app/Contents/MacOS/rise"
+args = ["mcp"]            # headless: ["mcp", "--scene", "/path/to/scene.RISEscene"]
+tool_timeout_sec = 120
+```
+
+Gemini (`settings.json`, `mcpServers`):
+
+```json
+{ "mcpServers": { "rise": {
+    "command": "/Applications/RISE-GUI.app/Contents/MacOS/rise",
+    "args": ["mcp"],
+    "timeout": 600000 } } }
+```
+
+- Gemini: `includeTools` / `excludeTools` **hide** tools; they do not approve them. `trust: true`
+  is the auto-approve switch. Do not set `trust` unless you mean it.
+- Codex: confirmations follow Codex's own approval settings.
+- Direct HTTP (advanced, any harness that speaks MCP over HTTP): see section 4.
+
+## 4. Headless vs GUI-attached
+
+| | Headless | GUI, Review |
+|---|---|---|
+| Command | `rise mcp --scene <file> [--read-only]` | `rise mcp [--pid <n>] [--match <substr>]` |
+| Whose scene | A private in-memory copy loaded from the file | The open window's document |
+| Edits | Committed at once (`--read-only` refuses them) | Staged as proposals you approve in the app |
+| Needs | Just the binary | RISE-GUI running, Settings, Harness access = Review |
+| Save | Not yet (see **Coming**) | You save in the app |
+
+Window selection: with several RISE windows serving access, `--match <substr>` matches the open
+scene path, `--pid <n>` matches the process; with neither, the newest window wins. `--pid` and
+`--match` do not combine with `--scene`.
+
+Posture per class (doc 92 section 3.2, as built):
+
+| | Headless | GUI Review | GUI Full (S9, **Coming**) |
+|---|---|---|---|
+| Authority | Owner, Commit | External, Propose | Owner, Commit |
+| Mutations | commit; `revert_to_revision` backs out | the propose-safe verbs stage, you approve; other mutators hidden | commit through the app's undo |
+| `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
+| `read_viewport` | `no_controller` | yes | yes |
+| Wait clamp | 25 s | 5 s | 5 s |
+
+Other transports (same server, different flags):
+
+```sh
+rise --agent-stdio --mcp --agent-autonomy=read|propose|commit scene.RISEscene   # default read
+rise --agent-http[=PORT] --agent-autonomy=commit scene.RISEscene
+```
+
+`--agent-http` binds `127.0.0.1` only and prints the port and a bearer token on **stderr**
+(`rise --agent-http: listening on http://127.0.0.1:<port>/mcp`, then `Bearer token: ...`).
+Every request needs `Authorization: Bearer <token>`; without it you get `401`. Claude Code takes
+it with `--transport http <url> --header "Authorization: Bearer $TOKEN"`; Codex/Gemini have URL
+plus header or bearer-env keys (**verify against current docs**). Over HTTP a long wait returns
+after 5 s; call again.
+
+## 5. Safety model
+
+- **Loopback only.** The GUI endpoint and `--agent-http` listen on `127.0.0.1`. Nothing is
+  reachable from another machine.
+- **Token and discovery record.** The app writes a private (0600) record in a 0700 directory
+  (`~/Library/Application Support/RISE/harness` on macOS; `RISE_HARNESS_DIR` overrides). It holds
+  the port and a per-start token. `rise mcp` reads it, and sends an HMAC, never the token, and
+  refuses a server that cannot prove (by `X-RISE-Proof`) that it is RISE. The token is never shown
+  in the UI or put on a command line. A process running as you can read the record: this is
+  same-user trust, not a boundary against your own account.
+- **Off vs Review.** Harness access defaults to **Off**: no endpoint, no record. **Review** lets
+  a harness read the scene and propose edits; only you approve them. Switching to **Off** is the
+  revoke: the record is removed and every harness session is dropped. (**Full control** is S9,
+  **Coming**.)
+- **Path rule (S7, landing, not yet on master).** Harness-authored outputs must land under
+  `<project>/rendered/` or `<project>/caches/`: relative paths, no `..`, no symlink escapes.
+  <!-- TODO(S7): confirm wording and the enforced extensions against the landed ProjectRootJail. -->
+- **What a harness can never do**, in any class (doc 92 section 3.2 retained list): run a shell, read or write arbitrary files,
+  load another scene in the GUI, use `ambient_light` or the frozen/deprecated chunk parameters,
+  use `>` directives, pick a rasterizer outside the allowlist, or render above 256 px / 16 spp
+  as a preview. Images go back once, as MCP image blocks, to the session that asked.
+
+## 6. Troubleshooting
+
+- **"No RISE window is serving harness access. Open RISE, then Settings -> Harness access."**
+  Waiting mode: `rise mcp` is running, but no RISE-GUI is serving. Open the app, set Harness
+  access to Review, and ask again; no harness restart is needed. If several windows exist, check
+  `--pid`/`--match`. Headless needs no GUI: use `--scene`.
+- **"the RISE session was reset (scene X); call read_document before editing".** The window
+  switched scenes (or restarted) after your last read. Edits are refused until you call
+  `read_document`. "RISE is switching scenes; retry in a moment" means the same, mid-switch.
+- **"outcome unknown: RISE did not answer this <tool> call (it may or may not have applied);
+  call read_document".** The connection dropped during a mutating call. `read_document` shows
+  whether it applied. Reads are retried automatically.
+- **"the process on RISE's port did not prove it is RISE".** Something else holds the port.
+  Nothing was applied. Check RISE is running with Harness access on.
+- **Large outputs / missing images.** `render` returns an image only if you pass
+  `imageMaxEdge` (about 192), once, as an image block. A harness that drops image blocks sees
+  only the numbers (**Coming**: an `imageFile` fallback if the matrix finds one). Long guidance is
+  not in `tools/list`: call `read_skill{name:"tool:<verb>"}`. **Coming (S4/S5)**: paged
+  `read_document`, skills as MCP resources, prompts (on master after this doc's base commit).
+- **Stderr noise.** Headless `rise mcp --scene` prints renderer log lines on stderr. stdout is
+  protocol only. Do not merge them.
+- **`RISE_MEDIA_PATH`.** Headless sessions warn `'RISE_MEDIA_PATH' is not set; some resources may
+  not load` and the preview still rendered in testing, but scenes that reference textures or models
+  need it. Set it in the harness's `env` (Claude Code: `-e RISE_MEDIA_PATH=/path/`). Proxy mode
+  (`rise mcp` with no `--scene`) does not use it.
+- **See what the harness sends.** `RISE_MCP_TRACE=1` makes each `initialize` log one line to
+  stderr: `[rise mcp trace] initialize protocolVersion=... answered=... clientInfo=...
+  capabilities=...` (never headers or tokens). Set it in the harness's `env` for the RISE process.
+- **Read-only error text.** `--read-only` refusals say "relaunch with --agent-autonomy=commit",
+  which is the `--agent-stdio` wording; for `rise mcp` it means drop `--read-only`.
+
+## 7. What you get on the wire
+
+Measured at `d3513fc69`:
+
+- `initialize` negotiates `2025-06-18` or `2025-03-26` (an unknown client version is answered
+  with the newest), returns `capabilities: {tools: {}}` (waiting mode adds `listChanged`), and an
+  `instructions` string (edit loop, posture, limits).
+- `tools/list` is compact: **37 tools, about 44 KB at Commit** (45,664 bytes headless commit;
+  `--agent-stdio` propose lists 31, since propose cannot stage headless). Every tool carries
+  `readOnlyHint` / `destructiveHint` annotations. `--read-only` still lists the edit verbs (and
+  refuses them).
+- Preview renders cap at 256 px / 16 spp; larger requests are clamped.
+
+## 8. Coming (placeholders)
+
+- **S4/S5**: paged `read_document`, skills as MCP resources, prompts. <!-- TODO: document once merged. -->
+- **S7**: project-root jail and the output-path rule enforced for every class. <!-- TODO -->
+- **S9**: Harness access = Full control (commits through the app, with undo and an activity log).
+- **S10**: `save_scene` / `new_scene` (until then headless edits are in-memory only; the file is
+  not rewritten, and `--new` / `--root` do not exist).
+- **S11**: production render jobs (`render_job_start/status/wait/cancel`).
+- **`rise mcp --print-http-config`**: planned in doc 92, not implemented; use the `--agent-http`
+  stderr banner.
+
+## 9. Smoke-test matrix (to fill in)
+
+Record the harness version, transport and result for each cell. `pass` / `fail` / `n/a`, with a
+note for anything odd.
+
+| Check | Claude Code (ver) | Codex CLI (ver) | Gemini CLI (ver) |
+|---|---|---|---|
+| Connect, headless (`--scene`) | | | |
+| Connect, GUI-attached | | | |
+| Direct HTTP | | | |
+| `initialize` trace (`RISE_MCP_TRACE=1`) | | | |
+| `tools/list` count / bytes seen | | | |
+| Image block visible after `render{imageMaxEdge}` | | | |
+| Review: stage a proposal, approve in app | | | |
+| "No RISE window" with app closed | | | |
+| Scene switch gives the reset error | | | |
+| Full control: commit and undo (S9) | | | |
+| `save_scene` (S10) | | | |
+| Render job; revoke cancels it (S11) | | | |
