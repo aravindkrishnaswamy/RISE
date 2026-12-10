@@ -2476,6 +2476,16 @@ namespace RISE
 		};
 		auto writeTemporalFrame=[&]()->bool{
 			captureTemporalFrame();
+			if(!persistence.legacyFrameExport){
+				// Version 6 without the legacy export: the host builds the native frame from
+				// `values` at this frame's rendezvous.
+				const std::uint64_t publishedFrameIndex=temporalSnapshotIndex;
+				++temporalSnapshotIndex;++values.streamedFrameCount;
+				if(persistence.temporalFrameObserver&&!persistence.temporalFrameObserver(values,publishedFrameIndex))
+					std::fprintf(stderr,"temporal frame observer failed for frame %llu (ignored)\n",
+						static_cast<unsigned long long>(publishedFrameIndex));
+				return true;
+			}
 			std::ostringstream frameName;frameName<<"frame_"<<std::setw(5)<<
 				std::setfill('0')<<temporalSnapshotIndex;
 			const std::filesystem::path framePath=persistence.temporalSnapshotDirectory/

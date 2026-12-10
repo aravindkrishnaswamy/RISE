@@ -1753,6 +1753,9 @@ namespace RISE
 Job::Job( )
 {
 	m_bIncrementalRepoint = false;   // slice 3: only the CST incremental loop sets it true (transiently)
+	// Legacy default for the fire sequence preflight policy, read once at the boundary.
+	if( const char* preflight = std::getenv("RISE_FIRE_SEQUENCE_PREFLIGHT"); preflight && std::strcmp(preflight,"all") == 0 )
+		m_fireSequencePreflight = FireSequencePreflightPolicy::AllFrames;
 	simulationGraph.reset( new Simulation::SceneSimulationGraph() );
 	InitializeContainers();
 }
@@ -10897,9 +10900,8 @@ bool Job::AddFireMediumBound(
 		"`channel_chem_ch chem_CH`, `channel_chem_c2 chem_C2` and `channel_chem_co2 chem_CO2`");
 	// Preview verifies each payload on demand. Explicit eager preflight is useful
 	// for offline audits; a preview setting cannot relax predictive admission.
-	const char* preflight = std::getenv("RISE_FIRE_SEQUENCE_PREFLIGHT");
 	if( (m_firePredictiveRequested && !manifest->PreflightPredictive(error)) ||
-		(!m_firePredictiveRequested && preflight && std::strcmp(preflight,"all")==0 &&
+		(!m_firePredictiveRequested && m_fireSequencePreflight == FireSequencePreflightPolicy::AllFrames &&
 		 !manifest->PreflightAllFrames(error)) ) {
 		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: sequence preflight: %s",error.c_str());
 		return false;

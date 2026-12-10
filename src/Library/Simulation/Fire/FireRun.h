@@ -34,7 +34,6 @@
 #include <string>
 #include <vector>
 
-#if defined(RISE_ENABLE_OPENVDB)
 namespace RISE
 {
 	namespace FireRun
@@ -128,6 +127,5 @@ namespace RISE
 	bool OwnerCostPrefixEnvironmentAccepted();
 	}
 }
-#endif
 
 #endif

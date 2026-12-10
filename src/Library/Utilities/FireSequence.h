@@ -50,10 +50,21 @@ namespace RISE
 		// mixing-capped Lee-Thring-Beer oxidation at d_p = 20 nm, soot_radiative_fraction_cap = 0.45,
 		// soot_self_absorption = 2) to the fire.methane default and hashes active soot closure
 		// lineage into FireCase::caseRecordId and sourceInputIdentity_.  Versions 1..4 stay playable.
-		constexpr const char* FireMethaneSolverVersion = "5";
+		// Version 6 (docs/SIMULATION_SOLVER_CONTRACT.md, "Fire solver version 6"): the native frame is
+		// built from the solver fields without OpenVDB (FireRun::BuildProductionTemporalGridFrame), so
+		// fire.methane bakes on every platform.  The payload bytes are those of version 5 (an OpenVDB
+		// build checks the identity on every frame); the receipt (frame.v2) names the payload's
+		// SHA-256 instead of a legacy VDB file.  Versions 1..5 stay playable with frame.v1 receipts.
+		constexpr const char* FireMethaneSolverVersion = "6";
 		inline bool FireMethaneSolverCacheVersionPlayable(const std::string& version)
-			{ return version=="1" || version=="2" || version=="3" || version=="4" || version==FireMethaneSolverVersion; }
+			{ return version=="1" || version=="2" || version=="3" || version=="4" || version=="5" ||
+				version==FireMethaneSolverVersion; }
+		//! Frame receipts: v1 (versions 1..5) names the legacy VDB frame and its SHA-256; v2
+		//! (version 6 on) carries the SHA-256 of the grid.v1 payload itself.
 		constexpr const char* FireMethaneFrameReceiptFormat = "rise.fire.methane.frame.v1";
+		constexpr const char* FireMethaneFrameReceiptFormatV2 = "rise.fire.methane.frame.v2";
+		inline bool FireMethaneSolverVersionUsesReceiptV2(const std::string& version)
+			{ return version==FireMethaneSolverVersion; }
 
 		// Opt-in premixed gas burner solver (docs/PREMIXED_BURNER_SOLVER_DESIGN.md).
 		// Uses schema_version = 2 manifests and premixed_spectral_chem_preview_v1 SPDs,

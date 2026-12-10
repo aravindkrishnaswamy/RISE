@@ -276,6 +276,17 @@ namespace RISE
 		bool FireRasterizerLastRenderCompleted( const IRasterizer* rasterizer ) const;
 
 	public:
+		//! How a preview (non-predictive) fire medium verifies its cache when it is
+		//! added: OnDemand verifies each frame payload as it is loaded; AllFrames
+		//! verifies every payload up front (offline audits).  A predictive medium
+		//! always runs the predictive preflight; no policy relaxes it.  A job
+		//! setting: it survives a scene clear.  The default comes from the legacy
+		//! RISE_FIRE_SEQUENCE_PREFLIGHT=all, read once when the Job is made.
+		enum class FireSequencePreflightPolicy { OnDemand, AllFrames };
+		void SetFireSequencePreflightPolicy( FireSequencePreflightPolicy policy ) { m_fireSequencePreflight = policy; }
+		FireSequencePreflightPolicy GetFireSequencePreflightPolicy() const { return m_fireSequencePreflight; }
+
+	public:
 		//! Snapshot of every parameter each `Set*Rasterizer` accepts.
 		//! Recorded into `rasterizerRegistry` alongside the instance
 		//! so editing a single param can re-instantiate with all the
@@ -401,6 +412,7 @@ namespace RISE
 		std::map<const IFunction1D*, std::vector<unsigned char> >
 											fireFunction1DDefinitionRecords;
 		bool										m_firePredictiveRequested = false;
+		FireSequencePreflightPolicy					m_fireSequencePreflight = FireSequencePreflightPolicy::OnDemand;
 		std::string FinalizeFireAuthoredConfigDigest(
 			const IMedium& medium,
 			const std::vector<unsigned char>& authoredParameterRecord,

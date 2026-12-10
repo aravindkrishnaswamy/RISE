@@ -452,17 +452,23 @@ bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::C
 		frame.index=d.firstIndex+static_cast<std::int64_t>(k);
 		candidate.frames_.push_back(frame);
 	}
+	// frame.v1 (versions 1..5) names the legacy VDB frame's SHA-256; frame.v2 (version 6)
+	// the grid.v1 payload's, which must be the entry's own digest.
+	const bool receiptV2=FireMethaneSolverVersionUsesReceiptV2(d.producerVersion);
+	const char* const receiptFormat=receiptV2?FireMethaneFrameReceiptFormatV2:FireMethaneFrameReceiptFormat;
+	const char* const digestKey=receiptV2?"grid_sha256":"legacy_sha256";
 	for(const auto& e:snap->Entries()){
 		Value receipt;
-		const Value *format=nullptr,*legacy=nullptr;
+		const Value *format=nullptr,*frameDigest=nullptr;
 		const auto offset=static_cast<std::uint64_t>(e.index)-static_cast<std::uint64_t>(d.firstIndex);
 		if(e.output!=volume || offset>=d.count || !RISECBOR64::DecodeCanonical(e.receipt,receipt,&error) ||
 			receipt.GetType()!=Value::Map || !(format=receipt.Find("format")) || format->GetType()!=Value::Text ||
-			format->GetText()!=FireMethaneFrameReceiptFormat || !(legacy=receipt.Find("legacy_sha256")) ||
-			legacy->GetType()!=Value::Text || legacy->GetText().size()!=64 ||
-			legacy->GetText().find_first_not_of("0123456789abcdef")!=std::string::npos)
+			format->GetText()!=receiptFormat || !(frameDigest=receipt.Find(digestKey)) ||
+			frameDigest->GetType()!=Value::Text || frameDigest->GetText().size()!=64 ||
+			frameDigest->GetText().find_first_not_of("0123456789abcdef")!=std::string::npos ||
+			(receiptV2 && frameDigest->GetText()!=e.digest))
 			return Fail(error,"fire solver cache frame receipt is invalid");
-		candidate.frames_[static_cast<std::size_t>(offset)].sha256=legacy->GetText();
+		candidate.frames_[static_cast<std::size_t>(offset)].sha256=frameDigest->GetText();
 	}
 	candidate.frameTemplate_=false;
 	candidate.valid_=true;

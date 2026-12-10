@@ -6,11 +6,15 @@
 //  Registered as "fire.methane".  The solver runs the production temporal
 //  capstone's driver (FireRun.h) on its own thread and hands control across
 //  at every published frame: Advance returns once the frame is in the sink,
-//  with the driver blocked inside its accepted-step rendezvous.  The legacy
-//  run directory (VDB frames, sealed sequence manifest, budgets, summary) is
-//  written as before into the side-output directory "legacy" of the cache;
-//  each native frame is that VDB converted by the legacy importer's own code
-//  path, so fire_medium reads the cache directly.  Checkpoint/Restore carry
+//  with the driver blocked inside its accepted-step rendezvous.  Since
+//  version 6 each native grid.v1 frame is built from the parked driver's
+//  fields without OpenVDB (FireRun::BuildProductionTemporalGridFrame), so the
+//  solver runs on every platform (Metal, or the CPU backend).  A build with
+//  OpenVDB still writes the legacy run directory (VDB frames, sealed sequence
+//  manifest, summary) into the cache's side-output directory "legacy" and
+//  checks that each native frame equals its VDB's import bit for bit;
+//  without OpenVDB that directory holds the launch receipt, budgets and
+//  checkpoints only.  fire_medium reads the cache directly.  Checkpoint/Restore carry
 //  the driver's own checkpoint bytes plus the run values its format omits,
 //  and a restored run continues the same window exactly (frame numbering,
 //  frame clock, statistics, manifests).

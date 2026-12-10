@@ -122,15 +122,15 @@ bool CheckMissingRecords(std::string& error)
 	return true;
 }
 
-// Solver version 5 (docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md, docs/SIMULATION_SOLVER_CONTRACT.md):
-// a cache written by fire.methane versions 1, 2, 3 and 4 passes playback's version gate (it is
-// stale for baking only, through the key); any other version is refused there.  The fixture has
+// Solver version 6 (docs/SIMULATION_SOLVER_CONTRACT.md, "Fire solver version 6"): a cache
+// written by fire.methane versions 1 to 5 passes playback's version gate (it is stale for baking
+// only, through the key); any other version is refused there.  The fixture has
 // no frame template, so an admitted version stops at the physical-record check, after the gate.
 bool CheckSolverCacheVersions(std::string& error)
 {
-	const std::string versions[]={"1","2","3","4","5",Implementation::FireMethaneSolverVersion,"0","6"};
+	const std::string versions[]={"1","2","3","4","5","6",Implementation::FireMethaneSolverVersion,"0","7"};
 	for(const std::string& v:versions){
-		const bool playable=v=="1"||v=="2"||v=="3"||v=="4"||v=="5";
+		const bool playable=v=="1"||v=="2"||v=="3"||v=="4"||v=="5"||v=="6";
 		if(Implementation::FireMethaneSolverCacheVersionPlayable(v)!=playable){
 			error="fire solver cache version "+v+" has the wrong playability";return false;
 		}
@@ -161,7 +161,7 @@ bool CheckSolverCacheVersions(std::string& error)
 			return false;
 		}
 	}
-	std::cout<<"Fire solver caches of versions 1, 2, 3, 4 and 5 pass playback's version gate; 0 and 6 are refused\n";
+	std::cout<<"Fire solver caches of versions 1 to 6 pass playback's version gate; 0 and 7 are refused\n";
 	return true;
 }
 }

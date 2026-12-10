@@ -200,6 +200,12 @@ namespace RISE
 		//! serialize the state through FireRunStepRendezvous::checkpoint.  A
 		//! false return abandons the run (solver_failure, no further output).
 		std::function<bool(const FireRunStepRendezvous&)> acceptedStepRendezvous;
+		//! Fire solver version 6: false publishes each temporal frame without
+		//! the legacy OpenVDB file and its .time record (the frame fields are in
+		//! FireRunStepRendezvous::values at the frame's rendezvous, and the
+		//! frame observer still runs).  True is the historical export; it needs
+		//! a build with OpenVDB (LegacyFrameExportAvailable).
+		bool legacyFrameExport=true;
 		//! General resume: continue a same-build checkpoint of this case (written
 		//! through FireRunStepRendezvous::checkpoint and loaded from
 		//! generalResumeCheckpointPath) to the end of the same run, exactly as

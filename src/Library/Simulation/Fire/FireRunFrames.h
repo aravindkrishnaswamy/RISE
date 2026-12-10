@@ -19,6 +19,8 @@
 
 #include "FireRunCheckpoint.h"
 #include "../../Utilities/FireCase.h"
+#include "../../Utilities/FireSequence.h"
+#include "../SimulationGrid.h"
 #include <array>
 #include <cstdint>
 #include <filesystem>
@@ -80,6 +82,29 @@ namespace RISE
 	bool WriteProductionTemporalFrame(const std::filesystem::path& path,
 		const SolverFrameValues& values);
 #endif
+
+	//! True when this build can write legacy OpenVDB frames (and so the legacy
+	//! run directory and its sealed sequence manifest).
+	constexpr bool LegacyFrameExportAvailable()
+	{
+#if defined(RISE_ENABLE_OPENVDB)
+		return true;
+#else
+		return false;
+#endif
+	}
+
+	//! Fire solver version 6: the native grid.v1 frame of a production temporal
+	//! frame, built from the solver fields without OpenVDB.  Values and block
+	//! layout are exactly what importing the legacy frame produces
+	//! (WriteProductionTemporalFrame, then FireSequenceManifest::LoadVDBFileGrid):
+	//! one block per 8^3 OpenVDB leaf clipped to the written voxels (velocity at
+	//! its +1 halo offset), every voxel active, blocks in origin order, channels
+	//! sorted by name.  `channels` are the sequence record's descriptors; the
+	//! solver fields must cover them (condensed only when declared).
+	bool BuildProductionTemporalGridFrame(const SolverFrameValues& values,
+		const std::vector<Implementation::FireSequenceChannelDescriptor>& channels,
+		Simulation::GridFrame& frame,std::string& error);
 
 	const RISECBOR64::Bytes& ProductionBurnerPolicyBytes();
 	const std::string& ProductionBurnerPolicyId();

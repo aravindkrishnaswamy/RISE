@@ -15,6 +15,7 @@
 #include "FireRunHostMemory.h"
 #include "../../Utilities/FireCase.h"
 #include "../../Utilities/FireFastMode.h"
+#include "../../Utilities/FireProductionAdvection.h"
 #include "../../Utilities/FireProductionTransport.h"
 #include "../../Utilities/FireSimulationRecords.h"
 #include "../../Utilities/RISECBOR64.h"
@@ -50,22 +51,16 @@ namespace RISE
 			return text&&std::strcmp(text,value)==0;
 		}
 
-		// Runs body(begin,end) over [0,count) in `workers` contiguous slices; every
+		// Runs body(begin,end) over [0,count) in at most `workers` contiguous slices of at
+		// least 4096 indices on the persistent fire CPU pool (FireProductionCPUParallelFor:
+		// no thread is created per call; a call from inside a slice runs serially). Every
 		// slice writes disjoint outputs, so the result does not depend on `workers`.
 		template<class Body>
 		void ParallelSlices(const std::size_t count,const unsigned int workers,const Body& body)
 		{
-			const unsigned int threads=static_cast<unsigned int>(std::max<std::size_t>(1u,
-				std::min<std::size_t>(workers==0u?1u:workers,count/4096u+1u)));
-			if(threads<=1u){body(std::size_t(0),count);return;}
-			std::vector<std::thread> pool;pool.reserve(threads-1u);
-			const std::size_t slice=(count+threads-1u)/threads;
-			for(unsigned int t=1u;t<threads;++t){
-				const std::size_t begin=std::min(count,t*slice),end=std::min(count,begin+slice);
-				pool.emplace_back([&body,begin,end](){body(begin,end);});
-			}
-			body(std::size_t(0),std::min(count,slice));
-			for(std::thread& thread:pool)thread.join();
+			const FireProductionCPUParallelScope scope(workers==0u?1u:workers);
+			FireProductionCPUParallelFor(count,[&body](const std::size_t begin,const std::size_t end){
+				body(begin,end);},4096u);
 		}
 
 		// The resident transport authority on the CPU: Vreman eddy viscosity and the

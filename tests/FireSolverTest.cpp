@@ -13,12 +13,18 @@
 //                  wrote, decodes to the same voxels, and fire_medium's
 //                  reader plays the cache directly; the fire checkpoint codec
 //                  writes the same bytes in memory as on disk
-//   stop/resume    --stop-after-frames, then SIGINT between frames, then
-//                  resume: sealed cache, legacy frames and final fire
-//                  checkpoint identical to the uninterrupted bake
+//   stop/resume    --stop-after-frames, then a stop between frames (SIGINT on
+//                  POSIX, the rise-sim stop file on Windows), then resume:
+//                  sealed cache, legacy frames and final fire checkpoint
+//                  identical to the uninterrupted bake
 //   extended       (RISE_TEST_EXTENDED=1 or --extended) legacy frames
 //                  byte-identical to the pre-existing capstone path for the
 //                  same window; fast mode bakes and resumes
+//
+// Version 6: the native frames are built without OpenVDB, so the bakes run on
+// every platform -- on Metal where it exists, otherwise on the experimental CPU
+// backend (parameter backend "cpu").  The legacy-export checks (VDB frames,
+// sealed sequence manifest, capstone identity) need a build with OpenVDB.
 //
 // Every fire run and every configuration runs in a child process: the fire
 // library keeps process-wide state (one fire solver per process).
@@ -30,9 +36,8 @@
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "../src/Library/Simulation/Fire/FireRun.h"
-#endif
+#include "TestChildProcess.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
@@ -49,13 +54,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if !defined(_WIN32)
-#include <csignal>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char** environ;
-#endif
 
 namespace {
 using namespace RISE;
@@ -76,7 +74,6 @@ Bytes ReadAll(const fs::path& path)
 	return Bytes(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-#if !defined(_WIN32) && defined(RISE_ENABLE_OPENVDB)
 std::string ReadText(const fs::path& path)
 {
 	const auto b = ReadAll(path);
@@ -94,8 +91,6 @@ void WriteText(const fs::path& path, const std::string& text)
 	std::ofstream f(path, std::ios::binary | std::ios::trunc);
 	f << text;
 }
-
-#endif
 
 // ---------------------------------------------------------------- children
 
@@ -179,52 +174,22 @@ int CapstoneChild(const char* directory)
 }
 #endif
 
-#if !defined(_WIN32) && defined(RISE_ENABLE_OPENVDB)
 constexpr std::size_t budget = std::size_t(512) << 20;
 fs::path self;
+// Parameters every bake adds: the CPU backend where there is no Metal (JSON members).
+std::string bakeBackend;
 
 // Spawns this program with arguments; the child gets the parent's environment
 // without any RISE_FIRE_* / RISE_R27* variable, plus `extra`; output to `log`.
-pid_t Spawn(const std::vector<std::string>& args, const std::vector<std::string>& extra, const fs::path& log)
+TestSupport::ChildProcess Spawn(const std::vector<std::string>& args, const std::vector<std::string>& extra,
+	const fs::path& log)
 {
-	std::vector<std::string> env;
-	for (char** e = environ; *e; ++e) {
-		const std::string s = *e;
-		if (s.rfind("RISE_FIRE_", 0) == 0 || s.rfind("RISE_R27", 0) == 0) continue;
-		env.push_back(s);
-	}
-	for (const auto& e : extra) env.push_back(e);
-	std::vector<std::string> argv{self.string()};
-	argv.insert(argv.end(), args.begin(), args.end());
-	std::vector<char*> a, p;
-	for (auto& s : argv) a.push_back(&s[0]);
-	a.push_back(nullptr);
-	for (auto& s : env) p.push_back(&s[0]);
-	p.push_back(nullptr);
-	std::cout.flush(); std::cerr.flush();
-	const pid_t child = ::fork();
-	if (child == 0) {
-		const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		if (fd >= 0) { ::dup2(fd, 1); ::dup2(fd, 2); }
-		::execve(a[0], a.data(), p.data());
-		::_exit(127);
-	}
-	return child;
-}
-
-int Wait(pid_t child)
-{
-	int status = 0;
-	while (::waitpid(child, &status, 0) < 0) if (errno != EINTR) return -1;
-	if (WIFEXITED(status)) return WEXITSTATUS(status);
-	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-	return -1;
+	return TestSupport::SpawnChild(self, args, {"RISE_FIRE_", "RISE_R27"}, extra, log);
 }
 
 int Run(const std::vector<std::string>& args, const std::vector<std::string>& extra, const fs::path& log)
 {
-	const pid_t child = Spawn(args, extra, log);
-	return child > 0 ? Wait(child) : -1;
+	return TestSupport::WaitChild(Spawn(args, extra, log));
 }
 
 // ---------------------------------------------------------------- configuration
@@ -246,6 +211,8 @@ Configured Configure(const fs::path& root, const V::Members& parameters, const s
 	std::istringstream lines(c.output);
 	std::string line;
 	while (std::getline(lines, line)) {
+		// The child's stdout is a text stream: on Windows its lines end in "\r\n".
+		if (!line.empty() && line.back() == '\r') line.pop_back();
 		if (line.rfind("KEY ", 0) == 0) c.key = line.substr(4);
 		if (line.rfind("EFFECTIVE ", 0) == 0) c.effective = line.substr(10);
 	}
@@ -304,7 +271,9 @@ void Configuration(const fs::path& root, bool metal)
 		if (c.against == &woodBase) m.emplace_back("fuel", V::String("wood"));
 		const auto changed = Configure(root, m);
 		Check(changed.code == 0 && changed.key.size() == 64 && changed.key != c.against->key &&
-			changed.key != base.key, std::string("cache key changes with ") + c.name, changed.output);
+			changed.key != base.key, std::string("cache key changes with ") + c.name,
+			"code " + std::to_string(changed.code) + " key '" + changed.key + "' against '" + c.against->key +
+			"' base '" + base.key + "'\n" + changed.output);
 		covered.insert(c.name);
 	}
 	bool all = true;
@@ -435,27 +404,38 @@ void Configuration(const fs::path& root, bool metal)
 		const ParameterSchema& schema = FireParameterSchema();
 		auto completeKey = [&](const V::Members& authored, std::string& keyOut, std::string& errOut) {
 			V completed;
-			return schema.completeParameters(V::MapValue(authored), completed, errOut) &&
-				MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut);
+			keyOut.clear();
+			errOut.clear();
+			if (!schema.completeParameters(V::MapValue(authored), completed, errOut)) {
+				errOut = "Complete refused: " + errOut;
+				return false;
+			}
+			if (!MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut)) {
+				errOut = "MakeCacheKey refused: " + errOut;
+				return false;
+			}
+			return true;
 		};
-		std::string kNist, kOff, kWood, kWoodOff, err;
-		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
-			{"heat_release_rate_kw", V::Float(34.4)}}), kNist, err) && kNist == propaneNist37.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane", err + " " + kNist);
-		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
-			{"heat_release_rate_kw", V::Float(34.4)}, {"soot_lsp_prefactor", V::String("off")}}), kOff, err) &&
-			kOff == propaneSootOff.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off",
-			err + " " + kOff);
-		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
-			{"heat_release_rate_kw", V::Float(50.0)}}), kWood, err) && kWood == woodCampfire.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for 0.40 m / 50 kW wood campfire",
-			err + " " + kWood);
-		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
-			{"heat_release_rate_kw", V::Float(50.0)}, {"soot_lsp_prefactor", V::String("off")}}), kWoodOff, err) &&
-			kWoodOff == woodSootOff.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for wood with soot_lsp_prefactor off",
-			err + " " + kWoodOff);
+		std::string err;
+		// The key is computed before Check: its detail string must not be built (MSVC
+		// evaluates arguments right to left) before the comparison it reports on.
+		const auto parity = [&](const V::Members& authored, const Configured& configured, const char* what) {
+			std::string key, why;
+			const bool same = completeKey(authored, key, why) && key == configured.key;
+			Check(same, what, why + " complete '" + key + "' configure '" + configured.key + "'");
+		};
+		parity(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}}), propaneNist37,
+			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane");
+		parity(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}, {"soot_lsp_prefactor", V::String("off")}}), propaneSootOff,
+			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off");
+		parity(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}}), woodCampfire,
+			"FireParameterSchema::Complete produces the exact Configure cache key for 0.40 m / 50 kW wood campfire");
+		parity(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}, {"soot_lsp_prefactor", V::String("off")}}), woodSootOff,
+			"FireParameterSchema::Complete produces the exact Configure cache key for wood with soot_lsp_prefactor off");
 		std::string kBad;
 		Check(!completeKey(Window({{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)},
 			{"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
@@ -645,33 +625,39 @@ std::size_t Lines(const fs::path& file)
 	return static_cast<std::size_t>(std::count(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>(), '\n'));
 }
 
-// Stops a resume with SIGINT once it has accepted `steps` more steps.
+// Stops a resume (SIGINT, or the stop file on Windows) once it has accepted `steps` more steps.
 int ResumeWithInterrupt(const fs::path& cache, std::size_t steps, const fs::path& log, std::size_t& stoppedAt,
 	const std::vector<std::string>& env = {})
 {
 	const auto trajectory = cache/"legacy"/"budgets"/"maximum_velocity_trajectory.csv";
 	const std::size_t before = Lines(trajectory);
-	const pid_t child = Spawn({"--worker", "resume", cache.string()}, env, log);
-	if (child <= 0) return -1;
+	const auto child = Spawn({"--worker", "resume", cache.string()}, env, log);
+	if (child == TestSupport::NoChildProcess()) return -1;
 	stoppedAt = 0;
 	for (int i = 0; i < 6000; ++i) {
-		int status = 0;
-		if (::waitpid(child, &status, WNOHANG) == child)
-			return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+		int code = 0;
+		if (TestSupport::PollChild(child, code)) return code;
 		const auto now = Lines(trajectory);
-		if (now >= before + steps) { stoppedAt = now - 1; ::kill(child, SIGINT); break; }
+		if (now >= before + steps) {
+			stoppedAt = now - 1;
+			TestSupport::InterruptWorkerChild(child, cache, kWorkerStopFileName);
+			break;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	}
-	return Wait(child);
+	return TestSupport::WaitChild(child);
 }
 
+#if defined(RISE_ENABLE_OPENVDB)
+// Version 6: the native frame's identity is its grid payload digest, the legacy frame's its VDB
+// file digest; the voxels must agree bit for bit.
 bool CheckFrame(const Implementation::FireSequenceManifest& original, const Implementation::FireSequenceManifest& native,
 	std::int64_t index, std::string& error)
 {
 	Implementation::FireSequencePreparedFrame a, b;
 	if (!original.LoadFrame(index, a, error) || !native.LoadFrame(index, b, error)) return false;
 	if (!b.available || a.channels.size() != b.channels.size() || a.frameIndex != b.frameIndex ||
-		a.wholeFileSha256 != b.wholeFileSha256) { error = "frame identity mismatch"; return false; }
+		b.wholeFileSha256.size() != 64) { error = "frame identity mismatch"; return false; }
 	for (const auto& item : a.channels) {
 		const auto found = b.channels.find(item.first);
 		if (found == b.channels.end()) { error = "missing channel " + item.first; return false; }
@@ -683,6 +669,7 @@ bool CheckFrame(const Implementation::FireSequenceManifest& original, const Impl
 	}
 	return true;
 }
+#endif
 
 // The bake's native cache against its own legacy export.
 void CheckBake(const fs::path& root, const fs::path& cache)
@@ -691,11 +678,50 @@ void CheckBake(const fs::path& root, const fs::path& cache)
 	CacheSnapshot snap;
 	std::string error;
 	Check(CacheSnapshot::Open(cache, budget, snap, error) && snap.Complete() && snap.Description().producer == "fire.methane" &&
+		snap.Description().producerVersion == Implementation::FireMethaneSolverVersion &&
 		snap.Description().count == 2 && snap.Entries().size() == 2 && snap.Description().fidelity == "preview",
-		"rise-sim seals a two-frame preview cache produced by fire.methane", error);
-	Check(!fs::exists(cache/"rise-sim.checkpoint") && fs::is_regular_file(legacy/"sequence_manifest.rise-fire.cbor") &&
-		fs::is_regular_file(legacy/"frames"/"frame_00001.vdb") && fs::is_regular_file(legacy/"production_final.checkpoint"),
-		"the legacy run directory is sealed beside the cache with frames and a final checkpoint");
+		"rise-sim seals a two-frame preview cache produced by fire.methane (version 6)", error);
+
+	// Version 6 frames: the receipt names the payload's own digest, the payload decodes, and
+	// every voxel of every declared channel is present and finite.
+	bool receipts = snap.Entries().size() == 2;
+	for (const auto& e : snap.Entries()) {
+		V receipt;
+		std::shared_ptr<const Bytes> payload;
+		GridFrame grid;
+		const V* format = nullptr; const V* digest = nullptr;
+		receipts = receipts && RISECBOR64::DecodeCanonical(e.receipt, receipt, &error) && receipt.GetType() == V::Map &&
+			(format = receipt.Find("format")) && format->GetType() == V::Text &&
+			format->GetText() == Implementation::FireMethaneFrameReceiptFormatV2 &&
+			(digest = receipt.Find("grid_sha256")) && digest->GetType() == V::Text && digest->GetText() == e.digest &&
+			!receipt.Find("legacy_sha256") &&
+			snap.Read(e.index, "volume", budget, payload, error) == FrameStatus::Ready &&
+			RISECBOR64::SHA256Hex(*payload) == e.digest && DecodeGrid(*payload, budget, grid, error);
+		for (const auto& channel : grid.channels) {
+			std::size_t cells = 0;
+			for (const auto& block : channel.blocks) {
+				receipts = receipts && !block.constant && block.values.size() ==
+					std::size_t(block.dimensions[0])*block.dimensions[1]*block.dimensions[2]*channel.components;
+				cells += block.values.size()/channel.components;
+				for (std::uint32_t bits : block.values) {
+					float value;
+					std::memcpy(&value, &bits, 4);
+					receipts = receipts && std::isfinite(value);
+				}
+			}
+			const std::size_t halo = channel.name == "velocity" ? 2u : 0u;
+			receipts = receipts && cells == std::size_t(channel.dimensions[0]-halo)*(channel.dimensions[1]-halo)*
+				(channel.dimensions[2]-halo);
+		}
+	}
+	Check(receipts, "version-6 frame receipts carry the grid payload digest; every solver voxel is stored and finite",
+		error);
+	Check(!fs::exists(cache/"rise-sim.checkpoint") && fs::is_regular_file(legacy/"production_final.checkpoint"),
+		"the run directory beside the cache holds the final fire checkpoint");
+
+#if defined(RISE_ENABLE_OPENVDB)
+	Check(fs::is_regular_file(legacy/"sequence_manifest.rise-fire.cbor") && fs::is_regular_file(legacy/"frames"/"frame_00001.vdb"),
+		"the legacy run directory is sealed beside the cache with frames");
 
 	// Native frames: byte-identical to importing the sealed legacy sequence.
 	const auto imported = root/"import";
@@ -722,15 +748,35 @@ void CheckBake(const fs::path& root, const fs::path& cache)
 		native.SourceQualification() == "preview_only" && native.PreflightAllFrames(error);
 	for (const auto& f : original.Frames()) playable = playable && CheckFrame(original, native, f.index, error);
 	Check(playable, "fire_medium loads the native cache; every voxel equals the legacy frame bit for bit", error);
+#else
+	Check(!fs::exists(legacy/"frames"/"frame_00000.vdb") && !fs::exists(legacy/"sequence_manifest.rise-fire.cbor"),
+		"a build without OpenVDB writes no legacy frames or sequence manifest");
+#endif
 
-#if defined(RISE_ENABLE_OPENVDB)
+	// fire_medium's reader plays the version-6 cache directly.
+	{
+		Implementation::FireSequenceManifest native;
+		bool playable = native.LoadPlaybackFile((cache/"manifest.cbor").string(), error) && native.IsValid() &&
+			native.IsComplete() && native.IsNativeCache() && native.SourceQualification() == "preview_only" &&
+			native.Frames().size() == 2 && native.PreflightAllFrames(error);
+		for (const auto& f : native.Frames()) {
+			Implementation::FireSequencePreparedFrame frame;
+			playable = playable && native.LoadFrame(f.index, frame, error) && frame.available &&
+				frame.channels.size() == native.Channels().size() && f.sha256 == snap.Entries()[
+					static_cast<std::size_t>(f.index - snap.Description().firstIndex)].digest;
+		}
+		Check(playable, "fire_medium loads every frame of the version-6 cache; frame identities are the payload digests",
+			error);
+	}
+
 	// The in-memory checkpoint codec writes the bytes the file writer wrote.
+	{
 	FireRun::MethaneRunCheckpoint state;
 	Bytes memory;
 	Check(FireRun::LoadMethaneRunCheckpoint(legacy/"production_final.checkpoint", state, error) &&
 		FireRun::SerializeMethaneRunCheckpoint(state, memory, error) && memory == ReadAll(legacy/"production_final.checkpoint"),
 		"SerializeMethaneRunCheckpoint equals the checkpoint file byte for byte", error);
-#endif
+	}
 }
 
 // The bound is one binary64 ULP below the third nominal output. The binary32
@@ -743,7 +789,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 		std::string error;
 		const auto edgeCache = root/(std::string("clock-") + edge.label);
 		const auto log = root/(std::string("clock-") + edge.label + ".log");
-		WriteText(parameters, std::string("{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":") + edge.end + "}");
+		WriteText(parameters, std::string("{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":") + edge.end + bakeBackend + "}");
 		const int edgeCode = Bake(parameters, edgeCache, log);
 		CacheSnapshot edgeSnapshot;
 		bool correct = edgeCode == WorkerFinished && CacheSnapshot::Open(edgeCache, budget, edgeSnapshot, error) &&
@@ -759,7 +805,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 	// The full boundary study is five tier-6 bakes (about 5 minutes); the fast tier keeps the
 	// shortest zero-origin window, which still publishes and checks the time-zero frame.
 	if (!extended) { window(WindowCase{"early", "0.03", 1}); return; }
-	WriteText(parameters, "{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":0.12499999999999999}");
+	WriteText(parameters, "{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":0.12499999999999999" + bakeBackend + "}");
 	const auto cache = root/"clock", resumed = root/"clock-resumed";
 	const int code = Bake(parameters, cache, root/"clock.log");
 	Check(code == WorkerFinished, "zero-origin bake ends just before the third scheduled frame", ReadText(root/"clock.log"));
@@ -782,13 +828,11 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 				[expected](double value) { return value == expected; });
 	}
 	Check(ambient, "all initial voxels are 300 K gas at rest with zero heat release and soot", error);
-#if defined(RISE_ENABLE_OPENVDB)
 	FireRun::MethaneRunCheckpoint finalState;
 	Check(FireRun::LoadMethaneRunCheckpoint(cache/"legacy"/"production_final.checkpoint", finalState, error) &&
 		finalState.simulationTimeS >= std::nextafter(0.125, 0.0) &&
 		finalState.simulationTimeS <= std::nextafter(0.125f, 1.0f),
 		"the final state reaches the requested window end within binary32 event rounding", error);
-#endif
 	const int stopped = Bake(parameters, resumed, root/"clock-stop.log", {"--stop-after-frames", "1"});
 	Check(stopped == WorkerStopped, "checkpoint immediately after the initial frame", ReadText(root/"clock-stop.log"));
 	if (stopped != WorkerStopped) return;
@@ -805,7 +849,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 void BakeAndResume(const fs::path& root, bool extended)
 {
 	const auto parameters = root/"window.json";
-	WriteText(parameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13}");
+	WriteText(parameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13" + bakeBackend + "}");
 	const auto reference = root/"uninterrupted";
 	auto t0 = std::chrono::steady_clock::now();
 	const int baked = Bake(parameters, reference, root/"bake.log", {"--checkpoint-seconds", "0"});
@@ -835,8 +879,10 @@ void BakeAndResume(const fs::path& root, bool extended)
 		<< " s\n";
 	Check(Sealed(resumed) == Sealed(reference) && Sealed(reference).size() == 3,
 		"stop and resume seal a native cache byte-identical to the uninterrupted bake");
+#if defined(RISE_ENABLE_OPENVDB)
 	Check(LegacyFrames(resumed/"legacy") == LegacyFrames(reference/"legacy"),
 		"stop and resume write legacy frames, frame times and manifest byte-identical to the uninterrupted bake");
+#endif
 	const auto a = NormalizedCheckpoint(reference/"legacy"/"production_final.checkpoint");
 	const auto b = NormalizedCheckpoint(resumed/"legacy"/"production_final.checkpoint");
 	Check(!a.empty() && a == b, "the final fire checkpoint equals the uninterrupted run's (producer id normalized)");
@@ -861,7 +907,8 @@ void BakeAndResume(const fs::path& root, bool extended)
 
 	// Fast mode through the same path.
 	const auto fastParameters = root/"fast.json";
-	WriteText(fastParameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13, \"mode\": \"fast\"}");
+	WriteText(fastParameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13, \"mode\": \"fast\"" +
+		bakeBackend + "}");
 	const auto fastA = root/"fast-uninterrupted", fastB = root/"fast-resumed";
 	Check(Bake(fastParameters, fastA, root/"fast_bake.log") == WorkerFinished, "fast mode bakes", ReadText(root/"fast_bake.log"));
 	Check(Bake(fastParameters, fastB, root/"fast_stop.log", {"--stop-after-frames", "1"}) == WorkerStopped &&
@@ -896,7 +943,6 @@ void BakeAndResume(const fs::path& root, bool extended)
 		"differs from the uninterrupted fast bake") << ", largest relative field difference " << worst << "\n";
 	Check(comparable, "fast-mode resumed frames are comparable with the uninterrupted fast bake", error);
 }
-#endif
 } // namespace
 
 int main(int argc, char** argv)
@@ -908,17 +954,6 @@ int main(int argc, char** argv)
 #if defined(RISE_ENABLE_OPENVDB)
 	if (argc == 3 && std::strcmp(argv[1], "--capstone-child") == 0) return CapstoneChild(argv[2]);
 #endif
-#if defined(_WIN32) || !defined(RISE_ENABLE_OPENVDB)
-	std::string error;
-	Check(RegisterFireSolver(error), "the fire solver registers on every build", error);
-	auto solver = CreateSolver("fire.methane", error);
-	SolverDescription d;
-	NoSceneInputs inputs;
-	Check(solver && !solver->Configure(V::MapValue({}), inputs, d, error) && error.find("OpenVDB") != std::string::npos,
-		"without OpenVDB the fire solver refuses with a clear error", error);
-	std::cout << "SKIP: fire runs need macOS with OpenVDB and Metal\n";
-	return failures ? 1 : 0;
-#else
 	self = fs::absolute(argv[0]);
 	const bool extended = (argc == 2 && std::strcmp(argv[1], "--extended") == 0) ||
 		(std::getenv("RISE_TEST_EXTENDED") && std::strcmp(std::getenv("RISE_TEST_EXTENDED"), "1") == 0);
@@ -928,11 +963,18 @@ int main(int argc, char** argv)
 	try {
 		fs::create_directories(root);
 		Configuration(root, capability.available);
-		if (capability.available) {
-			CheckFrameClockBoundaries(root, extended);
-			BakeAndResume(root, extended);
+		if (argc == 2 && std::strcmp(argv[1], "--configuration-only") == 0) {
+			std::cout << "configuration only: bakes skipped\n";
+			if (!failures) fs::remove_all(root);
+			return failures ? 1 : 0;
 		}
-		else std::cout << "SKIP: fire bakes need a Metal device (" << capability.structuredError << ")\n";
+		// Version 6 bakes without OpenVDB: on Metal where it exists, otherwise on the CPU backend.
+		if (!capability.available) {
+			bakeBackend = ", \"backend\": \"cpu\"";
+			std::cout << "bakes run on the CPU backend (no Metal device: " << capability.structuredError << ")\n";
+		}
+		CheckFrameClockBoundaries(root, extended);
+		BakeAndResume(root, extended);
 	} catch (const std::exception& e) {
 		++failures;
 		std::cerr << "exception: " << e.what() << "\n";
@@ -943,5 +985,4 @@ int main(int argc, char** argv)
 	if (failures) { std::cerr << failures << " fire solver check(s) failed\n"; return 1; }
 	std::cout << "Fire solver checks passed\n";
 	return 0;
-#endif
 }

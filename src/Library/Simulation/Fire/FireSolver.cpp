@@ -16,11 +16,9 @@
 #include "../../Utilities/FireProductionCompute.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireSimulationRecords.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "FireRun.h"
 #include "FireParameterSchema.h"   // M5c: FireEstimateCapabilities
 #include "FireCPUBackend.h"        // M8b
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +36,9 @@
 #include <mutex>
 #include <sstream>
 #include <system_error>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -193,10 +193,8 @@ const std::vector<OptionSpec>& Options()
 }
 constexpr const char* fastModeEnvironment = "RISE_FIRE_FAST_MODE";
 
-#if defined(RISE_ENABLE_OPENVDB)
 // M8b: how Configure hands the backend to the fire library (FireRun::FireCPUBackendRequested).
 // Not a legacy default: Configure writes it from the parameter and never reads it.
-// (Inside the OpenVDB block, its only user, so a build without OpenVDB has no unused constant.)
 constexpr const char* backendEnvironment = "RISE_FIRE_BACKEND";
 using namespace RISE::FireRun;
 
@@ -206,8 +204,8 @@ std::string CPUBackendDetail()
 	return "experimental (M8): the r190 projected-Heun CPU owner with the r264 centred momentum carrier, "
 		"selected by parameter backend \"cpu\"; deterministic at any RISE_FIRE_WORKERS count; agrees with Metal "
 		"to binary32 rounding over the first steps of a coarse case (not bit-identical; trajectories decorrelate "
-		"later); refuses the Metal-only opt-in operators; built and tested on macOS with and without Metal, "
-		"Windows and Android not compiled";
+		"later); refuses the Metal-only opt-in operators; built and tested on macOS with and without Metal "
+		"and on Windows (no Metal, no OpenVDB)";
 }
 
 constexpr char legacyName[] = "legacy";
@@ -477,7 +475,17 @@ void RemoveWithSidecar(const fs::path& path)
 	fs::remove(path.string()+".payload-v2.json",ec);
 }
 
-#if !defined(_WIN32)
+// The driver thread's entry.  The driver keeps large frames on its stack, so
+// the thread gets main-thread room (256 MiB) on every platform.
+constexpr std::size_t driverStackBytes=std::size_t(256)<<20;
+#if defined(_WIN32)
+unsigned __stdcall FireSolverThreadEntry(void* argument)
+{
+	auto* body=static_cast<std::function<void()>*>(argument);
+	(*body)();
+	return 0u;
+}
+#else
 extern "C" void* FireSolverThreadEntry(void* argument)
 {
 	auto* body=static_cast<std::function<void()>*>(argument);
@@ -510,12 +518,14 @@ private:
 	bool Startable(std::string& error) const;
 	std::string ConfigurationDigest() const;
 	void JoinThread();
+	void WaitForDriverThread();
 	SolverPosition PositionLocked() const { return SolverPosition{time_,next_,finished_}; }
 	bool AppendTrailer(Bytes& state,const char* kind,const V& values,std::uint64_t fireBytes,std::string& error) const;
 	bool PrepareLaunch(bool fresh,std::string& error);
 	bool OnStep(const FireRun::FireRunStepRendezvous& step);
 	bool LaunchThread(std::string& error);
-	bool PublishFrame(std::uint64_t index,std::uint64_t steps,IFrameSink& sink,std::string& error);
+	bool PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
+		IFrameSink& sink,std::string& error);
 	FireRun::FireCapstoneOptions capstone_;
 	FireRun::ProductionTemporalLaunch launch_;
 	FireRun::SolverFrameValues returned_;
@@ -553,7 +563,9 @@ private:
 	bool energySeen_=false;
 	double pilotJ_=0, heatJ_=0, windowTime_=0, windowPilotJ_=0, windowHeatJ_=0;
 	std::string pilotDetail_;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+	HANDLE thread_=nullptr;
+#else
 	pthread_t thread_{};
 #endif
 };
@@ -608,11 +620,20 @@ void FireSolver::JoinThread()
 		abandon_=true;
 	}
 	wake_.notify_all();
-#if !defined(_WIN32)
-	pthread_join(thread_,nullptr);
-#endif
+	WaitForDriverThread();
 	std::lock_guard<std::mutex> lock(mutex_);
 	threadStarted_=false;
+}
+
+void FireSolver::WaitForDriverThread()
+{
+#if defined(_WIN32)
+	WaitForSingleObject(thread_,INFINITE);
+	CloseHandle(thread_);
+	thread_=nullptr;
+#else
+	pthread_join(thread_,nullptr);
+#endif
 }
 
 std::string FireSolver::ConfigurationDigest() const
@@ -951,6 +972,11 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	p.temporalFrameOriginS=p.hasTemporalFrameOrigin ? originS_ : 0.0;
 	if (endS_!=targetS_) { p.windowEndTimeS=endS_; p.finalCheckpointAtWindowEnd=true; }
 	p.acceptedStepRendezvous=[this](const FireRun::FireRunStepRendezvous& step) { return OnStep(step); };
+	// Version 6: native frames come from the rendezvous.  The legacy OpenVDB
+	// run directory (frames, partial and sealed manifests) is still written
+	// where this build can write it.
+	p.legacyFrameExport=FireRun::LegacyFrameExportAvailable();
+	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
 	std::error_code ec;
 	if (fresh) {
 		if (fs::directory_iterator(side_,ec)!=fs::directory_iterator() || ec)
@@ -1112,41 +1138,60 @@ bool FireSolver::LaunchThread(std::string& error)
 	};
 	wallStart_=std::chrono::steady_clock::now();
 #if defined(_WIN32)
-	return Fail(error,"the fire solver's driver thread is not implemented on Windows yet");
+	const std::uintptr_t handle=_beginthreadex(nullptr,static_cast<unsigned>(driverStackBytes),FireSolverThreadEntry,
+		&body_,STACK_SIZE_PARAM_IS_A_RESERVATION,nullptr);
+	if (handle==0u) return Fail(error,"cannot start the fire driver thread");
+	thread_=reinterpret_cast<HANDLE>(handle);
 #else
-	// The driver keeps large frames on its stack; give it room like a main thread.
 	pthread_attr_t attributes;
 	if (pthread_attr_init(&attributes)!=0) return Fail(error,"cannot create the fire driver thread");
-	pthread_attr_setstacksize(&attributes,std::size_t(256)<<20);
+	pthread_attr_setstacksize(&attributes,driverStackBytes);
 	const int rc=pthread_create(&thread_,&attributes,FireSolverThreadEntry,&body_);
 	pthread_attr_destroy(&attributes);
 	if (rc!=0) return Fail(error,"cannot start the fire driver thread");
+#endif
 	threadStarted_=true;
 	return true;
-#endif
 }
 
-bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,IFrameSink& sink,std::string& error)
+// Version 6: the native frame is built from the solver fields the parked
+// driver holds (FireRun::BuildProductionTemporalGridFrame), with no OpenVDB.
+// Where the legacy export is also written, its import must equal the native
+// frame bit for bit: the version-5 identity, checked on every frame.
+bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
+	IFrameSink& sink,std::string& error)
 {
-	std::ostringstream stem;
-	stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
-	const auto vdb=side_/"checkpoints"/(stem.str()+".vdb");
-	double time=0;
-	std::string digest;
-	{
-		std::ifstream record(side_/"checkpoints"/(stem.str()+".time"));
-		if (!(record>>time>>digest) || digest.size()!=64 || !std::isfinite(time))
-			return Fail(error,"legacy frame record missing for "+stem.str());
-	}
-	// The legacy importer's own conversion (FireSequenceManifest::ReadVDBFrame),
-	// so the native payload is byte-identical to importing the sealed sequence.
+	const std::string frame="frame "+std::to_string(index)+": ";
+	if (!step.values) return Fail(error,frame+"the driver published no frame fields");
+	const double time=step.simulationTimeS;
+	if (!std::isfinite(time)) return Fail(error,frame+"the frame time is not finite");
 	GridFrame grid;
 	Bytes payload,receipt;
-	if (!template_.LoadVDBFileGrid(vdb.string(),digest,grid,error) || !EncodeGrid(grid,frameBudget,payload,error) ||
-		!RISECBOR64::Encode(V::MapValue({{"accepted_step",V::Unsigned(steps)},
-			{"format",V::String(Implementation::FireMethaneFrameReceiptFormat)},
-			{"legacy_frame",V::String("frames/"+stem.str()+".vdb")},{"legacy_sha256",V::String(digest)}}),receipt,&error))
-		return Fail(error,"frame "+std::to_string(index)+": "+error);
+	if (!FireRun::BuildProductionTemporalGridFrame(*step.values,template_.Channels(),grid,error) ||
+		!EncodeGrid(grid,frameBudget,payload,error))
+		return Fail(error,frame+error);
+	if (launch_.persistence.legacyFrameExport) {
+		std::ostringstream stem;
+		stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
+		double legacyTime=0;
+		std::string digest;
+		{
+			std::ifstream record(side_/"checkpoints"/(stem.str()+".time"));
+			if (!(record>>legacyTime>>digest) || digest.size()!=64)
+				return Fail(error,frame+"legacy frame record missing for "+stem.str());
+		}
+		GridFrame legacy;
+		Bytes legacyPayload;
+		if (!template_.LoadVDBFileGrid((side_/"checkpoints"/(stem.str()+".vdb")).string(),digest,legacy,error) ||
+			!EncodeGrid(legacy,frameBudget,legacyPayload,error))
+			return Fail(error,frame+"legacy import failed: "+error);
+		if (legacyPayload!=payload || legacyTime!=time)
+			return Fail(error,frame+"the native frame differs from the import of its legacy OpenVDB frame");
+	}
+	if (!RISECBOR64::Encode(V::MapValue({{"accepted_step",V::Unsigned(steps)},
+			{"format",V::String(Implementation::FireMethaneFrameReceiptFormatV2)},
+			{"grid_sha256",V::String(RISECBOR64::SHA256Hex(payload))}}),receipt,&error))
+		return Fail(error,frame+error);
 	return sink.Publish(static_cast<std::int64_t>(index),"volume",time,
 		std::make_shared<const Bytes>(std::move(payload)),receipt,error);
 }
@@ -1201,9 +1246,11 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 				return failed("the fire run published frame "+std::to_string(index)+" where frame "+std::to_string(next_)+
 					" of "+std::to_string(frames_)+" was due (an end time just before a frame time can produce one "
 					"frame past the window)");
+			// The driver stays blocked in OnStep until released: its step and fields may be read unlocked.
+			const auto* step=static_cast<const FireRun::FireRunStepRendezvous*>(parked_);
 			lock.unlock();
 			std::string why;
-			const bool published=PublishFrame(index,steps,sink,why);
+			const bool published=PublishFrame(index,steps,*step,sink,why);
 			lock.lock();
 			if (!published) return failed(why);
 			parkedFrame_=false;
@@ -1222,17 +1269,17 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 		}
 		// The driver returned.
 		lock.unlock();
-#if !defined(_WIN32)
-		pthread_join(thread_,nullptr);
-#endif
+		WaitForDriverThread();
 		lock.lock();
 		threadStarted_=false;
 		if (!returned_.succeeded) return failed("fire run failed: "+returned_.structuredError);
 		if (static_cast<std::uint64_t>(next_)!=frames_)
 			return failed("fire run ended after "+std::to_string(next_)+" of "+std::to_string(frames_)+" frames");
-		const double wallS=std::chrono::duration<double>(std::chrono::steady_clock::now()-wallStart_).count();
-		const int finished=FireRun::FinishProductionTemporalRun(capstone_,launch_,returned_,wallS);
-		if (finished!=0) return failed("legacy export finish failed with code "+std::to_string(finished));
+		if (launch_.persistence.legacyFrameExport) {
+			const double wallS=std::chrono::duration<double>(std::chrono::steady_clock::now()-wallStart_).count();
+			const int finished=FireRun::FinishProductionTemporalRun(capstone_,launch_,returned_,wallS);
+			if (finished!=0) return failed("legacy export finish failed with code "+std::to_string(finished));
+		}
 		time_=returned_.simulatedTimeS;
 		finished_=true;
 		phase_=Phase::Finished;
@@ -1287,30 +1334,6 @@ SolverPosition FireSolver::Position() const
 	std::lock_guard<std::mutex> lock(mutex_);
 	return PositionLocked();
 }
-
-#else // !RISE_ENABLE_OPENVDB
-
-// Builds without OpenVDB cannot write the fire's legacy frames, which the
-// native frames are converted from: the solver registers and refuses.
-class FireSolver final : public ISimulationSolver {
-public:
-	bool Configure(const RISECBOR64::Value&,const ISceneInputs&,SolverDescription&,std::string& error) override
-		{ return Fail(error,Unavailable()); }
-	bool Start(std::string& error) override { return Fail(error,Unavailable()); }
-	bool Restore(const Bytes&,std::string& error) override { return Fail(error,Unavailable()); }
-	bool Advance(const AdvanceRequest&,IFrameSink&,IPortExchange*,IProgress*,AdvanceResult&,std::string& error) override
-		{ return Fail(error,Unavailable()); }
-	bool Checkpoint(Bytes&,std::string& error) override { return Fail(error,Unavailable()); }
-	SolverPosition Position() const override { return SolverPosition(); }
-	void RequestStop() override {}
-private:
-	static std::string Unavailable()
-	{
-		return "the fire solver needs a build with OpenVDB (its legacy frame export); this build has no "
-			"OpenVDB (neither the Metal nor the experimental CPU backend can run here)";
-	}
-};
-#endif // RISE_ENABLE_OPENVDB
 
 } // namespace
 

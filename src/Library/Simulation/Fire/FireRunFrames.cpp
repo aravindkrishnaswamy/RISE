@@ -37,6 +37,25 @@ namespace RISE
 	{
 	namespace
 	{
+		// The production frame's derived voxel values, shared by the legacy OpenVDB writer and
+		// the native grid.v1 builder (fire solver version 6) so the two cannot drift.
+		// Solver/checkpoint density is kg/m3; the canonical optical sequence channel is g/m3.
+		float ProductionFrameGramsPerM3(const float kgPerM3)
+		{
+			return 1000.0f*kgPerM3;
+		}
+		// Fire solver version 4 (docs/FIRE_SMOKE_STATUS.md; the r272 look, its "r272 soot"
+		// entry): the chemistry-light channels are still a SYNTHETIC_NON_PREDICTIVE preview, but
+		// they follow the local heat release only, at a fixed absolute scale: chem_CH = 3e-6 W/m3
+		// of band power per W/m3 of reaction, C2 and CO2 at 50/120 and 8/120 of it (the r272
+		// chem_from_reaction fractions).
+		float ProductionFrameChemBand(const unsigned int band,const float reaction)
+		{
+			const double chemFractionOfReaction[3]={3.0e-6,3.0e-6*50.0/120.0,3.0e-6*8.0/120.0};
+			const double reactionWPerM3=reaction>0.0f?static_cast<double>(reaction):0.0;
+			return static_cast<float>(chemFractionOfReaction[band]*reactionWPerM3);
+		}
+
 		// Invariant checks carried over verbatim from the test translation unit.
 		void Check(const bool condition,const char* message)
 		{
@@ -568,11 +587,11 @@ namespace RISE
 						static_cast<int>(z));
 					// Solver/checkpoint density is kg/m3; the canonical optical
 					// sequence channel is g/m3. Convert once, only at export.
-					carbon->tree().setValueOn(scalar,1000.0f*solver.carbon[index]);
+					carbon->tree().setValueOn(scalar,ProductionFrameGramsPerM3(solver.carbon[index]));
 					temperature->tree().setValueOn(scalar,solver.temperature[index]);
 					reaction->tree().setValueOn(scalar,solver.reaction[index]);
 					if( includeCondensed ) {
-						condensed->tree().setValueOn(scalar,1000.0f*solver.condensed[index]);
+						condensed->tree().setValueOn(scalar,ProductionFrameGramsPerM3(solver.condensed[index]));
 					}
 					const std::array<float,3>& v=solver.velocity[index];
 					velocity->tree().setValueOn(openvdb::Coord(static_cast<int>(x+1),
@@ -584,15 +603,10 @@ namespace RISE
 			reaction->tree().setValueOn(openvdb::Coord(0,0,0),solver.reactionWPerM3);
 		}
 		if( includeChem ) {
-			// Fire solver version 4 (docs/FIRE_SMOKE_STATUS.md; the r272 look, its "r272
-			// soot" entry): the chemistry-light channels are still a
-			// SYNTHETIC_NON_PREDICTIVE preview, but they follow the local heat release only, at a
-			// fixed absolute scale: chem_CH = 3e-6 W/m3 of band power per W/m3 of reaction, C2 and
-			// CO2 at 50/120 and 8/120 of it (the r272 chem_from_reaction fractions).  The old
+			// The chemistry-light preview bands (ProductionFrameChemBand).  The old
 			// max(reaction/reaction_max, (T-300)/(T_max-300)) weight lit the whole warm plume
 			// (the "blue column") and renormalised every frame.  The unit-render cold fixture keeps
 			// its uniform light.
-			const double chemFractionOfReaction[3]={3.0e-6,3.0e-6*50.0/120.0,3.0e-6*8.0/120.0};
 			if(solverGrid) for(std::size_t z=0;z<solver.dimensions[2];++z)
 				for(std::size_t y=0;y<solver.dimensions[1];++y)
 					for(std::size_t x=0;x<solver.dimensions[0];++x) {
@@ -605,14 +619,9 @@ namespace RISE
 							chemCO2->tree().setValueOn(fixture,chemScale*8.0f);
 							continue;
 						}
-						const double reactionWPerM3=solver.reaction[index]>0.0f?
-							static_cast<double>(solver.reaction[index]):0.0;
-						chemCH->tree().setValueOn(fixture,
-							static_cast<float>(chemFractionOfReaction[0]*reactionWPerM3));
-						chemC2->tree().setValueOn(fixture,
-							static_cast<float>(chemFractionOfReaction[1]*reactionWPerM3));
-						chemCO2->tree().setValueOn(fixture,
-							static_cast<float>(chemFractionOfReaction[2]*reactionWPerM3));
+						chemCH->tree().setValueOn(fixture,ProductionFrameChemBand(0u,solver.reaction[index]));
+						chemC2->tree().setValueOn(fixture,ProductionFrameChemBand(1u,solver.reaction[index]));
+						chemCO2->tree().setValueOn(fixture,ProductionFrameChemBand(2u,solver.reaction[index]));
 					}
 			else {
 				chemCH->tree().setValueOn(openvdb::Coord(0,0,0),chemScale*120.0f);
@@ -658,5 +667,106 @@ namespace RISE
 		CleanupPreparedPayload(prepared,saved);return saved;
 	}
 #endif
+
+	// ------------------------------------------------------------------ native grid.v1 frame (version 6)
+
+	bool BuildProductionTemporalGridFrame(const SolverFrameValues& values,
+		const std::vector<FireSequenceChannelDescriptor>& channels,
+		Simulation::GridFrame& frame,std::string& error)
+	{
+		auto fail=[&](const std::string& why){error="native fire frame: "+why;return false;};
+		const std::array<std::size_t,3>& n=values.dimensions;
+		// The legacy writer addresses voxels with int coordinates (velocity at +1).
+		constexpr std::size_t maximumExtent=std::size_t(1)<<24;
+		if(n[0]==0u||n[1]==0u||n[2]==0u||n[0]>maximumExtent||n[1]>maximumExtent||n[2]>maximumExtent)
+			return fail("the solver grid is empty or too large");
+		const std::size_t cells=n[0]*n[1]*n[2];
+		if(values.temperature.size()!=cells||values.reaction.size()!=cells||values.carbon.size()!=cells||
+			values.velocity.size()!=cells)return fail("the solver fields do not cover the grid");
+		const double s=values.cellWidthM;
+		if(!(s>0.0)||!std::isfinite(s))return fail("the solver cell width is invalid");
+		Simulation::GridFrame out;
+		for(const FireSequenceChannelDescriptor& d:channels){
+			const bool velocity=d.name=="velocity";
+			const unsigned int components=velocity?3u:1u;
+			// What each channel carries: the expressions WriteLegacyFireFrame stores.
+			std::function<void(std::size_t,float*)> voxel;
+			if(d.name=="carbon")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameGramsPerM3(values.carbon[i]);};
+			else if(d.name=="temperature")voxel=[&](std::size_t i,float* v){v[0]=values.temperature[i];};
+			else if(d.name=="reaction")voxel=[&](std::size_t i,float* v){v[0]=values.reaction[i];};
+			else if(d.name=="condensed"){
+				if(values.condensed.size()!=cells)return fail("condensed is declared but the solver has no condensed field");
+				voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameGramsPerM3(values.condensed[i]);};
+			}
+			else if(d.name=="chem_CH")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameChemBand(0u,values.reaction[i]);};
+			else if(d.name=="chem_C2")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameChemBand(1u,values.reaction[i]);};
+			else if(d.name=="chem_CO2")voxel=[&](std::size_t i,float* v){v[0]=ProductionFrameChemBand(2u,values.reaction[i]);};
+			else if(velocity)voxel=[&](std::size_t i,float* v){for(unsigned int a=0u;a<3u;++a)v[a]=values.velocity[i][a];};
+			else return fail("unknown channel "+d.name);
+			// The record's lattice: the scalar grid, the velocity with a one-voxel halo at -voxelSize.
+			const std::int64_t halo=velocity?1:0;
+			const double translation=velocity?-s:0.0;
+			if(d.valueType!=(velocity?"vec3_float32":"float32")||d.background.size()!=components)
+				return fail("channel "+d.name+" has an unexpected type");
+			for(unsigned int a=0u;a<3u;++a)
+				if(d.dimensions[a]!=n[a]+2u*static_cast<std::uint64_t>(halo)||d.voxelSizeMeters[a]!=s||
+					d.originMeters[a]!=translation)return fail("channel "+d.name+" lattice differs from the solver grid");
+			Simulation::GridChannel c;
+			c.name=d.name;c.units=d.units;c.components=static_cast<std::uint8_t>(components);
+			c.origin={{0,0,0}};
+			for(unsigned int a=0u;a<3u;++a)c.dimensions[a]=static_cast<std::uint32_t>(d.dimensions[a]);
+			// OpenVDB's linear transform (uniform scale, postTranslate for the halo), column vectors.
+			c.indexToWorld={{s,0.0,0.0,translation, 0.0,s,0.0,translation, 0.0,0.0,s,translation, 0.0,0.0,0.0,1.0}};
+			for(unsigned int k=0u;k<components;++k){
+				const float background=static_cast<float>(d.background[k]);
+				std::memcpy(&c.background[k],&background,4u);
+			}
+			// Written voxels [lo, hi] in index space; one block per 8^3 leaf they touch.
+			const std::int64_t lo=halo;
+			const std::array<std::int64_t,3> hi={{halo+static_cast<std::int64_t>(n[0])-1,
+				halo+static_cast<std::int64_t>(n[1])-1,halo+static_cast<std::int64_t>(n[2])-1}};
+			const std::int64_t first=(lo/8)*8;
+			float tuple[3]={0.0f,0.0f,0.0f};
+			for(std::int64_t lx=first;lx<=hi[0];lx+=8)
+				for(std::int64_t ly=first;ly<=hi[1];ly+=8)
+					for(std::int64_t lz=first;lz<=hi[2];lz+=8){
+						Simulation::GridBlock b;
+						const std::array<std::int64_t,3> leaf={{lx,ly,lz}};
+						std::size_t blockCells=1u;
+						for(unsigned int a=0u;a<3u;++a){
+							const std::int64_t begin=std::max(leaf[a],lo),end=std::min(leaf[a]+7,hi[a]);
+							b.origin[a]=static_cast<std::int32_t>(begin);
+							b.dimensions[a]=static_cast<std::uint32_t>(end-begin+1);
+							blockCells*=b.dimensions[a];
+						}
+						b.constant=false;
+						b.active.assign((blockCells+7u)/8u,0u);
+						for(std::size_t ordinal=0u;ordinal<blockCells;++ordinal)
+							b.active[ordinal/8u]|=static_cast<std::uint8_t>(1u<<(ordinal%8u));
+						b.values.resize(blockCells*components);
+						std::size_t ordinal=0u;
+						for(std::uint32_t z=0u;z<b.dimensions[2];++z)
+							for(std::uint32_t y=0u;y<b.dimensions[1];++y)
+								for(std::uint32_t x=0u;x<b.dimensions[0];++x,++ordinal){
+									const std::size_t cx=static_cast<std::size_t>(b.origin[0]-halo)+x;
+									const std::size_t cy=static_cast<std::size_t>(b.origin[1]-halo)+y;
+									const std::size_t cz=static_cast<std::size_t>(b.origin[2]-halo)+z;
+									voxel((cz*n[1]+cy)*n[0]+cx,tuple);
+									std::memcpy(&b.values[ordinal*components],tuple,4u*components);
+								}
+						c.blocks.push_back(std::move(b));
+					}
+			std::sort(c.blocks.begin(),c.blocks.end(),
+				[](const Simulation::GridBlock& a,const Simulation::GridBlock& b){return a.origin<b.origin;});
+			out.channels.push_back(std::move(c));
+		}
+		std::sort(out.channels.begin(),out.channels.end(),
+			[](const Simulation::GridChannel& a,const Simulation::GridChannel& b){return a.name<b.name;});
+		for(std::size_t i=1u;i<out.channels.size();++i)
+			if(out.channels[i].name==out.channels[i-1u].name)return fail("duplicate channel "+out.channels[i].name);
+		frame=std::move(out);
+		error.clear();
+		return true;
+	}
 	}
 }

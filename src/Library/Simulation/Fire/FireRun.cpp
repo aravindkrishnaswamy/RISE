@@ -12,7 +12,6 @@
 
 #include "pch.h"
 #include "FireRun.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireFastMode.h"
 #include "../../Utilities/FireProductionForce.h"
@@ -271,7 +270,8 @@ namespace RISE
 	int RunProductionTemporalCapstone(const FireCapstoneOptions& options)
 	{
 		const std::filesystem::path& outputDirectory=options.outputDirectory;
-		if(!ProductionTemporalOptionsAccepted(options))return 91;
+		// The capstone publishes legacy OpenVDB frames and their sealed manifest.
+		if(!LegacyFrameExportAvailable()||!ProductionTemporalOptionsAccepted(options))return 91;
 		if(!ProductionTemporalEnvironmentAccepted()||std::filesystem::exists(outputDirectory)||
 			std::filesystem::is_symlink(outputDirectory))return 91;
 		std::error_code directoryError;
@@ -532,4 +532,3 @@ namespace RISE
 	}
 	}
 }
-#endif

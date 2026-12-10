@@ -790,14 +790,15 @@ void TestFire(const fs::path& root)
 	// keys were recorded with the build before `backend` became a scene parameter (f005c0ac...df27,
 	// 5b419d96...712f) and re-pinned at the fire solver version bump 2 -> 3 (section 13: the
 	// rim-ignition witness, 4a205582...bc58, 1394dc8b...798d), 3 -> 4 (section 15: strict IEEE
-	// compilation of the fire tables and records, 6d51da16...9e6b, b3a96f73...41b2), and 4 -> 5
-	// (v5 default O2-free LSP + mixing-capped LTB + six-flux soot closure, docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md),
-	// each of which changes every fire key: a fire scene keeps its key byte for byte across
-	// scene-schema changes, and so does one that states the default.
-	const std::string pinnedBase = "6f2c8ca7e599bb7cca1ed59cb98d290a8fc356ba38c20dfc3c618309c521f5fd", pinnedOptions = "51a3628894f862073213810a01ad6fd64d95e66817202fd61f215bebdaee9950";
+	// compilation of the fire tables and records, 6d51da16...9e6b, b3a96f73...41b2), 4 -> 5
+	// (v5 default O2-free LSP + mixing-capped LTB + six-flux soot closure, docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md,
+	// 6f2c8ca7...f5fd, 51a36288...9950), and 5 -> 6 (OpenVDB-free native frames with frame.v2 receipts,
+	// docs/SIMULATION_SOLVER_CONTRACT.md), each of which changes every fire key: a fire scene keeps its
+	// key byte for byte across scene-schema changes, and so does one that states the default.
+	const std::string pinnedBase = "42bff1d3092ad9894e745cd7f216f65f568e4d32cbe50b0f4b6ed053158d8656", pinnedOptions = "c275886d1ea5d5a54799c974b881a3dabc81bf03b7efc333a6071c0349540688";
 	std::printf("fire keys: base %s options %s\n", base.c_str(), key.c_str());
 	Check(base == pinnedBase && key == pinnedOptions, "existing fire scenes keep their keys (pinned at "
-		"fire solver version 5)", base + " " + key);
+		"fire solver version 6)", base + " " + key);
 	Check(keyOf(window + "\tbackend\tmetal\n") == base, "backend metal (the default) keys like backend left out");
 	const std::string cpuKey = keyOf(window + "\tbackend\tcpu\n");
 	Check(!cpuKey.empty() && cpuKey != base && cpuKey.size() == 64, "backend cpu has its own key", cpuKey);
