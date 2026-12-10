@@ -10971,7 +10971,8 @@ bool Job::AddFireMediumBound(
 		initialFrame,manifest->ChemNormalizationIntervalsNM(),
 		static_cast<unsigned int>(carbon->dimensions[0]),
 		static_cast<unsigned int>(carbon->dimensions[1]),
-		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase);
+		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase,
+		manifest->SourceQualification());
 	phase->release();
 	if( !medium->IsValid() ) {
 		medium->release();
@@ -16350,11 +16351,22 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		} else {
 			recordIds.insert(recordId);
 		}
+		// Monotonic aggregation: "preview" is absorbing, so one preview
+		// medium makes the render preview whatever order the media come in.
+		// A medium may claim "predictive" only when predictive was requested,
+		// it allows predictive, and it reports no reason code.
 		const char* mediumStatus = (*medium)->GetFireRenderFidelityStatus(
 			m_firePredictiveRequested );
-		if( !mediumStatus || std::strcmp(mediumStatus,"preview") != 0 ) {
+		const bool mediumPreview = mediumStatus && std::strcmp(mediumStatus,"preview") == 0;
+		const bool mediumPredictive = mediumStatus && std::strcmp(mediumStatus,"predictive") == 0;
+		if( mediumPredictive && (!m_firePredictiveRequested ||
+			!(*medium)->FirePredictiveAllowed() ||
+			(*medium)->GetFireRenderReasonCodeCount(m_firePredictiveRequested) != 0u) ) {
 			invalidFidelityMetadata = true;
-		} else {
+			status = "preview";
+		} else if( !mediumPreview && !mediumPredictive ) {
+			invalidFidelityMetadata = true;
+		} else if( mediumPreview || status.empty() ) {
 			status = mediumStatus;
 		}
 		predictiveAllowed = predictiveAllowed && (*medium)->FirePredictiveAllowed();
@@ -16424,6 +16436,15 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			if( sequenceManifest->second->SourceQualification() == "preview_only" ||
 				item.sourceKind == "heuristic_import" ||
 				item.physicalMapping.rfind("heuristic:",0u) == 0u ) reasons.insert("producer_unqualified");
+			// The medium's fidelity was derived from the qualification it was
+			// constructed with; it must still be the bound manifest's.
+			const MultichannelHeterogeneousMedium* sequenceMedium =
+				dynamic_cast<const MultichannelHeterogeneousMedium*>(binding->medium);
+			if( !sequenceMedium || sequenceMedium->FireSequenceSourceQualification() !=
+				sequenceManifest->second->SourceQualification() ) {
+				invalidFidelityMetadata = true;
+				reasons.insert("output_provenance_unavailable");
+			}
 		} else {
 			item.mediaKind = "static_authored";
 			item.authoredConfigDigest = digest->second;
