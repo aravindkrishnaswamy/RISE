@@ -1,5 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 //
+//  FROZEN (owner decision 2026-12-10, docs/agentic-redesign/92-external-harness-surface.md S13):
+//    the LIVE-PROVIDER paths of the in-app harness keep compiling, keeps its tests green and stays
+//    available to GUI users, but is no longer grown: crash, security and
+//    regression fixes only (the S14 --agent-eval-grade path is ACTIVE) -- no provider quirks, context-lifetime rules, new
+//    phases/gates or provider-calling verbs.  New capability lands as an MCP
+//    verb + skills/tools/ guidance + observation tools (AgentMcpAdapter).
+//    AbiAndCodeInvariantsTest (14) pins the in-app tool table (kToolDefs).
+//
 //  AgentEvalRunner.h - replay backend, scenario runner, provider matrix,
 //    and checkpoint engine for the agent eval harness
 //    (docs/agentic-redesign/70-agent-eval-harness.md §2.4).

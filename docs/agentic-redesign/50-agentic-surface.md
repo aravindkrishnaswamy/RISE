@@ -831,6 +831,8 @@ numeric loop, not a vibe.
 
 ### 2.4 GUI-as-just-another-agent unification (charter L2) — one mechanism, two clients
 
+> **ERRATUM (2026-12-10, [doc 92](92-external-harness-surface.md) S13).** The statements below (and in the loopback-HTTP transport rows) that an *external* agent is **propose-only** are **partly reversed, deliberately**, by the external-harness program. An external MCP session is now Owner/Commit when headless (`rise mcp --scene`, `--read-only` opts out), and Owner/Commit labelled, visible and revocable under GUI full control (doc 92 §3.2, S9); only the GUI *Review* class stays propose-only (the human approves). Writes go through `ProjectRootJail` and output-path containment (doc 92 §3.4, S7), and every external session is pinned to REFINING. The single-edit-pathway and optimistic-concurrency (`baseHeadVersion`) design below is unchanged; the in-app harness described as the primary agent client is frozen (doc 92 S13). The original text below is preserved as history.
+
 This is the architectural payoff and the through-line of the whole redesign. **Both the human GUI
 and the agent edit through the same CST-edit pathway (Facet 3).** Concretely:
 

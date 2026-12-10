@@ -28,6 +28,11 @@
 >   `gpt-5.6-terra`, `grok-4.5`, `opencoder`), and **49 chat tools** in `kToolDefs` /
 >   **54 MCP tools** in `AgentMcpAdapter` (including 11 `sim_*` simulation verbs).
 >
+> **Direction change (2026-12-10):** the in-app chat harness (provider codecs, chat loop, staged-build
+> protocol, prompt builders; the 49 `kToolDefs` above) is **FROZEN**; new agent capability lands on the
+> MCP surface so any local harness can drive RISE. See [`92-external-harness-surface.md`](92-external-harness-surface.md)
+> and [`../EXTERNAL_HARNESS.md`](../EXTERNAL_HARNESS.md). Doc 50's "external agent is propose-only" is partly reversed there.
+>
 > The full immutable COW `DerivedScene`/`PreparedRenderState` publication DAG and persistent
 > `VersionGraph` remain unbuilt target design; the shipping editor retains and adapts
 > `SceneEditor`/`SceneEdit`/`EditHistory`/`SaveEngine` over the canonical CST. The dated
@@ -77,6 +82,7 @@
 | [`30-edit-model-and-history.md`](30-edit-model-and-history.md) | CST versioning replacing the whole edit/transaction subsystem | **R1** (depends on persistent CST), deletion inventory completeness |
 | [`40-dynamic-ui.md`](40-dynamic-ui.md) | Schema-driven reactive UI, widget↔CST binding, split form/source | **R2** (derived-overlay contract), cross-platform thin-bridge |
 | [`50-agentic-surface.md`](50-agentic-surface.md) | Thin MCP server, edit→validate→derive→render loop, git-native scenes | Latency dependence, agent-edit safety, branch/PR mode |
+| [`92-external-harness-surface.md`](92-external-harness-surface.md) | **ACTIVE DIRECTION (2026-12-10).** RISE as a first-class local MCP server for Claude Code / Codex CLI / Gemini CLI (S1-S12), then the in-app harness freeze (S13) and external-harness measurement (S14). Partly reverses doc 50 §2.4 "external is propose-only" | Is each capability a verb + skill, not a new in-app tool? Does the surface stay within the `tools/list` budget? |
 | [`60-supersession-and-migration.md`](60-supersession-and-migration.md) | Component-fate inventory, phased migration, risk register | Migration realism, coexistence, the two tar-pits |
 
 ## 1. The one-paragraph synthesis

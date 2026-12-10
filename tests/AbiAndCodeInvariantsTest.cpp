@@ -15,6 +15,7 @@
 //     11. read_viewport reason-code surface registry
 //     12. Projected-Heun & Metal resident-transport owner invariants
 //     13. Doc 92 S7 output-path descriptor flag tripwire
+//     14. Doc 92 S13 in-app chat tool table (kToolDefs) freeze pin
 //
 //  Split from SourceHygieneTest.cpp.
 //
@@ -3676,6 +3677,100 @@ int main()
 		Check( unflagged.empty() && flagged >= 10,
 			"s7-outputpath: every output-path descriptor (Filename output/prefix, Simulation cache) carries outputPath ("
 			+ std::to_string( flagged ) + " flagged)" );
+	}
+
+	// (14) Doc 92 S13 freeze tripwire: the in-app chat harness tool table
+	// (`kToolDefs` in AgentChatCodecs.cpp) is FROZEN.  New capability lands
+	// as an MCP verb (AgentMcpAdapter, budgeted per doc 92 S3) + a skill +
+	// observation tools, not as a new in-app tool.  This pins the table's
+	// count and names (in order).  If the OWNER rules that a tool should
+	// join the in-app harness, update kExpectedInAppTools below in the same
+	// commit (and the 49-count assertions in AgentChatLoopTest.cpp).
+	{
+		const std::vector<std::string> kExpectedInAppTools = {
+			"read_document",
+			"read_schema",
+			"read_skill",
+			"validate",
+			"propose_patch",
+			"propose_patches",
+			"insert_chunk",
+			"insert_chunks",
+			"insert_material_scaffold",
+			"insert_geometry_scaffold",
+			"replace_geometry_scaffold",
+			"remove_chunk",
+			"collapse_to_instances",
+			"vary_material",
+			"fix_blend_scale",
+			"add_wear",
+			"add_wetness",
+			"make_fabric",
+			"add_fuzz",
+			"remove_chunks",
+			"render",
+			"read_image",
+			"query_object_at",
+			"scene_inventory",
+			"compare_to_reference",
+			"file_build_plan",
+			"finish_element",
+			"reopen_element",
+			"build_element",
+			"place_element",
+			"light_scene",
+			"populate_scene",
+			"environment_scene",
+			"frame_scene",
+			"imagine_scene",
+			"set_render_anchor",
+			"revert_to_revision",
+			"sim_list",
+			"sim_status",
+			"sim_wait",
+			"sim_bake",
+			"sim_cancel",
+			"sim_live_start",
+			"sim_live_stop",
+			"sim_seek",
+			"sim_cache",
+			"sim_param_get",
+			"sim_param_set",
+			"ask_user"
+		};
+		const std::string codecs = SlurpFile( repoRoot / "src" / "Library" / "Agent" / "AgentChatCodecs.cpp" );
+		std::vector<std::string> actual;
+		const std::size_t s = codecs.find( "const NeutralToolDef kToolDefs[]" );
+		const std::size_t e = codecs.find( "const std::size_t kToolDefCount" );
+		if( s != std::string::npos && e != std::string::npos && e > s ) {
+			std::istringstream in( codecs.substr( s, e - s ) );
+			std::string line;
+			bool afterOpen = false;
+			while( std::getline( in, line ) ) {
+				if( line == "\t\t\t\t{" ) { afterOpen = true; continue; }
+				if( !afterOpen ) continue;
+				const std::size_t f = line.find_first_not_of( '\t' );
+				if( f == std::string::npos || line.compare( f, 2, "//" ) == 0 ) continue;   // comment/blank between { and name
+				afterOpen = false;
+				if( line[f] == '"' ) {
+					const std::size_t q = line.find( '"', f + 1 );
+					if( q != std::string::npos ) actual.push_back( line.substr( f + 1, q - f - 1 ) );
+				}
+			}
+		}
+		std::set<std::string> have( actual.begin(), actual.end() ), want( kExpectedInAppTools.begin(), kExpectedInAppTools.end() );
+		for( const std::string& n : actual )
+			if( !want.count( n ) )
+				std::cout << "  s13-freeze: in-app tool '" << n << "' is NOT in the pinned table" << std::endl;
+		for( const std::string& n : kExpectedInAppTools )
+			if( !have.count( n ) )
+				std::cout << "  s13-freeze: pinned in-app tool '" << n << "' is missing from kToolDefs" << std::endl;
+		Check( actual == kExpectedInAppTools,
+			"s13-freeze: the in-app chat tool table (kToolDefs, " + std::to_string( actual.size() ) + " tools) matches the pinned "
+			+ std::to_string( kExpectedInAppTools.size() ) + ".  The in-app agent harness is FROZEN (docs/agentic-redesign/"
+			"92-external-harness-surface.md S13): add new verbs to the MCP surface (AgentMcpAdapter + skills/tools/ guidance), "
+			"not to kToolDefs.  If the owner has ruled that a tool joins the in-app harness, update kExpectedInAppTools in this "
+			"test and the tool-count assertions in AgentChatLoopTest.cpp in the same commit" );
 	}
 
 	std::cout << std::endl

@@ -1167,6 +1167,22 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Doc 50 §2.4 gets an erratum.
   - `00-OVERVIEW.md` gets an index row.
 - **Red-proof.** Add a verb to `kToolDefs`: the pin fails.
+- **As built (2026-12-10).** Guard: `AbiAndCodeInvariantsTest` check (14) parses `kToolDefs` out of
+  `AgentChatCodecs.cpp` and compares the ordered names (49) with a pinned list; the failure message
+  names this slice and says how to update the pin. Banners: `AgentChatLoop.{h,cpp}`,
+  `AgentChatCodecs.{h,cpp}`, `ChatHttpTransport.h`, `TlsTransport{Mac.mm,Win.cpp,Unsupported.cpp}` and
+  `AgentEvalRunner.h` (live-provider paths only; the S14 grading path is active). Docs: AGENTS.md
+  "Agent Surface", one CLAUDE.md bullet, ROADMAP (§3.1 jail row, §3.2 compaction and eval, §2.3 TLS,
+  plus an active-direction row), `docs/gui/MCP_TOOL_SURFACE.md` header note, a doc 50 §2.4 erratum, a
+  `00-OVERVIEW.md` index row and status note, and a one-line frozen note on docs 71, 78, 83 and 91.
+  Where it differs from the plan:
+  - **"The six provider verbs"** are the six text-completer verbs (`build_element`, `place_element`,
+    `light_scene`, `populate_scene`, `environment_scene`, `frame_scene`); `imagine_scene` (image
+    generator) is frozen on the same terms. `place_element`, `build_element` and the rest of the
+    staged protocol are also covered by the "staged build protocol" item.
+  - **Staged-protocol and prompt-builder code is not bannered** where it lives inside `AgentSession.cpp`
+    (shared with the MCP verbs); the declaration in AGENTS.md covers it.
+  - **S11 (render jobs) is still in review**; the ROADMAP row says so.
 
 ### S14 — Measure external harnesses with the existing eval assets
 

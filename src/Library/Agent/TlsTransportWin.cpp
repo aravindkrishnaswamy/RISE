@@ -1,5 +1,13 @@
 //////////////////////////////////////////////////////////////////////
 //
+//  FROZEN (owner decision 2026-12-10, docs/agentic-redesign/92-external-harness-surface.md S13):
+//    the in-app agent harness keeps compiling, keeps its tests green and stays
+//    available to GUI users, but is no longer grown: crash, security and
+//    regression fixes only -- no provider quirks, context-lifetime rules, new
+//    phases/gates or provider-calling verbs.  New capability lands as an MCP
+//    verb + skills/tools/ guidance + observation tools (AgentMcpAdapter).
+//    AbiAndCodeInvariantsTest (14) pins the in-app tool table (kToolDefs).
+//
 //  TlsTransportWin.cpp - the Windows platform-HTTPS leg of the live eval
 //    runner (Eval-harness slice E4).  WinHTTP, synchronous.  See
 //    ChatHttpTransport.h for the interface + hygiene contract.

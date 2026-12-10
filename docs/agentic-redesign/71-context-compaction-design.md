@@ -1,5 +1,7 @@
 # 71 — Long-Session Text Compaction (design)
 
+> **Frozen (2026-12-10, [doc 92](92-external-harness-surface.md) S13):** this describes the in-app agent harness, which is frozen: it keeps working and receives crash, security and regression fixes only. New capability lands on the MCP surface (verb + `skills/tools/` guidance). The text below is unchanged history.
+
 Status: **S1, S2 (Option C), §6b, and §6c SHIPPED; S3 (Option B hybrid) & S4 DEFERRED.**
 `AgentChatLoop::CompactTranscript` and `WouldCompactNow` implement the structural
 span-dropper compaction policy, with prompt-cache breakpoints in `AgentChatCodecs.cpp`
