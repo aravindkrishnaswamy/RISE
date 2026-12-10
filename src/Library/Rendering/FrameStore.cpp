@@ -993,6 +993,16 @@ bool RISE::FrameStoreOutput::ValidateRendererBuildIdentityV1(
 		ValidateRendererBuildSchemaV1(record,error);
 }
 
+std::string RISE::FrameStoreOutput::PrimaryArtifactFidelityFor(
+	const Metadata& metadata )
+{
+	if( metadata.renderFidelityStatus == "predictive" && metadata.renderReasonCodes.empty() ) {
+		return "predictive_primary";
+	}
+	if( metadata.renderFidelityStatus == "preview" ) return "preview_primary";
+	return std::string();
+}
+
 bool RISE::FrameStoreOutput::ValidateFireOutputMetadata(
 	const Metadata& metadata,
 	std::string& error )
@@ -1007,6 +1017,10 @@ bool RISE::FrameStoreOutput::ValidateFireOutputMetadata(
 		!IsStrictlySorted(metadata.renderReasonCodes)) ||
 		(metadata.renderFidelityStatus == "preview" && metadata.renderReasonCodes.empty()) ) {
 		error = "fire render reason codes are missing, duplicated, or unsorted";
+		return false;
+	}
+	if( metadata.renderFidelityStatus == "predictive" && !metadata.renderReasonCodes.empty() ) {
+		error = "a predictive fire render carries render reason codes";
 		return false;
 	}
 	for( const std::string& reason : metadata.renderReasonCodes ) {
@@ -1150,7 +1164,7 @@ bool RISE::FrameStoreOutput::ValidateFireOutputMetadata(
 		!metadata.primaryArtifactFidelity.empty();
 	if( anyPrimary && (!IsSHA256Hex(metadata.primaryProvenanceId) ||
 		!IsSHA256Hex(metadata.primaryArtifactSha256) ||
-		metadata.primaryArtifactFidelity != "preview_primary") ) {
+		metadata.primaryArtifactFidelity != PrimaryArtifactFidelityFor(metadata)) ) {
 		error = "retained fire primary linkage is incomplete or inconsistent";
 		return false;
 	}
