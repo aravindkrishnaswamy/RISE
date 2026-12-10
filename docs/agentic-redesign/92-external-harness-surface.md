@@ -867,10 +867,35 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - **Results.** Refusals are `ok:false` success results with `message` (the `revert_to_revision`
     convention). `status` is `saved`, `unchanged` (byte-identical file: no write, no backup) or
     `conflict`.
-  - **`.harness-bak`.** The first in-place save of a SESSION copies the file's current bytes to
-    `<scene>.harness-bak`, `O_EXCL` through the jail. A backup left by an earlier session is kept,
-    never overwritten, so it holds the oldest pre-harness state. The backup is made before the
-    write and survives a failed save.
+  - **`.harness-bak` (review fix round, P1).** No in-place write happens without a backup THIS
+    session created. The first in-place save copies the file's current bytes to a NEW name,
+    `<scene>.harness-bak`, else `.harness-bak.1` to `.32`. It is written atomically and exclusively
+    (`ProjectRootJail::CreateNewFileAtomic`: an `O_EXCL` temporary, then an exclusive rename).
+    The session tracks that file by name and inode and re-verifies it before every later in-place
+    save. No pre-existing entry ever counts as the backup: not a stale backup (kept untouched), a
+    squatting directory, a case variant, or a crash's partial file. If no backup can be made, the
+    save is refused. Review round 1 reproduced the defect this closes: the first cut skipped the
+    backup when anything existed at the name, so `copyTo:"scene.RISEscene.harness-bak/x.RISEscene"`
+    followed by `save_scene{}` lost a removed chunk for good. Created paths (`copyTo`,
+    `new_scene`, `--new`) now refuse:
+    - any component containing `.harness-bak` (case-insensitive);
+    - hidden (`.`) components;
+    - directories named like an output file (`.png`, `.exr`, `.tga`, `.hdr`, `.tif(f)`,
+      `.RISEscene`).
+
+    Directories are made only after the leaf checks pass.
+  - **Review fix round, P3s.**
+    - `RequestSave(path, &expected)` is in-place only. Under the mutex it refuses unless `path` is
+      the loaded file, so a declared path left stale by a user Save-As (before the re-attach)
+      cannot turn the harness save into a Save-As back to the old path. `SaveScene` pre-checks the
+      same.
+    - `CheckForSave(doc, writtenSceneDirectory)` re-judges scene-directory-relative values (a
+      relative `cache`) against a copyTo's directory as NEW. A baseline one, whose meaning would
+      change, is refused.
+    - `EXTERNAL_HARNESS.md` notes that `--root` widens the jail.
+
+    Byte gate after the fix round: Headless/Commit 47,534 B; GuiFull 46,767 B; Headless/Read
+    51,566 B; Headless/Propose 40,645 B; GuiReview 29,090 B.
   - **In place** requires the open scene to lie inside the project root. Headless refreshes the
     load identity after a write, so the next save's external-modification guard does not mistake
     the harness's own write.
