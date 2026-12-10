@@ -759,10 +759,11 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 5 && !completed.Find("backend") &&
+		completed.GetMap().size() == schema.parameters.size() - 6 && !completed.Find("backend") &&
 		!completed.Find("fuel") && !completed.Find("pilot_duration") && !completed.Find("condensable_yield") &&
-		!completed.Find("enclosure_skirt_m"),
-		"completion states every schema parameter but backend/fuel (keyed only when non-default) and keyed-only-when-set options", error);
+		!completed.Find("enclosure_skirt_m") && !completed.Find("workers"),
+		"completion states every schema parameter but backend/fuel (keyed only when non-default), keyed-only-when-set "
+		"options and the unkeyed run control workers", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
 		completed.Find("pool_diameter_m") && completed.Find("pool_diameter_m")->GetFloat() == 0.3,
