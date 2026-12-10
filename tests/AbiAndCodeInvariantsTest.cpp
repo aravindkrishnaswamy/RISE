@@ -3624,17 +3624,26 @@ int main()
 	// tests that keep the historical variables build the configuration at their
 	// own boundary (tools/FireRunConfigEnvironment.h).  Zero exceptions:
 	//   1. no environment call under src/Library (getenv, secure_getenv,
-	//      _wgetenv, putenv, _putenv_s, setenv, unsetenv) names a RISE_FIRE_ or
-	//      RISE_R27 variable, and every getenv argument is a string literal
-	//      except two pinned non-fire helpers;
+	//      _wgetenv, _dupenv_s, _wdupenv_s, GetEnvironmentVariable[AW], putenv,
+	//      _putenv_s, setenv, unsetenv) names a RISE_FIRE_ or RISE_R27 variable,
+	//      and every getenv argument is a string literal except two pinned
+	//      non-fire helpers;
 	//   2. the fire library itself (Simulation/Fire, Utilities/FireProduction*,
-	//      FireCase*, FireFastMode.h, FireRunConfig.h) calls no environment
-	//      function at all, so no indirect helper can read one;
+	//      FireCase*, FireFastMode.h, FireRunConfig.h, and the two tools headers
+	//      it compiles, tools/fire_simulator_core.h and fire_simulator_3d_advance.h)
+	//      names no environment facility at all -- not as a call, a function
+	//      pointer or a macro alias (any getenv-family, _dupenv_s,
+	//      GetEnvironmentVariable/Strings, environ/_environ/_NSGetEnviron,
+	//      put/set/unsetenv token, or NSProcessInfo) -- so no indirect helper can
+	//      read one;
 	//   3. the Job constructor no longer reads RISE_FIRE_SEQUENCE_PREFLIGHT.
 	{
 		const fs::path library = repoRoot / "src" / "Library";
 		const std::regex environmentCall(
-			R"ENV(\b(?:std::)?(getenv|secure_getenv|_wgetenv|putenv|_putenv_s|_putenv|setenv|unsetenv)\s*\()ENV" );
+			R"ENV(\b(?:std::|::)?(getenv|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s|GetEnvironmentVariable[AW]?|putenv|_putenv_s|_putenv|_wputenv|_wputenv_s|setenv|unsetenv)\s*\()ENV" );
+		// Any mention of an environment facility in a fire-library file (rule 2).
+		const std::regex environmentToken(
+			R"ENV(\b(getenv|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s|GetEnvironmentVariable[AW]?|GetEnvironmentStrings[AW]?|ExpandEnvironmentStrings[AW]?|environ|_environ|__environ|_wenviron|_NSGetEnviron|putenv|_putenv|_putenv_s|_wputenv|_wputenv_s|setenv|unsetenv|NSProcessInfo)\b)ENV" );
 		// (relative path, exact argument text) of the getenv calls whose argument is
 		// not a literal; neither names a fire variable (both files are also checked
 		// for RISE_FIRE_ text below).
@@ -3650,16 +3659,29 @@ int main()
 		};
 		std::vector<std::string> violations;
 		std::size_t filesScanned = 0, fireFiles = 0, calls = 0;
+		std::vector<std::pair<fs::path,std::string>> sources;   // (path, path relative to src/Library or the repo)
 		for( const auto& entry : fs::recursive_directory_iterator( library ) ) {
 			if( !entry.is_regular_file() ) continue;
 			const std::string ext = entry.path().extension().string();
-			if( ext != ".cpp" && ext != ".h" && ext != ".mm" && ext != ".inl" ) continue;
-			const std::string rel = fs::relative( entry.path(), library ).generic_string();
-			const std::string raw = SlurpFile( entry.path() );
+			if( ext != ".cpp" && ext != ".h" && ext != ".mm" && ext != ".inl" && ext != ".inc" ) continue;
+			sources.emplace_back( entry.path(), fs::relative( entry.path(), library ).generic_string() );
+		}
+		// The tools headers compiled into the fire library (FireRunCheckpoint.h, FireCPUBackend.cpp).
+		const std::set<std::string> libraryTools = { "tools/fire_simulator_core.h", "tools/fire_simulator_3d_advance.h" };
+		for( const std::string& tool : libraryTools ) sources.emplace_back( repoRoot / tool, tool );
+		for( const auto& source : sources ) {
+			const std::string& rel = source.second;
+			const std::string raw = SlurpFile( source.first );
 			const std::string src = StripCommentsPreservingLayout( raw );
+			if( raw.empty() ) { violations.push_back( rel + ": missing or empty" ); continue; }
 			++filesScanned;
-			const bool fire = fireLibrary( rel );
-			if( fire ) ++fireFiles;
+			const bool fire = fireLibrary( rel ) || libraryTools.count( rel ) != 0;
+			if( fire ) {
+				++fireFiles;
+				for( std::sregex_iterator it( src.begin(), src.end(), environmentToken ), end; it != end; ++it )
+					violations.push_back( rel + ": names the environment facility " + (*it)[1].str() +
+						" in the fire library" );
+			}
 			for( std::sregex_iterator it( src.begin(), src.end(), environmentCall ), end; it != end; ++it ) {
 				++calls;
 				const std::string function = (*it)[1].str();
@@ -3677,7 +3699,6 @@ int main()
 				const std::size_t last = arguments.find_last_not_of( " \t\r\n" );
 				const std::string argument = first == std::string::npos ? std::string() :
 					arguments.substr( first, last - first + 1 );
-				if( fire ) violations.push_back( rel + ": " + function + "(" + argument + ") in the fire library" );
 				if( argument.find( "RISE_FIRE_" ) != std::string::npos || argument.find( "RISE_R27" ) != std::string::npos )
 					violations.push_back( rel + ": " + function + "(" + argument + ") names a fire run setting" );
 				if( function == "getenv" || function == "secure_getenv" || function == "_wgetenv" ) {
