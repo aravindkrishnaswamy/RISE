@@ -13,7 +13,9 @@
 // r246 study launches.  The options travel as FireCapstoneOptions::config (the library reads
 // no environment); guards fail the test if a setting does not reach the library (the CPU
 // backend is requested on every CPU row; the soot defaults and the other options change the
-// case record ID).  No solver state: on a planned case the metadata planner's largest single
+// case record ID).  Agreement is checked on every host, including the production owner's
+// process-memory admission; that every case plans (code 0) only on a host with 64 GiB or more,
+// where all of them fit (the r246 study runs only there).  No solver state: on a planned case the metadata planner's largest single
 // heap allocation is at most one byte per cell (FireCase::BuildMethaneV1's own pilot-mask check)
 // and all of it together under 16 bytes per cell, where the launch plan's largest allocation is
 // at least 16 bytes per cell (its probes' state fields).
@@ -212,6 +214,19 @@ Settings SootDefaults(const std::string& fuelId)
 		{"RISE_FIRE_SOOT_LTB_DIAMETER_NM", Text(fuel->DefaultSootLtbDiameterNM())}};
 }
 
+// Every configuration: both planners give the same code and refusal (Compare).  A case plans
+// (code 0) only where the production owner's memory admission fits the host: on a host with
+// 64 GiB or more every case here fits (the tier-10 reserve under the 32 GiB ceiling), so there it
+// must plan; a smaller host may refuse the larger tiers (host_memory_preflight_refused), in
+// both planners alike.
+bool PlansOnThisHost() { return FireRunHostMemory::PhysicalBytes() >= (UINT64_C(64) << 30); }
+
+void ExpectPlan(const int code, const std::string& what)
+{
+	Check(code != -1 && (!PlansOnThisHost() || code == 0), what,
+		"code " + std::to_string(code) + (PlansOnThisHost() ? " (this host plans every case)" : ""));
+}
+
 FireCapstoneOptions Options(const FuelCase& f, double tier)
 {
 	FireCapstoneOptions o;
@@ -244,10 +259,10 @@ int main()
 				// Guards: a dropped run setting fails here rather than comparing two default plans.
 				Check(FireCPUBackendRequested(With(o, backend).config) == cpu, name.str() + ": the backend setting reaches the library");
 				std::string bareId, sootId, allId;
-				Check(Compare(name.str() + " bare", o, backend, tally, &bareId) == 0, name.str() + " bare: plans");
+				ExpectPlan(Compare(name.str() + " bare", o, backend, tally, &bareId), name.str() + " bare: plans");
 				Settings soot = SootDefaults(f.fuel);
 				soot.insert(soot.end(), backend.begin(), backend.end());
-				Check(Compare(name.str() + " soot defaults", o, soot, tally, &sootId) == 0, name.str() + " soot defaults: plans");
+				ExpectPlan(Compare(name.str() + " soot defaults", o, soot, tally, &sootId), name.str() + " soot defaults: plans");
 				Check(!bareId.empty() && !sootId.empty() && sootId != bareId,
 					name.str() + ": the soot defaults reach the case (its record ID changes)");
 				// The other identity-bearing options cost a tier-10 launch plan each; tiers 4 and 6 cover them.
@@ -257,7 +272,7 @@ int main()
 				all.push_back({"RISE_FIRE_PILOT_DURATION", "3"});
 				all.push_back({"RISE_FIRE_ENCLOSURE_SKIRT_M", "0.5"});
 				if (std::string(f.fuel) == "wood") all.push_back({"RISE_FIRE_CONDENSABLE_YIELD", "0.1"});
-				Check(Compare(name.str() + " all options", o, all, tally, &allId) == 0, name.str() + " all options: plans");
+				ExpectPlan(Compare(name.str() + " all options", o, all, tally, &allId), name.str() + " all options: plans");
 				Check(!allId.empty() && allId != bareId && allId != sootId,
 					name.str() + ": the other options reach the case (its record ID changes)");
 			}
@@ -303,26 +318,29 @@ int main()
 	{
 		FireCapstoneOptions o = Options(methane, 6.0);
 		o.r244LateralDouble = true;
-		Check(Compare("r244", o, {}, tally) == 0, "r244 lateral-double study: plans");
-		Check(Compare("r244 soot defaults", o, SootDefaults("methane"), tally) == 0, "r244 with soot defaults: plans");
+		ExpectPlan(Compare("r244", o, {}, tally), "r244 lateral-double study: plans");
+		ExpectPlan(Compare("r244 soot defaults", o, SootDefaults("methane"), tally), "r244 with soot defaults: plans");
 		o.r245AcceptedBudget = true;
-		Check(Compare("r244+r245", o, {}, tally) == 0, "r244+r245 study: plans");
+		ExpectPlan(Compare("r244+r245", o, {}, tally), "r244+r245 study: plans");
 		o = Options(methane, 8.0);
 		o.r245AcceptedBudget = true;
-		Check(Compare("r245 tier 8", o, {}, tally) == 0, "r245 accepted budget at tier 8: plans");
+		ExpectPlan(Compare("r245 tier 8", o, {}, tally), "r245 accepted budget at tier 8: plans");
 	}
 
 	// The r246 top-double study: its probes run the production Metal owner's device preflight.
 	FireProductionComputeCapability capability;
 	QueryFireProductionComputeCapability(capability);
-	if (capability.available) {
+	// Only where every case fits: elsewhere the launch plan's r246 preallocation (a memory and
+	// device check the metadata planner does not make) can refuse first, with its own reason.
+	if (capability.available && PlansOnThisHost()) {
 		FireCapstoneOptions o = Options(methane, 6.0);
 		o.r244LateralDouble = o.r245AcceptedBudget = o.r246TopDouble = true;
-		Check(Compare("r246", o, {}, tally) == 0, "r246 top-double study: plans");
+		ExpectPlan(Compare("r246", o, {}, tally), "r246 top-double study: plans");
 		Check(Compare("r246 cpu", o, {{"RISE_FIRE_BACKEND", "cpu"}}, tally) == 93,
 			"r246 refuses the CPU backend (93, with the driver's reason)");
 	} else {
-		std::cout << "skip: r246 study (no Metal device: " << capability.structuredError << ")\n";
+		std::cout << "skip: r246 study (" << (capability.available ? std::string("host under 64 GiB") :
+			"no Metal device: " + capability.structuredError) << ")\n";
 	}
 
 	std::cout << "compared " << tally.compared << " configurations (" << tally.succeeded << " planned); launch plan "

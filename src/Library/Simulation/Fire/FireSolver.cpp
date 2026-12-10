@@ -886,8 +886,14 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	capstone_.sealPartialWindow=partialWindow_;
 	const auto configured=launch_;
 	FireRun::ProductionTemporalLaunch launch;
-	if (FireRun::PlanProductionTemporalLaunch(capstone_,launch)!=0 ||
-		launch.launchCase.caseRecordId!=configured.launchCase.caseRecordId ||
+	// The full launch plan makes the r246 preallocation and samples the process's memory
+	// again: a refusal here is reported as itself, not as a changed case.
+	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch);
+	if (planned==91) return Fail(error,"the production fire launch refuses this tier or these run settings");
+	if (planned!=0) return Fail(error,"the production fire launch was refused at Start: "+
+		(launch.launchCase.structuredError.empty() ? std::string("its case or window could not be derived") :
+		launch.launchCase.structuredError));
+	if (launch.launchCase.caseRecordId!=configured.launchCase.caseRecordId ||
 		launch.window.targetTimeS!=configured.window.targetTimeS)
 		return Fail(error,"the fire case changed between Configure and Start");
 	auto& p=launch.persistence;

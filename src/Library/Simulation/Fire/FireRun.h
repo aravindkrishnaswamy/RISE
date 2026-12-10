@@ -130,12 +130,15 @@ namespace RISE
 	//! FireCase alone.  The launch plan runs RunFireMethaneDriver twice (a
 	//! geometry probe and the launch case), and each probe allocates and
 	//! initialises the full 3D solver state.  This derives the same two case
-	//! records, makes the probes' scope, fuel, option and CPU-backend checks,
-	//! and allocates no field.  Same codes: 0, 91 (options or environment) or
-	//! 93 (case or window).  It does not repeat the probes' resource admissions
-	//! (the process memory ceiling, and the r246 study's Metal device and
-	//! memory preallocation): PlanProductionTemporalLaunch, which a real launch
-	//! still runs, makes them.
+	//! records, makes the probes' scope, fuel, option, CPU-backend and
+	//! process-memory admission checks (the owner's certified working set plus
+	//! 2 GiB under min(RAM/2, 32 GiB), against the process's memory now), and
+	//! allocates no field.  Same codes: 0, 91 (options or environment) or 93
+	//! (case, admission or window).  It does not make the r246 study's Metal
+	//! device and memory preallocation checks: PlanProductionTemporalLaunch,
+	//! which a real launch still runs, makes them.  (The memory sample is the
+	//! process's now; the launch plan samples it with its probe's fields
+	//! allocated, so at the margin the launch plan can refuse where this does not.)
 	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
 		ProductionTemporalWindowMetadata& metadata);
 	//! window_launch.v1 and its seal in options.outputDirectory.  0 or 92.

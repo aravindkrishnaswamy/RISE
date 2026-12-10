@@ -228,8 +228,10 @@ namespace RISE
 		// RunFireMethaneDriver's case derivation (FireRunDriver.cpp) for a probe that
 		// takes no step, without the state it then allocates: the scope refusals such a
 		// probe can reach, the fuel, the authored case with its identity-bearing options,
-		// the case references, FireCase::BuildMethaneV1 and the CPU backend's admission.
-		// structuredError is the driver's.  FireRunWindowMetadataTest holds the two equal.
+		// the case references, FireCase::BuildMethaneV1, the CPU backend's admission and the
+		// production owner's process-memory admission (formulas and a memory sample; no
+		// field).  structuredError is the driver's.  FireWindowMetadataTest holds the two
+		// equal.  Not made here: the r246 study's Metal device and memory preallocation.
 		bool DeriveProbeCase(const FireCapstoneOptions& options,const CaseProbe& probe,
 			FireCase::RecordV1& caseRecord,std::string& structuredError)
 		{
@@ -296,6 +298,27 @@ namespace RISE
 				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
 				if(!FireCPUBackendAdmits(shape,reason)){
 					structuredError="host_memory_preflight_refused:"+reason;return false;}
+			}
+			if(probe.portedProductionTransport){
+				// The driver's host-memory admission for the projected-Heun owner: the next
+				// step's certified working set (the CPU backend's, or the Metal owner's
+				// reserve) plus 2 GiB under min(RAM/2, 32 GiB).  A probe takes no step, so
+				// the driver accepts a missing Metal certificate (a build without Metal).
+				PeriodicMACShape shape;
+				shape.nx=static_cast<std::size_t>(caseRecord.derived.nx);
+				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
+				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
+				shape.cellWidthM=caseRecord.derived.cellWidthM;
+				FireProductionProjectionShape cpuShape;
+				cpuShape.nx=shape.nx;cpuShape.ny=shape.ny;cpuShape.nz=shape.nz;
+				cpuShape.cellWidthM=static_cast<float>(shape.cellWidthM);
+				std::uint64_t ownerBytes=0u;
+				const bool certified=probe.cpuBackend?FireCPUBackendWorkingSetBytes(cpuShape,ownerBytes):
+					ProductionOwnerObservationReserveBytes(shape,false,ownerBytes);
+				if(!certified&&probe.cpuBackend){
+					structuredError="host_memory_certificate_unavailable";return false;}
+				if(FireRunHostMemory::ProductionPolicy(ownerBytes).Stop(FireRunHostMemory::Read())){
+					structuredError="host_memory_preflight_refused";return false;}
 			}
 			return true;
 		}
