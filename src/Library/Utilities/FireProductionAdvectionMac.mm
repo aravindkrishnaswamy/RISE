@@ -7891,11 +7891,16 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 		}
 		struct EOSPrefixTableCache
 		{
-			std::mutex mutex;id<MTLDevice> device=nil;id<MTLBuffer> table=nil;
-			std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
-			std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u;
-			//! The table's node count: certified and fast-mode runs never share a table.
-			std::uint32_t nodes=0u;
+			struct Entry
+			{
+				id<MTLDevice> device=nil;id<MTLBuffer> table=nil;
+				std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
+				std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u;
+			};
+			std::mutex mutex;
+			//! One entry per node count, so a certified run (2^24-1 nodes) and a fast-mode
+			//! run (1023 nodes) in one process never share or evict each other's table.
+			std::map<std::uint32_t,Entry> entries;
 		};
 		EOSPrefixTableCache& SharedEOSPrefixTableCache()
 		{
@@ -8333,10 +8338,11 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				std::memcpy(&minimumBits,&eosMetadata_.temperatureMinK,sizeof(minimumBits));
 				std::memcpy(&maximumBits,&eosMetadata_.temperatureMaxK,sizeof(maximumBits));
 				const std::uint32_t nodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
-				if(cache.table&&cache.device==context_.device&&cache.minimumTemperatureBits==minimumBits&&
-					cache.maximumTemperatureBits==maximumBits&&cache.nodes==nodes&&std::memcmp(cache.thermochemistry.data(),
+				EOSPrefixTableCache::Entry& entry=cache.entries[nodes];
+				if(entry.table&&entry.device==context_.device&&entry.minimumTemperatureBits==minimumBits&&
+					entry.maximumTemperatureBits==maximumBits&&std::memcmp(entry.thermochemistry.data(),
 						eosThermoHost_.data(),sizeof(float)*eosThermoHost_.size())==0){
-					eosPrefixTable_=cache.table;return true;}
+					eosPrefixTable_=entry.table;return true;}
 				id<MTLBuffer> table=[context_.device newBufferWithLength:EOSPrefixTableBytes(nodes)
 					options:MTLResourceStorageModePrivate];
 				id<MTLBuffer> scratch=[context_.device newBufferWithLength:2u*sizeof(std::uint32_t)
@@ -8372,8 +8378,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				if([command status]!=MTLCommandBufferStatusCompleted){
 					if(error)*error=MetalError("projected-Heun EOS prefix table build failed",[command error]);
 					return false;}
-				cache.device=context_.device;cache.table=table;cache.thermochemistry=eosThermoHost_;
-				cache.minimumTemperatureBits=minimumBits;cache.maximumTemperatureBits=maximumBits;
+				entry.device=context_.device;entry.table=table;entry.thermochemistry=eosThermoHost_;
+				entry.minimumTemperatureBits=minimumBits;entry.maximumTemperatureBits=maximumBits;
 				eosPrefixTable_=table;return true;
 			}
 			std::vector<std::shared_ptr<unsigned char> > issuedTargetCapabilities_;
