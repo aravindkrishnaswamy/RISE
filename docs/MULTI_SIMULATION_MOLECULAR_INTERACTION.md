@@ -52,10 +52,13 @@ Status legend: **done** (implemented and verified where stated), **partial**
     `RISE_FIRE_NONCANONICAL_DETAIL`) into instance-owned state.
     `FireProductionCanonicalSourceAuthority::Build` is static today, so the
     state has to arrive through its request or a runner object.
+  - Gate `FireSolver::Startable`'s `!side_.empty()` requirement
+    (`FireSolver.cpp:945`) on `legacyFrameExport` so OpenVDB-free / coupled /
+    in-memory runs do not need a legacy side-output directory.
   - 1c depends on 1b: the singleton exists only to apply environment options
     once per process.
 - **1f, not started: `PlanProductionTemporalWindowMetadata` and uniform
-  `bool coupled`.** See open question 1.
+  `bool coupled`.** Resolved below (decision 1).
 
 **Next concrete step (on the Mac):**
 
@@ -65,40 +68,58 @@ Status legend: **done** (implemented and verified where stated), **partial**
    checks every native frame against the legacy VDB import. That check is the
    real proof that version 6 frames carry the same payload version 5 published,
    and it has never run.
-3. Then do 1b (with the `.mm` sites), then 1c, then 1f.
+3. Complete Slice 1 (`1b` with the `.mm` sites, then `1c`, then `1f`), then
+   Slice 2 (`schema_version: 3`, provenance, 8 tail-appended `IJob` virtuals),
+   then the macOS/Unix + `BuildParityTest` parts of Slice 3 (`STRICT_FP_LIB_SRCS`,
+   `STRICT_FP_TESTS`, Unix `rise_sim` order-only prereq). Slice 4 (Win32
+   `SimulationProcess` / `SimulationBakeManager` parity) is deferred and
+   non-blocking (decision 4).
 
-**Open questions for the owner:**
+**Resolved decisions (2026-12-10):**
 
-1. **1f has no definition.**
-   - The spec names a "zero-allocation `PlanProductionTemporalWindowMetadata(...)`"
-     but does not say what it returns or who calls it.
-   - The nearest existing code is `BuildProductionTemporalWindowPlan` /
-     `ProductionTemporalWindowPlan` (`FireRun.h:41,114`, `FireRun.cpp:43`).
-   - The `coupled` expression exists in two forms:
-     - `SceneSimulationWorker.cpp:270-271` (`group || !spec.portSources.empty()`)
-     - `SceneSimulation.cpp:190,234,532` (`portSources` only)
-   - `SceneEditController::PrepareSceneLive_` (`src/Library/SceneEditor/SceneEditController.cpp:21534`)
-     does not compute it.
-   - Decide what the metadata struct holds (frame window, cadence, step bounds?)
-     and whether `coupled` should include group membership everywhere.
-2. **`schema_version: 2` is already taken.**
-   - Upstream's premixed burner (`fire.premixed`, merged in `bc962e0d2`)
-     already gives `FireSequenceManifest` schema 2. It means
-     `premixed_spectral_chem_preview_v1` SPDs and exact chem quadrature
+1. **1f definition (`PlanProductionTemporalWindowMetadata` & uniform `bool coupled`).**
+   - `PlanProductionTemporalLaunch` (`FireRun.cpp:153-171`) currently calls
+     `RunFireMethaneDriver(1u, 0u, ...)` **twice** during `FireSolver::Configure`
+     just to derive `dimensions`, `flowThroughTimeS`, `caseRecordId`, and
+     `ProductionTemporalWindowPlan`, allocating full 3D solver arrays on every
+     GUI edit / `PlanSimulations` call. `PlanProductionTemporalWindowMetadata(...)`
+     is the zero-allocation replacement that derives that metadata directly from
+     `FireCase` without allocating 3D state arrays.
+   - Define `bool coupled = (SceneGroupOf(specs, spec.name) != nullptr) || !spec.portSources.empty()`
+     uniformly across `SceneSimulationWorker.cpp:270-271` (already matches),
+     `SceneSimulation.cpp:190, 234, 532`, and `SceneEditController::PrepareSceneLive_`
+     (`SceneEditController.cpp:21534`), so live GUI playback routes or refuses
+     coupled members cleanly instead of stepping them solo.
+2. **Multiphase `FireSequence` schema version moves from `2` to `3`.**
+   - Upstream's `fire.premixed` (`bc962e0d2`) already claimed `schema_version: 2`
+     for `premixed_spectral_chem_preview_v1` SPDs and exact chem quadrature
      (`FireSequence.cpp:674-678, 790`).
-   - Slice 2 of this plan assumed schema 2 would mean fire.methane V2
-     (`"steam"`, `"H2O(l)"`).
-   - Decide whether to share schema 2 with a discriminator or move this plan
-     to schema 3.
-3. **The legacy `RISE_FIRE_SEQUENCE_PREFLIGHT` read.**
-   - 1e kept a single read of this variable in the `Job` constructor for
-     compatibility.
-   - The 1b ban will forbid it. Either drop it, since its only known user,
-     `tools/fire/r275/follow_render.py`, sets the default, or make it a CLI or
-     scene option.
-4. **Who owns the premixed failures.** See the [premixed check](#premixed-burner-tests-on-plain-master).
-   They are not part of this effort, but they keep the full Windows test run
-   from being clean.
+   - Rather than overloading `2`, this plan's multiphase fire sequence manifest
+     uses **`schema_version: 3`** (monotonic: `1` = frozen dry OpenVDB-only;
+     `2` = `fire.premixed` spectral chem SPDs; `3` = native `"grid.v1"` +
+     optional `"steam"` / `"H2O(l)"` aerosol record + `[250, 5000] K` thermo
+     domain with clamped transport/HITEMP subdomains). Treat every
+     "`schema_version: 2`" reference in Appendix A for multiphase fire/water
+     manifests as `schema_version: 3`.
+3. **Drop the legacy `RISE_FIRE_SEQUENCE_PREFLIGHT` env read in Slice 1b.**
+   - Remove the compatibility `std::getenv("RISE_FIRE_SEQUENCE_PREFLIGHT")` in
+     the `Job` constructor when landing 1b so `AbiAndCodeInvariantsTest`'s
+     `RISE_FIRE_*` ban has zero exceptions. Its only in-repo caller
+     (`tools/fire/r275/follow_render.py`) passes `used` (already the default);
+     `Job::SetFireSequencePreflightPolicy(...)` (and a CLI/scene option if
+     needed) replaces it.
+4. **Platform policy: macOS / Metal (+ Unix) is primary; Windows is best-effort.**
+   - Do **not** remove existing Windows support, and keep all 5 build projects
+     in lockstep for added/removed `src/Library/` files so `BuildParityTest`
+     stays green (`AGENTS.md` invariant).
+   - However, do **not** spend effort bending over backwards for Windows-only
+     runtime parity. **Slice 4** (Win32 `SimulationProcess` /
+     `SimulationBakeManager` parity) and Windows-only `RISE.sln` /
+     `run_all_tests.ps1` / MSVC Debug DLL-staging polish in **Slice 3** are
+     **deferred / non-blocking** for Phase 0 exit and subsequent phases.
+   - Open question on premixed Windows test failures: out of scope for this
+     effort (Windows-only, predates branch; see
+     [premixed check](#premixed-burner-tests-on-plain-master)).
 
 **Mac/Metal checks never run on this branch:**
 
@@ -145,7 +166,7 @@ compiled and its tests run before the next starts.
 | 1c | Delete `Process().live` / `Process().applied`; instance-owned `FireProductionSource.cpp:223` statics; synchronous heap-owned `FireStepRunner` | not started |
 | 1d | `FireCPUBackend::ParallelSlices` through the persistent `FireProductionCPUPool` | **done** |
 | 1e | Fire sequence preflight policy stored on `Job` | **done** (the ban on its legacy env read waits for 1b) |
-| 1f | Zero-allocation `PlanProductionTemporalWindowMetadata` and uniform `bool coupled` | not started (needs a definition; see open question 1) |
+| 1f | Zero-allocation `PlanProductionTemporalWindowMetadata` and uniform `bool coupled` | not started (defined in decision 1) |
 | — | Modernize `tests/FireSolverTest.cpp` | **done** (Windows); POSIX side not compiled |
 
 What 1a landed:
@@ -199,13 +220,13 @@ The `FireSolverTest` work:
   condition (MSVC evaluates arguments right to left).
 - New `--configuration-only` mode skips the roughly one-hour bake.
 
-#### Slice 2: `schema_version: 2`, provenance and `IJob` (spec §5.1 item 2)
+#### Slice 2: `schema_version: 3`, provenance and `IJob` (spec §5.1 item 2; decision 2)
 
 | Item | Status |
 |---|---|
 | `FireMethaneSolverVersion = "6"` | **done** (pulled into 1a) |
 | `grid.v1` SHA frame receipts | **partial**: v2 receipt with `grid_sha256` for the single `"volume"` output; multi-output receipts not started |
-| `schema_version: 2` with `"steam"` in `g/m3`, validated in `FireSequence.cpp` and `describeOutputs` | not started (see open question 2) |
+| `schema_version: 3` with `"grid.v1"` and `"steam"` in `g/m3`, validated in `FireSequence.cpp` and `describeOutputs` | not started (decision 2: bumped from 2 to 3 to avoid `fire.premixed` collision) |
 | Optional 2D `"bed"` `grid.v1` output (`FireParameterSchema.cpp`, `FireSolver.cpp`) | not started |
 | `AttachSolverCache`: locate the `"volume"` entry in `d.outputs`; host `d.fidelity` as the authoritative ceiling | **partial**: receipt format/digest checks only |
 | Native solver-cache branch in `FireSequenceManifest::PreflightPredictive` | not started |
@@ -219,27 +240,33 @@ The `FireSolverTest` work:
 
 Nothing in this slice has started:
 
-- Unified `STRICT_FP_LIB_SRCS` (+ `_MM_`) across all 5 build projects.
-  `Library.vcxproj` gets `Strict` FP **and** `NotUsing` PCH.
-- Explicit `STRICT_FP_TESTS` across the `Makefile` and `rise-tests/CMakeLists.txt`.
-- `rise_sim` and `simulation_cache_import` targets, plus deduplicated
-  Release/Debug `stage_rise_{test,tool}_dlls`.
-- `RISE.sln` targets.
-- Unix `rise_sim` order-only prerequisite.
-- A `run_all_tests.ps1` tool preflight that is safe with `-NoBuild`.
+- **Required for Phase 0 exit:**
+  - Unified `STRICT_FP_LIB_SRCS` (+ `_MM_`) across all 5 build projects
+    (`BuildParityTest` parity; `Library.vcxproj` gets `Strict` FP **and**
+    `NotUsing` PCH).
+  - Explicit `STRICT_FP_TESTS` across the `Makefile` and `rise-tests/CMakeLists.txt`.
+  - Unix `rise_sim` order-only prerequisite in `Makefile`.
+- **Deferred / best-effort (Windows-only; decision 4):**
+  - `rise_sim` / `simulation_cache_import` CMake/MSVC targets and Release/Debug
+    `stage_rise_{test,tool}_dlls`.
+  - `RISE.sln` targets and `-NoBuild`-safe `run_all_tests.ps1` tool preflight.
 
-The five upstream `Premixed*.cpp` files show why this slice is needed:
+The five upstream `Premixed*.cpp` files show why the `NotUsing` PCH rule in
+`Library.vcxproj` is clean to keep alongside `STRICT_FP_LIB_SRCS`:
 
 - In `Library.vcxproj` they set a strict FP model but still use the
   precompiled header, so MSVC warns C4651, C4652 and C4653 on each.
 - `PremixedChemistryRecords.cpp`, `PremixedChemistry.cpp`,
   `PremixedProjection.cpp`, `PremixedBurnerSolver.cpp` and
   `PremixedVenturiModel.cpp` all warn.
-- Slice 3's `NotUsing` PCH rule fixes them; they belong in `STRICT_FP_LIB_SRCS`.
+- Adding `NotUsing` PCH fixes those warnings; they belong in `STRICT_FP_LIB_SRCS`.
+  (If Windows is ever re-tested after Slice 3, re-check the baseline
+  `FireCaseTest` / `FireSimulationSolverTest` FP failures.)
 
-#### Slice 4: Win32 `SimulationProcess` / `SimulationBakeManager` parity (spec §5.1 item 3, last bullet)
+#### Slice 4: Win32 `SimulationProcess` / `SimulationBakeManager` parity (deferred / non-blocking; decision 4)
 
-Nothing in this slice has started:
+Deferred per owner platform policy (do not remove Windows support, but do not
+block Phase 0–4 on Win32 runtime infrastructure):
 
 - `ProcessInfoWin32`.
 - The `0x7fffffffu`-offset `AdvisoryFileLock` (the `TestGpuLock` fix).
@@ -251,16 +278,20 @@ Nothing in this slice has started:
 
 ### Phase 0 gates
 
-| Gate | Windows MSVC | macOS |
+macOS (Metal + CPU) + `BuildParityTest` + `AbiAndCodeInvariantsTest` are the
+authoritative Phase 0 exit gates; Windows results are recorded for reference
+only (decision 4).
+
+| Gate | macOS (authoritative) | Windows MSVC (reference / best-effort) |
 |---|---|---|
-| `FireSolverTest` | **pass**: 66/66, full bake + stop/resume byte identity (61 min, before the master sync); after the sync `--configuration-only` passes | not run |
-| Other fire unit/solver/CPU tests | **partial**: see the [Windows baseline](#windows-test-baseline); `FireCaseTest` and `FireSimulationSolverTest` fail on clean master too; Metal-only tests skip | not run |
-| `SimulationBakeManagerTest` (incl. `TestGpuLock`) | **fail**: 4 failures that predate this work (slice 4) | not run |
-| `BuildParityTest` | **pass** (44/0 after the sync) | not run |
-| `AbiAndCodeInvariantsTest` | **pass** (470/0); the `RISE_FIRE_*` ban is not added yet | not run |
+| `FireSolverTest` | not run | **pass**: 66/66, full bake + stop/resume byte identity (61 min, before the master sync); after the sync `--configuration-only` passes |
+| Other fire unit/solver/CPU tests | not run | **partial**: see the [Windows baseline](#windows-test-baseline); `FireCaseTest` and `FireSimulationSolverTest` fail on clean master too; Metal-only tests skip |
+| `SimulationBakeManagerTest` (incl. `TestGpuLock`) | not run | **deferred** (4 pre-existing Win32 failures; Slice 4 deferred) |
+| `BuildParityTest` | not run | **pass** (44/0 after the sync) |
+| `AbiAndCodeInvariantsTest` | not run | **pass** (470/0); the `RISE_FIRE_*` ban is not added yet |
 | Native `grid.v1` `fire_medium` render | not run (the frames load; no render yet) | not run |
-| Fresh-checkout Release & Debug | Release and Debug `RISE.lib` built clean before the sync; Release clean of this branch's code after the sync; no fresh checkout | not run |
-| `schema_version: 1` dry v5 caches bit-identical | **partial**: legacy writer bytes unchanged by construction; `FireCachePlaybackTest` and `SimulationGoldenCacheTest` pass | not run |
+| Clean warning-free build (`make`, Xcode) | not run | Release and Debug `RISE.lib` built clean before the sync; Release clean of this branch's code after the sync |
+| `schema_version: 1` dry v5 caches bit-identical | not run | **partial**: legacy writer bytes unchanged by construction; `FireCachePlaybackTest` and `SimulationGoldenCacheTest` pass |
 
 ## Decisions and review notes
 
@@ -285,13 +316,18 @@ Appendix A's revision note.
   `FireProductionCPUParallelScope` inside `ParallelSlices` does that, with no
   per-Picard-iteration thread creation.
 - **The preflight policy lives on `Job`, not in a global.**
-  - The constructor still reads `RISE_FIRE_SEQUENCE_PREFLIGHT=all` once, for
-    compatibility (open question 3).
+  - The constructor temporarily still reads `RISE_FIRE_SEQUENCE_PREFLIGHT=all`
+    once; Slice 1b removes that read completely (decision 3).
   - The only in-repo user is `tools/fire/r275/follow_render.py`, which sets
     `used`, the default.
 - **1b/1c moved to the Mac.** The 43 `getenv` reads in Metal-only `.mm` files
   cannot be compiled or tested on Windows, and 1c needs 1b.
-- **1f is waiting on the owner.** See open question 1.
+- **1f is defined (decision 1).** Zero-allocation `FireCase` metadata derivation
+  for `FireSolver::Configure` + uniform `bool coupled` across
+  `SceneSimulationWorker`, `SceneSimulation`, and `SceneEditController`.
+- **Platform focus (decision 4).** macOS / Metal (+ Unix) is primary going
+  forward; keep Windows compiling / `BuildParityTest` green without bending
+  over backwards on Win32 runtime infrastructure (Slice 4 deferred).
 - **Windows test-harness lessons.** Both are recorded so nobody rediscovers
   them:
   - A child process's stdout is CRT text mode on Windows, so parsed lines end
