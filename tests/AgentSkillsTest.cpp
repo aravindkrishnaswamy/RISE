@@ -1840,6 +1840,17 @@ static void TestSectionsGuardAndRootOrder()
 			}
 		}
 		Check( allFit, "every skill section fits the result budget (worst " + worstName + ": " + std::to_string( worst ) + " B)" );
+		// The whole-skill guard is on the FINAL serialized result, not the raw markdown: a whole-skill
+		// answer that carries markdown is never over the budget (JSON escaping grows the text).
+		bool wholeOk = true; std::string wholeBad; std::size_t sawWhole = 0, sawIndex = 0;
+		for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) {
+			const std::string raw = guarded.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"read_skill\",\"params\":{\"name\":\"" + e.name + "\"}}" );
+			if( raw.find( "\"markdown\"" ) != std::string::npos ) {
+				++sawWhole;
+				if( raw.size() > AgentRpcDispatcher::kExternalSkillGuardBytes + 80 ) { wholeOk = false; wholeBad = e.name + " (" + std::to_string( raw.size() ) + " B)"; }
+			} else ++sawIndex;
+		}
+		Check( wholeOk && sawWhole > 0 && sawIndex > 0, "a whole-skill answer is within the serialized budget " + wholeBad );
 	}
 
 	// Root order: an exe-relative root beats ./skills/agent (the harness's cwd),
