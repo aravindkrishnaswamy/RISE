@@ -542,8 +542,15 @@ static void TestProxy( const std::string& scenePathA, const std::string& scenePa
 	out = proxy.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
 	{
 		JsonValue v; std::string e;
-		Check( out.size() == 1 && JsonParse( out[0], v, e ) && v.get( "result" ).get( "tools" ).size() == 54,
-		       "waiting: tools/list comes from the null-session adapter (54 tools)" );
+		// The waiting adapter is GuiFull/Commit (widest attachable set); compare
+		// against that class's own list rather than a literal count.
+		AgentMcpAdapter ref( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue rv; std::string re;
+		const bool refOk = JsonParse( ref.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), rv, re );
+		Check( refOk && out.size() == 1 && JsonParse( out[0], v, e ) &&
+		       v.get( "result" ).get( "tools" ).size() == rv.get( "result" ).get( "tools" ).size() &&
+		       v.get( "result" ).get( "tools" ).size() < 54,
+		       "waiting: tools/list comes from the null-session GuiFull adapter (the S3 external set)" );
 	}
 	out = proxy.HandleLine( Call( 3, "read_document" ) );
 	Check( out.size() == 1 && IsToolError( out[0] ) &&
