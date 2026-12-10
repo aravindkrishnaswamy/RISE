@@ -942,7 +942,23 @@ kernel void k_momentum_x(
 	uXStar[fi] = uX[fi];
 	if (inMaskX[fi] != 0 || thetaX[fi] <= 0.0f) return;
 	bool perX = (u.bcFlags & 1u) != 0u;
-	if ((tid.x == 0 || tid.x == u.nx) && !perX) return;
+	if ((tid.x == 0 || tid.x == u.nx) && !perX) {
+		float uC = uX[fi];
+		if (tid.x == 0 && (u.bcOpenMask & 1u) != 0u) {
+			if (uC > 0.0f) uXStar[fi] = uC / (1.0f + u.dt * uC * u.invDx);
+			else if (uC < 0.0f) {
+				float uR = uX[faceXIdx(1, tid.y, tid.z, u.nx, u.ny)];
+				uXStar[fi] = uC - u.dt * uC * (uR - uC) * u.invDx;
+			}
+		} else if (tid.x == u.nx && (u.bcOpenMask & 2u) != 0u) {
+			if (uC < 0.0f) uXStar[fi] = uC / (1.0f + u.dt * (-uC) * u.invDx);
+			else if (uC > 0.0f) {
+				float uL = uX[faceXIdx(u.nx - 1, tid.y, tid.z, u.nx, u.ny)];
+				uXStar[fi] = uC - u.dt * uC * (uC - uL) * u.invDx;
+			}
+		}
+		return;
+	}
 	bool perY = (u.bcFlags & 2u) != 0u;
 	bool perZ = (u.bcFlags & 4u) != 0u;
 
@@ -1018,7 +1034,23 @@ kernel void k_momentum_y(
 	uYStar[fi] = uY[fi];
 	if (inMaskY[fi] != 0 || thetaY[fi] <= 0.0f) return;
 	bool perY = (u.bcFlags & 2u) != 0u;
-	if ((tid.y == 0 || tid.y == u.ny) && !perY) return;
+	if ((tid.y == 0 || tid.y == u.ny) && !perY) {
+		float vC = uY[fi];
+		if (tid.y == 0 && (u.bcOpenMask & 4u) != 0u) {
+			if (vC > 0.0f) uYStar[fi] = vC / (1.0f + u.dt * vC * u.invDx);
+			else if (vC < 0.0f) {
+				float vU = uY[faceYIdx(tid.x, 1, tid.z, u.nx, u.ny)];
+				uYStar[fi] = vC - u.dt * vC * (vU - vC) * u.invDx;
+			}
+		} else if (tid.y == u.ny && (u.bcOpenMask & 8u) != 0u) {
+			if (vC < 0.0f) uYStar[fi] = vC / (1.0f + u.dt * (-vC) * u.invDx);
+			else if (vC > 0.0f) {
+				float vD = uY[faceYIdx(tid.x, u.ny - 1, tid.z, u.nx, u.ny)];
+				uYStar[fi] = vC - u.dt * vC * (vC - vD) * u.invDx;
+			}
+		}
+		return;
+	}
 	bool perX = (u.bcFlags & 1u) != 0u;
 	bool perZ = (u.bcFlags & 4u) != 0u;
 
@@ -1094,7 +1126,23 @@ kernel void k_momentum_z(
 	uZStar[fi] = uZ[fi];
 	if (inMaskZ[fi] != 0 || thetaZ[fi] <= 0.0f) return;
 	bool perZ = (u.bcFlags & 4u) != 0u;
-	if ((tid.z == 0 || tid.z == u.nz) && !perZ) return;
+	if ((tid.z == 0 || tid.z == u.nz) && !perZ) {
+		float wC = uZ[fi];
+		if (tid.z == 0 && (u.bcOpenMask & 16u) != 0u) {
+			if (wC > 0.0f) uZStar[fi] = wC / (1.0f + u.dt * wC * u.invDx);
+			else if (wC < 0.0f) {
+				float wT = uZ[faceZIdx(tid.x, tid.y, 1, u.nx, u.ny)];
+				uZStar[fi] = wC - u.dt * wC * (wT - wC) * u.invDx;
+			}
+		} else if (tid.z == u.nz && (u.bcOpenMask & 32u) != 0u) {
+			if (wC < 0.0f) uZStar[fi] = wC / (1.0f + u.dt * (-wC) * u.invDx);
+			else if (wC > 0.0f) {
+				float wB = uZ[faceZIdx(tid.x, tid.y, u.nz - 1, u.nx, u.ny)];
+				uZStar[fi] = wC - u.dt * wC * (wC - wB) * u.invDx;
+			}
+		}
+		return;
+	}
 	bool perX = (u.bcFlags & 1u) != 0u;
 	bool perY = (u.bcFlags & 2u) != 0u;
 

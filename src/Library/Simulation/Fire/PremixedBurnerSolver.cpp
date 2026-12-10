@@ -946,7 +946,26 @@ namespace RISE
 				for( uint32_t i = 0u; i <= nx; ++i ) {
 					const size_t fi = m_grid.FaceXIdx( i, j, k );
 					if( m_grid.inflowMaskX[fi] || m_grid.thetaX[fi] <= 0.0f ) continue;
-					if( ( i == 0u || i == nx ) && !perX ) continue;
+					if( ( i == 0u || i == nx ) && !perX ) {
+						const double uC = static_cast<double>( m_state.uX[fi] );
+						if( i == 0u && m_grid.bcXMin == PremixedBoundaryKind::OpenOutflow ) {
+							if( uC > 0.0 ) {
+								// Inward flow from stagnant ambient: Bernoulli total-pressure head loss du/dt = -u*|u|/dx
+								uXStar[fi] = static_cast<float>( uC / ( 1.0 + dtS * uC * invDx ) );
+							} else if( uC < 0.0 ) {
+								const double uR = static_cast<double>( m_state.uX[m_grid.FaceXIdx( 1u, j, k )] );
+								uXStar[fi] = static_cast<float>( uC - dtS * uC * ( uR - uC ) * invDx );
+							}
+						} else if( i == nx && m_grid.bcXMax == PremixedBoundaryKind::OpenOutflow ) {
+							if( uC < 0.0 ) {
+								uXStar[fi] = static_cast<float>( uC / ( 1.0 + dtS * ( -uC ) * invDx ) );
+							} else if( uC > 0.0 ) {
+								const double uL = static_cast<double>( m_state.uX[m_grid.FaceXIdx( nx - 1u, j, k )] );
+								uXStar[fi] = static_cast<float>( uC - dtS * uC * ( uC - uL ) * invDx );
+							}
+						}
+						continue;
+					}
 
 					const uint32_t cLi = ( i == 0u ) ? ( nx - 1u ) : ( i - 1u );
 					const uint32_t cRi = ( i == nx ) ? 0u : i;
@@ -1008,7 +1027,25 @@ namespace RISE
 				for( uint32_t i = 0u; i < nx; ++i ) {
 					const size_t fi = m_grid.FaceYIdx( i, j, k );
 					if( m_grid.inflowMaskY[fi] || m_grid.thetaY[fi] <= 0.0f ) continue;
-					if( ( j == 0u || j == ny ) && !perY ) continue;
+					if( ( j == 0u || j == ny ) && !perY ) {
+						const double vC = static_cast<double>( m_state.uY[fi] );
+						if( j == 0u && m_grid.bcYMin == PremixedBoundaryKind::OpenOutflow ) {
+							if( vC > 0.0 ) {
+								uYStar[fi] = static_cast<float>( vC / ( 1.0 + dtS * vC * invDx ) );
+							} else if( vC < 0.0 ) {
+								const double vU = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, 1u, k )] );
+								uYStar[fi] = static_cast<float>( vC - dtS * vC * ( vU - vC ) * invDx );
+							}
+						} else if( j == ny && m_grid.bcYMax == PremixedBoundaryKind::OpenOutflow ) {
+							if( vC < 0.0 ) {
+								uYStar[fi] = static_cast<float>( vC / ( 1.0 + dtS * ( -vC ) * invDx ) );
+							} else if( vC > 0.0 ) {
+								const double vD = static_cast<double>( m_state.uY[m_grid.FaceYIdx( i, ny - 1u, k )] );
+								uYStar[fi] = static_cast<float>( vC - dtS * vC * ( vC - vD ) * invDx );
+							}
+						}
+						continue;
+					}
 
 					const uint32_t im = static_cast<uint32_t>( WrapOrClamp( static_cast<int>( i ) - 1, nx, perX ) );
 					const uint32_t ip = static_cast<uint32_t>( WrapOrClamp( static_cast<int>( i ) + 1, nx, perX ) );
@@ -1071,7 +1108,25 @@ namespace RISE
 				for( uint32_t i = 0u; i < nx; ++i ) {
 					const size_t fi = m_grid.FaceZIdx( i, j, k );
 					if( m_grid.inflowMaskZ[fi] || m_grid.thetaZ[fi] <= 0.0f ) continue;
-					if( ( k == 0u || k == nz ) && !perZ ) continue;
+					if( ( k == 0u || k == nz ) && !perZ ) {
+						const double wC = static_cast<double>( m_state.uZ[fi] );
+						if( k == 0u && m_grid.bcZMin == PremixedBoundaryKind::OpenOutflow ) {
+							if( wC > 0.0 ) {
+								uZStar[fi] = static_cast<float>( wC / ( 1.0 + dtS * wC * invDx ) );
+							} else if( wC < 0.0 ) {
+								const double wT = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, j, 1u )] );
+								uZStar[fi] = static_cast<float>( wC - dtS * wC * ( wT - wC ) * invDx );
+							}
+						} else if( k == nz && m_grid.bcZMax == PremixedBoundaryKind::OpenOutflow ) {
+							if( wC < 0.0 ) {
+								uZStar[fi] = static_cast<float>( wC / ( 1.0 + dtS * ( -wC ) * invDx ) );
+							} else if( wC > 0.0 ) {
+								const double wB = static_cast<double>( m_state.uZ[m_grid.FaceZIdx( i, j, nz - 1u )] );
+								uZStar[fi] = static_cast<float>( wC - dtS * wC * ( wC - wB ) * invDx );
+							}
+						}
+						continue;
+					}
 
 					const uint32_t im = static_cast<uint32_t>( WrapOrClamp( static_cast<int>( i ) - 1, nx, perX ) );
 					const uint32_t ip = static_cast<uint32_t>( WrapOrClamp( static_cast<int>( i ) + 1, nx, perX ) );
