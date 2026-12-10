@@ -981,7 +981,7 @@ static void TestWireSurface()
 		Check( pJob != nullptr, "I: fixture derives" );
 		if( pJob ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
@@ -2407,7 +2407,7 @@ static void TestWireSurface()
 	// -32601 to every call.
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -4590,7 +4590,7 @@ static void TestWireSurface()
 
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -6004,7 +6004,7 @@ static void TestWireSurface()
 			// IsKnownToolName) and a verb can land in one but not the other
 			// -- advertised, and answering -32601 to every call.
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
@@ -6645,7 +6645,7 @@ static void TestWeftColorArgument()
 		Check( pJob != nullptr, "M-e: fixture derives" );
 		if( pJob ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(
 			           "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\",\"params\":{}}" ),
@@ -8021,7 +8021,7 @@ static void TestWireSurface()
 	// grepping vary_material finds a test rather than only a loop.
 	{
 		std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob );
-		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+		Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		Agent::JsonValue listEnv; std::string lerr;
 		Check( Agent::JsonParse( mcp.HandleLine(
@@ -8162,7 +8162,7 @@ static void TestWireSurface()
 		Check( pJob4 != nullptr, "H-all MCP: fixture derives" );
 		if( pJob4 ) {
 			std::unique_ptr<Agent::AgentSession> mcpSess = Agent::AgentSession::WrapJob( pJob4 );
-			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit );
+			Agent::AgentMcpAdapter mcp( std::move( mcpSess ), Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 			Agent::JsonValue listEnv; std::string lerr;
 			Check( Agent::JsonParse( mcp.HandleLine(

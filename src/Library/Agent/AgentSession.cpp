@@ -51,6 +51,7 @@
 #include "../Cst/Cst.h"
 #include "../Simulation/SimulationProcess.h"   // doc 92 S4: CurrentExecutablePath for the exe-relative skills root
 #include "../SceneEditor/FileIdentity.h"   // Doc 92 S7: the loaded scene path roots the project jail
+#include "../Rendering/FileRasterizerOutput.h"   // Doc 92 S7: ResolveFileOutputPattern, the writer's own resolver
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IJob.h"
 #include "../Interfaces/IRasterizer.h"
@@ -3392,6 +3393,47 @@ namespace RISE
 		}
 
 		//======================================================================
+		// DOC 92 S7 REVIEW P1-1 -- PATCH-VALUE ROUND-TRIP FIDELITY.
+		//======================================================================
+		namespace
+		{
+			//! The non-trivia leaves of a node, as (role, text), in order.
+			void FlattenTokens_( const NodeRef& n, std::vector<std::pair<std::string, std::string> >& out )
+			{
+				if( !n ) return;
+				if( n->kind == NodeKind::Token ) { out.push_back( std::make_pair( n->role, n->text ) ); return; }
+				if( n->kind == NodeKind::Trivia ) return;
+				out.push_back( std::make_pair( std::string( n->kind == NodeKind::Chunk ? "<chunk>" : "<param>" ), n->role ) );
+				for( const NodeRef& k : n->kids ) FlattenTokens_( k, out );
+			}
+
+			std::vector<std::pair<std::string, std::string> > FlattenDocument_( const Document& d )
+			{
+				std::vector<std::pair<std::string, std::string> > out;
+				const int n = RISE::Cst::DocItemCount( d );
+				for( int i = 0; i < n; ++i )
+					FlattenTokens_( RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) ), out );
+				return out;
+			}
+		}
+
+		std::string WhyPatchValueDoesNotRoundTrip( const std::string& value )
+		{
+			if( value.find_first_not_of( " \t\r\n\v\f" ) == std::string::npos ) return std::string();
+			// Write the value the way the commit does (DocSetOrAddParamValue)
+			// into a probe chunk, then re-read the bytes: the token structure
+			// must come back identical.
+			const Document probe = RISE::Cst::ParseToCst( "probe\n{\n\tp x\n}\n" );
+			const Document edited = RISE::Cst::DocSetOrAddParamValue( probe, RISE::Cst::DocNodeIdAt( probe, 0 ), "p", 0, value );
+			const Document reparsed = RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( edited ) );
+			if( FlattenDocument_( edited ) == FlattenDocument_( reparsed ) ) return std::string();
+			return "this value would not read back as the tokens written -- it carries a comment opener "
+			       "(`/*` or `#`) or a brace that the next parse of the document (a save, a reload, a bake) would "
+			       "turn into a comment or a chunk boundary, changing text outside this parameter. Write the value "
+			       "without `/*`, `#`, `{` or `}`.";
+		}
+
+		//======================================================================
 		// DOC 92 S7 -- OUTPUT-PATH CONTAINMENT (the session side).
 		//
 		// ProjectRootJail.h carries the rule and the value collection; these
@@ -3458,74 +3500,78 @@ namespace RISE
 			mOutputPathBaseline.clear();
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
-				mOutputPathBaseline = OutputPathValueKeys( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
+				mOutputPathBaseline = OutputPathValueKeyCounts( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
 			mOutputPathArmed = true;
+		}
+
+		OutputPathContext AgentSession::OutputPathContextNow_() const
+		{
+			OutputPathContext ctx = mOutputPathContext;
+			// The prefix FileRasterizerOutput would put in front of a RELATIVE
+			// pattern (any relative probe gives the same prefix), asked of the
+			// writer's own resolver so the two cannot disagree.
+			const RISE::Implementation::FileOutputPatternResolution r =
+				RISE::Implementation::ResolveFileOutputPattern( "x" );
+			ctx.patternPrefix      = r.prefix;
+			ctx.patternPrefixIsCwd = ( r.base == RISE::Implementation::FileOutputPatternBase::WorkingDirectory );
+			return ctx;
+		}
+
+		bool AgentSession::ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const
+		{
+			CstBatchOutcome scratch;
+			if( mController ) return mController->ApplyAgentBatchElementToDocument( doc, edit, scratch ) == 1;
+			if( mJob )        return mJob->ApplyCstBatchElement( doc, edit, scratch ) == 1;
+			return false;
 		}
 
 		std::string AgentSession::CheckOutputPathDelta_( const RISE::Cst::Document& head,
 		                                                 const RISE::Cst::Document& candidate ) const
 		{
 			if( !mOutputPathArmed ) return std::string();
-			const std::vector<OutputPathValue> cand = CollectOutputPathValues( candidate );
-			bool anyUncontained = false;
-			for( const OutputPathValue& v : cand )
-				if( !WhyOutputPathUncontained( v, mOutputPathContext ).empty() ) { anyUncontained = true; break; }
-			if( !anyUncontained ) return std::string();
-			std::set<std::string> allowed = mOutputPathBaseline;
-			for( const std::string& k : OutputPathValueKeys( CollectOutputPathValues( head ) ) ) allowed.insert( k );
-			return CheckOutputPathDelta( cand, allowed, mOutputPathContext );
+			const OutputPathKeyCounts allowed =
+				MaxOutputPathKeyCounts( mOutputPathBaseline, OutputPathValueKeyCounts( CollectOutputPathValues( head ) ) );
+			return CheckOutputPathDelta( CollectOutputPathValues( candidate ), allowed, OutputPathContextNow_() );
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
 		{
 			if( !mOutputPathArmed ) return std::string();
-			// The candidate is the head plus these chunks; every head value is
-			// allowed by definition, so only the inserted values can refuse.
-			std::vector<OutputPathValue> inserted;
-			for( const std::string& t : chunkTexts ) {
-				const std::vector<OutputPathValue> v = CollectOutputPathValuesInText( t );
-				inserted.insert( inserted.end(), v.begin(), v.end() );
-			}
-			bool anyUncontained = false;
-			for( const OutputPathValue& v : inserted )
-				if( !WhyOutputPathUncontained( v, mOutputPathContext ).empty() ) { anyUncontained = true; break; }
-			if( !anyUncontained ) return std::string();
-			std::set<std::string> allowed = mOutputPathBaseline;
+			// The FULL document after the inserts, re-parsed from its bytes --
+			// never the fragment alone: a fragment can carry one half of a
+			// comment pair whose other half is already in the document.
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
-			if( snap.hasDocument )
-				for( const std::string& k : OutputPathValueKeys( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) ) )
-					allowed.insert( k );
-			return CheckOutputPathDelta( inserted, allowed, mOutputPathContext );
+			if( !snap.hasDocument ) return std::string();   // nothing to insert into: the commit itself refuses
+			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
+			Document work = headDoc;
+			for( const std::string& t : chunkTexts ) {
+				CstBatchEdit e;
+				e.isInsert  = true;
+				e.chunkText = t;
+				( void )ApplyEditToDocumentCopy_( work, e );   // a refused element would not land either
+			}
+			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( work ) ) );
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const
 		{
 			if( !mOutputPathArmed ) return std::string();
-			// Pre-filter: only a flagged param, the chunk's `name` (part of a
-			// value's identity) or a value that splices chunks can change what
-			// the candidate's flagged values are.
-			const bool splices = patch.value.find( '}' ) != std::string::npos;
-			if( !splices && patch.param != "name" && !OutputPathParameterNames().count( patch.param ) )
-				return std::string();
+			// NO pre-filter (review P1-1): a value of ANY parameter can open a
+			// comment that swallows text after it, so every patch is judged on
+			// the full re-parsed document it would produce.
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
-			if( !snap.hasDocument ) return std::string();   // nothing to edit: the commit itself refuses
+			if( !snap.hasDocument ) return std::string();
 			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
-			const RISE::Cst::NodeId id = ResolvePatchTargetChunk_( headDoc, patch.target, patch.kind );
-			if( !id || !RISE::Cst::DocResolveNodeId( headDoc, id ) ) {
-				// Not resolvable the way the commit's general rule resolves it.
-				// A plain value then cannot reach a flagged parameter (only a
-				// camera has a further fallback, and cameras carry none), but a
-				// SPLICING value could add a chunk this check never saw: refuse.
-				if( !splices ) return std::string();
-				return "propose_patch could not resolve `" + patch.target +
-				       "` to check what this value (which contains `}`) would add to the document";
-			}
-			const int occ = patch.hasOccurrence ? patch.occurrence : 0;
-			const Document edited = RISE::Cst::DocSetOrAddParamValue( headDoc, id, patch.param, occ, patch.value );
-			// Round-tripped through bytes, as BuildPatchCandidateAsBytes_ does
-			// (see its doc): what the document will MEAN, splice included.
-			const Document candidate = RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( edited ) );
-			return CheckOutputPathDelta_( headDoc, candidate );
+			Document work = headDoc;
+			CstBatchEdit e;
+			e.entityName   = patch.target;
+			e.entityKind   = patch.kind;
+			e.role         = patch.param;
+			e.value        = patch.value;
+			e.occ          = patch.hasOccurrence ? patch.occurrence : 0;
+			e.occAddressed = patch.hasOccurrence;
+			if( !ApplyEditToDocumentCopy_( work, e ) ) return std::string();   // does not apply: the commit refuses it too
+			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( work ) ) );
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const
@@ -11483,6 +11529,30 @@ namespace RISE
 						r.message     = "propose_patch refused: " + clause;
 						return r;
 					}
+				}
+			}
+
+			// Doc 92 S7 review P1-1: a patch VALUE must mean exactly the tokens
+			// written.  The CST editor writes the value's whitespace-separated
+			// tokens verbatim, but a token carrying `/*`, `#`, `{` or `}` is
+			// re-read on the next parse (save, reload, rise-sim bake, a revert)
+			// as a comment or a chunk boundary -- `multiple FALSE /*` opens a
+			// comment that a planted `# */` closes, resurrecting the text after
+			// it as live parameters.  That bypassed every `}`-pre-filtered arm
+			// above (the ambient, frozen-chunk and deprecated-parameter bans)
+			// for EVERY session, so this refusal is unconditional.  It runs
+			// last among the policy arms so their own messages still win on
+			// the values they recognise, and before any stage / defer / commit.
+			{
+				const std::string why = WhyPatchValueDoesNotRoundTrip( patch.value );
+				if( !why.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "propose_patch refused: " + why;
+					return r;
 				}
 			}
 

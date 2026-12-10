@@ -230,7 +230,7 @@ int main()
 		session->SetImageGenerator( std::move( gen ) );
 	}
 
-	AgentMcpAdapter mcp( std::move( session ) );
+	AgentMcpAdapter mcp( std::move( session ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 	//----------------------------------------------------------------------
 	// initialize -- protocolVersion/capabilities/serverInfo.
@@ -1170,7 +1170,7 @@ int main()
 	std::printf( "[tools/call] STRUCTURAL: every advertised tool is routable (no -32601)\n" );
 	{
 		std::unique_ptr<AgentSession> nullSession;
-		AgentMcpAdapter probe( std::move( nullSession ), AgentAutonomy::Read );
+		AgentMcpAdapter probe( std::move( nullSession ), AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 
 		JsonValue listEnv; std::string listErr;
 		Check( JsonParse( probe.HandleLine( Req( 900, "tools/list", JsonValue::MakeObject() ) ),
@@ -1321,7 +1321,7 @@ int main()
 
 	std::printf( "[S1] batch arrays are rejected under every protocol version\n" );
 	{
-		AgentMcpAdapter b( AgentSession::LoadFromFile( scenePath ) );
+		AgentMcpAdapter b( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 		const std::string batch =
 			"[" + ReqToolCall( 7001, "read_document", JsonValue::MakeObject() ) + "," +
 			      Req( 7002, "ping", JsonValue::MakeObject() ) + "]";
@@ -1869,7 +1869,7 @@ int main()
 			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( id, "insert_chunk", args ) ), id );
 			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
 			if( expectRefused )
-				Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "outside the project root" ) != std::string::npos,
+				Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "is not an output location an external session may" ) != std::string::npos,
 				       "S7 " + label + ": insert_chunk with `cache /tmp/...` is refused (" + text.substr( 0, 200 ) + ")" );
 			else
 				Check( text.find( "\"applied\":true" ) != std::string::npos,
@@ -1894,7 +1894,7 @@ int main()
 	std::printf( "[no-head bootstrap] MCP adapter with a NULL session\n" );
 	{
 		std::unique_ptr<AgentSession> nullSession;
-		AgentMcpAdapter nohead( std::move( nullSession ) );
+		AgentMcpAdapter nohead( std::move( nullSession ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 
 		const std::string initResp = nohead.HandleLine( Req( 40, "initialize", JsonValue::MakeObject() ) );
 		JsonValue initEnv = ParseResponse( initResp, 40 );

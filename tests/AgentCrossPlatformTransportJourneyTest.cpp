@@ -152,7 +152,7 @@ namespace
 		if( !loaded ) { pJob->release(); return; }
 
 		std::unique_ptr<AgentSession> sess = AgentSession::WrapJob( pJob );
-		AgentMcpAdapter adapter( std::move( sess ) );
+		AgentMcpAdapter adapter( std::move( sess ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 
 		Check( server.Bind( 0 ), "AgentLoopbackHttpServer binds ephemeral port on 127.0.0.1" );

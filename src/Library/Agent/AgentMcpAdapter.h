@@ -56,8 +56,8 @@
 //    transport's mutating-call rate limit (IsMutatingMcpToolCall reads
 //    object bodies only), and no target harness batches.
 //
-//    Session class: the constructor's McpSessionClass (default InProcess,
-//    i.e. today's behaviour) selects the `instructions` text returned by
+//    Session class: the constructor's McpSessionClass (REQUIRED since doc
+//    92 S7; InProcess is today's behaviour) selects the `instructions` text returned by
 //    `initialize` (<= kMaxInstructionsBytes).  Nothing on the wire can
 //    change it.  Every tool in tools/list carries MCP `annotations`
 //    (readOnlyHint == AgentRpcVerbIsReadSafe except session-state
@@ -144,14 +144,15 @@ namespace RISE
 			//! Take ownership of `session` (may be null -- exactly like
 			//! AgentRpcDispatcher, a malformed launch still speaks valid
 			//! MCP/JSON-RPC; every session-backed tool call reports a
-			//! tool-execution error until a head exists).  `autonomy`
-			//! defaults to Commit -- SAME back-compat rationale as
-			//! AgentRpcDispatcher's own constructor (see AgentRpc.h): every
-			//! existing call site keeps today's unrestricted behaviour
-			//! without an edit.
-			explicit AgentMcpAdapter( std::unique_ptr<AgentSession> session,
-			                          AgentAutonomy autonomy = AgentAutonomy::Commit,
-			                          McpSessionClass sessionClass = McpSessionClass::InProcess );
+			//! tool-execution error until a head exists).  Doc 92 S7: BOTH
+			//! `autonomy` and `sessionClass` are REQUIRED -- there is no
+			//! default, so a new host has to say what it is.  A default of
+			//! InProcess would silently skip output-path containment for a
+			//! host that forgot to name its class; with no default, it fails
+			//! to compile instead (fail closed).
+			AgentMcpAdapter( std::unique_ptr<AgentSession> session,
+			                 AgentAutonomy autonomy,
+			                 McpSessionClass sessionClass );
 			~AgentMcpAdapter();
 
 			//! Handle ONE line of MCP JSON-RPC input.  Returns the response

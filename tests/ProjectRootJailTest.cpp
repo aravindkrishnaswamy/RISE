@@ -34,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <climits>
 #include <map>
 #include <set>
 #include <string>
@@ -318,34 +319,71 @@ static void TestCollect()
 	Check( multi.size() == 1 && multi[0].value == "a b", "a multi-token value is joined with one space, like ChunkParamPairs" );
 }
 
-static void TestContainment()
+static void TestContainment( const fs::path& base )
 {
-	std::cout << "WhyOutputPathUncontained" << std::endl;
+	std::cout << "WhyOutputPathUncontained (designated subdirectories)" << std::endl;
+	// A REAL root, so the cache-directory state checks have something to look at.
+	const fs::path rootP = base / "policy_root";
+	fs::create_directories( rootP / "caches" / "rise_cache" );
+	fs::create_directories( rootP / "caches" / "empty" );
+	fs::create_directories( rootP / "caches" / "userdata" );
+	fs::create_directories( rootP / "textures" );
+	Write( rootP / "caches" / "rise_cache" / "manifest.cbor", "m" );
+	Write( rootP / "caches" / "userdata" / "notes.txt", "keep me" );
+	Write( rootP / "caches" / "afile", "f" );
+	char rp[PATH_MAX];
+	const std::string root = ::realpath( rootP.c_str(), rp ) ? std::string( rp ) : rootP.string();
+
 	OutputPathContext ctx;
-	ctx.root = "/proj/scene";
-	ctx.sceneDirectory = "/proj/scene";
+	ctx.root = root;
+	ctx.sceneDirectory = root;
 	ctx.workingDirectory = "/home/user";
+	ctx.patternPrefix = root + "/rendered/";   // a configured output folder inside rendered/
+	ctx.patternPrefixIsCwd = false;
 	const OutputPathBase F = OutputPathBase::OutputFolder, S = OutputPathBase::SceneDirectory, W = OutputPathBase::WorkingDirectory;
-	for( const char* bad : { "/tmp/x", "\\\\server\\x", "~/x", "~", "a/../../x", "..", "../x", "a\\..\\x",
-	                         "\"/tmp/x\"", "'~/x'", "C:\\x", "c:/x" } )
-		Check( !WhyOutputPathUncontained( V( "file_rasterizeroutput", "pattern", bad, F ), ctx ).empty(),
-		       std::string( "uncontained: `" ) + bad + "`" );
-	for( const char* good : { "out.png", "renders/frame", "", "..x", "x..", "a/b..c/d" } )
-		Check( WhyOutputPathUncontained( V( "file_rasterizeroutput", "pattern", good, F ), ctx ).empty(),
-		       std::string( "contained: `" ) + good + "`" );
-	Check( WhyOutputPathUncontained( V( "cloth_simulation", "cache", "caches/a", S ), ctx ).empty(),
-	       "a relative cache under a scene directory that is the root is contained" );
-	OutputPathContext noRoot = ctx; noRoot.root.clear();
-	Check( !WhyOutputPathUncontained( V( "cloth_simulation", "cache", "caches/a", S ), noRoot ).empty(),
-	       "with no root a relative cache is not known to be contained" );
+	auto ok = [&]( const char* kw, const char* param, const std::string& value, OutputPathBase b, const OutputPathContext& c ) {
+		return WhyOutputPathUncontained( V( kw, param, value, b ), c ).empty();
+	};
+
+	// pattern (OutputFolder).
+	Check( ok( "file_rasterizeroutput", "pattern", root + "/rendered/frame", F, ctx ), "pattern: absolute inside rendered/ is accepted" );
+	Check( ok( "file_rasterizeroutput", "pattern", "shot/frame", F, ctx ), "pattern: relative under a folder inside rendered/ is accepted" );
+	for( const std::string& bad : { std::string( "/tmp/x" ), root + "/textures/wood", root + "/rendered", root + "/renderedX/a",
+	                                root + "/rendered/../x", std::string( "~/x" ), std::string( "../x" ), std::string( "a\\..\\x" ),
+	                                "\"" + root + "/textures/wood\"", std::string( "C:\\x" ), std::string( "\\\\server\\x" ) } )
+		Check( !ok( "file_rasterizeroutput", "pattern", bad, F, ctx ), "pattern refused: `" + bad + "`" );
+	OutputPathContext folderOutside = ctx; folderOutside.patternPrefix = "/Users/u/renders";
+	Check( !ok( "file_rasterizeroutput", "pattern", "_x/a", F, folderOutside ),
+	       "pattern: `_x/a` after a folder `/Users/u/renders` (no separator: /Users/u/renders_x/a) is refused" );
+	OutputPathContext prefixRoot = ctx; prefixRoot.patternPrefix = root + "/rendered";
+	Check( !ok( "file_rasterizeroutput", "pattern", "_x/a", F, prefixRoot ),
+	       "pattern: the writer's plain concatenation is honoured (`<root>/rendered` + `_x/a` = rendered_x/, outside)" );
+	OutputPathContext cwdPrefix = ctx; cwdPrefix.patternPrefix.clear(); cwdPrefix.patternPrefixIsCwd = true;
+	Check( !ok( "file_rasterizeroutput", "pattern", "rendered/x", F, cwdPrefix ),
+	       "pattern: a relative pattern with no absolute output folder (cwd-relative) is refused" );
+	Check( ok( "file_rasterizeroutput", "pattern", root + "/rendered/x", F, cwdPrefix ),
+	       "pattern: an absolute pattern inside rendered/ is fine whatever the folder" );
+
+	// hyperspectral prefixes (WorkingDirectory).
+	Check( !ok( "hyperspectral_radiometric_rasterizer", "output_prefix", "sweep", W, ctx ),
+	       "prefix: a relative (cwd) prefix is refused" );
+	Check( ok( "hyperspectral_radiometric_rasterizer", "output_prefix", root + "/rendered/sweep/out", W, ctx ),
+	       "prefix: an absolute prefix inside rendered/ is accepted" );
+	Check( !ok( "hyperspectral_radiometric_rasterizer", "checkpoint_prefix", root + "/textures/ck", W, ctx ),
+	       "prefix: an absolute prefix elsewhere in the root is refused" );
+
+	// cache (SceneDirectory).
+	Check( ok( "cloth_simulation", "cache", "caches/new_one", S, ctx ), "cache: a new directory under caches/ is accepted" );
+	Check( ok( "cloth_simulation", "cache", "caches/empty", S, ctx ), "cache: an empty existing directory is accepted" );
+	Check( ok( "cloth_simulation", "cache", "caches/rise_cache", S, ctx ), "cache: an existing RISE cache (manifest.cbor) is accepted" );
+	Check( ok( "cloth_simulation", "cache", root + "/caches/new_abs", S, ctx ), "cache: an absolute path inside caches/ is accepted" );
+	for( const char* bad : { "caches/userdata", "caches/afile", ".", "textures", "caches", "caches/../textures", "/tmp/x", "~/x" } )
+		Check( !ok( "cloth_simulation", "cache", bad, S, ctx ), std::string( "cache refused: `" ) + bad + "`" );
+	Check( Slurp( rootP / "caches" / "userdata" / "notes.txt" ) == "keep me", "the check never touched the user's folder" );
 	OutputPathContext noScene = ctx; noScene.sceneDirectory.clear();
-	Check( !WhyOutputPathUncontained( V( "cloth_simulation", "cache", "caches/a", S ), noScene ).empty(),
-	       "with no scene directory (an untitled scene) a relative cache resolves against the cwd: refused" );
-	Check( !WhyOutputPathUncontained( V( "hyperspectral_radiometric_rasterizer", "output_prefix", "sweep", W ), ctx ).empty(),
-	       "a relative hyperspectral prefix with the cwd outside the root is refused" );
-	OutputPathContext cwdIn = ctx; cwdIn.workingDirectory = "/proj/scene/sub";
-	Check( WhyOutputPathUncontained( V( "hyperspectral_radiometric_rasterizer", "output_prefix", "sweep", W ), cwdIn ).empty(),
-	       "a relative hyperspectral prefix with the cwd inside the root is contained" );
+	Check( !ok( "cloth_simulation", "cache", "caches/a", S, noScene ), "cache: an untitled scene (no scene directory) refuses a relative cache" );
+	OutputPathContext noRoot = ctx; noRoot.root.clear();
+	Check( !ok( "cloth_simulation", "cache", "caches/a", S, noRoot ), "cache: with no root nothing new is accepted" );
 
 	std::cout << "PathIsWithin" << std::endl;
 	Check( PathIsWithin( "/a/b", "/a/b" ) && PathIsWithin( "/a/b/c", "/a/b" ) && PathIsWithin( "/a/b/c", "/a/b/" ),
@@ -356,19 +394,27 @@ static void TestContainment()
 
 	std::cout << "CheckOutputPathDelta" << std::endl;
 	const OutputPathValue abs = V( "cloth_simulation", "cache", "/Users/me/caches/a", S );
-	std::set<std::string> allowed;
-	Check( !CheckOutputPathDelta( { abs }, allowed, ctx ).empty(), "an uncontained value not authored before is refused" );
+	OutputPathKeyCounts allowed;
 	const std::string msg = CheckOutputPathDelta( { abs }, allowed, ctx );
+	Check( !msg.empty(), "a new value outside the designated subdirectories is refused" );
 	Check( msg.find( "cache" ) != std::string::npos && msg.find( "/Users/me/caches/a" ) != std::string::npos &&
-	       msg.find( "relative" ) != std::string::npos, "the refusal names the parameter, the value and the rule", msg );
-	allowed.insert( OutputPathValueKey( abs ) );
+	       msg.find( "/caches/" ) != std::string::npos, "the refusal names the parameter, the value and the rule", msg );
+	allowed[OutputPathValueKey( abs )] = 1;
 	Check( CheckOutputPathDelta( { abs }, allowed, ctx ).empty(), "the same value on the same chunk is allowed (user-authored)" );
 	OutputPathValue moved = abs; moved.name = "other";
 	Check( !CheckOutputPathDelta( { moved }, allowed, ctx ).empty(), "the user's value copied onto ANOTHER chunk is refused" );
 	OutputPathValue kind = abs; kind.keyword = "fire_simulation";
 	Check( !CheckOutputPathDelta( { kind }, allowed, ctx ).empty(), "the user's value on another chunk KIND is refused" );
-	Check( CheckOutputPathDelta( { V( "cloth_simulation", "cache", "caches/b", S ) }, std::set<std::string>(), ctx ).empty(),
-	       "a contained value needs no allowance" );
+	// Unnamed chunks share name "": a SECOND file output reusing the user's absolute pattern grows the count.
+	OutputPathValue pat = V( "file_rasterizeroutput", "pattern", "/Users/me/out", F ); pat.name.clear();
+	OutputPathKeyCounts one; one[OutputPathValueKey( pat )] = 1;
+	Check( CheckOutputPathDelta( { pat }, one, ctx ).empty(), "one unnamed output carrying the user's pattern is allowed" );
+	Check( !CheckOutputPathDelta( { pat, pat }, one, ctx ).empty(),
+	       "an ADDED unnamed output reusing the user's absolute pattern is refused (the count grew)" );
+	Check( CheckOutputPathDelta( { V( "cloth_simulation", "cache", "caches/b", S ) }, OutputPathKeyCounts(), ctx ).empty(),
+	       "a value inside caches/ needs no allowance" );
+	Check( MaxOutputPathKeyCounts( { { "a", 1 }, { "b", 3 } }, { { "a", 2 } } ) == OutputPathKeyCounts( { { "a", 2 }, { "b", 3 } } ),
+	       "MaxOutputPathKeyCounts takes the per-key maximum" );
 }
 
 int main()
@@ -388,7 +434,7 @@ int main()
 	TestRootThroughSymlink( base, outside );
 	TestDescriptorFlags();
 	TestCollect();
-	TestContainment();
+	TestContainment( base );
 
 	std::error_code ec;
 	fs::remove_all( base, ec );

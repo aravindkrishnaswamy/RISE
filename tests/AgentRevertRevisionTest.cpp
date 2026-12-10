@@ -702,7 +702,7 @@ static void CaseH( const std::string& scenePath )
 		Job* pJob = LoadJob( scenePath );
 		Check( pJob != nullptr, "H: the MCP fixture loads" );
 		if( pJob ) {
-			AgentMcpAdapter mcp( AgentSession::WrapJob( pJob ), AgentAutonomy::Commit );
+			AgentMcpAdapter mcp( AgentSession::WrapJob( pJob ), AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 			const std::string list = mcp.HandleLine(
 				"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" );
 			Check( list.find( "\"revert_to_revision\"" ) != std::string::npos,
@@ -1027,7 +1027,7 @@ static void CaseS7( const std::string& scenePath )
 		const std::string before = s->ReadDocument();
 		const AgentSession::AgentRevertResult rr = s->RevertToRevision( revWithAbs );
 		if( armed ) {
-			Check( !rr.applied && rr.message.find( "outside the project root" ) != std::string::npos,
+			Check( !rr.applied && rr.message.find( "is not an output location an external session may" ) != std::string::npos,
 			       tag + "restoring a revision with an absolute cache that is in neither the head nor the "
 			       "baseline is REFUSED (" + rr.message + ")" );
 			Check( s->ReadDocument() == before, tag + "the refused revert left the document byte-identical" );

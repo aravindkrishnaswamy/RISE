@@ -31,6 +31,59 @@
 using namespace RISE;
 using namespace RISE::Implementation;
 
+FileOutputPatternResolution RISE::Implementation::ResolveFileOutputPattern( const std::string& authoredPattern )
+{
+	FileOutputPatternResolution r;
+	// Check the global options file to figuring out where to stick the rendered files
+	RISE::IOptions& options = GlobalOptions();
+
+	// First check to see if we should just stick stuff using a rendered subfolder from the media location
+	const bool bUseMediaFolder = options.ReadBool( "rendered_output_in_rise_media_folder", false );
+	// An ABSOLUTE authored pattern names its file exactly: prefixing the
+	// media path or the output folder to it gives a wrong location -- a
+	// double-rooted path ("/media//abs/dir/name"): on POSIX it lands inside
+	// the media folder when that folder tree exists and otherwise the write
+	// fails; on Windows it is malformed ("C:\\media\\C:\\...").  The test is
+	// LEXICAL -- no std::filesystem conversion, which can throw on bytes the
+	// Windows narrow code page rejects -- and follows the platform's rule: a
+	// leading '/' on POSIX; a drive ("C:\\" or "C:/") or UNC ("\\\\server")
+	// prefix on Windows, where a root-relative "\\foo" has no drive and
+	// stays prefixed.
+	const auto isAbsolute = []( const std::string& p ) {
+#ifdef _WIN32
+		const bool drive = p.size() >= 3 && ( ( p[0] >= 'A' && p[0] <= 'Z' ) || ( p[0] >= 'a' && p[0] <= 'z' ) ) &&
+			p[1] == ':' && ( p[2] == '\\' || p[2] == '/' );
+		const bool unc = p.size() >= 2 && ( p[0] == '\\' || p[0] == '/' ) && ( p[1] == '\\' || p[1] == '/' );
+		return drive || unc;
+#else
+		return !p.empty() && p[0] == '/';
+#endif
+	};
+
+	if( isAbsolute( authoredPattern ) ) {
+		// The pattern is used as written.
+		r.base = FileOutputPatternBase::Absolute;
+	} else if( bUseMediaFolder ) {
+		const char* szmediapath = getenv( "RISE_MEDIA_PATH" );
+		if( szmediapath ) {
+			r.prefix = szmediapath;
+			r.base   = FileOutputPatternBase::MediaPath;
+		} else {
+			r.mediaPathMissing = true;
+			r.base = FileOutputPatternBase::WorkingDirectory;
+		}
+	} else {
+		RISE::String strOutputFolder = options.ReadString( "rendered_output_folder", "" );
+		r.prefix = strOutputFolder.c_str();
+		r.base   = FileOutputPatternBase::OutputFolder;
+	}
+	// A prefix that is itself relative (or empty) leaves the result relative
+	// to the process working directory.
+	if( r.base != FileOutputPatternBase::Absolute && !isAbsolute( r.prefix ) )
+		r.base = FileOutputPatternBase::WorkingDirectory;
+	return r;
+}
+
 FileRasterizerOutput::FileRasterizerOutput(
 	const char* szPattern_,
 	const bool bMultiple_,
@@ -56,47 +109,14 @@ FileRasterizerOutput::FileRasterizerOutput(
 	encoder_ = FrameEncoderRegistry::Get().AcquireByFormatName(
 		FormatNameForType(type));
 
-	// Check the global options file to figuring out where to stick the rendered files
-	RISE::IOptions& options = GlobalOptions();
-
-	// First check to see if we should just stick stuff using a rendered subfolder from the media location
-	const bool bUseMediaFolder = options.ReadBool( "rendered_output_in_rise_media_folder", false );
+	// Where the rendered files go: the shared resolver (doc 92 S7) -- the
+	// agent's output-path check asks the SAME function, so they agree.
 	const std::string authoredPattern = szPattern_ ? szPattern_ : "";
-	// An ABSOLUTE authored pattern names its file exactly: prefixing the
-	// media path or the output folder to it gives a wrong location -- a
-	// double-rooted path ("/media//abs/dir/name"): on POSIX it lands inside
-	// the media folder when that folder tree exists and otherwise the write
-	// fails; on Windows it is malformed ("C:\\media\\C:\\...").  The test is
-	// LEXICAL -- no std::filesystem conversion, which can throw on bytes the
-	// Windows narrow code page rejects -- and follows the platform's rule: a
-	// leading '/' on POSIX; a drive ("C:\\" or "C:/") or UNC ("\\\\server")
-	// prefix on Windows, where a root-relative "\\foo" has no drive and
-	// stays prefixed.
-	const auto isAbsolute = []( const std::string& p ) {
-#ifdef _WIN32
-		const bool drive = p.size() >= 3 && ( ( p[0] >= 'A' && p[0] <= 'Z' ) || ( p[0] >= 'a' && p[0] <= 'z' ) ) &&
-			p[1] == ':' && ( p[2] == '\\' || p[2] == '/' );
-		const bool unc = p.size() >= 2 && ( p[0] == '\\' || p[0] == '/' ) && ( p[1] == '\\' || p[1] == '/' );
-		return drive || unc;
-#else
-		return !p.empty() && p[0] == '/';
-#endif
-	};
-	const bool authoredIsAbsolute = isAbsolute( authoredPattern );
-
-	if( authoredIsAbsolute ) {
-		// outputPattern stays empty: the pattern is used as written.
-	} else if( bUseMediaFolder ) {
-		const char* szmediapath = getenv( "RISE_MEDIA_PATH" );
-		if( szmediapath ) {
-			outputPattern = szmediapath;
-		} else {
-			GlobalLog()->PrintEasyWarning( "FileRenderedOutput: Asked to use media path for rendered files, but media path is not set!" );
-		}
-	} else {
-		RISE::String strOutputFolder = options.ReadString( "rendered_output_folder", "" );
-		outputPattern = strOutputFolder.c_str();
+	const FileOutputPatternResolution where = ResolveFileOutputPattern( authoredPattern );
+	if( where.mediaPathMissing ) {
+		GlobalLog()->PrintEasyWarning( "FileRenderedOutput: Asked to use media path for rendered files, but media path is not set!" );
 	}
+	outputPattern = where.prefix;
 	outputPattern += authoredPattern;
 
 	if( color_space==eColorSpace_Rec709RGB_Linear || color_space==eColorSpace_ROMMRGB_Linear ) {

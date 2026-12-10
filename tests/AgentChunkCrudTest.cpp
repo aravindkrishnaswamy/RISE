@@ -129,6 +129,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -9607,12 +9608,15 @@ static void TestBuildPlanGatePatchArm()
 			Check( sess->FileBuildPlan( SamplePlan() ).ok, "G2j the plan is filed" );
 			const Agent::AgentPatchResult r2 = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SpliceGeometryValue ) );
-			Check( r2.applied,
-			       "G2j MONEY ASSERTION: after file_build_plan the SAME patch applies -- the gate "
-			       "sequences, it does not forbid" );
-			Check( sess->ReadDocument().find( "box_geometry" ) != std::string::npos &&
-			       sess->ReadDocument().find( "sneaky" ) != std::string::npos,
-			       "G2j and the splice really did create a chunk, so the refusal above was not vacuous" );
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !r2.applied && r2.message.find( "would not read back" ) != std::string::npos &&
+			       r2.message.find( "file_build_plan" ) == std::string::npos,
+			       "G2j after file_build_plan the build-plan gate no longer refuses the patch -- the "
+			       "round-trip rule (doc 92 S7) does" );
+			Check( sess->ReadDocument().find( "sneaky" ) == std::string::npos,
+			       "G2j and no spliced chunk landed" );
 			// STRONGEST form of "not vacuous": the engine's OWN canonical
 			// parser -- the same ParseToCst every scene load, every gate and
 			// every agent read goes through -- sees a REAL top-level
@@ -9637,10 +9641,8 @@ static void TestBuildPlanGatePatchArm()
 						RISE::Cst::DocResolveNodeId( reparsed, RISE::Cst::DocNodeIdAt( reparsed, i ) );
 					sawBox = it && it->kind == RISE::Cst::NodeKind::Chunk && it->role == "box_geometry";
 				}
-				Check( sawBox,
-				       "G2j MONEY ASSERTION (canonical parse): the committed bytes carry a REAL "
-				       "top-level box_geometry chunk -- exactly what the build-plan gate exists to "
-				       "intercept, and exactly what the gate's delta detector sees" );
+				Check( !sawBox,
+				       "G2j (canonical parse): the committed bytes carry NO spliced box_geometry chunk" );
 			}
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
 		}
@@ -9690,11 +9692,15 @@ static void TestBuildPlanGatePatchArm()
 			std::unique_ptr<Agent::AgentSession> sess = WrapJobGateArmed( pJob );
 			const Agent::AgentPatchResult r = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SplicePainterValue ) );
-			Check( r.applied,
-			       "G2l MONEY ASSERTION: the SAME splice mechanism introducing a PAINTER is not this "
-			       "gate's business -- G2 triggers on ChunkCategory::Geometry, not on chunk creation" );
-			Check( sess->ReadDocument().find( "g2_sneaky_p" ) != std::string::npos,
-			       "G2l the painter really was created, so the positive above is not vacuous" );
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !r.applied && r.message.find( "file_build_plan" ) == std::string::npos &&
+			       r.message.find( "would not read back" ) != std::string::npos,
+			       "G2l MONEY ASSERTION: the SAME splice introducing a PAINTER is not this gate's business "
+			       "(G2 triggers on ChunkCategory::Geometry) -- it is refused by the round-trip rule instead" );
+			Check( sess->ReadDocument().find( "g2_sneaky_p" ) == std::string::npos,
+			       "G2l and the painter did not land" );
 			Check( !sess->BuildPlanGateHasFired(),
 			       "G2l the gate is still ARMED after a non-geometry splice" );
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
@@ -9770,9 +9776,13 @@ static void TestBuildPlanGatePatchArm()
 			// the 4th -- back through the PATCH arm -- is the GIVE-UP
 			const Agent::AgentPatchResult p4 = sess->ProposePatch(
 				MakePatch( G2_SPLICE_TARGET, kG2SpliceGeometryValue ) );
-			Check( p4.applied,
+			// Doc 92 S7 review P1-1: a patch VALUE that does not read back as the tokens written (a brace
+			// splice, a comment opener) is now refused OUTRIGHT, for every session, after every gate has
+			// had its say -- so the gate above still refuses first and still sequences, but no splice lands.
+			Check( !p4.applied && p4.message.find( "would not read back" ) != std::string::npos,
 			       "G2n MONEY ASSERTION: the 4th interception -- arriving through the PATCH arm -- is "
-			       "the shared give-up, not a 4th refusal" );
+			       "the shared give-up, not a 4th gate refusal (the splice itself is then refused by the "
+			       "round-trip rule)" );
 			Check( sess->BuildPlanGateGaveUp(), "G2n the gate is now permanently disarmed" );
 			Check( sess->BuildPlanGateRefusalCount() == 3, "G2n the counter stays at 3" );
 			Check( p4.message.find( "build-plan gate" ) != std::string::npos &&
@@ -9780,8 +9790,8 @@ static void TestBuildPlanGatePatchArm()
 			       p4.message.find( "disarmed for this session" ) != std::string::npos,
 			       "G2n MONEY ASSERTION: the give-up notice is folded into the PATCH result too -- "
 			       "greppable in the payload a trajectory census reads" );
-			Check( sess->ReadDocument().find( "sneaky" ) != std::string::npos,
-			       "G2n the give-up call really did apply" );
+			Check( sess->ReadDocument().find( "sneaky" ) == std::string::npos,
+			       "G2n and the splice did not land" );
 			sess.reset(); pJob->release(); std::remove( tmp.c_str() );
 		}
 	}
@@ -19029,9 +19039,12 @@ static void TestZeroAreaLightBudgetOnBatchAndPatch()
 		// Same confirm-once contract on this path as on the inserts.
 		const Agent::AgentPatchResult r2 = sess->ProposePatch(
 			MakePatch( G2_SPLICE_TARGET, kSpliceValue ) );
-		Check( r2.applied,
-		       "A83h/splice MONEY ASSERTION: the identical patch re-issued APPLIES -- one contract, "
-		       "on every path that can create one of these chunks" );
+		// Doc 92 S7 review P1-1: the confirmation now passes, and the round-trip
+		// rule refuses the splice itself (for every session).
+		Check( !r2.applied && r2.message.find( "would not read back" ) != std::string::npos &&
+		       r2.message.find( "CONFIRMATION REQUIREMENT" ) == std::string::npos,
+		       "A83h/splice MONEY ASSERTION: the identical patch re-issued passes the confirmation -- "
+		       "one contract on every path -- and the splice is refused by the round-trip rule" );
 
 		// THE CONTROL: the same splice mechanism carrying something else is
 		// not this gate's business.
@@ -22900,7 +22913,7 @@ static std::string S7Scene()
 
 static bool S7Refused( const std::string& message )
 {
-	return message.find( "outside the project root" ) != std::string::npos;
+	return message.find( "is not an output location an external session may" ) != std::string::npos;
 }
 
 static void TestOutputPathContainment()
@@ -22996,8 +23009,8 @@ static void TestOutputPathContainment()
 		bpp.kind = "file_rasterizeroutput"; bpp.param = "bpp"; bpp.value = "16";
 		Check( s->ProposePatch( bpp ).applied,
 		       "S7 another param on the chunk carrying the USER's absolute pattern stays editable" );
-		p.value = "renders/s7_frame";
-		Check( s->ProposePatch( p ).applied, "S7 a relative pattern (lands under the output folder) applies" );
+		p.value = s->ProjectRoot() + "/rendered/s7_frame";
+		Check( s->ProposePatch( p ).applied, "S7 a pattern under <root>/rendered/ applies" );
 		p.value = "/tmp/rise_s7_user_out";
 		Check( s->ProposePatch( p ).applied,
 		       "S7 restoring the USER-authored absolute pattern applies (it is in the armed baseline)" );
@@ -23126,6 +23139,152 @@ static void TestOutputPathContainment()
 	}
 }
 
+//----------------------------------------------------------------------
+// Doc 92 S7 review P1-1 / P2-2: COMMENT SPLICING and the designated
+// output subdirectories.  The reviewer's exploit planted `# */ pattern
+// <outside>` as a COMMENT through insert_chunk, then opened a block comment
+// with a Bool value `FALSE /*` through propose_patch: the next parse (save,
+// reload, rise-sim bake, a revert) closed the comment at the planted `*/`
+// and the pattern went live.  Every check below re-parses the WHOLE
+// document from its bytes, exactly as the next load would.
+//----------------------------------------------------------------------
+static std::vector<std::string> S7LivePatterns( const std::string& docText )
+{
+	std::vector<std::string> out;
+	const RISE::Cst::Document d = RISE::Cst::ParseToCst( docText );
+	for( const Agent::OutputPathValue& v : Agent::CollectOutputPathValues( d ) ) out.push_back( v.value );
+	return out;
+}
+
+static bool S7Live( const std::string& docText, const std::string& needle )
+{
+	for( const std::string& v : S7LivePatterns( docText ) ) if( v.find( needle ) != std::string::npos ) return true;
+	return false;
+}
+
+static void TestOutputPathCommentSplice()
+{
+	std::printf( "S7-P1: comment splicing across edits, and the RISE output subdirectories...\n" );
+	const char* const kEvil = "/tmp/rise_s7_p1_outside/evil";
+	const std::string plant = std::string( "file_rasterizeroutput\n{\n\ttype PNG\n\t# */ pattern " ) + kEvil + "\n}\n";
+
+	for( int armed = 1; armed >= 0; --armed ) {
+		const std::string tag = armed ? "S7-P1 armed: " : "S7-P1 InProcess control: ";
+		const std::string tmp = TempPath( armed ? "agentcrud_s7p1_a.RISEscene" : "agentcrud_s7p1_c.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, tag + "fixture loads" );
+		if( !pJob ) continue;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		if( armed ) s->ArmOutputPathContainment();
+
+		// THE REVIEWER'S EXACT SEQUENCE.  Step 1 is a comment: it lands.
+		const Agent::AgentChunkResult r1 = s->InsertChunk( plant );
+		Check( r1.applied, tag + "step 1 (a `# */ pattern <outside>` COMMENT inside a file output) lands (" + r1.message + ")" );
+		Check( !S7Live( s->ReadDocument(), kEvil ), tag + "after step 1 the planted pattern is not live" );
+		// Step 2 opens a block comment through a Bool value.
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "multiple"; p.value = "FALSE /*";
+		const Agent::AgentPatchResult r2 = s->ProposePatch( p );
+		Check( !r2.applied && r2.status == "rejected",
+		       tag + "step 2 (`multiple FALSE /*`) is REFUSED (" + r2.message + ")" );
+		Check( !S7Live( s->ReadDocument(), kEvil ),
+		       tag + "MONEY: re-parsing the head (what a save / reload / bake reads) finds NO live outside pattern" );
+		Check( s->ReadDocument().find( "FALSE /*" ) == std::string::npos, tag + "the comment opener never reached the document" );
+
+		// `#` and unterminated `/*` variants, and the other comment-bearing shapes.
+		for( const char* v : { "FALSE # */", "FALSE#x", "FALSE /* never closed", "/*", "FALSE */ /*", "TRUE }", "{ TRUE" } ) {
+			Agent::AgentSetPatch q = p; q.value = v;
+			const std::string before = s->ReadDocument();
+			const Agent::AgentPatchResult rq = s->ProposePatch( q );
+			Check( !rq.applied && s->ReadDocument() == before,
+			       tag + "a value carrying a comment / brace (`" + v + "`) is refused, document unchanged" );
+		}
+		// A plain value still applies (the round-trip rule refuses nothing real).
+		Agent::AgentSetPatch plain = p; plain.value = "FALSE";
+		Check( s->ProposePatch( plain ).applied, tag + "a plain `multiple FALSE` still applies" );
+		// A `*/` VALUE token alone round-trips (it only means something inside a
+		// comment), so the reverse order -- `*/` written by a patch, `/*` by a
+		// later edit -- must be caught where the opener is written: an insert
+		// whose chunk would leave an open comment is judged on the full document.
+		{
+			Agent::AgentSetPatch closer;
+			closer.kind = "pinhole_camera"; closer.param = "fov"; closer.value = "40.0";
+			Check( s->ProposePatch( closer ).applied, tag + "(premise) an ordinary camera patch applies" );
+			const std::string before = s->ReadDocument();
+			const Agent::AgentChunkResult open = s->InsertChunk(
+				"uniformcolor_painter\n{\n\tname s7_open\n\tcolor 0.1 0.1 0.1\n}\n/*" );
+			Check( !S7Live( s->ReadDocument(), kEvil ), tag + "an insert trailing an unterminated `/*` leaves no live outside pattern" );
+			( void )open; ( void )before;
+		}
+
+		// InProcess keeps today's output-path behaviour: an absolute pattern applies.
+		if( !armed ) {
+			Agent::AgentSetPatch abs = p; abs.param = "pattern"; abs.value = "/tmp/rise_s7_p1_inprocess";
+			Check( s->ProposePatch( abs ).applied, tag + "an absolute pattern still applies on an unarmed session" );
+		}
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	// The reverse order across two INSERTS, armed: chunk 1 trails an open
+	// `/*`, chunk 2 carries `# */ pattern <outside>`.  Whatever bytes the two
+	// leave, the full re-parsed document must never carry the outside pattern.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7p1_rev.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			( void )s->InsertChunk( "uniformcolor_painter\n{\n\tname s7_rev_open\n\tcolor 0.2 0.2 0.2\n}\n/*" );
+			( void )s->InsertChunk( plant );
+			Check( !S7Live( s->ReadDocument(), kEvil ),
+			       "S7-P1 reverse order (`/*` planted first by an insert, `*/ pattern` second): no live outside pattern" );
+			std::vector<std::string> batch;
+			batch.push_back( "uniformcolor_painter\n{\n\tname s7_rev_b\n\tcolor 0.3 0.3 0.3\n}\n/*" );
+			batch.push_back( plant );
+			( void )s->InsertChunks( batch );
+			Check( !S7Live( s->ReadDocument(), kEvil ), "S7-P1 both halves in ONE insert_chunks batch: no live outside pattern" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// P2-2: in-root targets that are NOT RISE's own subdirectories.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7p2.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->ArmOutputPathContainment();
+			const std::string root = s->ProjectRoot();
+			std::error_code ec;
+			std::filesystem::create_directories( std::filesystem::path( root ) / "caches" / "s7_userdata", ec );
+			{ std::ofstream o( ( std::filesystem::path( root ) / "caches" / "s7_userdata" / "keep.txt" ).string() ); o << "user"; }
+			auto ins = [&]( const std::string& t ) { return s->InsertChunk( t ); };
+			Check( !ins( "file_rasterizeroutput\n{\n\tpattern " + root + "/s7_textures/wood\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a file output aimed at a user folder in the root (textures/wood) is refused" );
+			Check( !ins( "file_rasterizeroutput\n{\n\tpattern s7_textures/wood\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a RELATIVE pattern is refused unless the configured output folder is inside rendered/" );
+			Check( ins( "file_rasterizeroutput\n{\n\tpattern " + root + "/rendered/s7_ok/frame\n\ttype PNG\n}\n" ).applied,
+			       "S7-P2 a file output under <root>/rendered/ applies" );
+			for( const char* bad : { ".", "s7_textures", "caches", "caches/s7_userdata" } ) {
+				const Agent::AgentChunkResult r = ins( std::string( "simulation_cache\n{\n\tname s7p2\n\tcache " ) + bad + "\n}\n" );
+				Check( !r.applied, std::string( "S7-P2 cache `" ) + bad + "` is refused (" + r.message.substr( 0, 160 ) + ")" );
+			}
+			Check( ins( "simulation_cache\n{\n\tname s7p2ok\n\tcache caches/s7p2ok\n}\n" ).applied,
+			       "S7-P2 a new cache under caches/ applies" );
+			Check( !ins( "hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix " + root + "/s7_textures/sweep\n}\n" ).applied,
+			       "S7-P2 a hyperspectral prefix outside rendered/ is refused" );
+			std::filesystem::remove_all( std::filesystem::path( root ) / "caches" / "s7_userdata", ec );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -23139,6 +23298,7 @@ int main()
 
 	TestHeadlessInsert();
 	TestOutputPathContainment();
+	TestOutputPathCommentSplice();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

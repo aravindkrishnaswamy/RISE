@@ -19,7 +19,9 @@
 #include <cctype>
 #include <cerrno>
 #include <cstring>
+#include <filesystem>
 #include <map>
+#include <system_error>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -417,43 +419,6 @@ namespace RISE
 				for( OutputPathValue& o : mine ) { o.name = chunkName; out.push_back( o ); }
 			}
 
-			std::string StripQuotes_( const std::string& s )
-			{
-				std::size_t b = 0, e = s.size();
-				while( b < e && ( s[b] == ' ' || s[b] == '\t' ) ) ++b;
-				while( e > b && ( s[e - 1] == ' ' || s[e - 1] == '\t' ) ) --e;
-				if( e - b >= 2 && ( ( s[b] == '"' && s[e - 1] == '"' ) || ( s[b] == '\'' && s[e - 1] == '\'' ) ) ) { ++b; --e; }
-				return s.substr( b, e - b );
-			}
-
-			//! The lexical half, on one spelling.
-			std::string LexicalWhy_( const std::string& v )
-			{
-				if( v.empty() ) return std::string();
-				if( v[0] == '/' || v[0] == '\\' ) return "it is an absolute path";
-				if( v.size() >= 2 && std::isalpha( static_cast<unsigned char>( v[0] ) ) && v[1] == ':' )
-					return "it names a drive";
-				if( v[0] == '~' ) return "it is home-relative (`~`)";
-				std::string comp;
-				for( std::size_t i = 0; i <= v.size(); ++i ) {
-					if( i == v.size() || v[i] == '/' || v[i] == '\\' ) {
-						if( comp == ".." ) return "it has a `..` component";
-						comp.clear();
-					}
-					else comp += v[i];
-				}
-				return std::string();
-			}
-
-			std::string BaseLabel_( OutputPathBase b )
-			{
-				switch( b ) {
-					case OutputPathBase::SceneDirectory:   return "the scene's directory";
-					case OutputPathBase::OutputFolder:     return "the configured output folder";
-					case OutputPathBase::WorkingDirectory: return "the process working directory";
-					default:                               return "(none)";
-				}
-			}
 		}
 
 		std::vector<OutputPathValue> CollectOutputPathValues( const RISE::Cst::Document& doc )
@@ -471,6 +436,9 @@ namespace RISE
 			return CollectOutputPathValues( RISE::Cst::ParseToCst( text ) );
 		}
 
+		const char* const kOutputPathRenderedSubdir = "rendered";
+		const char* const kOutputPathCachesSubdir   = "caches";
+
 		std::string OutputPathValueKey( const OutputPathValue& v )
 		{
 			// NUL-separated: no field can contain a NUL (scene tokens cannot).
@@ -479,10 +447,20 @@ namespace RISE
 			return k;
 		}
 
-		std::set<std::string> OutputPathValueKeys( const std::vector<OutputPathValue>& values )
+		OutputPathKeyCounts OutputPathValueKeyCounts( const std::vector<OutputPathValue>& values )
 		{
-			std::set<std::string> out;
-			for( const OutputPathValue& v : values ) out.insert( OutputPathValueKey( v ) );
+			OutputPathKeyCounts out;
+			for( const OutputPathValue& v : values ) ++out[OutputPathValueKey( v )];
+			return out;
+		}
+
+		OutputPathKeyCounts MaxOutputPathKeyCounts( const OutputPathKeyCounts& a, const OutputPathKeyCounts& b )
+		{
+			OutputPathKeyCounts out = a;
+			for( const auto& kv : b ) {
+				int& n = out[kv.first];
+				if( kv.second > n ) n = kv.second;
+			}
 			return out;
 		}
 
@@ -498,44 +476,158 @@ namespace RISE
 			return p.size() > a.size() && p.compare( 0, a.size(), a ) == 0 && p[a.size()] == '/';
 		}
 
-		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx )
+		namespace
 		{
-			std::string why = LexicalWhy_( v.value );
-			if( why.empty() ) why = LexicalWhy_( StripQuotes_( v.value ) );
-			if( !why.empty() ) return why;
-			switch( v.base ) {
-				case OutputPathBase::OutputFolder:
-					return std::string();   // the user's configured output base (doc 92 §3.4)
-				case OutputPathBase::SceneDirectory:
-				case OutputPathBase::WorkingDirectory: {
-					const std::string& base = v.base == OutputPathBase::SceneDirectory ? ctx.sceneDirectory : ctx.workingDirectory;
-					if( ctx.root.empty() ) return "this session has no project root, so a relative path is not known to stay inside one";
-					if( base.empty() ) return "a relative value resolves against " + BaseLabel_( v.base ) + ", which is unknown here";
-					if( !PathIsWithin( base, ctx.root ) )
-						return "a relative value resolves against " + BaseLabel_( v.base ) + " (" + base +
-						       "), which is outside the project root (" + ctx.root + ")";
-					return std::string();
+			//! Lexical refusals shared by every base, on one spelling.
+			std::string LexicalWhy_( const std::string& v )
+			{
+				if( !v.empty() && v[0] == '\\' ) return "it starts with `\\`";
+				if( v.size() >= 2 && std::isalpha( static_cast<unsigned char>( v[0] ) ) && v[1] == ':' )
+					return "it names a drive";
+				if( !v.empty() && v[0] == '~' ) return "it is home-relative (`~`)";
+				std::string comp;
+				for( std::size_t i = 0; i <= v.size(); ++i ) {
+					if( i == v.size() || v[i] == '/' || v[i] == '\\' ) {
+						if( comp == ".." ) return "it has a `..` component";
+						comp.clear();
+					}
+					else comp += v[i];
 				}
-				default:
-					return std::string();
+				return std::string();
+			}
+
+			std::string Canonical_( const std::string& p )
+			{
+				std::error_code ec;
+				const std::filesystem::path n = std::filesystem::path( p ).lexically_normal();
+				const std::filesystem::path c = std::filesystem::weakly_canonical( n, ec );
+				std::string out = ( ec ? n : c ).string();
+				while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+				return out;
+			}
+
+			std::string ResolveSpelling_( const std::string& value, OutputPathBase base, const OutputPathContext& ctx,
+			                              std::string& outResolved )
+			{
+				const std::string why = LexicalWhy_( value );
+				if( !why.empty() ) return why;
+				const bool absolute = !value.empty() && value[0] == '/';
+				std::string resolved;
+				if( absolute ) resolved = value;
+				else switch( base ) {
+					case OutputPathBase::SceneDirectory:
+						if( ctx.sceneDirectory.empty() )
+							return "a relative cache resolves against the scene's directory, which is unknown (an untitled scene)";
+						resolved = ctx.sceneDirectory + "/" + value;
+						break;
+					case OutputPathBase::OutputFolder:
+						// The writer's own rule (ResolveFileOutputPattern): prefix +
+						// pattern, plain concatenation.
+						if( ctx.patternPrefixIsCwd )
+							return "a relative pattern resolves against the process working directory (no absolute "
+							       "`rendered_output_folder` / RISE_MEDIA_PATH is configured)";
+						resolved = ctx.patternPrefix + value;
+						break;
+					case OutputPathBase::WorkingDirectory:
+						return "a relative value resolves against the process working directory";
+					default:
+						return "it has no known base";
+				}
+				outResolved = Canonical_( resolved );
+				return std::string();
+			}
+
+			std::string StripQuotes_( const std::string& s )
+			{
+				std::size_t b = 0, e = s.size();
+				while( b < e && ( s[b] == ' ' || s[b] == '\t' ) ) ++b;
+				while( e > b && ( s[e - 1] == ' ' || s[e - 1] == '\t' ) ) --e;
+				if( e - b >= 2 && ( ( s[b] == '"' && s[e - 1] == '"' ) || ( s[b] == '\'' && s[e - 1] == '\'' ) ) ) { ++b; --e; }
+				return s.substr( b, e - b );
+			}
+
+			const char* DesignatedSubdir_( OutputPathBase b )
+			{
+				return b == OutputPathBase::SceneDirectory ? kOutputPathCachesSubdir : kOutputPathRenderedSubdir;
+			}
+
+			//! A cache directory a bake may take over: missing, empty, or a
+			//! RISE cache (manifest.cbor).  Anything else is user data that
+			//! the side-output and checkpoint clean-up could delete.
+			std::string WhyCacheNotAdoptable_( const std::string& dir )
+			{
+				std::error_code ec;
+				const std::filesystem::file_status st = std::filesystem::symlink_status( dir, ec );
+				if( ec && ec != std::errc::no_such_file_or_directory ) return "it cannot be inspected";
+				if( st.type() == std::filesystem::file_type::not_found ) return std::string();
+				if( st.type() == std::filesystem::file_type::symlink ) return "it is a symbolic link";
+				if( st.type() != std::filesystem::file_type::directory ) return "it exists and is not a directory";
+				std::filesystem::directory_iterator it( dir, ec ), end;
+				if( ec ) return "it cannot be listed";
+				if( it == end ) return std::string();   // empty
+				const std::filesystem::file_status m =
+					std::filesystem::symlink_status( std::filesystem::path( dir ) / "manifest.cbor", ec );
+				if( m.type() == std::filesystem::file_type::regular ) return std::string();
+				return "it is an existing directory that is not empty and holds no RISE `manifest.cbor`; a bake "
+				       "may delete inside its cache directory";
+			}
+
+			std::string WhyOneSpelling_( const std::string& spelling, const OutputPathValue& v, const OutputPathContext& ctx )
+			{
+				std::string resolved;
+				const std::string why = ResolveSpelling_( spelling, v.base, ctx, resolved );
+				if( !why.empty() ) return why;
+				if( ctx.root.empty() ) return "this session has no project root";
+				const std::string designated = ctx.root + "/" + DesignatedSubdir_( v.base );
+				if( !PathIsWithin( resolved, designated ) || resolved == designated )
+					return "it resolves to " + resolved + ", which is not inside " + designated + "/";
+				if( v.base == OutputPathBase::SceneDirectory ) {
+					const std::string c = WhyCacheNotAdoptable_( resolved );
+					if( !c.empty() ) return resolved + ": " + c;
+				}
+				return std::string();
 			}
 		}
 
+		std::string ResolveOutputPathValue( const OutputPathValue& v, const OutputPathContext& ctx, std::string& outResolved )
+		{
+			return ResolveSpelling_( v.value, v.base, ctx, outResolved );
+		}
+
+		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx )
+		{
+			std::string why = WhyOneSpelling_( v.value, v, ctx );
+			const std::string unquoted = StripQuotes_( v.value );
+			if( why.empty() && unquoted != v.value ) why = WhyOneSpelling_( unquoted, v, ctx );
+			return why;
+		}
+
 		std::string CheckOutputPathDelta( const std::vector<OutputPathValue>& candidate,
-		                                  const std::set<std::string>& allowedKeys,
+		                                  const OutputPathKeyCounts& allowed,
 		                                  const OutputPathContext& ctx )
 		{
+			const OutputPathKeyCounts have = OutputPathValueKeyCounts( candidate );
 			for( const OutputPathValue& v : candidate ) {
+				const std::string key = OutputPathValueKey( v );
+				const auto a = allowed.find( key );
+				const auto h = have.find( key );
+				if( a != allowed.end() && h != have.end() && h->second <= a->second )
+					continue;   // already authored (head or armed baseline), and not multiplied
 				const std::string why = WhyOutputPathUncontained( v, ctx );
 				if( why.empty() ) continue;
-				if( allowedKeys.count( OutputPathValueKey( v ) ) ) continue;   // user-authored: stays editable
+				const std::string root = ctx.root.empty() ? std::string( "(none set)" ) : ctx.root;
+				const bool more = a != allowed.end();
 				return "`" + v.keyword + ( v.name.empty() ? std::string() : " " + v.name ) + "`.`" + v.param +
-				       "` = `" + v.value + "` names a write location outside the project root (" +
-				       ( ctx.root.empty() ? std::string( "none set" ) : ctx.root ) + "): " + why +
-				       ". An external session may only introduce or change an output path that is relative, has no "
-				       "`..` component and does not start with `~` (a simulation `cache` lands under the scene's "
-				       "directory, a file output `pattern` under the configured output folder). An output path the "
-				       "user authored stays as it is; ask the user to set this one.";
+				       "` = `" + v.value + "` is not an output location an external session may " +
+				       ( more ? "add again: the document already carries it as often as the user authored it"
+				              : std::string( "introduce: " ) + why ) +
+				       ". A NEW output path must land strictly inside the project root's RISE subdirectories -- " +
+				       root + "/" + kOutputPathRenderedSubdir + "/ for a file output `pattern` or a hyperspectral "
+				       "prefix (an absolute path there, or a relative pattern when the configured output folder is "
+				       "inside it), " + root + "/" + kOutputPathCachesSubdir + "/ for a simulation `cache` (relative "
+				       "to the scene's directory, e.g. `caches/<name>`; the directory must be new, empty or already "
+				       "a RISE cache) -- with no `..` and no `~`. An output path the user authored stays as it is; "
+				       "ask the user to set any other one.";
 			}
 			return std::string();
 		}

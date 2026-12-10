@@ -490,7 +490,7 @@ static void TestGuiHostedServerEndToEnd()
 		extSession->AttachController( &controller );
 		extSession->SetSessionLabel( "external-http" );
 
-		AgentMcpAdapter extAdapter( std::move( extSession ), RISE::Agent::AgentAutonomy::Propose );
+		AgentMcpAdapter extAdapter( std::move( extSession ), RISE::Agent::AgentAutonomy::Propose, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer extServer( &extAdapter, "/mcp" );
 		Check( extServer.Bind( 0 ), "5c: external server Bind(0) succeeds" );
 		const unsigned short extPort = extServer.BoundPort();
@@ -699,7 +699,7 @@ static void TestMutatingRateLimitAndTotalDeadline()
 		// (no live controller) keeps this section self-contained and
 		// proves the limiter counts a mutating CALL ATTEMPT, not a
 		// mutating call that actually succeeded downstream.
-		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read );
+		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 		Check( server.Bind( 0 ), "slice6(a): server Bind(0) succeeds" );
 		const unsigned short port = server.BoundPort();
@@ -839,7 +839,7 @@ static void TestMutatingRateLimitAndTotalDeadline()
 	{
 		std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile( scenePath );
 		Check( session != nullptr, "slice6(c): AgentSession::LoadFromFile loaded the temp scene" );
-		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read );
+		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 		Check( server.Bind( 0 ), "slice6(c): server Bind(0) succeeds" );
 		const unsigned short port = server.BoundPort();
@@ -907,7 +907,7 @@ static void TestMutatingRateLimitAndTotalDeadline()
 	{
 		std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile( scenePath );
 		Check( session != nullptr, "slice6(d): AgentSession::LoadFromFile loaded the temp scene" );
-		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read );
+		AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 		Check( server.Bind( 0 ), "slice6(d): server Bind(0) succeeds" );
 		const unsigned short port = server.BoundPort();
@@ -1050,7 +1050,7 @@ static void TestHttpFitnessAndSessions()
 	// no CORS headers, GET stays 405.
 	//------------------------------------------------------------------
 	{
-		AgentMcpAdapter adapter( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Commit );
+		AgentMcpAdapter adapter( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Commit, RISE::Agent::McpSessionClass::InProcess );
 		Check( adapter.WaitCapMs() == 60000, "S6: an InProcess adapter keeps the historic 60 s wait cap" );
 		AgentLoopbackHttpServer server( &adapter, "/mcp" );
 		Check( adapter.WaitCapMs() == AgentLoopbackHttpServer::kHttpWaitCapMs,
@@ -1289,7 +1289,7 @@ int main()
 	std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile( scenePath );
 	Check( session != nullptr, "AgentSession::LoadFromFile loaded the temp scene" );
 
-	AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read );
+	AgentMcpAdapter adapter( std::move( session ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 	AgentLoopbackHttpServer server( &adapter, "/mcp" );
 
 	Check( server.Bind( 0 ), "Bind(0) succeeded (OS-assigned ephemeral loopback port)" );
@@ -2044,7 +2044,7 @@ int main()
 	{
 		std::unique_ptr<AgentSession> stressSession = AgentSession::LoadFromFile( scenePath );
 		Check( stressSession != nullptr, "stress: reloaded the temp scene for the stress guard" );
-		AgentMcpAdapter stressAdapter( std::move( stressSession ), RISE::Agent::AgentAutonomy::Read );
+		AgentMcpAdapter stressAdapter( std::move( stressSession ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 
 		bool allCyclesOk = true;
 		const int kCycles = 50;
@@ -2098,8 +2098,8 @@ int main()
 		std::unique_ptr<AgentSession> sessionB = AgentSession::LoadFromFile( scenePath );
 		Check( sessionA != nullptr && sessionB != nullptr, "token-entropy: reloaded the temp scene twice" );
 
-		AgentMcpAdapter adapterA( std::move( sessionA ), RISE::Agent::AgentAutonomy::Read );
-		AgentMcpAdapter adapterB( std::move( sessionB ), RISE::Agent::AgentAutonomy::Read );
+		AgentMcpAdapter adapterA( std::move( sessionA ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
+		AgentMcpAdapter adapterB( std::move( sessionB ), RISE::Agent::AgentAutonomy::Read, RISE::Agent::McpSessionClass::InProcess );
 		AgentLoopbackHttpServer serverA( &adapterA, "/mcp" );
 		AgentLoopbackHttpServer serverB( &adapterB, "/mcp" );
 

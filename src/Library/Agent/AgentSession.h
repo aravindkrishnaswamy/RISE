@@ -2578,6 +2578,11 @@ namespace RISE
 		                                              std::string* outName = nullptr,
 		                                              std::string* outParam = nullptr );
 
+		//! Doc 92 S7 review P1-1: "" when a propose_patch `value`, written by
+		//! the CST editor, re-parses as exactly the tokens written; otherwise
+		//! the refusal clause.  ProposePatchImpl_ applies it to EVERY session.
+		std::string WhyPatchValueDoesNotRoundTrip( const std::string& value );
+
 		std::string CheckDeprecatedParamBanForPatch( const std::string& headText,
 		                                             const std::string& target,
 		                                             const std::string& kind,
@@ -9391,13 +9396,21 @@ namespace RISE
 			//! never mutated concurrently with a commit.
 			bool                  mOutputPathArmed = false;
 			OutputPathContext     mOutputPathContext;
-			std::set<std::string> mOutputPathBaseline;   //!< OutputPathValueKey()s of the armed document
+			OutputPathKeyCounts   mOutputPathBaseline;   //!< OutputPathValueKey() counts of the armed document
 
 			//! Doc 92 S7 funnel checks ("" = allowed; "" whenever unarmed).
-			//! Against the head as ReadDocumentSnapshot shows it (the batch
-			//! preview inside an open batch), plus the armed baseline.
+			//! Every one judges the FULL candidate document re-parsed from its
+			//! bytes (never a fragment), against the head as
+			//! ReadDocumentSnapshot shows it (the batch preview inside an open
+			//! batch) plus the armed baseline.
 			std::string CheckOutputPathDelta_( const RISE::Cst::Document& head,
 			                                   const RISE::Cst::Document& candidate ) const;
+			//! The context with the file-output pattern prefix filled in from
+			//! the writer's own resolver (read at check time).
+			OutputPathContext OutputPathContextNow_() const;
+			//! Apply one edit to a COPY of a document exactly as the commit
+			//! would (the batch-element primitive the batch preview uses).
+			bool ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const;
 			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
 			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
 			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;

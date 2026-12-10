@@ -29,6 +29,29 @@ namespace RISE
 	{
 		static const char extensions[7][6] = { "tga", "ppm", "png", "hdr", "tiff", "rgbea", "exr" };
 
+		//! Doc 92 S7 (P2-1): WHERE a `file_rasterizeroutput` `pattern` lands --
+		//! the ONE resolver both the writer (FileRasterizerOutput's
+		//! constructor) and the agent's output-path containment check
+		//! (Agent/ProjectRootJail.cpp) call, so the two can never disagree.
+		//! The written path is `prefix + pattern` by plain STRING
+		//! concatenation (no separator is inserted: a folder `/u/renders`
+		//! and a pattern `_x/a` write `/u/renders_x/a...`).
+		enum class FileOutputPatternBase
+		{
+			Absolute,          //!< the pattern is absolute; prefix is ""
+			MediaPath,         //!< prefix = $RISE_MEDIA_PATH (global.options `rendered_output_in_rise_media_folder TRUE`)
+			OutputFolder,      //!< prefix = global.options `rendered_output_folder`
+			WorkingDirectory   //!< the result is relative to the PROCESS cwd (no folder, an unset media path, or a relative prefix)
+		};
+		struct FileOutputPatternResolution
+		{
+			std::string           prefix;                    //!< prepended verbatim to the pattern
+			FileOutputPatternBase base = FileOutputPatternBase::WorkingDirectory;
+			bool                  mediaPathMissing = false;  //!< the media folder was asked for but RISE_MEDIA_PATH is unset
+		};
+		//! Reads the global options and the environment at call time.
+		FileOutputPatternResolution ResolveFileOutputPattern( const std::string& authoredPattern );
+
 		// Forward declarations for the L3 lazy-allocated chain.
 		class FrameStore;
 		class FrameSink;

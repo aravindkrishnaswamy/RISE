@@ -41,12 +41,16 @@
 //       named in SCENE TEXT by a parameter carrying the descriptor flag
 //       ParameterDescriptor::outputPath (ChunkDescriptor.h).  It cannot be
 //       jailed at write time (the renderer / rise-sim worker opens it by
-//       path), so it is policed at COMMIT time, as a DELTA: every flagged
-//       value in the candidate document must either be CONTAINED (see
-//       WhyOutputPathUncontained) or already be present, identical and on
-//       the same chunk, in the head or in the baseline the session armed
-//       with (what the user had authored) -- so a user-authored absolute
-//       path stays editable and can be restored, and nothing NEW escapes.
+//       path), so it is policed at COMMIT time, as a DELTA over the FULL
+//       re-parsed candidate document (so neither half of a comment pair
+//       can be planted in one edit and closed by another): every flagged
+//       value must either be acceptable as NEW -- it resolves strictly
+//       inside <root>/rendered or <root>/caches, and a cache directory is
+//       new, empty or already a RISE cache (WhyOutputPathUncontained) -- or
+//       already be authored: present, identical and on the same chunk, in
+//       the head or in the baseline the session armed with, and no more
+//       often than there.  A user-authored path stays editable and can be
+//       restored; nothing new can land outside RISE's own subdirectories.
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -61,6 +65,7 @@
 #include "../Parsers/ChunkDescriptor.h"   // OutputPathBase
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -171,6 +176,13 @@ namespace RISE
 		// Output-path containment (scene-named write locations).
 		//==================================================================
 
+		//! The RISE-designated subdirectories of the project root that a NEW
+		//! harness-authored output value must land strictly inside (doc 92
+		//! §3.4): renders and radiometric bands under `rendered/`, simulation
+		//! caches under `caches/`.
+		extern const char* const kOutputPathRenderedSubdir;   //!< "rendered"
+		extern const char* const kOutputPathCachesSubdir;     //!< "caches"
+
 		//! One flagged parameter occurrence in a document.  EVERY occurrence
 		//! is collected (a chunk may spell `cache` twice and the derive's
 		//! bag keeps the LAST), keyed by the chunk's keyword and its LAST
@@ -184,51 +196,74 @@ namespace RISE
 			OutputPathBase base = OutputPathBase::None;
 		};
 
-		//! Where relative values land, captured when containment is armed.
-		//! Every path absolute and normalised; empty = unknown (and a value
-		//! whose base is unknown is NOT contained).
+		//! Where values land.  Every path absolute and canonical; empty =
+		//! unknown (and a value whose base is unknown is NOT contained).
 		struct OutputPathContext
 		{
-			std::string root;               //!< the project root (default: the scene's directory)
-			std::string sceneDirectory;     //!< what a simulation `cache` is relative to
-			std::string workingDirectory;   //!< the process cwd (hyperspectral prefixes)
+			std::string root;                 //!< the project root (default: the scene's directory)
+			std::string sceneDirectory;       //!< what a relative simulation `cache` is joined to
+			std::string workingDirectory;     //!< the process cwd (messages only: a cwd-relative value is never accepted)
+			//! The prefix FileRasterizerOutput puts in front of a RELATIVE
+			//! `pattern` (Rendering/FileRasterizerOutput.h's
+			//! ResolveFileOutputPattern -- the writer's own resolver), and
+			//! whether that leaves the result relative to the cwd.
+			std::string patternPrefix;
+			bool        patternPrefixIsCwd = true;
 		};
 
 		//! Every flagged value in `doc`, document order.
 		std::vector<OutputPathValue> CollectOutputPathValues( const RISE::Cst::Document& doc );
 
-		//! Same, for loose chunk text (an insert's payload).
+		//! Same, for loose chunk text.
 		std::vector<OutputPathValue> CollectOutputPathValuesInText( const std::string& text );
 
 		//! The identity a value is matched on: keyword, name, param, value.
 		std::string OutputPathValueKey( const OutputPathValue& v );
 
-		//! The keys of `values`.
-		std::set<std::string> OutputPathValueKeys( const std::vector<OutputPathValue>& values );
+		//! How many times each key occurs.  A multiset, so an UNNAMED chunk
+		//! (every `file_rasterizeroutput` keys on name "") cannot reuse a
+		//! user's absolute pattern on an ADDED chunk: the count would grow.
+		typedef std::map<std::string, int> OutputPathKeyCounts;
+		OutputPathKeyCounts OutputPathValueKeyCounts( const std::vector<OutputPathValue>& values );
+
+		//! Per key, the larger of the two counts (head vs armed baseline).
+		OutputPathKeyCounts MaxOutputPathKeyCounts( const OutputPathKeyCounts& a, const OutputPathKeyCounts& b );
 
 		//! Is `ancestor` (absolute, normalised) `path` itself or a directory
 		//! above it?  Component-wise and CASE-SENSITIVE: a case variant is
 		//! refused (fail closed), never mistaken for containment.
 		bool PathIsWithin( const std::string& path, const std::string& ancestor );
 
-		//! "" when `v` is contained, else why not.  Contained means: not
-		//! absolute (`/`, `\`, a drive letter), not home-relative (`~`),
-		//! no `..` component -- each checked on the raw value AND on it
-		//! with surrounding quotes stripped -- and the base it is relative
-		//! to lies inside the root (OutputFolder is the user's configured
-		//! output base, which doc 92 §3.4 accepts as in bounds).
+		//! Resolve `v` to the absolute, canonical location the writer will
+		//! use ("" + `outResolved` set), or say why it cannot be accepted:
+		//! `~`, a drive, a `..` component, a cwd-relative value, or an
+		//! unknown base.  Absolute values are used as written; a relative
+		//! `cache` is joined to the scene directory; a relative `pattern` is
+		//! the writer's prefix + pattern by STRING concatenation, exactly as
+		//! FileRasterizerOutput writes it.
+		std::string ResolveOutputPathValue( const OutputPathValue& v, const OutputPathContext& ctx,
+		                                    std::string& outResolved );
+
+		//! "" when a NEW value `v` is acceptable, else why not: it must
+		//! resolve STRICTLY inside <root>/rendered (pattern, prefixes) or
+		//! <root>/caches (cache) -- checked on the raw value AND on it with
+		//! surrounding quotes stripped -- and a `cache` directory must not
+		//! exist yet, be empty, or already hold a RISE `manifest.cbor` (the
+		//! bake's side-output and checkpoint clean-up then only ever touch a
+		//! RISE cache).
 		std::string WhyOutputPathUncontained( const OutputPathValue& v, const OutputPathContext& ctx );
 
-		//! THE DELTA.  "" when every value in `candidate` is contained or its
-		//! key is in `allowedKeys` (the head's keys plus the armed baseline's);
-		//! otherwise a refusal naming the chunk, the parameter, the value and
-		//! the rule.
+		//! THE DELTA.  "" when every value in `candidate` is acceptable
+		//! (WhyOutputPathUncontained) or its key is already authored --
+		//! `allowed` holds, per key, how many times the head or the armed
+		//! baseline carries it, and the candidate may not carry it MORE
+		//! often.  Otherwise a refusal naming the chunk, the parameter, the
+		//! value and the rule.
 		std::string CheckOutputPathDelta( const std::vector<OutputPathValue>& candidate,
-		                                  const std::set<std::string>& allowedKeys,
+		                                  const OutputPathKeyCounts& allowed,
 		                                  const OutputPathContext& ctx );
 
-		//! The parameter names that carry the flag on any chunk (a cheap
-		//! pre-filter for patches).
+		//! The parameter names that carry the flag on any chunk.
 		const std::set<std::string>& OutputPathParameterNames();
 	}
 }
