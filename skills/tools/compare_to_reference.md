@@ -1,5 +1,5 @@
 # compare_to_reference
-> hook: Measure how closely the current scene's render matches a reference photo -- the SAME RMSE objective function a
+> hook: RMSE of the current render against a host-registered reference image: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}.
 
 Full reference for the `compare_to_reference` tool. The short description in tools/list carries the gotchas; this is the long form.
 

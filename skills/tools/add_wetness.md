@@ -1,5 +1,5 @@
 # add_wetness
-> hook: MAKE ONE MATERIAL WET -- darkened/saturated reflectance in the damp, a coat/gloss where it pools -- in one cal
+> hook: Make a material wet or damp: darkened reflectance plus a pooling-keyed gloss coat.
 
 Full reference for the `add_wetness` tool. The short description in tools/list carries the gotchas; this is the long form.
 

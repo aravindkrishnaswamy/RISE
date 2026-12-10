@@ -1,5 +1,5 @@
 # scene_inventory
-> hook: Ask WHERE EVERYTHING IS:
+> hook: Where is everything: one line per object with frame coverage and position, or, if it covered no pixels, where it lies (behind the camera, off-frame, occluded, crossing the plane).
 
 Full reference for the `scene_inventory` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # list_proposals
-> hook: List every proposal staged on the live scene's proposal queue (pending AND resolved -- resolved entries stay f
+> hook: List every proposal staged on the live scene's queue, pending and resolved: {proposals:[{id,kind,target,param,value,status}]}.
 
 Full reference for the `list_proposals` tool. The short description in tools/list carries the gotchas; this is the long form.
 

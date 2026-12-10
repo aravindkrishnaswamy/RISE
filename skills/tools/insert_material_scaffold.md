@@ -1,5 +1,5 @@
 # insert_material_scaffold
-> hook: Expand ONE of five material-family templates into a small wired painter graph (2-4 painters + 1 material) adde
+> hook: Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required.
 
 Full reference for the `insert_material_scaffold` tool. The short description in tools/list carries the gotchas; this is the long form.
 

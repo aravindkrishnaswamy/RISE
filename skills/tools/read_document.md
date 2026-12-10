@@ -1,5 +1,5 @@
 # read_document
-> hook: Read the current scene head as canonical .RISEscene text, plus its optimistic-concurrency headVersion {uuid,re
+> hook: Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}.
 
 Full reference for the `read_document` tool. The short description in tools/list carries the gotchas; this is the long form.
 

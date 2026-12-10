@@ -1,5 +1,5 @@
 # render
-> hook: Render the current scene head SYNCHRONOUSLY and return {ok,width,height,meanR,meanG,meanB,integrator,previewWi
+> hook: Render the head synchronously: {width,height,meanR/G/B (linear means),integrator,effectiveSamples,renderMode} plus `legend` and `inventory` (per-object frame coverage) blocks.
 
 Full reference for the `render` tool. The short description in tools/list carries the gotchas; this is the long form.
 

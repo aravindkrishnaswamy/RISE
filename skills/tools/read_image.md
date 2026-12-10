@@ -1,5 +1,5 @@
 # read_image
-> hook: Read the last successful render's image.
+> hook: Read the last render as an MCP image plus metadata; render first.
 
 Full reference for the `read_image` tool. The short description in tools/list carries the gotchas; this is the long form.
 

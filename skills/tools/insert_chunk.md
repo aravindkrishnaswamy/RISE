@@ -1,5 +1,5 @@
 # insert_chunk
-> hook: Add one complete chunk to the scene document and realize it via a dry-run-guarded full re-derive (a failed dry
+> hook: Add one complete `keyword { ... }` chunk (dry-run guarded; failure changes nothing).
 
 Full reference for the `insert_chunk` tool. The short description in tools/list carries the gotchas; this is the long form.
 

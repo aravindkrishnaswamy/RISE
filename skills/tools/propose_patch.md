@@ -1,5 +1,5 @@
 # propose_patch
-> hook: Set one parameter on one named entity in the retained scene document.
+> hook: Set one parameter on one named entity.
 
 Full reference for the `propose_patch` tool. The short description in tools/list carries the gotchas; this is the long form.
 

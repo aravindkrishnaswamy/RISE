@@ -1,5 +1,5 @@
 # read_viewport
-> hook: Read the user's LIVE interactive viewport -- the exact frame they are looking at RIGHT NOW in the GUI.
+> hook: Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}.
 
 Full reference for the `read_viewport` tool. The short description in tools/list carries the gotchas; this is the long form.
 

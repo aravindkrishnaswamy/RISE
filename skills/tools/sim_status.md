@@ -1,5 +1,5 @@
 # sim_status
-> hook: A bake job's state.
+> hook: Bake job state: with jobId {found,job}, without {jobs:[...]}.
 
 Full reference for the `sim_status` tool. The short description in tools/list carries the gotchas; this is the long form.
 

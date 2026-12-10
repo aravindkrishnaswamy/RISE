@@ -1,5 +1,5 @@
 # read_skill
-> hook: Progressive-disclosure scene-authoring skills.
+> hook: List or fetch scene-authoring skills (markdown).
 
 Full reference for the `read_skill` tool. The short description in tools/list carries the gotchas; this is the long form.
 

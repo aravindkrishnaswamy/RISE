@@ -1,5 +1,5 @@
 # sim_param_set
-> hook: Set one simulation parameter.
+> hook: Set one simulation parameter, validated against the solver schema and applied as one undoable propose_patch edit.
 
 Full reference for the `sim_param_set` tool. The short description in tools/list carries the gotchas; this is the long form.
 

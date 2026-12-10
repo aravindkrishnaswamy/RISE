@@ -1,5 +1,5 @@
 # vary_material
-> hook: MAKE ONE MATERIAL'S ROUGHNESS VARY ACROSS THE SURFACE, in one call.
+> hook: Make a material's constant roughness vary across the surface: adds an fbm scalar_painter banded around the current value and rebinds the slot.
 
 Full reference for the `vary_material` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # sim_live_start
-> hook: Run an interactive simulation (cloth in interactive mode) LIVE in the app's viewport and start playback:
+> hook: Run an interactive simulation live in the app viewport (no cache is written).
 
 Full reference for the `sim_live_start` tool. The short description in tools/list carries the gotchas; this is the long form.
 

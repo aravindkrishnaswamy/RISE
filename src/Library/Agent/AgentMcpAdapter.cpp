@@ -554,7 +554,7 @@ namespace RISE
 				{ "collapse_to_instances", "Rewrite hand-placed copies of one geometry (a row or grid of identical objects) as an instancing chunk with the same positions; the render is unchanged. No arguments collapses the largest run; `target` names any one copy. count_u is one LESS than the copy count. Refuses, changing nothing, unless the rewrite is provably exact." },
 				{ "vary_material", "Make a material's constant roughness vary across the surface: adds an fbm scalar_painter banded around the current value and rebinds the slot. No arguments takes the most prominent qualifying material; `material` names one; all:true fixes every flagged material (max 24 per call; `remaining` says more). Refuses when no constant microsurface is readable." },
 				{ "fix_blend_scale", "Clamp over-wide sdf_geometry smin blend radii (k) that dissolve small parts into their neighbours. No arguments fixes every offending joint; `target` scopes to one sdf_geometry. Refuses (nothing to fix) when no joint offends. A part too small for its neighbour needs enlarging; k alone will not fix it. Branch on `applied`." },
-				{ "add_wear", "Wear a material along its own form (edges rubbed, crevices grimed) with curvature masks rather than world-axis bands: adds an expression_painter on the colour slot, plus a roughness chunk when roughness is constant. No arguments takes the most prominent flat-colour material. contact_radius > 0 also grimes contact seams against other objects." },
+				{ "add_wear", "Wear a material along its own form (edges rubbed, crevices grimed) with curvature masks, not world-axis bands: adds an expression_painter on the colour slot, plus a roughness chunk if constant. No arguments takes the most prominent flat-colour material. contact_radius > 0 also grimes contact seams. Branch on `applied` for a pre-commit refusal." },
 				{ "add_wetness", "Make a material wet or damp: darkened reflectance plus a pooling-keyed gloss coat. A Lambertian base is wrapped in a new coated_material and bound objects rebound; the original chunk is untouched. A metal gets the coat only. Pooling assumes +Y up (a Z-up scene needs the gravity lines hand-edited). No arguments takes the most prominent non-metal." },
 				{ "make_fabric", "Convert a material into cloth: a fabric_material (sheen over a weave-following substrate) is minted around the colour you already have. `fabric` picks the preset (cotton, linen, wool, denim, silk, satin, velvet); omitted, it is inferred from the object name, else cotton. No arguments takes the most prominent convertible material." },
 				{ "add_fuzz", "Grow a hair_geometry fuzz shell over a fabric's silhouette: adds <obj>_fuzz, _fuzz_material and _fuzz_object per bound object; never edits the target. `amount` is light, medium or heavy. No arguments takes the most prominent fabric_material or weave_material; name a plain diffuse material to fuzz it too." },
@@ -651,13 +651,16 @@ namespace RISE
 
 			//! Properties the external classes do not advertise because they only
 			//! make sense behind a hidden (staged-protocol) tool.
-			bool IsHiddenExternalProp( const std::string& tool, const std::string& path )
+			bool IsHiddenExternalProp( McpSessionClass cls, const std::string& tool, const std::string& path )
 			{
-				return tool == "render" && path == "target";   // needs file_build_plan
+				if( tool == "render" && path == "target" ) return true;   // needs file_build_plan
+				// `pinned` is meaningful only against a live GUI controller; headless has none.
+				if( tool == "render" && path == "pinned" && cls == McpSessionClass::Headless ) return true;
+				return false;
 			}
 
 			bool IsKnownToolName( const std::string& name );
-			bool IsRoutableTool( const std::string& name, McpSessionClass cls, const AgentSession* session );
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, AgentAutonomy autonomy, const AgentSession* session );
 
 			//! Build the `tools/list` result: the 41 existing AgentRpc verbs,
 			//! each carrying an inputSchema faithful to AgentRpc.cpp's ACTUAL
@@ -3102,7 +3105,7 @@ namespace RISE
 
 			//! Rebuild a schema node with compact property descriptions and
 			//! without externally-hidden properties.  `path` is "" at the root.
-			JsonValue CompactSchema( const JsonValue& node, const std::string& tool, const std::string& path )
+			JsonValue CompactSchema( const JsonValue& node, McpSessionClass cls, const std::string& tool, const std::string& path )
 			{
 				JsonValue out = JsonValue::MakeObject();
 				for( const auto& m : node.members() ) {
@@ -3110,12 +3113,12 @@ namespace RISE
 						JsonValue props = JsonValue::MakeObject();
 						for( const auto& p : m.second.members() ) {
 							const std::string cp = path.empty() ? p.first : path + "." + p.first;
-							if( IsHiddenExternalProp( tool, cp ) ) continue;
-							props.set( p.first, CompactSchema( p.second, tool, cp ) );
+							if( IsHiddenExternalProp( cls, tool, cp ) ) continue;
+							props.set( p.first, CompactSchema( p.second, cls, tool, cp ) );
 						}
 						out.set( "properties", props );
 					} else if( m.first == "items" && m.second.isObject() ) {
-						out.set( "items", CompactSchema( m.second, tool, path + "[]" ) );
+						out.set( "items", CompactSchema( m.second, cls, tool, path + "[]" ) );
 					} else if( m.first == "description" && m.second.isString() && !path.empty() ) {
 						const char* c = FindCompactPropDoc( tool, path );
 						out.set( "description", c ? JsonValue::MakeString( c ) : m.second );
@@ -3129,7 +3132,7 @@ namespace RISE
 			//! The external-class form of one tool: compact description (the
 			//! autonomy refusal note, if any, is kept as the prefix), compact
 			//! schema, annotations untouched.
-			JsonValue CompactTool( const JsonValue& tool )
+			JsonValue CompactTool( const JsonValue& tool, McpSessionClass cls )
 			{
 				const std::string name = tool.get( "name" ).asString();
 				const char* compact = FindCompactToolDoc( name );
@@ -3147,7 +3150,7 @@ namespace RISE
 							d += " More: read_skill{name:\"tool:" + name + "\"}";
 						out.set( "description", JsonValue::MakeString( d ) );
 					} else if( m.first == "inputSchema" ) {
-						out.set( "inputSchema", CompactSchema( m.second, name, std::string() ) );
+						out.set( "inputSchema", CompactSchema( m.second, cls, name, std::string() ) );
 					} else {
 						out.set( m.first, m.second );
 					}
@@ -3156,7 +3159,7 @@ namespace RISE
 			}
 
 			//! tools/list for `cls`: InProcess is the long, unfiltered list
-			//! (byte-identical to before doc 92 S3); every other class gets
+			//! (long text, 54 tools; its annotations follow the S3 review: destructiveHint widened); every other class gets
 			//! only the routable tools, with compact text.
 			JsonValue BuildToolsList( AgentAutonomy autonomy, McpSessionClass cls, const AgentSession* session )
 			{
@@ -3165,8 +3168,8 @@ namespace RISE
 				JsonValue out = JsonValue::MakeArray();
 				for( std::size_t i = 0; i < full.size(); ++i ) {
 					const JsonValue& t = full.at( i );
-					if( !IsRoutableTool( t.get( "name" ).asString(), cls, session ) ) continue;
-					out.push_back( CompactTool( t ) );
+					if( !IsRoutableTool( t.get( "name" ).asString(), cls, autonomy, session ) ) continue;
+					out.push_back( CompactTool( t, cls ) );
 				}
 				return out;
 			}
@@ -3275,7 +3278,7 @@ namespace RISE
 			//! both tools/list and the tools/call name check, per session class.
 			//! InProcess (tests, in-app) is every known tool.  External classes
 			//! hide what cannot work or must not be reachable there.
-			bool IsRoutableTool( const std::string& name, McpSessionClass cls, const AgentSession* session )
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, AgentAutonomy autonomy, const AgentSession* session )
 			{
 				if( !IsKnownToolName( name ) ) return false;
 				if( cls == McpSessionClass::InProcess ) return true;
@@ -3296,6 +3299,11 @@ namespace RISE
 				};
 				for( const char* h : kHiddenExternal ) if( name == h ) return false;
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
+				// Headless + Propose: External authority but no controller, so the six
+				// propose-safe edit verbs refuse every call (no queue to stage into), and
+				// their staging note points at the hidden list_proposals/resolve_proposal.
+				if( cls == McpSessionClass::Headless && autonomy == AgentAutonomy::Propose &&
+				    AgentRpcVerbIsProposeSafe( name ) ) return false;
 				if( name == "compare_to_reference" ) return session && session->HasReferenceImages();
 				// Under Propose the dispatcher refuses everything outside these two
 				// sets, so the review class advertises exactly them.
@@ -3534,7 +3542,7 @@ namespace RISE
 					// asked for a tool that does not exist) -- NOT a tool-
 					// execution error, so this is a JSON-RPC error response,
 					// not an isError:true CallToolResult.
-					if( !IsRoutableTool( toolName, mSessionClass, mDispatcher->Session() ) ) {
+					if( !IsRoutableTool( toolName, mSessionClass, mAutonomy, mDispatcher->Session() ) ) {
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
 					}
 

@@ -1,5 +1,5 @@
 # make_fabric
-> hook: TURN ONE MATERIAL INTO CLOTH in one call.
+> hook: Convert a material into cloth: a fabric_material (sheen over a weave-following substrate) is minted around the colour you already have.
 
 Full reference for the `make_fabric` tool. The short description in tools/list carries the gotchas; this is the long form.
 

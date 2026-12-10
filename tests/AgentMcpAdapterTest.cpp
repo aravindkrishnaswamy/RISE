@@ -166,6 +166,20 @@ static JsonValue ParseResponse( const std::string& line, double expectId )
 	return env;
 }
 
+			// LITERAL expected sets (deliberately NOT derived from the
+// implementation's own exception list, so a wrong entry there fails).
+static const std::set<std::string> kExpectReadOnly = {
+	"read_document", "read_schema", "read_skill", "validate", "render",
+	"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
+	"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
+	"scene_inventory", "compare_to_reference", "list_proposals" };
+static const std::set<std::string> kExpectDestructive = {
+	"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
+	"propose_patch", "propose_patches", "replace_geometry_scaffold",
+	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
+	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
+	"resolve_proposal" };
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -1361,19 +1375,7 @@ int main()
 			const std::string name = tools.at( i ).get( "name" ).asString();
 			const JsonValue& ann = tools.at( i ).get( "annotations" );
 			Check( ann.isObject(), "S1 tool '" + name + "' carries annotations" );
-			// LITERAL expected sets (deliberately NOT derived from the
-			// implementation's own exception list, so a wrong entry there fails).
-			static const std::set<std::string> kExpectReadOnly = {
-				"read_document", "read_schema", "read_skill", "validate", "render",
-				"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
-				"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
-				"scene_inventory", "compare_to_reference", "list_proposals" };
-			static const std::set<std::string> kExpectDestructive = {
-				"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
-				"propose_patch", "propose_patches", "replace_geometry_scaffold",
-				"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
-				"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-				"resolve_proposal" };
+			// (literal sets: kExpectReadOnly / kExpectDestructive, file scope above main)
 			const bool changesState = ( kExpectReadOnly.count( name ) == 0 && AgentRpcVerbIsReadSafe( name ) );
 			Check( ann.get( "readOnlyHint" ).asBool( false ) == ( kExpectReadOnly.count( name ) != 0 ),
 			       "S1 tool '" + name + "' readOnlyHint matches the literal read-only list" );
@@ -1463,7 +1465,7 @@ int main()
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  37, 52000 },
 			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  37, 52000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    37, 52000 },
-			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 37, 52000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 31, 52000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
 		for( const ClassCase& c : cases ) {
@@ -1478,6 +1480,23 @@ int main()
 			}
 			std::printf( "    %-18s %2zu tools %6zu bytes (budget %zu)\n", c.label, tools.size(), bytes, c.maxBytes );
 			Check( tools.size() == c.tools, std::string( "S3 " ) + c.label + " advertises the expected tool count" );
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				const JsonValue& ann = tools.at( i ).get( "annotations" );
+				Check( ann.get( "readOnlyHint" ).asBool( false ) == ( kExpectReadOnly.count( n ) != 0 ) &&
+				       ann.get( "destructiveHint" ).asBool( false ) == ( kExpectDestructive.count( n ) != 0 ),
+				       std::string( "S3 " ) + c.label + " '" + n + "' annotations match the literal lists" );
+			}
+			if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Propose ) {
+				for( const char* h : { "propose_patch", "propose_patches", "insert_chunk", "insert_chunks", "remove_chunk", "remove_chunks" } )
+					Check( listed.count( h ) == 0, std::string( "S3 Headless/Propose hides '" ) + h + "' (no queue to stage into)" );
+			}
+			if( c.cls == McpSessionClass::Headless ) {
+				for( std::size_t i = 0; i < tools.size(); ++i )
+					if( tools.at( i ).get( "name" ).asString() == "render" )
+						Check( !tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "pinned" ),
+						       std::string( "S3 " ) + c.label + " render drops `pinned` (no controller)" );
+			}
 			Check( bytes <= c.maxBytes, std::string( "S3 " ) + c.label + " tools/list is within its byte budget" );
 
 			// advertised <=> routable (a hidden tool answers -32601; an advertised one never does)
@@ -1592,7 +1611,7 @@ int main()
 			std::remove( path.c_str() );
 		}
 
-		// InProcess is untouched: all 54, long descriptions, no pointer.
+		// InProcess: all 54, long descriptions, no pointer (annotations pinned by the literal lists, S1 loop).
 		{
 			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
 			JsonValue env = ParseResponse( a.HandleLine( Req( 9500, "tools/list", JsonValue::MakeObject() ) ), 9500 );

@@ -1,5 +1,5 @@
 # sim_cache
-> hook: Where the simulation caches live, and whether the cache writer would accept each location.
+> hook: Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}.
 
 Full reference for the `sim_cache` tool. The short description in tools/list carries the gotchas; this is the long form.
 

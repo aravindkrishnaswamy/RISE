@@ -1,5 +1,5 @@
 # remove_chunks
-> hook: Remove SEVERAL chunks in ONE call, ATOMICALLY.
+> hook: Remove several chunks atomically in one call (one undo step): if ANY target fails, nothing is removed.
 
 Full reference for the `remove_chunks` tool. The short description in tools/list carries the gotchas; this is the long form.
 

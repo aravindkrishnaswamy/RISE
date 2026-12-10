@@ -1,5 +1,5 @@
 # read_schema
-> hook: Read the JSON Schema for scene-file chunks.
+> hook: Read chunk JSON Schemas.
 
 Full reference for the `read_schema` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # query_object_at
-> hook: Identify WHICH single object is at one pixel (x,y) -- the cheap, single-answer alternative to render mode:"obj
+> hook: Name the single object at pixel (x,y): {hit,name,kind,...}.
 
 Full reference for the `query_object_at` tool. The short description in tools/list carries the gotchas; this is the long form.
 

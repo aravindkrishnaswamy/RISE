@@ -1,5 +1,5 @@
 # fix_blend_scale
-> hook: CLAMP AN SDF `smin` BLEND THAT IS TOO WIDE, in one call.
+> hook: Clamp over-wide sdf_geometry smin blend radii (k) that dissolve small parts into their neighbours.
 
 Full reference for the `fix_blend_scale` tool. The short description in tools/list carries the gotchas; this is the long form.
 

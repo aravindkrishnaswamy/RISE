@@ -1,5 +1,5 @@
 # set_render_anchor
-> hook: Keep the render you are looking at as this session's ANCHOR -- the picture every later render is shown beside.
+> hook: Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision).
 
 Full reference for the `set_render_anchor` tool. The short description in tools/list carries the gotchas; this is the long form.
 

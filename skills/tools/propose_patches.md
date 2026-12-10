@@ -1,5 +1,5 @@
 # propose_patches
-> hook: Set MULTIPLE parameters across one or several named entities in the scene document IN ONE CALL, applied in arr
+> hook: Apply many parameter edits in one call, in order, best-effort: a rejected element does not stop the rest.
 
 Full reference for the `propose_patches` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # sim_list
-> hook: List the scene's simulations (cloth_simulation, fire_simulation, simulation_cache chunks) with their state aga
+> hook: List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}.
 
 Full reference for the `sim_list` tool. The short description in tools/list carries the gotchas; this is the long form.
 

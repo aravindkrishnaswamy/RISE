@@ -1,5 +1,5 @@
 # sim_param_get
-> hook: Read a simulation's parameters with their schema:
+> hook: Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders).
 
 Full reference for the `sim_param_get` tool. The short description in tools/list carries the gotchas; this is the long form.
 

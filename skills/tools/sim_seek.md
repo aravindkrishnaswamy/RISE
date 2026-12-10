@@ -1,5 +1,5 @@
 # sim_seek
-> hook: Move the viewport's playhead to a scene time (clamped to the latest live frame when a live simulation runs).
+> hook: Move the viewport playhead to a scene time (clamped to the latest live frame while a live simulation runs).
 
 Full reference for the `sim_seek` tool. The short description in tools/list carries the gotchas; this is the long form.
 

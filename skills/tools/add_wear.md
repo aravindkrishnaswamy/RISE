@@ -1,5 +1,5 @@
 # add_wear
-> hook: WEAR ONE MATERIAL ALONG ITS OWN FORM -- edges rubbed, crevices grimed -- in one call.
+> hook: Wear a material along its own form (edges rubbed, crevices grimed) with curvature masks, not world-axis bands: adds an expression_painter on the colour slot, plus a roughness chunk if constant.
 
 Full reference for the `add_wear` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # remove_chunk
-> hook: Remove the chunk resolved by bare name (+ optional kind) from the scene document via a trivia-preserving erase
+> hook: Remove one chunk by name (+ optional kind).
 
 Full reference for the `remove_chunk` tool. The short description in tools/list carries the gotchas; this is the long form.
 

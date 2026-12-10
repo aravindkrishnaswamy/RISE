@@ -1,5 +1,5 @@
 # replace_geometry_scaffold
-> hook: REPLACE THE FORM of a part already in the scene:
+> hook: Replace an existing object's form: expands a geometry family (as insert_geometry_scaffold; no volume_bank) and rebinds `target`, a standard_object (not a geometry chunk).
 
 Full reference for the `replace_geometry_scaffold` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # revert_to_revision
-> hook: PUT THE WHOLE DOCUMENT BACK to what it was at an earlier head revision of this session.
+> hook: Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted).
 
 Full reference for the `revert_to_revision` tool. The short description in tools/list carries the gotchas; this is the long form.
 

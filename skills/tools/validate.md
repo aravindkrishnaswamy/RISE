@@ -1,5 +1,5 @@
 # validate
-> hook: Validate a scene with NO side effects, returning structured diagnostics {severity,code,message,offset,length}.
+> hook: Validate a scene with no side effects; returns diagnostics {severity,code,message,offset,length}.
 
 Full reference for the `validate` tool. The short description in tools/list carries the gotchas; this is the long form.
 

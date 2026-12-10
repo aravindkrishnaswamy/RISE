@@ -1,5 +1,5 @@
 # sim_wait
-> hook: Block up to timeoutMs for a bake job to end (finished, stopped, failed or cancelled).
+> hook: Block up to timeoutMs for a bake job to end.
 
 Full reference for the `sim_wait` tool. The short description in tools/list carries the gotchas; this is the long form.
 

@@ -1,5 +1,5 @@
 # insert_geometry_scaffold
-> hook: Expand ONE of SEVEN geometry-family templates into a small chunk graph added to the scene in one call.
+> hook: Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals).
 
 Full reference for the `insert_geometry_scaffold` tool. The short description in tools/list carries the gotchas; this is the long form.
 

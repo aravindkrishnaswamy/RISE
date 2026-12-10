@@ -1,5 +1,5 @@
 # insert_chunks
-> hook: Add SEVERAL complete chunks to the scene document IN ONE CALL, applied in the given array order.
+> hook: Add several chunks in one call, in array order: a referenced chunk must come BEFORE its referrer.
 
 Full reference for the `insert_chunks` tool. The short description in tools/list carries the gotchas; this is the long form.
 

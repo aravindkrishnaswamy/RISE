@@ -1,5 +1,5 @@
 # collapse_to_instances
-> hook: REWRITE a run of hand-authored copies as ONE instancing chunk.
+> hook: Rewrite hand-placed copies of one geometry (a row or grid of identical objects) as an instancing chunk with the same positions; the render is unchanged.
 
 Full reference for the `collapse_to_instances` tool. The short description in tools/list carries the gotchas; this is the long form.
 

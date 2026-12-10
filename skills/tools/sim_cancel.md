@@ -1,5 +1,5 @@
 # sim_cancel
-> hook: Stop a bake.
+> hook: Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true).
 
 Full reference for the `sim_cancel` tool. The short description in tools/list carries the gotchas; this is the long form.
 

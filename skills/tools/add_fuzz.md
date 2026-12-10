@@ -1,5 +1,5 @@
 # add_fuzz
-> hook: GROW A SILHOUETTE FUZZ SHELL over a fabric -- a sparse hair_geometry/hair_material pair added alongside a fabr
+> hook: Grow a hair_geometry fuzz shell over a fabric's silhouette: adds <obj>_fuzz, _fuzz_material and _fuzz_object per bound object; never edits the target.
 
 Full reference for the `add_fuzz` tool. The short description in tools/list carries the gotchas; this is the long form.
 
