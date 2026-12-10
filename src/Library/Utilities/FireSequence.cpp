@@ -878,25 +878,22 @@ namespace RISE
 				temperatureDomainMaximumK_ > aerosolMaximumK ) return Fail(error,
 				"fire sequence common temperature domain exceeds aerosol thermochemistry support");
 			if( multiphase ) {
-				// Schema 3 declares the common thermodynamic state domain explicitly: exactly the
-				// intersection of the embedded records' domains, inside [250, 5000] K (spec section
-				// 4.2).  With today's records every lookup is unclamped, so transport and opacity are
-				// part of the intersection, as Job::AddFireMedium requires; the V2 records (spec
-				// Phase 3) move them to clamped lookup subdomains, validated separately.
+				// Schema 3 thermodynamic state domain (Appendix A section 4.2 item 1, decision 2):
+				// the declared domain is exactly the intersection of the fuel, gas-thermochemistry
+				// and aerosol-thermochemistry record domains, within [250, 5000] K.  Transport and
+				// opacity are validated against their own (clamped, in V2) lookup subdomains, not
+				// here.  Job::AddFireMedium still requires the declared domain to equal the
+				// intersection that includes transport and opacity, so with today's V1 records
+				// (transport [300, 3000] K, opacity [300, 2500] K) a schema 3 record loads but
+				// does not render until Phase 3 relaxes that check for clamped V2 records.
 				FireSimulationThermochemistryRecord gas;
-				FireSimulationTransportRecord transport;
-				FireSimulationGasOpacityRecord opacity;
-				if( !gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&error) ||
-					!transport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&error) ||
-					!opacity.LoadCanonicalRecord(embeddedRecords_["gas_opacity_record"],&error) )
-					return Fail(error,"fire sequence thermochemistry, transport or opacity record is not semantically valid: "+error);
-				const double stateMinimumK = std::max({fuelRecord.TemperatureMinK(),gas.TemperatureMinK(),
-					aerosolMinimumK,transport.TemperatureMinK(),opacity.TemperatureMinK()});
-				const double stateMaximumK = std::min({fuelRecord.TemperatureMaxK(),gas.TemperatureMaxK(),
-					aerosolMaximumK,transport.TemperatureMaxK(),opacity.TemperatureMaxK()});
+				if( !gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&error) )
+					return Fail(error,"fire sequence gas thermochemistry record is not semantically valid: "+error);
+				const double stateMinimumK = std::max({fuelRecord.TemperatureMinK(),gas.TemperatureMinK(),aerosolMinimumK});
+				const double stateMaximumK = std::min({fuelRecord.TemperatureMaxK(),gas.TemperatureMaxK(),aerosolMaximumK});
 				if( temperatureDomainMinimumK_ != stateMinimumK || temperatureDomainMaximumK_ != stateMaximumK )
 					return Fail(error,"schema_version 3 fire sequence temperature domain is not the intersection "
-						"of its embedded record domains");
+						"of its fuel, gas and aerosol thermochemistry records");
 				if( temperatureDomainMinimumK_ < 250.0 || temperatureDomainMaximumK_ > 5000.0 ) return Fail(error,
 					"schema_version 3 fire sequence temperature domain exceeds the common [250, 5000] K state domain");
 			}
@@ -996,8 +993,11 @@ namespace RISE
 			for( const std::string& name : channelNames ) if( !allowedChannels.count(name) &&
 				!(multiphase && name == "steam") ) return Fail(error,
 				"fire sequence declares an unknown channel");
-			// The renderer has no steam optics until PredictiveWithWaterMistV2 (spec Phase 3), so a
-			// steam-carrying sequence renders as preview only.
+			// PROVISIONAL until Phase 3 (water-mist optics): the renderer has no steam optics
+			// before PredictiveWithWaterMistV2, so a steam-carrying sequence is preview only.  This
+			// refusal is not in Appendix A; drop it when Phase 3 validates the steam channel
+			// together with the aerosol record's "water_mist_phase" (H2O(l), aerosol_liquid),
+			// a pairing that is not enforced yet.
 			if( channelNames.count("steam") && sourceQualification_ != "preview_only" ) return Fail(error,
 				"steam channel cannot qualify a predictive sequence before the water-mist optics record exists");
 			const bool anyChem = channelNames.count("chem_CH") || channelNames.count("chem_C2") ||

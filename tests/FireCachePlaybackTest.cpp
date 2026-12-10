@@ -4,9 +4,11 @@
 #include "../src/Library/Simulation/SimulationCache.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireRunFrames.h"
+#include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Interfaces/IJob.h"
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -207,8 +209,19 @@ struct TemplateEdit {
 	const char* steamSemantics="frozen_material_advection";
 	double steamBackground=0.0;
 	bool keepFrames=false;                 // a sealed frame list instead of a template
+	double domainMinimumK=0.0;             // nonzero: replaces the declared domain's minimum
 	double domainMaximumK=0.0;             // nonzero: replaces the declared domain's maximum
 };
+
+// The schema 3 state domain of the fixture records: fuel, gas and aerosol thermochemistry
+// intersect (the aerosol record carries the fuel's domain).  Today [300, 5000] K, while the
+// solver's schema 1 record declares [300, 2500] K (transport and opacity included).
+std::array<double,2> StateDomainK()
+{
+	const auto& fuel=FireSimulationMethaneRecord::PhysicalV1();
+	const auto& gas=FireSimulationThermochemistryRecord::OpenSubsetV1();
+	return {{std::max(fuel.TemperatureMinK(),gas.TemperatureMinK()),std::min(fuel.TemperatureMaxK(),gas.TemperatureMaxK())}};
+}
 
 // A sequence record from the solver's own manifest writer (FireRun::ManifestBytes):
 // predictive_qualified with the analytic optics, preview_only with production optics.
@@ -225,9 +238,14 @@ bool Template(bool predictive,const TemplateEdit& edit,Bytes& envelope,std::stri
 	payload=V::MapValue(members);
 	payload=Replace(payload,"schema_version",V::Unsigned(edit.schema));
 	payload=Replace(payload,"frame_encoding",V::String(edit.encoding ? edit.encoding : edit.schema==3u ? "grid.v1" : "openvdb-v1"));
-	if(edit.domainMaximumK>0.0){
-		const auto& domain=payload.Find("temperature_domain_K")->GetArray();
-		payload=Replace(payload,"temperature_domain_K",V::ArrayValue({domain[0],V::Float(edit.domainMaximumK)}));
+	{
+		// Schema 3 declares the fuel/gas/aerosol state domain unless the edit overrides it.
+		const auto& declared=payload.Find("temperature_domain_K")->GetArray();
+		std::array<double,2> domain={{declared[0].GetFloat(),declared[1].GetFloat()}};
+		if(edit.schema==3u) domain=StateDomainK();
+		if(edit.domainMinimumK>0.0) domain[0]=edit.domainMinimumK;
+		if(edit.domainMaximumK>0.0) domain[1]=edit.domainMaximumK;
+		payload=Replace(payload,"temperature_domain_K",V::ArrayValue({V::Float(domain[0]),V::Float(domain[1])}));
 	}
 	if(edit.steam){
 		V::Values channels=payload.Find("channels")->GetArray();
@@ -498,12 +516,30 @@ bool CheckSchemaVersion3(std::string& error)
 		{"steam is advected material",false,[&]{TemplateEdit e=steam;e.steamSemantics="derived_eulerian_source";return e;}(),"temporal semantics"},
 		{"steam background is +0",false,[&]{TemplateEdit e=steam;e.steamBackground=1.0;return e;}(),"background is not +0"},
 		{"steam cannot qualify a predictive record yet",true,steam,"steam channel cannot qualify a predictive sequence"},
-		{"schema 3 domain is the thermochemistry intersection",true,[&]{TemplateEdit e=e3;e.domainMaximumK=2400.0;return e;}(),
-			"is not the intersection"},
+		{"schema 3 domain is the thermochemistry intersection (narrower maximum)",true,
+			[&]{TemplateEdit e=e3;e.domainMaximumK=2400.0;return e;}(),"is not the intersection"},
+		{"schema 3 domain is the thermochemistry intersection (narrower minimum)",true,
+			[&]{TemplateEdit e=e3;e.domainMinimumK=310.0;return e;}(),"is not the intersection"},
+		// The schema 1 record's [300, 2500] K includes transport and opacity: not the schema 3 rule.
+		{"schema 3 domain excludes transport and opacity",true,
+			[&]{TemplateEdit e=e3;e.domainMaximumK=2500.0;return e;}(),"is not the intersection"},
 	};
 	for(const Case& c:cases){
 		std::string why;
 		if(!refuses(c.predictive,c.edit,c.part,why)){error=std::string("schema 3: ")+c.what+" ("+why+")";return false;}
+	}
+	// The [250, 5000] K bound cannot be reached with today's records: their intersection is
+	// inside it, so a declared domain beyond it already differs from the intersection, and no
+	// fixture record with a wider domain exists (the records are pinned, and the case binds them).
+	{
+		const auto domain=StateDomainK();
+		TemplateEdit exact=e3;
+		Bytes envelope; FireSequenceManifest f;
+		if(!(domain[0]>=250.0 && domain[1]<=5000.0) || !Template(true,exact,envelope,error) ||
+			!f.LoadFrameTemplate(envelope,error) || f.TemperatureDomainMinimumK()!=domain[0] ||
+			f.TemperatureDomainMaximumK()!=domain[1]){
+			error="schema 3 template declaring the fuel/gas/aerosol intersection is refused: "+error;return false;
+		}
 	}
 	{
 		// The same narrower domain stays legal at schema 1 (unchanged behaviour).
@@ -538,7 +574,7 @@ bool CheckSchemaVersion3(std::string& error)
 			return !loaded && Contains(why,"needs frame.v2 receipts");
 		},error)) return false;
 	std::cout<<"Sequence schema_version 3: grid.v1 frames in native caches only, optional steam (g/m3), "
-		"state domain = embedded-record intersection; schema 1 and 2 unchanged\n";
+		"state domain = fuel/gas/aerosol intersection; schema 1 and 2 unchanged\n";
 	return true;
 }
 
@@ -553,18 +589,27 @@ bool CheckFireMediumOnSolverCache(std::string& error)
 		if(job) job->release();
 		return ok;
 	};
-	TemplateEdit steam; steam.schema=3u; steam.steam=true;
-	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
-	if(!WithSolverCache(multiphase,"fire_medium binds a schema 3 preview cache with steam",
-		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string&){
-			return loaded && addMedium(false,directory) && !addMedium(true,directory);
-		},error)) return false;
-	SolverCache dry; dry.edit.schema=3u;
-	if(!WithSolverCache(dry,"fire_medium binds a predictive schema 3 cache in predictive mode",
+	SolverCache predictive;
+	if(!WithSolverCache(predictive,"fire_medium binds a predictive solver cache in both modes",
 		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string&){
 			return loaded && addMedium(true,directory) && addMedium(false,directory);
 		},error)) return false;
-	std::cout<<"fire_medium binds native solver caches: schema 3 preview with steam; predictive via the native preflight\n";
+	SolverCache preview=predictive; preview.fidelity="preview";
+	if(!WithSolverCache(preview,"fire_medium refuses a preview solver cache in predictive mode",
+		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string&){
+			return loaded && addMedium(false,directory) && !addMedium(true,directory);
+		},error)) return false;
+	// Until Phase 3 relaxes Job::AddFireMedium's domain check for clamped V2 records, a schema 3
+	// record (declared domain = fuel/gas/aerosol intersection, wider than transport and opacity
+	// with today's V1 records) loads but does not bind a medium.
+	TemplateEdit steam; steam.schema=3u; steam.steam=true;
+	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
+	if(!WithSolverCache(multiphase,"a schema 3 cache loads but fire_medium refuses its domain (until Phase 3)",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string&){
+			return loaded && f.SchemaVersion()==3u && !addMedium(false,directory);
+		},error)) return false;
+	std::cout<<"fire_medium binds native solver caches (predictive via the native preflight); "
+		"schema 3 records wait for Phase 3's domain rule in Job\n";
 	return true;
 }
 }
