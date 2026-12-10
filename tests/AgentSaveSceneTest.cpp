@@ -759,18 +759,25 @@ static void TestBackupRule( const std::string& dir )
 		Check( !squat.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak" ),
 		       "MONEY: copyTo into a `.harness-bak` directory is refused and creates nothing (" +
 		       squat.get( "message" ).asString().substr( 0, 120 ) + ")" );
-		JsonValue ns = Args( "path", "scene.RISEscene.harness-bak/y.RISEscene" );
-		ns.set( "discardUnsaved", JsonValue::MakeBool( true ) );
-		JsonValue nr = Tool( a, "new_scene", ns );
-		Check( !nr.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak" ), "new_scene into it is refused too" );
-		JsonValue ci = Tool( a, "save_scene", Args( "copyTo", "SCENE.RISESCENE.HARNESS-BAK/x.RISEscene" ) );
-		Check( !ci.get( "ok" ).asBool( true ) && !SomethingUnderHolds( root + "/SCENE.RISESCENE.HARNESS-BAK", "" ),
-		       "a case variant of the backup name is refused too" );
 		JsonValue sv = Tool( a, "save_scene", Args() );
 		Check( sv.get( "ok" ).asBool( false ) && sv.get( "backupCreated" ).asBool( false ),
 		       "the in-place save then makes its backup (" + sv.get( "message" ).asString().substr( 0, 120 ) + ")" );
 		Check( SomethingUnderHolds( root, "user_precious_painter" ),
 		       "MONEY (exact repro): the removed chunk survives under the root (in the backup)" );
+	}
+	// The other squatting routes: new_scene and a case variant of the name.
+	{
+		const std::string root = fixture( "p1_routes" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		JsonValue ns = Args( "path", "scene.RISEscene.harness-bak/y.RISEscene" );
+		ns.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue nr = Tool( a, "new_scene", ns );
+		Check( !nr.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak" ), "new_scene into a `.harness-bak` directory is refused" );
+		JsonValue ci = Tool( a, "save_scene", Args( "copyTo", "SCENE.RISESCENE.HARNESS-BAK/x.RISEscene" ) );
+		Check( !ci.get( "ok" ).asBool( true ) && !Exists( root + "/SCENE.RISESCENE.HARNESS-BAK" ),
+		       "a case variant of the backup name is refused too" );
+		JsonValue n1 = Tool( a, "save_scene", Args( "copyTo", "scene.RISEscene.harness-bak.1/x.RISEscene" ) );
+		Check( !n1.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak.1" ), "and a numbered backup name" );
 	}
 
 	// (b) A squatting DIRECTORY with the backup name (however it got there): the save does not take it
