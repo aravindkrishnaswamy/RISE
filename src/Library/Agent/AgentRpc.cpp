@@ -297,13 +297,16 @@ namespace RISE
 			//! to escape it, and a structured `data` field {verb,
 			//! autonomy:"read"} so a programmatic caller can branch on the
 			//! refusal without string-matching the message.
-			std::string MakeAutonomyRefusedError( const JsonValue& id, const std::string& verb )
+			std::string MakeAutonomyRefusedError( const JsonValue& id, const std::string& verb, bool readOnlyFlag = false )
 			{
 				JsonValue err = JsonValue::MakeObject();
 				err.set( "code", JsonValue::MakeNumber( static_cast<double>( kAutonomyRefused ) ) );
 				err.set( "message", JsonValue::MakeString(
-					"refused: this session runs with --agent-autonomy=read; mutating verbs are "
-					"unavailable (relaunch with --agent-autonomy=commit)" ) );
+					readOnlyFlag
+						? "refused: this session was started with --read-only; mutating verbs are "
+						  "unavailable (relaunch without --read-only)"
+						: "refused: this session runs with --agent-autonomy=read; mutating verbs are "
+						  "unavailable (relaunch with --agent-autonomy=commit)" ) );
 				JsonValue data = JsonValue::MakeObject();
 				data.set( "verb", JsonValue::MakeString( verb ) );
 				data.set( "autonomy", JsonValue::MakeString( "read" ) );
@@ -1601,7 +1604,7 @@ namespace RISE
 				// it gets its OWN message saying so, not resolve_proposal's
 				// Owner-only wording.
 				if( mAutonomy == AgentAutonomy::Read && !IsReadSafeVerb( m ) ) {
-					return MakeAutonomyRefusedError( idValue, m );
+					return MakeAutonomyRefusedError( idValue, m, mReadOnlyFlagWording );
 				}
 				if( mAutonomy == AgentAutonomy::Propose &&
 				    !IsReadSafeVerb( m ) && !IsProposeSafeVerb( m ) ) {
@@ -1824,7 +1827,7 @@ namespace RISE
 							"propose_patch/propose_patches/remove_chunk/remove_chunks remain available under Propose "
 							"and STAGE proposals as usual" );
 					}
-					return MakeAutonomyRefusedError( idValue, m );
+					return MakeAutonomyRefusedError( idValue, m, mReadOnlyFlagWording );
 				}
 
 				AgentSession* s = mSession.get();

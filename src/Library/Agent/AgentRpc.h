@@ -188,12 +188,19 @@ namespace RISE
 			std::size_t DocumentGuardBytes() const { return mDocumentGuardBytes; }
 			std::size_t SkillGuardBytes() const { return mSkillGuardBytes; }
 
+			//! `rise mcp --scene <f> --read-only` reaches Read posture through a
+			//! flag that is not --agent-autonomy: when set, the Read refusal tells
+			//! the user to relaunch without --read-only.  Wording only.
+			void SetReadOnlyFlagWording( bool on ) { mReadOnlyFlagWording = on; }
+			bool ReadOnlyFlagWording() const { return mReadOnlyFlagWording; }
+
 		private:
 			AgentRpcDispatcher( const AgentRpcDispatcher& );             // deleted
 			AgentRpcDispatcher& operator=( const AgentRpcDispatcher& );  // deleted
 
 			std::unique_ptr<AgentSession> mSession;
 			AgentAutonomy                  mAutonomy;
+			bool                           mReadOnlyFlagWording = false;
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
 			std::size_t                    mDocumentGuardBytes = 0;
 			std::size_t                    mSkillGuardBytes    = 0;

@@ -3395,7 +3395,7 @@ namespace RISE
 				return EditPosture::ReadOnly;
 			}
 
-			std::string BuildScenePromptText( const std::string& description, EditPosture posture, McpSessionClass cls )
+			std::string BuildScenePromptText( const std::string& description, EditPosture posture, McpSessionClass cls, bool readOnlyFlag )
 			{
 				std::string t =
 					"Build this RISE scene: " + description + "\n\n"
@@ -3435,6 +3435,7 @@ namespace RISE
 							"validate{text} each candidate chunk set, and tell the user " +
 							std::string( ( cls == McpSessionClass::GuiReview || cls == McpSessionClass::GuiFull )
 								? "to allow edits in the RISE app's Harness access setting"
+								: readOnlyFlag ? "to relaunch without --read-only"
 								: "to relaunch with --agent-autonomy=commit" ) + " to apply it.\n"
 							"5. Compose on paper: for each element give its standard_object `position` (x, 0, z), then the ground, key and fill area lights, and the camera.\n"
 							"6. render shows the CURRENT scene only; use it to check the starting point.\n";
@@ -3953,7 +3954,7 @@ namespace RISE
 						if( d.size() > kMaxPromptDescriptionBytes )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' is over " +
 								std::to_string( kMaxPromptDescriptionBytes ) + " bytes" );
-						text = BuildScenePromptText( d, PostureFor( mSessionClass, mAutonomy ), mSessionClass );
+						text = BuildScenePromptText( d, PostureFor( mSessionClass, mAutonomy ), mSessionClass, mDispatcher->ReadOnlyFlagWording() );
 						desc = "Clean-room recipe for building: " + d;
 					} else if( pname == "rise_review_render" ) {
 						if( !pargs.members().empty() )

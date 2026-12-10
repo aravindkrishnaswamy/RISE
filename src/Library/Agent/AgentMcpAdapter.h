@@ -192,6 +192,7 @@ namespace RISE
 			//! endpoint with no scene open; `rise mcp --scene` when the scene
 			//! failed to load).  Empty (the default) keeps the dispatcher's own
 			//! "no session loaded" errors and the stateless verbs.
+			void SetReadOnlyFlagWording( bool on ) { mDispatcher->SetReadOnlyFlagWording( on ); }
 			void SetNoSessionMessage( const std::string& text ) { mNoSessionMessage = text; }
 
 		private:

@@ -420,6 +420,17 @@ static void RunS8McpSubcommandChecks( const char* kBin )
 		const bool ran = SpawnRise( kBin, { "mcp", "--scene", starter, "--read-only" }, insert, lines, rc );
 		Check( ran && rc == 0 && lines.size() == 2 && lines[1].find( "\"isError\":true" ) != std::string::npos,
 		       "S8 `rise mcp --scene --read-only` refuses insert_chunk" );
+		Check( lines.size() == 2 && lines[1].find( "relaunch without --read-only" ) != std::string::npos &&
+		       lines[1].find( "--agent-autonomy=commit" ) == std::string::npos,
+		       "S12 `rise mcp --read-only` refusal says to relaunch without --read-only, not the --agent-stdio flag" );
+	}
+	// (b2) `--agent-stdio --mcp` (default Read) keeps the --agent-autonomy wording.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--mcp", starter }, insert, lines, rc );
+		Check( ran && lines.size() == 2 && lines[1].find( "relaunch with --agent-autonomy=commit" ) != std::string::npos &&
+		       lines[1].find( "--read-only" ) == std::string::npos,
+		       "S12 `--agent-stdio --mcp` Read refusal still says relaunch with --agent-autonomy=commit" );
 	}
 	// (c) a bad argument exits 2 with nothing on stdout.
 	{

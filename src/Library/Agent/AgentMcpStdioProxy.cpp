@@ -705,6 +705,7 @@ namespace RISE
 			, mLoadAttempted( false )
 		{
 			mAdapter.reset( new AgentMcpAdapter( std::unique_ptr<AgentSession>(), mAutonomy, McpSessionClass::Headless ) );
+			mAdapter->SetReadOnlyFlagWording( readOnly );
 		}
 
 		AgentMcpHeadlessHost::~AgentMcpHeadlessHost()
@@ -729,6 +730,7 @@ namespace RISE
 					mScenePath, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
 				if( session ) {
 					mAdapter.reset( new AgentMcpAdapter( std::move( session ), mAutonomy, McpSessionClass::Headless ) );
+					mAdapter->SetReadOnlyFlagWording( mAutonomy == AgentAutonomy::Read );
 					mLoaded = true;
 				} else {
 					const std::string why = "could not load scene '" + mScenePath +
