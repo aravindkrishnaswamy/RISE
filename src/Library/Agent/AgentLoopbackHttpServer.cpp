@@ -884,9 +884,10 @@ void AgentLoopbackHttpServer::ExpireIdleSessions()
 AgentLoopbackHttpServer::Session* AgentLoopbackHttpServer::CreateSession( const std::string& clientName )
 {
 	if( !mHost ) return nullptr;
-	while( mSessions.size() >= kMaxSessions ) CloseSession( mSessions.back().id );   // LRU eviction
+	// Create first, evict after: a host that refuses must not cost a live session.
 	std::unique_ptr<AgentMcpAdapter> adapter = mHost->CreateAdapter( clientName );
 	if( !adapter ) return nullptr;
+	while( mSessions.size() >= kMaxSessions ) CloseSession( mSessions.back().id );   // LRU eviction
 	adapter->SetWaitCapMs( std::min( adapter->WaitCapMs(), kHttpWaitCapMs ) );
 	char label[64];
 	std::snprintf( label, sizeof( label ), "harness:%s#%u", clientName.c_str(), mNextClientOrdinal++ );

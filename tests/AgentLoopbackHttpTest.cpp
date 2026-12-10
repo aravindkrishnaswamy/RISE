@@ -1011,6 +1011,7 @@ public:
 	std::unique_ptr<AgentMcpAdapter> CreateAdapter( const std::string& clientName ) override
 	{
 		mNames.push_back( clientName );
+		if( mRefuse ) return nullptr;
 		std::unique_ptr<AgentMcpAdapter> a( new AgentMcpAdapter(
 			AgentSession::LoadFromFile( mScene ), RISE::Agent::AgentAutonomy::Commit, mClass ) );
 		mCreated.push_back( a.get() );
@@ -1020,6 +1021,7 @@ public:
 	McpSessionClass SessionClass() const override { return mClass; }
 	std::string mScene;
 	McpSessionClass mClass;
+	bool mRefuse = false;
 	std::vector<std::string> mNames, mClosed;
 	std::vector<AgentMcpAdapter*> mCreated;   // raw; valid only while the session lives
 };
@@ -1153,6 +1155,33 @@ static void TestHttpFitnessAndSessions()
 		Check( !sidE.empty() && server.SessionCount() == AgentLoopbackHttpServer::kMaxSessions, "S6: a fifth session evicts, count stays at the cap" );
 		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sids[0] ) ).status == 404, "S6: the least-recently-used session was evicted" );
 		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) ).status == 200, "S6: a recently used session survives eviction" );
+
+		// A refusing host must not cost a live session (create first, evict after).
+		{
+			const std::size_t before = server.SessionCount();
+			const std::size_t closedBefore = host.mClosed.size();
+			host.mRefuse = true;
+			Check( before == AgentLoopbackHttpServer::kMaxSessions, "S6: cap is full before the refusal case" );
+			HttpResponse refused = DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "r" ), ex );
+			host.mRefuse = false;
+			Check( refused.status == 503, "S6: a refusing host yields 503" );
+			Check( server.SessionCount() == before && host.mClosed.size() == closedBefore,
+			       "S6: a refused initialize at the cap evicts nothing (all 4 sessions stay alive)" );
+		}
+
+		// Auth precedes session lookup: no token is 401, never 400/404.
+		{
+			ExtraHeaders noTokBogus; noTokBogus.custom = "Mcp-Session-Id: deadbeef\r\n";
+			Check( DoRequestEx( port, "POST", "/mcp", ping, noTokBogus ).status == 401,
+			       "S6: bogus Mcp-Session-Id and NO token is 401, not 404" );
+			ExtraHeaders noTokValid; noTokValid.custom = "Mcp-Session-Id: " + sidA + "\r\n";
+			Check( DoRequestEx( port, "POST", "/mcp", ping, noTokValid ).status == 401,
+			       "S6: valid Mcp-Session-Id and NO token is 401" );
+			Check( DoRequestEx( port, "DELETE", "/mcp", "", noTokValid ).status == 401,
+			       "S6: DELETE with a valid id and NO token is 401 and closes nothing" );
+			Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) ).status == 200,
+			       "S6: the session survived the unauthenticated attempts" );
+		}
 
 		// Idle expiry (sidA was just used at the current fake time).
 		g_s6Clock += AgentLoopbackHttpServer::kSessionIdleExpiryMs - 1;
