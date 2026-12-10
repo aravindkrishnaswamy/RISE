@@ -217,6 +217,41 @@ slugs. Smaller skills come back whole.
 - Harness caveat: a harness that auto-attaches every resource would defeat the compact
   `tools/list`. The smoke matrix checks this. Resource support varies by harness (**verify**).
 
+### Measuring a harness
+
+RISE can record an external harness's session from its own side and grade the result with the
+existing eval scenarios (doc 92 S14). Nothing here runs a model of RISE's own, and the harness
+needs no cooperation.
+
+- **`rise mcp --scene <file> --trajectory-dir <dir>`** (or `RISE_MCP_TRAJECTORY_DIR=<dir>`;
+  headless only) writes two files per session into `<dir>`: `mcp-<id>.trajectory.jsonl` in the
+  ordinary trajectory schema (a `session` record carrying the `initialize` `clientInfo`, one
+  `tool` record per `tools/call` with args, result, latency, head revision, error flag and
+  `mcp.response_bytes`, a `document_snapshot` of the final scene and a `summary`), and
+  `mcp-<id>.scene.RISEscene`, the scene rewritten on every head advance (so it survives a harness
+  that kills the server). Base64 runs (PNGs) are elided, and the usual key redaction applies; the
+  bearer token and HMAC material never reach this code (they live in the HTTP transport's headers).
+  There is no model text in it: RISE never sees the model's words.
+  `tools/trajectory_census.py <trajectory>` reads it unchanged.
+- **`rise --agent-eval-grade <scenario.json> [<scene>] [--trajectory <jsonl>]`** grades a final
+  scene against the scenario's checkpoints (the same checker `--agent-eval` uses): `document`,
+  `untouched`, `render`, `objectmap`, `diagnostics`, `proposal` and `trajectory` checkpoints grade;
+  `finalText` is reported as `n/a`. With no scene file it takes the trajectory's last
+  `document_snapshot`, else its last complete `read_document` with no later edit. One JSON object on
+  stdout; exit 0 = all graded checkpoints passed, 1 = some failed, 2 = could not grade. (`maxLlmCalls`
+  is vacuous here: there are no LLM calls on RISE's side.)
+- **`tools/external_eval.sh <claude|codex|gemini> <scenario.json>`** (owner-run; it spends the
+  harness's own quota and RISE never calls a provider) ties these together: it copies the scenario's
+  scene, writes the harness's MCP config, runs the harness once non-interactively, grades and runs the
+  census, leaving `grade.json`, `census.txt` and `summary.json` under `evals/runs/external/`.
+  `claude` may not be on PATH; pass `--claude-bin` (the desktop copy is under
+  `~/Library/Application Support/Claude/claude-code/<ver>/<hash>/claude.app/Contents/MacOS/claude`).
+  Claude Code's flags were checked against v2.1.337; the Codex and Gemini invocations are **verify
+  against current docs**. `--dry-run` writes the config and prints the command.
+
+Because a headless session is in-memory, the scenario's scene is copied and the original is never
+modified. Scenarios that attach images or need `propose` autonomy cannot run this way.
+
 ## 8. Coming (placeholders)
 
 - **S7**: project-root jail and the output-path rule enforced for every class. <!-- TODO -->

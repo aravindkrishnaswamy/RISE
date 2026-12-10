@@ -7669,5 +7669,121 @@ namespace RISE
 
 				return result;
 			}
+
+			//----------------------------------------------------------------
+			// 5. Grading without a model (doc 92 S14).
+			//----------------------------------------------------------------
+			AgentEvalGradeResult GradeScenario( const AgentEvalScenario& scenario,
+			                                    const std::string& finalScenePath,
+			                                    const std::string& trajectoryPath )
+			{
+				AgentEvalGradeResult g;
+				std::vector<std::string> tempFiles;
+				struct Cleanup {
+					std::vector<std::string>& files;
+					~Cleanup() { for( const std::string& f : files ) std::remove( f.c_str() ); }
+				} cleanup{ tempFiles };
+				try {
+					// 1. The trajectory (optional): tool-call count, the last
+					//    document_snapshot, the last complete read_document.
+					std::string snapshotDoc, readDoc;
+					bool haveSnapshot = false, haveReadDoc = false;
+					long long maxHead = -1, readDocRevision = -1;
+					if( !trajectoryPath.empty() ) {
+						std::ifstream f( trajectoryPath.c_str(), std::ios::binary );
+						if( !f ) { g.error = "trajectory '" + trajectoryPath + "' could not be opened"; return g; }
+						std::string line;
+						while( std::getline( f, line ) ) {
+							if( line.empty() ) continue;
+							JsonValue v; std::string perr;
+							if( !JsonParse( line, v, perr ) || !v.isObject() ) continue;
+							const std::string rt = v.get( "run_type" ).asString();
+							if( rt == "document_snapshot" ) {
+								snapshotDoc = v.get( "document_text" ).asString();
+								haveSnapshot = !snapshotDoc.empty();
+							} else if( rt == "tool" ) {
+								++g.toolCalls;
+								const long long hv = static_cast<long long>( v.get( "head_version_after" ).asNumber( -1.0 ) );
+								if( hv > maxHead ) maxHead = hv;
+								if( v.get( "name" ).asString() == "read_document" && !v.get( "error" ).asBool( false ) ) {
+									const JsonValue env = ExtractToolResponseEnvelope( v );
+									const JsonValue& res = env.get( "result" );
+									const std::string& d = res.get( "document" ).asString();
+									if( !d.empty() ) {
+										readDoc = d;
+										haveReadDoc = true;
+										readDocRevision = static_cast<long long>( res.get( "headVersion" ).get( "revision" ).asNumber( -1.0 ) );
+									}
+								}
+							}
+						}
+					}
+
+					// 2. The final scene.
+					std::string finalPath = finalScenePath;
+					if( !finalPath.empty() ) {
+						g.sceneSource = "file";
+					} else {
+						std::string text;
+						if( haveSnapshot ) { text = snapshotDoc; g.sceneSource = "trajectory:document_snapshot"; }
+						else if( haveReadDoc && readDocRevision >= maxHead ) { text = readDoc; g.sceneSource = "trajectory:read_document"; }
+						else {
+							g.error = "no final scene: pass a scene file, or a trajectory that ends with a document_snapshot "
+							          "or a read_document with no later edit";
+							return g;
+						}
+						finalPath = ( std::filesystem::temp_directory_path() /
+							( "rise-grade-final-" + std::to_string( TrajectoryNowMs() ) + ".RISEscene" ) ).string();
+						std::ofstream o( finalPath.c_str(), std::ios::binary );
+						if( !o ) { g.error = "could not write the temporary scene '" + finalPath + "'"; return g; }
+						o.write( text.data(), static_cast<std::streamsize>( text.size() ) );
+						o.close();
+						tempFiles.push_back( finalPath );
+					}
+
+					// 3. The scenario's own scene: the "untouched" baseline.
+					std::string basePath = scenario.scenePath;
+					if( basePath.empty() ) {
+						if( scenario.sceneInline.empty() ) { g.error = "scenario '" + scenario.id + "' has neither scene.path nor scene.inline"; return g; }
+						basePath = ( std::filesystem::temp_directory_path() /
+							( "rise-grade-base-" + std::to_string( TrajectoryNowMs() ) + ".RISEscene" ) ).string();
+						std::ofstream o( basePath.c_str(), std::ios::binary );
+						if( !o ) { g.error = "could not write the temporary scene '" + basePath + "'"; return g; }
+						o.write( scenario.sceneInline.data(), static_cast<std::streamsize>( scenario.sceneInline.size() ) );
+						o.close();
+						tempFiles.push_back( basePath );
+					}
+					AgentEvalRunHandle handle;
+					{
+						std::unique_ptr<AgentSession> base = AgentSession::LoadFromFile( basePath, AgentAuthority::Owner );
+						if( !base ) { g.error = "scenario scene '" + basePath + "' failed to load"; return g; }
+						handle.initialDocument = base->ReadDocument();
+					}
+					std::unique_ptr<AgentSession> fin = AgentSession::LoadFromFile( finalPath, AgentAuthority::Owner );
+					if( !fin ) { g.error = "final scene '" + finalPath + "' failed to load (not a native-v7 .RISEscene, or a derive error)"; return g; }
+					handle.result.headVersionFinal = static_cast<long long>( fin->HeadVersion().revision );
+					handle.dispatcher.reset( new AgentRpcDispatcher( std::move( fin ), AgentAutonomy::Read ) );
+					handle.result.scenarioId = scenario.id;
+					handle.result.terminalStatus = "final_text";   // the harness finished; nothing here ends otherwise
+					handle.result.toolCalls = g.toolCalls;
+					handle.trajectoryPath = trajectoryPath;
+
+					// 4. Grade.  finalText has no transcript to read: n/a, not scored.
+					AgentEvalScenario graded = scenario;
+					graded.checkpoints = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < scenario.checkpoints.size(); ++i ) {
+						const JsonValue& cp = scenario.checkpoints.at( i );
+						if( cp.isObject() && cp.get( "kind" ).asString() == "finalText" )
+							g.notApplicable.push_back( std::to_string( i ) + ":finalText" );
+						else
+							graded.checkpoints.push_back( cp );
+					}
+					g.check = CheckScenario( handle, graded );
+					g.ok = true;
+				}
+				catch( const std::exception& e ) { g.ok = false; g.error = std::string( "grading failed: " ) + e.what(); }
+				catch( ... ) { g.ok = false; g.error = "grading failed: unknown exception"; }
+				return g;
+			}
 	}
 }

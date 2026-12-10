@@ -73,6 +73,7 @@
 
 #include "AgentDiscoveryRecord.h"
 #include "AgentRpc.h"   // AgentAutonomy
+#include "ChatTrajectory.h"   // McpTrajectoryRecorder (doc 92 S14)
 
 #include <cstdint>
 #include <iosfwd>
@@ -93,6 +94,10 @@ namespace RISE
 			// Headless
 			std::string   scenePath;      //!< non-empty = headless
 			bool          readOnly = false;
+			//! Doc 92 S14: with --scene, record this session's server-side
+			//! trajectory (+ a final-scene sidecar) under this directory.
+			//! RISE_MCP_TRAJECTORY_DIR supplies it when the flag is absent.
+			std::string   trajectoryDir;
 			// Proxy target selection
 			std::uint64_t pid = 0;        //!< 0 = any
 			std::string   match;          //!< scene-path substring; "" = any
@@ -201,7 +206,7 @@ namespace RISE
 		class AgentMcpHeadlessHost
 		{
 		public:
-			AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly );
+			AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir = std::string() );
 			~AgentMcpHeadlessHost();
 
 			//! "" for a notification.
@@ -210,13 +215,28 @@ namespace RISE
 			bool SceneLoaded() const { return mLoaded; }
 			std::string TakeNotes();
 
+			//! Doc 92 S14: write the session_end snapshot + summary (idempotent;
+			//! also run by the destructor).  No-op without a trajectory dir.
+			void FinishTrajectory();
+
+			//! Paths of the recorded files ("" when not recording).
+			const std::string& TrajectoryPath() const { return mTrajectoryPath; }
+			const std::string& SceneSidecarPath() const { return mSceneSidecarPath; }
+
 		private:
+			void AfterLine();
+			void AttachTrajectory();
 			std::string                       mScenePath;
 			AgentAutonomy                     mAutonomy;
 			std::unique_ptr<AgentMcpAdapter>  mAdapter;   //!< null-session until the first tools/call
 			bool                              mLoaded;
 			bool                              mLoadAttempted;
 			std::string                       mNotes;
+			std::shared_ptr<McpTrajectoryRecorder> mTrajectory;
+			std::string                       mTrajectoryPath;
+			std::string                       mSceneSidecarPath;
+			std::uint64_t                     mSidecarRevision;
+			std::uint64_t                     mSidecarUuid;
 		};
 
 		//! `rise mcp ...`: parses `args` (after `mcp`), then serves `in` -> `out`

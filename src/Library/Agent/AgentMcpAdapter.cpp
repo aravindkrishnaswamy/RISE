@@ -3654,6 +3654,15 @@ namespace RISE
 
 		std::string AgentMcpAdapter::HandleLine( const std::string& mcpRequestLine )
 		{
+			if( !mTrajectory ) return HandleLineImpl( mcpRequestLine );
+			const int64_t startMs = mTrajectory->NowMs();
+			const std::string response = HandleLineImpl( mcpRequestLine );
+			mTrajectory->Observe( mcpRequestLine, response, startMs );   // never throws
+			return response;
+		}
+
+		std::string AgentMcpAdapter::HandleLineImpl( const std::string& mcpRequestLine )
+		{
 			// The id defaults to null: a request that fails to parse (or
 			// whose envelope is invalid before we can read an id) responds
 			// with id=null, matching AgentRpc's own convention.

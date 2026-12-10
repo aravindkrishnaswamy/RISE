@@ -334,6 +334,37 @@ namespace RISE
 		//! JSON line to `<runDir>/results.jsonl`. Never throws.
 		AgentEvalCheckResult CheckScenario( const AgentEvalRunHandle& handle, const AgentEvalScenario& scenario );
 
+		//----------------------------------------------------------------
+		// 5. Grading without a model (doc 92 S14).
+		//----------------------------------------------------------------
+
+		//! Outcome of GradeScenario.
+		struct AgentEvalGradeResult
+		{
+			bool        ok = false;       //!< false => `error` says why nothing was graded
+			std::string error;
+			//! Where the graded scene came from: "file", "trajectory:document_snapshot"
+			//! or "trajectory:read_document".
+			std::string sceneSource;
+			int         toolCalls = 0;    //!< "tool" records in the trajectory (0 without one)
+			AgentEvalCheckResult check;   //!< graded checkpoints only (finalText excluded)
+			//! Checkpoints that cannot be graded without a model transcript, as
+			//! "<index>:<kind>" (today: every "finalText").  Reported, not scored.
+			std::vector<std::string> notApplicable;
+		};
+
+		//! Grade a FINAL scene against `scenario`'s existing checkpoints, running
+		//! no model: the same CheckScenario code `--agent-eval` uses, over a
+		//! session loaded from `finalScenePath` (or, when empty, from the
+		//! trajectory's last document_snapshot, else its last complete
+		//! read_document result with no later head advance).  The scenario's own
+		//! scene is loaded as the "untouched" baseline.  `trajectoryPath` may be
+		//! empty; trajectory checkpoints then fail as "trajectory file unavailable".
+		//! "finalText" checkpoints are n/a (there is no model text).  Never throws.
+		AgentEvalGradeResult GradeScenario( const AgentEvalScenario& scenario,
+		                                    const std::string& finalScenePath,
+		                                    const std::string& trajectoryPath );
+
 	}
 }
 

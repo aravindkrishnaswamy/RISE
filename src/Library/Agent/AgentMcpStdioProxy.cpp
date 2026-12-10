@@ -18,6 +18,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <istream>
 #include <ostream>
 
@@ -154,14 +156,16 @@ namespace RISE
 		{
 			return
 				"usage: rise mcp [--pid <n>] [--match <scene-substring>]\n"
-				"       rise mcp --scene <file.RISEscene> [--read-only]\n"
+				"       rise mcp --scene <file.RISEscene> [--read-only] [--trajectory-dir <dir>]\n"
 				"\n"
 				"  Speaks MCP (newline-delimited JSON-RPC) on stdin/stdout.\n"
 				"  Without --scene: proxies to the running RISE window's harness endpoint\n"
 				"  (Settings -> Harness access), found through its discovery record.  With\n"
 				"  several windows, --pid or --match picks one; otherwise the newest wins.\n"
 				"  With --scene: a headless session on that file (commits by default;\n"
-				"  --read-only refuses every edit).\n"
+				"  --read-only refuses every edit).  --trajectory-dir (or the\n"
+				"  RISE_MCP_TRAJECTORY_DIR environment variable) records the session's\n"
+				"  tool calls as a trajectory plus a final-scene file, for eval grading.\n"
 				"\n"
 				"  Connect Claude Code:  claude mcp add rise -- <path-to>/rise mcp\n";
 		}
@@ -188,6 +192,10 @@ namespace RISE
 					if( o.scenePath.empty() ) { error = "--scene needs a file"; return false; }
 				}
 				else if( a == "--read-only" ) { o.readOnly = true; }
+				else if( is( "--trajectory-dir" ) ) {
+					if( !takeValue( "--trajectory-dir", o.trajectoryDir ) ) return false;
+					if( o.trajectoryDir.empty() ) { error = "--trajectory-dir needs a directory"; return false; }
+				}
 				else if( is( "--pid" ) ) {
 					std::string v;
 					if( !takeValue( "--pid", v ) ) return false;
@@ -203,6 +211,7 @@ namespace RISE
 				else { error = "unknown argument `" + a + "`"; return false; }
 			}
 			if( o.readOnly && o.scenePath.empty() ) { error = "--read-only applies only with --scene"; return false; }
+			if( !o.trajectoryDir.empty() && o.scenePath.empty() ) { error = "--trajectory-dir applies only with --scene"; return false; }
 			if( !o.scenePath.empty() && ( o.pid != 0 || !o.match.empty() ) ) {
 				error = "--pid/--match select a RISE window; they do not combine with --scene";
 				return false;
@@ -698,18 +707,66 @@ namespace RISE
 		// Headless
 		//////////////////////////////////////////////////////////////////
 
-		AgentMcpHeadlessHost::AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly )
+		AgentMcpHeadlessHost::AgentMcpHeadlessHost( const std::string& scenePath, bool readOnly, const std::string& trajectoryDir )
 			: mScenePath( scenePath )
 			, mAutonomy( readOnly ? AgentAutonomy::Read : AgentAutonomy::Commit )
 			, mLoaded( false )
 			, mLoadAttempted( false )
+			, mSidecarRevision( 0 )
+			, mSidecarUuid( 0 )
 		{
+			if( !trajectoryDir.empty() ) {
+				// Doc 92 S14.  Two files per session under the directory: the
+				// ChatTrajectory-schema JSONL and a final-scene sidecar rewritten
+				// on every head advance, so a harness that kills this process
+				// without closing stdin still leaves its final scene on disk.
+				ChatTrajectoryConfig cfg;
+				cfg.traceId = MakeTrajectoryTraceId();
+				cfg.scenePath = scenePath;
+				const std::filesystem::path dir( trajectoryDir );
+				mTrajectoryPath = ( dir / ( "mcp-" + cfg.traceId + ".trajectory.jsonl" ) ).string();
+				mSceneSidecarPath = ( dir / ( "mcp-" + cfg.traceId + ".scene.RISEscene" ) ).string();
+				mTrajectory.reset( new McpTrajectoryRecorder( MakeTrajectoryFileSink( mTrajectoryPath ), cfg ) );
+				mNotes += "rise mcp: recording trajectory to " + mTrajectoryPath + "\n";
+			}
 			mAdapter.reset( new AgentMcpAdapter( std::unique_ptr<AgentSession>(), mAutonomy, McpSessionClass::Headless ) );
 			mAdapter->SetReadOnlyFlagWording( readOnly );
+			AttachTrajectory();
 		}
 
 		AgentMcpHeadlessHost::~AgentMcpHeadlessHost()
 		{
+			FinishTrajectory();
+		}
+
+		void AgentMcpHeadlessHost::AttachTrajectory()
+		{
+			if( mTrajectory ) mAdapter->SetTrajectory( mTrajectory );
+		}
+
+		void AgentMcpHeadlessHost::AfterLine()
+		{
+			if( !mTrajectory || !mLoaded ) return;
+			AgentSession* s = mAdapter->Session();
+			if( !s ) return;
+			const RISE::Cst::CstHeadVersion hv = s->HeadVersion();
+			if( hv.uuid == mSidecarUuid && hv.revision == mSidecarRevision ) return;
+			mSidecarUuid = hv.uuid;
+			mSidecarRevision = hv.revision;
+			std::ofstream f( mSceneSidecarPath.c_str(), std::ios::binary | std::ios::trunc );
+			if( f ) f << s->ReadDocument();
+		}
+
+		void AgentMcpHeadlessHost::FinishTrajectory()
+		{
+			if( !mTrajectory ) return;
+			AgentSession* s = mAdapter ? mAdapter->Session() : nullptr;
+			if( s ) {
+				const RISE::Cst::CstHeadVersion hv = s->HeadVersion();
+				mTrajectory->Finish( "mcp_closed", true, s->ReadDocument(), hv.uuid, hv.revision );
+			} else {
+				mTrajectory->Finish( "mcp_closed", false, std::string(), 0, 0 );
+			}
 		}
 
 		std::string AgentMcpHeadlessHost::TakeNotes()
@@ -731,7 +788,14 @@ namespace RISE
 				if( session ) {
 					mAdapter.reset( new AgentMcpAdapter( std::move( session ), mAutonomy, McpSessionClass::Headless ) );
 					mAdapter->SetReadOnlyFlagWording( mAutonomy == AgentAutonomy::Read );
+					AttachTrajectory();
 					mLoaded = true;
+					if( mTrajectory ) {   // the sidecar starts as the scene as loaded
+						mSidecarUuid = mAdapter->Session()->HeadVersion().uuid;
+						mSidecarRevision = mAdapter->Session()->HeadVersion().revision;
+						std::ofstream f( mSceneSidecarPath.c_str(), std::ios::binary | std::ios::trunc );
+						if( f ) f << mAdapter->Session()->ReadDocument();
+					}
 				} else {
 					const std::string why = "could not load scene '" + mScenePath +
 						"' (not a native-v7 .RISEscene, or a derive error); fix it and restart this MCP server";
@@ -739,7 +803,9 @@ namespace RISE
 					mNotes += "rise mcp: " + why + "\n";
 				}
 			}
-			return mAdapter->HandleLine( line );
+			const std::string resp = mAdapter->HandleLine( line );
+			AfterLine();
+			return resp;
 		}
 
 		//////////////////////////////////////////////////////////////////
@@ -761,7 +827,11 @@ namespace RISE
 
 			std::string line;
 			if( !opt.scenePath.empty() ) {
-				AgentMcpHeadlessHost host( opt.scenePath, opt.readOnly );
+				if( opt.trajectoryDir.empty() ) {
+					if( const char* envDir = std::getenv( "RISE_MCP_TRAJECTORY_DIR" ) ) opt.trajectoryDir = envDir;
+				}
+				AgentMcpHeadlessHost host( opt.scenePath, opt.readOnly, opt.trajectoryDir );
+				{ const std::string n = host.TakeNotes(); if( !n.empty() ) err << n << std::flush; }
 				while( std::getline( in, line ) ) {
 					if( IsBlank( line ) ) continue;
 					const std::string resp = host.HandleLine( line );

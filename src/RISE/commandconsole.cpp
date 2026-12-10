@@ -555,6 +555,85 @@ static int RunAgentEval( const char* runConfigPath )
 	return 0;
 }
 
+// Doc 92 S14: `rise --agent-eval-grade <scenario.json> [<scene.RISEscene>]
+// [--trajectory <jsonl>]` -- grade a final scene against a scenario's
+// existing checkpoints with NO model: the same checker `--agent-eval` uses.
+// stdout: one JSON result object; stderr: a human summary.  Exit 0 = every
+// graded checkpoint passed, 1 = at least one failed, 2 = usage / load error.
+// `finalText` checkpoints are n/a (reported, not scored).
+static int RunAgentEvalGrade( int argc, char** argv )
+{
+	using namespace RISE::Agent;
+	std::string scenarioPath, scenePath, trajectoryPath;
+	for( int i = 2; i < argc; ++i ) {
+		const std::string a = argv[i];
+		if( a == "--trajectory" ) {
+			if( i + 1 >= argc ) { std::cerr << "rise --agent-eval-grade: --trajectory needs a file\n"; return 2; }
+			trajectoryPath = argv[++i];
+		} else if( a.compare( 0, 13, "--trajectory=" ) == 0 ) {
+			trajectoryPath = a.substr( 13 );
+		} else if( !a.empty() && a[0] == '-' ) {
+			std::cerr << "rise --agent-eval-grade: unknown argument '" << a << "'\n";
+			return 2;
+		} else if( scenarioPath.empty() ) {
+			scenarioPath = a;
+		} else if( scenePath.empty() ) {
+			scenePath = a;
+		} else {
+			std::cerr << "rise --agent-eval-grade: unexpected argument '" << a << "'\n";
+			return 2;
+		}
+	}
+	if( scenarioPath.empty() || ( scenePath.empty() && trajectoryPath.empty() ) ) {
+		std::cerr << "usage: rise --agent-eval-grade <scenario.json> [<scene.RISEscene>] [--trajectory <trajectory.jsonl>]\n"
+		             "  Grades a final scene (a saved file, or the trajectory's last document_snapshot /\n"
+		             "  read_document) against the scenario's checkpoints; no model runs.\n";
+		return 2;
+	}
+	AgentEvalScenario scenario;
+	std::string err;
+	if( !LoadEvalScenario( scenarioPath, scenario, err ) ) {
+		std::cerr << "rise --agent-eval-grade: " << err << "\n";
+		return 2;
+	}
+	const AgentEvalGradeResult g = GradeScenario( scenario, scenePath, trajectoryPath );
+	if( !g.ok ) {
+		std::cerr << "rise --agent-eval-grade: " << g.error << "\n";
+		return 2;
+	}
+	JsonValue root = JsonValue::MakeObject();
+	root.set( "scenarioId", JsonValue::MakeString( g.check.scenarioId ) );
+	root.set( "sceneSource", JsonValue::MakeString( g.sceneSource ) );
+	root.set( "toolCalls", JsonValue::MakeNumber( g.toolCalls ) );
+	root.set( "allPassed", JsonValue::MakeBool( g.check.allPassed ) );
+	root.set( "checkpointFraction", JsonValue::MakeNumber( g.check.checkpointFraction ) );
+	if( !g.check.terminalGateNote.empty() ) root.set( "terminalGateNote", JsonValue::MakeString( g.check.terminalGateNote ) );
+	JsonValue cps = JsonValue::MakeArray();
+	for( const AgentEvalCheckpointResult& c : g.check.checkpoints ) {
+		JsonValue o = JsonValue::MakeObject();
+		o.set( "kind", JsonValue::MakeString( c.kind ) );
+		o.set( "passed", JsonValue::MakeBool( c.passed ) );
+		o.set( "weight", JsonValue::MakeNumber( c.weight ) );
+		o.set( "detail", JsonValue::MakeString( c.detail ) );
+		if( c.hasMetricValue ) o.set( "metricValue", JsonValue::MakeNumber( c.metricValue ) );
+		cps.push_back( o );
+	}
+	root.set( "checkpoints", cps );
+	JsonValue na = JsonValue::MakeArray();
+	for( const std::string& n : g.notApplicable ) na.push_back( JsonValue::MakeString( n ) );
+	root.set( "notApplicable", na );
+	std::cout << JsonSerialize( root ) << std::endl;
+
+	std::cerr << "rise --agent-eval-grade: " << g.check.scenarioId << " (scene from " << g.sceneSource << "): "
+	          << ( g.check.allPassed ? "PASS" : "FAIL" ) << ", checkpoint fraction " << g.check.checkpointFraction
+	          << ", " << g.toolCalls << " tool call(s)";
+	if( !g.notApplicable.empty() ) std::cerr << ", " << g.notApplicable.size() << " n/a (finalText)";
+	std::cerr << "\n";
+	for( const AgentEvalCheckpointResult& c : g.check.checkpoints )
+		std::cerr << "  [" << ( c.passed ? "pass" : "FAIL" ) << "] " << c.kind << ": " << c.detail << "\n";
+	return g.check.allPassed ? 0 : 1;
+}
+
 int main( int argc, char** argv )
 {
 	// Doc 92 S8: `rise mcp ...` is a SUBCOMMAND, recognised before any flag
@@ -586,7 +665,10 @@ int main( int argc, char** argv )
 	// are noise a caller scripting this transport doesn't want either, and
 	// the GlobalLog console-sink redirect (stderr only) matches this
 	// transport's own startup-banner/warning choice to use stderr.
-	bool agentMode = mcpSubcommand;   // `rise mcp --scene`: stdout is the protocol pipe
+	// Doc 92 S14: `rise --agent-eval-grade ...` writes one JSON object to stdout and
+	// a summary to stderr; no banner either.
+	const bool gradeSubcommand = ( argc >= 2 && strcmp( argv[1], "--agent-eval-grade" ) == 0 );
+	bool agentMode = mcpSubcommand || gradeSubcommand;   // `rise mcp --scene`: stdout is the protocol pipe
 	for( int ai = 1; ai < argc && !agentMode; ai++ ) {
 		if( strcmp( argv[ai], "--agent-stdio" ) == 0 ) { agentMode = true; break; }
 		if( strcmp( argv[ai], "--agent-http" ) == 0 ||
@@ -702,6 +784,13 @@ int main( int argc, char** argv )
 	// stdout hygiene above and before the interactive CLI's Job exists.
 	if( mcpSubcommand ) {
 		return RISE::Agent::RunMcpSubcommand( mcpArgs, std::cin, std::cout, std::cerr );
+	}
+
+	// Doc 92 S14: grading builds its own sessions; no Job of ours is needed.
+	if( gradeSubcommand ) {
+		const int rc = RunAgentEvalGrade( argc, argv );
+		GlobalLogCleanupAndShutdown();
+		return rc;
 	}
 
 	// Lets get this job rolling

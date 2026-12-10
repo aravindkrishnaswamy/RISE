@@ -989,6 +989,39 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   and that the trajectory holds no base64.
 - **Red-proof.** A scene missing a required chunk fails its checkpoint.
 - **Try it.** `tools/external_eval.sh claude evals/scenarios/<one>.json`.
+- **As built (2026-12-10).** `McpTrajectoryRecorder` + `ElideBase64InJson` (`ChatTrajectory.{h,cpp}`),
+  `AgentMcpAdapter::SetTrajectory`, `AgentMcpHeadlessHost` / `--trajectory-dir`
+  (`AgentMcpStdioProxy`), `GradeScenario` (`AgentEvalRunner`), `rise --agent-eval-grade`
+  (`commandconsole.cpp`), `tools/external_eval.sh`; gate `AgentExternalEvalTest`. Where it differs
+  from the plan above:
+  - **Recording is headless-only** (`rise mcp --scene ... --trajectory-dir <dir>`, or
+    `RISE_MCP_TRAJECTORY_DIR`). There is **no GUI toggle** yet: the adapter hook
+    (`SetTrajectory`) is the seam, but the endpoint's per-client adapters are S7/S9 territory.
+    `--trajectory-dir` with no `--scene` is a usage error.
+  - **`rise mcp --new` does not exist** (S10), so the script drives `rise mcp --scene <copy>`.
+  - **Schema.** The same `session` / `tool` / `document_snapshot` / `summary` records as the in-app
+    loop, plus two optional keys: `mcp.client` (initialize `protocolVersion` + `clientInfo`) on the
+    `session` record and `mcp.response_bytes` (wire size of the MCP response line, before image
+    elision) on `tool` records. The `jsonrpc.response` is the MCP result re-shaped into the in-app
+    `{result|error}` envelope; `jsonrpc.request` is empty (the args are in `args`). Only `tools/call`
+    is a `tool` record. Base64 runs of 1024+ characters are elided from args and results.
+  - **The final scene** comes from a sidecar `mcp-<id>.scene.RISEscene` (rewritten on every head
+    advance, so it survives a harness that kills the server rather than closing stdin) and a
+    `session_end` `document_snapshot`. The sidecar is an addition: a headless session is in-memory
+    (S10), so without it nothing would be left to grade.
+  - **`--agent-eval-grade`** takes `<scenario.json> [<scene>] [--trajectory <jsonl>]`; the scene
+    falls back to the trajectory's last `document_snapshot`, else its last complete `read_document`
+    with no later head advance, else it refuses. The scenario's own scene is the `untouched`
+    baseline. `finalText` checkpoints are listed as `notApplicable` and not scored; `maxLlmCalls` is
+    vacuously true. Exit 0 / 1 / 2 = passed / failed / could not grade.
+  - **Redaction.** `McpTrajectoryRecorder` takes an optional list of secrets scrubbed verbatim on top
+    of the unconditional key/Bearer redaction; the headless host has no token, and the HTTP transport
+    never hands its headers or token to the adapter, so nothing sensitive reaches a record.
+  - **Script.** Claude Code flags checked against v2.1.337 (`--mcp-config`, `--strict-mcp-config`,
+    `--tools ""`, `--allowedTools mcp__rise`, `--permission-mode dontAsk`); Codex and Gemini shapes
+    are unverified. Owner-run only.
+  - **Not done:** the GUI toggle; `AgentTrajectoryTest` was not extended (the new
+    `AgentExternalEvalTest` holds the schema-parity and no-base64 checks).
 
 ---
 

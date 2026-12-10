@@ -111,6 +111,7 @@
 #define RISE_AGENT_AGENTMCPADAPTER_
 
 #include "AgentRpc.h"   // AgentAutonomy (small header; the enum + dispatcher decl only)
+#include "ChatTrajectory.h"   // McpTrajectoryRecorder (doc 92 S14)
 
 #include <cstddef>
 #include <memory>
@@ -200,7 +201,16 @@ namespace RISE
 			void SetReadOnlyFlagWording( bool on ) { mDispatcher->SetReadOnlyFlagWording( on ); }
 			void SetNoSessionMessage( const std::string& text ) { mNoSessionMessage = text; }
 
+			//! Doc 92 S14: share a server-side trajectory recorder with this
+			//! adapter.  HandleLine then reports every exchange to it (initialize
+			//! and tools/call produce records).  Null (the default) records
+			//! nothing and costs nothing.  The caller owns lifetime/Finish.
+			void SetTrajectory( std::shared_ptr<McpTrajectoryRecorder> rec ) { mTrajectory = std::move( rec ); }
+
 		private:
+
+			//! The un-recorded envelope translation HandleLine wraps.
+			std::string HandleLineImpl( const std::string& mcpRequestLine );
 
 			AgentMcpAdapter( const AgentMcpAdapter& );             // deleted
 			AgentMcpAdapter& operator=( const AgentMcpAdapter& );  // deleted
@@ -213,6 +223,7 @@ namespace RISE
 			const AgentAutonomy                 mAutonomy;
 			const McpSessionClass               mSessionClass;
 			std::string                         mNoSessionMessage;   //!< doc 92 S8; see SetNoSessionMessage
+			std::shared_ptr<McpTrajectoryRecorder> mTrajectory;      //!< doc 92 S14; null = not recording
 		};
 	}
 }
