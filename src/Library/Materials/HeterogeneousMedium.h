@@ -814,6 +814,13 @@ namespace RISE
 		{
 			return m_sourceQualification;
 		}
+		/// Test-only: desynchronize the medium's source qualification from
+		/// its bound manifest (exercises Job's fail-closed cross-check).
+		void ForTest_SetFireSequenceSourceQualification( const std::string& qualification )
+		{
+			m_sourceQualification = qualification;
+			RecomputeFireFidelity();
+		}
 		bool FirePredictiveAllowed() const override
 		{
 			return m_predictiveFidelity.predictiveAllowed;

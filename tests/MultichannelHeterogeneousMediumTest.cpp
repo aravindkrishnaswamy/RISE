@@ -3167,6 +3167,28 @@ namespace
 		Check( qualified->Install(MakeFidelityFrame(0.0,true),nullptr) &&
 			qualified->FirePredictiveAllowed(),
 			"a condensed-free frame keeps a qualified sequence predictive" );
+
+		// A FAILED install rolls itself back: the condensed frame's fidelity,
+		// computed before the derived rebuild failed, must not survive.
+		qualified->ForTest_SetBlockFireDerivedRebuild(true);
+		std::function<void()> failedRollback;
+		const bool blockedInstall = qualified->Install(MakeFidelityFrame(0.5,true),&failedRollback);
+		Check( !blockedInstall && !failedRollback && qualified->FirePredictiveAllowed() &&
+			std::string(qualified->GetFireRenderFidelityStatus(true)) == "predictive" &&
+			FidelityReasons(*qualified,true).empty() &&
+			FidelityReasons(*qualified,false) == std::vector<std::string>{"requested_preview"},
+			"a failed install (derived rebuild refused) restores the previous frame's fidelity" );
+		qualified->ForTest_SetBlockFireDerivedRebuild(false);
+		Check( qualified->Rebuild() && qualified->FirePredictiveAllowed(),
+			"the medium rebuilds and stays predictive after a failed install" );
+		Implementation::FireSequencePreparedFrame mismatched = MakeFidelityFrame(0.5,true);
+		for( auto& entry : mismatched.channels ) {
+			entry.second.dimensions = {{3u,3u,3u}};
+			entry.second.values.assign(27u,entry.second.maximum);
+		}
+		Check( !qualified->Install(mismatched,nullptr) && qualified->FirePredictiveAllowed() &&
+			FidelityReasons(*qualified,true).empty(),
+			"an install refused before mutation leaves the fidelity untouched" );
 		safe_release(qualified);
 
 		SequenceFidelityMedium* previewOnly = new SequenceFidelityMedium(
