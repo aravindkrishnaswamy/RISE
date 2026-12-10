@@ -23166,7 +23166,7 @@ static void TestOutputPathCommentSplice()
 {
 	std::printf( "S7-P1: comment splicing across edits, and the RISE output subdirectories...\n" );
 	const char* const kEvil = "/tmp/rise_s7_p1_outside/evil";
-	const std::string plant = std::string( "file_rasterizeroutput\n{\n\ttype PNG\n\t# */ pattern " ) + kEvil + "\n}\n";
+	const std::string plant = std::string( "file_rasterizeroutput\n{\n\tmultiple TRUE\n\ttype PNG\n\t# */ pattern " ) + kEvil + "\n}\n";
 
 	for( int armed = 1; armed >= 0; --armed ) {
 		const std::string tag = armed ? "S7-P1 armed: " : "S7-P1 InProcess control: ";
