@@ -648,6 +648,20 @@ namespace RISE
 				{ "render.perception", "OPTIONAL, default true: capture albedo/normal/depth for read_image representation:\"perception\"." },
 				{ "render.imageMaxEdge", "OPTIONAL long edge in px, clamped to [16,1024]: return the PNG inline. Refused with mode:\"objectmap\"." },
 				{ "sim_cancel.kill", "OPTIONAL, default false: end the worker at once with NO checkpoint. Use only if a normal stop fails." },
+				// Doc 92 S11: render jobs (long form in skills/tools/render_job_*.md).
+				{ "render_job_start", "Render a SNAPSHOT of the head out of process at full size/spp (no preview caps). Returns {ok,jobId} at once; then render_job_wait. Writes <root>/rendered/<scene>-<jobId>.png (or `output`). Refused while a simulation is unbaked." },
+				{ "render_job_status", "A render job: {found,job} (finished: plus a preview image) or {jobs}. state: queued, running, cancelling, finished, failed, cancelled." },
+				{ "render_job_wait", "Wait up to timeoutMs (session cap) for a render job: {completed,found,job}; finished adds job.outputs and a <=512 px preview image." },
+				{ "render_job_cancel", "Cancel a queued or running render job; nothing is delivered." },
+				{ "render_job_start.width", "OPTIONAL px, [16,8192]; pair with height. Omit both for the scene's film." },
+				{ "render_job_start.height", "OPTIONAL px, [16,8192]; pair with width." },
+				{ "render_job_start.samples", "OPTIONAL spp, [1,16384]. Omit for the scene's." },
+				{ "render_job_start.format", "OPTIONAL png (default), exr, hdr, tif." },
+				{ "render_job_start.output", "OPTIONAL new file under rendered/, e.g. final.exr. Never overwrites." },
+				{ "render_job_status.jobId", "OPTIONAL; omit to list jobs." },
+				{ "render_job_wait.jobId", "From render_job_start." },
+				{ "render_job_wait.timeoutMs", "OPTIONAL ms (default 5000), clamped to the session cap." },
+				{ "render_job_cancel.jobId", "The job to cancel." },
 				{ "sim_wait.timeoutMs", "OPTIONAL wait in ms (default 5000), clamped to the session cap (5 s HTTP, 25 s stdio); poll again for longer." },
 				{ "sim_param_set.value", "New value in scene syntax (a number or boolean is accepted); checked against the schema first." },
 				{ "read_image.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native; omit for objectmap." },
@@ -2802,6 +2816,48 @@ namespace RISE
 						"stopping -> stopped: sim_wait for it). Needs commit autonomy.",
 						ObjectProp( "", props, std::vector<std::string>() ) ) );
 				}
+				// Doc 92 S11: production render jobs (RenderJobManager.h).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "width",   NumberProp( "OPTIONAL film width in px, [16,8192]; pair with `height`. Omit both for the scene's film." ) );
+					props.set( "height",  NumberProp( "OPTIONAL film height in px, [16,8192]; pair with `width`." ) );
+					props.set( "samples", NumberProp( "OPTIONAL samples per pixel, [1,16384]. Omit for the scene's own." ) );
+					props.set( "format",  StringProp( "OPTIONAL png (default), exr, hdr or tif. EXR/HDR are written linear." ) );
+					props.set( "output",  StringProp( "OPTIONAL file under <root>/rendered/, e.g. \"final.exr\". Must not exist; never overwritten." ) );
+					tools.push_back( MakeTool( "render_job_start",
+						simControlNote( "render_job_start" ) + "Start a full-quality render of a SNAPSHOT of the current head in a "
+						"separate process (beyond render's 256 px / 16 spp preview caps). Returns {ok,jobId,job} at once; "
+						"poll render_job_wait. The file lands under <root>/rendered/ (default <scene>-<jobId>.png). "
+						"Refused while a simulation is not baked, or for an untitled scene.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "OPTIONAL jobId. Omit to list every render job." ) );
+					tools.push_back( MakeTool( "render_job_status",
+						"A render job's state: {found,job} (finished: plus a downscaled preview image), or {jobs:[...]}. "
+						"job.state: queued, running, cancelling, finished, failed, cancelled; job.outputs are root-relative.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "A jobId from render_job_start." ) );
+					props.set( "timeoutMs", NumberProp( "OPTIONAL wait in ms (default 5000), clamped to the session cap (5 s HTTP, 25 s stdio)." ) );
+					std::vector<std::string> required; required.push_back( "jobId" );
+					tools.push_back( MakeTool( "render_job_wait",
+						"Block up to timeoutMs for a render job to end. Returns {completed,found,job}; when finished, "
+						"job.outputs and a <=512 px preview image (never the full image). Call again until completed.",
+						ObjectProp( "", props, required ) ) );
+				}
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "jobId", StringProp( "The render job to cancel." ) );
+					std::vector<std::string> required; required.push_back( "jobId" );
+					tools.push_back( MakeTool( "render_job_cancel",
+						simControlNote( "render_job_cancel" ) + "Cancel a render job: a queued one at once, a running one "
+						"stops its worker (state cancelling -> cancelled). Nothing is delivered. Returns {cancelled,found,job}.",
+						ObjectProp( "", props, required ) ) );
+				}
 				{
 					JsonValue props = JsonValue::MakeObject();
 					props.set( "simulation", StringProp( "The simulation to run live in the viewport." ) );
@@ -3202,13 +3258,27 @@ namespace RISE
 				const std::string name = tool.get( "name" ).asString();
 				const char* compact = FindCompactToolDoc( name );
 				JsonValue out = JsonValue::MakeObject();
+				// Doc 92 S11 (budget): the posture refusal notes shrink to a short
+				// tag in the compact classes.  The refusal a call returns still
+				// names the posture and how to relaunch (AgentRpc.cpp), and the
+				// long InProcess text is unchanged.
+				auto shortPrefix = []( const std::string& p ) -> std::string {
+					if( p.rfind( "[REFUSED under --agent-autonomy=read", 0 ) == 0 ) return "[REFUSED: read-only session] ";
+					if( p.rfind( "[UNAVAILABLE at --agent-autonomy=propose", 0 ) == 0 ) return "[REFUSED at propose autonomy] ";
+					return p;
+				};
 				for( const auto& m : tool.members() ) {
-					if( m.first == "description" && compact ) {
+					if( m.first == "description" && !compact ) {
+						const std::string& orig = m.second.asString();
+						const std::size_t e = ( !orig.empty() && orig[0] == '[' ) ? orig.find( "] " ) : std::string::npos;
+						out.set( "description", JsonValue::MakeString( e == std::string::npos ? orig :
+							shortPrefix( orig.substr( 0, e + 2 ) ) + orig.substr( e + 2 ) ) );
+					} else if( m.first == "description" && compact ) {
 						const std::string& orig = m.second.asString();
 						std::string prefix;
 						if( !orig.empty() && orig[0] == '[' ) {
 							const std::size_t e = orig.find( "] " );
-							if( e != std::string::npos ) prefix = orig.substr( 0, e + 2 );
+							if( e != std::string::npos ) prefix = shortPrefix( orig.substr( 0, e + 2 ) );
 						}
 						std::string d = prefix + compact;
 						if( name != "read_skill" )
@@ -3542,6 +3612,7 @@ namespace RISE
 					// Simulation M5 (2026-11-23): read-safe sim_list/sim_status/sim_wait;
 					// sim_bake/sim_cancel/sim_live_start/sim_live_stop/sim_seek need commit.
 					"sim_list", "sim_status", "sim_wait", "sim_bake", "sim_cancel",
+					"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",   // doc 92 S11
 					"sim_live_start", "sim_live_stop", "sim_seek",
 					// GUI status pass (2026-11-26): read-safe sim_cache/sim_param_get;
 					// sim_param_set is the validated, undoable parameter edit (commit).
@@ -3607,6 +3678,10 @@ namespace RISE
 				if( cls == McpSessionClass::GuiFull &&
 				    ( name == "sim_cancel" || name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
 					return false;
+				// Doc 92 §3.2 / S11: render jobs write under the project root, so
+				// the review class (which may only stage) never sees them; the
+				// commit classes do (they are jailed, S7).
+				if( name.compare( 0, 11, "render_job_" ) == 0 ) return cls != McpSessionClass::GuiReview;
 				// Headless + Propose: External authority but no controller, so the six
 				// propose-safe edit verbs refuse every call (no queue to stage into), and
 				// their staging note points at the hidden list_proposals/resolve_proposal.

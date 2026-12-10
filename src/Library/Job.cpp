@@ -11324,6 +11324,19 @@ bool Job::SetSimulationSceneDirectory( const char* directory )
 	return true;
 }
 
+void Job::GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+{
+	sceneFile = simulationSceneFile;
+	sceneDirectory = simulationSceneDirectory;
+}
+
+void Job::PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory )
+{
+	simulationSceneFile = sceneFile ? sceneFile : "";
+	simulationSceneDirectory = sceneDirectory ? sceneDirectory : "";
+	simulationSceneIdentityPinned = true;
+}
+
 bool Job::ResolveSimulationCache( const std::string& name, const std::string& authored,
 	std::filesystem::path& dir, std::string& error ) const
 {
@@ -17707,7 +17720,8 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 	{
 		std::error_code ec;
 		const std::filesystem::path sceneFile = std::filesystem::absolute( filename, ec );
-		if( !ec ) {
+		// Doc 92 S11: a pinned identity (the render-job worker's snapshot) is kept.
+		if( !ec && !simulationSceneIdentityPinned ) {
 			SetSimulationSceneDirectory( sceneFile.parent_path().string().c_str() );
 			simulationSceneFile = sceneFile.lexically_normal().string();   // identity of the default cache directory
 		}

@@ -1086,6 +1086,59 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   state).
 - **Try it.** "Render 1920×1080, 256 spp to rendered/final.exr". The harness polls, shows a
   preview and the path, and edits meanwhile don't block.
+- **As built (2026-12-10).** `src/Library/Agent/RenderJobManager.{h,cpp}` (manager, the
+  snapshot rewrite `RewriteRenderJobSnapshot`, and the worker body `RunRenderJobWorker`);
+  `rise --render-job <job.json>` in `commandconsole.cpp`; the four verbs in `AgentRpc.cpp`
+  (`render_job_status`/`render_job_wait` read-safe, `render_job_start`/`render_job_cancel`
+  Commit + Owner); tools, compact text and `skills/tools/render_job_*.md`; gate
+  `RenderJobManagerTest`. Where it differs from, or adds to, the plan above:
+  - **The scene identity is pinned BEFORE the load.** `SetSimulationSceneDirectory` after a load
+    is too late (the load derives the scene, and sets the directory from the file it reads), and a
+    no-`cache` simulation's default cache is keyed by the scene FILE, not its directory. New
+    `IJobPriv::GetSimulationSceneIdentity` / `PinSimulationSceneIdentity`: the session reads its
+    Job's (file, directory) pair, `job.json` carries both, and the worker pins them before
+    `LoadAsciiSceneAuto`, so every cache resolves exactly as the original Job resolves it. The
+    worker adds the original directory (and `$RISE_MEDIA_PATH`) to the media search path.
+  - **`cache` is never redirected** (a job only plays simulations back: `render_job_start`
+    refuses while any simulation is not complete or has an out-of-date upstream). Every other
+    flagged parameter is: `file_rasterizeroutput` becomes exactly one chunk at
+    `<job>/out/render`, carrying the authored exposure/tone curve (and the format knobs from an
+    output of the same type); every occurrence of the hyperspectral `output_prefix` /
+    `checkpoint_prefix` moves into the job dir; any OTHER flagged parameter (a future one)
+    refuses the job. The rewritten text is re-parsed and every flagged value but `cache` must lie
+    in the job dir, or the job is refused. A job dir that cannot be one scene token (spaces,
+    `#`, braces) is refused rather than quoted.
+  - **No adoption; a job never outlives its manager.** App quit (the manager's destructor) kills
+    every live worker and removes its directory. If the app dies without that, the worker's own
+    watchdog sees its owner's pid + start stamp go (a recycled pid counts as gone) and exits;
+    the next manager sweeps job dirs whose owner lock (`owner.lock`, an `AdvisoryFileLock` held
+    for the job's life) is free. This replaces "adoption after a restart, but not of a recycled
+    pid", which contradicts "app quit cancels" and "no orphans".
+  - **A closed MCP session does not cancel its jobs** (§3.3: jobs survive harness restarts, and
+    the S8 proxy DELETEs its session on stdin EOF); the file is still delivered. **S9 hooks:**
+    each job records its requester (the session label; `headless` when unlabelled), and
+    `RenderJobManager::Instance().CancelByRequester(label)` /
+    `CancelByRequesterPrefix("harness:")` cancel non-blockingly (Revoke = the prefix form).
+  - **Queue:** at most 4 queued-or-running jobs in all, one RUNNING per scene (keyed by the
+    scene file). Job ids are strings `rj-<16 hex>` (CSPRNG), not numbers.
+  - **Delivery** walks `ProjectRootJail::MkdirsUnder` + `OpenForCreate`, then streams the copy
+    through `openat(O_CREAT|O_EXCL|O_NOFOLLOW)` (no whole-file buffer); the source must be a
+    regular, singly linked file. Every worker image is delivered (`<name>.<ext>` and, with
+    denoising, `<name>_denoised.<ext>`); non-image files (a hyperspectral manifest) are reported in
+    `skipped`. An existing target refuses the START; one planted mid-job (file, symlink, hard
+    link, or a symlinked `rendered/`) fails the job and nothing is overwritten. The job dir is
+    deleted on every terminal state.
+  - **Bounds:** film [16,8192] per edge, samples [1,16384]; formats png (default), exr, hdr, tif.
+    EXR and HDR outputs are written `Rec709RGB_Linear`. The preview is at most 512 px and
+    256 KiB (the worker steps the edge down to fit); it rides as an image block on
+    `render_job_wait` and `render_job_status{jobId}` of a finished job, never on the list form.
+    The worker also reports `meanLinear`, which is how the parity check reads the job.
+  - **No optional camera** in v1 (set the active camera with an edit first). **No GUI change:**
+    GuiReview hides all four verbs, and the activity list with "Reveal" is S9's.
+  - **Budget:** the compact (external) classes now shorten the posture refusal notes to
+    `[REFUSED: read-only session] ` / `[REFUSED at propose autonomy] ` (the refusal a call returns
+    still names the posture and the relaunch flag; InProcess text is unchanged). Headless/Read is
+    48,652 B with the four new tools (was 49,181 B without them).
 
 ### S12 — `docs/EXTERNAL_HARNESS.md` and the smoke matrix
 

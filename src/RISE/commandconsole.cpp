@@ -36,6 +36,7 @@
 #include "../Library/Agent/AgentLoopbackHttpServer.h"
 #include "../Library/Agent/AgentEvalRunner.h"
 #include "../Library/Agent/AgentMcpStdioProxy.h"
+#include "../Library/Agent/RenderJobManager.h"
 #include "../Library/Agent/ChatHttpTransport.h"
 #include <filesystem>
 #include "../Library/Interfaces/ILogPriv.h"
@@ -638,6 +639,16 @@ static int RunAgentEvalGrade( int argc, char** argv )
 
 int main( int argc, char** argv )
 {
+	// Doc 92 S11: `rise --render-job <job.json>` is the production render
+	// job WORKER a RenderJobManager spawns: it renders the job directory's
+	// snapshot, writes only inside that private directory (status, log,
+	// output) and needs none of the setup below.
+	if( argc == 3 && strcmp( argv[1], "--render-job" ) == 0 ) {
+		const int rc = RISE::Agent::RunRenderJobWorker( argv[2] );
+		GlobalLogCleanupAndShutdown();
+		return rc;
+	}
+
 	// Doc 92 S8: `rise mcp ...` is a SUBCOMMAND, recognised before any flag
 	// or the scene positional.  Proxy mode (no --scene) needs no media path,
 	// log file or Job: it only relays stdio to a RISE window's endpoint, so

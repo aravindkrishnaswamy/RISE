@@ -1671,7 +1671,8 @@ static void TestToolGuides()
 		"revert_to_revision", "set_render_anchor", "render", "sim_list", "sim_status", "sim_wait",
 		"sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache", "sim_param_get",
 		"sim_param_set", "read_image", "read_viewport", "query_object_at", "scene_inventory",
-		"compare_to_reference", "list_proposals", "save_scene", "new_scene" };
+		"compare_to_reference", "list_proposals", "save_scene", "new_scene",
+		"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" };   // doc 92 S11
 	for( const char* v : kGuided ) {
 		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
 		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,

@@ -16,6 +16,7 @@
 
 #include "AgentSession.h"
 #include "AgentSimulation.h"   // Simulation M5: the sim_* verbs
+#include "RenderJobManager.h"  // doc 92 S11: the render_job_* verbs
 #include "AgentDiagnostic.h"
 #include "Base64.h"
 #include "Json.h"
@@ -34,6 +35,8 @@
 #include <string>
 #include <vector>
 #include "../Utilities/FiniteMath.h"
+#include "../Interfaces/IJobPriv.h"
+#include "../Simulation/SimulationBakeManager.h"   // BakeSceneSnapshot (render_job_start refuses incomplete simulations)
 
 namespace RISE
 {
@@ -119,6 +122,13 @@ namespace RISE
 				       method == "sim_list"        ||
 				       method == "sim_status"      ||
 				       method == "sim_wait"        ||
+				       // Doc 92 S11: pure reads of the render-job manager
+				       // (render_job_wait only blocks, bounded by the wait
+				       // cap).  render_job_start / render_job_cancel are NOT
+				       // here: they start or stop processes that write under
+				       // the project root, so they need Commit autonomy.
+				       method == "render_job_status" ||
+				       method == "render_job_wait"   ||
 				       // GUI status pass: pure reads (cache locations; a solver's
 				       // parameter schema with the chunk's current values).
 				       // sim_param_set is NOT here: it edits the document.
@@ -6188,6 +6198,197 @@ namespace RISE
 					                                simResult, simCode, simError, mWaitCapMs ) )
 						return MakeError( idValue, simCode, simError );
 					return MakeSuccess( idValue, simResult );
+				}
+
+				//--------------------------------------------------------------
+				// Doc 92 S11: production render jobs (RenderJobManager.h).
+				//   render_job_start {width?, height?, samples?, format?, output?}
+				//     -> {ok, jobId, job} | {ok:false, message}
+				//   render_job_status {jobId?} -> {found, job} | {jobs:[...]}
+				//   render_job_wait {jobId, timeoutMs?} -> {completed, found, job}
+				//   render_job_cancel {jobId} -> {cancelled, found, job, message?}
+				//   start/cancel need Commit autonomy (the choke point above)
+				//   and the document OWNER (they start and stop processes that
+				//   write under the project root).  A finished job's status /
+				//   wait result carries its downscaled preview as png_base64
+				//   (an image block over MCP), never the full image.
+				//--------------------------------------------------------------
+				if( m == "render_job_start" || m == "render_job_status" || m == "render_job_wait" || m == "render_job_cancel" ) {
+					if( !s || !s->SimulationJob() ) return MakeError( idValue, kInternalError, "no session loaded" );
+					if( ( m == "render_job_start" || m == "render_job_cancel" ) && s->Authority() != AgentAuthority::Owner )
+						return MakeError( idValue, kInvalidParams,
+							"refused: " + m + " is available to the document owner's session only" );
+					RenderJobManager& jobs = RenderJobManager::Instance();
+					auto refuse = [&]( const std::string& message ) {
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "ok", JsonValue::MakeBool( false ) );
+						r.set( "message", JsonValue::MakeString( message ) );
+						return MakeSuccess( idValue, r );
+					};
+					auto jobJson = [&]( const RenderJobInfo& j, bool withPreview, JsonValue& into ) {
+						JsonValue o = JsonValue::MakeObject();
+						o.set( "jobId", JsonValue::MakeString( j.id ) );
+						o.set( "state", JsonValue::MakeString( RenderJobStateName( j.state ) ) );
+						o.set( "terminal", JsonValue::MakeBool( RenderJobTerminal( j.state ) ) );
+						o.set( "progress", JsonValue::MakeNumber( j.progress ) );
+						o.set( "etaSeconds", j.etaSeconds < 0 ? JsonValue::MakeNull() : JsonValue::MakeNumber( j.etaSeconds ) );
+						o.set( "elapsedSeconds", JsonValue::MakeNumber( j.elapsedSeconds ) );
+						o.set( "width", JsonValue::MakeNumber( j.width ) );
+						o.set( "height", JsonValue::MakeNumber( j.height ) );
+						o.set( "samples", j.samples ? JsonValue::MakeNumber( j.samples ) : JsonValue::MakeString( "authored" ) );
+						o.set( "samplesApplied", JsonValue::MakeBool( j.samplesApplied ) );
+						o.set( "format", JsonValue::MakeString( j.format ) );
+						RISE::Cst::CstHeadVersion hv;
+						hv.uuid = j.snapshotUuid;
+						hv.revision = j.snapshotRevision;
+						o.set( "snapshotHeadVersion", HeadVersionJson( hv ) );
+						o.set( "requester", JsonValue::MakeString( j.requester ) );
+						o.set( "root", JsonValue::MakeString( j.projectRoot ) );
+						o.set( "output", JsonValue::MakeString( j.plannedOutput ) );
+						JsonValue outs = JsonValue::MakeArray();
+						for( const std::string& p : j.outputs ) outs.push_back( JsonValue::MakeString( p ) );
+						o.set( "outputs", outs );
+						if( !j.skipped.empty() ) {
+							JsonValue sk = JsonValue::MakeArray();
+							for( const std::string& p : j.skipped ) sk.push_back( JsonValue::MakeString( p ) );
+							o.set( "skipped", sk );
+						}
+						if( !j.error.empty() ) o.set( "error", JsonValue::MakeString( j.error ) );
+						if( !j.log.empty() ) o.set( "log", JsonValue::MakeString( j.log ) );
+						if( j.haveMean ) {
+							JsonValue mean = JsonValue::MakeArray();
+							for( int c = 0; c < 3; ++c ) mean.push_back( JsonValue::MakeNumber( j.meanLinear[c] ) );
+							o.set( "meanLinear", mean );
+						}
+						if( j.previewWidth ) {
+							o.set( "previewWidth", JsonValue::MakeNumber( j.previewWidth ) );
+							o.set( "previewHeight", JsonValue::MakeNumber( j.previewHeight ) );
+						}
+						into.set( "job", o );
+						if( withPreview && j.state == RenderJobState::Finished && !j.previewPng.empty() )
+							into.set( "png_base64", JsonValue::MakeString(
+								Base64Encode( std::vector<unsigned char>( j.previewPng.begin(), j.previewPng.end() ) ) ) );
+					};
+					auto parseJobId = [&]( bool required, std::string& id, std::string& err ) -> int {
+						const JsonValue* v = params.find( "jobId" );
+						if( !v || v->isNull() ) {
+							if( required ) { err = "Invalid params: 'jobId' (string) is required"; return -1; }
+							return 0;
+						}
+						if( !v->isString() || v->asString().empty() ) { err = "Invalid params: 'jobId' must be a job id string"; return -1; }
+						id = v->asString();
+						return 1;
+					};
+
+					if( m == "render_job_start" ) {
+						unsigned int width = 0, height = 0, samples = 0;
+						std::string err;
+						for( const char* f : { "width", "height", "samples" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const unsigned int hi = std::string( f ) == "samples" ? kRenderJobMaxSamples : kRenderJobMaxEdge;
+							const unsigned int lo = std::string( f ) == "samples" ? 1u : kRenderJobMinEdge;
+							if( !v->isNumber() || !RISE::IsFiniteDouble( v->asNumber() ) || v->asNumber() != std::floor( v->asNumber() ) ||
+							    v->asNumber() < lo || v->asNumber() > hi )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an integer in [" +
+									std::to_string( lo ) + "," + std::to_string( hi ) + "]" );
+							const unsigned int x = static_cast<unsigned int>( v->asNumber() );
+							if( std::string( f ) == "width" ) width = x; else if( std::string( f ) == "height" ) height = x; else samples = x;
+						}
+						if( ( width == 0 ) != ( height == 0 ) )
+							return MakeError( idValue, kInvalidParams, "Invalid params: give both 'width' and 'height', or neither" );
+						RenderJobRequest req;
+						for( const char* f : { "format", "output" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							if( !v->isString() ) return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be a string" );
+							( std::string( f ) == "format" ? req.format : req.output ) = v->asString();
+						}
+						req.width = width;
+						req.height = height;
+						req.samples = samples;
+						req.projectRoot = s->ProjectRoot();
+						req.requester = s->SessionLabel().empty() ? std::string( "headless" ) : s->SessionLabel();
+						if( req.projectRoot.empty() )
+							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );
+						// Jobs only play simulations back: refuse while any is incomplete.
+						{
+							Simulation::BakeSceneSnapshot sims;
+							std::string simError;
+							if( !AgentSimulationSnapshot( *s->SimulationJob(), s->SimulationController(), sims, simError ) )
+								return refuse( "cannot read the scene's simulations: " + simError );
+							for( const Simulation::SceneSimulationStatus& st : sims.simulations ) {
+								if( st.state != Simulation::SceneSimulationState::Complete || st.upstreamOutOfDate )
+									return refuse( "simulation `" + st.name + "` is " +
+										Simulation::SceneSimulationStateName( st.state ) +
+										( st.upstreamOutOfDate ? " (an upstream simulation is out of date)" : "" ) +
+										"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it" );
+							}
+						}
+						const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
+						if( !snap.hasDocument ) return refuse( "the session retains no scene document" );
+						req.sceneText = snap.document;
+						req.snapshotUuid = snap.headVersion.uuid;
+						req.snapshotRevision = snap.headVersion.revision;
+						s->SimulationJob()->GetSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
+						std::string id, error;
+						if( !jobs.Start( req, id, error ) ) return refuse( error );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "ok", JsonValue::MakeBool( true ) );
+						r.set( "jobId", JsonValue::MakeString( id ) );
+						RenderJobInfo j;
+						if( jobs.Job( id, j ) ) jobJson( j, false, r );
+						return MakeSuccess( idValue, r );
+					}
+					if( m == "render_job_status" ) {
+						std::string id, err;
+						const int present = parseJobId( false, id, err );
+						if( present < 0 ) return MakeError( idValue, kInvalidParams, err );
+						JsonValue r = JsonValue::MakeObject();
+						if( present ) {
+							RenderJobInfo j;
+							const bool found = jobs.Job( id, j );
+							r.set( "found", JsonValue::MakeBool( found ) );
+							if( found ) jobJson( j, true, r );
+							return MakeSuccess( idValue, r );
+						}
+						JsonValue list = JsonValue::MakeArray();
+						for( const RenderJobInfo& j : jobs.Jobs() ) {
+							JsonValue one = JsonValue::MakeObject();
+							jobJson( j, false, one );
+							list.push_back( one.get( "job" ) );
+						}
+						r.set( "jobs", list );
+						return MakeSuccess( idValue, r );
+					}
+					if( m == "render_job_wait" ) {
+						std::string id, err;
+						if( parseJobId( true, id, err ) < 0 ) return MakeError( idValue, kInvalidParams, err );
+						unsigned int timeoutMs = mWaitCapMs < 5000u ? mWaitCapMs : 5000u;
+						if( ParseClampedUInt( params, "timeoutMs", 0, mWaitCapMs, timeoutMs, err ) < 0 )
+							return MakeError( idValue, kInvalidParams, err );
+						RenderJobInfo j;
+						const bool completed = jobs.Wait( id, timeoutMs, j );
+						const bool found = jobs.Job( id, j );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "completed", JsonValue::MakeBool( completed ) );
+						r.set( "found", JsonValue::MakeBool( found ) );
+						if( found ) jobJson( j, true, r );
+						return MakeSuccess( idValue, r );
+					}
+					// render_job_cancel
+					std::string id, err;
+					if( parseJobId( true, id, err ) < 0 ) return MakeError( idValue, kInvalidParams, err );
+					std::string error;
+					const bool cancelled = jobs.Cancel( id, error );
+					RenderJobInfo j;
+					const bool found = jobs.Job( id, j );
+					JsonValue r = JsonValue::MakeObject();
+					r.set( "cancelled", JsonValue::MakeBool( cancelled ) );
+					r.set( "found", JsonValue::MakeBool( found ) );
+					if( found ) jobJson( j, false, r );
+					if( !cancelled ) r.set( "message", JsonValue::MakeString( error ) );
+					return MakeSuccess( idValue, r );
 				}
 
 				//--------------------------------------------------------------

@@ -530,6 +530,20 @@ namespace RISE
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
 			std::string& error ) = 0;
+
+		//! Doc 92 S11: the identity simulation caches resolve against -- the
+		//! scene file whose path keys the default cache directory and the
+		//! directory a relative `cache` joins (LoadAsciiSceneViaCst sets both
+		//! from the loaded file).  Empty strings when none.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual void GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const = 0;
+
+		//! Doc 92 S11: PIN that identity before a load, so LoadAsciiSceneViaCst
+		//! keeps it instead of deriving it from the file it reads.  The render-
+		//! job worker loads a snapshot from its private job directory but must
+		//! resolve caches exactly as the original scene's Job did.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory ) = 0;
 	};
 
 

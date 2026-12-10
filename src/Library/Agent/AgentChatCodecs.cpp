@@ -2401,7 +2401,11 @@ namespace RISE
 				      // than assumed: this predicate keys on the VERB plus a
 				      // non-empty png_base64, and AgentRpc.cpp's render handler
 				      // writes the composite into exactly that field.
-				      && call.name != "imagine_scene" )
+				      && call.name != "imagine_scene"
+				      // Doc 92 S11: a finished render job's status / wait
+				      // result carries its downscaled PREVIEW (<=512 px) under
+				      // the same field name -- never the full-resolution file.
+				      && call.name != "render_job_status" && call.name != "render_job_wait" )
 				    || !result.isObject() ) return false;
 				const JsonValue* b64 = result.find( "png_base64" );
 				if( !b64 || !b64->isString() || b64->asString().empty() ) return false;

@@ -464,6 +464,7 @@ namespace RISE
 		std::map<std::string, SimulatedGeometryRecord>	simulatedGeometries;	// by geometry name
 		std::string									simulationSceneDirectory;
 		std::string									simulationSceneFile;	// set by LoadAsciiSceneViaCst: identity of the default cache directory
+		bool										simulationSceneIdentityPinned = false;	// doc 92 S11: the load keeps the two above
 		std::unique_ptr<Simulation::SceneSimulationGraph>	simulationGraph;
 		bool ResolveSimulationCache( const std::string& name, const std::string& authored,
 			std::filesystem::path& dir, std::string& error ) const;
@@ -617,6 +618,9 @@ namespace RISE
 		// Simulation M4: simulations declared by the scene (see IJob::AddSimulation).
 		bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
 			std::string& error );
+		// Doc 92 S11 (IJobPriv): read / pin the simulation-cache identity.
+		void GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
+		void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory );
 		//! The declared simulations, resolved (declaration order).
 		std::vector<Simulation::SceneSimulationSpec> SimulationSpecs() const;
 		//! Every simulation configured against the scene, upstream first (the

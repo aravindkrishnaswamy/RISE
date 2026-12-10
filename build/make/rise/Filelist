@@ -58,6 +58,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Agent/InMemoryRasterizerOutput.cpp	\
 	$(PATHLIBRARY)Agent/ProjectRootJail.cpp		\
 	$(PATHLIBRARY)Agent/AgentSceneLifecycle.cpp	\
+	$(PATHLIBRARY)Agent/RenderJobManager.cpp	\
 	$(PATHLIBRARY)Agent/Json.cpp				\
 	$(PATHLIBRARY)Agent/SchemaGen.cpp			\
 	$(PATHLIBRARY)Cst/Cst.cpp					\

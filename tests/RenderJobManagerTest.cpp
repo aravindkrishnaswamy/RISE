@@ -1,0 +1,845 @@
+//////////////////////////////////////////////////////////////////////
+//
+//  RenderJobManagerTest.cpp - doc 92 S11: production render jobs
+//    (src/Library/Agent/RenderJobManager.h) and the render_job_* MCP
+//    verbs.
+//
+//    The test binary is its own worker: `--render-job-worker <job.json>`
+//    runs RunRenderJobWorker exactly as `rise --render-job` does, and
+//    `--render-job-worker-delay <ms> <job.json>` sleeps first, so a test
+//    can plant something at the delivery target while the job runs.
+//
+//    Covered: the snapshot rewrite (every output-path parameter moved into
+//    the job directory, a simulation cache kept, fail-closed re-check);
+//    the start/status/wait/cancel lifecycle; delivery under
+//    <root>/rendered/ by O_EXCL that never overwrites, and refuses a
+//    symlink, a hard link or a symlinked rendered/ planted mid-job; an
+//    authored pattern outside the root writing nothing there; cancel,
+//    manager destruction (app quit) and owner death each leaving no
+//    process behind; the S9 requester hooks; the queue cap; a scene-
+//    relative texture resolving from the original directory; through
+//    AgentMcpAdapter: GuiReview hiding, the wait cap, the downscaled
+//    preview image block within the wire budget, the incomplete-
+//    simulation refusal, Read refusal, no-root refusal, and mean-
+//    luminance parity with an in-process render.
+//
+//  Run from the repository root with RISE_MEDIA_PATH set.
+//
+//  Author: Aravind Krishnaswamy
+//  Tabs: 4
+//
+//  License Information: Please see the attached LICENSE.TXT file
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "../src/Library/Agent/RenderJobManager.h"
+#include "../src/Library/Agent/AgentSession.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/Json.h"
+#include "../src/Library/Agent/Base64.h"
+#include "../src/Library/Simulation/SimulationProcess.h"
+#include "TestTempDir.h"
+
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace RISE;
+using namespace RISE::Agent;
+namespace fs = std::filesystem;
+using Clock = std::chrono::steady_clock;
+
+static int passCount = 0;
+static int failCount = 0;
+
+static void Check( bool cond, const std::string& name, const std::string& detail = std::string() )
+{
+	if( cond ) { ++passCount; std::cout << "  PASS: " << name << std::endl; }
+	else {
+		++failCount;
+		std::cout << "  FAIL: " << name << ( detail.empty() ? std::string() : "  [" + detail + "]" ) << std::endl;
+	}
+}
+
+static std::string Slurp( const fs::path& p )
+{
+	std::ifstream in( p, std::ios::binary );
+	return std::string( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+}
+
+static void Spit( const fs::path& p, const std::string& s )
+{
+	std::ofstream out( p, std::ios::binary | std::ios::trunc );
+	out << s;
+}
+
+static std::size_t CountEntries( const fs::path& dir )
+{
+	std::error_code ec;
+	std::size_t n = 0;
+	for( fs::directory_iterator it( dir, ec ), end; !ec && it != end; it.increment( ec ) ) ++n;
+	return n;
+}
+
+//! No process `pid` at all (ESRCH) -- not merely "not the one we started".
+static bool ProcessGone( std::uint64_t pid )
+{
+	if( pid == 0 ) return true;
+	return ::kill( static_cast<pid_t>( pid ), 0 ) != 0 && errno == ESRCH;
+}
+
+static bool WaitGone( std::uint64_t pid, int ms )
+{
+	for( int i = 0; i < ms / 20; ++i ) {
+		if( ProcessGone( pid ) ) return true;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+	}
+	return ProcessGone( pid );
+}
+
+//! `ps -p <pid>` lists nothing (the orphan check the brief asks for).
+static bool PsShowsNothing( std::uint64_t pid )
+{
+	const std::string cmd = "ps -p " + std::to_string( pid ) + " -o pid= >/dev/null 2>&1";
+	return std::system( cmd.c_str() ) != 0;
+}
+
+static fs::path g_self, g_scratch, g_jobs;
+static std::string g_shapes;   // scenes/Tests/Geometry/shapes.RISEscene
+
+//! A fresh project directory holding shapes.RISEscene.
+static fs::path MakeProject( const std::string& name, const std::string& sceneText = std::string() )
+{
+	const fs::path dir = g_scratch / name;
+	std::error_code ec;
+	fs::remove_all( dir, ec );
+	fs::create_directories( dir, ec );
+	Spit( dir / "shapes.RISEscene", sceneText.empty() ? g_shapes : sceneText );
+	return dir;
+}
+
+static RenderJobRequest MakeRequest( const fs::path& proj, unsigned w = 64, unsigned h = 64, unsigned spp = 4 )
+{
+	RenderJobRequest r;
+	r.sceneText = Slurp( proj / "shapes.RISEscene" );
+	r.sceneFile = ( proj / "shapes.RISEscene" ).string();
+	r.sceneDirectory = proj.string();
+	r.projectRoot = proj.string();
+	r.requester = "test";
+	r.width = w;
+	r.height = h;
+	r.samples = spp;
+	return r;
+}
+
+static RenderJobManagerSettings Settings( unsigned delayMs = 0 )
+{
+	RenderJobManagerSettings s;
+	if( delayMs ) s.workerCommand = { g_self.string(), "--render-job-worker-delay", std::to_string( delayMs ) };
+	else s.workerCommand = { g_self.string(), "--render-job-worker" };
+	s.jobsDirectory = g_jobs;
+	s.pollMilliseconds = 30;
+	return s;
+}
+
+static std::string Replace( std::string s, const std::string& from, const std::string& to )
+{
+	const std::size_t at = s.find( from );
+	if( at != std::string::npos ) s.replace( at, from.size(), to );
+	return s;
+}
+
+//------------------------------------------------------------------
+// 1. The snapshot rewrite.
+//------------------------------------------------------------------
+static void TestRewrite()
+{
+	std::printf( "[1] snapshot rewrite\n" );
+	const std::string job = ( g_scratch / "rwjob" ).string();
+	RenderJobRewrite rw;
+	rw.jobDirectory = job;
+	rw.outputBase = job + "/out/render";
+	rw.checkpointBase = job + "/ckpt/render";
+	rw.format = "exr";
+	rw.width = 320;
+	rw.height = 200;
+	rw.samples = 64;
+	const std::string scene =
+		"RISE ASCII SCENE 7\n"
+		"pathtracing_pel_rasterizer\n{\n\tsamples 4\n}\n"
+		"hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix /outside/hs\n\tcheckpoint_prefix /outside/ck\n\toutput_prefix /outside/hs2\n}\n"
+		"file_rasterizeroutput\n{\n\tpattern /outside/evil\n\ttype PNG\n\tbpp 8\n\texposure 1.5\n}\n"
+		"file_rasterizeroutput\n{\n\tpattern rendered/second\n\ttype EXR\n\texr_compression zip\n\tcolor_space sRGB\n}\n"
+		"film\n{\n\twidth 800\n\theight 600\n}\n"
+		"pinhole_camera\n{\n\tlocation 0 0 5\n\tlookat 0 0 0\n}\n"
+		"simulation_cache\n{\n\tname s\n\tcache /keep/this/cache\n}\n";
+	std::string out, error;
+	RenderJobRewriteReport report;
+	const bool ok = RewriteRenderJobSnapshot( scene, rw, out, report, error );
+	Check( ok, "rewrite succeeds", error );
+	std::size_t outputs = 0;
+	for( std::size_t at = out.find( "file_rasterizeroutput" ); at != std::string::npos; at = out.find( "file_rasterizeroutput", at + 1 ) ) ++outputs;
+	Check( outputs == 1, "exactly one file_rasterizeroutput remains", std::to_string( outputs ) );
+	Check( out.find( "pattern " + rw.outputBase + "\n" ) != std::string::npos, "its pattern is the absolute job-dir base" );
+	Check( out.find( "/outside/" ) == std::string::npos, "no authored outside write location survives" );
+	Check( out.find( "rendered/second" ) == std::string::npos, "the second authored output is gone" );
+	Check( out.find( "output_prefix " + rw.outputBase ) != std::string::npos &&
+	       out.find( "checkpoint_prefix " + rw.checkpointBase ) != std::string::npos,
+	       "both hyperspectral prefixes (every occurrence) point into the job dir" );
+	Check( out.find( "cache /keep/this/cache" ) != std::string::npos, "a simulation cache is kept (read, resolved as the original)" );
+	Check( out.find( "type EXR" ) != std::string::npos && out.find( "exr_compression zip" ) != std::string::npos,
+	       "the EXR output carries the same-type output's knobs" );
+	Check( out.find( "color_space Rec709RGB_Linear" ) != std::string::npos && out.find( "color_space sRGB" ) == std::string::npos,
+	       "an EXR job is written linear (the sRGB default is overridden)" );
+	Check( out.find( "width 320" ) != std::string::npos && out.find( "height 200" ) != std::string::npos &&
+	       report.width == 320 && report.height == 200, "the film is resized" );
+	Check( out.find( "samples 64" ) != std::string::npos && out.find( "samples 4\n" ) == std::string::npos && report.samplesApplied,
+	       "the rasterizer's samples are set" );
+	// Every flagged value is inside the job dir (but the cache).
+	for( const OutputPathValue& v : CollectOutputPathValuesInText( out ) ) {
+		if( v.param == "cache" ) continue;
+		Check( PathIsWithin( v.value, job ), "flagged " + v.keyword + "." + v.param + " is inside the job dir", v.value );
+	}
+
+	// No film: one is inserted before the camera.
+	{
+		const std::string noFilm = "RISE ASCII SCENE 7\npathtracing_pel_rasterizer\n{\n\tsamples 4\n}\npinhole_camera\n{\n\tlocation 0 0 5\n\tlookat 0 0 0\n}\n";
+		std::string o;
+		RenderJobRewriteReport r;
+		rw.format = "png";
+		Check( RewriteRenderJobSnapshot( noFilm, rw, o, r, error ), "a scene with no film rewrites", error );
+		const std::size_t film = o.find( "film\n{\n\twidth 320" ), cam = o.find( "pinhole_camera" );
+		Check( film != std::string::npos && cam != std::string::npos && film < cam, "a film chunk is inserted before the camera" );
+		Check( o.find( "color_space Rec709RGB_Linear" ) == std::string::npos, "a PNG job keeps the LDR default colour space" );
+	}
+	// Refusals.
+	{
+		std::string o;
+		RenderJobRewriteReport r;
+		RenderJobRewrite bad = rw;
+		bad.width = bad.height = 0;
+		const std::string huge = "RISE ASCII SCENE 7\nfilm\n{\n\twidth 9000\n\theight 100\n}\n";
+		Check( !RewriteRenderJobSnapshot( huge, bad, o, r, error ), "an authored film over 8192 with no size is refused", error );
+		RenderJobRewrite spaced = rw;
+		spaced.jobDirectory = "/tmp/has space/job";
+		spaced.outputBase = spaced.jobDirectory + "/out/render";
+		spaced.checkpointBase = spaced.jobDirectory + "/ckpt/render";
+		Check( !RewriteRenderJobSnapshot( scene, spaced, o, r, error ), "a job dir that cannot be one scene token is refused", error );
+		RenderJobRewrite fmt = rw;
+		fmt.format = "gif";
+		Check( !RewriteRenderJobSnapshot( scene, fmt, o, r, error ), "an unknown format is refused" );
+		RenderJobRewrite big = rw;
+		big.samples = kRenderJobMaxSamples + 1;
+		Check( !RewriteRenderJobSnapshot( scene, big, o, r, error ), "samples over the maximum are refused" );
+	}
+}
+
+//------------------------------------------------------------------
+// 2. Lifecycle, delivery, and an outside pattern writing nothing.
+//------------------------------------------------------------------
+static void TestLifecycle()
+{
+	std::printf( "[2] start/status/wait lifecycle, delivery, outside pattern\n" );
+	const fs::path outside = g_scratch / "outside2";
+	std::error_code ec;
+	fs::create_directories( outside, ec );
+	// The authored pattern points OUTSIDE the root.
+	const fs::path proj = MakeProject( "life",
+		Replace( g_shapes, "pattern\t\t\t\trendered/shapes", "pattern\t\t\t\t" + ( outside / "evil" ).string() ) );
+	Check( Slurp( proj / "shapes.RISEscene" ).find( ( outside / "evil" ).string() ) != std::string::npos,
+	       "fixture: the scene's pattern names a location outside the root" );
+	RenderJobManager m( Settings( 800 ) );   // the worker idles 0.8 s, so the running state can be inspected
+	std::string id, error;
+	const bool started = m.Start( MakeRequest( proj ), id, error );
+	Check( started && id.rfind( "rj-", 0 ) == 0, "Start returns a job id", error );
+	RenderJobInfo j;
+	Check( m.Job( id, j ) && ( j.state == RenderJobState::Running || j.state == RenderJobState::Queued ),
+	       "a fresh job is queued or running", RenderJobStateName( j.state ) );
+	Check( m.ActiveCount() == 1, "it is active" );
+	const fs::path jobDir = g_jobs / id;
+	Check( fs::is_directory( jobDir ) || j.state != RenderJobState::Running, "its private job dir exists while it runs" );
+	if( fs::is_directory( jobDir ) ) {
+		struct stat st;
+		Check( ::lstat( jobDir.c_str(), &st ) == 0 && ( st.st_mode & 077 ) == 0, "the job dir is owner-only (0700)" );
+		const std::string snap = Slurp( jobDir / "scene.RISEscene" );
+		Check( snap.find( ( outside / "evil" ).string() ) == std::string::npos && snap.find( "pattern " + jobDir.string() + "/out/render" ) != std::string::npos,
+		       "the snapshot's pattern was rewritten into the job dir" );
+		const std::string jj = Slurp( jobDir / "job.json" );
+		Check( jj.find( "\"sceneDirectory\":\"" + proj.string() + "\"" ) != std::string::npos, "job.json carries the original scene dir" );
+	}
+	const bool done = m.Wait( id, 60000, j );
+	Check( done && j.state == RenderJobState::Finished, "the job finishes", RenderJobStateName( j.state ) + std::string( " " ) + j.error );
+	Check( j.outputs.size() >= 1 && j.outputs[0] == j.plannedOutput && j.plannedOutput.rfind( "rendered/shapes-" + id, 0 ) == 0,
+	       "the primary output is rendered/<scene>-<id>.png", j.plannedOutput );
+	for( const std::string& o : j.outputs ) Check( fs::is_regular_file( proj / o ) && fs::file_size( proj / o ) > 0, "delivered " + o );
+	Check( CountEntries( outside ) == 0, "nothing was written at the authored outside pattern" );
+	Check( !fs::exists( jobDir ), "the job dir is deleted on the terminal state" );
+	Check( j.previewWidth == 64 && j.previewHeight == 64 && j.previewPng.size() > 8 && j.previewPng.compare( 1, 3, "PNG" ) == 0,
+	       "a PNG preview of the frame (64 px <= 512) is kept" );
+	Check( j.haveMean && j.meanLinear[0] > 0, "the worker reports the linear mean" );
+	Check( j.progress == 1 && ProcessGone( j.pid ), "progress 1 and the worker is gone" );
+	Check( m.ActiveCount() == 0, "nothing active afterwards" );
+	std::string ce;
+	Check( !m.Cancel( id, ce ), "a finished job cannot be cancelled" );
+	Check( !m.Job( "rj-nope", j ), "an unknown id is not found" );
+}
+
+//------------------------------------------------------------------
+// 3. Delivery is O_EXCL: early refusal, and mid-job plants refused.
+//------------------------------------------------------------------
+static void TestDeliveryRefusals()
+{
+	std::printf( "[3] O_EXCL delivery: never overwrites; symlink / hard link / symlinked rendered refused\n" );
+	const fs::path outside = g_scratch / "outside3";
+	std::error_code ec;
+	fs::create_directories( outside, ec );
+	const fs::path proj = MakeProject( "excl" );
+	fs::create_directories( proj / "rendered", ec );
+
+	// Early: an existing target refuses the start.
+	Spit( proj / "rendered" / "final.png", "user data" );
+	{
+		RenderJobManager m( Settings() );
+		RenderJobRequest r = MakeRequest( proj );
+		r.output = "final.png";
+		std::string id, error;
+		Check( !m.Start( r, id, error ), "an existing rendered/final.png refuses the start", error );
+		Check( Slurp( proj / "rendered" / "final.png" ) == "user data", "the existing file is untouched" );
+		r.output = "../escape.png";
+		Check( !m.Start( r, id, error ), "an output with `..` is refused", error );
+		r.output = "final.exr";
+		r.format = "png";
+		Check( !m.Start( r, id, error ), "an output whose extension contradicts the format is refused", error );
+	}
+
+	RenderJobManager m( Settings( 1500 ) );
+	auto plantAndRun = [&]( const std::string& output, const std::function<void()>& plant, RenderJobInfo& j ) {
+		RenderJobRequest r = MakeRequest( proj );
+		r.output = output;
+		std::string id, error;
+		if( !m.Start( r, id, error ) ) { Check( false, "start " + output, error ); return false; }
+		plant();
+		m.Wait( id, 60000, j );
+		return true;
+	};
+	RenderJobInfo j;
+	// A regular file planted while the job runs: never overwritten.
+	if( plantAndRun( "late.png", [&] { Spit( proj / "rendered" / "late.png", "keep" ); }, j ) ) {
+		Check( j.state == RenderJobState::Failed && j.error.find( "late.png" ) != std::string::npos,
+		       "a file planted at the target mid-job fails the delivery", j.error );
+		Check( Slurp( proj / "rendered" / "late.png" ) == "keep", "the planted file is never overwritten" );
+		Check( j.outputs.empty(), "nothing is reported delivered" );
+	}
+	// A symlink to an outside (missing) file.
+	if( plantAndRun( "sym.png", [&] { fs::create_symlink( outside / "victim.png", proj / "rendered" / "sym.png" ); }, j ) ) {
+		Check( j.state == RenderJobState::Failed, "a symlink planted at the target is refused", j.error );
+		Check( !fs::exists( outside / "victim.png" ), "nothing is written through the symlink" );
+	}
+	// A symlink to an outside EXISTING file.
+	Spit( outside / "victim2.png", "outside data" );
+	if( plantAndRun( "sym2.png", [&] { fs::create_symlink( outside / "victim2.png", proj / "rendered" / "sym2.png" ); }, j ) ) {
+		Check( j.state == RenderJobState::Failed && Slurp( outside / "victim2.png" ) == "outside data",
+		       "a symlink to an existing outside file is refused, the file untouched", j.error );
+	}
+	// A hard link to an outside file.
+	Spit( outside / "hl_victim.png", "orig" );
+	if( plantAndRun( "hl.png", [&] { fs::create_hard_link( outside / "hl_victim.png", proj / "rendered" / "hl.png" ); }, j ) ) {
+		Check( j.state == RenderJobState::Failed && Slurp( outside / "hl_victim.png" ) == "orig",
+		       "a hard link planted at the target is refused, the linked file untouched", j.error );
+	}
+	// rendered/ itself swapped for a symlink to an outside directory.
+	{
+		const fs::path proj2 = MakeProject( "excl2" );
+		fs::create_directories( outside / "rdir", ec );
+		RenderJobRequest r = MakeRequest( proj2 );
+		std::string id, error;
+		if( m.Start( r, id, error ) ) {
+			fs::create_symlink( outside / "rdir", proj2 / "rendered" );
+			m.Wait( id, 60000, j );
+			Check( j.state == RenderJobState::Failed, "a symlinked rendered/ is refused at delivery", j.error );
+			Check( CountEntries( outside / "rdir" ) == 0, "nothing lands in the symlink's target" );
+		} else Check( false, "start for the symlinked rendered/ case", error );
+	}
+	Check( CountEntries( g_jobs ) == 0, "every refused job's directory was removed" );
+}
+
+//------------------------------------------------------------------
+// 4. Cancel, app quit and owner death leave no process.
+//------------------------------------------------------------------
+static bool WaitRunning( RenderJobManager& m, const std::string& id, RenderJobInfo& j )
+{
+	for( int i = 0; i < 500; ++i ) {
+		if( m.Job( id, j ) && j.state == RenderJobState::Running && j.pid != 0 && j.progress >= 0 ) {
+			// Give the worker time to load (so the kill hits a render).
+			std::this_thread::sleep_for( std::chrono::milliseconds( 300 ) );
+			return true;
+		}
+		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+	}
+	return false;
+}
+
+static void TestCancelAndOrphans()
+{
+	std::printf( "[4] cancel kills the worker; destruction (app quit) and owner death leave no orphan\n" );
+	const fs::path proj = MakeProject( "cancel" );
+	{
+		RenderJobManager m( Settings() );
+		std::string id, error;
+		Check( m.Start( MakeRequest( proj, 512, 512, 16384 ), id, error ), "a long job starts", error );
+		RenderJobInfo j;
+		Check( WaitRunning( m, id, j ), "it is running with a pid" );
+		const std::uint64_t pid = j.pid;
+		Check( !ProcessGone( pid ), "the worker process exists" );
+		const auto t0 = Clock::now();
+		Check( m.Cancel( id, error ), "Cancel accepts it", error );
+		Check( m.Job( id, j ) && ( j.state == RenderJobState::Cancelling || j.state == RenderJobState::Cancelled ), "it is cancelling" );
+		Check( m.Wait( id, 10000, j ) && j.state == RenderJobState::Cancelled, "it ends cancelled", RenderJobStateName( j.state ) );
+		Check( std::chrono::duration<double>( Clock::now() - t0 ).count() < 5, "promptly" );
+		Check( WaitGone( pid, 2000 ) && PsShowsNothing( pid ), "the worker process is gone (ps -p lists nothing)" );
+		Check( !fs::exists( g_jobs / id ), "its directory is removed" );
+		Check( !fs::exists( proj / "rendered" ) || CountEntries( proj / "rendered" ) == 0, "a cancelled job delivers nothing" );
+		// A queued job is cancelled at once (one running job per scene).
+		std::string a, b;
+		Check( m.Start( MakeRequest( proj, 512, 512, 16384 ), a, error ) && m.Start( MakeRequest( proj, 64, 64, 4 ), b, error ),
+		       "two jobs on one scene", error );
+		Check( m.Job( b, j ) && j.state == RenderJobState::Queued, "the second waits: one running job per scene" );
+		Check( m.Cancel( b, error ) && m.Job( b, j ) && j.state == RenderJobState::Cancelled && j.pid == 0, "a queued job is cancelled at once" );
+		RenderJobInfo ja;
+		Check( WaitRunning( m, a, ja ), "the first runs" );
+		Check( m.CancelAll() == 1 && m.Wait( a, 10000, ja ) && ja.state == RenderJobState::Cancelled, "CancelAll stops it" );
+		Check( WaitGone( ja.pid, 2000 ), "and its process" );
+	}
+	// App quit: the destructor kills a live worker.
+	{
+		std::uint64_t pid = 0;
+		std::string id;
+		{
+			RenderJobManager m( Settings() );
+			std::string error;
+			Check( m.Start( MakeRequest( proj, 512, 512, 16384 ), id, error ), "a long job for the quit case", error );
+			RenderJobInfo j;
+			Check( WaitRunning( m, id, j ), "running" );
+			pid = j.pid;
+		}
+		Check( WaitGone( pid, 3000 ) && PsShowsNothing( pid ), "destroying the manager (app quit) killed the worker" );
+		Check( !fs::exists( g_jobs / id ), "and removed its directory" );
+	}
+	// Owner death: a worker whose owner is gone exits on its own.
+	{
+		const fs::path dir = g_jobs / "rj-ownerdeath";
+		std::error_code ec;
+		fs::create_directories( dir / "out", ec );
+		fs::create_directories( dir / "ckpt", ec );
+		RenderJobRewrite rw;
+		rw.jobDirectory = dir.string();
+		rw.outputBase = ( dir / "out" / "render" ).string();
+		rw.checkpointBase = ( dir / "ckpt" / "render" ).string();
+		rw.format = "png";
+		rw.width = 512; rw.height = 512; rw.samples = 16384;
+		std::string snap, error;
+		RenderJobRewriteReport report;
+		Check( RewriteRenderJobSnapshot( g_shapes, rw, snap, report, error ), "owner-death fixture rewrites", error );
+		Spit( dir / "scene.RISEscene", snap );
+		// The "owner" is a short-lived child.
+		std::uint64_t owner = 0;
+		Check( Simulation::SpawnDetachedProcess( { "/bin/sleep", "1" }, dir / "owner.log", owner, error ), "spawn a short-lived owner", error );
+		const std::uint64_t stamp = Simulation::ProcessStartStamp( owner );
+		Spit( dir / "job.json", "{\"jobDir\":\"" + dir.string() + "\",\"scene\":\"" + ( dir / "scene.RISEscene" ).string() +
+			"\",\"sceneFile\":\"\",\"sceneDirectory\":\"" + proj.string() + "\",\"ownerPid\":\"" + std::to_string( owner ) +
+			"\",\"ownerStamp\":\"" + std::to_string( stamp ) + "\"}" );
+		std::uint64_t worker = 0;
+		Check( Simulation::SpawnDetachedProcess( { g_self.string(), "--render-job-worker", ( dir / "job.json" ).string() },
+			dir / "worker.log", worker, error ), "spawn a worker owned by it", error );
+		int code = -1;
+		bool notChild = false;
+		for( int i = 0; i < 300 && !Simulation::ReapChildProcess( owner, code, notChild ); ++i )
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		Check( !ProcessGone( worker ), "the worker outlives a live owner" );
+		int wcode = -1;
+		bool reaped = false;
+		for( int i = 0; i < 250 && !reaped; ++i ) {
+			reaped = Simulation::ReapChildProcess( worker, wcode, notChild );
+			if( !reaped ) std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+		Check( reaped && wcode == 3, "the worker exits (code 3) once its owner is gone", std::to_string( wcode ) );
+		Check( PsShowsNothing( worker ), "no orphan worker remains" );
+		RenderJobManager sweeper( Settings() );
+		Check( sweeper.SweepStaleDirectories() >= 1 && !fs::exists( dir ), "a dead owner's directory is swept" );
+	}
+}
+
+//------------------------------------------------------------------
+// 5. S9 hooks, the cap, and the scene directory.
+//------------------------------------------------------------------
+static void TestHooksCapAndSceneDir()
+{
+	std::printf( "[5] requester hooks (S9), the queue cap, scene-relative media\n" );
+	{
+		RenderJobManager m( Settings() );
+		const fs::path p1 = MakeProject( "hook1" ), p2 = MakeProject( "hook2" );
+		RenderJobRequest r1 = MakeRequest( p1, 512, 512, 16384 ), r2 = MakeRequest( p2, 512, 512, 16384 );
+		r1.requester = "harness:claude-code#1";
+		r2.requester = "harness:codex#2";
+		std::string a, b, error;
+		Check( m.Start( r1, a, error ) && m.Start( r2, b, error ), "two harness jobs on two scenes", error );
+		RenderJobInfo ja, jb;
+		Check( WaitRunning( m, a, ja ) && WaitRunning( m, b, jb ), "both run (one per scene, not one overall)" );
+		Check( m.CancelByRequester( "harness:claude-code#1" ) == 1, "CancelByRequester stops exactly that session's job" );
+		Check( m.Job( b, jb ) && jb.state == RenderJobState::Running, "the other session's job keeps running" );
+		Check( m.CancelByRequesterPrefix( "harness:" ) == 1, "CancelByRequesterPrefix(\"harness:\") stops the rest (Revoke)" );
+		Check( m.Wait( a, 10000, ja ) && m.Wait( b, 10000, jb ) && ja.state == RenderJobState::Cancelled && jb.state == RenderJobState::Cancelled,
+		       "both end cancelled" );
+		Check( WaitGone( ja.pid, 2000 ) && WaitGone( jb.pid, 2000 ), "no worker left" );
+	}
+	{
+		RenderJobManager m( Settings( 4000 ) );
+		std::vector<std::string> ids;
+		std::string error;
+		for( int i = 0; i < 4; ++i ) {
+			std::string id;
+			RenderJobRequest r = MakeRequest( MakeProject( "cap" + std::to_string( i ) ) );
+			if( m.Start( r, id, error ) ) ids.push_back( id );
+		}
+		Check( ids.size() == 4, "four jobs are accepted", error );
+		std::string id;
+		Check( !m.Start( MakeRequest( MakeProject( "cap4" ) ), id, error ) && error.find( "4" ) != std::string::npos,
+		       "a fifth is refused (cap 4)", error );
+		Check( m.CancelAll() == 4, "CancelAll cancels the four" );
+		for( const std::string& x : ids ) { RenderJobInfo j; m.Wait( x, 10000, j ); Check( j.state == RenderJobState::Cancelled, "cap job cancelled" ); }
+	}
+	// A texture named relative to the scene resolves from the ORIGINAL
+	// directory (it is in neither the cwd nor RISE_MEDIA_PATH).
+	{
+		// Every material's reflectance becomes the texture, so whether it
+		// loaded shows in the image (a missing PNG is a 0x0, black painter).
+		std::string withTexture;
+		{
+			std::istringstream lines( g_shapes );
+			std::string line;
+			bool painted = false;
+			while( std::getline( lines, line ) ) {
+				if( !painted && line == "lambertian_material" ) {
+					withTexture += "png_painter\n{\n\tname rj_tex\n\tfile rjtex_only_here.png\n}\n\n";
+					painted = true;
+				}
+				withTexture += ( line.find( "reflectance" ) != std::string::npos ? std::string( "\treflectance\t\t\trj_tex" ) : line ) + "\n";
+			}
+		}
+		RenderJobManager m( Settings() );
+		const fs::path good = MakeProject( "tex_ok", withTexture );
+		std::error_code ec;
+		fs::copy_file( "textures/cel.png", good / "rjtex_only_here.png", ec );
+		Check( !ec && !fs::exists( "rjtex_only_here.png" ), "fixture: the texture lives only in the project dir" );
+		std::string id, error;
+		RenderJobInfo j;
+		Check( m.Start( MakeRequest( good, 64, 64, 16 ), id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Finished,
+		       "the textured scene renders", error + j.error );
+		const double withTex = j.meanLinear[0] + j.meanLinear[1] + j.meanLinear[2];
+		const fs::path bad = MakeProject( "tex_missing", withTexture );
+		Check( m.Start( MakeRequest( bad, 64, 64, 16 ), id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Finished,
+		       "control: the same scene without the texture file renders", error + j.error );
+		const double without = j.meanLinear[0] + j.meanLinear[1] + j.meanLinear[2];
+		Check( withTex > 0.001 && withTex > 3 * without,
+		       "a scene-relative texture resolves from the original scene dir (textured objects lit, the control dark)",
+		       std::to_string( withTex ) + " vs " + std::to_string( without ) );
+	}
+	// No project root.
+	{
+		RenderJobManager m( Settings() );
+		RenderJobRequest r = MakeRequest( MakeProject( "noroot" ) );
+		r.projectRoot.clear();
+		std::string id, error;
+		Check( !m.Start( r, id, error ) && error.find( "save" ) != std::string::npos, "no project root: refused, save first", error );
+	}
+}
+
+//------------------------------------------------------------------
+// 6. Through the MCP adapter.
+//------------------------------------------------------------------
+static int g_id = 1000;
+
+static JsonValue Call( AgentMcpAdapter& a, const std::string& tool, const JsonValue& args, std::string* rawLine = nullptr )
+{
+	JsonValue params = JsonValue::MakeObject();
+	params.set( "name", JsonValue::MakeString( tool ) );
+	params.set( "arguments", args );
+	JsonValue r = JsonValue::MakeObject();
+	r.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
+	r.set( "id", JsonValue::MakeNumber( ++g_id ) );
+	r.set( "method", JsonValue::MakeString( "tools/call" ) );
+	r.set( "params", params );
+	const std::string line = a.HandleLine( JsonSerialize( r ) );
+	if( rawLine ) *rawLine = line;
+	JsonValue env;
+	std::string err;
+	JsonParse( line, env, err );
+	return env;
+}
+
+//! The first text block of a tools/call result, parsed.
+static JsonValue TextResult( const JsonValue& env )
+{
+	const JsonValue& content = env.get( "result" ).get( "content" );
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		if( content.at( i ).get( "type" ).asString() != "text" ) continue;
+		JsonValue v;
+		std::string err;
+		JsonParse( content.at( i ).get( "text" ).asString(), v, err );
+		return v;
+	}
+	return JsonValue();
+}
+
+static std::set<std::string> ToolNames( AgentMcpAdapter& a )
+{
+	JsonValue r = JsonValue::MakeObject();
+	r.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
+	r.set( "id", JsonValue::MakeNumber( ++g_id ) );
+	r.set( "method", JsonValue::MakeString( "tools/list" ) );
+	JsonValue env;
+	std::string err;
+	JsonParse( a.HandleLine( JsonSerialize( r ) ), env, err );
+	std::set<std::string> names;
+	const JsonValue& t = env.get( "result" ).get( "tools" );
+	for( std::size_t i = 0; i < t.size(); ++i ) names.insert( t.at( i ).get( "name" ).asString() );
+	return names;
+}
+
+static JsonValue Obj() { return JsonValue::MakeObject(); }
+
+static void TestThroughAdapter()
+{
+	std::printf( "[6] the render_job_* verbs through AgentMcpAdapter\n" );
+	static const char* const kVerbs[] = { "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" };
+
+	// Visibility per class.
+	{
+		AgentMcpAdapter review( nullptr, AgentAutonomy::Propose, McpSessionClass::GuiReview );
+		const std::set<std::string> rv = ToolNames( review );
+		for( const char* v : kVerbs ) {
+			Check( rv.count( v ) == 0, std::string( "GuiReview hides " ) + v );
+			const JsonValue env = Call( review, v, Obj() );
+			Check( env.get( "error" ).get( "code" ).asNumber() == -32601, std::string( "GuiReview: " ) + v + " answers -32601" );
+		}
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			const std::set<std::string> names = ToolNames( a );
+			for( const char* v : kVerbs )
+				Check( names.count( v ) == 1, std::string( cls == McpSessionClass::Headless ? "Headless" : "GuiFull" ) + " lists " + v );
+		}
+	}
+
+	const fs::path proj = MakeProject( "mcp" );
+	std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( ( proj / "shapes.RISEscene" ).string() );
+	Check( s != nullptr, "loaded a session on the project scene" );
+	if( !s ) return;
+	AgentMcpAdapter a( std::move( s ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	Check( a.WaitCapMs() == 25000, "Headless waits are capped at 25 s" );
+
+	// A finished job: the wait result carries the preview as an image block.
+	{
+		JsonValue args = Obj();
+		args.set( "width", JsonValue::MakeNumber( 1024 ) );
+		args.set( "height", JsonValue::MakeNumber( 512 ) );
+		args.set( "samples", JsonValue::MakeNumber( 1 ) );
+		const JsonValue st = TextResult( Call( a, "render_job_start", args ) );
+		Check( st.get( "ok" ).asBool() && st.get( "jobId" ).isString(), "render_job_start{1024x512,1 spp} ok", JsonSerialize( st ) );
+		const std::string id = st.get( "jobId" ).asString();
+		Check( st.get( "job" ).get( "snapshotHeadVersion" ).get( "revision" ).asNumber() >= 1, "the job names its snapshot head version" );
+		std::string line;
+		JsonValue env;
+		for( int i = 0; i < 20; ++i ) {
+			JsonValue w = Obj();
+			w.set( "jobId", JsonValue::MakeString( id ) );
+			w.set( "timeoutMs", JsonValue::MakeNumber( 25000 ) );
+			env = Call( a, "render_job_wait", w, &line );
+			if( TextResult( env ).get( "completed" ).asBool() ) break;
+		}
+		const JsonValue res = TextResult( env );
+		Check( res.get( "completed" ).asBool() && res.get( "job" ).get( "state" ).asString() == "finished", "render_job_wait completes finished",
+		       JsonSerialize( res ) );
+		const JsonValue& content = env.get( "result" ).get( "content" );
+		std::string b64, text;
+		for( std::size_t i = 0; i < content.size(); ++i ) {
+			if( content.at( i ).get( "type" ).asString() == "image" ) b64 = content.at( i ).get( "data" ).asString();
+			if( content.at( i ).get( "type" ).asString() == "text" ) text = content.at( i ).get( "text" ).asString();
+		}
+		std::vector<unsigned char> png;
+		Check( !b64.empty() && Base64Decode( b64, png ) && png.size() > 24, "the result carries an image block" );
+		if( png.size() > 24 ) {
+			const unsigned w = ( unsigned( png[16] ) << 24 ) | ( unsigned( png[17] ) << 16 ) | ( unsigned( png[18] ) << 8 ) | png[19];
+			const unsigned h = ( unsigned( png[20] ) << 24 ) | ( unsigned( png[21] ) << 16 ) | ( unsigned( png[22] ) << 8 ) | png[23];
+			Check( w == 512 && h == 256, "the preview is downscaled to 512 px on the long edge (not the 1024 px file)",
+			       std::to_string( w ) + "x" + std::to_string( h ) );
+			Check( png.size() <= kRenderJobPreviewMaxBytes, "the preview fits its byte budget" );
+		}
+		Check( text.find( "<omitted: see image block>" ) != std::string::npos && text.size() < 36 * 1024,
+		       "the text block omits the base64 and is under the 36 KB wire budget", std::to_string( text.size() ) );
+		Check( line.size() < 512 * 1024, "the whole response line is bounded", std::to_string( line.size() ) );
+		const JsonValue& outs = res.get( "job" ).get( "outputs" );
+		Check( outs.size() >= 1 && fs::is_regular_file( proj / outs.at( 0 ).asString() ), "the output lands under <root>/rendered/",
+		       JsonSerialize( outs ) );
+		{
+			std::error_code eec;
+			const std::string root = res.get( "job" ).get( "root" ).asString();
+			Check( root == proj.string() || ( !root.empty() && fs::equivalent( root, proj, eec ) ), "the result names the root", root );
+		}
+		// status by id also carries it; the list form never does.
+		JsonValue q = Obj();
+		q.set( "jobId", JsonValue::MakeString( id ) );
+		const JsonValue senv = Call( a, "render_job_status", q );
+		Check( senv.get( "result" ).get( "content" ).at( 0 ).get( "type" ).asString() == "image", "render_job_status{jobId} of a finished job shows the preview" );
+		const JsonValue lenv = Call( a, "render_job_status", Obj() );
+		Check( lenv.get( "result" ).get( "content" ).size() == 1 && TextResult( lenv ).get( "jobs" ).size() >= 1, "the list form is text only" );
+	}
+
+	// The wait cap: a long job; a 60 s wait returns at the cap.
+	{
+		a.SetWaitCapMs( 400 );
+		JsonValue args = Obj();
+		args.set( "width", JsonValue::MakeNumber( 512 ) );
+		args.set( "height", JsonValue::MakeNumber( 512 ) );
+		args.set( "samples", JsonValue::MakeNumber( 16384 ) );
+		const JsonValue st = TextResult( Call( a, "render_job_start", args ) );
+		const std::string id = st.get( "jobId" ).asString();
+		Check( st.get( "ok" ).asBool(), "a long job starts over MCP" );
+		JsonValue w = Obj();
+		w.set( "jobId", JsonValue::MakeString( id ) );
+		w.set( "timeoutMs", JsonValue::MakeNumber( 60000 ) );
+		const auto t0 = Clock::now();
+		const JsonValue res = TextResult( Call( a, "render_job_wait", w ) );
+		const double secs = std::chrono::duration<double>( Clock::now() - t0 ).count();
+		Check( !res.get( "completed" ).asBool() && secs < 3.0, "render_job_wait{60000} returns at the session cap (0.4 s here)",
+		       std::to_string( secs ) );
+		a.SetWaitCapMs( 25000 );
+		RenderJobInfo j;
+		RenderJobManager::Instance().Job( id, j );
+		const JsonValue c = TextResult( Call( a, "render_job_cancel", w ) );
+		Check( c.get( "cancelled" ).asBool(), "render_job_cancel accepts it" );
+		JsonValue w2 = Obj();
+		w2.set( "jobId", JsonValue::MakeString( id ) );
+		const JsonValue done = TextResult( Call( a, "render_job_wait", w2 ) );
+		Check( done.get( "job" ).get( "state" ).asString() == "cancelled", "and it ends cancelled" );
+		Check( WaitGone( j.pid, 2000 ), "its worker is gone" );
+	}
+
+	// Parity with an in-process render (renders are rand()-seeded: compare means).
+	{
+		JsonValue args = Obj();
+		args.set( "width", JsonValue::MakeNumber( 64 ) );
+		args.set( "height", JsonValue::MakeNumber( 64 ) );
+		args.set( "samples", JsonValue::MakeNumber( 16 ) );
+		const JsonValue rr = TextResult( Call( a, "render", args ) );
+		const double inLum = 0.2126 * rr.get( "meanR" ).asNumber() + 0.7152 * rr.get( "meanG" ).asNumber() + 0.0722 * rr.get( "meanB" ).asNumber();
+		const JsonValue st = TextResult( Call( a, "render_job_start", args ) );
+		JsonValue w = Obj();
+		w.set( "jobId", JsonValue::MakeString( st.get( "jobId" ).asString() ) );
+		w.set( "timeoutMs", JsonValue::MakeNumber( 25000 ) );
+		const JsonValue res = TextResult( Call( a, "render_job_wait", w ) );
+		const JsonValue& m = res.get( "job" ).get( "meanLinear" );
+		const double jobLum = 0.2126 * m.at( 0 ).asNumber() + 0.7152 * m.at( 1 ).asNumber() + 0.0722 * m.at( 2 ).asNumber();
+		Check( inLum > 0 && std::fabs( jobLum - inLum ) <= 0.02 * inLum, "job mean luminance within 2% of an in-process render",
+		       std::to_string( jobLum ) + " vs " + std::to_string( inLum ) );
+	}
+
+	// Refusals.
+	{
+		JsonValue bad = Obj();
+		bad.set( "width", JsonValue::MakeNumber( 9000 ) );
+		bad.set( "height", JsonValue::MakeNumber( 64 ) );
+		Check( Call( a, "render_job_start", bad ).get( "result" ).get( "isError" ).asBool(), "width over 8192 is an invalid-params error" );
+		JsonValue half = Obj();
+		half.set( "width", JsonValue::MakeNumber( 64 ) );
+		Check( Call( a, "render_job_start", half ).get( "result" ).get( "isError" ).asBool(), "width without height is refused" );
+
+		// Read posture: start is refused (cancel too), status/wait are not.
+		std::unique_ptr<AgentSession> rs = AgentSession::LoadFromFile( ( proj / "shapes.RISEscene" ).string() );
+		AgentMcpAdapter ra( std::move( rs ), AgentAutonomy::Read, McpSessionClass::Headless );
+		Check( Call( ra, "render_job_start", Obj() ).get( "result" ).get( "isError" ).asBool(), "Read: render_job_start is refused" );
+		Check( !Call( ra, "render_job_status", Obj() ).get( "result" ).get( "isError" ).asBool(), "Read: render_job_status works" );
+
+		// An unarmed (InProcess) session has no project root.
+		std::unique_ptr<AgentSession> us = AgentSession::LoadFromFile( ( proj / "shapes.RISEscene" ).string() );
+		AgentMcpAdapter ua( std::move( us ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+		const JsonValue u = TextResult( Call( ua, "render_job_start", Obj() ) );
+		Check( !u.get( "ok" ).asBool( true ) && u.get( "message" ).asString().find( "save" ) != std::string::npos,
+		       "a session with no project root is refused (save first)", JsonSerialize( u ) );
+
+		// An incomplete simulation refuses the job.
+		const fs::path sim = MakeProject( "sim", g_shapes + "\nsimulation_cache\n{\n\tname rj_sim\n\tcache caches/rj_sim\n}\n" );
+		std::unique_ptr<AgentSession> ss = AgentSession::LoadFromFile( ( sim / "shapes.RISEscene" ).string() );
+		Check( ss != nullptr, "loaded a scene with an unbaked simulation" );
+		if( ss ) {
+			AgentMcpAdapter sa( std::move( ss ), AgentAutonomy::Commit, McpSessionClass::Headless );
+			const JsonValue r = TextResult( Call( sa, "render_job_start", Obj() ) );
+			Check( !r.get( "ok" ).asBool( true ) && r.get( "message" ).asString().find( "rj_sim" ) != std::string::npos &&
+			       r.get( "message" ).asString().find( "bake" ) != std::string::npos,
+			       "an incomplete simulation refuses the job", JsonSerialize( r ) );
+		}
+	}
+}
+
+int main( int argc, char** argv )
+{
+	if( argc == 3 && std::strcmp( argv[1], "--render-job-worker" ) == 0 ) return RunRenderJobWorker( argv[2] );
+	if( argc == 4 && std::strcmp( argv[1], "--render-job-worker-delay" ) == 0 ) {
+		std::this_thread::sleep_for( std::chrono::milliseconds( std::atoi( argv[2] ) ) );
+		return RunRenderJobWorker( argv[3] );
+	}
+	AgentSession::SetBuildPlanGateDefaultEnabled( false );
+	std::printf( "=== RenderJobManagerTest (doc 92 S11) ===\n" );
+	if( !std::getenv( "RISE_MEDIA_PATH" ) ) {
+		std::printf( "RISE_MEDIA_PATH is not set; run from the repository root with it set\n" );
+		return 1;
+	}
+	g_self = Simulation::CurrentExecutablePath();
+	if( g_self.empty() ) g_self = fs::absolute( argv[0] );
+	g_shapes = Slurp( "scenes/Tests/Geometry/shapes.RISEscene" );
+	if( g_shapes.empty() ) { std::printf( "cannot read scenes/Tests/Geometry/shapes.RISEscene\n" ); return 1; }
+	// Canonical (macOS /var -> /private/var): the jail resolves roots, and
+	// the job dir must be one scene token.
+	{
+		const std::string base = RISE::TestSupport::ScratchRunDir( "rise_render_jobs_", "suite" );
+		std::error_code ec;
+		fs::create_directories( base, ec );
+		g_scratch = fs::canonical( base, ec );
+	}
+	g_jobs = g_scratch / "jobs";
+	{
+		std::error_code ec;
+		fs::create_directories( g_jobs, ec );
+		fs::permissions( g_jobs, fs::perms::owner_all, fs::perm_options::replace, ec );
+	}
+	RenderJobManager::Instance().SetSettings( Settings() );
+
+	TestRewrite();
+	TestLifecycle();
+	TestDeliveryRefusals();
+	TestCancelAndOrphans();
+	TestHooksCapAndSceneDir();
+	TestThroughAdapter();
+
+	RenderJobManager::Instance().CancelAll();
+	std::printf( "=== RenderJobManagerTest: %d passed, %d failed ===\n", passCount, failCount );
+	std::error_code ec;
+	if( failCount == 0 ) fs::remove_all( g_scratch, ec );
+	return failCount == 0 ? 0 : 1;
+}

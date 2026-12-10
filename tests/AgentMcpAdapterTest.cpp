@@ -171,6 +171,7 @@ static JsonValue ParseResponse( const std::string& line, double expectId )
 static const std::set<std::string> kExpectReadOnly = {
 	"read_document", "read_schema", "read_skill", "validate", "render",
 	"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
+	"render_job_status", "render_job_wait",   // doc 92 S11
 	"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
 	"scene_inventory", "compare_to_reference", "list_proposals" };
 static const std::set<std::string> kExpectDestructive = {
@@ -408,6 +409,8 @@ int main()
 			// Simulation M5 (2026-11-23): the bake and live-simulation verbs.
 			"sim_list", "sim_status", "sim_wait", "sim_bake", "sim_cancel",
 			"sim_live_start", "sim_live_stop", "sim_seek",
+			// Doc 92 S11: production render jobs.
+			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
 			// Simulation GUI status pass (2026-11-26): cache locations, parameter schema, validated edit.
 			"sim_cache", "sim_param_get", "sim_param_set",
 			"read_image", "read_viewport", "query_object_at",
@@ -1370,7 +1373,7 @@ int main()
 	{
 		JsonValue env = ParseResponse( mcp.HandleLine( Req( 7300, "tools/list", JsonValue::MakeObject() ) ), 7300 );
 		const JsonValue& tools = env.get( "result" ).get( "tools" );
-		Check( tools.size() == 54, "S1 annotations loop covers all 54 tools" );
+		Check( tools.size() == 58, "S1 annotations loop covers all 58 tools" );
 		for( std::size_t i = 0; i < tools.size(); ++i ) {
 			const std::string name = tools.at( i ).get( "name" ).asString();
 			const JsonValue& ann = tools.at( i ).get( "annotations" );
@@ -1457,18 +1460,20 @@ int main()
 			"sim_param_get", "sim_param_set", "read_image", "read_viewport", "query_object_at",
 			"scene_inventory", "light_scene", "populate_scene", "environment_scene", "frame_scene",
 			"compare_to_reference", "list_proposals", "resolve_proposal",
-			"save_scene", "new_scene" };   // doc 92 S10: external classes only (InProcess hides them)
+			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
+			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" };   // doc 92 S11
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 56, "S3 literal tool roster has 56 names (54 + the two S10 lifecycle verbs)" );
+		Check( kAllCount == 60, "S3 literal tool roster has 60 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
 			// S9 review: GuiFull hides the 4 sim-control verbs.
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  39, 52000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  34, 52000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    39, 52000 },
-			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 31, 52000 },
+			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  43, 52000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  38, 52000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    43, 52000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 35, 52000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
 		for( const ClassCase& c : cases ) {
@@ -1570,7 +1575,8 @@ int main()
 			                       "resolve_proposal", "list_proposals", "compare_to_reference", "render_status",
 			                       "render_wait", "render_cancel", "sim_bake" } )
 				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
-			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render" } )
+			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render",
+			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
 				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
 			Check( hl.count( "render" ) && hl.at( "render" ).find( "256" ) != std::string::npos &&
 			       hl.at( "render" ).find( "tool:render" ) != std::string::npos,
@@ -1583,7 +1589,8 @@ int main()
 			const std::map<std::string, std::string> rv = listOf( McpSessionClass::GuiReview, AgentAutonomy::Propose, 9401 );
 			Check( rv.count( "list_proposals" ) == 1, "S3 GuiReview shows list_proposals" );
 			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
-			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_cancel", "resolve_proposal" } )
+			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_cancel", "resolve_proposal",
+			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
 				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );
 			for( const char* n : { "propose_patch", "insert_chunks", "remove_chunks", "set_render_anchor", "read_viewport", "sim_param_get" } )
 				Check( rv.count( n ) == 1, std::string( "S3 GuiReview keeps '" ) + n + "'" );
@@ -1630,7 +1637,7 @@ int main()
 			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
 			JsonValue env = ParseResponse( a.HandleLine( Req( 9500, "tools/list", JsonValue::MakeObject() ) ), 9500 );
 			const JsonValue& t = env.get( "result" ).get( "tools" );
-			Check( t.size() == 54, "S3 InProcess still advertises all 54 tools" );
+			Check( t.size() == 58, "S3 InProcess still advertises all 58 tools" );
 			bool longRender = false, anyPointer = false;
 			for( std::size_t i = 0; i < t.size(); ++i ) {
 				const std::string d = t.at( i ).get( "description" ).asString();
@@ -1921,7 +1928,7 @@ int main()
 
 		const std::string listResp = nohead.HandleLine( Req( 41, "tools/list", JsonValue::MakeObject() ) );
 		JsonValue listEnv = ParseResponse( listResp, 41 );
-		Check( listEnv.get( "result" ).get( "tools" ).size() == 54, "no-head tools/list still lists all 54 tools" );
+		Check( listEnv.get( "result" ).get( "tools" ).size() == 58, "no-head tools/list still lists all 58 tools" );
 
 		// A stateless tool (read_schema) works with no head.
 		{

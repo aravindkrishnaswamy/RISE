@@ -1,0 +1,1251 @@
+//////////////////////////////////////////////////////////////////////
+//
+//  RenderJobManager.cpp - doc 92 S11: out-of-process production render
+//    jobs (see RenderJobManager.h for the containment and lifecycle
+//    rules).
+//
+//  Author: Aravind Krishnaswamy
+//  Tabs: 4
+//
+//  License Information: Please see the attached LICENSE.TXT file
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "pch.h"
+#include "RenderJobManager.h"
+#include "ProjectRootJail.h"
+#include "Json.h"
+#include "InMemoryRasterizerOutput.h"
+#include "AgentLoopbackHttpServer.h"   // RandomHex (CSPRNG)
+
+#include "../Cst/Cst.h"
+#include "../Parsers/ChunkParserRegistry.h"
+#include "../Interfaces/IJobPriv.h"
+#include "../Interfaces/IRasterizer.h"
+#include "../Interfaces/ILogPriv.h"
+#include "../Interfaces/IProgressCallback.h"
+#include "../Utilities/MediaPathLocator.h"
+#include "../Simulation/SimulationProcess.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <set>
+#include <sstream>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+namespace RISE
+{
+	namespace Agent
+	{
+		namespace fs = std::filesystem;
+		using Clock = std::chrono::steady_clock;
+
+		namespace
+		{
+			bool Fail_( std::string& error, const std::string& message )
+			{
+				error = message;
+				return false;
+			}
+
+			const char* const kWorkerFlag = "--render-job";
+			const char* const kJobJson    = "job.json";
+			const char* const kStatusJson = "status.json";
+			const char* const kSceneFile  = "scene.RISEscene";
+			const char* const kPreviewPng = "preview.png";
+			const char* const kWorkerLog  = "worker.log";
+			const char* const kOwnerLock  = "owner.lock";
+			const char* const kOutDir     = "out";
+			const char* const kCkptDir    = "ckpt";
+			const char* const kOutStem    = "render";
+			const char* const kIdPrefix   = "rj-";
+			const std::size_t kJsonBudget = 64 * 1024;
+			const std::size_t kMaxTerminalJobs = 64;
+
+			//! Per format: the `file_rasterizeroutput.type`, the extension
+			//! delivered under rendered/, and whether it is a linear HDR file.
+			struct Format_ { const char* name; const char* type; const char* ext; bool hdr; };
+			const Format_ kFormats[] = {
+				{ "png", "PNG",  ".png", false },
+				{ "exr", "EXR",  ".exr", true  },
+				{ "hdr", "HDR",  ".hdr", true  },
+				{ "tif", "TIFF", ".tif", false } };
+			const Format_* FindFormat_( const std::string& f )
+			{
+				for( const Format_& x : kFormats ) if( f == x.name ) return &x;
+				return nullptr;
+			}
+			//! What the jail accepts at delivery (a TIFF encoder writes .tiff).
+			const std::vector<std::string>& DeliverableExtensions_()
+			{
+				static const std::vector<std::string> v = { ".png", ".exr", ".hdr", ".tif", ".tiff" };
+				return v;
+			}
+
+			std::string Lower_( std::string s )
+			{
+				for( char& c : s ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+				return s;
+			}
+
+			//! A path the snapshot can carry as one scene token: no whitespace
+			//! and nothing the parser would read as a comment or a brace.
+			bool IsSceneTokenSafePath_( const std::string& p )
+			{
+				if( p.empty() || p[0] != '/' ) return false;
+				for( char c : p ) {
+					const unsigned char u = static_cast<unsigned char>( c );
+					if( !( std::isalnum( u ) || c == '/' || c == '.' || c == '_' || c == '-' || c == '+' || c == '@' ) )
+						return false;
+				}
+				return true;
+			}
+
+			bool ReadSmallFile_( const fs::path& p, std::size_t budget, std::string& out )
+			{
+				out.clear();
+#ifndef _WIN32
+				const int fd = ::open( p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+				if( fd < 0 ) return false;
+				struct stat st;
+				if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) || static_cast<std::size_t>( st.st_size ) > budget ) {
+					::close( fd );
+					return false;
+				}
+				out.resize( static_cast<std::size_t>( st.st_size ) );
+				std::size_t got = 0;
+				while( got < out.size() ) {
+					const ssize_t n = ::read( fd, &out[got], out.size() - got );
+					if( n < 0 && errno == EINTR ) continue;
+					if( n <= 0 ) break;
+					got += static_cast<std::size_t>( n );
+				}
+				::close( fd );
+				out.resize( got );
+				return true;
+#else
+				std::ifstream in( p, std::ios::binary );
+				if( !in ) return false;
+				out.assign( std::istreambuf_iterator<char>( in ), std::istreambuf_iterator<char>() );
+				return out.size() <= budget;
+#endif
+			}
+
+			//! Write `bytes` to `p` atomically (temporary beside it, then
+			//! rename), owner-only.
+			bool WriteFileAtomic_( const fs::path& p, const std::string& bytes, std::string& error )
+			{
+				const fs::path tmp = p.string() + ".tmp";
+#ifndef _WIN32
+				::unlink( tmp.c_str() );
+				const int fd = ::open( tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600 );
+				if( fd < 0 ) return Fail_( error, "cannot create " + tmp.string() + ": " + std::strerror( errno ) );
+				std::size_t put = 0;
+				while( put < bytes.size() ) {
+					const ssize_t n = ::write( fd, bytes.data() + put, bytes.size() - put );
+					if( n < 0 && errno == EINTR ) continue;
+					if( n <= 0 ) { ::close( fd ); ::unlink( tmp.c_str() ); return Fail_( error, "cannot write " + tmp.string() ); }
+					put += static_cast<std::size_t>( n );
+				}
+				::close( fd );
+				if( ::rename( tmp.c_str(), p.c_str() ) != 0 ) {
+					::unlink( tmp.c_str() );
+					return Fail_( error, "cannot rename onto " + p.string() + ": " + std::strerror( errno ) );
+				}
+				return true;
+#else
+				std::ofstream out( tmp, std::ios::binary | std::ios::trunc );
+				out << bytes;
+				out.close();
+				std::error_code ec;
+				fs::rename( tmp, p, ec );
+				if( ec ) return Fail_( error, "cannot rename onto " + p.string() );
+				return true;
+#endif
+			}
+
+			//! The jobs directory must be a real directory owned by this user
+			//! with no group/other access (created 0700 when missing; an
+			//! existing looser one is refused, never chmod-ed).
+			bool EnsureJobsDirectory_( const fs::path& dir, std::string& error )
+			{
+				if( !dir.is_absolute() ) return Fail_( error, "the render-jobs directory must be absolute: " + dir.string() );
+				if( !Simulation::CreatePrivateDirectories( dir, error ) ) return false;
+#ifndef _WIN32
+				struct stat st;
+				if( ::lstat( dir.c_str(), &st ) != 0 ) return Fail_( error, "cannot stat " + dir.string() );
+				if( !S_ISDIR( st.st_mode ) ) return Fail_( error, dir.string() + " is not a directory (a symlink is refused)" );
+				if( st.st_uid != ::geteuid() ) return Fail_( error, dir.string() + " is not owned by this user" );
+				if( ( st.st_mode & 077 ) != 0 )
+					return Fail_( error, dir.string() + " is accessible to other users; make it owner-only (chmod 700)" );
+#endif
+				return true;
+			}
+
+			//! The last non-empty line of a log file (a failed worker's reason).
+			std::string LastLogLine_( const fs::path& log )
+			{
+				std::ifstream in( log, std::ios::binary );
+				if( !in ) return std::string();
+				in.seekg( 0, std::ios::end );
+				const std::streamoff size = in.tellg();
+				in.seekg( size > 4096 ? size - 4096 : 0 );
+				std::string text( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+				std::istringstream lines( text );
+				std::string line, last;
+				while( std::getline( lines, line ) ) if( !line.empty() ) last = line;
+				return last;
+			}
+
+			//==============================================================
+			// Snapshot rewrite.
+			//==============================================================
+
+			struct ChunkInfo_
+			{
+				ChunkCategory category = ChunkCategory::Painter;
+				std::set<std::string> params;                  //!< declared parameter names
+				std::map<std::string, OutputPathBase> outputs; //!< flagged parameters
+			};
+			const std::map<std::string, ChunkInfo_>& ChunkTable_()
+			{
+				static const std::map<std::string, ChunkInfo_> t = []{
+					std::map<std::string, ChunkInfo_> out;
+					for( const RISE::ChunkParserEntry& e : RISE::CreateAllChunkParsers() ) {
+						if( !e.parser ) continue;
+						const ChunkDescriptor& d = e.parser->Describe();
+						ChunkInfo_& c = out[e.keyword];
+						c.category = d.category;
+						for( const ParameterDescriptor& p : d.parameters ) {
+							c.params.insert( p.name );
+							if( p.outputPath != OutputPathBase::None ) c.outputs[p.name] = p.outputPath;
+						}
+					}
+					return out;
+				}();
+				return t;
+			}
+
+			//! The (name, value) pairs of a chunk's params, document order.
+			std::vector<std::pair<std::string, std::string>> ChunkParams_( const RISE::Cst::NodeRef& c )
+			{
+				std::vector<std::pair<std::string, std::string>> out;
+				for( const RISE::Cst::NodeRef& kid : c->kids ) {
+					if( !kid || kid->kind != RISE::Cst::NodeKind::Param ) continue;
+					std::string name, value;
+					bool first = true;
+					for( const RISE::Cst::NodeRef& tk : kid->kids ) {
+						if( !tk || tk->kind != RISE::Cst::NodeKind::Token ) continue;
+						if( first ) { name = tk->text; first = false; }
+						else { if( !value.empty() ) value += ' '; value += tk->text; }
+					}
+					if( !name.empty() ) out.push_back( std::make_pair( name, value ) );
+				}
+				return out;
+			}
+
+			//! Set EVERY occurrence of `role` on `id` (the derive keeps the last;
+			//! all of them must move), adding it when absent.
+			RISE::Cst::Document SetAllOccurrences_( const RISE::Cst::Document& doc, RISE::Cst::NodeId id,
+			                                        const std::string& role, const std::string& value )
+			{
+				const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( doc, id );
+				const int n = RISE::Cst::ParamOccurrenceCount( c, role );
+				if( n == 0 ) return RISE::Cst::DocSetOrAddParamValue( doc, id, role, 0, value );
+				RISE::Cst::Document d = doc;
+				for( int i = 0; i < n; ++i ) d = RISE::Cst::DocSetParamValue( d, id, role, i, value );
+				return d;
+			}
+		}
+
+		bool RewriteRenderJobSnapshot( const std::string& text, const RenderJobRewrite& rw,
+		                               std::string& out, RenderJobRewriteReport& report, std::string& error )
+		{
+			out.clear();
+			report = RenderJobRewriteReport();
+			const Format_* format = FindFormat_( rw.format );
+			if( !format ) return Fail_( error, "unknown format `" + rw.format + "` (png, exr, hdr or tif)" );
+			if( !IsSceneTokenSafePath_( rw.jobDirectory ) || !IsSceneTokenSafePath_( rw.outputBase ) ||
+			    !IsSceneTokenSafePath_( rw.checkpointBase ) )
+				return Fail_( error, "the render-job directory " + rw.jobDirectory +
+				                     " cannot be named in scene text (use a path without spaces or special characters)" );
+			if( !PathIsWithin( rw.outputBase, rw.jobDirectory ) || !PathIsWithin( rw.checkpointBase, rw.jobDirectory ) )
+				return Fail_( error, "internal: the output bases are not inside the job directory" );
+
+			RISE::Cst::Document doc = RISE::Cst::ParseToCst( text );
+			if( !RISE::Cst::IsNativeV7Document( doc ) )
+				return Fail_( error, "the scene is not native v7-form; it cannot be rendered as a job" );
+			const std::map<std::string, ChunkInfo_>& table = ChunkTable_();
+
+			// Pass 1: parameter edits in place (indices stay stable).
+			std::vector<RISE::Cst::NodeId> films, rasterizers;
+			const int n0 = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n0; ++i ) {
+				const RISE::Cst::NodeId id = RISE::Cst::DocNodeIdAt( doc, i );
+				const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( doc, id );
+				if( !c || c->kind != RISE::Cst::NodeKind::Chunk ) continue;
+				const auto info = table.find( c->role );
+				if( info == table.end() ) continue;   // the derive refuses unknown chunks; nothing to rewrite
+				if( info->second.category == ChunkCategory::Film ) films.push_back( id );
+				if( info->second.category == ChunkCategory::Rasterizer ) rasterizers.push_back( id );
+				for( const auto& o : info->second.outputs ) {
+					const std::string& param = o.first;
+					if( c->role == "file_rasterizeroutput" && param == "pattern" ) continue;   // replaced below
+					if( o.second == OutputPathBase::SceneDirectory && param == "cache" ) continue;   // read, resolved as the original
+					if( o.second != OutputPathBase::WorkingDirectory )
+						return Fail_( error, "`" + c->role + "." + param + "` names a write location render jobs do not know how "
+						                     "to contain; the job is refused" );
+					if( RISE::Cst::ParamOccurrenceCount( c, param ) == 0 ) continue;   // absent: no write
+					const std::string target = param == "checkpoint_prefix" ? rw.checkpointBase :
+						param == "output_prefix" ? rw.outputBase : rw.outputBase + "_" + param;
+					doc = SetAllOccurrences_( doc, id, param, target );
+					report.rewritten.push_back( c->role + "." + param );
+				}
+			}
+
+			// Film: an explicit size goes on every film chunk (or a new one).
+			unsigned int filmW = 960, filmH = 540;
+			for( const RISE::Cst::NodeId id : films ) {
+				const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( doc, id );
+				bool present = false;
+				const std::string w = RISE::Cst::ParamValueAsParsed( c, "width", &present );
+				if( present ) filmW = static_cast<unsigned int>( std::strtoul( w.c_str(), nullptr, 10 ) );
+				const std::string h = RISE::Cst::ParamValueAsParsed( c, "height", &present );
+				if( present ) filmH = static_cast<unsigned int>( std::strtoul( h.c_str(), nullptr, 10 ) );
+			}
+			const bool explicitSize = rw.width != 0 || rw.height != 0;
+			if( explicitSize ) {
+				if( rw.width < kRenderJobMinEdge || rw.height < kRenderJobMinEdge ||
+				    rw.width > kRenderJobMaxEdge || rw.height > kRenderJobMaxEdge )
+					return Fail_( error, "width and height must both be in [" + std::to_string( kRenderJobMinEdge ) + "," +
+					                     std::to_string( kRenderJobMaxEdge ) + "]" );
+				for( const RISE::Cst::NodeId id : films ) {
+					doc = SetAllOccurrences_( doc, id, "width", std::to_string( rw.width ) );
+					doc = SetAllOccurrences_( doc, id, "height", std::to_string( rw.height ) );
+				}
+				filmW = rw.width;
+				filmH = rw.height;
+			} else if( filmW < kRenderJobMinEdge || filmH < kRenderJobMinEdge || filmW > kRenderJobMaxEdge || filmH > kRenderJobMaxEdge ) {
+				return Fail_( error, "the scene's film is " + std::to_string( filmW ) + "x" + std::to_string( filmH ) +
+				                     ", outside [" + std::to_string( kRenderJobMinEdge ) + "," + std::to_string( kRenderJobMaxEdge ) +
+				                     "]; pass width and height" );
+			}
+			report.width = filmW;
+			report.height = filmH;
+
+			// Samples on every rasterizer chunk that declares them.
+			if( rw.samples != 0 ) {
+				if( rw.samples > kRenderJobMaxSamples )
+					return Fail_( error, "samples must be in [1," + std::to_string( kRenderJobMaxSamples ) + "]" );
+				for( const RISE::Cst::NodeId id : rasterizers ) {
+					const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( doc, id );
+					const ChunkInfo_& info = table.at( c->role );
+					const char* param = info.params.count( "samples" ) ? "samples" :
+						info.params.count( "samples_per_pixel" ) ? "samples_per_pixel" : nullptr;
+					if( !param ) continue;
+					doc = SetAllOccurrences_( doc, id, param, std::to_string( rw.samples ) );
+					report.samplesApplied = true;
+				}
+			}
+
+			// Pass 2: rebuild the text -- every file_rasterizeroutput replaced
+			// by exactly one, a film chunk inserted when the scene has none.
+			std::vector<std::pair<std::string, std::string>> carried;
+			bool haveSource = false, sourceMatches = false;
+			std::vector<std::string> items;
+			int firstOutputItem = -1, firstCameraItem = -1;
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( c && c->kind == RISE::Cst::NodeKind::Chunk && c->role == "file_rasterizeroutput" ) {
+					// Carry the authored look from the first output (one of the
+					// requested type, if any): exposure and tone curve always,
+					// the format-specific knobs only from a same-type output.
+					const auto params = ChunkParams_( c );
+					std::string type;
+					for( const auto& p : params ) if( p.first == "type" ) type = p.second;
+					const bool matches = type == format->type;
+					if( !haveSource || ( matches && !sourceMatches ) ) {
+						carried.clear();
+						for( const auto& p : params ) {
+							if( p.first == "pattern" || p.first == "multiple" || p.first == "type" ) continue;
+							if( !matches && p.first != "exposure" && p.first != "display_transform" ) continue;
+							carried.push_back( p );
+						}
+						haveSource = true;
+						sourceMatches = matches;
+					}
+					if( firstOutputItem < 0 ) firstOutputItem = static_cast<int>( items.size() );
+					items.push_back( std::string() );   // dropped
+					continue;
+				}
+				if( c && c->kind == RISE::Cst::NodeKind::Chunk && firstCameraItem < 0 ) {
+					const auto info = table.find( c->role );
+					if( info != table.end() && info->second.category == ChunkCategory::Camera )
+						firstCameraItem = static_cast<int>( items.size() );
+				}
+				items.push_back( c ? RISE::Cst::SerializeNode( c ) : std::string() );
+			}
+			std::string chunk = "\nfile_rasterizeroutput\n{\n\tpattern " + rw.outputBase + "\n\ttype " + format->type +
+				"\n\tmultiple FALSE\n";
+			for( const auto& p : carried ) {
+				if( format->hdr && p.first == "color_space" ) continue;
+				chunk += "\t" + p.first + " " + p.second + "\n";
+			}
+			// The file default is sRGB even for EXR (feedback: measurement
+			// scenes must set it), so a linear format says so explicitly.
+			if( format->hdr ) chunk += "\tcolor_space Rec709RGB_Linear\n";
+			chunk += "}\n";
+			const std::string film = films.empty() && explicitSize ?
+				"\nfilm\n{\n\twidth " + std::to_string( filmW ) + "\n\theight " + std::to_string( filmH ) + "\n}\n" : std::string();
+			for( int i = 0; i < static_cast<int>( items.size() ); ++i ) {
+				if( i == firstCameraItem && !film.empty() ) out += film;
+				if( i == firstOutputItem ) out += chunk;
+				out += items[i];
+			}
+			if( firstCameraItem < 0 && !film.empty() ) out += film;
+			if( firstOutputItem < 0 ) out += chunk;
+			report.rewritten.push_back( "file_rasterizeroutput.pattern" );
+
+			// The fail-closed re-check, on the text the worker will parse:
+			// exactly one file output, and every flagged value but a `cache`
+			// lands inside the job directory.
+			const RISE::Cst::Document check = RISE::Cst::ParseToCst( out );
+			if( !RISE::Cst::IsNativeV7Document( check ) )
+				return Fail_( error, "internal: the rewritten snapshot is not native v7-form" );
+			int outputs = 0;
+			const int nc = RISE::Cst::DocItemCount( check );
+			for( int i = 0; i < nc; ++i ) {
+				const RISE::Cst::NodeRef c = RISE::Cst::DocResolveNodeId( check, RISE::Cst::DocNodeIdAt( check, i ) );
+				if( c && c->kind == RISE::Cst::NodeKind::Chunk && c->role == "file_rasterizeroutput" ) ++outputs;
+			}
+			if( outputs != 1 ) return Fail_( error, "internal: the rewritten snapshot has " + std::to_string( outputs ) + " file outputs" );
+			for( const OutputPathValue& v : CollectOutputPathValues( check ) ) {
+				if( v.base == OutputPathBase::SceneDirectory && v.param == "cache" ) continue;
+				if( !IsSceneTokenSafePath_( v.value ) || v.value.find( "/../" ) != std::string::npos ||
+				    !PathIsWithin( v.value, rw.jobDirectory ) )
+					return Fail_( error, "internal: `" + v.keyword + "." + v.param + "` still names " + v.value +
+					                     ", outside the job directory; the job is refused" );
+			}
+			return true;
+		}
+
+		fs::path DefaultRenderJobsDirectory()
+		{
+			if( const char* env = std::getenv( "RISE_RENDER_JOBS_DIR" ) )
+				if( *env == '/' ) return fs::path( env );
+			// The bake state directory's parent is RISE's per-user cache folder.
+			return Simulation::DefaultBakeStateDirectory().parent_path() / "render-jobs";
+		}
+
+		//==================================================================
+		// The worker (`rise --render-job <job.json>`).
+		//==================================================================
+
+		namespace
+		{
+			class WorkerStatus_
+			{
+			public:
+				explicit WorkerStatus_( const fs::path& file ) : mFile( file ), mStart( Clock::now() ) {}
+				void Write( const std::string& state, double progress, const std::string& error = std::string(),
+				            const double* mean = nullptr )
+				{
+					JsonValue o = JsonValue::MakeObject();
+					if( mean ) {
+						JsonValue m = JsonValue::MakeArray();
+						for( int i = 0; i < 3; ++i ) m.push_back( JsonValue::MakeNumber( mean[i] ) );
+						o.set( "meanLinear", m );
+					}
+					o.set( "state", JsonValue::MakeString( state ) );
+					o.set( "progress", JsonValue::MakeNumber( progress ) );
+					o.set( "pid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
+					o.set( "wallSeconds", JsonValue::MakeNumber(
+						std::chrono::duration<double>( Clock::now() - mStart ).count() ) );
+					if( !error.empty() ) o.set( "error", JsonValue::MakeString( error ) );
+					std::string ignored;
+					WriteFileAtomic_( mFile, JsonSerialize( o ), ignored );
+				}
+			private:
+				fs::path          mFile;
+				Clock::time_point mStart;
+			};
+
+			//! Publishes render progress to status.json, at most ~4 times a second.
+			class WorkerProgress_ : public IProgressCallback
+			{
+			public:
+				explicit WorkerProgress_( WorkerStatus_& status ) : mStatus( status ), mLast( Clock::now() - std::chrono::seconds( 1 ) ) {}
+				bool Progress( const double progress, const double total ) override
+				{
+					const Clock::time_point now = Clock::now();
+					if( now - mLast >= std::chrono::milliseconds( 250 ) ) {
+						mLast = now;
+						const double f = total > 0 ? std::min( 1.0, std::max( 0.0, progress / total ) ) : 0.0;
+						mStatus.Write( "running", f );
+					}
+					return true;
+				}
+				void SetTitle( const char* ) override {}
+			private:
+				WorkerStatus_&    mStatus;
+				Clock::time_point mLast;
+			};
+		}
+
+		int RunRenderJobWorker( const std::string& jobJsonPath )
+		{
+			std::string text;
+			JsonValue job;
+			std::string perr;
+			if( !ReadSmallFile_( jobJsonPath, kJsonBudget, text ) || !JsonParse( text, job, perr ) || !job.isObject() ) {
+				std::fprintf( stderr, "rise --render-job: cannot read %s\n", jobJsonPath.c_str() );
+				return 2;
+			}
+			const fs::path jobDir = job.get( "jobDir" ).asString();
+			WorkerStatus_ status( jobDir / kStatusJson );
+			SetGlobalLogFileName( ( jobDir / "RISE_Log.txt" ).string().c_str() );   // never the caller's cwd
+
+			// The owner watchdog: this worker never outlives the manager that
+			// started it.  pid AND start stamp, so a recycled pid is "gone".
+			const std::uint64_t ownerPid   = std::strtoull( job.get( "ownerPid" ).asString().c_str(), nullptr, 10 );
+			const std::uint64_t ownerStamp = std::strtoull( job.get( "ownerStamp" ).asString().c_str(), nullptr, 10 );
+			if( ownerPid != 0 ) {
+				std::thread( [ownerPid, ownerStamp] {
+					for( ;; ) {
+						if( !Simulation::ProcessAlive( ownerPid, ownerStamp ) ) {
+							std::fprintf( stderr, "rise --render-job: the owning RISE process is gone; stopping\n" );
+							std::_Exit( 3 );
+						}
+						std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) );
+					}
+				} ).detach();
+			}
+
+			const std::string sceneFile = job.get( "sceneFile" ).asString();
+			const std::string sceneDir  = job.get( "sceneDirectory" ).asString();
+			if( const char* media = std::getenv( "RISE_MEDIA_PATH" ) ) if( *media ) GlobalMediaPathLocator().AddPath( media );
+			if( !sceneDir.empty() ) GlobalMediaPathLocator().AddPath( ( sceneDir + "/" ).c_str() );
+
+			status.Write( "running", 0 );
+			IJobPriv* pJob = nullptr;
+			RISE_CreateJobPriv( &pJob );
+			if( !pJob ) { status.Write( "failed", 0, "cannot create a Job" ); return 2; }
+			pJob->PinSimulationSceneIdentity( sceneFile.c_str(), sceneDir.c_str() );
+			const std::string scene = job.get( "scene" ).asString();
+			if( !pJob->LoadAsciiSceneAuto( scene.c_str() ) ) {
+				status.Write( "failed", 0, "the scene snapshot did not load (see the job log)" );
+				safe_release( pJob );
+				return 2;
+			}
+			InMemoryRasterizerOutput* sink = new InMemoryRasterizerOutput();
+			sink->SetDisplayTransform( 0.0, 2 /*ACES, the LDR file default*/ );
+			IRasterizer* rast = pJob->GetRasterizer();
+			if( !rast ) {
+				status.Write( "failed", 0, "the scene has no rasterizer" );
+				safe_release( sink );
+				safe_release( pJob );
+				return 2;
+			}
+			rast->AddRasterizerOutput( sink );
+			WorkerProgress_ progress( status );
+			pJob->SetProgress( &progress );
+			const bool ok = pJob->Rasterize();
+			pJob->SetProgress( nullptr );
+			if( !ok ) {
+				status.Write( "failed", 0, "the render failed (see the job log)" );
+				safe_release( sink );
+				safe_release( pJob );
+				return 2;
+			}
+			// The preview: <= kRenderJobPreviewEdge on the long edge, stepped
+			// down until it fits the byte budget.
+			if( sink->HasImage() ) {
+				unsigned int edge = kRenderJobPreviewEdge;
+				std::vector<unsigned char> png;
+				unsigned int w = 0, h = 0;
+				for( ;; ) {
+					png = sink->ToPngDownscaled( edge, w, h );
+					if( png.size() <= kRenderJobPreviewMaxBytes || edge <= 64 ) break;
+					edge = edge * 3 / 4;
+				}
+				std::string ignored;
+				if( !png.empty() && png.size() <= kRenderJobPreviewMaxBytes )
+					WriteFileAtomic_( jobDir / kPreviewPng, std::string( png.begin(), png.end() ), ignored );
+			}
+			double mean[3] = { 0, 0, 0 };
+			sink->MeanChannels( mean[0], mean[1], mean[2] );
+			status.Write( "finished", 1, std::string(), sink->HasImage() ? mean : nullptr );
+			safe_release( sink );
+			safe_release( pJob );
+			return 0;
+		}
+
+		//==================================================================
+		// The manager.
+		//==================================================================
+
+		const char* RenderJobStateName( RenderJobState state )
+		{
+			switch( state ) {
+				case RenderJobState::Queued:     return "queued";
+				case RenderJobState::Running:    return "running";
+				case RenderJobState::Cancelling: return "cancelling";
+				case RenderJobState::Finished:   return "finished";
+				case RenderJobState::Failed:     return "failed";
+				case RenderJobState::Cancelled:  return "cancelled";
+			}
+			return "failed";
+		}
+
+		bool RenderJobTerminal( RenderJobState state )
+		{
+			return state == RenderJobState::Finished || state == RenderJobState::Failed || state == RenderJobState::Cancelled;
+		}
+
+		struct RenderJobManager::Entry
+		{
+			RenderJobInfo  info;
+			std::string    sceneKey;                 //!< one running job per scene
+			std::string    outputStem;               //!< root-relative, no extension: rendered/<name>
+			std::string    outputExt;                //!< ".png" ...
+			fs::path       dir;                      //!< the private job directory ("" once removed)
+			std::unique_ptr<Simulation::AdvisoryFileLock> lock;   //!< the owner lock, held for the job's life
+			std::uint64_t  startStamp = 0;
+			bool           cancelRequested = false;
+			bool           killed = false;
+			Clock::time_point queuedAt, startedAt, interruptAt;
+		};
+
+		RenderJobManager& RenderJobManager::Instance()
+		{
+			static RenderJobManager manager;
+			return manager;
+		}
+
+		RenderJobManager::RenderJobManager() {}
+		RenderJobManager::RenderJobManager( const RenderJobManagerSettings& settings ) : settings_( settings ) {}
+
+		RenderJobManager::~RenderJobManager()
+		{
+			{
+				Lock lock( mutex_ );
+				quit_ = true;
+			}
+			wake_.notify_all();
+			if( monitor_.joinable() ) monitor_.join();
+			// App quit: no worker outlives its manager.
+			Lock lock( mutex_ );
+			for( auto& j : jobs_ ) {
+				Entry& e = *j.second;
+				if( e.info.pid != 0 && !RenderJobTerminal( e.info.state ) ) {
+					std::string ignored;
+					Simulation::KillProcess( e.info.pid, e.startStamp, ignored );
+					for( int i = 0; i < 200; ++i ) {
+						int code = 0;
+						bool notChild = false;
+						if( Simulation::ReapChildProcess( e.info.pid, code, notChild ) || notChild ) break;
+						std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+					}
+				}
+				Remove_( e );
+			}
+		}
+
+		RenderJobManagerSettings RenderJobManager::Settings() const
+		{
+			Lock lock( mutex_ );
+			return settings_;
+		}
+
+		void RenderJobManager::SetSettings( const RenderJobManagerSettings& settings )
+		{
+			{
+				Lock lock( mutex_ );
+				settings_ = settings;
+			}
+			wake_.notify_all();
+		}
+
+		fs::path RenderJobManager::JobsDirectory_() const
+		{
+			return settings_.jobsDirectory.empty() ? DefaultRenderJobsDirectory() : settings_.jobsDirectory;
+		}
+
+		bool RenderJobManager::LocateWorker( fs::path& found, std::vector<fs::path>* searched )
+		{
+			std::vector<fs::path> candidates;
+			if( const char* env = std::getenv( "RISE_RENDER_WORKER" ) ) if( *env ) candidates.push_back( env );
+			const fs::path exe = Simulation::CurrentExecutablePath();
+			if( !exe.empty() ) {
+				const fs::path d = exe.parent_path();
+				// bin/rise and a bundle's Contents/MacOS/rise sit beside the
+				// running executable; bin/tests/* is one level down.
+				candidates.push_back( d / "rise" );
+				candidates.push_back( d / ".." / "rise" );
+			}
+			for( const fs::path& c : candidates ) {
+				if( searched ) searched->push_back( c );
+				std::error_code ec;
+				if( !fs::is_regular_file( c, ec ) ) continue;
+#ifndef _WIN32
+				if( ::access( c.c_str(), X_OK ) != 0 ) continue;
+#endif
+				found = fs::weakly_canonical( c, ec );
+				if( ec ) found = c;
+				return true;
+			}
+			return false;
+		}
+
+		void RenderJobManager::Changed_()
+		{
+			changed_.notify_all();
+		}
+
+		void RenderJobManager::EnsureMonitor_( Lock& )
+		{
+			if( !monitor_.joinable() ) monitor_ = std::thread( [this] { MonitorLoop_(); } );
+		}
+
+		void RenderJobManager::MonitorLoop_()
+		{
+			Lock lock( mutex_ );
+			while( !quit_ ) {
+				Tick_( lock );
+				const unsigned int ms = std::max( 20u, settings_.pollMilliseconds );
+				wake_.wait_for( lock, std::chrono::milliseconds( ms ) );
+			}
+		}
+
+		void RenderJobManager::PollNow()
+		{
+			Lock lock( mutex_ );
+			Tick_( lock );
+		}
+
+		unsigned int RenderJobManager::ActiveCount() const
+		{
+			Lock lock( mutex_ );
+			unsigned int n = 0;
+			for( const auto& j : jobs_ ) if( !RenderJobTerminal( j.second->info.state ) ) ++n;
+			return n;
+		}
+
+		bool RenderJobManager::Start( const RenderJobRequest& request, std::string& id, std::string& error )
+		{
+#ifdef _WIN32
+			( void )request; ( void )id;
+			return Fail_( error, "render jobs are not supported on this platform" );
+#else
+			const Format_* format = FindFormat_( request.format.empty() ? std::string( "png" ) : Lower_( request.format ) );
+			std::string outputRel = request.output;
+			// `output` names the format when `format` is omitted.
+			if( !outputRel.empty() && request.format.empty() ) {
+				const std::string ext = Lower_( fs::path( outputRel ).extension().string() );
+				for( const Format_& f : kFormats ) if( ext == f.ext || ( ext == ".tiff" && std::string( f.name ) == "tif" ) ) format = &f;
+			}
+			if( !format ) return Fail_( error, "format must be png, exr, hdr or tif" );
+			if( request.projectRoot.empty() )
+				return Fail_( error, "render jobs need a saved scene: this session has no project root (save the scene first)" );
+			if( request.sceneText.empty() ) return Fail_( error, "no scene is loaded" );
+			if( ( request.width == 0 ) != ( request.height == 0 ) ) return Fail_( error, "give both width and height, or neither" );
+
+			// The delivery name: rendered/<stem><ext>, never an existing file.
+			if( outputRel.rfind( "rendered/", 0 ) != 0 ) outputRel = std::string( kOutputPathRenderedSubdir ) + "/" + outputRel;
+			const std::string newId = kIdPrefix + AgentLoopbackHttpServer::RandomHex( 8 );
+			std::string stem;
+			if( request.output.empty() ) {
+				std::string sceneStem = fs::path( request.sceneFile ).stem().string();
+				std::string clean;
+				for( char c : sceneStem ) clean += ( std::isalnum( static_cast<unsigned char>( c ) ) || c == '-' || c == '_' ) ? c : '_';
+				if( clean.empty() ) clean = "scene";
+				stem = std::string( kOutputPathRenderedSubdir ) + "/" + clean + "-" + newId;
+			} else {
+				const std::string why = ProjectRootJail::ValidateRelativePath( outputRel );
+				if( !why.empty() ) return Fail_( error, "output: " + why );
+				const fs::path p( outputRel );
+				std::string ext = Lower_( p.extension().string() );
+				if( ext == ".tiff" ) ext = ".tif";
+				if( !ext.empty() && ext != format->ext )
+					return Fail_( error, "output `" + request.output + "` does not match format " + format->name );
+				stem = ( p.parent_path() / p.stem() ).string();
+				if( stem == kOutputPathRenderedSubdir || stem.empty() ) return Fail_( error, "output needs a file name" );
+			}
+
+			std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( request.projectRoot, error );
+			if( !jail ) return Fail_( error, "the project root cannot be opened: " + error );
+			// Early refusal of an existing target (the O_EXCL copy decides at the end).
+			for( const std::string& rel : { stem + format->ext, stem + "_denoised" + format->ext } ) {
+				JailTarget t;
+				std::string why;
+				if( !jail->OpenForCreate( rel, DeliverableExtensions_(), t, why ) && why.find( "does not exist" ) == std::string::npos &&
+				    why.find( "No such file" ) == std::string::npos )
+					return Fail_( error, "output " + rel + " is refused: " + why );
+			}
+
+			Lock lock( mutex_ );
+			if( !swept_ ) {
+				swept_ = true;
+				lock.unlock();
+				SweepStaleDirectories();
+				lock.lock();
+			}
+			unsigned int active = 0;
+			for( const auto& j : jobs_ ) {
+				const Entry& e = *j.second;
+				if( RenderJobTerminal( e.info.state ) ) continue;
+				++active;
+				if( e.info.projectRoot == request.projectRoot && e.outputStem == stem )
+					return Fail_( error, "job " + e.info.id + " already delivers to " + stem + format->ext + "; pick another output" );
+			}
+			if( active >= std::max( 1u, settings_.maxActive ) )
+				return Fail_( error, std::to_string( active ) + " render jobs are already queued or running (the cap is " +
+				                     std::to_string( settings_.maxActive ) + "); wait for one or cancel it" );
+
+			// The private job directory.
+			const fs::path jobsDir = JobsDirectory_();
+			if( !EnsureJobsDirectory_( jobsDir, error ) ) return false;
+			const fs::path dir = jobsDir / newId;
+			if( ::mkdir( dir.c_str(), 0700 ) != 0 ) return Fail_( error, "cannot create " + dir.string() + ": " + std::strerror( errno ) );
+			std::unique_ptr<Entry> e( new Entry );
+			e->dir = dir;
+			auto cleanup = [&]() { std::error_code ec; fs::remove_all( dir, ec ); };
+			e->lock.reset( new Simulation::AdvisoryFileLock );
+			bool busy = false;
+			if( !e->lock->TryLock( dir / kOwnerLock, busy, error ) ) { cleanup(); return false; }
+			for( const char* sub : { kOutDir, kCkptDir } ) {
+				if( ::mkdir( ( dir / sub ).c_str(), 0700 ) != 0 ) { cleanup(); return Fail_( error, "cannot create the job's " + std::string( sub ) + " directory" ); }
+			}
+
+			RenderJobRewrite rw;
+			rw.jobDirectory   = dir.string();
+			rw.outputBase     = ( dir / kOutDir / kOutStem ).string();
+			rw.checkpointBase = ( dir / kCkptDir / kOutStem ).string();
+			rw.format  = format->name;
+			rw.width   = request.width;
+			rw.height  = request.height;
+			rw.samples = request.samples;
+			std::string snapshot;
+			RenderJobRewriteReport report;
+			if( !RewriteRenderJobSnapshot( request.sceneText, rw, snapshot, report, error ) ) { cleanup(); return false; }
+			if( !WriteFileAtomic_( dir / kSceneFile, snapshot, error ) ) { cleanup(); return false; }
+
+			JsonValue jj = JsonValue::MakeObject();
+			jj.set( "version", JsonValue::MakeNumber( 1 ) );
+			jj.set( "id", JsonValue::MakeString( newId ) );
+			jj.set( "jobDir", JsonValue::MakeString( dir.string() ) );
+			jj.set( "scene", JsonValue::MakeString( ( dir / kSceneFile ).string() ) );
+			jj.set( "sceneFile", JsonValue::MakeString( request.sceneFile ) );
+			jj.set( "sceneDirectory", JsonValue::MakeString( request.sceneDirectory ) );
+			jj.set( "ownerPid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
+			jj.set( "ownerStamp", JsonValue::MakeString( std::to_string(
+				Simulation::ProcessStartStamp( Simulation::CurrentProcessId() ) ) ) );
+			if( !WriteFileAtomic_( dir / kJobJson, JsonSerialize( jj ), error ) ) { cleanup(); return false; }
+
+			e->info.id = newId;
+			e->info.state = RenderJobState::Queued;
+			e->info.requester = request.requester;
+			e->info.sceneFile = request.sceneFile;
+			e->info.projectRoot = request.projectRoot;
+			e->info.format = format->name;
+			e->info.width = report.width;
+			e->info.height = report.height;
+			e->info.samples = request.samples;
+			e->info.samplesApplied = report.samplesApplied;
+			e->info.snapshotUuid = request.snapshotUuid;
+			e->info.snapshotRevision = request.snapshotRevision;
+			e->info.plannedOutput = stem + format->ext;
+			e->sceneKey = request.sceneFile.empty() ? request.projectRoot : request.sceneFile;
+			e->outputStem = stem;
+			e->outputExt = format->ext;
+			e->queuedAt = Clock::now();
+			jobs_[nextOrder_++] = std::move( e );
+			id = newId;
+			// Bounded history: drop the oldest terminal jobs.
+			std::size_t terminal = 0;
+			for( const auto& j : jobs_ ) if( RenderJobTerminal( j.second->info.state ) ) ++terminal;
+			for( auto it = jobs_.begin(); terminal > kMaxTerminalJobs && it != jobs_.end(); ) {
+				if( RenderJobTerminal( it->second->info.state ) ) { it = jobs_.erase( it ); --terminal; }
+				else ++it;
+			}
+			EnsureMonitor_( lock );
+			Tick_( lock );   // start it now when a slot is free
+			wake_.notify_all();
+			return true;
+#endif
+		}
+
+		bool RenderJobManager::StartWorker_( Entry& e, std::string& error )
+		{
+			std::vector<std::string> argv = settings_.workerCommand;
+			if( argv.empty() ) {
+				fs::path found;
+				std::vector<fs::path> searched;
+				if( !LocateWorker( found, &searched ) ) {
+					std::string list;
+					for( const auto& s : searched ) list += ( list.empty() ? "" : ", " ) + s.string();
+					return Fail_( error, "the rise render worker was not found (looked in: " + list + "; set RISE_RENDER_WORKER)" );
+				}
+				argv.push_back( found.string() );
+				argv.push_back( kWorkerFlag );
+			}
+			argv.push_back( ( e.dir / kJobJson ).string() );
+			std::uint64_t pid = 0;
+			if( !Simulation::SpawnDetachedProcess( argv, e.dir / kWorkerLog, pid, error ) ) return false;
+			e.info.pid = pid;
+			e.startStamp = Simulation::ProcessStartStamp( pid );
+			e.info.state = RenderJobState::Running;
+			e.startedAt = Clock::now();
+			return true;
+		}
+
+		void RenderJobManager::ReadStatus_( Entry& e )
+		{
+			std::string text;
+			JsonValue s;
+			std::string perr;
+			if( !ReadSmallFile_( e.dir / kStatusJson, kJsonBudget, text ) || !JsonParse( text, s, perr ) || !s.isObject() ) return;
+			if( std::strtoull( s.get( "pid" ).asString().c_str(), nullptr, 10 ) != e.info.pid ) return;
+			const double p = s.get( "progress" ).asNumber( e.info.progress );
+			if( p != e.info.progress ) {
+				e.info.progress = p;
+				Changed_();
+			}
+		}
+
+		void RenderJobManager::Remove_( Entry& e )
+		{
+			if( !e.dir.empty() ) {
+				std::error_code ec;
+				fs::remove_all( e.dir, ec );
+				e.dir.clear();
+			}
+			if( e.lock ) e.lock.reset();
+		}
+
+		void RenderJobManager::Deliver_( Entry& e )
+		{
+#ifndef _WIN32
+			std::string error;
+			std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( e.info.projectRoot, error );
+			if( !jail ) { e.info.state = RenderJobState::Failed; e.info.error = "delivery refused: " + error; return; }
+			if( !jail->MkdirsUnder( fs::path( e.outputStem ).parent_path().string(), error ) ) {
+				e.info.state = RenderJobState::Failed;
+				e.info.error = "delivery refused: " + error;
+				return;
+			}
+			// What the worker wrote, sorted (the plain file before _denoised).
+			std::vector<fs::path> files;
+			std::error_code ec;
+			for( fs::directory_iterator it( e.dir / kOutDir, ec ), end; !ec && it != end; it.increment( ec ) )
+				files.push_back( it->path() );
+			std::sort( files.begin(), files.end() );
+			struct Plan_ { fs::path src; std::string rel; };
+			std::vector<Plan_> plan;
+			for( const fs::path& src : files ) {
+				const std::string name = src.filename().string();
+				std::string ext = Lower_( src.extension().string() );
+				bool deliverable = false;
+				for( const std::string& x : DeliverableExtensions_() ) if( ext == x ) deliverable = true;
+				if( !deliverable || name.rfind( kOutStem, 0 ) != 0 ) { e.info.skipped.push_back( name ); continue; }
+				if( ext == ".tiff" ) ext = ".tif";
+				const std::string suffix = src.stem().string().substr( std::strlen( kOutStem ) );
+				Plan_ p;
+				p.src = src;
+				p.rel = e.outputStem + suffix + ( ext == e.outputExt ? e.outputExt : ext );
+				plan.push_back( p );
+			}
+			if( plan.empty() ) {
+				e.info.state = RenderJobState::Failed;
+				e.info.error = "the worker finished but wrote no image";
+				return;
+			}
+			for( const Plan_& p : plan ) {
+				// Source: a regular, singly linked file in the private job dir.
+				const int in = ::open( p.src.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC );
+				struct stat st;
+				if( in < 0 || ::fstat( in, &st ) != 0 || !S_ISREG( st.st_mode ) || st.st_nlink != 1 ) {
+					if( in >= 0 ) ::close( in );
+					e.info.state = RenderJobState::Failed;
+					e.info.error = "delivery refused: the worker output " + p.src.filename().string() + " is not a plain file";
+					return;
+				}
+				// Target: O_EXCL | O_NOFOLLOW under the jail -- never an
+				// overwrite, never through a symlink or into a hard link.
+				JailTarget t;
+				if( !jail->OpenForCreate( p.rel, DeliverableExtensions_(), t, error ) ) {
+					::close( in );
+					e.info.state = RenderJobState::Failed;
+					e.info.error = "delivery of " + p.rel + " refused: " + error;
+					return;
+				}
+				const int outFd = ::openat( t.dir.Get(), t.leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 );
+				if( outFd < 0 ) {
+					const int why = errno;
+					::close( in );
+					e.info.state = RenderJobState::Failed;
+					e.info.error = "delivery of " + p.rel + " refused: " + std::strerror( why ) + " (never overwritten)";
+					return;
+				}
+				bool ok = true;
+				std::vector<char> buf( 1 << 20 );
+				for( ;; ) {
+					const ssize_t n = ::read( in, buf.data(), buf.size() );
+					if( n < 0 && errno == EINTR ) continue;
+					if( n < 0 ) { ok = false; break; }
+					if( n == 0 ) break;
+					ssize_t put = 0;
+					while( put < n ) {
+						const ssize_t w = ::write( outFd, buf.data() + put, static_cast<std::size_t>( n - put ) );
+						if( w < 0 && errno == EINTR ) continue;
+						if( w <= 0 ) { ok = false; break; }
+						put += w;
+					}
+					if( !ok ) break;
+				}
+				if( ok && ::fsync( outFd ) != 0 ) ok = false;
+				::close( outFd );
+				::close( in );
+				if( !ok ) {
+					::unlinkat( t.dir.Get(), t.leaf.c_str(), 0 );
+					e.info.state = RenderJobState::Failed;
+					e.info.error = "delivery of " + p.rel + " failed while copying";
+					return;
+				}
+				e.info.outputs.push_back( p.rel );
+			}
+			e.info.state = RenderJobState::Finished;
+#else
+			e.info.state = RenderJobState::Failed;
+			e.info.error = "render jobs are not supported on this platform";
+#endif
+		}
+
+		void RenderJobManager::Finish_( Entry& e, bool haveExit, int exitCode )
+		{
+			e.info.elapsedSeconds = std::chrono::duration<double>( Clock::now() - e.startedAt ).count();
+			e.info.etaSeconds = -1;
+			if( e.cancelRequested ) {
+				e.info.state = RenderJobState::Cancelled;
+			} else if( haveExit && exitCode == 0 ) {
+				std::string png;
+				if( ReadSmallFile_( e.dir / kPreviewPng, kRenderJobPreviewMaxBytes, png ) && png.size() > 24 &&
+				    png.compare( 1, 3, "PNG" ) == 0 ) {
+					const unsigned char* b = reinterpret_cast<const unsigned char*>( png.data() );
+					e.info.previewWidth  = ( unsigned( b[16] ) << 24 ) | ( unsigned( b[17] ) << 16 ) | ( unsigned( b[18] ) << 8 ) | b[19];
+					e.info.previewHeight = ( unsigned( b[20] ) << 24 ) | ( unsigned( b[21] ) << 16 ) | ( unsigned( b[22] ) << 8 ) | b[23];
+					e.info.previewPng = png;
+				}
+				e.info.progress = 1;
+				{
+					std::string text;
+					JsonValue st;
+					std::string perr;
+					if( ReadSmallFile_( e.dir / kStatusJson, kJsonBudget, text ) && JsonParse( text, st, perr ) ) {
+						const JsonValue& m = st.get( "meanLinear" );
+						if( m.isArray() && m.size() == 3 ) {
+							for( std::size_t i = 0; i < 3; ++i ) e.info.meanLinear[i] = m.at( i ).asNumber();
+							e.info.haveMean = true;
+						}
+					}
+				}
+				Deliver_( e );
+			} else {
+				e.info.state = RenderJobState::Failed;
+				std::string text;
+				JsonValue s;
+				std::string perr;
+				if( ReadSmallFile_( e.dir / kStatusJson, kJsonBudget, text ) && JsonParse( text, s, perr ) )
+					e.info.error = s.get( "error" ).asString();
+				e.info.log = LastLogLine_( e.dir / kWorkerLog );
+				if( e.info.error.empty() )
+					e.info.error = haveExit ? ( exitCode >= 128 ? "the worker was ended by signal " + std::to_string( exitCode - 128 ) :
+						"the worker failed (exit " + std::to_string( exitCode ) + ")" ) : std::string( "the worker ended" );
+			}
+			Remove_( e );
+			Changed_();
+		}
+
+		void RenderJobManager::Tick_( Lock& )
+		{
+			// 1. Live workers.
+			for( auto& j : jobs_ ) {
+				Entry& e = *j.second;
+				if( e.info.state != RenderJobState::Running && e.info.state != RenderJobState::Cancelling ) continue;
+				int code = 0;
+				bool notChild = false;
+				if( Simulation::ReapChildProcess( e.info.pid, code, notChild ) ) { Finish_( e, true, code ); continue; }
+				if( notChild && !Simulation::ProcessAlive( e.info.pid, e.startStamp ) ) { Finish_( e, false, 0 ); continue; }
+				e.info.elapsedSeconds = std::chrono::duration<double>( Clock::now() - e.startedAt ).count();
+				if( e.info.state == RenderJobState::Cancelling ) {
+					if( !e.killed && Clock::now() - e.interruptAt >= std::chrono::milliseconds( settings_.killGraceMilliseconds ) ) {
+						std::string ignored;
+						Simulation::KillProcess( e.info.pid, e.startStamp, ignored );
+						e.killed = true;
+					}
+					continue;
+				}
+				ReadStatus_( e );
+				const double p = e.info.progress;
+				e.info.etaSeconds = p > 0.01 && p < 1 ? e.info.elapsedSeconds * ( 1 - p ) / p : -1;
+			}
+			// 2. The queue, FIFO, one running job per scene.
+			std::set<std::string> busy;
+			for( const auto& j : jobs_ )
+				if( j.second->info.state == RenderJobState::Running || j.second->info.state == RenderJobState::Cancelling )
+					busy.insert( j.second->sceneKey );
+			for( auto& j : jobs_ ) {
+				Entry& e = *j.second;
+				if( e.info.state != RenderJobState::Queued || busy.count( e.sceneKey ) ) continue;
+				std::string error;
+				if( !StartWorker_( e, error ) ) {
+					e.info.state = RenderJobState::Failed;
+					e.info.error = error;
+					Remove_( e );
+				} else busy.insert( e.sceneKey );
+				Changed_();
+			}
+		}
+
+		bool RenderJobManager::CancelLocked_( Entry& e )
+		{
+			if( RenderJobTerminal( e.info.state ) || e.info.state == RenderJobState::Cancelling ) return false;
+			e.cancelRequested = true;
+			if( e.info.state == RenderJobState::Queued ) {
+				e.info.state = RenderJobState::Cancelled;
+				Remove_( e );
+			} else {
+				e.info.state = RenderJobState::Cancelling;
+				e.interruptAt = Clock::now();
+				std::string ignored;
+				Simulation::InterruptProcess( e.info.pid, e.startStamp, ignored );
+			}
+			Changed_();
+			wake_.notify_all();
+			return true;
+		}
+
+		bool RenderJobManager::Cancel( const std::string& id, std::string& error )
+		{
+			Lock lock( mutex_ );
+			for( auto& j : jobs_ ) {
+				if( j.second->info.id != id ) continue;
+				if( RenderJobTerminal( j.second->info.state ) )
+					return Fail_( error, "job " + id + " already ended (" + RenderJobStateName( j.second->info.state ) + ")" );
+				CancelLocked_( *j.second );
+				return true;
+			}
+			return Fail_( error, "no render job " + id );
+		}
+
+		unsigned int RenderJobManager::CancelByRequester( const std::string& requester )
+		{
+			Lock lock( mutex_ );
+			unsigned int n = 0;
+			for( auto& j : jobs_ ) if( j.second->info.requester == requester && CancelLocked_( *j.second ) ) ++n;
+			return n;
+		}
+
+		unsigned int RenderJobManager::CancelByRequesterPrefix( const std::string& prefix )
+		{
+			Lock lock( mutex_ );
+			unsigned int n = 0;
+			for( auto& j : jobs_ )
+				if( j.second->info.requester.compare( 0, prefix.size(), prefix ) == 0 && CancelLocked_( *j.second ) ) ++n;
+			return n;
+		}
+
+		unsigned int RenderJobManager::CancelAll()
+		{
+			return CancelByRequesterPrefix( std::string() );
+		}
+
+		bool RenderJobManager::Job( const std::string& id, RenderJobInfo& job ) const
+		{
+			Lock lock( mutex_ );
+			for( const auto& j : jobs_ ) if( j.second->info.id == id ) { job = j.second->info; return true; }
+			return false;
+		}
+
+		std::vector<RenderJobInfo> RenderJobManager::Jobs( const std::string& requester ) const
+		{
+			Lock lock( mutex_ );
+			std::vector<RenderJobInfo> out;
+			for( const auto& j : jobs_ )
+				if( requester.empty() || j.second->info.requester == requester ) out.push_back( j.second->info );
+			return out;
+		}
+
+		bool RenderJobManager::Wait( const std::string& id, unsigned int timeoutMs, RenderJobInfo& job ) const
+		{
+			Lock lock( mutex_ );
+			const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds( timeoutMs );
+			for( ;; ) {
+				const Entry* found = nullptr;
+				for( const auto& j : jobs_ ) if( j.second->info.id == id ) found = j.second.get();
+				if( !found ) return false;
+				job = found->info;
+				if( RenderJobTerminal( found->info.state ) ) return true;
+				if( changed_.wait_until( lock, deadline ) == std::cv_status::timeout ) {
+					for( const auto& j : jobs_ ) if( j.second->info.id == id ) job = j.second->info;
+					return RenderJobTerminal( job.state );
+				}
+			}
+		}
+
+		unsigned int RenderJobManager::SweepStaleDirectories()
+		{
+			fs::path dir;
+			{
+				Lock lock( mutex_ );
+				dir = JobsDirectory_();
+			}
+			unsigned int removed = 0;
+			std::error_code ec;
+			for( fs::directory_iterator it( dir, ec ), end; !ec && it != end; it.increment( ec ) ) {
+				const std::string name = it->path().filename().string();
+				if( name.rfind( kIdPrefix, 0 ) != 0 || !it->is_directory( ec ) || it->is_symlink( ec ) ) continue;
+				// A directory another process is still setting up (it locks
+				// before it writes job.json) is left alone for a minute.
+				{
+					std::error_code tec;
+					const auto age = fs::file_time_type::clock::now() - fs::last_write_time( it->path(), tec );
+					if( !fs::exists( it->path() / kJobJson, tec ) && age < std::chrono::minutes( 1 ) ) continue;
+				}
+				// A held owner lock is a live manager's job (ours included: a
+				// second open of the same file conflicts with our own flock).
+				Simulation::AdvisoryFileLock probe;
+				bool busy = false;
+				std::string error;
+				if( !probe.TryLock( it->path() / kOwnerLock, busy, error ) ) continue;
+				// Its worker exits on its own once the owner is gone; leave it
+				// until it has.
+				std::string text;
+				JsonValue s;
+				std::string perr;
+				if( ReadSmallFile_( it->path() / kStatusJson, kJsonBudget, text ) && JsonParse( text, s, perr ) ) {
+					const std::uint64_t pid = std::strtoull( s.get( "pid" ).asString().c_str(), nullptr, 10 );
+					if( pid != 0 && s.get( "state" ).asString() == "running" && Simulation::ProcessAlive( pid, 0 ) ) continue;
+				}
+				probe.Unlock();
+				std::error_code rec;
+				fs::remove_all( it->path(), rec );
+				if( !rec ) ++removed;
+			}
+			return removed;
+		}
+	}
+}
