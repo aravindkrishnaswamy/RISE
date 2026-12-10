@@ -29,7 +29,19 @@ Limits:
 - **Participating media (DL-419):** if the scene has a global medium or any visible object carries an `interior_medium`, extended mode is inert for the whole scene and legacy SMS runs, which prices every chain segment's medium transmittance (`ManifoldSolver::EvaluateChainMediumTransmittance`). One warning names the global medium or the first such object. Before this routing every anchor was ineligible and point/spot caustics in such a scene rendered black.
 - **HWSS shader-op path:** the frozen legacy pixel-based spectral rasterizer in HWSS mode (`RayCaster::CastRayHWSS`) stays on legacy SMS and logs one warning (`DL-451`, closed won't-fix on the frozen shader-op pipeline). The PT spectral rasterizer is not affected.
 - **Finite-scattering dielectrics** (`dielectric_material` with finite `scattering`, the parser default 1e4 included) are treated at their delta limit. The measured bias is **+5.5 % +- 2.2 %** against VCM on the DL-379 fixture (`DL-379`, parked).
-- **Cost:** extended area-emitter rendering is about **8.8–9.8×** slower than extended-off PT on caustic-heavy scenes (`DL-449` optimized the initial 14–17× ball-lens cost via RTTI + `Capture` memoization; further solver-cost work is tracked under parked `DL-500`). Point/spot-light scenes are cheaper.
+- **Cost:** extended area-emitter rendering costs roughly 6x to 120x the cost of NOT running SMS, and roughly 9-17x the cost of the legacy-SMS comparator that older harnesses mislabeled "extended-off". The figures differ because they use different baselines, not because they disagree; see the table below. Point/spot-light scenes are cheaper. Further solver-cost work is parked under `DL-500`.
+
+**Recorded `sms_extended` cost figures** (quote a figure only together with its baseline):
+
+| Figure | Scene | Baseline (denominator) | Date | Source |
+| --- | --- | --- | --- | --- |
+| 14-17x (DL-372 9.321 s vs 0.553 s; DL-379 8.107 s vs 0.582 s) | ball lens 24x24x64 spp, one worker | legacy SMS left ON (the harness called it "extended-off") | 2026-10-07, before the DL-449 cuts beyond round 1 | DEBT_LEDGER DL-449 (run `gate-r1`) |
+| 16.1x -> 9.76x (DL-372), 9.52x (DL-379) | same ball lens, n=6 interleaved pairs, process CPU | same legacy-SMS-on denominator (off 0.61 s) | 2026-10-08, after the RTTI memo and `Capture` memo | DEBT_LEDGER DL-449 progress note |
+| 8.8-9.7x (prism slab 8.8x, glass slab 9.0x, glass sphere 9.7x); polished ceiling 1.47x | `SMSExtendedHWSSTest --section cost` fixtures | that harness's own extended/off ratio (denominator not separately audited; DL-500 notes the DL-449 harness family kept legacy SMS on) | 2026-10-08, after DL-449 optimization | DEBT_LEDGER DL-449 progress note |
+| 121.6x paired (5.90 s vs 0.0487 s) | DL-372 ball lens 24x24, 64 spp, one worker, n=8 salted | SMS truly DISABLED, zero proposal trials asserted | 2026-10-09 (batch 6) | DEBT_LEDGER DL-500 "Batch 6 measured slice" (`SMSExtendedPartitionTest --section dl500-baseline`) |
+| 6.61x paired (0.170 s vs 0.0258 s) | `sms_k2_glasssphere_extended` geometry resized to 24x18, same config | SMS truly DISABLED | 2026-10-09 (batch 6) | DEBT_LEDGER DL-500 "Batch 6 measured slice" |
+
+The "8.8-9.8x" quoted earlier in this document and the roadmap's "~9-17x" both come from the first three rows: the low end is the post-optimization legacy-SMS-on ratio, the high end the pre-optimization one. None of those rows is a cost against SMS-off; the last two rows are. The batch-6 walls include fixture parsing and setup and are diagnostic, not shipped-resolution timings.
 
 `scenes/Tests/SMS/sms_k2_glasssphere_extended.RISEscene` is the shipped example. `tests/SMSExtendedSceneParamTest.cpp` pins the parameter: parse to `extendedMode`, and bit-identical renders against the internal flag.
 
