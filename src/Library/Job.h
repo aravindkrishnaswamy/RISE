@@ -280,8 +280,9 @@ namespace RISE
 		//! added: OnDemand verifies each frame payload as it is loaded; AllFrames
 		//! verifies every payload up front (offline audits).  A predictive medium
 		//! always runs the predictive preflight; no policy relaxes it.  A job
-		//! setting: it survives a scene clear.  The default comes from the legacy
-		//! RISE_FIRE_SEQUENCE_PREFLIGHT=all, read once when the Job is made.
+		//! setting: it survives a scene clear.  The default is OnDemand; the
+		//! process environment is never read for it (the former
+		//! RISE_FIRE_SEQUENCE_PREFLIGHT=all is SetFireSequencePreflightPolicy(AllFrames)).
 		enum class FireSequencePreflightPolicy { OnDemand, AllFrames };
 		void SetFireSequencePreflightPolicy( FireSequencePreflightPolicy policy ) { m_fireSequencePreflight = policy; }
 		FireSequencePreflightPolicy GetFireSequencePreflightPolicy() const { return m_fireSequencePreflight; }

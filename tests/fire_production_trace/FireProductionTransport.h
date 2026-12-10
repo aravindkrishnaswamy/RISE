@@ -432,6 +432,15 @@ namespace RISEFireProductionTrace
 			stateDigest(0u),temperatureDigest(0u),acceptanceIdentity(0u),accepted(false) {}
 	};
 
+	//! The r271 noncanonical-detail diagnostic's memory (RISE_FIRE_NONCANONICAL_DETAIL):
+	//! the sensible energy of the previous distinct beginning time, kept by the run
+	//! that owns it (FireStepRunner), never by the process.
+	struct FireProductionNoncanonicalDetail
+	{
+		std::vector<FireProductionRoundoffTrace::TraceFloat> previousEnergy,currentEnergy;
+		double currentTimeS=-1.0;
+	};
+
 	//! Raw, authenticated inputs to the existing canonical methane source-map
 	//! producer.  The request contains no caller-authored source dose.  Ignition,
 	//! pilot, reaction, radiation, ledger, and expansion results are derived by
@@ -471,6 +480,12 @@ namespace RISEFireProductionTrace
 		std::vector<FireProductionRoundoffTrace::TraceFloat> floorTangentialSpeedMPerS;
 		bool predictiveRadiation;
 		unsigned int workerCount;
+		//! The run's settings (soot closure, inert plume, fast mode, diagnostics);
+		//! null: the defaults.  Not part of any identity: the settings that change
+		//! the source are hashed into the seal from their parsed values.
+		const FireRunConfig* runConfig=nullptr;
+		//! The run's noncanonical-detail memory; null: the diagnostic keeps none.
+		FireProductionNoncanonicalDetail* noncanonicalDetail=nullptr;
 
 		FireProductionFrozenMethaneSourceRequest() : timeStepS(0.0f),
 			beginningTimeS(0.0),attemptIdentity(0u),pilotEstablished(false),predictiveRadiation(false),
@@ -509,6 +524,8 @@ namespace RISEFireProductionTrace
 		std::uint64_t sourceInputIdentity_,globalRadiationIdentity_;
 		std::uint64_t packetContentIdentity_,packetIdentity_;
 		bool sealed_;
+		//! Fast mode: the content identities are lineage tokens, not content hashes.
+		bool fastMode_=false;
 		void FinalizeIdentities();
 		bool Matches(std::string* error) const;
 
@@ -560,6 +577,8 @@ namespace RISEFireProductionTrace
 		std::uint64_t GlobalRadiationIdentity() const { return globalRadiationIdentity_; }
 		std::uint64_t PacketContentIdentity() const { return packetContentIdentity_; }
 		std::uint64_t PacketIdentity() const { return packetIdentity_; }
+		//! Minted by a fast-mode run (FireFastMode.h): its identities are lineage tokens.
+		bool FastMode() const { return fastMode_; }
 		bool IsSealed() const { return sealed_; }
 	};
 
@@ -838,6 +857,9 @@ namespace RISEFireProductionTrace
 		double physicalConstraintForwardErrorBoundKGPerM2S;
 		double physicalGasAveragingForwardErrorBoundKGPerM2S;
 		bool fp64ReferenceIdentityVerified;
+		//! M8b fast mode (as the Metal owner's): compositionIdentity is a lineage token
+		//! over the stage's authenticated inputs and parents, not a payload hash.
+		bool fastLineageIdentity=false;
 
 		FireProductionScalarHeunFluxStage() : attemptIdentity(0u),
 			role(static_cast<FireProductionScalarHeunFluxRole>(0u)),stageInputIdentity(0u),
@@ -1074,7 +1096,8 @@ namespace RISEFireProductionTrace
 		const FireProductionScalarFCTRequest& advectiveRequest,
 		const FireProductionScalarPhysicalFluxPrerequisiteRequest& physicalRequest,
 		FireProductionScalarHeunFluxStage& result,
-		std::string* error=0 );
+		std::string* error=0,
+		bool fastLineageIdentity=false );
 
 	//! Arithmetic stage average over all 30 retained fields.  No limiter state is
 	//! carried or averaged; the returned composite pair requires one fresh r60
@@ -1916,7 +1939,8 @@ namespace RISEFireProductionTrace
 	bool PrepareFireProductionDualMomentumMetalStaticState(
 		const FireProductionDualMomentumRequest& request,
 		FireProductionMetalDualMomentumStaticState& state,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig& config=FireRunConfig::Default() );
 
 	//! Mixed-boundary dual-grid resident seam.  All full-grid and line operands
 	//! are Private and no host access or upload occurs in this call.

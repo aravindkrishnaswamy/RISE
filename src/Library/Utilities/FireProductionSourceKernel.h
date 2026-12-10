@@ -20,6 +20,7 @@
 #define RISE_FIRE_PRODUCTION_SOURCE_KERNEL_
 
 #include "FireSimulationRecords.h"
+#include "FireRunConfig.h"
 
 #include <algorithm>
 #include <array>
@@ -50,6 +51,10 @@ namespace RISE
 	namespace FireSim
 	{
 		// --- Optional profiling instrumentation (RISE_FIRE_PROFILE) ---
+		//
+		// The counters are process-wide diagnostics: they always count (relaxed
+		// atomics, a few per parallel dispatch), and a run whose configuration sets
+		// RISE_FIRE_PROFILE reports and resets them (FireProfileReportAndReset).
 
 		struct FireProfileCounters
 		{
@@ -63,10 +68,9 @@ namespace RISE
 			std::atomic<unsigned long long> nsFluxPair{0},nsFCT{0},nsTarget{0};
 			std::atomic<unsigned long long> nsInvertT{0},nsMGCoarsen{0};
 		};
-		inline bool FireProfileEnabled()
+		inline bool FireProfileEnabled(const FireRunConfig& config)
 		{
-			static const bool enabled=std::getenv("RISE_FIRE_PROFILE")!=nullptr;
-			return enabled;
+			return config.IsSet(FireRunSetting::Profile);
 		}
 		inline FireProfileCounters& FireProfile()
 		{
@@ -75,26 +79,26 @@ namespace RISE
 		inline void FireProfileIncrement(std::atomic<unsigned long long>& counter,
 			const unsigned long long amount=1u)
 		{
-			if(FireProfileEnabled())counter.fetch_add(amount,std::memory_order_relaxed);
+			counter.fetch_add(amount,std::memory_order_relaxed);
 		}
 		class FireProfileScopedNs
 		{
 		public:
 			explicit FireProfileScopedNs(std::atomic<unsigned long long>& sink):sink_(sink),
-				active_(FireProfileEnabled()),begin_(std::chrono::steady_clock::now()) {}
+				begin_(std::chrono::steady_clock::now()) {}
 			~FireProfileScopedNs()
 			{
-				if(active_)sink_.fetch_add(static_cast<unsigned long long>(
+				sink_.fetch_add(static_cast<unsigned long long>(
 					std::chrono::duration_cast<std::chrono::nanoseconds>(
 						std::chrono::steady_clock::now()-begin_).count()),std::memory_order_relaxed);
 			}
 		private:
-			std::atomic<unsigned long long>& sink_;bool active_;
+			std::atomic<unsigned long long>& sink_;
 			std::chrono::steady_clock::time_point begin_;
 		};
-		inline void FireProfileReportAndReset(const char* label)
+		inline void FireProfileReportAndReset(const FireRunConfig& config,const char* label)
 		{
-			if(!FireProfileEnabled())return;
+			if(!FireProfileEnabled(config))return;
 			FireProfileCounters& c=FireProfile();
 			std::fprintf(stderr,"FIREPROF %s slice_calls=%llu slice_serial=%llu slice_threads=%llu "
 				"spawn_cycles=%llu spawn_threads=%llu vcycles=%llu coarsen=%llu smooth_sweeps=%llu "
@@ -733,15 +737,12 @@ namespace RISE
 				thermochemistry,transport,state.producerPrecision,result,error);
 		}
 
-		//! r271 opt-in (RISE_FIRE_FDS_MIXING_TIME=1, read once): the FDS 6 LES mixing time
+		//! r271 opt-in (RISE_FIRE_FDS_MIXING_TIME=1): the FDS 6 LES mixing time
 		//! (fire.f90 COMBUSTION_MODEL, Tech Guide 5.13-5.16) in place of the design's
-		//! section 3.3 form. Off by default.
-		inline bool FireFDSMixingTimeSelected()
+		//! section 3.3 form (ComputeMixingTimeS's fdsMixingTime). Off by default.
+		inline bool FireFDSMixingTimeSelected(const FireRunConfig& config)
 		{
-			static const bool selected=[](){
-				const char* value=std::getenv("RISE_FIRE_FDS_MIXING_TIME");
-				return value&&std::strcmp(value,"1")==0;}();
-			return selected;
+			return config.Is(FireRunSetting::FDSMixingTime,"1");
 		}
 
 		inline bool ComputeMixingTimeS(
@@ -753,7 +754,8 @@ namespace RISE
 			const double gravityMagnitudeMPerS2,
 			const bool dns,
 			double& result,
-			std::string* error = 0
+			std::string* error = 0,
+			const bool fdsMixingTime = false
 			)
 		{
 			if( !transport.IsValid() || !ValidateCellState(state,error) ||
@@ -764,7 +766,7 @@ namespace RISE
 				evaluation.totalDiffusivityM2PerS <= 0.0 ) {
 				return Fail(error,"fire solver mixing-time inputs are outside their domain");
 			}
-			if( !dns && FireFDSMixingTimeSelected() ) {
+			if( !dns && fdsMixingTime ) {
 				// FDS: tau_d from molecular diffusivity only (here the mixture thermal diffusivity,
 				// close to methane's at Le ~ 1; never the active term at these grids); k_sgs from the total viscosity
 				// with C=0.1 (the record's Cnu); tau_u = 0.4 D/sqrt(2k/3); tau_g with full
@@ -1128,19 +1130,21 @@ namespace RISE
 		// in-flame soot closure. Formation is the exact inverse of the record's
 		// carbon oxidation: formed carbon withholds its CO2, its oxygen and its
 		// oxidation heat from the primary step and returns them when it burns out.
-		inline double MethaneGrossSootYieldOverrideKGPerKGFuel()
+		// Returns -1 when unset and NaN when malformed.
+		inline double ParseMethaneGrossSootYieldOverride(const char* text)
 		{
-			static const double overrideYield=[](){
-				const char* text=std::getenv("RISE_FIRE_METHANE_SOOT_YIELD");
-				if(!text)return -1.0;
-				char* end=0;const double value=std::strtod(text,&end);
-				return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=0.0&&value<=0.5?
-					value:std::numeric_limits<double>::quiet_NaN();}();
-			return overrideYield;
+			if(!text)return -1.0;
+			char* end=0;const double value=std::strtod(text,&end);
+			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=0.0&&value<=0.5?
+				value:std::numeric_limits<double>::quiet_NaN();
 		}
-		inline double MethaneGrossSootYieldKGPerKGFuel(const FireSimulationMethaneRecord& fuel)
+		inline double MethaneGrossSootYieldOverrideKGPerKGFuel(const FireRunConfig& config)
 		{
-			const double overrideYield=MethaneGrossSootYieldOverrideKGPerKGFuel();
+			return ParseMethaneGrossSootYieldOverride(config.Get(FireRunSetting::MethaneSootYield));
+		}
+		inline double MethaneGrossSootYieldKGPerKGFuel(const FireSimulationMethaneRecord& fuel,
+			const double overrideYield=-1.0)
+		{
 			return overrideYield<0.0?(fuel.FuelId()=="methane"?fuel.SootYieldKGPerKGFuel():0.0):overrideYield;
 		}
 
@@ -1159,11 +1163,9 @@ namespace RISE
 			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>0.0&&value<=1.0?
 				value:std::numeric_limits<double>::quiet_NaN();
 		}
-		inline double MethaneSootRadiativeFractionCapSetting()
+		inline double MethaneSootRadiativeFractionCapSetting(const FireRunConfig& config)
 		{
-			static const double setting=ParseMethaneSootRadiativeFractionCap(
-				std::getenv("RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP"));
-			return setting;
+			return ParseMethaneSootRadiativeFractionCap(config.Get(FireRunSetting::SootRadiativeFractionCap));
 		}
 		// RISE_FIRE_SOOT_SHEET_OXIDATION=1: in a cell that is burning fuel, soot
 		// oxidation is decided by an estimate of the flame-sheet temperature
@@ -1173,11 +1175,9 @@ namespace RISE
 			if(!text)return 0;
 			return text[0]!='\0'&&text[1]=='\0'&&(text[0]=='0'||text[0]=='1')?text[0]-'0':-1;
 		}
-		inline int MethaneSootSheetOxidationSetting()
+		inline int MethaneSootSheetOxidationSetting(const FireRunConfig& config)
 		{
-			static const int setting=ParseMethaneSootSheetOxidation(
-				std::getenv("RISE_FIRE_SOOT_SHEET_OXIDATION"));
-			return setting;
+			return ParseMethaneSootSheetOxidation(config.Get(FireRunSetting::SootSheetOxidation));
 		}
 
 		// Optically thin soot emission, the fv*(T^5-Tinf^5) law of
@@ -1217,11 +1217,9 @@ namespace RISE
 			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>0.0&&value<=1000.0?
 				value:std::numeric_limits<double>::quiet_NaN();
 		}
-		inline double MethaneSootLspPrefactorSetting()
+		inline double MethaneSootLspPrefactorSetting(const FireRunConfig& config)
 		{
-			static const double setting=ParseMethaneSootLspPrefactor(
-				std::getenv("RISE_FIRE_SOOT_LSP_PREFACTOR"));
-			return setting;
+			return ParseMethaneSootLspPrefactor(config.Get(FireRunSetting::SootLspPrefactor));
 		}
 		// Phase 1b diagnostic A/B controls for Lee-Thring-Beer oxidation:
 		// RISE_FIRE_SOOT_LTB_MIXING_CAP=0 disables the 1/tau_mix cap (1/unset = min(k_LTB, 1/tau_mix),
@@ -1233,11 +1231,9 @@ namespace RISE
 			if(!text)return 1;
 			return text[0]!='\0'&&text[1]=='\0'&&(text[0]=='0'||text[0]=='1')?text[0]-'0':-1;
 		}
-		inline int MethaneSootLtbMixingCapSetting()
+		inline int MethaneSootLtbMixingCapSetting(const FireRunConfig& config)
 		{
-			static const int setting=ParseMethaneSootLtbMixingCap(
-				std::getenv("RISE_FIRE_SOOT_LTB_MIXING_CAP"));
-			return setting;
+			return ParseMethaneSootLtbMixingCap(config.Get(FireRunSetting::SootLtbMixingCap));
 		}
 		inline double ParseMethaneSootLtbDiameterNM(const char* text)
 		{
@@ -1246,11 +1242,9 @@ namespace RISE
 			return end!=text&&*end=='\0'&&std::isfinite(value)&&value>=5.0&&value<=100.0?
 				value:std::numeric_limits<double>::quiet_NaN();
 		}
-		inline double MethaneSootLtbDiameterNMSetting()
+		inline double MethaneSootLtbDiameterNMSetting(const FireRunConfig& config)
 		{
-			static const double setting=ParseMethaneSootLtbDiameterNM(
-				std::getenv("RISE_FIRE_SOOT_LTB_DIAMETER_NM"));
-			return setting;
+			return ParseMethaneSootLtbDiameterNM(config.Get(FireRunSetting::SootLtbDiameterNM));
 		}
 		// Rich-window Laminar Smoke Point soot formation rate (kg/(m^3*s)) in the
 		// normalized rich window [1.5, 2.8] * Z_st with a C1 cubic Hermite turn-on
@@ -1327,11 +1321,9 @@ namespace RISE
 			if(!text)return 0;
 			return text[0]!='\0'&&text[1]=='\0'&&text[0]>='0'&&text[0]<='2'?text[0]-'0':-1;
 		}
-		inline int MethaneSootSelfAbsorptionSetting()
+		inline int MethaneSootSelfAbsorptionSetting(const FireRunConfig& config)
 		{
-			static const int setting=ParseMethaneSootSelfAbsorption(
-				std::getenv("RISE_FIRE_SOOT_SELF_ABSORPTION"));
-			return setting;
+			return ParseMethaneSootSelfAbsorption(config.Get(FireRunSetting::SootSelfAbsorption));
 		}
 		// Planck-mean soot absorption coefficient, 1/m, of the same law:
 		// coefficient*T^5 = 4*sigma*kappa*T^4.
@@ -1508,9 +1500,10 @@ namespace RISE
 			std::string* error = 0,
 			MethaneCellState* acceptedEndpoint = 0,
 			const double sootSheetRadiativeLossFraction = -1.0,
-			const double sootLspPrefactor = MethaneSootLspPrefactorSetting(),
-			const int sootLtbMixingCap = MethaneSootLtbMixingCapSetting(),
-			const double sootLtbDiameterNM = MethaneSootLtbDiameterNMSetting()
+			const double sootLspPrefactor = ParseMethaneSootLspPrefactor(nullptr),
+			const int sootLtbMixingCap = ParseMethaneSootLtbMixingCap(nullptr),
+			const double sootLtbDiameterNM = ParseMethaneSootLtbDiameterNM(nullptr),
+			const double sootYieldOverride = ParseMethaneGrossSootYieldOverride(nullptr)
 			)
 		{
 			packet = MethaneSourcePacket();
@@ -1563,7 +1556,6 @@ namespace RISE
 			if( primary.size() != MethaneSpeciesCount ) {
 				return Fail(error,"fire solver methane reaction vector has the wrong dimension");
 			}
-			const double sootYieldOverride=MethaneGrossSootYieldOverrideKGPerKGFuel();
 			if(!std::isfinite(sootYieldOverride))
 				return Fail(error,"RISE_FIRE_METHANE_SOOT_YIELD must be a number in 0..0.5");
 			if(useLspSoot && sootYieldOverride > 0.0)
@@ -2842,17 +2834,18 @@ namespace RISE
 			std::string* error = 0,
 			const unsigned int workerCount = 1u,
 			const bool gasRadiation = true,
-			const double sootRadiativeFractionCap = MethaneSootRadiativeFractionCapSetting(),
-			const int sootSheetOxidation = MethaneSootSheetOxidationSetting(),
+			const double sootRadiativeFractionCap = ParseMethaneSootRadiativeFractionCap(nullptr),
+			const int sootSheetOxidation = ParseMethaneSootSheetOxidation(nullptr),
 			double* appliedRadiativeFraction = 0,
-			const int sootSelfAbsorption = MethaneSootSelfAbsorptionSetting(),
+			const int sootSelfAbsorption = ParseMethaneSootSelfAbsorption(nullptr),
 			const std::size_t gridNx = 0u,
 			const std::size_t gridNy = 0u,
 			const std::size_t gridNz = 0u,
 			MethaneFloorRadiationSources* floorSources = nullptr,
-			const double sootLspPrefactor = MethaneSootLspPrefactorSetting(),
-			const int sootLtbMixingCap = MethaneSootLtbMixingCapSetting(),
-			const double sootLtbDiameterNM = MethaneSootLtbDiameterNMSetting()
+			const double sootLspPrefactor = ParseMethaneSootLspPrefactor(nullptr),
+			const int sootLtbMixingCap = ParseMethaneSootLtbMixingCap(nullptr),
+			const double sootLtbDiameterNM = ParseMethaneSootLtbDiameterNM(nullptr),
+			const double sootYieldOverride = ParseMethaneGrossSootYieldOverride(nullptr)
 			)
 		{
 			const std::size_t count = beginning.size();
@@ -2935,7 +2928,7 @@ namespace RISE
 				}
 				if( !BuildMethaneReactionPacket(beginning[cell],fuel,reactionStep[cell],
 					reaction[cell],&cellError,&postReaction[cell],sheetLoss,sootLspPrefactor,
-					sootLtbMixingCap,sootLtbDiameterNM) ) {
+					sootLtbMixingCap,sootLtbDiameterNM,sootYieldOverride) ) {
 					failureCell[worker]=cell;failureMessage[worker]=cellError;break;
 				}
 				// r271 inert plume: no gas radiation, so every cell takes the zero-exchange branch below.

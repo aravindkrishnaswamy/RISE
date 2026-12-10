@@ -482,11 +482,9 @@ double RISE::FireCase::ScheduleFlowThroughTimeS(const DerivedV1& derived)
 		derived.flowThroughTimeS : derived.matchedScheduleFlowThroughTimeS;
 }
 
-RISE_FIRECASE_NOINLINE bool RISE::FireCase::InertPlumeSelected()
+RISE_FIRECASE_NOINLINE bool RISE::FireCase::InertPlumeSelected(const FireRunConfig& config)
 {
-	static const bool selected=[](){const char* value=std::getenv("RISE_FIRE_INERT_PLUME");
-		return value&&std::strcmp(value,"1")==0;}();
-	return selected;
+	return config.Is(FireRunSetting::InertPlume,"1");
 }
 
 RISE_FIRECASE_NOINLINE double RISE::FireCase::InertPlumeFraction(const std::size_t layer)
@@ -549,20 +547,19 @@ namespace
 }
 }
 
-RISE_FIRECASE_NOINLINE double RISE::FireCase::InertPlumeSeedAmplitude()
+RISE_FIRECASE_NOINLINE double RISE::FireCase::InertPlumeSeedAmplitude(const FireRunConfig& config)
 {
-	static const double amplitude=[](){const char* value=std::getenv("RISE_FIRE_INERT_SEED");if(!value)return 0.0;
-		char* end=nullptr;const double parsed=std::strtod(value,&end);
-		return end!=value&&*end==0&&std::isfinite(parsed)&&parsed>0.0&&parsed<1.0?parsed:-1.0;}();
-	return amplitude;
+	const char* value=config.Get(FireRunSetting::InertSeed);if(!value)return 0.0;
+	char* end=nullptr;const double parsed=std::strtod(value,&end);
+	return end!=value&&*end==0&&std::isfinite(parsed)&&parsed>0.0&&parsed<1.0?parsed:-1.0;
 }
 
 bool RISE::FireCase::EvaluatePilotSetpointTemperatureK(const DerivedV1& derived,
 	const bool maskCell,const double beginningTimeS,const double endTimeS,
-	double& result,std::string& error)
+	double& result,std::string& error,const bool inertPlume)
 {
 	// The r271 inert plume has no pilot.
-	if(InertPlumeSelected()){result=0.0;return true;}
+	if(inertPlume){result=0.0;return true;}
 	return EvaluatePilotSetpointTemperatureKV1(derived,maskCell,beginningTimeS,endTimeS,result,error);
 }
 
@@ -580,33 +577,35 @@ double RISE::FireCase::PilotCommandMaximumStepS(const DerivedV1& derived)
 			derived.pilotSetpointTemperatureK/derived.pilotAmbientTemperatureK));
 }
 
-float RISE::FireCase::ProductionScalarVremanOverride()
+float RISE::FireCase::ProductionScalarVremanOverride(const FireRunConfig& config)
 {
-	static const float coefficient=[](){
-		const char* text=std::getenv("RISE_FIRE_SCALAR_VREMAN_CV");
-		if(!text||!*text)return -1.0f;
-		char* end=nullptr;
-		const float value=std::strtof(text,&end);
-		return *end=='\0'&&std::isfinite(value)&&value>=0.0f?value:-1.0f;
-	}();
-	return coefficient;
+	const char* text=config.Get(FireRunSetting::ScalarVremanCv);
+	if(!text||!*text)return -1.0f;
+	char* end=nullptr;
+	const float value=std::strtof(text,&end);
+	return *end=='\0'&&std::isfinite(value)&&value>=0.0f?value:-1.0f;
+}
+
+// r271 diagnostic opt-in (RISE_FIRE_ADVECTIVE_CFL=<c>, 0 < c <= 1) replaces the advective CFL
+// number 0.5; unset or invalid keeps 0.5.
+double RISE::FireCase::AdvectiveCFL(const FireRunConfig& config)
+{
+	const char* option=config.Get(FireRunSetting::AdvectiveCFL);
+	if(!option)return 0.5;char* end=nullptr;const double value=std::strtod(option,&end);
+	return end!=option&&*end=='\0'&&std::isfinite(value)&&value>0.0&&value<=1.0?value:0.5;
 }
 
 // Minimum of advective CFL (0.5 default), buoyant gravity-wave, diffusive
 // (dx^2 / 8D), and 1.1x growth-rate caps; returns 0 on invalid/unconstrained inputs.
 double RISE::FireCase::SelectTimeStepS(const double dx,const double speed,
-	const double reducedGravity,const double diffusivity,const double previous)
+	const double reducedGravity,const double diffusivity,const double previous,
+	const double advectiveCFL)
 {
 	if(!FinitePositive(dx)||!std::isfinite(speed)||speed<0.0||
 		!std::isfinite(reducedGravity)||reducedGravity<0.0||
 		!std::isfinite(diffusivity)||diffusivity<0.0||
 		!std::isfinite(previous)||previous<0.0)return 0.0;
 	double selected=std::numeric_limits<double>::infinity();
-	// r271 diagnostic opt-in (RISE_FIRE_ADVECTIVE_CFL=<c>, 0 < c <= 1) replaces the advective CFL
-	// number 0.5; unset or invalid keeps 0.5. The selection is fixed for the process.
-	static const double advectiveCFL=[](){const char* option=std::getenv("RISE_FIRE_ADVECTIVE_CFL");
-		if(!option)return 0.5;char* end=nullptr;const double value=std::strtod(option,&end);
-		return end!=option&&*end=='\0'&&std::isfinite(value)&&value>0.0&&value<=1.0?value:0.5;}();
 	if(speed>0.0)selected=std::min(selected,advectiveCFL*dx/speed);
 	if(reducedGravity>0.0)selected=std::min(selected,
 		0.5*std::sqrt(2.0*dx/reducedGravity));

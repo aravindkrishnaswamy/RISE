@@ -50,6 +50,11 @@ namespace RISE
 	//! and neutral at its defaults.
 	struct FireCapstoneOptions
 	{
+		//! The run's settings (FireRunConfig.h): result-affecting options, run
+		//! control and diagnostics.  Empty = the library defaults; a tool that
+		//! honours the historical RISE_FIRE_* environment builds it from there
+		//! (tools/FireRunConfigEnvironment.h).
+		FireRunConfig config;
 		double resolutionTier=8.0;
 		double frameCadenceS=0.0625;
 		std::filesystem::path outputDirectory;
@@ -116,15 +121,18 @@ namespace RISE
 		const double poolDiameterM=CapstonePoolDiameterM);
 	void WriteR246WindowIdentity(std::ostream& output,const SolverFrameValues& geometry,
 		const ProductionTemporalWindowPlan& plan);
-	bool ProductionTemporalEnvironmentAccepted();
+	//! The historical "environment" scope checks, now on the run's settings:
+	//! false when a diagnostic setting that the production capstone refuses is set.
+	bool ProductionTemporalEnvironmentAccepted(const FireRunConfig& config);
 	bool ProductionTemporalHistoriesComplete(const SolverFrameValues& result);
 	bool ProductionTemporalFramesComplete(const std::vector<double>& times,
 		const std::uint64_t streamed,const double start,const double duration,const double cadence);
 	int SealProductionTemporalStop(const std::filesystem::path& outputDirectory,
 		const SolverFrameValues& result,const double targetTimeS);
-	int RebuildProductionTemporalManifest(const double resolutionTier,const double frameCadenceS,
+	int RebuildProductionTemporalManifest(const FireRunConfig& config,
+		const double resolutionTier,const double frameCadenceS,
 		const std::filesystem::path& runDirectory,const std::filesystem::path& outputPath);
-	bool OwnerCostPrefixEnvironmentAccepted();
+	bool OwnerCostPrefixEnvironmentAccepted(const FireRunConfig& config);
 	}
 }
 

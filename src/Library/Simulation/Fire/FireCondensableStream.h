@@ -21,6 +21,8 @@
 #ifndef RISE_SIMULATION_FIRE_CONDENSABLE_STREAM_H
 #define RISE_SIMULATION_FIRE_CONDENSABLE_STREAM_H
 
+#include "../../Utilities/FireRunConfig.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -154,15 +156,16 @@ namespace RISE
 			const FireCondensableSurrogateSpec& spec = FireCondensableSurrogateSpec::LevoglucosanPreviewV1(),
 			std::string* error = nullptr);
 
-		//! Parses RISE_FIRE_CONDENSABLE_YIELD from the process environment ("" / "off" / "0" -> 0.0).
+		//! Parses a RISE_FIRE_CONDENSABLE_YIELD value ("" / "off" / "0" -> 0.0).
 		//! Returns false with error text if the value is malformed or outside [0, maxAllowedYield].
 		bool ParseCondensableYieldString(
 			const std::string& text,
 			double& yieldKGPerKGFuel,
 			std::string* error = nullptr);
 
-		//! Reads RISE_FIRE_CONDENSABLE_YIELD from the process environment.
-		bool ReadCondensableYieldEnvironment(
+		//! Reads the run's RISE_FIRE_CONDENSABLE_YIELD (FireRunSetting::CondensableYield).
+		bool ReadCondensableYieldSetting(
+			const FireRunConfig& config,
 			double& yieldKGPerKGFuel,
 			bool& explicitlySet,
 			std::string* error = nullptr);

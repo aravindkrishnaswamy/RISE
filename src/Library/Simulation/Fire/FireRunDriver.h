@@ -61,6 +61,16 @@ namespace RISE
 		bool hostMemoryRetentionRED=false;
 	};
 
+	//! Mutable state of one fire run that the library once kept in process
+	//! statics: the noncanonical-detail diagnostic's memory and the fast-mode
+	//! conservation ledger's check count.  Owned by the run (FireStepRunner, or
+	//! the driver call itself when FireRunPersistenceOptions::runState is null).
+	struct FireRunState
+	{
+		FireProductionNoncanonicalDetail noncanonicalDetail;
+		std::uint64_t fastModeConservationChecks=0u;
+	};
+
 	//! One accepted step (or the time-zero frame) seen by FireRunPersistenceOptions::acceptedStepRendezvous
 	//! (simulation M2 track C).  Valid only during the call; `values` and
 	//! `checkpoint` refer to the driver's live state.
@@ -89,6 +99,10 @@ namespace RISE
 	//! neutral when left at their defaults.
 	struct FireRunPersistenceOptions
 	{
+		//! The run's settings (FireRunConfig.h).  Default: the library defaults.
+		FireRunConfig config;
+		//! The run's mutable state; null: the driver call keeps its own.
+		FireRunState* runState=nullptr;
 		std::filesystem::path checkpointPath;
 		std::filesystem::path finalCheckpointPath;
 		std::filesystem::path retainedCheckpointDirectory;
@@ -396,10 +410,10 @@ namespace RISE
 	bool R216RetainedScopeAccepted(const double tier,const bool resume,
 		const std::string& checkpointSHA,const bool continuation,const bool probe);
 	bool R216AttemptPublicationAccepted(const bool scoped,const bool computed,const std::string& kernel);
-	unsigned int FastModeConservationEvery();
-	std::uint64_t& FastModeConservationCheckCount();
-	bool FastModeConservationDue(const std::uint64_t acceptedSteps);
-	bool FastModeConservationCheck(const FireProductionProjectedHeunMetalOwnerRequest& request,
+	unsigned int FastModeConservationEvery(const FireRunConfig& config);
+	bool FastModeConservationDue(const FireRunConfig& config,const std::uint64_t acceptedSteps);
+	bool FastModeConservationCheck(const FireRunConfig& config,FireRunState& state,
+		const FireProductionProjectedHeunMetalOwnerRequest& request,
 		FireProductionProjectedHeunMetalOwnerResult& owner,const std::uint64_t stepIndex,
 		const std::vector<double>& sourcePattern,std::string& error);
 	bool PrepareR245Budget(const FireProductionProjectedHeunMetalOwnerRequest& request,
@@ -415,8 +429,8 @@ namespace RISE
 		const bool observe,std::uint64_t& bytes);
 	bool R246PreallocationPolicy(const PeriodicMACShape& shape,FireRunHostMemory::Policy& policy,
 		std::uint64_t& initialFields);
-	unsigned int FireRunWorkerCount(const unsigned int defaultWorkers);
-	double FireProductionSourceStepCapS(const double certifiedCapS);
+	unsigned int FireRunWorkerCount(const FireRunConfig& config,const unsigned int defaultWorkers);
+	double FireProductionSourceStepCapS(const FireRunConfig& config,const double certifiedCapS);
 	bool ReadTextMember(const RISECBOR64::Value& map,const char* key,std::string& value);
 	bool ReadUnsignedMember(const RISECBOR64::Value& map,const char* key,std::uint64_t& value);
 	bool ReadUnsignedArray(const RISECBOR64::Value& map,const char* key,

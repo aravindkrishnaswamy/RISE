@@ -1860,6 +1860,9 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireFastMode.h">
       <Filter>Utilities</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireRunConfig.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Utilities\FireProductionCompute.h">
       <Filter>Utilities</Filter>
     </ClInclude>

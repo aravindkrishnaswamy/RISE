@@ -56,19 +56,18 @@ bool Fail(std::string& error,const std::string& message)
 
 // ---------------------------------------------------------------- options
 //
-// Every RISE_FIRE_* variable that changes results on the production path is a
-// parameter (the list was taken from every getenv on that path in
-// src/Library: FireRunDriver/FireRunFrames, FireCase, FireFastMode,
-// FireProductionSourceKernel.h and the Metal force/advection sources).  The
-// effective value of a text option is the exact environment text the library
-// parses ("" = unset, the library default), so applying it reproduces the
-// historical behaviour byte for byte.  A JSON number is converted to its
-// shortest round-trip decimal text.
+// Every run setting that changes results on the production path is a
+// parameter (FireRunConfig.h; the settings keep their historical RISE_FIRE_*
+// names).  The effective value of a text option is the exact setting text the
+// library parses ("" = unset, the library default), so the run configuration
+// built from it reproduces the historical behaviour byte for byte.  A JSON
+// number is converted to its shortest round-trip decimal text.  The library
+// never reads these settings from the process environment.
 
 enum class Kind { Flag, Level, Text };
 struct OptionSpec {
 	const char* parameter;
-	const char* environment;
+	const char* environment;     // the run setting's documented name (FireRunConfig.h)
 	Kind kind;
 	unsigned maxLevel;           // Level: 0..maxLevel, 0 = unset
 	const char* defaultText;     // Text: effective value when unset ("" = none)
@@ -137,12 +136,6 @@ bool IsSootClosureOption(const std::string& parameter)
 		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
 		parameter=="soot_self_absorption";
 }
-bool SkipLegacyEnvironmentDefault(const std::string& parameter)
-{
-	return FireSolverOptionKeyedOnlyWhenSet(parameter) ||
-		parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
-		parameter=="soot_ltb_diameter_nm";
-}
 bool VremanZone(const std::string& t)
 {
 	// The two forms FireProductionForceMac.mm accepts, consumed completely.
@@ -191,18 +184,13 @@ const std::vector<OptionSpec>& Options()
 	};
 	return options;
 }
-constexpr const char* fastModeEnvironment = "RISE_FIRE_FAST_MODE";
-
-// M8b: how Configure hands the backend to the fire library (FireRun::FireCPUBackendRequested).
-// Not a legacy default: Configure writes it from the parameter and never reads it.
-constexpr const char* backendEnvironment = "RISE_FIRE_BACKEND";
 using namespace RISE::FireRun;
 
 // M8b: the CPU backend's status evidence (docs/SIMULATION_SOLVER_CONTRACT.md section 10).
 std::string CPUBackendDetail()
 {
 	return "experimental (M8): the r190 projected-Heun CPU owner with the r264 centred momentum carrier, "
-		"selected by parameter backend \"cpu\"; deterministic at any RISE_FIRE_WORKERS count; agrees with Metal "
+		"selected by parameter backend \"cpu\"; deterministic at any worker count (parameter workers); agrees with Metal "
 		"to binary32 rounding over the first steps of a coarse case (not bit-identical; trajectories decorrelate "
 		"later); refuses the Metal-only opt-in operators; built and tested on macOS with and without Metal "
 		"and on Windows (no Metal, no OpenVDB)";
@@ -215,8 +203,8 @@ constexpr char checkpointFormat[] = "rise.fire.methane.solver-checkpoint.v1";
 constexpr std::size_t frameBudget = std::size_t(1024)<<20; // the legacy importer's frame budget
 constexpr double capstoneCadenceS = 0.0625;
 
-// Environment text of an option value ("" = leave the variable unset).
-std::string EnvironmentText(const OptionSpec& o,const V& value)
+// Setting text of an option value ("" = leave the setting unset).
+std::string SettingText(const OptionSpec& o,const V& value)
 {
 	switch (o.kind) {
 	case Kind::Flag: return value.GetBoolean() ? "1" : "";
@@ -230,26 +218,6 @@ std::string EnvironmentText(const OptionSpec& o,const V& value)
 	}
 	}
 	return {};
-}
-
-// Legacy environment value -> parameter value; false: malformed.
-bool FromEnvironment(const OptionSpec& o,const std::string& text,V& value)
-{
-	switch (o.kind) {
-	case Kind::Flag:
-		if (text!="0" && text!="1") return false;
-		value=V::Bool(text=="1");
-		return true;
-	case Kind::Level:
-		if (text.size()!=1 || text[0]<'0' || static_cast<unsigned>(text[0]-'0')>o.maxLevel) return false;
-		value=V::Unsigned(static_cast<std::uint64_t>(text[0]-'0'));
-		return true;
-	case Kind::Text:
-		if (!o.valid(text)) return false;
-		value=V::String(text);
-		return true;
-	}
-	return false;
 }
 
 // Parameter value (CBOR from JSON or canonical CBOR) -> canonical value.
@@ -281,39 +249,16 @@ bool FromParameter(const OptionSpec& o,const V& input,V& value,std::string& erro
 
 // ---------------------------------------------------------------- process-wide state
 
-// The fire library caches most option values on first use, so the options
-// are applied to the process environment once (transitional, see Configure).
+// The fire solver holds no process-wide state: its run settings are this
+// instance's FireRunConfig, passed down explicitly to the fire library.
 struct ProcessState {
-	std::mutex mutex;
-	bool applied=false;
-	std::vector<std::pair<std::string,std::string>> environment; // name -> text, "" = unset
 	int live=0;
+	std::mutex mutex;
 };
 ProcessState& Process()
 {
 	static ProcessState state;
 	return state;
-}
-
-bool SetVariable(const std::string& name,const std::string& text)
-{
-#if defined(_WIN32)
-	return _putenv_s(name.c_str(),text.c_str())==0;
-#else
-	return text.empty() ? ::unsetenv(name.c_str())==0 : ::setenv(name.c_str(),text.c_str(),1)==0;
-#endif
-}
-
-bool EnvironmentMatches(const std::vector<std::pair<std::string,std::string>>& wanted,std::string& error)
-{
-	for (const auto& w : wanted) {
-		const char* value=std::getenv(w.first.c_str());
-		const bool ok=w.second.empty() ? (!value || !*value) : (value && w.second==value);
-		if (!ok) return Fail(error,"environment "+w.first+"="+(value?value:"(unset)")+
-			" differs from the configured fire option ("+(w.second.empty()?"unset":w.second)+
-			"); the process environment changed after Configure");
-	}
-	return true;
 }
 
 // ---------------------------------------------------------------- little codecs
@@ -453,7 +398,7 @@ bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapston
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
 		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
 		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
-		capstone.fuelId);
+		capstone.fuelId,capstone.config);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -531,11 +476,7 @@ private:
 	FireRun::SolverFrameValues returned_;
 	Implementation::FireSequenceManifest template_;
 	// configuration
-	V defaults_ = V::MapValue({});                                   // parameter defaults from the legacy environment
-	std::vector<std::pair<std::string,std::string>> fromEnvironment_; // parameter <- "VARIABLE=value"
-	std::string environmentError_;
 	V effective_;
-	std::vector<std::pair<std::string,std::string>> environment_;     // variable -> applied text ("" unset)
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
 	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false;
 	std::string metalDetail_;
@@ -576,33 +517,6 @@ FireSolver::FireSolver()
 		std::lock_guard<std::mutex> hold(Process().mutex);
 		++Process().live;
 	}
-	// The legacy environment, read once here at the factory boundary, supplies
-	// parameter defaults; explicit parameters win.
-	V::Members members;
-	for (const auto& o : Options()) {
-		// Not a legacy default (like backend): pilot_duration and the Phase 1a/1b LSP/LTB
-		// options come from the parameter alone (or v5 defaults), so a stray environment
-		// variable never silently changes a scene's fire.
-		if (SkipLegacyEnvironmentDefault(o.parameter)) continue;
-		const char* text=std::getenv(o.environment);
-		if (!text || !*text) continue;
-		V value;
-		if (!FromEnvironment(o,text,value)) {
-			environmentError_="legacy environment "+std::string(o.environment)+"="+text+" is not a valid "+o.parameter;
-			continue;
-		}
-		members.emplace_back(o.parameter,value);
-		fromEnvironment_.emplace_back(o.parameter,std::string(o.environment)+"="+text);
-	}
-	if (const char* text=std::getenv(fastModeEnvironment); text && *text) {
-		if (std::strcmp(text,"0")!=0 && std::strcmp(text,"1")!=0)
-			environmentError_=std::string("legacy environment ")+fastModeEnvironment+"="+text+" is not 0 or 1";
-		else {
-			members.emplace_back("mode",V::String(std::strcmp(text,"1")==0 ? "fast" : "certified"));
-			fromEnvironment_.emplace_back("mode",std::string(fastModeEnvironment)+"="+text);
-		}
-	}
-	defaults_=V::MapValue(members);
 }
 
 FireSolver::~FireSolver()
@@ -652,10 +566,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		if (Process().live>1) return Fail(error,"only one fire solver may exist in a process (the fire library keeps process-wide state)");
 	}
 	if (phase_!=Phase::Unconfigured && phase_!=Phase::Configured) return Fail(error,"fire solver is already running");
-	if (!environmentError_.empty()) return Fail(error,environmentError_);
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
-		"heat_release_rate_kw","mode","backend","fuel"};
+		"heat_release_rate_kw","mode","backend","fuel","workers"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -686,7 +599,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		return Fail(error,"parameter heat_release_rate_kw must be a finite number");
 	if (!FireFuelPoolCaseSupported(fuelId,diameter,hrr,error)) return false;
 	std::string mode="certified";
-	if (const V* v=given("mode") ? given("mode") : defaults_.Find("mode")) {
+	if (const V* v=given("mode")) {
 		if (v->GetType()!=V::Text || (v->GetText()!="certified" && v->GetText()!="fast"))
 			return Fail(error,"parameter mode must be \"certified\" or \"fast\"");
 		mode=v->GetText();
@@ -701,15 +614,15 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"parameter backend must be \"metal\" or \"cpu\"");
 		cpu_=v->GetText()=="cpu";
 	}
-	// Result-affecting options: explicit > legacy environment > v5/library default.
+	// Result-affecting options: explicit > v5/library default.  (The process
+	// environment no longer supplies defaults: it never changes a scene's fire.)
 	V::Members options;
-	std::vector<std::pair<std::string,std::string>> environment;
 	std::vector<std::string> notes;
 	FireSootOptionResolution soot;
 	soot.fuelId=fuelId;
 	for (const auto& o : Options()) {
 		V value;
-		bool explicitOrEnv=false;
+		bool explicitValue=false;
 		if (const V* v=given(o.parameter)) {
 			if (IsSootClosureOption(o.parameter) && o.kind==Kind::Text &&
 				v->GetType()==V::Text && v->GetText().empty()) {
@@ -717,12 +630,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 				value=V::String("");
 			} else {
 				if (!FromParameter(o,*v,value,error)) return false;
-				explicitOrEnv=true;
+				explicitValue=true;
 			}
-		} else if (const V* v=defaults_.Find(o.parameter)) {
-			value=*v;
-			explicitOrEnv=true;
-			for (const auto& f : fromEnvironment_) if (f.first==o.parameter) notes.push_back(std::string(o.parameter)+" from legacy "+f.second);
 		} else {
 			value=o.kind==Kind::Flag ? V::Bool(false) : o.kind==Kind::Level ? V::Unsigned(0) : V::String(o.defaultText);
 		}
@@ -744,15 +653,15 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			double yieldVal=0.0;
 			soot.nonzeroMethaneSootYield=!value.GetText().empty() &&
 				(!ParseDouble(value.GetText(),yieldVal) || yieldVal!=0.0);
-		} else if (std::strcmp(o.parameter,"soot_lsp_prefactor")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_lsp_prefactor")==0 && explicitValue) {
 			soot.hasSootLspPrefactor=true; soot.sootLspPrefactor=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_ltb_mixing_cap")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_ltb_mixing_cap")==0 && explicitValue) {
 			soot.hasSootLtbMixingCap=true; soot.sootLtbMixingCap=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_ltb_diameter_nm")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_ltb_diameter_nm")==0 && explicitValue) {
 			soot.hasSootLtbDiameterNM=true; soot.sootLtbDiameterNM=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_radiative_fraction_cap")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_radiative_fraction_cap")==0 && explicitValue) {
 			soot.hasSootRadiativeFractionCap=true; soot.sootRadiativeFractionCap=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_self_absorption")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_self_absorption")==0 && explicitValue) {
 			soot.hasSootSelfAbsorption=true; soot.sootSelfAbsorption=value.GetIntegerArgument();
 		}
 		options.emplace_back(o.parameter,value);
@@ -766,11 +675,26 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		else if (m.first=="soot_radiative_fraction_cap") m.second=V::String(soot.sootRadiativeFractionCap);
 		else if (m.first=="soot_self_absorption") m.second=V::Unsigned(soot.sootSelfAbsorption);
 	}
-	for (std::size_t i=0;i<Options().size();++i)
-		environment.emplace_back(Options()[i].environment,EnvironmentText(Options()[i],options[i].second));
-	if (!given("mode")) for (const auto& f : fromEnvironment_) if (f.first=="mode") notes.push_back("mode from legacy "+f.second);
-	environment.emplace_back(fastModeEnvironment,fast_ ? "1" : "");
-	environment.emplace_back(backendEnvironment,cpu_ ? "cpu" : "");
+	// The run's settings: each option's setting text (unset where "" = the library
+	// default), fast mode and the backend.  Passed down explicitly (FireRunConfig.h).
+	FireRunConfig runConfig;
+	for (std::size_t i=0;i<Options().size();++i) {
+		FireRunSetting setting;
+		if (!FireRunConfig::Find(Options()[i].environment,setting))
+			return Fail(error,std::string("fire option ")+Options()[i].parameter+" has no run setting");
+		const std::string text=SettingText(Options()[i],options[i].second);
+		if (!text.empty()) runConfig.Set(setting,text);
+	}
+	if (fast_) runConfig.Set(FireRunSetting::FastMode,"1");
+	if (cpu_) runConfig.Set(FireRunSetting::Backend,"cpu");
+	// Run control, never keyed: the CPU worker count (RISE_FIRE_WORKERS; default eight).
+	// Every worker-parallel reduction is fixed-order, so it never changes a byte.
+	if (const V* v=given("workers")) {
+		double count=0;
+		if (!Number(v,count) || count<1 || count>static_cast<double>(FireSim::FireWorkerCapacity()) || std::floor(count)!=count)
+			return Fail(error,"parameter workers must be an integer from 1 to "+std::to_string(FireSim::FireWorkerCapacity()));
+		runConfig.Set(FireRunSetting::Workers,std::to_string(static_cast<unsigned>(count)));
+	}
 	auto option=[&](const char* name) -> const V& {
 		for (const auto& m : options) if (m.first==name) return m.second;
 		return options.front().second;
@@ -814,27 +738,6 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"soot_lsp_prefactor requires soot_radiative_fraction_cap");
 	}
 
-	// TRANSITIONAL (M2): the fire library still reads these options from the
-	// process environment, much of it once per process, below this adapter.
-	// The effective options are written to the environment here, once per
-	// process and before anything in the fire library reads them; Start and
-	// Restore verify that the environment still holds exactly these values.
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		auto& p=Process();
-		if (p.applied && p.environment!=environment)
-			return Fail(error,"this process already runs fire with other options; one fire configuration per process");
-		if (!p.applied) {
-			for (const auto& e : environment)
-				if (!SetVariable(e.first,e.second)) return Fail(error,"cannot set "+e.first);
-			p.applied=true;
-			p.environment=environment;
-		}
-	}
-	environment_=environment;
-	if (!EnvironmentMatches(environment_,error)) return false;
-	notes.push_back("transitional: the result-affecting options are applied to the process environment "
-		"(RISE_FIRE_*) once per process; the fire library still reads them there");
 	if (!pilotDuration.empty())
 		notes.push_back("SYNTHETIC_NON_PREDICTIVE: pilot_duration "+pilotDuration+" holds the ignition pilot (the "
 			"burner-rim ring of floor cells at 900 K) for "+pilotDuration+" flow-through times instead of 1. It is a "
@@ -848,6 +751,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	metalDetail_=capability.available ? capability.deviceName : capability.structuredError;
 
 	capstone_=FireRun::FireCapstoneOptions();
+	capstone_.config=runConfig;
 	capstone_.resolutionTier=tier_;
 	capstone_.frameCadenceS=cadence;
 	capstone_.outputDirectory=fs::path("unbound-side-output");
@@ -855,8 +759,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	capstone_.poolDiameterM=diameter;
 	capstone_.heatReleaseRateKW=hrr;
 	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch_);
-	if (planned==91) return Fail(error,"the production fire launch refuses this environment (diagnostic RISE_FIRE_* "
-		"variables such as RISE_FIRE_TEMPORAL_RESUME or RISE_FIRE_PROFILE are set) or tier");
+	if (planned==91) return Fail(error,"the production fire launch refuses this tier or these run settings");
 	if (planned!=0) return Fail(error,"the production fire case could not be derived: "+launch_.launchCase.structuredError);
 	statisticsStartS_=launch_.window.statisticsStartS;
 	targetS_=launch_.window.targetTimeS;
@@ -905,7 +808,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	c.outputs={volume};
 	c.physicalRecords=envelope;
 	std::string cpuDetail;
-	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(cpuDetail);
+	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(runConfig,cpuDetail);
 	out.capabilities.backends={
 		{"metal",BackendStatus::Supported,metal_,metalDetail_},
 		{"cpu",BackendStatus::Experimental,cpuAvailable,cpuAvailable ? CPUBackendDetail() :
@@ -946,10 +849,10 @@ bool FireSolver::Startable(std::string& error) const
 		"(run it through rise-sim)");
 	if (cpu_) {
 		std::string why;
-		if (!FireRun::FireCPUBackendOptionsSupported(why)) return Fail(error,why);
+		if (!FireRun::FireCPUBackendOptionsSupported(capstone_.config,why)) return Fail(error,why);
 	} else if (!metal_) return Fail(error,"the fire solver needs its Metal backend, unavailable here: "+metalDetail_+
 		" (parameter backend \"cpu\" selects the experimental CPU backend)");
-	return EnvironmentMatches(environment_,error);
+	return true;
 }
 
 bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
@@ -1417,14 +1320,6 @@ bool ResolveFireSootDefaults(FireSootOptionResolution& r)
 	if (!r.hasSootLtbDiameterNM)
 		r.sootLtbDiameterNM=lspActive ? defaultDp : "";
 	return true;
-}
-
-std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()
-{
-	std::vector<std::pair<std::string,std::string>> out;
-	for (const auto& o : Options()) out.emplace_back(o.parameter,o.environment);
-	out.emplace_back("mode",fastModeEnvironment);
-	return out;
 }
 
 bool RegisterFireSolver(std::string& error)

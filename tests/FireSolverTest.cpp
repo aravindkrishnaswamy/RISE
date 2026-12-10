@@ -4,10 +4,10 @@
 // frames).
 //
 //   configuration  every result-affecting option changes the cache key,
-//                  RISE_FIRE_WORKERS does not, legacy environment values are
-//                  defaults that explicit parameters override, malformed
-//                  values and a changed environment at Start are refused,
-//                  one fire solver per process
+//                  the run-control parameter workers does not, the process
+//                  environment (RISE_FIRE_*) never changes a configuration
+//                  (the fire library reads its run settings only from the
+//                  solver's FireRunConfig), malformed values are refused
 //   bake           sealed native cache; each native frame is byte-identical
 //                  to importing the sealed legacy sequence the bake also
 //                  wrote, decodes to the same voxels, and fire_medium's
@@ -37,6 +37,7 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
 #include "../src/Library/Simulation/Fire/FireRun.h"
+#include "../tools/FireRunConfigEnvironment.h"
 #include "TestChildProcess.h"
 #include "TestTempDir.h"
 
@@ -127,7 +128,8 @@ int ConfigureChild(const char* parameterFile)
 	return 0;
 }
 
-// Child entry: the environment changes between Configure and Start.
+// Child entry: the process environment changes between Configure and Start; the
+// solver's run settings are its own, so Start is unaffected.
 int StartMismatchChild(const char* parameterFile, const char* side)
 {
 	std::string error;
@@ -143,9 +145,9 @@ int StartMismatchChild(const char* parameterFile, const char* side)
 	setenv("RISE_FIRE_METHANE_SOOT_YIELD", "0.4", 1);
 #endif
 	if (!solver->SetSideOutputDirectory(side, error)) return 1;
-	if (solver->Start(error)) { std::cout << "STARTED\n"; return 1; }
+	if (solver->Start(error)) { std::cout << "STARTED\n"; return 0; }
 	std::cout << "START_REFUSED " << error << "\n";
-	return 0;
+	return 1;
 }
 
 // Child entry: a second live fire solver in one process is refused.
@@ -170,6 +172,8 @@ int CapstoneChild(const char* directory)
 	o.resolutionTier = 6.0; o.frameCadenceS = 0.0625; o.outputDirectory = directory;
 	o.windowS = 0.13; o.hasTemporalFrameOrigin = true; o.temporalFrameOriginS = 0.0625;
 	o.sealPartialWindow = true;
+	// The capstone command line's settings come from its environment (tools/FireRunConfigEnvironment.h).
+	o.config = FireRunConfigFromEnvironment();
 	return FireRun::RunProductionTemporalCapstone(o);
 }
 #endif
@@ -262,7 +266,7 @@ void Configuration(const fs::path& root, bool metal)
 		{"soot_ltb_diameter_nm", V::String("15"), &base},
 		{"condensable_yield", V::String("0.015"), &woodBase},
 		{"enclosure_skirt_m", V::String("0.25"), &base}};
-	const auto names = FireSolverEnvironmentOptions();
+	const auto infos = FireSolverOptionInfos();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
 		V::Members m = Window({{c.name, c.value}});
@@ -276,9 +280,9 @@ void Configuration(const fs::path& root, bool metal)
 			"' base '" + base.key + "'\n" + changed.output);
 		covered.insert(c.name);
 	}
-	bool all = true;
-	for (const auto& n : names) all = all && covered.count(n.first);
-	Check(all && names.size() == changes.size(), "every result-affecting option is covered");
+	bool all = covered.count("mode") == 1;
+	for (const auto& info : infos) all = all && covered.count(info.parameter);
+	Check(all && infos.size() + 1 == changes.size(), "every result-affecting option is covered");
 
 	// The sustained pilot is keyed only when set (every existing configuration keeps its
 	// effective parameters), is not a legacy default, and says what it is.
@@ -332,14 +336,15 @@ void Configuration(const fs::path& root, bool metal)
 		lspInert.code != 0 && lspUncoupled.code != 0 && saUncoupled.code != 0,
 		"soot_lsp_prefactor outside (0, 1000] or combined with conflicts or radiative opt-out is refused fail-closed",
 		lspZero.output + lspHuge.output + lspYield.output + lspSheet.output + lspInert.output + lspUncoupled.output + saUncoupled.output);
-	// Legacy environment still supplies methane_soot_yield and soot_sheet_oxidation as defaults,
-	// so explicit soot_lsp_prefactor conflicts with them; an explicit zero yield is not a conflict.
+	// The process environment supplies no soot defaults (a stray yield or sheet-oxidation
+	// variable changes nothing); an explicit zero yield is not a conflict.
 	const auto lspEnvYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_METHANE_SOOT_YIELD=0.03"});
 	const auto lspEnvSheet = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_SOOT_SHEET_OXIDATION=1"});
 	const auto lspZeroYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"methane_soot_yield", V::String("0")}}));
 	const auto lspText = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}));
-	Check(lspEnvYield.code != 0 && lspEnvSheet.code != 0 && lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == base.key,
-		"soot_lsp_prefactor is refused against a legacy-environment soot yield or sheet oxidation, accepts an explicit zero "
+	Check(lspEnvYield.code == 0 && lspEnvYield.key == base.key && lspEnvSheet.code == 0 && lspEnvSheet.key == base.key &&
+		lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == base.key,
+		"soot_lsp_prefactor ignores a soot yield or sheet oxidation in the process environment, accepts an explicit zero "
 		"yield, and keys the text \"0.68\" identically to the v5 default",
 		lspEnvYield.output + lspEnvSheet.output + lspZeroYield.output + lspText.output);
 	// LTB overrides: require active soot_lsp_prefactor, validate range, normalize numeric and text equally.
@@ -521,37 +526,42 @@ void Configuration(const fs::path& root, bool metal)
 			woodEnclosed.output + woodEncOff.output + badEncHigh.output + badEncNeg.output);
 	}
 
-	// Environment: workers do not enter the key; legacy values are defaults.
-	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});
-	Check(workers.code == 0 && workers.key == base.key, "RISE_FIRE_WORKERS does not change the cache key", workers.output);
+	// Run control: the worker count is a parameter that never enters the key.
+	const auto workers = Configure(root, Window({{"workers", V::Unsigned(3)}}));
+	const auto noWorkers = Configure(root, Window({{"workers", V::Unsigned(0)}}));
+	Check(workers.code == 0 && workers.key == base.key && workers.effective == base.effective && noWorkers.code != 0,
+		"the workers parameter does not change the cache key, and 0 workers are refused", workers.output + noWorkers.output);
+	// The process environment never changes a configuration: the fire library reads its run
+	// settings only from the solver's FireRunConfig (AbiAndCodeInvariantsTest bans RISE_FIRE_* reads).
 	const auto explicitYield = Configure(root, Window({{"methane_soot_yield", V::String("0.3")}}));
+	const auto workersEnv = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});
 	const auto fromEnvironment = Configure(root, Window(), {"RISE_FIRE_METHANE_SOOT_YIELD=0.3"});
-	Check(fromEnvironment.code == 0 && fromEnvironment.key == explicitYield.key &&
-		fromEnvironment.effective == explicitYield.effective &&
-		fromEnvironment.output.find("methane_soot_yield from legacy RISE_FIRE_METHANE_SOOT_YIELD=0.3") != std::string::npos,
-		"a legacy environment value becomes the effective parameter and is reported", fromEnvironment.output);
 	const auto overridden = Configure(root, Window({{"methane_soot_yield", V::String("0.3")}}),
 		{"RISE_FIRE_METHANE_SOOT_YIELD=0.4"});
-	Check(overridden.code == 0 && overridden.key == explicitYield.key, "explicit parameters override the environment",
-		overridden.output);
+	const auto fastEnv = Configure(root, Window(), {"RISE_FIRE_FAST_MODE=1"});
+	const auto malformedEnv = Configure(root, Window(), {"RISE_FIRE_INERT_PLUME=yes"});
+	Check(workersEnv.code == 0 && workersEnv.key == base.key &&
+		fromEnvironment.code == 0 && fromEnvironment.key == base.key && fromEnvironment.effective == base.effective &&
+		fromEnvironment.output.find("legacy") == std::string::npos &&
+		overridden.code == 0 && overridden.key == explicitYield.key &&
+		fastEnv.code == 0 && fastEnv.key == base.key &&
+		malformedEnv.code == 0 && malformedEnv.key == base.key,
+		"RISE_FIRE_* variables in the process environment change no configuration",
+		workersEnv.output + fromEnvironment.output + overridden.output + fastEnv.output + malformedEnv.output);
 	const auto number = Configure(root, Window({{"methane_soot_yield", V::Float(0.3)}}));
 	Check(number.code == 0 && number.key == explicitYield.key, "a JSON number maps to the same option text", number.output);
-	const auto fastEnv = Configure(root, Window(), {"RISE_FIRE_FAST_MODE=1"});
-	Check(fastEnv.code == 0 && fastEnv.key == fast.key, "RISE_FIRE_FAST_MODE=1 selects fast mode", fastEnv.output);
 
 	// Refusals.
 	const auto badValue = Configure(root, Window({{"methane_soot_yield", V::String("0.9")}}));
 	const auto unknown = Configure(root, Window({{"colour", V::String("red")}}));
 	const auto needsCompact = Configure(root, Window({{"vreman_zone", V::String("below:16:0.2857")}}));
-	const auto badEnv = Configure(root, Window(), {"RISE_FIRE_INERT_PLUME=yes"});
 	const auto badTier = Configure(root, Window({{"tier", V::Unsigned(7)}}));
-	Check(badValue.code != 0 && unknown.code != 0 && needsCompact.code != 0 && badEnv.code != 0 && badTier.code != 0 &&
-		unknown.output.find("unknown parameter") != std::string::npos &&
-		badEnv.output.find("RISE_FIRE_INERT_PLUME") != std::string::npos,
-		"malformed values, unknown parameters, missing prerequisites and malformed legacy variables are refused",
-		badValue.output + unknown.output + needsCompact.output + badEnv.output + badTier.output);
+	Check(badValue.code != 0 && unknown.code != 0 && needsCompact.code != 0 && badTier.code != 0 &&
+		unknown.output.find("unknown parameter") != std::string::npos,
+		"malformed values, unknown parameters and missing prerequisites are refused",
+		badValue.output + unknown.output + needsCompact.output + badTier.output);
 
-	// The environment changed after Configure: Start refuses.
+	// The environment changed after Configure: Start is unaffected (it needs Metal here).
 	Bytes bytes;
 	std::string error;
 	RISECBOR64::Encode(V::MapValue(Window()), bytes, &error);
@@ -560,9 +570,9 @@ void Configuration(const fs::path& root, bool metal)
 	const int mismatch = Run({"--start-mismatch-child", (root/"window.cbor").string(), (root/"mismatch-side").string()},
 		{}, root/"mismatch.log");
 	const auto mismatchLog = ReadText(root/"mismatch.log");
-	Check(mismatch == 0 && (metal ? mismatchLog.find("RISE_FIRE_METHANE_SOOT_YIELD=0.4 differs") != std::string::npos :
-		mismatchLog.find("Metal") != std::string::npos),
-		"Start refuses an environment that differs from the effective options", mismatchLog);
+	Check(metal ? (mismatch == 0 && mismatchLog.find("STARTED") != std::string::npos) :
+		mismatchLog.find("Metal") != std::string::npos,
+		"Start does not depend on the process environment after Configure", mismatchLog);
 	const int second = Run({"--second-instance-child", (root/"window.cbor").string()}, {}, root/"second.log");
 	Check(second == 0 && ReadText(root/"second.log").find("only one fire solver") != std::string::npos,
 		"a second live fire solver in one process is refused", ReadText(root/"second.log"));

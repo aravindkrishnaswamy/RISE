@@ -44,6 +44,7 @@
 #include <sstream>
 #include <map>
 #include <mutex>
+#include <tuple>
 
 namespace RISE
 {
@@ -56,7 +57,7 @@ namespace RISE
 	}
 
 	// Internal test-evidence preflight shared with FireProductionProjectionMac.mm.
-	bool ValidateFireProductionRestorationCycleProbe(
+	bool ValidateFireProductionRestorationCycleProbe( const FireRunConfig& config,
 		unsigned int& cycleCount,bool& enabled,std::string* error );
 
 	namespace
@@ -621,7 +622,8 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride>& packed,
 			MetalResidentTransportParameters& parameters,std::string* error,
-			const FireSimulationMethaneRecord& thermochemistry=FireSimulationMethaneRecord::PhysicalV1() )
+			const FireSimulationMethaneRecord& thermochemistry=FireSimulationMethaneRecord::PhysicalV1(),
+			const float scalarVremanOverride=-1.0f )
 		{
 			packed.fill(0.0f);
 			const FireSimulationTransportRecord& transport=
@@ -667,9 +669,9 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 			}
 			parameters.turbulentPrandtl=static_cast<float>(transport.TurbulentPrandtl());
 			parameters.turbulentSchmidt=static_cast<float>(transport.TurbulentSchmidt());
-			// r271 diagnostic (opt-in RISE_FIRE_SCALAR_VREMAN_CV=<C_v>=0): overrides the scalar (heat/species)
-			// Vreman coefficient, 0 switching scalar SGS diffusion off. Unset keeps the transport record's C_v.
-			const float scalarVremanOverride=FireCase::ProductionScalarVremanOverride();
+			// r271 diagnostic (opt-in RISE_FIRE_SCALAR_VREMAN_CV=<C_v>=0; the run's
+			// FireCase::ProductionScalarVremanOverride): overrides the scalar (heat/species)
+			// Vreman coefficient, 0 switching scalar SGS diffusion off. Negative keeps the transport record's C_v.
 			parameters.vremanCoefficient=scalarVremanOverride>=0.0f?scalarVremanOverride:
 				static_cast<float>(transport.VremanCv());
 			parameters.thermochemistryIdentity=ResidentRecordIdentity(thermochemistry.RecordId());
@@ -925,7 +927,9 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 		id<MTLComputePipelineState> NameProducerKernel(id<MTLComputePipelineState> pipeline,
 			const char* name)
 		{
-			if(pipeline&&std::getenv("RISE_FIRE_PRODUCER_KERNEL_PROFILE")){
+			// Recorded for every pipeline (a few dozen names per compiled library); only a
+			// run with RISE_FIRE_PRODUCER_KERNEL_PROFILE reads them.
+			if(pipeline){
 				std::lock_guard<std::mutex> lock(ProducerKernelNameMutex);
 				ProducerKernelNames[(__bridge const void*)pipeline]=name;
 			}
@@ -944,12 +948,13 @@ kernel void merkle_root(device const uchar* child [[buffer(0)]],device uchar* ro
 			unsigned int stage_,iteration_;
 			bool enabled_,valid_;
 		public:
-			ProducerKernelProfile(id<MTLCommandBuffer> command,unsigned int stage,unsigned int iteration)
+			ProducerKernelProfile(const FireRunConfig& config,id<MTLCommandBuffer> command,unsigned int stage,
+				unsigned int iteration)
 				:command_(command),samples_(nil),stage_(stage),iteration_(iteration),
-				enabled_(std::getenv("RISE_FIRE_PRODUCER_KERNEL_PROFILE")!=nullptr),valid_(!enabled_)
+				enabled_(config.IsSet(FireRunSetting::ProducerKernelProfile)),valid_(!enabled_)
 			{
 				if(!enabled_)return;
-				if(std::strcmp(std::getenv("RISE_FIRE_PRODUCER_KERNEL_PROFILE"),"1")!=0||
+				if(!config.Is(FireRunSetting::ProducerKernelProfile,"1")||
 					ActiveProducerKernelProfile||!command)return;
 				id<MTLDevice> device=[command device];
 				if(![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary])return;
@@ -1808,7 +1813,8 @@ kernel void fold_methane_advective_anomaly_target(device const float2* deviation
 
 			// Isolated r183 candidate source. Ordinary production does not compile or
 			// create these pipelines; only the explicit diagnostic owner below can
-			// instantiate this library.
+			// instantiate this library.  SingleStageFCTVariantSource applies a run's
+			// r271 FCT alpha opt-in.
 			static const char* SingleStageFCTSource()
 		{
 			static const std::string source=R"METAL(
@@ -2271,17 +2277,21 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
  atomic_fetch_max_explicit(maximumScaleBits,as_type<uint>(scale),memory_order_relaxed);
 }
 )METAL";
+			return source.c_str();
+		}
 			// r271 diagnostic (opt-in RISE_FIRE_FCT_ALPHA_ONE=1 or 0): force the scalar FCT face alpha to 1 (full
 			// high-order correction) or 0 (first-order donor cell); the commit still checks positivity and the
-			// enthalpy bounds and fails the step if they break.
-			static const std::string selected=[](){const char* value=std::getenv("RISE_FIRE_FCT_ALPHA_ONE");
-				if(!value||(std::string(value)!="1"&&std::string(value)!="0"))return source;
+			// enthalpy bounds and fails the step if they break.  Any other value keeps the source unchanged.
+			static std::string SingleStageFCTVariantSource(const std::string& fctAlpha)
+			{
+				const std::string source=SingleStageFCTSource();
+				const char* value=fctAlpha.c_str();
+				if(std::string(value)!="1"&&std::string(value)!="0")return source;
 				const bool one=std::string(value)=="1";
 				const std::string at="alpha[gid]=clamp(accepted,0.0f,1.0f);";std::string out=source;
 				const std::size_t where=out.find(at);if(where==std::string::npos||out.find(at,where+1u)!=std::string::npos)return source;
-				out.replace(where,at.size(),one?"alpha[gid]=isfinite(accepted)?1.0f:0.0f;":"alpha[gid]=isfinite(accepted)?0.0f:0.0f;");return out;}();
-			return selected.c_str();
-		}
+				out.replace(where,at.size(),one?"alpha[gid]=isfinite(accepted)?1.0f:0.0f;":"alpha[gid]=isfinite(accepted)?0.0f:0.0f;");return out;
+			}
 
 			bool Valid() const
 			{
@@ -2318,8 +2328,10 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
 			id<MTLComputePipelineState> fillOne;
 			id<MTLComputePipelineState> commutingIdentity;
 			std::string error;
+			//! SHA-256 of the library source this context compiled (its variant's).
+			std::string sourceSHA256;
 
-			SingleStageFCTMetalContext() : device(nil),queue(nil),buildFluxPair(nil),
+			explicit SingleStageFCTMetalContext(const std::string& fctAlpha) : device(nil),queue(nil),buildFluxPair(nil),
 				averageFluxPair(nil),validateFluxPair(nil),buildRatios(nil),
 				buildFaceAlpha(nil),commitScalar(nil),compatibleStageRate(nil),centeredCarrier(nil),applyMomentumRate(nil),
 				extractGasDensity(nil),fillOne(nil),commutingIdentity(nil)
@@ -2332,8 +2344,10 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
 					if(@available(macOS 15.0,*))options.mathMode=MTLMathModeSafe;
 					else{error="production single-stage FCT diagnostic requires Metal safe math mode";return;}
 					NSError* metalError=nil;
-					NSString* source=[NSString stringWithUTF8String:
-						MetalRemapContext::SingleStageFCTSource()];
+					const std::string variantSource=MetalRemapContext::SingleStageFCTVariantSource(fctAlpha);
+					sourceSHA256=RISECBOR64::SHA256Hex(reinterpret_cast<const unsigned char*>(
+						variantSource.data()),variantSource.size());
+					NSString* source=[NSString stringWithUTF8String:variantSource.c_str()];
 					id<MTLLibrary> library=[device newLibraryWithSource:source options:options error:&metalError];
 					if(!library){error=MetalError(
 						"production single-stage FCT diagnostic library compilation failed",
@@ -2373,6 +2387,36 @@ kernel void fct_commuting_identity(device const float* beginning [[buffer(0)]],
 					commutingIdentity&&error.empty();
 			}
 		};
+
+		// The resident transport library's compile-time variant: the stage-token
+		// placement and a run's opt-ins that change its source or pipeline choice
+		// (FireRunConfig.h).  Each distinct variant compiles once and is kept for the
+		// process: a cache of immutable compiled pipelines, not run state.
+		struct ResidentTransportKernelVariant
+		{
+			bool stageTokens=false,fastMode=false,compactViscousStencil=false,nearWallWale=false;
+			std::string scalarSlope,wallSlope;   // a recognised opt-in value, or ""
+			bool operator<(const ResidentTransportKernelVariant& other) const
+			{
+				return std::tie(stageTokens,fastMode,compactViscousStencil,nearWallWale,scalarSlope,wallSlope)<
+					std::tie(other.stageTokens,other.fastMode,other.compactViscousStencil,other.nearWallWale,
+						other.scalarSlope,other.wallSlope);
+			}
+		};
+		ResidentTransportKernelVariant ResidentTransportVariant(const FireRunConfig& config,const bool stageTokens)
+		{
+			ResidentTransportKernelVariant variant;
+			variant.stageTokens=stageTokens;
+			variant.fastMode=FireSim::FireFastMode(config);
+			// r271 A/B: heat and species take the compact-stencil nu_t with the momentum
+			// when the run's force context selected the compact stencil.
+			variant.compactViscousStencil=FireProductionForceMetalCompactViscousStencil(config);
+			variant.nearWallWale=FireProductionForceMetalNearWallWale(config);
+			if(config.Is(FireRunSetting::ScalarSlope,"central")||config.Is(FireRunSetting::ScalarSlope,"superbee"))
+				variant.scalarSlope=config.Get(FireRunSetting::ScalarSlope);
+			if(config.Is(FireRunSetting::WallSlope,"linear"))variant.wallSlope="linear";
+			return variant;
+		}
 
 		struct ResidentTransportMetalContext
 		{
@@ -4112,10 +4156,18 @@ kernel void owner_issue_publication(device const ulong* p0 [[buffer(0)]],
  hash^=l2[0];hash*=1099511628211ul;
  hash^=p.attempt;hash*=1099511628211ul;output[0]=hash==0ul?1ul:hash;}
 )METAL";
+				return source.c_str();
+			}
+
+			// The library source of a run's r271 slope opt-ins (FireRunConfig.h); unset or
+			// unrecognised values keep Source() unchanged.
+			static std::string SlopeVariantSource(const char* scalarSlope,const char* wallSlope)
+			{
+				const std::string source=Source();
 				// r271 diagnostic (opt-in RISE_FIRE_SCALAR_SLOPE=central|superbee): scalar reconstruction uses the
 				// unlimited centred slope, or the more compressive superbee limiter, instead of MC; FCT still
 				// enforces positivity and the enthalpy bounds.
-				static const std::string selected=[](){const char* value=std::getenv("RISE_FIRE_SCALAR_SLOPE");
+				const std::string selected=[&](){const char* value=scalarSlope;
 					if(!value||(std::string(value)!="central"&&std::string(value)!="superbee"))return source;
 					const bool central=std::string(value)=="central";
 					const std::string mc="inline float pf_mc(float backward,float forward){if(backward*forward<=0.0f)return 0.0f;\n"
@@ -4131,7 +4183,7 @@ kernel void owner_issue_publication(device const ulong* p0 [[buffer(0)]],
 				// r271 diagnostic (opt-in RISE_FIRE_WALL_SLOPE=linear): at a wall side the scalar ghost value is the
 				// linear extrapolation 2 q_0 - q_1 instead of q_0, so the wall cell's normal slope is its one-sided
 				// interior difference rather than zero (the wall face itself still carries no flux).
-				static const std::string walled=[](){const char* value=std::getenv("RISE_FIRE_WALL_SLOPE");
+				const std::string walled=[&](){const char* value=wallSlope;
 					if(!value||std::string(value)!="linear")return selected;
 					const std::string ghost=" float interior=q[component*p.cells+tr_cell(p,x,y,z)];return eff==1u&&";
 					std::string out=selected;const std::size_t at=out.find(ghost);
@@ -4141,7 +4193,7 @@ kernel void owner_issue_publication(device const ulong* p0 [[buffer(0)]],
 						"  return 2.0f*interior-q[component*p.cells+tr_cell(p,x,y,z)];}\n"
 						" return eff==1u&&");
 					return out;}();
-				return walled.c_str();
+				return walled;
 			}
 
 			// RISE_FIRE_FAST_MODE=1 only: uncertified binary32 replacements for the EOS candidate and target-term
@@ -4341,7 +4393,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 )METAL";
 			}
 
-			explicit ResidentTransportMetalContext(bool stageTokens=false) : device(nil),queue(nil),evaluate(nil),identify(nil),
+			explicit ResidentTransportMetalContext(const ResidentTransportKernelVariant& variant) :
+				device(nil),queue(nil),evaluate(nil),identify(nil),
 				physicalFlux(nil),advectivePair(nil),finalizeAdvective(nil),composePair(nil),validatePhysical(nil),
 				identifyPhysical(nil),identifyEOSCandidate(nil),
 				buildEOSEndpoints(nil),buildEOSDeepPrefix(nil),evaluateEOSCandidate(nil),finalizeEOSCandidate(nil),identifyEOS(nil),
@@ -4357,10 +4410,12 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ownerResidual(nil),ownerClassResidual(nil),ownerIntegratedOpenHead(nil),
 				ownerIssueStageSeal(nil),ownerIssuePublication(nil)
 			{
+				const bool stageTokens=variant.stageTokens;
 				ResidentContextConstructionAttempts[stageTokens?1u:0u].fetch_add(1u,std::memory_order_relaxed);
 				productionStageTokens=stageTokens;
-				compiledSource=std::string("#define RISE_STAGE_TOKENS ")+(stageTokens?"1\n":"0\n")+Source();
-				const bool fastMode=FireSim::FireFastMode();
+				compiledSource=std::string("#define RISE_STAGE_TOKENS ")+(stageTokens?"1\n":"0\n")+
+					SlopeVariantSource(variant.scalarSlope.c_str(),variant.wallSlope.c_str());
+				const bool fastMode=variant.fastMode;
 				if(fastMode)compiledSource+=FastModeSource();
 				// Qualification and production compile the same arithmetic. Only
 				// diagnostic obligation writes get a constant-folded no-op in the
@@ -4386,8 +4441,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 						return function?NameProducerKernel([device newComputePipelineStateWithFunction:function error:&metalError],name):nil;};
 					evaluate=pipeline("evaluate_resident_transport");identify=pipeline("identify_resident_transport");
 					// r271 A/B: heat and species take the compact-stencil nu_t with the momentum.
-					if(FireProductionForceMetalCompactViscousStencil())evaluate=pipeline(
-						FireProductionForceMetalNearWallWale()?"evaluate_resident_transport_compact_wale":"evaluate_resident_transport_compact");
+					if(variant.compactViscousStencil)evaluate=pipeline(
+						variant.nearWallWale?"evaluate_resident_transport_compact_wale":"evaluate_resident_transport_compact");
 					physicalFlux=pipeline("evaluate_resident_physical_flux");
 					advectivePair=pipeline("evaluate_resident_advective_pair");
 					finalizeAdvective=pipeline("finalize_resident_advective_high");
@@ -4499,17 +4554,36 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			return context;
 		}
 
-		SingleStageFCTMetalContext& SingleStageFCTContext()
+		// One context per run FCT-alpha variant (the r271 RISE_FIRE_FCT_ALPHA_ONE opt-in, "" = none),
+		// compiled once and kept for the process.
+		SingleStageFCTMetalContext& SingleStageFCTContext(const FireRunConfig& config)
 		{
-			static SingleStageFCTMetalContext context;
-			return context;
+			static std::mutex mutex;
+			static std::map<std::string,std::unique_ptr<SingleStageFCTMetalContext>> contexts;
+			const std::string fctAlpha=config.Is(FireRunSetting::FCTAlphaOne,"1")?"1":
+				config.Is(FireRunSetting::FCTAlphaOne,"0")?"0":"";
+			std::lock_guard<std::mutex> lock(mutex);
+			std::unique_ptr<SingleStageFCTMetalContext>& context=contexts[fctAlpha];
+			if(!context)context.reset(new SingleStageFCTMetalContext(fctAlpha));
+			return *context;
 		}
 
-		ResidentTransportMetalContext& ResidentTransportContext(bool productionStageTokens=false)
+		// One context per run variant (ResidentTransportKernelVariant).  As always, the
+		// ordinary context of a variant is made before its stage-token twin.
+		ResidentTransportMetalContext& ResidentTransportContext(const FireRunConfig& config,
+			bool productionStageTokens=false)
 		{
-			static ResidentTransportMetalContext context;
-			if(productionStageTokens){static ResidentTransportMetalContext production(true);return production;}
-			return context;
+			static std::mutex mutex;
+			static std::map<ResidentTransportKernelVariant,std::unique_ptr<ResidentTransportMetalContext>> contexts;
+			const ResidentTransportKernelVariant ordinaryVariant=ResidentTransportVariant(config,false);
+			std::lock_guard<std::mutex> lock(mutex);
+			std::unique_ptr<ResidentTransportMetalContext>& ordinary=contexts[ordinaryVariant];
+			if(!ordinary)ordinary.reset(new ResidentTransportMetalContext(ordinaryVariant));
+			if(!productionStageTokens)return *ordinary;
+			ResidentTransportKernelVariant tokenVariant=ordinaryVariant;tokenVariant.stageTokens=true;
+			std::unique_ptr<ResidentTransportMetalContext>& production=contexts[tokenVariant];
+			if(!production)production.reset(new ResidentTransportMetalContext(tokenVariant));
+			return *production;
 		}
 
 		std::size_t NextPowerOfTwo( std::size_t value )
@@ -5645,7 +5719,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 	bool PrepareFireProductionDualMomentumMetalStaticState(
 		const FireProductionDualMomentumRequest& request,
 		FireProductionMetalDualMomentumStaticState& state,
-		std::string* structuredError )
+		std::string* structuredError,const FireRunConfig& config )
 	{
 		state=FireProductionMetalDualMomentumStaticState();
 		@autoreleasepool {
@@ -5679,8 +5753,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 						request.beginningMomentum[component],packed[component][sweep],
 						&packErrors[task]);
 				};
-				const char* audit=std::getenv("RISE_FIRE_TIMESTEP_VELOCITY_AUDIT");
-				const char* packMode=std::getenv("RISE_FIRE_TIMESTEP_VELOCITY_PACK_MODE");
+				const char* audit=config.Get(FireRunSetting::TimestepVelocityAudit);
+				const char* packMode=config.Get(FireRunSetting::TimestepVelocityPackMode);
 				const bool serialPack=audit&&std::strcmp(audit,"1")==0&&packMode&&
 					std::strcmp(packMode,"serial")==0;
 				// Legacy low-priority workers do not steal while waiting, so nested
@@ -5757,7 +5831,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 					}
 				[blit endEncoding];CommitTrackedMetalCommand(upload);[upload waitUntilCompleted];
 				if( [upload status]!=MTLCommandBufferStatusCompleted ) return false;
-				const char* velocityAudit=std::getenv("RISE_FIRE_TIMESTEP_VELOCITY_AUDIT");
+				const char* velocityAudit=config.Get(FireRunSetting::TimestepVelocityAudit);
 				if( velocityAudit&&std::strcmp(velocityAudit,"1")==0 ) std::fprintf(stderr,
 					"TIMESTEP_VELOCITY_DEVICE dual_static_upload=%.9g\n",
 					([upload GPUEndTime]-[upload GPUStartTime])*1000.0);
@@ -6339,23 +6413,21 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			} failurePhaseGuard={structuredError,activeFailurePhase,attemptCompleted};
 			auto markPhase=[&](const char* phase){activeFailurePhase=phase;
 				if(structuredError)*structuredError=phase;};
-			const char* manifoldProbeActivation=std::getenv(
-				"RISE_FIRE_MANIFOLD_TIMESTEP_PROBE");
+			const FireRunConfig& config=FireRunConfig::Or(request.runConfig);
+			const char* manifoldProbeActivation=config.Get(FireRunSetting::ManifoldTimestepProbe);
 			if( manifoldProbeActivation&&std::strcmp(manifoldProbeActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
 					"production manifold timestep probe activation is invalid";
 				return false;
 			}
-			const char* manifoldStageBudgetActivation=std::getenv(
-				"RISE_FIRE_MANIFOLD_STAGE_BUDGET_PROBE");
+			const char* manifoldStageBudgetActivation=config.Get(FireRunSetting::ManifoldStageBudgetProbe);
 			if( manifoldStageBudgetActivation&&
 				std::strcmp(manifoldStageBudgetActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
 					"production manifold stage-budget probe activation is invalid";
 				return false;
 			}
-			const char* timestepVelocityAuditActivation=std::getenv(
-				"RISE_FIRE_TIMESTEP_VELOCITY_AUDIT");
+			const char* timestepVelocityAuditActivation=config.Get(FireRunSetting::TimestepVelocityAudit);
 			if( timestepVelocityAuditActivation&&
 				std::strcmp(timestepVelocityAuditActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
@@ -6363,16 +6435,14 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				return false;
 			}
 			const bool timestepVelocityAuditEnabled=timestepVelocityAuditActivation!=0;
-			const char* goldenLongShadowActivation=std::getenv(
-				"RISE_FIRE_GOLDEN_LONG_SHADOW");
+			const char* goldenLongShadowActivation=config.Get(FireRunSetting::GoldenLongShadow);
 			if( goldenLongShadowActivation&&
 				std::strcmp(goldenLongShadowActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
 					"production golden long-shadow activation is invalid";
 				return false;
 			}
-			const char* anomalyClosureTestActivation=std::getenv(
-				"RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST");
+			const char* anomalyClosureTestActivation=config.Get(FireRunSetting::AdvectiveAnomalyClosureTest);
 			if( anomalyClosureTestActivation&&(!goldenLongShadowActivation||
 				(std::strcmp(anomalyClosureTestActivation,"disabled")!=0&&
 				 std::strcmp(anomalyClosureTestActivation,"limited")!=0)) ) {
@@ -6382,8 +6452,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			}
 			const bool anomalyClosureTestDisabled=anomalyClosureTestActivation&&
 				std::strcmp(anomalyClosureTestActivation,"disabled")==0;
-			const char* tailThresholdREDActivation=std::getenv(
-				"RISE_FIRE_MANIFOLD_TAIL_THRESHOLD_RED");
+			const char* tailThresholdREDActivation=config.Get(FireRunSetting::ManifoldTailThresholdRED);
 			if( tailThresholdREDActivation&&(!goldenLongShadowActivation||
 				std::strcmp(tailThresholdREDActivation,"1")!=0) ) {
 				if( structuredError ) *structuredError=
@@ -6391,16 +6460,14 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				return false;
 			}
 			const bool tailThresholdREDEnabled=tailThresholdREDActivation!=0;
-			const char* anomalyConvergenceProbeActivation=std::getenv(
-				"RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE");
+			const char* anomalyConvergenceProbeActivation=config.Get(FireRunSetting::AdvectiveAnomalyConvergenceProbe);
 			if( anomalyConvergenceProbeActivation&&
 				std::strcmp(anomalyConvergenceProbeActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
 					"production advective anomaly convergence probe activation is invalid";
 				return false;
 			}
-			const char* anomalyConvergencePassValue=std::getenv(
-				"RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES");
+			const char* anomalyConvergencePassValue=config.Get(FireRunSetting::AdvectiveAnomalyConvergencePasses);
 			unsigned long parsedAnomalyConvergencePasses=0u;
 			if( anomalyConvergencePassValue ) {
 				char* end=0;errno=0;
@@ -6421,8 +6488,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			}
 			const std::uint32_t anomalyClosurePassLimit=anomalyConvergenceProbeActivation?
 				static_cast<std::uint32_t>(parsedAnomalyConvergencePasses):2u;
-			const char* hostResidualProbeActivation=std::getenv(
-				"RISE_FIRE_HOST_RESIDUAL_PROBE");
+			const char* hostResidualProbeActivation=config.Get(FireRunSetting::HostResidualProbe);
 			if( hostResidualProbeActivation&&(!goldenLongShadowActivation||
 				!anomalyClosureTestActivation||
 				std::strcmp(anomalyClosureTestActivation,"limited")!=0||
@@ -6432,8 +6498,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				return false;
 			}
 			const bool hostResidualProbeEnabled=hostResidualProbeActivation!=0;
-			const char* timestepVelocityPackMode=std::getenv(
-				"RISE_FIRE_TIMESTEP_VELOCITY_PACK_MODE");
+			const char* timestepVelocityPackMode=config.Get(FireRunSetting::TimestepVelocityPackMode);
 			if( timestepVelocityPackMode&&(!(timestepVelocityAuditEnabled||hostResidualProbeEnabled)||
 				(std::strcmp(timestepVelocityPackMode,"serial")!=0&&
 				 std::strcmp(timestepVelocityPackMode,"parallel")!=0)) ) {
@@ -6455,16 +6520,14 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 					timestepVelocityAuditResultCopyMS=0.0,
 					timestepVelocityAuditMetadataMS=0.0,
 					timestepVelocityAuditAuthorityMS=0.0;
-			const char* plateauEvidenceActivation=std::getenv(
-				"RISE_FIRE_RESTORATION_PLATEAU_PROBE");
+			const char* plateauEvidenceActivation=config.Get(FireRunSetting::RestorationPlateauProbe);
 			if( plateauEvidenceActivation&&std::strcmp(plateauEvidenceActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
 					"production restoration plateau probe activation is invalid";
 				return false;
 			}
 			const bool plateauEvidenceEnabled=plateauEvidenceActivation!=0;
-			const char* physicalValidationProbeActivation=std::getenv(
-				"RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE");
+			const char* physicalValidationProbeActivation=config.Get(FireRunSetting::PhysicalProjectionValidationProbe);
 			if( physicalValidationProbeActivation&&
 				std::strcmp(physicalValidationProbeActivation,"1")!=0 ) {
 				if( structuredError ) *structuredError=
@@ -6473,7 +6536,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			}
 			const bool physicalValidationProbeEnabled=physicalValidationProbeActivation!=0;
 			unsigned int restorationProbeCycles=0u;bool restorationProbeEnabled=false;
-			if( !ValidateFireProductionRestorationCycleProbe(restorationProbeCycles,
+			if( !ValidateFireProductionRestorationCycleProbe(config,restorationProbeCycles,
 				restorationProbeEnabled,structuredError) ) return false;
 			const FireProductionProjectionShape& shape=request.force.shape;
 			auto sameShape=[](const FireProductionProjectionShape& a,
@@ -6761,7 +6824,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 					const auto start=std::chrono::steady_clock::now();
 					if(task==0u)preparationSucceeded[task]=
 						PrepareFireProductionDualMomentumMetalStaticState(request.dualTransport,
-							dualStatic,&preparationError[task]);
+							dualStatic,&preparationError[task],config);
 					else if(task==1u)preparationSucceeded[task]=
 						AdvanceFireProductionFrozenForceMetalResidentState(request.force,force,
 							&preparationError[task]);
@@ -6893,6 +6956,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 					return std::isfinite(maximumPredictedAdvectiveAnomalyFloat);
 				};
 				FireProductionProjectionRequest projectionRequest;
+				projectionRequest.runConfig=request.runConfig;
 				projectionRequest.shape=shape;projectionRequest.timeStepS=request.force.timeStepS;
 				projectionRequest.ambientDensityKGPerM3=request.force.ambientDensityKGPerM3;
 				projectionRequest.boundary=request.force.boundary;
@@ -6906,7 +6970,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				projectionInput.provisionalMomentumKGPerM2S.fill(dual.packedMomentum);
 				projectionInput.provisionalMomentumByteOffset=dual.faceByteOffset;
 				projectionInput.divergenceTargetPerS=targetPrivate;
-				const char* restorationTest=std::getenv("RISE_FIRE_PRODUCTION_RESTORATION_TEST");
+				const char* restorationTest=config.Get(FireRunSetting::ProductionRestorationTest);
 				const bool restorationRemoved=!(request.enforceManifoldPlateau||
 					targetedRestorationActive)||
 					(restorationTest&&std::strcmp(restorationTest,"removed")==0);
@@ -7078,7 +7142,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				const std::uint32_t* manifoldReduction=measureManifold?
 					reinterpret_cast<const std::uint32_t*>(reinterpret_cast<const unsigned char*>(values)+
 						manifoldReductionOffset):0;
-				const char* injected=std::getenv("RISE_FIRE_PRODUCTION_STEP_FAILURE");
+				const char* injected=config.Get(FireRunSetting::ProductionStepFailure);
 				if( values&&injected&&std::strcmp(injected,"terminal-nonfinite")==0 )
 					values[0]=std::numeric_limits<float>::quiet_NaN();
 				bool terminalValid=values!=0;
@@ -7387,6 +7451,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 						authorityProjection.maximumPreProjectionResidualPerS;
 					computed.acceptedManifoldToken_.physicalMaximumPostResidualPerS_=
 						authorityProjection.maximumPostProjectionResidualPerS;
+					computed.acceptedManifoldToken_.fastMode_=FireSim::FireFastMode(config);
 					computed.acceptedManifoldToken_.payloadDigest_=authorityDigests[0u];
 					computed.acceptedManifoldToken_.acceptedStateDigest_=authorityDigests[1u];
 					computed.acceptedManifoldToken_.acceptedStateDigestVersion_=2u;
@@ -7816,9 +7881,9 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 		constexpr std::uint32_t EOSPrefixTableNodes=(UINT32_C(1)<<24u)-1u;
 		// Fast mode brackets its Newton EOS with the 10-level prefix only (1023 nodes,
 		// about 130 kB), shared like the certified 24-level table but without its 2.2 GB.
-		inline std::uint32_t SharedEOSPrefixTableNodes()
+		inline std::uint32_t SharedEOSPrefixTableNodes(const bool fastMode)
 		{
-			return FireSim::FireFastMode()?1023u:EOSPrefixTableNodes;
+			return fastMode?1023u:EOSPrefixTableNodes;
 		}
 		constexpr std::size_t EOSPrefixTableBytes(const std::uint32_t nodes)
 		{
@@ -7829,6 +7894,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			std::mutex mutex;id<MTLDevice> device=nil;id<MTLBuffer> table=nil;
 			std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
 			std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u;
+			//! The table's node count: certified and fast-mode runs never share a table.
+			std::uint32_t nodes=0u;
 		};
 		EOSPrefixTableCache& SharedEOSPrefixTableCache()
 		{
@@ -8223,6 +8290,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			};
 
 			const FireProductionProjectedHeunMetalOwnerRequest& request_;
+			//! The run's settings (FireRunConfig.h); the defaults when the request names none.
+			const FireRunConfig& runConfig_;
 			// Owned, immutable snapshot: validate its full seal once in Prepare.
 			const FireProductionFrozenSourcePacketSeal sourceSnapshot_;
 			ResidentTransportMetalContext& context_;
@@ -8263,11 +8332,11 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				std::uint32_t minimumBits=0u,maximumBits=0u;
 				std::memcpy(&minimumBits,&eosMetadata_.temperatureMinK,sizeof(minimumBits));
 				std::memcpy(&maximumBits,&eosMetadata_.temperatureMaxK,sizeof(maximumBits));
+				const std::uint32_t nodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
 				if(cache.table&&cache.device==context_.device&&cache.minimumTemperatureBits==minimumBits&&
-					cache.maximumTemperatureBits==maximumBits&&std::memcmp(cache.thermochemistry.data(),
+					cache.maximumTemperatureBits==maximumBits&&cache.nodes==nodes&&std::memcmp(cache.thermochemistry.data(),
 						eosThermoHost_.data(),sizeof(float)*eosThermoHost_.size())==0){
 					eosPrefixTable_=cache.table;return true;}
-				const std::uint32_t nodes=SharedEOSPrefixTableNodes();
 				id<MTLBuffer> table=[context_.device newBufferWithLength:EOSPrefixTableBytes(nodes)
 					options:MTLResourceStorageModePrivate];
 				id<MTLBuffer> scratch=[context_.device newBufferWithLength:2u*sizeof(std::uint32_t)
@@ -8492,7 +8561,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			bool ReportEOSIterationDistribution(const Stage& stageResult,unsigned int stage,
 				std::string* error)
 			{
-				const char* enabled=std::getenv("RISE_FIRE_EOS_ITERATION_PROFILE");
+				const char* enabled=runConfig_.Get(FireRunSetting::EOSIterationProfile);
 				if(!enabled)return true;
 				if(std::strcmp(enabled,"1")!=0){if(error)*error="invalid EOS iteration diagnostic mode";return false;}
 				// Diagnostic only: reproduce the current inversion on its actual
@@ -8705,7 +8774,7 @@ kernel void refusal_temperature_trace(device const float* state [[buffer(0)]],
 				unsigned int stage,std::uint32_t cell,double predicateTemperature=0.0,bool* complete=nullptr)
 			{
 				if(complete)*complete=false;
-				const char* enabled=std::getenv("RISE_FIRE_EOS_REFUSAL_INPUTS");
+				const char* enabled=runConfig_.Get(FireRunSetting::EOSRefusalInputs);
 				if(!enabled||std::strcmp(enabled,"1")!=0)return;
 				if(cell>=cells_||!stageResult.candidate)return;
 				id<MTLBuffer> staging=[context_.device newBufferWithLength:36u*sizeof(float)
@@ -8864,6 +8933,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 					return false;
 				}
 				FireProductionProjectionRequest projection;
+				projection.runConfig=request_.runConfig;
 				projection.shape=shape_;projection.timeStepS=ownerMetadata_.timeStepS;
 				projection.ambientDensityKGPerM3=request_.ambientDensityKGPerM3;
 				projection.boundary=request_.lineage.eos.physicalFlux.transport.boundary;
@@ -8920,7 +8990,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 					++projectionInvocations_;deviceMS_+=output.projectionDiagnostics.deviceElapsedMS;
 					projectionDeviceMS_+=output.projectionDiagnostics.deviceElapsedMS;
 					// r271 diagnostic: RISE_R271_PROJECTION_TRACE=1 prints the same per-projection line outside the refusal scopes.
-					if(std::getenv("RISE_FIRE_REFUSAL_CLAUSES")||std::getenv("RISE_R271_PROJECTION_TRACE")){
+					if(runConfig_.Get(FireRunSetting::RefusalClauses)||runConfig_.Get(FireRunSetting::R271ProjectionTrace)){
 						const auto& diagnostic=output.projectionDiagnostics;
 						std::fprintf(stderr,"PROJECTION_REFUSAL_TRACE stage=%u invocation=%u cycles=%u "
 							"pre_per_s=%.17g post_per_s=%.17g band_per_s=%.17g passed=%d\n",
@@ -8999,7 +9069,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				candidate.producerIdentity=Private(sizeof(std::uint64_t));
 				candidate.publicationIdentity=Private(sizeof(std::uint64_t));
 				id<MTLBuffer> lowState=Private(stateBytes),ratio=Private(11u*cells_*sizeof(float));
-				const char* refusalOption=std::getenv("RISE_FIRE_REFUSAL_CLAUSES");
+				const char* refusalOption=runConfig_.Get(FireRunSetting::RefusalClauses);
 				if(refusalOption&&std::strcmp(refusalOption,"1")==0)refusalLowState_=lowState;
 				if(!candidate.conservative||!candidate.faceAlpha||!candidate.producerIdentity||
 					!candidate.publicationIdentity||!lowState||!ratio)return false;
@@ -9158,11 +9228,11 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				ProfileScope profile(*this,"BuildStageProducerGroup");
 				id<MTLCommandBuffer> command=TrackedMetalCommandBuffer(context_.queue);
 				if(!command||!ResetControls(command))return false;
-				ProducerKernelProfile kernelProfile(command,stage,profileIteration_);
+				ProducerKernelProfile kernelProfile(runConfig_,command,stage,profileIteration_);
 				if(!kernelProfile.Valid()){if(error)*error="producer kernel counters unavailable";return false;}
 				// Qualification-only control witnesses. No arithmetic, authority input,
 				// or production shader is changed; read only after atomic refusal.
-				const char* clauseOption=std::getenv("RISE_FIRE_REFUSAL_CLAUSES");
+				const char* clauseOption=runConfig_.Get(FireRunSetting::RefusalClauses);
 				const bool clauseDiagnostic=clauseOption&&std::strcmp(clauseOption,"1")==0;
 				id<MTLBuffer> clauseWitness=clauseDiagnostic?[context_.device
 					newBufferWithLength:4u*sizeof(std::uint32_t) options:MTLResourceStorageModeShared]:nil;
@@ -9288,7 +9358,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 					output.eos->reuseCandidate=eosReuseParent_->candidate.get();}
 				if(!eosPrefixTable_&&!AcquireEOSPrefixTable(stage,error))return false;
 				output.eos->sharedPrefixTable=eosPrefixTable_;
-				output.eos->sharedPrefixNodes=SharedEOSPrefixTableNodes();
+				output.eos->sharedPrefixNodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
 				if(!EncodeResidentEOSAuthority(context_,command,thermo_,eosThermo_,eosParameters_[stage],
 					failure_,eosObligations_,*output.transport,candidatePhysical,*output.candidate,
 					eosMetadata_,*output.eos,error))return false;
@@ -9329,6 +9399,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 					 output.source->publicationIdentity,output.target->publicationIdentity,
 					 output.lineageSeal,failure_,ownerParameters_[stage]},1u))return false;
 				FireProductionMetalNonpressureMomentumRHSResidentInput rhs;
+				rhs.runConfig=request_.runConfig;
 				rhs.shape=shape_;rhs.ambientDensityKGPerM3=request_.ambientDensityKGPerM3;
 				rhs.vremanCoefficient=request_.vremanCoefficient;rhs.gravityMPerS2=request_.gravityMPerS2;
 				rhs.boundary=request_.lineage.eos.physicalFlux.transport.boundary;
@@ -9366,7 +9437,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				// docs/FIRE_SMOKE_STATUS.md sections 29-32): carry momentum with the scalar
 				// transport's accepted (limited) gas mass flux, low + alpha*delta, instead of the centred
 				// rho_face*v + physical carrier, so momentum and the face density see the same continuity.
-				static const bool limitedCarrier=FireSim::FireLimitedMomentumCarrier();
+				const bool limitedCarrier=FireSim::FireLimitedMomentumCarrier(runConfig_);
 				if(!EvaluateFireProductionNonpressureMomentumRHSMetalResident(rhs,output.nonpressure,
 					rhsDiagnostics,error)||!Encode(command,fct_.compatibleStageRate,
 					{limitedCarrier?output.physical->lowComposite:central,limitedCarrier?output.physical->advectiveDelta:zero,
@@ -9684,8 +9755,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 		public:
 			explicit ResidentProjectedHeunMetalOwner(
 				const FireProductionProjectedHeunMetalOwnerRequest& request,bool productionStageTokens=false) : request_(request),
+				runConfig_(FireRunConfig::Or(request.runConfig)),
 				sourceSnapshot_(request.lineage.frozenSource),
-				context_(ResidentTransportContext(productionStageTokens)),fct_(SingleStageFCTContext()),cells_(0u),
+				context_(ResidentTransportContext(runConfig_,productionStageTokens)),fct_(SingleStageFCTContext(runConfig_)),
+				cells_(0u),
 				allFaces_(0u),boundaryFaces_(0u),q0_(nil),t0_(nil),m0_(nil),sourceDelta_(nil),
 				frozenSource_(nil),
 				fuel_(nil),initialInflow_(nil),thermo_(nil),eosThermo_(nil),transportData_(nil),
@@ -9705,8 +9778,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				profileParent_(nullptr),profileSequence_(0u),profileStage_(UINT32_MAX),
 				profileIteration_(UINT32_MAX)
 			{fctParameters_[0]=fctParameters_[1]=fctParameters_[2]=nil;
-			 const char* profileEnvironment=std::getenv("RISE_FIRE_OWNER_PROFILE");
-			 profileEnabled_=profileEnvironment&&std::strcmp(profileEnvironment,"1")==0;
+			 profileEnabled_=runConfig_.Is(FireRunSetting::OwnerProfile,"1");
 			 transportParameters_[0]=transportParameters_[1]=transportParameters_[2]=nil;
 			 eosParameters_[0]=eosParameters_[1]=eosParameters_[2]=nil;
 			 targetParameters_[0]=targetParameters_[1]=targetParameters_[2]=nil;
@@ -9766,7 +9838,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			MetalManifoldParameters manifold={};std::array<double,7> lower,upper;
 			std::vector<float> fctBasis,fctProjector,affine;
 			std::array<float,14> enthalpy={{}};float feasibility=0.0f,reserve=0.0f;
-			if(!PackMetalResidentTransport(packedTransport,transportMetadata_,error,methane)||
+			if(!PackMetalResidentTransport(packedTransport,transportMetadata_,error,methane,
+				FireCase::ProductionScalarVremanOverride(runConfig_))||
 				!PackMetalMethaneThermochemistry(packedThermo,manifold,lower,upper,error,methane)||
 				!PackMetalEOSDoubleDoubleThermochemistry(packedEOSThermo,methane)||
 				!PackMetalSingleStageFCTCertificate(fctBasis,fctProjector,enthalpy,affine,
@@ -9896,7 +9969,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			auto sourceSHA=[](const char* source){return RISECBOR64::SHA256Hex(
 				reinterpret_cast<const unsigned char*>(source),std::strlen(source));};
 			qualifiedKernelSetSHA256_=FireProductionOwnerKernelSetSHA256({{
-				context_.eosLogIdentity.librarySourceSHA256,sourceSHA(MetalRemapContext::SingleStageFCTSource()),
+				context_.eosLogIdentity.librarySourceSHA256,fct_.sourceSHA256,
 				FireProductionForceMetalKernelSourceSHA256(),FireProductionProjectionMetalKernelSourceSHA256(),
 				sourceSHA(PayloadMerkleSource())}});
 			if(qualifiedKernelSetSHA256_.empty())return false;
@@ -10117,7 +10190,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				lastResidual=currentResidual;lastClassStable=classStable;
 				residualHistory.push_back(currentResidual);
 
-				if(std::getenv("RISE_FIRE_PICARD_TRACE"))std::fprintf(stderr,
+				if(runConfig_.Get(FireRunSetting::PicardTrace))std::fprintf(stderr,
 					"PICARD dt=%.17g stage=%u iteration=%u residual=%.9g target_change=%.9g momentum_change=%.9g transport_change=%.9g tolerance=%.9g class_stable=%u frozen_cycle=%u\n",
 					static_cast<double>(ownerMetadata_.timeStepS),stage,iteration,static_cast<double>(currentResidual),
 					static_cast<double>(lastResidualComponents[0]),static_cast<double>(lastResidualComponents[1]),
@@ -10989,7 +11062,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				[physicalAuthority.publicationIdentity length]!=sizeof(std::uint64_t)||
 				[transportAuthority.publicationIdentity length]!=sizeof(std::uint64_t)){
 				if(error)*error="production resident EOS candidate extent is invalid";return false;}
-			SingleStageFCTMetalContext& fct=SingleStageFCTContext();
+			SingleStageFCTMetalContext& fct=SingleStageFCTContext(FireRunConfig::Default());
 			if(!fct.Valid()||fct.device!=context.device){
 				if(error)*error="production resident EOS FCT producer device identity is stale";
 				return false;
@@ -12268,9 +12341,9 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				refusal=1u;after=before;telemetryKnown=true;return false;}
 			if(mode>=2u){
 				created=true;
-				ResidentTransportMetalContext& production=ResidentTransportContext(true);
-				ResidentTransportMetalContext& ordinary=ResidentTransportContext(false);
-				SingleStageFCTMetalContext& fct=SingleStageFCTContext();
+				ResidentTransportMetalContext& production=ResidentTransportContext(FireRunConfig::Default(),true);
+				ResidentTransportMetalContext& ordinary=ResidentTransportContext(FireRunConfig::Default(),false);
+				SingleStageFCTMetalContext& fct=SingleStageFCTContext(FireRunConfig::Default());
 				if(!production.Valid()||!ordinary.Valid()||!fct.Valid())return false;
 				registry=[production.device registryID];deviceThreadgroupLimit=[production.device maxThreadgroupMemoryLength];
 				if(registry==0u||[ordinary.device registryID]!=registry||[fct.device registryID]!=registry)return false;
@@ -12531,7 +12604,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			computed.physicalProjection.maximumPostProjectionResidualPerS;
 		// Fast mode keeps the accepted-state digest (checkpoints verify it) but not the full
 		// resident-payload digest, which only re-authenticates just-produced diagnostics.
-		computed.acceptedManifoldToken_.payloadDigest_=FireSim::FireFastMode()?UINT64_C(1):
+		computed.acceptedManifoldToken_.fastMode_=FireSim::FireFastMode(FireRunConfig::Or(request.runConfig));
+		computed.acceptedManifoldToken_.payloadDigest_=computed.acceptedManifoldToken_.fastMode_?UINT64_C(1):
 			FireProductionAcceptedManifoldPayloadDigest(computed);
 		computed.acceptedManifoldToken_.acceptedStateDigest_=FireProductionAcceptedStatePayloadDigestFast(
 			shape,computed.conservativeValues,computed.projection.momentumKGPerM2S,
@@ -12794,7 +12868,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			for(unsigned int axis=0u;axis<3u;++axis)packedVelocity.insert(
 				packedVelocity.end(),request.projectedVelocityMPerS[axis].begin(),
 				request.projectedVelocityMPerS[axis].end());
-			ResidentTransportMetalContext& context=ResidentTransportContext();
+			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::size_t cells=request.shape.CellCount();
 			const std::size_t stateBytes=9u*cells*sizeof(float);
@@ -12990,7 +13064,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext();
+			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::size_t cells=request.transport.shape.CellCount();
 			const std::size_t stateBytes=9u*cells*sizeof(float),temperatureBytes=cells*sizeof(float),
@@ -13310,7 +13384,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.physicalFlux.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext();
+			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::vector<float> packedAmbient=PackResidentPhysicalFluxOperands(request.physicalFlux);
 			const FireProductionProjectionShape& shape=request.physicalFlux.transport.shape;
@@ -13719,7 +13793,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.eos.physicalFlux.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext();
+			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::vector<float> packedAmbient=PackResidentPhysicalFluxOperands(request.eos.physicalFlux);
 			const std::size_t stateBytes=9u*cells*sizeof(float),fieldBytes=cells*sizeof(float),
@@ -14055,7 +14129,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				if(error)*error="production scalar FCT Metal velocity buffer is invalid";
 				return false;
 			}
-		SingleStageFCTMetalContext& context=SingleStageFCTContext();
+		SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Default());
 		if(!context.Valid()){if(error)*error=context.error;return false;}
 		@autoreleasepool {
 			id<MTLBuffer> ambient=[context.device newBufferWithBytes:request.ambient.data()
@@ -14134,7 +14208,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			if(error)*error="production scalar FCT Metal average buffer is invalid";
 			return false;
 		}
-		SingleStageFCTMetalContext& context=SingleStageFCTContext();
+		SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Default());
 		if(!context.Valid()){if(error)*error=context.error;return false;}
 		@autoreleasepool {
 			const std::uint32_t count=static_cast<std::uint32_t>(values);
@@ -14219,7 +14293,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			if(error)*error="production scalar FCT Metal solve buffer is invalid";
 			return false;
 		}
-		SingleStageFCTMetalContext& context=SingleStageFCTContext();
+		SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Default());
 		if(!context.Valid()){if(error)*error=context.error;return false;}
 		@autoreleasepool {
 			id<MTLBuffer> enthalpy=[context.device newBufferWithBytes:
@@ -14310,7 +14384,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				!BuildFireProductionScalarFCTFluxPairCPU(secondStage,secondCPU,error)||
 				!AverageFireProductionScalarFCTFluxPairsCPU(firstCPU,secondCPU,averagedCPU,error))
 				return false;
-			SingleStageFCTMetalContext& context=SingleStageFCTContext();
+			SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::size_t cells=firstStage.shape.CellCount();
 			if(secondStage.shape.nx!=firstStage.shape.nx||
@@ -14457,7 +14531,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			const std::size_t cells=request.shape.CellCount();
 			if(candidate.size()!=9u*cells||!AllFinite(candidate)){
 				if(error)*error="production scalar FCT commit candidate is invalid";return false;}
-			parameters.affineRows=0u;SingleStageFCTMetalContext& context=SingleStageFCTContext();
+			parameters.affineRows=0u;SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			@autoreleasepool {
 				const std::size_t stateBytes=9u*cells*sizeof(float),
@@ -14510,7 +14584,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 		const double T=double(temperature[0])+temperature[1];
 		if(!std::isfinite(T)||T<300.0||T>2300.0)return false;
 		for(float value:state)if(!std::isfinite(value))return false;
-		ResidentTransportMetalContext& context=ResidentTransportContext();
+		ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 		if(!context.Valid()){if(error)*error=context.error;return false;}
 		std::array<float,MetalEOSThermochemistryValues> thermo;
 		if(!PackMetalEOSDoubleDoubleThermochemistry(thermo))return false;
@@ -14574,7 +14648,7 @@ kernel void r217_energy_enclosure(device const float* state [[buffer(0)]],
 		temperature=0.0f;accepted=false;shaderSHA256.clear();
 		if(mutant>5u||!std::all_of(state.begin(),state.end(),[](float x){return std::isfinite(x);}))return false;
 		@autoreleasepool {
-		ResidentTransportMetalContext& context=ResidentTransportContext();
+		ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 		if(!context.Valid()){if(error)*error=context.error;return false;}
 		std::array<float,MetalEOSThermochemistryValues> thermo;
 		if(!PackMetalEOSDoubleDoubleThermochemistry(thermo))return false;
@@ -14667,7 +14741,7 @@ kernel void r222_temperature(device const float* state [[buffer(0)]],
 			for(const std::array<float,2>& value:input)if(!std::isfinite(value[0])||
 				!std::isfinite(value[1])||!(static_cast<double>(value[0])+value[1]>0.0)){
 				if(error)*error="production EOS log diagnostic input is invalid";return false;}
-			ResidentTransportMetalContext& context=ResidentTransportContext();
+			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			identity=context.eosLogIdentity;
 			@autoreleasepool {
@@ -14929,7 +15003,7 @@ kernel void r222_temperature(device const float* state [[buffer(0)]],
 		if(certified>(UINT64_C(1)<<31u))return fail(
 			"production single-stage FCT working set exceeds two GiB");
 		result.certifiedWorkingSetBytes=certified;
-		SingleStageFCTMetalContext& context=SingleStageFCTContext();
+		SingleStageFCTMetalContext& context=SingleStageFCTContext(FireRunConfig::Or(request.runConfig));
 		if(!context.Valid()){if(structuredError)*structuredError=context.error;return false;}
 		result.pipelineIdentityComplete=true;
 		@autoreleasepool {
@@ -15070,6 +15144,7 @@ kernel void r222_temperature(device const float* state [[buffer(0)]],
 			result.scalarAdmissible=true;result.affineIdentityPassed=true;
 
 			FireProductionProjectionRequest projectionRequest;
+			projectionRequest.runConfig=request.runConfig;
 			projectionRequest.shape=shape;projectionRequest.timeStepS=request.force.timeStepS;
 			projectionRequest.ambientDensityKGPerM3=request.force.ambientDensityKGPerM3;
 			projectionRequest.boundary=request.force.boundary;

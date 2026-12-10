@@ -45,12 +45,6 @@ namespace RISE
 			return false;
 		}
 
-		bool EnvironmentIs(const char* name,const char* value)
-		{
-			const char* text=std::getenv(name);
-			return text&&std::strcmp(text,value)==0;
-		}
-
 		// Runs body(begin,end) over [0,count) in at most `workers` contiguous slices of at
 		// least 4096 indices on the persistent fire CPU pool (FireProductionCPUParallelFor:
 		// no thread is created per call; a call from inside a slice runs serially). Every
@@ -231,10 +225,13 @@ namespace RISE
 			}
 			// r264: the Metal owner's default carrier; RISE_FIRE_LIMITED_MOMENTUM_CARRIER=1
 			// selects the accepted (limited) carrier on both backends.
-			owner.centeredMomentumCarrier=!FireSim::FireLimitedMomentumCarrier();
+			const FireRunConfig& config=FireRunConfig::Or(metal.runConfig);
+			owner.centeredMomentumCarrier=!FireSim::FireLimitedMomentumCarrier(config);
 			// The resident owner's projection schedule (17 V-cycles with an open boundary,
 			// doubled while validation fails), not the standalone 16.
 			owner.residentProjectionSchedule=true;
+			// Fast mode's early V-cycle stop, as the Metal owner's resident projection.
+			owner.fastAdaptiveVCycles=FireSim::FireFastAdaptiveVCycles(config);
 			// M8d: the canonical accepted-state inversion over the case bounds (solver spec
 			// r74), as the source build and the Metal owner's EOS invert, in the EOS
 			// acceptance and the R1 base target alike (results section 12.1).
@@ -269,7 +266,7 @@ namespace RISE
 		// operand of every Picard-map evaluation is compared with the CPU owner's trace, as
 		// FireSequenceTest --fire-production-burner-bisect does on its fixture.  Prints only;
 		// the CPU result published is the one computed without reference to Metal.
-		void PrintBisect(const FireProductionProjectedHeunMetalOwnerRequest& request,
+		void PrintBisect(const FireRunConfig& config,const FireProductionProjectedHeunMetalOwnerRequest& request,
 			const FireProductionProjectedHeunOwnerResult& owner)
 		{
 			const FireProductionProjectionShape& shape=request.lineage.eos.physicalFlux.transport.shape;
@@ -289,9 +286,9 @@ namespace RISE
 				bisectFuel,sealedCase,caseError);
 			const double caseLowerK=sealedCase.derived.pilotAmbientTemperatureK,
 				caseUpperK=sealedCase.derived.maximumAcceptedTemperatureK;
-			const char* dumpName=std::getenv("RISE_FIRE_CPU_BISECT_DUMP");
-			const double dumpRel=std::getenv("RISE_FIRE_CPU_BISECT_DUMP_REL")?
-				std::atof(std::getenv("RISE_FIRE_CPU_BISECT_DUMP_REL")):0.0;
+			const char* dumpName=config.Get(FireRunSetting::CPUBisectDump);
+			const double dumpRel=config.IsSet(FireRunSetting::CPUBisectDumpRel)?
+				std::atof(config.Get(FireRunSetting::CPUBisectDumpRel)):0.0;
 			auto where=[&](const std::size_t index,const std::size_t size)->std::string{
 				std::ostringstream out;
 				if(size%cells==0u){const std::size_t c=index%cells;out<<"c"<<index/cells<<"("<<c%shape.nx<<","
@@ -406,27 +403,28 @@ namespace RISE
 
 	namespace FireRun
 	{
-		bool FireCPUBackendRequested()
+		bool FireCPUBackendRequested(const FireRunConfig& config)
 		{
-			return EnvironmentIs("RISE_FIRE_BACKEND","cpu");
+			return config.Is(FireRunSetting::Backend,"cpu");
 		}
 
-		bool FireCPUBackendOptionsSupported(std::string& reason)
+		bool FireCPUBackendOptionsSupported(const FireRunConfig& config,std::string& reason)
 		{
 			// The Metal parsers' own enabling values (FireProductionForceMac.mm,
 			// FireProductionAdvectionMac.mm); any other value leaves Metal at its default.
-			if(EnvironmentIs("RISE_FIRE_COMPACT_VISCOUS_STENCIL","1")){
+			using S=FireRunSetting;
+			if(config.Is(S::CompactViscousStencil,"1")){
 				reason="the CPU fire backend does not implement the r271 compact viscous stencil "
 					"(compact_viscous_stencil, and near_wall_wale, hyper_vreman, vreman_zone that need it)";
 				return false;}
-			if(FireCase::ProductionScalarVremanOverride()>=0.0f){
+			if(FireCase::ProductionScalarVremanOverride(config)>=0.0f){
 				reason="the CPU fire backend does not implement the scalar Vreman coefficient override (scalar_vreman_cv)";
 				return false;}
-			if(EnvironmentIs("RISE_FIRE_FCT_ALPHA_ONE","1")||EnvironmentIs("RISE_FIRE_FCT_ALPHA_ONE","0")){
+			if(config.Is(S::FCTAlphaOne,"1")||config.Is(S::FCTAlphaOne,"0")){
 				reason="the CPU fire backend does not implement the forced FCT alpha (fct_alpha)";return false;}
-			if(EnvironmentIs("RISE_FIRE_SCALAR_SLOPE","central")||EnvironmentIs("RISE_FIRE_SCALAR_SLOPE","superbee")){
+			if(config.Is(S::ScalarSlope,"central")||config.Is(S::ScalarSlope,"superbee")){
 				reason="the CPU fire backend does not implement the scalar slope variants (scalar_slope)";return false;}
-			if(EnvironmentIs("RISE_FIRE_WALL_SLOPE","linear")){
+			if(config.Is(S::WallSlope,"linear")){
 				reason="the CPU fire backend does not implement the linear wall slope (wall_slope)";return false;}
 			reason.clear();return true;
 		}
@@ -492,7 +490,8 @@ namespace RISE
 		const auto wallStart=std::chrono::steady_clock::now();
 		try{
 			std::string reason;
-			if(!FireRun::FireCPUBackendOptionsSupported(reason))return Fail(error,reason);
+			const FireRunConfig& config=FireRunConfig::Or(request.runConfig);
+			if(!FireRun::FireCPUBackendOptionsSupported(config,reason))return Fail(error,reason);
 			const FireProductionProjectionShape& shape=request.lineage.eos.physicalFlux.transport.shape;
 			const std::size_t cells=shape.CellCount();
 			if(!FireRun::FireCPUBackendAdmits(shape,reason))return Fail(error,reason);
@@ -504,7 +503,7 @@ namespace RISE
 				FireSimulationTransportRecord::ForFuel(fuel);
 			FireProductionProjectedHeunOwnerRequest ownerRequest;
 			if(!BuildCPUOwnerRequest(request,ownerRequest,error))return false;
-			const bool bisect=EnvironmentIs("RISE_FIRE_CPU_BISECT","1");
+			const bool bisect=config.Is(FireRunSetting::CPUBisect,"1");
 			ownerRequest.qualificationCaptureIterationTrace=bisect;
 			CPUTransportProvider transport(request.lineage.eos.physicalFlux,fuel,transportRecord,workers);
 			FireProductionProjectedHeunOwnerResult owner;
@@ -516,10 +515,10 @@ namespace RISE
 					return false;
 			}
 			ownerRequest=FireProductionProjectedHeunOwnerRequest();
-			if(bisect)PrintBisect(request,owner);
+			if(bisect)PrintBisect(config,request,owner);
 			// Diagnostic (RISE_FIRE_PICARD_TRACE, as the Metal owner): each stage's Picard
 			// residuals, open-boundary cycle and limiter-certification outcome.
-			if(std::getenv("RISE_FIRE_PICARD_TRACE")){
+			if(config.IsSet(FireRunSetting::PicardTrace)){
 				const FireProductionProjectedHeunCoupledStageResult* stages[3]={&owner.r0,&owner.r1,&owner.r2};
 				for(unsigned int stage=0u;stage<3u;++stage){const auto& s=*stages[stage];
 					std::fprintf(stderr,"PICARD_CPU stage=%u accepted_iterations=%u cycle_length=%u "
@@ -638,7 +637,8 @@ namespace RISE
 			token.requiredDrainFraction_=0.0;token.deliveredDrainFraction_=0.0;token.maximumPostResidualPerS_=0.0;
 			token.physicalMaximumPreResidualPerS_=computed.physicalProjection.maximumPreProjectionResidualPerS;
 			token.physicalMaximumPostResidualPerS_=computed.physicalProjection.maximumPostProjectionResidualPerS;
-			token.payloadDigest_=FireSim::FireFastMode()?UINT64_C(1):FireProductionAcceptedManifoldPayloadDigest(computed);
+			token.fastMode_=FireSim::FireFastMode(config);
+			token.payloadDigest_=token.fastMode_?UINT64_C(1):FireProductionAcceptedManifoldPayloadDigest(computed);
 			token.acceptedStateDigest_=FireProductionAcceptedStatePayloadDigestFast(shape,computed.conservativeValues,
 				computed.projection.momentumKGPerM2S,computed.projection.velocityMPerS);
 			token.acceptedStateDigestVersion_=2u;

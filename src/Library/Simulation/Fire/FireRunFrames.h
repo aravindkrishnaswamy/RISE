@@ -74,9 +74,11 @@ namespace RISE
 	};
 	//! Legacy OpenVDB frame: carbon (g/m3), temperature, reaction, staggered
 	//! velocity and, with includeChem, the preview chemistry channels.
+	//! capstonePublication: the frame is written on the durable capstone output path
+	//! (the synthetic preview chemistry mutation is refused there).
 	bool WriteLegacyFireFrame(const std::filesystem::path& path,const float carbonValue,
 		const bool includeChem,const SolverFrameValues solver,const float chemScale,
-		const FireLegacyFrameTestMutation* mutation=nullptr);
+		const FireLegacyFrameTestMutation* mutation=nullptr,const bool capstonePublication=false);
 	//! Production temporal frame: the legacy writer with preview chemistry at
 	//! 0.8, published with its payload-v2 sidecar (immutable).
 	bool WriteProductionTemporalFrame(const std::filesystem::path& path,
@@ -108,11 +110,13 @@ namespace RISE
 
 	const RISECBOR64::Bytes& ProductionBurnerPolicyBytes();
 	const std::string& ProductionBurnerPolicyId();
-	bool ApplyFloorEmissivityOption(FireCase::AuthoredV1& authored);
-	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored);
-	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored);
-	bool ApplyCondensableYieldOption(FireCase::AuthoredV1& authored);
-	bool ApplyEnclosureSkirtOption(FireCase::AuthoredV1& authored);
+	//! The run's identity-bearing case options (FireRunConfig.h), applied to the
+	//! authored production case; false: a malformed or contradictory setting.
+	bool ApplyFloorEmissivityOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	bool ApplyPilotDurationOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	bool ApplySootClosureOptions(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	bool ApplyCondensableYieldOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
+	bool ApplyEnclosureSkirtOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	RISECBOR64::Bytes AerosolRecord(
 		const FireSimulationMethaneRecord& fuel=FireSimulationMethaneRecord::PhysicalV1(),
 		double condensableYieldKGPerKGFuel=0.0);
@@ -132,9 +136,12 @@ namespace RISE
 		const std::vector<std::pair<std::string,std::string> >& sequenceFrames={},
 		const double authoredCaseDurationS=0.0,const double authoredCaseFramesPerS=0.0,
 		const bool prescribedProductionBurner=false,const bool r244LateralDouble=false,
-		const bool r246TopDouble=false,const std::string& fuelId="methane" );
-	bool PartialTemporalManifestEnabled();
+		const bool r246TopDouble=false,const std::string& fuelId="methane",
+		const FireRunConfig& config=FireRunConfig::Default() );
+	bool PartialTemporalManifestEnabled(const FireRunConfig& config);
+	//! The observer keeps its own copy of `config`.
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(
+		const FireRunConfig& config,
 		const std::filesystem::path& runDirectory,const std::filesystem::path& frameDirectory,
 		const double resolutionTier,const double frameCadenceS,const double targetTimeS,
 		const bool r244LateralDouble,const bool r246TopDouble,

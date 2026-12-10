@@ -923,6 +923,7 @@
 		FC11000131DD000100000002 /* FireSimulationRecords.h in Sources */ = {isa = PBXBuildFile; fileRef = FC11000131DD00010000000A /* FireSimulationRecords.h */; };
 		F0A1B2C3D4E5F60718293A03 /* PremixedChemistryRecords.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293A01 /* PremixedChemistryRecords.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		FC11000131DD0F0100000002 /* FireFastMode.h in Sources */ = {isa = PBXBuildFile; fileRef = FC11000131DD0F010000000A /* FireFastMode.h */; };
+		FC11000131DD0F0200000002 /* FireRunConfig.h in Sources */ = {isa = PBXBuildFile; fileRef = FC11000131DD0F020000000A /* FireRunConfig.h */; };
 		FA83000131FF000100000001 /* FireProductionTables.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA83000131FF000100000009 /* FireProductionTables.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		FA83000131FF000100000002 /* FireProductionTables.h in Sources */ = {isa = PBXBuildFile; fileRef = FA83000131FF00010000000A /* FireProductionTables.h */; };
 		FA83000131FF000100000003 /* FireProductionCompute.h in Sources */ = {isa = PBXBuildFile; fileRef = FA83000131FF00010000000B /* FireProductionCompute.h */; };
@@ -1694,6 +1695,7 @@
 		F0A1B2C3D4E5F60718293A04 /* PremixedChemistryRecords.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293A01 /* PremixedChemistryRecords.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		F0A1B2C3D4E5F60718293A06 /* PremixedChemistryRecords.h in Headers */ = {isa = PBXBuildFile; fileRef = F0A1B2C3D4E5F60718293A02 /* PremixedChemistryRecords.h */; };
 		FC11000131DD0F0100000004 /* FireFastMode.h in Headers */ = {isa = PBXBuildFile; fileRef = FC11000131DD0F010000000A /* FireFastMode.h */; };
+		FC11000131DD0F0200000004 /* FireRunConfig.h in Headers */ = {isa = PBXBuildFile; fileRef = FC11000131DD0F020000000A /* FireRunConfig.h */; };
 		FA83000131FF000100000005 /* FireProductionTables.cpp in Sources */ = {isa = PBXBuildFile; fileRef = FA83000131FF000100000009 /* FireProductionTables.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		FA83000131FF000100000006 /* FireProductionTables.h in Headers */ = {isa = PBXBuildFile; fileRef = FA83000131FF00010000000A /* FireProductionTables.h */; };
 		FA83000131FF000100000007 /* FireProductionCompute.h in Headers */ = {isa = PBXBuildFile; fileRef = FA83000131FF00010000000B /* FireProductionCompute.h */; };
@@ -3847,6 +3849,7 @@
 		F0A1B2C3D4E5F60718293A01 /* PremixedChemistryRecords.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = PremixedChemistryRecords.cpp; sourceTree = "<group>"; };
 		F0A1B2C3D4E5F60718293A02 /* PremixedChemistryRecords.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = PremixedChemistryRecords.h; sourceTree = "<group>"; };
 		FC11000131DD0F010000000A /* FireFastMode.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireFastMode.h; sourceTree = "<group>"; };
+		FC11000131DD0F020000000A /* FireRunConfig.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireRunConfig.h; sourceTree = "<group>"; };
 		FA83000131FF000100000009 /* FireProductionTables.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = FireProductionTables.cpp; sourceTree = "<group>"; };
 		FA83000131FF00010000000A /* FireProductionTables.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireProductionTables.h; sourceTree = "<group>"; };
 		FA83000131FF00010000000B /* FireProductionCompute.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = FireProductionCompute.h; sourceTree = "<group>"; };
@@ -5922,6 +5925,7 @@
 				F0A1B2C3D4E5F60718293A01 /* PremixedChemistryRecords.cpp */,
 				F0A1B2C3D4E5F60718293A02 /* PremixedChemistryRecords.h */,
 				FC11000131DD0F010000000A /* FireFastMode.h */,
+				FC11000131DD0F020000000A /* FireRunConfig.h */,
 				FA83000131FF000100000009 /* FireProductionTables.cpp */,
 				FA83000131FF00010000000A /* FireProductionTables.h */,
 				FA83000131FF00010000000B /* FireProductionCompute.h */,
@@ -6891,6 +6895,7 @@
 				FC11000131DD000100000004 /* FireSimulationRecords.h in Headers */,
 				F0A1B2C3D4E5F60718293A06 /* PremixedChemistryRecords.h in Headers */,
 				FC11000131DD0F0100000004 /* FireFastMode.h in Headers */,
+				FC11000131DD0F0200000004 /* FireRunConfig.h in Headers */,
 				FA83000131FF000100000006 /* FireProductionTables.h in Headers */,
 				FA83000131FF000100000007 /* FireProductionCompute.h in Headers */,
 				FA84000131FF000100000005 /* FireProductionAdvection.h in Headers */,
@@ -8769,6 +8774,7 @@
 				FC11000131DD000100000002 /* FireSimulationRecords.h in Sources */,
 				F0A1B2C3D4E5F60718293A03 /* PremixedChemistryRecords.cpp in Sources */,
 				FC11000131DD0F0100000002 /* FireFastMode.h in Sources */,
+				FC11000131DD0F0200000002 /* FireRunConfig.h in Sources */,
 				FA83000131FF000100000001 /* FireProductionTables.cpp in Sources */,
 				FA83000131FF000100000002 /* FireProductionTables.h in Sources */,
 				FA83000131FF000100000003 /* FireProductionCompute.h in Sources */,

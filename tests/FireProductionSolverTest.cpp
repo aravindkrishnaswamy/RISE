@@ -12,6 +12,7 @@
 #include "../src/Library/Utilities/FireProductionTransport.h"
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "FireRunConfigTestEnvironment.h"   // RISE_FIRE_* fixture variables -> the run configuration
 
 #include <algorithm>
 #include <chrono>
@@ -3177,7 +3178,7 @@ int main( int argc, char** argv )
 	FireProductionResidentStepResult certifiedSourceRejected;
 	std::string certifiedSourceError;
 	const bool certifiedSourceRequiresTerminal=
-		!AdvanceFireProductionResidentStepMetal(certifiedSourceWithoutTerminal,
+		!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(certifiedSourceWithoutTerminal,
 			certifiedSourceRejected,&certifiedSourceError)&&
 		certifiedSourceError==
 			"production resident step nonzero source lacks terminal thermochemical validation"&&
@@ -3187,7 +3188,7 @@ int main( int argc, char** argv )
 	brokenSourceLedger.cellSourceIncrement[mixedDual.shape.CellCount()]=1.0e-4f;
 	FireProductionResidentStepResult brokenSourceRejected;
 	std::string brokenSourceError;
-	const bool brokenSourceFailsClosed=!AdvanceFireProductionResidentStepMetal(
+	const bool brokenSourceFailsClosed=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		brokenSourceLedger,brokenSourceRejected,&brokenSourceError)&&
 		brokenSourceError=="production resident step cell source violates mass conservation"&&
 		brokenSourceRejected.conservativeValues.empty();
@@ -3206,7 +3207,7 @@ int main( int argc, char** argv )
 	std::string retainedDoseBypassError;
 	const std::uint64_t retainedDoseBypassCommits=
 		FireProductionResidentStepMetalCommandCommitCount();
-	const bool retainedDoseBypassRejected=!AttemptFireProductionResidentStepMetal(
+	const bool retainedDoseBypassRejected=!FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 		retainedDoseBypass,retainedDoseBypassResult,&retainedDoseBypassError)&&
 		retainedDoseBypassError==
 			"production retained gas-mass dose requires the compatible-momentum diagnostic owner"&&
@@ -3842,7 +3843,8 @@ int main( int argc, char** argv )
 		FireProductionResidentForceProjectionResult rejectedResidentStep;
 		seedResidentResult(rejectedResidentStep);
 		setenv("RISE_FIRE_FORCE_TEST_FAILURE",injectedTransfer,1);
-		const bool rejectedResidentTransfer=!AdvanceFireProductionForceProjectionMetal(residentForce,
+		const bool rejectedResidentTransfer=!AdvanceFireProductionForceProjectionMetal(
+			FireTestEnvironment::WithEnvironment(residentForce),
 			stagedProjection.divergenceTargetPerS,rejectedResidentStep,&error);
 		unsetenv("RISE_FIRE_FORCE_TEST_FAILURE");
 		Check(rejectedResidentTransfer&&residentResultEmpty(rejectedResidentStep)&&
@@ -3854,7 +3856,8 @@ int main( int argc, char** argv )
 		FireProductionResidentForceProjectionResult rejectedResidentInput;
 		seedResidentResult(rejectedResidentInput);
 		setenv("RISE_FIRE_FORCE_TEST_FAILURE",malformedResident,1);
-		const bool rejected=!AdvanceFireProductionForceProjectionMetal(residentForce,
+		const bool rejected=!AdvanceFireProductionForceProjectionMetal(
+			FireTestEnvironment::WithEnvironment(residentForce),
 			stagedProjection.divergenceTargetPerS,rejectedResidentInput,&error);
 		unsetenv("RISE_FIRE_FORCE_TEST_FAILURE");
 		Check(rejected&&residentResultEmpty(rejectedResidentInput)&&
@@ -4032,7 +4035,8 @@ int main( int argc, char** argv )
 		failedDiagnostics.substepLoopDeviceToHostTransferCount=1u;
 		failedDiagnostics.terminalStagingCount=1u;
 		setenv("RISE_FIRE_FORCE_TEST_FAILURE",stage,1);
-		const bool rejected=!AdvanceFireProductionFrozenForceMetal(matrixForce,true,
+		const bool rejected=!AdvanceFireProductionFrozenForceMetal(
+			FireTestEnvironment::WithEnvironment(matrixForce),true,
 			failed,failedDiagnostics,&error);
 		unsetenv("RISE_FIRE_FORCE_TEST_FAILURE");
 		residentLateFailuresAtomic=residentLateFailuresAtomic&&rejected&&
@@ -4392,7 +4396,7 @@ int main( int argc, char** argv )
 		SeedRejectedFrozenForce(rejectedForceMetal);rejectedForceMetalMS=7.0;error.clear();
 		setenv("RISE_FIRE_FORCE_TEST_FAILURE",stage,1);
 		const bool rejected=!BuildFireProductionFrozenForceFieldsMetal(
-			periodicForce,rejectedForceMetal,rejectedForceMetalMS,&error);
+			FireTestEnvironment::WithEnvironment(periodicForce),rejectedForceMetal,rejectedForceMetalMS,&error);
 		unsetenv("RISE_FIRE_FORCE_TEST_FAILURE");
 		everyForceMetalFailureAtomic=everyForceMetalFailureAtomic&&rejected&&
 			FrozenForceResultEmpty(rejectedForceMetal)&&rejectedForceMetalMS==0.0&&
@@ -4680,19 +4684,19 @@ int main( int argc, char** argv )
 	setenv("RISE_FIRE_GOLDEN_LONG_SHADOW","1",1);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST","disabled",1);
 	const bool zeroAnomalyProbePassed=zeroAnomalyVolumeBuilt&&
-		AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyProbe,&error);
+		FireTestEnvironment::AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyProbe,&error);
 	if( zeroAnomalyProbePassed ) zeroAnomalyStep.beginningManifoldDeviationPerCell.assign(
 		zeroAnomalyCells,zeroAnomalyProbe.maximumAcceptedManifoldDeviation);
 	const bool zeroAnomalySinglePassed=zeroAnomalyProbePassed&&
-		AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalySinglePass,&error);
+		FireTestEnvironment::AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalySinglePass,&error);
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST");
 	const bool zeroAnomalyClosurePassed=zeroAnomalySinglePassed&&
-		AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyClosure,&error);
+		FireTestEnvironment::AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyClosure,&error);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE","1",1);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES","8",1);
 	FireProductionResidentStepResult zeroAnomalyConvergence;
 	const bool zeroAnomalyConvergencePassed=zeroAnomalyClosurePassed&&
-		AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyConvergence,&error);
+		FireTestEnvironment::AttemptFireProductionResidentStepMetal(zeroAnomalyStep,zeroAnomalyConvergence,&error);
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES");
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE");
 	unsetenv("RISE_FIRE_GOLDEN_LONG_SHADOW");
@@ -4726,7 +4730,7 @@ int main( int argc, char** argv )
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE","1",1);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES","9",1);
 	error.clear();
-	const bool malformedConvergenceRejected=!AttemptFireProductionResidentStepMetal(
+	const bool malformedConvergenceRejected=!FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 		zeroAnomalyStep,malformedConvergence,&error);
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES");
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE");
@@ -4734,7 +4738,7 @@ int main( int argc, char** argv )
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE","1",1);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES","08",1);
 	error.clear();
-	const bool aliasedConvergenceRejected=!AttemptFireProductionResidentStepMetal(
+	const bool aliasedConvergenceRejected=!FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 		zeroAnomalyStep,aliasedConvergence,&error);
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES");
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE");
@@ -4831,7 +4835,7 @@ int main( int argc, char** argv )
 	const std::uint64_t commitsBeforeMalformedManifoldProbe=
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_MANIFOLD_TIMESTEP_PROBE","malformed",1);
-	const bool malformedManifoldProbeRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedManifoldProbeRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_MANIFOLD_TIMESTEP_PROBE");
 	Check(malformedManifoldProbeRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4843,7 +4847,7 @@ int main( int argc, char** argv )
 	seedFullStepResult(rejectedFullStep);error.clear();
 	const std::uint64_t commitsBeforeInvalidEnforcement=
 		FireProductionResidentStepMetalCommandCommitCount();
-	const bool invalidEnforcementRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool invalidEnforcementRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		invalidEnforcementPolicy,rejectedFullStep,&error);
 	Check(invalidEnforcementRejected&&fullStepResultIsDefault(rejectedFullStep)&&
 		error=="production manifold enforcement requires diagnostic monitoring"&&
@@ -4853,7 +4857,7 @@ int main( int argc, char** argv )
 	const std::uint64_t commitsBeforeMalformedStageBudgetProbe=
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_MANIFOLD_STAGE_BUDGET_PROBE","malformed",1);
-	const bool malformedStageBudgetProbeRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedStageBudgetProbeRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_MANIFOLD_STAGE_BUDGET_PROBE");
 	Check(malformedStageBudgetProbeRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4865,7 +4869,7 @@ int main( int argc, char** argv )
 	const std::uint64_t commitsBeforeMalformedLongShadow=
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_GOLDEN_LONG_SHADOW","malformed",1);
-	const bool malformedLongShadowRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedLongShadowRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_GOLDEN_LONG_SHADOW");
 	Check(malformedLongShadowRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4878,7 +4882,7 @@ int main( int argc, char** argv )
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_GOLDEN_LONG_SHADOW","1",1);
 	setenv("RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST","bogus",1);
-	const bool malformedAnomalyClosureRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedAnomalyClosureRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST");
 	unsetenv("RISE_FIRE_GOLDEN_LONG_SHADOW");
@@ -4891,7 +4895,7 @@ int main( int argc, char** argv )
 	const std::uint64_t commitsBeforeMalformedHostResidualProbe=
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_HOST_RESIDUAL_PROBE","1",1);
-	const bool malformedHostResidualProbeRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedHostResidualProbeRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_HOST_RESIDUAL_PROBE");
 	Check(malformedHostResidualProbeRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4903,7 +4907,7 @@ int main( int argc, char** argv )
 	const std::uint64_t commitsBeforeMalformedPlateauProbe=
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE","bogus",1);
-	const bool malformedPlateauProbeRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedPlateauProbeRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE");
 	Check(malformedPlateauProbeRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4915,7 +4919,7 @@ int main( int argc, char** argv )
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE","bogus",1);
 	const bool malformedPhysicalValidationProbeRejected=
-		!AdvanceFireProductionResidentStepMetal(composedStep,rejectedFullStep,&error);
+		!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE");
 	Check(malformedPhysicalValidationProbeRejected&&fullStepResultIsDefault(rejectedFullStep)&&
 		FireProductionResidentStepMetalCommandCommitCount()==
@@ -4925,7 +4929,7 @@ int main( int argc, char** argv )
 	FireProductionResidentStepRequest malformedFullStep=composedStep;
 	malformedFullStep.force.cellGasDensityKGPerM3.clear();
 	seedFullStepResult(rejectedFullStep);error.clear();
-	Check(!AdvanceFireProductionResidentStepMetal(malformedFullStep,rejectedFullStep,&error)&&
+	Check(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(malformedFullStep,rejectedFullStep,&error)&&
 		fullStepResultIsDefault(rejectedFullStep),
 		"full resident step rejects a short authoritative gas-density field before indexing or Metal work");
 	malformedFullStep=composedStep;
@@ -4933,21 +4937,21 @@ int main( int argc, char** argv )
 	seedFullStepResult(rejectedFullStep);error.clear();
 	const std::uint64_t commitsBeforeMalformedForce=
 		FireProductionResidentStepMetalCommandCommitCount();
-	const bool malformedForceRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool malformedForceRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		malformedFullStep,rejectedFullStep,&error);
 	Check(malformedForceRejected&&fullStepResultIsDefault(rejectedFullStep)&&
 		FireProductionResidentStepMetalCommandCommitCount()==commitsBeforeMalformedForce,
 		"full resident step preflights every force payload before the first Metal command");
 	seedFullStepResult(rejectedFullStep);error.clear();
 	setenv("RISE_FIRE_PRODUCTION_STEP_FAILURE","terminal-nonfinite",1);
-	const bool terminalNonfiniteRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool terminalNonfiniteRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_PRODUCTION_STEP_FAILURE");
 	Check(terminalNonfiniteRejected&&fullStepResultIsDefault(rejectedFullStep),
 		"full resident step rejects a terminal nonfinite scalar after real work without publication");
 	seedFullStepResult(rejectedFullStep);error.clear();
 	setenv("RISE_FIRE_PRODUCTION_RESTORATION_TEST","full-target",1);
-	const bool restorationMiswireRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool restorationMiswireRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		zeroAnomalyStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_PRODUCTION_RESTORATION_TEST");
 	Check(restorationMiswireRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4955,7 +4959,7 @@ int main( int argc, char** argv )
 		"restoration P2 rejects a physical-target miswire before its command and publishes nothing");
 	seedFullStepResult(rejectedFullStep);error.clear();
 	setenv("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE","1",1);
-	const bool unauthorizedRestorationCycleRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool unauthorizedRestorationCycleRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE");
 	Check(unauthorizedRestorationCycleRejected&&fullStepResultIsDefault(rejectedFullStep)&&
@@ -4966,7 +4970,7 @@ int main( int argc, char** argv )
 		FireProductionResidentStepMetalCommandCommitCount();
 	setenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE","1",1);
 	setenv("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE","17",1);
-	const bool outOfRangeRestorationCycleRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool outOfRangeRestorationCycleRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		composedStep,rejectedFullStep,&error);
 	unsetenv("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE");
 	unsetenv("RISE_FIRE_RESTORATION_PLATEAU_PROBE");
@@ -5008,13 +5012,13 @@ int main( int argc, char** argv )
 	FireProductionResidentStepRequest fullStepAdmission=makeEmptyFullStepAdmission(fullStepOverShape);
 	seedFullStepResult(rejectedFullStep);error.clear();
 	const std::uint64_t commitsBeforeOverCap=FireProductionResidentStepMetalCommandCommitCount();
-	const bool fullStepOverRejected=!AdvanceFireProductionResidentStepMetal(
+	const bool fullStepOverRejected=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		fullStepAdmission,rejectedFullStep,&error)&&fullStepResultIsDefault(rejectedFullStep)&&
 		error.find("two GiB")!=std::string::npos&&
 		FireProductionResidentStepMetalCommandCommitCount()==commitsBeforeOverCap;
 	fullStepAdmission=makeEmptyFullStepAdmission(fullStepUnderShape);
 	seedFullStepResult(rejectedFullStep);error.clear();
-	const bool fullStepUnderAdvances=!AdvanceFireProductionResidentStepMetal(
+	const bool fullStepUnderAdvances=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 		fullStepAdmission,rejectedFullStep,&error)&&fullStepResultIsDefault(rejectedFullStep)&&
 		error.find("two GiB")==std::string::npos;
 	Check(fullStepBoundaryQuery&&fullStepOverRejected&&fullStepUnderAdvances,

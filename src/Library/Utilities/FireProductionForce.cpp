@@ -564,10 +564,10 @@ namespace RISE
 				authorityProjection.maximumPostProjectionResidualPerS&&
 			// Fast mode does not re-hash the just-produced payload; the checkpoint writer still
 			// verifies the accepted-state digest against the state it serializes.
-			(FireSim::FireFastMode()||
+			(token.fastMode_||
 			 token.payloadDigest_==FireProductionAcceptedManifoldPayloadDigest(*this))&&
 			token.acceptedStateDigestVersion_==2u&&
-			(FireSim::FireFastMode()||
+			(token.fastMode_||
 			 token.acceptedStateDigest_==FireProductionAcceptedStatePayloadDigestFast(
 				acceptedShape,conservativeValues,projection.momentumKGPerM2S,
 				projection.velocityMPerS));
@@ -615,10 +615,10 @@ namespace RISE
 				authorityProjection.maximumPreProjectionResidualPerS||
 			token.physicalMaximumPostResidualPerS_!=
 				authorityProjection.maximumPostProjectionResidualPerS||
-			(!FireSim::FireFastMode()&&
+			(!token.fastMode_&&
 			 token.payloadDigest_!=FireProductionAcceptedManifoldPayloadDigest(acceptedStep))||
 			token.acceptedStateDigestVersion_!=2u||
-			(!FireSim::FireFastMode()&&
+			(!token.fastMode_&&
 			 token.acceptedStateDigest_!=FireProductionAcceptedStatePayloadDigestFast(
 				acceptedStep.acceptedShape,acceptedStep.conservativeValues,
 				acceptedStep.projection.momentumKGPerM2S,
@@ -638,6 +638,7 @@ namespace RISE
 		result.acceptedStateDigestVersion_=token.acceptedStateDigestVersion_;
 		result.residentPayloadDigest_=token.payloadDigest_;
 		result.bindsResidentPayload_=true;
+		result.fastMode_=token.fastMode_;
 		acceptedStep.acceptedManifoldToken_.Clear();
 		return true;
 	}
@@ -2553,6 +2554,7 @@ namespace RISE
 				OwnerGasDensity(shape,state,projection.gasDensityKGPerM3);
 				projection.provisionalMomentumKGPerM2S=provisionalMomentum;
 				projection.cpuResidentSchedule=request_.residentProjectionSchedule;
+				projection.fastAdaptiveVCycles=request_.fastAdaptiveVCycles;
 				if(!target)projection.divergenceTargetPerS.assign(cells,0.0f);
 				if(prior){
 					projection.openClassificationMode=
@@ -2625,7 +2627,7 @@ namespace RISE
 				const FireProductionScalarHeunFluxRole fluxRole=r0?
 					FireProductionScalarHeunFluxRole::R0:FireProductionScalarHeunFluxRole::R1;
 				if(!ComposeFireProductionScalarHeunFluxStageCPU(request_.attemptIdentity,
-					fluxRole,scalar,physical,flux,error))return false;
+					fluxRole,scalar,physical,flux,error,request_.source.FastMode()))return false;
 				FireProductionNonpressureMomentumRHSRequest force;
 				force.force=request_.forceContract;
 				force.bottomFuelMask=request_.physicalContract.bottomFuelMask;
@@ -3398,6 +3400,7 @@ namespace RISE
 				projection.gasDensityKGPerM3=gasDensity;
 				projection.provisionalMomentumKGPerM2S=heunMomentum_;
 				projection.cpuResidentSchedule=request_.residentProjectionSchedule;
+				projection.fastAdaptiveVCycles=request_.fastAdaptiveVCycles;
 				projection.openClassificationMode=
 					FireProductionProjectionUseSealedOpenClassification;
 				projection.openHeadMode=FireProductionProjectionUseSealedOpenHead;

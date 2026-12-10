@@ -2398,6 +2398,7 @@ namespace RISEFireProductionTrace
 				OwnerGasDensity(shape,state,projection.gasDensityKGPerM3);
 				projection.provisionalMomentumKGPerM2S=provisionalMomentum;
 				projection.cpuResidentSchedule=request_.residentProjectionSchedule;
+				projection.fastAdaptiveVCycles=request_.fastAdaptiveVCycles;
 				if(!target)projection.divergenceTargetPerS.assign(cells,0.0f);
 				if(prior){
 					projection.openClassificationMode=
@@ -2470,7 +2471,7 @@ namespace RISEFireProductionTrace
 				const FireProductionScalarHeunFluxRole fluxRole=r0?
 					FireProductionScalarHeunFluxRole::R0:FireProductionScalarHeunFluxRole::R1;
 				if(!ComposeFireProductionScalarHeunFluxStageCPU(request_.attemptIdentity,
-					fluxRole,scalar,physical,flux,error))return false;
+					fluxRole,scalar,physical,flux,error,request_.source.FastMode()))return false;
 				FireProductionNonpressureMomentumRHSRequest force;
 				force.force=request_.forceContract;
 				force.bottomFuelMask=request_.physicalContract.bottomFuelMask;
@@ -3243,6 +3244,7 @@ namespace RISEFireProductionTrace
 				projection.gasDensityKGPerM3=gasDensity;
 				projection.provisionalMomentumKGPerM2S=heunMomentum_;
 				projection.cpuResidentSchedule=request_.residentProjectionSchedule;
+				projection.fastAdaptiveVCycles=request_.fastAdaptiveVCycles;
 				projection.openClassificationMode=
 					FireProductionProjectionUseSealedOpenClassification;
 				projection.openHeadMode=FireProductionProjectionUseSealedOpenHead;

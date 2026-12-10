@@ -1428,6 +1428,7 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSimulationRecords.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\PremixedChemistryRecords.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireFastMode.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\FireRunConfig.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h" />

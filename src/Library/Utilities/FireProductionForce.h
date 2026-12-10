@@ -34,17 +34,17 @@ namespace RISE
 {
 	//! Identity of the exact source compiled by the resident force library.
 	std::string FireProductionForceMetalKernelSourceSHA256();
-	//! r271 A/B: true when this process's force context selected the opt-in
-	//! compact MAC viscous stencil (RISE_FIRE_COMPACT_VISCOUS_STENCIL=1).
-	bool FireProductionForceMetalCompactViscousStencil();
+	//! r271 A/B: true when the run's force context selected the opt-in compact
+	//! MAC viscous stencil (RISE_FIRE_COMPACT_VISCOUS_STENCIL=1; FireRunConfig.h).
+	bool FireProductionForceMetalCompactViscousStencil(const FireRunConfig& config);
 	//! r271 opt-in: true when RISE_FIRE_NEAR_WALL_WALE=1, selecting FDS's WALE eddy viscosity
 	//! (C_WALE 0.60) in wall-adjacent cells for momentum and scalars. Honoured only with the
-	//! compact viscous stencil; the selection is fixed for the process.
-	bool FireProductionForceMetalNearWallWale();
+	//! compact viscous stencil; the selection is fixed for the run.
+	bool FireProductionForceMetalNearWallWale(const FireRunConfig& config);
 	//! r271 opt-in: c_h from RISE_FIRE_HYPER_VREMAN (0 < c_h <= 1; anything else is off), a
 	//! scale-selective biharmonic viscosity mu c_h dx^2 added to the compact face force and to its
-	//! viscous stability bound. Honoured only with the compact viscous stencil; fixed for the process.
-	float FireProductionForceMetalHyperVreman();
+	//! viscous stability bound. Honoured only with the compact viscous stencil; fixed for the run.
+	float FireProductionForceMetalHyperVreman(const FireRunConfig& config);
 	//! Shared bound for fail-closed step reductions.  The binary64 trajectory
 	//! owner and the production manifold owner use the same rejection budget.
 	constexpr unsigned int FireStepRejectionRetryCap=20u;
@@ -97,6 +97,9 @@ namespace RISE
 	//! explicit viscous substepping (cell densities/nu and staggered face fields).
 	struct FireProductionFrozenForceRequest
 	{
+		//! The run's settings selecting the Metal force kernels' r271 opt-ins and
+		//! fault injection; null: the defaults.
+		const FireRunConfig* runConfig=nullptr;
 		FireProductionProjectionShape shape;
 		float timeStepS;
 		float ambientDensityKGPerM3;
@@ -299,6 +302,9 @@ namespace RISE
 		//! (17 with an open boundary, doubled to 64 while validation fails) instead of the
 		//! standalone 16 (FireProductionProjectionRequest::cpuResidentSchedule).
 		bool residentProjectionSchedule;
+		//! M8c: fast mode's early V-cycle stop on the resident projection schedule
+		//! (FireProductionProjectionRequest::fastAdaptiveVCycles).
+		bool fastAdaptiveVCycles=false;
 
 		FireProductionProjectedHeunOwnerRequest() : attemptIdentity(0u),
 			projectionTolerancePerS(0.0f),endpointVelocityToleranceMPerS(0.0f),
@@ -554,6 +560,9 @@ namespace RISE
 
 	struct FireProductionProjectedHeunMetalOwnerRequest
 	{
+		//! The run's settings (kernel opt-ins, diagnostics, fast mode); null: the
+		//! defaults.  Not part of the owner identity.
+		const FireRunConfig* runConfig=nullptr;
 		FireProductionResidentTargetLineageComparatorRequest lineage;
 		std::array<std::vector<float>,3> beginningMomentumKGPerM2S;
 		float ambientDensityKGPerM3;
@@ -818,6 +827,8 @@ namespace RISE
 #if defined(__OBJC__) && defined(__APPLE__)
 	struct FireProductionMetalNonpressureMomentumRHSResidentInput
 	{
+		//! The run's settings selecting the force kernels; null: the defaults.
+		const FireRunConfig* runConfig=nullptr;
 		FireProductionProjectionShape shape;
 		float ambientDensityKGPerM3;
 		float vremanCoefficient;
@@ -925,6 +936,9 @@ namespace RISE
 
 	struct FireProductionResidentStepRequest
 	{
+		//! The run's settings (kernel opt-ins, probes, diagnostics, fast mode);
+		//! null: the defaults.  Not part of the request identity.
+		const FireRunConfig* runConfig=nullptr;
 		FireProductionFrozenForceRequest force;
 		FireProductionCellPalindromeRequest cellTransport;
 		FireProductionDualMomentumRequest dualTransport;
@@ -1009,7 +1023,7 @@ namespace RISE
 		FireProductionAcceptedManifoldObservation() : available_(false),timeStepS_(0.0),
 			maximumGeneration_(0.0),restorationDrainFraction_(0.0),
 			residentPayloadDigest_(0u),acceptedStateDigest_(0u),acceptedStateDigestVersion_(0u),
-			bindsResidentPayload_(false) {}
+			bindsResidentPayload_(false),fastMode_(false) {}
 		bool Available() const { return available_; }
 		double TimeStepS() const { return timeStepS_; }
 		double MaximumGeneration() const { return maximumGeneration_; }
@@ -1023,7 +1037,8 @@ namespace RISE
 	private:
 		void Clear() { available_=false;timeStepS_=0.0;maximumGeneration_=0.0;
 			restorationDrainFraction_=0.0;residentPayloadDigest_=0u;
-			acceptedStateDigest_=0u;acceptedStateDigestVersion_=0u;bindsResidentPayload_=false; }
+			acceptedStateDigest_=0u;acceptedStateDigestVersion_=0u;bindsResidentPayload_=false;
+			fastMode_=false; }
 		bool available_;
 		double timeStepS_;
 		double maximumGeneration_;
@@ -1032,6 +1047,8 @@ namespace RISE
 		std::uint64_t acceptedStateDigest_;
 		unsigned int acceptedStateDigestVersion_;
 		bool bindsResidentPayload_;
+		//! Published by a fast-mode step: bound by lineage, not the resident-payload digest.
+		bool fastMode_;
 		friend class FireProductionCheckpointManifoldAccess;
 		friend bool SelectFireProductionStableTimeStep(
 			double,double,double,double,double,
@@ -1083,7 +1100,7 @@ namespace RISE
 			tailRestorationApplied_(false),tailCellCount_(0u),tailExcessSum_(0.0),
 			tailDrainedVolumeM3_(0.0),dynamicsBoundPassed_(false),
 			payloadDigest_(0u),acceptedStateDigest_(0u),acceptedStateDigestVersion_(0u),
-			generationAuthoritative_(false),plateauEnforced_(false) {}
+			generationAuthoritative_(false),plateauEnforced_(false),fastMode_(false) {}
 		FireProductionAcceptedManifoldToken(const FireProductionAcceptedManifoldToken&) :
 			FireProductionAcceptedManifoldToken() {}
 		FireProductionAcceptedManifoldToken& operator=(
@@ -1106,7 +1123,8 @@ namespace RISE
 			payloadDigest_(other.payloadDigest_),acceptedStateDigest_(other.acceptedStateDigest_),
 			acceptedStateDigestVersion_(other.acceptedStateDigestVersion_),
 			generationAuthoritative_(other.generationAuthoritative_),
-			plateauEnforced_(other.plateauEnforced_),publicationRoot_(std::move(other.publicationRoot_)) {
+			plateauEnforced_(other.plateauEnforced_),fastMode_(other.fastMode_),
+			publicationRoot_(std::move(other.publicationRoot_)) {
 			other.Clear(); }
 		FireProductionAcceptedManifoldToken& operator=(
 			FireProductionAcceptedManifoldToken&& other) noexcept {
@@ -1129,7 +1147,8 @@ namespace RISE
 				acceptedStateDigest_=other.acceptedStateDigest_;
 				acceptedStateDigestVersion_=other.acceptedStateDigestVersion_;
 				generationAuthoritative_=other.generationAuthoritative_;
-				plateauEnforced_=other.plateauEnforced_;publicationRoot_=std::move(other.publicationRoot_);other.Clear();}
+				plateauEnforced_=other.plateauEnforced_;fastMode_=other.fastMode_;
+				publicationRoot_=std::move(other.publicationRoot_);other.Clear();}
 			return *this;
 		}
 		bool Available() const { return available_; }
@@ -1143,7 +1162,7 @@ namespace RISE
 			tailRestorationApplied_=false;tailCellCount_=0u;tailExcessSum_=0.0;
 			tailDrainedVolumeM3_=0.0;dynamicsBoundPassed_=false;
 			payloadDigest_=0u;acceptedStateDigest_=0u;acceptedStateDigestVersion_=0u;
-			generationAuthoritative_=false;plateauEnforced_=false;publicationRoot_.clear(); }
+			generationAuthoritative_=false;plateauEnforced_=false;fastMode_=false;publicationRoot_.clear(); }
 		bool available_;
 		double representedTimeStepS_;
 		double maximumGeneration_;
@@ -1165,6 +1184,9 @@ namespace RISE
 		unsigned int acceptedStateDigestVersion_;
 		bool generationAuthoritative_;
 		bool plateauEnforced_;
+		//! Minted by a fast-mode step: the payload digests are lineage tokens and are
+		//! not re-hashed (the checkpoint writer still verifies the accepted state).
+		bool fastMode_;
 		//! Move-only device-issued publication root; copying the token clears it.
 		std::string publicationRoot_;
 		friend struct FireProductionResidentStepResult;
@@ -1515,7 +1537,7 @@ namespace RISE
 		const FireProductionResidentStepResult& value ) const
 	{
 		// Fast mode binds the observation by lineage only (no resident-payload digest).
-		return available_&&bindsResidentPayload_&&(FireSim::FireFastMode()||residentPayloadDigest_==
+		return available_&&bindsResidentPayload_&&(fastMode_||residentPayloadDigest_==
 			FireProductionAcceptedManifoldPayloadDigest(value));
 	}
 	inline bool FireProductionAcceptedManifoldObservation::MatchesAcceptedStatePayload(

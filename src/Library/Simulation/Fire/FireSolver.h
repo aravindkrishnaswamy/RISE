@@ -19,12 +19,15 @@
 //  and a restored run continues the same window exactly (frame numbering,
 //  frame clock, statistics, manifests).
 //
-//  One fire solver per process: the fire library keeps process-wide state
-//  (environment-derived option caches, the fast-mode counters, the check
-//  handler, the Metal contexts).  A second live instance refuses to
-//  configure, and a process applies one set of result-affecting options.
+//  Its run settings are a FireRunConfig built here from the parameters and
+//  passed down explicitly (the fire library never reads the process
+//  environment).  One fire solver per process until slice 1c: the fire
+//  library still keeps per-run state in the process (the noncanonical-detail
+//  memory, the fast-mode counters).  The run-control parameter `workers`
+//  sets the CPU worker count and never enters the cache key.
 //
-//  Parameters and their legacy environment names: docs/SIMULATION_SOLVER_CONTRACT.md.
+//  Parameters and the run settings they set (named after the historical
+//  RISE_FIRE_* variables): docs/SIMULATION_SOLVER_CONTRACT.md.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -45,10 +48,6 @@ namespace RISE { namespace Simulation {
 //! Metal still register; such a solver refuses to configure or start with an
 //! error naming what is missing.
 bool RegisterFireSolver(std::string& error);
-
-//! (parameter name, legacy environment variable) of every result-affecting
-//! option, for tests and documentation.  "mode" maps to RISE_FIRE_FAST_MODE.
-std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions();
 
 //! M4 (not part of the solver contract): each result-affecting option as the
 //! solver reads it -- its parameter name, legacy variable, kind ("flag",

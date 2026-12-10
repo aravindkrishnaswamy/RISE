@@ -85,9 +85,9 @@ namespace RISE
 	// r270: the radiatively adiabatic floor is opt-in and identity-bearing, so
 	// every derivation of the production case (the run and its manifest) reads
 	// the same option.
-	bool ApplyFloorEmissivityOption(FireCase::AuthoredV1& authored)
+	bool ApplyFloorEmissivityOption(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
-		const char* floorOption=std::getenv("RISE_FIRE_FLOOR_EMISSIVITY");
+		const char* floorOption=config.Get(FireRunSetting::FloorEmissivity);
 		if(!floorOption)return true;
 		char* end=nullptr;const double emissivity=std::strtod(floorOption,&end);
 		if(end==floorOption||*end!='\0'||!std::isfinite(emissivity)||!(emissivity>0.0)||
@@ -98,9 +98,9 @@ namespace RISE
 
 	// The sustained ignition pilot (fire_simulation pilot_duration): identity-bearing like the
 	// floor, applied wherever the floor is. Unset keeps the canonical one-flow-through pilot.
-	bool ApplyPilotDurationOption(FireCase::AuthoredV1& authored)
+	bool ApplyPilotDurationOption(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
-		const char* pilotOption=std::getenv("RISE_FIRE_PILOT_DURATION");
+		const char* pilotOption=config.Get(FireRunSetting::PilotDuration);
 		if(!pilotOption)return true;
 		char* end=nullptr;const double multiplier=std::strtod(pilotOption,&end);
 		if(end==pilotOption||*end!='\0'||!std::isfinite(multiplier)||!(multiplier>1.0)||
@@ -111,19 +111,17 @@ namespace RISE
 
 	// v5 soot closure lineage: any active LSP prefactor, radiative cap, or self-absorption
 	// option is identity-bearing in the case record so checkpoints cannot cross closures.
-	bool ApplySootClosureOptions(FireCase::AuthoredV1& authored)
+	bool ApplySootClosureOptions(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
-		const double lsp=ParseMethaneSootLspPrefactor(std::getenv("RISE_FIRE_SOOT_LSP_PREFACTOR"));
+		const double lsp=MethaneSootLspPrefactorSetting(config);
 		if(std::isnan(lsp))return false;
-		const int mixcap=ParseMethaneSootLtbMixingCap(std::getenv("RISE_FIRE_SOOT_LTB_MIXING_CAP"));
+		const int mixcap=MethaneSootLtbMixingCapSetting(config);
 		if(mixcap<0)return false;
-		const double dp=ParseMethaneSootLtbDiameterNM(std::getenv("RISE_FIRE_SOOT_LTB_DIAMETER_NM"));
+		const double dp=MethaneSootLtbDiameterNMSetting(config);
 		if(std::isnan(dp))return false;
-		const double radCap=ParseMethaneSootRadiativeFractionCap(
-			std::getenv("RISE_FIRE_SOOT_RADIATIVE_FRACTION_CAP"));
+		const double radCap=MethaneSootRadiativeFractionCapSetting(config);
 		if(std::isnan(radCap))return false;
-		const int selfAbs=ParseMethaneSootSelfAbsorption(
-			std::getenv("RISE_FIRE_SOOT_SELF_ABSORPTION"));
+		const int selfAbs=MethaneSootSelfAbsorptionSetting(config);
 		if(selfAbs<0)return false;
 		if(selfAbs>=1&&!(radCap>0.0))return false;
 		if(!(lsp>0.0)&&!(radCap>0.0)&&selfAbs==0)return true;
@@ -142,12 +140,12 @@ namespace RISE
 		return true;
 	}
 
-	bool ApplyCondensableYieldOption(FireCase::AuthoredV1& authored)
+	bool ApplyCondensableYieldOption(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
 		double y=0.0;
 		bool explicitlySet=false;
 		std::string err;
-		if(!ReadCondensableYieldEnvironment(y,explicitlySet,&err))return false;
+		if(!ReadCondensableYieldSetting(config,y,explicitlySet,&err))return false;
 		if(y>0.0){
 			authored.hasCondensableYield=true;
 			authored.condensableYield=y;
@@ -155,9 +153,9 @@ namespace RISE
 		return true;
 	}
 
-	bool ApplyEnclosureSkirtOption(FireCase::AuthoredV1& authored)
+	bool ApplyEnclosureSkirtOption(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
-		const char* env=std::getenv("RISE_FIRE_ENCLOSURE_SKIRT_M");
+		const char* env=config.Get(FireRunSetting::EnclosureSkirtM);
 		if(!env||!*env)return true;
 		const std::string txt(env);
 		if(txt=="off")return true;
@@ -310,7 +308,7 @@ namespace RISE
 		const std::vector<std::pair<std::string,std::string> >& sequenceFrames,
 		const double authoredCaseDurationS,const double authoredCaseFramesPerS,
 		const bool prescribedProductionBurner,const bool r244LateralDouble,
-		const bool r246TopDouble,const std::string& fuelId)
+		const bool r246TopDouble,const std::string& fuelId,const FireRunConfig& config)
 	{
 		using RISECBOR64::Value;
 		std::string error;
@@ -350,11 +348,11 @@ namespace RISE
 		caseAuthored.radiativeFractionOverride=caseRadiativeFractionOverride;
 		// The production manifest must carry the run's case, floor included;
 		// non-production callers never derive the floor case.
-		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(caseAuthored)||
-			!ApplyPilotDurationOption(caseAuthored)||
-			!ApplySootClosureOptions(caseAuthored)||
-			!ApplyCondensableYieldOption(caseAuthored)||
-			!ApplyEnclosureSkirtOption(caseAuthored)))return {};
+		if(prescribedProductionBurner&&(!ApplyFloorEmissivityOption(config,caseAuthored)||
+			!ApplyPilotDurationOption(config,caseAuthored)||
+			!ApplySootClosureOptions(config,caseAuthored)||
+			!ApplyCondensableYieldOption(config,caseAuthored)||
+			!ApplyEnclosureSkirtOption(config,caseAuthored)))return {};
 		const bool hasCondensable=caseAuthored.hasCondensableYield&&caseAuthored.condensableYield>0.0;
 		const bool hasEnclosure=caseAuthored.hasEnclosureSkirtM&&caseAuthored.enclosureSkirtM>0.0;
 		const RISECBOR64::Bytes aerosol = AerosolRecord(
@@ -464,20 +462,21 @@ namespace RISE
 		return envelope;
 	}
 
-	bool PartialTemporalManifestEnabled()
+	bool PartialTemporalManifestEnabled(const FireRunConfig& config)
 	{
-		const char* value=std::getenv("RISE_FIRE_PARTIAL_MANIFEST");
+		const char* value=config.Get(FireRunSetting::PartialManifest);
 		return !value||std::strcmp(value,"0")!=0;
 	}
 	// Returns an observer that atomically publishes a rolling partial sequence manifest
 	// after each streamed temporal frame (disabled when RISE_FIRE_PARTIAL_MANIFEST=0).
 	std::function<bool(const SolverFrameValues&,std::uint64_t)> MakePartialTemporalManifestObserver(
+		const FireRunConfig& config,
 		const std::filesystem::path& runDirectory,const std::filesystem::path& frameDirectory,
 		const double resolutionTier,const double frameCadenceS,const double targetTimeS,
 		const bool r244LateralDouble,const bool r246TopDouble,
 		const double poolDiameterM,const double heatReleaseRateKW,const std::string& fuelId)
 	{
-		if(!PartialTemporalManifestEnabled())return std::function<bool(const SolverFrameValues&,std::uint64_t)>();
+		if(!PartialTemporalManifestEnabled(config))return std::function<bool(const SolverFrameValues&,std::uint64_t)>();
 		return [=](const SolverFrameValues& values,const std::uint64_t frameIndex)->bool{
 			if(frameIndex<1u)return true;
 			std::vector<double> frameTimesS;
@@ -496,7 +495,7 @@ namespace RISE
 			const RISECBOR64::Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,
 				values.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,true,poolDiameterM,
 				heatReleaseRateKW,false,0.0,resolutionTier,true,manifestFrames,targetTimeS,
-				1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,fuelId);
+				1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,fuelId,config);
 			if(manifest.empty())return false;
 			FireSequenceManifest verified;std::string error;
 			if(!verified.LoadCanonicalEnvelope(manifest,runDirectory.string(),error)||
@@ -540,14 +539,14 @@ namespace RISE
 	// and optional preview chemiluminescence bands to a canonicalized, fsynced OpenVDB file.
 	bool WriteLegacyFireFrame(const std::filesystem::path& path,const float carbonValue,
 		const bool includeChem,const SolverFrameValues solver,const float chemScale,
-		const FireLegacyFrameTestMutation* mutation)
+		const FireLegacyFrameTestMutation* mutation,const bool capstonePublication)
 	{
 		const bool syntheticColdChemistry=mutation&&mutation->SyntheticColdChemistry();
 		// Synthetic light is a unit-render input, never a solver output. Reject
 		// the opt-in on the durable capstone publication path, including mistakes
 		// in a future caller. The solver fields below remain byte-for-byte intact.
 		if(syntheticColdChemistry&&
-			(!includeChem||std::getenv("RISE_FIRE_CAPSTONE_OUTPUT")))return false;
+			(!includeChem||capstonePublication))return false;
 		openvdb::initialize();
 		const bool solverGrid=solver.dimensions[0]&&solver.dimensions[1]&&solver.dimensions[2];
 		const double voxelSize=solverGrid?solver.cellWidthM:0.5;

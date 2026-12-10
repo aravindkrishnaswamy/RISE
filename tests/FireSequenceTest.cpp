@@ -32,6 +32,8 @@
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
 #include "../src/Library/Utilities/FireFastMode.h"
+#include "../tools/FireRunConfigEnvironment.h"   // the historical RISE_FIRE_* command-line behaviour
+#include "FireRunConfigTestEnvironment.h"   // RISE_FIRE_* fixture variables -> the run configuration
 #include "../src/Library/Utilities/Reference.h"
 #include "../tools/fire_simulator_core.h"
 #include "FireOutputMetadataTestFixture.h"
@@ -2780,6 +2782,9 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const RunPersistenceOptions& persistence=RunPersistenceOptions() )
 	{
 		RunPersistenceOptions options(persistence);options.injectSolverFailure=injectSolverFailure;
+		// The historical probe reads its RISE_FIRE_* settings from this process's
+		// environment at the call (the library itself never reads the environment).
+		options.config=FireRunConfigFromEnvironment();
 		return RunFireMethaneDriver(workerCount,minimumStepCount,targetTimeS,caseDurationS,
 			caseFramesPerS,resolutionTier,poolDiameterM,heatReleaseRateKW,options);
 	}
@@ -3306,8 +3311,10 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const SolverFrameValues solver=SolverFrameValues(),const float chemScale=1.0f )
 	{
 		const FrameMutationHook hook(mutation);
+		// The durable capstone output path is this process's RISE_FIRE_CAPSTONE_OUTPUT.
 		return WriteLegacyFireFrame(path,carbonValue,includeChem,solver,chemScale,
-			mutation.kind==FrameMutation::Valid?nullptr:&hook);
+			mutation.kind==FrameMutation::Valid?nullptr:&hook,
+			FireRunConfigFromEnvironment().IsSet(FireRunSetting::CapstoneOutput));
 	}
 
 	bool VerifySyntheticPreviewIsolation(const std::filesystem::path& syntheticPath,
@@ -3384,13 +3391,14 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	// step must pass the exact conservation ledger (FastModeConservationCheck).
 	int RunFastModeConservationChild()
 	{
-		if(!RISE::FireSim::FireFastMode())return 95;
+		if(!RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment()))return 95;
 		RunPersistenceOptions options;
+		FireRunState runState;options.runState=&runState;
 		options.productionMetal=true;options.portedProductionTransport=true;
 		options.maximumProductionSourceStepS=double(float(0.0016462659696117043));
 		const SolverFrameValues result=RunMethaneFrameProbe(8u,2u,0.0,1.0,16.0,6.0,
 			CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,false,options);
-		const std::uint64_t checks=FastModeConservationCheckCount();
+		const std::uint64_t checks=runState.fastModeConservationChecks;
 		std::fprintf(stdout,"FAST_MODE_CONSERVATION_CHILD succeeded=%d accepted_steps=%zu ledger_checks=%llu error=%s\n",
 			result.succeeded?1:0,result.acceptedTimeStepHistoryS.size(),static_cast<unsigned long long>(checks),
 			result.structuredError.c_str());
@@ -4584,7 +4592,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		(void)outputDirectory;(void)selectedVariant;return 90;
 #else
 		if(selectedVariant>4u||std::filesystem::exists(outputDirectory)||std::getenv("RISE_FIRE_CAPSTONE_OUTPUT")||
-			!ProductionTemporalEnvironmentAccepted())return 91;
+			!ProductionTemporalEnvironmentAccepted(FireRunConfigFromEnvironment()))return 91;
 		std::filesystem::create_directories(outputDirectory);
 		std::array<std::size_t,3> nativeDimensions;double dx=0.0;
 		if(!CanonicalCapstoneGridForTier(6.0,nativeDimensions,dx,true,true))return 91;
@@ -5887,6 +5895,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const bool r245AcceptedBudget=false,const bool r246TopDouble=false)
 	{
 		FireCapstoneOptions options;
+		options.config=FireRunConfigFromEnvironment();
 		options.resolutionTier=resolutionTier;options.frameCadenceS=frameCadenceS;
 		options.outputDirectory=outputDirectory;options.r244LateralDouble=r244LateralDouble;
 		options.r245AcceptedBudget=r245AcceptedBudget;options.r246TopDouble=r246TopDouble;
@@ -5901,7 +5910,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	int RunAcceptedFuelBudgetDiagnostic(const std::filesystem::path& checkpointPath,
 		const std::filesystem::path& outputDirectory)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 90;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 90;
 		const std::string expected="68421f97b1035a6788b134c5c1e1ce65fddc9330aeb20ed929298c27c77345ae";
 		const std::string digest=DigestFile(checkpointPath);
 		const auto sidecar=std::filesystem::path(checkpointPath.string()+".payload-v2.json");
@@ -5961,7 +5970,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const bool r225Diagnostic=false)
 	{
 		if(resourceStopRED&&!r220Probe)return 91;
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 91;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 91;
 		const char* snapshotOption=std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS");
 		if(snapshotOption&&(std::strcmp(snapshotOption,"1")!=0||certificateDiagnostic))return 91;
 		MethaneRunCheckpoint checkpoint;std::string error;
@@ -6122,7 +6131,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	int RunProductionHostMemoryPrefixChild(const std::filesystem::path& outputDirectory,
 		const bool retentionRED=false,const bool refusalDiagnostic=false)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory)||
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory)||
 			!HostMemoryPolicyREDs())return 91;
 		std::filesystem::create_directories(outputDirectory/"budgets");
 		RunPersistenceOptions persistence;persistence.productionMetal=true;
@@ -6161,7 +6170,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 
 	int RunProductionOwnerCostPrefixChild(const std::filesystem::path& outputDirectory)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 91;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 91;
 		RISECBOR64::Bytes buildRecord;std::string buildId,executableDigest,identityError;
 		if(!CurrentRendererBuildIdentity(buildRecord,buildId)||
 			!CurrentExecutableDigest(buildRecord,executableDigest,identityError)||
@@ -6407,13 +6416,13 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		ResumeEquivalenceCertificate nativeOverlapCertificate;
 		if(r221Retained&&(!tier10Onset||tier10Retained||!continuation||resolutionTier!=10.0||
 			!sealedProjectedReplay||sealedLegacyReplay||replayProtocolDigest!=R221ProtocolSHA||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(tier10Retained&&(!tier10Onset||!continuation||resolutionTier!=10.0||
 			!sealedProjectedReplay||sealedLegacyReplay||replayProtocolDigest!=R216ProtocolSHA||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(tier10Onset&&!tier10Retained&&!r221Retained&&(!Tier10OnsetScopeAccepted(resolutionTier,sealedLegacyReplay,
 			sealedProjectedReplay,continuation,replayProtocolDigest)||
-			!continuationCertificate.empty()||!OwnerCostPrefixEnvironmentAccepted()||
+			!continuationCertificate.empty()||!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||
 			std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(continuation){
 			ResumeEquivalenceCertificate certificate;std::string certificateError;
@@ -6837,7 +6846,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		// time as the sealed production observation. This constructs a reference
 		// checkpoint, not an equal-time operator verdict or a migration authority.
 		const double matchedTimeS=2.1080244191689417;
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_OWNER_PROFILE")||
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_OWNER_PROFILE")||
 			std::getenv("RISE_FIRE_PRODUCER_KERNEL_PROFILE")||
 			std::filesystem::exists(outputDirectory))return 91;
 		RISECBOR64::Bytes buildRecord;std::string buildId,executableDigest,error;
@@ -6887,7 +6896,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const std::string checkpointBuild="35c4f59e4d603eebcad2c37d67860a018b0e13266b6ff7f4807f0c3667d30feb";
 		const double begin=2.1080244191689417,end=2.1096706851385534;
 		if((subdivisions!=8u&&subdivisions!=16u&&subdivisions!=32u)||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")||
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")||
 			std::filesystem::exists(outputDirectory)||DigestFile(checkpointPath)!=checkpointSHA)return 91;
 		MethaneRunCheckpoint checkpoint;std::string error,build,executable;RISECBOR64::Bytes buildRecord;
 		if(!LoadMethaneRunCheckpoint(checkpointPath,checkpoint,error)||
@@ -12022,7 +12031,7 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 			parentRefused?1:0,allocationExact?1:0);
 		// M8: fast mode's plain binary32 target terms are not meant to meet the certified
 		// enclosures; the reference diagnostic (not a contract gate) may continue past them.
-		const bool fastReference=burnerReferenceOnly&&RISE::FireSim::FireFastMode();
+		const bool fastReference=burnerReferenceOnly&&RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment());
 		if(fastReference&&!termsPass)std::fprintf(stderr,"BURNER_TARGET fast_mode_reference terms_gate_skipped=1\n");
 		if((!termsPass&&!fastReference)||!resident||!budgetRefused||!parentRefused||!allocationExact)return 220;
 		if(burnerOnly)return 0;
@@ -12116,6 +12125,9 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::string firstRoot;bool inletPassed=true;
 		FireProductionProjectedHeunMetalOwnerResult referenceInlet;
 		burnerReferenceInput=inletOwner;
+		// The diagnostic's Metal owner runs with this process's RISE_FIRE_* settings.
+		static const FireRunConfig burnerReferenceSettings=FireRunConfigFromEnvironment();
+		burnerReferenceInput.runConfig=&burnerReferenceSettings;
 		for(unsigned int sample=0u;sample<4u;++sample){auto input=inletOwner;
 			auto& fluxInput=input.lineage.eos.physicalFlux;
 			if(sample==1u)fluxInput.bottomFuelMassFluxKGPerM2S[5u]*=2.0f;
@@ -12651,7 +12663,8 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::fprintf(stderr,"BURNER_REFERENCE_TIMING cells=%zu cpu32_ms=%.3f cpu64_ms=%.3f metal_first_ms=%.3f "
 			"metal_repeat_ms=%.3f repeat_identical=%d fast_mode=%d\n",
 			cells,ms(clock0,clock1),ms(clock1,clock2),ms(clock2,clock3),ms(clock3,clock4),
-			okRepeat&&metalRepeat.conservativeValues==metal.conservativeValues?1:0,RISE::FireSim::FireFastMode()?1:0);
+			okRepeat&&metalRepeat.conservativeValues==metal.conservativeValues?1:0,
+			RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment())?1:0);
 		if(!ok32||!ok64||!okMetal)return 221;
 		auto mismatched=ownerRequest32;mismatched.physicalContract.bottomFuelMassFluxKGPerM2S[0]*=2.0f;
 		FireProductionProjectedHeunCPUOwner badOwner;
@@ -18120,7 +18133,7 @@ int main(int argc,char** argv)
 		double tier=0.0,cadence=0.0;
 		if(!ParsePositiveDoubleArgument(argv[2],tier)||
 			!ParsePositiveDoubleArgument(argv[3],cadence))return 91;
-		return RebuildProductionTemporalManifest(tier,cadence,argv[4],argv[5]);
+		return RebuildProductionTemporalManifest(FireRunConfigFromEnvironment(),tier,cadence,argv[4],argv[5]);
 	}
 	if(argc==2&&std::strcmp(argv[1],"--fire-r224-window-publication-gate")==0)
 		return RunProductionTemporalPublicationREDs();
@@ -18243,7 +18256,7 @@ int main(int argc,char** argv)
 			"production_transport_owner_scope_conflict","production transport refuses CPU substitution");
 	}
 #if defined(__APPLE__)
-	// r275: fast mode is read once per process, so it runs in a child with RISE_FIRE_FAST_MODE=1.
+	// r275: the fast-mode run is a child with RISE_FIRE_FAST_MODE=1 (its command-line settings).
 	Check(RunFastModeConservationSubprocess(std::filesystem::absolute(argv[0]))==0,
 		"r275 fast mode steps a production case and every step closes its mass, element and energy ledger");
 #endif

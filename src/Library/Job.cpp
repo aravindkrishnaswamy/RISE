@@ -1753,9 +1753,6 @@ namespace RISE
 Job::Job( )
 {
 	m_bIncrementalRepoint = false;   // slice 3: only the CST incremental loop sets it true (transiently)
-	// Legacy default for the fire sequence preflight policy, read once at the boundary.
-	if( const char* preflight = std::getenv("RISE_FIRE_SEQUENCE_PREFLIGHT"); preflight && std::strcmp(preflight,"all") == 0 )
-		m_fireSequencePreflight = FireSequencePreflightPolicy::AllFrames;
 	simulationGraph.reset( new Simulation::SceneSimulationGraph() );
 	InitializeContainers();
 }

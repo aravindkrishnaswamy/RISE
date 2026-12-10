@@ -720,14 +720,15 @@ namespace RISE
 			return true;
 		}
 
-		bool ReadCondensableYieldEnvironment(
+		bool ReadCondensableYieldSetting(
+			const FireRunConfig& config,
 			double& yieldKGPerKGFuel,
 			bool& explicitlySet,
 			std::string* error)
 		{
 			yieldKGPerKGFuel = 0.0;
 			explicitlySet = false;
-			const char* raw = std::getenv("RISE_FIRE_CONDENSABLE_YIELD");
+			const char* raw = config.Get(FireRunSetting::CondensableYield);
 			if( !raw || !*raw ) return true;
 			explicitlySet = true;
 			return ParseCondensableYieldString(raw, yieldKGPerKGFuel, error);
