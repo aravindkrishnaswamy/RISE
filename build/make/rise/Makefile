@@ -534,9 +534,14 @@ $(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp
 # compile with the library flags like the library; the others follow the test-library flags.
 # FireSimulationSolverTest (and SSSNearUnityFresnelTest) are deliberately NOT here: their gates hold only
 # for fast-math code with FMA contraction (see TESTS_LINK_LTO).
+# FireProductionSolverTest is not here either: compiled strict it fails ("Metal applies one shared tuple limiter
+# to a cancellation-sensitive affine row"); it is not re-pinned.
 STRICT_FP_TESTS = FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
 	PremixedStoveCrownTest HyLIoSGeometrySumTest HyLIoSParticleGeometrySuiteTest HyLIoSAdjointAndSourceSuiteTest \
-	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest
+	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
+	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \
+	FireParcelIgnitionTest FireProductionAcceptedFuelBudgetTest FireProductionProjectionTest \
+	FireSimulationRecordsTest FireSolverTest
 STRICT_FP_LIBRARY_FLAG_TESTS = FireProductionCalibrationTest FireSequenceTest
 STRICT_FP_TEST_CPPFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CPPFLAGS),$(call TEST_CPPFLAGS_FOR,$(1)))
 STRICT_FP_TEST_CXXFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CXXFLAGS),$(call TEST_CXXFLAGS_FOR,$(1)))
@@ -562,7 +567,7 @@ $(PATHTESTDEST)FireProductionCalibrationTest : check-fire-production-fp64 check-
 	@echo Linking $@
 	@$(CXX) $(CPPFLAGS) -o $@ $(PATHTESTS)FireProductionCalibrationTest.o $(FIREPRODUCTIONFP64OBJECTS) $(FIREPRODUCTIONTRACEOBJECTS) $(OBJLIB) $(LDLIBS)
 
-$(PATHTESTDEST)FireSequenceTest : check-fire-production-fp64 check-fire-production-trace $(PATHTESTS)FireSequenceTest.o $(FIREPRODUCTIONFP64OBJECTS) $(FIREPRODUCTIONTRACEOBJECTS) $(OBJLIB) | $(PATHTOOLDEST)simulation_cache_import
+$(PATHTESTDEST)FireSequenceTest : check-fire-production-fp64 check-fire-production-trace $(PATHTESTS)FireSequenceTest.o $(FIREPRODUCTIONFP64OBJECTS) $(FIREPRODUCTIONTRACEOBJECTS) $(OBJLIB) | $(PATHTOOLDEST)simulation_cache_import $(PATHTOOLDEST)rise_sim
 	@mkdir -p $(PATHTESTDEST)
 	@echo Linking $@
 	@$(CXX) $(CPPFLAGS) -o $@ $(PATHTESTS)FireSequenceTest.o $(FIREPRODUCTIONFP64OBJECTS) $(FIREPRODUCTIONTRACEOBJECTS) $(OBJLIB) $(LDLIBS) $(FIREPREVIEWLIBS)
@@ -578,7 +583,7 @@ ifdef IS_MACOS_BUILD
 		echo 'calibration owner unexpectedly contains a production Metal implementation'; rm -f $@; exit 1; fi
 endif
 
-$(PATHTESTDEST)% : $(PATHTESTS)%.o $(LIBRISE_TEST_A) $(TEST_MODE_STAMP) | $(PATHTOOLDEST)simulation_cache_import
+$(PATHTESTDEST)% : $(PATHTESTS)%.o $(LIBRISE_TEST_A) $(TEST_MODE_STAMP) | $(PATHTOOLDEST)simulation_cache_import $(PATHTOOLDEST)rise_sim
 	@mkdir -p $(PATHTESTDEST)
 	@echo Linking $@
 	@$(CXX) $(call TEST_CPPFLAGS_FOR,$*) -o $@ $(PATHTESTS)$*.o $(call TEST_ARCHIVE_FOR,$*) $(LDLIBS)
@@ -587,20 +592,11 @@ $(PATHTESTDEST)% : $(PATHTESTS)%.o $(LIBRISE_TEST_A) $(TEST_MODE_STAMP) | $(PATH
 # the pattern rule above, so they do not wait on, or relink for, the test
 # library).
 ifneq ($(strip $(LTO_TESTS)),)
-$(addprefix $(PATHTESTDEST),$(LTO_TESTS)) : $(PATHTESTDEST)% : $(PATHTESTS)%.o $(LIBRISE_A) $(TEST_MODE_STAMP) | $(PATHTOOLDEST)simulation_cache_import
+$(addprefix $(PATHTESTDEST),$(LTO_TESTS)) : $(PATHTESTDEST)% : $(PATHTESTS)%.o $(LIBRISE_A) $(TEST_MODE_STAMP) | $(PATHTOOLDEST)simulation_cache_import $(PATHTOOLDEST)rise_sim
 	@mkdir -p $(PATHTESTDEST)
 	@echo Linking $@
 	@$(CXX) $(CPPFLAGS) -o $@ $(PATHTESTS)$*.o $(ARCHIVE_LINK_LIBRISE) $(LDLIBS)
 endif
-
-# Tests that bake through the simulation worker launch tools/rise_sim next to the test binary
-# (SimulationBakeManager's worker search), so build it first.  Order-only: a newer rise_sim does not relink
-# the test, it just has to exist.
-RISE_SIM_TESTS = ClothSuiteTest FireCPUBackendTest FireSequenceTest FireSolverTest LiquidCoreSuiteTest \
-	SimulatedMeshSuiteTest SimulatedPointsGeometryTest SimulationBakeManagerTest SimulationCacheTest \
-	SimulationCodecSuiteTest SimulationGroupSuiteTest SimulationHostTest SimulationSceneSuiteTest \
-	SimulationToRenderJourneyTest SimulationViewportTest SimulationWorkerTest
-$(addprefix $(PATHTESTDEST),$(RISE_SIM_TESTS)) : | $(PATHTOOLDEST)rise_sim
 
 # Targeted diagnostic builds (for reproducible certification audits/timings).
 build-tool/% : $(PATHTOOLDEST)%

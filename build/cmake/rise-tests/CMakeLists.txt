@@ -280,7 +280,8 @@ endif()
 # sums and enclosure checks that must not be reassociated.  This is the Makefile's STRICT_FP_TESTS list
 # (build/make/rise/Makefile; tests/BuildParityTest.cpp compares the two).  FireSimulationSolverTest and
 # SSSNearUnityFresnelTest are deliberately not strict: their gates hold only for fast-math code with
-# FMA contraction.
+# FMA contraction.  FireProductionSolverTest is also left out: it fails when compiled strict
+# ("Metal applies one shared tuple limiter to a cancellation-sensitive affine row") and is not re-pinned.
 set(RISE_STRICT_FP_TESTS
     FireOpticsPresetTest
     PremixedFlame1DTest
@@ -294,6 +295,16 @@ set(RISE_STRICT_FP_TESTS
     RadiometricPrimitivesTest
     FireProductionCalibrationTest
     FireSequenceTest
+    FireCPUBackendTest
+    FireCPUMetalAgreementTest
+    FireCachePlaybackTest
+    FireCaseTest
+    FireFidelityProvenanceTest
+    FireParcelIgnitionTest
+    FireProductionAcceptedFuelBudgetTest
+    FireProductionProjectionTest
+    FireSimulationRecordsTest
+    FireSolverTest
 )
 
 foreach(test_src ${TEST_SOURCES})
