@@ -56,6 +56,7 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Agent/Base64.cpp				\
 	$(PATHLIBRARY)Agent/ChatTrajectory.cpp		\
 	$(PATHLIBRARY)Agent/InMemoryRasterizerOutput.cpp	\
+	$(PATHLIBRARY)Agent/ProjectRootJail.cpp		\
 	$(PATHLIBRARY)Agent/Json.cpp				\
 	$(PATHLIBRARY)Agent/SchemaGen.cpp			\
 	$(PATHLIBRARY)Cst/Cst.cpp					\

@@ -6936,6 +6936,7 @@ namespace RISE
 					{ auto& p = P(); p.name = "name"; p.kind = ValueKind::String; p.required = true;
 					  p.description = "Unique simulation name (no `.`); consumers bind `source <name>.<output>`"; }
 					{ auto& p = P(); p.name = "cache"; p.kind = ValueKind::String;
+					  p.outputPath = OutputPathBase::SceneDirectory;   // doc 92 S7: rise-sim / the live recorder write here
 					  p.description = "Cache directory: absolute, `~/...`, or relative to the scene file's directory.  "
 						"Default: the per-user cache folder (macOS `~/Library/Caches/RISE/scene-caches/<scene>-<hash>/<name>`; "
 						"override the base with `RISE_SIMULATION_CACHE_DIR`), not beside the scene.  The cache writer refuses directories other "
@@ -14348,8 +14349,8 @@ namespace RISE
 						{ auto& p = P(); p.name = "lambda_step";              p.kind = ValueKind::Double;   p.description = "Sweep step in nm"; p.defaultValueHint = "10.0"; }
 						{ auto& p = P(); p.name = "samples_per_pixel";        p.kind = ValueKind::UInt;     p.description = "Fixed samples per pixel per wavelength"; p.defaultValueHint = "16"; }
 						{ auto& p = P(); p.name = "seed";                     p.kind = ValueKind::UInt;     p.description = "Deterministic sweep seed"; p.defaultValueHint = "1"; }
-						{ auto& p = P(); p.name = "output_prefix";            p.kind = ValueKind::Filename; p.description = "Output prefix for EXR bands and JSON manifest"; }
-						{ auto& p = P(); p.name = "checkpoint_prefix";        p.kind = ValueKind::Filename; p.description = "Optional checkpoint prefix for save/resume"; }
+						{ auto& p = P(); p.name = "output_prefix";            p.kind = ValueKind::Filename; p.outputPath = OutputPathBase::WorkingDirectory; p.description = "Output prefix for EXR bands and JSON manifest"; }
+						{ auto& p = P(); p.name = "checkpoint_prefix";        p.kind = ValueKind::Filename; p.outputPath = OutputPathBase::WorkingDirectory; p.description = "Optional checkpoint prefix for save/resume"; }
 						{ auto& p = P(); p.name = "output_observable";        p.kind = ValueKind::String;   p.description = "Output observable (radiance_density, band_integrated, band_average, sensor_energy, sensor_photon)"; p.defaultValueHint = "radiance_density"; }
 						{ auto& p = P(); p.name = "sensor_response";          p.kind = ValueKind::String;   p.repeatable = true; p.tupleKinds = { ValueKind::Double, ValueKind::Double }; p.description = "Tabulated sensor response '<nm> <weight>' (repeatable, for sensor_energy/sensor_photon)"; }
 						{ auto& p = P(); p.name = "allow_rgb_uplift_sources"; p.kind = ValueKind::Bool;     p.description = "Allow RGB-uplifted lights (default FALSE: strict physical sources)"; p.defaultValueHint = "FALSE"; }
@@ -14685,7 +14686,7 @@ namespace RISE
 						cd.keyword = "file_rasterizeroutput"; cd.category = ChunkCategory::RasterizerOutput;
 						cd.description = "Writes rendered frames to disk.";
 						auto P = [&cd]() -> ParameterDescriptor& { cd.parameters.emplace_back(); return cd.parameters.back(); };
-						{ auto& p = P(); p.name = "pattern";    p.kind = ValueKind::Filename; p.description = "Output path pattern (with optional frame placeholders).  A relative pattern is placed under RISE_MEDIA_PATH (global.options `rendered_output_in_rise_media_folder TRUE`) or `rendered_output_folder`; an absolute one is used as written"; p.defaultValueHint = "out.exr"; }
+						{ auto& p = P(); p.name = "pattern";    p.kind = ValueKind::Filename; p.outputPath = OutputPathBase::OutputFolder; p.description = "Output path pattern (with optional frame placeholders).  A relative pattern is placed under RISE_MEDIA_PATH (global.options `rendered_output_in_rise_media_folder TRUE`) or `rendered_output_folder`; an absolute one is used as written"; p.defaultValueHint = "out.exr"; }
 						{ auto& p = P(); p.name = "multiple";   p.kind = ValueKind::Bool;    p.description = "Emit one file per frame (for animation)";                p.defaultValueHint = "FALSE"; }
 						{ auto& p = P(); p.name = "type";       p.kind = ValueKind::Enum;    p.enumValues = {"TGA","PPM","PNG","HDR","TIFF","RGBEA","EXR"};             p.description = "File format";                                                p.defaultValueHint = "EXR"; }
 						{ auto& p = P(); p.name = "bpp";        p.kind = ValueKind::Enum;    p.enumValues = {"8","16","32"};                                           p.description = "Bits per channel (format-dependent)";                        p.defaultValueHint = "32"; }

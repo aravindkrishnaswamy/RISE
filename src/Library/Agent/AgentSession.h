@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "AgentDiagnostic.h"
+#include "ProjectRootJail.h"   // Doc 92 S7: OutputPathContext (held by value)
 
 #include "../Cst/Cst.h"   // Facet 5 slice 1a: RISE::Cst::CstHeadVersion (the (uuid,revision) optimistic-concurrency identity)
 #include "../Rendering/InteractivePelRasterizer.h"   // GUI render modes P1: RISE::Implementation::ViewportRenderMode (AgentRenderTarget::ViewMode's payload -- needs the complete enum for AgentRenderParams::viewMode's default member initializer)
@@ -2713,6 +2714,38 @@ namespace RISE
 			//! byte-for-byte the pre-5c behaviour).
 			const std::string& SessionLabel() const { return mSessionLabel; }
 			void SetSessionLabel( const std::string& label ) { mSessionLabel = label; }
+
+			//! Doc 92 S7 (output-path containment, docs/agentic-redesign/
+			//! 92-external-harness-surface.md §3.4): ARM the commit-time
+			//! check that refuses any edit introducing or changing a
+			//! `ParameterDescriptor::outputPath` value (a simulation `cache`,
+			//! `file_rasterizeroutput.pattern`, the hyperspectral
+			//! `output_prefix` / `checkpoint_prefix`) unless it stays inside
+			//! the project root -- see ProjectRootJail.h's
+			//! CheckOutputPathDelta for the rule.  AgentMcpAdapter arms every
+			//! non-InProcess session class at construction, so nothing on the
+			//! wire can disarm it; an unarmed session (the in-app chat, tests,
+			//! raw `--agent-stdio`) behaves exactly as before.  The no-arg form
+			//! roots the jail at the loaded scene's directory (empty -- every
+			//! relative cache / working-directory value refused -- when the
+			//! Job has no scene file); `root` overrides it.  Arming captures
+			//! the current document's flagged values as the BASELINE: what the
+			//! user authored stays editable and restorable.  Arming twice
+			//! re-captures (the second call wins).
+			void ArmOutputPathContainment();
+			void ArmOutputPathContainment( const std::string& root );
+			bool OutputPathContainmentArmed() const { return mOutputPathArmed; }
+			//! The project root this session was armed with ("" when unarmed
+			//! or unknown).  S10/S11 open their ProjectRootJail on it.
+			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
+
+			//! Test seam: the containment verdict for turning the CURRENT head
+			//! into `candidateText` ("" = allowed; always "" when unarmed).
+			//! The same check every whole-document swap verb runs.
+			std::string ForTest_CheckOutputPathDeltaForCandidate( const std::string& candidateText ) const
+			{
+				return CheckOutputPathDeltaForCandidate_( candidateText );
+			}
 
 			//! Fix-round-1 P1-A: drains any OUTSTANDING async render before
 			//! this session is destroyed.  RenderAsync's submitted closure
@@ -9352,6 +9385,22 @@ namespace RISE
 			//! surface (set once at server-start time, before any request
 			//! is served, and never mutated concurrently with a stage).
 			std::string mSessionLabel;
+
+			//! Doc 92 S7: see ArmOutputPathContainment.  Set once, before the
+			//! session serves a request (AgentMcpAdapter's constructor), and
+			//! never mutated concurrently with a commit.
+			bool                  mOutputPathArmed = false;
+			OutputPathContext     mOutputPathContext;
+			std::set<std::string> mOutputPathBaseline;   //!< OutputPathValueKey()s of the armed document
+
+			//! Doc 92 S7 funnel checks ("" = allowed; "" whenever unarmed).
+			//! Against the head as ReadDocumentSnapshot shows it (the batch
+			//! preview inside an open batch), plus the armed baseline.
+			std::string CheckOutputPathDelta_( const RISE::Cst::Document& head,
+			                                   const RISE::Cst::Document& candidate ) const;
+			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
+			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
+			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
 
 			//! compare_to_reference: the HOST-registered reference set (see
 			//! SetReferenceImages's doc).  Empty until a host registers at

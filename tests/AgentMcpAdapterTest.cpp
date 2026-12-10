@@ -1848,6 +1848,44 @@ int main()
 	}
 
 	//----------------------------------------------------------------------
+	// S7 (doc 92): every non-InProcess class is ARMED for output-path
+	// containment by the adapter's constructor; InProcess is not.  The same
+	// insert_chunk is refused on Headless / GuiFull and lands on InProcess.
+	//----------------------------------------------------------------------
+	std::printf( "[S7] the adapter arms output-path containment for non-InProcess classes only\n" );
+	{
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "chunkText", JsonValue::MakeString( "simulation_cache\n{\n\tname s7\n\tcache /tmp/rise_s7_mcp\n}\n" ) );
+		const McpSessionClass classes[] = { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::InProcess };
+		double id = 8100;
+		for( const McpSessionClass cls : classes ) {
+			const bool expectRefused = cls != McpSessionClass::InProcess;
+			const std::string label = cls == McpSessionClass::Headless ? "Headless" : cls == McpSessionClass::GuiFull ? "GuiFull" : "InProcess";
+			std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( scenePath );
+			Check( s != nullptr, "S7 " + label + ": the fixture loads" );
+			if( !s ) continue;
+			AgentMcpAdapter a( std::move( s ), AgentAutonomy::Commit, cls );
+			id += 1;
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( id, "insert_chunk", args ) ), id );
+			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			if( expectRefused )
+				Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "outside the project root" ) != std::string::npos,
+				       "S7 " + label + ": insert_chunk with `cache /tmp/...` is refused (" + text.substr( 0, 200 ) + ")" );
+			else
+				Check( text.find( "\"applied\":true" ) != std::string::npos,
+				       "S7 InProcess control: the same insert applies exactly as before (" + text.substr( 0, 200 ) + ")" );
+			// A contained cache lands in every class.
+			JsonValue ok = JsonValue::MakeObject();
+			ok.set( "chunkText", JsonValue::MakeString( "simulation_cache\n{\n\tname s7ok\n\tcache caches/s7ok\n}\n" ) );
+			id += 1;
+			JsonValue env2 = ParseResponse( a.HandleLine( ReqToolCall( id, "insert_chunk", ok ) ), id );
+			const std::string text2 = env2.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( text2.find( "\"applied\":true" ) != std::string::npos,
+			       "S7 " + label + ": a relative cache under the scene directory applies (" + text2.substr( 0, 200 ) + ")" );
+		}
+	}
+
+	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL
 	// session still speaks valid MCP (initialize/tools/list work; a
 	// session-backed tools/call reports a TOOL-EXECUTION error, not a

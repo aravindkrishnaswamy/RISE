@@ -647,6 +647,21 @@ namespace RISE
 		std::string value;        // parser-acceptable literal, e.g. "36"
 	};
 
+	//! Doc 92 S7 (docs/agentic-redesign/92-external-harness-surface.md §3.4):
+	//! a parameter whose value names a location the renderer or a simulation
+	//! worker WRITES to, and where a RELATIVE value lands.  `None` means the
+	//! parameter is not a write location (every read path, e.g. a texture
+	//! `file`, stays None: reads are not jailed).  The base is what makes the
+	//! containment check honest per parameter -- "relative" only means
+	//! "inside the project root" when the base is.
+	enum class OutputPathBase
+	{
+		None,
+		SceneDirectory,     //!< relative to the scene file's directory (a simulation `cache`)
+		OutputFolder,       //!< relative to the user-configured output base (`file_rasterizeroutput.pattern`)
+		WorkingDirectory    //!< relative to the PROCESS working directory, used as written (hyperspectral prefixes)
+	};
+
 	struct ParameterDescriptor
 	{
 		std::string                  name;
@@ -707,6 +722,14 @@ namespace RISE
 		//! reports `"deprecated":true`, and the agent refuses to insert/patch it.
 		bool                         deprecated = false;
 		std::string                  replacement;                            //!< human-readable replacement hint
+
+		//! Doc 92 S7: the `outputPath` flag -- non-None iff the value is a WRITE
+		//! location (see OutputPathBase).  An external (non-InProcess) MCP session
+		//! refuses any commit that introduces or changes such a value unless it
+		//! stays inside the project root (Agent/ProjectRootJail.h,
+		//! CheckOutputPathDelta).  AbiAndCodeInvariantsTest trips when a
+		//! `Filename` parameter described as an output / prefix lacks it.
+		OutputPathBase               outputPath = OutputPathBase::None;
 
 		//! Optional presentation soft range for the Properties panel slider
 		//! (docs/gui/MATERIAL_EDITOR.md §6.3, docs/GUI_ROADMAP.md §4.1).

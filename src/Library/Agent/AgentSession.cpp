@@ -50,6 +50,7 @@
 
 #include "../Cst/Cst.h"
 #include "../Simulation/SimulationProcess.h"   // doc 92 S4: CurrentExecutablePath for the exe-relative skills root
+#include "../SceneEditor/FileIdentity.h"   // Doc 92 S7: the loaded scene path roots the project jail
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IJob.h"
 #include "../Interfaces/IRasterizer.h"
@@ -114,6 +115,7 @@
 #include <fstream>  // Facet 5 slice S1: read-only skill-file reads
 #include <iterator> // Facet 5 slice S1: istreambuf_iterator for whole-file reads
 #include <limits>
+#include <filesystem>   // Doc 92 S7: the project root is the loaded scene's directory
 #include <set>      // 88 step 2: collapse_to_instances' member-name / member-item sets
 #include <mutex>    // F5 S3: std::once_flag for AllChunkKeywords' one-time cache (also already relied on by AgentSession.h's mAsyncCacheMutex)
 #include <unordered_set>  // Toolkit slice 3a fix-round P2-1: objectmap palette byte-uniqueness set
@@ -3387,6 +3389,151 @@ namespace RISE
 			}
 
 			return std::string();
+		}
+
+		//======================================================================
+		// DOC 92 S7 -- OUTPUT-PATH CONTAINMENT (the session side).
+		//
+		// ProjectRootJail.h carries the rule and the value collection; these
+		// members only decide WHAT the candidate is at each commit funnel and
+		// what counts as already authored (the head as ReadDocumentSnapshot
+		// shows it -- the batch preview inside an open batch -- plus the
+		// baseline captured when the session was armed).
+		//
+		// THE FUNNELS (every agent path that changes the retained document):
+		//   * InsertChunkImpl_     -- insert_chunk, every InsertChunks element,
+		//                            the scaffold / provider / element-root
+		//                            inserts that route through it, and the
+		//                            External staging branch inside it;
+		//   * InsertChunks         -- the up-front whole-batch scan (nothing lands);
+		//   * ProposePatchImpl_    -- propose_patch(es), sim_param_set, every
+		//                            internal patch, and its staging branch;
+		//   * the nine whole-document swaps (replace_geometry_scaffold,
+		//     collapse_to_instances, vary_material (and vary_material_all,
+		//     which calls it), add_wear, add_wetness, make_fabric, add_fuzz,
+		//     fix_blend_scale, revert_to_revision) through
+		//     CheckOutputPathDeltaForCandidate_.
+		// RemoveChunk(s) is exempt by construction: removing chunks cannot add
+		// a flagged value.
+		//======================================================================
+
+		namespace
+		{
+			std::string CanonicalDirectory_( const std::string& p )
+			{
+				if( p.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path a = std::filesystem::absolute( p, ec );
+				if( ec ) return std::string();
+				const std::filesystem::path c = std::filesystem::weakly_canonical( a, ec );
+				std::string out = ( ec ? a.lexically_normal() : c ).string();
+				while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+				return out;
+			}
+		}
+
+		void AgentSession::ArmOutputPathContainment()
+		{
+			std::string root;
+			if( mJob ) {
+				const std::string scene = mJob->GetCstLoadFileIdentity().filePath;
+				if( !scene.empty() ) root = std::filesystem::path( scene ).parent_path().string();
+			}
+			ArmOutputPathContainment( root );
+		}
+
+		void AgentSession::ArmOutputPathContainment( const std::string& root )
+		{
+			OutputPathContext ctx;
+			ctx.root = CanonicalDirectory_( root );
+			if( mJob ) {
+				const std::string scene = mJob->GetCstLoadFileIdentity().filePath;
+				if( !scene.empty() )
+					ctx.sceneDirectory = CanonicalDirectory_( std::filesystem::path( scene ).parent_path().string() );
+			}
+			std::error_code ec;
+			const std::filesystem::path cwd = std::filesystem::current_path( ec );
+			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
+			mOutputPathContext = ctx;
+			mOutputPathBaseline.clear();
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
+			if( snap.hasDocument )
+				mOutputPathBaseline = OutputPathValueKeys( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
+			mOutputPathArmed = true;
+		}
+
+		std::string AgentSession::CheckOutputPathDelta_( const RISE::Cst::Document& head,
+		                                                 const RISE::Cst::Document& candidate ) const
+		{
+			if( !mOutputPathArmed ) return std::string();
+			const std::vector<OutputPathValue> cand = CollectOutputPathValues( candidate );
+			bool anyUncontained = false;
+			for( const OutputPathValue& v : cand )
+				if( !WhyOutputPathUncontained( v, mOutputPathContext ).empty() ) { anyUncontained = true; break; }
+			if( !anyUncontained ) return std::string();
+			std::set<std::string> allowed = mOutputPathBaseline;
+			for( const std::string& k : OutputPathValueKeys( CollectOutputPathValues( head ) ) ) allowed.insert( k );
+			return CheckOutputPathDelta( cand, allowed, mOutputPathContext );
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
+		{
+			if( !mOutputPathArmed ) return std::string();
+			// The candidate is the head plus these chunks; every head value is
+			// allowed by definition, so only the inserted values can refuse.
+			std::vector<OutputPathValue> inserted;
+			for( const std::string& t : chunkTexts ) {
+				const std::vector<OutputPathValue> v = CollectOutputPathValuesInText( t );
+				inserted.insert( inserted.end(), v.begin(), v.end() );
+			}
+			bool anyUncontained = false;
+			for( const OutputPathValue& v : inserted )
+				if( !WhyOutputPathUncontained( v, mOutputPathContext ).empty() ) { anyUncontained = true; break; }
+			if( !anyUncontained ) return std::string();
+			std::set<std::string> allowed = mOutputPathBaseline;
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			if( snap.hasDocument )
+				for( const std::string& k : OutputPathValueKeys( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) ) )
+					allowed.insert( k );
+			return CheckOutputPathDelta( inserted, allowed, mOutputPathContext );
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const
+		{
+			if( !mOutputPathArmed ) return std::string();
+			// Pre-filter: only a flagged param, the chunk's `name` (part of a
+			// value's identity) or a value that splices chunks can change what
+			// the candidate's flagged values are.
+			const bool splices = patch.value.find( '}' ) != std::string::npos;
+			if( !splices && patch.param != "name" && !OutputPathParameterNames().count( patch.param ) )
+				return std::string();
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			if( !snap.hasDocument ) return std::string();   // nothing to edit: the commit itself refuses
+			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
+			const RISE::Cst::NodeId id = ResolvePatchTargetChunk_( headDoc, patch.target, patch.kind );
+			if( !id || !RISE::Cst::DocResolveNodeId( headDoc, id ) ) {
+				// Not resolvable the way the commit's general rule resolves it.
+				// A plain value then cannot reach a flagged parameter (only a
+				// camera has a further fallback, and cameras carry none), but a
+				// SPLICING value could add a chunk this check never saw: refuse.
+				if( !splices ) return std::string();
+				return "propose_patch could not resolve `" + patch.target +
+				       "` to check what this value (which contains `}`) would add to the document";
+			}
+			const int occ = patch.hasOccurrence ? patch.occurrence : 0;
+			const Document edited = RISE::Cst::DocSetOrAddParamValue( headDoc, id, patch.param, occ, patch.value );
+			// Round-tripped through bytes, as BuildPatchCandidateAsBytes_ does
+			// (see its doc): what the document will MEAN, splice included.
+			const Document candidate = RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( edited ) );
+			return CheckOutputPathDelta_( headDoc, candidate );
+		}
+
+		std::string AgentSession::CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const
+		{
+			if( !mOutputPathArmed ) return std::string();
+			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+			const Document headDoc = snap.hasDocument ? RISE::Cst::ParseToCst( snap.document ) : Document();
+			return CheckOutputPathDelta_( headDoc, RISE::Cst::ParseToCst( candidateText ) );
 		}
 
 		//======================================================================
@@ -11053,6 +11200,24 @@ namespace RISE
 				}
 			}
 
+			// Doc 92 S7 (output-path containment): the PATCH arm -- a changed
+			// output path, a renamed chunk that carries one, or a value that
+			// splices a whole chunk in, judged on the round-tripped candidate.
+			// Ahead of the External staging branch, so it guards proposals too.
+			// No-op unless an external MCP session armed it.
+			{
+				const std::string clause = CheckOutputPathDeltaForPatch_( patch );
+				if( !clause.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "propose_patch refused: " + clause;
+					return r;
+				}
+			}
+
 			// ARC 83 SLICE 4 (2026-08-12): the ZERO-AREA LIGHT CONFIRMATION's PATCH
 			// arm, next, and it exists for the ban arm's exact reason -- a param
 			// value is spliced into the document as TEXT, so a confirmation with no
@@ -13486,6 +13651,25 @@ namespace RISE
 				}
 			}
 
+			// Doc 92 S7 (output-path containment): an external MCP session may
+			// not introduce a write location outside the project root -- a
+			// policy refusal like the bans above, so it also goes before any
+			// phase arm, and before the External staging branch below (a
+			// proposal carrying such a path is never staged).  No-op unless armed.
+			{
+				const std::string clause =
+					CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, chunkText ) );
+				if( !clause.empty() ) {
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "insert_chunk refused: " + clause;
+					return r;
+				}
+			}
+
 			// ARC 83 SLICE 4 (2026-08-12, house lighting policy): the ZERO-AREA
 			// LIGHT CONFIRMATION, immediately after the ambient ban and for the
 			// SAME ordering reason -- omni / spot / directional are Light chunks,
@@ -14093,6 +14277,10 @@ namespace RISE
 					if( clause.empty() ) clause = CheckFrozenChunkBanForInsert( chunkTexts[i] );
 					// Legacy Phase 1 deferred: the deprecated-parameter ban rides the same scan.
 					if( clause.empty() ) clause = CheckDeprecatedParamBanForInsert( chunkTexts[i] );
+					// Doc 92 S7: the output-path containment rides it too, so a batch
+					// carrying one escaping path lands NOTHING (not the rest of it).
+					if( clause.empty() )
+						clause = CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, chunkTexts[i] ) );
 					if( !clause.empty() ) { offender = i; break; }
 				}
 				if( offender < chunkTexts.size() ) {
@@ -17114,6 +17302,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "replace_geometry_scaffold refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController )
 			{
 				const SceneEditController::AgentCommitResult cr =
@@ -39615,6 +39813,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "collapse_to_instances refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( srcName.c_str() ),
@@ -40043,6 +40251,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "vary_material refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
@@ -41147,6 +41365,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_wear refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
@@ -41742,6 +41970,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_wetness refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
@@ -43492,6 +43730,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "make_fabric refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
@@ -44237,6 +44485,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "add_fuzz refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
@@ -44774,6 +45032,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( candidateText );
+				if( !opClause.empty() ) {
+					out.message = "fix_blend_scale refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( commit.name.c_str() ),
@@ -45250,6 +45518,16 @@ namespace RISE
 				return out;
 			}
 
+
+			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
+			// unless an external MCP session armed it; ProjectRootJail.h).
+			{
+				const std::string opClause = CheckOutputPathDeltaForCandidate_( restored );
+				if( !opClause.empty() ) {
+					out.message = "revert_to_revision refused: " + opClause + " -- document unchanged";
+					return out;
+				}
+			}
 			if( mController ) {
 				// `objectName` is used by the commit layer for the history
 				// record, the dirty mark and the result echo -- never for

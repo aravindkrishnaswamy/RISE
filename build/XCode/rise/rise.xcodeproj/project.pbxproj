@@ -209,6 +209,11 @@
 		A6E7B074000000000000C0DE /* AgentChatLoop.h in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E072000000000000C0DE /* AgentChatLoop.h */; };
 		6FF42388C07D78DF9D2FC91A /* AgentSimulation.h in Sources */ = {isa = PBXBuildFile; fileRef = E1209B8E52C012621DEACB48 /* AgentSimulation.h */; };
 		A6E7B081000000000000C0DE /* AgentMcpAdapter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */; };
+		5D7A00030000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
+		5D7A00040000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
+		5D7A00050000000000000C07 /* ProjectRootJail.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D7A00020000000000000C07 /* ProjectRootJail.h */; };
+		5D7A00060000000000000C07 /* ProjectRootJail.h in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00020000000000000C07 /* ProjectRootJail.h */; };
+		5D7A00070000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
 		A6E7B082000000000000C0DE /* AgentMcpAdapter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */; };
 		A6E7B083000000000000C0DE /* AgentMcpAdapter.h in Headers */ = {isa = PBXBuildFile; fileRef = A6E7E082000000000000C0DE /* AgentMcpAdapter.h */; };
 		A6E7B084000000000000C0DE /* AgentMcpAdapter.h in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E082000000000000C0DE /* AgentMcpAdapter.h */; };
@@ -3189,6 +3194,8 @@
 		E1209B8E52C012621DEACB48 /* AgentSimulation.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentSimulation.h; sourceTree = "<group>"; };
 		A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentMcpAdapter.cpp; sourceTree = "<group>"; };
 		A6E7E082000000000000C0DE /* AgentMcpAdapter.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentMcpAdapter.h; sourceTree = "<group>"; };
+		5D7A00010000000000000C07 /* ProjectRootJail.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = ProjectRootJail.cpp; sourceTree = "<group>"; };
+		5D7A00020000000000000C07 /* ProjectRootJail.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = ProjectRootJail.h; sourceTree = "<group>"; };
 		A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentLoopbackHttpServer.cpp; sourceTree = "<group>"; };
 		A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentLoopbackHttpServer.h; sourceTree = "<group>"; };
 		8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentDiscoveryRecord.cpp; sourceTree = "<group>"; };
@@ -4603,6 +4610,8 @@
 				A6E7E032000000000000C0DE /* AgentRpc.h */,
 				A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */,
 				A6E7E082000000000000C0DE /* AgentMcpAdapter.h */,
+				5D7A00010000000000000C07 /* ProjectRootJail.cpp */,
+				5D7A00020000000000000C07 /* ProjectRootJail.h */,
 				A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */,
 				A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */,
 				8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */,
@@ -6374,6 +6383,7 @@
 				A6E7B023000000000000C0DE /* InMemoryRasterizerOutput.h in Headers */,
 				A6E7B033000000000000C0DE /* AgentRpc.h in Headers */,
 				A6E7B083000000000000C0DE /* AgentMcpAdapter.h in Headers */,
+				5D7A00050000000000000C07 /* ProjectRootJail.h in Headers */,
 				A6E7B093000000000000C0DE /* AgentLoopbackHttpServer.h in Headers */,
 				27F4CCCCBA7C696A75858B53 /* AgentDiscoveryRecord.h in Headers */,
 				35ADF374DD9BD15D418F4DA9 /* AgentHarnessEndpoint.h in Headers */,
@@ -7409,6 +7419,7 @@
 				A6E7B021000000000000C0DE /* InMemoryRasterizerOutput.cpp in Sources */,
 				A6E7B031000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B081000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
+				5D7A00030000000000000C07 /* ProjectRootJail.cpp in Sources */,
 				A6E7B091000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
 				F7B452658DCF15B769A6BED8 /* AgentDiscoveryRecord.cpp in Sources */,
 				C862456AFDA7626EF9D42F1A /* AgentHarnessEndpoint.cpp in Sources */,
@@ -7986,6 +7997,7 @@
 				A6E7B022000000000000C0DE /* InMemoryRasterizerOutput.cpp in Sources */,
 				A6E7B032000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B082000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
+				5D7A00040000000000000C07 /* ProjectRootJail.cpp in Sources */,
 				A6E7B092000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
 				9534A0CA2897D49BBB117764 /* AgentDiscoveryRecord.cpp in Sources */,
 				E53BF8587D67A2DF601DF94D /* AgentHarnessEndpoint.cpp in Sources */,
@@ -8004,6 +8016,7 @@
 				A6E7B024000000000000C0DE /* InMemoryRasterizerOutput.h in Sources */,
 				A6E7B034000000000000C0DE /* AgentRpc.h in Sources */,
 				A6E7B084000000000000C0DE /* AgentMcpAdapter.h in Sources */,
+				5D7A00060000000000000C07 /* ProjectRootJail.h in Sources */,
 				A6E7B094000000000000C0DE /* AgentLoopbackHttpServer.h in Sources */,
 				F0F6F66D1C76FEAF84317A60 /* AgentDiscoveryRecord.h in Sources */,
 				260BF6C60E5A18F7264DEBB6 /* AgentHarnessEndpoint.h in Sources */,
@@ -9045,6 +9058,7 @@
 				BD376938638CCD3A8A32A4EC /* InMemoryRasterizerOutput.cpp in Sources */,
 				76C85AC5A9CDA0B121BB8C85 /* AgentRpc.cpp in Sources */,
 				ECBB2FD8D804A3F11FACCAEF /* AgentMcpAdapter.cpp in Sources */,
+				5D7A00070000000000000C07 /* ProjectRootJail.cpp in Sources */,
 				3A293916D62EF621109C29C2 /* AgentLoopbackHttpServer.cpp in Sources */,
 				8BC039420B1ABB9C53E3B69A /* AgentDiscoveryRecord.cpp in Sources */,
 				E4376BE7F41C121AB5CFBDAF /* AgentHarnessEndpoint.cpp in Sources */,

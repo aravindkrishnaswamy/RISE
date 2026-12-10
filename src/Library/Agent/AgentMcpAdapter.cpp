@@ -3552,9 +3552,26 @@ namespace RISE
 			}
 		}
 
+		namespace
+		{
+			//! Doc 92 S7: every non-InProcess class gets output-path
+			//! containment, armed HERE -- before the session is handed to the
+			//! dispatcher, so it is in force for the first request and no wire
+			//! call can reach an unarmed session.  The root is the loaded
+			//! scene's directory (§3.4).  InProcess (tests, in-app) is left
+			//! exactly as it was.
+			std::unique_ptr<AgentSession> ArmOutputPathsForClass_( std::unique_ptr<AgentSession> session,
+			                                                      McpSessionClass sessionClass )
+			{
+				if( session && sessionClass != McpSessionClass::InProcess )
+					session->ArmOutputPathContainment();
+				return session;
+			}
+		}
+
 		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy,
 		                                  McpSessionClass sessionClass )
-			: mDispatcher( new AgentRpcDispatcher( std::move( session ), autonomy ) )
+			: mDispatcher( new AgentRpcDispatcher( ArmOutputPathsForClass_( std::move( session ), sessionClass ), autonomy ) )
 			, mAutonomy( autonomy )
 			, mSessionClass( sessionClass )
 		{

@@ -22882,6 +22882,250 @@ static void TestVoronoiDanglingGenPainterAtDerive()
 }
 
 
+//----------------------------------------------------------------------
+// Doc 92 S7: OUTPUT-PATH CONTAINMENT at every commit funnel.  An external
+// (non-InProcess) MCP session is armed by AgentMcpAdapter's constructor;
+// these cases arm the session directly (the same call) so each funnel can
+// be driven without the envelope.  The fixture carries a USER-authored
+// absolute file-output `pattern` and an absolute simulation `cache` -- the
+// delta rule must keep both editable and restorable while refusing every
+// NEW write location outside the root.
+//----------------------------------------------------------------------
+static std::string S7Scene()
+{
+	return std::string( kScene ) +
+		"\nfile_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_user_out\n\ttype PNG\n}\n\n"
+		"simulation_cache\n{\n\tname user_abs\n\tcache /tmp/rise_s7_user_cache\n}\n";
+}
+
+static bool S7Refused( const std::string& message )
+{
+	return message.find( "outside the project root" ) != std::string::npos;
+}
+
+static void TestOutputPathContainment()
+{
+	std::printf( "S7: output-path containment (insert / insert_chunks / propose_patch / splice / staging / "
+	             "sim_param_set / whole-document candidate / InProcess control)...\n" );
+	const std::string scene = S7Scene();
+
+	// (0) InProcess CONTROL: an unarmed session keeps today's behaviour.
+	{
+		const std::string tmp = TempPath( "agentcrud_s7_ctl.RISEscene" );
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, "S7 fixture (user-authored absolute pattern + cache) loads" );
+		if( !pJob ) return;
+		std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+		Check( !s->OutputPathContainmentArmed(), "S7 control: a WrapJob (InProcess) session is NOT armed" );
+		const Agent::AgentChunkResult r = s->InsertChunk( "simulation_cache\n{\n\tname ctl\n\tcache /tmp/rise_s7_ctl\n}\n" );
+		Check( r.applied, "S7 control: the unarmed session inserts an absolute cache exactly as before (" + r.message + ")" );
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/tmp/rise_s7_ctl_pattern";
+		Check( s->ProposePatch( p ).applied, "S7 control: the unarmed session patches an absolute pattern exactly as before" );
+		s.reset();
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	const std::string tmp = TempPath( "agentcrud_s7.RISEscene" );
+	Job* pJob = LoadScene( scene.c_str(), tmp );
+	if( !pJob ) { Check( false, "S7 fixture loads (armed)" ); return; }
+	std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+	s->ArmOutputPathContainment();
+	Check( s->OutputPathContainmentArmed(), "S7 the session is armed" );
+	{
+		std::string dir = RISE::TestSupport::ScratchBaseDir();
+		Check( !s->ProjectRoot().empty() && dir.find( "/" ) != std::string::npos,
+		       "S7 the project root defaults to the loaded scene's directory (" + s->ProjectRoot() + ")" );
+	}
+	auto doc = [&]() { return s->ReadDocument(); };
+
+	// (1) insert_chunk: a String-kind output param (simulation `cache`).
+	{
+		const std::string before = doc();
+		const Agent::AgentChunkResult r = s->InsertChunk( "simulation_cache\n{\n\tname evil\n\tcache /tmp/rise_s7_evil\n}\n" );
+		Check( !r.applied && r.status == "rejected" && S7Refused( r.message ),
+		       "S7 insert_chunk with `cache /tmp/...` is refused naming the rule (" + r.message + ")" );
+		Check( r.message.find( "cache" ) != std::string::npos && r.message.find( "/tmp/rise_s7_evil" ) != std::string::npos,
+		       "S7 the refusal names the parameter and the value" );
+		Check( doc() == before, "S7 the refused insert left the document byte-identical" );
+		for( const char* bad : { "~/rise_s7_home", "../rise_s7_up", "caches/../../rise_s7_up", "\"/tmp/rise_s7_quoted\"" } ) {
+			const Agent::AgentChunkResult b = s->InsertChunk(
+				std::string( "simulation_cache\n{\n\tname evil2\n\tcache " ) + bad + "\n}\n" );
+			Check( !b.applied && S7Refused( b.message ), std::string( "S7 insert_chunk with `cache " ) + bad + "` is refused" );
+		}
+		const Agent::AgentChunkResult ok = s->InsertChunk( "simulation_cache\n{\n\tname good\n\tcache caches/good\n}\n" );
+		Check( ok.applied, "S7 a relative cache under the scene directory is allowed (" + ok.message + ")" );
+	}
+
+	// (2) insert_chunk: a Filename-kind output param (hyperspectral prefix,
+	// relative to the PROCESS cwd -- which for this test binary is the repo
+	// root, outside the scratch root -- so even a relative value is refused).
+	{
+		const Agent::AgentChunkResult abs = s->InsertChunk(
+			"hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix /tmp/rise_s7_hs\n}\n" );
+		Check( !abs.applied && S7Refused( abs.message ), "S7 insert_chunk with an absolute `output_prefix` is refused (" + abs.message + ")" );
+		const Agent::AgentChunkResult rel = s->InsertChunk(
+			"hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix sweep/out\n\tcheckpoint_prefix sweep/ck\n}\n" );
+		Check( !rel.applied && rel.message.find( "working directory" ) != std::string::npos,
+		       "S7 a RELATIVE hyperspectral prefix lands in the process cwd, outside the root: refused (" + rel.message + ")" );
+	}
+
+	// (3) insert_chunks: one escaping element refuses the WHOLE batch.
+	{
+		const std::string before = doc();
+		std::vector<std::string> batch;
+		batch.push_back( "uniformcolor_painter\n{\n\tname s7_batch_ok\n\tcolor 0.1 0.2 0.3\n}\n" );
+		batch.push_back( "simulation_cache\n{\n\tname s7_batch_evil\n\tcache /tmp/x\n}\n" );
+		const std::vector<Agent::AgentChunkResult> rs = s->InsertChunks( batch );
+		bool allRefused = rs.size() == 2;
+		for( const auto& e : rs ) allRefused = allRefused && !e.applied && S7Refused( e.message );
+		Check( allRefused, "S7 insert_chunks with `cache /tmp/x` in element 1 refuses every element" );
+		Check( doc() == before && before.find( "s7_batch_ok" ) == std::string::npos,
+		       "S7 NOTHING from the batch landed (not even the innocent element 0)" );
+	}
+
+	// (4) propose_patch: Filename `pattern`, kind-addressed singleton.
+	{
+		Agent::AgentSetPatch p;
+		p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/etc/rise_s7_evil";
+		const Agent::AgentPatchResult r = s->ProposePatch( p );
+		Check( !r.applied && S7Refused( r.message ), "S7 a patch of `pattern` to an absolute path is refused (" + r.message + ")" );
+		Check( doc().find( "/etc/rise_s7_evil" ) == std::string::npos, "S7 the refused pattern never reached the document" );
+		Agent::AgentSetPatch bpp;
+		bpp.kind = "file_rasterizeroutput"; bpp.param = "bpp"; bpp.value = "16";
+		Check( s->ProposePatch( bpp ).applied,
+		       "S7 another param on the chunk carrying the USER's absolute pattern stays editable" );
+		p.value = "renders/s7_frame";
+		Check( s->ProposePatch( p ).applied, "S7 a relative pattern (lands under the output folder) applies" );
+		p.value = "/tmp/rise_s7_user_out";
+		Check( s->ProposePatch( p ).applied,
+		       "S7 restoring the USER-authored absolute pattern applies (it is in the armed baseline)" );
+	}
+
+	// (5) propose_patch: String `cache` on the user's simulation chunk.
+	{
+		Agent::AgentSetPatch p;
+		p.target = "user_abs"; p.kind = "simulation_cache"; p.param = "cache"; p.value = "/tmp/rise_s7_other";
+		Check( !s->ProposePatch( p ).applied, "S7 retargeting the user's absolute cache to a NEW absolute path is refused" );
+		Agent::AgentSetPatch good;
+		good.target = "good"; good.kind = "simulation_cache"; good.param = "cache"; good.value = "/tmp/rise_s7_user_cache";
+		const Agent::AgentPatchResult moved = s->ProposePatch( good );
+		Check( !moved.applied && S7Refused( moved.message ),
+		       "S7 copying the user's absolute cache onto ANOTHER chunk is refused (it would bake into the user's cache)" );
+	}
+
+	// (6) A patch value cannot splice a derivable chunk in: the CST editor
+	// splits the value on whitespace (SplitWs), so a spliced chunk is one
+	// line, its params are swallowed into `name`, and the derive refuses its
+	// shared-line braces.  The S7 patch arm still re-parses the round-tripped
+	// candidate (defence in depth); here the point is that nothing lands.
+	{
+		const std::string before = doc();
+		Agent::AgentSetPatch p;
+		p.target = "obj_sph"; p.kind = "standard_object"; p.param = "material";
+		p.value  = "mat_diffuse\n}\n\nsimulation_cache\n{\n\tname spliced\n\tcache /tmp/rise_s7_spliced";
+		const Agent::AgentPatchResult r = s->ProposePatch( p );
+		Check( !r.applied && doc() == before && before.find( "rise_s7_spliced" ) == std::string::npos,
+		       "S7 a value that tries to splice in a chunk with an absolute cache does not land (" + r.message + ")" );
+		// Renaming the chunk that carries the user's absolute cache changes the
+		// value's identity: refused (the pre-filter routes `name` patches).
+		Agent::AgentSetPatch rn;
+		rn.target = "user_abs"; rn.kind = "simulation_cache"; rn.param = "name"; rn.value = "renamed";
+		const Agent::AgentPatchResult rr = s->ProposePatch( rn );
+		Check( !rr.applied && S7Refused( rr.message ),
+		       "S7 renaming the chunk that carries a user absolute cache is refused (fail closed) (" + rr.message + ")" );
+	}
+
+	// (7) The whole-document candidate seam every swap verb (vary_material,
+	// add_wear, ..., revert_to_revision) runs before committing.
+	{
+		const std::string head = doc();
+		Check( s->ForTest_CheckOutputPathDeltaForCandidate( head ).empty(),
+		       "S7 an unchanged candidate (user paths included) passes the whole-document check" );
+		Check( S7Refused( s->ForTest_CheckOutputPathDeltaForCandidate(
+		           head + "\nsimulation_cache\n{\n\tname swap\n\tcache /tmp/rise_s7_swap\n}\n" ) ),
+		       "S7 a whole-document candidate that adds an absolute cache is refused" );
+	}
+	s.reset();
+	pJob->release();
+	std::remove( tmp.c_str() );
+
+	// (8) STAGING: an External session never stages an escaping edit.
+	{
+		const std::string tmp2 = TempPath( "agentcrud_s7_stage.RISEscene" );
+		Job* pj = LoadScene( scene.c_str(), tmp2 );
+		Check( pj != nullptr, "S7 staging fixture loads" );
+		if( pj ) {
+			TestController c( *pj, /*simulatedRenderMs*/ 0 );
+			c.Start();
+			std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pj, Agent::AgentAuthority::Owner );
+			std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pj, Agent::AgentAuthority::External );
+			owner->AttachController( &c );
+			ext->AttachController( &c );
+			ext->ArmOutputPathContainment();
+			const Agent::AgentChunkResult ins = ext->InsertChunk( "simulation_cache\n{\n\tname st\n\tcache /tmp/rise_s7_stage\n}\n" );
+			Check( ins.status == "rejected" && S7Refused( ins.message ),
+			       "S7 an External insert with an absolute cache is REFUSED, not staged (" + ins.status + ")" );
+			Agent::AgentSetPatch p;
+			p.kind = "file_rasterizeroutput"; p.param = "pattern"; p.value = "/tmp/rise_s7_stage_pattern";
+			const Agent::AgentPatchResult pr = ext->ProposePatch( p );
+			Check( pr.status == "rejected" && S7Refused( pr.message ), "S7 an External absolute-pattern patch is refused, not staged" );
+			Check( owner->ListProposals().empty(), "S7 nothing reached the proposal queue" );
+			const Agent::AgentChunkResult okIns = ext->InsertChunk( "simulation_cache\n{\n\tname st_ok\n\tcache caches/st_ok\n}\n" );
+			Check( okIns.status == "staged", "S7 staging control: a contained cache stages as before (" + okIns.status + ")" );
+			c.Stop();
+			ext.reset();
+			owner.reset();
+			pj->release();
+		}
+		std::remove( tmp2.c_str() );
+	}
+
+	// (9) sim_param_set over the wire.  Its commit IS ProposePatchImpl_ (so
+	// the S7 arm runs on it), but it cannot even reach an output path: the
+	// schema validator refuses `cache` / `name` outright, and a chunk-field
+	// value that tries to splice one in is flattened and refused by the
+	// derive.  Both attempts leave the document byte-identical.
+	{
+		const std::string tmp3 = TempPath( "agentcrud_s7_sim.RISEscene" );
+		const std::string simScene = std::string( kScene ) +
+			"\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
+			"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+		Job* pj = LoadScene( simScene.c_str(), tmp3 );
+		Check( pj != nullptr, "S7 cloth fixture loads" );
+		if( pj ) {
+			std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pj );
+			sess->ArmOutputPathContainment();
+			{
+				Agent::AgentRpcDispatcher disp( std::move( sess ) );
+				const std::string before = pj->GetCstDocument() ? RISE::Cst::SerializeCst( *pj->GetCstDocument() ) : std::string();
+				const std::string direct = disp.HandleLine(
+					"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sim_param_set\",\"params\":{\"simulation\":\"flag\","
+					"\"param\":\"cache\",\"value\":\"/tmp/rise_s7_simcache\"}}" );
+				Agent::JsonValue res;
+				const bool got = JsonResultObj( direct, res );
+				const Agent::JsonValue* ap = got ? res.find( "applied" ) : nullptr;
+				Check( got && ap && ap->isBool() && !ap->asBool(),
+				       "S7 sim_param_set cannot set `cache` (" + direct.substr( 0, 240 ) + ")" );
+				const std::string splice = disp.HandleLine(
+					"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sim_param_set\",\"params\":{\"simulation\":\"flag\","
+					"\"param\":\"pin\",\"occurrence\":1,\"value\":\"u1v0\\n}\\n\\nsimulation_cache\\n{\\n\\tname spl\\n"
+					"\\tcache /tmp/rise_s7_simsplice\"}}" );
+				Agent::JsonValue res2;
+				const bool got2 = JsonResultObj( splice, res2 );
+				const Agent::JsonValue* ap2 = got2 ? res2.find( "applied" ) : nullptr;
+				Check( got2 && ap2 && ap2->isBool() && !ap2->asBool(),
+				       "S7 a sim_param_set value that tries to splice in an absolute cache does not land (" + splice.substr( 0, 240 ) + ")" );
+				const std::string after = pj->GetCstDocument() ? RISE::Cst::SerializeCst( *pj->GetCstDocument() ) : std::string();
+				Check( after == before, "S7 both sim_param_set attempts left the document byte-identical" );
+			}
+			pj->release();
+		}
+		std::remove( tmp3.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -22894,6 +23138,7 @@ int main()
 	std::printf( "=== AgentChunkCrudTest (Model-B F5 slice S2: insert_chunk / remove_chunk; R1a: remove_chunks) ===\n" );
 
 	TestHeadlessInsert();
+	TestOutputPathContainment();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

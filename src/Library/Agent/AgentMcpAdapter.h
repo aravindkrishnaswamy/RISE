@@ -65,6 +65,10 @@
 //    removal / revert verbs, idempotentHint on read verbs, openWorldHint
 //    false).  RISE_MCP_TRACE=1 logs each initialize's
 //    protocolVersion/clientInfo/capabilities to stderr (never headers).
+//    Doc 92 S7: every class except InProcess ARMS the session's
+//    output-path containment (AgentSession::ArmOutputPathContainment,
+//    rooted at the loaded scene's directory) in this constructor, before
+//    the dispatcher ever sees the session -- see ProjectRootJail.h.
 //
 //    Ownership: constructed FROM a unique_ptr<AgentSession> (mirroring
 //    AgentRpcDispatcher's own ownership style) and OWNS an internal

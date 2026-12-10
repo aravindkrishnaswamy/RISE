@@ -14,6 +14,7 @@
 //     10. Context-compaction budget wiring parity across macOS & Windows
 //     11. read_viewport reason-code surface registry
 //     12. Projected-Heun & Metal resident-transport owner invariants
+//     13. Doc 92 S7 output-path descriptor flag tripwire
 //
 //  Split from SourceHygieneTest.cpp.
 //
@@ -40,6 +41,7 @@
 #include <system_error>
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/SceneEditor/ChunkDescriptorRegistry.h"
+#include "../src/Library/Parsers/ChunkParserRegistry.h"   // (13) doc 92 S7 output-path tripwire
 
 namespace fs = std::filesystem;
 
@@ -3630,6 +3632,50 @@ int main()
 		}
 		Check( composites > 20 && missing.empty(),
 			"dl292-forwarding: every Painters/*.h composite (forwards GetPathDependence) also mentions an operand's ReadsWorldPosition() (or returns true)" );
+	}
+
+	// (13) Doc 92 S7 drift tripwire: an OUTPUT-PATH parameter must carry
+	// ParameterDescriptor::outputPath, or an external harness session can
+	// point it outside the project root unchecked.  Every Filename/String
+	// parameter whose description reads like a write location (output /
+	// prefix / checkpoint / cache directory / "written"), and every
+	// Simulation-category `cache`, must be flagged; a READ path that merely
+	// mentions one of those words is listed below with the reason.
+	{
+		const std::set<std::string> readOnlyAllow = {
+			// A consumer's `cache` names a cache to READ (a producer writes it).
+			"simulated_mesh_geometry.cache", "simulated_points_geometry.cache",
+			// "count-prefixed" generator LIST it reads, not an output prefix.
+			"voronoi3d_painter.file",
+		};
+		std::vector<std::string> unflagged;
+		int flagged = 0;
+		for( const RISE::ChunkParserEntry& e : RISE::CreateAllChunkParsers() ) {
+			if( !e.parser ) continue;
+			const RISE::ChunkDescriptor& d = e.parser->Describe();
+			for( const RISE::ParameterDescriptor& p : d.parameters ) {
+				if( p.outputPath != RISE::OutputPathBase::None ) { ++flagged; continue; }
+				if( p.kind != RISE::ValueKind::Filename && p.kind != RISE::ValueKind::String ) continue;
+				std::string desc = p.description;
+				std::transform( desc.begin(), desc.end(), desc.begin(), []( unsigned char c ){ return std::tolower( c ); } );
+				const bool simCache = d.category == RISE::ChunkCategory::Simulation && p.name == "cache";
+				const bool filenameOutput = p.kind == RISE::ValueKind::Filename &&
+					( desc.find( "output" ) != std::string::npos || desc.find( "prefix" ) != std::string::npos ||
+					  desc.find( "checkpoint" ) != std::string::npos || desc.find( "written" ) != std::string::npos );
+				const bool stringDir = p.kind == RISE::ValueKind::String &&
+					( desc.find( "cache directory" ) != std::string::npos || desc.find( "output directory" ) != std::string::npos ||
+					  desc.find( "output path" ) != std::string::npos || desc.find( "output prefix" ) != std::string::npos );
+				if( !( simCache || filenameOutput || stringDir ) ) continue;
+				const std::string key = e.keyword + "." + p.name;
+				if( readOnlyAllow.count( key ) ) continue;
+				unflagged.push_back( key );
+			}
+		}
+		for( const std::string& u : unflagged )
+			std::cout << "  s7-outputpath: " << u << " looks like a write location but has no outputPath flag" << std::endl;
+		Check( unflagged.empty() && flagged >= 10,
+			"s7-outputpath: every output-path descriptor (Filename output/prefix, Simulation cache) carries outputPath ("
+			+ std::to_string( flagged ) + " flagged)" );
 	}
 
 	std::cout << std::endl
