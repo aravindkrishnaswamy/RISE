@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <stdio.h>     // renameatx_np / RENAME_EXCL (macOS)
 #endif
 
 namespace RISE
@@ -149,8 +150,9 @@ namespace RISE
 		ProjectRootJail::~ProjectRootJail() {}
 
 		bool ProjectRootJail::WalkDirectories_( const std::vector<std::string>& components, bool create,
-		                                        JailFd& out, std::string& error ) const
+		                                        JailFd& out, std::string& error, int* failErrno ) const
 		{
+			if( failErrno ) *failErrno = 0;
 			// dup the root so `cur` can own (and close) every step uniformly.
 			JailFd cur( ::fcntl( mRoot.Get(), F_DUPFD_CLOEXEC, 0 ) );
 			if( !cur.Valid() ) { error = Errno_( "cannot duplicate the root descriptor", mCanonicalRoot ); return false; }
@@ -163,6 +165,7 @@ namespace RISE
 				// planted before this call or swapped in since the mkdirat.
 				const int next = ::openat( cur.Get(), c.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
 				if( next < 0 ) {
+					if( failErrno ) *failErrno = errno;
 					if( errno == ELOOP ) error = "`" + c + "` is a symbolic link; the project root jail follows none";
 					else if( errno == ENOTDIR ) error = "`" + c + "` is not a directory";
 					else error = Errno_( "cannot open directory", c );
@@ -331,16 +334,75 @@ namespace RISE
 			return true;
 		}
 
-		bool ProjectRootJail::LeafExists( const std::string& rel, bool& exists, std::string& error ) const
+		bool ProjectRootJail::LeafStat( const std::string& rel, LeafInfo& info, std::string& error ) const
 		{
-			exists = false;
-			JailTarget t;
-			if( !WalkToParent_( rel, t, error ) ) return false;
+			info = LeafInfo();
+			const std::string why = ValidateRelativePath( rel );
+			if( !why.empty() ) { error = why; return false; }
+			std::vector<std::string> comps = SplitSlash_( rel );
+			const std::string leaf = comps.back();
+			comps.pop_back();
+			JailFd dir;
+			int walkErrno = 0;
+			if( !WalkDirectories_( comps, /*create*/ false, dir, error, &walkErrno ) ) {
+				if( walkErrno == ENOENT ) { error.clear(); info.parentMissing = true; return true; }
+				return false;
+			}
 			struct stat st;
-			if( ::fstatat( t.dir.Get(), t.leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW ) == 0 ) { exists = true; return true; }
+			if( ::fstatat( dir.Get(), leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW ) == 0 ) {
+				info.exists  = true;
+				info.regular = S_ISREG( st.st_mode );
+				info.dev     = static_cast<std::uint64_t>( st.st_dev );
+				info.ino     = static_cast<std::uint64_t>( st.st_ino );
+				info.nlink   = static_cast<std::uint64_t>( st.st_nlink );
+				return true;
+			}
 			if( errno == ENOENT ) return true;
 			error = Errno_( "cannot inspect", rel );
 			return false;
+		}
+
+		bool ProjectRootJail::CreateNewFileAtomic( const std::string& rel, const std::vector<std::string>& extensions,
+		                                           const std::string& bytes, bool& existed,
+		                                           std::uint64_t& dev, std::uint64_t& ino, std::string& error )
+		{
+			existed = false;
+			JailTarget t;
+			if( !WalkToParent_( rel, t, error ) ) return false;
+			if( !HasAllowedExtension_( t.leaf, extensions ) ) {
+				error = "`" + t.leaf + "` does not have an allowed extension";
+				return false;
+			}
+			std::string tmp;
+			JailFd f;
+			for( int attempt = 0; attempt < 16 && !f.Valid(); ++attempt ) {
+				tmp = "." + t.leaf + ".rise-tmp-" + std::to_string( static_cast<long>( ::getpid() ) ) + "-" + std::to_string( attempt );
+				const int fd = ::openat( t.dir.Get(), tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644 );
+				if( fd >= 0 ) f = JailFd( fd );
+				else if( errno != EEXIST ) { error = Errno_( "cannot create a temporary for", rel ); return false; }
+			}
+			if( !f.Valid() ) { error = "cannot create a temporary for `" + rel + "`"; return false; }
+			if( !WriteAll_( f.Get(), bytes, error ) ) { ::unlinkat( t.dir.Get(), tmp.c_str(), 0 ); return false; }
+			struct stat st;
+			if( ::fstat( f.Get(), &st ) != 0 ) { ::unlinkat( t.dir.Get(), tmp.c_str(), 0 ); error = Errno_( "cannot stat", tmp ); return false; }
+#if defined(__APPLE__)
+			const bool published = ::renameatx_np( t.dir.Get(), tmp.c_str(), t.dir.Get(), t.leaf.c_str(), RENAME_EXCL ) == 0;
+#else
+			const bool published = ::linkat( t.dir.Get(), tmp.c_str(), t.dir.Get(), t.leaf.c_str(), 0 ) == 0;
+#endif
+			const int publishErrno = errno;
+			::unlinkat( t.dir.Get(), tmp.c_str(), 0 );   // ENOENT after a rename; drops the temp name after a link
+			if( !published ) {
+				existed = ( publishErrno == EEXIST );
+				error = existed ? "`" + rel + "` already exists"
+				                : std::string( "cannot publish `" ) + rel + "`: " + std::strerror( publishErrno );
+				return false;
+			}
+			::fsync( t.dir.Get() );
+			dev = static_cast<std::uint64_t>( st.st_dev );
+			ino = static_cast<std::uint64_t>( st.st_ino );
+			mOwn.insert( std::make_pair( dev, ino ) );
+			return true;
 		}
 #else
 		//==================================================================
@@ -349,7 +411,7 @@ namespace RISE
 		namespace { const char* const kNoJail_ = "the project root jail is not available on this platform"; }
 		std::unique_ptr<ProjectRootJail> ProjectRootJail::Open( const std::string&, std::string& error ) { error = kNoJail_; return nullptr; }
 		ProjectRootJail::~ProjectRootJail() {}
-		bool ProjectRootJail::WalkDirectories_( const std::vector<std::string>&, bool, JailFd&, std::string& error ) const { error = kNoJail_; return false; }
+		bool ProjectRootJail::WalkDirectories_( const std::vector<std::string>&, bool, JailFd&, std::string& error, int* ) const { error = kNoJail_; return false; }
 		bool ProjectRootJail::WalkToParent_( const std::string&, JailTarget&, std::string& error ) const { error = kNoJail_; return false; }
 		bool ProjectRootJail::OpenForCreate( const std::string&, const std::vector<std::string>&, JailTarget&, std::string& error ) const { error = kNoJail_; return false; }
 		bool ProjectRootJail::CheckReplaceableLeaf_( const JailTarget&, std::uint64_t&, std::uint64_t&, std::string& error ) const { error = kNoJail_; return false; }
@@ -358,7 +420,9 @@ namespace RISE
 		bool ProjectRootJail::CreateNewFile( const std::string&, const std::vector<std::string>&, const std::string&, std::string& error ) { error = kNoJail_; return false; }
 		bool ProjectRootJail::ReplaceOwnFile( const std::string&, const std::string&, std::string& error ) { error = kNoJail_; return false; }
 		bool ProjectRootJail::AdoptOwnFile( const std::string&, std::string& error ) { error = kNoJail_; return false; }
-		bool ProjectRootJail::LeafExists( const std::string&, bool& exists, std::string& error ) const { exists = false; error = kNoJail_; return false; }
+		bool ProjectRootJail::LeafStat( const std::string&, LeafInfo& info, std::string& error ) const { info = LeafInfo(); error = kNoJail_; return false; }
+		bool ProjectRootJail::CreateNewFileAtomic( const std::string&, const std::vector<std::string>&, const std::string&, bool& existed,
+		                                           std::uint64_t&, std::uint64_t&, std::string& error ) { existed = false; error = kNoJail_; return false; }
 #endif
 
 		//==================================================================
@@ -704,16 +768,54 @@ namespace RISE
 			return why;
 		}
 
-		std::string OutputPathCommitVeto::CheckForSave( const RISE::Cst::Document& document ) const
+		namespace
+		{
+			bool IsAbsoluteSpelling_( const std::string& v )
+			{
+				std::size_t b = 0;
+				while( b < v.size() && ( v[b] == ' ' || v[b] == '\t' || v[b] == '"' || v[b] == '\'' ) ) ++b;
+				return b < v.size() && v[b] == '/';
+			}
+
+			//! P3-2: the scene-directory-relative values of `values`, judged against the directory the
+			//! file is being WRITTEN to.
+			std::string CheckRelocated_( const std::vector<OutputPathValue>& values, const OutputPathKeyCounts& baseline,
+			                             const OutputPathContext& written )
+			{
+				for( const OutputPathValue& v : values ) {
+					if( v.base != OutputPathBase::SceneDirectory ) continue;
+					if( IsAbsoluteSpelling_( v.value ) && IsAbsoluteSpelling_( StripQuotes_( v.value ) ) ) continue;
+					const std::string head = "`" + v.keyword + ( v.name.empty() ? std::string() : " " + v.name ) + "`.`" +
+					                         v.param + "` = `" + v.value + "` is relative to the scene's directory";
+					if( baseline.count( OutputPathValueKey( v ) ) )
+						return head + ", authored by the user for the open scene's directory; in a copy written to " +
+						       written.sceneDirectory + " it would name a different location. Save the copy beside the "
+						       "open scene, or ask the user to save it.";
+					const std::string why = WhyOutputPathUncontained( v, written, /*requireFreshCache*/ true );
+					if( !why.empty() )
+						return head + "; in the copy's directory (" + written.sceneDirectory + ") it is not an output "
+						       "location an external session may introduce: " + why;
+				}
+				return std::string();
+			}
+		}
+
+		std::string OutputPathCommitVeto::CheckForSave( const RISE::Cst::Document& document,
+		                                                const std::string& writtenSceneDirectory ) const
 		{
 			// The BASELINE alone is the allowance (see the header): the head is what is being judged.
 			const OutputPathContext ctx = ContextNow();
-			std::string why = CheckOutputPathDelta( CollectOutputPathValues( document ), mBaseline, ctx,
-			                                        /*requireFreshCache*/ false );
-			if( why.empty() )
-				why = CheckOutputPathDelta( CollectOutputPathValues(
-					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( document ) ) ), mBaseline, ctx,
-					/*requireFreshCache*/ false );
+			const std::vector<OutputPathValue> tree = CollectOutputPathValues( document );
+			const std::vector<OutputPathValue> reparsed =
+				CollectOutputPathValues( RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( document ) ) );
+			std::string why = CheckOutputPathDelta( tree, mBaseline, ctx, /*requireFreshCache*/ false );
+			if( why.empty() ) why = CheckOutputPathDelta( reparsed, mBaseline, ctx, /*requireFreshCache*/ false );
+			if( why.empty() && !writtenSceneDirectory.empty() && writtenSceneDirectory != ctx.sceneDirectory ) {
+				OutputPathContext written = ctx;
+				written.sceneDirectory = writtenSceneDirectory;
+				why = CheckRelocated_( tree, mBaseline, written );
+				if( why.empty() ) why = CheckRelocated_( reparsed, mBaseline, written );
+			}
 			return why;
 		}
 	}

@@ -2796,9 +2796,11 @@ namespace RISE
 			//! external-modification guard, dirty state and load identity
 			//! behave as a user save; headless through SaveEngine on the
 			//! session path, then the load identity is refreshed).  The first
-			//! in-place save of a session keeps the file's current bytes as
-			//! <scene>.harness-bak (created O_EXCL through the jail; an
-			//! existing one is kept, never overwritten).  An untitled scene
+			//! in-place save of a session keeps the file's current bytes as a
+			//! NEW backup (<scene>.harness-bak, else .harness-bak.1 .. .32),
+			//! created atomically and exclusively through the jail; no
+			//! in-place write happens without a backup this session created
+			//! and still finds (fix round P1).  An untitled scene
 			//! (declared path "") is refused.  copyTo: a path RELATIVE to the
 			//! project root, `.RISEscene`, created through ProjectRootJail
 			//! (O_NOFOLLOW per component, missing directories made inside the
@@ -9503,9 +9505,14 @@ namespace RISE
 			std::shared_ptr<const OutputPathCommitVeto> mOutputPathVeto;
 			bool                  mHasDeclaredScenePath = false;
 			std::string           mDeclaredScenePath;
-			//! Doc 92 S10: set once this session's first in-place save made (or
-			//! found) <scene>.harness-bak.
+			//! Doc 92 S10 (fix round P1): set once this session's first in-place
+			//! save CREATED its backup; the exact jail-relative name and inode it
+			//! created (never a pre-existing entry), re-verified before every
+			//! later in-place save.
 			bool                  mHarnessBackupDone = false;
+			std::string           mHarnessBackupRel;
+			std::uint64_t         mHarnessBackupDev = 0;
+			std::uint64_t         mHarnessBackupIno = 0;
 			//! The head the last pre-commit output-path check judged (the staging pin, round 3 P2-a(2)).
 			mutable bool                      mHaveOutputPathCheckHead = false;
 			mutable RISE::Cst::CstHeadVersion mOutputPathCheckHead;

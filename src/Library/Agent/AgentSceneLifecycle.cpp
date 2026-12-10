@@ -156,30 +156,77 @@ namespace RISE
 				return slash == std::string::npos ? std::string() : rel.substr( 0, slash );
 			}
 
-			//! Lexical gate + extension + jail open + missing parents made
-			//! inside the jail.  Nothing is created when the lexical checks fail.
+			bool ContainsNoCase_( const std::string& s, const std::string& needle )
+			{
+				if( needle.empty() || s.size() < needle.size() ) return false;
+				for( std::size_t i = 0; i + needle.size() <= s.size(); ++i ) {
+					bool match = true;
+					for( std::size_t k = 0; k < needle.size() && match; ++k )
+						match = std::tolower( static_cast<unsigned char>( s[i + k] ) ) ==
+						        std::tolower( static_cast<unsigned char>( needle[k] ) );
+					if( match ) return true;
+				}
+				return false;
+			}
+
+			//! The lexical rules for a path a lifecycle verb CREATES (copyTo, new_scene, `--new`), all
+			//! checked before anything touches the disk:
+			//!   * ProjectRootJail's own gate (relative, no `.`/`..`/empty component, no `~`, no `\`);
+			//!   * the leaf is a `.RISEscene`;
+			//!   * no component starts with `.` (`.git/`, `.claude/`, dotfiles);
+			//!   * no component contains `.harness-bak`, case-insensitively -- the in-place save's backup
+			//!     names belong to it alone (fix round P1: a directory squatting `<scene>.harness-bak`
+			//!     once suppressed the backup);
+			//!   * no DIRECTORY component ends in an output extension (`.png`, `.exr`, `.tga`, `.hdr`,
+			//!     `.tif`, `.tiff`, `.RISEscene`), so a created directory cannot squat a render's or a
+			//!     scene's file name.
+			std::string WhyBadNewScenePath_( const std::string& rel )
+			{
+				const std::string why = ProjectRootJail::ValidateRelativePath( rel );
+				if( !why.empty() ) return "`" + rel + "`: " + why;
+				if( !EndsWithNoCase_( rel, kSceneExtension ) || rel.size() <= std::string( kSceneExtension ).size() ||
+				    rel[rel.size() - std::string( kSceneExtension ).size() - 1] == '/' )
+					return "`" + rel + "` must name a .RISEscene file";
+				static const char* const kOutputExtensions[] = { ".png", ".exr", ".tga", ".hdr", ".tif", ".tiff", ".RISEscene" };
+				std::size_t start = 0;
+				while( start <= rel.size() ) {
+					const std::size_t slash = rel.find( '/', start );
+					const bool leaf = ( slash == std::string::npos );
+					const std::string c = rel.substr( start, leaf ? std::string::npos : slash - start );
+					if( !c.empty() && c[0] == '.' )
+						return "`" + rel + "`: the component `" + c + "` starts with `.`; hidden files and directories are not created";
+					if( ContainsNoCase_( c, kBackupExtension ) )
+						return "`" + rel + "`: `" + c + "` uses the reserved `" + kBackupExtension + "` name (the in-place save's backups)";
+					if( !leaf )
+						for( const char* ext : kOutputExtensions )
+							if( EndsWithNoCase_( c, ext ) )
+								return "`" + rel + "`: the directory `" + c + "` would be named like an output file (`" + ext + "`)";
+					if( leaf ) break;
+					start = slash + 1;
+				}
+				return std::string();
+			}
+
+			//! The lexical rules, then the jail: the leaf must not exist (an entry of any kind), and only
+			//! then are missing parent directories created inside the jail -- a refused call leaves
+			//! nothing behind.
 			std::unique_ptr<ProjectRootJail> OpenJailForNewScene_( const std::string& root, const std::string& rel,
 			                                                     std::string& error )
 			{
-				const std::string why = ProjectRootJail::ValidateRelativePath( rel );
-				if( !why.empty() ) { error = "`" + rel + "`: " + why; return nullptr; }
-				if( !EndsWithNoCase_( rel, kSceneExtension ) || rel.size() <= std::string( kSceneExtension ).size() ||
-				    rel[rel.size() - std::string( kSceneExtension ).size() - 1] == '/' ) {
-					error = "`" + rel + "` must name a .RISEscene file";
-					return nullptr;
-				}
+				error = WhyBadNewScenePath_( rel );
+				if( !error.empty() ) return nullptr;
 				if( root.empty() ) { error = "this session has no project root"; return nullptr; }
 				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
 				if( !jail ) return nullptr;
-				bool exists = false;
-				const std::string parent = RelParent_( rel );
-				if( !parent.empty() && !jail->MkdirsUnder( parent, error ) ) return nullptr;
-				if( !jail->LeafExists( rel, exists, error ) ) return nullptr;
-				if( exists ) {
+				ProjectRootJail::LeafInfo info;
+				if( !jail->LeafStat( rel, info, error ) ) return nullptr;
+				if( info.exists ) {
 					error = "`" + rel + "` already exists under the project root; a new file is never written over an "
 					        "existing one (pick another name)";
 					return nullptr;
 				}
+				const std::string parent = RelParent_( rel );
+				if( !parent.empty() && !jail->MkdirsUnder( parent, error ) ) return nullptr;
 				return jail;
 			}
 		}
@@ -227,16 +274,23 @@ namespace RISE
 				r.message = "baseHeadVersion is not the current head; nothing was written -- re-read and retry";
 				return r;
 			}
+			const std::string root = mOutputPathContext.root;
+			std::string writtenSceneDirectory;   // "" = the open scene's (in place)
+			if( r.copy ) {
+				const std::string bad = WhyBadNewScenePath_( copyTo );
+				if( !bad.empty() ) { r.message = "copyTo refused: " + bad; return r; }
+				const std::string parent = RelParent_( copyTo );
+				writtenSceneDirectory = parent.empty() ? root : root + "/" + parent;
+			}
 			{
-				const std::string why = mOutputPathVeto->CheckForSave( doc );
+				// Fix round P3-2: a copy elsewhere re-resolves scene-directory-relative values.
+				const std::string why = mOutputPathVeto->CheckForSave( doc, writtenSceneDirectory );
 				if( !why.empty() ) {
 					r.message = "save_scene refused: the document carries an output location this session did not "
 					            "vet, so the harness will not write it (the user can save it from RISE). " + why;
 					return r;
 				}
 			}
-
-			const std::string root = mOutputPathContext.root;
 
 			//-------------------------------------------------------------- copyTo
 			if( r.copy ) {
@@ -276,6 +330,11 @@ namespace RISE
 				return r;
 			}
 			r.path = scene;
+			if( mController && Canonical_( mJob->GetCstLoadFileIdentity().filePath ) != sceneCanon ) {
+				r.message = "the window's scene was saved elsewhere since this session attached (now " +
+				            mJob->GetCstLoadFileIdentity().filePath + "); nothing was written -- re-read and retry";
+				return r;
+			}
 
 			const std::string text = RISE::Cst::SerializeCst( doc );
 			std::string onDisk;
@@ -287,27 +346,59 @@ namespace RISE
 				return r;
 			}
 
-			// The first in-place save of this session keeps the original bytes.
-			const std::string backupRel = sceneCanon.substr( root.size() + 1 ) + kBackupExtension;
-			r.backupPath = root + "/" + backupRel;
-			if( !mHarnessBackupDone && haveDisk ) {
+			// Fix round P1: NO in-place write without a backup THIS session made.  The first in-place save
+			// of a session copies the file as it is now to a NEW name -- <scene>.harness-bak, else
+			// .harness-bak.1 ... .harness-bak.<kMaxBackupSuffix> -- created atomically and exclusively
+			// (CreateNewFileAtomic), so no pre-existing entry (a stale backup, a squatting directory, a
+			// case variant, a crash's partial file) is ever taken for it.  Later saves verify that exact
+			// file (same name, regular, same inode) is still there.  Anything else refuses the save.
+			if( !haveDisk ) {
+				r.message = "save refused: cannot read the open scene " + scene + " to back it up first; nothing was written";
+				return r;
+			}
+			{
 				std::string error;
 				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
-				bool exists = false;
-				if( !jail || !jail->LeafExists( backupRel, exists, error ) ) {
-					r.message = "save refused: cannot place the backup " + r.backupPath + ": " + error;
-					return r;
-				}
-				if( !exists ) {
-					if( !jail->CreateNewFile( backupRel, std::vector<std::string>{ kBackupExtension }, onDisk, error ) ) {
-						r.message = "save refused: cannot write the backup " + r.backupPath + ": " + error;
+				if( !jail ) { r.message = "save refused: cannot open the project root for the backup: " + error; return r; }
+				const std::string baseRel = sceneCanon.substr( root.size() + 1 ) + kBackupExtension;
+				if( !mHarnessBackupDone ) {
+					const int kMaxBackupSuffix = 32;
+					bool made = false;
+					for( int n = 0; n <= kMaxBackupSuffix && !made; ++n ) {
+						const std::string rel = n == 0 ? baseRel : baseRel + "." + std::to_string( n );
+						const std::string ext = n == 0 ? std::string( kBackupExtension ) : "." + std::to_string( n );
+						bool existed = false;
+						std::uint64_t dev = 0, ino = 0;
+						if( jail->CreateNewFileAtomic( rel, std::vector<std::string>{ ext }, onDisk, existed, dev, ino, error ) ) {
+							mHarnessBackupRel = rel;
+							mHarnessBackupDev = dev;
+							mHarnessBackupIno = ino;
+							made = true;
+						}
+						else if( !existed ) {
+							r.message = "save refused: cannot write the backup " + root + "/" + rel + ": " + error +
+							            "; nothing was written";
+							return r;
+						}
+					}
+					if( !made ) {
+						r.message = "save refused: every backup name " + root + "/" + baseRel + "[.1-" +
+						            std::to_string( kMaxBackupSuffix ) + "] is taken; ask the user to tidy them; nothing was written";
 						return r;
 					}
+					mHarnessBackupDone = true;
 					r.backupCreated = true;
+				} else {
+					ProjectRootJail::LeafInfo info;
+					if( !jail->LeafStat( mHarnessBackupRel, info, error ) || !info.exists || !info.regular ||
+					    info.dev != mHarnessBackupDev || info.ino != mHarnessBackupIno ) {
+						r.message = "save refused: this session's backup " + root + "/" + mHarnessBackupRel +
+						            " is no longer the file it wrote; nothing was written";
+						return r;
+					}
 				}
-				mHarnessBackupDone = true;
+				r.backupPath = root + "/" + mHarnessBackupRel;
 			}
-			else if( !haveDisk ) r.backupPath.clear();
 
 			SaveResult sr;
 			if( mController ) {

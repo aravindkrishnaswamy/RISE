@@ -633,6 +633,28 @@ static void TestController( const std::string& dir )
 		const SaveResult sr2 = c.RequestSave( scene, &cur );
 		Check( sr2.status == SaveResult::Status::Saved && !c.HasUnsavedChanges(), "RequestSave(path, currentHead) saves" );
 
+		// Fix round P3-1: a user Save-As landed before the harness re-attached (the declared path is
+		// stale).  The in-place save must not become a Save-As back to the old path.
+		{
+			const std::string elsewhere = root + "/window_saved_as.RISEscene";
+			s->InsertChunk( "uniformcolor_painter\n{\n\tname s10_gui_edit3\n\tcolor 1 0 1\n}\n" );
+			const SaveResult ua = c.RequestSave( elsewhere );   // the user's Save-As
+			Check( Succeeded( ua.status ) && Canon( pJob->GetCstLoadFileIdentity().filePath ) == Canon( elsewhere ),
+			       "(premise) a user Save-As re-roots the window" );
+			s->InsertChunk( "uniformcolor_painter\n{\n\tname s10_gui_edit4\n\tcolor 0 0 1\n}\n" );
+			const std::string oldBefore = Slurp( scene ), newBefore = Slurp( elsewhere );
+			r = s->SaveScene( nullptr, "" );
+			Check( !r.ok && Slurp( scene ) == oldBefore && Slurp( elsewhere ) == newBefore &&
+			       Canon( pJob->GetCstLoadFileIdentity().filePath ) == Canon( elsewhere ) && c.HasUnsavedChanges(),
+			       "MONEY: an in-place save on the stale declared path is refused; neither file written, window not re-rooted (" +
+			       r.message.substr( 0, 120 ) + ")" );
+			const RISE::Cst::CstHeadVersion now = s->HeadVersion();
+			const SaveResult direct = c.RequestSave( scene, &now );
+			Check( direct.status == SaveResult::Status::Refused && !direct.conflict && Slurp( scene ) == oldBefore &&
+			       Canon( pJob->GetCstLoadFileIdentity().filePath ) == Canon( elsewhere ),
+			       "RequestSave(oldPath, &head) refuses under the mutex: the expected form is in place only" );
+		}
+
 		// Untitled (the host declares ""): no root, nothing to save in place.
 		s->SetDeclaredScenePath( "" );
 		s->ArmOutputPathContainment();
@@ -695,6 +717,208 @@ static void TestDirFdSaveEngine( const std::string& dir, const std::string& outs
 }
 
 //////////////////////////////////////////////////////////////////////
+// 9. Fix round P1: no in-place write without a backup THIS session made
+//////////////////////////////////////////////////////////////////////
+
+static const char* kPreciousScene =
+	"RISE ASCII SCENE 7\n"
+	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n"
+	"pathtracing_pel_rasterizer\n{\n\tsamples 1\n}\n"
+	"film\n{\n\twidth 32\n\theight 32\n}\n"
+	"pinhole_camera\n{\n\tlocation 0 0 5\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 30\n}\n"
+	"uniformcolor_painter\n{\n\tname user_precious_painter\n\tcolor 0.9 0.1 0.1\n}\n";
+
+//! Does any regular file under `root` still hold `needle`?
+static bool SomethingUnderHolds( const std::string& root, const std::string& needle )
+{
+	std::error_code ec;
+	for( fs::recursive_directory_iterator it( root, ec ), end; !ec && it != end; it.increment( ec ) )
+		if( fs::is_regular_file( it->symlink_status( ec ) ) && Slurp( it->path().string() ).find( needle ) != std::string::npos )
+			return true;
+	return false;
+}
+
+static void TestBackupRule( const std::string& dir )
+{
+	std::printf( "=== 9. P1: the in-place save always makes its own backup ===\n" );
+	auto fixture = [&]( const std::string& name ) {
+		const std::string root = dir + "/" + name;
+		fs::create_directories( root );
+		Spit( root + "/scene.RISEscene", kPreciousScene );
+		return root;
+	};
+	JsonValue rmArgs = Args( "target", "user_precious_painter" );
+
+	// (a) The reviewer's exact repro: remove, squat the backup name with copyTo, save in place.
+	{
+		const std::string root = fixture( "p1_repro" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		JsonValue rm = Tool( a, "remove_chunk", rmArgs );
+		Check( rm.get( "applied" ).asBool( false ), "(premise) remove_chunk user_precious_painter applies" );
+		JsonValue squat = Tool( a, "save_scene", Args( "copyTo", "scene.RISEscene.harness-bak/x.RISEscene" ) );
+		Check( !squat.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak" ),
+		       "MONEY: copyTo into a `.harness-bak` directory is refused and creates nothing (" +
+		       squat.get( "message" ).asString().substr( 0, 120 ) + ")" );
+		JsonValue ns = Args( "path", "scene.RISEscene.harness-bak/y.RISEscene" );
+		ns.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue nr = Tool( a, "new_scene", ns );
+		Check( !nr.get( "ok" ).asBool( true ) && !Exists( root + "/scene.RISEscene.harness-bak" ), "new_scene into it is refused too" );
+		JsonValue ci = Tool( a, "save_scene", Args( "copyTo", "SCENE.RISESCENE.HARNESS-BAK/x.RISEscene" ) );
+		Check( !ci.get( "ok" ).asBool( true ) && !SomethingUnderHolds( root + "/SCENE.RISESCENE.HARNESS-BAK", "" ),
+		       "a case variant of the backup name is refused too" );
+		JsonValue sv = Tool( a, "save_scene", Args() );
+		Check( sv.get( "ok" ).asBool( false ) && sv.get( "backupCreated" ).asBool( false ),
+		       "the in-place save then makes its backup (" + sv.get( "message" ).asString().substr( 0, 120 ) + ")" );
+		Check( SomethingUnderHolds( root, "user_precious_painter" ),
+		       "MONEY (exact repro): the removed chunk survives under the root (in the backup)" );
+	}
+
+	// (b) A squatting DIRECTORY with the backup name (however it got there): the save does not take it
+	// for a backup -- it makes `.harness-bak.1`.
+	{
+		const std::string root = fixture( "p1_dirsquat" );
+		fs::create_directories( root + "/scene.RISEscene.harness-bak/inner" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( a, "remove_chunk", rmArgs );
+		JsonValue sv = Tool( a, "save_scene", Args() );
+		Check( sv.get( "ok" ).asBool( false ) && sv.get( "backupCreated" ).asBool( false ) &&
+		       sv.get( "backupPath" ).asString() == Canon( root ) + "/scene.RISEscene.harness-bak.1" &&
+		       Slurp( root + "/scene.RISEscene.harness-bak.1" ) == kPreciousScene,
+		       "MONEY: a directory at <scene>.harness-bak is skipped; the backup is .harness-bak.1 and holds the original (" +
+		       sv.get( "backupPath" ).asString() + ")" );
+	}
+
+	// (c) A case-variant squat (APFS is case-insensitive): never taken for the backup.
+	{
+		const std::string root = fixture( "p1_casesquat" );
+		fs::create_directories( root + "/SCENE.risescene.HARNESS-BAK" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( a, "remove_chunk", rmArgs );
+		JsonValue sv = Tool( a, "save_scene", Args() );
+		const std::string bp = sv.get( "backupPath" ).asString();
+		Check( sv.get( "ok" ).asBool( false ) && sv.get( "backupCreated" ).asBool( false ) && fs::is_regular_file( bp ) &&
+		       Slurp( bp ) == kPreciousScene, "MONEY: a case-variant squat is not taken for the backup (" + bp + ")" );
+	}
+
+	// (d) A stale backup from an earlier session: kept, and THIS session makes its own.
+	{
+		const std::string root = fixture( "p1_stale" );
+		Spit( root + "/scene.RISEscene.harness-bak", "OLDER BACKUP\n" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( a, "remove_chunk", rmArgs );
+		JsonValue sv = Tool( a, "save_scene", Args() );
+		Check( sv.get( "backupCreated" ).asBool( false ) && Slurp( root + "/scene.RISEscene.harness-bak" ) == "OLDER BACKUP\n" &&
+		       Slurp( root + "/scene.RISEscene.harness-bak.1" ) == kPreciousScene,
+		       "MONEY: a stale backup is kept untouched and this session backs up to .harness-bak.1" );
+		// Later saves verify that exact file: replaced behind the session's back -> refused.
+		Tool( a, "insert_chunk", Args( "chunkText", "uniformcolor_painter\n{\n\tname s10_after\n\tcolor 0 0 0\n}\n" ) );
+		fs::remove( root + "/scene.RISEscene.harness-bak.1" );
+		Spit( root + "/scene.RISEscene.harness-bak.1", "SWAPPED\n" );
+		const std::string before = Slurp( root + "/scene.RISEscene" );
+		JsonValue sv2 = Tool( a, "save_scene", Args() );
+		Check( !sv2.get( "ok" ).asBool( true ) && Slurp( root + "/scene.RISEscene" ) == before,
+		       "a later save whose backup is no longer the file it wrote is refused" );
+	}
+
+	// (e) A backup that cannot be written refuses the save.
+#ifndef _WIN32
+	{
+		const std::string root = fixture( "p1_readonly" );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( a, "remove_chunk", rmArgs );
+		fs::permissions( root, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace );
+		JsonValue sv = Tool( a, "save_scene", Args() );
+		fs::permissions( root, fs::perms::owner_all, fs::perm_options::replace );
+		Check( !sv.get( "ok" ).asBool( true ) && sv.get( "message" ).asString().find( "backup" ) != std::string::npos &&
+		       Slurp( root + "/scene.RISEscene" ) == kPreciousScene,
+		       "MONEY: a backup-write failure refuses the save; the scene is untouched (" +
+		       sv.get( "message" ).asString().substr( 0, 120 ) + ")" );
+
+		const std::string root2 = fixture( "p1_alltaken" );
+		fs::create_directories( root2 + "/scene.RISEscene.harness-bak" );
+		for( int n = 1; n <= 32; ++n ) fs::create_directories( root2 + "/scene.RISEscene.harness-bak." + std::to_string( n ) );
+		AgentMcpAdapter a2( LoadHeadless( root2 + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( a2, "remove_chunk", rmArgs );
+		JsonValue sv2 = Tool( a2, "save_scene", Args() );
+		Check( !sv2.get( "ok" ).asBool( true ) && Slurp( root2 + "/scene.RISEscene" ) == kPreciousScene,
+		       "every backup name taken: the save is refused (bounded), the scene untouched" );
+	}
+#endif
+}
+
+//////////////////////////////////////////////////////////////////////
+// 10. Fix round P3-2/P3-3: copyTo re-resolution; path hygiene
+//////////////////////////////////////////////////////////////////////
+
+static void TestCopyRelocationAndHygiene( const std::string& dir, const std::string& outside )
+{
+	std::printf( "=== 10. P3: copyTo relocation, created-path hygiene ===\n" );
+	const std::string root = dir + "/reloc";
+	fs::create_directories( root );
+	// The user's scene carries a RELATIVE cache (baseline).
+	Spit( root + "/scene.RISEscene", std::string( kScene ) + "simulation_cache\n{\n\tname c\n\tcache caches/c\n}\n" );
+	AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	Check( a.Session() != nullptr, "(premise) the relative-cache scene loads" );
+	JsonValue r = Tool( a, "save_scene", Args( "copyTo", "sub/x.RISEscene" ) );
+	Check( !r.get( "ok" ).asBool( true ) && !Exists( root + "/sub" ),
+	       "MONEY: copyTo elsewhere refuses a baseline relative cache whose meaning would change, creating nothing (" +
+	       r.get( "message" ).asString().substr( 0, 160 ) + ")" );
+	r = Tool( a, "save_scene", Args( "copyTo", "beside.RISEscene" ) );
+	Check( r.get( "status" ).asString() == "saved", "copyTo beside the open scene keeps the meaning and saves" );
+
+	// Unit level: a NEW relative cache is judged against the copy's directory.
+	{
+		OutputPathContext ctx;
+		ctx.root = Canon( root );
+		ctx.sceneDirectory = Canon( root );
+		OutputPathCommitVeto veto( ctx, OutputPathKeyCounts() );
+		const RISE::Cst::Document doc = RISE::Cst::ParseToCst(
+			"RISE ASCII SCENE 7\ncloth_simulation\n{\n\tname n\n\tcache caches/n\n}\n" );
+		Check( veto.CheckForSave( doc ).empty() && veto.CheckForSave( doc, Canon( root ) ).empty(),
+		       "a new relative cache saves in place / beside the scene" );
+		Check( !veto.CheckForSave( doc, Canon( root ) + "/sub" ).empty(),
+		       "MONEY: the same value written to root/sub resolves outside <root>/caches and is refused" );
+		OutputPathKeyCounts base;
+		for( const OutputPathValue& v : CollectOutputPathValues( doc ) ) ++base[OutputPathValueKey( v )];
+		OutputPathContext sub = ctx;
+		sub.sceneDirectory = Canon( root ) + "/sub";
+		OutputPathCommitVeto userVeto( sub, base );
+		Check( !userVeto.CheckForSave( doc, Canon( root ) ).empty(),
+		       "a BASELINE relative cache copied to another directory is refused even when it would land in <root>/caches" );
+		const RISE::Cst::Document absDoc = RISE::Cst::ParseToCst(
+			"RISE ASCII SCENE 7\ncloth_simulation\n{\n\tname a\n\tcache " + Canon( root ) + "/caches/a\n}\n" );
+		Check( veto.CheckForSave( absDoc, Canon( root ) + "/sub" ).empty(), "an absolute in-root cache is unaffected by where the copy goes" );
+	}
+
+	// P3-3: nothing is created by a refused call; hidden and output-named components are refused.
+	const struct { const char* path; const char* leftover; const char* what; } bad[] = {
+		{ "newdir/existing_dir_test.RISEscene", nullptr, "" },
+		{ ".git/hooks/x.RISEscene", ".git", "a hidden (.git) component" },
+		{ "sub/.claude/x.RISEscene", "sub", "a hidden component deeper down" },
+		{ "render.png/x.RISEscene", "render.png", "a directory named like a .png output" },
+		{ "a/b.RISEscene/x.RISEscene", "a", "a directory named like a scene" },
+		{ "frames.EXR/x.RISEscene", "frames.EXR", "an output extension, case-insensitively" } };
+	for( const auto& b : bad ) {
+		if( !b.leftover ) continue;
+		JsonValue rr = Tool( a, "save_scene", Args( "copyTo", b.path ) );
+		Check( !rr.get( "ok" ).asBool( true ) && !Exists( root + "/" + b.leftover ),
+		       std::string( "copyTo refused, nothing created: " ) + b.what );
+	}
+	// The leaf check comes BEFORE any directory is made: an existing leaf under a missing-then-made
+	// path cannot exist, but an existing leaf under an existing parent must leave no new directory.
+	fs::create_directories( root + "/keep" );
+	Spit( root + "/keep/taken.RISEscene", "TAKEN\n" );
+	JsonValue rr = Tool( a, "save_scene", Args( "copyTo", "keep/taken.RISEscene" ) );
+	Check( !rr.get( "ok" ).asBool( true ) && Slurp( root + "/keep/taken.RISEscene" ) == "TAKEN\n", "an existing leaf is refused" );
+#ifndef _WIN32
+	::symlink( outside.c_str(), ( root + "/outlink" ).c_str() );
+	rr = Tool( a, "save_scene", Args( "copyTo", "outlink/new1/x.RISEscene" ) );
+	Check( !rr.get( "ok" ).asBool( true ) && !Exists( outside + "/new1" ),
+	       "a symlinked component refuses before any directory is made (nothing created through it)" );
+#endif
+}
+
+//////////////////////////////////////////////////////////////////////
 
 int main()
 {
@@ -720,6 +944,8 @@ int main()
 	TestNewScene( dir );
 	TestRiseMcpNew( dir );
 	TestController( dir );
+	TestBackupRule( dir );
+	TestCopyRelocationAndHygiene( dir, outside );
 
 	std::error_code ec;
 	fs::remove_all( base, ec );

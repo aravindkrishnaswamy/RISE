@@ -152,11 +152,32 @@ namespace RISE
 			//! OpenOwnForReplace minus the ownership test.
 			bool AdoptOwnFile( const std::string& rel, std::string& error );
 
-			//! Doc 92 S10: does `rel` name an existing entry of ANY kind (a
-			//! symlink included, never followed)?  Walks the parent like every
-			//! other operation (so a symlinked or missing parent is an error,
-			//! not "absent").  False + `error` on a walk failure.
-			bool LeafExists( const std::string& rel, bool& exists, std::string& error ) const;
+			//! Doc 92 S10: what sits at `rel` (lstat semantics: a symlink is
+			//! reported, never followed).  A MISSING intermediate directory is
+			//! not an error: `parentMissing` is set (and `exists` false); any
+			//! other walk failure (a symlinked or non-directory component,
+			//! another device) is false + `error`.
+			struct LeafInfo
+			{
+				bool          parentMissing = false;
+				bool          exists        = false;
+				bool          regular       = false;   //!< a regular file
+				std::uint64_t dev = 0, ino = 0, nlink = 0;
+			};
+			bool LeafStat( const std::string& rel, LeafInfo& info, std::string& error ) const;
+
+			//! Doc 92 S10 fix round: create `rel` (its parent must exist) with
+			//! `bytes` ATOMICALLY and exclusively: an O_EXCL|O_NOFOLLOW
+			//! temporary beside it, fsync'd, then published by an EXCLUSIVE
+			//! rename (renameatx_np RENAME_EXCL on macOS, linkat elsewhere), so
+			//! a crash never leaves a partial file at `rel` and an entry
+			//! already there (of any kind, or a case variant on a case-
+			//! insensitive volume) is never replaced: false with `existed`
+			//! set.  On success the new file is recorded as own and its
+			//! (dev, ino) returned.
+			bool CreateNewFileAtomic( const std::string& rel, const std::vector<std::string>& extensions,
+			                          const std::string& bytes, bool& existed,
+			                          std::uint64_t& dev, std::uint64_t& ino, std::string& error );
 
 		private:
 			ProjectRootJail() {}
@@ -166,7 +187,7 @@ namespace RISE
 			//! Walk `components` (all directories) from the root; `create`
 			//! makes missing ones.  Returns the open last directory.
 			bool WalkDirectories_( const std::vector<std::string>& components, bool create,
-			                       JailFd& out, std::string& error ) const;
+			                       JailFd& out, std::string& error, int* failErrno = nullptr ) const;
 			//! Validate `rel`, split it, walk to the parent.
 			bool WalkToParent_( const std::string& rel, JailTarget& out, std::string& error ) const;
 			//! fstatat(leaf, AT_SYMLINK_NOFOLLOW) checks shared by replace/adopt.
@@ -306,7 +327,16 @@ namespace RISE
 			//! is NOT an allowance: a value that reached the head without this
 			//! session's veto (a user edit in the GUI, another session) is not
 			//! written by a harness save; the user saves it themselves.
-			std::string CheckForSave( const RISE::Cst::Document& document ) const;
+			//!
+			//! `writtenSceneDirectory` (fix round, P3-2): the directory of the FILE being written when it
+			//! is not the armed scene's (a copyTo elsewhere).  A scene-directory-relative value (a
+			//! relative simulation `cache`) then resolves somewhere new when the copy is loaded or baked,
+			//! so each such value is judged again as NEW against that directory (inside <root>/caches,
+			//! and a directory that does not exist yet or is empty), and a BASELINE one -- the user's,
+			//! whose meaning would silently change -- is refused outright.  "" or the armed scene
+			//! directory = no re-resolution.
+			std::string CheckForSave( const RISE::Cst::Document& document,
+			                          const std::string& writtenSceneDirectory = std::string() ) const;
 			//! The armed context with the file-output pattern prefix read NOW from the writer's own
 			//! resolver (Rendering/FileRasterizerOutput.h ResolveFileOutputPattern).
 			OutputPathContext ContextNow() const;

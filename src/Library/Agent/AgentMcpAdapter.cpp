@@ -551,7 +551,7 @@ namespace RISE
 				{ "insert_chunks", "Add several chunks in one call, in array order: a referenced chunk must come BEFORE its referrer. Best-effort: a rejected element does not stop the rest. Returns {applied,total,results[]} in insert_chunk's shape; check every element's status. Same rasterizer allowlist as insert_chunk." },
 				{ "insert_material_scaffold", "Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required. The same name reproduces identical chunks. A bad param or a name collision refuses the whole call." },
 				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
-				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session keeps <scene>.harness-bak). copyTo: a NEW .RISEscene path relative to the project root; never overwrites, and the open scene keeps its path and unsaved state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused (see message)." },
+				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session backs it up to <scene>.harness-bak[.N]). copyTo: a NEW .RISEscene path relative to the project root; never overwrites; the open scene keeps its path and dirty state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused." },
 				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch this session to it. Refused while the open scene has unsaved changes unless discardUnsaved:true. The new scene has a new headVersion: re-read before editing. ok:false is a refusal (see message)." },
 				{ "revert_to_revision", "Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted). Use revision numbers reported by renders and edit results. Refuses the current head, a future revision, or one no longer retained (the refusal names the oldest). Branch on `applied`." },
 				{ "insert_geometry_scaffold", "Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals). family, name, size required; aspect required except blended_chain and quadruped." },
@@ -3102,8 +3102,8 @@ namespace RISE
 					props.set( "baseHeadVersion", BaseHeadVersionSchema() );
 					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
 						"Write the scene to disk. With no arguments the open scene is saved in place (the open scene's "
-						"own file is the only file this verb overwrites; the first in-place save of a session keeps the "
-						"previous file as <scene>.harness-bak). With copyTo, the document is written as a NEW file at "
+						"own file is the only file this verb overwrites; the first in-place save of a session first copies "
+						"the previous file to a new <scene>.harness-bak[.N], and refuses if it cannot). With copyTo, the document is written as a NEW file at "
 						"that path relative to the project root, created exclusively (an existing file is never "
 						"overwritten) without changing the open scene's path or unsaved state. The document must carry "
 						"only output locations this session vetted. Returns {ok,status,path,copy,headVersion,"

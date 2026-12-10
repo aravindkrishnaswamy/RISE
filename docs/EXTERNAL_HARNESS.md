@@ -89,14 +89,19 @@ scene path, `--pid <n>` matches the process; with neither, the newest window win
 `--match` do not combine with `--scene`.
 
 **Saving (doc 92 S10).** The project root is the scene's directory, or `--root <dir>` (the scene
-must be inside it); there is never a working-directory default.
+must be inside it); there is never a working-directory default. `--root` WIDENS the jail: every
+directory under it becomes writable to `copyTo` / `new_scene` (new files only) and to the
+`rendered/` / `caches/` output rule. Point it at the project directory, never at your home folder
+or a directory that holds unrelated work.
 
 - `save_scene{}` rewrites the open scene's own file, the only existing file a harness may
-  overwrite. The first in-place save of a session keeps the previous file as
-  `<scene>.harness-bak` (an existing backup is kept, not replaced).
+  overwrite. The first in-place save of a session first copies the previous file to a NEW backup:
+  `<scene>.harness-bak`, or `<scene>.harness-bak.1` ... `.32` when that name is taken (an older
+  backup is never replaced). The save is refused if no backup can be made.
 - `save_scene{copyTo:"variants/gold.RISEscene"}` writes a NEW file at that path relative to the
-  root. No absolute paths, no `..` or `~`, no symlinks below the root, `.RISEscene` only; missing
-  directories are created. It never overwrites anything (a repeated `copyTo` is refused), and the
+  root. No absolute paths, no `..` or `~`, no symlinks below the root, no hidden (`.`) components,
+  no `.harness-bak` in any component, no directory named like an output file, `.RISEscene` only;
+  missing directories are created (only once the call is otherwise accepted). It never overwrites anything (a repeated `copyTo` is refused), and the
   open scene keeps its path and unsaved state.
 - `baseHeadVersion` makes either form answer `status:"conflict"` instead of saving a newer head.
 - A save only writes a document whose output locations (render `pattern`, simulation `cache`,

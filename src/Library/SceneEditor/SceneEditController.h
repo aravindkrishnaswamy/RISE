@@ -1278,6 +1278,10 @@ namespace RISE
 		//! live head is still `*expected` when the snapshot is taken under the parked mutex.  Null
 		//! `expected` is RequestSave(filePath).  The harness's in-place save passes the head version
 		//! whose Document its output-path check judged, so the bytes written are the ones it vetted.
+		//! With `expected`, the save is IN PLACE ONLY: it also refuses (Refused, not a conflict) unless
+		//! `filePath` canonically names the loaded file -- a user Save-As that landed before the
+		//! harness re-attached must not turn the harness's in-place save into a Save-As back to the
+		//! old path (which would skip the external-modification guard and re-root the window).
 		SaveResult RequestSave( const std::string& filePath, const RISE::Cst::CstHeadVersion* expected );
 
 		//! True while disk I/O of RequestSave is in flight (blocks new interactive passes).

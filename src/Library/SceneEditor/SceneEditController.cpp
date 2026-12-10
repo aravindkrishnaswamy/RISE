@@ -11274,6 +11274,30 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath,
 			interruptedPass = true;
 		}
 		mCV.wait( lk, [&]{ return !mRendering.load(); } );
+		// Doc 92 S10 fix round (P3-1): the expected-head form is in-place only -- refuse unless
+		// `filePath` is (canonically) the loaded file, checked under the mutex the identity is
+		// published under.
+		if( expected ) {
+			const auto canonical = []( const std::string& p ) -> std::string {
+				if( p.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path a = std::filesystem::absolute( p, ec );
+				if( ec ) return p;
+				const std::filesystem::path c = std::filesystem::weakly_canonical( a, ec );
+				return ( ec ? a.lexically_normal() : c ).string();
+			};
+			const std::string loaded = mJob.GetCstLoadFileIdentity().filePath;
+			if( loaded.empty() || canonical( loaded ) != canonical( filePath ) ) {
+				if( interruptedPass ) mEditPending.store( true, std::memory_order_release );
+				mCV.notify_one();
+				SaveResult moved;
+				moved.status = SaveResult::Status::Refused;
+				moved.filePath = filePath;
+				moved.errorMessage = "save refused: the window's scene file is now '" + loaded +
+					"', not '" + filePath + "' (saved elsewhere since this save was requested); re-read and retry";
+				return moved;
+			}
+		}
 		// Doc 92 S10: a stale expected head refuses here, under the parked mutex, before mSaving is
 		// claimed -- so the head checked is exactly the head that would have been serialized.
 		if( expected && !( *expected == mJob.GetCstHeadVersion() ) ) {
