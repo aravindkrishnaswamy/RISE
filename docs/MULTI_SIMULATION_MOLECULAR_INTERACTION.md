@@ -179,10 +179,10 @@ compiled and its tests run before the next starts.
 | Item | What | Status |
 |---|---|---|
 | 1a | Lift `RISE_ENABLE_OPENVDB` / `pthread` / `_WIN32` guards off `FireSolver`/`FireRun`; native `grid.v1` frames | **done** |
-| 1b | `FireRunConfig` replaces every `RISE_FIRE_*` `getenv`; retire `FireSolverEnvironmentOptions`; `AbiAndCodeInvariantsTest` ban | not started |
-| 1c | Delete `Process().live` / `Process().applied`; instance-owned `FireProductionSource.cpp:223` statics; synchronous heap-owned `FireStepRunner` | not started |
+| 1b | `FireRunConfig` replaces every `RISE_FIRE_*` `getenv`; retire `FireSolverEnvironmentOptions`; `AbiAndCodeInvariantsTest` ban | **done**: all 72 former variables (71 `RISE_FIRE_*` + `RISE_R271_PROJECTION_TRACE`) travel in an explicit `FireRunConfig`, including the Metal `.mm` sites (their `static const` caches became variant-keyed pipeline caches); the environment apply path and env-derived defaults are retired; tools/research drivers build the config at their own boundary; the ban covers every source extension, aliasing and literal building; bakes byte-identical |
+| 1c | Delete `Process().live` / `Process().applied`; instance-owned `FireProductionSource.cpp:223` statics; synchronous heap-owned `FireStepRunner` | **done**: the singleton is gone; each `FireSolver` owns a heap `FireStepRunner` (config, per-run state, private run directory when the host gives no side-output directory); two solvers run concurrently with frames equal to single-solver runs; in-memory restore tested. The EOS prefix table is a bounded LRU (4 entries, about 4.3 GB) keyed by node count, device, thermochemistry and bounds. Remaining process-wide state is immutable compiled pipelines, the shared CPU pools, `FireProfile` counters and the single-entry `ExactContentHashMemo`s (CPU-only thrash under concurrent solvers; follow-up) |
 | 1d | `FireCPUBackend::ParallelSlices` through the persistent `FireProductionCPUPool` | **done** |
-| 1e | Fire sequence preflight policy stored on `Job` | **done** (the ban on its legacy env read waits for 1b) |
+| 1e | Fire sequence preflight policy stored on `Job` | **done**; the legacy `RISE_FIRE_SEQUENCE_PREFLIGHT` read is removed (decision 3) |
 | 1f | Zero-allocation `PlanProductionTemporalWindowMetadata` and uniform `bool coupled` | not started (defined in decision 1) |
 | — | Modernize `tests/FireSolverTest.cpp` | **done** (Windows); POSIX side not compiled |
 
