@@ -286,6 +286,20 @@ namespace RISE
 		void SetFireSequencePreflightPolicy( FireSequencePreflightPolicy policy ) { m_fireSequencePreflight = policy; }
 		FireSequencePreflightPolicy GetFireSequencePreflightPolicy() const { return m_fireSequencePreflight; }
 
+		//! One step of the monotonic fire render-status aggregation over the
+		//! active media (PrepareFireRenderFidelityMetadata calls it per fire
+		//! medium).  "preview" is absorbing: once any medium is preview, the
+		//! render is preview whatever order the media come in.  A medium may
+		//! claim "predictive" only when predictive was requested, it allows
+		//! predictive and it reports no reason code; a claim that breaks this,
+		//! or any status outside {"preview","predictive"}, sets `invalid` (and
+		//! makes the status preview).  `status` starts empty.
+		static void AggregateFireRenderStatus(
+			const IMedium& medium,
+			bool predictiveRequested,
+			std::string& status,
+			bool& invalid );
+
 	public:
 		//! Snapshot of every parameter each `Set*Rasterizer` accepts.
 		//! Recorded into `rasterizerRegistry` alongside the instance

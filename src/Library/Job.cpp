@@ -15925,6 +15925,27 @@ bool Job::FireRasterizerLastRenderCompleted( const IRasterizer* rasterizer ) con
 	return !state || state->LastRenderCompleted();
 }
 
+void Job::AggregateFireRenderStatus(
+	const IMedium& medium,
+	const bool predictiveRequested,
+	std::string& status,
+	bool& invalid )
+{
+	const char* mediumStatus = medium.GetFireRenderFidelityStatus(predictiveRequested);
+	const bool mediumPreview = mediumStatus && std::strcmp(mediumStatus,"preview") == 0;
+	const bool mediumPredictive = mediumStatus && std::strcmp(mediumStatus,"predictive") == 0;
+	if( mediumPredictive && (!predictiveRequested || !medium.FirePredictiveAllowed() ||
+		medium.GetFireRenderReasonCodeCount(predictiveRequested) != 0u) ) {
+		invalid = true;
+		status = "preview";
+	} else if( !mediumPreview && !mediumPredictive ) {
+		invalid = true;
+		status = "preview";
+	} else if( mediumPreview || status.empty() ) {
+		status = mediumStatus;
+	}
+}
+
 bool Job::PrepareFireRenderFidelityMetadata( const bool publishMetadata )
 
 {
@@ -16351,24 +16372,8 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		} else {
 			recordIds.insert(recordId);
 		}
-		// Monotonic aggregation: "preview" is absorbing, so one preview
-		// medium makes the render preview whatever order the media come in.
-		// A medium may claim "predictive" only when predictive was requested,
-		// it allows predictive, and it reports no reason code.
-		const char* mediumStatus = (*medium)->GetFireRenderFidelityStatus(
-			m_firePredictiveRequested );
-		const bool mediumPreview = mediumStatus && std::strcmp(mediumStatus,"preview") == 0;
-		const bool mediumPredictive = mediumStatus && std::strcmp(mediumStatus,"predictive") == 0;
-		if( mediumPredictive && (!m_firePredictiveRequested ||
-			!(*medium)->FirePredictiveAllowed() ||
-			(*medium)->GetFireRenderReasonCodeCount(m_firePredictiveRequested) != 0u) ) {
-			invalidFidelityMetadata = true;
-			status = "preview";
-		} else if( !mediumPreview && !mediumPredictive ) {
-			invalidFidelityMetadata = true;
-		} else if( mediumPreview || status.empty() ) {
-			status = mediumStatus;
-		}
+		AggregateFireRenderStatus(**medium,m_firePredictiveRequested,status,
+			invalidFidelityMetadata);
 		predictiveAllowed = predictiveAllowed && (*medium)->FirePredictiveAllowed();
 		if( !(*medium)->FireOpticsSupportsWavelengthRange(
 			wavelengthMin,wavelengthMax) ) {
