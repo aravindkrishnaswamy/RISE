@@ -11,6 +11,6 @@ int main(int argc,char** argv){
  if(!std::getenv("RISE_R271_BT_KIND")||!std::getenv("RISE_R271_BT_N")||!std::getenv("RISE_R271_BT_A"))return 1;
  setenv("RISE_R271_WINDOW_S",argv[2],1);
  std::cerr<<"R271_BT_BEGIN kind="<<std::getenv("RISE_R271_BT_KIND")<<" n="<<std::getenv("RISE_R271_BT_N")<<" A="<<std::getenv("RISE_R271_BT_A")
-  <<" U="<<(std::getenv("RISE_R271_BT_U")?std::getenv("RISE_R271_BT_U"):"0")<<" compact="<<FireProductionForceMetalCompactViscousStencil()<<'\n';
+  <<" U="<<(std::getenv("RISE_R271_BT_U")?std::getenv("RISE_R271_BT_U"):"0")<<" compact="<<FireProductionForceMetalCompactViscousStencil(RISE::FireRunConfigFromEnvironment())<<'\n';
  return RunProductionTemporalCapstoneChild(8.0,0.0625,argv[1],false,true);
 }

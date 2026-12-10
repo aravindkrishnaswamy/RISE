@@ -24,7 +24,7 @@ int main(int argc,char** argv){
    std::cerr<<"attempt "<<attempt<<" ok="<<ok<<" commits="<<r.commandCommitCount<<" reads="<<r.terminalStagingCount<<" certified="<<certified<<" actual="<<r.actualMetalAllocationBytes<<" "<<error<<'\n';}
   if(!ok)return 3;
   std::ofstream o(argv[3],std::ios::binary);o.write(reinterpret_cast<const char*>(r.diffusivityM2PerS.data()),r.diffusivityM2PerS.size()*4);
-  std::cout<<"compact="<<FireProductionForceMetalCompactViscousStencil()<<" values="<<r.diffusivityM2PerS.size()<<'\n';return o?0:4;}
+  std::cout<<"compact="<<FireProductionForceMetalCompactViscousStencil(RISE::FireRunConfigFromEnvironment())<<" values="<<r.diffusivityM2PerS.size()<<'\n';return o?0:4;}
  if(mode!="compare"||argc!=5)return 1;
  auto load=[&](const char* p){std::vector<float> v(cells);std::ifstream f(p,std::ios::binary);f.read(reinterpret_cast<char*>(v.data()),cells*4);return v;};
  const auto off=load(argv[3]),on=load(argv[4]);const double dx=q.shape.cellWidthM,Sc=FireSimulationTransportRecord::OpenV1().TurbulentSchmidt();
