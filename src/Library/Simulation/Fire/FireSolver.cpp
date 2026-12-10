@@ -131,18 +131,6 @@ std::string ShortestText(double x)
 	}
 	return buffer;
 }
-bool IsSootClosureOption(const std::string& parameter)
-{
-	return parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
-		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
-		parameter=="soot_self_absorption";
-}
-bool SkipLegacyEnvironmentDefault(const std::string& parameter)
-{
-	return FireSolverOptionKeyedOnlyWhenSet(parameter) ||
-		parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
-		parameter=="soot_ltb_diameter_nm";
-}
 bool VremanZone(const std::string& t)
 {
 	// The two forms FireProductionForceMac.mm accepts, consumed completely.
@@ -198,6 +186,19 @@ constexpr const char* fastModeEnvironment = "RISE_FIRE_FAST_MODE";
 // Not a legacy default: Configure writes it from the parameter and never reads it.
 // (Inside the OpenVDB block, its only user, so a build without OpenVDB has no unused constant.)
 constexpr const char* backendEnvironment = "RISE_FIRE_BACKEND";
+// Soot-closure option helpers: their only callers are in this OpenVDB block too.
+bool IsSootClosureOption(const std::string& parameter)
+{
+	return parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
+		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
+		parameter=="soot_self_absorption";
+}
+bool SkipLegacyEnvironmentDefault(const std::string& parameter)
+{
+	return FireSolverOptionKeyedOnlyWhenSet(parameter) ||
+		parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
+		parameter=="soot_ltb_diameter_nm";
+}
 using namespace RISE::FireRun;
 
 // M8b: the CPU backend's status evidence (docs/SIMULATION_SOLVER_CONTRACT.md section 10).
