@@ -84,6 +84,18 @@ namespace RISE
 		static const unsigned int kRenderJobMaxEdge     = 8192;
 		static const unsigned int kRenderJobMaxSamples  = 16384;
 		static const unsigned int kRenderJobMaxActive   = 4;
+		//! The compute budget (S11 review P2-1): width x height x effective
+		//! samples per pixel (samples, or adaptive_max_samples when larger,
+		//! plus path-guiding training passes, times spectral_samples, times
+		//! the hyperspectral band count).  1920x1080 at 256 spp is ~5.3e8.
+		static const unsigned long long kRenderJobDefaultPixelSamples = 1ull << 30;   //!< 1,073,741,824
+		static const unsigned long long kRenderJobMaxPixelSamples     = 1ull << 34;   //!< 17,179,869,184
+		//! Wall-clock limit per job (from when its worker starts).
+		static const unsigned int kRenderJobDefaultSeconds = 2 * 60 * 60;
+		static const unsigned int kRenderJobMaxSeconds     = 24 * 60 * 60;
+		//! Disk cap of one job directory (refused up front when the estimate
+		//! exceeds it; the job fails when its directory grows past it).
+		static const unsigned long long kRenderJobDefaultMaxBytes = 8ull << 30;
 		//! The preview the result carries: long edge, and an encoded-size
 		//! budget the worker steps down to (never the full image inline).
 		static const unsigned int kRenderJobPreviewEdge     = 512;
@@ -94,11 +106,13 @@ namespace RISE
 			Queued,
 			Running,
 			Cancelling,   //!< cancel requested; the worker is being stopped
+			Delivering,   //!< the worker finished; its output is being copied into the root
 			Finished,     //!< rendered and delivered under <root>/rendered/
 			Failed,
-			Cancelled
+			Cancelled,
+			TimedOut      //!< its wall-clock limit expired; the worker was stopped (terminal)
 		};
-		//! "queued", "running", "cancelling", "finished", "failed", "cancelled".
+		//! "queued", "running", "cancelling", "delivering", "finished", "failed", "cancelled", "timed_out".
 		const char* RenderJobStateName( RenderJobState state );
 		bool RenderJobTerminal( RenderJobState state );
 
@@ -114,6 +128,8 @@ namespace RISE
 			std::string   format;           //!< png (default), exr, hdr, tif
 			unsigned int  width = 0, height = 0;   //!< both 0 = the scene's film
 			unsigned int  samples = 0;             //!< 0 = authored
+			unsigned long long budget = 0;         //!< pixel-sample budget; 0 = kRenderJobDefaultPixelSamples
+			unsigned int  timeLimitSeconds = 0;    //!< 0 = kRenderJobDefaultSeconds
 			std::uint64_t snapshotUuid = 0, snapshotRevision = 0;
 		};
 
@@ -142,6 +158,9 @@ namespace RISE
 			std::string    error;
 			std::uint64_t  pid = 0;
 			std::string    log;                   //!< the worker log's last line (failed jobs)
+			unsigned long long pixelSamples = 0;  //!< the budgeted cost (width x height x effective spp)
+			unsigned int   timeLimitSeconds = 0;  //!< the wall-clock limit
+			std::vector<std::string> clamped;     //!< cost knobs the snapshot clamped
 		};
 
 		struct RenderJobManagerSettings
@@ -154,6 +173,7 @@ namespace RISE
 			unsigned int pollMilliseconds = 100;   //!< monitor cadence (>= 20)
 			unsigned int maxActive = kRenderJobMaxActive;
 			unsigned int killGraceMilliseconds = 1500;   //!< SIGINT, then SIGKILL after this
+			unsigned long long maxJobBytes = kRenderJobDefaultMaxBytes;   //!< disk cap per job directory
 		};
 
 		//! The snapshot rewrite (pure; RenderJobManager::Start runs it).
@@ -164,11 +184,18 @@ namespace RISE
 			std::string  jobDirectory;     //!< ABSOLUTE: every rewritten value must land inside it
 			std::string  format;           //!< png, exr, hdr, tif
 			unsigned int width = 0, height = 0, samples = 0;
+			unsigned long long budget = 0;   //!< 0 = kRenderJobDefaultPixelSamples
 		};
 		struct RenderJobRewriteReport
 		{
 			unsigned int width = 0, height = 0;   //!< effective film dims
 			bool         samplesApplied = false;
+			unsigned int samples = 0;                  //!< the largest per-rasterizer samples per pixel
+			unsigned long long effectiveSamples = 0;   //!< per pixel, counting adaptive / training / spectral / bands
+			unsigned long long pixelSamples = 0;       //!< width x height x effectiveSamples
+			unsigned long long bands = 0;              //!< hyperspectral wavelengths (0 = none)
+			unsigned long long estimatedBytes = 0;     //!< output size estimate
+			std::vector<std::string> clamped;          //!< "keyword.param->max" per clamped knob
 			std::vector<std::string> rewritten;   //!< "keyword.param" per rewritten value
 		};
 		//! Rewrite `text` for a job (see the file header).  False with `error`
@@ -239,7 +266,7 @@ namespace RISE
 			void Tick_( Lock& lock );
 			bool StartWorker_( Entry& e, std::string& error );
 			void Finish_( Entry& e, bool haveExit, int exitCode );
-			void Deliver_( Entry& e );
+			void DeliverPending_( Lock& lock );   //!< copies finished outputs into their roots, UNLOCKED
 			void ReadStatus_( Entry& e );
 			void Remove_( Entry& e );
 			bool CancelLocked_( Entry& e );

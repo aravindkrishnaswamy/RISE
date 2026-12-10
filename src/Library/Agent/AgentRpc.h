@@ -204,6 +204,10 @@ namespace RISE
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
 			std::size_t                    mDocumentGuardBytes = 0;
 			std::size_t                    mSkillGuardBytes    = 0;
+			//! Doc 92 S11 review P2-2: who this dispatcher's session is to the
+			//! render-job manager when the session has no label (unique per
+			//! dispatcher; a labelled session uses its label).
+			std::string                    mRequesterId;
 		};
 	}
 }

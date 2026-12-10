@@ -23,6 +23,7 @@
 #include "SchemaGen.h"
 
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
@@ -1517,6 +1518,8 @@ namespace RISE
 			: mSession( std::move( session ) )
 			, mAutonomy( autonomy )
 		{
+			static std::atomic<unsigned long long> nextRequester{ 1 };
+			mRequesterId = "session-" + std::to_string( nextRequester.fetch_add( 1 ) );
 		}
 
 		AgentRpcDispatcher::~AgentRpcDispatcher()
@@ -6219,6 +6222,12 @@ namespace RISE
 						return MakeError( idValue, kInvalidParams,
 							"refused: " + m + " is available to the document owner's session only" );
 					RenderJobManager& jobs = RenderJobManager::Instance();
+					// S11 review P2-2: a session sees, waits on and cancels only the
+					// jobs it started -- except the in-app session (an unarmed
+					// Owner: no external class is ever unarmed), which sees all.
+					const std::string requester = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
+					const bool seesAll = s->Authority() == AgentAuthority::Owner && !s->OutputPathContainmentArmed();
+					auto mine = [&]( const RenderJobInfo& j ) { return seesAll || j.requester == requester; };
 					auto refuse = [&]( const std::string& message ) {
 						JsonValue r = JsonValue::MakeObject();
 						r.set( "ok", JsonValue::MakeBool( false ) );
@@ -6235,8 +6244,15 @@ namespace RISE
 						o.set( "elapsedSeconds", JsonValue::MakeNumber( j.elapsedSeconds ) );
 						o.set( "width", JsonValue::MakeNumber( j.width ) );
 						o.set( "height", JsonValue::MakeNumber( j.height ) );
-						o.set( "samples", j.samples ? JsonValue::MakeNumber( j.samples ) : JsonValue::MakeString( "authored" ) );
+						o.set( "samples", JsonValue::MakeNumber( j.samples ) );
 						o.set( "samplesApplied", JsonValue::MakeBool( j.samplesApplied ) );
+						o.set( "pixelSamples", JsonValue::MakeNumber( static_cast<double>( j.pixelSamples ) ) );
+						o.set( "timeLimitSeconds", JsonValue::MakeNumber( j.timeLimitSeconds ) );
+						if( !j.clamped.empty() ) {
+							JsonValue cl = JsonValue::MakeArray();
+							for( const std::string& c : j.clamped ) cl.push_back( JsonValue::MakeString( c ) );
+							o.set( "clamped", cl );
+						}
 						o.set( "format", JsonValue::MakeString( j.format ) );
 						RISE::Cst::CstHeadVersion hv;
 						hv.uuid = j.snapshotUuid;
@@ -6298,6 +6314,18 @@ namespace RISE
 						if( ( width == 0 ) != ( height == 0 ) )
 							return MakeError( idValue, kInvalidParams, "Invalid params: give both 'width' and 'height', or neither" );
 						RenderJobRequest req;
+						for( const char* f : { "pixelSampleBudget", "timeLimitSeconds" } ) {
+							const JsonValue* v = params.find( f );
+							if( !v || v->isNull() ) continue;
+							const bool isBudget = std::string( f ) == "pixelSampleBudget";
+							const double hi = isBudget ? static_cast<double>( kRenderJobMaxPixelSamples ) : static_cast<double>( kRenderJobMaxSeconds );
+							if( !v->isNumber() || !RISE::IsFiniteDouble( v->asNumber() ) || v->asNumber() != std::floor( v->asNumber() ) ||
+							    v->asNumber() < 1 || v->asNumber() > hi )
+								return MakeError( idValue, kInvalidParams, std::string( "Invalid params: '" ) + f + "' must be an integer in [1," +
+									( isBudget ? std::to_string( kRenderJobMaxPixelSamples ) : std::to_string( kRenderJobMaxSeconds ) ) + "]" );
+							if( isBudget ) req.budget = static_cast<unsigned long long>( v->asNumber() );
+							else req.timeLimitSeconds = static_cast<unsigned int>( v->asNumber() );
+						}
 						for( const char* f : { "format", "output" } ) {
 							const JsonValue* v = params.find( f );
 							if( !v || v->isNull() ) continue;
@@ -6308,7 +6336,7 @@ namespace RISE
 						req.height = height;
 						req.samples = samples;
 						req.projectRoot = s->ProjectRoot();
-						req.requester = s->SessionLabel().empty() ? std::string( "headless" ) : s->SessionLabel();
+						req.requester = requester;
 						if( req.projectRoot.empty() )
 							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );
 						// Jobs only play simulations back: refuse while any is incomplete.
@@ -6347,13 +6375,14 @@ namespace RISE
 						JsonValue r = JsonValue::MakeObject();
 						if( present ) {
 							RenderJobInfo j;
-							const bool found = jobs.Job( id, j );
+							const bool found = jobs.Job( id, j ) && mine( j );
 							r.set( "found", JsonValue::MakeBool( found ) );
 							if( found ) jobJson( j, true, r );
 							return MakeSuccess( idValue, r );
 						}
 						JsonValue list = JsonValue::MakeArray();
 						for( const RenderJobInfo& j : jobs.Jobs() ) {
+							if( !mine( j ) ) continue;
 							JsonValue one = JsonValue::MakeObject();
 							jobJson( j, false, one );
 							list.push_back( one.get( "job" ) );
@@ -6368,8 +6397,9 @@ namespace RISE
 						if( ParseClampedUInt( params, "timeoutMs", 0, mWaitCapMs, timeoutMs, err ) < 0 )
 							return MakeError( idValue, kInvalidParams, err );
 						RenderJobInfo j;
-						const bool completed = jobs.Wait( id, timeoutMs, j );
-						const bool found = jobs.Job( id, j );
+						const bool visible = jobs.Job( id, j ) && mine( j );
+						const bool completed = visible && jobs.Wait( id, timeoutMs, j );
+						const bool found = visible && jobs.Job( id, j );
 						JsonValue r = JsonValue::MakeObject();
 						r.set( "completed", JsonValue::MakeBool( completed ) );
 						r.set( "found", JsonValue::MakeBool( found ) );
@@ -6379,10 +6409,11 @@ namespace RISE
 					// render_job_cancel
 					std::string id, err;
 					if( parseJobId( true, id, err ) < 0 ) return MakeError( idValue, kInvalidParams, err );
-					std::string error;
-					const bool cancelled = jobs.Cancel( id, error );
+					std::string error = "no render job " + id + " of this session";
 					RenderJobInfo j;
-					const bool found = jobs.Job( id, j );
+					const bool visible = jobs.Job( id, j ) && mine( j );
+					const bool cancelled = visible && jobs.Cancel( id, error );
+					const bool found = visible && jobs.Job( id, j );
 					JsonValue r = JsonValue::MakeObject();
 					r.set( "cancelled", JsonValue::MakeBool( cancelled ) );
 					r.set( "found", JsonValue::MakeBool( found ) );

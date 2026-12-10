@@ -9,7 +9,9 @@ Starts a production render of a SNAPSHOT of the current head in a separate `rise
 
 The result is delivered under the project root's `rendered/` folder: `rendered/<scene>-<jobId>.<ext>` by default, or the name given in `output`. A scene with denoising on also gets `<name>_denoised.<ext>`. A file is never overwritten: an existing target refuses the start, and one that appears while the job runs fails the delivery.
 
-Refusals (`ok:false` with a `message`): an untitled scene (no project root: save it first); a simulation that is not completely baked (`sim_bake` it and wait); four jobs already queued or running; an `output` outside `rendered/`, or whose extension contradicts `format`. One job per scene runs at a time; later ones queue.
+Refusals (`ok:false` with a `message`): an untitled scene (no project root: save it first); a simulation that is not completely baked (`sim_bake` it and wait); four jobs already queued or running; an `output` outside `rendered/`, or whose extension contradicts `format`; a job over its compute budget (below). One job per scene runs at a time; later ones queue.
+
+Cost is bounded. The budget is width x height x effective samples per pixel, where the effective count is the larger of `samples` and `adaptive_max_samples`, plus path-guiding training passes, times `spectral_samples`, times the hyperspectral band count. The default budget is 2^30 (1,073,741,824; 1920x1080 at 256 spp is about 5.3e8), and `pixelSampleBudget` raises it up to 2^34. A scene whose own samples exceed 16384 must pass `samples`. Other cost knobs in the snapshot are clamped (training iterations 16, training spp 64, spectral samples 64, photon counts 1e7, MLT chains 65536, ...) and listed in `job.clamped`; a rasterizer whose samples cannot be read refuses the job. Each job has a wall-clock limit (`timeLimitSeconds`, default 7200, max 86400): past it the worker is stopped and the job ends `timed_out`. A job whose private directory grows past the disk cap fails.
 
 Every output location the scene itself names (`file_rasterizeroutput` patterns, hyperspectral prefixes) is redirected into the job's private directory, so a job only ever writes the delivered file(s) under `rendered/`. EXR and HDR jobs are written linear (`Rec709RGB_Linear`).
 
@@ -19,6 +21,8 @@ Every output location the scene itself names (`file_rasterizeroutput` patterns, 
 - `samples` (number): samples per pixel, [1, 16384]; omit for the scene's own count. `job.samplesApplied` says whether a rasterizer took it.
 - `format` (string): `png` (default), `exr`, `hdr` or `tif`.
 - `output` (string): a new file under `rendered/`, e.g. `final.exr` or `rendered/shots/a.png`.
+- `pixelSampleBudget` (number): the cost cap above, [1, 2^34]; default 2^30.
+- `timeLimitSeconds` (number): the wall-clock limit, [1, 86400]; default 7200.
 
 ## Example
 

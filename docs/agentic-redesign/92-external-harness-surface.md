@@ -1135,10 +1135,41 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     The worker also reports `meanLinear`, which is how the parity check reads the job.
   - **No optional camera** in v1 (set the active camera with an edit first). **No GUI change:**
     GuiReview hides all four verbs, and the activity list with "Reveal" is S9's.
+  - **Review fix round (2026-12-10).**
+    - **Compute is bounded (P2-1).** Pixel-sample budget = width x height x effective spp, where
+      effective = max(samples, `adaptive_max_samples`) + path-guiding iterations x
+      `pathguiding_spp` (when on), times `spectral_samples`, times the hyperspectral band count;
+      the maximum over the scene's rasterizers. Default 2^30 (1,073,741,824), `pixelSampleBudget`
+      up to 2^34; over it is refused. Every rasterizer the registry defines maps to its spp
+      parameter (`samples`, hyperspectral `samples_per_pixel`, MLT `mutations_per_pixel`); a
+      rasterizer the table does not know, a non-numeric spp, an authored spp over 16384 with
+      `samples` omitted, or no rendering rasterizer refuses the job (an absent spp counts at the
+      descriptor default). Clamped in the snapshot (listed in `job.clamped`):
+      `adaptive_max_samples`/`progressive_samples_per_pass` 16384, `pathguiding_iterations` /
+      `pathguiding_warmup_iterations` / `optimal_mis_training_iterations` 16, `pathguiding_spp` 64,
+      `pathguiding_complete_path_strategy_samples` 16, `lum_samples` 64, `spectral_samples` 64,
+      `num_wavelengths` 256, `sms_max_iterations` 200, `sms_photon_count` 1e7, MLT
+      `bootstrap_samples` 1e7 and `chains` 65536, photon-map `num` 1e7; a hyperspectral sweep over
+      1024 bands is refused. Wall clock: `timeLimitSeconds` (default 7200, max 86400) from the
+      worker's start; on expiry the manager stops it and the job ends `timed_out`. Disk: a job
+      whose estimate (bands x 4 B, else 2 x 16 B, per pixel) exceeds the cap (default 8 GiB,
+      `RenderJobManagerSettings::maxJobBytes`) is refused, and one whose directory grows past it
+      (checked each second and before delivery) fails.
+    - **Jobs are scoped (P2-2).** status, wait and cancel see only the jobs whose requester is the
+      calling session (its label, else a per-dispatcher `session-<n>`); another session's id answers
+      `found:false`. The in-app session (Owner and unarmed: no external class is ever unarmed)
+      sees all.
+    - **Process groups (P3).** Cancel (SIGINT then SIGKILL), the timeout, the disk cap and app quit
+      signal the worker's process group, and the group is swept with SIGKILL after the leader is
+      reaped; the owner watchdog sends SIGTERM to its group before it exits.
+    - **Delivery runs without the manager's lock** (state `delivering`, not cancellable), and
+      `Start`'s directory setup and rewrite run unlocked (admission is re-checked before queueing).
+    - The `cache` exemption also requires the chunk to be a simulation producer
+      (`ChunkCategory::Simulation`). Stale job dirs are swept when a manager is constructed too.
   - **Budget:** the compact (external) classes now shorten the posture refusal notes to
     `[REFUSED: read-only session] ` / `[REFUSED at propose autonomy] ` (the refusal a call returns
     still names the posture and the relaunch flag; InProcess text is unchanged). Headless/Read is
-    48,652 B with the four new tools (was 49,181 B without them).
+    48,840 B with the four new tools after the fix round (was 49,181 B without them).
 
 ### S12 — `docs/EXTERNAL_HARNESS.md` and the smoke matrix
 

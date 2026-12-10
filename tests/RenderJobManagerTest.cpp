@@ -33,6 +33,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Agent/RenderJobManager.h"
+#include "../src/Library/Parsers/ChunkParserRegistry.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
 #include "../src/Library/Agent/Json.h"
@@ -58,8 +59,11 @@
 #include <vector>
 
 #include <signal.h>
+#include <spawn.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+extern char** environ;
 
 using namespace RISE;
 using namespace RISE::Agent;
@@ -122,6 +126,16 @@ static bool PsShowsNothing( std::uint64_t pid )
 }
 
 static fs::path g_self, g_scratch, g_jobs;
+
+static std::uint64_t ReadChildPid( const fs::path& f )
+{
+	for( int i = 0; i < 200; ++i ) {
+		const std::string s = Slurp( f );
+		if( !s.empty() && s.back() == '\n' ) return std::strtoull( s.c_str(), nullptr, 10 );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+	}
+	return 0;
+}
 static std::string g_shapes;   // scenes/Tests/Geometry/shapes.RISEscene
 
 //! A fresh project directory holding shapes.RISEscene.
@@ -146,6 +160,7 @@ static RenderJobRequest MakeRequest( const fs::path& proj, unsigned w = 64, unsi
 	r.width = w;
 	r.height = h;
 	r.samples = spp;
+	r.budget = kRenderJobMaxPixelSamples;   // the long fixtures (512^2 x 16384 spp) exceed the default
 	return r;
 }
 
@@ -454,6 +469,7 @@ static void TestCancelAndOrphans()
 		rw.checkpointBase = ( dir / "ckpt" / "render" ).string();
 		rw.format = "png";
 		rw.width = 512; rw.height = 512; rw.samples = 16384;
+		rw.budget = kRenderJobMaxPixelSamples;
 		std::string snap, error;
 		RenderJobRewriteReport report;
 		Check( RewriteRenderJobSnapshot( g_shapes, rw, snap, report, error ), "owner-death fixture rewrites", error );
@@ -466,8 +482,11 @@ static void TestCancelAndOrphans()
 			"\",\"sceneFile\":\"\",\"sceneDirectory\":\"" + proj.string() + "\",\"ownerPid\":\"" + std::to_string( owner ) +
 			"\",\"ownerStamp\":\"" + std::to_string( stamp ) + "\"}" );
 		std::uint64_t worker = 0;
-		Check( Simulation::SpawnDetachedProcess( { g_self.string(), "--render-job-worker", ( dir / "job.json" ).string() },
-			dir / "worker.log", worker, error ), "spawn a worker owned by it", error );
+		const fs::path childFile = g_scratch / "child_ownerdeath.pid";
+		::setenv( "RJ_CHILD_PID_FILE", childFile.c_str(), 1 );
+		Check( Simulation::SpawnDetachedProcess( { g_self.string(), "--render-job-worker-child", ( dir / "job.json" ).string() },
+			dir / "worker.log", worker, error ), "spawn a worker (with a helper child) owned by it", error );
+		::unsetenv( "RJ_CHILD_PID_FILE" );
 		int code = -1;
 		bool notChild = false;
 		for( int i = 0; i < 300 && !Simulation::ReapChildProcess( owner, code, notChild ); ++i )
@@ -481,8 +500,11 @@ static void TestCancelAndOrphans()
 		}
 		Check( reaped && wcode == 3, "the worker exits (code 3) once its owner is gone", std::to_string( wcode ) );
 		Check( PsShowsNothing( worker ), "no orphan worker remains" );
-		RenderJobManager sweeper( Settings() );
-		Check( sweeper.SweepStaleDirectories() >= 1 && !fs::exists( dir ), "a dead owner's directory is swept" );
+		const std::uint64_t child = ReadChildPid( childFile );
+		Check( child != 0 && WaitGone( child, 3000 ) && PsShowsNothing( child ), "the worker's helper child died with it (process group)",
+		       std::to_string( child ) );
+		RenderJobManager sweeper( Settings() );   // construction (startup) sweeps
+		Check( !fs::exists( dir ), "a dead owner's directory is swept when a manager starts" );
 	}
 }
 
@@ -718,9 +740,10 @@ static void TestThroughAdapter()
 		args.set( "width", JsonValue::MakeNumber( 512 ) );
 		args.set( "height", JsonValue::MakeNumber( 512 ) );
 		args.set( "samples", JsonValue::MakeNumber( 16384 ) );
+		args.set( "pixelSampleBudget", JsonValue::MakeNumber( static_cast<double>( kRenderJobMaxPixelSamples ) ) );
 		const JsonValue st = TextResult( Call( a, "render_job_start", args ) );
 		const std::string id = st.get( "jobId" ).asString();
-		Check( st.get( "ok" ).asBool(), "a long job starts over MCP" );
+		Check( st.get( "ok" ).asBool(), "a long job starts over MCP", JsonSerialize( st ) );
 		JsonValue w = Obj();
 		w.set( "jobId", JsonValue::MakeString( id ) );
 		w.set( "timeoutMs", JsonValue::MakeNumber( 60000 ) );
@@ -797,9 +820,279 @@ static void TestThroughAdapter()
 	}
 }
 
+//------------------------------------------------------------------
+// 7. The compute budget (S11 review P2-1).
+//------------------------------------------------------------------
+static RenderJobRewrite BudgetRewrite( unsigned w, unsigned h, unsigned spp )
+{
+	const std::string job = ( g_scratch / "budgetjob" ).string();
+	RenderJobRewrite rw;
+	rw.jobDirectory = job;
+	rw.outputBase = job + "/out/render";
+	rw.checkpointBase = job + "/ckpt/render";
+	rw.format = "png";
+	rw.width = w;
+	rw.height = h;
+	rw.samples = spp;
+	return rw;
+}
+
+static std::string SceneWith( const std::string& rasterizer )
+{
+	return "RISE ASCII SCENE 7\n" + rasterizer +
+		"film\n{\n\twidth 320\n\theight 200\n}\npinhole_camera\n{\n\tlocation 0 0 5\n\tlookat 0 0 0\n}\n";
+}
+
+static void TestBudget()
+{
+	std::printf( "[7] the compute budget: samples, cost knobs, unknown spp, pixel-sample total\n" );
+	std::string out, error;
+	RenderJobRewriteReport r;
+	// An authored huge `samples`, with `samples` omitted: refused.
+	const std::string huge = SceneWith( "pathtracing_pel_rasterizer\n{\n\tsamples 4000000000\n}\n" );
+	Check( !RewriteRenderJobSnapshot( huge, BudgetRewrite( 0, 0, 0 ), out, r, error ) && error.find( "pass `samples`" ) != std::string::npos,
+	       "an authored samples 4000000000 with samples omitted is refused", error );
+	Check( RewriteRenderJobSnapshot( huge, BudgetRewrite( 0, 0, 64 ), out, r, error ) && out.find( "4000000000" ) == std::string::npos &&
+	       r.samples == 64 && r.pixelSamples == 320ull * 200 * 64, "passing samples overrides it", error );
+	// The descriptor default counts when samples are absent (pathtracing: 32).
+	Check( RewriteRenderJobSnapshot( SceneWith( "pathtracing_pel_rasterizer\n{\n}\n" ), BudgetRewrite( 0, 0, 0 ), out, r, error ) &&
+	       r.samples == 32, "absent samples count at the descriptor default", std::to_string( r.samples ) );
+	// adaptive_max_samples clamped, and it enters the budget.
+	{
+		const std::string adaptive = SceneWith( "pathtracing_pel_rasterizer\n{\n\tsamples 16\n\tadaptive_max_samples 99999999\n}\n" );
+		const bool ok = RewriteRenderJobSnapshot( adaptive, BudgetRewrite( 0, 0, 0 ), out, r, error );
+		Check( ok && out.find( "adaptive_max_samples " + std::to_string( kRenderJobMaxSamples ) ) != std::string::npos &&
+		       out.find( "99999999" ) == std::string::npos, "adaptive_max_samples is clamped to the job maximum", error );
+		Check( r.effectiveSamples == kRenderJobMaxSamples && !r.clamped.empty(), "the adaptive ceiling is what the budget counts",
+		       std::to_string( r.effectiveSamples ) );
+	}
+	// Training, spectral, SMS and photon knobs are clamped.
+	{
+		const std::string knobs = "RISE ASCII SCENE 7\n"
+			"caustic_pel_photonmap\n{\n\tnum 999999999\n}\n"
+			"bdpt_spectral_rasterizer\n{\n\tsamples 4\n\tpathguiding TRUE\n\tpathguiding_iterations 1000\n\tpathguiding_spp 1000\n"
+			"\tspectral_samples 1000\n\tnum_wavelengths 100000\n\tprogressive_samples_per_pass 999999\n}\n"
+			"pathtracing_pel_rasterizer\n{\n\tsamples 4\n\tsms_photon_count 999999999\n}\n"
+			"film\n{\n\twidth 64\n\theight 64\n}\n";
+		const bool ok = RewriteRenderJobSnapshot( knobs, BudgetRewrite( 0, 0, 0 ), out, r, error );
+		Check( ok, "a scene with every knob over its ceiling still rewrites (clamped)", error );
+		for( const char* c : { "num 10000000", "pathguiding_iterations 16", "pathguiding_spp 64", "spectral_samples 64",
+		                       "num_wavelengths 256", "sms_photon_count 10000000", "progressive_samples_per_pass 16384" } )
+			Check( out.find( c ) != std::string::npos, std::string( "clamped: " ) + c );
+		Check( r.effectiveSamples == ( 4ull + 16 * 64 ) * 64, "training passes and spectral samples enter the budget",
+		       std::to_string( r.effectiveSamples ) );
+	}
+	// MLT is bounded through mutations_per_pixel.
+	Check( RewriteRenderJobSnapshot( SceneWith( "mlt_rasterizer\n{\n\tmutations_per_pixel 999999\n\tchains 99999999\n}\n" ),
+	                                 BudgetRewrite( 0, 0, 8 ), out, r, error ) &&
+	       out.find( "mutations_per_pixel 8" ) != std::string::npos && out.find( "chains 65536" ) != std::string::npos,
+	       "MLT: samples set mutations_per_pixel, chains clamped", error );
+	// A rasterizer whose spp cannot be read is refused.
+	Check( !RewriteRenderJobSnapshot( SceneWith( "pathtracing_pel_rasterizer\n{\n\tsamples lots\n}\n" ), BudgetRewrite( 0, 0, 0 ), out, r, error ) &&
+	       error.find( "cannot be bounded" ) != std::string::npos, "a rasterizer whose samples cannot be read is refused", error );
+	Check( !RewriteRenderJobSnapshot( SceneWith( "light_rr_threshold\n{\n\tthreshold 0.1\n}\n" ), BudgetRewrite( 0, 0, 4 ), out, r, error ),
+	       "a scene with no rendering rasterizer is refused", error );
+	// Every rasterizer the registry knows is bounded (a new one with no entry
+	// in the job's table would be refused: this pins the table to the registry).
+	{
+		unsigned int rasterizers = 0;
+		for( const RISE::ChunkParserEntry& e : RISE::CreateAllChunkParsers() ) {
+			if( !e.parser || e.parser->Describe().category != ChunkCategory::Rasterizer || e.keyword == "light_rr_threshold" ) continue;
+			++rasterizers;
+			const bool ok = RewriteRenderJobSnapshot( SceneWith( e.keyword + "\n{\n}\n" ), BudgetRewrite( 0, 0, 4 ), out, r, error );
+			Check( ok && r.samplesApplied, "rasterizer `" + e.keyword + "` is bounded by the job", error );
+		}
+		Check( rasterizers >= 13, "the registry sweep saw every rasterizer", std::to_string( rasterizers ) );
+	}
+	// The pixel-sample total.
+	{
+		const std::string pt = SceneWith( "pathtracing_pel_rasterizer\n{\n\tsamples 4\n}\n" );
+		Check( !RewriteRenderJobSnapshot( pt, BudgetRewrite( 8192, 8192, 64 ), out, r, error ) &&
+		       error.find( "budget" ) != std::string::npos, "8192x8192 at 64 spp is over the default budget", error );
+		RenderJobRewrite big = BudgetRewrite( 8192, 8192, 64 );
+		big.budget = kRenderJobMaxPixelSamples;
+		Check( RewriteRenderJobSnapshot( pt, big, out, r, error ), "and allowed with a larger budget", error );
+		big.budget = kRenderJobMaxPixelSamples + 1;
+		Check( !RewriteRenderJobSnapshot( pt, big, out, r, error ), "a budget over the maximum is refused" );
+		Check( RewriteRenderJobSnapshot( pt, BudgetRewrite( 1920, 1080, 256 ), out, r, error ) && r.pixelSamples == 1920ull * 1080 * 256,
+		       "1920x1080 at 256 spp fits the default budget", error );
+	}
+	// The hyperspectral band count.
+	{
+		const std::string hs = SceneWith( "hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix /x/hs\n\tlambda_begin 400\n\tlambda_end 700\n\tlambda_step 0.1\n}\n" );
+		Check( !RewriteRenderJobSnapshot( hs, BudgetRewrite( 64, 64, 4 ), out, r, error ) && error.find( "1024" ) != std::string::npos,
+		       "a 3001-band hyperspectral sweep is refused", error );
+		const std::string ok = SceneWith( "hyperspectral_radiometric_rasterizer\n{\n\toutput_prefix /x/hs\n}\n" );
+		Check( RewriteRenderJobSnapshot( ok, BudgetRewrite( 64, 64, 4 ), out, r, error ) && r.bands == 31 &&
+		       r.effectiveSamples == 4 * 31 && r.estimatedBytes == 64ull * 64 * 31 * 4,
+		       "the default 400-700/10 sweep is 31 bands, counted in the budget and the disk estimate", error );
+	}
+	// Through the manager: the authored-huge scene is refused at start.
+	{
+		RenderJobManager m( Settings() );
+		const fs::path proj = MakeProject( "hugespp", Replace( g_shapes, "samples\t\t\t\t4", "samples\t\t\t\t4000000000" ) );
+		RenderJobRequest req = MakeRequest( proj, 64, 64, 0 );
+		req.budget = 0;
+		std::string id;
+		Check( Slurp( proj / "shapes.RISEscene" ).find( "4000000000" ) != std::string::npos, "fixture: the scene authors 4e9 samples" );
+		Check( !m.Start( req, id, error ) && error.find( "samples" ) != std::string::npos, "Start refuses it with samples omitted", error );
+		req.samples = 4;
+		RenderJobInfo j;
+		Check( m.Start( req, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Finished && j.samples == 4,
+		       "and runs it with samples passed", error + j.error );
+	}
+}
+
+//------------------------------------------------------------------
+// 8. Wall-clock limit, disk cap, process groups (P2-1, P3-1).
+//------------------------------------------------------------------
+static void TestLimitsAndProcessGroup()
+{
+	std::printf( "[8] wall-clock limit (timed_out), disk cap, process-group kill\n" );
+	const fs::path proj = MakeProject( "limits" );
+	{
+		RenderJobManager m( Settings() );
+		RenderJobRequest req = MakeRequest( proj, 512, 512, 16384 );
+		req.timeLimitSeconds = 1;
+		std::string id, error;
+		Check( m.Start( req, id, error ), "a long job with a 1 s limit starts", error );
+		RenderJobInfo j;
+		Check( m.Wait( id, 15000, j ) && j.state == RenderJobState::TimedOut && std::string( RenderJobStateName( j.state ) ) == "timed_out",
+		       "the limit expires: the job ends timed_out", RenderJobStateName( j.state ) );
+		Check( j.error.find( "wall-clock" ) != std::string::npos && j.timeLimitSeconds == 1, "and says why", j.error );
+		Check( WaitGone( j.pid, 3000 ) && !fs::exists( g_jobs / id ), "its worker and directory are gone" );
+		req.timeLimitSeconds = kRenderJobMaxSeconds + 1;
+		Check( !m.Start( req, id, error ), "a limit over the maximum is refused" );
+	}
+	{
+		RenderJobManagerSettings s = Settings();
+		s.maxJobBytes = 2000;
+		RenderJobManager m( s );
+		std::string id, error;
+		Check( !m.Start( MakeRequest( proj ), id, error ) && error.find( "disk cap" ) != std::string::npos,
+		       "an estimate over the disk cap refuses the start", error );
+	}
+	{
+		RenderJobManagerSettings s = Settings( 2500 );
+		s.maxJobBytes = 256 * 1024;
+		RenderJobManager m( s );
+		std::string id, error;
+		Check( m.Start( MakeRequest( proj ), id, error ), "a small job starts under a 256 KiB cap", error );
+		Spit( g_jobs / id / "out" / "filler.bin", std::string( 300 * 1024, 'x' ) );
+		RenderJobInfo j;
+		Check( m.Wait( id, 15000, j ) && j.state == RenderJobState::Failed && j.error.find( "disk cap" ) != std::string::npos,
+		       "a job directory that grows past the cap fails the job", j.error );
+		Check( WaitGone( j.pid, 3000 ), "and stops its worker" );
+	}
+	// Cancel and app quit take the worker's helper children too.
+	{
+		RenderJobManagerSettings s = Settings();
+		s.workerCommand = { g_self.string(), "--render-job-worker-child" };
+		const fs::path childFile = g_scratch / "child_cancel.pid";
+		::setenv( "RJ_CHILD_PID_FILE", childFile.c_str(), 1 );
+		std::uint64_t child = 0, worker = 0;
+		{
+			RenderJobManager m( s );
+			std::string id, error;
+			Check( m.Start( MakeRequest( proj, 512, 512, 16384 ), id, error ), "a worker with a helper child starts", error );
+			RenderJobInfo j;
+			Check( WaitRunning( m, id, j ), "running" );
+			child = ReadChildPid( childFile );
+			Check( child != 0 && !ProcessGone( child ), "its helper child runs" );
+			Check( m.Cancel( id, error ) && m.Wait( id, 10000, j ) && j.state == RenderJobState::Cancelled, "cancel", error );
+			Check( WaitGone( j.pid, 3000 ) && WaitGone( child, 3000 ) && PsShowsNothing( child ),
+			       "cancel signals the process group: the helper child is gone too", std::to_string( child ) );
+			fs::remove( childFile );
+			Check( m.Start( MakeRequest( proj, 512, 512, 16384 ), id, error ) && WaitRunning( m, id, j ), "another one starts", error );
+			worker = j.pid;
+			child = ReadChildPid( childFile );
+			Check( child != 0 && !ProcessGone( child ), "with its helper child" );
+		}
+		Check( WaitGone( worker, 3000 ) && WaitGone( child, 3000 ) && PsShowsNothing( child ),
+		       "app quit (destruction) kills the helper child too", std::to_string( child ) );
+		::unsetenv( "RJ_CHILD_PID_FILE" );
+	}
+}
+
+//------------------------------------------------------------------
+// 9. Jobs are scoped to the session that started them (P2-2).
+//------------------------------------------------------------------
+static void TestScoping()
+{
+	std::printf( "[9] each session sees, waits on and cancels only its own jobs\n" );
+	const fs::path pa = MakeProject( "scopeA" ), pb = MakeProject( "scopeB" );
+	std::unique_ptr<AgentSession> sa = AgentSession::LoadFromFile( ( pa / "shapes.RISEscene" ).string() );
+	std::unique_ptr<AgentSession> sb = AgentSession::LoadFromFile( ( pb / "shapes.RISEscene" ).string() );
+	if( !sa || !sb ) { Check( false, "loaded two sessions" ); return; }
+	AgentMcpAdapter a( std::move( sa ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	AgentMcpAdapter b( std::move( sb ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	auto startLong = [&]( AgentMcpAdapter& ad ) {
+		JsonValue args = Obj();
+		args.set( "width", JsonValue::MakeNumber( 512 ) );
+		args.set( "height", JsonValue::MakeNumber( 512 ) );
+		args.set( "samples", JsonValue::MakeNumber( 16384 ) );
+		args.set( "pixelSampleBudget", JsonValue::MakeNumber( static_cast<double>( kRenderJobMaxPixelSamples ) ) );
+		return TextResult( Call( ad, "render_job_start", args ) ).get( "jobId" ).asString();
+	};
+	const std::string ida = startLong( a ), idb = startLong( b );
+	Check( !ida.empty() && !idb.empty(), "each session starts a job" );
+	auto listIds = [&]( AgentMcpAdapter& ad, std::string* text ) {
+		const JsonValue env = Call( ad, "render_job_status", Obj() );
+		if( text ) *text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+		std::set<std::string> ids;
+		const JsonValue res = TextResult( env );
+		const JsonValue& jobs = res.get( "jobs" );
+		for( std::size_t i = 0; i < jobs.size(); ++i ) ids.insert( jobs.at( i ).get( "jobId" ).asString() );
+		return ids;
+	};
+	std::string textB;
+	const std::set<std::string> la = listIds( a, nullptr ), lb = listIds( b, &textB );
+	Check( la.count( ida ) && !la.count( idb ), "A lists its job and not B's", "ida=" + ida + " idb=" + idb );
+	Check( lb.count( idb ) && !lb.count( ida ), "B lists its job and not A's" );
+	Check( textB.find( pa.string() ) == std::string::npos, "B's listing never names A's root" );
+	JsonValue q = Obj();
+	q.set( "jobId", JsonValue::MakeString( ida ) );
+	Check( !TextResult( Call( b, "render_job_status", q ) ).get( "found" ).asBool( true ), "B cannot read A's job by id" );
+	JsonValue w = q;
+	w.set( "timeoutMs", JsonValue::MakeNumber( 20000 ) );
+	const auto t0 = Clock::now();
+	const JsonValue bw = TextResult( Call( b, "render_job_wait", w ) );
+	Check( !bw.get( "found" ).asBool( true ) && !bw.has( "job" ) &&
+	       std::chrono::duration<double>( Clock::now() - t0 ).count() < 1.0, "B's wait on A's job is not-found, at once" );
+	const JsonValue bc = TextResult( Call( b, "render_job_cancel", q ) );
+	Check( !bc.get( "cancelled" ).asBool( true ) && !bc.get( "found" ).asBool( true ), "B cannot cancel A's job" );
+	RenderJobInfo j;
+	Check( RenderJobManager::Instance().Job( ida, j ) && !RenderJobTerminal( j.state ), "A's job is untouched" );
+	// The in-app session (InProcess, Owner, unarmed) sees both.
+	{
+		std::unique_ptr<AgentSession> si = AgentSession::LoadFromFile( ( pa / "shapes.RISEscene" ).string() );
+		AgentMcpAdapter in( std::move( si ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+		const std::set<std::string> li = listIds( in, nullptr );
+		Check( li.count( ida ) && li.count( idb ), "the in-app session sees every job" );
+	}
+	Check( TextResult( Call( a, "render_job_cancel", q ) ).get( "cancelled" ).asBool(), "A cancels its own job" );
+	JsonValue qb = Obj();
+	qb.set( "jobId", JsonValue::MakeString( idb ) );
+	Check( TextResult( Call( b, "render_job_cancel", qb ) ).get( "cancelled" ).asBool(), "B cancels its own job" );
+	RenderJobInfo ja, jb;
+	RenderJobManager::Instance().Wait( ida, 10000, ja );
+	RenderJobManager::Instance().Wait( idb, 10000, jb );
+	Check( ja.state == RenderJobState::Cancelled && jb.state == RenderJobState::Cancelled && WaitGone( ja.pid, 3000 ) && WaitGone( jb.pid, 3000 ),
+	       "both end cancelled, no worker left" );
+}
+
+
 int main( int argc, char** argv )
 {
 	if( argc == 3 && std::strcmp( argv[1], "--render-job-worker" ) == 0 ) return RunRenderJobWorker( argv[2] );
+	if( argc == 3 && std::strcmp( argv[1], "--render-job-worker-child" ) == 0 ) {
+		pid_t child = 0;
+		char* const args[] = { const_cast<char*>( "/bin/sleep" ), const_cast<char*>( "300" ), nullptr };
+		if( posix_spawn( &child, "/bin/sleep", nullptr, nullptr, args, environ ) == 0 ) {
+			if( const char* f = std::getenv( "RJ_CHILD_PID_FILE" ) ) Spit( f, std::to_string( child ) + "\n" );
+		}
+		return RunRenderJobWorker( argv[2] );
+	}
 	if( argc == 4 && std::strcmp( argv[1], "--render-job-worker-delay" ) == 0 ) {
 		std::this_thread::sleep_for( std::chrono::milliseconds( std::atoi( argv[2] ) ) );
 		return RunRenderJobWorker( argv[3] );
@@ -836,6 +1129,9 @@ int main( int argc, char** argv )
 	TestCancelAndOrphans();
 	TestHooksCapAndSceneDir();
 	TestThroughAdapter();
+	TestBudget();
+	TestLimitsAndProcessGroup();
+	TestScoping();
 
 	RenderJobManager::Instance().CancelAll();
 	std::printf( "=== RenderJobManagerTest: %d passed, %d failed ===\n", passCount, failCount );

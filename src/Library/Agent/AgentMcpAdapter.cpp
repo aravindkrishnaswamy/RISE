@@ -649,7 +649,7 @@ namespace RISE
 				{ "render.imageMaxEdge", "OPTIONAL long edge in px, clamped to [16,1024]: return the PNG inline. Refused with mode:\"objectmap\"." },
 				{ "sim_cancel.kill", "OPTIONAL, default false: end the worker at once with NO checkpoint. Use only if a normal stop fails." },
 				// Doc 92 S11: render jobs (long form in skills/tools/render_job_*.md).
-				{ "render_job_start", "Render a SNAPSHOT of the head out of process at full size/spp (no preview caps). Returns {ok,jobId} at once; then render_job_wait. Writes <root>/rendered/<scene>-<jobId>.png (or `output`). Refused while a simulation is unbaked." },
+				{ "render_job_start", "Render a SNAPSHOT of the head out of process at full size/spp (no preview caps). Returns {ok,jobId} at once; then render_job_wait. Writes <root>/rendered/<scene>-<jobId>.png (or `output`). Refused over budget or while a simulation is unbaked." },
 				{ "render_job_status", "A render job: {found,job} (finished: plus a preview image) or {jobs}. state: queued, running, cancelling, finished, failed, cancelled." },
 				{ "render_job_wait", "Wait up to timeoutMs (session cap) for a render job: {completed,found,job}; finished adds job.outputs and a <=512 px preview image." },
 				{ "render_job_cancel", "Cancel a queued or running render job; nothing is delivered." },
@@ -658,6 +658,8 @@ namespace RISE
 				{ "render_job_start.samples", "OPTIONAL spp, [1,16384]. Omit for the scene's." },
 				{ "render_job_start.format", "OPTIONAL png (default), exr, hdr, tif." },
 				{ "render_job_start.output", "OPTIONAL new file under rendered/, e.g. final.exr. Never overwrites." },
+				{ "render_job_start.pixelSampleBudget", "OPTIONAL w*h*spp cap; default 2^30, max 2^34." },
+				{ "render_job_start.timeLimitSeconds", "OPTIONAL; default 7200, max 86400." },
 				{ "render_job_status.jobId", "OPTIONAL; omit to list jobs." },
 				{ "render_job_wait.jobId", "From render_job_start." },
 				{ "render_job_wait.timeoutMs", "OPTIONAL ms (default 5000), clamped to the session cap." },
@@ -2824,6 +2826,8 @@ namespace RISE
 					props.set( "samples", NumberProp( "OPTIONAL samples per pixel, [1,16384]. Omit for the scene's own." ) );
 					props.set( "format",  StringProp( "OPTIONAL png (default), exr, hdr or tif. EXR/HDR are written linear." ) );
 					props.set( "output",  StringProp( "OPTIONAL file under <root>/rendered/, e.g. \"final.exr\". Must not exist; never overwritten." ) );
+					props.set( "pixelSampleBudget", NumberProp( "OPTIONAL cap on width*height*effective spp; default 2^30 (1,073,741,824), max 2^34. Over it is refused." ) );
+					props.set( "timeLimitSeconds", NumberProp( "OPTIONAL wall-clock limit; default 7200, max 86400. On expiry the job ends timed_out." ) );
 					tools.push_back( MakeTool( "render_job_start",
 						simControlNote( "render_job_start" ) + "Start a full-quality render of a SNAPSHOT of the current head in a "
 						"separate process (beyond render's 256 px / 16 spp preview caps). Returns {ok,jobId,job} at once; "
