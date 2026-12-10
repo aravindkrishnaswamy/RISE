@@ -86,13 +86,13 @@ struct ParameterSchema {
 	//! parameters; null when there are none.
 	std::function<bool(const SchemaFieldValues&, SchemaTranslation&, std::string&)> translate;
 
-	//! For a solver that must not be configured inside an application
-	//! process (fire: one configuration per process, its Configure writes
-	//! the process environment and dispatches GPU checks), the scene keys it
-	//! without Configure:
+	//! For a solver whose Configure is too costly to run inside an
+	//! application process for keying (fire: its Configure dispatches GPU
+	//! checks), the scene keys it without Configure:
 	//!   completeParameters: the authored map with every default the schema
-	//!     states made explicit -- what a scene bake passes to Configure, so a
-	//!     legacy environment default never reaches a scene's simulation;
+	//!     states made explicit -- what a scene bake passes to Configure, so
+	//!     the key never rests on a default the scene does not state
+	//!     (unkeyed run-control parameters are left out unless authored);
 	//!   predictEffectiveParameters: the effective parameters Configure would
 	//!     return for those, given the effective parameters of the cache's
 	//!     last bake (`baked`, may be null) for the values the solver derives;
