@@ -733,10 +733,11 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
       tool_timeout_sec=120`.
     - Gemini (`settings.json`): `"mcpServers":{"rise":{"command":"…/rise","args":["mcp"],
       "timeout":600000}}`.
-  - **Headless.** `args=["mcp","--scene","<file>"]` or `["mcp","--new","<file>"]`.
+  - **Headless.** `args=["mcp","--scene","<file>"]` or `["mcp","--new","<file>"]` (**`--new` deferred to S10**).
   - **Direct HTTP (advanced).** Claude Code: `--transport http … --header "Authorization: Bearer
     ${RISE_MCP_TOKEN}"`. Codex: `url` plus `bearer_token_env_var`. Gemini: `httpUrl` plus
-    `headers`. `rise mcp --print-http-config` prints the URL and token.
+    `headers`. `rise mcp --print-http-config` prints the URL and token (**not implemented; see the
+    `--agent-http` banner**).
   - **Approvals.**
     - Claude Code: allow the whole server as `mcp__rise`, or list explicit tool names. Don't
       rely on `read_*`-style prefix globs.

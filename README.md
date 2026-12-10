@@ -16,6 +16,7 @@ current references, active plans, and historical design records.
 - Agent quickstart and invariants: [AGENTS.md](AGENTS.md)
 - Implementation roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
 - Docs catalog and deep dives: [docs/README.md](docs/README.md)
+- Connect an external AI harness over MCP: [docs/EXTERNAL_HARNESS.md](docs/EXTERNAL_HARNESS.md)
 - Scene taxonomy: [scenes/README.md](scenes/README.md)
 - Core library overview: [src/Library/README.md](src/Library/README.md)
 - Interface taxonomy: [src/Library/Interfaces/README.md](src/Library/Interfaces/README.md)

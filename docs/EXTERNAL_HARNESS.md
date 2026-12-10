@@ -1,7 +1,8 @@
 # Connecting an external harness to RISE
 
-Status: S12 first pass (doc 92 slices S1, S2, S3, S6, S8 landed; later slices are marked
-**Coming**). Numbers and outputs below were measured on a build at `d3513fc69`. Everything
+Status: S12 second pass (doc 92 slices S1-S6 and S8 landed; later slices are marked
+**Coming**). Numbers and outputs below were measured on a build at `f48022ab9` plus the
+`--read-only` wording fix. Everything
 harness-specific (Claude Code, Codex CLI, Gemini CLI flags, config keys, file paths) is marked
 **verify against the harness's current docs**: those tools change quickly and only the Claude Code
 `claude mcp add --help` text was checked here (v2.1.337).
@@ -150,8 +151,7 @@ after 5 s; call again.
 - **Large outputs / missing images.** `render` returns an image only if you pass
   `imageMaxEdge` (about 192), once, as an image block. A harness that drops image blocks sees
   only the numbers (**Coming**: an `imageFile` fallback if the matrix finds one). Long guidance is
-  not in `tools/list`: call `read_skill{name:"tool:<verb>"}`. **Coming (S4/S5)**: paged
-  `read_document`, skills as MCP resources, prompts (on master after this doc's base commit).
+  not in `tools/list`: call `read_skill{name:"tool:<verb>"}` (section 7 covers paging).
 - **Stderr noise.** Headless `rise mcp --scene` prints renderer log lines on stderr. stdout is
   protocol only. Do not merge them.
 - **`RISE_MEDIA_PATH`.** Headless sessions warn `'RISE_MEDIA_PATH' is not set; some resources may
@@ -161,32 +161,70 @@ after 5 s; call again.
 - **See what the harness sends.** `RISE_MCP_TRACE=1` makes each `initialize` log one line to
   stderr: `[rise mcp trace] initialize protocolVersion=... answered=... clientInfo=...
   capabilities=...` (never headers or tokens). Set it in the harness's `env` for the RISE process.
-- **Read-only error text.** `--read-only` refusals say "relaunch with --agent-autonomy=commit",
-  which is the `--agent-stdio` wording; for `rise mcp` it means drop `--read-only`.
+- **Edits refused.** `rise mcp --scene --read-only` says "relaunch without --read-only";
+  `--agent-stdio --mcp` (default Read) says "relaunch with --agent-autonomy=commit".
 
 ## 7. What you get on the wire
 
-Measured at `d3513fc69`:
+Measured at `f48022ab9` (+ wording fix), headless unless noted:
 
 - `initialize` negotiates `2025-06-18` or `2025-03-26` (an unknown client version is answered
-  with the newest), returns `capabilities: {tools: {}}` (waiting mode adds `listChanged`), and an
-  `instructions` string (edit loop, posture, limits).
-- `tools/list` is compact: **37 tools, about 44 KB at Commit** (45,664 bytes headless commit;
-  `--agent-stdio` propose lists 31, since propose cannot stage headless). Every tool carries
-  `readOnlyHint` / `destructiveHint` annotations. `--read-only` still lists the edit verbs (and
-  refuses them).
+  with the newest) and returns an `instructions` string (edit loop, posture, limits). Capabilities
+  are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
+- `tools/list` is compact: **37 tools, about 46 KB at Commit** (47,144 bytes for `rise mcp
+  --scene`; waiting mode 47,303). `--read-only` and `--agent-stdio` at Read list the same 37
+  (50,840 bytes: the edit verbs stay listed and are refused); `--agent-stdio` at Propose lists 31
+  (41,990 bytes), because propose cannot stage headless. Every tool carries `readOnlyHint` /
+  `destructiveHint`. Descriptions are short; the long form is `read_skill{name:"tool:<verb>"}`.
 - Preview renders cap at 256 px / 16 spp; larger requests are clamped.
+
+### Paging a large scene: `read_document`
+
+A bare `read_document` on a scene over 36 KB returns no text: `truncated:true`, `totalBytes`,
+`pieceCount`, a `kindSummary`, and **page 1 of an outline** (`{index,keyword,name,bytes}` per
+piece). (Checked on a 76 KB scene: 58 pieces.) A *piece* is one chunk plus the comments and blank
+lines before it, so the file header rides on piece 0 and pasted text keeps its comments. Strip
+them before `insert_chunk`.
+
+- `offset` (first piece), `limit` (max pieces per page; default: as many as fit).
+- Each page carries `next:{offset,byteOffset,ifHeadVersion}`; pass all three back until `next` is
+  absent. A piece bigger than a page comes in slices (`partial:true`), continued with `byteOffset`.
+- `ifHeadVersion` makes a continuation fail with `status:"conflict"` ("document changed since
+  page 1 ... restart from offset 0") if anything was edited between pages. Edits still use
+  `baseHeadVersion` as before.
+- `outline:true` with `offset` pages the outline; `kinds:["film"]` or `chunks:["name"]` select
+  pieces (same paging).
+
+### Skills: `read_skill`
+
+No `name` returns the index (9 skills). A skill over 36 KB (e.g. `procedural-textures`, 72 KB)
+returns only `truncated:true` and a `sections` list of slugs. Fetch one with
+`read_skill{name, section:"<slug>"}`. An unknown section is a -32602 error that lists the valid
+slugs. Smaller skills come back whole.
+
+### Resources and prompts
+
+- `resources/list` (47 at Commit: 9 skills, 37 tools, 1 scene). `rise://skills/<name>` with an
+  optional `#<section>`; `rise://tools/<verb>` for routable tools only (the Propose list has 41:
+  hidden verbs have no resource); `rise://scene/document` (JSON pages as above, plus `nextUri`,
+  for example `rise://scene/document?offset=6&byteOffset=0&uuid=1&rev=1`). The scene resource says
+  "no scene is loaded" until the headless session's first tool call. An unknown URI is -32602.
+- `resources/templates/list`: `rise://skills/{name}` and `rise://scene/document{?offset,byteOffset}`.
+- `prompts/list`: `rise_build_scene{description}` (the clean-room recipe) and `rise_review_render`.
+  The build recipe is posture-aware: a read-only session is told not to edit and to hand back the
+  plan (`--read-only` says "relaunch without --read-only"); a Propose session is told to stage and
+  ask for approval.
+- Harness caveat: a harness that auto-attaches every resource would defeat the compact
+  `tools/list`. The smoke matrix checks this. Resource support varies by harness (**verify**).
 
 ## 8. Coming (placeholders)
 
-- **S4/S5**: paged `read_document`, skills as MCP resources, prompts. <!-- TODO: document once merged. -->
 - **S7**: project-root jail and the output-path rule enforced for every class. <!-- TODO -->
 - **S9**: Harness access = Full control (commits through the app, with undo and an activity log).
 - **S10**: `save_scene` / `new_scene` (until then headless edits are in-memory only; the file is
   not rewritten, and `--new` / `--root` do not exist).
 - **S11**: production render jobs (`render_job_start/status/wait/cancel`).
-- **`rise mcp --print-http-config`**: planned in doc 92, not implemented; use the `--agent-http`
-  stderr banner.
+- **`rise mcp --print-http-config`**: not implemented; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)
 
@@ -200,6 +238,8 @@ note for anything odd.
 | Direct HTTP | | | |
 | `initialize` trace (`RISE_MCP_TRACE=1`) | | | |
 | `tools/list` count / bytes seen | | | |
+| Resources attached or ignored (no auto-attach flood) | | | |
+| `read_document` paging on a >36 KB scene | | | |
 | Image block visible after `render{imageMaxEdge}` | | | |
 | Review: stage a proposal, approve in app | | | |
 | "No RISE window" with app closed | | | |
