@@ -288,8 +288,11 @@ namespace RISE
 
 		void AgentMcpStdioProxy::Detach_()
 		{
-			if( mAttached && !mSessionId.empty() ) {
-				// Best effort, short: free the endpoint's session slot.
+			// Best effort, short: free the endpoint's session slot -- but only on
+			// the endpoint the record still names (same re-check as every other
+			// send); if it changed, the old server is gone and the port may not
+			// be RISE's any more.
+			if( mAttached && !mSessionId.empty() && TargetStillCurrent_() ) {
 				Request_( "DELETE", std::string(), /*withSession=*/true, /*verifyProof=*/false, 1000 );
 			}
 			mAttached = false;
@@ -678,7 +681,8 @@ namespace RISE
 			// A 401 comes before authentication, so it carries no proof; it is
 			// relayed only as "not run".  Everything else must prove itself.
 			if( verifyProof && res.status != 401 &&
-			    !AgentLoopbackHttpServer::VerifyServerProof( mTarget.token, nonce, bodyIn, proof ) ) {
+			    !AgentLoopbackHttpServer::VerifyServerProof( mTarget.token, nonce, res.status, res.sessionIdHeader,
+			                                                 bodyIn, proof ) ) {
 				res.outcome = SendOutcome::NotAuthentic;
 				res.body.clear();
 				res.sessionIdHeader.clear();

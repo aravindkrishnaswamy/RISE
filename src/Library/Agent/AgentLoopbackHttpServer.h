@@ -124,20 +124,22 @@ namespace RISE
 			//! mac=<ClientMac(token, nonce)>` (nonce 32..128 lowercase hex chars,
 			//! fresh per request) instead of `Bearer <token>`; every response to
 			//! such a request then carries `X-RISE-Proof: <ServerProof(token,
-			//! nonce, body)>`.  A process squatting the port learns neither the
+			//! nonce, status, Mcp-Session-Id or "", body)>`.  A process squatting
+			//! the port learns neither the
 			//! token nor a way to forge the proof, and the `rise mcp` proxy
 			//! rejects any response without a valid one.
 			static constexpr const char* kProofHeader = "X-RISE-Proof";
 			static std::string HmacSha256Hex( const std::string& key, const std::string& message );
 			static std::string ClientMac( const std::string& token, const std::string& nonce );
-			static std::string ServerProof( const std::string& token, const std::string& nonce,
-			                                const std::string& responseBody );
+			static std::string ServerProof( const std::string& token, const std::string& nonce, int status,
+			                                const std::string& sessionId, const std::string& responseBody );
 			//! `bytes` CSPRNG bytes as lowercase hex.
 			static std::string RandomHex( std::size_t bytes );
 			static bool ParseHmacAuthorization( const std::string& value, std::string& nonce, std::string& mac );
 			//! Constant-time check of a response's X-RISE-Proof.
-			static bool VerifyServerProof( const std::string& token, const std::string& nonce,
-			                               const std::string& responseBody, const std::string& proof );
+			static bool VerifyServerProof( const std::string& token, const std::string& nonce, int status,
+			                               const std::string& sessionId, const std::string& responseBody,
+			                               const std::string& proof );
 
 			//! Test seam exposing the TU-private constant-time string comparison.
 			static bool ForTest_ConstantTimeEquals( const std::string& a, const std::string& b );

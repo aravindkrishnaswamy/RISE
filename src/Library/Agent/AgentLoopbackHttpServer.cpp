@@ -816,10 +816,13 @@ std::string AgentLoopbackHttpServer::ClientMac( const std::string& token, const 
 	return HmacSha256Hex( token, "rise-client\n" + nonce );
 }
 
-std::string AgentLoopbackHttpServer::ServerProof( const std::string& token, const std::string& nonce,
-                                                  const std::string& responseBody )
+std::string AgentLoopbackHttpServer::ServerProof( const std::string& token, const std::string& nonce, int status,
+                                                  const std::string& sessionId, const std::string& responseBody )
 {
-	return HmacSha256Hex( token, "rise-server\n" + nonce + "\n" + Sha256HexOf( responseBody ) );
+	// Status and Mcp-Session-Id are bound too: a response re-labelled after
+	// signing (an error passed off as 200, another session's id) fails.
+	return HmacSha256Hex( token, "rise-server\n" + nonce + "\n" + std::to_string( status ) + "\n" +
+	                             sessionId + "\n" + Sha256HexOf( responseBody ) );
 }
 
 std::string AgentLoopbackHttpServer::RandomHex( std::size_t bytes )
@@ -829,10 +832,11 @@ std::string AgentLoopbackHttpServer::RandomHex( std::size_t bytes )
 	return HexEncode( raw.data(), raw.size() );
 }
 
-bool AgentLoopbackHttpServer::VerifyServerProof( const std::string& token, const std::string& nonce,
-                                                 const std::string& responseBody, const std::string& proof )
+bool AgentLoopbackHttpServer::VerifyServerProof( const std::string& token, const std::string& nonce, int status,
+                                                 const std::string& sessionId, const std::string& responseBody,
+                                                 const std::string& proof )
 {
-	return ConstantTimeEquals( proof, ServerProof( token, nonce, responseBody ) );
+	return ConstantTimeEquals( proof, ServerProof( token, nonce, status, sessionId, responseBody ) );
 }
 
 bool AgentLoopbackHttpServer::ParseHmacAuthorization( const std::string& value, std::string& nonce, std::string& mac )
@@ -865,9 +869,16 @@ bool AgentLoopbackHttpServer::SendWithProof_( SOCKET client, const std::string& 
 	if( headEnd == std::string::npos || statusEnd == std::string::npos ) {
 		return SendAll( client, response, MakeResponseWriteDeadline() );
 	}
+	// Sign what the client will read: the status code, the Mcp-Session-Id
+	// header (empty when absent) and the body.
+	const std::string head = response.substr( 0, headEnd + 2 );   // keeps the last header's CRLF
+	const std::size_t sp = head.find( ' ' );
+	const int status = ( sp != std::string::npos && sp < statusEnd ) ? std::atoi( head.c_str() + sp + 1 ) : 0;
+	std::string sessionId;
+	FindHeader( head, "Mcp-Session-Id", sessionId );
 	std::string out = response;
 	out.insert( statusEnd + 2, std::string( kProofHeader ) + ": " +
-		ServerProof( mBearerToken, mProofNonce, response.substr( headEnd + 4 ) ) + "\r\n" );
+		ServerProof( mBearerToken, mProofNonce, status, sessionId, response.substr( headEnd + 4 ) ) + "\r\n" );
 	return SendAll( client, out, MakeResponseWriteDeadline() );
 }
 
@@ -1715,10 +1726,17 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	AgentMcpAdapter* adapter = mAdapter;
 	std::string extraHeaders;
 	// Doc 92 S8: EndDispatch for every accepted request, on every path out.
+	// Release() ends it as soon as the dispatch returns -- BEFORE the response
+	// write -- so a Stop or swap during a slow write never cancels an agent
+	// render that started after this harness call finished.  The host's
+	// seq_cst pairing (flag set before the `detaching` check; the swap sets
+	// `detaching` before reading the flag) is unaffected: clearing the flag
+	// only ever follows the completed call.
 	struct EndDispatchGuard
 	{
 		IMcpSessionHost* host = nullptr;
-		~EndDispatchGuard() { if( host ) host->EndDispatch(); }
+		void Release() { if( host ) host->EndDispatch(); host = nullptr; }
+		~EndDispatchGuard() { Release(); }
 	} endDispatch;
 	if( mHost ) {
 		sessLock.lock();   // held to the end of the dispatch (released before the send)
@@ -1797,6 +1815,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 
 	// ---- Dispatch through the (guarded) adapter. ----
 	const std::string adapterResponse = DispatchGuarded( adapter, body );
+	endDispatch.Release();                         // the harness call is over; only the write remains
 	if( sessLock.owns_lock() ) sessLock.unlock();   // the adapter is not touched past here
 
 	// AgentMcpAdapter::HandleLine returns an EMPTY string for a true MCP

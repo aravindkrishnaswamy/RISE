@@ -523,9 +523,17 @@ static void TestHmacScheme()
 	const std::string proof = k == std::string::npos ? std::string() : good.substr( k + 14, 64 );
 	Check( good.compare( 0, 12, "HTTP/1.1 200" ) == 0 && good.find( "Bearer" ) == std::string::npos,
 	       "a RISE-HMAC request is accepted (the token itself never sent)" );
-	Check( he != std::string::npos &&
-	       AgentLoopbackHttpServer::VerifyServerProof( ep.Token(), nonce, good.substr( he + 4 ), proof ),
-	       "its response carries a valid X-RISE-Proof over the nonce and body" );
+	std::string goodSid;
+	{
+		const size_t s1 = good.find( "Mcp-Session-Id: " );
+		if( s1 != std::string::npos && s1 < he ) goodSid = good.substr( s1 + 16, good.find( "\r\n", s1 ) - s1 - 16 );
+	}
+	Check( he != std::string::npos && !goodSid.empty() &&
+	       AgentLoopbackHttpServer::VerifyServerProof( ep.Token(), nonce, 200, goodSid, good.substr( he + 4 ), proof ),
+	       "its response carries a valid X-RISE-Proof over the nonce, status, session id and body" );
+	Check( !AgentLoopbackHttpServer::VerifyServerProof( ep.Token(), nonce, 404, goodSid, good.substr( he + 4 ), proof ) &&
+	       !AgentLoopbackHttpServer::VerifyServerProof( ep.Token(), nonce, 200, "other", good.substr( he + 4 ), proof ),
+	       "the proof does not verify for another status or another session id" );
 	const std::string bad = RawRequest( ep.Port(),
 		req( "RISE-HMAC nonce=" + nonce + ", mac=" + AgentLoopbackHttpServer::ClientMac( "wrong", nonce ) ) );
 	Check( bad.compare( 0, 12, "HTTP/1.1 401" ) == 0 && bad.find( "X-RISE-Proof" ) == std::string::npos,
@@ -573,12 +581,24 @@ struct FakeUpstream
 		th = std::thread( [this]() { Loop(); } );
 		return true;
 	}
+	//! "status": sign as 503, send as 200.  "session": sign the real session
+	//! id, send another.  Either is a response altered after signing.
+	std::string tamper;
 	void Respond( int c, const char* status, const std::string& extra, const std::string& body, const std::string& nonce )
 	{
-		std::string resp = std::string( "HTTP/1.1 " ) + status + "\r\n" + extra;
+		int code = std::atoi( status );
+		std::string sid;
+		{
+			const size_t k = extra.find( "Mcp-Session-Id: " );
+			if( k != std::string::npos ) sid = extra.substr( k + 16, extra.find( "\r\n", k ) - k - 16 );
+		}
+		const int signedCode = ( tamper == "status" && code == 200 ) ? 503 : code;
+		std::string sent = extra;
+		if( tamper == "session" && !sid.empty() ) sent = "Mcp-Session-Id: someone-elses-session\r\n";
+		std::string resp = std::string( "HTTP/1.1 " ) + status + "\r\n" + sent;
 		if( prove && !nonce.empty() )
 			resp += std::string( AgentLoopbackHttpServer::kProofHeader ) + ": " +
-			        AgentLoopbackHttpServer::ServerProof( token, nonce, body ) + "\r\n";
+			        AgentLoopbackHttpServer::ServerProof( token, nonce, signedCode, sid, body ) + "\r\n";
 		resp += "Content-Length: " + std::to_string( body.size() ) + "\r\nConnection: close\r\n\r\n" + body;
 		send( c, resp.data(), resp.size(), 0 );
 	}
@@ -866,6 +886,26 @@ static void TestProxyReview( const std::string& scenePathA, const std::string& s
 		Check( !p.IsAttached() && !squat.sawToken.load(), "and the unproven new port is not attached to" );
 		p.Close();
 		squat.Stop();
+	}
+
+	// --- Hardening: a response altered after signing is rejected.
+	for( const char* how : { "status", "session" } ) {
+		FakeUpstream alt;
+		alt.tamper = how;
+		alt.toolMode = FakeUpstream::ToolMode::Busy;   // tool calls answer 200 (busyFirst 0)
+		Check( alt.Start(), std::string( "tampering fake listening (" ) + how + ")" );
+		const std::string dir = MakeDir( std::string( "s8r_tamper_" ) + how );
+		Check( WriteRecordFor( dir, me, alt.port, alt.token, "/x/tamper.RISEscene" ), "tampering fake record" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		out = p.HandleLine( kInit );
+		const bool attached = p.IsAttached();
+		std::vector<std::string> call = p.HandleLine( Call( 2, "read_document" ) );
+		Check( !attached && call.size() == 1 && call[0].find( "fake-result" ) == std::string::npos,
+		       std::string( "a response whose " ) + how + " was altered after signing is rejected" );
+		p.Close();
+		alt.Stop();
 	}
 
 	// --- P3: a 503 is retried with a short backoff.
