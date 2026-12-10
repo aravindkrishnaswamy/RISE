@@ -307,6 +307,85 @@ static void SplitLines( const std::string& blob, std::vector<std::string>& out )
 	if( !cur.empty() ) out.push_back( cur );
 }
 
+// S2 (doc 92): spawn the real binary with `args`, feed it `requests`, return its
+// stdout lines.  The child keeps the PROCESS-DEFAULT build-plan gate (ON).
+static bool SpawnRise( const char* kBin, const std::vector<std::string>& args,
+                       const std::string& requests, std::vector<std::string>& outLines, int& exitCode )
+{
+	int inPipe[2] = { -1, -1 }, outPipe[2] = { -1, -1 };
+	if( pipe( inPipe ) != 0 || pipe( outPipe ) != 0 ) return false;
+	const pid_t pid = fork();
+	if( pid < 0 ) return false;
+	if( pid == 0 ) {
+		dup2( inPipe[0], STDIN_FILENO );
+		dup2( outPipe[1], STDOUT_FILENO );
+		const int devnull = open( "/dev/null", O_WRONLY );
+		if( devnull >= 0 ) dup2( devnull, STDERR_FILENO );
+		close( inPipe[0] );  close( inPipe[1] );
+		close( outPipe[0] ); close( outPipe[1] );
+		if( devnull >= 0 ) close( devnull );
+		unsetenv( "RISE_MEDIA_PATH" );
+		std::vector<char*> argv;
+		argv.push_back( const_cast<char*>( kBin ) );
+		for( const std::string& a : args ) argv.push_back( const_cast<char*>( a.c_str() ) );
+		argv.push_back( nullptr );
+		execv( kBin, argv.data() );
+		_exit( 127 );
+	}
+	close( inPipe[0] );
+	close( outPipe[1] );
+	const ssize_t wrote = write( inPipe[1], requests.data(), requests.size() );
+	(void)wrote;
+	close( inPipe[1] );
+	std::string blob;
+	char buf[4096];
+	ssize_t n;
+	while( ( n = read( outPipe[0], buf, sizeof( buf ) ) ) > 0 ) blob.append( buf, (size_t)n );
+	close( outPipe[0] );
+	int status = 0;
+	waitpid( pid, &status, 0 );
+	exitCode = WIFEXITED( status ) ? WEXITSTATUS( status ) : -1;
+	SplitLines( blob, outLines );
+	return true;
+}
+
+// S2 (doc 92): headless MCP sessions pin REFINING; raw --agent-stdio does not.
+static void RunS2StarterChecks( const char* kBin )
+{
+	const std::string starter = "scenes/Templates/empty_starter.RISEscene";
+	const std::string insertText = "sphere_geometry\\n{\\n\\tname s2_sph\\n\\tradius 0.5\\n}\\n";
+	const std::string mcpInit =
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\n"
+		"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+	const std::string mcpInsert = mcpInit +
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"" + insertText + "\"}}}\n";
+
+	// (a) --agent-stdio --mcp with commit autonomy: the insert lands, no file_build_plan.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--mcp", "--agent-autonomy=commit", starter }, mcpInsert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2, "S2 --agent-stdio --mcp on empty_starter answers initialize + insert_chunk" );
+		if( lines.size() == 2 ) {
+			Check( lines[1].find( "file_build_plan" ) == std::string::npos,
+			       "S2 headless MCP insert_chunk is NOT refused with the build-plan text" );
+			Check( lines[1].find( "\"isError\":false" ) != std::string::npos &&
+			       lines[1].find( "applied\\\":true" ) != std::string::npos,
+			       "S2 headless MCP insert_chunk{sphere_geometry} on empty_starter applies" );
+		}
+	}
+	// (b) raw --agent-stdio (no --mcp): UNCHANGED -- the build-plan gate still refuses.
+	{
+		const std::string raw =
+			"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"insert_chunk\",\"params\":{\"chunkText\":\"" + insertText + "\"}}\n";
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "--agent-stdio", "--agent-autonomy=commit", starter }, raw, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 1, "S2 raw --agent-stdio on empty_starter answers insert_chunk" );
+		if( lines.size() == 1 )
+			Check( lines[0].find( "file_build_plan" ) != std::string::npos,
+			       "S2 raw --agent-stdio (no --mcp) is UNCHANGED: insert_chunk still refused naming file_build_plan" );
+	}
+}
+
 int Run()
 {
 	std::printf( "=== AgentMcpStdioSmokeTest (Secure-MCP slice 1: real CLI --mcp stdout is clean) ===\n" );
@@ -461,6 +540,8 @@ int Run()
 	}
 
 	std::remove( scenePath.c_str() );
+
+	RunS2StarterChecks( kBin );
 
 	std::printf( "=== AgentMcpStdioSmokeTest: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

@@ -278,7 +278,10 @@ static int RunAgentMcpStdio( const char* sceneArg, RISE::Agent::AgentAutonomy au
 {
 	std::unique_ptr<RISE::Agent::AgentSession> session;
 	if( sceneArg && sceneArg[0] ) {
-		session = RISE::Agent::AgentSession::LoadFromFile( sceneArg, AuthorityForAutonomy( autonomy ) );
+		session = RISE::Agent::AgentSession::LoadFromFile( sceneArg, AuthorityForAutonomy( autonomy ),
+			// Doc 92 S2: an external harness owns its planning; MCP sessions never
+			// leave BUILDING on their own, so pin REFINING (raw --agent-stdio is unchanged).
+			RISE::Agent::AgentSession::AgentSessionMode::Refining );
 		if( !session ) {
 			std::cerr << "rise --agent-stdio --mcp: could not load scene '" << sceneArg
 			          << "' (not native-v7, or a derive error); continuing with no head.\n";
@@ -347,7 +350,10 @@ static int RunAgentHttp( const char* sceneArg, RISE::Agent::AgentAutonomy autono
 {
 	std::unique_ptr<RISE::Agent::AgentSession> session;
 	if( sceneArg && sceneArg[0] ) {
-		session = RISE::Agent::AgentSession::LoadFromFile( sceneArg, AuthorityForAutonomy( autonomy ) );
+		session = RISE::Agent::AgentSession::LoadFromFile( sceneArg, AuthorityForAutonomy( autonomy ),
+			// Doc 92 S2: an external harness owns its planning; MCP sessions never
+			// leave BUILDING on their own, so pin REFINING (raw --agent-stdio is unchanged).
+			RISE::Agent::AgentSession::AgentSessionMode::Refining );
 		if( !session ) {
 			std::cerr << "rise --agent-http: could not load scene '" << sceneArg
 			          << "' (not native-v7, or a derive error); continuing with no head.\n";

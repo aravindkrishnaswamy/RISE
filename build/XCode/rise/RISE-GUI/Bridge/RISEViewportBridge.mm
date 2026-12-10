@@ -3701,8 +3701,15 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     // whole reason sharing is opt-in rather than automatic. Passing a handle
     // here would silently leak the user's viewport to whoever holds the
     // bearer token.
+    //
+    // SESSION MODE PINNED to Refining (doc 92 S2): the harness driving this
+    // endpoint owns its own planning, and an MCP session can never flip out
+    // of Building (nothing on the wire calls NoteFinalAnswer), so a scene
+    // opened empty would otherwise refuse every insert until file_build_plan.
     std::unique_ptr<RISE::Agent::AgentSession> session =
-        RISE::Agent::AgentSession::WrapJob(pJob, RISE::Agent::AgentAuthority::External);
+        RISE::Agent::AgentSession::WrapJobWithSessionMode(
+            pJob, RISE::Agent::AgentSession::AgentSessionMode::Refining,
+            RISE::Agent::AgentAuthority::External);
     if (!session) {
         return [[RISEAgentHostedServerInfo alloc]
             initOk:NO port:0 bearerToken:@""
@@ -3728,7 +3735,8 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     // the mutating verbs reach AgentSession, which stages; resolve_proposal
     // stays refused at the dispatcher layer for this session regardless).
     auto adapter = std::make_unique<RISE::Agent::AgentMcpAdapter>(
-        std::move(session), RISE::Agent::AgentAutonomy::Propose);
+        std::move(session), RISE::Agent::AgentAutonomy::Propose,
+        RISE::Agent::McpSessionClass::GuiReview);
 
     auto server = std::make_unique<RISE::Agent::AgentLoopbackHttpServer>(adapter.get());
     if (!server->Bind(/*port=*/0)) {

@@ -4559,7 +4559,10 @@ namespace RISE
 			//     AgentLoopbackHttpServer.  There the EXTERNAL client owns the
 			//     model loop; nothing about a turn ending crosses the wire, and
 			//     MCP has no notification for it.  Such a session that started
-			//     empty therefore stays in BUILDING for its whole life.  That
+			//     empty therefore stays in BUILDING for its whole life -- unless
+			//     the host pins REFINING at construction, which every external
+			//     harness MCP session now does (doc 92 S2; see
+			//     WrapJobWithSessionMode).  For an unpinned session that
 			//     is stated rather than papered over: the alternative would be
 			//     a heuristic (wall-clock, call counts, sniffing text), and a
 			//     wrong guess in the refusal path is worse than a predictable
@@ -4620,27 +4623,39 @@ namespace RISE
 			static bool SceneTextCarriesForm( const std::string& sceneText );
 
 			//! WrapJob, with the session mode PINNED instead of classified
-			//! from the document.  WrapJob and LoadFromFile -- every product
-			//! surface -- classify; this exists for a caller that must place a
-			//! session in a KNOWN mode over a document that would classify the
-			//! other way.  Today that caller is the ONE test binary whose
-			//! subject IS the construction gates: a gate test needs a fixture
-			//! carrying chunks the session did NOT author (that is what a
-			//! cross-element refusal and a "pre-existing content is never
-			//! attributed" RED-PROVE are about), and such a fixture classifies
-			//! REFINING, which would make every gate under test inert and the
-			//! suite green for the wrong reason.
+			//! from the document.  WrapJob and LoadFromFile classify (an
+			//! empty starter is BUILDING, anything with form is REFINING);
+			//! this exists for a caller that must place a session in a KNOWN
+			//! mode over a document that would classify the other way.
 			//!
-			//! Nothing on the wire can reach this, and it exempts the session
-			//! from nothing: a session pinned to Building still transitions on
-			//! NoteFinalAnswer, and one pinned to Refining still never gates.
-			//! StartedEmpty() keeps reporting the DOCUMENT's real answer, so a
-			//! pinned session cannot lie about what it opened.
+			//! Product callers (doc 92 S2): every EXTERNAL-harness MCP session
+			//! pins REFINING -- the headless `--agent-stdio --mcp` and
+			//! `--agent-http` paths (via the LoadFromFile overload below) and
+			//! the GUI-hosted loopback endpoint.  An MCP session can never
+			//! leave BUILDING on its own (nothing on the wire calls
+			//! NoteFinalAnswer), so without the pin an empty starter could not
+			//! be authored without file_build_plan; the harness plans with its
+			//! own model.  The in-app chat path and raw `--agent-stdio`
+			//! JSON-RPC are unchanged.  The other caller is the test binary
+			//! whose subject IS the construction gates, which needs a
+			//! pre-populated fixture pinned to BUILDING.
+			//!
+			//! The mode is chosen by the HOST at construction; nothing on the
+			//! wire can reach it.  A session pinned to Building still
+			//! transitions on NoteFinalAnswer, and one pinned to Refining
+			//! never gates.  StartedEmpty() keeps reporting the DOCUMENT's real
+			//! answer, so a pinned session cannot lie about what it opened.
 			static std::unique_ptr<AgentSession> WrapJobWithSessionMode(
 				IJobPriv* job, AgentSessionMode mode,
 				AgentAuthority authority = AgentAuthority::Owner,
 				std::shared_ptr<AgentImageCache> sharedImageCache =
 					std::shared_ptr<AgentImageCache>() );
+
+			//! LoadFromFile, with the session mode pinned (see
+			//! WrapJobWithSessionMode).  Null when the scene fails to load.
+			static std::unique_ptr<AgentSession> LoadFromFile( const std::string& path,
+			                                                    AgentAuthority authority,
+			                                                    AgentSessionMode mode );
 
 			//! The structured result of FinishElement.  `ok` false means the
 			//! call did nothing at all -- no phase change, no attribution

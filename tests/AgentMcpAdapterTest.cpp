@@ -1377,6 +1377,51 @@ int main()
 			Check( AgentRpcVerbIsReadSafe( v ), std::string( "S1 sanity: " ) + v + " is on the read-safe autonomy list" );
 	}
 
+
+	//----------------------------------------------------------------------
+	// S2 (doc 92): a session PINNED to Refining authors an empty starter with
+	// the build-plan gate ARMED (this binary opts out globally; re-arm here).
+	//----------------------------------------------------------------------
+	std::printf( "[S2] pinned-Refining session inserts into empty_starter without file_build_plan\n" );
+	{
+		std::ifstream in( "scenes/Templates/empty_starter.RISEscene", std::ios::binary );
+		std::string starter( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+		Check( !starter.empty(), "S2 read scenes/Templates/empty_starter.RISEscene (run from the repo root)" );
+		const std::string startPath = WriteTemp( "rise_mcp_adapter_s2_starter.RISEscene", starter );
+
+		AgentSession::SetBuildPlanGateDefaultEnabled( true );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "chunkText", JsonValue::MakeString( "sphere_geometry\n{\n\tname s2_sph\n\tradius 0.5\n}\n" ) );
+
+		// Control: the classified (unpinned) session is BUILDING and refuses.
+		{
+			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( startPath );
+			Check( u && u->SessionMode() == AgentSession::AgentSessionMode::Building,
+			       "S2 control: an unpinned session over the starter is BUILDING" );
+			AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 8001, "insert_chunk", args ) ), 8001 );
+			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "file_build_plan" ) != std::string::npos,
+			       "S2 control: the unpinned insert_chunk is refused naming file_build_plan" );
+		}
+		// The pin: REFINING, the insert lands.
+		{
+			std::unique_ptr<AgentSession> p = AgentSession::LoadFromFile(
+				startPath, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+			Check( p && p->SessionMode() == AgentSession::AgentSessionMode::Refining && p->StartedEmpty(),
+			       "S2 the pinned session is REFINING and still reports StartedEmpty()" );
+			AgentMcpAdapter a( std::move( p ), AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 8002, "insert_chunk", args ) ), 8002 );
+			const JsonValue& result = env.get( "result" );
+			const std::string text = result.get( "content" ).at( 0 ).get( "text" ).asString();
+			Check( !env.has( "error" ) && !result.get( "isError" ).asBool( true ) &&
+			       text.find( "\"applied\":true" ) != std::string::npos,
+			       "S2 the pinned session's insert_chunk{sphere_geometry} applies (" + text.substr( 0, 120 ) + ")" );
+		}
+		AgentSession::SetBuildPlanGateDefaultEnabled( false );
+		std::remove( startPath.c_str() );
+	}
+
 	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL
 	// session still speaks valid MCP (initialize/tools/list work; a

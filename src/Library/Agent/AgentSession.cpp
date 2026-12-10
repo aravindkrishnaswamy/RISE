@@ -1010,6 +1010,16 @@ namespace RISE
 				                  std::shared_ptr<AgentImageCache>() ) );
 		}
 
+		std::unique_ptr<AgentSession> AgentSession::LoadFromFile( const std::string& path,
+		                                                          AgentAuthority authority,
+		                                                          AgentSessionMode mode )
+		{
+			std::unique_ptr<AgentSession> s = LoadFromFile( path, authority );
+			// The PIN; mStartedEmpty keeps the document's real answer.
+			if( s ) s->mSessionMode = mode;
+			return s;
+		}
+
 		std::unique_ptr<AgentSession> AgentSession::WrapJob( IJobPriv* job, AgentAuthority authority,
 		                                                     std::shared_ptr<AgentImageCache> sharedImageCache )
 		{
