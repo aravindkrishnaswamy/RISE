@@ -401,7 +401,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     `ChunkParserRegistry.cpp` on `pattern`, `output_prefix`, `checkpoint_prefix` and every
     simulation chunk's `cache`.
   - New `AgentSession::CheckOutputPathDelta_` is called from the common commit funnel and from
-    `StageProposal`.
+    the staging path (before `SceneEditController::StageProposal`).
   - `AgentMcpAdapter.cpp`: `sim_bake` visible again for Headless and GuiFull.
 - **Behaviour.** As in §3.4. The refusal text names the parameter and the rule. `InProcess` is
   unaffected.
