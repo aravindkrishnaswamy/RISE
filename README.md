@@ -108,7 +108,7 @@ without a Metal device module, because the Homebrew fallback is built
 CPU-device-only and would silently ship a DMG that cannot denoise on the GPU.
 
 The current dependency stack produces an Apple Silicon (`arm64`) app and uses
-the Xcode project's deployment target (currently macOS 26.2). The default uses
+the Xcode project's deployment target (currently macOS 27.0). The default uses
 an ad-hoc signature. For public distribution, provide a Developer ID
 Application identity and a `notarytool` keychain profile; the script then
 signs, notarizes, and staples the DMG:

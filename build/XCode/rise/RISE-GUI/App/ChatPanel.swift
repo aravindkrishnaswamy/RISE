@@ -397,15 +397,9 @@ struct ChatPanel: View {
         for provider in providers {
             guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) else { continue }
             group.enter()
-            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) { item, _ in
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
                 defer { group.leave() }
-                var url: URL?
-                if let data = item as? Data {
-                    url = URL(dataRepresentation: data, relativeTo: nil)
-                } else if let u = item as? URL {
-                    url = u
-                }
-                if let url {
+                if let url, url.isFileURL {
                     lock.lock()
                     urls.append(url)
                     lock.unlock()
