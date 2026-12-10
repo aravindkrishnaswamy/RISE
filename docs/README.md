@@ -84,7 +84,7 @@ owns registered chunks and descriptors (`ChunkDescriptor.h`, 194 keywords).
 ## Editor, GUI, and Agent Surface
 
 - [GUI_ROADMAP.md](GUI_ROADMAP.md): umbrella GUI roadmap (desktop workspace, Material Editor Slices 1–6, `ObjectGraphCanvas`, 5-provider agent stack, macOS `SimulationsPanel` shipped; A1/A3/A5, C3, D4–D7, Windows `SimulationsPanel`, and Android parity gaps open)
-- [INTERACTIVE_EDITOR_PLAN.md](INTERACTIVE_EDITOR_PLAN.md): viewport execution record (pinned by `SourceHygieneTest`)
+- [INTERACTIVE_EDITOR_PLAN.md](INTERACTIVE_EDITOR_PLAN.md): viewport execution record
 - [gui/ADR_DOCUMENT_FIRST_EDITOR.md](gui/ADR_DOCUMENT_FIRST_EDITOR.md), [gui/CROSS_PLATFORM_ARCHITECTURE.md](gui/CROSS_PLATFORM_ARCHITECTURE.md), and [gui/EDITOR_STATE_AND_TRANSACTION_HARDENING.md](gui/EDITOR_STATE_AND_TRANSACTION_HARDENING.md): document-first CST authority, shared-vs-platform boundaries, and transaction hardening
 - [gui/APPROACHABILITY_FOUNDATION.md](gui/APPROACHABILITY_FOUNDATION.md), [gui/CAMERAS_AND_VIEWS.md](gui/CAMERAS_AND_VIEWS.md), [gui/ENTITY_CREATION.md](gui/ENTITY_CREATION.md), and [gui/VALIDATION_ARCHITECTURE.md](gui/VALIDATION_ARCHITECTURE.md): presets/templates, cameras/named views, outliner CRUD, and two-tier validation
 - [gui/NODE_GRAPH_CANVAS.md](gui/NODE_GRAPH_CANVAS.md), [gui/MATERIAL_EDITOR.md](gui/MATERIAL_EDITOR.md), [gui/SPECTRAL_DIFFERENTIATORS.md](gui/SPECTRAL_DIFFERENTIATORS.md), [gui/RENDER_MODES.md](gui/RENDER_MODES.md), and [gui/RENDER_COORDINATOR.md](gui/RENDER_COORDINATOR.md): Material Editor, `ObjectGraphCanvas`, spectral widgets, viewport render modes, and render coordination
