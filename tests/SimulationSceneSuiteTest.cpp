@@ -1928,6 +1928,78 @@ namespace
 	}
 }
 
+// Phase 0 slice 1f: a rigid drop whose ball a cloth sheet catches, coupled through a
+// simulation_group (`group`) or one way through the sheet's port_source (`feed`).
+std::string CoupledSceneText( const std::string& group, const std::string& feed )
+{
+	return std::string( "RISE ASCII SCENE 7\n\nanimation_options\n{\n\ttime_start 0\n\ttime_end 1\n\tnum_frames 7\n}\n\n" )
+		+ "film\n{\n\twidth 64\n\theight 36\n}\n\n"
+		"pinhole_camera\n{\n\tlocation 1.2 0.8 1.6\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40\n}\n\n"
+		"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
+		"rigid_simulation\n{\n\tname drop\n\tframes 7\n\tcache caches/drop\n\tbody_object ball mass 0.05\n}\n\n"
+		"sphere_geometry\n{\n\tname geo_ball\n\tradius 0.1\n}\n\n"
+		"standard_object\n{\n\tname ball\n\tgeometry geo_ball\n\tposition 0 0.15 0\n\ttransform_source drop.bodies[ball]\n}\n\n"
+		"cloth_simulation\n{\n\tname sheet\n\tsize_u 0.6\n\tsize_v 0.6\n\tvertices_u 9\n\tvertices_v 9\n\tframes 7\n"
+		"\tcache caches/sheet\n\torigin -0.3 0 0.3\n\tpin u0v0\n\tpin u1v0\n\tpin u0v1\n\tpin u1v1\n\tcollider_port ball\n" + feed + "}\n\n"
+		"simulated_mesh_geometry\n{\n\tname cloth\n\tsource sheet.surface\n\tdouble_sided TRUE\n}\n\n"
+		"standard_object\n{\n\tname net\n\tgeometry cloth\n}\n\n" + group +
+		"pathtracing_pel_rasterizer\n{\n\tsamples 1\n\toidn_denoise FALSE\n}\n\n";
+}
+
+// Phase 0 slice 1f: live playback steps one solver alone, so it refuses a coupled
+// simulation (a group member, or a port_source simulation) and names the run to bake,
+// where it used to step the member solo; the status does not offer it as interactive.
+void TestLiveRefusesCoupled( const fs::path& scratch )
+{
+	std::printf( "live playback refuses coupled simulations\n" );
+	const fs::path dir = scratch / "coupled";
+	std::error_code ec;
+	fs::create_directories( dir, ec );
+	const std::string group = "simulation_group\n{\n\tname tramp\n\tcache caches/tramp\n\tmembers drop\n\tmembers sheet\n"
+		"\tconnect drop.body_state -> sheet.collider_surface via rigid_surface body=ball\n"
+		"\tconnect sheet.collider_reaction -> drop.body_load via contact_reaction targets=ball\n"
+		"\tpolicy implicit\n\tmember_order drop sheet\n\ttolerance 1e-6\n\tabsolute_tolerance 1e-4\n}\n\n";
+	{
+		Viewport v( CoupledSceneText( group, "" ), dir );
+		if( !v.ctrl ) { Check( false, "the group scene loads and the viewport starts" ); return; }
+		std::string error;
+		for( const char* member : { "sheet", "drop" } ) {
+			error.clear();
+			Check( !v.ctrl->LiveSimulationAttachSimulation( member, error ) &&
+				error.find( "member of simulation_group `tramp`" ) != std::string::npos &&
+				error.find( "rise-sim bake <scene> tramp" ) != std::string::npos,
+				std::string( "a group member (" ) + member + ") is refused and the group named", error );
+		}
+		error.clear();
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "tramp", error ) && error.find( "no solver to run" ) != std::string::npos,
+			"the group itself has no solver to run", error );
+		Check( v.ctrl->LiveSimulationCount() == 0, "nothing runs live" );
+		const auto statuses = v.Statuses();
+		bool memberInteractive = false, configured = statuses.size() == 3;
+		for( const auto& s : statuses ) {
+			if( s.name == "tramp" ) continue;
+			memberInteractive = memberInteractive || s.interactive;
+			configured = configured && !s.expectedKey.empty();
+		}
+		Check( configured && !memberInteractive, "the members are planned but not offered as interactive" );
+	}
+	{
+		const std::string feed = "\tport_source collider_surface from drop.bodies via rigid_surface body=ball\n";
+		Viewport v( CoupledSceneText( "", feed ), dir );
+		if( !v.ctrl ) { Check( false, "the port_source scene loads and the viewport starts" ); return; }
+		std::string error;
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "sheet", error ) &&
+			error.find( "port_source" ) != std::string::npos && error.find( "rise-sim bake <scene> sheet" ) != std::string::npos,
+			"a port_source simulation is refused", error );
+		Check( v.ctrl->LiveSimulationCount() == 0, "nothing runs live" );
+		// The simulation it reads is not coupled by that: it still runs live.
+		error.clear();
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "its upstream still runs live", error );
+		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
+		Check( v.ctrl->LiveSimulationDetach( "ball", error ), "detach the upstream", error );
+	}
+}
+
 int Run()
 {
 	std::setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -1946,6 +2018,7 @@ int Run()
 	TestPlaybackRule( scratch );
 	TestLiveRigid( scratch );
 	TestRecordRigid( scratch );
+	TestLiveRefusesCoupled( scratch );
 	fs::remove_all( RISE::TestSupport::ScratchTestRoot( "simlv_" ), ec );
 	std::printf( "\n%d passed, %d failed\n", passes, failures );
 	return failures ? 1 : 0;
