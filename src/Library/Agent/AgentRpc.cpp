@@ -1312,6 +1312,11 @@ namespace RISE
 			return IsCleanChunkSuccess( cr );
 		}
 
+		bool AgentRpcVerbIsReadSafe( const std::string& method )
+		{
+			return IsReadSafeVerb( method );
+		}
+
 		std::string AgentRpcBatchChunkResultJsonText( const AgentChunkResult& cr, const std::string& element )
 		{
 			return JsonSerialize( BatchChunkResultJson( cr, element ) );

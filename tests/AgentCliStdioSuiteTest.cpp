@@ -424,6 +424,11 @@ int Run()
 		       "initialize response carries protocolVersion 2025-03-26" );
 		Check( ok && env.get( "result" ).get( "serverInfo" ).get( "name" ).asString() == "rise",
 		       "initialize response carries serverInfo.name == \"rise\"" );
+		{
+			const std::string ins = ok ? env.get( "result" ).get( "instructions" ).asString() : std::string();
+			Check( !ins.empty() && ins.size() <= 1200 && ins.find( "headless" ) != std::string::npos,
+			       "S1 initialize carries the Headless-class instructions (<= 1200 bytes)" );
+		}
 	}
 
 	// (2) The SECOND response line is tools/list (id==2), NOT the

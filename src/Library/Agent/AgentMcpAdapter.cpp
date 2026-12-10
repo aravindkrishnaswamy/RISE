@@ -15,6 +15,7 @@
 #include "../RISE_API.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -34,12 +35,17 @@ namespace RISE
 			const int kInvalidParams  = -32602;
 			const int kInternalError  = -32603;
 
-			// The MCP protocol revision this adapter implements.  2025-03-26
-			// is the last revision before batch JSON-RPC requests were
-			// dropped from the spec -- and this adapter does not support
-			// batching either, so it is the natural, honest baseline (see
-			// the file header's doc for the full rationale).
-			const char* const kProtocolVersion = "2025-03-26";
+			// MCP protocol revisions this adapter speaks ({2025-06-18,
+			// 2025-03-26, 2024-11-05}).  The client's requested version is
+			// echoed when it is one of these; anything else is answered with
+			// kLatestProtocolVersion.  Batching is rejected under all of them.
+			// 2025-11-25 is deliberately not echoed: it needs a written
+			// checklist pass against that revision's server MUSTs first.
+			const char* const kLatestProtocolVersion = "2025-06-18";
+			bool IsSupportedProtocolVersion( const std::string& v )
+			{
+				return v == kLatestProtocolVersion || v == "2025-03-26" || v == "2024-11-05";
+			}
 
 			//! Build a JSON-RPC success envelope {jsonrpc,id,result}.
 			std::string MakeSuccess( const JsonValue& id, const JsonValue& result )
@@ -206,6 +212,28 @@ namespace RISE
 				tool.set( "name", JsonValue::MakeString( name ) );
 				tool.set( "description", JsonValue::MakeString( description ) );
 				tool.set( "inputSchema", inputSchema );
+				// MCP tool annotations (hints for the client's permission UX).
+				// readOnlyHint is the dispatcher's own read-safe predicate (one
+				// source of truth); destructiveHint marks verbs that remove
+				// content or rewrite history (save_scene arrives in a later
+				// slice and is listed so the hint is right when it does).
+				// Read-safe by the dispatcher's predicate, EXCEPT verbs that
+				// change per-session state (build plan / element phase, the
+				// imagined target, the render anchor, job cancellation): a
+				// client must not auto-approve those as pure reads.
+				const bool changesSessionState =
+					( name == "set_render_anchor" || name == "file_build_plan" ||
+					  name == "finish_element"    || name == "reopen_element" ||
+					  name == "imagine_scene"     || name == "render_cancel" );
+				const bool readSafe = ( AgentRpcVerbIsReadSafe( name ) && !changesSessionState );
+				const bool destructive = ( name == "remove_chunk" || name == "remove_chunks" ||
+				                           name == "revert_to_revision" || name == "save_scene" );
+				JsonValue ann = JsonValue::MakeObject();
+				ann.set( "readOnlyHint", JsonValue::MakeBool( readSafe ) );
+				ann.set( "destructiveHint", JsonValue::MakeBool( destructive ) );
+				ann.set( "idempotentHint", JsonValue::MakeBool( readSafe || name == "save_scene" ) );
+				ann.set( "openWorldHint", JsonValue::MakeBool( false ) );
+				tool.set( "annotations", ann );
 				return tool;
 			}
 
@@ -3019,10 +3047,45 @@ namespace RISE
 			}
 		}
 
-		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy )
+		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy,
+		                                  McpSessionClass sessionClass )
 			: mDispatcher( new AgentRpcDispatcher( std::move( session ), autonomy ) )
 			, mAutonomy( autonomy )
+			, mSessionClass( sessionClass )
 		{
+		}
+
+		std::string AgentMcpAdapter::InstructionsFor( McpSessionClass cls )
+		{
+			std::string t =
+				"RISE is a physically based renderer; this server edits a .RISEscene document "
+				"through typed verbs and renders previews.\n"
+				"Edit loop: read_document (note headVersion) -> insert_chunks or propose_patch with "
+				"baseHeadVersion (a stale one returns a conflict; re-read and retry) -> "
+				"render{imageMaxEdge:256} to look at the result. read_schema lists chunk kinds and "
+				"parameters. Pull guidance with read_skill (skills are not preloaded; read the "
+				"relevant one before building).\n";
+			switch( cls ) {
+				case McpSessionClass::GuiReview:
+					t += "Posture: REVIEW. Edits are staged as proposals that the user approves in the "
+					     "RISE window; they are not applied until then. Re-read the document after approval.\n";
+					break;
+				case McpSessionClass::GuiFull:
+					t += "Posture: FULL CONTROL. Edits commit immediately and appear live in the user's "
+					     "window; the user can undo them. revert_to_revision backs out.\n";
+					break;
+				case McpSessionClass::Headless:
+					t += "Posture: headless. Edits commit to an in-memory document of the scene given at "
+					     "launch (refused under --agent-autonomy=read; the default is read). "
+					     "revert_to_revision backs out.\n";
+					break;
+				case McpSessionClass::InProcess:
+					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
+					break;
+			}
+			t += "Limits: render previews are capped at 256 px and 16 spp. Responses carry images as "
+			     "image blocks (not text).";
+			return t;
 		}
 
 		AgentMcpAdapter::~AgentMcpAdapter()
@@ -3044,12 +3107,16 @@ namespace RISE
 					return MakeError( idValue, kParseError, "Parse error: " + parseErr );
 				}
 
-				// (2) MCP 2025-03-26 dropped JSON-RPC batching: a top-level
-				// ARRAY envelope is rejected cleanly rather than silently
-				// processing (or crashing on) only the first element.
+				// (2) A top-level ARRAY (JSON-RPC batch) is rejected under EVERY
+				// protocol version.  2025-03-26 added batching and 2025-06-18
+				// removed it, but accepting batches would also let a body slip
+				// past the HTTP transport's mutating-call rate limit
+				// (IsMutatingMcpToolCall inspects object bodies only), and no
+				// target harness sends them.  Rejected cleanly rather than
+				// silently processing only the first element.
 				if( req.isArray() ) {
 					return MakeError( idValue, kInvalidRequest,
-						"Invalid Request: batch (array) requests are not supported (MCP 2025-03-26 dropped JSON-RPC batching)" );
+						"Invalid Request: batch (array) requests are not supported" );
 				}
 
 				// (3) Envelope must be an object -> else -32600.
@@ -3116,15 +3183,28 @@ namespace RISE
 				// of MCP capabilities).
 				//----------------------------------------------------------
 				if( m == "initialize" ) {
-					std::string echoedVersion = kProtocolVersion;
+					std::string echoedVersion = kLatestProtocolVersion;
 					if( const JsonValue* pv = params.find( "protocolVersion" ) ) {
-						if( pv->isString() && pv->asString() == kProtocolVersion ) {
+						// Echo a recognized client version; an unrecognized
+						// one is answered with our latest so the client can
+						// decide whether to proceed.
+						if( pv->isString() && IsSupportedProtocolVersion( pv->asString() ) ) {
 							echoedVersion = pv->asString();
 						}
-						// An unrecognized client protocolVersion: honestly
-						// report OUR baseline (not the client's unrecognized
-						// one) so the client can decide whether to proceed --
-						// matches the file header's documented contract.
+					}
+
+					// RISE_MCP_TRACE=1: ground truth for what each harness
+					// actually sends.  stderr only; never headers or tokens.
+					if( const char* trace = std::getenv( "RISE_MCP_TRACE" ) ) {
+						if( trace[0] == '1' && trace[1] == '\0' ) {
+							std::string cinfo = "null", caps = "null", reqv = "null";
+							if( const JsonValue* ci = params.find( "clientInfo" ) ) cinfo = JsonSerialize( *ci );
+							if( const JsonValue* cp = params.find( "capabilities" ) ) caps = JsonSerialize( *cp );
+							if( const JsonValue* pv = params.find( "protocolVersion" ) ) reqv = JsonSerialize( *pv );
+							std::fprintf( stderr,
+								"[rise mcp trace] initialize protocolVersion=%s answered=%s clientInfo=%s capabilities=%s\n",
+								reqv.c_str(), echoedVersion.c_str(), cinfo.c_str(), caps.c_str() );
+						}
 					}
 
 					JsonValue capabilities = JsonValue::MakeObject();
@@ -3144,6 +3224,7 @@ namespace RISE
 					result.set( "protocolVersion", JsonValue::MakeString( echoedVersion ) );
 					result.set( "capabilities", capabilities );
 					result.set( "serverInfo", serverInfo );
+					result.set( "instructions", JsonValue::MakeString( InstructionsFor( mSessionClass ) ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -3271,10 +3352,18 @@ namespace RISE
 						// here (unlike the old hand-rolled condition).
 						content.push_back( ImageBlock(
 							innerResult.get( "png_base64" ).asString(), "image/png" ) );
-						// Metadata as text (byteLength/width/height), and the
-						// base64 too (for a client that wants the raw field
-						// rather than to decode the image block).
-						content.push_back( TextBlock( JsonSerialize( innerResult ) ) );
+						// Metadata as text (byteLength/width/height).  The base64
+						// is NOT repeated here: the image block carries it, and a
+						// second copy cost tens of thousands of tokens per call.
+						// Rebuild WITHOUT any png_base64 member: a render result can
+						// carry the key more than once (last wins on lookup), and a
+						// plain set() would leave the earlier copy in the text.
+						JsonValue textResult = JsonValue::MakeObject();
+						for( const auto& kv : innerResult.members() ) {
+							if( kv.first != "png_base64" ) textResult.set( kv.first, kv.second );
+						}
+						textResult.set( "png_base64", JsonValue::MakeString( "<omitted: see image block>" ) );
+						content.push_back( TextBlock( JsonSerialize( textResult ) ) );
 						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
 					}
 

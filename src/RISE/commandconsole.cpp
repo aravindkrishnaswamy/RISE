@@ -285,7 +285,7 @@ static int RunAgentMcpStdio( const char* sceneArg, RISE::Agent::AgentAutonomy au
 		}
 	}
 
-	RISE::Agent::AgentMcpAdapter adapter( std::move( session ), autonomy );
+	RISE::Agent::AgentMcpAdapter adapter( std::move( session ), autonomy, RISE::Agent::McpSessionClass::Headless );
 
 	std::string line;
 	while( std::getline( std::cin, line ) ) {
@@ -354,7 +354,7 @@ static int RunAgentHttp( const char* sceneArg, RISE::Agent::AgentAutonomy autono
 		}
 	}
 
-	RISE::Agent::AgentMcpAdapter adapter( std::move( session ), autonomy );
+	RISE::Agent::AgentMcpAdapter adapter( std::move( session ), autonomy, RISE::Agent::McpSessionClass::Headless );
 	RISE::Agent::AgentLoopbackHttpServer server( &adapter );
 
 	if( !server.Bind( port ) ) {

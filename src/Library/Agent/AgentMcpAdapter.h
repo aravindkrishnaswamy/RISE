@@ -48,13 +48,23 @@
 //    width/height) -- so an MCP vision-capable client sees the rendered
 //    frame inline, not just a base64 string it has to know to decode.
 //
-//    Protocol version: this adapter implements the 2025-03-26 MCP
-//    revision (the last version before batch JSON-RPC requests were
-//    removed from the spec -- and this adapter also does not support
-//    batching, so this is the natural baseline).  `initialize` echoes
-//    the client's requested protocolVersion when RECOGNIZED (currently
-//    only "2025-03-26"); otherwise it reports this adapter's own
-//    baseline version so the client can decide whether to proceed.
+//    Protocol version: `initialize` echoes the client's requested
+//    protocolVersion when it is one of {2025-06-18, 2025-03-26,
+//    2024-11-05}; any other value is answered with 2025-06-18.  JSON-RPC
+//    batching (ADDED by 2025-03-26, REMOVED by 2025-06-18) is rejected
+//    under every version: a top-level array would bypass the HTTP
+//    transport's mutating-call rate limit (IsMutatingMcpToolCall reads
+//    object bodies only), and no target harness batches.
+//
+//    Session class: the constructor's McpSessionClass (default InProcess,
+//    i.e. today's behaviour) selects the `instructions` text returned by
+//    `initialize` (<= kMaxInstructionsBytes).  Nothing on the wire can
+//    change it.  Every tool in tools/list carries MCP `annotations`
+//    (readOnlyHint == AgentRpcVerbIsReadSafe except session-state
+//    mutators such as set_render_anchor / file_build_plan, destructiveHint on the
+//    removal / revert verbs, idempotentHint on read verbs, openWorldHint
+//    false).  RISE_MCP_TRACE=1 logs each initialize's
+//    protocolVersion/clientInfo/capabilities to stderr (never headers).
 //
 //    Ownership: constructed FROM a unique_ptr<AgentSession> (mirroring
 //    AgentRpcDispatcher's own ownership style) and OWNS an internal
@@ -98,6 +108,7 @@
 
 #include "AgentRpc.h"   // AgentAutonomy (small header; the enum + dispatcher decl only)
 
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -106,6 +117,20 @@ namespace RISE
 	namespace Agent
 	{
 		class AgentSession;
+
+		//! Which kind of host an adapter serves.  One predicate for the
+		//! `instructions` text now and (later slices) tool visibility and
+		//! limits.  InProcess = tests and in-app (today's behaviour).
+		enum class McpSessionClass
+		{
+			InProcess,
+			Headless,    //!< `--agent-stdio --mcp`, `--agent-http`
+			GuiReview,   //!< GUI-hosted endpoint, External/Propose
+			GuiFull      //!< GUI-hosted endpoint, trusted commit posture
+		};
+
+		//! Upper bound (bytes) on the `instructions` string, test-gated.
+		const std::size_t kMcpMaxInstructionsBytes = 1200;
 
 		//! An MCP-over-stdio envelope adapter wrapping an AgentRpcDispatcher.
 		//! See the file header above for the full method mapping.
@@ -121,7 +146,8 @@ namespace RISE
 			//! existing call site keeps today's unrestricted behaviour
 			//! without an edit.
 			explicit AgentMcpAdapter( std::unique_ptr<AgentSession> session,
-			                          AgentAutonomy autonomy = AgentAutonomy::Commit );
+			                          AgentAutonomy autonomy = AgentAutonomy::Commit,
+			                          McpSessionClass sessionClass = McpSessionClass::InProcess );
 			~AgentMcpAdapter();
 
 			//! Handle ONE line of MCP JSON-RPC input.  Returns the response
@@ -132,14 +158,18 @@ namespace RISE
 			//! response.  The caller (the `--mcp` stdio loop) must skip
 			//! writing a line when this returns empty.
 			//!
-			//! NEVER throws: malformed JSON -> -32700; a non-object /
-			//! batch-array envelope -> a clean rejection (MCP 2025-03-26
-			//! dropped batching); an unknown method -> -32601; a bad
+			//! NEVER throws: malformed JSON -> -32700; a non-object / batch-array
+			//! envelope -> a clean rejection (batching is never accepted); an unknown method -> -32601; a bad
 			//! `tools/call` shape -> -32602; an internal failure / escaped
 			//! exception -> -32603.
 			std::string HandleLine( const std::string& mcpRequestLine );
 
+			//! The `instructions` text `initialize` returns for `cls`
+			//! (<= kMcpMaxInstructionsBytes).  Exposed for tests.
+			static std::string InstructionsFor( McpSessionClass cls );
+
 		private:
+
 			AgentMcpAdapter( const AgentMcpAdapter& );             // deleted
 			AgentMcpAdapter& operator=( const AgentMcpAdapter& );  // deleted
 
@@ -149,6 +179,7 @@ namespace RISE
 			// is already deleted below, so this adds no new restriction,
 			// only forecloses a future setter reintroducing mutability.
 			const AgentAutonomy                 mAutonomy;
+			const McpSessionClass               mSessionClass;
 		};
 	}
 }

@@ -113,6 +113,12 @@ namespace RISE
 		bool        AgentRpcIsCleanChunkSuccess( const AgentChunkResult& cr );
 		std::string AgentRpcBatchChunkResultJsonText( const AgentChunkResult& cr, const std::string& element );
 
+		//! Exported view of AgentRpc.cpp's IsReadSafeVerb (the single source of
+		//! truth for "touches neither document nor filesystem").  AgentMcpAdapter
+		//! derives each tool's `readOnlyHint` annotation from it; tests use it
+		//! as the parity oracle.
+		bool        AgentRpcVerbIsReadSafe( const std::string& method );
+
 		//! Launch-time wire autonomy posture (class default: Commit; CLI default: Read).
 		enum class AgentAutonomy
 		{

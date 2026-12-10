@@ -28,6 +28,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/AgentRpc.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Agent/Base64.h"
@@ -58,6 +59,37 @@ static void Check( bool c, const std::string& w )
 }
 
 // Same tiny inline native-v7 scene the other agentic-surface tests use.
+// Longest run of base64-alphabet characters in `text` (a duplicated PNG in a
+// text block shows up as a run of tens of thousands).
+static std::size_t LongestBase64Run( const std::string& text )
+{
+	std::size_t best = 0, cur = 0;
+	for( char c : text ) {
+		const bool b64 = ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) ||
+		                 ( c >= '0' && c <= '9' ) || c == '+' || c == '/' || c == '=';
+		if( b64 ) { if( ++cur > best ) best = cur; } else cur = 0;
+	}
+	return best;
+}
+
+// S1 (doc 92): every text block of an image-bearing result must be free of the
+// duplicated PNG, while the image block itself still carries it.
+static void CheckNoBase64InText( const JsonValue& content, const std::string& who )
+{
+	bool sawImage = false, sawText = false;
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		const JsonValue& block = content.at( i );
+		const std::string type = block.get( "type" ).asString();
+		if( type == "image" ) sawImage = true;
+		if( type == "text" ) {
+			sawText = true;
+			Check( LongestBase64Run( block.get( "text" ).asString() ) <= 64,
+			       who + ": text block carries no base64 run longer than 64 chars" );
+		}
+	}
+	Check( sawImage && sawText, who + ": result has both an image block and a text block" );
+}
+
 static const char* const kScene =
 	"RISE ASCII SCENE 7\n"
 	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
@@ -217,8 +249,8 @@ int main()
 		params.set( "protocolVersion", JsonValue::MakeString( "1999-01-01" ) );
 		const std::string resp = mcp.HandleLine( Req( 2, "initialize", params ) );
 		JsonValue env = ParseResponse( resp, 2 );
-		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-03-26",
-		       "initialize with an unrecognized client protocolVersion reports the adapter's own baseline" );
+		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-06-18",
+		       "initialize with an unrecognized client protocolVersion reports the adapter's latest (2025-06-18)" );
 	}
 
 	//----------------------------------------------------------------------
@@ -683,6 +715,14 @@ int main()
 			}
 		}
 		Check( foundImageBlock, "tools/call(read_image) content includes a {type:\"image\"} block" );
+		CheckNoBase64InText( content, "S1 read_image" );
+		for( std::size_t i = 0; i < content.size(); ++i ) {
+			if( content.at( i ).get( "type" ).asString() != "text" ) continue;
+			const std::string text = content.at( i ).get( "text" ).asString();
+			Check( text.find( "<omitted: see image block>" ) != std::string::npos &&
+			       text.find( "byteLength" ) != std::string::npos,
+			       "S1 read_image: text block keeps the metadata and names the omission placeholder" );
+		}
 	}
 
 	//----------------------------------------------------------------------
@@ -816,6 +856,7 @@ int main()
 		Check( foundStats,
 		       "tools/call(render{imageMaxEdge}) still carries a {type:\"text\"} block with the "
 		       "render statistics (byteLength/imageWidth/...) alongside the image block" );
+		CheckNoBase64InText( content, "S1 render{imageMaxEdge}" );
 	}
 	// Doc 91 V2 (2026-10-17): render{zoom} over the MCP transport -- the param
 	// reaches the session, the `zoom` result block comes back in the text content,
@@ -1231,6 +1272,109 @@ int main()
 		JsonValue env = ParseResponse( resp, 33 );
 		Check( env.get( "error" ).get( "code" ).asNumber() == -32601.0,
 		       "unknown top-level method -> error.code == -32601" );
+	}
+
+
+	//----------------------------------------------------------------------
+	// S1 (doc 92): protocol negotiation, batching under 2025-03-26,
+	// `instructions`, and tool annotations.
+	//----------------------------------------------------------------------
+	std::printf( "[S1] protocol version echo table\n" );
+	{
+		struct Row { const char* ask; const char* answer; };
+		static const Row kRows[] = {
+			{ "2025-06-18", "2025-06-18" }, { "2025-03-26", "2025-03-26" },
+			{ "2025-11-25", "2025-06-18" }, { "2024-11-05", "2024-11-05" },
+			{ "1999-01-01", "2025-06-18" }
+		};
+		int id = 6000;
+		for( const Row& r : kRows ) {
+			JsonValue params = JsonValue::MakeObject();
+			params.set( "protocolVersion", JsonValue::MakeString( r.ask ) );
+			JsonValue env = ParseResponse( mcp.HandleLine( Req( ++id, "initialize", params ) ), id );
+			Check( env.get( "result" ).get( "protocolVersion" ).asString() == r.answer,
+			       std::string( "S1 initialize(" ) + r.ask + ") answers " + r.answer );
+		}
+		// No protocolVersion at all -> latest.
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( ++id, "initialize", JsonValue::MakeObject() ) ), id );
+		Check( env.get( "result" ).get( "protocolVersion" ).asString() == "2025-06-18",
+		       "S1 initialize without protocolVersion answers 2025-06-18" );
+	}
+
+	std::printf( "[S1] batch arrays are rejected under every protocol version\n" );
+	{
+		AgentMcpAdapter b( AgentSession::LoadFromFile( scenePath ) );
+		const std::string batch =
+			"[" + ReqToolCall( 7001, "read_document", JsonValue::MakeObject() ) + "," +
+			      Req( 7002, "ping", JsonValue::MakeObject() ) + "]";
+		const char* const versions[] = { "", "2025-03-26", "2025-06-18", "2024-11-05" };
+		int id = 7000;
+		for( const char* v : versions ) {
+			if( v[0] ) {
+				JsonValue p = JsonValue::MakeObject();
+				p.set( "protocolVersion", JsonValue::MakeString( v ) );
+				b.HandleLine( Req( ++id, "initialize", p ) );
+			}
+			JsonValue env; std::string err;
+			Check( JsonParse( b.HandleLine( batch ), env, err ) && env.isObject() &&
+			       env.get( "error" ).get( "code" ).asNumber() == -32600.0,
+			       std::string( "S1 a batch is rejected with -32600 (negotiated '" ) + v + "')" );
+		}
+		Check( !ParseResponse( b.HandleLine( Req( 7050, "ping", JsonValue::MakeObject() ) ), 7050 ).has( "error" ),
+		       "S1 the adapter still serves normally after batch rejections" );
+	}
+
+	std::printf( "[S1] instructions: present, <= 1200 bytes, per class\n" );
+	{
+		const McpSessionClass classes[] = { McpSessionClass::InProcess, McpSessionClass::Headless,
+		                                    McpSessionClass::GuiReview, McpSessionClass::GuiFull };
+		std::string seen[4];
+		int k = 0;
+		for( McpSessionClass c : classes ) {
+			AgentMcpAdapter a( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, c );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 7100 + k, "initialize", JsonValue::MakeObject() ) ), 7100 + k );
+			const std::string ins = env.get( "result" ).get( "instructions" ).asString();
+			Check( !ins.empty() && ins.size() <= 1200, "S1 instructions non-empty and <= 1200 bytes (class " + std::to_string( k ) + ")" );
+			Check( ins == AgentMcpAdapter::InstructionsFor( c ), "S1 instructions match InstructionsFor (class " + std::to_string( k ) + ")" );
+			Check( ins.find( "read_skill" ) != std::string::npos && ins.find( "baseHeadVersion" ) != std::string::npos,
+			       "S1 instructions name the edit loop and read_skill (class " + std::to_string( k ) + ")" );
+			seen[k++] = ins;
+		}
+		Check( seen[1] != seen[2] && seen[2] != seen[3] && seen[1] != seen[3],
+		       "S1 Headless, GuiReview and GuiFull instructions differ (posture text)" );
+		// The default-constructed adapter is InProcess.
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( 7200, "initialize", JsonValue::MakeObject() ) ), 7200 );
+		Check( env.get( "result" ).get( "instructions" ).asString() == AgentMcpAdapter::InstructionsFor( McpSessionClass::InProcess ),
+		       "S1 the default adapter class is InProcess" );
+	}
+
+	std::printf( "[S1] annotations on every tool; readOnlyHint == read-safe predicate\n" );
+	{
+		JsonValue env = ParseResponse( mcp.HandleLine( Req( 7300, "tools/list", JsonValue::MakeObject() ) ), 7300 );
+		const JsonValue& tools = env.get( "result" ).get( "tools" );
+		Check( tools.size() == 54, "S1 annotations loop covers all 54 tools" );
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string name = tools.at( i ).get( "name" ).asString();
+			const JsonValue& ann = tools.at( i ).get( "annotations" );
+			Check( ann.isObject(), "S1 tool '" + name + "' carries annotations" );
+			const bool changesState = ( name == "set_render_anchor" || name == "file_build_plan" ||
+			                            name == "finish_element" || name == "reopen_element" ||
+			                            name == "imagine_scene" || name == "render_cancel" );
+			Check( ann.get( "readOnlyHint" ).asBool( false ) == ( AgentRpcVerbIsReadSafe( name ) && !changesState ),
+			       "S1 tool '" + name + "' readOnlyHint == read-safe predicate minus session-state mutators" );
+			Check( ann.has( "openWorldHint" ) && !ann.get( "openWorldHint" ).asBool( true ),
+			       "S1 tool '" + name + "' openWorldHint == false" );
+			const bool destructive = ( name == "remove_chunk" || name == "remove_chunks" ||
+			                           name == "revert_to_revision" );
+			Check( ann.get( "destructiveHint" ).asBool( !destructive ) == destructive,
+			       "S1 tool '" + name + "' destructiveHint is " + ( destructive ? "true" : "false" ) );
+			if( AgentRpcVerbIsReadSafe( name ) && !changesState )
+				Check( ann.get( "idempotentHint" ).asBool( false ), "S1 read verb '" + name + "' is idempotent" );
+		}
+		Check( !AgentRpcVerbIsReadSafe( "insert_chunk" ), "S1 sanity: insert_chunk is not read-safe" );
+		// Session-state mutators are read-safe for AUTONOMY but not read-only HINTS.
+		for( const char* v : { "set_render_anchor", "file_build_plan", "finish_element", "reopen_element", "imagine_scene", "render_cancel" } )
+			Check( AgentRpcVerbIsReadSafe( v ), std::string( "S1 sanity: " ) + v + " is on the read-safe autonomy list" );
 	}
 
 	//----------------------------------------------------------------------
