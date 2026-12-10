@@ -238,11 +238,83 @@ librise : $(LIBRISE_A)
 # $(TEST_MODE_STAMP), so the next make that builds tests after a switch
 # rebuilds them; dry runs leave the record alone (but see the stamp rule for
 # -t), and `clean` deletes it.
-FIRE_ADJACENT_STRICT_SRCS = Utilities/FireOptics.cpp Utilities/FireSimulationRecords.cpp \
-	Utilities/PremixedChemistryRecords.cpp \
-	Utilities/FireProductionTables.cpp Utilities/FireSequence.cpp Utilities/FireSequenceCache.cpp \
-	Simulation/Fire/FireParameterSchema.cpp
-FIRE_ADJACENT_STRICT_OBJS = $(addprefix $(PATHLIBRARY), $(FIRE_ADJACENT_STRICT_SRCS:.cpp=.o))
+
+# The single strict-FP translation-unit list (paths relative to src/Library/).  Every TU here compiles with
+# -fno-fast-math -ffp-contract=off in the production library (rules near the end of this file) and in the
+# test library (TEST_SAFE_FP32_OBJS).  tests/BuildParityTest.cpp checks that Library.vcxproj
+# (Strict FP + NotUsing PCH), project.pbxproj and rise-android/CMakeLists.txt carry the same set.  Keep one
+# path per line, sorted.  STRICT_FP_LIB_MM_SRCS is the macOS Objective-C++ part (built only when
+# Filelist puts the TU into SRCLIB, so it is a no-op elsewhere).
+STRICT_FP_LIB_SRCS = \
+	Materials/HyLIoS/HyLIoSComplexLayout.cpp \
+	Materials/HyLIoS/HyLIoSLocalBake.cpp \
+	Materials/HyLIoS/HyLIoSParticleGeometry.cpp \
+	Materials/HyLIoS/HyLIoSParticleOverlap.cpp \
+	Materials/HyLIoS/HyLIoSReciprocalBoundary.cpp \
+	Materials/HyLIoS/HyLIoSSkinMaterial.cpp \
+	Materials/HyLIoS/HyLIoSSpatialGeometry.cpp \
+	Materials/HyLIoS/HyLIoSSurfaceBoundary.cpp \
+	Rendering/BeautyMoments.cpp \
+	Rendering/HyperspectralRadiometricRasterizer.cpp \
+	Simulation/Cloth/ClothContact.cpp \
+	Simulation/Cloth/ClothLinearAlgebra.cpp \
+	Simulation/Cloth/ClothMaterial.cpp \
+	Simulation/Cloth/ClothModel.cpp \
+	Simulation/Cloth/ClothParallel.cpp \
+	Simulation/Cloth/ClothSolver.cpp \
+	Simulation/Cloth/ClothValidation.cpp \
+	Simulation/Coupling/ClothRigidCoupling.cpp \
+	Simulation/Fire/FireCPUBackend.cpp \
+	Simulation/Fire/FireCondensableStream.cpp \
+	Simulation/Fire/FireParameterSchema.cpp \
+	Simulation/Fire/FireRun.cpp \
+	Simulation/Fire/FireRunCheckpoint.cpp \
+	Simulation/Fire/FireRunDriver.cpp \
+	Simulation/Fire/FireRunFrames.cpp \
+	Simulation/Fire/FireSolver.cpp \
+	Simulation/Fire/PremixedBurnerSolver.cpp \
+	Simulation/Fire/PremixedChemistry.cpp \
+	Simulation/Fire/PremixedProjection.cpp \
+	Simulation/Fire/PremixedVenturiModel.cpp \
+	Simulation/Liquid/LiquidBodies.cpp \
+	Simulation/Liquid/LiquidFlow.cpp \
+	Simulation/Liquid/LiquidGrid.cpp \
+	Simulation/Liquid/LiquidLevelSet.cpp \
+	Simulation/Liquid/LiquidModel.cpp \
+	Simulation/Liquid/LiquidSheets.cpp \
+	Simulation/Liquid/LiquidSolver.cpp \
+	Simulation/Liquid/LiquidValidation.cpp \
+	Simulation/Liquid/LiquidViscosity.cpp \
+	Simulation/Rigid/RigidBody.cpp \
+	Simulation/Rigid/RigidSolver.cpp \
+	Simulation/SimulationGroup.cpp \
+	Simulation/SimulationPortAdapters.cpp \
+	Simulation/SimulationTransform.cpp \
+	Utilities/FireOptics.cpp \
+	Utilities/FireProductionAdvection.cpp \
+	Utilities/FireProductionForce.cpp \
+	Utilities/FireProductionProjection.cpp \
+	Utilities/FireProductionSource.cpp \
+	Utilities/FireProductionTables.cpp \
+	Utilities/FireProductionTransport.cpp \
+	Utilities/FireSequence.cpp \
+	Utilities/FireSequenceCache.cpp \
+	Utilities/FireSimulationRecords.cpp \
+	Utilities/OslColor.cpp \
+	Utilities/OslMath.cpp \
+	Utilities/OslNoise.cpp \
+	Utilities/OslShaderNodes.cpp \
+	Utilities/OslVector.cpp \
+	Utilities/OslVoronoi.cpp \
+	Utilities/PremixedChemistryRecords.cpp
+STRICT_FP_LIB_MM_SRCS = \
+	Simulation/Fire/PremixedBurnerMac.mm \
+	Utilities/FireProductionAdvectionMac.mm \
+	Utilities/FireProductionComputeMac.mm \
+	Utilities/FireProductionForceMac.mm \
+	Utilities/FireProductionProjectionMac.mm
+STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o))
+STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o))
 TESTS_LINK_LTO = SSSNearUnityFresnelTest FireSimulationSolverTest
 
 ifneq ($(filter -flto%,$(CPPFLAGS) $(CXXFLAGS)),)
@@ -283,38 +355,11 @@ $(TESTOBJ_DIR)%.o : ../../../%.mm
 	@echo "Compiling for tests (ObjC++): $<"
 	@$(CXX) $(TEST_CPPFLAGS) $(TEST_CXXFLAGS) $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
 
-# Library files with their own compile flags (see the per-file rules near the
-# end of this file) keep them in the test copy: the fire production operators,
-# the simulation solvers, and the Cycles procedural ports (OslNoise, OslVoronoi,
-# OslColor, OslMath, OslVector, OslShaderNodes) compile without fast-math or FP
-# contraction (FireCase's rule only drops LTO, which the test copy does anyway).
-TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/Utilities/, \
-	FireProductionAdvection.o FireProductionProjection.o \
-	FireProductionTransport.o FireProductionSource.o FireProductionForce.o \
-	OslNoise.o OslVoronoi.o OslColor.o OslMath.o OslVector.o OslShaderNodes.o)
-# M2 track B: the fire run driver moved out of tests/FireSequenceTest.cpp.
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Fire/, \
-	FireCondensableStream.o PremixedChemistry.o PremixedProjection.o PremixedBurnerSolver.o PremixedVenturiModel.o FireRunCheckpoint.o FireRunFrames.o FireRunDriver.o FireRun.o FireSolver.o FireCPUBackend.o)
-# M3a: the cloth solver (strict IEEE arithmetic for reproducible checkpoints and evidence).
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Cloth/, \
-	ClothMaterial.o ClothLinearAlgebra.o ClothModel.o ClothParallel.o ClothContact.o ClothValidation.o ClothSolver.o)
-# M6: coupling (group host, adapters, transform codec, rigid bodies): strict IEEE arithmetic.
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/, Simulation/SimulationTransform.o Simulation/Rigid/RigidBody.o Simulation/Rigid/RigidSolver.o Simulation/SimulationGroup.o Simulation/SimulationPortAdapters.o Simulation/Coupling/ClothRigidCoupling.o)
-# M7: the liquid solver (strict IEEE arithmetic: thread-count-independent, reproducible checkpoints and evidence).
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Simulation/Liquid/, \
-	LiquidGrid.o LiquidLevelSet.o LiquidFlow.o LiquidBodies.o LiquidViscosity.o LiquidSheets.o LiquidModel.o LiquidValidation.o LiquidSolver.o)
-# Fire solver version 4: the fire tables, records, optics, sequence, cache and schema sources.
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/, $(FIRE_ADJACENT_STRICT_SRCS:.cpp=.o))
-# HYLIOS compensated geometry, certified overlap and normalized surface laws require strict arithmetic.
-TEST_SAFE_FP32_OBJS += $(addprefix $(TESTOBJ_DIR)src/Library/Materials/HyLIoS/, \
-	HyLIoSParticleGeometry.o HyLIoSParticleOverlap.o HyLIoSComplexLayout.o HyLIoSSurfaceBoundary.o HyLIoSLocalBake.o HyLIoSSkinMaterial.o HyLIoSReciprocalBoundary.o HyLIoSSpatialGeometry.o)
-# Compensated beauty moments and hyperspectral radiometric rasterizer preserve strict binary64 arithmetic.
-TEST_SAFE_FP32_OBJS += $(TESTOBJ_DIR)src/Library/Rendering/BeautyMoments.o \
-	$(TESTOBJ_DIR)src/Library/Rendering/HyperspectralRadiometricRasterizer.o
-TEST_SAFE_FP32_MM_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/Utilities/, \
-	FireProductionAdvectionMac.o FireProductionProjectionMac.o \
-	FireProductionForceMac.o FireProductionComputeMac.o) \
-	$(TESTOBJ_DIR)src/Library/Simulation/Fire/PremixedBurnerMac.o
+# Library files with their own compile flags keep them in the test copy: every STRICT_FP_LIB_SRCS /
+# STRICT_FP_LIB_MM_SRCS translation unit compiles without fast-math or FP contraction here too
+# (FireCase's rule only drops LTO, which the test copy does anyway).
+TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_SRCS:.cpp=.o))
+TEST_SAFE_FP32_MM_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_MM_SRCS:.mm=.o))
 
 $(filter $(OBJTESTLIB),$(TEST_SAFE_FP32_OBJS)) : $(TESTOBJ_DIR)%.o : ../../../%.cpp
 	@mkdir -p $(dir $@)
@@ -482,40 +527,22 @@ $(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp
 	@echo Compiling strict roundoff trace: $<
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
-$(PATHTESTS)FireProductionCalibrationTest.o : $(PATHTESTS)FireProductionCalibrationTest.cpp
-	@echo Compiling strict calibration gate: $<
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHTESTS)FireSequenceTest.o : $(PATHTESTS)FireSequenceTest.cpp
-	@echo Compiling strict calibration owner: $<
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# Fire solver version 4: the optics test's fixture mirror of FireOptics' PCHIP enclosure
-# arithmetic compiles strict like FireOptics itself (its enclosures are one ulp wide).
-$(PATHTESTS)FireOpticsPresetTest.o : $(PATHTESTS)FireOpticsPresetTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling (strict fire optics mirror): $<"
-	@$(CXX) $(TEST_CPPFLAGS) $(filter-out -ffast-math,$(TEST_CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHTESTS)PremixedFlame1DTest.o : $(PATHTESTS)PremixedFlame1DTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling (strict premixed 1D test): $<"
-	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedFlame1DTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedFlame1DTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHTESTS)PremixedBurner3DTest.o : $(PATHTESTS)PremixedBurner3DTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling (strict premixed 3D test): $<"
-	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedBurner3DTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedBurner3DTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHTESTS)PremixedChemQuadratureTest.o : $(PATHTESTS)PremixedChemQuadratureTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling (strict premixed chem test): $<"
-	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedChemQuadratureTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedChemQuadratureTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHTESTS)PremixedStoveCrownTest.o : $(PATHTESTS)PremixedStoveCrownTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling (strict premixed crown test): $<"
-	@$(CXX) $(call TEST_CPPFLAGS_FOR,PremixedStoveCrownTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,PremixedStoveCrownTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# The internal geometry-sum regression includes its strict implementation TU.
-$(PATHTESTS)HyLIoSGeometrySumTest.o : $(PATHTESTS)HyLIoSGeometrySumTest.cpp $(TEST_MODE_STAMP)
-	@echo "Compiling strict geometry sum regression: $<"
-	@$(CXX) $(call TEST_CPPFLAGS_FOR,HyLIoSGeometrySumTest) $(filter-out -ffast-math,$(call TEST_CXXFLAGS_FOR,HyLIoSGeometrySumTest)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
+# Strict-FP tests: these test translation units compile without fast-math or FP contraction (the test
+# bodies carry reference arithmetic mirrors, compensated sums or enclosure checks that must not be
+# reassociated).  tests/BuildParityTest.cpp checks that rise-tests/CMakeLists.txt (/fp:strict) lists the same
+# tests.  FireProductionCalibrationTest and FireSequenceTest link the full (LTO) library objects, so they
+# compile with the library flags like the library; the others follow the test-library flags.
+# FireSimulationSolverTest (and SSSNearUnityFresnelTest) are deliberately NOT here: their gates hold only
+# for fast-math code with FMA contraction (see TESTS_LINK_LTO).
+STRICT_FP_TESTS = FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
+	PremixedStoveCrownTest HyLIoSGeometrySumTest HyLIoSParticleGeometrySuiteTest HyLIoSAdjointAndSourceSuiteTest \
+	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest
+STRICT_FP_LIBRARY_FLAG_TESTS = FireProductionCalibrationTest FireSequenceTest
+STRICT_FP_TEST_CPPFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CPPFLAGS),$(call TEST_CPPFLAGS_FOR,$(1)))
+STRICT_FP_TEST_CXXFLAGS_FOR = $(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CXXFLAGS),$(call TEST_CXXFLAGS_FOR,$(1)))
+$(addsuffix .o,$(addprefix $(PATHTESTS),$(STRICT_FP_TESTS))) : $(PATHTESTS)%.o : $(PATHTESTS)%.cpp $(TEST_MODE_STAMP)
+	@echo "Compiling (strict fp test): $<"
+	@$(CXX) $(call STRICT_FP_TEST_CPPFLAGS_FOR,$*) $(filter-out -ffast-math,$(call STRICT_FP_TEST_CXXFLAGS_FOR,$*)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
 $(PATHTESTS)ImageReaderOverflowTest.o: CPPFLAGS += -DRISE_TEST_SOURCE_ROOT='"$(abspath ../../..)"'
 
@@ -565,6 +592,15 @@ $(addprefix $(PATHTESTDEST),$(LTO_TESTS)) : $(PATHTESTDEST)% : $(PATHTESTS)%.o $
 	@echo Linking $@
 	@$(CXX) $(CPPFLAGS) -o $@ $(PATHTESTS)$*.o $(ARCHIVE_LINK_LIBRISE) $(LDLIBS)
 endif
+
+# Tests that bake through the simulation worker launch tools/rise_sim next to the test binary
+# (SimulationBakeManager's worker search), so build it first.  Order-only: a newer rise_sim does not relink
+# the test, it just has to exist.
+RISE_SIM_TESTS = ClothSuiteTest FireCPUBackendTest FireSequenceTest FireSolverTest LiquidCoreSuiteTest \
+	SimulatedMeshSuiteTest SimulatedPointsGeometryTest SimulationBakeManagerTest SimulationCacheTest \
+	SimulationCodecSuiteTest SimulationGroupSuiteTest SimulationHostTest SimulationSceneSuiteTest \
+	SimulationToRenderJourneyTest SimulationViewportTest SimulationWorkerTest
+$(addprefix $(PATHTESTDEST),$(RISE_SIM_TESTS)) : | $(PATHTOOLDEST)rise_sim
 
 # Targeted diagnostic builds (for reproducible certification audits/timings).
 build-tool/% : $(PATHTOOLDEST)%
@@ -621,185 +657,34 @@ $(PATHLIBRARY)Utilities/FireCase.o : $(PATHLIBRARY)Utilities/FireCase.cpp
 	@echo "Compiling (no LTO): $<"
 	@$(CXX) $(filter-out -flto -flto=%,$(CPPFLAGS)) $(filter-out -flto -flto=%,$(CXXFLAGS)) $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
-# The Cycles noise, Voronoi, colour, math and vector ports reproduce Cycles'
-# scalar path as strict IEEE single precision; fast-math's contraction would
-# change their results (OslNoise.cpp, OslVoronoi.cpp, OslColor.cpp, OslMath.cpp
-# and OslVector.cpp refuse to compile with __FAST_MATH__ defined).
-# Compensated microscopic geometry must not reassociate error-free sums.
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSParticleGeometry.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSParticleGeometry.cpp
-	@echo "Compiling (strict particle geometry): $<"
+# Strict-FP library translation units: every TU in STRICT_FP_LIB_SRCS / STRICT_FP_LIB_MM_SRCS (defined
+# before the test-library rules above) compiles without fast-math or FP contraction.  The one list drives
+# both the production objects below (librise.a, linked by rise, rise_sim, the tools and the Linux tests)
+# and the test-library copies (TEST_SAFE_FP32_OBJS, librise_test.a).  Why each group is strict:
+#   - Cycles noise, Voronoi, colour, math and vector ports (Osl*): they reproduce Cycles' scalar path as
+#     strict IEEE single precision (the Osl sources refuse to compile with __FAST_MATH__ defined).
+#   - HyLIoS compensated geometry, certified overlap bounds, boundary laws, BeautyMoments and the
+#     hyperspectral radiometric rasterizer: error-free transforms and outward-rounded operations must not
+#     be reassociated or contracted.
+#   - Fire production operators (FireProduction*): the r84 remap arithmetic is a recorded binary32
+#     operator and must not inherit the renderer's reassociation/contract flags.
+#   - Fire driver, solver adapter, CPU backend, premixed burner and the fire-adjacent sources (tables,
+#     records, optics, sequence and its cache, parameter schema, the Metal compute host; fire solver
+#     version 4, docs/BUILD_FLAGS.md section 8): accepted states, frames, keys and the table package are
+#     strict IEEE results that do not depend on the LTO mode or on inlining.
+#   - Cloth, liquid and rigid/coupling solvers: thread-count-independent, reproducible checkpoints, frames
+#     and evidence digests.
+$(STRICT_FP_LIB_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.cpp
+	@echo "Compiling (strict fp): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
-# Certified overlap bounds must retain outward-rounded operations.
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSParticleOverlap.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSParticleOverlap.cpp
-	@echo "Compiling (strict overlap): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSComplexLayout.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSComplexLayout.cpp
-	@echo "Compiling (strict complex geometry): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSSurfaceBoundary.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSSurfaceBoundary.cpp
-	@echo "Compiling (strict surface boundary): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSLocalBake.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSLocalBake.cpp
-	@echo "Compiling (strict HYLIOS bake): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSSkinMaterial.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSSkinMaterial.cpp
-	@echo "Compiling (strict HYLIOS skin material): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSReciprocalBoundary.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSReciprocalBoundary.cpp
-	@echo "Compiling (strict HYLIOS reciprocal boundary): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Materials/HyLIoS/HyLIoSSpatialGeometry.o : $(PATHLIBRARY)Materials/HyLIoS/HyLIoSSpatialGeometry.cpp
-	@echo "Compiling (strict HYLIOS spatial geometry): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Rendering/HyperspectralRadiometricRasterizer.o : $(PATHLIBRARY)Rendering/HyperspectralRadiometricRasterizer.cpp
-	@echo "Compiling (strict hyperspectral radiometric): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# Compensated beauty moments must not reassociate error-free transforms.
-$(PATHLIBRARY)Rendering/BeautyMoments.o : $(PATHLIBRARY)Rendering/BeautyMoments.cpp
-	@echo "Compiling (strict beauty moments): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslNoise.o : $(PATHLIBRARY)Utilities/OslNoise.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslVoronoi.o : $(PATHLIBRARY)Utilities/OslVoronoi.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslColor.o : $(PATHLIBRARY)Utilities/OslColor.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslMath.o : $(PATHLIBRARY)Utilities/OslMath.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslVector.o : $(PATHLIBRARY)Utilities/OslVector.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/OslShaderNodes.o : $(PATHLIBRARY)Utilities/OslShaderNodes.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# r84 production remap arithmetic is a recorded binary32 operator.  It must
-# not inherit the renderer's reassociation/contract flags.
-$(PATHLIBRARY)Utilities/FireProductionAdvection.o : $(PATHLIBRARY)Utilities/FireProductionAdvection.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionProjection.o : $(PATHLIBRARY)Utilities/FireProductionProjection.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionTransport.o : $(PATHLIBRARY)Utilities/FireProductionTransport.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionSource.o : $(PATHLIBRARY)Utilities/FireProductionSource.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionForce.o : $(PATHLIBRARY)Utilities/FireProductionForce.cpp
-	@echo "Compiling (safe fp32): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionAdvectionMac.o : $(PATHLIBRARY)Utilities/FireProductionAdvectionMac.mm
-	@echo "Compiling (safe fp32 ObjC++): $<"
+$(STRICT_FP_LIB_MM_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.mm
+	@echo "Compiling (strict fp ObjC++): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
 
-$(PATHLIBRARY)Utilities/FireProductionProjectionMac.o : $(PATHLIBRARY)Utilities/FireProductionProjectionMac.mm
-	@echo "Compiling (safe fp32 ObjC++): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
-
-$(PATHLIBRARY)Utilities/FireProductionForceMac.o : $(PATHLIBRARY)Utilities/FireProductionForceMac.mm
-	@echo "Compiling (safe fp32 ObjC++): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
-
-# M2 track B: the production fire driver moved out of tests/FireSequenceTest.cpp
-# keeps that translation unit's flags exactly (no fast-math, no FP contraction),
-# so its accepted states and frames stay byte-identical.
-$(PATHLIBRARY)Simulation/Fire/FireCondensableStream.o : $(PATHLIBRARY)Simulation/Fire/FireCondensableStream.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/PremixedChemistry.o : $(PATHLIBRARY)Simulation/Fire/PremixedChemistry.cpp
-	@echo "Compiling (strict premixed fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/PremixedProjection.o : $(PATHLIBRARY)Simulation/Fire/PremixedProjection.cpp
-	@echo "Compiling (strict premixed fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.o : $(PATHLIBRARY)Simulation/Fire/PremixedBurnerSolver.cpp
-	@echo "Compiling (strict premixed fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/PremixedVenturiModel.o : $(PATHLIBRARY)Simulation/Fire/PremixedVenturiModel.cpp
-	@echo "Compiling (strict premixed fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.o : $(PATHLIBRARY)Simulation/Fire/PremixedBurnerMac.mm
-	@echo "Compiling (strict premixed fire ObjC++): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.o : $(PATHLIBRARY)Simulation/Fire/FireRunCheckpoint.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/FireRunFrames.o : $(PATHLIBRARY)Simulation/Fire/FireRunFrames.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/FireRunDriver.o : $(PATHLIBRARY)Simulation/Fire/FireRunDriver.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Simulation/Fire/FireRun.o : $(PATHLIBRARY)Simulation/Fire/FireRun.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-# M2 track C: the fire solver adapter shares the driver's frame-clock arithmetic.
-$(PATHLIBRARY)Simulation/Fire/FireSolver.o : $(PATHLIBRARY)Simulation/Fire/FireSolver.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-# M8b: the fire CPU backend shares the CPU owner's strict binary32 arithmetic.
-$(PATHLIBRARY)Simulation/Fire/FireCPUBackend.o : $(PATHLIBRARY)Simulation/Fire/FireCPUBackend.cpp
-	@echo "Compiling (strict fire driver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-# Fire solver version 4 (docs/BUILD_FLAGS.md section 8, docs/FIRE_SMOKE_STATUS.md): the
-# fire-adjacent sources (production tables, simulation records, optics, sequence and its cache,
-# the parameter schema, the Metal compute host) compile without fast-math or FP contraction like
-# the fire solver itself, so the table package, records and keys are strict IEEE results that do
-# not depend on the LTO mode or on inlining (with fast-math they moved between full and thin LTO).
-$(FIRE_ADJACENT_STRICT_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.cpp
-	@echo "Compiling (strict fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-$(PATHLIBRARY)Utilities/FireProductionComputeMac.o : $(PATHLIBRARY)Utilities/FireProductionComputeMac.mm
-	@echo "Compiling (strict fire ObjC++): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -x objective-c++ -fobjc-arc -c $< -o $@
 # The reference fire simulator shares fire_simulator_core.h with the strict fire CPU backend.
 $(PATHTOOLS)fire_simulator.o : $(PATHTOOLS)fire_simulator.cpp
 	@echo "Compiling (strict fire): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-# M3a: the cloth solver runs without fast-math or FP contraction, so its
-# checkpoints, frames and evidence digests do not depend on the compiler's
-# reassociation choices.
-CLOTH_STRICT_OBJS = $(addprefix $(PATHLIBRARY)Simulation/Cloth/, ClothMaterial.o ClothLinearAlgebra.o ClothModel.o ClothParallel.o ClothContact.o ClothValidation.o ClothSolver.o)
-$(CLOTH_STRICT_OBJS) : $(PATHLIBRARY)Simulation/Cloth/%.o : $(PATHLIBRARY)Simulation/Cloth/%.cpp
-	@echo "Compiling (strict cloth solver): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# M6: coupling sources without fast-math or FP contraction (deterministic checkpoints and evidence).
-M6_STRICT_OBJS = $(addprefix $(PATHLIBRARY), Simulation/SimulationTransform.o Simulation/Rigid/RigidBody.o Simulation/Rigid/RigidSolver.o Simulation/SimulationGroup.o Simulation/SimulationPortAdapters.o Simulation/Coupling/ClothRigidCoupling.o)
-$(M6_STRICT_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.cpp
-	@echo "Compiling (strict coupling): $<"
-	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
-
-# M7: the liquid solver without fast-math or FP contraction (deterministic frames, checkpoints and evidence).
-LIQUID_STRICT_OBJS = $(addprefix $(PATHLIBRARY)Simulation/Liquid/, LiquidGrid.o LiquidLevelSet.o LiquidFlow.o LiquidBodies.o LiquidViscosity.o LiquidSheets.o LiquidModel.o LiquidValidation.o LiquidSolver.o)
-$(LIQUID_STRICT_OBJS) : $(PATHLIBRARY)Simulation/Liquid/%.o : $(PATHLIBRARY)Simulation/Liquid/%.cpp
-	@echo "Compiling (strict liquid solver): $<"
 	@$(CXX) $(CPPFLAGS) $(filter-out -ffast-math,$(CXXFLAGS)) -fno-fast-math -ffp-contract=off $(CXXARCHFLAGS) $(CXXLIBSETTINGS) $(DEFS) $(CXXFLAGS_DEPS) -c $< -o $@
 
 .cpp.o:
