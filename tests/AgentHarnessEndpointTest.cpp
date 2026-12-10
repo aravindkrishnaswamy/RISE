@@ -1,0 +1,727 @@
+//////////////////////////////////////////////////////////////////////
+//
+//  AgentHarnessEndpointTest.cpp - doc 92 S8: the app-level harness
+//    endpoint, its discovery record, and `rise mcp` (proxy + headless).
+//
+//    Sections
+//      1. Discovery record: atomic temp+rename write, 0600 file in a 0700
+//         directory, refusal of a record that is not 0600 / not ours / a
+//         symlink, refusal of a group- or world-writable directory,
+//         stale-record rejection (dead pid, recycled pid = wrong stamp,
+//         zero stamp) with deletion, removal on Stop.
+//      2. Endpoint: no-scene sessions answer "no scene is open in RISE";
+//         AttachScene drops sessions (404) and rewrites the record;
+//         DetachScene drains a blocked in-flight call without any help
+//         from the calling ("main") thread.
+//      3. Proxy over a real endpoint: waiting mode, waiting -> attach with
+//         tools/list_changed, Mcp-Session-Id carriage, read-safe replay
+//         after a scene switch, a mutating call after a switch returns the
+//         reset error and is NOT applied, and a lost mutating response
+//         returns "outcome unknown" (against a fake upstream).
+//      4. Headless `rise mcp --scene`: lazy load, read-only, bad file;
+//         argument parsing.
+//
+//    POSIX only (fork, sockets, file modes); trivially passes on Windows.
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "../src/Library/Agent/AgentDiscoveryRecord.h"
+#include "../src/Library/Agent/AgentHarnessEndpoint.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/AgentMcpStdioProxy.h"
+#include "../src/Library/Agent/AgentSession.h"
+#include "../src/Library/Agent/Json.h"
+#include "../src/Library/Job.h"
+#include "../src/Library/SceneEditor/SceneEditController.h"
+#include "../src/Library/Simulation/SimulationProcess.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+#include "TestTempDir.h"
+
+using namespace RISE;
+using namespace RISE::Agent;
+
+static int g_pass = 0, g_fail = 0;
+static void Check( bool c, const std::string& w )
+{
+	if( c ) ++g_pass;
+	else { ++g_fail; std::printf( "  FAIL: %s\n", w.c_str() ); }
+}
+
+#ifndef _WIN32
+
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+//////////////////////////////////////////////////////////////////////
+// Fixtures
+//////////////////////////////////////////////////////////////////////
+
+static std::string MakeDir( const std::string& leaf )
+{
+	std::string base = RISE::TestSupport::ScratchBaseDir();
+	if( !base.empty() && base.back() != '/' ) base += '/';
+	const std::string d = base + std::to_string( (long)getpid() ) + "_" + leaf;
+	mkdir( d.c_str(), 0700 );
+	return d;
+}
+
+static std::string WriteFile( const std::string& path, const std::string& text )
+{
+	std::ofstream f( path.c_str(), std::ios::binary );
+	f << text;
+	return path;
+}
+
+static std::string SceneText( const char* marker )
+{
+	return std::string(
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\n\tsamples 4\n\tpixel_filter box\n\toidn_denoise false\n}\n\n"
+		"film\n{\n\twidth 16\n\theight 16\n}\n\n"
+		"pinhole_camera\n{\n\tlocation 0 0 3.5\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40.0\n}\n\n"
+		"uniformcolor_painter\n{\n\tname pnt_albedo\n\tcolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\n\tname mat_diffuse\n\treflectance pnt_albedo\n}\n\n"
+		"sphere_geometry\n{\n\tname " ) + marker + "\n\tradius 0.8\n}\n\n"
+		"standard_object\n{\n\tname obj_sph\n\tgeometry " + marker + "\n\tmaterial mat_diffuse\n}\n";
+}
+
+//! A controller whose render pass is a short cancellable sleep (the same
+//! fixture AgentLoopbackHttpTest uses): a real render thread and mMutex.
+class TestController : public SceneEditController
+{
+public:
+	explicit TestController( IJobPriv& job ) : SceneEditController( job, 0 ) {}
+protected:
+	void DoOneRenderPass() override
+	{
+		for( int i = 0; i < 5; ++i ) {
+			if( IsCancelRequested() ) return;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		}
+	}
+};
+
+struct LiveScene
+{
+	std::string     path;
+	Job*            job = nullptr;
+	TestController* controller = nullptr;
+
+	bool Open( const std::string& p )
+	{
+		path = p;
+		job = new Job();
+		if( !job->LoadAsciiSceneViaCst( p.c_str() ) ) return false;
+		controller = new TestController( *job );
+		controller->Start();
+		return true;
+	}
+	void Close()
+	{
+		if( controller ) { controller->Stop(); delete controller; controller = nullptr; }
+		if( job ) { job->release(); job = nullptr; }
+	}
+	AgentHarnessEndpoint::SceneSnapshot Snapshot() const
+	{
+		AgentHarnessEndpoint::SceneSnapshot s;
+		s.job = job;
+		s.controller = controller;
+		s.scenePath = path;
+		return s;
+	}
+	std::size_t Proposals() const { return controller ? controller->ListProposals().size() : 0; }
+};
+
+//////////////////////////////////////////////////////////////////////
+// Raw HTTP client (for endpoint-level checks)
+//////////////////////////////////////////////////////////////////////
+
+struct HttpResp
+{
+	int         status = 0;
+	std::string sessionId;
+	std::string body;
+};
+
+static HttpResp Post( unsigned short port, const std::string& token, const std::string& sid, const std::string& body )
+{
+	HttpResp r;
+	const int s = socket( AF_INET, SOCK_STREAM, 0 );
+	if( s < 0 ) return r;
+	struct timeval tv; tv.tv_sec = 20; tv.tv_usec = 0;
+	setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
+	struct sockaddr_in a; std::memset( &a, 0, sizeof( a ) );
+	a.sin_family = AF_INET; a.sin_port = htons( port );
+	inet_pton( AF_INET, "127.0.0.1", &a.sin_addr );
+	if( connect( s, (struct sockaddr*)&a, sizeof( a ) ) != 0 ) { close( s ); return r; }
+	std::string req = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + token + "\r\n";
+	if( !sid.empty() ) req += "Mcp-Session-Id: " + sid + "\r\n";
+	req += "Content-Length: " + std::to_string( body.size() ) + "\r\n\r\n" + body;
+	send( s, req.data(), req.size(), 0 );
+	std::string raw; char buf[4096]; ssize_t n;
+	while( ( n = recv( s, buf, sizeof( buf ), 0 ) ) > 0 ) raw.append( buf, (size_t)n );
+	close( s );
+	const size_t he = raw.find( "\r\n\r\n" );
+	if( he == std::string::npos ) return r;
+	r.status = std::atoi( raw.c_str() + raw.find( ' ' ) + 1 );
+	const std::string head = raw.substr( 0, he );
+	const size_t k = head.find( "Mcp-Session-Id: " );
+	if( k != std::string::npos ) r.sessionId = head.substr( k + 16, head.find( "\r\n", k ) - k - 16 );
+	r.body = raw.substr( he + 4 );
+	return r;
+}
+
+static const char* const kInit =
+	"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+	"\"capabilities\":{},\"clientInfo\":{\"name\":\"s8test\"}}}";
+
+static std::string Call( int id, const std::string& tool, const std::string& argsJson = "{}" )
+{
+	return "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string( id ) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" +
+	       tool + "\",\"arguments\":" + argsJson + "}}";
+}
+
+static std::string InsertArgs( const char* name )
+{
+	return std::string( "{\"chunkText\":\"sphere_geometry\\n{\\n\\tname " ) + name + "\\n\\tradius 0.25\\n}\\n\"}";
+}
+
+static bool IsToolError( const std::string& line )
+{
+	JsonValue v; std::string e;
+	return JsonParse( line, v, e ) && v.get( "result" ).get( "isError" ).asBool( false );
+}
+
+static bool IsToolOk( const std::string& line )
+{
+	JsonValue v; std::string e;
+	return JsonParse( line, v, e ) && v.has( "result" ) && !v.get( "result" ).get( "isError" ).asBool( true );
+}
+
+static std::vector<std::string> ListDir( const std::string& dir )
+{
+	std::vector<std::string> out;
+	if( DIR* d = opendir( dir.c_str() ) ) {
+		while( struct dirent* e = readdir( d ) ) {
+			const std::string n( e->d_name );
+			if( n != "." && n != ".." ) out.push_back( n );
+		}
+		closedir( d );
+	}
+	return out;
+}
+
+static std::uint64_t DeadPid()
+{
+	const pid_t p = fork();
+	if( p == 0 ) _exit( 0 );
+	int st = 0;
+	waitpid( p, &st, 0 );
+	return (std::uint64_t)p;
+}
+
+//////////////////////////////////////////////////////////////////////
+// 1. Discovery record
+//////////////////////////////////////////////////////////////////////
+
+static void TestDiscoveryRecord()
+{
+	std::printf( "=== 1. discovery record ===\n" );
+	const std::string dir = MakeDir( "s8_records" ) + "/harness";
+	const std::uint64_t me = RISE::Simulation::CurrentProcessId();
+	const std::uint64_t myStamp = RISE::Simulation::ProcessStartStamp( me );
+	Check( myStamp != 0, "this process has a start stamp" );
+
+	AgentDiscoveryRecord r;
+	r.pid = me; r.startStamp = myStamp; r.port = 4242; r.token = "tok-abc"; r.mode = "review";
+	r.scene = "/x/a.RISEscene"; r.appVersion = "1.2.3";
+	std::string err;
+	Check( WriteDiscoveryRecord( dir, r, err ), "write a record (creates the directory) : " + err );
+	const std::string path = HarnessRecordPath( dir, me );
+	struct stat st;
+	Check( stat( dir.c_str(), &st ) == 0 && ( st.st_mode & 0777 ) == 0700, "the record directory is 0700" );
+	Check( stat( path.c_str(), &st ) == 0 && ( st.st_mode & 07777 ) == 0600, "the record file is 0600" );
+	const ino_t firstInode = st.st_ino;
+	{
+		const std::vector<std::string> names = ListDir( dir );
+		Check( names.size() == 1 && names[0] == std::to_string( (unsigned long long)me ) + ".json",
+		       "exactly <pid>.json in the directory (no temp file left behind)" );
+	}
+	{
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Ok, "own record reads back Ok: " + why );
+		Check( back.port == 4242 && back.token == "tok-abc" && back.scene == "/x/a.RISEscene" &&
+		       back.startStamp == myStamp && back.mode == "review" && back.appVersion == "1.2.3",
+		       "every field round-trips (startStamp exactly, as a string)" );
+	}
+	// Rewrite: a NEW inode replaces the old one (temp + rename, never in place).
+	r.scene = "/x/b.RISEscene";
+	Check( WriteDiscoveryRecord( dir, r, err ), "rewrite the record" );
+	Check( stat( path.c_str(), &st ) == 0 && st.st_ino != firstInode && ( st.st_mode & 07777 ) == 0600,
+	       "a rewrite renames a fresh 0600 inode over the old file (atomic, not in place)" );
+	Check( ListDir( dir ).size() == 1, "still exactly one file after the rewrite" );
+
+	// An existing directory we own with loose bits is tightened.
+	chmod( dir.c_str(), 0755 );
+	Check( WriteDiscoveryRecord( dir, r, err ) && stat( dir.c_str(), &st ) == 0 && ( st.st_mode & 0777 ) == 0700,
+	       "the writer tightens an existing directory it owns back to 0700" );
+
+	// Mode refusal.
+	{
+		chmod( path.c_str(), 0644 );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Insecure, "a 0644 record is refused" );
+		std::string notes;
+		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "0600" ) != std::string::npos,
+		       "the lister skips it and says why" );
+		chmod( path.c_str(), 0600 );
+	}
+	// Owner refusal (the seam makes our own files look like another user's).
+	{
+		ForTest_SetExpectedOwnerUid( (long)geteuid() + 1 );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Insecure &&
+		       why.find( "not owned" ) != std::string::npos, "a record not owned by the current user is refused" );
+		std::string notes;
+		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "not owned" ) != std::string::npos,
+		       "a directory not owned by the current user yields nothing" );
+		std::string werr;
+		Check( !WriteDiscoveryRecord( dir, r, werr ), "the writer refuses a directory it does not own" );
+		ForTest_SetExpectedOwnerUid( -1 );
+	}
+	// Group/world-writable directory refusal (reader).
+	{
+		chmod( dir.c_str(), 0777 );
+		std::string notes;
+		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "writable" ) != std::string::npos,
+		       "a group/world-writable directory is refused by the reader" );
+		chmod( dir.c_str(), 0700 );
+		Check( ListLiveDiscoveryRecords( dir, notes ).size() == 1, "and accepted again once private" );
+	}
+	// Symlink refusal.
+	{
+		const std::string link = HarnessRecordPath( dir, 999999 );
+		symlink( path.c_str(), link.c_str() );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( link, back, why ) == DiscoveryReadResult::Insecure, "a symlinked record is refused" );
+		unlink( link.c_str() );
+	}
+	// Stale: a dead pid.
+	{
+		AgentDiscoveryRecord d = r;
+		d.pid = DeadPid();
+		d.startStamp = myStamp;
+		Check( WriteDiscoveryRecord( dir, d, err ), "write a dead pid's record" );
+		const std::string dp = HarnessRecordPath( dir, d.pid );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( dp, back, why ) == DiscoveryReadResult::Stale, "a dead pid's record is stale" );
+		Check( access( dp.c_str(), F_OK ) != 0, "and deleted" );
+	}
+	// Stale: a recycled pid (this live pid, another start stamp).
+	{
+		AgentDiscoveryRecord d = r;
+		d.startStamp = myStamp + 1;
+		Check( WriteDiscoveryRecord( dir, d, err ), "write a recycled-pid record (live pid, wrong stamp)" );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Stale,
+		       "a live pid with a mismatched start stamp is stale (recycled pid)" );
+		Check( access( path.c_str(), F_OK ) != 0, "and deleted" );
+	}
+	// Stale: stamp 0 must never mean "any process with this pid".
+	{
+		AgentDiscoveryRecord d = r;
+		d.startStamp = 0;
+		Check( WriteDiscoveryRecord( dir, d, err ), "write a zero-stamp record" );
+		AgentDiscoveryRecord back; std::string why;
+		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Stale, "a zero stamp is never trusted" );
+	}
+	Check( RemoveDiscoveryRecord( dir, me ), "remove is idempotent" );
+}
+
+//////////////////////////////////////////////////////////////////////
+// 2. Endpoint
+//////////////////////////////////////////////////////////////////////
+
+static void TestEndpoint( const std::string& scenePathA, const std::string& scenePathB )
+{
+	std::printf( "=== 2. endpoint ===\n" );
+	const std::string dir = MakeDir( "s8_endpoint" );
+	LiveScene A, B;
+	Check( A.Open( scenePathA ) && B.Open( scenePathB ), "two live scenes (job + controller)" );
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = dir;
+	opt.appVersion = "test";
+	std::string err;
+	Check( ep.Start( HarnessAccess::Review, opt, err ), "Start(Review) with no scene: " + err );
+	const std::string recPath = ep.RecordPath();
+	AgentDiscoveryRecord rec; std::string why;
+	Check( ReadDiscoveryRecordFile( recPath, rec, why ) == DiscoveryReadResult::Ok && rec.port == ep.Port() &&
+	       rec.token == ep.Token() && rec.mode == "review" && rec.scene.empty(),
+	       "the record names the port, token, mode, and no scene" );
+
+	// No scene: sessions exist, tools say so.
+	HttpResp init = Post( ep.Port(), ep.Token(), "", kInit );
+	Check( init.status == 200 && !init.sessionId.empty(), "initialize with no scene mints a session" );
+	HttpResp rd = Post( ep.Port(), ep.Token(), init.sessionId, Call( 2, "read_document" ) );
+	Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "no scene is open in RISE" ) != std::string::npos,
+	       "with no scene every tool call answers 'no scene is open in RISE'" );
+
+	// AttachScene: old sessions 404, record rewritten.
+	ep.AttachScene( A.Snapshot() );
+	Check( ep.SessionCount() == 0, "AttachScene drops every session" );
+	HttpResp stale = Post( ep.Port(), ep.Token(), init.sessionId, Call( 3, "read_document" ) );
+	Check( stale.status == 404, "the old session id gets 404 after a scene change" );
+	Check( ReadDiscoveryRecordFile( recPath, rec, why ) == DiscoveryReadResult::Ok && rec.scene == scenePathA,
+	       "the record is rewritten with the new scene" );
+	init = Post( ep.Port(), ep.Token(), "", kInit );
+	rd = Post( ep.Port(), ep.Token(), init.sessionId, Call( 4, "read_document" ) );
+	Check( IsToolOk( rd.body ) && rd.body.find( "s8_marker_a" ) != std::string::npos, "a new session reads scene A" );
+
+	// DetachScene drains a blocked call without the calling thread's help.
+	{
+		std::atomic<bool> armed( true ), entered( false );
+		std::atomic<long long> callDoneNs( 0 );
+		AgentHarnessEndpoint* epp = &ep;
+		ep.ForTest_SetDispatchHook( [&armed, &entered, epp]() {
+			if( !armed.exchange( false ) ) return;
+			entered.store( true );
+			// Block until DetachScene is waiting on us, then a little longer.
+			for( int i = 0; i < 500 && !epp->ForTest_IsDetaching(); ++i )
+				std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+			std::this_thread::sleep_for( std::chrono::milliseconds( 150 ) );
+		} );
+		HttpResp blocked;
+		const std::string sid = init.sessionId;
+		std::thread client( [&]() {
+			blocked = Post( ep.Port(), ep.Token(), sid, Call( 5, "read_document" ) );
+			callDoneNs.store( std::chrono::steady_clock::now().time_since_epoch().count() );
+		} );
+		for( int i = 0; i < 500 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( entered.load(), "a call is in flight (hook entered)" );
+		const auto t0 = std::chrono::steady_clock::now();
+		ep.DetachScene();   // this thread does nothing else while it waits
+		const long long detachDoneNs = std::chrono::steady_clock::now().time_since_epoch().count();
+		const double waitedMs = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		client.join();
+		Check( blocked.status == 200 && IsToolOk( blocked.body ) && blocked.body.find( "s8_marker_a" ) != std::string::npos,
+		       "the in-flight call completed normally on the OLD scene" );
+		Check( waitedMs >= 100.0, "DetachScene waited for the in-flight call" );
+		Check( waitedMs < 5000.0, "and the wait was bounded" );
+		Check( callDoneNs.load() == 0 || detachDoneNs + 50000000LL >= callDoneNs.load() - 50000000LL,
+		       "DetachScene returned no earlier than the call's dispatch finished" );
+		Check( ep.SessionCount() == 0, "DetachScene dropped every session" );
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+	}
+	init = Post( ep.Port(), ep.Token(), "", kInit );
+	rd = Post( ep.Port(), ep.Token(), init.sessionId, Call( 6, "read_document" ) );
+	Check( rd.body.find( "no scene is open in RISE" ) != std::string::npos, "after DetachScene: no-scene answers again" );
+
+	const unsigned short port = ep.Port();
+	ep.Stop();
+	Check( access( recPath.c_str(), F_OK ) != 0, "Stop removes the record" );
+	Check( Post( port, "x", "", kInit ).status == 0, "Stop closes the port" );
+	Check( ep.Start( HarnessAccess::Review, opt, err ) && ep.Port() == port, "a restart this launch reuses the port (sticky)" );
+	ep.Stop();
+	A.Close();
+	B.Close();
+}
+
+//////////////////////////////////////////////////////////////////////
+// 3. Proxy
+//////////////////////////////////////////////////////////////////////
+
+//! A fake upstream that answers initialize, accepts notifications, and drops
+//! the connection on every tool call after reading it (a lost response).
+struct FakeUpstream
+{
+	int fd = -1;
+	unsigned short port = 0;
+	std::atomic<bool> stop{ false };
+	std::atomic<int> toolCalls{ 0 };
+	std::thread th;
+
+	bool Start()
+	{
+		fd = socket( AF_INET, SOCK_STREAM, 0 );
+		int one = 1; setsockopt( fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof( one ) );
+		struct sockaddr_in a; std::memset( &a, 0, sizeof( a ) );
+		a.sin_family = AF_INET; a.sin_port = 0; inet_pton( AF_INET, "127.0.0.1", &a.sin_addr );
+		if( bind( fd, (struct sockaddr*)&a, sizeof( a ) ) != 0 || listen( fd, 8 ) != 0 ) return false;
+		socklen_t len = sizeof( a ); getsockname( fd, (struct sockaddr*)&a, &len );
+		port = ntohs( a.sin_port );
+		th = std::thread( [this]() { Loop(); } );
+		return true;
+	}
+	void Loop()
+	{
+		while( !stop.load() ) {
+			const int c = accept( fd, nullptr, nullptr );
+			if( c < 0 ) break;
+			std::string raw; char buf[4096];
+			for( ;; ) {
+				const size_t he = raw.find( "\r\n\r\n" );
+				if( he != std::string::npos ) {
+					const size_t cl = raw.find( "Content-Length: " );
+					const size_t need = he + 4 + (size_t)std::atoi( raw.c_str() + cl + 16 );
+					if( raw.size() >= need ) break;
+				}
+				const ssize_t n = recv( c, buf, sizeof( buf ), 0 );
+				if( n <= 0 ) break;
+				raw.append( buf, (size_t)n );
+			}
+			std::string body;
+			if( raw.find( "\"initialize\"" ) != std::string::npos ) {
+				body = "{\"jsonrpc\":\"2.0\",\"id\":\"rise-mcp-proxy-initialize\",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rise\",\"version\":\"0\"}}}";
+				const std::string resp = "HTTP/1.1 200 OK\r\nMcp-Session-Id: fake-session\r\nContent-Length: " +
+					std::to_string( body.size() ) + "\r\nConnection: close\r\n\r\n" + body;
+				send( c, resp.data(), resp.size(), 0 );
+			} else if( raw.find( "\"tools/call\"" ) != std::string::npos ) {
+				++toolCalls;   // read it, then vanish without answering
+			} else {
+				const std::string resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				send( c, resp.data(), resp.size(), 0 );
+			}
+			close( c );
+		}
+	}
+	void Stop()
+	{
+		stop.store( true );
+		shutdown( fd, SHUT_RDWR );
+		close( fd );
+		if( th.joinable() ) th.join();
+	}
+};
+
+static void TestProxy( const std::string& scenePathA, const std::string& scenePathB )
+{
+	std::printf( "=== 3. proxy ===\n" );
+	const std::string dir = MakeDir( "s8_proxy" );
+	McpSubcommandOptions popt;
+	popt.recordDir = dir;
+
+	// A stale record must be ignored (and swept).
+	{
+		AgentDiscoveryRecord d;
+		d.pid = DeadPid(); d.startStamp = 12345; d.port = 1; d.token = "t";
+		std::string err;
+		WriteDiscoveryRecord( dir, d, err );
+	}
+
+	AgentMcpStdioProxy proxy( popt );
+	proxy.SetCallTimeoutMs( 20000 );
+
+	// --- waiting mode
+	std::vector<std::string> out = proxy.HandleLine( kInit );
+	Check( out.size() == 1 && out[0].find( "\"listChanged\":true" ) != std::string::npos &&
+	       out[0].find( "\"serverInfo\"" ) != std::string::npos,
+	       "waiting: initialize answers locally and advertises tools.listChanged" );
+	Check( !proxy.IsAttached(), "waiting: not attached (the dead pid's record was ignored)" );
+	Check( ListDir( dir ).empty(), "waiting: the stale record was deleted" );
+	out = proxy.HandleLine( "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" );
+	Check( out.empty(), "a client notification produces no output" );
+	out = proxy.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+	{
+		JsonValue v; std::string e;
+		Check( out.size() == 1 && JsonParse( out[0], v, e ) && v.get( "result" ).get( "tools" ).size() == 54,
+		       "waiting: tools/list comes from the null-session adapter (54 tools)" );
+	}
+	out = proxy.HandleLine( Call( 3, "read_document" ) );
+	Check( out.size() == 1 && IsToolError( out[0] ) &&
+	       out[0].find( "Open RISE, then Settings" ) != std::string::npos,
+	       "waiting: a tool call with no window returns 'Open RISE, then Settings -> Harness access.'" );
+
+	// --- a window appears: waiting -> attach
+	LiveScene A, B;
+	Check( A.Open( scenePathA ) && B.Open( scenePathB ), "two live scenes" );
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = dir;
+	std::string err;
+	ep.AttachScene( A.Snapshot() );
+	Check( ep.Start( HarnessAccess::Review, opt, err ), "endpoint started in Review on scene A" );
+
+	out = proxy.HandleLine( Call( 4, "read_document" ) );
+	Check( proxy.IsAttached(), "waiting -> attach on the next request" );
+	Check( out.size() == 2 && out[0].find( "notifications/tools/list_changed" ) != std::string::npos,
+	       "attaching to a Review window changes the tool set: list_changed precedes the response" );
+	Check( !out.empty() && IsToolOk( out.back() ) && out.back().find( "s8_marker_a" ) != std::string::npos,
+	       "the call is forwarded and reads scene A" );
+	const std::string sid1 = proxy.SessionId();
+	Check( !sid1.empty() && ep.SessionCount() == 1, "one upstream session, its id held by the proxy" );
+
+	// Session-id carriage: a second call reuses the session (a missing id is 400).
+	out = proxy.HandleLine( Call( 5, "read_document" ) );
+	Check( out.size() == 1 && IsToolOk( out[0] ) && ep.SessionCount() == 1 && proxy.SessionId() == sid1,
+	       "a second call carries Mcp-Session-Id (same session, no new one)" );
+	out = proxy.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/list\"}" );
+	Check( out.size() == 1 && out[0].find( "\"tools\"" ) != std::string::npos, "tools/list is forwarded" );
+
+	// --- scene switch: a read-safe call is replayed (initialize only, then retried once).
+	ep.AttachScene( B.Snapshot() );
+	out = proxy.HandleLine( Call( 7, "read_document" ) );
+	Check( out.size() == 1 && IsToolOk( out[0] ) && out[0].find( "s8_marker_b" ) != std::string::npos,
+	       "after a scene switch a read-safe call is retried once and reads scene B" );
+	Check( proxy.SessionId() != sid1 && !proxy.SessionId().empty(), "a new upstream session replaced the old one" );
+
+	// --- scene switch: a mutating call is NOT replayed.
+	const std::size_t beforeA = A.Proposals();
+	ep.AttachScene( A.Snapshot() );
+	out = proxy.HandleLine( Call( 8, "insert_chunk", InsertArgs( "s8_after_switch" ) ) );
+	Check( out.size() == 1 && IsToolError( out[0] ) &&
+	       out[0].find( "the RISE session was reset (scene " ) != std::string::npos &&
+	       out[0].find( "s8_scene_a" ) != std::string::npos &&
+	       out[0].find( "call read_document before editing" ) != std::string::npos,
+	       "after a switch a mutating call returns the reset error naming the new scene" );
+	Check( A.Proposals() == beforeA, "and it was NOT applied (no proposal staged on scene A)" );
+	out = proxy.HandleLine( Call( 9, "read_document" ) );
+	Check( out.size() == 1 && IsToolOk( out[0] ), "read_document after the reset" );
+	out = proxy.HandleLine( Call( 10, "insert_chunk", InsertArgs( "s8_after_read" ) ) );
+	Check( out.size() == 1 && IsToolOk( out[0] ) && A.Proposals() == beforeA + 1,
+	       "then the edit goes through (staged as a Review proposal)" );
+	// The same scene re-pushed (a reload): the record is unchanged, so only the
+	// upstream 404 reveals the reset -- the mutating call is still not replayed.
+	{
+		const std::size_t before = A.Proposals();
+		ep.AttachScene( A.Snapshot() );
+		out = proxy.HandleLine( Call( 12, "insert_chunk", InsertArgs( "s8_after_reload" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) &&
+		       out[0].find( "the RISE session was reset (scene s8_scene_a" ) != std::string::npos,
+		       "a reload (same record, session gone: 404) also returns the reset error for a mutating call" );
+		Check( A.Proposals() == before, "and the call was NOT replayed into the new session" );
+	}
+	{
+		const std::vector<SceneEditController::AgentProposal> ps = A.controller->ListProposals();
+		Check( !ps.empty() && std::string( ps.back().sessionLabel.c_str() ).find( "harness:s8test#" ) == 0,
+		       "the proposal carries the harness:<client>#k label" );
+	}
+
+	// --- the window goes away: back to waiting.
+	ep.Stop();
+	out = proxy.HandleLine( Call( 11, "read_document" ) );
+	Check( out.size() == 1 && IsToolError( out[0] ) && out[0].find( "Open RISE" ) != std::string::npos,
+	       "after Stop a read call finds no window" );
+	A.Close();
+	B.Close();
+
+	// --- lost response (fake upstream, separate directory).
+	{
+		const std::string fdir = MakeDir( "s8_fake" );
+		FakeUpstream fake;
+		Check( fake.Start(), "fake upstream listening" );
+		AgentDiscoveryRecord d;
+		d.pid = RISE::Simulation::CurrentProcessId();
+		d.startStamp = RISE::Simulation::ProcessStartStamp( d.pid );
+		d.port = fake.port; d.token = "fake"; d.mode = "review"; d.scene = "/x/fake.RISEscene";
+		Check( WriteDiscoveryRecord( fdir, d, err ), "fake record written" );
+		McpSubcommandOptions fo;
+		fo.recordDir = fdir;
+		AgentMcpStdioProxy p2( fo );
+		p2.SetCallTimeoutMs( 5000 );
+		out = p2.HandleLine( kInit );
+		Check( p2.IsAttached() && p2.SessionId() == "fake-session", "attached to the fake upstream" );
+		out = p2.HandleLine( Call( 2, "insert_chunk", InsertArgs( "lost" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && out[0].find( "outcome unknown" ) != std::string::npos &&
+		       out[0].find( "read_document" ) != std::string::npos,
+		       "a mutating call whose response is lost returns 'outcome unknown; call read_document'" );
+		Check( fake.toolCalls.load() == 1, "and it was sent exactly once (never replayed)" );
+		out = p2.HandleLine( Call( 3, "read_document" ) );
+		Check( out.size() == 1 && out[0].find( "outcome unknown" ) == std::string::npos && fake.toolCalls.load() == 3,
+		       "a lost read-safe response is retried once after re-initializing (not reported as outcome unknown)" );
+		fake.Stop();
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 4. Headless + arguments
+//////////////////////////////////////////////////////////////////////
+
+static void TestHeadless( const std::string& scenePathA )
+{
+	std::printf( "=== 4. headless + arguments ===\n" );
+	{
+		AgentMcpHeadlessHost h( scenePathA, false );
+		const std::string init = h.HandleLine( kInit );
+		Check( init.find( "\"protocolVersion\"" ) != std::string::npos && !h.SceneLoaded(),
+		       "initialize answers before the scene loads (lazy)" );
+		h.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( !h.SceneLoaded(), "tools/list does not load the scene either" );
+		const std::string rd = h.HandleLine( Call( 3, "read_document" ) );
+		Check( h.SceneLoaded() && IsToolOk( rd ) && rd.find( "s8_marker_a" ) != std::string::npos,
+		       "the first tool call loads the scene" );
+		const std::string ins = h.HandleLine( Call( 4, "insert_chunk", InsertArgs( "headless_sph" ) ) );
+		Check( IsToolOk( ins ) && ins.find( "applied\\\":true" ) != std::string::npos,
+		       "headless defaults to Commit: insert_chunk applies" );
+	}
+	{
+		AgentMcpHeadlessHost h( scenePathA, true );
+		h.HandleLine( kInit );
+		const std::string ins = h.HandleLine( Call( 2, "insert_chunk", InsertArgs( "ro_sph" ) ) );
+		Check( IsToolError( ins ), "--read-only refuses insert_chunk" );
+	}
+	{
+		AgentMcpHeadlessHost h( "/nonexistent/s8.RISEscene", false );
+		h.HandleLine( kInit );
+		const std::string rd = h.HandleLine( Call( 2, "read_document" ) );
+		Check( !h.SceneLoaded() && IsToolError( rd ) && rd.find( "could not load scene" ) != std::string::npos,
+		       "a scene that fails to load makes every tool call say why" );
+		Check( h.TakeNotes().find( "could not load scene" ) != std::string::npos, "and notes it for stderr" );
+	}
+	{
+		McpSubcommandOptions o; std::string e;
+		Check( ParseMcpSubcommandArgs( {}, o, e ) && o.scenePath.empty(), "`rise mcp` parses as proxy mode" );
+		Check( ParseMcpSubcommandArgs( { "--scene", "a.RISEscene", "--read-only" }, o, e ) &&
+		       o.scenePath == "a.RISEscene" && o.readOnly, "`--scene <file> --read-only` parses" );
+		Check( ParseMcpSubcommandArgs( { "--pid=12", "--match", "foo" }, o, e ) && o.pid == 12 && o.match == "foo",
+		       "`--pid=N --match S` parses" );
+		Check( !ParseMcpSubcommandArgs( { "--read-only" }, o, e ), "--read-only without --scene is refused" );
+		Check( !ParseMcpSubcommandArgs( { "--scene", "a", "--pid", "3" }, o, e ), "--scene with --pid is refused" );
+		Check( !ParseMcpSubcommandArgs( { "--bogus" }, o, e ), "an unknown argument is refused" );
+		Check( !ParseMcpSubcommandArgs( { "--pid", "x" }, o, e ), "a non-numeric --pid is refused" );
+	}
+}
+
+int main()
+{
+	AgentSession::SetBuildPlanGateDefaultEnabled( false );
+	const std::string sdir = MakeDir( "s8_scenes" );
+	const std::string a = WriteFile( sdir + "/s8_scene_a.RISEscene", SceneText( "s8_marker_a" ) );
+	const std::string b = WriteFile( sdir + "/s8_scene_b.RISEscene", SceneText( "s8_marker_b" ) );
+
+	TestDiscoveryRecord();
+	TestEndpoint( a, b );
+	TestProxy( a, b );
+	TestHeadless( a );
+
+	std::printf( "\nAgentHarnessEndpointTest: %d passed, %d failed\n", g_pass, g_fail );
+	return g_fail == 0 ? 0 : 1;
+}
+
+#else
+
+int main()
+{
+	std::printf( "AgentHarnessEndpointTest: POSIX-only; trivially passing on Windows\n" );
+	return 0;
+}
+
+#endif

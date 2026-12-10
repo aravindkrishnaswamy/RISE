@@ -3357,8 +3357,9 @@ namespace RISE
 					break;
 				case McpSessionClass::Headless:
 					t += "Posture: headless, in-memory document of the scene given at launch. By "
-					     "--agent-autonomy: read (the default) refuses edits; propose refuses them "
-					     "headless (no review queue); commit applies them. revert_to_revision backs out.\n";
+					     "autonomy: read refuses edits; propose refuses them headless (no review queue); "
+					     "commit applies them (`rise mcp --scene` commits unless --read-only; "
+					     "--agent-stdio --mcp defaults to read). revert_to_revision backs out.\n";
 					break;
 				case McpSessionClass::InProcess:
 					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
@@ -3544,6 +3545,13 @@ namespace RISE
 					// not an isError:true CallToolResult.
 					if( !IsRoutableTool( toolName, mSessionClass, mAutonomy, mDispatcher->Session() ) ) {
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
+					}
+
+					// Doc 92 S8: no scene behind this adapter, and the host says why.
+					if( !mNoSessionMessage.empty() && !mDispatcher->Session() ) {
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( mNoSessionMessage ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/true ) );
 					}
 
 					JsonValue arguments = JsonValue::MakeObject();

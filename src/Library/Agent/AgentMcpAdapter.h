@@ -182,6 +182,13 @@ namespace RISE
 			void SetWaitCapMs( unsigned int ms ) { mDispatcher->SetWaitCapMs( ms ); }
 			unsigned int WaitCapMs() const { return mDispatcher->WaitCapMs(); }
 
+			//! Doc 92 S8: with no wrapped session, every `tools/call` answers
+			//! this text as an isError result instead of dispatching (the GUI
+			//! endpoint with no scene open; `rise mcp --scene` when the scene
+			//! failed to load).  Empty (the default) keeps the dispatcher's own
+			//! "no session loaded" errors and the stateless verbs.
+			void SetNoSessionMessage( const std::string& text ) { mNoSessionMessage = text; }
+
 		private:
 
 			AgentMcpAdapter( const AgentMcpAdapter& );             // deleted
@@ -194,6 +201,7 @@ namespace RISE
 			// only forecloses a future setter reintroducing mutability.
 			const AgentAutonomy                 mAutonomy;
 			const McpSessionClass               mSessionClass;
+			std::string                         mNoSessionMessage;   //!< doc 92 S8; see SetNoSessionMessage
 		};
 	}
 }

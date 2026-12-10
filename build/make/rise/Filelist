@@ -46,7 +46,10 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Agent/AgentChatLoop.cpp			\
 	$(PATHLIBRARY)Agent/AgentSimulation.cpp			\
 	$(PATHLIBRARY)Agent/AgentEvalRunner.cpp		\
+	$(PATHLIBRARY)Agent/AgentDiscoveryRecord.cpp	\
+	$(PATHLIBRARY)Agent/AgentHarnessEndpoint.cpp	\
 	$(PATHLIBRARY)Agent/AgentLoopbackHttpServer.cpp	\
+	$(PATHLIBRARY)Agent/AgentMcpStdioProxy.cpp	\
 	$(PATHLIBRARY)Agent/AgentMcpAdapter.cpp		\
 	$(PATHLIBRARY)Agent/AgentRpc.cpp			\
 	$(PATHLIBRARY)Agent/AgentSession.cpp		\

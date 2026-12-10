@@ -35,6 +35,7 @@
 #include "../Library/Agent/AgentMcpAdapter.h"
 #include "../Library/Agent/AgentLoopbackHttpServer.h"
 #include "../Library/Agent/AgentEvalRunner.h"
+#include "../Library/Agent/AgentMcpStdioProxy.h"
 #include "../Library/Agent/ChatHttpTransport.h"
 #include <filesystem>
 #include "../Library/Interfaces/ILogPriv.h"
@@ -556,6 +557,23 @@ static int RunAgentEval( const char* runConfigPath )
 
 int main( int argc, char** argv )
 {
+	// Doc 92 S8: `rise mcp ...` is a SUBCOMMAND, recognised before any flag
+	// or the scene positional.  Proxy mode (no --scene) needs no media path,
+	// log file or Job: it only relays stdio to a RISE window's endpoint, so
+	// it runs before any of that is set up (and writes nothing to the
+	// harness's working directory).  Headless mode (--scene) takes the
+	// agent-mode setup below and is dispatched after it.
+	const bool mcpSubcommand = ( argc >= 2 && strcmp( argv[1], "mcp" ) == 0 );
+	std::vector<std::string> mcpArgs;
+	if( mcpSubcommand ) {
+		bool mcpHeadless = false;
+		for( int ai = 2; ai < argc; ai++ ) {
+			mcpArgs.push_back( argv[ai] );
+			if( strcmp( argv[ai], "--scene" ) == 0 || strncmp( argv[ai], "--scene=", 8 ) == 0 ) mcpHeadless = true;
+		}
+		if( !mcpHeadless ) return RISE::Agent::RunMcpSubcommand( mcpArgs, std::cin, std::cout, std::cerr );
+	}
+
 	// Facet 5 slice 0c: pre-scan argv for `--agent-stdio` BEFORE anything is
 	// written to stdout.  In agent mode stdout is a line-delimited JSON-RPC
 	// transport and MUST carry protocol frames ONLY -- so the ASCII banner,
@@ -568,8 +586,8 @@ int main( int argc, char** argv )
 	// are noise a caller scripting this transport doesn't want either, and
 	// the GlobalLog console-sink redirect (stderr only) matches this
 	// transport's own startup-banner/warning choice to use stderr.
-	bool agentMode = false;
-	for( int ai = 1; ai < argc; ai++ ) {
+	bool agentMode = mcpSubcommand;   // `rise mcp --scene`: stdout is the protocol pipe
+	for( int ai = 1; ai < argc && !agentMode; ai++ ) {
 		if( strcmp( argv[ai], "--agent-stdio" ) == 0 ) { agentMode = true; break; }
 		if( strcmp( argv[ai], "--agent-http" ) == 0 ||
 		    strncmp( argv[ai], "--agent-http=", strlen( "--agent-http=" ) ) == 0 ) { agentMode = true; break; }
@@ -678,6 +696,12 @@ int main( int argc, char** argv )
 			GlobalLogPriv()->AddPrinter( pErr );
 			safe_release( pErr );
 		}
+	}
+
+	// Doc 92 S8: `rise mcp --scene <file>` -- headless, after the agent-mode
+	// stdout hygiene above and before the interactive CLI's Job exists.
+	if( mcpSubcommand ) {
+		return RISE::Agent::RunMcpSubcommand( mcpArgs, std::cin, std::cout, std::cerr );
 	}
 
 	// Lets get this job rolling

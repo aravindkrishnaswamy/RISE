@@ -216,6 +216,18 @@
 		A6E7B092000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */; };
 		A6E7B093000000000000C0DE /* AgentLoopbackHttpServer.h in Headers */ = {isa = PBXBuildFile; fileRef = A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */; };
 		A6E7B094000000000000C0DE /* AgentLoopbackHttpServer.h in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */; };
+		F7B452658DCF15B769A6BED8 /* AgentDiscoveryRecord.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */; };
+		9534A0CA2897D49BBB117764 /* AgentDiscoveryRecord.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */; };
+		27F4CCCCBA7C696A75858B53 /* AgentDiscoveryRecord.h in Headers */ = {isa = PBXBuildFile; fileRef = E659116C7E9D604B56021B2F /* AgentDiscoveryRecord.h */; };
+		F0F6F66D1C76FEAF84317A60 /* AgentDiscoveryRecord.h in Sources */ = {isa = PBXBuildFile; fileRef = E659116C7E9D604B56021B2F /* AgentDiscoveryRecord.h */; };
+		C862456AFDA7626EF9D42F1A /* AgentHarnessEndpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 59DDC97E398A32D2C09D7E13 /* AgentHarnessEndpoint.cpp */; };
+		E53BF8587D67A2DF601DF94D /* AgentHarnessEndpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 59DDC97E398A32D2C09D7E13 /* AgentHarnessEndpoint.cpp */; };
+		35ADF374DD9BD15D418F4DA9 /* AgentHarnessEndpoint.h in Headers */ = {isa = PBXBuildFile; fileRef = 1C9D51BE1196B999A10249A6 /* AgentHarnessEndpoint.h */; };
+		260BF6C60E5A18F7264DEBB6 /* AgentHarnessEndpoint.h in Sources */ = {isa = PBXBuildFile; fileRef = 1C9D51BE1196B999A10249A6 /* AgentHarnessEndpoint.h */; };
+		25B1BD79A4075C53E8726B76 /* AgentMcpStdioProxy.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F8CEEFC0DB0DE4E491FA5108 /* AgentMcpStdioProxy.cpp */; };
+		95C2176C3954B5BF95640800 /* AgentMcpStdioProxy.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F8CEEFC0DB0DE4E491FA5108 /* AgentMcpStdioProxy.cpp */; };
+		CB8249C2633C8134F9DD2314 /* AgentMcpStdioProxy.h in Headers */ = {isa = PBXBuildFile; fileRef = 9B449DDE92D091A8A94F8FD2 /* AgentMcpStdioProxy.h */; };
+		0B87B3F2CDA254FDF485F9B7 /* AgentMcpStdioProxy.h in Sources */ = {isa = PBXBuildFile; fileRef = 9B449DDE92D091A8A94F8FD2 /* AgentMcpStdioProxy.h */; };
 		A6E7B0C1000000000000C0DE /* ChatTrajectory.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E0C1000000000000C0DE /* ChatTrajectory.cpp */; };
 		A6E7B0C2000000000000C0DE /* ChatTrajectory.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E0C1000000000000C0DE /* ChatTrajectory.cpp */; };
 		A6E7B0C3000000000000C0DE /* ChatTrajectory.h in Headers */ = {isa = PBXBuildFile; fileRef = A6E7E0C2000000000000C0DE /* ChatTrajectory.h */; };
@@ -2510,6 +2522,9 @@
 		76C85AC5A9CDA0B121BB8C85 /* AgentRpc.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E031000000000000C0DE /* AgentRpc.cpp */; };
 		ECBB2FD8D804A3F11FACCAEF /* AgentMcpAdapter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */; };
 		3A293916D62EF621109C29C2 /* AgentLoopbackHttpServer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */; };
+		8BC039420B1ABB9C53E3B69A /* AgentDiscoveryRecord.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */; };
+		E4376BE7F41C121AB5CFBDAF /* AgentHarnessEndpoint.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 59DDC97E398A32D2C09D7E13 /* AgentHarnessEndpoint.cpp */; };
+		D30A76778F521DCC81AF4C3B /* AgentMcpStdioProxy.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F8CEEFC0DB0DE4E491FA5108 /* AgentMcpStdioProxy.cpp */; };
 		580943B2DC9077DD2490F535 /* AgentChatCodecs.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E061000000000000C0DE /* AgentChatCodecs.cpp */; };
 		3CFFC0794103FA540E865974 /* AgentChatLoop.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E071000000000000C0DE /* AgentChatLoop.cpp */; };
 		82E83FEBC81C54A9934DD98B /* AgentSimulation.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 39B7B954BBD5355963E8B2F2 /* AgentSimulation.cpp */; };
@@ -3157,6 +3172,12 @@
 		A6E7E082000000000000C0DE /* AgentMcpAdapter.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentMcpAdapter.h; sourceTree = "<group>"; };
 		A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentLoopbackHttpServer.cpp; sourceTree = "<group>"; };
 		A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentLoopbackHttpServer.h; sourceTree = "<group>"; };
+		8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentDiscoveryRecord.cpp; sourceTree = "<group>"; };
+		E659116C7E9D604B56021B2F /* AgentDiscoveryRecord.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentDiscoveryRecord.h; sourceTree = "<group>"; };
+		59DDC97E398A32D2C09D7E13 /* AgentHarnessEndpoint.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentHarnessEndpoint.cpp; sourceTree = "<group>"; };
+		1C9D51BE1196B999A10249A6 /* AgentHarnessEndpoint.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentHarnessEndpoint.h; sourceTree = "<group>"; };
+		F8CEEFC0DB0DE4E491FA5108 /* AgentMcpStdioProxy.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentMcpStdioProxy.cpp; sourceTree = "<group>"; };
+		9B449DDE92D091A8A94F8FD2 /* AgentMcpStdioProxy.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentMcpStdioProxy.h; sourceTree = "<group>"; };
 		A6E7E0C1000000000000C0DE /* ChatTrajectory.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = ChatTrajectory.cpp; sourceTree = "<group>"; };
 		A6E7E0C2000000000000C0DE /* ChatTrajectory.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = ChatTrajectory.h; sourceTree = "<group>"; };
 		A6E7E0D1000000000000C0DE /* AgentEvalRunner.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentEvalRunner.cpp; sourceTree = "<group>"; };
@@ -4565,6 +4586,12 @@
 				A6E7E082000000000000C0DE /* AgentMcpAdapter.h */,
 				A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */,
 				A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */,
+				8BF2CF4F158096DF8948C661 /* AgentDiscoveryRecord.cpp */,
+				E659116C7E9D604B56021B2F /* AgentDiscoveryRecord.h */,
+				59DDC97E398A32D2C09D7E13 /* AgentHarnessEndpoint.cpp */,
+				1C9D51BE1196B999A10249A6 /* AgentHarnessEndpoint.h */,
+				F8CEEFC0DB0DE4E491FA5108 /* AgentMcpStdioProxy.cpp */,
+				9B449DDE92D091A8A94F8FD2 /* AgentMcpStdioProxy.h */,
 				A6E7E041000000000000C0DE /* Base64.cpp */,
 				A6E7E042000000000000C0DE /* Base64.h */,
 				A6E7E051000000000000C0DE /* Json.cpp */,
@@ -6329,6 +6356,9 @@
 				A6E7B033000000000000C0DE /* AgentRpc.h in Headers */,
 				A6E7B083000000000000C0DE /* AgentMcpAdapter.h in Headers */,
 				A6E7B093000000000000C0DE /* AgentLoopbackHttpServer.h in Headers */,
+				27F4CCCCBA7C696A75858B53 /* AgentDiscoveryRecord.h in Headers */,
+				35ADF374DD9BD15D418F4DA9 /* AgentHarnessEndpoint.h in Headers */,
+				CB8249C2633C8134F9DD2314 /* AgentMcpStdioProxy.h in Headers */,
 				A6E7B063000000000000C0DE /* AgentChatCodecs.h in Headers */,
 				A6E7B073000000000000C0DE /* AgentChatLoop.h in Headers */,
 				4EA728B8C0F6A7464F7976DA /* AgentSimulation.h in Headers */,
@@ -7359,6 +7389,9 @@
 				A6E7B031000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B081000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
 				A6E7B091000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
+				F7B452658DCF15B769A6BED8 /* AgentDiscoveryRecord.cpp in Sources */,
+				C862456AFDA7626EF9D42F1A /* AgentHarnessEndpoint.cpp in Sources */,
+				25B1BD79A4075C53E8726B76 /* AgentMcpStdioProxy.cpp in Sources */,
 				A6E7B061000000000000C0DE /* AgentChatCodecs.cpp in Sources */,
 				A6E7B071000000000000C0DE /* AgentChatLoop.cpp in Sources */,
 				1D1F023C1C62B0286E0A8CA8 /* AgentSimulation.cpp in Sources */,
@@ -7933,6 +7966,9 @@
 				A6E7B032000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B082000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
 				A6E7B092000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
+				9534A0CA2897D49BBB117764 /* AgentDiscoveryRecord.cpp in Sources */,
+				E53BF8587D67A2DF601DF94D /* AgentHarnessEndpoint.cpp in Sources */,
+				95C2176C3954B5BF95640800 /* AgentMcpStdioProxy.cpp in Sources */,
 				A6E7B062000000000000C0DE /* AgentChatCodecs.cpp in Sources */,
 				A6E7B072000000000000C0DE /* AgentChatLoop.cpp in Sources */,
 				BCC21E2959CEDF26810DE347 /* AgentSimulation.cpp in Sources */,
@@ -7948,6 +7984,9 @@
 				A6E7B034000000000000C0DE /* AgentRpc.h in Sources */,
 				A6E7B084000000000000C0DE /* AgentMcpAdapter.h in Sources */,
 				A6E7B094000000000000C0DE /* AgentLoopbackHttpServer.h in Sources */,
+				F0F6F66D1C76FEAF84317A60 /* AgentDiscoveryRecord.h in Sources */,
+				260BF6C60E5A18F7264DEBB6 /* AgentHarnessEndpoint.h in Sources */,
+				0B87B3F2CDA254FDF485F9B7 /* AgentMcpStdioProxy.h in Sources */,
 				A6E7B064000000000000C0DE /* AgentChatCodecs.h in Sources */,
 				A6E7B074000000000000C0DE /* AgentChatLoop.h in Sources */,
 				6FF42388C07D78DF9D2FC91A /* AgentSimulation.h in Sources */,
@@ -8986,6 +9025,9 @@
 				76C85AC5A9CDA0B121BB8C85 /* AgentRpc.cpp in Sources */,
 				ECBB2FD8D804A3F11FACCAEF /* AgentMcpAdapter.cpp in Sources */,
 				3A293916D62EF621109C29C2 /* AgentLoopbackHttpServer.cpp in Sources */,
+				8BC039420B1ABB9C53E3B69A /* AgentDiscoveryRecord.cpp in Sources */,
+				E4376BE7F41C121AB5CFBDAF /* AgentHarnessEndpoint.cpp in Sources */,
+				D30A76778F521DCC81AF4C3B /* AgentMcpStdioProxy.cpp in Sources */,
 				580943B2DC9077DD2490F535 /* AgentChatCodecs.cpp in Sources */,
 				3CFFC0794103FA540E865974 /* AgentChatLoop.cpp in Sources */,
 				82E83FEBC81C54A9934DD98B /* AgentSimulation.cpp in Sources */,

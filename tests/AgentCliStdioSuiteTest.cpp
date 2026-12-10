@@ -285,6 +285,8 @@ static void Check( bool c, const std::string& w )
 #include <unistd.h>
 #include <fcntl.h>
 
+#include <sys/stat.h>   // doc 92 S8: mkdir for the empty record directory
+
 // Same tiny inline native-v7 scene the raw-JSON-RPC stdio smoke test uses.
 static const char* const kScene =
 	"RISE ASCII SCENE 7\n"
@@ -383,6 +385,69 @@ static void RunS2StarterChecks( const char* kBin )
 		if( lines.size() == 1 )
 			Check( lines[0].find( "file_build_plan" ) != std::string::npos,
 			       "S2 raw --agent-stdio (no --mcp) is UNCHANGED: insert_chunk still refused naming file_build_plan" );
+	}
+}
+
+// Doc 92 S8: the `rise mcp` subcommand (headless --scene, and proxy mode
+// with no RISE window), through the REAL binary.
+static void RunS8McpSubcommandChecks( const char* kBin )
+{
+	const std::string starter = "scenes/Templates/empty_starter.RISEscene";
+	const std::string insertText = "sphere_geometry\\n{\\n\\tname s8_sph\\n\\tradius 0.5\\n}\\n";
+	const std::string init =
+		"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}\n"
+		"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+	const std::string insert = init +
+		"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"insert_chunk\",\"arguments\":{\"chunkText\":\"" + insertText + "\"}}}\n";
+
+	// (a) `rise mcp --scene <file>`: clean stdout, Headless instructions, commits by default.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--scene", starter }, insert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2, "S8 `rise mcp --scene` answers initialize + insert_chunk and exits 0" );
+		if( lines.size() == 2 ) {
+			JsonValue env; std::string err;
+			Check( JsonParse( lines[0], env, err ) && env.get( "id" ).asNumber( -1 ) == 1.0 &&
+			       env.get( "result" ).get( "instructions" ).asString().find( "headless" ) != std::string::npos,
+			       "S8 `rise mcp --scene`: the first stdout line is the initialize response (Headless class)" );
+			Check( lines[1].find( "\"isError\":false" ) != std::string::npos && lines[1].find( "applied\\\":true" ) != std::string::npos,
+			       "S8 `rise mcp --scene` commits by default: insert_chunk applies" );
+		}
+	}
+	// (b) --read-only refuses the same insert.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--scene", starter, "--read-only" }, insert, lines, rc );
+		Check( ran && rc == 0 && lines.size() == 2 && lines[1].find( "\"isError\":true" ) != std::string::npos,
+		       "S8 `rise mcp --scene --read-only` refuses insert_chunk" );
+	}
+	// (c) a bad argument exits 2 with nothing on stdout.
+	{
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp", "--bogus" }, "", lines, rc );
+		Check( ran && rc == 2 && lines.empty(), "S8 `rise mcp --bogus` exits 2 and writes nothing to stdout" );
+	}
+	// (d) proxy mode with no RISE window (an empty private record directory).
+	{
+		std::string dir = RISE::TestSupport::ScratchBaseDir();
+		if( !dir.empty() && dir.back() != '/' ) dir += '/';
+		dir += "rise_s8_cli_records_" + std::to_string( (long)getpid() );
+		mkdir( dir.c_str(), 0700 );
+		setenv( "RISE_HARNESS_DIR", dir.c_str(), 1 );
+		const std::string req = init +
+			"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_document\",\"arguments\":{}}}\n";
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, { "mcp" }, req, lines, rc );
+		unsetenv( "RISE_HARNESS_DIR" );
+		rmdir( dir.c_str() );
+		Check( ran && rc == 0 && lines.size() == 2, "S8 `rise mcp` with no window answers initialize + one call" );
+		if( lines.size() == 2 ) {
+			Check( lines[0].find( "\"listChanged\":true" ) != std::string::npos,
+			       "S8 `rise mcp` waiting mode answers initialize locally (tools.listChanged)" );
+			Check( lines[1].find( "\"isError\":true" ) != std::string::npos &&
+			       lines[1].find( "Open RISE, then Settings" ) != std::string::npos,
+			       "S8 `rise mcp` waiting mode: a tool call returns 'Open RISE, then Settings -> Harness access.'" );
+		}
 	}
 }
 
@@ -548,6 +613,7 @@ int Run()
 	std::remove( scenePath.c_str() );
 
 	RunS2StarterChecks( kBin );
+	RunS8McpSubcommandChecks( kBin );
 
 	std::printf( "=== AgentMcpStdioSmokeTest: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

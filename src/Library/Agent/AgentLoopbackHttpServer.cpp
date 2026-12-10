@@ -951,7 +951,25 @@ bool AgentLoopbackHttpServer::CheckAndConsumeMutatingRateLimit()
 AgentLoopbackHttpServer::~AgentLoopbackHttpServer()
 {
 	Stop();
+	std::lock_guard<std::mutex> lk( mSessionMutex );
 	CloseAllSessions();
+}
+
+std::size_t AgentLoopbackHttpServer::SessionCount() const
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	return mSessions.size();
+}
+
+void AgentLoopbackHttpServer::DropAllSessions( const std::function<void()>& whileLocked )
+{
+	// Waits for the serve thread's in-flight dispatch (it holds this lock
+	// from session lookup to the end of HandleLine), then destroys every
+	// adapter here.  The caller must not hold anything a dispatch can wait
+	// on (doc 92 S8: the GUI's main thread holds nothing an agent verb needs).
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	CloseAllSessions();
+	if( whileLocked ) whileLocked();
 }
 
 bool AgentLoopbackHttpServer::Bind( unsigned short port )
@@ -1460,9 +1478,18 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		return;
 	}
 
-	if( mHost ) ExpireIdleSessions();
+	// Doc 92 S8: the session map is shared with DropAllSessions (any thread).
+	// Held only around map work and the dispatch, never across a socket read
+	// or write, so a waiting DropAllSessions waits for one call at most.
+	std::unique_lock<std::mutex> sessLock( mSessionMutex, std::defer_lock );
+	if( mHost ) {
+		sessLock.lock();
+		ExpireIdleSessions();
+		sessLock.unlock();
+	}
 
 	if( isDelete ) {
+		std::lock_guard<std::mutex> lk( mSessionMutex );
 		std::string sid;
 		std::string resp;
 		int status = 200;
@@ -1568,6 +1595,14 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	AgentMcpAdapter* adapter = mAdapter;
 	std::string extraHeaders;
 	if( mHost ) {
+		sessLock.lock();   // held to the end of the dispatch (released before the send)
+		if( !mHost->AcceptDispatch() ) {
+			sessLock.unlock();
+			const std::string resp = PlainError( "503 Service Unavailable", "RISE is switching scenes; re-initialize" );
+			SendAll( client, resp, MakeResponseWriteDeadline() );
+			LogRequest( method, path, 503, head.size() + need, resp.size() );
+			return;
+		}
 		bool isInitialize = false;
 		std::string clientName;
 		{
@@ -1588,6 +1623,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		if( isInitialize ) {
 			sess = CreateSession( SanitizeClientName( clientName ) );
 			if( !sess ) {
+				sessLock.unlock();
 				const std::string resp = PlainError( "503 Service Unavailable", "could not create a session" );
 				SendAll( client, resp, MakeResponseWriteDeadline() );
 				LogRequest( method, path, 503, head.size() + need, resp.size() );
@@ -1597,6 +1633,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		} else {
 			std::string sid;
 			if( !FindHeader( head, "Mcp-Session-Id", sid ) || sid.empty() ) {
+				sessLock.unlock();
 				const std::string resp = PlainError( "400 Bad Request", "missing Mcp-Session-Id (send initialize first)" );
 				SendAll( client, resp, MakeResponseWriteDeadline() );
 				LogRequest( method, path, 400, head.size() + need, resp.size() );
@@ -1604,6 +1641,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			}
 			sess = FindSession( sid );
 			if( !sess ) {
+				sessLock.unlock();
 				const std::string resp = PlainError( "404 Not Found", "unknown or expired Mcp-Session-Id (re-initialize)" );
 				SendAll( client, resp, MakeResponseWriteDeadline() );
 				LogRequest( method, path, 404, head.size() + need, resp.size() );
@@ -1621,6 +1659,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	{
 		std::string rateLimitToolName;
 		if( IsMutatingMcpToolCall( body, rateLimitToolName ) && !CheckAndConsumeMutatingRateLimit() ) {
+			if( sessLock.owns_lock() ) sessLock.unlock();
 			const std::string rpcErr = MakeRateLimitExceededError( body, rateLimitToolName, RateLimitMaxCalls() );
 			const std::string resp = BuildHttpResponse( "200 OK", "application/json", rpcErr );
 			SendAll( client, resp, MakeResponseWriteDeadline() );
@@ -1631,6 +1670,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 
 	// ---- Dispatch through the (guarded) adapter. ----
 	const std::string adapterResponse = DispatchGuarded( adapter, body );
+	if( sessLock.owns_lock() ) sessLock.unlock();   // the adapter is not touched past here
 
 	// AgentMcpAdapter::HandleLine returns an EMPTY string for a true MCP
 	// notification (no `id` field).  Streamable HTTP (doc 92 S6): a

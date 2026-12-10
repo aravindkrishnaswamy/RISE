@@ -148,6 +148,9 @@
     <ClCompile Include="..\..\..\src\Library\Agent\AgentSimulation.cpp" />
     <ClCompile Include="..\..\..\src\Library\Agent\AgentEvalRunner.cpp" />
     <ClCompile Include="..\..\..\src\Library\Agent\AgentLoopbackHttpServer.cpp" />
+    <ClCompile Include="..\..\..\src\Library\Agent\AgentDiscoveryRecord.cpp" />
+    <ClCompile Include="..\..\..\src\Library\Agent\AgentHarnessEndpoint.cpp" />
+    <ClCompile Include="..\..\..\src\Library\Agent\AgentMcpStdioProxy.cpp" />
     <ClCompile Include="..\..\..\src\Library\Agent\AgentMcpAdapter.cpp" />
     <ClCompile Include="..\..\..\src\Library\Agent\AgentRpc.cpp" />
     <ClCompile Include="..\..\..\src\Library\Agent\AgentSession.cpp" />
@@ -848,6 +851,9 @@
     <ClInclude Include="..\..\..\src\Library\Agent\AgentSimulation.h" />
     <ClInclude Include="..\..\..\src\Library\Agent\AgentEvalRunner.h" />
     <ClInclude Include="..\..\..\src\Library\Agent\AgentLoopbackHttpServer.h" />
+    <ClInclude Include="..\..\..\src\Library\Agent\AgentDiscoveryRecord.h" />
+    <ClInclude Include="..\..\..\src\Library\Agent\AgentHarnessEndpoint.h" />
+    <ClInclude Include="..\..\..\src\Library\Agent\AgentMcpStdioProxy.h" />
     <ClInclude Include="..\..\..\src\Library\Agent\AgentMcpAdapter.h" />
     <ClInclude Include="..\..\..\src\Library\Agent\AgentRpc.h" />
     <ClInclude Include="..\..\..\src\Library\Agent\AgentSession.h" />

@@ -32,8 +32,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "AgentMcpAdapter.h"   // McpSessionClass; unique_ptr<AgentMcpAdapter> in the session map
@@ -51,8 +53,10 @@ namespace RISE
 		//! Doc 92 S6: factory for per-client sessions.  The server calls
 		//! CreateAdapter when a client sends `initialize` (one adapter, so one
 		//! AgentSession, per client) and OnSessionClosed after it has destroyed
-		//! that adapter (DELETE, LRU eviction, idle expiry, shutdown).  The host
-		//! must outlive the server.  Both are called on the serve thread.
+		//! that adapter (DELETE, LRU eviction, idle expiry, DropAllSessions,
+		//! shutdown).  The host must outlive the server.  Every callback runs
+		//! with the server's session lock held: on the serve thread, or (doc 92
+		//! S8) on the thread that called DropAllSessions.
 		class IMcpSessionHost
 		{
 		public:
@@ -67,6 +71,13 @@ namespace RISE
 
 			//! Sizes the mutating rate limit (GuiFull is trusted, so higher).
 			virtual McpSessionClass SessionClass() const = 0;
+
+			//! Doc 92 S8: asked before every sessioned request is served
+			//! (initialize included).  False answers 503 without touching any
+			//! adapter: the host is swapping its scene and the client must
+			//! re-initialize.  It keeps a DropAllSessions caller's wait down to
+			//! the ONE call already in flight.
+			virtual bool AcceptDispatch() { return true; }
 		};
 
 		//! Loopback-only HTTP/1.1 server fronting one borrowed AgentMcpAdapter.
@@ -98,6 +109,11 @@ namespace RISE
 			//! Per-launch CSPRNG bearer token required via `Authorization: Bearer`.
 			//! Production reads it once for the startup banner; never log or echo.
 			const std::string& ForTest_Token() const { return mBearerToken; }
+
+			//! Doc 92 S8: the same token, for the discovery record (a 0600 file
+			//! in a private directory).  Immutable after construction, so any
+			//! thread may read it.  Never log or echo.
+			const std::string& Token() const { return mBearerToken; }
 
 			//! Test seam exposing the TU-private constant-time string comparison.
 			static bool ForTest_ConstantTimeEquals( const std::string& a, const std::string& b );
@@ -151,8 +167,18 @@ namespace RISE
 			//! kMaxClientNameChars; "client" if nothing survives.
 			static std::string SanitizeClientName( const std::string& raw );
 
-			//! Number of live sessions (0 for a sessionless server).
-			std::size_t SessionCount() const { return mSessions.size(); }
+			//! Number of live sessions (0 for a sessionless server).  Thread-safe.
+			std::size_t SessionCount() const;
+
+			//! Doc 92 S8: close every session from ANY thread.  Takes the
+			//! session lock, so it waits for the one dispatch in flight (the
+			//! serve thread holds the lock from session lookup to the end of
+			//! HandleLine), then destroys every adapter on THIS thread, calling
+			//! OnSessionClosed for each.  `whileLocked`, if set, runs after the
+			//! sessions are gone and before the lock is released: a host swaps
+			//! its scene there so no session can be created against the old
+			//! one in between.  Clients then get 404 and re-initialize.
+			void DropAllSessions( const std::function<void()>& whileLocked = std::function<void()>() );
 
 			//! Test seams (call before Serve() or between single-threaded test sections).
 			void ForTest_SetTotalRequestDeadlineMs( int ms );
@@ -188,6 +214,10 @@ namespace RISE
 				std::unique_ptr<AgentMcpAdapter>  adapter;
 				std::int64_t                      lastUsedMs;
 			};
+			//! Doc 92 S8: guards mSessions and mNextClientOrdinal.  The serve
+			//! thread holds it from session lookup/creation to the end of the
+			//! dispatch, so DropAllSessions waits for an in-flight call.
+			mutable std::mutex   mSessionMutex;
 			std::list<Session>   mSessions;          //!< front = most recently used
 			unsigned int         mNextClientOrdinal; //!< the k in `harness:<name>#k`
 			std::int64_t       (*mSessionClockFn)(); //!< nullptr -> steady_clock
@@ -198,6 +228,7 @@ namespace RISE
 			std::string DispatchGuarded( AgentMcpAdapter* adapter, const std::string& body );
 			std::int64_t NowSessionMs() const;
 			void ExpireIdleSessions();
+			// The four below require mSessionMutex held.
 			Session* FindSession( const std::string& id );   //!< bumps LRU; null if unknown
 			bool CloseSession( const std::string& id );
 			void CloseAllSessions();
