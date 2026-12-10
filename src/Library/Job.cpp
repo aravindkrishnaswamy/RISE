@@ -16442,6 +16442,12 @@ bool Job::PrepareFireRenderFidelityMetadata(
 				dynamic_cast<const MultichannelHeterogeneousMedium*>(binding->medium);
 			if( !sequenceMedium || sequenceMedium->FireSequenceSourceQualification() !=
 				sequenceManifest->second->SourceQualification() ) {
+				GlobalLog()->PrintEx( eLog_Error,
+					"Job:: fire medium '%s': the bound sequence manifest's source qualification "
+					"('%s') changed after the medium was built ('%s'); reload the fire_medium",
+					managerName.c_str(),sequenceManifest->second->SourceQualification().c_str(),
+					sequenceMedium ? sequenceMedium->FireSequenceSourceQualification().c_str() :
+						"not a fire sequence medium" );
 				invalidFidelityMetadata = true;
 				reasons.insert("output_provenance_unavailable");
 			}
