@@ -3581,6 +3581,9 @@ namespace RISE
 			const char* name								///< [in] Name of the painter to remove
 			);
 
+		//! Removes the named scalar painter (see IJob::RemoveScalarPainter).
+		bool RemoveScalarPainter( const char* name );
+
 		//! Removes the given material from the scene
 		/// \return TRUE if successful, FALSE otherwise
 		bool RemoveMaterial(

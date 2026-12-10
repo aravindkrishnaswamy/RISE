@@ -21,6 +21,7 @@
 #include "../src/Library/Utilities/Color/RGBSpectra.h"
 #include "../src/Library/Utilities/Math3D/Math3D.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Managers/GenericManager.h"
 #include "../src/Library/Interfaces/IPainterManager.h"
 #include "../src/Library/Interfaces/IFunction1DManager.h"
 #include "../src/Library/Interfaces/IFunction2D.h"
@@ -868,6 +869,43 @@ static void TestUnknownAndNullName()
 
 //////////////////////////////////////////////////////////////////////
 
+// IJob::RemoveScalarPainter (Phase 0 slice 2c): add then remove, unknown
+// name (false + finalize diagnostic), and removal while a material still
+// references the painter (same policy as RemovePainter: the manager entry
+// goes, the holder keeps its own reference).
+static void TestRemoveScalarPainter()
+{
+	std::cout << "Testing RemoveScalarPainter..." << std::endl;
+	Job* job = new Job();
+	IJob* ij = job;
+
+	Check( AddPainter( job, "src" ), "add source colour painter" );
+	Check( ij->AddPainterChannelScalarPainter( "sp", "src", 0, 1.0, 0.0 ), "add scalar painter sp" );
+	Check( job->GetScalarPainters()->GetItem( "sp" ) != nullptr, "sp present in scalar painter manager" );
+
+	Check( ij->RemoveScalarPainter( "sp" ), "RemoveScalarPainter(sp) succeeds" );
+	Check( job->GetScalarPainters()->GetItem( "sp" ) == nullptr, "sp gone from scalar painter manager" );
+	Check( InPainters( job, "src" ), "colour painter untouched" );
+	Check( ij->AddPainterChannelScalarPainter( "sp", "src", 0, 1.0, 0.0 ), "re-add sp under the same name" );
+
+	std::string diag;
+	g_cstFinalizeDiagSink = &diag;
+	Check( !ij->RemoveScalarPainter( "nope" ), "RemoveScalarPainter(unknown) returns false" );
+	Check( diag.find( "nope" ) != std::string::npos, "unknown name sets the finalize diagnostic" );
+	diag.clear();
+	Check( !ij->RemoveScalarPainter( nullptr ), "RemoveScalarPainter(null) returns false" );
+	Check( !diag.empty(), "null name sets the finalize diagnostic" );
+	g_cstFinalizeDiagSink = nullptr;
+	Check( job->GetScalarPainters()->GetItem( "sp" ) != nullptr, "unrelated removal did not disturb sp" );
+
+	Check( ij->AddIsotropicPhongMaterial( "mat", "src", "src", "sp" ), "material using sp" );
+	Check( ij->RemoveScalarPainter( "sp" ), "RemoveScalarPainter succeeds while a material holds sp" );
+	Check( job->GetScalarPainters()->GetItem( "sp" ) == nullptr, "sp gone from manager" );
+	Check( job->GetMaterials()->GetItem( "mat" ) != nullptr, "material survives (holds its own reference)" );
+
+	job->release();
+}
+
 int Run(int /*argc*/, char* /*argv*/[])
 {
 	std::cout << "=== PainterRemovalManagerSyncTest ===" << std::endl;
@@ -878,6 +916,7 @@ int Run(int /*argc*/, char* /*argv*/[])
 	TestNonFunc2DPainterRemovesCleanly();
 	TestRepeatedCycleStaysBalanced();
 	TestUnknownAndNullName();
+	TestRemoveScalarPainter();
 
 	std::cout << std::endl
 	          << passCount << " passed, " << failCount << " failed."

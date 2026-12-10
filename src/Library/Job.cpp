@@ -17379,6 +17379,24 @@ bool Job::RemovePainter(
 	return removed;
 }
 
+//! Removes the named scalar painter.  Scalar painters register ONLY in
+//! pScalarPntManager (no pFunc2DManager secondary index, unlike colour
+//! painters), so removal is the single manager entry.  Holders (materials,
+//! media) keep their own reference; as with RemovePainter, no use check.
+bool Job::RemoveScalarPainter(
+	const char* name
+	)
+{
+	if( !name || !name[0] || !pScalarPntManager->GetItem( name ) ) {
+		char msg[256];
+		std::snprintf( msg, sizeof( msg ), "remove scalar painter: `%s` not found", name ? name : "" );
+		GlobalLog()->PrintEx( eLog_Error, "Job::RemoveScalarPainter:: %s", msg );
+		RISE::SetFinalizeDiagIfEmpty( msg );
+		return false;
+	}
+	return pScalarPntManager->RemoveItem( name );
+}
+
 //! Removes the given material from the scene
 /// \return TRUE if successful, FALSE otherwise
 bool Job::RemoveMaterial(
