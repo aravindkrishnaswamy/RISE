@@ -225,6 +225,7 @@ namespace RISE
 
 		private:
 			void AfterLine();
+			void WriteSidecar( const std::string& text );   //!< atomic: temp file + rename
 			void AttachTrajectory();
 			std::string                       mScenePath;
 			AgentAutonomy                     mAutonomy;

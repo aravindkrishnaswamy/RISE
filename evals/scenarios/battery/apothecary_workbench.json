@@ -1,0 +1,59 @@
+{
+  "id": "apothecary_workbench",
+  "title": "Apothecary's workbench at dusk -- many repeated props, a lamp, a cat, warm lamplight against cool window light",
+  "//": "Owner's apothecary prompt (the 2026-10-17 GUI session, docs/agentic-redesign/91), kept here so an EXTERNAL harness can be measured on it with tools/external_eval.sh (doc 92 S14). Battery member: no replay fixture, so the committed-scenario replay gate (AgentEvalCheckTest T10) does not enumerate it, exactly like the other battery/ scenarios. The checks grade only what the check schema can say honestly about a finished scene: that it was populated (object count), that it used more than one kind of geometry, that it renders lit rather than black or blown out, that the centre of the frame lands on an object, and that the document derives clean. Warm-vs-cool lighting, 'a cat asleep', 'a lamp bent at two joints' and 'rows of the same bottle' cannot be expressed by the existing checkpoints, so they are NOT claimed; look at the render.",
+  "scene": {
+    "path": "scenes/Templates/empty_starter.RISEscene"
+  },
+  "autonomy": "commit",
+  "prompts": [
+    "An apothecary's workbench at dusk. Behind it a wall of shelves, each shelf lined with rows of the same glass bottle, and squat ceramic jars between them. On the bench: a small copper still with its coiled condenser tubing, a mortar, a brass balance. An articulated lamp clamped to the bench edge, its arm bent at two joints so the shade points down at the work. At the far end a cat asleep on a cushion. Warm lamplight against cool blue window light."
+  ],
+  "budgets": {
+    "maxToolCalls": 300,
+    "maxLlmCalls": 200,
+    "maxWallMs": 7200000
+  },
+  "checkpoints": [
+    {
+      "kind": "document",
+      "op": "chunk_count",
+      "chunkKind": "standard_object",
+      "min": 12,
+      "max": 400
+    },
+    {
+      "kind": "document",
+      "op": "distinct_chunk_kinds",
+      "category": "geometry",
+      "distinctMin": 3,
+      "metricLabel": "geometry_kinds"
+    },
+    {
+      "kind": "render",
+      "samples": 512,
+      "width": 32,
+      "height": 24,
+      "meanLumaMin": 0.01,
+      "meanLumaMax": 0.5,
+      "channelBalanceMax": 6.0
+    },
+    {
+      "kind": "objectmap",
+      "queryAt": {
+        "x": 16,
+        "y": 12,
+        "expectName": "*"
+      }
+    },
+    {
+      "kind": "diagnostics",
+      "expect": "clean"
+    },
+    {
+      "kind": "trajectory",
+      "maxToolCalls": 300,
+      "noMechanicalLoop": true
+    }
+  ]
+}

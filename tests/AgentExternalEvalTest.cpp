@@ -22,12 +22,14 @@
 
 #include "../src/Library/Agent/AgentEvalRunner.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/AgentMcpStdioProxy.h"
 #include "../src/Library/Agent/AgentRpc.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/ChatTrajectory.h"
 #include "../src/Library/Agent/Json.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -268,8 +270,14 @@ int main()
 		Check( g.ok, "grade(good file): ran (" + g.error + ")" );
 		Check( g.check.allPassed, "grade(good file): every graded checkpoint passes" );
 		for( const auto& c : g.check.checkpoints ) if( !c.passed ) std::printf( "    %s: %s\n", c.kind.c_str(), c.detail.c_str() );
-		Check( g.notApplicable.size() == 1 && g.notApplicable[0] == "4:finalText", "finalText is reported n/a, not scored" );
-		Check( g.check.checkpoints.size() == 4, "grade(good file): the 4 non-finalText checkpoints were graded" );
+		auto hasNa = [&]( const AgentEvalGradeResult& r, const std::string& k ) {
+			for( const std::string& n : r.notApplicable ) if( n == k ) return true;
+			return false;
+		};
+		Check( hasNa( g, "4:finalText" ), "finalText is reported n/a, not scored" );
+		Check( hasNa( g, "2:trajectory.terminalStatus" ) && hasNa( g, "2:trajectory" ),
+		       "a trajectory checkpoint with ONLY a terminalStatus is n/a as a whole" );
+		Check( g.check.checkpoints.size() == 3, "grade(good file): only the 3 gradable checkpoints were scored" );
 		Check( g.sceneSource == "file" && g.toolCalls == 5, "grade(good file): source + tool count" );
 	}
 	// Known good: the scene recovered from the trajectory's document_snapshot alone.
@@ -318,6 +326,114 @@ int main()
 		// the read_document in this trajectory is BEFORE the head advance, so it is stale
 		const AgentEvalGradeResult g = GradeScenario( scenario, std::string(), WriteFile( "s14_nosnap.jsonl", noSnap ) );
 		Check( !g.ok, "grade(stale read_document, no snapshot): refuses instead of grading a stale scene" );
+	}
+
+	//------------------------------------------------------------------
+	// Part C: review round (items 3, 4, P3s).
+	//------------------------------------------------------------------
+	{   // N/A trajectory fields: mixed checkpoint scores its real fields; an all-N/A one is n/a whole.
+		AgentEvalScenario sc = scenario;
+		sc.checkpoints = JsonValue::MakeArray();
+		JsonValue mixed = JsonValue::MakeObject();
+		mixed.set( "kind", JsonValue::MakeString( "trajectory" ) );
+		mixed.set( "maxLlmCalls", JsonValue::MakeNumber( 0 ) );   // would FAIL if it were scored against 0 LLM calls? (0 <= 0) no: n/a regardless
+		JsonValue req = JsonValue::MakeArray();
+		req.push_back( JsonValue::MakeString( "read_document" ) );
+		req.push_back( JsonValue::MakeString( "propose_patch" ) );
+		mixed.set( "requiredToolInOrder", req );
+		sc.checkpoints.push_back( mixed );
+		JsonValue onlyNa = JsonValue::MakeObject();
+		onlyNa.set( "kind", JsonValue::MakeString( "trajectory" ) );
+		onlyNa.set( "maxLlmCalls", JsonValue::MakeNumber( 3 ) );
+		onlyNa.set( "askUserMin", JsonValue::MakeNumber( 1 ) );   // would FAIL if scored (no ask_user records)
+		onlyNa.set( "toolCallAfterUserTurn", JsonValue::MakeArray() );
+		sc.checkpoints.push_back( onlyNa );
+		const AgentEvalGradeResult g = GradeScenario( sc, goodScene, trajPath );
+		auto has = [&]( const std::string& k ) { for( const std::string& n : g.notApplicable ) if( n == k ) return true; return false; };
+		Check( g.ok && g.check.allPassed, "N/A fields: the real field passes and the N/A-only checkpoint does not fail the run" );
+		Check( g.check.checkpoints.size() == 1, "N/A fields: only the mixed checkpoint is scored" );
+		Check( has( "0:trajectory.maxLlmCalls" ) && !has( "0:trajectory" ), "mixed checkpoint: maxLlmCalls listed n/a, checkpoint still scored" );
+		Check( has( "1:trajectory" ) && has( "1:trajectory.askUserMin" ) && has( "1:trajectory.maxLlmCalls" ) && has( "1:trajectory.toolCallAfterUserTurn" ),
+		       "N/A-only checkpoint: listed whole, with each field" );
+		// And the real field still bites: require a tool that never ran.
+		JsonValue badReq = JsonValue::MakeArray();
+		badReq.push_back( JsonValue::MakeString( "render_isolate" ) );
+		JsonValue mixedBad = JsonValue::MakeObject();
+		mixedBad.set( "kind", JsonValue::MakeString( "trajectory" ) );
+		mixedBad.set( "maxLlmCalls", JsonValue::MakeNumber( 3 ) );
+		mixedBad.set( "requiredToolInOrder", badReq );
+		sc.checkpoints = JsonValue::MakeArray();
+		sc.checkpoints.push_back( mixedBad );
+		const AgentEvalGradeResult g2 = GradeScenario( sc, goodScene, trajPath );
+		Check( g2.ok && !g2.check.allPassed, "mixed checkpoint: a failing REAL field still fails it" );
+	}
+	{   // Corrupt / missing scene file + good trajectory still grades (item 3).
+		const std::string corrupt = WriteFile( "s14_corrupt.RISEscene", "not a RISE scene at all\n" );
+		const AgentEvalGradeResult g = GradeScenario( scenario, corrupt, trajPath );
+		Check( g.ok && g.check.allPassed, "corrupt sidecar + good trajectory: still grades and passes (" + g.error + ")" );
+		Check( g.sceneSource == "trajectory:document_snapshot" && !g.note.empty(), "corrupt sidecar: falls back to the snapshot and says so" );
+		const AgentEvalGradeResult g2 = GradeScenario( scenario, Join( "s14_no_such_scene.RISEscene" ), trajPath );
+		Check( g2.ok && g2.sceneSource == "trajectory:document_snapshot" && !g2.note.empty(), "missing scene file: falls back to the trajectory" );
+		const AgentEvalGradeResult g3 = GradeScenario( scenario, corrupt, std::string() );
+		Check( !g3.ok && g3.error.find( "failed to load" ) != std::string::npos, "corrupt scene, no trajectory: an error that names the load failure" );
+	}
+	{   // Stale read_document rules (P3).
+		auto toolRec = [&]( const std::string& name, const std::string& resultJson, long long head ) {
+			JsonValue r = JsonValue::MakeObject();
+			r.set( "run_type", JsonValue::MakeString( "tool" ) );
+			r.set( "name", JsonValue::MakeString( name ) );
+			JsonValue env; std::string e; JsonParse( "{\"result\":" + resultJson + "}", env, e );
+			r.set( "jsonrpc.response", env );
+			r.set( "head_version_after", JsonValue::MakeNumber( static_cast<double>( head ) ) );
+			r.set( "error", JsonValue::MakeBool( false ) );
+			return JsonSerialize( r ) + "\n";
+		};
+		JsonValue docRes = JsonValue::MakeObject();
+		docRes.set( "document", JsonValue::MakeString( sceneText ) );
+		JsonValue hv = JsonValue::MakeObject(); hv.set( "revision", JsonValue::MakeNumber( 1 ) );
+		docRes.set( "headVersion", hv );
+		const std::string readLine = toolRec( "read_document", JsonSerialize( docRes ), -1 );
+		const std::string stale = readLine + toolRec( "propose_patch", "{\"applied\":true}", -1 );
+		const std::string notStale = readLine + toolRec( "propose_patch", "{\"applied\":false,\"status\":\"rejected\"}", -1 );
+		const AgentEvalGradeResult a = GradeScenario( scenario, std::string(), WriteFile( "s14_stale.jsonl", stale ) );
+		Check( !a.ok, "an applied edit with no headVersion makes the earlier read_document stale (refuses)" );
+		const AgentEvalGradeResult b = GradeScenario( scenario, std::string(), WriteFile( "s14_notstale.jsonl", notStale ) );
+		Check( b.ok && b.sceneSource == "trajectory:read_document", "a rejected edit does not outdate the read_document" );
+	}
+	{   // Elision: data URIs and line-wrapped base64 (P3).
+		std::string wrapped;
+		for( int i = 0; i < 40; ++i ) wrapped += std::string( 76, 'Q' ) + "\n";
+		const std::string e1 = ElideBase64InJson( "{\"v\":\"" + [&]{ std::string t; for( int i = 0; i < 40; ++i ) t += std::string( 76, 'Q' ) + "\\n"; return t; }() + "\"}" );
+		Check( e1.find( "elided" ) != std::string::npos && LongestBase64Run( e1 ) < 100, "line-wrapped base64 is elided" );
+		const std::string e2 = ElideBase64InJson( "{\"v\":\"see data:image/png;base64," + std::string( 3000, 'Z' ) + " end\"}" );
+		Check( e2.find( "data:image/png;base64,<elided 3000 bytes base64>" ) != std::string::npos && e2.find( " end" ) != std::string::npos,
+		       "a data URI payload inside text is elided, prefix and surroundings kept" );
+		Check( ElideBase64InJson( "{\"v\":\"data:image/png;base64,QUJD\"}" ).find( "QUJD" ) != std::string::npos, "a tiny data URI is left alone" );
+	}
+	{   // Headless host: atomic sidecar (temp + rename), never a partial file, no leftover temp.
+		const std::string dir = Join( "s14_host_dir" );
+		std::filesystem::remove_all( dir );
+		std::string sidecar, trajFile;
+		{
+			AgentMcpHeadlessHost host( scenePath, false, dir );
+			JsonValue p = JsonValue::MakeObject();
+			host.HandleLine( Req( 1, "initialize", p ) );
+			host.HandleLine( ReqToolCall( 2, "read_document", JsonValue::MakeObject() ) );
+			sidecar = host.SceneSidecarPath();
+			trajFile = host.TrajectoryPath();
+			Check( std::filesystem::exists( sidecar ), "sidecar exists after the scene loads" );
+			JsonValue a = JsonValue::MakeObject();
+			a.set( "target", JsonValue::MakeString( "pnt_albedo" ) );
+			a.set( "param", JsonValue::MakeString( "color" ) );
+			a.set( "value", JsonValue::MakeString( "0.9 0.1 0.1" ) );
+			host.HandleLine( ReqToolCall( 3, "propose_patch", a ) );
+			// Mid-session (no Finish yet): the sidecar already holds the edit and parses.
+			std::unique_ptr<AgentSession> mid = AgentSession::LoadFromFile( sidecar, AgentAuthority::Owner );
+			Check( mid != nullptr && mid->ReadDocument().find( "0.9 0.1 0.1" ) != std::string::npos,
+			       "mid-session sidecar is a complete scene holding the edit" );
+			Check( !std::filesystem::exists( sidecar + ".tmp" ), "no temp file left behind" );
+		}
+		Check( std::filesystem::exists( trajFile ), "trajectory file written" );
 	}
 
 	std::printf( "AgentExternalEvalTest: %d passed, %d failed\n", g_pass, g_fail );

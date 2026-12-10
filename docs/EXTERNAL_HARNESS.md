@@ -228,7 +228,7 @@ needs no cooperation.
   ordinary trajectory schema (a `session` record carrying the `initialize` `clientInfo`, one
   `tool` record per `tools/call` with args, result, latency, head revision, error flag and
   `mcp.response_bytes`, a `document_snapshot` of the final scene and a `summary`), and
-  `mcp-<id>.scene.RISEscene`, the scene rewritten on every head advance (so it survives a harness
+  `mcp-<id>.scene.RISEscene`, the scene rewritten atomically (temp file + rename) on every head advance (so it survives a harness
   that kills the server). Base64 runs (PNGs) are elided, and the usual key redaction applies; the
   bearer token and HMAC material never reach this code (they live in the HTTP transport's headers).
   There is no model text in it: RISE never sees the model's words.
@@ -236,14 +236,31 @@ needs no cooperation.
 - **`rise --agent-eval-grade <scenario.json> [<scene>] [--trajectory <jsonl>]`** grades a final
   scene against the scenario's checkpoints (the same checker `--agent-eval` uses): `document`,
   `untouched`, `render`, `objectmap`, `diagnostics`, `proposal` and `trajectory` checkpoints grade;
-  `finalText` is reported as `n/a`. With no scene file it takes the trajectory's last
-  `document_snapshot`, else its last complete `read_document` with no later edit. One JSON object on
-  stdout; exit 0 = all graded checkpoints passed, 1 = some failed, 2 = could not grade. (`maxLlmCalls`
-  is vacuous here: there are no LLM calls on RISE's side.)
+  `finalText` is reported as `n/a`, and so is every trajectory field that needs an LLM or a user
+  turn (`maxLlmCalls`, `terminalStatus`, `toolCallAfterUserTurn`, `askUser*`): they are listed in
+  `notApplicable` (`<i>:trajectory.<field>`), a checkpoint with only such fields is n/a as a whole,
+  and one that mixes them with real fields (`maxToolCalls`, `requiredToolInOrder`, ...) is scored on
+  the real ones. With no scene file it takes the trajectory's last `document_snapshot`, else its last
+  complete `read_document` (not outdated by a later successful edit). A scene file that is missing,
+  corrupt or unparseable falls back the same way and the output carries a `note`. One JSON object on
+  stdout; exit 0 = all graded checkpoints passed, 1 = some failed, 2 = could not grade.
+- **No user turns are recorded.** The script sends every scenario prompt as one message, so RISE sees
+  no turn boundaries; writing a synthetic `user` record would make `toolCallAfterUserTurn` pass
+  trivially and say nothing true. The prompt is kept in `prompt.txt` and `summary.json` instead.
 - **`tools/external_eval.sh <claude|codex|gemini> <scenario.json>`** (owner-run; it spends the
   harness's own quota and RISE never calls a provider) ties these together: it copies the scenario's
   scene, writes the harness's MCP config, runs the harness once non-interactively, grades and runs the
-  census, leaving `grade.json`, `census.txt` and `summary.json` under `evals/runs/external/`.
+  census, leaving `grade.json`, `census.txt` and `summary.json` (with the exact harness flags, the
+  isolation mode and the prompt) under `evals/runs/external/` (mode 700). Exit codes: 0 graded and
+  passed, 1 graded and failed, 2 could not grade, 3 harness timed out, 4 harness exited non-zero,
+  5 RISE recorded no session, 64 usage, 130 interrupted. The harness and its `rise mcp` child run in
+  their own process group, killed (TERM, then KILL after 5 s) on timeout, Ctrl-C or exit.
+  The harness's cwd is a fresh temp dir outside the repo. For Claude Code `--isolation basic`
+  (default: `--setting-sources local --disable-slash-commands`, hooks and auto-memory off via
+  `--settings`), `safe` (adds `--safe-mode`; its help lists MCP servers among what it disables, so
+  check rise still appears) or `bare` (needs `ANTHROPIC_API_KEY`). **Not isolatable by flag:** in
+  `basic`, `~/.claude/CLAUDE.md` may still load; Codex's and Gemini's own `~/.codex` / `~/.gemini`
+  configuration is not isolated.
   `claude` may not be on PATH; pass `--claude-bin` (the desktop copy is under
   `~/Library/Application Support/Claude/claude-code/<ver>/<hash>/claude.app/Contents/MacOS/claude`).
   Claude Code's flags were checked against v2.1.337; the Codex and Gemini invocations are **verify

@@ -753,8 +753,30 @@ namespace RISE
 			if( hv.uuid == mSidecarUuid && hv.revision == mSidecarRevision ) return;
 			mSidecarUuid = hv.uuid;
 			mSidecarRevision = hv.revision;
-			std::ofstream f( mSceneSidecarPath.c_str(), std::ios::binary | std::ios::trunc );
-			if( f ) f << s->ReadDocument();
+			WriteSidecar( s->ReadDocument() );
+		}
+
+		void AgentMcpHeadlessHost::WriteSidecar( const std::string& text )
+		{
+			// Write a temp file beside the target, then rename it over: a reader
+			// (the grader) never sees a half-written scene, even if this process is
+			// killed mid-write.
+			try {
+				const std::filesystem::path target( mSceneSidecarPath );
+				std::error_code ec;
+				std::filesystem::create_directories( target.parent_path(), ec );
+				const std::filesystem::path tmp( mSceneSidecarPath + ".tmp" );
+				{
+					std::ofstream f( tmp.string().c_str(), std::ios::binary | std::ios::trunc );
+					if( !f ) return;
+					f << text;
+					f.flush();
+					if( !f ) { f.close(); std::filesystem::remove( tmp, ec ); return; }
+				}
+				std::filesystem::rename( tmp, target, ec );
+				if( ec ) std::filesystem::remove( tmp, ec );
+			}
+			catch( ... ) {}   // recording never disrupts the session
 		}
 
 		void AgentMcpHeadlessHost::FinishTrajectory()
@@ -793,8 +815,7 @@ namespace RISE
 					if( mTrajectory ) {   // the sidecar starts as the scene as loaded
 						mSidecarUuid = mAdapter->Session()->HeadVersion().uuid;
 						mSidecarRevision = mAdapter->Session()->HeadVersion().revision;
-						std::ofstream f( mSceneSidecarPath.c_str(), std::ios::binary | std::ios::trunc );
-						if( f ) f << mAdapter->Session()->ReadDocument();
+						WriteSidecar( mAdapter->Session()->ReadDocument() );
 					}
 				} else {
 					const std::string why = "could not load scene '" + mScenePath +

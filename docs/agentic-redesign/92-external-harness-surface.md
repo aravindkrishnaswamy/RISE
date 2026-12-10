@@ -1020,6 +1020,17 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - **Script.** Claude Code flags checked against v2.1.337 (`--mcp-config`, `--strict-mcp-config`,
     `--tools ""`, `--allowedTools mcp__rise`, `--permission-mode dontAsk`); Codex and Gemini shapes
     are unverified. Owner-run only.
+  - **Review round (2026-12-10).** Sidecar written atomically (temp + rename); `GradeScenario` falls
+    back to the trajectory's scene when the file is missing/corrupt (output `note`) and treats
+    `maxLlmCalls`, `terminalStatus`, `toolCallAfterUserTurn` and `askUser*` as n/a per field (a
+    checkpoint of only those is n/a whole; mixed checkpoints score their real fields); a successful
+    edit with no `headVersion` outdates an earlier `read_document`; base64 elision covers data URIs
+    and line-wrapped base64. Script: own process group killed on timeout/INT/TERM/exit, cwd in a temp
+    dir outside the repo, Claude isolation flags (`--isolation basic|safe|bare`) recorded in
+    `summary.json`, run dir mode 700, distinct exit codes. No synthetic `user` record: the prompts go
+    as one message, so turn order is unobserved and `toolCallAfterUserTurn` would pass trivially.
+    `evals/scenarios/battery/apothecary_workbench.json` added (no replay fixture, like the other
+    battery scenarios).
   - **Not done:** the GUI toggle; `AgentTrajectoryTest` was not extended (the new
     `AgentExternalEvalTest` holds the schema-parity and no-base64 checks).
 

@@ -7673,6 +7673,31 @@ namespace RISE
 			//----------------------------------------------------------------
 			// 5. Grading without a model (doc 92 S14).
 			//----------------------------------------------------------------
+			namespace
+			{
+				//! The verbs that change the document (the destructive set minus
+				//! save_scene), for the stale-read_document rule.
+				bool IsGradeMutatingTool( const std::string& n )
+				{
+					static const char* const kNames[] = {
+						"insert_chunk", "insert_chunks", "remove_chunk", "remove_chunks", "propose_patch",
+						"propose_patches", "revert_to_revision", "replace_geometry_scaffold", "collapse_to_instances",
+						"vary_material", "fix_blend_scale", "add_wear", "add_wetness", "make_fabric", "frame_scene",
+						"build_element", "place_element", "finish_element" };
+					for( const char* k : kNames ) if( n == k ) return true;
+					return false;
+				}
+
+				//! Trajectory-checkpoint fields that need an LLM or a user turn, which an
+				//! external harness's server-side trajectory cannot supply.
+				bool IsGradeNotApplicableTrajectoryField( const std::string& f )
+				{
+					return f == "maxLlmCalls" || f == "terminalStatus" || f == "toolCallAfterUserTurn" ||
+					       f == "askUserMin" || f == "askUserMax" || f == "askUserBeforeMutation" ||
+					       f == "askUserQuestionContainsAny";
+				}
+			}
+
 			AgentEvalGradeResult GradeScenario( const AgentEvalScenario& scenario,
 			                                    const std::string& finalScenePath,
 			                                    const std::string& trajectoryPath )
@@ -7705,6 +7730,15 @@ namespace RISE
 								++g.toolCalls;
 								const long long hv = static_cast<long long>( v.get( "head_version_after" ).asNumber( -1.0 ) );
 								if( hv > maxHead ) maxHead = hv;
+								// A successful edit that reported no headVersion (so maxHead cannot see
+								// it) still makes any EARLIER read_document stale.
+								if( !v.get( "error" ).asBool( false ) && hv < 0 && IsGradeMutatingTool( v.get( "name" ).asString() ) ) {
+									const JsonValue env = ExtractToolResponseEnvelope( v );
+									const JsonValue& res = env.get( "result" );
+									const std::string st = res.get( "status" ).asString();
+									if( st != "rejected" && st != "conflict" && st != "staged" && res.get( "applied" ).asBool( true ) )
+										haveReadDoc = false;
+								}
 								if( v.get( "name" ).asString() == "read_document" && !v.get( "error" ).asBool( false ) ) {
 									const JsonValue env = ExtractToolResponseEnvelope( v );
 									const JsonValue& res = env.get( "result" );
@@ -7720,26 +7754,12 @@ namespace RISE
 					}
 
 					// 2. The final scene.
-					std::string finalPath = finalScenePath;
-					if( !finalPath.empty() ) {
-						g.sceneSource = "file";
-					} else {
-						std::string text;
-						if( haveSnapshot ) { text = snapshotDoc; g.sceneSource = "trajectory:document_snapshot"; }
-						else if( haveReadDoc && readDocRevision >= maxHead ) { text = readDoc; g.sceneSource = "trajectory:read_document"; }
-						else {
-							g.error = "no final scene: pass a scene file, or a trajectory that ends with a document_snapshot "
-							          "or a read_document with no later edit";
-							return g;
-						}
-						finalPath = ( std::filesystem::temp_directory_path() /
-							( "rise-grade-final-" + std::to_string( TrajectoryNowMs() ) + ".RISEscene" ) ).string();
-						std::ofstream o( finalPath.c_str(), std::ios::binary );
-						if( !o ) { g.error = "could not write the temporary scene '" + finalPath + "'"; return g; }
-						o.write( text.data(), static_cast<std::streamsize>( text.size() ) );
-						o.close();
-						tempFiles.push_back( finalPath );
-					}
+					//    The trajectory's copy (a snapshot, else a read_document that no later edit
+					//    outdates) is the fallback when the given file is absent, corrupt or
+					//    half-written.
+					std::string trajText, trajSource;
+					if( haveSnapshot ) { trajText = snapshotDoc; trajSource = "trajectory:document_snapshot"; }
+					else if( haveReadDoc && readDocRevision >= maxHead ) { trajText = readDoc; trajSource = "trajectory:read_document"; }
 
 					// 3. The scenario's own scene: the "untouched" baseline.
 					std::string basePath = scenario.scenePath;
@@ -7759,8 +7779,35 @@ namespace RISE
 						if( !base ) { g.error = "scenario scene '" + basePath + "' failed to load"; return g; }
 						handle.initialDocument = base->ReadDocument();
 					}
-					std::unique_ptr<AgentSession> fin = AgentSession::LoadFromFile( finalPath, AgentAuthority::Owner );
-					if( !fin ) { g.error = "final scene '" + finalPath + "' failed to load (not a native-v7 .RISEscene, or a derive error)"; return g; }
+					std::unique_ptr<AgentSession> fin;
+					if( !finalScenePath.empty() ) {
+						std::error_code ec;
+						if( std::filesystem::exists( finalScenePath, ec ) )
+							fin = AgentSession::LoadFromFile( finalScenePath, AgentAuthority::Owner );
+						if( fin ) g.sceneSource = "file";
+						else g.note = "scene file '" + finalScenePath + "' " +
+							( ec || !std::filesystem::exists( finalScenePath ) ? "does not exist" : "failed to load (corrupt, half-written, or not a native-v7 .RISEscene)" );
+					}
+					if( !fin ) {
+						if( trajText.empty() ) {
+							g.error = ( g.note.empty() ? std::string() : g.note + "; " ) +
+								"no final scene: pass a scene file, or a trajectory that ends with a document_snapshot "
+								"or a read_document with no later edit";
+							return g;
+						}
+						const std::string tmp = ( std::filesystem::temp_directory_path() /
+							( "rise-grade-final-" + std::to_string( TrajectoryNowMs() ) + ".RISEscene" ) ).string();
+						{
+							std::ofstream o( tmp.c_str(), std::ios::binary );
+							if( !o ) { g.error = "could not write the temporary scene '" + tmp + "'"; return g; }
+							o.write( trajText.data(), static_cast<std::streamsize>( trajText.size() ) );
+						}
+						tempFiles.push_back( tmp );
+						fin = AgentSession::LoadFromFile( tmp, AgentAuthority::Owner );
+						if( !fin ) { g.error = ( g.note.empty() ? std::string() : g.note + "; " ) + "the trajectory's scene (" + trajSource + ") failed to load too"; return g; }
+						g.sceneSource = trajSource;
+						if( !g.note.empty() ) g.note += "; graded the trajectory's " + trajSource + " instead";
+					}
 					handle.result.headVersionFinal = static_cast<long long>( fin->HeadVersion().revision );
 					handle.dispatcher.reset( new AgentRpcDispatcher( std::move( fin ), AgentAutonomy::Read ) );
 					handle.result.scenarioId = scenario.id;
@@ -7773,10 +7820,26 @@ namespace RISE
 					graded.checkpoints = JsonValue::MakeArray();
 					for( std::size_t i = 0; i < scenario.checkpoints.size(); ++i ) {
 						const JsonValue& cp = scenario.checkpoints.at( i );
-						if( cp.isObject() && cp.get( "kind" ).asString() == "finalText" )
-							g.notApplicable.push_back( std::to_string( i ) + ":finalText" );
-						else
+						const std::string idx = std::to_string( i );
+						if( cp.isObject() && cp.get( "kind" ).asString() == "finalText" ) {
+							g.notApplicable.push_back( idx + ":finalText" );
+						} else if( cp.isObject() && cp.get( "kind" ).asString() == "trajectory" ) {
+							// Fields that need an LLM or a user turn cannot be judged from the
+							// server-side trajectory: strip them, list them, and score the rest.
+							JsonValue kept = JsonValue::MakeObject();
+							std::vector<std::string> dropped;
+							int realFields = 0;
+							for( const auto& kv : cp.members() ) {
+								if( IsGradeNotApplicableTrajectoryField( kv.first ) ) { dropped.push_back( kv.first ); continue; }
+								kept.set( kv.first, kv.second );
+								if( kv.first != "kind" && kv.first != "weight" && kv.first != "metricLabel" ) ++realFields;
+							}
+							for( const std::string& f : dropped ) g.notApplicable.push_back( idx + ":trajectory." + f );
+							if( !dropped.empty() && realFields == 0 ) g.notApplicable.push_back( idx + ":trajectory" );
+							else graded.checkpoints.push_back( kept );
+						} else {
 							graded.checkpoints.push_back( cp );
+						}
 					}
 					g.check = CheckScenario( handle, graded );
 					g.ok = true;

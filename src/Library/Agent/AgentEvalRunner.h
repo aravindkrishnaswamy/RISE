@@ -348,9 +348,17 @@ namespace RISE
 			std::string sceneSource;
 			int         toolCalls = 0;    //!< "tool" records in the trajectory (0 without one)
 			AgentEvalCheckResult check;   //!< graded checkpoints only (finalText excluded)
-			//! Checkpoints that cannot be graded without a model transcript, as
-			//! "<index>:<kind>" (today: every "finalText").  Reported, not scored.
+			//! What could not be graded without a model transcript, reported and not
+			//! scored: "<index>:finalText" (a whole checkpoint), and for a
+			//! "trajectory" checkpoint each LLM-/user-turn-only field as
+			//! "<index>:trajectory.<field>" (maxLlmCalls, terminalStatus,
+			//! toolCallAfterUserTurn, askUser*).  A trajectory checkpoint with only
+			//! such fields is also listed whole as "<index>:trajectory" and does not
+			//! count; one that mixes them with real fields is scored on the real ones.
 			std::vector<std::string> notApplicable;
+			//! Non-empty when grading did something the caller should know about,
+			//! e.g. the scene file would not load and the trajectory's copy was graded.
+			std::string note;
 		};
 
 		//! Grade a FINAL scene against `scenario`'s existing checkpoints, running

@@ -598,24 +598,64 @@ namespace RISE
 		//==============================================================
 		namespace
 		{
-			bool IsBase64Run( const std::string& s )
+			bool IsBase64Char( char c )
 			{
+				return ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) ||
+				       ( c >= '0' && c <= '9' ) || c == '+' || c == '/' || c == '=';
+			}
+
+			//! True when `s` is wholly base64, tolerating the CR/LF a line-wrapped
+			//! (MIME / `base64` CLI) encoding adds.  `payload` counts the base64 chars.
+			bool IsBase64Run( const std::string& s, std::size_t& payload )
+			{
+				payload = 0;
 				for( char c : s ) {
-					const bool b64 = ( c >= 'A' && c <= 'Z' ) || ( c >= 'a' && c <= 'z' ) ||
-					                 ( c >= '0' && c <= '9' ) || c == '+' || c == '/' || c == '=';
-					if( !b64 ) return false;
+					if( c == '\n' || c == '\r' ) continue;
+					if( !IsBase64Char( c ) ) return false;
+					++payload;
 				}
 				return true;
 			}
 
 			const std::size_t kMinElidedBase64 = 1024;
 
+			//! Elide the base64 payload of a data URI (`;base64,` followed by a run of
+			//! base64 chars and line breaks) inside a larger string, keeping the prefix.
+			std::string ElideDataUriPayloads( const std::string& s )
+			{
+				static const std::string kMark = ";base64,";
+				std::string out;
+				std::size_t pos = 0;
+				for( ;; ) {
+					const std::size_t at = s.find( kMark, pos );
+					if( at == std::string::npos ) break;
+					const std::size_t start = at + kMark.size();
+					std::size_t end = start, payload = 0;
+					while( end < s.size() && ( IsBase64Char( s[end] ) || s[end] == '\n' || s[end] == '\r' ) ) {
+						if( s[end] != '\n' && s[end] != '\r' ) ++payload;
+						++end;
+					}
+					if( payload < kMinElidedBase64 ) {
+						out.append( s, pos, start - pos );
+						pos = start;
+						continue;
+					}
+					out.append( s, pos, start - pos );
+					out += "<elided " + std::to_string( payload ) + " bytes base64>";
+					pos = end;
+				}
+				out.append( s, pos, std::string::npos );
+				return out;
+			}
+
 			JsonValue ElideBase64Value( const JsonValue& v )
 			{
 				if( v.isString() ) {
 					const std::string& s = v.asString();
-					if( s.size() >= kMinElidedBase64 && IsBase64Run( s ) )
-						return JsonValue::MakeString( "<elided " + std::to_string( s.size() ) + " bytes base64>" );
+					std::size_t payload = 0;
+					if( s.size() >= kMinElidedBase64 && IsBase64Run( s, payload ) && payload >= kMinElidedBase64 )
+						return JsonValue::MakeString( "<elided " + std::to_string( payload ) + " bytes base64>" );
+					if( s.find( ";base64," ) != std::string::npos ) return JsonValue::MakeString( ElideDataUriPayloads( s ) );
 					return v;
 				}
 				if( v.isArray() ) {

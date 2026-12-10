@@ -622,13 +622,15 @@ static int RunAgentEvalGrade( int argc, char** argv )
 	JsonValue na = JsonValue::MakeArray();
 	for( const std::string& n : g.notApplicable ) na.push_back( JsonValue::MakeString( n ) );
 	root.set( "notApplicable", na );
+	if( !g.note.empty() ) root.set( "note", JsonValue::MakeString( g.note ) );
 	std::cout << JsonSerialize( root ) << std::endl;
 
 	std::cerr << "rise --agent-eval-grade: " << g.check.scenarioId << " (scene from " << g.sceneSource << "): "
 	          << ( g.check.allPassed ? "PASS" : "FAIL" ) << ", checkpoint fraction " << g.check.checkpointFraction
 	          << ", " << g.toolCalls << " tool call(s)";
-	if( !g.notApplicable.empty() ) std::cerr << ", " << g.notApplicable.size() << " n/a (finalText)";
+	if( !g.notApplicable.empty() ) std::cerr << ", " << g.notApplicable.size() << " n/a (not gradable without a model)";
 	std::cerr << "\n";
+	if( !g.note.empty() ) std::cerr << "  note: " << g.note << "\n";
 	for( const AgentEvalCheckpointResult& c : g.check.checkpoints )
 		std::cerr << "  [" << ( c.passed ? "pass" : "FAIL" ) << "] " << c.kind << ": " << c.detail << "\n";
 	return g.check.allPassed ? 0 : 1;
