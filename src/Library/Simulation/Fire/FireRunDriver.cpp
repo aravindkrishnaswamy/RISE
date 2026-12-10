@@ -1615,17 +1615,20 @@ namespace RISE
 
 
 
-	// r275 opt-in: RISE_FIRE_WORKERS=<n> (1 <= n <= hardware threads) replaces the eight CPU
+	// r275 opt-in: the Workers setting (RISE_FIRE_WORKERS=<n>, n >= 1) replaces the eight CPU
 	// workers of the temporal capstone and the r273 A/B drivers. Every worker-parallel reduction
 	// is fixed-order (r61/r112), so the state is unchanged; only workerCountHistory records n.
-	// Unset or invalid keeps the default.
+	// A count above the host's hardware threads is clamped to them, as FireSolver::Configure
+	// clamps the scene parameter. Unset or not a positive integer keeps the default: this is
+	// a tool's free-text setting, which Configure validates before it ever reaches here.
 	unsigned int FireRunWorkerCount(const FireRunConfig& config,const unsigned int defaultWorkers)
 	{
 		const char* option=config.Get(FireRunSetting::Workers);
 		if(!option)return defaultWorkers;
+		if(*option<'0'||*option>'9')return defaultWorkers;
 		char* end=nullptr;const unsigned long value=std::strtoul(option,&end,10);
-		return end!=option&&*end=='\0'&&value>=1ul&&value<=FireWorkerCapacity()?
-			static_cast<unsigned int>(value):defaultWorkers;
+		if(end==option||*end!='\0'||value<1ul)return defaultWorkers;
+		return static_cast<unsigned int>(std::min<unsigned long>(value,FireWorkerCapacity()));
 	}
 
 	// r275 opt-in, UNCERTIFIED: RISE_FIRE_SOURCE_STEP_CAP_S=<s> (s > 0, "inf" allowed) replaces the

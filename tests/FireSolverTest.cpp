@@ -658,8 +658,11 @@ void Configuration(const fs::path& root, bool metal)
 	// Run control: the worker count is a parameter that never enters the key.
 	const auto workers = Configure(root, Window({{"workers", V::Unsigned(3)}}));
 	const auto noWorkers = Configure(root, Window({{"workers", V::Unsigned(0)}}));
-	Check(workers.code == 0 && workers.key == base.key && workers.effective == base.effective && noWorkers.code != 0,
-		"the workers parameter does not change the cache key, and 0 workers are refused", workers.output + noWorkers.output);
+	const auto fractionalWorkers = Configure(root, Window({{"workers", V::Float(2.5)}}));
+	Check(workers.code == 0 && workers.key == base.key && workers.effective == base.effective && noWorkers.code != 0 &&
+		fractionalWorkers.code != 0,
+		"the workers parameter does not change the cache key, and 0 or fractional workers are refused",
+		workers.output + noWorkers.output + fractionalWorkers.output);
 	// The process environment never changes a configuration: the fire library reads its run
 	// settings only from the solver's FireRunConfig (AbiAndCodeInvariantsTest bans RISE_FIRE_* reads).
 	const auto explicitYield = Configure(root, Window({{"methane_soot_yield", V::String("0.3")}}));
@@ -774,12 +777,14 @@ void Configuration(const fs::path& root, bool metal)
 	}
 
 	// The run-control parameter workers through the scene path (chunk -> schema -> Configure):
-	// accepted, never keyed, and the run's state is identical at 1 and 4 workers.
+	// accepted, never keyed, and the frames are identical at 1, 4 and 256 workers (256 is
+	// above any test host's hardware threads: Configure clamps it, so every machine bakes it).
 	{
 		const char* backend = metal ? "metal" : "cpu";
 		const int none = Run({"--schema-workers-child", "-", backend}, {}, root/"workers_none.log");
 		const int one = Run({"--schema-workers-child", "1", backend}, {}, root/"workers_1.log");
 		const int four = Run({"--schema-workers-child", "4", backend}, {}, root/"workers_4.log");
+		const int many = Run({"--schema-workers-child", "256", backend}, {}, root/"workers_256.log");
 		auto value = [](const fs::path& log, const char* tag) {
 			const std::string text = ReadText(log);
 			const auto at = text.find(std::string(tag) + " ");
@@ -794,12 +799,18 @@ void Configuration(const fs::path& root, bool metal)
 			return at == std::string::npos ? std::string() : text.substr(at + 7, 128);
 		};
 		const std::string s1 = frames(root/"workers_1.log"), s4 = frames(root/"workers_4.log");
+		const std::string k256 = value(root/"workers_256.log", "PREDICTED"), c256 = value(root/"workers_256.log", "CONFIGURED");
+		const std::string s256 = frames(root/"workers_256.log");
 		Check(none == 0 && one == 0 && four == 0 && k0.size() == 64 && k0 == c0 && k1 == k0 && c1 == k0 &&
 			k4 == k0 && c4 == k0,
 			"a scene's workers parameter is accepted and never changes the predicted or configured cache key",
 			ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
 		Check(s1.size() == 128 && s1 == s4, "a run through the scene path publishes byte-identical frames 0 and 1 "
 			"at 1 and 4 workers", ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
+		Check(many == 0 && k256 == k0 && c256 == k0 && s256 == s1 &&
+			ReadText(root/"workers_256.log").find("hardware threads; using") != std::string::npos,
+			"workers above the host's hardware threads is clamped with a note, and bakes the 1-worker key and frames",
+			ReadText(root/"workers_256.log"));
 	}
 	std::cout << "configuration checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()
 		<< " s\n";

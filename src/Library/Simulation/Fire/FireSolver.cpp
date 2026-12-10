@@ -677,12 +677,21 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	if (fast_) runConfig.Set(FireRunSetting::FastMode,"1");
 	if (cpu_) runConfig.Set(FireRunSetting::Backend,"cpu");
 	// Run control, never keyed: the CPU worker count (RISE_FIRE_WORKERS; default eight).
-	// Every worker-parallel reduction is fixed-order, so it never changes a byte.
+	// Every worker-parallel reduction is fixed-order, so it never changes a frame byte.
+	// A count above this host's hardware threads is clamped to them (a scene bakes the
+	// same on every machine); 0 and non-integers are refused.
 	if (const V* v=given("workers")) {
 		double count=0;
-		if (!Number(v,count) || count<1 || count>static_cast<double>(FireSim::FireWorkerCapacity()) || std::floor(count)!=count)
-			return Fail(error,"parameter workers must be an integer from 1 to "+std::to_string(FireSim::FireWorkerCapacity()));
-		runConfig.Set(FireRunSetting::Workers,std::to_string(static_cast<unsigned>(count)));
+		if (!Number(v,count) || !(count>=1) || std::floor(count)!=count || count>1e9)
+			return Fail(error,"parameter workers must be a positive integer");
+		const unsigned capacity=FireSim::FireWorkerCapacity();
+		unsigned workers=static_cast<unsigned>(count);
+		if (workers>capacity) {
+			std::fprintf(stderr,"fire.methane: note: workers %u exceeds this host's %u hardware threads; using %u\n",
+				workers,capacity,capacity);
+			workers=capacity;
+		}
+		runConfig.Set(FireRunSetting::Workers,std::to_string(workers));
 	}
 	auto option=[&](const char* name) -> const V& {
 		for (const auto& m : options) if (m.first==name) return m.second;

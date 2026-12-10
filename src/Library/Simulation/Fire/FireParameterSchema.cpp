@@ -264,9 +264,9 @@ ParameterSchema Build()
 	  p.values = {"metal", "cpu"}; }
 	// Run control (Phase 0 slice 1b): the CPU worker count (RISE_FIRE_WORKERS).  Never keyed.
 	{ auto& p = P("workers", SchemaType::Count, "", "", "CPU worker threads for the fire library's CPU work (the "
-		"source and divergence-target reductions; the whole step with backend cpu): 1 to the host's hardware "
-		"threads, default 8.  Run control: every reduction is fixed-order, so it never changes a byte, and it "
-		"never enters the cache key");
+		"source and divergence-target reductions; the whole step with backend cpu): 1 to 256, default 8; a "
+		"count above the host's hardware threads is clamped to them.  Run control: every reduction is "
+		"fixed-order, so it never changes a frame byte, and it never enters the cache key");
 	  range(p, 1, 256); p.keyed = false; }
 	for (const FireSolverOptionInfo& o : FireSolverOptionInfos()) {
 		std::string doc = "Result-affecting fire option (legacy " + o.environment + ")";
