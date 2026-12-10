@@ -58,7 +58,6 @@ inline int RiseTestPid() { return static_cast<int>( ::getpid() ); }
 #include "../src/Library/Materials/PerfectReflectorMaterial.h"
 #include "../src/Library/Painters/UniformColorPainter.h"
 #include "../src/Library/Utilities/RuntimeContext.h"
-#include "../src/Library/Utilities/IndependentSampler.h"
 #include "../src/Library/Utilities/RandomNumbers.h"
 #include "../src/Library/Utilities/Color/ColorUtils.h"
 #include "TestStubObject.h"
@@ -293,9 +292,7 @@ static Scalar RunLegacyChainBatch(
 	Scalar sum = 0;
 	for( unsigned int i = 0; i < nSamples; ++i ) {
 		RandomNumberGenerator rng( seedBase + i );
-		IndependentSampler sampler( rng );
 		RuntimeContext rc( rng, RuntimeContext::PASS_NORMAL, false );
-		(void)sampler;
 		sum += RunLegacyChainSample( fx, material, nee, dist,
 			chainHasNEEOp, chainHasBsdfContinuationOp, rc, *shadingObject );
 	}
