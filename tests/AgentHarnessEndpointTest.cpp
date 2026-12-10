@@ -59,6 +59,7 @@ static void Check( bool c, const std::string& w )
 #ifndef _WIN32
 
 #include <arpa/inet.h>
+#include <csignal>
 #include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -251,7 +252,7 @@ static void TestDiscoveryRecord()
 
 	AgentDiscoveryRecord r;
 	r.pid = me; r.startStamp = myStamp; r.port = 4242; r.token = "tok-abc"; r.mode = "review";
-	r.scene = "/x/a.RISEscene"; r.appVersion = "1.2.3";
+	r.scene = "/x/a.RISEscene"; r.appVersion = "1.2.3"; r.generation = 7;
 	std::string err;
 	Check( WriteDiscoveryRecord( dir, r, err ), "write a record (creates the directory) : " + err );
 	const std::string path = HarnessRecordPath( dir, me );
@@ -268,8 +269,9 @@ static void TestDiscoveryRecord()
 		AgentDiscoveryRecord back; std::string why;
 		Check( ReadDiscoveryRecordFile( path, back, why ) == DiscoveryReadResult::Ok, "own record reads back Ok: " + why );
 		Check( back.port == 4242 && back.token == "tok-abc" && back.scene == "/x/a.RISEscene" &&
-		       back.startStamp == myStamp && back.mode == "review" && back.appVersion == "1.2.3",
-		       "every field round-trips (startStamp exactly, as a string)" );
+		       back.startStamp == myStamp && back.mode == "review" && back.appVersion == "1.2.3" &&
+		       back.generation == 7,
+		       "every field round-trips (startStamp exactly, as a string; generation)" );
 	}
 	// Rewrite: a NEW inode replaces the old one (temp + rename, never in place).
 	r.scene = "/x/b.RISEscene";
@@ -278,10 +280,31 @@ static void TestDiscoveryRecord()
 	       "a rewrite renames a fresh 0600 inode over the old file (atomic, not in place)" );
 	Check( ListDir( dir ).size() == 1, "still exactly one file after the rewrite" );
 
-	// An existing directory we own with loose bits is tightened.
-	chmod( dir.c_str(), 0755 );
-	Check( WriteDiscoveryRecord( dir, r, err ) && stat( dir.c_str(), &st ) == 0 && ( st.st_mode & 0777 ) == 0700,
-	       "the writer tightens an existing directory it owns back to 0700" );
+	// P2-3: an EXISTING directory is never chmod-ed: one that is not already
+	// private is refused (e.g. RISE_HARNESS_DIR=$HOME, typically 0755).
+	{
+		chmod( dir.c_str(), 0755 );
+		std::string werr;
+		Check( !WriteDiscoveryRecord( dir, r, werr ) && werr.find( "not private" ) != std::string::npos,
+		       "the writer refuses an existing 0755 directory with an error" );
+		Check( stat( dir.c_str(), &st ) == 0 && ( st.st_mode & 0777 ) == 0755,
+		       "and leaves its mode alone (no silent chmod)" );
+		std::string notes;
+		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "not private" ) != std::string::npos,
+		       "the reader refuses a 0755 directory too" );
+		const std::string homeLike = MakeDir( "s8_homelike" );
+		chmod( homeLike.c_str(), 0755 );
+		Check( !WriteDiscoveryRecord( homeLike, r, werr ) && stat( homeLike.c_str(), &st ) == 0 &&
+		       ( st.st_mode & 0777 ) == 0755 && ListDir( homeLike ).empty(),
+		       "a $HOME-like existing directory is refused untouched (nothing written)" );
+		chmod( dir.c_str(), 0700 );
+		// A leaf RISE creates itself is made 0700 whatever the umask.
+		const mode_t old = umask( 0 );
+		const std::string fresh = MakeDir( "s8_fresh" ) + "/a/b";
+		Check( WriteDiscoveryRecord( fresh, r, werr ) && stat( fresh.c_str(), &st ) == 0 && ( st.st_mode & 0777 ) == 0700,
+		       "a leaf directory the writer creates is 0700 even under umask 0" );
+		umask( old );
+	}
 
 	// Mode refusal.
 	{
@@ -310,7 +333,7 @@ static void TestDiscoveryRecord()
 	{
 		chmod( dir.c_str(), 0777 );
 		std::string notes;
-		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "writable" ) != std::string::npos,
+		Check( ListLiveDiscoveryRecords( dir, notes ).empty() && notes.find( "not private" ) != std::string::npos,
 		       "a group/world-writable directory is refused by the reader" );
 		chmod( dir.c_str(), 0700 );
 		Check( ListLiveDiscoveryRecords( dir, notes ).size() == 1, "and accepted again once private" );
@@ -417,6 +440,7 @@ static void TestEndpoint( const std::string& scenePathA, const std::string& scen
 		} );
 		for( int i = 0; i < 500 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
 		Check( entered.load(), "a call is in flight (hook entered)" );
+		const unsigned int cancels0 = A.controller->ForTest_GetAgentCancelRequestCount();
 		const auto t0 = std::chrono::steady_clock::now();
 		ep.DetachScene();   // this thread does nothing else while it waits
 		const long long detachDoneNs = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -429,6 +453,8 @@ static void TestEndpoint( const std::string& scenePathA, const std::string& scen
 		Check( callDoneNs.load() == 0 || detachDoneNs + 50000000LL >= callDoneNs.load() - 50000000LL,
 		       "DetachScene returned no earlier than the call's dispatch finished" );
 		Check( ep.SessionCount() == 0, "DetachScene dropped every session" );
+		Check( A.controller->ForTest_GetAgentCancelRequestCount() > cancels0,
+		       "with a harness call in flight, the swap cancels the agent render (bounding the wait)" );
 		ep.ForTest_SetDispatchHook( std::function<void()>() );
 	}
 	init = Post( ep.Port(), ep.Token(), "", kInit );
@@ -446,17 +472,93 @@ static void TestEndpoint( const std::string& scenePathA, const std::string& scen
 }
 
 //////////////////////////////////////////////////////////////////////
+// 2b. RISE-HMAC on the server
+//////////////////////////////////////////////////////////////////////
+
+static std::string RawRequest( unsigned short port, const std::string& req )
+{
+	const int s = socket( AF_INET, SOCK_STREAM, 0 );
+	if( s < 0 ) return std::string();
+	struct timeval tv; tv.tv_sec = 10; tv.tv_usec = 0;
+	setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
+	struct sockaddr_in a; std::memset( &a, 0, sizeof( a ) );
+	a.sin_family = AF_INET; a.sin_port = htons( port );
+	inet_pton( AF_INET, "127.0.0.1", &a.sin_addr );
+	if( connect( s, (struct sockaddr*)&a, sizeof( a ) ) != 0 ) { close( s ); return std::string(); }
+	send( s, req.data(), req.size(), 0 );
+	std::string raw; char buf[4096]; ssize_t n;
+	while( ( n = recv( s, buf, sizeof( buf ), 0 ) ) > 0 ) raw.append( buf, (size_t)n );
+	close( s );
+	return raw;
+}
+
+static void TestHmacScheme()
+{
+	std::printf( "=== 2b. RISE-HMAC ===\n" );
+	// RFC 4231 test case 2.
+	Check( AgentLoopbackHttpServer::HmacSha256Hex( "Jefe", "what do ya want for nothing?" ) ==
+	       "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+	       "HMAC-SHA256 matches RFC 4231 test case 2" );
+	// RFC 4231 test case 6 (a key longer than the block is hashed first).
+	Check( AgentLoopbackHttpServer::HmacSha256Hex( std::string( 131, '\xaa' ),
+	           "Test Using Larger Than Block-Size Key - Hash Key First" ) ==
+	       "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54",
+	       "HMAC-SHA256 matches RFC 4231 test case 6 (long key)" );
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "s8_hmac" );
+	std::string err;
+	Check( ep.Start( HarnessAccess::Review, opt, err ), "endpoint for the HMAC checks" );
+	const std::string nonce = AgentLoopbackHttpServer::RandomHex( 16 );
+	auto req = [&]( const std::string& auth ) {
+		const std::string body = kInit;
+		return "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: " + auth +
+		       "\r\nContent-Length: " + std::to_string( body.size() ) + "\r\n\r\n" + body;
+	};
+	const std::string good = RawRequest( ep.Port(),
+		req( "RISE-HMAC nonce=" + nonce + ", mac=" + AgentLoopbackHttpServer::ClientMac( ep.Token(), nonce ) ) );
+	const size_t he = good.find( "\r\n\r\n" );
+	const size_t k = good.find( "X-RISE-Proof: " );
+	const std::string proof = k == std::string::npos ? std::string() : good.substr( k + 14, 64 );
+	Check( good.compare( 0, 12, "HTTP/1.1 200" ) == 0 && good.find( "Bearer" ) == std::string::npos,
+	       "a RISE-HMAC request is accepted (the token itself never sent)" );
+	Check( he != std::string::npos &&
+	       AgentLoopbackHttpServer::VerifyServerProof( ep.Token(), nonce, good.substr( he + 4 ), proof ),
+	       "its response carries a valid X-RISE-Proof over the nonce and body" );
+	const std::string bad = RawRequest( ep.Port(),
+		req( "RISE-HMAC nonce=" + nonce + ", mac=" + AgentLoopbackHttpServer::ClientMac( "wrong", nonce ) ) );
+	Check( bad.compare( 0, 12, "HTTP/1.1 401" ) == 0 && bad.find( "X-RISE-Proof" ) == std::string::npos,
+	       "a wrong RISE-HMAC mac is 401 with no proof" );
+	const std::string bearer = RawRequest( ep.Port(), req( "Bearer " + ep.Token() ) );
+	Check( bearer.compare( 0, 12, "HTTP/1.1 200" ) == 0 && bearer.find( "X-RISE-Proof" ) == std::string::npos,
+	       "Bearer clients still work (no proof requested, none sent)" );
+	ep.Stop();
+}
+
+//////////////////////////////////////////////////////////////////////
 // 3. Proxy
 //////////////////////////////////////////////////////////////////////
 
-//! A fake upstream that answers initialize, accepts notifications, and drops
-//! the connection on every tool call after reading it (a lost response).
+//! A fake upstream for the proxy.  It answers initialize (with session id
+//! "fake-session") and notifications, and -- per mode -- tool calls:
+//!   Lost     read the call, then vanish without answering;
+//!   Busy     503 for the first `busyFirst` calls, then a 200 result;
+//!   Forged   a 200 result WITHOUT a proof (a squatter that got lucky).
+//! `prove` false: nothing it sends carries X-RISE-Proof (a port squatter).
 struct FakeUpstream
 {
+	enum class ToolMode { Lost, Busy, Forged };
 	int fd = -1;
 	unsigned short port = 0;
+	std::string token = "fake";
+	bool prove = true;
+	ToolMode toolMode = ToolMode::Lost;
+	std::atomic<int> busyFirst{ 0 };
 	std::atomic<bool> stop{ false };
 	std::atomic<int> toolCalls{ 0 };
+	std::atomic<int> requests{ 0 };
+	std::atomic<bool> sawToken{ false };   //!< the token ever appeared on the wire
 	std::thread th;
 
 	bool Start()
@@ -471,6 +573,15 @@ struct FakeUpstream
 		th = std::thread( [this]() { Loop(); } );
 		return true;
 	}
+	void Respond( int c, const char* status, const std::string& extra, const std::string& body, const std::string& nonce )
+	{
+		std::string resp = std::string( "HTTP/1.1 " ) + status + "\r\n" + extra;
+		if( prove && !nonce.empty() )
+			resp += std::string( AgentLoopbackHttpServer::kProofHeader ) + ": " +
+			        AgentLoopbackHttpServer::ServerProof( token, nonce, body ) + "\r\n";
+		resp += "Content-Length: " + std::to_string( body.size() ) + "\r\nConnection: close\r\n\r\n" + body;
+		send( c, resp.data(), resp.size(), 0 );
+	}
 	void Loop()
 	{
 		while( !stop.load() ) {
@@ -481,24 +592,41 @@ struct FakeUpstream
 				const size_t he = raw.find( "\r\n\r\n" );
 				if( he != std::string::npos ) {
 					const size_t cl = raw.find( "Content-Length: " );
-					const size_t need = he + 4 + (size_t)std::atoi( raw.c_str() + cl + 16 );
+					const size_t need = he + 4 + ( cl == std::string::npos ? 0 : (size_t)std::atoi( raw.c_str() + cl + 16 ) );
 					if( raw.size() >= need ) break;
 				}
 				const ssize_t n = recv( c, buf, sizeof( buf ), 0 );
 				if( n <= 0 ) break;
 				raw.append( buf, (size_t)n );
 			}
-			std::string body;
-			if( raw.find( "\"initialize\"" ) != std::string::npos ) {
-				body = "{\"jsonrpc\":\"2.0\",\"id\":\"rise-mcp-proxy-initialize\",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rise\",\"version\":\"0\"}}}";
-				const std::string resp = "HTTP/1.1 200 OK\r\nMcp-Session-Id: fake-session\r\nContent-Length: " +
-					std::to_string( body.size() ) + "\r\nConnection: close\r\n\r\n" + body;
-				send( c, resp.data(), resp.size(), 0 );
+			++requests;
+			if( raw.find( token ) != std::string::npos ) sawToken.store( true );
+			std::string nonce;
+			{
+				const size_t k = raw.find( "nonce=" );
+				if( k != std::string::npos ) nonce = raw.substr( k + 6, raw.find( ',', k ) - k - 6 );
+			}
+			if( raw.compare( 0, 7, "DELETE " ) == 0 ) {
+				Respond( c, "200 OK", "", "", nonce );
+			} else if( raw.find( "\"initialize\"" ) != std::string::npos ) {
+				const std::string body = "{\"jsonrpc\":\"2.0\",\"id\":\"rise-mcp-proxy-initialize\",\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"rise\",\"version\":\"0\"}}}";
+				Respond( c, "200 OK", "Mcp-Session-Id: fake-session\r\n", body, nonce );
 			} else if( raw.find( "\"tools/call\"" ) != std::string::npos ) {
-				++toolCalls;   // read it, then vanish without answering
+				const int k = ++toolCalls;
+				const size_t ip = raw.find( "\"id\":" );
+				const std::string idv = ip == std::string::npos ? "0" : raw.substr( ip + 5, raw.find_first_of( ",}", ip + 5 ) - ip - 5 );
+				const std::string ok = "{\"jsonrpc\":\"2.0\",\"id\":" + idv +
+					",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"fake-result\"}],\"isError\":false}}";
+				if( toolMode == ToolMode::Busy && k <= busyFirst ) Respond( c, "503 Service Unavailable", "", "busy", nonce );
+				else if( toolMode == ToolMode::Busy ) Respond( c, "200 OK", "", ok, nonce );
+				else if( toolMode == ToolMode::Forged ) {
+					const std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string( ok.size() ) +
+						"\r\nConnection: close\r\n\r\n" + ok;
+					send( c, resp.data(), resp.size(), 0 );
+				}
+				// Lost: read it, then vanish without answering.
 			} else {
-				const std::string resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-				send( c, resp.data(), resp.size(), 0 );
+				Respond( c, "202 Accepted", "", "", nonce );
 			}
 			close( c );
 		}
@@ -511,6 +639,273 @@ struct FakeUpstream
 		if( th.joinable() ) th.join();
 	}
 };
+
+static bool WriteRecordFor( const std::string& dir, std::uint64_t pid, unsigned short port, const std::string& token,
+                            const std::string& scene, std::uint64_t generation = 0 )
+{
+	AgentDiscoveryRecord d;
+	d.pid = pid;
+	d.startStamp = RISE::Simulation::ProcessStartStamp( pid );
+	d.port = port; d.token = token; d.mode = "review"; d.scene = scene; d.generation = generation;
+	std::string err;
+	return WriteDiscoveryRecord( dir, d, err );
+}
+
+static std::string InitWithId( int id )
+{
+	return "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string( id ) + ",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+	       "\"capabilities\":{},\"clientInfo\":{\"name\":\"s8test\"}}}";
+}
+
+//! Doc 92 S8 review round: reset-pending, identity, selection, HMAC, busy.
+//! `otherPid` is a live child process standing in for a second RISE window.
+static void TestProxyReview( const std::string& scenePathA, const std::string& scenePathB, std::uint64_t otherPid )
+{
+	std::printf( "=== 3b. proxy review fixes ===\n" );
+	const std::uint64_t me = RISE::Simulation::CurrentProcessId();
+	LiveScene A, B;
+	Check( A.Open( scenePathA ) && B.Open( scenePathB ), "two live scenes" );
+	AgentHarnessEndpoint ep1, ep2;
+	AgentHarnessEndpoint::StartOptions o1, o2;
+	o1.recordDir = MakeDir( "s8r_ep1" );
+	o2.recordDir = MakeDir( "s8r_ep2" );
+	std::string err;
+	ep1.AttachScene( A.Snapshot() );
+	ep2.AttachScene( B.Snapshot() );
+	Check( ep1.Start( HarnessAccess::Review, o1, err ) && ep2.Start( HarnessAccess::Review, o2, err ),
+	       "two endpoints (two 'windows')" );
+	std::vector<std::string> out;
+
+	// --- P2-2: waiting initialize is posture-neutral.
+	{
+		McpSubcommandOptions wo;
+		wo.recordDir = MakeDir( "s8r_empty" );
+		AgentMcpStdioProxy w( wo );
+		out = w.HandleLine( kInit );
+		Check( out.size() == 1 && out[0].find( "FULL CONTROL" ) == std::string::npos &&
+		       out[0].find( "Posture: not yet known" ) != std::string::npos,
+		       "waiting initialize carries posture-neutral instructions, not FULL CONTROL" );
+	}
+
+	// --- P1: A->B absorbed by a non-read_document read, then a mutate.
+	{
+		const std::string dir = o1.recordDir;   // ep1's own record
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.HandleLine( kInit );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( p.IsAttached() && !p.ResetPending() && IsToolOk( out.back() ), "attached to window 1 on scene A" );
+		const std::size_t beforeB = B.Proposals();
+		ep1.AttachScene( B.Snapshot() );
+		out = p.HandleLine( Call( 3, "list_proposals" ) );
+		Check( !out.empty() && IsToolOk( out.back() ) && p.ResetPending(),
+		       "a scene switch absorbed by list_proposals leaves the reset pending" );
+		out = p.HandleLine( Call( 4, "insert_chunk", InsertArgs( "p1_after_list" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) &&
+		       out[0].find( "the RISE session was reset (scene s8_scene_b" ) != std::string::npos,
+		       "P1: the next mutating call returns the reset error naming scene B" );
+		Check( B.Proposals() == beforeB, "P1: and nothing was staged on scene B" );
+		out = p.HandleLine( Call( 5, "scene_inventory" ) );
+		out = p.HandleLine( Call( 6, "insert_chunk", InsertArgs( "p1_after_inventory" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && B.Proposals() == beforeB,
+		       "another read that is not read_document does not clear it" );
+		out = p.HandleLine( Call( 7, "read_document" ) );
+		Check( !p.ResetPending(), "a successful read_document clears it" );
+		out = p.HandleLine( Call( 8, "insert_chunk", InsertArgs( "p1_after_read" ) ) );
+		Check( out.size() == 1 && IsToolOk( out[0] ) && B.Proposals() == beforeB + 1, "then the edit is staged on B" );
+
+		// 404 path: the record is unchanged but the session was evicted.
+		for( int i = 0; i < 4; ++i ) Post( ep1.Port(), ep1.Token(), "", kInit );
+		const std::size_t before = B.Proposals();
+		out = p.HandleLine( Call( 9, "insert_chunk", InsertArgs( "p1_evicted" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && out[0].find( "was reset" ) != std::string::npos &&
+		       B.Proposals() == before,
+		       "an evicted session (same record, upstream 404) gives the reset error and is not replayed" );
+		p.Close();
+		ep1.AttachScene( A.Snapshot() );
+	}
+
+	// --- P1: re-attach to a DIFFERENT process is a reset too; the previous pid
+	// is preferred while it lives.
+	{
+		const std::string dir = MakeDir( "s8r_two" );
+		Check( WriteRecordFor( dir, me, ep1.Port(), ep1.Token(), scenePathA ), "record for window 1 (this pid)" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.HandleLine( kInit );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( p.Target().pid == me && IsToolOk( out.back() ), "attached to window 1" );
+		// Window 2 (newer process) appears; window 1 switches generation.
+		Check( WriteRecordFor( dir, otherPid, ep2.Port(), ep2.Token(), scenePathB ), "record for window 2 (child pid)" );
+		Check( WriteRecordFor( dir, me, ep1.Port(), ep1.Token(), scenePathA, 5 ), "window 1's record changes generation" );
+		out = p.HandleLine( Call( 3, "list_proposals" ) );
+		Check( p.Target().pid == me && p.ResetPending(),
+		       "re-attach prefers the previous pid while it lives (and the generation change is a reset)" );
+		p.HandleLine( Call( 4, "read_document" ) );
+		// Window 1 goes away: the next read lands on window 2.
+		RemoveDiscoveryRecord( dir, me );
+		out = p.HandleLine( Call( 5, "list_proposals" ) );
+		Check( p.Target().pid == otherPid && p.ResetPending(), "window 1 gone: re-attached to window 2, reset pending" );
+		const std::size_t beforeB = B.Proposals();
+		out = p.HandleLine( Call( 6, "insert_chunk", InsertArgs( "other_process" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && out[0].find( "s8_scene_b" ) != std::string::npos &&
+		       B.Proposals() == beforeB,
+		       "a mutate after re-attaching to another process returns the reset error, nothing staged" );
+		p.Close();
+	}
+
+	// --- P2-4: --pid / --match select among several live records.
+	{
+		const std::string dir = MakeDir( "s8r_select" );
+		Check( WriteRecordFor( dir, me, ep1.Port(), ep1.Token(), "/w/alpha_s8_scene_a.RISEscene" ) &&
+		       WriteRecordFor( dir, otherPid, ep2.Port(), ep2.Token(), "/w/beta_s8_scene_b.RISEscene" ),
+		       "two live records" );
+		auto readVia = [&]( McpSubcommandOptions po, std::uint64_t& pid, std::string& notes ) -> std::string {
+			po.recordDir = dir;
+			AgentMcpStdioProxy p( po );
+			p.HandleLine( kInit );
+			const std::vector<std::string> r = p.HandleLine( Call( 2, "read_document" ) );
+			pid = p.IsAttached() ? p.Target().pid : 0;
+			notes = p.TakeNotes();
+			p.Close();
+			return r.empty() ? std::string() : r.back();
+		};
+		std::uint64_t pid = 0; std::string notes;
+		McpSubcommandOptions byPid; byPid.pid = otherPid;
+		std::string r = readVia( byPid, pid, notes );
+		Check( pid == otherPid && r.find( "s8_marker_b" ) != std::string::npos, "--pid selects window 2 (scene B)" );
+		McpSubcommandOptions byMatch; byMatch.match = "alpha";
+		r = readVia( byMatch, pid, notes );
+		Check( pid == me && r.find( "s8_marker_a" ) != std::string::npos, "--match alpha selects window 1 (scene A)" );
+		McpSubcommandOptions none;
+		r = readVia( none, pid, notes );
+		Check( pid == otherPid && notes.find( "2 RISE windows" ) != std::string::npos,
+		       "no selector: the newest process wins, with a note" );
+		McpSubcommandOptions nobody; nobody.pid = 1;
+		r = readVia( nobody, pid, notes );
+		Check( pid == 0 && r.find( "Open RISE" ) != std::string::npos, "--pid naming no live record waits" );
+	}
+
+	// --- P3: DELETE on repeated initialize and on Close (stdin EOF).
+	{
+		McpSubcommandOptions po;
+		po.recordDir = o2.recordDir;
+		AgentMcpStdioProxy p( po );
+		ep2.AttachScene( B.Snapshot() );   // empty the session table
+		p.HandleLine( kInit );
+		p.HandleLine( Call( 2, "read_document" ) );
+		Check( ep2.SessionCount() == 1, "one upstream session" );
+		p.HandleLine( InitWithId( 3 ) );
+		Check( ep2.SessionCount() == 1, "a repeated initialize DELETEs the old upstream session" );
+		p.Close();
+		Check( ep2.SessionCount() == 0, "Close (stdin EOF) DELETEs the upstream session" );
+	}
+
+	// --- P2-1: target validation and endpoint authentication.
+	{
+		// (a) A squatter on the record's port: no proof -> never used, never sees the token.
+		FakeUpstream squat;
+		squat.prove = false;
+		squat.token = ep1.Token();
+		Check( squat.Start(), "squatter listening" );
+		const std::string dir = MakeDir( "s8r_squat" );
+		Check( WriteRecordFor( dir, me, squat.port, ep1.Token(), scenePathA ), "record naming the squatted port" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		out = p.HandleLine( kInit );
+		Check( !p.IsAttached() && out.size() == 1 && out[0].find( "Posture: not yet known" ) != std::string::npos,
+		       "HMAC: a server without a valid X-RISE-Proof is not attached to" );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && out[0].find( "fake-result" ) == std::string::npos,
+		       "and nothing it says reaches the harness" );
+		Check( squat.requests.load() > 0 && !squat.sawToken.load(), "the token never went on the wire" );
+		Check( p.TakeNotes().find( "did not prove" ) != std::string::npos, "the note says why" );
+		p.Close();
+		squat.Stop();
+	}
+	{
+		// (b) Proves initialize, then forges a tool result without a proof.
+		FakeUpstream forger;
+		forger.toolMode = FakeUpstream::ToolMode::Forged;
+		Check( forger.Start(), "forger listening" );
+		const std::string dir = MakeDir( "s8r_forge" );
+		Check( WriteRecordFor( dir, me, forger.port, forger.token, "/x/forge.RISEscene" ), "forger record" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.HandleLine( kInit );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( out.size() == 1 && out[0].find( "fake-result" ) == std::string::npos &&
+		       out[0].find( "did not prove it is RISE" ) != std::string::npos,
+		       "HMAC: a tool result without a valid proof is rejected, not relayed" );
+		p.Close();
+		forger.Stop();
+	}
+	{
+		// (c) The record's port changes under an attached proxy: the old port is
+		// never used again; the new one must prove itself.
+		FakeUpstream squat;
+		squat.prove = false;
+		Check( squat.Start(), "second squatter listening" );
+		const std::string dir = MakeDir( "s8r_port" );
+		Check( WriteRecordFor( dir, me, ep1.Port(), ep1.Token(), scenePathA ), "record for window 1" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.HandleLine( kInit );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( p.IsAttached() && IsToolOk( out.back() ), "attached to window 1" );
+		Check( WriteRecordFor( dir, me, squat.port, ep1.Token(), scenePathA ), "the record now names another port" );
+		const std::size_t beforeA = A.Proposals();
+		out = p.HandleLine( Call( 3, "insert_chunk", InsertArgs( "port_moved" ) ) );
+		Check( out.size() == 1 && IsToolError( out[0] ) && A.Proposals() == beforeA,
+		       "a port mismatch with the record: the cached port is not used, nothing staged" );
+		Check( !p.IsAttached() && !squat.sawToken.load(), "and the unproven new port is not attached to" );
+		p.Close();
+		squat.Stop();
+	}
+
+	// --- P3: a 503 is retried with a short backoff.
+	{
+		FakeUpstream busy;
+		busy.toolMode = FakeUpstream::ToolMode::Busy;
+		busy.busyFirst = 2;
+		Check( busy.Start(), "busy fake listening" );
+		const std::string dir = MakeDir( "s8r_busy" );
+		Check( WriteRecordFor( dir, me, busy.port, busy.token, "/x/busy.RISEscene" ), "busy record" );
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.SetBusyBackoffMs( 10 );
+		p.HandleLine( kInit );
+		out = p.HandleLine( Call( 2, "read_document" ) );
+		Check( out.size() == 1 && out[0].find( "fake-result" ) != std::string::npos && busy.toolCalls.load() == 3,
+		       "two 503s are retried and the third answer is relayed" );
+		busy.busyFirst = 100;
+		out = p.HandleLine( Call( 3, "read_document" ) );
+		Check( out.size() == 1 && out[0].find( "switching scenes" ) != std::string::npos,
+		       "a 503 that persists ends in 'switching scenes; retry' (not 'no window')" );
+		p.Close();
+		busy.Stop();
+	}
+
+	// --- P3: Off / a scene swap with NO harness call in flight cancels nothing.
+	{
+		const unsigned int c0 = A.controller->ForTest_GetAgentCancelRequestCount();
+		ep1.DetachScene();
+		ep1.AttachScene( A.Snapshot() );
+		ep1.Stop();
+		Check( A.controller->ForTest_GetAgentCancelRequestCount() == c0,
+		       "with no harness call in flight, a swap or Off does not cancel the (shared) agent render" );
+	}
+
+	ep2.Stop();
+	A.Close();
+	B.Close();
+}
 
 static void TestProxy( const std::string& scenePathA, const std::string& scenePathB )
 {
@@ -714,10 +1109,21 @@ int main()
 	const std::string a = WriteFile( sdir + "/s8_scene_a.RISEscene", SceneText( "s8_marker_a" ) );
 	const std::string b = WriteFile( sdir + "/s8_scene_b.RISEscene", SceneText( "s8_marker_b" ) );
 
+	// A live child process standing in for a second RISE window (its pid and
+	// start stamp make a live record).  Forked before any thread exists.
+	const pid_t other = fork();
+	if( other == 0 ) { for( ;; ) pause(); }
+
 	TestDiscoveryRecord();
 	TestEndpoint( a, b );
+	TestHmacScheme();
 	TestProxy( a, b );
+	TestProxyReview( a, b, (std::uint64_t)other );
 	TestHeadless( a );
+
+	kill( other, SIGKILL );
+	int st = 0;
+	waitpid( other, &st, 0 );
 
 	std::printf( "\nAgentHarnessEndpointTest: %d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

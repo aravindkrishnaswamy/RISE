@@ -3370,6 +3370,22 @@ namespace RISE
 			return t;
 		}
 
+		std::string AgentMcpAdapter::WaitingProxyInstructions()
+		{
+			// The InProcess text is posture-neutral; swap its posture line for
+			// one that says who decides (the window, once it is reachable).
+			std::string t = InstructionsFor( McpSessionClass::InProcess );
+			const std::string neutral = "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
+			const std::size_t at = t.find( neutral );
+			if( at != std::string::npos ) {
+				t.replace( at, neutral.size(),
+					"Posture: not yet known. No RISE window is reachable; once one is (Settings -> Harness "
+					"access), its posture decides whether edits are staged for approval or applied. "
+					"Call read_document first.\n" );
+			}
+			return t;
+		}
+
 		AgentMcpAdapter::~AgentMcpAdapter()
 		{
 		}

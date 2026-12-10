@@ -4,13 +4,13 @@
 //    `rise mcp` finds a running RISE window's harness endpoint.
 //
 //    One JSON file per hosting process, `<dir>/<pid>.json`:
-//      {version, pid, startStamp, port, token, mode, scene, appVersion}
+//      {version, pid, startStamp, port, token, mode, scene, appVersion,
+//       generation}   (pid, startStamp, generation as decimal strings)
 //
 //    Security (doc 92 §3.5):
-//      * The directory is per-user and private: created 0700, an existing
-//        one we own is tightened to 0700, and one we do not own (or a
-//        symlink) is refused.  A reader refuses a directory that is not
-//        ours or is group- or world-writable.
+//      * The directory is per-user and private: created 0700.  An existing
+//        directory is never chmod-ed: one that is not already 0700, not
+//        ours, or a symlink is refused (writer and reader alike).
 //      * The file is written atomically: a mkstemp temp file in the same
 //        directory, fchmod 0600 BEFORE anything is written and before the
 //        rename, then rename over `<pid>.json`.  A reader opens it with
@@ -21,7 +21,8 @@
 //      * Liveness: a record is trusted only while
 //        RISE::Simulation::ProcessAlive(pid, startStamp) holds, so a dead
 //        process's record, or a recycled pid (another start stamp), is
-//        rejected and deleted by the reader.  There is no lock file.
+//        rejected and deleted by the reader (only if the file is still the
+//        one it read: same device and inode).  There is no lock file.
 //      * The writer removes its record on stop.
 //
 //    POSIX only.  On Windows every call fails cleanly ("unsupported"),
@@ -57,6 +58,7 @@ namespace RISE
 			std::string    mode;             //!< "review" (S8); "full" arrives with S9
 			std::string    scene;            //!< open scene's path; "" when none is open
 			std::string    appVersion;
+			std::uint64_t  generation = 0;   //!< bumped on every scene swap in that process
 			std::string    path;             //!< the file it was read from (readers only; not serialized)
 		};
 
@@ -81,7 +83,7 @@ namespace RISE
 		bool RemoveDiscoveryRecord( const std::string& dir, std::uint64_t pid );
 
 		//! True when `dir` is a real directory (not a symlink) owned by the
-		//! current user and neither group- nor world-writable.
+		//! current user with no group or other permission bits (0700).
 		bool DiscoveryDirectoryIsPrivate( const std::string& dir, std::string& why );
 
 		enum class DiscoveryReadResult

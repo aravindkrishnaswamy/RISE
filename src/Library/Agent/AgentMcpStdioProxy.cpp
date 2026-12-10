@@ -7,11 +7,14 @@
 #include "pch.h"
 #include "AgentMcpStdioProxy.h"
 
+#include "AgentLoopbackHttpServer.h"   // RISE-HMAC helpers
 #include "AgentMcpAdapter.h"
 #include "AgentSession.h"
 #include "Json.h"
 
 #include <cctype>
+#include <chrono>
+#include <thread>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +36,11 @@ namespace RISE
 	{
 		const char* const AgentMcpStdioProxy::kNoWindowMessage =
 			"No RISE window is serving harness access. Open RISE, then Settings \xE2\x86\x92 Harness access.";
+		const char* const AgentMcpStdioProxy::kBusyMessage =
+			"RISE is switching scenes; retry in a moment, then call read_document";
+		const char* const AgentMcpStdioProxy::kNotAuthenticMessage =
+			"the process on RISE's port did not prove it is RISE (wrong or missing X-RISE-Proof); "
+			"nothing was applied. Check that RISE is running with Harness access on";
 
 		namespace
 		{
@@ -212,12 +220,16 @@ namespace RISE
 			, mClientInitialized( false )
 			, mSawInitializedNote( false )
 			, mAttached( false )
+			, mEverAttached( false )
+			, mResetPending( false )
 			, mClientHasToolsList( false )
 			, mCallTimeoutMs( 120000 )
+			, mBusyBackoffMs( 150 )
 		{
 			if( mOptions.recordDir.empty() ) mOptions.recordDir = DefaultHarnessRecordDirectory();
 			// Waiting mode serves the widest (full-control) tool set; attaching
-			// to a Review window narrows it and emits list_changed.
+			// to a Review window narrows it and emits list_changed.  Its
+			// `instructions` are NOT used: see WaitingProxyInstructions.
 			mWaitingAdapter.reset( new AgentMcpAdapter(
 				std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, McpSessionClass::GuiFull ) );
 			mWaitingAdapter->SetNoSessionMessage( kNoWindowMessage );
@@ -225,6 +237,12 @@ namespace RISE
 
 		AgentMcpStdioProxy::~AgentMcpStdioProxy()
 		{
+			Close();
+		}
+
+		void AgentMcpStdioProxy::Close()
+		{
+			Detach_();
 		}
 
 		std::string AgentMcpStdioProxy::TakeNotes()
@@ -239,7 +257,7 @@ namespace RISE
 			return mTarget.scene.empty() ? std::string( "no scene open" ) : BaseName( mTarget.scene );
 		}
 
-		bool AgentMcpStdioProxy::ResolveTarget_( AgentDiscoveryRecord& out )
+		bool AgentMcpStdioProxy::ResolveTarget_( AgentDiscoveryRecord& out, std::uint64_t preferPid )
 		{
 			std::string notes;
 			std::vector<AgentDiscoveryRecord> live = ListLiveDiscoveryRecords( mOptions.recordDir, notes );
@@ -253,6 +271,12 @@ namespace RISE
 				pick.push_back( r );
 			}
 			if( pick.empty() ) return false;
+			// The window we were talking to, while it lives, beats a newer one.
+			if( preferPid != 0 ) {
+				for( const AgentDiscoveryRecord& r : pick ) {
+					if( r.pid == preferPid ) { out = r; return true; }
+				}
+			}
 			if( pick.size() > 1 ) {
 				mNotes += "rise mcp: " + std::to_string( pick.size() ) + " RISE windows serve harness access; "
 				          "attaching to the newest (pid " + std::to_string( static_cast<unsigned long long>( pick[0].pid ) ) +
@@ -264,6 +288,10 @@ namespace RISE
 
 		void AgentMcpStdioProxy::Detach_()
 		{
+			if( mAttached && !mSessionId.empty() ) {
+				// Best effort, short: free the endpoint's session slot.
+				Request_( "DELETE", std::string(), /*withSession=*/true, /*verifyProof=*/false, 1000 );
+			}
 			mAttached = false;
 			mSessionId.clear();
 			mProtocolVersion.clear();
@@ -291,6 +319,11 @@ namespace RISE
 			req.set( "params", params );
 
 			const HttpResult r = Post_( JsonSerialize( req ), /*withSession=*/false );
+			if( r.outcome == SendOutcome::NotAuthentic ) {
+				mNotes += "rise mcp: the process on 127.0.0.1:" + std::to_string( rec.port ) +
+				          " did not prove it is RISE; not using it\n";
+				return false;
+			}
 			if( r.outcome != SendOutcome::Ok || r.status != 200 || r.sessionIdHeader.empty() ) return false;
 			JsonValue env;
 			if( !JsonParse( r.body, env, perr ) || !env.isObject() ) return false;
@@ -300,6 +333,11 @@ namespace RISE
 			mSessionId = r.sessionIdHeader;
 			mProtocolVersion = result->get( "protocolVersion" ).asString();
 			mAttached = true;
+			// Any attach after an earlier one is a reset, whatever noticed it:
+			// the session (and possibly the process, scene or generation) the
+			// client's edits were based on is gone.
+			if( mEverAttached ) mResetPending = true;
+			mEverAttached = true;
 			if( mSawInitializedNote ) {
 				Post_( "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", true );
 			}
@@ -307,13 +345,24 @@ namespace RISE
 			return true;
 		}
 
-		bool AgentMcpStdioProxy::TargetIdentityChanged_()
+		bool AgentMcpStdioProxy::Reattach_( std::vector<std::string>& out )
 		{
+			const std::uint64_t prefer = mTarget.pid;
+			Detach_();
+			AgentDiscoveryRecord rec;
+			if( !ResolveTarget_( rec, prefer ) || !Attach_( rec, nullptr ) ) return false;
+			MaybeNotifyListChanged_( out );
+			return true;
+		}
+
+		bool AgentMcpStdioProxy::TargetStillCurrent_()
+		{
+			if( mTarget.path.empty() ) return false;
 			AgentDiscoveryRecord now;
 			std::string why;
-			if( mTarget.path.empty() ) return true;
-			if( ReadDiscoveryRecordFile( mTarget.path, now, why ) != DiscoveryReadResult::Ok ) return true;
-			return now.pid != mTarget.pid || now.startStamp != mTarget.startStamp || now.scene != mTarget.scene;
+			if( ReadDiscoveryRecordFile( mTarget.path, now, why ) != DiscoveryReadResult::Ok ) return false;
+			return now.pid == mTarget.pid && now.startStamp == mTarget.startStamp && now.scene == mTarget.scene &&
+			       now.generation == mTarget.generation && now.port == mTarget.port && now.token == mTarget.token;
 		}
 
 		std::string AgentMcpStdioProxy::FetchUpstreamToolsDigest_()
@@ -353,29 +402,40 @@ namespace RISE
 			// ---- Client notifications: forward when attached, never answer.
 			if( !idp ) {
 				if( method == "notifications/initialized" ) mSawInitializedNote = true;
-				if( mAttached ) Post_( line, true );
+				if( mAttached && TargetStillCurrent_() ) Post_( line, true );
 				return out;
 			}
 			const JsonValue id = *idp;
 			const JsonValue* pp = req.find( "params" );
 			const JsonValue params = ( pp && pp->isObject() ) ? *pp : JsonValue::MakeObject();
 
-			// ---- initialize: attach if a window is there, else answer locally.
+			// ---- initialize: a NEW client session.  Attach if a window is
+			// there, else answer locally (posture-neutral instructions).
 			if( method == "initialize" ) {
+				Detach_();   // DELETEs the previous client session's upstream session
 				mClientInitParams = JsonSerialize( params );
 				mClientInitialized = true;
 				mSawInitializedNote = false;
-				Detach_();
+				mEverAttached = false;
+				mResetPending = false;
 				AgentDiscoveryRecord rec;
 				JsonValue initResult;
-				if( ResolveTarget_( rec ) && Attach_( rec, &initResult ) ) {
+				if( ResolveTarget_( rec, 0 ) && Attach_( rec, &initResult ) ) {
 					out.push_back( SuccessLine( id, WithListChanged( initResult ) ) );
 					return out;
 				}
 				JsonValue env;
 				const std::string local = mWaitingAdapter->HandleLine( line );
 				if( JsonParse( local, env, perr ) && env.isObject() && env.find( "result" ) ) {
-					out.push_back( SuccessLine( id, WithListChanged( env.get( "result" ) ) ) );
+					// The waiting adapter is GuiFull (for its tool list); its
+					// FULL CONTROL instructions must not reach a client that will
+					// attach to a Review window.
+					JsonValue result = JsonValue::MakeObject();
+					for( const auto& kv : env.get( "result" ).members() ) {
+						if( kv.first != "instructions" ) result.set( kv.first, kv.second );
+					}
+					result.set( "instructions", JsonValue::MakeString( AgentMcpAdapter::WaitingProxyInstructions() ) );
+					out.push_back( SuccessLine( id, WithListChanged( result ) ) );
 				} else {
 					out.push_back( local );
 				}
@@ -385,13 +445,6 @@ namespace RISE
 			if( method == "ping" ) {
 				out.push_back( SuccessLine( id, JsonValue::MakeObject() ) );
 				return out;
-			}
-
-			// ---- Waiting -> attached: re-resolve on every request.  The first
-			// attach is not a reset (the client has seen no scene yet).
-			if( !mAttached && mClientInitialized ) {
-				AgentDiscoveryRecord rec;
-				if( ResolveTarget_( rec ) && Attach_( rec, nullptr ) ) MaybeNotifyListChanged_( out );
 			}
 
 			const bool isToolsCall = ( method == "tools/call" );
@@ -412,70 +465,112 @@ namespace RISE
 					const std::string d = ToolsDigestFromResponse( r.body );
 					if( !d.empty() ) { mToolsDigest = d; mClientHasToolsList = true; }
 				}
+				// The ONE thing that clears a pending reset: the client has read
+				// the document of the session it is now talking to.
+				if( toolName == "read_document" ) {
+					JsonValue env;
+					std::string e;
+					if( JsonParse( r.body, env, e ) && env.isObject() && env.find( "result" ) &&
+					    !env.get( "result" ).get( "isError" ).asBool( true ) ) {
+						mResetPending = false;
+					}
+				}
 				out.push_back( r.body );
 			};
 			auto resetError = [&]() {
 				out.push_back( ToolErrorLine( id,
 					"the RISE session was reset (scene " + SceneLabel_() + "); call read_document before editing" ) );
 			};
-			// Re-read the records and replay initialize only.
-			auto reattach = [&]() -> bool {
-				Detach_();
-				AgentDiscoveryRecord rec;
-				if( !ResolveTarget_( rec ) || !Attach_( rec, nullptr ) ) return false;
-				MaybeNotifyListChanged_( out );
-				return true;
-			};
 
+			if( !mClientInitialized ) { waitingAnswer(); return out; }
+
+			// ---- Target validation, before EVERY forwarded call: the record
+			// must still name exactly this (pid, stamp, scene, generation,
+			// port, token).  Anything else is a re-attach (and a reset).
+			if( mAttached && !TargetStillCurrent_() ) Reattach_( out );
+			// Waiting -> attached.  The first attach is not a reset.
+			if( !mAttached ) {
+				AgentDiscoveryRecord rec;
+				if( ResolveTarget_( rec, 0 ) && Attach_( rec, nullptr ) ) MaybeNotifyListChanged_( out );
+			}
 			if( !mAttached ) { waitingAnswer(); return out; }
 
-			// A mutating call checks the record first: a new instance or a scene
-			// switch is a reset even if the old session somehow still answers.
-			if( !readSafe && TargetIdentityChanged_() ) {
-				if( reattach() ) resetError();
-				else out.push_back( ToolErrorLine( id, kNoWindowMessage ) );
-				return out;
-			}
+			if( !readSafe && mResetPending ) { resetError(); return out; }
 
-			const HttpResult r = Post_( line, true );
-			if( r.outcome == SendOutcome::Ok && r.status == 200 ) { relayOk( r ); return out; }
+			int busyTries = 0;
+			bool retriedRead = false;
+			for( ;; ) {
+				const HttpResult r = Post_( line, true );
+				if( r.outcome == SendOutcome::Ok && r.status == 200 ) { relayOk( r ); return out; }
 
-			const bool notRun = r.outcome == SendOutcome::NotDelivered ||
-				( r.outcome == SendOutcome::Ok && ( r.status == 401 || r.status == 404 || r.status == 503 ) );
-			const bool lost = r.outcome == SendOutcome::Lost;
-			if( notRun || lost ) {
-				if( !readSafe && lost ) {
-					out.push_back( ToolErrorLine( id,
-						"outcome unknown: RISE did not answer this " + toolName +
-						" call (it may or may not have applied); call read_document" ) );
+				if( r.outcome == SendOutcome::NotAuthentic ) {
+					// Not RISE: never relay it.  The request carried no token.
+					mNotes += "rise mcp: the process on 127.0.0.1:" + std::to_string( mTarget.port ) +
+					          " did not prove it is RISE; detached\n";
+					mAttached = false;   // no DELETE to an impostor
+					mSessionId.clear();
+					out.push_back( ToolErrorLine( id, kNotAuthenticMessage ) );
+					if( !isToolsCall ) { out.pop_back(); out.push_back( ErrorLine( id, -32603, kNotAuthenticMessage ) ); }
 					return out;
 				}
-				const bool attached = reattach();
-				if( !readSafe ) {
-					if( attached ) resetError();
-					else out.push_back( ToolErrorLine( id, kNoWindowMessage ) );
+
+				if( r.outcome == SendOutcome::Ok && r.status == 503 && busyTries < 3 ) {
+					// The window is switching scenes: retry shortly.
+					std::this_thread::sleep_for( std::chrono::milliseconds( mBusyBackoffMs << busyTries ) );
+					++busyTries;
+					continue;
+				}
+				if( r.outcome == SendOutcome::Ok && r.status == 503 ) {
+					if( isToolsCall ) out.push_back( ToolErrorLine( id, kBusyMessage ) );
+					else out.push_back( ErrorLine( id, -32603, kBusyMessage ) );
 					return out;
 				}
-				if( !attached ) { waitingAnswer(); return out; }
-				const HttpResult r2 = Post_( line, true );   // read-safe: retried ONCE
-				if( r2.outcome == SendOutcome::Ok && r2.status == 200 ) { relayOk( r2 ); return out; }
-				out.push_back( ErrorLine( id, -32603, "RISE did not answer after reconnecting (HTTP " +
-					std::to_string( r2.status ) + ")" ) );
+
+				const bool notRun = r.outcome == SendOutcome::NotDelivered ||
+					( r.outcome == SendOutcome::Ok && ( r.status == 401 || r.status == 404 ) );
+				const bool lost = r.outcome == SendOutcome::Lost;
+				if( notRun || lost ) {
+					if( !readSafe && lost ) {
+						out.push_back( ToolErrorLine( id,
+							"outcome unknown: RISE did not answer this " + toolName +
+							" call (it may or may not have applied); call read_document" ) );
+						return out;
+					}
+					const bool attached = Reattach_( out );
+					if( !readSafe ) {
+						if( attached ) resetError();
+						else out.push_back( ToolErrorLine( id, kNoWindowMessage ) );
+						return out;
+					}
+					if( !attached ) { waitingAnswer(); return out; }
+					if( retriedRead ) {
+						out.push_back( ErrorLine( id, -32603, "RISE did not answer after reconnecting (HTTP " +
+							std::to_string( r.status ) + ")" ) );
+						return out;
+					}
+					retriedRead = true;   // read-safe: retried ONCE
+					continue;
+				}
+
+				out.push_back( ErrorLine( id, -32603, "RISE endpoint answered HTTP " + std::to_string( r.status ) +
+					( r.body.empty() ? std::string() : ": " + r.body ) ) );
 				return out;
 			}
+		}
 
-			out.push_back( ErrorLine( id, -32603, "RISE endpoint answered HTTP " + std::to_string( r.status ) +
-				( r.body.empty() ? std::string() : ": " + r.body ) ) );
-			return out;
+		AgentMcpStdioProxy::HttpResult AgentMcpStdioProxy::Post_( const std::string& body, bool withSession )
+		{
+			return Request_( "POST", body, withSession, /*verifyProof=*/true, mCallTimeoutMs );
 		}
 
 #ifdef _WIN32
-		AgentMcpStdioProxy::HttpResult AgentMcpStdioProxy::Post_( const std::string&, bool )
+		AgentMcpStdioProxy::HttpResult AgentMcpStdioProxy::Request_( const std::string&, const std::string&, bool, bool, int )
 		{
 			return HttpResult();   // NotDelivered: proxy mode is POSIX-only
 		}
 #else
-		AgentMcpStdioProxy::HttpResult AgentMcpStdioProxy::Post_( const std::string& body, bool withSession )
+		AgentMcpStdioProxy::HttpResult AgentMcpStdioProxy::Request_( const std::string& method, const std::string& body,
+		                                                             bool withSession, bool verifyProof, int timeoutMs )
 		{
 			HttpResult res;
 			const int s = socket( AF_INET, SOCK_STREAM, 0 );
@@ -488,8 +583,8 @@ namespace RISE
 #endif
 			{
 				struct timeval tv;
-				tv.tv_sec = mCallTimeoutMs / 1000;
-				tv.tv_usec = ( mCallTimeoutMs % 1000 ) * 1000;
+				tv.tv_sec = timeoutMs / 1000;
+				tv.tv_usec = ( timeoutMs % 1000 ) * 1000;
 				setsockopt( s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof( tv ) );
 				setsockopt( s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof( tv ) );
 			}
@@ -503,9 +598,13 @@ namespace RISE
 				return res;   // NotDelivered
 			}
 
-			std::string req = "POST /mcp HTTP/1.1\r\n";
+			// RISE-HMAC: prove the token without sending it; the server proves
+			// it back over this nonce and the response body.
+			const std::string nonce = AgentLoopbackHttpServer::RandomHex( 16 );
+			std::string req = method + " /mcp HTTP/1.1\r\n";
 			req += "Host: 127.0.0.1:" + std::to_string( mTarget.port ) + "\r\n";
-			req += "Authorization: Bearer " + mTarget.token + "\r\n";
+			req += "Authorization: RISE-HMAC nonce=" + nonce + ", mac=" +
+			       AgentLoopbackHttpServer::ClientMac( mTarget.token, nonce ) + "\r\n";
 			req += "Content-Type: application/json\r\n";
 			req += "Accept: application/json, text/event-stream\r\n";
 			if( withSession && !mSessionId.empty() ) req += "Mcp-Session-Id: " + mSessionId + "\r\n";
@@ -554,6 +653,7 @@ namespace RISE
 			if( res.status <= 0 ) return res;
 
 			long long contentLength = -1;
+			std::string proof;
 			std::size_t pos = head.find( "\r\n" );
 			while( pos != std::string::npos ) {
 				const std::size_t start = pos + 2;
@@ -568,11 +668,22 @@ namespace RISE
 					while( !val.empty() && ( val.back() == ' ' || val.back() == '\t' || val.back() == '\r' ) ) val.pop_back();
 					if( EqualsNoCase( key, "content-length" ) ) contentLength = std::atoll( val.c_str() );
 					else if( EqualsNoCase( key, "mcp-session-id" ) ) res.sessionIdHeader = val;
+					else if( EqualsNoCase( key, AgentLoopbackHttpServer::kProofHeader ) ) proof = val;
 				}
 				pos = end;
 			}
 			if( contentLength < 0 || bodyIn.size() < static_cast<std::size_t>( contentLength ) ) return res;   // Lost
 			bodyIn.resize( static_cast<std::size_t>( contentLength ) );
+
+			// A 401 comes before authentication, so it carries no proof; it is
+			// relayed only as "not run".  Everything else must prove itself.
+			if( verifyProof && res.status != 401 &&
+			    !AgentLoopbackHttpServer::VerifyServerProof( mTarget.token, nonce, bodyIn, proof ) ) {
+				res.outcome = SendOutcome::NotAuthentic;
+				res.body.clear();
+				res.sessionIdHeader.clear();
+				return res;
+			}
 			res.body = bodyIn;
 			res.outcome = SendOutcome::Ok;
 			return res;
@@ -668,6 +779,7 @@ namespace RISE
 				for( const std::string& l : lines ) out << l << "\n";
 				out << std::flush;
 			}
+			proxy.Close();   // stdin EOF: DELETE the upstream session
 			return 0;
 #endif
 		}

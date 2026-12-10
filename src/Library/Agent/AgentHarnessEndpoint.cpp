@@ -22,6 +22,8 @@ namespace RISE
 
 		AgentHarnessEndpoint::AgentHarnessEndpoint()
 			: mDetaching( false )
+			, mDispatchInFlight( false )
+			, mGeneration( 0 )
 			, mRunning( false )
 			, mAccess( HarnessAccess::Off )
 			, mStickyPort( 0 )
@@ -85,8 +87,11 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				controller = mScene.controller;
 			}
-			mDetaching.store( true, std::memory_order_release );
-			if( controller ) controller->CancelAgentRender_();   // bounds the in-flight call
+			mDetaching.store( true );
+			// Bounds the in-flight call -- but only when a harness call IS in
+			// flight: the agent-render slot is shared with the in-app chat,
+			// whose render must survive the user turning harness access Off.
+			if( controller && mDispatchInFlight.load() ) controller->CancelAgentRender_();
 			if( mServer ) mServer->Stop();                        // no new connections
 			if( mServeThread.joinable() ) mServeThread.join();     // the in-flight call finishes
 			if( mServer ) mServer->DropAllSessions();              // adapters die here, scene still alive
@@ -148,13 +153,20 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				oldController = mScene.controller;
 			}
-			mDetaching.store( true, std::memory_order_release );
-			if( oldController ) oldController->CancelAgentRender_();
+			// seq_cst pairs with AcceptDispatch: either this sees the in-flight
+			// flag, or the dispatch sees `detaching` and is refused.
+			mDetaching.store( true );
+			if( oldController && mDispatchInFlight.load() ) oldController->CancelAgentRender_();
 			mServer->DropAllSessions( [this, &next]() {
-				std::lock_guard<std::mutex> lk( mSceneMutex );
-				mScene = next;
+				{
+					std::lock_guard<std::mutex> lk( mSceneMutex );
+					mScene = next;
+					++mGeneration;
+				}
+				// Still under the session lock: the first request after the
+				// swap already sees the new scene, never a spurious 503.
+				mDetaching.store( false );
 			} );
-			mDetaching.store( false, std::memory_order_release );
 
 			std::string error;
 			if( !WriteRecord_( error ) ) mLastError = error;
@@ -174,6 +186,10 @@ namespace RISE
 				r.scene = mScene.job ? mScene.scenePath : std::string();
 			}
 			r.appVersion = mAppVersion;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				r.generation = mGeneration;
+			}
 			if( r.startStamp == 0 ) {
 				error = "cannot read this process's start stamp; the discovery record would be untrustworthy";
 				return false;
@@ -212,9 +228,18 @@ namespace RISE
 
 		bool AgentHarnessEndpoint::AcceptDispatch()
 		{
-			if( mDetaching.load( std::memory_order_acquire ) ) return false;
+			mDispatchInFlight.store( true );            // first: see SwapScene_
+			if( mDetaching.load() ) {
+				mDispatchInFlight.store( false );
+				return false;
+			}
 			if( mDispatchHook ) mDispatchHook();
 			return true;
+		}
+
+		void AgentHarnessEndpoint::EndDispatch()
+		{
+			mDispatchInFlight.store( false );
 		}
 	}
 }

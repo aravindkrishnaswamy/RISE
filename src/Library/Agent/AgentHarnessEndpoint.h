@@ -25,10 +25,12 @@
 //    Session lifetime across a scene change (AttachScene / DetachScene)
 //      1. `detaching` is set: the server refuses (503) every request that
 //         has not yet started, so the wait below covers ONE call at most.
-//      2. The old controller's agent render is cancelled
-//         (SceneEditController::CancelAgentRender_, non-blocking), which
-//         bounds that one call together with the 5 s HTTP wait clamp and
-//         the 256 px / 16 spp preview caps.
+//      2. If a harness call is in flight, the old controller's agent render
+//         is cancelled (SceneEditController::CancelAgentRender_,
+//         non-blocking), which bounds that one call together with the 5 s
+//         HTTP wait clamp and the 256 px / 16 spp preview caps.  With no
+//         harness call in flight nothing is cancelled: the slot is shared
+//         with the in-app chat.
 //      3. AgentLoopbackHttpServer::DropAllSessions takes the server's
 //         session lock -- waiting for the call in flight, if any -- then
 //         destroys every per-client adapter (and its AgentSession) on the
@@ -36,7 +38,8 @@
 //         the lock, so no session can be created against the old scene in
 //         between.  Clients holding an old Mcp-Session-Id get 404 and
 //         re-initialize (`rise mcp` turns that into its reset rule).
-//      4. `detaching` is cleared and the record is rewritten.
+//      4. `detaching` is cleared (still under the lock), the generation is
+//         bumped, and the record is rewritten.
 //      With no scene, a client still gets a session, whose every tool call
 //      answers "no scene is open in RISE".
 //
@@ -159,6 +162,7 @@ namespace RISE
 			void OnSessionClosed( const std::string& sessionId ) override;
 			McpSessionClass SessionClass() const override { return McpSessionClass::GuiReview; }
 			bool AcceptDispatch() override;
+			void EndDispatch() override;
 
 			//! Test seams.  Set before Start.  The dispatch hook runs on the
 			//! serve thread under the server's session lock as the first step
@@ -176,6 +180,10 @@ namespace RISE
 			SceneSnapshot        mScene;
 
 			std::atomic<bool>    mDetaching;
+			//! A harness request is being served (AcceptDispatch .. EndDispatch).
+			//! Only then do Stop/SwapScene_ cancel the shared agent render.
+			std::atomic<bool>    mDispatchInFlight;
+			std::uint64_t        mGeneration;     //!< bumped on every scene swap; guarded by mSceneMutex
 
 			// Host-thread state.
 			std::unique_ptr<AgentLoopbackHttpServer> mServer;

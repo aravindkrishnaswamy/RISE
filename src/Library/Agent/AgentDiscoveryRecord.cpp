@@ -58,9 +58,12 @@ namespace RISE
 				return gOwnerUidOverride >= 0 ? static_cast<uid_t>( gOwnerUidOverride ) : geteuid();
 			}
 
-			//! mkdir -p, each missing component created 0700.
-			bool MakeDirs( const std::string& dir, std::string& error )
+			//! mkdir -p, each missing component created 0700.  `createdLeaf` says
+			//! whether THIS call created `dir` itself (only then may the caller
+			//! tighten its mode; an existing directory is never chmod-ed).
+			bool MakeDirs( const std::string& dir, bool& createdLeaf, std::string& error )
 			{
+				createdLeaf = false;
 				std::string cur;
 				std::size_t pos = 0;
 				while( pos <= dir.size() ) {
@@ -70,9 +73,13 @@ namespace RISE
 					if( !cur.empty() ) {
 						struct stat st;
 						if( stat( cur.c_str(), &st ) != 0 ) {
-							if( mkdir( cur.c_str(), 0700 ) != 0 && errno != EEXIST ) {
-								error = "could not create " + cur + ": " + std::strerror( errno );
-								return false;
+							if( mkdir( cur.c_str(), 0700 ) != 0 ) {
+								if( errno != EEXIST ) {
+									error = "could not create " + cur + ": " + std::strerror( errno );
+									return false;
+								}
+							} else if( end == dir.size() ) {
+								createdLeaf = true;
 							}
 						} else if( !S_ISDIR( st.st_mode ) ) {
 							error = cur + " exists and is not a directory";
@@ -144,6 +151,7 @@ namespace RISE
 			o.set( "mode", JsonValue::MakeString( r.mode ) );
 			o.set( "scene", JsonValue::MakeString( r.scene ) );
 			o.set( "appVersion", JsonValue::MakeString( r.appVersion ) );
+			o.set( "generation", JsonValue::MakeString( std::to_string( static_cast<unsigned long long>( r.generation ) ) ) );
 			return JsonSerialize( o ) + "\n";
 		}
 
@@ -165,6 +173,7 @@ namespace RISE
 			r.mode = v.get( "mode" ).asString();
 			r.scene = v.get( "scene" ).asString();
 			r.appVersion = v.get( "appVersion" ).asString();
+			if( !ParseU64( v.get( "generation" ).asString(), r.generation ) ) { error = "bad generation"; return false; }
 			out = r;
 			return true;
 		}
@@ -209,26 +218,35 @@ namespace RISE
 			if( S_ISLNK( st.st_mode ) ) { why = dir + " is a symlink"; return false; }
 			if( !S_ISDIR( st.st_mode ) ) { why = dir + " is not a directory"; return false; }
 			if( st.st_uid != ExpectedOwnerUid() ) { why = dir + " is not owned by the current user"; return false; }
-			if( st.st_mode & ( S_IWGRP | S_IWOTH ) ) { why = dir + " is group- or world-writable"; return false; }
+			if( st.st_mode & 077 ) { why = dir + " is not private (group/other permission bits set; it must be 0700)"; return false; }
 			return true;
 		}
 
 		bool WriteDiscoveryRecord( const std::string& dir, const AgentDiscoveryRecord& r, std::string& error )
 		{
 			if( dir.empty() ) { error = "no harness record directory (HOME unset?)"; return false; }
-			if( !MakeDirs( dir, error ) ) return false;
+			bool createdLeaf = false;
+			if( !MakeDirs( dir, createdLeaf, error ) ) return false;
 
-			// The final directory must be ours; tighten it to 0700 (the token
-			// file inside is 0600 regardless, but its name and existence are
-			// nobody else's business either).
+			// The final directory must be ours and private.  Only a directory
+			// this call created is tightened (umask may have loosened it); an
+			// existing one that is not already 0700 -- e.g. RISE_HARNESS_DIR=$HOME
+			// -- is refused, never chmod-ed behind the user's back.
 			{
 				struct stat st;
 				if( lstat( dir.c_str(), &st ) != 0 ) { error = dir + ": " + std::strerror( errno ); return false; }
 				if( S_ISLNK( st.st_mode ) || !S_ISDIR( st.st_mode ) ) { error = dir + " is not a real directory"; return false; }
 				if( st.st_uid != ExpectedOwnerUid() ) { error = dir + " is not owned by the current user"; return false; }
-				if( ( st.st_mode & 0777 ) != 0700 && chmod( dir.c_str(), 0700 ) != 0 ) {
-					error = "could not make " + dir + " private: " + std::strerror( errno );
-					return false;
+				if( ( st.st_mode & 0777 ) != 0700 ) {
+					if( !createdLeaf ) {
+						error = dir + " is not private (it must be 0700 and is not RISE's to change); "
+						        "choose another directory or fix its permissions";
+						return false;
+					}
+					if( chmod( dir.c_str(), 0700 ) != 0 ) {
+						error = "could not make " + dir + " private: " + std::strerror( errno );
+						return false;
+					}
 				}
 			}
 
@@ -289,6 +307,8 @@ namespace RISE
 				why = path + " is not mode 0600";
 				return DiscoveryReadResult::Insecure;
 			}
+			const dev_t fileDev = st.st_dev;
+			const ino_t fileIno = st.st_ino;
 			std::string text;
 			const bool readOk = ReadAllFd( fd, text );
 			close( fd );
@@ -311,7 +331,12 @@ namespace RISE
 			// A stamp of 0 would mean "any process with this pid" to
 			// ProcessAlive: never trust that.
 			if( r.startStamp == 0 || !RISE::Simulation::ProcessAlive( r.pid, r.startStamp ) ) {
-				unlink( path.c_str() );
+				// Delete only the file we judged: a recycled pid may have just
+				// renamed a FRESH record over this name.
+				struct stat now;
+				if( lstat( path.c_str(), &now ) == 0 && now.st_dev == fileDev && now.st_ino == fileIno ) {
+					unlink( path.c_str() );
+				}
 				why = path + ": stale (process gone or pid recycled); removed";
 				return DiscoveryReadResult::Stale;
 			}

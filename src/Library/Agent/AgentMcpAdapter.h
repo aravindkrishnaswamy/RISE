@@ -168,6 +168,11 @@ namespace RISE
 			//! (<= kMcpMaxInstructionsBytes).  Exposed for tests.
 			static std::string InstructionsFor( McpSessionClass cls );
 
+			//! Doc 92 S8: the `instructions` the `rise mcp` proxy answers while
+			//! no RISE window is reachable -- posture-neutral, because the
+			//! window it later attaches to decides (Review in S8).
+			static std::string WaitingProxyInstructions();
+
 			//! Doc 92 S6: true iff `v` is an MCP protocol version this server
 			//! speaks (the HTTP transport 400s an unsupported MCP-Protocol-Version).
 			static bool SupportsProtocolVersion( const std::string& v );

@@ -78,6 +78,10 @@ namespace RISE
 			//! re-initialize.  It keeps a DropAllSessions caller's wait down to
 			//! the ONE call already in flight.
 			virtual bool AcceptDispatch() { return true; }
+
+			//! Doc 92 S8: paired with every AcceptDispatch that returned true,
+			//! once the request is finished (response sent or refused).
+			virtual void EndDispatch() {}
 		};
 
 		//! Loopback-only HTTP/1.1 server fronting one borrowed AgentMcpAdapter.
@@ -114,6 +118,26 @@ namespace RISE
 			//! in a private directory).  Immutable after construction, so any
 			//! thread may read it.  Never log or echo.
 			const std::string& Token() const { return mBearerToken; }
+
+			//! Doc 92 S8: mutual proof of the token without sending it.  A client
+			//! may authenticate with `Authorization: RISE-HMAC nonce=<hex>,
+			//! mac=<ClientMac(token, nonce)>` (nonce 32..128 lowercase hex chars,
+			//! fresh per request) instead of `Bearer <token>`; every response to
+			//! such a request then carries `X-RISE-Proof: <ServerProof(token,
+			//! nonce, body)>`.  A process squatting the port learns neither the
+			//! token nor a way to forge the proof, and the `rise mcp` proxy
+			//! rejects any response without a valid one.
+			static constexpr const char* kProofHeader = "X-RISE-Proof";
+			static std::string HmacSha256Hex( const std::string& key, const std::string& message );
+			static std::string ClientMac( const std::string& token, const std::string& nonce );
+			static std::string ServerProof( const std::string& token, const std::string& nonce,
+			                                const std::string& responseBody );
+			//! `bytes` CSPRNG bytes as lowercase hex.
+			static std::string RandomHex( std::size_t bytes );
+			static bool ParseHmacAuthorization( const std::string& value, std::string& nonce, std::string& mac );
+			//! Constant-time check of a response's X-RISE-Proof.
+			static bool VerifyServerProof( const std::string& token, const std::string& nonce,
+			                               const std::string& responseBody, const std::string& proof );
 
 			//! Test seam exposing the TU-private constant-time string comparison.
 			static bool ForTest_ConstantTimeEquals( const std::string& a, const std::string& b );
@@ -235,6 +259,9 @@ namespace RISE
 			Session* CreateSession( const std::string& clientName );
 			int RateLimitMaxCalls() const;
 			std::chrono::steady_clock::time_point MakeResponseWriteDeadline() const;
+			//! Doc 92 S8: SendAll, adding X-RISE-Proof when the request used RISE-HMAC.
+			bool SendWithProof_( SOCKET client, const std::string& response );
+			std::string mProofNonce;   //!< this connection's RISE-HMAC nonce ("" = Bearer); serve thread only
 			bool CheckAndConsumeMutatingRateLimit();
 		};
 	}

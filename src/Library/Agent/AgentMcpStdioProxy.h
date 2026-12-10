@@ -19,19 +19,32 @@
 //      request re-resolves; a tool call that still finds nothing returns
 //      isError "Open RISE, then Settings -> Harness access."
 //
-//      Safe recovery.  The proxy tracks (pid, startStamp, scene, session
-//      id).  When a forwarded call fails before it ran (connection refused,
-//      401, 404, 503), or a mutating call finds that the record's
-//      (pid, startStamp, scene) changed, the proxy re-reads the records and
-//      replays ONLY `initialize` (+ notifications/initialized).  Then:
+//      Target validation.  Before EVERY forwarded call the proxy re-reads
+//      its record and requires the same (pid, startStamp, scene, generation,
+//      port, token); a missing, stale or changed record means re-attaching
+//      (preferring the same pid while it is live).  Requests authenticate
+//      with `RISE-HMAC` (the token is never sent) and every response must
+//      carry a valid X-RISE-Proof, so a process squatting the port after
+//      RISE stopped gets neither the token nor the harness.
+//
+//      Safe recovery.  When a forwarded call fails before it ran (connection
+//      refused, 401, 404), the proxy re-reads the records and replays ONLY
+//      `initialize` (+ notifications/initialized).  A 503 ("switching
+//      scenes") is retried with a short bounded backoff first.  Any
+//      re-attach after an earlier attach -- whatever caused it, and whether
+//      a read or a write noticed -- sets RESET PENDING:
+//        * while it is set, every mutating call returns isError "the RISE
+//          session was reset (scene <name>); call read_document before
+//          editing" WITHOUT being sent; only a successful read_document
+//          clears it;
 //        * a read-safe call (AgentRpcVerbIsReadSafe, or any non-tools/call
-//          request) is retried once;
-//        * a mutating call is NEVER replayed -- it returns isError "the
-//          RISE session was reset (scene <name>); call read_document
-//          before editing";
+//          request) that failed before it ran is retried once;
 //        * a mutating call that was sent but whose response was lost
 //          returns isError "outcome unknown; call read_document" (it may
 //          or may not have applied).  A lost read-safe response is retried.
+//      The upstream session is DELETEd on detach, on a repeated initialize
+//      and on stdin EOF (Close), so it does not hold one of the endpoint's
+//      four session slots.
 //
 //      Tool-set changes.  The proxy advertises `tools.listChanged` and,
 //      after any (re)attach, compares the upstream tools/list with the one
@@ -97,26 +110,41 @@ namespace RISE
 		{
 		public:
 			explicit AgentMcpStdioProxy( const McpSubcommandOptions& options );
+			//! Close()s.
 			~AgentMcpStdioProxy();
 
 			std::vector<std::string> HandleLine( const std::string& line );
+
+			//! stdin EOF: DELETE the upstream session (best effort) and detach.
+			void Close();
 
 			//! stderr-bound notes (target choice, ignored records).  Drained by
 			//! the caller after each HandleLine.
 			std::string TakeNotes();
 
 			bool IsAttached() const { return mAttached; }
+			bool ResetPending() const { return mResetPending; }
 			const AgentDiscoveryRecord& Target() const { return mTarget; }
 			const std::string& SessionId() const { return mSessionId; }
 
 			//! Socket receive timeout for one forwarded call (default 120 s).
 			void SetCallTimeoutMs( int ms ) { mCallTimeoutMs = ms; }
+			//! First 503 ("switching scenes") backoff step; doubles, 3 tries.
+			void SetBusyBackoffMs( int ms ) { mBusyBackoffMs = ms; }
 
 			//! Message texts (tests match on these).
 			static const char* const kNoWindowMessage;
+			static const char* const kBusyMessage;
+			static const char* const kNotAuthenticMessage;
 
 		private:
-			enum class SendOutcome { Ok, NotDelivered, Lost };
+			enum class SendOutcome
+			{
+				Ok,             //!< a complete response that proved itself (or a 401)
+				NotDelivered,   //!< never reached a server that could have run it
+				Lost,           //!< sent in full; no complete response came back
+				NotAuthentic    //!< a response without a valid X-RISE-Proof: not RISE
+			};
 			struct HttpResult
 			{
 				SendOutcome outcome = SendOutcome::NotDelivered;
@@ -125,11 +153,20 @@ namespace RISE
 				std::string body;
 			};
 
-			bool ResolveTarget_( AgentDiscoveryRecord& out );
+			//! Live records after --pid/--match; `preferPid` wins while it is live.
+			bool ResolveTarget_( AgentDiscoveryRecord& out, std::uint64_t preferPid );
+			//! Replays initialize (+ notifications/initialized) on `rec`.  A
+			//! successful attach after an earlier one sets mResetPending.
 			bool Attach_( const AgentDiscoveryRecord& rec, JsonValue* initResultOut );
+			bool Reattach_( std::vector<std::string>& out );
+			//! DELETEs the upstream session (best effort) and forgets it.
 			void Detach_();
+			//! True when mTarget's record file still names exactly this target
+			//! (pid, startStamp, scene, generation, port, token).
+			bool TargetStillCurrent_();
 			HttpResult Post_( const std::string& body, bool withSession );
-			bool TargetIdentityChanged_();
+			HttpResult Request_( const std::string& method, const std::string& body, bool withSession,
+			                     bool verifyProof, int timeoutMs );
 			std::string FetchUpstreamToolsDigest_();
 			void MaybeNotifyListChanged_( std::vector<std::string>& out );
 			std::string SceneLabel_() const;
@@ -141,6 +178,12 @@ namespace RISE
 			bool                                mSawInitializedNote;
 
 			bool                                mAttached;
+			bool                                mEverAttached;     //!< since the client's initialize
+			//! A re-attach replaced the session (or the process, scene or
+			//! generation changed) since the client last read the document:
+			//! every mutating call returns the reset error until a successful
+			//! read_document.
+			bool                                mResetPending;
 			AgentDiscoveryRecord                mTarget;
 			std::string                         mSessionId;
 			std::string                         mProtocolVersion;
@@ -149,6 +192,7 @@ namespace RISE
 			std::string                         mToolsDigest;      //!< tools array the client last received
 
 			int                                 mCallTimeoutMs;
+			int                                 mBusyBackoffMs;
 			std::string                         mNotes;
 			std::string                         mLastNote;
 		};

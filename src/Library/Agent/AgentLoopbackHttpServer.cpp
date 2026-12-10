@@ -12,6 +12,7 @@
 #include "AgentSession.h"      // Doc 92 S6: SetSessionLabel on a per-client session
 #include "Json.h"          // Secure-MCP slice 6: mutating-verb rate-limit detection peeks at {method,params.name}
 #include "../Interfaces/ILog.h"
+#include "../Utilities/RISECBOR64.h"   // Doc 92 S8: SHA256Accumulator for the RISE-HMAC scheme
 
 #include <cctype>
 #include <cerrno>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 #ifdef WIN32
 	#include <winsock.h>
@@ -761,6 +763,114 @@ namespace
 	}
 }
 
+namespace
+{
+	bool IsLowerHex( const std::string& s )
+	{
+		for( char c : s ) {
+			if( !( ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'f' ) ) ) return false;
+		}
+		return true;
+	}
+
+	std::vector<unsigned char> HexDecode( const std::string& hex )
+	{
+		std::vector<unsigned char> out;
+		for( std::size_t i = 0; i + 1 < hex.size(); i += 2 ) {
+			auto nib = []( char c ) -> unsigned char {
+				return static_cast<unsigned char>( c <= '9' ? c - '0' : c - 'a' + 10 );
+			};
+			out.push_back( static_cast<unsigned char>( ( nib( hex[i] ) << 4 ) | nib( hex[i + 1] ) ) );
+		}
+		return out;
+	}
+
+	std::string Sha256HexOf( const std::string& data )
+	{
+		RISE::RISECBOR64::SHA256Accumulator acc;
+		acc.Update( reinterpret_cast<const unsigned char*>( data.data() ), data.size() );
+		return acc.FinalHex();
+	}
+}
+
+std::string AgentLoopbackHttpServer::HmacSha256Hex( const std::string& key, const std::string& message )
+{
+	// RFC 2104 over SHA-256 (block 64 bytes).
+	std::string k = key;
+	if( k.size() > 64 ) {
+		const std::vector<unsigned char> d = HexDecode( Sha256HexOf( k ) );
+		k.assign( d.begin(), d.end() );
+	}
+	k.resize( 64, '\0' );
+	std::string ipad( 64, '\0' ), opad( 64, '\0' );
+	for( std::size_t i = 0; i < 64; ++i ) {
+		ipad[i] = static_cast<char>( static_cast<unsigned char>( k[i] ) ^ 0x36 );
+		opad[i] = static_cast<char>( static_cast<unsigned char>( k[i] ) ^ 0x5c );
+	}
+	const std::vector<unsigned char> inner = HexDecode( Sha256HexOf( ipad + message ) );
+	return Sha256HexOf( opad + std::string( inner.begin(), inner.end() ) );
+}
+
+std::string AgentLoopbackHttpServer::ClientMac( const std::string& token, const std::string& nonce )
+{
+	return HmacSha256Hex( token, "rise-client\n" + nonce );
+}
+
+std::string AgentLoopbackHttpServer::ServerProof( const std::string& token, const std::string& nonce,
+                                                  const std::string& responseBody )
+{
+	return HmacSha256Hex( token, "rise-server\n" + nonce + "\n" + Sha256HexOf( responseBody ) );
+}
+
+std::string AgentLoopbackHttpServer::RandomHex( std::size_t bytes )
+{
+	std::vector<unsigned char> raw( bytes ? bytes : 1 );
+	FillCryptoRandom( raw.data(), raw.size() );
+	return HexEncode( raw.data(), raw.size() );
+}
+
+bool AgentLoopbackHttpServer::VerifyServerProof( const std::string& token, const std::string& nonce,
+                                                 const std::string& responseBody, const std::string& proof )
+{
+	return ConstantTimeEquals( proof, ServerProof( token, nonce, responseBody ) );
+}
+
+bool AgentLoopbackHttpServer::ParseHmacAuthorization( const std::string& value, std::string& nonce, std::string& mac )
+{
+	const std::string kScheme = "RISE-HMAC ";
+	if( value.size() <= kScheme.size() || !EqualsIgnoreCase( value.substr( 0, kScheme.size() ), kScheme ) ) return false;
+	nonce.clear();
+	mac.clear();
+	std::string rest = value.substr( kScheme.size() );
+	std::size_t pos = 0;
+	while( pos < rest.size() ) {
+		std::size_t comma = rest.find( ',', pos );
+		if( comma == std::string::npos ) comma = rest.size();
+		std::string item = rest.substr( pos, comma - pos );
+		const std::size_t a = item.find_first_not_of( " \t" );
+		const std::size_t b = item.find_last_not_of( " \t" );
+		item = ( a == std::string::npos ) ? std::string() : item.substr( a, b - a + 1 );
+		if( item.compare( 0, 6, "nonce=" ) == 0 ) nonce = item.substr( 6 );
+		else if( item.compare( 0, 4, "mac=" ) == 0 ) mac = item.substr( 4 );
+		pos = comma + 1;
+	}
+	return nonce.size() >= 32 && nonce.size() <= 128 && IsLowerHex( nonce ) && mac.size() == 64 && IsLowerHex( mac );
+}
+
+bool AgentLoopbackHttpServer::SendWithProof_( SOCKET client, const std::string& response )
+{
+	if( mProofNonce.empty() ) return SendAll( client, response, MakeResponseWriteDeadline() );
+	const std::size_t headEnd = response.find( "\r\n\r\n" );
+	const std::size_t statusEnd = response.find( "\r\n" );
+	if( headEnd == std::string::npos || statusEnd == std::string::npos ) {
+		return SendAll( client, response, MakeResponseWriteDeadline() );
+	}
+	std::string out = response;
+	out.insert( statusEnd + 2, std::string( kProofHeader ) + ": " +
+		ServerProof( mBearerToken, mProofNonce, response.substr( headEnd + 4 ) ) + "\r\n" );
+	return SendAll( client, out, MakeResponseWriteDeadline() );
+}
+
 bool AgentLoopbackHttpServer::ForTest_ConstantTimeEquals( const std::string& a, const std::string& b )
 {
 	return ConstantTimeEquals( a, b );
@@ -1433,7 +1543,17 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	{
 		std::string authValue;
 		bool authOk = false;
+		mProofNonce.clear();
 		if( FindHeader( head, "Authorization", authValue ) ) {
+			// Doc 92 S8: `RISE-HMAC nonce=<hex>, mac=<hex>` proves knowledge of
+			// the token without sending it (the `rise mcp` proxy); the response
+			// then carries X-RISE-Proof so the proxy can tell this server from
+			// a process squatting the port.
+			std::string nonce, mac;
+			if( ParseHmacAuthorization( authValue, nonce, mac ) ) {
+				authOk = ConstantTimeEquals( mac, ClientMac( mBearerToken, nonce ) );
+				if( authOk ) mProofNonce = nonce;
+			}
 			const std::string kSchemePrefix = "Bearer ";
 			if( authValue.size() > kSchemePrefix.size() &&
 			    EqualsIgnoreCase( authValue.substr( 0, kSchemePrefix.size() ), kSchemePrefix ) ) {
@@ -1466,14 +1586,14 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 
 	if( !isPost && !isDelete ) {
 		const std::string resp = PlainError( "405 Method Not Allowed", "only POST is served" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 405, head.size(), resp.size() );
 		return;
 	}
 
 	if( path != mPath ) {
 		const std::string resp = PlainError( "404 Not Found", "unknown path" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 404, head.size(), resp.size() );
 		return;
 	}
@@ -1502,7 +1622,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			resp = PlainError( "404 Not Found", "unknown or expired Mcp-Session-Id" );
 			status = 404;
 		}
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, status, head.size(), resp.size() );
 		return;
 	}
@@ -1515,7 +1635,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		if( FindHeader( head, "MCP-Protocol-Version", protoValue ) &&
 		    !AgentMcpAdapter::SupportsProtocolVersion( protoValue ) ) {
 			const std::string resp = PlainError( "400 Bad Request", "unsupported MCP-Protocol-Version" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 400, head.size(), resp.size() );
 			return;
 		}
@@ -1523,13 +1643,13 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 
 	if( contentLength == -1 ) {
 		const std::string resp = PlainError( "400 Bad Request", "missing Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
 	if( contentLength == -2 ) {
 		const std::string resp = PlainError( "400 Bad Request", "malformed Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
@@ -1539,7 +1659,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		// pre-validated to be digits-only) -- kept as defense in depth
 		// rather than trusting the parse implicitly.
 		const std::string resp = PlainError( "400 Bad Request", "invalid Content-Length" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 400, head.size(), resp.size() );
 		return;
 	}
@@ -1551,7 +1671,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 		// for it or exhaust memory -- see AgentLoopbackHttpTest.cpp's
 		// oversized-body case.
 		const std::string resp = PlainError( "413 Payload Too Large", "Content-Length exceeds the server cap" );
-		SendAll( client, resp, MakeResponseWriteDeadline() );
+		SendWithProof_( client, resp );
 		LogRequest( method, path, 413, head.size(), resp.size() );
 		return;
 	}
@@ -1573,7 +1693,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			// (a slow-loris drip can just as easily target the body as the
 			// headers).
 			const std::string resp = PlainError( "408 Request Timeout", "request exceeded the server's total read deadline" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 408, head.size() + body.size(), resp.size() );
 			return;
 		}
@@ -1583,7 +1703,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			// rejection, no hang (bounded by the per-recv socket
 			// timeout set in Serve()), no crash.
 			const std::string resp = PlainError( "400 Bad Request", "truncated request body" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 400, head.size() + need, resp.size() );
 			return;
 		}
@@ -1594,15 +1714,22 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	// everything else must present a live Mcp-Session-Id. ----
 	AgentMcpAdapter* adapter = mAdapter;
 	std::string extraHeaders;
+	// Doc 92 S8: EndDispatch for every accepted request, on every path out.
+	struct EndDispatchGuard
+	{
+		IMcpSessionHost* host = nullptr;
+		~EndDispatchGuard() { if( host ) host->EndDispatch(); }
+	} endDispatch;
 	if( mHost ) {
 		sessLock.lock();   // held to the end of the dispatch (released before the send)
 		if( !mHost->AcceptDispatch() ) {
 			sessLock.unlock();
 			const std::string resp = PlainError( "503 Service Unavailable", "RISE is switching scenes; re-initialize" );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 503, head.size() + need, resp.size() );
 			return;
 		}
+		endDispatch.host = mHost;
 		bool isInitialize = false;
 		std::string clientName;
 		{
@@ -1625,7 +1752,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			if( !sess ) {
 				sessLock.unlock();
 				const std::string resp = PlainError( "503 Service Unavailable", "could not create a session" );
-				SendAll( client, resp, MakeResponseWriteDeadline() );
+				SendWithProof_( client, resp );
 				LogRequest( method, path, 503, head.size() + need, resp.size() );
 				return;
 			}
@@ -1635,7 +1762,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			if( !FindHeader( head, "Mcp-Session-Id", sid ) || sid.empty() ) {
 				sessLock.unlock();
 				const std::string resp = PlainError( "400 Bad Request", "missing Mcp-Session-Id (send initialize first)" );
-				SendAll( client, resp, MakeResponseWriteDeadline() );
+				SendWithProof_( client, resp );
 				LogRequest( method, path, 400, head.size() + need, resp.size() );
 				return;
 			}
@@ -1643,7 +1770,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			if( !sess ) {
 				sessLock.unlock();
 				const std::string resp = PlainError( "404 Not Found", "unknown or expired Mcp-Session-Id (re-initialize)" );
-				SendAll( client, resp, MakeResponseWriteDeadline() );
+				SendWithProof_( client, resp );
 				LogRequest( method, path, 404, head.size() + need, resp.size() );
 				return;
 			}
@@ -1662,7 +1789,7 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 			if( sessLock.owns_lock() ) sessLock.unlock();
 			const std::string rpcErr = MakeRateLimitExceededError( body, rateLimitToolName, RateLimitMaxCalls() );
 			const std::string resp = BuildHttpResponse( "200 OK", "application/json", rpcErr );
-			SendAll( client, resp, MakeResponseWriteDeadline() );
+			SendWithProof_( client, resp );
 			LogRequest( method, path, 200, head.size() + need, resp.size() );
 			return;
 		}
@@ -1677,11 +1804,11 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	// notification is answered 202 Accepted with NO body.
 	if( adapterResponse.empty() ) {
 		const std::string accepted = BuildHttpResponse( "202 Accepted", "application/json", std::string(), extraHeaders );
-		SendAll( client, accepted, MakeResponseWriteDeadline() );
+		SendWithProof_( client, accepted );
 		LogRequest( method, path, 202, head.size() + need, accepted.size() );
 		return;
 	}
 	const std::string httpResp = BuildHttpResponse( "200 OK", "application/json", adapterResponse, extraHeaders );
-	SendAll( client, httpResp, MakeResponseWriteDeadline() );
+	SendWithProof_( client, httpResp );
 	LogRequest( method, path, 200, head.size() + need, httpResp.size() );
 }
