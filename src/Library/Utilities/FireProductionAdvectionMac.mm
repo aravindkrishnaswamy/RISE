@@ -7889,19 +7889,31 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 		{
 			return (14u+static_cast<std::size_t>(nodes)*8u)*4u*sizeof(float);
 		}
+		//! The process's shared EOS prefix tables: a small LRU keyed by everything that
+		//! determines a table (node count, device, the EOS thermochemistry words, the
+		//! temperature bounds), so concurrent solvers -- certified and fast, or two
+		//! certified fuels in one group bake -- each keep their table instead of
+		//! rebuilding it on every step attempt.  Memory bound: at most
+		//! EOSPrefixTableCacheEntries tables and EOSPrefixTableCacheBytes bytes (two
+		//! certified tables, about 4.3 GB of private device memory) are retained;
+		//! beyond that the least recently used entry is released (an owner still
+		//! holding it keeps its own reference until it is done).  A third concurrent
+		//! certified solver with a distinct EOS key would rebuild its table per attempt.
 		struct EOSPrefixTableCache
 		{
 			struct Entry
 			{
 				id<MTLDevice> device=nil;id<MTLBuffer> table=nil;
 				std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
-				std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u;
+				std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u,nodes=0u;
+				std::uint64_t lastUse=0u;
 			};
 			std::mutex mutex;
-			//! One entry per node count, so a certified run (2^24-1 nodes) and a fast-mode
-			//! run (1023 nodes) in one process never share or evict each other's table.
-			std::map<std::uint32_t,Entry> entries;
+			std::vector<Entry> entries;
+			std::uint64_t clock=0u;
 		};
+		constexpr std::size_t EOSPrefixTableCacheEntries=4u;
+		constexpr std::size_t EOSPrefixTableCacheBytes=2u*EOSPrefixTableBytes(EOSPrefixTableNodes);
 		EOSPrefixTableCache& SharedEOSPrefixTableCache()
 		{
 			static EOSPrefixTableCache cache;return cache;
@@ -8338,11 +8350,12 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				std::memcpy(&minimumBits,&eosMetadata_.temperatureMinK,sizeof(minimumBits));
 				std::memcpy(&maximumBits,&eosMetadata_.temperatureMaxK,sizeof(maximumBits));
 				const std::uint32_t nodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
-				EOSPrefixTableCache::Entry& entry=cache.entries[nodes];
-				if(entry.table&&entry.device==context_.device&&entry.minimumTemperatureBits==minimumBits&&
-					entry.maximumTemperatureBits==maximumBits&&std::memcmp(entry.thermochemistry.data(),
-						eosThermoHost_.data(),sizeof(float)*eosThermoHost_.size())==0){
-					eosPrefixTable_=entry.table;return true;}
+				for(EOSPrefixTableCache::Entry& entry:cache.entries)
+					if(entry.table&&entry.nodes==nodes&&entry.device==context_.device&&
+						entry.minimumTemperatureBits==minimumBits&&entry.maximumTemperatureBits==maximumBits&&
+						std::memcmp(entry.thermochemistry.data(),eosThermoHost_.data(),
+							sizeof(float)*eosThermoHost_.size())==0){
+						entry.lastUse=++cache.clock;eosPrefixTable_=entry.table;return true;}
 				id<MTLBuffer> table=[context_.device newBufferWithLength:EOSPrefixTableBytes(nodes)
 					options:MTLResourceStorageModePrivate];
 				id<MTLBuffer> scratch=[context_.device newBufferWithLength:2u*sizeof(std::uint32_t)
@@ -8378,8 +8391,23 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				if([command status]!=MTLCommandBufferStatusCompleted){
 					if(error)*error=MetalError("projected-Heun EOS prefix table build failed",[command error]);
 					return false;}
+				EOSPrefixTableCache::Entry entry;
 				entry.device=context_.device;entry.table=table;entry.thermochemistry=eosThermoHost_;
 				entry.minimumTemperatureBits=minimumBits;entry.maximumTemperatureBits=maximumBits;
+				entry.nodes=nodes;entry.lastUse=++cache.clock;
+				cache.entries.push_back(entry);
+				// Release least recently used tables beyond the entry and byte bounds (never
+				// the one just built).
+				for(;;){
+					std::size_t bytes=0u;
+					for(const EOSPrefixTableCache::Entry& e:cache.entries)bytes+=EOSPrefixTableBytes(e.nodes);
+					if(cache.entries.size()<=EOSPrefixTableCacheEntries&&bytes<=EOSPrefixTableCacheBytes)break;
+					std::size_t oldest=cache.entries.size();
+					for(std::size_t i=0u;i+1u<cache.entries.size();++i)
+						if(oldest==cache.entries.size()||cache.entries[i].lastUse<cache.entries[oldest].lastUse)oldest=i;
+					if(oldest==cache.entries.size())break;
+					cache.entries.erase(cache.entries.begin()+static_cast<std::ptrdiff_t>(oldest));
+				}
 				eosPrefixTable_=table;return true;
 			}
 			std::vector<std::shared_ptr<unsigned char> > issuedTargetCapabilities_;
