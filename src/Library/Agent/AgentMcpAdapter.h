@@ -168,6 +168,20 @@ namespace RISE
 			//! (<= kMcpMaxInstructionsBytes).  Exposed for tests.
 			static std::string InstructionsFor( McpSessionClass cls );
 
+			//! Doc 92 S6: true iff `v` is an MCP protocol version this server
+			//! speaks (the HTTP transport 400s an unsupported MCP-Protocol-Version).
+			static bool SupportsProtocolVersion( const std::string& v );
+
+			//! Doc 92 S6: borrowed wrapped session (may be null) and the fixed class,
+			//! for the HTTP transport's per-client label and rate-limit sizing.
+			AgentSession* Session() { return mDispatcher->Session(); }
+			McpSessionClass SessionClass() const { return mSessionClass; }
+
+			//! Doc 92 S6: cap (ms) on blocking waits (render_wait, sim_wait).  The
+			//! constructor picks it from the class; the HTTP transport lowers it.
+			void SetWaitCapMs( unsigned int ms ) { mDispatcher->SetWaitCapMs( ms ); }
+			unsigned int WaitCapMs() const { return mDispatcher->WaitCapMs(); }
+
 		private:
 
 			AgentMcpAdapter( const AgentMcpAdapter& );             // deleted

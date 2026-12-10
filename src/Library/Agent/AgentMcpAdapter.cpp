@@ -3053,6 +3053,21 @@ namespace RISE
 			, mAutonomy( autonomy )
 			, mSessionClass( sessionClass )
 		{
+			// Doc 92 S6: stdio (Headless) keeps a 25 s wait cap, the GUI-hosted
+			// classes (served over the serial HTTP loop) 5 s, InProcess the
+			// historic 60 s.  The HTTP transport additionally lowers any adapter
+			// it fronts to its own cap.
+			switch( sessionClass ) {
+				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
+				case McpSessionClass::GuiReview:
+				case McpSessionClass::GuiFull:   mDispatcher->SetWaitCapMs( 5000 );  break;
+				default: break;
+			}
+		}
+
+		bool AgentMcpAdapter::SupportsProtocolVersion( const std::string& v )
+		{
+			return IsSupportedProtocolVersion( v );
 		}
 
 		std::string AgentMcpAdapter::InstructionsFor( McpSessionClass cls )

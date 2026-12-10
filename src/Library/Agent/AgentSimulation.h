@@ -52,12 +52,14 @@ namespace RISE
 
 		//! Runs a sim_* verb.  `controller` is the session's live controller,
 		//! or null (headless).  False with `errorCode` (a JSON-RPC code) and
-		//! `errorMessage` for malformed params; a refusal the caller can act on
+		//! `errorMessage` for malformed params; `waitCapMs` bounds sim_wait's
+		//! timeoutMs (doc 92 S6: the transport's cap); a refusal the caller can act on
 		//! (save first, unknown simulation, nothing to resume) is a SUCCESS
 		//! result with ok:false and a message, like render's ok:false.
 		bool HandleAgentSimulationVerb( const std::string& method, const JsonValue& params,
 			IJobPriv& job, SceneEditController* controller,
-			JsonValue& result, int& errorCode, std::string& errorMessage );
+			JsonValue& result, int& errorCode, std::string& errorMessage,
+			unsigned int waitCapMs = 60000 );
 
 		//! What a session tells the bake manager about its document: the
 		//! Job's scene file, unsaved changes (the serialized Document against

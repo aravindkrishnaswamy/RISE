@@ -152,12 +152,22 @@ namespace RISE
 			//! the wrapped session's AgentAuthority (Owner vs. External).
 			void SetAutonomy( AgentAutonomy autonomy ) { mAutonomy = autonomy; }
 
+			//! Doc 92 S6: upper bound (ms) a blocking wait verb (render_wait,
+			//! sim_wait) may be asked to block.  Default kDefaultWaitCapMs (60 s, the
+			//! historic bound); the transport lowers it (HTTP 5 s: the loop is
+			//! serial, so a long wait starves every other client).  Never
+			//! RPC-reachable.
+			static const unsigned int kDefaultWaitCapMs = 60000;
+			void SetWaitCapMs( unsigned int ms ) { mWaitCapMs = ms; }
+			unsigned int WaitCapMs() const { return mWaitCapMs; }
+
 		private:
 			AgentRpcDispatcher( const AgentRpcDispatcher& );             // deleted
 			AgentRpcDispatcher& operator=( const AgentRpcDispatcher& );  // deleted
 
 			std::unique_ptr<AgentSession> mSession;
 			AgentAutonomy                  mAutonomy;
+			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
 		};
 	}
 }

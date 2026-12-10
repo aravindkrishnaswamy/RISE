@@ -5729,7 +5729,7 @@ namespace RISE
 					int simCode = 0;
 					std::string simError;
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
-					                                simResult, simCode, simError ) )
+					                                simResult, simCode, simError, mWaitCapMs ) )
 						return MakeError( idValue, simCode, simError );
 					return MakeSuccess( idValue, simResult );
 				}
@@ -5772,7 +5772,7 @@ namespace RISE
 				// render_wait {renderJobId, timeoutMs?} ->
 				//   {completed,found,active,result?}
 				//   Model-B F2 slice S2a: block up to timeoutMs (default 5000,
-				//   clamped [0,60000]) for the render job to complete.
+				//   clamped [0,mWaitCapMs]: 60000 unless the transport lowered it, doc 92 S6) for the render job to complete.
 				//   `completed`=true iff it was observed to finish (or was
 				//   already finished) within the timeout; false on timeout or
 				//   an unrecognized id.
@@ -5811,9 +5811,9 @@ namespace RISE
 						return MakeError( idValue, kInvalidParams, "Invalid params: 'renderJobId' must be a finite, non-negative number" );
 					const std::uint64_t jobId = static_cast<std::uint64_t>( rv );
 
-					unsigned int timeoutMs = 5000;
+					unsigned int timeoutMs = mWaitCapMs < 5000u ? mWaitCapMs : 5000u;
 					std::string toErr;
-					const int toPresent = ParseClampedUInt( params, "timeoutMs", 0, 60000, timeoutMs, toErr );
+					const int toPresent = ParseClampedUInt( params, "timeoutMs", 0, mWaitCapMs, timeoutMs, toErr );
 					if( toPresent < 0 ) return MakeError( idValue, kInvalidParams, toErr );
 
 					const bool completed = s->RenderWait( jobId, timeoutMs );

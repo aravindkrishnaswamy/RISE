@@ -271,6 +271,7 @@ struct HttpResponse
 	bool        ok = false;   // parsed a status line + got a body per Content-Length
 	int         status = 0;
 	std::string body;
+	std::string head;   // status line + header block (doc 92 S6: header assertions)
 };
 
 static HttpResponse ParseHttpResponse( const std::string& raw )
@@ -291,6 +292,7 @@ static HttpResponse ParseHttpResponse( const std::string& raw )
 	                                                          : statusLine.substr( sp1 + 1, sp2 - sp1 - 1 );
 	r.status = std::atoi( codeStr.c_str() );
 	r.body = body;
+	r.head = head;
 	r.ok = r.status != 0;
 	return r;
 }
@@ -308,6 +310,7 @@ struct ExtraHeaders
 	bool        hasAuthorization = false;
 	std::string origin;          // omitted unless hasOrigin
 	bool        hasOrigin = false;
+	std::string custom;          // raw extra header lines, each CRLF-terminated (doc 92 S6)
 };
 
 //! Round-trips ONE HTTP request over a fresh connection and returns the
@@ -329,6 +332,7 @@ static HttpResponse DoRequestEx( unsigned short port, const std::string& method,
 	req += "Host: " + extra.host + "\r\n";
 	if( extra.hasAuthorization ) req += "Authorization: " + extra.authorization + "\r\n";
 	if( extra.hasOrigin ) req += "Origin: " + extra.origin + "\r\n";
+	req += extra.custom;
 	req += "Content-Length: " + std::to_string( body.size() ) + "\r\n";
 	req += "\r\n";
 	req += body;
@@ -974,6 +978,256 @@ static void TestMutatingRateLimitAndTotalDeadline()
 
 	std::remove( scenePath.c_str() );
 	std::printf( "=== Secure-MCP slice 6: %d passed, %d failed (cumulative) ===\n", g_pass, g_fail );
+}
+
+
+//////////////////////////////////////////////////////////////////////
+// Doc 92 S6: HTTP transport fitness and per-client sessions.
+//////////////////////////////////////////////////////////////////////
+static std::int64_t g_s6Clock = 0;
+static std::int64_t S6Clock() { return g_s6Clock; }
+
+//! Case-insensitive header value lookup in a raw response head ("" if absent).
+static std::string S6Header( const std::string& head, const std::string& name )
+{
+	std::string lower = head;
+	for( char& c : lower ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+	std::string key = "\r\n" + name + ":";
+	for( char& c : key ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+	const std::size_t p = lower.find( key );
+	if( p == std::string::npos ) return std::string();
+	const std::size_t a = p + key.size();
+	const std::size_t e = head.find( "\r\n", a );
+	std::string v = head.substr( a, e == std::string::npos ? std::string::npos : e - a );
+	const std::size_t f = v.find_first_not_of( " \t" );
+	return f == std::string::npos ? std::string() : v.substr( f );
+}
+
+class S6Host : public IMcpSessionHost
+{
+public:
+	explicit S6Host( const std::string& scene, McpSessionClass cls = McpSessionClass::Headless )
+	: mScene( scene ), mClass( cls ) {}
+	std::unique_ptr<AgentMcpAdapter> CreateAdapter( const std::string& clientName ) override
+	{
+		mNames.push_back( clientName );
+		std::unique_ptr<AgentMcpAdapter> a( new AgentMcpAdapter(
+			AgentSession::LoadFromFile( mScene ), RISE::Agent::AgentAutonomy::Commit, mClass ) );
+		mCreated.push_back( a.get() );
+		return a;
+	}
+	void OnSessionClosed( const std::string& id ) override { mClosed.push_back( id ); }
+	McpSessionClass SessionClass() const override { return mClass; }
+	std::string mScene;
+	McpSessionClass mClass;
+	std::vector<std::string> mNames, mClosed;
+	std::vector<AgentMcpAdapter*> mCreated;   // raw; valid only while the session lives
+};
+
+static std::string S6InitBody( double id, const std::string& clientName )
+{
+	JsonValue params = JsonValue::MakeObject();
+	params.set( "protocolVersion", JsonValue::MakeString( "2025-06-18" ) );
+	params.set( "capabilities", JsonValue::MakeObject() );
+	JsonValue ci = JsonValue::MakeObject();
+	ci.set( "name", JsonValue::MakeString( clientName ) );
+	params.set( "clientInfo", ci );
+	return Req( id, "initialize", params );
+}
+
+static void TestHttpFitnessAndSessions()
+{
+	std::printf( "=== Doc 92 S6: HTTP transport fitness + per-client sessions ===\n" );
+	const std::string scenePath = WriteTemp( "rise_agent_http_s6_test.RISEscene", kScene );
+	Check( !scenePath.empty(), "S6: wrote the scene to a temp file" );
+
+	const std::string notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+
+	//------------------------------------------------------------------
+	// Sessionless server: 202 notification, version header, wait cap,
+	// no CORS headers, GET stays 405.
+	//------------------------------------------------------------------
+	{
+		AgentMcpAdapter adapter( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Commit );
+		Check( adapter.WaitCapMs() == 60000, "S6: an InProcess adapter keeps the historic 60 s wait cap" );
+		AgentLoopbackHttpServer server( &adapter, "/mcp" );
+		Check( adapter.WaitCapMs() == AgentLoopbackHttpServer::kHttpWaitCapMs,
+		       "S6: fronting an adapter over HTTP caps its waits at kHttpWaitCapMs (5 s)" );
+		Check( server.Bind( 0 ), "S6: sessionless Bind(0)" );
+		const unsigned short port = server.BoundPort();
+		ExtraHeaders ex; ex.hasAuthorization = true; ex.authorization = "Bearer " + server.ForTest_Token();
+		std::thread th( [&]() { server.Serve(); } );
+
+		HttpResponse n = DoRequestEx( port, "POST", "/mcp", notif, ex );
+		Check( n.ok && n.status == 202, "S6: a notification is answered 202 Accepted" );
+		Check( n.body.empty(), "S6: the 202 carries no body" );
+
+		HttpResponse i = DoRequestEx( port, "POST", "/mcp", ReqInitialize( 1 ), ex );
+		Check( i.status == 200, "S6: sessionless initialize is 200" );
+		Check( S6Header( i.head, "Mcp-Session-Id" ).empty(), "S6: a sessionless server mints no Mcp-Session-Id" );
+
+		ExtraHeaders bad = ex; bad.custom = "MCP-Protocol-Version: 1999-01-01\r\n";
+		HttpResponse b = DoRequestEx( port, "POST", "/mcp", Req( 2, "ping", JsonValue::MakeObject() ), bad );
+		Check( b.status == 400, "S6: an unsupported MCP-Protocol-Version is 400" );
+		ExtraHeaders good = ex; good.custom = "MCP-Protocol-Version: 2025-06-18\r\n";
+		HttpResponse g = DoRequestEx( port, "POST", "/mcp", Req( 3, "ping", JsonValue::MakeObject() ), good );
+		Check( g.status == 200, "S6: a supported MCP-Protocol-Version is 200" );
+
+		HttpResponse get = DoRequestEx( port, "GET", "/mcp", "", ex );
+		Check( get.status == 405, "S6: GET stays 405" );
+		HttpResponse del = DoRequestEx( port, "DELETE", "/mcp", "", ex );
+		Check( del.status == 405, "S6: DELETE is 405 on a sessionless server" );
+		ExtraHeaders origin = ex; origin.hasOrigin = true; origin.origin = "http://evil.example";
+		HttpResponse evil = DoRequestEx( port, "POST", "/mcp", ReqInitialize( 4 ), origin );
+		Check( evil.status == 403, "S6: a foreign Origin is still 403" );
+		HttpResponse noauth = DoRequestEx( port, "POST", "/mcp", ReqInitialize( 5 ), ExtraHeaders() );
+		Check( noauth.status == 401, "S6: no token is still 401" );
+		HttpResponse opt = DoRequestEx( port, "OPTIONS", "/mcp", "", ex );
+		Check( opt.status == 405, "S6: OPTIONS is not answered (405)" );
+		const HttpResponse* all[] = { &n, &i, &b, &g, &get, &del, &evil, &noauth, &opt };
+		bool noCors = true;
+		for( const HttpResponse* r : all ) {
+			std::string lower = r->head;
+			for( char& c : lower ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+			if( lower.find( "access-control-" ) != std::string::npos ) noCors = false;
+		}
+		Check( noCors, "S6: no Access-Control-* header on any response" );
+
+		server.Stop(); th.join();
+	}
+
+	//------------------------------------------------------------------
+	// Sessioned server.
+	//------------------------------------------------------------------
+	{
+		S6Host host( scenePath );
+		g_s6Clock = 1000;
+		AgentLoopbackHttpServer server( &host, "/mcp" );
+		server.ForTest_SetSessionClockFn( &S6Clock );
+		Check( server.Bind( 0 ), "S6: sessioned Bind(0)" );
+		const unsigned short port = server.BoundPort();
+		ExtraHeaders ex; ex.hasAuthorization = true; ex.authorization = "Bearer " + server.ForTest_Token();
+		std::thread th( [&]() { server.Serve(); } );
+
+		auto withSid = [&]( const std::string& sid ) { ExtraHeaders e = ex; e.custom = "Mcp-Session-Id: " + sid + "\r\n"; return e; };
+		const std::string ping = Req( 9, "ping", JsonValue::MakeObject() );
+
+		HttpResponse noSid = DoRequestEx( port, "POST", "/mcp", ping, ex );
+		Check( noSid.status == 400, "S6: a non-initialize request without Mcp-Session-Id is 400" );
+		HttpResponse bogus = DoRequestEx( port, "POST", "/mcp", ping, withSid( "deadbeef" ) );
+		Check( bogus.status == 404, "S6: an unknown Mcp-Session-Id is 404" );
+
+		HttpResponse a = DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "My Harness/<x>" ), ex );
+		const std::string sidA = S6Header( a.head, "Mcp-Session-Id" );
+		Check( a.status == 200 && sidA.size() == 32, "S6: initialize returns a 32-hex Mcp-Session-Id" );
+		HttpResponse b = DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, std::string( 40, 'z' ) ), ex );
+		const std::string sidB = S6Header( b.head, "Mcp-Session-Id" );
+		Check( !sidB.empty() && sidA != sidB, "S6: two clients get distinct session ids" );
+		Check( host.mCreated.size() == 2 && host.mNames[0] == "MyHarnessx" && host.mNames[1] == std::string( 32, 'z' ),
+		       "S6: clientInfo.name is reduced to [A-Za-z0-9._-] and capped at 32 chars" );
+		if( host.mCreated.size() == 2 && host.mCreated[0]->Session() && host.mCreated[1]->Session() ) {
+			Check( host.mCreated[0]->Session()->SessionLabel() == "harness:MyHarnessx#1" &&
+			       host.mCreated[1]->Session()->SessionLabel() == "harness:" + std::string( 32, 'z' ) + "#2",
+			       "S6: each session is labelled harness:<name>#k with a distinct k" );
+			Check( host.mCreated[0]->WaitCapMs() == AgentLoopbackHttpServer::kHttpWaitCapMs,
+			       "S6: per-client adapters are capped at the HTTP wait cap" );
+		} else Check( false, "S6: sessions carry AgentSessions" );
+
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) ).status == 200, "S6: a live session id serves requests" );
+		Check( DoRequestEx( port, "POST", "/mcp", notif, withSid( sidA ) ).status == 202, "S6: a notification inside a session is 202" );
+
+		// DELETE closes.
+		Check( DoRequestEx( port, "DELETE", "/mcp", "", withSid( sidB ) ).status == 200, "S6: DELETE closes a session (200)" );
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidB ) ).status == 404, "S6: a deleted session is 404" );
+		Check( host.mClosed.size() == 1, "S6: OnSessionClosed fired once for the DELETE" );
+		Check( DoRequestEx( port, "DELETE", "/mcp", "", withSid( sidB ) ).status == 404, "S6: deleting twice is 404" );
+		Check( DoRequestEx( port, "DELETE", "/mcp", "", ex ).status == 400, "S6: DELETE without an id is 400" );
+
+		// LRU eviction at the cap.
+		std::vector<std::string> sids;
+		for( int k = 0; k < 3; ++k )
+			sids.push_back( S6Header( DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "c" ), ex ).head, "Mcp-Session-Id" ) );
+		Check( server.SessionCount() == AgentLoopbackHttpServer::kMaxSessions, "S6: four live sessions" );
+		DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) );   // A is now most recent; sids[0] least
+		const std::string sidE = S6Header( DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "e" ), ex ).head, "Mcp-Session-Id" );
+		Check( !sidE.empty() && server.SessionCount() == AgentLoopbackHttpServer::kMaxSessions, "S6: a fifth session evicts, count stays at the cap" );
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sids[0] ) ).status == 404, "S6: the least-recently-used session was evicted" );
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) ).status == 200, "S6: a recently used session survives eviction" );
+
+		// Idle expiry (sidA was just used at the current fake time).
+		g_s6Clock += AgentLoopbackHttpServer::kSessionIdleExpiryMs - 1;
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidA ) ).status == 200, "S6: just under 30 minutes idle is still live" );
+		g_s6Clock += AgentLoopbackHttpServer::kSessionIdleExpiryMs;
+		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidE ) ).status == 404, "S6: 30 minutes idle expires the session" );
+
+		// Auth/Host/Origin still enforced in session mode.
+		ExtraHeaders origin = withSid( sidA ); origin.hasOrigin = true; origin.origin = "http://evil.example";
+		Check( DoRequestEx( port, "POST", "/mcp", ping, origin ).status == 403, "S6: Origin check still 403 with a session" );
+		ExtraHeaders badHost = withSid( sidA ); badHost.host = "evil.example";
+		Check( DoRequestEx( port, "POST", "/mcp", ping, badHost ).status == 403, "S6: Host check still 403 with a session" );
+		ExtraHeaders noTok; noTok.custom = "Mcp-Session-Id: " + sidA + "\r\n";
+		Check( DoRequestEx( port, "POST", "/mcp", ping, noTok ).status == 401, "S6: token check still 401 with a session" );
+		server.Stop(); th.join();
+	}
+	// Destroying the server closes every remaining session.
+	{
+		S6Host host( scenePath );
+		{
+			AgentLoopbackHttpServer server( &host, "/mcp" );
+			Check( server.Bind( 0 ), "S6: shutdown Bind(0)" );
+			ExtraHeaders ex; ex.hasAuthorization = true; ex.authorization = "Bearer " + server.ForTest_Token();
+			const unsigned short port = server.BoundPort();
+			std::thread th( [&]() { server.Serve(); } );
+			DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "a" ), ex );
+			DoRequestEx( port, "POST", "/mcp", S6InitBody( 1, "b" ), ex );
+			server.Stop(); th.join();
+		}
+		Check( host.mClosed.size() == 2, "S6: server shutdown closes every live session" );
+	}
+
+	//------------------------------------------------------------------
+	// Rate limit keyed on !read-safe, sized per class.
+	//------------------------------------------------------------------
+	{
+		struct Case { McpSessionClass cls; int cap; const char* what; };
+		const Case cases[] = { { McpSessionClass::Headless, AgentLoopbackHttpServer::kMutatingRateLimitMaxCalls, "default-sized" },
+		                       { McpSessionClass::GuiFull, AgentLoopbackHttpServer::kMutatingRateLimitMaxCallsFull, "full-sized" } };
+		for( const Case& c : cases ) {
+			AgentMcpAdapter adapter( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Read, c.cls );
+			AgentLoopbackHttpServer server( &adapter, "/mcp" );
+			Check( server.Bind( 0 ), "S6: rate Bind(0)" );
+			ExtraHeaders ex; ex.hasAuthorization = true; ex.authorization = "Bearer " + server.ForTest_Token();
+			const unsigned short port = server.BoundPort();
+			std::thread th( [&]() { server.Serve(); } );
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "simulation", JsonValue::MakeString( "x" ) );
+			auto isLimited = [&]( const std::string& verb, int id ) {
+				HttpResponse r = DoRequestEx( port, "POST", "/mcp", ReqToolCall( id, verb, args ), ex );
+				JsonValue env; std::string pe;
+				if( !JsonParse( r.body, env, pe ) || !env.has( "error" ) ) return false;
+				const JsonValue* code = env.get( "error" ).find( "code" );
+				return code && code->isNumber() && code->asNumber() == -32013.0;
+			};
+			// Alternate sim mutators the old hand list missed.
+			const char* verbs[] = { "sim_param_set", "sim_live_start", "sim_bake" };
+			bool underCapOk = true;
+			for( int i = 0; i < c.cap; ++i ) if( isLimited( verbs[i % 3], i + 1 ) ) { underCapOk = false; break; }
+			Check( underCapOk, std::string( "S6: " ) + c.what + ": the first cap sim_* mutator calls are not limited" );
+			Check( isLimited( "sim_param_set", 100000 ), std::string( "S6: " ) + c.what + ": sim_param_set past the cap IS rate-limited" );
+			Check( isLimited( "sim_live_start", 100001 ), std::string( "S6: " ) + c.what + ": sim_live_start past the cap IS rate-limited" );
+			Check( !isLimited( "sim_wait", 100002 ) && !isLimited( "render_wait", 100003 ) && !isLimited( "read_document", 100004 ),
+			       std::string( "S6: " ) + c.what + ": read-safe verbs stay unmetered in an exhausted window" );
+			server.Stop(); th.join();
+		}
+	}
+
+	// Class wait-cap defaults (stdio keeps 25 s; GUI classes are HTTP-only at 5 s).
+	{
+		AgentMcpAdapter h( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Read, McpSessionClass::Headless );
+		AgentMcpAdapter r( AgentSession::LoadFromFile( scenePath ), RISE::Agent::AgentAutonomy::Read, McpSessionClass::GuiReview );
+		Check( h.WaitCapMs() == 25000 && r.WaitCapMs() == 5000, "S6: Headless 25 s, GuiReview 5 s wait caps" );
+	}
+	std::remove( scenePath.c_str() );
 }
 
 int main()
@@ -1853,6 +2107,9 @@ int main()
 	// Secure-MCP slice 6: mutating-verb rate limit + total-request
 	// deadline -- self-contained (its own scene/server constructions).
 	TestMutatingRateLimitAndTotalDeadline();
+
+	// Doc 92 S6: 202 notifications, protocol-version header, sessions, per-class limits.
+	TestHttpFitnessAndSessions();
 
 	std::printf( "=== AgentLoopbackHttpTest: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

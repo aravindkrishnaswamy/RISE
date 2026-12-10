@@ -308,7 +308,8 @@ namespace RISE
 
 		bool HandleAgentSimulationVerb( const std::string& m, const JsonValue& params,
 			IJobPriv& job, SceneEditController* controller,
-			JsonValue& result, int& errorCode, std::string& errorMessage )
+			JsonValue& result, int& errorCode, std::string& errorMessage,
+			unsigned int waitCapMs )
 		{
 			errorCode = kInvalidParams;
 			result = JsonValue::MakeObject();
@@ -568,16 +569,16 @@ namespace RISE
 
 			//------------------------------------------------------------------
 			// sim_wait {jobId, timeoutMs?} -> {completed, found, job?}
-			//   timeoutMs default 5000, clamped [0,60000] (render_wait's bound).
+			//   timeoutMs default 5000, clamped [0,waitCapMs] (render_wait's bound; 60000 unless the transport lowered it, doc 92 S6).
 			//------------------------------------------------------------------
 			if( m == "sim_wait" ) {
 				std::uint64_t id = 0;
 				const int present = ParseJobId( params, id, errorMessage );
 				if( present < 0 ) return false;
 				if( !present ) { errorMessage = "Invalid params: 'jobId' (number) is required"; return false; }
-				double timeout = 5000;
+				double timeout = std::min( 5000.0, static_cast<double>( waitCapMs ) );
 				if( ParseNumber( params, "timeoutMs", timeout, errorMessage ) < 0 ) return false;
-				timeout = std::min( 60000.0, std::max( 0.0, timeout ) );
+				timeout = std::min( static_cast<double>( waitCapMs ), std::max( 0.0, timeout ) );
 				BakeJob j;
 				const bool completed = Bakes().Wait( id, static_cast<unsigned>( timeout ), j );
 				const bool found = Bakes().Job( id, j );

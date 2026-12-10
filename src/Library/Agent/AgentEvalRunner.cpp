@@ -7020,10 +7020,11 @@ namespace RISE
 								if( cp.has( "askUserBeforeMutation" ) && cp.get( "askUserBeforeMutation" ).isBool() &&
 								    cp.get( "askUserBeforeMutation" ).asBool() ) {
 									// DELIBERATE ASYMMETRY vs IsMutatingMcpToolCall
-									// (AgentLoopbackHttpServer.cpp), which lists these
-									// five PLUS `resolve_proposal` -- audited 2026-07-25,
-									// the two lists legitimately differ because they
-									// answer DIFFERENT questions:
+									// (AgentLoopbackHttpServer.cpp), which meters every
+									// verb that is NOT read-safe (doc 92 S6; it was a
+									// hand list of these five PLUS `resolve_proposal`
+									// when audited 2026-07-25) -- the two legitimately
+									// differ because they answer DIFFERENT questions:
 									//   * IsMutatingMcpToolCall answers "does this
 									//     inbound MCP request COMMIT a document change,
 									//     and must it therefore count against the
