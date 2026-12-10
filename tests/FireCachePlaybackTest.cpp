@@ -286,6 +286,8 @@ struct SolverCache {
 	std::string fidelity="predictive";     // the host's cache description
 	std::string version=Implementation::FireMethaneSolverVersion;
 	bool extraOutput=false;                // a second ("bed") output beside "volume"
+	bool volumeOutput=true;                // declare the "volume" output at all
+	std::string volumeType="grid.v1";      // the "volume" output's declared type
 	bool seal=true;
 	unsigned frames=2;                     // frames written of the two the template declares
 	float carbon=0.5f, steam=0.25f;
@@ -306,10 +308,10 @@ bool WriteSolverCache(const fs::path& directory,const SolverCache& spec,std::str
 	d.producer=Implementation::FireMethaneSolverId; d.producerVersion=spec.version;
 	d.firstIndex=map.firstFrameIndex; d.count=2; d.startTime=map.simulationTimeOrigin; d.interval=map.frameStepSeconds;
 	d.sceneOrigin=map.sceneTimeOrigin; d.timeScale=map.sceneToSimulationScale; d.hold=record.EndPolicy()=="hold";
-	Simulation::CacheOutput volume{"volume","grid.v1",{}};
+	Simulation::CacheOutput volume{"volume",spec.volumeType,{}};
 	for(const auto& c:record.Channels()) volume.channels.push_back({c.name,c.units,c.valueType});
 	if(spec.extraOutput) d.outputs.push_back({"bed","grid.v1",{{"temperature","K","float32"}}});
-	d.outputs.push_back(volume);
+	if(spec.volumeOutput) d.outputs.push_back(volume);
 	d.fidelity=spec.fidelity;
 	if(spec.fidelity=="predictive") d.evidence={std::string(64,'e')};
 	d.physicalRecords=envelope;
@@ -400,6 +402,19 @@ bool CheckSolverCacheFidelityCeiling(std::string& error)
 		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string&){
 			return loaded && f.Frames().front().sha256==std::string(64,'7');
 		},error)) return false;
+	// The medium's frames are the "volume" grid.v1 output: without it, or with another
+	// type, the description no longer matches the record.  (No frames are written.)
+	SolverCache noVolume=predictive; noVolume.volumeOutput=false; noVolume.extraOutput=true;
+	noVolume.frames=0; noVolume.seal=false;
+	if(!WithSolverCache(noVolume,"a solver cache without a volume output is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return !loaded && !f.IsValid() && Contains(why,"description differs from its physical record");
+		},error)) return false;
+	SolverCache wrongType=predictive; wrongType.volumeType="field.v1"; wrongType.frames=0; wrongType.seal=false;
+	if(!WithSolverCache(wrongType,"a solver cache whose volume output is not grid.v1 is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return !loaded && !f.IsValid() && Contains(why,"description differs from its physical record");
+		},error)) return false;
 	std::cout<<"Fire solver caches: host fidelity is the ceiling (predictive needs a qualified record and evidence; "
 		"preview downgrades), the volume output is found among others\n";
 	return true;
@@ -425,6 +440,24 @@ bool CheckSolverCachePredictivePreflight(std::string& error)
 			// Releasing the pin and qualifying again admits the new generation.
 			f.ReleasePredictiveGeneration();
 			return f.PreflightPredictive(why) && f.AcquirePlaybackSnapshot(4,playback,why);
+		},error)) return false;
+	SolverCache playing=predictive;
+	if(!WithSolverCache(playing,"a rebake the host labels preview is refused by a predictive-qualified binding",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			// Preview mode: no generation pin, but the bound manifest says predictive_qualified.
+			FireSequenceManifest playback;
+			if(!loaded || f.SourceQualification()!="predictive_qualified" ||
+				!f.AcquirePlaybackSnapshot(4,playback,why)) return false;
+			Simulation::CacheSnapshot current;
+			if(!Simulation::CacheSnapshot::Open(directory,64u<<20,current,why)) return false;
+			SolverCache rebake=playing; rebake.epoch=std::string(64,'3'); rebake.fidelity="preview";
+			if(!WriteSolverCache(directory,rebake,why,current.Digest())) return false;
+			why.clear();
+			if(f.AcquirePlaybackSnapshot(4,playback,why) || !Contains(why,"qualification changed")) return false;
+			// Reopening shows the new qualification.
+			FireSequenceManifest reopened;
+			return reopened.LoadPlaybackFile((directory/"manifest.cbor").string(),why) &&
+				reopened.SourceQualification()=="preview_only" && reopened.AcquirePlaybackSnapshot(4,playback,why);
 		},error)) return false;
 	SolverCache partial=predictive; partial.seal=false; partial.frames=1;
 	if(!WithSolverCache(partial,"an incomplete predictive solver cache is refused",

@@ -435,11 +435,12 @@ bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::C
 		return Fail(error,"fire solver cache physical record is invalid: "+error);
 	// Host fidelity ceiling: a preview cache never plays a record as predictive, and a
 	// predictive cache needs both a qualified record and the evidence that earned it.
+	// CacheSnapshot::Open admits only "preview" and "predictive" (ValidateCacheDescription);
+	// anything that is not "predictive" is played as preview.
 	if(d.fidelity=="predictive"){
 		if(candidate.sourceQualification_!="predictive_qualified" || d.evidence.empty())
 			return Fail(error,"predictive fire solver cache lacks a predictive-qualified record or its evidence");
-	} else if(d.fidelity=="preview") candidate.sourceQualification_="preview_only";
-	else return Fail(error,"fire solver cache fidelity is unknown");
+	} else candidate.sourceQualification_="preview_only";
 	// A schema 3 (grid.v1) record names no legacy VDB frame, so its receipts are frame.v2.
 	if(candidate.schemaVersion_==FireSequenceSchemaMultiphase &&
 		(d.producer!=FireMethaneSolverId || !FireMethaneSolverVersionUsesReceiptV2(d.producerVersion)))
@@ -523,6 +524,10 @@ bool FireSequenceManifest::AcquirePlaybackSnapshot(std::int64_t index, FireSeque
 	const auto directory=nativeDirectory_;
 	if(!native_) return true;
 	if(!snapshot.AttachCache(directory,error)) return false;
+	// The bound medium reports this manifest's qualification; a regenerated cache that
+	// plays at another qualification (e.g. a rebake the host labelled preview) is not it.
+	if(snapshot.SourceQualification()!=SourceQualification())
+		return Fail(error,"fire cache qualification changed; reopen the simulation");
 	if(!qualifiedGeneration_.empty() && snapshot.CoverageDigest()!=qualifiedGeneration_)
 		return Fail(error,"fire cache generation differs from predictive preflight");
 	if(!needsImport_) return true;
