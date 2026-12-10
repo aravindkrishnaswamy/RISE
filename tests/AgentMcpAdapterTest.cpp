@@ -1464,8 +1464,9 @@ int main()
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
+			// S9 review: GuiFull hides the 4 sim-control verbs.
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  39, 52000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  38, 52000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  34, 52000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    39, 52000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 31, 52000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
@@ -1496,6 +1497,14 @@ int main()
 			if( c.cls == McpSessionClass::GuiFull )
 				Check( listed.count( "resolve_proposal" ) == 0 && listed.count( "list_proposals" ) == 0,
 				       "S9 GuiFull hides resolve_proposal and list_proposals (a harness never approves other harnesses' proposals)" );
+			// Doc 92 S9 review (P2): the sim-control verbs act outside full control's revoke / undo /
+			// attribution guarantees in the user's window -- hidden for GuiFull, kept headless.
+			for( const char* simCtl : { "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek" } ) {
+				if( c.cls == McpSessionClass::GuiFull )
+					Check( listed.count( simCtl ) == 0, std::string( "S9 GuiFull hides '" ) + simCtl + "'" );
+				if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Commit )
+					Check( listed.count( simCtl ) == 1, std::string( "S9 Headless/Commit keeps '" ) + simCtl + "'" );
+			}
 			if( c.cls == McpSessionClass::Headless ) {
 				for( std::size_t i = 0; i < tools.size(); ++i )
 					if( tools.at( i ).get( "name" ).asString() == "render" )

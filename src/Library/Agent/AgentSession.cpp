@@ -3474,13 +3474,24 @@ namespace RISE
 			}
 		}
 
+		std::string AgentSession::LoadIdentityPath_() const
+		{
+			// Doc 92 S9 review (P3): with a live controller, never read the Job's identity directly -- the
+			// endpoint arms on its serve thread while RequestSave rewrites the identity under mMutex.  The
+			// controller's leaf-locked copy is the race-free read.  Headless: the session is the only thread.
+			if( mController ) return mController->CstLoadIdentityPath();
+			if( !mJob ) return std::string();
+			const RISE::FileIdentity& id = mJob->GetCstLoadFileIdentity();
+			return id.captured ? id.filePath : std::string();
+		}
+
 		void AgentSession::ArmOutputPathContainment()
 		{
 			// Round 3 (P2-b): a scene path the HOST declared wins over the Job's load identity -- an untitled
 			// GUI scene is loaded from the app bundle's starter, so its identity names the signed bundle.
 			std::string scene;
 			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
-			else if( mJob )               scene = mJob->GetCstLoadFileIdentity().filePath;
+			else                          scene = LoadIdentityPath_();
 			ArmOutputPathContainment( scene.empty() ? std::string() : std::filesystem::path( scene ).parent_path().string() );
 		}
 
@@ -3491,7 +3502,7 @@ namespace RISE
 			{
 				std::string scene;
 				if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
-				else if( mJob )               scene = mJob->GetCstLoadFileIdentity().filePath;
+				else                          scene = LoadIdentityPath_();
 				if( !scene.empty() )
 					ctx.sceneDirectory = CanonicalDirectory_( std::filesystem::path( scene ).parent_path().string() );
 			}
@@ -3506,11 +3517,7 @@ namespace RISE
 			// Doc 92 S9 (S7 security check P2): pin the Job's load-identity directory as it is NOW, so a
 			// commit -- or the Owner's approval of a proposal staged here -- is refused once a Save-As or a
 			// reopen has moved the document to another directory (relative caches would then resolve there).
-			std::string identityDir;
-			if( mJob ) {
-				const RISE::FileIdentity& id = mJob->GetCstLoadFileIdentity();
-				identityDir = RISE::CanonicalSceneIdentityDirectory( id.captured ? id.filePath : std::string() );
-			}
+			const std::string identityDir = RISE::CanonicalSceneIdentityDirectory( LoadIdentityPath_() );
 			mOutputPathVeto = std::make_shared<const OutputPathCommitVeto>( ctx, baseline, identityDir );
 			mOutputPathArmed = true;
 		}

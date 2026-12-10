@@ -1253,6 +1253,20 @@ static bool UndoOnce( SceneEditController* c )
 	return false;
 }
 
+//! Independent of the code under test: is `t` well-formed UTF-8 (no split or stray bytes)?
+static bool IsValidUtf8( const std::string& t )
+{
+	std::size_t i = 0;
+	while( i < t.size() ) {
+		const unsigned char c = (unsigned char)t[i];
+		const std::size_t len = c < 0x80 ? 1 : ( c & 0xE0 ) == 0xC0 ? 2 : ( c & 0xF0 ) == 0xE0 ? 3 : ( c & 0xF8 ) == 0xF0 ? 4 : 0;
+		if( len == 0 || i + len > t.size() ) return false;
+		for( std::size_t k = 1; k < len; ++k ) if( ( (unsigned char)t[i + k] & 0xC0 ) != 0x80 ) return false;
+		i += len;
+	}
+	return true;
+}
+
 static bool HasMethodNotFound( const std::string& body )
 {
 	return body.find( "\"error\"" ) != std::string::npos && body.find( "-32601" ) != std::string::npos;
@@ -1304,6 +1318,13 @@ static void TestS9FullControl( const std::string& scenePath )
 		Check( HasMethodNotFound( rp.body ), "S9 resolve_proposal is unroutable for GuiFull (-32601): " + rp.body.substr( 0, 160 ) );
 		HttpResp lp = Post( ep.Port(), ep.Token(), sid, Call( 4, "list_proposals" ) );
 		Check( HasMethodNotFound( lp.body ), "S9 list_proposals is unroutable for GuiFull (-32601)" );
+		// S9 review (P2): the sim-control verbs are outside revoke / undo / attribution -- hidden.
+		for( const char* simCtl : { "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek" } ) {
+			Check( tl.body.find( std::string( "\"" ) + simCtl + "\"" ) == std::string::npos,
+			       std::string( "S9 GuiFull tools/list hides " ) + simCtl );
+			HttpResp sc = Post( ep.Port(), ep.Token(), sid, Call( 4, simCtl, "{\"jobId\":1,\"kill\":true}" ) );
+			Check( HasMethodNotFound( sc.body ), std::string( "S9 " ) + simCtl + " is unroutable for GuiFull (-32601)" );
+		}
 	}
 
 	// --- commits: each one lands, is ONE labelled undo step, and is in the activity feed.
@@ -1366,6 +1387,45 @@ static void TestS9FullControl( const std::string& scenePath )
 		const String redo = S.controller->RedoLabel();
 		Check( std::string( redo.c_str() ).empty() || std::string( redo.c_str() ) == "claude-code: insert_chunk sphere_geometry s9_ball",
 		       "S9 the redo label keeps the attribution (" + std::string( redo.c_str() ) + ")" );
+	}
+
+	// --- S9 review (P3): harness-authored label text is sanitized and cut on code points.
+	{
+		const std::string rlo = "\xE2\x80\xAE";              // U+202E RIGHT-TO-LEFT OVERRIDE
+		const std::string e   = "\xC3\xA9";                  // U+00E9, two bytes
+		std::string many; for( int i = 0; i < 70; ++i ) many += e;   // 140 bytes
+		Check( SceneEditController::SanitizeAgentLabelText( "a" + rlo + "b\x01" "c\x7F" "d", 96 ) == "abcd",
+		       "S9 sanitize drops the bidi override and C0/DEL controls" );
+		Check( SceneEditController::SanitizeAgentLabelText( "x\xC2\x85y\xE2\x80\x8Fz\xE2\x81\xA6w\xE2\x80\xA8v", 96 ) == "xyzwv",
+		       "S9 sanitize drops a C1 control, LRM, LRI and LINE SEPARATOR" );
+		Check( SceneEditController::SanitizeAgentLabelText( "ok\xFF\xC3", 96 ) == "ok", "S9 sanitize drops invalid / truncated UTF-8" );
+		// Two ASCII bytes first, so a byte cut at 93 would split an "é" (odd offset).
+		const std::string cut = SceneEditController::SanitizeAgentLabelText( "st" + many, 96 );
+		bool boundary = cut.size() <= 96 && cut.size() >= 3 && cut.compare( cut.size() - 3, 3, "..." ) == 0;
+		for( std::size_t i = 2; boundary && i + 3 < cut.size(); i += 2 )   // "st" then whole "é" pairs
+			boundary = ( (unsigned char)cut[i] == 0xC3 && (unsigned char)cut[i + 1] == 0xA9 );
+		Check( boundary && IsValidUtf8( cut ) && ( cut.size() - 5 ) % 2 == 0, "S9 a long multibyte summary is cut on a code-point boundary (" +
+		       std::to_string( cut.size() ) + " bytes)" );
+
+		// End to end: chunk names carrying a bidi override and a long multibyte run.
+		auto insertNamed = [&]( int id, const std::string& jsonName ) {
+			return Post( ep.Port(), ep.Token(), sid, Call( id, "insert_chunk",
+				"{\"chunkText\":\"sphere_geometry\\n{\\n\\tname " + jsonName + "\\n\\tradius 0.1\\n}\\n\"}" ) );
+		};
+		HttpResp b1 = insertNamed( 30, "s9_bidi\\u202Eevil" );
+		const std::string l1 = UndoLabelOf( S.controller );
+		Check( IsToolOk( b1.body ) && l1 == "claude-code: insert_chunk sphere_geometry s9_bidievil",
+		       "S9 a bidi override in a chunk name never reaches the undo label (" + l1 + ")" );
+		std::string jsonMany; for( int i = 0; i < 70; ++i ) jsonMany += "\\u00e9";
+		HttpResp b2 = insertNamed( 31, "s9x_" + jsonMany );   // odd prefix: a byte cut would split an "é"
+		const std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+		const std::string l2 = UndoLabelOf( S.controller );
+		const std::string& sum = act.empty() ? std::string() : act.back().summary;
+		Check( IsToolOk( b2.body ) && !sum.empty() && sum.size() <= 96 && sum.compare( sum.size() - 3, 3, "..." ) == 0 &&
+		       IsValidUtf8( sum ) && IsValidUtf8( l2 ) && l2 == act.back().undoLabel,
+		       "S9 a long multibyte chunk name gives a valid-UTF-8, truncated summary and label (" + std::to_string( sum.size() ) + " bytes)" );
+		UndoOnce( S.controller );
+		UndoOnce( S.controller );
 	}
 
 	// --- the activity poll never waits on the controller mutex.

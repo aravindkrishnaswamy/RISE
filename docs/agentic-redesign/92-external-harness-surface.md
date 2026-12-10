@@ -836,11 +836,33 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - **Commit-veto scopes combine** (S7 security check P3): `ScopedCstCommitVeto` scopes form a chain and
     `Job::CstCommitVetoed_` asks every installed veto; a null scope adds nothing (it used to suspend the
     outer one, which an armed GuiFull session resolving an unarmed proposal would have hit).
-  - **Revoke hook, not job cancellation.** `SetRevokeHook` runs on Off and on leaving Full. S11 render
-    jobs are not landed and `sim_bake` is still hidden for every external class, so there is no
-    harness-started work to stop yet and the GUI installs no hook; S11 (and an unhidden `sim_bake`, with
-    the bake manager's requester label) hang their cancellation there. `SimulationBakeManager` is
+  - **Revoke hook, not job cancellation.** `SetRevokeHook` runs on Off and on leaving Full; the GUI
+    installs none yet. S11 render jobs are not landed (the hook carries a TODO naming
+    `RenderJobManager::CancelByRequesterPrefix("harness:")` / `CancelByRequester(label)`), and every verb
+    that could start work outliving a session is hidden for GuiFull (next bullet). An unhidden `sim_bake`
+    (with the bake manager's requester label) hangs its cancellation there too. `SimulationBakeManager` is
     unchanged.
+  - **Sim-control verbs hidden for GuiFull (security review P2).** `sim_cancel`, `sim_live_start`,
+    `sim_live_stop` and `sim_seek` acted outside the revoke, undo and attribution guarantees:
+    `sim_cancel{jobId, kill:true}` reaches the process-global `SimulationBakeManager::Stop` with no scene
+    or requester scoping (sequential ids, so any bake the user started, any scene), and `sim_live_start`
+    starts viewport playback that keeps running after Revoke. `IsRoutableTool` hides them for GuiFull
+    until a requester-scoped cancel and a revoke hook for harness playback exist; Headless keeps them (they
+    act on the CLI's own process). GuiFull now lists 33 tools (Headless/Commit 37).
+  - **Revoke guarantee, precisely.** Nothing lands after `Stop`/`SetAccess` RETURNS: a commit that passed
+    its latch check an instant before the click finishes during the drain. Latching under the controller's
+    `mMutex` would close that instant but make the click wait behind any render holding it.
+  - **Labels are sanitized** (review P3): invalid UTF-8, C0/C1 controls and bidi/format characters are
+    dropped from every harness-influenced piece of the undo label and activity entry, and long text is cut
+    on a code-point boundary (a split multibyte character made the GUI read the label as nil).
+  - **Identity read** (review P3): arming reads the load identity through
+    `SceneEditController::CstLoadIdentityPath` (a leaf-locked copy kept in step by `RequestSave`), never the
+    Job's field from the serve thread.
+  - **Undo history is bounded** (review P3). The window's history keeps 1024 entries within a byte budget,
+    and every commit clears redo. At up to 600 harness edits a minute, a harness can push the user's own
+    earlier steps off the undo stack and discard a pending redo; Revoke stops further edits but does not
+    restore evicted history. Saving before granting Full control is the user's recovery path (a harness's
+    own `revert_to_revision` ring lives in its session and is dropped with it).
   - **Re-arm on identity change.** Scene switches and reloads reach the endpoint through
     `ChatViewModel.sceneClosed/sceneOpened` (detach, then attach of the new scene); Save-As through
     `reattachHarnessScene` (both save paths). Each rebuilds the sessions, re-arming root, scene

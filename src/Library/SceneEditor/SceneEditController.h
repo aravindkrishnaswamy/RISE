@@ -311,6 +311,20 @@ namespace RISE
 		};
 		static const std::size_t kAgentActivityCapacity = 256;
 
+		//! Doc 92 S9 review (P3): make harness-authored text safe for the undo menu and the activity feed.
+		//! Drops invalid UTF-8, C0/C1 controls (and DEL), and the bidi / format characters that can reorder
+		//! or hide the rest of a label (U+061C, U+200B..U+200F, U+202A..U+202E, U+2060..U+2069, U+2028,
+		//! U+2029, U+FEFF); then, when longer than `maxBytes`, cuts on a CODE-POINT boundary and appends
+		//! "..." (the result is at most `maxBytes` bytes and always valid UTF-8 -- a split multibyte
+		//! character made the GUI's stringWithUTF8String: return nil, i.e. an empty, unattributed label).
+		static std::string SanitizeAgentLabelText( const std::string& text, std::size_t maxBytes );
+
+		//! Doc 92 S9 review (P3): the Job's CST load-identity path ("" when none was captured), readable from
+		//! ANY thread.  RequestSave rewrites the Job's identity under mMutex; this is a leaf-locked copy kept
+		//! in step with it there, so an agent session arming on the endpoint's serve thread neither races that
+		//! write nor waits behind a render holding mMutex.
+		std::string CstLoadIdentityPath() const;
+
 		//! Doc 92 S9: append to the activity ring (256 entries, oldest dropped) behind a LEAF mutex that is
 		//! never held with, or while waiting for, mMutex -- so a poll never blocks behind a render that holds
 		//! mMutex (the `66ccab3c0` lesson).  The controller calls it at every attributed commit point.
@@ -2162,6 +2176,8 @@ namespace RISE
 
 		//! Doc 92 S9: the harness activity ring (RecordAgentActivity).  LEAF: never nests with mMutex in the
 		//! waiting direction (taken briefly under mMutex at a commit point, never the other way round).
+		mutable std::mutex              mIdentityPathMutex;     //!< leaf; guards mIdentityPath (CstLoadIdentityPath)
+		std::string                     mIdentityPath;
 		mutable std::mutex              mAgentActivityMutex;
 		std::vector<AgentActivityEntry> mAgentActivity;        //!< ring storage, <= kAgentActivityCapacity
 		std::size_t                     mAgentActivityHead = 0; //!< next write slot once full

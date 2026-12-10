@@ -3597,6 +3597,16 @@ namespace RISE
 				};
 				for( const char* h : kHiddenExternal ) if( name == h ) return false;
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
+				// Doc 92 S9 review (P2): the sim-CONTROL verbs act outside full control's guarantees in the
+				// user's window -- sim_cancel reaches the process-global SimulationBakeManager::Stop with no
+				// scene or requester scoping (a harness could kill any bake the user started, any scene), and
+				// sim_live_start starts viewport playback that keeps running after Revoke; none of the four is
+				// an undo step or an attributed activity entry.  Hidden for GuiFull until a requester-scoped
+				// cancel and a revoke hook that stops harness-started playback exist.  Headless keeps them:
+				// there they act on the CLI's own process.
+				if( cls == McpSessionClass::GuiFull &&
+				    ( name == "sim_cancel" || name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
+					return false;
 				// Headless + Propose: External authority but no controller, so the six
 				// propose-safe edit verbs refuse every call (no queue to stage into), and
 				// their staging note points at the hidden list_proposals/resolve_proposal.

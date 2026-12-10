@@ -412,6 +412,11 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 , mTxnOpen( false )
 , mTxnBaseline()
 {
+	// Doc 92 S9 review: the identity copy CstLoadIdentityPath serves (construction is single-threaded).
+	{
+		const RISE::FileIdentity& id = mJob.GetCstLoadFileIdentity();
+		mIdentityPath = id.captured ? id.filePath : std::string();
+	}
 	if( mInteractiveRasterizer )
 	{
 		mInteractiveRasterizer->addref();
@@ -8281,10 +8286,11 @@ void SceneEditController::NoteAttributedAgentCommitLocked_( const std::string& s
 {
 	const AgentEditAttribution* a = tAgentEditAttribution;
 	if( !a || a->Empty() ) return;
-	std::string summary = summaryIn;
-	if( summary.size() > 96 ) { summary.resize( 93 ); summary += "..."; }
-	const std::string verb = a->verb.size() > 1 ? std::string( a->verb.c_str() ) : std::string( "edit" );
-	std::string undo = AttributionDisplayName_( a->who.c_str() ) + ": " + verb;
+	// Doc 92 S9 review (P3): every piece is harness-influenced -- sanitize, and cut on code points.
+	const std::string summary = SanitizeAgentLabelText( summaryIn, 96 );
+	std::string verb = SanitizeAgentLabelText( a->verb.size() > 1 ? std::string( a->verb.c_str() ) : std::string(), 48 );
+	if( verb.empty() ) verb = "edit";
+	std::string undo = SanitizeAgentLabelText( AttributionDisplayName_( a->who.c_str() ), 48 ) + ": " + verb;
 	if( !summary.empty() ) undo += " " + summary;
 	if( pushed ) mEditor.LabelTopAgentEdit( undo );
 	AgentActivityEntry e;
@@ -8296,6 +8302,62 @@ void SceneEditController::NoteAttributedAgentCommitLocked_( const std::string& s
 	e.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
 		std::chrono::system_clock::now().time_since_epoch() ).count();
 	RecordAgentActivity( e );
+}
+
+std::string SceneEditController::CstLoadIdentityPath() const
+{
+	std::lock_guard<std::mutex> lk( mIdentityPathMutex );
+	return mIdentityPath;
+}
+
+std::string SceneEditController::SanitizeAgentLabelText( const std::string& text, std::size_t maxBytes )
+{
+	// Decode, keeping each accepted code point's bytes as one unit.
+	std::vector<std::string> units;
+	std::size_t total = 0;
+	const unsigned char* s = reinterpret_cast<const unsigned char*>( text.data() );
+	const std::size_t n = text.size();
+	std::size_t i = 0;
+	while( i < n ) {
+		const unsigned char c = s[i];
+		std::size_t len = 0;
+		unsigned int cp = 0;
+		if( c < 0x80 )                { len = 1; cp = c; }
+		else if( ( c & 0xE0 ) == 0xC0 ) { len = 2; cp = c & 0x1F; }
+		else if( ( c & 0xF0 ) == 0xE0 ) { len = 3; cp = c & 0x0F; }
+		else if( ( c & 0xF8 ) == 0xF0 ) { len = 4; cp = c & 0x07; }
+		else { ++i; continue; }   // stray continuation or invalid lead byte
+		if( i + len > n ) break;   // truncated sequence at the end
+		bool ok = true;
+		for( std::size_t k = 1; k < len; ++k ) {
+			if( ( s[i + k] & 0xC0 ) != 0x80 ) { ok = false; break; }
+			cp = ( cp << 6 ) | ( s[i + k] & 0x3F );
+		}
+		if( !ok ) { ++i; continue; }
+		// Overlong forms, surrogates and out-of-range values are invalid UTF-8.
+		const bool overlong = ( len == 2 && cp < 0x80 ) || ( len == 3 && cp < 0x800 ) || ( len == 4 && cp < 0x10000 );
+		if( overlong || ( cp >= 0xD800 && cp <= 0xDFFF ) || cp > 0x10FFFF ) { i += len; continue; }
+		const bool control = cp < 0x20 || cp == 0x7F || ( cp >= 0x80 && cp <= 0x9F );
+		const bool format = cp == 0x061C || ( cp >= 0x200B && cp <= 0x200F ) || ( cp >= 0x202A && cp <= 0x202E ) ||
+		                    ( cp >= 0x2060 && cp <= 0x2069 ) || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF;
+		if( !control && !format ) {
+			units.push_back( text.substr( i, len ) );
+			total += len;
+		}
+		i += len;
+	}
+	std::string out;
+	if( total <= maxBytes ) {
+		for( const std::string& u : units ) out += u;
+		return out;
+	}
+	const std::size_t budget = maxBytes > 3 ? maxBytes - 3 : 0;
+	for( const std::string& u : units ) {
+		if( out.size() + u.size() > budget ) break;
+		out += u;
+	}
+	if( maxBytes >= 3 ) out += "...";
+	return out;
 }
 
 void SceneEditController::RecordAgentActivity( AgentActivityEntry entry )
@@ -11474,6 +11536,12 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath,
 			// old snapshot and the next save of the newer head must not mistake
 			// our own write for an external modification.
 			mJob.RefreshCstLoadFileIdentity( filePath.c_str() );
+			{
+				// Doc 92 S9 review: keep CstLoadIdentityPath's leaf copy in step (still under mMutex).
+				const RISE::FileIdentity& id = mJob.GetCstLoadFileIdentity();
+				std::lock_guard<std::mutex> ilk( mIdentityPathMutex );
+				mIdentityPath = id.captured ? id.filePath : std::string();
+			}
 			// Baseline-clean ONLY when the live head is still the serialized
 			// one. A moved head means the file is a valid OLD snapshot, so the
 			// newer scene stays dirty and its tracker state remains untouched.

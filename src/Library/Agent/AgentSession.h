@@ -9592,6 +9592,9 @@ namespace RISE
 			//! inventory's manager walk must not race a main-thread re-derive.  False (with a retriable
 			//! message) when the park is refused (an open transaction / gesture / save, a coordinated render).
 			bool RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage );
+			//! Doc 92 S9 review: the Job's load-identity path, read race-free (the controller's copy when one is
+			//! attached).  "" when none was captured.
+			std::string LoadIdentityPath_() const;
 			AgentChunkResult InsertChunkImplCore_( const std::string& chunkText,
 			                                       const RISE::Cst::CstHeadVersion* baseOrNull,
 			                                       std::size_t deferIndex );

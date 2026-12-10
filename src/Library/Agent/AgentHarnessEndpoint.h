@@ -77,16 +77,22 @@
 //      Every session this endpoint builds carries the endpoint's CURRENT
 //      revocation latch as an extra commit veto (AgentSession::
 //      SetHostCommitVeto).  Stop (Off) and SetAccess (Full <-> Review) first
-//      LATCH it -- from that instant no commit by any of those sessions can
-//      land, including one already inside a dispatch -- then drain and drop
-//      the sessions exactly like a scene swap, and only then mint a fresh
-//      latch for the next generation.  The order is what makes "no queued
-//      mutation lands after revoke" hold: a request not yet dispatched is
-//      refused (503, `detaching`), and a dispatch already running is refused
-//      at its Job commit point.  The revoke hook (SetRevokeHook) then runs on
-//      the host thread to stop harness-started work that outlives a session
-//      (S11 render jobs; harness bakes -- sim_bake is still hidden for every
-//      external class, so today there are none).
+//      LATCH it, then drain and drop the sessions exactly like a scene swap,
+//      and only then mint a fresh latch for the next generation.  The
+//      guarantee is: NOTHING LANDS AFTER Stop / SetAccess RETURNS.  A request
+//      not yet dispatched is refused (503, `detaching`); a dispatch that
+//      reaches its Job commit point after the latch fired is refused there;
+//      and the drain waits for the one dispatch in flight, so a commit that
+//      passed its latch check an instant before the click finishes BEFORE the
+//      revoke returns, never after.  (Latching under the controller's mMutex
+//      would close even that instant, but the main thread would then wait
+//      behind any render holding mMutex -- a production render's whole
+//      duration -- so the click stays non-blocking.)  The revoke hook
+//      (SetRevokeHook) then runs on the host thread to stop harness-started
+//      work that outlives a session.  Today there is none a GuiFull session
+//      can start: sim_bake and the sim-control verbs (sim_cancel,
+//      sim_live_start/stop, sim_seek) are hidden for GuiFull, and S11 render
+//      jobs are not landed yet.
 //
 //    Endpoint-thread read audit (doc 92 S9 gate item)
 //      Read-safe verbs run on the serve thread while the main thread may
@@ -220,6 +226,10 @@ namespace RISE
 			//! Doc 92 S9: run on the host thread after a revoke (Stop, or Full ->
 			//! Review) to stop harness-started work that outlives a session.  S11
 			//! (render jobs) and an unhidden sim_bake hang their cancellation here.
+			//! TODO(S11 merge): the host's hook should call
+			//! RenderJobManager::Instance().CancelByRequesterPrefix( "harness:" )
+			//! (or CancelByRequester( label ) per session label), so a revoke
+			//! cancels the queued and running render jobs harness sessions started.
 			void SetRevokeHook( std::function<void()> hook ) { mRevokeHook = std::move( hook ); }
 
 			bool IsRunning() const { return mRunning; }
