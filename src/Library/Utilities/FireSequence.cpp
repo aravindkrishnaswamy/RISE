@@ -997,7 +997,11 @@ namespace RISE
 			// before PredictiveWithWaterMistV2, so a steam-carrying sequence is preview only.  This
 			// refusal is not in Appendix A; drop it when Phase 3 validates the steam channel
 			// together with the aerosol record's "water_mist_phase" (H2O(l), aerosol_liquid),
-			// a pairing that is not enforced yet.
+			// a pairing that is not enforced yet.  It runs here, in LoadFrameTemplate, before
+			// AttachSolverCache applies the host fidelity ceiling, so a predictive_qualified
+			// steam record is refused even inside a preview cache instead of being downgraded
+			// to preview_only.  Phase 3 should move it into AttachSolverCache's predictive
+			// branch or remove it.
 			if( channelNames.count("steam") && sourceQualification_ != "preview_only" ) return Fail(error,
 				"steam channel cannot qualify a predictive sequence before the water-mist optics record exists");
 			const bool anyChem = channelNames.count("chem_CH") || channelNames.count("chem_C2") ||

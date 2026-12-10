@@ -526,6 +526,8 @@ bool FireSequenceManifest::AcquirePlaybackSnapshot(std::int64_t index, FireSeque
 	if(!snapshot.AttachCache(directory,error)) return false;
 	// The bound medium reports this manifest's qualification; a regenerated cache that
 	// plays at another qualification (e.g. a rebake the host labelled preview) is not it.
+	// Symmetric on purpose: a preview_only -> predictive_qualified change is refused too,
+	// so a binding never silently changes what it claims; both directions fail closed.
 	if(snapshot.SourceQualification()!=SourceQualification())
 		return Fail(error,"fire cache qualification changed; reopen the simulation");
 	if(!qualifiedGeneration_.empty() && snapshot.CoverageDigest()!=qualifiedGeneration_)

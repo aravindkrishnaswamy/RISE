@@ -7,6 +7,9 @@
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Interfaces/IJob.h"
+#include "../src/Library/Interfaces/ILogPriv.h"
+#include "../src/Library/Interfaces/ILogPrinter.h"
+#include "../src/Library/Utilities/Reference.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -578,38 +581,80 @@ bool CheckSchemaVersion3(std::string& error)
 	return true;
 }
 
+// Collects the library's error log so a refusal can be checked for its reason.
+class CaptureLog : public virtual ILogPrinter, public virtual Implementation::Reference
+{
+public:
+	void Print(const LogEvent& event) override
+	{
+		if (event.eType == eLog_Error || event.eType == eLog_Warning || event.eType == eLog_Fatal)
+			text += std::string(event.szMessage) + "\n";
+	}
+	void Flush() override {}
+	std::string text;
+protected:
+	~CaptureLog() override {}
+};
+
 // The scene path: fire_medium (Job::AddFireMedium) on a native solver cache, in preview
-// and in predictive mode (which runs the native PreflightPredictive branch).
+// and in predictive mode (which runs the native PreflightPredictive branch).  Refusals are
+// checked for their reason, so a different refusal cannot keep a case green.
 bool CheckFireMediumOnSolverCache(std::string& error)
 {
-	const auto addMedium=[](bool predictiveMode,const fs::path& directory) {
+	// One process-wide printer (the log has no single-printer removal); cleared per call.
+	CaptureLog* capture=new CaptureLog();
+	GlobalLogPriv()->AddPrinter(capture);
+	const auto addMedium=[capture](bool predictiveMode,const fs::path& directory,std::string& log) {
+		capture->text.clear();
 		IJob* job=nullptr;
 		const bool ok=RISE_CreateJob(&job) && job && (!predictiveMode || job->SetFireFidelityMode("predictive")) &&
 			job->AddFireMedium("fire",(directory/"manifest.cbor").string().c_str());
 		if(job) job->release();
+		log=capture->text;
 		return ok;
 	};
+	const auto refused=[&](bool predictiveMode,const fs::path& directory,const char* reason,std::string& why) {
+		std::string log;
+		if(addMedium(predictiveMode,directory,log)){why="fire_medium was bound";return false;}
+		if(!Contains(log,reason)){why="refused for another reason: "+log;return false;}
+		return true;
+	};
+	const char* unqualified="fire producer is unqualified";
+	const char* domain="declared common temperature domain is not the embedded-record intersection";
+	bool ok=true;
 	SolverCache predictive;
-	if(!WithSolverCache(predictive,"fire_medium binds a predictive solver cache in both modes",
-		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string&){
-			return loaded && addMedium(true,directory) && addMedium(false,directory);
-		},error)) return false;
+	ok=ok && WithSolverCache(predictive,"fire_medium binds a predictive solver cache in both modes",
+		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string& why){
+			std::string log;
+			return loaded && addMedium(true,directory,log) && addMedium(false,directory,log) && (why=log).empty();
+		},error);
 	SolverCache preview=predictive; preview.fidelity="preview";
-	if(!WithSolverCache(preview,"fire_medium refuses a preview solver cache in predictive mode",
-		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string&){
-			return loaded && addMedium(false,directory) && !addMedium(true,directory);
-		},error)) return false;
+	ok=ok && WithSolverCache(preview,"fire_medium refuses a preview solver cache in predictive mode as unqualified",
+		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string& why){
+			std::string log;
+			return loaded && addMedium(false,directory,log) && refused(true,directory,unqualified,why);
+		},error);
 	// Until Phase 3 relaxes Job::AddFireMedium's domain check for clamped V2 records, a schema 3
 	// record (declared domain = fuel/gas/aerosol intersection, wider than transport and opacity
 	// with today's V1 records) loads but does not bind a medium.
 	TemplateEdit steam; steam.schema=3u; steam.steam=true;
 	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
-	if(!WithSolverCache(multiphase,"a schema 3 cache loads but fire_medium refuses its domain (until Phase 3)",
-		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string&){
-			return loaded && f.SchemaVersion()==3u && !addMedium(false,directory);
-		},error)) return false;
-	std::cout<<"fire_medium binds native solver caches (predictive via the native preflight); "
-		"schema 3 records wait for Phase 3's domain rule in Job\n";
+	ok=ok && WithSolverCache(multiphase,"a schema 3 preview cache loads but fire_medium refuses its domain (until Phase 3)",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && refused(false,directory,domain,why) &&
+				refused(true,directory,unqualified,why);
+		},error);
+	SolverCache dry; dry.edit.schema=3u;
+	ok=ok && WithSolverCache(dry,"a predictive schema 3 cache passes the preflight but fire_medium refuses its domain "
+		"in both modes (until Phase 3)",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && refused(true,directory,domain,why) &&
+				refused(false,directory,domain,why);
+		},error);
+	capture->release();
+	if(!ok) return false;
+	std::cout<<"fire_medium binds native solver caches (predictive via the native preflight); refusals name "
+		"their reason; schema 3 records wait for Phase 3's domain rule in Job\n";
 	return true;
 }
 }
