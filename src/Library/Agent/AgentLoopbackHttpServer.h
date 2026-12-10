@@ -163,31 +163,31 @@ namespace RISE
 			void Stop();
 
 			//! Max accepted request body (413 before allocation) and header block sizes.
-			static const std::size_t kMaxBodyBytes = 8u * 1024u * 1024u;
-			static const std::size_t kMaxHeaderBytes = 64u * 1024u;
+			static constexpr std::size_t kMaxBodyBytes = 8u * 1024u * 1024u;
+			static constexpr std::size_t kMaxHeaderBytes = 64u * 1024u;
 
 			//! Total wall-clock deadlines (ms) for request read and per-response write
 			//! (slow-loris cutoff; dispatch latency such as renders is excluded).
-			static const int kDefaultTotalRequestDeadlineMs = 15000;
-			static const int kDefaultTotalResponseWriteDeadlineMs = 15000;
+			static constexpr int kDefaultTotalRequestDeadlineMs = 15000;
+			static constexpr int kDefaultTotalResponseWriteDeadlineMs = 15000;
 
 			//! Global fixed-window rate limit on mutating MCP tool calls (HTTP-only;
 			//! excess returns JSON-RPC error -32013 `kMutatingRateLimitExceeded`).
 			//! A call is mutating iff its verb is NOT read-safe
 			//! (`!AgentRpcVerbIsReadSafe`, doc 92 S6: no hand-kept list to drift).
 			//! Sized per session class: 60/min, 600/min for GuiFull (trusted).
-			static const int kMutatingRateLimitWindowMs = 60000;
-			static const int kMutatingRateLimitMaxCalls = 60;
-			static const int kMutatingRateLimitMaxCallsFull = 600;
+			static constexpr int kMutatingRateLimitWindowMs = 60000;
+			static constexpr int kMutatingRateLimitMaxCalls = 60;
+			static constexpr int kMutatingRateLimitMaxCallsFull = 600;
 
 			//! Doc 92 S6: HTTP wait cap (ms) applied to every adapter this server
 			//! fronts (the loop is serial, so waits are poll-only).
-			static const unsigned int kHttpWaitCapMs = 5000;
+			static constexpr unsigned int kHttpWaitCapMs = 5000;
 
 			//! Doc 92 S6 session limits.
-			static const std::size_t kMaxSessions = 4;
-			static const std::int64_t kSessionIdleExpiryMs = 30LL * 60LL * 1000LL;
-			static const std::size_t kMaxClientNameChars = 32;
+			static constexpr std::size_t kMaxSessions = 4;
+			static constexpr std::int64_t kSessionIdleExpiryMs = 30LL * 60LL * 1000LL;
+			static constexpr std::size_t kMaxClientNameChars = 32;
 
 			//! `clientInfo.name` reduced to [A-Za-z0-9._-], capped at
 			//! kMaxClientNameChars; "client" if nothing survives.

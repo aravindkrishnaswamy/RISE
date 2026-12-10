@@ -15,6 +15,7 @@ SOURCES = [
     LIB / "Simulation/SimulationCache.cpp",
     LIB / "Simulation/SimulationMesh.cpp",  # SimulationCache reads mesh payload references
     LIB / "Utilities/FireSequence.cpp",
+    LIB / "Simulation/Fire/FireCondensableStream.cpp",  # FireSequence validates condensable yields
     LIB / "Utilities/FireSequenceCache.cpp",
     LIB / "Utilities/FireSimulationRecords.cpp",
     LIB / "Utilities/FireCase.cpp",
