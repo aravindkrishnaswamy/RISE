@@ -17301,9 +17301,10 @@ static int RunFireCachePlaybackContract()
 
 // Slice 2b (lane L4): the predictive fidelity chain through Job.
 // AddFireMediumBound -> predictive medium -> Job status "predictive" ->
-// predictive_primary sidecar -> VerifyFireProvenanceEXR, plus the monotonic
-// aggregation over two active media, preview_only producer reasons and the
-// manifest-vs-medium qualification cross-check.  The sealed VDB manifest from
+// predictive_primary sidecar -> VerifyFireProvenanceEXR, plus two-media
+// renders (outcome only; aggregation order is tested directly elsewhere),
+// preview_only producer reasons and the manifest-vs-medium qualification
+// cross-check.  The sealed VDB manifest from
 // ManifestBytes() with default arguments is predictive_qualified, uses the
 // PredictiveV1 optics and carries neither chem nor condensed channels.
 static void RunPredictiveFidelityJobChain()
@@ -17449,23 +17450,46 @@ static void RunPredictiveFidelityJobChain()
 			payload->Find("render_reason_codes")->GetArray().empty(),
 			"the predictive render's EXR verifies as predictive_primary");
 
-		// The cross-check: a medium whose qualification no longer matches its
-		// bound manifest fails closed before workers launch.
-		MultichannelHeterogeneousMedium* mutableMedium=
-			const_cast<MultichannelHeterogeneousMedium*>(medium);
-		if(mutableMedium&&rendered){
+		if(job)job->release();
+	}
+
+	// The cross-check.  Only the direction where the medium claims MORE
+	// qualification than its bound manifest is observable: a preview_only
+	// manifest whose medium was told "predictive_qualified" would drop
+	// chem_none_unqualified from a preview render and publish it.  Job must
+	// refuse that render because the medium and its manifest disagree.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("preview","drift_preview",{"fire","preview_only"},nullptr,job);
+		MultichannelHeterogeneousMedium* medium=job?const_cast<MultichannelHeterogeneousMedium*>(
+			dynamic_cast<const MultichannelHeterogeneousMedium*>(job->GetMedium("fire"))):nullptr;
+		Check(loaded&&medium&&medium->FireSequenceSourceQualification()=="preview_only",
+			"the drift fixture binds a preview_only sequence in preview mode");
+		if(medium){
 			const std::uint64_t generation=generationOf(job);
-			mutableMedium->ForTest_SetFireSequenceSourceQualification("preview_only");
-			Check(!job->Rasterize()&&generationOf(job)==generation,
-				"a medium/manifest qualification mismatch refuses the render before workers launch");
-			mutableMedium->ForTest_SetFireSequenceSourceQualification("predictive_qualified");
-			Check(job->Rasterize()&&metadataOf(job).renderFidelityStatus=="predictive",
-				"restoring the bound qualification restores the predictive render");
+			const FrameStore::Metadata before=metadataOf(job);
+			medium->ForTest_SetFireSequenceSourceQualification("predictive_qualified");
+			Check(std::string(medium->GetFireRenderFidelityStatus(false))=="preview"&&
+				medium->GetFireRenderReasonCodeCount(false)==1u,
+				"the drifted medium alone reports only requested_preview (no producer reasons)");
+			Check(!job->Rasterize()&&generationOf(job)==generation&&
+				metadataOf(job).renderReasonCodes==before.renderReasonCodes,
+				"a medium claiming more qualification than its bound manifest refuses the render");
+			medium->ForTest_SetFireSequenceSourceQualification("preview_only");
+			const bool restored=job->Rasterize();
+			const FrameStore::Metadata after=metadataOf(job);
+			Check(restored&&after.renderFidelityStatus=="preview"&&
+				hasReason(after,"producer_unqualified")&&hasReason(after,"chem_none_unqualified"),
+				"restoring the bound qualification renders preview with both producer reasons");
 		}
 		if(job)job->release();
 	}
 
-	// (b) monotonic aggregation over two active media, both declaration orders.
+	// (b) Two active media, with the global and interior roles swapped.  This
+	// covers the end-to-end outcome only: Job's activeMedia is a set ordered
+	// by pointer, so the scene cannot choose the aggregation order.  The order
+	// independence of the status aggregation itself is tested directly in
+	// MultichannelHeterogeneousMediumTest (TestMonotonicFireRenderStatusAggregation).
 	{
 		const std::pair<std::string,std::string> qualifiedA{"fire_a","qualified"};
 		const std::pair<std::string,std::string> qualifiedB{"fire_b","qualified"};
@@ -17475,6 +17499,7 @@ static void RunPredictiveFidelityJobChain()
 			const auto& second=order==0u?staticMedium:qualifiedA;
 			const std::string label=order==0u?" (sequence global, static interior)":
 				" (static global, sequence interior)";
+			// Roles, not aggregation order, differ between the two passes.
 			IJobPriv* job=nullptr;
 			const bool loaded=loadScene("predictive","mixed_predictive_"+std::to_string(order),
 				first,&second,job);
@@ -17482,7 +17507,7 @@ static void RunPredictiveFidelityJobChain()
 			const FrameStore::Metadata before=metadataOf(job);
 			Check(loaded&&!job->Rasterize()&&generationOf(job)==generation&&
 				metadataOf(job).renderFidelityStatus==before.renderFidelityStatus,
-				("one preview medium makes a predictive request fail closed"+label).c_str());
+				("a static medium among the active media makes a predictive request fail closed"+label).c_str());
 			if(job)job->release();
 			job=nullptr;
 			const bool previewLoaded=loadScene("preview","mixed_preview_"+std::to_string(order),
@@ -17493,7 +17518,7 @@ static void RunPredictiveFidelityJobChain()
 				mixed.activeFireMedia.size()==2u&&hasReason(mixed,"producer_unqualified")&&
 				hasReason(mixed,"chem_none_unqualified")&&hasReason(mixed,"requested_preview")&&
 				mixed.primaryArtifactFidelity=="preview_primary",
-				("a qualified sequence and a static medium aggregate to preview"+label).c_str());
+				("a qualified sequence with a static medium publishes a preview render"+label).c_str());
 			if(job)job->release();
 			job=nullptr;
 			const auto& predictiveFirst=order==0u?qualifiedA:qualifiedB;
@@ -17505,7 +17530,7 @@ static void RunPredictiveFidelityJobChain()
 			Check(bothRendered&&both.renderFidelityStatus=="predictive"&&
 				both.renderReasonCodes.empty()&&both.activeFireMedia.size()==2u&&
 				both.primaryArtifactFidelity=="predictive_primary",
-				("two qualified sequences aggregate to predictive"+label).c_str());
+				("two qualified sequences publish a predictive render"+label).c_str());
 			if(job)job->release();
 		}
 	}
