@@ -243,15 +243,36 @@ The `FireSolverTest` work:
 |---|---|
 | `FireMethaneSolverVersion = "6"` | **done** (pulled into 1a) |
 | `grid.v1` SHA frame receipts | **partial**: v2 receipt with `grid_sha256` for the single `"volume"` output; multi-output receipts not started |
-| `schema_version: 3` with `"grid.v1"` and `"steam"` in `g/m3`, validated in `FireSequence.cpp` and `describeOutputs` | not started (decision 2: bumped from 2 to 3 to avoid `fire.premixed` collision) |
-| Optional 2D `"bed"` `grid.v1` output (`FireParameterSchema.cpp`, `FireSolver.cpp`) | not started |
-| `AttachSolverCache`: locate the `"volume"` entry in `d.outputs`; host `d.fidelity` as the authoritative ceiling | **partial**: receipt format/digest checks only |
-| Native solver-cache branch in `FireSequenceManifest::PreflightPredictive` | not started |
-| `FileEncoderObserver` / `FrameStore` `"predictive_primary"` / `"preview_primary"` provenance | not started |
-| `MultichannelHeterogeneousMedium::RecomputeFireFidelity()` + `FrameStorage` snapshot/swap | not started |
-| `FireOpticsPreset::EvaluateFidelity` recognizing `PredictiveWithWaterMistV2()` | not started |
-| Monotonic fidelity `status` across `activeMedia` in `Job.cpp` | not started |
+| `schema_version: 3` with `"grid.v1"` and `"steam"` in `g/m3`, validated in `FireSequence.cpp` and `describeOutputs` | **done for Phase 0** (`0fc428699`, `8c393598a`): schema 3 records carry `grid.v1` frames, load only as a native cache's frame template and need `frame.v2` receipts; optional `"steam"` (`g/m3`, `frozen_material_advection`, `+0` background, carbon lattice, non-negative); declared domain = fuel ∩ gas ∩ aerosol, within [250, 5000] K; schemas 1 and 2 unchanged. `describeOutputs` unchanged (nothing produces steam). Not yet: `water_mist_phase` pairing, clamped transport/opacity subdomains, case-ambient background (Phase 3, V2 records). See "Schema 3 gaps" below |
+| Optional 2D `"bed"` `grid.v1` output (`FireParameterSchema.cpp`, `FireSolver.cpp`) | deferred to the char-bed phase (owner decision: future-phase types are slots only); `AttachSolverCache` already skips non-`"volume"` outputs |
+| `AttachSolverCache`: locate the `"volume"` entry in `d.outputs`; host `d.fidelity` as the authoritative ceiling | **done** (`b23a46199`): the `"volume"` `grid.v1` output is found among all outputs and other outputs' entries are skipped; `"predictive"` needs `predictive_qualified` + evidence, `"preview"` downgrades to `preview_only`. `AcquirePlaybackSnapshot` refuses a reopened cache whose qualification changed (`4a353e9f8`, symmetric, fail-closed) |
+| Native solver-cache branch in `FireSequenceManifest::PreflightPredictive` | **done** (`b23a46199`): reopens the cache, needs `Complete()`, `fidelity == "predictive"`, evidence and `PreflightAllFrames`, pins `qualifiedGeneration_ = Digest()`; exercised by fixture caches only, since `fire.methane` still earns only preview |
+| `FileEncoderObserver` / `FrameStore` `"predictive_primary"` / `"preview_primary"` provenance | **done** (`7fa78e65f`): `FrameStoreOutput::PrimaryArtifactFidelityFor`; a derivative's primary fidelity follows `render_fidelity_status`; no provenance schema bump (P-1 already defined `predictive_primary`) |
+| `MultichannelHeterogeneousMedium::RecomputeFireFidelity()` + `FrameStorage` snapshot/swap | **done** (`06cd7f9b5`, `e5f0da475`): recomputed in the constructors, frame install and rebuild; rollback (including a failed install) restores fidelity. `RebindSequence`/`UnbindSequence` do not exist; the qualification is fixed at bind and `Job` cross-checks it every render (`b23919d49`, `2ae9e8c67`) |
+| `FireOpticsPreset::EvaluateFidelity` recognizing `PredictiveWithWaterMistV2()` | **done for `PredictiveV1`** (`8be731804`, `b39cc56fa`): a sequence-backed, `predictive_qualified`, chem-none, condensed-free medium earns no `producer_unqualified` / `chem_none_unqualified`; an unqualified optical record is reported only as `qualified_record_override`. `PredictiveWithWaterMistV2` is a marked extension point (Phase 2/3) |
+| Monotonic fidelity `status` across `activeMedia` in `Job.cpp` | **done** (`06cd7f9b5`, `44b6dc49e`): `Job::AggregateFireRenderStatus`, "preview" absorbing, tested directly for order independence; Job-level predictive render chain in `FireSequenceTest` (`7b7281401`) |
 | `IJob` tail slots + `tests/IJobVtableManifest.txt` | **done for Phase 0** (decision 5): `IJob::RemoveScalarPainter(const char*)` appended and implemented (`5d330404d`, `cbf3be611`); the other 7 slots are appended in the phases that build them |
+
+Schema 3 gaps and behaviour changes (2026-12-10):
+
+- **A schema 3 record loads but does not bind a `fire_medium` yet.**
+  `Job::AddFireMedium` still requires the declared domain to equal the intersection
+  of all embedded records, transport and opacity included (with today's V1 records
+  [300, 2500] K against schema 3's [300, 5000] K). Phase 3 relaxes that check for
+  clamped V2 records, together with the steam plumbing: once relaxed,
+  `MultichannelHeterogeneousMedium` would accept a steam frame and ignore the steam
+  channel silently. `FireCachePlaybackTest` pins the refusal reason.
+- **Provisional until Phase 3:** a `"steam"` channel refuses `predictive_qualified`.
+  The refusal runs in `LoadFrameTemplate`, before the host ceiling, so such a record
+  is refused even in a preview cache rather than downgraded.
+- **Provenance of existing preview renders changes.** Preview renders of a
+  `predictive_qualified`, chem-none, condensed-free sequence now record
+  `{requested_preview, …}` instead of also `producer_unqualified` and
+  `chem_none_unqualified`, so their sidecar bytes and `provenance_id` change. Pixels
+  do not change; no golden file pins these.
+- **Native solver caches are still preview only.** `fire.methane` writes a schema 1
+  `preview_only` frame template and earns only `"preview"`; producing schema 3 or
+  predictive caches needs a solver version bump and an evidence case (later phase).
 
 #### Slice 3: build parity (spec §5.1 item 3, first three bullets)
 
