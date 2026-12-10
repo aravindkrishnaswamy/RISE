@@ -372,7 +372,7 @@ final class ChatViewModel: ObservableObject {
     /// in-app chat's own tool calls have ALWAYS committed directly (Owner
     /// authority + Commit autonomy) — the existing "staged proposal" path
     /// (ProposalCard / `resolveProposal` below) is fed ONLY by the
-    /// SEPARATE external-hosted-MCP-server session (`startExternalHosting`),
+    /// SEPARATE harness-endpoint sessions (doc 92 S8, `setHarnessAccess`),
     /// never by this in-app chat driver. So `.propose` is a genuinely NEW
     /// behaviour for the in-app chat, not a re-labeling of something
     /// already true by default — defaulting to it would silently change
@@ -399,61 +399,41 @@ final class ChatViewModel: ObservableObject {
     /// this switch only controls whether a file is written at all.
     @Published private(set) var recordTrajectories: Bool
 
-    // MARK: - Secure-MCP slice 5c: GUI-hosted external MCP endpoint +
-    // proposals panel.  See `startExternalHosting()` / `stopExternalHosting()`
-    // and the "Proposals panel" section further below.
+    // MARK: - Doc 92 S8: harness access (app-level MCP endpoint)
 
-    /// True while the GUI is hosting a loopback MCP HTTP server an
-    /// EXTERNAL client (a separate process — e.g. Claude Code configured
-    /// with this endpoint) can connect to and PROPOSE edits into this
-    /// scene.  Off by default: no server, no external access, matching
-    /// the "opt-in, honest security UX" contract the settings toggle
-    /// documents.
-    @Published private(set) var isHostingExternalAgent: Bool = false
-    /// The bound loopback port, meaningful only while `isHostingExternalAgent`.
-    @Published private(set) var hostedServerPort: Int = 0
-    /// The per-launch bearer token an external client must present.
-    /// Shown in-UI (copyable) so the user can paste it into their
-    /// client's MCP config — NEVER logged (see ChatSettingsView / the
-    /// bridge's own doc for the same rule stated at every layer this
-    /// value passes through).
-    @Published private(set) var hostedServerToken: String = ""
-    /// Set when -startAgentHostedServerWithLabel: refuses (bind
-    /// failure, or an internal-error guard) — surfaced as a one-line
-    /// settings-panel error rather than silently doing nothing.
-    @Published private(set) var hostedServerError: String? = nil
+    /// The persisted "Harness access" setting (Off / Review; Full control
+    /// is S9).  When not Off, the app-scope endpoint
+    /// (`RISEHarnessEndpointBridge`) auto-starts at launch and survives
+    /// scene switches; a local harness connects with `rise mcp`, which
+    /// finds it through the per-user discovery record (the token never
+    /// appears in the UI, a log, or a command line).  Default Off.
+    @Published private(set) var harnessAccess: RISEHarnessAccessMode
+    private static let harnessAccessKey = "harnessAccess"
+    /// The endpoint's loopback port while it runs (0 when Off).
+    @Published private(set) var harnessPort: Int = 0
+    /// Why turning harness access on failed (nil when it did not).
+    @Published private(set) var harnessError: String? = nil
 
-    /// Start hosting.  No-op (leaves `hostedServerError` set) if there is
-    /// no live viewport bridge (no scene open) or the bridge refuses
-    /// (already hosting, or a bind failure).
-    func startExternalHosting() {
-        guard let vb = viewportBridge else {
-            hostedServerError = "No scene is open."
-            return
-        }
-        let info = vb.startAgentHostedServer(sessionLabel: "external-mcp")
-        if info.ok {
-            isHostingExternalAgent = true
-            hostedServerPort = Int(info.port)
-            hostedServerToken = info.bearerToken
-            hostedServerError = nil
-        } else {
-            hostedServerError = info.message
-        }
+    /// The one-line connect command for Claude Code, naming the `rise` CLI
+    /// embedded in this app bundle (nil when the bundle has none).
+    var harnessConnectCommand: String? {
+        guard let cli = RISEHarnessEndpointBridge.shared.embeddedCliPath else { return nil }
+        return "claude mcp add rise -- \"\(cli)\" mcp"
     }
 
-    /// Stop hosting (a no-op if not currently hosting).  Also called by
-    /// `sceneClosed()` — the server borrows the live controller/Job, so
-    /// it must not outlive the scene it was hosting against (the
-    /// bridge's own `-shutdown` ALSO stops it defensively, but stopping
-    /// here too keeps this view model's published state from lying
-    /// about a server that the bridge is about to tear down anyway).
-    func stopExternalHosting() {
-        viewportBridge?.stopAgentHostedServer()
-        isHostingExternalAgent = false
-        hostedServerPort = 0
-        hostedServerToken = ""
-        hostedServerError = nil
+    /// Persist and apply a new harness-access setting.  Off is the revoke:
+    /// the record is removed and every harness session dropped.
+    func setHarnessAccess(_ mode: RISEHarnessAccessMode) {
+        harnessAccess = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: Self.harnessAccessKey)
+        applyHarnessAccess()
+    }
+
+    private func applyHarnessAccess() {
+        let endpoint = RISEHarnessEndpointBridge.shared
+        let ok = endpoint.apply(accessMode: harnessAccess)
+        harnessPort = Int(endpoint.port)
+        harnessError = ok ? nil : endpoint.lastError
     }
 
     // MARK: - Secure-MCP slice 5c: proposals panel
@@ -1080,6 +1060,12 @@ final class ChatViewModel: ObservableObject {
         let storedAutonomyRaw = UserDefaults.standard.object(forKey: Self.autonomyLevelKey) as? Int
         autonomyLevel = storedAutonomyRaw.flatMap(RISEAgentAutonomyLevel.init(rawValue:)) ?? .apply
 
+        // Doc 92 S8: the harness endpoint is app-scope -- when the persisted
+        // setting is not Off it starts now, before any scene is open (a
+        // harness then gets "no scene is open in RISE" until one is).
+        let storedHarnessRaw = UserDefaults.standard.object(forKey: Self.harnessAccessKey) as? Int
+        harnessAccess = storedHarnessRaw.flatMap(RISEHarnessAccessMode.init(rawValue:)) ?? .off
+        if harnessAccess != .off { applyHarnessAccess() }
     }
 
     /// Durable document snapshots: write the trajectory's final
@@ -1102,6 +1088,9 @@ final class ChatViewModel: ObservableObject {
     /// last thing that runs) would still be a harmless no-op.
     func appWillTerminate() {
         chatBridge.finishTrajectory(status: "app_quit")
+        // Doc 92 S8: remove the discovery record and drain the endpoint
+        // while the scene it borrows is still alive.
+        RISEHarnessEndpointBridge.shared.shutdown()
     }
 
     // MARK: Scene lifecycle (driven by RenderViewModel)
@@ -1141,15 +1130,11 @@ final class ChatViewModel: ObservableObject {
         consecutiveHttp400s = 0
         pendingAttachments = []
         attachmentError = nil
-        // Secure-MCP slice 5c: a freshly-opened scene never inherits a
-        // "hosting"/proposals state from whatever was showing for the
-        // PREVIOUS scene — the bridge itself is a fresh instance (no
-        // server running on it yet either), so this is a state-only
-        // reset, not an actual stop.
-        isHostingExternalAgent = false
-        hostedServerPort = 0
-        hostedServerToken = ""
-        hostedServerError = nil
+        // Doc 92 S8: push this scene into the app-level harness endpoint
+        // (its sessions are rebuilt on the new scene; harness clients
+        // re-initialize).  A fresh scene never inherits the previous
+        // scene's proposals state.
+        RISEHarnessEndpointBridge.shared.attachScene(viewportBridge: vb, scenePath: scenePath)
         pendingProposals = []
         resolvedProposalObservedAt = [:]
 
@@ -1223,13 +1208,13 @@ final class ChatViewModel: ObservableObject {
     /// that's going away, same as the text input clear right below.
     func sceneClosed() {
         cancelTurn()
-        // Secure-MCP slice 5c: stop the hosted server (if any) BEFORE
-        // dropping `viewportBridge` below — stopExternalHosting() reads
-        // it to call -stopAgentHostedServer, which the bridge's own
-        // -shutdown will ALSO call defensively, but stopping here first
-        // means this view model's published state is never stale by the
-        // time the panel re-renders for the (about to be gone) scene.
-        stopExternalHosting()
+        // Doc 92 S8: detach the scene from the app-level harness endpoint
+        // BEFORE the viewport bridge shuts down -- its sessions borrow the
+        // controller and Job.  This drains the one in-flight harness call
+        // and never waits on the main thread; the endpoint itself (port,
+        // record) stays up across the switch.  The bridge's -shutdown
+        // repeats it defensively.
+        RISEHarnessEndpointBridge.shared.detachScene()
         sceneGeneration += 1
         // Durable document snapshots: `chatBridge.reset()` below closes the
         // trajectory session and, per SetDocumentSnapshotProvider's policy,

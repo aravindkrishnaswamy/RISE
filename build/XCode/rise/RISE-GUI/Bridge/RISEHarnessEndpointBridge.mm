@@ -1,0 +1,119 @@
+//
+//  RISEHarnessEndpointBridge.mm
+//  Doc 92 S8 -- see RISEHarnessEndpointBridge.h.
+//
+
+#import "RISEHarnessEndpointBridge.h"
+#import "RISEViewportBridge.h"
+
+#include "RISE_API.h"
+#include "Interfaces/IJobPriv.h"
+#include "SceneEditor/SceneEditController.h"
+#include "Agent/AgentHarnessEndpoint.h"
+
+#include <cstdio>
+#include <memory>
+#include <string>
+
+@implementation RISEHarnessEndpointBridge {
+    std::unique_ptr<RISE::Agent::AgentHarnessEndpoint> _endpoint;
+    NSString* _lastError;
+}
+
++ (RISEHarnessEndpointBridge *)shared {
+    static RISEHarnessEndpointBridge* instance = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ instance = [[RISEHarnessEndpointBridge alloc] init]; });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _endpoint.reset(new RISE::Agent::AgentHarnessEndpoint());
+        _lastError = @"";
+    }
+    return self;
+}
+
+- (RISEHarnessAccessMode)accessMode {
+    return (_endpoint && _endpoint->IsRunning()) ? RISEHarnessAccessReview : RISEHarnessAccessOff;
+}
+
+- (BOOL)isRunning {
+    return (_endpoint && _endpoint->IsRunning()) ? YES : NO;
+}
+
+- (NSUInteger)port {
+    return _endpoint ? _endpoint->Port() : 0;
+}
+
+- (NSString *)lastError {
+    return _lastError ?: @"";
+}
+
+- (NSString *)recordPath {
+    if (!_endpoint) return @"";
+    return [NSString stringWithUTF8String:_endpoint->RecordPath().c_str()] ?: @"";
+}
+
+- (nullable NSString *)embeddedCliPath {
+    NSString* exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+    if (!exeDir) return nil;
+    NSString* cli = [exeDir stringByAppendingPathComponent:@"rise"];
+    return [[NSFileManager defaultManager] isExecutableFileAtPath:cli] ? cli : nil;
+}
+
+- (BOOL)applyAccessMode:(RISEHarnessAccessMode)mode {
+    if (!_endpoint) return NO;
+    if (mode == RISEHarnessAccessOff) {
+        _endpoint->Stop();   // Off is the revoke: record removed, sessions dropped
+        _lastError = @"";
+        return YES;
+    }
+    if (_endpoint->IsRunning()) return YES;
+
+    int major = 0, minor = 0, revision = 0, build = 0;
+    bool isDebug = false;
+    RISE::RISE_API_GetVersion(&major, &minor, &revision, &build, &isDebug);
+    char version[64];
+    std::snprintf(version, sizeof(version), "%d.%d.%d", major, minor, revision);
+
+    RISE::Agent::AgentHarnessEndpoint::StartOptions options;
+    options.appVersion = version;
+    std::string error;
+    if (!_endpoint->Start(RISE::Agent::HarnessAccess::Review, options, error)) {
+        _lastError = [NSString stringWithUTF8String:error.c_str()] ?: @"could not start the harness endpoint";
+        return NO;
+    }
+    _lastError = @"";
+    return YES;
+}
+
+- (void)attachSceneFromViewportBridge:(RISEViewportBridge *)vb scenePath:(NSString *)scenePath {
+    if (!_endpoint || !vb) return;
+    RISE::Agent::AgentHarnessEndpoint::SceneSnapshot snapshot;
+    snapshot.job = static_cast<RISE::IJobPriv*>(vb.harnessJobHandle);
+    snapshot.controller = static_cast<RISE::SceneEditController*>(vb.harnessControllerHandle);
+    const char* path = scenePath ? [scenePath UTF8String] : "";
+    snapshot.scenePath = path ? path : "";
+    if (!snapshot.job || !snapshot.controller) {
+        _endpoint->DetachScene();
+        return;
+    }
+    _endpoint->AttachScene(snapshot);
+}
+
+- (void)detachScene {
+    if (_endpoint) _endpoint->DetachScene();
+}
+
+- (void)detachSceneIfControllerHandle:(void *)controllerHandle {
+    if (_endpoint) _endpoint->DetachSceneIfController(static_cast<RISE::SceneEditController*>(controllerHandle));
+}
+
+- (void)shutdown {
+    if (_endpoint) _endpoint->Stop();
+}
+
+@end

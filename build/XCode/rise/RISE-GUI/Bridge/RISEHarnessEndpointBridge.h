@@ -1,0 +1,71 @@
+//
+//  RISEHarnessEndpointBridge.h
+//  Doc 92 S8: the APP-SCOPE harness endpoint (one per process) that a local
+//  harness reaches through `rise mcp`.  Wraps RISE::Agent::AgentHarnessEndpoint
+//  (src/Library/Agent/AgentHarnessEndpoint.h -- read its header for the
+//  push-model threading and teardown argument).
+//
+//  It survives scene switches: the chat view model PUSHES each scene
+//  (-attachSceneFromViewportBridge:scenePath:) when it opens and detaches it
+//  (-detachScene) before the viewport bridge shuts down.  The endpoint never
+//  calls back onto the main thread.  The port is sticky for the launch; the
+//  token lives in the per-user discovery record (0600 file, 0700 directory)
+//  and is never shown, logged or put on a command line.
+//
+//  MAIN THREAD ONLY.
+//
+
+#import <Foundation/Foundation.h>
+
+@class RISEViewportBridge;
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// The persisted "Harness access" setting.  Full control arrives with S9.
+typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
+    RISEHarnessAccessOff    = 0,
+    RISEHarnessAccessReview = 1,
+};
+
+@interface RISEHarnessEndpointBridge : NSObject
+
+@property (class, nonatomic, readonly) RISEHarnessEndpointBridge *shared;
+
+/// The mode actually in force (Off when stopped or after a failed start).
+@property (nonatomic, readonly) RISEHarnessAccessMode accessMode;
+@property (nonatomic, readonly) BOOL isRunning;
+/// The bound loopback port (0 when stopped).
+@property (nonatomic, readonly) NSUInteger port;
+/// Why the last start failed ("" when it did not).
+@property (nonatomic, readonly, copy) NSString *lastError;
+/// The discovery record this process publishes ("" when stopped).
+@property (nonatomic, readonly, copy) NSString *recordPath;
+/// `Contents/MacOS/rise` inside this app bundle, or nil when it is absent
+/// (a build without the embed phase).
+@property (nonatomic, readonly, copy, nullable) NSString *embeddedCliPath;
+
+/// Start (Review) or stop (Off) the endpoint.  Re-applying the current mode
+/// is a no-op.  NO with `lastError` set when a start fails.
+- (BOOL)applyAccessMode:(RISEHarnessAccessMode)mode
+    NS_SWIFT_NAME(apply(accessMode:));
+
+/// Push the scene `vb` hosts.  Drops every harness session (clients
+/// re-initialize; `rise mcp` applies its reset rule).
+- (void)attachSceneFromViewportBridge:(RISEViewportBridge *)vb scenePath:(NSString *)scenePath
+    NS_SWIFT_NAME(attachScene(viewportBridge:scenePath:));
+
+/// Detach the scene: drains the one in-flight harness call and destroys
+/// every session before returning.  Call BEFORE the viewport bridge's
+/// -shutdown.
+- (void)detachScene;
+
+/// -detachScene, only when `controllerHandle` (a SceneEditController*) is
+/// the attached scene's controller.  The viewport bridge's -shutdown calls it.
+- (void)detachSceneIfControllerHandle:(void *)controllerHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
+
+/// App termination: stop and remove the discovery record.
+- (void)shutdown;
+
+@end
+
+NS_ASSUME_NONNULL_END

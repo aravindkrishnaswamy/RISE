@@ -16,6 +16,7 @@
 
 #import "RISEViewportBridge.h"
 #import "RISEBridge.h"
+#import "RISEHarnessEndpointBridge.h"   // doc 92 S8: defensive detach in -shutdown
 
 #include "RISE_API.h"
 #include "Interfaces/IJobPriv.h"
@@ -28,8 +29,6 @@
 #include "Rendering/ViewportFrameStore.h"
 #include "Agent/AgentSession.h"   // Facet 5 slice 1c-1: live in-app agent injection
 #include "Agent/AgentRpc.h"
-#include "Agent/AgentMcpAdapter.h"          // Secure-MCP slice 5c: GUI-hosted external MCP endpoint
-#include "Agent/AgentLoopbackHttpServer.h"  // Secure-MCP slice 5c
 #include "Agent/AgentChatCodecs.h"          // Arc 77 Phase 2 GUI wiring: MakeChatImageGenerator (imagine_scene)
 #include "Agent/ChatHttpTransport.h"        // Arc 77 Phase 2 GUI wiring: CreateSystemChatHttpTransport
 
@@ -564,11 +563,6 @@ private:
 
 }  // namespace
 
-// Secure-MCP slice 5c: value-object result of -startAgentHostedServerWithLabel:.
-// Declared/implemented standalone (NOT nested in RISEViewportBridge's
-// @implementation) -- Objective-C does not support nested @implementation
-// blocks; @interface RISEAgentHostedServerInfo lives in the .h, right
-// before RISEViewportBridge's own @interface.
 // ---- Simulation M5 value snapshots (declared readonly in the header) ----
 static NSString *RISEM5String(const char *text) {
     if (!text || !text[0]) return @"";
@@ -676,29 +670,6 @@ static NSString *RISEM5String(const char *text) {
 @implementation RISELiveSimulationStatus
 @end
 
-@implementation RISEAgentHostedServerInfo {
-    BOOL       _ok;
-    NSUInteger _port;
-    NSString*  _bearerToken;
-    NSString*  _message;
-}
-- (instancetype)initOk:(BOOL)ok port:(NSUInteger)port
-            bearerToken:(NSString*)bearerToken message:(NSString*)message {
-    self = [super init];
-    if (self) {
-        _ok = ok;
-        _port = port;
-        _bearerToken = [bearerToken copy] ?: @"";
-        _message = [message copy] ?: @"";
-    }
-    return self;
-}
-- (BOOL)ok { return _ok; }
-- (NSUInteger)port { return _port; }
-- (NSString *)bearerToken { return _bearerToken; }
-- (NSString *)message { return _message; }
-@end
-
 @implementation RISEViewportBridge {
     SceneEditController* _controller;
     // Serializes off-main preview fetches (painterPreviewFor:, rampStripPreviewFor:,
@@ -768,9 +739,9 @@ static NSString *RISEM5String(const char *text) {
     // as `agentAutonomyLevel` changes). The tool-call Propose session
     // `_agentToolDispatcherPropose`
     // borrows a SEPARATE External-authority AgentSession, fixed at Propose
-    // autonomy for its whole life (mirrors -startAgentHostedServerWithLabel:'s
-    // External+Propose construction, minus the HTTP server — see that
-    // method's doc for the authority/autonomy pairing rationale). Both
+    // autonomy for its whole life (mirrors the harness endpoint's Review
+    // sessions -- AgentHarnessEndpoint::CreateAdapter -- External+Propose,
+    // minus the HTTP server; see AgentRpc.h for the pairing). Both
     // AttachController'd to the SAME `_controller` as `_agentDispatcher`'s
     // session, so a staged proposal lands on the SAME queue
     // list_proposals/resolve_proposal already read. Torn down alongside
@@ -781,29 +752,6 @@ static NSString *RISEM5String(const char *text) {
     RISE::Agent::AgentRpcDispatcher* _agentToolDispatcherOwner;
     RISE::Agent::AgentRpcDispatcher* _agentToolDispatcherPropose;
     RISEAgentAutonomyLevel           _agentAutonomyLevel;
-
-    // Secure-MCP slice 5c: the GUI-hosted EXTERNAL loopback MCP server --
-    // a SEPARATE AgentSession (External authority) + AgentMcpAdapter +
-    // AgentLoopbackHttpServer from `_agentDispatcher` above (which is the
-    // Owner-authority, in-process ADMINISTRATIVE dispatcher
-    // -agentHandleLine drives).
-    // Null/empty when not hosting (the default -- opt-in only via
-    // -startAgentHostedServerWithLabel:). The External AgentSession
-    // (WrapJob, non-owning, AttachController'd to `_controller` -- see
-    // -startAgentHostedServerWithLabel:'s body) is owned INTERNALLY by
-    // `_agentHttpAdapter`'s AgentRpcDispatcher (mirrors how
-    // AgentMcpAdapter always owns its wrapped session -- see
-    // AgentMcpAdapter.h); this class does not hold a separate pointer to
-    // it. Two independent sessions (this one and `_agentDispatcher`'s)
-    // borrow the SAME controller, serialized by the controller's own
-    // mMutex (see the header doc's "two-dispatcher-one-controller" note).
-    // `_agentHttpServerThread` runs the server's serial accept-handle
-    // loop; joined by -stopAgentHostedServer / -shutdown before the
-    // session/controller/job it touches goes away.
-    std::unique_ptr<RISE::Agent::AgentMcpAdapter>       _agentHttpAdapter;
-    std::unique_ptr<RISE::Agent::AgentLoopbackHttpServer> _agentHttpServer;
-    std::thread                                          _agentHttpServerThread;
-    BOOL                                                  _agentHttpServerRunning;
 }
 
 - (nullable instancetype)initWithHostBridge:(RISEBridge *)host {
@@ -818,7 +766,6 @@ static NSString *RISEM5String(const char *text) {
     _interactiveRasterizer = nullptr;
     _previewSink = nullptr;
     for (unsigned int i = 0; i < 4; ++i) { _paneSinks[i] = nullptr; }
-    _agentHttpServerRunning = NO;
     _agentDispatcher = nullptr;
     _agentToolDispatcherOwner = nullptr;
     _agentToolDispatcherPropose = nullptr;
@@ -887,8 +834,8 @@ static NSString *RISEM5String(const char *text) {
     // moved the read onto a session whose cache was empty or stale — the
     // model then re-rendered for several turns trying to get pixels back.
     //
-    // The hosted loopback (MCP) server's External session, stood up in
-    // -startAgentHostedServerWithLabel:, deliberately gets NO handle: it must
+    // The harness endpoint's External sessions (doc 92 S8,
+    // AgentHarnessEndpoint::CreateAdapter) deliberately get NO handle: they must
     // not be able to read pixels an in-app render produced. Do not "tidy" that
     // by hoisting this handle into an ivar the hosted path can reach.
     std::shared_ptr<RISE::Agent::AgentImageCache> inAppImageCache =
@@ -1076,19 +1023,15 @@ static NSString *RISEM5String(const char *text) {
         [_host attachSceneEditController:nullptr];
     }
 
-    // Secure-MCP slice 5c: stop the EXTERNAL hosted server BEFORE the
-    // in-process agent dispatcher / controller below.  -stopAgentHostedServer
-    // signals Stop() and JOINS the server thread, so by the time this call
-    // returns, no external HandleLine call is in flight against the
-    // External AgentSession `_agentHttpAdapter` owns internally (which,
-    // like `_agentDispatcher`'s own session, BORROWS `_controller` and the
-    // host Job) — the same "stale server over a torn-down controller = UAF"
-    // class the S4/agent-dispatcher teardown discipline above already
-    // guards against. Idempotent (a no-op when no server is running), so
-    // calling it unconditionally here is safe whether or not
-    // -startAgentHostedServerWithLabel: was ever called for this bridge
-    // instance's lifetime.
-    [self stopAgentHostedServer];
+    // Doc 92 S8: the app-level harness endpoint's sessions BORROW
+    // `_controller` and the host Job.  The chat view model detaches the
+    // scene before this runs (sceneClosed); this repeats it defensively,
+    // and only when this bridge's controller is the attached one.
+    // DetachScene drains the endpoint's in-flight call and destroys its
+    // sessions before returning, and never waits on the main thread.
+    if (_controller) {
+        [[RISEHarnessEndpointBridge shared] detachSceneIfControllerHandle:_controller];
+    }
 
     // Facet 5 slice 1c-1: destroy the agent dispatcher FIRST — the
     // AgentSession it owns BORROWS both `_controller` and the host Job.
@@ -3602,205 +3545,14 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     }
 }
 
-#pragma mark - Secure-MCP slice 5c: GUI-hosted external MCP endpoint
+#pragma mark - Doc 92 S8: the app-level harness endpoint
 
-// THREADING MODEL (two-dispatcher-one-controller), read this before
-// touching anything in this section:
-//
-//   `_agentDispatcher` (constructed in -initWithHostBridge:, Facet 5
-//   slice 1c-1) is the ADMINISTRATIVE dispatcher -- Owner authority,
-//   Commit autonomy -- the
-//   Swift ChatViewModel / the raw JSON-RPC debug panel drive via
-//   -agentHandleLine, always synchronously on the MAIN THREAD (Swift's
-//   @MainActor).  (The two tool-call dispatchers are main-thread-only
-//   too and play no part in this section's threading argument; "two-
-//   dispatcher" here means administrative vs hosted-EXTERNAL, the only
-//   pair with two different caller THREADS.)
-//
-//   `_agentHttpAdapter` (constructed below by
-//   -startAgentHostedServerWithLabel:) wraps a SEPARATE, SECOND
-//   AgentRpcDispatcher (owned internally by AgentMcpAdapter) built over
-//   a SEPARATE, SECOND AgentSession (External authority, Propose
-//   autonomy, owned internally by that dispatcher -- this class holds no
-//   raw pointer to it). `_agentHttpServer`'s Serve() loop runs on
-//   `_agentHttpServerThread` -- a background thread this class owns --
-//   and calls HandleLine on THIS SECOND dispatcher for every accepted
-//   HTTP connection, ONE AT A TIME (AgentLoopbackHttpServer's own serial
-//   accept-handle-close loop; see that class's header -- there is never
-//   more than one HandleLine call against `_agentHttpAdapter` in flight
-//   at once).
-//
-//   So there are exactly TWO caller threads that can be inside a
-//   dispatcher's HandleLine at any moment: the main thread (via
-//   -agentHandleLine -> `_agentDispatcher`) and the hosted-server thread
-//   (via `_agentHttpServer`'s loop -> `_agentHttpAdapter`). Each
-//   dispatcher/session pair is touched by exactly ONE of those threads,
-//   never both -- `_agentDispatcher`/its session are main-thread-only
-//   (same as every other -agentHandleLine caller before this slice);
-//   `_agentHttpAdapter`/its session are hosted-server-thread-only
-//   (nothing else ever calls into them). Neither dispatcher instance is
-//   EVER called from more than one thread, so AgentRpcDispatcher's own
-//   "single caller" contract (AgentRpc.h) holds for BOTH instances
-//   independently.
-//
-//   What the two threads DO share is `_controller` (SceneEditController)
-//   and its wrapped Job/Scene. Every mutating path either dispatcher can
-//   reach -- StageProposal (external, stages only), ApplyAgentParamEdit /
-//   ApplyAgentInsertChunk / ApplyAgentRemoveChunk (owner, commits
-//   directly), ListProposals, ResolveProposal -- takes the controller's
-//   OWN `mMutex` internally (SceneEditController.cpp; StageProposal's doc
-//   spells out its own locked-capture discipline). So an external stage
-//   (hosted-server thread) and an owner commit / resolve (main thread) —
-//   or a concurrent GUI SetProperty edit, which routes through the SAME
-//   mMutex-guarded cancel-and-park path — correctly serialize on that one
-//   lock exactly as 5a/5b's TestExternalStageBaseVersionCoherentUnderConcurrency
-//   already proved for the two-AgentSession-one-controller topology; this
-//   slice adds a REAL second thread (a background std::thread) driving
-//   that same topology instead of a same-thread test harness, but
-//   introduces no new shared mutable state outside what mMutex already
-//   guards. Neither AgentSession instance itself holds any lock of its
-//   own beyond the per-instance mAsyncCacheMutex (render-result caching,
-//   irrelevant to proposal staging) -- there is no session-level state
-//   the two sessions could race on.
-
-- (RISEAgentHostedServerInfo *)startAgentHostedServerWithLabel:(NSString *)sessionLabel {
-    if (_agentHttpServerRunning) {
-        return [[RISEAgentHostedServerInfo alloc]
-            initOk:NO port:0 bearerToken:@""
-            message:@"a hosted server is already running -- stop it first"];
-    }
-    if (!_controller) {
-        return [[RISEAgentHostedServerInfo alloc]
-            initOk:NO port:0 bearerToken:@""
-            message:@"internal error: no live controller to host against"];
-    }
-
-    // Construct a SECOND, SEPARATE AgentSession over the SAME Job the
-    // controller wraps -- WrapJob is non-owning (the host Job outlives
-    // this session; released below in -stopAgentHostedServer, well
-    // before the Job itself could go away). External authority: mutating
-    // verbs STAGE rather than commit (see AgentSession::ProposePatch's
-    // authority-gate doc). AttachController shares the SAME controller
-    // `_agentDispatcher`'s own session is attached to, so a staged
-    // proposal lands on that controller's ONE proposal queue -- the
-    // queue the administrative dispatcher's list_proposals/
-    // resolve_proposal verbs read/resolve.
-    void* jobOpaque = [_host opaqueJobHandle];
-    if (!jobOpaque) {
-        return [[RISEAgentHostedServerInfo alloc]
-            initOk:NO port:0 bearerToken:@""
-            message:@"internal error: no live Job to host against"];
-    }
-    IJobPriv* pJob = static_cast<IJobPriv*>(jobOpaque);
-
-    // ISOLATED LAST-RENDER CACHE, DELIBERATELY.  NO AgentImageCache handle is
-    // passed here, so this session allocates a PRIVATE one — a remote MCP
-    // client must never be able to `read_image` pixels an in-app render
-    // produced. The three in-app sessions in -initWithHostBridge: share one
-    // handle with each other and with nothing else; that separation is the
-    // whole reason sharing is opt-in rather than automatic. Passing a handle
-    // here would silently leak the user's viewport to whoever holds the
-    // bearer token.
-    //
-    // SESSION MODE PINNED to Refining (doc 92 S2): the harness driving this
-    // endpoint owns its own planning, and an MCP session can never flip out
-    // of Building (nothing on the wire calls NoteFinalAnswer), so a scene
-    // opened empty would otherwise refuse every insert until file_build_plan.
-    std::unique_ptr<RISE::Agent::AgentSession> session =
-        RISE::Agent::AgentSession::WrapJobWithSessionMode(
-            pJob, RISE::Agent::AgentSession::AgentSessionMode::Refining,
-            RISE::Agent::AgentAuthority::External);
-    if (!session) {
-        return [[RISEAgentHostedServerInfo alloc]
-            initOk:NO port:0 bearerToken:@""
-            message:@"internal error: could not construct the external agent session"];
-    }
-    session->AttachController(_controller);
-
-    // Secure-MCP slice 5c: label this session so every proposal it stages
-    // carries a human-readable "who proposed this" string in the
-    // proposals panel (see SceneEditController::AgentProposal::sessionLabel's
-    // doc). "" from the caller falls back to a fixed generic label rather
-    // than staging silently-unlabeled proposals -- there is exactly ONE
-    // hosted-server session per bridge instance (not per-connection), so
-    // a single fixed label is the honest granularity available here (see
-    // the .h's doc for why a per-connection id isn't threaded further).
-    const char* labelUtf8 = sessionLabel ? [sessionLabel UTF8String] : "";
-    const std::string label = (labelUtf8 && labelUtf8[0]) ? std::string(labelUtf8)
-                                                           : std::string("external-mcp");
-    session->SetSessionLabel(label);
-
-    // Propose autonomy is the wire-layer posture that PAIRS with External
-    // authority (see AgentRpc.h's file header, "Secure-MCP slice 5b" —
-    // the mutating verbs reach AgentSession, which stages; resolve_proposal
-    // stays refused at the dispatcher layer for this session regardless).
-    auto adapter = std::make_unique<RISE::Agent::AgentMcpAdapter>(
-        std::move(session), RISE::Agent::AgentAutonomy::Propose,
-        RISE::Agent::McpSessionClass::GuiReview);
-
-    auto server = std::make_unique<RISE::Agent::AgentLoopbackHttpServer>(adapter.get());
-    if (!server->Bind(/*port=*/0)) {
-        return [[RISEAgentHostedServerInfo alloc]
-            initOk:NO port:0 bearerToken:@""
-            message:@"failed to bind a loopback port for the hosted MCP server"];
-    }
-
-    const unsigned short boundPort = server->BoundPort();
-    NSString* token = [NSString stringWithUTF8String:server->ForTest_Token().c_str()];
-
-    // The adapter now owns the session (via its internal dispatcher) --
-    // this class retains only the ADAPTER, exactly like `_agentDispatcher`
-    // above retains its dispatcher directly; every subsequent access goes
-    // through -HandleLine, never a raw session pointer.
-    _agentHttpAdapter = std::move(adapter);
-    _agentHttpServer = std::move(server);
-    _agentHttpServerRunning = YES;
-
-    // Serve() blocks in a serial accept-handle loop until Stop() is
-    // called -- run it on a dedicated background thread, joined by
-    // -stopAgentHostedServer (and -shutdown, which calls that first).
-    RISE::Agent::AgentLoopbackHttpServer* serverPtr = _agentHttpServer.get();
-    _agentHttpServerThread = std::thread([serverPtr]() { serverPtr->Serve(); });
-
-    return [[RISEAgentHostedServerInfo alloc]
-        initOk:YES port:boundPort bearerToken:token message:@"hosted MCP server started"];
+- (void *)harnessJobHandle {
+    return _controller ? [_host opaqueJobHandle] : nullptr;
 }
 
-- (void)stopAgentHostedServer {
-    if (!_agentHttpServerRunning) return;
-
-    // Stop() closes the listen socket / signals the accept loop; safe to
-    // call from this (the caller's) thread per AgentLoopbackHttpServer's
-    // documented cross-thread contract. Join BEFORE releasing the
-    // adapter/session below -- Serve()'s loop may be mid-HandleLine when
-    // Stop() is called (Stop() only guarantees the loop exits promptly
-    // AFTER the connection currently being served finishes; it does not
-    // abort an in-flight HandleLine), so joining first guarantees no
-    // external HandleLine call can still be touching the External
-    // AgentSession `_agentHttpAdapter` owns / `_controller` once this
-    // method returns.
-    if (_agentHttpServer) {
-        _agentHttpServer->Stop();
-    }
-    if (_agentHttpServerThread.joinable()) {
-        _agentHttpServerThread.join();
-    }
-    _agentHttpServer.reset();
-    _agentHttpAdapter.reset();
-    _agentHttpServerRunning = NO;
-}
-
-- (BOOL)isAgentHostedServerRunning {
-    return _agentHttpServerRunning;
-}
-
-- (NSUInteger)agentHostedServerPort {
-    return (_agentHttpServerRunning && _agentHttpServer) ? _agentHttpServer->BoundPort() : 0;
-}
-
-- (NSString *)agentHostedServerToken {
-    if (!_agentHttpServerRunning || !_agentHttpServer) return @"";
-    return [NSString stringWithUTF8String:_agentHttpServer->ForTest_Token().c_str()];
+- (void *)harnessControllerHandle {
+    return _controller;
 }
 
 #pragma mark - Simulation M5

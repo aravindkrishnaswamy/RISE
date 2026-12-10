@@ -1101,87 +1101,69 @@ struct ChatSettingsView: View {
 
             Divider()
 
-            // Secure-MCP slice 5c: the GUI-hosted external MCP endpoint.
-            // Off by default (no server, no external access). When ON,
-            // a SEPARATE process (a real MCP client — e.g. Claude Code
-            // pointed at this URL) can connect over loopback HTTP and
-            // PROPOSE edits into THIS scene; a human (you) still has to
-            // Approve them in the Proposals section of the chat panel
-            // before they touch the scene. Honest security framing: this
-            // is loopback-only + a per-launch bearer token (the same
-            // boundary `rise --agent-http` documents), not an internet-
-            // facing auth system — anyone who can run a process on THIS
-            // Mac as you could already edit the scene directly, so this
-            // toggle's real exposure is "another program on my own
-            // machine can suggest edits", not "the internet can reach my
-            // scene".
+            // Doc 92 S8: harness access -- the APP-LEVEL MCP endpoint a
+            // local harness (Claude Code, Codex CLI, ...) reaches through
+            // `rise mcp`.  Off by default.  Review: the harness PROPOSES
+            // edits you approve in the Proposals section; it can never
+            // commit.  The endpoint survives scene switches and auto-starts
+            // at launch while this is not Off; Off is the revoke.  Loopback
+            // only, with a per-launch token kept in a private (0600)
+            // discovery file that `rise mcp` reads -- the token is never
+            // shown here, logged, or put on a command line.  (Full control
+            // is a later slice.)
             VStack(alignment: .leading, spacing: 4) {
-                Text("External agent (MCP) connections")
+                Text("Harness access (MCP)")
                     .font(.caption2)
                     .foregroundColor(.secondary)
-                Toggle("Allow external agent (MCP) connections", isOn: Binding(
-                    get: { chat.isHostingExternalAgent },
-                    set: { newValue in
-                        if newValue { chat.startExternalHosting() }
-                        else { chat.stopExternalHosting() }
-                    }
-                ))
-                .toggleStyle(.checkbox)
+                Picker("Harness access", selection: Binding(
+                    get: { chat.harnessAccess },
+                    set: { chat.setHarnessAccess($0) }
+                )) {
+                    Text("Off").tag(RISEHarnessAccessMode.off)
+                    Text("Review").tag(RISEHarnessAccessMode.review)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
                 .font(.caption)
-                .disabled(viewModel.viewportBridge == nil)
-                .help("A local MCP client (e.g. Claude Code) can connect and "
-                      + "PROPOSE edits you approve below — it can never commit "
-                      + "directly.")
+                .help("Review: a local MCP client (e.g. Claude Code) can read "
+                      + "the open scene and PROPOSE edits you approve below. "
+                      + "Off stops the endpoint and disconnects every client.")
 
-                if let error = chat.hostedServerError {
+                if let error = chat.harnessError {
                     Text(error)
                         .font(.caption2)
                         .foregroundColor(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if chat.isHostingExternalAgent {
+                if chat.harnessAccess != .off && chat.harnessError == nil {
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text("URL:")
-                                .foregroundColor(.secondary)
-                            Text("http://127.0.0.1:\(chat.hostedServerPort)/mcp")
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                            Button {
-                                Self.copyToPasteboard("http://127.0.0.1:\(chat.hostedServerPort)/mcp")
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy the URL")
-                        }
-                        HStack(spacing: 4) {
-                            Text("Token:")
-                                .foregroundColor(.secondary)
-                            Text(chat.hostedServerToken)
-                                .font(.system(.caption2, design: .monospaced))
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Button {
-                                Self.copyToPasteboard(chat.hostedServerToken)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy the bearer token — paste it into your "
-                                  + "MCP client's config. This token is not "
-                                  + "logged anywhere; treat it like a password "
-                                  + "for the duration this toggle stays on.")
-                        }
-                        Text("Every request must present this token via "
-                             + "\u{201c}Authorization: Bearer <token>\u{201d}. "
-                             + "A new token is generated each time you turn "
-                             + "this on.")
+                        Text("Listening on 127.0.0.1:\(chat.harnessPort). Connect once with:")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if let command = chat.harnessConnectCommand {
+                            HStack(spacing: 4) {
+                                Text(command)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                    .truncationMode(.middle)
+                                Button {
+                                    Self.copyToPasteboard(command)
+                                } label: {
+                                    Image(systemName: "doc.on.doc")
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Copy the command. It works before or after "
+                                      + "RISE opens and across scene switches.")
+                            }
+                        } else {
+                            Text("This build has no embedded `rise` CLI; run "
+                                 + "`rise mcp` from a RISE build instead.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.leading, 2)
                 }

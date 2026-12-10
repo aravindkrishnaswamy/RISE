@@ -2957,6 +2957,7 @@
 		D459E760CE21BCF008392251 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = FA83000131FF00010000000D /* Metal.framework */; };
 		6FB093ADF87B9C6B0391FFA6 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A6E7E0F0000000000000C0DE /* Foundation.framework */; };
 		2F800D18C34684F043CE132A /* rise-sim in Embed rise-sim worker */ = {isa = PBXBuildFile; fileRef = 5B8F031C09650C3263F1CE4D /* rise-sim */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
+		746B86AFD2D007DE4A20AB87 /* rise in Embed rise CLI */ = {isa = PBXBuildFile; fileRef = 8DD76F6C0486A84900D96B5E /* rise */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		C24074A619394CD3F9637B70 /* RadiometricFilm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A4765354AF41217912AC6466 /* RadiometricFilm.cpp */; };
 		A1B2C3D40002000100000003 /* HyperspectralRadiometricRasterizer.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40002000100000001 /* HyperspectralRadiometricRasterizer.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		BD8EF538D52001CCF0074612 /* RadiometricFilm.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A4765354AF41217912AC6466 /* RadiometricFilm.cpp */; };
@@ -3029,6 +3030,13 @@
 			remoteGlobalIDString = C3D97155B866756813B3CBAD;
 			remoteInfo = "rise-sim";
 		};
+		9A104EFE295334C45D12F8D4 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 08FB7793FE84155DC02AAC07 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8DD76F620486A84900D96B5E;
+			remoteInfo = rise;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -3050,6 +3058,17 @@
 				2F800D18C34684F043CE132A /* rise-sim in Embed rise-sim worker */,
 			);
 			name = "Embed rise-sim worker";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A6CA3DAB9DAAF00C51421081 /* Embed rise CLI */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 6;
+			files = (
+				746B86AFD2D007DE4A20AB87 /* rise in Embed rise CLI */,
+			);
+			name = "Embed rise CLI";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXCopyFilesBuildPhase section */
@@ -7180,11 +7199,13 @@
 				F24B71C42F52A211008304C4 /* Resources */,
 				633BF6768D9F4BCE9AE2F46B /* Build simulation cache importer */,
 				8E0D70B2288776768A15DA70 /* Embed rise-sim worker */,
+				A6CA3DAB9DAAF00C51421081 /* Embed rise CLI */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				A4F2FE8FD22D8C0AAE9BD69C /* PBXTargetDependency */,
+				E6317B15769A747AB4610541 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				F24B71C72F52A211008304C4 /* RISE-GUI */,
@@ -9487,6 +9508,11 @@
 			isa = PBXTargetDependency;
 			target = C3D97155B866756813B3CBAD /* rise-sim */;
 			targetProxy = 7CB3044E221441CC11320EE6 /* PBXContainerItemProxy */;
+		};
+		E6317B15769A747AB4610541 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8DD76F620486A84900D96B5E /* rise */;
+			targetProxy = 9A104EFE295334C45D12F8D4 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
