@@ -1946,6 +1946,31 @@ std::string CoupledSceneText( const std::string& group, const std::string& feed 
 		"pathtracing_pel_rasterizer\n{\n\tsamples 1\n\toidn_denoise FALSE\n}\n\n";
 }
 
+// The text of the warnings logged while capturing (a resync reports a stopped run there).
+class LiveWarnings : public virtual ILogPrinter, public virtual Implementation::Reference
+{
+public:
+	void Print( const LogEvent& event ) override
+	{
+		std::lock_guard<std::mutex> hold( mutex_ );
+		if( on_ && ( event.eType == eLog_Warning || event.eType == eLog_Error ) ) text_ += std::string( event.szMessage ) + "\n";
+	}
+	void Flush() override {}
+	void Begin() { std::lock_guard<std::mutex> hold( mutex_ ); on_ = true; text_.clear(); }
+	std::string End() { std::lock_guard<std::mutex> hold( mutex_ ); on_ = false; return text_; }
+	static LiveWarnings& Installed()
+	{
+		static LiveWarnings* capture = [] { auto* c = new LiveWarnings(); GlobalLogPriv()->AddPrinter( c ); c->release(); return c; }();
+		return *capture;
+	}
+protected:
+	~LiveWarnings() override {}
+private:
+	std::mutex mutex_;
+	bool on_ = false;
+	std::string text_;
+};
+
 // Phase 0 slice 1f: live playback steps one solver alone, so it refuses a coupled
 // simulation (a group member, or a port_source simulation) and names the run to bake,
 // where it used to step the member solo; the status does not offer it as interactive.
@@ -2009,13 +2034,35 @@ void TestLiveRefusesCoupled( const fs::path& scratch )
 		std::string error;
 		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "an uncoupled rigid simulation goes live", error );
 		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
+		LiveWarnings& warnings = LiveWarnings::Installed();
+		auto liveStatus = [&]( LiveSimulationStatus& s ) {
+			for( int i = 0; i < 2000; ++i ) { if( v.ctrl->GetLiveSimulationStatus( "ball", s ) ) return true; Sleep( 0.001 ); }
+			return false;
+		};
+		// Control: an edit that leaves the live simulation uncoupled keeps its run.
+		LiveSimulationStatus before;
+		Check( liveStatus( before ), "the live run's status" );
+		Check( v.ctrl->SetSelection( Cat::Simulation, String( "spare" ) ), "select an unrelated cloth" );
+		v.ctrl->RefreshProperties();
+		warnings.Begin();
+		Check( v.ctrl->SetPropertyForCategory( Cat::Simulation, String( "vertices_u" ), String( "11" ) ),
+			"edit the unrelated cloth" );
+		const std::string unrelated = warnings.End();
+		LiveSimulationStatus after;
+		Check( v.ctrl->LiveSimulationCount() == 1 && liveStatus( after ) &&
+			!after.failed && after.cacheKey == before.cacheKey && unrelated.find( "stopped" ) == std::string::npos,
+			"an unrelated edit keeps the live run", unrelated );
 		Check( v.ctrl->SetSelection( Cat::Simulation, String( "pair" ) ), "select the group" );
 		v.ctrl->RefreshProperties();
+		warnings.Begin();
 		Check( v.ctrl->SetPropertyForCategory( Cat::Simulation, String( "members[1]" ), String( "drop" ) ),
 			"make the live simulation a member of the group" );
 		Check( WaitFor( [&]{ return v.ctrl->LiveSimulationCount() == 0; }, 30.0 ),
 			"the resync stops the live run that became coupled",
 			std::to_string( v.ctrl->LiveSimulationCount() ) );
+		const std::string stopped = warnings.End();
+		Check( stopped.find( "live simulation `drop` stopped: `drop` is a member of simulation_group `pair`" ) != std::string::npos,
+			"and says why", stopped );
 		error.clear();
 		Check( !v.ctrl->LiveSimulationAttachSimulation( "drop", error ) &&
 			error.find( "member of simulation_group `pair`" ) != std::string::npos, "and it cannot go live again", error );
