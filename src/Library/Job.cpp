@@ -16331,6 +16331,10 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	bool predictiveAllowed = true;
 	bool domainExceeded = false;
 	bool invalidFidelityMetadata = false;
+	// Which remedy the rejection names: the EXR-output hint for a provenance
+	// route problem, the reload hint for qualification drift.
+	bool outputProvenanceHint = false;
+	bool qualificationDrift = false;
 	bool missingOpticalRecord = false;
 	bool hasFireMedia = false;
 	std::vector<FrameStoreOutput::ActiveFireMedium> fireMediaMetadata;
@@ -16413,6 +16417,7 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			(digest == fireAuthoredConfigDigests.end() || digest->second.empty())) ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 			continue;
 		}
 		FrameStoreOutput::ActiveFireMedium item;
@@ -16448,12 +16453,13 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			if( !sequenceMedium || sequenceMedium->FireSequenceSourceQualification() !=
 				sequenceManifest->second->SourceQualification() ) {
 				GlobalLog()->PrintEx( eLog_Error,
-					"Job:: fire medium '%s': the bound sequence manifest's source qualification "
-					"('%s') changed after the medium was built ('%s'); reload the fire_medium",
+					"Job:: fire medium '%s': fire cache qualification changed (bound manifest "
+					"'%s', medium built as '%s'); reload the fire_medium / reopen the simulation",
 					managerName.c_str(),sequenceManifest->second->SourceQualification().c_str(),
 					sequenceMedium ? sequenceMedium->FireSequenceSourceQualification().c_str() :
 						"not a fire sequence medium" );
 				invalidFidelityMetadata = true;
+				qualificationDrift = true;
 				reasons.insert("output_provenance_unavailable");
 			}
 		} else {
@@ -16564,12 +16570,14 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			!sameActiveBindings() ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 		}
 		if( routes.unknownRoute || (routes.sawArtifactOutput &&
 			(routes.unavailableRoute || !routes.sawPrimary ||
 			 routes.derivativeBeforePrimary)) ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 		}
 	}
 
@@ -16587,9 +16595,11 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		}
 		GlobalLog()->PrintEx( eLog_Error,
 			"Job:: fire render rejected before workers launch (lookup support "
-			"[%g,%g] nm): %s%s", static_cast<double>(wavelengthMin),
+			"[%g,%g] nm): %s%s%s", static_cast<double>(wavelengthMin),
 			static_cast<double>(wavelengthMax), joined.str().c_str(),
-			reasons.find("output_provenance_unavailable") != reasons.end() ?
+			qualificationDrift ?
+			"; fire cache qualification changed; reload the fire_medium / reopen the simulation" : "",
+			outputProvenanceHint ?
 			"; a fire render records its provenance in its primary output, which must be a linear 32-bit EXR: "
 			"make the scene's first file_rasterizeroutput `type EXR`, `bpp 32`, `color_space Rec709RGB_Linear`" : "" );
 		return false;
