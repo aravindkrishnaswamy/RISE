@@ -80,8 +80,8 @@ byte for byte on `cloth_flag_scene`: identical).
 Renders (Xcode Deployment before the edit vs make A, 3 runs each): relative RMSE ratio to the noise floor 0.97 to
 1.00; image mean ratio 0.9995 to 0.9999: numerically equivalent within sampling noise (§4.3).
 
-Why: the per-file exception in make (`CLOTH_STRICT_OBJS`, `LIQUID_STRICT_OBJS`, `M6_STRICT_OBJS`, fire and OSL
-rules) has an exact twin in the Xcode project (`COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"` on the same
+Why: the per-file exception in make (the single `STRICT_FP_LIB_SRCS` / `STRICT_FP_LIB_MM_SRCS` list in
+`build/make/rise/Makefile`, covering the cloth, liquid, coupling, fire, OSL and HyLIoS sources) has an exact twin in the Xcode project (`COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"` on the same
 sources in all three targets). The solvers are therefore compiled identically whatever the global flags are, and
 the cache code (hashing, CBOR) has no floating-point-order dependence. Residual risk: a header-only helper
 instantiated in both a strict and a non-strict source could be merged by the linker to the non-strict copy; no
@@ -213,14 +213,16 @@ under B.
    `RISE_FP_CONTRACTION_MODE = fast` (it feeds the renderer build identity; make reports `fast` too). The three Opto
    configurations already had both.
 2. Per-file flags (all three targets, 7 sources x 3 = 21 entries) so that fire-adjacent sources keep the flags they
-   had: `FireOptics.cpp`, `FireParameterSchema.cpp`, `FireProductionTables.cpp`, `FireSequence.cpp`,
-   `FireSequenceCache.cpp`, `FireSimulationRecords.cpp` get `-fno-fast-math -ffp-contract=on`;
-   `FireProductionComputeMac.mm` becomes `-fobjc-arc -fno-fast-math -ffp-contract=on`. `-ffp-contract=on` is
-   clang's default, i.e. exactly the flag they had before; they stay strict-by-default in Xcode.
+   had (state when this change was made; fire solver version 4, §8, later changed all seven to
+   `-ffp-contract=off`, which is what `project.pbxproj` carries now): `FireOptics.cpp`, `FireParameterSchema.cpp`,
+   `FireProductionTables.cpp`, `FireSequence.cpp`, `FireSequenceCache.cpp`, `FireSimulationRecords.cpp` got
+   `-fno-fast-math -ffp-contract=on`; `FireProductionComputeMac.mm` became `-fobjc-arc -fno-fast-math -ffp-contract=on`.
+   `-ffp-contract=on` is clang's default, i.e. exactly the flag they had before.
 3. Already present, unchanged: `-fno-fast-math -ffp-contract=off` on every source of make's strict lists
    (7 cloth, 6 rigid/group/coupling, 9 liquid, 6 fire solver, 8 fire production, 6 OSL; 42 sources, 3 target
-   entries each, checked by script against `CLOTH_STRICT_OBJS`, `LIQUID_STRICT_OBJS`, `M6_STRICT_OBJS` and the fire
-   and OSL rules of `Makefile`); `FireCase.cpp` keeps its own `-O3 -ffast-math ... -fno-lto`.
+   entries each; today `tests/BuildParityTest.cpp` checks this against the Makefile's `STRICT_FP_LIB_SRCS` /
+   `STRICT_FP_LIB_MM_SRCS`, replacing the earlier script check against the old `CLOTH_`/`LIQUID_`/`M6_STRICT_OBJS`
+   lists); `FireCase.cpp` keeps its own `-O3 -ffast-math ... -fno-lto`.
 
 **Proof that no fire source changed.** `clang -###` on every compile command of the Deployment `rise-sim` build
 (476 sources), before and after: the effective cc1 option set is identical for all 50 strict, OSL, fire and
@@ -325,8 +327,8 @@ the real checkout with one `make clean` and a thin rebuild. Physical consequence
 
 **The strict set.** The seven sources of §7 (`FireOptics`, `FireSimulationRecords`, `FireProductionTables`,
 `FireSequence`, `FireSequenceCache`, `FireParameterSchema`, `FireProductionComputeMac.mm`) now compile with
-`-fno-fast-math -ffp-contract=off`, exactly like the 42 of §6, in make (`FIRE_ADJACENT_STRICT_OBJS` and the
-`FireProductionComputeMac.o` rule; their test-library copies join `TEST_SAFE_FP32_OBJS` / `TEST_SAFE_FP32_MM_OBJS`) and
+`-fno-fast-math -ffp-contract=off`, exactly like the 42 of §6, in make (they are entries of `STRICT_FP_LIB_SRCS` /
+`STRICT_FP_LIB_MM_SRCS`, which also generate their test-library copies `TEST_SAFE_FP32_OBJS` / `TEST_SAFE_FP32_MM_OBJS`) and
 in Xcode (the 21 entries of §6 item 2 change `-ffp-contract=on` to `off`; contraction on was not make's strict mode).
 Two more make-only objects: `tools/fire_simulator.o` (the reference simulator; it shares `tools/fire_simulator_core.h`
 with the strict CPU backend) and `tests/FireOpticsPresetTest.o` (its mutation fixtures recompute FireOptics' PCHIP
@@ -424,3 +426,30 @@ identity records the mode, so the producer build ID of every cache changes with 
 * C, E, F, G, H through the fast tier (argued from B and D, §4.5).
 * `docs/SIMULATION_PERFORMANCE.md` §10 still says the Deployment build may write different bytes; it is superseded
   by this document and was left untouched.
+
+## 9. One strict-FP list per build project (Phase 0 slice 3)
+
+Single sources of truth, all enforced by `tests/BuildParityTest.cpp` ("strict-fp" checks):
+
+- **Library TUs.** `STRICT_FP_LIB_SRCS` (`.cpp`) and `STRICT_FP_LIB_MM_SRCS` (macOS `.mm`) in
+  `build/make/rise/Makefile`: one sorted path per line, assigned once with plain `=`. Two static pattern rules compile
+  every entry with `-fno-fast-math -ffp-contract=off` for the production objects (`librise.a`), and
+  `TEST_SAFE_FP32_OBJS` / `TEST_SAFE_FP32_MM_OBJS` derive from the same lists for the test library. Adding a strict
+  source means adding one line there and mirroring it in the projects below.
+- **Xcode** (`project.pbxproj`): every `PBXBuildFile` of a listed file, in all three targets, carries
+  `-fno-fast-math -ffp-contract=off`; no other file carries either flag (`FireCase.cpp` keeps its fast-math/no-LTO flags).
+- **Windows** (`Library.vcxproj`): `<FloatingPointModel>Strict</FloatingPointModel>` plus
+  `<PrecompiledHeader>NotUsing</PrecompiledHeader>` on every listed `.cpp` (unconditional, so Debug|x64 and Release|x64;
+  no conditional or project-wide model allowed). `NotUsing` also fixes C4651-C4653 on the `Premixed*` files.
+- **Android** (`rise-android/CMakeLists.txt`): `RISE_STRICT_FP_LIB_SRCS` with one `set_source_files_properties` call.
+- **Known gaps (owner decision: leave as is).** Not strict on Android: `FireCondensableStream`, `FireParameterSchema`,
+  `PremixedBurnerSolver`, `PremixedChemistry`, `PremixedProjection`, `PremixedVenturiModel`, `FireOptics`,
+  `FireProductionTables`, `FireSequence`, `FireSequenceCache`, `FireSimulationRecords`, `PremixedChemistryRecords`.
+  Not strict on Windows (`/fp:precise`): `FireParameterSchema`, `FireOptics`, `FireProductionTables`, `FireSequence`,
+  `FireSequenceCache`, `FireSimulationRecords`. They are recorded in `BuildParityTest.cpp`
+  (`androidKnownGap`, `vcxKnownGap`); the test fails when one is closed, so the entry must then be deleted.
+  Closing a gap changes that platform's fire numerics (table package, records, keys).
+- **Strict tests.** `STRICT_FP_TESTS` in the Makefile (compiled `-fno-fast-math -ffp-contract=off`; the two tests that
+  link the full LTO library objects use the library flags) equals `RISE_STRICT_FP_TESTS` in
+  `rise-tests/CMakeLists.txt` (`/fp:strict`). `FireSimulationSolverTest` and `SSSNearUnityFresnelTest` stay out of it
+  on purpose (`TESTS_LINK_LTO`, FMA-pinned).
