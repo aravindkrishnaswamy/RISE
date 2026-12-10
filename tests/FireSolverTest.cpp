@@ -26,8 +26,10 @@
 // backend (parameter backend "cpu").  The legacy-export checks (VDB frames,
 // sealed sequence manifest, capstone identity) need a build with OpenVDB.
 //
-// Every fire run and every configuration runs in a child process: the fire
-// library keeps process-wide state (one fire solver per process).
+// Every fire run and every configuration runs in a child process, so each
+// starts from a clean process (environment, Metal contexts, timings).  The
+// fire library itself keeps no per-run process state: the two-solvers child
+// runs two fire solvers concurrently in one process.
 #include "../src/Library/Simulation/SimulationWorker.h"
 #include "../src/Library/Simulation/SimulationHost.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
@@ -37,6 +39,8 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
 #include "../src/Library/Simulation/Fire/FireRun.h"
+#include "../src/Library/Simulation/Fire/FireStepRunner.h"
+#include "../src/Library/Simulation/SimulationParameterSchema.h"
 #include "../tools/FireRunConfigEnvironment.h"
 #include "TestChildProcess.h"
 #include "TestTempDir.h"
@@ -150,16 +154,50 @@ int StartMismatchChild(const char* parameterFile, const char* side)
 	return 1;
 }
 
-struct CountingSink final : IFrameSink {
-	std::int64_t frames = 0;
-	bool Publish(std::int64_t, const std::string&, double, std::shared_ptr<const Bytes>, const Bytes&, std::string&) override
-		{ ++frames; return true; }
+// Keeps every published frame's payload, by index.
+struct RecordingSink final : IFrameSink {
+	std::map<std::int64_t, Bytes> frames;
+	bool Publish(std::int64_t index, const std::string&, double, std::shared_ptr<const Bytes> payload, const Bytes&,
+		std::string&) override
+		{ frames[index] = payload ? *payload : Bytes(); return true; }
 };
 
-// Child entry (Phase 0 slice 1c): two fire solvers live in one process at once,
-// configure with different run settings (the second in fast mode), and each
-// runs in memory -- no side-output directory, so no legacy export, in its
-// runner's private working directory -- to its first frame.
+std::unique_ptr<ISimulationSolver> ConfiguredSolver(const V& parameters, std::string& key, std::string& error)
+{
+	auto solver = CreateSolver("fire.methane", error);
+	SolverDescription d;
+	NoSceneInputs inputs;
+	if (!solver || !solver->Configure(parameters, inputs, d, error) || !PrepareCacheDescription(d, inputs, "", error))
+		return nullptr;
+	key = d.cache.key;
+	return solver;
+}
+
+// Starts an in-memory run (no side-output directory) and publishes `frames` frames.
+bool RunFrames(ISimulationSolver& solver, int frames, RecordingSink& sink, std::string& error)
+{
+	if (!solver.Start(error)) return false;
+	for (int i = 0; i < frames; ++i) {
+		AdvanceRequest request;
+		AdvanceResult result;
+		if (!solver.Advance(request, sink, nullptr, nullptr, result, error)) return false;
+	}
+	return true;
+}
+
+std::string Digest(const RecordingSink& sink, std::int64_t index)
+{
+	const auto found = sink.frames.find(index);
+	return found == sink.frames.end() ? std::string("missing") : RISECBOR64::SHA256Hex(found->second);
+}
+
+// Child entry (Phase 0 slice 1c): no fire state is shared between runs.  Each line
+// prints frame digests; the parent compares them.
+//   REFERENCE  certified and fast runs, each alone, in memory, frames 0..2 / 0..1
+//   CONCURRENT a certified and a fast solver on two threads at once, frames 0..1
+//   RESTORED   a certified run checkpointed after frame 1, restored in memory into a
+//              new solver while another solver lives, frame 2
+//   KEYS       the two configurations' cache keys
 int TwoSolversChild(const char* parameterFile)
 {
 	std::string error;
@@ -168,23 +206,91 @@ int TwoSolversChild(const char* parameterFile)
 	V::Members fastMembers = parameters.GetMap();
 	fastMembers.emplace_back("mode", V::String("fast"));
 	const V fastParameters = V::MapValue(fastMembers);
-	auto first = CreateSolver("fire.methane", error), second = CreateSolver("fire.methane", error);
-	SolverDescription a, b;
-	NoSceneInputs inputs;
-	if (!first || !second || !first->Configure(parameters, inputs, a, error) ||
-		!PrepareCacheDescription(a, inputs, "", error) || !second->Configure(fastParameters, inputs, b, error) ||
-		!PrepareCacheDescription(b, inputs, "", error)) {
-		std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 1; }
-	std::cout << "BOTH_CONFIGURED " << a.cache.key << " " << b.cache.key << "\n";
-	if (!first->Start(error) || !second->Start(error)) { std::cout << "START_REFUSED " << error << "\n"; return 2; }
-	CountingSink firstSink, secondSink;
-	AdvanceRequest request;
-	AdvanceResult firstResult, secondResult;
-	if (!first->Advance(request, firstSink, nullptr, nullptr, firstResult, error) ||
-		!second->Advance(request, secondSink, nullptr, nullptr, secondResult, error)) {
-		std::cout << "ADVANCE_FAILED " << error << "\n"; return 3; }
-	std::cout << "BOTH_ADVANCED " << firstSink.frames << " " << secondSink.frames << "\n";
-	return 0;   // both runs are abandoned and joined as the solvers are destroyed
+	std::string certifiedKey, fastKey;
+	RecordingSink certifiedAlone, fastAlone;
+	{
+		auto certified = ConfiguredSolver(parameters, certifiedKey, error);
+		if (!certified || !RunFrames(*certified, 3, certifiedAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
+	{
+		auto fast = ConfiguredSolver(fastParameters, fastKey, error);
+		if (!fast || !RunFrames(*fast, 2, fastAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
+	std::cout << "KEYS " << certifiedKey << " " << fastKey << "\n";
+	std::cout << "REFERENCE " << Digest(certifiedAlone, 0) << " " << Digest(certifiedAlone, 1) << " "
+		<< Digest(certifiedAlone, 2) << " " << Digest(fastAlone, 0) << " " << Digest(fastAlone, 1) << "\n";
+	// Two solvers, both configured before either runs, stepping concurrently.
+	std::string keyA, keyB, errorA, errorB;
+	auto first = ConfiguredSolver(parameters, keyA, errorA);
+	auto second = ConfiguredSolver(fastParameters, keyB, errorB);
+	if (!first || !second) { std::cout << "CONFIGURE_REFUSED " << errorA << errorB << "\n"; return 3; }
+	RecordingSink firstSink, secondSink;
+	bool firstOK = false, secondOK = false;
+	std::thread a([&] { firstOK = RunFrames(*first, 2, firstSink, errorA); });
+	std::thread b([&] { secondOK = RunFrames(*second, 2, secondSink, errorB); });
+	a.join();
+	b.join();
+	if (!firstOK || !secondOK) { std::cout << "CONCURRENT_FAILED " << errorA << " | " << errorB << "\n"; return 4; }
+	std::cout << "CONCURRENT " << Digest(firstSink, 0) << " " << Digest(firstSink, 1) << " "
+		<< Digest(secondSink, 0) << " " << Digest(secondSink, 1) << "\n";
+	first.reset();
+	second.reset();
+	// In-memory checkpoint and restore, with a second solver alive.
+	Bytes checkpoint;
+	{
+		std::string key;
+		auto interrupted = ConfiguredSolver(parameters, key, error);
+		RecordingSink sink;
+		if (!interrupted || !RunFrames(*interrupted, 2, sink, error) || !interrupted->Checkpoint(checkpoint, error)) {
+			std::cout << "CHECKPOINT_FAILED " << error << "\n"; return 5; }
+	}
+	{
+		std::string key, otherKey;
+		auto restored = ConfiguredSolver(parameters, key, error);
+		auto other = ConfiguredSolver(fastParameters, otherKey, error);
+		RecordingSink sink;
+		AdvanceRequest request;
+		AdvanceResult result;
+		if (!restored || !other || !restored->Restore(checkpoint, error) || !other->Start(error) ||
+			!restored->Advance(request, sink, nullptr, nullptr, result, error)) {
+			std::cout << "RESTORE_FAILED " << error << "\n"; return 6; }
+		std::cout << "RESTORED " << Digest(sink, 2) << "\n";
+	}
+	return 0;   // every run is abandoned and joined as its solver is destroyed
+}
+
+// Child entry: the run-control parameter `workers` through the scene path -- a
+// fire_simulation chunk's values, translated and completed by the fire schema
+// exactly as a scene bake passes them to Configure -- and a run to its second
+// frame (an accepted physics step past t=0).  Prints the predicted and configured
+// cache keys and the digest of the published frames (a checkpoint would differ:
+// it records the worker count, FireRunCheckpoint's workerCountHistory).  With
+// workers "-" (left unset) only the keys are printed.
+int SchemaWorkersChild(const char* workers, const char* backend)
+{
+	std::string error;
+	if (!RegisterFireSolver(error)) return 1;
+	const ParameterSchema& schema = FireParameterSchema();
+	SchemaFieldValues chunk{{"tier", {"6"}}, {"frame_origin_s", {"0"}}, {"end_time_s", {"0.07"}}};
+	if (std::strcmp(workers, "-") != 0) chunk["workers"] = {workers};
+	if (std::strcmp(backend, "cpu") == 0) chunk["backend"] = {"cpu"};
+	V translated, completed, effective;
+	std::vector<std::string> sceneInputs;
+	std::uint64_t frames = 0;
+	if (!TranslateSchemaChunk(schema, chunk, translated, sceneInputs, error) ||
+		!schema.completeParameters(translated, completed, error) ||
+		!schema.predictEffectiveParameters(completed, nullptr, effective, frames, error)) {
+		std::cout << "SCHEMA_REFUSED " << error << "\n"; return 2; }
+	std::string predicted, key;
+	if (!MakeCacheKey("fire.methane", schema.solverVersion, effective, {}, predicted, error)) return 2;
+	auto solver = ConfiguredSolver(completed, key, error);
+	if (!solver) { std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 3; }
+	std::cout << "PREDICTED " << predicted << "\nCONFIGURED " << key << "\n";
+	if (std::strcmp(workers, "-") == 0) return 0;
+	RecordingSink sink;
+	if (!RunFrames(*solver, 2, sink, error) || sink.frames.size() != 2) { std::cout << "RUN_FAILED " << error << "\n"; return 4; }
+	std::cout << "FRAMES " << RISECBOR64::SHA256Hex(sink.frames[0]) << RISECBOR64::SHA256Hex(sink.frames[1]) << "\n";
+	return 0;
 }
 
 #if defined(RISE_ENABLE_OPENVDB)
@@ -596,23 +702,105 @@ void Configuration(const fs::path& root, bool metal)
 	Check(metal ? (mismatch == 0 && mismatchLog.find("STARTED") != std::string::npos) :
 		mismatchLog.find("Metal") != std::string::npos,
 		"Start does not depend on the process environment after Configure", mismatchLog);
-	// Slice 1c: no process-wide fire state -- two solvers configure with different
-	// settings and both run in memory (no side-output directory) to their first frame.
-	V::Members zero{{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(6)}};
+	// Slice 1c: no process-wide fire state.  A certified and a fast solver run alone,
+	// then concurrently on two threads, each in memory (no side-output directory) past
+	// its first accepted physics step; then a certified run restores in memory.  Every
+	// frame must equal its single-solver reference byte for byte.  (Tier 4, the coarse
+	// smoke tier, keeps it short.)
+	V::Members zero{{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}};
 	if (!metal) zero.emplace_back("backend", V::String("cpu"));
 	RISECBOR64::Encode(V::MapValue(zero), bytes, &error);
 	WriteBytes(root/"zero.cbor", bytes);
+	const auto twoStart = std::chrono::steady_clock::now();
 	const int two = Run({"--two-solvers-child", (root/"zero.cbor").string()}, {}, root/"two.log");
 	const std::string twoLog = ReadText(root/"two.log");
-	std::string keyA, keyB;
+	auto fields = [&twoLog](const char* tag) {
+		std::vector<std::string> out;
+		const auto at = twoLog.find(std::string(tag) + " ");
+		if (at == std::string::npos) return out;
+		std::istringstream line(twoLog.substr(at + std::strlen(tag) + 1, twoLog.find('\n', at) - at - std::strlen(tag) - 1));
+		for (std::string f; line >> f;) out.push_back(f);
+		return out;
+	};
+	const auto keys = fields("KEYS"), reference = fields("REFERENCE"), concurrent = fields("CONCURRENT"),
+		restored = fields("RESTORED");
+	const bool referenceOK = keys.size() == 2 && keys[0].size() == 64 && keys[0] != keys[1] && reference.size() == 5 &&
+		std::none_of(reference.begin(), reference.end(), [](const std::string& d) { return d.size() != 64; }) &&
+		reference[1] != reference[0] && reference[4] != reference[3];
+	Check(two == 0 && referenceOK, "a certified and a fast fire solver each run in memory (no side-output directory) "
+		"past their first accepted step, with different keys", twoLog);
+	Check(referenceOK && concurrent.size() == 4 && concurrent[0] == reference[0] && concurrent[1] == reference[1] &&
+		concurrent[2] == reference[3] && concurrent[3] == reference[4],
+		"a certified and a fast solver running concurrently on two threads publish the same frames as each alone", twoLog);
+	Check(referenceOK && restored.size() == 1 && restored[0] == reference[2],
+		"an in-memory restore with another solver alive continues to the reference frame byte for byte", twoLog);
+	std::cout << "two-solver checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-twoStart).count()
+		<< " s\n";
+
+	// The runner's private directory: unique per runner, reset on a fresh start (an
+	// earlier failed restore leaves nothing behind), removed with the runner, and a
+	// stale directory from a crashed process (older than a day, owner gone) is swept.
 	{
-		const auto at = twoLog.find("BOTH_CONFIGURED ");
-		if (at != std::string::npos) std::istringstream(twoLog.substr(at + 16)) >> keyA >> keyB;
+		std::string why;
+		fs::path a, b;
+		const fs::path temp = fs::temp_directory_path();
+		const fs::path stale = temp / (std::string(FireRun::FireStepRunner::ScratchPrefix) + "1-stale-test");
+		const fs::path fresh = temp / (std::string(FireRun::FireStepRunner::ScratchPrefix) + "1-fresh-test");
+		fs::create_directories(stale / "run");
+		fs::create_directories(fresh / "run");
+		WriteText(stale / "owner.pid", "999999999\n");
+		WriteText(fresh / "owner.pid", "999999999\n");
+		std::error_code ec;
+		fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(48), ec);
+		bool ok = !ec;
+		{
+			FireRun::FireStepRunner first{FireRunConfig()}, second{FireRunConfig()};
+			ok = ok && first.ScratchDirectory(a, why) && second.ScratchDirectory(b, why) && a != b &&
+				fs::is_directory(a) && fs::is_regular_file(a.parent_path() / "owner.pid");
+			WriteText(a / "leftover", "x");
+			fs::path again;
+			ok = ok && first.ScratchDirectory(again, why, true) && again == a && fs::is_empty(a);
+		}
+#if defined(_WIN32)
+		const bool swept = true;   // Windows keeps stale directories (documented in FireStepRunner.h)
+#else
+		const bool swept = !fs::exists(stale);
+#endif
+		ok = ok && !fs::exists(a.parent_path()) && !fs::exists(b.parent_path()) && swept && fs::exists(fresh);
+		fs::remove_all(stale, ec);
+		fs::remove_all(fresh, ec);
+		Check(ok, "each fire run's private directory is unique, reset on a fresh start, removed with its runner, and "
+			"stale directories of dead processes are swept", why);
 	}
-	const bool twoOK = two == 0 && keyA.size() == 64 && keyB.size() == 64 && keyA != keyB &&
-		twoLog.find("BOTH_ADVANCED 1 1") != std::string::npos;
-	Check(twoOK, "two fire solvers exist in one process, configure with different settings and each runs in memory "
-		"(no side-output directory) to its first frame", twoLog);
+
+	// The run-control parameter workers through the scene path (chunk -> schema -> Configure):
+	// accepted, never keyed, and the run's state is identical at 1 and 4 workers.
+	{
+		const char* backend = metal ? "metal" : "cpu";
+		const int none = Run({"--schema-workers-child", "-", backend}, {}, root/"workers_none.log");
+		const int one = Run({"--schema-workers-child", "1", backend}, {}, root/"workers_1.log");
+		const int four = Run({"--schema-workers-child", "4", backend}, {}, root/"workers_4.log");
+		auto value = [](const fs::path& log, const char* tag) {
+			const std::string text = ReadText(log);
+			const auto at = text.find(std::string(tag) + " ");
+			return at == std::string::npos ? std::string() : text.substr(at + std::strlen(tag) + 1, 64);
+		};
+		const std::string k0 = value(root/"workers_none.log", "PREDICTED"), c0 = value(root/"workers_none.log", "CONFIGURED");
+		const std::string k1 = value(root/"workers_1.log", "PREDICTED"), c1 = value(root/"workers_1.log", "CONFIGURED");
+		const std::string k4 = value(root/"workers_4.log", "PREDICTED"), c4 = value(root/"workers_4.log", "CONFIGURED");
+		auto frames = [](const fs::path& log) {
+			const std::string text = ReadText(log);
+			const auto at = text.find("FRAMES ");
+			return at == std::string::npos ? std::string() : text.substr(at + 7, 128);
+		};
+		const std::string s1 = frames(root/"workers_1.log"), s4 = frames(root/"workers_4.log");
+		Check(none == 0 && one == 0 && four == 0 && k0.size() == 64 && k0 == c0 && k1 == k0 && c1 == k0 &&
+			k4 == k0 && c4 == k0,
+			"a scene's workers parameter is accepted and never changes the predicted or configured cache key",
+			ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
+		Check(s1.size() == 128 && s1 == s4, "a run through the scene path publishes byte-identical frames 0 and 1 "
+			"at 1 and 4 workers", ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
+	}
 	std::cout << "configuration checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()
 		<< " s\n";
 }
@@ -998,6 +1186,7 @@ int main(int argc, char** argv)
 	if (argc == 3 && std::strcmp(argv[1], "--configure-child") == 0) return ConfigureChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--start-mismatch-child") == 0) return StartMismatchChild(argv[2], argv[3]);
 	if (argc == 3 && std::strcmp(argv[1], "--two-solvers-child") == 0) return TwoSolversChild(argv[2]);
+	if (argc == 4 && std::strcmp(argv[1], "--schema-workers-child") == 0) return SchemaWorkersChild(argv[2], argv[3]);
 #if defined(RISE_ENABLE_OPENVDB)
 	if (argc == 3 && std::strcmp(argv[1], "--capstone-child") == 0) return CapstoneChild(argv[2]);
 #endif
