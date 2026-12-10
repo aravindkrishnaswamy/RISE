@@ -3013,6 +3013,14 @@ namespace RISE
 			//! trusted-OPERATOR surface (the root comes from the operator's
 			//! environment above, never from agent input; the agent only picks
 			//! names off the operator's own index).
+			//!
+			//! TOOL GUIDES (doc 92 S3): a name of the form "tool:<verb>" is
+			//! served from the SIBLING directory `skills/tools/<verb>.md`
+			//! (the skills root's parent + "tools/"), never listed in the
+			//! index.  <verb> must be [a-z0-9_]+ and must exist as a regular
+			//! *.md file in that directory (same membership gate).  The long
+			//! prose the MCP tools/list diet removed from descriptions lives
+			//! there.
 			static AgentSkillResult ReadSkill( const std::string& name = std::string() );
 
 			//! S0.2: the SINGLE-SOURCE rendering of a ReadSkill("") index
@@ -7694,6 +7702,10 @@ namespace RISE
 				mReferenceImages = std::move( images );
 			}
 
+			//! True when a host registered at least one reference image
+			//! (doc 92 S3: compare_to_reference is advertised only then).
+			bool HasReferenceImages() const { return !mReferenceImages.empty(); }
+
 			//! compare_to_reference: render the live head at the NAMED
 			//! reference's exact pixel dims (see AgentCompareToReferenceParams'
 			//! doc for the quality/samples tradeoff and the camera-override
@@ -8156,6 +8168,9 @@ namespace RISE
 			//!   MODEL-FACING (list every reason + retriability + what to do):
 			//!   * src/Library/Agent/AgentMcpAdapter.cpp -- the read_viewport
 			//!     tool description (the model-facing MCP schema)
+			//!   * skills/tools/read_viewport.md -- the long-form read_viewport
+			//!     tool guide (doc 92 S3 moved the full reason list out of the
+			//!     MCP description, which now only points here)
 			//!   * skills/agent/observe-modes.md -- in the "Anything when
 			//!     available:false" cell of the observe-verb table; in "Hard
 			//!     warnings" item 3's reason/retriable/action table; in the

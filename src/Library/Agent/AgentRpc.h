@@ -119,6 +119,11 @@ namespace RISE
 		//! as the parity oracle.
 		bool        AgentRpcVerbIsReadSafe( const std::string& method );
 
+		//! Exported view of AgentRpc.cpp's IsProposeSafeVerb (the six verbs that
+		//! reach AgentSession under Propose autonomy).  AgentMcpAdapter's
+		//! GuiReview visibility derives from IsReadSafe + this (doc 92 S3).
+		bool        AgentRpcVerbIsProposeSafe( const std::string& method );
+
 		//! Launch-time wire autonomy posture (class default: Commit; CLI default: Read).
 		enum class AgentAutonomy
 		{

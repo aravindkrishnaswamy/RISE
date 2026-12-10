@@ -37,6 +37,8 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <map>
+#include <set>
 #include <string>
 // Round-8 review P2: per-process temp filenames -- see WriteTemp below.
 #ifdef _WIN32
@@ -1359,15 +1361,25 @@ int main()
 			const std::string name = tools.at( i ).get( "name" ).asString();
 			const JsonValue& ann = tools.at( i ).get( "annotations" );
 			Check( ann.isObject(), "S1 tool '" + name + "' carries annotations" );
-			const bool changesState = ( name == "set_render_anchor" || name == "file_build_plan" ||
-			                            name == "finish_element" || name == "reopen_element" ||
-			                            name == "imagine_scene" || name == "render_cancel" );
-			Check( ann.get( "readOnlyHint" ).asBool( false ) == ( AgentRpcVerbIsReadSafe( name ) && !changesState ),
-			       "S1 tool '" + name + "' readOnlyHint == read-safe predicate minus session-state mutators" );
+			// LITERAL expected sets (deliberately NOT derived from the
+			// implementation's own exception list, so a wrong entry there fails).
+			static const std::set<std::string> kExpectReadOnly = {
+				"read_document", "read_schema", "read_skill", "validate", "render",
+				"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
+				"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
+				"scene_inventory", "compare_to_reference", "list_proposals" };
+			static const std::set<std::string> kExpectDestructive = {
+				"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
+				"propose_patch", "propose_patches", "replace_geometry_scaffold",
+				"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
+				"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
+				"resolve_proposal" };
+			const bool changesState = ( kExpectReadOnly.count( name ) == 0 && AgentRpcVerbIsReadSafe( name ) );
+			Check( ann.get( "readOnlyHint" ).asBool( false ) == ( kExpectReadOnly.count( name ) != 0 ),
+			       "S1 tool '" + name + "' readOnlyHint matches the literal read-only list" );
 			Check( ann.has( "openWorldHint" ) && !ann.get( "openWorldHint" ).asBool( true ),
 			       "S1 tool '" + name + "' openWorldHint == false" );
-			const bool destructive = ( name == "remove_chunk" || name == "remove_chunks" ||
-			                           name == "revert_to_revision" );
+			const bool destructive = ( kExpectDestructive.count( name ) != 0 );
 			Check( ann.get( "destructiveHint" ).asBool( !destructive ) == destructive,
 			       "S1 tool '" + name + "' destructiveHint is " + ( destructive ? "true" : "false" ) );
 			if( AgentRpcVerbIsReadSafe( name ) && !changesState )
@@ -1422,6 +1434,178 @@ int main()
 		}
 		AgentSession::SetBuildPlanGateDefaultEnabled( false );
 		std::remove( startPath.c_str() );
+	}
+
+	//----------------------------------------------------------------------
+	// S3 (doc 92): tools/list diet.  Advertised <=> routable per session
+	// class, a byte budget per class, and per-description caps.  InProcess
+	// stays the long, unfiltered 54-tool list.
+	//----------------------------------------------------------------------
+	std::printf( "[S3] tools/list diet: advertised <=> routable, byte budgets, caps\n" );
+	{
+		static const char* const kAllTools[] = {
+			"read_document", "read_schema", "read_skill", "validate", "file_build_plan",
+			"finish_element", "reopen_element", "build_element", "place_element", "imagine_scene",
+			"set_render_anchor", "propose_patch", "propose_patches", "insert_chunk", "insert_chunks",
+			"insert_material_scaffold", "insert_geometry_scaffold", "replace_geometry_scaffold",
+			"remove_chunk", "remove_chunks", "collapse_to_instances", "vary_material", "fix_blend_scale",
+			"add_wear", "add_wetness", "make_fabric", "add_fuzz", "revert_to_revision", "render",
+			"render_status", "render_wait", "render_cancel", "sim_list", "sim_status", "sim_wait",
+			"sim_bake", "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache",
+			"sim_param_get", "sim_param_set", "read_image", "read_viewport", "query_object_at",
+			"scene_inventory", "light_scene", "populate_scene", "environment_scene", "frame_scene",
+			"compare_to_reference", "list_proposals", "resolve_proposal" };
+		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
+		Check( kAllCount == 54, "S3 literal tool roster has 54 names" );
+
+		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
+		const ClassCase cases[] = {
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  37, 52000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  37, 52000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    37, 52000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 37, 52000 },
+			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
+
+		for( const ClassCase& c : cases ) {
+			AgentMcpAdapter a( nullptr, c.aut, c.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9100, "tools/list", JsonValue::MakeObject() ) ), 9100 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			std::set<std::string> listed;
+			std::size_t bytes = 0;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				listed.insert( tools.at( i ).get( "name" ).asString() );
+				bytes += JsonSerialize( tools.at( i ) ).size();
+			}
+			std::printf( "    %-18s %2zu tools %6zu bytes (budget %zu)\n", c.label, tools.size(), bytes, c.maxBytes );
+			Check( tools.size() == c.tools, std::string( "S3 " ) + c.label + " advertises the expected tool count" );
+			Check( bytes <= c.maxBytes, std::string( "S3 " ) + c.label + " tools/list is within its byte budget" );
+
+			// advertised <=> routable (a hidden tool answers -32601; an advertised one never does)
+			for( std::size_t i = 0; i < kAllCount; ++i ) {
+				const std::string name = kAllTools[i];
+				JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( 9200 + static_cast<int>( i ), name, JsonValue::MakeObject() ) ),
+				                             9200 + static_cast<int>( i ) );
+				const bool methodNotFound = r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32601;
+				Check( methodNotFound == ( listed.count( name ) == 0 ),
+				       std::string( "S3 " ) + c.label + ": '" + name + "' is " +
+				       ( listed.count( name ) ? "advertised and routable" : "hidden and answers -32601" ) );
+			}
+
+			// caps (description <= 400, property <= 120; render's `mode` is the one exception)
+			if( c.aut == AgentAutonomy::Commit ) {
+				for( std::size_t i = 0; i < tools.size(); ++i ) {
+					const std::string name = tools.at( i ).get( "name" ).asString();
+					Check( tools.at( i ).get( "description" ).asString().size() <= 400,
+					       std::string( "S3 " ) + c.label + " '" + name + "' description <= 400 chars" );
+					std::vector<std::pair<std::string, const JsonValue*> > stack;
+					stack.push_back( std::make_pair( std::string(), &tools.at( i ).get( "inputSchema" ) ) );
+					while( !stack.empty() ) {
+						const std::string path = stack.back().first;
+						const JsonValue* node = stack.back().second;
+						stack.pop_back();
+						if( const JsonValue* props = node->find( "properties" ) ) {
+							for( const auto& m : props->members() ) {
+								const std::string cp = path.empty() ? m.first : path + "." + m.first;
+								const std::size_t len = m.second.get( "description" ).asString().size();
+								const bool exempt = ( name == "render" && cp == "mode" );
+								Check( exempt || len <= 120,
+								       std::string( "S3 " ) + c.label + " '" + name + "." + cp + "' property description <= 120 chars (is " +
+								       std::to_string( len ) + ")" );
+								stack.push_back( std::make_pair( cp, &m.second ) );
+							}
+						}
+						if( const JsonValue* items = node->find( "items" ) )
+							stack.push_back( std::make_pair( path + "[]", items ) );
+					}
+				}
+			}
+		}
+
+		// Spot checks per class.
+		{
+			auto listOf = []( McpSessionClass cls, AgentAutonomy aut, int id ) {
+				AgentMcpAdapter a( nullptr, aut, cls );
+				JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+				std::map<std::string, std::string> m;
+				const JsonValue& t = env.get( "result" ).get( "tools" );
+				for( std::size_t i = 0; i < t.size(); ++i )
+					m[ t.at( i ).get( "name" ).asString() ] = t.at( i ).get( "description" ).asString();
+				return m;
+			};
+			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
+			for( const char* n : { "light_scene", "imagine_scene", "build_element", "file_build_plan", "place_element",
+			                       "resolve_proposal", "list_proposals", "compare_to_reference", "render_status",
+			                       "render_wait", "render_cancel", "sim_bake" } )
+				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
+			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render" } )
+				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
+			Check( hl.count( "render" ) && hl.at( "render" ).find( "256" ) != std::string::npos &&
+			       hl.at( "render" ).find( "tool:render" ) != std::string::npos,
+			       "S3 gotcha spot check: render keeps the 256 px cap and the tool: guide pointer" );
+			Check( hl.count( "insert_chunk" ) && hl.at( "insert_chunk" ).find( "bdpt" ) != std::string::npos,
+			       "S3 gotcha spot check: insert_chunk keeps the rasterizer allowlist" );
+			Check( hl.count( "propose_patch" ) && hl.at( "propose_patch" ).find( "conflict" ) != std::string::npos,
+			       "S3 gotcha spot check: propose_patch keeps the conflict protocol" );
+
+			const std::map<std::string, std::string> rv = listOf( McpSessionClass::GuiReview, AgentAutonomy::Propose, 9401 );
+			Check( rv.count( "list_proposals" ) == 1, "S3 GuiReview shows list_proposals" );
+			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
+			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_cancel", "resolve_proposal" } )
+				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );
+			for( const char* n : { "propose_patch", "insert_chunks", "remove_chunks", "set_render_anchor", "read_viewport", "sim_param_get" } )
+				Check( rv.count( n ) == 1, std::string( "S3 GuiReview keeps '" ) + n + "'" );
+
+			// The render schema lost `target` (needs the hidden file_build_plan) and kept `mode`.
+			AgentMcpAdapter ra( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue renv = ParseResponse( ra.HandleLine( Req( 9402, "tools/list", JsonValue::MakeObject() ) ), 9402 );
+			const JsonValue& rt = renv.get( "result" ).get( "tools" );
+			for( std::size_t i = 0; i < rt.size(); ++i ) {
+				if( rt.at( i ).get( "name" ).asString() != "render" ) continue;
+				const JsonValue& props = rt.at( i ).get( "inputSchema" ).get( "properties" );
+				Check( !props.has( "target" ) && props.has( "mode" ) && props.has( "imageMaxEdge" ),
+				       "S3 external render schema drops `target`, keeps `mode`" );
+				Check( props.get( "mode" ).get( "description" ).asString().find( "wireframe" ) != std::string::npos,
+				       "S3 render's `mode` keeps its generated view-mode list" );
+			}
+
+			// compare_to_reference appears once a host registers a reference.
+			std::ifstream in( "scenes/Templates/empty_starter.RISEscene", std::ios::binary );
+			std::string starter( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+			const std::string path = WriteTemp( "rise_mcp_adapter_s3_starter.RISEscene", starter );
+			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( path );
+			Check( u != nullptr, "S3 loaded a session for the reference-image check" );
+			if( u ) {
+				AgentSession* raw = u.get();
+				AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::Headless );
+				auto has = [&]( int id ) {
+					JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+					const JsonValue& t = env.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < t.size(); ++i )
+						if( t.at( i ).get( "name" ).asString() == "compare_to_reference" ) return true;
+					return false;
+				};
+				Check( !has( 9403 ), "S3 compare_to_reference is hidden with no registered references" );
+				AgentReferenceImage ref; ref.name = "view1"; ref.pngBytes = "x";
+				raw->SetReferenceImages( std::vector<AgentReferenceImage>( 1, ref ) );
+				Check( has( 9404 ), "S3 compare_to_reference appears once a reference is registered" );
+			}
+			std::remove( path.c_str() );
+		}
+
+		// InProcess is untouched: all 54, long descriptions, no pointer.
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9500, "tools/list", JsonValue::MakeObject() ) ), 9500 );
+			const JsonValue& t = env.get( "result" ).get( "tools" );
+			Check( t.size() == 54, "S3 InProcess still advertises all 54 tools" );
+			bool longRender = false, anyPointer = false;
+			for( std::size_t i = 0; i < t.size(); ++i ) {
+				const std::string d = t.at( i ).get( "description" ).asString();
+				if( t.at( i ).get( "name" ).asString() == "render" && d.size() > 4000 ) longRender = true;
+				if( d.find( "More: read_skill" ) != std::string::npos ) anyPointer = true;
+			}
+			Check( longRender && !anyPointer, "S3 InProcess descriptions are the long originals (no tool: pointers)" );
+		}
 	}
 
 	//----------------------------------------------------------------------

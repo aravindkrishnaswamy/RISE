@@ -1652,6 +1652,64 @@ static void TestToolRound( AgentRpcDispatcher& rpc )
 	       "the next body carries the skill markdown (direction convention present)" );
 }
 
+
+// Doc 92 S3: the "tool:<verb>" namespace -> skills/tools/<verb>.md.
+static void TestToolGuides()
+{
+	std::printf( "S3: tool guides (tool:<verb>)...\n" );
+	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+
+	// Every verb an external class can advertise has a guide.
+	static const char* const kGuided[] = {
+		"read_document", "read_schema", "read_skill", "validate", "propose_patch", "propose_patches",
+		"insert_chunk", "insert_chunks", "insert_material_scaffold", "insert_geometry_scaffold",
+		"replace_geometry_scaffold", "remove_chunk", "remove_chunks", "collapse_to_instances",
+		"vary_material", "fix_blend_scale", "add_wear", "add_wetness", "make_fabric", "add_fuzz",
+		"revert_to_revision", "set_render_anchor", "render", "sim_list", "sim_status", "sim_wait",
+		"sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek", "sim_cache", "sim_param_get",
+		"sim_param_set", "read_image", "read_viewport", "query_object_at", "scene_inventory",
+		"compare_to_reference", "list_proposals" };
+	for( const char* v : kGuided ) {
+		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
+		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,
+		       std::string( "tool guide for '" ) + v + "' is served and titled" );
+	}
+
+	// The index never lists tool guides.
+	const AgentSkillResult idx = AgentSession::ReadSkill();
+	bool leaked = false;
+	for( const AgentSkillEntry& e : idx.index ) if( e.name.find( "tool" ) == 0 ) leaked = true;
+	Check( idx.index.size() == kSeedSkillCount && !leaked, "the skills index does not list tool guides" );
+
+	// Traversal and malformed names are rejected, serving nothing.
+	for( const char* bad : { "tool:", "tool:../agent/hair-and-fur", "tool:..", "tool:Render", "tool:render/x",
+	                         "tool:render\\x", "tool:re nder", "tool:render.md", "tool:no_such_verb" } ) {
+		const AgentSkillResult r = AgentSession::ReadSkill( bad );
+		Check( !r.ok && r.markdown.empty(), std::string( "tool guide name '" ) + bad + "' is rejected" );
+	}
+
+	// The tools root is the SIBLING of the skills root.
+	{
+		std::error_code ec;
+		const std::string base = RISE::TestSupport::ScratchTestRoot( "rise_agent_toolguides_" );
+		std::filesystem::remove_all( base, ec );
+		std::filesystem::create_directories( base + "/agent", ec );
+		std::filesystem::create_directories( base + "/tools", ec );
+		{
+			std::ofstream f( ( base + "/tools/sibling_verb.md" ).c_str(), std::ios::binary );
+			f << "# sibling_verb\n> hook: test\n";
+		}
+		SetEnvVar( "RISE_SKILLS_PATH", ( base + "/agent" ).c_str() );
+		const AgentSkillResult r = AgentSession::ReadSkill( "tool:sibling_verb" );
+		Check( r.ok && r.markdown.find( "sibling_verb" ) != std::string::npos,
+		       "tool guides resolve from the sibling of RISE_SKILLS_PATH" );
+		Check( !AgentSession::ReadSkill( "tool:render" ).ok, "a sibling tools dir without the verb refuses it" );
+		SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+		std::filesystem::remove_all( base, ec );
+	}
+}
+
 int main( int argc, char** argv )
 {
 	bool renderSnippets = false;
@@ -1681,6 +1739,7 @@ int main( int argc, char** argv )
 	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
 
 	TestRootResolution();
+	TestToolGuides();
 
 	// One dispatcher with NO session for everything else -- read_skill
 	// is STATELESS and must work in the no-head bootstrap.

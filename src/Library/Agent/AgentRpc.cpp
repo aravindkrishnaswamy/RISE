@@ -1317,6 +1317,11 @@ namespace RISE
 			return IsReadSafeVerb( method );
 		}
 
+		bool AgentRpcVerbIsProposeSafe( const std::string& method )
+		{
+			return IsProposeSafeVerb( method );
+		}
+
 		std::string AgentRpcBatchChunkResultJsonText( const AgentChunkResult& cr, const std::string& element )
 		{
 			return JsonSerialize( BatchChunkResultJson( cr, element ) );

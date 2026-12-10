@@ -420,6 +420,26 @@ namespace RISE
 				return "./skills/agent/";
 			}
 
+			//! The tool-guide root (doc 92 S3), WITH a trailing slash: the
+			//! SIBLING of the skills root ("<skills parent>/tools/").
+			std::string ToolGuidesRoot()
+			{
+				std::string r = SkillsRoot();                       // always ends in '/'
+				r.erase( r.size() - 1 );
+				const std::size_t cut = r.find_last_of( "/\\" );
+				if( cut == std::string::npos ) return "tools/";
+				return r.substr( 0, cut + 1 ) + "tools/";
+			}
+
+			//! A tool-guide verb: [a-z0-9_]+ only (stricter than a skill name).
+			bool IsSafeToolVerb( const std::string& v )
+			{
+				if( v.empty() ) return false;
+				for( char c : v )
+					if( !( ( c >= 'a' && c <= 'z' ) || ( c >= '0' && c <= '9' ) || c == '_' ) ) return false;
+				return true;
+			}
+
 			//! PATH SAFETY: a skill name must be a BARE filename component --
 			//! reject any '/', '\\', or ".." so a hostile name can never
 			//! traverse out of the skills root.  (The ".md" suffix is appended
@@ -569,6 +589,30 @@ namespace RISE
 					         "skill guidance -- do not keep re-listing.";
 				}
 				r.ok = true;
+				return r;
+			}
+
+			// Doc 92 S3: the "tool:<verb>" namespace -> skills/tools/<verb>.md.
+			if( name.compare( 0, 5, "tool:" ) == 0 ) {
+				const std::string verb = name.substr( 5 );
+				if( !IsSafeToolVerb( verb ) ) {
+					r.ok = false;
+					r.error = "invalid tool guide name '" + name +
+					          "': must be tool:<verb> with <verb> made of [a-z0-9_]";
+					return r;
+				}
+				const std::string troot = ToolGuidesRoot();
+				const std::vector<std::string> tlisted = ListSkillNames( troot );
+				std::string text;
+				if( std::find( tlisted.begin(), tlisted.end(), verb ) == tlisted.end() ||
+				    !ReadFileText( troot + verb + ".md", text ) ) {
+					r.ok = false;
+					r.error = "no tool guide for '" + verb + "'";
+					return r;
+				}
+				r.ok = true;
+				r.name = name;
+				r.markdown = text;
 				return r;
 			}
 

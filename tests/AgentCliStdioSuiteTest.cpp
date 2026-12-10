@@ -520,8 +520,14 @@ int Run()
 		       "SECOND response echoes id==2 (tools/list -- the notification in between produced no line)" );
 		if( ok ) {
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
-			Check( tools.isArray() && tools.size() == 54,
-			       "tools/list response lists exactly the 54 agent verbs" );   // simulation M5 (2026-11-23): +8 sim_* verbs; GUI status pass (2026-11-26): +3
+			Check( tools.isArray() && tools.size() == 37,
+			       "tools/list response lists exactly the 37 routable Headless verbs (doc 92 S3; was all 54)" );
+			bool hasHidden = false;
+			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				if( n == "light_scene" || n == "file_build_plan" || n == "resolve_proposal" || n == "sim_bake" ) hasHidden = true;
+			}
+			Check( !hasHidden, "Headless tools/list hides provider, staged-protocol, resolve_proposal and sim_bake verbs" );
 		}
 	}
 

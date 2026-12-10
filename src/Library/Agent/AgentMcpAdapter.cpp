@@ -226,8 +226,17 @@ namespace RISE
 					  name == "finish_element"    || name == "reopen_element" ||
 					  name == "imagine_scene"     || name == "render_cancel" );
 				const bool readSafe = ( AgentRpcVerbIsReadSafe( name ) && !changesSessionState );
-				const bool destructive = ( name == "remove_chunk" || name == "remove_chunks" ||
-				                           name == "revert_to_revision" || name == "save_scene" );
+				// destructiveHint: removes OR overwrites content/files -- the
+				// rewrite verbs that edit existing chunks in place count too.
+				static const char* const kDestructive[] = {
+					"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
+					"propose_patch", "propose_patches", "replace_geometry_scaffold",
+					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
+					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
+					"resolve_proposal"
+				};
+				bool destructive = false;
+				for( const char* d : kDestructive ) if( name == d ) destructive = true;
 				JsonValue ann = JsonValue::MakeObject();
 				ann.set( "readOnlyHint", JsonValue::MakeBool( readSafe ) );
 				ann.set( "destructiveHint", JsonValue::MakeBool( destructive ) );
@@ -520,6 +529,136 @@ namespace RISE
 				"Propose-autonomy allowlist and is refused here exactly as under Read (relaunch with "
 				"--agent-autonomy=commit to use it)] ";
 
+			//! Doc 92 S3: the COMPACT external-class text.  The long prose lives in
+			//! skills/tools/<verb>.md (read_skill{name:"tool:<verb>"}); tools/list
+			//! for Headless / GuiReview / GuiFull serves these instead.  InProcess
+			//! (tests, in-app) keeps the long descriptions byte-for-byte.
+			//! Description cap 400 chars INCLUDING the "More:" pointer; property cap
+			//! 120 (render's `mode` is the one named exception -- DescribeViewModes
+			//! generates it and AgentViewModeRenderTest pins every mode name).
+			struct CompactToolDoc { const char* tool; const char* text; };
+			const CompactToolDoc kCompactToolDocs[] = {
+				{ "read_document", "Read the current scene as canonical .RISEscene text plus headVersion {uuid,revision}. Works with no scene loaded (hasDocument:false). Pass headVersion back as baseHeadVersion on edits to guard against a stale head." },
+				{ "read_schema", "Read chunk JSON Schemas. 'keywords' (array, max 24) fetches several in one call, positionally aligned; 'keyword' fetches one; 'category' lists kinds cheaply; no arguments returns the whole grammar (large). Stateless; the schema is exactly what the parser accepts." },
+				{ "read_skill", "List or fetch scene-authoring skills (markdown). Omit 'name' for the index; pass a name for that skill. Skills are not preloaded: read the relevant one before building. 'tool:<verb>' fetches that tool's full guide." },
+				{ "validate", "Validate a scene with no side effects; returns diagnostics {severity,code,message,offset,length}. No arguments checks the CURRENT scene (the normal post-edit check; do not re-send it). 'text' checks a candidate statelessly. Empty diagnostics is not a load guarantee (the header is not checked). A staged edit is not yet in the head." },
+				{ "propose_patch", "Set one parameter on one named entity. status: applied, rejected, diagnosed (document changed but re-derive complained: treat as failure), conflict (stale baseHeadVersion: re-read) or staged (queued for approval). Unnamed singletons (camera, film): empty target, pass `kind`. Repeatable params need `occurrence`." },
+				{ "propose_patches", "Apply many parameter edits in one call, in order, best-effort: a rejected element does not stop the rest. Each results[i] has propose_patch's shape. baseHeadVersion is checked against the first element only; a stale one conflicts the whole batch. A diagnosed element IS in the document: do not resubmit it." },
+				{ "insert_chunk", "Add one complete `keyword { ... }` chunk (dry-run guarded; failure changes nothing). Result gating as propose_patch, plus name/kind; `issues` explains rejections. Forward references are fine if the target comes next. Rasterizers are allowlisted: pathtracing_{pel,spectral}, vcm_{pel,spectral}, hyperspectral_radiometric; bdpt/mlt/auto are refused." },
+				{ "insert_chunks", "Add several chunks in one call, in array order: a referenced chunk must come BEFORE its referrer. Best-effort: a rejected element does not stop the rest. Returns {applied,total,results[]} in insert_chunk's shape; check every element's status. Same rasterizer allowlist as insert_chunk." },
+				{ "insert_material_scaffold", "Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required. The same name reproduces identical chunks. A bad param or a name collision refuses the whole call." },
+				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
+				{ "revert_to_revision", "Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted). Use revision numbers reported by renders and edit results. Refuses the current head, a future revision, or one no longer retained (the refusal names the oldest). Branch on `applied`." },
+				{ "insert_geometry_scaffold", "Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals). family, name, size required; aspect required except blended_chain and quadruped." },
+				{ "replace_geometry_scaffold", "Replace an existing object's form: expands a geometry family (as insert_geometry_scaffold; no volume_bank) and rebinds `target`, a standard_object (not a geometry chunk). Placement and material are preserved. Atomic: one undo step; any refusal changes nothing. Old geometry goes unless still referenced; orphans are reported." },
+				{ "collapse_to_instances", "Rewrite hand-placed copies of one geometry (a row or grid of identical objects) as an instancing chunk with the same positions; the render is unchanged. No arguments collapses the largest run; `target` names any one copy. count_u is one LESS than the copy count. Refuses, changing nothing, unless the rewrite is provably exact." },
+				{ "vary_material", "Make a material's constant roughness vary across the surface: adds an fbm scalar_painter banded around the current value and rebinds the slot. No arguments takes the most prominent qualifying material; `material` names one; all:true fixes every flagged material (max 24 per call; `remaining` says more). Refuses when no constant microsurface is readable." },
+				{ "fix_blend_scale", "Clamp over-wide sdf_geometry smin blend radii (k) that dissolve small parts into their neighbours. No arguments fixes every offending joint; `target` scopes to one sdf_geometry. Refuses (nothing to fix) when no joint offends. A part too small for its neighbour needs enlarging; k alone will not fix it. Branch on `applied`." },
+				{ "add_wear", "Wear a material along its own form (edges rubbed, crevices grimed) with curvature masks rather than world-axis bands: adds an expression_painter on the colour slot, plus a roughness chunk when roughness is constant. No arguments takes the most prominent flat-colour material. contact_radius > 0 also grimes contact seams against other objects." },
+				{ "add_wetness", "Make a material wet or damp: darkened reflectance plus a pooling-keyed gloss coat. A Lambertian base is wrapped in a new coated_material and bound objects rebound; the original chunk is untouched. A metal gets the coat only. Pooling assumes +Y up (a Z-up scene needs the gravity lines hand-edited). No arguments takes the most prominent non-metal." },
+				{ "make_fabric", "Convert a material into cloth: a fabric_material (sheen over a weave-following substrate) is minted around the colour you already have. `fabric` picks the preset (cotton, linen, wool, denim, silk, satin, velvet); omitted, it is inferred from the object name, else cotton. No arguments takes the most prominent convertible material." },
+				{ "add_fuzz", "Grow a hair_geometry fuzz shell over a fabric's silhouette: adds <obj>_fuzz, _fuzz_material and _fuzz_object per bound object; never edits the target. `amount` is light, medium or heavy. No arguments takes the most prominent fabric_material or weave_material; name a plain diffuse material to fuzz it too." },
+				{ "remove_chunk", "Remove one chunk by name (+ optional kind). Result gating as propose_patch. Refused while still referenced: issues reason 'still_referenced' names the referrers (edit or remove them first). Ambiguous names are rejected with a hint." },
+				{ "remove_chunks", "Remove several chunks atomically in one call (one undo step): if ANY target fails, nothing is removed. Chunks referenced only within the batch go together, in any order; 'still_referenced' names referrers outside it. Bare names only (use remove_chunk with kind for ambiguous ones). Duplicates are deduped." },
+				{ "render", "Render the head synchronously: {width,height,meanR/G/B (linear means),integrator,effectiveSamples,renderMode} plus `legend` and `inventory` (per-object frame coverage) blocks. Capped at 256 px / 16 spp; larger values are clamped. No image unless imageMaxEdge is set (about 192). quality:\"draft\" is a fixed-light preview: judge composition only." },
+				{ "sim_list", "List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}. state: missing|baking|partial|complete|stale|failed. keyStatus: current|stale|missing|unknown. Read-only; adopts bakes still running from an earlier session." },
+				{ "sim_status", "Bake job state: with jobId {found,job}, without {jobs:[...]}. job.state: queued, waiting-gpu, running, stopping, stopped, finished, failed, cancelled; also progress, etaSeconds (null when unknown), resumable (a partial cache continues on the next sim_bake). Read-only." },
+				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
+				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). kill:true ends the worker with no checkpoint. Returns {cancelled,found,job}. Needs commit autonomy." },
+				{ "sim_live_start", "Run an interactive simulation live in the app viewport (no cache is written). Needs the in-app viewport: headless it returns supported:false. Needs commit autonomy." },
+				{ "sim_live_stop", "Pause playback and detach a live simulation; the viewport shows the baked cache again. supported:false when headless." },
+				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
+				{ "sim_param_get", "Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders). set:false means the default applies. ok:false for a group or cache chunk. Read-only." },
+				{ "sim_param_set", "Set one simulation parameter, validated against the solver schema and applied as one undoable propose_patch edit. Marks the cache stale and starts NO bake. A schema refusal returns {applied:false,validated:false,message}. Needs commit autonomy." },
+				{ "sim_seek", "Move the viewport playhead to a scene time (clamped to the latest live frame while a live simulation runs). supported:false when headless." },
+				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
+				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
+				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
+				{ "scene_inventory", "Where is everything: one line per object with frame coverage and position, or, if it covered no pixels, where it lies (behind the camera, off-frame, occluded, crossing the plane). No arguments; uses the ACTIVE camera at one ray per pixel. Beauty renders already return this as `inventory`, so you rarely need it." },
+				{ "compare_to_reference", "RMSE of the current render against a host-registered reference image: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}. Lower is better; channelDelta>0 means your render is brighter on that channel. Default is a draft render (composition only); pass `samples` for the real reading. `split` adds object-vs-background RMSE." },
+				{ "list_proposals", "List every proposal staged on the live scene's queue, pending and resolved: {proposals:[{id,kind,target,param,value,status}]}. status: pending|applied|rejected|conflict. Read-only. Needs a live GUI controller (headless returns an empty list)." },
+			};
+
+			struct CompactPropDoc { const char* key; const char* text; };
+			//! Keys are "<tool>.<property path>" ("patches[].target" for nested);
+			//! "*.<path>" is the cross-tool fallback.
+			const CompactPropDoc kCompactPropDocs[] = {
+				{ "*.baseHeadVersion", "OPTIONAL {uuid,revision} precondition; a stale one returns status=conflict (re-read, retry)." },
+				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
+				{ "read_schema.keywords", "Chunk keywords (max 24) fetched in ONE call; 'schema' is positionally aligned, bad keywords give {keyword,error}." },
+				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
+				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
+				{ "validate.text", "OPTIONAL candidate scene text to validate INSTEAD of the current scene. Omit to check the current one." },
+				{ "propose_patch.target", "Entity NAME to edit. Empty for an unnamed singleton (camera, film, rasterizer): pass `kind`. Not a chunk keyword." },
+				{ "propose_patch.occurrence", "OPTIONAL 0-based index of the line to edit when `param` repeats (joint, part), in document order." },
+				{ "insert_chunk.chunkText", "Exactly ONE `keyword { ... }` chunk, braces on their own lines. No headers, directives or multiple chunks." },
+				{ "insert_chunks.chunks", "Array of complete chunks, one per element, same grammar as chunkText. Referenced chunks go BEFORE their referrers." },
+				{ "insert_material_scaffold.name", "Fresh unique prefix (letters, digits, _ -); generated chunks are named tmpl_<name>_<role>." },
+				{ "revert_to_revision.revision", "REQUIRED head revision to restore (an anchorRevision or an earlier headVersion.revision). Not the current head." },
+				{ "insert_geometry_scaffold.name", "Fresh unique prefix (letters, digits, _ -); chunks are named tmpl_<name>_<role>." },
+				{ "insert_geometry_scaffold.detail", "0..1: displacement, profile complexity, blend tightness or density per family. Omit for quadruped." },
+				{ "insert_geometry_scaffold.aspect", "Elongation > 0 (1 is proportionate). Required except blended_chain and quadruped." },
+				{ "insert_geometry_scaffold.points", "blended_chain ONLY, required: 2-6 'x y z' triplets joined by ';' -- the spine path." },
+				{ "insert_geometry_scaffold.build", "quadruped ONLY, optional: lean, average (default) or stocky." },
+				{ "replace_geometry_scaffold.family", "displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain, quadruped (alias creature)." },
+				{ "replace_geometry_scaffold.name", "Fresh unique prefix (letters, digits, _ -); chunks are named tmpl_<name>_<role>." },
+				{ "replace_geometry_scaffold.detail", "0..1: displacement, profile complexity, blend tightness or density per family. Omit for quadruped." },
+				{ "replace_geometry_scaffold.aspect", "Elongation > 0 (1 is proportionate). Required except blended_chain and quadruped." },
+				{ "replace_geometry_scaffold.points", "blended_chain ONLY, required: 2-6 'x y z' triplets joined by ';' -- the spine path." },
+				{ "replace_geometry_scaffold.build", "quadruped ONLY, optional: lean, average (default) or stocky." },
+				{ "collapse_to_instances.target", "OPTIONAL: name of any ONE object in the run of copies. Omit to take the largest run." },
+				{ "collapse_to_instances.name", "OPTIONAL name for the instancing chunk (default <source>_array)." },
+				{ "vary_material.material", "OPTIONAL material name. Omit for the most prominent one with a bare-number microsurface. Exclusive with `all`." },
+				{ "vary_material.all", "OPTIONAL, default false: fix every flagged material (max 24 per call; see `remaining`). Exclusive with `material`." },
+				{ "fix_blend_scale.target", "OPTIONAL sdf_geometry chunk name to scope the fix. Omit to fix every offending joint." },
+				{ "add_wear.material", "OPTIONAL material name. Omit for the most prominent flat-colour material on curved geometry." },
+				{ "add_wear.contact_radius", "OPTIONAL world length, default 0 (off). >0 also grimes seams within that distance of other objects; pick per scene." },
+				{ "add_wear.contact_grime", "OPTIONAL 0..1, default 0.5: contact-seam strength; only read when contact_radius > 0." },
+				{ "add_wetness.material", "OPTIONAL material name. Omit for the most prominent non-metallic flat-colour one; a named metal gets coat/gloss only." },
+				{ "make_fabric.material", "OPTIONAL material name. Omit for the most prominent convertible material bound to an object." },
+				{ "make_fabric.fabric", "OPTIONAL preset: cotton, linen, wool, denim, silk, satin or velvet. Omit to infer from the object name (else cotton)." },
+				{ "make_fabric.weft_color", "OPTIONAL, weave presets only (denim, silk, satin): \"match\" for one uniform dye, or an existing painter name." },
+				{ "add_fuzz.material", "OPTIONAL fabric_material/weave_material name. Omit for the most prominent; a plain diffuse material works if named." },
+				{ "add_fuzz.amount", "OPTIONAL: light (half density), medium (default) or heavy (double). Scales with object bounding box." },
+				{ "remove_chunk.kind", "OPTIONAL chunk KIND keyword to disambiguate a cross-category name clash." },
+				{ "remove_chunks.targets", "Bare NAMES of the chunks to remove (1 or more); order does not matter." },
+				{ "render.samples", "OPTIONAL samples per pixel, clamped to [1,16]. Honoured by pixel-based rasterizers only; see result samplesOverridden." },
+				{ "render.width", "OPTIONAL film width in px, clamped to [16,256]; pair with `height` (one alone is ignored)." },
+				{ "render.height", "OPTIONAL film height in px, clamped to [16,256]; pair with `width`." },
+				{ "render.pinned", "OPTIONAL, default false. Keeps this render from being superseded; only meaningful with a live GUI controller." },
+				{ "render.quality", "OPTIONAL \"draft\" (fixed studio rig, no scene lights/shadows/GI: composition only) or \"production\" (default)." },
+				{ "render.xray", "OPTIONAL, default false. With normals/depth/facets/wireframe, see through glass (straight line, no refraction)." },
+				{ "render.view", "OPTIONAL scene camera name (or saved view) to render from this call only. Pinhole cameras only; overrides `camera`." },
+				{ "render.zoom", "OPTIONAL standard_object name: close-up from the scene camera's position. Exclusive with isolate, view, camera." },
+				{ "render.isolate", "OPTIONAL standard_object name: render it ALONE, auto-framed. Other objects are hidden for this render only." },
+				{ "render.light", "OPTIONAL light name: render with ONLY that light active. Ignored for draft, objectmap and false-colour modes." },
+				{ "render.perception", "OPTIONAL, default true: capture albedo/normal/depth for read_image representation:\"perception\"." },
+				{ "render.imageMaxEdge", "OPTIONAL long edge in px, clamped to [16,1024]: return the PNG inline. Refused with mode:\"objectmap\"." },
+				{ "sim_cancel.kill", "OPTIONAL, default false: end the worker at once with NO checkpoint. Use only if a normal stop fails." },
+				{ "sim_wait.timeoutMs", "OPTIONAL wait in ms (default 5000), clamped to the session cap (5 s HTTP, 25 s stdio); poll again for longer." },
+				{ "sim_param_set.value", "New value in scene syntax (a number or boolean is accepted); checked against the schema first." },
+				{ "read_image.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native; omit for objectmap." },
+				{ "read_image.representation", "OPTIONAL \"beauty\" (default) or \"perception\" (2x2 atlas; needs a production beauty render with perception on)." },
+				{ "read_viewport.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native." },
+				{ "query_object_at.x", "REQUIRED integer pixel X within the effective dims (the width/height override, else the scene's)." },
+				{ "query_object_at.width", "OPTIONAL film width override, clamped to [16,512]; pair with `height`." },
+				{ "compare_to_reference.reference", "REQUIRED name of a host-registered reference image; an unknown name lists the registered ones." },
+				{ "compare_to_reference.visual", "OPTIONAL, default true: also return a [render | reference | diff] composite image." },
+				{ "compare_to_reference.samples", "OPTIONAL samples, clamped to [1,16]. Omit for a draft render (composition only); set for a production reading." },
+				{ "compare_to_reference.split", "OPTIONAL, default false: add objectRmse/backgroundRmse from an extra objectmap render (-1 means not measured)." },
+				{ "compare_to_reference.splitObjects", "OPTIONAL object names scoping `split`'s OBJECT bucket to the hero object(s); other pixels count as background." },
+			};
+
+			//! Properties the external classes do not advertise because they only
+			//! make sense behind a hidden (staged-protocol) tool.
+			bool IsHiddenExternalProp( const std::string& tool, const std::string& path )
+			{
+				return tool == "render" && path == "target";   // needs file_build_plan
+			}
+
+			bool IsKnownToolName( const std::string& name );
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, const AgentSession* session );
+
 			//! Build the `tools/list` result: the 41 existing AgentRpc verbs,
 			//! each carrying an inputSchema faithful to AgentRpc.cpp's ACTUAL
 			//! parsing, and a description mined from AgentRpc.h's verb-doc
@@ -544,7 +683,7 @@ namespace RISE
 			//! an external caller.  Read/Propose/Commit are mutually
 			//! exclusive, so exactly one of {kAutonomyReadNote,
 			//! kAutonomyProposeNote, no note} applies per tool per posture.
-			JsonValue BuildToolsList( AgentAutonomy autonomy )
+			JsonValue BuildToolsListFull( AgentAutonomy autonomy )
 			{
 				JsonValue tools = JsonValue::MakeArray();
 				const bool readOnly = ( autonomy == AgentAutonomy::Read );
@@ -2946,6 +3085,92 @@ namespace RISE
 				return tools;
 			}
 
+			const char* FindCompactToolDoc( const std::string& tool )
+			{
+				for( const CompactToolDoc& d : kCompactToolDocs ) if( tool == d.tool ) return d.text;
+				return nullptr;
+			}
+
+			const char* FindCompactPropDoc( const std::string& tool, const std::string& path )
+			{
+				const std::string specific = tool + "." + path;
+				for( const CompactPropDoc& d : kCompactPropDocs ) if( specific == d.key ) return d.text;
+				const std::string wild = "*." + path;
+				for( const CompactPropDoc& d : kCompactPropDocs ) if( wild == d.key ) return d.text;
+				return nullptr;
+			}
+
+			//! Rebuild a schema node with compact property descriptions and
+			//! without externally-hidden properties.  `path` is "" at the root.
+			JsonValue CompactSchema( const JsonValue& node, const std::string& tool, const std::string& path )
+			{
+				JsonValue out = JsonValue::MakeObject();
+				for( const auto& m : node.members() ) {
+					if( m.first == "properties" && m.second.isObject() ) {
+						JsonValue props = JsonValue::MakeObject();
+						for( const auto& p : m.second.members() ) {
+							const std::string cp = path.empty() ? p.first : path + "." + p.first;
+							if( IsHiddenExternalProp( tool, cp ) ) continue;
+							props.set( p.first, CompactSchema( p.second, tool, cp ) );
+						}
+						out.set( "properties", props );
+					} else if( m.first == "items" && m.second.isObject() ) {
+						out.set( "items", CompactSchema( m.second, tool, path + "[]" ) );
+					} else if( m.first == "description" && m.second.isString() && !path.empty() ) {
+						const char* c = FindCompactPropDoc( tool, path );
+						out.set( "description", c ? JsonValue::MakeString( c ) : m.second );
+					} else {
+						out.set( m.first, m.second );
+					}
+				}
+				return out;
+			}
+
+			//! The external-class form of one tool: compact description (the
+			//! autonomy refusal note, if any, is kept as the prefix), compact
+			//! schema, annotations untouched.
+			JsonValue CompactTool( const JsonValue& tool )
+			{
+				const std::string name = tool.get( "name" ).asString();
+				const char* compact = FindCompactToolDoc( name );
+				JsonValue out = JsonValue::MakeObject();
+				for( const auto& m : tool.members() ) {
+					if( m.first == "description" && compact ) {
+						const std::string& orig = m.second.asString();
+						std::string prefix;
+						if( !orig.empty() && orig[0] == '[' ) {
+							const std::size_t e = orig.find( "] " );
+							if( e != std::string::npos ) prefix = orig.substr( 0, e + 2 );
+						}
+						std::string d = prefix + compact;
+						if( name != "read_skill" )
+							d += " More: read_skill{name:\"tool:" + name + "\"}";
+						out.set( "description", JsonValue::MakeString( d ) );
+					} else if( m.first == "inputSchema" ) {
+						out.set( "inputSchema", CompactSchema( m.second, name, std::string() ) );
+					} else {
+						out.set( m.first, m.second );
+					}
+				}
+				return out;
+			}
+
+			//! tools/list for `cls`: InProcess is the long, unfiltered list
+			//! (byte-identical to before doc 92 S3); every other class gets
+			//! only the routable tools, with compact text.
+			JsonValue BuildToolsList( AgentAutonomy autonomy, McpSessionClass cls, const AgentSession* session )
+			{
+				const JsonValue full = BuildToolsListFull( autonomy );
+				if( cls == McpSessionClass::InProcess ) return full;
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < full.size(); ++i ) {
+					const JsonValue& t = full.at( i );
+					if( !IsRoutableTool( t.get( "name" ).asString(), cls, session ) ) continue;
+					out.push_back( CompactTool( t ) );
+				}
+				return out;
+			}
+
 			//! Build the internal AgentRpc JSON-RPC request line for a
 			//! `tools/call {name,arguments}` -- reusing the wrapped
 			//! dispatcher's OWN method names and param shapes verbatim (this
@@ -3045,6 +3270,39 @@ namespace RISE
 				for( const char* n : kNames ) if( name == n ) return true;
 				return false;
 			}
+
+			//! Doc 92 S3: "advertised <=> routable".  The ONE predicate behind
+			//! both tools/list and the tools/call name check, per session class.
+			//! InProcess (tests, in-app) is every known tool.  External classes
+			//! hide what cannot work or must not be reachable there.
+			bool IsRoutableTool( const std::string& name, McpSessionClass cls, const AgentSession* session )
+			{
+				if( !IsKnownToolName( name ) ) return false;
+				if( cls == McpSessionClass::InProcess ) return true;
+				static const char* const kHiddenExternal[] = {
+					// provider verbs (F17): need a SetTextCompleter / SetImageGenerator
+					// that no external session has
+					"imagine_scene", "light_scene", "populate_scene", "environment_scene",
+					"frame_scene", "build_element",
+					// staged-build protocol: external sessions start REFINING (S2)
+					"file_build_plan", "finish_element", "reopen_element", "place_element",
+					// approving proposals is the human's call (S3 -> S9)
+					"resolve_proposal",
+					// the async preview family: stdio/HTTP renders are synchronous
+					"render_status", "render_wait", "render_cancel",
+					// S7 (ProjectRootJail + output-path containment) re-enables sim_bake
+					// for the external classes; until then it can write outside any root.
+					"sim_bake"
+				};
+				for( const char* h : kHiddenExternal ) if( name == h ) return false;
+				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
+				if( name == "compare_to_reference" ) return session && session->HasReferenceImages();
+				// Under Propose the dispatcher refuses everything outside these two
+				// sets, so the review class advertises exactly them.
+				if( cls == McpSessionClass::GuiReview )
+					return AgentRpcVerbIsReadSafe( name ) || AgentRpcVerbIsProposeSafe( name );
+				return true;
+			}
 		}
 
 		AgentMcpAdapter::AgentMcpAdapter( std::unique_ptr<AgentSession> session, AgentAutonomy autonomy,
@@ -3090,9 +3348,9 @@ namespace RISE
 					     "window; the user can undo them. revert_to_revision backs out.\n";
 					break;
 				case McpSessionClass::Headless:
-					t += "Posture: headless. Edits commit to an in-memory document of the scene given at "
-					     "launch (refused under --agent-autonomy=read; the default is read). "
-					     "revert_to_revision backs out.\n";
+					t += "Posture: headless, in-memory document of the scene given at launch. By "
+					     "--agent-autonomy: read (the default) refuses edits; propose refuses them "
+					     "headless (no review queue); commit applies them. revert_to_revision backs out.\n";
 					break;
 				case McpSessionClass::InProcess:
 					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
@@ -3257,7 +3515,7 @@ namespace RISE
 				//----------------------------------------------------------
 				if( m == "tools/list" ) {
 					JsonValue result = JsonValue::MakeObject();
-					result.set( "tools", BuildToolsList( mAutonomy ) );
+					result.set( "tools", BuildToolsList( mAutonomy, mSessionClass, mDispatcher->Session() ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -3276,7 +3534,7 @@ namespace RISE
 					// asked for a tool that does not exist) -- NOT a tool-
 					// execution error, so this is a JSON-RPC error response,
 					// not an isError:true CallToolResult.
-					if( !IsKnownToolName( toolName ) ) {
+					if( !IsRoutableTool( toolName, mSessionClass, mDispatcher->Session() ) ) {
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
 					}
 
