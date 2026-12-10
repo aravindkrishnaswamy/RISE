@@ -556,6 +556,10 @@ int Run()
 			Check(tramp && tramp->expectedKey.empty() &&
 				tramp->error.find("member sheet has port_source lines") != std::string::npos,
 				"planning refuses a group whose member also has port_source lines", tramp ? tramp->error : "");
+			const SceneSimulationStatus* sheet = Find(st, "sheet");
+			Check(sheet && sheet->expectedKey.empty() && sheet->state == SceneSimulationState::Failed &&
+				sheet->error.find("member of simulation_group tramp cannot have port_source lines") != std::string::npos,
+				"and the member shows why, with no key of its own", sheet ? sheet->error : "");
 		}
 		std::string out;
 		Check(Worker({"bake", (dir/"twice.RISEscene").string(), "tramp"}, &out) == WorkerFailed &&

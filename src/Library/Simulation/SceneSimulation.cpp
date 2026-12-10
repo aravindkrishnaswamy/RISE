@@ -551,7 +551,18 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 				keys[spec.name] = plan.description.cache.key;
 			}
 		}
-		if (plan.configured && SceneCoupledRunOf(specs, spec) == &spec) {
+		const SceneSimulationSpec* coupledRun = SceneCoupledRunOf(specs, spec);
+		if (coupledRun && coupledRun != &spec && !spec.portSources.empty()) {
+			// A group member with port_source lines of its own: its group refuses it
+			// (BuildSceneGroup), and it has no key of its own to show meanwhile.
+			plan.configured = false;
+			plan.waitingForUpstream = false;
+			plan.keyUnknown = false;
+			plan.error = "coupling: a member of simulation_group " + coupledRun->name + " cannot have port_source "
+				"lines; a group member is coupled only through the group's connect lines";
+			keys.erase(spec.name);
+		}
+		if (plan.configured && coupledRun == &spec) {
 			// M6: fed one-way from caches (its own port_source run, not a group member's,
 			// which its group keys): the key covers each upstream cache and adapter.
 			std::vector<SceneSimulationPlan> view;
