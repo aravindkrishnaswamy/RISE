@@ -2504,11 +2504,12 @@ int main()
 		//     means nobody has to reason about: a JSON number reads as a bool
 		//     on both toolchains (NSNumber bridging / QJsonValue::toBool).
 		Check( macGate.find( "result[\"results\"] as? [[String: Any]]" )
-		         < macGate.find( "let applied = result[\"applied\"] as? Bool" )
-		       && winGate.find( "result.value(\"results\").isArray()" )
-		            < winGate.find( "!result.value(\"applied\").isBool()" ),
-		       "edit-retry gate tests the BATCH shape BEFORE the singular shape on both platforms "
+		         < macGate.find( "let applied = result[\"applied\"] as? Bool" ),
+		       "macOS edit-retry gate tests the BATCH shape BEFORE the singular shape "
 		       "(defence in depth against a JSON number reading as a bool)" );
+		WindowsInfo( winGate.find( "result.value(\"results\").isArray()" )
+		               < winGate.find( "!result.value(\"applied\").isBool()" ),
+		       "Windows edit-retry gate tests the BATCH shape BEFORE the singular shape" );
 
 		// (3) The retry is BOUNDED and YIELDS between attempts -- never a
 		//     blocking wait on the thread that owns the editor transaction

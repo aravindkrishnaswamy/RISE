@@ -41,15 +41,15 @@ pwsh -File extlib\oidn\build.ps1     # add -EnableCuda / -EnableHip / -EnableSyc
 
 All three populate `extlib/oidn/install/`, which RISE's Makefile, Xcode project, and VS2022 projects prefer over system OIDN. Skipping this step is fine for development (CPU fallback), but `scripts/create_macos_release.sh` requires a Metal-capable install.
 
-## Source-file add/remove — touch the four maintained build projects
+## Source-file add/remove — update the three maintained build lists
 
-When adding or removing any `.cpp` / `.h` under `src/Library/`, update the maintained ones (mechanically enforced by `tests/BuildParityTest.cpp`). Windows/VS2022 is unmaintained: items 3-4 are optional, best effort, and their drift is only printed (informational) by the test:
+When adding or removing any `.cpp` / `.h` under `src/Library/`, update all three maintained build lists (mechanically enforced by `tests/BuildParityTest.cpp`):
 
 1. `build/make/rise/Filelist` (Unix/Linux, canonical)
 2. `build/cmake/rise-android/rise_sources.cmake` (Android NDK)
-3. *(optional, unmaintained)* `build/VS2022/Library/Library.vcxproj` (Windows `<ClCompile>` / `<ClInclude>`)
-4. *(optional, unmaintained)* `build/VS2022/Library/Library.vcxproj.filters` (Windows Solution Explorer filters)
-5. `build/XCode/rise/rise.xcodeproj/project.pbxproj` (`PBXBuildFile`, `PBXFileReference`, `PBXGroup`, and `Sources` / `Headers` build phases across library + GUI targets)
+3. `build/XCode/rise/rise.xcodeproj/project.pbxproj` (`PBXBuildFile`, `PBXFileReference`, `PBXGroup`, and `Sources` / `Headers` build phases across library + GUI targets)
+
+Windows/VS2022 is **unmaintained** (kept in tree, best effort): updating `build/VS2022/Library/Library.vcxproj` and its `.filters` is optional, and the test only prints their drift.
 
 Full rules, exclusions, and related surfaces (API, parser chunks, tests, scenes) are in [AGENTS.md](AGENTS.md) → "Change Checklist".
 

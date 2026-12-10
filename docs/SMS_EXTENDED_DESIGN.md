@@ -41,7 +41,7 @@ Limits:
 | 121.6x paired (5.90 s vs 0.0487 s) | DL-372 ball lens 24x24, 64 spp, one worker, n=8 salted | SMS truly DISABLED, zero proposal trials asserted | 2026-10-09 (batch 6) | DEBT_LEDGER DL-500 "Batch 6 measured slice" (`SMSExtendedPartitionTest --section dl500-baseline`) |
 | 6.61x paired (0.170 s vs 0.0258 s) | `sms_k2_glasssphere_extended` geometry resized to 24x18, same config | SMS truly DISABLED | 2026-10-09 (batch 6) | DEBT_LEDGER DL-500 "Batch 6 measured slice" |
 
-The "8.8-9.8x" quoted earlier in this document and the roadmap's "~9-17x" both come from the first three rows: the low end is the post-optimization legacy-SMS-on ratio, the high end the pre-optimization one. None of those rows is a cost against SMS-off; the last two rows are. The batch-6 walls include fixture parsing and setup and are diagnostic, not shipped-resolution timings.
+The "8.8-9.8x" quoted earlier in this document and the older "~9-17x" range (now split in the roadmap as 9.5-9.8x / 14-17x) both come from the first three rows: the low end is the post-optimization legacy-SMS-on ratio, the high end the pre-optimization one. None of those rows is a cost against SMS-off; the last two rows are. The batch-6 walls include fixture parsing and setup and are diagnostic, not shipped-resolution timings.
 
 `scenes/Tests/SMS/sms_k2_glasssphere_extended.RISEscene` is the shipped example. `tests/SMSExtendedSceneParamTest.cpp` pins the parameter: parse to `extendedMode`, and bit-identical renders against the internal flag.
 

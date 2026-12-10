@@ -9,7 +9,7 @@
 //      4. Renderer build-identity flags across all 4 build systems
 //      5. Starter-template byte-identity (canonical vs macOS Resources)
 //      6. Windows Qt6 Theme:: symbol cross-check
-//      7. Four-project (+ informational VS2022) src/Library/ parity + MSVC /utf-8/ODR flags +
+//      7. Three maintained build lists (+ informational VS2022) src/Library/ parity + MSVC /utf-8/ODR flags +
 //         project.pbxproj graph integrity
 //      8. Metal ARC contract on FireProduction*Mac.mm in project.pbxproj
 //
@@ -894,7 +894,9 @@ int main()
 	for( const std::string& o : unguardedPosixIncludes ) {
 		std::cout << "  DL-632 unguarded POSIX header/symbol/path in tests/ (_WIN32 active): " << o << std::endl;
 	}
-	Check( unguardedPosixIncludes.empty(),
+	// Windows is unmaintained: the tests/ portability scan reports, never fails.
+	// The scanner's own self-tests above stay fatal (pure logic, no Windows source).
+	WindowsInfo( unguardedPosixIncludes.empty(),
 	       "DL-632: no unguarded POSIX-only headers, unshimmed POSIX functions, unguarded M_PI/M_E math macros, or hardcoded /tmp scratch paths active under _WIN32 in tests/" );
 
 	// Optional encoder fail-closed guards (ChunkParserRegistry.cpp)
@@ -1655,7 +1657,7 @@ int main()
 				std::cout << "  build-parity (windows, informational): " << m << std::endl;
 			}
 			Check( maintainedMissing.empty(),
-			       "four-project-parity: every non-exempt src/Library/**/*.{cpp,mm,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, and project.pbxproj (refs + Sources phases)" );
+			       "maintained-build-list-parity: every non-exempt src/Library/**/*.{cpp,mm,h} matches disk 1-to-1 across Filelist, rise_sources.cmake, and project.pbxproj (refs + Sources phases)" );
 			WindowsInfo( windowsMissing.empty(),
 			       "vs2022-parity: every src/Library/**/*.{cpp,h} is present in Library.vcxproj" );
 		}
