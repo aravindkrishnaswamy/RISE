@@ -63,7 +63,8 @@ struct SceneSimulationStatus {
 	//! Some upstream simulation is not complete with its current key, so a
 	//! bake of this one would read out-of-date or missing data.
 	bool upstreamOutOfDate = false;
-	bool interactive = false;              // capabilities.interactive of this configuration
+	bool interactive = false;              // capabilities.interactive of this configuration; Describe:
+	                                       // false for a coupled simulation (SceneSimulationCoupled)
 	std::string backend;                   // capabilities.backend ("" = not stated)
 	std::uint64_t memoryEstimate = 0;      // M5: capabilities.memoryEstimate (peak bytes; 0 = unknown)
 	double costEstimate = 0;               // M5: capabilities.costEstimate (s per simulated s; 0 = unknown)
@@ -188,6 +189,20 @@ bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSim
 //! downstream of port_source lines), and the group spec (if any) a simulation belongs to.
 std::vector<std::string> SceneGroupLiveMembers(const SceneSimulationSpec& spec);
 const SceneSimulationSpec* SceneGroupOf(const std::vector<SceneSimulationSpec>& specs, const std::string& simulation);
+//! Phase 0 slice 1f: the one rule for a coupled simulation, used by planning,
+//! rise-sim and live playback alike -- a member of a simulation_group, or a
+//! simulation fed through port_source lines:
+//!   SceneGroupOf(specs, spec.name) != nullptr || !spec.portSources.empty()
+//! A coupled simulation runs only inside its coupled run (SceneCoupledRunOf):
+//! rise-sim bakes that run, planning keys the simulation by it, and live
+//! playback, which steps one solver alone, refuses it.
+bool SceneSimulationCoupled(const std::vector<SceneSimulationSpec>& specs, const SceneSimulationSpec& spec);
+//! The coupled run that runs `spec`: a simulation_group is its own run, and so
+//! is a simulation with port_source lines; a group member runs in its group
+//! (a group member with port_source lines of its own is refused where the
+//! group is built); nullptr for an uncoupled simulation.  The result points
+//! into `specs` or is &spec.
+const SceneSimulationSpec* SceneCoupledRunOf(const std::vector<SceneSimulationSpec>& specs, const SceneSimulationSpec& spec);
 //! cloth.shell m3a.11: the coupling checks that need no upstream cache, made before anything is baked
 //! (an upstream fire can take hours): a cloth that cannot take a gas (air_model normal, or a vacuum)
 //! connected to surface_air.  `spec` is a port_source simulation or a simulation_group; false with the
