@@ -14,6 +14,7 @@
 #include "FireRun.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireFastMode.h"
+#include "../../Utilities/FireOptics.h"
 #include "../../Utilities/FireProductionForce.h"
 #include "FireCPUBackend.h"
 #include <algorithm>
@@ -210,6 +211,142 @@ namespace RISE
 		// The capstone's CPU-side source/target reductions retain their sealed
 		// eight-worker owner; Metal still owns the resident full-grid work.
 		launch.workers=FireRunWorkerCount(config,8u);
+		return 0;
+	}
+
+	namespace
+	{
+		// One of PlanProductionTemporalLaunch's two RunFireMethaneDriver(1u,0u,0.0,...)
+		// probes: the authored case duration and frame rate, and the driver options
+		// that bear on the case.
+		struct CaseProbe
+		{
+			double caseDurationS=0.0,caseFramesPerS=0.0;
+			bool productionMetal=false,portedProductionTransport=false,cpuBackend=false;
+		};
+
+		// RunFireMethaneDriver's case derivation (FireRunDriver.cpp) for a probe that
+		// takes no step, without the state it then allocates: the scope refusals such a
+		// probe can reach, the fuel, the authored case with its identity-bearing options,
+		// the case references, FireCase::BuildMethaneV1 and the CPU backend's admission.
+		// structuredError is the driver's.  FireRunWindowMetadataTest holds the two equal.
+		bool DeriveProbeCase(const FireCapstoneOptions& options,const CaseProbe& probe,
+			FireCase::RecordV1& caseRecord,std::string& structuredError)
+		{
+			const double resolutionTier=options.resolutionTier;
+			const FireRunConfig& config=options.config;
+			const bool r244LateralDouble=options.r244LateralDouble,r246TopDouble=options.r246TopDouble;
+			if(r246TopDouble&&(!r244LateralDouble||!probe.productionMetal||!probe.portedProductionTransport||
+				resolutionTier!=6.0||probe.caseDurationS!=25.156864278900095||probe.caseFramesPerS!=16.0)){
+				structuredError="r246_engineering_probe_scope_conflict";return false;}
+			if(r244LateralDouble&&(resolutionTier!=6.0||options.poolDiameterM!=CapstonePoolDiameterM||
+				options.heatReleaseRateKW!=CapstoneHeatReleaseRateKW)){
+				structuredError="r244_domain_study_scope_conflict";return false;}
+			const FireSimulationMethaneRecord* pFuel=options.fuelId.empty()?
+				&FireSimulationMethaneRecord::PhysicalV1():
+				FireSimulationMethaneRecord::FindPhysicalFuelById(options.fuelId);
+			if(!pFuel){structuredError="unknown_fuel_id:"+options.fuelId;return false;}
+			const FireSimulationMethaneRecord& fuel=*pFuel;
+			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
+			// reached: a probe with productionMetal also runs the ported transport.)
+			FireCase::AuthoredV1 authored;
+			authored.fuelRecordId=fuel.RecordId();authored.poolDiameterM=options.poolDiameterM;
+			authored.heatReleaseRateKW=options.heatReleaseRateKW;authored.envelope={{0.0,1.0}};
+			authored.durationS=probe.caseDurationS;authored.quality="dstar";
+			authored.numericDStarTier=resolutionTier;authored.seed=1234;
+			authored.outputFramesPerS=probe.caseFramesPerS;
+			authored.plumeLaw=true;
+			if(r244LateralDouble)authored.domainStudy=r246TopDouble?
+				"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
+			if(!ApplyFloorEmissivityOption(config,authored)){
+				structuredError="case_derivation_failure:floor emissivity is invalid";return false;}
+			if(!ApplyPilotDurationOption(config,authored)){
+				structuredError="case_derivation_failure:pilot duration is invalid";return false;}
+			if(!ApplySootClosureOptions(config,authored)){
+				structuredError="case_derivation_failure:soot closure options are invalid";return false;}
+			if(!ApplyCondensableYieldOption(config,authored)){
+				structuredError="case_derivation_failure:condensable yield option is invalid";return false;}
+			if(!ApplyEnclosureSkirtOption(config,authored)){
+				structuredError="case_derivation_failure:enclosure skirt option is invalid";return false;}
+			const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
+				authored.hasCondensableYield?authored.condensableYield:0.0);
+			const RISECBOR64::Bytes chem=SyntheticChemRecord();
+			std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationTransportRecord::ForFuel(fuel).RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
+				RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
+				RISECBOR64::SHA256Hex(chem)};
+			if(probe.portedProductionTransport)caseReferences.push_back(ProductionBurnerPolicyId());
+			std::string error;
+			if(!FireCase::BuildMethaneV1(authored,fuel,caseReferences,caseRecord,error)){
+				structuredError="case_derivation_failure:"+error;return false;}
+			if(probe.cpuBackend){
+				// The driver's CPU scope refusal, reachable here only by the r246 study.
+				if(r246TopDouble){
+					structuredError="cpu_backend_scope_conflict:the CPU fire backend runs the production "
+						"projected-Heun owner only";return false;}
+				std::string reason;
+				if(!FireCPUBackendOptionsSupported(config,reason)){
+					structuredError="cpu_backend_option_unsupported:"+reason;return false;}
+				FireProductionProjectionShape shape;
+				shape.nx=static_cast<std::size_t>(caseRecord.derived.nx);
+				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
+				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
+				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
+				if(!FireCPUBackendAdmits(shape,reason)){
+					structuredError="host_memory_preflight_refused:"+reason;return false;}
+			}
+			return true;
+		}
+	}
+
+	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
+		ProductionTemporalWindowMetadata& metadata)
+	{
+		metadata=ProductionTemporalWindowMetadata();
+		if(!ProductionTemporalOptionsAccepted(options)||!ProductionTemporalEnvironmentAccepted(options.config))return 91;
+		const bool r246TopDouble=options.r246TopDouble;
+		// The geometry probe: the original r246 window identity, else a one-second case.
+		CaseProbe geometryProbe;
+		geometryProbe.caseDurationS=r246TopDouble?25.156864278900095:1.0;
+		geometryProbe.caseFramesPerS=r246TopDouble?16.0:1.0;
+		geometryProbe.productionMetal=geometryProbe.portedProductionTransport=r246TopDouble;
+		FireCase::RecordV1 geometryCase;
+		std::string geometryError;
+		if(!DeriveProbeCase(options,geometryProbe,geometryCase,geometryError))return 93;
+		// What the probe's driver run returns for the window plan, and no field.
+		SolverFrameValues geometry;
+		geometry.succeeded=true;
+		geometry.dimensions={{static_cast<std::size_t>(geometryCase.derived.nx),
+			static_cast<std::size_t>(geometryCase.derived.ny),static_cast<std::size_t>(geometryCase.derived.nz)}};
+		geometry.cellWidthM=geometryCase.derived.cellWidthM;
+		geometry.caseRecordId=geometryCase.caseRecordId;
+		geometry.flowThroughTimeS=geometryCase.derived.flowThroughTimeS;
+		geometry.matchedScheduleFlowThroughTimeS=FireCase::ScheduleFlowThroughTimeS(geometryCase.derived);
+		geometry.statisticsStartS=geometryCase.derived.preRollOrDiscardS;
+		if(!BuildProductionTemporalWindowPlan(geometry,options.frameCadenceS,r246TopDouble,metadata.window,
+			options.poolDiameterM))return 93;
+		// The launch case binds publication: the full window, the frame rate, the ported
+		// transport's burner policy and the requested backend.
+		CaseProbe launchProbe;
+		launchProbe.caseDurationS=metadata.window.targetTimeS;
+		launchProbe.caseFramesPerS=1.0/options.frameCadenceS;
+		launchProbe.productionMetal=launchProbe.portedProductionTransport=true;
+		launchProbe.cpuBackend=FireCPUBackendRequested(options.config);
+		FireCase::RecordV1 launchCase;
+		if(!DeriveProbeCase(options,launchProbe,launchCase,metadata.structuredError))return 93;
+		const double launchScheduleS=FireCase::ScheduleFlowThroughTimeS(launchCase.derived);
+		if(launchCase.derived.flowThroughTimeS!=geometry.flowThroughTimeS||
+			(r246TopDouble&&(launchCase.caseRecordId!=geometry.caseRecordId||
+			launchScheduleS!=metadata.window.scheduleFlowThroughTimeS)))return 93;
+		metadata.dimensions={{static_cast<std::size_t>(launchCase.derived.nx),
+			static_cast<std::size_t>(launchCase.derived.ny),static_cast<std::size_t>(launchCase.derived.nz)}};
+		metadata.cellWidthM=launchCase.derived.cellWidthM;
+		metadata.caseRecordId=launchCase.caseRecordId;
+		metadata.flowThroughTimeS=launchCase.derived.flowThroughTimeS;
+		metadata.matchedScheduleFlowThroughTimeS=launchScheduleS;
+		metadata.statisticsStartS=launchCase.derived.preRollOrDiscardS;
 		return 0;
 	}
 

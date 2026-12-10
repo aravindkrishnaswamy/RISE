@@ -27,6 +27,7 @@
 #define RISE_SIMULATION_FIRE_RUN_H
 
 #include "FireRunDriver.h"
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -106,6 +107,37 @@ namespace RISE
 	bool ProductionTemporalOptionsAccepted(const FireCapstoneOptions& options);
 	//! Options, environment, case and window plan; touches no file.  0, 91 or 93.
 	int PlanProductionTemporalLaunch(const FireCapstoneOptions& options,ProductionTemporalLaunch& launch);
+
+	//! What a configuration needs from a launch without launching anything:
+	//! the case grid and identity and the authored window.  After a successful
+	//! plan every field equals the same field of PlanProductionTemporalLaunch's
+	//! result (window, and launchCase's dimensions, cellWidthM, caseRecordId,
+	//! flowThroughTimeS, matchedScheduleFlowThroughTimeS, statisticsStartS);
+	//! after a refusal the code, window and structuredError do, and the rest
+	//! keep their defaults.
+	struct ProductionTemporalWindowMetadata
+	{
+		ProductionTemporalWindowPlan window;
+		std::array<std::size_t,3> dimensions={{0u,0u,0u}};
+		double cellWidthM=0.0;
+		std::string caseRecordId;
+		double flowThroughTimeS=0.0,matchedScheduleFlowThroughTimeS=0.0,statisticsStartS=0.0;
+		//! As launchCase.structuredError reads after the same refusal ("" when
+		//! the options, the environment or the window plan refused).
+		std::string structuredError;
+	};
+	//! Phase 0 slice 1f: PlanProductionTemporalLaunch's metadata derived from
+	//! FireCase alone.  The launch plan runs RunFireMethaneDriver twice (a
+	//! geometry probe and the launch case), and each probe allocates and
+	//! initialises the full 3D solver state.  This derives the same two case
+	//! records, makes the probes' scope, fuel, option and CPU-backend checks,
+	//! and allocates no field.  Same codes: 0, 91 (options or environment) or
+	//! 93 (case or window).  It does not repeat the probes' resource admissions
+	//! (the process memory ceiling, and the r246 study's Metal device and
+	//! memory preallocation): PlanProductionTemporalLaunch, which a real launch
+	//! still runs, makes them.
+	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
+		ProductionTemporalWindowMetadata& metadata);
 	//! window_launch.v1 and its seal in options.outputDirectory.  0 or 92.
 	int WriteProductionTemporalLaunchReceipt(const FireCapstoneOptions& options,
 		const ProductionTemporalLaunch& launch);

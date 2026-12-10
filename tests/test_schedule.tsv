@@ -70,6 +70,7 @@ FireCPUMetalAgreementTest	exclusive	30	Metal fire solver steps against CPU fire 
 FireSequenceTest	exclusive	0	not measured here (needs OpenVDB); Metal fire solver steps
 FireSimulationSolverTest	pool	31
 FireSolverTest	exclusive	200	Metal fire solver steps (rise-sim bake, stop and resume of a tier-6 window)
+FireWindowMetadataTest	pool	18
 GeometryPanelJumpTest	exclusive	1	timing windows (30 ms negative windows)
 GradedIndexInteriorFactorTest	pool	13
 HairBSDFTest	pool	24
