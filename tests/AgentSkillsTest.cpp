@@ -78,6 +78,7 @@
 #include "../src/Library/Agent/AgentChatCodecs.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/AgentRpc.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"   // doc 92 S5: resources/list parity with the read_skill index
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
@@ -1865,6 +1866,41 @@ static void TestSectionsGuardAndRootOrder()
 	}
 }
 
+// Doc 92 S5: resources/list equals the read_skill index and the tool-guide set.
+static void TestResourcesMatchSkillIndex()
+{
+	std::printf( "S5: resources/list == read_skill index...\n" );
+	SetEnvVar( "RISE_SKILLS_PATH", nullptr );
+	SetEnvVar( "RISE_MEDIA_PATH", nullptr );
+	AgentMcpAdapter a( std::unique_ptr<AgentSession>( nullptr ), AgentAutonomy::Read, McpSessionClass::Headless );
+	JsonValue env; std::string perr;
+	JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/list\"}" ), env, perr );
+	const JsonValue& res = env.get( "result" ).get( "resources" );
+	std::vector<std::string> skillUris, toolUris;
+	bool sceneSeen = false;
+	for( std::size_t i = 0; i < res.size(); ++i ) {
+		const std::string uri = res.at( i ).get( "uri" ).asString();
+		if( uri.rfind( "rise://skills/", 0 ) == 0 ) skillUris.push_back( uri.substr( 14 ) );
+		else if( uri.rfind( "rise://tools/", 0 ) == 0 ) toolUris.push_back( uri.substr( 13 ) );
+		else if( uri == "rise://scene/document" ) sceneSeen = true;
+	}
+	std::vector<std::string> idx;
+	for( const AgentSkillEntry& e : AgentSession::ReadSkill().index ) idx.push_back( e.name );
+	std::sort( skillUris.begin(), skillUris.end() );
+	Check( !idx.empty() && skillUris == idx, "the skill resources are exactly the read_skill index" );
+	Check( !toolUris.empty() && toolUris == AgentSession::ListToolGuides(), "the tool resources are exactly the tool guides" );
+	Check( sceneSeen, "rise://scene/document is listed" );
+	for( const std::string& n : idx ) {
+		JsonValue r;
+		JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"rise://skills/" + n + "\"}}" ), r, perr );
+		const std::string text = r.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString();
+		const AgentSkillResult sk = AgentSession::ReadSkill( n );
+		const bool big = sk.totalBytes > AgentRpcDispatcher::kExternalSkillGuardBytes;
+		Check( big ? ( text.find( "\"truncated\":true" ) != std::string::npos ) : ( text == sk.markdown ),
+		       "resources/read rise://skills/" + n + ( big ? " is the section index over the guard" : " equals read_skill's markdown" ) );
+	}
+}
+
 int main( int argc, char** argv )
 {
 	bool renderSnippets = false;
@@ -1896,6 +1932,7 @@ int main( int argc, char** argv )
 	TestRootResolution();
 	TestToolGuides();
 	TestSectionsGuardAndRootOrder();
+	TestResourcesMatchSkillIndex();
 
 	// One dispatcher with NO session for everything else -- read_skill
 	// is STATELESS and must work in the no-head bootstrap.

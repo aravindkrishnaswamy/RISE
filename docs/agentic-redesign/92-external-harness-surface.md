@@ -319,6 +319,22 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Risks.** Harnesses that ignore `truncated`. The outline text says how to page.
 - **Try it.** Open `scenes/FeatureBased/Parser/sombrero.RISEscene` and ask "what's in this
   scene?". It answers from the outline and then pages.
+- **As built (2026-12-10).**
+  - The guard lives on `AgentRpcDispatcher` (`SetOutputGuards`; 0 = off). `AgentMcpAdapter` turns it
+    on for every non-`InProcess` class (48 KB document, 40 KB skill). The in-app chat's dispatcher
+    never sets it, and the in-app tool table (`kToolDefs`) is untouched, so in-app behaviour is
+    byte-identical.
+  - `sombrero` is 1.36 MB / 11,170 chunks, not "~100 KB" (F14): even its outline would be ~800 KB, so
+    when the per-chunk outline exceeds 36 KB the result carries `outlineSummarized:true` and a
+    per-kind `kindSummary` `[{keyword,count,bytes}]`; page with `kinds` (and `outline:true` +
+    `kinds` for a subset). A `chunks`/`kinds` selection is budgeted on its serialized size (48 KB),
+    omitting whole chunks (first 100 named in `omitted`, plus `omittedCount`).
+  - `chunks` matches a bare name or `keyword/name`; `chunks` + `kinds` intersect; `outline` +
+    `chunks` is refused (-32602).
+  - Skills-root order: `$RISE_SKILLS_PATH`, `$RISE_MEDIA_PATH/skills/agent/`, then
+    `<exe>/../Resources/skills/agent/`, `<exe>/../skills/agent/`, `<exe>/skills/agent/` (each only if
+    the directory exists), then `./skills/agent/`. `rise mcp` does not exist yet (S8), so nothing sets
+    `RISE_SKILLS_PATH` from it; the exe-relative tier does the job on its own.
 
 ### S5 — Resources and prompts
 
@@ -344,6 +360,17 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Risks.** A harness that auto-attaches every resource. S12 checks this.
 - **Try it.** In Claude Code, `@rise:` attaches `skills/lighting-recipes`, and
   `/mcp__rise__rise_build_scene "a lighthouse"` runs the prompt.
+- **As built (2026-12-10).**
+  - `resources/list` serves every skill, every tool guide (`rise://tools/<verb>`, named
+    `tool:<verb>`) and `rise://scene/document`; `resources/templates/list` offers
+    `rise://skills/{name}`. Capabilities are `{tools:{}, resources:{}, prompts:{}}` in every class.
+  - Every `resources/read` goes through the dispatcher's `read_skill` / `read_document`, so the
+    `IsSafeSkillName` / `IsSafeToolVerb` checks and the S4 guards are the same code, not a copy: a
+    whole skill over 40 KB, or a scene over 48 KB, reads as its JSON section index / outline
+    (`application/json`). No URL decoding is done, so an encoded traversal is just an unsafe name.
+  - Errors are -32602 for an unknown or unsafe URI, as specified (MCP's own example is -32002).
+  - `rise_build_scene` requires a `description` (non-blank, at most 2,000 bytes; unknown arguments
+    refused); `rise_review_render` takes none. The instructions string is unchanged.
 
 ### S6 — HTTP transport fitness and per-client sessions
 

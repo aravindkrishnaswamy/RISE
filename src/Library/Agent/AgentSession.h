@@ -3057,6 +3057,11 @@ namespace RISE
 			static AgentSkillResult ReadSkill( const std::string& name = std::string(),
 			                                   const std::string& section = std::string() );
 
+			//! Doc 92 S5: the bare verbs that have a tool guide
+			//! (skills/tools/<verb>.md), sorted.  Empty when the guides root is
+			//! absent.
+			static std::vector<std::string> ListToolGuides();
+
 			//! Doc 92 S4: the resolved skills root (always ends in '/'), the SAME
 			//! precedence ReadSkill uses: $RISE_SKILLS_PATH, then $RISE_MEDIA_PATH
 			//! + "skills/agent/", then the EXECUTABLE-relative roots

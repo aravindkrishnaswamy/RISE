@@ -3229,6 +3229,138 @@ namespace RISE
 				return b;
 			}
 
+			//----------------------------------------------------------------
+			// Doc 92 S5: resources and prompts.
+			//----------------------------------------------------------------
+
+			const std::size_t kMaxPromptDescriptionBytes = 2000;
+
+			//! A parsed rise:// resource URI.  `kind` is "skills", "tools" or
+			//! "scene"; `name` the skill / verb (empty for scene); `section` the
+			//! #fragment.  No percent-decoding is done, so an encoded traversal
+			//! is just an unsafe name that AgentSession::ReadSkill refuses.
+			struct RiseUri
+			{
+				std::string kind, name, section;
+			};
+
+			bool ParseRiseUri( const std::string& uri, RiseUri& out, std::string& err )
+			{
+				static const std::string kScheme = "rise://";
+				if( uri.compare( 0, kScheme.size(), kScheme ) != 0 ) {
+					err = "unknown resource '" + uri + "': URIs are rise://skills/<name>[#section], rise://tools/<verb>, rise://scene/document";
+					return false;
+				}
+				std::string rest = uri.substr( kScheme.size() );
+				const std::size_t hash = rest.find( '#' );
+				if( hash != std::string::npos ) {
+					out.section = rest.substr( hash + 1 );
+					rest.erase( hash );
+				}
+				const std::size_t slash = rest.find( '/' );
+				if( slash == std::string::npos ) {
+					err = "unknown resource '" + uri + "'";
+					return false;
+				}
+				out.kind = rest.substr( 0, slash );
+				out.name = rest.substr( slash + 1 );
+				if( out.kind == "scene" ) {
+					if( out.name != "document" || hash != std::string::npos ) { err = "unknown resource '" + uri + "'"; return false; }
+					return true;
+				}
+				if( out.kind == "tools" ) {
+					if( out.name.empty() || hash != std::string::npos ) { err = "unknown resource '" + uri + "'"; return false; }
+					return true;
+				}
+				if( out.kind == "skills" ) {
+					if( out.name.empty() ) { err = "unknown resource '" + uri + "': a skill resource needs a name"; return false; }
+					if( hash != std::string::npos && out.section.empty() ) { err = "unknown resource '" + uri + "': empty #section"; return false; }
+					return true;
+				}
+				err = "unknown resource '" + uri + "'";
+				return false;
+			}
+
+			JsonValue MakeResourceEntry( const std::string& uri, const std::string& name, const std::string& title,
+			                             const std::string& description, const char* mime )
+			{
+				JsonValue e = JsonValue::MakeObject();
+				e.set( "uri", JsonValue::MakeString( uri ) );
+				e.set( "name", JsonValue::MakeString( name ) );
+				if( !title.empty() ) e.set( "title", JsonValue::MakeString( title ) );
+				e.set( "description", JsonValue::MakeString( description ) );
+				e.set( "mimeType", JsonValue::MakeString( mime ) );
+				return e;
+			}
+
+			JsonValue MakePromptArg( const char* name, const char* description, bool required )
+			{
+				JsonValue a = JsonValue::MakeObject();
+				a.set( "name", JsonValue::MakeString( name ) );
+				a.set( "description", JsonValue::MakeString( description ) );
+				a.set( "required", JsonValue::MakeBool( required ) );
+				return a;
+			}
+
+			JsonValue BuildPromptsList()
+			{
+				JsonValue arr = JsonValue::MakeArray();
+				{
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+					p.set( "title", JsonValue::MakeString( "Build a RISE scene" ) );
+					p.set( "description", JsonValue::MakeString(
+						"The clean-room recipe for building a scene from a description: elements authored alone in a local frame, then composed." ) );
+					JsonValue args = JsonValue::MakeArray();
+					args.push_back( MakePromptArg( "description", "What to build, e.g. \"a lighthouse at dusk\".", true ) );
+					p.set( "arguments", args );
+					arr.push_back( p );
+				}
+				{
+					JsonValue p = JsonValue::MakeObject();
+					p.set( "name", JsonValue::MakeString( "rise_review_render" ) );
+					p.set( "title", JsonValue::MakeString( "Review the current render" ) );
+					p.set( "description", JsonValue::MakeString(
+						"Render the current scene and critique it: composition, lighting, materials, and what to change next." ) );
+					p.set( "arguments", JsonValue::MakeArray() );
+					arr.push_back( p );
+				}
+				return arr;
+			}
+
+			std::string BuildScenePromptText( const std::string& description )
+			{
+				return
+					"Build this RISE scene: " + description + "\n\n"
+					"Method (clean-room construction):\n"
+					"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+					"modeling-workflow-and-geometry, lighting-recipes). read_document, then read_schema for the chunk kinds you will use.\n"
+					"2. Split the scene into a handful of ELEMENTS (a hero object, its props, the ground/backdrop). "
+					"Author each element AS IF IT STOOD ALONE, in a local frame: origin at its base-centre (lowest point at y = 0, "
+					"centred on x = 0, z = 0), +Y up, facing +Z, about the height you decide for it. Lift and placement come later, not in construction.\n"
+					"3. Prefix EVERY chunk name of an element with `<element>_` (painters, materials, geometry, object). "
+					"An element is self-contained: its own painters and materials, ending in at least one standard_object. "
+					"Do NOT put cameras, lights, film, rasterizers, a ground plane or any world placement inside an element.\n"
+					"4. Insert each element with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
+					"then validate. Fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
+					"5. Compose: place each element with its transform (position it at (x, 0, z); scale and rotate as needed), then add ground, "
+					"area-light key and fill lights, and the camera. scene_inventory shows where everything landed.\n"
+					"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
+					"revert_to_revision backs out a bad edit.\n";
+			}
+
+			std::string ReviewRenderPromptText()
+			{
+				return
+					"Review the current RISE scene visually.\n"
+					"1. render{imageMaxEdge:256} from the scene camera, and look at the image. scene_inventory reports where every object sits "
+					"in the frame (coverage, off-frame, occluded).\n"
+					"2. Judge, in order: composition and framing; lighting (key direction, shadow softness, exposure: blown or crushed regions); "
+					"materials (do surfaces read as what they are?); scale and placement (floating or intersecting objects).\n"
+					"3. Report a short ranked list of the problems you see, each with the specific edit that would fix it (which chunk, which parameter). "
+					"Do not edit unless asked: this is a review.\n";
+			}
+
 			//! The tool names this adapter recognizes (AgentMcpAdapterTest pins the count) --
 			//! shared between tools/list and tools/call's unknown-name check.
 			bool IsKnownToolName( const std::string& name )
@@ -3525,6 +3657,9 @@ namespace RISE
 
 					JsonValue capabilities = JsonValue::MakeObject();
 					capabilities.set( "tools", JsonValue::MakeObject() );   // {} = tools capability present, no sub-options
+					// Doc 92 S5: resources and prompts, with no subscribe / listChanged (the lists are static).
+					capabilities.set( "resources", JsonValue::MakeObject() );
+					capabilities.set( "prompts", JsonValue::MakeObject() );
 
 					int major = 0, minor = 0, revision = 0, build = 0;
 					bool isDebug = false;
@@ -3551,6 +3686,160 @@ namespace RISE
 				//----------------------------------------------------------
 				if( m == "ping" ) {
 					return MakeSuccess( idValue, JsonValue::MakeObject() );
+				}
+
+				//----------------------------------------------------------
+				// Doc 92 S5: resources.  Skills (rise://skills/<name>[#section]),
+				// tool guides (rise://tools/<verb>) and the scene document
+				// (rise://scene/document).  read_skill stays the guaranteed path
+				// for a harness without resources support; every read here goes
+				// THROUGH the dispatcher's read_skill / read_document, so the
+				// path-safety checks (AgentSession::ReadSkill) and the S4 size
+				// guards are the one implementation, not a copy.
+				//----------------------------------------------------------
+				if( m == "resources/list" ) {
+					JsonValue arr = JsonValue::MakeArray();
+					const AgentSkillResult idx = AgentSession::ReadSkill();
+					for( const AgentSkillEntry& e : idx.index )
+						arr.push_back( MakeResourceEntry( "rise://skills/" + e.name, e.name, e.title, e.hook, "text/markdown" ) );
+					for( const std::string& v : AgentSession::ListToolGuides() )
+						arr.push_back( MakeResourceEntry( "rise://tools/" + v, "tool:" + v, std::string(),
+							"Full guide for the " + v + " tool.", "text/markdown" ) );
+					arr.push_back( MakeResourceEntry( "rise://scene/document", "scene", "Current scene document",
+						"The scene as canonical .RISEscene text (the outline when it is too large to send whole).", "text/plain" ) );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "resources", arr );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "resources/templates/list" ) {
+					JsonValue t = JsonValue::MakeObject();
+					t.set( "uriTemplate", JsonValue::MakeString( "rise://skills/{name}" ) );
+					t.set( "name", JsonValue::MakeString( "skill" ) );
+					t.set( "description", JsonValue::MakeString( "A skill by name; append #<section> (a ## heading slug) for one part." ) );
+					t.set( "mimeType", JsonValue::MakeString( "text/markdown" ) );
+					JsonValue arr = JsonValue::MakeArray();
+					arr.push_back( t );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "resourceTemplates", arr );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "resources/read" ) {
+					const JsonValue* uriVal = params.find( "uri" );
+					if( !uriVal || !uriVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'uri' (string) is required" );
+					const std::string uri = uriVal->asString();
+					RiseUri ru;
+					std::string uerr;
+					if( !ParseRiseUri( uri, ru, uerr ) )
+						return MakeError( idValue, kInvalidParams, "Invalid params: " + uerr );
+
+					JsonValue args = JsonValue::MakeObject();
+					std::string verb;
+					if( ru.kind == "scene" ) {
+						verb = "read_document";
+					} else {
+						verb = "read_skill";
+						args.set( "name", JsonValue::MakeString( ru.kind == "tools" ? "tool:" + ru.name : ru.name ) );
+						if( !ru.section.empty() ) args.set( "section", JsonValue::MakeString( ru.section ) );
+					}
+					JsonValue innerEnv;
+					std::string innerErr;
+					if( !JsonParse( mDispatcher->HandleLine( BuildInternalRequest( verb, args ) ), innerEnv, innerErr ) )
+						return MakeError( idValue, kInternalError, "internal error: wrapped dispatcher response failed to parse: " + innerErr );
+					if( innerEnv.has( "error" ) ) {
+						const JsonValue& ie = innerEnv.get( "error" );
+						const std::string msg = ie.get( "message" ).isString() ? ie.get( "message" ).asString() : JsonSerialize( ie );
+						return MakeError( idValue, kInvalidParams, msg );
+					}
+					const JsonValue& r = innerEnv.get( "result" );
+					std::string text, mime = "text/markdown";
+					if( r.get( "truncated" ).asBool( false ) ) {
+						// Over the S4 guard: the outline / section index (with its
+						// paging note) as JSON, never the oversized text.
+						text = JsonSerialize( r );
+						mime = "application/json";
+					} else if( ru.kind == "scene" ) {
+						text = r.get( "hasDocument" ).asBool( false ) ? r.get( "document" ).asString()
+						                                              : std::string( "(no scene is loaded)" );
+						mime = "text/plain";
+					} else {
+						text = r.get( "markdown" ).asString();
+					}
+					JsonValue content = JsonValue::MakeObject();
+					content.set( "uri", JsonValue::MakeString( uri ) );
+					content.set( "mimeType", JsonValue::MakeString( mime ) );
+					content.set( "text", JsonValue::MakeString( text ) );
+					JsonValue contents = JsonValue::MakeArray();
+					contents.push_back( content );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "contents", contents );
+					return MakeSuccess( idValue, result );
+				}
+
+				//----------------------------------------------------------
+				// Doc 92 S5: prompts.  rise_build_scene{description} and
+				// rise_review_render{}: static guidance text the user invokes
+				// from the harness (e.g. Claude Code's /mcp__rise__<name>).
+				//----------------------------------------------------------
+				if( m == "prompts/list" ) {
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "prompts", BuildPromptsList() );
+					return MakeSuccess( idValue, result );
+				}
+
+				if( m == "prompts/get" ) {
+					const JsonValue* nameVal = params.find( "name" );
+					if( !nameVal || !nameVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'name' (string) is required" );
+					const std::string pname = nameVal->asString();
+					JsonValue pargs = JsonValue::MakeObject();
+					if( const JsonValue* a = params.find( "arguments" ) ) {
+						if( a->isObject() ) pargs = *a;
+						else if( !a->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'arguments' must be an object" );
+					}
+					std::string text, desc;
+					if( pname == "rise_build_scene" ) {
+						for( const auto& kv : pargs.members() )
+							if( kv.first != "description" )
+								return MakeError( idValue, kInvalidParams, "Invalid params: unknown argument '" + kv.first + "' for rise_build_scene" );
+						const JsonValue* dv = pargs.find( "description" );
+						if( !dv || !dv->isString() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: rise_build_scene requires a 'description' string argument" );
+						std::string d = dv->asString();
+						while( !d.empty() && ( d.back() == ' ' || d.back() == '\n' || d.back() == '\t' || d.back() == '\r' ) ) d.pop_back();
+						std::size_t lead = 0;
+						while( lead < d.size() && ( d[lead] == ' ' || d[lead] == '\n' || d[lead] == '\t' || d[lead] == '\r' ) ) ++lead;
+						d.erase( 0, lead );
+						if( d.empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' must not be empty" );
+						if( d.size() > kMaxPromptDescriptionBytes )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'description' is over " +
+								std::to_string( kMaxPromptDescriptionBytes ) + " bytes" );
+						text = BuildScenePromptText( d );
+						desc = "Clean-room recipe for building: " + d;
+					} else if( pname == "rise_review_render" ) {
+						if( !pargs.members().empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: rise_review_render takes no arguments (got '" + pargs.members()[0].first + "')" );
+						text = ReviewRenderPromptText();
+						desc = "Render and critique the current scene.";
+					} else {
+						return MakeError( idValue, kInvalidParams, "Invalid params: unknown prompt '" + pname + "'" );
+					}
+					JsonValue content = JsonValue::MakeObject();
+					content.set( "type", JsonValue::MakeString( "text" ) );
+					content.set( "text", JsonValue::MakeString( text ) );
+					JsonValue msg = JsonValue::MakeObject();
+					msg.set( "role", JsonValue::MakeString( "user" ) );
+					msg.set( "content", content );
+					JsonValue msgs = JsonValue::MakeArray();
+					msgs.push_back( msg );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "description", JsonValue::MakeString( desc ) );
+					result.set( "messages", msgs );
+					return MakeSuccess( idValue, result );
 				}
 
 				//----------------------------------------------------------

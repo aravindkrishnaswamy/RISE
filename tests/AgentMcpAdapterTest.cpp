@@ -1628,7 +1628,7 @@ int main()
 	}
 
 	//----------------------------------------------------------------------
-	// S4 (doc 92): output-size fitness schemas.
+	// S4 + S5 (doc 92): output-size fitness schemas, resources and prompts.
 	//----------------------------------------------------------------------
 	std::printf( "[S4/S5] paging schemas, resources, prompts\n" );
 	{
@@ -1654,6 +1654,143 @@ int main()
 				}
 			}
 			Check( sawDoc && sawSkill, "S4 read_document and read_skill are listed" );
+		}
+
+		// S5: capabilities.
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Read, McpSessionClass::Headless );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9610, "initialize", JsonValue::MakeObject() ) ), 9610 );
+			const JsonValue& caps = env.get( "result" ).get( "capabilities" );
+			Check( caps.has( "tools" ) && caps.has( "resources" ) && caps.has( "prompts" ), "S5 capabilities declare tools, resources and prompts" );
+			Check( !caps.get( "resources" ).has( "subscribe" ) && !caps.get( "resources" ).has( "listChanged" ) &&
+			       !caps.get( "prompts" ).has( "listChanged" ), "S5 no subscribe / listChanged" );
+		}
+
+		AgentMcpAdapter a( nullptr, AgentAutonomy::Read, McpSessionClass::Headless );
+		auto resRead = [&]( int id, const std::string& uri ) {
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "uri", JsonValue::MakeString( uri ) );
+			return ParseResponse( a.HandleLine( Req( id, "resources/read", p ) ), id );
+		};
+		int rid = 9700;
+
+		// list
+		{
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "resources/list", JsonValue::MakeObject() ) ), rid ); ++rid;
+			const JsonValue& res = env.get( "result" ).get( "resources" );
+			std::set<std::string> uris;
+			for( std::size_t i = 0; i < res.size(); ++i ) {
+				uris.insert( res.at( i ).get( "uri" ).asString() );
+				Check( res.at( i ).get( "name" ).isString() && res.at( i ).get( "mimeType" ).isString(), "S5 every resource has a name and mimeType" );
+			}
+			Check( uris.count( "rise://skills/lighting-recipes" ) == 1 && uris.count( "rise://tools/render" ) == 1 &&
+			       uris.count( "rise://scene/document" ) == 1, "S5 resources/list has skills, tool guides and the scene document" );
+		}
+
+		// read: a skill, a section, a tool guide, the (absent) scene
+		{
+			JsonValue env = resRead( rid++, "rise://skills/lighting-recipes" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "# Lighting Recipes", 0 ) == 0 &&
+			       env.get( "result" ).get( "contents" ).at( 0 ).get( "uri" ).asString() == "rise://skills/lighting-recipes", "S5 reads a skill" );
+			env = resRead( rid++, "rise://skills/lighting-recipes#three-point-lighting" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "## Three-point lighting", 0 ) == 0, "S5 reads a skill section by #fragment" );
+			env = resRead( rid++, "rise://tools/render" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().rfind( "# render", 0 ) == 0, "S5 reads a tool guide" );
+			env = resRead( rid++, "rise://scene/document" );
+			Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString().find( "no scene" ) != std::string::npos, "S5 reads the scene document (none loaded)" );
+			env = resRead( rid++, "rise://skills/procedural-textures" );
+			const std::string big = env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString();
+			Check( !env.has( "error" ) && big.size() < 40 * 1024 && big.find( "\"truncated\":true" ) != std::string::npos,
+			       "S5 a skill over the 40 KB guard comes back as its section index, not whole" );
+		}
+
+		// refusals: unknown -> -32602; every traversal shape -> -32602 AND says 'invalid' (the path check, not just the membership miss)
+		{
+			for( const char* bad : { "rise://skills/no-such-skill", "rise://skills/lighting-recipes.md", "rise://tools/no_such_verb", "rise://nope/x", "https://example.com/x", "rise://", "rise://skills", "rise://skills/",
+			                         "rise://scene/other", "rise://scene/document#x", "rise://tools/render#x", "rise://skills/lighting-recipes#" } ) {
+				JsonValue env = resRead( rid++, bad );
+				Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, std::string( "S5 unknown URI '" ) + bad + "' is -32602" );
+			}
+			for( const char* bad : { "rise://skills/../x", "rise://skills/../../etc/passwd", "rise://skills/a/b", "rise://skills/..\\x", "rise://skills/..%2Fx",
+			                         "rise://skills/%2e%2e/x", "rise://tools/../agent/hair-and-fur", "rise://tools/..",
+			                         "rise://tools/render/x", "rise://tools/Render", "rise://tools/render.md", "rise://tools/re nder" } ) {
+				JsonValue env = resRead( rid++, bad );
+				const std::string msg = env.get( "error" ).get( "message" ).asString();
+				Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, std::string( "S5 traversal URI '" ) + bad + "' is -32602" );
+				Check( msg.find( "invalid" ) != std::string::npos || msg.find( "unknown resource" ) != std::string::npos,
+				       std::string( "S5 traversal URI '" ) + bad + "' is refused by the name check, not by a lookup miss (" + msg + ")" );
+			}
+			// The two name-safety refusals specifically (the ones IsSafeSkillName / IsSafeToolVerb own).
+			Check( resRead( rid++, "rise://skills/../x" ).get( "error" ).get( "message" ).asString().find( "invalid skill name" ) != std::string::npos,
+			       "S5 a skill traversal is refused by IsSafeSkillName ('invalid skill name')" );
+			Check( resRead( rid++, "rise://tools/../x" ).get( "error" ).get( "message" ).asString().find( "invalid tool guide name" ) != std::string::npos,
+			       "S5 a tool traversal is refused by IsSafeToolVerb ('invalid tool guide name')" );
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "resources/read", JsonValue::MakeObject() ) ), rid ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "S5 resources/read without a uri is -32602" );
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "uri", JsonValue::MakeNumber( 3 ) );
+			env = ParseResponse( a.HandleLine( Req( rid, "resources/read", p ) ), rid ); ++rid;
+			Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32602, "S5 a non-string uri is -32602" );
+		}
+
+		// the scene document resource over a real session
+		{
+			std::unique_ptr<AgentSession> sess = AgentSession::LoadFromFile( WriteTemp( "rise_mcp_adapter_s5_scene.RISEscene", kScene ) );
+			Check( sess != nullptr, "S5 loaded a scene for the document resource" );
+			if( sess ) {
+				const std::string head = sess->ReadDocument();
+				AgentMcpAdapter sa( std::move( sess ), AgentAutonomy::Read, McpSessionClass::Headless );
+				JsonValue p = JsonValue::MakeObject();
+				p.set( "uri", JsonValue::MakeString( "rise://scene/document" ) );
+				JsonValue env = ParseResponse( sa.HandleLine( Req( rid, "resources/read", p ) ), rid ); ++rid;
+				Check( !env.has( "error" ) && env.get( "result" ).get( "contents" ).at( 0 ).get( "text" ).asString() == head,
+				       "S5 rise://scene/document is the head text when under the guard" );
+			}
+		}
+
+		// prompts
+		{
+			JsonValue env = ParseResponse( a.HandleLine( Req( rid, "prompts/list", JsonValue::MakeObject() ) ), rid ); ++rid;
+			const JsonValue& pl = env.get( "result" ).get( "prompts" );
+			Check( pl.size() == 2 && pl.at( 0 ).get( "name" ).asString() == "rise_build_scene" && pl.at( 1 ).get( "name" ).asString() == "rise_review_render",
+			       "S5 prompts/list names the two prompts" );
+			Check( pl.at( 0 ).get( "arguments" ).size() == 1 && pl.at( 0 ).get( "arguments" ).at( 0 ).get( "name" ).asString() == "description" &&
+			       pl.at( 0 ).get( "arguments" ).at( 0 ).get( "required" ).asBool( false ) && pl.at( 1 ).get( "arguments" ).size() == 0,
+			       "S5 rise_build_scene takes a required description; rise_review_render takes none" );
+		}
+		auto promptGet = [&]( int id, const std::string& name, const JsonValue& args, bool withArgs ) {
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "name", JsonValue::MakeString( name ) );
+			if( withArgs ) p.set( "arguments", args );
+			return ParseResponse( a.HandleLine( Req( id, "prompts/get", p ) ), id );
+		};
+		{
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "description", JsonValue::MakeString( "a lighthouse" ) );
+			JsonValue env = promptGet( rid++, "rise_build_scene", args, true );
+			const std::string txt = env.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString();
+			Check( !env.has( "error" ) && env.get( "result" ).get( "messages" ).at( 0 ).get( "role" ).asString() == "user" &&
+			       txt.find( "a lighthouse" ) != std::string::npos && txt.find( "base-centre" ) != std::string::npos &&
+			       txt.find( "<element>_" ) != std::string::npos && txt.find( "local frame" ) != std::string::npos,
+			       "S5 rise_build_scene carries the description and the clean-room recipe (local frame, base at origin, <element>_ prefix)" );
+
+			JsonValue none = JsonValue::MakeObject();
+			Check( promptGet( rid++, "rise_build_scene", none, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_build_scene without a description is -32602" );
+			Check( promptGet( rid++, "rise_build_scene", none, false ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_build_scene with no arguments object is -32602" );
+			JsonValue num = JsonValue::MakeObject(); num.set( "description", JsonValue::MakeNumber( 5 ) );
+			Check( promptGet( rid++, "rise_build_scene", num, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 a non-string description is -32602" );
+			JsonValue blank = JsonValue::MakeObject(); blank.set( "description", JsonValue::MakeString( "  \n " ) );
+			Check( promptGet( rid++, "rise_build_scene", blank, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 a blank description is -32602" );
+			JsonValue huge = JsonValue::MakeObject(); huge.set( "description", JsonValue::MakeString( std::string( 2001, 'x' ) ) );
+			Check( promptGet( rid++, "rise_build_scene", huge, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an over-long description is -32602" );
+			JsonValue extra = JsonValue::MakeObject(); extra.set( "description", JsonValue::MakeString( "x" ) ); extra.set( "bogus", JsonValue::MakeString( "y" ) );
+			Check( promptGet( rid++, "rise_build_scene", extra, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown argument is -32602" );
+			Check( promptGet( rid++, "no_such_prompt", none, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 an unknown prompt is -32602" );
+
+			JsonValue rv = promptGet( rid++, "rise_review_render", none, false );
+			Check( !rv.has( "error" ) && rv.get( "result" ).get( "messages" ).at( 0 ).get( "content" ).get( "text" ).asString().find( "render" ) != std::string::npos,
+			       "S5 rise_review_render works with no arguments" );
+			Check( promptGet( rid++, "rise_review_render", args, true ).get( "error" ).get( "code" ).asNumber() == -32602, "S5 rise_review_render refuses arguments" );
 		}
 	}
 

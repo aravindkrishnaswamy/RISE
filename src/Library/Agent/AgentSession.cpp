@@ -799,6 +799,14 @@ namespace RISE
 			return FinishNamedSkill( r, name, text, section );
 		}
 
+		std::vector<std::string> AgentSession::ListToolGuides()
+		{
+			std::vector<std::string> out;
+			for( const std::string& v : ListSkillNames( ToolGuidesRoot() ) )
+				if( IsSafeToolVerb( v ) ) out.push_back( v );   // a stray "My-Notes.md" never becomes a resource
+			return out;
+		}
+
 		std::string AgentSession::SkillsRootPath()
 		{
 			return SkillsRoot();
