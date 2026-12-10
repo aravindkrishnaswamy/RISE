@@ -234,27 +234,35 @@
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSForwardTransport.cpp" />
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSParticleGeometry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSParticleOverlap.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSComplexLayout.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSSurfaceBoundary.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSLocalBake.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSSkinMaterial.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSReciprocalBoundary.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSSpatialGeometry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSLocalResponse.cpp" />
     <ClCompile Include="..\..\..\src\Library\Materials\HyLIoS\HyLIoSLocalResponseAsset.cpp" />
@@ -430,6 +438,7 @@
     <ClCompile Include="..\..\..\src\Library\Rendering\RadiometricFilm.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\HyperspectralRadiometricRasterizer.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Rendering\RadiometricCheckpoint.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\FrameStoreColorSpace.cpp" />
@@ -449,6 +458,7 @@
     <ClCompile Include="..\..\..\src\Library\Rendering\PathTracingSpectralRasterizer.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\BeautyMoments.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Rendering\PixelBasedPelRasterizer.cpp" />
     <ClCompile Include="..\..\..\src\Library\Rendering\PixelBasedRasterizerHelper.cpp" />
@@ -583,27 +593,34 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionComputeUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionAdvection.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionProjection.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionTransport.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionSource.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionForce.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionForceUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionProjectionUnsupported.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\FireProductionAdvectionUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSequence.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
@@ -620,21 +637,27 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerUnsupported.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunCheckpoint.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunFrames.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRunDriver.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireRun.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireSolver.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCPUBackend.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireParameterSchema.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\SimulationGrid.cpp" />
@@ -657,71 +680,93 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\SimulationWorker.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothMaterial.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothLinearAlgebra.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothModel.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothParallel.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothContact.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothValidation.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothSolver.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Cloth\ClothParameterSchema.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Rigid\RigidParameterSchema.cpp" />
     <ClCompile Include="..\..\..\src\Library\Simulation\Coupling\ClothRigidCoupling.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\SimulationGroup.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\SimulationPortAdapters.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\SimulationTransform.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Rigid\RigidBody.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Rigid\RigidSolver.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidGrid.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidLevelSet.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidFlow.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidBodies.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidViscosity.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidSheets.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidModel.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidValidation.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidSolver.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Liquid\LiquidParameterSchema.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\FireSequenceCache.cpp" />
@@ -736,21 +781,27 @@
     <ClCompile Include="..\..\..\src\Library\Utilities\ProceduralNoiseCore.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\OslNoise.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\OslVoronoi.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\OslColor.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\OslMath.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\OslVector.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\OslShaderNodes.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Utilities\Profiling.cpp" />
     <ClCompile Include="..\..\..\src\Library\Utilities\PSSMLTSampler.cpp" />

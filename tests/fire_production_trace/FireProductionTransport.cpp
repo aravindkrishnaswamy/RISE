@@ -2143,10 +2143,10 @@ namespace RISEFireProductionTrace
 								SetAxisCoordinate(component==0u?1u:0u,first,x,y,z);
 								SetAxisCoordinate(component==2u?1u:2u,second,x,y,z);
 								const std::size_t componentFace=FaceIndex(shape,component,x,y,z);
-								const bool lowerWall=normal==0u&&request.boundary[2u*component]==
+								const bool lowerWall=normal==0u&&EffectiveFireBoundary(request.boundary,2u*component,z,shape.sideWallMinZ)==
 									FireProductionProjectionWall;
 								const bool upperWall=normal+1u==normalCount&&
-									request.boundary[2u*component+1u]==FireProductionProjectionWall;
+									EffectiveFireBoundary(request.boundary,2u*component+1u,z,shape.sideWallMinZ)==FireProductionProjectionWall;
 								auto velocityAt=[&](std::size_t vx,std::size_t vy,std::size_t vz) {
 									const std::size_t face=FaceIndex(shape,component,vx,vy,vz);
 									return oldMomentum[component][face]/oldDensity[component][face];
@@ -2193,9 +2193,9 @@ namespace RISEFireProductionTrace
 											0.5f*restricted:restricted;
 									};
 									lowerMass=restricted(position);upperMass=restricted(position+1u);
-									if( position==0u&&request.boundary[2u*derivative]==
+									if( position==0u&&EffectiveFireBoundary(request.boundary,2u*derivative,z,shape.sideWallMinZ)==
 										FireProductionProjectionWall ) lowerMass=0.0f;
-									if( position+1u==derivativeExtent&&request.boundary[2u*derivative+1u]==
+									if( position+1u==derivativeExtent&&EffectiveFireBoundary(request.boundary,2u*derivative+1u,z,shape.sideWallMinZ)==
 										FireProductionProjectionWall ) upperMass=0.0f;
 									const bool derivativePeriodic=AxisIsPeriodic(request,derivative);
 									const std::size_t previous=derivativePeriodic?
@@ -2411,7 +2411,7 @@ namespace RISEFireProductionTrace
 						bool leftAmbient=false,rightAmbient=false;
 						if(boundaryFace){
 							const bool upper=normal==extent;const unsigned int side=2u*axis+(upper?1u:0u);
-							if(request.boundary[side]==FireProductionProjectionWall||
+							if(EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall||
 								request.pressureOpenInflow[side][sideIndex(side,x,y,z)]==0u)continue;
 							std::size_t ix=x,iy=y,iz=z;SetAxisCoordinate(axis,upper?extent-1u:0u,ix,iy,iz);
 							const std::size_t interior=CellIndex(shape,ix,iy,iz);left=right=interior;
@@ -3956,18 +3956,18 @@ namespace RISEFireProductionTrace
 											derivativePosition)+derivativeFlux(componentUpper,
 											derivativePosition))*(shiftedVelocity(false)+
 											request.frozenVelocityMPerS[component][componentFace]);
-										if( derivativePosition==0u&&request.boundary[2u*derivative]!=
+										if( derivativePosition==0u&&EffectiveFireBoundary(request.boundary,2u*derivative,z,shape.sideWallMinZ)!=
 											FireProductionProjectionPressureOpen ) lower=0.0f;
 										if( derivativePosition+1u==derivativeExtent&&
-											request.boundary[2u*derivative+1u]!=
+											EffectiveFireBoundary(request.boundary,2u*derivative+1u,z,shape.sideWallMinZ)!=
 											FireProductionProjectionPressureOpen ) upper=0.0f;
 										divergence+=(upper-lower)/shape.cellWidthM;
 									}
 								}
 								const bool lowerBoundary=normal==0u;
 								const bool upperBoundary=normal+1u==normalCount;
-								if( (lowerBoundary||upperBoundary)&&request.boundary[
-									2u*component+(upperBoundary?1u:0u)]!=
+								if( (lowerBoundary||upperBoundary)&&EffectiveFireBoundary(request.boundary,
+									2u*component+(upperBoundary?1u:0u),z,shape.sideWallMinZ)!=
 									FireProductionProjectionPressureOpen ) divergence=0.0f;
 								else if( lowerBoundary||upperBoundary ) divergence*=0.5f;
 								if( !std::isfinite(divergence) ) return Fail(error,
@@ -4209,13 +4209,15 @@ namespace RISEFireProductionTrace
 					static_cast<std::size_t>(coordinate),x,y,z);return request.beginning[
 					component*cells+CellIndex(shape,x,y,z)];}
 				const unsigned int side=2u*axis+(coordinate>=extent?1u:0u);
-				if(request.boundary[side]==FireProductionProjectionPeriodic){
+				const FireProductionProjectionBoundary eff=EffectiveFireBoundary(
+					request.boundary,side,z,shape.sideWallMinZ);
+				if(eff==FireProductionProjectionPeriodic){
 					SetAxisCoordinate(axis,coordinate<0?AxisCoordinateExtent(shape,axis)-1u:0u,
 						x,y,z);return request.beginning[component*cells+CellIndex(shape,x,y,z)];}
 				SetAxisCoordinate(axis,coordinate<0?0u:AxisCoordinateExtent(shape,axis)-1u,
 					x,y,z);
 				const FireProductionRoundoffTrace::TraceFloat interior=request.beginning[component*cells+CellIndex(shape,x,y,z)];
-				return request.boundary[side]==FireProductionProjectionPressureOpen&&
+				return eff==FireProductionProjectionPressureOpen&&
 					request.pressureOpenInflow[side][sideIndex(side,x,y,z)]!=0u?
 					request.ambient[component]:interior;
 			};
@@ -4268,11 +4270,11 @@ namespace RISEFireProductionTrace
 							if(axis==2u&&z==0u&&!request.bottomFuelMask.empty()&&request.bottomFuelMask[face]){
 								computed.lowFlux[output]=velocity*request.beginning[component*cells+CellIndex(shape,x,y,0u)];
 								continue;}
-							if((coordinate==0u||coordinate==extent)&&request.boundary[
-								2u*axis+(coordinate==extent?1u:0u)]==
+							if((coordinate==0u||coordinate==extent)&&EffectiveFireBoundary(request.boundary,
+								2u*axis+(coordinate==extent?1u:0u),z,shape.sideWallMinZ)==
 								FireProductionProjectionWall)continue;
-							if((coordinate==0u||coordinate==extent)&&request.boundary[
-								2u*axis+(coordinate==extent?1u:0u)]!=
+							if((coordinate==0u||coordinate==extent)&&EffectiveFireBoundary(request.boundary,
+								2u*axis+(coordinate==extent?1u:0u),z,shape.sideWallMinZ)!=
 								FireProductionProjectionPeriodic){
 								const int donorShift=velocity>=0.0f?-1:0;
 								const FireProductionRoundoffTrace::TraceFloat donor=stageValue(component,x,y,z,axis,donorShift);
@@ -4533,7 +4535,7 @@ namespace RISEFireProductionTrace
 						AxisCoordinate(component,x,y,z),face=FaceIndex(shape,component,x,y,z);
 						const bool boundaryFace=normal==0u||normal==extent;
 						const unsigned int side=2u*component+(normal==extent?1u:0u);
-						if(boundaryFace&&request.boundary[side]==FireProductionProjectionWall){
+						if(boundaryFace&&EffectiveFireBoundary(request.boundary,side,z,shape.sideWallMinZ)==FireProductionProjectionWall){
 							std::uint32_t rateBits=0u;std::memcpy(&rateBits,
 								&identityRate.advectionRateKGPerM2S2[component][face],sizeof(rateBits));
 							if(rateBits!=0u)return Fail(error,
@@ -4565,7 +4567,7 @@ namespace RISEFireProductionTrace
 							const std::size_t position=AxisCoordinate(derivative,x,y,z),
 								derivativeExtent=AxisCoordinateExtent(shape,derivative);
 							for(unsigned int upper=0u;upper<2u;++upper){
-								if(request.boundary[2u*derivative+upper]!=FireProductionProjectionWall||
+								if(EffectiveFireBoundary(request.boundary,2u*derivative+upper,z,shape.sideWallMinZ)!=FireProductionProjectionWall||
 									(upper?position+1u!=derivativeExtent:position!=0u))continue;
 								std::size_t lx=x,ly=y,lz=z,hx=x,hy=y,hz=z;
 								SetAxisCoordinate(component,normal?normal-1u:0u,lx,ly,lz);

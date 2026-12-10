@@ -29,11 +29,11 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <OutDir>$(SolutionDir)..\..\bin\tools\</OutDir>
+    <OutDir>$(ProjectDir)..\..\..\bin\tools\</OutDir>
     <IntDir>$(Platform)\$(Configuration)\JakobHanikaLUTGen\</IntDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <OutDir>$(SolutionDir)..\..\dbin\tools\</OutDir>
+    <OutDir>$(ProjectDir)..\..\..\dbin\tools\</OutDir>
     <IntDir>$(Platform)\$(Configuration)\JakobHanikaLUTGen\</IntDir>
   </PropertyGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">

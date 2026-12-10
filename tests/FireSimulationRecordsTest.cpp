@@ -8,6 +8,7 @@
 
 #include "../src/Library/Utilities/FireSimulationRecords.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <limits>

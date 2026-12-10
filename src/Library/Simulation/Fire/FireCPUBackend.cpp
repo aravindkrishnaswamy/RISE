@@ -157,8 +157,12 @@ namespace RISE
 				result.stage=context.stage;result.attemptIdentity=context.attemptIdentity;
 				result.parentCandidateIdentity=context.parentCandidateIdentity;
 				result.projectionIdentity=context.projectionIdentity;
-				result.diffusivityM2PerS.assign(diffusivity.begin(),diffusivity.end());
-				result.conductivityWPerMK.assign(conductivity.begin(),conductivity.end());
+				result.diffusivityM2PerS.resize(diffusivity.size());
+				for(std::size_t i=0u;i<diffusivity.size();++i)
+					result.diffusivityM2PerS[i]=static_cast<float>(diffusivity[i]);
+				result.conductivityWPerMK.resize(conductivity.size());
+				for(std::size_t i=0u;i<conductivity.size();++i)
+					result.conductivityWPerMK[i]=static_cast<float>(conductivity[i]);
 				result.molecularKinematicViscosityM2PerS.resize(cells);
 				for(std::size_t cell=0u;cell<cells;++cell){double density=0.0;
 					for(std::size_t component=1u;component<=6u;++component)density+=state[cell][component];

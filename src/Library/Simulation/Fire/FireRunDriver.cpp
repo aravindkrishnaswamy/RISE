@@ -2975,10 +2975,14 @@ namespace RISE
 					}
 					std::array<std::vector<float>,3> sourceMomentum,sourceVelocity;
 					for(unsigned int axis=0u;axis<3u;++axis){
-						sourceMomentum[axis].assign(productionMomentum.component[axis].begin(),
-							productionMomentum.component[axis].end());
-						sourceVelocity[axis].assign(productionVelocity.component[axis].begin(),
-							productionVelocity.component[axis].end());
+						const std::vector<Scalar>& mom=productionMomentum.component[axis];
+						const std::vector<Scalar>& vel=productionVelocity.component[axis];
+						sourceMomentum[axis].resize(mom.size());
+						for(std::size_t i=0u;i<mom.size();++i)
+							sourceMomentum[axis][i]=static_cast<float>(mom[i]);
+						sourceVelocity[axis].resize(vel.size());
+						for(std::size_t i=0u;i<vel.size();++i)
+							sourceVelocity[axis][i]=static_cast<float>(vel[i]);
 					}
 					sourceRequest.attemptIdentity=RISE::FireProductionAcceptedStatePayloadDigestFast(
 						sourceRequest.shape,sourceRequest.beginningConservativeValues,sourceMomentum,sourceVelocity);

@@ -286,7 +286,7 @@ namespace
 static bool TestSpectralExactness()
 {
 	std::cout << "--- Test A: full single+multi model (valueNM = A*R(d) + B*F_ms(d)) ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	// The thin-film GGX valueNM is, per hero wavelength and FIXED geometry,
 	//   valueNM(d) = A * R(d)  +  B * F_ms(d)
@@ -453,7 +453,7 @@ static Scalar ComputeGGXPSpecSelectNM(
 static bool TestTwinConsistency()
 {
 	std::cout << "\n--- Test B: ScatterNM ≡ valueNM (twin / HWSS-companion consistency) ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	const Scalar alpha = 0.30;
 	const Scalar thk   = 180.0;
@@ -543,7 +543,7 @@ static bool TestTwinConsistency()
 static bool TestReciprocity()
 {
 	std::cout << "\n--- Test C: thin-film BSDF reciprocity ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	const Scalar alpha = 0.25;
 	Stack stk( alpha, kFilmN, kFilmK, 180.0 );
@@ -592,7 +592,7 @@ static bool TestReciprocity()
 static bool TestAdditiveInvariant()
 {
 	std::cout << "\n--- Test D: additive invariant (conductor untouched; film=air ≡ conductor) ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	// (1) PURE-MATH bare limit: ThinFilm::ReflectanceConductor with film
 	//     index == air MUST equal Optics::CalculateConductorReflectance for
@@ -706,7 +706,7 @@ static bool TestAdditiveInvariant()
 static bool TestRGBAlbedoBasis()
 {
 	std::cout << "\n--- Test E: RGB albedo-basis (R≡const → neutral; interference → tinted) ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	// A wavelength-INDEPENDENT reflectance MUST integrate to a NEUTRAL RGB
 	// (no chromatic tint), because the white-normalisation maps R≡const to
@@ -862,7 +862,7 @@ static bool TestNullFilmExtinction()
 static bool TestSpecColorInsideMultiscatter()
 {
 	std::cout << "\n--- Test G: specColor INSIDE Kulla-Conty Fms (tinted energy fix) ---\n";
-	const bool startFail = s_fail;
+	const int startFail = s_fail;
 
 	const Scalar alpha = 0.50;	// rough — the multiscatter tail carries real weight
 	const Scalar thk   = 180.0;
