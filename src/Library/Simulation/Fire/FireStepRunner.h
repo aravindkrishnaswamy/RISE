@@ -87,7 +87,8 @@ namespace RISE
 			std::error_code ec;
 			if(scratch_.empty()){
 				const fs::path base=fs::temp_directory_path(ec);
-				if(ec){error="no temporary directory for the fire run: "+ec.message();return false;}
+				if(ec){error="no temporary directory for the fire run's private working directory ("+ec.message()+
+					"); set TMPDIR to a writable directory, or give the host a side-output directory";return false;}
 				SweepStaleScratch(base);
 				const unsigned long long pid=ProcessId();
 				for(unsigned int attempt=0u;attempt<16u&&scratch_.empty();++attempt){
@@ -109,6 +110,16 @@ namespace RISE
 			}
 			directory=scratch_/"run";
 			return true;
+		}
+
+		//! Marks the private directory as in use (its top-level time), so the stale
+		//! sweep of another process never removes a long run's directory on age alone;
+		//! the solver calls it on every Advance.  No effect without a private directory.
+		void TouchScratch()
+		{
+			if(scratch_.empty())return;
+			std::error_code ignored;
+			std::filesystem::last_write_time(scratch_,std::filesystem::file_time_type::clock::now(),ignored);
 		}
 
 		//! Binds this run's settings and state to driver options.

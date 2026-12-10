@@ -897,7 +897,8 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	const bool privateRestore=!fresh && side_.empty();
 	if (fresh || privateRestore) {
 		if (fresh && (fs::directory_iterator(run,ec)!=fs::directory_iterator() || ec))
-			return Fail(error,"the legacy side-output directory is not empty: "+run.string());
+			return Fail(error,side_.empty() ? "the fire run's private working directory is not empty: "+run.string()
+				: "the legacy side-output directory is not empty: "+run.string());
 		for (const char* sub : {"checkpoints","frames","budgets"}) fs::create_directories(run/sub,ec);
 		if (ec) return Fail(error,"cannot create the legacy run directory: "+ec.message());
 		if (FireRun::WriteProductionTemporalLaunchReceipt(capstone_,launch)!=0)
@@ -1125,6 +1126,7 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 	result=AdvanceResult();
 	if (phase_==Phase::Finished) { result.status=AdvanceResult::Status::Finished; result.position=PositionLocked(); return true; }
 	if (phase_!=Phase::Ready && phase_!=Phase::Parked) return Fail(error,"Advance needs Start or Restore (or follows a failure)");
+	if (side_.empty() && runner_) runner_->TouchScratch();   // a long run's private directory is never "stale"
 	// RequestStop is sticky: a request made between calls stops this one; it
 	// is cleared only where an Advance returns Stopped (below).
 	auto failed=[&](const std::string& message) { phase_=Phase::Failed; return Fail(error,message); };
