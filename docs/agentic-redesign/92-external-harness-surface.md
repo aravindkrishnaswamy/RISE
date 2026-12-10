@@ -145,10 +145,40 @@ scene's own file, and create files under the project root without per-edit appro
       the same function `FileRasterizerOutput` writes through, so `/u/renders` + `_x/a` is
       `/u/renders_x/a`. A cwd-relative value is never accepted: a pattern with no absolute
       configured folder, or a relative hyperspectral prefix.
-    - A new `cache` directory must also not exist yet, be empty, or already hold a RISE
-      `manifest.cbor`. A bake's side-output `remove_all` and checkpoint clean-up then only ever
-      touch a RISE cache.
+    - A new `cache` directory must also not exist yet or be empty (review round 2: an existing
+      RISE cache is NOT adoptable by a new value, since a harness simulation pointed at the user's
+      baked cache would retire it). A bake's side-output `remove_all` and checkpoint clean-up then
+      only ever touch a cache the harness created.
+    - An ABSENT flagged parameter is judged at the writer's default: a `file_rasterizeroutput`
+      with no `pattern` writes `<output folder or cwd>none.<ext>`. Absent hyperspectral prefixes
+      write nothing, and an absent `cache` is the accepted per-user residual below.
+    - Every check reads BOTH the candidate tree (what the live scene derives from now) and its
+      re-parse (what a save, reload or bake derives from). The two differ when a comment
+      swallows or releases text, for example a chunk spliced in after a user's unterminated
+      `/*`.
     - Both the raw and the quote-stripped spelling must pass.
+  - **The commit veto (review round 2): judging what ACTUALLY commits.** The pre-commit checks
+    judge a predicted document. A batch is predicted against a preview, and `Job::ApplyCstEditBatch`
+    can later drop an element (isolation) and re-land a later one on the real head. So the session
+    also installs an `ICstCommitVeto` (`IJobPriv.h`) for each agent call:
+    - It is installed thread-locally (`ScopedCstCommitVeto`) at every commit-capable session entry:
+      `ProposePatchImpl_`, `InsertChunkImpl_`, `FlushEditBatch_`, `RemoveChunk(s)` and the nine
+      swaps.
+    - The Job consults it at its commit points, `RederiveCstDocumentFull_` (inserts, removals,
+      swaps, batches including the isolation commit and the per-element fallback, D2 param edits)
+      and `DeriveEditedCstDocument_` (before the incremental fast path touches the live scene). It
+      judges the EXACT document about to be retained.
+    - The `SceneEditController` commits an agent's edits on the calling thread, so the same hook
+      covers the live (GUI) path, including its per-element fallback, and the headless path.
+    - It is thread-local, so a GUI user's own edits on another thread are never judged by it.
+    - A vetoed whole batch is refused outright (no isolation), and the refusal is folded into each
+      element's message.
+    - The document-only Job commits (`ApplyCstInsert/Remove/DeleteCameraChunk`,
+      `ApplyCstFilmEdit`, `ApplyCstEnvironmentEdit`) are GUI-only and carry no flagged parameter;
+      they are not vetoed.
+    - Also from round 2: `propose_patches` scans every element against the real head up front
+      (one escaping element refuses the batch, like `insert_chunks`), and an armed session refuses
+      a patch that does not apply to the document it is judged against.
   - **The funnels.**
     - insert (and the whole-batch scan of `insert_chunks`, which refuses the batch);
     - patch, which covers `propose_patches`, `sim_param_set` and every internal patch;
@@ -168,6 +198,14 @@ scene's own file, and create files under the project root without per-edit appro
     followed by path-opening workers. Anyone able to plant it already has the write.
   - The commit-time cache-directory state can change before a bake runs (TOCTOU). A directory
     the user fills after the commit is the user's own act.
+  - A dangling FINAL-component symlink under `rendered/` (or `caches/`) is not caught at commit
+    time. The check resolves the value's existing ancestors, not a link that does not resolve,
+    and it never resolves the final written filename (pattern + frame number + extension, or
+    prefix + `_<wl>.exr` / `_manifest.json`). Anyone able to plant such a link already has the
+    write.
+  - Whether a RELATIVE `pattern` is accepted depends on the commit-time global options and
+    `RISE_MEDIA_PATH` (`ResolveFileOutputPattern`). Rendering the saved scene later under
+    different options, or on another machine, is the user's own act.
   - **Accepted (review round 1): writes outside the root to RISE-owned locations with bounded
     names.**
     - A simulation with NO `cache` in a titled scene bakes to `DefaultSimulationCachePath`
@@ -510,6 +548,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     and the check share.
   - `AgentSession::ArmOutputPathContainment` and `CheckOutputPathDelta*_`, plus the universal
     `WhyPatchValueDoesNotRoundTrip`.
+  - Round 2: `ICstCommitVeto` / `ScopedCstCommitVeto` (`IJobPriv.h`); `Job::CstCommitVetoed_` at
+    `RederiveCstDocumentFull_` and `DeriveEditedCstDocument_`; `AgentSession` implements the veto
+    (tree AND re-parse) and installs it per call (`CommitVetoScope_`).
   - `AgentMcpAdapter`: the class is required and arms non-`InProcess` sessions. `sim_bake` stays
     hidden (see below).
 - **Tests.**
@@ -524,6 +565,15 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     - staging and `sim_param_set`;
     - the reviewer's comment-splice sequence, both orders, `#` and unterminated `/*`;
     - an `InProcess` control.
+  - `AgentChunkCrudTest` round 2 (`TestOutputPathBatchCommitVeto`):
+    - the `propose_patches` batch bypass (the exact 2-element repro, a middle-drop 3-element
+      variant, and through a live controller);
+    - with the pre-checks switched off by a test seam, the veto alone on every commit path: headless
+      isolation, headless per-element fallback, controller isolation, controller per-element
+      fallback;
+    - the unterminated-`/*` tree/re-parse case;
+    - an absent pattern;
+    - an unarmed control.
   - `AgentRevertRevisionTest`: a revert to a co-edited outside path is refused; a baseline path
     is restored.
   - `AgentMcpAdapterTest`: per-class arming.
@@ -534,6 +584,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Restore the patch pre-filter and drop the round-trip rule: the reviewer's sequence leaves a
     live outside pattern.
   - Do not arm in the adapter: the Headless/GuiFull insert lands.
+  - Round 2: turn off the up-front batch scan, the does-not-apply refusal and the veto: the exact
+    2-element `propose_patches` repro lands the absolute cache. Read only the re-parse: the
+    unterminated-`/*` insert lands an outside pattern in the live tree.
 - **`sim_bake` (still hidden).** It may be unhidden for Headless/GuiFull once:
   - (1) S10's save path writes only S7-checked documents (the worker bakes the scene FILE, so
     until then every path it bakes is user-authored);
