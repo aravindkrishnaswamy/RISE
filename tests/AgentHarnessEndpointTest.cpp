@@ -41,6 +41,7 @@
 #include "../src/Library/Agent/AgentMcpStdioProxy.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/Json.h"
+#include "../src/Library/Agent/RenderJobManager.h"
 #include "../src/Library/Job.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
@@ -51,7 +52,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <fstream>
+#include <iterator>
 #include <filesystem>
 #include <climits>
 #include <string>
@@ -1637,9 +1640,112 @@ static void TestS9ReArm( const std::string& scenePath )
 	std::filesystem::remove_all( newDir, ec );
 }
 
+//! Doc 92 S11 + S9: Revoke cancels the render jobs harness sessions started (Full -> Review and Off), and
+//! leaves other requesters' jobs alone.  The worker is the real `bin/rise --render-job`.
+static std::string RenderJobIdFrom( const std::string& body )
+{
+	JsonValue v, inner; std::string e;
+	if( !JsonParse( body, v, e ) ) return std::string();
+	const std::string text = v.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
+	if( !JsonParse( text, inner, e ) ) return std::string();
+	return inner.get( "jobId" ).asString();
+}
+
+static bool WaitJobRunning( const std::string& id, RenderJobInfo& j )
+{
+	for( int i = 0; i < 1000; ++i ) {
+		if( RenderJobManager::Instance().Job( id, j ) && j.state == RenderJobState::Running && j.pid != 0 ) return true;
+		if( RenderJobManager::Instance().Job( id, j ) && RenderJobTerminal( j.state ) ) return false;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+	}
+	return false;
+}
+
+static bool PidGone( std::uint64_t pid )
+{
+	for( int i = 0; i < 300; ++i ) {
+		if( kill( static_cast<pid_t>( pid ), 0 ) != 0 && errno == ESRCH ) {
+			const std::string cmd = "ps -p " + std::to_string( pid ) + " -o pid= >/dev/null 2>&1";
+			return std::system( cmd.c_str() ) != 0;
+		}
+		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+	}
+	return false;
+}
+
+static void TestS11RevokeCancelsRenderJobs( const std::string& scenePath )
+{
+	std::printf( "=== 10. S11 render jobs: Revoke cancels harness-started jobs ===\n" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "S11 the scene opens" );
+	if( !S.job ) return;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "s11_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "S11 Start(Full): " + err );
+	const std::string longJob = "{\"width\":512,\"height\":512,\"samples\":16384,\"pixelSampleBudget\":17179869184}";
+
+	// A job of another requester (an in-app / headless session) must survive the revoke.
+	std::string bystander;
+	{
+		RenderJobRequest r;
+		std::ifstream in( scenePath.c_str(), std::ios::binary );
+		r.sceneText.assign( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
+		// Its own scene file (one RUNNING job per scene), in the same directory.
+		r.sceneFile = WriteFile( scenePath + ".bystander.RISEscene", r.sceneText );
+		r.sceneDirectory = r.projectRoot = scenePath.substr( 0, scenePath.rfind( '/' ) );
+		r.requester = "session-bystander";
+		r.width = r.height = 512;
+		r.samples = 16384;
+		r.budget = kRenderJobMaxPixelSamples;
+		Check( RenderJobManager::Instance().Start( r, bystander, err ), "S11 a non-harness job starts: " + err );
+	}
+
+	auto startFromHarness = [&]( int id ) {
+		HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		HttpResp st = Post( ep.Port(), ep.Token(), init.sessionId, Call( id, "render_job_start", longJob ) );
+		return RenderJobIdFrom( st.body );
+	};
+	for( int round = 0; round < 2; ++round ) {
+		const bool viaStop = round == 1;
+		if( !ep.IsRunning() ) Check( ep.Start( HarnessAccess::Full, opt, err ), "S11 restart Full: " + err );
+		if( ep.Access() != HarnessAccess::Full ) ep.SetAccess( HarnessAccess::Full );
+		const std::string id = startFromHarness( 40 + round );
+		if( id.empty() ) std::printf( "  (render_job_start answered no jobId)\n" );
+		RenderJobInfo j;
+		Check( !id.empty() && WaitJobRunning( id, j ), std::string( "S11 a GuiFull session's render job runs (" ) +
+		       ( viaStop ? "Off" : "Full -> Review" ) + ")" );
+		Check( j.requester.rfind( "harness:", 0 ) == 0, "S11 its requester is the harness session label: " + j.requester );
+		const std::uint64_t pid = j.pid;
+		if( viaStop ) ep.Stop(); else ep.SetAccess( HarnessAccess::Review );
+		Check( RenderJobManager::Instance().Wait( id, 10000, j ) && j.state == RenderJobState::Cancelled,
+		       std::string( "S11 " ) + ( viaStop ? "Off (Stop)" : "Full -> Review" ) + " cancelled the job: " +
+		       RenderJobStateName( j.state ) );
+		Check( pid != 0 && PidGone( pid ), "S11 and its worker process is gone (no orphan)" );
+	}
+	RenderJobInfo b;
+	Check( RenderJobManager::Instance().Job( bystander, b ) && !RenderJobTerminal( b.state ),
+	       "S11 the non-harness job was not touched by either revoke" );
+	RenderJobManager::Instance().Cancel( bystander, err );
+	RenderJobManager::Instance().Wait( bystander, 10000, b );
+	Check( b.state == RenderJobState::Cancelled && PidGone( b.pid ), "S11 (cleanup) the bystander is cancelled" );
+	if( ep.IsRunning() ) ep.Stop();
+	S.Close();
+}
+
 int main()
 {
 	AgentSession::SetBuildPlanGateDefaultEnabled( false );
+	// Doc 92 S11: render jobs (the endpoint cancels them on revoke) live in a private scratch jobs dir,
+	// never the user's ~/Library/Caches/RISE/render-jobs.
+	{
+		const std::string jobs = MakeDir( "s11_render_jobs" );
+		chmod( jobs.c_str(), 0700 );
+		setenv( "RISE_RENDER_JOBS_DIR", jobs.c_str(), 1 );
+	}
 	const std::string sdir = MakeDir( "s8_scenes" );
 	const std::string a = WriteFile( sdir + "/s8_scene_a.RISEscene", SceneText( "s8_marker_a" ) );
 	const std::string b = WriteFile( sdir + "/s8_scene_b.RISEscene", SceneText( "s8_marker_b" ) );
@@ -1664,6 +1770,10 @@ int main()
 		TestS9FullControl( WriteFile( s9dir + "/s9_scene.RISEscene", S9SceneText() ) );
 		const std::string s9rdir = MakeDir( "s9_rearm_scenes" );
 		TestS9ReArm( WriteFile( s9rdir + "/s9_rearm.RISEscene", SceneText( "s9_rearm_marker" ) ) );
+	}
+	{
+		const std::string s11dir = MakeDir( "s11_scenes" );
+		TestS11RevokeCancelsRenderJobs( WriteFile( s11dir + "/s11_scene.RISEscene", SceneText( "s11_marker" ) ) );
 	}
 
 	kill( other, SIGKILL );

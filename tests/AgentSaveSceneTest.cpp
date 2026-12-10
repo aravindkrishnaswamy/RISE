@@ -210,7 +210,8 @@ static void TestVisibility( const std::string& dir )
 		bool noted = false;
 		for( std::size_t i = 0; i < tools.size(); ++i )
 			if( tools.at( i ).get( "name" ).asString() == "save_scene" )
-				noted = tools.at( i ).get( "description" ).asString().find( "[REFUSED under --agent-autonomy=read" ) == 0;
+				// Doc 92 S11 (byte budget): the external classes carry the read refusal as the short tag.
+				noted = tools.at( i ).get( "description" ).asString().find( "[REFUSED: read-only session] " ) == 0;
 		Check( noted, "Headless/Read annotates save_scene with the read refusal note" );
 		bool isError = false;
 		Tool( a, "save_scene", Args(), &isError );

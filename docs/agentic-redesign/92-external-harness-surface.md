@@ -1170,6 +1170,14 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     `[REFUSED: read-only session] ` / `[REFUSED at propose autonomy] ` (the refusal a call returns
     still names the posture and the relaunch flag; InProcess text is unchanged). Headless/Read is
     48,840 B with the four new tools after the fix round (was 49,181 B without them).
+  - **Integration with S9/S10/S13 (2026-12-10).** Revoke cancels harness-started jobs: the
+    endpoint's `Stop` (Off) and Full -> Review call
+    `RenderJobManager::Instance().CancelByRequesterPrefix("harness:")` themselves (every endpoint
+    session is labelled `harness:<name>#k`), before the host's `SetRevokeHook`; in-app and
+    headless jobs are untouched (`AgentHarnessEndpointTest` section 10). Tool counts with S10 and
+    S9: Headless/Commit and Headless/Read 43, GuiFull/Commit 38, Headless/Propose 35, GuiReview 22,
+    InProcess 58. Headless/Read is 50,947 B (budget 52,000). The in-app `kToolDefs` are unchanged
+    (S13 freeze); only the shared image predicate in `AgentChatCodecs.cpp` names the two job reads.
 
 ### S12 — `docs/EXTERNAL_HARNESS.md` and the smoke matrix
 

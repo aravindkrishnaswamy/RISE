@@ -89,10 +89,11 @@
 //      behind any render holding mMutex -- a production render's whole
 //      duration -- so the click stays non-blocking.)  The revoke hook
 //      (SetRevokeHook) then runs on the host thread to stop harness-started
-//      work that outlives a session.  Today there is none a GuiFull session
-//      can start: sim_bake and the sim-control verbs (sim_cancel,
-//      sim_live_start/stop, sim_seek) are hidden for GuiFull, and S11 render
-//      jobs are not landed yet.
+//      work that outlives a session.  The only such work a GuiFull session
+//      can start is an S11 render job, and the endpoint cancels those itself
+//      (CancelHarnessRenderJobs_: every job whose requester label starts
+//      `harness:`) before the hook runs; sim_bake and the sim-control verbs
+//      (sim_cancel, sim_live_start/stop, sim_seek) are hidden for GuiFull.
 //
 //    Endpoint-thread read audit (doc 92 S9 gate item)
 //      Read-safe verbs run on the serve thread while the main thread may
@@ -224,12 +225,11 @@ namespace RISE
 			bool SetAccess( HarnessAccess access );
 
 			//! Doc 92 S9: run on the host thread after a revoke (Stop, or Full ->
-			//! Review) to stop harness-started work that outlives a session.  S11
-			//! (render jobs) and an unhidden sim_bake hang their cancellation here.
-			//! TODO(S11 merge): the host's hook should call
-			//! RenderJobManager::Instance().CancelByRequesterPrefix( "harness:" )
-			//! (or CancelByRequester( label ) per session label), so a revoke
-			//! cancels the queued and running render jobs harness sessions started.
+			//! Review) to stop harness-started work that outlives a session.  An
+			//! unhidden sim_bake would hang its cancellation here.  S11 render jobs
+			//! need no hook: the endpoint itself cancels every job a harness session
+			//! started (RenderJobManager::CancelByRequesterPrefix( "harness:" ))
+			//! just before the hook runs.
 			void SetRevokeHook( std::function<void()> hook ) { mRevokeHook = std::move( hook ); }
 
 			bool IsRunning() const { return mRunning; }
@@ -280,6 +280,10 @@ namespace RISE
 			bool WriteRecord_( std::string& error );
 			//! Latch the current revocation veto; returns it (the caller mints a fresh one when done).
 			void LatchRevocation_();
+			//! Doc 92 S11: cancel the render jobs harness sessions started (on Stop and on leaving Full).
+			void CancelHarnessRenderJobs_();
+			//! The label prefix every session this endpoint serves carries (AgentLoopbackHttpServer).
+			static constexpr const char* kHarnessRequesterPrefix = "harness:";
 			void MintRevocation_();
 
 			//! Doc 92 S9: the latch the NEXT session gets; guarded by mSceneMutex.
