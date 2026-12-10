@@ -58,12 +58,61 @@
 //        is destroyed -- stops the listener, joins the serve thread, drops
 //        every session and only then destroys the server.
 //
-//    Threading: Start, Stop, AttachScene, DetachScene and the accessors are
-//    for ONE host thread (the GUI's main thread).  The IMcpSessionHost
-//    callbacks run on the serve thread or inside DropAllSessions.
+//    Threading: Start, Stop, SetAccess, AttachScene, DetachScene and the
+//    accessors are for ONE host thread (the GUI's main thread).  The
+//    IMcpSessionHost callbacks run on the serve thread or inside
+//    DropAllSessions.
 //
-//    Scope (doc 92 S8): Review posture only (External authority, Propose
-//    autonomy, McpSessionClass::GuiReview).  Full control is S9.
+//    Postures (doc 92 S8 Review, S9 Full)
+//      * Review: External authority, Propose autonomy, GuiReview.  Edits
+//        stage proposals the user approves.
+//      * Full: Owner authority, Commit autonomy, GuiFull.  Edits commit
+//        through the controller (SceneEditController::ApplyAgent*), each one
+//        a step on the window's shared undo stack labelled with the client's
+//        name and recorded in the controller's activity feed.  600 mutating
+//        calls a minute.  resolve_proposal / list_proposals stay hidden: a
+//        harness never approves another harness's proposals.
+//
+//    Revocation (doc 92 S9)
+//      Every session this endpoint builds carries the endpoint's CURRENT
+//      revocation latch as an extra commit veto (AgentSession::
+//      SetHostCommitVeto).  Stop (Off) and SetAccess (Full <-> Review) first
+//      LATCH it -- from that instant no commit by any of those sessions can
+//      land, including one already inside a dispatch -- then drain and drop
+//      the sessions exactly like a scene swap, and only then mint a fresh
+//      latch for the next generation.  The order is what makes "no queued
+//      mutation lands after revoke" hold: a request not yet dispatched is
+//      refused (503, `detaching`), and a dispatch already running is refused
+//      at its Job commit point.  The revoke hook (SetRevokeHook) then runs on
+//      the host thread to stop harness-started work that outlives a session
+//      (S11 render jobs; harness bakes -- sim_bake is still hidden for every
+//      external class, so today there are none).
+//
+//    Endpoint-thread read audit (doc 92 S9 gate item)
+//      Read-safe verbs run on the serve thread while the main thread may
+//      re-derive the scene (ClearAll replaces every manager).  Verdicts:
+//        * scene_inventory -- WAS UNSAFE: its identity pass parked, but the
+//          walk after it (object manager parents/provenance/bounds, camera,
+//          film) read the live managers unparked.  FIXED: with a controller
+//          the whole inventory now runs inside one park
+//          (AgentSession::RunInventoryParked_), which also covers the
+//          inventory every `render` payload attaches.
+//        * query_object_at -- SAFE: an objectmap Render (parked by the
+//          controller's render routing), then a PNG decode of its result and
+//          its legend; the render's inventory census skips objectmap mode.
+//        * validate (head form) -- SAFE: the head is read through
+//          ReadDocumentSnapshot (coherent, under the controller mutex) and
+//          judged as TEXT by a staging derive of its own.
+//
+//    Re-arm on identity change (doc 92 S7/S9)
+//      Output-path containment is armed per session on the scene path the
+//      host DECLARED, so every identity change must reach AttachScene: a
+//      scene switch or reload (the GUI's sceneClosed/sceneOpened pair), and a
+//      Save-As (RenderViewModel.reattachHarnessScene).  Each one drops and
+//      rebuilds the sessions, re-arming root, scene directory and baseline.
+//      Between a Save-As and that re-attach, the identity pin on every armed
+//      veto (OutputPathCommitVeto::PinnedIdentityDirectory) refuses the old
+//      sessions' commits and the approval of proposals staged before it.
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -76,6 +125,7 @@
 #define RISE_AGENT_AGENTHARNESSENDPOINT_
 
 #include "AgentLoopbackHttpServer.h"
+#include "../Interfaces/IJobPriv.h"   // doc 92 S9: ICstCommitVeto (the revocation latch)
 
 #include <atomic>
 #include <cstdint>
@@ -94,11 +144,30 @@ namespace RISE
 	{
 		class AgentSession;
 
-		//! The user's persisted "Harness access" setting.  S9 adds Full.
+		//! The user's persisted "Harness access" setting (doc 92 S8/S9).
 		enum class HarnessAccess
 		{
 			Off,
-			Review
+			Review,
+			Full
+		};
+
+		//! Doc 92 S9: the revocation latch every harness session carries as an extra commit veto.  Once
+		//! Revoke() is called it refuses every commit of every session that holds it.  Thread-safe.
+		class HarnessRevocationLatch : public ICstCommitVeto
+		{
+		public:
+			HarnessRevocationLatch() : mRevoked( false ) {}
+			void Revoke() { mRevoked.store( true ); }
+			bool Revoked() const { return mRevoked.load(); }
+			std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+			{
+				return mRevoked.load()
+					? std::string( "harness access was revoked (or changed) in the RISE window; this edit did not land" )
+					: std::string();
+			}
+		private:
+			std::atomic<bool> mRevoked;
 		};
 
 		class AgentHarnessEndpoint : public IMcpSessionHost
@@ -133,9 +202,25 @@ namespace RISE
 			//! fails, or the record cannot be written (nothing is left running).
 			bool Start( HarnessAccess access, const StartOptions& options, std::string& error );
 
-			//! Removes the record, stops the listener, joins the serve thread
-			//! and drops every session.  Idempotent.
+			//! THE REVOKE (Off).  Latches the revocation veto, removes the
+			//! record, stops the listener, joins the serve thread, drops every
+			//! session and runs the revoke hook.  Idempotent.
 			void Stop();
+
+			//! Doc 92 S9: switch posture.  Off = Stop().  When stopped, Review /
+			//! Full is a no-op returning false (the host calls Start).  When
+			//! running and the posture changes (Review <-> Full): latch the
+			//! revocation veto, drain and drop every session, swap the class
+			//! under the session lock, bump the generation and rewrite the
+			//! record (so `rise mcp` re-attaches, emits tools/list_changed and
+			//! applies its reset rule); the port and token are kept.  Leaving Full
+			//! also runs the revoke hook.  True when the posture is now `access`.
+			bool SetAccess( HarnessAccess access );
+
+			//! Doc 92 S9: run on the host thread after a revoke (Stop, or Full ->
+			//! Review) to stop harness-started work that outlives a session.  S11
+			//! (render jobs) and an unhidden sim_bake hang their cancellation here.
+			void SetRevokeHook( std::function<void()> hook ) { mRevokeHook = std::move( hook ); }
 
 			bool IsRunning() const { return mRunning; }
 			HarnessAccess Access() const { return mRunning ? mAccess : HarnessAccess::Off; }
@@ -160,7 +245,11 @@ namespace RISE
 			// IMcpSessionHost
 			std::unique_ptr<AgentMcpAdapter> CreateAdapter( const std::string& clientName ) override;
 			void OnSessionClosed( const std::string& sessionId ) override;
-			McpSessionClass SessionClass() const override { return McpSessionClass::GuiReview; }
+			//! Read on the serve thread (the rate limit); the host swaps it under the session lock.
+			McpSessionClass SessionClass() const override
+			{
+				return mFullControl.load() ? McpSessionClass::GuiFull : McpSessionClass::GuiReview;
+			}
 			bool AcceptDispatch() override;
 			void EndDispatch() override;
 
@@ -171,10 +260,24 @@ namespace RISE
 			void ForTest_SetDispatchHook( std::function<void()> hook ) { mDispatchHook = std::move( hook ); }
 			void ForTest_SetSessionHook( std::function<void( AgentSession& )> hook ) { mSessionHook = std::move( hook ); }
 			bool ForTest_IsDetaching() const { return mDetaching.load( std::memory_order_acquire ); }
+			//! True once the CURRENT generation's revocation latch has fired (between a revoke's first step
+			//! and the fresh latch it mints at the end).
+			bool ForTest_IsRevoking() const;
+			std::uint64_t ForTest_Generation() const;
 
 		private:
 			void SwapScene_( const SceneSnapshot& next );
 			bool WriteRecord_( std::string& error );
+			//! Latch the current revocation veto; returns it (the caller mints a fresh one when done).
+			void LatchRevocation_();
+			void MintRevocation_();
+
+			//! Doc 92 S9: the latch the NEXT session gets; guarded by mSceneMutex.
+			std::shared_ptr<HarnessRevocationLatch> mRevocation;
+			//! Doc 92 S9: the posture sessions are built at (serve thread reads it in CreateAdapter /
+			//! SessionClass; the host writes it under the server's session lock).
+			std::atomic<bool>    mFullControl;
+			std::function<void()> mRevokeHook;
 
 			mutable std::mutex   mSceneMutex;   //!< leaf; guards mScene
 			SceneSnapshot        mScene;

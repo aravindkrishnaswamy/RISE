@@ -310,6 +310,14 @@ namespace RISE
 		{
 		public:
 			OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline );
+			//! Doc 92 S9 (S7 security check P2): also PIN the document identity it was armed on --
+			//! `identityDirectory` is CanonicalSceneIdentityDirectory( the Job's load-identity path ) at arming
+			//! ("" when the Job had none).  A Job then refuses any commit under this veto once its identity has
+			//! moved to another directory: a proposal staged before a Save-As is never approved against the new
+			//! directory its relative `cache` would now bake into.
+			OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline,
+			                      const std::string& identityDirectory );
+			bool PinnedIdentityDirectory( std::string& dir ) const override;
 			//! "" when retaining `candidate` (judged as a TREE and as its re-parse) in place of `head`
 			//! keeps every flagged value authored or acceptable as new; otherwise the refusal.
 			std::string Check( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const;
@@ -345,6 +353,8 @@ namespace RISE
 		private:
 			const OutputPathContext   mArmed;
 			const OutputPathKeyCounts mBaseline;
+			const bool                mPinsIdentity;
+			const std::string         mIdentityDirectory;
 		};
 	}
 }

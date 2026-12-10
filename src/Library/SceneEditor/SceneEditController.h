@@ -283,6 +283,41 @@ namespace RISE
 			bool                       wouldNotDerive = false;
 		};
 
+		//! Doc 92 S9: WHO made an agent edit.  `who` is the session label (`harness:<name>#k`), `verb` the wire
+		//! verb the harness called (sim_param_set, insert_chunk, add_wear, ...).  An empty `who` is
+		//! unattributed: the commit behaves exactly as before S9 (generic undo label, no activity entry).
+		//! Every ApplyAgent* takes one as its trailing argument; the attribution is consumed AT THE COMMIT
+		//! POINT (under mMutex, right after the EditHistory push), so every composite and sim_param_set is
+		//! covered by the one call that commits it.
+		struct AgentEditAttribution
+		{
+			String who;
+			String verb;
+			AgentEditAttribution() {}
+			AgentEditAttribution( const String& w, const String& v ) : who( w ), verb( v ) {}
+			bool Empty() const { return who.size() <= 1; }
+		};
+
+		//! Doc 92 S9: one entry of the harness activity feed.
+		struct AgentActivityEntry
+		{
+			std::uint64_t seq = 0;            //!< monotonic per controller, never 0
+			std::string   label;              //!< the session label (`harness:<name>#k`)
+			std::string   verb;               //!< the wire verb
+			std::string   summary;            //!< what landed (chunk, entity.param, n edits)
+			std::string   undoLabel;          //!< the undo-menu label of the step ("<name>: <verb> <summary>")
+			std::uint64_t headRevision = 0;   //!< the head revision AFTER the commit
+			std::int64_t  timeMs = 0;         //!< wall clock (ms since the epoch)
+		};
+		static const std::size_t kAgentActivityCapacity = 256;
+
+		//! Doc 92 S9: append to the activity ring (256 entries, oldest dropped) behind a LEAF mutex that is
+		//! never held with, or while waiting for, mMutex -- so a poll never blocks behind a render that holds
+		//! mMutex (the `66ccab3c0` lesson).  The controller calls it at every attributed commit point.
+		void RecordAgentActivity( AgentActivityEntry entry );
+		//! Entries with seq > `sinceSeq`, oldest first.  Thread-safe; never takes mMutex.
+		std::vector<AgentActivityEntry> ListAgentActivity( std::uint64_t sinceSeq = 0 ) const;
+
 		//! Thread-safe CST param edit via Job::ApplyCstParamEditChecked under cancel-and-park mMutex.
 		//! Refused (`retriable=true`, non-mutating) while mTxnOpen; conflicts on non-null baseVersion
 		//! mismatch. Rebinds on D2 (codes 2/3), marks dirty, records undo, and kicks render.
@@ -293,33 +328,38 @@ namespace RISE
 			const String& param,
 			const String& value,
 			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
-			int occ = 0, bool occAddressed = false );
+			int occ = 0, bool occAddressed = false,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Thread-safe CST chunk insert (single `keyword { ... }` chunk) via Job::ApplyCstInsertChunk.
 		//! Same transaction/conflict/cancel-and-park/rebind/dirty/undo/kick contract as ApplyAgentParamEdit.
 		AgentCommitResult ApplyAgentInsertChunk(
 			const String& chunkText,
-			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
+			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Thread-safe trivia-preserving CST chunk remove (`DocEraseChunkTidy`).
 		//! Still-referenced targets fail dry-run and are rejected with the head byte-identical.
 		AgentCommitResult ApplyAgentRemoveChunk(
 			const String& target,
 			const String& kind,
-			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
+			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Atomic batch chunk remove via Job::ApplyCstRemoveChunks (all-or-nothing, one head bump,
 		//! one EditHistory entry). `chunkName`/`chunkKeyword` echo comma/'\n'-joined targets/kinds.
 		AgentCommitResult ApplyAgentRemoveChunks(
 			const std::vector<String>& targets,
 			const std::vector<String>& kinds,
-			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
+			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Batched agent inserts/param edits under one mMutex hold via Job::ApplyCstEditBatch
 		//! (one dry-run + one full re-derive, one head bump, one EditHistory entry; no baseVersion).
 		//! Exceeding dry-run isolation budget commits nothing and marks admitted elements `needsSequential`.
 		//! Code-3 diagnostics are attributed per element where possible.
-		std::vector<AgentCommitResult> ApplyAgentEditBatch( const std::vector<CstBatchEdit>& edits );
+		std::vector<AgentCommitResult> ApplyAgentEditBatch( const std::vector<CstBatchEdit>& edits,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Atomic whole-document swap via Job::ApplyCstReplaceDocumentText (one head bump, one
 		//! EditHistory entry). Callers computing candidates outside mMutex MUST pass `baseVersionOrNull`.
@@ -329,7 +369,8 @@ namespace RISE
 			const String& candidateDocText,
 			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
 			const char* verbLabel = "replace_geometry_scaffold",
-			const char* entityKind = "standard_object" );
+			const char* entityKind = "standard_object",
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! Verb kind replayed when an AgentProposal is approved.
 		enum class AgentProposalKind
@@ -2118,6 +2159,27 @@ namespace RISE
 
 		std::thread                 mRenderThread;
 		mutable std::mutex          mMutex;
+
+		//! Doc 92 S9: the harness activity ring (RecordAgentActivity).  LEAF: never nests with mMutex in the
+		//! waiting direction (taken briefly under mMutex at a commit point, never the other way round).
+		mutable std::mutex              mAgentActivityMutex;
+		std::vector<AgentActivityEntry> mAgentActivity;        //!< ring storage, <= kAgentActivityCapacity
+		std::size_t                     mAgentActivityHead = 0; //!< next write slot once full
+		std::uint64_t                   mAgentActivityNextSeq = 1;
+		//! Doc 92 S9: at an agent commit point (mMutex held, right after the EditHistory push), label the
+		//! pushed record and record an activity entry -- when the calling thread's ApplyAgent* carries an
+		//! attribution.  `pushed` = a record was pushed (false: activity only).
+		void NoteAttributedAgentCommitLocked_( const std::string& summary, bool pushed );
+		//! Installs `a` as the calling thread's attribution for one ApplyAgent* call (doc 92 S9).
+		struct AgentAttributionScope_
+		{
+			explicit AgentAttributionScope_( const AgentEditAttribution& a );
+			~AgentAttributionScope_();
+			const AgentEditAttribution* mPrev;
+		private:
+			AgentAttributionScope_( const AgentAttributionScope_& );
+			AgentAttributionScope_& operator=( const AgentAttributionScope_& );
+		};
 		std::condition_variable     mCV;
 		std::atomic<bool>           mRunning;
 		std::atomic<bool>           mEditPending;

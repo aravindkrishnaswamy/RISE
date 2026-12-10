@@ -580,6 +580,12 @@ namespace RISE
 		std::string    agentOwnerPreText;
 		std::string    agentOwnerPostText;
 
+		//! Doc 92 S9: the undo/redo label of an ATTRIBUTED agent edit -- a harness session's commit, e.g.
+		//! "claude-code: insert_chunk sphere_geometry ball" (SceneEditController labels the record it just
+		//! pushed).  Empty = the op's generic name ("Agent Edit", ...), every pre-S9 record and every
+		//! unattributed commit.  Display only: never consulted by Apply/Undo/Redo.
+		std::string    agentUndoLabel;
+
 		//! Shared-undo U2 (AgentRemoveChunk only): the top-level document index the removed chunk (and, if
 		//! tidied away with it, its own trailing separator) occupied at capture time -- the EXACT position
 		//! Undo's Job::ApplyCstRestoreChunkAt splices `propertyValue` back at.  See the op's own doc for the

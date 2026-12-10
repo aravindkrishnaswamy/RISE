@@ -23600,6 +23600,114 @@ static void TestOutputPathStagingAndApproval()
 	}
 }
 
+
+//////////////////////////////////////////////////////////////////////
+// Doc 92 S9 (S7 security check, folded into S9): the approval of an armed proposal is refused once the
+// document moved to another directory (Save-As), and commit-veto scopes COMBINE.
+//////////////////////////////////////////////////////////////////////
+namespace
+{
+	struct S9RefuseAllVeto : public RISE::ICstCommitVeto
+	{
+		std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+		{
+			return "s9 outer veto refuses";
+		}
+	};
+}
+
+static void TestS9IdentityPinAndCombinedVetoes()
+{
+	std::printf( "S9: identity pin at approval (Save-As), combined commit-veto scopes...\n" );
+
+	// (1) P2: a proposal staged under directory A carries a relative `cache caches/s9p2`.  The user saves the
+	// scene to directory B, where `caches/s9p2` already holds a user's baked cache.  Approving must be
+	// refused: judged against A the cache is new, but a bake would now resolve it under B.
+	{
+		const std::string tmp = TempPath( "agentcrud_s9_pin.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "S9-P2 fixture loads" );
+		if( pJob ) {
+			const std::string dirB = RISE::TestSupport::ScratchBaseDir() + "/agentcrud_s9_saved_as";
+			std::error_code ec;
+			std::filesystem::remove_all( dirB, ec );
+			std::filesystem::create_directories( std::filesystem::path( dirB ) / "caches" / "s9p2", ec );
+			{ std::ofstream o( ( std::filesystem::path( dirB ) / "caches" / "s9p2" / "user_bake.cbor" ).string() ); o << "user"; }
+			const std::filesystem::path cacheA = std::filesystem::path( tmp ).parent_path() / "caches" / "s9p2";
+			std::filesystem::remove_all( cacheA, ec );
+			{
+				TestController c( *pJob, /*simulatedRenderMs*/ 0 );
+				c.Start();
+				std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+				std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+				owner->AttachController( &c );
+				ext->AttachController( &c );
+				ext->ArmOutputPathContainment();
+				const Agent::AgentChunkResult st = ext->InsertChunk( "simulation_cache\n{\n\tname s9p2\n\tcache caches/s9p2\n}\n" );
+				Check( st.status == "staged", "S9-P2 (premise) a relative cache that is new under A stages (" + st.status + ": " + st.message + ")" );
+				std::uint64_t id = 0;
+				for( const auto& p : owner->ListProposals() ) if( p.status == "pending" ) id = p.id;
+				( void )c.RequestSave( dirB + "/scene.RISEscene" );
+				Check( pJob->GetCstLoadFileIdentity().filePath == dirB + "/scene.RISEscene", "S9-P2 (premise) Save-As moved the identity to B" );
+				const Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve*/ true );
+				Check( rr.status == "rejected" && rr.message.find( "another directory" ) != std::string::npos,
+				       "S9-P2 MONEY: approving after a Save-As to another directory is REFUSED (" + rr.status + ": " +
+				       rr.message.substr( 0, 220 ) + ")" );
+				Check( !S7TreeOrBytesCarry( pJob, "caches/s9p2" ), "S9-P2 and the relative cache never reached the document" );
+				Check( std::filesystem::exists( std::filesystem::path( dirB ) / "caches" / "s9p2" / "user_bake.cbor" ),
+				       "S9-P2 the user's cache under B is untouched" );
+
+				// P3: the Job's simulation scene directory followed the Save-As (the bake manager resolves there).
+				Check( std::filesystem::path( pJob->GetSimulationSceneDirectory() ) == std::filesystem::path( dirB ).lexically_normal(),
+				       "S9-P3 Save-As re-anchored the simulation scene directory (" + pJob->GetSimulationSceneDirectory() + ")" );
+
+				// Re-armed on the new identity (what the GUI's re-attach does), a NEW cache under B stages and lands.
+				ext->SetDeclaredScenePath( dirB + "/scene.RISEscene" );
+				ext->ArmOutputPathContainment();
+				const Agent::AgentChunkResult st2 = ext->InsertChunk( "simulation_cache\n{\n\tname s9p2b\n\tcache caches/s9p2b\n}\n" );
+				std::uint64_t id2 = 0;
+				for( const auto& p : owner->ListProposals() ) if( p.status == "pending" ) id2 = p.id;
+				const Agent::AgentSession::AgentResolveResult rr2 = owner->ResolveProposal( id2, true );
+				Check( st2.status == "staged", "S9-P2 after re-arming on B, a new cache under B stages (" + st2.status + ")" );
+				Check( rr2.message.find( "another directory" ) == std::string::npos,
+				       "S9-P2 ... and its approval is not refused by the identity pin (" + rr2.status + ": " + rr2.message.substr( 0, 160 ) + ")" );
+
+				ext->AttachController( nullptr );
+				owner->AttachController( nullptr );
+				c.Stop();
+			}
+			pJob->release();
+			std::filesystem::remove_all( dirB, ec );
+		}
+		std::remove( tmp.c_str() );
+	}
+
+	// (2) P3: commit-veto scopes combine -- a null scope inside an armed one adds nothing (never suspends it).
+	{
+		const std::string tmp = TempPath( "agentcrud_s9_combine.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, "S9-P3 combine fixture loads" );
+		if( pJob ) {
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );   // unarmed
+			S9RefuseAllVeto outer;
+			{
+				RISE::ScopedCstCommitVeto o( &outer );
+				{
+					RISE::ScopedCstCommitVeto inner( nullptr );   // e.g. ResolveProposal of an unarmed proposal
+					const Agent::AgentChunkResult r = s->InsertChunk( "uniformcolor_painter\n{\n\tname s9_combined\n\tcolor 0.1 0.2 0.3\n}\n" );
+					Check( !r.applied && RISE::Cst::SerializeCst( *pJob->GetCstDocument() ).find( "s9_combined" ) == std::string::npos,
+					       "S9-P3 MONEY: a null inner veto scope does not suspend the outer veto (" + r.status + ")" );
+				}
+			}
+			const Agent::AgentChunkResult ok = s->InsertChunk( "uniformcolor_painter\n{\n\tname s9_combined\n\tcolor 0.1 0.2 0.3\n}\n" );
+			Check( ok.applied, "S9-P3 (control) with no veto installed the same insert lands" );
+			s.reset();
+			pJob->release();
+		}
+		std::remove( tmp.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -23616,6 +23724,7 @@ int main()
 	TestOutputPathCommentSplice();
 	TestOutputPathBatchCommitVeto();
 	TestOutputPathStagingAndApproval();
+	TestS9IdentityPinAndCombinedVetoes();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

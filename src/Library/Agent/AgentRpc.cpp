@@ -1546,6 +1546,9 @@ namespace RISE
 					return MakeError( idValue, kInvalidRequest, "Invalid Request: missing or non-string 'method'" );
 				}
 				const std::string& m = method->asString();
+				// Doc 92 S9: name the verb being served, so a harness session's commit --
+				// however deep inside a composite -- is attributed to what the harness called.
+				AgentSession::ScopedCurrentVerb currentVerb( mSession.get(), m );
 
 				// (5) `params` is optional; when present it must be an object
 				// (this set uses named params only).  Absent -> empty object.

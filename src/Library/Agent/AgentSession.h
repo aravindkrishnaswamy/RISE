@@ -2720,6 +2720,39 @@ namespace RISE
 			const std::string& SessionLabel() const { return mSessionLabel; }
 			void SetSessionLabel( const std::string& label ) { mSessionLabel = label; }
 
+			//! Doc 92 S9: the wire verb this session is serving ("" between calls).
+			//! AgentRpcDispatcher sets it around every call (ScopedCurrentVerb), so a
+			//! commit deep inside a composite -- sim_param_set's patch, a scaffold's
+			//! swap -- is attributed to the verb the harness actually called.
+			const std::string& CurrentVerb() const { return mCurrentVerb; }
+			class ScopedCurrentVerb
+			{
+			public:
+				ScopedCurrentVerb( AgentSession* s, const std::string& verb )
+				: mS( s ), mPrev( s ? s->mCurrentVerb : std::string() ) { if( mS ) mS->mCurrentVerb = verb; }
+				~ScopedCurrentVerb() { if( mS ) mS->mCurrentVerb = mPrev; }
+			private:
+				ScopedCurrentVerb( const ScopedCurrentVerb& );
+				ScopedCurrentVerb& operator=( const ScopedCurrentVerb& );
+				AgentSession* mS;
+				std::string   mPrev;
+			};
+
+			//! Doc 92 S9: is this session a harness session (label `harness:<name>#k`,
+			//! set by AgentLoopbackHttpServer from the sanitized clientInfo.name)?  Only
+			//! those attribute their commits: the controller labels the undo step
+			//! "<name>: <verb> <what>" and records it in the activity feed
+			//! (SceneEditController::ListAgentActivity).  Every other session
+			//! (in-app chat, tests, headless) commits exactly as before.
+			bool IsHarnessLabelled() const { return mSessionLabel.size() > 8 && mSessionLabel.compare( 0, 8, "harness:" ) == 0; }
+
+			//! Doc 92 S9: one more commit veto the HOST supplies -- the harness
+			//! endpoint's revocation latch -- installed beside output-path containment
+			//! around every commit this session makes (CommitVetoScope_).  Once it
+			//! refuses, nothing this session commits can land, even a call already in
+			//! flight when the user revoked access.  Set before the first request.
+			void SetHostCommitVeto( std::shared_ptr<const ICstCommitVeto> veto ) { mHostCommitVeto = std::move( veto ); }
+
 			//! Doc 92 S7 (output-path containment, docs/agentic-redesign/
 			//! 92-external-harness-surface.md §3.4): ARM the commit-time
 			//! check that refuses any edit introducing or changing a
@@ -9492,6 +9525,9 @@ namespace RISE
 			//! surface (set once at server-start time, before any request
 			//! is served, and never mutated concurrently with a stage).
 			std::string mSessionLabel;
+			//! Doc 92 S9: see CurrentVerb() / SetHostCommitVeto().
+			std::string mCurrentVerb;
+			std::shared_ptr<const ICstCommitVeto> mHostCommitVeto;
 
 			//! Doc 92 S7: see ArmOutputPathContainment.  Set once, before the
 			//! session serves a request (AgentMcpAdapter's constructor), and
@@ -9546,11 +9582,16 @@ namespace RISE
 				explicit CommitVetoScope_( const AgentSession& s );
 				void FoldInto( std::string& message );
 				ScopedCstCommitVeto scope;
+				ScopedCstCommitVeto hostScope;   //!< doc 92 S9: the host's veto (revocation), combined with `scope`
 				bool                armed;
 			};
 			//! The commit bodies, wrapped by ProposePatchImpl_ / InsertChunkImpl_ which install the veto and
 			//! fold its refusal into the result before returning (round 3 P3).
 			AgentPatchResult ProposePatchImplCore_( const AgentSetPatch& patch, std::size_t deferIndex );
+			//! Doc 92 S9: run `body` with the interactive render parked (RunPreviewRenderParked) -- the scene
+			//! inventory's manager walk must not race a main-thread re-derive.  False (with a retriable
+			//! message) when the park is refused (an open transaction / gesture / save, a coordinated render).
+			bool RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage );
 			AgentChunkResult InsertChunkImplCore_( const std::string& chunkText,
 			                                       const RISE::Cst::CstHeadVersion* baseOrNull,
 			                                       std::size_t deferIndex );

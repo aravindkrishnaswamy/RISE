@@ -201,19 +201,34 @@ namespace RISE
 	public:
 		virtual ~ICstCommitVeto() {}
 		virtual std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const = 0;
+		//! Doc 92 S9 (S7 security check, P2): the scene directory this veto's verdicts assume -- the Job's
+		//! load-identity directory when it was armed (CanonicalSceneIdentityDirectory) -- or false when it pins
+		//! none.  While a pinning veto is installed, a Job refuses every commit once its own load identity has
+		//! moved to ANOTHER directory (a Save-As, a reopen): relative output paths the veto judged against the
+		//! old directory would now resolve somewhere it never looked.
+		virtual bool PinnedIdentityDirectory( std::string& /*dir*/ ) const { return false; }
 	};
-	//! The veto installed on the calling thread (null when none).
+	//! The canonical directory of a scene identity path ("" for an empty path): the parent directory, made
+	//! absolute and weakly canonical, without a trailing separator.  The one spelling a pin and a Job compare.
+	std::string CanonicalSceneIdentityDirectory( const std::string& sceneFilePath );
+	//! The innermost veto installed on the calling thread (null when none).
 	const ICstCommitVeto* CurrentCstCommitVeto();
-	//! Install `veto` (may be null = none) for this scope on this thread; restores the previous one on exit.
+	//! Install `veto` for this scope on this thread; restores the previous state on exit.  Scopes NEST AND
+	//! COMBINE (doc 92 S9, S7 security check P3): a commit is refused when ANY installed veto refuses, and a null
+	//! `veto` adds nothing (it never suspends an outer one) -- an approval with an unarmed proposal inside an armed
+	//! session's call is still judged by the session's veto.
 	class ScopedCstCommitVeto
 	{
 	public:
 		explicit ScopedCstCommitVeto( const ICstCommitVeto* veto );
 		~ScopedCstCommitVeto();
+		const ICstCommitVeto*      Veto() const  { return mVeto; }
+		const ScopedCstCommitVeto* Outer() const { return mOuter; }
 	private:
 		ScopedCstCommitVeto( const ScopedCstCommitVeto& );             // deleted
 		ScopedCstCommitVeto& operator=( const ScopedCstCommitVeto& );  // deleted
-		const ICstCommitVeto* mPrev;
+		const ICstCommitVeto*      mVeto;
+		const ScopedCstCommitVeto* mOuter;
 	};
 	//! The last refusal a veto gave on this thread, and clears it ("" when none since the last call).
 	std::string TakeLastCstCommitVetoMessage();

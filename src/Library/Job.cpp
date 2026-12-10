@@ -17632,7 +17632,20 @@ void Job::RefreshCstLoadFileIdentity( const char* path )
 	// detection a silent no-op.
 	const RISE::FileIdentity ident = RISE::CaptureFileIdentity( path );
 	if( !ident.captured ) return;
+	const bool moved = !mCstLoadFileIdentity.captured || mCstLoadFileIdentity.filePath != ident.filePath;
 	mCstLoadFileIdentity = ident;                                   // survives ClearAll; the CST-save guard reads it via GetCstLoadFileIdentity
+	// Doc 92 S9 (S7 security check P3): a Save-As (or any other identity move) re-anchors the simulation
+	// cache base exactly as a reopen of the new file would (LoadAsciiSceneViaCst), so a relative `cache` -- and
+	// the bake manager's stop files and monitoring -- resolve beside the file the scene now IS, not beside the
+	// file it was loaded from (for an untitled GUI scene, the app bundle's starter).
+	if( moved ) {
+		std::error_code ec;
+		const std::filesystem::path sceneFile = std::filesystem::absolute( path, ec );
+		if( !ec ) {
+			SetSimulationSceneDirectory( sceneFile.parent_path().string().c_str() );
+			simulationSceneFile = sceneFile.lexically_normal().string();
+		}
+	}
 }
 
 // Facet 5 (live co-edit) slice 1a: mint a fresh, process-global, never-zero CST head uuid.  Mirrors the
@@ -18267,27 +18280,69 @@ int Job::DeriveEditedCstDocument_( RISE::Cst::Document&& d1in, RISE::Cst::NodeId
 // Doc 92 S7 round 2: the per-thread commit veto (see IJobPriv.h ICstCommitVeto).
 namespace
 {
-	thread_local const RISE::ICstCommitVeto* tCstCommitVeto = nullptr;
+	// Doc 92 S9: the innermost installed scope; each scope links to the one it nests in (they COMBINE).
+	thread_local const RISE::ScopedCstCommitVeto* tCstCommitVetoTop = nullptr;
 	thread_local std::string                 tCstCommitVetoMessage;
 	thread_local unsigned long               tCstCommitVetoRefusals = 0;
 }
 
-const RISE::ICstCommitVeto* RISE::CurrentCstCommitVeto() { return tCstCommitVeto; }
-RISE::ScopedCstCommitVeto::ScopedCstCommitVeto( const ICstCommitVeto* veto ) : mPrev( tCstCommitVeto ) { tCstCommitVeto = veto; }
-RISE::ScopedCstCommitVeto::~ScopedCstCommitVeto() { tCstCommitVeto = mPrev; }
+std::string RISE::CanonicalSceneIdentityDirectory( const std::string& sceneFilePath )
+{
+	if( sceneFilePath.empty() ) return std::string();
+	std::error_code ec;
+	const std::filesystem::path abs = std::filesystem::absolute( std::filesystem::path( sceneFilePath ).parent_path(), ec );
+	if( ec ) return std::filesystem::path( sceneFilePath ).parent_path().lexically_normal().string();
+	const std::filesystem::path c = std::filesystem::weakly_canonical( abs, ec );
+	std::string out = ( ec ? abs.lexically_normal() : c ).string();
+	while( out.size() > 1 && out.back() == '/' ) out.pop_back();
+	return out;
+}
+
+const RISE::ICstCommitVeto* RISE::CurrentCstCommitVeto()
+{
+	for( const ScopedCstCommitVeto* s = tCstCommitVetoTop; s; s = s->Outer() )
+		if( s->Veto() ) return s->Veto();
+	return nullptr;
+}
+RISE::ScopedCstCommitVeto::ScopedCstCommitVeto( const ICstCommitVeto* veto ) : mVeto( veto ), mOuter( tCstCommitVetoTop ) { tCstCommitVetoTop = this; }
+RISE::ScopedCstCommitVeto::~ScopedCstCommitVeto() { tCstCommitVetoTop = mOuter; }
 std::string RISE::TakeLastCstCommitVetoMessage() { std::string m; m.swap( tCstCommitVetoMessage ); return m; }
 unsigned long RISE::CstCommitVetoRefusalCount() { return tCstCommitVetoRefusals; }
 
 bool Job::CstCommitVetoed_( const RISE::Cst::Document& candidate, const char* ctx ) const
 {
-	const RISE::ICstCommitVeto* veto = tCstCommitVeto;
-	if( !veto || !pCstDocument ) return false;
-	const std::string why = veto->VetoCstCommit( *pCstDocument, candidate );
-	if( why.empty() ) return false;
-	tCstCommitVetoMessage = why;
-	++tCstCommitVetoRefusals;
-	GlobalLog()->PrintEx( eLog_Warning, "Job:: %s refused by the commit veto: %s", ctx ? ctx : "(edit)", why.c_str() );
-	return true;
+	if( !tCstCommitVetoTop || !pCstDocument ) return false;
+	// Every installed veto is asked (doc 92 S9: scopes combine; a null scope adds nothing).
+	bool haveIdentityDir = false;
+	std::string identityDir;
+	for( const RISE::ScopedCstCommitVeto* s = tCstCommitVetoTop; s; s = s->Outer() )
+	{
+		const RISE::ICstCommitVeto* veto = s->Veto();
+		if( !veto ) continue;
+		std::string why;
+		std::string pinned;
+		if( veto->PinnedIdentityDirectory( pinned ) )
+		{
+			// Doc 92 S9 (S7 security check P2): the veto judged relative paths against the directory the
+			// document had when it was armed; a Save-As / reopen since then moved it.
+			if( !haveIdentityDir ) {
+				identityDir = RISE::CanonicalSceneIdentityDirectory( mCstLoadFileIdentity.captured ? mCstLoadFileIdentity.filePath : std::string() );
+				haveIdentityDir = true;
+			}
+			if( pinned != identityDir )
+				why = "the scene was saved or reopened in another directory (" +
+				      ( identityDir.empty() ? std::string( "none" ) : identityDir ) + ", was " +
+				      ( pinned.empty() ? std::string( "none" ) : pinned ) +
+				      ") since this edit's output-path context was armed -- re-read the document and redo the edit";
+		}
+		if( why.empty() ) why = veto->VetoCstCommit( *pCstDocument, candidate );
+		if( why.empty() ) continue;
+		tCstCommitVetoMessage = why;
+		++tCstCommitVetoRefusals;
+		GlobalLog()->PrintEx( eLog_Warning, "Job:: %s refused by the commit veto: %s", ctx ? ctx : "(edit)", why.c_str() );
+		return true;
+	}
+	return false;
 }
 
 int Job::RederiveCstDocumentFull_( RISE::Cst::Document&& editedDoc, const char* diagContext, std::string* outFirstDryRunDiag, bool restoreActiveRasterizer )

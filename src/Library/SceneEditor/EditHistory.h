@@ -173,6 +173,10 @@ namespace RISE
 		const char* LabelForUndo() const;
 		const char* LabelForRedo() const;
 
+		//! Doc 92 S9: give the TOP undo record (the one just pushed) an attributed label
+		//! (SceneEdit::agentUndoLabel).  No-op on an empty stack or an empty label.
+		void LabelTopUndo( const std::string& label );
+
 	private:
 		// String comparator for std::set<String> — String is
 		// std::vector<char>-derived and doesn't have operator<.

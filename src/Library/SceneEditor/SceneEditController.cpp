@@ -8213,9 +8213,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEditI
 				ownerPostText.clear();
 			mEditor.PushAgentCstParamEdit( entityName, entityKind, param, value, prevValue, prevWasAbsent,
 			                               occ, occAddressed, ownerPreText, ownerPostText );
+			NoteAttributedAgentCommitLocked_( std::string( entityName.c_str() ) + "." + param.c_str(), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( entityName.c_str() ) + "." + param.c_str(), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent commit on `%s`.`%s` applied (code %d) but the prior-value capture "
 				"failed -- NO undo history record was pushed for this edit (should not happen: the apply just "
@@ -8245,12 +8247,90 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEditI
 	return r;
 }
 
+// Doc 92 S9: the attribution of the agent edit the CALLING thread is committing (null = none).  Set by every
+// public ApplyAgent* (AgentAttributionScope_) and read at the commit point, on the same thread -- the
+// controller commits an agent's edit on the calling thread -- so a GUI edit committed on the main thread
+// through the same inner helpers is never mistaken for a harness edit.
+namespace
+{
+	thread_local const SceneEditController::AgentEditAttribution* tAgentEditAttribution = nullptr;
+
+	//! `harness:claude-code#2` -> `claude-code`.
+	std::string AttributionDisplayName_( const std::string& who )
+	{
+		std::string n = who;
+		if( n.compare( 0, 8, "harness:" ) == 0 ) n = n.substr( 8 );
+		const std::size_t hash = n.rfind( '#' );
+		if( hash != std::string::npos && hash > 0 ) n = n.substr( 0, hash );
+		return n.empty() ? who : n;
+	}
+}
+
+SceneEditController::AgentAttributionScope_::AgentAttributionScope_( const AgentEditAttribution& a )
+: mPrev( tAgentEditAttribution )
+{
+	tAgentEditAttribution = a.Empty() ? nullptr : &a;
+}
+
+SceneEditController::AgentAttributionScope_::~AgentAttributionScope_()
+{
+	tAgentEditAttribution = mPrev;
+}
+
+void SceneEditController::NoteAttributedAgentCommitLocked_( const std::string& summaryIn, bool pushed )
+{
+	const AgentEditAttribution* a = tAgentEditAttribution;
+	if( !a || a->Empty() ) return;
+	std::string summary = summaryIn;
+	if( summary.size() > 96 ) { summary.resize( 93 ); summary += "..."; }
+	const std::string verb = a->verb.size() > 1 ? std::string( a->verb.c_str() ) : std::string( "edit" );
+	std::string undo = AttributionDisplayName_( a->who.c_str() ) + ": " + verb;
+	if( !summary.empty() ) undo += " " + summary;
+	if( pushed ) mEditor.LabelTopAgentEdit( undo );
+	AgentActivityEntry e;
+	e.label        = a->who.c_str();
+	e.verb         = verb;
+	e.summary      = summary;
+	e.undoLabel    = pushed ? undo : std::string();
+	e.headRevision = mJob.GetCstHeadVersion().revision;
+	e.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch() ).count();
+	RecordAgentActivity( e );
+}
+
+void SceneEditController::RecordAgentActivity( AgentActivityEntry entry )
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
+	entry.seq = mAgentActivityNextSeq++;
+	if( mAgentActivity.size() < kAgentActivityCapacity ) {
+		mAgentActivity.push_back( entry );
+	} else {
+		mAgentActivity[ mAgentActivityHead ] = entry;
+		mAgentActivityHead = ( mAgentActivityHead + 1 ) % kAgentActivityCapacity;
+	}
+}
+
+std::vector<SceneEditController::AgentActivityEntry> SceneEditController::ListAgentActivity( std::uint64_t sinceSeq ) const
+{
+	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf; never mMutex
+	std::vector<AgentActivityEntry> out;
+	const std::size_t n = mAgentActivity.size();
+	const std::size_t start = ( n < kAgentActivityCapacity ) ? 0 : mAgentActivityHead;
+	for( std::size_t i = 0; i < n; ++i ) {
+		const AgentActivityEntry& e = mAgentActivity[ ( start + i ) % n ];
+		if( e.seq > sinceSeq ) out.push_back( e );
+	}
+	return out;
+}
+
 // Model-B F5 slice S2: the two chunk-CRUD verbs.  Thin wrappers -- the whole
 // reviewed commit pattern lives in ApplyAgentChunkCrud_ below.
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChunk(
 	const String& chunkText,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8306,8 +8386,10 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChun
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChunk(
 	const String& target,
 	const String& kind,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8578,9 +8660,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			                                   String( priorDocText.c_str() ),
 			                                   String( redoLines.c_str() ),
 			                                   anyWasRasterizer );
+			NoteAttributedAgentCommitLocked_( displayList, true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( displayList, false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent batch chunk remove of `%s` applied (code %d) but the prior-document "
 				"capture was empty -- NO undo history record was pushed for this batch (should not happen: the "
@@ -8601,8 +8685,10 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChunks(
 	const std::vector<String>& targets,
 	const std::vector<String>& kinds,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8632,8 +8718,10 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 // Batched agent edits (2026-10-16): see the header doc.  The admission gate is the single verbs' own,
 // verbatim (latched-vs-transient split C4, current-head report C3) -- applied to EVERY element of the batch.
 std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAgentEditBatch(
-	const std::vector<CstBatchEdit>& edits )
+	const std::vector<CstBatchEdit>& edits,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	std::vector<AgentCommitResult> out;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8937,6 +9025,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 		std::vector<CstBatchUndoOp> ops;
 		for( std::size_t k = 0; k < ordered.size(); ++k ) ops.push_back( ordered[k].second );
 		mEditor.PushAgentEditBatchEdit( String( label.c_str() ), ops, anyRasterizerLanded );
+		NoteAttributedAgentCommitLocked_( label, true );
 
 		// The entity set and/or graph edges changed -- bump the epoch live GUI outliners cache against.
 		mSceneEpoch.fetch_add( 1, std::memory_order_acq_rel );
@@ -9116,9 +9205,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 				mEditor.PushAgentReplaceGeometryEdit( objectName,
 				                                      String( priorDocText.c_str() ),
 				                                      candidateDocText );
+			NoteAttributedAgentCommitLocked_( std::string( objectName.c_str() ), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( objectName.c_str() ), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent %s on `%s` applied (code %d) but the prior-document "
 				"capture was empty -- NO undo history record was pushed (should not happen: the capture ran under "
@@ -9142,8 +9233,10 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 	const String& candidateDocText,
 	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
 	const char* verbLabel,
-	const char* entityKind )
+	const char* entityKind,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -9499,7 +9592,10 @@ bool SceneEditController::ResolveProposal( std::uint64_t id, bool approve, Agent
 	{
 		// Doc 92 S7 round 3 (P2-a): the approval of an ARMED session's proposal is judged by the staging
 		// session's immutable output-path context, installed as THIS thread's commit veto around the replay
-		// (the Job consults it at the exact document it is about to retain).  Null (unarmed) = no veto.
+		// (the Job consults it at the exact document it is about to retain).  Null (unarmed) adds no veto;
+		// doc 92 S9: scopes COMBINE, so it never suspends one the calling thread already has installed.
+		// The armed veto also pins the scene's identity directory: a proposal staged before a Save-As to
+		// another directory is refused here (its relative `cache` would now bake beside the new file).
 		RISE::ScopedCstCommitVeto approvalVeto( snapshot.commitVeto.get() );
 		if( snapshot.commitVeto ) ( void )RISE::TakeLastCstCommitVetoMessage();
 		const unsigned long vetoesBefore = RISE::CstCommitVetoRefusalCount();
@@ -11138,9 +11234,13 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 			{
 				mEditor.PushAgentChunkCrudEdit( /*isInsert*/ true, r.chunkName, r.chunkKeyword, a,
 				                                /*docIndex*/ insertedAt, /*wasRasterizer*/ false );
+				NoteAttributedAgentCommitLocked_( std::string( r.chunkKeyword.c_str() ) +
+					( r.chunkName.size() > 1 ? std::string( " " ) + r.chunkName.c_str() : std::string() ), true );
 			}
 			else
 			{
+				NoteAttributedAgentCommitLocked_( std::string( r.chunkKeyword.c_str() ) +
+					( r.chunkName.size() > 1 ? std::string( " " ) + r.chunkName.c_str() : std::string() ), false );
 				GlobalLog()->PrintEx( eLog_Warning,
 					"SceneEditController: agent chunk insert of `%s` applied (code %d) but ApplyCstInsertChunk "
 					"did not report its committed splice index -- NO undo history record was pushed for this "
@@ -11152,9 +11252,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 		{
 			mEditor.PushAgentChunkCrudEdit( /*isInsert*/ false, r.chunkName, r.chunkKeyword, capturedBytes,
 			                                capturedIndex, capturedWasRasterizer );
+			NoteAttributedAgentCommitLocked_( std::string( a.c_str() ), true );
 		}
 		else
 		{
+			NoteAttributedAgentCommitLocked_( std::string( a.c_str() ), false );
 			GlobalLog()->PrintEx( eLog_Warning,
 				"SceneEditController: agent chunk remove on `%s` applied (code %d) but the prior-bytes capture "
 				"failed -- NO undo history record was pushed for this remove (should not happen: the apply just "
@@ -19830,8 +19932,10 @@ std::string SceneEditController::ConsumeHistoryNotice()
 SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 	const String& entityName, const String& entityKind, const String& param,
 	const String& value, const RISE::Cst::CstHeadVersion* baseVersionOrNull,
-	int occ, bool occAddressed )
+	int occ, bool occAddressed,
+	const AgentEditAttribution& attribution )
 {
+	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );

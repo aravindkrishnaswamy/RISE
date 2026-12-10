@@ -3503,7 +3503,15 @@ namespace RISE
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
 				baseline = OutputPathValueKeyCounts( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
-			mOutputPathVeto = std::make_shared<const OutputPathCommitVeto>( ctx, baseline );
+			// Doc 92 S9 (S7 security check P2): pin the Job's load-identity directory as it is NOW, so a
+			// commit -- or the Owner's approval of a proposal staged here -- is refused once a Save-As or a
+			// reopen has moved the document to another directory (relative caches would then resolve there).
+			std::string identityDir;
+			if( mJob ) {
+				const RISE::FileIdentity& id = mJob->GetCstLoadFileIdentity();
+				identityDir = RISE::CanonicalSceneIdentityDirectory( id.captured ? id.filePath : std::string() );
+			}
+			mOutputPathVeto = std::make_shared<const OutputPathCommitVeto>( ctx, baseline, identityDir );
 			mOutputPathArmed = true;
 		}
 
@@ -3539,9 +3547,23 @@ namespace RISE
 			return mOutputPathVeto->Check( head, candidate );
 		}
 
+		namespace
+		{
+			//! Doc 92 S9: the attribution a controller commit carries -- a harness-labelled session
+			//! (`harness:<name>#k`) names itself and the verb it is serving; every other session is
+			//! unattributed (its commits behave exactly as before S9).
+			SceneEditController::AgentEditAttribution AttributionOf_( const AgentSession& s )
+			{
+				if( !s.IsHarnessLabelled() ) return SceneEditController::AgentEditAttribution();
+				return SceneEditController::AgentEditAttribution( String( s.SessionLabel().c_str() ),
+				                                                  String( s.CurrentVerb().c_str() ) );
+			}
+		}
+
 		AgentSession::CommitVetoScope_::CommitVetoScope_( const AgentSession& s )
 		: scope( ( s.mOutputPathArmed && s.mOutputPathVeto ) ? s.mOutputPathVeto.get() : nullptr )
-		, armed( s.mOutputPathArmed && s.mOutputPathVeto )
+		, hostScope( s.mHostCommitVeto.get() )
+		, armed( ( s.mOutputPathArmed && s.mOutputPathVeto ) || s.mHostCommitVeto )
 		{
 			if( armed ) ( void )TakeLastCstCommitVetoMessage();   // start clean
 		}
@@ -3550,7 +3572,7 @@ namespace RISE
 		{
 			if( !armed ) return;
 			const std::string why = TakeLastCstCommitVetoMessage();
-			if( !why.empty() ) message += " -- refused at commit (output-path containment): " + why;
+			if( !why.empty() ) message += " -- refused at commit: " + why;
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
@@ -11802,7 +11824,8 @@ namespace RISE
 						String( patch.value.c_str() ),
 						basePtr,
 						patch.hasOccurrence ? patch.occurrence : 0,
-						patch.hasOccurrence );
+						patch.hasOccurrence,
+						AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -13455,7 +13478,7 @@ namespace RISE
 			auto foldVeto = [&]( std::string& msg, bool applied ) {
 				if( !vetoRead ) { vetoRead = true; if( CstCommitVetoRefusalCount() != vetoesBefore ) vetoWhy = TakeLastCstCommitVetoMessage(); }
 				if( !applied && !vetoWhy.empty() )
-					msg += " -- refused at commit (output-path containment): " + vetoWhy;
+					msg += " -- refused at commit: " + vetoWhy;
 			};
 			auto finishInsert = [&]( AgentChunkResult& r, PendingBatchEdit_& p ) {
 				foldVeto( r.message, r.applied );
@@ -13483,13 +13506,14 @@ namespace RISE
 				// LIVE.  A lone element goes through the single verb -- byte-identical to an undeferred call.
 				auto liveSingle = [&]( const PendingBatchEdit_& p ) {
 					return p.isInsert
-						? mController->ApplyAgentInsertChunk( String( p.applyText.c_str() ), nullptr )
+						? mController->ApplyAgentInsertChunk( String( p.applyText.c_str() ), nullptr, AttributionOf_( *this ) )
 						: mController->ApplyAgentParamEdit(
 							String( p.patch.target.c_str() ), String( p.patch.kind.c_str() ),
 							String( p.patch.param.c_str() ), String( p.patch.value.c_str() ),
 							nullptr,
 							p.patch.hasOccurrence ? p.patch.occurrence : 0,
-							p.patch.hasOccurrence );
+							p.patch.hasOccurrence,
+							AttributionOf_( *this ) );
 				};
 				std::vector<SceneEditController::AgentCommitResult> crs;
 				if( n == 1 ) {
@@ -13498,7 +13522,7 @@ namespace RISE
 					std::vector<CstBatchEdit> edits;
 					edits.reserve( n );
 					for( std::size_t k = 0; k < n; ++k ) edits.push_back( pend[k].edit );
-					crs = mController->ApplyAgentEditBatch( edits );
+					crs = mController->ApplyAgentEditBatch( edits, AttributionOf_( *this ) );
 					bool sequential = false;
 					for( std::size_t k = 0; k < crs.size(); ++k ) sequential = sequential || crs[k].needsSequential;
 					if( sequential ) {
@@ -14232,7 +14256,15 @@ namespace RISE
 									detach.kind   = "standard_object";
 									detach.param  = "parent";
 									detach.value  = "none";
+									// Doc 92 S9 (S7 security check P3): the nested patch runs its OWN
+									// output-path check, which resets the staging pin; restore this
+									// insert's pin so it never stages unpinned (or pinned to the
+									// detach's head instead of the one its own check judged).
+									const bool                      savedHavePin = mHaveOutputPathCheckHead;
+									const RISE::Cst::CstHeadVersion savedPin     = mOutputPathCheckHead;
 									const AgentPatchResult dr = ProposePatch( detach );
+									mHaveOutputPathCheckHead = savedHavePin;
+									mOutputPathCheckHead     = savedPin;
 									if( !dr.applied ) {
 										autoParentNotice += " The CSG operand \"" + detachNames[d] +
 											"\" could not be detached from the element root (" +
@@ -14371,7 +14403,7 @@ namespace RISE
 			if( mController )
 			{
 				const SceneEditController::AgentCommitResult cr =
-					mController->ApplyAgentInsertChunk( String( applyText.c_str() ), baseOrNull );
+					mController->ApplyAgentInsertChunk( String( applyText.c_str() ), baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -17541,7 +17573,9 @@ namespace RISE
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentReplaceGeometry( String( target.c_str() ),
 					                                        String( candidateText.c_str() ),
-					                                        &snap.headVersion );
+					                                        &snap.headVersion,
+					                                        "replace_geometry_scaffold", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -19823,7 +19857,7 @@ namespace RISE
 			{
 				const SceneEditController::AgentCommitResult cr =
 					mController->ApplyAgentRemoveChunk( String( target.c_str() ),
-					                                    String( kind.c_str() ), baseOrNull );
+					                                    String( kind.c_str() ), baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -20110,7 +20144,7 @@ namespace RISE
 					ctlKinds.push_back( String() );   // bare names only -- see the header's NO PER-TARGET `kind` note
 				}
 				const SceneEditController::AgentCommitResult cr =
-					mController->ApplyAgentRemoveChunks( ctlTargets, ctlKinds, baseOrNull );
+					mController->ApplyAgentRemoveChunks( ctlTargets, ctlKinds, baseOrNull, AttributionOf_( *this ) );
 				r.applied     = cr.applied;
 				r.retriable   = cr.retriable;
 				r.rawCode     = cr.rawCode;
@@ -33201,6 +33235,16 @@ namespace RISE
 				inv.message = "no head loaded";
 				return inv;
 			}
+			// Doc 92 S9 (the endpoint-thread read audit): the identity pass parks itself, but the walk
+			// after it reads the object, camera and film managers directly -- unparked, a main-thread
+			// re-derive could replace them mid-walk.  With a live controller the WHOLE inventory runs
+			// inside one park (the identity pass then renders in place: assumeParked).
+			if( !assumeParked && mController ) {
+				RunInventoryParked_( [&]() {
+					inv = ComputeSceneInventory_( source, frameW, frameH, /*assumeParked=*/true );
+				}, inv.message );
+				return inv;
+			}
 
 			// ---- The identity pass.  `source` carries the caller's own
 			// camera/view override, so the inventory describes the view they
@@ -33590,12 +33634,48 @@ namespace RISE
 			return inv;
 		}
 
+		bool AgentSession::RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage )
+		{
+			SceneEditController::RenderJobId jobId = 0;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			bool ran = false;
+			std::string thrown;
+			try {
+				ran = mController->RunPreviewRenderParked( body, SceneEditController::RenderClass::AgentPreview,
+				                                           String(), &jobId, &refusal );
+			}
+			catch( const std::exception& e ) { thrown = e.what(); }
+			catch( ... )                     { thrown = "unknown exception"; }
+			if( !thrown.empty() ) { refusalMessage = "scene inventory failed: " + thrown; return false; }
+			if( !ran ) {
+				refusalMessage = "editor transaction or gesture in progress -- retry after it completes "
+				                 "(the scene inventory could not park the interactive render)";
+				return false;
+			}
+			return true;
+		}
+
 		AgentSession::AgentSceneInventoryResult AgentSession::SceneInventory()
 		{
 			// The verb runs the SAME core the render payload does, with an
 			// all-default source (the active camera, the scene's own Film
 			// aspect).  Nothing in this file's behaviour depends on this verb
 			// being called -- see its header doc.
+			// Doc 92 S9 (the endpoint-thread read audit): with a live controller the Film read below
+			// and the whole inventory run PARKED -- a harness calls this on the endpoint's serve thread
+			// while the main thread may re-derive the scene (ClearAll replaces every manager).
+			if( mController ) {
+				AgentSceneInventoryResult out;
+				const bool ran = RunInventoryParked_( [&]() {
+					unsigned int w = 0, h = 0;
+					if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
+						if( const IFilm* film = scene->GetFilm() ) { w = film->GetWidth(); h = film->GetHeight(); }
+					}
+					out = ComputeSceneInventory_( AgentRenderParams(), w, h, /*assumeParked=*/true );
+				}, out.message );
+				( void )ran;
+				return out;
+			}
 			unsigned int frameW = 0, frameH = 0;
 			if( mJob ) {
 				if( const IScenePriv* scene = mJob->GetScene() ) {
@@ -40102,7 +40182,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( srcName.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "collapse_to_instances" );
+					                                        "collapse_to_instances", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -40542,7 +40623,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "vary_material" );
+					                                        "vary_material", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -41658,7 +41740,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_wear" );
+					                                        "add_wear", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -42265,7 +42348,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_wetness" );
+					                                        "add_wetness", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -44027,7 +44111,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "make_fabric" );
+					                                        "make_fabric", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -44784,7 +44869,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( pick->name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "add_fuzz" );
+					                                        "add_fuzz", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -45333,7 +45419,8 @@ namespace RISE
 					mController->ApplyAgentReplaceGeometry( String( commit.name.c_str() ),
 					                                        String( candidateText.c_str() ),
 					                                        &snap.headVersion,
-					                                        "fix_blend_scale" );
+					                                        "fix_blend_scale", "standard_object",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;
@@ -45846,7 +45933,8 @@ namespace RISE
 					                                        String( restored.c_str() ),
 					                                        &snap.headVersion,
 					                                        "revert_to_revision",
-					                                        /*entityKind*/ "" );
+					                                        /*entityKind*/ "",
+					                                        AttributionOf_( *this ) );
 				commit.applied     = cr.applied;
 				commit.retriable   = cr.retriable;
 				commit.rawCode     = cr.rawCode;

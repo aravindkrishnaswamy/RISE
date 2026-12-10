@@ -4905,6 +4905,64 @@ static void TestTwoProposalsSameParamSecondIsStale()
 	std::remove( tmp );
 }
 
+
+//////////////////////////////////////////////////////////////////////
+// Doc 92 S9 (S7 security check P3): the UUID half of the approval-side head check.  Test 36 covers a base
+// whose REVISION went stale under the same uuid; this one keeps the revision and changes only the uuid: the
+// Job is reloaded in place (ClearAll + load, as a GUI reopen does) while the controller's render is parked,
+// which mints a fresh uuid at revision 1 -- the very revision the proposal was staged against.
+//////////////////////////////////////////////////////////////////////
+static void TestApprovalConflictsOnUuidAlone()
+{
+	std::cout << "Test 36b: approval after an in-place reload (same revision, new uuid) -> conflict..." << std::endl;
+
+	const char* tmp = "agentlive_proposal_uuid_only.RISEscene";
+	Job* pJob = LoadScene( kBaseScene, tmp );
+	Check( pJob != nullptr, "base scene loads via the CST path" );
+	if( !pJob ) return;
+	{
+		TestController c( *pJob, /*simulatedRenderMs*/2 );
+		c.Start();
+		Check( c.ForTest_WaitForRenders( 1, 2000 ), "initial render fires" );
+
+		std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+		std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+		owner->AttachController( &c );
+		ext->AttachController( &c );
+
+		const RISE::Cst::CstHeadVersion staged = pJob->GetCstHeadVersion();
+		Agent::AgentSetPatch pa;
+		pa.target = "lum";
+		pa.kind   = "lambertian_luminaire_material";
+		pa.param  = "scale";
+		pa.value  = "6.0";
+		Check( ext->ProposePatch( pa ).status == "staged", "the proposal stages" );
+		std::uint64_t id = 0;
+		for( const auto& e : owner->ListProposals() ) if( e.status == "pending" ) id = e.id;
+
+		bool reloaded = false;
+		c.RunPreviewRenderParked( [&]() {
+			pJob->ClearAll();
+			reloaded = pJob->LoadAsciiSceneViaCst( tmp );
+		} );
+		const RISE::Cst::CstHeadVersion now = pJob->GetCstHeadVersion();
+		Check( reloaded && now.uuid != staged.uuid && now.revision == staged.revision,
+		       "(premise) the in-place reload kept the revision and minted a new uuid" );
+		const double before = LumR( *pJob );
+
+		Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve=*/true );
+		Check( rr.ok && rr.status == "conflict",
+		       "RED-PROVE: approving a proposal whose base differs ONLY in uuid is a conflict" );
+		Check( LumR( *pJob ) == before, "the reloaded scene is unchanged" );
+
+		ext->AttachController( nullptr );
+		owner->AttachController( nullptr );
+		c.Stop();
+	}
+	pJob->release();
+	std::remove( tmp );
+}
+
 //////////////////////////////////////////////////////////////////////
 // Secure-MCP slice 5a: the authority x autonomy matrix refusals.
 //   * External + Commit-shaped call (no staging bypass) + a live controller
@@ -6721,6 +6779,7 @@ int main()
 	TestStaleApproveConflict();
 	TestReloadInvalidatesStaleProposal();
 	TestTwoProposalsSameParamSecondIsStale();
+	TestApprovalConflictsOnUuidAlone();
 	TestAuthorityMatrixRefusals();
 	TestChunkCrudStaging();
 	TestExternalStageBaseVersionCoherentUnderConcurrency();

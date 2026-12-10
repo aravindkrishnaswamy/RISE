@@ -239,6 +239,10 @@ namespace RISE
 		void PushAgentEditBatchEdit(
 			const String& label, const std::vector<RISE::CstBatchUndoOp>& ops, bool landedRasterizerInsert );
 
+		//! Doc 92 S9: label the agent record JUST pushed (any PushAgent* above) for the undo menu, e.g.
+		//! "claude-code: insert_chunk sphere_geometry ball".  Caller holds the same lock as the push.
+		void LabelTopAgentEdit( const std::string& label ) { mHistory.LabelTopUndo( label ); }
+
 		//! Return and clear any user-facing notice from a refused Undo/Redo ("" if none).
 		std::string ConsumeHistoryNotice();
 		void ClearHistoryNotice();

@@ -1493,6 +1493,9 @@ int main()
 				for( const char* h : { "propose_patch", "propose_patches", "insert_chunk", "insert_chunks", "remove_chunk", "remove_chunks" } )
 					Check( listed.count( h ) == 0, std::string( "S3 Headless/Propose hides '" ) + h + "' (no queue to stage into)" );
 			}
+			if( c.cls == McpSessionClass::GuiFull )
+				Check( listed.count( "resolve_proposal" ) == 0 && listed.count( "list_proposals" ) == 0,
+				       "S9 GuiFull hides resolve_proposal and list_proposals (a harness never approves other harnesses' proposals)" );
 			if( c.cls == McpSessionClass::Headless ) {
 				for( std::size_t i = 0; i < tools.size(); ++i )
 					if( tools.at( i ).get( "name" ).asString() == "render" )
@@ -1840,6 +1843,11 @@ int main()
 				       guiRead.find( "Harness access" ) != std::string::npos, "P3 the read-only recipe points a GUI session at Harness access, a headless one at --agent-autonomy" );
 				Check( review.find( "STAGED" ) != std::string::npos && review.find( "revert_to_revision" ) == std::string::npos &&
 				       review.find( "insert_chunks" ) != std::string::npos, "P2 the review recipe stages proposals and has no revert" );
+				// Doc 92 S9: the GuiFull recipe says its edits are live undo steps in the user's window.
+				const std::string full = build( McpSessionClass::GuiFull, AgentAutonomy::Commit );
+				Check( full.find( "undo stack" ) != std::string::npos && commit.find( "undo stack" ) == std::string::npos &&
+				       full.find( "insert_chunks" ) != std::string::npos,
+				       "S9 the GuiFull recipe says each edit is a live undo step in the user's window (headless's does not)" );
 			}
 
 			JsonValue rv = promptGet( rid++, "rise_review_render", none, false );

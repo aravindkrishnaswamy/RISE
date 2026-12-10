@@ -20,6 +20,16 @@
 //         returns "outcome unknown" (against a fake upstream).
 //      4. Headless `rise mcp --scene`: lazy load, read-only, bad file;
 //         argument parsing.
+//      7. S7 declared scene path (untitled starter, Save-As re-attach).
+//      8. S9 Full control: GuiFull visibility (resolve_proposal /
+//         list_proposals unroutable), commits as ONE labelled undo step each
+//         (insert, patch, sim_param_set), the activity feed (and that its
+//         poll never waits on the controller mutex), the output-path veto on
+//         the committing thread, Review <-> Full (generation, record,
+//         list_changed, reset rule), waiting -> Full, and THE REVOKE RACE: an
+//         insert accepted for dispatch when the user revokes never lands.
+//      9. S9 re-arm on identity change: after a Save-As the old sessions
+//         cannot commit (identity pin); the re-attach re-arms on the new file.
 //
 //    POSIX only (fork, sockets, file modes); trivially passes on Windows.
 //
@@ -32,6 +42,7 @@
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Cst/Cst.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/Simulation/SimulationProcess.h"
 
@@ -1208,6 +1219,364 @@ static void TestS7DeclaredScenePath( const std::string& starterPath )
 	S.Close();
 }
 
+//////////////////////////////////////////////////////////////////////
+// 8. Doc 92 S9: Full control
+//////////////////////////////////////////////////////////////////////
+
+static const char* const kInitClaude =
+	"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\","
+	"\"capabilities\":{},\"clientInfo\":{\"name\":\"claude-code\"}}}";
+
+static std::string DocText( Job* job )
+{
+	return ( job && job->GetCstDocument() ) ? RISE::Cst::SerializeCst( *job->GetCstDocument() ) : std::string();
+}
+
+//! The controller's undo label, retried: UndoLabel() only try-locks (it answers "" while a render pass
+//! holds the controller mutex).
+static std::string UndoLabelOf( SceneEditController* c )
+{
+	for( int i = 0; i < 400; ++i ) {
+		const String l = c->UndoLabel();
+		if( l.size() > 1 ) return std::string( l.c_str() );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+	}
+	return std::string();
+}
+
+static bool UndoOnce( SceneEditController* c )
+{
+	for( int i = 0; i < 400; ++i ) {
+		if( c->Undo() ) return true;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+	}
+	return false;
+}
+
+static bool HasMethodNotFound( const std::string& body )
+{
+	return body.find( "\"error\"" ) != std::string::npos && body.find( "-32601" ) != std::string::npos;
+}
+
+static std::string S9SceneText()
+{
+	return SceneText( "s9_marker" ) +
+		"\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
+		"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+}
+
+static void TestS9FullControl( const std::string& scenePath )
+{
+	std::printf( "=== 8. S9 full control ===\n" );
+	const std::string dir = MakeDir( "s9_full" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "S9 the scene (with a cloth simulation) opens" );
+	if( !S.job ) return;
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = dir;
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "S9 Start(Full): " + err );
+	Check( ep.Access() == HarnessAccess::Full && ep.SessionClass() == McpSessionClass::GuiFull,
+	       "S9 the endpoint serves GuiFull" );
+	AgentDiscoveryRecord rec; std::string why;
+	Check( ReadDiscoveryRecordFile( ep.RecordPath(), rec, why ) == DiscoveryReadResult::Ok && rec.mode == "full",
+	       "S9 the record says mode full" );
+
+	HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+	Check( init.status == 200 && init.body.find( "FULL CONTROL" ) != std::string::npos &&
+	       init.body.find( "can undo it" ) != std::string::npos,
+	       "S9 initialize carries the FULL CONTROL instructions (undo stated)" );
+	const std::string sid = init.sessionId;
+
+	// --- visibility: resolve_proposal and list_proposals are neither listed nor routable.
+	{
+		HttpResp tl = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( tl.status == 200 && tl.body.find( "\"insert_chunk\"" ) != std::string::npos,
+		       "S9 GuiFull tools/list lists the commit verbs" );
+		Check( tl.body.find( "\"resolve_proposal\"" ) == std::string::npos &&
+		       tl.body.find( "\"list_proposals\"" ) == std::string::npos,
+		       "S9 GuiFull tools/list hides resolve_proposal and list_proposals" );
+		HttpResp rp = Post( ep.Port(), ep.Token(), sid, Call( 3, "resolve_proposal", "{\"id\":1,\"approve\":true}" ) );
+		Check( HasMethodNotFound( rp.body ), "S9 resolve_proposal is unroutable for GuiFull (-32601): " + rp.body.substr( 0, 160 ) );
+		HttpResp lp = Post( ep.Port(), ep.Token(), sid, Call( 4, "list_proposals" ) );
+		Check( HasMethodNotFound( lp.body ), "S9 list_proposals is unroutable for GuiFull (-32601)" );
+	}
+
+	// --- commits: each one lands, is ONE labelled undo step, and is in the activity feed.
+	const std::size_t act0 = S.controller->ListAgentActivity( 0 ).size();
+	{
+		HttpResp r = Post( ep.Port(), ep.Token(), sid, Call( 5, "insert_chunk",
+			"{\"chunkText\":\"sphere_geometry\\n{\\n\\tname s9_ball\\n\\tradius 0.3\\n}\\n\"}" ) );
+		Check( IsToolOk( r.body ) && DocText( S.job ).find( "s9_ball" ) != std::string::npos && S.Proposals() == 0,
+		       "S9 a GuiFull insert COMMITS (nothing staged): " + r.body.substr( 0, 200 ) );
+		const std::string ul = UndoLabelOf( S.controller );
+		Check( ul == "claude-code: insert_chunk sphere_geometry s9_ball",
+		       "S9 the insert's undo label names the client and the verb (" + ul + ")" );
+	}
+	{
+		HttpResp r = Post( ep.Port(), ep.Token(), sid, Call( 6, "propose_patch",
+			"{\"target\":\"s9_ball\",\"param\":\"radius\",\"value\":\"0.45\"}" ) );
+		Check( IsToolOk( r.body ) && DocText( S.job ).find( "radius 0.45" ) != std::string::npos,
+		       "S9 a GuiFull propose_patch commits: " + r.body.substr( 0, 200 ) );
+		const std::string ul = UndoLabelOf( S.controller );
+		Check( ul == "claude-code: propose_patch s9_ball.radius", "S9 the patch's undo label (" + ul + ")" );
+	}
+	{
+		HttpResp r = Post( ep.Port(), ep.Token(), sid, Call( 7, "sim_param_set",
+			"{\"simulation\":\"flag\",\"param\":\"frames\",\"value\":\"5\"}" ) );
+		Check( IsToolOk( r.body ) && DocText( S.job ).find( "frames 5" ) != std::string::npos,
+		       "S9 a GuiFull sim_param_set commits: " + r.body.substr( 0, 200 ) );
+		const std::string ul = UndoLabelOf( S.controller );
+		Check( ul == "claude-code: sim_param_set flag.frames",
+		       "S9 sim_param_set is attributed to sim_param_set, not the patch it runs (" + ul + ")" );
+	}
+	{
+		const std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+		Check( act.size() == act0 + 3, "S9 the activity feed recorded exactly the three edits (" +
+		       std::to_string( act.size() - act0 ) + ")" );
+		if( act.size() >= 3 ) {
+			const auto& a = act[ act.size() - 3 ];
+			const auto& b = act[ act.size() - 2 ];
+			const auto& c = act[ act.size() - 1 ];
+			Check( a.label.compare( 0, 20, "harness:claude-code#" ) == 0 && a.verb == "insert_chunk" &&
+			       a.summary == "sphere_geometry s9_ball" && a.undoLabel == "claude-code: insert_chunk sphere_geometry s9_ball",
+			       "S9 activity entry 1 = the insert (" + a.label + " " + a.verb + " " + a.summary + ")" );
+			Check( b.verb == "propose_patch" && b.summary == "s9_ball.radius", "S9 activity entry 2 = the patch" );
+			Check( c.verb == "sim_param_set" && c.summary == "flag.frames", "S9 activity entry 3 = sim_param_set" );
+			Check( a.seq < b.seq && b.seq < c.seq && a.headRevision < b.headRevision && b.headRevision < c.headRevision,
+			       "S9 entries are ordered by seq and head revision" );
+			Check( S.controller->ListAgentActivity( b.seq ).size() == 1, "S9 ListAgentActivity(sinceSeq) pages" );
+		}
+	}
+	// One Cmd-Z per edit, newest first.
+	{
+		Check( UndoOnce( S.controller ) && DocText( S.job ).find( "frames 3" ) != std::string::npos &&
+		       DocText( S.job ).find( "radius 0.45" ) != std::string::npos,
+		       "S9 one Undo reverts ONLY the sim_param_set" );
+		Check( UndoLabelOf( S.controller ) == "claude-code: propose_patch s9_ball.radius", "S9 ... and the next undo label is the patch" );
+		Check( UndoOnce( S.controller ) && DocText( S.job ).find( "radius 0.45" ) == std::string::npos &&
+		       DocText( S.job ).find( "s9_ball" ) != std::string::npos,
+		       "S9 the second Undo reverts ONLY the patch" );
+		Check( UndoOnce( S.controller ) && DocText( S.job ).find( "s9_ball" ) == std::string::npos,
+		       "S9 the third Undo removes the inserted sphere" );
+		const String redo = S.controller->RedoLabel();
+		Check( std::string( redo.c_str() ).empty() || std::string( redo.c_str() ) == "claude-code: insert_chunk sphere_geometry s9_ball",
+		       "S9 the redo label keeps the attribution (" + std::string( redo.c_str() ) + ")" );
+	}
+
+	// --- the activity poll never waits on the controller mutex.
+	{
+		std::atomic<bool> holding( false ), release( false );
+		std::thread holder( [&]() {
+			S.controller->RunPreviewRenderParked( [&]() {
+				holding.store( true );
+				for( int i = 0; i < 2000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			} );
+		} );
+		for( int i = 0; i < 1000 && !holding.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( holding.load(), "S9 (premise) a parked render holds the controller mutex" );
+		std::atomic<bool> listed( false );
+		std::thread poller( [&]() { ( void )S.controller->ListAgentActivity( 0 ); listed.store( true ); } );
+		for( int i = 0; i < 200 && !listed.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( listed.load(), "S9 ListAgentActivity returns while a render holds the controller mutex" );
+		release.store( true );
+		holder.join();
+		poller.join();
+	}
+
+	// --- the output-path commit veto is installed on the thread that commits (pre-checks off).
+	{
+		ep.ForTest_SetSessionHook( []( AgentSession& s ) { s.ForTest_SetOutputPathPrechecks( false ); } );
+		ep.SetAccess( HarnessAccess::Review );
+		ep.SetAccess( HarnessAccess::Full );   // fresh sessions see the hook
+		HttpResp i2 = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		const std::string before = DocText( S.job );
+		HttpResp r = Post( ep.Port(), ep.Token(), i2.sessionId, Call( 8, "insert_chunk", FileOutputArgs( "/tmp/rise_s9_escape/out" ) ) );
+		Check( DocText( S.job ) == before && DocText( S.job ).find( "rise_s9_escape" ) == std::string::npos,
+		       "S9 with the pre-checks off, the commit VETO alone stops a GuiFull direct commit outside the root" );
+		Check( r.body.find( "refused at commit" ) != std::string::npos, "S9 ... and says so: " + r.body.substr( 0, 240 ) );
+		ep.ForTest_SetSessionHook( std::function<void( AgentSession& )>() );
+	}
+
+	// --- Review <-> Full: sessions rebuilt, generation bumped, record rewritten, `rise mcp` sees list_changed.
+	{
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		p.HandleLine( kInitClaude );
+		std::vector<std::string> out = p.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( p.IsAttached() && !out.empty() && out.back().find( "\"resolve_proposal\"" ) == std::string::npos,
+		       "S9 the proxy attached to the Full window" );
+		p.HandleLine( Call( 3, "read_document" ) );
+		const std::uint64_t g0 = ep.ForTest_Generation();
+		HttpResp oldInit = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		Check( ep.SetAccess( HarnessAccess::Review ) && ep.Access() == HarnessAccess::Review &&
+		       ep.ForTest_Generation() == g0 + 1, "S9 Full -> Review switches in place and bumps the generation" );
+		Check( ReadDiscoveryRecordFile( ep.RecordPath(), rec, why ) == DiscoveryReadResult::Ok && rec.mode == "review",
+		       "S9 the record now says review" );
+		Check( Post( ep.Port(), ep.Token(), oldInit.sessionId, Call( 9, "read_document" ) ).status == 404,
+		       "S9 a session from before the switch gets 404" );
+		out = p.HandleLine( Call( 10, "scene_inventory" ) );
+		bool sawChanged = false;
+		for( const std::string& l : out ) if( l.find( "notifications/tools/list_changed" ) != std::string::npos ) sawChanged = true;
+		Check( sawChanged, "S9 the proxy emits tools/list_changed on Full -> Review" );
+		const std::size_t before = S.Proposals();
+		p.HandleLine( Call( 11, "read_document" ) );
+		out = p.HandleLine( Call( 12, "insert_chunk", InsertArgs( "s9_after_review" ) ) );
+		Check( S.Proposals() == before + 1 && DocText( S.job ).find( "s9_after_review" ) == std::string::npos,
+		       "S9 after Full -> Review an insert is STAGED, not committed" );
+		Check( ep.SetAccess( HarnessAccess::Full ) && ReadDiscoveryRecordFile( ep.RecordPath(), rec, why ) == DiscoveryReadResult::Ok &&
+		       rec.mode == "full", "S9 Review -> Full" );
+		out = p.HandleLine( Call( 13, "scene_inventory" ) );
+		sawChanged = false;
+		for( const std::string& l : out ) if( l.find( "notifications/tools/list_changed" ) != std::string::npos ) sawChanged = true;
+		Check( sawChanged, "S9 the proxy emits tools/list_changed on Review -> Full" );
+		out = p.HandleLine( Call( 14, "insert_chunk", InsertArgs( "s9_after_full_reset" ) ) );
+		Check( !out.empty() && out.back().find( "was reset" ) != std::string::npos,
+		       "S9 the first mutation after a posture switch gets the S8 reset error" );
+		p.Close();
+	}
+
+	// --- waiting mode -> a Full window: the waiting tool list IS the GuiFull list (no list_changed).
+	{
+		ep.Stop();
+		McpSubcommandOptions po;
+		po.recordDir = dir;
+		AgentMcpStdioProxy p( po );
+		std::vector<std::string> out = p.HandleLine( kInitClaude );
+		Check( !p.IsAttached() && !out.empty() && out[0].find( "Posture: not yet known" ) != std::string::npos,
+		       "S9 with no window the proxy waits, posture-neutral" );
+		p.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( ep.Start( HarnessAccess::Full, opt, err ), "S9 the window comes up in Full" );
+		out = p.HandleLine( Call( 3, "read_document" ) );
+		bool sawChanged = false;
+		for( const std::string& l : out ) if( l.find( "notifications/tools/list_changed" ) != std::string::npos ) sawChanged = true;
+		Check( p.IsAttached() && !sawChanged && IsToolOk( out.back() ),
+		       "S9 waiting -> Full attaches with no list_changed (same tool set)" );
+		out = p.HandleLine( Call( 4, "insert_chunk", InsertArgs( "s9_from_waiting" ) ) );
+		Check( !out.empty() && IsToolOk( out.back() ) && DocText( S.job ).find( "s9_from_waiting" ) != std::string::npos,
+		       "S9 ... and edits commit" );
+		p.Close();
+	}
+
+	// --- THE REVOKE RACE: a mutation already accepted for dispatch when the user revokes never lands.
+	auto raceRevoke = [&]( const char* name, bool viaStop ) {
+		if( !ep.IsRunning() ) Check( ep.Start( HarnessAccess::Full, opt, err ), "S9 restart Full" );
+		else if( ep.Access() != HarnessAccess::Full ) ep.SetAccess( HarnessAccess::Full );
+		HttpResp i3 = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		std::atomic<bool> armed( true ), entered( false );
+		AgentHarnessEndpoint* epp = &ep;
+		ep.ForTest_SetDispatchHook( [&armed, &entered, epp]() {
+			if( !armed.exchange( false ) ) return;
+			entered.store( true );
+			// Hold the accepted request until the revoke has begun (the latch fired).
+			for( int i = 0; i < 1000 && !epp->ForTest_IsRevoking(); ++i )
+				std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		} );
+		HttpResp raced;
+		std::thread client( [&]() {
+			raced = Post( ep.Port(), ep.Token(), i3.sessionId, Call( 20, "insert_chunk", InsertArgs( name ) ) );
+		} );
+		for( int i = 0; i < 1000 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( entered.load(), std::string( "S9 (premise) the racing insert was accepted for dispatch: " ) + name );
+		if( viaStop ) ep.Stop(); else ep.SetAccess( HarnessAccess::Review );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		Check( DocText( S.job ).find( name ) == std::string::npos,
+		       std::string( "S9 MONEY: the insert racing " ) + ( viaStop ? "Revoke (Off)" : "Full -> Review" ) +
+		       " did NOT land (" + raced.body.substr( 0, 200 ) + ")" );
+	};
+	const std::size_t proposalsBefore = S.Proposals();
+	raceRevoke( "s9_race_stop", true );
+	Check( !ep.IsRunning() && access( ep.RecordPath().c_str(), F_OK ) != 0, "S9 revoke stopped the endpoint" );
+	raceRevoke( "s9_race_review", false );
+	Check( S.Proposals() == proposalsBefore, "S9 the raced inserts were not staged either" );
+	// A control: without a revoke the same insert lands (the hook alone does not refuse it).
+	{
+		ep.SetAccess( HarnessAccess::Full );
+		HttpResp i4 = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		Post( ep.Port(), ep.Token(), i4.sessionId, Call( 21, "insert_chunk", InsertArgs( "s9_race_control" ) ) );
+		Check( DocText( S.job ).find( "s9_race_control" ) != std::string::npos, "S9 (control) an unraced insert lands" );
+	}
+
+	// --- the revoke hook runs on Stop and on leaving Full.
+	{
+		int hooks = 0;
+		ep.SetRevokeHook( [&hooks]() { ++hooks; } );
+		ep.SetAccess( HarnessAccess::Review );
+		ep.SetAccess( HarnessAccess::Full );
+		ep.Stop();
+		Check( hooks == 2, "S9 the revoke hook ran on Full -> Review and on Off (" + std::to_string( hooks ) + ")" );
+		ep.SetRevokeHook( std::function<void()>() );
+	}
+	S.Close();
+}
+
+//! Doc 92 S9: re-arm on identity change.  A Save-As moves the Job's identity; until the host re-attaches,
+//! every commit by a session armed on the OLD directory is refused (the identity pin), and the re-attach
+//! re-arms root, scene directory and baseline on the new file.
+static void TestS9ReArm( const std::string& scenePath )
+{
+	std::printf( "=== 9. S9 re-arm on identity change ===\n" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "S9-R the scene opens" );
+	if( !S.job ) return;
+	char rp[PATH_MAX];
+	const std::string oldCanon = ::realpath( std::filesystem::path( scenePath ).parent_path().c_str(), rp )
+		? std::string( rp ) : std::filesystem::path( scenePath ).parent_path().string();
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "s9_rearm" );
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "S9-R Start(Full)" );
+	HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+	HttpResp ok0 = Post( ep.Port(), ep.Token(), init.sessionId, Call( 2, "insert_chunk", FileOutputArgs( oldCanon + "/rendered/s9_before" ) ) );
+	Check( IsToolOk( ok0.body ) && DocText( S.job ).find( "rendered/s9_before" ) != std::string::npos,
+	       "S9-R before the Save-As a pattern under the old root's rendered/ commits" );
+
+	// Save-As to another directory (the controller's own save re-anchors the Job's identity).
+	const std::string newDir = MakeDir( "s9_rearm_saved" );
+	const std::string newCanon = ::realpath( newDir.c_str(), rp ) ? std::string( rp ) : newDir;
+	const std::string newPath = newDir + "/scene.RISEscene";
+	( void )S.controller->RequestSave( newPath );
+	Check( S.job->GetCstLoadFileIdentity().filePath == newPath, "S9-R (premise) the save moved the Job's identity" );
+	Check( std::filesystem::path( S.job->GetSimulationSceneDirectory() ) == std::filesystem::path( newDir ).lexically_normal() ||
+	       S.job->GetSimulationSceneDirectory() == newCanon,
+	       "S9-R the Save-As re-anchored the simulation scene directory (" + S.job->GetSimulationSceneDirectory() + ")" );
+
+	// Between the save and the re-attach: the OLD session's commits are refused by the identity pin.
+	HttpResp stale = Post( ep.Port(), ep.Token(), init.sessionId, Call( 3, "insert_chunk", InsertArgs( "s9_stale_session" ) ) );
+	Check( DocText( S.job ).find( "s9_stale_session" ) == std::string::npos &&
+	       stale.body.find( "another directory" ) != std::string::npos,
+	       "S9-R before re-attach, a session armed on the old directory cannot commit: " + stale.body.substr( 0, 240 ) );
+
+	// The host re-attaches (RenderViewModel.reattachHarnessScene): new root, scene directory, baseline.
+	AgentHarnessEndpoint::SceneSnapshot saved = S.Snapshot();
+	saved.scenePath = newPath;
+	ep.AttachScene( saved );
+	init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+	// (One unnamed file_rasterizeroutput per scene: re-point the existing one.)
+	auto patchPattern = [&]( int id, const std::string& value ) {
+		return Post( ep.Port(), ep.Token(), init.sessionId, Call( id, "propose_patch",
+			"{\"target\":\"\",\"kind\":\"file_rasterizeroutput\",\"param\":\"pattern\",\"value\":\"" + value + "\"}" ) );
+	};
+	HttpResp r1 = patchPattern( 4, newCanon + "/rendered/s9_after" );
+	Check( IsToolOk( r1.body ) && DocText( S.job ).find( "rendered/s9_after" ) != std::string::npos,
+	       "S9-R after re-attach a pattern under the NEW root's rendered/ commits: " + r1.body.substr( 0, 200 ) );
+	HttpResp r2 = patchPattern( 5, oldCanon + "/rendered/s9_old_again" );
+	Check( DocText( S.job ).find( "s9_old_again" ) == std::string::npos && r2.body.find( "is not an output location" ) != std::string::npos,
+	       "S9-R after re-attach the OLD root's rendered/ is refused (the baseline is the new file's)" );
+	ep.Stop();
+	S.Close();
+	std::error_code ec;
+	std::filesystem::remove_all( newDir, ec );
+}
+
 int main()
 {
 	AgentSession::SetBuildPlanGateDefaultEnabled( false );
@@ -1229,6 +1598,12 @@ int main()
 	{
 		const std::string bdir = MakeDir( "s7_bundle_resources" );
 		TestS7DeclaredScenePath( WriteFile( bdir + "/empty_starter.RISEscene", SceneText( "s7_starter" ) ) );
+	}
+	{
+		const std::string s9dir = MakeDir( "s9_scenes" );
+		TestS9FullControl( WriteFile( s9dir + "/s9_scene.RISEscene", S9SceneText() ) );
+		const std::string s9rdir = MakeDir( "s9_rearm_scenes" );
+		TestS9ReArm( WriteFile( s9rdir + "/s9_rearm.RISEscene", SceneText( "s9_rearm_marker" ) ) );
 	}
 
 	kill( other, SIGKILL );

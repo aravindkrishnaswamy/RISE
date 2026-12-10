@@ -3460,6 +3460,10 @@ namespace RISE
 							"area-light key and fill lights, and the camera. scene_inventory shows where everything landed.\n"
 							"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
 							"revert_to_revision backs out a bad edit.\n";
+						if( cls == McpSessionClass::GuiFull )
+							t += "This is the user's open RISE window: every edit appears live and is one step on their undo stack, "
+							     "labelled with your client name. Prefer one insert_chunks per element over many single inserts, "
+							     "so each element is one undo step.\n";
 						break;
 					case EditPosture::Stage:
 						t +=
@@ -3670,8 +3674,10 @@ namespace RISE
 					break;
 				case McpSessionClass::GuiFull:
 					t += "Posture: FULL CONTROL. Edits commit immediately and appear live in the user's "
-					     "window; the user can undo them. revert_to_revision backs out. save_scene saves the "
-					     "window's scene; its copyTo writes a copy and leaves the window as it is.\n";
+					     "window. Each committed edit is one step on the window's undo stack, labelled with "
+					     "your client name, so the user can undo it. revert_to_revision backs out. save_scene "
+					     "saves the window's scene; its copyTo writes a copy and leaves the window as it is. "
+					     "The user can revoke access at any time.\n";
 					break;
 				case McpSessionClass::Headless:
 					t += "Posture: headless, in-memory document of the scene given at launch; save_scene "

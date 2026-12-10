@@ -21,13 +21,39 @@ namespace RISE
 			"no scene is open in RISE: open a scene in the RISE window, then call read_document";
 
 		AgentHarnessEndpoint::AgentHarnessEndpoint()
-			: mDetaching( false )
+			: mRevocation( std::make_shared<HarnessRevocationLatch>() )
+			, mFullControl( false )
+			, mDetaching( false )
 			, mDispatchInFlight( false )
 			, mGeneration( 0 )
 			, mRunning( false )
 			, mAccess( HarnessAccess::Off )
 			, mStickyPort( 0 )
 		{
+		}
+
+		void AgentHarnessEndpoint::LatchRevocation_()
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			if( mRevocation ) mRevocation->Revoke();
+		}
+
+		void AgentHarnessEndpoint::MintRevocation_()
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			mRevocation = std::make_shared<HarnessRevocationLatch>();
+		}
+
+		bool AgentHarnessEndpoint::ForTest_IsRevoking() const
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			return mRevocation && mRevocation->Revoked();
+		}
+
+		std::uint64_t AgentHarnessEndpoint::ForTest_Generation() const
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			return mGeneration;
 		}
 
 		AgentHarnessEndpoint::~AgentHarnessEndpoint()
@@ -62,6 +88,8 @@ namespace RISE
 			mStickyPort = server->BoundPort();
 			mServer = std::move( server );
 			mAccess = access;
+			mFullControl.store( access == HarnessAccess::Full );
+			MintRevocation_();   // a fresh latch for this Start's sessions
 			mRunning = true;
 
 			AgentLoopbackHttpServer* raw = mServer.get();
@@ -79,7 +107,10 @@ namespace RISE
 		void AgentHarnessEndpoint::Stop()
 		{
 			if( !mRunning ) return;
-			// Record first, so no new `rise mcp` attaches to a dying endpoint.
+			// Doc 92 S9: THE REVOKE.  Latch first: from here no commit by any harness session can land,
+			// not even one already inside a dispatch (it is refused at its Job commit point).
+			LatchRevocation_();
+			// Record next, so no new `rise mcp` attaches to a dying endpoint.
 			RemoveDiscoveryRecord( mRecordDir, RISE::Simulation::CurrentProcessId() );
 
 			SceneEditController* controller = nullptr;
@@ -99,6 +130,43 @@ namespace RISE
 			mDetaching.store( false, std::memory_order_release );
 			mRunning = false;
 			mAccess = HarnessAccess::Off;
+			mFullControl.store( false );
+			MintRevocation_();
+			// Harness-started work that outlives a session (S11 render jobs; harness bakes).
+			if( mRevokeHook ) mRevokeHook();
+		}
+
+		bool AgentHarnessEndpoint::SetAccess( HarnessAccess access )
+		{
+			if( access == HarnessAccess::Off ) { Stop(); return true; }
+			if( !mRunning || !mServer ) return false;
+			if( access == mAccess ) return true;
+			const bool leavingFull = ( mAccess == HarnessAccess::Full );
+
+			// The same order as Stop and a scene swap: latch, refuse new requests, bound the one in flight,
+			// drop every session (waiting for that call), swap the class while still locked.
+			LatchRevocation_();
+			SceneEditController* controller = nullptr;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				controller = mScene.controller;
+			}
+			mDetaching.store( true );
+			if( controller && mDispatchInFlight.load() ) controller->CancelAgentRender_();
+			mServer->DropAllSessions( [this, access]() {
+				mFullControl.store( access == HarnessAccess::Full );
+				{
+					std::lock_guard<std::mutex> lk( mSceneMutex );
+					mRevocation = std::make_shared<HarnessRevocationLatch>();
+					++mGeneration;   // `rise mcp` sees a new identity: re-attach, list_changed, reset rule
+				}
+				mDetaching.store( false );
+			} );
+			mAccess = access;
+			std::string error;
+			if( !WriteRecord_( error ) ) mLastError = error;
+			if( leavingFull && mRevokeHook ) mRevokeHook();
+			return true;
 		}
 
 		unsigned short AgentHarnessEndpoint::Port() const
@@ -180,7 +248,7 @@ namespace RISE
 			r.startStamp = RISE::Simulation::ProcessStartStamp( r.pid );
 			r.port = mServer->BoundPort();
 			r.token = mServer->Token();
-			r.mode = "review";
+			r.mode = ( mAccess == HarnessAccess::Full ) ? "full" : "review";
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				r.scene = mScene.job ? mScene.scenePath : std::string();
@@ -205,14 +273,25 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				s = mScene;
 			}
+			std::shared_ptr<HarnessRevocationLatch> latch;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				latch = mRevocation;
+			}
+			const bool full = mFullControl.load();
 			std::unique_ptr<AgentSession> session;
 			if( s.job ) {
-				// External authority + Propose autonomy: mutating verbs stage
-				// proposals the user approves.  Refining (doc 92 S2).  No shared
-				// image cache: a harness must never read in-app pixels.
+				// Review: External authority + Propose autonomy -- mutating verbs stage proposals the user
+				// approves.  Full (doc 92 S9): Owner authority + Commit autonomy -- edits commit through the
+				// controller, each one a labelled step on the window's shared undo stack (the server labels
+				// the session `harness:<name>#k` right after this returns).  Both Refining (doc 92 S2).  No
+				// shared image cache: a harness must never read in-app pixels.
 				session = AgentSession::WrapJobWithSessionMode(
-					s.job, AgentSession::AgentSessionMode::Refining, AgentAuthority::External );
+					s.job, AgentSession::AgentSessionMode::Refining,
+					full ? AgentAuthority::Owner : AgentAuthority::External );
 				if( session && s.controller ) session->AttachController( s.controller );
+				// Doc 92 S9: the revocation latch, beside output-path containment, around every commit.
+				if( session ) session->SetHostCommitVeto( latch );
 				// Doc 92 S7 round 3 (P2-b): the host's DECLARED scene path roots output-path containment
 				// (the adapter arms below) -- never the Job's load identity, which for an untitled GUI scene
 				// names the app bundle's starter.  "" (untitled) = no root: every new output value refused.
@@ -221,7 +300,9 @@ namespace RISE
 			}
 			const bool haveScene = session != nullptr;
 			std::unique_ptr<AgentMcpAdapter> adapter( new AgentMcpAdapter(
-				std::move( session ), AgentAutonomy::Propose, McpSessionClass::GuiReview ) );
+				std::move( session ),
+				full ? AgentAutonomy::Commit : AgentAutonomy::Propose,
+				full ? McpSessionClass::GuiFull : McpSessionClass::GuiReview ) );
 			if( !haveScene ) adapter->SetNoSessionMessage( kNoSceneMessage );
 			return adapter;
 		}

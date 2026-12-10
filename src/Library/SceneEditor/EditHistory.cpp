@@ -211,6 +211,7 @@ const char* EditHistory::LabelForUndo() const
 			}
 		}
 	}
+	if( !top.agentUndoLabel.empty() ) return top.agentUndoLabel.c_str();   // doc 92 S9: attributed
 	return OpName( top.op );
 }
 
@@ -222,7 +223,14 @@ const char* EditHistory::LabelForRedo() const
 	{
 		return top.objectName.c_str();
 	}
+	if( !top.agentUndoLabel.empty() ) return top.agentUndoLabel.c_str();   // doc 92 S9: attributed
 	return OpName( top.op );
+}
+
+void EditHistory::LabelTopUndo( const std::string& label )
+{
+	if( mUndoStack.empty() || label.empty() ) return;
+	mUndoStack.back().agentUndoLabel = label;
 }
 
 bool EditHistory::PeekUndoSeq( unsigned long long& outSeq ) const

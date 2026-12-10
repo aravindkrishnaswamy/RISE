@@ -725,8 +725,8 @@ namespace RISE
 				       root + "/" + kOutputPathRenderedSubdir + "/ for a file output `pattern` or a hyperspectral "
 				       "prefix (an absolute path there, or a relative pattern when the configured output folder is "
 				       "inside it), " + root + "/" + kOutputPathCachesSubdir + "/ for a simulation `cache` (relative "
-				       "to the scene's directory, e.g. `caches/<name>`; the directory must be new, empty or already "
-				       "a RISE cache) -- with no `..` and no `~`. An output path the user authored stays as it is; "
+				       "to the scene's directory, e.g. `caches/<name>`; the directory must not exist yet or be empty) "
+				       "-- with no `..` and no `~`. An output path the user authored stays as it is; "
 				       "ask the user to set any other one.";
 			}
 			return std::string();
@@ -738,8 +738,21 @@ namespace RISE
 		}
 
 		OutputPathCommitVeto::OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline )
-		: mArmed( armed ), mBaseline( baseline )
+		: mArmed( armed ), mBaseline( baseline ), mPinsIdentity( false )
 		{
+		}
+
+		OutputPathCommitVeto::OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline,
+		                                            const std::string& identityDirectory )
+		: mArmed( armed ), mBaseline( baseline ), mPinsIdentity( true ), mIdentityDirectory( identityDirectory )
+		{
+		}
+
+		bool OutputPathCommitVeto::PinnedIdentityDirectory( std::string& dir ) const
+		{
+			if( !mPinsIdentity ) return false;
+			dir = mIdentityDirectory;
+			return true;
 		}
 
 		OutputPathContext OutputPathCommitVeto::ContextNow() const
