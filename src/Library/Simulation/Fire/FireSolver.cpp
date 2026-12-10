@@ -454,8 +454,9 @@ private:
 
 	bool Startable(std::string& error) const;
 	//! The driver's run directory: the host's side-output directory, or the
-	//! runner's private working directory when the host keeps none.
-	bool RunDirectory(fs::path& directory,std::string& error);
+	//! runner's private working directory when the host keeps none (`reset`
+	//! empties the private one; a host directory is never emptied here).
+	bool RunDirectory(fs::path& directory,std::string& error,bool reset=false);
 	//! The legacy OpenVDB export runs only into a host side-output directory.
 	bool LegacyExport() const { return !side_.empty() && FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
@@ -844,17 +845,19 @@ bool FireSolver::Startable(std::string& error) const
 	return true;
 }
 
-bool FireSolver::RunDirectory(fs::path& directory,std::string& error)
+bool FireSolver::RunDirectory(fs::path& directory,std::string& error,const bool reset)
 {
 	if (!side_.empty()) { directory=side_; return true; }
 	if (!runner_) return Fail(error,"fire solver is not configured");
-	return runner_->ScratchDirectory(directory,error);
+	return runner_->ScratchDirectory(directory,error,reset);
 }
 
 bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 {
 	fs::path run;
-	if (!RunDirectory(run,error)) return false;
+	// A fresh in-memory run starts from an empty private directory, whatever an
+	// earlier failed Restore left there.
+	if (!RunDirectory(run,error,fresh)) return false;
 	capstone_.outputDirectory=run;
 	capstone_.sealPartialWindow=partialWindow_;
 	const auto configured=launch_;

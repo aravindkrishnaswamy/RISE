@@ -33,11 +33,22 @@
 #include "FireRun.h"
 #include "../../Utilities/FireRunConfig.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <system_error>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <cerrno>
+#include <csignal>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 namespace RISE
 {
@@ -51,6 +62,9 @@ namespace RISE
 		{
 			if(!scratch_.empty()){std::error_code ignored;std::filesystem::remove_all(scratch_,ignored);}
 		}
+
+		//! The name prefix of private run directories in the temporary directory.
+		static constexpr const char* ScratchPrefix="rise-fire-run-";
 		FireStepRunner(const FireStepRunner&)=delete;
 		FireStepRunner& operator=(const FireStepRunner&)=delete;
 
@@ -61,22 +75,39 @@ namespace RISE
 
 		//! A private working directory for the driver's run files (launch receipt,
 		//! budgets, checkpoints) when the host keeps no side output; created on first
-		//! use, removed with the runner.
-		bool ScratchDirectory(std::filesystem::path& directory,std::string& error)
+		//! use, removed with the runner.  `reset` empties it first (a fresh start after
+		//! a failed restore begins from an empty directory).  The directory is
+		//! <temp>/rise-fire-run-<pid>-<token>/run, beside an owner.pid marker; creating
+		//! one first sweeps stale directories that crashed processes left behind
+		//! (POSIX: owned by this user, older than a day, owner process gone; Windows
+		//! keeps them, to be removed by the system's temporary-file cleanup).
+		bool ScratchDirectory(std::filesystem::path& directory,std::string& error,const bool reset=false)
 		{
+			namespace fs=std::filesystem;
+			std::error_code ec;
 			if(scratch_.empty()){
-				std::error_code ec;
-				const std::filesystem::path base=std::filesystem::temp_directory_path(ec);
+				const fs::path base=fs::temp_directory_path(ec);
 				if(ec){error="no temporary directory for the fire run: "+ec.message();return false;}
-				std::random_device entropy;
+				SweepStaleScratch(base);
+				const unsigned long long pid=ProcessId();
 				for(unsigned int attempt=0u;attempt<16u&&scratch_.empty();++attempt){
-					const std::uint64_t token=(static_cast<std::uint64_t>(entropy())<<32u)^entropy();
-					const std::filesystem::path candidate=base/("rise-fire-run-"+std::to_string(token));
-					if(std::filesystem::create_directory(candidate,ec)&&!ec)scratch_=candidate;
+					const fs::path candidate=base/(std::string(ScratchPrefix)+std::to_string(pid)+"-"+
+						std::to_string(Token(attempt)));
+					if(fs::create_directory(candidate,ec)&&!ec)scratch_=candidate;
 				}
-				if(scratch_.empty()){error="cannot create the fire run's working directory";return false;}
+				if(scratch_.empty()){error="cannot create the fire run's working directory in "+base.string();return false;}
+				std::ofstream marker(scratch_/"owner.pid",std::ios::trunc);
+				marker<<pid<<"\n";
+				marker.close();
+				if(!marker||!fs::create_directory(scratch_/"run",ec)||ec){
+					error="cannot prepare the fire run's working directory "+scratch_.string();return false;}
+			}else if(reset){
+				fs::remove_all(scratch_/"run",ec);
+				if(ec||!fs::create_directory(scratch_/"run",ec)||ec){
+					error="cannot empty the fire run's working directory "+(scratch_/"run").string()+
+						(ec?": "+ec.message():std::string());return false;}
 			}
-			directory=scratch_;
+			directory=scratch_/"run";
 			return true;
 		}
 
@@ -99,6 +130,57 @@ namespace RISE
 		}
 
 	private:
+		static unsigned long long ProcessId()
+		{
+#if defined(_WIN32)
+			return static_cast<unsigned long long>(_getpid());
+#else
+			return static_cast<unsigned long long>(::getpid());
+#endif
+		}
+		//! A directory-name token: entropy when the platform has it, always mixed with
+		//! the clock, this object's address and the attempt, so a failing
+		//! std::random_device never stops a run.
+		std::uint64_t Token(const unsigned int attempt) const
+		{
+			std::uint64_t token=0u;
+			try{
+				std::random_device entropy;
+				token=(static_cast<std::uint64_t>(entropy())<<32u)^entropy();
+			}catch(...){token=0u;}
+			token^=static_cast<std::uint64_t>(
+				std::chrono::steady_clock::now().time_since_epoch().count());
+			token^=static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(this))<<7u;
+			token^=UINT64_C(0x9e3779b97f4a7c15)*(attempt+1u);
+			return token;
+		}
+		//! Removes private run directories that crashed processes left in `base`.
+#if defined(_WIN32)
+		static void SweepStaleScratch(const std::filesystem::path&) {}
+#else
+		static void SweepStaleScratch(const std::filesystem::path& base)
+		{
+			namespace fs=std::filesystem;
+			std::error_code ec;
+			const std::string prefix=ScratchPrefix;
+			const auto now=fs::file_time_type::clock::now();
+			for(fs::directory_iterator it(base,ec),end;!ec&&it!=end;it.increment(ec)){
+				const fs::path path=it->path();
+				if(path.filename().string().rfind(prefix,0)!=0)continue;
+				struct stat info;
+				if(::lstat(path.c_str(),&info)!=0||!S_ISDIR(info.st_mode)||info.st_uid!=::getuid())continue;
+				std::error_code timeError;
+				const auto written=fs::last_write_time(path,timeError);
+				if(timeError||now-written<std::chrono::hours(24))continue;
+				unsigned long long owner=0u;
+				{std::ifstream marker(path/"owner.pid");marker>>owner;}
+				if(owner!=0u&&(::kill(static_cast<pid_t>(owner),0)==0||errno==EPERM))continue;
+				std::error_code ignored;
+				fs::remove_all(path,ignored);
+			}
+		}
+#endif
+
 		FireRunConfig config_;
 		FireRunState state_;
 		std::filesystem::path scratch_;
