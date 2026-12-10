@@ -1,13 +1,16 @@
 # 92 — External harness surface: RISE as a first-class local MCP server
 
-Status: **DESIGN (2026-12-10)**. Owner-approved, all phases. No code yet.
+Status: **DESIGN, revision 2 (2026-12-10)**. Owner-approved, all phases; §6 rulings
+decided. S1 is in implementation. Revision 2 resolves the independent review (P1×3,
+P2×13, P3×8); the main changes are an output-path containment slice (S7) ahead of
+full control, safe proxy recovery (S8), and a re-baselined diet (S3).
 Owner decision (2026-12-10): stop growing RISE's in-app agent harness (provider
 codecs, chat loop, staged-build protocol, prompt builders). Expose RISE instead so
 that any local harness (Claude Code, Codex CLI, Gemini CLI) drives the running
 binary over MCP with its own model and quota.
 
-Phase 1 (S1–S10) makes RISE a first-class MCP server for local harnesses; Phase 2
-(S11–S12) freezes the in-app harness and repoints measurement. Slices are ordered,
+Phase 1 (S1–S12) makes RISE a first-class MCP server for local harnesses; Phase 2
+(S13–S14) freezes the in-app harness and repoints measurement. Slices are ordered,
 each ships and is reviewed alone; §7 is the dependency graph. Windows/Qt is
 unmaintained: no Qt parity is designed.
 
@@ -20,680 +23,741 @@ byte counts are `json.dumps` of each tool object.
 
 | # | Fact | Evidence |
 |---|---|---|
-| F1 | `tools/list` = **173,804 B across 54 tools** (the response line is 172 KB, ≈43k tokens). Descriptions are 103.6 KB and inputSchemas 70.2 KB. | Probe, `shapes.RISEscene`. |
-| F2 ✱ | `render` is 24.9 KB, but its **description is 4.4 KB**. The other **20.4 KB is inputSchema property text** across 15 properties. Next largest: compare_to_reference 8.4K, make_fabric 7.0K, file_build_plan 6.7K, insert_geometry_scaffold 6.2K, add_wetness 6.1K, light_scene 5.4K. | Probe. |
-| F3 ✱ | **The staged-build compulsion is live on every MCP surface.** On `scenes/Templates/empty_starter.RISEscene`, `insert_chunk{sphere_geometry}` under `--agent-autonomy=commit` is *refused*, with "no build plan has been filed … call file_build_plan first". The process default is on (`AgentSession::SetBuildPlanGateDefaultEnabled`). An MCP session **can never leave BUILDING**, because only `NoteFinalAnswer` flips the mode and nothing on the wire calls it (see `AgentSession::AgentSessionMode`'s doc, "CANNOT FLIP: the MCP surfaces"). `AgentMcpAdapterTest` opts out of the gate in `main()`, so this path has no test. | Probe and source. |
-| F4 ✱ | With **no scene argument, a headless MCP server cannot author anything**. `insert_chunk` returns "no session loaded" and there is no `new_scene` verb. | Probe. |
-| F5 ✱ | **Image results carry ≈47 KB of base64 as text** on top of the image block. This holds for both `render{imageMaxEdge:256}` (53 KB text block) and `read_image` (47.5 KB). The image itself costs about 90 tokens. The text copy costs tens of thousands, against Claude Code's `MAX_MCP_OUTPUT_TOKENS` cap (25k by default). | Probe; `AgentMcpAdapter::HandleLine`'s `ChatToolResultCarriesImage` branch. |
-| F6 | MCP descriptions are **not shared with the in-app harness**. The in-app loop renders its own hand-synced table (`kToolDefs` in `AgentChatCodecs.cpp`), and `AgentMcpAdapter.cpp`'s `BuildToolsList` serves MCP only. The diet therefore cannot change the in-app path. | Source. |
-| F7 | `initialize` answers `2025-03-26` even when a client asks for `2025-06-18`. It returns no `instructions`, and its capabilities are `{tools:{}}`. ✱ The adapter header says "2025-03-26 dropped batching". In fact 2025-03-26 *added* JSON-RPC batching and 2025-06-18 removed it, so a strict 2025-03-26 client may batch and get rejected. | Probe; `kProtocolVersion`. |
-| F8 | The HTTP server answers a notification with **200 + `{}`** (Streamable HTTP requires 202 with no body). GET returns 405, which is legal. There is no `Mcp-Session-Id` and no `MCP-Protocol-Version` check. It closes every connection, runs a serial accept loop, and rate-limits mutating calls to 60/min. | `AgentLoopbackHttpServer.cpp` (`Serve`, `CheckAndConsumeMutatingRateLimit`). |
-| F9 ✱ | **The GUI endpoint lives per scene, not per app.** `ChatViewModel.sceneClosed()` calls `stopExternalHosting()`, a new scene gets a fresh bridge with no server, and both port and token change on every toggle. The hosted session is `External` plus `Propose`, with a private image cache and the label `"external-mcp"`. | `RISEViewportBridge.mm` `-startAgentHostedServerWithLabel:`; `ChatViewModel.swift`. |
-| F10 ✱ | **`read_viewport` is not gated by authority.** The hosted External session can already read the user's live viewport pixels, because it is attached to the controller and `read_viewport` is on `IsReadSafeVerb`. Only the *render image cache* is isolated. | `AgentSession::ReadViewport`; `AgentImageCache` doc. |
+| F1 | `tools/list` is 54 tools at every posture: **173,804 B at Read, 168,695 B at Commit, 175,834 B at Propose** (refusal notes account for the difference; ≈42–44k tokens). At Read, descriptions are 103.6 KB and inputSchemas 70.2 KB. | Probe, `shapes.RISEscene`. |
+| F2 ✱ | `render` is 24.9 KB, but its **description is 4.4 KB**; the other **20.4 KB is inputSchema property text** across 15 properties. Its `mode` property text is generated by `DescribeViewModes` and pinned by `AgentViewModeRenderTest`. Next largest: compare_to_reference 8.4K, make_fabric 7.0K, file_build_plan 6.7K, insert_geometry_scaffold 6.2K, add_wetness 6.1K, light_scene 5.4K. | Probe; source. |
+| F3 ✱ | **The staged-build compulsion is live on every MCP surface.** On `scenes/Templates/empty_starter.RISEscene`, `insert_chunk{sphere_geometry}` under `--agent-autonomy=commit` is refused: "no build plan has been filed … call file_build_plan first". The process default is on (`AgentSession::SetBuildPlanGateDefaultEnabled`). The gate gives up after `kBuildPlanGateMaxRefusals` (3) refusals, and the CLI already has `--agent-part-plan-gate=off` / `--agent-build-protocol=off`. But no harness user knows to pass them, and an MCP session **can never leave BUILDING**: only `NoteFinalAnswer` flips the mode, and nothing on the wire calls it. `AgentMcpAdapterTest` opts out of the gate in `main()`. | Probe and source. |
+| F4 ✱ | With **no scene argument, a headless MCP server cannot author anything**: `insert_chunk` returns "no session loaded", and there is no `new_scene`. | Probe. |
+| F5 ✱ | **Image results carry ≈47 KB of base64 as text** on top of the image block: `render{imageMaxEdge:256}` has a 53 KB text block, `read_image` 47.5 KB. The image itself costs about 90 tokens. Claude Code caps MCP output at `MAX_MCP_OUTPUT_TOKENS` (25k by default; verify against current docs). | Probe; the `ChatToolResultCarriesImage` branch of `AgentMcpAdapter::HandleLine`. |
+| F6 | MCP descriptions are **not shared with the in-app harness**. The in-app loop renders its own hand-synced `kToolDefs` (`AgentChatCodecs.cpp`); `AgentMcpAdapter.cpp`'s `BuildToolsList` serves MCP only. | Source. |
+| F7 | `initialize` answers `2025-03-26` even when a client asks for `2025-06-18`, sends no `instructions`, and declares capabilities `{tools:{}}`. ✱ The adapter header says "2025-03-26 dropped batching"; in fact 2025-03-26 *added* JSON-RPC batching and 2025-06-18 removed it. | Probe; `kProtocolVersion`. |
+| F8 | The HTTP server answers a notification with **200 + `{}`**, where Streamable HTTP requires 202 with no body. GET returns 405 (legal). There is no `Mcp-Session-Id` and no `MCP-Protocol-Version` check. Every connection is closed after one request and the accept loop is serial. The 60/min rate limit counts only a **hand-kept verb list** (`IsMutatingMcpToolCall`) that misses `sim_*` mutators and the clean-room verbs. | `AgentLoopbackHttpServer.cpp`. |
+| F9 ✱ | **The GUI endpoint lives per scene, not per app.** `ChatViewModel.sceneClosed()` calls `stopExternalHosting()`, a new scene gets a fresh bridge with no server, and port and token change on every toggle. The hosted session is External/Propose, with a private image cache and the label `"external-mcp"` (`AgentSession::SetSessionLabel`). | `RISEViewportBridge.mm` `-startAgentHostedServerWithLabel:`; `ChatViewModel.swift`. |
+| F10 ✱ | **`read_viewport` is not gated by authority.** The hosted External session can already read the user's live viewport. Only the render image cache is isolated. | `AgentSession::ReadViewport`; `AgentImageCache` doc. |
 | F11 ✱ | **The release DMG ships no `rise` CLI.** `Contents/MacOS` holds `RISE-GUI`, `rise-sim` and `rise-cache-import`. A `rise` Xcode target exists but is not embedded. | `scripts/create_macos_release.sh`; pbxproj "Embed rise-sim worker". |
-| F12 | A proven out-of-process job pattern already exists. `SimulationBakeManager` runs workers on the scene **file**, tracks them by pid plus `ProcessStartStamp` plus a writer lock, and survives app quit. `SimulationProcess.h` provides `SpawnDetachedProcess`, `ProcessAlive`, `InterruptProcess` and `AdvisoryFileLock` (0600 files, 0700 dirs, symlinks refused). | Source. |
-| F13 | `SceneEditController::RequestSave` (whole-Document atomic save with the `FileIdentity` external-modification guard) and `SubmitProductionRenderSync` already exist. There is **no save verb**. Agent `render` is capped at `kAgentSurfaceMaxRenderEdge` = 256 and `kAgentSurfaceMaxSamples` = 16 (probe: a 4000² request returned 256², `resolutionCapped:true`). `render_wait` clamps `timeoutMs` to 60 s, which is the same as common client tool timeouts. | Source and probe. |
-| F14 | Skills: `skills/agent/*.md` holds 9 files totalling 371 KB, and the largest is 77 KB (`object-modeling-recipes`). The resolution order is `$RISE_SKILLS_PATH` → `$RISE_MEDIA_PATH/skills/agent/` → `./skills/agent/` (`SkillsRoot` in `AgentSession.cpp`). The GUI bundles the whole `skills/` folder and sets `RISE_SKILLS_PATH` (`RISEApp.swift`). `docs/skills/` is the separate contributor set. | Source. |
-| F15 ✱ | `set_render_anchor` is **not** staged-protocol. It is the doc-90 ratchet, it works without a build plan, and once an anchor is set, image renders come back as anchor-over-current composites. The "light-object delete-ban" ✱ is the **compose-phase** remove refusal (build protocol, inert in REFINING), and lights are *exempt* from it (`976b0a044`). | Tool text; git log. |
-| F16 | `compare_to_reference` accepts only **host-registered** reference names (`AgentSession::SetReferenceImages`). No external client can register one, so the tool is 8.4 KB of dead weight for them. | Tool text. |
-| F17 | The six provider verbs (imagine_scene, build_element, light_scene, populate_scene, environment_scene, frame_scene) depend on `SetTextCompleter` / `SetImageGenerator`. Neither is installed on any headless or hosted-external session. | Source. |
+| F12 | A proven out-of-process job pattern exists. `SimulationBakeManager` runs workers on the scene **file**, tracks them by pid plus `ProcessStartStamp`, and survives app quit. `SimulationProcess.h` provides `SpawnDetachedProcess`, `ProcessAlive`, `InterruptProcess` and `AdvisoryFileLock`. | Source. |
+| F13 | `SceneEditController::RequestSave` exists. It refreshes the load `FileIdentity` (`RefreshCstLoadFileIdentity`) and clears dirty (`ClearDirtyState`), so calling it on another path **re-roots** the document. So do `CopyAgentHeadDocument` and `SubmitProductionRenderSync`. There is no save verb. Agent `render` is capped at 256 px / 16 spp (`kAgentSurfaceMaxRenderEdge`, `kAgentSurfaceMaxSamples`). `render_wait` (`AgentRpc.cpp`) and `sim_wait` (`AgentSimulation.cpp`) clamp waits to 60 s. | Source and probe. |
+| F14 | Skills: `skills/agent/*.md` is 9 files, 371 KB; the largest is 77 KB (≈20k tokens). The search order is `$RISE_SKILLS_PATH` → `$RISE_MEDIA_PATH/skills/agent/` → **`./skills/agent/` (the caller's cwd)** (`SkillsRoot`). The GUI sets `RISE_SKILLS_PATH` to its bundle (`RISEApp.swift`). `read_document` has no paging: `Fantasy Dreamscape` is 64.5 KB, and `sombrero`/`pillow` exceed 100 KB. | Source. |
+| F15 ✱ | `set_render_anchor` is **not** staged-protocol: it is the doc-90 ratchet and works without a plan. But it, and `file_build_plan`, mutate session state while sitting on `IsReadSafeVerb`. The "light-object delete-ban" is the **compose-phase** remove refusal: it is build protocol, inert in REFINING, and lights are exempt from it (`976b0a044`). | Tool text; git log. |
+| F16 | `compare_to_reference` accepts only host-registered references (`AgentSession::SetReferenceImages`). | Tool text. |
+| F17 | The six provider verbs need `SetTextCompleter` / `SetImageGenerator`; no headless or hosted-external session has either. Under Propose, the dispatcher refuses everything outside `IsReadSafeVerb ∪ IsProposeSafeVerb`, which is only the six propose/insert/remove verbs. | Source. |
+| F18 ✱ | **Scene text can name write locations outside any project root.** Each simulation chunk's `cache` (a `ValueKind::String`, resolved against `Job::SetSimulationSceneDirectory`) is written by `sim_bake`'s worker. `PrepareSideOutput` (`SimulationWorker.cpp`) runs `remove_all` under `<cache>/`. Other writable locations: `hyperspectral_radiometric_rasterizer`'s `output_prefix`/`checkpoint_prefix` (Filename), and `file_rasterizeroutput`'s `pattern` (absolute paths are used as written; relative ones go under `RISE_MEDIA_PATH` or the global-options `rendered_output_folder`). | `SceneSimulation.cpp`; `SimulationWorker.cpp`; `ChunkParserRegistry.cpp`; `FileRasterizerOutput.cpp`. |
 
-## 2. Prior decisions this doc builds on, or reverses (read before reviewing)
+## 2. Prior decisions this doc builds on, or reverses
 
-- **Secure-MCP S1–S6** (`a3faa469a`…`69c6e522e`, plus 5c `ee39b7bf7`): the adapter,
-  read-default autonomy, loopback HTTP with bearer token and Host/Origin checks,
-  propose/approve staging, and the limits (queue cap, deadlines, rate limit). These
-  all stay. **Decision S2, "annotate, don't hide"** (refused tools stay listed with a
-  note) is refined here. *Annotate* what the operator can unlock. *Hide* what this
-  session class can never route. The existing "advertised ⇒ routable" pin becomes
-  "advertised ⇔ routable for this session" (S3).
-- **Shared undo U1/U2** (`b6cae6dfe`, `b96e11d55` and fix rounds): agent commits made
-  through `SceneEditController::ApplyAgent*` are first-class undo steps. Full control
-  (S7) relies on this unchanged.
-- **Doc 50 §2.4 "v1 single-writer: an external agent is propose-only"** and
-  **AI_SECURITY_MODEL §4.1(4)/§5.1(3)** (Save-As only through the OS dialog; overwrite
-  is always-confirm). **Reversed in part, deliberately** (§3.4). The owner accepted
-  this security expansion. S7 and S8 keep it proportionate.
-- **MCP_TOOL_SURFACE.md** already sketches `save_scene` with an expected-document
-  precondition, `export_image`, resources and annotations. S1, S4 and S8 implement
-  the useful subset. `ProjectRootJail` (unbuilt) gets its *write* half in S8.
-- **Doc 79 §1**: context volume, not knowledge, limits construction richness
-  (60 KB of skills in context roughly halved SDF parts). A 174 KB `tools/list` is the
-  same failure at the harness level, which motivates S3.
-- **Doc 91**: context lifetimes are now the *harness's* job. RISE's lever is result
-  size at the source, so S1 removes the base64 copy and S3 sections the skill reads.
-- **Arc 83 BUILDING/REFINING** (`8d8064f5d`): "compulsion belongs to the first build".
-  External sessions are pinned to REFINING (S2). The harness owns its own planning.
-- **Measured 2026-08-19**: models pull only 1–2 skills. Guidance moved out of
-  descriptions is invisible unless something pulls it, which is the main risk in S3.
+- **Secure-MCP S1–S6** (`a3faa469a`…`69c6e522e`, 5c `ee39b7bf7`): the adapter, read-default
+  autonomy, the loopback token with Host/Origin checks, propose/approve, and the limits all stay.
+  Its decision "annotate, don't hide" is refined: *annotate* what the operator can unlock; *hide*
+  what this session class can never route. The "advertised ⇒ routable" pin becomes "advertised ⇔
+  routable for this session" (S3).
+- **Shared undo U1/U2** (`b6cae6dfe`, `b96e11d55`): agent commits through
+  `SceneEditController::ApplyAgent*` are first-class undo steps. Full control (S9) relies on this.
+- **Doc 50 §2.4** ("an external agent is propose-only") and **AI_SECURITY_MODEL §4.1(4)/§5.1(3)**
+  (Save-As only via the OS dialog; overwrite always confirmed) are **reversed in part, deliberately**
+  (§3.4). The owner accepted the expansion; S7 and S10 keep it proportionate.
+- **MCP_TOOL_SURFACE.md** sketches `save_scene`, export, resources and annotations.
+  `ProjectRootJail` gets its write half in S7.
+- **Doc 79 §1**: context volume limits richness (60 KB of skills in context halved SDF parts), and
+  a 170 KB `tools/list` is the same failure. **Doc 91**: context lifetimes are now the harness's
+  job, so RISE's lever is result size at the source (S1, S4).
+- **Arc 83 BUILDING/REFINING** (`8d8064f5d`): external sessions are pinned to REFINING (S2).
+- **Measured 2026-08-19**: models pull only 1–2 skills, so prose moved out of descriptions is
+  invisible unless something pulls it. This is the main risk in S3.
 
 ## 3. Cross-cutting decisions
 
-### 3.1 Session classes (one predicate drives visibility, defaults and limits)
+### 3.1 Session classes
 
-`McpSessionClass` ∈ {`InProcess` (tests and in-app; today's behaviour), `Headless`
-(`rise mcp --scene`, `--agent-stdio --mcp`, `--agent-http`), `GuiReview`, `GuiFull`}.
-`AgentMcpAdapter` is constructed with this class. Tool visibility (S3), session mode
-(S2), rate limits (S5) and the instructions text (S1) all read the class. Nothing
-on the wire can change it.
+`McpSessionClass` ∈ {`InProcess` (tests, in-app; today's behaviour), `Headless` (`rise mcp
+--scene/--new`, `--agent-stdio --mcp`, `--agent-http`), `GuiReview`, `GuiFull`}. The class is
+fixed at construction. Visibility (S3), session mode (S2), output caps (S4), rate limits and wait
+clamps (S6), output-path containment (S7) and the instructions (S1) all read it. Nothing on the
+wire can change it.
 
 ### 3.2 Posture matrix
 
 | | Headless (`rise mcp --scene`) | GUI · Review | GUI · Full control |
 |---|---|---|---|
-| Authority / autonomy | Owner / Commit (launching it is the operator grant; `--read-only` opts out). `--agent-stdio --mcp` keeps its Read default. | External / Propose (today's 5c) | Owner / Commit, harness-labelled |
-| Session mode | REFINING (pinned) | REFINING | REFINING |
-| Mutations | commit; `revert_to_revision` to back out | stage → human approves | commit through controller → shared undo + activity feed |
+| Authority / autonomy | Owner / Commit (decided §6.2; `--read-only` opts out). `--agent-stdio --mcp` keeps Read. | External / Propose | Owner / Commit, labelled |
+| Session mode | REFINING | REFINING | REFINING |
+| Mutations | commit; `revert_to_revision` backs out | the 6 propose-safe verbs stage → human approves; all other mutators hidden | commit via controller → shared undo + activity |
 | `resolve_proposal` / `list_proposals` | hidden / hidden | hidden / shown | hidden / hidden |
-| `save_scene` | in place + `copyTo` (jailed) | hidden | in place + `copyTo` (jailed); never re-roots the window |
-| Render jobs | yes (jailed output) | hidden | yes (jailed output) |
+| `save_scene` | in place + `copyTo` | hidden | in place + `copyTo`; never re-roots |
+| Render jobs, `sim_bake` | yes, after S7 | hidden | yes, after S7 |
 | `read_viewport` | `no_controller` | yes | yes |
-| HTTP mutating rate limit | n/a (stdio) | 60/min (queue-flood guard) | 600/min |
+| HTTP mutating rate limit (`!IsReadSafeVerb`) | n/a (stdio) | 60/min | 600/min |
+| Wait clamp (render/sim/job waits) | 25 s (stdio, one client) | 5 s | 5 s |
 
-**Retained in every class (renderer and authoring policy, not harness policy):**
-the `ambient_light` ban; the zero-area-light confirmation (one refusal, then the
-same call lands); the frozen-chunk and deprecated-parameter bans; the rasterizer
-allowlist; `>` command directives refused in validate/insert; the 256 px / 16 spp
-preview caps on `render`; no shell, no general file read/write tool, no
-`load_scene` in the GUI (the user owns which scene is open); a private image cache
-per session.
+**Retained in every class:** the `ambient_light` ban; the zero-area-light confirmation; the
+frozen-chunk and deprecated-parameter bans; the rasterizer allowlist; `>` directives refused;
+the 256 px / 16 spp preview caps; no shell; no general file tool; no `load_scene` in the GUI; a
+private image cache per session. The compose-phase delete-ban does not apply (F15).
 
-The compose-phase delete ban does not apply: it is build-protocol, inert in
-REFINING, and exempts lights anyway (F15).
+### 3.3 Long renders: a job model, not progress notifications
 
-### 3.3 Long renders: job model, not progress notifications
+Production renders are jobs (`render_job_start` / `_status` / `_wait` / `_cancel`). The reasons:
 
-Production renders become jobs: `render_job_start` / `_status` / `_wait` / `_cancel`,
-with `_wait` bounded at 25 s. The reasons:
+1. Client ceilings are often around 60 s: Codex `tool_timeout_sec`, the TS SDK's request
+   timeout, and Claude Code's `MCP_TOOL_TIMEOUT` (all to be verified against current docs).
+   Support for resetting the timeout on progress is uneven.
+2. The HTTP loop is serial (S6), so one long call starves every other client.
+3. Jobs survive harness restarts and `/clear`.
+4. The surface already teaches `sim_bake`/`sim_wait`, and MCP 2025-11-25 "tasks" is the
+   protocol-native successor to map onto later.
 
-1. Client tool-call ceilings vary and are often near 60 s: Codex's per-server
-   `tool_timeout_sec` defaults to 60, the MCP TypeScript SDK's default request
-   timeout is 60 s, Claude Code reads `MCP_TOOL_TIMEOUT`; "reset timeout on
-   progress" support is not uniform.
-2. The HTTP server is serial (S5): a synchronous 10-minute render would block every
-   other call, including a second harness and `ping`.
-3. A job survives harness restarts, context compaction and `/clear`.
-4. The surface already teaches this shape (`sim_bake` / `sim_status` / `sim_wait`),
-   and MCP 2025-11-25 "tasks" is the protocol-native successor job ids can map onto.
-
-Progress notifications: none in v1.
+There are no progress notifications in v1.
 
 ### 3.4 Filesystem and path policy (the security expansion, stated)
 
-The new write capability is that a same-user local process holding the token can
-commit edits, overwrite *the open scene's own file* and create new files *under the
-project root* without per-edit approval. Before this, it could only propose. Bounds:
+New capability: a same-user process holding the token can commit edits, overwrite the open
+scene's own file, and create files under the project root without per-edit approval. Bounds:
 
-- Writes go only through `ProjectRootJail`. The root is the open scene's directory,
-  or the `--root` / cwd of a headless `rise mcp`. Paths are relative, resolved one
-  component at a time with `openat(O_NOFOLLOW)`, and created `O_EXCL`. Extensions
-  are allowlisted (`.RISEscene`; `.png/.exr/.hdr/.tif`).
-- **No overwrite** except (a) the open scene's own path via `save_scene{}` and (b)
-  files this job family created in this session.
-- The first in-place harness save of each session keeps the pre-session bytes as
-  `<scene>.harness-bak`. That makes the one irreversible operation reversible.
-- Chunk-embedded *read* paths (texture, mesh and HDRI filenames) still resolve
-  through `MediaPathLocator`, unjailed. This is an accepted residual: reads only,
-  and the pixels come back only through renders. The read half of the jail stays
-  on the ROADMAP §3.1 row.
+- **Root.** The open scene's directory. `rise mcp --new <file>` uses the file's directory, and
+  `--root` overrides both. There is never a cwd default.
+- **Verb writes** (save, copy, job results) go only through `ProjectRootJail`: relative paths,
+  one `openat(O_NOFOLLOW)` per component, `O_EXCL` create, allowlisted extensions
+  (`.RISEscene`, `.png/.exr/.hdr/.tif`). The only overwrites are the open scene via
+  `save_scene{}` and files this session's jobs created. The first in-place harness save keeps
+  `<scene>.harness-bak`.
+- **Scene-named write locations (F18).** Parameter descriptors gain an `outputPath` flag, set
+  on: `file_rasterizeroutput.pattern`, the hyperspectral `output_prefix`/`checkpoint_prefix`,
+  and every simulation chunk's `cache`. In the non-`InProcess` classes, any commit that
+  introduces or changes a flagged value is refused unless the value is relative with no `..`
+  component (a delta rule, like the ambient ban, so a user-authored absolute path stays
+  editable). The check runs at every commit funnel: insert, patch, batch, whole-document swaps,
+  `sim_param_set`, `revert_to_revision`, and proposal staging. Relative `pattern`s land in the
+  user-configured output base (`RISE_MEDIA_PATH` / `rendered_output_folder`, which comes from
+  the global-options file, not scene text). `sim_bake` stays hidden from external classes until
+  S7 lands.
+- **Residuals.** Chunk-embedded *read* paths stay unjailed (reads only). A symlink the user
+  already planted under the root is followed by path-opening workers; anyone able to plant it
+  already has the write.
 
 ### 3.5 Threat model (loopback HTTP, proportionate)
 
-- **Network.** The server binds only `127.0.0.1`. The Host check (loopback names
-  only) and the Origin check (absent, or loopback) already exist; both block DNS
-  rebinding. The server **never emits CORS headers and never answers `OPTIONS`**, so
-  a web page cannot send `Authorization` cross-origin (preflight fails). A "simple"
-  POST without the token gets 401.
-- **A malicious web page** can neither learn nor attach the token; rebinding fails
-  on Host *and* Origin *and* token.
-- **Other local users** can reach the port but not the token. It lives in a 0600
-  file under a 0700 directory (§S6) and in the GUI's memory. It never appears in
-  argv, environment, logs or the file log (existing rule).
-- **Same-user processes** can read the token. This is accepted: they can already
-  read and write the scene file and drive the GUI. The *new* exposure is the
-  commit-and-save capability above. It is visible (pill plus activity feed),
-  revocable in one click, jailed, undoable, and has no shell.
-- **Prompt injection through the harness** (hostile comments in scene text) is
-  bounded by the same jail, no-overwrite and no-shell rules. Every edit is undoable
-  and attributed.
-- **Pid reuse or stale records** are handled by pid plus `ProcessStartStamp` plus a
-  held `AdvisoryFileLock` (§S6), the same triple that `SimulationBakeManager` trusts.
-- **Session ids** (S5) are CSPRNG values used for correlation only, never for
-  authentication (AI_SECURITY_MODEL §8.1.4).
+- **Network.** The server binds only `127.0.0.1` and checks Host and Origin (both existing).
+  It **never emits CORS headers and never answers `OPTIONS`**, so a web page can't send
+  `Authorization` cross-origin; an untokened request gets 401. A malicious page can neither
+  learn nor attach the token.
+- **Other local users** can reach the port, but not the token: it sits in a 0600 file inside a
+  0700 directory (S8) and never appears in argv, env or logs.
+- **Same-user processes** can read the token. This is accepted, because they can already edit
+  the scene file. The new exposure (§3.4) is visible, revocable, jailed, undoable, and has no
+  shell.
+- **Prompt injection via the harness** is bounded by the same rules. Every edit is undoable and
+  attributed.
+- **Stale or recycled-pid records** are rejected by `ProcessAlive(pid, ProcessStartStamp)`.
+- **Session ids** are CSPRNG correlation values, never authentication.
+- **Revocation.** Off is the real revoke. Regenerating the token does not cut off the stdio
+  proxy, which re-reads the record (S8).
 
 ---
 
 ## 4. Phase 1 slices
 
-Each slice gates on the suites in its Tests line only (`build-test/<Name>`, never
-the full suite); red-proofs run in an isolated worktree; new `src/Library` files
-update the three build lists (`BuildParityTest`).
+Each slice gates on the suites in its Tests line only (`build-test/<Name>`, never the full
+suite); red-proofs run in an isolated worktree; new `src/Library` files update the three build
+lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the S3 byte gate.
 
-### S1 — Wire hygiene: no duplicate base64, protocol negotiation, `instructions`, annotations
+### S1 — Wire hygiene (in implementation)
 
-- **Goal.** Remove the largest per-call cost and make the handshake honest and
-  modern without changing any verb.
-- **Files and symbols.**
-  - `AgentMcpAdapter.cpp`: the `ChatToolResultCarriesImage` branch of
-    `AgentMcpAdapter::HandleLine`, `kProtocolVersion` → `kSupportedProtocolVersions`,
-    the `initialize` arm, `MakeTool` (+annotations), and a new `BuildInstructions(McpSessionClass)`.
-  - `AgentMcpAdapter.h`: header doc (fix the batching history) and a constructor
-    `McpSessionClass` parameter, defaulting to `InProcess`.
-  - `commandconsole.cpp`: `RunAgentMcpStdio` / `RunAgentHttp` pass `Headless`.
+- **Goal.** Remove the largest per-call cost and make the handshake honest, with no verb
+  changes.
+- **Files/symbols.** In `AgentMcpAdapter.cpp`:
+  - the image branch of `AgentMcpAdapter::HandleLine`;
+  - `kProtocolVersion` → `kSupportedProtocolVersions`;
+  - the `initialize` arm;
+  - `MakeTool` (annotations);
+  - new `BuildInstructions(McpSessionClass)`.
+
+  `AgentMcpAdapter.h` gets a corrected batching history and an `McpSessionClass` constructor
+  parameter (default `InProcess`). `commandconsole.cpp`'s `RunAgentMcpStdio` and `RunAgentHttp`
+  pass `Headless`.
 - **Behaviour.**
-  - **Image results.** The text block carries the result JSON with `png_base64`
-    replaced by `"png_base64":"<omitted: see image block>"`. `byteLength`, `width`
-    and `height` are kept. MCP results only: the in-app path never passes through
-    this adapter (F6).
-  - **Protocol negotiation.** Echo the client's version if it is in {`2025-06-18`,
-    `2025-03-26`}. Otherwise answer `2025-06-18`. For the 2025-03-26 compat version,
-    accept batch arrays (map each element; drop notification entries). Echoing
-    `2025-11-25` is added only after a written checklist pass against that
-    revision's server MUSTs, recorded in the commit.
-  - **Instructions.** `instructions` is ≤1,200 bytes (test-gated): what RISE is; the
-    edit loop (read_document → insert_chunks/propose_patch with `baseHeadVersion` →
-    `render{imageMaxEdge}`); "skills are pulled with read_skill"; this class's
-    posture (review vs commit); caps, save and render-job pointers.
-  - **Annotations** on every tool: `readOnlyHint` = `IsReadSafeVerb(name)` ("read"
-    = touches neither document nor filesystem); `destructiveHint` for
-    remove_chunk(s), revert_to_revision and save_scene; `idempotentHint` for read
-    verbs and save_scene; `openWorldHint:false` everywhere.
-  - **Trace.** `RISE_MCP_TRACE=1` logs each `initialize`'s
-    `protocolVersion/clientInfo/capabilities` to stderr (to GlobalLog in the GUI),
-    never headers. This gives ground truth for what Claude Code, Codex and Gemini
-    actually send. The S10 matrix records it.
-- **Tests.** `AgentMcpAdapterTest`: no base64 run longer than 64 chars in the image
-  text block; the version echo table (unknown → `2025-06-18`); a batch under
-  2025-03-26; the instructions byte cap; every tool carries `annotations` with
-  `readOnlyHint == IsReadSafeVerb` (parity loop).
-  `AgentCrossPlatformTransportJourneyTest`: its image expectations.
-- **Red-proof.** Restore the raw `TextBlock(JsonSerialize(innerResult))`; the
-  base64-length check fails. Map `readOnlyHint` to `true` for `insert_chunk`; the
-  parity loop fails.
-- **Risks.** A client that decodes `png_base64` from the text instead of the image
-  block breaks; no known consumer does. Older clients that require `2025-03-26` are
-  still served.
-- **Try it.** `claude mcp add rise-dev -- $PWD/bin/rise --agent-stdio --mcp --agent-autonomy=commit $PWD/scenes/Tests/Geometry/shapes.RISEscene` (with `-e RISE_MEDIA_PATH=$PWD/`).
-  Ask it to "render with imageMaxEdge 256". The result fits easily under the output
-  cap, and the server instructions appear in the session.
+  - **Images.** The text block keeps the result JSON, but `png_base64` becomes
+    `"<omitted: see image block>"`.
+  - **Protocol version.** If the client's version is in {`2025-06-18`, `2025-03-26`,
+    `2024-11-05`}, echo it; otherwise answer `2025-06-18`. Batch arrays stay rejected in every
+    version: no known client sends them, and this is a documented deviation from 2025-03-26.
+  - **Instructions.** ≤1,200 B: what RISE is; the edit loop; "pull skills with read_skill";
+    posture; caps; save and job pointers.
+  - **Annotations.**
+    - `readOnlyHint` = `IsReadSafeVerb`, except **false** for `set_render_anchor` and
+      `file_build_plan` (F15).
+    - `destructiveHint` for `remove_chunk(s)`, `revert_to_revision` and `save_scene`.
+    - `idempotentHint` for read verbs only; **not** `save_scene`, because a repeated `copyTo`
+      fails `O_EXCL`.
+    - `openWorldHint:false`.
+  - **Trace.** `RISE_MCP_TRACE=1` logs each `initialize`'s `protocolVersion`, `clientInfo` and
+    `capabilities` to stderr (GlobalLog in the GUI).
+- **Tests.**
+  - `AgentMcpAdapterTest`:
+    - its three `png_base64` checks are retargeted: no base64 run over 64 chars in text;
+    - the echo table (unknown version → `2025-06-18`);
+    - a batch is rejected under each version;
+    - the instructions cap;
+    - the annotation parity loop with the two named exceptions.
+  - `AgentAutonomyPolicyTest` and `AgentLoopbackHttpTest` (tools/list over HTTP).
+- **Red-proof.** Restore the raw text block: the base64 check fails. Set `readOnlyHint:true` on
+  `set_render_anchor`: the parity loop fails.
+- **Risks.** A client decoding base64 from the text (none known).
+- **Try it.** `claude mcp add rise-dev -e RISE_MEDIA_PATH=$PWD/ -- $PWD/bin/rise --agent-stdio
+  --mcp --agent-autonomy=commit $PWD/scenes/Tests/Geometry/shapes.RISEscene`, then "render with
+  imageMaxEdge 256". The result fits under the output cap, and the instructions appear in the
+  session.
 
-### S2 — External sessions start REFINING (staged-build compulsion off for harnesses)
+### S2 — External sessions start REFINING
 
-- **Goal.** Harnesses author from an empty starter without `file_build_plan` (F3).
-  The in-app path is unchanged.
-- **Files and symbols.** `AgentSession`: a `LoadFromFile` overload taking a pinned
-  `AgentSessionMode`, mirroring `WrapJobWithSessionMode` (whose doc is rewritten:
-  product callers now exist). `commandconsole.cpp`: `RunAgentMcpStdio` /
-  `RunAgentHttp` pin `Refining`; raw `--agent-stdio` (JSON-RPC) is unchanged.
-  `RISEViewportBridge.mm` `-startAgentHostedServerWithLabel:` switches to
-  `WrapJobWithSessionMode(…, Refining, External)`.
-- **Behaviour.** In REFINING every `RefuseForPhase_` arm and the build-plan gate are
-  inert (existing semantics). The process gate default stays on for in-app sessions.
-  `StartedEmpty()` still reports the truth.
-- **Tests.** `AgentMcpAdapterTest`: a new block that does **not** opt out of the
-  gate loads `empty_starter` through the headless MCP factory and inserts a
-  `sphere_geometry` that applies. `AgentCliStdioSuiteTest` for the CLI paths.
-  `AgentChunkCrudTest`'s G2 block unchanged (the in-app gate is still armed).
-- **Red-proof.** Drop the pin. The new block's insert is refused with the
-  `file_build_plan` text.
-- **Risks.** External sessions lose the build discipline. That is intended: the
-  harness plans with its own model (and subagents). An optional `prompts` entry in
-  S4 offers the clean-room recipe as guidance, not compulsion.
-- **Try it.** Register S1's `rise-dev` command on a copy of
-  `scenes/Templates/empty_starter.RISEscene`. In Claude Code: "add a red sphere on a
-  ground plane and render it". It lands first try, with no `file_build_plan`.
+- **Goal.** Harnesses can author from an empty starter without `file_build_plan` (F3); in-app
+  is unchanged.
+- **Files/symbols.**
+  - `AgentSession`: a `LoadFromFile` overload with a pinned `AgentSessionMode`, mirroring
+    `WrapJobWithSessionMode`, whose doc is rewritten because product callers now exist.
+  - `commandconsole.cpp`: `RunAgentMcpStdio` and `RunAgentHttp` pin `Refining`; raw
+    `--agent-stdio` is unchanged.
+  - `-startAgentHostedServerWithLabel:` uses `WrapJobWithSessionMode(…, Refining, External)`.
+- **Behaviour.** In REFINING every `RefuseForPhase_` arm and the plan gate are inert. The process
+  gate default stays on for in-app sessions.
+- **Tests.**
+  - `AgentMcpAdapterTest`: a block that does **not** opt out of the gate loads `empty_starter`
+    via the headless factory and lands a `sphere_geometry`.
+  - `AgentCliStdioSuiteTest`.
+  - `AgentChunkCrudTest`'s G2 block, unchanged.
+- **Red-proof.** Drop the pin: the insert is refused with the `file_build_plan` text.
+- **Risks.** Harnesses lose build discipline. This is intended; S5's prompt offers the recipe as
+  guidance.
+- **Try it.** Point `rise-dev` at a copy of `empty_starter` and ask for "a red sphere on a ground
+  plane, rendered". It lands first try.
 
-### S3 — `tools/list` diet: advertised ⇔ routable, description budget, sectioned guides
+### S3 — `tools/list` diet: advertised ⇔ routable, budgeted descriptions
 
-- **Goal.** Cut 173.8 KB to **≤ 48,000 B** for `GuiFull` and `Headless` (≈12k tokens,
-  −72%), including the tools S8 and S9 add later. In-app is untouched (F6).
-- **Files and symbols.** `AgentMcpAdapter.cpp`: `IsKnownToolName` →
-  `IsRoutableTool(name, McpSessionClass, const AgentSession*)`, used by both
-  `BuildToolsList` and the `tools/call` unknown-name check; per-tool description
-  rewrites; render's schema props. `AgentSession::ReadSkill(name, section)`
-  (additive; `section` matches a `##` heading slug) plus a `tool:` namespace served
-  from a new `skills/tools/<verb>.md` directory (sibling of `SkillsRoot()`).
-  `AgentRpc.cpp`: the `read_skill` param.
-- **Visibility rules.**
-  - **Provider verbs** (F17): hidden without a completer/image generator, so always
-    in the external classes (−23.7 KB).
-  - **Staged-protocol verbs** `file_build_plan`, `finish_element`, `reopen_element`,
-    `place_element`: hidden in external classes (−12.7 KB).
-  - **`compare_to_reference`**: hidden unless references are registered (−8.4 KB).
-  - **Proposals.** `resolve_proposal` hidden in every external class;
-    `list_proposals` shown only in `GuiReview`.
-  - **Async preview family** (`render_status`/`render_wait`/`render_cancel` and
-    render's `async` property): hidden in external classes; S9's jobs cover long
-    renders.
-  - **Kept:** `set_render_anchor` (generic, F15) and all `sim_*`.
-- **Budget rules.** Description ≤ 600 chars; each property description ≤ 200
-  chars; at most three named exceptions, each with a comment giving the measured
-  reason. Descriptions keep the *error-preventing* gotchas tests pin today (paired
-  width/height, the `baseHeadVersion` conflict protocol). Explanatory prose moves
-  to `skills/tools/<verb>.md`; each description ends "More:
-  read_skill{name:"tool:<verb>"}". The in-app skill index scans `skills/agent/`
-  only, so in-app prompts do not change.
-- **Tests.** `AgentMcpAdapterTest`: a byte gate per class; per-tool caps; every
-  advertised tool routes and every hidden one answers -32601; the existing gotcha
-  spot checks are retargeted, not deleted. `AgentAutonomyPolicyTest`: note counts
-  under Read/Propose recomputed. `AgentSkillsTest`: `section`, the `tool:`
-  namespace, traversal rejection for `tool:../x`. `AbiAndCodeInvariantsTest`: the
-  verb-parity scan for the new routing function.
-- **Red-proof.** Re-add `light_scene` to `Headless`: the routable-parity check and
-  the byte gate fail. Pad render's `zoom` description to 400 chars: the
-  per-property cap fails.
-- **Risks.** The pull-rate finding (§2) means moved prose is effectively gone for
-  most models. Mitigations: refusal messages already name the fix; S12's
-  before/after error rate on the owner's test prompts; anything that causes a
-  repeat error moves back into the description.
-- **Measured target** (the commit records actuals): baseline 173,804 → after hiding
-  124,041 (38 tools) → mechanical 600/200 cap ≈55,200 → **hand-edited ≤48,000
-  including the S8/S9 tools**.
-- **Try it.** In Claude Code, `/mcp` shows rise with ~40 tools. In a fresh session,
-  `/context` shows MCP tools at about a quarter of before.
+- **Goal.** Re-baselined per class (F1):
+  - Headless/GuiFull go from 168,695 → **≤52,000 B**, *including* S1's annotations and the six
+    tools S10/S11 add.
+  - GuiReview goes from 175,834 → **≤30,000 B**.
+  - In-app is untouched (F6).
+- **Files/symbols.**
+  - `AgentMcpAdapter.cpp`: `IsKnownToolName` → `IsRoutableTool(name, McpSessionClass, const
+    AgentSession*)`, used by both `BuildToolsList` and the `tools/call` check. Descriptions and
+    render's schema are rewritten.
+  - `AgentSession::ReadSkill`: a `tool:` namespace served from a new `skills/tools/<verb>.md`
+    (a sibling of the skills root).
+- **Visibility.**
+  - Provider verbs (F17): hidden without a completer, i.e. in every external class.
+  - Staged-protocol verbs (`file_build_plan`, `finish_element`, `reopen_element`,
+    `place_element`): hidden in external classes.
+  - `compare_to_reference`: hidden unless references are registered (decided §6.5).
+  - `resolve_proposal`: hidden in every external class. Without this, an Owner+Commit `GuiFull`
+    session could approve other harnesses' proposals, hence S3 → S9.
+  - `list_proposals`: only in `GuiReview`.
+  - The async preview family (`render_status`/`render_wait`/`render_cancel`, render's `async`):
+    hidden in external classes.
+  - `sim_bake`: hidden in external classes until S7.
+  - **GuiReview** also hides every verb outside `IsReadSafeVerb ∪ IsProposeSafeVerb`, since the
+    dispatcher refuses them under Propose and the External branches in `AgentSession.cpp`
+    refuse composite rewrites anyway. That covers scaffolds, `collapse_to_instances`,
+    `vary_material`, `fix_blend_scale`, `add_wear`, `add_wetness`, `make_fabric`, `add_fuzz`,
+    `revert_to_revision`, and the `sim_*` mutators.
+  - Kept everywhere it routes: `set_render_anchor` and the read `sim_*` verbs.
+- **Budget rules.**
+  - Description ≤400 chars and each property description ≤120 chars.
+  - One named exception: render's `mode`, because `DescribeViewModes` generates it and
+    `AgentViewModeRenderTest` requires every mode name.
+  - Error-preventing gotchas stay in the description. Explanatory prose moves to
+    `skills/tools/`, with the pointer "More: read_skill{name:"tool:<verb>"}".
+- **Measured** (the commit records actuals):
 
-### S4 — Resources and prompts
+  | Class | Baseline | After hiding | 400/120 cap | + annotations ≈115 B/tool, + six new tools ≈900 B |
+  |---|---|---|---|---|
+  | Commit classes | 168,695 | 118,733 (37 tools) | 42,182 | ≈52.5K → hand-edit to ≤52,000 |
+  | Review | 175,834 | 70,843 (22 tools) | — | ≤30,000 |
+- **Tests.**
+  - `AgentMcpAdapterTest`:
+    - a byte gate per class;
+    - per-tool caps;
+    - advertised ⇔ routable (hidden tools answer -32601);
+    - gotcha spot checks retargeted.
+  - `AgentAutonomyPolicyTest`: note counts recomputed.
+  - `AgentViewModeRenderTest`.
+  - `AgentGeometryVerbsSuiteTest`, `AgentMaterialVerbsSuiteTest`, `AgentRevertRevisionTest`:
+    their tools/list assertions.
+  - `AgentLoopbackHttpTest`.
+  - `AgentSkillsTest`: the `tool:` namespace and traversal rejection.
+  - `AbiAndCodeInvariantsTest`: verb parity.
+- **Red-proof.** Re-add `light_scene` to `Headless`: routable parity and the byte gate fail. Pad
+  a property past 120: the cap fails.
+- **Risks.** Moved prose is effectively gone (§2). Refusals name the fix; S14 measures error
+  rates; anything that causes repeat errors moves back.
+- **Try it.** Claude Code `/mcp` lists about 37 tools. `/context` may not show them, because
+  Claude Code can defer MCP tools behind tool search; compare the byte gate's printed table
+  instead.
 
-- **Goal.** Skills and tool guides become attachable context in harnesses that
-  support resources, without making them the only path.
-- **Files and symbols.** `AgentMcpAdapter.cpp`: `resources/list`,
-  `resources/read`, `prompts/list` and `prompts/get` arms; capabilities become
-  `{tools:{}, resources:{}, prompts:{}}` (no subscribe or listChanged in v1). Data
-  comes from the `AgentSession::ReadSkill` index.
+### S4 — Output-size fitness (before any harness is told to use RISE seriously)
+
+- **Goal.** Keep every routine result under the clients' output caps, roughly 12k tokens
+  (F5, F14).
+- **Files/symbols.**
+  - `AgentRpc.cpp` and `AgentSession::ReadDocument`: new `read_document{outline?, chunks?:[name],
+    kinds?:[keyword]}`. The outline is `{keyword, name, bytes}` per chunk; `headVersion` is
+    always present.
+  - `AgentSession::ReadSkill(name, section)`: `section` is a `##` heading slug.
+  - `SkillsRoot` gets an executable-relative fallback (`<exe>/../Resources/skills/agent/` in the
+    bundle, `<exe>/../skills/agent/` for `bin/rise`) **before** `./`. `rise mcp` sets
+    `RISE_SKILLS_PATH` from it the way `RISEApp.swift` does, so a repo the harness runs in can't
+    plant skills.
 - **Behaviour.**
-  - **Resources:** `rise://skills/<name>` (text/markdown), `rise://tools/<verb>`,
-    and `rise://scene/document` (current CST text, the same bytes as
-    `read_document`; headVersion stays tool-only because edits need it).
-  - **Prompts:** `rise_build_scene{description}` expands to a short message naming
-    skills to pull and the clean-room recipe (build each element in a fresh
-    subagent at local frame, base at origin, `<element>_` prefixes; doc 79 §2.1).
-    `rise_review_render{}` is a critique-then-fix loop over `render{imageMaxEdge}`
-    and `read_viewport`.
-  - **Fallback.** `read_skill` stays the guaranteed path, because not every harness
-    lets the *model* read resources.
-- **Tests.** `AgentMcpAdapterTest`: list and read every skill; unknown URI →
-  -32602; traversal URI (`rise://skills/..%2Fx`) rejected; prompt arguments
-  validated. `AgentSkillsTest`: resources/list equals the read_skill index.
-- **Red-proof.** Bypass `IsSafeSkillName` in the resource arm; the traversal case
-  fails.
-- **Risks.** Low. If a harness auto-attaches every resource, that is a context bomb.
-  None of the three do this, and S10 checks.
-- **Try it.** Claude Code: type `@rise:` to attach `skills/lighting-recipes`, or run
-  `/mcp__rise__rise_build_scene "a lighthouse at dusk"`.
+  - In the non-`InProcess` classes, a bare `read_document` over 48 KB returns the outline, a
+    `truncated:true` flag and how to page.
+  - A whole-skill read over 40 KB returns the skill's section index.
+  - `InProcess` behaviour is unchanged.
+- **Tests.**
+  - `AgentReadValidateTest`: outline, chunks and kinds; `sombrero` stays under the cap; byte-equal
+    reassembly.
+  - `AgentSkillsTest`: sections, the size guard, and root order (a planted `./skills/agent` is
+    ignored when the exe-relative root exists).
+  - `AgentMcpAdapterTest`: schemas and the byte gate.
+- **Red-proof.** Remove the size guard: the `sombrero` read exceeds the cap assertion.
+- **Risks.** Harnesses that ignore `truncated`. The outline text says how to page.
+- **Try it.** Open `scenes/FeatureBased/Parser/sombrero.RISEscene` and ask "what's in this
+  scene?". It answers from the outline and then pages.
 
-### S5 — HTTP transport fitness and per-client sessions
+### S5 — Resources and prompts
 
-- **Goal.** Make the loopback server compliant with Streamable HTTP, give each
-  connecting client its own session (and attribution label), and bound
-  long-blocking calls.
-- **Files and symbols.**
-  - `AgentLoopbackHttpServer.h/.cpp`:
-    - a new `IMcpSessionHost` interface, with
-      `CreateAdapter(clientName) → unique_ptr<AgentMcpAdapter>` and `OnSessionClosed`;
-    - a session map in place of the single borrowed `mAdapter`. The single-adapter
-      constructor is kept for headless `--agent-http`, which stays sessionless.
-  - `IsMutatingMcpToolCall` / `CheckAndConsumeMutatingRateLimit`: the limit becomes
-    per session class.
-  - `AgentRpc.cpp`: when the adapter is MCP-classed, the `render_wait` / `sim_wait`
-    clamp becomes 25 s.
+- **Goal.** Skills and tool guides become attachable context; `read_skill` stays the guaranteed
+  path.
+- **Files/symbols.** `AgentMcpAdapter.cpp`: `resources/list`, `resources/read`, `prompts/list`
+  and `prompts/get` arms. Capabilities become `{tools, resources, prompts}`, with no subscribe or
+  listChanged.
 - **Behaviour.**
-  - Notifications return **202, no body**.
-  - `initialize` responses carry a CSPRNG `Mcp-Session-Id`. A later request without
-    it → 400; an unknown or expired id → 404 (the spec has the client
-    re-initialize); `DELETE` closes the session; cap 4, LRU-evicted, 30-minute idle
-    expiry.
-  - An `MCP-Protocol-Version` header naming an unsupported version → 400; absent
-    falls back to the negotiated version.
-  - GET stays 405 (no SSE stream in v1). No `OPTIONS` or CORS.
-  - **The serial loop and `Connection: close` are kept.** Loopback connect cost is
-    negligible, and serialization is what keeps the single-threaded
-    adapter/session contract true across sessions. What actually breaks is a long
-    synchronous call starving everyone else. That is bounded by the preview caps
-    (F13), the 25 s waits and S9's jobs.
-- **Concurrency with GUI edits.** Unchanged in kind: every mutation takes
-  `SceneEditController::mMutex` through `ApplyAgent*`; an open gesture transaction
-  refuses with `retriable:true`; `baseHeadVersion` conflicts force a rebase.
-- **Tests.** `AgentLoopbackHttpTest`: 202 on notifications; the session-id
-  lifecycle (missing → 400, unknown → 404, DELETE, cap and eviction); a
-  protocol-version header mismatch → 400; no `Access-Control-*` header on any
-  response, including 401/403; two sessions stage proposals under distinct labels.
-  `AgentRenderAsyncTest`: the 25 s clamp.
-- **Red-proof.** Revert the notification path to the old `{}` 200; the 202 assertion
-  fails. Share one adapter across ids; the distinct-label assertion fails.
-- **Risks.** SDK clients that mishandle the 404 re-init (the `rise mcp` proxy, S6,
-  hides this). Eviction under four or more harnesses (logged; acceptable).
-- **Try it.** `curl -i -X POST` a notification and see 202. Run two Claude Code
-  sessions against one GUI; proposals show two different labels.
+  - Resources:
+    - `rise://skills/<name>[#section]`;
+    - `rise://tools/<verb>`;
+    - `rise://scene/document`, the outline when over 48 KB, as in S4.
+  - Prompts:
+    - `rise_build_scene{description}` gives the clean-room recipe for harness subagents: local
+      frame, base at origin, `<element>_` prefixes (doc 79 §2.1).
+    - `rise_review_render{}`.
+- **Tests.**
+  - `AgentMcpAdapterTest`: list and read every skill; an unknown URI gives -32602; a traversal
+    URI is rejected; prompt arguments are validated.
+  - `AgentSkillsTest`: resources equal the `read_skill` index.
+- **Red-proof.** Bypass `IsSafeSkillName`: the traversal case fails.
+- **Risks.** A harness that auto-attaches every resource. S12 checks this.
+- **Try it.** In Claude Code, `@rise:` attaches `skills/lighting-recipes`, and
+  `/mcp__rise__rise_build_scene "a lighthouse"` runs the prompt.
 
-### S6 — One-line connect: app-level endpoint, discovery record, `rise mcp`
+### S6 — HTTP transport fitness and per-client sessions
 
-- **Goal.** `claude mcp add rise -- /Applications/RISE-GUI.app/Contents/MacOS/rise mcp`
-  just works, before or after RISE is opened, and across scene switches.
-- **Files and symbols.**
-  - **New `src/Library/Agent/AgentHarnessEndpoint.{h,cpp}`.** It owns the
-    `AgentLoopbackHttpServer`, implements `IMcpSessionHost`, and gets
-    `(Job, controller)` from a host callback per session creation. Scene close calls
-    `DetachScene()`, which drains any in-flight `HandleLine` under an endpoint lock
-    and drops all sessions; clients then get 404, then re-initialize. With no scene
-    open, `initialize` works and tools return "no scene is open in RISE".
-  - **New `AgentDiscoveryRecord.{h,cpp}`.** It writes
-    `~/Library/Application Support/RISE/harness/<pid>.json` (0600, dir 0700,
-    temp+rename) with `{version, pid, startStamp, port, token, mode, scene,
-    appVersion}`, and holds `<pid>.lock` through `AdvisoryFileLock`. It rewrites the
-    record on scene switch, removes it on stop, and readers drop stale records
-    (lock free, or pid/`ProcessStartStamp` mismatch).
-  - **New `AgentMcpStdioProxy.{h,cpp}`**, called from `commandconsole.cpp` when
-    `argv[1]=="mcp"`. It is checked before the scene-positional parse, with the same
-    stdout hygiene as `--agent-stdio`.
-  - **GUI.** The `RISEViewportBridge.mm` hosted-server block moves to app scope (a
-    new `RISEHarnessEndpointBridge.mm`). `ChatViewModel.swift`'s
-    `startExternalHosting` / `stopExternalHosting` become a persistent
-    `harnessAccess` setting (Off / Review / Full, in UserDefaults; Full arrives in S7).
-  - **Bundle.** Embed the `rise` target in `Contents/MacOS` (a copy phase like
-    "Embed rise-sim worker", plus a codesign line in `create_macos_release.sh`).
+- **Goal.** Streamable-HTTP compliance, a session (and label) per client, and bounded blocking.
+- **Files/symbols.**
+  - `AgentLoopbackHttpServer`: new `IMcpSessionHost` (`CreateAdapter(clientName)`,
+    `OnSessionClosed`) and a session map. The single-adapter constructor stays for headless
+    `--agent-http`, which remains sessionless.
+  - `IsMutatingMcpToolCall` becomes `!IsReadSafeVerb(name)` (exported from `AgentRpc.cpp`), so
+    the hand list dies, and `CheckAndConsumeMutatingRateLimit` limits per class.
+  - The wait clamps in `render_wait` (`AgentRpc.cpp`) and `sim_wait` (`AgentSimulation.cpp`)
+    read the class.
+- **Behaviour.**
+  - Notifications return 202 with no body.
+  - `initialize` returns a CSPRNG `Mcp-Session-Id`:
+    - missing on a later request → 400;
+    - unknown or expired → 404;
+    - `DELETE` closes the session;
+    - cap of 4 sessions, LRU, 30-minute idle expiry.
+  - An unsupported `MCP-Protocol-Version` → 400.
+  - GET returns 405. There is no OPTIONS or CORS.
+  - The client label is `harness:<name>#k`, where `name` is `clientInfo.name` reduced to
+    `[A-Za-z0-9._-]` and capped at 32 chars.
+  - **The serial loop and `Connection: close` are kept**, because serialization is what keeps
+    the single-threaded adapter contract. To make starvation bounded, HTTP waits clamp to
+    **5 s**, which makes them poll-only. Two harnesses waiting back to back therefore cost
+    ≤10 s, far below 60 s ceilings. Stdio keeps 25 s.
+  - Concurrency with GUI edits is unchanged: `mMutex` inside `ApplyAgent*`, a retriable refusal
+    during an open gesture, and `baseHeadVersion` CAS.
+- **Tests.**
+  - `AgentLoopbackHttpTest`:
+    - 202 for notifications;
+    - session lifecycle and eviction;
+    - a version-header mismatch;
+    - no `Access-Control-*` header on any response;
+    - label sanitization;
+    - distinct proposal labels for two sessions;
+    - `sim_param_set` and `sim_live_start` are now rate-limited.
+  - `AgentRenderAsyncTest`: the class clamps.
+- **Red-proof.** Revert to the old notification `{}` response: the 202 check fails. Restore the
+  hand list: the `sim_param_set` limit check fails.
+- **Risks.** SDK clients that mishandle 404 re-init (the S8 proxy hides it).
+- **Try it.** `curl -i` a notification and get 202. Two Claude Code sessions stage under two
+  labels.
+
+### S7 — `ProjectRootJail` and output-path containment (before full control)
+
+- **Goal.** Close F18 so that no Commit-class session can write outside the root (§3.4), and
+  provide the jail that S10/S11 use.
+- **Files/symbols.**
+  - New `src/Library/Agent/ProjectRootJail.{h,cpp}`: `Open(root)`, `OpenForCreate(rel, exts) →
+    (dirfd, leaf)`, `OpenOwnForReplace(rel)`, `MkdirsUnder(rel)`. It walks with
+    `openat(O_NOFOLLOW|O_DIRECTORY)` and fstat-verifies the device.
+  - `ParameterDescriptor` (`ChunkDescriptor.h`) gains an `outputPath` flag, set in
+    `ChunkParserRegistry.cpp` on `pattern`, `output_prefix`, `checkpoint_prefix` and every
+    simulation chunk's `cache`.
+  - New `AgentSession::CheckOutputPathDelta_` is called from the common commit funnel and from
+    `StageProposal`.
+  - `AgentMcpAdapter.cpp`: `sim_bake` visible again for Headless and GuiFull.
+- **Behaviour.** As in §3.4. The refusal text names the parameter and the rule. `InProcess` is
+  unaffected.
+- **Tests.**
+  - New `ProjectRootJailTest`: absolute paths, `..`, an intermediate symlink, a final symlink, a
+    symlink swapped after `Open`, a bad extension, and an existing file are all refused.
+  - `AgentChunkCrudTest`: an insert with `cache /tmp/x`, a patch of `pattern` to an absolute
+    path, and an `output_prefix` with `..` are refused in a Headless-class session, while a
+    user-authored absolute `cache` stays editable.
+  - `AgentRevertRevisionTest`: reverting to a revision whose output path changed is checked.
+  - `AbiAndCodeInvariantsTest`: every `Filename` descriptor whose description says
+    "output"/"prefix" carries the flag (a drift tripwire).
+- **Red-proof.** Skip the funnel check for `insert_chunks`: the batch case writes `cache /tmp/x`
+  and fails. Replace the per-component walk with `realpath`-then-check: the swapped-symlink case
+  escapes.
+- **Risks.** Output-path params added later without the flag (the tripwire). Composite verbs
+  that build output chunks (none known today).
+- **Try it.** Headless: ask the harness to "add a fluid sim caching to /tmp/evil". It is refused
+  with the rule.
+
+### S8 — One-line connect: app-level endpoint, discovery record, `rise mcp`
+
+- **Goal.** `claude mcp add rise -- /Applications/RISE-GUI.app/Contents/MacOS/rise mcp` works
+  before or after RISE opens, and across scene switches.
+- **Files/symbols.**
+  - New `AgentHarnessEndpoint.{h,cpp}`. It owns the server, implements `IMcpSessionHost`, and
+    **never calls back to the main thread**: main *pushes* a scene snapshot `{job, controller,
+    scenePath, generation}` on open (`AttachScene`).
+    - `DetachScene()` sets `detaching`, cancels in-flight agent renders, and waits on the
+      endpoint lock for the in-flight call. That wait is bounded by the 5 s clamp and the
+      preview caps.
+    - Sessions are then dropped and clients get 404. With no scene, tools return "no scene is
+      open in RISE".
+  - New `AgentDiscoveryRecord.{h,cpp}` writes `~/Library/Application
+    Support/RISE/harness/<pid>.json` (0600 file, 0700 dir, temp+rename) containing `{version,
+    pid, startStamp, port, token, mode, scene, appVersion}`. It is rewritten on scene switch and
+    removed on stop. Readers trust it only when `ProcessAlive(pid, startStamp)` holds, and
+    delete it otherwise; there is no lock file.
+  - New `AgentMcpStdioProxy.{h,cpp}` runs when `argv[1]=="mcp"`, checked before the scene
+    positional.
+  - GUI: a new app-scope `RISEHarnessEndpointBridge.mm` replaces the per-scene block in
+    `RISEViewportBridge.mm`. `ChatViewModel.swift`'s start/stop hosting become the persisted
+    `harnessAccess` setting (Off/Review/Full; persistence decided in §6.1).
+  - Bundle: `rise` is embedded in `Contents/MacOS` (decided §6.4) via a copy phase and a
+    codesign line.
 - **Proxy behaviour.**
-  - **Target selection.** One live record → attach. Several → `--pid N` or
-    `--scene <substring>`, else the most recently started (stderr note). None →
-    **waiting mode**: answer `initialize` locally (instructions say "waiting for a
-    RISE window"), serve `tools/list` from a null-session `GuiFull` adapter, and on
-    each `tools/call` re-resolve, attach, re-initialize and forward; if still
-    nothing, return isError "No RISE window accepts harness connections. Open
-    RISE, then Settings → Harness access."
-  - **Transparent recovery.** On connection refused, 401 or 404, re-read the
-    record, replay the cached `initialize`, and retry once.
-  - **Tool-set changes.** When attaching changes the tool set (for example a Review
-    posture), emit `notifications/tools/list_changed`, advertising
-    `tools.listChanged:true`.
-  - **Headless fallback.** `rise mcp --scene <file>` (or
-    `--new <file> [--root <dir>]`) runs in-process. `initialize` answers immediately
-    and the scene loads lazily on the first call, because Codex's
-    `startup_timeout_sec` defaults to 10 s.
-- **Port and token.** Token: per app launch (not per toggle or scene);
-  "Regenerate" in Settings rotates it. Port: automatic, sticky for the app's
-  lifetime, or fixed from Settings. Auto-start: when `harnessAccess != Off` the
-  endpoint starts at app launch (default Off). The proxy makes rotation invisible;
-  direct-HTTP users re-copy.
-- **Tests.** New `AgentHarnessEndpointTest`: record mode bits; stale-record
-  rejection (dead pid, mismatched stamp, unheld lock); DetachScene drains a blocked
-  call; no-scene responses; the proxy against an in-process endpoint over a
-  socketpair (attach, waiting → attach, 404 replay, `list_changed`, `--scene` lazy
-  load). `AgentCliStdioSuiteTest`: the `mcp` subcommand parse. `BuildParityTest`
-  for the new files.
-- **Red-proof.** Skip the start-stamp check; the recycled-pid fixture attaches to a
-  wrong record and fails. Remove the replay; the 404 case surfaces an error.
-- **Risks.** Scene-switch races (endpoint-thread vs main-thread teardown order):
-  review it like 5c's two-dispatcher argument and write the argument into the file
-  header. The bundle grows by about 43 MB. macOS may prompt on the embedded
-  binary's first terminal run (it is signed with the app).
-- **Try it.** With RISE closed, `claude mcp add -s user rise -- …/rise mcp` then
-  `claude`. "What's in my scene?" returns a "no RISE window" error. Open a scene and
-  set Settings → Harness access: Review. Ask again without restarting Claude Code.
-  It works. Switch scenes and ask again; it is still connected.
+  - **Target.** One live record → attach. Several → `--pid`/`--scene <substr>`, else the newest
+    (with a stderr note). None → **waiting mode**: answer `initialize` locally, serve
+    `tools/list` from a null-session `GuiFull` adapter, and re-resolve on each call. If still
+    nothing, return isError: "Open RISE, then Settings → Harness access."
+  - **Safe recovery.** On connection refused, 401 or 404, re-read the record and replay only
+    `initialize`.
+    - A **read-safe** call is retried once.
+    - A **mutating** call is never replayed. It returns isError: "the RISE session was reset
+      (scene <name>); call read_document before editing".
+    - A mutating call whose response was lost mid-flight returns "outcome unknown; call
+      read_document".
+    - The proxy tracks `(pid, startStamp, scenePath, sessionId)`, so a scene switch or a new
+      instance always counts as a reset.
+  - **Tool-set changes.** When attaching changes the tool set, the proxy sends
+    `notifications/tools/list_changed` (it advertises `listChanged`).
+  - **Headless.** `rise mcp --scene <file>` or `--new <file> [--root <dir>]` runs in-process.
+    `initialize` answers at once, and the scene loads lazily, because Codex's startup timeout
+    is about 10 s (verify).
+- **Port and token.**
+  - The token lives for one app launch. "Regenerate" rotates it but doesn't stop the proxy;
+    **Off** is the revoke (§3.5).
+  - The port is automatic and sticky per launch, or fixed in Settings.
+  - When access is not Off, the endpoint auto-starts at launch (default Off).
+- **Tests.**
+  - New `AgentHarnessEndpointTest`:
+    - record mode bits;
+    - stale-record rejection (dead pid, mismatched stamp);
+    - `DetachScene` drains a blocked call without the main thread's help;
+    - no-scene responses;
+    - the proxy over a socketpair: attach, waiting → attach, read-safe replay, a mutating call
+      after reattach returns the reset error and does **not** apply, the lost-response case,
+      `list_changed`, and the lazy `--scene` load.
+  - `AgentCliStdioSuiteTest`: the `mcp` parse.
+  - `BuildParityTest`.
+- **Red-proof.**
+  - Replay mutating calls: the after-switch insert lands in the new scene and fails the check.
+  - Drop the stamp check: the recycled-pid fixture attaches wrongly.
+- **Risks.** Teardown ordering is argued in the endpoint header, as 5c did. The bundle grows
+  ≈43 MB.
+- **Try it.** With RISE closed, `claude mcp add -s user rise -- …/rise mcp`, then "what's in my
+  scene?" returns a "no RISE window" error. Open a scene and set Harness access to Review; ask
+  again without restarting. Switch scenes and ask "add a cube": you get the reset error, then it
+  proceeds after reading the document.
 
-### S7 — GUI full control: trusted local harness, visible and revocable
+### S9 — GUI full control: trusted local harness, visible and revocable
 
-- **Goal.** A user-granted Commit posture for GUI-attached harnesses. Edits land
-  through shared undo, are visible as they happen, and stop at one click.
-- **Files and symbols.**
-  - `AgentHarnessEndpoint`'s `GuiFull` factory: `WrapJobWithSessionMode(job,
-    Refining, Owner)` + `AttachController` + label `harness:<clientInfo.name>#k` +
-    private image cache + adapter at `AgentAutonomy::Commit` / `GuiFull`.
-  - `AgentSession::SetActivityLabel`; after any committed mutation (`applied:true`
-    from `ApplyAgent*` or a whole-document swap) the session records one entry.
-  - `SceneEditController::RecordAgentActivity` / `ListAgentActivity(sinceSeq)`: a
-    256-entry ring `{seq, label, verb, summary, headRevision, timeMs}` behind its
-    own **leaf** mutex, never `mMutex` (the `66ccab3c0` lesson: a GUI poll wedged
-    on a render-held lock). Harness edits get the undo label prefix "Harness: ".
-  - `ChatPanel.swift`: Settings → Harness access gets three choices; Full shows a
-    one-time confirmation sheet stating the §3.4 expansion; a top-bar pill reads
-    "Claude Code · full control · Revoke"; a "Harness activity" list is polled at
-    the proposals cadence.
+- **Goal.** A user-granted Commit posture that lands through shared undo, is visible live, and
+  stops in one click.
+- **Files/symbols.**
+  - The `AgentHarnessEndpoint` `GuiFull` factory: `WrapJobWithSessionMode(job, Refining,
+    Owner)`, `AttachController`, `SetSessionLabel(label)`, a private image cache, and an adapter
+    at Commit/`GuiFull`.
+  - **Label plumbing.** `SceneEditController::ApplyAgentParamEdit`, `ApplyAgentInsertChunk`,
+    `ApplyAgentRemoveChunk(s)`, `ApplyAgentEditBatch` and `ApplyAgentReplaceGeometry` gain a
+    trailing `const String& label = ""`, and `AgentSession` passes its session label.
+  - `SimulationBakeManager`'s bake request gains a requester label (set from the session
+    label), so Revoke can stop harness-started bakes.
+  - The controller records activity **at that commit point** (so `sim_param_set` and every
+    composite are covered), via `RecordAgentActivity` / `ListAgentActivity(sinceSeq)`. It is a
+    256-entry ring `{seq, label, verb, summary, headRevision, timeMs}` behind a **leaf** mutex,
+    never `mMutex` (the `66ccab3c0` lesson). The undo label is prefixed "Harness: ".
+  - `ChatPanel.swift`:
+    - Harness access offers Off/Review/Full.
+    - Full shows a one-time confirmation of §3.4.
+    - A pill reads "Claude Code · full control · Revoke".
+    - A "Harness activity" list polls at the proposals cadence.
 - **Behaviour.**
-  - **Differences from External/Propose:** commits instead of stages; S8/S9 verbs
-    visible; rate limit 600/min. Everything in §3.2's "retained" list still holds.
-  - **Revoke.** Revoke = Off: drain, drop sessions, delete the record. Full → Review
-    rebuilds sessions at Propose, and clients re-initialize transparently through
-    the proxy.
-  - **Undo.** Cmd-Z undoes harness edits like any other. The harness backs out with
-    `revert_to_revision`.
-  - **Viewport parity.** The controller kicks the interactive render on every
-    commit (existing `ApplyAgent*` contract), so the user watches edits land.
-    `read_viewport` returns exactly the user's pane. `render` results gain
-    `camera` (the active camera name) and `viewportCamera` (the camera the user's
-    focused pane shows), so a harness can tell when its preview and the user's
-    view diverge.
-  - **Gate item.** Audit every read-safe verb that can run on the endpoint thread
-    for unparked Job reads while the main thread re-derives. The candidates are
-    `scene_inventory`, `query_object_at` and `validate` (head form). Write the
-    verdict per verb into the endpoint header; do not assume.
-- **Tests.** `AgentLiveCommitTest`: a `GuiFull`-shaped session over a live
-  controller commits; the undo label carries the prefix; the activity entry is
-  recorded; `ListAgentActivity` returns while a hook-blocked render holds `mMutex`
-  (like the proposals-poll regression test). `AgentMcpAdapterTest`: `GuiFull`
-  visibility. `AgentViewportReadTest`: the `viewportCamera` field.
-- **Red-proof.** Take `mMutex` in `ListAgentActivity`; the render-held poll times
-  out. Construct `GuiFull` at Propose; the commit assertion fails.
-- **Risks.** Two agents (in-app plus harness) editing concurrently: handled by CAS,
-  visible in the feed. The pill can be missed: the first commit of each session
-  also posts a transient banner.
-- **Try it.** Settings → Harness access: Full control. In Claude Code: "make the
-  sphere gold". The viewport updates, the activity list shows
-  `harness:claude-code#1 propose_patch …`, and Cmd-Z reverts it. Click Revoke; the
-  next call says the endpoint is off.
+  - **Versus Review:** commits instead of staging; the S10/S11 tools and `sim_bake` are visible;
+    the rate limit is 600/min. §3.2's retained list holds.
+  - **Revoke (Off).** Drain, drop sessions, delete the record, **cancel queued and running S11
+    jobs started by harness sessions, and stop harness-started bakes** (`SimulationBakeManager`
+    records the requesting label).
+  - **Full → Review.** Rebuilds sessions at Propose; clients get the S8 reset error on their next
+    mutation.
+  - **Undo.** Cmd-Z undoes harness edits.
+  - **Viewport parity.** Commits kick the interactive render (existing contract).
+    `read_viewport` returns the user's pane. `render` results gain `camera` and
+    `viewportCamera`.
+  - **Gate item.** Audit the read-safe verbs that run on the endpoint thread (`scene_inventory`,
+    `query_object_at`, head-form `validate`) for unparked Job reads during a main-thread
+    re-derive, and write the per-verb verdict into the endpoint header.
+- **Tests.**
+  - `AgentLiveCommitTest`:
+    - a `GuiFull` session commits;
+    - the label reaches the undo label and the activity entry, including for `sim_param_set`;
+    - `ListAgentActivity` returns while a hook-blocked render holds `mMutex`.
+  - `AgentMcpAdapterTest`: `GuiFull` visibility; `resolve_proposal` is unroutable.
+  - `SimulationBakeManagerTest`: revoke stops a labelled bake.
+  - `AgentViewportReadTest`: `viewportCamera`.
+- **Red-proof.** Take `mMutex` in `ListAgentActivity`: the poll times out. Route
+  `resolve_proposal` for `GuiFull`: the unroutable check fails.
+- **Risks.** Two agents editing concurrently (CAS, visible in the feed). A missed pill (the first
+  commit also posts a banner).
+- **Try it.** Set Full control, then "make the sphere gold". The viewport updates, the activity
+  shows `harness:claude-code#1 propose_patch`, and Cmd-Z reverts it. Start a render job, click
+  Revoke, and the job shows cancelled.
 
-### S8 — `ProjectRootJail` (write half) and scene lifecycle verbs
+### S10 — Scene lifecycle verbs: `save_scene`, `new_scene`
 
-- **Goal.** Save and create scenes safely from any class that may write.
-- **Files and symbols.** New `src/Library/Agent/ProjectRootJail.{h,cpp}`:
-  `Open(root)`, `OpenForCreate(rel, exts, noOverwrite) → (dirfd, leaf)`,
-  `OpenOwnForReplace(rel)`, `MkdirsUnder(rel)`; walks per component with
-  `openat(O_NOFOLLOW|O_DIRECTORY)`, fstat-verifies the device, refuses absolute
-  paths, `..` and symlinks. `SaveEngine`: a `(dirfd, leaf)` write overload (openat
-  temp + `renameat`, TOCTOU-safe). `AgentSession::SaveScene` / `NewScene`;
-  `AgentRpc.cpp` `save_scene` / `new_scene` (Headless only); `AgentMcpAdapter.cpp`
-  schemas and visibility.
+- **Goal.** Save and create scenes safely.
+- **Files/symbols.**
+  - `SaveEngine` gets a `(dirfd, leaf)` overload (openat temp + `renameat`). It takes no
+    canonical-path `SaveLease`, which is safe because `copyTo` targets are new `O_EXCL` files
+    no concurrent save can share; in-place saves keep the leased path.
+  - `SceneEditController::RequestSave(path, const CstHeadVersion* expected)` refuses a stale
+    head under the existing parked snapshot.
+  - `AgentSession::SaveScene` / `NewScene`.
+  - `AgentRpc.cpp`: `save_scene` and `new_scene` (Headless only).
+  - `AgentMcpAdapter.cpp`: schemas and visibility.
 - **Behaviour.**
-  - **`save_scene{baseHeadVersion?, copyTo?}`.** *In place*: GUI →
-    `SceneEditController::RequestSave(currentPath)` (the Cmd-S path, `FileIdentity`
-    external-modification guard intact; `Refused` surfaces as isError); headless →
-    `SaveEngine` on the session's path. The first harness save keeps
-    `<scene>.harness-bak`. An untitled GUI scene → isError ("ask the user to save
-    once"). *`copyTo`*: a jailed new file; never overwrites, never re-roots the
-    window. Returns the saved `headVersion`; a stale `baseHeadVersion` → `conflict`.
-  - **`new_scene{path, template?:"empty"}`** (Headless only). Template from
-    `$RISE_MEDIA_PATH/scenes/Templates/empty_starter.RISEscene` (compiled-in
-    minimal fallback); `path` must not exist; the session re-targets to it, pinned
-    REFINING; refused while dirty unless `discardUnsaved:true`.
-- **Tests.** New `ProjectRootJailTest`: absolute, `..`, intermediate symlink, final
-  symlink, symlink swapped after `Open`, disallowed extension, existing file under
-  no-overwrite — all refused. `AgentLiveCommitTest`: in-place save through the
-  controller plus `.harness-bak` content. `AgentMcpAdapterTest`: visibility by
-  class (hidden in `GuiReview`). `AgentCliStdioSuiteTest`: `new_scene` → edit →
-  `save_scene` → reload round-trip.
-- **Red-proof.** Replace the per-component walk with `realpath`-then-check; the
-  swapped-symlink case writes outside the root and fails.
-- **Risks.** Untitled-scene UX. The `.bak` leaves clutter (one file, overwritten
-  each session).
-- **Try it.** Headless: `claude mcp add rise-h -- …/rise mcp --new ~/Scenes/demo.RISEscene`,
-  build something, then "save it". GUI Full: "save a copy as variants/gold.RISEscene"
-  creates the file next to the scene, while the window still shows the original.
+  - **`save_scene{baseHeadVersion?, copyTo?}`.**
+    - *In place*, GUI: `RequestSave(currentPath, expected)`, with the `FileIdentity` guard
+      intact. Headless: `SaveEngine` on the session path. The first harness save keeps
+      `.harness-bak`. An untitled GUI scene → isError.
+    - ***copyTo*** (decided §6.3) **never** goes through `RequestSave`, which would re-root and
+      clear dirty (F13). It snapshots with `CopyAgentHeadDocument`, serializes, and writes via
+      the jail and the dirfd overload; the window's path and dirty state are untouched.
+    - It returns the saved `headVersion`; a stale base → `conflict`.
+  - **`new_scene{path, template?:"empty"}`.** The template comes from
+    `$RISE_MEDIA_PATH/scenes/Templates/empty_starter.RISEscene`, with a compiled-in fallback.
+    `path` must not exist. The session re-targets, pinned REFINING. It is refused while dirty
+    unless `discardUnsaved:true`.
+- **Tests.**
+  - `AgentLiveCommitTest`: an in-place save; `.harness-bak`; `copyTo` leaves
+    `HasUnsavedChanges()` and the load identity unchanged; a stale base → conflict.
+  - `ProjectRootJailTest`: the dirfd write.
+  - `AgentMcpAdapterTest`: visibility and **the S3 byte gate**.
+  - `AgentCliStdioSuiteTest`: `new_scene` → edit → save → reload round-trip.
+- **Red-proof.** Implement `copyTo` as `RequestSave(copyPath)`: the dirty and identity
+  assertions fail.
+- **Risks.** Untitled-scene UX. `.bak` clutter (one file).
+- **Try it.** Headless: `rise mcp --new ~/Scenes/demo.RISEscene`, build, "save it". GUI Full:
+  "save a copy as variants/gold.RISEscene"; the title bar still shows the original, unsaved.
 
-### S9 — Production render jobs (real resolution and spp, out of process)
+### S11 — Production render jobs (real resolution and spp, out of process)
 
-- **Goal.** Full-quality renders to files, without blocking the endpoint or
-  exceeding client timeouts.
-- **Files and symbols.** New `src/Library/Agent/RenderJobManager.{h,cpp}`, modelled
-  on `SimulationBakeManager` (process-wide, thread-safe, monitor thread, adoption by
-  pid + `ProcessStartStamp`, one running job per scene, FIFO queue capped at 4).
-  `commandconsole.cpp`: a `--render-job <job.json>` mode that loads the snapshot,
-  renders, and atomically writes `status.json` `{state, progress, etaSeconds,
-  error}` from an `IProgressCallback`. `AgentRpc.cpp` / `AgentMcpAdapter.cpp`:
-  `render_job_start`, `render_job_status`, `render_job_wait` (≤25 s; a finished
-  result carries a ≤512 px preview image block and the output path),
-  `render_job_cancel` (`InterruptProcess`).
+- **Goal.** Full-quality renders to files, without blocking the endpoint or exceeding client
+  timeouts.
+- **Files/symbols.**
+  - New `src/Library/Agent/RenderJobManager.{h,cpp}`, modelled on `SimulationBakeManager`:
+    process-wide, a monitor thread, adoption by pid plus stamp, one running job per scene, a
+    FIFO cap of 4, and jobs labelled with the requesting session.
+  - `commandconsole.cpp` gets a `--render-job <job.json>` mode, which writes `status.json`
+    atomically from an `IProgressCallback`.
+  - `AgentRpc.cpp` / `AgentMcpAdapter.cpp`:
+    - `render_job_start`;
+    - `render_job_status`;
+    - `render_job_wait` (the class clamp; when finished it carries a ≤512 px preview block and
+      the output path);
+    - `render_job_cancel` (`InterruptProcess`).
 - **Behaviour.**
-  - **Start.** Snapshot the head (`SerializedSceneText`) and apply CST edits to it:
-    film width/height (≤8192), the rasterizer `samples`, an optional camera pose,
-    and the scene's `file_rasterizeroutput` replaced by one that points at the
-    jailed `output` (default `rendered/<scene>-<jobId>.png`).
-    EXR outputs set `color_space Rec709RGB_Linear` explicitly (the default is sRGB
-    even for EXR). The authored `oidn_denoise` is kept.
-  - **Worker.** The snapshot is written under `<root>/.rise-jobs/<id>/` so relative
-    media resolves identically. Spawn `CurrentExecutablePath()` (headless) or the
-    bundled `rise` (GUI) through `SpawnDetachedProcess`, which inherits
-    `RISE_MEDIA_PATH`.
-  - **Isolation.** Edits continue during the job, and the result names the
-    `snapshotHeadVersion` it rendered.
-  - **GUI.** The job appears in the activity feed with "Reveal in Finder". The
-    interactive viewport keeps running (owner can cancel).
-- **Tests.** New `RenderJobManagerTest`: a 64² job on a fixture scene finishes
-  with output under the root; status transitions; cancel → `cancelled`; adoption
-  after a manager restart; a recycled pid is not adopted; parity with an in-process
-  `RISE_API` render of the same snapshot on mean luminance within 2% (renders are
-  rand()-seeded, not byte-equal). `AgentMcpAdapterTest`: schemas, visibility, the
-  wait clamp.
-- **Red-proof.** Drop the `file_rasterizeroutput` rewrite; the output lands at the
-  scene's authored path, outside the expected file, and the test fails.
-- **Risks.** CPU contention with the viewport. Snapshot media-path resolution for
-  scenes using scene-relative paths (the parity test covers one such fixture). Disk
-  use (the `.rise-jobs` snapshot is deleted on terminal state).
-- **Try it.** "Render the scene at 1920×1080, 256 spp to rendered/final.exr." The
-  harness polls `render_job_wait`, shows the preview, and reports the path. Edit
-  the scene meanwhile; nothing blocks.
+  - **Job directory.** Each job gets a private per-user directory,
+    `~/Library/Caches/RISE/render-jobs/<id>/` (0700, created with `AdvisoryFileLock`'s
+    discipline). It holds the snapshot (`SerializedSceneText` plus CST edits for film
+    dims ≤8192, rasterizer `samples` and an optional camera), `job.json`, the status file and
+    the output.
+  - **Output rewriting.** **Every** `outputPath`-flagged parameter (S7) except `cache` is
+    rewritten to an **absolute** path inside the job directory. `file_rasterizeroutput`
+    becomes exactly one chunk; EXR outputs set `color_space Rec709RGB_Linear`, since the
+    default is sRGB. The authored `oidn_denoise` is kept.
+  - **Original scene dir.** `job.json` carries the original scene directory. The worker calls
+    `SetSimulationSceneDirectory(sceneDir)` and adds `sceneDir` to the media search path, so
+    scene-relative assets and simulation caches resolve as in the original.
+  - **Simulations.** The manager refuses to start while any simulation is incomplete, so the
+    worker only plays back.
+  - **Delivery.** On success the manager copies the output into the jail
+    (`ProjectRootJail::OpenForCreate`, `O_EXCL`; the default is `rendered/<scene>-<id>.<ext>`)
+    and deletes the job directory. The worker never opens a path under the root, so no symlink
+    or hard-link swap there can be truncated through.
+  - **During the job.** Edits continue, and the result names its `snapshotHeadVersion`. The GUI
+    shows the job in the activity list with "Reveal".
+- **Tests.**
+  - New `RenderJobManagerTest`:
+    - a 64² job finishes and is copied under the root;
+    - status transitions;
+    - cancel;
+    - adoption after a restart, but not of a recycled pid;
+    - a symlink planted at the jail target is refused at copy and the job reports it;
+    - a scene-relative texture resolves from the original directory;
+    - parity of mean luminance within 2% against an in-process render (renders are
+      rand()-seeded).
+  - `AgentMcpAdapterTest`: schemas, visibility and **the S3 byte gate**.
+- **Red-proof.** Keep the authored relative `pattern`: the output lands under the media path,
+  not the job directory, and the test fails.
+- **Risks.** CPU contention with the viewport. Disk use (the directory is deleted on terminal
+  state).
+- **Try it.** "Render 1920×1080, 256 spp to rendered/final.exr". The harness polls, shows a
+  preview and the path, and edits meanwhile don't block.
 
-### S10 — `docs/EXTERNAL_HARNESS.md` and the harness smoke matrix
+### S12 — `docs/EXTERNAL_HARNESS.md` and the smoke matrix
 
-- **Goal.** Concrete, copy-paste connection for each harness, plus a recorded
-  matrix the owner fills while testing.
-- **Content.**
-  - **Primary (stdio proxy).** Claude Code:
-    `claude mcp add -s user rise -- /Applications/RISE-GUI.app/Contents/MacOS/rise mcp`.
-    Codex (`~/.codex/config.toml`): `[mcp_servers.rise] command = "…/rise",
-    args = ["mcp"], tool_timeout_sec = 120`. Gemini CLI (`settings.json`):
-    `"mcpServers": {"rise": {"command": "…/rise", "args": ["mcp"], "timeout": 600000}}`.
-  - **Headless.** The same, with `args = ["mcp", "--scene", "<file>"]`, or
-    `["mcp", "--new", "<file>"]`.
-  - **Direct HTTP (advanced).** Claude Code: `claude mcp add --transport http rise
-    http://127.0.0.1:<port>/mcp --header "Authorization: Bearer ${RISE_MCP_TOKEN}"`;
-    Codex: `url` + `bearer_token_env_var`; Gemini: `httpUrl` + `headers`. The token
-    goes through env-var indirection; `rise mcp --print-http-config` prints the
-    current URL and token for scripting.
-  - **Allow-lists.** Claude Code `permissions.allow`: `["mcp__rise__read_*",
-    "mcp__rise__render","mcp__rise__read_viewport","mcp__rise__validate"]`; Gemini
-    `includeTools`.
-  - **Troubleshooting:** output caps, timeouts, images not shown.
-- **Fallback for harnesses that don't surface image blocks.** If the matrix finds
-  one, `render{imageFile:true}` writes the PNG under `<root>/rendered/agent/` and
-  returns the path, which the harness's own file viewer can open. This is a
-  one-line addition, gated on the observed need.
-- **Smoke matrix** (rows Claude Code / Codex / Gemini; owner fills): connect;
-  initialize trace (S1); tool count and bytes; image visible; Review stage →
-  approve; Full commit and undo; save; render job end-to-end; revoke; scene switch
-  survives. Harness flag names above are as of writing; the matrix records the
-  versions tested.
-- **Tests.** None. The doc is linked from `README.md`, `docs/README.md` and
-  `AGENTS.md`. The doc ships with S6 (connect sections) and is completed after S9.
+- **Content.** Every harness flag and path here is marked **"verify against the harness's
+  current docs"**.
+  - **Primary (stdio proxy).**
+    - Claude Code: `claude mcp add -s user rise -- /Applications/RISE-GUI.app/Contents/MacOS/rise
+      mcp`.
+    - Codex (`~/.codex/config.toml`): `[mcp_servers.rise] command="…/rise", args=["mcp"],
+      tool_timeout_sec=120`.
+    - Gemini (`settings.json`): `"mcpServers":{"rise":{"command":"…/rise","args":["mcp"],
+      "timeout":600000}}`.
+  - **Headless.** `args=["mcp","--scene","<file>"]` or `["mcp","--new","<file>"]`.
+  - **Direct HTTP (advanced).** Claude Code: `--transport http … --header "Authorization: Bearer
+    ${RISE_MCP_TOKEN}"`. Codex: `url` plus `bearer_token_env_var`. Gemini: `httpUrl` plus
+    `headers`. `rise mcp --print-http-config` prints the URL and token.
+  - **Approvals.**
+    - Claude Code: allow the whole server as `mcp__rise`, or list explicit tool names. Don't
+      rely on `read_*`-style prefix globs.
+    - Gemini: `trust:true` skips confirmations; `includeTools`/`excludeTools` *hide* tools, they
+      don't approve them.
+    - Codex: its own approval settings.
+  - **Troubleshooting.** Output caps, timeouts, deferred tools, and images not shown.
+- **Image-block fallback.** If the matrix finds a harness that drops image blocks, add
+  `render{imageFile:true}`: write under `<root>/rendered/agent/` via the jail and return the
+  path.
+- **Matrix** (rows Claude Code / Codex / Gemini, with versions):
+  - connect;
+  - initialize trace (S1);
+  - tool count and bytes;
+  - image visible;
+  - Review stage → approve;
+  - Full commit and undo;
+  - save;
+  - render job;
+  - revoke cancels the job;
+  - scene switch gives the reset error.
+- **Tests.** None. Linked from `README.md`, `docs/README.md` and `AGENTS.md`. Ships with S8 and is
+  completed after S11.
 
 ---
 
 ## 5. Phase 2 — freeze the in-app harness
 
-### S11 — Freeze declaration, guards and doc moves
+### S13 — Freeze declaration, guards, doc moves
 
-- **"Frozen" means:** `AgentChatLoop`, `AgentChatCodecs` (provider codecs),
-  `ChatHttpTransport` / `TlsTransport*`, the chat-side system-prompt and skill-index
-  assembly, doc-71/91 compaction, the staged build protocol (docs 78/83), the six
-  provider verbs, live `AgentEvalRunner` paths and the GUI chat panel all keep
-  compiling, keep their tests green, and stay available to GUI users. Allowed:
-  crash, security and regression fixes. Not done any more: new provider quirks,
-  context-lifetime rules, staged-protocol phases or gates, provider-calling verbs.
-- **Where new capability lands:** (1) deterministic MCP verbs, annotated, within
-  the S3 budget, long guidance in `skills/tools/`; (2) skills (`skills/agent/`,
-  sectioned); (3) observation tools (render modes, viewport, inventory). A verb is
-  no longer added to `kToolDefs` by default; it goes in-app only if the owner asks.
-- **Guards.** `AbiAndCodeInvariantsTest` pins `kToolDefs` (count plus names); growth
-  needs an explicit, commented bump (a tripwire, not a ban). A header banner in
-  each frozen file names this doc.
-- **Doc changes:**
-  - **AGENTS.md:** a short "Agent surface" section (the session classes, the
-    annotate/hide rule, the description budget, "new capability = verb + skill").
-    Add `rise mcp` to the entry-point line.
-  - **CLAUDE.md:** one invariant bullet (external sessions are REFINING; MCP
-    descriptions are the budgeted surface).
-  - **ROADMAP:** §3.2 "Context Compaction Extensions" → FROZEN; §2.3 "Android
-    in-app LLM agent tab TLS" → FROZEN; §2.3 "Linux headless TLS" → FROZEN (it
-    serves only live `--agent-eval`); §3.2 "Agent Eval Harness Refresh" → replaced
-    by S12; §3.1 security row notes the `ProjectRootJail` write half shipped.
-  - **Elsewhere:** `docs/gui/MCP_TOOL_SURFACE.md` status header points here; doc 50
-    §2.4 gets an erratum ("v1 propose-only" amended by doc 92 §3.2);
-    `docs/agentic-redesign/00-OVERVIEW.md` gets an index row.
-- **Tests and red-proof.** Add a verb to `kToolDefs`; the pin fails.
-- **Try it.** Nothing user-visible. The GUI chat still works with an API key.
+- **"Frozen" means:**
+  - These keep compiling, keep their tests green, and stay available to GUI users:
+    `AgentChatLoop`, `AgentChatCodecs`, `ChatHttpTransport`/`TlsTransport*`, the chat-side
+    prompt and skill-index assembly, doc-71/91 compaction, the staged build protocol
+    (docs 78/83), the six provider verbs, the live `AgentEvalRunner` paths and the GUI chat.
+  - Allowed: crash, security and regression fixes.
+  - No longer done: provider quirks, context-lifetime rules, new phases or gates, new
+    provider-calling verbs.
+- **New capability lands as:**
+  1. deterministic MCP verbs, annotated and within the S3 budget, with guidance in
+     `skills/tools/`;
+  2. skills;
+  3. observation tools.
 
-### S12 — Measure external harnesses with the existing eval assets
+  `kToolDefs` grows only on owner request.
+- **Guards.** `AbiAndCodeInvariantsTest` pins `kToolDefs` (count and names) as a tripwire. Each
+  frozen file gets a header banner naming this doc.
+- **Docs.**
+  - AGENTS.md: an "Agent surface" section (session classes, annotate/hide, the budget, the
+    output-path flag, "new capability = verb + skill") and `rise mcp` added to the entry points.
+  - CLAUDE.md: one invariant bullet (external sessions are REFINING; MCP descriptions are
+    budgeted; output paths are contained).
+  - ROADMAP:
+    - §3.2 compaction → FROZEN;
+    - §2.3 Android agent TLS and Linux TLS → FROZEN;
+    - §3.2 eval refresh → S14;
+    - §3.1 jail row → write half shipped.
+  - `docs/gui/MCP_TOOL_SURFACE.md` header points here.
+  - Doc 50 §2.4 gets an erratum.
+  - `00-OVERVIEW.md` gets an index row.
+- **Red-proof.** Add a verb to `kToolDefs`: the pin fails.
 
-- **Goal.** Grade a run by any harness on the same scenarios.
-- **Files and symbols.** `AgentEvalRunner`: expose `CheckScenario` over (final
-  scene file, server-side trajectory) via `rise --agent-eval-grade <scenario.json>
-  <scene> [--trajectory <jsonl>]`. `AgentMcpAdapter`: optional server-side
-  trajectory recording in the `ChatTrajectory` schema (tool name, arguments, result
-  sizes, headVersion; no model text), enabled by `--trajectory-dir` (headless) or
-  the GUI's existing "record trajectories" toggle. `tools/external_eval.sh`
-  (owner-run; needs each harness's own auth) loops scenarios through `claude -p` /
-  `codex exec` / `gemini -p` against `rise mcp --new`, then grades.
-- **Behaviour.** State and tool-call checkpoints grade; `finalText` checkpoints
-  report "n/a (external)". `tools/trajectory_census.py` works unchanged on server
-  trajectories. The S3 before/after error-rate check uses this.
-- **Tests.** `AgentEvalCheckTest`: grade a committed scene plus trajectory fixture.
-  `AgentTrajectoryTest`: server-trajectory schema parity, no base64 in it.
-- **Red-proof.** Feed a scene missing a required chunk; the grade fails the
-  matching checkpoint.
-- **Risks.** Harness CLIs drift. The script is best-effort and is not gated.
-- **Try it.** `tools/external_eval.sh claude evals/scenarios/<one>.json` →
-  `evals/runs/external/…/report.json`.
+### S14 — Measure external harnesses with the existing eval assets
+
+- **Files/symbols.**
+  - `AgentEvalRunner`: `CheckScenario` over (scene file, server trajectory), via `rise
+    --agent-eval-grade <scenario.json> <scene> [--trajectory <jsonl>]`.
+  - `AgentMcpAdapter`: optional server-side trajectories in the `ChatTrajectory` schema (tools,
+    arguments, sizes, `headVersion`; no model text), enabled by `--trajectory-dir` or the GUI
+    toggle.
+  - `tools/external_eval.sh` (owner-run) drives `claude -p` / `codex exec` / `gemini -p` against
+    `rise mcp --new`.
+- **Behaviour.** State and tool-call checkpoints grade; `finalText` reports n/a.
+  `tools/trajectory_census.py` works unchanged. This is also S3's before/after error-rate check.
+- **Tests.** `AgentEvalCheckTest` grades a fixture. `AgentTrajectoryTest` checks schema parity
+  and that the trajectory holds no base64.
+- **Red-proof.** A scene missing a required chunk fails its checkpoint.
+- **Try it.** `tools/external_eval.sh claude evals/scenarios/<one>.json`.
 
 ---
 
-## 6. Open questions for the owner (each with a recommendation)
+## 6. Owner rulings (DECIDED 2026-12-10)
 
-1. **Should Full control persist across app launches?** *Recommend yes.* Keep the
-   Off/Review/Full choice in UserDefaults and auto-start the endpoint. Full needs a
-   one-time confirmation and a persistent pill. Re-confirming every launch adds
-   friction without adding safety, because same-user processes are already trusted.
-2. **What should headless `rise mcp --scene` default to?** *Recommend Commit*,
-   with `--read-only` as the opt-out. Registering the server and naming the file is
-   the operator grant. `--agent-stdio --mcp` keeps Read.
-3. **Should the harness be able to Save-As and re-root the GUI document?**
-   *Recommend no.* Use `copyTo` only, so the window's file never changes under the
-   user.
-4. **Is embedding `rise` in the bundle (≈+43 MB) acceptable?** *Recommend yes.* One
-   binary serves both the proxy and the render-job worker. A slimmer proxy-only
-   helper would still need the worker.
-5. **What about `compare_to_reference` for external harnesses?** *Recommend hiding
-   it now.* Add a read-jailed `referencePath` only if a harness trajectory shows
-   the need.
-6. **Should the deterministic halves of clean-room construction (local-frame
-   validated element insertion plus placement) become verbs a harness can drive
-   from its own subagents?** *Recommend deferring* until S12 trajectories show
-   harnesses losing richness. MCP sampling (letting RISE's provider verbs borrow
-   the harness model) is not viable today: none of the three harnesses is known to
-   support it.
+1. **Full control persists** across launches in UserDefaults, with a one-time confirmation and a
+   persistent pill.
+2. **Headless `rise mcp --scene` defaults to Commit**, with `--read-only` as the opt-out.
+   `--agent-stdio --mcp` keeps Read.
+3. **GUI Save-As is `copyTo` only.** The harness never re-roots the window.
+4. **`rise` is embedded in the bundle** (≈+43 MB). It serves the proxy and the render worker.
+5. **`compare_to_reference` is hidden** for external classes. A read-jailed `referencePath` is
+   added only on observed need.
+6. **The clean-room verbs are deferred**: local-frame element insertion and placement for
+   harness subagents wait until S14 trajectories show lost richness. MCP sampling is not viable
+   (no harness is known to support it).
 
 ## 7. Slice dependency graph
 
+Layered (a slice depends only on the slices named in its parentheses):
+
 ```
-S1 wire hygiene ──┬──────────────► S3 diet ──► S4 resources/prompts
-                  │                  ▲
-S2 REFINING pin ──┼──────────────────┘
-                  │
-                  └──► S5 HTTP + per-client sessions ──► S6 endpoint/discovery/`rise mcp` ──┬──► S7 full control
-                                                                                             │        ▲
-S2 ──────────────────────────────────────────────────────────────────────────────────────────┼────────┘
-S2 ──► S8 jail + save/new ──────────────────────────────────────────────► S9 render jobs ◄───┘ (bundled `rise`)
-S6 ──► S10 EXTERNAL_HARNESS.md (connect sections) … completed after S7, S9
-S3, S7 ──► S11 freeze          S5, S6 ──► S12 external eval
+L0  S1 wire hygiene · S2 REFINING pin
+L1  S3 diet (S1,S2) · S6 HTTP (S1) · S7 jail + output paths (S2)
+L2  S4 output size (S3) · S5 resources (S3) · S8 endpoint/`rise mcp` (S6) · S10 save/new (S3,S7)
+L3  S9 full control (S3,S4,S7,S8) · S11 render jobs (S3,S7,S8) · S14 eval (S6,S8)
+L4  S12 docs (S8; completed after S9,S11) · S13 freeze (S3,S9)
 ```
 
-Critical path to "owner tries Claude Code against the GUI with full control":
-S1 → S2 → S5 → S6 → S7 (S3 can run in parallel after S1/S2). S8/S9 then add
-saving and production renders.
+Critical path to "owner drives the GUI from Claude Code with full control":
+S1 → S2 → S3 → S4 → S6 → S7 → S8 → S9. S5 runs alongside; S10 and S11 follow S7 (and S8).
