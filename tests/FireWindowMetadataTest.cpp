@@ -25,6 +25,8 @@
 #include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/Simulation/Fire/FireSolver.h"
+#include "../src/Library/Simulation/SimulationSolver.h"
 
 #include <algorithm>
 #include <atomic>
@@ -148,15 +150,17 @@ int Compare(const std::string& label, const FireCapstoneOptions& base, const Set
 	const FireCapstoneOptions options = With(base, settings);
 	ProductionTemporalLaunch launch;
 	int launchCode = -1, metadataCode = -1;
+	// The metadata planner first: the launch plan's fields stay in the process's memory
+	// sample after it returns, and would hide a laxer admission in the metadata planner.
 	const auto t0 = std::chrono::steady_clock::now();
-	const Allocations launchAllocations = Counted([&] { launchCode = PlanProductionTemporalLaunch(options, launch); });
-	const auto t1 = std::chrono::steady_clock::now();
 	ProductionTemporalWindowMetadata metadata;
 	const Allocations metadataAllocations =
 		Counted([&] { metadataCode = PlanProductionTemporalWindowMetadata(options, metadata); });
+	const auto t1 = std::chrono::steady_clock::now();
+	const Allocations launchAllocations = Counted([&] { launchCode = PlanProductionTemporalLaunch(options, launch); });
 	const auto t2 = std::chrono::steady_clock::now();
-	tally.launchS += std::chrono::duration<double>(t1 - t0).count();
-	tally.metadataS += std::chrono::duration<double>(t2 - t1).count();
+	tally.metadataS += std::chrono::duration<double>(t1 - t0).count();
+	tally.launchS += std::chrono::duration<double>(t2 - t1).count();
 	++tally.compared;
 	const SolverFrameValues& c = launch.launchCase;
 	Check(launchCode == metadataCode, label + ": code", std::to_string(launchCode) + " vs " + std::to_string(metadataCode) +
@@ -239,10 +243,102 @@ FireCapstoneOptions Options(const FuelCase& f, double tier)
 }
 }
 
-int main()
+// Admission parity, host-independent.  A fixed host size and a sample offset (the
+// FireRunHostMemory test seam) put each planner's memory admission on either side of its
+// threshold.  Each check runs in a fresh process: the launch plan's probes allocate their
+// fields before they sample the process's memory, and in a process that has already run a
+// launch plan the allocator hands them memory it kept, which would hide the difference.
+// In the child the metadata planner's threshold offset is found by bisection (it allocates
+// no field, so the process stays fresh); then one launch plan runs:
+//   below: 4 MiB below that threshold the launch plan must plan, so wherever the launch plan
+//          refuses the metadata planner refuses too (to within that sampling tolerance);
+//   above: 64 MiB past it the launch plan must refuse, so the metadata planner is not much
+//          stricter than the launch plan.
+struct AdmissionCase { FuelCase fuel; double tier; bool cpu; const char* condensable; };
+const AdmissionCase admissionCases[] = {
+	{{"methane", 0.30, 33.0}, 4.0, true, nullptr}, {{"methane", 0.30, 33.0}, 8.0, false, nullptr},
+	{{"methane", 0.30, 33.0}, 10.0, false, nullptr}, {{"methane", 0.30, 33.0}, 10.0, true, nullptr},
+	{{"wood", 0.40, 50.0}, 10.0, false, "0.1"}, {{"propane", 0.37, 50.1}, 10.0, false, nullptr}};
+
+std::string AdmissionName(const AdmissionCase& a)
 {
+	std::ostringstream name;
+	name << a.fuel.fuel << " " << a.fuel.poolDiameterM << "/" << a.fuel.heatReleaseRateKW << " tier " << a.tier
+		<< (a.cpu ? " cpu" : " metal") << (a.condensable ? " condensable" : "");
+	return name.str();
+}
+
+int AdmissionChild(const std::size_t index, const std::string& mode)
+{
+	if (index >= sizeof(admissionCases) / sizeof(admissionCases[0]) || (mode != "below" && mode != "above")) return 2;
+	const AdmissionCase& a = admissionCases[index];
+	const std::string name = AdmissionName(a);
+	auto& overrides = FireRunHostMemory::Overrides();
+	overrides.physicalBytes.store(UINT64_C(64) << 30);   // ceiling min(RAM/2, 32 GiB) = 32 GiB
+	Settings settings;
+	if (a.cpu) settings.push_back({"RISE_FIRE_BACKEND", "cpu"});
+	const Settings withoutYield = settings;
+	if (a.condensable) settings.push_back({"RISE_FIRE_CONDENSABLE_YIELD", a.condensable});
+	const FireCapstoneOptions o = With(Options(a.fuel, a.tier), settings);
+	// Guards: the run settings reach the library (a dropped setting fails, not compares defaults).
+	if (FireCPUBackendRequested(o.config) != a.cpu) { std::cout << "FAIL: " << name << ": the backend setting is lost\n"; return 1; }
+	if (a.condensable) {
+		ProductionTemporalWindowMetadata with, without;
+		if (PlanProductionTemporalWindowMetadata(o, with) != 0 ||
+			PlanProductionTemporalWindowMetadata(With(Options(a.fuel, a.tier), withoutYield), without) != 0 ||
+			with.caseRecordId == without.caseRecordId) {
+			std::cout << "FAIL: " << name << ": the condensable yield does not reach the case\n"; return 1; }
+	}
+	auto metadataRefuses = [&](std::int64_t offset, std::string* why = nullptr) {
+		overrides.sampleOffsetBytes.store(offset);
+		ProductionTemporalWindowMetadata m;
+		const int code = PlanProductionTemporalWindowMetadata(o, m);
+		if (why) *why = m.structuredError;
+		return code != 0;
+	};
+	const std::int64_t mib = std::int64_t(1) << 20;
+	std::string why;
+	if (metadataRefuses(0, &why)) { std::cout << "FAIL: " << name << ": the metadata planner refuses with no offset: " << why << "\n"; return 1; }
+	std::int64_t accepted = 0, refused = std::int64_t(32) << 30;
+	if (!metadataRefuses(refused, &why) || why != "host_memory_preflight_refused") {
+		std::cout << "FAIL: " << name << ": the metadata planner does not refuse past the ceiling: " << why << "\n"; return 1; }
+	while (refused - accepted > mib) {
+		const std::int64_t middle = accepted + (refused - accepted) / 2;
+		(metadataRefuses(middle) ? refused : accepted) = middle;
+	}
+	// `below` allows 4 MiB of sampling noise: the two planners sample the process's memory in
+	// different processes, a few pages apart in allocator rounding and kernel footprint
+	// accounting.  4 MiB is far under every field term the check exists to catch (the
+	// probe's fields, about 13 MiB at tier 4 and 200 MiB at tier 10; the geometry frame,
+	// 12 MiB at tier 8; the condensable companion, 18 MiB at wood tier 10), and the
+	// metadata planner itself carries no slack.
+	const std::int64_t tolerance = 4 * mib;
+	const std::int64_t offset = mode == "below" ? accepted - tolerance : refused + 64 * mib;
+	overrides.sampleOffsetBytes.store(offset);
+	ProductionTemporalLaunch l;
+	const int code = PlanProductionTemporalLaunch(o, l);
+	const bool ok = mode == "below" ? code == 0 : (code == 93 && l.launchCase.structuredError == "host_memory_preflight_refused");
+	std::cout << (ok ? "ok: " : "FAIL: ") << name << " (" << mode << "): the metadata planner refuses from offset "
+		<< refused / mib << " MiB; at " << offset / mib << " MiB the launch plan gives " << code << " '"
+		<< l.launchCase.structuredError << "'\n";
+	return ok ? 0 : 1;
+}
+
+int main(int argc, char** argv)
+{
+	if (argc == 4 && std::string(argv[1]) == "--admission-child")
+		return AdmissionChild(static_cast<std::size_t>(std::strtoul(argv[2], nullptr, 10)), argv[3]);
 	std::cout << "FireWindowMetadataTest: PlanProductionTemporalWindowMetadata vs PlanProductionTemporalLaunch\n";
 	Tally tally;
+	// Warm the process-wide record tables (each fuel's thermochemistry, transport, aerosol and
+	// optics records, built on first use) once, so the allocation accounting below sees the
+	// planner's own allocations only.
+	for (const FuelCase& f : fuelCases)
+		for (const bool cpu : {false, true}) {
+			ProductionTemporalWindowMetadata warm;
+			PlanProductionTemporalWindowMetadata(With(Options(f, 4.0),
+				cpu ? Settings{{"RISE_FIRE_BACKEND", "cpu"}} : Settings{}), warm);
+		}
 	const double tiers[] = {4.0, 6.0, 8.0, 10.0};
 
 	// The schema's fuels, pools and tiers on both backends, with no option, with Configure's
@@ -341,6 +437,59 @@ int main()
 	} else {
 		std::cout << "skip: r246 study (" << (capability.available ? std::string("host under 64 GiB") :
 			"no Metal device: " + capability.structuredError) << ")\n";
+	}
+	// Admission parity, host-independent (AdmissionChild): each case in fresh processes.
+	for (std::size_t index = 0; index < sizeof(admissionCases) / sizeof(admissionCases[0]); ++index)
+		for (const char* mode : {"below", "above"}) {
+			const std::string command = "\"" + std::string(argv[0]) + "\" --admission-child " + std::to_string(index) + " " + mode;
+			std::cout.flush();
+			const int status = std::system(command.c_str());
+			Check(status == 0, std::string("admission parity ") + AdmissionName(admissionCases[index]) + " (" + mode + ")",
+				"child status " + std::to_string(status));
+		}
+
+	// FireSolver Start's check of its launch plan against Configure's case.
+	{
+		ProductionTemporalLaunch launch;
+		launch.launchCase.caseRecordId = "case";
+		launch.window.targetTimeS = 25.0;
+		Check(ProductionTemporalStartRefusal(0, launch, "case", 25.0).empty(), "Start: the same case launches");
+		Check(ProductionTemporalStartRefusal(0, launch, "other", 25.0) == "the fire case changed between Configure and Start",
+			"Start: another case ID is a changed case");
+		Check(ProductionTemporalStartRefusal(0, launch, "case", 24.0) == "the fire case changed between Configure and Start",
+			"Start: another target is a changed case");
+		launch.launchCase.structuredError = "host_memory_preflight_refused";
+		const std::string refused = ProductionTemporalStartRefusal(93, launch, "case", 25.0);
+		Check(refused == "the production fire launch was refused at Start: host_memory_preflight_refused",
+			"Start: a refused launch plan is reported as itself, not as a changed case", refused);
+		Check(ProductionTemporalStartRefusal(91, launch, "case", 25.0) == "the production fire launch refuses this tier or these run settings",
+			"Start: refused run settings are reported as such");
+	}
+	// End to end through the solver: Configure plans, then the memory admission refuses at
+	// Start, which says so.
+	{
+		std::string error;
+		Check(Simulation::RegisterFireSolver(error), "register the fire solver", error);
+		auto solver = Simulation::CreateSolver("fire.methane", error);
+		Simulation::SolverDescription description;
+		const RISECBOR64::Value parameters = RISECBOR64::Value::MapValue({{"tier", RISECBOR64::Value::Unsigned(4)},
+			{"backend", RISECBOR64::Value::String("cpu")}});
+		const bool configured = solver && solver->Configure(parameters, Simulation::EmptySceneInputs(), description, error);
+		Check(configured, "Configure a tier-4 CPU fire", error);
+		const std::filesystem::path side = std::filesystem::temp_directory_path() /
+			("rise_fire_window_metadata_" + std::to_string(static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count())));
+		std::error_code ec;
+		std::filesystem::create_directories(side, ec);
+		if (configured && solver->SetSideOutputDirectory(side, error)) {
+			FireRunHostMemory::Overrides().sampleOffsetBytes.store(std::int64_t(1) << 50);
+			error.clear();
+			Check(!solver->Start(error) &&
+				error == "the production fire launch was refused at Start: host_memory_preflight_refused",
+				"Start reports its refused memory admission as itself", error);
+			FireRunHostMemory::Overrides().sampleOffsetBytes.store(0);
+			Check(std::filesystem::is_empty(side, ec), "and wrote nothing");
+		}
+		std::filesystem::remove_all(side, ec);
 	}
 
 	std::cout << "compared " << tally.compared << " configurations (" << tally.succeeded << " planned); launch plan "

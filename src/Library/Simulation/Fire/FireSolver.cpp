@@ -889,13 +889,9 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	// The full launch plan makes the r246 preallocation and samples the process's memory
 	// again: a refusal here is reported as itself, not as a changed case.
 	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch);
-	if (planned==91) return Fail(error,"the production fire launch refuses this tier or these run settings");
-	if (planned!=0) return Fail(error,"the production fire launch was refused at Start: "+
-		(launch.launchCase.structuredError.empty() ? std::string("its case or window could not be derived") :
-		launch.launchCase.structuredError));
-	if (launch.launchCase.caseRecordId!=configured.launchCase.caseRecordId ||
-		launch.window.targetTimeS!=configured.window.targetTimeS)
-		return Fail(error,"the fire case changed between Configure and Start");
+	const std::string refusal=FireRun::ProductionTemporalStartRefusal(planned,launch,
+		configured.launchCase.caseRecordId,configured.window.targetTimeS);
+	if (!refusal.empty()) return Fail(error,refusal);
 	auto& p=launch.persistence;
 	// No wall-clock checkpoints inside the driver: the host checkpoints through
 	// Checkpoint, and a wall-time cadence would make the run's checkpoint step

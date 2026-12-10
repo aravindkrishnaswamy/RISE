@@ -134,13 +134,26 @@ namespace RISE
 	//! process-memory admission checks (the owner's certified working set plus
 	//! 2 GiB under min(RAM/2, 32 GiB), against the process's memory now), and
 	//! allocates no field.  Same codes: 0, 91 (options or environment) or 93
-	//! (case, admission or window).  It does not make the r246 study's Metal
-	//! device and memory preallocation checks: PlanProductionTemporalLaunch,
-	//! which a real launch still runs, makes them.  (The memory sample is the
-	//! process's now; the launch plan samples it with its probe's fields
-	//! allocated, so at the margin the launch plan can refuse where this does not.)
+	//! (case, admission or window).  The memory admission adds to the process's
+	//! sample the fields the launch plan's probe holds when it samples (its
+	//! state, reaction, face, plane and condensable fields, and the geometry
+	//! probe's returned frame), so it refuses wherever the launch plan would.
+	//! It does not make the r246 study's Metal device and memory preallocation
+	//! checks: PlanProductionTemporalLaunch, which a real launch still runs,
+	//! makes them.  So for the r246 study (r244LateralDouble, r245AcceptedBudget
+	//! and r246TopDouble all set) the two can disagree where that preallocation
+	//! would refuse: the launch plan reports r246_preallocation_*, this plans or
+	//! refuses with another reason.  FireSolver::Configure never sets the r24x
+	//! studies, so only direct callers of these functions can see it.
 	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
 		ProductionTemporalWindowMetadata& metadata);
+	//! FireSolver Start's check of its full launch plan (PlanProductionTemporalLaunch's
+	//! code and result) against the case and target Configure planned: "" when it may
+	//! launch; else why not -- the launch plan's own refusal (91, or the launch case's
+	//! structured error: an admission it makes again now), or "the fire case changed
+	//! between Configure and Start" for a real case-ID or target mismatch only.
+	std::string ProductionTemporalStartRefusal(const int planned,const ProductionTemporalLaunch& launch,
+		const std::string& configuredCaseRecordId,const double configuredTargetTimeS);
 	//! window_launch.v1 and its seal in options.outputDirectory.  0 or 92.
 	int WriteProductionTemporalLaunchReceipt(const FireCapstoneOptions& options,
 		const ProductionTemporalLaunch& launch);

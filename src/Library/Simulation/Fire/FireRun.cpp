@@ -225,15 +225,57 @@ namespace RISE
 			bool productionMetal=false,portedProductionTransport=false,cpuBackend=false;
 		};
 
+		// The bytes a probe of the launch plan holds in fields when RunFireMethaneDriver
+		// samples the process's memory for its host-memory admission (FireRunDriver.cpp
+		// allocates them first), from the same element types and shapes: the condensable
+		// companion when its yield is positive, the cell states and reaction steps, the
+		// momentum faces, the advanced velocity faces of a production-Metal probe, the pilot
+		// mask, the source pattern, fuel mask and fuel flux planes, the centerline
+		// integrals and the FCT inflow flags.  The admission adds them to its own sample,
+		// which is taken with none of them allocated, so it is never laxer than the probe's.
+		std::uint64_t ProbeFieldBytes(const FireCase::RecordV1& c,const CaseProbe& probe)
+		{
+			PeriodicMACShape shape;
+			shape.nx=static_cast<std::size_t>(c.derived.nx);
+			shape.ny=static_cast<std::size_t>(c.derived.ny);
+			shape.nz=static_cast<std::size_t>(c.derived.nz);
+			shape.cellWidthM=c.derived.cellWidthM;
+			const std::uint64_t cells=shape.CellCount(),plane=shape.nx*shape.ny,nz=shape.nz;
+			std::uint64_t faces=0u;
+			for(unsigned int axis=0u;axis<3u;++axis)faces+=OpenMACFaceCount3D(shape,axis);
+			using Face=decltype(PeriodicMACField::component)::value_type::value_type;
+			std::uint64_t bytes=cells*(sizeof(MethaneCellState)+sizeof(MethaneReactionStep)+sizeof(std::uint8_t))+
+				faces*sizeof(Face)*(probe.productionMetal?2u:1u)+
+				plane*(2u*sizeof(double)+sizeof(std::uint8_t))+3u*nz*sizeof(double)+
+				2u*(shape.ny*nz+shape.nx*nz+plane)*sizeof(unsigned char);
+			if(c.authored.hasCondensableYield&&c.authored.condensableYield>0.0){
+				using Condensable=decltype(FireCondensableFieldState::vaporKGPerM3)::value_type;
+				bytes+=2u*cells*sizeof(Condensable);
+			}
+			return bytes;
+		}
+
+		// The frame the geometry probe returns (RunFireMethaneDriver's final field export),
+		// which the launch plan holds while its launch probe runs.
+		std::uint64_t ProbeFrameBytes(const FireCase::RecordV1& c)
+		{
+			const std::uint64_t cells=c.derived.nx*c.derived.ny*c.derived.nz;
+			using Scalar=decltype(SolverFrameValues::temperature)::value_type;
+			using Vector=decltype(SolverFrameValues::velocity)::value_type;
+			using Profile=decltype(SolverFrameValues::centerlineHeightM)::value_type;
+			return cells*(3u*sizeof(Scalar)+sizeof(Vector))+3u*c.derived.nz*sizeof(Profile);
+		}
+
 		// RunFireMethaneDriver's case derivation (FireRunDriver.cpp) for a probe that
 		// takes no step, without the state it then allocates: the scope refusals such a
 		// probe can reach, the fuel, the authored case with its identity-bearing options,
 		// the case references, FireCase::BuildMethaneV1, the CPU backend's admission and the
-		// production owner's process-memory admission (formulas and a memory sample; no
-		// field).  structuredError is the driver's.  FireWindowMetadataTest holds the two
+		// production owner's process-memory admission (formulas and a memory sample plus
+		// ProbeFieldBytes and the `heldBytes` the launch plan holds from an earlier probe;
+		// no field).  structuredError is the driver's.  FireWindowMetadataTest holds the two
 		// equal.  Not made here: the r246 study's Metal device and memory preallocation.
 		bool DeriveProbeCase(const FireCapstoneOptions& options,const CaseProbe& probe,
-			FireCase::RecordV1& caseRecord,std::string& structuredError)
+			const std::uint64_t heldBytes,FireCase::RecordV1& caseRecord,std::string& structuredError)
 		{
 			const double resolutionTier=options.resolutionTier;
 			const FireRunConfig& config=options.config;
@@ -317,7 +359,11 @@ namespace RISE
 					ProductionOwnerObservationReserveBytes(shape,false,ownerBytes);
 				if(!certified&&probe.cpuBackend){
 					structuredError="host_memory_certificate_unavailable";return false;}
-				if(FireRunHostMemory::ProductionPolicy(ownerBytes).Stop(FireRunHostMemory::Read())){
+				FireRunHostMemory::Sample sample=FireRunHostMemory::Read();
+				const std::uint64_t probeBytes=ProbeFieldBytes(caseRecord,probe)+heldBytes;
+				sample.rss=FireRunHostMemory::OffsetBytes(sample.rss,static_cast<std::int64_t>(probeBytes));
+				sample.footprint=FireRunHostMemory::OffsetBytes(sample.footprint,static_cast<std::int64_t>(probeBytes));
+				if(FireRunHostMemory::ProductionPolicy(ownerBytes).Stop(sample)){
 					structuredError="host_memory_preflight_refused";return false;}
 			}
 			return true;
@@ -337,7 +383,7 @@ namespace RISE
 		geometryProbe.productionMetal=geometryProbe.portedProductionTransport=r246TopDouble;
 		FireCase::RecordV1 geometryCase;
 		std::string geometryError;
-		if(!DeriveProbeCase(options,geometryProbe,geometryCase,geometryError))return 93;
+		if(!DeriveProbeCase(options,geometryProbe,0u,geometryCase,geometryError))return 93;
 		// What the probe's driver run returns for the window plan, and no field.
 		SolverFrameValues geometry;
 		geometry.succeeded=true;
@@ -358,7 +404,8 @@ namespace RISE
 		launchProbe.productionMetal=launchProbe.portedProductionTransport=true;
 		launchProbe.cpuBackend=FireCPUBackendRequested(options.config);
 		FireCase::RecordV1 launchCase;
-		if(!DeriveProbeCase(options,launchProbe,launchCase,metadata.structuredError))return 93;
+		if(!DeriveProbeCase(options,launchProbe,ProbeFrameBytes(geometryCase),launchCase,metadata.structuredError))
+			return 93;
 		const double launchScheduleS=FireCase::ScheduleFlowThroughTimeS(launchCase.derived);
 		if(launchCase.derived.flowThroughTimeS!=geometry.flowThroughTimeS||
 			(r246TopDouble&&(launchCase.caseRecordId!=geometry.caseRecordId||
@@ -371,6 +418,18 @@ namespace RISE
 		metadata.matchedScheduleFlowThroughTimeS=launchScheduleS;
 		metadata.statisticsStartS=launchCase.derived.preRollOrDiscardS;
 		return 0;
+	}
+
+	std::string ProductionTemporalStartRefusal(const int planned,const ProductionTemporalLaunch& launch,
+		const std::string& configuredCaseRecordId,const double configuredTargetTimeS)
+	{
+		if(planned==91)return "the production fire launch refuses this tier or these run settings";
+		if(planned!=0)return "the production fire launch was refused at Start: "+
+			(launch.launchCase.structuredError.empty()?std::string("its case or window could not be derived"):
+			launch.launchCase.structuredError);
+		if(launch.launchCase.caseRecordId!=configuredCaseRecordId||launch.window.targetTimeS!=configuredTargetTimeS)
+			return "the fire case changed between Configure and Start";
+		return std::string();
 	}
 
 	int WriteProductionTemporalLaunchReceipt(const FireCapstoneOptions& options,
