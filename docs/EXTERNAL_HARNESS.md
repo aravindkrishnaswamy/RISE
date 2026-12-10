@@ -95,11 +95,13 @@ directory under it becomes writable to `copyTo` / `new_scene` (new files only) a
 or a directory that holds unrelated work.
 
 - `save_scene{}` rewrites the open scene's own file, the only existing file a harness may
-  overwrite. The first in-place save of a session first copies the previous file to a NEW backup:
-  `<scene>.harness-bak`, or `<scene>.harness-bak.1` ... `.32` when that name is taken (an older
-  backup is never replaced). The save is refused if no backup can be made.
+  overwrite. Before an in-place save, the previous file is copied to a NEW backup, `<scene>.harness-bak`
+  or `<scene>.harness-bak.1` ... `.32` when that name is taken (an older backup is never replaced).
+  This happens on the session's first save, and again whenever the file no longer holds what the
+  harness last wrote, for example after you saved your own work in the window. The save is refused
+  if no backup can be made.
 - `save_scene{copyTo:"variants/gold.RISEscene"}` writes a NEW file at that path relative to the
-  root. No absolute paths, no `..` or `~`, no symlinks below the root, no hidden (`.`) components,
+  root. ASCII names only. No absolute paths, no `..` or `~`, no symlinks below the root, no hidden (`.`) components,
   no `.harness-bak` in any component, no directory named like an output file, `.RISEscene` only;
   missing directories are created (only once the call is otherwise accepted). It never overwrites anything (a repeated `copyTo` is refused), and the
   open scene keeps its path and unsaved state.

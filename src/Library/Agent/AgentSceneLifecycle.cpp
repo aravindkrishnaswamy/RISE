@@ -118,11 +118,23 @@ namespace RISE
 				"\tfov\t\t\t\t\t45.0\n"
 				"}\n";
 
+			//! Read ALL of `path` or report failure (final polish, item 3): a read error partway
+			//! through, a short read, or a file that grew while it was read is a failure, never a
+			//! truncated `out` -- the in-place save backs up exactly these bytes.
 			bool ReadWholeFile_( const std::string& path, std::string& out )
 			{
+				out.clear();
 				std::ifstream in( path.c_str(), std::ios::binary );
 				if( !in ) return false;
-				out.assign( std::istreambuf_iterator<char>( in ), std::istreambuf_iterator<char>() );
+				in.seekg( 0, std::ios::end );
+				const std::streamoff size = in.tellg();
+				if( size < 0 || in.bad() ) return false;
+				in.seekg( 0, std::ios::beg );
+				std::string buf( static_cast<std::size_t>( size ), '\0' );
+				if( size > 0 ) in.read( &buf[0], static_cast<std::streamsize>( size ) );
+				if( in.bad() || in.gcount() != static_cast<std::streamsize>( size ) ) return false;
+				if( in.peek() != std::ifstream::traits_type::eof() || in.bad() ) return false;   // grew while read
+				out.swap( buf );
 				return true;
 			}
 
@@ -173,6 +185,10 @@ namespace RISE
 			//! checked before anything touches the disk:
 			//!   * ProjectRootJail's own gate (relative, no `.`/`..`/empty component, no `~`, no `\`);
 			//!   * the leaf is a `.RISEscene`;
+			//!   * every byte is ASCII (final polish, item 1): APFS folds case by Unicode rules -- a
+			//!     Kelvin sign `K` matches `k`, a long `ſ` matches `s`, and NFD spellings match their
+			//!     composed forms -- so an ASCII-only case-insensitive check cannot see a non-ASCII name
+			//!     that collides on disk with a reserved one.  A harness creates ASCII names only;
 			//!   * no component starts with `.` (`.git/`, `.claude/`, dotfiles);
 			//!   * no component contains `.harness-bak`, case-insensitively -- the in-place save's backup
 			//!     names belong to it alone (fix round P1: a directory squatting `<scene>.harness-bak`
@@ -187,6 +203,10 @@ namespace RISE
 				if( !EndsWithNoCase_( rel, kSceneExtension ) || rel.size() <= std::string( kSceneExtension ).size() ||
 				    rel[rel.size() - std::string( kSceneExtension ).size() - 1] == '/' )
 					return "`" + rel + "` must name a .RISEscene file";
+				for( const char ch : rel )
+					if( static_cast<unsigned char>( ch ) >= 0x80 )
+						return "`" + rel + "`: only ASCII names are created (a non-ASCII name can collide, by the volume's "
+						       "Unicode case and normalization folding, with a name that is reserved)";
 				static const char* const kOutputExtensions[] = { ".png", ".exr", ".tga", ".hdr", ".tif", ".tiff", ".RISEscene" };
 				std::size_t start = 0;
 				while( start <= rel.size() ) {
@@ -346,14 +366,19 @@ namespace RISE
 				return r;
 			}
 
-			// Fix round P1: NO in-place write without a backup THIS session made.  The first in-place save
-			// of a session copies the file as it is now to a NEW name -- <scene>.harness-bak, else
+			// Fix round P1 + final polish item 2: NO in-place write over bytes this session has not backed
+			// up.  Before every in-place save, unless the file on disk is exactly what this session last
+			// wrote (its own bytes, reproducible from the document) or exactly what its latest backup
+			// holds, the current file is copied to a NEW name -- <scene>.harness-bak, else
 			// .harness-bak.1 ... .harness-bak.<kMaxBackupSuffix> -- created atomically and exclusively
 			// (CreateNewFileAtomic), so no pre-existing entry (a stale backup, a squatting directory, a
-			// case variant, a crash's partial file) is ever taken for it.  Later saves verify that exact
-			// file (same name, regular, same inode) is still there.  Anything else refuses the save.
+			// case variant, a crash's partial file) is ever taken for it.  So the pre-session file is
+			// backed up on the first save, and a user's own save (Cmd-S in a full-control window)
+			// between two harness saves is backed up on the second.  When no new backup is needed, the
+			// latest one is verified (same name, regular file, same inode).  Anything else refuses.
 			if( !haveDisk ) {
-				r.message = "save refused: cannot read the open scene " + scene + " to back it up first; nothing was written";
+				r.message = "save refused: cannot read the open scene " + scene + " in full to back it up first; "
+				            "nothing was written";
 				return r;
 			}
 			{
@@ -361,7 +386,9 @@ namespace RISE
 				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
 				if( !jail ) { r.message = "save refused: cannot open the project root for the backup: " + error; return r; }
 				const std::string baseRel = sceneCanon.substr( root.size() + 1 ) + kBackupExtension;
-				if( !mHarnessBackupDone ) {
+				const bool covered = mHarnessBackupDone &&
+					( ( mHarnessWroteScene && onDisk == mHarnessLastWritten ) || onDisk == mHarnessLastBackupBytes );
+				if( !covered ) {
 					const int kMaxBackupSuffix = 32;
 					bool made = false;
 					for( int n = 0; n <= kMaxBackupSuffix && !made; ++n ) {
@@ -373,6 +400,7 @@ namespace RISE
 							mHarnessBackupRel = rel;
 							mHarnessBackupDev = dev;
 							mHarnessBackupIno = ino;
+							mHarnessLastBackupBytes = onDisk;
 							made = true;
 						}
 						else if( !existed ) {
@@ -423,6 +451,10 @@ namespace RISE
 				              sr.errorMessage.find( "in progress" ) != std::string::npos;
 				return r;
 			}
+			// What this session put on disk (the judged snapshot's bytes): the next save needs no new
+			// backup while the file still holds exactly these.
+			mHarnessWroteScene  = true;
+			mHarnessLastWritten = text;
 			r.ok = true;
 			r.status = sr.status == SaveResult::Status::NoOp ? "unchanged" : "saved";
 			r.message = r.backupCreated ? "saved; the previous file is kept as " + r.backupPath : "saved";

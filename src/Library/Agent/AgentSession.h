@@ -2828,12 +2828,14 @@ namespace RISE
 			//! SceneEditController::RequestSave(path, &judgedVersion), so the
 			//! external-modification guard, dirty state and load identity
 			//! behave as a user save; headless through SaveEngine on the
-			//! session path, then the load identity is refreshed).  The first
-			//! in-place save of a session keeps the file's current bytes as a
-			//! NEW backup (<scene>.harness-bak, else .harness-bak.1 .. .32),
-			//! created atomically and exclusively through the jail; no
-			//! in-place write happens without a backup this session created
-			//! and still finds (fix round P1).  An untitled scene
+			//! session path, then the load identity is refreshed).  Before an
+			//! in-place write, unless the file holds exactly what this session
+			//! last wrote or last backed up, its current bytes go to a NEW
+			//! backup (<scene>.harness-bak, else .harness-bak.1 .. .32),
+			//! created atomically and exclusively through the jail -- the
+			//! pre-session file on the first save, a user's own save between
+			//! harness saves on the next one; no in-place write happens without
+			//! such a backup (fix round P1, final polish).  An untitled scene
 			//! (declared path "") is refused.  copyTo: a path RELATIVE to the
 			//! project root, `.RISEscene`, created through ProjectRootJail
 			//! (O_NOFOLLOW per component, missing directories made inside the
@@ -9549,6 +9551,12 @@ namespace RISE
 			std::string           mHarnessBackupRel;
 			std::uint64_t         mHarnessBackupDev = 0;
 			std::uint64_t         mHarnessBackupIno = 0;
+			//! Final polish item 2: the bytes of the latest backup, and of the
+			//! last in-place write this session made.  A file holding neither
+			//! (e.g. the user saved in between) is backed up again first.
+			std::string           mHarnessLastBackupBytes;
+			bool                  mHarnessWroteScene = false;
+			std::string           mHarnessLastWritten;
 			//! The head the last pre-commit output-path check judged (the staging pin, round 3 P2-a(2)).
 			mutable bool                      mHaveOutputPathCheckHead = false;
 			mutable RISE::Cst::CstHeadVersion mOutputPathCheckHead;

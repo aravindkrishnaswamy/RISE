@@ -926,6 +926,102 @@ static void TestCopyRelocationAndHygiene( const std::string& dir, const std::str
 }
 
 //////////////////////////////////////////////////////////////////////
+// 11. Final polish: ASCII-only created names; the user's own save between
+//     two harness saves is backed up
+//////////////////////////////////////////////////////////////////////
+
+static std::size_t EntryCount( const std::string& d )
+{
+	std::size_t n = 0;
+	std::error_code ec;
+	for( fs::recursive_directory_iterator it( d, ec ), end; !ec && it != end; it.increment( ec ) ) ++n;
+	return n;
+}
+
+static void TestPolish( const std::string& dir )
+{
+	std::printf( "=== 11. final polish ===\n" );
+	{
+		const std::string root = dir + "/unicode";
+		fs::create_directories( root );
+		Spit( root + "/scene.RISEscene", kScene );
+		AgentMcpAdapter a( LoadHeadless( root + "/scene.RISEscene" ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		const std::size_t before = EntryCount( root );
+		const struct { const char* path; const char* what; } bad[] = {
+			{ "scene.RISEscene.harness-ba\xE2\x84\xAA/x.RISEscene", "a Kelvin-sign K (folds to `.harness-bak` on APFS)" },
+			{ "scene.RISEscene.harne\xC5\xBF\xC5\xBF-bak.1/x.RISEscene", "a long s (folds to `.harness-bak.1`)" },
+			{ "cafe\xCC\x81/x.RISEscene", "an NFD (decomposed) name" },
+			{ "caf\xC3\xA9.RISEscene", "a non-ASCII leaf" } };
+		for( const auto& b : bad ) {
+			JsonValue r = Tool( a, "save_scene", Args( "copyTo", b.path ) );
+			Check( !r.get( "ok" ).asBool( true ) && r.get( "message" ).asString().find( "ASCII" ) != std::string::npos,
+			       std::string( "MONEY: copyTo refuses " ) + b.what );
+		}
+		JsonValue ns = Args( "path", "scene.RISEscene.harness-ba\xE2\x84\xAA/y.RISEscene" );
+		ns.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue nr = Tool( a, "new_scene", ns );
+		Check( !nr.get( "ok" ).asBool( true ), "new_scene refuses the Kelvin-sign name too" );
+		Check( EntryCount( root ) == before, "and nothing was created by any of them" );
+		JsonValue sv = Tool( a, "insert_chunk", Args( "chunkText", "uniformcolor_painter\n{\n\tname s10_u\n\tcolor 0 0 0\n}\n" ) );
+		sv = Tool( a, "save_scene", Args() );
+		Check( sv.get( "ok" ).asBool( false ) && sv.get( "backupPath" ).asString() == Canon( root ) + "/scene.RISEscene.harness-bak",
+		       "the in-place save still gets the plain backup name" );
+	}
+
+	// The user's own save between two harness saves (a full-control window).
+	{
+		const std::string root = dir + "/usersave";
+		fs::create_directories( root );
+		const std::string scene = root + "/window.RISEscene";
+		Spit( scene, kScene );
+		const std::string original = Slurp( scene );
+		Job* pJob = new Job();
+		Check( pJob->LoadAsciiSceneViaCst( scene.c_str() ), "(premise) the full-control fixture loads" );
+		{
+			SceneEditController c( *pJob, /*interactiveRasterizer*/0 );
+			c.Start( /*suppressInitialRender=*/true );
+			std::unique_ptr<AgentSession> harness = AgentSession::WrapJobWithSessionMode( pJob,
+				AgentSession::AgentSessionMode::Refining, AgentAuthority::Owner );
+			harness->AttachController( &c );
+			harness->SetDeclaredScenePath( scene );
+			harness->ArmOutputPathContainment();
+			std::unique_ptr<AgentSession> user = AgentSession::WrapJob( pJob );   // the user's own edits (unarmed)
+			user->AttachController( &c );
+
+			harness->InsertChunk( "uniformcolor_painter\n{\n\tname harness_one\n\tcolor 0 1 0\n}\n" );
+			AgentSession::AgentSaveSceneResult r = harness->SaveScene( nullptr, "" );
+			Check( r.ok && r.backupCreated && Slurp( scene + ".harness-bak" ) == original,
+			       "harness save 1 backs up the pre-session file" );
+
+			user->InsertChunk( "uniformcolor_painter\n{\n\tname user_saved_work\n\tcolor 1 1 0\n}\n" );
+			const SaveResult us = c.RequestSave( scene );   // the user's Cmd-S
+			const std::string userBytes = Slurp( scene );
+			Check( Succeeded( us.status ) && userBytes.find( "user_saved_work" ) != std::string::npos,
+			       "(premise) the user saves their own work in the window" );
+
+			const AgentChunkResult rm = harness->RemoveChunk( "user_saved_work" );
+			Check( rm.applied, "(premise) the harness removes the user's work" );
+			r = harness->SaveScene( nullptr, "" );
+			Check( r.ok && r.status == "saved" && r.backupCreated &&
+			       r.backupPath == Canon( root ) + "/window.RISEscene.harness-bak.1" &&
+			       Slurp( root + "/window.RISEscene.harness-bak.1" ) == userBytes,
+			       "MONEY: harness save 2 first backs up the USER's saved version (" + r.backupPath + ")" );
+			Check( Slurp( scene + ".harness-bak" ) == original, "the first backup is untouched" );
+
+			harness->InsertChunk( "uniformcolor_painter\n{\n\tname harness_two\n\tcolor 0 0 1\n}\n" );
+			r = harness->SaveScene( nullptr, "" );
+			Check( r.ok && r.status == "saved" && !r.backupCreated && !Exists( root + "/window.RISEscene.harness-bak.2" ),
+			       "harness save 3 over its own bytes makes no new backup" );
+
+			user->AttachController( nullptr );
+			harness->AttachController( nullptr );
+			c.Stop();
+		}
+		pJob->release();
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
 
 int main()
 {
@@ -953,6 +1049,7 @@ int main()
 	TestController( dir );
 	TestBackupRule( dir );
 	TestCopyRelocationAndHygiene( dir, outside );
+	TestPolish( dir );
 
 	std::error_code ec;
 	fs::remove_all( base, ec );

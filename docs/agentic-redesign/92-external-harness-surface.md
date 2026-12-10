@@ -983,6 +983,16 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
       change, is refused.
     - `EXTERNAL_HARNESS.md` notes that `--root` widens the jail.
 
+  - **Final polish (after S9).**
+    - Created names must be ASCII. APFS folds case by Unicode rules, so a Kelvin-sign `K` or a long
+      `ſ` spelling of `.harness-bak` collided on disk with the reserved name while passing the
+      ASCII-only check.
+    - The backup rule now runs before EVERY in-place save, not only the first. If the file holds
+      neither what this session last wrote nor what its latest backup holds, the file is backed up
+      again to the next free name. In a full-control window, a user's own Cmd-S between two harness
+      saves is therefore kept.
+    - A partial read of the backup source refuses the save.
+
     Byte gate after the fix round: Headless/Commit 47,534 B; GuiFull 46,767 B; Headless/Read
     51,566 B; Headless/Propose 40,645 B; GuiReview 29,090 B.
   - **In place** requires the open scene to lie inside the project root. Headless refreshes the
