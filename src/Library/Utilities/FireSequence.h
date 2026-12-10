@@ -255,8 +255,10 @@ namespace RISE
 			bool IsNativeCache() const { return static_cast<bool>(native_); }
 			//! True when valid and (for native caches) all authored frames are sealed.
 			bool IsComplete() const;
-			//! Verifies predictive qualification and pins the complete native cache generation
-			//! digest against the original sealed VDB preimage; fails if unqualified or incomplete.
+			//! Verifies predictive qualification and pins the complete native cache generation.
+			//! An imported cache is checked against its original sealed VDB preimage; a fire
+			//! solver cache (producer fire.methane) needs a sealed, predictive, evidence-bearing
+			//! cache description and every frame to decode.  Fails if unqualified or incomplete.
 			bool PreflightPredictive(std::string& error);
 			void ReleasePredictiveGeneration() { qualifiedGeneration_.clear(); }
 			//! Re-opens a native cache snapshot for frame `index`, verifying predictive generation

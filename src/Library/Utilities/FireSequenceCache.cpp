@@ -415,10 +415,12 @@ bool FireSequenceManifest::AttachCache(const std::string& directory,std::string&
 }
 
 // A cache baked by the fire solver (rise-sim, M2 track C): its physical records
-// are the sequence envelope without a frame list, its frames are the solver's
-// grid.v1 payloads, and each receipt names the legacy VDB frame the payload was
-// converted from. Such a cache has no original sealed manifest, so it is
-// preview-only, like a standalone import.
+// are the sequence envelope without a frame list, its "volume" output holds the
+// solver's grid.v1 frames, and each receipt binds one frame (frame.v1: the legacy
+// VDB file the payload was converted from; frame.v2: the payload itself).  The
+// cache description's fidelity, which the host derived from the solver's
+// evidence, is the ceiling: "predictive" needs a predictive-qualified record and
+// evidence digests; "preview" plays any record as preview_only.
 bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::CacheSnapshot>& snap,
 	const std::string& directory,std::string& error)
 {
@@ -431,16 +433,29 @@ bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::C
 	FireSequenceManifest candidate;
 	if(!candidate.LoadFrameTemplate(d.physicalRecords,error))
 		return Fail(error,"fire solver cache physical record is invalid: "+error);
+	// Host fidelity ceiling: a preview cache never plays a record as predictive, and a
+	// predictive cache needs both a qualified record and the evidence that earned it.
+	if(d.fidelity=="predictive"){
+		if(candidate.sourceQualification_!="predictive_qualified" || d.evidence.empty())
+			return Fail(error,"predictive fire solver cache lacks a predictive-qualified record or its evidence");
+	} else if(d.fidelity=="preview") candidate.sourceQualification_="preview_only";
+	else return Fail(error,"fire solver cache fidelity is unknown");
+	// A schema 3 (grid.v1) record names no legacy VDB frame, so its receipts are frame.v2.
+	if(candidate.schemaVersion_==FireSequenceSchemaMultiphase &&
+		(d.producer!=FireMethaneSolverId || !FireMethaneSolverVersionUsesReceiptV2(d.producerVersion)))
+		return Fail(error,"schema_version 3 fire solver cache needs frame.v2 receipts");
+	// The sequence's frames are the "volume" output; other outputs are not the medium's.
+	const auto output=std::find_if(d.outputs.begin(),d.outputs.end(),
+		[](const Simulation::CacheOutput& o){return o.name==volume;});
 	const auto& map=candidate.timeMap_;
-	bool matches=d.fidelity=="preview" && candidate.sourceQualification_=="preview_only" && d.count>0 &&
+	bool matches=output!=d.outputs.end() && d.count>0 &&
 		d.startTime==map.simulationTimeOrigin && d.interval==map.frameStepSeconds &&
 		d.firstIndex==map.firstFrameIndex && d.sceneOrigin==map.sceneTimeOrigin &&
 		d.timeScale==map.sceneToSimulationScale && d.hold==(candidate.endPolicy_=="hold") &&
-		d.outputs.size()==1 && d.outputs.front().name==volume && d.outputs.front().type=="grid.v1" &&
-		d.outputs.front().channels.size()==candidate.channels_.size() &&
+		output->type=="grid.v1" && output->channels.size()==candidate.channels_.size() &&
 		d.count<=static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()-std::max<std::int64_t>(0,d.firstIndex));
 	for(std::size_t i=0;matches && i<candidate.channels_.size();++i){
-		const auto& c=d.outputs.front().channels[i];
+		const auto& c=output->channels[i];
 		const auto& want=candidate.channels_[i];
 		matches=c.name==want.name && c.units==want.units && c.representation==want.valueType;
 	}
@@ -460,8 +475,9 @@ bool FireSequenceManifest::AttachSolverCache(const std::shared_ptr<Simulation::C
 	for(const auto& e:snap->Entries()){
 		Value receipt;
 		const Value *format=nullptr,*frameDigest=nullptr;
+		if(e.output!=volume) continue;
 		const auto offset=static_cast<std::uint64_t>(e.index)-static_cast<std::uint64_t>(d.firstIndex);
-		if(e.output!=volume || offset>=d.count || !RISECBOR64::DecodeCanonical(e.receipt,receipt,&error) ||
+		if(offset>=d.count || !RISECBOR64::DecodeCanonical(e.receipt,receipt,&error) ||
 			receipt.GetType()!=Value::Map || !(format=receipt.Find("format")) || format->GetType()!=Value::Text ||
 			format->GetText()!=receiptFormat || !(frameDigest=receipt.Find(digestKey)) ||
 			frameDigest->GetType()!=Value::Text || frameDigest->GetText().size()!=64 ||
@@ -590,6 +606,25 @@ bool FireSequenceManifest::PreflightPredictive(std::string& error)
 {
 	if(SourceQualification()!="predictive_qualified") return Fail(error,"fire producer is unqualified");
 	if(!native_) return PreflightAllFrames(error);
+	if(native_->Description().producer==FireMethaneSolverId){
+		// A fire solver cache has no sealed VDB preimage: its own sealed generation is the
+		// source.  Reopen it so the pin names the generation on disk now, then require a
+		// complete, predictive, evidence-bearing cache whose every frame decodes.
+		auto snapshot=*this;
+		if(!snapshot.AttachCache(nativeDirectory_,error))
+			return Fail(error,"predictive fire solver cache failed to reopen: "+error);
+		const auto& d=snapshot.native_->Description();
+		if(d.producer!=FireMethaneSolverId || snapshot.SourceQualification()!="predictive_qualified")
+			return Fail(error,"fire producer is unqualified");
+		if(!snapshot.native_->Complete()) return Fail(error,"predictive fire solver cache is incomplete");
+		if(d.fidelity!="predictive" || d.evidence.empty())
+			return Fail(error,"predictive fire solver cache lacks predictive fidelity evidence");
+		if(!snapshot.PreflightAllFrames(error))
+			return Fail(error,"predictive fire solver cache failed verification: "+error);
+		snapshot.qualifiedGeneration_=snapshot.native_->Digest();
+		*this=std::move(snapshot);
+		return true;
+	}
 	const auto resolver=GetResolver();
 	std::string directory,verified;
 	if(originalManifestPath_.empty() || !resolver ||
