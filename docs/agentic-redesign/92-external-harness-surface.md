@@ -801,6 +801,73 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 - **Try it.** Set Full control, then "make the sphere gold". The viewport updates, the activity
   shows `harness:claude-code#1 propose_patch`, and Cmd-Z reverts it. Start a render job, click
   Revoke, and the job shows cancelled.
+- **As built (2026-12-10).** Library: `AgentHarnessEndpoint`, `SceneEditController`, `EditHistory`,
+  `AgentSession`, `AgentRpc` (verb scope), `Job` (veto chain, identity re-anchor), `ProjectRootJail`
+  (identity pin). GUI: `RISEHarnessEndpointBridge`, `RISEViewportBridge` (`harnessActivity(since:)`),
+  `ChatViewModel`, `ChatPanel` (`HarnessActivityList`, `HarnessFullControlPill`), `TopBar`. Gates:
+  `AgentHarnessEndpointTest` §8–9, `AgentChunkCrudTest` (`TestS9IdentityPinAndCombinedVetoes`),
+  `AgentLiveCommitTest` Test 36b, `AgentMcpAdapterTest` (GuiFull visibility, prompt). Where it differs
+  from, or adds to, the plan above:
+  - **Postures.** `HarnessAccess::{Off, Review, Full}`. `Start(Full)` builds Owner/Commit/`GuiFull`
+    sessions (`WrapJobWithSessionMode(…, Refining, Owner)`, the controller, the declared scene path, a
+    private image cache). `SetAccess(Review|Full)` switches in place: port and token are kept, every
+    session is dropped and rebuilt, the class swaps under the session lock, the generation bumps and the
+    record's `mode` is rewritten, so `rise mcp` re-attaches, emits `tools/list_changed` and applies its
+    reset rule. The waiting proxy's GuiFull tool list equals an attached Full window's (no
+    `list_changed` on that attach; tested).
+  - **Attribution, not a label string.** Each `ApplyAgent*` gains a trailing
+    `const AgentEditAttribution&` (`who` = the session label, `verb` = the wire verb) instead of a
+    `const String& label`. The dispatcher names the verb being served
+    (`AgentSession::ScopedCurrentVerb`), so `sim_param_set`'s patch and every composite's swap are
+    attributed to the verb the harness called. Only harness-labelled sessions (`harness:<name>#k`)
+    attribute; the in-app chat, tests and headless sessions commit exactly as before.
+  - **Undo label** is `"<name>: <verb> <what>"` (e.g. `claude-code: insert_chunk sphere_geometry ball`),
+    not `"Harness: …"`. It lives on the pushed record (`SceneEdit::agentUndoLabel`, set right after the
+    push under `mMutex`), so it survives undo/redo; the GUI's existing 0.5 s poll shows it as
+    "Undo claude-code: …".
+  - **Activity** is recorded at every attributed commit point (inside the controller, under `mMutex`,
+    after the push) into a 256-entry ring behind a leaf mutex; `ListAgentActivity(sinceSeq)` never
+    takes `mMutex` (tested while a parked render holds it). Entries carry the undo label too.
+  - **Revocation is a commit veto.** Every harness session carries the endpoint's current
+    `HarnessRevocationLatch` (`AgentSession::SetHostCommitVeto`). `Stop` and `SetAccess` latch it
+    FIRST, then drain and drop the sessions, then mint a fresh latch. A request not yet dispatched is
+    refused (503, `detaching`); a dispatch already running is refused at its Job commit point. Tested by
+    racing an accepted insert against Off and against Full → Review: neither lands.
+  - **Commit-veto scopes combine** (S7 security check P3): `ScopedCstCommitVeto` scopes form a chain and
+    `Job::CstCommitVetoed_` asks every installed veto; a null scope adds nothing (it used to suspend the
+    outer one, which an armed GuiFull session resolving an unarmed proposal would have hit).
+  - **Revoke hook, not job cancellation.** `SetRevokeHook` runs on Off and on leaving Full. S11 render
+    jobs are not landed and `sim_bake` is still hidden for every external class, so there is no
+    harness-started work to stop yet and the GUI installs no hook; S11 (and an unhidden `sim_bake`, with
+    the bake manager's requester label) hang their cancellation there. `SimulationBakeManager` is
+    unchanged.
+  - **Re-arm on identity change.** Scene switches and reloads reach the endpoint through
+    `ChatViewModel.sceneClosed/sceneOpened` (detach, then attach of the new scene); Save-As through
+    `reattachHarnessScene` (both save paths). Each rebuilds the sessions, re-arming root, scene
+    directory and baseline. The scene editor's Revert only replaces editor text (no identity change).
+  - **Identity pin** (S7 security check P2). An armed `OutputPathCommitVeto` also pins
+    `CanonicalSceneIdentityDirectory(the Job's load identity)` at arming; while it is installed the Job
+    refuses any commit once its identity has moved to another directory. This refuses a GuiReview
+    proposal staged before a Save-As at approval (its relative `cache` would bake under the new
+    directory), and a GuiFull session's commits in the window between a Save-As and the re-attach.
+  - **`Job::simulationSceneDirectory` re-anchors** (P3) whenever `RefreshCstLoadFileIdentity` moves
+    the identity (a Save-As), exactly as a reopen of the new file would; the bake manager's relative
+    caches and stop files then resolve beside the file the scene now is.
+  - **Endpoint-thread read audit.** `scene_inventory` read the object/camera/film managers unparked
+    after its parked identity pass; it now runs inside one park (`RunInventoryParked_`), which also
+    covers the inventory each `render` payload attaches. `query_object_at` and head-form `validate`
+    were safe. Verdicts are in the endpoint header.
+  - **S7 P3 fixes folded in:** the nested auto-parent detach in `InsertChunkImplCore_` preserves the
+    outer staging pin; the cache refusal text no longer says a cache may be "already a RISE cache";
+    Test 36b covers the uuid half of the approval-side head check; `reattachHarnessScene`'s doc comment
+    is no longer spliced into `saveSceneAs`'s.
+  - **GUI.** The picker offers Off/Review/Full. Full asks once (the §3.4 summary, persisted as
+    `harnessFullControlConfirmed`); a stored Full without that confirmation starts Off. The top bar
+    shows "<client> · full control · Revoke" whenever Full is on (Revoke = Off). The Harness activity
+    list polls every 0.5 s while Full is on.
+  - **Deferred, no code:** `render` results' `camera` / `viewportCamera` (viewport parity) and
+    `AgentViewportReadTest`'s `viewportCamera`; the first-commit banner (the pill is persistent);
+    `sim_bake` stays hidden (S7's conditions (1) and (4) wait on S10/S11).
 
 ### S10 — Scene lifecycle verbs: `save_scene`, `new_scene`
 
