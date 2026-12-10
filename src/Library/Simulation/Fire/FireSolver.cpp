@@ -757,9 +757,24 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	capstone_.fuelId=fuelId;
 	capstone_.poolDiameterM=diameter;
 	capstone_.heatReleaseRateKW=hrr;
-	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch_);
+	// Phase 0 slice 1f: the case and window come from FireCase alone, with no driver
+	// probe and no solver state; Start (PrepareLaunch) still plans the full launch and
+	// refuses a case that differs from this one.
+	FireRun::ProductionTemporalWindowMetadata metadata;
+	const int planned=FireRun::PlanProductionTemporalWindowMetadata(capstone_,metadata);
 	if (planned==91) return Fail(error,"the production fire launch refuses this tier or these run settings");
-	if (planned!=0) return Fail(error,"the production fire case could not be derived: "+launch_.launchCase.structuredError);
+	if (planned!=0) return Fail(error,"the production fire case could not be derived: "+metadata.structuredError);
+	// What Configure, BuildFrameTemplate and PrepareLaunch read of the launch.
+	launch_=FireRun::ProductionTemporalLaunch();
+	launch_.window=metadata.window;
+	launch_.persistence.config=capstone_.config;
+	launch_.launchCase.succeeded=true;
+	launch_.launchCase.dimensions=metadata.dimensions;
+	launch_.launchCase.cellWidthM=metadata.cellWidthM;
+	launch_.launchCase.caseRecordId=metadata.caseRecordId;
+	launch_.launchCase.flowThroughTimeS=metadata.flowThroughTimeS;
+	launch_.launchCase.matchedScheduleFlowThroughTimeS=metadata.matchedScheduleFlowThroughTimeS;
+	launch_.launchCase.statisticsStartS=metadata.statisticsStartS;
 	statisticsStartS_=launch_.window.statisticsStartS;
 	targetS_=launch_.window.targetTimeS;
 	originS_=statisticsStartS_;
