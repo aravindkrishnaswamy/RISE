@@ -491,6 +491,40 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   scene?" returns a "no RISE window" error. Open a scene and set Harness access to Review; ask
   again without restarting. Switch scenes and ask "add a cube": you get the reset error, then it
   proceeds after reading the document.
+- **As built (2026-12-10).** `AgentHarnessEndpoint`, `AgentDiscoveryRecord`, `AgentMcpStdioProxy`
+  (`src/Library/Agent/`), `RISEHarnessEndpointBridge.mm`; gate `AgentHarnessEndpointTest`. Where
+  it differs from, or adds to, the plan above:
+  - **Selecting a window** is `--pid <n>` / `--match <scene-substring>`; `--scene <file>` always
+    means headless.
+  - **`--new <file>` / `--root <dir>` are deferred** to S10 (`new_scene`) and S7 (the root jail).
+    Headless is `rise mcp --scene <file> [--read-only]` only.
+  - **The token lives for one Start**, not one launch: Off → Review mints a new one (Off is the
+    revoke). The port is still sticky for the launch. There is no Regenerate button.
+  - **The record** stores `pid`, `startStamp` and `generation` as decimal strings (a stamp can
+    exceed 2^53). `generation` is bumped on every scene swap and belongs to the identity the
+    proxy checks. The directory must already be 0700 (a leaf RISE creates is made 0700; an
+    existing looser directory, e.g. `RISE_HARNESS_DIR=$HOME`, is refused, never chmod-ed). A
+    stale record is deleted only if it is still the inode the reader judged.
+    `RISE_HARNESS_DIR` overrides the location (tests, side-by-side builds); Linux uses
+    `$XDG_STATE_HOME/rise/harness` or `~/.local/state/rise/harness`.
+  - **The proxy re-reads its record before every forwarded call** and requires the same (pid,
+    stamp, scene, generation, port, token). It authenticates with `RISE-HMAC` (nonce + HMAC of
+    the token; the token is never sent), and every response must carry
+    `X-RISE-Proof = HMAC(token, nonce, body)`, so a process squatting the port after RISE stops
+    gets neither the token nor the harness. Bearer clients are unchanged.
+  - **Reset pending.** Any re-attach after an earlier one (scene switch, generation change,
+    eviction, another process) sets it, whichever call noticed. While it is set every mutating
+    call returns the reset error unsent, and only a successful `read_document` clears it.
+    Re-attach prefers the previous pid while it is live. A 503 (scene swap in progress) is
+    retried with a short backoff before "switching scenes; retry".
+  - **Session hygiene.** The proxy DELETEs its upstream session on detach, on a repeated
+    `initialize` and on stdin EOF. Waiting-mode `initialize` carries posture-neutral
+    instructions (the GuiFull adapter only supplies the waiting tool list).
+  - **The agent-render cancel** on a swap or Off happens only while a harness call is in
+    flight (the slot is shared with the in-app chat).
+  - **Deferred, no code:** per-session state such as `set_render_anchor` is lost on re-attach;
+    the fixed-port Settings field; App Translocation paths in the connect command (run from
+    /Applications).
 
 ### S9 — GUI full control: trusted local harness, visible and revocable
 
