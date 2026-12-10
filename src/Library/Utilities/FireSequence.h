@@ -66,6 +66,14 @@ namespace RISE
 		inline bool FireMethaneSolverVersionUsesReceiptV2(const std::string& version)
 			{ return version==FireMethaneSolverVersion; }
 
+		//! Fire sequence schema versions (docs/MULTI_SIMULATION_MOLECULAR_INTERACTION.md, decision 2):
+		//! 1 = dry fire.methane OpenVDB sequences (frozen); 2 = fire.premixed spectral chem SPDs;
+		//! 3 = native multiphase sequences: grid.v1 frames, carried only by a native simulation
+		//! cache (the frame template in its physical records), and an optional "steam" channel.
+		constexpr std::uint64_t FireSequenceSchemaDry = 1u;
+		constexpr std::uint64_t FireSequenceSchemaPremixed = 2u;
+		constexpr std::uint64_t FireSequenceSchemaMultiphase = 3u;
+
 		// Opt-in premixed gas burner solver (docs/PREMIXED_BURNER_SOLVER_DESIGN.md).
 		// Uses schema_version = 2 manifests and premixed_spectral_chem_preview_v1 SPDs,
 		// leaving schema_version = 1 (fire.methane) bit-for-bit untouched.
@@ -217,6 +225,7 @@ namespace RISE
 			RISECBOR64::Bytes canonicalPayload_;
 			bool hasChemChannels_ = false;
 			std::uint64_t schemaVersion_ = 1u;
+			std::string frameEncoding_;
 			std::array<std::array<double,2>,3> chemNormalizationIntervalsNM_{{
 				{{0.0,0.0}},{{0.0,0.0}},{{0.0,0.0}} }};
 			std::array<FireSequenceChemBandSPD,3> chemBandSPDs_;
@@ -300,6 +309,8 @@ namespace RISE
 			const FireSequenceTimeMap& TimeMap() const { return timeMap_; }
 			bool HasChemChannels() const { return hasChemChannels_; }
 			std::uint64_t SchemaVersion() const { return schemaVersion_; }
+			//! "openvdb-v1" (schema_version 1 and 2) or "grid.v1" (schema_version 3).
+			const std::string& FrameEncoding() const { return frameEncoding_; }
 			bool ExactChemQuadrature() const { return exactChemQuadrature_; }
 			const std::array<FireSequenceChemBandSPD,3>& ChemBandSPDs() const { return chemBandSPDs_; }
 			const std::array<std::array<double,2>,3>& ChemNormalizationIntervalsNM() const

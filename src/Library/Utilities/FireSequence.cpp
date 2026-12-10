@@ -673,9 +673,12 @@ namespace RISE
 				"fire sequence payload is outside schema_version 1");
 			const Value* schema = payload->Find("schema_version");
 			if( !schema || schema->GetType() != Value::UnsignedInteger ||
-				(schema->GetIntegerArgument() != 1u && schema->GetIntegerArgument() != 2u) ) return Fail(error,
+				(schema->GetIntegerArgument() != FireSequenceSchemaDry &&
+				 schema->GetIntegerArgument() != FireSequenceSchemaPremixed &&
+				 schema->GetIntegerArgument() != FireSequenceSchemaMultiphase) ) return Fail(error,
 				"fire sequence schema_version is unsupported");
 			schemaVersion_ = schema->GetIntegerArgument();
+			const bool multiphase = schemaVersion_ == FireSequenceSchemaMultiphase;
 
 			const Value* sourceKind = payload->Find("source_kind");
 			const Value* mapping = payload->Find("physical_mapping");
@@ -699,10 +702,16 @@ namespace RISE
 			if( sourceQualification_ == "predictive_qualified" &&
 				(sourceKind_ == "heuristic_import" || physicalMapping_ != "absolute_si") ) return Fail(error,
 				"predictive-qualified sequence has a heuristic source or mapping");
+			// Schema 1 and 2 frames are OpenVDB files; schema 3 frames are native grid.v1
+			// payloads, which only a simulation cache carries (its physical records hold the
+			// sequence as a frame template), so a schema 3 frame list is refused.
 			const Value* frameEncoding = payload->Find("frame_encoding");
 			if( !frameEncoding || frameEncoding->GetType() != Value::Text ||
-				frameEncoding->GetText() != "openvdb-v1" ) return Fail(error,
+				frameEncoding->GetText() != (multiphase ? "grid.v1" : "openvdb-v1") ) return Fail(error,
 				"fire sequence frame_encoding is unsupported");
+			frameEncoding_ = frameEncoding->GetText();
+			if( multiphase && !frameTemplate ) return Fail(error,
+				"a schema_version 3 (grid.v1) fire sequence is carried only by a native simulation cache");
 
 			const Value* producerBuild = payload->Find("producer_build_v1");
 			const Value* producerBuildId = payload->Find("producer_build_id");
@@ -787,8 +796,9 @@ namespace RISE
 				embeddedRecords_["aerosol_thermochemistry_record"],fuelRecord,aerosolMinimumK,
 				aerosolMaximumK,hasCondensableStream,error) || !ValidateChemRecord(embeddedRecords_["chem_record"],
 				hasChemChannels_,chemNormalizationIntervalsNM_,chemBandSPDs_,exactChemQuadrature_,error) ) return false;
-			if( schemaVersion_ == 1u && (exactChemQuadrature_ || chemBandSPDs_[0].IsPopulated()) )
-				return Fail(error,"schema_version 1 fire sequence cannot carry premixed spectral chem SPDs");
+			if( schemaVersion_ != FireSequenceSchemaPremixed && (exactChemQuadrature_ || chemBandSPDs_[0].IsPopulated()) )
+				return Fail(error,"schema_version "+std::to_string(schemaVersion_)+
+					" fire sequence cannot carry premixed spectral chem SPDs");
 			if( hasChemChannels_ && sourceQualification_!="preview_only" ) return Fail(error,
 				"synthetic chemistry fixture cannot qualify a predictive sequence");
 			if( hasCondensableStream && sourceQualification_!="preview_only" ) return Fail(error,
@@ -867,6 +877,29 @@ namespace RISE
 			if( temperatureDomainMinimumK_ < aerosolMinimumK ||
 				temperatureDomainMaximumK_ > aerosolMaximumK ) return Fail(error,
 				"fire sequence common temperature domain exceeds aerosol thermochemistry support");
+			if( multiphase ) {
+				// Schema 3 declares the common thermodynamic state domain explicitly: exactly the
+				// intersection of the embedded records' domains, inside [250, 5000] K (spec section
+				// 4.2).  With today's records every lookup is unclamped, so transport and opacity are
+				// part of the intersection, as Job::AddFireMedium requires; the V2 records (spec
+				// Phase 3) move them to clamped lookup subdomains, validated separately.
+				FireSimulationThermochemistryRecord gas;
+				FireSimulationTransportRecord transport;
+				FireSimulationGasOpacityRecord opacity;
+				if( !gas.LoadCanonicalRecord(embeddedRecords_["gas_thermochemistry_record"],&error) ||
+					!transport.LoadCanonicalRecord(embeddedRecords_["transport_closure_record"],&error) ||
+					!opacity.LoadCanonicalRecord(embeddedRecords_["gas_opacity_record"],&error) )
+					return Fail(error,"fire sequence thermochemistry, transport or opacity record is not semantically valid: "+error);
+				const double stateMinimumK = std::max({fuelRecord.TemperatureMinK(),gas.TemperatureMinK(),
+					aerosolMinimumK,transport.TemperatureMinK(),opacity.TemperatureMinK()});
+				const double stateMaximumK = std::min({fuelRecord.TemperatureMaxK(),gas.TemperatureMaxK(),
+					aerosolMaximumK,transport.TemperatureMaxK(),opacity.TemperatureMaxK()});
+				if( temperatureDomainMinimumK_ != stateMinimumK || temperatureDomainMaximumK_ != stateMaximumK )
+					return Fail(error,"schema_version 3 fire sequence temperature domain is not the intersection "
+						"of its embedded record domains");
+				if( temperatureDomainMinimumK_ < 250.0 || temperatureDomainMaximumK_ > 5000.0 ) return Fail(error,
+					"schema_version 3 fire sequence temperature domain exceeds the common [250, 5000] K state domain");
+			}
 
 			const Value* channels = payload->Find("channels");
 			if( !channels || channels->GetType() != Value::Array || channels->GetArray().empty() ) {
@@ -903,7 +936,8 @@ namespace RISE
 					return Fail(error,"fire sequence channel lattice is invalid");
 				}
 				const bool materialChannel = descriptor.name=="carbon" ||
-					descriptor.name=="temperature" || descriptor.name=="condensed";
+					descriptor.name=="temperature" || descriptor.name=="condensed" ||
+					(multiphase && descriptor.name=="steam");
 				const bool sourceChannel = descriptor.name=="reaction" ||
 					descriptor.name.rfind("chem_",0u)==0u;
 				if( (materialChannel && descriptor.temporalSemantics!="frozen_material_advection") ||
@@ -958,8 +992,14 @@ namespace RISE
 			}
 			const std::set<std::string> allowedChannels = {"carbon","temperature","condensed",
 				"reaction","chem_CH","chem_C2","chem_CO2","velocity"};
-			for( const std::string& name : channelNames ) if( !allowedChannels.count(name) ) return Fail(error,
+			// Schema 3 adds the optional "steam" channel (water vapour beyond the core gas, g/m3).
+			for( const std::string& name : channelNames ) if( !allowedChannels.count(name) &&
+				!(multiphase && name == "steam") ) return Fail(error,
 				"fire sequence declares an unknown channel");
+			// The renderer has no steam optics until PredictiveWithWaterMistV2 (spec Phase 3), so a
+			// steam-carrying sequence renders as preview only.
+			if( channelNames.count("steam") && sourceQualification_ != "preview_only" ) return Fail(error,
+				"steam channel cannot qualify a predictive sequence before the water-mist optics record exists");
 			const bool anyChem = channelNames.count("chem_CH") || channelNames.count("chem_C2") ||
 				channelNames.count("chem_CO2");
 			if( anyChem && !(channelNames.count("chem_CH") && channelNames.count("chem_C2") &&
@@ -987,12 +1027,12 @@ namespace RISE
 			if( !requireScalar("carbon","g/m3") || !requireScalar("temperature","K") ||
 				!requireScalar("condensed","g/m3") || !requireScalar("reaction","W/m3") ||
 				!requireScalar("chem_CH","W/m3") || !requireScalar("chem_C2","W/m3") ||
-				!requireScalar("chem_CO2","W/m3") ) return false;
+				!requireScalar("chem_CO2","W/m3") || !requireScalar("steam","g/m3") ) return false;
 			const FireSequenceChannelDescriptor* velocity = channelByName("velocity");
 			if( velocity && (velocity->valueType != "vec3_float32" || velocity->units != "m/s") )
 				return Fail(error,"fire sequence velocity channel has invalid type/units");
 			const FireSequenceChannelDescriptor* extinction = channelByName("carbon");
-			for( const char* name : {"temperature","condensed","chem_CH","chem_C2","chem_CO2"} ) {
+			for( const char* name : {"temperature","condensed","chem_CH","chem_C2","chem_CO2","steam"} ) {
 				const FireSequenceChannelDescriptor* channel = channelByName(name);
 				if( channel && (channel->dimensions != extinction->dimensions ||
 					channel->originMeters != extinction->originMeters ||
@@ -1135,6 +1175,7 @@ namespace RISE
 			Simulation::GridFrame& grid, std::string& error ) const
 		{
 			if( !valid_ && !frameTemplate_ ) return Fail(error,"fire sequence manifest is invalid");
+			if( frameEncoding_ != "openvdb-v1" ) return Fail(error,"fire sequence frames are not OpenVDB files");
 			return ReadVDBPath(path,sha256,0,nullptr,&grid,error);
 		}
 
