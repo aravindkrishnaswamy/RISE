@@ -2538,15 +2538,14 @@ namespace RISE
 		FireFidelityEvaluation result;
 		result.predictiveAllowed = false;
 		result.renderFidelityStatus = "preview";
-		const bool qualifiedRecord = m_valid &&
-			m_recordClass == PredictiveOpticalPreset &&
-			IsQualifiedPredictiveRecordId(m_recordId);
 		// The one qualified producer path in Phase 0: a predictive_qualified
 		// sequence with fire-chem-none-v1 (no chem channels) and no condensed
-		// organics.  Everything else keeps both producer reasons.
+		// organics.  Everything else keeps both producer reasons.  The optical
+		// record is not a producer property: an unqualified record is refused
+		// by qualified_record_override below, not blamed on the producer.
 		const bool qualifiedProducer = sequenceBacked &&
 			sourceQualification == "predictive_qualified" &&
-			!hasChemChannels && !hasNonzeroCondensedInventory && qualifiedRecord;
+			!hasChemChannels && !hasNonzeroCondensedInventory;
 		if( hasChemChannels ) {
 			result.reasonCodes.push_back("missing_chem_record");
 		} else if( !qualifiedProducer ) {

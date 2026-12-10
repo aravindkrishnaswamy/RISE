@@ -264,12 +264,13 @@ namespace RISE
 
 		//! Full form.  A sequence-backed medium whose source qualification is
 		//! "predictive_qualified", that carries no chem channels (the sequence's
-		//! chem record is fire-chem-none-v1), has zero condensed-organics
-		//! inventory and uses a qualified predictive optical record (see
-		//! IsQualifiedPredictiveRecordId) earns neither "producer_unqualified"
-		//! nor "chem_none_unqualified"; it is then predictiveAllowed with status
+		//! chem record is fire-chem-none-v1) and has zero condensed-organics
+		//! inventory earns neither "producer_unqualified" nor
+		//! "chem_none_unqualified"; it is then predictiveAllowed with status
 		//! "predictive" when predictive is requested and no other reason
-		//! applies.  static_authored and "preview_only" media keep both reasons.
+		//! applies.  A record outside IsQualifiedPredictiveRecordId still earns
+		//! "qualified_record_override".  static_authored and "preview_only"
+		//! media keep both producer reasons.
 		FireFidelityEvaluation EvaluateFidelity(
 			bool predictiveRequested,
 			bool hasNonzeroCondensedInventory,

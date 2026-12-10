@@ -1784,10 +1784,9 @@ int main()
 			"chem channels without a qualified chem record keep a sequence unqualified" );
 		const FireFidelityEvaluation fixture =
 			synthetic.EvaluateFidelity(true,false,false,true,"predictive_qualified");
-		Check( !fixture.predictiveAllowed && HasReason(fixture,"qualified_record_override") &&
-			HasReason(fixture,"producer_unqualified") &&
-			HasReason(fixture,"chem_none_unqualified"),
-			"only the PredictiveV1 record qualifies a sequence in Phase 0" );
+		Check( !fixture.predictiveAllowed && fixture.renderFidelityStatus == "preview" &&
+			fixture.reasonCodes == std::vector<std::string>{"qualified_record_override"},
+			"a non-PredictiveV1 record is refused as a record override, not as the producer" );
 		Check( FireOpticsPreset::IsQualifiedPredictiveRecordId(predictive.RecordId()) &&
 			!FireOpticsPreset::IsQualifiedPredictiveRecordId(synthetic.RecordId()) &&
 			!FireOpticsPreset::IsQualifiedPredictiveRecordId(""),
