@@ -401,8 +401,8 @@ final class ChatViewModel: ObservableObject {
 
     // MARK: - Doc 92 S8: harness access (app-level MCP endpoint)
 
-    /// The persisted "Harness access" setting (Off / Review; Full control
-    /// is S9).  When not Off, the app-scope endpoint
+    /// The persisted "Harness access" setting (Off / Review / Full, doc 92
+    /// S8/S9).  When not Off, the app-scope endpoint
     /// (`RISEHarnessEndpointBridge`) auto-starts at launch and survives
     /// scene switches; a local harness connects with `rise mcp`, which
     /// finds it through the per-user discovery record (the token never
@@ -422,11 +422,37 @@ final class ChatViewModel: ObservableObject {
     }
 
     /// Persist and apply a new harness-access setting.  Off is the revoke:
-    /// the record is removed and every harness session dropped.
+    /// no harness edit lands after it begins, the record is removed and
+    /// every harness session dropped.  Full needs the one-time
+    /// confirmation (doc 92 §6.1): until the user has confirmed it once,
+    /// choosing Full only raises `fullControlConfirmationPending` (the
+    /// panel shows the §3.4 summary) and changes nothing.
     func setHarnessAccess(_ mode: RISEHarnessAccessMode) {
+        if mode == .full && !UserDefaults.standard.bool(forKey: Self.harnessFullConfirmedKey) {
+            fullControlConfirmationPending = true
+            return
+        }
         harnessAccess = mode
         UserDefaults.standard.set(mode.rawValue, forKey: Self.harnessAccessKey)
         applyHarnessAccess()
+    }
+
+    /// The user accepted the Full-control confirmation: remember it (it is
+    /// asked once) and switch to Full.
+    func confirmFullControl() {
+        fullControlConfirmationPending = false
+        UserDefaults.standard.set(true, forKey: Self.harnessFullConfirmedKey)
+        setHarnessAccess(.full)
+    }
+
+    func cancelFullControlConfirmation() {
+        fullControlConfirmationPending = false
+    }
+
+    /// The persistent pill's one-click Revoke: Off (not Review) -- Off is
+    /// the real revoke (doc 92 §3.5).
+    func revokeHarnessAccess() {
+        setHarnessAccess(.off)
     }
 
     private func applyHarnessAccess() {
@@ -434,6 +460,85 @@ final class ChatViewModel: ObservableObject {
         let ok = endpoint.apply(accessMode: harnessAccess)
         harnessPort = Int(endpoint.port)
         harnessError = ok ? nil : endpoint.lastError
+        if !ok || harnessAccess == .off {
+            harnessActivity = []
+        }
+    }
+
+    // MARK: - Doc 92 S9: Full control (confirmation, pill, activity feed)
+
+    private static let harnessFullConfirmedKey = "harnessFullControlConfirmed"
+    /// True while the one-time Full-control confirmation is on screen.
+    @Published var fullControlConfirmationPending = false
+    /// What the confirmation says (doc 92 §3.4, stated for the user).
+    static let fullControlConfirmationText =
+        "A local tool you connect (Claude Code, Codex CLI, ...) will edit this window's scene directly, "
+        + "without asking first. Every edit appears live, is listed under Harness activity, and is one "
+        + "step on the undo stack (Cmd-Z undoes it). It cannot run shell commands or open other scenes, "
+        + "and any NEW output path it writes into the scene (render outputs, simulation caches) must stay "
+        + "under the scene folder's rendered/ and caches/. Any process running as you that can read RISE's private "
+        + "connection file can use this access. A pill in the top bar shows while it is on; Revoke (or "
+        + "Off) stops it at once. This setting persists across launches."
+
+    /// One committed harness edit (SceneEditController::ListAgentActivity).
+    struct HarnessActivityEntry: Identifiable, Equatable {
+        let id: UInt64          // seq
+        let label: String       // harness:<name>#k
+        let verb: String
+        let summary: String
+        let undoLabel: String
+        let time: Date
+        /// `harness:claude-code#2` -> `claude-code`.
+        var clientName: String {
+            var n = label
+            if n.hasPrefix("harness:") { n = String(n.dropFirst(8)) }
+            if let hash = n.lastIndex(of: "#"), hash != n.startIndex { n = String(n[..<hash]) }
+            return n.isEmpty ? label : n
+        }
+    }
+
+    /// The most recent harness edits in the open scene (newest LAST),
+    /// capped for display; polled while Full control is on.
+    @Published private(set) var harnessActivity: [HarnessActivityEntry] = []
+    private var harnessActivitySeq: UInt64 = 0
+    private static let harnessActivityDisplayCap = 50
+
+    /// Who the pill names: the client of the latest harness edit, else a
+    /// generic "Harness".
+    var harnessPillClientName: String {
+        harnessActivity.last?.clientName ?? "Harness"
+    }
+
+    /// Poll the open scene's activity feed (cheap: a leaf lock, never the
+    /// render mutex).  Called on a timer at the proposals cadence while
+    /// Full control is on.
+    func refreshHarnessActivity() {
+        guard harnessAccess == .full, let vb = viewportBridge else { return }
+        let fresh = vb.harnessActivity(since: harnessActivitySeq)
+        guard !fresh.isEmpty else { return }
+        var next = harnessActivity
+        for d in fresh {
+            guard let seq = (d["seq"] as? NSNumber)?.uint64Value else { continue }
+            harnessActivitySeq = max(harnessActivitySeq, seq)
+            let ms = (d["timeMs"] as? NSNumber)?.doubleValue ?? 0
+            next.append(HarnessActivityEntry(
+                id: seq,
+                label: d["label"] as? String ?? "",
+                verb: d["verb"] as? String ?? "",
+                summary: d["summary"] as? String ?? "",
+                undoLabel: d["undoLabel"] as? String ?? "",
+                time: Date(timeIntervalSince1970: ms / 1000.0)))
+        }
+        if next.count > Self.harnessActivityDisplayCap {
+            next.removeFirst(next.count - Self.harnessActivityDisplayCap)
+        }
+        if next != harnessActivity { harnessActivity = next }
+    }
+
+    /// A new scene has a new controller (its feed restarts at seq 1).
+    private func resetHarnessActivity() {
+        harnessActivitySeq = 0
+        if !harnessActivity.isEmpty { harnessActivity = [] }
     }
 
     // MARK: - Secure-MCP slice 5c: proposals panel
@@ -1063,8 +1168,15 @@ final class ChatViewModel: ObservableObject {
         // Doc 92 S8: the harness endpoint is app-scope -- when the persisted
         // setting is not Off it starts now, before any scene is open (a
         // harness then gets "no scene is open in RISE" until one is).
+        // Doc 92 S9 (§6.1): Full control persists across launches -- but
+        // only if the user confirmed it once; a stored Full without that
+        // confirmation (a hand-edited defaults file) starts as Off.
         let storedHarnessRaw = UserDefaults.standard.object(forKey: Self.harnessAccessKey) as? Int
-        harnessAccess = storedHarnessRaw.flatMap(RISEHarnessAccessMode.init(rawValue:)) ?? .off
+        var storedHarness = storedHarnessRaw.flatMap(RISEHarnessAccessMode.init(rawValue:)) ?? .off
+        if storedHarness == .full && !UserDefaults.standard.bool(forKey: Self.harnessFullConfirmedKey) {
+            storedHarness = .off
+        }
+        harnessAccess = storedHarness
         if harnessAccess != .off { applyHarnessAccess() }
     }
 
@@ -1135,6 +1247,7 @@ final class ChatViewModel: ObservableObject {
         // re-initialize).  A fresh scene never inherits the previous
         // scene's proposals state.
         RISEHarnessEndpointBridge.shared.attachScene(viewportBridge: vb, scenePath: scenePath)
+        resetHarnessActivity()   // doc 92 S9: the new controller's feed starts empty
         pendingProposals = []
         resolvedProposalObservedAt = [:]
 

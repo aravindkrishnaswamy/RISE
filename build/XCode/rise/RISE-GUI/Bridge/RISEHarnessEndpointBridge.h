@@ -21,10 +21,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// The persisted "Harness access" setting.  Full control arrives with S9.
+/// The persisted "Harness access" setting (doc 92 S8 Review, S9 Full).
+/// Full: the harness COMMITS edits (each one a labelled step on the
+/// window's undo stack, listed in the activity feed); the app shows a
+/// persistent pill with a one-click Revoke while it is on.
 typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
     RISEHarnessAccessOff    = 0,
     RISEHarnessAccessReview = 1,
+    RISEHarnessAccessFull   = 2,
 };
 
 @interface RISEHarnessEndpointBridge : NSObject
@@ -44,8 +48,11 @@ typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
 /// (a build without the embed phase).
 @property (nonatomic, readonly, copy, nullable) NSString *embeddedCliPath;
 
-/// Start (Review) or stop (Off) the endpoint.  Re-applying the current mode
-/// is a no-op.  NO with `lastError` set when a start fails.
+/// Start (Review / Full), switch posture (Review <-> Full, keeping the port
+/// and token; every harness session is dropped and rebuilt, clients
+/// re-attach), or stop (Off -- THE REVOKE: no harness edit lands after it
+/// begins, sessions are dropped and the record removed).  Re-applying the
+/// current mode is a no-op.  NO with `lastError` set when a start fails.
 - (BOOL)applyAccessMode:(RISEHarnessAccessMode)mode
     NS_SWIFT_NAME(apply(accessMode:));
 

@@ -2107,6 +2107,16 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 @property (nonatomic, readonly, nullable) void *harnessJobHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
 @property (nonatomic, readonly, nullable) void *harnessControllerHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
 
+/// Doc 92 S9: the harness activity feed (SceneEditController::
+/// ListAgentActivity) after `sinceSeq`, oldest first -- one entry per
+/// harness edit that committed in Full control.  Keys: `seq`,
+/// `headRevision`, `timeMs` (NSNumber); `label` (the session label,
+/// `harness:<name>#k`), `verb`, `summary`, `undoLabel` (NSString).
+/// Safe to poll on the main thread during a render: the feed has its own
+/// leaf lock and never waits on the controller mutex.  Empty after -shutdown.
+- (NSArray<NSDictionary<NSString *, id> *> *)harnessActivitySince:(uint64_t)sinceSeq
+    NS_SWIFT_NAME(harnessActivity(since:));
+
 #pragma mark - Simulation M5 (playback clock, baked ranges, simulations, live runs)
 //
 // Thin forwards to the RISE_API Simulation M3c/M4/M5 functions.  Status reads

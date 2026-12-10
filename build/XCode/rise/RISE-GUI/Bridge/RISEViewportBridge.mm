@@ -3555,6 +3555,25 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     return _controller;
 }
 
+- (NSArray<NSDictionary<NSString *, id> *> *)harnessActivitySince:(uint64_t)sinceSeq {
+    if (!_controller) return @[];
+    const std::vector<RISE::SceneEditController::AgentActivityEntry> entries =
+        _controller->ListAgentActivity(sinceSeq);
+    NSMutableArray<NSDictionary<NSString *, id> *>* out = [NSMutableArray arrayWithCapacity:entries.size()];
+    for (const RISE::SceneEditController::AgentActivityEntry& e : entries) {
+        [out addObject:@{
+            @"seq":          @(e.seq),
+            @"headRevision": @(e.headRevision),
+            @"timeMs":       @(e.timeMs),
+            @"label":        [NSString stringWithUTF8String:e.label.c_str()] ?: @"",
+            @"verb":         [NSString stringWithUTF8String:e.verb.c_str()] ?: @"",
+            @"summary":      [NSString stringWithUTF8String:e.summary.c_str()] ?: @"",
+            @"undoLabel":    [NSString stringWithUTF8String:e.undoLabel.c_str()] ?: @"",
+        }];
+    }
+    return out;
+}
+
 #pragma mark - Simulation M5
 
 // Simulation calls that may block (solver configuration) run off the main

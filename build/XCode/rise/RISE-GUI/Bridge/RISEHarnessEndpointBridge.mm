@@ -37,7 +37,8 @@
 }
 
 - (RISEHarnessAccessMode)accessMode {
-    return (_endpoint && _endpoint->IsRunning()) ? RISEHarnessAccessReview : RISEHarnessAccessOff;
+    if (!_endpoint || !_endpoint->IsRunning()) return RISEHarnessAccessOff;
+    return _endpoint->Access() == RISE::Agent::HarnessAccess::Full ? RISEHarnessAccessFull : RISEHarnessAccessReview;
 }
 
 - (BOOL)isRunning {
@@ -71,7 +72,14 @@
         _lastError = @"";
         return YES;
     }
-    if (_endpoint->IsRunning()) return YES;
+    const RISE::Agent::HarnessAccess access =
+        mode == RISEHarnessAccessFull ? RISE::Agent::HarnessAccess::Full : RISE::Agent::HarnessAccess::Review;
+    if (_endpoint->IsRunning()) {
+        // Doc 92 S9: Review <-> Full in place (port and token kept; sessions rebuilt).
+        _endpoint->SetAccess(access);
+        _lastError = @"";
+        return YES;
+    }
 
     int major = 0, minor = 0, revision = 0, build = 0;
     bool isDebug = false;
@@ -82,7 +90,7 @@
     RISE::Agent::AgentHarnessEndpoint::StartOptions options;
     options.appVersion = version;
     std::string error;
-    if (!_endpoint->Start(RISE::Agent::HarnessAccess::Review, options, error)) {
+    if (!_endpoint->Start(access, options, error)) {
         _lastError = [NSString stringWithUTF8String:error.c_str()] ?: @"could not start the harness endpoint";
         return NO;
     }

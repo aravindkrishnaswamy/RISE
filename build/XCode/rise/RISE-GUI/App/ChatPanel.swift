@@ -1109,8 +1109,10 @@ struct ChatSettingsView: View {
             // at launch while this is not Off; Off is the revoke.  Loopback
             // only, with a per-launch token kept in a private (0600)
             // discovery file that `rise mcp` reads -- the token is never
-            // shown here, logged, or put on a command line.  (Full control
-            // is a later slice.)
+            // shown here, logged, or put on a command line.  Doc 92 S9:
+            // Full: the harness COMMITS edits (labelled undo steps, listed
+            // under Harness activity); a one-time confirmation, then a
+            // persistent pill in the top bar with one-click Revoke.
             VStack(alignment: .leading, spacing: 4) {
                 Text("Harness access (MCP)")
                     .font(.caption2)
@@ -1121,13 +1123,29 @@ struct ChatSettingsView: View {
                 )) {
                     Text("Off").tag(RISEHarnessAccessMode.off)
                     Text("Review").tag(RISEHarnessAccessMode.review)
+                    Text("Full").tag(RISEHarnessAccessMode.full)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .font(.caption)
                 .help("Review: a local MCP client (e.g. Claude Code) can read "
                       + "the open scene and PROPOSE edits you approve below. "
+                      + "Full: it edits the scene directly; every edit is an "
+                      + "undo step and is listed under Harness activity. "
                       + "Off stops the endpoint and disconnects every client.")
+                .alert("Give a local harness full control?",
+                       isPresented: Binding(
+                           get: { chat.fullControlConfirmationPending },
+                           set: { if !$0 { chat.cancelFullControlConfirmation() } })) {
+                    Button("Allow Full Control") { chat.confirmFullControl() }
+                    Button("Cancel", role: .cancel) { chat.cancelFullControlConfirmation() }
+                } message: {
+                    Text(ChatViewModel.fullControlConfirmationText)
+                }
+
+                if chat.harnessAccess == .full {
+                    HarnessActivityList(chat: chat)
+                }
 
                 if let error = chat.harnessError {
                     Text(error)
@@ -1212,5 +1230,79 @@ struct ChatSettingsView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(value, forType: .string)
+    }
+}
+
+
+// MARK: - Doc 92 S9: Full control activity feed and pill
+
+/// "Harness activity": the committed harness edits in the open scene,
+/// newest first, polled at the proposals cadence while Full control is on.
+struct HarnessActivityList: View {
+    @ObservedObject var chat: ChatViewModel
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Harness activity")
+                .font(.caption2)
+                .foregroundColor(.secondary)
+            if chat.harnessActivity.isEmpty {
+                Text("No harness edits yet in this scene.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(chat.harnessActivity.reversed()) { e in
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(e.time, style: .time)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        Text(e.label)
+                            .font(.system(.caption2, design: .monospaced))
+                        Text(e.verb)
+                            .font(.caption2.weight(.semibold))
+                        Text(e.summary)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .help(e.undoLabel.isEmpty ? e.summary : "Undo label: \(e.undoLabel)")
+                }
+            }
+        }
+        .padding(.leading, 2)
+        .onAppear { chat.refreshHarnessActivity() }
+        .onReceive(timer) { _ in chat.refreshHarnessActivity() }
+    }
+}
+
+/// The persistent Full-control indicator: "<client> · full control ·
+/// Revoke".  Shown in the top bar whenever Full control is on, whatever
+/// panel is open.  Revoke is Off (the real revoke).
+struct HarnessFullControlPill: View {
+    @ObservedObject var chat: ChatViewModel
+    private let timer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        if chat.harnessAccess == .full {
+            HStack(spacing: 6) {
+                Circle().fill(Color.orange).frame(width: 7, height: 7)
+                Text("\(chat.harnessPillClientName) · full control")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                Button("Revoke") { chat.revokeHarnessAccess() }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(.orange)
+                    .help("Turn harness access Off now: no harness edit lands after this, "
+                          + "and every connected client is disconnected.")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color.orange.opacity(0.15)))
+            .overlay(Capsule().stroke(Color.orange.opacity(0.6), lineWidth: 1))
+            .help("A local harness has full control of this scene (Settings: Harness access).")
+            .onReceive(timer) { _ in chat.refreshHarnessActivity() }
+        }
     }
 }
