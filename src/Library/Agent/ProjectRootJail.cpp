@@ -14,6 +14,7 @@
 
 #include "../Cst/Cst.h"
 #include "../Parsers/ChunkParserRegistry.h"
+#include "../Rendering/FileRasterizerOutput.h"   // ResolveFileOutputPattern, the writer's own resolver
 
 #include <algorithm>
 #include <cctype>
@@ -655,6 +656,37 @@ namespace RISE
 		const std::set<std::string>& OutputPathParameterNames()
 		{
 			return Flags_().names;
+		}
+
+		OutputPathCommitVeto::OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline )
+		: mArmed( armed ), mBaseline( baseline )
+		{
+		}
+
+		OutputPathContext OutputPathCommitVeto::ContextNow() const
+		{
+			OutputPathContext ctx = mArmed;
+			// The prefix FileRasterizerOutput would put in front of a RELATIVE pattern (any relative probe
+			// gives the same prefix), asked of the writer's own resolver so the two cannot disagree.
+			const RISE::Implementation::FileOutputPatternResolution r =
+				RISE::Implementation::ResolveFileOutputPattern( "x" );
+			ctx.patternPrefix      = r.prefix;
+			ctx.patternPrefixIsCwd = ( r.base == RISE::Implementation::FileOutputPatternBase::WorkingDirectory );
+			return ctx;
+		}
+
+		std::string OutputPathCommitVeto::Check( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const
+		{
+			const OutputPathKeyCounts allowed =
+				MaxOutputPathKeyCounts( mBaseline, OutputPathValueKeyCounts( CollectOutputPathValues( head ) ) );
+			const OutputPathContext ctx = ContextNow();
+			// BOTH readings of the candidate (review round 2, P2): the TREE is what the live scene derives
+			// from now; its RE-PARSE is what the next save / reload / bake derives from.
+			std::string why = CheckOutputPathDelta( CollectOutputPathValues( candidate ), allowed, ctx );
+			if( why.empty() )
+				why = CheckOutputPathDelta( CollectOutputPathValues(
+					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( candidate ) ) ), allowed, ctx );
+			return why;
 		}
 	}
 }

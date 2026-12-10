@@ -2477,6 +2477,18 @@ final class RenderViewModel: ObservableObject {
 
     /// Save the scene to a user-chosen path (NSSavePanel).  Also the Save
     /// fallback for UNTITLED scenes (start-screen create path): the first
+    /// Doc 92 S7 round 3 / S9 "re-arm on identity change": the scene's
+    /// identity moved (Save-As re-anchored `loadedFilePath`), so push it to
+    /// the harness endpoint again.  AttachScene drops the endpoint's
+    /// sessions and rebuilds them on the new path, re-arming output-path
+    /// containment with the new root, scene directory and baseline
+    /// (harness clients re-initialize).  Staged proposals keep the context
+    /// they were staged under.
+    func reattachHarnessScene() {
+        guard let vb = viewportBridge else { return }
+        RISEHarnessEndpointBridge.shared.attachScene(viewportBridge: vb, scenePath: loadedFilePath ?? "")
+    }
+
     /// Save becomes Save-As.  On success the scene gains the chosen path
     /// (re-anchor, matching SaveEngine's own FileIdentity re-anchor), joins
     /// the recents list, and behaves as a normal named scene from then on.
@@ -2504,6 +2516,7 @@ final class RenderViewModel: ObservableObject {
             // a normal named scene (title, recents, in-place Save).
             if path != loadedFilePath {
                 loadedFilePath = path
+                reattachHarnessScene()   // doc 92 S7: root + baseline follow the new file
                 addToRecentFiles(path)
                 // Media paths follow the scene to its new home — vital for
                 // the untitled create path, whose bundle load registered

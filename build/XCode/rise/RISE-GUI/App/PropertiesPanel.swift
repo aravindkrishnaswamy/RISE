@@ -1437,6 +1437,7 @@ struct PropertiesPanel: View {
             // to the new file.
             if path != viewModel.loadedFilePath {
                 viewModel.loadedFilePath = path
+                viewModel.reattachHarnessScene()   // doc 92 S7: root + baseline follow the new file
             }
             // Pull the just-written bytes back into the scene-editor
             // pane so it reflects the round-tripped edits (camera
@@ -1470,6 +1471,7 @@ struct PropertiesPanel: View {
             // aligned with that same target.
             if path != viewModel.loadedFilePath {
                 viewModel.loadedFilePath = path
+                viewModel.reattachHarnessScene()   // doc 92 S7: root + baseline follow the new file
             }
             if !viewModel.isEditorDirty {
                 viewModel.refreshEditorContents()

@@ -9188,9 +9188,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 // duration-long mMutex hold.
 //////////////////////////////////////////////////////////////////////
 std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
-                                                   RISE::Cst::CstHeadVersion* outStagedVersion )
+                                                   RISE::Cst::CstHeadVersion* outStagedVersion,
+                                                   StageRefusal* outRefusal )
 {
-	if( mInDestructorTeardown.load( std::memory_order_acquire ) ) return 0;
+	if( outRefusal ) *outRefusal = StageRefusal::None;
+	if( mInDestructorTeardown.load( std::memory_order_acquire ) ) { if( outRefusal ) *outRefusal = StageRefusal::Closed; return 0; }
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	// Staging is inert with respect to the live Scene, so it deliberately works
 	// while an ordinary render owns mMutex.  Lifecycle preparation is different:
@@ -9198,9 +9200,13 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 	// a retired listener target can execute arbitrary code while that claim is
 	// Preparing.  Refuse before borrowing mJob or touching the proposal queue.
 	if( mDestructionState.load( std::memory_order_acquire ) != DestructionOpen )
+	{
+		if( outRefusal ) *outRefusal = StageRefusal::Closed;
 		return 0;
+	}
 	RISE::Cst::CstHeadVersion stagedHead;
-	if( !proposal.hasExplicitBaseVersion )
+	// Doc 92 S7 round 3 (P2-a): the head is read for an EXPLICIT base too -- under the same admission hold,
+	// so no commit can land between this read and the enqueue -- and an explicit base must BE that head.
 	{
 		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		{
@@ -9214,6 +9220,12 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 			std::lock_guard<std::mutex> sceneLk( mMutex );
 			stagedHead = mJob.GetCstHeadVersion();
 		}
+	}
+	if( proposal.hasExplicitBaseVersion && proposal.baseVersion != stagedHead )
+	{
+		if( outRefusal ) *outRefusal = StageRefusal::BaseNotCurrent;
+		if( outStagedVersion ) *outStagedVersion = stagedHead;
+		return 0;
 	}
 
 	std::lock_guard<std::mutex> proposalLk( mProposalMutex );
@@ -9231,6 +9243,7 @@ std::uint64_t SceneEditController::StageProposal( const AgentProposal& proposal,
 	}
 	if( pendingCount >= kMaxPendingProposals )
 	{
+		if( outRefusal ) *outRefusal = StageRefusal::QueueFull;
 		return 0;   // refused -- 0 is never a real id (see the doc above)
 	}
 
@@ -9484,6 +9497,23 @@ bool SceneEditController::ResolveProposal( std::uint64_t id, bool approve, Agent
 
 	if( !gateRefused )
 	{
+		// Doc 92 S7 round 3 (P2-a): the approval of an ARMED session's proposal is judged by the staging
+		// session's immutable output-path context, installed as THIS thread's commit veto around the replay
+		// (the Job consults it at the exact document it is about to retain).  Null (unarmed) = no veto.
+		RISE::ScopedCstCommitVeto approvalVeto( snapshot.commitVeto.get() );
+		if( snapshot.commitVeto ) ( void )RISE::TakeLastCstCommitVetoMessage();
+		const unsigned long vetoesBefore = RISE::CstCommitVetoRefusalCount();
+		struct VetoFold_ {
+			AgentCommitResult& cr; const bool armed; const unsigned long before;
+			void Fold() {
+				if( !armed || RISE::CstCommitVetoRefusalCount() == before ) return;
+				const std::string why = RISE::TakeLastCstCommitVetoMessage();
+				cr.applied   = false;
+				cr.retriable = false;
+				cr.status    = String( "rejected" );
+				cr.message   = String( ( std::string( "resolve refused (output-path containment): " ) + why ).c_str() );
+			}
+		} vetoFold{ cr, snapshot.commitVeto != nullptr, vetoesBefore };
 		switch( snapshot.kind )
 		{
 			case AgentProposalKind::ParamEdit:
@@ -9508,6 +9538,7 @@ bool SceneEditController::ResolveProposal( std::uint64_t id, bool approve, Agent
 				break;
 			}
 		}
+		vetoFold.Fold();
 	}
 
 	{

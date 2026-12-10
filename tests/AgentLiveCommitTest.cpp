@@ -4828,17 +4828,16 @@ static void TestReloadInvalidatesStaleProposal()
 		p.value  = "8.0";
 		p.hasBaseVersion = true;
 		p.baseVersion = otherJob ? otherJob->GetCstHeadVersion() : RISE::Cst::CstHeadVersion{};
+		// Doc 92 S7 round 3 (P2-a): an explicit base that is not the CURRENT head -- here a foreign uuid --
+		// is now refused at STAGE time (it used to stage and conflict only on approval).  The approval-side
+		// head check is still exercised by Test 36 (a base that went stale after staging).
+		const double before = LumR( *pJob );
 		Agent::AgentPatchResult pr = ext->ProposePatch( p );
-		Check( pr.status == "staged", "external propose stages even against a foreign baseVersion (staging never checks it)" );
+		Check( pr.status == "conflict", "external propose against a foreign (reload-simulating) baseVersion is REFUSED at stage time" );
 		std::uint64_t id = 0;
 		for( const auto& e : owner->ListProposals() ) if( e.status == "pending" ) id = e.id;
-		Check( id != 0, "the proposal is pending" );
-
-		const double before = LumR( *pJob );
-		Agent::AgentSession::AgentResolveResult rr = owner->ResolveProposal( id, /*approve=*/true );
-		Check( rr.ok, "resolve runs" );
-		Check( rr.status == "conflict", "RED-PROVE: approving against a foreign (reload-simulating) uuid resolves to \"conflict\" (would be \"applied\" without the uuid check)" );
-		Check( LumR( *pJob ) == before, "the live scene is unchanged after the reload-invalidated conflict" );
+		Check( id == 0, "nothing is pending" );
+		Check( LumR( *pJob ) == before, "the live scene is unchanged" );
 
 		c.Stop();
 	}

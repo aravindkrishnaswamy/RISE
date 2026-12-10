@@ -361,6 +361,20 @@ namespace RISE
 			bool                buildPlanGateArmedAtStage = false;
 			String              sessionLabel;        //!< diagnostic session label
 			String              status;              //!< "pending" / "applied" / "rejected" / "conflict"
+			//! Doc 92 S7 round 3 (P2-a): the staging session's IMMUTABLE armed output-path context (an
+			//! Agent::OutputPathCommitVeto), null for an unarmed session.  ResolveProposal installs it as the
+			//! calling thread's commit veto around the approved commit, so the approval is judged against the
+			//! context the proposal was staged under -- even after that session (or its harness) is gone.
+			std::shared_ptr<const ICstCommitVeto> commitVeto;
+		};
+
+		//! Why StageProposal returned 0 (doc 92 S7 round 3).
+		enum class StageRefusal
+		{
+			None,
+			QueueFull,        //!< kMaxPendingProposals pending already
+			BaseNotCurrent,   //!< an explicit baseVersion is not the current head (a future or stale base)
+			Closed            //!< the controller is being torn down
 		};
 
 		//! Fail-closed cap on simultaneously pending proposals.
@@ -373,8 +387,13 @@ namespace RISE
 		//! Stamps `baseVersion` under render admission when `!hasExplicitBaseVersion` and writes
 		//! it to `outStagedVersion`. Returns nonzero id, or 0 if pending queue is full or tearing down.
 		//! Thread-safe without waiting on render-duration mMutex holds.
+		//! Doc 92 S7 round 3: an EXPLICIT `baseVersion` must equal the current head (checked under the same
+		//! admission hold that stamps the implicit one), else 0 with `outRefusal` = BaseNotCurrent -- a
+		//! proposal staged against a future (or stale) head could otherwise land on a head its checks never
+		//! saw once the document reached that revision.
 		std::uint64_t StageProposal( const AgentProposal& proposal,
-		                             RISE::Cst::CstHeadVersion* outStagedVersion = nullptr );
+		                             RISE::Cst::CstHeadVersion* outStagedVersion = nullptr,
+		                             StageRefusal* outRefusal = nullptr );
 
 		//! Snapshot of all queued proposals (pending + resolved) under mProposalMutex.
 		std::vector<AgentProposal> ListProposals() const;

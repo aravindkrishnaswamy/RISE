@@ -213,6 +213,10 @@ namespace RISE
 				session = AgentSession::WrapJobWithSessionMode(
 					s.job, AgentSession::AgentSessionMode::Refining, AgentAuthority::External );
 				if( session && s.controller ) session->AttachController( s.controller );
+				// Doc 92 S7 round 3 (P2-b): the host's DECLARED scene path roots output-path containment
+				// (the adapter arms below) -- never the Job's load identity, which for an untitled GUI scene
+				// names the app bundle's starter.  "" (untitled) = no root: every new output value refused.
+				if( session ) session->SetDeclaredScenePath( s.scenePath );
 				if( session && mSessionHook ) mSessionHook( *session );
 			}
 			const bool haveScene = session != nullptr;

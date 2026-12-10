@@ -3476,20 +3476,22 @@ namespace RISE
 
 		void AgentSession::ArmOutputPathContainment()
 		{
-			std::string root;
-			if( mJob ) {
-				const std::string scene = mJob->GetCstLoadFileIdentity().filePath;
-				if( !scene.empty() ) root = std::filesystem::path( scene ).parent_path().string();
-			}
-			ArmOutputPathContainment( root );
+			// Round 3 (P2-b): a scene path the HOST declared wins over the Job's load identity -- an untitled
+			// GUI scene is loaded from the app bundle's starter, so its identity names the signed bundle.
+			std::string scene;
+			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
+			else if( mJob )               scene = mJob->GetCstLoadFileIdentity().filePath;
+			ArmOutputPathContainment( scene.empty() ? std::string() : std::filesystem::path( scene ).parent_path().string() );
 		}
 
 		void AgentSession::ArmOutputPathContainment( const std::string& root )
 		{
 			OutputPathContext ctx;
 			ctx.root = CanonicalDirectory_( root );
-			if( mJob ) {
-				const std::string scene = mJob->GetCstLoadFileIdentity().filePath;
+			{
+				std::string scene;
+				if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
+				else if( mJob )               scene = mJob->GetCstLoadFileIdentity().filePath;
 				if( !scene.empty() )
 					ctx.sceneDirectory = CanonicalDirectory_( std::filesystem::path( scene ).parent_path().string() );
 			}
@@ -3497,24 +3499,28 @@ namespace RISE
 			const std::filesystem::path cwd = std::filesystem::current_path( ec );
 			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
 			mOutputPathContext = ctx;
-			mOutputPathBaseline.clear();
+			OutputPathKeyCounts baseline;
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
-				mOutputPathBaseline = OutputPathValueKeyCounts( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
+				baseline = OutputPathValueKeyCounts( CollectOutputPathValues( RISE::Cst::ParseToCst( snap.document ) ) );
+			mOutputPathVeto = std::make_shared<const OutputPathCommitVeto>( ctx, baseline );
 			mOutputPathArmed = true;
 		}
 
-		OutputPathContext AgentSession::OutputPathContextNow_() const
+		std::string AgentSession::PrepareProposalForStaging_( bool& hasExplicitBaseVersion,
+		                                                      RISE::Cst::CstHeadVersion& baseVersion,
+		                                                      std::shared_ptr<const ICstCommitVeto>& commitVeto )
 		{
-			OutputPathContext ctx = mOutputPathContext;
-			// The prefix FileRasterizerOutput would put in front of a RELATIVE
-			// pattern (any relative probe gives the same prefix), asked of the
-			// writer's own resolver so the two cannot disagree.
-			const RISE::Implementation::FileOutputPatternResolution r =
-				RISE::Implementation::ResolveFileOutputPattern( "x" );
-			ctx.patternPrefix      = r.prefix;
-			ctx.patternPrefixIsCwd = ( r.base == RISE::Implementation::FileOutputPatternBase::WorkingDirectory );
-			return ctx;
+			if( !mOutputPathArmed ) return std::string();
+			commitVeto = mOutputPathVeto;   // judged again, against THIS context, when the Owner approves
+			if( !mHaveOutputPathCheckHead ) return std::string();   // nothing checked (e.g. a removal): stamped live
+			if( hasExplicitBaseVersion && baseVersion != mOutputPathCheckHead )
+				return "baseHeadVersion does not match the head this edit was checked against -- re-read and re-propose";
+			// Pin the proposal to the head the check judged; StageProposal re-verifies it is still the current
+			// head under its lock, so a head that moved after the check is a conflict, never a stamp of H'.
+			hasExplicitBaseVersion = true;
+			baseVersion            = mOutputPathCheckHead;
+			return std::string();
 		}
 
 		bool AgentSession::ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const
@@ -3528,38 +3534,23 @@ namespace RISE
 		std::string AgentSession::CheckOutputPathDelta_( const RISE::Cst::Document& head,
 		                                                 const RISE::Cst::Document& candidate ) const
 		{
-			if( !mOutputPathArmed ) return std::string();
-			const OutputPathKeyCounts allowed =
-				MaxOutputPathKeyCounts( mOutputPathBaseline, OutputPathValueKeyCounts( CollectOutputPathValues( head ) ) );
-			const OutputPathContext ctx = OutputPathContextNow_();
-			// BOTH readings of the candidate (review round 2, P2): the TREE is what the live scene derives
-			// from now; its RE-PARSE is what the next save / reload / bake derives from.  They differ when a
-			// comment swallows (or releases) text -- e.g. a chunk spliced in after a user's unterminated `/*`.
-			std::string why = CheckOutputPathDelta( CollectOutputPathValues( candidate ), allowed, ctx );
-			if( why.empty() )
-				why = CheckOutputPathDelta( CollectOutputPathValues(
-					RISE::Cst::ParseToCst( RISE::Cst::SerializeCst( candidate ) ) ), allowed, ctx );
-			return why;
+			if( !mOutputPathArmed || !mOutputPathVeto ) return std::string();
+			// Tree AND re-parse, against the head plus the armed baseline (OutputPathCommitVeto::Check).
+			return mOutputPathVeto->Check( head, candidate );
 		}
 
-		std::string AgentSession::VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const
-		{
-			return CheckOutputPathDelta_( head, candidate );
-		}
-
-		AgentSession::CommitVetoScope_::CommitVetoScope_( const AgentSession& s, std::string* foldInto )
-		: scope( s.mOutputPathArmed ? static_cast<const ICstCommitVeto*>( &s ) : nullptr )
-		, fold( foldInto )
-		, armed( s.mOutputPathArmed )
+		AgentSession::CommitVetoScope_::CommitVetoScope_( const AgentSession& s )
+		: scope( ( s.mOutputPathArmed && s.mOutputPathVeto ) ? s.mOutputPathVeto.get() : nullptr )
+		, armed( s.mOutputPathArmed && s.mOutputPathVeto )
 		{
 			if( armed ) ( void )TakeLastCstCommitVetoMessage();   // start clean
 		}
 
-		AgentSession::CommitVetoScope_::~CommitVetoScope_()
+		void AgentSession::CommitVetoScope_::FoldInto( std::string& message )
 		{
-			if( !armed || !fold ) return;
+			if( !armed ) return;
 			const std::string why = TakeLastCstCommitVetoMessage();
-			if( !why.empty() ) *fold += " -- refused at commit (output-path containment): " + why;
+			if( !why.empty() ) message += " -- refused at commit (output-path containment): " + why;
 		}
 
 		std::string AgentSession::CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const
@@ -3570,6 +3561,8 @@ namespace RISE
 			// comment pair whose other half is already in the document.
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
 			if( !snap.hasDocument ) return std::string();   // nothing to insert into: the commit itself refuses
+			mHaveOutputPathCheckHead = true;
+			mOutputPathCheckHead     = snap.headVersion;
 			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
 			Document work = headDoc;
 			for( const std::string& t : chunkTexts ) {
@@ -3589,6 +3582,8 @@ namespace RISE
 			// the full re-parsed document it would produce.
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
 			if( !snap.hasDocument ) return std::string();
+			mHaveOutputPathCheckHead = true;
+			mOutputPathCheckHead     = snap.headVersion;
 			const Document headDoc = RISE::Cst::ParseToCst( snap.document );
 			Document work = headDoc;
 			CstBatchEdit e;
@@ -11078,6 +11073,17 @@ namespace RISE
 
 		AgentPatchResult AgentSession::ProposePatchImpl_( const AgentSetPatch& patch, std::size_t deferIndex )
 		{
+			// Doc 92 S7 round 2/3: the commit veto for this call, and its refusal folded into the result
+			// EXPLICITLY before returning (round 3 P3 -- not from a destructor, which needs NRVO).
+			CommitVetoScope_ vetoScope( *this );
+			mHaveOutputPathCheckHead = false;
+			AgentPatchResult r = ProposePatchImplCore_( patch, deferIndex );
+			vetoScope.FoldInto( r.message );
+			return r;
+		}
+
+		AgentPatchResult AgentSession::ProposePatchImplCore_( const AgentSetPatch& patch, std::size_t deferIndex )
+		{
 			// Doc 90 slice R2 (2026-08-23): the revision ring's MUTATING-VERB
 			// capture point -- record the head this edit is about to move
 			// away from, so revert_to_revision can restore it.  It sits on
@@ -11087,7 +11093,6 @@ namespace RISE
 			// Cheap on the common path -- see CaptureHeadRevisionSnapshot_.
 			CaptureHeadRevisionSnapshot_();
 			AgentPatchResult r;
-			CommitVetoScope_ vetoScope( *this, &r.message );   // Doc 92 S7 round 2: the commit veto for this call
 			BuildPlanGiveUpFold_ g2Fold{ r.message, std::string() };
 			// S1 (2026-08-11): the phase machinery's own give-up fold (a second
 			// instance, never a shared field -- see InsertChunk's identical
@@ -11639,8 +11644,32 @@ namespace RISE
 				// (see SetSessionLabel's doc) -- "" for every pre-5c session,
 				// byte-for-byte unchanged behaviour.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "propose_patch refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "propose_patch refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: StageProposal refused -- the
@@ -13403,7 +13432,7 @@ namespace RISE
 			// Doc 92 S7 round 2: the commit veto judges what ACTUALLY lands (the batch's final document after
 			// isolation drops an element, or each per-element fallback commit).  Its refusal is folded into
 			// every element's message below.
-			CommitVetoScope_ vetoScope( *this, nullptr );
+			CommitVetoScope_ vetoScope( *this );
 			const unsigned long vetoesBefore = CstCommitVetoRefusalCount();
 			EditBatchCollector_& batch = *mEditBatch;
 			// Take the elements OUT first: from here on ReadDocumentSnapshot reads the REAL head again, which
@@ -13725,11 +13754,22 @@ namespace RISE
 		                                                 const RISE::Cst::CstHeadVersion* baseOrNull,
 		                                                 std::size_t deferIndex )
 		{
+			// Doc 92 S7 round 2/3: see ProposePatchImpl_.
+			CommitVetoScope_ vetoScope( *this );
+			mHaveOutputPathCheckHead = false;
+			AgentChunkResult r = InsertChunkImplCore_( chunkText, baseOrNull, deferIndex );
+			vetoScope.FoldInto( r.message );
+			return r;
+		}
+
+		AgentChunkResult AgentSession::InsertChunkImplCore_( const std::string& chunkText,
+		                                                 const RISE::Cst::CstHeadVersion* baseOrNull,
+		                                                 std::size_t deferIndex )
+		{
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
 			AgentChunkResult r;
-			CommitVetoScope_ vetoScope( *this, &r.message );   // Doc 92 S7 round 2: the commit veto for this call
 			BuildPlanGiveUpFold_ g2Fold{ r.message, std::string() };
 			// S1 (2026-08-11): the phase machinery's OWN give-up fold, a second
 			// instance of the same destructor-time appender rather than a reuse
@@ -14245,8 +14285,32 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "insert_chunk refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "insert_chunk refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical
@@ -17462,7 +17526,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -17553,6 +17617,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (8) Report.  `chunkResults` keeps the shape every scaffold caller already handles -- one
 			// entry per GENERATED chunk, in generation order -- but, unlike insert_geometry_scaffold's, these
 			// are NOT independent verdicts: the whole call is one atomic mutation, so every entry carries the
@@ -19625,7 +19690,8 @@ namespace RISE
 		                                            const std::string& kind,
 		                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
-			CommitVetoScope_ vetoScope( *this, nullptr );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			mHaveOutputPathCheckHead = false;   // no output-path precheck on a removal: StageProposal stamps live
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -19700,8 +19766,32 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunk refused: " + pinWhy;
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.applied     = false;
+						r.retriable   = false;
+						r.rawCode     = 0;
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunk refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical
@@ -19811,7 +19901,8 @@ namespace RISE
 		AgentSession::AgentRemoveBatchResult AgentSession::RemoveChunks( const std::vector<std::string>& targets,
 		                                                                const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
-			CommitVetoScope_ vetoScope( *this, nullptr );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
+			mHaveOutputPathCheckHead = false;   // no output-path precheck on a removal: StageProposal stamps live
 			// Doc 90 slice R2 (2026-08-23): the revision ring's mutating-verb
 			// capture point -- see ProposePatch's copy of this line for the rule.
 			CaptureHeadRevisionSnapshot_();
@@ -19962,8 +20053,28 @@ namespace RISE
 				if( baseOrNull ) p.baseVersion = *baseOrNull;
 				// Secure-MCP slice 5c: see ProposePatch's identical comment.
 				p.sessionLabel = String( mSessionLabel.c_str() );
+				// Doc 92 S7 round 3 (P2-a): pin to the head the output-path check judged, carry the armed
+				// context as an immutable veto for the approval, and refuse a base that is not the current head.
+				{
+					const std::string pinWhy = PrepareProposalForStaging_( p.hasExplicitBaseVersion, p.baseVersion, p.commitVeto );
+					if( !pinWhy.empty() ) {
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunks refused: " + pinWhy;
+						fanOutVerdict();
+						return r;
+					}
+				}
 				RISE::Cst::CstHeadVersion stagedHead{};
-				const std::uint64_t id = mController->StageProposal( p, &stagedHead );
+				SceneEditController::StageRefusal stageRefusal = SceneEditController::StageRefusal::None;
+				const std::uint64_t id = mController->StageProposal( p, &stagedHead, &stageRefusal );
+				if( id == 0 && stageRefusal == SceneEditController::StageRefusal::BaseNotCurrent ) {
+						r.status      = "conflict";
+						r.headVersion = ReadHeadVersion();
+						r.message     = "remove_chunks refused: baseHeadVersion is not the current head (a staged proposal must be built against the head as it stands) -- re-read and re-propose";
+						fanOutVerdict();
+						return r;
+				}
 				if( id == 0 )
 				{
 					// Secure-MCP slice 6: see ProposePatch's identical queue-full branch.
@@ -39976,7 +40087,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -40043,6 +40154,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (11) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -40415,7 +40527,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -40476,6 +40588,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -41530,7 +41643,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -41591,6 +41704,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -42136,7 +42250,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -42194,6 +42308,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (9) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -43897,7 +44012,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -43955,6 +44070,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (12) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -44653,7 +44769,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -44710,6 +44826,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (11) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -45201,7 +45318,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -45259,6 +45376,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (7) Report.
 			out.ok          = true;
 			out.status      = commit.status;
@@ -45688,7 +45806,7 @@ namespace RISE
 			}
 
 
-			CommitVetoScope_ vetoScope( *this, &out.message );   // Doc 92 S7 round 2: the commit veto for this call
+			CommitVetoScope_ vetoScope( *this );   // Doc 92 S7 round 2: the commit veto for this call
 			// Doc 92 S7: the output-path delta at this whole-document swap (a no-op
 			// unless an external MCP session armed it; ProjectRootJail.h).
 			{
@@ -45782,6 +45900,7 @@ namespace RISE
 				}
 			}
 
+			vetoScope.FoldInto( commit.message );   // Doc 92 S7 round 3: explicit, before any return
 			// ---- (4) Report.
 			out.ok          = true;
 			out.status      = commit.status;

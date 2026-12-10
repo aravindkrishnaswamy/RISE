@@ -130,6 +130,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <climits>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -23443,6 +23445,161 @@ static void TestOutputPathBatchCommitVeto()
 	}
 }
 
+//----------------------------------------------------------------------
+// Doc 92 S7 review round 3.
+//
+// P2-a: GuiReview stages, and the Owner commits later in
+// SceneEditController::ResolveProposal on ANOTHER thread, where no session
+// veto is installed.  Now: (1) an explicit base that is not the current
+// head is refused at stage time; (2) an armed proposal is pinned to the
+// head its check judged; (3) it carries an immutable copy of the armed
+// context, which ResolveProposal installs as the commit veto around the
+// approved commit -- even after the proposing session is gone.
+//
+// P2-b: arming takes the root from the host's DECLARED scene path; an
+// untitled scene (declared "") has no root, whatever file the Job was
+// loaded from (the GUI's untitled starter loads from the app bundle).
+//----------------------------------------------------------------------
+static void TestOutputPathStagingAndApproval()
+{
+	std::printf( "S7-R3: staging pin, approval veto, declared scene path...\n" );
+	auto withExt = [&]( const char* name, const std::function<void( Job*, TestController&, Agent::AgentSession& owner,
+	                                                                 std::unique_ptr<Agent::AgentSession>& ext )>& body ) {
+		const std::string tmp = TempPath( name );
+		Job* pJob = LoadScene( kScene, tmp );
+		Check( pJob != nullptr, std::string( "S7-R3 fixture loads: " ) + name );
+		if( !pJob ) return;
+		{
+			TestController c( *pJob, /*simulatedRenderMs*/ 0 );
+			c.Start();
+			std::unique_ptr<Agent::AgentSession> owner = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::Owner );
+			std::unique_ptr<Agent::AgentSession> ext   = Agent::AgentSession::WrapJob( pJob, Agent::AgentAuthority::External );
+			owner->AttachController( &c );
+			ext->AttachController( &c );
+			body( pJob, c, *owner, ext );
+			if( ext ) ext->AttachController( nullptr );
+			owner->AttachController( nullptr );
+			c.Stop();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	};
+	auto pendingId = []( Agent::AgentSession& owner ) {
+		std::uint64_t id = 0;
+		for( const auto& p : owner.ListProposals() ) if( p.status == "pending" ) id = p.id;
+		return id;
+	};
+
+	// (1) A FUTURE (and a stale) explicit base is refused at stage time -- armed and unarmed alike.
+	for( int armed = 1; armed >= 0; --armed )
+		withExt( armed ? "agentcrud_s7r3_base_a.RISEscene" : "agentcrud_s7r3_base_u.RISEscene",
+			[&]( Job*, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+				const std::string tag = armed ? "S7-R3 armed: " : "S7-R3 unarmed: ";
+				if( armed ) ext->ArmOutputPathContainment();
+				const RISE::Cst::CstHeadVersion head = owner.ReadHeadVersion();
+				const std::string chunk = "uniformcolor_painter\n{\n\tname s7r3_p\n\tcolor 0.2 0.2 0.2\n}\n";
+				for( int d = 1; d <= 3; ++d ) {
+					RISE::Cst::CstHeadVersion future = head; future.revision += d;
+					const Agent::AgentChunkResult r = ext->InsertChunk( chunk, &future );
+					Check( r.status == "conflict", tag + "a staged insert with base rev+" + std::to_string( d ) +
+					       " is REFUSED, not staged (" + r.status + ": " + r.message + ")" );
+				}
+				if( head.revision > 0 ) {
+					RISE::Cst::CstHeadVersion stale = head; stale.revision -= 1;
+					Check( ext->InsertChunk( chunk, &stale ).status == "conflict", tag + "a stale base is refused too" );
+				}
+				Check( owner.ListProposals().empty(), tag + "nothing reached the proposal queue" );
+				const Agent::AgentChunkResult ok = ext->InsertChunk( chunk, &head );
+				Check( ok.status == "staged" && ok.headVersion == head, tag + "the CURRENT head as base stages, pinned to it" );
+			} );
+
+	// (2)+(3) The approval veto.  The proposing session is ARMED; its pre-check is switched off (the
+	// seam) so an escaping proposal reaches the queue -- standing in for anything a stage-time check
+	// could miss -- and the session is DESTROYED before approval (the harness disconnected).  The Owner's
+	// approval must still be judged by the staged context.
+	withExt( "agentcrud_s7r3_veto.RISEscene",
+		[&]( Job* pJob, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+			ext->ArmOutputPathContainment();
+			const std::string root = ext->ProjectRoot();
+			ext->ForTest_SetOutputPathPrechecks( false );
+			const Agent::AgentChunkResult st = ext->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern /tmp/rise_s7_r3_escape/out\n\ttype PNG\n}\n" );
+			Check( st.status == "staged", "S7-R3 (premise) with the pre-check off, the escaping insert stages (" + st.status + ")" );
+			const std::uint64_t id = pendingId( owner );
+			ext->AttachController( nullptr );
+			ext.reset();   // the harness is gone
+			const Agent::AgentSession::AgentResolveResult rr = owner.ResolveProposal( id, /*approve*/ true );
+			Check( rr.ok && rr.status == "rejected" && rr.message.find( "output-path containment" ) != std::string::npos,
+			       "S7-R3 MONEY: the Owner's approval is VETOED by the staged output-path context (" + rr.status + ": " +
+			       rr.message.substr( 0, 200 ) + ")" );
+			Check( !S7TreeOrBytesCarry( pJob, "/tmp/rise_s7_r3_escape" ), "S7-R3 and nothing outside the root reached the document" );
+			( void )root;
+		} );
+
+	// A contained proposal is approved and lands; a cache directory that became user data between stage
+	// and approval is vetoed at approval (the commit-time context is re-judged, not the stage-time verdict).
+	withExt( "agentcrud_s7r3_ok.RISEscene",
+		[&]( Job* pJob, TestController&, Agent::AgentSession& owner, std::unique_ptr<Agent::AgentSession>& ext ) {
+			ext->ArmOutputPathContainment();
+			const std::string root = ext->ProjectRoot();
+			const Agent::AgentChunkResult st = ext->InsertChunk(
+				"file_rasterizeroutput\n{\n\tpattern " + root + "/rendered/s7r3/out\n\ttype PNG\n}\n" );
+			Check( st.status == "staged", "S7-R3 a contained file output stages" );
+			const Agent::AgentSession::AgentResolveResult rr = owner.ResolveProposal( pendingId( owner ), true );
+			Check( rr.ok && rr.status == "applied" && S7TreeOrBytesCarry( pJob, root + "/rendered/s7r3/out" ),
+			       "S7-R3 MONEY: approving a contained proposal LANDS it (" + rr.status + ": " + rr.message.substr( 0, 160 ) + ")" );
+
+			std::error_code ec;
+			const std::filesystem::path late = std::filesystem::path( root ) / "caches" / "s7r3_late";
+			std::filesystem::remove_all( late, ec );
+			const Agent::AgentChunkResult st2 = ext->InsertChunk( "simulation_cache\n{\n\tname s7r3late\n\tcache caches/s7r3_late\n}\n" );
+			Check( st2.status == "staged", "S7-R3 a new (nonexistent) cache directory stages" );
+			std::filesystem::create_directories( late, ec );
+			{ std::ofstream o( ( late / "user.txt" ).string() ); o << "user"; }
+			const Agent::AgentSession::AgentResolveResult rr2 = owner.ResolveProposal( pendingId( owner ), true );
+			Check( rr2.status == "rejected" && rr2.message.find( "output-path containment" ) != std::string::npos,
+			       "S7-R3 a cache directory that filled with user data before approval is vetoed AT approval (" +
+			       rr2.status + ")" );
+			std::filesystem::remove_all( late, ec );
+		} );
+
+	// P2-b: the DECLARED scene path roots arming, not the Job's load identity.
+	{
+		const std::string bundleTmp = TempPath( "agentcrud_s7r3_bundle_starter.RISEscene" );   // the "app bundle" copy
+		Job* pJob = LoadScene( kScene, bundleTmp );
+		Check( pJob != nullptr, "S7-R3/P2-b starter loads (its load identity names the 'bundle' directory)" );
+		if( pJob ) {
+			const std::string bundleDir = std::filesystem::path( bundleTmp ).parent_path().string();
+			std::unique_ptr<Agent::AgentSession> s = Agent::AgentSession::WrapJob( pJob );
+			s->SetDeclaredScenePath( "" );   // untitled
+			s->ArmOutputPathContainment();
+			Check( s->ProjectRoot().empty(), "S7-R3/P2-b an untitled (declared \"\") scene arms with NO root" );
+			Check( !s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + bundleDir + "/rendered/x\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b an in-'bundle' rendered/ pattern is refused for an untitled scene" );
+			Check( !s->InsertChunk( "simulation_cache\n{\n\tname s7r3u\n\tcache caches/s7r3u\n}\n" ).applied,
+			       "S7-R3/P2-b a relative cache is refused for an untitled scene" );
+			// Save-As: the host declares the new path and re-arms; the new root applies.
+			const std::string newDir = RISE::TestSupport::ScratchBaseDir() + "/s7r3_saved_as";
+			std::error_code ec;
+			std::filesystem::create_directories( newDir, ec );
+			s->SetDeclaredScenePath( newDir + "/scene.RISEscene" );
+			s->ArmOutputPathContainment();
+			char rp[PATH_MAX];
+			const std::string newCanon = ::realpath( newDir.c_str(), rp ) ? std::string( rp ) : newDir;
+			Check( s->ProjectRoot() == newCanon, "S7-R3/P2-b after re-arm the root is the declared file's directory (" +
+			       s->ProjectRoot() + ")" );
+			Check( s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + newCanon + "/rendered/x\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b a pattern under the NEW root's rendered/ applies" );
+			Check( !s->InsertChunk( "file_rasterizeroutput\n{\n\tpattern " + bundleDir + "/rendered/y\n\ttype PNG\n}\n" ).applied,
+			       "S7-R3/P2-b the old (bundle) root no longer applies" );
+			s.reset();
+			pJob->release();
+			std::filesystem::remove_all( newDir, ec );
+		}
+		std::remove( bundleTmp.c_str() );
+	}
+}
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -23458,6 +23615,7 @@ int main()
 	TestOutputPathContainment();
 	TestOutputPathCommentSplice();
 	TestOutputPathBatchCommitVeto();
+	TestOutputPathStagingAndApproval();
 	TestInsertRejections();
 	TestRemove();
 	TestConflictGate();

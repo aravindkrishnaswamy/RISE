@@ -63,6 +63,7 @@
 #define RISE_AGENT_PROJECTROOTJAIL_
 
 #include "../Parsers/ChunkDescriptor.h"   // OutputPathBase
+#include "../Interfaces/IJobPriv.h"        // ICstCommitVeto
 
 #include <cstdint>
 #include <map>
@@ -265,6 +266,33 @@ namespace RISE
 
 		//! The parameter names that carry the flag on any chunk.
 		const std::set<std::string>& OutputPathParameterNames();
+
+		//! Doc 92 S7 round 3: an IMMUTABLE armed context -- root, scene directory, cwd and the armed
+		//! baseline counts -- and the policy over it, as a commit veto.  An armed AgentSession builds one
+		//! when it arms and installs it around its own commits; every proposal it stages carries a
+		//! shared reference, which SceneEditController::ResolveProposal installs around the approved
+		//! commit -- so the check still runs at approval, against the context the proposal was staged
+		//! under, even after the proposing session (or harness) is gone.  Thread-safe (read-only).
+		class OutputPathCommitVeto : public ICstCommitVeto
+		{
+		public:
+			OutputPathCommitVeto( const OutputPathContext& armed, const OutputPathKeyCounts& baseline );
+			//! "" when retaining `candidate` (judged as a TREE and as its re-parse) in place of `head`
+			//! keeps every flagged value authored or acceptable as new; otherwise the refusal.
+			std::string Check( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const;
+			std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const override
+			{
+				return Check( head, candidate );
+			}
+			//! The armed context with the file-output pattern prefix read NOW from the writer's own
+			//! resolver (Rendering/FileRasterizerOutput.h ResolveFileOutputPattern).
+			OutputPathContext ContextNow() const;
+			const OutputPathContext&   Armed() const    { return mArmed; }
+			const OutputPathKeyCounts& Baseline() const { return mBaseline; }
+		private:
+			const OutputPathContext   mArmed;
+			const OutputPathKeyCounts mBaseline;
+		};
 	}
 }
 

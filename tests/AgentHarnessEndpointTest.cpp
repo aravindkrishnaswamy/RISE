@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
+#include <climits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1142,6 +1144,70 @@ static void TestHeadless( const std::string& scenePathA )
 	}
 }
 
+//////////////////////////////////////////////////////////////////////
+// 7. Doc 92 S7 round 3 (P2-b): the endpoint roots output-path
+//    containment at the scene path the host DECLARES.  The GUI's untitled
+//    starter is loaded from the app bundle, so its Job load identity names
+//    the bundle; the host declares "" for it.  Save-As re-attaches with the
+//    new path (RenderViewModel.reattachHarnessScene).
+//////////////////////////////////////////////////////////////////////
+
+static std::string FileOutputArgs( const std::string& pattern )
+{
+	return "{\"chunkText\":\"file_rasterizeroutput\\n{\\n\\tpattern " + pattern + "\\n\\ttype PNG\\n}\\n\"}";
+}
+
+static void TestS7DeclaredScenePath( const std::string& starterPath )
+{
+	std::printf( "=== 7. S7 declared scene path (untitled starter, Save-As re-attach) ===\n" );
+	const std::string dir = MakeDir( "s7_declared" );
+	LiveScene S;
+	Check( S.Open( starterPath ), "the 'bundle' starter opens (job + controller)" );
+	char rp[PATH_MAX];
+	const std::string starterDir = ::realpath( std::filesystem::path( starterPath ).parent_path().c_str(), rp )
+		? std::string( rp ) : std::filesystem::path( starterPath ).parent_path().string();
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = dir;
+	opt.appVersion = "test";
+	std::string err;
+	Check( ep.Start( HarnessAccess::Review, opt, err ), "Start(Review): " + err );
+
+	// Untitled: the host declares "".
+	AgentHarnessEndpoint::SceneSnapshot untitled = S.Snapshot();
+	untitled.scenePath.clear();
+	ep.AttachScene( untitled );
+	HttpResp init = Post( ep.Port(), ep.Token(), "", kInit );
+	HttpResp r1 = Post( ep.Port(), ep.Token(), init.sessionId,
+		Call( 2, "insert_chunk", FileOutputArgs( starterDir + "/rendered/in_bundle" ) ) );
+	Check( r1.body.find( "is not an output location" ) != std::string::npos,
+	       "untitled: an in-'bundle' rendered/ pattern is refused at staging (" + r1.body.substr( 0, 160 ) + ")" );
+	HttpResp r2 = Post( ep.Port(), ep.Token(), init.sessionId,
+		Call( 3, "insert_chunk", "{\"chunkText\":\"simulation_cache\\n{\\n\\tname s7u\\n\\tcache caches/s7u\\n}\\n\"}" ) );
+	Check( r2.body.find( "is not an output location" ) != std::string::npos,
+	       "untitled: a relative cache is refused at staging" );
+	Check( S.Proposals() == 0, "untitled: nothing was staged" );
+
+	// Save-As: the host re-attaches with the new path; the new root applies.
+	const std::string newDir = MakeDir( "s7_saved_as" );
+	const std::string newCanon = ::realpath( newDir.c_str(), rp ) ? std::string( rp ) : newDir;
+	AgentHarnessEndpoint::SceneSnapshot saved = S.Snapshot();
+	saved.scenePath = newDir + "/scene.RISEscene";
+	ep.AttachScene( saved );
+	init = Post( ep.Port(), ep.Token(), "", kInit );
+	HttpResp r3 = Post( ep.Port(), ep.Token(), init.sessionId,
+		Call( 4, "insert_chunk", FileOutputArgs( newCanon + "/rendered/after_save_as" ) ) );
+	Check( r3.body.find( "staged" ) != std::string::npos && S.Proposals() == 1,
+	       "after Save-As: a pattern under the NEW root's rendered/ stages (" + r3.body.substr( 0, 160 ) + ")" );
+	HttpResp r4 = Post( ep.Port(), ep.Token(), init.sessionId,
+		Call( 5, "insert_chunk", FileOutputArgs( starterDir + "/rendered/in_bundle" ) ) );
+	Check( r4.body.find( "is not an output location" ) != std::string::npos && S.Proposals() == 1,
+	       "after Save-As: the old ('bundle') location is refused" );
+	ep.Stop();
+	S.Close();
+}
+
 int main()
 {
 	AgentSession::SetBuildPlanGateDefaultEnabled( false );
@@ -1160,6 +1226,10 @@ int main()
 	TestProxy( a, b );
 	TestProxyReview( a, b, (std::uint64_t)other );
 	TestHeadless( a );
+	{
+		const std::string bdir = MakeDir( "s7_bundle_resources" );
+		TestS7DeclaredScenePath( WriteFile( bdir + "/empty_starter.RISEscene", SceneText( "s7_starter" ) ) );
+	}
 
 	kill( other, SIGKILL );
 	int st = 0;

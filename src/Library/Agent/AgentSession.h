@@ -2650,7 +2650,7 @@ namespace RISE
 		//! above (R1c(i)) for rasterizer KINDS.
 		bool AgentIntegratorPinIsExplicitlyClassified( const std::string& pin );
 
-		class AgentSession : private ICstCommitVeto   // Doc 92 S7 round 2: the commit veto (IJobPriv.h)
+		class AgentSession
 		{
 		public:
 			//! Load `path` into a fresh Job via the canonical CST path and
@@ -2740,6 +2740,13 @@ namespace RISE
 			void ArmOutputPathContainment();
 			void ArmOutputPathContainment( const std::string& root );
 			bool OutputPathContainmentArmed() const { return mOutputPathArmed; }
+
+			//! Doc 92 S7 round 3 (P2-b): the scene path the HOST declares for this session, which arming
+			//! uses INSTEAD of the Job's load identity.  The GUI declares "" for an untitled scene -- whose
+			//! Job was loaded from the app bundle's starter, so its load identity names the signed bundle --
+			//! and an empty declared path means NO root and no scene directory: every new output value is
+			//! refused.  Call before arming (AgentHarnessEndpoint does, before building the adapter).
+			void SetDeclaredScenePath( const std::string& path ) { mHasDeclaredScenePath = true; mDeclaredScenePath = path; }
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
@@ -9402,7 +9409,20 @@ namespace RISE
 			bool                  mOutputPathArmed = false;
 			bool                  mOutputPathPrechecks = true;   //!< ForTest_SetOutputPathPrechecks
 			OutputPathContext     mOutputPathContext;
-			OutputPathKeyCounts   mOutputPathBaseline;   //!< OutputPathValueKey() counts of the armed document
+			//! Doc 92 S7 round 3: the armed context + baseline + policy, IMMUTABLE once built (re-arming builds a
+			//! new one).  Installed as the commit veto around this session's commits, and shared with every
+			//! proposal this session stages so the Owner's approval is judged against the same context.
+			std::shared_ptr<const OutputPathCommitVeto> mOutputPathVeto;
+			bool                  mHasDeclaredScenePath = false;
+			std::string           mDeclaredScenePath;
+			//! The head the last pre-commit output-path check judged (the staging pin, round 3 P2-a(2)).
+			mutable bool                      mHaveOutputPathCheckHead = false;
+			mutable RISE::Cst::CstHeadVersion mOutputPathCheckHead;
+			//! Pin `p` (about to be staged) to the head its output-path check judged and attach this
+			//! session's immutable veto.  Returns "" or a conflict message when the caller's explicit base
+			//! is not the head that was checked.
+			std::string PrepareProposalForStaging_( bool& hasExplicitBaseVersion, RISE::Cst::CstHeadVersion& baseVersion,
+			                                        std::shared_ptr<const ICstCommitVeto>& commitVeto );
 
 			//! Doc 92 S7 funnel checks ("" = allowed; "" whenever unarmed).
 			//! Every one judges the FULL candidate document re-parsed from its
@@ -9411,9 +9431,6 @@ namespace RISE
 			//! batch) plus the armed baseline.
 			std::string CheckOutputPathDelta_( const RISE::Cst::Document& head,
 			                                   const RISE::Cst::Document& candidate ) const;
-			//! The context with the file-output pattern prefix filled in from
-			//! the writer's own resolver (read at check time).
-			OutputPathContext OutputPathContextNow_() const;
 			//! Apply one edit to a COPY of a document exactly as the commit
 			//! would (the batch-element primitive the batch preview uses).
 			bool ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const;
@@ -9421,21 +9438,24 @@ namespace RISE
 			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
 			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
 
-			//! Doc 92 S7 round 2 (ICstCommitVeto): the output-path delta on the EXACT document a Job commit is
-			//! about to retain -- after batch isolation, on the per-element fallback, on the live (controller)
-			//! and headless paths alike -- judged on the tree AND on its re-parse.  "" when unarmed.
-			std::string VetoCstCommit( const RISE::Cst::Document& head, const RISE::Cst::Document& candidate ) const override;
-
-			//! Installs this session's commit veto on the calling thread for one agent call (a no-op when
-			//! unarmed) and, when `foldInto` is given, appends the veto's refusal to that message on exit.
+			//! Doc 92 S7 round 2/3: installs this session's commit veto (mOutputPathVeto -- the output-path
+			//! delta on the EXACT document a Job commit is about to retain, tree AND re-parse) on the calling
+			//! thread for one agent call; a no-op when unarmed.  FoldInto appends the veto's refusal, if one
+			//! fired, to a result message EXPLICITLY (round 3 P3: never from a destructor, which reaches the
+			//! caller only under NRVO).
 			struct CommitVetoScope_
 			{
-				CommitVetoScope_( const AgentSession& s, std::string* foldInto );
-				~CommitVetoScope_();
+				explicit CommitVetoScope_( const AgentSession& s );
+				void FoldInto( std::string& message );
 				ScopedCstCommitVeto scope;
-				std::string*        fold;
 				bool                armed;
 			};
+			//! The commit bodies, wrapped by ProposePatchImpl_ / InsertChunkImpl_ which install the veto and
+			//! fold its refusal into the result before returning (round 3 P3).
+			AgentPatchResult ProposePatchImplCore_( const AgentSetPatch& patch, std::size_t deferIndex );
+			AgentChunkResult InsertChunkImplCore_( const std::string& chunkText,
+			                                       const RISE::Cst::CstHeadVersion* baseOrNull,
+			                                       std::size_t deferIndex );
 
 			//! compare_to_reference: the HOST-registered reference set (see
 			//! SetReferenceImages's doc).  Empty until a host registers at
