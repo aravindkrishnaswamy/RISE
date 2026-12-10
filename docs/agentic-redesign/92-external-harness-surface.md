@@ -125,6 +125,13 @@ scene's own file, and create files under the project root without per-edit appro
     `cache` of every simulation chunk: `cloth`, `fire`, `premixed_burner`, `rigid`, `liquid`,
     `simulation_group`, `simulation_cache` (the scene's directory). `AbiAndCodeInvariantsTest`
     trips on an output-looking `Filename`/`String` parameter without it.
+  - **Root (review round 3).** Arming takes the root from the scene path the HOST declares
+    (`AgentSession::SetDeclaredScenePath`; the GUI endpoint declares its `scenePath`), not from the
+    Job's load identity. An untitled GUI scene is loaded from the app bundle's starter, so its
+    identity names `RISE.app/Contents/Resources`. The host declares `""` for it, which means no
+    root and no scene directory: every new output value is refused. Save-As re-attaches the
+    endpoint scene (`RenderViewModel.reattachHarnessScene`), which rebuilds the sessions and
+    re-arms the root, scene directory and baseline (the S9 rule, wired for Save-As).
   - **Who.** `AgentMcpAdapter` arms every non-`InProcess` session in its constructor;
     `McpSessionClass` is a required constructor argument, so a new host fails to compile rather
     than defaulting to unarmed. Arming records the root (the loaded scene's directory, resolved
@@ -176,6 +183,18 @@ scene's own file, and create files under the project root without per-edit appro
     - The document-only Job commits (`ApplyCstInsert/Remove/DeleteCameraChunk`,
       `ApplyCstFilmEdit`, `ApplyCstEnvironmentEdit`) are GUI-only and carry no flagged parameter;
       they are not vetoed.
+    - **Review approval (round 3).** A GuiReview session only stages; the Owner commits later in
+      `SceneEditController::ResolveProposal`, on the main thread, where no session is running.
+      So the armed context is an immutable `OutputPathCommitVeto` (root, scene directory,
+      baseline counts, policy). Every proposal the session stages carries a shared reference to
+      it, and `ResolveProposal` installs it as that thread's commit veto around the approved
+      commit. The approval is therefore judged against the staging context even after the harness
+      has disconnected, and a commit-time change (for example a new cache directory that filled
+      with user files) is caught at approval.
+      - `StageProposal` refuses an explicit base that is not the current head
+        (`StageRefusal::BaseNotCurrent`; this applies to every session).
+      - An armed proposal is pinned to the head its output-path check judged. A head that moved
+        in between is a conflict, never a stamp of H'.
     - Also from round 2: `propose_patches` scans every element against the real head up front
       (one escaping element refuses the batch, like `insert_chunks`), and an armed session refuses
       a patch that does not apply to the document it is judged against.
@@ -548,6 +567,10 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     and the check share.
   - `AgentSession::ArmOutputPathContainment` and `CheckOutputPathDelta*_`, plus the universal
     `WhyPatchValueDoesNotRoundTrip`.
+  - Round 3: `OutputPathCommitVeto` (`ProjectRootJail.h`, the immutable armed context);
+    `AgentProposal::commitVeto`, `StageProposal`'s `StageRefusal`, and the approval veto in
+    `ResolveProposal`; `AgentSession::SetDeclaredScenePath`; `AgentHarnessEndpoint::CreateAdapter`
+    declares the host path; `RenderViewModel.reattachHarnessScene` on Save-As.
   - Round 2: `ICstCommitVeto` / `ScopedCstCommitVeto` (`IJobPriv.h`); `Job::CstCommitVetoed_` at
     `RederiveCstDocumentFull_` and `DeriveEditedCstDocument_`; `AgentSession` implements the veto
     (tree AND re-parse) and installs it per call (`CommitVetoScope_`).
@@ -574,6 +597,18 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     - the unterminated-`/*` tree/re-parse case;
     - an absent pattern;
     - an unarmed control.
+  - `AgentChunkCrudTest` round 3 (`TestOutputPathStagingAndApproval`):
+    - future and stale explicit bases are refused at stage time, armed and unarmed;
+    - an escaping proposal staged with the pre-check off is vetoed at approval after the
+      proposing session is destroyed;
+    - a contained proposal is approved and lands;
+    - a cache directory that filled with user files between stage and approval is vetoed at
+      approval;
+    - an untitled (declared `""`) scene has no root, and re-arming on a declared path applies the
+      new root.
+  - `AgentHarnessEndpointTest` section 7: the endpoint with an untitled starter (declared `""`)
+    refuses an in-"bundle" `rendered/` pattern and a relative cache; after a Save-As re-attach
+    the new root applies and the old location is refused.
   - `AgentRevertRevisionTest`: a revert to a co-edited outside path is refused; a baseline path
     is restored.
   - `AgentMcpAdapterTest`: per-class arming.
@@ -584,6 +619,9 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Restore the patch pre-filter and drop the round-trip rule: the reviewer's sequence leaves a
     live outside pattern.
   - Do not arm in the adapter: the Headless/GuiFull insert lands.
+  - Round 3: install no veto in `ResolveProposal`: the escaping approval and the filled-cache
+    approval land. Ignore the declared scene path: the untitled starter is rooted at the
+    "bundle" (crud and endpoint tests go red).
   - Round 2: turn off the up-front batch scan, the does-not-apply refusal and the veto: the exact
     2-element `propose_patches` repro lands the absolute cache. Read only the re-parse: the
     unterminated-`/*` insert lands an outside pattern in the live tree.
@@ -749,7 +787,8 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - `AgentViewportReadTest`: `viewportCamera`.
 - **Red-proof.** Take `mMutex` in `ListAgentActivity`: the poll times out. Route
   `resolve_proposal` for `GuiFull`: the unroutable check fails.
-- **S7 re-arm (review round 1).** A GUI session's output-path containment is keyed to the document
+- **S7 re-arm (review round 1; Save-As wired in round 3).** A GUI session's output-path
+  containment is keyed to the document
   it was armed on. When the document identity changes, the session must RE-ARM
   (`ArmOutputPathContainment`: root, scene directory and baseline). That covers a new or reopened
   scene, Save As, and a first save of an untitled scene. Otherwise its root and baseline describe
