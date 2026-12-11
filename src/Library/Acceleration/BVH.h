@@ -685,7 +685,7 @@ namespace RISE
 
 			if( !parallel ) {
 				BuildRecursive( nodes, 0, idx, 0, (uint32_t)prims.size(),
-				                primBox, primCentroid, rootBox, rootCentroidBox );
+				                primBox, primCentroid, rootBox, rootCentroidBox, 0 );
 			} else {
 				BuildParallel( idx, primBox, primCentroid, rootBox, rootCentroidBox );
 			}
@@ -733,11 +733,12 @@ namespace RISE
 			const std::vector<BoundingBox>& primBox,
 			const std::vector<Point3>&      primCentroid,
 			const BoundingBox&              parentBox,
-			const BoundingBox&              centroidBox )
+			const BoundingBox&              centroidBox,
+			const uint32_t                  depth )
 		{
 			uint32_t mid = 0;
 			BoundingBox leftCBox, rightCBox;
-			if( !SplitNode( out[nodeIdx], idx, first, last, primBox, primCentroid, centroidBox, mid, leftCBox, rightCBox ) ) {
+			if( !SplitNode( out[nodeIdx], idx, first, last, primBox, primCentroid, centroidBox, depth, mid, leftCBox, rightCBox ) ) {
 				return;
 			}
 			// Allocate two children, contiguous (Node[leftIdx], Node[leftIdx+1]).
@@ -748,8 +749,8 @@ namespace RISE
 			out[nodeIdx].primCount       = 0;
 			// (splitAxis was set by SplitNode)
 
-			BuildRecursive( out, leftIdx,     idx, first, mid,  primBox, primCentroid, parentBox, leftCBox );
-			BuildRecursive( out, leftIdx + 1, idx, mid,   last, primBox, primCentroid, parentBox, rightCBox );
+			BuildRecursive( out, leftIdx,     idx, first, mid,  primBox, primCentroid, parentBox, leftCBox, depth + 1 );
+			BuildRecursive( out, leftIdx + 1, idx, mid,   last, primBox, primCentroid, parentBox, rightCBox, depth + 1 );
 		}
 
 		// One node of the build: its tight box, and either a leaf (false) or
@@ -763,6 +764,7 @@ namespace RISE
 			const std::vector<BoundingBox>& primBox,
 			const std::vector<Point3>&      primCentroid,
 			const BoundingBox&              centroidBox,
+			const uint32_t                  depth,
 			uint32_t&                       midOut,
 			BoundingBox&                    leftCBoxOut,
 			BoundingBox&                    rightCBoxOut )
@@ -781,7 +783,8 @@ namespace RISE
 			SetNodeBox( node, tightBox );
 
 			// Leaf-termination conditions.
-			if( count <= cfg.maxLeafSize ) {
+			const uint32_t maxLeafCap = std::min<uint32_t>( cfg.maxLeafSize, UINT16_MAX );
+			if( count <= maxLeafCap || ( depth >= 48 && count <= UINT16_MAX ) ) {
 				MakeLeaf( node, first, count );
 				return false;
 			}
@@ -794,13 +797,17 @@ namespace RISE
 			const Scalar cMin = AxisVal( centroidBox.ll, axis );
 			const Scalar cMax = AxisVal( centroidBox.ur, axis );
 
-			// Degenerate centroid box: all centroids coincide on this
-			// axis — no useful split.  Fall back to a leaf.
-			if( cMax - cMin < 1e-12 ) {
+			// A degenerate leaf must still fit its uint16_t primitive count.
+			const bool degenerate = cMax - cMin < 1e-12;
+			if( degenerate && count <= UINT16_MAX ) {
 				MakeLeaf( node, first, count );
 				return false;
 			}
 
+			// Above depth 28, median splits bound the remaining depth.
+			uint32_t mid = first;
+			bool median = degenerate || depth >= 28;
+			if( !median ) {
 			// SAH binning.
 			const uint32_t B = cfg.binCount;
 			std::vector<Bin> bins( B );
@@ -879,15 +886,13 @@ namespace RISE
 				}
 			}
 
-			// SAH says splitting is worse than a leaf — accept the leaf.
-			if( bestSplit < 0 ) {
-				MakeLeaf( node, first, count );
-				return false;
-			}
-
+			// Oversized leaves and pathological outlier peels use a strict
+			// centroid median. Tie-breaking by input index is deterministic.
+			median = bestSplit < 0 || ( count > 64 &&
+				std::min( leftCount[bestSplit], rightCount[bestSplit] ) < count / 32 );
+			if( !median ) {
 			// Partition idx[first..last) by bin.
 			const Scalar splitVal = cMin + (cMax - cMin) * (Scalar)( bestSplit + 1 ) / (Scalar)B;
-			uint32_t mid = first;
 			for( uint32_t i = first; i < last; ++i ) {
 				const Scalar c = AxisVal( primCentroid[ idx[i] ], axis );
 				if( c < splitVal ) {
@@ -896,17 +901,18 @@ namespace RISE
 				}
 			}
 
-			// Edge case: partitioning collapsed to one side (e.g.
-			// exactly-on-boundary primitives).  Fall back to median.
-			if( mid == first || mid == last ) {
+			}
+			}
+			if( median || mid == first || mid == last ) {
 				mid = first + count / 2;
 				std::nth_element(
 					idx.begin() + first,
 					idx.begin() + mid,
 					idx.begin() + last,
 					[&]( uint32_t a, uint32_t b ){
-						return AxisVal( primCentroid[a], axis ) <
-						       AxisVal( primCentroid[b], axis );
+						const Scalar ca = AxisVal( primCentroid[a], axis );
+						const Scalar cb = AxisVal( primCentroid[b], axis );
+						return ca < cb || ( ca == cb && a < b );
 					});
 			}
 
@@ -939,6 +945,7 @@ namespace RISE
 			int children[2] = { -1, -1 };	// TopNode indices when split
 			int task = -1;					// local tree index when a pool task builds it
 			uint32_t first = 0, last = 0;
+			uint32_t depth = 0;
 			BoundingBox centroidBox;
 		};
 
@@ -975,7 +982,7 @@ namespace RISE
 				const uint32_t first = top[t].first, last = top[t].last;
 				const BoundingBox cbox = top[t].centroidBox;
 				Node node{};
-				if( !SplitNode( node, idx, first, last, primBox, primCentroid, cbox, mid, lc, rc ) ) {
+				if( !SplitNode( node, idx, first, last, primBox, primCentroid, cbox, depth, mid, lc, rc ) ) {
 					top[t].node = node;	// a leaf
 					continue;
 				}
@@ -985,6 +992,7 @@ namespace RISE
 				top.push_back( TopNode{} );
 				top.push_back( TopNode{} );
 				top[t].children[0] = l; top[t].children[1] = l + 1;
+				top[l].depth = top[l + 1].depth = depth + 1;
 				top[l].first = first; top[l].last = mid; top[l].centroidBox = lc;
 				top[l + 1].first = mid; top[l + 1].last = last; top[l + 1].centroidBox = rc;
 				work.push_back( std::make_pair( l + 1, depth + 1 ) );
@@ -997,7 +1005,7 @@ namespace RISE
 				std::vector<Node>& out = local[k];
 				out.reserve( 2 * ( t.last - t.first ) );
 				out.push_back( Node{} );
-				BuildRecursive( out, 0, idx, t.first, t.last, primBox, primCentroid, t.centroidBox, t.centroidBox );
+				BuildRecursive( out, 0, idx, t.first, t.last, primBox, primCentroid, t.centroidBox, t.centroidBox, t.depth );
 			} );
 
 			size_t total = 1;
