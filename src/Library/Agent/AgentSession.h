@@ -2685,7 +2685,12 @@ namespace RISE
 			static std::unique_ptr<AgentSession> WrapJob( IJobPriv* job,
 			                                               AgentAuthority authority = AgentAuthority::Owner,
 			                                               std::shared_ptr<AgentImageCache> sharedImageCache =
-			                                                   std::shared_ptr<AgentImageCache>() );
+			                                                   std::shared_ptr<AgentImageCache>(),
+			                                               SceneEditController* controller = nullptr );
+			//! `controller` (doc 93 P4): attached from the start.  A session
+			//! constructed on a thread other than the one that commits (the harness
+			//! endpoint's serve thread) must pass it: construction classifies the
+			//! retained Document, which only the controller's lock keeps alive.
 
 			//! Allocate a cache for a group of sessions that should share one
 			//! view of "the last render" (the GUIs' three in-app sessions).
@@ -2700,6 +2705,13 @@ namespace RISE
 			//! authority (Owner / External).  Wire-immutable -- never
 			//! changed after construction.
 			AgentAuthority Authority() const { return mAuthority; }
+
+			//! Doc 93 P4: this session serves an external harness (AgentMcpAdapter
+			//! says so for every class but InProcess; the host's call, never the
+			//! wire's).  Such a session runs on the endpoint's serve thread, so every
+			//! read of the live managers is parked (ReadLiveScene_).
+			void SetExternalHarness() { mExternalHarness = true; }
+			bool IsExternalHarness() const { return mExternalHarness; }
 
 			//! Secure-MCP slice 5c: a human-readable, caller-supplied label
 			//! naming WHO this session speaks for -- stamped into every
@@ -2926,6 +2938,9 @@ namespace RISE
 			//! wrapped Job and the live controller (null when headless).
 			IJobPriv* SimulationJob() const { return mJob; }
 			SceneEditController* SimulationController() const { return mController; }
+			//! The Job's simulation-cache identity, read under the commit lock when a
+			//! controller is attached (a Save As in the window rewrites both strings).
+			void ReadSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
 
 			//! The canonical `.RISEscene` text of the head -- SerializeCst of
 			//! the retained CST Document.  Returns "" when the Job retains no
@@ -4890,7 +4905,8 @@ namespace RISE
 				IJobPriv* job, AgentSessionMode mode,
 				AgentAuthority authority = AgentAuthority::Owner,
 				std::shared_ptr<AgentImageCache> sharedImageCache =
-					std::shared_ptr<AgentImageCache>() );
+					std::shared_ptr<AgentImageCache>(),
+				SceneEditController* controller = nullptr );   //!< see WrapJob
 
 			//! LoadFromFile, with the session mode pinned (see
 			//! WrapJobWithSessionMode).  Null when the scene fails to load.
@@ -4968,6 +4984,9 @@ namespace RISE
 				unsigned int width = 0;
 				unsigned int height = 0;
 				std::string  message;
+				//! !ok only: the scene could not be read just now (an edit or a
+				//! render is open in the window); the same call can succeed later.
+				bool         retriable = false;
 			};
 
 			//! Close the active element and advance: to the next element with
@@ -5649,6 +5668,7 @@ namespace RISE
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
 				std::string message;
+				bool        retriable = false;   //!< !ok only: the window was busy; the same call can succeed later
 			};
 
 			//! Place `element` by writing ONE local transform onto its ROOT
@@ -6739,6 +6759,9 @@ namespace RISE
 			//! Document the copy was taken from.
 			void ForTest_SetAfterHeadCopy( std::function<void()> hook ) { mAfterHeadCopyHook = std::move( hook ); }
 			void ForTest_SetBeforeHandoffCommit( std::function<void()> hook ) { mBeforeHandoffCommitHook = std::move( hook ); }
+			//! Test seam: runs after an insert_chunks / propose_patches call has landed
+			//! its last commit and before the results are stamped with a head version.
+			void ForTest_SetAfterBatchCommit( std::function<void()> hook ) { mAfterBatchCommitHook = std::move( hook ); }
 
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
@@ -9269,7 +9292,8 @@ namespace RISE
 			//! `sharedImageCache` null => allocate a PRIVATE cache (the
 			//! isolated default; see AgentImageCache's doc).
 			AgentSession( IJobPriv* job, bool owns, AgentAuthority authority,
-			              std::shared_ptr<AgentImageCache> sharedImageCache );
+			              std::shared_ptr<AgentImageCache> sharedImageCache,
+			              SceneEditController* controller = nullptr );
 			AgentSession( const AgentSession& );             // deleted
 			AgentSession& operator=( const AgentSession& );  // deleted
 
@@ -10419,7 +10443,8 @@ namespace RISE
 			//! matches both launch switches' TRUE defaults.  A static taking
 			//! the constructor's own parameter so the initializer list can
 			//! run it without depending on member-initialization order.
-			static bool JobStartedEmpty_( IJobPriv* job );
+			//! With a controller the head is read as a copy under its commit lock.
+			static bool JobStartedEmpty_( IJobPriv* job, SceneEditController* controller );
 
 			//! Does `doc` carry at least one form-bearing top-level chunk?
 			//! The ONE walk both SceneTextCarriesForm (which parses first) and
@@ -10814,7 +10839,7 @@ namespace RISE
 			//! text ("the geometry chunk `sdf_geometry`", "an object in the
 			//! scene").
 			bool TargetIsFormBearing_( const std::string& target, const std::string& kind,
-			                           std::string& outWhat ) const;
+			                           std::string& outWhat );
 
 			//! S2 (2026-08-11): the THIRD arm of the phase refusals (design
 			//! sec 4) -- is HAND-AUTHORING this geometry chunk refused because
@@ -11697,6 +11722,7 @@ namespace RISE
 			std::vector<std::pair<std::string, std::string> > mRetiredHandoffs;
 			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
 			std::function<void()> mBeforeHandoffReportHook;   //!< ForTest_SetBeforeHandoffReport
+			std::function<void()> mAfterBatchCommitHook;      //!< ForTest_SetAfterBatchCommit
 
 			//! While a hand-off answer is applied: the head THIS session last left.
 			//! `head` starts as the ticket's and moves only with the pass's own commits,
@@ -11708,10 +11734,17 @@ namespace RISE
 				RISE::Cst::CstHeadVersion head;
 				bool landed  = false;
 				bool foreign = false;
+				//! While set, a foreign head refuses the commit even after something
+				//! landed (environment_scene's dome binding).
+				bool exact   = false;
 			};
 			OwnHead_* mOwnHead = nullptr;
 			void NoteOwnCommit_( const RISE::Cst::CstHeadVersion& after )
 			{ if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; } }
+			//! Doc 93 P4: the head version an insert_chunks / propose_patches call may
+			//! report.  Outside a hand-off it gives the call an OwnHead_ of its own
+			//! and notes an edit someone else lands between its commits.
+			struct BatchHead_;
 			//! Has the host ended this session's commits (access revoked)?
 			bool HostEnded_() const { return mHostCommitVeto && mHostCommitVeto->CommitsEnded(); }
 			std::string IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
@@ -11732,10 +11765,11 @@ namespace RISE
 			//! hand-off pass runs on the endpoint's serve thread while the window's
 			//! main thread may re-derive the scene, so with a controller it runs
 			//! parked (doc 92 S9's endpoint-thread read audit); false = the park was
-			//! refused (an edit is open) and `body` did not run.  Outside a hand-off
-			//! -- every in-app call -- it just runs `body`.
+			//! refused (an edit is open) and `body` did not run.  In-app -- no
+			//! hand-off and no external harness -- it just runs `body`.
 			bool ReadLiveScene_( const std::function<void()>& body );
 			bool mParkLiveReads = false;
+			bool mExternalHarness = false;   //!< SetExternalHarness
 			//! Why the last refused ReadLiveScene_ was refused, as a clause ("a render
 			//! is running in the RISE window"), and whether waiting can help.
 			std::string mLiveReadRefusal;

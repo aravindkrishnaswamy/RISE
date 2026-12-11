@@ -944,7 +944,8 @@ namespace RISE
 		}
 
 		AgentSession::AgentSession( IJobPriv* job, bool owns, AgentAuthority authority,
-		                            std::shared_ptr<AgentImageCache> sharedImageCache )
+		                            std::shared_ptr<AgentImageCache> sharedImageCache,
+		                            SceneEditController* controller )
 			: mJob( job ), mOwnsJob( owns ), mAuthority( authority ),
 			  // No handle => a PRIVATE cache.  Isolation is the default; see
 			  // AgentImageCache's doc for why that matters (the hosted
@@ -958,7 +959,7 @@ namespace RISE
 			  // so this sees the real starting scene.  Deliberately NOT
 			  // inferred later from chunk counts -- a build in progress would
 			  // read as non-empty and silently end its own protocol.
-			  mStartedEmpty( JobStartedEmpty_( job ) ),
+			  mStartedEmpty( JobStartedEmpty_( job, controller ) ),
 			  mSessionMode( mStartedEmpty ? AgentSessionMode::Building
 			                              : AgentSessionMode::Refining )
 		{
@@ -973,6 +974,7 @@ namespace RISE
 			// together (BuildProtocolActive_), so a session that snapshotted
 			// them one instant apart could not disagree with itself later.
 			mBuildProtocolEnabled = BuildProtocolDefaultEnabled();
+			mController = controller;   // borrowed, as AttachController's is
 		}
 
 		//======================================================================
@@ -1003,9 +1005,18 @@ namespace RISE
 			return DocumentCarriesForm_( RISE::Cst::ParseToCst( sceneText ) );
 		}
 
-		bool AgentSession::JobStartedEmpty_( IJobPriv* job )
+		bool AgentSession::JobStartedEmpty_( IJobPriv* job, SceneEditController* controller )
 		{
 			if( !job ) return true;
+			if( controller ) {
+				// Doc 93 P4: the endpoint constructs sessions on its serve thread,
+				// and the window's next commit frees the retained Document.
+				bool has = false;
+				RISE::Cst::Document copy;
+				RISE::Cst::CstHeadVersion ignored;
+				controller->CopyAgentHeadDocument( has, copy, ignored );
+				return !has || !DocumentCarriesForm_( copy );
+			}
 			const RISE::Cst::Document* doc = job->GetCstDocument();
 			// NO RETAINED HEAD -> "started empty".  That is the fail-safe
 			// direction (gates ON), matching what both launch switches do when
@@ -1026,9 +1037,9 @@ namespace RISE
 
 		std::unique_ptr<AgentSession> AgentSession::WrapJobWithSessionMode(
 			IJobPriv* job, AgentSessionMode mode, AgentAuthority authority,
-			std::shared_ptr<AgentImageCache> sharedImageCache )
+			std::shared_ptr<AgentImageCache> sharedImageCache, SceneEditController* controller )
 		{
-			std::unique_ptr<AgentSession> s = WrapJob( job, authority, sharedImageCache );
+			std::unique_ptr<AgentSession> s = WrapJob( job, authority, sharedImageCache, controller );
 			// The PIN, and the only thing that differs from WrapJob.
 			// mStartedEmpty is deliberately left alone -- it is the const
 			// record of what the document actually was, and a pinned session
@@ -1278,11 +1289,12 @@ namespace RISE
 		}
 
 		std::unique_ptr<AgentSession> AgentSession::WrapJob( IJobPriv* job, AgentAuthority authority,
-		                                                     std::shared_ptr<AgentImageCache> sharedImageCache )
+		                                                     std::shared_ptr<AgentImageCache> sharedImageCache,
+		                                                     SceneEditController* controller )
 		{
 			if( !job ) return nullptr;
 			return std::unique_ptr<AgentSession>(
-				new AgentSession( job, /*owns=*/false, authority, sharedImageCache ) );
+				new AgentSession( job, /*owns=*/false, authority, sharedImageCache, controller ) );
 		}
 
 		void AgentSession::AttachController( SceneEditController* controller )
@@ -3499,6 +3511,12 @@ namespace RISE
 			if( !mJob ) return std::string();
 			const RISE::FileIdentity& id = mJob->GetCstLoadFileIdentity();
 			return id.captured ? id.filePath : std::string();
+		}
+
+		void AgentSession::ReadSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+		{
+			if( mController ) mController->ReadAgentSimulationSceneIdentity( sceneFile, sceneDirectory );
+			else if( mJob )   mJob->GetSimulationSceneIdentity( sceneFile, sceneDirectory );
 		}
 
 		void AgentSession::ArmOutputPathContainment()
@@ -13251,6 +13269,70 @@ namespace RISE
 			AttachChunkIssueWarnings( r, doc, chunkText );
 		}
 
+		namespace
+		{
+			//! Doc 93 P2: compares the head with the one THIS session last left
+			//! (AgentSession::OwnHead_) at every commit of a hand-off answer.
+			//! RunHandoff_ compares the versions before it starts, but a co-editor can
+			//! commit at any point after that look; the Job asks this veto at the commit
+			//! point, under the lock that serialises commits.  Until something of the
+			//! answer has landed, a foreign head refuses it.  After that the pass goes
+			//! on (its chunks belong together, and each is still judged against the
+			//! live document), and the foreign edit is noted.
+			template <class OwnHeadT>
+			class HandoffHeadPin_ : public ICstCommitVeto
+			{
+			public:
+				HandoffHeadPin_( const IJobPriv* job, OwnHeadT& own ) : mJob( job ), mOwn( own ) {}
+				std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+				{
+					if( !mJob || mJob->GetCstHeadVersion() == mOwn.head ) return std::string();
+					if( mOwn.exact ) {
+						mOwn.foreign = true;
+						return "someone else edited the document first";
+					}
+					if( mOwn.landed ) { mOwn.foreign = true; return std::string(); }
+					mFired = true;
+					return "the document changed while this answer was being applied";
+				}
+				bool Fired() const { return mFired; }
+			private:
+				const IJobPriv* mJob;
+				OwnHeadT&       mOwn;
+				mutable bool    mFired = false;
+			};
+
+		}
+
+		struct AgentSession::BatchHead_
+		{
+			explicit BatchHead_( AgentSession& session )
+			: s( session ), mine( session.mOwnHead == nullptr )
+			, start( mine ? session.ReadHeadVersion() : session.mOwnHead->head )
+			, pin( session.mJob, own ), scope( mine && session.mController ? &pin : nullptr )
+			{
+				own.head   = start;
+				own.landed = true;   // note a foreign edit, never refuse: the caller pins with baseHeadVersion
+				if( mine ) s.mOwnHead = &own;
+			}
+			~BatchHead_() { if( mine ) s.mOwnHead = nullptr; }
+			//! The head this call's last commit left -- never one read back later, which
+			//! may already hold someone else's edit.  If such an edit fell BETWEEN the
+			//! call's commits even that one contains it, so the version from before the
+			//! call is given, which makes the next guarded edit conflict.
+			RISE::Cst::CstHeadVersion Reported() const
+			{ return s.mOwnHead->foreign ? start : s.mOwnHead->head; }
+		private:
+			BatchHead_( const BatchHead_& );
+			BatchHead_& operator=( const BatchHead_& );
+			AgentSession&                   s;
+			const bool                      mine;
+			const RISE::Cst::CstHeadVersion start;
+			OwnHead_                        own;
+			const HandoffHeadPin_<OwnHead_> pin;
+			ScopedCstCommitVeto             scope;
+		};
+
 		std::vector<AgentPatchResult> AgentSession::ProposePatches( const std::vector<AgentSetPatch>& patches,
 		                                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
@@ -13319,6 +13401,7 @@ namespace RISE
 				}
 			}
 
+			const BatchHead_ callHead( *this );
 			EditBatchCollector_ batch;
 			batch.patchOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -13378,11 +13461,12 @@ namespace RISE
 				}
 			}
 			FlushEditBatch_();
+			if( mAfterBatchCommitHook ) mAfterBatchCommitHook();
 
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
-				// One head for the whole call -- see InsertChunks.
-				if( batch.flushedAny && out[i].status != "staged" ) out[i].headVersion = ReadHeadVersion();
+				// One head for the whole call, the call's own -- see InsertChunks.
+				if( batch.flushedAny && out[i].status != "staged" ) out[i].headVersion = callHead.Reported();
 
 				if( !out[i].reportedOrphans.empty() )
 				{
@@ -14894,6 +14978,7 @@ namespace RISE
 			// against its predecessors.  An element pinned to the caller's base
 			// version commits immediately (the conflict rule is per element).
 			FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+			const BatchHead_ callHead( *this );
 			EditBatchCollector_ batch;
 			batch.chunkOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -14922,6 +15007,7 @@ namespace RISE
 				while( out.size() < chunkTexts.size() ) out.push_back( ended );
 			}
 			FlushEditBatch_();
+			if( mAfterBatchCommitHook ) mAfterBatchCommitHook();
 
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
@@ -14930,7 +15016,8 @@ namespace RISE
 				// and an element refused by a gate before the flush stamped the
 				// pre-flush head -- echoing that back as baseHeadVersion would
 				// earn a guaranteed conflict.
-				if( batch.flushedAny && e.status != "staged" ) e.headVersion = ReadHeadVersion();
+				// Doc 93 P4: the call's OWN last head, never one read back here.
+				if( batch.flushedAny && e.status != "staged" ) e.headVersion = callHead.Reported();
 				// G2: fold this call's give-up notice (if any) into every
 				// element -- InsertChunk's OWN gate check sees the gate
 				// already disarmed by the up-front scan above, so it never
@@ -23515,7 +23602,7 @@ namespace RISE
 		}
 
 		bool AgentSession::TargetIsFormBearing_( const std::string& target, const std::string& kind,
-		                                          std::string& outWhat ) const
+		                                          std::string& outWhat )
 		{
 			outWhat.clear();
 			if( target.empty() ) return false;
@@ -23572,9 +23659,9 @@ namespace RISE
 			// So for a name the Document DOES carry, its DOCUMENT KIND wins
 			// outright over whatever the derived managers say -- this is a
 			// READ of the retained CST head (a document already parsed once
-			// at load), not a re-parse.  `mJob->GetCstDocument()` may be
-			// null (defensive); a null Document or a name the Document does
-			// not carry falls through to (3) unchanged.
+			// at load), not a re-parse (a copy taken under the commit lock).
+			// There may be none (defensive); then, or for a name the Document
+			// does not carry, this falls through to (3) unchanged.
 			//
 			// P1-1 fix round (2026-08-13): resolved via RISE::Cst::
 			// DocFindByNameAnyRole -- THE SAME resolver Job.cpp's
@@ -23600,8 +23687,10 @@ namespace RISE
 			// bearing -- so this fallback could never change this
 			// function's verdict either way, and skipping it keeps the call
 			// a pure by-name resolve.
-			if( IJobPriv* job = mJob ) {
-				if( const RISE::Cst::Document* doc = job->GetCstDocument() ) {
+			{
+				RISE::Cst::Document headCopy;
+				const RISE::Cst::Document* doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+				if( doc ) {
 					int occ = 0;
 					const RISE::Cst::NodeId id =
 						RISE::Cst::DocFindByNameAnyRole( *doc, target, &occ, kind, /*uniqueFallback*/ false );
@@ -23652,19 +23741,16 @@ namespace RISE
 			// managers the derive populated.  These are the same caller-
 			// thread manager reads ElementWorldBounds_ and QueryObjectAt's
 			// resolution already perform.
-			if( IJobPriv* job = mJob ) {
-				if( IObjectManager* objs = job->GetObjects() ) {
-					if( objs->GetItem( target.c_str() ) ) {
+			if( mJob ) {
+				ReadLiveScene_( [&]() {
+					IObjectManager*   objs = mJob->GetObjects();
+					IGeometryManager* geo  = mJob->GetGeometries();
+					if( objs && objs->GetItem( target.c_str() ) )
 						outWhat = "\"" + target + "\", an object in the scene";
-						return true;
-					}
-				}
-				if( IGeometryManager* geo = job->GetGeometries() ) {
-					if( geo->GetItem( target.c_str() ) ) {
+					else if( geo && geo->GetItem( target.c_str() ) )
 						outWhat = "\"" + target + "\", a geometry in the scene";
-						return true;
-					}
-				}
+				} );
+				if( !outWhat.empty() ) return true;
 			}
 
 			// UNRESOLVABLE -> NOT REFUSED.  Under-refusing is the correct
@@ -23819,27 +23905,6 @@ namespace RISE
 				}
 			}
 
-			// ADVANCE.  Mark this element finished, then take the FIRST element
-			// with no finish recorded, in plan order -- "first unfinished"
-			// rather than "the next index" because reopen_element can leave an
-			// earlier element open, and skipping it would strand it forever.
-			if( mElementFinished.size() != mBuildPlan.size() )
-				mElementFinished.resize( mBuildPlan.size(), false );
-			mElementFinished[ mActiveElement ] = true;
-			std::size_t next = mBuildPlan.size();
-			for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
-				if( !mElementFinished[i] ) { next = i; break; }
-			}
-			if( next < mBuildPlan.size() ) {
-				mActiveElement  = next;
-				mBuildPhase     = AgentBuildPhase::Pieces;
-				out.nextElement = mBuildPlan[next].element;
-			}
-			else {
-				mBuildPhase = AgentBuildPhase::Compose;
-			}
-			out.phase = BuildPhaseName( mBuildPhase );
-
 			// THE PAYLOAD FACT: an isolate render of the element just closed --
 			// a look the model did not ask for, arriving in the result of a
 			// call it just made.  It reuses G1's machinery whole (the same
@@ -23880,8 +23945,13 @@ namespace RISE
 				double       diag  = 0.0;
 			};
 			std::vector<LookCandidate_> candidates;
-			{
-				const RISE::Cst::Document* doc = mJob ? mJob->GetCstDocument() : nullptr;
+			// Doc 93 P4: read before anything changes, so a park the window refuses
+			// leaves the element open and the call can simply be made again.  The
+			// Document is a copy taken under the commit lock: the next commit frees
+			// the retained one.
+			RISE::Cst::Document headCopy;
+			const RISE::Cst::Document* const doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+			const bool candidatesRead = ReadLiveScene_( [&]() {
 				for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
 					const ChunkAttribution_* a = FindChunkAttribution_( out.chunks[i] );
 					if( !a ) continue;
@@ -23912,7 +23982,37 @@ namespace RISE
 						if( x.diag  != y.diag  ) return x.diag  > y.diag;
 						return x.name < y.name;
 					} );
+			} );
+			if( !candidatesRead ) {
+				const bool again = mLiveReadRetriable;
+				out = AgentFinishElementResult();
+				out.phase     = BuildPhaseName( mBuildPhase );
+				out.retriable = again;
+				out.message   = "finish_element did nothing: " + mLiveReadRefusal + ", so the element could not be looked "
+					"at" + ( again ? "; retry shortly." : "." ) + " \"" + entry.element + "\" is still the active element.";
+				return out;
 			}
+
+			// ADVANCE.  Mark this element finished, then take the FIRST element
+			// with no finish recorded, in plan order -- "first unfinished"
+			// rather than "the next index" because reopen_element can leave an
+			// earlier element open, and skipping it would strand it forever.
+			if( mElementFinished.size() != mBuildPlan.size() )
+				mElementFinished.resize( mBuildPlan.size(), false );
+			mElementFinished[ mActiveElement ] = true;
+			std::size_t next = mBuildPlan.size();
+			for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
+				if( !mElementFinished[i] ) { next = i; break; }
+			}
+			if( next < mBuildPlan.size() ) {
+				mActiveElement  = next;
+				mBuildPhase     = AgentBuildPhase::Pieces;
+				out.nextElement = mBuildPlan[next].element;
+			}
+			else {
+				mBuildPhase = AgentBuildPhase::Compose;
+			}
+			out.phase = BuildPhaseName( mBuildPhase );
 
 			// AND WHICH ONE THIS TIME.  A re-finish of an element whose FORM is
 			// unchanged shows the NEXT object in the ranking, wrapping around.
@@ -23942,7 +24042,6 @@ namespace RISE
 			if( !candidates.empty() ) {
 				std::string formText;
 				{
-					const RISE::Cst::Document* doc = mJob ? mJob->GetCstDocument() : nullptr;
 					for( std::size_t i = 0; i < out.chunks.size() && doc; ++i ) {
 						const ChunkAttribution_* a = FindChunkAttribution_( out.chunks[i] );
 						if( !a ) continue;
@@ -24324,8 +24423,7 @@ namespace RISE
 			// matching the family's "silent unless there is something to
 			// say" convention (the ranking/cycling disclosure just above
 			// it, the render advisory before that).
-			if( out.rendered && !isolateName.empty() && mJob ) {
-				const RISE::Cst::Document* doc = mJob->GetCstDocument();
+			if( out.rendered && !isolateName.empty() ) {
 				const NodeRef objItem = doc
 					? FindChunkByNameInCategory_( *doc, isolateName, ChunkCategory::Object ) : NodeRef();
 				const std::string geoName = objItem ? ChunkParamString_( objItem, "geometry" ) : std::string();
@@ -25888,7 +25986,7 @@ namespace RISE
 
 		bool AgentSession::ReadLiveScene_( const std::function<void()>& body )
 		{
-			if( !mParkLiveReads || !mController ) { body(); return true; }
+			if( !( mParkLiveReads || mExternalHarness ) || !mController ) { body(); return true; }
 			typedef SceneEditController::RenderRefusal Refusal;
 			std::string message;
 			int cause = static_cast<int>( Refusal::None );
@@ -25954,33 +26052,6 @@ namespace RISE
 
 		namespace
 		{
-			//! Doc 93 P2: compares the head with the one THIS session last left
-			//! (AgentSession::OwnHead_) at every commit of a hand-off answer.
-			//! RunHandoff_ compares the versions before it starts, but a co-editor can
-			//! commit at any point after that look; the Job asks this veto at the commit
-			//! point, under the lock that serialises commits.  Until something of the
-			//! answer has landed, a foreign head refuses it.  After that the pass goes
-			//! on (its chunks belong together, and each is still judged against the
-			//! live document), and the foreign edit is noted.
-			template <class OwnHeadT>
-			class HandoffHeadPin_ : public ICstCommitVeto
-			{
-			public:
-				HandoffHeadPin_( const IJobPriv* job, OwnHeadT& own ) : mJob( job ), mOwn( own ) {}
-				std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
-				{
-					if( !mJob || mJob->GetCstHeadVersion() == mOwn.head ) return std::string();
-					if( mOwn.landed ) { mOwn.foreign = true; return std::string(); }
-					mFired = true;
-					return "the document changed while this answer was being applied";
-				}
-				bool Fired() const { return mFired; }
-			private:
-				const IJobPriv* mJob;
-				OwnHeadT&       mOwn;
-				mutable bool    mFired = false;
-			};
-
 			//! A hand-off's per-chunk and per-patch results carry the pass's own head
 			//! version: the batch verbs stamp the head they read back afterwards, which
 			//! may already hold someone else's edit.
@@ -26175,9 +26246,12 @@ namespace RISE
 			if( !IsValidUtf8( call.completion ) )
 				return refuse( "invalid_utf8", "`completion` is not valid UTF-8 text. The ticket is still good." );
 			if( t->pass->step != "sources" ) {
+				// With no bound on the problems, false means one thing: a chunk past the
+				// limit was met.  (Bounded by both, a full set followed by stray braces
+				// was refused as one chunk too many.)
 				std::vector<std::string> chunks, problems;
-				if( !ExtractChunkTexts( call.completion, chunks, problems, kHandoffMaxChunks, kHandoffMaxProblems ) &&
-				    chunks.size() >= kHandoffMaxChunks )
+				if( !ExtractChunkTexts( call.completion, chunks, problems, kHandoffMaxChunks,
+				                        std::numeric_limits<std::size_t>::max() ) )
 					return refuse( "too_many_chunks", "`completion` has more than " + std::to_string( kHandoffMaxChunks ) +
 						" chunks, and that many are not applied in one answer. The ticket is still good: send a smaller set." );
 			}
@@ -26949,11 +27023,21 @@ namespace RISE
 			// its LOCAL transform, which composes through the parent untouched.
 			//------------------------------------------------------------------
 			const std::vector<std::string> chunks = ElementChunks( element );
+			std::vector<char> reaches( chunks.size(), 0 );
+			if( !ReadLiveScene_( [&]() {
+				for( std::size_t c = 0; c < chunks.size(); ++c )
+					reaches[c] = ObjectReachesElementRoot_( chunks[c], rootName ) ? 1 : 0;
+			} ) ) {
+				out.retriable = mLiveReadRetriable;
+				out.message = "place_element did nothing: " + mLiveReadRefusal + ", so the element's objects could not be "
+					"read" + ( mLiveReadRetriable ? "; retry shortly." : "." ) + " The document is unchanged.";
+				return out;
+			}
 			for( std::size_t c = 0; c < chunks.size(); ++c ) {
 				if( chunks[c] == rootName ) continue;
 				const ChunkAttribution_* a = FindChunkAttribution_( chunks[c] );
 				if( !a || !RoleIsParentableObject_( a->kind ) ) continue;
-				if( ObjectReachesElementRoot_( chunks[c], rootName ) ) {
+				if( reaches[c] ) {
 					out.objects.push_back( chunks[c] );
 					continue;
 				}
@@ -26996,7 +27080,9 @@ namespace RISE
 				else                                                 ++out.patchesRejected;
 			}
 			out.ok = ( out.patchesRejected == 0 );
-			out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			if( !ReadLiveScene_( [&]() {
+				out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			} ) ) out.bboxValid = false;
 
 			const bool rotating = ( rot[0] != 0.0 || rot[1] != 0.0 || rot[2] != 0.0 );
 			const bool scaling  = ( s[0] != 1.0 || s[1] != 1.0 || s[2] != 1.0 );
@@ -34742,7 +34828,7 @@ namespace RISE
 				SceneCameraAxes zAxesInv;
 				double zEyeInv[3] = { 0.0, 0.0, 0.0 };
 				double zTanVInv = 0.0, zAspectInv = 1.0;
-				if( mJob ) {
+				const auto readSceneCamera = [&]() {
 					ICameraManager* camsInv = mJob->GetCameras();
 					const std::string nameInv = mJob->GetActiveCameraName();
 					const ICamera* camInv = ( camsInv && !nameInv.empty() ) ? camsInv->GetItem( nameInv.c_str() ) : nullptr;
@@ -34757,7 +34843,11 @@ namespace RISE
 						zTanVInv = std::tan( snapInv.fov * 0.5 );
 						zAspectInv = ( static_cast<double>( filmInv->GetWidth() ) / static_cast<double>( filmInv->GetHeight() ) ) * filmInv->GetPixelAR();
 					}
-				}
+				};
+				// A refused park leaves zAxesInv unset: no camera was read, so no
+				// element is recommended to a zoom.
+				if( assumeParked ) readSceneCamera();
+				else ReadLiveScene_( readSceneCamera );
 				std::vector<SmallElement_> small;
 				std::vector<std::string> seenElements;
 				for( std::size_t i = 0; i < attribution->size(); ++i ) {
@@ -38633,10 +38723,23 @@ namespace RISE
 					std::vector<AgentPatchResult> results;
 					// Doc 93 P2: an interim report (the optional repair step) may have
 					// written this very binding already; it is not written twice.
+					// Doc 93 P4: and it is written only onto the document this pass left.
+					// Someone else may have bound a dome since, and this patch overwrites
+					// it.  `exact` makes the commit itself the judge (the version is
+					// compared under the commit lock), so no edit can slip in between.
+					bool someoneElseEdited = false;
 					if( domePainter == p.boundDome ) results = p.boundPatches;
+					else if( mOwnHead && mOwnHead->foreign ) someoneElseEdited = true;
 					else {
+						struct ExactHead_
+						{
+							OwnHead_* own;
+							explicit ExactHead_( OwnHead_* o ) : own( o ) { if( own ) own->exact = true; }
+							~ExactHead_() { if( own ) own->exact = false; }
+						} exactHead( mOwnHead );
 						EnvironmentSceneEditGuard_ guard( *this );
 						results = ProposePatches( patches );
+						someoneElseEdited = mOwnHead && mOwnHead->foreign;
 					}
 					bool allApplied = true;
 					std::string firstFailure;
@@ -38655,7 +38758,13 @@ namespace RISE
 						const IScenePriv* scene = mJob->GetScene();
 						live = scene && scene->GetGlobalRadianceMap() != nullptr;
 					} );
-					if( allApplied && !readBack ) {
+					if( someoneElseEdited ) {
+						out.bindingReason = "the painter \"" + domePainter + "\" was NOT bound as the scene's dome: someone else "
+							"edited the document after this pass's chunks landed, and binding it could replace a `radiance_map` "
+							"they set. Re-read the `" + out.rasterizerKind + "` chunk; to bind the painter, set its `radiance_map` "
+							"to \"" + domePainter + "\" and `radiance_background` to TRUE";
+					}
+					else if( allApplied && !readBack ) {
 						out.bindingReason = "the `" + out.rasterizerKind + "` chunk now names \"" + domePainter +
 							"\" as its `radiance_map`, but whether the live scene carries a dome was not "
 							"read back: " + mLiveReadRefusal;
@@ -45782,75 +45891,86 @@ namespace RISE
 			// did not get a proportionally huger groom.
 			bool anyCountClamped = false;
 
-			for( std::size_t i = 0; i < pick->boundObjectNames.size(); ++i ) {
-				const std::string& objName = pick->boundObjectNames[i];
-				const std::string  geomName = ( i < pick->boundObjectGeometries.size() )
-					? pick->boundObjectGeometries[i] : std::string();
+			// Doc 93 P4: the sizes come from the live objects, so the whole walk is
+			// one parked read.
+			const auto planFuzz = [&]() {
+				for( std::size_t i = 0; i < pick->boundObjectNames.size(); ++i ) {
+					const std::string& objName = pick->boundObjectNames[i];
+					const std::string  geomName = ( i < pick->boundObjectGeometries.size() )
+						? pick->boundObjectGeometries[i] : std::string();
 
-				double Lsmall = kBaselineRadius, S = kBaselineSurfaceArea;
-				bool measured = false;
-				bool areaFromRealGetArea = false;
-				if( mJob ) {
-					if( IObjectManager* objMgr = mJob->GetObjects() ) {
-						if( IObjectPriv* op = objMgr->GetItem( objName.c_str() ) ) {
-							const IObject* o = static_cast<const IObject*>( op );
+					double Lsmall = kBaselineRadius, S = kBaselineSurfaceArea;
+					bool measured = false;
+					bool areaFromRealGetArea = false;
+					if( mJob ) {
+						if( IObjectManager* objMgr = mJob->GetObjects() ) {
+							if( IObjectPriv* op = objMgr->GetItem( objName.c_str() ) ) {
+								const IObject* o = static_cast<const IObject*>( op );
 
-							// (a) Real world-space surface area, tried FIRST.
-							const double realArea = (double)o->GetArea();
-							if( RISE::IsFiniteDouble( realArea ) && realArea > 0.0 &&
-							    realArea < kUnboundedSentinel_ ) {
-								S = realArea;
-								areaFromRealGetArea = true;
-							}
+								// (a) Real world-space surface area, tried FIRST.
+								const double realArea = (double)o->GetArea();
+								if( RISE::IsFiniteDouble( realArea ) && realArea > 0.0 &&
+								    realArea < kUnboundedSentinel_ ) {
+									S = realArea;
+									areaFromRealGetArea = true;
+								}
 
-							// (b) The bounding box -- always read for Lsmall
-							// (length/width scaling), and for the
-							// equivalent-sphere S fallback when (a) didn't
-							// produce a usable area.
-							const BoundingBox bb = o->getBoundingBox();
-							const double lo[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
-							const double hi[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
-							bool finite = true;
-							for( int a = 0; a < 3; ++a )
-								if( !RISE::IsFiniteDouble( lo[a] ) || !RISE::IsFiniteDouble( hi[a] ) ||
-								    std::fabs( lo[a] ) >= kUnboundedSentinel_ || std::fabs( hi[a] ) >= kUnboundedSentinel_ )
-									finite = false;
-							const double dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
-							if( finite && RISE::IsFiniteDouble( dx ) && RISE::IsFiniteDouble( dy ) && RISE::IsFiniteDouble( dz ) &&
-							    dx > 0.0 && dy > 0.0 && dz > 0.0 ) {
-								// `Lsmall` = half the SMALLEST extent (a
-								// sphere's bbox has dx=dy=dz=2R, so this is
-								// R exactly, matching the calibration).
-								Lsmall = 0.5 * std::min( dx, std::min( dy, dz ) );
-								measured = true;
-								if( !areaFromRealGetArea ) {
-									// Equivalent-sphere FALLBACK only: `Llarge`
-									// = half the LARGEST extent, `S` = that
-									// radius's sphere area.  Kept only for
-									// objects `GetArea()` cannot answer for.
-									const double Llarge = 0.5 * std::max( dx, std::max( dy, dz ) );
-									S = 4.0 * 3.14159265358979323846 * Llarge * Llarge;
+								// (b) The bounding box -- always read for Lsmall
+								// (length/width scaling), and for the
+								// equivalent-sphere S fallback when (a) didn't
+								// produce a usable area.
+								const BoundingBox bb = o->getBoundingBox();
+								const double lo[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
+								const double hi[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
+								bool finite = true;
+								for( int a = 0; a < 3; ++a )
+									if( !RISE::IsFiniteDouble( lo[a] ) || !RISE::IsFiniteDouble( hi[a] ) ||
+									    std::fabs( lo[a] ) >= kUnboundedSentinel_ || std::fabs( hi[a] ) >= kUnboundedSentinel_ )
+										finite = false;
+								const double dx = hi[0] - lo[0], dy = hi[1] - lo[1], dz = hi[2] - lo[2];
+								if( finite && RISE::IsFiniteDouble( dx ) && RISE::IsFiniteDouble( dy ) && RISE::IsFiniteDouble( dz ) &&
+								    dx > 0.0 && dy > 0.0 && dz > 0.0 ) {
+									// `Lsmall` = half the SMALLEST extent (a
+									// sphere's bbox has dx=dy=dz=2R, so this is
+									// R exactly, matching the calibration).
+									Lsmall = 0.5 * std::min( dx, std::min( dy, dz ) );
+									measured = true;
+									if( !areaFromRealGetArea ) {
+										// Equivalent-sphere FALLBACK only: `Llarge`
+										// = half the LARGEST extent, `S` = that
+										// radius's sphere area.  Kept only for
+										// objects `GetArea()` cannot answer for.
+										const double Llarge = 0.5 * std::max( dx, std::max( dy, dz ) );
+										S = 4.0 * 3.14159265358979323846 * Llarge * Llarge;
+									}
 								}
 							}
 						}
 					}
-				}
-				if( !measured && !areaFromRealGetArea ) anyBboxFallback = true;
+					if( !measured && !areaFromRealGetArea ) anyBboxFallback = true;
 
-				FuzzPlan_ p;
-				p.objName     = objName;
-				p.geomName    = geomName;
-				p.hairGeomName = objName + "_fuzz";
-				p.hairMatName  = objName + "_fuzz_material";
-				p.fuzzObjName  = objName + "_fuzz_object";
-				const double rawCount = kBaselineDensityPerM2 * S * tuning.densityMult;
-				if( rawCount > 2000000.0 ) anyCountClamped = true;
-				p.count      = (unsigned int)std::max( 200.0, std::min( 2000000.0, std::floor( rawCount + 0.5 ) ) );
-				p.length     = std::max( 1e-6, kBaselineLengthPerL * Lsmall * tuning.lengthMult );
-				p.widthRoot  = std::max( 1e-6, kBaselineWRootPerL * Lsmall * tuning.widthMult );
-				p.widthTip   = std::max( 1e-6, kBaselineWTipPerL  * Lsmall * tuning.widthMult );
-				p.seed       = (unsigned int)ScaffoldJitterRange( objName, "fuzz_seed", 1.0, 1000000.0 );
-				plans.push_back( p );
+					FuzzPlan_ p;
+					p.objName     = objName;
+					p.geomName    = geomName;
+					p.hairGeomName = objName + "_fuzz";
+					p.hairMatName  = objName + "_fuzz_material";
+					p.fuzzObjName  = objName + "_fuzz_object";
+					const double rawCount = kBaselineDensityPerM2 * S * tuning.densityMult;
+					if( rawCount > 2000000.0 ) anyCountClamped = true;
+					p.count      = (unsigned int)std::max( 200.0, std::min( 2000000.0, std::floor( rawCount + 0.5 ) ) );
+					p.length     = std::max( 1e-6, kBaselineLengthPerL * Lsmall * tuning.lengthMult );
+					p.widthRoot  = std::max( 1e-6, kBaselineWRootPerL * Lsmall * tuning.widthMult );
+					p.widthTip   = std::max( 1e-6, kBaselineWTipPerL  * Lsmall * tuning.widthMult );
+					p.seed       = (unsigned int)ScaffoldJitterRange( objName, "fuzz_seed", 1.0, 1000000.0 );
+					plans.push_back( p );
+				}
+			};
+			if( !ReadLiveScene_( planFuzz ) ) {
+				out.status    = "rejected";
+				out.retriable = mLiveReadRetriable;
+				out.message   = "add_fuzz refused: " + mLiveReadRefusal + ", so the objects to size the fuzz for could "
+					"not be read" + ( mLiveReadRetriable ? "; retry shortly" : "" ) + " -- document unchanged";
+				return out;
 			}
 
 			// ---- (7) Light-count WARN (not a refusal): the fuzz shell

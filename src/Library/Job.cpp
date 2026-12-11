@@ -2546,8 +2546,11 @@ bool Job::SetCameraNearClip( const char* name, const double nearClip )
 	return true;
 }
 
+std::atomic<Job::LiveReadProbe::Hook> Job::LiveReadProbe::sHook( nullptr );
+
 std::string Job::GetActiveCameraName() const
 {
+	LiveReadProbe::Note( this, "GetActiveCameraName" );
 	if( !pScene ) return std::string();
 	// IScene::GetActiveCameraName returns a `String` (= std::vector<char>
 	// derivative) by value; convert to std::string for IJob's portable
@@ -11326,6 +11329,7 @@ bool Job::SetSimulationSceneDirectory( const char* directory )
 
 void Job::GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
 {
+	LiveReadProbe::Note( this, "GetSimulationSceneIdentity" );
 	sceneFile = simulationSceneFile;
 	sceneDirectory = simulationSceneDirectory;
 }
@@ -11431,6 +11435,7 @@ void Job::EnumerateSimulationNames( IEnumCallback<const char*>& cb ) const
 
 std::vector<Simulation::SceneSimulationSpec> Job::SimulationSpecs() const
 {
+	LiveReadProbe::Note( this, "SimulationSpecs" );
 	std::vector<Simulation::SceneSimulationSpec> specs;
 	for( const std::string& n : simulationOrder ) {
 		const auto it = simulationsMap.find( n );
@@ -11454,6 +11459,7 @@ bool Job::SimulatedGeometryBindingOf( const IGeometry* geometry, Simulation::Sim
 
 bool Job::SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const
 {
+	LiveReadProbe::Note( this, "SimulationOfGeometry" );
 	if( !geometry ) return false;
 	const auto it = simulatedGeometries.find( geometry );
 	if( it == simulatedGeometries.end() || it->second.binding.simulation.empty() ) return false;
@@ -11477,6 +11483,7 @@ bool Job::PlanSimulations( std::vector<Simulation::SceneSimulationPlan>& plans,
 
 bool Job::DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses, std::string& error )
 {
+	LiveReadProbe::Note( this, "DescribeSimulations" );
 	statuses.clear();
 	const std::vector<Simulation::SceneSimulationSpec> specs = SimulationSpecs();
 	if( specs.empty() ) return true;
@@ -12100,6 +12107,7 @@ bool Job::SetObjectInteriorMedium(
 
 const IMedium* Job::GetMedium( const char* name ) const
 {
+	LiveReadProbe::Note( this, "GetMedium" );
 	if( !name ) return 0;
 	MediumMap::const_iterator it = mediaMap.find( String( name ) );
 	return it == mediaMap.end() ? 0 : it->second;
@@ -12154,6 +12162,7 @@ void Job::EnumerateHairGuideNames( IEnumCallback<const char*>& cb ) const
 
 const IGeometry* Job::GetGeometry( const char* name ) const
 {
+	LiveReadProbe::Note( this, "GetGeometry" );
 	if( !name || !pGeomManager ) return 0;
 	return pGeomManager->GetItem( name );
 }
@@ -19428,6 +19437,7 @@ bool Job::DryRunCstDocument_( const RISE::Cst::Document& doc, std::string* outFi
 
 bool Job::CopyCstDocument( RISE::Cst::Document& out ) const
 {
+	LiveReadProbe::Note( this, "CopyCstDocument" );
 	if( !pCstDocument ) return false;
 	out = *pCstDocument;
 	return true;
@@ -21576,6 +21586,7 @@ bool Job::SetRasterizerParameter( const char* rasterizerName, const char* paramN
 
 std::string Job::GetRasterizerParameter( const char* rasterizerName, const char* paramName ) const
 {
+	LiveReadProbe::Note( this, "GetRasterizerParameter" );
 	if( !rasterizerName || !paramName ) return std::string();
 	const std::string name( rasterizerName );
 	RasterizerRegistry::const_iterator it = rasterizerRegistry.find( name );

@@ -324,6 +324,8 @@ namespace RISE
 		//! in step with it there, so an agent session arming on the endpoint's serve thread neither races that
 		//! write nor waits behind a render holding mMutex.
 		std::string CstLoadIdentityPath() const;
+		//! Doc 93 P4: Job::GetSimulationSceneIdentity under mMutex (a Save As rewrites both strings there).
+		void ReadAgentSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
 
 		//! Doc 92 S9: append to the activity ring (256 entries, oldest dropped) behind a LEAF mutex that is
 		//! never held with, or while waiting for, mMutex -- so a poll never blocks behind a render that holds
@@ -1244,6 +1246,19 @@ namespace RISE
 		{
 			std::lock_guard<std::mutex> lk( mMutex );
 			return mCurrentPane;
+		}
+
+		//! Test hook (doc 93 P4): does anyone hold mMutex right now?  Asked from a thread that owns nothing, so
+		//! it is also valid to ask about the calling thread's own hold.  See Job::LiveReadProbe.
+		bool ForTest_CommitLockHeld() const
+		{
+			bool held = false;
+			std::thread probe( [this, &held]() {
+				std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
+				held = !lk.owns_lock();
+			} );
+			probe.join();
+			return held;
 		}
 
 		//! Test hook: trigger KickRender().

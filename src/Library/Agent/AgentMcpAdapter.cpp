@@ -3803,8 +3803,10 @@ namespace RISE
 			std::unique_ptr<AgentSession> ArmOutputPathsForClass_( std::unique_ptr<AgentSession> session,
 			                                                      McpSessionClass sessionClass )
 			{
-				if( session && sessionClass != McpSessionClass::InProcess )
+				if( session && sessionClass != McpSessionClass::InProcess ) {
+					session->SetExternalHarness();   // doc 93 P4: its reads of the live scene are parked
 					session->ArmOutputPathContainment();
+				}
 				return session;
 			}
 		}

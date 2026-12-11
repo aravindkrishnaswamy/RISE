@@ -345,7 +345,7 @@ namespace RISE
 			//-------------------------------------------------------------- in place
 			std::string scene;
 			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
-			else                          scene = mJob->GetCstLoadFileIdentity().filePath;
+			else                          scene = LoadIdentityPath_();
 			if( scene.empty() ) {
 				r.message = "this scene is untitled: there is no file to save in place (ask the user to save it from "
 				            "RISE first; copyTo needs a project root, which an untitled scene does not have)";
@@ -357,9 +357,10 @@ namespace RISE
 				return r;
 			}
 			r.path = scene;
-			if( mController && Canonical_( mJob->GetCstLoadFileIdentity().filePath ) != sceneCanon ) {
-				r.message = "the window's scene was saved elsewhere since this session attached (now " +
-				            mJob->GetCstLoadFileIdentity().filePath + "); nothing was written -- re-read and retry";
+			const std::string loaded = LoadIdentityPath_();   // race-free: the window rewrites it on a Save As
+			if( mController && Canonical_( loaded ) != sceneCanon ) {
+				r.message = "the window's scene was saved elsewhere since this session attached (now " + loaded +
+				            "); nothing was written -- re-read and retry";
 				return r;
 			}
 
@@ -539,6 +540,7 @@ namespace RISE
 			if( !fresh ) { out.message = "new_scene refused: " + error; out.path = abs; return nullptr; }
 			fresh->mSessionLabel        = mSessionLabel;
 			fresh->mOutputPathPrechecks = mOutputPathPrechecks;
+			fresh->mExternalHarness     = mExternalHarness;
 			// Re-arm on the NEW identity: the same root, the new file's directory, its (output-free) baseline.
 			fresh->ArmOutputPathContainment( root );
 			fresh->mRootPin = mRootPin;   // the directory this session was given, not whatever the name means now

@@ -300,8 +300,9 @@ namespace RISE
 				// shared image cache: a harness must never read in-app pixels.
 				session = AgentSession::WrapJobWithSessionMode(
 					s.job, AgentSession::AgentSessionMode::Refining,
-					full ? AgentAuthority::Owner : AgentAuthority::External );
-				if( session && s.controller ) session->AttachController( s.controller );
+					full ? AgentAuthority::Owner : AgentAuthority::External,
+					std::shared_ptr<AgentImageCache>(),
+					s.controller );   // from construction on: this is the serve thread (doc 93 P4)
 				// Doc 92 S9: the revocation latch, beside output-path containment, around every commit.
 				if( session ) session->SetHostCommitVeto( latch );
 				// Doc 92 S7 round 3 (P2-b): the host's DECLARED scene path roots output-path containment

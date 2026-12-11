@@ -11671,6 +11671,15 @@ int SceneEditController::ApplyAgentBatchElementToDocument( RISE::Cst::Document& 
 	return mJob.ApplyCstBatchElement( doc, edit, outcome );
 }
 
+void SceneEditController::ReadAgentSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+{
+	// The terminal-lifecycle refusal and the lock of its siblings here.
+	if( mInDestructorTeardown.load( std::memory_order_acquire )
+	 || mDestructionState.load( std::memory_order_acquire ) != DestructionOpen ) return;
+	std::lock_guard<std::mutex> lk( mMutex );
+	mJob.GetSimulationSceneIdentity( sceneFile, sceneDirectory );
+}
+
 RISE::Cst::CstHeadVersion SceneEditController::ReadAgentHeadVersion() const
 {
 	// Same terminal-lifecycle refusal as ReadAgentSceneSnapshot above, for

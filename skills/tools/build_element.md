@@ -31,6 +31,8 @@ Returns `{ok, element, landed, landedKinds, landedAttempts, rejected:[{name,kind
 
 **Long reports are shortened, never silently.** A reason several chunks share is written once (`same as rejected[0]`), and `<list>Omitted` counts the entries a list leaves out.
 
+**Large answers take time.** RISE checks and derives every chunk before it answers. A few dozen chunks take a moment; hundreds of chunks on a very large scene can take tens of seconds, so allow for that in your client's tool timeout, or build the thing as several elements.
+
 ## Ticket rules
 
 - A ticket works once, for this verb, for the arguments it was issued with, and for the document it was issued against. Later calls send only `ticket` and `completion`.

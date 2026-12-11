@@ -3489,6 +3489,7 @@ namespace RISE
 					const AgentSession::AgentFinishElementResult fr = s->FinishElement();
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok",    JsonValue::MakeBool( fr.ok ) );
+					if( fr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					result.set( "phase", JsonValue::MakeString( fr.phase ) );
 					result.set( "mode",  JsonValue::MakeString(
 						AgentSession::SessionModeName( s->SessionMode() ) ) );
@@ -3794,6 +3795,7 @@ namespace RISE
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( prr.ok ) );
+					if( prr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					if( !prr.element.empty() ) result.set( "element", JsonValue::MakeString( prr.element ) );
 					// 87 step 5: the ROOT NODE the transform landed on.  Named
 					// rather than left implicit, because it is a real, editable
@@ -6831,7 +6833,7 @@ namespace RISE
 						req.sceneText = snap.document;
 						req.snapshotUuid = snap.headVersion.uuid;
 						req.snapshotRevision = snap.headVersion.revision;
-						s->SimulationJob()->GetSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
+						s->ReadSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
 						std::string id, error;
 						if( !jobs.Start( req, id, error ) ) return refuse( error );
 						JsonValue r = JsonValue::MakeObject();
