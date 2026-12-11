@@ -2541,6 +2541,100 @@ MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CreateUnbound(
  phase->release();medium->m_bound=false;return medium;
 }
 
+MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CloneFrozen() const
+{
+ auto* clone=CreateUnbound();
+ try {
+ clone->m_max_sigma_a=m_max_sigma_a;
+ clone->m_max_sigma_s=m_max_sigma_s;
+ clone->m_max_sigma_t=m_max_sigma_t;
+ clone->m_emission=m_emission;
+ clone->m_emissionSpectrum=m_emissionSpectrum;
+ clone->m_sigma_t_majorant=m_sigma_t_majorant;
+ safe_release(clone->m_pPhase); clone->m_pPhase=m_pPhase; if(clone->m_pPhase)clone->m_pPhase->addref();
+ safe_release(clone->m_pAccessor); clone->m_pAccessor=m_pAccessor; if(clone->m_pAccessor)clone->m_pAccessor->addref();
+ delete clone->m_pMajorantGrid; clone->m_pMajorantGrid=nullptr;
+ // MajorantGrid owns a raw cell buffer: rebuild it from the retained channels.
+ clone->m_bboxMin=m_bboxMin;
+ clone->m_bboxMax=m_bboxMax;
+ clone->m_bboxExtent=m_bboxExtent;
+ clone->m_volWidth=m_volWidth;
+ clone->m_volHeight=m_volHeight;
+ clone->m_volDepth=m_volDepth;
+ safe_release(clone->m_pCarbonAccessor); clone->m_pCarbonAccessor=m_pCarbonAccessor; if(clone->m_pCarbonAccessor)clone->m_pCarbonAccessor->addref();
+ safe_release(clone->m_pTemperatureAccessor); clone->m_pTemperatureAccessor=m_pTemperatureAccessor; if(clone->m_pTemperatureAccessor)clone->m_pTemperatureAccessor->addref();
+ safe_release(clone->m_pCondensedAccessor); clone->m_pCondensedAccessor=m_pCondensedAccessor; if(clone->m_pCondensedAccessor)clone->m_pCondensedAccessor->addref();
+ for(unsigned i=0;i<sizeof(m_pChemAccessor)/sizeof(m_pChemAccessor[0]);++i){safe_release(clone->m_pChemAccessor[i]);clone->m_pChemAccessor[i]=m_pChemAccessor[i];if(clone->m_pChemAccessor[i])clone->m_pChemAccessor[i]->addref();}
+ for(unsigned i=0;i<sizeof(m_pChemSPD)/sizeof(m_pChemSPD[0]);++i){safe_release(clone->m_pChemSPD[i]);clone->m_pChemSPD[i]=m_pChemSPD[i];if(clone->m_pChemSPD[i])clone->m_pChemSPD[i]->addref();}
+ std::copy(std::begin(m_chemIntervalMin),std::end(m_chemIntervalMin),std::begin(clone->m_chemIntervalMin));
+ std::copy(std::begin(m_chemIntervalMax),std::end(m_chemIntervalMax),std::begin(clone->m_chemIntervalMax));
+ std::copy(std::begin(m_chemSPDArea),std::end(m_chemSPDArea),std::begin(clone->m_chemSPDArea));
+ clone->m_exactChemQuadrature=m_exactChemQuadrature;
+ clone->m_optics=m_optics;
+ clone->m_previewFidelity=m_previewFidelity;
+ clone->m_predictiveFidelity=m_predictiveFidelity;
+ clone->m_hasNonzeroCondensedInventory=m_hasNonzeroCondensedInventory;
+ clone->m_sceneUnitMeters=m_sceneUnitMeters;
+ clone->m_sootEm=m_sootEm;
+ clone->m_sootDensity=m_sootDensity;
+ clone->m_sootAlbedoHot=m_sootAlbedoHot;
+ clone->m_sootGHot=m_sootGHot;
+ clone->m_smokeKmCarbon=m_smokeKmCarbon;
+ clone->m_smokeNCarbon=m_smokeNCarbon;
+ clone->m_smokeAlbedoCarbon=m_smokeAlbedoCarbon;
+ clone->m_smokeGCarbon=m_smokeGCarbon;
+ clone->m_smokeKmCond=m_smokeKmCond;
+ clone->m_smokeNCond=m_smokeNCond;
+ clone->m_smokeAlbedoCond=m_smokeAlbedoCond;
+ clone->m_smokeGCond=m_smokeGCond;
+ clone->m_hotAbsorptionMass633=m_hotAbsorptionMass633;
+ clone->m_hotExtinctionMass633=m_hotExtinctionMass633;
+ clone->m_coolExtinctionMass633=m_coolExtinctionMass633;
+ clone->m_condExtinctionMass633=m_condExtinctionMass633;
+ clone->m_pelResponseMass=m_pelResponseMass;
+ clone->m_pelHotMean=m_pelHotMean;
+ clone->m_pelCoolMean=m_pelCoolMean;
+ clone->m_pelCondMean=m_pelCondMean;
+ clone->m_samplingHotMass=m_samplingHotMass;
+ clone->m_samplingCoolMass=m_samplingCoolMass;
+ clone->m_samplingCondMass=m_samplingCondMass;
+ clone->m_effectiveAbsorptionAblation=m_effectiveAbsorptionAblation;
+ clone->m_emissionCellAlias=m_emissionCellAlias;
+ clone->m_emissionCells=m_emissionCells;
+ clone->m_emissionBinWeights=m_emissionBinWeights;
+ clone->m_emissionBinProbabilities=m_emissionBinProbabilities;
+ clone->m_emissionBinSize=m_emissionBinSize;
+ clone->m_thermalEmissionImportance=m_thermalEmissionImportance;
+ clone->m_minPositiveThermalEmissionPdf=m_minPositiveThermalEmissionPdf;
+ clone->m_fireMajorantGeneration=m_fireMajorantGeneration;
+ clone->m_fireEmissionGeneration=m_fireEmissionGeneration;
+ clone->m_flat=m_flat;
+ clone->m_flatChem=m_flatChem;
+ clone->m_flatCellOccupied=m_flatCellOccupied;
+ clone->m_flatCellChemOccupied=m_flatCellChemOccupied;
+ clone->m_flatCurrent=m_flatCurrent;
+ clone->m_hasAnyExtinction=m_hasAnyExtinction;
+ clone->m_opticsEpoch=m_opticsEpoch;
+ clone->m_fireDerivedStructuresCurrent=m_fireDerivedStructuresCurrent;
+ clone->m_forTestBlockFireDerivedRebuild=m_forTestBlockFireDerivedRebuild;
+ clone->m_valid=m_valid;
+ clone->m_sequenceBacked=m_sequenceBacked;
+ clone->m_bound=m_bound;
+ clone->m_sourceQualification=m_sourceQualification;
+ clone->m_hasChemRecord=m_hasChemRecord;
+ // Snapshot channels are immutable baked accessors. Do not retain live
+ // scalar bindings or cache paths that could advance this copy later.
+ clone->m_dynamicScalarSources=false;
+ for(auto*& source:clone->m_scalarSources)safe_release(source);
+ clone->m_forTestBlockFireDerivedRebuild=false;
+ if(!clone->RebuildFireDerivedStructuresForRender()){clone->release();return nullptr;}
+ clone->m_forTestBlockFireDerivedRebuild=m_forTestBlockFireDerivedRebuild;
+ clone->m_fireMajorantGeneration=m_fireMajorantGeneration;
+ clone->m_fireEmissionGeneration=m_fireEmissionGeneration;
+ return clone;
+ } catch(...) {clone->release();throw;}
+}
+
 void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneousMedium& other)
 {
  // Move every owned optical/tracking input together, leaving the authored

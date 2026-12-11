@@ -6,6 +6,7 @@
 
 #include "pch.h"
 #include "SnapshotLeafClone.h"
+#include "../Materials/HeterogeneousMedium.h"
 #include <typeinfo>
 
 #include "../Interfaces/IMaterial.h"
@@ -298,6 +299,9 @@ const IMedium* RISE::Implementation::CloneMediumForSnapshot( const IMedium* medi
 	if( !medium ) {
 		return 0;
 	}
+
+	if( const auto* fire = dynamic_cast<const MultichannelHeterogeneousMedium*>( medium ) )
+		return fire->CloneFrozen();
 
 	// HomogeneousMedium is editor-mutable in place (SetAbsorption /
 	// SetScattering / SetEmission) — reconstruct it from public coefficient

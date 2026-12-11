@@ -794,6 +794,7 @@ namespace RISE
 		bool IsTimeVaryingMedium() const override { return m_sequenceBacked && m_bound; }
 		bool IsBound() const { return m_bound; }
 		static MultichannelHeterogeneousMedium* CreateUnbound();
+		MultichannelHeterogeneousMedium* CloneFrozen() const;
 		bool RebindSequence(MultichannelHeterogeneousMedium& candidate, std::string& error);
 		bool UnbindSequence(std::string& error);
 		void ConfigureSequenceSource(SequenceSourceBinding source) { m_sequenceSource=std::move(source); }

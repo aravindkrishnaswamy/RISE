@@ -26,6 +26,7 @@
 #ifndef RISE_TESTS_CST_RENDER_EQUIVALENCE_H
 #define RISE_TESTS_CST_RENDER_EQUIVALENCE_H
 
+#include "../src/Library/Painters/SimulatedGridScalarPainter.h"
 #include <fstream>
 #include <cstdio>
 #include <string>
@@ -344,6 +345,12 @@ inline void DumpScalarPainterComposition( std::ostream& o, const IScalarPainter*
 		char v[128]; std::snprintf( v, sizeof(v), " texture(channel=%d scale=%.9g bias=%.9g dims=%ux%u)",
 			(int)tex->GetChannel(), (double)tex->GetScale(), (double)tex->GetBias(),
 			ria ? ria->GetWidth() : 0u, ria ? ria->GetHeight() : 0u ); o << v;
+	} else if( const SimulatedGridScalarPainter* grid = dynamic_cast<const SimulatedGridScalarPainter*>( p ) ) {
+		const auto& options = grid->Options();
+		o << " simulated_grid(cache=" << grid->BindingRoot().string() << " source=" << grid->SimulationName()
+		  << " output=" << options.output << " channel=" << options.channel << " offset=" << options.timeOffset
+		  << " scale=" << options.timeScale << " end=" << int(options.end) << " missing=" << int(options.missing)
+		  << " bound=" << grid->HasSource() << " present=" << grid->HasSamples() << ")";
 	} else if( const ExpressionScalarPainter* ex = dynamic_cast<const ExpressionScalarPainter*>( p ) ) {
 		o << " expression(params=[";
 		const std::vector<ParamSpec>& specs = ex->GetParamSpecs();

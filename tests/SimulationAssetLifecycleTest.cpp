@@ -16,6 +16,8 @@
 #include "../src/Library/Geometry/SimulatedPointsGeometry.h"
 #include "../src/Library/SceneEditor/LiveSimulation.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
+#include "../src/Library/Objects/SnapshotLeafClone.h"
+#include "../src/Library/SceneEditor/PainterPreview.h"
 #include "../src/Library/Simulation/SimulationTimeline.h"
 #include <filesystem>
 #include <fstream>
@@ -303,9 +305,14 @@ int main() {
 
    check(sequenceJob->SetGlobalMedium("smoke") && sequenceApi->HasTimeVaryingAssets(),"rebound global fire participates in prepared rendering");
    std::vector<unsigned char> first;check(medium->BuildBakedChannelRecord(first),"bound fire channel record available");
+   const IMedium* frozen=Implementation::CloneMediumForSnapshot(medium);
    std::filesystem::remove_all(fireRoot);
    check(controller.RefreshSimulationFrames(refreshed,error) && refreshed && !medium->IsBound() && !medium->IsFireMedium(),"external native fire deletion poll unbinds in place");
 
+   std::vector<unsigned char> frozenRecord;
+   const auto* frozenFire=dynamic_cast<const MultichannelHeterogeneousMedium*>(frozen);
+   check(frozenFire && frozenFire!=medium && frozenFire->IsBound() && frozenFire->BuildBakedChannelRecord(frozenRecord) && frozenRecord==first,"fire snapshot retains pre-deletion channel state");
+   if(frozen)frozen->release();
    check(sequenceJob->SetFireFidelityMode("predictive") && !sequenceJob->RefreshDynamicFireMedia(error) && error.find("unbound")!=std::string::npos,"deleted predictive fire source refuses empty rendering");
    sequenceJob->SetFireFidelityMode("preview");
    check(WriteFireCache(fireRoot,'3',0.25f,error),"replacement native fire epoch publishes");

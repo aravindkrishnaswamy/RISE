@@ -71,6 +71,12 @@ void TestGrammarCoverage()
 	EXPECT( has_mat );
 	EXPECT( has_light );
 	EXPECT( has_alias );
+	const auto* grid = g.FindChunk("simulated_grid_scalar_painter");
+	EXPECT(grid && grid->category == ChunkCategory::Painter);
+	if(grid) {
+		for(const char* name : {"source","cache","output","channel","time_offset","time_scale","end_policy","missing_frame"})
+			EXPECT(std::any_of(grid->parameters.begin(),grid->parameters.end(),[&](const auto& p){return p.name==name;}));
+	}
 
 	// Alias lookup resolves to the same descriptor as the primary keyword.
 	const ChunkDescriptor* primary = g.FindChunk( "pathtracing_shaderop" );
