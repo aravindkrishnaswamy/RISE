@@ -314,7 +314,7 @@ typedef NS_ENUM(NSInteger, RISERewireClosure) {
 @property (nonatomic, readonly, copy) NSString *backend;        ///< "" when not stated
 @property (nonatomic, readonly, copy) NSString *fidelity;       ///< the cache's label, "" without a cache
 @property (nonatomic, readonly, copy) NSString *consumerGeometry; ///< first simulated_mesh_geometry bound by `source`
-/// 0 missing, 1 baking, 2 partial, 3 complete, 4 stale, 5 failed.
+/// 0 missing, 1 baking, 2 partial, 3 complete, 4 stale, 5 failed, 6 unchecked.
 @property (nonatomic, readonly) NSInteger state;
 @property (nonatomic, readonly) BOOL upstreamOutOfDate;
 @property (nonatomic, readonly) BOOL interactive;

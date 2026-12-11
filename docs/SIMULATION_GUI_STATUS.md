@@ -250,6 +250,12 @@ play the clock to 31/31, Stop live: row complete 31/31; the later Bake and delet
 The panel's stale line now allows five lines and carries a tooltip (a group lists every member's reason; it was cut at
 two lines).
 
+**Large simulations (2026-12-10, [doc 93, P5 as built](agentic-redesign/93-external-harness-parity.md)).** The
+panel's refresh no longer runs validation cases, and does not configure a simulation over 2 s or 2 GiB. Such a row
+says why, and reads `complete` once its cache carries the bake's record of what it was baked for, else `unchecked`
+(a new state, 6) with the frames on disk. Bake on an `unchecked` row checks the cache in rise-sim first and keeps a
+current one. Before a bake, `fidelityLimit` may say that the validation cases have not been run here.
+
 ### 3.2 Not verified without a person at a screen
 
 - Layout in the real 344 pt column: wrapping of the new evidence lines, the group row's buttons, the

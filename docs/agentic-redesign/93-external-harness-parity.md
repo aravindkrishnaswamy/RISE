@@ -544,22 +544,63 @@ the endpoint answers it with `EndHarnessPlayback( label )`. A session cannot end
 died sends no request to expire its session, so a thread of the endpoint looks every 5 s. Labels are not
 reused: the session number goes on after Off.
 
-**No solver is set up inside an edit.** An edit first compares what the run would be configured from now
+**No long setup inside an edit.** An edit first compares what the run would be configured from now
 (parameters, scene inputs' identities, consumer) with what it was; equal means nothing to do. That check
 costs no setup, so the user's own edits are as fast with a live run attached as without one, theirs or a
-harness's. If it differs, a harness's run ends (above) and a user's restarts as before. A harness's edit
-under the USER's run restarts that run on another thread, because a revoke waits for the edit.
+harness's. If it differs, a harness's run ends (above) and a user's restarts. It restarts inside the edit
+when the setup is estimated at 0.25 s or less, else on another thread, as it always does after a harness's
+edit. That thread holds no lock while the solver is set up: another edit, which only asks it to look again,
+and the user's Stop do not wait for it. When a harness's edit takes the user's run over the limits below,
+the run ends instead.
 
 **Size.** A solver's schema estimates a setup without configuring it (`ParameterSchema::estimateSetup`:
 time, and memory for the setup and every frame the run keeps). A harness's run must fit
 `kHarnessSetupSeconds` (2 s) and `kHarnessRunBytes` (1 GiB); the user's is not limited. Measured for cloth
-on the development Mac: 10,201 vertices 0.36 s and 897 MiB; 40,000 vertices 3.5 s and 3.4 GiB; 90,000
-vertices 15 s and 7.7 GiB. Memory is the limit that binds, at about 11,000 vertices. A simulation that takes
-another one's output as a scene input is refused, because learning that one's key configures it.
+on the development Mac (Configure, Start and first frame; peak memory): 10,201 vertices 45 ms and 112 MiB;
+40,000 vertices 0.2 s and 0.4 GiB; 160,000 vertices 0.8 s and 1.5 GiB; 1,000,000 vertices 5.3 s and 9 GiB.
+Memory is the limit that binds. A liquid runs live up to 32,768 cells. A simulation that takes another one's
+output as a scene input is refused.
+
+**Configure is cheap, or is not called.** The state of a simulation in `sim_list`, the Simulations panel and
+the other status calls needs its cache key, and a key needs the solver's `Configure`, with the scene locked
+and often on the window's main thread. A 400 x 400 cloth froze the window for 48 s. Three changes, all in
+`SceneSimulationGraph`, the solvers and `Job::DescribeSimulations`:
+- Cloth built a tree of millions of values to name two index spaces, and fitted an element frame for each
+  rod by searching every triangle. Both are gone; the digests, and so every key, are the same. 400 x 400:
+  0.45 s where it was 48 s.
+- The validation cases behind a label (evidence) are no longer run for a status or a live run in memory:
+  0.7 s for a cloth and 1.2 s for a liquid at default settings, 53 s for a liquid with `wave_cfl 0.01`. One
+  that has been run and stored is used. Keys do not depend on them. Until a bake, `fidelityLimit` says the
+  cases have not been run. A bake and a recorded live run still run them.
+- What is still too large is not configured: over 2 s or 2 GiB by the estimate (a cloth of about 230,000
+  vertices; `kInProcessConfigureSeconds`, `kInProcessConfigureBytes`). The key is `unknown`, the row's
+  `error` is "too large to evaluate here (...); sim_bake works it out", and a cache that may or may not be
+  current has the state `unchecked`, with its frames. What reads such a simulation, or is coupled with it,
+  is not evaluated either. Several that are each under the limit are configured for up to 2 s in any ten;
+  the rest follow at later calls.
+
+**A bake of a simulation with no key** runs like any other: rise-sim configures it. What held the worker to
+the document was the key (`--expect-key`). Without one it is now `--expect-configuration`: a digest of the
+solver, its version and the authored parameters and couplings, and of the scene inputs' identities, which is
+everything the key is made of. The worker computes it from the file and refuses a difference before it writes.
+When the inputs cannot be read yet, or the simulation is coupled, only the first part is compared, and a
+document with unsaved changes is refused as before. (A fire that has never been baked had no key either,
+and nothing held its worker to the document's parameters. It is held now.)
+
+**A cache that is current is recognised.** The worker leaves the same digest beside the cache with the key it
+worked out (`rise-sim.scene.cbor`). A status that finds its own digest there, and that key in the cache, has
+the key without configuring: after its first bake a large simulation reads `complete` in the panel, and
+whatever reads it can be evaluated. Another digest, or none (an older cache), reads `unchecked`; Bake then
+checks it in rise-sim, keeps it if it is current, and writes the record. Not for coupled simulations.
+
+**Render jobs** check in their own process. The session still refuses a simulation it knows not to be
+complete. It accepts an `unchecked` one, and the job configures every simulation of its snapshot before it
+renders and ends `failed` with the reason if one is not current.
 
 **The window's playhead.** Twice a second the window asks the library whether its playhead must show
-something else (`SceneEditController::PollPlayhead`). It must after a harness moved it, and when an edit
-put it outside the timeline. Bringing it back inside is not an undo step. (The first version copied the
+something else (`SceneEditController::PollPlayhead`). It must after a harness moved it, after an undo or
+redo moved the scene time, and when an edit put it outside the timeline. Bringing it back inside is not an
+undo step. (A redo after such a correction had left the viewport at 8 s and the playhead at 5 s.) (The first version copied the
 scene time whenever nothing played and clamped it with a recorded scrub: with a shortened timeline that
 undid the user's Undo and dropped their redo at every poll, with no harness connected.)
 
@@ -587,9 +628,10 @@ thread. What bounds each wait:
 | Wait | Bound |
 |---|---|
 | A solver configuring and publishing its first frame | On a thread of its own. The call gives up within about 10 ms when access is revoked or the user touches playback (and after 20 s in any case). The abandoned run ends on its own thread, within the 2 s the size limit allows |
-| A solver's current step, when a run ends | None. The run is detached from the scene and its solver finishes the step elsewhere. A new start is refused, retriable, until it has |
+| A solver's current step, when a run ends | None. The run is detached from the scene and its solver leaves the step on another thread, at its next iteration. A new start is refused, retriable, until it has |
 | An edit of a harness's run | The check above, then the same detach |
-| Closing the scene | An abandoned setup and a step in progress: about 2 s each at most. The user's own runs as before |
+| Closing the scene; the user's Stop live and Reset | A step in progress: one Newton or linear-solver iteration of a cloth, one pressure or viscosity iteration of a liquid, not the step (which a harness's iteration settings could stretch to minutes). Closing also waits for a setup that is going on, which cannot be interrupted: within the 2 s of the size limit for a harness's run, and for a user's run a harness edited |
+| A status call or the panel's refresh | Configuring what the estimate lets through: 2 s in any ten |
 | A render that owns the scene | None. The verbs refuse, retriable. A revoke stops the clock and returns; the run is detached when the render ends |
 | The live-run lock (a frame being shown, or the user's own live call) | 2 s, then refused, retriable |
 | The window, in a revoke | The harness call in flight, then one frame's park; at most 2 s |
@@ -605,19 +647,26 @@ the Simulations row offers Stop live. Adopting only reads; pressing the button i
 **Limits.** One live run for all harness sessions of a window together; `interactive` simulations only,
 the rule the window applies; `fps` at most 1000; no loop, so playback ends with the run.
 
+**A solver can be abandoned.** `ISimulationSolver::Abandon` (additive) asks for the end of a step from inside
+its iterations, for good: the solver can only be destroyed afterwards. It is used only where the run is being
+thrown away. A solver that is not abandoned computes what it did: seven test scenes baked before and after
+are equal in every frame, manifest and checkpoint.
+
 **What is left open, plainly.**
 - Configuring a solver cannot be interrupted. After a revoke an abandoned one keeps its thread until it is
-  done, and closing the scene waits for it. The size limit is an estimate, measured on one Mac: a slower or
+  done, and closing the scene waits for it. The limits are estimates, measured on one Mac: a slower or
   loaded machine takes longer in proportion.
-- The estimate covers a cloth's vertices, frames, `pace_ms` and mesh colliders, and a rigid scene's bodies.
-- The size limit covers live runs. `sim_list`, `sim_status` without a job, `sim_bake` and the Simulations
-  panel learn a simulation's state by configuring it once per configuration, whatever its size. After an
-  edit to a very large cloth the next of them takes that long, and a revoke waits for a call in flight.
-  That was so before this slice.
+- Nor can `pace_ms` (a sleep inside a step, for tests; it counts towards the 2 s), one collision search of a
+  self-colliding cloth, or a rigid scene's step (its solver has no expensive iteration to leave).
+- The estimates cover a cloth's vertices, frames, `pace_ms` and mesh colliders, a rigid scene's bodies, a
+  liquid's cells and frames, and a premixed burner's cells. Hashing a scene input's mesh is not estimated:
+  it is done once for each geometry, as before.
+- A coupled simulation over the limits stays `unchecked` after its bake. Its state in the panel says so, and
+  a render job still checks it.
 - When an input of the user's own run shows another simulation's output, each edit still plans that
-  simulation to learn its key.
-- Closing the scene after a harness edited under the user's large run waits for that run's restart, as after
-  the user's own edit.
+  simulation to learn its key, within the limits above.
+- The user's own edit, Live or Reset of a large simulation of theirs sets it up as before. Closing the scene
+  waits for a restart of it that is going on.
 - The app pausing playback for its own reasons (a production render, the in-app agent's render) counts as
   the user: the run then stays attached after a revoke. Stop live in the Simulations panel ends it.
 - A client that dies without closing its session keeps its run until the session expires (30 minutes after
@@ -642,5 +691,15 @@ the controller (`flag` with 100 vertices across):
 | A start with `pace_ms` 10000, the same | 4 / 9,705 ms | 0 / 0 ms: refused by size |
 | A start with a setup of 1.5 s, which the limit allows | | 7 / 1,190 ms |
 
-**`tools/list`** (gate 62,000): GuiFull/Commit 51 tools, 59,678 bytes; Headless/Commit 52, 60,445;
-Headless/Read 52, 61,373; GuiReview/Propose unchanged at 22 tools, 29,090.
+(Measured before Configure became cheaper: a cloth of 40,000 vertices and 121 frames now fits the limits, and
+sets up in 0.2 s.)
+
+| Case (a cloth of 400 x 400, or of 151 x 151 with `newton_iterations 1000`, `cg_iterations 1000000` and tiny tolerances) | Before | Now |
+|---|---|---|
+| The panel's refresh after a harness makes the 400 x 400 cloth | 48 s | 0.45 s once, then under 1 ms. At 500 x 500, which is not evaluated: under 1 ms |
+| A revoke during `sim_list` of it | 47.6 s | 0.47 s during the first one. At 500 x 500: 3 ms |
+| Closing the scene in the middle of an expensive step | 122 s | 2 ms (`pcg`), 6 ms (`direct`) |
+| The user's unrelated edit while their run restarts after a harness's edit | 5.9 s | 3 ms and 19 ms, with a setup of 1.5 s going on |
+
+**`tools/list`** (gate 68,000, with P4's verbs): GuiFull/Commit 55 tools, 64,539 bytes; Headless/Commit 56, 65,306;
+Headless/Read 56, 66,263; GuiReview/Propose 22 tools, 29,141 (gate 30,000).

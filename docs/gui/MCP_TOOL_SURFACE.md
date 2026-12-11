@@ -304,6 +304,9 @@ unknown), pid, dependsOn, waitingFor?, detail?, error?, log?}`, `state` one of `
   `sim_bake` text tells the model not to bake `fire_simulation` unprompted (hours of GPU). Status of the app
   side: [../SIMULATION_GUI_STATUS.md](../SIMULATION_GUI_STATUS.md).
 - `sim_list` rows also carry `evidenceScope`, `evidenceCases`, `fidelityLimit`, `connections` and `meshConsumers`.
+- A simulation too large to configure in the calling process is not (doc 93 P5): its `keyStatus` is `unknown`, its
+  `state` `missing` or `unchecked`, and `error` says so. `sim_bake` works it out in rise-sim; `render_job_start`
+  accepts an `unchecked` one and the job checks it.
 
 ### 4.5 Output & persistence
 

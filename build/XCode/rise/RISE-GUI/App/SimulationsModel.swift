@@ -19,9 +19,11 @@ import SwiftUI
 
 // MARK: - Value types (plain copies of one bridge read)
 
-/// RISE_API GetSimulation state (0 missing .. 5 failed).
+/// RISE_API GetSimulation state (0 missing .. 6 unchecked).
 enum SimulationState: Int {
     case missing = 0, baking = 1, partial = 2, complete = 3, stale = 4, failed = 5
+    /// There is a cache, and the simulation is too large for this process to tell whether it is current.
+    case unchecked = 6
 
     var label: String {
         switch self {
@@ -31,6 +33,7 @@ enum SimulationState: Int {
         case .complete: return "complete"
         case .stale:    return "stale"
         case .failed:   return "failed"
+        case .unchecked: return "unchecked"
         }
     }
 }

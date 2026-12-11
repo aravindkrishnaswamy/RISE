@@ -419,7 +419,9 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
 - The worker never writes under your project: it renders into a private per-user job directory
   and RISE copies the result into `<root>/rendered/`. The scene needs a project root, so an
   untitled scene is refused. Start is also refused while any simulation in the scene is not
-  baked and current: `save_scene`, `sim_bake`, `sim_wait`, then start the job. `sim_bake` runs
+  baked and current: `save_scene`, `sim_bake`, `sim_wait`, then start the job. (A very large
+  simulation that `sim_list` calls `unchecked` is checked by the job itself, which fails if its
+  cache is not current.) `sim_bake` runs
   from the saved file and writes only inside `<root>/caches/`. A simulation whose cache is
   elsewhere, or that names no `cache`, is refused until you set `cache caches/<name>` on it or
   bake it in the app.

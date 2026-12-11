@@ -155,6 +155,9 @@ samples) but its phases are short.
 
 ### 3.3 Plan-time evidence (every process, every scene load)
 
+(Since 2026-12-10 only in `rise-sim` and recorded live runs: a status inside an application leaves evidence that is
+not stored out, so a scene load with simulations pays milliseconds. See the contract, §6 "Deferral".)
+
 | Item | Cost | Where |
 |---|---:|---|
 | Cloth canonical evidence (nine cases, each a small simulation), cloth flag | about 0.3 s | `ClothSolver.cpp` `Memoised` / `RunEvidence` |
