@@ -426,6 +426,9 @@ the rule the window applies; `fps` at most 1000; no loop, so playback ends with 
 - A client that dies without closing its session keeps its run until the run's end; the run then stays
   attached until the session expires, or access is revoked. The `rise mcp` proxy closes its session when
   its input ends.
+- A restart (an edit of the simulation, the user's Reset) pauses the solver for a moment. A clock already
+  at the latest frame can take that for the end of the run and stop; the run stays attached. This is how
+  the window's own live runs behave too, and is not changed here.
 - `render` does not follow the playhead: the agent's preview draws simulated geometry at the animation's
   start time. This is so in the app as well, and is not changed here. `read_viewport` shows the frame.
 
