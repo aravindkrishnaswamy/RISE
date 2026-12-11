@@ -139,6 +139,21 @@ void ShadowAndConservation() {
  }
 
 }
+void SettlingDisplacement() {
+ std::string e;SubstanceRecord ember;Check(FindSubstance("char_ember",ember,e),"settling displacement record: "+e);
+ ember.absorptionEfficiency=0;GridDomain domain;auto state=Droplet(ember,300,1e-6);
+ std::vector<CellShadow> cells(1);cells[0].medium=Gas(ember,300);cells[0].medium.gravity={{0,0,-9.80665}};
+ Check(InitializeCellShadows(ember,cells,300,e),"settling displacement initialization: "+e);
+ const double tau=2*ember.density*1e-12/(9*cells[0].medium.viscosity),dt=0.01;
+ const double expected=cells[0].medium.gravity[2]*tau*(dt-tau*(-std::expm1(-dt/tau)));
+ std::vector<CellLedger> ledger;
+ if(Advance(ember,domain,state,cells,dt,dt,ledger,1,"stiff settling displacement step")) {
+  const bool accurate=std::fabs(state.position[2][0]/expected-1)<0.02;
+  Check(accurate,"stiff-settling-displacement: one step stays within 2 percent of exact Stokes trajectory");
+  if(accurate)std::cout<<"PASS: stiff-settling-displacement analytic trajectory\n";
+ }
+}
+
 void RadiationAndTrimmedArea() {
  std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"radiation water record: "+e);
  constexpr double sigma=5.670374419e-8;
@@ -229,4 +244,4 @@ void ThreadAndMacroGravity() {
 }
 
 }
-int main(){CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
+int main(){CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}

@@ -306,7 +306,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
   }
   if(demand>0)thermalScale[c]=std::min(1.0,cells[c].remainingThermalBudget/demand);
  }
- std::vector<double> floorScale(n,1),effectiveDt(n,substep);
+ std::vector<double> floorScale(n,1),effectiveDt(n,substep),dragRatio(n,0);
  std::vector<Vec3> gravity(n);
  std::vector<DragFactors> drag(n);
  for(std::size_t p=0;p<n;++p) {
@@ -332,7 +332,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
    if(!(tau>0) || !std::isfinite(tau)) {error="parcel drag relaxation time is invalid";return false;}
    const double x=effectiveDt[p]/tau;
    if(!std::isfinite(x)) {error="parcel drag step ratio overflow";return false;}
-   drag[p]=EvaluateDragFactors(x);
+   dragRatio[p]=x;drag[p]=EvaluateDragFactors(x);
   } else drag[p]={1,1};
  }
  std::vector<double> momentumScale(count,1);
@@ -353,7 +353,17 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
   const auto momentum=CommitParcelMomentum(before,after.mass,medium[p],effectiveDt[p],drag[p],theta,gravity[p]);
   for(unsigned a=0;a<3;++a) {
    after.velocity[a]=after.mass>0?momentum[a]/after.mass:0;
-   after.position[a]=before.position[a]+0.5*(before.velocity[a]+after.velocity[a])*effectiveDt[p];
+   if(after.mass==0)after.position[a]=trial[p].parcel.position[a];
+   else if(after.mass<=before.mass) {
+    // Integrate the same endpoint Stokes response used by the velocity
+    // commit. A trapezoid loses half a settling step when dt >> tau.
+    const double x=dragRatio[p];
+    const double decayIntegral=x>0?drag[p].e1/x:1;
+    const double gravityIntegral=x>0?drag[p].phi2/x:0.5;
+    after.position[a]=before.position[a]+effectiveDt[p]*((1-theta)*before.velocity[a]+
+     theta*(before.velocity[a]*decayIntegral+medium[p].velocity[a]*drag[p].phi2)+
+     medium[p].gravity[a]*effectiveDt[p]*(0.5*(1-theta)+theta*gravityIntegral));
+   } else after.position[a]=before.position[a]+0.5*(before.velocity[a]+after.velocity[a])*effectiveDt[p];
    nextState.macroGravityImpulse[a][p]+=gravity[p][a];
   }
   nextState.Set(p,after);
