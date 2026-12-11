@@ -4,7 +4,10 @@
 #include "../src/Library/Job.h"
 #include "../src/Library/Simulation/Rigid/RigidSolver.h"
 #include "../src/Library/Interfaces/IGeometryManager.h"
+#include "../src/Library/Interfaces/IObjectManager.h"
+#include "TestTempDir.h"
 #include <algorithm>
+#include <fstream>
 #include <iostream>
 using namespace RISE;
 using namespace RISE::Cst;
@@ -156,6 +159,21 @@ int main() {
   if(!plans.empty()) std::cout<<"renamed planning: "<<plans.front().error<<'\n';
   Check(refused || coherent,"scene-object rename refuses a body_object collision in the solver body namespace");
   changed->release();original->release();
+ }
+ {
+  // The public edit path must fully re-derive valid edits on bound objects
+  // when incremental application refuses to mutate transform-source state.
+  const std::string path=TestSupport::ScratchTestRoot("rise-cst-transform-fallback-")+".RISEscene";
+  {std::ofstream out(path);out<<"RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nbody ball sphere 0.1\nbody orb sphere 0.1\n}\nsphere_geometry\n{\nname sphere\nradius 0.1\n}\nstandard_object\n{\nname first\ngeometry sphere\ntransform_source drop.bodies[ball]\n}\n";}
+  Job* job=new Job();
+  Check(job->LoadAsciiSceneViaCst(path.c_str()),"transform fallback fixture loads retained document");
+  Check(job->ApplyCstParamEdit("first","object","position",0,"3 0 0")==2,"bound-object edit takes successful full-derive fallback");
+  const auto* object=job->GetObjects()->GetItem("first");
+  Check(object && object->GetFinalTransformMatrix()._30==3 && job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"full fallback preserves transform binding and applies authored pose");
+  Check(job->ApplyCstParamEdit("first","object","transform_source",0,"drop.bodies[orb]")==2 &&
+   job->GetCstDocument() && SerializeCst(*job->GetCstDocument()).find("transform_source drop.bodies[orb]")!=std::string::npos &&
+   job->TransformSourceObjectsOf("drop")==std::vector<std::string>{"first"},"valid transform-source update succeeds through full-derive fallback");
+  job->release();
  }
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }

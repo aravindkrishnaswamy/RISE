@@ -4096,6 +4096,19 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 			diags.push_back( p.node->role + " '" + p.name + "': not present in the derived Job (a rename or stale closure); refusing -- nothing mutated (review P1.7)" );
 			return 0;
 		}
+		// Binding a transform source can fail after AddObject has re-pointed the
+		// object (invalid source, degenerate pose, or unusable cached motion).
+		// Entity-only rollback cannot restore its pose or derived Animator keys.
+		// Refuse the whole batch before mutation; the caller can fully re-derive.
+		// Removing a source remains incremental: clearing an existing object's
+		// tracked binding and derived keys cannot fail.
+		if( p.node->role == "standard_object" ) {
+			const auto source = p.bag.GetString("transform_source", "none");
+			if( !source.empty() && source != "none" ) {
+				diags.push_back("standard_object '" + p.name + "': transform_source binding requires a full derive; refusing -- nothing mutated");
+				return 0;
+			}
+		}
 		for( const ParameterDescriptor& pd : p.parser->Describe().parameters ) {
 			// DL-156: preflight the arity of every declared vector/matrix parameter on an
 			// OBJECT chunk before any mutation or Finalize runs.  An object's Finalize calls
@@ -5403,11 +5416,19 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 			if( item->kind != NodeKind::Chunk || (item->role != "rigid_simulation" && item->role != "liquid_simulation") ) continue;
 			std::string simulationName;
 			if( !ParamValue(item.get(),"name",simulationName) ) continue;
+			bool renamesBody = false, bodyNameCollision = false;
 			for( const auto& param : item->kids ) {
-				if( param->kind != NodeKind::Param || param->role != "body_object" ) continue;
+				if( param->kind != NodeKind::Param || (param->role != "body_object" && param->role != "body") ) continue;
 				const auto tokens = ReferenceTokens(ParamNodeValue(param.get()));
-				if( !tokens.empty() && tokens.front().text == oldName ) renamedBodySimulations.insert(simulationName);
+				if( tokens.empty() ) continue;
+				if( param->role == "body_object" && tokens.front().text == oldName ) renamesBody = true;
+				if( tokens.front().text == newName ) bodyNameCollision = true;
 			}
+			if( renamesBody && bodyNameCollision ) {
+				diags.push_back("rename: object would duplicate body '" + newName + "' in simulation '" + simulationName + "'; refused atomically");
+				return doc;
+			}
+			if( renamesBody ) renamedBodySimulations.insert(simulationName);
 		}
 	}
 	struct Loc { NodeId chunk; std::string role; int occ; const std::vector<ValueKind>* tk; bool exprBody; bool mixRef; StructuredRefs structured; bool simulationRef; };
