@@ -145,7 +145,7 @@ bool Timeline::InsertKeyframe(
 	if( inOrder ) {
 		runtimekeyframes.push_back( KeyframeParameterDispatch( kf->param ) );
 	} else {
-		std::sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
+		std::stable_sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
 		CreateRuntimeKeyframesList();
 	}
 	EvaluateRange();
