@@ -64,6 +64,9 @@ bool SimulatedGridScalarPainter::RebindSource(std::unique_ptr<Simulation::GridCa
  if(!source){error="grid rebind requires a source";return false;}
  const auto previousState=state_;const auto previousOptions=options_;
  source_.swap(source);options_=source_->Options();
+ // Empty is authored automatic selection, not the current resolved port.
+ // Keep it so a later epoch can resolve its own sole grid output.
+ if(previousOptions.output.empty())options_.output.clear();
  if(!Prepare(Simulation::GridFrameSceneTime(*source_,source_->BindIndex()),error,nullptr)) {
   source_.swap(source);options_=previousOptions;state_=previousState;return false;
  }

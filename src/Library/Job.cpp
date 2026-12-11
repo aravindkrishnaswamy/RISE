@@ -12171,16 +12171,9 @@ bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,c
    root=std::filesystem::path(manifest).parent_path().string();
   }
  }
- if(output.empty()) {
-  Simulation::CacheSnapshot snapshot;std::string why;
-  if(Simulation::CacheSnapshot::Open(root,std::size_t(64)<<20,snapshot,why)) {
-   std::vector<std::string> grids;
-   for(const auto& candidate:snapshot.Description().outputs)if(candidate.type=="grid.v1")grids.push_back(candidate.name);
-   if(std::find(grids.begin(),grids.end(),"volume")!=grids.end())output="volume";
-   else if(grids.size()==1)output=grids.front();
-   else return fail("output is ambiguous; name a grid.v1 output");
-  }else output="volume";
- }
+ // A foreign cache may not exist yet. Preserve omitted output selection
+ // until GridCacheSource can resolve the current manifest; do not turn it
+ // into an authored "volume" binding while waiting for the first bake.
  Implementation::SimulatedMeshGeometry::Options common;
  if(!ParseSimulatedMeshOptions("Job::AddSimulatedGridScalarPainter",output.c_str(),supplied.timeOffset,supplied.timeScale,
   supplied.endPolicy,supplied.missingFrame,supplied.fidelity,false,false,false,common))return false;

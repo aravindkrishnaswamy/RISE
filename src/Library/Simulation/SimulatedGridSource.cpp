@@ -23,17 +23,25 @@ bool Channel(const GridFrame& frame,const std::string& name,GridChannel& result,
  return Fail(error,"simulated grid has no channel `"+name+"`");
 }
 }
-bool GridCacheSource::Open(const std::filesystem::path& root,const GridSourceOptions& options,
+bool GridCacheSource::Open(const std::filesystem::path& root,const GridSourceOptions& supplied,
  std::unique_ptr<GridCacheSource>& out,std::string& error) {
- if(!std::isfinite(options.timeOffset)||!std::isfinite(options.timeScale)||options.timeScale==0)
+ if(!std::isfinite(supplied.timeOffset)||!std::isfinite(supplied.timeScale)||supplied.timeScale==0)
   return Fail(error,"simulated grid time offset/scale must be finite and scale nonzero");
- if(options.output.empty()||options.channel.empty()) return Fail(error,"simulated grid requires output and channel");
+ if(supplied.channel.empty()) return Fail(error,"simulated grid requires a channel");
  std::unique_ptr<GridCacheSource> source(new GridCacheSource);
- source->root_=root; source->options_=options;
+ source->root_=root; source->options_=supplied;
  auto snapshot=std::make_shared<CacheSnapshot>();
  if(!CacheSnapshot::Open(root,ManifestBudget,*snapshot,error)) return false;
  source->bound_=snapshot;
  const auto& d=snapshot->Description();
+ if(source->options_.output.empty()) {
+  std::vector<std::string> grids;
+  for(const auto& output:d.outputs)if(output.type=="grid.v1")grids.push_back(output.name);
+  if(std::find(grids.begin(),grids.end(),"volume")!=grids.end())source->options_.output="volume";
+  else if(grids.size()==1)source->options_.output=grids.front();
+  else return Fail(error,"simulated grid output is ambiguous; name a grid.v1 output");
+ }
+ const auto& options=source->options_;
  const auto* output=Output(d,options.output);
  if(!output||output->type!="grid.v1") return Fail(error,"simulation output is not grid.v1");
  if(!d.count||!(d.interval>0)||!std::isfinite(d.interval)) return Fail(error,"simulated grid has no frame support");

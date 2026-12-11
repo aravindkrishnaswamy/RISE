@@ -423,6 +423,9 @@ int main() {
   if(loaded&&lateJob) {
    auto* latePainter=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(lateJob->GetScalarPainters()->GetItem("late-density"));
    check(latePainter&&!latePainter->HasSource(),"late inferred grid starts unbound");
+   SimulatedGridScalarPainterOptions explicitPort;explicitPort.output="volume";explicitPort.channel="density";
+   check(lateJob->AddSimulatedGridScalarPainterFromSimulation("late-explicit","late-cache",explicitPort),"explicit late grid port starts unbound");
+
    std::filesystem::copy("tests/data/simulation_golden_cache",lateRoot,std::filesystem::copy_options::recursive);
    bool changed=false;
    const bool refreshed=lateJob->RefreshGridSources(changed,error);
@@ -430,6 +433,18 @@ int main() {
    probe.ptIntersection=Point3(-1.75,0.75,4.0);
    check(refreshed&&changed&&latePainter&&latePainter->HasSource()&&latePainter->GetValuesAt(probe).v[0]==1,
     "late cache arrival infers its sole grid output and installs samples");
+   const auto* explicitPainter=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(lateJob->GetScalarPainters()->GetItem("late-explicit"));
+   check(explicitPainter&&!explicitPainter->HasSource(),"automatic arrival selection does not override an explicit output");
+   std::filesystem::remove_all(lateRoot);
+   {Simulation::CacheWriter writer;auto description=GridDescription('9');
+    description.outputs={{"renamed-grid","grid.v1",{{"density","unitless","f32"}}}};
+    Simulation::GridFrame frame;Simulation::Bytes bytes;
+    check(Simulation::DecodeGrid(GridBytes(42),std::size_t(16)<<20,frame,error),"late replacement grid fixture decodes");
+    frame.channels[0].name="density";frame.channels[0].units="unitless";
+    check(Simulation::EncodeGrid(frame,std::size_t(16)<<20,bytes,error)&&writer.Begin(lateRoot,description,"",false,std::size_t(16)<<20,error)&&writer.Append(0,"renamed-grid",0,bytes,error),"late replacement publishes another sole output name");}
+   probe.ptIntersection=Point3(0,0,0);
+   check(lateJob->RefreshGridSources(changed,error)&&changed&&latePainter->HasSource()&&latePainter->GetValuesAt(probe).v[0]==42,"automatic output selection follows replacement epoch without changing painter identity");
+
   }
   if(lateApi)lateApi->release();
  }
