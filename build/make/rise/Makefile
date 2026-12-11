@@ -257,6 +257,10 @@ STRICT_FP_LIB_SRCS = \
 	Painters/SimulatedGridScalarPainter.cpp \
 	Rendering/BeautyMoments.cpp \
 	Rendering/HyperspectralRadiometricRasterizer.cpp \
+	STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o)) \
+	STRICT_FP_LIB_MM_SRCS = \
+	STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o)) \
+	Simulation/Bed/CharBedColumn.cpp \
 	Simulation/Cloth/ClothContact.cpp \
 	Simulation/Cloth/ClothLinearAlgebra.cpp \
 	Simulation/Cloth/ClothMaterial.cpp \
@@ -273,6 +277,7 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/Fire/FireRunDriver.cpp \
 	Simulation/Fire/FireRunFrames.cpp \
 	Simulation/Fire/FireSolver.cpp \
+	Simulation/Fire/PremixedBurnerMac.mm \
 	Simulation/Fire/PremixedBurnerSolver.cpp \
 	Simulation/Fire/PremixedChemistry.cpp \
 	Simulation/Fire/PremixedProjection.cpp \
@@ -298,10 +303,15 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/SimulationGroup.cpp \
 	Simulation/SimulationPortAdapters.cpp \
 	Simulation/SimulationTransform.cpp \
+	TESTS_LINK_LTO = SSSNearUnityFresnelTest FireSimulationSolverTest \
 	Utilities/FireOptics.cpp \
 	Utilities/FireProductionAdvection.cpp \
+	Utilities/FireProductionAdvectionMac.mm \
+	Utilities/FireProductionComputeMac.mm \
 	Utilities/FireProductionForce.cpp \
+	Utilities/FireProductionForceMac.mm \
 	Utilities/FireProductionProjection.cpp \
+	Utilities/FireProductionProjectionMac.mm \
 	Utilities/FireProductionSource.cpp \
 	Utilities/FireProductionTables.cpp \
 	Utilities/FireProductionTransport.cpp \
@@ -315,15 +325,6 @@ STRICT_FP_LIB_SRCS = \
 	Utilities/OslVector.cpp \
 	Utilities/OslVoronoi.cpp \
 	Utilities/PremixedChemistryRecords.cpp
-STRICT_FP_LIB_MM_SRCS = \
-	Simulation/Fire/PremixedBurnerMac.mm \
-	Utilities/FireProductionAdvectionMac.mm \
-	Utilities/FireProductionComputeMac.mm \
-	Utilities/FireProductionForceMac.mm \
-	Utilities/FireProductionProjectionMac.mm
-STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o))
-STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o))
-TESTS_LINK_LTO = SSSNearUnityFresnelTest FireSimulationSolverTest
 
 ifneq ($(filter -flto%,$(CPPFLAGS) $(CXXFLAGS)),)
 ifeq ($(filter-out 0,$(strip $(TEST_LTO))),)
@@ -543,7 +544,7 @@ $(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp
 # FireSimulationSolverTest (and SSSNearUnityFresnelTest) are deliberately NOT here: their gates hold only
 # for fast-math code with FMA contraction (see TESTS_LINK_LTO).
 # The shared limiter test compares the conditioned output effect under strict FP.
-STRICT_FP_TESTS = FireProductionSolverTest SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
+STRICT_FP_TESTS = CharBedColumnTest FireProductionSolverTest SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
 	PremixedStoveCrownTest HyLIoSGeometrySumTest HyLIoSParticleGeometrySuiteTest HyLIoSAdjointAndSourceSuiteTest \
 	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
 	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \

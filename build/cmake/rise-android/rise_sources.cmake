@@ -90,6 +90,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Simulation/SimulationCache.cpp"
     "${RISE_LIB}/Simulation/SimulationMesh.cpp"
     "${RISE_LIB}/Simulation/SimulationPoints.cpp"
+    "${RISE_LIB}/Simulation/Bed/CharBedColumn.cpp"
     "${RISE_LIB}/Simulation/Parcels/SubstanceRecord.cpp"
     "${RISE_LIB}/Simulation/Parcels/ParcelKernel.cpp"
     "${RISE_LIB}/Simulation/Parcels/ParcelDeposition.cpp"

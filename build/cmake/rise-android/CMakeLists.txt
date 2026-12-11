@@ -178,6 +178,7 @@ set(RISE_STRICT_FP_LIB_SRCS
     "${RISE_LIB}/Simulation/Parcels/ParcelParameterSchema.cpp"
     "${RISE_LIB}/Simulation/SimulatedGridSource.cpp"
     "${RISE_LIB}/Painters/SimulatedGridScalarPainter.cpp"
+    "${RISE_LIB}/Simulation/Bed/CharBedColumn.cpp"
     "${RISE_LIB}/Simulation/SimulationGroup.cpp"
     "${RISE_LIB}/Simulation/SimulationPortAdapters.cpp"
     "${RISE_LIB}/Simulation/SimulationTransform.cpp"

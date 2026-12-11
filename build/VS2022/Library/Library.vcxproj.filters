@@ -333,6 +333,9 @@
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.cpp">
       <Filter>Simulation\Fire</Filter>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.cpp">
+      <Filter>Simulation</Filter>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Painters\SimulatedGridScalarPainter.cpp">
       <Filter>Painters</Filter>
     </ClCompile>
@@ -1919,6 +1922,9 @@
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h">
       <Filter>Interfaces</Filter>
+    </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Simulation\Bed\CharBedColumn.h">
+      <Filter>Simulation</Filter>
     </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h">
       <Filter>Interfaces</Filter>

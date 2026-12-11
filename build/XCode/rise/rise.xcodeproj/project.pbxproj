@@ -975,6 +975,7 @@
 		C0C5CB878A83EFBBB242DC4A /* SimulatedPointsGeometry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1B541E265299117F60EC90EC /* SimulatedPointsGeometry.cpp */; };
 		3F5258A8BC864055713DB63C /* SimulatedMeshSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9E15AA18EF7D93992727F9B /* SimulatedMeshSource.cpp */; };
 		E071FDEE9FA1D5FDDE50E52E /* SimulatedPointsSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E1EDA62068906FDD22A3BB06 /* SimulatedPointsSource.cpp */; };
+		75E92D3B45C11340AAE5A8F3 /* CharBedColumn.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 25358BDB29DAD6AAC4E7F8CE /* CharBedColumn.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		AB3794943BA4B2AE6C2C3253 /* SimulatedGridScalarPainter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B4ED8AB6B3E9731F6A16386A /* SimulatedGridScalarPainter.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		9AA314C7D16753760BA998CB /* SimulatedGridSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 10AC6ABCF9F5AFF1A8B1161C /* SimulatedGridSource.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		5B33B3D6F196E50455D319E4 /* ParcelParameterSchema.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3829829AB5DC54EA4FF309B5 /* ParcelParameterSchema.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -1803,6 +1804,7 @@
 		ACDD540F695AE6302D1F9598 /* SimulatedPointsGeometry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1B541E265299117F60EC90EC /* SimulatedPointsGeometry.cpp */; };
 		3AF3CEDF4C0FAC54C8D8EF07 /* SimulatedMeshSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9E15AA18EF7D93992727F9B /* SimulatedMeshSource.cpp */; };
 		3B6D3C3AEFEAE9CFFDDF3788 /* SimulatedPointsSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E1EDA62068906FDD22A3BB06 /* SimulatedPointsSource.cpp */; };
+		528A985017A42624FD53D753 /* CharBedColumn.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 25358BDB29DAD6AAC4E7F8CE /* CharBedColumn.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		8C79069B7EAEAB6177BBB078 /* SimulatedGridScalarPainter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B4ED8AB6B3E9731F6A16386A /* SimulatedGridScalarPainter.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		11A2BF2561FD6068D6D86E43 /* SimulatedGridSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 10AC6ABCF9F5AFF1A8B1161C /* SimulatedGridSource.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		7B38AB3C2C6E00F1585A63F4 /* ParcelParameterSchema.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3829829AB5DC54EA4FF309B5 /* ParcelParameterSchema.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -1866,6 +1868,7 @@
 		6E84FDA2E93DDBF446CC4793 /* SimulatedMeshSource.h in Headers */ = {isa = PBXBuildFile; fileRef = F821D440C19007500CF128AD /* SimulatedMeshSource.h */; };
 		0F14C400B4F40B64D3D5714E /* SimulatedPointsSource.h in Headers */ = {isa = PBXBuildFile; fileRef = 87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */; };
 		EA7018AE7BDB438FA0EFE4C7 /* FinalizeDiagnostic.h in Headers */ = {isa = PBXBuildFile; fileRef = C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */; };
+		2D540C43D855E44574A91490 /* CharBedColumn.h in Headers */ = {isa = PBXBuildFile; fileRef = F52A1EEC4EDDA6963F50D2FC /* CharBedColumn.h */; };
 		F38B84705E2ED6E680476B60 /* SimulationPlaybackOptions.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */; };
 		7A68EB5A45A1C841E27D2C5E /* SimulatedGridScalarPainter.h in Headers */ = {isa = PBXBuildFile; fileRef = 102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */; };
 		21AA43C009E8643E40C0612C /* SimulatedGridSource.h in Headers */ = {isa = PBXBuildFile; fileRef = CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */; };
@@ -2892,6 +2895,7 @@
 		3B3C301201F90352FC3BA53E /* SimulatedPointsGeometry.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 1B541E265299117F60EC90EC /* SimulatedPointsGeometry.cpp */; };
 		B95CAE83E2D8B5C5FC81925D /* SimulatedMeshSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = C9E15AA18EF7D93992727F9B /* SimulatedMeshSource.cpp */; };
 		11ED61E9814D172FDF061848 /* SimulatedPointsSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E1EDA62068906FDD22A3BB06 /* SimulatedPointsSource.cpp */; };
+		4D9B2B513082B4F2EBD0B8C6 /* CharBedColumn.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 25358BDB29DAD6AAC4E7F8CE /* CharBedColumn.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		A0CF9AD9BDE2B54C49061630 /* SimulatedGridScalarPainter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = B4ED8AB6B3E9731F6A16386A /* SimulatedGridScalarPainter.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		3472486F3C1ABEBDCD598024 /* SimulatedGridSource.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 10AC6ABCF9F5AFF1A8B1161C /* SimulatedGridSource.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
 		4F3806AFFCBC968B16B6F671 /* ParcelParameterSchema.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 3829829AB5DC54EA4FF309B5 /* ParcelParameterSchema.cpp */; settings = {COMPILER_FLAGS = "-fno-fast-math -ffp-contract=off"; }; };
@@ -3916,6 +3920,7 @@
 		6D0EFA008CF3C62D2BED1C2D /* SimulationField.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = SimulationField.cpp; sourceTree = "<group>"; };
 		C9E15AA18EF7D93992727F9B /* SimulatedMeshSource.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = SimulatedMeshSource.cpp; sourceTree = "<group>"; };
 		E1EDA62068906FDD22A3BB06 /* SimulatedPointsSource.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = SimulatedPointsSource.cpp; sourceTree = "<group>"; };
+		25358BDB29DAD6AAC4E7F8CE /* CharBedColumn.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = "Bed/CharBedColumn.cpp"; sourceTree = "<group>"; };
 		B4ED8AB6B3E9731F6A16386A /* SimulatedGridScalarPainter.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = "../Painters/SimulatedGridScalarPainter.cpp"; sourceTree = "<group>"; };
 		10AC6ABCF9F5AFF1A8B1161C /* SimulatedGridSource.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = "SimulatedGridSource.cpp"; sourceTree = "<group>"; };
 		3829829AB5DC54EA4FF309B5 /* ParcelParameterSchema.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = "Parcels/ParcelParameterSchema.cpp"; sourceTree = "<group>"; };
@@ -3927,6 +3932,7 @@
 		F821D440C19007500CF128AD /* SimulatedMeshSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = SimulatedMeshSource.h; sourceTree = "<group>"; };
 		87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = SimulatedPointsSource.h; sourceTree = "<group>"; };
 		C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Interfaces/FinalizeDiagnostic.h"; sourceTree = "<group>"; };
+		F52A1EEC4EDDA6963F50D2FC /* CharBedColumn.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "Bed/CharBedColumn.h"; sourceTree = "<group>"; };
 		5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Interfaces/SimulationPlaybackOptions.h"; sourceTree = "<group>"; };
 		102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Painters/SimulatedGridScalarPainter.h"; sourceTree = "<group>"; };
 		CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "SimulatedGridSource.h"; sourceTree = "<group>"; };
@@ -5731,6 +5737,7 @@
 				6D0EFA008CF3C62D2BED1C2D /* SimulationField.cpp */,
 				C9E15AA18EF7D93992727F9B /* SimulatedMeshSource.cpp */,
 				E1EDA62068906FDD22A3BB06 /* SimulatedPointsSource.cpp */,
+				25358BDB29DAD6AAC4E7F8CE /* CharBedColumn.cpp */,
 				B4ED8AB6B3E9731F6A16386A /* SimulatedGridScalarPainter.cpp */,
 				10AC6ABCF9F5AFF1A8B1161C /* SimulatedGridSource.cpp */,
 				3829829AB5DC54EA4FF309B5 /* ParcelParameterSchema.cpp */,
@@ -5742,6 +5749,7 @@
 				F821D440C19007500CF128AD /* SimulatedMeshSource.h */,
 				87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */,
 				C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */,
+				F52A1EEC4EDDA6963F50D2FC /* CharBedColumn.h */,
 				5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */,
 				102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */,
 				CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */,
@@ -7045,6 +7053,7 @@
 				6E84FDA2E93DDBF446CC4793 /* SimulatedMeshSource.h in Headers */,
 				0F14C400B4F40B64D3D5714E /* SimulatedPointsSource.h in Headers */,
 				EA7018AE7BDB438FA0EFE4C7 /* FinalizeDiagnostic.h in Headers */,
+				2D540C43D855E44574A91490 /* CharBedColumn.h in Headers */,
 				F38B84705E2ED6E680476B60 /* SimulationPlaybackOptions.h in Headers */,
 				7A68EB5A45A1C841E27D2C5E /* SimulatedGridScalarPainter.h in Headers */,
 				21AA43C009E8643E40C0612C /* SimulatedGridSource.h in Headers */,
@@ -7824,6 +7833,7 @@
 				ACDD540F695AE6302D1F9598 /* SimulatedPointsGeometry.cpp in Sources */,
 				3AF3CEDF4C0FAC54C8D8EF07 /* SimulatedMeshSource.cpp in Sources */,
 				3B6D3C3AEFEAE9CFFDDF3788 /* SimulatedPointsSource.cpp in Sources */,
+				528A985017A42624FD53D753 /* CharBedColumn.cpp in Sources */,
 				8C79069B7EAEAB6177BBB078 /* SimulatedGridScalarPainter.cpp in Sources */,
 				11A2BF2561FD6068D6D86E43 /* SimulatedGridSource.cpp in Sources */,
 				7B38AB3C2C6E00F1585A63F4 /* ParcelParameterSchema.cpp in Sources */,
@@ -8946,6 +8956,7 @@
 				C0C5CB878A83EFBBB242DC4A /* SimulatedPointsGeometry.cpp in Sources */,
 				3F5258A8BC864055713DB63C /* SimulatedMeshSource.cpp in Sources */,
 				E071FDEE9FA1D5FDDE50E52E /* SimulatedPointsSource.cpp in Sources */,
+				75E92D3B45C11340AAE5A8F3 /* CharBedColumn.cpp in Sources */,
 				AB3794943BA4B2AE6C2C3253 /* SimulatedGridScalarPainter.cpp in Sources */,
 				9AA314C7D16753760BA998CB /* SimulatedGridSource.cpp in Sources */,
 				5B33B3D6F196E50455D319E4 /* ParcelParameterSchema.cpp in Sources */,
@@ -9453,6 +9464,7 @@
 				3B3C301201F90352FC3BA53E /* SimulatedPointsGeometry.cpp in Sources */,
 				B95CAE83E2D8B5C5FC81925D /* SimulatedMeshSource.cpp in Sources */,
 				11ED61E9814D172FDF061848 /* SimulatedPointsSource.cpp in Sources */,
+				4D9B2B513082B4F2EBD0B8C6 /* CharBedColumn.cpp in Sources */,
 				A0CF9AD9BDE2B54C49061630 /* SimulatedGridScalarPainter.cpp in Sources */,
 				3472486F3C1ABEBDCD598024 /* SimulatedGridSource.cpp in Sources */,
 				4F3806AFFCBC968B16B6F671 /* ParcelParameterSchema.cpp in Sources */,

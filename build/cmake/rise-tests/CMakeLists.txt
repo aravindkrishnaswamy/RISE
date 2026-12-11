@@ -282,6 +282,7 @@ endif()
 # SSSNearUnityFresnelTest are deliberately not strict: their gates hold only for fast-math code with
 # FMA contraction. The production limiter comparison uses its conditioned output effect.
 set(RISE_STRICT_FP_TESTS
+    CharBedColumnTest
     SubstanceRecordTest
     ParcelKernelTest
     ParcelDepositionTest
