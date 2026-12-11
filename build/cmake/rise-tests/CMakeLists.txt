@@ -283,6 +283,15 @@ endif()
 # FMA contraction.  FireProductionSolverTest is also left out: it fails when compiled strict
 # ("Metal applies one shared tuple limiter to a cancellation-sensitive affine row") and is not re-pinned.
 set(RISE_STRICT_FP_TESTS
+    SubstanceRecordTest
+    ParcelKernelTest
+    ParcelDepositionTest
+    ParcelSolverTest
+    ParcelPortsTest
+    SimulationGroupDoseTest
+    SimulatedPointsMultiscaleTest
+    SimulationCstHygieneTest
+    SimulationAssetLifecycleTest
     FireOpticsPresetTest
     PremixedFlame1DTest
     PremixedBurner3DTest

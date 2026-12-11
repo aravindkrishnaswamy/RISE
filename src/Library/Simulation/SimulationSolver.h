@@ -134,6 +134,7 @@ std::string ScopedEvidenceDigest(const std::string& caseDigest, const EvidenceCo
 struct PortChannel {
 	std::string name, quantity, units;
 	std::uint8_t components = 1;
+	bool conserveIntegralDose = false; // additive: legacy state ports do not bank dose
 };
 
 // A coupling port. Offered ports are written by the solver through
@@ -390,6 +391,8 @@ public:
 	// buffer for Restore), so every existing solver streams unchanged.
 	virtual bool CheckpointTo(ICheckpointSink& sink, std::string& error);
 	virtual bool RestoreFrom(ICheckpointSource& source, std::string& error);
+	// A rejected coupling attempt must be rolled back before retry.
+	virtual bool HasCouplingVeto() const { return false; }
 };
 
 // ---------------------------------------------------------------- registry

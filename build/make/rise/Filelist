@@ -113,6 +113,14 @@ SRCLIBUTILITIES =\
 	$(PATHLIBRARY)Simulation/SimulationCache.cpp			\
 	$(PATHLIBRARY)Simulation/SimulationMesh.cpp			\
 	$(PATHLIBRARY)Simulation/SimulationPoints.cpp			\
+	$(PATHLIBRARY)Simulation/Parcels/SubstanceRecord.cpp	\
+	$(PATHLIBRARY)Simulation/Parcels/ParcelKernel.cpp	\
+	$(PATHLIBRARY)Simulation/Parcels/ParcelDeposition.cpp	\
+	$(PATHLIBRARY)Simulation/Parcels/ParcelPorts.cpp	\
+	$(PATHLIBRARY)Simulation/Parcels/ParcelSolver.cpp	\
+	$(PATHLIBRARY)Simulation/Parcels/ParcelParameterSchema.cpp	\
+	$(PATHLIBRARY)Simulation/SimulatedGridSource.cpp	\
+	$(PATHLIBRARY)Painters/SimulatedGridScalarPainter.cpp	\
 	$(PATHLIBRARY)Simulation/SimulationField.cpp			\
 	$(PATHLIBRARY)Simulation/SimulatedMeshSource.cpp		\
 	$(PATHLIBRARY)Simulation/SimulatedPointsSource.cpp		\

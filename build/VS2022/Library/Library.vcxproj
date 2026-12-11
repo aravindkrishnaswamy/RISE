@@ -623,6 +623,38 @@
       <FloatingPointModel>Strict</FloatingPointModel>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Painters\SimulatedGridScalarPainter.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\SimulatedGridSource.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\ParcelParameterSchema.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\ParcelSolver.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\ParcelPorts.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\ParcelDeposition.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\ParcelKernel.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\..\..\src\Library\Simulation\Parcels\SubstanceRecord.cpp">
+      <FloatingPointModel>Strict</FloatingPointModel>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.cpp">
       <FloatingPointModel>Strict</FloatingPointModel>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
@@ -1432,6 +1464,16 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireRunConfig.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
+    <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h" />
+    <ClInclude Include="..\..\..\src\Library\Painters\SimulatedGridScalarPainter.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\SimulatedGridSource.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelParameterSchema.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelSolver.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelPorts.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelDeposition.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelKernel.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelState.h" />
+    <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\SubstanceRecord.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.h" />
