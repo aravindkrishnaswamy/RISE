@@ -90,7 +90,7 @@
 #include "../Objects/CSGObject.h"   // G1 fix-round (2026-08-10, FIX 6): concrete CSGObject::GetOperandA/GetOperandB -- the real parent-composite lookup for ResolveIsolateObject's CSG-operand failure message
 #include "../Scene.h"   // G1 (2026-08-10, render{isolate:}): concrete Scene::BumpLightTopologyGeneration -- the luminary-list rebuild trigger the object-solo apply/restore pair needs (not on IScenePriv; same downcast RayCaster.cpp's SceneLightGeneration uses)
 #include "../RISE_API.h"
-#include "../../../extlib/stb/stb_image.h"   // Doc 93 P3: stbi_info_from_memory -- a JPEG's dimensions, read by the decoder's own header parser before the full decode
+#include "ImageFileCheck.h"   // Doc 93 P3: bounds a harness-named image file before any decoder sees it
 #include "../SceneEditor/SceneEditController.h"   // Facet 5 slice 1b: LIVE-mode routing through the render-safe edit path
 #include "../SceneEditor/CameraIntrospection.h"   // preview-render: ephemeral camera-pose override
 #include "../SceneEditor/ChunkDescriptorRegistry.h"
@@ -3511,6 +3511,11 @@ namespace RISE
 			const std::filesystem::path cwd = std::filesystem::current_path( ec );
 			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
 			mOutputPathContext = ctx;
+			// Doc 93 P3 review: the root by identity, not only by name.  A root
+			// that cannot be opened now leaves an unset pin, which every later
+			// jail Open refuses.
+			std::string pinError;
+			mRootPin = ProjectRootJail::PinRoot( ctx.root, pinError );
 			OutputPathKeyCounts baseline;
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
@@ -32046,71 +32051,6 @@ namespace RISE
 
 		namespace
 		{
-			std::uint32_t ReadBE32_( const std::string& b, std::size_t at )
-			{
-				return ( static_cast<std::uint32_t>( static_cast<unsigned char>( b[at] ) ) << 24 ) |
-				       ( static_cast<std::uint32_t>( static_cast<unsigned char>( b[at + 1] ) ) << 16 ) |
-				       ( static_cast<std::uint32_t>( static_cast<unsigned char>( b[at + 2] ) ) << 8 ) |
-				         static_cast<std::uint32_t>( static_cast<unsigned char>( b[at + 3] ) );
-			}
-
-			//! Copy a PNG keeping only the chunks the pixels need (IHDR, PLTE,
-			//! tRNS, IDAT, IEND), verbatim, and read its dimensions from IHDR.
-			//! Dropping the rest is a decompression-bomb measure: libpng
-			//! inflates every zTXt/iTXt/iCCP it meets (up to 8 MB each, up to
-			//! 1000 of them), whatever the image's dimensions are.
-			bool StripPngToPixelChunks_( const std::string& in, std::vector<unsigned char>& out,
-			                             unsigned int& w, unsigned int& h )
-			{
-				const std::size_t kSig = 8, kOverhead = 12;   // length + type + crc
-				out.clear();
-				w = h = 0;
-				if( in.size() < kSig ) return false;
-				out.insert( out.end(), in.begin(), in.begin() + kSig );
-				std::size_t at = kSig;
-				bool first = true;
-				while( in.size() - at >= kOverhead ) {
-					const std::size_t len = ReadBE32_( in, at );
-					if( len > in.size() - at - kOverhead ) return false;
-					const std::string type = in.substr( at + 4, 4 );
-					if( first != ( type == "IHDR" ) ) return false;   // IHDR is the first chunk, and only the first
-					if( first ) {
-						if( len != 13 ) return false;
-						w = ReadBE32_( in, at + 8 );
-						h = ReadBE32_( in, at + 12 );
-						first = false;
-					}
-					if( type == "IHDR" || type == "PLTE" || type == "tRNS" || type == "IDAT" || type == "IEND" )
-						out.insert( out.end(), in.begin() + static_cast<std::ptrdiff_t>( at ),
-						            in.begin() + static_cast<std::ptrdiff_t>( at + len + kOverhead ) );
-					if( type == "IEND" ) return true;
-					at += len + kOverhead;
-				}
-				return false;   // no IEND
-			}
-
-			//! A JPEG's dimensions, by stb's own header parser -- the same code
-			//! the full decode starts with, so the two cannot disagree.  Also
-			//! bounds the scan count: a progressive file re-walks every block
-			//! per scan, so thousands of tiny scans cost minutes at any size.
-			//! (Inside entropy-coded data an FF is always stuffed, so counting
-			//! FF DA over the whole file never undercounts the scans.)
-			bool ProbeJpeg_( const std::string& in, unsigned int& w, unsigned int& h )
-			{
-				const int kMaxScans = 256;
-				int scans = 0;
-				for( std::size_t i = 0; i + 1 < in.size(); ++i )
-					if( static_cast<unsigned char>( in[i] ) == 0xFF && static_cast<unsigned char>( in[i + 1] ) == 0xDA &&
-					    ++scans > kMaxScans ) return false;
-				int iw = 0, ih = 0, comp = 0;
-				if( in.size() > static_cast<std::size_t>( INT_MAX ) ||
-				    !stbi_info_from_memory( reinterpret_cast<const stbi_uc*>( in.data() ), static_cast<int>( in.size() ),
-				                            &iw, &ih, &comp ) || iw <= 0 || ih <= 0 ) return false;
-				w = static_cast<unsigned int>( iw );
-				h = static_cast<unsigned int>( ih );
-				return true;
-			}
-
 			//! 1..kReferenceNameMaxBytes of [A-Za-z0-9._-], starting with a
 			//! letter or digit: the name is echoed in results and errors.
 			bool IsValidReferenceName_( const std::string& n )
@@ -32125,7 +32065,7 @@ namespace RISE
 			}
 		}
 
-		bool AgentSession::LoadProjectImage_( const std::string& path, AgentProjectImage& out ) const
+		bool AgentSession::LoadProjectImage_( const std::string& path, unsigned int keptMaxEdge, AgentProjectImage& out ) const
 		{
 			out = AgentProjectImage();
 			if( !mOutputPathArmed ) {
@@ -32142,7 +32082,7 @@ namespace RISE
 			std::string file;
 			{
 				std::string error;
-				const std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( mOutputPathContext.root, error );
+				const std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( mRootPin, error );
 				if( !jail ) { out.reason = "unreadable"; out.message = error; return false; }
 				const JailReadStatus st = jail->ReadFileBytes( path, kProjectImageMaxFileBytes, file, error );
 				if( st != JailReadStatus::Ok ) {
@@ -32152,47 +32092,30 @@ namespace RISE
 				}
 			}
 
-			// By content, never by extension.
-			static const char kPngSignature[] = "\x89PNG\r\n\x1a\n";
-			const bool isPng  = file.compare( 0, 8, kPngSignature, 8 ) == 0;
-			const bool isJpeg = file.compare( 0, 3, "\xFF\xD8\xFF", 3 ) == 0;
-			if( !isPng && !isJpeg ) {
-				out.reason  = "not_an_image";
-				out.message = "the file is not a PNG or JPEG image (decided by its content, not its extension)";
-				return false;
-			}
-			out.mimeType = isPng ? "image/png" : "image/jpeg";
-
-			// The header's dimensions, and the cap, BEFORE any pixel is decoded.
-			std::vector<unsigned char> image;
-			unsigned int w = 0, h = 0;
-			const bool headerOk = isPng ? StripPngToPixelChunks_( file, image, w, h ) : ProbeJpeg_( file, w, h );
-			if( !headerOk ) {
-				out.reason  = "decode_failed";
-				out.message = std::string( "the file starts like a " ) + ( isPng ? "PNG" : "JPEG" ) +
-				              " but its structure is damaged, truncated or not supported";
-				return false;
-			}
-			const std::string dims = std::to_string( w ) + "x" + std::to_string( h );
-			if( w < kProjectImageMinEdge || h < kProjectImageMinEdge ||
-			    static_cast<unsigned long long>( w ) * h > kProjectImageMaxPixels ) {
-				out.reason  = "bad_dimensions";
-				out.message = "the image is " + dims + "; each edge must be at least " +
-				              std::to_string( kProjectImageMinEdge ) + " pixels and the whole image at most " +
-				              std::to_string( kProjectImageMaxPixels ) + " pixels (4096x4096)";
-				return false;
-			}
-			if( isJpeg ) image.assign( file.begin(), file.end() );
+			// Type by content, dimensions, and the WORK the decode will do, all
+			// from the file's structure; what comes back is what the decoder gets.
+			ImageFileLimits limits;
+			limits.minEdge   = kProjectImageMinEdge;
+			limits.maxPixels = kProjectImageMaxPixels;
+			limits.maxAspect = keptMaxEdge / kProjectImageMinEdge;   // so the reduced copy keeps kProjectImageMinEdge too
+			ImageFileCheck check = CheckImageFile( file, limits );
 			std::string().swap( file );
+			if( !check.ok ) {
+				out.reason  = check.reason;
+				out.message = check.message;
+				return false;
+			}
+			out.mimeType = check.isPng ? "image/png" : "image/jpeg";
 
 			// The decoder ImagineScene uses.  Its messages speak of a provider,
 			// so only the fact of the failure is reported.
 			std::string ignored;
-			if( !DecodeGeneratedImageToRgb8_( image, out.mimeType, out.rgb, out.width, out.height, ignored ) ||
-			    out.width != w || out.height != h ) {
+			if( !DecodeGeneratedImageToRgb8_( check.bytes, out.mimeType, out.rgb, out.width, out.height, ignored ) ||
+			    out.width != check.width || out.height != check.height ) {
 				out.rgb.clear();
 				out.reason  = "decode_failed";
-				out.message = "the " + dims + ( isPng ? " PNG" : " JPEG" ) + " did not decode (damaged or truncated)";
+				out.message = "the " + std::to_string( check.width ) + "x" + std::to_string( check.height ) +
+				              ( check.isPng ? " PNG" : " JPEG" ) + " did not decode (damaged, or a variant this build does not read)";
 				return false;
 			}
 			return true;
@@ -32226,7 +32149,7 @@ namespace RISE
 			}
 
 			AgentProjectImage img;
-			if( !LoadProjectImage_( path, img ) ) {
+			if( !LoadProjectImage_( path, kFileReferenceMaxEdge, img ) ) {
 				out.reason  = img.reason;
 				out.message = "set_reference_image: " + img.message +
 				              ( replacing ? ". The image registered earlier under this name still stands." : "." );
@@ -32237,17 +32160,10 @@ namespace RISE
 			FrameDimsAtMaxEdge_( img.width, img.height, kFileReferenceMaxEdge, w, h );
 			std::vector<unsigned char> scaled;
 			std::vector<unsigned char> png;
-			const bool tooNarrow = w < kProjectImageMinEdge || h < kProjectImageMinEdge;
-			if( !tooNarrow && BoxDownscaleRgb8_( img.rgb, img.width, img.height, w, h, scaled ) )
-				png = EncodeRgb8Png_( scaled, w, h );
+			if( BoxDownscaleRgb8_( img.rgb, img.width, img.height, w, h, scaled ) ) png = EncodeRgb8Png_( scaled, w, h );
 			if( png.empty() ) {
-				out.reason  = tooNarrow ? "bad_dimensions" : "encode_failed";
-				out.message = tooNarrow
-					? "set_reference_image: the image is too long and narrow; after the long edge is reduced to " +
-					  std::to_string( kFileReferenceMaxEdge ) + " pixels the short one must still be at least " +
-					  std::to_string( kProjectImageMinEdge )
-					: std::string( "set_reference_image: the image decoded but could not be re-encoded" );
-				out.message += ". Nothing changed.";
+				out.reason  = "encode_failed";
+				out.message = "set_reference_image: the image decoded but could not be re-encoded. Nothing changed.";
 				listNames();
 				return out;
 			}
@@ -32322,7 +32238,7 @@ namespace RISE
 				return out;
 			}
 			AgentProjectImage img;
-			if( !LoadProjectImage_( imagePath, img ) ) {
+			if( !LoadProjectImage_( imagePath, kSceneTargetMaxEdge, img ) ) {
 				out.reason  = img.reason;
 				out.message = "imagine_scene: " + img.message + "." + unchanged;
 				return out;

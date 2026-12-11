@@ -2783,6 +2783,11 @@ namespace RISE
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
+			//! The same root by identity, taken when the session was armed:
+			//! what every jail is opened on, so a directory renamed away and
+			//! replaced (by a symlink or another directory) is refused rather
+			//! than followed.  Unset when there was no root to pin.
+			const JailRootPin& ProjectRootPin() const { return mRootPin; }
 
 			//! Test seam: the containment verdict for turning the CURRENT head
 			//! into `candidateText` ("" = allowed; always "" when unarmed).
@@ -4901,10 +4906,13 @@ namespace RISE
 			//! when readable, else the compiled-in copy (EmptyStarterSceneText);
 			//! a template naming any output location is refused.  The session
 			//! is NOT armed (the caller arms it).  Null + `error` on failure;
-			//! `outAbsPath` is set once the file exists.
+			//! `outAbsPath` is set once the file exists.  `rootPin`, when
+			//! given, is the identity `root` must still have (new_scene passes
+			//! its session's).
 			static std::unique_ptr<AgentSession> CreateFromStarter( const std::string& root, const std::string& rel,
 			                                                         AgentAuthority authority, AgentSessionMode mode,
-			                                                         std::string& outAbsPath, std::string& error );
+			                                                         std::string& outAbsPath, std::string& error,
+			                                                         const JailRootPin* rootPin = nullptr );
 
 
 			//! The structured result of FinishElement.  `ok` false means the
@@ -5220,10 +5228,14 @@ namespace RISE
 			// the harness makes (or already has) the picture, saves it under
 			// the project root, and names it by path.  Both verbs below read
 			// it the same way (LoadProjectImage_): through
-			// ProjectRootJail::ReadFileBytes; PNG or JPEG decided by content;
-			// the dimensions taken from the header and capped BEFORE the full
-			// decode; then one decode and one re-encode, so what the session
-			// keeps is a small RGB PNG of its own and no file byte survives.
+			// ProjectRootJail::ReadFileBytes; then CheckImageFile
+			// (ImageFileCheck.h), which decides the type by content, caps the
+			// dimensions and bounds the decoder's work from the file's
+			// structure alone; then one decode and one re-encode, so what the
+			// session keeps is a small RGB PNG of its own and no file byte
+			// survives.  The worst accepted file loads in about a second (doc
+			// 93, P3 as built): the GUI's main thread waits for the call in
+			// flight when access is revoked or the scene switches.
 			// Available only to an armed external MCP session with a project
 			// root: an untitled scene has none and is told to save first.
 			//
@@ -5238,7 +5250,9 @@ namespace RISE
 			//! decoded (4096 x 4096).
 			static constexpr std::size_t        kProjectImageMaxFileBytes = 16u * 1024u * 1024u;
 			static constexpr unsigned long long kProjectImageMaxPixels    = 4096ull * 4096ull;
-			//! The shortest edge accepted, before and after the reduction.
+			//! The shortest edge accepted, in the file AND in the reduced copy:
+			//! the long edge must be less than (kept edge / 16) times the short
+			//! one, i.e. under 16:1 for a reference and 32:1 for a target.
 			static constexpr unsigned int       kProjectImageMinEdge      = 16;
 			//! References a harness may hold at once, and the long edge each
 			//! is reduced to.  compare_to_reference renders at the
@@ -9609,6 +9623,7 @@ namespace RISE
 			bool                  mOutputPathArmed = false;
 			bool                  mOutputPathPrechecks = true;   //!< ForTest_SetOutputPathPrechecks
 			OutputPathContext     mOutputPathContext;
+			JailRootPin           mRootPin;
 			//! Doc 92 S7 round 3: the armed context + baseline + policy, IMMUTABLE once built (re-arming builds a
 			//! new one).  Installed as the commit veto around this session's commits, and shared with every
 			//! proposal this session stages so the Owner's approval is judged against the same context.
@@ -9691,7 +9706,8 @@ namespace RISE
 			//! Doc 93 P3: one image file, read through the project-root jail,
 			//! bounded, and decoded to tightly-packed RGB8.  `reason` is a
 			//! JailReadStatusName, or "unavailable", "no_project_root",
-			//! "not_an_image", "bad_dimensions", "decode_failed".
+			//! "not_an_image", "bad_dimensions", "too_complex", "decode_failed".
+			//! `keptMaxEdge` is the long edge the caller will reduce it to.
 			struct AgentProjectImage
 			{
 				std::vector<unsigned char> rgb;
@@ -9700,7 +9716,7 @@ namespace RISE
 				std::string                reason;
 				std::string                message;   //!< never quotes file content
 			};
-			bool LoadProjectImage_( const std::string& path, AgentProjectImage& out ) const;
+			bool LoadProjectImage_( const std::string& path, unsigned int keptMaxEdge, AgentProjectImage& out ) const;
 
 			//! Cap, encode and publish `rgb` as the scene target, filling
 			//! `out`'s size, png and replacedPreviousTarget: the one

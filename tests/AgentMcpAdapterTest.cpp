@@ -186,8 +186,10 @@ static const std::set<std::string> kExpectDestructive = {
 
 //----------------------------------------------------------------------
 // Doc 93 P3: images a harness supplies as files -- set_reference_image,
-// compare_to_reference and imagine_scene, end to end over MCP.
+// compare_to_reference and imagine_scene, end to end over MCP.  (POSIX:
+// the project root jail refuses everything on Windows.)
 //----------------------------------------------------------------------
+#ifndef _WIN32
 
 //! One tools/call, unpacked: the result object (parsed back from the text
 //! block), whether it was a tool error, its raw text, and any image block.
@@ -234,6 +236,10 @@ static void TestP3ImageFiles()
 	fs::create_directories( root / "refs" );
 	fs::create_directories( outside );
 	auto put = []( const fs::path& p, const std::string& b ) { std::ofstream( p, std::ios::binary ).write( b.data(), (std::streamsize)b.size() ); };
+	// Render jobs, should one start, stay out of the user's cache folder.
+	fs::create_directories( base / "jobs" );
+	fs::permissions( base / "jobs", fs::perms::owner_all );
+	setenv( "RISE_RENDER_JOBS_DIR", ( base / "jobs" ).string().c_str(), 1 );
 	put( root / "scene.RISEscene", kScene );
 	put( root / "refs" / "grey.png", SolidPng( 24, 24, 128, 128, 128 ) );
 	put( root / "refs" / "red.png", SolidPng( 24, 24, 255, 0, 0 ) );
@@ -319,8 +325,6 @@ static void TestP3ImageFiles()
 	}
 
 	// --- decode bombs and damaged files: a category, before any full decode.
-	std::string scans;
-	for( int i = 0; i < 300; ++i ) scans += "\xFF\xDA";
 	struct BadImage { const char* file; std::string bytes; const char* reason; };
 	const BadImage badImages[] = {
 		{ "bomb.png",      PngClaiming( 100000, 100000 ),                        "bad_dimensions" },
@@ -329,7 +333,9 @@ static void TestP3ImageFiles()
 		{ "zero.png",      PngClaiming( 0, 64 ),                                 "bad_dimensions" },
 		{ "tiny.png",      SolidPng( 8, 8, 1, 1, 1 ),                            "bad_dimensions" },
 		{ "bomb.jpg",      JpegClaiming( 65000, 65000 ),                         "bad_dimensions" },
-		{ "scans.jpg",     SmallJpeg() + scans,                                  "decode_failed" },
+		{ "rescan.jpg",    BaselineRescanJpeg( 4096, 4096, 256 ),                "too_complex" },
+		{ "flood.png",     FloodPng( 960 ),                                      "too_complex" },
+		{ "strip.png",     PngClaiming( 1000001, 16 ),                           "bad_dimensions" },
 		{ "cut.png",       SolidPng( 24, 24, 9, 9, 9 ).substr( 0, 400 ),         "decode_failed" },
 		{ "short.png",     PngClaiming( 64, 64 ),                                "decode_failed" },
 		{ "cut.jpg",       SmallJpeg().substr( 0, 260 ),                         "decode_failed" },
@@ -343,6 +349,17 @@ static void TestP3ImageFiles()
 		Check( !r.isError && !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
 		       std::string( "P3 " ) + b.file + " is refused as " + b.reason + " (" + r.text.substr( 0, 240 ) + ")" );
 	}
+	// The reduced copy keeps 16 pixels too: under 16:1 for a reference, under 32:1 for a target.
+	put( root / "refs" / "r16.png", SolidPng( 512, 32, 1, 1, 1 ) );
+	put( root / "refs" / "r17.png", SolidPng( 1000, 33, 1, 1, 1 ) );
+	put( root / "refs" / "r32.png", SolidPng( 1024, 32, 1, 1, 1 ) );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/r16.png\"}" ), "reason" ) == "bad_dimensions" &&
+	       Field( CallTool( a, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/r32.png\"}" ), "reason" ) == "bad_dimensions",
+	       "P3 a 16:1 reference and a 32:1 target are refused as too narrow" );
+	// A phone's motion photo: a JPEG with a payload after its end.
+	put( root / "refs" / "motion.jpg", SmallJpeg() + std::string( 300000, '\xFF' ) + std::string( "\xFF\xDA\xFF\xDA", 4 ) );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/motion.jpg\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 a JPEG with an appended payload registers" );
 	// The pixel cap is inclusive, and a header at the cap still needs real pixels.
 	put( root / "refs" / "atcap.png", PngClaiming( 4096, 4096 ) );
 	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/atcap.png\"}" ), "reason" ) == "decode_failed",
@@ -401,6 +418,41 @@ static void TestP3ImageFiles()
 	       "P3 an over-long description is refused" );
 	Check( providerCalls == 0, "P3 an external session never reaches the installed provider" );
 	Check( CallTool( a, "read_document", "{}" ).text == before, "P3 the document and its headVersion are untouched by all of it" );
+
+	// --- the root is the directory this session was given, not its name.  Every verb that reads or
+	// writes through the jail refuses once the directory is swapped out, and works once it is back.
+	{
+		const fs::path moved = base / "project_moved";
+		fs::create_directories( outside / "refs" );
+		put( outside / "refs" / "grey.png", SolidPng( 24, 24, 9, 9, 9 ) );
+		put( outside / "scene.RISEscene", kScene );
+		const std::string calls[][2] = {
+			{ "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" },
+			{ "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" },
+			{ "save_scene", "{}" },
+			{ "save_scene", "{\"copyTo\":\"copy.RISEscene\"}" },
+			{ "new_scene", "{\"path\":\"fresh.RISEscene\",\"discardUnsaved\":true}" },
+			{ "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}" } };
+		auto outsideFiles = [&]() {
+			std::size_t n = 0;
+			for( const auto& e : fs::recursive_directory_iterator( outside ) ) { (void)e; ++n; }
+			return n;
+		};
+		const std::size_t files0 = outsideFiles();
+		fs::rename( root, moved );
+		fs::create_directory_symlink( outside, root );
+		for( const auto& call : calls ) {
+			r = CallTool( a, call[0], call[1] );
+			Check( !r.json.get( "ok" ).asBool( false ) && r.text.find( "no longer the directory" ) != std::string::npos,
+			       "P3 root swapped for a symlink: " + call[0] + call[1] + " is refused (" + r.text.substr( 0, 260 ) + ")" );
+		}
+		Check( outsideFiles() == files0, "P3 nothing was written in the directory that took its place" );
+		fs::remove( root );
+		fs::rename( moved, root );
+		Check( CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ) &&
+		       CallTool( a, "save_scene", "{\"copyTo\":\"copy.RISEscene\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 with the directory back, reads and writes work again" );
+	}
 
 	// --- new_scene starts with neither.
 	r = CallTool( a, "new_scene", "{\"path\":\"next.RISEscene\"}" );
@@ -470,8 +522,10 @@ static void TestP3ImageFiles()
 				Check( t.at( i ).get( "inputSchema" ).get( "properties" ).has( "imagePath" ) == ( cls != McpSessionClass::InProcess ),
 				       "P3 imagePath is advertised to the external classes only" );
 	}
+	unsetenv( "RISE_RENDER_JOBS_DIR" );
 	fs::remove_all( base, ec );
 }
+#endif
 
 int main()
 {
@@ -2213,7 +2267,9 @@ int main()
 		}
 	}
 
+#ifndef _WIN32
 	TestP3ImageFiles();
+#endif
 
 	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL

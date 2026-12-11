@@ -153,6 +153,7 @@ namespace RISE
 				return nullptr;
 			}
 			j->mRootDev = static_cast<std::uint64_t>( st.st_dev );
+			j->mRootIno = static_cast<std::uint64_t>( st.st_ino );
 			char buf[PATH_MAX];
 #ifdef __APPLE__
 			if( ::fcntl( fd, F_GETPATH, buf ) == 0 ) j->mCanonicalRoot = buf;
@@ -161,6 +162,35 @@ namespace RISE
 #endif
 			if( j->mCanonicalRoot.empty() ) j->mCanonicalRoot = root;
 			return j;
+		}
+
+		std::unique_ptr<ProjectRootJail> ProjectRootJail::Open( const JailRootPin& pin, std::string& error )
+		{
+			if( !pin.IsSet() ) {
+				error = "the project root could not be opened when this session started; reopen the scene to start again";
+				return nullptr;
+			}
+			std::unique_ptr<ProjectRootJail> j = Open( pin.path, error );
+			if( j && j->mRootDev == pin.dev && j->mRootIno == pin.ino && j->mCanonicalRoot == pin.path ) return j;
+			error = "the project root " + pin.path + " is no longer the directory this session started with (it was moved, "
+			        "replaced or unmounted), so nothing is read or written there; put it back, or reopen the scene where "
+			        "it is now";
+			return nullptr;
+		}
+
+		JailRootPin ProjectRootJail::Pin() const
+		{
+			JailRootPin pin;
+			pin.path = mCanonicalRoot;
+			pin.dev  = mRootDev;
+			pin.ino  = mRootIno;
+			return pin;
+		}
+
+		JailRootPin ProjectRootJail::PinRoot( const std::string& root, std::string& error )
+		{
+			const std::unique_ptr<ProjectRootJail> j = Open( root, error );
+			return j ? j->Pin() : JailRootPin();
 		}
 
 		ProjectRootJail::~ProjectRootJail() {}
@@ -421,6 +451,9 @@ namespace RISE
 			return true;
 		}
 
+		namespace { void (*sBeforeRead_)() = nullptr; }
+		void ProjectRootJail::ForTest_SetBeforeRead( void (*fn)() ) { sBeforeRead_ = fn; }
+
 		JailReadStatus ProjectRootJail::ReadFileBytes( const std::string& path, std::size_t maxBytes,
 		                                               std::string& bytes, std::string& error ) const
 		{
@@ -500,6 +533,7 @@ namespace RISE
 				return JailReadStatus::TooLarge;
 			}
 
+			if( sBeforeRead_ ) sBeforeRead_();
 			std::string buf( static_cast<std::size_t>( st.st_size ), '\0' );
 			std::size_t got = 0;
 			for( ;; ) {
@@ -531,6 +565,10 @@ namespace RISE
 		//==================================================================
 		namespace { const char* const kNoJail_ = "the project root jail is not available on this platform"; }
 		std::unique_ptr<ProjectRootJail> ProjectRootJail::Open( const std::string&, std::string& error ) { error = kNoJail_; return nullptr; }
+		std::unique_ptr<ProjectRootJail> ProjectRootJail::Open( const JailRootPin&, std::string& error ) { error = kNoJail_; return nullptr; }
+		JailRootPin ProjectRootJail::PinRoot( const std::string&, std::string& error ) { error = kNoJail_; return JailRootPin(); }
+		JailRootPin ProjectRootJail::Pin() const { return JailRootPin(); }
+		void ProjectRootJail::ForTest_SetBeforeRead( void (*)() ) {}
 		ProjectRootJail::~ProjectRootJail() {}
 		bool ProjectRootJail::WalkDirectories_( const std::vector<std::string>&, bool, JailFd&, std::string& error, int* ) const { error = kNoJail_; return false; }
 		bool ProjectRootJail::WalkToParent_( const std::string&, JailTarget&, std::string& error ) const { error = kNoJail_; return false; }

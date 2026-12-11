@@ -275,9 +275,47 @@ static void TestRootThroughSymlink( const fs::path& base, const fs::path& outsid
 	       "re-pointing the root symlink after Open does not move the jail", err );
 }
 
+//! A pinned root is a directory, not a name (doc 93 P3 review).
+static void TestRootPin( const fs::path& base, const fs::path& outside )
+{
+	std::cout << "Root pin" << std::endl;
+	const fs::path root = base / "pinned", aside = base / "pinned_aside";
+	fs::create_directory( root );
+	Write( root / "f.png", "MINE" );
+	Write( outside / "f.png", "THEIRS" );
+	std::string err, bytes;
+	const JailRootPin pin = ProjectRootJail::PinRoot( root.string(), err );
+	Check( pin.IsSet(), "an existing root pins", err );
+	auto reads = [&]() -> std::string {
+		const std::unique_ptr<ProjectRootJail> j = ProjectRootJail::Open( pin, err );
+		if( !j ) return "refused";
+		return j->ReadFileBytes( "f.png", 64, bytes, err ) == JailReadStatus::Ok ? bytes : err;
+	};
+	Check( reads() == "MINE", "an unchanged root opens", err );
+	fs::rename( root, aside );
+	Check( reads() == "refused" && err.find( "no longer the directory" ) != std::string::npos, "a root that was moved away is refused", err );
+	fs::create_directory_symlink( outside, root );
+	Check( reads() == "refused" && err.find( "no longer the directory" ) != std::string::npos, "a symlink in its place is refused", err );
+	fs::remove( root );
+	fs::create_directory( root );
+	Write( root / "f.png", "THEIRS" );
+	Check( reads() == "refused", "another directory in its place is refused", err );
+	fs::remove_all( root );
+	fs::create_directory_symlink( aside, root );
+	Check( reads() == "refused", "even a symlink to the moved original is refused (the resolved path changed)", err );
+	fs::remove( root );
+	fs::rename( aside, root );
+	Check( reads() == "MINE", "the original put back opens again", err );
+	Check( !ProjectRootJail::PinRoot( ( base / "no_such_root" ).string(), err ).IsSet(), "a missing root does not pin" );
+	Check( !ProjectRootJail::Open( JailRootPin(), err ) && err.find( "session started" ) != std::string::npos, "an unset pin never opens", err );
+	fs::remove( outside / "f.png" );
+}
+
 //----------------------------------------------------------------------
 // The read half (doc 93 P3)
 //----------------------------------------------------------------------
+
+static std::string sGrow, sSecret;   // for the captureless read hook
 
 static void TestRead( const fs::path& root, const fs::path& outside )
 {
@@ -408,6 +446,22 @@ static void TestRead( const fs::path& root, const fs::path& outside )
 	if( ::truncate( ( root / "rd" / "huge.png" ).c_str(), static_cast<off_t>( 1 ) << 40 ) == 0 )
 		refused( "rd/huge.png", JailReadStatus::TooLarge, "a sparse 1 TB file" );
 	else std::cout << "  NOTE: cannot make a sparse file here; skipping" << std::endl;
+
+	// A file that grows between its size check and the read: refused, never read short.
+	Write( root / "rd" / "grows.png", "12345" );
+	sGrow = ( root / "rd" / "grows.png" ).string();
+	ProjectRootJail::ForTest_SetBeforeRead( []{ std::ofstream( sGrow, std::ios::binary | std::ios::app ) << "678"; } );
+	refused( "rd/grows.png", JailReadStatus::Unreadable, "a file that grew while it was being read" );
+	Check( err.find( "grew" ) != std::string::npos, "the refusal says it grew", err );
+	// Shrinking is harmless: what is there is returned.  Replacing the NAME changes nothing: the descriptor is read.
+	ProjectRootJail::ForTest_SetBeforeRead( []{ std::ofstream( sGrow, std::ios::binary | std::ios::trunc ) << "1"; } );
+	Check( j->ReadFileBytes( "rd/grows.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes == "1", "a file that shrank is read as it is", err );
+	Write( sGrow, "ORIGINAL" );
+	sSecret = ( outside / "secret.png" ).string();
+	ProjectRootJail::ForTest_SetBeforeRead( []{ fs::remove( sGrow ); fs::create_symlink( sSecret, sGrow ); } );
+	Check( j->ReadFileBytes( "rd/grows.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes == "ORIGINAL",
+	       "a name swapped after the open does not change what is read", err + " " + bytes );
+	ProjectRootJail::ForTest_SetBeforeRead( nullptr );
 
 	// SWAP RACE.  A second thread keeps replacing the leaf, and the directory above another leaf,
 	// between the real thing and a symlink to the outside.  Whatever the interleaving, a read gives
@@ -626,6 +680,7 @@ int main()
 	TestLexical();
 	TestCreateAndRefusals( root, outside );
 	TestRootThroughSymlink( base, outside );
+	TestRootPin( base, outside );
 	TestRead( root, outside );
 	TestDescriptorFlags();
 	TestCollect();

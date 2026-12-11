@@ -215,10 +215,11 @@ namespace RISE
 				       // nothing (it reads one image through the project-root
 				       // jail) -- so it passes the set_render_anchor test, and a
 				       // read-only session that may render and compare may also say
-				       // what to compare against.  Off the HTTP mutation limiter
-				       // for the same reason; its cost (one bounded decode) is
-				       // below an unmetered render's.  AgentMcpAdapter still
-				       // reports readOnlyHint:false (doc 92 F15).
+				       // what to compare against.  AgentMcpAdapter still reports
+				       // readOnlyHint:false (doc 92 F15), and the HTTP limiter
+				       // counts it, with imagine_scene: loading a file can take
+				       // about a second (ImageFileCheck.h bounds it), and that
+				       // server serves one call at a time.
 				       method == "set_reference_image" ||
 				       // Doc 90 slice R1 (2026-08-22): set_render_anchor
 				       // re-points a per-session BOOKMARK (which completed
@@ -6420,6 +6421,7 @@ namespace RISE
 						req.height = height;
 						req.samples = samples;
 						req.projectRoot = s->ProjectRoot();
+						req.projectRootPin = s->ProjectRootPin();
 						req.requester = requester;
 						if( req.projectRoot.empty() )
 							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );

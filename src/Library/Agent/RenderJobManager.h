@@ -64,6 +64,8 @@
 #ifndef RISE_AGENT_RENDERJOBMANAGER_
 #define RISE_AGENT_RENDERJOBMANAGER_
 
+#include "ProjectRootJail.h"   // JailRootPin (held by value)
+
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -123,6 +125,7 @@ namespace RISE
 			std::string   sceneFile;        //!< the simulation identity file (IJobPriv::GetSimulationSceneIdentity)
 			std::string   sceneDirectory;   //!< the original scene's directory (caches, media search path)
 			std::string   projectRoot;      //!< where the result is delivered (<root>/rendered/...)
+			JailRootPin   projectRootPin;   //!< the identity projectRoot must have (unset = whatever it names at Start)
 			std::string   requester;        //!< the requesting session's label
 			std::string   output;           //!< root-relative under rendered/ ("" = rendered/<scene>-<id>.<ext>)
 			std::string   format;           //!< png (default), exr, hdr, tif

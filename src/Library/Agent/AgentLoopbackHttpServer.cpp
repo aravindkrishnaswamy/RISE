@@ -321,7 +321,8 @@ namespace
 		// classifies it read-safe.  An unknown tool name is metered too: it
 		// is refused one level down, and counting it only costs the caller budget.
 		const std::string name = nameVal->asString();
-		if( !AgentRpcVerbIsReadSafe( name ) ) {
+		const bool loadsImageFile = name == "set_reference_image" || name == "imagine_scene";
+		if( !AgentRpcVerbIsReadSafe( name ) || loadsImageFile ) {
 			outToolName = name;
 			return true;
 		}
@@ -342,15 +343,15 @@ namespace
 		// client that spent its mutation budget; and both are read-safe in
 		// IsReadSafeVerb for those same reasons.
 		//
-		// Arc 77 Phase 2 (2026-08-11): `imagine_scene` is likewise
-		// DELIBERATELY not on this list, on the same three counts.  It
-		// changes nothing in the document; on a capable provider it is the
-		// OTHER way to disarm the build-plan gate, so metering it could
-		// strand a client that spent its mutation budget; and it is
-		// read-safe in IsReadSafeVerb for those same two reasons.  Its own
-		// cost -- one provider round trip per call -- is bounded by the
-		// caller's own turn budget, not by this limiter, whose job is to
-		// meter DOCUMENT mutations.
+		// Doc 93 P3: the two read-safe verbs that load an image FILE are the
+		// exception, counted above though they change no document.  One call
+		// can decode for about a second (ImageFileCheck.h), and this server
+		// serves one call at a time.  imagine_scene used to be unmetered
+		// because it could be the only way past the build-plan gate; the
+		// sessions this server fronts do not have that gate (external sessions
+		// are REFINING).  The limit caps how many such calls a minute may
+		// hold, not their total time: an unmetered `render` can hold the
+		// server as long.
 		//
 		// Doc 90 slice R1 (2026-08-22): `set_render_anchor` is likewise
 		// DELIBERATELY not on this list.  It changes nothing in the document,
@@ -361,10 +362,6 @@ namespace
 		// swap); and it is read-safe in IsReadSafeVerb.  Unlike the three
 		// verbs above it unblocks no gate, so there is no stranding argument
 		// -- the first count alone keeps it off.
-		//
-		// Doc 93 P3: `set_reference_image` (and imagine_scene's file form) is
-		// likewise unmetered: session state, no document change, and one
-		// bounded image decode, which costs less than an unmetered `render`.
 		return false;
 	}
 

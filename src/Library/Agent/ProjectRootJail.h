@@ -36,6 +36,12 @@
 //       jail.  Below the root nothing may be a symlink.  CanonicalRoot()
 //       reports the resolved path for messages.
 //
+//       A jail lives for one call, a session for hours.  So a session PINS
+//       its root when it is armed (PinRoot: the resolved path, device and
+//       inode) and opens every jail with Open( pin ), which refuses when
+//       that path no longer leads to that directory -- renamed away and
+//       replaced by a symlink or by another directory (doc 93 P3 review).
+//
 //       READ HALF (doc 93 P3): ReadFileBytes, for an image a harness
 //       names by path.  The same walk, then ONE openat(O_NOFOLLOW |
 //       O_NONBLOCK) of the leaf; every check (a regular file, singly
@@ -116,6 +122,14 @@ namespace RISE
 			std::string leaf;
 		};
 
+		//! A project root by identity.  Unset until PinRoot or Pin() fills it.
+		struct JailRootPin
+		{
+			std::string   path;             //!< resolved, absolute
+			std::uint64_t dev = 0, ino = 0;
+			bool IsSet() const { return !path.empty(); }
+		};
+
 		//! Why ProjectRootJail::ReadFileBytes refused.  A category, never file content.
 		enum class JailReadStatus
 		{
@@ -139,6 +153,14 @@ namespace RISE
 			//! directory (see the canonicalisation rule above).  Null and
 			//! `error` set on failure.
 			static std::unique_ptr<ProjectRootJail> Open( const std::string& root, std::string& error );
+			//! Open the jail on a pinned root, or refuse when `pin` is unset or
+			//! its path no longer resolves to the pinned directory.
+			static std::unique_ptr<ProjectRootJail> Open( const JailRootPin& pin, std::string& error );
+			//! The identity of `root` now; unset (with `error`) when it cannot
+			//! be opened.
+			static JailRootPin PinRoot( const std::string& root, std::string& error );
+			//! This jail's root as a pin.
+			JailRootPin Pin() const;
 			~ProjectRootJail();
 
 			//! The root as resolved by Open (for messages).
@@ -218,6 +240,9 @@ namespace RISE
 			//! `error` is a sentence for the caller.
 			JailReadStatus ReadFileBytes( const std::string& path, std::size_t maxBytes,
 			                              std::string& bytes, std::string& error ) const;
+			//! Test seam: run between ReadFileBytes' checks and its first read
+			//! (null = nothing), so a test can grow or replace the file there.
+			static void ForTest_SetBeforeRead( void (*fn)() );
 
 		private:
 			ProjectRootJail() {}
@@ -236,6 +261,7 @@ namespace RISE
 
 			JailFd                                              mRoot;
 			std::uint64_t                                       mRootDev = 0;
+			std::uint64_t                                       mRootIno = 0;
 			std::string                                         mCanonicalRoot;
 			std::set< std::pair<std::uint64_t, std::uint64_t> > mOwn;   //!< (st_dev, st_ino)
 		};

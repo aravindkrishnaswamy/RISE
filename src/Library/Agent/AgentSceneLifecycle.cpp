@@ -231,12 +231,13 @@ namespace RISE
 			//! then are missing parent directories created inside the jail -- a refused call leaves
 			//! nothing behind.
 			std::unique_ptr<ProjectRootJail> OpenJailForNewScene_( const std::string& root, const std::string& rel,
-			                                                     std::string& error )
+			                                                     std::string& error, const JailRootPin* rootPin )
 			{
 				error = WhyBadNewScenePath_( rel );
 				if( !error.empty() ) return nullptr;
 				if( root.empty() ) { error = "this session has no project root"; return nullptr; }
-				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
+				std::unique_ptr<ProjectRootJail> jail = rootPin ? ProjectRootJail::Open( *rootPin, error )
+				                                                : ProjectRootJail::Open( root, error );
 				if( !jail ) return nullptr;
 				ProjectRootJail::LeafInfo info;
 				if( !jail->LeafStat( rel, info, error ) ) return nullptr;
@@ -276,6 +277,12 @@ namespace RISE
 				return r;
 			}
 			if( !mJob ) { r.message = "no scene is loaded"; return r; }
+			{
+				// Doc 93 P3 review: the root must still be the directory this session was given -- said
+				// first, before any other check reads a file through its name.
+				std::string error;
+				if( !ProjectRootJail::Open( mRootPin, error ) ) { r.message = "save refused: " + error; return r; }
+			}
 
 			// The ONE snapshot this call judges and writes.
 			bool hasDocument = false;
@@ -315,7 +322,7 @@ namespace RISE
 			//-------------------------------------------------------------- copyTo
 			if( r.copy ) {
 				std::string error;
-				std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, copyTo, error );
+				std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, copyTo, error, &mRootPin );
 				if( !jail ) { r.message = "copyTo refused: " + error; return r; }
 				JailTarget target;
 				if( !jail->OpenForCreate( copyTo, std::vector<std::string>{ kSceneExtension }, target, error ) ) {
@@ -383,7 +390,7 @@ namespace RISE
 			}
 			{
 				std::string error;
-				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( root, error );
+				std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( mRootPin, error );
 				if( !jail ) { r.message = "save refused: cannot open the project root for the backup: " + error; return r; }
 				const std::string baseRel = sceneCanon.substr( root.size() + 1 ) + kBackupExtension;
 				const bool covered = mHarnessBackupDone &&
@@ -467,7 +474,8 @@ namespace RISE
 
 		std::unique_ptr<AgentSession> AgentSession::CreateFromStarter( const std::string& root, const std::string& rel,
 		                                                               AgentAuthority authority, AgentSessionMode mode,
-		                                                               std::string& outAbsPath, std::string& error )
+		                                                               std::string& outAbsPath, std::string& error,
+		                                                               const JailRootPin* rootPin )
 		{
 			outAbsPath.clear();
 			std::string text;
@@ -489,7 +497,7 @@ namespace RISE
 				        "`.`" + outputs.front().param + "`); a new scene must not start with one";
 				return nullptr;
 			}
-			std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, rel, error );
+			std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, rel, error, rootPin );
 			if( !jail ) return nullptr;
 			if( !jail->CreateNewFile( rel, std::vector<std::string>{ kSceneExtension }, text, error ) ) return nullptr;
 			outAbsPath = jail->CanonicalRoot() + "/" + rel;
@@ -527,12 +535,13 @@ namespace RISE
 			}
 			const std::string root = mOutputPathContext.root;
 			std::string abs, error;
-			std::unique_ptr<AgentSession> fresh = CreateFromStarter( root, rel, mAuthority, AgentSessionMode::Refining, abs, error );
+			std::unique_ptr<AgentSession> fresh = CreateFromStarter( root, rel, mAuthority, AgentSessionMode::Refining, abs, error, &mRootPin );
 			if( !fresh ) { out.message = "new_scene refused: " + error; out.path = abs; return nullptr; }
 			fresh->mSessionLabel        = mSessionLabel;
 			fresh->mOutputPathPrechecks = mOutputPathPrechecks;
 			// Re-arm on the NEW identity: the same root, the new file's directory, its (output-free) baseline.
 			fresh->ArmOutputPathContainment( root );
+			fresh->mRootPin = mRootPin;   // the directory this session was given, not whatever the name means now
 			out.ok          = true;
 			out.path        = abs;
 			out.root        = fresh->ProjectRoot();

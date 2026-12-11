@@ -398,6 +398,37 @@ static void TestDeliveryRefusals()
 //------------------------------------------------------------------
 // 4. Cancel, app quit and owner death leave no process.
 //------------------------------------------------------------------
+static bool WaitRunning( RenderJobManager& m, const std::string& id, RenderJobInfo& j );
+
+//! Doc 93 P3 review: a job delivers into the directory it was started for, not into whatever its name
+//! means when the render ends; and Start honours the requesting session's own pin.
+static void TestRootPin()
+{
+	std::printf( "[3b] the project root is pinned: at Start, and from Start to delivery\n" );
+	std::error_code ec;
+	const fs::path outside = g_scratch / "outside3b", moved = g_scratch / "pin_moved";
+	fs::remove_all( moved, ec );
+	fs::create_directories( outside, ec );
+	const fs::path proj = MakeProject( "pin" );
+	RenderJobManager m( Settings( 1500 ) );
+	RenderJobRequest req = MakeRequest( proj );
+	std::string id, error;
+	req.projectRootPin = ProjectRootJail::PinRoot( proj.string(), error );
+	Check( m.Start( req, id, error ), "a job starts on a pinned root", error );
+	RenderJobInfo j;
+	Check( WaitRunning( m, id, j ), "it runs" );
+	fs::rename( proj, moved );
+	fs::create_directory_symlink( outside, proj );
+	Check( m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed && j.error.find( "no longer the directory" ) != std::string::npos,
+	       "the root swapped while it ran: delivery is refused", std::string( RenderJobStateName( j.state ) ) + " " + j.error );
+	Check( CountEntries( outside ) == 0, "nothing was delivered into the directory that took its place" );
+	std::string id2;
+	Check( !m.Start( req, id2, error ) && error.find( "no longer the directory" ) != std::string::npos, "a new job on the swapped root is refused at Start", error );
+	fs::remove( proj, ec );
+	fs::rename( moved, proj, ec );
+	Check( m.Start( req, id2, error ) && m.Wait( id2, 60000, j ) && j.state == RenderJobState::Finished, "with the directory back, a job starts and delivers", error + j.error );
+}
+
 static bool WaitRunning( RenderJobManager& m, const std::string& id, RenderJobInfo& j )
 {
 	for( int i = 0; i < 500; ++i ) {
@@ -1126,6 +1157,7 @@ int main( int argc, char** argv )
 	TestRewrite();
 	TestLifecycle();
 	TestDeliveryRefusals();
+	TestRootPin();
 	TestCancelAndOrphans();
 	TestHooksCapAndSceneDir();
 	TestThroughAdapter();

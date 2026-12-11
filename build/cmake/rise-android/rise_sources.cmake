@@ -379,6 +379,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Agent/ChatTrajectory.cpp"
     "${RISE_LIB}/Agent/InMemoryRasterizerOutput.cpp"
     "${RISE_LIB}/Agent/Json.cpp"
+    "${RISE_LIB}/Agent/ImageFileCheck.cpp"
     "${RISE_LIB}/Agent/ProjectRootJail.cpp"
     "${RISE_LIB}/Agent/AgentSceneLifecycle.cpp"
     "${RISE_LIB}/Agent/RenderJobManager.cpp"
