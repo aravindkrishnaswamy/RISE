@@ -45,6 +45,6 @@ struct Span { const void* data; std::size_t bytes; };
 		};
 
 // The packet and radiation hashes retain four exact inputs across interleaved runs.
-using SourceMemo = ExactContentHashMemoSet<1u>; // RED baseline; coordinator changes to4 after gate.
+using SourceMemo = ExactContentHashMemoSet<4u>;
 } }
 #endif
