@@ -2265,6 +2265,11 @@ int main()
 				JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), g, perr );
 				const std::string md = g.get( "markdown" ).asString();
 				Check( !md.empty() && !g.has( "truncated" ) && md.size() <= 8192, "P6 the guide comes back whole and is at most 8 KB (" + std::to_string( md.size() ) + ")" );
+				Check( md.find( "## Your posture" ) != std::string::npos && md.find( "status:\"staged\"" ) != std::string::npos &&
+				       md.find( "untitled scene has no project root" ) != std::string::npos && md.find( "STAGES" ) != std::string::npos,
+				       "P6 the guide says what each posture does (applies, stages, refuses) and that an untitled scene has no root" );
+				Check( md.find( "does not check the document's `RISE ASCII SCENE` header" ) != std::string::npos,
+				       "P6 the guide does not overclaim what an empty diagnostics array covers" );
 				Check( md.find( "provider" ) == std::string::npos && md.find( "API key" ) == std::string::npos &&
 				       md.find( "in-app" ) == std::string::npos, "P6 the guide speaks of no provider, key or in-app agent" );
 				// Every tool it names is one an external session that commits can call.
@@ -2308,6 +2313,9 @@ int main()
 			Check( ( JsonSerialize( env ).find( "rise://skills/" + kGuide ) != std::string::npos ) == external,
 			       "P6 " + who + " resources/list " + ( external ? "lists" : "does not list" ) + " the guide" );
 		}
+		Check( AgentMcpAdapter::WaitingProxyInstructions().find( "Once a RISE window is attached, read_skill" ) != std::string::npos &&
+		       AgentMcpAdapter::WaitingProxyInstructions().find( "FIRST read_skill" ) == std::string::npos,
+		       "P6 the waiting proxy says to read the guide once a window is attached (it cannot be read yet)" );
 		Check( AgentMcpAdapter::WaitingProxyInstructions().find( kGuide ) != std::string::npos &&
 		       AgentMcpAdapter::WaitingProxyInstructions().size() <= 1200, "P6 the waiting proxy's instructions point at the guide, within 1200 bytes" );
 	}

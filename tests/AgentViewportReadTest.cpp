@@ -506,6 +506,26 @@ static void RunPositiveAndIsolation()
 				       near3( env.get( "result" ).get( "viewportCamera" ).get( "location" ), 0, 0, 3.5 ),
 				       "P6: a render with a camera override reports it (up from the scene), the unchanged viewport camera, sameView:false" );
 
+				// Same eye, same direction, same fov, but rolled: not the same view.
+				{
+					JsonValue rolled = rp;
+					JsonValue rcam = JsonValue::MakeObject();
+					rcam.set( "location", JsonValue::MakeString( "0 0 3.5" ) );
+					rcam.set( "lookat", JsonValue::MakeString( "0 0 0" ) );
+					rcam.set( "up", JsonValue::MakeString( "1 0 0" ) );
+					rcam.set( "fov", JsonValue::MakeNumber( 40 ) );
+					rolled.set( "camera", rcam );
+					JsonValue e2 = ParseResponse( rpc.HandleLine( Req( 97, "render", rolled ) ), 97 );
+					Check( e2.get( "result" ).get( "renderCamera" ).get( "source" ).asString() == "override" &&
+					       e2.get( "result" ).get( "sameView" ).asBool( true ) == false,
+					       "P6: the same eye, direction and fov with the camera rolled is sameView:false (up counts)" );
+					rcam.set( "up", JsonValue::MakeString( "0 1 0" ) );
+					rolled.set( "camera", rcam );
+					e2 = ParseResponse( rpc.HandleLine( Req( 98, "render", rolled ) ), 98 );
+					Check( e2.get( "result" ).get( "sameView" ).asBool( false ) == true,
+					       "P6: the identical pose given as an override is sameView:true" );
+				}
+
 				// A free-fly pose is what the user is looking at, whatever the scene camera says.
 				CameraSnapshot pose;
 				Check( controller.EnterFreeFlyFromActiveCamera(), "P6: the pane enters free-fly" );
