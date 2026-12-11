@@ -11,7 +11,7 @@ Writes one transform to the element's ROOT object, the container every object of
 
 **One commit, one undo step**, or nothing. If the document changes while the placement is being prepared, nothing is written and `status` is `conflict`; call it again.
 
-Returns `{ok, status, headVersion, element, root, objects, skipped:[{object, reason}], patchResults, patchesApplied, patchesRejected, bbox?, message}`. `status` is `applied`, `conflict` (re-read, retry) or `rejected` (see `message`). `objects` is what moved. `skipped` names objects of the element the root does not carry: those you gave a `parent` outside the element, and the operands of a CSG object, which cannot be parented. `bbox` is the element's box in the world afterwards: check it against the ground and its neighbours.
+Returns `{ok, status, headVersion, element, root, objects, skipped:[{object, reason}], patchResults, patchesApplied, patchesRejected, bbox?, message}`. `status` is `applied`, `conflict` (re-read, retry) or `rejected` (see `message`). `objects` is everything that moved: every object under the root, including ones an earlier plan or the user put there. `skipped` names objects of the element the root does not carry: those you gave a `parent` outside the element, and the operands of a CSG object, which cannot be parented. `bbox` is the element's box in the world afterwards: check it against the ground and its neighbours.
 
 It needs a filed plan and an element with at least one object; the root is created with the first. **Without a plan**, place what build_element built with propose_patch on its `rootObject`.
 

@@ -5,11 +5,11 @@ Full reference for the `build_element` tool. The short description in tools/list
 
 ## Description
 
-Builds ONE element (a lantern, a chair, a tree) as if it stood alone: base-centre at the origin, +Y up, facing +Z, about `height` units tall. RISE composes the prompt (the pieces you named, the local-frame rules, the chunk grammar), you answer it with your own model, and RISE checks every chunk and inserts the good ones.
+Builds ONE element (a lantern, a chair, a tree) as if it stood alone: base-centre at the origin, +Y up, facing +Z, about `height` units tall. RISE composes the prompt (the pieces you named, the local-frame rules, the chunk grammar), you answer it with your own model, and RISE checks every chunk and inserts the good ones: a chunk it may not take (an `ambient_light`, a camera) or that does not derive is left out with its reason, and the rest still land.
 
 Every chunk name must begin with the element's prefix (the name lowercased, other characters as `_`, plus `_`; the prompt states it); a chunk that does not is rejected, never renamed. Cameras, lights, film, rasterizers and ground planes do not belong in an element.
 
-**Placing it.** Every object of the element is parented to one container object, `rootObject` in the result (`<prefix>element_root`), and `rootTransform` says where it stands. Move, turn or scale the whole element with propose_patch on that object's `position`, `orientation` or `scale`. `height` is a request, not a limit: the realised `bbox` is measured in the world and reported.
+**Placing it.** Every object of the element is parented to one container object, `rootObject` in the result (`<prefix>element_root`), and `rootTransform` says where it stands. The container is created together with the first object that lands; when nothing lands, nothing is left behind. Move, turn or scale the whole element with propose_patch on that object's `position`, `orientation` or `scale`. `height` is a request, not a limit: the realised `bbox` is measured in the world and reported.
 
 **Building it again.** The prefix comes from the name, so a second build under the same name collides with the chunks of the first: remove those first, or use another name. The root object is NOT replaced: if it is still in the scene it is reused with the transform it has (`rootReused:true`), so the new objects stand where the old element stood, not at the origin.
 

@@ -284,8 +284,8 @@ never refuses an edit because of a plan, or because there is none.
 3. `finish_element{}` returns what was recorded and a close-up of the element alone, and opens the next one.
    `reopen_element{element}` goes back to any element.
 4. `place_element{element, position, scale?, orientation?}` moves the whole element, as one undo step.
-5. With the elements done, run the scene-wide passes: `light_scene`, `populate_scene`, `environment_scene`,
-   `frame_scene`.
+5. With the elements done, insert the ground and any backdrop, then run the scene-wide passes: `light_scene`,
+   `populate_scene`, `environment_scene`, `frame_scene`. What they add belongs to the scene, not to an element.
 
 The plan belongs to your session. Filing again replaces it, and `file_build_plan{elements:[]}` ends it. The
 user's edits and undo do not disturb it: chunks that left the scene are reported as `missingChunks`. It is gone

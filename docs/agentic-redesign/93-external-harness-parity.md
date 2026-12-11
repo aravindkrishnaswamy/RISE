@@ -231,8 +231,8 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
   that pass can take one more undo step than in-app. Rejection text over 32 KB is condensed in the repair
   prompt (the one case where it is not the in-app prompt byte for byte).
 - **Commits** go through `InsertChunks` / `ProposePatches` / `RemoveChunk` as in-app. Tested under
-  GuiFull: the same number of Undo steps as the in-app pass, each labelled `<client>: <verb> ...` and
-  listed in the activity feed; output-path containment by the pre-check and by the commit veto alone;
+  GuiFull: the same number of Undo steps as the in-app pass (build_element: one, where in-app has its root's
+  too; see P4), each labelled `<client>: <verb> ...` and listed in the activity feed; output-path containment by the pre-check and by the commit veto alone;
   a revoke between hand-off and answer, and one racing an accepted answer, commit nothing. A revoke during
   an answer stops it at the next chunk (`ICstCommitVeto::CommitsEnded`), skips the report's renders, and so
   waits for at most the one commit or render in progress.
@@ -289,8 +289,10 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   (`AgentSession::SetExternalHarness`). For those, `ReadLiveScene_` always parks, not only during a
   hand-off. Document walks use `ReadHeadDocumentCopy_`. The endpoint passes the controller to session
   construction. In-app, `ReadLiveScene_` just runs its body, as before.
-- **The mechanism.** Every `Job` accessor that hands out live state (the managers, the Document, the head
-  version, the load identity, the simulations) reports to `Job::LiveReadProbe`, null in the product.
+- **The mechanism.** The public `Job` accessors that read live scene state (the managers, the Document, the head
+  version, the load identity, the enumerations, the animations and variants, the simulation graph, the
+  rasterizer registry) report to `Job::LiveReadProbe`, null in the product. Plain counters and render settings
+  do not.
   `AgentLiveReadTest` installs a hook and calls every verb routable for GuiFull and GuiReview over a session
   the endpoint itself built. An accessor reached while nobody holds the controller's lock fails the verb; at
   that point the hook also commits from another thread, so under AddressSanitizer a regression is a
@@ -307,7 +309,7 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   | `sim_param_get`, `sim_param_set`'s occurrence count | a copy |
   | The load identity (`save_scene`), the simulation identity (`render_job_start`) | `CstLoadIdentityPath`; `ReadAgentSimulationSceneIdentity` |
   | The visibility census's camera (reached once chunks are attributed) | `ReadLiveScene_`, or the park it already runs in |
-  | `FinishElement`: candidates, form digest, blend scan | `ReadLiveScene_` and one copy, read before anything changes |
+  | `FinishElement`: candidates, form digest, blend scan | `ReadLiveScene_` and one copy, read before anything changes (in-app the retained Document, as before: `DocumentToWalk_`) |
   | `PlaceElement`: the parent chains, the box afterwards | `ReadLiveScene_` |
   | `TargetIsFormBearing_` | still not reached (its caller is inert without compulsion), converted all the same |
 
@@ -320,6 +322,37 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   the pass left; the commit compares the versions under its lock, so there is no gap between look and write.
   Otherwise the painter lands unbound, and the result says so and how to bind it.
 - **The chunk limit counts chunks.** Exactly 512 chunks followed by stray braces are applied.
+
+**What an answer says (fix round; external sessions only).**
+
+- **A root lands with its first object, or not at all.** The element's root object, and the detach of a
+  composite's operands, used to be commits of their own ahead of the object they are for. That made the
+  caller's own `baseHeadVersion` stale, left an empty root (and an undo step) behind a refused object or a
+  build_element that landed nothing, and minted a root even when the base was stale. They are now COMPANIONS
+  in the object's commit (`CstBatchEdit::companion`, `needs`): `Job::ApplyCstEditBatch` drops a companion none
+  of whose elements landed, and the per-element fallback commits an element together with the companions it
+  still needs. So an element's first object is one commit, one undo step and one activity entry; in-app it is
+  still two or more, and the resulting document is the same.
+- **`baseHeadVersion` covers the whole `insert_chunks` call.** It is compared before anything is checked or
+  written, and again at the commit under its lock. A stale one is `conflict` for every chunk with nothing
+  written. (Before, only chunk 0 was guarded and the rest landed.) `insert_chunk` into an element behaves the
+  same way.
+- **A banned chunk is refused alone.** `insert_chunks` still refuses a whole batch that carries an
+  `ambient_light`, a frozen or deprecated construct, an escaping output path, an unconfirmed zero-area light or
+  a rasterizer that is not allowed. The five passes now judge each chunk of an answer by those rules first and
+  insert the rest (`InsertAnswerChunks_`).
+- **No "see log".** `ScopedLogCapture` (thread-local, installed for the span of an external session's edit or
+  `validate`) keeps the warnings and errors logged while one chunk is parsed and applied, and the derive puts
+  them in its diagnostic. It works for every chunk kind because it is the derive, not the chunk, that does it.
+  The refusal carries the reason in `message` and as an `issues` entry (`duplicate_name`, `invalid_value`, or
+  `derive_failed` with `detail`). In-app texts are as they were. Diagnostics of an edit that landed but was
+  `diagnosed`, and a scene that fails to load, still name the log.
+- **A patch that matches nothing** names the target or parameter, with suggestions, and says how to address a
+  camera, film or rasterizer that has no name (empty target and its kind), instead of reporting that its output
+  paths could not be checked.
+- **`save_scene{copyTo}` into another folder** of a scene with a relative cache leads with that reason and
+  names a copy beside the original.
+- **`light_scene`** measures the lights it built first when the scene has more than 16.
 
 **Part B: the staged build.**
 
@@ -352,8 +385,13 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
 - **`place_element`** commits through the controller as one batch: one undo step labelled
   `<client>: place_element ...`, one activity entry, the output-path veto and the revoke latch. It adds
   `status`, `headVersion` and an optional `baseHeadVersion`. Everything it read comes from one head, and the
-  commit refuses any other (`conflict`, nothing written). Root objects are minted by `InsertChunk`, so they
-  take the same path.
+  commit refuses any other (`conflict`, nothing written). `objects`, the count in `message` and `bbox` cover
+  everything under the root, recorded against the element or not.
+- **A scene-wide pass belongs to no element.** What `light_scene`, `populate_scene`, `environment_scene` and
+  `frame_scene` add is neither recorded against the active element nor parented to its root (in-app it is).
+- **A name used before.** The root object of an earlier build under the same name stays where it was put and
+  new objects join it there. `file_build_plan` reports it per element (`existingRoot:{stands, objects}`).
+- **Read-only.** Under `--read-only` the answer to `file_build_plan` offers only `finish_element`.
 - **Busy window.** finish_element and place_element read the scene first; if the park is refused they change
   nothing, the element stays open, and `retriable` says whether to call again.
 - **Bounds.** On top of the in-app counts (64 elements, 32 pieces, 512 outline points): names 128 bytes,
@@ -365,16 +403,17 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   `tools/list` (P1 included): Headless/Commit 56 tools, 65,047 B; GuiFull 52, 62,723; Headless/Read 56, 66,004 (gate
   68,000); Headless/Propose 39, 45,524 (gate 62,000) and GuiReview 22, 29,090 (gate 30,000), neither changed by P4.
 - **Prompt.** `rise_build_scene` for a session that commits recommends the plan and the five passes, says
-  that nothing enforces them, and is shorter than before; the review and read-only texts are unchanged and
-  name none of the verbs.
+  that nothing enforces them, and is shorter than before; the review and read-only texts name none of the
+  verbs. The ground is added to the whole scene in all three, no longer listed as an element as well.
 - **In-app is unchanged.** A driver printed every response of the in-app dispatcher over 104 configurations
   (with and without a controller, building and refining, with and without a completer, three autonomies, nine
   scripts of plan verbs, refusals past their give-up, compose-phase removals, placement, batches and
   simulation parameters; 1,664 calls, 244 images). Built against the code before P4 and after it, the two
-  outputs are byte-identical, prompts and resulting documents included. `kToolDefs` is untouched.
+  outputs are byte-identical, prompts and resulting documents included. `kToolDefs` is untouched. Repeated for
+  the fix round against the merged branch, with a tenth script for what it touched (refusal texts, stale and
+  fresh bases, composites, a banned chunk in each pass, more than 16 lights, refiling, wetness): 112
+  configurations, 1,936 calls, byte-identical.
 - **Residuals.**
-  - A scene-wide pass run while an element is active records what it adds against that element, as in-app; the
-    guide says to finish the elements first.
   - finish_element's two renders hold the serial server like `render` does. A revoke between them skips the
     second.
   - A launch with `--agent-build-protocol=off` or `--agent-part-plan-gate=off` turns the bookkeeping off for

@@ -14,12 +14,14 @@ Plan with your own model first. RISE does not judge the plan; it records it.
 **What filing turns on:**
 
 - The first element becomes ACTIVE. Every chunk you create, by any verb, is recorded against the active element.
-- An object created while an element is active (`standard_object`, `csg_object`, `rect_light`, `shape_light`) is parented to that element's root object (`rootObject` in the response), unless you give it a `parent` yourself. place_element moves the root. So run the scene-wide passes (light_scene and the rest) after the last element is finished: what they add then belongs to the scene, not to an element.
+- An object created while an element is active (`standard_object`, `csg_object`, `rect_light`, `shape_light`) is parented to that element's root object (`rootObject` in the response), unless you give it a `parent` yourself. place_element moves the root. The root is created in the same commit as the first object, never on its own. What the scene-wide passes add (light_scene, populate_scene, environment_scene, frame_scene) belongs to the scene at any time, not to the active element. The ground and any backdrop do too: insert them once the elements are finished, not inside one.
 - build_element builds the active element: its pieces, construction and outline go into the prompt.
 - finish_element closes it, shows it alone and close up, and opens the next one. reopen_element goes back to any element.
 - render{isolate, target} compares an object's silhouette with its element's outline.
 
-Returns `{filed:true, replacedPreviousPlan, activeElement, phase, next, elementCount, elements:[{element, prefix, rootObject, view, pointCount, areaFraction, aspect}], message}` and one image: the outlines as silhouettes, in order. `next` holds the calls that usually follow. `phase` is `pieces` while an element is active, `compose` once all are finished, `plan` with no plan; it describes the plan and restricts nothing.
+Returns `{filed:true, replacedPreviousPlan, activeElement, phase, next, elementCount, elements:[{element, prefix, rootObject, existingRoot?, view, pointCount, areaFraction, aspect}], message}` and one image: the outlines as silhouettes, in order. `next` holds the calls that usually follow. `phase` is `pieces` while an element is active, `compose` once all are finished, `plan` with no plan; it describes the plan and restricts nothing.
+
+**A name used before.** `existingRoot:{stands, objects}` is present when the scene already has that element's root object, from an earlier plan or build: where it stands and how many objects it carries. It is kept as it is. New objects of the element join it where it stands, so check `stands` before building "at the origin", and place_element moves the old objects with the new.
 
 ## The outline
 
