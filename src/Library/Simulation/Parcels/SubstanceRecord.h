@@ -11,6 +11,9 @@ struct ThermalSegment {
  double minimumTemperature = 200, maximumTemperature = 5000, referenceTemperature = 300;
  std::array<double,5> cp{{0,0,0,0,0}};
  double referenceEnthalpy = 0;
+ bool nasa9 = false;
+ std::array<double,7> nasaCp{};
+ double gasConstantPerMass = 0;
 };
 struct SubstanceRecord {
  std::string id, vaporSpeciesId;

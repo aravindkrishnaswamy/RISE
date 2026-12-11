@@ -16,6 +16,9 @@ struct ParcelState {
  std::vector<std::uint64_t> ids;
  std::array<std::vector<double>,3> position, velocity;
  std::vector<double> mass, specificEnthalpy, multiplicity;
+ std::vector<double> macroStartMass;
+ std::array<std::vector<double>,3> macroGravityImpulse;
+ double macroElapsed = 0;
  std::uint64_t nextSequence = 0;
  std::uint8_t producerTag = 0;
  std::size_t Size() const { return ids.size(); }
