@@ -1,6 +1,6 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  ProjectRootJail.cpp - see ProjectRootJail.h (doc 92 S7).
+//  ProjectRootJail.cpp - see ProjectRootJail.h (doc 92 S7, doc 93 P3).
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -114,6 +114,22 @@ namespace RISE
 				if( c == ".." ) return "the path has a `..` component; it may not climb out of the project root";
 			}
 			return std::string();
+		}
+
+		const char* JailReadStatusName( JailReadStatus s )
+		{
+			switch( s ) {
+				case JailReadStatus::Ok:           return "ok";
+				case JailReadStatus::BadPath:      return "bad_path";
+				case JailReadStatus::OutsideRoot:  return "outside_root";
+				case JailReadStatus::NotFound:     return "not_found";
+				case JailReadStatus::SymbolicLink: return "symlink";
+				case JailReadStatus::NotAFile:     return "not_a_file";
+				case JailReadStatus::HardLinked:   return "hard_link";
+				case JailReadStatus::TooLarge:     return "too_large";
+				case JailReadStatus::Unreadable:   return "unreadable";
+			}
+			return "unreadable";
 		}
 
 #ifndef _WIN32
@@ -404,6 +420,111 @@ namespace RISE
 			mOwn.insert( std::make_pair( dev, ino ) );
 			return true;
 		}
+
+		JailReadStatus ProjectRootJail::ReadFileBytes( const std::string& path, std::size_t maxBytes,
+		                                               std::string& bytes, std::string& error ) const
+		{
+			bytes.clear();
+			error.clear();
+			if( path.size() > kMaxReadPathBytes ) {
+				error = "the path is longer than " + std::to_string( kMaxReadPathBytes ) + " bytes";
+				return JailReadStatus::BadPath;
+			}
+			std::string rel = path;
+			if( !path.empty() && path[0] == '/' ) {
+				// Lexical only, and one wording: nothing outside the root is
+				// looked at, so a refusal cannot say whether it exists.
+				const std::string prefix = mCanonicalRoot == "/" ? mCanonicalRoot : mCanonicalRoot + "/";
+				if( path.compare( 0, prefix.size(), prefix ) != 0 ) {
+					error = "the absolute path is not under the project root; use a path relative to the root";
+					return JailReadStatus::OutsideRoot;
+				}
+				rel = path.substr( prefix.size() );
+			}
+			error = ValidateRelativePath( rel );
+			if( !error.empty() ) return JailReadStatus::BadPath;
+
+			std::vector<std::string> comps = SplitSlash_( rel );
+			const std::string leaf = comps.back();
+			comps.pop_back();
+			JailFd dir;
+			int walkErrno = 0;
+			if( !WalkDirectories_( comps, /*create*/ false, dir, error, &walkErrno ) ) {
+				if( walkErrno == ENOENT )  return JailReadStatus::NotFound;
+				if( walkErrno == ELOOP )   return JailReadStatus::SymbolicLink;
+				if( walkErrno == ENOTDIR ) return JailReadStatus::NotAFile;
+				return JailReadStatus::Unreadable;
+			}
+
+			// The ONE open.  O_NOFOLLOW: a symlink leaf fails.  O_NONBLOCK: a
+			// FIFO opens at once instead of waiting for a writer (and is then
+			// refused below); it has no effect on a regular file.
+			int raw = -1;
+			do {
+				raw = ::openat( dir.Get(), leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC );
+			} while( raw < 0 && errno == EINTR );
+			if( raw < 0 ) {
+				const int e = errno;
+				if( e == ELOOP ) {
+					error = "`" + leaf + "` is a symbolic link; the project root jail follows none";
+					return JailReadStatus::SymbolicLink;
+				}
+				if( e == ENOENT ) {
+					error = "no file `" + rel + "` under the project root";
+					return JailReadStatus::NotFound;
+				}
+				if( e == ENXIO || e == ENODEV || e == EOPNOTSUPP ) {
+					error = "`" + leaf + "` is not a regular file";
+					return JailReadStatus::NotAFile;
+				}
+				error = "cannot open `" + leaf + "`: " + std::strerror( e );
+				return JailReadStatus::Unreadable;
+			}
+			const JailFd f( raw );
+
+			// Every check is of THIS descriptor, never of the name again.
+			struct stat st;
+			if( ::fstat( f.Get(), &st ) != 0 ) { error = Errno_( "cannot stat", leaf ); return JailReadStatus::Unreadable; }
+			if( !S_ISREG( st.st_mode ) ) { error = "`" + leaf + "` is not a regular file"; return JailReadStatus::NotAFile; }
+			if( static_cast<std::uint64_t>( st.st_dev ) != mRootDev ) {
+				error = "`" + leaf + "` is on another device; the project root jail stays on the root's volume";
+				return JailReadStatus::Unreadable;
+			}
+			if( st.st_nlink > 1 ) {
+				error = "`" + leaf + "` has more than one hard link; it may be shared with a file outside the project "
+				        "root (use a copy)";
+				return JailReadStatus::HardLinked;
+			}
+			if( st.st_size < 0 || static_cast<std::uint64_t>( st.st_size ) > static_cast<std::uint64_t>( maxBytes ) ) {
+				error = "`" + leaf + "` is larger than the " + std::to_string( maxBytes ) + "-byte limit";
+				return JailReadStatus::TooLarge;
+			}
+
+			std::string buf( static_cast<std::size_t>( st.st_size ), '\0' );
+			std::size_t got = 0;
+			for( ;; ) {
+				// Once the stat size is in, one more byte is asked for, so a
+				// file that grew is refused instead of read short.
+				char extra = 0;
+				const bool full = ( got == buf.size() );
+				const ssize_t n = full ? ::read( f.Get(), &extra, 1 )
+				                       : ::read( f.Get(), &buf[got], buf.size() - got );
+				if( n < 0 ) {
+					if( errno == EINTR ) continue;
+					error = Errno_( "cannot read", leaf );
+					return JailReadStatus::Unreadable;
+				}
+				if( n == 0 ) break;
+				if( full ) {
+					error = "`" + leaf + "` grew while it was being read; try again";
+					return JailReadStatus::Unreadable;
+				}
+				got += static_cast<std::size_t>( n );
+			}
+			buf.resize( got );
+			bytes.swap( buf );
+			return JailReadStatus::Ok;
+		}
 #else
 		//==================================================================
 		// Windows (unmaintained): the jail refuses everything.
@@ -423,6 +544,7 @@ namespace RISE
 		bool ProjectRootJail::LeafStat( const std::string&, LeafInfo& info, std::string& error ) const { info = LeafInfo(); error = kNoJail_; return false; }
 		bool ProjectRootJail::CreateNewFileAtomic( const std::string&, const std::vector<std::string>&, const std::string&, bool& existed,
 		                                           std::uint64_t&, std::uint64_t&, std::string& error ) { existed = false; error = kNoJail_; return false; }
+		JailReadStatus ProjectRootJail::ReadFileBytes( const std::string&, std::size_t, std::string& bytes, std::string& error ) const { bytes.clear(); error = kNoJail_; return JailReadStatus::Unreadable; }
 #endif
 
 		//==================================================================

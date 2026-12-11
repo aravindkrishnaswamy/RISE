@@ -1,8 +1,8 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  ProjectRootJailTest.cpp - doc 92 S7: the write half of the project
-//    root jail (src/Library/Agent/ProjectRootJail.h) and the pure
-//    output-path containment rule it carries.
+//  ProjectRootJailTest.cpp - doc 92 S7 / doc 93 P3: the project root
+//    jail (src/Library/Agent/ProjectRootJail.h), both halves, and the
+//    pure output-path containment rule it carries.
 //
 //    Jail: an absolute path, `..`, an intermediate symlink, a final
 //    symlink (dangling and live), a symlink swapped in after Open, a
@@ -10,6 +10,11 @@
 //    a case-variant spelling (APFS), and a root that is itself reached
 //    through a symlink are each exercised; every refusal is checked to
 //    leave the OUTSIDE location untouched, not just to report false.
+//    Reads (doc 93 P3) are refused through the same shapes, plus `~`, a
+//    FIFO, a directory, a socket, an oversized file and a leaf or
+//    directory swapped for an outside symlink while being read; refusals
+//    return no bytes, and an outside path gets one wording whether or not
+//    it exists.
 //
 //    Policy: CollectOutputPathValues (every occurrence, last-wins name),
 //    WhyOutputPathUncontained (absolute / `~` / `..` / quoted / drive,
@@ -28,8 +33,11 @@
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Parsers/ChunkParserRegistry.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -38,10 +46,14 @@
 #include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <fcntl.h>
 #include <unistd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 
 using namespace RISE;
 using namespace RISE::Agent;
@@ -264,6 +276,181 @@ static void TestRootThroughSymlink( const fs::path& base, const fs::path& outsid
 }
 
 //----------------------------------------------------------------------
+// The read half (doc 93 P3)
+//----------------------------------------------------------------------
+
+static void TestRead( const fs::path& root, const fs::path& outside )
+{
+	std::cout << "ReadFileBytes" << std::endl;
+	std::string err, bytes;
+	std::unique_ptr<ProjectRootJail> j = ProjectRootJail::Open( root.string(), err );
+	Check( j != nullptr, "read: the jail opens", err );
+	if( !j ) return;
+	const std::size_t kCap = 64;
+	const std::string secret = "OUTSIDE-SECRET";
+	Write( outside / "secret.png", secret );
+
+	//! Refused with exactly `want`, no bytes, and a message that quotes nothing from the outside file.
+	auto refused = [&]( const std::string& path, JailReadStatus want, const std::string& what ) {
+		bytes = "stale";
+		const JailReadStatus st = j->ReadFileBytes( path, kCap, bytes, err );
+		Check( st == want && bytes.empty() && !err.empty() && err.find( secret ) == std::string::npos,
+		       "read refused: " + what, std::string( JailReadStatusName( st ) ) + ": " + err );
+	};
+
+	fs::create_directories( root / "rd" / "sub" );
+	Write( root / "rd" / "sub" / "in.png", "INSIDE" );
+	Check( j->ReadFileBytes( "rd/sub/in.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes == "INSIDE",
+	       "a nested file is read by its relative path", err );
+	Check( j->ReadFileBytes( j->CanonicalRoot() + "/rd/sub/in.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes == "INSIDE",
+	       "an absolute path under the root is read", err );
+	Write( root / "rd" / "empty.png", "" );
+	Check( j->ReadFileBytes( "rd/empty.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes.empty(), "an empty file reads as no bytes", err );
+
+	// Lexical.
+	refused( "", JailReadStatus::BadPath, "an empty path" );
+	refused( "../" + outside.filename().string() + "/secret.png", JailReadStatus::BadPath, "`..` to a sibling" );
+	refused( "rd/../rd/sub/in.png", JailReadStatus::BadPath, "`..` even when it stays inside" );
+	refused( j->CanonicalRoot() + "/../" + outside.filename().string() + "/secret.png", JailReadStatus::BadPath,
+	         "`..` after the root's absolute prefix" );
+	refused( "~/secret.png", JailReadStatus::BadPath, "`~`" );
+	refused( std::string( "rd/sub/in.png\0x", 15 ), JailReadStatus::BadPath, "an embedded NUL" );
+	refused( std::string( ProjectRootJail::kMaxReadPathBytes + 1, 'a' ), JailReadStatus::BadPath, "an over-long path" );
+	refused( j->CanonicalRoot() + "/", JailReadStatus::BadPath, "the root itself" );
+
+	// Absolute and outside: one answer whether or not the file exists.
+	refused( ( outside / "secret.png" ).string(), JailReadStatus::OutsideRoot, "an absolute path outside the root" );
+	const std::string existsErr = err;
+	refused( ( outside / "no_such.png" ).string(), JailReadStatus::OutsideRoot, "a missing absolute path outside the root" );
+	Check( err == existsErr, "an outside path that exists and one that does not get the identical refusal", err + " vs " + existsErr );
+	refused( j->CanonicalRoot() + "x/secret.png", JailReadStatus::OutsideRoot, "a sibling directory that shares the root's name as a prefix" );
+	refused( "/dev/zero", JailReadStatus::OutsideRoot, "a device by absolute path" );
+
+	// Missing.
+	refused( "rd/none.png", JailReadStatus::NotFound, "a missing leaf" );
+	refused( "none/in.png", JailReadStatus::NotFound, "a missing directory" );
+
+	// Symlinks: leaf (outside, inside, dangling) and directory.
+	fs::create_symlink( outside / "secret.png", root / "rd" / "leaf.png" );
+	refused( "rd/leaf.png", JailReadStatus::SymbolicLink, "a leaf symlink to an outside file" );
+	const std::string liveLinkErr = err;
+	fs::remove( root / "rd" / "leaf.png" );
+	fs::create_symlink( outside / "no_such.png", root / "rd" / "leaf.png" );
+	refused( "rd/leaf.png", JailReadStatus::SymbolicLink, "a dangling leaf symlink" );
+	Check( err == liveLinkErr, "a live and a dangling outside link get the identical refusal" );
+	fs::create_symlink( root / "rd" / "sub" / "in.png", root / "rd" / "inlink.png" );
+	refused( "rd/inlink.png", JailReadStatus::SymbolicLink, "a leaf symlink that stays inside" );
+	fs::create_directory_symlink( outside, root / "rd" / "dirlink" );
+	{
+		bytes = "stale";
+		const JailReadStatus st = j->ReadFileBytes( "rd/dirlink/secret.png", kCap, bytes, err );
+		// O_NOFOLLOW|O_DIRECTORY answers ELOOP on macOS, ENOTDIR on Linux.
+		Check( ( st == JailReadStatus::SymbolicLink || st == JailReadStatus::NotAFile ) && bytes.empty(),
+		       "read refused: a symlinked directory", std::string( JailReadStatusName( st ) ) + ": " + err );
+		const JailReadStatus ab = j->ReadFileBytes( j->CanonicalRoot() + "/rd/dirlink/secret.png", kCap, bytes, err );
+		Check( ab == st && bytes.empty(), "read refused: the same directory symlink by absolute path", err );
+	}
+
+	// Not a regular file.  The FIFO has no writer: without O_NONBLOCK this call never returns.
+	Check( ::mkfifo( ( root / "rd" / "fifo.png" ).c_str(), 0600 ) == 0, "made a FIFO" );
+	{
+		std::atomic<bool> done( false );
+		JailReadStatus st = JailReadStatus::Ok;
+		std::string b, e;
+		std::thread t( [&]{ st = j->ReadFileBytes( "rd/fifo.png", kCap, b, e ); done = true; } );
+		for( int i = 0; i < 500 && !done; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+		const bool returned = done;
+		if( !returned ) {   // release the stuck open so the test can report
+			const int w = ::open( ( root / "rd" / "fifo.png" ).c_str(), O_WRONLY | O_NONBLOCK );
+			if( w >= 0 ) ::close( w );
+		}
+		t.join();
+		Check( returned, "opening a FIFO does not block" );
+		Check( st == JailReadStatus::NotAFile && b.empty(), "read refused: a FIFO", std::string( JailReadStatusName( st ) ) + ": " + e );
+	}
+	refused( "rd/sub", JailReadStatus::NotAFile, "a directory" );
+	refused( "rd/sub/in.png/x", JailReadStatus::NotAFile, "a file used as a directory" );
+	{
+		const std::string sockPath = ( root / "rd" / "s" ).string();
+		struct sockaddr_un sa;
+		std::memset( &sa, 0, sizeof( sa ) );
+		sa.sun_family = AF_UNIX;
+		const int s = ::socket( AF_UNIX, SOCK_STREAM, 0 );
+		if( s >= 0 && sockPath.size() < sizeof( sa.sun_path ) ) {
+			std::strncpy( sa.sun_path, sockPath.c_str(), sizeof( sa.sun_path ) - 1 );
+			if( ::bind( s, reinterpret_cast<struct sockaddr*>( &sa ), sizeof( sa ) ) == 0 )
+				refused( "rd/s", JailReadStatus::NotAFile, "a socket" );
+			else std::cout << "  NOTE: cannot bind a socket here; skipping" << std::endl;
+		}
+		else std::cout << "  NOTE: the socket path is too long here; skipping" << std::endl;
+		if( s >= 0 ) ::close( s );
+	}
+
+	// A hard link to an outside file is the outside file.
+	std::error_code ec;
+	fs::create_hard_link( outside / "secret.png", root / "rd" / "hard.png", ec );
+	if( ec ) std::cout << "  NOTE: hard link unsupported here; skipping" << std::endl;
+	else refused( "rd/hard.png", JailReadStatus::HardLinked, "a hard link to an outside file" );
+
+	// Permission.
+	if( ::geteuid() != 0 ) {
+		Write( root / "rd" / "noread.png", "X" );
+		::chmod( ( root / "rd" / "noread.png" ).c_str(), 0 );
+		refused( "rd/noread.png", JailReadStatus::Unreadable, "an unreadable file" );
+	}
+
+	// The byte cap, on its edge; and a sparse 1 TB file, which can only be refused from its size.
+	Write( root / "rd" / "edge.png", std::string( kCap, 'e' ) );
+	Check( j->ReadFileBytes( "rd/edge.png", kCap, bytes, err ) == JailReadStatus::Ok && bytes.size() == kCap, "a file of exactly the cap is read", err );
+	Write( root / "rd" / "over.png", std::string( kCap + 1, 'o' ) );
+	refused( "rd/over.png", JailReadStatus::TooLarge, "one byte over the cap" );
+	Write( root / "rd" / "huge.png", "h" );
+	if( ::truncate( ( root / "rd" / "huge.png" ).c_str(), static_cast<off_t>( 1 ) << 40 ) == 0 )
+		refused( "rd/huge.png", JailReadStatus::TooLarge, "a sparse 1 TB file" );
+	else std::cout << "  NOTE: cannot make a sparse file here; skipping" << std::endl;
+
+	// SWAP RACE.  A second thread keeps replacing the leaf, and the directory above another leaf,
+	// between the real thing and a symlink to the outside.  Whatever the interleaving, a read gives
+	// the inside bytes or a refusal, never the outside ones.
+	fs::create_directories( root / "race" );
+	const fs::path leaf = root / "race" / "leaf.png", dirA = root / "race" / "dir";
+	Write( outside / "in.png", secret );          // what race/dir/in.png reaches through the swapped directory
+	fs::create_directory( root / "race" / "real" );
+	Write( root / "race" / "real" / "in.png", "INSIDE" );
+	std::atomic<bool> stop( false );
+	std::thread swapper( [&]{
+		const fs::path tmp = root / "race" / "tmp";
+		while( !stop ) {
+			std::error_code e;
+			Write( tmp, "INSIDE" );
+			fs::rename( tmp, leaf, e );
+			fs::rename( root / "race" / "real", dirA, e );
+			std::this_thread::yield();
+			fs::create_symlink( outside / "secret.png", tmp, e );
+			fs::rename( tmp, leaf, e );
+			fs::rename( dirA, root / "race" / "real", e );
+			fs::create_directory_symlink( outside, dirA, e );
+			std::this_thread::yield();
+			fs::remove( dirA, e );
+		}
+	} );
+	int inside = 0, refusedCount = 0, leaked = 0;
+	const std::chrono::steady_clock::time_point until = std::chrono::steady_clock::now() + std::chrono::milliseconds( 1500 );
+	while( std::chrono::steady_clock::now() < until ) {
+		for( const char* rel : { "race/leaf.png", "race/dir/in.png" } ) {
+			std::string b, e;
+			if( j->ReadFileBytes( rel, kCap, b, e ) == JailReadStatus::Ok ) { if( b == "INSIDE" ) ++inside; else if( !b.empty() ) ++leaked; }
+			else { ++refusedCount; if( !b.empty() ) ++leaked; }
+		}
+	}
+	stop = true;
+	swapper.join();
+	Check( leaked == 0, "swap race: no read ever returned the outside file's bytes", std::to_string( leaked ) + " leaks" );
+	Check( inside > 0 && refusedCount > 0, "swap race: both outcomes were exercised",
+	       std::to_string( inside ) + " inside, " + std::to_string( refusedCount ) + " refused" );
+}
+
+//----------------------------------------------------------------------
 // The output-path rule
 //----------------------------------------------------------------------
 
@@ -439,6 +626,7 @@ int main()
 	TestLexical();
 	TestCreateAndRefusals( root, outside );
 	TestRootThroughSymlink( base, outside );
+	TestRead( root, outside );
 	TestDescriptorFlags();
 	TestCollect();
 	TestContainment( base );

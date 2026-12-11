@@ -1,13 +1,14 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  ProjectRootJail.h - doc 92 S7: the WRITE half of the project-root
-//    jail, and the output-path containment rule for scene-named write
+//  ProjectRootJail.h - the project-root jail for files an external
+//    harness names (doc 92 S7, the write half; doc 93 P3, the read half),
+//    and the output-path containment rule for scene-named write
 //    locations (docs/agentic-redesign/92-external-harness-surface.md
 //    §3.4, F18).
 //
 //    TWO pieces, one file, because they answer the same question --
-//    "may an external harness cause a write HERE?" -- for the two ways a
-//    write location is named:
+//    "may an external harness touch a file HERE?" -- for the two ways a
+//    location is named:
 //
 //    1. ProjectRootJail: a write a VERB performs itself (save_scene,
 //       copyTo, a production render's result; S10/S11).  Paths are
@@ -34,6 +35,17 @@
 //       so re-pointing the root's symlink after Open does not move the
 //       jail.  Below the root nothing may be a symlink.  CanonicalRoot()
 //       reports the resolved path for messages.
+//
+//       READ HALF (doc 93 P3): ReadFileBytes, for an image a harness
+//       names by path.  The same walk, then ONE openat(O_NOFOLLOW |
+//       O_NONBLOCK) of the leaf; every check (a regular file, singly
+//       linked, on the root's device, within the byte cap) is an fstat of
+//       that descriptor and the bytes come from it, so nothing swapped in
+//       afterwards can be read and a FIFO can neither block nor be read.
+//       An absolute path is accepted only when it spells CanonicalRoot()
+//       as its prefix; any other is refused WITHOUT touching the disk, in
+//       one wording, so a refusal never tells whether a file outside the
+//       root exists.
 //
 //       POSIX only.  On Windows (unmaintained) every operation refuses.
 //
@@ -103,6 +115,22 @@ namespace RISE
 			JailFd      dir;
 			std::string leaf;
 		};
+
+		//! Why ProjectRootJail::ReadFileBytes refused.  A category, never file content.
+		enum class JailReadStatus
+		{
+			Ok,
+			BadPath,       //!< lexically refused (empty, `~`, `..`, a backslash, NUL, over-long)
+			OutsideRoot,   //!< an absolute path not under the root (never looked at)
+			NotFound,
+			SymbolicLink,  //!< a component or the leaf is one
+			NotAFile,      //!< a directory, FIFO, socket or device
+			HardLinked,    //!< more than one hard link: it may be shared with a file outside the root
+			TooLarge,
+			Unreadable     //!< permission, I/O error, another volume
+		};
+		//! The stable wire spelling ("ok", "bad_path", "outside_root", ...).
+		const char* JailReadStatusName( JailReadStatus s );
 
 		class ProjectRootJail
 		{
@@ -178,6 +206,18 @@ namespace RISE
 			bool CreateNewFileAtomic( const std::string& rel, const std::vector<std::string>& extensions,
 			                          const std::string& bytes, bool& existed,
 			                          std::uint64_t& dev, std::uint64_t& ino, std::string& error );
+
+			//! The longest path ReadFileBytes accepts.
+			static constexpr std::size_t kMaxReadPathBytes = 1024;
+
+			//! Doc 93 P3: read the regular file at `path` (root-relative, or
+			//! absolute under CanonicalRoot()) into `bytes`.  A file larger
+			//! than `maxBytes` is refused from its fstat size, before a byte
+			//! is read; one that grows while being read is refused too.  See
+			//! the header's READ HALF.  On any refusal `bytes` is empty and
+			//! `error` is a sentence for the caller.
+			JailReadStatus ReadFileBytes( const std::string& path, std::size_t maxBytes,
+			                              std::string& bytes, std::string& error ) const;
 
 		private:
 			ProjectRootJail() {}
