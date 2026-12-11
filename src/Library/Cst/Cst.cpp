@@ -22,6 +22,12 @@
 #include "pch.h"
 #include <atomic>
 #include "Cst.h"
+#include "../SceneEditor/ConnectionLegality.h"
+#include "../Simulation/SimulationParameterSchema.h"
+#include "../Simulation/Cloth/ClothParameterSchema.h"
+#include "../Simulation/Rigid/RigidParameterSchema.h"
+#include "../Simulation/Liquid/LiquidParameterSchema.h"
+#include <cctype>
 #include "../Interfaces/IJob.h"
 #include "../Interfaces/IJobPriv.h"      // GetObjects() (manager access for the slice-3 stable-object apply)
 #include "../Interfaces/IObjectManager.h" // IObjectPriv getBoundingBox / GetMaterial, spatial-structure generation
@@ -178,6 +184,119 @@ namespace
 	{
 		if( g->kids.empty() ) out += g->text;
 		else for( const auto& k : g->kids ) Serialize( k, out );
+	}
+
+	// A single token-span representation drives graph extraction and atomic rename.
+	// Unlike splitting/rejoining, replacing these spans preserves adapter arguments,
+	// output/body suffixes, and the author's whitespace.
+	struct StructuredRef { std::size_t begin, length; int category; std::string name; };
+	struct StructuredRefs { bool recognized=false, valid=true; std::vector<StructuredRef> refs; };
+	struct RefToken { std::size_t begin, length; std::string text; };
+	static std::vector<RefToken> ReferenceTokens( const std::string& raw )
+	{
+		std::vector<RefToken> result;
+		for( std::size_t p=0; p<raw.size(); ) {
+			if( std::isspace( static_cast<unsigned char>( raw[p] ) ) ) { ++p; continue; }
+			const std::size_t b=p;
+			while( p<raw.size() && !std::isspace( static_cast<unsigned char>( raw[p] ) ) ) ++p;
+			result.push_back( {b,p-b,raw.substr(b,p-b)} );
+		}
+		return result;
+	}
+	static const Simulation::ParameterSchema* SimulationSchemaForChunk( const std::string& keyword )
+	{
+		if( keyword=="cloth_simulation" ) return &Simulation::ClothParameterSchema();
+		if( keyword=="rigid_simulation" ) return &Simulation::RigidParameterSchema();
+		if( keyword=="liquid_simulation" ) return &Simulation::LiquidParameterSchema();
+		if( keyword=="dispersed_parcels_simulation" ) return Simulation::FindSolverSchema("dispersed.parcels");
+		return nullptr;
+	}
+	static bool IsStructuredReferenceField( const std::string& keyword, const ChunkDescriptor& desc,
+		const std::string& role )
+	{
+		if( desc.category==ChunkCategory::Simulation && role=="port_source" ) return true;
+		if( keyword=="simulation_group" && (role=="connect" || role=="owned" || role=="member_order") ) return true;
+		if( keyword=="standard_object" && role=="transform_source" ) return true;
+		if( const auto* schema=SimulationSchemaForChunk(keyword) )
+			for( const auto& field:schema->chunkFields )
+				if( field.name==role && field.kind==Simulation::SchemaChunkField::Kind::Text ) return true;
+		return false;
+	}
+	static StructuredRefs ExtractStructuredRefs( const std::string& keyword, const ChunkDescriptor& desc,
+		const std::string& role, const std::string& raw )
+	{
+		StructuredRefs result;
+		result.recognized=IsStructuredReferenceField(keyword,desc,role);
+		if(!result.recognized) return result;
+		const auto tokens=ReferenceTokens(raw);
+		auto add=[&](std::size_t i,int category,bool dotted) {
+			if(i>=tokens.size()) {result.valid=false;return;}
+			const auto& t=tokens[i]; const auto dot=t.text.find('.');
+			if(dotted && (dot==std::string::npos || dot==0 || dot+1==t.text.size())) {result.valid=false;return;}
+			const auto count=dotted?dot:t.length;
+			result.refs.push_back({t.begin,count,category,t.text.substr(0,count)});
+		};
+		const int simulation=static_cast<int>(ChunkCategory::Simulation);
+		if(keyword=="standard_object") {
+			if(tokens.empty() || (tokens.size()==1 && tokens[0].text=="none")) return result;
+			if(tokens.size()!=1) {result.valid=false;return result;}
+			const auto& text=tokens[0].text;const auto dot=text.find('.'),open=text.find('[');
+			if(dot==std::string::npos || open==std::string::npos || open<=dot+1 ||
+				text.back()!=']' || open+2>=text.size() || text.find(']',open)!=text.size()-1) {
+				result.valid=false;return result;
+			}
+			add(0,simulation,true);return result;
+		}
+		if(keyword=="simulation_group" && (role=="owned" || role=="member_order")) {
+			if(role=="owned" && tokens.size()<2) result.valid=false;
+			for(std::size_t i=0;i<tokens.size();++i) add(i,simulation,false);
+			return result;
+		}
+		if(role=="port_source" || (keyword=="simulation_group" && role=="connect")) {
+			const bool connect=role=="connect";
+			if(tokens.size()<3 || tokens[1].text!=(connect?"->":"from")) {result.valid=false;return result;}
+			if(connect) add(0,simulation,true);
+			add(2,simulation,true);
+			bool hasVia=false;
+			for(std::size_t i=3;i<tokens.size() && result.valid;) {
+				if(tokens[i].text=="via") {
+					if(hasVia || i+1>=tokens.size()) {result.valid=false;break;}
+					hasVia=true;i+=2;
+					while(i<tokens.size() && tokens[i].text!="aux" && tokens[i].text!="via" && tokens[i].text!="time_offset") {
+						const auto eq=tokens[i].text.find('=');
+						if(eq==std::string::npos || eq==0) {result.valid=false;break;}
+						++i;
+					}
+				} else if(tokens[i].text=="aux") {add(i+1,simulation,true);i+=2;}
+				else if(tokens[i].text=="time_offset") {
+					if(i+1>=tokens.size()) {result.valid=false;break;}
+					char* end=nullptr;std::strtod(tokens[i+1].text.c_str(),&end);
+					if(!end || *end!='\0') result.valid=false;
+					i+=2;
+				} else {result.valid=false;break;}
+			}
+			return result;
+		}
+		// Schema translators are the authority for sceneInputs hidden in Text fields.
+		// Translate one field, then locate only its actual scene-input names. A name
+		// with multiple indistinguishable token occurrences refuses rename, rather
+		// than guessing which token is a body label or a parameter value.
+		const auto* schema=SimulationSchemaForChunk(keyword);
+		if(!schema || !schema->translate) return result;
+		Simulation::SchemaFieldValues fields{{role,{raw}}};
+		if(keyword=="cloth_simulation" && role=="pin")
+			for(std::size_t i=0;i+1<tokens.size();++i)
+				if(tokens[i].text=="follow") fields["follow_object"]={tokens[i+1].text};
+		Simulation::SchemaTranslation translated;std::string error;
+		if(!schema->translate(fields,translated,error)) {result.valid=false;return result;}
+		for(const auto& name:translated.sceneInputs) {
+			std::size_t matches=0;
+			for(std::size_t i=0;i<tokens.size();++i) if(tokens[i].text==name) {
+				if(matches++==0) add(i,static_cast<int>(ChunkCategory::Object),false);
+			}
+			if(matches!=1) result.valid=false;
+		}
+		return result;
 	}
 
 	//! Value of ONE param node: all its pvalue tokens (+ their inter-value
@@ -1648,32 +1767,21 @@ static const IAsciiChunkParser* ResolveChunkParams(
 	return it->second;
 }
 
-//! Map a chunk's category to its IJob typed removal (the drop half of an
-//! incremental re-derive). The drop is a COMPLETE undo of the chunk's Finalize
-//! only when that Finalize registered the item in exactly this one manager; these
-//! five categories are verified single-manager (Geometry->geometry,
-//! Material->material, Object->object, Light->light, Modifier->modifier).
-//! Returns false for any OTHER category -- the incremental path then refuses +
-//! the caller falls back to a full DeriveToJob. Two categories are deliberately
-//! NOT here: PAINTER (the category spans painter sub-types with DIFFERING
-//! reversibility -- the colour painters dual-register the SAME object in BOTH the
-//! painter manager AND the function-2D manager, and RemovePainter now reverses
-//! that pair identity-gated; but a `scalar_painter` (also ChunkCategory::Painter)
-//! lives in the SEPARATE scalar-painter manager that RemovePainter does not touch,
-//! so a typed drop of that sub-type is still an incomplete undo), and CAMERA
-//! (RemoveCamera has auto-promotion semantics a blind drop+re-add would disturb).
-//! Re-deriving painter needs the per-sub-type rollback that is Facet-2 work; until
-//! then the caller full-re-derives those (D51: never a silent corruption).
-static bool DropChunkByCategory( IJob& pJob, ChunkCategory cat, const char* name )
+//! Typed removal for incremental rollback. Painter keywords select their distinct
+//! managers, but DL-194's caller-level refusal still excludes painter re-derives
+//! until mutable-evaluator and dual-registration rollback are transactional.
+//! Camera remains excluded because removal may promote a different camera.
+static bool DropChunkByCategory( IJob& pJob, ChunkCategory cat, const std::string& keyword, const char* name )
 {
 	switch( cat ) {
+		case ChunkCategory::Painter: return ProducesScalarPainter(keyword) ? pJob.RemoveScalarPainter(name) : pJob.RemovePainter(name);
 		case ChunkCategory::Material: return pJob.RemoveMaterial( name );
 		case ChunkCategory::Geometry: return pJob.RemoveGeometry( name );
 		case ChunkCategory::Object:   return pJob.RemoveObject  ( name );
 		case ChunkCategory::Light:    return pJob.RemoveLight   ( name );
 		case ChunkCategory::Modifier: return pJob.RemoveModifier( name );
 		case ChunkCategory::Simulation: return pJob.RemoveSimulation( name );   // M4 (data-only table)
-		default: return false;   // Painter (mixed reversibility -- scalar_painter), Camera, Function, ...
+		default: return false;   // Camera, Function, and unowned categories.
 	}
 }
 
@@ -4051,7 +4159,10 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 			if( pd.name == "radiance_map" )
 				resolves = ( priv->GetPainters() != 0 && priv->GetPainters()->GetItem( val.c_str() ) != 0 );
 			else
-				for( ChunkCategory rc : pd.referenceCategories ) if( EntityExists( *priv, rc, val ) ) { resolves = true; break; }
+				for( ChunkCategory rc : pd.referenceCategories ) {
+					const std::string lookup = rc == ChunkCategory::Simulation ? val.substr(0,val.find('.')) : val;
+					if( EntityExists( *priv, rc, lookup ) ) { resolves = true; break; }
+				}
 			if( !resolves ) {
 				diags.push_back( p.node->role + " '" + p.name + "'." + pd.name + " -> '" + val + "': unresolved reference; refusing -- nothing mutated (review P1.7)" );
 				return 0;
@@ -4173,7 +4284,7 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 	// so their addresses -- which the TLAS stores raw -- survive the edit.
 	for( const Pending& p : pending ) {
 		if( p.cat == ChunkCategory::Object ) continue;          // re-pointed, not dropped (slice 3)
-		if( DropChunkByCategory( pJob, p.cat, p.name.c_str() ) ) continue;
+		if( DropChunkByCategory( pJob, p.cat, p.node->role, p.name.c_str() ) ) continue;
 		// A drop that finds nothing means the closure name does not match the derived Job
 		// (a rename was applied; incremental is value-edit only).  Do NOT silently re-add
 		// (that would leave BOTH entities -- review P1.4): ROLL BACK the entities already
@@ -4486,7 +4597,7 @@ static std::map<std::pair<int,std::string>, NodeId> BuildReferenceNamespace(
 		// descriptor -- so precise per-slot resolution is deferred.  Flag it, and ALIAS the two
 		// painters (below) so closure stays a correct SUPERSET; DocRename refuses the rename.
 		if( cat == ChunkCategory::Painter ) {
-			const bool isScalar = ( c->role == "scalar_painter" );
+			const bool isScalar = ( ProducesScalarPainter( c->role ) );
 			const NodeId thisId = DocNodeIdAt( doc, (int)i );
 			// CONSERVATIVE closure alias (review P1.4): scalar + colour painters share ChunkCategory::
 			// Painter but live in SEPARATE managers; the (Painter,name) edge first-wins to ONE, so a
@@ -4574,7 +4685,7 @@ static std::map<std::pair<int,std::string>, NodeId> BuildReferenceNamespace(
 		// RESOLVES to the painter (matching the derive's pFunc2DManager->GetItem) instead of
 		// being a false dangling + a missed closure/rename edge (review P1.4 sibling).  The
 		// scalar painter manager has no such dual-register, so scalar_painter is excluded.
-		if( cat == ChunkCategory::Painter && c->role != "scalar_painter" ) {
+		if( cat == ChunkCategory::Painter && !ProducesScalarPainter( c->role ) ) {
 			if( funcChunkNames.count( name ) )   // a real Function chunk also produces this name -> ambiguous (review #3)
 				diags.push_back( "function '" + name + "': a Function chunk and a dual-registered painter share this name; the {Function} reference edge is imprecise (review #3)" );
 			const std::pair<int,std::string> fkey( (int)ChunkCategory::Function, name );
@@ -4618,6 +4729,25 @@ static ChunkRefs ComputeChunkRefs( const Document& doc,
 		const ParameterDescriptor* pd = 0;
 		for( const auto& p : desc.parameters ) if( p.name == role ) { pd = &p; break; }
 		if( !pd ) continue;
+		const auto structured=ExtractStructuredRefs(c->role,desc,role,ParamNodeValue(kid.get()));
+		if(structured.recognized) {
+			mix(ParamNodeValue(kid.get()));
+			if(!structured.valid) diags.push_back(c->role+"."+role+": structured references cannot be resolved unambiguously");
+			const NodeId source=DocParamId(doc,chunkId,role,thisOcc);
+			for(const auto& ref:structured.refs) {
+				const auto found=defs.find({ref.category,ref.name});
+				if(found==defs.end()) {
+					diags.push_back(c->role+"."+role+" -> '"+ref.name+"': unresolved reference");
+					if(unresolved) unresolved->push_back(UnresolvedReference{chunkId,c->role,role,ref.name});
+					continue;
+				}
+				if(found->second==kRuntimeDefaultTarget) continue;
+				mix(std::to_string(source));mix(std::to_string(found->second));
+				out.edges.push_back(ReferenceUse{source,found->second});
+				if(chunkId!=found->second) out.deps.push_back(found->second);
+			}
+			continue;
+		}
 		// DL-164 (docs/DEBT_LEDGER.md): an expression-body String param (expression_painter's
 		// `expr`/`def`, scalar_painter's `expression`/`def` -- flagged by the descriptor, never
 		// guessed by param name) can embed sample(name)/sample_scalar(name) painter references
@@ -5194,12 +5324,12 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 	// that name are ambiguous and the rename cannot reliably rewrite the referrers.
 	// Refuse. (Precise per-manager resolution is a deferred refinement -- 21-*.md S5.)
 	if( targetCat == (int)ChunkCategory::Painter ) {
-		const bool targetIsScalar = ( target->role == "scalar_painter" );
+		const bool targetIsScalar = ( ProducesScalarPainter( target->role ) );
 		for( const NodeRef& c : items ) {
 			if( c->kind != NodeKind::Chunk ) continue;
 			std::map<std::string, const IAsciiChunkParser*>::const_iterator it = registry.find( c->role );
 			if( it == registry.end() || it->second->Describe().category != ChunkCategory::Painter ) continue;
-			if( ( c->role == "scalar_painter" ) == targetIsScalar ) continue;   // same sub-namespace -> the normal collision check handles it
+			if( ( ProducesScalarPainter( c->role ) ) == targetIsScalar ) continue;   // same sub-namespace -> the normal collision check handles it
 			std::string nm;
 			if( ParamValue( c.get(), "name", nm ) && nm == oldName ) {
 				diags.push_back( "rename: painter '" + oldName + "' exists in BOTH the colour and scalar painter managers; the (category,name) reference graph cannot disambiguate them -- refused (review P1.4)" );
@@ -5230,7 +5360,7 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 	// cannot rewrite a value shared across the 1D/2D managers without mis-targeting a
 	// 1D/2D (or dual-registered colour-painter) referrer, so renaming such a chunk/painter is refused.
 	if( targetCat == (int)ChunkCategory::Function ||
-	    ( targetCat == (int)ChunkCategory::Painter && target->role != "scalar_painter" ) ) {
+	    ( targetCat == (int)ChunkCategory::Painter && !ProducesScalarPainter( target->role ) ) ) {
 		int funcProducers = 0;
 		for( const NodeRef& c : items ) {
 			if( c->kind != NodeKind::Chunk ) continue;
@@ -5238,7 +5368,7 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 			if( it == registry.end() ) continue;
 			const ChunkCategory cc = it->second->Describe().category;
 			const bool producesFunction = ( cc == ChunkCategory::Function ) ||
-			                              ( cc == ChunkCategory::Painter && c->role != "scalar_painter" );  // colour painter dual-registers as Function2D
+			                              ( cc == ChunkCategory::Painter && !ProducesScalarPainter( c->role ) );  // colour painter dual-registers as Function2D
 			if( !producesFunction ) continue;
 			std::string nm;
 			if( ParamValue( c.get(), "name", nm ) && nm == oldName ) ++funcProducers;
@@ -5255,7 +5385,7 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 	// expression_painter/scalar_painter expr/expression/def field) so the rewrite loop below
 	// runs RewriteSampleCallRefs on it instead of the plain-Reference/tuple substitution --
 	// its value is expression TEXT, not a bare chunk name.
-	struct Loc { NodeId chunk; std::string role; int occ; const std::vector<ValueKind>* tk; bool exprBody; bool mixRef; };
+	struct Loc { NodeId chunk; std::string role; int occ; const std::vector<ValueKind>* tk; bool exprBody; bool mixRef; StructuredRefs structured; bool simulationRef; };
 	std::map<NodeId, Loc> paramLoc;
 	bool collision = false;
 	for( size_t i = 0; i < items.size(); ++i ) {
@@ -5277,7 +5407,18 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 			bool exprBody = false;
 			const bool mixRef = ( c->role == "mix_material" && ( role == "child" || role == "passthrough" ) );
 			if( desc ) for( const ParameterDescriptor& p : desc->parameters ) if( p.name == role ) { if( !p.tupleKinds.empty() ) tk = &p.tupleKinds; exprBody = p.carriesExpressionSampleRefs; break; }
-			paramLoc[ DocParamId( doc, cid, role, thisOcc ) ] = Loc{ cid, role, thisOcc, tk, exprBody, mixRef };
+			StructuredRefs structured;
+			bool simulationRef=false;
+			if(desc) {
+				structured=ExtractStructuredRefs(c->role,*desc,role,ParamNodeValue(kid.get()));
+				for(const auto& p:desc->parameters) if(p.name==role)
+					simulationRef=std::find(p.referenceCategories.begin(),p.referenceCategories.end(),ChunkCategory::Simulation)!=p.referenceCategories.end();
+			}
+			if(structured.recognized && !structured.valid) {
+				diags.push_back("rename: "+c->role+"."+role+" has malformed or ambiguous structured references; refused");
+				return doc;
+			}
+			paramLoc[ DocParamId( doc, cid, role, thisOcc ) ] = Loc{ cid, role, thisOcc, tk, exprBody, mixRef, structured, simulationRef };
 		}
 	}
 
@@ -5312,7 +5453,15 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 		if( u.targetNodeId != chunkId ) continue;
 		std::map<NodeId, Loc>::const_iterator l = paramLoc.find( u.sourceValueNodeId );
 		if( l == paramLoc.end() ) continue;
-		if( l->second.exprBody ) {
+		if( l->second.structured.recognized ) {
+			NodeRef pnode=DocResolveNodeId(doc,u.sourceValueNodeId);
+			std::string rewritten=pnode?ParamNodeValue(pnode.get()):std::string();
+			auto refs=l->second.structured.refs;
+			std::sort(refs.begin(),refs.end(),[](const StructuredRef& a,const StructuredRef& b){return a.begin>b.begin;});
+			for(const auto& ref:refs)
+				if(ref.category==targetCat && ref.name==oldName) rewritten.replace(ref.begin,ref.length,newName);
+			result=DocSetParamValue(result,l->second.chunk,l->second.role,l->second.occ,rewritten);
+		} else if( l->second.exprBody ) {
 			// DL-164: `target` (the chunk being renamed) tells us which pipe the call
 			// belongs to -- a scalar_painter is only ever named by sample_scalar(),
 			// every other Painter-category chunk only by sample().  RewriteSampleCallRefs
@@ -5321,7 +5470,7 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 			// is safe -- exactly the RewriteTupleRef precedent just below.
 			NodeRef pnode = DocResolveNodeId( doc, u.sourceValueNodeId );
 			const std::string cur = pnode ? ParamNodeValue( pnode.get() ) : std::string();
-			const bool isScalarPipe = ( target->role == "scalar_painter" );
+			const bool isScalarPipe = ( ProducesScalarPainter( target->role ) );
 			result = DocSetParamValue( result, l->second.chunk, l->second.role, l->second.occ,
 				RISE::Implementation::ExpressionProgram::Builder::RewriteSampleCallRefs( cur, isScalarPipe, oldName, newName ) );
 		} else if( l->second.mixRef ) {
@@ -5334,7 +5483,11 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 			const std::string cur = pnode ? ParamNodeValue( pnode.get() ) : std::string();
 			result = DocSetParamValue( result, l->second.chunk, l->second.role, l->second.occ, RewriteTupleRef( cur, *l->second.tk, oldName, newName ) );
 		} else {
-			result = DocSetParamValue( result, l->second.chunk, l->second.role, l->second.occ, newName );
+			NodeRef pnode=DocResolveNodeId(doc,u.sourceValueNodeId);
+			const std::string cur=pnode?ParamNodeValue(pnode.get()):std::string();
+			const auto dot=cur.find('.');
+			const std::string replacement=l->second.simulationRef && dot!=std::string::npos ? newName+cur.substr(dot) : newName;
+			result = DocSetParamValue( result, l->second.chunk, l->second.role, l->second.occ, replacement );
 		}
 	}
 	return result;
@@ -5387,6 +5540,7 @@ static bool IsGraphAffectingParam( const Document& doc, NodeId chunkId, const st
 	const std::map<std::string, const IAsciiChunkParser*>& registry = DescriptorRegistry();
 	std::map<std::string, const IAsciiChunkParser*>::const_iterator it = registry.find( c->role );
 	if( it == registry.end() ) return true;
+	if( IsStructuredReferenceField(c->role,it->second->Describe(),paramRole) ) return true;
 	for( const ParameterDescriptor& pd : it->second->Describe().parameters )
 		if( pd.name == paramRole )
 			return pd.kind == ValueKind::Reference || !pd.tupleKinds.empty();

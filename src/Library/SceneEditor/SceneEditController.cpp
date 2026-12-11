@@ -13311,9 +13311,9 @@ bool SceneEditController::WouldPersistDanglingReference_(
 	if( refIdx < 0 ) return false;   // cannot locate the referencer -> defer to the derive path
 	auto categorySatisfies = [&]( ChunkCategory chunkCat, const std::string& role, ChunkCategory rc ) {
 		if( pd->semantics.pipe == ParameterPipe::Scalar )
-			return role == "scalar_painter";
+			return ProducesScalarPainter( role );
 		if( pd->semantics.pipe == ParameterPipe::Color && !pd->semantics.colorAlsoAcceptsScalar )
-			return ( chunkCat == ChunkCategory::Painter && role != "scalar_painter" )
+			return ( chunkCat == ChunkCategory::Painter && !ProducesScalarPainter( role ) )
 				|| role == "piecewise_linear_function";
 		if( pd->semantics.pipe == ParameterPipe::Function1D )
 			return role == "piecewise_linear_function";
@@ -13321,7 +13321,7 @@ bool SceneEditController::WouldPersistDanglingReference_(
 			return ConnectionLegality::IsFunction2DCapable( role.c_str(), chunkCat );
 		if( chunkCat == rc ) return true;
 		if( rc == ChunkCategory::Function && chunkCat == ChunkCategory::Painter
-		 && role != "scalar_painter" ) return true;   // colour painter dual-registers as Function2D
+		 && !ProducesScalarPainter( role ) ) return true;   // colour painter dual-registers as Function2D
 		if( rc == ChunkCategory::Painter && role == "piecewise_linear_function" )
 			return true;                                 // 1D function dual-registers as a colour painter
 		return false;
@@ -17201,7 +17201,7 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 					if( td ) for( const ParameterDescriptor& p : td->parameters )
 						if( p.name == param.c_str() ) { pd = &p; break; }
 					if( pd && pd->kind == ValueKind::Reference && pd->semantics.pipe == ParameterPipe::Scalar
-					 && sc && sc->role != "scalar_painter"
+					 && sc && !ProducesScalarPainter( sc->role )
 					 && ConnectionLegality::IsColorCapable( sc->role, newRefCategory )
 					 && ( newRefCategory == ChunkCategory::Painter || newRefCategory == ChunkCategory::Function )
 					 && ConnectionLegality::CheckConnectionByKeyword( tc->role, param.c_str(), "scalar_painter", ChunkCategory::Painter ).legal ) {
@@ -18715,11 +18715,11 @@ bool SlotParamDomainMatchesChunk(
 	switch( pd.semantics.pipe )
 	{
 	case ParameterPipe::Scalar:
-		return dc.keyword == String( "scalar_painter" );
+		return ProducesScalarPainter( dc.keyword.c_str() );
 	case ParameterPipe::Color:
 		if( ConnectionLegality::IsColorCapable( dc.keyword.c_str(), dc.category ) )
 			return true;
-		if( pd.semantics.colorAlsoAcceptsScalar && dc.keyword == String( "scalar_painter" ) )
+		if( pd.semantics.colorAlsoAcceptsScalar && ProducesScalarPainter( dc.keyword.c_str() ) )
 			return true;
 		return false;
 	case ParameterPipe::Function1D:
@@ -18736,7 +18736,7 @@ bool SlotParamDomainMatchesChunk(
 		{
 			if( dc.category == rc ) return true;
 			if( rc == ChunkCategory::Function && dc.category == ChunkCategory::Painter
-				&& dc.keyword != String( "scalar_painter" ) )
+				&& !ProducesScalarPainter( dc.keyword.c_str() ) )
 				return true;
 			if( rc == ChunkCategory::Painter && dc.keyword == String( "piecewise_linear_function" ) )
 				return true;
@@ -18757,7 +18757,7 @@ const SceneReferenceGraph::DocumentChunk* SelectSingleBoundSlotPainterChunk(
 		std::vector<const SceneReferenceGraph::DocumentChunk*> scalarMatches;
 		for( const SceneReferenceGraph::DocumentChunk* dc : matches )
 		{
-			if( dc && dc->keyword == String( "scalar_painter" ) )
+			if( dc && ProducesScalarPainter( dc->keyword.c_str() ) )
 				scalarMatches.push_back( dc );
 		}
 		if( scalarMatches.size() == 1 ) return scalarMatches[0];

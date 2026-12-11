@@ -10961,8 +10961,8 @@ namespace RISE
 					}
 
 					// Simulation M6: follow a simulated rigid body.
-					if( bRet && bag.Has( "transform_source" ) && bag.GetString( "transform_source", "none" ) != "none" )
-						bRet = pJob.SetObjectTransformSource( name.c_str(), bag.GetString( "transform_source" ).c_str() );
+					if( bRet )
+						bRet = pJob.SetObjectTransformSource( name.c_str(), bag.GetString( "transform_source", "none" ).c_str() );
 
 					// Object Info (osl_object_color / _alpha / _index / _random,
 					// osl_particle_random): the per-object values a Blender

@@ -568,6 +568,14 @@ bool AsciiCommandParser::ParseRemove( const std::string* tokens, unsigned int nu
 	{
 		return ParseRemovePainter( &tokens[1], num_tokens-1, pJob );
 	}
+	else if( tokens[0] == "scalarpainter" )
+	{
+		if( num_tokens != 2 ) {
+			RISE::SetFinalizeDiagIfEmpty("remove scalarpainter requires one name");
+			return false;
+		}
+		return pJob.RemoveScalarPainter(tokens[1].c_str());
+	}
 	else if( tokens[0] == "material" )
 	{
 		return ParseRemoveMaterial( &tokens[1], num_tokens-1, pJob );

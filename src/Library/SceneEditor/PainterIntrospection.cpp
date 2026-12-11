@@ -13,6 +13,7 @@
 #include "PainterIntrospection.h"
 #include "CstIntrospection.h"
 #include "ChunkDescriptorRegistry.h"
+#include "ConnectionLegality.h"
 #include "../Interfaces/IPainterManager.h"
 #include "../Interfaces/IScalarPainterManager.h"
 #include "../Painters/ExpressionPainter.h"
@@ -132,7 +133,7 @@ unsigned int PainterIntrospection::PipeFromDescriptor( const String& keyword )
 	// (`RegisterOrDiag(pPntManager, ...)` / `RegisterPainterDual`). See
 	// ChunkDescriptor.h's ParameterPipe doc comment for the full audit
 	// this fact is drawn from.
-	return ( std::string( keyword.c_str() ) == "scalar_painter" ) ? PipeScalar : PipeColour;
+	return ( ProducesScalarPainter( keyword.c_str() ) ) ? PipeScalar : PipeColour;
 }
 
 bool PainterIntrospection::IsOccurrenceRowName( const String& rowName )

@@ -226,11 +226,11 @@ namespace
 		switch( p.semantics.pipe )
 		{
 		case ParameterPipe::Scalar:
-			return dc.keyword == String( "scalar_painter" );
+			return ProducesScalarPainter( dc.keyword.c_str() );
 		case ParameterPipe::Color:
 			if( ConnectionLegality::IsColorCapable( dc.keyword.c_str(), dc.category ) )
 				return true;
-			if( p.semantics.colorAlsoAcceptsScalar && dc.keyword == String( "scalar_painter" ) )
+			if( p.semantics.colorAlsoAcceptsScalar && ProducesScalarPainter( dc.keyword.c_str() ) )
 				return true;
 			return false;
 		case ParameterPipe::Function1D:
@@ -247,7 +247,7 @@ namespace
 			{
 				if( dc.category == rc ) return true;
 				if( rc == ChunkCategory::Function && dc.category == ChunkCategory::Painter
-					&& dc.keyword != String( "scalar_painter" ) )
+					&& !ProducesScalarPainter( dc.keyword.c_str() ) )
 					return true;
 				if( rc == ChunkCategory::Painter && dc.keyword == String( "piecewise_linear_function" ) )
 					return true;
@@ -268,7 +268,7 @@ namespace
 			std::vector<const SceneReferenceGraph::DocumentChunk*> scalarMatches;
 			for( const SceneReferenceGraph::DocumentChunk* dc : matches )
 			{
-				if( dc && dc->keyword == String( "scalar_painter" ) )
+				if( dc && ProducesScalarPainter( dc->keyword.c_str() ) )
 					scalarMatches.push_back( dc );
 			}
 			if( scalarMatches.size() == 1 ) return scalarMatches[0];
@@ -505,7 +505,7 @@ std::vector<CameraProperty> CstIntrospection::Inspect(
 						? itTargetDc->second->category : e.targetCategory;
 				const bool targetIsScalar =
 					( itTargetDc != chunkById.end() && itTargetDc->second
-					  && itTargetDc->second->keyword == String( "scalar_painter" ) );
+					  && ProducesScalarPainter( itTargetDc->second->keyword.c_str() ) );
 				referrersByNameCat[makeNameCatKey( e.targetName.c_str(), resolvedCat, targetIsScalar )].push_back( e.referrerId );
 			}
 		}
@@ -532,7 +532,7 @@ std::vector<CameraProperty> CstIntrospection::Inspect(
 			if( itDc != chunkById.end() && itDc->second
 				&& itDc->second->name.size() > 1 && itDc->second->hasCategory )
 			{
-				const bool curIsScalar = ( itDc->second->keyword == String( "scalar_painter" ) );
+				const bool curIsScalar = ( ProducesScalarPainter( itDc->second->keyword.c_str() ) );
 				const std::string key = makeNameCatKey(
 					itDc->second->name.c_str(), itDc->second->category, curIsScalar );
 				auto itName = referrersByNameCat.find( key );
@@ -649,7 +649,7 @@ std::vector<CameraProperty> CstIntrospection::Inspect(
 					std::vector<const SceneReferenceGraph::DocumentChunk*> scalarMatches;
 					for( const SceneReferenceGraph::DocumentChunk* dc : matchedChunks )
 					{
-						if( dc && dc->keyword == String( "scalar_painter" ) )
+						if( dc && ProducesScalarPainter( dc->keyword.c_str() ) )
 							scalarMatches.push_back( dc );
 					}
 					if( !scalarMatches.empty() )
