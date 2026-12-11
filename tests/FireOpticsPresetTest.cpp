@@ -1795,6 +1795,24 @@ int main()
 			predictive.EvaluateFidelity(true,false,false,true,"");
 		Check( !unknown.predictiveAllowed && HasReason(unknown,"producer_unqualified"),
 			"an unknown source qualification fails closed" );
+		// A preset that holds no valid optical record is never predictive, however
+		// qualified its producer: default constructed, or loaded from refused bytes.
+		const std::vector<std::string> noRecord{"missing_optical_record"};
+		const FireOpticsPreset blank;
+		const FireFidelityEvaluation blankFidelity =
+			blank.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( !blank.IsValid() && !blankFidelity.predictiveAllowed &&
+			blankFidelity.renderFidelityStatus == "preview" &&
+			blankFidelity.reasonCodes == noRecord,
+			"a default-constructed optical preset is not predictive" );
+		FireOpticsPreset refused = predictive;
+		const bool loaded = refused.LoadCanonicalRecord(RISECBOR64::Bytes{0xffu});
+		const FireFidelityEvaluation refusedFidelity =
+			refused.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( !loaded && !refused.IsValid() && !refusedFidelity.predictiveAllowed &&
+			refusedFidelity.renderFidelityStatus == "preview" &&
+			refusedFidelity.reasonCodes == noRecord,
+			"an optical preset whose load was refused is not predictive" );
 	}
 
 	if( failures ) {

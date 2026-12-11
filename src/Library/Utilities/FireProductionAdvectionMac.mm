@@ -21,6 +21,7 @@
 #include "FireProductionTransport.h"
 #include "RISECBOR64.h"
 #include "FireCase.h"
+#include "FireEOSPrefixTableCache.h"
 #include "FireFastMode.h"
 #include "ThreadPool.h"
 #include "../Interfaces/IOptions.h"
@@ -7583,7 +7584,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 			id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
 			const ResidentPhysicalFluxMetalAuthority&,const MetalResidentEOSParameters&,
-			bool,bool,bool,bool,ResidentEOSCandidateMetalAuthority&,std::string*);
+			bool,bool,bool,bool,const FireRunConfig&,ResidentEOSCandidateMetalAuthority&,std::string*);
 		bool EncodeResidentTransportAuthority(
 			ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,
 			id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
@@ -7600,7 +7601,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				std::size_t,ResidentTransportMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTransportMetalComparator(
 				const FireProductionResidentTransportComparatorRequest&,
-				FireProductionResidentTransportComparatorResult&,std::string*);
+				FireProductionResidentTransportComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentPhysicalFluxAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
@@ -7617,10 +7619,12 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentEndpointClassMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 				const FireProductionResidentPhysicalFluxComparatorRequest&,
-				FireProductionResidentPhysicalFluxComparatorResult&,std::string*);
+				FireProductionResidentPhysicalFluxComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool ::RISE::EvaluateFireProductionResidentEOSCandidateMetalComparator(
 				const FireProductionResidentEOSCandidateComparatorRequest&,
-				FireProductionResidentEOSCandidateComparatorResult&,std::string*);
+				FireProductionResidentEOSCandidateComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentEOSAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
@@ -7629,7 +7633,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentEOSMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentProjectionTargetAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
@@ -7644,7 +7649,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
 				const ResidentPhysicalFluxMetalAuthority&,const MetalResidentEOSParameters&,
-				bool,bool,bool,bool,ResidentEOSCandidateMetalAuthority&,std::string*);
+				bool,bool,bool,bool,const FireRunConfig&,ResidentEOSCandidateMetalAuthority&,std::string*);
 		private:
 			id<MTLBuffer> coefficients;
 			id<MTLBuffer> publicationIdentity;
@@ -7749,10 +7754,12 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentPhysicalFluxMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 				const FireProductionResidentPhysicalFluxComparatorRequest&,
-				FireProductionResidentPhysicalFluxComparatorResult&,std::string*);
+				FireProductionResidentPhysicalFluxComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool ::RISE::EvaluateFireProductionResidentEOSCandidateMetalComparator(
 				const FireProductionResidentEOSCandidateComparatorRequest&,
-				FireProductionResidentEOSCandidateComparatorResult&,std::string*);
+				FireProductionResidentEOSCandidateComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentEOSAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
@@ -7761,7 +7768,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentEOSMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentProjectionTargetAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
@@ -7776,7 +7784,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
 				const ResidentPhysicalFluxMetalAuthority&,const MetalResidentEOSParameters&,
-				bool,bool,bool,bool,ResidentEOSCandidateMetalAuthority&,std::string*);
+				bool,bool,bool,bool,const FireRunConfig&,ResidentEOSCandidateMetalAuthority&,std::string*);
 		private:
 			id<MTLBuffer> donorAdvective;
 			id<MTLBuffer> advectiveDelta;
@@ -7821,16 +7829,18 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentEOSMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentEOSCandidateMetalComparator(
 				const FireProductionResidentEOSCandidateComparatorRequest&,
-				FireProductionResidentEOSCandidateComparatorResult&,std::string*);
+				FireProductionResidentEOSCandidateComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentEOSQualificationCandidate(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,const ResidentTransportMetalAuthority&,
 				const ResidentPhysicalFluxMetalAuthority&,const MetalResidentEOSParameters&,
-				bool,bool,bool,bool,ResidentEOSCandidateMetalAuthority&,std::string*);
+				bool,bool,bool,bool,const FireRunConfig&,ResidentEOSCandidateMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentFrozenSourceAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				const FireProductionFrozenSourcePacketSeal&,
@@ -7899,24 +7909,26 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 		//! beyond that the least recently used entry is released (an owner still
 		//! holding it keeps its own reference until it is done).  A third concurrent
 		//! certified solver with a distinct EOS key would rebuild its table per attempt.
-		struct EOSPrefixTableCache
+		struct EOSPrefixTableKey
 		{
-			struct Entry
+			id<MTLDevice> device=nil;
+			std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
+			std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u,nodes=0u;
+			bool operator==(const EOSPrefixTableKey& other) const
 			{
-				id<MTLDevice> device=nil;id<MTLBuffer> table=nil;
-				std::array<float,MetalEOSThermochemistryValues> thermochemistry{};
-				std::uint32_t minimumTemperatureBits=0u,maximumTemperatureBits=0u,nodes=0u;
-				std::uint64_t lastUse=0u;
-			};
-			std::mutex mutex;
-			std::vector<Entry> entries;
-			std::uint64_t clock=0u;
+				return nodes==other.nodes&&device==other.device&&
+					minimumTemperatureBits==other.minimumTemperatureBits&&
+					maximumTemperatureBits==other.maximumTemperatureBits&&
+					std::memcmp(thermochemistry.data(),other.thermochemistry.data(),
+						sizeof(float)*thermochemistry.size())==0;
+			}
 		};
+		using EOSPrefixTableCache=FireEOSPrefixTableCache<EOSPrefixTableKey,id<MTLBuffer> >;
 		constexpr std::size_t EOSPrefixTableCacheEntries=4u;
 		constexpr std::size_t EOSPrefixTableCacheBytes=2u*EOSPrefixTableBytes(EOSPrefixTableNodes);
 		EOSPrefixTableCache& SharedEOSPrefixTableCache()
 		{
-			static EOSPrefixTableCache cache;return cache;
+			static EOSPrefixTableCache cache(EOSPrefixTableCacheEntries,EOSPrefixTableCacheBytes);return cache;
 		}
 
 		bool EncodeResidentEOSAuthority(
@@ -7937,10 +7949,12 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentEOSMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentEOSCandidateMetalComparator(
 				const FireProductionResidentEOSCandidateComparatorRequest&,
-				FireProductionResidentEOSCandidateComparatorResult&,std::string*);
+				FireProductionResidentEOSCandidateComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 			friend bool EncodeResidentProjectionTargetAuthority(
 				ResidentTransportMetalContext&,id<MTLCommandBuffer>,id<MTLBuffer>,id<MTLBuffer>,
 				id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,id<MTLBuffer>,
@@ -8005,7 +8019,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentProjectionTargetMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 		private:
 			id<MTLBuffer> inputUpload;
 			id<MTLBuffer> parameterUpload;
@@ -8076,7 +8091,8 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				ResidentProjectionTargetMetalAuthority&,std::string*);
 			friend bool ::RISE::EvaluateFireProductionResidentTargetLineageMetalComparator(
 				const FireProductionResidentTargetLineageComparatorRequest&,
-				FireProductionResidentTargetLineageComparatorResult&,std::string*);
+				FireProductionResidentTargetLineageComparatorResult&,std::string*,
+				const FireRunConfig*);
 		private:
 			id<MTLBuffer> tangent;
 			id<MTLBuffer> frozenSource;
@@ -8344,18 +8360,17 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 			const FireSimulationMethaneRecord* fuelRecord_=nullptr;
 			bool AcquireEOSPrefixTable(const unsigned int stage,std::string* error)
 			{
-				EOSPrefixTableCache& cache=SharedEOSPrefixTableCache();
-				std::lock_guard<std::mutex> lock(cache.mutex);
-				std::uint32_t minimumBits=0u,maximumBits=0u;
-				std::memcpy(&minimumBits,&eosMetadata_.temperatureMinK,sizeof(minimumBits));
-				std::memcpy(&maximumBits,&eosMetadata_.temperatureMaxK,sizeof(maximumBits));
-				const std::uint32_t nodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
-				for(EOSPrefixTableCache::Entry& entry:cache.entries)
-					if(entry.table&&entry.nodes==nodes&&entry.device==context_.device&&
-						entry.minimumTemperatureBits==minimumBits&&entry.maximumTemperatureBits==maximumBits&&
-						std::memcmp(entry.thermochemistry.data(),eosThermoHost_.data(),
-							sizeof(float)*eosThermoHost_.size())==0){
-						entry.lastUse=++cache.clock;eosPrefixTable_=entry.table;return true;}
+				EOSPrefixTableKey key;
+				key.device=context_.device;key.thermochemistry=eosThermoHost_;
+				std::memcpy(&key.minimumTemperatureBits,&eosMetadata_.temperatureMinK,sizeof(key.minimumTemperatureBits));
+				std::memcpy(&key.maximumTemperatureBits,&eosMetadata_.temperatureMaxK,sizeof(key.maximumTemperatureBits));
+				key.nodes=SharedEOSPrefixTableNodes(FireSim::FireFastMode(runConfig_));
+				return SharedEOSPrefixTableCache().Acquire(key,EOSPrefixTableBytes(key.nodes),
+					[&](__strong id<MTLBuffer>& built){return BuildEOSPrefixTable(stage,key.nodes,built,error);},eosPrefixTable_);
+			}
+			bool BuildEOSPrefixTable(const unsigned int stage,const std::uint32_t nodes,__strong id<MTLBuffer>& built,
+				std::string* error)
+			{
 				id<MTLBuffer> table=[context_.device newBufferWithLength:EOSPrefixTableBytes(nodes)
 					options:MTLResourceStorageModePrivate];
 				id<MTLBuffer> scratch=[context_.device newBufferWithLength:2u*sizeof(std::uint32_t)
@@ -8391,24 +8406,7 @@ kernel void evaluate_resident_target_terms_fast(device const float* state [[buff
 				if([command status]!=MTLCommandBufferStatusCompleted){
 					if(error)*error=MetalError("projected-Heun EOS prefix table build failed",[command error]);
 					return false;}
-				EOSPrefixTableCache::Entry entry;
-				entry.device=context_.device;entry.table=table;entry.thermochemistry=eosThermoHost_;
-				entry.minimumTemperatureBits=minimumBits;entry.maximumTemperatureBits=maximumBits;
-				entry.nodes=nodes;entry.lastUse=++cache.clock;
-				cache.entries.push_back(entry);
-				// Release least recently used tables beyond the entry and byte bounds (never
-				// the one just built).
-				for(;;){
-					std::size_t bytes=0u;
-					for(const EOSPrefixTableCache::Entry& e:cache.entries)bytes+=EOSPrefixTableBytes(e.nodes);
-					if(cache.entries.size()<=EOSPrefixTableCacheEntries&&bytes<=EOSPrefixTableCacheBytes)break;
-					std::size_t oldest=cache.entries.size();
-					for(std::size_t i=0u;i+1u<cache.entries.size();++i)
-						if(oldest==cache.entries.size()||cache.entries[i].lastUse<cache.entries[oldest].lastUse)oldest=i;
-					if(oldest==cache.entries.size())break;
-					cache.entries.erase(cache.entries.begin()+static_cast<std::ptrdiff_t>(oldest));
-				}
-				eosPrefixTable_=table;return true;
+				built=table;return true;
 			}
 			std::vector<std::shared_ptr<unsigned char> > issuedTargetCapabilities_;
 			std::array<std::vector<FireProductionProjectedHeunIterationTrace>,3>
@@ -11047,7 +11045,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			const ResidentPhysicalFluxMetalAuthority& physicalAuthority,
 			const MetalResidentEOSParameters& metadata,const bool unsealedParent,
 			const bool mismatchedParent,const bool cpuSubstitution,const bool shortSurface,
-			ResidentEOSCandidateMetalAuthority& authority,std::string* error )
+			const FireRunConfig& config,ResidentEOSCandidateMetalAuthority& authority,std::string* error )
 		{
 			if(unsealedParent){
 				if(error)*error="production resident EOS candidate refuses an unsealed parent flux";
@@ -11096,7 +11094,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				[physicalAuthority.publicationIdentity length]!=sizeof(std::uint64_t)||
 				[transportAuthority.publicationIdentity length]!=sizeof(std::uint64_t)){
 				if(error)*error="production resident EOS candidate extent is invalid";return false;}
-			SingleStageFCTMetalContext& fct=SingleStageFCTContext(FireRunConfig::Default());
+			SingleStageFCTMetalContext& fct=SingleStageFCTContext(config);
 			if(!fct.Valid()||fct.device!=context.device){
 				if(error)*error="production resident EOS FCT producer device identity is stale";
 				return false;
@@ -12207,6 +12205,21 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 		}
 	}
 
+	// One resident owner attempt at a time in this process.  An attempt certifies its
+	// working set against the growth of the device's allocation since it began
+	// ([MTLDevice currentAllocatedSize], which counts every buffer in the process), so
+	// an overlapping attempt's buffers or EOS table would be charged to it and refuse a
+	// valid step.  Held around the whole attempt, autorelease pool included; the GPU
+	// runs the attempts' commands one after another anyway, and nothing waits on
+	// another solver inside an attempt.
+	namespace
+	{
+		std::mutex& ResidentOwnerAttemptMutex()
+		{
+			static std::mutex mutex;return mutex;
+		}
+	}
+
 	bool FireProductionProjectedHeunPoolAllocationFailureRED()
 	{
 		__weak id marker=nil;bool alive=false,recovered=false;
@@ -12465,6 +12478,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 		// Reused results cannot retain accepted authority if a reset allocates.
 		if(resourceProbeSelected){result.accepted=false;result.ownerPublicationIdentity=0u;
 			result.publicationPayloadRootSHA256.clear();result.preconstructionResources=FireProductionPreconstructionResourceSample();}
+		const std::lock_guard<std::mutex> oneAttempt(ResidentOwnerAttemptMutex());
 		return RunProjectedHeunOwnerInAutoreleasePool([&](){
 			if(!request.qualificationPreconstructionResourceProbe&&
 				request.qualificationPreconstructionSourceElementLimitBytes!=0u){
@@ -12537,10 +12551,13 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 		// Retire autoreleased command buffers (and their retained Metal resources)
 		// after this owner publishes. ARC destroys the owner before the pool drains;
 		// every device command has completed and the returned result is CPU-owned.
-		if(!RunProjectedHeunOwnerInAutoreleasePool([&](){
-			ResidentProjectedHeunMetalOwner residentOwner(request,true);
-			return residentOwner.Run(owner,error);
-		},[&](){if(error)*error="production owner allocation failed";return false;}))return false;
+		{
+			const std::lock_guard<std::mutex> oneAttempt(ResidentOwnerAttemptMutex());
+			if(!RunProjectedHeunOwnerInAutoreleasePool([&](){
+				ResidentProjectedHeunMetalOwner residentOwner(request,true);
+				return residentOwner.Run(owner,error);
+			},[&](){if(error)*error="production owner allocation failed";return false;}))return false;
+		}
 		const FireProductionProjectionShape& shape=request.lineage.eos.physicalFlux.transport.shape;
 		const std::size_t cells=shape.CellCount();
 		if(!owner.accepted||owner.ownerPublicationIdentity==0u||
@@ -12875,8 +12892,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 
 	bool EvaluateFireProductionResidentTransportMetalComparator(
 		const FireProductionResidentTransportComparatorRequest& request,
-		FireProductionResidentTransportComparatorResult& result,std::string* error )
+		FireProductionResidentTransportComparatorResult& result,std::string* error,
+		const FireRunConfig* runConfig )
 	{
+		const FireRunConfig& config=FireRunConfig::Or(runConfig);
 		result=FireProductionResidentTransportComparatorResult();
 		@autoreleasepool {
 		try {
@@ -12892,7 +12911,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			}
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,parameters,error))return false;
+			if(!PackMetalResidentTransport(packedTransport,parameters,error,FireSimulationMethaneRecord::PhysicalV1(),
+				FireCase::ProductionScalarVremanOverride(config)))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			MetalManifoldParameters manifoldParameters={};
 			std::array<double,7> lowerEnthalpy,upperEnthalpy;
@@ -12902,7 +12922,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			for(unsigned int axis=0u;axis<3u;++axis)packedVelocity.insert(
 				packedVelocity.end(),request.projectedVelocityMPerS[axis].begin(),
 				request.projectedVelocityMPerS[axis].end());
-			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
+			ResidentTransportMetalContext& context=ResidentTransportContext(config);
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::size_t cells=request.shape.CellCount();
 			const std::size_t stateBytes=9u*cells*sizeof(float);
@@ -13072,8 +13092,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 
 	bool EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 		const FireProductionResidentPhysicalFluxComparatorRequest& request,
-		FireProductionResidentPhysicalFluxComparatorResult& result,std::string* error )
+		FireProductionResidentPhysicalFluxComparatorResult& result,std::string* error,
+		const FireRunConfig* runConfig )
 	{
+		const FireRunConfig& config=FireRunConfig::Or(runConfig);
 		result=FireProductionResidentPhysicalFluxComparatorResult();
 		@autoreleasepool {
 		try {
@@ -13088,7 +13110,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			const std::vector<float> packedAmbient=PackResidentPhysicalFluxOperands(request);
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,transportParameters,error))return false;
+			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,FireSimulationMethaneRecord::PhysicalV1(),
+				FireCase::ProductionScalarVremanOverride(config)))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			std::array<float,MetalEOSThermochemistryValues> packedEOSThermochemistry;
 			MetalManifoldParameters manifoldParameters={};std::array<double,7> lower,upper;
@@ -13098,7 +13121,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
+			ResidentTransportMetalContext& context=ResidentTransportContext(config);
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::size_t cells=request.transport.shape.CellCount();
 			const std::size_t stateBytes=9u*cells*sizeof(float),temperatureBytes=cells*sizeof(float),
@@ -13346,8 +13369,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 
 	bool EvaluateFireProductionResidentEOSCandidateMetalComparator(
 		const FireProductionResidentEOSCandidateComparatorRequest& request,
-		FireProductionResidentEOSCandidateComparatorResult& result,std::string* error )
+		FireProductionResidentEOSCandidateComparatorResult& result,std::string* error,
+		const FireRunConfig* runConfig )
 	{
+		const FireRunConfig& config=FireRunConfig::Or(runConfig);
 		result=FireProductionResidentEOSCandidateComparatorResult();
 		@autoreleasepool {
 		try {
@@ -13389,7 +13414,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			if(!pEOSFuel)return false;
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,*pEOSFuel))return false;
+			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,*pEOSFuel,
+				FireCase::ProductionScalarVremanOverride(config)))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			std::array<float,MetalEOSThermochemistryValues> packedEOSThermochemistry;
 			MetalManifoldParameters manifoldParameters={};std::array<double,7> lower,upper;
@@ -13418,7 +13444,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.physicalFlux.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
+			ResidentTransportMetalContext& context=ResidentTransportContext(config);
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::vector<float> packedAmbient=PackResidentPhysicalFluxOperands(request.physicalFlux);
 			const FireProductionProjectionShape& shape=request.physicalFlux.transport.shape;
@@ -13575,7 +13601,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 					physicalAuthority,eosParameters,
 					request.qualificationUnsealedParentFlux,request.qualificationMismatchedParentFlux,
 					request.qualificationCPUProducedCandidate,request.qualificationShortCandidateSurface,
-					candidateAuthority,error))return false;
+					config,candidateAuthority,error))return false;
 				ResidentEOSMetalAuthority eosAuthority;
 				if(!EncodeResidentEOSAuthority(context,command,thermo,
 					mismatchedEOSThermo?mismatchedEOSThermo:eosThermo,eosParameter,failure,eosObligations,
@@ -13703,8 +13729,10 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 
 	bool EvaluateFireProductionResidentTargetLineageMetalComparator(
 		const FireProductionResidentTargetLineageComparatorRequest& request,
-		FireProductionResidentTargetLineageComparatorResult& result,std::string* error )
+		FireProductionResidentTargetLineageComparatorResult& result,std::string* error,
+		const FireRunConfig* runConfig )
 	{
+		const FireRunConfig& config=FireRunConfig::Or(runConfig);
 		result=FireProductionResidentTargetLineageComparatorResult();
 		@autoreleasepool {
 		try {
@@ -13753,7 +13781,8 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				}
 			std::array<float,MetalResidentTransportSpeciesCount*
 				MetalResidentTransportSpeciesStride> packedTransport;
-			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,methane))return false;
+			if(!PackMetalResidentTransport(packedTransport,transportParameters,error,methane,
+				FireCase::ProductionScalarVremanOverride(config)))return false;
 			std::array<float,MetalManifoldCertificateValues> packedThermochemistry;
 			std::array<float,MetalEOSThermochemistryValues> packedEOSThermochemistry;
 			MetalManifoldParameters manifoldParameters={};std::array<double,7> lower,upper;
@@ -13827,7 +13856,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 			std::vector<float> packedVelocity;packedVelocity.reserve(allFaces);
 			for(const std::vector<float>& axis:request.eos.physicalFlux.transport.projectedVelocityMPerS)
 				packedVelocity.insert(packedVelocity.end(),axis.begin(),axis.end());
-			ResidentTransportMetalContext& context=ResidentTransportContext(FireRunConfig::Default());
+			ResidentTransportMetalContext& context=ResidentTransportContext(config);
 			if(!context.Valid()){if(error)*error=context.error;return false;}
 			const std::vector<float> packedAmbient=PackResidentPhysicalFluxOperands(request.eos.physicalFlux);
 			const std::size_t stateBytes=9u*cells*sizeof(float),fieldBytes=cells*sizeof(float),
@@ -13981,7 +14010,7 @@ kernel void refusal_ratio_witness(device const float* candidate [[buffer(0)]],
 				if(!EncodeResidentEOSQualificationCandidate(context,command,nil,sourceDelta,enthalpy,
 					affineBuffer,fctParameter,transportParameter,eosThermo,eosParameter,failure,
 					eosObligations,transportAuthority,physicalAuthority,eosParameters,false,false,false,
-					false,candidateAuthority,error))return false;
+					false,config,candidateAuthority,error))return false;
 				ResidentEOSMetalAuthority eosAuthority;
 				if(!EncodeResidentEOSAuthority(context,command,thermo,eosThermo,eosParameter,failure,
 					eosObligations,transportAuthority,physicalAuthority,candidateAuthority,eosParameters,

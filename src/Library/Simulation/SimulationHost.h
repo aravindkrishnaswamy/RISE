@@ -178,6 +178,9 @@ public:
 	InProcessHost(const InProcessHost&) = delete;
 	InProcessHost& operator=(const InProcessHost&) = delete;
 
+	//! Before Start; again to replace the configuration.  A failed call leaves the
+	//! host unconfigured.  Refused (the configuration kept) once Record has begun a
+	//! recording: it belongs to that configuration, so make a new host instead.
 	bool Configure(const RISECBOR64::Value& parameters, const ISceneInputs& inputs, std::string& error);
 	const SolverDescription& Description() const { return description_; }
 	// Optional, after Configure and before Start: also write every frame to a

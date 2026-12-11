@@ -35,6 +35,7 @@
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Fire/FireParameterSchema.h"
+#include "../src/Library/Utilities/FireEOSPrefixTableCache.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
@@ -51,6 +52,7 @@
 #include "TestTempDir.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -59,6 +61,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -201,7 +204,8 @@ std::string Digest(const RecordingSink& sink, std::int64_t index)
 // Child entry (Phase 0 slice 1c): no fire state is shared between runs.  Each line
 // prints frame digests; the parent compares them.
 //   REFERENCE  certified and fast runs, each alone, in memory, frames 0..2 / 0..1
-//   CONCURRENT a certified and a fast solver on two threads at once, frames 0..1
+//   CONCURRENT a certified and a fast methane solver and a certified propane solver
+//              (three distinct EOS tables) on three threads at once, frames 0..1
 //   RESTORED   a certified run checkpointed after frame 1, restored in memory into a
 //              new solver while another solver lives, frame 2
 //   KEYS       the two configurations' cache keys
@@ -210,38 +214,52 @@ int TwoSolversChild(const char* parameterFile)
 	std::string error;
 	V parameters;
 	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
-	V::Members fastMembers = parameters.GetMap();
+	V::Members fastMembers = parameters.GetMap(), propaneMembers = parameters.GetMap();
 	fastMembers.emplace_back("mode", V::String("fast"));
-	const V fastParameters = V::MapValue(fastMembers);
-	std::string certifiedKey, fastKey;
-	RecordingSink certifiedAlone, fastAlone;
+	propaneMembers.emplace_back("fuel", V::String("propane"));
+	const V fastParameters = V::MapValue(fastMembers), propaneParameters = V::MapValue(propaneMembers);
+	// First, from an empty EOS table cache: all configured before any runs, then stepping
+	// concurrently.  Both certified fuels build their table while the others run.
+	std::string keyA, keyB, keyC, errorA, errorB, errorC;
+	auto first = ConfiguredSolver(parameters, keyA, errorA);
+	auto second = ConfiguredSolver(fastParameters, keyB, errorB);
+	auto third = ConfiguredSolver(propaneParameters, keyC, errorC);
+	if (!first || !second || !third) { std::cout << "CONFIGURE_REFUSED " << errorA << errorB << errorC << "\n"; return 3; }
+	std::cout << "KEYS " << keyA << " " << keyB << " " << keyC << "\n";
+	RecordingSink firstSink, secondSink, thirdSink;
+	bool firstOK = false, secondOK = false, thirdOK = false;
+	std::thread a([&] { firstOK = RunFrames(*first, 2, firstSink, errorA); });
+	std::thread b([&] { secondOK = RunFrames(*second, 2, secondSink, errorB); });
+	std::thread c([&] { thirdOK = RunFrames(*third, 2, thirdSink, errorC); });
+	a.join();
+	b.join();
+	c.join();
+	if (!firstOK || !secondOK || !thirdOK) {
+		std::cout << "CONCURRENT_FAILED " << errorA << " | " << errorB << " | " << errorC << "\n"; return 4; }
+	std::cout << "CONCURRENT " << Digest(firstSink, 0) << " " << Digest(firstSink, 1) << " "
+		<< Digest(secondSink, 0) << " " << Digest(secondSink, 1) << " "
+		<< Digest(thirdSink, 0) << " " << Digest(thirdSink, 1) << "\n";
+	first.reset();
+	second.reset();
+	third.reset();
+	// Each alone.
+	std::string key;
+	RecordingSink certifiedAlone, fastAlone, propaneAlone;
 	{
-		auto certified = ConfiguredSolver(parameters, certifiedKey, error);
+		auto certified = ConfiguredSolver(parameters, key, error);
 		if (!certified || !RunFrames(*certified, 3, certifiedAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
 	}
 	{
-		auto fast = ConfiguredSolver(fastParameters, fastKey, error);
+		auto fast = ConfiguredSolver(fastParameters, key, error);
 		if (!fast || !RunFrames(*fast, 2, fastAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
 	}
-	std::cout << "KEYS " << certifiedKey << " " << fastKey << "\n";
+	{
+		auto propane = ConfiguredSolver(propaneParameters, key, error);
+		if (!propane || !RunFrames(*propane, 2, propaneAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
 	std::cout << "REFERENCE " << Digest(certifiedAlone, 0) << " " << Digest(certifiedAlone, 1) << " "
-		<< Digest(certifiedAlone, 2) << " " << Digest(fastAlone, 0) << " " << Digest(fastAlone, 1) << "\n";
-	// Two solvers, both configured before either runs, stepping concurrently.
-	std::string keyA, keyB, errorA, errorB;
-	auto first = ConfiguredSolver(parameters, keyA, errorA);
-	auto second = ConfiguredSolver(fastParameters, keyB, errorB);
-	if (!first || !second) { std::cout << "CONFIGURE_REFUSED " << errorA << errorB << "\n"; return 3; }
-	RecordingSink firstSink, secondSink;
-	bool firstOK = false, secondOK = false;
-	std::thread a([&] { firstOK = RunFrames(*first, 2, firstSink, errorA); });
-	std::thread b([&] { secondOK = RunFrames(*second, 2, secondSink, errorB); });
-	a.join();
-	b.join();
-	if (!firstOK || !secondOK) { std::cout << "CONCURRENT_FAILED " << errorA << " | " << errorB << "\n"; return 4; }
-	std::cout << "CONCURRENT " << Digest(firstSink, 0) << " " << Digest(firstSink, 1) << " "
-		<< Digest(secondSink, 0) << " " << Digest(secondSink, 1) << "\n";
-	first.reset();
-	second.reset();
+		<< Digest(certifiedAlone, 2) << " " << Digest(fastAlone, 0) << " " << Digest(fastAlone, 1)
+		<< " " << Digest(propaneAlone, 0) << " " << Digest(propaneAlone, 1) << "\n";
 	// In-memory checkpoint and restore, with a second solver alive.
 	Bytes checkpoint;
 	{
@@ -264,6 +282,110 @@ int TwoSolversChild(const char* parameterFile)
 		std::cout << "RESTORED " << Digest(sink, 2) << "\n";
 	}
 	return 0;   // every run is abandoned and joined as its solver is destroyed
+}
+
+// Child entry: solver contract section 3 -- after a failed Configure the solver is
+// unconfigured.  Each refused configuration (refused early, and after the new run was
+// already planned) follows a good one; Start must then refuse, and a good Configure
+// must work again with its own key.  Prints OK or what went wrong.
+int ReconfigureChild(const char* parameterFile)
+{
+	std::string error;
+	V parameters;
+	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
+	auto with = [&](V::Members changed) {
+		for (const auto& m : parameters.GetMap())
+			if (std::none_of(changed.begin(), changed.end(), [&](const V::Members::value_type& c) { return c.first == m.first; }))
+				changed.push_back(m);
+		return V::MapValue(changed);
+	};
+	const std::vector<std::pair<const char*, V>> refused{
+		{"a later bad field after a new tier", with({{"tier", V::Unsigned(6)}, {"mode", V::String("bogus")}})},
+		{"an unknown parameter", with({{"colour", V::String("red")}})},
+		{"parameters that are not a map", V::Unsigned(1)},
+		{"a window past the end of the new case", with({{"tier", V::Unsigned(6)}, {"end_time_s", V::Float(1e6)}})}};
+	std::string key;
+	auto solver = ConfiguredSolver(parameters, key, error);
+	if (!solver) { std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 2; }
+	NoSceneInputs inputs;
+	for (const auto& bad : refused) {
+		SolverDescription d;
+		if (solver->Configure(bad.second, inputs, d, error)) { std::cout << "ACCEPTED " << bad.first << "\n"; return 3; }
+		if (solver->SetSideOutputDirectory("unused", error) || solver->Start(error) ||
+			error.find("must be configured") == std::string::npos) {
+			std::cout << "STARTABLE after " << bad.first << ": " << error << "\n"; return 4; }
+		if (!solver->Configure(parameters, inputs, d, error) || !PrepareCacheDescription(d, inputs, "", error) ||
+			d.cache.key != key) { std::cout << "NOT_RECONFIGURED after " << bad.first << ": " << error << "\n"; return 5; }
+	}
+	if (!solver->Start(error)) { std::cout << "START_REFUSED " << error << "\n"; return 6; }
+	std::cout << "OK\n";
+	return 0;
+}
+
+// Child entry: methane, propane and wood certified runs, all at once from an empty EOS
+// table cache, and then each alone.
+int ThreeFuelsChild(const char* parameterFile)
+{
+	std::string error;
+	V parameters;
+	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
+	struct FuelRun { V parameters; std::unique_ptr<ISimulationSolver> solver; RecordingSink alone, together; std::string error; bool ok = false; };
+	std::array<FuelRun, 3> runs;
+	const char* fuels[3] = {"methane", "propane", "wood"};
+	std::string key;
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		V::Members m = parameters.GetMap();
+		m.emplace_back("fuel", V::String(fuels[i]));
+		runs[i].parameters = V::MapValue(m);
+		if (!(runs[i].solver = ConfiguredSolver(runs[i].parameters, key, error))) {
+			std::cout << "CONFIGURE_REFUSED " << fuels[i] << " " << error << "\n"; return 3; }
+	}
+	std::vector<std::thread> threads;
+	for (auto& run : runs) threads.emplace_back([&run] { run.ok = RunFrames(*run.solver, 2, run.together, run.error); });
+	for (auto& thread : threads) thread.join();
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		runs[i].solver = ConfiguredSolver(runs[i].parameters, key, error);
+		if (!runs[i].solver || !RunFrames(*runs[i].solver, 2, runs[i].alone, error)) {
+			std::cout << "REFERENCE_FAILED " << fuels[i] << " " << error << "\n"; return 2; }
+		runs[i].solver.reset();
+	}
+	int code = 0;
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		const bool same = runs[i].ok && runs[i].alone.frames.size() == 2 && runs[i].alone.frames == runs[i].together.frames;
+		std::cout << (same ? "SAME " : "DIFFERENT ") << fuels[i] << " " << Digest(runs[i].alone, 1) << " "
+			<< Digest(runs[i].together, 1) << " " << runs[i].error << "\n";
+		if (!same) code = 4;
+	}
+	return code;
+}
+
+// Child entry: runs every parameter file <name>.<frames>.cbor in a directory, in memory
+// and one after the other, and prints "EFFECT <name> <digest of each frame after the
+// first>", or "FAILED <name> <error>" and goes on to the next.
+int EffectsChild(const char* directory)
+{
+	std::string error;
+	if (!RegisterFireSolver(error)) return 1;
+	std::vector<fs::path> files;
+	for (const auto& entry : fs::directory_iterator(directory)) if (entry.path().extension() == ".cbor") files.push_back(entry.path());
+	std::sort(files.begin(), files.end());
+	int code = 0;
+	for (const auto& file : files) {
+		const auto start = std::chrono::steady_clock::now();
+		const std::string name = file.stem().stem().string();
+		const int frames = std::atoi(file.stem().extension().string().c_str() + 1);
+		V parameters;
+		std::string key;
+		RecordingSink sink;
+		std::unique_ptr<ISimulationSolver> solver;
+		if (!RISECBOR64::DecodeCanonical(ReadAll(file), parameters, &error) ||
+			!(solver = ConfiguredSolver(parameters, key, error)) || !RunFrames(*solver, frames, sink, error)) {
+			std::cout << "FAILED " << name << " " << error << std::endl; code = 2; continue; }
+		std::cout << "EFFECT " << name;
+		for (int i = 1; i < frames; ++i) std::cout << " " << Digest(sink, i);
+		std::cout << "\n# " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s" << std::endl;
+	}
+	return code;
 }
 
 // Child entry: the run-control parameter `workers` through the scene path -- a
@@ -368,8 +490,171 @@ V::Members Window(V::Members extra = {})
 	return m;
 }
 
+// The shared EOS tables' retention policy (FireEOSPrefixTableCache.h), with counted
+// tables in place of 2.2 GB device buffers: keys of different fuels keep their own
+// tables, the least recently used one goes first, both bounds hold, and an evicted
+// table lives for as long as a run still holds it.
+void EOSTableCachePolicy()
+{
+	using Table = std::shared_ptr<int>;
+	using Key = std::pair<std::string, int>;   // the fuel's thermochemistry, the node count
+	int builds = 0;
+	auto acquire = [&](FireEOSPrefixTableCache<Key, Table>& cache, const Key& key, std::size_t bytes) {
+		Table table;
+		const bool ok = cache.Acquire(key, bytes, [&](Table& built) { built = std::make_shared<int>(++builds); return true; }, table);
+		return ok ? table : Table();
+	};
+	const Key methane{"methane", 24}, propane{"propane", 24}, wood{"wood", 24}, methaneFast{"methane", 10};
+	{
+		FireEOSPrefixTableCache<Key, Table> cache(4, 200);   // two certified tables of 100 bytes, as in production
+		const Table first = acquire(cache, methane, 100), second = acquire(cache, propane, 100);
+		Check(first && second && *first == 1 && *second == 2 && acquire(cache, methane, 100) == first &&
+			acquire(cache, propane, 100) == second && builds == 2 && cache.Entries() == 2,
+			"two fuels keep separate EOS tables, each built once");
+		Table held = acquire(cache, methane, 100);   // methane is now the most recent; propane goes next
+		std::weak_ptr<int> evicted;
+		{
+			Table owner = second;   // a run in progress with propane's table
+			evicted = owner;
+			const Table third = acquire(cache, wood, 100);
+			Check(third && *third == 3 && cache.Entries() == 2 && cache.Bytes() == 200 && acquire(cache, methane, 100) == held &&
+				builds == 3, "a third certified fuel evicts the least recently used table, not the recent one");
+			Check(owner && *owner == 2 && !evicted.expired(), "a run keeps the table evicted under it");
+			const Table rebuilt = acquire(cache, propane, 100);
+			Check(rebuilt && rebuilt != owner && *rebuilt == 4 && *owner == 2,
+				"an evicted fuel's next run builds its own table and leaves the held one alone");
+		}
+	}
+	{
+		std::weak_ptr<int> released;
+		FireEOSPrefixTableCache<Key, Table> cache(4, 200);
+		released = acquire(cache, propane, 100);
+		Check(!released.expired(), "the cache retains a table no run holds");
+		acquire(cache, methane, 100);
+		acquire(cache, wood, 100);
+		Check(released.expired(), "an evicted table no run holds is released");
+		acquire(cache, methaneFast, 1);
+		Check(cache.Entries() == 2 && cache.Bytes() == 101, "the byte bound counts every table, whatever its mode");
+		const Table large = acquire(cache, {"oversized", 24}, 500);
+		Check(large && cache.Entries() == 1 && acquire(cache, {"oversized", 24}, 500) == large,
+			"a table larger than the bound is still retained while it is the newest");
+	}
+	{
+		FireEOSPrefixTableCache<Key, Table> cache(2, 1000);
+		const Table a = acquire(cache, methane, 1), b = acquire(cache, propane, 1);
+		Table untouched = a;
+		Check(!cache.Acquire(wood, 1, [](Table&) { return false; }, untouched) && untouched == a && cache.Entries() == 2 &&
+			acquire(cache, methane, 1) == a && acquire(cache, propane, 1) == b,
+			"a failed build changes neither the cache nor the caller's table");
+		acquire(cache, wood, 1);
+		Check(cache.Entries() == 2 && acquire(cache, propane, 1) == b, "the entry bound evicts the oldest table");
+	}
+}
+
+// Extended (about 15 minutes of GPU time): each result-affecting option changes what a
+// run publishes, not only its cache key -- a consumer that stops reading its setting
+// passes every key check.  Tier 4, against a run without the option, for as many frames
+// as the option needs to act: the second frame (0.0625 s) shows the flow options, but
+// combustion starts in the fourth and the soot is hot enough to radiate in the sixth.
+void OptionEffects(const fs::path& root)
+{
+	struct Effect { const char* name; V::Members set; const char* against; int frames = 2; };
+	const V::Members compact{{"compact_viscous_stencil", V::Bool(true)}}, fast{{"mode", V::String("fast")}},
+		wood{{"fuel", V::String("wood")}};
+	const std::vector<Effect> effects{
+		{"base", {}, nullptr, 6}, {"base_repeat", {}, nullptr}, {"compact", compact, "base"},
+		{"fast", fast, "base"}, {"fast_repeat", fast, nullptr}, {"wood", wood, "base"},
+		{"source_step_cap_s", {{"source_step_cap_s", V::String("0.001")}}, "base"},
+		{"floor_emissivity", {{"floor_emissivity", V::String("1")}}, "base"},
+		{"inert_plume", {{"inert_plume", V::Bool(true)}}, "base"},
+		{"inert_seed", {{"inert_plume", V::Bool(true)}, {"inert_seed", V::String("0.01")}}, "inert_plume"},
+		{"advective_cfl", {{"advective_cfl", V::String("0.002")}}, "base"},   // the source step cap binds above this
+		{"fds_mixing_time", {{"fds_mixing_time", V::Bool(true)}}, "base", 4},
+		{"methane_soot_yield", {{"methane_soot_yield", V::String("0.3")}}, "base", 4},
+		{"soot_radiative_fraction_cap", {{"soot_radiative_fraction_cap", V::String("0.01")}}, "base", 6},
+		{"soot_sheet_oxidation", {{"methane_soot_yield", V::String("0.3")}, {"soot_sheet_oxidation", V::Bool(true)}}, "methane_soot_yield", 4},
+		{"soot_self_absorption", {{"soot_self_absorption", V::Unsigned(1)}}, "base", 6},
+		{"scalar_vreman_cv", {{"scalar_vreman_cv", V::String("0.1")}}, "base"},
+		{"fct_alpha", {{"fct_alpha", V::String("0")}}, "base"},
+		// Not "central": the step validation refuses that unlimited slope's first step in this case.
+		{"scalar_slope", {{"scalar_slope", V::String("superbee")}}, "base"},
+		{"wall_slope", {{"wall_slope", V::String("linear")}}, "base"},
+		{"limited_momentum_carrier", {{"limited_momentum_carrier", V::Bool(true)}}, "base"},
+		{"vreman_zone", {compact[0], {"vreman_zone", V::String("below:16:0.2857")}}, "compact"},
+		{"near_wall_wale", {compact[0], {"near_wall_wale", V::Bool(true)}}, "compact"},
+		{"hyper_vreman", {compact[0], {"hyper_vreman", V::String("0.5")}}, "compact"},
+		{"fast_fixed_vcycles", {fast[0], {"fast_fixed_vcycles", V::Bool(true)}}, "fast"},
+		{"soot_lsp_prefactor", {{"soot_lsp_prefactor", V::String("6.8")}}, "base", 6},
+		{"soot_ltb_mixing_cap", {{"soot_ltb_mixing_cap", V::String("0")}}, "base", 5},
+		{"soot_ltb_diameter_nm", {{"soot_ltb_diameter_nm", V::String("15")}}, "base", 4},
+		{"condensable_yield", {wood[0], {"condensable_yield", V::String("0.015")}}, "wood"},
+		{"enclosure_skirt_m", {{"enclosure_skirt_m", V::String("0.25")}}, "base"}};
+	const auto start = std::chrono::steady_clock::now();
+	const fs::path directory = root / "effects";
+	fs::create_directories(directory);
+	for (const auto& e : effects) {
+		V::Members m{{"end_time_s", V::Float(0.4)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}};
+		for (const auto& s : e.set) m.push_back(s);
+		Bytes bytes;
+		std::string error;
+		RISECBOR64::Encode(V::MapValue(m), bytes, &error);
+		WriteBytes(directory / (std::string(e.name) + "." + std::to_string(e.frames) + ".cbor"), bytes);
+	}
+	const int code = Run({"--effects-child", directory.string()}, {}, root / "effects.log");
+	std::map<std::string, std::vector<std::string>> frames;   // the digests of frames 1, 2, ...
+	std::string failed;
+	std::istringstream lines(ReadText(root / "effects.log"));
+	for (std::string line; std::getline(lines, line);) {
+		std::istringstream fields(line);
+		std::string tag, name, digest;
+		if (!(fields >> tag >> name)) continue;
+		if (tag == "FAILED") failed += line + "\n";
+		if (tag == "EFFECT") while (fields >> digest) frames[name].push_back(digest);
+	}
+	Check(code == 0 && frames.size() == effects.size(), "every option's run completes", "exit " + std::to_string(code) + "\n" + failed);
+	// Whether two runs differ in a frame both published; false when either did not run.
+	auto differs = [&](const std::string& a, const std::string& b) {
+		const auto& x = frames[a];
+		const auto& y = frames[b];
+		const std::size_t n = std::min(x.size(), y.size());
+		return n > 0 && !std::equal(x.begin(), x.begin()+static_cast<std::ptrdiff_t>(n), y.begin()); };
+	for (const char* control : {"base", "fast"}) {
+		const std::string repeat = std::string(control) + "_repeat";
+		Check(!frames[control].empty() && !frames[repeat].empty() && !differs(control, repeat),
+			std::string("the ") + control + " run repeats byte for byte");
+	}
+	// The default ignition pilot ends after one flow-through time (about 2.1 s), too late for
+	// a run here; FireCaseTest checks that a longer pilot holds its setpoint past that.
+	std::set<std::string> covered{"compact_viscous_stencil", "pilot_duration"};
+	for (const auto& e : effects) {
+		covered.insert(e.name);
+		if (e.against) Check(differs(e.name, e.against), std::string("the published frames change with ") + e.name,
+			frames[e.name].empty() ? "the run failed" : "same frames as " + std::string(e.against));
+	}
+	for (const auto& info : FireSolverOptionInfos())
+		Check(covered.count(info.parameter) != 0, "the option-effect check covers " + info.parameter);
+	std::cout << "option-effect checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s\n";
+}
+
+// Extended, Metal only: three certified fuels at once need three 2.2 GB EOS tables and
+// the cache keeps two, so tables are evicted while runs hold them.
+void ThreeCertifiedFuels(const fs::path& root)
+{
+	const auto start = std::chrono::steady_clock::now();
+	Bytes bytes;
+	std::string error;
+	RISECBOR64::Encode(V::MapValue({{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)},
+		{"tier", V::Unsigned(4)}}), bytes, &error);
+	WriteBytes(root / "fuels.cbor", bytes);
+	const int code = Run({"--three-fuels-child", (root / "fuels.cbor").string()}, {}, root / "fuels.log");
+	Check(code == 0, "three certified fuels running concurrently, past the EOS table bound, publish the same frames as each alone",
+		ReadText(root / "fuels.log"));
+	std::cout << "three-fuel checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s\n";
+}
+
 void Configuration(const fs::path& root, bool metal)
 {
+	EOSTableCachePolicy();
 	const auto start = std::chrono::steady_clock::now();
 	const auto base = Configure(root, Window());
 	Check(base.code == 0 && base.key.size() == 64 && base.output.find("FRAMES 2") != std::string::npos &&
@@ -702,9 +987,19 @@ void Configuration(const fs::path& root, bool metal)
 		"malformed values, unknown parameters and missing prerequisites are refused",
 		badValue.output + unknown.output + needsCompact.output + badTier.output);
 
-	// The environment changed after Configure: Start is unaffected (it needs Metal here).
 	Bytes bytes;
 	std::string error;
+	// Contract section 3: a failed Configure leaves the solver unconfigured.  (Tier 4 on
+	// the CPU backend, so it runs without Metal too; nothing is stepped.)
+	RISECBOR64::Encode(V::MapValue({{"backend", V::String("cpu")}, {"end_time_s", V::Float(0.13)},
+		{"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}}), bytes, &error);
+	WriteBytes(root/"reconfigure.cbor", bytes);
+	const int reconfigure = Run({"--reconfigure-child", (root/"reconfigure.cbor").string()}, {}, root/"reconfigure.log");
+	const auto reconfigureLog = ReadText(root/"reconfigure.log");
+	Check(reconfigure == 0 && reconfigureLog.find("OK") != std::string::npos,
+		"a refused reconfiguration leaves the solver unconfigured, and a good one then works", reconfigureLog);
+
+	// The environment changed after Configure: Start is unaffected (it needs Metal here).
 	RISECBOR64::Encode(V::MapValue(Window()), bytes, &error);
 	WriteBytes(root/"window.cbor", bytes);
 	fs::create_directories(root/"mismatch-side");
@@ -714,9 +1009,10 @@ void Configuration(const fs::path& root, bool metal)
 	Check(metal ? (mismatch == 0 && mismatchLog.find("STARTED") != std::string::npos) :
 		mismatchLog.find("Metal") != std::string::npos,
 		"Start does not depend on the process environment after Configure", mismatchLog);
-	// Slice 1c: no process-wide fire state.  A certified and a fast solver run alone,
-	// then concurrently on two threads, each in memory (no side-output directory) past
-	// its first accepted physics step; then a certified run restores in memory.  Every
+	// Slice 1c: no process-wide fire state.  A certified and a fast methane solver and a
+	// certified propane one run concurrently on three threads, then each alone, all in
+	// memory (no side-output directory) past their first accepted physics step; then a
+	// certified run restores in memory.  Every
 	// frame must equal its single-solver reference byte for byte.  (Tier 4, the coarse
 	// smoke tier, keeps it short.)
 	V::Members zero{{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}};
@@ -736,14 +1032,17 @@ void Configuration(const fs::path& root, bool metal)
 	};
 	const auto keys = fields("KEYS"), reference = fields("REFERENCE"), concurrent = fields("CONCURRENT"),
 		restored = fields("RESTORED");
-	const bool referenceOK = keys.size() == 2 && keys[0].size() == 64 && keys[0] != keys[1] && reference.size() == 5 &&
+	const bool referenceOK = keys.size() == 3 && keys[0].size() == 64 && keys[0] != keys[1] && keys[1] != keys[2] &&
+		reference.size() == 7 &&
 		std::none_of(reference.begin(), reference.end(), [](const std::string& d) { return d.size() != 64; }) &&
-		reference[1] != reference[0] && reference[4] != reference[3];
-	Check(two == 0 && referenceOK, "a certified and a fast fire solver each run in memory (no side-output directory) "
-		"past their first accepted step, with different keys", twoLog);
-	Check(referenceOK && concurrent.size() == 4 && concurrent[0] == reference[0] && concurrent[1] == reference[1] &&
-		concurrent[2] == reference[3] && concurrent[3] == reference[4],
-		"a certified and a fast solver running concurrently on two threads publish the same frames as each alone", twoLog);
+		reference[1] != reference[0] && reference[4] != reference[3] && reference[6] != reference[5] &&
+		reference[6] != reference[4];
+	Check(two == 0 && referenceOK, "a certified and a fast methane and a certified propane fire solver each run in memory "
+		"(no side-output directory) past their first accepted step, with different keys", twoLog);
+	Check(referenceOK && concurrent.size() == 6 && concurrent[0] == reference[0] && concurrent[1] == reference[1] &&
+		concurrent[2] == reference[3] && concurrent[3] == reference[4] &&
+		concurrent[4] == reference[5] && concurrent[5] == reference[6],
+		"solvers of two modes and two fuels running concurrently on three threads publish the same frames as each alone", twoLog);
 	Check(referenceOK && restored.size() == 1 && restored[0] == reference[2],
 		"an in-memory restore with another solver alive continues to the reference frame byte for byte", twoLog);
 	std::cout << "two-solver checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-twoStart).count()
@@ -1489,6 +1788,9 @@ int main(int argc, char** argv)
 	if (argc == 3 && std::strcmp(argv[1], "--configure-child") == 0) return ConfigureChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--start-mismatch-child") == 0) return StartMismatchChild(argv[2], argv[3]);
 	if (argc == 3 && std::strcmp(argv[1], "--two-solvers-child") == 0) return TwoSolversChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--reconfigure-child") == 0) return ReconfigureChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--three-fuels-child") == 0) return ThreeFuelsChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--effects-child") == 0) return EffectsChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--preflight-child") == 0) return PreflightChild(argv[2], argv[3]);
 	if (argc == 6 && std::strcmp(argv[1], "--render-native-child") == 0) return RenderNativeChild(argv[2], argv[3], argv[4], argv[5]);
 	if (argc == 4 && std::strcmp(argv[1], "--schema-workers-child") == 0) return SchemaWorkersChild(argv[2], argv[3]);
@@ -1513,6 +1815,17 @@ int main(int argc, char** argv)
 		if (!capability.available) {
 			bakeBackend = ", \"backend\": \"cpu\"";
 			std::cout << "bakes run on the CPU backend (no Metal device: " << capability.structuredError << ")\n";
+		}
+		if (extended && capability.available) {
+			ThreeCertifiedFuels(root);
+			OptionEffects(root);
+		}
+		if (argc == 2 && std::strcmp(argv[1], "--settings-only") == 0) {
+			if (!capability.available) std::cout << "settings checks skipped: no Metal device\n";
+			else if (!extended) { ThreeCertifiedFuels(root); OptionEffects(root); }
+			std::cout << "settings only: bakes skipped\n";
+			if (!failures) fs::remove_all(root);
+			return failures ? 1 : 0;
 		}
 		CheckFrameClockBoundaries(root, extended);
 		BakeAndResume(root, extended);

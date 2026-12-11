@@ -25,7 +25,12 @@ Status legend: **done** (implemented and verified where stated), **partial**
 deferrals and deviations listed below; every macOS gate passes (see
 [Phase 0 gates](#phase-0-gates)). It was built in six parallel lanes, each
 through two or three rounds of adversarial review, then integrated and gated
-together, then reviewed once more across lanes.
+together, then reviewed once more across lanes and once independently.
+`FireSolverTest --settings-only` (also part of `--extended`) runs the two slow
+checks (about 20 minutes on Metal): every result-affecting fire option but
+`pilot_duration` changes the published frames, not only the cache key, and three
+certified fuels run concurrently past the EOS table bound. (`pilot_duration` first
+acts after about 2.1 s; `FireCaseTest` checks its setpoint.)
 
 **Next:** Phase 1, `dispersed.parcels` (Appendix A §3, §5.2, §7 Phase 1). Its
 first step is to design and append the Phase 1 `IJob` slots
@@ -69,13 +74,19 @@ decision 5) with their parameter lists.
   own ceiling, min(RAM/2, 32 GiB), less its reserve (the next step's owner peak plus
   2 GiB). A second solver's fields, Metal owners and the shared EOS prefix tables
   therefore count against the first solver's ceiling, so two large solvers in one
-  process can stop each other even when each fits alone. Run large concurrent
+  process can stop each other even when each fits alone. On Metal, one solver's step
+  attempt runs at a time (its working-set certificate reads the device's whole
+  allocation), so concurrent fires share the GPU rather than overlap on it; other
+  Metal work in the same process is still charged to an attempt. Run large concurrent
   bakes as separate `rise-sim` workers; group bakes that host two certified fires
   in one process will need a per-run budget.
 - `Job::SetFireSequencePreflightPolicy` has no scene or CLI option yet (it needs a
   chunk or `scene_options` field); hosts set it through `Job`.
 - A schema 3 record loads but does not bind a `fire_medium` until Phase 3 relaxes
   `Job::AddFireMedium`'s domain check (see [slice 2](#slice-2-schema_version-3-provenance-and-ijob-spec-51-item-2-decision-2)).
+- `fire.methane`'s `scalar_slope central` (an unlimited diagnostic slope) is accepted
+  by `Configure`, but the Metal step validation refuses the first step of the default
+  tier-4 case. `superbee` runs.
 - Native solver caches are still preview only: `fire.methane` earns only
   `"preview"` and writes a schema 1 frame template.
 
@@ -190,7 +201,7 @@ fidelity/provenance, the `IJob` slot, slice 3).
 |---|---|---|
 | 1a | Lift `RISE_ENABLE_OPENVDB` / `pthread` / `_WIN32` guards off `FireSolver`/`FireRun`; native `grid.v1` frames | **done** |
 | 1b | `FireRunConfig` replaces every `RISE_FIRE_*` `getenv`; retire `FireSolverEnvironmentOptions`; `AbiAndCodeInvariantsTest` ban | **done**: all 72 former variables (71 `RISE_FIRE_*` + `RISE_R271_PROJECTION_TRACE`) travel in an explicit `FireRunConfig`, including the Metal `.mm` sites (their `static const` caches became variant-keyed pipeline caches); the environment apply path and env-derived defaults are retired; tools/research drivers build the config at their own boundary; the ban covers every source extension, aliasing and literal building; bakes byte-identical |
-| 1c | Delete `Process().live` / `Process().applied`; instance-owned `FireProductionSource.cpp:223` statics; synchronous heap-owned `FireStepRunner` | **done**: the singleton is gone; each `FireSolver` owns a heap `FireStepRunner` (config, per-run state, private run directory when the host gives no side-output directory); two solvers run concurrently with frames equal to single-solver runs; in-memory restore tested. The EOS prefix table is a bounded LRU (4 entries, about 4.3 GB) keyed by node count, device, thermochemistry and bounds. Remaining process-wide state is immutable compiled pipelines, the shared CPU pools, `FireProfile` counters and the single-entry `ExactContentHashMemo`s (CPU-only thrash under concurrent solvers; follow-up) |
+| 1c | Delete `Process().live` / `Process().applied`; instance-owned `FireProductionSource.cpp:223` statics; synchronous heap-owned `FireStepRunner` | **done**: the singleton is gone; each `FireSolver` owns a heap `FireStepRunner` (config, per-run state, private run directory when the host gives no side-output directory); two solvers run concurrently with frames equal to single-solver runs; in-memory restore tested. The EOS prefix table is a bounded LRU (4 entries, about 4.3 GB) keyed by node count, device, thermochemistry and bounds (`FireEOSPrefixTableCache.h`, tested without a GPU). Remaining process-wide state is immutable compiled pipelines, the shared CPU pools, `FireProfile` counters and the single-entry `ExactContentHashMemo`s (CPU-only thrash under concurrent solvers; follow-up) |
 | 1d | `FireCPUBackend::ParallelSlices` through the persistent `FireProductionCPUPool` | **done** |
 | 1e | Fire sequence preflight policy stored on `Job` | **done**; the legacy `RISE_FIRE_SEQUENCE_PREFLIGHT` read is removed (decision 3) |
 | 1f | Zero-allocation `PlanProductionTemporalWindowMetadata` and uniform `bool coupled` | **done**: `FireSolver::Configure` plans from `FireCase` with no driver probe and no solver state, including the launch's memory admission (`FireWindowMetadataTest` compares it with `PlanProductionTemporalLaunch` over 177 fuel/tier/backend/option/refusal configurations, and checks admission parity in fresh processes, host-independently); `Start` still plans the full launch and reports its own refusals. `SceneSimulationCoupled` / `SceneCoupledRunOf` are the one coupled rule for planning, `rise-sim`, status and live playback; coupled simulations are not offered Live |

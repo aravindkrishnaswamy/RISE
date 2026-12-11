@@ -555,6 +555,11 @@ std::string FireSolver::ConfigurationDigest() const
 bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescription& d,std::string& error)
 {
 	if (phase_!=Phase::Unconfigured && phase_!=Phase::Configured) return Fail(error,"fire solver is already running");
+	// Contract section 3: a failed Configure leaves the solver unconfigured.  The earlier
+	// configuration ends here, so no refusal below can leave it startable half replaced.
+	phase_=Phase::Unconfigured;
+	runner_.reset();
+	side_.clear();
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
 		"heat_release_rate_kw","mode","backend","fuel","workers"};

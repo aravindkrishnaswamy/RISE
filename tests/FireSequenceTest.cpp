@@ -9188,8 +9188,33 @@ int RunProductionResidentTransportMetalFP64Fixture()
 	shortVelocity.projectedVelocityMPerS[2].pop_back();error.clear();
 	const bool shortVelocityRefused=!EvaluateFireProductionResidentTransportMetalComparator(
 		shortVelocity,refused,&error)&&!error.empty()&&!refused.deviceProduced;
+	// The comparator's settings reach what it evaluates: the kernels
+	// (compact_viscous_stencil, near_wall_wale) and the packed scalar Vreman
+	// coefficient.  tools/fire/r271/scalar_kernel_check.cpp depends on this.
+	auto configuredDiffusivity=[&](const std::vector<std::pair<FireRunSetting,const char*> >& settings){
+		FireRunConfig config;for(const auto& setting:settings)config.Set(setting.first,setting.second);
+		FireProductionResidentTransportComparatorResult value;std::string why;
+		if(!EvaluateFireProductionResidentTransportMetalComparator(request,value,&why,&config)){
+			std::fprintf(stderr,"RESIDENT_TRANSPORT_SETTINGS error=%s\n",why.c_str());
+			value.diffusivityM2PerS.clear();}
+		return value.diffusivityM2PerS;};
+	const std::pair<FireRunSetting,const char*> compactStencil(FireRunSetting::CompactViscousStencil,"1");
+	const std::vector<float> unsetDiffusivity=configuredDiffusivity({}),
+		compactDiffusivity=configuredDiffusivity({compactStencil}),
+		waleDiffusivity=configuredDiffusivity({compactStencil,{FireRunSetting::NearWallWale,"1"}}),
+		molecularDiffusivity=configuredDiffusivity({{FireRunSetting::ScalarVremanCv,"0"}});
+	bool scalarVremanOff=molecularDiffusivity.size()==cells&&unsetDiffusivity.size()==cells&&
+		molecularDiffusivity!=unsetDiffusivity;
+	for(std::size_t cell=0u;cell<cells&&scalarVremanOff;++cell)
+		scalarVremanOff=molecularDiffusivity[cell]<=unsetDiffusivity[cell];
+	const bool settingsReachTransport=unsetDiffusivity==wallResult.diffusivityM2PerS&&
+		compactDiffusivity.size()==cells&&compactDiffusivity!=unsetDiffusivity&&
+		waleDiffusivity.size()==cells&&waleDiffusivity!=compactDiffusivity&&scalarVremanOff;
+	if(!settingsReachTransport)std::fprintf(stderr,"RESIDENT_TRANSPORT_SETTINGS passed=0 unset=%d compact=%d "
+		"wale=%d scalar_vreman_off=%d\n",unsetDiffusivity==wallResult.diffusivityM2PerS?1:0,
+		compactDiffusivity!=unsetDiffusivity?1:0,waleDiffusivity!=compactDiffusivity?1:0,scalarVremanOff?1:0);
 	passed=passed&&missingLineageRefused&&seamRefused&&invalidDeviceRefused&&
-		shortVelocityRefused;
+		shortVelocityRefused&&settingsReachTransport;
 	std::fprintf(stderr,"RESIDENT_TRANSPORT_METAL_FP64 passed=%d host_fp32_dag_bit_equal=%d "
 		"relative_scale_diagnostic_max=%.17g "
 		"diffusivity_abs_m2_s=%.17g diffusivity_bound_m2_s=%.17g diffusivity_bound_fraction=%.17g "
@@ -9696,6 +9721,26 @@ int RunProductionResidentPhysicalFluxMetalFP64Fixture()
 	for(const BoundStat& stat:highStat)boundsPassed=boundsPassed&&stat.passed;
 	for(const BoundStat& stat:gasStat)boundsPassed=boundsPassed&&stat.passed;
 	boundsPassed=boundsPassed&&energyStat.passed;
+	// scalar_slope, wall_slope and scalar_vreman_cv reach the physical-flux comparator.
+	{
+		auto configured=[&](const std::vector<std::pair<FireRunSetting,const char*> >& settings,
+			FireProductionResidentPhysicalFluxComparatorResult& value){
+			FireRunConfig config;for(const auto& setting:settings)config.Set(setting.first,setting.second);
+			std::string why;const bool ok=EvaluateFireProductionResidentPhysicalFluxMetalComparator(
+				request,value,&why,&config);
+			if(!ok)std::fprintf(stderr,"RESIDENT_PHYSICAL_FLUX_SETTINGS error=%s\n",why.c_str());
+			return ok;};
+		FireProductionResidentPhysicalFluxComparatorResult unset,central,walled,molecular;
+		const bool ran=configured({},unset)&&configured({{FireRunSetting::ScalarSlope,"central"}},central)&&
+			configured({{FireRunSetting::WallSlope,"linear"}},walled)&&
+			configured({{FireRunSetting::ScalarVremanCv,"0"}},molecular);
+		const bool slope=ran&&central.mcMusclAdvectiveFlux!=unset.mcMusclAdvectiveFlux,
+			wall=ran&&walled.mcMusclAdvectiveFlux!=unset.mcMusclAdvectiveFlux,
+			vreman=ran&&molecular.diffusivityM2PerS!=unset.diffusivityM2PerS;
+		std::fprintf(stderr,"RESIDENT_PHYSICAL_FLUX_SETTINGS ran=%d scalar_slope=%d wall_slope=%d scalar_vreman=%d\n",
+			ran?1:0,slope?1:0,wall?1:0,vreman?1:0);
+		if(!slope||!wall||!vreman)return 199;
+	}
 	FireProductionResidentPhysicalFluxComparatorRequest mutant=request;
 	mutant.qualificationMutateHighNonadvective=true;
 	FireProductionResidentPhysicalFluxComparatorResult refused;error.clear();
@@ -10345,6 +10390,22 @@ int RunProductionResidentEOSCandidateMetalFP64Fixture(const bool boundaryOnly=fa
 		std::fprintf(stderr,"RESIDENT_EOS error=%s failure=0x%08x attempted=%d read=%d\n",
 			error.c_str(),observed.deviceFailureBitmap,observed.deviceAttempted?1:0,
 			observed.terminalRead?1:0);return 207;}
+	// fct_alpha and scalar_vreman_cv reach the EOS-candidate comparator (its FCT kernels
+	// are another library's: both contexts must follow the configuration).
+	{
+		FireRunConfig low,molecular;low.Set(FireRunSetting::FCTAlphaOne,"0");
+		molecular.Set(FireRunSetting::ScalarVremanCv,"0");
+		FireProductionResidentEOSCandidateComparatorResult lowResult,molecularResult;std::string why;
+		const bool ran=EvaluateFireProductionResidentEOSCandidateMetalComparator(request,lowResult,&why,&low)&&
+			EvaluateFireProductionResidentEOSCandidateMetalComparator(request,molecularResult,&why,&molecular);
+		bool zero=ran;for(const std::vector<float>& axis:lowResult.sharedFaceAlpha)
+			zero=zero&&!axis.empty()&&std::all_of(axis.begin(),axis.end(),[](const float value){return value==0.0f;});
+		const bool alpha=zero&&lowResult.sharedFaceAlpha!=observed.sharedFaceAlpha,
+			vreman=ran&&molecularResult.candidateConservativeValues!=observed.candidateConservativeValues;
+		std::fprintf(stderr,"RESIDENT_EOS_SETTINGS ran=%d fct_alpha=%d scalar_vreman=%d %s\n",
+			ran?1:0,alpha?1:0,vreman?1:0,why.c_str());
+		if(!alpha||!vreman)return 207;
+	}
 	bool temperatureBitEqual=observed.temperatureK.size()==cells&&
 		observed.candidateConservativeValues.size()==9u*cells,
 		pressureBitEqual=observed.representedPressureRatio.size()==cells,
@@ -11511,6 +11572,26 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::fprintf(stderr,"RESIDENT_TARGET error=%s failure=0x%08x attempted=%d read=%d\n",
 			error.c_str(),observed.deviceFailureBitmap,observed.deviceAttempted?1:0,
 			observed.terminalRead?1:0);return 214;}
+	// The same settings reach the target-lineage comparator: the packed coefficient, the
+	// transport kernels and the FCT kernels (through the candidate it diagnoses).
+	{
+		auto configured=[&](const FireRunSetting setting,const char* value,
+			FireProductionResidentTargetLineageComparatorResult& output){
+			FireRunConfig config;config.Set(setting,value);std::string why;
+			const bool ok=EvaluateFireProductionResidentTargetLineageMetalComparator(request,output,&why,&config);
+			if(!ok)std::fprintf(stderr,"RESIDENT_TARGET_SETTINGS error=%s\n",why.c_str());
+			return ok;};
+		FireProductionResidentTargetLineageComparatorResult molecular,compact,low;
+		const bool ran=configured(FireRunSetting::ScalarVremanCv,"0",molecular)&&
+			configured(FireRunSetting::CompactViscousStencil,"1",compact)&&
+			configured(FireRunSetting::FCTAlphaOne,"0",low);
+		const bool vreman=ran&&molecular.tangentTargetPerS!=observed.tangentTargetPerS,
+			stencil=ran&&compact.tangentTargetPerS!=observed.tangentTargetPerS,
+			alpha=ran&&low.absoluteReferenceDiagnosticPerS!=observed.absoluteReferenceDiagnosticPerS;
+		std::fprintf(stderr,"RESIDENT_TARGET_SETTINGS ran=%d scalar_vreman=%d compact=%d fct_alpha=%d\n",
+			ran?1:0,vreman?1:0,stencil?1:0,alpha?1:0);
+		if(!vreman||!stencil||!alpha)return 214;
+	}
 	FireProductionResidentPhysicalFluxComparatorResult flux;
 	if(!EvaluateFireProductionResidentPhysicalFluxMetalComparator(eos.physicalFlux,flux,&error))return 215;
 	FireProductionResidentEOSCandidateComparatorResult candidate;

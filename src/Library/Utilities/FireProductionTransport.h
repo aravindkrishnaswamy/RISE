@@ -1280,10 +1280,14 @@ namespace RISE
 
 	//! Qualification-only terminal tap for the private authority used by the
 	//! forthcoming resident owner. No CPU implementation or fallback is reachable.
+	//! `config` selects the kernels and the scalar Vreman coefficient as a run with
+	//! those settings does (all four resident comparators); null is the library
+	//! defaults.  Nothing is read from the process environment: a tool passes its own.
 	bool EvaluateFireProductionResidentTransportMetalComparator(
 		const FireProductionResidentTransportComparatorRequest& request,
 		FireProductionResidentTransportComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification-only request for the private resident physical-flux
 	//! authority. The transport member supplies the one authoritative resident
@@ -1382,7 +1386,8 @@ namespace RISE
 	bool EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 		const FireProductionResidentPhysicalFluxComparatorRequest& request,
 		FireProductionResidentPhysicalFluxComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification request for the private resident EOS-candidate authority.
 	//! The candidate is advanced on device by the complete source-inclusive FCT
@@ -1525,7 +1530,8 @@ namespace RISE
 	bool EvaluateFireProductionResidentEOSCandidateMetalComparator(
 		const FireProductionResidentEOSCandidateComparatorRequest& request,
 		FireProductionResidentEOSCandidateComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification request for the private resident divergence-target authority.
 	//! The target issuer consumes the exact transport, physical-flux, Q* candidate,
@@ -1650,7 +1656,8 @@ namespace RISE
 	bool EvaluateFireProductionResidentTargetLineageMetalComparator(
 		const FireProductionResidentTargetLineageComparatorRequest& request,
 		FireProductionResidentTargetLineageComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Fail-closed blocker. Metal qualification requires device candidates to be
 	//! checked against the fp64 N_C N_C^T forward-error certificate first.

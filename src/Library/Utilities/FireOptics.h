@@ -268,8 +268,10 @@ namespace RISE
 		//! inventory earns neither "producer_unqualified" nor
 		//! "chem_none_unqualified"; it is then predictiveAllowed with status
 		//! "predictive" when predictive is requested and no other reason
-		//! applies.  A record outside IsQualifiedPredictiveRecordId still earns
-		//! "qualified_record_override".  static_authored and "preview_only"
+		//! applies.  A valid record outside IsQualifiedPredictiveRecordId still earns
+		//! "qualified_record_override"; a preset holding no valid record (default
+		//! constructed, or its load was refused) earns "missing_optical_record".
+		//! static_authored and "preview_only"
 		//! media keep both producer reasons.
 		FireFidelityEvaluation EvaluateFidelity(
 			bool predictiveRequested,

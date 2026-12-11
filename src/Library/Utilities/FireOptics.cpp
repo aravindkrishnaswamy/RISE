@@ -2560,8 +2560,12 @@ namespace RISE
 		if( !predictiveRequested ) {
 			result.reasonCodes.push_back("requested_preview");
 		}
-		if( IsSynthetic() || (m_recordClass == PredictiveOpticalPreset &&
-			!IsQualifiedPredictiveRecordId(m_recordId)) ) {
+		// A default-constructed or refused preset holds no optical record at all;
+		// any other record outside the approved predictive set is an override.
+		if( !m_valid || m_recordClass == InvalidRecord ) {
+			result.reasonCodes.push_back("missing_optical_record");
+		} else if( m_recordClass != PredictiveOpticalPreset ||
+			!IsQualifiedPredictiveRecordId(m_recordId) ) {
 			result.reasonCodes.push_back("qualified_record_override");
 		}
 		std::sort(result.reasonCodes.begin(), result.reasonCodes.end());
