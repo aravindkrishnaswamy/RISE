@@ -37,6 +37,14 @@ namespace
 		error = message;
 		return false;
 	}
+
+	BoundMeshTopology TopologyOf( const Simulation::MeshCacheSource& source )
+	{
+		BoundMeshTopology t;
+		t.vertices = source.VertexCount();
+		t.indices = source.Indices();
+		return t;
+	}
 }
 
 // ---------------------------------------------------------------- install
@@ -212,7 +220,7 @@ double LiveSimulation::FirstSceneTime() const
 // Starts an interactive mesh solver run, steps the first frame synchronously,
 // opens live monitor/bind MeshCacheSources, and verifies topology matches any bound mesh.
 bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-	const Simulation::MeshSourceOptions& options, const Simulation::MeshCacheSource* topology,
+	const Simulation::MeshSourceOptions& options, const BoundMeshTopology* topology,
 	const std::filesystem::path* record, Run& run, std::string& error )
 {
 	RISECBOR64::Value value;
@@ -242,11 +250,11 @@ bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<un
 	if( !Simulation::MeshCacheSource::OpenLive( provider, options, run.monitor, error ) ||
 		!Simulation::MeshCacheSource::OpenLive( provider, options, run.bind, error ) ) return false;
 	// An unbound mesh (M4: no bake yet) takes the run's topology.
-	if( topology && ( run.bind->VertexCount() != topology->VertexCount() || run.bind->Indices() != topology->Indices() ) )
+	if( topology && ( run.bind->VertexCount() != topology->vertices || run.bind->Indices() != topology->indices ) )
 		return Fail( error, "solver `" + solverId + "` publishes a surface whose topology (" +
 			std::to_string( run.bind->VertexCount() ) + " vertices, " + std::to_string( run.bind->Indices().size() / 3 ) +
-			" triangles) differs from the bound mesh (" + std::to_string( topology->VertexCount() ) + " vertices, " +
-			std::to_string( topology->Indices().size() / 3 ) + " triangles); changing topology needs a reload (M7)" );
+			" triangles) differs from the bound mesh (" + std::to_string( topology->vertices ) + " vertices, " +
+			std::to_string( topology->indices.size() / 3 ) + " triangles); changing topology needs a reload (M7)" );
 	run.parameters = parameters;
 	if( record ) run.record = *record;
 	return true;
@@ -265,8 +273,9 @@ std::unique_ptr<LiveSimulation> LiveSimulation::Create( const std::string& geome
 	live->m_options.end = Simulation::MeshEndPolicy::Hold;
 	live->m_options.missing = Simulation::MeshMissingPolicy::Hold;
 	live->m_options.predictive = false;
+	const BoundMeshTopology bound = TopologyOf( geometry.Source() );
 	std::unique_ptr<Run> run( new Run() );
-	if( !StartRun( solverId, parameters, live->m_options, &geometry.Source(), nullptr, *run, error ) ) return nullptr;
+	if( !StartRun( solverId, parameters, live->m_options, &bound, nullptr, *run, error ) ) return nullptr;
 	geometry.addref();
 	live->m_geometry = &geometry;
 	live->m_run = std::move( run );
@@ -276,7 +285,8 @@ std::unique_ptr<LiveSimulation> LiveSimulation::Create( const std::string& geome
 std::unique_ptr<LiveSimulation> LiveSimulation::CreateForSimulation( const std::string& simulation,
 	const std::string& geometryName, SimulatedMeshGeometry& geometry, const std::string& solverId,
 	const std::vector<unsigned char>& parameters, std::shared_ptr<const Simulation::ISceneInputs> inputs,
-	const Simulation::MeshSourceOptions& options, const std::string& fingerprint, std::string& error )
+	const Simulation::MeshSourceOptions& options, const BoundMeshTopology* bound, const std::string& fingerprint,
+	std::string& error )
 {
 	std::unique_ptr<LiveSimulation> live( new LiveSimulation() );
 	live->m_name = geometryName;
@@ -290,8 +300,7 @@ std::unique_ptr<LiveSimulation> LiveSimulation::CreateForSimulation( const std::
 	live->m_options.predictive = false;
 	std::unique_ptr<Run> run( new Run() );
 	run->sceneInputs = live->m_inputs;
-	if( !StartRun( solverId, parameters, live->m_options, geometry.HasSource() ? &geometry.Source() : nullptr,
-		nullptr, *run, error ) ) return nullptr;
+	if( !StartRun( solverId, parameters, live->m_options, bound, nullptr, *run, error ) ) return nullptr;
 	geometry.addref();
 	live->m_geometry = &geometry;
 	live->m_run = std::move( run );
@@ -375,9 +384,12 @@ bool LiveSimulation::PrepareRestart( const std::vector<unsigned char>* parameter
 	run->sceneInputs = m_inputs;
 	if( m_transform ) {
 		if( !StartTransformRun( m_solverId, parameters ? *parameters : current, record, *run, error ) ) return false;
-	} else if( !StartRun( m_solverId, parameters ? *parameters : current, m_options,
-		m_geometry->HasSource() ? &m_geometry->Source() : nullptr, record, *run, error ) )
-		return false;
+	} else {
+		const bool bound = m_geometry->HasSource();
+		const BoundMeshTopology topology = bound ? TopologyOf( m_geometry->Source() ) : BoundMeshTopology();
+		if( !StartRun( m_solverId, parameters ? *parameters : current, m_options, bound ? &topology : nullptr,
+			record, *run, error ) ) return false;
+	}
 	std::lock_guard<std::mutex> lock( m_mutex );
 	m_pending = std::move( run );
 	return true;

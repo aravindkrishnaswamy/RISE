@@ -31,8 +31,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -306,8 +308,12 @@ namespace RISE
 			std::string   verb;               //!< the wire verb
 			std::string   summary;            //!< what landed (chunk, entity.param, n edits)
 			std::string   undoLabel;          //!< the undo-menu label of the step ("<name>: <verb> <summary>")
-			std::uint64_t headRevision = 0;   //!< the head revision AFTER the commit (0: not a commit -- a bake or its cancel)
+			std::uint64_t headRevision = 0;   //!< the head revision AFTER the commit (0: not a commit -- a bake, its cancel, or live playback)
 			std::int64_t  timeMs = 0;         //!< wall clock (ms since the epoch)
+			//! Doc 93 P5: the seq of the first entry coalesced into this one (its own seq when none).  A
+			//! display keys its rows on it: a later poll then updates the row instead of adding one.
+			std::uint64_t group = 0;
+			unsigned int  count = 1;          //!< how many calls this entry stands for
 		};
 		static const std::size_t kAgentActivityCapacity = 256;
 
@@ -328,7 +334,9 @@ namespace RISE
 		//! Doc 92 S9: append to the activity ring (256 entries, oldest dropped) behind a LEAF mutex that is
 		//! never held with, or while waiting for, mMutex -- so a poll never blocks behind a render that holds
 		//! mMutex (the `66ccab3c0` lesson).  The controller calls it at every attributed commit point.
-		void RecordAgentActivity( AgentActivityEntry entry );
+		//! `coalesce` (doc 93 P5, sim_seek): when `entry.label`'s latest entry has the same verb, this one
+		//! replaces it (a new seq, the same group, count + 1), so a run of seeks is one entry.
+		void RecordAgentActivity( AgentActivityEntry entry, bool coalesce = false );
 		//! Entries with seq > `sinceSeq`, oldest first.  Thread-safe; never takes mMutex.
 		std::vector<AgentActivityEntry> ListAgentActivity( std::uint64_t sinceSeq = 0 ) const;
 
@@ -1173,6 +1181,46 @@ namespace RISE
 		bool GetObjectWorldTransform( const std::string& object, double matrix[16], std::string& error ) const;
 		//! Detach the live run of scene simulation `simulation`.
 		bool LiveSimulationDetachSimulation( const std::string& simulation, std::string& error );
+
+		// Playback an external harness drives (doc 93 P5, GUI Full control).
+		//
+		// WHO OWNS PLAYBACK.  Everything above is the USER's: the window's buttons, the timeline, the
+		// in-app agent.  At most one thing is a harness's: the live run HarnessLiveStart attached, and the
+		// clock while it plays it.  A harness drives nothing else: the three verbs refuse while the user
+		// plays, scrubs or has a live run attached, and while another harness session's run is attached.
+		// Any playback or live call above takes a harness's run over: it stays as it is, and is the
+		// user's from then on.
+		//
+		// THREADS.  Any thread.  A solver configures and publishes its first frame on a thread of its own,
+		// and the caller abandons it when suspended, so a harness call never waits for a solver.  None of
+		// these waits for a render: they refuse while one owns the scene, and an EndHarnessPlayback that
+		// finds one running is finished in the background when it ends.  Scene time moves without undo
+		// records.
+		struct HarnessPlaybackResult
+		{
+			bool		ok = false;
+			bool		retriable = false;	//!< refused by something that passes (a render, a closing run)
+			bool		playing = false;	//!< the clock runs after this call
+			double		time = 0;			//!< scene time shown (or, while playing, where the clock was sent)
+			std::string	message;
+		};
+		//! Attach scene simulation `simulation` live and play it once.  `who`: the session label.
+		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps );
+		//! Pause and detach the run `who` started; the baked cache is shown again.
+		HarnessPlaybackResult HarnessLiveStop( const std::string& who, const std::string& simulation );
+		//! Move the playhead: `who`'s own run, or the viewport's while nothing plays.
+		HarnessPlaybackResult HarnessSeek( const std::string& who, double t );
+		//! While on, the three refuse and a start in progress is abandoned.  Never blocks.
+		void SuspendHarnessPlayback( bool suspended ) { mHarnessSuspended.store( suspended ); }
+		//! End `who`'s run, if it has one: clock stopped, run detached, baked cache shown.  The user's
+		//! playback is never touched.  False: a render owns the scene (or `waitMs` passed); the run is
+		//! ended in the background as soon as that allows.
+		bool EndHarnessPlayback( const std::string& who, unsigned int waitMs = 2000 );
+		//! The label whose live run is attached ("" = none, or the user's).
+		std::string HarnessPlaybackOwner() const;
+		//! Whether there is one, without a lock (a window's poll).
+		bool HarnessDrivesPlayback() const { return mHarnessHasRun.load(); }
+
 		//! Bake-manager scene key for current scene file (non-blocking; `attachNeeded` set on first key).
 		std::string SimulationBakeSceneKey( bool* attachNeeded = nullptr ) const;
 		//! Interactive passes finished without cancellation (the clock's
@@ -2149,6 +2197,7 @@ namespace RISE
 		bool                        mGestureOpenedComposite;
 		// Tracks whether THIS time scrub opened an editor composite.
 		bool                        mScrubOpenedComposite;
+		bool                        mScrubWithoutHistory = false;	//!< doc 93 P5: the open scrub has no undo composite (a harness's)
 		bool                        mTimelineScrubWatchdogRecovered = false;
 		//! Guarded by mMutex: keeps BeautyVariant cancellation replacement at live quality during admission.
 		bool                        mVariantInteractionAdmissionPending = false;
@@ -2181,8 +2230,7 @@ namespace RISE
 		mutable std::mutex              mIdentityPathMutex;     //!< leaf; guards mIdentityPath (CstLoadIdentityPath)
 		std::string                     mIdentityPath;
 		mutable std::mutex              mAgentActivityMutex;
-		std::vector<AgentActivityEntry> mAgentActivity;        //!< ring storage, <= kAgentActivityCapacity
-		std::size_t                     mAgentActivityHead = 0; //!< next write slot once full
+		std::deque<AgentActivityEntry>  mAgentActivity;        //!< oldest first, <= kAgentActivityCapacity
 		std::uint64_t                   mAgentActivityNextSeq = 1;
 		//! Doc 92 S9: at an agent commit point (mMutex held, right after the EditHistory push), label the
 		//! pushed record and record an activity entry -- when the calling thread's ApplyAgent* carries an
@@ -2631,14 +2679,15 @@ namespace RISE
 		std::atomic<bool>                    mTxnOpen;
 		EditorStateSnapshot                  mTxnBaseline;        // H1: one owned baseline (history marker + dirty + selection)
 
-		// Simulation state (lock order: mLiveOpMutex -> mLiveMutex -> mRenderAdmissionMutex -> mMutex).
+		// Simulation state (lock order: mLiveOpMutex -> mPlaybackControlMutex -> mLiveMutex ->
+		// mRenderAdmissionMutex -> mMutex).  The clock thread and a solver thread never take the first two.
 		std::atomic<std::uint64_t>           mCompletedPasses{ 0 };
 		std::mutex                           mLiveOpMutex;        // serializes attach / detach / restart
 		mutable std::mutex                   mLiveMutex;          // guards mLiveSims
 		std::vector<std::unique_ptr<Implementation::LiveSimulation> > mLiveSims;
 		std::unique_ptr<Implementation::PlaybackClock> mPlayback;
 		double ClampToLiveFrames_( double t ) const;	// caller holds mLiveMutex
-		bool ShowTimeNow_( double t );
+		bool ShowTimeNow_( double t, bool withoutHistory );
 		bool TimelineRangeLocked_( double& start, double& end, unsigned int& frames ) const;
 		bool RebindParked_( Implementation::LiveSimulation& live,
 			std::unique_ptr<Simulation::MeshCacheSource>& source, double installTime,
@@ -2653,7 +2702,41 @@ namespace RISE
 		bool PrepareSceneLive_( const std::string& simulation,
 			std::unique_ptr<Implementation::LiveSimulation>& live, std::string& error );
 		bool AttachPrepared_( std::unique_ptr<Implementation::LiveSimulation> live, std::string& error );
+		//! Its part under mLiveMutex (held by the caller): bind at the playhead, keep the baked source, list it.
+		bool AttachLiveLocked_( std::unique_ptr<Implementation::LiveSimulation>& live, std::string& error );
 		void ShutdownSimulation_();
+		// The scrub path; `withoutHistory`: no undo composite and no records (doc 93 P5).
+		bool TimeScrubBegin_( bool withoutHistory );
+		bool TimeScrubTo_( double t, bool withoutHistory );
+		void CloseScrubLocked_();										//!< mMutex held, a scrub open
+		bool ApplySceneTimeLocked_( double t, bool withoutHistory );	//!< mMutex held
+		bool PlaybackArguments_( double& start, double& end, double& fps, double& timeScale );
+		bool StartClock_( double start, double end, double fps, bool loop, double timeScale, std::string& error );
+
+		// Doc 93 P5: who owns playback.  mPlaybackControlMutex guards the two strings and is held across
+		// every play, pause, seek, scrub begin and harness attach / detach decision, so a check and what it
+		// allows are one step.  Held for a frame's park at most, never across a render or a solver step.
+		mutable std::mutex                   mPlaybackControlMutex;
+		std::string                          mHarnessOwner, mHarnessSimulation;	//!< "" = nothing here is a harness's
+		std::atomic<std::uint64_t>           mUserPlaybackEpoch{ 0 };	//!< bumped (under the mutex) by every user playback action
+		std::atomic<bool>                    mHarnessSuspended{ false }, mHarnessShutdown{ false };
+		std::atomic<bool>                    mClockWithoutHistory{ false };	//!< the running clock was started by a harness
+		struct HarnessBuild_;
+		struct HarnessEnd_;
+		std::future<void>                    mHarnessBuild;			//!< a run being configured (mPlaybackControlMutex)
+		std::mutex                           mHarnessEndMutex;		//!< guards the next two
+		std::shared_ptr<HarnessEnd_>         mHarnessEnd;
+		std::future<void>                    mHarnessEnding;
+		mutable std::mutex                   mRetiredMutex;			//!< leaf
+		std::vector<std::future<void> >      mRetired;				//!< detached runs whose solver still finishes a step
+		std::atomic<bool>                    mHarnessHasRun{ false };	//!< !mHarnessOwner.empty()
+		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
+		std::unique_lock<std::mutex> UserTakesPlayback_();
+		bool HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r );
+		bool EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene );
+		bool LockLiveBounded_( std::unique_lock<std::mutex>& liveLk );
+		void RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live );
+		std::size_t RetiringRuns_();
 		// M5 (appended): the bake manager's frames generation last refreshed.
 		std::mutex                           mBakeRefreshMutex;
 		std::uint64_t                        mBakeFramesSeen = 0;

@@ -5130,6 +5130,16 @@ bool SceneEditor::Redo()
 	MarkEditEntityDirty( edit );   // P3-e: only after the replay actually landed
 	return true;
 }
+
+bool SceneEditor::SetSceneTimeWithoutHistory( const Scalar t )
+{
+	if( !mScene ) return false;
+	SceneEdit edit;
+	edit.op = SceneEdit::SetSceneTime;
+	edit.s  = t;
+	return ApplyForwardMutation( edit, /*isReplay*/false );
+}
+
 void SceneEditor::BeginComposite( const char* label )
 {
 	SceneEdit e;

@@ -144,6 +144,11 @@ namespace RISE
 			return mLastSetTime.load( std::memory_order_acquire );
 		}
 
+		//! Doc 93 P5: move scene time as Apply( SetSceneTime ) does, but with NO history record: nothing is
+		//! pushed, the redo stack is kept, and Undo never returns to the time before it.  For playback and
+		//! seeks an external harness drives (the viewport's view state, not an edit).
+		bool SetSceneTimeWithoutHistory( Scalar t );
+
 		//! Lazily computed and cached union-bbox diagonal for scaling camera pan/zoom rates.
 		Scalar SceneScale() const;
 

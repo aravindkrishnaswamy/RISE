@@ -449,8 +449,8 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 	// Simulation M3c: the playback clock (its thread starts on first Play).
 	// Each displayed frame goes through the ordinary scrub path.
 	Implementation::PlaybackClock::Hooks hooks;
-	hooks.begin = [this]() { return OnTimeScrubBegin(); };
-	hooks.apply = [this]( double t ) { return OnTimeScrub( t ); };
+	hooks.begin = [this]() { return TimeScrubBegin_( mClockWithoutHistory.load() ); };
+	hooks.apply = [this]( double t ) { return TimeScrubTo_( t, mClockWithoutHistory.load() ); };
 	hooks.end = [this]() { OnTimeScrubEnd(); };
 	hooks.completedPasses = [this]() { return mCompletedPasses.load( std::memory_order_acquire ); };
 	hooks.liveLimit = [this]( double& limit, bool& finished ) {
@@ -1277,11 +1277,7 @@ void SceneEditController::StopInteractive()
 				mEditor.EndComposite();
 				mGestureOpenedComposite = false;
 			}
-			if( mScrubOpenedComposite )
-			{
-				mEditor.EndComposite();
-				mScrubOpenedComposite = false;
-			}
+			if( mScrubOpenedComposite ) CloseScrubLocked_();
 			mPointerDown.store( false, std::memory_order_release );
 			mPointerGestureStale.store( false, std::memory_order_release );   // round-8: gesture over
 			mScrubInProgress.store( false, std::memory_order_release );
@@ -3173,6 +3169,19 @@ void SceneEditController::OnPointerUp( const Point2& px )
 
 bool SceneEditController::OnTimeScrubBegin()
 {
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	return TimeScrubBegin_( false );
+}
+
+void SceneEditController::CloseScrubLocked_()
+{
+	if( !mScrubWithoutHistory ) mEditor.EndComposite();
+	mScrubWithoutHistory = false;
+	mScrubOpenedComposite = false;
+}
+
+bool SceneEditController::TimeScrubBegin_( const bool withoutHistory )
+{
 	// Simulation M3c: a scrub that is not the playback clock's own (the user
 	// grabbing the timeline, or a shell's own play loop) stops playback
 	// first, closing its composite.  Before any lock: Pause waits for the
@@ -3187,12 +3196,10 @@ bool SceneEditController::OnTimeScrubBegin()
 		return false;
 	{
 		std::unique_lock<std::mutex> lk( mMutex );
-		if( mScrubOpenedComposite ) {
-			mEditor.EndComposite();
-			mScrubOpenedComposite = false;
-		}
+		if( mScrubOpenedComposite ) CloseScrubLocked_();
 		PreemptVariantForInteractionLocked_( mCurrentPane, lk );
-		mEditor.BeginComposite( "Scrub" );
+		if( !withoutHistory ) mEditor.BeginComposite( "Scrub" );
+		mScrubWithoutHistory = withoutHistory;
 		mScrubOpenedComposite = true;
 		mTimelineScrubWatchdogRecovered = false;
 		mLastEditTimeMs.store( NowMs(), std::memory_order_release );
@@ -3204,6 +3211,20 @@ bool SceneEditController::OnTimeScrubBegin()
 }
 
 bool SceneEditController::OnTimeScrub( Scalar t )
+{
+	return TimeScrubTo_( t, false );
+}
+
+bool SceneEditController::ApplySceneTimeLocked_( const double t, const bool withoutHistory )
+{
+	if( withoutHistory ) return mEditor.SetSceneTimeWithoutHistory( t );
+	SceneEdit edit;
+	edit.op = SceneEdit::SetSceneTime;
+	edit.s  = t;
+	return mEditor.Apply( edit );
+}
+
+bool SceneEditController::TimeScrubTo_( double t, const bool withoutHistory )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	// Simulation M3c: with a live simulation attached, time cannot pass its
@@ -3270,7 +3291,8 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 	bool reopenedScrub = false;
 	if( !mScrubOpenedComposite && mTimelineScrubWatchdogRecovered ) {
 		PreemptVariantForInteractionLocked_( mCurrentPane, lk );
-		mEditor.BeginComposite( "Scrub" );
+		if( !withoutHistory ) mEditor.BeginComposite( "Scrub" );
+		mScrubWithoutHistory = withoutHistory;
 		mScrubOpenedComposite = true;
 		mTimelineScrubWatchdogRecovered = false;
 		mVariantInteractionAdmissionPending = false;
@@ -3296,10 +3318,7 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 		if( !liveJob->RefreshTransformSources( liveTransformsChanged, transformError ) )
 			GlobalLog()->PrintEx( eLog_Error, "SceneEditController::OnTimeScrub: live transform source: %s", transformError.c_str() );
 	}
-	SceneEdit edit;
-	edit.op = SceneEdit::SetSceneTime;
-	edit.s  = t;
-	const bool ok = mEditor.Apply( edit );
+	const bool ok = ApplySceneTimeLocked_( t, withoutHistory );
 	if( ok && liveTransformsChanged && mJob.GetScene() ) mJob.GetScene()->SetSceneTimeForPreview( mEditor.LastSceneTime() );
 	if( ok ) {
 		// Simulation M3c: install each simulated mesh's frame for this time
@@ -3311,10 +3330,7 @@ bool SceneEditController::OnTimeScrub( Scalar t )
 			GlobalLog()->PrintEx( eLog_Error, "SceneEditController::OnTimeScrub: simulated mesh frame refused: %s",
 				installError.c_str() );
 	}
-	if( !ok && reopenedScrub ) {
-		mEditor.EndComposite();
-		mScrubOpenedComposite = false;
-	}
+	if( !ok && reopenedScrub ) CloseScrubLocked_();
 
 	// Inline the KickRender effect under the held lock — store
 	// editPending, then notify after dropping the lock.  Keeping
@@ -3353,10 +3369,7 @@ bool SceneEditController::OnTimeScrubEnd()
 	// must not under-flow the composite depth.
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
-		if( mScrubOpenedComposite ) {
-			mEditor.EndComposite();
-			mScrubOpenedComposite = false;
-		}
+		if( mScrubOpenedComposite ) CloseScrubLocked_();
 		mTimelineScrubWatchdogRecovered = false;
 	}
 	SetPreviewScaleIfUnpinned_( kPreviewScaleMin );
@@ -3889,6 +3902,7 @@ bool SceneEditController::RollbackTransaction()
 	mScrubInProgress.store( false, std::memory_order_release );
 	mGestureOpenedComposite = false;   // P1: a mid-gesture rollback also clears the open-composite flag
 	mScrubOpenedComposite   = false;   // P1: ...and the scrub-composite flag
+	mScrubWithoutHistory    = false;
 	mTimelineScrubWatchdogRecovered = false;
 	mVariantInteractionAdmissionPending = false;
 	mVariantInteractionAdmissionPane = 0;
@@ -8360,28 +8374,34 @@ std::string SceneEditController::SanitizeAgentLabelText( const std::string& text
 	return out;
 }
 
-void SceneEditController::RecordAgentActivity( AgentActivityEntry entry )
+void SceneEditController::RecordAgentActivity( AgentActivityEntry entry, const bool coalesce )
 {
 	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
-	entry.seq = mAgentActivityNextSeq++;
-	if( mAgentActivity.size() < kAgentActivityCapacity ) {
-		mAgentActivity.push_back( entry );
-	} else {
-		mAgentActivity[ mAgentActivityHead ] = entry;
-		mAgentActivityHead = ( mAgentActivityHead + 1 ) % kAgentActivityCapacity;
+	entry.seq = entry.group = mAgentActivityNextSeq++;
+	entry.count = 1;
+	if( coalesce ) {
+		// The label's LATEST entry, whatever other sessions recorded since: two clients seeking in turn
+		// are two entries, not a flood.
+		for( auto it = mAgentActivity.rbegin(); it != mAgentActivity.rend(); ++it ) {
+			if( it->label != entry.label ) continue;
+			if( it->verb == entry.verb ) {
+				entry.group = it->group;
+				entry.count = it->count + 1;
+				entry.summary += " (" + std::to_string( entry.count ) + " calls)";
+				mAgentActivity.erase( std::next( it ).base() );
+			}
+			break;
+		}
 	}
+	if( mAgentActivity.size() >= kAgentActivityCapacity ) mAgentActivity.pop_front();
+	mAgentActivity.push_back( entry );
 }
 
 std::vector<SceneEditController::AgentActivityEntry> SceneEditController::ListAgentActivity( std::uint64_t sinceSeq ) const
 {
 	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf; never mMutex
 	std::vector<AgentActivityEntry> out;
-	const std::size_t n = mAgentActivity.size();
-	const std::size_t start = ( n < kAgentActivityCapacity ) ? 0 : mAgentActivityHead;
-	for( std::size_t i = 0; i < n; ++i ) {
-		const AgentActivityEntry& e = mAgentActivity[ ( start + i ) % n ];
-		if( e.seq > sinceSeq ) out.push_back( e );
-	}
+	for( const AgentActivityEntry& e : mAgentActivity ) if( e.seq > sinceSeq ) out.push_back( e );
 	return out;
 }
 
@@ -12244,8 +12264,7 @@ void SceneEditController::RenderLoop()
 					NowMs() - mLastEditTimeMs.load( std::memory_order_acquire );
 				if( sinceEditMs > kScrubWatchdogMs )
 				{
-					mEditor.EndComposite();
-					mScrubOpenedComposite = false;
+					CloseScrubLocked_();
 					mTimelineScrubWatchdogRecovered = true;
 					SetPreviewScaleIfUnpinned_( kPreviewScaleMin );
 					mPolishState.store( static_cast<int>( PolishState::None ),
@@ -21552,13 +21571,41 @@ double SceneEditController::ClampToLiveFrames_( const double t ) const
 	return any && t > limit ? limit : t;
 }
 
-bool SceneEditController::ShowTimeNow_( const double t )	// PlaybackSeek
+bool SceneEditController::ShowTimeNow_( const double t, const bool withoutHistory )	// PlaybackSeek, HarnessSeek
 {
 	if( mPlayback->Playing() && mPlayback->Seek( t ) ) return true;
-	if( !OnTimeScrubBegin() ) return false;
-	const bool ok = OnTimeScrub( t );
+	if( !TimeScrubBegin_( withoutHistory ) ) return false;
+	const bool ok = TimeScrubTo_( t, withoutHistory );
 	OnTimeScrubEnd();
 	return ok;
+}
+
+std::unique_lock<std::mutex> SceneEditController::UserTakesPlayback_()
+{
+	// Every playback or live call of the window's own (its buttons, the timeline, the in-app agent)
+	// passes here first: a run a harness started is the user's from now on, and a harness start in
+	// progress is refused (the epoch).  The caller keeps the lock for what it does next.
+	std::unique_lock<std::mutex> controlLk( mPlaybackControlMutex );
+	mUserPlaybackEpoch.fetch_add( 1 );
+	SetHarnessRun_( std::string(), std::string() );
+	return controlLk;
+}
+
+void SceneEditController::SetHarnessRun_( const std::string& owner, const std::string& simulation )
+{
+	mHarnessOwner = owner;
+	mHarnessSimulation = simulation;
+	mHarnessHasRun.store( !owner.empty() );
+}
+
+bool SceneEditController::StartClock_( const double start, const double end, const double fps, const bool loop,
+	const double timeScale, std::string& error )
+{
+	double from = mEditor.LastSceneTime();
+	if( !( from >= start ) || from >= end - 0.5 / std::max( fps, 1e-3 ) ) from = start;
+	if( mPlayback->Play( start, end, from, fps, loop, error, timeScale ) ) return true;
+	GlobalLog()->PrintEx( eLog_Warning, "SceneEditController::PlaybackPlay: %s", error.c_str() );
+	return false;
 }
 
 bool SceneEditController::PlaybackPlayRange( const double start, const double end, const double fps, const bool loop,
@@ -21566,24 +21613,28 @@ bool SceneEditController::PlaybackPlayRange( const double start, const double en
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
-	double from = mEditor.LastSceneTime();
-	if( !( from >= start ) || from >= end - 0.5 / std::max( fps, 1e-3 ) ) from = start;
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	if( !mPlayback->Playing() ) mClockWithoutHistory.store( false );
 	std::string error;
-	if( !mPlayback->Play( start, end, from, fps, loop, error, timeScale ) ) {
-		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController::PlaybackPlay: %s", error.c_str() );
-		return false;
-	}
-	return true;
+	return StartClock_( start, end, fps, loop, timeScale, error );
 }
 
 bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 {
+	double start = 0, end = 0, timeScale = 1.0;
+	return PlaybackArguments_( start, end, fps, timeScale ) && PlaybackPlayRange( start, end, fps, loop, timeScale );
+}
+
+bool SceneEditController::PlaybackArguments_( double& start, double& end, double& fps, double& timeScale )
+{
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
-	double start = 0, end = 0;
 	unsigned int frames = 0;
 	bool simulationAssets = false;
 	{
+		// Re-checked under admission: no render can then claim the scene while this reads it.
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+		if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
 		std::lock_guard<std::mutex> lk( mMutex );
 		if( !TimelineRangeLocked_( start, end, frames ) ) return false;
 		// Simulation assets: a declared simulation (baked or not), or any
@@ -21597,7 +21648,7 @@ bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 		if( !declared.any ) mJob.DescribeTimeVaryingAssets( ranges, false );   // time maps only; no I/O
 		simulationAssets = declared.any || !ranges.empty();
 	}
-	double timeScale = 1.0;
+	timeScale = 1.0;
 	if( !( fps > 0 ) ) {
 		// M5c: the Play button's rule (see the header).  Simulation assets
 		// play in real time on the timeline grid; an ordinary animation
@@ -21605,11 +21656,12 @@ bool SceneEditController::PlaybackPlay( double fps, const bool loop )
 		fps = frames > 1 && end > start ? double( frames - 1 ) / ( end - start ) : 30.0;
 		if( !simulationAssets && LiveSimulationCount() == 0 ) timeScale = kFrameSteppingPlaybackFps / fps;
 	}
-	return PlaybackPlayRange( start, end, fps, loop, timeScale );
+	return true;
 }
 
 bool SceneEditController::PlaybackPause()
 {
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
 	mPlayback->Pause();
 	return true;
 }
@@ -21617,7 +21669,8 @@ bool SceneEditController::PlaybackPause()
 bool SceneEditController::PlaybackSeek( const double t )
 {
 	if( !std::isfinite( t ) ) return false;
-	return ShowTimeNow_( t );
+	const std::unique_lock<std::mutex> controlLk = UserTakesPlayback_();	// doc 93 P5
+	return ShowTimeNow_( t, false );
 }
 
 bool SceneEditController::GetPlaybackStatus( Implementation::PlaybackStatus& status ) const
@@ -21661,12 +21714,8 @@ bool SceneEditController::RebindParked_( Implementation::LiveSimulation& live,
 		// Move scene time with the frame in the same park, so no pass renders
 		// the new source at a time it has not published (a restart starts
 		// over at its first frame; an attach cannot show past its latest).
-		if( installTime != mEditor.LastSceneTime() ) {
-			SceneEdit edit;
-			edit.op = SceneEdit::SetSceneTime;
-			edit.s  = installTime;
-			if( mEditor.Apply( edit ) ) InvalidateAllSceneCameraNamedPanesLocked_();
-		}
+		if( installTime != mEditor.LastSceneTime() &&
+			ApplySceneTimeLocked_( installTime, live.TimeWithoutHistory() ) ) InvalidateAllSceneCameraNamedPanesLocked_();
 		unsigned int meshes = 0;
 		std::string installError;
 		if( !Implementation::InstallSimulatedMeshesAtTime( mJob, mEditor.LastSceneTime(), meshes, installError ) )
@@ -21704,10 +21753,10 @@ bool SceneEditController::DriveTransformsParked_( Implementation::LiveSimulation
 	if( std::isfinite( installTime ) && installTime != mEditor.LastSceneTime() ) {
 		// Move scene time with the frame in the same park (an attach cannot
 		// show past its latest frame; a restart starts over at its first).
-		SceneEdit edit;
-		edit.op = SceneEdit::SetSceneTime;
-		edit.s  = installTime;
-		if( mEditor.Apply( edit ) ) { InvalidateAllSceneCameraNamedPanesLocked_(); changed = false; }
+		if( ApplySceneTimeLocked_( installTime, live.TimeWithoutHistory() ) ) {
+			InvalidateAllSceneCameraNamedPanesLocked_();
+			changed = false;
+		}
 	}
 	const IScene* scene = mJob.GetScene();
 	if( changed && scene ) scene->SetSceneTimeForPreview( mEditor.LastSceneTime() );
@@ -21728,6 +21777,7 @@ bool SceneEditController::LiveSimulationAttach( const std::string& geometry, con
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	UserTakesPlayback_().unlock();	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
@@ -21751,6 +21801,18 @@ bool SceneEditController::LiveSimulationAttach( const std::string& geometry, con
 	return AttachPrepared_( std::move( live ), error );
 }
 
+bool SceneEditController::AttachLiveLocked_( std::unique_ptr<Implementation::LiveSimulation>& live, std::string& error )
+{
+	double latest = 0;
+	bool finished = false;
+	live->Latest( latest, finished );
+	std::unique_ptr<Simulation::MeshCacheSource> source = live->TakeBindSource();
+	if( !RebindParked_( *live, source, std::min( static_cast<double>( mEditor.LastSceneTime() ), latest ), false, error ) ) return false;
+	live->KeepOriginalSource( std::move( source ) );
+	mLiveSims.push_back( std::move( live ) );
+	return true;
+}
+
 // Caller holds mLiveOpMutex.
 bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveSimulation> live, std::string& error )
 {
@@ -21761,10 +21823,7 @@ bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveS
 	const double now = mEditor.LastSceneTime();
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
-		std::unique_ptr<Simulation::MeshCacheSource> source = live->TakeBindSource();
-		if( !RebindParked_( *live, source, std::min( now, latest ), false, error ) ) return false;
-		live->KeepOriginalSource( std::move( source ) );
-		mLiveSims.push_back( std::move( live ) );
+		if( !AttachLiveLocked_( live, error ) ) return false;
 		if( mPlayback->Playing() ) {
 			std::string playError;
 			if( !mLiveSims.back()->Play( playError ) )
@@ -21789,6 +21848,8 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 	std::shared_ptr<const Simulation::ISceneInputs> inputs;
 	Simulation::MeshSourceOptions options;
 	Implementation::SimulatedMeshGeometry* mesh = nullptr;
+	Implementation::BoundMeshTopology bound;
+	bool hasBound = false;
 	bool transform = false;
 	{
 		std::lock_guard<std::mutex> lk( mMutex );
@@ -21858,6 +21919,11 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 			identities += input + "=" + hash + ";";
 		}
 		fingerprint = RISECBOR64::SHA256Hex( parameters ) + "|" + identities;
+		if( mesh && mesh->HasSource() ) {
+			bound.vertices = mesh->Source().VertexCount();
+			bound.indices = mesh->Source().Indices();
+			hasBound = true;
+		}
 		if( mesh ) mesh->addref();
 	}
 	if( transform ) {
@@ -21866,7 +21932,7 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 		return live != nullptr;
 	}
 	live = Implementation::LiveSimulation::CreateForSimulation( simulation, geometryName, *mesh, solverId, parameters,
-		inputs, options, fingerprint, error );
+		inputs, options, hasBound ? &bound : nullptr, fingerprint, error );
 	mesh->release();
 	return live != nullptr;
 }
@@ -21876,6 +21942,7 @@ bool SceneEditController::LiveSimulationAttachSimulation( const std::string& sim
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	UserTakesPlayback_().unlock();	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	{
 		std::lock_guard<std::mutex> liveLk( mLiveMutex );
@@ -21906,6 +21973,11 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 	}
 	bool ok = true;
 	for( const std::string& simulation : simulations ) {
+		{
+			// Doc 93 P5: a harness's run that is about to be ended (revoke, scene switch) is not restarted.
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			if( mHarnessSuspended.load() && !mHarnessOwner.empty() && mHarnessSimulation == simulation ) continue;
+		}
 		std::unique_ptr<Implementation::LiveSimulation> fresh;
 		std::string why;
 		const bool prepared = PrepareSceneLive_( simulation, fresh, why );
@@ -21922,11 +21994,25 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 			const bool sameConsumer = prepared && old.IsTransform() == fresh->IsTransform() &&
 				( old.IsTransform() ? old.GeometryName() == fresh->GeometryName() : &old.Geometry() == &fresh->Geometry() );
 			if( sameConsumer && old.Fingerprint() == fresh->Fingerprint() ) continue;
+			bool orphaned = false;
+			if( !old.IsTransform() ) {
+				// Read under the scene lock: an edit on another thread replaces the managers.
+				std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+				if( prepared && mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+					ok = false;
+					error = "live simulation `" + simulation + "` did not restart: a production or agent render owns the scene";
+					continue;
+				}
+				std::lock_guard<std::mutex> lk( mMutex );
+				IGeometryManager* geometries = mJob.GetGeometries();
+				orphaned = !geometries || geometries->GetItem( old.GeometryName().c_str() ) != &old.Geometry();
+			}
 			old.Pause();
 			std::string ignored;
-			old.WaitIdle( ignored );
-			IGeometryManager* geometries = mJob.GetGeometries();
-			const bool orphaned = !old.IsTransform() && ( !geometries || geometries->GetItem( old.GeometryName().c_str() ) != &old.Geometry() );
+			// A harness's run (doc 93 P5) does not wait for its solver's step here, so a Revoke that waits
+			// for the edit does not either; the step ends with the retired run, below.
+			if( !old.TimeWithoutHistory() || RetiringRuns_() >= 2 ) old.WaitIdle( ignored );
+			if( fresh ) fresh->SetTimeWithoutHistory( old.TimeWithoutHistory() );
 			if( !prepared ) {
 				// The simulation or its consumer is gone, or no longer configures: stop it.
 				if( !orphaned ) {
@@ -21963,6 +22049,7 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 						simulation.c_str(), playError.c_str() );
 			}
 		}
+		if( retired && retired->TimeWithoutHistory() ) RetireLive_( std::move( retired ) );
 		retired.reset();	// joins the old solver
 		if( prepared && playing ) mPlayback->Seek( first );
 	}
@@ -22144,6 +22231,7 @@ bool SceneEditController::LiveSimulationDetachSimulation( const std::string& sim
 
 bool SceneEditController::LiveSimulationDetach( const std::string& geometry, std::string& error )
 {
+	UserTakesPlayback_().unlock();	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	std::unique_ptr<Implementation::LiveSimulation> live;
 	std::unique_ptr<Simulation::MeshCacheSource> source;
@@ -22174,6 +22262,7 @@ bool SceneEditController::RestartLive_( const std::string& geometry, const std::
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production or agent render owns the scene" );
+	UserTakesPlayback_().unlock();	// doc 93 P5
 	std::lock_guard<std::mutex> opLk( mLiveOpMutex );
 	Implementation::LiveSimulation* live = nullptr;
 	{
@@ -22257,8 +22346,334 @@ unsigned int SceneEditController::LiveSimulationCount() const
 	return static_cast<unsigned int>( mLiveSims.size() );
 }
 
+// ---------------------------------------------------------------------------
+// Doc 93 P5: playback an external harness drives.  See the header for who owns
+// what and which thread waits for what.
+// ---------------------------------------------------------------------------
+
+//! A run being configured, off every caller's thread.
+struct SceneEditController::HarnessBuild_
+{
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool done = false, ok = false;
+	bool abandoned = false;		//!< nobody waits any more: the run dies on its own thread
+	std::string error;
+	std::unique_ptr<Implementation::LiveSimulation> live;
+};
+
+//! One EndHarnessPlayback in progress.
+struct SceneEditController::HarnessEnd_
+{
+	std::mutex mutex;
+	std::condition_variable cv;
+	bool attempted = false;		//!< the first attempt is over (the clock is stopped either way)
+	bool ended = false;
+};
+
+namespace
+{
+	constexpr int kHarnessLockWaitMs  = 2000;	//!< mLiveMutex: a scrub's park, or the user's own live call
+	constexpr int kHarnessBuildWaitMs = 20000;	//!< configuring a solver; past it the run is too heavy to play live
+	const char* const kHarnessRenderBusy = "a production or agent render owns the scene; retry when it ends";
+	const char* const kHarnessClosing = "harness access is being changed, or the scene is closing";
+
+	bool FutureReady( const std::future<void>& f )
+	{
+		return !f.valid() || f.wait_for( std::chrono::seconds( 0 ) ) == std::future_status::ready;
+	}
+}
+
+bool SceneEditController::LockLiveBounded_( std::unique_lock<std::mutex>& liveLk )
+{
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kHarnessLockWaitMs );
+	while( !liveLk.try_lock() ) {
+		if( std::chrono::steady_clock::now() >= deadline ) return false;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+	}
+	return true;
+}
+
+void SceneEditController::RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live )
+{
+	// Its destructor waits for the solver to leave its step; nothing in the scene refers to it any more.
+	std::lock_guard<std::mutex> lk( mRetiredMutex );
+	mRetired.push_back( std::async( std::launch::async, []( std::unique_ptr<Implementation::LiveSimulation> run ) {
+		run.reset();
+	}, std::move( live ) ) );
+}
+
+std::size_t SceneEditController::RetiringRuns_()
+{
+	std::lock_guard<std::mutex> lk( mRetiredMutex );
+	mRetired.erase( std::remove_if( mRetired.begin(), mRetired.end(), FutureReady ), mRetired.end() );
+	return mRetired.size();
+}
+
+// Caller holds mPlaybackControlMutex, so what this allows stays allowed until the caller is done.
+bool SceneEditController::HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r )
+{
+	const auto refuse = [&]( const bool retriable, const std::string& message ) {
+		r.ok = false;
+		r.retriable = retriable;
+		r.message = message;
+		return false;
+	};
+	if( who.empty() ) return refuse( false, "this session has no label" );
+	if( mHarnessShutdown.load() || mHarnessSuspended.load() ) return refuse( true, kHarnessClosing );
+	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
+		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return refuse( true, kHarnessRenderBusy );
+	if( mHarnessOwner == who ) return true;
+	if( !mHarnessOwner.empty() )
+		return refuse( true, "another harness session's live run (`" + mHarnessSimulation + "`) is in the viewport" );
+	if( mPlayback->Playing() )
+		return refuse( true, "the user is playing the timeline (or took a live run over): only they can stop or move it" );
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
+		if( !mLiveSims.empty() )
+			return refuse( true, "the user has `" + ( mLiveSims.front()->SimulationName().empty() ?
+				mLiveSims.front()->GeometryName() : mLiveSims.front()->SimulationName() ) +
+				"` running live (they started it, or took it over): only they can stop or move it" );
+	}
+	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return refuse( true, kHarnessRenderBusy );
+	std::lock_guard<std::mutex> lk( mMutex );
+	if( mScrubOpenedComposite && !mScrubWithoutHistory ) return refuse( true, "the user is scrubbing the timeline" );
+	return true;
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart( const std::string& who,
+	const std::string& simulation, double fps )
+{
+	HarnessPlaybackResult r;
+	const auto refuse = [&]( const bool retriable, const std::string& message ) {
+		r.ok = r.playing = false;
+		r.retriable = retriable;
+		r.message = message;
+		return r;
+	};
+	if( !std::isfinite( fps ) || fps > 1000.0 ) return refuse( false, "`fps` must be at most 1000" );
+	const std::string tookOver = "the user used the playback controls meanwhile; nothing was started";
+	const std::shared_ptr<HarnessBuild_> build = std::make_shared<HarnessBuild_>();
+	std::uint64_t epoch = 0;
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( !HarnessMayDrive_( who, r ) ) return r;
+		if( !mHarnessOwner.empty() )
+			return refuse( false, "`" + mHarnessSimulation + "` already runs live, and one live run is the limit: sim_live_stop it first" );
+		if( !FutureReady( mHarnessBuild ) || RetiringRuns_() > 0 )
+			return refuse( true, "the previous live run's solver is still finishing; retry shortly" );
+		epoch = mUserPlaybackEpoch.load();
+		mHarnessBuild = std::async( std::launch::async, [this, build, simulation]() {
+			std::unique_ptr<Implementation::LiveSimulation> live;
+			std::string error;
+			bool ok = false;
+			try { ok = PrepareSceneLive_( simulation, live, error ); }
+			catch( const std::exception& e ) { error = e.what(); }
+			{
+				std::lock_guard<std::mutex> lk( build->mutex );
+				build->ok = ok && live;
+				build->error = error;
+				if( !build->abandoned ) build->live = std::move( live );
+				build->done = true;
+			}
+			build->cv.notify_all();
+		} );
+	}
+	std::unique_ptr<Implementation::LiveSimulation> live;
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kHarnessBuildWaitMs );
+		std::unique_lock<std::mutex> lk( build->mutex );
+		while( !build->done ) {
+			const char* why = mHarnessSuspended.load() || mHarnessShutdown.load() ? kHarnessClosing :
+				mUserPlaybackEpoch.load() != epoch ? tookOver.c_str() :
+				std::chrono::steady_clock::now() >= deadline ?
+					"the solver took more than 20 s to set up: too heavy to play live, bake it with sim_bake" : nullptr;
+			if( why ) {
+				build->abandoned = true;
+				return refuse( true, why );
+			}
+			build->cv.wait_for( lk, std::chrono::milliseconds( 10 ) );
+		}
+		if( !build->ok ) return refuse( false, build->error.empty() ? "the live run could not be set up" : build->error );
+		live = std::move( build->live );
+	}
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( mUserPlaybackEpoch.load() != epoch ) return refuse( true, tookOver );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	std::string error;
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
+		live->SetTimeWithoutHistory( true );
+		if( !AttachLiveLocked_( live, error ) ) return refuse( true, error );
+		SetHarnessRun_( who, simulation );
+	}
+	mClockWithoutHistory.store( true );
+	double start = 0, end = 0, timeScale = 1.0;
+	if( !PlaybackArguments_( start, end, fps, timeScale ) ) error = kHarnessRenderBusy;
+	else if( StartClock_( start, end, fps, /*loop=*/false, timeScale, error ) ) {
+		r = HarnessPlaybackResult();
+		r.ok = r.playing = true;
+		r.time = mEditor.LastSceneTime();
+		return r;
+	}
+	// Not left attached and still: a started run either plays or is gone (or, behind a render that began
+	// this instant, is still this session's, and ends with it).
+	std::string ignored;
+	bool renderOwnsScene = false;
+	EndHarnessRunLocked_( ignored, renderOwnsScene );
+	return refuse( true, error.empty() ? std::string( "playback did not start" ) : error );
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStop( const std::string& who, const std::string& simulation )
+{
+	HarnessPlaybackResult r;
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	if( mHarnessOwner != who || mHarnessSimulation != simulation ) {
+		r.message = "`" + simulation + "` does not run live";
+		if( mHarnessOwner == who ) r.message += "; `" + mHarnessSimulation + "` does";
+		return r;
+	}
+	bool renderOwnsScene = false;
+	r.ok = EndHarnessRunLocked_( r.message, renderOwnsScene );
+	r.retriable = !r.ok;
+	r.time = mEditor.LastSceneTime();
+	return r;
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessSeek( const std::string& who, double t )
+{
+	HarnessPlaybackResult r;
+	if( !std::isfinite( t ) ) { r.message = "`time` must be finite"; return r; }
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	if( !HarnessMayDrive_( who, r ) ) return r;
+	{
+		// Within the timeline: the window's playhead has no place outside it.
+		double start = 0, end = 0, fps = 0, timeScale = 1.0;
+		if( !PlaybackArguments_( start, end, fps, timeScale ) ) { r.retriable = true; r.message = kHarnessRenderBusy; return r; }
+		if( end > start ) t = std::min( std::max( t, start ), end );
+	}
+	r.ok = ShowTimeNow_( t, true );
+	r.playing = r.ok && mPlayback->Playing();
+	r.time = r.playing ? t : static_cast<double>( mEditor.LastSceneTime() );
+	if( !r.ok ) { r.retriable = true; r.message = kHarnessRenderBusy; }
+	return r;
+}
+
+// Caller holds mPlaybackControlMutex and mHarnessOwner is set.  Stops the clock, then detaches the run
+// without waiting for its solver.  False: still attached (and still the harness's) -- a render owns the
+// scene (`renderOwnsScene`), or the viewport did not come free.
+bool SceneEditController::EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene )
+{
+	renderOwnsScene = false;
+	mPlayback->Pause();		// before mLiveMutex: it waits for the clock's frame in flight, which takes it
+	std::unique_ptr<Implementation::LiveSimulation> run;
+	std::unique_ptr<Simulation::MeshCacheSource> source;
+	{
+		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+		if( !LockLiveBounded_( liveLk ) ) return LiveFail( error, "the viewport is busy; retry" );
+		const auto it = std::find_if( mLiveSims.begin(), mLiveSims.end(),
+			[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->SimulationName() == mHarnessSimulation; } );
+		if( it != mLiveSims.end() ) {	// else an edit already ended it (LiveSimulationResync)
+			( *it )->Pause();
+			// Held through the rebind: no render can claim the scene between the check and the park.
+			std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+			if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
+				mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+				renderOwnsScene = true;
+				return LiveFail( error, kHarnessRenderBusy );
+			}
+			source = ( *it )->TakeOriginalSource();
+			if( !RebindParked_( **it, source, mEditor.LastSceneTime(), true, error ) ) {
+				( *it )->KeepOriginalSource( std::move( source ) );
+				return false;
+			}
+			run = std::move( *it );
+			mLiveSims.erase( it );
+		}
+	}
+	SetHarnessRun_( std::string(), std::string() );
+	source.reset();
+	if( run ) RetireLive_( std::move( run ) );
+	// The run's range may have gone with it (a simulation that was never baked): bring the playhead back
+	// into the timeline, or the window would scrub it there itself, as an undo step of the user's.
+	double start = 0, end = 0, fps = 0, timeScale = 1.0;
+	const double now = mEditor.LastSceneTime();
+	if( PlaybackArguments_( start, end, fps, timeScale ) && end > start && ( now < start || now > end ) )
+		ShowTimeNow_( std::min( std::max( now, start ), end ), true );
+	return true;
+}
+
+bool SceneEditController::EndHarnessPlayback( const std::string& who, const unsigned int waitMs )
+{
+	{
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( who.empty() || mHarnessOwner != who ) return true;
+	}
+	std::shared_ptr<HarnessEnd_> end;
+	{
+		std::lock_guard<std::mutex> lk( mHarnessEndMutex );
+		if( mHarnessShutdown.load() ) return true;	// ShutdownSimulation_ ends it
+		bool fresh = !mHarnessEnd || FutureReady( mHarnessEnding );
+		if( !fresh ) {
+			// One that has ended its run, its thread not quite gone: this run is another.
+			std::lock_guard<std::mutex> stateLk( mHarnessEnd->mutex );
+			fresh = mHarnessEnd->ended;
+		}
+		if( fresh ) {
+			mHarnessEnd = std::make_shared<HarnessEnd_>();
+			mHarnessEnding = std::async( std::launch::async, [this, who]( std::shared_ptr<HarnessEnd_> state ) {
+				for( bool ended = false; !ended && !mHarnessShutdown.load(); ) {
+					{
+						std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+						std::string ignored;
+						bool renderOwnsScene = false;
+						// Not `who`'s any more: ended, or the user took it over.
+						ended = mHarnessOwner != who || EndHarnessRunLocked_( ignored, renderOwnsScene );
+					}
+					{
+						std::lock_guard<std::mutex> stateLk( state->mutex );
+						state->attempted = true;
+						state->ended = ended;
+					}
+					state->cv.notify_all();
+					if( !ended ) std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+				}
+			}, mHarnessEnd );
+		}
+		end = mHarnessEnd;
+	}
+	std::unique_lock<std::mutex> stateLk( end->mutex );
+	end->cv.wait_for( stateLk, std::chrono::milliseconds( waitMs ), [&]{ return end->attempted; } );
+	return end->ended;
+}
+
+std::string SceneEditController::HarnessPlaybackOwner() const
+{
+	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+	return mHarnessOwner;
+}
+
 void SceneEditController::ShutdownSimulation_()
 {
+	// Doc 93 P5 first: a harness's run being configured or ended, on threads that use this controller.
+	mHarnessShutdown.store( true );
+	{
+		std::lock_guard<std::mutex> lk( mHarnessEndMutex );
+		if( mHarnessEnding.valid() ) mHarnessEnding.wait();
+	}
+	{
+		std::future<void> build;
+		{
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			build = std::move( mHarnessBuild );
+			SetHarnessRun_( std::string(), std::string() );
+		}
+		if( build.valid() ) build.wait();
+	}
 	// The clock first (its frame in flight finishes; its composite closes),
 	// then every live run: solver paused and joined, baked cache rebound
 	// under the park, host destroyed.  Nothing reads a publication after it.
@@ -22282,4 +22697,10 @@ void SceneEditController::ShutdownSimulation_()
 		source.reset();
 		live.reset();
 	}
+	{
+		std::lock_guard<std::mutex> lk( mRetiredMutex );
+		for( auto& f : mRetired ) if( f.valid() ) f.wait();
+		mRetired.clear();
+	}
+	mHarnessShutdown.store( false );	// Start after Stop works as before
 }

@@ -73,6 +73,14 @@ namespace RISE
 		//! its previous frame kept.
 		bool InstallSimulatedMeshesAtTime( IJobPriv& job, double t, unsigned int& meshes, std::string& error );
 
+		//! The topology a consumer mesh is bound to, copied under the scene lock: a live run is built off
+		//! it, while another thread may rebind the mesh's source (a bake that advanced).
+		struct BoundMeshTopology
+		{
+			std::uint32_t				vertices = 0;
+			std::vector<std::uint32_t>	indices;
+		};
+
 		class LiveSimulation
 		{
 		public:
@@ -90,7 +98,8 @@ namespace RISE
 			//! (its solver and parameters as declared, its scene inputs captured
 			//! detached from the scene by the caller), bound to the consumer
 			//! `geometry`, which may have no source yet (its producer was never
-			//! baked): then the run's first frame gives it its topology.
+			//! baked): then the run's first frame gives it its topology.  `bound` is
+			//! the topology it has now (null: no source).
 			//! `options` is the consumer's binding.  `fingerprint` identifies the
 			//! configuration (parameters and input identities), so the controller
 			//! can tell when a scene edit changed it.
@@ -98,7 +107,7 @@ namespace RISE
 				const std::string& simulation, const std::string& geometryName, SimulatedMeshGeometry& geometry,
 				const std::string& solverId, const std::vector<unsigned char>& parameters,
 				std::shared_ptr<const Simulation::ISceneInputs> inputs, const Simulation::MeshSourceOptions& options,
-				const std::string& fingerprint, std::string& error );
+				const BoundMeshTopology* bound, const std::string& fingerprint, std::string& error );
 			//! A live run of a scene simulation that publishes transforms (a
 			//! transform.v1 output, e.g. rigid.bodies) and has no mesh: it drives
 			//! the transform_source objects that follow its bodies
@@ -123,6 +132,12 @@ namespace RISE
 			//! The scene simulation this run plays (empty for an API attach).
 			const std::string& SimulationName() const { return m_simulation; }
 			const std::string& Fingerprint() const { return m_fingerprint; }
+
+			//! Doc 93 P5: an external harness started this run, so binding it and
+			//! following it moves scene time without undo records.  Set before the
+			//! run is attached; carried over when an edit restarts it.
+			void SetTimeWithoutHistory( bool on ) { m_timeWithoutHistory = on; }
+			bool TimeWithoutHistory() const { return m_timeWithoutHistory; }
 
 			const std::string& GeometryName() const { return m_name; }
 			SimulatedMeshGeometry& Geometry() const { return *m_geometry; }
@@ -160,7 +175,7 @@ namespace RISE
 			static bool StartTransformRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
 				const std::filesystem::path* record, Run& run, std::string& error );
 			static bool StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
-				const Simulation::MeshSourceOptions& options, const Simulation::MeshCacheSource* topology,
+				const Simulation::MeshSourceOptions& options, const BoundMeshTopology* topology,
 				const std::filesystem::path* record, Run& run, std::string& error );
 
 			std::string						m_name, m_solverId;
@@ -178,6 +193,7 @@ namespace RISE
 			// A transform run: the publication a Job follows across restarts.
 			struct Hub;
 			bool							m_transform = false;
+			bool							m_timeWithoutHistory = false;
 			std::shared_ptr<Hub>			m_hub;
 		};
 
