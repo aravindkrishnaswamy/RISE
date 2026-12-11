@@ -132,6 +132,10 @@ double SubstanceRecord::TemperatureFromEnthalpy(double h,double& fraction) const
   for(unsigned i=0;i<64;++i){const double mid=lo+(hi-lo)*0.5;if(CondensedEnthalpy(mid)<h)lo=mid;else hi=mid;}
   return lo+(hi-lo)*0.5;
  }
+ // Select the plateau in enthalpy space before inversion. Recomputing T
+ // from h_l(Tsat) can land one ULP below Tsat; in pure vapor that tiny
+ // pressure undershoot becomes a finite condensation Spalding number.
+ if(h>=LiquidEnthalpy(boilingTemperature))return boilingTemperature;
  if(phase==SubstancePhase::MeltableSolid) {
   const double liquid=LiquidEnthalpy(meltingTemperature),solid=liquid-fusionHeat;
   if(h<=solid){fraction=0;return std::max(minimumTemperature,meltingTemperature+(h-solid)/solidCp);}

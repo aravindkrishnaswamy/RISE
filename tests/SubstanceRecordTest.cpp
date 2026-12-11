@@ -14,6 +14,8 @@ int main() {
   Check(s.Validate(error),"built-in thermodynamic record validates");
   if(s.hasVaporPhase) {
    Check(s.VaporEnthalpy(300)==0,"vapor reference enthalpy is exactly zero");
+   double boilingFraction=0;
+   Check(s.TemperatureFromEnthalpy(s.LiquidEnthalpy(s.boilingTemperature),boilingFraction)==s.boilingTemperature&&boilingFraction==1,"boiling enthalpy selects the exact saturation endpoint");
    Check(Near(s.SaturationPressure(s.boilingTemperature),s.referencePressure),"saturation pressure equals boiling anchor");
    for(double t:{200.0,231.02,273.15,299.0,300.0,373.15,1000.0,5000.0}) {
     Check(std::isfinite(s.VaporEnthalpy(t)) && s.VaporCp(t)>0,"vapor cp and enthalpy cover full parcel domain");
