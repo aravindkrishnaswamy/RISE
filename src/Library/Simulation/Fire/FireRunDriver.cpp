@@ -40,19 +40,6 @@
 using namespace RISE;
 using namespace RISE::Implementation;
 
-namespace
-{
-	// setenv/unsetenv are POSIX; MSVC has _putenv_s (an empty value removes the variable).
-	bool SetProcessEnvironment(const char* name,const char* value)
-	{
-#if defined(_WIN32)
-		return _putenv_s(name,value?value:"")==0;
-#else
-		return value ? ::setenv(name,value,1)==0 : ::unsetenv(name)==0;
-#endif
-	}
-}
-
 namespace RISE
 {
 	namespace FireRun
@@ -698,6 +685,7 @@ namespace RISE
 		eos.sourceDelta=source.SourceDelta();eos.producingStage=RISE::FireProductionScalarEOSStage::QStar;
 		eos.producerPrecision=FireStateProducerPrecision::Binary32;
 		eos.caseRecordEnvelope=caseRecordEnvelope;eos.candidateTimeStepS=ordinary.force.timeStepS;
+		owner.runConfig=ordinary.runConfig;
 		owner.lineage.frozenSource=source;
 		owner.beginningMomentumKGPerM2S=ordinary.force.beginningMomentumKGPerM2S;
 		owner.ambientDensityKGPerM3=ordinary.force.ambientDensityKGPerM3;
@@ -1366,23 +1354,19 @@ namespace RISE
 	// RISE_FIRE_FAST_CONSERVATION_EVERY=<n> (default 1; 0 disables) sets the check cadence in
 	// accepted steps; one FAST_CONSERVATION line is logged every 10 checks (RISE_FIRE_FAST_CONSERVATION_LOG_EVERY)
 	// and on any failure.
-	unsigned int FastModeConservationEvery()
+	unsigned int FastModeConservationEvery(const FireRunConfig& config)
 	{
-		static const unsigned int every=[](){const char* value=std::getenv("RISE_FIRE_FAST_CONSERVATION_EVERY");
-			if(!value||!*value)return 1u;char* end=nullptr;const unsigned long parsed=std::strtoul(value,&end,10);
-			return end&&!*end&&parsed<=100000u?static_cast<unsigned int>(parsed):1u;}();
-		return every;
+		const char* value=config.Get(FireRunSetting::FastConservationEvery);
+		if(!value||!*value)return 1u;char* end=nullptr;const unsigned long parsed=std::strtoul(value,&end,10);
+		return end&&!*end&&parsed<=100000u?static_cast<unsigned int>(parsed):1u;
 	}
-	std::uint64_t& FastModeConservationCheckCount()
+	bool FastModeConservationDue(const FireRunConfig& config,const std::uint64_t acceptedSteps)
 	{
-		static std::uint64_t checks=0u;return checks;
+		const unsigned int every=FastModeConservationEvery(config);
+		return RISE::FireSim::FireFastMode(config)&&every!=0u&&(acceptedSteps+1u)%every==0u;
 	}
-	bool FastModeConservationDue(const std::uint64_t acceptedSteps)
-	{
-		return RISE::FireSim::FireFastMode()&&FastModeConservationEvery()!=0u&&
-			(acceptedSteps+1u)%FastModeConservationEvery()==0u;
-	}
-	bool FastModeConservationCheck(const FireProductionProjectedHeunMetalOwnerRequest& request,
+	bool FastModeConservationCheck(const FireRunConfig& config,FireRunState& state,
+		const FireProductionProjectedHeunMetalOwnerRequest& request,
 		FireProductionProjectedHeunMetalOwnerResult& owner,const std::uint64_t stepIndex,
 		const std::vector<double>& sourcePattern,std::string& error)
 	{
@@ -1426,8 +1410,8 @@ namespace RISE
 		constexpr double tolerance=1.0e-5;
 		const bool passed=massRelative<=tolerance&&energyRelative<=tolerance&&speciesRelative<=tolerance&&
 			worstElement<=tolerance&&std::isfinite(massRelative+energyRelative+speciesRelative+worstElement);
-		const std::uint64_t checks=++FastModeConservationCheckCount();
-		static const std::uint64_t logEvery=[](){const char* value=std::getenv("RISE_FIRE_FAST_CONSERVATION_LOG_EVERY");
+		const std::uint64_t checks=++state.fastModeConservationChecks;
+		const std::uint64_t logEvery=[&config](){const char* value=config.Get(FireRunSetting::FastConservationLogEvery);
 			const unsigned long parsed=value?std::strtoul(value,nullptr,10):10u;return parsed>0u?parsed:10u;}();
 		if(!passed||checks%logEvery==1u%logEvery)std::fprintf(stderr,"FAST_CONSERVATION step=%llu time=%.9f dt=%.9g mass_rel=%.3e "
 			"species_max_rel=%.3e (species %u) C_rel=%.3e H_rel=%.3e O_rel=%.3e N_rel=%.3e energy_rel=%.3e "
@@ -1631,17 +1615,20 @@ namespace RISE
 
 
 
-	// r275 opt-in: RISE_FIRE_WORKERS=<n> (1 <= n <= hardware threads) replaces the eight CPU
+	// r275 opt-in: the Workers setting (RISE_FIRE_WORKERS=<n>, n >= 1) replaces the eight CPU
 	// workers of the temporal capstone and the r273 A/B drivers. Every worker-parallel reduction
 	// is fixed-order (r61/r112), so the state is unchanged; only workerCountHistory records n.
-	// Unset or invalid keeps the default.
-	unsigned int FireRunWorkerCount(const unsigned int defaultWorkers)
+	// A count above the host's hardware threads is clamped to them, as FireSolver::Configure
+	// clamps the scene parameter. Unset or not a positive integer keeps the default: this is
+	// a tool's free-text setting, which Configure validates before it ever reaches here.
+	unsigned int FireRunWorkerCount(const FireRunConfig& config,const unsigned int defaultWorkers)
 	{
-		const char* option=std::getenv("RISE_FIRE_WORKERS");
+		const char* option=config.Get(FireRunSetting::Workers);
 		if(!option)return defaultWorkers;
+		if(*option<'0'||*option>'9')return defaultWorkers;
 		char* end=nullptr;const unsigned long value=std::strtoul(option,&end,10);
-		return end!=option&&*end=='\0'&&value>=1ul&&value<=FireWorkerCapacity()?
-			static_cast<unsigned int>(value):defaultWorkers;
+		if(end==option||*end!='\0'||value<1ul)return defaultWorkers;
+		return static_cast<unsigned int>(std::min<unsigned long>(value,FireWorkerCapacity()));
 	}
 
 	// r275 opt-in, UNCERTIFIED: RISE_FIRE_SOURCE_STEP_CAP_S=<s> (s > 0, "inf" allowed) replaces the
@@ -1650,9 +1637,9 @@ namespace RISE
 	// not a formula and does not re-derive for another grid. The selector (CFL, buoyancy,
 	// diffusion, 1.1x growth), the per-step gates and the halving retries stay in force.
 	// Unset or invalid keeps the certified ceiling, so the default path is unchanged.
-	double FireProductionSourceStepCapS(const double certifiedCapS)
+	double FireProductionSourceStepCapS(const FireRunConfig& config,const double certifiedCapS)
 	{
-		static const double option=[](){const char* text=std::getenv("RISE_FIRE_SOURCE_STEP_CAP_S");
+		const double option=[&config](){const char* text=config.Get(FireRunSetting::SourceStepCapS);
 			if(!text)return 0.0;char* end=nullptr;const double value=std::strtod(text,&end);
 			return end!=text&&*end=='\0'&&!std::isnan(value)&&value>0.0?value:0.0;}();
 		return option>0.0?option:certifiedCapS;
@@ -1672,6 +1659,14 @@ namespace RISE
 		const FireRunPersistenceOptions& persistence )
 	{
 		const bool injectSolverFailure=persistence.Test().injectSolverFailure;
+		// The run's settings and mutable state (FireRunConfig.h, FireRunState); no
+		// process environment and no process-wide state.
+		const FireRunConfig& runConfig=persistence.config;
+		FireRunState localRunState;
+		FireRunState& runState=persistence.runState?*persistence.runState:localRunState;
+		if(minimumStepCount>0u)FireSim::ReportFireFastMode(runConfig);
+		const bool inertPlume=FireCase::InertPlumeSelected(runConfig);
+		const bool fdsMixingTime=FireFDSMixingTimeSelected(runConfig);
 		SolverFrameValues values;
 		if((persistence.Test().r246MemoryAdmissionRED||persistence.Test().r246DeviceAdmissionRED)&&!persistence.r246TopDouble){
 			values.structuredError="r246_memory_fixture_scope_conflict";return values;}
@@ -1749,7 +1744,7 @@ namespace RISE
 			caseFramesPerS!=1.0||minimumStepCount!=1u||targetTimeS!=
 			24.0*static_cast<double>(static_cast<float>(0.0016462659696117043)))){
 			values.structuredError="host_memory_retention_red_scope_refused";return values;}
-		const char* refusalOption=std::getenv("RISE_FIRE_REFUSAL_CLAUSES");
+		const char* refusalOption=runConfig.Get(FireRunSetting::RefusalClauses);
 		if((refusalOption&&!persistence.r217RefusalDiagnostic&&!persistence.r222RefusalDiagnostic&&!persistence.r225RefusalDiagnostic&&!persistence.r241RefusalDiagnostic)||
 			(persistence.r217RefusalDiagnostic&&(!refusalOption||std::strcmp(refusalOption,"1")!=0||
 			!persistence.projectedHeunCertificateDiagnostic||!persistence.projectedHeunEOSDiagnostic||
@@ -1926,23 +1921,23 @@ namespace RISE
 		if(persistence.r244LateralDouble)authored.domainStudy=persistence.r246TopDouble?
 			"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
 		// Only the canonical source authority implements the r270 floor.
-		if(!ApplyFloorEmissivityOption(authored)){
+		if(!ApplyFloorEmissivityOption(runConfig,authored)){
 			values.structuredError="case_derivation_failure:floor emissivity is invalid";
 			return values;
 		}
-		if(!ApplyPilotDurationOption(authored)){
+		if(!ApplyPilotDurationOption(runConfig,authored)){
 			values.structuredError="case_derivation_failure:pilot duration is invalid";
 			return values;
 		}
-		if(!ApplySootClosureOptions(authored)){
+		if(!ApplySootClosureOptions(runConfig,authored)){
 			values.structuredError="case_derivation_failure:soot closure options are invalid";
 			return values;
 		}
-		if(!ApplyCondensableYieldOption(authored)){
+		if(!ApplyCondensableYieldOption(runConfig,authored)){
 			values.structuredError="case_derivation_failure:condensable yield option is invalid";
 			return values;
 		}
-		if(!ApplyEnclosureSkirtOption(authored)){
+		if(!ApplyEnclosureSkirtOption(runConfig,authored)){
 			values.structuredError="case_derivation_failure:enclosure skirt option is invalid";
 			return values;
 		}
@@ -1994,7 +1989,7 @@ namespace RISE
 			centerYCount=centerYIndex[0]==centerYIndex[1]?1u:2u;
 		const double centerSampleCount=static_cast<double>(centerXCount*centerYCount);
 		values.effectiveRadiativeFraction=caseRecord.derived.effectiveRadiativeFraction;
-		const bool reportCapstoneProgress=std::getenv("RISE_FIRE_CAPSTONE_OUTPUT")!=nullptr;
+		const bool reportCapstoneProgress=runConfig.IsSet(FireRunSetting::CapstoneOutput);
 		if(reportCapstoneProgress) std::fprintf(stderr,
 			"capstone probe workers=%u target=%.9g grid=%zux%zux%zu dx=%.9g t_ft=%.9g\n",
 			workerCount,targetTimeS,shape.nx,shape.ny,shape.nz,shape.cellWidthM,
@@ -2016,7 +2011,8 @@ namespace RISE
 		MethaneReactionStep reaction; reaction.deltaTimeS=selectedStep.seconds;
 		reaction.maximumAcceptedTemperatureK=caseRecord.derived.maximumAcceptedTemperatureK;
 		Check(ComputeMixingTimeS(state,transportEvaluation,transportRecord,
-			shape.cellWidthM,rho,9.80665,false,reaction.mixingTimeS,&error),
+			shape.cellWidthM,rho,9.80665,false,reaction.mixingTimeS,&error,
+			FireFDSMixingTimeSelected(runConfig)),
 			"capstone derives mixing time instead of authoring a closure constant");
 		if(persistence.r246TopDouble){
 			FireRunHostMemory::Policy preallocationPolicy;std::uint64_t initialFields=0u;
@@ -2095,7 +2091,7 @@ namespace RISE
 		config.dns=false; config.workerCount=workerCount;
 		config.periodicBoundaries=false;
 		config.retainStageDiagnostics=RetainOracleMomentumOperands(persistence.productionMetal,
-			oracleComposition,std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")!=nullptr);
+			oracleComposition,runConfig.IsSet(FireRunSetting::OracleMomentumAuditPath));
 		config.injectedTemperatureK=fuel.InjectedTemperatureK();
 		MethaneCellState ambient; ambient.temperatureK=fuel.ReferenceTemperatureK();
 		for(std::size_t i=0;i<MethaneSpeciesCount;++i)
@@ -2476,6 +2472,16 @@ namespace RISE
 		};
 		auto writeTemporalFrame=[&]()->bool{
 			captureTemporalFrame();
+			if(!persistence.legacyFrameExport){
+				// Version 6 without the legacy export: the host builds the native frame from
+				// `values` at this frame's rendezvous.
+				const std::uint64_t publishedFrameIndex=temporalSnapshotIndex;
+				++temporalSnapshotIndex;++values.streamedFrameCount;
+				if(persistence.temporalFrameObserver&&!persistence.temporalFrameObserver(values,publishedFrameIndex))
+					std::fprintf(stderr,"temporal frame observer failed for frame %llu (ignored)\n",
+						static_cast<unsigned long long>(publishedFrameIndex));
+				return true;
+			}
 			std::ostringstream frameName;frameName<<"frame_"<<std::setw(5)<<
 				std::setfill('0')<<temporalSnapshotIndex;
 			const std::filesystem::path framePath=persistence.temporalSnapshotDirectory/
@@ -2539,7 +2545,7 @@ namespace RISE
 			planeHeatReleaseIntegral=std::move(checkpoint.planeHeatReleaseIntegral);
 			return serialized;
 		};
-		if(FireProfileEnabled())FireProfileReportAndReset("preloop");
+		if(FireProfileEnabled(runConfig))FireProfileReportAndReset(runConfig,"preloop");
 		const bool hostMemoryMonitored=persistence.UsesProjectedHeunOwner();
 		FireRunHostMemory::Policy hostMemoryPolicy;
 		std::vector<std::vector<unsigned char> > syntheticRetainedPayloads;
@@ -2556,7 +2562,7 @@ namespace RISE
 				persistence.singleStageFCTDiagnostic||persistence.compatibleMomentumDiagnostic){
 				values.structuredError="cpu_backend_scope_conflict:the CPU fire backend runs the production "
 					"projected-Heun owner only";return values;}
-			if(!FireRun::FireCPUBackendOptionsSupported(reason)){
+			if(!FireRun::FireCPUBackendOptionsSupported(runConfig,reason)){
 				values.structuredError="cpu_backend_option_unsupported:"+reason;return values;}
 			FireProductionProjectionShape cpuShape;cpuShape.nx=shape.nx;cpuShape.ny=shape.ny;cpuShape.nz=shape.nz;
 			cpuShape.cellWidthM=static_cast<float>(shape.cellWidthM);
@@ -2684,9 +2690,9 @@ namespace RISE
 				transportRecord,config.transport.producerPrecision,
 				cellTransportEvaluations,&error,workerCount,0,
 				// Match the resident transport stencil. Scalar overrides affect the diffusion bound only.
-				persistence.productionMetal&&FireProductionForceMetalCompactViscousStencil(),
-				persistence.productionMetal?FireCase::ProductionScalarVremanOverride():-1.0f,
-				persistence.productionMetal&&FireProductionForceMetalNearWallWale(),&configuredStepDiffusivities);
+				persistence.productionMetal&&FireProductionForceMetalCompactViscousStencil(runConfig),
+				persistence.productionMetal?FireCase::ProductionScalarVremanOverride(runConfig):-1.0f,
+				persistence.productionMetal&&FireProductionForceMetalNearWallWale(runConfig),&configuredStepDiffusivities);
 			if(!advancedOK) break;
 			solverPhase="timestep control";
 			profileTransportMS=std::chrono::duration<double,std::milli>(
@@ -2708,7 +2714,8 @@ namespace RISE
 					std::string cellError;
 					if(!ComputeMixingTimeS(states[cell],cellTransport,
 						transportRecord,shape.cellWidthM,
-						ambient.GasDensity(),9.80665,false,reactions[cell].mixingTimeS,&cellError)){
+						ambient.GasDensity(),9.80665,false,reactions[cell].mixingTimeS,&cellError,
+						fdsMixingTime)){
 						controlFailureCell[worker]=cell;
 						controlFailureMessage[worker]=cellError;break;
 					}
@@ -2739,7 +2746,8 @@ namespace RISE
 			// This owner is the binary64 oracle trajectory. Resident production owns
 			// and persists its separate (dt,G,r) selector in the r118/r143 path.
 			const double chosenStep=FireCase::SelectTimeStepS(shape.cellWidthM,maximumSpeed,
-				maximumReducedGravity,maximumActiveDiffusivity,previousStepS);
+				maximumReducedGravity,maximumActiveDiffusivity,previousStepS,
+				FireCase::AdvectiveCFL(runConfig));
 			if(reportCapstoneProgress && acceptedSteps<4u) std::fprintf(stderr,
 				"capstone step-start=%u speed=%.9g gprime=%.9g nu=%.9g selected=%.9g previous=%.9g\n",
 				acceptedSteps,maximumSpeed,maximumReducedGravity,maximumActiveDiffusivity,
@@ -2748,7 +2756,7 @@ namespace RISE
 			double eventStep=chosenStep;
 			if(persistence.productionMetal&&persistence.maximumProductionSourceStepS>0.0)
 				eventStep=std::min(eventStep,
-					FireProductionSourceStepCapS(persistence.maximumProductionSourceStepS));
+					FireProductionSourceStepCapS(runConfig,persistence.maximumProductionSourceStepS));
 			if(oracleComposition)eventStep=std::min(eventStep,persistence.maximumOracleCompositionStepS);
 			if(simulationTimeS<pilotRampEndS){
 				eventStep=std::min(eventStep,pilotCommandMaximumStepS);
@@ -2824,7 +2832,8 @@ namespace RISE
 						FireCase::EvaluatePilotSetpointTemperatureK(caseRecord.derived,
 							ProductionPilotCommandCell(cell,shape.nx,shape.ny,canonicalPilotMask,
 								sourcePattern),simulationTimeS,
-							simulationTimeS+trialStep,pilotSetpointTemperatureK[cell],error));
+							simulationTimeS+trialStep,pilotSetpointTemperatureK[cell],error,
+							inertPlume));
 					reactions[cell].deltaTimeS=trialStep;
 					reactions[cell].pilotSetpointTemperatureK=pilotSetpointTemperatureK[cell];
 					reactions[cell].pilotExpansionVolumeRatioCap=
@@ -2992,6 +3001,8 @@ namespace RISE
 					if(sourceRequest.attemptIdentity==0u)sourceRequest.attemptIdentity=1u;
 					sourceRequest.pilotEstablished=simulationTimeS>=pilotEndS;
 					sourceRequest.predictiveRadiation=false;sourceRequest.workerCount=workerCount;
+					sourceRequest.runConfig=&runConfig;
+					sourceRequest.noncanonicalDetail=&runState.noncanonicalDetail;
 					if(caseRecord.derived.floorEmissivity>0.0){
 						const std::size_t floorFaces=shape.nx*shape.ny;
 						sourceRequest.floorAbsorbingFaceMask.resize(floorFaces);
@@ -3040,7 +3051,7 @@ namespace RISE
 				}else if(caseRecord.derived.floorEmissivity>0.0){
 					// Only the canonical source authority implements the r270 floor.
 					packetOK=false;error="r270 floor radiation requires the canonical source authority";
-				}else if(FireCase::InertPlumeSelected()){
+				}else if(inertPlume){
 					packetOK=false;error="r271 inert plume requires the canonical source authority";
 				}else if(persistence.Test().forceZeroSourceForTest){
 					packets.assign(shape.CellCount(),MethaneSourcePacket());escape=RadiationEscapeFactor();
@@ -3049,7 +3060,11 @@ namespace RISE
 					caseRecord.derived.referenceHeatReleaseRateW,
 					caseRecord.derived.effectiveRadiativeFraction,false,fuel,fuel,
 					FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1(),packets,escape,&error,
-					workerCount);
+					workerCount,true,MethaneSootRadiativeFractionCapSetting(runConfig),
+					MethaneSootSheetOxidationSetting(runConfig),0,MethaneSootSelfAbsorptionSetting(runConfig),
+					0u,0u,0u,nullptr,MethaneSootLspPrefactorSetting(runConfig),
+					MethaneSootLtbMixingCapSetting(runConfig),MethaneSootLtbDiameterNMSetting(runConfig),
+					MethaneGrossSootYieldOverrideKGPerKGFuel(runConfig));
 				if(packetOK&&persistence.productionMetal&&!persistence.UsesProjectedHeunOwner())
 					for(MethaneSourcePacket& packet:packets){
 					RepresentMethaneSourcePacketBinary32(packet);
@@ -3088,7 +3103,7 @@ namespace RISE
 						if(invalidReusableTransport[cell]!=0u)packetOK=EvaluateCellMolecularTransport(
 							packetBeginning[cell],fuel,transportRecord,
 							FireStateProducerPrecision::Binary32,targetMolecular[cell],&error);
-					if(std::getenv("RISE_FIRE_TARGET_TEMPERATURE_IDENTITY_RED")){
+					if(runConfig.IsSet(FireRunSetting::TargetTemperatureIdentityRED)){
 						std::vector<double> reinvertedTemperature;
 						packetOK=InvertPeriodicTemperaturesWithinBounds(stagedConservative,fuel,
 							tangentConfig.transport.ambientTemperatureK,
@@ -3106,14 +3121,14 @@ namespace RISE
 					std::vector<double> divergenceTarget;
 					// Fast mode: the projected-Heun owner derives its divergence target on the device and never
 					// reads this host target (BuildProductionProjectedHeunOwnerRequest does not carry it).
-					if(packetOK&&RISE::FireSim::FireFastMode()&&persistence.UsesProjectedHeunOwner())
+					if(packetOK&&RISE::FireSim::FireFastMode(runConfig)&&persistence.UsesProjectedHeunOwner())
 						divergenceTarget.assign(packetBeginning.size(),0.0);
 					else
 					packetOK=packetOK&&MonitoredProductionTangentDivergenceTarget3D(shape,stagedConservative,
 						stagedVelocity,sourceDelta,tangentConfig,fuel,fuel,
 						transportRecord,divergenceTarget,&error,
 						&canonicalTargetTemperature,&targetMolecular);
-					if(packetOK&&std::getenv("RISE_FIRE_TARGET_MOLECULAR_IDENTITY_RED")){
+					if(packetOK&&runConfig.IsSet(FireRunSetting::TargetMolecularIdentityRED)){
 						std::vector<double> recomputedTarget;std::string recomputedError;
 						packetOK=MonitoredProductionTangentDivergenceTarget3D(shape,stagedConservative,
 							stagedVelocity,sourceDelta,tangentConfig,fuel,fuel,
@@ -3138,7 +3153,8 @@ namespace RISE
 					packetOK=packetOK&&ProductionStep::BuildProductionRequest(
 						productionState,divergenceTarget,trialStep,request,error,workerCount,
 						&cellTransportEvaluations,&invalidReusableTransport);
-					if(packetOK&&std::getenv("RISE_FIRE_REQUEST_LAYOUT_IDENTITY_RED")){
+					request.runConfig=&runConfig;request.force.runConfig=&runConfig;
+					if(packetOK&&runConfig.IsSet(FireRunSetting::RequestLayoutIdentityRED)){
 						RISE::FireProductionResidentStepRequest serialRequest;
 						std::string serialError;
 						packetOK=ProductionStep::BuildProductionRequest(
@@ -3207,7 +3223,7 @@ namespace RISE
 									production.acceptedShape=request.force.shape;
 								}
 							}else if(persistence.UsesProjectedHeunOwner()){
-								if(std::getenv("RISE_FIRE_PICARD_TRACE"))std::fprintf(stderr,
+								if(runConfig.IsSet(FireRunSetting::PicardTrace))std::fprintf(stderr,
 									"PICARD_ATTEMPT step=%u beginning=%.17g reduction=%u dt=%.17g\n",
 									acceptedSteps,simulationTimeS,reduction,trialStep);
 								attemptComputed=packetOK&&BuildProductionProjectedHeunOwnerRequest(request,
@@ -3217,7 +3233,7 @@ namespace RISE
 									projectedHeunRequest,error,persistence.portedProductionTransport?
 										&config.openBoundary:nullptr);
 								projectedHeunRequest.captureAcceptedBudgetFlux=persistence.r245AcceptedBudget||persistence.Test().r245ObservationFixture||
-									FastModeConservationDue(acceptedSteps);
+									FastModeConservationDue(runConfig,acceptedSteps);
 								attemptComputed=attemptComputed&&(persistence.cpuBackend?
 									RISE::AttemptFireProductionProjectedHeunResidentStepCPU(projectedHeunRequest,
 										production,&projectedHeunDiagnostics,workerCount,&error):
@@ -3316,7 +3332,7 @@ namespace RISE
 						std::size_t onsetThresholdIndex=productionOnsetVelocityThresholds.size();
 						std::size_t auditColumnX=38u,auditColumnY=42u;
 						bool exactTimeObservation=false;
-						if(const char* auditPath=std::getenv("RISE_FIRE_MOMENTUM_AUDIT_PATH"))
+						if(const char* auditPath=runConfig.Get(FireRunSetting::MomentumAuditPath))
 							effectiveMomentumAuditPath=auditPath;
 						if(disposition==RISE::FireProductionResidentStepAttemptDisposition::Accepted&&
 							!persistence.productionOnsetDiagnosticDirectory.empty())
@@ -3373,7 +3389,7 @@ namespace RISE
 								persistence.compatibleMomentumDiagnostic||
 								persistence.singleStageFCTDiagnostic;
 							const bool restorationModeClear=
-								std::getenv("RISE_FIRE_PRODUCTION_RESTORATION_TEST")==nullptr;
+								!runConfig.IsSet(FireRunSetting::ProductionRestorationTest);
 							const bool retainedPhysicalIsTerminal=requestRetainedPhysicalProjection&&
 								!production.manifoldTailRestorationApplied&&
 								production.physicalProjection.velocityMPerS[0].empty();
@@ -3388,14 +3404,18 @@ namespace RISE
 								physicalOnlyComputed=retainedPhysicalIsTerminal?
 									!production.projection.velocityMPerS[0].empty():
 									!production.physicalProjection.velocityMPerS[0].empty();
-							}else if(attemptComputed&&restorationModeClear&&fuel.FuelId()=="methane"&&
-								SetProcessEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST","removed")){
+							}else if(attemptComputed&&restorationModeClear&&fuel.FuelId()=="methane"){
+								// The physical-only rerun: this attempt with its restoration removed,
+								// under its own copy of the run settings (never the process environment).
+								FireRunConfig physicalOnlyConfig=runConfig;
+								physicalOnlyConfig.Set(FireRunSetting::ProductionRestorationTest,"removed");
+								request.runConfig=&physicalOnlyConfig;request.force.runConfig=&physicalOnlyConfig;
 								physicalOnlyComputed=persistence.compatibleMomentumDiagnostic?
 									RISE::AttemptFireProductionCompatibleMomentumDiagnosticMetal(
 										request,physicalOnly,&physicalOnlyError):
 									RISE::AttemptFireProductionResidentStepMetal(
 										request,physicalOnly,&physicalOnlyError);
-								SetProcessEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST",nullptr);
+								request.runConfig=&runConfig;request.force.runConfig=&runConfig;
 							}
 							const RISE::FireProductionProjectionResult& physical=useRetainedPhysicalProjection?
 								(retainedPhysicalIsTerminal?production.projection:
@@ -4014,8 +4034,8 @@ namespace RISE
 									!PrepareR245Budget(projectedHeunRequest,projectedHeunDiagnostics,acceptedSteps+1u,
 										sourcePattern,persistence.r244LateralDouble&&simulationTimeS+trialStep>=nextTemporalSnapshotS,temporalSnapshotIndex,pendingBudget,error))){
 									mandatoryEvidenceFailure=true;advancedOK=false;lastAdvanceError=error;break;}
-								if(FastModeConservationDue(acceptedSteps)&&projectedHeunRequest.captureAcceptedBudgetFlux&&
-									!FastModeConservationCheck(projectedHeunRequest,projectedHeunDiagnostics,
+								if(FastModeConservationDue(runConfig,acceptedSteps)&&projectedHeunRequest.captureAcceptedBudgetFlux&&
+									!FastModeConservationCheck(runConfig,runState,projectedHeunRequest,projectedHeunDiagnostics,
 										acceptedSteps+1u,sourcePattern,error)){
 									advancedOK=false;lastAdvanceError=error;break;}
 								acceptedBeginningStates=std::move(packetBeginning);
@@ -4072,7 +4092,7 @@ namespace RISE
 								if(error.empty())error="oracle composition source/budget evidence failure";}
 						}
 						if(advancedOK)if(const char* oracleAuditPath=
-							std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH"))
+							runConfig.Get(FireRunSetting::OracleMomentumAuditPath))
 							advancedOK=AppendOracleMomentumBudget(oracleAuditPath,shape,momentum,
 								config,advanced,simulationTimeS,error);
 					}
@@ -4422,7 +4442,7 @@ namespace RISE
 				values.runSootHeatReleaseJ+=stepSootHeatReleaseW*reaction.deltaTimeS;
 				const double stepEndS=simulationTimeS+reaction.deltaTimeS;
 				// The r271 inert plume never ignites.
-				if(stepEndS>=pilotEndS&&!values.ignitedDuringPilot&&!FireCase::InertPlumeSelected()) {
+				if(stepEndS>=pilotEndS&&!values.ignitedDuringPilot&&!inertPlume) {
 					advancedOK=false;
 					error="pilot_window_expired_without_ignition";
 					break;
@@ -4483,7 +4503,7 @@ namespace RISE
 				profileStatisticsMS=std::chrono::duration<double,std::milli>(
 					std::chrono::steady_clock::now()-profileStageStart).count();
 				values.acceptedTimeStepHistoryS.push_back(reaction.deltaTimeS);
-				if(FireProfileEnabled()){
+				if(FireProfileEnabled(runConfig)){
 					std::fprintf(stderr,"FIREPROFSTEP step=%u dt=%.17g wall_ms=%.3f "
 						"eligibility_ms=%.3f transport_ms=%.3f control_ms=%.3f source_ms=%.3f "
 						"target_ms=%.3f layout_ms=%.3f resident_ms=%.3f post_ms=%.3f statistics_ms=%.3f\n",
@@ -4491,7 +4511,7 @@ namespace RISE
 							std::chrono::steady_clock::now()-profileStepStart).count(),profileEligibilityMS,
 						profileTransportMS,profileControlMS,profileSourceMS,profileTargetMS,
 						profileLayoutMS,profileResidentMS,profilePostMS,profileStatisticsMS);
-					FireProfileReportAndReset("step");
+					FireProfileReportAndReset(runConfig,"step");
 				}
 				simulationTimeS+=reaction.deltaTimeS;previousStepS=reaction.deltaTimeS;++acceptedSteps;
 				values.acceptedTimeStepS=reaction.deltaTimeS;

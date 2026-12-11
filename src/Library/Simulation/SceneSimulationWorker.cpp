@@ -241,7 +241,8 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			const SceneSimulationSpec& s = *p.spec;
 			const bool relevant = wanted.count(s.name) || (s.keyword == kSimulationGroupKeyword &&
 				[&] { for (const auto& m : SceneGroupLiveMembers(s)) if (wanted.count(m)) return true; return false; }());
-			if (!relevant || (s.keyword != kSimulationGroupKeyword && s.portSources.empty())) continue;
+			// The coupled runs (SceneCoupledRunOf): groups and port_source simulations.
+			if (!relevant || SceneCoupledRunOf(specs, s) != &s) continue;
 			if (!SceneCouplingPreflight(s, specs, error)) { err << "rise-sim: " << s.name << ": " << error << "\n"; return WorkerFailed; }
 		}
 	// M5: --expect-key names simulations of this scene; each is checked when it
@@ -266,10 +267,10 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 		const SceneSimulationSpec& spec = *plan.spec;
 		SceneSimulationStatus state;
 		InspectSceneSimulation(plan, state);
-		// M6: a group (or a member of one) bakes as one coupled run; so does a port_source simulation.
-		const SceneSimulationSpec* group = spec.keyword == kSimulationGroupKeyword ? &spec : SceneGroupOf(specs, name);
-		if (group || !spec.portSources.empty()) {
-			const SceneSimulationSpec& run = group ? *group : spec;
+		// M6: a group (or a member of one) bakes as one coupled run; so does a port_source simulation
+		// (Phase 0 slice 1f: SceneCoupledRunOf, the rule planning and live playback use too).
+		if (const SceneSimulationSpec* coupled = SceneCoupledRunOf(specs, spec)) {
+			const SceneSimulationSpec& run = *coupled;
 			coupledDone.insert(run.name);
 			for (const auto& m : SceneGroupLiveMembers(run)) coupledDone.insert(m);
 			// Upstreams outside the run must be complete.

@@ -11,9 +11,10 @@
 //  step result, so the driver's outputs, frames and checkpoints are produced
 //  by the same code for both backends.  It needs no Metal.
 //
-//  Selection: RISE_FIRE_BACKEND=cpu (the fire solver's `backend` parameter
-//  writes it; unset = Metal).  The worker count (RISE_FIRE_WORKERS, default
-//  eight in the production launch) threads the step and never changes a byte.
+//  Selection: the run's RISE_FIRE_BACKEND=cpu (FireRunConfig.h; the fire
+//  solver's `backend` parameter sets it; unset = Metal).  The worker count
+//  (RISE_FIRE_WORKERS, default eight in the production launch) threads the
+//  step and never changes a byte.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -31,13 +32,13 @@ namespace RISE
 {
 	namespace FireRun
 	{
-		//! True when RISE_FIRE_BACKEND is "cpu" (read on every call, not cached).
-		bool FireCPUBackendRequested();
+		//! True when the run's RISE_FIRE_BACKEND is "cpu".
+		bool FireCPUBackendRequested(const FireRunConfig& config);
 		//! Refuses (returns false, with the reason) the Metal-only opt-in operators the
 		//! CPU owner does not implement: compact viscous stencil (and the WALE,
 		//! hyper-Vreman and Vreman-zone variants that need it), the scalar Vreman
 		//! coefficient override, the forced FCT alpha, and the scalar/wall slope variants.
-		bool FireCPUBackendOptionsSupported(std::string& reason);
+		bool FireCPUBackendOptionsSupported(const FireRunConfig& config,std::string& reason);
 		//! Host-side peak of one CPU production step (owner certificate plus the
 		//! backend's request copies and result staging), in bytes.
 		bool FireCPUBackendWorkingSetBytes(const FireProductionProjectionShape& shape,

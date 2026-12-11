@@ -253,12 +253,37 @@ namespace RISE
 		}
 
 		//! Evaluates predictive-mode eligibility given render inputs and populates
-		//! sorted unique reasonCodes blocking predictive status.
+		//! sorted unique reasonCodes blocking predictive status.  Equivalent to
+		//! the five-argument form for a medium that is not sequence-backed
+		//! (static_authored), which can never be predictive.
 		FireFidelityEvaluation EvaluateFidelity(
 			bool predictiveRequested,
 			bool hasNonzeroCondensedInventory,
 			bool hasChemChannels
 			) const;
+
+		//! Full form.  A sequence-backed medium whose source qualification is
+		//! "predictive_qualified", that carries no chem channels (the sequence's
+		//! chem record is fire-chem-none-v1) and has zero condensed-organics
+		//! inventory earns neither "producer_unqualified" nor
+		//! "chem_none_unqualified"; it is then predictiveAllowed with status
+		//! "predictive" when predictive is requested and no other reason
+		//! applies.  A valid record outside IsQualifiedPredictiveRecordId still earns
+		//! "qualified_record_override"; a preset holding no valid record (default
+		//! constructed, or its load was refused) earns "missing_optical_record".
+		//! static_authored and "preview_only"
+		//! media keep both producer reasons.
+		FireFidelityEvaluation EvaluateFidelity(
+			bool predictiveRequested,
+			bool hasNonzeroCondensedInventory,
+			bool hasChemChannels,
+			bool sequenceBacked,
+			const std::string& sourceQualification
+			) const;
+
+		//! True for the optical record IDs a predictive render may use.
+		//! Phase 0 recognizes PredictiveV1() only.
+		static bool IsQualifiedPredictiveRecordId( const std::string& recordId );
 	};
 }
 

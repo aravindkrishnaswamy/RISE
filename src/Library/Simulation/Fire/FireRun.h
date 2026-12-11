@@ -27,6 +27,7 @@
 #define RISE_SIMULATION_FIRE_RUN_H
 
 #include "FireRunDriver.h"
+#include <array>
 #include <atomic>
 #include <filesystem>
 #include <functional>
@@ -34,7 +35,6 @@
 #include <string>
 #include <vector>
 
-#if defined(RISE_ENABLE_OPENVDB)
 namespace RISE
 {
 	namespace FireRun
@@ -51,6 +51,11 @@ namespace RISE
 	//! and neutral at its defaults.
 	struct FireCapstoneOptions
 	{
+		//! The run's settings (FireRunConfig.h): result-affecting options, run
+		//! control and diagnostics.  Empty = the library defaults; a tool that
+		//! honours the historical RISE_FIRE_* environment builds it from there
+		//! (tools/FireRunConfigEnvironment.h).
+		FireRunConfig config;
 		double resolutionTier=8.0;
 		double frameCadenceS=0.0625;
 		std::filesystem::path outputDirectory;
@@ -102,6 +107,53 @@ namespace RISE
 	bool ProductionTemporalOptionsAccepted(const FireCapstoneOptions& options);
 	//! Options, environment, case and window plan; touches no file.  0, 91 or 93.
 	int PlanProductionTemporalLaunch(const FireCapstoneOptions& options,ProductionTemporalLaunch& launch);
+
+	//! What a configuration needs from a launch without launching anything:
+	//! the case grid and identity and the authored window.  After a successful
+	//! plan every field equals the same field of PlanProductionTemporalLaunch's
+	//! result (window, and launchCase's dimensions, cellWidthM, caseRecordId,
+	//! flowThroughTimeS, matchedScheduleFlowThroughTimeS, statisticsStartS);
+	//! after a refusal the code, window and structuredError do, and the rest
+	//! keep their defaults.
+	struct ProductionTemporalWindowMetadata
+	{
+		ProductionTemporalWindowPlan window;
+		std::array<std::size_t,3> dimensions={{0u,0u,0u}};
+		double cellWidthM=0.0;
+		std::string caseRecordId;
+		double flowThroughTimeS=0.0,matchedScheduleFlowThroughTimeS=0.0,statisticsStartS=0.0;
+		//! As launchCase.structuredError reads after the same refusal ("" when
+		//! the options, the environment or the window plan refused).
+		std::string structuredError;
+	};
+	//! Phase 0 slice 1f: PlanProductionTemporalLaunch's metadata derived from
+	//! FireCase alone.  The launch plan runs RunFireMethaneDriver twice (a
+	//! geometry probe and the launch case), and each probe allocates and
+	//! initialises the full 3D solver state.  This derives the same two case
+	//! records, makes the probes' scope, fuel, option, CPU-backend and
+	//! process-memory admission checks (the owner's certified working set plus
+	//! 2 GiB under min(RAM/2, 32 GiB), against the process's memory now), and
+	//! allocates no field.  Same codes: 0, 91 (options or environment) or 93
+	//! (case, admission or window).  The memory admission adds to the process's
+	//! sample the fields the launch plan's probe holds when it samples (its
+	//! state, reaction, face, plane and condensable fields, and the geometry
+	//! probe's returned frame), so it refuses wherever the launch plan would.
+	//! It does not make the r246 study's Metal device and memory preallocation
+	//! checks: PlanProductionTemporalLaunch, which a real launch still runs,
+	//! makes them.  So for the r246 study (r244LateralDouble, r245AcceptedBudget
+	//! and r246TopDouble all set) the two can disagree where that preallocation
+	//! would refuse: the launch plan reports r246_preallocation_*, this plans or
+	//! refuses with another reason.  FireSolver::Configure never sets the r24x
+	//! studies, so only direct callers of these functions can see it.
+	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
+		ProductionTemporalWindowMetadata& metadata);
+	//! FireSolver Start's check of its full launch plan (PlanProductionTemporalLaunch's
+	//! code and result) against the case and target Configure planned: "" when it may
+	//! launch; else why not -- the launch plan's own refusal (91, or the launch case's
+	//! structured error: an admission it makes again now), or "the fire case changed
+	//! between Configure and Start" for a real case-ID or target mismatch only.
+	std::string ProductionTemporalStartRefusal(const int planned,const ProductionTemporalLaunch& launch,
+		const std::string& configuredCaseRecordId,const double configuredTargetTimeS);
 	//! window_launch.v1 and its seal in options.outputDirectory.  0 or 92.
 	int WriteProductionTemporalLaunchReceipt(const FireCapstoneOptions& options,
 		const ProductionTemporalLaunch& launch);
@@ -117,17 +169,19 @@ namespace RISE
 		const double poolDiameterM=CapstonePoolDiameterM);
 	void WriteR246WindowIdentity(std::ostream& output,const SolverFrameValues& geometry,
 		const ProductionTemporalWindowPlan& plan);
-	bool ProductionTemporalEnvironmentAccepted();
+	//! The historical "environment" scope checks, now on the run's settings:
+	//! false when a diagnostic setting that the production capstone refuses is set.
+	bool ProductionTemporalEnvironmentAccepted(const FireRunConfig& config);
 	bool ProductionTemporalHistoriesComplete(const SolverFrameValues& result);
 	bool ProductionTemporalFramesComplete(const std::vector<double>& times,
 		const std::uint64_t streamed,const double start,const double duration,const double cadence);
 	int SealProductionTemporalStop(const std::filesystem::path& outputDirectory,
 		const SolverFrameValues& result,const double targetTimeS);
-	int RebuildProductionTemporalManifest(const double resolutionTier,const double frameCadenceS,
+	int RebuildProductionTemporalManifest(const FireRunConfig& config,
+		const double resolutionTier,const double frameCadenceS,
 		const std::filesystem::path& runDirectory,const std::filesystem::path& outputPath);
-	bool OwnerCostPrefixEnvironmentAccepted();
+	bool OwnerCostPrefixEnvironmentAccepted(const FireRunConfig& config);
 	}
 }
-#endif
 
 #endif

@@ -50,10 +50,29 @@ namespace RISE
 		// mixing-capped Lee-Thring-Beer oxidation at d_p = 20 nm, soot_radiative_fraction_cap = 0.45,
 		// soot_self_absorption = 2) to the fire.methane default and hashes active soot closure
 		// lineage into FireCase::caseRecordId and sourceInputIdentity_.  Versions 1..4 stay playable.
-		constexpr const char* FireMethaneSolverVersion = "5";
+		// Version 6 (docs/SIMULATION_SOLVER_CONTRACT.md, "Fire solver version 6"): the native frame is
+		// built from the solver fields without OpenVDB (FireRun::BuildProductionTemporalGridFrame), so
+		// fire.methane bakes on every platform.  The payload bytes are those of version 5 (an OpenVDB
+		// build checks the identity on every frame); the receipt (frame.v2) names the payload's
+		// SHA-256 instead of a legacy VDB file.  Versions 1..5 stay playable with frame.v1 receipts.
+		constexpr const char* FireMethaneSolverVersion = "6";
 		inline bool FireMethaneSolverCacheVersionPlayable(const std::string& version)
-			{ return version=="1" || version=="2" || version=="3" || version=="4" || version==FireMethaneSolverVersion; }
+			{ return version=="1" || version=="2" || version=="3" || version=="4" || version=="5" ||
+				version==FireMethaneSolverVersion; }
+		//! Frame receipts: v1 (versions 1..5) names the legacy VDB frame and its SHA-256; v2
+		//! (version 6 on) carries the SHA-256 of the grid.v1 payload itself.
 		constexpr const char* FireMethaneFrameReceiptFormat = "rise.fire.methane.frame.v1";
+		constexpr const char* FireMethaneFrameReceiptFormatV2 = "rise.fire.methane.frame.v2";
+		inline bool FireMethaneSolverVersionUsesReceiptV2(const std::string& version)
+			{ return version==FireMethaneSolverVersion; }
+
+		//! Fire sequence schema versions (docs/MULTI_SIMULATION_MOLECULAR_INTERACTION.md, decision 2):
+		//! 1 = dry fire.methane OpenVDB sequences (frozen); 2 = fire.premixed spectral chem SPDs;
+		//! 3 = native multiphase sequences: grid.v1 frames, carried only by a native simulation
+		//! cache (the frame template in its physical records), and an optional "steam" channel.
+		constexpr std::uint64_t FireSequenceSchemaDry = 1u;
+		constexpr std::uint64_t FireSequenceSchemaPremixed = 2u;
+		constexpr std::uint64_t FireSequenceSchemaMultiphase = 3u;
 
 		// Opt-in premixed gas burner solver (docs/PREMIXED_BURNER_SOLVER_DESIGN.md).
 		// Uses schema_version = 2 manifests and premixed_spectral_chem_preview_v1 SPDs,
@@ -206,6 +225,7 @@ namespace RISE
 			RISECBOR64::Bytes canonicalPayload_;
 			bool hasChemChannels_ = false;
 			std::uint64_t schemaVersion_ = 1u;
+			std::string frameEncoding_;
 			std::array<std::array<double,2>,3> chemNormalizationIntervalsNM_{{
 				{{0.0,0.0}},{{0.0,0.0}},{{0.0,0.0}} }};
 			std::array<FireSequenceChemBandSPD,3> chemBandSPDs_;
@@ -235,8 +255,10 @@ namespace RISE
 			bool IsNativeCache() const { return static_cast<bool>(native_); }
 			//! True when valid and (for native caches) all authored frames are sealed.
 			bool IsComplete() const;
-			//! Verifies predictive qualification and pins the complete native cache generation
-			//! digest against the original sealed VDB preimage; fails if unqualified or incomplete.
+			//! Verifies predictive qualification and pins the complete native cache generation.
+			//! An imported cache is checked against its original sealed VDB preimage; a fire
+			//! solver cache (producer fire.methane) needs a sealed, predictive, evidence-bearing
+			//! cache description and every frame to decode.  Fails if unqualified or incomplete.
 			bool PreflightPredictive(std::string& error);
 			void ReleasePredictiveGeneration() { qualifiedGeneration_.clear(); }
 			//! Re-opens a native cache snapshot for frame `index`, verifying predictive generation
@@ -289,6 +311,8 @@ namespace RISE
 			const FireSequenceTimeMap& TimeMap() const { return timeMap_; }
 			bool HasChemChannels() const { return hasChemChannels_; }
 			std::uint64_t SchemaVersion() const { return schemaVersion_; }
+			//! "openvdb-v1" (schema_version 1 and 2) or "grid.v1" (schema_version 3).
+			const std::string& FrameEncoding() const { return frameEncoding_; }
 			bool ExactChemQuadrature() const { return exactChemQuadrature_; }
 			const std::array<FireSequenceChemBandSPD,3>& ChemBandSPDs() const { return chemBandSPDs_; }
 			const std::array<std::array<double,2>,3>& ChemNormalizationIntervalsNM() const

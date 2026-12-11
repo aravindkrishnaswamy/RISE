@@ -10897,9 +10897,8 @@ bool Job::AddFireMediumBound(
 		"`channel_chem_ch chem_CH`, `channel_chem_c2 chem_C2` and `channel_chem_co2 chem_CO2`");
 	// Preview verifies each payload on demand. Explicit eager preflight is useful
 	// for offline audits; a preview setting cannot relax predictive admission.
-	const char* preflight = std::getenv("RISE_FIRE_SEQUENCE_PREFLIGHT");
 	if( (m_firePredictiveRequested && !manifest->PreflightPredictive(error)) ||
-		(!m_firePredictiveRequested && preflight && std::strcmp(preflight,"all")==0 &&
+		(!m_firePredictiveRequested && m_fireSequencePreflight == FireSequencePreflightPolicy::AllFrames &&
 		 !manifest->PreflightAllFrames(error)) ) {
 		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: sequence preflight: %s",error.c_str());
 		return false;
@@ -10969,7 +10968,8 @@ bool Job::AddFireMediumBound(
 		initialFrame,manifest->ChemNormalizationIntervalsNM(),
 		static_cast<unsigned int>(carbon->dimensions[0]),
 		static_cast<unsigned int>(carbon->dimensions[1]),
-		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase);
+		static_cast<unsigned int>(carbon->dimensions[2]),minimum,maximum,scale,optics,*phase,
+		manifest->SourceQualification());
 	phase->release();
 	if( !medium->IsValid() ) {
 		medium->release();
@@ -15922,6 +15922,27 @@ bool Job::FireRasterizerLastRenderCompleted( const IRasterizer* rasterizer ) con
 	return !state || state->LastRenderCompleted();
 }
 
+void Job::AggregateFireRenderStatus(
+	const IMedium& medium,
+	const bool predictiveRequested,
+	std::string& status,
+	bool& invalid )
+{
+	const char* mediumStatus = medium.GetFireRenderFidelityStatus(predictiveRequested);
+	const bool mediumPreview = mediumStatus && std::strcmp(mediumStatus,"preview") == 0;
+	const bool mediumPredictive = mediumStatus && std::strcmp(mediumStatus,"predictive") == 0;
+	if( mediumPredictive && (!predictiveRequested || !medium.FirePredictiveAllowed() ||
+		medium.GetFireRenderReasonCodeCount(predictiveRequested) != 0u) ) {
+		invalid = true;
+		status = "preview";
+	} else if( !mediumPreview && !mediumPredictive ) {
+		invalid = true;
+		status = "preview";
+	} else if( mediumPreview || status.empty() ) {
+		status = mediumStatus;
+	}
+}
+
 bool Job::PrepareFireRenderFidelityMetadata( const bool publishMetadata )
 
 {
@@ -16307,6 +16328,10 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	bool predictiveAllowed = true;
 	bool domainExceeded = false;
 	bool invalidFidelityMetadata = false;
+	// Which remedy the rejection names: the EXR-output hint for a provenance
+	// route problem, the reload hint for qualification drift.
+	bool outputProvenanceHint = false;
+	bool qualificationDrift = false;
 	bool missingOpticalRecord = false;
 	bool hasFireMedia = false;
 	std::vector<FrameStoreOutput::ActiveFireMedium> fireMediaMetadata;
@@ -16348,13 +16373,8 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		} else {
 			recordIds.insert(recordId);
 		}
-		const char* mediumStatus = (*medium)->GetFireRenderFidelityStatus(
-			m_firePredictiveRequested );
-		if( !mediumStatus || std::strcmp(mediumStatus,"preview") != 0 ) {
-			invalidFidelityMetadata = true;
-		} else {
-			status = mediumStatus;
-		}
+		AggregateFireRenderStatus(**medium,m_firePredictiveRequested,status,
+			invalidFidelityMetadata);
 		predictiveAllowed = predictiveAllowed && (*medium)->FirePredictiveAllowed();
 		if( !(*medium)->FireOpticsSupportsWavelengthRange(
 			wavelengthMin,wavelengthMax) ) {
@@ -16394,6 +16414,7 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			(digest == fireAuthoredConfigDigests.end() || digest->second.empty())) ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 			continue;
 		}
 		FrameStoreOutput::ActiveFireMedium item;
@@ -16422,6 +16443,22 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			if( sequenceManifest->second->SourceQualification() == "preview_only" ||
 				item.sourceKind == "heuristic_import" ||
 				item.physicalMapping.rfind("heuristic:",0u) == 0u ) reasons.insert("producer_unqualified");
+			// The medium's fidelity was derived from the qualification it was
+			// constructed with; it must still be the bound manifest's.
+			const MultichannelHeterogeneousMedium* sequenceMedium =
+				dynamic_cast<const MultichannelHeterogeneousMedium*>(binding->medium);
+			if( !sequenceMedium || sequenceMedium->FireSequenceSourceQualification() !=
+				sequenceManifest->second->SourceQualification() ) {
+				GlobalLog()->PrintEx( eLog_Error,
+					"Job:: fire medium '%s': fire cache qualification changed (bound manifest "
+					"'%s', medium built as '%s'); reload the fire_medium / reopen the simulation",
+					managerName.c_str(),sequenceManifest->second->SourceQualification().c_str(),
+					sequenceMedium ? sequenceMedium->FireSequenceSourceQualification().c_str() :
+						"not a fire sequence medium" );
+				invalidFidelityMetadata = true;
+				qualificationDrift = true;
+				reasons.insert("output_provenance_unavailable");
+			}
 		} else {
 			item.mediaKind = "static_authored";
 			item.authoredConfigDigest = digest->second;
@@ -16530,12 +16567,14 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			!sameActiveBindings() ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 		}
 		if( routes.unknownRoute || (routes.sawArtifactOutput &&
 			(routes.unavailableRoute || !routes.sawPrimary ||
 			 routes.derivativeBeforePrimary)) ) {
 			invalidFidelityMetadata = true;
 			reasons.insert("output_provenance_unavailable");
+			outputProvenanceHint = true;
 		}
 	}
 
@@ -16553,9 +16592,11 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		}
 		GlobalLog()->PrintEx( eLog_Error,
 			"Job:: fire render rejected before workers launch (lookup support "
-			"[%g,%g] nm): %s%s", static_cast<double>(wavelengthMin),
+			"[%g,%g] nm): %s%s%s", static_cast<double>(wavelengthMin),
 			static_cast<double>(wavelengthMax), joined.str().c_str(),
-			reasons.find("output_provenance_unavailable") != reasons.end() ?
+			qualificationDrift ?
+			"; fire cache qualification changed; reload the fire_medium / reopen the simulation" : "",
+			outputProvenanceHint ?
 			"; a fire render records its provenance in its primary output, which must be a linear 32-bit EXR: "
 			"make the scene's first file_rasterizeroutput `type EXR`, `bpp 32`, `color_space Rec709RGB_Linear`" : "" );
 		return false;
@@ -17375,6 +17416,25 @@ bool Job::RemovePainter(
 		pFunc2DManager->RemoveItem( name );
 	}
 	return removed;
+}
+
+//! Removes the named scalar painter.  Scalar painters register ONLY in
+//! pScalarPntManager (no pFunc2DManager secondary index, unlike colour
+//! painters), so removal is the single manager entry.  Holders (materials,
+//! media) keep their own reference; as with RemovePainter, no use check.
+bool Job::RemoveScalarPainter(
+	const char* name
+	)
+{
+	if( !name || !name[0] || !pScalarPntManager->GetItem( name ) ) {
+		char msg[256];
+		if( name && name[0] ) std::snprintf( msg, sizeof( msg ), "remove scalar painter: `%s` not found", name );
+		else std::snprintf( msg, sizeof( msg ), "remove scalar painter: no name given" );
+		GlobalLog()->PrintEx( eLog_Error, "Job::RemoveScalarPainter:: %s", msg );
+		RISE::SetFinalizeDiagIfEmpty( msg );
+		return false;
+	}
+	return pScalarPntManager->RemoveItem( name );
 }
 
 //! Removes the given material from the scene

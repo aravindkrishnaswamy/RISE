@@ -32,7 +32,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <new>
+#include <tuple>
 
 namespace RISE
 {
@@ -527,6 +531,32 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 
 		std::atomic<std::uint64_t> ForceContextConstructionAttempts{0u};
 
+		// The force kernels' r271 opt-ins of one run (FireRunConfig.h).  Each distinct
+		// variant compiles its own library once and keeps it for the process: a cache
+		// of immutable compiled pipelines keyed by what they compile, not run state.
+		struct ForceKernelVariant
+		{
+			bool compactViscousStencil=false,nearWallWale=false;
+			float hyperVreman=0.0f;
+			//! RISE_FIRE_VREMAN_ZONE text; it prefixes the source only with the compact stencil.
+			std::string vremanZone;
+			bool operator<(const ForceKernelVariant& other) const
+			{
+				return std::tie(compactViscousStencil,nearWallWale,hyperVreman,vremanZone)<
+					std::tie(other.compactViscousStencil,other.nearWallWale,other.hyperVreman,
+						other.vremanZone);
+			}
+		};
+		ForceKernelVariant ForceVariant(const FireRunConfig& config)
+		{
+			ForceKernelVariant variant;
+			variant.compactViscousStencil=config.Is(FireRunSetting::CompactViscousStencil,"1");
+			variant.nearWallWale=FireProductionForceMetalNearWallWale(config);
+			variant.hyperVreman=FireProductionForceMetalHyperVreman(config);
+			if(const char* zone=config.Get(FireRunSetting::VremanZone))variant.vremanZone=zone;
+			return variant;
+		}
+
 		struct ForceContext
 		{
 			id<MTLDevice> device;
@@ -537,7 +567,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 			bool compactViscousStencil;
 			std::string error;
 
-			ForceContext() : device(nil),compactViscousStencil(false)
+			explicit ForceContext(const ForceKernelVariant& variant) : device(nil),compactViscousStencil(false)
 			{
 				ForceContextConstructionAttempts.fetch_add(1u,std::memory_order_relaxed);
 				device=MTLCreateSystemDefaultDevice();
@@ -550,14 +580,15 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				if( [options respondsToSelector:@selector(setMathMode:)] ) options.mathMode=MTLMathModeSafe;
 				options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
 				std::string librarySource=ForceSource();
-				if( FireProductionForceMetalHyperVreman()>0.0f ) {char prefix[96];
+				if( variant.hyperVreman>0.0f ) {char prefix[96];
 					std::snprintf(prefix,sizeof(prefix),"#define RISE_HYPER_VREMAN ((float)%.9g)\n",
-						static_cast<double>(FireProductionForceMetalHyperVreman()));
+						static_cast<double>(variant.hyperVreman));
 					librarySource=prefix+librarySource;}
-				if( const char* zone=std::getenv("RISE_FIRE_VREMAN_ZONE") ) {
-					const char* compact=std::getenv("RISE_FIRE_COMPACT_VISCOUS_STENCIL");
+				if( !variant.vremanZone.empty() ) {
+					const char* zone=variant.vremanZone.c_str();
+					const bool compact=variant.compactViscousStencil;
 					char side[8]={};unsigned int layer=0u;float scale=-1.0f;
-					if( compact&&std::string(compact)=="1"&&std::sscanf(zone,"%7[a-z]:%u:%f",side,&layer,&scale)==3&&
+					if( compact&&std::sscanf(zone,"%7[a-z]:%u:%f",side,&layer,&scale)==3&&
 						(std::string(side)=="below"||std::string(side)=="above")&&layer>0u&&
 						std::isfinite(scale)&&scale>=0.0f&&scale<=4.0f ) {char prefix[160];
 						std::snprintf(prefix,sizeof(prefix),"#define RISE_VREMAN_ZONE_K %uu\n#define RISE_VREMAN_ZONE_BELOW %d\n"
@@ -565,7 +596,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 							static_cast<double>(scale));
 						librarySource=prefix+librarySource;}
 					unsigned int k0=0u,k1=0u;float rampScale=-1.0f;
-					if( compact&&std::string(compact)=="1"&&std::sscanf(zone,"ramp:%u:%u:%f",&k0,&k1,&rampScale)==3&&
+					if( compact&&std::sscanf(zone,"ramp:%u:%u:%f",&k0,&k1,&rampScale)==3&&
 						k1>k0&&std::isfinite(rampScale)&&rampScale>=0.0f&&rampScale<=4.0f ) {char prefix[160];
 						std::snprintf(prefix,sizeof(prefix),"#define RISE_VREMAN_RAMP_K0 %d\n#define RISE_VREMAN_RAMP_K1 %d\n"
 							"#define RISE_VREMAN_RAMP_SCALE ((float)%.9g)\n",static_cast<int>(k0),static_cast<int>(k1),
@@ -591,11 +622,10 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				buildLambda=pipeline("build_lambda");updateViscous=pipeline("update_viscous_momentum");
 				addGravity=pipeline("add_gravity_momentum");snapshot=pipeline("snapshot_momentum");
 				// r271 A/B: the opt-in compact MAC stencil replaces the stress and
-				// face-force kernels; the selection is fixed for the process.
-				const char* compactOption=std::getenv("RISE_FIRE_COMPACT_VISCOUS_STENCIL");
-				compactViscousStencil=compactOption&&std::string(compactOption)=="1";
+				// face-force kernels; the selection is fixed for the variant.
+				compactViscousStencil=variant.compactViscousStencil;
 				if( compactViscousStencil ) {
-					stress=pipeline(FireProductionForceMetalNearWallWale()?"build_stress_compact_wale":
+					stress=pipeline(variant.nearWallWale?"build_stress_compact_wale":
 						"build_stress_compact");faceForce=pipeline("build_face_force_compact");
 					fixedStress=pipeline("build_stress_fixed_mu_compact");
 				}
@@ -605,7 +635,16 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				updateViscous&&addGravity&&snapshot;}
 		};
 
-		ForceContext& Context() {static ForceContext context;return context;}
+		ForceContext& Context(const FireRunConfig& config)
+		{
+			static std::mutex mutex;
+			static std::map<ForceKernelVariant,std::unique_ptr<ForceContext>> contexts;
+			const ForceKernelVariant variant=ForceVariant(config);
+			std::lock_guard<std::mutex> lock(mutex);
+			std::unique_ptr<ForceContext>& context=contexts[variant];
+			if( !context ) context.reset(new ForceContext(variant));
+			return *context;
+		}
 
 		// Qualification clone from the exact production source, with stores only.
 		// It never replaces the production pipeline or writes its buffers.
@@ -670,10 +709,10 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 			return std::all_of(values.begin(),values.end(),[](float value){return std::isfinite(value);});
 		}
 
-		bool InjectedFailure( const char* stage )
+		// The run's force fault injection (RISE_FIRE_FORCE_TEST_FAILURE=<stage>).
+		bool InjectedFailure( const FireProductionFrozenForceRequest& request,const char* stage )
 		{
-			const char* value=std::getenv("RISE_FIRE_FORCE_TEST_FAILURE");
-			return value&&std::strcmp(value,stage)==0;
+			return FireRunConfig::Or(request.runConfig).Is(FireRunSetting::ForceTestFailure,stage);
 		}
 
 		std::size_t NextPowerOfTwo( std::size_t value )
@@ -775,7 +814,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				}
 				offset+=faceCounts[axis];
 			}
-			ForceContext& context=Context();if( !context.Valid() ) return Fail(error,context.error.c_str());
+			ForceContext& context=Context(FireRunConfig::Or(request.runConfig));if( !context.Valid() ) return Fail(error,context.error.c_str());
 			@autoreleasepool {
 				const std::size_t cellBytes=cells*sizeof(float),faceBytes=faces*sizeof(float);
 				ForceParameters p={static_cast<std::uint32_t>(shape.nx),static_cast<std::uint32_t>(shape.ny),
@@ -810,7 +849,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					options:MTLResourceStorageModeShared];
 				id<MTLBuffer> parameters=[context.device newBufferWithBytes:&p length:sizeof(p)
 					options:MTLResourceStorageModeShared];
-				if( InjectedFailure("buffer") ) faceVelocity=nil;
+				if( InjectedFailure(request,"buffer") ) faceVelocity=nil;
 				if( !rho||!nu||!faceRho||!momentum||!faceVelocity||!cellVelocity||!stress||
 					!eddy||!mu||!viscous||!gravity||!parameters )
 					return Fail(error,"production frozen-force Metal buffer allocation failed");
@@ -827,12 +866,12 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				}
 				if( actual>certifiedBytes||actual>(UINT64_C(1)<<31u) )
 					return Fail(error,"production frozen-force Metal actual allocation exceeds certificate");
-				id<MTLCommandBuffer> command=InjectedFailure("command-allocation")?
+				id<MTLCommandBuffer> command=InjectedFailure(request,"command-allocation")?
 					nil:[context.queue commandBuffer];
 				if( !command ) return Fail(error,"production frozen-force Metal command allocation failed");
 				auto encode=[&](id<MTLComputePipelineState> pipeline,
 					const id<MTLBuffer>* bound,std::size_t boundCount,std::size_t count) -> bool {
-					id<MTLComputeCommandEncoder> encoder=InjectedFailure("encoder")?
+					id<MTLComputeCommandEncoder> encoder=InjectedFailure(request,"encoder")?
 						nil:[command computeCommandEncoder];if( !encoder ) return false;
 					for( std::size_t i=0u;i<boundCount;++i ) [encoder setBuffer:bound[i] offset:0 atIndex:i];
 					Dispatch(encoder,pipeline,count);[encoder endEncoding];return true;
@@ -847,7 +886,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					!encode(context.faceForce,forceBuffers,8u,faces) )
 					return Fail(error,"production frozen-force Metal encoder allocation failed");
 				[command commit];[command waitUntilCompleted];
-				if( InjectedFailure("command")||[command status]!=MTLCommandBufferStatusCompleted ) {
+				if( InjectedFailure(request,"command")||[command status]!=MTLCommandBufferStatusCompleted ) {
 					const std::string detail=MetalError("production frozen-force Metal command failed",[command error]);
 					return Fail(error,detail.c_str());
 				}
@@ -873,7 +912,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					computed.gravityMomentumRateKGPerM2S2[axis])||!AllFinite(
 					computed.gravityMomentumIncrementKGPerM2S[axis]) )
 					return Fail(error,"production frozen-force Metal output is nonfinite");
-				if( InjectedFailure("output")&&
+				if( InjectedFailure(request,"output")&&
 					!computed.beginningViscousMomentumRateKGPerM2S2[0].empty() )
 					computed.beginningViscousMomentumRateKGPerM2S2[0][0]=
 						std::numeric_limits<float>::quiet_NaN();
@@ -936,7 +975,8 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				input.molecularKinematicViscosityM2PerS,input.cellGasPhaseSourceRateKGPerM3S,
 				input.packedFaceDensityKGPerM3,input.packedMomentumKGPerM2S};
 			const std::size_t inputBytes[]={cellBytes,cellBytes,cellBytes,faceBytes,faceBytes};
-			ForceContext& context=Context();if( !context.Valid() ) return Fail(error,context.error.c_str());
+			ForceContext& context=Context(FireRunConfig::Or(input.runConfig));
+			if( !context.Valid() ) return Fail(error,context.error.c_str());
 			id<MTLCommandQueue> callerQueue=[input.commandBuffer commandQueue];
 			if(input.bottomFuelMask&&(input.boundary[4]!=FireProductionProjectionWall||
 				[input.bottomFuelMask storageMode]!=MTLStorageModePrivate||
@@ -1094,7 +1134,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					request.force.beginningMomentumKGPerM2S[axis].end(),packedMomentum.begin()+offset);
 				offset+=faceCounts[axis];
 			}
-			ForceContext& context=Context();if( !context.Valid() ) return Fail(error,context.error.c_str());
+			ForceContext& context=Context(FireRunConfig::Or(request.force.runConfig));if( !context.Valid() ) return Fail(error,context.error.c_str());
 			@autoreleasepool {
 				const std::size_t cellBytes=cells*sizeof(float),faceBytes=faces*sizeof(float);
 				auto sharedBytes=[&](const void* source,std::size_t bytes) -> id<MTLBuffer> {
@@ -1326,7 +1366,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 		FireProductionForceVelocityTrace& trace,std::string* error)
 	{
 		// The trace clones the legacy stress kernel, so it cannot observe the r271 stencil.
-		if( Context().compactViscousStencil )
+		if( Context(FireRunConfig::Or(request.force.runConfig)).compactViscousStencil )
 			return Fail(error,"production force velocity trace has no compact viscous stencil clone");
 		return EvaluateNonpressureMomentumMetalComparator(request,result,diagnostics,error,&trace);
 	}
@@ -1449,7 +1489,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				}
 				offset+=faceCounts[axis];
 			}
-			ForceContext& context=Context();if( !context.Valid() ) return Fail(error,context.error.c_str());
+			ForceContext& context=Context(FireRunConfig::Or(request.runConfig));if( !context.Valid() ) return Fail(error,context.error.c_str());
 			@autoreleasepool {
 				const std::size_t cellBytes=cells*sizeof(float),faceBytes=faces*sizeof(float);
 				const std::size_t padded=NextPowerOfTwo(std::max(cells,faces));
@@ -1493,7 +1533,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				id<MTLBuffer> rho=privateBuffer(cellBytes),nu=privateBuffer(cellBytes);
 				id<MTLBuffer> faceRho=privateBuffer(faceBytes),momentum=privateBuffer(faceBytes);
 				id<MTLBuffer> faceVelocity=privateBuffer(faceBytes),cellVelocity=privateBuffer(3u*cellBytes);
-				id<MTLBuffer> stress=InjectedFailure("resident-local-shared")?
+				id<MTLBuffer> stress=InjectedFailure(request,"resident-local-shared")?
 					sharedBuffer(9u*cellBytes):privateBuffer(9u*cellBytes);
 				id<MTLBuffer> eddy=privateBuffer(cellBytes);
 				id<MTLBuffer> mu=privateBuffer(cellBytes),viscous=privateBuffer(faceBytes);
@@ -1629,7 +1669,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				}
 				if(!SelectFireProductionViscousSchedule(request.timeStepS,
 					observed.outwardLambdaPerS,selectedSchedule,error))return false;
-				if( captureIntermediateStates ) {snapshots=InjectedFailure("resident-snapshot")?
+				if( captureIntermediateStates ) {snapshots=InjectedFailure(request,"resident-snapshot")?
 					nil:privateBuffer(8u*faceBytes);
 					if( !snapshots ) return Fail(error,"production resident force snapshot allocation failed");
 					const std::uint64_t snapshotBytes=[snapshots allocatedSize];
@@ -1639,7 +1679,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				if( actual>certifiedBytes||actual>(UINT64_C(1)<<31u) )
 					return Fail(error,"production resident force advance allocation exceeds certificate");
 				markPhase("production resident force advance failed");
-				id<MTLCommandBuffer> advance=InjectedFailure("resident-command-allocation")?
+				id<MTLCommandBuffer> advance=InjectedFailure(request,"resident-command-allocation")?
 					nil:[context.queue commandBuffer];if( !advance )
 					return Fail(error,"production resident force advance command allocation failed");
 				for( std::uint32_t substep=0u;substep<selectedSchedule.substepCount;++substep ) {
@@ -1662,7 +1702,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 				if( !begin(advance,context.addGravity,gravityBuffers,3u,faces) )
 					return Fail(error,"production resident force gravity encoder failed");
 				id<MTLBuffer> injectedInterstageStage=nil;
-				if( InjectedFailure("resident-interstage-transfer") ) {
+				if( InjectedFailure(request,"resident-interstage-transfer") ) {
 					injectedInterstageStage=sharedBuffer(faceBytes);
 					id<MTLBlitCommandEncoder> injectedBlit=injectedInterstageStage?
 						[advance blitCommandEncoder]:nil;
@@ -1673,7 +1713,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					[injectedBlit endEncoding];
 				}
 				id<MTLBuffer> injectedInterstageUpload=nil;
-				if( InjectedFailure("resident-interstage-upload") ) {
+				if( InjectedFailure(request,"resident-interstage-upload") ) {
 					injectedInterstageUpload=sharedBuffer(faceBytes);
 					id<MTLBlitCommandEncoder> injectedBlit=injectedInterstageUpload?
 						[advance blitCommandEncoder]:nil;
@@ -1684,7 +1724,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					[injectedBlit endEncoding];
 				}
 				CommitResidentForceCommand(advance);[advance waitUntilCompleted];
-				if( InjectedFailure("resident-command")||
+				if( InjectedFailure(request,"resident-command")||
 					[advance status]!=MTLCommandBufferStatusCompleted )
 					return Fail(error,"production resident force advance command failed");
 				observed.advanceDeviceElapsedMS=([advance GPUEndTime]-[advance GPUStartTime])*1000.0;
@@ -1725,6 +1765,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 						trackedAllocationBytes!=residentBytes+uploadBytes )
 						return Fail(error,"production resident force allocation topology changed");
 					FireProductionProjectionRequest projectionRequest;
+					projectionRequest.runConfig=request.runConfig;
 					projectionRequest.shape=request.shape;projectionRequest.timeStepS=request.timeStepS;
 					projectionRequest.ambientDensityKGPerM3=request.ambientDensityKGPerM3;
 					projectionRequest.boundary=request.boundary;
@@ -1742,13 +1783,13 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 						momentumOffset+=faceCounts[axis];
 					}
 					id<MTLBuffer> injectedResidentInput=nil;
-					if( InjectedFailure("resident-shared-input") ) {
+					if( InjectedFailure(request,"resident-shared-input") ) {
 						injectedResidentInput=sharedBuffer(cellBytes);
 						residentProjection.divergenceTargetPerS=injectedResidentInput;
-					} else if( InjectedFailure("resident-short-input") ) {
+					} else if( InjectedFailure(request,"resident-short-input") ) {
 						injectedResidentInput=privateBuffer(sizeof(float));
 						residentProjection.divergenceTargetPerS=injectedResidentInput;
-					} else if( InjectedFailure("resident-alias-input") ) {
+					} else if( InjectedFailure(request,"resident-alias-input") ) {
 						residentProjection.provisionalMomentumKGPerM2S[1]=faceRho;
 					}
 					FireProductionProjectionResult projected;
@@ -1780,7 +1821,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					*composedResult=std::move(computed);diagnostics=observed;
 					if( error ) error->clear();forceCompleted=true;return true;
 				}
-				id<MTLBuffer> stageEddy=InjectedFailure("resident-staging")?
+				id<MTLBuffer> stageEddy=InjectedFailure(request,"resident-staging")?
 					nil:sharedBuffer(cellBytes),stageMu=sharedBuffer(cellBytes);
 				id<MTLBuffer> stageViscous=sharedBuffer(faceBytes),stageGravity=sharedBuffer(faceBytes);
 				id<MTLBuffer> stageMomentum=sharedBuffer(faceBytes);
@@ -1815,7 +1856,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					trackedAllocationCount!=expectedAllocationCount||
 					trackedAllocationBytes!=residentBytes+uploadBytes+snapshotBytes+stageBytes )
 					return Fail(error,"production resident force allocation topology changed");
-				id<MTLCommandBuffer> staging=InjectedFailure("resident-staging-command")?
+				id<MTLCommandBuffer> staging=InjectedFailure(request,"resident-staging-command")?
 					nil:[context.queue commandBuffer];if( !staging )
 					return Fail(error,"production resident force staging command allocation failed");
 				id<MTLBlitCommandEncoder> blit=[staging blitCommandEncoder];if( !blit )
@@ -1917,7 +1958,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 		try {
 			FireProductionMetalFrozenForceResidentState state;
 			if( !AdvanceFireProductionFrozenForceMetalResidentState(request,state,error) ) return false;
-			ForceContext& context=Context();
+			ForceContext& context=Context(FireRunConfig::Or(request.runConfig));
 			const std::size_t faces=FireProductionProjectionFaceCount(request.shape,0u)+
 				FireProductionProjectionFaceCount(request.shape,1u)+
 				FireProductionProjectionFaceCount(request.shape,2u);
@@ -1967,25 +2008,20 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 		return AdvanceFireProductionFrozenForceMetalImpl(forceRequest,false,&divergenceTargetPerS,
 			&result,0,unpublishedForce,unpublishedDiagnostics,error);
 	}
-	bool FireProductionForceMetalNearWallWale()
+	bool FireProductionForceMetalNearWallWale(const FireRunConfig& config)
 	{
-		static const bool selected=[](){const char* option=std::getenv("RISE_FIRE_NEAR_WALL_WALE");
-			const char* compact=std::getenv("RISE_FIRE_COMPACT_VISCOUS_STENCIL");
-			return option&&std::string(option)=="1"&&compact&&std::string(compact)=="1";}();
-		return selected;
+		return config.Is(FireRunSetting::NearWallWale,"1")&&config.Is(FireRunSetting::CompactViscousStencil,"1");
 	}
-	float FireProductionForceMetalHyperVreman()
+	float FireProductionForceMetalHyperVreman(const FireRunConfig& config)
 	{
-		static const float selected=[](){const char* option=std::getenv("RISE_FIRE_HYPER_VREMAN");
-			const char* compact=std::getenv("RISE_FIRE_COMPACT_VISCOUS_STENCIL");
-			if( !option||!compact||std::string(compact)!="1" ) return 0.0f;
-			char* end=nullptr;const float value=std::strtof(option,&end);
-			return end!=option&&*end=='\0'&&std::isfinite(value)&&value>0.0f&&value<=1.0f?value:0.0f;}();
-		return selected;
+		const char* option=config.Get(FireRunSetting::HyperVreman);
+		if( !option||!config.Is(FireRunSetting::CompactViscousStencil,"1") ) return 0.0f;
+		char* end=nullptr;const float value=std::strtof(option,&end);
+		return end!=option&&*end=='\0'&&std::isfinite(value)&&value>0.0f&&value<=1.0f?value:0.0f;
 	}
-	bool FireProductionForceMetalCompactViscousStencil()
+	bool FireProductionForceMetalCompactViscousStencil(const FireRunConfig& config)
 	{
-		ForceContext& context=Context();return context.Valid()&&context.compactViscousStencil;
+		ForceContext& context=Context(config);return context.Valid()&&context.compactViscousStencil;
 	}
 	std::string FireProductionForceMetalKernelSourceSHA256()
 	{
@@ -2014,7 +2050,7 @@ kernel void snapshot_momentum(device const float* momentum [[buffer(0)]],device 
 					if(std::max(before.currentRSSBytes,before.physicalFootprintBytes)>=ceiling-reserve){
 						refusal=1u;after=before;telemetry=true;return false;}
 					if(mode>=2u){
-						entered=true;auto& context=Context();
+						entered=true;auto& context=Context(FireRunConfig::Default());
 						if(!context.Valid()){refusal=5u;return false;}
 						registry=[context.device registryID];deviceLimit=[context.device maxThreadgroupMemoryLength];
 						const std::array<id<MTLComputePipelineState>,14> pipelines={{context.setupFace,context.cellVelocity,context.stress,context.faceForce,context.phaseSource,context.fixedStress,context.prepareMu,context.prepareInverseDensity,context.reduceMax,context.storeMaximum,context.buildLambda,context.updateViscous,context.addGravity,context.snapshot}};

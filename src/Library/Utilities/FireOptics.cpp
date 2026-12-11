@@ -2509,35 +2509,73 @@ namespace RISE
 		return CondensedG(633.0);
 	}
 
+	bool FireOpticsPreset::IsQualifiedPredictiveRecordId( const std::string& recordId )
+	{
+		// Extension point (Phase 2/3): PredictiveWithWaterMistV2().RecordId()
+		// joins this set once that record exists.  It is not available in
+		// Phase 0.
+		return !recordId.empty() && recordId == PredictiveV1().RecordId();
+	}
+
 	FireFidelityEvaluation FireOpticsPreset::EvaluateFidelity(
 		const bool predictiveRequested,
 		const bool hasNonzeroCondensedInventory,
 		const bool hasChemChannels
 		) const
 	{
+		return EvaluateFidelity(predictiveRequested,hasNonzeroCondensedInventory,
+			hasChemChannels,false,std::string());
+	}
+
+	FireFidelityEvaluation FireOpticsPreset::EvaluateFidelity(
+		const bool predictiveRequested,
+		const bool hasNonzeroCondensedInventory,
+		const bool hasChemChannels,
+		const bool sequenceBacked,
+		const std::string& sourceQualification
+		) const
+	{
 		FireFidelityEvaluation result;
 		result.predictiveAllowed = false;
 		result.renderFidelityStatus = "preview";
+		// The one qualified producer path in Phase 0: a predictive_qualified
+		// sequence with fire-chem-none-v1 (no chem channels) and no condensed
+		// organics.  Everything else keeps both producer reasons.  The optical
+		// record is not a producer property: an unqualified record is refused
+		// by qualified_record_override below, not blamed on the producer.
+		const bool qualifiedProducer = sequenceBacked &&
+			sourceQualification == "predictive_qualified" &&
+			!hasChemChannels && !hasNonzeroCondensedInventory;
 		if( hasChemChannels ) {
 			result.reasonCodes.push_back("missing_chem_record");
-		} else {
+		} else if( !qualifiedProducer ) {
 			result.reasonCodes.push_back("chem_none_unqualified");
 		}
 		if( hasNonzeroCondensedInventory ) {
 			result.reasonCodes.push_back(m_condensedPredictiveReason);
 		}
-		result.reasonCodes.push_back("producer_unqualified");
+		if( !qualifiedProducer ) {
+			result.reasonCodes.push_back("producer_unqualified");
+		}
 		if( !predictiveRequested ) {
 			result.reasonCodes.push_back("requested_preview");
 		}
-		if( IsSynthetic() || (m_recordClass == PredictiveOpticalPreset &&
-			m_recordId != PredictiveV1().RecordId()) ) {
+		// A default-constructed or refused preset holds no optical record at all;
+		// any other record outside the approved predictive set is an override.
+		if( !m_valid || m_recordClass == InvalidRecord ) {
+			result.reasonCodes.push_back("missing_optical_record");
+		} else if( m_recordClass != PredictiveOpticalPreset ||
+			!IsQualifiedPredictiveRecordId(m_recordId) ) {
 			result.reasonCodes.push_back("qualified_record_override");
 		}
 		std::sort(result.reasonCodes.begin(), result.reasonCodes.end());
 		result.reasonCodes.erase(
 			std::unique(result.reasonCodes.begin(), result.reasonCodes.end()),
 			result.reasonCodes.end() );
+		if( predictiveRequested && result.reasonCodes.empty() ) {
+			result.predictiveAllowed = true;
+			result.renderFidelityStatus = "predictive";
+		}
 		return result;
 	}
 

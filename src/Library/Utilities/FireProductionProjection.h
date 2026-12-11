@@ -115,6 +115,8 @@ namespace RISE
 	//! Complete inputs for one variable-density MAC projection solve: cell gas
 	//! density, provisional face momenta, divergence target, boundaries, optional
 	//! lower-z burner inlet, and open-boundary classification/head policies.
+	class FireRunConfig;
+
 	struct FireProductionProjectionRequest
 	{
 		FireProductionProjectionShape shape;
@@ -141,6 +143,12 @@ namespace RISE
 		//! standalone 16), doubled up to 64 while validation fails (r226: extra work, never
 		//! extra tolerance). False keeps the historical standalone schedule.
 		bool cpuResidentSchedule;
+		//! M8c: fast mode's early V-cycle stop on the CPU resident schedule (the run's
+		//! FireSim::FireFastAdaptiveVCycles); false keeps the fixed schedule.
+		bool fastAdaptiveVCycles=false;
+		//! The run's settings for the Metal projection's diagnostics (restoration
+		//! probes, fault injection, fast mode); null: the defaults.
+		const FireRunConfig* runConfig=nullptr;
 
 		FireProductionProjectionRequest() : timeStepS(0.0f),ambientDensityKGPerM3(0.0f),
 			injectedGasDensityKGPerM3(0.0f),

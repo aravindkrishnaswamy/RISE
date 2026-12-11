@@ -142,6 +142,10 @@ V Parameters(double tier, bool cpu, bool fast, double endS)
 	if (const char* fuel = std::getenv("RISE_M8B_FUEL")) m.emplace_back("fuel", V::String(fuel));
 	// Stage W2 wood condensable organic yield.
 	if (const char* cond = std::getenv("RISE_M8B_CONDENSABLE_YIELD")) m.emplace_back("condensable_yield", V::String(cond));
+	// The CPU worker count: the run-control parameter `workers` (never keyed). The child
+	// takes it from its command-line environment; the fire library never reads it there.
+	if (const char* workers = std::getenv("RISE_FIRE_WORKERS"))
+		m.emplace_back("workers", V::Unsigned(static_cast<std::uint64_t>(std::strtoul(workers, nullptr, 10))));
 	return V::MapValue(m);
 }
 

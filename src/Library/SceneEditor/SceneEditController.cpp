@@ -21554,6 +21554,19 @@ bool SceneEditController::PrepareSceneLive_( const std::string& simulation,
 		for( const auto& s : specs ) if( s.name == simulation ) spec = &s;
 		if( !spec ) return LiveFail( error, "the scene declares no simulation named `" + simulation + "`" );
 		if( spec->solverId.empty() ) return LiveFail( error, "`" + simulation + "` is a " + spec->keyword + " (no solver to run)" );
+		// Phase 0 slice 1f: a coupled simulation runs only in its coupled run (the rule
+		// rise-sim and planning use).  Live playback steps one solver alone, which would
+		// drop the coupling, so it refuses and names the run to bake instead.
+		if( Simulation::SceneSimulationCoupled( specs, *spec ) ) {
+			const Simulation::SceneSimulationSpec* run = Simulation::SceneCoupledRunOf( specs, *spec );
+			if( run && run != spec )
+				return LiveFail( error, "`" + simulation + "` is a member of simulation_group `" + run->name +
+					"` and runs only in that coupled run, which live playback cannot step; bake `" + run->name +
+					"` (rise-sim bake <scene> " + run->name + ") and play its cache" );
+			return LiveFail( error, "`" + simulation + "` reads other simulations through port_source and runs only "
+				"as that coupled run, which live playback cannot step; bake it (rise-sim bake <scene> " + simulation +
+				") and play its cache" );
+		}
 		// Its consumer: a simulated_mesh_geometry some object renders, bound by `source`.
 		IGeometryManager* geometries = mJob.GetGeometries();
 		struct Names : public IEnumCallback<const char*>

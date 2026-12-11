@@ -276,6 +276,32 @@ namespace RISE
 		bool FireRasterizerLastRenderCompleted( const IRasterizer* rasterizer ) const;
 
 	public:
+		//! How a preview (non-predictive) fire medium verifies its cache when it is
+		//! added: OnDemand verifies each frame payload as it is loaded; AllFrames
+		//! verifies every payload up front (offline audits).  A predictive medium
+		//! always runs the predictive preflight; no policy relaxes it.  A job
+		//! setting: it survives a scene clear.  The default is OnDemand; the
+		//! process environment is never read for it (the former
+		//! RISE_FIRE_SEQUENCE_PREFLIGHT=all is SetFireSequencePreflightPolicy(AllFrames)).
+		enum class FireSequencePreflightPolicy { OnDemand, AllFrames };
+		void SetFireSequencePreflightPolicy( FireSequencePreflightPolicy policy ) { m_fireSequencePreflight = policy; }
+		FireSequencePreflightPolicy GetFireSequencePreflightPolicy() const { return m_fireSequencePreflight; }
+
+		//! One step of the monotonic fire render-status aggregation over the
+		//! active media (PrepareFireRenderFidelityMetadata calls it per fire
+		//! medium).  "preview" is absorbing: once any medium is preview, the
+		//! render is preview whatever order the media come in.  A medium may
+		//! claim "predictive" only when predictive was requested, it allows
+		//! predictive and it reports no reason code; a claim that breaks this,
+		//! or any status outside {"preview","predictive"}, sets `invalid` (and
+		//! makes the status preview).  `status` starts empty.
+		static void AggregateFireRenderStatus(
+			const IMedium& medium,
+			bool predictiveRequested,
+			std::string& status,
+			bool& invalid );
+
+	public:
 		//! Snapshot of every parameter each `Set*Rasterizer` accepts.
 		//! Recorded into `rasterizerRegistry` alongside the instance
 		//! so editing a single param can re-instantiate with all the
@@ -401,6 +427,7 @@ namespace RISE
 		std::map<const IFunction1D*, std::vector<unsigned char> >
 											fireFunction1DDefinitionRecords;
 		bool										m_firePredictiveRequested = false;
+		FireSequencePreflightPolicy					m_fireSequencePreflight = FireSequencePreflightPolicy::OnDemand;
 		std::string FinalizeFireAuthoredConfigDigest(
 			const IMedium& medium,
 			const std::vector<unsigned char>& authoredParameterRecord,
@@ -3568,6 +3595,9 @@ namespace RISE
 		bool RemovePainter(
 			const char* name								///< [in] Name of the painter to remove
 			);
+
+		//! Removes the named scalar painter (see IJob::RemoveScalarPainter).
+		bool RemoveScalarPainter( const char* name );
 
 		//! Removes the given material from the scene
 		/// \return TRUE if successful, FALSE otherwise

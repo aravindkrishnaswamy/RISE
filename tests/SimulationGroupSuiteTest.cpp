@@ -503,6 +503,68 @@ int Run()
 		Check(specs.size() == 3 && specs[2].parameters.Find("connect") && specs[2].parameters.Find("connect")->GetArray().size() == 2,
 			"the group's fields are recorded");
 	}
+	// ---------------------------------------------------------------- one coupled rule (Phase 0 slice 1f)
+	{
+		// SceneSimulationCoupled: a group member, or a simulation with port_source lines.
+		// SceneCoupledRunOf: the run rise-sim bakes it in (and live playback refuses it).
+		const fs::path dir = root/"coupled";
+		fs::create_directories(dir, ec);
+		const std::string feed = "\tport_source\tcollider_surface from drop.bodies via rigid_surface body=ball\n";
+		WriteText(dir/"group.RISEscene", SceneText("0.05", Group));
+		WriteText(dir/"alone.RISEscene", SceneText("0.05", ""));
+		WriteText(dir/"fed.RISEscene", SceneText("0.05", "", feed));
+		Scene g, a, f;
+		Check(Load(dir/"group.RISEscene", g) && Load(dir/"alone.RISEscene", a) && Load(dir/"fed.RISEscene", f),
+			"the coupled-rule scenes load");
+		if (g.J() && a.J() && f.J()) {
+			const auto gs = g.J()->SimulationSpecs(), as = a.J()->SimulationSpecs(), fs_ = f.J()->SimulationSpecs();
+			auto spec = [](const std::vector<SceneSimulationSpec>& specs, const std::string& n) -> const SceneSimulationSpec* {
+				for (const auto& s : specs) if (s.name == n) return &s;
+				return nullptr;
+			};
+			const SceneSimulationSpec *gDrop = spec(gs, "drop"), *gSheet = spec(gs, "sheet"), *gTramp = spec(gs, "tramp");
+			const SceneSimulationSpec *aDrop = spec(as, "drop"), *aSheet = spec(as, "sheet");
+			const SceneSimulationSpec *fDrop = spec(fs_, "drop"), *fSheet = spec(fs_, "sheet");
+			Check(gDrop && gSheet && gTramp && aDrop && aSheet && fDrop && fSheet, "the simulations are declared");
+			if (gDrop && gSheet && gTramp && aDrop && aSheet && fDrop && fSheet) {
+				Check(SceneSimulationCoupled(gs, *gDrop) && SceneSimulationCoupled(gs, *gSheet) &&
+					SceneCoupledRunOf(gs, *gDrop) == gTramp && SceneCoupledRunOf(gs, *gSheet) == gTramp,
+					"group members are coupled, and run in their group");
+				Check(SceneCoupledRunOf(gs, *gTramp) == gTramp, "a group is its own coupled run");
+				Check(!SceneSimulationCoupled(as, *aDrop) && !SceneSimulationCoupled(as, *aSheet) &&
+					!SceneCoupledRunOf(as, *aDrop) && !SceneCoupledRunOf(as, *aSheet), "uncoupled simulations have no coupled run");
+				Check(SceneSimulationCoupled(fs_, *fSheet) && SceneCoupledRunOf(fs_, *fSheet) == fSheet,
+					"a port_source simulation is coupled, and is its own coupled run");
+				Check(!SceneSimulationCoupled(fs_, *fDrop) && !SceneCoupledRunOf(fs_, *fDrop),
+					"the simulation it reads is not coupled by that");
+			}
+			// The status offers live playback (interactive) only for an uncoupled simulation.
+			const auto gst = Statuses(g), ast = Statuses(a);
+			Check(Find(ast, "drop") && Find(ast, "drop")->interactive && Find(ast, "sheet") && Find(ast, "sheet")->interactive,
+				"uncoupled rigid and cloth simulations are interactive");
+			Check(Find(gst, "drop") && !Find(gst, "drop")->interactive && Find(gst, "sheet") && !Find(gst, "sheet")->interactive &&
+				!Find(gst, "drop")->expectedKey.empty(), "group members are configured but not offered as interactive");
+		}
+		// A group member with port_source lines of its own would be coupled twice: the group refuses it,
+		// in planning and in rise-sim (before, the group's bake ignored the member's port_source).
+		WriteText(dir/"twice.RISEscene", SceneText("0.05", Group, feed));
+		Scene t;
+		Check(Load(dir/"twice.RISEscene", t), "the twice-coupled scene loads");
+		if (t.J()) {
+			const auto st = Statuses(t);
+			const SceneSimulationStatus* tramp = Find(st, "tramp");
+			Check(tramp && tramp->expectedKey.empty() &&
+				tramp->error.find("member sheet has port_source lines") != std::string::npos,
+				"planning refuses a group whose member also has port_source lines", tramp ? tramp->error : "");
+			const SceneSimulationStatus* sheet = Find(st, "sheet");
+			Check(sheet && sheet->expectedKey.empty() && sheet->state == SceneSimulationState::Failed &&
+				sheet->error.find("member of simulation_group tramp cannot have port_source lines") != std::string::npos,
+				"and the member shows why, with no key of its own", sheet ? sheet->error : "");
+		}
+		std::string out;
+		Check(Worker({"bake", (dir/"twice.RISEscene").string(), "tramp"}, &out) == WorkerFailed &&
+			out.find("member sheet has port_source lines") != std::string::npos, "rise-sim refuses to bake it", out);
+	}
 	// ---------------------------------------------------------------- bake = programmatic group
 	{
 		std::string out;

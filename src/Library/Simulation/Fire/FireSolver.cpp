@@ -16,11 +16,10 @@
 #include "../../Utilities/FireProductionCompute.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireSimulationRecords.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "FireRun.h"
 #include "FireParameterSchema.h"   // M5c: FireEstimateCapabilities
 #include "FireCPUBackend.h"        // M8b
-#endif
+#include "FireStepRunner.h"        // Phase 0 slice 1c: the run's own state
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +37,9 @@
 #include <mutex>
 #include <sstream>
 #include <system_error>
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <process.h>
+#else
 #include <pthread.h>
 #endif
 
@@ -56,19 +57,18 @@ bool Fail(std::string& error,const std::string& message)
 
 // ---------------------------------------------------------------- options
 //
-// Every RISE_FIRE_* variable that changes results on the production path is a
-// parameter (the list was taken from every getenv on that path in
-// src/Library: FireRunDriver/FireRunFrames, FireCase, FireFastMode,
-// FireProductionSourceKernel.h and the Metal force/advection sources).  The
-// effective value of a text option is the exact environment text the library
-// parses ("" = unset, the library default), so applying it reproduces the
-// historical behaviour byte for byte.  A JSON number is converted to its
-// shortest round-trip decimal text.
+// Every run setting that changes results on the production path is a
+// parameter (FireRunConfig.h; the settings keep their historical RISE_FIRE_*
+// names).  The effective value of a text option is the exact setting text the
+// library parses ("" = unset, the library default), so the run configuration
+// built from it reproduces the historical behaviour byte for byte.  A JSON
+// number is converted to its shortest round-trip decimal text.  The library
+// never reads these settings from the process environment.
 
 enum class Kind { Flag, Level, Text };
 struct OptionSpec {
 	const char* parameter;
-	const char* environment;
+	const char* environment;     // the run setting's documented name (FireRunConfig.h)
 	Kind kind;
 	unsigned maxLevel;           // Level: 0..maxLevel, 0 = unset
 	const char* defaultText;     // Text: effective value when unset ("" = none)
@@ -131,6 +131,12 @@ std::string ShortestText(double x)
 	}
 	return buffer;
 }
+bool IsSootClosureOption(const std::string& parameter)
+{
+	return parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
+		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
+		parameter=="soot_self_absorption";
+}
 bool VremanZone(const std::string& t)
 {
 	// The two forms FireProductionForceMac.mm accepts, consumed completely.
@@ -179,36 +185,16 @@ const std::vector<OptionSpec>& Options()
 	};
 	return options;
 }
-constexpr const char* fastModeEnvironment = "RISE_FIRE_FAST_MODE";
-
-#if defined(RISE_ENABLE_OPENVDB)
-// M8b: how Configure hands the backend to the fire library (FireRun::FireCPUBackendRequested).
-// Not a legacy default: Configure writes it from the parameter and never reads it.
-// (Inside the OpenVDB block, its only user, so a build without OpenVDB has no unused constant.)
-constexpr const char* backendEnvironment = "RISE_FIRE_BACKEND";
-// Soot-closure option helpers: their only callers are in this OpenVDB block too.
-bool IsSootClosureOption(const std::string& parameter)
-{
-	return parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
-		parameter=="soot_ltb_diameter_nm" || parameter=="soot_radiative_fraction_cap" ||
-		parameter=="soot_self_absorption";
-}
-bool SkipLegacyEnvironmentDefault(const std::string& parameter)
-{
-	return FireSolverOptionKeyedOnlyWhenSet(parameter) ||
-		parameter=="soot_lsp_prefactor" || parameter=="soot_ltb_mixing_cap" ||
-		parameter=="soot_ltb_diameter_nm";
-}
 using namespace RISE::FireRun;
 
 // M8b: the CPU backend's status evidence (docs/SIMULATION_SOLVER_CONTRACT.md section 10).
 std::string CPUBackendDetail()
 {
 	return "experimental (M8): the r190 projected-Heun CPU owner with the r264 centred momentum carrier, "
-		"selected by parameter backend \"cpu\"; deterministic at any RISE_FIRE_WORKERS count; agrees with Metal "
+		"selected by parameter backend \"cpu\"; deterministic at any worker count (parameter workers); agrees with Metal "
 		"to binary32 rounding over the first steps of a coarse case (not bit-identical; trajectories decorrelate "
-		"later); refuses the Metal-only opt-in operators; built and tested on macOS with and without Metal, "
-		"Windows and Android not compiled";
+		"later); refuses the Metal-only opt-in operators; built and tested on macOS with and without Metal "
+		"and on Windows (no Metal, no OpenVDB)";
 }
 
 constexpr char legacyName[] = "legacy";
@@ -218,8 +204,8 @@ constexpr char checkpointFormat[] = "rise.fire.methane.solver-checkpoint.v1";
 constexpr std::size_t frameBudget = std::size_t(1024)<<20; // the legacy importer's frame budget
 constexpr double capstoneCadenceS = 0.0625;
 
-// Environment text of an option value ("" = leave the variable unset).
-std::string EnvironmentText(const OptionSpec& o,const V& value)
+// Setting text of an option value ("" = leave the setting unset).
+std::string SettingText(const OptionSpec& o,const V& value)
 {
 	switch (o.kind) {
 	case Kind::Flag: return value.GetBoolean() ? "1" : "";
@@ -233,26 +219,6 @@ std::string EnvironmentText(const OptionSpec& o,const V& value)
 	}
 	}
 	return {};
-}
-
-// Legacy environment value -> parameter value; false: malformed.
-bool FromEnvironment(const OptionSpec& o,const std::string& text,V& value)
-{
-	switch (o.kind) {
-	case Kind::Flag:
-		if (text!="0" && text!="1") return false;
-		value=V::Bool(text=="1");
-		return true;
-	case Kind::Level:
-		if (text.size()!=1 || text[0]<'0' || static_cast<unsigned>(text[0]-'0')>o.maxLevel) return false;
-		value=V::Unsigned(static_cast<std::uint64_t>(text[0]-'0'));
-		return true;
-	case Kind::Text:
-		if (!o.valid(text)) return false;
-		value=V::String(text);
-		return true;
-	}
-	return false;
 }
 
 // Parameter value (CBOR from JSON or canonical CBOR) -> canonical value.
@@ -282,42 +248,10 @@ bool FromParameter(const OptionSpec& o,const V& input,V& value,std::string& erro
 	return Fail(error,name+" is not understood");
 }
 
-// ---------------------------------------------------------------- process-wide state
-
-// The fire library caches most option values on first use, so the options
-// are applied to the process environment once (transitional, see Configure).
-struct ProcessState {
-	std::mutex mutex;
-	bool applied=false;
-	std::vector<std::pair<std::string,std::string>> environment; // name -> text, "" = unset
-	int live=0;
-};
-ProcessState& Process()
-{
-	static ProcessState state;
-	return state;
-}
-
-bool SetVariable(const std::string& name,const std::string& text)
-{
-#if defined(_WIN32)
-	return _putenv_s(name.c_str(),text.c_str())==0;
-#else
-	return text.empty() ? ::unsetenv(name.c_str())==0 : ::setenv(name.c_str(),text.c_str(),1)==0;
-#endif
-}
-
-bool EnvironmentMatches(const std::vector<std::pair<std::string,std::string>>& wanted,std::string& error)
-{
-	for (const auto& w : wanted) {
-		const char* value=std::getenv(w.first.c_str());
-		const bool ok=w.second.empty() ? (!value || !*value) : (value && w.second==value);
-		if (!ok) return Fail(error,"environment "+w.first+"="+(value?value:"(unset)")+
-			" differs from the configured fire option ("+(w.second.empty()?"unset":w.second)+
-			"); the process environment changed after Configure");
-	}
-	return true;
-}
+// The fire solver holds no process-wide state: each instance owns its run
+// (FireRun::FireStepRunner: the run's FireRunConfig, its mutable state and,
+// without a side-output directory, its working directory), so any number of
+// fire solvers can exist, configure and run in one process.
 
 // ---------------------------------------------------------------- little codecs
 
@@ -456,7 +390,7 @@ bool BuildFrameTemplate(const ProductionTemporalLaunch& launch,const FireCapston
 	const Bytes manifest=ManifestBytes("","","hold",true,true,dimensions,c.cellWidthM,originS,cadenceS,1.0,0.0,
 		true,capstone.poolDiameterM,capstone.heatReleaseRateKW,false,0.0,capstone.resolutionTier,true,
 		{{"frames/frame_00000.vdb",std::string(64,'0')}},launch.window.targetTimeS,1.0/cadenceS,true,false,false,
-		capstone.fuelId);
+		capstone.fuelId,capstone.config);
 	V root;
 	if (manifest.empty() || !RISECBOR64::DecodeCanonical(manifest,root,&error) || root.GetType()!=V::Map ||
 		!root.Find("payload") || root.Find("payload")->GetType()!=V::Map)
@@ -478,7 +412,17 @@ void RemoveWithSidecar(const fs::path& path)
 	fs::remove(path.string()+".payload-v2.json",ec);
 }
 
-#if !defined(_WIN32)
+// The driver thread's entry.  The driver keeps large frames on its stack, so
+// the thread gets main-thread room (256 MiB) on every platform.
+constexpr std::size_t driverStackBytes=std::size_t(256)<<20;
+#if defined(_WIN32)
+unsigned __stdcall FireSolverThreadEntry(void* argument)
+{
+	auto* body=static_cast<std::function<void()>*>(argument);
+	(*body)();
+	return 0u;
+}
+#else
 extern "C" void* FireSolverThreadEntry(void* argument)
 {
 	auto* body=static_cast<std::function<void()>*>(argument);
@@ -509,24 +453,29 @@ private:
 	enum class Phase { Unconfigured, Configured, Ready, Running, Parked, Returned, Finished, Failed };
 
 	bool Startable(std::string& error) const;
+	//! The driver's run directory: the host's side-output directory, or the
+	//! runner's private working directory when the host keeps none (`reset`
+	//! empties the private one; a host directory is never emptied here).
+	bool RunDirectory(fs::path& directory,std::string& error,bool reset=false);
+	//! The legacy OpenVDB export runs only into a host side-output directory.
+	bool LegacyExport() const { return !side_.empty() && FireRun::LegacyFrameExportAvailable(); }
 	std::string ConfigurationDigest() const;
 	void JoinThread();
+	void WaitForDriverThread();
 	SolverPosition PositionLocked() const { return SolverPosition{time_,next_,finished_}; }
 	bool AppendTrailer(Bytes& state,const char* kind,const V& values,std::uint64_t fireBytes,std::string& error) const;
 	bool PrepareLaunch(bool fresh,std::string& error);
 	bool OnStep(const FireRun::FireRunStepRendezvous& step);
 	bool LaunchThread(std::string& error);
-	bool PublishFrame(std::uint64_t index,std::uint64_t steps,IFrameSink& sink,std::string& error);
+	bool PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
+		IFrameSink& sink,std::string& error);
 	FireRun::FireCapstoneOptions capstone_;
 	FireRun::ProductionTemporalLaunch launch_;
 	FireRun::SolverFrameValues returned_;
 	Implementation::FireSequenceManifest template_;
 	// configuration
-	V defaults_ = V::MapValue({});                                   // parameter defaults from the legacy environment
-	std::vector<std::pair<std::string,std::string>> fromEnvironment_; // parameter <- "VARIABLE=value"
-	std::string environmentError_;
+	std::unique_ptr<FireRun::FireStepRunner> runner_;   // the run (settings, state, working directory)
 	V effective_;
-	std::vector<std::pair<std::string,std::string>> environment_;     // variable -> applied text ("" unset)
 	double tier_=8, originS_=0, endS_=0, targetS_=0, statisticsStartS_=0;
 	bool fast_=false, partialWindow_=false, metal_=false, cpu_=false, sustainedPilot_=false;
 	std::string metalDetail_;
@@ -554,51 +503,20 @@ private:
 	bool energySeen_=false;
 	double pilotJ_=0, heatJ_=0, windowTime_=0, windowPilotJ_=0, windowHeatJ_=0;
 	std::string pilotDetail_;
-#if !defined(_WIN32)
+#if defined(_WIN32)
+	HANDLE thread_=nullptr;
+#else
 	pthread_t thread_{};
 #endif
 };
 
 FireSolver::FireSolver()
 {
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		++Process().live;
-	}
-	// The legacy environment, read once here at the factory boundary, supplies
-	// parameter defaults; explicit parameters win.
-	V::Members members;
-	for (const auto& o : Options()) {
-		// Not a legacy default (like backend): pilot_duration and the Phase 1a/1b LSP/LTB
-		// options come from the parameter alone (or v5 defaults), so a stray environment
-		// variable never silently changes a scene's fire.
-		if (SkipLegacyEnvironmentDefault(o.parameter)) continue;
-		const char* text=std::getenv(o.environment);
-		if (!text || !*text) continue;
-		V value;
-		if (!FromEnvironment(o,text,value)) {
-			environmentError_="legacy environment "+std::string(o.environment)+"="+text+" is not a valid "+o.parameter;
-			continue;
-		}
-		members.emplace_back(o.parameter,value);
-		fromEnvironment_.emplace_back(o.parameter,std::string(o.environment)+"="+text);
-	}
-	if (const char* text=std::getenv(fastModeEnvironment); text && *text) {
-		if (std::strcmp(text,"0")!=0 && std::strcmp(text,"1")!=0)
-			environmentError_=std::string("legacy environment ")+fastModeEnvironment+"="+text+" is not 0 or 1";
-		else {
-			members.emplace_back("mode",V::String(std::strcmp(text,"1")==0 ? "fast" : "certified"));
-			fromEnvironment_.emplace_back("mode",std::string(fastModeEnvironment)+"="+text);
-		}
-	}
-	defaults_=V::MapValue(members);
 }
 
 FireSolver::~FireSolver()
 {
 	JoinThread();
-	std::lock_guard<std::mutex> hold(Process().mutex);
-	--Process().live;
 }
 
 void FireSolver::JoinThread()
@@ -609,11 +527,20 @@ void FireSolver::JoinThread()
 		abandon_=true;
 	}
 	wake_.notify_all();
-#if !defined(_WIN32)
-	pthread_join(thread_,nullptr);
-#endif
+	WaitForDriverThread();
 	std::lock_guard<std::mutex> lock(mutex_);
 	threadStarted_=false;
+}
+
+void FireSolver::WaitForDriverThread()
+{
+#if defined(_WIN32)
+	WaitForSingleObject(thread_,INFINITE);
+	CloseHandle(thread_);
+	thread_=nullptr;
+#else
+	pthread_join(thread_,nullptr);
+#endif
 }
 
 std::string FireSolver::ConfigurationDigest() const
@@ -627,15 +554,15 @@ std::string FireSolver::ConfigurationDigest() const
 
 bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescription& d,std::string& error)
 {
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		if (Process().live>1) return Fail(error,"only one fire solver may exist in a process (the fire library keeps process-wide state)");
-	}
 	if (phase_!=Phase::Unconfigured && phase_!=Phase::Configured) return Fail(error,"fire solver is already running");
-	if (!environmentError_.empty()) return Fail(error,environmentError_);
+	// Contract section 3: a failed Configure leaves the solver unconfigured.  The earlier
+	// configuration ends here, so no refusal below can leave it startable half replaced.
+	phase_=Phase::Unconfigured;
+	runner_.reset();
+	side_.clear();
 	if (parameters.GetType()!=V::Map) return Fail(error,"parameters must be a map");
 	std::vector<std::string> known={"tier","frame_cadence_s","frame_origin_s","end_time_s","pool_diameter_m",
-		"heat_release_rate_kw","mode","backend","fuel"};
+		"heat_release_rate_kw","mode","backend","fuel","workers"};
 	for (const auto& o : Options()) known.emplace_back(o.parameter);
 	for (const auto& m : parameters.GetMap())
 		if (std::find(known.begin(),known.end(),m.first)==known.end()) return Fail(error,"unknown parameter "+m.first);
@@ -666,7 +593,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		return Fail(error,"parameter heat_release_rate_kw must be a finite number");
 	if (!FireFuelPoolCaseSupported(fuelId,diameter,hrr,error)) return false;
 	std::string mode="certified";
-	if (const V* v=given("mode") ? given("mode") : defaults_.Find("mode")) {
+	if (const V* v=given("mode")) {
 		if (v->GetType()!=V::Text || (v->GetText()!="certified" && v->GetText()!="fast"))
 			return Fail(error,"parameter mode must be \"certified\" or \"fast\"");
 		mode=v->GetText();
@@ -681,15 +608,15 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"parameter backend must be \"metal\" or \"cpu\"");
 		cpu_=v->GetText()=="cpu";
 	}
-	// Result-affecting options: explicit > legacy environment > v5/library default.
+	// Result-affecting options: explicit > v5/library default.  (The process
+	// environment no longer supplies defaults: it never changes a scene's fire.)
 	V::Members options;
-	std::vector<std::pair<std::string,std::string>> environment;
 	std::vector<std::string> notes;
 	FireSootOptionResolution soot;
 	soot.fuelId=fuelId;
 	for (const auto& o : Options()) {
 		V value;
-		bool explicitOrEnv=false;
+		bool explicitValue=false;
 		if (const V* v=given(o.parameter)) {
 			if (IsSootClosureOption(o.parameter) && o.kind==Kind::Text &&
 				v->GetType()==V::Text && v->GetText().empty()) {
@@ -697,12 +624,8 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 				value=V::String("");
 			} else {
 				if (!FromParameter(o,*v,value,error)) return false;
-				explicitOrEnv=true;
+				explicitValue=true;
 			}
-		} else if (const V* v=defaults_.Find(o.parameter)) {
-			value=*v;
-			explicitOrEnv=true;
-			for (const auto& f : fromEnvironment_) if (f.first==o.parameter) notes.push_back(std::string(o.parameter)+" from legacy "+f.second);
 		} else {
 			value=o.kind==Kind::Flag ? V::Bool(false) : o.kind==Kind::Level ? V::Unsigned(0) : V::String(o.defaultText);
 		}
@@ -724,15 +647,15 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			double yieldVal=0.0;
 			soot.nonzeroMethaneSootYield=!value.GetText().empty() &&
 				(!ParseDouble(value.GetText(),yieldVal) || yieldVal!=0.0);
-		} else if (std::strcmp(o.parameter,"soot_lsp_prefactor")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_lsp_prefactor")==0 && explicitValue) {
 			soot.hasSootLspPrefactor=true; soot.sootLspPrefactor=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_ltb_mixing_cap")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_ltb_mixing_cap")==0 && explicitValue) {
 			soot.hasSootLtbMixingCap=true; soot.sootLtbMixingCap=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_ltb_diameter_nm")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_ltb_diameter_nm")==0 && explicitValue) {
 			soot.hasSootLtbDiameterNM=true; soot.sootLtbDiameterNM=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_radiative_fraction_cap")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_radiative_fraction_cap")==0 && explicitValue) {
 			soot.hasSootRadiativeFractionCap=true; soot.sootRadiativeFractionCap=value.GetText();
-		} else if (std::strcmp(o.parameter,"soot_self_absorption")==0 && explicitOrEnv) {
+		} else if (std::strcmp(o.parameter,"soot_self_absorption")==0 && explicitValue) {
 			soot.hasSootSelfAbsorption=true; soot.sootSelfAbsorption=value.GetIntegerArgument();
 		}
 		options.emplace_back(o.parameter,value);
@@ -746,11 +669,36 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		else if (m.first=="soot_radiative_fraction_cap") m.second=V::String(soot.sootRadiativeFractionCap);
 		else if (m.first=="soot_self_absorption") m.second=V::Unsigned(soot.sootSelfAbsorption);
 	}
-	for (std::size_t i=0;i<Options().size();++i)
-		environment.emplace_back(Options()[i].environment,EnvironmentText(Options()[i],options[i].second));
-	if (!given("mode")) for (const auto& f : fromEnvironment_) if (f.first=="mode") notes.push_back("mode from legacy "+f.second);
-	environment.emplace_back(fastModeEnvironment,fast_ ? "1" : "");
-	environment.emplace_back(backendEnvironment,cpu_ ? "cpu" : "");
+	// The run's settings: each option's setting text (unset where "" = the library
+	// default), fast mode and the backend.  Passed down explicitly (FireRunConfig.h).
+	FireRunConfig runConfig;
+	for (std::size_t i=0;i<Options().size();++i) {
+		FireRunSetting setting;
+		if (!FireRunConfig::Find(Options()[i].environment,setting))
+			return Fail(error,std::string("fire option ")+Options()[i].parameter+" has no run setting");
+		const std::string text=SettingText(Options()[i],options[i].second);
+		if (!text.empty()) runConfig.Set(setting,text);
+	}
+	if (fast_) runConfig.Set(FireRunSetting::FastMode,"1");
+	if (cpu_) runConfig.Set(FireRunSetting::Backend,"cpu");
+	// Run control, never keyed: the CPU worker count (RISE_FIRE_WORKERS; default eight).
+	// Every worker-parallel reduction is fixed-order, so it never changes a frame byte.
+	// A count above this host's hardware threads is clamped to them (a scene bakes the
+	// same on every machine); 0 and non-integers are refused.
+	if (const V* v=given("workers")) {
+		double count=0;
+		if (!Number(v,count) || !(count>=1) || std::floor(count)!=count || count>1e9)
+			return Fail(error,"parameter workers must be a positive integer");
+		const unsigned capacity=FireSim::FireWorkerCapacity();
+		unsigned workers=static_cast<unsigned>(count);
+		if (workers>capacity) {
+			// A configuration note: hosts show SolverDescription::notes (rise-sim prints them).
+			notes.push_back("workers "+std::to_string(workers)+" exceeds this host's "+std::to_string(capacity)+
+				" hardware threads; using "+std::to_string(capacity));
+			workers=capacity;
+		}
+		runConfig.Set(FireRunSetting::Workers,std::to_string(workers));
+	}
 	auto option=[&](const char* name) -> const V& {
 		for (const auto& m : options) if (m.first==name) return m.second;
 		return options.front().second;
@@ -794,27 +742,6 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 			return Fail(error,"soot_lsp_prefactor requires soot_radiative_fraction_cap");
 	}
 
-	// TRANSITIONAL (M2): the fire library still reads these options from the
-	// process environment, much of it once per process, below this adapter.
-	// The effective options are written to the environment here, once per
-	// process and before anything in the fire library reads them; Start and
-	// Restore verify that the environment still holds exactly these values.
-	{
-		std::lock_guard<std::mutex> hold(Process().mutex);
-		auto& p=Process();
-		if (p.applied && p.environment!=environment)
-			return Fail(error,"this process already runs fire with other options; one fire configuration per process");
-		if (!p.applied) {
-			for (const auto& e : environment)
-				if (!SetVariable(e.first,e.second)) return Fail(error,"cannot set "+e.first);
-			p.applied=true;
-			p.environment=environment;
-		}
-	}
-	environment_=environment;
-	if (!EnvironmentMatches(environment_,error)) return false;
-	notes.push_back("transitional: the result-affecting options are applied to the process environment "
-		"(RISE_FIRE_*) once per process; the fire library still reads them there");
 	if (!pilotDuration.empty())
 		notes.push_back("SYNTHETIC_NON_PREDICTIVE: pilot_duration "+pilotDuration+" holds the ignition pilot (the "
 			"burner-rim ring of floor cells at 900 K) for "+pilotDuration+" flow-through times instead of 1. It is a "
@@ -827,17 +754,33 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	metal_=capability.available;
 	metalDetail_=capability.available ? capability.deviceName : capability.structuredError;
 
+	runner_.reset(new FireRun::FireStepRunner(runConfig));
 	capstone_=FireRun::FireCapstoneOptions();
+	capstone_.config=runner_->Config();
 	capstone_.resolutionTier=tier_;
 	capstone_.frameCadenceS=cadence;
 	capstone_.outputDirectory=fs::path("unbound-side-output");
 	capstone_.fuelId=fuelId;
 	capstone_.poolDiameterM=diameter;
 	capstone_.heatReleaseRateKW=hrr;
-	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch_);
-	if (planned==91) return Fail(error,"the production fire launch refuses this environment (diagnostic RISE_FIRE_* "
-		"variables such as RISE_FIRE_TEMPORAL_RESUME or RISE_FIRE_PROFILE are set) or tier");
-	if (planned!=0) return Fail(error,"the production fire case could not be derived: "+launch_.launchCase.structuredError);
+	// Phase 0 slice 1f: the case and window come from FireCase alone, with no driver
+	// probe and no solver state; Start (PrepareLaunch) still plans the full launch and
+	// refuses a case that differs from this one.
+	FireRun::ProductionTemporalWindowMetadata metadata;
+	const int planned=FireRun::PlanProductionTemporalWindowMetadata(capstone_,metadata);
+	if (planned==91) return Fail(error,"the production fire launch refuses this tier or these run settings");
+	if (planned!=0) return Fail(error,"the production fire case could not be derived: "+metadata.structuredError);
+	// What Configure, BuildFrameTemplate and PrepareLaunch read of the launch.
+	launch_=FireRun::ProductionTemporalLaunch();
+	launch_.window=metadata.window;
+	launch_.persistence.config=capstone_.config;
+	launch_.launchCase.succeeded=true;
+	launch_.launchCase.dimensions=metadata.dimensions;
+	launch_.launchCase.cellWidthM=metadata.cellWidthM;
+	launch_.launchCase.caseRecordId=metadata.caseRecordId;
+	launch_.launchCase.flowThroughTimeS=metadata.flowThroughTimeS;
+	launch_.launchCase.matchedScheduleFlowThroughTimeS=metadata.matchedScheduleFlowThroughTimeS;
+	launch_.launchCase.statisticsStartS=metadata.statisticsStartS;
 	statisticsStartS_=launch_.window.statisticsStartS;
 	targetS_=launch_.window.targetTimeS;
 	originS_=statisticsStartS_;
@@ -885,7 +828,7 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 	c.outputs={volume};
 	c.physicalRecords=envelope;
 	std::string cpuDetail;
-	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(cpuDetail);
+	const bool cpuAvailable=FireRun::FireCPUBackendOptionsSupported(runConfig,cpuDetail);
 	out.capabilities.backends={
 		{"metal",BackendStatus::Supported,metal_,metalDetail_},
 		{"cpu",BackendStatus::Experimental,cpuAvailable,cpuAvailable ? CPUBackendDetail() :
@@ -921,27 +864,40 @@ bool FireSolver::SetSideOutputDirectory(const fs::path& directory,std::string& e
 
 bool FireSolver::Startable(std::string& error) const
 {
-	if (phase_!=Phase::Configured) return Fail(error,"fire solver must be configured once before Start or Restore");
-	if (side_.empty()) return Fail(error,"the fire solver needs a side-output directory for its legacy frames "
-		"(run it through rise-sim)");
+	if (phase_!=Phase::Configured || !runner_) return Fail(error,"fire solver must be configured once before Start or Restore");
+	// Slice 1c: a side-output directory is needed only for the legacy OpenVDB export
+	// (LegacyExport); without one the run works in the runner's private directory.
 	if (cpu_) {
 		std::string why;
-		if (!FireRun::FireCPUBackendOptionsSupported(why)) return Fail(error,why);
+		if (!FireRun::FireCPUBackendOptionsSupported(capstone_.config,why)) return Fail(error,why);
 	} else if (!metal_) return Fail(error,"the fire solver needs its Metal backend, unavailable here: "+metalDetail_+
 		" (parameter backend \"cpu\" selects the experimental CPU backend)");
-	return EnvironmentMatches(environment_,error);
+	return true;
+}
+
+bool FireSolver::RunDirectory(fs::path& directory,std::string& error,const bool reset)
+{
+	if (!side_.empty()) { directory=side_; return true; }
+	if (!runner_) return Fail(error,"fire solver is not configured");
+	return runner_->ScratchDirectory(directory,error,reset);
 }
 
 bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 {
-	capstone_.outputDirectory=side_;
+	fs::path run;
+	// A fresh in-memory run starts from an empty private directory, whatever an
+	// earlier failed Restore left there.
+	if (!RunDirectory(run,error,fresh)) return false;
+	capstone_.outputDirectory=run;
 	capstone_.sealPartialWindow=partialWindow_;
 	const auto configured=launch_;
 	FireRun::ProductionTemporalLaunch launch;
-	if (FireRun::PlanProductionTemporalLaunch(capstone_,launch)!=0 ||
-		launch.launchCase.caseRecordId!=configured.launchCase.caseRecordId ||
-		launch.window.targetTimeS!=configured.window.targetTimeS)
-		return Fail(error,"the fire case changed between Configure and Start");
+	// The full launch plan makes the r246 preallocation and samples the process's memory
+	// again: a refusal here is reported as itself, not as a changed case.
+	const int planned=FireRun::PlanProductionTemporalLaunch(capstone_,launch);
+	const std::string refusal=FireRun::ProductionTemporalStartRefusal(planned,launch,
+		configured.launchCase.caseRecordId,configured.window.targetTimeS);
+	if (!refusal.empty()) return Fail(error,refusal);
 	auto& p=launch.persistence;
 	// No wall-clock checkpoints inside the driver: the host checkpoints through
 	// Checkpoint, and a wall-time cadence would make the run's checkpoint step
@@ -952,37 +908,46 @@ bool FireSolver::PrepareLaunch(bool fresh,std::string& error)
 	p.temporalFrameOriginS=p.hasTemporalFrameOrigin ? originS_ : 0.0;
 	if (endS_!=targetS_) { p.windowEndTimeS=endS_; p.finalCheckpointAtWindowEnd=true; }
 	p.acceptedStepRendezvous=[this](const FireRun::FireRunStepRendezvous& step) { return OnStep(step); };
+	// Version 6: native frames come from the rendezvous.  The legacy OpenVDB
+	// run directory (frames, partial and sealed manifests) is still written
+	// where this build can write it and the host keeps a side-output directory.
+	p.legacyFrameExport=LegacyExport();
+	if (!p.legacyFrameExport) p.temporalFrameObserver=nullptr;
+	runner_->Bind(p);
 	std::error_code ec;
-	if (fresh) {
-		if (fs::directory_iterator(side_,ec)!=fs::directory_iterator() || ec)
-			return Fail(error,"the legacy side-output directory is not empty: "+side_.string());
-		for (const char* sub : {"checkpoints","frames","budgets"}) fs::create_directories(side_/sub,ec);
+	// The runner's private directory starts empty for a restore too: it holds only
+	// the staged checkpoint, so the run directory is laid out afresh around it.
+	const bool privateRestore=!fresh && side_.empty();
+	if (fresh || privateRestore) {
+		if (fresh && (fs::directory_iterator(run,ec)!=fs::directory_iterator() || ec))
+			return Fail(error,side_.empty() ? "the fire run's private working directory is not empty: "+run.string()
+				: "the legacy side-output directory is not empty: "+run.string());
+		for (const char* sub : {"checkpoints","frames","budgets"}) fs::create_directories(run/sub,ec);
 		if (ec) return Fail(error,"cannot create the legacy run directory: "+ec.message());
-		launch_=launch;
-		if (FireRun::WriteProductionTemporalLaunchReceipt(capstone_,launch_)!=0)
+		if (FireRun::WriteProductionTemporalLaunchReceipt(capstone_,launch)!=0)
 			return Fail(error,"cannot publish the legacy launch receipt");
-		return true;
+		if (fresh) { launch_=launch; return true; }
 	}
-	if (!fs::is_regular_file(side_/"window_launch.v1") || !fs::is_directory(side_/"checkpoints"))
-		return Fail(error,"the legacy run directory of this cache is missing or incomplete: "+side_.string());
-	if (fs::exists(side_/"sequence_manifest.rise-fire.cbor") || fs::exists(side_/"production_capstone_summary.txt"))
+	if (!fs::is_regular_file(run/"window_launch.v1") || !fs::is_directory(run/"checkpoints"))
+		return Fail(error,"the legacy run directory of this cache is missing or incomplete: "+run.string());
+	if (fs::exists(run/"sequence_manifest.rise-fire.cbor") || fs::exists(run/"production_capstone_summary.txt"))
 		return Fail(error,"the legacy export was already sealed but the cache was not; rebake with --force");
 	// Outputs past the restored state belong to the interrupted continuation
 	// and are produced again (identically in certified mode).
 	for (std::uint64_t index=static_cast<std::uint64_t>(next_);;++index) {
 		std::ostringstream stem;
 		stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
-		const auto vdb=side_/"checkpoints"/(stem.str()+".vdb");
-		if (!fs::exists(vdb) && !fs::exists(side_/"checkpoints"/(stem.str()+".time"))) break;
+		const auto vdb=run/"checkpoints"/(stem.str()+".vdb");
+		if (!fs::exists(vdb) && !fs::exists(run/"checkpoints"/(stem.str()+".time"))) break;
 		RemoveWithSidecar(vdb);
-		RemoveWithSidecar(side_/"checkpoints"/(stem.str()+".time"));
+		RemoveWithSidecar(run/"checkpoints"/(stem.str()+".time"));
 	}
-	RemoveWithSidecar(side_/"production_final.checkpoint");
+	RemoveWithSidecar(run/"production_final.checkpoint");
 	p.generalResume=true;
-	p.generalResumeCheckpointPath=side_/restoreName;
-	p.restoreValues=[this](FireRun::SolverFrameValues& values,std::string& why) {
+	p.generalResumeCheckpointPath=run/restoreName;
+	p.restoreValues=[this,run](FireRun::SolverFrameValues& values,std::string& why) {
 		std::error_code ignored;
-		fs::remove(side_/restoreName,ignored);
+		fs::remove(run/restoreName,ignored);
 		V supplement;
 		if (!RISECBOR64::DecodeCanonical(supplement_,supplement,&why) || !RestoreSupplement(supplement,values,why))
 			return false;
@@ -1029,8 +994,10 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 		if (fireBytes!=0 || steps!=0 || time!=0.0 || (next!=0 && !(originS_==0.0 && next==1)))
 			return Fail(error,"invalid initial fire solver checkpoint");
 		// Nothing was accepted yet: begin the run again from an empty directory.
+		fs::path run;
+		if (!RunDirectory(run,error)) return false;
 		std::error_code ec;
-		for (const auto& entry : fs::directory_iterator(side_,ec)) fs::remove_all(entry.path(),ec);
+		for (const auto& entry : fs::directory_iterator(run,ec)) fs::remove_all(entry.path(),ec);
 		if (!Start(error)) return false;
 		std::lock_guard<std::mutex> lock(mutex_);
 		next_=static_cast<std::int64_t>(next);
@@ -1038,8 +1005,10 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 	}
 	if (kind!="running" || fireBytes==0 || next>frames_) return Fail(error,"invalid fire solver checkpoint state");
 	if (!RISECBOR64::Encode(*t.Find("values"),supplement_,&error)) return false;
+	fs::path run;
+	if (!RunDirectory(run,error)) return false;
 	{
-		std::ofstream out(side_/restoreName,std::ios::binary|std::ios::trunc);
+		std::ofstream out(run/restoreName,std::ios::binary|std::ios::trunc);
 		out.write(reinterpret_cast<const char*>(checkpoint.data()),static_cast<std::streamsize>(fireBytes));
 		out.close();
 		if (!out) return Fail(error,"cannot stage the fire checkpoint for the driver");
@@ -1047,7 +1016,7 @@ bool FireSolver::Restore(const Bytes& checkpoint,std::string& error)
 	next_=static_cast<std::int64_t>(next); time_=time; steps_=steps; finished_=false;
 	if (!PrepareLaunch(false,error)) {
 		std::error_code ignored;
-		fs::remove(side_/restoreName,ignored);
+		fs::remove(run/restoreName,ignored);
 		return false;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
@@ -1104,8 +1073,9 @@ bool FireSolver::LaunchThread(std::string& error)
 {
 	body_=[this]{
 		const double cadence=capstone_.frameCadenceS;
-		auto result=FireRun::RunFireMethaneDriver(launch_.workers,1u,targetS_,targetS_,1.0/cadence,tier_,
-			capstone_.poolDiameterM,capstone_.heatReleaseRateKW,launch_.persistence);
+		// The runner drives this run synchronously on the driver thread.
+		auto result=runner_->Run(launch_,targetS_,1.0/cadence,tier_,
+			capstone_.poolDiameterM,capstone_.heatReleaseRateKW);
 		std::lock_guard<std::mutex> lock(mutex_);
 		returned_=std::move(result);
 		phase_=Phase::Returned;
@@ -1113,41 +1083,60 @@ bool FireSolver::LaunchThread(std::string& error)
 	};
 	wallStart_=std::chrono::steady_clock::now();
 #if defined(_WIN32)
-	return Fail(error,"the fire solver's driver thread is not implemented on Windows yet");
+	const std::uintptr_t handle=_beginthreadex(nullptr,static_cast<unsigned>(driverStackBytes),FireSolverThreadEntry,
+		&body_,STACK_SIZE_PARAM_IS_A_RESERVATION,nullptr);
+	if (handle==0u) return Fail(error,"cannot start the fire driver thread");
+	thread_=reinterpret_cast<HANDLE>(handle);
 #else
-	// The driver keeps large frames on its stack; give it room like a main thread.
 	pthread_attr_t attributes;
 	if (pthread_attr_init(&attributes)!=0) return Fail(error,"cannot create the fire driver thread");
-	pthread_attr_setstacksize(&attributes,std::size_t(256)<<20);
+	pthread_attr_setstacksize(&attributes,driverStackBytes);
 	const int rc=pthread_create(&thread_,&attributes,FireSolverThreadEntry,&body_);
 	pthread_attr_destroy(&attributes);
 	if (rc!=0) return Fail(error,"cannot start the fire driver thread");
+#endif
 	threadStarted_=true;
 	return true;
-#endif
 }
 
-bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,IFrameSink& sink,std::string& error)
+// Version 6: the native frame is built from the solver fields the parked
+// driver holds (FireRun::BuildProductionTemporalGridFrame), with no OpenVDB.
+// Where the legacy export is also written, its import must equal the native
+// frame bit for bit: the version-5 identity, checked on every frame.
+bool FireSolver::PublishFrame(std::uint64_t index,std::uint64_t steps,const FireRun::FireRunStepRendezvous& step,
+	IFrameSink& sink,std::string& error)
 {
-	std::ostringstream stem;
-	stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
-	const auto vdb=side_/"checkpoints"/(stem.str()+".vdb");
-	double time=0;
-	std::string digest;
-	{
-		std::ifstream record(side_/"checkpoints"/(stem.str()+".time"));
-		if (!(record>>time>>digest) || digest.size()!=64 || !std::isfinite(time))
-			return Fail(error,"legacy frame record missing for "+stem.str());
-	}
-	// The legacy importer's own conversion (FireSequenceManifest::ReadVDBFrame),
-	// so the native payload is byte-identical to importing the sealed sequence.
+	const std::string frame="frame "+std::to_string(index)+": ";
+	if (!step.values) return Fail(error,frame+"the driver published no frame fields");
+	const double time=step.simulationTimeS;
+	if (!std::isfinite(time)) return Fail(error,frame+"the frame time is not finite");
 	GridFrame grid;
 	Bytes payload,receipt;
-	if (!template_.LoadVDBFileGrid(vdb.string(),digest,grid,error) || !EncodeGrid(grid,frameBudget,payload,error) ||
-		!RISECBOR64::Encode(V::MapValue({{"accepted_step",V::Unsigned(steps)},
-			{"format",V::String(Implementation::FireMethaneFrameReceiptFormat)},
-			{"legacy_frame",V::String("frames/"+stem.str()+".vdb")},{"legacy_sha256",V::String(digest)}}),receipt,&error))
-		return Fail(error,"frame "+std::to_string(index)+": "+error);
+	if (!FireRun::BuildProductionTemporalGridFrame(*step.values,template_.Channels(),grid,error) ||
+		!EncodeGrid(grid,frameBudget,payload,error))
+		return Fail(error,frame+error);
+	if (launch_.persistence.legacyFrameExport) {
+		std::ostringstream stem;
+		stem<<"frame_"<<std::setw(5)<<std::setfill('0')<<index;
+		double legacyTime=0;
+		std::string digest;
+		{
+			std::ifstream record(side_/"checkpoints"/(stem.str()+".time"));
+			if (!(record>>legacyTime>>digest) || digest.size()!=64)
+				return Fail(error,frame+"legacy frame record missing for "+stem.str());
+		}
+		GridFrame legacy;
+		Bytes legacyPayload;
+		if (!template_.LoadVDBFileGrid((side_/"checkpoints"/(stem.str()+".vdb")).string(),digest,legacy,error) ||
+			!EncodeGrid(legacy,frameBudget,legacyPayload,error))
+			return Fail(error,frame+"legacy import failed: "+error);
+		if (legacyPayload!=payload || legacyTime!=time)
+			return Fail(error,frame+"the native frame differs from the import of its legacy OpenVDB frame");
+	}
+	if (!RISECBOR64::Encode(V::MapValue({{"accepted_step",V::Unsigned(steps)},
+			{"format",V::String(Implementation::FireMethaneFrameReceiptFormatV2)},
+			{"grid_sha256",V::String(RISECBOR64::SHA256Hex(payload))}}),receipt,&error))
+		return Fail(error,frame+error);
 	return sink.Publish(static_cast<std::int64_t>(index),"volume",time,
 		std::make_shared<const Bytes>(std::move(payload)),receipt,error);
 }
@@ -1160,6 +1149,7 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 	result=AdvanceResult();
 	if (phase_==Phase::Finished) { result.status=AdvanceResult::Status::Finished; result.position=PositionLocked(); return true; }
 	if (phase_!=Phase::Ready && phase_!=Phase::Parked) return Fail(error,"Advance needs Start or Restore (or follows a failure)");
+	if (side_.empty() && runner_) runner_->TouchScratch();   // a long run's private directory is never "stale"
 	// RequestStop is sticky: a request made between calls stops this one; it
 	// is cleared only where an Advance returns Stopped (below).
 	auto failed=[&](const std::string& message) { phase_=Phase::Failed; return Fail(error,message); };
@@ -1202,9 +1192,11 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 				return failed("the fire run published frame "+std::to_string(index)+" where frame "+std::to_string(next_)+
 					" of "+std::to_string(frames_)+" was due (an end time just before a frame time can produce one "
 					"frame past the window)");
+			// The driver stays blocked in OnStep until released: its step and fields may be read unlocked.
+			const auto* step=static_cast<const FireRun::FireRunStepRendezvous*>(parked_);
 			lock.unlock();
 			std::string why;
-			const bool published=PublishFrame(index,steps,sink,why);
+			const bool published=PublishFrame(index,steps,*step,sink,why);
 			lock.lock();
 			if (!published) return failed(why);
 			parkedFrame_=false;
@@ -1223,17 +1215,17 @@ bool FireSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExc
 		}
 		// The driver returned.
 		lock.unlock();
-#if !defined(_WIN32)
-		pthread_join(thread_,nullptr);
-#endif
+		WaitForDriverThread();
 		lock.lock();
 		threadStarted_=false;
 		if (!returned_.succeeded) return failed("fire run failed: "+returned_.structuredError);
 		if (static_cast<std::uint64_t>(next_)!=frames_)
 			return failed("fire run ended after "+std::to_string(next_)+" of "+std::to_string(frames_)+" frames");
-		const double wallS=std::chrono::duration<double>(std::chrono::steady_clock::now()-wallStart_).count();
-		const int finished=FireRun::FinishProductionTemporalRun(capstone_,launch_,returned_,wallS);
-		if (finished!=0) return failed("legacy export finish failed with code "+std::to_string(finished));
+		if (launch_.persistence.legacyFrameExport) {
+			const double wallS=std::chrono::duration<double>(std::chrono::steady_clock::now()-wallStart_).count();
+			const int finished=FireRun::FinishProductionTemporalRun(capstone_,launch_,returned_,wallS);
+			if (finished!=0) return failed("legacy export finish failed with code "+std::to_string(finished));
+		}
 		time_=returned_.simulatedTimeS;
 		finished_=true;
 		phase_=Phase::Finished;
@@ -1266,7 +1258,9 @@ bool FireSolver::Checkpoint(Bytes& state,std::string& error)
 		return AppendTrailer(state,"initial",V::MapValue({}),0,error);
 	if (phase_==Phase::Ready) {
 		// Restored but not advanced yet: the staged bytes are the state.
-		std::ifstream in(side_/restoreName,std::ios::binary);
+		fs::path run;
+		if (!RunDirectory(run,error)) return false;
+		std::ifstream in(run/restoreName,std::ios::binary);
 		state.assign(std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>());
 		V supplement;
 		if (state.empty() || !RISECBOR64::DecodeCanonical(supplement_,supplement,&error))
@@ -1288,30 +1282,6 @@ SolverPosition FireSolver::Position() const
 	std::lock_guard<std::mutex> lock(mutex_);
 	return PositionLocked();
 }
-
-#else // !RISE_ENABLE_OPENVDB
-
-// Builds without OpenVDB cannot write the fire's legacy frames, which the
-// native frames are converted from: the solver registers and refuses.
-class FireSolver final : public ISimulationSolver {
-public:
-	bool Configure(const RISECBOR64::Value&,const ISceneInputs&,SolverDescription&,std::string& error) override
-		{ return Fail(error,Unavailable()); }
-	bool Start(std::string& error) override { return Fail(error,Unavailable()); }
-	bool Restore(const Bytes&,std::string& error) override { return Fail(error,Unavailable()); }
-	bool Advance(const AdvanceRequest&,IFrameSink&,IPortExchange*,IProgress*,AdvanceResult&,std::string& error) override
-		{ return Fail(error,Unavailable()); }
-	bool Checkpoint(Bytes&,std::string& error) override { return Fail(error,Unavailable()); }
-	SolverPosition Position() const override { return SolverPosition(); }
-	void RequestStop() override {}
-private:
-	static std::string Unavailable()
-	{
-		return "the fire solver needs a build with OpenVDB (its legacy frame export); this build has no "
-			"OpenVDB (neither the Metal nor the experimental CPU backend can run here)";
-	}
-};
-#endif // RISE_ENABLE_OPENVDB
 
 } // namespace
 
@@ -1395,14 +1365,6 @@ bool ResolveFireSootDefaults(FireSootOptionResolution& r)
 	if (!r.hasSootLtbDiameterNM)
 		r.sootLtbDiameterNM=lspActive ? defaultDp : "";
 	return true;
-}
-
-std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions()
-{
-	std::vector<std::pair<std::string,std::string>> out;
-	for (const auto& o : Options()) out.emplace_back(o.parameter,o.environment);
-	out.emplace_back("mode",fastModeEnvironment);
-	return out;
 }
 
 bool RegisterFireSolver(std::string& error)

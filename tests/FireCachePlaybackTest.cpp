@@ -2,11 +2,22 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
 #include "../src/Library/Simulation/SimulationCache.h"
+#include "../src/Library/Simulation/SimulationGrid.h"
+#include "../src/Library/Simulation/Fire/FireRunFrames.h"
+#include "../src/Library/Utilities/FireSimulationRecords.h"
+#include "../src/Library/RISE_API.h"
+#include "../src/Library/Interfaces/IJob.h"
+#include "../src/Library/Interfaces/ILogPriv.h"
+#include "../src/Library/Interfaces/ILogPrinter.h"
+#include "../src/Library/Utilities/Reference.h"
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <set>
 
 namespace {
@@ -122,15 +133,15 @@ bool CheckMissingRecords(std::string& error)
 	return true;
 }
 
-// Solver version 5 (docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md, docs/SIMULATION_SOLVER_CONTRACT.md):
-// a cache written by fire.methane versions 1, 2, 3 and 4 passes playback's version gate (it is
-// stale for baking only, through the key); any other version is refused there.  The fixture has
+// Solver version 6 (docs/SIMULATION_SOLVER_CONTRACT.md, "Fire solver version 6"): a cache
+// written by fire.methane versions 1 to 5 passes playback's version gate (it is stale for baking
+// only, through the key); any other version is refused there.  The fixture has
 // no frame template, so an admitted version stops at the physical-record check, after the gate.
 bool CheckSolverCacheVersions(std::string& error)
 {
-	const std::string versions[]={"1","2","3","4","5",Implementation::FireMethaneSolverVersion,"0","6"};
+	const std::string versions[]={"1","2","3","4","5","6",Implementation::FireMethaneSolverVersion,"0","7"};
 	for(const std::string& v:versions){
-		const bool playable=v=="1"||v=="2"||v=="3"||v=="4"||v=="5";
+		const bool playable=v=="1"||v=="2"||v=="3"||v=="4"||v=="5"||v=="6";
 		if(Implementation::FireMethaneSolverCacheVersionPlayable(v)!=playable){
 			error="fire solver cache version "+v+" has the wrong playability";return false;
 		}
@@ -161,7 +172,489 @@ bool CheckSolverCacheVersions(std::string& error)
 			return false;
 		}
 	}
-	std::cout<<"Fire solver caches of versions 1, 2, 3, 4 and 5 pass playback's version gate; 0 and 6 are refused\n";
+	std::cout<<"Fire solver caches of versions 1 to 6 pass playback's version gate; 0 and 7 are refused\n";
+	return true;
+}
+
+// ------------------------------------------------------------------
+// Fire solver caches (fire.methane): host fidelity ceiling, the native
+// predictive preflight and sequence schema_version 3 (grid.v1 + steam).
+// The fixtures are written here; no solver runs.
+// ------------------------------------------------------------------
+using V=RISECBOR64::Value;
+using Bytes=RISECBOR64::Bytes;
+
+struct TempDirectory {
+	fs::path path;
+	explicit TempDirectory(const std::string& stem)
+		: path(fs::temp_directory_path()/(stem+"_"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {}
+	~TempDirectory(){std::error_code ignored;fs::remove_all(path,ignored);}
+};
+
+V Replace(const V& map,const std::string& key,const V& value)
+{
+	V::Members members;
+	bool found=false;
+	for(const auto& m:map.GetMap()){
+		if(m.first==key){members.emplace_back(key,value);found=true;}
+		else members.push_back(m);
+	}
+	if(!found) members.emplace_back(key,value);
+	return V::MapValue(members);
+}
+
+// What a fixture template changes relative to the solver's schema_version 1 record.
+struct TemplateEdit {
+	std::uint64_t schema=1u;
+	const char* encoding=nullptr;          // default: the schema's own encoding
+	bool steam=false;
+	const char* steamUnits="g/m3";
+	const char* steamSemantics="frozen_material_advection";
+	double steamBackground=0.0;
+	bool keepFrames=false;                 // a sealed frame list instead of a template
+	double domainMinimumK=0.0;             // nonzero: replaces the declared domain's minimum
+	double domainMaximumK=0.0;             // nonzero: replaces the declared domain's maximum
+};
+
+// The schema 3 state domain of the fixture records: fuel, gas and aerosol thermochemistry
+// intersect (the aerosol record carries the fuel's domain).  Today [300, 5000] K, while the
+// solver's schema 1 record declares [300, 2500] K (transport and opacity included).
+std::array<double,2> StateDomainK()
+{
+	const auto& fuel=FireSimulationMethaneRecord::PhysicalV1();
+	const auto& gas=FireSimulationThermochemistryRecord::OpenSubsetV1();
+	return {{std::max(fuel.TemperatureMinK(),gas.TemperatureMinK()),std::min(fuel.TemperatureMaxK(),gas.TemperatureMaxK())}};
+}
+
+// A sequence record from the solver's own manifest writer (FireRun::ManifestBytes):
+// predictive_qualified with the analytic optics, preview_only with production optics.
+bool Template(bool predictive,const TemplateEdit& edit,Bytes& envelope,std::string& error)
+{
+	const Bytes sealed=FireRun::ManifestBytes(std::string(64,'4'),std::string(64,'5'),"hold",!predictive);
+	V root;
+	if(sealed.empty() || !RISECBOR64::DecodeCanonical(sealed,root,&error)){error="fixture manifest: "+error;return false;}
+	V payload=*root.Find("payload");
+	V::Members members;
+	for(const auto& m:payload.GetMap())
+		if(edit.keepFrames || (m.first!="frames" && m.first!="frame_count" && m.first!="first_frame_index" &&
+			m.first!="last_frame_index")) members.push_back(m);
+	payload=V::MapValue(members);
+	payload=Replace(payload,"schema_version",V::Unsigned(edit.schema));
+	payload=Replace(payload,"frame_encoding",V::String(edit.encoding ? edit.encoding : edit.schema==3u ? "grid.v1" : "openvdb-v1"));
+	{
+		// Schema 3 declares the fuel/gas/aerosol state domain unless the edit overrides it.
+		const auto& declared=payload.Find("temperature_domain_K")->GetArray();
+		std::array<double,2> domain={{declared[0].GetFloat(),declared[1].GetFloat()}};
+		if(edit.schema==3u) domain=StateDomainK();
+		if(edit.domainMinimumK>0.0) domain[0]=edit.domainMinimumK;
+		if(edit.domainMaximumK>0.0) domain[1]=edit.domainMaximumK;
+		payload=Replace(payload,"temperature_domain_K",V::ArrayValue({V::Float(domain[0]),V::Float(domain[1])}));
+	}
+	if(edit.steam){
+		V::Values channels=payload.Find("channels")->GetArray();
+		V steam;
+		for(const auto& c:channels) if(c.Find("name")->GetText()=="carbon") steam=c;
+		steam=Replace(steam,"name",V::String("steam"));
+		steam=Replace(steam,"units",V::String(edit.steamUnits));
+		steam=Replace(steam,"temporal_semantics",V::String(edit.steamSemantics));
+		steam=Replace(steam,"background_value",V::ArrayValue({V::Float(edit.steamBackground)}));
+		channels.push_back(steam);
+		payload=Replace(payload,"channels",V::ArrayValue(channels));
+	}
+	Bytes payloadBytes;
+	return RISECBOR64::Encode(payload,payloadBytes,&error) &&
+		RISECBOR64::Encode(V::MapValue({{"payload",payload},{"sequence_id",V::String(RISECBOR64::SHA256Hex(payloadBytes))}}),
+			envelope,&error);
+}
+
+std::uint32_t Bits(float value){std::uint32_t bits;std::memcpy(&bits,&value,sizeof(bits));return bits;}
+
+// One grid.v1 frame of the template's channels: background everywhere, plus one dense
+// block of the given value in each scalar channel named in `fills`.
+bool Frame(const FireSequenceManifest& record,const std::map<std::string,float>& fills,Bytes& bytes,
+	std::string& error)
+{
+	Simulation::GridFrame frame;
+	for(const auto& d:record.Channels()){
+		Simulation::GridChannel c;
+		c.name=d.name; c.units=d.units;
+		c.components=static_cast<std::uint8_t>(d.background.size());
+		for(unsigned r=0;r<3;++r){
+			c.dimensions[r]=static_cast<std::uint32_t>(d.dimensions[r]);
+			c.indexToWorld[4*r+r]=d.voxelSizeMeters[r];
+			c.indexToWorld[4*r+3]=d.originMeters[r];
+			c.background[r]=r<d.background.size() ? Bits(static_cast<float>(d.background[r])) : 0u;
+		}
+		const auto fill=fills.find(d.name);
+		if(fill!=fills.end() && c.components==1){
+			Simulation::GridBlock b;
+			b.dimensions={{c.dimensions[0],c.dimensions[1],c.dimensions[2]}};
+			const std::size_t cells=std::size_t(b.dimensions[0])*b.dimensions[1]*b.dimensions[2];
+			b.active.assign((cells+7)/8,0xffu);
+			b.values.assign(cells,Bits(fill->second));
+			c.blocks.push_back(b);
+		}
+		frame.channels.push_back(c);
+	}
+	std::sort(frame.channels.begin(),frame.channels.end(),
+		[](const Simulation::GridChannel& a,const Simulation::GridChannel& b){return a.name<b.name;});
+	return Simulation::EncodeGrid(frame,64u<<20,bytes,error);
+}
+
+struct SolverCache {
+	bool predictive=true;                  // the template's qualification
+	TemplateEdit edit;
+	std::string fidelity="predictive";     // the host's cache description
+	std::string version=Implementation::FireMethaneSolverVersion;
+	bool extraOutput=false;                // a second ("bed") output beside "volume"
+	bool volumeOutput=true;                // declare the "volume" output at all
+	std::string volumeType="grid.v1";      // the "volume" output's declared type
+	bool seal=true;
+	unsigned frames=2;                     // frames written of the two the template declares
+	float carbon=0.5f, steam=0.25f;
+	std::string epoch=std::string(64,'2');
+};
+
+bool WriteSolverCache(const fs::path& directory,const SolverCache& spec,std::string& error,
+	const std::string& parent=std::string())
+{
+	Bytes envelope;
+	FireSequenceManifest record;
+	if(!Template(spec.predictive,spec.edit,envelope,error) || !record.LoadFrameTemplate(envelope,error)){
+		error="fixture template: "+error;return false;
+	}
+	const auto& map=record.TimeMap();
+	Simulation::CacheDescription d;
+	d.key=std::string(64,'1'); d.epoch=spec.epoch;
+	d.producer=Implementation::FireMethaneSolverId; d.producerVersion=spec.version;
+	d.firstIndex=map.firstFrameIndex; d.count=2; d.startTime=map.simulationTimeOrigin; d.interval=map.frameStepSeconds;
+	d.sceneOrigin=map.sceneTimeOrigin; d.timeScale=map.sceneToSimulationScale; d.hold=record.EndPolicy()=="hold";
+	Simulation::CacheOutput volume{"volume",spec.volumeType,{}};
+	for(const auto& c:record.Channels()) volume.channels.push_back({c.name,c.units,c.valueType});
+	if(spec.extraOutput) d.outputs.push_back({"bed","grid.v1",{{"temperature","K","float32"}}});
+	if(spec.volumeOutput) d.outputs.push_back(volume);
+	d.fidelity=spec.fidelity;
+	if(spec.fidelity=="predictive") d.evidence={std::string(64,'e')};
+	d.physicalRecords=envelope;
+	Simulation::CacheWriter writer;
+	if(!writer.Begin(directory,d,parent,false,64u<<20,error)) return false;
+	const bool v2=Implementation::FireMethaneSolverVersionUsesReceiptV2(spec.version);
+	for(unsigned k=0;k<spec.frames;++k){
+		const std::int64_t index=map.firstFrameIndex+static_cast<std::int64_t>(k);
+		const double time=map.simulationTimeOrigin+k*map.frameStepSeconds;
+		Bytes payload,receipt;
+		std::map<std::string,float> fills={{"carbon",spec.carbon}};
+		if(spec.edit.steam) fills["steam"]=spec.steam;
+		if(!Frame(record,fills,payload,error)) return false;
+		if(!RISECBOR64::Encode(v2 ? V::MapValue({{"accepted_step",V::Unsigned(k)},
+				{"format",V::String(Implementation::FireMethaneFrameReceiptFormatV2)},
+				{"grid_sha256",V::String(RISECBOR64::SHA256Hex(payload))}}) :
+			V::MapValue({{"format",V::String(Implementation::FireMethaneFrameReceiptFormat)},
+				{"legacy_sha256",V::String(std::string(64,'7'))}}),receipt,&error) ||
+			!writer.Append(index,"volume",time,payload,error,receipt)) return false;
+		if(spec.extraOutput){
+			Bytes bed;
+			Simulation::GridFrame g;
+			Simulation::GridChannel c;
+			c.name="temperature"; c.units="K"; c.dimensions={{2,2,1}}; c.background={{Bits(300.0f),0,0}};
+			g.channels.push_back(c);
+			if(!Simulation::EncodeGrid(g,1u<<20,bed,error) ||
+				!writer.Append(index,"bed",time,bed,error,Bytes{0xa0})) return false;   // an opaque, non-fire receipt
+		}
+	}
+	return !spec.seal || spec.frames<2 || writer.Seal(error);
+}
+
+// Runs `body` on a fresh cache written from `spec`; reports `what` on failure.
+template<class Body>
+bool WithSolverCache(const SolverCache& spec,const char* what,Body body,std::string& error)
+{
+	TempDirectory directory("rise_fire_solver_cache");
+	if(!WriteSolverCache(directory.path,spec,error)){error=std::string(what)+": fixture: "+error;return false;}
+	FireSequenceManifest fire;
+	std::string why;
+	const bool loaded=fire.LoadPlaybackFile((directory.path/"manifest.cbor").string(),why);
+	if(!body(directory.path,fire,loaded,why)){
+		error=std::string(what)+(why.empty() ? std::string() : " ("+why+")");
+		return false;
+	}
+	return true;
+}
+
+bool Contains(const std::string& text,const char* part){return text.find(part)!=std::string::npos;}
+
+// AttachSolverCache: the cache description's fidelity is the ceiling, the "volume"
+// output is found among others, and non-volume entries do not need fire receipts.
+bool CheckSolverCacheFidelityCeiling(std::string& error)
+{
+	SolverCache predictive;
+	if(!WithSolverCache(predictive,"a predictive cache of a qualified record attaches predictive",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.IsNativeCache() && f.IsComplete() && f.SourceQualification()=="predictive_qualified" &&
+				f.SchemaVersion()==1u && f.FrameEncoding()=="openvdb-v1" && why.empty();
+		},error)) return false;
+	SolverCache preview=predictive; preview.fidelity="preview";
+	if(!WithSolverCache(preview,"a preview cache downgrades a qualified record to preview_only",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			if(!loaded || f.SourceQualification()!="preview_only") return false;
+			FireSequencePreparedFrame frame;
+			if(!f.LoadFrame(4,frame,why) || !frame.available || frame.channels.at("carbon").maximum!=0.5) return false;
+			return !f.PreflightPredictive(why) && Contains(why,"unqualified");
+		},error)) return false;
+	SolverCache unqualified=predictive; unqualified.predictive=false;
+	if(!WithSolverCache(unqualified,"a predictive cache of a preview_only record is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return !loaded && !f.IsValid() && Contains(why,"lacks a predictive-qualified record");
+		},error)) return false;
+	SolverCache previewRecord=unqualified; previewRecord.fidelity="preview";
+	if(!WithSolverCache(previewRecord,"a preview cache of a preview_only record still plays (fire.methane today)",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string&){
+			return loaded && f.SourceQualification()=="preview_only";
+		},error)) return false;
+	SolverCache extra=predictive; extra.extraOutput=true;
+	if(!WithSolverCache(extra,"the volume output is located among other outputs",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			FireSequencePreparedFrame frame;
+			return loaded && f.Frames().size()==2u && f.LoadFrame(5,frame,why) && frame.available &&
+				f.PreflightPredictive(why);
+		},error)) return false;
+	SolverCache legacy=predictive; legacy.version="5";
+	if(!WithSolverCache(legacy,"a version 5 cache keeps its frame.v1 receipts",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string&){
+			return loaded && f.Frames().front().sha256==std::string(64,'7');
+		},error)) return false;
+	// The medium's frames are the "volume" grid.v1 output: without it, or with another
+	// type, the description no longer matches the record.  (No frames are written.)
+	SolverCache noVolume=predictive; noVolume.volumeOutput=false; noVolume.extraOutput=true;
+	noVolume.frames=0; noVolume.seal=false;
+	if(!WithSolverCache(noVolume,"a solver cache without a volume output is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return !loaded && !f.IsValid() && Contains(why,"description differs from its physical record");
+		},error)) return false;
+	SolverCache wrongType=predictive; wrongType.volumeType="field.v1"; wrongType.frames=0; wrongType.seal=false;
+	if(!WithSolverCache(wrongType,"a solver cache whose volume output is not grid.v1 is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return !loaded && !f.IsValid() && Contains(why,"description differs from its physical record");
+		},error)) return false;
+	std::cout<<"Fire solver caches: host fidelity is the ceiling (predictive needs a qualified record and evidence; "
+		"preview downgrades), the volume output is found among others\n";
+	return true;
+}
+
+// PreflightPredictive's native solver-cache branch: complete, predictive, evidence,
+// every frame decodable; the pin is the cache generation, and a rebake breaks it.
+bool CheckSolverCachePredictivePreflight(std::string& error)
+{
+	SolverCache predictive;
+	if(!WithSolverCache(predictive,"a complete predictive solver cache passes the native preflight and pins its generation",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			if(!loaded || !f.PreflightPredictive(why)) return false;
+			FireSequenceManifest playback;
+			if(!f.AcquirePlaybackSnapshot(4,playback,why) || playback.CoverageDigest()!=f.CoverageDigest()) return false;
+			// Rebake the same key under a new epoch: the pinned generation no longer matches.
+			Simulation::CacheSnapshot current;
+			if(!Simulation::CacheSnapshot::Open(directory,64u<<20,current,why)) return false;
+			SolverCache rebake=predictive; rebake.epoch=std::string(64,'3'); rebake.carbon=0.75f;
+			if(!WriteSolverCache(directory,rebake,why,current.Digest())) return false;
+			why.clear();
+			if(f.AcquirePlaybackSnapshot(4,playback,why) || !Contains(why,"differs from predictive preflight")) return false;
+			// Releasing the pin and qualifying again admits the new generation.
+			f.ReleasePredictiveGeneration();
+			return f.PreflightPredictive(why) && f.AcquirePlaybackSnapshot(4,playback,why);
+		},error)) return false;
+	SolverCache playing=predictive;
+	if(!WithSolverCache(playing,"a rebake the host labels preview is refused by a predictive-qualified binding",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			// Preview mode: no generation pin, but the bound manifest says predictive_qualified.
+			FireSequenceManifest playback;
+			if(!loaded || f.SourceQualification()!="predictive_qualified" ||
+				!f.AcquirePlaybackSnapshot(4,playback,why)) return false;
+			Simulation::CacheSnapshot current;
+			if(!Simulation::CacheSnapshot::Open(directory,64u<<20,current,why)) return false;
+			SolverCache rebake=playing; rebake.epoch=std::string(64,'3'); rebake.fidelity="preview";
+			if(!WriteSolverCache(directory,rebake,why,current.Digest())) return false;
+			why.clear();
+			if(f.AcquirePlaybackSnapshot(4,playback,why) || !Contains(why,"qualification changed")) return false;
+			// Reopening shows the new qualification.
+			FireSequenceManifest reopened;
+			return reopened.LoadPlaybackFile((directory/"manifest.cbor").string(),why) &&
+				reopened.SourceQualification()=="preview_only" && reopened.AcquirePlaybackSnapshot(4,playback,why);
+		},error)) return false;
+	SolverCache partial=predictive; partial.seal=false; partial.frames=1;
+	if(!WithSolverCache(partial,"an incomplete predictive solver cache is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && !f.IsComplete() && !f.PreflightPredictive(why) && Contains(why,"incomplete");
+		},error)) return false;
+	SolverCache corrupt=predictive; corrupt.carbon=-1.0f;
+	if(!WithSolverCache(corrupt,"a predictive solver cache whose frame violates the channel constraints is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && !f.PreflightPredictive(why) && Contains(why,"failed verification");
+		},error)) return false;
+	std::cout<<"Native predictive preflight: complete + predictive + evidence + all frames, generation pinned\n";
+	return true;
+}
+
+// schema_version 3: grid.v1 frames carried only by a native cache, an optional steam
+// channel (g/m3), and the state domain = fuel, gas and aerosol thermochemistry intersection.
+bool CheckSchemaVersion3(std::string& error)
+{
+	const auto refuses=[](bool predictive,const TemplateEdit& edit,const char* part,std::string& why) {
+		Bytes envelope;
+		FireSequenceManifest f;
+		if(!Template(predictive,edit,envelope,why)) return false;
+		const bool ok=edit.keepFrames ? f.LoadCanonicalEnvelope(envelope,"",why) : f.LoadFrameTemplate(envelope,why);
+		return !ok && Contains(why,part);
+	};
+	struct Case { const char* what; bool predictive; TemplateEdit edit; const char* part; };
+	TemplateEdit e3; e3.schema=3u;
+	TemplateEdit steam=e3; steam.steam=true;
+	const Case cases[]={
+		{"schema 4 is unsupported",true,[]{TemplateEdit e;e.schema=4u;return e;}(),"schema_version is unsupported"},
+		{"schema 3 needs grid.v1 frames",true,[&]{TemplateEdit e=e3;e.encoding="openvdb-v1";return e;}(),"frame_encoding is unsupported"},
+		{"schema 1 keeps openvdb-v1 frames",true,[]{TemplateEdit e;e.encoding="grid.v1";return e;}(),"frame_encoding is unsupported"},
+		{"schema 2 keeps openvdb-v1 frames",false,[]{TemplateEdit e;e.schema=2u;e.encoding="grid.v1";return e;}(),"frame_encoding is unsupported"},
+		{"a schema 3 frame list is refused",true,[&]{TemplateEdit e=e3;e.keepFrames=true;return e;}(),"carried only by a native simulation cache"},
+		{"schema 1 has no steam channel",false,[]{TemplateEdit e;e.steam=true;return e;}(),"unknown channel"},
+		{"steam is in g/m3",false,[&]{TemplateEdit e=steam;e.steamUnits="kg/m3";return e;}(),"invalid type/units: steam"},
+		{"steam is advected material",false,[&]{TemplateEdit e=steam;e.steamSemantics="derived_eulerian_source";return e;}(),"temporal semantics"},
+		{"steam background is +0",false,[&]{TemplateEdit e=steam;e.steamBackground=1.0;return e;}(),"background is not +0"},
+		{"steam cannot qualify a predictive record yet",true,steam,"steam channel cannot qualify a predictive sequence"},
+		{"schema 3 domain is the thermochemistry intersection (narrower maximum)",true,
+			[&]{TemplateEdit e=e3;e.domainMaximumK=2400.0;return e;}(),"is not the intersection"},
+		{"schema 3 domain is the thermochemistry intersection (narrower minimum)",true,
+			[&]{TemplateEdit e=e3;e.domainMinimumK=310.0;return e;}(),"is not the intersection"},
+		// The schema 1 record's [300, 2500] K includes transport and opacity: not the schema 3 rule.
+		{"schema 3 domain excludes transport and opacity",true,
+			[&]{TemplateEdit e=e3;e.domainMaximumK=2500.0;return e;}(),"is not the intersection"},
+	};
+	for(const Case& c:cases){
+		std::string why;
+		if(!refuses(c.predictive,c.edit,c.part,why)){error=std::string("schema 3: ")+c.what+" ("+why+")";return false;}
+	}
+	// The [250, 5000] K bound cannot be reached with today's records: their intersection is
+	// inside it, so a declared domain beyond it already differs from the intersection, and no
+	// fixture record with a wider domain exists (the records are pinned, and the case binds them).
+	{
+		const auto domain=StateDomainK();
+		TemplateEdit exact=e3;
+		Bytes envelope; FireSequenceManifest f;
+		if(!(domain[0]>=250.0 && domain[1]<=5000.0) || !Template(true,exact,envelope,error) ||
+			!f.LoadFrameTemplate(envelope,error) || f.TemperatureDomainMinimumK()!=domain[0] ||
+			f.TemperatureDomainMaximumK()!=domain[1]){
+			error="schema 3 template declaring the fuel/gas/aerosol intersection is refused: "+error;return false;
+		}
+	}
+	{
+		// The same narrower domain stays legal at schema 1 (unchanged behaviour).
+		TemplateEdit narrow; narrow.domainMaximumK=2400.0;
+		Bytes envelope; FireSequenceManifest f;
+		if(!Template(true,narrow,envelope,error) || !f.LoadFrameTemplate(envelope,error)){
+			error="schema 1 template with a narrower domain is refused: "+error;return false;
+		}
+	}
+	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
+	if(!WithSolverCache(multiphase,"a schema 3 preview cache with steam plays",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			FireSequencePreparedFrame frame;
+			return loaded && f.SchemaVersion()==3u && f.FrameEncoding()=="grid.v1" &&
+				f.LoadFrame(4,frame,why) && frame.channels.count("steam") && frame.channels.at("steam").maximum==0.25 &&
+				frame.channels.at("carbon").maximum==0.5 && f.PreflightAllFrames(why);
+		},error)) return false;
+	SolverCache negative=multiphase; negative.steam=-0.25f;
+	if(!WithSolverCache(negative,"a negative steam value is refused",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			FireSequencePreparedFrame frame;
+			return loaded && !f.LoadFrame(4,frame,why) && Contains(why,"physical channel constraints");
+		},error)) return false;
+	SolverCache dry; dry.edit=e3;
+	if(!WithSolverCache(dry,"a predictive schema 3 cache without steam passes the native preflight",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && f.PreflightPredictive(why);
+		},error)) return false;
+	SolverCache oldReceipts=dry; oldReceipts.version="5";
+	if(!WithSolverCache(oldReceipts,"a schema 3 cache needs frame.v2 receipts",
+		[](const fs::path&,FireSequenceManifest&,bool loaded,std::string& why){
+			return !loaded && Contains(why,"needs frame.v2 receipts");
+		},error)) return false;
+	std::cout<<"Sequence schema_version 3: grid.v1 frames in native caches only, optional steam (g/m3), "
+		"state domain = fuel/gas/aerosol intersection; schema 1 and 2 unchanged\n";
+	return true;
+}
+
+// Collects the library's error log so a refusal can be checked for its reason.
+class CaptureLog : public virtual ILogPrinter, public virtual Implementation::Reference
+{
+public:
+	void Print(const LogEvent& event) override
+	{
+		if (event.eType == eLog_Error || event.eType == eLog_Warning || event.eType == eLog_Fatal)
+			text += std::string(event.szMessage) + "\n";
+	}
+	void Flush() override {}
+	std::string text;
+protected:
+	~CaptureLog() override {}
+};
+
+// The scene path: fire_medium (Job::AddFireMedium) on a native solver cache, in preview
+// and in predictive mode (which runs the native PreflightPredictive branch).  Refusals are
+// checked for their reason, so a different refusal cannot keep a case green.
+bool CheckFireMediumOnSolverCache(std::string& error)
+{
+	// One process-wide printer (the log has no single-printer removal); cleared per call.
+	CaptureLog* capture=new CaptureLog();
+	GlobalLogPriv()->AddPrinter(capture);
+	const auto addMedium=[capture](bool predictiveMode,const fs::path& directory,std::string& log) {
+		capture->text.clear();
+		IJob* job=nullptr;
+		const bool ok=RISE_CreateJob(&job) && job && (!predictiveMode || job->SetFireFidelityMode("predictive")) &&
+			job->AddFireMedium("fire",(directory/"manifest.cbor").string().c_str());
+		if(job) job->release();
+		log=capture->text;
+		return ok;
+	};
+	const auto refused=[&](bool predictiveMode,const fs::path& directory,const char* reason,std::string& why) {
+		std::string log;
+		if(addMedium(predictiveMode,directory,log)){why="fire_medium was bound";return false;}
+		if(!Contains(log,reason)){why="refused for another reason: "+log;return false;}
+		return true;
+	};
+	const char* unqualified="fire producer is unqualified";
+	const char* domain="declared common temperature domain is not the embedded-record intersection";
+	bool ok=true;
+	SolverCache predictive;
+	ok=ok && WithSolverCache(predictive,"fire_medium binds a predictive solver cache in both modes",
+		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string& why){
+			std::string log;
+			return loaded && addMedium(true,directory,log) && addMedium(false,directory,log) && (why=log).empty();
+		},error);
+	SolverCache preview=predictive; preview.fidelity="preview";
+	ok=ok && WithSolverCache(preview,"fire_medium refuses a preview solver cache in predictive mode as unqualified",
+		[&](const fs::path& directory,FireSequenceManifest&,bool loaded,std::string& why){
+			std::string log;
+			return loaded && addMedium(false,directory,log) && refused(true,directory,unqualified,why);
+		},error);
+	// Until Phase 3 relaxes Job::AddFireMedium's domain check for clamped V2 records, a schema 3
+	// record (declared domain = fuel/gas/aerosol intersection, wider than transport and opacity
+	// with today's V1 records) loads but does not bind a medium.
+	TemplateEdit steam; steam.schema=3u; steam.steam=true;
+	SolverCache multiphase; multiphase.predictive=false; multiphase.fidelity="preview"; multiphase.edit=steam;
+	ok=ok && WithSolverCache(multiphase,"a schema 3 preview cache loads but fire_medium refuses its domain (until Phase 3)",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && refused(false,directory,domain,why) &&
+				refused(true,directory,unqualified,why);
+		},error);
+	SolverCache dry; dry.edit.schema=3u;
+	ok=ok && WithSolverCache(dry,"a predictive schema 3 cache passes the preflight but fire_medium refuses its domain "
+		"in both modes (until Phase 3)",
+		[&](const fs::path& directory,FireSequenceManifest& f,bool loaded,std::string& why){
+			return loaded && f.SchemaVersion()==3u && refused(true,directory,domain,why) &&
+				refused(false,directory,domain,why);
+		},error);
+	capture->release();
+	if(!ok) return false;
+	std::cout<<"fire_medium binds native solver caches (predictive via the native preflight); refusals name "
+		"their reason; schema 3 records wait for Phase 3's domain rule in Job\n";
 	return true;
 }
 }
@@ -170,7 +663,9 @@ int main(int argc,char** argv)
 {
 	std::string error;
 	try{
-		if(argc==1 && CheckMissingRecords(error) && CheckSolverCacheVersions(error)) return 0;
+		if(argc==1 && CheckMissingRecords(error) && CheckSolverCacheVersions(error) &&
+			CheckSolverCacheFidelityCeiling(error) && CheckSolverCachePredictivePreflight(error) &&
+			CheckSchemaVersion3(error) && CheckFireMediumOnSolverCache(error)) return 0;
 		if(argc>=3 && CheckHistorical(argv[1],argv[2],argc-3,argv+3,error)) return 0;
 	} catch(const std::exception& e){error=e.what();}
 	std::cerr<<"FAIL: "<<(error.empty()?"expected [source-manifest new-cache-directory [ordinal ...]]":error)<<'\n';

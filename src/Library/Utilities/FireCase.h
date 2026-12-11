@@ -15,6 +15,7 @@
 #define RISE_FIRE_CASE_H
 
 #include "RISECBOR64.h"
+#include "FireRunConfig.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -25,9 +26,9 @@ namespace RISE
 
 	namespace FireCase
 	{
-		//! Process-cached override from RISE_FIRE_SCALAR_VREMAN_CV (>= 0).
+		//! The run's override from RISE_FIRE_SCALAR_VREMAN_CV (>= 0).
 		//! Negative means the transport record supplies the scalar coefficient.
-		float ProductionScalarVremanOverride();
+		float ProductionScalarVremanOverride(const FireRunConfig& config);
 
 		//! Piecewise-linear HRR/flux envelope knot: timeS (s), normalized value in [0, 1].
 		struct EnvelopeKnot { double timeS=0.0, value=0.0; };
@@ -149,16 +150,16 @@ namespace RISE
 			std::string& error );
 		//! Evaluates the pilot target temperature (K) over [beginningTimeS, endTimeS] (s)
 		//! via exponential ramp from ambient to pilotSetpointTemperatureK; outputs 0 when
-		//! inactive or when InertPlumeSelected() is true.
+		//! inactive or when inertPlume (the run's InertPlumeSelected) is true.
 		bool EvaluatePilotSetpointTemperatureK(
 			const DerivedV1&,bool maskCell,double beginningTimeS,double endTimeS,
 			double& setpointTemperatureK,
-			std::string& error );
+			std::string& error,bool inertPlume=false );
 		//! r271 diagnostic (opt-in RISE_FIRE_INERT_PLUME=1): a non-reacting buoyant plume on the production case.
 		//! Reaction, pilot and gas radiation are off; a frozen volumetric heat source of InertPlumeHeatW is applied
 		//! uniformly over the burner-masked cells of layers 0..InertPlumeLayers-1, split by InertPlumeFraction (FDS
 		//! r263's time-mean heat release per layer, docs/data/fire_r271/inert_source_profile.json).
-		bool InertPlumeSelected();
+		bool InertPlumeSelected(const FireRunConfig& config);
 		//! The pre-pilot burner-rim ignition witness (docs/SIMULATION_SOLVER_CONTRACT.md sections 12.2 and 13):
 		//! before the pilot is established a rim cell is reaction-eligible only once its product mass
 		//! fraction (CO2+H2O)/rho reaches this value (or exceeds the ambient fraction, whichever is
@@ -174,7 +175,7 @@ namespace RISE
 		double InertPlumeLayerFraction(std::size_t layer,double cellWidthM,double tier8CellWidthM);
 		//! Optional seed (RISE_FIRE_INERT_SEED=eps, 0 when unset): each burner cell's dose is scaled by 1+eps*xi, xi uniform
 		//! in [-1,1] from a hash of the cell and a 10 ms time bucket, renormalised per layer so the total stays exact.
-		double InertPlumeSeedAmplitude();
+		double InertPlumeSeedAmplitude(const FireRunConfig& config);
 		const double InertPlumeSeedBucketS=0.01;
 		//! Largest authored pilotDurationMultiplier (16 flow-through times, past the 25.2 s case target).
 		const double SustainedPilotMaximumMultiplier=16.0;
@@ -196,13 +197,17 @@ namespace RISE
 		bool ValidateMethaneEnvelopeV1(
 			const RISECBOR64::Bytes&,const FireSimulationMethaneRecord&,
 			RecordV1&,std::string& error );
+		//! The run's advective CFL number: 0.5, or the r271 diagnostic RISE_FIRE_ADVECTIVE_CFL=<c>
+		//! (0 < c <= 1; anything else keeps 0.5).
+		double AdvectiveCFL(const FireRunConfig& config);
 		//! Selects the next explicit timestep (s) as the minimum of advective CFL
-		//! (0.5 or RISE_FIRE_ADVECTIVE_CFL), buoyant 0.5*sqrt(2*dx/g'), diffusive
-		//! dx^2/(8*D), and 1.1*previousStepS; returns 0 on invalid or unconstrained inputs.
+		//! (advectiveCFL*dx/u, 0.5 unless the run selects AdvectiveCFL), buoyant 0.5*sqrt(2*dx/g'),
+		//! diffusive dx^2/(8*D), and 1.1*previousStepS; returns 0 on invalid or unconstrained inputs.
 		double SelectTimeStepS(
 			double cellWidthM,double maximumAxisSpeedMPerS,
 			double maximumPositiveReducedGravityMPerS2,
-			double maximumActiveDiffusivityM2PerS,double previousStepS );
+			double maximumActiveDiffusivityM2PerS,double previousStepS,
+			double advectiveCFL=0.5 );
 	}
 }
 

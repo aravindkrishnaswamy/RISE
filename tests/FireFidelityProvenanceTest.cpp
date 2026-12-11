@@ -2802,6 +2802,134 @@ namespace
 		safe_release(store);
 	}
 
+	// Slice 2b: a predictive render publishes a "predictive_primary", its
+	// derivatives link to it, and every linkage follows render_fidelity_status.
+	void TestPredictivePrimaryProvenance()
+	{
+		FrameStore* store = MakeFireFidelityStore(0.0,true);
+		const FrameStore::Metadata seed = store->Meta();
+		store->SetFireFidelityMetadata("predictive",std::vector<std::string>(),
+			seed.activeFireOpticsRecordIds,seed.activeFireMedia,
+			seed.resolvedRenderConfigCoreV1,seed.rendererBuildV1,seed.rendererBuildId);
+		std::string error;
+		const FrameStore::Metadata predictive = store->Meta();
+		Check( FrameStoreOutput::ValidateFireOutputMetadata(predictive,error) &&
+			FrameStoreOutput::PrimaryArtifactFidelityFor(predictive) == "predictive_primary" &&
+			FrameStoreOutput::PrimaryArtifactFidelityFor(seed) == "preview_primary",
+			"[fire predictive] the primary fidelity follows render_fidelity_status" );
+		FrameStore::Metadata withReasons = predictive;
+		withReasons.renderReasonCodes = { "pel_transport" };
+		Check( !FrameStoreOutput::ValidateFireOutputMetadata(withReasons,error) &&
+			FrameStoreOutput::PrimaryArtifactFidelityFor(withReasons).empty(),
+			"[fire predictive] a predictive render with reason codes is rejected" );
+		FrameStore::Metadata unknownStatus = predictive;
+		unknownStatus.renderFidelityStatus = "qualified";
+		Check( FrameStoreOutput::PrimaryArtifactFidelityFor(unknownStatus).empty(),
+			"[fire predictive] an unknown status admits no primary" );
+#ifndef NO_EXR_SUPPORT
+		IFrameEncoder* exr = FrameEncoderRegistry::Get().ByFormatName("EXR");
+		EncodeOpts opts;
+		opts.colorSpace = eColorSpace_Rec709RGB_Linear;
+		opts.bpp = 32;
+		const std::string primaryFile = MakeTempPathWithoutExt()+"_predictive_primary.exr";
+		std::vector<unsigned char> primaryBytes, primarySidecar;
+		RISECBOR64::Value primaryEnvelope;
+		const bool primaryWritten = exr &&
+			EncodeFrameStoreFileTransaction(*store,*exr,opts,primaryFile,error) &&
+			ReadFileAllBytes(primaryFile,primaryBytes) &&
+			ReadFileAllBytes(primaryFile+".provenance.cbor",primarySidecar) &&
+			RISECBOR64::DecodeCanonical(primarySidecar,primaryEnvelope,&error);
+		const RISECBOR64::Value* primaryPayload = primaryWritten ?
+			primaryEnvelope.Find("payload") : nullptr;
+		const RISECBOR64::Value* primaryFidelity = primaryPayload ?
+			primaryPayload->Find("artifact_fidelity") : nullptr;
+		const RISECBOR64::Value* primaryId = primaryWritten ?
+			primaryEnvelope.Find("provenance_id") : nullptr;
+		std::string verifyError;
+		Check( primaryFidelity && primaryFidelity->GetText() == "predictive_primary" &&
+			primaryPayload->Find("render_fidelity_status") &&
+			primaryPayload->Find("render_fidelity_status")->GetText() == "predictive" &&
+			VerifyFireProvenanceEXR(primaryBytes,primarySidecar,verifyError) &&
+			primaryId && store->Meta().primaryProvenanceId == primaryId->GetText() &&
+			store->Meta().primaryArtifactFidelity == "predictive_primary",
+			"[fire predictive] a predictive render publishes and retains a predictive_primary" );
+		FrameStore::Metadata staleLinkage = store->Meta();
+		staleLinkage.primaryArtifactFidelity = "preview_primary";
+		Check( !FrameStoreOutput::ValidateFireOutputMetadata(staleLinkage,error),
+			"[fire predictive] a predictive render cannot retain a preview_primary" );
+		staleLinkage = store->Meta();
+		staleLinkage.renderFidelityStatus = "preview";
+		staleLinkage.renderReasonCodes = { "requested_preview" };
+		Check( !FrameStoreOutput::ValidateFireOutputMetadata(staleLinkage,error),
+			"[fire predictive] a preview render cannot retain a predictive_primary" );
+
+		EncodeOpts derivativeOpts = opts;
+		derivativeOpts.bpp = 16u;
+		const std::string derivativeFile = MakeTempPathWithoutExt()+"_predictive_derivative.exr";
+		std::vector<unsigned char> derivativeBytes, derivativeSidecar;
+		RISECBOR64::Value derivativeEnvelope;
+		const bool derivativeWritten = exr &&
+			EncodeFrameStoreFileTransaction(*store,*exr,derivativeOpts,derivativeFile,error) &&
+			ReadFileAllBytes(derivativeFile,derivativeBytes) &&
+			ReadFileAllBytes(derivativeFile+".provenance.cbor",derivativeSidecar) &&
+			RISECBOR64::DecodeCanonical(derivativeSidecar,derivativeEnvelope,&error);
+		const RISECBOR64::Value* derivativePayload = derivativeWritten ?
+			derivativeEnvelope.Find("payload") : nullptr;
+		const RISECBOR64::Value* link = derivativePayload ?
+			derivativePayload->Find("derived_from_primary") : nullptr;
+		Check( derivativePayload && derivativePayload->Find("artifact_fidelity") &&
+			derivativePayload->Find("artifact_fidelity")->GetText() == "display_derivative" &&
+			link && link->Find("provenance_id") && primaryId &&
+			link->Find("provenance_id")->GetText() == primaryId->GetText() &&
+			VerifyFireProvenanceEXR(derivativeBytes,derivativeSidecar,verifyError),
+			"[fire predictive] a derivative of a predictive render links and verifies" );
+
+		// The verifier derives the primary's fidelity from render_fidelity_status:
+		// a predictive render's primary that claims preview_primary is refused.
+		if( primaryPayload && exr ) {
+			const RISECBOR64::Value mislabeled = ReplaceMapMember(*primaryPayload,
+				"artifact_fidelity",RISECBOR64::Value::String("preview_primary"));
+			RISECBOR64::Bytes mislabeledBytes;
+			RISECBOR64::Bytes mislabeledSidecar;
+			const bool encoded = RISECBOR64::Encode(mislabeled,mislabeledBytes,&error) &&
+				RISECBOR64::Encode(RISECBOR64::Value::MapValue({
+					{ "payload", mislabeled },
+					{ "provenance_id", RISECBOR64::Value::String(
+						RISECBOR64::SHA256Hex(mislabeledBytes)) }
+				}),mislabeledSidecar,&error);
+			EncodeOpts mirroredOpts = opts;
+			for( const auto& member : mislabeled.GetMap() ) {
+				mirroredOpts.attrs.push_back({ "riseFireProv_"+member.first,
+					SimpleCanonicalJSON(member.second) });
+			}
+			mirroredOpts.attrs.push_back({ "riseFireProv_provenance_id",
+				EscapeTestJSONString(RISECBOR64::SHA256Hex(mislabeledBytes)) });
+			const std::string mislabeledFile = MakeTempPathWithoutExt()+"_mislabeled_primary.exr";
+			std::vector<unsigned char> mislabeledArtifact;
+			bool written = false;
+			if( encoded ) {
+				DiskFileWriteBuffer* output = new DiskFileWriteBuffer(mislabeledFile.c_str());
+				if( output->ReadyToWrite() ) {
+					exr->Encode(*store,*output,mirroredOpts);
+					written = true;
+				}
+				output->release();
+			}
+			std::string mislabeledError;
+			Check( written && ReadFileAllBytes(mislabeledFile,mislabeledArtifact) &&
+				!VerifyFireProvenanceEXR(mislabeledArtifact,mislabeledSidecar,mislabeledError) &&
+				mislabeledError.find("does not match render_fidelity_status") != std::string::npos,
+				"[fire predictive] a predictive render's primary cannot claim preview_primary" );
+			std::remove(mislabeledFile.c_str());
+		}
+		std::remove(primaryFile.c_str());
+		std::remove((primaryFile+".provenance.cbor").c_str());
+		std::remove(derivativeFile.c_str());
+		std::remove((derivativeFile+".provenance.cbor").c_str());
+#endif
+		safe_release(store);
+	}
+
 }
 
 int main()
@@ -2817,6 +2945,7 @@ int main()
 #endif
 	std::cout << "FireFidelityProvenanceTest\n";
 	TestFireFidelityProvenanceOutput();
+	TestPredictivePrimaryProvenance();
 	std::cout << "passed " << gPassCount << ", failed " << gFailCount << "\n";
 	if ( hadMediaPath ) {
 #ifdef _WIN32

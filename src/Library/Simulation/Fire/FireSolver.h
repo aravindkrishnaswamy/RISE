@@ -6,21 +6,29 @@
 //  Registered as "fire.methane".  The solver runs the production temporal
 //  capstone's driver (FireRun.h) on its own thread and hands control across
 //  at every published frame: Advance returns once the frame is in the sink,
-//  with the driver blocked inside its accepted-step rendezvous.  The legacy
-//  run directory (VDB frames, sealed sequence manifest, budgets, summary) is
-//  written as before into the side-output directory "legacy" of the cache;
-//  each native frame is that VDB converted by the legacy importer's own code
-//  path, so fire_medium reads the cache directly.  Checkpoint/Restore carry
+//  with the driver blocked inside its accepted-step rendezvous.  Since
+//  version 6 each native grid.v1 frame is built from the parked driver's
+//  fields without OpenVDB (FireRun::BuildProductionTemporalGridFrame), so the
+//  solver runs on every platform (Metal, or the CPU backend).  A build with
+//  OpenVDB still writes the legacy run directory (VDB frames, sealed sequence
+//  manifest, summary) into the cache's side-output directory "legacy" and
+//  checks that each native frame equals its VDB's import bit for bit;
+//  without OpenVDB that directory holds the launch receipt, budgets and
+//  checkpoints only.  fire_medium reads the cache directly.  Checkpoint/Restore carry
 //  the driver's own checkpoint bytes plus the run values its format omits,
 //  and a restored run continues the same window exactly (frame numbering,
 //  frame clock, statistics, manifests).
 //
-//  One fire solver per process: the fire library keeps process-wide state
-//  (environment-derived option caches, the fast-mode counters, the check
-//  handler, the Metal contexts).  A second live instance refuses to
-//  configure, and a process applies one set of result-affecting options.
+//  Any number of fire solvers can exist in one process: each owns its run
+//  (FireStepRunner.h) -- its FireRunConfig, built here from the parameters
+//  and passed down explicitly (the fire library never reads the process
+//  environment), and the run's mutable state.  A host that sets no
+//  side-output directory gets an in-memory run (no legacy OpenVDB export) in
+//  the runner's private working directory.  The run-control parameter
+//  `workers` sets the CPU worker count and never enters the cache key.
 //
-//  Parameters and their legacy environment names: docs/SIMULATION_SOLVER_CONTRACT.md.
+//  Parameters and the run settings they set (named after the historical
+//  RISE_FIRE_* variables): docs/SIMULATION_SOLVER_CONTRACT.md.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -41,10 +49,6 @@ namespace RISE { namespace Simulation {
 //! Metal still register; such a solver refuses to configure or start with an
 //! error naming what is missing.
 bool RegisterFireSolver(std::string& error);
-
-//! (parameter name, legacy environment variable) of every result-affecting
-//! option, for tests and documentation.  "mode" maps to RISE_FIRE_FAST_MODE.
-std::vector<std::pair<std::string,std::string>> FireSolverEnvironmentOptions();
 
 //! M4 (not part of the solver contract): each result-affecting option as the
 //! solver reads it -- its parameter name, legacy variable, kind ("flag",

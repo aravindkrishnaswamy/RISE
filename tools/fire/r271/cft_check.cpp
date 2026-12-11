@@ -8,6 +8,9 @@
 #define main FireSequenceSuiteMain
 #include R271_HARNESS_SOURCE
 #undef main
+// The run settings this tool's historical RISE_FIRE_* variables select (read once,
+// at the tool boundary; the fire library itself never reads the environment).
+static const RISE::FireRunConfig& EnvConfig(){static const RISE::FireRunConfig c=RISE::FireRunConfigFromEnvironment();return c;}
 namespace {
 int Run(const std::filesystem::path& checkpointPath,std::vector<double>& acc){
 		MethaneRunCheckpoint checkpoint;std::string error;
@@ -95,7 +98,7 @@ int Run(const std::filesystem::path& checkpointPath,std::vector<double>& acc){
 		 for(std::size_t y=0;y<shape.ny;++y)for(std::size_t x=0;x<shape.nx;++x){const std::size_t cell=x+shape.nx*(y+shape.ny*z);
 		  if(!eligible[cell])continue;const MethaneCellState& st=checkpoint.states[cell];const CellTransportEvaluation& e=transport[cell];
 		  const double avail=std::min(std::max(0.,st.constituent[MethaneCH4]),std::max(0.,st.constituent[MethaneO2])/s);if(!(avail>0.))continue;
-		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error))return 5;
+		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error,FireFDSMixingTimeSelected(EnvConfig())))return 5;
 		  const double rx=(x+.5)*dx-.5*shape.nx*dx,ry=(y+.5)*dx-.5*shape.ny*dx,r=std::hypot(rx,ry);const int zone=r<.06?0:r<.15?1:2;
 		  const bool rich=st.constituent[MethaneCH4]*s>st.constituent[MethaneO2];
 		  const double eR=-std::expm1(-dt/tauR)*avail;double* a=&acc[(band*3+zone)*6];a[0]+=eR;a[5]+=rich?eR:0.;

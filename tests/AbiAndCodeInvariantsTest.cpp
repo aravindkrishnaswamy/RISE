@@ -3632,6 +3632,196 @@ int main()
 			"dl292-forwarding: every Painters/*.h composite (forwards GetPathDependence) also mentions an operand's ReadsWorldPosition() (or returns true)" );
 	}
 
+	// (fire-run-config) The fire library reads no run setting from the process
+	// environment (Phase 0 slice 1b, docs/MULTI_SIMULATION_MOLECULAR_INTERACTION.md):
+	// every former RISE_FIRE_* read is a FireRunConfig setting
+	// (src/Library/Utilities/FireRunConfig.h) passed down explicitly; tools and
+	// tests that keep the historical variables build the configuration at their
+	// own boundary (tools/FireRunConfigEnvironment.h).  Zero exceptions:
+	//   1. no environment call under src/Library (getenv, secure_getenv,
+	//      _wgetenv, _dupenv_s, _wdupenv_s, GetEnvironmentVariable[AW], putenv,
+	//      _putenv_s, setenv, unsetenv) names a RISE_FIRE_ or RISE_R27 variable,
+	//      and every getenv argument is a string literal except two pinned
+	//      non-fire helpers;
+	//   2. the fire library itself (Simulation/Fire, Utilities/FireProduction*,
+	//      FireCase*, FireFastMode.h, FireRunConfig.h, and the two tools headers
+	//      it compiles, tools/fire_simulator_core.h and fire_simulator_3d_advance.h)
+	//      names no environment facility at all -- not as a call, a function
+	//      pointer or a macro alias (any getenv-family, _dupenv_s,
+	//      GetEnvironmentVariable/Strings, environ/_environ/_NSGetEnviron,
+	//      put/set/unsetenv token, NSProcessInfo, or a dlsym/GetProcAddress lookup
+	//      by anything but a literal non-environment name), also after joining
+	//      adjacent string literals ("get" "env"); and uses no `##` token pasting
+	//      at all (CAT(get,env)) -- so no indirect helper can read one;
+	//   3. no other library file has RISE_FIRE_ or RISE_R27 text outside comments
+	//      (a string literal, a macro, an identifier, also after joining pastes and
+	//      adjacent literals) except an include guard, and no library file has a
+	//      bare "RISE_" prefix (a name assembled from pieces: "RISE_"+..., or a
+	//      macro argument RISE_), so no environment read of any kind (environ, NSProcessInfo, a helper taking
+	//      a name) can name a fire setting;
+	//   4. every text source under src/Library is scanned, whatever its extension
+	//      (.h .hh .hpp .hxx .c .cc .cpp .cxx .m .mm .inc .inl .ipp .tpp .tcc .metal);
+	//   5. the Job constructor no longer reads RISE_FIRE_SEQUENCE_PREFLIGHT.
+	{
+		const fs::path library = repoRoot / "src" / "Library";
+		const std::regex environmentCall(
+			R"ENV(\b(?:std::|::)?(getenv|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s|GetEnvironmentVariable[AW]?|putenv|_putenv_s|_putenv|_wputenv|_wputenv_s|setenv|unsetenv)\s*\()ENV" );
+		// Any mention of an environment facility in a fire-library file (rule 2).
+		const std::regex environmentToken(
+			R"ENV(\b(getenv|secure_getenv|_wgetenv|_dupenv_s|_wdupenv_s|GetEnvironmentVariable[AW]?|GetEnvironmentStrings[AW]?|ExpandEnvironmentStrings[AW]?|environ|_environ|__environ|_wenviron|_NSGetEnviron|putenv|_putenv|_putenv_s|_wputenv|_wputenv_s|setenv|unsetenv|NSProcessInfo)\b)ENV" );
+		// A symbol lookup in a fire file must name its symbol with a literal that is
+		// not an environment facility (rule 2): dlsym(h, "MTLCreateSystemDefaultDevice").
+		const std::regex symbolLookup( R"ENV(\b(dlsym|GetProcAddress)\s*\(([^()]*)\))ENV" );
+		const std::regex literalSymbol( R"ENV(,\s*"[A-Za-z_][A-Za-z0-9_]*"\s*$)ENV" );
+		// Joins token pastes (a ## b) and adjacent string literals ("a" "b", "a" L"b"):
+		// both are dropped with the whitespace around them (rules 2 and 3).
+		auto joinPastes = []( const std::string& text ) {
+			std::string out;
+			out.reserve( text.size() );
+			auto space = []( char c ) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+			bool inString = false, inChar = false;
+			for( std::size_t i = 0; i < text.size(); ) {
+				const char c = text[i];
+				if( inString || inChar ) {
+					if( c == '\\' && i + 1 < text.size() ) { out += c; out += text[i + 1]; i += 2; continue; }
+					if( inChar ) { if( c == '\'' ) inChar = false; out += c; ++i; continue; }
+					if( c == '"' ) {
+						// A closing quote: an adjacent (prefixed) literal continues this one.
+						std::size_t j = i + 1;
+						while( j < text.size() && space( text[j] ) ) ++j;
+						std::size_t k = j;
+						if( k + 1 < text.size() && text[k] == 'u' && text[k + 1] == '8' ) k += 2;
+						else if( k < text.size() && ( text[k] == 'L' || text[k] == 'u' || text[k] == 'U' ) ) ++k;
+						if( k < text.size() && text[k] == '"' ) { i = k + 1; continue; }
+						inString = false;
+					}
+					out += c; ++i; continue;
+				}
+				if( c == '"' ) { inString = true; out += c; ++i; continue; }
+				// A character literal, unless the quote is a digit separator (1'000).
+				if( c == '\'' && !( !out.empty() && std::isdigit( static_cast<unsigned char>( out.back() ) ) ) ) {
+					inChar = true; out += c; ++i; continue; }
+				if( c == '#' && i + 1 < text.size() && text[i + 1] == '#' ) {
+					while( !out.empty() && space( out.back() ) ) out.pop_back();
+					i += 2;
+					while( i < text.size() && space( text[i] ) ) ++i;
+					continue;
+				}
+				out += c; ++i;
+			}
+			return out;
+		};
+		const std::regex includeGuardLine( R"ENV(^[ \t]*#[ \t]*(?:ifndef|define|endif)[ \t]*(?://.*)?\bRISE_[A-Z0-9_]*_H(?:PP)?\b[ \t]*$|^[ \t]*#[ \t]*(?:ifndef|define)[ \t]+RISE_[A-Z0-9_]*_H(?:PP)?[ \t]*$)ENV" );
+		const std::set<std::string> sourceExtensions = { ".h", ".hh", ".hpp", ".hxx", ".h++", ".c", ".cc", ".cpp",
+			".cxx", ".c++", ".m", ".mm", ".inc", ".inl", ".ipp", ".tpp", ".tcc", ".ixx", ".cppm", ".metal" };
+		// (relative path, exact argument text) of the getenv calls whose argument is
+		// not a literal; neither names a fire variable (both files are also checked
+		// for RISE_FIRE_ text below).
+		const std::set<std::pair<std::string,std::string>> nonLiteralGetenv = {
+			{ "Simulation/SimulationCache.cpp", "TrustedCacheRootsEnvironment" },
+			{ "Agent/AgentChatCodecs.cpp", "name" } };
+		auto fireLibrary = []( const std::string& rel ) {
+			const std::string name = rel.substr( rel.find_last_of( '/' ) + 1 );
+			return rel.rfind( "Simulation/Fire/", 0 ) == 0 ||
+				( rel.rfind( "Utilities/", 0 ) == 0 &&
+				  ( name.rfind( "FireProduction", 0 ) == 0 || name.rfind( "FireCase", 0 ) == 0 ||
+				    name == "FireFastMode.h" || name == "FireRunConfig.h" ) );
+		};
+		std::vector<std::string> violations;
+		std::size_t filesScanned = 0, fireFiles = 0, calls = 0;
+		std::vector<std::pair<fs::path,std::string>> sources;   // (path, path relative to src/Library or the repo)
+		for( const auto& entry : fs::recursive_directory_iterator( library ) ) {
+			if( !entry.is_regular_file() ) continue;
+			const std::string ext = entry.path().extension().string();
+			if( sourceExtensions.count( ext ) == 0 ) continue;
+			sources.emplace_back( entry.path(), fs::relative( entry.path(), library ).generic_string() );
+		}
+		// The tools headers compiled into the fire library (FireRunCheckpoint.h, FireCPUBackend.cpp).
+		const std::set<std::string> libraryTools = { "tools/fire_simulator_core.h", "tools/fire_simulator_3d_advance.h" };
+		for( const std::string& tool : libraryTools ) sources.emplace_back( repoRoot / tool, tool );
+		for( const auto& source : sources ) {
+			const std::string& rel = source.second;
+			const std::string raw = SlurpFile( source.first );
+			const std::string src = StripCommentsPreservingLayout( raw );
+			if( raw.empty() ) { violations.push_back( rel + ": missing or empty" ); continue; }
+			++filesScanned;
+			const bool fire = fireLibrary( rel ) || libraryTools.count( rel ) != 0;
+			const std::string joined = joinPastes( src );
+			if( fire ) {
+				++fireFiles;
+				if( src.find( "##" ) != std::string::npos )
+					violations.push_back( rel + ": token pasting (##) in the fire library" );
+				for( std::sregex_iterator it( joined.begin(), joined.end(), environmentToken ), end; it != end; ++it )
+					violations.push_back( rel + ": names the environment facility " + (*it)[1].str() +
+						" in the fire library" );
+				for( std::sregex_iterator it( joined.begin(), joined.end(), symbolLookup ), end; it != end; ++it ) {
+					const std::string arguments = (*it)[2].str();
+					std::string lower = arguments;
+					for( char& c : lower ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+					if( !std::regex_search( arguments, literalSymbol ) || lower.find( "env" ) != std::string::npos )
+						violations.push_back( rel + ": " + (*it)[1].str() + "(" + arguments +
+							") looks a symbol up by a non-literal or environment name in the fire library" );
+				}
+			}
+			// A bare RISE_ prefix (rule 3), in any library file.
+			for( std::size_t at = joined.find( "RISE_" ); at != std::string::npos; at = joined.find( "RISE_", at + 1 ) ) {
+				const std::size_t next = at + 5;
+				if( next >= joined.size() || !( std::isalnum( static_cast<unsigned char>( joined[next] ) ) ||
+					joined[next] == '_' ) ) {
+					violations.push_back( rel + ": a bare RISE_ prefix (a setting name assembled from pieces)" );
+					break;
+				}
+			}
+			if( !fire ) {
+				std::istringstream lines( joined );
+				std::size_t lineNumber = 0;
+				for( std::string line; std::getline( lines, line ); ) {
+					++lineNumber;
+					if( ( line.find( "RISE_FIRE_" ) != std::string::npos || line.find( "RISE_R27" ) != std::string::npos ) &&
+						!std::regex_search( line, includeGuardLine ) )
+						violations.push_back( rel + ":" + std::to_string( lineNumber ) +
+							": RISE_FIRE_/RISE_R27 text outside a comment in a non-fire library file" );
+				}
+			}
+			for( std::sregex_iterator it( src.begin(), src.end(), environmentCall ), end; it != end; ++it ) {
+				++calls;
+				const std::string function = (*it)[1].str();
+				// The argument list, up to the matching parenthesis.
+				std::size_t p = static_cast<std::size_t>( it->position( 0 ) + it->length( 0 ) );
+				int depth = 1;
+				std::string arguments;
+				while( p < src.size() && depth > 0 ) {
+					const char c = src[p++];
+					if( c == '(' ) ++depth;
+					else if( c == ')' && --depth == 0 ) break;
+					arguments += c;
+				}
+				const std::size_t first = arguments.find_first_not_of( " \t\r\n" );
+				const std::size_t last = arguments.find_last_not_of( " \t\r\n" );
+				const std::string argument = first == std::string::npos ? std::string() :
+					arguments.substr( first, last - first + 1 );
+				if( argument.find( "RISE_FIRE_" ) != std::string::npos || argument.find( "RISE_R27" ) != std::string::npos )
+					violations.push_back( rel + ": " + function + "(" + argument + ") names a fire run setting" );
+				if( function == "getenv" || function == "secure_getenv" || function == "_wgetenv" ) {
+					const bool literal = argument.size() >= 2 && argument.front() == '"' &&
+						argument.find( '"', 1 ) == argument.size() - 1;
+					if( !literal && nonLiteralGetenv.count( { rel, argument } ) == 0 )
+						violations.push_back( rel + ": getenv(" + argument + ") takes a non-literal name" );
+				}
+			}
+			for( const auto& pinned : nonLiteralGetenv )
+				if( pinned.first == rel && raw.find( "RISE_FIRE_" ) != std::string::npos )
+					violations.push_back( rel + ": a pinned non-literal getenv file mentions RISE_FIRE_" );
+		}
+		for( const std::string& v : violations ) std::cout << "  fire-run-config: " << v << std::endl;
+		Check( filesScanned > 500 && fireFiles > 40 && calls > 20 && violations.empty(),
+			"fire-run-config: no RISE_FIRE_* environment read or write under src/Library; the fire library calls no "
+			"environment function (FireRunConfig is the only source of fire run settings)" );
+		const std::string job = StripCommentsPreservingLayout( SlurpFile( library / "Job.cpp" ) );
+		Check( job.find( "RISE_FIRE_SEQUENCE_PREFLIGHT" ) == std::string::npos,
+			"fire-run-config: the Job constructor no longer reads RISE_FIRE_SEQUENCE_PREFLIGHT (decision 3)" );
+	}
+
 	std::cout << std::endl
 	          << "(scanned " << scanned << " test files) "
 	          << passCount << " passed, " << failCount << " failed." << std::endl;

@@ -850,6 +850,24 @@ void SideOutputs(const fs::path& root)
 		"a solver without a side output refuses one");
 }
 
+// Solver contract section 3 at the host: a failed Configure leaves the host
+// unconfigured, and a recording cannot outlive the configuration it was begun for.
+void FailedReconfigure(const fs::path& root)
+{
+	std::string error;
+	const V bad = Map({{"no_such_parameter", V::Unsigned(1)}});
+	InProcessHost host(Make(MembraneSolver::Id));
+	Check(host.Configure(Map({}), EmptySceneInputs(), error) && !host.Configure(bad, EmptySceneInputs(), error) &&
+		!host.Start(error) && error == "start once, after Configure" && !host.Record(root/"reconfigure"/"refused", budget, error),
+		"a failed reconfiguration leaves the host unconfigured", error);
+	Check(host.Configure(Map({}), EmptySceneInputs(), error) && host.Start(error), "a valid configuration after a failed one starts", error);
+	InProcessHost recording(Make(MembraneSolver::Id));
+	Check(recording.Configure(Map({}), EmptySceneInputs(), error) &&
+		recording.Record(root/"reconfigure"/"cache", budget, error) &&
+		!recording.Configure(Map({}), EmptySceneInputs(), error) && error.find("Record") != std::string::npos &&
+		recording.Start(error), "a host that is recording refuses another configuration and keeps its own", error);
+}
+
 void Registry()
 {
 	std::string error;
@@ -926,6 +944,7 @@ int main()
 			PortFeeds(root);
 			EvidenceScope(root);
 			SideOutputs(root);
+			FailedReconfigure(root);
 		}
 	} catch (const std::exception& e) {
 		++failures;

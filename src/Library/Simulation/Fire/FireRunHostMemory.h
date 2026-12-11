@@ -2,6 +2,7 @@
 #define RISE_TEST_FIRE_RUN_HOST_MEMORY_H
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -23,7 +24,38 @@ namespace FireRunHostMemory
         std::uint64_t rss=0u,footprint=0u,compressed=0u;
         bool valid=false;
     };
+    //! Test seam (FireWindowMetadataTest, FireSolver's Start refusal): a host size that
+    //! PhysicalBytes reports instead of the real one, and an offset added to every sample's
+    //! RSS and footprint, so a test can put an admission on either side of its threshold
+    //! on any host.  Both zero (the default): unused.
+    struct TestOverrides {
+        std::atomic<std::uint64_t> physicalBytes{0u};
+        std::atomic<std::int64_t> sampleOffsetBytes{0};
+    };
+    inline TestOverrides& Overrides()
+    {
+        static TestOverrides overrides;
+        return overrides;
+    }
+    inline std::uint64_t OffsetBytes(const std::uint64_t bytes,const std::int64_t offset)
+    {
+        if(offset>=0)return bytes>UINT64_MAX-static_cast<std::uint64_t>(offset)?UINT64_MAX:
+            bytes+static_cast<std::uint64_t>(offset);
+        const std::uint64_t down=static_cast<std::uint64_t>(-(offset+1))+1u;
+        return bytes>down?bytes-down:0u;
+    }
+    inline Sample ReadUnadjusted();
     inline Sample Read()
+    {
+        Sample sample=ReadUnadjusted();
+        const std::int64_t offset=Overrides().sampleOffsetBytes.load();
+        if(sample.valid&&offset!=0){
+            sample.rss=OffsetBytes(sample.rss,offset);
+            sample.footprint=OffsetBytes(sample.footprint,offset);
+        }
+        return sample;
+    }
+    inline Sample ReadUnadjusted()
     {
         Sample sample;
 #if defined(__APPLE__)
@@ -59,6 +91,7 @@ namespace FireRunHostMemory
     //! M8b: physical memory of the host in bytes; zero when unknown.
     inline std::uint64_t PhysicalBytes()
     {
+        if(const std::uint64_t fixed=Overrides().physicalBytes.load())return fixed;
 #if defined(__APPLE__)
         std::uint64_t physical=0u;std::size_t size=sizeof(physical);
         if(sysctlbyname("hw.memsize",&physical,&size,nullptr,0)!=0||size!=sizeof(physical))return 0u;

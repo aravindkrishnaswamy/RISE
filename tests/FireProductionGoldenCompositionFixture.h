@@ -1162,7 +1162,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				for(std::size_t trial=0u;trial<=wall.size();++trial){
 					const auto start=std::chrono::steady_clock::now();
 					RISE::FireProductionResidentStepResult current;
-					const bool succeeded=RISE::AttemptFireProductionResidentStepMetal(
+					const bool succeeded=FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 						request,current,&error);
 					const auto end=std::chrono::steady_clock::now();
 					if(!succeeded&&!(current.manifoldNextTimeStepAvailable&&
@@ -1267,7 +1267,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			rejected.projection.velocityMPerS[0].push_back(1.0f);
 			rejected.cellSubmapCount=1u;rejected.residentProjectionInvocationCount=1u;
 			rejected.deviceElapsedMS=1.0;rejected.manifoldPlateauPassed=true;
-			const bool succeeded=RISE::AdvanceFireProductionResidentStepMetal(
+			const bool succeeded=FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 				request,rejected,&error);
 			const bool defaultResult=rejected.conservativeValues.empty()&&
 				rejected.projection.velocityMPerS[0].empty()&&rejected.cellSubmapCount==0u&&
@@ -1283,14 +1283,14 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			if(!setFixtureEnvironment("RISE_FIRE_RESTORATION_PLATEAU_PROBE","1")||
 				!setFixtureEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST","removed"))return 225;
 			RISE::FireProductionResidentStepResult physicalOnly;
-			if(!RISE::AdvanceFireProductionResidentStepMetal(request,physicalOnly,&error)){
+			if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,physicalOnly,&error)){
 				std::fprintf(stderr,"TIMESTEP_VELOCITY_AUDIT physical-only failed: %s\n",
 					error.c_str());return 225;
 			}
 			if(!clearFixtureEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST")||
 				!clearFixtureEnvironment("RISE_FIRE_RESTORATION_PLATEAU_PROBE"))return 225;
 			RISE::FireProductionResidentStepResult measured;
-			if(!RISE::AdvanceFireProductionResidentStepMetal(request,measured,&error)){
+			if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,measured,&error)){
 				std::fprintf(stderr,"TIMESTEP_VELOCITY_AUDIT failed: %s\n",error.c_str());
 				return 225;
 			}
@@ -1463,7 +1463,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				if(!setFixtureEnvironment("RISE_FIRE_TIMESTEP_VELOCITY_PACK_MODE",mode))return false;
 				for(std::size_t trial=0u;trial<=wall.size();++trial){
 					const auto trialStart=std::chrono::steady_clock::now();
-					const bool auditedAccepted=RISE::AttemptFireProductionResidentStepMetal(
+					const bool auditedAccepted=FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 						request,auditedResident,&error);
 					if(!auditedAccepted&&!(auditedResident.manifoldNextTimeStepAvailable&&
 						!auditedResident.manifoldPlateauPassed&&!auditedResident.HasAcceptedManifoldToken())){
@@ -1664,7 +1664,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				sweepRequest.enforceManifoldPlateau=true;
 				RISE::FireProductionResidentStepResult measured;
 				const auto wallBeginning=std::chrono::steady_clock::now();
-				if(!RISE::AdvanceFireProductionResidentStepMetal(sweepRequest,measured,&error)){
+				if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(sweepRequest,measured,&error)){
 					std::fprintf(stderr,"MANIFOLD_STAGE_BUDGET level=%zu failed: %s\n",
 						level,error.c_str());return 225;}
 				wallMS[level]=std::chrono::duration<double,std::milli>(
@@ -2475,7 +2475,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			RISE::FireProductionResidentStepResult limited;
 			for(std::size_t trial=0u;trial<=wall.size();++trial){
 				const auto start=std::chrono::steady_clock::now();
-				if(!RISE::AdvanceFireProductionResidentStepMetal(request,limited,&error)){
+				if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,limited,&error)){
 					std::fprintf(stderr,"MANIFOLD_TIMESTEP failed trial=%zu error=%s\n",
 						trial,error.c_str());return 255;}
 				if(trial>0u){wall[trial-1u]=std::chrono::duration<double,std::milli>(
@@ -2586,7 +2586,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			RISE::FireProductionResidentStepResult rejected=limited;
 			if(!clearEnvironment("RISE_FIRE_MANIFOLD_TIMESTEP_PROBE"))return 258;
 			error.clear();
-			const bool unexpectedlyAccepted=RISE::AdvanceFireProductionResidentStepMetal(
+			const bool unexpectedlyAccepted=FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 				request,rejected,&error);
 			if(!setEnvironment("RISE_FIRE_MANIFOLD_TIMESTEP_PROBE","1"))return 258;
 			const bool atomicRejection=!unexpectedlyAccepted&&residentStepDefault(rejected)&&
@@ -2666,7 +2666,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 					beginningDeviation[cell]=ratio-1.0;}
 				if(!setEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_TEST","removed"))return false;
 				RISE::FireProductionResidentStepResult removed;
-				const bool removedSucceeded=RISE::AdvanceFireProductionResidentStepMetal(
+				const bool removedSucceeded=FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 					regimeRequest,removed,&error);
 				const bool removedEnvironmentCleared=clearEnvironment(
 					"RISE_FIRE_PRODUCTION_RESTORATION_TEST");
@@ -2701,7 +2701,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 					if(!setEnvironment("RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE",
 						std::to_string(cycles)))return false;
 					RISE::FireProductionResidentStepResult result;
-					const bool succeeded=RISE::AdvanceFireProductionResidentStepMetal(
+					const bool succeeded=FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 						regimeRequest,result,&error);
 					const bool cycleEnvironmentCleared=clearEnvironment(
 						"RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE");
@@ -2945,7 +2945,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			RISE::FireProductionSingleStageFCTDiagnosticResult candidate;
 			const std::uint64_t commitsBefore=RISE::FireProductionResidentStepMetalCommandCommitCount();
 			const auto start=std::chrono::steady_clock::now();
-			const bool computed=sealed&&RISE::AttemptFireProductionSingleStageFCTDiagnosticMetal(
+			const bool computed=sealed&&FireTestEnvironment::AttemptFireProductionSingleStageFCTDiagnosticMetal(
 				request,boundaryState,candidate,&boundaryError);
 			const double wallMS=std::chrono::duration<double,std::milli>(
 				std::chrono::steady_clock::now()-start).count();
@@ -2999,8 +2999,8 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 			const auto productionWallStart=std::chrono::steady_clock::now();
 			productionSucceeded=(longShadow||goldenSubdominance||equalTimeReadmission||
 				thermoSourceMaps)?
-				RISE::AttemptFireProductionResidentStepMetal(request,production,&error):
-				RISE::AdvanceFireProductionResidentStepMetal(request,production,&error);
+				FireTestEnvironment::AttemptFireProductionResidentStepMetal(request,production,&error):
+				FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,production,&error);
 			productionWallMS=std::chrono::duration<double,std::milli>(
 				std::chrono::steady_clock::now()-productionWallStart).count();
 			if(std::isfinite(production.deviceMakespanMS)&&production.deviceMakespanMS>=0.0)
@@ -3166,7 +3166,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				RISE::FireProductionResidentStepResult ordinaryResult;
 				ordinaryResult.conservativeValues.push_back(1.0f);
 				std::string ordinaryError;
-				const bool ordinaryAtomic=!RISE::AdvanceFireProductionResidentStepMetal(
+				const bool ordinaryAtomic=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 					request,ordinaryResult,&ordinaryError)&&ordinaryResult.conservativeValues.empty()&&
 					ordinaryResult.representedTimeStepS==0.0f&&
 					!ordinaryResult.HasAcceptedManifoldToken()&&
@@ -3409,7 +3409,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				for(std::size_t sample=0u;sample<wall.size();++sample){
 					RISE::FireProductionResidentStepResult trial;
 					const auto trialStart=std::chrono::steady_clock::now();
-					const bool trialAccepted=RISE::AttemptFireProductionResidentStepMetal(
+					const bool trialAccepted=FireTestEnvironment::AttemptFireProductionResidentStepMetal(
 						request,trial,&error);
 					if(!trialAccepted&&!(trial.manifoldNextTimeStepAvailable&&
 						!trial.manifoldPlateauPassed&&!trial.HasAcceptedManifoldToken()))return false;
@@ -3579,7 +3579,7 @@ int RunProductionGoldenCompositionFixture(const std::filesystem::path& checkpoin
 				if(effectiveManifoldRetryCandidate==0u){
 					RISE::FireProductionResidentStepResult ordinaryResult;
 					ordinaryResult.conservativeValues.push_back(1.0f);
-					ordinaryAdvanceRefused=!RISE::AdvanceFireProductionResidentStepMetal(
+					ordinaryAdvanceRefused=!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(
 						request,ordinaryResult,&error)&&ordinaryResult.conservativeValues.empty()&&
 						ordinaryResult.representedTimeStepS==0.0f&&
 						ordinaryResult.maximumManifoldGeneration==0.0&&

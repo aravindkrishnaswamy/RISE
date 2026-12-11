@@ -89,7 +89,8 @@ namespace RISE
 
 	bool EvaluateFireProductionResidentTransportMetalComparator(
 		const FireProductionResidentTransportComparatorRequest&,
-		FireProductionResidentTransportComparatorResult& result,std::string* error )
+		FireProductionResidentTransportComparatorResult& result,std::string* error,
+		const FireRunConfig* )
 	{
 		result=FireProductionResidentTransportComparatorResult();
 		if( error ) try {
@@ -100,7 +101,8 @@ namespace RISE
 
 	bool EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 		const FireProductionResidentPhysicalFluxComparatorRequest&,
-		FireProductionResidentPhysicalFluxComparatorResult& result,std::string* error )
+		FireProductionResidentPhysicalFluxComparatorResult& result,std::string* error,
+		const FireRunConfig* )
 	{
 		result=FireProductionResidentPhysicalFluxComparatorResult();
 		if( error ) try {
@@ -117,7 +119,8 @@ namespace RISE
 
 	bool EvaluateFireProductionResidentEOSCandidateMetalComparator(
 		const FireProductionResidentEOSCandidateComparatorRequest&,
-		FireProductionResidentEOSCandidateComparatorResult& result,std::string* error )
+		FireProductionResidentEOSCandidateComparatorResult& result,std::string* error,
+		const FireRunConfig* )
 	{
 		result=FireProductionResidentEOSCandidateComparatorResult();
 		if( error ) try {
@@ -140,7 +143,8 @@ namespace RISE
 
 	bool EvaluateFireProductionResidentTargetLineageMetalComparator(
 		const FireProductionResidentTargetLineageComparatorRequest&,
-		FireProductionResidentTargetLineageComparatorResult& result,std::string* error )
+		FireProductionResidentTargetLineageComparatorResult& result,std::string* error,
+		const FireRunConfig* )
 	{
 		result=FireProductionResidentTargetLineageComparatorResult();
 		if( error ) try {

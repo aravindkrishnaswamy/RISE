@@ -759,10 +759,11 @@ void TestFire(const fs::path& root)
 	V completed;
 	std::string error;
 	Check(schema.completeParameters && schema.completeParameters(p, completed, error) &&
-		completed.GetMap().size() == schema.parameters.size() - 5 && !completed.Find("backend") &&
+		completed.GetMap().size() == schema.parameters.size() - 6 && !completed.Find("backend") &&
 		!completed.Find("fuel") && !completed.Find("pilot_duration") && !completed.Find("condensable_yield") &&
-		!completed.Find("enclosure_skirt_m"),
-		"completion states every schema parameter but backend/fuel (keyed only when non-default) and keyed-only-when-set options", error);
+		!completed.Find("enclosure_skirt_m") && !completed.Find("workers"),
+		"completion states every schema parameter but backend/fuel (keyed only when non-default), keyed-only-when-set "
+		"options and the unkeyed run control workers", error);
 	Check(completed.Find("fast_fixed_vcycles") && !completed.Find("fast_fixed_vcycles")->GetBoolean() &&
 		completed.Find("source_step_cap_s") && completed.Find("source_step_cap_s")->GetText().empty() &&
 		completed.Find("pool_diameter_m") && completed.Find("pool_diameter_m")->GetFloat() == 0.3,
@@ -790,14 +791,15 @@ void TestFire(const fs::path& root)
 	// keys were recorded with the build before `backend` became a scene parameter (f005c0ac...df27,
 	// 5b419d96...712f) and re-pinned at the fire solver version bump 2 -> 3 (section 13: the
 	// rim-ignition witness, 4a205582...bc58, 1394dc8b...798d), 3 -> 4 (section 15: strict IEEE
-	// compilation of the fire tables and records, 6d51da16...9e6b, b3a96f73...41b2), and 4 -> 5
-	// (v5 default O2-free LSP + mixing-capped LTB + six-flux soot closure, docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md),
-	// each of which changes every fire key: a fire scene keeps its key byte for byte across
-	// scene-schema changes, and so does one that states the default.
-	const std::string pinnedBase = "6f2c8ca7e599bb7cca1ed59cb98d290a8fc356ba38c20dfc3c618309c521f5fd", pinnedOptions = "51a3628894f862073213810a01ad6fd64d95e66817202fd61f215bebdaee9950";
+	// compilation of the fire tables and records, 6d51da16...9e6b, b3a96f73...41b2), 4 -> 5
+	// (v5 default O2-free LSP + mixing-capped LTB + six-flux soot closure, docs/FIRE_SMOKE_SOOT_LSP_ANALYSIS.md,
+	// 6f2c8ca7...f5fd, 51a36288...9950), and 5 -> 6 (OpenVDB-free native frames with frame.v2 receipts,
+	// docs/SIMULATION_SOLVER_CONTRACT.md), each of which changes every fire key: a fire scene keeps its
+	// key byte for byte across scene-schema changes, and so does one that states the default.
+	const std::string pinnedBase = "42bff1d3092ad9894e745cd7f216f65f568e4d32cbe50b0f4b6ed053158d8656", pinnedOptions = "c275886d1ea5d5a54799c974b881a3dabc81bf03b7efc333a6071c0349540688";
 	std::printf("fire keys: base %s options %s\n", base.c_str(), key.c_str());
 	Check(base == pinnedBase && key == pinnedOptions, "existing fire scenes keep their keys (pinned at "
-		"fire solver version 5)", base + " " + key);
+		"fire solver version 6)", base + " " + key);
 	Check(keyOf(window + "\tbackend\tmetal\n") == base, "backend metal (the default) keys like backend left out");
 	const std::string cpuKey = keyOf(window + "\tbackend\tcpu\n");
 	Check(!cpuKey.empty() && cpuKey != base && cpuKey.size() == 64, "backend cpu has its own key", cpuKey);
@@ -1926,6 +1928,151 @@ namespace
 	}
 }
 
+// Phase 0 slice 1f: a rigid drop whose ball a cloth sheet catches, coupled through a
+// simulation_group (`group`) or one way through the sheet's port_source (`feed`).
+std::string CoupledSceneText( const std::string& group, const std::string& feed )
+{
+	return std::string( "RISE ASCII SCENE 7\n\nanimation_options\n{\n\ttime_start 0\n\ttime_end 1\n\tnum_frames 7\n}\n\n" )
+		+ "film\n{\n\twidth 64\n\theight 36\n}\n\n"
+		"pinhole_camera\n{\n\tlocation 1.2 0.8 1.6\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40\n}\n\n"
+		"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
+		"rigid_simulation\n{\n\tname drop\n\tframes 7\n\tcache caches/drop\n\tbody_object ball mass 0.05\n}\n\n"
+		"sphere_geometry\n{\n\tname geo_ball\n\tradius 0.1\n}\n\n"
+		"standard_object\n{\n\tname ball\n\tgeometry geo_ball\n\tposition 0 0.15 0\n\ttransform_source drop.bodies[ball]\n}\n\n"
+		"cloth_simulation\n{\n\tname sheet\n\tsize_u 0.6\n\tsize_v 0.6\n\tvertices_u 9\n\tvertices_v 9\n\tframes 7\n"
+		"\tcache caches/sheet\n\torigin -0.3 0 0.3\n\tpin u0v0\n\tpin u1v0\n\tpin u0v1\n\tpin u1v1\n\tcollider_port ball\n" + feed + "}\n\n"
+		"simulated_mesh_geometry\n{\n\tname cloth\n\tsource sheet.surface\n\tdouble_sided TRUE\n}\n\n"
+		"standard_object\n{\n\tname net\n\tgeometry cloth\n}\n\n" + group +
+		"pathtracing_pel_rasterizer\n{\n\tsamples 1\n\toidn_denoise FALSE\n}\n\n";
+}
+
+// The text of the warnings logged while capturing (a resync reports a stopped run there).
+class LiveWarnings : public virtual ILogPrinter, public virtual Implementation::Reference
+{
+public:
+	void Print( const LogEvent& event ) override
+	{
+		std::lock_guard<std::mutex> hold( mutex_ );
+		if( on_ && ( event.eType == eLog_Warning || event.eType == eLog_Error ) ) text_ += std::string( event.szMessage ) + "\n";
+	}
+	void Flush() override {}
+	void Begin() { std::lock_guard<std::mutex> hold( mutex_ ); on_ = true; text_.clear(); }
+	std::string End() { std::lock_guard<std::mutex> hold( mutex_ ); on_ = false; return text_; }
+	static LiveWarnings& Installed()
+	{
+		static LiveWarnings* capture = [] { auto* c = new LiveWarnings(); GlobalLogPriv()->AddPrinter( c ); c->release(); return c; }();
+		return *capture;
+	}
+protected:
+	~LiveWarnings() override {}
+private:
+	std::mutex mutex_;
+	bool on_ = false;
+	std::string text_;
+};
+
+// Phase 0 slice 1f: live playback steps one solver alone, so it refuses a coupled
+// simulation (a group member, or a port_source simulation) and names the run to bake,
+// where it used to step the member solo; the status does not offer it as interactive.
+void TestLiveRefusesCoupled( const fs::path& scratch )
+{
+	std::printf( "live playback refuses coupled simulations\n" );
+	const fs::path dir = scratch / "coupled";
+	std::error_code ec;
+	fs::create_directories( dir, ec );
+	const std::string group = "simulation_group\n{\n\tname tramp\n\tcache caches/tramp\n\tmembers drop\n\tmembers sheet\n"
+		"\tconnect drop.body_state -> sheet.collider_surface via rigid_surface body=ball\n"
+		"\tconnect sheet.collider_reaction -> drop.body_load via contact_reaction targets=ball\n"
+		"\tpolicy implicit\n\tmember_order drop sheet\n\ttolerance 1e-6\n\tabsolute_tolerance 1e-4\n}\n\n";
+	{
+		Viewport v( CoupledSceneText( group, "" ), dir );
+		if( !v.ctrl ) { Check( false, "the group scene loads and the viewport starts" ); return; }
+		std::string error;
+		for( const char* member : { "sheet", "drop" } ) {
+			error.clear();
+			Check( !v.ctrl->LiveSimulationAttachSimulation( member, error ) &&
+				error.find( "member of simulation_group `tramp`" ) != std::string::npos &&
+				error.find( "rise-sim bake <scene> tramp" ) != std::string::npos,
+				std::string( "a group member (" ) + member + ") is refused and the group named", error );
+		}
+		error.clear();
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "tramp", error ) && error.find( "no solver to run" ) != std::string::npos,
+			"the group itself has no solver to run", error );
+		Check( v.ctrl->LiveSimulationCount() == 0, "nothing runs live" );
+		const auto statuses = v.Statuses();
+		bool memberInteractive = false, configured = statuses.size() == 3;
+		for( const auto& s : statuses ) {
+			if( s.name == "tramp" ) continue;
+			memberInteractive = memberInteractive || s.interactive;
+			configured = configured && !s.expectedKey.empty();
+		}
+		Check( configured && !memberInteractive, "the members are planned but not offered as interactive" );
+	}
+	{
+		const std::string feed = "\tport_source collider_surface from drop.bodies via rigid_surface body=ball\n";
+		Viewport v( CoupledSceneText( "", feed ), dir );
+		if( !v.ctrl ) { Check( false, "the port_source scene loads and the viewport starts" ); return; }
+		std::string error;
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "sheet", error ) &&
+			error.find( "port_source" ) != std::string::npos && error.find( "rise-sim bake <scene> sheet" ) != std::string::npos,
+			"a port_source simulation is refused", error );
+		Check( v.ctrl->LiveSimulationCount() == 0, "nothing runs live" );
+		// The simulation it reads is not coupled by that: it still runs live.
+		error.clear();
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "its upstream still runs live", error );
+		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
+		Check( v.ctrl->LiveSimulationDetach( "ball", error ), "detach the upstream", error );
+	}
+	{
+		// A live run that an edit makes coupled stops (the resync refuses it as an attach does).
+		using Cat = SceneEditController::Category;
+		const std::string pair = "cloth_simulation\n{\n\tname spare\n\tsize_u 0.6\n\tsize_v 0.6\n\tvertices_u 9\n"
+			"\tvertices_v 9\n\tframes 7\n\tcache caches/spare\n\torigin -0.3 0.5 0.3\n}\n\n"
+			"simulation_group\n{\n\tname pair\n\tcache caches/pair\n\tmembers sheet\n\tmembers spare\n}\n\n";
+		Viewport v( CoupledSceneText( pair, "" ), dir );
+		if( !v.ctrl ) { Check( false, "the resync scene loads and the viewport starts" ); return; }
+		std::string error;
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "an uncoupled rigid simulation goes live", error );
+		Check( v.ctrl->LiveSimulationCount() == 1, "one live run" );
+		LiveWarnings& warnings = LiveWarnings::Installed();
+		auto liveStatus = [&]( LiveSimulationStatus& s ) {
+			for( int i = 0; i < 2000; ++i ) { if( v.ctrl->GetLiveSimulationStatus( "ball", s ) ) return true; Sleep( 0.001 ); }
+			return false;
+		};
+		// Control: an edit that leaves the live simulation uncoupled keeps its run.
+		LiveSimulationStatus before;
+		Check( liveStatus( before ), "the live run's status" );
+		Check( v.ctrl->SetSelection( Cat::Simulation, String( "spare" ) ), "select an unrelated cloth" );
+		v.ctrl->RefreshProperties();
+		warnings.Begin();
+		Check( v.ctrl->SetPropertyForCategory( Cat::Simulation, String( "vertices_u" ), String( "11" ) ),
+			"edit the unrelated cloth" );
+		const std::string unrelated = warnings.End();
+		LiveSimulationStatus after;
+		Check( v.ctrl->LiveSimulationCount() == 1 && liveStatus( after ) &&
+			!after.failed && after.cacheKey == before.cacheKey && unrelated.find( "stopped" ) == std::string::npos,
+			"an unrelated edit keeps the live run", unrelated );
+		Check( v.ctrl->SetSelection( Cat::Simulation, String( "pair" ) ), "select the group" );
+		v.ctrl->RefreshProperties();
+		warnings.Begin();
+		Check( v.ctrl->SetPropertyForCategory( Cat::Simulation, String( "members[1]" ), String( "drop" ) ),
+			"make the live simulation a member of the group" );
+		Check( WaitFor( [&]{ return v.ctrl->LiveSimulationCount() == 0; }, 30.0 ),
+			"the resync stops the live run that became coupled",
+			std::to_string( v.ctrl->LiveSimulationCount() ) );
+		const std::string stopped = warnings.End();
+		Check( stopped.find( "live simulation `drop` stopped: `drop` is a member of simulation_group `pair`" ) != std::string::npos,
+			"and says why", stopped );
+		error.clear();
+		Check( !v.ctrl->LiveSimulationAttachSimulation( "drop", error ) &&
+			error.find( "member of simulation_group `pair`" ) != std::string::npos, "and it cannot go live again", error );
+		Check( v.ctrl->Undo(), "undo the membership" );
+		error.clear();
+		Check( v.ctrl->LiveSimulationAttachSimulation( "drop", error ), "uncoupled again, it goes live", error );
+		Check( v.ctrl->LiveSimulationDetach( "ball", error ), "detach", error );
+	}
+}
+
 int Run()
 {
 	std::setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -1944,6 +2091,7 @@ int Run()
 	TestPlaybackRule( scratch );
 	TestLiveRigid( scratch );
 	TestRecordRigid( scratch );
+	TestLiveRefusesCoupled( scratch );
 	fs::remove_all( RISE::TestSupport::ScratchTestRoot( "simlv_" ), ec );
 	std::printf( "\n%d passed, %d failed\n", passes, failures );
 	return failures ? 1 : 0;

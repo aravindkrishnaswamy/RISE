@@ -32,6 +32,8 @@
 #include "../src/Library/Utilities/FireProductionForce.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
 #include "../src/Library/Utilities/FireFastMode.h"
+#include "../tools/FireRunConfigEnvironment.h"   // the historical RISE_FIRE_* command-line behaviour
+#include "FireRunConfigTestEnvironment.h"   // RISE_FIRE_* fixture variables -> the run configuration
 #include "../src/Library/Utilities/Reference.h"
 #include "../tools/fire_simulator_core.h"
 #include "FireOutputMetadataTestFixture.h"
@@ -2780,6 +2782,9 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const RunPersistenceOptions& persistence=RunPersistenceOptions() )
 	{
 		RunPersistenceOptions options(persistence);options.injectSolverFailure=injectSolverFailure;
+		// The historical probe reads its RISE_FIRE_* settings from this process's
+		// environment at the call (the library itself never reads the environment).
+		options.config=FireRunConfigFromEnvironment();
 		return RunFireMethaneDriver(workerCount,minimumStepCount,targetTimeS,caseDurationS,
 			caseFramesPerS,resolutionTier,poolDiameterM,heatReleaseRateKW,options);
 	}
@@ -3306,8 +3311,10 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const SolverFrameValues solver=SolverFrameValues(),const float chemScale=1.0f )
 	{
 		const FrameMutationHook hook(mutation);
+		// The durable capstone output path is this process's RISE_FIRE_CAPSTONE_OUTPUT.
 		return WriteLegacyFireFrame(path,carbonValue,includeChem,solver,chemScale,
-			mutation.kind==FrameMutation::Valid?nullptr:&hook);
+			mutation.kind==FrameMutation::Valid?nullptr:&hook,
+			FireRunConfigFromEnvironment().IsSet(FireRunSetting::CapstoneOutput));
 	}
 
 	bool VerifySyntheticPreviewIsolation(const std::filesystem::path& syntheticPath,
@@ -3384,13 +3391,14 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	// step must pass the exact conservation ledger (FastModeConservationCheck).
 	int RunFastModeConservationChild()
 	{
-		if(!RISE::FireSim::FireFastMode())return 95;
+		if(!RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment()))return 95;
 		RunPersistenceOptions options;
+		FireRunState runState;options.runState=&runState;
 		options.productionMetal=true;options.portedProductionTransport=true;
 		options.maximumProductionSourceStepS=double(float(0.0016462659696117043));
 		const SolverFrameValues result=RunMethaneFrameProbe(8u,2u,0.0,1.0,16.0,6.0,
 			CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,false,options);
-		const std::uint64_t checks=FastModeConservationCheckCount();
+		const std::uint64_t checks=runState.fastModeConservationChecks;
 		std::fprintf(stdout,"FAST_MODE_CONSERVATION_CHILD succeeded=%d accepted_steps=%zu ledger_checks=%llu error=%s\n",
 			result.succeeded?1:0,result.acceptedTimeStepHistoryS.size(),static_cast<unsigned long long>(checks),
 			result.structuredError.c_str());
@@ -4584,7 +4592,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		(void)outputDirectory;(void)selectedVariant;return 90;
 #else
 		if(selectedVariant>4u||std::filesystem::exists(outputDirectory)||std::getenv("RISE_FIRE_CAPSTONE_OUTPUT")||
-			!ProductionTemporalEnvironmentAccepted())return 91;
+			!ProductionTemporalEnvironmentAccepted(FireRunConfigFromEnvironment()))return 91;
 		std::filesystem::create_directories(outputDirectory);
 		std::array<std::size_t,3> nativeDimensions;double dx=0.0;
 		if(!CanonicalCapstoneGridForTier(6.0,nativeDimensions,dx,true,true))return 91;
@@ -5887,6 +5895,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const bool r245AcceptedBudget=false,const bool r246TopDouble=false)
 	{
 		FireCapstoneOptions options;
+		options.config=FireRunConfigFromEnvironment();
 		options.resolutionTier=resolutionTier;options.frameCadenceS=frameCadenceS;
 		options.outputDirectory=outputDirectory;options.r244LateralDouble=r244LateralDouble;
 		options.r245AcceptedBudget=r245AcceptedBudget;options.r246TopDouble=r246TopDouble;
@@ -5901,7 +5910,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	int RunAcceptedFuelBudgetDiagnostic(const std::filesystem::path& checkpointPath,
 		const std::filesystem::path& outputDirectory)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 90;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 90;
 		const std::string expected="68421f97b1035a6788b134c5c1e1ce65fddc9330aeb20ed929298c27c77345ae";
 		const std::string digest=DigestFile(checkpointPath);
 		const auto sidecar=std::filesystem::path(checkpointPath.string()+".payload-v2.json");
@@ -5961,7 +5970,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const bool r225Diagnostic=false)
 	{
 		if(resourceStopRED&&!r220Probe)return 91;
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 91;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 91;
 		const char* snapshotOption=std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS");
 		if(snapshotOption&&(std::strcmp(snapshotOption,"1")!=0||certificateDiagnostic))return 91;
 		MethaneRunCheckpoint checkpoint;std::string error;
@@ -6122,7 +6131,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 	int RunProductionHostMemoryPrefixChild(const std::filesystem::path& outputDirectory,
 		const bool retentionRED=false,const bool refusalDiagnostic=false)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory)||
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory)||
 			!HostMemoryPolicyREDs())return 91;
 		std::filesystem::create_directories(outputDirectory/"budgets");
 		RunPersistenceOptions persistence;persistence.productionMetal=true;
@@ -6161,7 +6170,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 
 	int RunProductionOwnerCostPrefixChild(const std::filesystem::path& outputDirectory)
 	{
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::filesystem::exists(outputDirectory))return 91;
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::filesystem::exists(outputDirectory))return 91;
 		RISECBOR64::Bytes buildRecord;std::string buildId,executableDigest,identityError;
 		if(!CurrentRendererBuildIdentity(buildRecord,buildId)||
 			!CurrentExecutableDigest(buildRecord,executableDigest,identityError)||
@@ -6407,13 +6416,13 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		ResumeEquivalenceCertificate nativeOverlapCertificate;
 		if(r221Retained&&(!tier10Onset||tier10Retained||!continuation||resolutionTier!=10.0||
 			!sealedProjectedReplay||sealedLegacyReplay||replayProtocolDigest!=R221ProtocolSHA||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(tier10Retained&&(!tier10Onset||!continuation||resolutionTier!=10.0||
 			!sealedProjectedReplay||sealedLegacyReplay||replayProtocolDigest!=R216ProtocolSHA||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(tier10Onset&&!tier10Retained&&!r221Retained&&(!Tier10OnsetScopeAccepted(resolutionTier,sealedLegacyReplay,
 			sealedProjectedReplay,continuation,replayProtocolDigest)||
-			!continuationCertificate.empty()||!OwnerCostPrefixEnvironmentAccepted()||
+			!continuationCertificate.empty()||!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||
 			std::getenv("RISE_FIRE_EOS_DIAGNOSTIC_SNAPSHOTS")))return 91;
 		if(continuation){
 			ResumeEquivalenceCertificate certificate;std::string certificateError;
@@ -6837,7 +6846,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		// time as the sealed production observation. This constructs a reference
 		// checkpoint, not an equal-time operator verdict or a migration authority.
 		const double matchedTimeS=2.1080244191689417;
-		if(!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_OWNER_PROFILE")||
+		if(!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_OWNER_PROFILE")||
 			std::getenv("RISE_FIRE_PRODUCER_KERNEL_PROFILE")||
 			std::filesystem::exists(outputDirectory))return 91;
 		RISECBOR64::Bytes buildRecord;std::string buildId,executableDigest,error;
@@ -6887,7 +6896,7 @@ static bool R248CallerSourceSeal(std::size_t nx,std::size_t ny,std::size_t nz,
 		const std::string checkpointBuild="35c4f59e4d603eebcad2c37d67860a018b0e13266b6ff7f4807f0c3667d30feb";
 		const double begin=2.1080244191689417,end=2.1096706851385534;
 		if((subdivisions!=8u&&subdivisions!=16u&&subdivisions!=32u)||
-			!OwnerCostPrefixEnvironmentAccepted()||std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")||
+			!OwnerCostPrefixEnvironmentAccepted(FireRunConfigFromEnvironment())||std::getenv("RISE_FIRE_ORACLE_MOMENTUM_AUDIT_PATH")||
 			std::filesystem::exists(outputDirectory)||DigestFile(checkpointPath)!=checkpointSHA)return 91;
 		MethaneRunCheckpoint checkpoint;std::string error,build,executable;RISECBOR64::Bytes buildRecord;
 		if(!LoadMethaneRunCheckpoint(checkpointPath,checkpoint,error)||
@@ -9179,8 +9188,33 @@ int RunProductionResidentTransportMetalFP64Fixture()
 	shortVelocity.projectedVelocityMPerS[2].pop_back();error.clear();
 	const bool shortVelocityRefused=!EvaluateFireProductionResidentTransportMetalComparator(
 		shortVelocity,refused,&error)&&!error.empty()&&!refused.deviceProduced;
+	// The comparator's settings reach what it evaluates: the kernels
+	// (compact_viscous_stencil, near_wall_wale) and the packed scalar Vreman
+	// coefficient.  tools/fire/r271/scalar_kernel_check.cpp depends on this.
+	auto configuredDiffusivity=[&](const std::vector<std::pair<FireRunSetting,const char*> >& settings){
+		FireRunConfig config;for(const auto& setting:settings)config.Set(setting.first,setting.second);
+		FireProductionResidentTransportComparatorResult value;std::string why;
+		if(!EvaluateFireProductionResidentTransportMetalComparator(request,value,&why,&config)){
+			std::fprintf(stderr,"RESIDENT_TRANSPORT_SETTINGS error=%s\n",why.c_str());
+			value.diffusivityM2PerS.clear();}
+		return value.diffusivityM2PerS;};
+	const std::pair<FireRunSetting,const char*> compactStencil(FireRunSetting::CompactViscousStencil,"1");
+	const std::vector<float> unsetDiffusivity=configuredDiffusivity({}),
+		compactDiffusivity=configuredDiffusivity({compactStencil}),
+		waleDiffusivity=configuredDiffusivity({compactStencil,{FireRunSetting::NearWallWale,"1"}}),
+		molecularDiffusivity=configuredDiffusivity({{FireRunSetting::ScalarVremanCv,"0"}});
+	bool scalarVremanOff=molecularDiffusivity.size()==cells&&unsetDiffusivity.size()==cells&&
+		molecularDiffusivity!=unsetDiffusivity;
+	for(std::size_t cell=0u;cell<cells&&scalarVremanOff;++cell)
+		scalarVremanOff=molecularDiffusivity[cell]<=unsetDiffusivity[cell];
+	const bool settingsReachTransport=unsetDiffusivity==wallResult.diffusivityM2PerS&&
+		compactDiffusivity.size()==cells&&compactDiffusivity!=unsetDiffusivity&&
+		waleDiffusivity.size()==cells&&waleDiffusivity!=compactDiffusivity&&scalarVremanOff;
+	if(!settingsReachTransport)std::fprintf(stderr,"RESIDENT_TRANSPORT_SETTINGS passed=0 unset=%d compact=%d "
+		"wale=%d scalar_vreman_off=%d\n",unsetDiffusivity==wallResult.diffusivityM2PerS?1:0,
+		compactDiffusivity!=unsetDiffusivity?1:0,waleDiffusivity!=compactDiffusivity?1:0,scalarVremanOff?1:0);
 	passed=passed&&missingLineageRefused&&seamRefused&&invalidDeviceRefused&&
-		shortVelocityRefused;
+		shortVelocityRefused&&settingsReachTransport;
 	std::fprintf(stderr,"RESIDENT_TRANSPORT_METAL_FP64 passed=%d host_fp32_dag_bit_equal=%d "
 		"relative_scale_diagnostic_max=%.17g "
 		"diffusivity_abs_m2_s=%.17g diffusivity_bound_m2_s=%.17g diffusivity_bound_fraction=%.17g "
@@ -9687,6 +9721,26 @@ int RunProductionResidentPhysicalFluxMetalFP64Fixture()
 	for(const BoundStat& stat:highStat)boundsPassed=boundsPassed&&stat.passed;
 	for(const BoundStat& stat:gasStat)boundsPassed=boundsPassed&&stat.passed;
 	boundsPassed=boundsPassed&&energyStat.passed;
+	// scalar_slope, wall_slope and scalar_vreman_cv reach the physical-flux comparator.
+	{
+		auto configured=[&](const std::vector<std::pair<FireRunSetting,const char*> >& settings,
+			FireProductionResidentPhysicalFluxComparatorResult& value){
+			FireRunConfig config;for(const auto& setting:settings)config.Set(setting.first,setting.second);
+			std::string why;const bool ok=EvaluateFireProductionResidentPhysicalFluxMetalComparator(
+				request,value,&why,&config);
+			if(!ok)std::fprintf(stderr,"RESIDENT_PHYSICAL_FLUX_SETTINGS error=%s\n",why.c_str());
+			return ok;};
+		FireProductionResidentPhysicalFluxComparatorResult unset,central,walled,molecular;
+		const bool ran=configured({},unset)&&configured({{FireRunSetting::ScalarSlope,"central"}},central)&&
+			configured({{FireRunSetting::WallSlope,"linear"}},walled)&&
+			configured({{FireRunSetting::ScalarVremanCv,"0"}},molecular);
+		const bool slope=ran&&central.mcMusclAdvectiveFlux!=unset.mcMusclAdvectiveFlux,
+			wall=ran&&walled.mcMusclAdvectiveFlux!=unset.mcMusclAdvectiveFlux,
+			vreman=ran&&molecular.diffusivityM2PerS!=unset.diffusivityM2PerS;
+		std::fprintf(stderr,"RESIDENT_PHYSICAL_FLUX_SETTINGS ran=%d scalar_slope=%d wall_slope=%d scalar_vreman=%d\n",
+			ran?1:0,slope?1:0,wall?1:0,vreman?1:0);
+		if(!slope||!wall||!vreman)return 199;
+	}
 	FireProductionResidentPhysicalFluxComparatorRequest mutant=request;
 	mutant.qualificationMutateHighNonadvective=true;
 	FireProductionResidentPhysicalFluxComparatorResult refused;error.clear();
@@ -10336,6 +10390,22 @@ int RunProductionResidentEOSCandidateMetalFP64Fixture(const bool boundaryOnly=fa
 		std::fprintf(stderr,"RESIDENT_EOS error=%s failure=0x%08x attempted=%d read=%d\n",
 			error.c_str(),observed.deviceFailureBitmap,observed.deviceAttempted?1:0,
 			observed.terminalRead?1:0);return 207;}
+	// fct_alpha and scalar_vreman_cv reach the EOS-candidate comparator (its FCT kernels
+	// are another library's: both contexts must follow the configuration).
+	{
+		FireRunConfig low,molecular;low.Set(FireRunSetting::FCTAlphaOne,"0");
+		molecular.Set(FireRunSetting::ScalarVremanCv,"0");
+		FireProductionResidentEOSCandidateComparatorResult lowResult,molecularResult;std::string why;
+		const bool ran=EvaluateFireProductionResidentEOSCandidateMetalComparator(request,lowResult,&why,&low)&&
+			EvaluateFireProductionResidentEOSCandidateMetalComparator(request,molecularResult,&why,&molecular);
+		bool zero=ran;for(const std::vector<float>& axis:lowResult.sharedFaceAlpha)
+			zero=zero&&!axis.empty()&&std::all_of(axis.begin(),axis.end(),[](const float value){return value==0.0f;});
+		const bool alpha=zero&&lowResult.sharedFaceAlpha!=observed.sharedFaceAlpha,
+			vreman=ran&&molecularResult.candidateConservativeValues!=observed.candidateConservativeValues;
+		std::fprintf(stderr,"RESIDENT_EOS_SETTINGS ran=%d fct_alpha=%d scalar_vreman=%d %s\n",
+			ran?1:0,alpha?1:0,vreman?1:0,why.c_str());
+		if(!alpha||!vreman)return 207;
+	}
 	bool temperatureBitEqual=observed.temperatureK.size()==cells&&
 		observed.candidateConservativeValues.size()==9u*cells,
 		pressureBitEqual=observed.representedPressureRatio.size()==cells,
@@ -11502,6 +11572,26 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::fprintf(stderr,"RESIDENT_TARGET error=%s failure=0x%08x attempted=%d read=%d\n",
 			error.c_str(),observed.deviceFailureBitmap,observed.deviceAttempted?1:0,
 			observed.terminalRead?1:0);return 214;}
+	// The same settings reach the target-lineage comparator: the packed coefficient, the
+	// transport kernels and the FCT kernels (through the candidate it diagnoses).
+	{
+		auto configured=[&](const FireRunSetting setting,const char* value,
+			FireProductionResidentTargetLineageComparatorResult& output){
+			FireRunConfig config;config.Set(setting,value);std::string why;
+			const bool ok=EvaluateFireProductionResidentTargetLineageMetalComparator(request,output,&why,&config);
+			if(!ok)std::fprintf(stderr,"RESIDENT_TARGET_SETTINGS error=%s\n",why.c_str());
+			return ok;};
+		FireProductionResidentTargetLineageComparatorResult molecular,compact,low;
+		const bool ran=configured(FireRunSetting::ScalarVremanCv,"0",molecular)&&
+			configured(FireRunSetting::CompactViscousStencil,"1",compact)&&
+			configured(FireRunSetting::FCTAlphaOne,"0",low);
+		const bool vreman=ran&&molecular.tangentTargetPerS!=observed.tangentTargetPerS,
+			stencil=ran&&compact.tangentTargetPerS!=observed.tangentTargetPerS,
+			alpha=ran&&low.absoluteReferenceDiagnosticPerS!=observed.absoluteReferenceDiagnosticPerS;
+		std::fprintf(stderr,"RESIDENT_TARGET_SETTINGS ran=%d scalar_vreman=%d compact=%d fct_alpha=%d\n",
+			ran?1:0,vreman?1:0,stencil?1:0,alpha?1:0);
+		if(!vreman||!stencil||!alpha)return 214;
+	}
 	FireProductionResidentPhysicalFluxComparatorResult flux;
 	if(!EvaluateFireProductionResidentPhysicalFluxMetalComparator(eos.physicalFlux,flux,&error))return 215;
 	FireProductionResidentEOSCandidateComparatorResult candidate;
@@ -12022,7 +12112,7 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 			parentRefused?1:0,allocationExact?1:0);
 		// M8: fast mode's plain binary32 target terms are not meant to meet the certified
 		// enclosures; the reference diagnostic (not a contract gate) may continue past them.
-		const bool fastReference=burnerReferenceOnly&&RISE::FireSim::FireFastMode();
+		const bool fastReference=burnerReferenceOnly&&RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment());
 		if(fastReference&&!termsPass)std::fprintf(stderr,"BURNER_TARGET fast_mode_reference terms_gate_skipped=1\n");
 		if((!termsPass&&!fastReference)||!resident||!budgetRefused||!parentRefused||!allocationExact)return 220;
 		if(burnerOnly)return 0;
@@ -12116,6 +12206,9 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::string firstRoot;bool inletPassed=true;
 		FireProductionProjectedHeunMetalOwnerResult referenceInlet;
 		burnerReferenceInput=inletOwner;
+		// The diagnostic's Metal owner runs with this process's RISE_FIRE_* settings.
+		static const FireRunConfig burnerReferenceSettings=FireRunConfigFromEnvironment();
+		burnerReferenceInput.runConfig=&burnerReferenceSettings;
 		for(unsigned int sample=0u;sample<4u;++sample){auto input=inletOwner;
 			auto& fluxInput=input.lineage.eos.physicalFlux;
 			if(sample==1u)fluxInput.bottomFuelMassFluxKGPerM2S[5u]*=2.0f;
@@ -12651,7 +12744,8 @@ int RunProductionResidentTargetLineageMetalFP64Fixture(const char* convergenceOu
 		std::fprintf(stderr,"BURNER_REFERENCE_TIMING cells=%zu cpu32_ms=%.3f cpu64_ms=%.3f metal_first_ms=%.3f "
 			"metal_repeat_ms=%.3f repeat_identical=%d fast_mode=%d\n",
 			cells,ms(clock0,clock1),ms(clock1,clock2),ms(clock2,clock3),ms(clock3,clock4),
-			okRepeat&&metalRepeat.conservativeValues==metal.conservativeValues?1:0,RISE::FireSim::FireFastMode()?1:0);
+			okRepeat&&metalRepeat.conservativeValues==metal.conservativeValues?1:0,
+			RISE::FireSim::FireFastMode(FireRunConfigFromEnvironment())?1:0);
 		if(!ok32||!ok64||!okMetal)return 221;
 		auto mismatched=ownerRequest32;mismatched.physicalContract.bottomFuelMassFluxKGPerM2S[0]*=2.0f;
 		FireProductionProjectedHeunCPUOwner badOwner;
@@ -17298,6 +17392,276 @@ static int RunFireCachePlaybackContract()
 	std::fprintf(stderr,"Fire native cache contract: %s\n",prepared && failures==0 ? "PASS" : "FAIL");
 	return prepared && failures==0 ? 0 : 1;
 }
+
+// Slice 2b (lane L4): the predictive fidelity chain through Job.
+// AddFireMediumBound -> predictive medium -> Job status "predictive" ->
+// predictive_primary sidecar -> VerifyFireProvenanceEXR, plus two-media
+// renders (outcome only; aggregation order is tested directly elsewhere),
+// preview_only producer reasons and the manifest-vs-medium qualification
+// cross-check.  The sealed VDB manifest from
+// ManifestBytes() with default arguments is predictive_qualified, uses the
+// PredictiveV1 optics and carries neither chem nor condensed channels.
+static void RunPredictiveFidelityJobChain()
+{
+	const auto root=std::filesystem::temp_directory_path()/("rise-fire-predictive-chain-"+
+		std::to_string(static_cast<unsigned long long>(
+			std::chrono::steady_clock::now().time_since_epoch().count())));
+	std::error_code rootError;
+	if(!std::filesystem::create_directories(root,rootError)){
+		Check(false,"predictive chain stages a fresh directory");
+		return;
+	}
+	const char* savedMediaPath=std::getenv("RISE_MEDIA_PATH");
+	const std::string savedMediaPathValue=savedMediaPath?savedMediaPath:"";
+	setenv("RISE_MEDIA_PATH",(root.string()+"/").c_str(),1);
+	const auto frame4=root/"frame4.vdb",frame5=root/"frame5.vdb";
+	Check(WriteFrame(frame4,FrameMutation{},1.0f)&&WriteFrame(frame5,FrameMutation{},2.0f),
+		"predictive chain writes two sealed VDB frames");
+	const auto writeBytes=[](const std::filesystem::path& path,const RISECBOR64::Bytes& bytes){
+		std::ofstream output(path,std::ios::binary|std::ios::trunc);
+		output.write(reinterpret_cast<const char*>(bytes.data()),
+			static_cast<std::streamsize>(bytes.size()));
+		return output.good();
+	};
+	const auto qualifiedPath=root/"qualified.rise-fire.cbor";
+	const auto previewPath=root/"preview_only.rise-fire.cbor";
+	std::string error;
+	FireSequenceManifest qualifiedManifest,previewManifest;
+	const RISECBOR64::Bytes qualifiedEnvelope=ManifestBytes(DigestFile(frame4),DigestFile(frame5));
+	const RISECBOR64::Bytes previewEnvelope=ManifestBytes(DigestFile(frame4),DigestFile(frame5),
+		"hold",true);
+	Check(writeBytes(qualifiedPath,qualifiedEnvelope)&&writeBytes(previewPath,previewEnvelope)&&
+		qualifiedManifest.LoadCanonicalEnvelope(qualifiedEnvelope,root.string(),error)&&
+		previewManifest.LoadCanonicalEnvelope(previewEnvelope,root.string(),error)&&
+		qualifiedManifest.SourceQualification()=="predictive_qualified"&&
+		previewManifest.SourceQualification()=="preview_only",
+		"predictive chain fixtures are one predictive_qualified and one preview_only sequence");
+
+	// kind: "qualified" / "preview_only" sequence, or "static" painter-baked medium.
+	const auto mediumChunk=[&](const std::string& name,const std::string& kind,
+		const std::string& mode)->std::string{
+		if(kind=="static")
+			return "scalar_painter\n{\nname "+name+"_carbon\nvalue 0.01\n}\n\n"
+				"scalar_painter\n{\nname "+name+"_temperature\nvalue 800\n}\n\n"
+				"multichannel_heterogeneous_medium\n{\nname "+name+"\nchannel_carbon painter "+
+				name+"_carbon\nchannel_temperature painter "+name+"_temperature\nchem_model none\n"
+				"bake_resolution 2 2 2\nbbox_min -1 -1 -1\nbbox_max 1 1 1\noptical_record fire_optics_v1\n}\n\n";
+		return "fire_medium\n{\nname "+name+"\nfidelity_mode "+mode+"\nsequence_manifest "+
+			(kind=="qualified"?qualifiedPath:previewPath).string()+
+			"\nchannel_carbon carbon\nchannel_temperature temperature\nchannel_reaction reaction\n"
+			"channel_velocity velocity\nchem_model none\n}\n\n";
+	};
+	unsigned int sceneSerial=0u;
+	// first/second are declared in that order; first is the global medium and
+	// second (when given) the interior medium of an off-camera sphere.
+	const auto loadScene=[&](const std::string& mode,const std::string& stem,
+		const std::pair<std::string,std::string>& first,
+		const std::pair<std::string,std::string>* second,IJobPriv*& job)->bool{
+		job=nullptr;
+		const auto scenePath=root/("chain_"+std::to_string(sceneSerial++)+".RISEscene");
+		{
+			std::ofstream scene(scenePath,std::ios::trunc);
+			scene<<"RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode "<<mode<<"\n}\n\n"
+				<<"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+				<<"pathtracing_spectral_rasterizer\n{\nsamples 1\nnmbegin 380\nnmend 780\n"
+				<<"num_wavelengths 1\nspectral_samples 1\nhwss false\npixel_filter box\n"
+				<<"oidn_denoise false\n}\n\nfile_rasterizeroutput\n{\npattern "<<stem
+				<<"\ntype EXR\nbpp 32\ncolor_space Rec709RGB_Linear\nexposure 0\n"
+				<<"display_transform none\nexr_compression piz\n}\n\nfilm\n{\nwidth 3\nheight 3\n}\n\n"
+				<<"pinhole_camera\n{\nname camera\nlocation 0.25 0.25 -1.5\nlookat 0.25 0.25 0.25\n"
+				<<"up 0 1 0\nfov 45\n}\n\n"
+				<<mediumChunk(first.first,first.second,mode);
+			if(second){
+				scene<<mediumChunk(second->first,second->second,mode)
+					<<"sphere_geometry\n{\nname interior_ball\nradius 0.2\n}\n\n"
+					<<"standard_object\n{\nname interior_holder\ngeometry interior_ball\n"
+					<<"position 50 50 50\ninterior_medium "<<second->first<<"\n}\n\n";
+			}
+			scene<<"global_medium\n{\nmedium "<<first.first<<"\n}\n";
+			if(!scene.good())return false;
+		}
+		if(!RISE_CreateJobPriv(&job)||!job)return false;
+		if(job->LoadAsciiSceneViaCst(scenePath.string().c_str())&&
+			job->SetAnimationOptions(10.0,10.0,1,false,false))return true;
+		job->release();job=nullptr;
+		return false;
+	};
+	const auto metadataOf=[](IJobPriv* job)->FrameStore::Metadata{
+		const IRasterizer* rasterizer=job?job->GetRasterizer():nullptr;
+		const FrameStore* store=rasterizer?rasterizer->GetFrameStore():nullptr;
+		return store?store->Meta():FrameStore::Metadata();
+	};
+	const auto generationOf=[](IJobPriv* job)->std::uint64_t{
+		const IRasterizer* rasterizer=job?job->GetRasterizer():nullptr;
+		const FrameStore* store=rasterizer?rasterizer->GetFrameStore():nullptr;
+		return store?store->Generation():0u;
+	};
+	// File outputs publish on encoder observers; admit only a complete,
+	// verifiable pair (bounded wait) and return its decoded payload.
+	const auto verifiedPrimary=[&](const std::string& stem,RISECBOR64::Value& envelope)->bool{
+		for(unsigned int attempt=0u;attempt<3000u;++attempt){
+			const RISECBOR64::Bytes artifact=ReadFileBytes(root/(stem+".exr"));
+			const RISECBOR64::Bytes sidecar=ReadFileBytes(root/(stem+".exr.provenance.cbor"));
+			std::string verifyError;
+			if(!artifact.empty()&&!sidecar.empty()&&
+				VerifyFireProvenanceEXR(artifact,sidecar,verifyError)&&
+				RISECBOR64::DecodeCanonical(sidecar,envelope,&verifyError))return true;
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+		return false;
+	};
+	const auto hasReason=[](const FrameStore::Metadata& metadata,const char* reason){
+		return std::find(metadata.renderReasonCodes.begin(),metadata.renderReasonCodes.end(),
+			reason)!=metadata.renderReasonCodes.end();
+	};
+
+	// (a) fidelity_mode predictive renders and publishes a verified predictive_primary.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("predictive","predictive_primary",{"fire","qualified"},nullptr,job);
+		Check(loaded,"a predictive_qualified chem-none sequence loads under fidelity_mode predictive");
+		const MultichannelHeterogeneousMedium* medium=job?
+			dynamic_cast<const MultichannelHeterogeneousMedium*>(job->GetMedium("fire")):nullptr;
+		Check(medium&&medium->FireSequenceSourceQualification()=="predictive_qualified"&&
+			medium->FirePredictiveAllowed()&&
+			std::string(medium->GetFireRenderFidelityStatus(true))=="predictive",
+			"AddFireMediumBound builds a predictive medium from the bound manifest's qualification");
+		const bool rendered=loaded&&job->Rasterize();
+		const FrameStore::Metadata metadata=metadataOf(job);
+		Check(rendered&&metadata.renderFidelityStatus=="predictive"&&
+			metadata.renderReasonCodes.empty()&&metadata.activeFireMedia.size()==1u&&
+			metadata.activeFireMedia[0].mediaKind=="sequence_backed"&&
+			metadata.primaryArtifactFidelity=="predictive_primary",
+			"a predictive fire render completes with status predictive and no reason codes");
+		RISECBOR64::Value envelope;
+		const bool verified=rendered&&verifiedPrimary("predictive_primary",envelope);
+		const RISECBOR64::Value* payload=verified?envelope.Find("payload"):nullptr;
+		Check(payload&&payload->Find("artifact_fidelity")&&
+			payload->Find("artifact_fidelity")->GetText()=="predictive_primary"&&
+			payload->Find("render_fidelity_status")&&
+			payload->Find("render_fidelity_status")->GetText()=="predictive"&&
+			payload->Find("render_reason_codes")&&
+			payload->Find("render_reason_codes")->GetArray().empty(),
+			"the predictive render's EXR verifies as predictive_primary");
+
+		if(job)job->release();
+	}
+
+	// The cross-check.  Only the direction where the medium claims MORE
+	// qualification than its bound manifest is observable: a preview_only
+	// manifest whose medium was told "predictive_qualified" would drop
+	// chem_none_unqualified from a preview render and publish it.  Job must
+	// refuse that render because the medium and its manifest disagree.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("preview","drift_preview",{"fire","preview_only"},nullptr,job);
+		MultichannelHeterogeneousMedium* medium=job?const_cast<MultichannelHeterogeneousMedium*>(
+			dynamic_cast<const MultichannelHeterogeneousMedium*>(job->GetMedium("fire"))):nullptr;
+		Check(loaded&&medium&&medium->FireSequenceSourceQualification()=="preview_only",
+			"the drift fixture binds a preview_only sequence in preview mode");
+		if(medium){
+			const std::uint64_t generation=generationOf(job);
+			const FrameStore::Metadata before=metadataOf(job);
+			medium->ForTest_SetFireSequenceSourceQualification("predictive_qualified");
+			Check(std::string(medium->GetFireRenderFidelityStatus(false))=="preview"&&
+				medium->GetFireRenderReasonCodeCount(false)==1u,
+				"the drifted medium alone reports only requested_preview (no producer reasons)");
+			Check(!job->Rasterize()&&generationOf(job)==generation&&
+				metadataOf(job).renderReasonCodes==before.renderReasonCodes,
+				"a medium claiming more qualification than its bound manifest refuses the render");
+			medium->ForTest_SetFireSequenceSourceQualification("preview_only");
+			const bool restored=job->Rasterize();
+			const FrameStore::Metadata after=metadataOf(job);
+			Check(restored&&after.renderFidelityStatus=="preview"&&
+				hasReason(after,"producer_unqualified")&&hasReason(after,"chem_none_unqualified"),
+				"restoring the bound qualification renders preview with both producer reasons");
+		}
+		if(job)job->release();
+	}
+
+	// (b) Two active media, with the global and interior roles swapped.  This
+	// covers the end-to-end outcome only: Job's activeMedia is a set ordered
+	// by pointer, so the scene cannot choose the aggregation order.  The order
+	// independence of the status aggregation itself is tested directly in
+	// MultichannelHeterogeneousMediumTest (TestMonotonicFireRenderStatusAggregation).
+	{
+		const std::pair<std::string,std::string> qualifiedA{"fire_a","qualified"};
+		const std::pair<std::string,std::string> qualifiedB{"fire_b","qualified"};
+		const std::pair<std::string,std::string> staticMedium{"fire_static","static"};
+		for(unsigned int order=0u;order<2u;++order){
+			const auto& first=order==0u?qualifiedA:staticMedium;
+			const auto& second=order==0u?staticMedium:qualifiedA;
+			const std::string label=order==0u?" (sequence global, static interior)":
+				" (static global, sequence interior)";
+			// Roles, not aggregation order, differ between the two passes.
+			IJobPriv* job=nullptr;
+			const bool loaded=loadScene("predictive","mixed_predictive_"+std::to_string(order),
+				first,&second,job);
+			const std::uint64_t generation=generationOf(job);
+			const FrameStore::Metadata before=metadataOf(job);
+			Check(loaded&&!job->Rasterize()&&generationOf(job)==generation&&
+				metadataOf(job).renderFidelityStatus==before.renderFidelityStatus,
+				("a static medium among the active media makes a predictive request fail closed"+label).c_str());
+			if(job)job->release();
+			job=nullptr;
+			const bool previewLoaded=loadScene("preview","mixed_preview_"+std::to_string(order),
+				first,&second,job);
+			const bool previewRendered=previewLoaded&&job->Rasterize();
+			const FrameStore::Metadata mixed=metadataOf(job);
+			Check(previewRendered&&mixed.renderFidelityStatus=="preview"&&
+				mixed.activeFireMedia.size()==2u&&hasReason(mixed,"producer_unqualified")&&
+				hasReason(mixed,"chem_none_unqualified")&&hasReason(mixed,"requested_preview")&&
+				mixed.primaryArtifactFidelity=="preview_primary",
+				("a qualified sequence with a static medium publishes a preview render"+label).c_str());
+			if(job)job->release();
+			job=nullptr;
+			const auto& predictiveFirst=order==0u?qualifiedA:qualifiedB;
+			const auto& predictiveSecond=order==0u?qualifiedB:qualifiedA;
+			const bool bothLoaded=loadScene("predictive","both_predictive_"+std::to_string(order),
+				predictiveFirst,&predictiveSecond,job);
+			const bool bothRendered=bothLoaded&&job->Rasterize();
+			const FrameStore::Metadata both=metadataOf(job);
+			Check(bothRendered&&both.renderFidelityStatus=="predictive"&&
+				both.renderReasonCodes.empty()&&both.activeFireMedia.size()==2u&&
+				both.primaryArtifactFidelity=="predictive_primary",
+				("two qualified sequences publish a predictive render"+label).c_str());
+			if(job)job->release();
+		}
+	}
+
+	// (c) producer reasons in preview: preview_only keeps them; a qualified
+	// sequence now records only requested_preview.
+	{
+		IJobPriv* job=nullptr;
+		const bool loaded=loadScene("preview","preview_only_primary",{"fire","preview_only"},nullptr,job);
+		const bool rendered=loaded&&job->Rasterize();
+		const FrameStore::Metadata metadata=metadataOf(job);
+		RISECBOR64::Value envelope;
+		Check(rendered&&metadata.renderFidelityStatus=="preview"&&
+			hasReason(metadata,"producer_unqualified")&&hasReason(metadata,"chem_none_unqualified")&&
+			hasReason(metadata,"requested_preview")&&verifiedPrimary("preview_only_primary",envelope)&&
+			envelope.Find("payload")&&envelope.Find("payload")->Find("artifact_fidelity")&&
+			envelope.Find("payload")->Find("artifact_fidelity")->GetText()=="preview_primary",
+			"a preview_only sequence keeps producer_unqualified and chem_none_unqualified");
+		if(job)job->release();
+		job=nullptr;
+		Check(!loadScene("predictive","preview_only_refused",{"fire","preview_only"},nullptr,job),
+			"a preview_only sequence is refused under fidelity_mode predictive");
+		if(job)job->release();
+		job=nullptr;
+		const bool qualifiedLoaded=loadScene("preview","qualified_preview",{"fire","qualified"},nullptr,job);
+		const bool qualifiedRendered=qualifiedLoaded&&job->Rasterize();
+		const FrameStore::Metadata qualified=metadataOf(job);
+		Check(qualifiedRendered&&qualified.renderFidelityStatus=="preview"&&
+			qualified.renderReasonCodes==std::vector<std::string>{"requested_preview"},
+			"a predictive_qualified sequence rendered in preview records only requested_preview");
+		if(job)job->release();
+	}
+
+	if(savedMediaPath)setenv("RISE_MEDIA_PATH",savedMediaPathValue.c_str(),1);
+	else unsetenv("RISE_MEDIA_PATH");
+	std::filesystem::remove_all(root,rootError);
+}
 #endif
 
 int main(int argc,char** argv)
@@ -17321,6 +17685,10 @@ int main(int argc,char** argv)
 		return RunFireCachePlaybackContract();
 	if(argc==2&&std::strcmp(argv[1],"--fire-fast-mode-conservation-child")==0)
 		return RunFastModeConservationChild();
+	if(argc==2&&std::strcmp(argv[1],"--fire-predictive-fidelity-chain")==0){
+		RunPredictiveFidelityJobChain();
+		return failures?1:0;
+	}
 #endif
 	if(argc==2&&std::strcmp(argv[1],"--fire-production-event-step-test")==0)
 		return ProductionEventStepRegression()?0:1;
@@ -17846,7 +18214,7 @@ int main(int argc,char** argv)
 		double tier=0.0,cadence=0.0;
 		if(!ParsePositiveDoubleArgument(argv[2],tier)||
 			!ParsePositiveDoubleArgument(argv[3],cadence))return 91;
-		return RebuildProductionTemporalManifest(tier,cadence,argv[4],argv[5]);
+		return RebuildProductionTemporalManifest(FireRunConfigFromEnvironment(),tier,cadence,argv[4],argv[5]);
 	}
 	if(argc==2&&std::strcmp(argv[1],"--fire-r224-window-publication-gate")==0)
 		return RunProductionTemporalPublicationREDs();
@@ -17969,7 +18337,7 @@ int main(int argc,char** argv)
 			"production_transport_owner_scope_conflict","production transport refuses CPU substitution");
 	}
 #if defined(__APPLE__)
-	// r275: fast mode is read once per process, so it runs in a child with RISE_FIRE_FAST_MODE=1.
+	// r275: the fast-mode run is a child with RISE_FIRE_FAST_MODE=1 (its command-line settings).
 	Check(RunFastModeConservationSubprocess(std::filesystem::absolute(argv[0]))==0,
 		"r275 fast mode steps a production case and every step closes its mass, element and energy ledger");
 #endif
@@ -18320,6 +18688,7 @@ int main(int argc,char** argv)
 		("rise-fire-sequence-test-"+std::to_string(static_cast<unsigned long long>(
 			std::chrono::high_resolution_clock::now().time_since_epoch().count())));
 	std::filesystem::create_directories(root);
+	RunPredictiveFidelityJobChain();
 	const std::filesystem::path checkpointFixture=root/"checkpoint_fixture";
 	std::filesystem::create_directories(checkpointFixture);
 	RunPersistenceOptions identityMismatchPersistence;

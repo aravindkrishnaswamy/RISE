@@ -162,6 +162,7 @@ namespace RISE
 			{
 				result=FireProductionFrozenSourcePacketSeal();
 				try {
+				const FireRunConfig& config=FireRunConfig::Or(request.runConfig);
 				if(request.caseRecordEnvelope.size()>UINT64_C(1048576))return Fail(error,
 					"production canonical source case envelope exceeds one MiB");
 				std::uint64_t workingSetBytes=0u;
@@ -219,11 +220,18 @@ namespace RISE
 					request.beginningConservativeValues:
 					request.eligibilityBeginningConservativeValues;
 				// r271 diagnostic (opt-in RISE_FIRE_NONCANONICAL_DETAIL=1): context for a negative-zero sensible energy.
-				if(std::getenv("RISE_FIRE_NONCANONICAL_DETAIL")){
-					static std::vector<float> previousEnergy,currentEnergy;static double currentTimeS=-1.0;
+				// The previous beginning's energy is the run's memory (request.noncanonicalDetail); a
+				// request without one reports no previous values.
+				const bool noncanonicalDetail=config.IsSet(FireRunSetting::NoncanonicalDetail);
+				if(noncanonicalDetail){
+					FireProductionNoncanonicalDetail scratch;
+					FireProductionNoncanonicalDetail& memory=request.noncanonicalDetail?
+						*request.noncanonicalDetail:scratch;
+					std::vector<float>& previousEnergy=memory.previousEnergy;
+					std::vector<float>& currentEnergy=memory.currentEnergy;
 					const float* energy=request.beginningConservativeValues.data()+8u*cells;
-					if(request.beginningTimeS!=currentTimeS){previousEnergy.swap(currentEnergy);
-						currentEnergy.assign(energy,energy+cells);currentTimeS=request.beginningTimeS;}
+					if(request.beginningTimeS!=memory.currentTimeS){previousEnergy.swap(currentEnergy);
+						currentEnergy.assign(energy,energy+cells);memory.currentTimeS=request.beginningTimeS;}
 					std::size_t negativeZeros=0u,positiveZeros=0u,tiny=0u,first=cells;
 					float smallestPositive=0.0f,smallestNegative=0.0f;
 					for(std::size_t cell=0u;cell<cells;++cell){const float v=energy[cell];
@@ -257,7 +265,7 @@ namespace RISE
 						const float value=request.beginningConservativeValues[component*cells+cell];
 						const float eligibilityValue=eligibilityValues[component*cells+cell];
 						if(!std::isfinite(value)||(value==0.0f&&std::signbit(value)))return Fail(cellError,
-							"production canonical source beginning state is noncanonical"+(std::getenv("RISE_FIRE_NONCANONICAL_DETAIL")?
+							"production canonical source beginning state is noncanonical"+(noncanonicalDetail?
 							" (component "+std::to_string(component)+" cell "+std::to_string(cell)+" value "+std::to_string(value)+")":std::string()));
 						if(!std::isfinite(eligibilityValue)||(eligibilityValue==0.0f&&
 							std::signbit(eligibilityValue)))return Fail(cellError,
@@ -362,7 +370,7 @@ namespace RISE
 					}
 				}
 				// r271 inert plume (RISE_FIRE_INERT_PLUME=1): nothing reacts; the heat comes from a frozen source below.
-				const bool inertPlume=FireCase::InertPlumeSelected();
+				const bool inertPlume=FireCase::InertPlumeSelected(config);
 				if(inertPlume)eligible.assign(cells,false);
 				std::vector<MethaneReactionStep> reactions(cells);
 				for(std::size_t cell=0u;cell<cells;++cell){
@@ -375,7 +383,7 @@ namespace RISE
 					if(!FireCase::EvaluatePilotSetpointTemperatureK(fireCase.derived,
 						request.pilotCommandMask[cell]!=0u,request.beginningTimeS,
 						request.beginningTimeS+static_cast<double>(request.timeStepS),
-						reactions[cell].pilotSetpointTemperatureK,caseError))return Fail(error,
+						reactions[cell].pilotSetpointTemperatureK,caseError,inertPlume))return Fail(error,
 							"production canonical source pilot command is invalid");
 					reactions[cell].pilotExpansionVolumeRatioCap=
 						reactions[cell].pilotSetpointTemperatureK>0.0?
@@ -391,10 +399,12 @@ namespace RISE
 					fireCase.derived.referenceHeatReleaseRateW,
 					fireCase.derived.effectiveRadiativeFraction,request.predictiveRadiation,
 					fuel,fuel,opacity,packets,factor,error,request.workerCount,!inertPlume,
-					MethaneSootRadiativeFractionCapSetting(),MethaneSootSheetOxidationSetting(),0,
-					MethaneSootSelfAbsorptionSetting(),request.shape.nx,request.shape.ny,
+					MethaneSootRadiativeFractionCapSetting(config),MethaneSootSheetOxidationSetting(config),0,
+					MethaneSootSelfAbsorptionSetting(config),request.shape.nx,request.shape.ny,
 					request.shape.nz,floorRadiation?&floorSources:nullptr,
-					MethaneSootLspPrefactorSetting()))return false;
+					MethaneSootLspPrefactorSetting(config),MethaneSootLtbMixingCapSetting(config),
+					MethaneSootLtbDiameterNMSetting(config),
+					MethaneGrossSootYieldOverrideKGPerKGFuel(config)))return false;
 				// r270: the radiatively adiabatic floor returns its convective flux
 				// to the first gas layer as a frozen energy dose, q/dz, before the
 				// expansion target is derived from the packet.
@@ -471,7 +481,7 @@ namespace RISE
 						pattern.size()!=floorFaces)return Fail(error,"production canonical source inert plume pattern is invalid");
 					double masked=0.0;for(const double value:pattern)if(value!=0.0)masked+=1.0;
 					if(!(masked>0.0))return Fail(error,"production canonical source inert plume has no burner cells");
-					const double seed=FireCase::InertPlumeSeedAmplitude();
+					const double seed=FireCase::InertPlumeSeedAmplitude(config);
 					if(seed<0.0)return Fail(error,"production canonical source inert plume seed is invalid");
 					const std::uint64_t bucket=static_cast<std::uint64_t>(std::floor(request.beginningTimeS/FireCase::InertPlumeSeedBucketS));
 					std::vector<double> weight(cells,1.0);
@@ -562,7 +572,8 @@ namespace RISE
 				HashFloat(candidate.beginningStateIdentity_,request.shape.cellWidthM);
 				// Fast mode: identities are lineage tokens (the attempt identity already digests
 				// the beginning state), not byte-wise content hashes of the full grids.
-				const bool fastIdentities=FireFastMode();
+				const bool fastIdentities=FireFastMode(config);
+				candidate.fastMode_=fastIdentities;
 				if(fastIdentities)HashUInt64(candidate.beginningStateIdentity_,request.attemptIdentity);
 				else{
 				HashFloatValues(candidate.beginningStateIdentity_,
@@ -622,20 +633,20 @@ namespace RISE
 					HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeHeatW);
 					for(std::size_t z=0u;z<static_cast<std::size_t>(FireCase::InertPlumeLayers);++z)
 						HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeFraction(z));
-					if(FireCase::InertPlumeSeedAmplitude()!=0.0){
+					if(FireCase::InertPlumeSeedAmplitude(config)!=0.0){
 						HashDomain(candidate.sourceInputIdentity_,"RISE canonical frozen source r271 inert seed v1");
-						HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeSeedAmplitude());}
+						HashDouble(candidate.sourceInputIdentity_,FireCase::InertPlumeSeedAmplitude(config));}
 				}
-				const double sootLsp=MethaneSootLspPrefactorSetting();
-				const double sootRadCap=MethaneSootRadiativeFractionCapSetting();
-				const int sootSelfAbs=MethaneSootSelfAbsorptionSetting();
+				const double sootLsp=MethaneSootLspPrefactorSetting(config);
+				const double sootRadCap=MethaneSootRadiativeFractionCapSetting(config);
+				const int sootSelfAbs=MethaneSootSelfAbsorptionSetting(config);
 				if((sootLsp>0.0)||(sootRadCap>0.0)||(sootSelfAbs>0)){
 					HashDomain(candidate.sourceInputIdentity_,"RISE canonical frozen source soot closure v1");
 					HashDouble(candidate.sourceInputIdentity_,sootLsp);
 					HashUInt64(candidate.sourceInputIdentity_,
-						static_cast<std::uint64_t>(sootLsp>0.0?MethaneSootLtbMixingCapSetting():0));
+						static_cast<std::uint64_t>(sootLsp>0.0?MethaneSootLtbMixingCapSetting(config):0));
 					HashDouble(candidate.sourceInputIdentity_,
-						sootLsp>0.0?MethaneSootLtbDiameterNMSetting():0.0);
+						sootLsp>0.0?MethaneSootLtbDiameterNMSetting(config):0.0);
 					HashDouble(candidate.sourceInputIdentity_,sootRadCap);
 					HashUInt64(candidate.sourceInputIdentity_,static_cast<std::uint64_t>(sootSelfAbs));
 				}

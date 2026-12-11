@@ -394,6 +394,8 @@ bool InProcessHost::Configure(const V& parameters,const ISceneInputs& inputs,std
 {
 	if (!solver_) return Fail(error,"no solver");
 	if (started_ || Busy()) return Fail(error,"host already started");
+	if (recorder_) return Fail(error,"configure before Record: the recording belongs to the current configuration");
+	configured_=false;   // a failed Configure leaves the solver, and so this host, unconfigured
 	SolverDescription d;
 	if (!solver_->Configure(parameters,inputs,d,error) || !PrepareCacheDescription(d,inputs,"",error)) return false;
 	description_=std::move(d);

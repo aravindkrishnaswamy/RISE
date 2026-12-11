@@ -431,6 +431,15 @@ namespace RISEFireProductionFP64
 			stateDigest(0u),temperatureDigest(0u),acceptanceIdentity(0u),accepted(false) {}
 	};
 
+	//! The r271 noncanonical-detail diagnostic's memory (RISE_FIRE_NONCANONICAL_DETAIL):
+	//! the sensible energy of the previous distinct beginning time, kept by the run
+	//! that owns it (FireStepRunner), never by the process.
+	struct FireProductionNoncanonicalDetail
+	{
+		std::vector<double> previousEnergy,currentEnergy;
+		double currentTimeS=-1.0;
+	};
+
 	//! Raw, authenticated inputs to the existing canonical methane source-map
 	//! producer.  The request contains no caller-authored source dose.  Ignition,
 	//! pilot, reaction, radiation, ledger, and expansion results are derived by
@@ -470,6 +479,12 @@ namespace RISEFireProductionFP64
 		std::vector<double> floorTangentialSpeedMPerS;
 		bool predictiveRadiation;
 		unsigned int workerCount;
+		//! The run's settings (soot closure, inert plume, fast mode, diagnostics);
+		//! null: the defaults.  Not part of any identity: the settings that change
+		//! the source are hashed into the seal from their parsed values.
+		const FireRunConfig* runConfig=nullptr;
+		//! The run's noncanonical-detail memory; null: the diagnostic keeps none.
+		FireProductionNoncanonicalDetail* noncanonicalDetail=nullptr;
 
 		FireProductionFrozenMethaneSourceRequest() : timeStepS(0.0),
 			beginningTimeS(0.0),attemptIdentity(0u),pilotEstablished(false),predictiveRadiation(false),
@@ -508,6 +523,8 @@ namespace RISEFireProductionFP64
 		std::uint64_t sourceInputIdentity_,globalRadiationIdentity_;
 		std::uint64_t packetContentIdentity_,packetIdentity_;
 		bool sealed_;
+		//! Fast mode: the content identities are lineage tokens, not content hashes.
+		bool fastMode_=false;
 		void FinalizeIdentities();
 		bool Matches(std::string* error) const;
 
@@ -559,6 +576,8 @@ namespace RISEFireProductionFP64
 		std::uint64_t GlobalRadiationIdentity() const { return globalRadiationIdentity_; }
 		std::uint64_t PacketContentIdentity() const { return packetContentIdentity_; }
 		std::uint64_t PacketIdentity() const { return packetIdentity_; }
+		//! Minted by a fast-mode run (FireFastMode.h): its identities are lineage tokens.
+		bool FastMode() const { return fastMode_; }
 		bool IsSealed() const { return sealed_; }
 		template<class Binary32Seal>
 		static FireProductionFrozenSourcePacketSeal CalibrationImport(
@@ -874,6 +893,9 @@ namespace RISEFireProductionFP64
 		double physicalConstraintForwardErrorBoundKGPerM2S;
 		double physicalGasAveragingForwardErrorBoundKGPerM2S;
 		bool fp64ReferenceIdentityVerified;
+		//! M8b fast mode (as the Metal owner's): compositionIdentity is a lineage token
+		//! over the stage's authenticated inputs and parents, not a payload hash.
+		bool fastLineageIdentity=false;
 
 		FireProductionScalarHeunFluxStage() : attemptIdentity(0u),
 			role(static_cast<FireProductionScalarHeunFluxRole>(0u)),stageInputIdentity(0u),
@@ -1110,7 +1132,8 @@ namespace RISEFireProductionFP64
 		const FireProductionScalarFCTRequest& advectiveRequest,
 		const FireProductionScalarPhysicalFluxPrerequisiteRequest& physicalRequest,
 		FireProductionScalarHeunFluxStage& result,
-		std::string* error=0 );
+		std::string* error=0,
+		bool fastLineageIdentity=false );
 
 	//! Arithmetic stage average over all 30 retained fields.  No limiter state is
 	//! carried or averaged; the returned composite pair requires one fresh r60
@@ -1296,10 +1319,14 @@ namespace RISEFireProductionFP64
 
 	//! Qualification-only terminal tap for the private authority used by the
 	//! forthcoming resident owner. No CPU implementation or fallback is reachable.
+	//! `config` selects the kernels and the scalar Vreman coefficient as a run with
+	//! those settings does (all four resident comparators); null is the library
+	//! defaults.  Nothing is read from the process environment: a tool passes its own.
 	bool EvaluateFireProductionResidentTransportMetalComparator(
 		const FireProductionResidentTransportComparatorRequest& request,
 		FireProductionResidentTransportComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification-only request for the private resident physical-flux
 	//! authority. The transport member supplies the one authoritative resident
@@ -1398,7 +1425,8 @@ namespace RISEFireProductionFP64
 	bool EvaluateFireProductionResidentPhysicalFluxMetalComparator(
 		const FireProductionResidentPhysicalFluxComparatorRequest& request,
 		FireProductionResidentPhysicalFluxComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification request for the private resident EOS-candidate authority.
 	//! The candidate is advanced on device by the complete source-inclusive FCT
@@ -1541,7 +1569,8 @@ namespace RISEFireProductionFP64
 	bool EvaluateFireProductionResidentEOSCandidateMetalComparator(
 		const FireProductionResidentEOSCandidateComparatorRequest& request,
 		FireProductionResidentEOSCandidateComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Qualification request for the private resident divergence-target authority.
 	//! The target issuer consumes the exact transport, physical-flux, Q* candidate,
@@ -1666,7 +1695,8 @@ namespace RISEFireProductionFP64
 	bool EvaluateFireProductionResidentTargetLineageMetalComparator(
 		const FireProductionResidentTargetLineageComparatorRequest& request,
 		FireProductionResidentTargetLineageComparatorResult& result,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig* config=0 );
 
 	//! Fail-closed blocker. Metal qualification requires device candidates to be
 	//! checked against the fp64 N_C N_C^T forward-error certificate first.
@@ -1952,7 +1982,8 @@ namespace RISEFireProductionFP64
 	bool PrepareFireProductionDualMomentumMetalStaticState(
 		const FireProductionDualMomentumRequest& request,
 		FireProductionMetalDualMomentumStaticState& state,
-		std::string* error=0 );
+		std::string* error=0,
+		const FireRunConfig& config=FireRunConfig::Default() );
 
 	//! Mixed-boundary dual-grid resident seam.  All full-grid and line operands
 	//! are Private and no host access or upload occurs in this call.
