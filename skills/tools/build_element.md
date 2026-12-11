@@ -13,7 +13,7 @@ Every chunk name must begin with the element's prefix (the name lowercased, othe
 
 **Building it again.** The prefix comes from the name, so a second build under the same name collides with the chunks of the first: remove those first, or use another name. The root object is NOT replaced: if it is still in the scene it is reused with the transform it has (`rootReused:true`), so the new objects stand where the old element stood, not at the origin.
 
-If a build plan is filed in this session, the element must be the plan's active one and its pieces and construction come from the plan.
+**With a build plan** (file_build_plan, optional), `element` must be the plan's active one, its pieces and construction come from the plan, and place_element moves it. reopen_element makes another element active. To build something the plan does not list, file a new plan or end this one with `file_build_plan{elements:[]}`.
 
 Returns `{ok, element, landed, landedKinds, landedAttempts, rejected:[{name,kind,reason,attempt}], chunkResults, retryRan, retrySucceeded, sdfPartCount, bbox?, rootObject?, rootReused?, rootTransform?, headVersion, documentMoved?, message}`. `ok` means the answer was processed, not that everything landed: read `rejected`.
 
@@ -36,7 +36,7 @@ Returns `{ok, element, landed, landedKinds, landedAttempts, rejected:[{name,kind
 ## Ticket rules
 
 - A ticket works once, for this verb, for the arguments it was issued with, and for the document it was issued against. Later calls send only `ticket` and `completion`.
-- Refusals are `{ok:false, refusal, retriable, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `completion_empty`, `completion_too_large` (256 KB), `too_many_chunks` (512), `invalid_utf8`, and `busy` (the message says why: an open edit, a running render, a closing scene; retry the same call when `retriable` is true). After `busy` and the four `completion` refusals the ticket is still good.
+- Refusals are `{ok:false, refusal, retriable, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `plan_changed` (you filed or ended a build plan, or its active element changed), `completion_empty`, `completion_too_large` (256 KB), `too_many_chunks` (512), `invalid_utf8`, and `busy` (the message says why: an open edit, a running render, a closing scene; retry the same call when `retriable` is true). After `busy` and the four `completion` refusals the ticket is still good.
 - Do not edit the scene between asking and answering: any edit, yours or the user's, makes the ticket stale.
 
 ## Parameters

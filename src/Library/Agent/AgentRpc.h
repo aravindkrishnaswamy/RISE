@@ -46,6 +46,8 @@
 //      Build protocol & visual targets (read-safe; document untouched):
 //        file_build_plan    {elements:[{element,pieces,construction,outline,view?,note?},...]}
 //                           -> enters pieces phase, rasterizes 256x256 silhouettes + composite PNG.
+//                                External sessions (doc 93 P4): `elements:[]` ends the plan; bounded inputs and
+//                                responses; place_element also takes baseHeadVersion and returns status/headVersion.
 //        finish_element     {} -> closes active element, advances phase, returns isolate render.
 //        reopen_element     {element} -> re-enters an element from any phase (incl. compose).
 //        imagine_scene      {description} -> generates/stores whole-scene target PNG (capability-

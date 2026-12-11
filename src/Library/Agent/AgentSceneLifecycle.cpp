@@ -553,6 +553,8 @@ namespace RISE
 			if( !mReferenceImages.empty() || mSceneTarget )
 				out.message += "; the previous scene's reference images and scene target were dropped (set them again if "
 				               "they apply here)";
+			// Doc 93 P4: so does the staged build.
+			if( mBuildPlanFiled ) out.message += "; its build plan was dropped too";
 			return fresh;
 		}
 	}

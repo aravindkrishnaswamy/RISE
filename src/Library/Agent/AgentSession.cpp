@@ -19689,6 +19689,8 @@ namespace RISE
 				mElementFinished.assign( mBuildPlan.size(), false );
 				mChunkAttribution.clear();
 			}
+			RetireTicketsForPlanChange_();   // none exist in-app
+			if( mExternalHarness ) mElementLookState.clear();
 
 			out.ok         = true;
 			out.elements   = mBuildPlan;
@@ -19696,6 +19698,29 @@ namespace RISE
 			std::size_t tiled = 0;
 			out.compositePng = BuildSketchCompositePng_( out.sketches, out.compositeWidth,
 			                                             out.compositeHeight, tiled );
+			if( mExternalHarness ) {
+				// Doc 93 P4: the in-app echo below describes refusals (another element's
+				// chunks, new geometry once every element is finished) that never happen
+				// here, and repeats what the caller just sent.
+				std::string t = "build plan filed: " + std::to_string( mBuildPlan.size() ) +
+					( mBuildPlan.size() == 1 ? " element" : " elements" ) + ". ";
+				if( !BuildProtocolActive_() )
+					t += "RISE was started with the staged build switched off, so the plan is kept only for render{target}.";
+				else
+					t += "\"" + mBuildPlan[0].element + "\" is the active element: chunks you create from here are recorded "
+					     "against it, and its objects are parented to its root object, which place_element moves. Nothing is "
+					     "refused because of the plan.";
+				if( out.replacedPreviousPlan )
+					t += " The previous plan, its chunk records and any open tickets are gone; the scene is unchanged.";
+				if( !out.compositePng.empty() ) {
+					t += " The image shows the outlines in order, left to right, " + std::to_string( kElementSketchTilesPerRow ) + " per row";
+					if( tiled < out.sketches.size() )
+						t += " (the first " + std::to_string( tiled ) + " of " + std::to_string( out.sketches.size() ) + ")";
+					t += ".";
+				}
+				out.message = t;
+				return out;
+			}
 
 			// The result ECHOES the plan back factually -- this project has
 			// measured that task-specific facts in a JUST-REQUESTED tool
@@ -19788,6 +19813,55 @@ namespace RISE
 		// ResolveTargetSketch, so a caller cannot be shown one contract by a
 		// -32602 and a different one by the render.
 		//----------------------------------------------------------------------
+
+		bool AgentSession::EndBuildPlan( std::string& message )
+		{
+			if( !mBuildPlanFiled ) {
+				message = "no build plan was filed, so there is none to end.";
+				return false;
+			}
+			const std::size_t n = mBuildPlan.size();
+			std::size_t done = 0;
+			for( std::size_t i = 0; i < mElementFinished.size(); ++i ) if( mElementFinished[i] ) ++done;
+			mBuildPlan.clear();
+			mElementSketches.clear();
+			mBuildPlanFiled = false;
+			mBuildPhase     = AgentBuildPhase::Plan;
+			mActiveElement  = 0;
+			mElementFinished.clear();
+			mChunkAttribution.clear();
+			mElementLookState.clear();
+			RetireTicketsForPlanChange_();
+			message = "the build plan has ended (" + std::to_string( done ) + " of " + std::to_string( n ) +
+				( n == 1 ? " element" : " elements" ) + " finished). The scene is unchanged; new chunks belong to no element.";
+			return true;
+		}
+
+		bool AgentSession::PlanHasElement_( const std::string& element ) const
+		{
+			for( std::size_t i = 0; i < mBuildPlan.size(); ++i )
+				if( mBuildPlan[i].element == element ) return true;
+			return false;
+		}
+
+		void AgentSession::SplitMissingChunks_( const RISE::Cst::Document& doc, std::vector<std::string>& chunks,
+		                                        std::vector<std::string>& missing ) const
+		{
+			std::set<std::pair<std::string, std::string> > present;   // kind, name
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( it && it->kind == RISE::Cst::NodeKind::Chunk )
+					present.insert( std::make_pair( it->role, ChunkParamString_( it, "name" ) ) );
+			}
+			std::vector<std::string> kept;
+			for( std::size_t i = 0; i < chunks.size(); ++i ) {
+				const ChunkAttribution_* a = FindChunkAttribution_( chunks[i] );
+				const bool there = a && present.count( std::make_pair( a->kind, chunks[i] ) ) != 0;
+				( there ? kept : missing ).push_back( chunks[i] );
+			}
+			chunks.swap( kept );
+		}
 
 		const AgentSession::AgentElementSketch* AgentSession::FindElementSketch( const std::string& element ) const
 		{
@@ -23879,6 +23953,11 @@ namespace RISE
 			out.ok      = true;
 			out.element = entry.element;
 			out.chunks  = ElementChunks( entry.element );
+			// Doc 93 P4: a copy taken under the commit lock -- the next commit frees
+			// the retained Document.
+			RISE::Cst::Document headCopy;
+			const RISE::Cst::Document* const doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+			if( mExternalHarness && doc ) SplitMissingChunks_( *doc, out.chunks, out.missingChunks );
 
 			// THE PIECE CHECK IS A NAMING OBSERVATION.  A declared piece counts
 			// as "named" when its own text appears, case-insensitively, inside
@@ -23946,11 +24025,7 @@ namespace RISE
 			};
 			std::vector<LookCandidate_> candidates;
 			// Doc 93 P4: read before anything changes, so a park the window refuses
-			// leaves the element open and the call can simply be made again.  The
-			// Document is a copy taken under the commit lock: the next commit frees
-			// the retained one.
-			RISE::Cst::Document headCopy;
-			const RISE::Cst::Document* const doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+			// leaves the element open and the call can simply be made again.
 			const bool candidatesRead = ReadLiveScene_( [&]() {
 				for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
 					const ChunkAttribution_* a = FindChunkAttribution_( out.chunks[i] );
@@ -24000,6 +24075,7 @@ namespace RISE
 			if( mElementFinished.size() != mBuildPlan.size() )
 				mElementFinished.resize( mBuildPlan.size(), false );
 			mElementFinished[ mActiveElement ] = true;
+			RetireTicketsForPlanChange_();   // none exist in-app
 			std::size_t next = mBuildPlan.size();
 			for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
 				if( !mElementFinished[i] ) { next = i; break; }
@@ -24218,7 +24294,8 @@ namespace RISE
 				rp.quality = AgentRenderQuality::MaterialLook;
 				std::vector<unsigned char> matPng;
 				unsigned int matW = 0, matH = 0;
-				const AgentRenderResult mr = Render( rp );
+				// A revoke waits for this call, so it does not wait for a second render.
+				const AgentRenderResult mr = HostEnded_() ? AgentRenderResult() : Render( rp );
 				if( mFinishElementBetweenRendersHookForTest )
 					mFinishElementBetweenRendersHookForTest();
 				if( mr.ok ) {
@@ -24381,33 +24458,48 @@ namespace RISE
 			// what it means, where the session is now, and what was rendered.
 			// Facts in the same register as the filing echo -- nothing here
 			// characterizes the work, and nothing suggests what to do next.
-			std::string m = "element \"" + entry.element + "\" finished. Chunks recorded against it: ";
-			if( out.chunks.empty() ) m += "none";
+			std::string m;
+			if( mExternalHarness ) {
+				// Doc 93 P4: the names are in `chunks` and `missingChunks`; counts here.
+				m = "element \"" + entry.element + "\" finished: " + std::to_string( out.chunks.size() ) +
+					( out.chunks.size() == 1 ? " chunk" : " chunks" ) + " recorded against it.";
+				if( !out.missingChunks.empty() )
+					m += " " + std::to_string( out.missingChunks.size() ) + " more " +
+						( out.missingChunks.size() == 1 ? "is" : "are" ) + " no longer in the scene (removed, or undone in the window).";
+				if( !out.piecesNotNamed.empty() )
+					m += " No chunk name contains " + std::to_string( out.piecesNotNamed.size() ) + " of its " +
+						std::to_string( entry.pieces.size() ) + " declared pieces (see `piecesNotNamed`; names only, not a "
+						"judgement of what was built).";
+			}
 			else {
-				for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.chunks[i];
+				m = "element \"" + entry.element + "\" finished. Chunks recorded against it: ";
+				if( out.chunks.empty() ) m += "none";
+				else {
+					for( std::size_t i = 0; i < out.chunks.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.chunks[i];
+					}
 				}
-			}
-			m += ". Declared pieces: " + std::to_string( entry.pieces.size() ) + " -- ";
-			if( !out.piecesNamed.empty() ) {
-				m += "named by a chunk name: ";
-				for( std::size_t i = 0; i < out.piecesNamed.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.piecesNamed[i];
+				m += ". Declared pieces: " + std::to_string( entry.pieces.size() ) + " -- ";
+				if( !out.piecesNamed.empty() ) {
+					m += "named by a chunk name: ";
+					for( std::size_t i = 0; i < out.piecesNamed.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.piecesNamed[i];
+					}
+					m += out.piecesNotNamed.empty() ? "" : "; ";
 				}
-				m += out.piecesNotNamed.empty() ? "" : "; ";
-			}
-			if( !out.piecesNotNamed.empty() ) {
-				m += "not named by any chunk name: ";
-				for( std::size_t i = 0; i < out.piecesNotNamed.size(); ++i ) {
-					if( i ) m += ", ";
-					m += out.piecesNotNamed[i];
+				if( !out.piecesNotNamed.empty() ) {
+					m += "not named by any chunk name: ";
+					for( std::size_t i = 0; i < out.piecesNotNamed.size(); ++i ) {
+						if( i ) m += ", ";
+						m += out.piecesNotNamed[i];
+					}
 				}
+				m += ". That check is a case-insensitive substring match of each piece name against the "
+				     "NAMES of the chunks recorded against this element -- it says nothing about what "
+				     "was built or how well.";
 			}
-			m += ". That check is a case-insensitive substring match of each piece name against the "
-			     "NAMES of the chunks recorded against this element -- it says nothing about what "
-			     "was built or how well.";
 			m += renderNote;
 
 			// Cat plan item 3-a (2026-08-25): ONE short, SELF-DISARMING
@@ -24484,6 +24576,11 @@ namespace RISE
 				m += " (" + std::to_string( remaining ) +
 					( remaining == 1 ? " element" : " elements" ) + " with no finish recorded).";
 			}
+			else if( mExternalHarness ) {
+				m += " Every element in the plan is finished. place_element moves each one; light_scene, populate_scene, "
+				     "environment_scene and frame_scene treat the whole scene. reopen_element goes back to an element, and "
+				     "file_build_plan{elements:[]} ends the plan.";
+			}
 			else {
 				m += " Every element in the plan is now finished and the session is in the compose "
 				     "phase: arrangement, lighting, camera, materials and edits to any element's "
@@ -24529,6 +24626,7 @@ namespace RISE
 			// budget on it, would strand exactly the session that needs it.
 			if( mElementFinished.size() != mBuildPlan.size() )
 				mElementFinished.resize( mBuildPlan.size(), false );
+			if( mActiveElement != at || mBuildPhase != AgentBuildPhase::Pieces ) RetireTicketsForPlanChange_();
 			mElementFinished[at] = false;
 			mActiveElement       = at;
 			mBuildPhase          = AgentBuildPhase::Pieces;
@@ -24539,6 +24637,16 @@ namespace RISE
 			out.chunks  = ElementChunks( out.element );
 			for( std::size_t i = 0; i < mBuildPlan.size(); ++i )
 				if( !mElementFinished[i] ) out.unfinished.push_back( mBuildPlan[i].element );
+			if( mExternalHarness ) {
+				RISE::Cst::Document doc;
+				if( ReadHeadDocumentCopy_( doc ) ) SplitMissingChunks_( doc, out.chunks, out.missingChunks );
+				out.message = "element \"" + out.element + "\" is active again; chunks you create next are recorded against it. " +
+					std::to_string( out.chunks.size() ) + ( out.chunks.size() == 1 ? " chunk is" : " chunks are" ) +
+					" recorded already" +
+					( out.missingChunks.empty() ? std::string() : " (and " + std::to_string( out.missingChunks.size() ) +
+						" that the scene no longer has)" ) + ". finish_element closes it.";
+				return out;
+			}
 
 			std::string m = "element \"" + out.element + "\" reopened: it is the active element and "
 				"the session is in the pieces phase";
@@ -26105,6 +26213,11 @@ namespace RISE
 			if( mRetiredHandoffs.size() > 16 ) mRetiredHandoffs.erase( mRetiredHandoffs.begin() );
 		}
 
+		void AgentSession::RetireTicketsForPlanChange_()
+		{
+			while( !mHandoffTickets.empty() ) RetireHandoffTicket_( mHandoffTickets.front()->id, "plan_changed" );
+		}
+
 		void AgentSession::DropHandoffTickets()
 		{
 			mHandoffTickets.clear();
@@ -26202,6 +26315,9 @@ namespace RISE
 					if( why == "ticket_used" )
 						return refuse( "ticket_used", "this ticket was already answered, and each one works once. "
 							"Use the ticket of the latest response, or " + startAgain );
+					if( why == "plan_changed" )
+						return refuse( "plan_changed", "the build plan or its active element changed after this ticket was "
+							"issued, so its answer would be recorded against the wrong element; " + startAgain );
 					if( why == "head_moved" )
 						return refuse( "head_moved", "the document changed after this ticket was issued, so its "
 							"prompt describes an older scene; " + startAgain );
@@ -26424,6 +26540,9 @@ namespace RISE
 						               "active." )
 						: std::string( "reopen_element with an element name re-enters that element's "
 						               "window." ) );
+				if( mExternalHarness )
+					out.message += " To build something the plan does not list, file a new plan, or end this one with "
+					               "file_build_plan{elements:[]} and describe the element in the call.";
 				return false;
 			}
 			if( mActiveElement >= mBuildPlan.size() ) {
@@ -26881,7 +27000,8 @@ namespace RISE
 
 		AgentSession::AgentPlaceElementResult AgentSession::PlaceElement(
 			const std::string& element, const std::string& position,
-			const std::string& scale, const std::string& orientation )
+			const std::string& scale, const std::string& orientation,
+			const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
 			AgentPlaceElementResult out;
 			out.element = element;
@@ -26895,6 +27015,9 @@ namespace RISE
 			if( mBuildPlan.empty() ) {
 				out.message = "place_element did nothing: no build plan has been filed in this "
 				              "session, so there is no element to place.";
+				if( mExternalHarness )
+					out.message += " An element built without a plan is placed by setting `position`, `orientation` or "
+					               "`scale` of its root object with propose_patch.";
 				return out;
 			}
 			bool known = false;
@@ -26960,6 +27083,13 @@ namespace RISE
 				out.message = "place_element did nothing: this session has no scene document.";
 				return out;
 			}
+			out.headVersion = snap.headVersion;
+			if( baseOrNull && *baseOrNull != snap.headVersion ) {
+				out.conflict = true;
+				out.message  = "place_element did nothing: baseHeadVersion is not the current head -- re-read and retry. "
+				               "The document is unchanged.";
+				return out;
+			}
 
 			//------------------------------------------------------------------
 			// THE ROOT.  It is resolved from the DOCUMENT, never minted here:
@@ -27022,7 +27152,11 @@ namespace RISE
 			// object's own params, and a child's `matrix` or `quaternion` is
 			// its LOCAL transform, which composes through the parent untouched.
 			//------------------------------------------------------------------
-			const std::vector<std::string> chunks = ElementChunks( element );
+			std::vector<std::string> chunks = ElementChunks( element );
+			if( mExternalHarness ) {
+				std::vector<std::string> gone;   // undone or removed in the window: there is nothing to carry
+				SplitMissingChunks_( RISE::Cst::ParseToCst( snap.document ), chunks, gone );
+			}
 			std::vector<char> reaches( chunks.size(), 0 );
 			if( !ReadLiveScene_( [&]() {
 				for( std::size_t c = 0; c < chunks.size(); ++c )
@@ -27073,13 +27207,53 @@ namespace RISE
 				patches.push_back( p );
 			}
 
-			out.patchResults = ProposePatches( patches );
+			if( mExternalHarness ) {
+				// Doc 93 P4: everything above was read from one head, and the window may
+				// move it before this lands.  The pin compares the versions at the commit,
+				// under its lock, and refuses a moved one whole.
+				OwnHead_ own;
+				own.head = snap.headVersion;
+				const HandoffHeadPin_<OwnHead_> pin( mJob, own );
+				{
+					struct OwnHeadScope_
+					{
+						OwnHead_*& slot;
+						OwnHead_*  prev;
+						OwnHeadScope_( OwnHead_*& s0, OwnHead_* o ) : slot( s0 ), prev( s0 ) { slot = o; }
+						~OwnHeadScope_() { slot = prev; }
+					} ownScope( mOwnHead, &own );
+					ScopedCstCommitVeto pinScope( &pin );
+					out.patchResults = ProposePatches( patches );
+				}
+				out.headVersion = own.foreign ? snap.headVersion : own.head;   // never one that holds an edit nobody was told of
+				if( pin.Fired() ) {
+					out.objects.clear();
+					out.skipped.clear();
+					out.patchResults.clear();
+					out.conflict = true;
+					out.message  = "place_element did nothing: the document changed while the placement was being prepared -- "
+					               "call it again. The document keeps that change.";
+					return out;
+				}
+			}
+			else out.patchResults = ProposePatches( patches );
 			for( std::size_t i = 0; i < out.patchResults.size(); ++i ) {
 				// Review round 3: a DIAGNOSED patch is in the document too -- count it as applied.
 				if( ResultMutatedDocument_( out.patchResults[i] ) ) ++out.patchesApplied;
 				else                                                 ++out.patchesRejected;
 			}
 			out.ok = ( out.patchesRejected == 0 );
+			if( mExternalHarness && out.patchesApplied == 0 ) {
+				// Refused at the commit (a revoke, an edit just opened in the window):
+				// the report below describes a placement, and there was none.
+				const AgentPatchResult first = out.patchResults.empty() ? AgentPatchResult() : out.patchResults[0];
+				out.objects.clear();
+				out.skipped.clear();
+				out.retriable = first.retriable;
+				out.message   = "place_element did nothing: " +
+					( first.message.empty() ? std::string( "the edit was refused" ) : first.message );
+				return out;
+			}
 			if( !ReadLiveScene_( [&]() {
 				out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
 			} ) ) out.bboxValid = false;
@@ -27102,7 +27276,9 @@ namespace RISE
 			if( out.patchesRejected > 0 )
 				m += ", rejected: " + std::to_string( out.patchesRejected );
 			m += ".";
-			if( !out.skipped.empty() ) {
+			if( !out.skipped.empty() && mExternalHarness )
+				m += " Not carried by the root: " + std::to_string( out.skipped.size() ) + " (see `skipped`).";
+			else if( !out.skipped.empty() ) {
 				m += " Not carried by the root: ";
 				for( std::size_t i = 0; i < out.skipped.size(); ++i ) {
 					if( i ) m += "; ";
@@ -47286,6 +47462,9 @@ namespace RISE
 					const ChunkAttribution_& a = restoredAttribution[i];
 					if( a.chunk.empty() ) continue;
 					if( FindChunkAttribution_( a.chunk ) ) continue;   // current state wins
+					// Doc 93 P4: the record may be from a plan this session has since replaced
+					// or ended; its element is then nobody's.
+					if( mExternalHarness && !PlanHasElement_( a.element ) ) continue;
 					int occ = 0;
 					RISE::Cst::DocFindByNameAnyRole( restoredDoc, a.chunk, &occ );
 					if( occ == 0 ) continue;                           // not in the restored doc

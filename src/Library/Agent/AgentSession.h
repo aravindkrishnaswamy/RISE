@@ -2708,8 +2708,11 @@ namespace RISE
 
 			//! Doc 93 P4: this session serves an external harness (AgentMcpAdapter
 			//! says so for every class but InProcess; the host's call, never the
-			//! wire's).  Such a session runs on the endpoint's serve thread, so every
-			//! read of the live managers is parked (ReadLiveScene_).
+			//! wire's).  Two things follow.  Such a session runs on the endpoint's serve
+			//! thread, so every read of the live managers is parked (ReadLiveScene_).
+			//! And the staged build is an OFFER: filing a plan turns on its bookkeeping,
+			//! and nothing is ever refused for the sake of it, whatever the session's
+			//! mode and whatever the launch switches say (ConstructionCompulsionActive_).
 			void SetExternalHarness() { mExternalHarness = true; }
 			bool IsExternalHarness() const { return mExternalHarness; }
 
@@ -4542,6 +4545,23 @@ namespace RISE
 			//! G3a shipped.
 			AgentBuildPlanResult FileBuildPlan( const std::vector<AgentBuildPlanEntry>& elements );
 
+			//! Doc 93 P4: END the staged build and return to ordinary editing
+			//! (`file_build_plan{elements:[]}` from an external harness; nothing in-app
+			//! calls it).  Drops the plan, its sketches, the phase, the active element,
+			//! every chunk-to-element record and every outstanding hand-off ticket.  The
+			//! document is untouched: what was built stays.  False when no plan is filed.
+			//!
+			//! THE LIFE OF A PLAN in an external session.  It is session state, so each
+			//! client has its own and two never meet.  Filing again replaces it.  Nothing
+			//! about the harness's turn ending crosses the wire, so it otherwise lasts
+			//! until it is ended this way or the session goes: new_scene, a scene switch,
+			//! a Save As re-root, a change of access and a revoke all build a new
+			//! session.  Edits by the user, undo and revert_to_revision never touch the
+			//! plan, its phase or its active element; the records of chunks that left the
+			//! scene are kept but not reported, so an undo followed by a redo loses
+			//! nothing (SplitMissingChunks_).
+			bool EndBuildPlan( std::string& message );
+
 			//! Has this session filed a build plan?  Observation only -- no
 			//! gating decision reads this from outside the class.
 			bool BuildPlanFiled() const { return mBuildPlanFiled; }
@@ -4955,6 +4975,9 @@ namespace RISE
 				//! How many attributed objects were candidates; > 1 means the
 				//! largest-bounding-box one was picked and the message says so.
 				unsigned int isolateCandidates = 0;
+				//! External sessions: recorded chunks the scene no longer has (the user
+				//! removed them, or an undo did); `chunks` leaves them out.
+				std::vector<std::string> missingChunks;
 				//! true iff at least one isolate render was attempted and
 				//! SUCCEEDED, i.e. iff `png` carries pixels.
 				bool         rendered = false;
@@ -5066,6 +5089,7 @@ namespace RISE
 				std::vector<std::string> chunks;   //!< already attributed to it
 				std::vector<std::string> unfinished; //!< elements with no finish recorded, plan order
 				std::string message;
+				std::vector<std::string> missingChunks;   //!< see AgentFinishElementResult
 			};
 
 			//! Re-enter `element`'s window from ANY phase, including Compose.
@@ -5669,6 +5693,12 @@ namespace RISE
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
 				std::string message;
 				bool        retriable = false;   //!< !ok only: the window was busy; the same call can succeed later
+				//! External sessions: the head the placement was made on no longer is the
+				//! head (or is not the caller's base); nothing was changed.
+				bool        conflict = false;
+				//! External sessions: the head this placement left -- never one read back
+				//! later -- or, when nothing changed, the one it was judged against.
+				RISE::Cst::CstHeadVersion headVersion;
 			};
 
 			//! Place `element` by writing ONE local transform onto its ROOT
@@ -5730,7 +5760,8 @@ namespace RISE
 			AgentPlaceElementResult PlaceElement( const std::string& element,
 			                                      const std::string& position,
 			                                      const std::string& scale = std::string(),
-			                                      const std::string& orientation = std::string() );
+			                                      const std::string& orientation = std::string(),
+			                                      const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
 			//----------------------------------------------------------------
 			// ARC 81 (2026-08-12): `light_scene` -- A CLEAN-ROOM LIGHTING PASS.
@@ -6712,7 +6743,7 @@ namespace RISE
 				//! Refused only: "unknown_ticket" | "ticket_used" | "ticket_expired" |
 				//! "wrong_verb" | "arguments_changed" | "head_moved" |
 				//! "completion_empty" | "completion_too_large" | "too_many_chunks" |
-				//! "invalid_utf8" | "busy" | "revoked"
+				//! "invalid_utf8" | "plan_changed" | "busy" | "revoked"
 				std::string refusal;
 				bool        retriable = false;   //!< Refused only: the same call can succeed later
 				std::string message;
@@ -10462,7 +10493,7 @@ namespace RISE
 			//! the census still wants them and no user is refused by them.
 			bool ConstructionCompulsionActive_() const
 			{
-				return mSessionMode == AgentSessionMode::Building;
+				return mSessionMode == AgentSessionMode::Building && !mExternalHarness;
 			}
 
 			//! Record `name` (kind `kind`) as created under the ACTIVE element.
@@ -11751,6 +11782,17 @@ namespace RISE
 			                                 const std::shared_ptr<CleanRoomPass_>& pass,
 			                                 const RISE::Cst::CstHeadVersion& head );
 			void RetireHandoffTicket_( std::string id, const char* reason );   //!< by value: `id` may be the retired ticket's own
+			//! Doc 93 P4: the plan or its active element changed.  A ticket is bound to
+			//! the document, which that does not move, but an answer is recorded against
+			//! the element that is active when it lands; so every outstanding one goes.
+			void RetireTicketsForPlanChange_();
+			bool PlanHasElement_( const std::string& element ) const;
+			//! Doc 93 P4: move the names in `chunks` that `doc` no longer holds (as the
+			//! kind they were recorded with) to `missing`.  External sessions only: the
+			//! ledger records what this session created, while the user edits, removes
+			//! and undoes in the same document.
+			void SplitMissingChunks_( const RISE::Cst::Document& doc, std::vector<std::string>& chunks,
+			                          std::vector<std::string>& missing ) const;
 
 			//! A COPY of the head Document, taken under the controller's commit lock
 			//! when one is attached (a persistent structure: no parse, no

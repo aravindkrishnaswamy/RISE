@@ -247,6 +247,7 @@ struct AuditCall
 	const char* args;
 	bool        mustWork;   //!< the call must reach its successful path, or it audits nothing
 	const char* answer;     //!< a clean-room verb: answer its tickets with this ("" = none)
+	const char* expect = nullptr;   //!< text the result must hold (GuiFull), to pin the path the call is here for
 };
 
 static const AuditCall kAudit[] = {
@@ -309,6 +310,16 @@ static const AuditCall kAudit[] = {
 		"uniformcolor_painter\n{\n\tname dome_sky\n\tcolor 0.3 0.4 0.6\n}\n" },
 	{ "frame_scene",     "{}", true,
 		"pinhole_camera\n{\n\tname cam\n\tlocation 0 1 6\n\tlookat 0 0.2 0\n\tup 0 1 0\n\tfov 35\n}\n" },
+	// Doc 93 P4: the staged build, and the reads only an open plan reaches.
+	{ "file_build_plan", "{\"elements\":[{\"element\":\"crate\",\"pieces\":[\"box\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 1; 0 1\"}]}", true, "" },
+	{ "insert_chunk",    "{\"chunkText\":\"standard_object\\n{\\n\\tname crate_obj\\n\\tgeometry ball\\n\\tmaterial mat_grey\\n\\tposition 0.6 1.7 2\\n\\tscale 0.2 0.2 0.2\\n}\\n\"}", true, "" },
+	{ "render",          "{}", true, "", "PLAN ELEMENTS UNDER 1%" },   // the census reads the camera for this sentence
+	{ "finish_element",  "{}", true, "" },
+	{ "reopen_element",  "{\"element\":\"crate\"}", true, "" },
+	{ "build_element",   "{\"element\":\"crate\",\"height\":0.8}", true,
+		"box_geometry\n{\n\tname crate_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" },
+	{ "place_element",   "{\"element\":\"crate\",\"position\":\"0.1 0 0\"}", true, "" },
+	{ "render",          "{\"isolate\":\"crate_obj\",\"target\":\"crate\"}", true, "" },
 	{ "sim_list",        "{}", true, "" },
 	{ "sim_status",      "{}", true, "" },
 	{ "sim_status",      "{\"jobId\":99999}", true, "" },
@@ -374,6 +385,7 @@ static void RunAudit( const std::string& scene, HarnessAccess access, const char
 			const bool bad = r.has( "error" ) || ( r.has( "ok" ) && !r.get( "ok" ).asBool( false ) ) ||
 			                 ( r.has( "applied" ) && r.get( "applied" ).isBool() && !r.get( "applied" ).asBool( false ) );
 			Check( !bad, "1 (premise) " + label + " reached its successful path: " + JsonSerialize( r ).substr( 0, 300 ) );
+			if( c.expect ) Check( JsonSerialize( r ).find( c.expect ) != std::string::npos, "1 (premise) " + label + " holds `" + c.expect + "`: " + JsonSerialize( r ).substr( 0, 1500 ) );
 		}
 	}
 	for( const std::string& t : listed )

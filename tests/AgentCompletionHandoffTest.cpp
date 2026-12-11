@@ -1437,7 +1437,8 @@ static void TestGuideExamples()
 	JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), env, err );
 	const JsonValue& tools = env.get( "result" ).get( "tools" );
 	std::size_t examples = 0;
-	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene" } )
+	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene",
+	                          "file_build_plan", "finish_element", "reopen_element", "place_element" } )   // the last four: doc 93 P4
 	{
 		const AgentSkillResult g = AgentSession::ReadSkill( std::string( "tool:" ) + verb );
 		const std::size_t at = g.markdown.find( "## Example" );

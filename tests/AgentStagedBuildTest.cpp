@@ -1,0 +1,973 @@
+//////////////////////////////////////////////////////////////////////
+//
+//  AgentStagedBuildTest.cpp - doc 93 P4 (Part B): the staged build
+//    (file_build_plan, finish_element, reopen_element, place_element) offered to
+//    an external harness over MCP.
+//
+//    Sections
+//      1. The whole flow, headless and in a window: file a plan, build two
+//         elements by hand-off, finish, reopen, place, then the four
+//         scene-wide passes.  In the window every commit is a labelled undo
+//         step, and the document equals the in-app one.
+//      2. Nothing is compelled: every construction refusal the in-app session
+//         fires stays silent for an external one, with a plan, without one,
+//         and whatever the session's mode.
+//      3. The life of a plan: filing again, ending, the user's edits, undo and
+//         redo, revert_to_revision, new_scene, a scene switch and a revoke.
+//      4. Two clients of one window have two plans.
+//      5. The window commits at the worst moment, or is busy.
+//      6. Bounds: plan inputs, response size, one image, UTF-8.
+//      7. Visibility.
+//
+//////////////////////////////////////////////////////////////////////
+
+#include "../src/Library/Agent/AgentHarnessEndpoint.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"
+#include "../src/Library/Agent/AgentRpc.h"
+#include "../src/Library/Agent/AgentSession.h"
+#include "../src/Library/Agent/Json.h"
+#include "../src/Library/Cst/Cst.h"
+#include "../src/Library/Job.h"
+#include "../src/Library/SceneEditor/SceneEditController.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#include "TestTempDir.h"
+
+using namespace RISE;
+using namespace RISE::Agent;
+
+static int g_pass = 0, g_fail = 0;
+static void Check( bool c, const std::string& w )
+{
+	if( c ) ++g_pass;
+	else { ++g_fail; std::printf( "  FAIL: %s\n", w.c_str() ); }
+}
+
+//////////////////////////////////////////////////////////////////////
+// Fixtures
+//////////////////////////////////////////////////////////////////////
+
+static const char* const kSceneText =
+	"RISE ASCII SCENE 7\n\n"
+	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
+	"pathtracing_pel_rasterizer\n{\n\tsamples 1\n\tpixel_filter box\n\toidn_denoise FALSE\n}\n\n"
+	"film\n{\n\twidth 32\n\theight 24\n}\n\n"
+	"pinhole_camera\n{\n\tname cam\n\tlocation 0 0.5 4\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40.0\n}\n\n"
+	"uniformcolor_painter\n{\n\tname pnt_grey\n\tcolor 0.5 0.5 0.5\n}\n\n"
+	"lambertian_material\n{\n\tname mat_grey\n\treflectance pnt_grey\n}\n\n"
+	"sphere_geometry\n{\n\tname ball\n\tradius 0.5\n}\n\n"
+	"standard_object\n{\n\tname ball_obj\n\tgeometry ball\n\tmaterial mat_grey\n\tposition 0 -2 0\n}\n\n"
+	"omni_light\n{\n\tname lamp\n\tposition 2 3 4\n\tcolor 1 1 1\n\tpower 40\n}\n";
+
+static std::string ScratchDir()
+{
+	static std::string dir;
+	if( dir.empty() ) {
+		dir = TestSupport::ScratchBaseDir();
+		if( !dir.empty() && dir.back() != '/' ) dir += '/';
+		dir += std::to_string( TestSupport::CurrentProcessId() ) + "_staged";
+		std::filesystem::create_directories( dir );
+	}
+	return dir;
+}
+
+static std::string WriteScene( const std::string& leaf, const std::string& text )
+{
+	const std::string p = ScratchDir() + "/" + leaf;
+	std::ofstream f( p.c_str(), std::ios::binary );
+	f << text;
+	return p;
+}
+
+static std::string DocText( Job* job )
+{
+	const RISE::Cst::Document* d = job ? job->GetCstDocument() : nullptr;
+	return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+}
+
+static JsonValue Parse( const std::string& text )
+{
+	JsonValue v; std::string err;
+	if( !JsonParse( text, v, err ) ) { Check( false, "test JSON parses: " + text.substr( 0, 200 ) + ": " + err ); return JsonValue::MakeObject(); }
+	return v;
+}
+
+struct Reply
+{
+	JsonValue   r = JsonValue::MakeObject();   //!< the inner result, or {"error":<text>}
+	std::size_t images = 0;
+	std::size_t textBytes = 0;                  //!< the response line without its image blocks
+	std::string line;
+};
+
+static Reply Call( AgentMcpAdapter& a, const std::string& tool, const JsonValue& args )
+{
+	JsonValue p = JsonValue::MakeObject();
+	p.set( "name", JsonValue::MakeString( tool ) );
+	p.set( "arguments", args );
+	JsonValue req = JsonValue::MakeObject();
+	req.set( "jsonrpc", JsonValue::MakeString( "2.0" ) );
+	req.set( "id", JsonValue::MakeNumber( 1 ) );
+	req.set( "method", JsonValue::MakeString( "tools/call" ) );
+	req.set( "params", p );
+	Reply out;
+	out.line = a.HandleLine( JsonSerialize( req ) );
+	out.textBytes = out.line.size();
+	JsonValue env; std::string err;
+	JsonParse( out.line, env, err );
+	if( env.has( "error" ) ) { out.r.set( "error", JsonValue::MakeString( JsonSerialize( env.get( "error" ) ) ) ); return out; }
+	const JsonValue& content = env.get( "result" ).get( "content" );
+	std::string text;
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		if( content.at( i ).get( "type" ).asString() == "image" ) { ++out.images; out.textBytes -= content.at( i ).get( "data" ).asString().size(); }
+		else text = content.at( i ).get( "text" ).asString();
+	}
+	if( env.get( "result" ).get( "isError" ).asBool( false ) ) { out.r.set( "error", JsonValue::MakeString( text ) ); return out; }
+	JsonParse( text, out.r, err );
+	return out;
+}
+
+static JsonValue Tool( AgentMcpAdapter& a, const std::string& tool, const JsonValue& args ) { return Call( a, tool, args ).r; }
+static JsonValue Tool( AgentMcpAdapter& a, const std::string& tool, const std::string& args ) { return Call( a, tool, Parse( args ) ).r; }
+static JsonValue Obj() { return JsonValue::MakeObject(); }
+static JsonValue With( JsonValue o, const char* k, const std::string& v ) { o.set( k, JsonValue::MakeString( v ) ); return o; }
+static std::string Show( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 400 ); }
+static bool Has( const std::string& t, const std::string& s ) { return t.find( s ) != std::string::npos; }
+static bool Lists( const JsonValue& arr, const std::string& name )
+{
+	for( std::size_t i = 0; i < arr.size(); ++i ) if( arr.at( i ).asString() == name ) return true;
+	return false;
+}
+
+static JsonValue Insert( AgentMcpAdapter& a, const std::string& chunk ) { return Tool( a, "insert_chunk", With( Obj(), "chunkText", chunk ) ); }
+
+//! Start a clean-room verb and answer it (light_scene: both steps).
+static JsonValue Run( AgentMcpAdapter& a, const std::string& verb, const JsonValue& args, const std::string& answer )
+{
+	JsonValue r = Tool( a, verb, args );
+	for( int step = 0; step < 3 && r.get( "needsCompletion" ).asBool( false ) && !r.get( "optional" ).asBool( false ); ++step )
+		r = Tool( a, verb, With( With( Obj(), "ticket", r.get( "ticket" ).asString() ), "completion",
+		                         r.get( "step" ).asString() == "sources" ? std::string( "a window on the left\n" ) : answer ) );
+	return r;
+}
+
+static std::string Element( const std::string& p )
+{
+	return "uniformcolor_painter\n{\n\tname " + p + "_pnt\n\tcolor 0.7 0.6 0.2\n}\n"
+		"lambertian_material\n{\n\tname " + p + "_mat\n\treflectance " + p + "_pnt\n}\n"
+		"box_geometry\n{\n\tname " + p + "_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n"
+		"standard_object\n{\n\tname " + p + "_body\n\tgeometry " + p + "_geo\n\tmaterial " + p + "_mat\n\tposition 0 0.4 0\n}\n";
+}
+
+static const char* const kPlan =
+	"{\"elements\":[{\"element\":\"lantern\",\"pieces\":[\"body\",\"handle\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 2; 0 2\"},"
+	"{\"element\":\"stool\",\"pieces\":[\"seat\"],\"construction\":\"primitive\",\"outline\":\"0 0; 2 0; 2 1; 0 1\",\"view\":\"side\"}]}";
+static const char* const kLights =
+	"rect_light\n{\n\tname window_light\n\tcenter -2 1 0\n\tsize 1 1\n\tfacing 1 0 0\n\tcolor 1 1 1\n\texitance 12\n}\n";
+static const char* const kPopulation =
+	"standard_object\n{\n\tname ball_two\n\tgeometry ball\n\tmaterial mat_grey\n\tposition 1.2 0 -0.5\n}\n";
+static const char* const kDome = "uniformcolor_painter\n{\n\tname dome_sky\n\tcolor 0.3 0.4 0.6\n}\n";
+static const char* const kCamera =
+	"pinhole_camera\n{\n\tname cam\n\tlocation 0 1 6\n\tlookat 0 0.2 0\n\tup 0 1 0\n\tfov 35\n}\n";
+
+class TestController : public SceneEditController
+{
+public:
+	explicit TestController( IJobPriv& job ) : SceneEditController( job, 0 ) {}
+protected:
+	void DoOneRenderPass() override
+	{
+		for( int i = 0; i < 3 && !IsCancelRequested(); ++i )
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+	}
+};
+
+struct Rig
+{
+	Job*            job = nullptr;
+	TestController* controller = nullptr;
+	std::string     path;
+	std::vector<std::unique_ptr<AgentMcpAdapter> > harnesses;
+	std::vector<AgentSession*>                     sessions;
+
+	~Rig()
+	{
+		harnesses.clear();
+		if( controller ) { controller->Stop(); delete controller; }
+		if( job ) job->release();
+	}
+	bool Load( const std::string& p, bool live )
+	{
+		path = p;
+		job = new Job();
+		if( !job->LoadAsciiSceneViaCst( p.c_str() ) ) return false;
+		if( live ) { controller = new TestController( *job ); controller->Start(); }
+		return true;
+	}
+	std::unique_ptr<AgentSession> Session( AgentSession::AgentSessionMode mode = AgentSession::AgentSessionMode::Refining )
+	{
+		return AgentSession::WrapJobWithSessionMode( job, mode, AgentAuthority::Owner, std::shared_ptr<AgentImageCache>(), controller );
+	}
+	AgentMcpAdapter& Harness( AgentSession::AgentSessionMode mode = AgentSession::AgentSessionMode::Refining,
+	                          std::shared_ptr<const ICstCommitVeto> veto = std::shared_ptr<const ICstCommitVeto>(),
+	                          AgentAutonomy autonomy = AgentAutonomy::Commit )
+	{
+		std::unique_ptr<AgentSession> s = Session( mode );
+		s->SetDeclaredScenePath( controller ? path : std::string() );
+		if( !controller ) { s = Session( mode ); }
+		if( controller ) s->SetSessionLabel( "harness:claude-code#" + std::to_string( harnesses.size() + 1 ) );
+		if( veto ) s->SetHostCommitVeto( veto );
+		sessions.push_back( s.get() );
+		harnesses.push_back( std::unique_ptr<AgentMcpAdapter>( new AgentMcpAdapter( std::move( s ), autonomy,
+			controller ? McpSessionClass::GuiFull : McpSessionClass::Headless ) ) );
+		return *harnesses.back();
+	}
+	std::string Doc() const { return DocText( job ); }
+};
+
+static bool UserEdit( SceneEditController* c, const char* target, const char* kind, const char* param, const std::string& value )
+{
+	for( int i = 0; i < 400; ++i ) {
+		const SceneEditController::AgentCommitResult r =
+			c->ApplyAgentParamEdit( String( target ), String( kind ), String( param ), String( value.c_str() ), nullptr );
+		if( r.applied ) return true;
+		if( !r.retriable ) return false;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+	}
+	return false;
+}
+
+static bool Undo( SceneEditController* c )
+{
+	for( int i = 0; i < 400; ++i ) { if( c->Undo() ) return true; std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); }
+	return false;
+}
+static bool Redo( SceneEditController* c )
+{
+	for( int i = 0; i < 400; ++i ) { if( c->Redo() ) return true; std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); }
+	return false;
+}
+
+//! The text of the chunk `kind` named `name`, or "".
+static std::string ChunkOf( const std::string& doc, const std::string& kind, const std::string& name )
+{
+	for( std::size_t at = doc.find( kind + "\n{" ); at != std::string::npos; at = doc.find( kind + "\n{", at + 1 ) ) {
+		const std::string body = doc.substr( at, doc.find( "\n}", at ) - at );
+		if( Has( body + "\n", "name " + name + "\n" ) ) return body + "\n";
+	}
+	return std::string();
+}
+
+//////////////////////////////////////////////////////////////////////
+// 1. The whole flow
+//////////////////////////////////////////////////////////////////////
+
+static void TestFlow( const std::string& scene, bool live )
+{
+	const std::string L = live ? "1 window: " : "1 headless: ";
+	std::printf( "=== 1. the whole flow (%s) ===\n", live ? "GuiFull" : "Headless" );
+	Rig rig;
+	Check( rig.Load( scene, live ), L + "(premise) the scene loads" );
+	AgentMcpAdapter& h = rig.Harness();
+	AgentSession* s = rig.sessions[0];
+	const std::string original = rig.Doc();
+
+	// File.
+	const Reply filed = Call( h, "file_build_plan", Parse( kPlan ) );
+	const JsonValue& f = filed.r;
+	Check( f.get( "filed" ).asBool( false ) && f.get( "activeElement" ).asString() == "lantern" && f.get( "phase" ).asString() == "pieces",
+	       L + "filing makes the first element active: " + Show( f ) );
+	Check( f.get( "elements" ).size() == 2 && f.get( "elements" ).at( 0 ).get( "prefix" ).asString() == "lantern_" &&
+	       f.get( "elements" ).at( 0 ).get( "rootObject" ).asString() == "lantern_element_root" &&
+	       f.get( "elements" ).at( 1 ).get( "view" ).asString() == "side" && f.get( "elements" ).at( 1 ).get( "pointCount" ).asNumber() == 4,
+	       L + "the response gives what the caller does not know: prefixes, root objects, what the outlines measured" );
+	Check( f.get( "next" ).size() >= 3 && filed.images == 1, L + "... the calls that follow, and one image of the outlines" );
+	Check( rig.Doc() == original, L + "filing changes nothing in the document" );
+
+	// Build element 1 by hand-off, in the plan's terms.
+	const JsonValue asked = Tool( h, "build_element", std::string( "{\"element\":\"lantern\",\"height\":0.8}" ) );
+	const std::string prompt = asked.get( "prompt" ).asString();
+	Check( asked.get( "needsCompletion" ).asBool( false ) && Has( prompt, "handle" ) && Has( prompt, "0 0; 1 0; 1 2; 0 2" ),
+	       L + "build_element's prompt carries the plan's pieces and outline" );
+	const JsonValue wrong = Tool( h, "build_element", std::string( "{\"element\":\"stool\",\"height\":0.5}" ) );
+	Check( !wrong.get( "ok" ).asBool( true ) && Has( wrong.get( "message" ).asString(), "reopen_element" ),
+	       L + "an element that is not active is not built, and the message names the way: " + Show( wrong ) );
+	const JsonValue b1 = Tool( h, "build_element", With( With( Obj(), "ticket", asked.get( "ticket" ).asString() ), "completion", Element( "lantern" ) ) );
+	Check( b1.get( "ok" ).asBool( false ) && b1.get( "landed" ).size() == 4, L + "the answer lands: " + Show( b1 ) );
+	Check( s->ChunkElement( "lantern_body" ) == "lantern" && Has( ChunkOf( rig.Doc(), "standard_object", "lantern_body" ), "parent lantern_element_root" ),
+	       L + "its chunks are recorded against the element and its object hangs under the root" );
+
+	// Finish: facts and one image.
+	const Reply fin = Call( h, "finish_element", Obj() );
+	Check( fin.r.get( "ok" ).asBool( false ) && fin.r.get( "element" ).asString() == "lantern" && fin.r.get( "nextElement" ).asString() == "stool" &&
+	       Lists( fin.r.get( "chunks" ), "lantern_body" ) && Lists( fin.r.get( "piecesNamed" ), "body" ) && Lists( fin.r.get( "piecesNotNamed" ), "handle" ),
+	       L + "finish_element reports the element and opens the next: " + Show( fin.r ) );
+	Check( fin.r.get( "rendered" ).asBool( false ) && fin.r.get( "isolate" ).asString() == "lantern_body" && fin.images == 1,
+	       L + "... with one image of it alone" );
+	Check( !Has( fin.r.get( "message" ).asString(), "refused" ), L + "... and no talk of refusals" );
+
+	// Element 2 by hand, with ordinary verbs.
+	JsonValue chunks = JsonValue::MakeArray();
+	chunks.push_back( JsonValue::MakeString( "box_geometry\n{\n\tname stool_geo\n\twidth 1\n\theight 0.5\n\tdepth 1\n}\n" ) );
+	chunks.push_back( JsonValue::MakeString( "standard_object\n{\n\tname stool_seat\n\tgeometry stool_geo\n\tmaterial mat_grey\n\tposition 0 0.25 0\n}\n" ) );
+	JsonValue ic = Obj(); ic.set( "chunks", chunks );
+	Check( Tool( h, "insert_chunks", ic ).get( "applied" ).asNumber() == 2 && s->ChunkElement( "stool_seat" ) == "stool" &&
+	       Has( ChunkOf( rig.Doc(), "standard_object", "stool_seat" ), "parent stool_element_root" ),
+	       L + "chunks inserted by hand belong to the active element too" );
+	const JsonValue fin2 = Tool( h, "finish_element", Obj() );
+	Check( fin2.get( "ok" ).asBool( false ) && !fin2.has( "nextElement" ) && fin2.get( "phase" ).asString() == "compose",
+	       L + "after the last element the plan is done: " + Show( fin2 ) );
+	Check( !Tool( h, "finish_element", Obj() ).get( "ok" ).asBool( true ), L + "finishing again does nothing and says so" );
+
+	// Reopen, add, finish.
+	const JsonValue re = Tool( h, "reopen_element", std::string( "{\"element\":\"lantern\"}" ) );
+	Check( re.get( "ok" ).asBool( false ) && re.get( "phase" ).asString() == "pieces" && Lists( re.get( "unfinished" ), "lantern" ) && Lists( re.get( "chunks" ), "lantern_body" ),
+	       L + "reopen_element goes back: " + Show( re ) );
+	Check( Insert( h, "standard_object\n{\n\tname lantern_handle\n\tgeometry lantern_geo\n\tmaterial lantern_mat\n\tposition 0 1 0\n\tscale 0.2 0.2 0.2\n}\n" ).get( "applied" ).asBool( false ) &&
+	       s->ChunkElement( "lantern_handle" ) == "lantern", L + "a chunk added then is the reopened element's" );
+	const JsonValue fin3 = Tool( h, "finish_element", Obj() );
+	Check( Lists( fin3.get( "piecesNamed" ), "handle" ) && fin3.get( "phase" ).asString() == "compose", L + "and finishing it again sees the new piece" );
+	Check( !Tool( h, "reopen_element", std::string( "{\"element\":\"ladder\"}" ) ).get( "ok" ).asBool( true ), L + "an element not in the plan cannot be reopened" );
+
+	// Place.
+	const std::string beforePlace = rig.Doc();
+	const std::size_t activity = live ? rig.controller->ListAgentActivity( 0 ).size() : 0;
+	const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 -0.5\",\"scale\":\"2\",\"orientation\":\"0 90 0\"}" ) );
+	Check( pl.get( "ok" ).asBool( false ) && pl.get( "status" ).asString() == "applied" && pl.get( "root" ).asString() == "lantern_element_root" &&
+	       Lists( pl.get( "objects" ), "lantern_body" ) && Lists( pl.get( "objects" ), "lantern_handle" ), L + "place_element moves the whole element: " + Show( pl ) );
+	const std::string root = ChunkOf( rig.Doc(), "standard_object", "lantern_element_root" );
+	Check( Has( root, "position 1 0 -0.5" ) && Has( root, "scale 2 2 2" ) && Has( root, "orientation 0 90 0" ), L + "by its root object alone: " + root );
+	Check( pl.get( "bbox" ).get( "min" ).size() == 3 && pl.get( "bbox" ).get( "min" ).at( 0 ).asNumber() > 0.5, L + "and reports the box in the world" );
+	{
+		const RISE::Cst::CstHeadVersion v = rig.job->GetCstHeadVersion();
+		Check( pl.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( v.revision ), L + "with the head it left" );
+	}
+	if( live ) {
+		Check( rig.controller->ListAgentActivity( 0 ).size() == activity + 1, L + "one commit, in the activity feed" );
+		Check( Has( rig.controller->UndoLabel().c_str(), "claude-code: place_element" ), L + "labelled (" + std::string( rig.controller->UndoLabel().c_str() ) + ")" );
+		Check( Undo( rig.controller ) && rig.Doc() == beforePlace, L + "one undo takes the placement back" );
+		Check( Redo( rig.controller ) && Has( rig.Doc(), "position 1 0 -0.5" ), L + "and redo puts it back" );
+	}
+	const std::string placed = rig.Doc();
+	Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 -0.5\",\"scale\":\"2\",\"orientation\":\"0 90 0\"}" ) );
+	Check( rig.Doc() == placed, L + "placing it there again changes nothing" );
+	Check( Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"2 0 0\",\"baseHeadVersion\":{\"uuid\":1,\"revision\":1}}" ) ).get( "status" ).asString() == "conflict" &&
+	       rig.Doc() == placed, L + "a stale baseHeadVersion is a conflict" );
+	Check( !Tool( h, "place_element", std::string( "{\"element\":\"ladder\",\"position\":\"0 0 0\"}" ) ).get( "ok" ).asBool( true ), L + "an element not in the plan is not placed" );
+
+	// The first full-frame render after the last element is the render anchor, as in-app.
+	Check( !s->HasRenderAnchor(), L + "(premise) no render has become the anchor" );
+	Tool( h, "render", std::string( "{\"imageMaxEdge\":32}" ) );
+	Check( s->HasRenderAnchor(), L + "the first whole render after the last element becomes the anchor" );
+
+	// The four scene-wide passes, with the plan finished.
+	Check( Run( h, "light_scene", Obj(), kLights ).get( "ok" ).asBool( false ) && Has( rig.Doc(), "name window_light" ), L + "light_scene runs" );
+	Check( Run( h, "populate_scene", Obj(), kPopulation ).get( "ok" ).asBool( false ) && Has( rig.Doc(), "name ball_two" ), L + "populate_scene runs" );
+	Check( Run( h, "environment_scene", Obj(), kDome ).get( "ok" ).asBool( false ) && Has( rig.Doc(), "radiance_map dome_sky" ), L + "environment_scene runs" );
+	Check( Run( h, "frame_scene", Obj(), kCamera ).get( "ok" ).asBool( false ) && Has( rig.Doc(), "0 1 6" ), L + "frame_scene runs" );
+	Check( s->ChunkElement( "ball_two" ).empty() && s->ChunkElement( "window_light" ).empty() && !Has( ChunkOf( rig.Doc(), "standard_object", "ball_two" ), "parent" ),
+	       L + "what they add belongs to no element once every element is finished" );
+	const JsonValue shot = Tool( h, "render", std::string( "{\"isolate\":\"lantern_body\",\"target\":\"lantern\",\"imageMaxEdge\":64}" ) );
+	Check( shot.get( "ok" ).asBool( true ) && shot.has( "target" ) && shot.get( "target" ).get( "element" ).asString() == "lantern",
+	       L + "render{target} compares with the filed outline: " + Show( shot ) );
+
+	// End.
+	const std::string built = rig.Doc();
+	const JsonValue end = Tool( h, "file_build_plan", std::string( "{\"elements\":[]}" ) );
+	Check( end.get( "ended" ).asBool( false ) && !end.get( "filed" ).asBool( true ) && end.get( "phase" ).asString() == "plan" && !s->BuildPlanFiled(),
+	       L + "an empty list ends the plan: " + Show( end ) );
+	Check( rig.Doc() == built, L + "and leaves the scene" );
+	Check( !Tool( h, "file_build_plan", std::string( "{\"elements\":[]}" ) ).get( "ended" ).asBool( true ), L + "ending twice says there was none" );
+	Check( !Tool( h, "finish_element", Obj() ).get( "ok" ).asBool( true ), L + "nothing is left to finish" );
+	Check( Insert( h, "standard_object\n{\n\tname loose\n\tgeometry ball\n\tmaterial mat_grey\n}\n" ).get( "applied" ).asBool( false ) &&
+	       s->ChunkElement( "loose" ).empty() && !Has( ChunkOf( rig.Doc(), "standard_object", "loose" ), "parent" ), L + "a chunk inserted now belongs to no element" );
+	const JsonValue direct = Tool( h, "build_element", std::string( "{\"element\":\"jug\",\"height\":0.3,\"pieces\":[\"body\"]}" ) );
+	Check( direct.get( "needsCompletion" ).asBool( false ), L + "and build_element takes its description in the call again" );
+}
+
+//! The document the staged flow leaves is the one the in-app verbs leave.
+static void TestSameDocumentAsInApp( const std::string& scene )
+{
+	Rig app;
+	app.Load( scene, false );
+	std::unique_ptr<AgentSession> s = app.Session();
+	std::vector<AgentSession::AgentBuildPlanEntry> plan( 1 );
+	plan[0].element = "lantern"; plan[0].pieces.push_back( "body" ); plan[0].construction.push_back( "primitive" ); plan[0].outline = "0 0; 1 0; 1 2; 0 2";
+	s->FileBuildPlan( plan );
+	s->InsertChunk( "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" );
+	s->InsertChunk( "standard_object\n{\n\tname lantern_body\n\tgeometry lantern_geo\n\tmaterial mat_grey\n}\n" );
+	s->FinishElement();
+	s->PlaceElement( "lantern", "1 0 0", "2", "0 45 0" );
+
+	Rig ext;
+	ext.Load( scene, false );
+	AgentMcpAdapter& h = ext.Harness();
+	Tool( h, "file_build_plan", std::string( "{\"elements\":[{\"element\":\"lantern\",\"pieces\":[\"body\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 2; 0 2\"}]}" ) );
+	Insert( h, "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" );
+	Insert( h, "standard_object\n{\n\tname lantern_body\n\tgeometry lantern_geo\n\tmaterial mat_grey\n}\n" );
+	Tool( h, "finish_element", Obj() );
+	Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\",\"scale\":\"2\",\"orientation\":\"0 45 0\"}" ) );
+	Check( ext.Doc() == app.Doc() && Has( ext.Doc(), "position 1 0 0" ), "1 the staged document equals the in-app one" );
+}
+
+//////////////////////////////////////////////////////////////////////
+// 2. Nothing is compelled
+//////////////////////////////////////////////////////////////////////
+
+struct Step { const char* what; std::function<JsonValue( AgentMcpAdapter& )> run; };
+
+//! Every call that a construction refusal intercepts in-app, in an order that
+//! arms each one.  `staged` files a plan first and walks it.
+static std::vector<std::pair<std::string, JsonValue> > Battery( AgentMcpAdapter& a, bool staged, bool armAll )
+{
+	std::vector<std::pair<std::string, JsonValue> > out;
+	const auto note = [&]( const char* what, const JsonValue& r ) { out.push_back( std::make_pair( std::string( what ), r ) ); };
+	const auto patch = [&]( const char* t, const char* p, const char* v ) {
+		return Tool( a, "propose_patch", With( With( With( Obj(), "target", t ), "param", p ), "value", v ) ); };
+	if( !staged ) {
+		note( "geometry with no plan filed", Insert( a, "sphere_geometry\n{\n\tname free_geo\n\tradius 0.2\n}\n" ) );
+		note( "a scaffold with no plan filed", Tool( a, "insert_geometry_scaffold",
+			std::string( "{\"family\":\"blended_vessel\",\"name\":\"vs\",\"size\":0.5,\"detail\":0.3,\"aspect\":1.2}" ) ) );
+		note( "a light", Insert( a, kLights ) );
+		note( "a camera edit", patch( "cam", "fov", "41" ) );
+		note( "a render", Tool( a, "render", std::string( "{\"quality\":\"draft\"}" ) ) );
+		note( "removing an object", Tool( a, "remove_chunk", std::string( "{\"target\":\"ball_obj\"}" ) ) );
+		return out;
+	}
+	Tool( a, "file_build_plan", std::string( kPlan ) );
+	note( "the first geometry by hand, though a clean room is available", Insert( a, "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" ) );
+	if( armAll ) for( int i = 0; i < 3; ++i ) Insert( a, "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" );
+	Tool( a, "finish_element", Obj() );
+	note( "editing another element's chunk", patch( "lantern_geo", "width", "0.5" ) );
+	note( "removing another element's chunk", Tool( a, "remove_chunk", std::string( "{\"target\":\"lantern_geo\"}" ) ) );
+	Insert( a, "box_geometry\n{\n\tname stool_geo\n\twidth 1\n\theight 0.5\n\tdepth 1\n}\n" );
+	Insert( a, "standard_object\n{\n\tname stool_seat\n\tgeometry stool_geo\n\tmaterial mat_grey\n}\n" );
+	Tool( a, "finish_element", Obj() );
+	note( "new geometry after the last element", Insert( a, "sphere_geometry\n{\n\tname late_geo\n\tradius 0.2\n}\n" ) );
+	note( "a light by hand before light_scene", Insert( a, kLights ) );
+	note( "a camera edit before frame_scene", patch( "cam", "fov", "41" ) );
+	note( "a camera by hand before frame_scene", Insert( a, "pinhole_camera\n{\n\tname second\n\tlocation 0 1 6\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 35\n}\n" ) );
+	note( "a render before populate_scene", Tool( a, "render", std::string( "{\"quality\":\"draft\"}" ) ) );
+	note( "frame_scene before populate_scene", Tool( a, "frame_scene", Obj() ) );
+	note( "removing a finished element's object", Tool( a, "remove_chunk", std::string( "{\"target\":\"stool_seat\"}" ) ) );
+	return out;
+}
+
+static bool Worked( const JsonValue& r )
+{
+	if( r.has( "error" ) ) return false;
+	if( r.has( "needsCompletion" ) ) return true;
+	if( r.has( "applied" ) ) return r.get( "applied" ).isBool() ? r.get( "applied" ).asBool( false ) : r.get( "applied" ).asNumber() > 0;
+	return r.get( "ok" ).asBool( true );
+}
+
+static void TestNothingCompelled( const std::string& scene )
+{
+	std::printf( "=== 2. nothing is compelled ===\n" );
+	for( const bool live : { false, true } )
+	for( const bool staged : { false, true } )
+	for( const bool building : { false, true } )
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness( building ? AgentSession::AgentSessionMode::Building : AgentSession::AgentSessionMode::Refining );
+		// A completer makes the clean-room refusals eligible; no external session has
+		// one, which must not be the only thing standing between it and a refusal.
+		AgentSession::AgentTextCompleter c;
+		c.supported = true; c.providerName = "mock"; c.modelId = "m";
+		c.complete = []( const std::string& ) { return AgentSession::AgentTextCompletionOutcome(); };
+		rig.sessions[0]->SetTextCompleter( c );
+		const std::string L = std::string( "2 " ) + ( live ? "GuiFull" : "Headless" ) + ( staged ? ", with a plan" : ", without a plan" ) +
+			( building ? ", session unpinned: " : ": " );
+		for( const auto& r : Battery( h, staged, false ) ) {
+			Check( Worked( r.second ), L + r.first + " goes through: " + Show( r.second ) );
+			Check( !Has( JsonSerialize( r.second ), "stops intercepting" ) && !Has( JsonSerialize( r.second ), "stopped intercepting" ), L + r.first + " spends no refusal" );
+		}
+		const AgentSession* s = rig.sessions[0];
+		Check( s->BuildPlanGateRefusalCount() == 0 && s->BuildPhaseRefusalCount() == 0 && !s->BuildPlanGateGaveUp() && !s->BuildPhaseGaveUp(),
+		       L + "no gate counted anything" );
+	}
+	// The control: the same calls in-app, in a session that is building, are
+	// refused -- so the battery does reach the gates.
+	std::size_t refused = 0;
+	for( const bool staged : { false, true } )
+	{
+		Rig rig;
+		rig.Load( scene, false );
+		std::unique_ptr<AgentSession> s = rig.Session( AgentSession::AgentSessionMode::Building );
+		AgentSession::AgentTextCompleter c;
+		c.supported = true; c.providerName = "mock"; c.modelId = "m";
+		c.complete = []( const std::string& ) { return AgentSession::AgentTextCompletionOutcome(); };
+		s->SetTextCompleter( c );
+		AgentMcpAdapter a( std::move( s ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+		for( const auto& r : Battery( a, staged, false ) ) if( !Worked( r.second ) ) ++refused;
+	}
+	Check( refused >= 4, "2 (control) in-app, a building session is refused in this battery (" + std::to_string( refused ) + " times)" );
+}
+
+//////////////////////////////////////////////////////////////////////
+// 3. The life of a plan
+//////////////////////////////////////////////////////////////////////
+
+static void TestLifecycle( const std::string& scene )
+{
+	std::printf( "=== 3. the life of a plan ===\n" );
+	// Filing again, finishing, reopening and ending retire open tickets.
+	{
+		const char* const kChange[] = { "file_build_plan", "finish_element", "reopen_element", "ending" };
+		for( const char* change : kChange )
+		for( const char* verb : { "build_element", "environment_scene" } )
+		{
+			const std::string L = std::string( "3 " ) + change + " with a " + verb + " ticket open: ";
+			Rig rig;
+			rig.Load( scene, false );
+			AgentMcpAdapter& h = rig.Harness();
+			Tool( h, "file_build_plan", std::string( kPlan ) );
+			const JsonValue ask = Tool( h, verb, std::string( verb ) == "build_element" ? Parse( "{\"element\":\"lantern\",\"height\":1}" ) : Obj() );
+			const std::string change1 = change;
+			if( change1 == "file_build_plan" ) Tool( h, "file_build_plan", std::string( kPlan ) );
+			else if( change1 == "finish_element" ) Tool( h, "finish_element", Obj() );
+			else if( change1 == "reopen_element" ) Tool( h, "reopen_element", std::string( "{\"element\":\"stool\"}" ) );
+			else Tool( h, "file_build_plan", std::string( "{\"elements\":[]}" ) );
+			const std::string before = rig.Doc();
+			const JsonValue r = Tool( h, verb, With( With( Obj(), "ticket", ask.get( "ticket" ).asString() ), "completion",
+			                                         std::string( verb ) == "build_element" ? Element( "lantern" ) : std::string( kDome ) ) );
+			Check( ask.get( "needsCompletion" ).asBool( false ) && r.get( "refusal" ).asString() == "plan_changed" && rig.Doc() == before,
+			       L + "its answer would go to the wrong element, so it is refused: " + Show( r ) );
+		}
+		// Reopening the element that is already active changes nothing, so a ticket stands.
+		Rig rig;
+		rig.Load( scene, false );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		const JsonValue ask = Tool( h, "build_element", std::string( "{\"element\":\"lantern\",\"height\":1}" ) );
+		Tool( h, "reopen_element", std::string( "{\"element\":\"lantern\"}" ) );
+		Check( Tool( h, "build_element", With( With( Obj(), "ticket", ask.get( "ticket" ).asString() ), "completion", Element( "lantern" ) ) ).get( "ok" ).asBool( false ),
+		       "3 reopening the active element keeps its ticket" );
+	}
+	// Filing again replaces; a bad filing changes nothing.
+	{
+		Rig rig;
+		rig.Load( scene, false );
+		AgentMcpAdapter& h = rig.Harness();
+		AgentSession* s = rig.sessions[0];
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" );
+		Tool( h, "finish_element", Obj() );
+		const JsonValue bad = Tool( h, "file_build_plan", std::string( "{\"elements\":[{\"element\":\"x\",\"pieces\":[\"a\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 1\"}]}" ) );
+		Check( bad.has( "error" ) && s->ActiveElement() == "stool" && s->ChunkElement( "lantern_geo" ) == "lantern", "3 a filing that is refused leaves the plan as it was" );
+		const std::string doc = rig.Doc();
+		const JsonValue again = Tool( h, "file_build_plan", std::string( "{\"elements\":[{\"element\":\"crate\",\"pieces\":[\"a\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 1\"}]}" ) );
+		Check( again.get( "replacedPreviousPlan" ).asBool( false ) && s->ActiveElement() == "crate" && s->BuildPlan().size() == 1 &&
+		       s->ChunkElement( "lantern_geo" ).empty() && rig.Doc() == doc, "3 filing again replaces the plan and its records, not the scene" );
+	}
+	// The user's undo, redo and removals.
+	{
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness();
+		AgentSession* s = rig.sessions[0];
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Check( Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) ).get( "ok" ).asBool( false ), "3 (premise) the lantern is built" );
+		Check( Insert( h, "standard_object\n{\n\tname lantern_handle\n\tgeometry lantern_geo\n\tmaterial lantern_mat\n\tposition 0 1 0\n}\n" ).get( "applied" ).asBool( false ), "3 (premise) and a handle" );
+		const std::string full = rig.Doc();
+		Check( Undo( rig.controller ) && !Has( rig.Doc(), "lantern_handle" ), "3 (premise) the user undoes the handle" );
+		const JsonValue fin = Tool( h, "finish_element", Obj() );
+		Check( fin.get( "ok" ).asBool( false ) && !Lists( fin.get( "chunks" ), "lantern_handle" ) && Lists( fin.get( "missingChunks" ), "lantern_handle" ) &&
+		       Lists( fin.get( "chunks" ), "lantern_body" ) && Lists( fin.get( "piecesNotNamed" ), "handle" ),
+		       "3 an undone chunk is not reported as the element's, and is named: " + Show( fin ) );
+		Check( s->ActiveElement() == "stool", "3 an undo leaves the plan and its active element alone" );
+		Check( Redo( rig.controller ) && rig.Doc() == full, "3 (premise) the user redoes it" );
+		const JsonValue re = Tool( h, "reopen_element", std::string( "{\"element\":\"lantern\"}" ) );
+		Check( Lists( re.get( "chunks" ), "lantern_handle" ) && !re.has( "missingChunks" ), "3 after a redo it counts again: " + Show( re ) );
+		const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) );
+		Check( pl.get( "ok" ).asBool( false ) && Lists( pl.get( "objects" ), "lantern_handle" ), "3 and is placed with the element" );
+		// The user moves the root, then the harness places it: absolute, and guarded when asked.
+		const JsonValue head = pl.get( "headVersion" );
+		Check( UserEdit( rig.controller, "lantern_element_root", "standard_object", "position", "9 9 9" ), "3 (premise) the user moves the root" );
+		JsonValue guarded = Parse( "{\"element\":\"lantern\",\"position\":\"2 0 0\"}" );
+		guarded.set( "baseHeadVersion", head );
+		Check( Tool( h, "place_element", guarded ).get( "status" ).asString() == "conflict" && Has( rig.Doc(), "position 9 9 9" ),
+		       "3 a placement guarded by the head it knew does not overwrite the user's move" );
+		Check( Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"2 0 0\"}" ) ).get( "ok" ).asBool( false ) && !Has( rig.Doc(), "position 9 9 9" ),
+		       "3 an unguarded one is absolute" );
+		// The user deletes the whole element.
+		JsonValue rm = Obj(), names = JsonValue::MakeArray();
+		for( const char* n : { "lantern_handle", "lantern_body", "lantern_element_root" } ) names.push_back( JsonValue::MakeString( n ) );
+		rm.set( "targets", names );
+		std::unique_ptr<AgentSession> user = rig.Session();
+		std::vector<std::string> gone; gone.push_back( "lantern_handle" ); gone.push_back( "lantern_body" ); gone.push_back( "lantern_element_root" );
+		Check( user->RemoveChunks( gone ).applied, "3 (premise) someone removes the element's objects" );
+		const JsonValue none = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"0 0 0\"}" ) );
+		Check( !none.get( "ok" ).asBool( true ) && Has( none.get( "message" ).asString(), "root" ), "3 an element whose root is gone is not placed, and the message says why: " + Show( none ) );
+		const JsonValue empty = Tool( h, "finish_element", Obj() );
+		Check( empty.get( "ok" ).asBool( false ) && !empty.get( "rendered" ).asBool( true ) && empty.get( "missingChunks" ).size() == 3, "3 finishing it still works: " + Show( empty ) );
+	}
+	// revert_to_revision.
+	{
+		Rig rig;
+		rig.Load( scene, false );
+		AgentMcpAdapter& h = rig.Harness();
+		AgentSession* s = rig.sessions[0];
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n" );
+		const double with = static_cast<double>( rig.job->GetCstHeadVersion().revision );
+		Tool( h, "revert_to_revision", std::string( "{\"revision\":1}" ) );
+		Check( !Has( rig.Doc(), "lantern_geo" ) && s->ActiveElement() == "lantern" && s->BuildPlanFiled(), "3 revert_to_revision takes the chunk out and leaves the plan" );
+		Tool( h, "revert_to_revision", std::string( "{\"revision\":" ) + std::to_string( static_cast<int>( with ) ) + "}" );
+		Check( Has( rig.Doc(), "lantern_geo" ) && s->ChunkElement( "lantern_geo" ) == "lantern", "3 reverting the revert brings its record back" );
+		Tool( h, "revert_to_revision", std::string( "{\"revision\":1}" ) );
+		Tool( h, "file_build_plan", std::string( "{\"elements\":[{\"element\":\"crate\",\"pieces\":[\"a\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 1\"}]}" ) );
+		Tool( h, "revert_to_revision", std::string( "{\"revision\":" ) + std::to_string( static_cast<int>( with ) ) + "}" );
+		Check( Has( rig.Doc(), "lantern_geo" ) && s->ChunkElement( "lantern_geo" ).empty(), "3 a record of a plan that was replaced does not come back with the chunk" );
+	}
+	// new_scene: a fresh session, so no plan, and it says so.
+	{
+		const std::string dir = ScratchDir() + "/proj";
+		std::filesystem::create_directories( dir );
+		const std::string path = dir + "/start.RISEscene";
+		{ std::ofstream f( path.c_str(), std::ios::binary ); f << kSceneText; }
+		std::unique_ptr<AgentSession> s = AgentSession::LoadFromFile( path, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+		AgentMcpAdapter h( std::move( s ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		const JsonValue ask = Tool( h, "build_element", std::string( "{\"element\":\"lantern\",\"height\":1}" ) );
+		const JsonValue ns = Tool( h, "new_scene", std::string( "{\"path\":\"other.RISEscene\",\"discardUnsaved\":true}" ) );
+		Check( ns.get( "ok" ).asBool( false ) && Has( ns.get( "message" ).asString(), "build plan was dropped" ), "3 new_scene drops the plan and says so: " + Show( ns ) );
+		Check( !Tool( h, "finish_element", Obj() ).get( "ok" ).asBool( true ), "3 there is no plan in the new scene" );
+		Check( Tool( h, "build_element", With( With( Obj(), "ticket", ask.get( "ticket" ).asString() ), "completion", Element( "lantern" ) ) ).get( "refusal" ).asString() == "unknown_ticket",
+		       "3 nor the old ticket" );
+		// Still an external session: no plan is demanded over the empty starter.
+		Check( Insert( h, "sphere_geometry\n{\n\tname first\n\tradius 0.2\n}\n" ).get( "applied" ).asBool( false ), "3 and geometry goes in without one" );
+		const JsonValue none = Tool( h, "file_build_plan", std::string( "{\"elements\":[]}" ) );
+		Check( !none.has( "error" ) && !none.get( "ended" ).asBool( true ), "3 and the verbs keep their external form: " + Show( none ) );
+	}
+}
+
+//! What ends a session in the window ends its plan: a scene switch, a change of
+//! access, a revoke.  Through the product's endpoint.
+static void TestWindowEndsPlans( const std::string& scene )
+{
+	const auto run = [&]( const char* how, const std::function<void( AgentHarnessEndpoint&, const AgentHarnessEndpoint::SceneSnapshot& )>& act ) {
+		const std::string L = std::string( "3 " ) + how + ": ";
+		Rig rig;
+		rig.Load( scene, true );
+		AgentHarnessEndpoint ep;
+		AgentHarnessEndpoint::SceneSnapshot snap;
+		snap.job = rig.job; snap.controller = rig.controller; snap.scenePath = rig.path;
+		ep.AttachScene( snap );
+		AgentHarnessEndpoint::StartOptions opt;
+		opt.recordDir = ScratchDir() + "/rec";
+		std::filesystem::create_directories( opt.recordDir );
+		std::filesystem::permissions( opt.recordDir, std::filesystem::perms::owner_all );
+		std::string error;
+		Check( ep.Start( HarnessAccess::Full, opt, error ), L + "(premise) the endpoint starts: " + error );
+		std::unique_ptr<AgentMcpAdapter> a = ep.CreateAdapter( "client" );
+		Tool( *a, "file_build_plan", std::string( kPlan ) );
+		const JsonValue ask = Tool( *a, "build_element", std::string( "{\"element\":\"lantern\",\"height\":1}" ) );
+		Insert( *a, Element( "lantern" ).substr( 0, Element( "lantern" ).find( "lambertian_material" ) ) );
+		const std::string before = rig.Doc();
+		act( ep, snap );
+		// The old session, if a call was already in flight: its latch ends every commit.
+		const JsonValue pl = Tool( *a, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) );
+		const JsonValue ob = Insert( *a, "standard_object\n{\n\tname lantern_body\n\tgeometry ball\n\tmaterial mat_grey\n}\n" );
+		( void )ask;
+		if( std::string( how ) != "a scene switch" )
+			Check( !pl.get( "ok" ).asBool( true ) && !ob.get( "applied" ).asBool( true ) && rig.Doc() == before, L + "the old session commits nothing more, the element's root included: " + Show( ob ) );
+		a.reset();
+		// A client that connects again starts without a plan.
+		if( ep.IsRunning() ) {
+			std::unique_ptr<AgentMcpAdapter> b = ep.CreateAdapter( "client" );
+			const JsonValue fin = Tool( *b, "finish_element", Obj() );
+			Check( !fin.get( "ok" ).asBool( false ), L + "the session that follows has no plan: " + Show( fin ) );
+		}
+		ep.Stop();
+	};
+	run( "a scene switch", []( AgentHarnessEndpoint& ep, const AgentHarnessEndpoint::SceneSnapshot& s ) { ep.AttachScene( s ); } );
+	run( "a change of access", []( AgentHarnessEndpoint& ep, const AgentHarnessEndpoint::SceneSnapshot& ) { ep.SetAccess( HarnessAccess::Review ); } );
+	run( "a revoke", []( AgentHarnessEndpoint& ep, const AgentHarnessEndpoint::SceneSnapshot& ) { ep.Stop(); } );
+
+	// A revoke that lands while place_element is preparing its commit.
+	{
+		std::shared_ptr<HarnessRevocationLatch> latch = std::make_shared<HarnessRevocationLatch>();
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness( AgentSession::AgentSessionMode::Refining, latch );
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		const std::string before = rig.Doc();
+		rig.sessions[0]->ForTest_SetAfterDeferHook( [latch]( std::size_t ) { latch->Revoke(); } );
+		const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) );
+		rig.sessions[0]->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		Check( !pl.get( "ok" ).asBool( true ) && rig.Doc() == before && Has( pl.get( "message" ).asString(), "did nothing" ) &&
+		       Has( pl.get( "message" ).asString(), "revoked" ), "3 a revoke racing a placement wins, and the message says so: " + Show( pl ) );
+		const Reply fin = Call( h, "finish_element", Obj() );
+		Check( fin.r.get( "ok" ).asBool( false ) && rig.Doc() == before, "3 and finishing changes no document" );
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 4. Two clients
+//////////////////////////////////////////////////////////////////////
+
+static void TestTwoSessions( const std::string& scene )
+{
+	std::printf( "=== 4. two clients, two plans ===\n" );
+	Rig rig;
+	rig.Load( scene, true );
+	AgentMcpAdapter& a = rig.Harness();
+	AgentMcpAdapter& b = rig.Harness();
+	AgentSession* sa = rig.sessions[0];
+	AgentSession* sb = rig.sessions[1];
+	Tool( a, "file_build_plan", std::string( kPlan ) );
+	Check( !sb->BuildPlanFiled() && !Tool( b, "finish_element", Obj() ).get( "ok" ).asBool( true ), "4 one client's plan is not the other's" );
+	Check( Insert( b, "standard_object\n{\n\tname theirs\n\tgeometry ball\n\tmaterial mat_grey\n\tposition 3 0 0\n}\n" ).get( "applied" ).asBool( false ) &&
+	       !Has( ChunkOf( rig.Doc(), "standard_object", "theirs" ), "parent" ) && sa->ChunkElement( "theirs" ).empty(),
+	       "4 what the other client inserts joins no element of the first" );
+	Tool( b, "file_build_plan", std::string( "{\"elements\":[{\"element\":\"crate\",\"pieces\":[\"a\"],\"construction\":[\"primitive\"],\"outline\":\"0 0; 1 0; 1 1\"}]}" ) );
+	Check( sa->ActiveElement() == "lantern" && sb->ActiveElement() == "crate", "4 each has its own active element" );
+	Check( Run( a, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) ).get( "ok" ).asBool( false ) &&
+	       Run( b, "build_element", Parse( "{\"element\":\"crate\",\"height\":0.8}" ), Element( "crate" ) ).get( "ok" ).asBool( false ), "4 both build" );
+	Check( sa->ElementChunks( "crate" ).empty() && sb->ElementChunks( "lantern" ).empty() && sa->ElementChunks( "lantern" ).size() == 5 && sb->ElementChunks( "crate" ).size() == 5,
+	       "4 and each records only its own" );
+	Check( !Tool( b, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) ).get( "ok" ).asBool( true ), "4 neither places the other's element" );
+	Tool( b, "file_build_plan", std::string( "{\"elements\":[]}" ) );
+	Check( sa->BuildPlanFiled() && Tool( a, "finish_element", Obj() ).get( "ok" ).asBool( false ), "4 ending one leaves the other" );
+}
+
+//////////////////////////////////////////////////////////////////////
+// 5. The window, at the worst moment
+//////////////////////////////////////////////////////////////////////
+
+static void TestWindowRaces( const std::string& scene )
+{
+	std::printf( "=== 5. the window commits or is busy ===\n" );
+	// finish_element walks a copy while the window frees the original (ASan: a
+	// raw walk is a use-after-free).
+	{
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		int walks = 0;
+		SceneEditController* c = rig.controller;
+		rig.sessions[0]->ForTest_SetAfterHeadCopy( [&walks, c]() { ++walks; UserEdit( c, "lamp", "omni_light", "power", std::to_string( 50 + walks ) ); } );
+		const Reply fin = Call( h, "finish_element", Obj() );
+		const JsonValue re = Tool( h, "reopen_element", std::string( "{\"element\":\"lantern\"}" ) );
+		rig.sessions[0]->ForTest_SetAfterHeadCopy( std::function<void()>() );
+		Check( fin.r.get( "ok" ).asBool( false ) && fin.images == 1 && walks >= 2 && Lists( re.get( "chunks" ), "lantern_body" ),
+		       "5 finish_element and reopen_element read copies of the document (" + std::to_string( walks ) + ")" );
+	}
+	// A co-edit between place_element's look and its commit.
+	{
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		SceneEditController* c = rig.controller;
+		int edits = 0;
+		rig.sessions[0]->ForTest_SetAfterDeferHook( [c, &edits]( std::size_t ) {
+			if( edits++ == 0 ) UserEdit( c, "lantern_element_root", "standard_object", "position", "7 0 0" ); } );
+		const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) );
+		rig.sessions[0]->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		Check( edits >= 1 && pl.get( "status" ).asString() == "conflict" && !pl.get( "ok" ).asBool( true ) && Has( rig.Doc(), "position 7 0 0" ),
+		       "5 an edit that lands while a placement is prepared is kept, and the placement says conflict: " + Show( pl ) );
+		Check( pl.get( "headVersion" ).get( "revision" ).asNumber() < static_cast<double>( rig.job->GetCstHeadVersion().revision ),
+		       "5 the version it reports is not the one that holds the edit" );
+		Check( Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) ).get( "ok" ).asBool( false ), "5 calling again places it" );
+	}
+	// An edit open in the window.
+	{
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		Check( rig.controller->BeginTransaction(), "5 (premise) the user opens an edit" );
+		const std::string before = rig.Doc();
+		const JsonValue fin = Tool( h, "finish_element", Obj() );
+		Check( !fin.get( "ok" ).asBool( true ) && fin.get( "retriable" ).asBool( false ) && rig.sessions[0]->ActiveElement() == "lantern",
+		       "5 finish_element during an open edit changes nothing and can be retried: " + Show( fin ) );
+		const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) );
+		Check( !pl.get( "ok" ).asBool( true ) && pl.get( "retriable" ).asBool( false ) && rig.Doc() == before, "5 so does place_element: " + Show( pl ) );
+		rig.controller->EndTransaction();
+		Check( Tool( h, "finish_element", Obj() ).get( "ok" ).asBool( false ) &&
+		       Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"1 0 0\"}" ) ).get( "ok" ).asBool( false ), "5 both work once it closes" );
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 6. Bounds
+//////////////////////////////////////////////////////////////////////
+
+static bool ValidUtf8( const std::string& t )
+{
+	for( std::size_t i = 0; i < t.size(); ) {
+		const unsigned char c = static_cast<unsigned char>( t[i] );
+		const std::size_t len = c < 0x80 ? 1 : ( c >= 0xC2 && c < 0xE0 ) ? 2 : ( c >= 0xE0 && c < 0xF0 ) ? 3 : ( c >= 0xF0 && c < 0xF5 ) ? 4 : 0;
+		if( len == 0 || i + len > t.size() ) return false;
+		for( std::size_t k = 1; k < len; ++k ) if( ( static_cast<unsigned char>( t[i + k] ) & 0xC0 ) != 0x80 ) return false;
+		i += len;
+	}
+	return true;
+}
+
+static JsonValue Entry( const std::string& name, const std::vector<std::string>& pieces, const std::string& outline = "0 0; 1 0; 1 2; 0 2" )
+{
+	JsonValue e = With( With( Obj(), "element", name ), "outline", outline );
+	JsonValue p = JsonValue::MakeArray(), c = JsonValue::MakeArray();
+	for( const std::string& s : pieces ) p.push_back( JsonValue::MakeString( s ) );
+	c.push_back( JsonValue::MakeString( "primitive" ) );
+	e.set( "pieces", p );
+	e.set( "construction", c );
+	return e;
+}
+
+static JsonValue Plan( const std::vector<JsonValue>& entries )
+{
+	JsonValue a = JsonValue::MakeArray(), o = Obj();
+	for( const JsonValue& e : entries ) a.push_back( e );
+	o.set( "elements", a );
+	return o;
+}
+
+static void TestBounds( const std::string& scene )
+{
+	std::printf( "=== 6. bounds ===\n" );
+	const std::size_t kCap = 40960;   // the external line cap (36 KB budget + envelope), as AgentReadValidateTest asserts
+	Rig rig;
+	rig.Load( scene, false );
+	AgentMcpAdapter& h = rig.Harness();
+	AgentSession* s = rig.sessions[0];
+	const auto refused = [&]( const JsonValue& plan, const std::string& want, const std::string& what ) {
+		const JsonValue r = Tool( h, "file_build_plan", plan );
+		Check( r.has( "error" ) && Has( r.get( "error" ).asString(), want ) && !s->BuildPlanFiled(), "6 " + what + " is refused: " + Show( r ) );
+	};
+	const std::vector<std::string> one( 1, "a" );
+	refused( Obj(), "0 0; 1 0; 1 2; 0 2", "no `elements` (and the error gives the outline grammar with an example)" );
+	refused( Plan( { Entry( "x", one, "0 0; 1 1" ) } ), "polygon", "a two-point outline (likewise)" );
+	refused( Plan( { Entry( "x", one, "0 0; banana; 1 1" ) } ), "e.g.", "an outline that is not numbers (likewise)" );
+	refused( Plan( { Entry( std::string( 129, 'n' ), one ) } ), "at most 128", "a long element name" );
+	refused( Plan( { Entry( "x", std::vector<std::string>( 1, std::string( 257, 'p' ) ) ) } ), "at most 256", "a long piece name" );
+	refused( Plan( { Entry( "x", std::vector<std::string>( 33, "p" ) ) } ), "at most 32", "too many pieces" );
+	refused( Plan( { Entry( "x", one, "0 0; 1 0; 1 " + std::string( 17000, '1' ) ) } ), "outline", "an outline of 17 KB" );
+	refused( Plan( { With( Entry( "x", one ), "note", std::string( 2001, 'n' ) ) } ), "at most 2000", "a long note" );
+	refused( Plan( std::vector<JsonValue>( 65, Entry( "x", one ) ) ), "at most 64", "too many elements" );
+	refused( Plan( { Entry( "Lamp", one ), Entry( "lamp!", one ) } ), "prefix", "two names with one prefix" );
+	refused( Plan( { Entry( "x", std::vector<std::string>( 1, "caf\xC3" ) ) } ), "UTF-8", "text that is not UTF-8" );
+	{
+		std::vector<JsonValue> big;
+		for( int i = 0; i < 64; ++i ) big.push_back( Entry( "e" + std::to_string( i ), std::vector<std::string>( 32, std::string( 200, 'p' ) ) ) );
+		refused( Plan( big ), "at most 262144", "a plan of 400 KB" );
+	}
+	// The largest plan that is accepted: names as long as allowed, dense in what
+	// JSON escapes and in multi-byte characters.
+	std::vector<JsonValue> entries;
+	for( int i = 0; i < 64; ++i ) {
+		std::string name = "e" + std::to_string( i );
+		while( name.size() + 4 <= 128 ) name += ( name.size() % 2 ) ? "\xE2\x98\x83" : "\"";
+		entries.push_back( With( Entry( name, std::vector<std::string>( 10, "\xE2\x98\x83\"\\ piece" ) ), "note", "\xE2\x98\x83" ) );
+	}
+	const Reply big = Call( h, "file_build_plan", Plan( entries ) );
+	Check( big.r.get( "filed" ).asBool( false ) && s->BuildPlan().size() == 64, "6 a plan at the limits is filed: " + Show( big.r ) );
+	Check( big.textBytes <= kCap && ValidUtf8( big.line ) && big.images == 1, "6 its response fits (" + std::to_string( big.textBytes ) + " bytes), is UTF-8 and carries one image" );
+	Check( big.r.get( "elements" ).size() + static_cast<std::size_t>( big.r.get( "elementsOmitted" ).asNumber() ) == 64 && big.r.get( "elementCount" ).asNumber() == 64,
+	       "6 nothing is left out without a count (" + std::to_string( big.r.get( "elements" ).size() ) + " listed)" );
+	const Reply missing = Call( h, "reopen_element", With( Obj(), "element", "nobody" ) );
+	Check( !missing.r.get( "ok" ).asBool( true ) && missing.textBytes <= kCap && ValidUtf8( missing.line ), "6 a list of 64 long names fits (" + std::to_string( missing.textBytes ) + ")" );
+
+	// An element with hundreds of chunks with long names.
+	Tool( h, "file_build_plan", Plan( { Entry( "many", one ) } ) );
+	JsonValue chunks = JsonValue::MakeArray();
+	for( int i = 0; i < 400; ++i )
+		chunks.push_back( JsonValue::MakeString( "uniformcolor_painter\n{\n\tname many_" + std::to_string( i ) + std::string( 160, 'x' ) + "\n\tcolor 0.5 0.5 0.5\n}\n" ) );
+	JsonValue ic = Obj(); ic.set( "chunks", chunks );
+	Check( Tool( h, "insert_chunks", ic ).get( "applied" ).asNumber() == 400, "6 (premise) 400 chunks land" );
+	const Reply fin = Call( h, "finish_element", Obj() );
+	Check( fin.r.get( "ok" ).asBool( false ) && fin.textBytes <= kCap &&
+	       fin.r.get( "chunks" ).size() + static_cast<std::size_t>( fin.r.get( "chunksOmitted" ).asNumber() ) == 400,
+	       "6 finish_element's report fits too, and counts what it leaves out (" + std::to_string( fin.textBytes ) + " bytes, " + std::to_string( fin.r.get( "chunks" ).size() ) + " listed)" );
+	const Reply re = Call( h, "reopen_element", With( Obj(), "element", "many" ) );
+	Check( re.r.get( "ok" ).asBool( false ) && re.textBytes <= kCap, "6 and reopen_element's (" + std::to_string( re.textBytes ) + ")" );
+}
+
+//////////////////////////////////////////////////////////////////////
+// 7. Visibility
+//////////////////////////////////////////////////////////////////////
+
+static void TestVisibility( const std::string& scene )
+{
+	std::printf( "=== 7. visibility ===\n" );
+	struct Row { const char* label; McpSessionClass cls; AgentAutonomy autonomy; bool listed; };
+	const Row rows[] = {
+		{ "Headless/Commit", McpSessionClass::Headless, AgentAutonomy::Commit, true },
+		{ "Headless/Read", McpSessionClass::Headless, AgentAutonomy::Read, true },
+		{ "Headless/Propose", McpSessionClass::Headless, AgentAutonomy::Propose, false },
+		{ "GuiFull/Commit", McpSessionClass::GuiFull, AgentAutonomy::Commit, true },
+		{ "GuiFull/Propose", McpSessionClass::GuiFull, AgentAutonomy::Propose, false },
+		{ "GuiReview/Propose", McpSessionClass::GuiReview, AgentAutonomy::Propose, false } };
+	for( const Row& row : rows )
+	{
+		AgentMcpAdapter a( AgentSession::LoadFromFile( scene, AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining ), row.autonomy, row.cls );
+		JsonValue env; std::string err;
+		JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), env, err );
+		const JsonValue& tools = env.get( "result" ).get( "tools" );
+		std::set<std::string> listed;
+		bool target = false, note = false, compulsion = false;
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string name = tools.at( i ).get( "name" ).asString(), text = JsonSerialize( tools.at( i ) );
+			listed.insert( name );
+			if( name == "render" ) target = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "target" );
+			if( name == "place_element" ) note = Has( tools.at( i ).get( "description" ).asString(), "[REFUSED: read-only session]" );
+			if( name == "file_build_plan" || name == "finish_element" || name == "reopen_element" || name == "place_element" )
+				compulsion = compulsion || Has( text, "geometry is refused" ) || Has( text, "element is refused" ) || Has( text, "up to 3 times" );
+		}
+		const std::string L = std::string( "7 " ) + row.label + ": ";
+		for( const char* v : { "file_build_plan", "finish_element", "reopen_element", "place_element" } ) {
+			Check( ( listed.count( v ) == 1 ) == row.listed, L + v + ( row.listed ? " is listed" : " is hidden" ) );
+			const bool unroutable = Has( Tool( a, v, Obj() ).get( "error" ).asString(), "-32601" );
+			Check( unroutable == !row.listed, L + v + " is routable exactly when listed" );
+		}
+		Check( target == row.listed, L + "render's `target` goes with the plan that gives it meaning" );
+		Check( note == ( row.listed && row.autonomy == AgentAutonomy::Read ), L + "place_element carries the read-only note only under Read" );
+		Check( !compulsion, L + "no text speaks of refusals that never happen" );
+		if( row.autonomy == AgentAutonomy::Read ) {
+			Check( Tool( a, "file_build_plan", std::string( kPlan ) ).get( "filed" ).asBool( false ) && Tool( a, "finish_element", Obj() ).get( "ok" ).asBool( false ),
+			       L + "a plan may be filed and walked (it changes no document), as in-app under Read" );
+			Check( Tool( a, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"0 0 0\"}" ) ).has( "error" ), L + "place_element is refused" );
+		}
+	}
+}
+
+int main()
+{
+	std::printf( "=== AgentStagedBuildTest ===\n" );
+	const std::string scene = WriteScene( "staged.RISEscene", kSceneText );
+	TestFlow( scene, false );
+	TestFlow( scene, true );
+	TestSameDocumentAsInApp( scene );
+	TestNothingCompelled( scene );
+	TestLifecycle( scene );
+	TestWindowEndsPlans( scene );
+	TestTwoSessions( scene );
+	TestWindowRaces( scene );
+	TestBounds( scene );
+	TestVisibility( scene );
+	std::error_code ec;
+	std::filesystem::remove_all( ScratchDir(), ec );
+	std::printf( "AgentStagedBuildTest: %d passed, %d failed\n", g_pass, g_fail );
+	return g_fail == 0 ? 0 : 1;
+}
