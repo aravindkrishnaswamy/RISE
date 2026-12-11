@@ -421,6 +421,10 @@ bool BlackBodyPainter::ValidateEmissionPainter(const IPainter& painter,bool mixe
  }
  return true;
 }
+bool BlackBodyPainter::ValidateAreaLightMaterial(const IGeometry* geometry,const IMaterial* material,std::string& error) {
+ const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(geometry);
+ return !cloud || !cloud->CanBeAreaLight() || CheckMaterial(material,false,false,cloud->AreaLightMinimumTemperatureK(),error);
+}
 bool BlackBodyPainter::ValidateSceneEmission(const IScene& scene,bool overrideUnits,std::string& error) {
  struct Objects : IEnumCallback<IObject> {
   std::vector<const IObject*> visible;

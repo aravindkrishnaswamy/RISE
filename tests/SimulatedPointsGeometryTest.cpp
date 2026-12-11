@@ -1036,6 +1036,15 @@ void TestV2EmberRender(const fs::path& scratch) {
   spheres+=Fmt("sphere_geometry\n{\n name sphere%u\n radius %.17g\n}\n",i,Value(frame.radii[i]));
   spheres+=Fmt("standard_object\n{\n name sphere%u\n geometry sphere%u\n material ember%u\n position %.17g %.17g %.17g\n scale 1.5 1 1\n}\n",i,i,i,1.5*Value(frame.positions[3*i]),Value(frame.positions[3*i+1]),Value(frame.positions[3*i+2]));
  }
+ {
+  std::string mismatch=particles;
+  const auto cutoff=mismatch.find("cutoff_kelvin 500");mismatch.replace(cutoff,17,"cutoff_kelvin 499");
+  const auto scene=scratch/"mismatched-cutoff.RISEscene";
+  {std::ofstream out(scene);out<<common<<mismatch;}
+  IJobPriv* job=nullptr;RISE_CreateJobPriv(&job);
+  Check(job && !job->LoadAsciiSceneViaCst(scene.string().c_str()),"V2 mismatched area-light cutoff is refused at scene binding");
+  safe_release(job);
+ }
  struct Mode { const char* name; const char* settings; };
  const Mode modes[]={
   {"PT Pel","pathtracing_pel_rasterizer\n{\n samples 512\n"},

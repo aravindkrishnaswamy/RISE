@@ -21,7 +21,7 @@
 #include "Painter.h"
 #include <string>
 
-namespace RISE { class IScene; }
+namespace RISE { class IScene; class IGeometry; class IMaterial; }
 
 namespace RISE
 {
@@ -98,6 +98,7 @@ namespace RISE
             // Render preflight; no changes to the public painter vtable.
             static bool ValidateEmissionPainter(const IPainter&, bool mixedThermalMedium,
                 bool allowPerMeter, Scalar requiredCutoff, std::string& error);
+            static bool ValidateAreaLightMaterial(const IGeometry*, const IMaterial*, std::string& error);
             static bool ValidateSceneEmission(const IScene&, bool allowPerMeter, std::string& error);
 			bool IsVersion2() const { return version2; }
 			bool UsesPerNanometer() const { return version2 && perNanometer; }

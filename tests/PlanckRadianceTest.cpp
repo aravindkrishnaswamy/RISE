@@ -15,6 +15,7 @@
 #include "../src/Library/Scene.h"
 #include "../src/Library/Materials/HeterogeneousMedium.h"
 #include "../src/Library/Rendering/RadianceMap.h"
+#include "../src/Library/Rendering/HyperspectralRadiometricRasterizer.h"
 #include "../src/Library/Managers/ObjectManager.h"
 #include "../src/Library/Objects/Object.h"
 #include "../src/Library/Objects/CSGObject.h"
@@ -397,6 +398,11 @@ static void TestV2JobAndParser() {
  auto ri=MakeDummyIntersection();const Scalar t=1200;
  if(apiPainter)Check(IsRelativeClose(apiPainter->GetRadianceNM(ri,500),ReferenceExitance(&t,500),2e-13),"V2 public job units default to per_nm");
  options.units="invalid";Check(!job->AddBlackBodyPainterV2("invalid_units",options),"V2 API rejects unknown units");
+ options.units="per_nm";options.cutoffKelvin=std::numeric_limits<double>::quiet_NaN();
+ Check(!job->AddBlackBodyPainterV2("nan_cutoff",options),"V2 API rejects NaN cutoff");
+ options.temperature=std::numeric_limits<double>::infinity();options.cutoffKelvin=500;
+ Check(!job->AddBlackBodyPainterV2("infinite_temperature",options),"V2 API rejects infinite fallback temperature");
+ options.temperature=6500;
  options.units="per_nm";options.cutoffKelvin=-1;Check(!job->AddBlackBodyPainterV2("invalid_cutoff",options),"V2 API rejects negative cutoff");
  options.cutoffKelvin=500;options.temperaturePainter="missing";Check(!job->AddBlackBodyPainterV2("missing_temperature",options),"V2 API rejects unresolved scalar temperature");
  temperature->release();job->release();
@@ -428,6 +434,34 @@ static void TestV2JobAndParser() {
  parsed=load(prefix+" units invalid\n}\n");Check(!parsed,"V2 parser rejects unknown units");safe_release(parsed);
  parsed=load("blackbody_painter\n{\n name bb\n temperature 1200\n units per_nm\n normalize FALSE\n}\n");
  Check(parsed!=nullptr,"units alone selects V2 without temperature painter");safe_release(parsed);
+ parsed=load("film\n{\n width 1\n height 1\n}\n"
+  "orthographic_camera\n{\n location 0 0 2\n lookat 0 0 0\n up 0 1 0\n viewport_scale 2 2\n exposure 0\n}\n"
+  "blackbody_painter\n{\n name bb\n temperature 1200\n normalize FALSE\n}\n"
+  "standard_shader\n{\n name global\n shaderop DefaultPathTracing\n}\n"
+  "pathtracing_pel_rasterizer\n{\n samples 1\n oidn_denoise FALSE\n radiance_map bb\n radiance_scale 1\n}\n");
+ Check(parsed!=nullptr,"mixed-unit render preflight fixture loads");
+ if(parsed) {
+  using namespace Implementation;
+  Check(parsed->Rasterize(),"legacy per-meter render without thermal medium remains accepted");
+  auto* carbon=new UniformScalarPainter(.001);auto* kelvin=new UniformScalarPainter(1200);
+  IPhaseFunction* phase=nullptr;RISE_API_CreateIsotropicPhaseFunction(&phase);
+  auto* medium=new MultichannelHeterogeneousMedium(*carbon,*kelvin,2,2,2,
+   Point3(0,0,0),Point3(1,1,1),1,.26,1800,.1,.5,8.7,1.2,.6,.6,*phase);
+  parsed->GetScene()->SetGlobalMedium(medium);
+  Check(!parsed->Rasterize(),"Job render preflight refuses active mixed-unit emission");
+  HyperspectralRadiometricConfig config;config.wavelengthsNm={500};config.samplesPerPixel=1;
+  config.outputPrefix=(root/"unit-policy").string();
+  Check(parsed->SetHyperspectralRadiometricRasterizer(config),"mixed-unit hyperspectral fixture installs");
+  auto* raster=dynamic_cast<HyperspectralRadiometricRasterizer*>(parsed->GetRasterizer());
+  std::vector<double> wavelengths;std::string error;
+  Check(raster && !raster->ValidateSceneAndConfig(*parsed->GetScene(),wavelengths,error) &&
+   error.find("per_meter")!=std::string::npos,"hyperspectral preflight diagnoses per-meter thermal mix");
+  config.allowRGBUpliftSources=true;
+  Check(parsed->SetHyperspectralRadiometricRasterizer(config),"preview override hyperspectral fixture installs");
+  raster=dynamic_cast<HyperspectralRadiometricRasterizer*>(parsed->GetRasterizer());
+  Check(raster && raster->ValidateSceneAndConfig(*parsed->GetScene(),wavelengths,error),"hyperspectral preview override permits mixed units");
+  medium->release();phase->release();carbon->release();kelvin->release();parsed->release();
+ }
  std::filesystem::remove_all(root);
 }
 
