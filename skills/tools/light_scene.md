@@ -7,9 +7,9 @@ Full reference for the `light_scene` tool. The short description in tools/list c
 
 Designs the whole scene's lighting. Step `sources` asks one question about the scene, what in this world physically emits light, and is answered with one source per line (no scene text). Step `build` asks for the chunks that build all of those sources, with the light palette and its grammar.
 
-The palette leads with area lights (`rect_light`, `shape_light`, an emissive object) and `hosek_wilkie_skylight`. omni, spot and directional lights have no size: each is refused once with the alternatives and lands when the repair step (or any later insert) repeats it unchanged. `ambient_light` is refused. Geometry is accepted only as the carrier of an emissive material written in the same answer. Cameras, film, rasterizers are refused.
+The palette leads with area lights (`rect_light`, `shape_light`, an emissive object) and `hosek_wilkie_skylight`. omni, spot and directional lights have no size: each is refused once with the alternatives and lands when the repair step (or any later insert) repeats it unchanged. `ambient_light` is refused; the rest of an answer that has one still lands. Geometry is accepted only as the carrier of an emissive material written in the same answer. Cameras, film, rasterizers are refused.
 
-The result measures what each light does by rendering the scene with only that light on (up to 16 lights), so this call takes a few seconds.
+The result measures what each light does by rendering the scene with only that light on, so this call takes a few seconds. At most 16 lights are measured; when the scene has more, the ones this call built come first.
 
 Returns `{ok, landed, landedKinds, rejected, chunkResults, sources, sourcesReturned, areaLights, zeroAreaLights, skyLights?, contributions:[{name,kind,soloed,meanLuma,share}], allLightsMeanLuma, retryRan, retrySucceeded, completions, headVersion, documentMoved?, message}`.
 
@@ -31,7 +31,7 @@ Returns `{ok, landed, landedKinds, rejected, chunkResults, sources, sourcesRetur
 ## Ticket rules
 
 - A ticket works once, for this verb, for the arguments it was issued with, and for the document it was issued against. Later calls send only `ticket` and `completion`.
-- Refusals are `{ok:false, refusal, retriable, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `completion_empty`, `completion_too_large` (256 KB), `too_many_chunks` (512), `invalid_utf8`, and `busy` (the message says why: an open edit, a running render, a closing scene; retry the same call when `retriable` is true). After `busy` and the four `completion` refusals the ticket is still good.
+- Refusals are `{ok:false, refusal, retriable, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `plan_changed` (you filed or ended a build plan, or its active element changed), `completion_empty`, `completion_too_large` (256 KB), `too_many_chunks` (512), `invalid_utf8`, and `busy` (the message says why: an open edit, a running render, a closing scene; retry the same call when `retriable` is true). After `busy` and the four `completion` refusals the ticket is still good.
 - Do not edit the scene between asking and answering: any edit, yours or the user's, makes the ticket stale.
 
 ## Parameters

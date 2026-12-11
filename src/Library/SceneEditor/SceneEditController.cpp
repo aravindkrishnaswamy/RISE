@@ -9066,6 +9066,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 					r.message = String( m.c_str() );
 				} else {
 					r.wouldNotDerive = true;
+					if( oc.wouldNotDerive ) r.deriveReason = String( diag );
 					r.message = String( "edit rejected (entity/param not found or the edit would not derive) -- head unchanged" );
 				}
 				break;
@@ -9074,6 +9075,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 		if( ( oc.code == 2 || oc.code == 3 ) )
 		{
 			if( e.isInsert && oc.isRasterizer ) anyRasterizerLanded = true;
+			if( e.companion ) continue;   // doc 93 P4: named by the element it came with
 			if( !label.empty() ) label += ", ";
 			label += e.isInsert ? ( oc.name.empty() ? oc.keyword : oc.name )
 			                    : ( e.entityName + "." + e.role );
@@ -11703,6 +11705,15 @@ int SceneEditController::ApplyAgentBatchElementToDocument( RISE::Cst::Document& 
 	 || mDestructionState.load( std::memory_order_acquire ) != DestructionOpen ) return 0;
 	std::lock_guard<std::mutex> lk( mMutex );   // the element reads live Job state (e.g. the active camera)
 	return mJob.ApplyCstBatchElement( doc, edit, outcome );
+}
+
+void SceneEditController::ReadAgentSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const
+{
+	// The terminal-lifecycle refusal and the lock of its siblings here.
+	if( mInDestructorTeardown.load( std::memory_order_acquire )
+	 || mDestructionState.load( std::memory_order_acquire ) != DestructionOpen ) return;
+	std::lock_guard<std::mutex> lk( mMutex );
+	mJob.GetSimulationSceneIdentity( sceneFile, sceneDirectory );
 }
 
 RISE::Cst::CstHeadVersion SceneEditController::ReadAgentHeadVersion() const

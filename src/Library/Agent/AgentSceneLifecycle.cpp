@@ -312,6 +312,19 @@ namespace RISE
 			{
 				// Fix round P3-2: a copy elsewhere re-resolves scene-directory-relative values.
 				const std::string why = mOutputPathVeto->CheckForSave( doc, writtenSceneDirectory );
+				if( !why.empty() && r.copy && mOutputPathVeto->CheckForSave( doc, std::string() ).empty() ) {
+					// Doc 93 P4: the document is fine where it is; only the copy's folder is not.
+					const std::size_t  slash = copyTo.rfind( '/' );
+					const std::string& open  = mOutputPathContext.sceneDirectory;
+					const bool         under = open.compare( 0, root.size() + 1, root + "/" ) == 0;
+					r.message = "copyTo refused: a copy in another folder would change where a relative path in the scene "
+					            "points. Save the copy beside the original";
+					if( under || open == root )
+						r.message += " (copyTo:\"" + ( under ? open.substr( root.size() + 1 ) + "/" : std::string() ) +
+						             ( slash == std::string::npos ? copyTo : copyTo.substr( slash + 1 ) ) + "\")";
+					r.message += ". " + why;
+					return r;
+				}
 				if( !why.empty() ) {
 					r.message = "save_scene refused: the document carries an output location this session did not "
 					            "vet, so the harness will not write it (the user can save it from RISE). " + why;
@@ -345,7 +358,7 @@ namespace RISE
 			//-------------------------------------------------------------- in place
 			std::string scene;
 			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
-			else                          scene = mJob->GetCstLoadFileIdentity().filePath;
+			else                          scene = LoadIdentityPath_();
 			if( scene.empty() ) {
 				r.message = "this scene is untitled: there is no file to save in place (ask the user to save it from "
 				            "RISE first; copyTo needs a project root, which an untitled scene does not have)";
@@ -357,9 +370,10 @@ namespace RISE
 				return r;
 			}
 			r.path = scene;
-			if( mController && Canonical_( mJob->GetCstLoadFileIdentity().filePath ) != sceneCanon ) {
-				r.message = "the window's scene was saved elsewhere since this session attached (now " +
-				            mJob->GetCstLoadFileIdentity().filePath + "); nothing was written -- re-read and retry";
+			const std::string loaded = LoadIdentityPath_();   // race-free: the window rewrites it on a Save As
+			if( mController && Canonical_( loaded ) != sceneCanon ) {
+				r.message = "the window's scene was saved elsewhere since this session attached (now " + loaded +
+				            "); nothing was written -- re-read and retry";
 				return r;
 			}
 
@@ -539,6 +553,7 @@ namespace RISE
 			if( !fresh ) { out.message = "new_scene refused: " + error; out.path = abs; return nullptr; }
 			fresh->mSessionLabel        = mSessionLabel;
 			fresh->mOutputPathPrechecks = mOutputPathPrechecks;
+			fresh->mExternalHarness     = mExternalHarness;
 			// Re-arm on the NEW identity: the same root, the new file's directory, its (output-free) baseline.
 			fresh->ArmOutputPathContainment( root );
 			fresh->mRootPin = mRootPin;   // the directory this session was given, not whatever the name means now
@@ -551,6 +566,8 @@ namespace RISE
 			if( !mReferenceImages.empty() || mSceneTarget )
 				out.message += "; the previous scene's reference images and scene target were dropped (set them again if "
 				               "they apply here)";
+			// Doc 93 P4: so does the staged build.
+			if( mBuildPlanFiled ) out.message += "; its build plan was dropped too";
 			return fresh;
 		}
 	}

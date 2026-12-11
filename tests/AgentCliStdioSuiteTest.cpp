@@ -615,14 +615,14 @@ int Run()
 		       "SECOND response echoes id==2 (tools/list -- the notification in between produced no line)" );
 		if( ok ) {
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
-			Check( tools.isArray() && tools.size() == 52,
-			       "tools/list response lists exactly the 52 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P2's five clean-room verbs + P3's three image verbs + P1's sim_bake)" );
+			Check( tools.isArray() && tools.size() == 56,
+			       "tools/list response lists exactly the 56 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P2's five clean-room verbs + P3's three image verbs + P1's sim_bake + P4's four staged-build verbs)" );
 			bool hasHidden = false;
 			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();
-				if( n == "file_build_plan" || n == "resolve_proposal" ) hasHidden = true;
+				if( n == "resolve_proposal" || n == "list_proposals" ) hasHidden = true;
 			}
-			Check( !hasHidden, "Headless tools/list hides staged-protocol and resolve_proposal verbs" );
+			Check( !hasHidden, "Headless tools/list hides resolve_proposal and list_proposals" );
 		}
 	}
 

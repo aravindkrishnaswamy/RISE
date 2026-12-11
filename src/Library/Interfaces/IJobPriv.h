@@ -93,6 +93,12 @@ namespace RISE
 		//! Param edit only: the caller ADDRESSED a specific occurrence (propose_patch's `occurrence`) -- the
 		//! batch's undo record then applies base's occurrence-drift guard to it (see CstBatchUndoOp).
 		bool        occAddressed = false;
+		//! Doc 93 P4: a COMPANION exists only for other elements of the batch -- an element's root object, made
+		//! for the first object under it; the detach of a CSG operand, made for the composite.  It lands only if
+		//! an element that `needs` what it `provides` does, so a refused object leaves nothing behind.
+		bool                     companion = false;
+		std::string              provides;   //!< companion: the name others need it by
+		std::vector<std::string> needs;      //!< EVERY companion this element relies on, whoever it was made for (those not in the batch are ignored)
 	};
 
 	//! Batched agent edits (2026-10-16, review round 3): the OPERATION-LEVEL inverse of ONE landed batch element,

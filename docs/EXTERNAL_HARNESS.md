@@ -276,6 +276,27 @@ in between (yours or the user's) answers `refusal:"head_moved"` and you start ag
 its latest 4 tickets; they end with the session, with `new_scene`, and when access is revoked. In the
 GUI each pass lands as ordinary labelled undo steps. Details: `read_skill{name:"tool:build_element"}`.
 
+### Building in stages (optional): `file_build_plan`, `finish_element`, `reopen_element`, `place_element`
+
+For a scene of several distinct things you can declare them first. It is bookkeeping, not a protocol: RISE
+never refuses an edit because of a plan, or because there is none.
+
+1. `file_build_plan{elements:[{element, pieces, construction, outline, view?, note?}]}`. The first element
+   becomes active. The response gives each element's chunk-name prefix and root object, and an image of the
+   outlines.
+2. `build_element{element, height}` builds the active element (a hand-off, as above), or insert its chunks
+   yourself. Chunks are recorded against it, and its objects hang under its root object.
+3. `finish_element{}` returns what was recorded and a close-up of the element alone, and opens the next one.
+   `reopen_element{element}` goes back to any element.
+4. `place_element{element, position, scale?, orientation?}` moves the whole element, as one undo step.
+5. With the elements done, insert the ground and any backdrop, then run the scene-wide passes: `light_scene`,
+   `populate_scene`, `environment_scene`, `frame_scene`. What they add belongs to the scene, not to an element.
+
+The plan belongs to your session. Filing again replaces it, and `file_build_plan{elements:[]}` ends it. The
+user's edits and undo do not disturb it: chunks that left the scene are reported as `missingChunks`. It is gone
+when the session is (`new_scene`, a scene switch, a change of access, a revoke). Hidden in Review. Details:
+`read_skill{name:"tool:file_build_plan"}`.
+
 ### Skills: `read_skill`
 
 No `name` returns the index (9 skills). A skill over 36 KB (e.g. `procedural-textures`, 72 KB)

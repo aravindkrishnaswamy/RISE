@@ -751,8 +751,10 @@ static void TestGuiFull( const std::string& scenePath )
 		Check( std::string( ext.controller->UndoLabel().c_str() ).find( std::string( "claude-code: " ) + c.verb ) == 0,
 		       L + "the undo step is labelled (" + std::string( ext.controller->UndoLabel().c_str() ) + ")" );
 		const std::size_t steps = UndoAll( ext.controller, ext.job, original );
-		Check( steps == appSteps && steps == act.size() && steps >= 1 && steps <= 4,
-		       L + "undone by exactly as many Undo steps as in-app (" + std::to_string( steps ) + " vs " + std::to_string( appSteps ) + ")" );
+		// build_element's root object is part of the commit it is needed for (doc 93 P4); in-app it is one of its own.
+		const bool element = std::string( c.verb ) == "build_element";
+		Check( ( element ? steps == 1 : steps == appSteps ) && steps == act.size() && steps >= 1 && steps <= 4,
+		       L + ( element ? "undone by one Undo step (" : "undone by exactly as many Undo steps as in-app (" ) + std::to_string( steps ) + " vs " + std::to_string( appSteps ) + ")" );
 	}
 
 	// Output-path containment: build_element is the pass that admits a chunk
@@ -1068,8 +1070,8 @@ static void TestCoEditsAreNotAbsorbed( const std::string& scenePath )
 		       guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 headVersion is the one the pass's own last commit left" );
 	}
 	{
-		// Between two commits of one pass: build_element commits its root object on
-		// its own, and an edit slips in before the last batch.
+		// Between two commits of one pass: the refused chunk and a spent isolation budget
+		// make it commit element by element, and an edit slips in after the first.
 		Rig ext;
 		ext.Load( scenePath, true );
 		AgentSession* es = nullptr;
@@ -1077,13 +1079,14 @@ static void TestCoEditsAreNotAbsorbed( const std::string& scenePath )
 		const Asked a = Ask( h, "build_element", ArgsFor( "build_element" ) );
 		TestController* c = ext.controller;
 		bool slipped = false;
-		es->ForTest_SetAfterDeferHook( [c, &slipped]( std::size_t index ) {
-			if( index == 3 && !slipped ) { slipped = true; CoEdit( c, "lamp", "omni_light", "power", "66" ); }
+		ext.job->ForTest_SetCstBatchIsolationBudget( 1 );
+		es->ForTest_SetAfterOwnCommit( [c, &slipped]() {
+			if( !slipped ) { slipped = true; CoEdit( c, "lamp", "omni_light", "power", "66" ); }
 		} );
 		// One chunk that InsertChunks itself refuses, so the report has a per-chunk entry.
 		const JsonValue r = Tool( h, "build_element", Answer( a.ticket, std::string( kElementGood ) +
 			"standard_object\n{\n\tname lantern_lost\n\tgeometry no_such_geometry\n\tmaterial lantern_mat\n}\n" ) );
-		es->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		es->ForTest_SetAfterOwnCommit( std::function<void()>() );
 		Check( slipped && r.get( "ok" ).asBool( false ) && r.get( "landed" ).size() == 4, "8.2 (premise) an edit slipped in between the pass's commits" );
 		Check( !r.has( "ticket" ) && r.get( "chunkResults" ).size() == 1 && Head( r.get( "chunkResults" ).at( 0 ) ) == Head( r ),
 		       "8.2 no repair is offered, and the per-chunk result's version is the safe one too: " + JsonSerialize( r.get( "chunkResults" ) ).substr( 0, 200 ) );
@@ -1437,7 +1440,8 @@ static void TestGuideExamples()
 	JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), env, err );
 	const JsonValue& tools = env.get( "result" ).get( "tools" );
 	std::size_t examples = 0;
-	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene" } )
+	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene",
+	                          "file_build_plan", "finish_element", "reopen_element", "place_element" } )   // the last four: doc 93 P4
 	{
 		const AgentSkillResult g = AgentSession::ReadSkill( std::string( "tool:" ) + verb );
 		const std::size_t at = g.markdown.find( "## Example" );

@@ -179,7 +179,7 @@ static const std::set<std::string> kExpectReadOnly = {
 	"scene_inventory", "compare_to_reference", "list_proposals" };
 static const std::set<std::string> kExpectDestructive = {
 	"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
-	"propose_patch", "propose_patches", "replace_geometry_scaffold",
+	"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 	"resolve_proposal", "new_scene" };
@@ -1763,7 +1763,9 @@ int main()
 			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( startPath );
 			Check( u && u->SessionMode() == AgentSession::AgentSessionMode::Building,
 			       "S2 control: an unpinned session over the starter is BUILDING" );
-			AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::Headless );
+			// (InProcess: an external class never refuses for the sake of a plan, pinned or not --
+			// doc 93 P4, AgentStagedBuildTest section 2.)
+			AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::InProcess );
 			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 8001, "insert_chunk", args ) ), 8001 );
 			const std::string text = env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString();
 			Check( text.find( "\"applied\":false" ) != std::string::npos && text.find( "file_build_plan" ) != std::string::npos,
@@ -1824,9 +1826,11 @@ int main()
 			// (every posture: all three are read-safe) and GuiFull; GuiReview unchanged.  The byte
 			// gate of those rows is doc 93 decision 6's.
 			// Doc 93 P1: +sim_bake in Headless (every posture) and GuiFull, +sim_cancel in GuiFull.
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  52, 62000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  51, 62000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    52, 62000 },
+			// Doc 93 P4: +4 staged-build verbs (and render's `target`) in Headless/Commit, GuiFull and
+			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  56, 68000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  55, 68000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    56, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
@@ -1927,11 +1931,11 @@ int main()
 				return m;
 			};
 			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
-			for( const char* n : { "file_build_plan", "place_element",
-			                       "resolve_proposal", "list_proposals", "render_status",
+			for( const char* n : { "resolve_proposal", "list_proposals", "render_status",
 			                       "render_wait", "render_cancel" } )
 				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
 			for( const char* n : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene",   // doc 93 P2
+			                       "file_build_plan", "finish_element", "reopen_element", "place_element",                  // doc 93 P4
 			                       "set_render_anchor", "revert_to_revision", "sim_list", "sim_bake", "sim_cancel", "add_wear", "render",
 			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
 				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
@@ -1948,20 +1952,21 @@ int main()
 			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
 			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_bake", "sim_cancel", "resolve_proposal",
 			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
-			                       "set_reference_image", "imagine_scene", "compare_to_reference" } )
+			                       "set_reference_image", "imagine_scene", "compare_to_reference",
+			                       "file_build_plan", "finish_element", "reopen_element", "place_element" } )
 				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );
 			for( const char* n : { "propose_patch", "insert_chunks", "remove_chunks", "set_render_anchor", "read_viewport", "sim_param_get" } )
 				Check( rv.count( n ) == 1, std::string( "S3 GuiReview keeps '" ) + n + "'" );
 
-			// The render schema lost `target` (needs the hidden file_build_plan) and kept `mode`.
+			// The render schema has `target` where file_build_plan is (doc 93 P4), and kept `mode`.
 			AgentMcpAdapter ra( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
 			JsonValue renv = ParseResponse( ra.HandleLine( Req( 9402, "tools/list", JsonValue::MakeObject() ) ), 9402 );
 			const JsonValue& rt = renv.get( "result" ).get( "tools" );
 			for( std::size_t i = 0; i < rt.size(); ++i ) {
 				if( rt.at( i ).get( "name" ).asString() != "render" ) continue;
 				const JsonValue& props = rt.at( i ).get( "inputSchema" ).get( "properties" );
-				Check( !props.has( "target" ) && props.has( "mode" ) && props.has( "imageMaxEdge" ),
-				       "S3 external render schema drops `target`, keeps `mode`" );
+				Check( props.has( "target" ) && props.has( "mode" ) && props.has( "imageMaxEdge" ),
+				       "S3 external render schema has `target` and `mode`" );
 				Check( props.get( "mode" ).get( "description" ).asString().find( "wireframe" ) != std::string::npos,
 				       "S3 render's `mode` keeps its generated view-mode list" );
 			}
@@ -2210,6 +2215,20 @@ int main()
 				const std::string read   = build( McpSessionClass::Headless, AgentAutonomy::Read );
 				const std::string hprop  = build( McpSessionClass::Headless, AgentAutonomy::Propose );
 				const std::string review = build( McpSessionClass::GuiReview, AgentAutonomy::Propose );
+				// Doc 93 P4: the plan and the five passes are the recommended route for a session that
+				// commits, offered as such, and no posture without them hears of them.  No longer than the
+				// recipe it replaced, which was 1,851 bytes here (2,078 for the window).
+				for( const char* v : { "file_build_plan", "build_element", "finish_element", "place_element", "light_scene",
+				                       "populate_scene", "environment_scene", "frame_scene" } )
+					for( const std::string* t : { &commit, &read, &hprop, &review } )
+						Check( ( t->find( v ) != std::string::npos ) == ( t == &commit ), std::string( "P4 only the Commit recipe names " ) + v );
+				for( const std::string* t : { &commit, &read, &hprop, &review } )
+					Check( t->find( "its props)" ) != std::string::npos && t->find( "its props, the ground" ) == std::string::npos && t->find( "ground" ) != std::string::npos,
+					       "P4 the ground is added to the whole scene, not declared as an element that may hold no ground" );
+				Check( commit.find( "Nothing enforces it" ) != std::string::npos, "P4 the recipe says it is optional" );
+				Check( commit.size() <= 1851, "P4 the Commit recipe is no longer than before (" + std::to_string( commit.size() ) + ")" );
+				std::printf( "    rise_build_scene: Commit %zu, Read %zu, Headless/Propose %zu, Review %zu bytes\n",
+				             commit.size(), read.size(), hprop.size(), review.size() );
 				Check( commit.find( "revert_to_revision" ) != std::string::npos && commit.find( "insert_chunks" ) != std::string::npos &&
 				       commit.find( "propose_patch" ) != std::string::npos && commit.find( "`position`" ) != std::string::npos,
 				       "P2 the Commit recipe names insert_chunks, revert_to_revision and propose_patch on `position`" );
@@ -2225,6 +2244,8 @@ int main()
 				       review.find( "insert_chunks" ) != std::string::npos, "P2 the review recipe stages proposals and has no revert" );
 				// Doc 92 S9: the GuiFull recipe says its edits are live undo steps in the user's window.
 				const std::string full = build( McpSessionClass::GuiFull, AgentAutonomy::Commit );
+				std::printf( "    rise_build_scene: GuiFull %zu bytes\n", full.size() );
+				Check( full.size() <= 2078, "P4 nor the window's (" + std::to_string( full.size() ) + ")" );
 				Check( full.find( "undo stack" ) != std::string::npos && commit.find( "undo stack" ) == std::string::npos &&
 				       full.find( "insert_chunks" ) != std::string::npos,
 				       "S9 the GuiFull recipe says each edit is a live undo step in the user's window (headless's does not)" );

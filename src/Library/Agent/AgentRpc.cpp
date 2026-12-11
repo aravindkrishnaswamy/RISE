@@ -27,6 +27,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
 #include <cerrno>   // P1-B: errno for the strtod ERANGE overflow check
 #include <cmath>
@@ -38,6 +39,7 @@
 #include <vector>
 #include "../Utilities/FiniteMath.h"
 #include "../Interfaces/IJobPriv.h"
+#include "../Interfaces/ILog.h"   // ScopedLogCapture
 #include "../SceneEditor/SceneEditController.h"     // RecordAgentActivity (doc 93 P1: a harness's bakes in the activity list)
 #include "../Simulation/SimulationBakeManager.h"   // BakeSceneSnapshot (render_job_start refuses incomplete simulations)
 
@@ -932,6 +934,133 @@ namespace RISE
 				return MakeSuccess( id, out );
 			}
 
+			//! Doc 93 P4: a staged-build verb's response.  In-app (`guard` 0) `result` is
+			//! untouched.  For an external class the text is bounded like a hand-off's
+			//! report; the one picture is not text (the adapter sends it as an image
+			//! block), so it is neither cut nor counted.
+			std::string StagedBuildReply( const JsonValue& id, const JsonValue& result, std::size_t guard )
+			{
+				if( guard == 0 ) return MakeSuccess( id, result );
+				JsonValue text = JsonValue::MakeObject(), png;
+				for( const auto& m : result.members() ) {
+					if( m.first == "png_base64" ) png = m.second;
+					else text.set( m.first, m.second );
+				}
+				JsonValue out = BoundReport( text, guard > kWireSlack ? guard - kWireSlack : 1 );
+				if( png.isString() ) out.set( "png_base64", png );
+				return MakeSuccess( id, out );
+			}
+
+			//! Doc 93 P4: what an external file_build_plan may carry, over and above the
+			//! session's own count limits (which bound the in-app one).  The strings are
+			//! stored, echoed and put into prompts.
+			const std::size_t kPlanMaxBytes        = 256 * 1024;
+			const std::size_t kPlanMaxElementName  = 128;
+			const std::size_t kPlanMaxPieceName    = 256;
+			const std::size_t kPlanMaxNoteBytes    = 2000;
+			const std::size_t kPlanMaxOutlineBytes = 16 * 1024;
+			const char* const kOutlineHelp =
+				" -- `outline` is a closed 2D polygon: at least 3 \"x y\" points separated by semicolons, x to the right and y "
+				"up, in any units, e.g. \"0 0; 1 0; 1 2; 0 2\" (a slab) or \"0 0; 2 0; 1.4 1; 1.4 3; 0.6 3; 0.6 1\" (a bottle); "
+				"a rough shape is fine";
+
+			//! True when `plan` is within them.  Two names that make the same chunk prefix
+			//! would share one root object, so they are refused here too.
+			bool CheckExternalPlan( const JsonValue& raw, const std::vector<AgentSession::AgentBuildPlanEntry>& plan, std::string& err )
+			{
+				if( !IsValidUtf8( JsonSerialize( raw ) ) ) { err = "Invalid params: 'elements' is not valid UTF-8 text"; return false; }
+				std::size_t total = 0;
+				std::map<std::string, std::size_t> prefixes;
+				for( std::size_t i = 0; i < plan.size(); ++i ) {
+					const std::string at = "Invalid params: elements[" + std::to_string( i ) + "]";
+					const auto over = [&]( const std::string& field, std::size_t bytes, std::size_t most ) {
+						if( bytes <= most ) return false;
+						err = at + "." + field + " is " + std::to_string( bytes ) + " bytes; at most " + std::to_string( most ) + " are accepted";
+						return true;
+					};
+					if( over( "element", plan[i].element.size(), kPlanMaxElementName ) || over( "note", plan[i].note.size(), kPlanMaxNoteBytes ) ||
+					    over( "outline", plan[i].outline.size(), kPlanMaxOutlineBytes ) ) return false;
+					total += plan[i].element.size() + plan[i].note.size() + plan[i].outline.size();
+					for( std::size_t p = 0; p < plan[i].pieces.size(); ++p ) {
+						if( over( "pieces[" + std::to_string( p ) + "]", plan[i].pieces[p].size(), kPlanMaxPieceName ) ) return false;
+						total += plan[i].pieces[p].size();
+					}
+					const std::string prefix = AgentSession::ElementChunkNamePrefix( plan[i].element );
+					const auto seen = prefixes.insert( std::make_pair( prefix, i ) );
+					if( !seen.second ) {
+						err = at + ".element makes the same chunk-name prefix (`" + prefix + "`) as elements[" +
+							std::to_string( seen.first->second ) + "]; give them different names";
+						return false;
+					}
+				}
+				if( total > kPlanMaxBytes ) {
+					err = "Invalid params: the plan holds " + std::to_string( total ) + " bytes of text; at most " +
+						std::to_string( kPlanMaxBytes ) + " are accepted";
+					return false;
+				}
+				return true;
+			}
+
+			//! The response to an external file_build_plan: what the caller does not know
+			//! yet (the chunk prefix, the root object, what the outline measured) and the
+			//! calls that follow, not an echo of what it sent.
+			JsonValue ExternalPlanJson( const AgentSession& s, const AgentSession::AgentBuildPlanResult& pr, bool readOnly )
+			{
+				const auto num = []( double v ) { return JsonValue::MakeNumber( v ); };
+				JsonValue r = JsonValue::MakeObject();
+				r.set( "filed", JsonValue::MakeBool( true ) );
+				r.set( "replacedPreviousPlan", JsonValue::MakeBool( pr.replacedPreviousPlan ) );
+				if( !s.ActiveElement().empty() ) r.set( "activeElement", JsonValue::MakeString( s.ActiveElement() ) );
+				r.set( "phase", JsonValue::MakeString( AgentSession::BuildPhaseName( s.BuildPhase() ) ) );
+				r.set( "message", JsonValue::MakeString( readOnly
+					? "This session is read-only: the plan is recorded and can be walked with finish_element and reopen_element, but "
+					  "nothing can be built or placed. " + pr.message : pr.message ) );
+				if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces && readOnly ) {
+					JsonValue next = JsonValue::MakeArray();   // only what this session may call
+					next.push_back( JsonValue::MakeString( "finish_element{}" ) );
+					r.set( "next", next );
+				}
+				else if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces ) {
+					const std::string first = JsonSerialize( JsonValue::MakeString( pr.elements[0].element ) );
+					JsonValue next = JsonValue::MakeArray();
+					next.push_back( JsonValue::MakeString( "build_element{element:" + first + ", height:1.0}" ) );
+					next.push_back( JsonValue::MakeString( "insert_chunks, with names starting `" +
+						AgentSession::ElementChunkNamePrefix( pr.elements[0].element ) + "`, to author it yourself" ) );
+					next.push_back( JsonValue::MakeString( "finish_element{}" ) );
+					next.push_back( JsonValue::MakeString( "place_element{element:" + first + ", position:\"0 0 0\"}" ) );
+					r.set( "next", next );
+				}
+				r.set( "elementCount", num( static_cast<double>( pr.elements.size() ) ) );
+				JsonValue arr = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < pr.elements.size(); ++i ) {
+					JsonValue o = JsonValue::MakeObject();
+					o.set( "element",    JsonValue::MakeString( pr.elements[i].element ) );
+					o.set( "prefix",     JsonValue::MakeString( AgentSession::ElementChunkNamePrefix( pr.elements[i].element ) ) );
+					o.set( "rootObject", JsonValue::MakeString( AgentSession::ElementRootName( pr.elements[i].element ) ) );
+					if( i < pr.rootStands.size() && !pr.rootStands[i].empty() ) {
+						JsonValue root = JsonValue::MakeObject();
+						root.set( "stands",  JsonValue::MakeString( pr.rootStands[i] ) );
+						root.set( "objects", num( static_cast<double>( pr.rootCarries[i] ) ) );
+						o.set( "existingRoot", root );
+					}
+					if( i < pr.sketches.size() ) {
+						o.set( "view",         JsonValue::MakeString( pr.sketches[i].view ) );
+						o.set( "pointCount",   num( static_cast<double>( pr.sketches[i].pointCount ) ) );
+						o.set( "areaFraction", num( pr.sketches[i].areaFraction ) );
+						o.set( "aspect",       num( pr.sketches[i].aspect ) );
+					}
+					arr.push_back( o );
+				}
+				r.set( "elements", arr );
+				if( !pr.compositePng.empty() ) {
+					r.set( "png_base64",      JsonValue::MakeString( Base64Encode( pr.compositePng ) ) );
+					r.set( "byteLength",      num( static_cast<double>( pr.compositePng.size() ) ) );
+					r.set( "compositeWidth",  num( static_cast<double>( pr.compositeWidth ) ) );
+					r.set( "compositeHeight", num( static_cast<double>( pr.compositeHeight ) ) );
+				}
+				return r;
+			}
+
 			//! Model-B F5 slice S2: parse the OPTIONAL `baseHeadVersion` param
 			//! shared by all 6 mutating verbs (propose_patch/propose_patches/
 			//! insert_chunk/insert_chunks/remove_chunk/remove_chunks).  Returns
@@ -1096,6 +1225,7 @@ namespace RISE
 					for( std::size_t j = 0; j < u.suggestions.size(); ++j )
 						sugg.push_back( JsonValue::MakeString( u.suggestions[j] ) );
 					e.set( "suggestions", sugg );
+					if( !u.detail.empty() ) e.set( "detail", JsonValue::MakeString( u.detail ) );   // external sessions only
 					arr.push_back( e );
 				}
 				return arr;
@@ -2804,6 +2934,8 @@ namespace RISE
 						// (checked just above), so pass its real build phase
 						// through rather than ValidateText's conservative
 						// no-session default.
+						std::unique_ptr<ScopedLogCapture> reasons;   // doc 93 P4: a harness cannot "see log"
+						if( s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 						headResult.set( "diagnostics", diagnosticsArray(
 							AgentSession::ValidateText( snap.document,
 								s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -2827,6 +2959,8 @@ namespace RISE
 					// head/session loaded -- the no-head bootstrap case
 					// ValidateText's default is conservative for); when it
 					// exists, pass its real build phase through.
+					std::unique_ptr<ScopedLogCapture> reasons;   // as above
+					if( s && s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 					result.set( "diagnostics", diagnosticsArray(
 						AgentSession::ValidateText( text->asString(),
 							s && s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -3266,11 +3400,24 @@ namespace RISE
 					const std::string enumList = AgentSession::BuildPlanConstructionList();
 					const std::string viewList = AgentSession::BuildPlanViewList();
 					const JsonValue* elementsVal = params.find( "elements" );
+					// Doc 93 P4: for an external harness the plan is an offer, so it can be
+					// taken back; nothing else on the wire says that the build is over.
+					const bool external = s->IsExternalHarness();
+					if( external && elementsVal && elementsVal->isArray() && elementsVal->size() == 0 ) {
+						std::string why;
+						const bool ended = s->EndBuildPlan( why );
+						JsonValue r = JsonValue::MakeObject();
+						r.set( "filed",   JsonValue::MakeBool( false ) );
+						r.set( "ended",   JsonValue::MakeBool( ended ) );
+						r.set( "phase",   JsonValue::MakeString( AgentSession::BuildPhaseName( s->BuildPhase() ) ) );
+						r.set( "message", JsonValue::MakeString( why ) );
+						return MakeSuccess( idValue, r );
+					}
 					if( !elementsVal || !elementsVal->isArray() || elementsVal->size() == 0 ) {
 						return MakeError( idValue, kInvalidParams,
 							"Invalid params: 'elements' (non-empty array of {element, pieces, construction, "
 							"outline[, view][, note]}) is required; each element's 'construction' must be one "
-							"of: " + enumList );
+							"of: " + enumList + ( external ? std::string( kOutlineHelp ) + ". An empty array ends a filed plan" : std::string() ) );
 					}
 					// G3a: bound the plan SIZE before doing per-entry work.
 					// Unlike G2's fields, the plan's cost now grows with the
@@ -3409,7 +3556,7 @@ namespace RISE
 							std::string oerr;
 							if( !AgentSession::ValidateElementOutline( outlineVal->asString(), oerr ) ) {
 								return MakeError( idValue, kInvalidParams,
-									std::string( "Invalid params: " ) + idx + ".outline " + oerr );
+									std::string( "Invalid params: " ) + idx + ".outline " + oerr + ( external ? kOutlineHelp : "" ) );
 							}
 						}
 						// G3a: `view` is OPTIONAL and defaults to
@@ -3435,6 +3582,9 @@ namespace RISE
 						entries.push_back( entry );
 					}
 
+					std::string planErr;
+					if( external && !CheckExternalPlan( *elementsVal, entries, planErr ) )
+						return MakeError( idValue, kInvalidParams, planErr );
 					const AgentSession::AgentBuildPlanResult pr = s->FileBuildPlan( entries );
 					// G3a: every outline was validated above with the SAME
 					// predicate FileBuildPlan re-checks, so !ok is unreachable
@@ -3443,6 +3593,7 @@ namespace RISE
 					// envelope -- a silent disagreement between the two layers
 					// would otherwise look like a successful filing.
 					if( !pr.ok ) return MakeError( idValue, kInvalidParams, pr.message );
+					if( external ) return StagedBuildReply( idValue, ExternalPlanJson( *s, pr, mAutonomy == AgentAutonomy::Read ), mDocumentGuardBytes );
 					JsonValue elementsArr = JsonValue::MakeArray();
 					for( std::size_t i = 0; i < pr.elements.size(); ++i ) {
 						const AgentSession::AgentBuildPlanEntry& e = pr.elements[i];
@@ -3533,6 +3684,7 @@ namespace RISE
 					const AgentSession::AgentFinishElementResult fr = s->FinishElement();
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok",    JsonValue::MakeBool( fr.ok ) );
+					if( fr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					result.set( "phase", JsonValue::MakeString( fr.phase ) );
 					result.set( "mode",  JsonValue::MakeString(
 						AgentSession::SessionModeName( s->SessionMode() ) ) );
@@ -3551,6 +3703,12 @@ namespace RISE
 						for( std::size_t i = 0; i < fr.piecesNotNamed.size(); ++i )
 							notNamedArr.push_back( JsonValue::MakeString( fr.piecesNotNamed[i] ) );
 						result.set( "piecesNotNamed", notNamedArr );
+						if( !fr.missingChunks.empty() ) {
+							JsonValue gone = JsonValue::MakeArray();
+							for( std::size_t i = 0; i < fr.missingChunks.size(); ++i )
+								gone.push_back( JsonValue::MakeString( fr.missingChunks[i] ) );
+							result.set( "missingChunks", gone );
+						}
 						result.set( "rendered", JsonValue::MakeBool( fr.rendered ) );
 						if( !fr.isolateObject.empty() ) {
 							result.set( "isolate", JsonValue::MakeString( fr.isolateObject ) );
@@ -3579,7 +3737,7 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( fr.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3621,9 +3779,15 @@ namespace RISE
 						for( std::size_t i = 0; i < rr2.unfinished.size(); ++i )
 							unfinishedArr.push_back( JsonValue::MakeString( rr2.unfinished[i] ) );
 						result.set( "unfinished", unfinishedArr );
+						if( !rr2.missingChunks.empty() ) {
+							JsonValue gone = JsonValue::MakeArray();
+							for( std::size_t i = 0; i < rr2.missingChunks.size(); ++i )
+								gone.push_back( JsonValue::MakeString( rr2.missingChunks[i] ) );
+							result.set( "missingChunks", gone );
+						}
 					}
 					result.set( "message", JsonValue::MakeString( rr2.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3758,7 +3922,7 @@ namespace RISE
 							bbox.set( "height", JsonValue::MakeNumber( br.bboxMax[1] - br.bboxMin[1] ) );
 							result.set( "bbox", bbox );
 						}
-						// Doc 93 P2: only for an element described in the call (no plan).
+						// Doc 93 P2/P4: set for a hand-off only.
 						if( !br.rootObject.empty() ) {
 							result.set( "rootObject", JsonValue::MakeString( br.rootObject ) );
 							result.set( "rootReused", JsonValue::MakeBool( br.rootReused ) );
@@ -3833,11 +3997,22 @@ namespace RISE
 						}
 					}
 
+					// Doc 93 P4: in-app the parameter does not exist, so it is not read there.
+					const bool external = s->IsExternalHarness();
+					RISE::Cst::CstHeadVersion base;
+					std::string bErr;
+					const int b = external ? ParseBaseHeadVersionParam( params, base, bErr ) : 0;
+					if( b < 0 ) return MakeError( idValue, kInvalidParams, bErr );
 					const AgentSession::AgentPlaceElementResult prr =
-						s->PlaceElement( elemVal->asString(), posVal->asString(), scaleStr, orientStr );
+						s->PlaceElement( elemVal->asString(), posVal->asString(), scaleStr, orientStr, b == 1 ? &base : nullptr );
 
 					JsonValue result = JsonValue::MakeObject();
+					if( external ) {
+						result.set( "status", JsonValue::MakeString( prr.ok ? "applied" : prr.conflict ? "conflict" : "rejected" ) );
+						if( prr.headVersion.uuid != 0 ) result.set( "headVersion", HeadVersionJson( prr.headVersion ) );
+					}
 					result.set( "ok", JsonValue::MakeBool( prr.ok ) );
+					if( prr.retriable ) result.set( "retriable", JsonValue::MakeBool( true ) );   // the window is busy
 					if( !prr.element.empty() ) result.set( "element", JsonValue::MakeString( prr.element ) );
 					// 87 step 5: the ROOT NODE the transform landed on.  Named
 					// rather than left implicit, because it is a real, editable
@@ -3879,7 +4054,7 @@ namespace RISE
 						result.set( "bbox", bbox );
 					}
 					result.set( "message", JsonValue::MakeString( prr.message ) );
-					return MakeSuccess( idValue, result );
+					return StagedBuildReply( idValue, result, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -6913,7 +7088,7 @@ namespace RISE
 						req.sceneText = snap.document;
 						req.snapshotUuid = snap.headVersion.uuid;
 						req.snapshotRevision = snap.headVersion.revision;
-						s->SimulationJob()->GetSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
+						s->ReadSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
 						std::string id, error;
 						if( !jobs.Start( req, id, error ) ) return refuse( error );
 						JsonValue r = JsonValue::MakeObject();

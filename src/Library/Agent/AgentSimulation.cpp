@@ -291,6 +291,20 @@ namespace RISE
 			return true;
 		}
 
+		namespace
+		{
+			//! The head Document as a COPY (doc 93 P4): a harness's sim verbs run on the endpoint's serve
+			//! thread, and the window's next commit frees the retained one.  Headless there is one thread.
+			bool HeadDocument( IJobPriv& job, SceneEditController* controller, RISE::Cst::Document& doc )
+			{
+				if( !controller ) return job.CopyCstDocument( doc );
+				bool has = false;
+				RISE::Cst::CstHeadVersion ignored;
+				controller->CopyAgentHeadDocument( has, doc, ignored );
+				return has;
+			}
+		}
+
 		bool ValidateSimulationParamEdit( IJobPriv& job, SceneEditController* controller,
 			const std::string& simulation, const std::string& param, const std::string& value,
 			bool hasOccurrence, int occurrence, std::string& error )
@@ -331,10 +345,10 @@ namespace RISE
 					error = "`" + param + "` is not repeatable; `occurrence` must be 0 or absent";
 					return false;
 				}
-				if( hasOccurrence && f.repeatable && job.HasRetainedCstDocument() && job.GetCstDocument() ) {
-					const RISE::Cst::Document* doc = job.GetCstDocument();
-					const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *doc, simulation, nullptr, "simulation", false );
-					const RISE::Cst::NodeRef chunk = id != 0 ? RISE::Cst::DocResolveNodeId( *doc, id ) : RISE::Cst::NodeRef();
+				RISE::Cst::Document doc;
+				if( hasOccurrence && f.repeatable && HeadDocument( job, controller, doc ) ) {
+					const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( doc, simulation, nullptr, "simulation", false );
+					const RISE::Cst::NodeRef chunk = id != 0 ? RISE::Cst::DocResolveNodeId( doc, id ) : RISE::Cst::NodeRef();
 					const int n = chunk ? RISE::Cst::ParamOccurrenceCount( chunk, param ) : 0;
 					if( occurrence >= n ) {
 						error = "`" + simulation + "` has " + std::to_string( n ) + " `" + param + "` line(s); occurrence " +
@@ -494,11 +508,11 @@ namespace RISE
 					return Refuse( result, "`" + simulation + "` is a " + sim->keyword + ( sim->solverId.empty() ?
 						" (no solver, so no parameter schema); read it with read_document" :
 						" whose solver registered no parameter schema" ) );
-				const RISE::Cst::Document* doc = job.HasRetainedCstDocument() ? job.GetCstDocument() : nullptr;
+				RISE::Cst::Document doc;
 				RISE::Cst::NodeRef chunk;
-				if( doc ) {
-					const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *doc, simulation, nullptr, "simulation", false );
-					if( id != 0 ) chunk = RISE::Cst::DocResolveNodeId( *doc, id );
+				if( HeadDocument( job, controller, doc ) ) {
+					const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( doc, simulation, nullptr, "simulation", false );
+					if( id != 0 ) chunk = RISE::Cst::DocResolveNodeId( doc, id );
 				}
 				JsonValue plist = JsonValue::MakeArray(), flist = JsonValue::MakeArray();
 				bool matched = param.empty();

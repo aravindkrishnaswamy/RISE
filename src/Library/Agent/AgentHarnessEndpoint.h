@@ -143,6 +143,11 @@
 //      Document through a copy taken under the commit lock
 //      (ReadHeadDocumentCopy_), and their renders through the controller.  The
 //      per-read list is in docs/agentic-redesign/93-external-harness-parity.md.
+//      The audit is a test (doc 93 P4): AgentLiveReadTest calls every verb
+//      routable for GuiFull and GuiReview over a session CreateAdapter built, with
+//      a hook on every Job accessor that hands out live state
+//      (Job::LiveReadProbe), and fails the verb that reaches one while nobody
+//      holds the controller's lock -- and any routable verb it does not call.
 //
 //    Re-arm on identity change (doc 92 S7/S9)
 //      Output-path containment is armed per session on the scene path the

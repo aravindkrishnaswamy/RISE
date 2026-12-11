@@ -25,6 +25,10 @@
 #ifndef ILOG_
 #define ILOG_
 
+#include <cstddef>
+#include <string>
+#include <vector>
+
 namespace RISE
 {
 	enum LOG_ENUM {
@@ -73,6 +77,30 @@ namespace RISE
 
 	// Handy dandy functions
 	extern ILog* GlobalLog();
+
+	//! While one is alive, keeps this thread's warnings and errors, so the CST derive can put the actual
+	//! reason where its diagnostic otherwise says "see log" (doc 93 P4: an external harness cannot read the
+	//! log).  Thread-local; the innermost one collects.  Without one, every static is a no-op.
+	class ScopedLogCapture
+	{
+	public:
+		ScopedLogCapture();
+		~ScopedLogCapture();
+		//! Where the collection stands now; pass it to ReasonSince.
+		static std::size_t Mark();
+		//! The messages logged since `mark` as one clause ("" when none, or nothing collects), without
+		//! their `Class::Method::` prefixes.  The first non-empty answer is kept as FirstReason().
+		static std::string ReasonSince( std::size_t mark );
+		static std::string FirstReason();
+		static bool Active();                                        //!< is anything collecting on this thread
+		static void Note( LOG_ENUM eType, const char* szMessage );   //!< the log's own call
+	private:
+		ScopedLogCapture( const ScopedLogCapture& );
+		ScopedLogCapture& operator=( const ScopedLogCapture& );
+		ScopedLogCapture*        mOuter;
+		std::vector<std::string> mLines;
+		std::string              mFirstReason;
+	};
 	extern void GlobalLogCleanupAndShutdown();
 }
 

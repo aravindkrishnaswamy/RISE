@@ -382,6 +382,9 @@ namespace RISE
 		//!                                   registered chunk type.
 		//!
 		//!     propose_patch / propose_patches ONLY:
+		//!       "ambiguous_target"          (external sessions) the `target` names
+		//!                                   several chunks: `suggestions` are their
+		//!                                   kinds, one of which to pass as `kind`
 		//!       "unknown_target"            the `target` entity name does not
 		//!                                   resolve to any chunk in the head
 		//!                                   (restricted to `kind` when given).
@@ -432,6 +435,9 @@ namespace RISE
 			std::string              value;
 			std::string              reason;
 			std::vector<std::string> suggestions;
+			//! Doc 93 P4, external sessions: the derive's own words, with reason "derive_failed" -- the
+			//! static analysis found nothing and param/value cannot say it.
+			std::string              detail;
 		};
 
 		//! Model-B F5 slice S2: the structured result of InsertChunk /
@@ -2685,7 +2691,12 @@ namespace RISE
 			static std::unique_ptr<AgentSession> WrapJob( IJobPriv* job,
 			                                               AgentAuthority authority = AgentAuthority::Owner,
 			                                               std::shared_ptr<AgentImageCache> sharedImageCache =
-			                                                   std::shared_ptr<AgentImageCache>() );
+			                                                   std::shared_ptr<AgentImageCache>(),
+			                                               SceneEditController* controller = nullptr );
+			//! `controller` (doc 93 P4): attached from the start.  A session
+			//! constructed on a thread other than the one that commits (the harness
+			//! endpoint's serve thread) must pass it: construction classifies the
+			//! retained Document, which only the controller's lock keeps alive.
 
 			//! Allocate a cache for a group of sessions that should share one
 			//! view of "the last render" (the GUIs' three in-app sessions).
@@ -2700,6 +2711,16 @@ namespace RISE
 			//! authority (Owner / External).  Wire-immutable -- never
 			//! changed after construction.
 			AgentAuthority Authority() const { return mAuthority; }
+
+			//! Doc 93 P4: this session serves an external harness (AgentMcpAdapter
+			//! says so for every class but InProcess; the host's call, never the
+			//! wire's).  Two things follow.  Such a session runs on the endpoint's serve
+			//! thread, so every read of the live managers is parked (ReadLiveScene_).
+			//! And the staged build is an OFFER: filing a plan turns on its bookkeeping,
+			//! and nothing is ever refused for the sake of it, whatever the session's
+			//! mode and whatever the launch switches say (ConstructionCompulsionActive_).
+			void SetExternalHarness() { mExternalHarness = true; }
+			bool IsExternalHarness() const { return mExternalHarness; }
 
 			//! Secure-MCP slice 5c: a human-readable, caller-supplied label
 			//! naming WHO this session speaks for -- stamped into every
@@ -2926,6 +2947,9 @@ namespace RISE
 			//! wrapped Job and the live controller (null when headless).
 			IJobPriv* SimulationJob() const { return mJob; }
 			SceneEditController* SimulationController() const { return mController; }
+			//! The Job's simulation-cache identity, read under the commit lock when a
+			//! controller is attached (a Save As in the window rewrites both strings).
+			void ReadSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
 
 			//! The canonical `.RISEscene` text of the head -- SerializeCst of
 			//! the retained CST Document.  Returns "" when the Job retains no
@@ -3466,6 +3490,8 @@ namespace RISE
 			//!
 			//! `chunkTexts` empty -> returns an empty vector (no-op); no
 			//! InsertChunk call is made.
+			//! External sessions (doc 93 P4): `baseOrNull` covers the WHOLE call.  A stale one answers
+			//! `conflict` for every element with nothing written, and it is compared again at the commit.
 			std::vector<AgentChunkResult> InsertChunks( const std::vector<std::string>& chunkTexts,
 			                                            const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
@@ -4290,6 +4316,11 @@ namespace RISE
 				std::string                     message;
 				//! G3a: one entry per element, in filing order (empty when !ok).
 				std::vector<AgentElementSketch>    sketches;
+				//! External sessions, parallel to `elements`: the root object an earlier build left under this
+				//! name -- where it stands ("position 1 0 0, ...") and how many objects it carries.  "" / 0 when
+				//! there is none.
+				std::vector<std::string>           rootStands;
+				std::vector<std::size_t>           rootCarries;
 				//! G3a: the ONE composite PNG tiling every mask left-to-right,
 				//! wrapping every kElementSketchTilesPerRow tiles.  ONE image, not
 				//! N -- N inline images is N times the vision-token cost for a
@@ -4526,6 +4557,23 @@ namespace RISE
 			//! Plan and nothing is attributed, and this method is exactly what
 			//! G3a shipped.
 			AgentBuildPlanResult FileBuildPlan( const std::vector<AgentBuildPlanEntry>& elements );
+
+			//! Doc 93 P4: END the staged build and return to ordinary editing
+			//! (`file_build_plan{elements:[]}` from an external harness; nothing in-app
+			//! calls it).  Drops the plan, its sketches, the phase, the active element,
+			//! every chunk-to-element record and every outstanding hand-off ticket.  The
+			//! document is untouched: what was built stays.  False when no plan is filed.
+			//!
+			//! THE LIFE OF A PLAN in an external session.  It is session state, so each
+			//! client has its own and two never meet.  Filing again replaces it.  Nothing
+			//! about the harness's turn ending crosses the wire, so it otherwise lasts
+			//! until it is ended this way or the session goes: new_scene, a scene switch,
+			//! a Save As re-root, a change of access and a revoke all build a new
+			//! session.  Edits by the user, undo and revert_to_revision never touch the
+			//! plan, its phase or its active element; the records of chunks that left the
+			//! scene are kept but not reported, so an undo followed by a redo loses
+			//! nothing (SplitMissingChunks_).
+			bool EndBuildPlan( std::string& message );
 
 			//! Has this session filed a build plan?  Observation only -- no
 			//! gating decision reads this from outside the class.
@@ -4890,7 +4938,8 @@ namespace RISE
 				IJobPriv* job, AgentSessionMode mode,
 				AgentAuthority authority = AgentAuthority::Owner,
 				std::shared_ptr<AgentImageCache> sharedImageCache =
-					std::shared_ptr<AgentImageCache>() );
+					std::shared_ptr<AgentImageCache>(),
+				SceneEditController* controller = nullptr );   //!< see WrapJob
 
 			//! LoadFromFile, with the session mode pinned (see
 			//! WrapJobWithSessionMode).  Null when the scene fails to load.
@@ -4939,6 +4988,9 @@ namespace RISE
 				//! How many attributed objects were candidates; > 1 means the
 				//! largest-bounding-box one was picked and the message says so.
 				unsigned int isolateCandidates = 0;
+				//! External sessions: recorded chunks the scene no longer has (the user
+				//! removed them, or an undo did); `chunks` leaves them out.
+				std::vector<std::string> missingChunks;
 				//! true iff at least one isolate render was attempted and
 				//! SUCCEEDED, i.e. iff `png` carries pixels.
 				bool         rendered = false;
@@ -4968,6 +5020,9 @@ namespace RISE
 				unsigned int width = 0;
 				unsigned int height = 0;
 				std::string  message;
+				//! !ok only: the scene could not be read just now (an edit or a
+				//! render is open in the window); the same call can succeed later.
+				bool         retriable = false;
 			};
 
 			//! Close the active element and advance: to the next element with
@@ -5047,6 +5102,7 @@ namespace RISE
 				std::vector<std::string> chunks;   //!< already attributed to it
 				std::vector<std::string> unfinished; //!< elements with no finish recorded, plan order
 				std::string message;
+				std::vector<std::string> missingChunks;   //!< see AgentFinishElementResult
 			};
 
 			//! Re-enter `element`'s window from ANY phase, including Compose.
@@ -5567,9 +5623,9 @@ namespace RISE
 				bool        bboxValid = false;
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
-				//! Doc 93 P2: the element's root object, set only for an element
-				//! described in the call itself (no plan filed) -- there it, not
-				//! place_element, is how the caller places the element.
+				//! Doc 93 P2/P4: the element's root object, set only for a hand-off.
+				//! With no plan filed it, not place_element, is how the caller
+				//! places the element.
 				std::string rootObject;
 				//! That root existed before this call (an earlier build of the same
 				//! element), so the new objects stand wherever it stands.
@@ -5649,6 +5705,13 @@ namespace RISE
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
 				std::string message;
+				bool        retriable = false;   //!< !ok only: the window was busy; the same call can succeed later
+				//! External sessions: the head the placement was made on no longer is the
+				//! head (or is not the caller's base); nothing was changed.
+				bool        conflict = false;
+				//! External sessions: the head this placement left -- never one read back
+				//! later -- or, when nothing changed, the one it was judged against.
+				RISE::Cst::CstHeadVersion headVersion;
 			};
 
 			//! Place `element` by writing ONE local transform onto its ROOT
@@ -5710,7 +5773,8 @@ namespace RISE
 			AgentPlaceElementResult PlaceElement( const std::string& element,
 			                                      const std::string& position,
 			                                      const std::string& scale = std::string(),
-			                                      const std::string& orientation = std::string() );
+			                                      const std::string& orientation = std::string(),
+			                                      const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
 			//----------------------------------------------------------------
 			// ARC 81 (2026-08-12): `light_scene` -- A CLEAN-ROOM LIGHTING PASS.
@@ -6692,7 +6756,7 @@ namespace RISE
 				//! Refused only: "unknown_ticket" | "ticket_used" | "ticket_expired" |
 				//! "wrong_verb" | "arguments_changed" | "head_moved" |
 				//! "completion_empty" | "completion_too_large" | "too_many_chunks" |
-				//! "invalid_utf8" | "busy" | "revoked"
+				//! "invalid_utf8" | "plan_changed" | "busy" | "revoked"
 				std::string refusal;
 				bool        retriable = false;   //!< Refused only: the same call can succeed later
 				std::string message;
@@ -6739,6 +6803,11 @@ namespace RISE
 			//! Document the copy was taken from.
 			void ForTest_SetAfterHeadCopy( std::function<void()> hook ) { mAfterHeadCopyHook = std::move( hook ); }
 			void ForTest_SetBeforeHandoffCommit( std::function<void()> hook ) { mBeforeHandoffCommitHook = std::move( hook ); }
+			//! Test seam: runs after an insert_chunks / propose_patches call has landed
+			//! its last commit and before the results are stamped with a head version.
+			void ForTest_SetAfterBatchCommit( std::function<void()> hook ) { mAfterBatchCommitHook = std::move( hook ); }
+			//! Test seam: runs after each commit this session made (so between two of one call).
+			void ForTest_SetAfterOwnCommit( std::function<void()> hook ) { mAfterOwnCommitHook = std::move( hook ); }
 
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
@@ -9269,7 +9338,8 @@ namespace RISE
 			//! `sharedImageCache` null => allocate a PRIVATE cache (the
 			//! isolated default; see AgentImageCache's doc).
 			AgentSession( IJobPriv* job, bool owns, AgentAuthority authority,
-			              std::shared_ptr<AgentImageCache> sharedImageCache );
+			              std::shared_ptr<AgentImageCache> sharedImageCache,
+			              SceneEditController* controller = nullptr );
 			AgentSession( const AgentSession& );             // deleted
 			AgentSession& operator=( const AgentSession& );  // deleted
 
@@ -9814,7 +9884,10 @@ namespace RISE
 			//! would (the batch-element primitive the batch preview uses).
 			bool ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const;
 			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
-			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
+			//! `outUnapplied` (doc 93 P4): set when the refusal is that the patch applies to nothing in the
+			//! document it was judged against, which `outDoc` then holds.
+			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch, bool* outUnapplied = nullptr,
+			                                           RISE::Cst::Document* outDoc = nullptr ) const;
 			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
 
 			//! Doc 92 S7 round 2/3: installs this session's commit veto (mOutputPathVeto -- the output-path
@@ -9828,6 +9901,7 @@ namespace RISE
 				void FoldInto( std::string& message );
 				ScopedCstCommitVeto scope;
 				ScopedCstCommitVeto hostScope;   //!< doc 92 S9: the host's veto (revocation), combined with `scope`
+				std::unique_ptr<ScopedLogCapture> log;   //!< external sessions: refusals carry the reason, not "see log"
 				bool                armed;
 			};
 			//! The commit bodies, wrapped by ProposePatchImpl_ / InsertChunkImpl_ which install the veto and
@@ -10419,7 +10493,8 @@ namespace RISE
 			//! matches both launch switches' TRUE defaults.  A static taking
 			//! the constructor's own parameter so the initializer list can
 			//! run it without depending on member-initialization order.
-			static bool JobStartedEmpty_( IJobPriv* job );
+			//! With a controller the head is read as a copy under its commit lock.
+			static bool JobStartedEmpty_( IJobPriv* job, SceneEditController* controller );
 
 			//! Does `doc` carry at least one form-bearing top-level chunk?
 			//! The ONE walk both SceneTextCarriesForm (which parses first) and
@@ -10437,7 +10512,7 @@ namespace RISE
 			//! the census still wants them and no user is refused by them.
 			bool ConstructionCompulsionActive_() const
 			{
-				return mSessionMode == AgentSessionMode::Building;
+				return mSessionMode == AgentSessionMode::Building && !mExternalHarness;
 			}
 
 			//! Record `name` (kind `kind`) as created under the ACTIVE element.
@@ -10482,15 +10557,26 @@ namespace RISE
 			// `outWhyNot` carries a caller-facing clause and NOTHING is
 			// parented -- the insert still proceeds, unparented, because a
 			// harness convenience must never cost the model its geometry.
+			//! `outMint` non-null (doc 93 P4, external sessions): do not create it; set *outMint when it is
+			//! missing, and the caller commits it together with the object it is for.
 			bool EnsureElementRootChunk_( const std::string& element,
 			                              std::string& outRoot,
-			                              std::string& outWhyNot );
+			                              std::string& outWhyNot,
+			                              bool* outMint = nullptr );
 
 			//! The ONE definition of when InsertChunk auto-parents a chunk to the
 			//! active element's root (87 step 5).  InsertChunk applies exactly this;
 			//! populate_scene's pre-check asks it too, so the size check sees the
 			//! parent the chunk will really land with.
 			bool InsertAutoParentActive_() const;
+			//! Doc 93 P4: may this session's edits bring companions (CstBatchEdit::companion)?
+			bool CompanionsActive_() const
+			{
+				return mExternalHarness && BuildProtocolActive_() && !mBuildPlan.empty() && !mCreatingElementRoot &&
+				       mAuthority != AgentAuthority::External;
+			}
+			//! Is `name` the root object of an element of the plan?
+			bool IsPlannedRoot_( const std::string& name ) const;
 			bool InsertWouldAutoParent_( const std::string& role, const std::string& name,
 			                             const std::string& existingParent,
 			                             std::string* outRootName ) const;
@@ -10539,6 +10625,18 @@ namespace RISE
 			//! first caller judges.  Pure; touches no document.
 			static std::string HeadTextWithOperandsDetached_( const std::string& headText,
 			                                                  const std::vector<std::string>& detach );
+
+			struct PendingBatchEdit_;
+			//! Doc 93 P4, external sessions: what must land with `chunkText` for a plan to cost it nothing --
+			//! the element's root (when missing) and the detach of a composite's operands from theirs.
+			//! Rewrites `applyText` with the root as `parent`, appends the missing companions, and sets
+			//! `needs` to every companion of the batch the chunk relies on, its own or an earlier chunk's.
+			void PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
+			                            std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
+			                            std::string& judgeText );
+			//! The same for a patch that points a composite's operand at an object hanging under the
+			//! composite's own root: that object's name, "" when nothing has to be detached.
+			std::string OperandToDetachForPatch_( const AgentSetPatch& patch ) const;
 
 			//! S1 fix-round (2026-08-11): DID THIS CALL LAND?  The ONE
 			//! predicate every attribution hook below keys off, and the reason
@@ -10814,7 +10912,7 @@ namespace RISE
 			//! text ("the geometry chunk `sdf_geometry`", "an object in the
 			//! scene").
 			bool TargetIsFormBearing_( const std::string& target, const std::string& kind,
-			                           std::string& outWhat ) const;
+			                           std::string& outWhat );
 
 			//! S2 (2026-08-11): the THIRD arm of the phase refusals (design
 			//! sec 4) -- is HAND-AUTHORING this geometry chunk refused because
@@ -11465,12 +11563,14 @@ namespace RISE
 			//! destructor-time folds (BuildPlanGiveUpFold_ x2, the auto-parent
 			//! notice), moved here so they are folded AFTER the commit result
 			//! exists, in the single verb's own order.
-			struct PendingBatchEdit_
+			struct PendingBatchEdit_   // (declared ahead, with the companion planners)
 			{
 				bool                 isInsert = false;
 				std::size_t          outIndex = 0;
 				CstBatchEdit         edit;              //!< what the Job sees
 				std::string          applyText;         //!< insert: the (possibly auto-parented) chunk text
+				std::string          judgeText;         //!< insert, external: what a refusal is explained from -- the
+				                                        //!< chunk without the root RISE would have made for it; "" = applyText
 				AgentSetPatch        patch;             //!< patch: the element as submitted
 				bool                 haveOrphanPreDoc = false;
 				RISE::Cst::Document  orphanPreDoc;      //!< patch: the preview immediately BEFORE it
@@ -11501,6 +11601,11 @@ namespace RISE
 				std::string                     previewText;
 			};
 
+			//! Doc 93 P4: insert a clean-room answer.  In-app, InsertChunks: its policy scans refuse the whole
+			//! batch, and the repair retry sends it again.  A hand-off (`handoff`) refuses a banned chunk by
+			//! itself, with the ban's own reason, and lands the rest.  One result per chunk, in order.
+			std::vector<AgentChunkResult> InsertAnswerChunks_( const std::vector<std::string>& submit, bool handoff );
+
 			//! Batched agent edits (2026-10-16): COMMIT every deferred element
 			//! of the open batch -- ONE SceneEditController::ApplyAgentEditBatch
 			//! (live) / Job::ApplyCstEditBatch (headless) call, i.e. ONE full
@@ -11514,6 +11619,11 @@ namespace RISE
 			//! from inside a gate -- e.g. the element-root mint), so document
 			//! order always equals call order.  No-op when nothing is deferred.
 			void FlushEditBatch_();
+			//! Doc 93 P4: the companions element `k` needs that are in the batch and have not landed.
+			//! The companion that takes `operand` (a chunk of `kind`) off its parent.
+			static PendingBatchEdit_ DetachCompanion_( const std::string& operand, const std::string& kind );
+			static std::vector<std::size_t> NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
+			                                                   const std::vector<char>& companionIn, std::size_t k );
 			static bool LaterLandedPatchWritesSameSlot_( const std::vector<PendingBatchEdit_>& pend,
 			                                             const std::vector<char>& landed, std::size_t k );
 
@@ -11697,6 +11807,8 @@ namespace RISE
 			std::vector<std::pair<std::string, std::string> > mRetiredHandoffs;
 			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
 			std::function<void()> mBeforeHandoffReportHook;   //!< ForTest_SetBeforeHandoffReport
+			std::function<void()> mAfterBatchCommitHook;      //!< ForTest_SetAfterBatchCommit
+			std::function<void()> mAfterOwnCommitHook;        //!< ForTest_SetAfterOwnCommit
 
 			//! While a hand-off answer is applied: the head THIS session last left.
 			//! `head` starts as the ticket's and moves only with the pass's own commits,
@@ -11708,16 +11820,40 @@ namespace RISE
 				RISE::Cst::CstHeadVersion head;
 				bool landed  = false;
 				bool foreign = false;
+				//! While set, a foreign head refuses the commit even after something
+				//! landed (environment_scene's dome binding).
+				bool exact   = false;
 			};
 			OwnHead_* mOwnHead = nullptr;
 			void NoteOwnCommit_( const RISE::Cst::CstHeadVersion& after )
-			{ if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; } }
+			{
+				if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; }
+				if( mAfterOwnCommitHook ) mAfterOwnCommitHook();
+			}
+			//! Doc 93 P4: the head version an insert_chunks / propose_patches call may
+			//! report.  Outside a hand-off it gives the call an OwnHead_ of its own
+			//! and notes an edit someone else lands between its commits.
+			struct BatchHead_;
 			//! Has the host ended this session's commits (access revoked)?
 			bool HostEnded_() const { return mHostCommitVeto && mHostCommitVeto->CommitsEnded(); }
 			std::string IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
 			                                 const std::shared_ptr<CleanRoomPass_>& pass,
 			                                 const RISE::Cst::CstHeadVersion& head );
 			void RetireHandoffTicket_( std::string id, const char* reason );   //!< by value: `id` may be the retired ticket's own
+			//! Doc 93 P4: the plan or its active element changed.  A ticket is bound to
+			//! the document, which that does not move, but an answer is recorded against
+			//! the element that is active when it lands; so every outstanding one goes.
+			void RetireTicketsForPlanChange_();
+			bool PlanHasElement_( const std::string& element ) const;
+			//! Doc 93 P4: every object chunk of `doc` whose `parent` chain reaches `root`, in document order --
+			//! whoever made it.  That is what moving the root moves.
+			static std::vector<std::string> ObjectsUnderRoot_( const RISE::Cst::Document& doc, const std::string& root );
+			//! Doc 93 P4: move the names in `chunks` that `doc` no longer holds (as the
+			//! kind they were recorded with) to `missing`.  External sessions only: the
+			//! ledger records what this session created, while the user edits, removes
+			//! and undoes in the same document.
+			void SplitMissingChunks_( const RISE::Cst::Document& doc, std::vector<std::string>& chunks,
+			                          std::vector<std::string>& missing ) const;
 
 			//! A COPY of the head Document, taken under the controller's commit lock
 			//! when one is attached (a persistent structure: no parse, no
@@ -11726,16 +11862,24 @@ namespace RISE
 			//! that runs on the endpoint's serve thread walks this copy, never
 			//! mJob->GetCstDocument().  False when there is none.
 			bool ReadHeadDocumentCopy_( RISE::Cst::Document& outDoc ) const;
+			//! Doc 93 P4: the document to walk -- an external session's locked copy, kept in `copy`; in-app the
+			//! retained one, read in place as before (a copy would wait for whatever render holds the lock).
+			const RISE::Cst::Document* DocumentToWalk_( RISE::Cst::Document& copy ) const;
 			std::function<void()> mAfterHeadCopyHook;   //!< ForTest_SetAfterHeadCopy
 
 			//! Run `body`, a pure READ of the live managers / retained Document.  A
 			//! hand-off pass runs on the endpoint's serve thread while the window's
 			//! main thread may re-derive the scene, so with a controller it runs
 			//! parked (doc 92 S9's endpoint-thread read audit); false = the park was
-			//! refused (an edit is open) and `body` did not run.  Outside a hand-off
-			//! -- every in-app call -- it just runs `body`.
+			//! refused (an edit is open) and `body` did not run.  In-app -- no
+			//! hand-off and no external harness -- it just runs `body`.
 			bool ReadLiveScene_( const std::function<void()>& body );
 			bool mParkLiveReads = false;
+			bool mExternalHarness = false;   //!< SetExternalHarness
+			//! Doc 93 P4: a hand-off of light_scene, populate_scene, environment_scene or frame_scene is
+			//! running.  What it adds belongs to the scene, so it is neither recorded against the active
+			//! element nor parented to its root.
+			bool mSceneWidePass = false;
 			//! Why the last refused ReadLiveScene_ was refused, as a clause ("a render
 			//! is running in the RISE window"), and whether waiting can help.
 			std::string mLiveReadRefusal;
@@ -11755,6 +11899,9 @@ namespace RISE
 			//! FinishElement's isolate pick uses, so "renderable" means one
 			//! thing in this class).  Returns false when it has none.
 			bool ElementWorldBounds_( const std::string& element,
+			                          double outMin[3], double outMax[3] ) const;
+			//! The same union over the named objects.
+			bool ObjectsWorldBounds_( const std::vector<std::string>& objects,
 			                          double outMin[3], double outMax[3] ) const;
 
 			//----------------------------------------------------------------

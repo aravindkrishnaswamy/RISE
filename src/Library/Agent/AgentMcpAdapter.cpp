@@ -232,7 +232,7 @@ namespace RISE
 				// rewrite verbs that edit existing chunks in place count too.
 				static const char* const kDestructive[] = {
 					"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
-					"propose_patch", "propose_patches", "replace_geometry_scaffold",
+					"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 					"resolve_proposal", "new_scene"
@@ -556,6 +556,11 @@ namespace RISE
 				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch this session to it. Refused while the open scene has unsaved changes unless discardUnsaved:true. The new scene has a new headVersion: re-read before editing. ok:false is a refusal (see message)." },
 				// Doc 93 P2: the five clean-room verbs, completion handed off (skills/tools/<verb>.md).
 				{ "build_element", "Build ONE element at the origin in a fresh context. Describe it and get {ticket,prompt}; answer the prompt in a subagent and call again with {ticket,completion}. RISE checks the chunks and inserts them under one root object. Nothing changes before your answer; rejected chunks offer one optional repair step." },
+				// Doc 93 P4: the staged build, offered (skills/tools/<verb>.md).
+				{ "file_build_plan", "OPTIONAL: declare the scene's elements and RISE keeps them apart. The first becomes active: chunks you create are recorded against it and parented to its root object, and build_element builds it. Returns the outlines as one image. Nothing is refused because of a plan. Filing again replaces it; elements:[] ends it." },
+				{ "finish_element", "Close the plan's active element and open the next. Returns what was recorded against it and one image of it alone, close up (left: its shape, right: its materials under studio light). Nothing in the document changes. ok:false: no plan, or every element is finished." },
+				{ "reopen_element", "Make a planned element the active one again, at any time: chunks you create next are recorded against it, and build_element may build it. Nothing in the document changes." },
+				{ "place_element", "Move a planned element into the scene: writes position, orientation and scale to its root object, which carries all its objects. ABSOLUTE (the same call twice changes nothing), one undo step. Branch on `status`. Without a plan, propose_patch the rootObject build_element returned." },
 				{ "light_scene", "Light the whole scene in two hand-offs: `sources` (list what emits light), then `build` (write the chunks). Each gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Reports each light's contribution; rejected chunks offer one optional repair step." },
 				{ "populate_scene", "Place more copies of geometry the scene already has. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Only standard_object chunks using existing geometry and material (or `source` clones) land. One optional repair step." },
 				{ "environment_scene", "Author the surround: the dome behind the objects, and the medium. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Takes painter, function and medium chunks; the last painter is bound as the dome. One optional repair step." },
@@ -608,6 +613,19 @@ namespace RISE
 				{ "build_element.height", "Target height in world units, > 0. Required to start." },
 				{ "build_element.pieces", "OPTIONAL parts it breaks into, in your words (max 32)." },
 				{ "build_element.construction", "OPTIONAL, max 2: primitive, csg, sweep, lathe, chain, displaced, mesh. Each adds its grammar." },
+				{ "file_build_plan.elements", "Elements in build order (max 64). [] ends the plan." },
+				{ "file_build_plan.elements[].element", "Name; also makes its chunk-name prefix. Max 128 bytes." },
+				{ "file_build_plan.elements[].pieces", "Parts it breaks into, in your words (1 to 32)." },
+				{ "file_build_plan.elements[].construction", "1 or 2 build methods; each adds its grammar to the prompt." },
+				{ "file_build_plan.elements[].outline", "Closed silhouette, 3+ \"x y\" points, y up: \"0 0; 1 0; 1 2; 0 2\". Rough is fine." },
+				{ "file_build_plan.elements[].view", "OPTIONAL side the outline shows (default front)." },
+				{ "file_build_plan.elements[].note", "OPTIONAL note; stored with the plan." },
+				{ "reopen_element.element", "Its name, as filed." },
+				{ "place_element.element", "Its name, as filed." },
+				{ "place_element.position", "World \"x y z\" for its base centre." },
+				{ "place_element.orientation", "OPTIONAL Euler degrees \"x y z\" (default 0 0 0)." },
+				{ "place_element.scale", "OPTIONAL: one factor or \"sx sy sz\", each > 0 (default 1)." },
+				{ "render.target", "OPTIONAL planned element to compare `isolate`'s silhouette with (needs a filed plan and isolate)." },
 				{ "read_schema.keywords", "Chunk keywords (max 24) fetched in ONE call; 'schema' is positionally aligned, bad keywords give {keyword,error}." },
 				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
 				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
@@ -710,11 +728,20 @@ namespace RISE
 				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one." },
 			};
 
-			//! Properties the external classes do not advertise because they only
-			//! make sense behind a hidden (staged-protocol) tool.
-			bool IsHiddenExternalProp( McpSessionClass cls, const std::string& tool, const std::string& path )
+			//! Doc 93 P4: the staged build -- offered to the classes that commit, and
+			//! listed under Headless/Read as the other mutators are (the in-app agent
+			//! under Read may file a plan too; only place_element changes the scene).  No
+			//! Propose posture has it: a plan there would lead to verbs it refuses.
+			bool HasStagedBuild( McpSessionClass cls, AgentAutonomy autonomy )
 			{
-				if( tool == "render" && path == "target" ) return true;   // needs file_build_plan
+				return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
+			}
+
+			//! Properties the external classes do not advertise because they only
+			//! make sense behind a hidden tool.
+			bool IsHiddenExternalProp( McpSessionClass cls, AgentAutonomy autonomy, const std::string& tool, const std::string& path )
+			{
+				if( tool == "render" && path == "target" ) return !HasStagedBuild( cls, autonomy );
 				// `pinned` is meaningful only against a live GUI controller; headless has none.
 				if( tool == "render" && path == "pinned" && cls == McpSessionClass::Headless ) return true;
 				return false;
@@ -3275,7 +3302,7 @@ namespace RISE
 
 			//! Rebuild a schema node with compact property descriptions and
 			//! without externally-hidden properties.  `path` is "" at the root.
-			JsonValue CompactSchema( const JsonValue& node, McpSessionClass cls, const std::string& tool, const std::string& path )
+			JsonValue CompactSchema( const JsonValue& node, McpSessionClass cls, AgentAutonomy autonomy, const std::string& tool, const std::string& path )
 			{
 				JsonValue out = JsonValue::MakeObject();
 				for( const auto& m : node.members() ) {
@@ -3283,15 +3310,15 @@ namespace RISE
 						JsonValue props = JsonValue::MakeObject();
 						for( const auto& p : m.second.members() ) {
 							const std::string cp = path.empty() ? p.first : path + "." + p.first;
-							if( IsHiddenExternalProp( cls, tool, cp ) ) continue;
-							props.set( p.first, CompactSchema( p.second, cls, tool, cp ) );
+							if( IsHiddenExternalProp( cls, autonomy, tool, cp ) ) continue;
+							props.set( p.first, CompactSchema( p.second, cls, autonomy, tool, cp ) );
 						}
 						if( path.empty() )
 							for( const ExternalPropDoc& x : kExternalOnlyProps )
 								if( tool == x.tool ) props.set( x.prop, StringProp( x.text ) );
 						out.set( "properties", props );
 					} else if( m.first == "items" && m.second.isObject() ) {
-						out.set( "items", CompactSchema( m.second, cls, tool, path + "[]" ) );
+						out.set( "items", CompactSchema( m.second, cls, autonomy, tool, path + "[]" ) );
 					} else if( m.first == "description" && m.second.isString() && !path.empty() ) {
 						const char* c = FindCompactPropDoc( tool, path );
 						out.set( "description", c ? JsonValue::MakeString( c ) : m.second );
@@ -3330,10 +3357,31 @@ namespace RISE
 				return ObjectProp( "", props, std::vector<std::string>() );
 			}
 
+			//! Doc 93 P4: what the external form of two staged-build verbs takes beyond
+			//! the in-app one: an empty `elements` (ends the plan), and place_element's
+			//! baseHeadVersion.
+			JsonValue WithStagedBuildParams( const JsonValue& schema, const std::string& name )
+			{
+				JsonValue props = schema.get( "properties" );
+				if( name == "file_build_plan" ) {
+					JsonValue elements = JsonValue::MakeObject();
+					for( const auto& m : props.get( "elements" ).members() )
+						if( m.first != "minItems" ) elements.set( m.first, m.second );
+					props.set( "elements", elements );
+				} else {
+					JsonValue base = ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() );
+					base.set( "description", JsonValue::MakeString( FindCompactPropDoc( name, "baseHeadVersion" ) ) );
+					props.set( "baseHeadVersion", base );
+				}
+				JsonValue out = JsonValue::MakeObject();
+				for( const auto& m : schema.members() ) out.set( m.first, m.first == "properties" ? props : m.second );
+				return out;
+			}
+
 			//! The external-class form of one tool: compact description (the
 			//! autonomy refusal note, if any, is kept as the prefix), compact
 			//! schema, annotations untouched.
-			JsonValue CompactTool( const JsonValue& tool, McpSessionClass cls )
+			JsonValue CompactTool( const JsonValue& tool, McpSessionClass cls, AgentAutonomy autonomy )
 			{
 				const std::string name = tool.get( "name" ).asString();
 				const char* compact = FindCompactToolDoc( name );
@@ -3365,8 +3413,9 @@ namespace RISE
 							d += " More: read_skill{name:\"tool:" + name + "\"}";
 						out.set( "description", JsonValue::MakeString( d ) );
 					} else if( m.first == "inputSchema" ) {
-						const JsonValue schema = CompactSchema( m.second, cls, name, std::string() );
-						out.set( "inputSchema", IsCompletionHandoffTool( name ) ? WithHandoffParams( schema, name ) : schema );
+						const JsonValue schema = CompactSchema( m.second, cls, autonomy, name, std::string() );
+						out.set( "inputSchema", IsCompletionHandoffTool( name ) ? WithHandoffParams( schema, name )
+							: name == "file_build_plan" || name == "place_element" ? WithStagedBuildParams( schema, name ) : schema );
 					} else {
 						out.set( m.first, m.second );
 					}
@@ -3392,7 +3441,7 @@ namespace RISE
 				for( std::size_t i = 0; i < full.size(); ++i ) {
 					const JsonValue& t = full.at( i );
 					if( !IsRoutableTool( t.get( "name" ).asString(), cls, autonomy, session ) ) continue;
-					out.push_back( CompactTool( t, cls ) );
+					out.push_back( CompactTool( t, cls, autonomy ) );
 				}
 				return out;
 			}
@@ -3590,34 +3639,46 @@ namespace RISE
 
 			std::string BuildScenePromptText( const std::string& description, EditPosture posture, McpSessionClass cls, bool readOnlyFlag )
 			{
+				// Doc 93 P4: a session that commits is offered the plan and the five
+				// clean-room passes; the other two postures have neither.
+				if( posture == EditPosture::Commit ) {
+					std::string c =
+						"Build this RISE scene: " + description + "\n\n"
+						"Recommended route. Nothing enforces it: ordinary edits work at any point.\n"
+						"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+						"modeling-workflow-and-geometry, lighting-recipes), then read_document.\n"
+						"2. Plan: split the scene into a handful of ELEMENTS (a hero object, its props) and declare them with "
+						"file_build_plan. RISE then records each chunk against the active element and gives every element one root object.\n"
+						"3. Build the active element: build_element returns a focused prompt to answer in a subagent. Or author it yourself with "
+						"insert_chunks (referenced chunks BEFORE their referrers), AS IF IT STOOD ALONE, in a local frame: base-centre at the origin, "
+						"+Y up, facing +Z; every chunk name starts with `<element>_`; its own painters and materials; no cameras, lights or ground. "
+						"Check every result's status, fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
+						"4. finish_element shows the element alone, close up, and opens the next one; reopen_element goes back. "
+						"place_element puts an element into the scene; propose_patch on an object's `position` moves one object.\n"
+						"5. Then the whole scene: insert the ground and any backdrop yourself, then run light_scene, populate_scene, "
+						"environment_scene and frame_scene, each answered the same way. "
+						"scene_inventory shows where everything landed.\n"
+						"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
+						"revert_to_revision backs out a bad edit.\n";
+					if( cls == McpSessionClass::GuiFull )
+						c += "This is the user's open RISE window: every edit appears live and is one step on their undo stack, "
+						     "labelled with your client name. Prefer one insert_chunks per element over many single inserts, "
+						     "so each element is one undo step.\n";
+					return c;
+				}
 				std::string t =
 					"Build this RISE scene: " + description + "\n\n"
 					"Method (clean-room construction):\n"
 					"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
 					"modeling-workflow-and-geometry, lighting-recipes). read_document, then read_schema for the chunk kinds you will use.\n"
-					"2. Split the scene into a handful of ELEMENTS (a hero object, its props, the ground/backdrop). "
+					"2. Split the scene into a handful of ELEMENTS (a hero object, its props). "
 					"Author each element AS IF IT STOOD ALONE, in a local frame: origin at its base-centre (lowest point at y = 0, "
 					"centred on x = 0, z = 0), +Y up, facing +Z, about the height you decide for it. Lift and placement come later, not in construction.\n"
 					"3. Prefix EVERY chunk name of an element with `<element>_` (painters, materials, geometry, object). "
 					"An element is self-contained: its own painters and materials, ending in at least one standard_object. "
 					"Do NOT put cameras, lights, film, rasterizers, a ground plane or any world placement inside an element.\n";
 				switch( posture ) {
-					case EditPosture::Commit:
-						t +=
-							"4. Build each element with build_element, which returns a focused prompt to answer in a subagent (read_skill{name:\"tool:build_element\"}); "
-							"light_scene, populate_scene, environment_scene and frame_scene do the same for the whole scene. Or insert "
-							"an element yourself with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
-							"then validate. Fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
-							"5. Compose: place each element by setting its standard_object `position` (and `orientation`, `scale`) with propose_patch "
-							"(target the object's name, param `position`, value \"x y z\": put it at (x, 0, z)), then add ground, "
-							"area-light key and fill lights, and the camera. scene_inventory shows where everything landed.\n"
-							"6. Look: render{imageMaxEdge:256}, then fix the biggest problem first (framing, exposure, materials) and render again. "
-							"revert_to_revision backs out a bad edit.\n";
-						if( cls == McpSessionClass::GuiFull )
-							t += "This is the user's open RISE window: every edit appears live and is one step on their undo stack, "
-							     "labelled with your client name. Prefer one insert_chunks per element over many single inserts, "
-							     "so each element is one undo step.\n";
-						break;
+					case EditPosture::Commit: break;   // returned above
 					case EditPosture::Stage:
 						t +=
 							"4. This session is in REVIEW: edits are STAGED as proposals the user approves in the RISE window; nothing lands until then. "
@@ -3754,8 +3815,6 @@ namespace RISE
 				}
 				if( cls == McpSessionClass::InProcess ) return true;
 				static const char* const kHiddenExternal[] = {
-					// staged-build protocol: external sessions start REFINING (S2)
-					"file_build_plan", "finish_element", "reopen_element", "place_element",
 					// approving proposals is the human's call (S3 -> S9)
 					"resolve_proposal",
 					// the async preview family: stdio/HTTP renders are synchronous
@@ -3766,6 +3825,9 @@ namespace RISE
 				// so they need no provider.  They commit, so no Propose posture has them
 				// (GuiReview included: composite passes have no staged form).
 				if( IsCompletionHandoffTool( name ) ) return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
+				// Doc 93 P4: the staged build is offered, never compelled (HasStagedBuild).
+				if( name == "file_build_plan" || name == "finish_element" || name == "reopen_element" || name == "place_element" )
+					return HasStagedBuild( cls, autonomy );
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
 				// The simulation control verbs are shown to both commit classes (GuiReview gets none: they are
 				// neither read-safe nor propose-safe, below).  Doc 92 S7: a bake is confined to <root>/caches/,
@@ -3802,8 +3864,10 @@ namespace RISE
 			std::unique_ptr<AgentSession> ArmOutputPathsForClass_( std::unique_ptr<AgentSession> session,
 			                                                      McpSessionClass sessionClass )
 			{
-				if( session && sessionClass != McpSessionClass::InProcess )
+				if( session && sessionClass != McpSessionClass::InProcess ) {
+					session->SetExternalHarness();   // doc 93 P4: parked reads, and the staged build is an offer
 					session->ArmOutputPathContainment();
+				}
 				return session;
 			}
 		}
@@ -3878,7 +3942,7 @@ namespace RISE
 			if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull )   // doc 93 P2
 				t += "With commit access, build_element, light_scene, populate_scene, environment_scene and "
 				     "frame_scene each return a prompt to answer in a subagent; prefer them for whole elements "
-				     "and scene-wide passes.\n";
+				     "and scene-wide passes. file_build_plan (optional) tracks several elements.\n";
 			t += "Limits: render previews are capped at 256 px and 16 spp. Responses carry images as "
 			     "image blocks (not text).";
 			return t;

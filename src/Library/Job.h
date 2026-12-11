@@ -523,23 +523,47 @@ namespace RISE
 	public:
 		Job( );
 
+		//! Test seam (doc 93 P4): the public accessors that read live scene state -- a manager, the retained
+		//! Document, the head version, the load identity, the enumerations, the animations and variants, the
+		//! simulation graph, the rasterizer registry -- report their name here; the plain counters and render
+		//! settings (GetLightTopologyGeneration, GetProgress, GetLightSampleRRThreshold) do not.  A commit on another thread frees the
+		//! Document and rebuilds the managers, so a session served off the window's thread may call these only
+		//! with the controller's commit lock held.  AgentLiveReadTest installs a hook that checks this over
+		//! every routable verb.  Null in the product.
+		struct LiveReadProbe
+		{
+			typedef void ( *Hook )( const Job* job, const char* accessor );
+			static std::atomic<Hook> sHook;
+			static void Note( const Job* job, const char* accessor )
+			{
+				if( const Hook h = sHook.load( std::memory_order_acquire ) ) h( job, accessor );
+			}
+			//! `value`, read before the hook runs: a commit the hook makes then leaves the caller holding
+			//! exactly what an unlocked reader would hold (a use-after-free under ASan).
+			template <class T> static T Of( const Job* job, const char* accessor, T value )
+			{
+				Note( job, accessor );
+				return value;
+			}
+		};
+
 		//
 		// Getters from the IJobPriv interface
 		//
-		IScenePriv*					GetScene()			{ return pScene; };
-		IGeometryManager*			GetGeometries()		{ return pGeomManager; };
-		ICameraManager*				GetCameras()		{ return pCameraManager; };
-		IPainterManager*			GetPainters()		{ return pPntManager; };
-		IScalarPainterManager*		GetScalarPainters()	{ return pScalarPntManager; };
-		IFunction1DManager*			GetFunction1Ds()	{ return pFunc1DManager; };
-		IFunction2DManager*			GetFunction2Ds()	{ return pFunc2DManager; };
-		IMaterialManager*			GetMaterials()		{ return pMatManager; };
-		IShaderManager*				GetShaders()		{ return pShaderManager; };
-		IShaderOpManager*			GetShaderOps()		{ return pShaderOpManager; };
-		IModifierManager*			GetModifiers()		{ return pModManager; };
-		IObjectManager*				GetObjects()		{ return pObjectManager; };
-		ILightManager*				GetLights()			{ return pLightManager; };
-		IRasterizer*				GetRasterizer()		{ return pRasterizer; };
+		IScenePriv*					GetScene()			{ return LiveReadProbe::Of( this, "GetScene", pScene ); };
+		IGeometryManager*			GetGeometries()		{ return LiveReadProbe::Of( this, "GetGeometries", pGeomManager ); };
+		ICameraManager*				GetCameras()		{ return LiveReadProbe::Of( this, "GetCameras", pCameraManager ); };
+		IPainterManager*			GetPainters()		{ return LiveReadProbe::Of( this, "GetPainters", pPntManager ); };
+		IScalarPainterManager*		GetScalarPainters()	{ return LiveReadProbe::Of( this, "GetScalarPainters", pScalarPntManager ); };
+		IFunction1DManager*			GetFunction1Ds()	{ return LiveReadProbe::Of( this, "GetFunction1Ds", pFunc1DManager ); };
+		IFunction2DManager*			GetFunction2Ds()	{ return LiveReadProbe::Of( this, "GetFunction2Ds", pFunc2DManager ); };
+		IMaterialManager*			GetMaterials()		{ return LiveReadProbe::Of( this, "GetMaterials", pMatManager ); };
+		IShaderManager*				GetShaders()		{ return LiveReadProbe::Of( this, "GetShaders", pShaderManager ); };
+		IShaderOpManager*			GetShaderOps()		{ return LiveReadProbe::Of( this, "GetShaderOps", pShaderOpManager ); };
+		IModifierManager*			GetModifiers()		{ return LiveReadProbe::Of( this, "GetModifiers", pModManager ); };
+		IObjectManager*				GetObjects()		{ return LiveReadProbe::Of( this, "GetObjects", pObjectManager ); };
+		ILightManager*				GetLights()			{ return LiveReadProbe::Of( this, "GetLights", pLightManager ); };
+		IRasterizer*				GetRasterizer()		{ return LiveReadProbe::Of( this, "GetRasterizer", pRasterizer ); };
 
 		// Phase 6.1 getters.  HISTORICAL: the mutable versions fed the
 		// legacy streaming loader's population pass and the const versions
@@ -552,17 +576,17 @@ namespace RISE
 		// reseated).  Inline like the other manager getters; matches Job's
 		// no-`override` convention (see SetSuppressFileRasterizerOutputs
 		// comment).
-		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return pBaseTransforms.get(); }
-		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return pBaseTransforms.get(); }
-		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return pLoadedTransforms.get(); }
-		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return pLoadedTransforms.get(); }
+		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", pBaseTransforms.get() ); }
+		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", static_cast<const TransformSnapshot*>( pBaseTransforms.get() ) ); }
+		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", pLoadedTransforms.get() ); }
+		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", static_cast<const TransformSnapshot*>( pLoadedTransforms.get() ) ); }
 		// Model-B P5 Slice 6a: the CST-load file identity, read by the SaveEngine CST-save external-mod
 		// guard directly off the Job member (decoupled from pSourceSpanIndex).  Inline, no-`override`
 		// convention like the other getters.
-		const RISE::FileIdentity&	GetCstLoadFileIdentity() const		{ return mCstLoadFileIdentity; }
+		const RISE::FileIdentity&	GetCstLoadFileIdentity() const		{ LiveReadProbe::Note( this, "GetCstLoadFileIdentity" ); return mCstLoadFileIdentity; }
 		// Facet 5 slice 1a: the retained CST head's (uuid,revision) identity.  Inline, no-`override`
 		// convention like the other getters.
-		RISE::Cst::CstHeadVersion	GetCstHeadVersion() const			{ return mCstHeadVersion; }
+		RISE::Cst::CstHeadVersion	GetCstHeadVersion() const			{ return LiveReadProbe::Of( this, "GetCstHeadVersion", mCstHeadVersion ); }
 		// Model-B F2 slice S2a fix round 2 (P2-A): read-only accessor for pGlobalProgress -- see
 		// IJobPriv::GetProgress's doc.  Inline, no-`override` convention like the other getters.
 		IProgressCallback*			GetProgress() const					{ return pGlobalProgress.load( std::memory_order_acquire ); }
@@ -634,8 +658,8 @@ namespace RISE
 		//! The simulation a simulated_mesh_geometry is bound to by `source`
 		//! (empty when it is bound by a cache path or is not a simulated mesh).
 		bool SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const;
-		const std::string& GetSimulationSceneDirectory() const { return simulationSceneDirectory; }
-		Simulation::SceneSimulationGraph& SimulationGraph() { return *simulationGraph; }
+		const std::string& GetSimulationSceneDirectory() const { LiveReadProbe::Note( this, "GetSimulationSceneDirectory" ); return simulationSceneDirectory; }
+		Simulation::SceneSimulationGraph& SimulationGraph() { LiveReadProbe::Note( this, "SimulationGraph" ); return *simulationGraph; }
 
 		// L5d — suppress file_rasterizeroutput at parse time.
 		// See member-variable comment for rationale.
@@ -2419,7 +2443,7 @@ namespace RISE
 		//! thread-safe.  Takes effect at the next RefreshTransformSources.
 		typedef std::function<std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot>()> LiveSnapshotProvider;
 		void SetLiveTransformProvider( const std::string& simulation, LiveSnapshotProvider provider );
-		bool HasLiveTransformSources() const { return !liveTransformProviders.empty(); }
+		bool HasLiveTransformSources() const { LiveReadProbe::Note( this, "HasLiveTransformSources" ); return !liveTransformProviders.empty(); }
 		//! The transform_source objects that follow `simulation` (declaration order is not kept: by name).
 		std::vector<std::string> TransformSourceObjectsOf( const std::string& simulation ) const;
 
@@ -3662,7 +3686,7 @@ namespace RISE
 			const char* variantName
 			);
 
-		bool HasRetainedCstDocument() const { return pCstDocument != nullptr; }
+		bool HasRetainedCstDocument() const { return LiveReadProbe::Of( this, "HasRetainedCstDocument", pCstDocument != nullptr ); }
 		int ApplyCstParamEdit( const char* entityName, const char* entityKind, const char* role, int occ, const char* newValue );
 
 		//! Light-colour composite (2026-09-02 round 2): the ATOMIC multi-param form -- see the IJob virtual doc
@@ -3809,7 +3833,7 @@ namespace RISE
 		bool SetObjectMirror( const char* object_name, const char* axis );
 
 		//! P5: the retained canonical CST (null unless the scene was loaded via LoadAsciiSceneViaCst).
-		const RISE::Cst::Document*	GetCstDocument() const { return pCstDocument.get(); }
+		const RISE::Cst::Document*	GetCstDocument() const { return LiveReadProbe::Of( this, "GetCstDocument", pCstDocument.get() ); }
 
 		//! Runs an ascii script
 		/// \return TRUE if successful, FALSE otherwise
@@ -3885,11 +3909,11 @@ namespace RISE
 		bool DeclareSceneVariant( const char* name, const char* active_camera );
 		bool SetActiveSceneVariant( const char* name );
 		bool GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const;
-		const std::map<String,String>& GetSceneVariantCameras() const { return sceneVariantCameras; }
-		const String& GetActiveSceneVariantName() const { return activeSceneVariant; }
-		unsigned int GetSceneVariantCount() const { return (unsigned int)sceneVariantCameras.size(); }
+		const std::map<String,String>& GetSceneVariantCameras() const { LiveReadProbe::Note( this, "GetSceneVariantCameras" ); return sceneVariantCameras; }
+		const String& GetActiveSceneVariantName() const { LiveReadProbe::Note( this, "GetActiveSceneVariantName" ); return activeSceneVariant; }
+		unsigned int GetSceneVariantCount() const { LiveReadProbe::Note( this, "GetSceneVariantCount" ); return (unsigned int)sceneVariantCameras.size(); }
 		bool GetSceneVariantName( unsigned int idx, char* buf, const unsigned int bufLen ) const;
-		bool HasSceneVariants() const { return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
+		bool HasSceneVariants() const { LiveReadProbe::Note( this, "HasSceneVariants" ); return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
 		void ClearSceneVariants() { sceneVariantCameras.clear(); activeSceneVariant.clear(); }
 
 		//! Sets progress class to report progress for anything we do
@@ -3941,7 +3965,7 @@ namespace RISE
 
 		// Rasterizer registry — see IJob.h for the contract.
 		bool         SetActiveRasterizer( const char* name );
-		std::string  GetActiveRasterizerName() const { return activeRasterizerName; }
+		std::string  GetActiveRasterizerName() const { return LiveReadProbe::Of( this, "GetActiveRasterizerName", activeRasterizerName ); }
 		unsigned int GetRasterizerTypeCount() const;
 		std::string  GetRasterizerTypeName( unsigned int idx ) const;
 		bool         SetRasterizerParameter( const char* rasterizerName,
