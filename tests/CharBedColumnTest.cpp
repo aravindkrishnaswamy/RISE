@@ -1,2 +1,73 @@
-#include <cstdio>
-int main(){std::puts("SKIP: char bed scaffold only");return 0;}
+#include "../src/Library/Simulation/Bed/CharBedColumn.h"
+#include "../src/Library/Utilities/FireSimulationRecords.h"
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <limits>
+using namespace RISE::Simulation::CharBed;
+namespace {
+unsigned passed=0,failed=0;
+constexpr double Sigma=5.670374419e-8;
+void Check(bool ok,const char* label){if(ok)++passed;else{++failed;std::cerr<<"FAIL: "<<label<<'\n';}}
+bool Near(double a,double b,double rel=2e-12){return std::isfinite(a)&&std::isfinite(b)&&std::abs(a-b)<=rel*std::max({1.0,std::abs(a),std::abs(b)});}
+double Black(double t){return Sigma*t*t*t*t;}
+bool Advance(const Materials& m,const CellState& s,const CellForcing& f,const Options& o,double dt,StepResult& out){std::string e;const bool ok=AdvanceCell(m,s,f,o,dt,out,e);if(!ok)std::cerr<<"advance diagnostic: "<<e<<'\n';return ok;}
+void Conservation(const StepResult& r,const CellForcing& f,double dt){
+ const double net=r.radiationNetWPerM2-r.floorHeatingWPerM3*f.cellHeightM+f.depositionEnthalpyWPerM2-
+  (r.waterVaporEnthalpyWPerM3+r.fuelVaporEnthalpyWPerM3)*f.cellHeightM-r.pyrolysisReactionWPerM2;
+ Check(Near(r.finalEnthalpyJPerM2-r.initialEnthalpyJPerM2,dt*net,2e-11),"bed/gas/radiation/reaction First-Law ledger closes");
+}
+void Columns(){
+ std::string e;std::vector<double> out;
+ for(double t:{300.0,373.15,1200.0})for(double k:{0.0,1e-16,0.3,1e5}){
+  ColumnGrid g;g.nx=3;g.ny=2;g.nz=5;g.cellHeightM=.17;g.topTemperatureK=t;g.cells.resize(30);
+  for(auto& c:g.cells){c.temperatureK=t;c.co2AbsorptionPerM=k;c.coreWaterAbsorptionPerM=2*k;c.companionWaterAbsorptionPerM=3*k;c.sootAbsorptionPerM=4*k;c.sprayAbsorptionPerM=5*k;}
+  Check(SweepFloorIrradiance(g,out,e),"isothermal total-species column accepted");Check(out.size()==6,"column output is two-dimensional");
+  for(double q:out)Check(q==Black(t),"isothermal column is exactly sigma T^4 for every optical depth");
+ }
+ for(unsigned selected=0;selected<5;++selected){
+  ColumnGrid g;g.nx=2;g.ny=3;g.nz=7;g.cellHeightM=.2;g.topTemperatureK=700;g.cells.resize(42);
+  for(std::size_t z=0;z<g.nz;++z)for(std::size_t j=0;j<g.ny;++j)for(std::size_t i=0;i<g.nx;++i){auto& c=g.cells[i+g.nx*(j+g.ny*z)];c.temperatureK=300+100*z+7*j+3*i;
+   double* fields[]={&c.co2AbsorptionPerM,&c.coreWaterAbsorptionPerM,&c.companionWaterAbsorptionPerM,&c.sootAbsorptionPerM,&c.sprayAbsorptionPerM};*fields[selected]=.2+.1*z+.03*j+.01*i;}
+  Check(SweepFloorIrradiance(g,out,e),"each species independently contributes to floor radiation");
+  if(out.size()!=g.nx*g.ny)continue;
+  for(std::size_t j=0;j<g.ny;++j)for(std::size_t i=0;i<g.nx;++i){long double below=0,expected=0;
+   for(std::size_t z=0;z<g.nz;++z){const auto& c=g.cells[i+g.nx*(j+g.ny*z)];const long double tau=(c.co2AbsorptionPerM+c.coreWaterAbsorptionPerM+c.companionWaterAbsorptionPerM+c.sootAbsorptionPerM+c.sprayAbsorptionPerM)*g.cellHeightM;
+    expected+=Black(c.temperatureK)*(-std::expm1(-tau))*std::exp(-below);below+=tau;}
+   expected+=Black(g.topTemperatureK)*std::exp(-below);Check(Near(out[i+g.nx*j],static_cast<double>(expected)),"column matches independent sum of attenuated layer sources");}
+ }
+ ColumnGrid bad;bad.cells.resize(1);bad.cells[0].sprayAbsorptionPerM=-1;out={123};
+ Check(!SweepFloorIrradiance(bad,out,e)&&out==std::vector<double>{123},"negative absorption refuses without mutating output");
+ bad.cells[0].sprayAbsorptionPerM=0;bad.nx=std::numeric_limits<std::size_t>::max();bad.ny=2;
+ Check(!SweepFloorIrradiance(bad,out,e)&&out==std::vector<double>{123},"overflowing grid dimensions refuse before indexing");
+}
+void BedCells(){
+ Materials m;std::string e;const bool materials=DefaultMaterials(m,e);Check(materials,"default JANAF bed materials load");if(!materials)return;
+ const auto& ref=RISE::FireSimulationMethaneRecord::PhysicalV1();
+ for(double t:{300.0,373.15,1000.0,2000.0,5000.0}){double h=0;CellState s;s.charMassKGPerM2=2;s.temperatureK=t;
+  Check(ref.SensibleEnthalpyJPerKG("C(gr)",t,h,&e)&&Near(Enthalpy(m,s),2*h),"bed char enthalpy matches frozen JANAF graphite");}
+ for(double t:{300.0,373.15}){CellState s;s.waterMassKGPerM2=.05;s.temperatureK=t;CellForcing f;f.incidentRadiationWPerM2=Black(t);f.gasTemperatureK=t;f.convectionWPerM2K=20;Options o;StepResult r;
+  Check(Advance(m,s,f,o,.1,r),"isothermal wet bed advances");Check(r.state.temperatureK==t&&r.state.waterMassKGPerM2==s.waterMassKGPerM2,"wet bed zero-drift at300K and373.15K");
+  Check(r.waterEvaporationKGPerM2S==0&&r.floorHeatingWPerM3==0&&r.radiationNetWPerM2==0,"equilibrium has zero sources and nonnegative evaporation");Conservation(r,f,.1);}
+ CellState dry,target=dry;CellForcing heat;Options noRad;noRad.emissivity=0;StepResult hot;target.temperatureK=800;heat.depositionEnthalpyWPerM2=(Enthalpy(m,target)-Enthalpy(m,dry))/.25;
+ Check(Advance(m,dry,heat,noRad,.25,hot)&&Near(hot.state.temperatureK,800),"implicit JANAF heating reaches independent enthalpy target");Conservation(hot,heat,.25);
+ CellForcing clamp;clamp.gasTemperatureK=400;clamp.convectionWPerM2K=100;clamp.cellHeightM=.1;clamp.gasHeadroomAbove300JPerM3=1000;StepResult cooled;
+ Check(Advance(m,dry,clamp,noRad,1,cooled),"cold bed solves with finite gas cooling headroom");Check(cooled.floorHeatingWPerM3==-1000&&cooled.unextractedCoolingJPerM2>0,"volumetric cooling stops at300K headroom");
+ Check(Near(cooled.finalEnthalpyJPerM2-cooled.initialEnthalpyJPerM2,100),"throttled cooling gives only realizable energy to bed");Conservation(cooled,clamp,1);
+ CellState wet;wet.waterMassKGPerM2=.2;wet.temperatureK=350;CellForcing evap;evap.gasTemperatureK=350;evap.requestedWaterEvaporationKGPerM2S=.01;evap.cellHeightM=.125;evap.depositionEnthalpyWPerM2=.01*m.water.LatentHeat(350);StepResult vapor;
+ Check(Advance(m,wet,evap,noRad,.1,vapor)&&Near(vapor.state.temperatureK,350),"latent-only heating supports isothermal evaporation");Check(Near(vapor.state.waterMassKGPerM2,.199)&&Near(vapor.waterVaporSourceKGPerM3S,.08),"evaporation has exact bottom-cell dz scaling");
+ Check(Near(vapor.waterVaporEnthalpyWPerM3,.08*m.water.VaporEnthalpy(350)),"companion vapor carries anchored vapor enthalpy");Conservation(vapor,evap,.1);
+ CellForcing dep;dep.waterDepositionKGPerM2S=.05;dep.depositionEnthalpyWPerM2=.05*m.water.LiquidEnthalpy(300);StepResult deposited;
+ Check(Advance(m,wet,dep,noRad,.1,deposited)&&deposited.state.temperatureK<350,"cold deposited water cools bed implicitly");Check(Near(deposited.state.waterMassKGPerM2,.205),"deposition mass commits once");Conservation(deposited,dep,.1);
+ CellState thin=dry;thin.waterMassKGPerM2=.002;CellForcing cap;cap.requestedWaterEvaporationKGPerM2S=10;target=thin;target.temperatureK=500;cap.depositionEnthalpyWPerM2=(Enthalpy(m,target)-Enthalpy(m,thin))/.1+.02*m.water.LatentHeat(500);StepResult all;
+ Check(Advance(m,thin,cap,noRad,.1,all)&&Near(all.state.temperatureK,500),"complete evaporation supports dry hot final bed");Check(all.state.waterMassKGPerM2==0&&Near(all.waterEvaporationKGPerM2S,.02),"evaporation capped by frozen inventory");Conservation(all,cap,.1);
+ CellState fuel=dry;fuel.fuelMassKGPerM2=.001;CellForcing pyr;pyr.requestedPyrolysisKGPerM2S=1;pyr.pyrolysisExcessJPerKG=1e5;target=fuel;target.temperatureK=600;pyr.depositionEnthalpyWPerM2=(Enthalpy(m,target)-Enthalpy(m,fuel))/.2+.005*(m.fuel.LatentHeat(600)+pyr.pyrolysisExcessJPerKG);StepResult gas;
+ Check(Advance(m,fuel,pyr,noRad,.2,gas)&&Near(gas.state.temperatureK,600),"inventory-capped pyrolysis solves thermal equation");Check(gas.state.fuelMassKGPerM2==0&&Near(gas.fuelOutgassingKGPerM2S,.005)&&Near(gas.pyrolysisReactionWPerM2,500),"fuel and reaction energy separately conserved");Conservation(gas,pyr,.2);
+ StepResult untouched;untouched.state.temperatureK=4321;CellForcing impossible;impossible.requestedWaterEvaporationKGPerM2S=1;
+ Check(!AdvanceCell(m,thin,impossible,noRad,1,untouched,e)&&untouched.state.temperatureK==4321,"missing physical root refuses without mutating output");impossible.requestedWaterEvaporationKGPerM2S=-1;
+ Check(!AdvanceCell(m,thin,impossible,noRad,1,untouched,e)&&untouched.state.temperatureK==4321,"negative evaporation refuses instead of condensing");
+ CellForcing overheat;target=wet;target.temperatureK=450;overheat.depositionEnthalpyWPerM2=Enthalpy(m,target)-Enthalpy(m,wet);Check(!AdvanceCell(m,wet,overheat,noRad,1,untouched,e),"retained liquid above boiling refuses rather than inventing kinetics");
+ StepResult replay;Check(Advance(m,wet,evap,noRad,.1,replay)&&replay.state.temperatureK==vapor.state.temperatureK&&replay.finalEnthalpyJPerM2==vapor.finalEnthalpyJPerM2,"tentative trial repeats bit-identically");Check(wet.temperatureK==350&&wet.waterMassKGPerM2==.2,"trial never mutates frozen input");
+}
+}
+int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
