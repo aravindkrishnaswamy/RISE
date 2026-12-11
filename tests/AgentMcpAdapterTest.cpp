@@ -2064,8 +2064,8 @@ int main()
 				const bool isListed = listed.count( name ) != 0;
 				if( ex ) {
 					Check( !routable && !isListed,
-					       "P6 " + label + ": '" + name + "' is a listed exception (" + ex->reason + ") and is still hidden; "
-					       "if it is now routable, delete the exception" );
+					       "P6 " + label + ": '" + name + "' is a listed exception (" + ex->reason + ") but is now listed or routable: "
+					       "the exception is stale, delete it from kExceptions" );
 				} else {
 					Check( routable && isListed,
 					       "P6 " + label + ": in-app tool '" + name + "' is listed and routable for an external session "
