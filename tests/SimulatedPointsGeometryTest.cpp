@@ -36,6 +36,7 @@
 #include "../src/Library/Rendering/InteractivePelRasterizer.h"
 #include "../src/Library/Geometry/SimulatedPointsGeometry.h"
 #include "../src/Library/Geometry/SphereGeometry.h"
+#include "../src/Library/Objects/Object.h"
 #include "../src/Library/Simulation/SimulatedPointsSource.h"
 #include "../src/Library/Simulation/SimulationCache.h"
 #include "../src/Library/Simulation/SimulationHost.h"
@@ -849,6 +850,26 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  options.areaLightMinTemperatureK=1300;cloud=Bind(root,options,error);
  Check(cloud && cloud->CanBeAreaLight() && cloud->GetArea()==0,"V2 quenched cloud has zero area but keeps permission");
  safe_release(cloud);
+ // Two equal spheres at separation one: each hides a cap of area pi.
+ frame.positions={Bits(0),Bits(0),Bits(0),Bits(1),Bits(0),Bits(0)};
+ frame.radii={Bits(1),Bits(1)};frame.attributes[0].values={Bits(1200),Bits(1200)};
+ const auto overlapRoot=scratch/"area-overlap";
+ Check(WriteCache(overlapRoot,fx,96,1,"preview",{{0,frame}}),"overlap area cache");
+ options.areaLightMinTemperatureK=500;options.source.colorAttribute="temperature";
+ cloud=Bind(overlapRoot,options,error);Check(cloud!=nullptr,"overlap area cloud binds",error);if(!cloud)return;
+ Object* object=new Object(cloud);object->FinalizeTransformations();
+ unsigned buriedCount=0;bool allColors=true;constexpr unsigned count=65536;
+ for(unsigned i=0;i<count;++i) {
+  bool buried=false,hasColor=false;RISEPel color;
+  const Point3 prand(SobolSequence::Sample(i,0,177u),SobolSequence::Sample(i,1,177u),SobolSequence::Sample(i,2,177u));
+  object->SampleAreaLightPoint(&p,&n,&uv,prand,buried,hasColor,color);
+  buriedCount+=buried;allColors=allColors && hasColor && color[0]==1200 && color[1]==1200 && color[2]==1200;
+ }
+ Check(std::abs(double(buriedCount)/count-.25)<.001,"V2 buried samples are counted zero draws, never resampled");
+ Check(allColors,"V2 sampled emitter preserves vertex color");
+ Check(std::abs(object->GetArea()*(1-double(buriedCount)/count)-6*PI)<.03,"V2 overlap union surface area oracle");
+ object->release();cloud->release();
+
 }
 }
 

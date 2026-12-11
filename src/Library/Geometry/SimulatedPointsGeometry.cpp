@@ -74,9 +74,14 @@ namespace
 
 SimulatedPointsGeometry* SimulatedPointsGeometry::Create( const std::string& cacheRoot, const Options& options, std::string& error )
 {
+	Options resolved=options;
+	if(resolved.allowAreaLight) {
+		if(resolved.temperatureAttribute.empty() || !std::isfinite(resolved.areaLightMinTemperatureK) || resolved.areaLightMinTemperatureK<0) { error="invalid points area-light temperature policy";return nullptr; }
+		resolved.source.temperatureAttribute=resolved.temperatureAttribute;
+	}
 	std::unique_ptr<Simulation::PointsCacheSource> source;
-	if( !Simulation::PointsCacheSource::Open( cacheRoot, options.source, source, error ) ) return nullptr;
-	SimulatedPointsGeometry* g = new SimulatedPointsGeometry( options, std::move( source ) );
+	if( !Simulation::PointsCacheSource::Open( cacheRoot, resolved.source, source, error ) ) return nullptr;
+	SimulatedPointsGeometry* g = new SimulatedPointsGeometry( resolved, std::move( source ) );
 	// The bind frame at its own time, no shutter.
 	const double t = Simulation::PointsFrameSceneTime( *g->m_source, g->m_source->BindIndex() );
 	if( !g->PrepareFrame( RenderTimeSupport{ t, t, t }, error, nullptr ) ) {
@@ -155,7 +160,7 @@ void SimulatedPointsGeometry::Install( State& next )
 {
 	// Blur state first: the BVH build reads the element boxes.
 	m_centre.swap( next.centre ); m_open.swap( next.open ); m_close.swap( next.close );
-	m_radius.swap( next.radius ); m_color.swap( next.color );
+	m_radius.swap( next.radius ); m_color.swap( next.color ); m_temperature.swap(next.temperature);
 	std::swap( m_blur, next.blur ); std::swap( m_hidden, next.hidden );
 	std::swap( m_openTime, next.openTime ); std::swap( m_closeTime, next.closeTime ); std::swap( m_nominal, next.nominal );
 	std::swap( m_installedFrame, next.frame );
@@ -163,7 +168,12 @@ void SimulatedPointsGeometry::Install( State& next )
 	m_invSpan = m_closeTime > m_openTime ? 1.0 / ( m_closeTime - m_openTime ) : 0.0;
 	m_area = 0;
 	m_maxRadius = 0;
-	for( const Scalar r : m_radius ) { m_area += FOUR_PI * r * r; m_maxRadius=std::max(m_maxRadius,r); }
+	m_areaCDF.clear();m_areaCDF.reserve(m_radius.size());
+	for(std::size_t i=0;i<m_radius.size();++i) {
+		const Scalar r=m_radius[i];m_maxRadius=std::max(m_maxRadius,r);
+		if(!m_options.allowAreaLight || (i<m_temperature.size() && m_temperature[i]>=m_options.areaLightMinTemperatureK)) m_area+=FOUR_PI*r*r;
+		m_areaCDF.push_back(m_area);
+	}
 
 	m_elements.resize( m_radius.size() );
 	for( std::uint32_t i = 0; i < m_elements.size(); ++i ) m_elements[i] = i;
@@ -251,14 +261,14 @@ bool SimulatedPointsGeometry::PrepareFrame( const RenderTimeSupport& support, st
 		}
 		if( !m_blur ) return true;
 		// Hold the previous frame's nominal centres without its keys.
-		next.centre = m_centre; next.radius = m_radius; next.color = m_color;
+		next.centre = m_centre; next.radius = m_radius; next.color = m_color; next.temperature=m_temperature;
 		next.frame = m_installedFrame; next.identity = m_identity + "|held";
 	} else {
 		if( sample.identity == m_identity && !m_hidden && m_openTime == support.open && m_closeTime == support.close &&
 			m_nominal == support.nominal ) return true;
 		ToPoints( sample.nominal, next.centre );
 		next.radius.assign( sample.radii.begin(), sample.radii.end() );
-		next.color.swap( sample.colors );
+		next.color.swap( sample.colors );next.temperature.swap(sample.temperatures);
 		if( !sample.open.empty() ) {
 			ToPoints( sample.open, next.open );
 			ToPoints( sample.close, next.close );
@@ -454,6 +464,10 @@ BoundingBox SimulatedPointsGeometry::GenerateBoundingBox() const
 
 void SimulatedPointsGeometry::UniformRandomPoint( Point3* point, Vector3* normal, Point2* coord, const Point3& prand ) const
 {
+	if(m_options.allowAreaLight) {
+		AreaLightSample sample;SampleAreaLightPoint(prand,sample);
+		if(point)*point=sample.point;if(normal)*normal=sample.normal;if(coord)*coord=sample.coord;return;
+	}
 	if( m_radius.empty() ) {
 		if( point ) *point = Point3( 0, 0, 0 );
 		if( normal ) *normal = Vector3( 0, 0, 1 );
@@ -467,6 +481,34 @@ void SimulatedPointsGeometry::UniformRandomPoint( Point3* point, Vector3* normal
 	if( point ) *point = Point3( p.x + m_centre[i].x, p.y + m_centre[i].y, p.z + m_centre[i].z );
 	if( normal ) *normal = n;
 	if( coord ) GeometricUtilities::SphereTextureCoord( Vector3( 0.0, 1.0, 0.0 ), Vector3( -1.0, 0.0, 0.0 ), n, *coord );
+}
+
+void SimulatedPointsGeometry::SampleAreaLightPoint(const Point3& prand,AreaLightSample& sample) const {
+ sample=AreaLightSample();sample.point=Point3(0,0,0);sample.normal=Vector3(0,0,1);sample.coord=Point2(0,0);
+ if(!m_options.allowAreaLight || m_hidden || !(m_area>0) || m_areaCDF.empty())return;
+ const Scalar draw=std::min(std::nextafter(m_area,Scalar(0)),std::max(Scalar(0),prand.z)*m_area);
+ const auto found=std::upper_bound(m_areaCDF.begin(),m_areaCDF.end(),draw);
+ const std::size_t i=std::size_t(found-m_areaCDF.begin());if(i>=m_radius.size())return;
+ sample.primitive=static_cast<std::uint32_t>(i);
+ const Point3 p=GeometricUtilities::PointOnSphere(Point3(0,0,0),m_radius[i],Point2(prand.x,prand.y));
+ const Point3 center=CentreAt(sample.primitive,m_blur?ShutterFraction():Scalar(0));
+ sample.point=Point3(p.x+center.x,p.y+center.y,p.z+center.z);
+ sample.normal=Vector3Ops::Normalize(Vector3(p.x,p.y,p.z));
+ GeometricUtilities::SphereTextureCoord(Vector3(0,1,0),Vector3(-1,0,0),sample.normal,sample.coord);
+ sample.hasColor=!m_color.empty();if(sample.hasColor)sample.color=RISEPel(m_color[3*i],m_color[3*i+1],m_color[3*i+2]);
+ sample.valid=true;
+}
+bool SimulatedPointsGeometry::AreaLightPointBuried(const AreaLightSample& sample) const {
+ if(!sample.valid || !m_bvh)return true;
+ bool buried=false;const Scalar f=m_blur?ShutterFraction():Scalar(0);
+ const Point3 own=CentreAt(sample.primitive,f);
+ m_bvh->ForEachPointOverlap(sample.point,Scalar(0),[&](std::uint32_t i){
+  if(i==sample.primitive)return true;
+  const Point3 center=CentreAt(i,f);const Vector3 offset(sample.point.x-center.x,sample.point.y-center.y,sample.point.z-center.z);
+  const bool duplicate=i<sample.primitive && center.x==own.x && center.y==own.y && center.z==own.z && m_radius[i]==m_radius[sample.primitive];
+  if(duplicate || Vector3Ops::SquaredModulus(offset)<m_radius[i]*m_radius[i]) {buried=true;return false;}
+  return true;
+ });return buried;
 }
 
 bool SimulatedPointsGeometry::SphereInterval( const Ray& ray, std::uint32_t i, Scalar f,
