@@ -2225,6 +2225,9 @@ int main()
 				                       "populate_scene", "environment_scene", "frame_scene" } )
 					for( const std::string* t : { &commit, &read, &hprop, &review } )
 						Check( ( t->find( v ) != std::string::npos ) == ( t == &commit ), std::string( "P4 only the Commit recipe names " ) + v );
+				for( const std::string* t : { &commit, &read, &hprop, &review } )
+					Check( t->find( "its props)" ) != std::string::npos && t->find( "its props, the ground" ) == std::string::npos && t->find( "ground" ) != std::string::npos,
+					       "P4 the ground is added to the whole scene, not declared as an element that may hold no ground" );
 				Check( commit.find( "Nothing enforces it" ) != std::string::npos, "P4 the recipe says it is optional" );
 				Check( commit.size() <= 1851, "P4 the Commit recipe is no longer than before (" + std::to_string( commit.size() ) + ")" );
 				std::printf( "    rise_build_scene: Commit %zu, Read %zu, Headless/Propose %zu, Review %zu bytes\n",

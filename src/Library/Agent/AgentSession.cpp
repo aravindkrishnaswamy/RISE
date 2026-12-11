@@ -1410,6 +1410,12 @@ namespace RISE
 			return has;
 		}
 
+		const RISE::Cst::Document* AgentSession::DocumentToWalk_( RISE::Cst::Document& copy ) const
+		{
+			if( mExternalHarness ) return ReadHeadDocumentCopy_( copy ) ? &copy : nullptr;
+			return mJob ? mJob->GetCstDocument() : nullptr;
+		}
+
 		std::string AgentSession::ReadSchema( const std::string& keyword ) const
 		{
 			if( keyword.empty() ) return SchemaGenAll();
@@ -3613,6 +3619,58 @@ namespace RISE
 		, armed( ( s.mOutputPathArmed && s.mOutputPathVeto ) || s.mHostCommitVeto )
 		{
 			if( armed ) ( void )TakeLastCstCommitVetoMessage();   // start clean
+			if( s.mExternalHarness ) log.reset( new ScopedLogCapture() );
+		}
+
+		namespace
+		{
+			//! Doc 93 P4: the text between the first `open` and the next "`" in `s`, or "".
+			std::string Quoted_( const std::string& s, const std::string& open )
+			{
+				const std::size_t a = s.find( open );
+				if( a == std::string::npos ) return std::string();
+				const std::size_t b = s.find( '`', a + open.size() );
+				return b == std::string::npos ? std::string() : s.substr( a + open.size(), b - a - open.size() );
+			}
+
+			//! Doc 93 P4: an issue from what the derive logged, for a refusal the static analysis could not
+			//! explain.  `name` is the chunk's own.
+			void AttachDeriveReason_( std::vector<AgentChunkIssue>& issues, const std::string& why, const std::string& name )
+			{
+				if( !issues.empty() || why.empty() || why.find( "see log" ) != std::string::npos ) return;
+				AgentChunkIssue i;
+				if( why.find( "duplicate" ) != std::string::npos && why.find( "name `" ) != std::string::npos ) {
+					i.param = "name"; i.value = name; i.reason = "duplicate_name";
+				}
+				else if( why.find( "parameter `" ) != std::string::npos && why.find( "expects" ) != std::string::npos ) {
+					i.param  = Quoted_( why, "parameter `" );
+					i.value  = Quoted_( why, "got `" );
+					if( i.value.empty() ) i.value = Quoted_( why.substr( why.find( "expects" ) ), "in `" );
+					i.reason = "invalid_value";
+				}
+				else {
+					i.reason = "derive_failed";
+					i.detail = why;
+				}
+				issues.push_back( i );
+			}
+
+			//! The derive's reason at the end of an insert refusal ("... head unchanged: <keyword>: <reason>").
+			std::string ReasonInMessage_( const std::string& message, const std::string& keyword )
+			{
+				const std::string head = "head unchanged: " + keyword + ": ";
+				const std::size_t at = message.find( head );
+				if( keyword.empty() || at == std::string::npos ) return std::string();
+				const std::string t = message.substr( at + head.size() );
+				return t.substr( 0, t.find( " ACTIONABLE: " ) );
+			}
+
+			void AttachPatchDeriveReason_( AgentPatchResult& r, const std::string& why )
+			{
+				if( r.applied || !r.issues.empty() || why.empty() || why.find( "see log" ) != std::string::npos ) return;
+				AttachDeriveReason_( r.issues, why, std::string() );
+				r.message += ": " + why;
+			}
 		}
 
 		void AgentSession::CommitVetoScope_::FoldInto( std::string& message )
@@ -3643,7 +3701,8 @@ namespace RISE
 			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse (CheckOutputPathDelta_)
 		}
 
-		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const
+		std::string AgentSession::CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch, bool* outUnapplied,
+		                                                         RISE::Cst::Document* outDoc ) const
 		{
 			if( !mOutputPathArmed || !mOutputPathPrechecks ) return std::string();
 			// NO pre-filter (review P1-1): a value of ANY parameter can open a
@@ -3665,9 +3724,12 @@ namespace RISE
 			// Review round 2 (P1): a patch that does not apply to the document it is judged against is REFUSED,
 			// not waved through -- in a batch that document is the preview, and an element that does not apply
 			// there can still land on the real head at flush when an earlier element is dropped.
-			if( !ApplyEditToDocumentCopy_( work, e ) )
+			if( !ApplyEditToDocumentCopy_( work, e ) ) {
+				if( outUnapplied ) *outUnapplied = true;
+				if( outDoc )       *outDoc = headDoc;
 				return "this edit does not apply to the document it would commit to (entity/param not found, or an "
 				       "earlier element of this batch changed its target), so its output paths cannot be checked";
+			}
 			return CheckOutputPathDelta_( headDoc, work );   // tree AND re-parse
 		}
 
@@ -10951,6 +11013,29 @@ namespace RISE
 			                                     const std::string& target, const std::string& kind,
 			                                     const std::string& param, const std::string& value );
 
+			//! Doc 93 P4: a target that names no chunk may be meant for one that has no name (the starter's
+			//! camera, the film, the rasterizer): say how that one is addressed.  "" when it does not fit.
+			std::string UnnamedChunkHint_( const RISE::Cst::Document& doc, const std::string& target, const std::string& kind )
+			{
+				if( target.empty() || RISE::Cst::DocFindByNameAnyRole( doc, target, nullptr, "", false ) != 0 ) return std::string();
+				std::string t = target;
+				for( char& c : t ) c = static_cast<char>( std::tolower( static_cast<unsigned char>( c ) ) );
+				const int n = RISE::Cst::DocItemCount( doc );
+				for( int i = 0; i < n; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk || !ChunkParamString_( it, "name" ).empty() ) continue;
+					const ChunkDescriptor* d = DescriptorForKeyword( String( it->role.c_str() ) );
+					if( !d ) continue;
+					const bool camera = d->category == ChunkCategory::Camera;
+					if( !camera && d->category != ChunkCategory::Film && d->category != ChunkCategory::Rasterizer ) continue;
+					const bool meant = t == it->role || ( kind.empty() ? false : RISE::Cst::RoleMatchesKindConstraint( it->role, kind ) ) ||
+						( camera && t.find( "cam" ) != std::string::npos ) || it->role.find( t ) != std::string::npos;
+					if( meant )
+						return " The scene's `" + it->role + "` has no name: address it with target \"\" and kind \"" + it->role + "\".";
+				}
+				return std::string();
+			}
+
 			//! G2 (2026-08-10, refuse-until-filed cap): folds a build-plan-gate
 			//! GIVE-UP notice into a std::string result field no matter which
 			//! `return` inside the caller actually fires.  The notice is only
@@ -11360,7 +11445,25 @@ namespace RISE
 			// Ahead of the External staging branch, so it guards proposals too.
 			// No-op unless an external MCP session armed it.
 			{
-				const std::string clause = CheckOutputPathDeltaForPatch_( patch );
+				bool unapplied = false;
+				RISE::Cst::Document judged;
+				const std::string clause = CheckOutputPathDeltaForPatch_( patch, &unapplied, &judged );
+				if( unapplied && mExternalHarness ) {
+					// Doc 93 P4: say what is wrong -- the name, the parameter or the value -- as an
+					// unarmed session's refusal does, not that a check could not run.
+					r.applied     = false;
+					r.retriable   = false;
+					r.rawCode     = 0;
+					r.status      = "rejected";
+					r.headVersion = ReadHeadVersion();
+					r.message     = "edit rejected: nothing in the document matches it -- head unchanged";
+					AttachParamEditRejectionIssues( r, judged, patch.target, patch.kind, patch.param, patch.value );
+					if( r.issues.empty() )
+						r.message += ". The target or the parameter was not found, the name fits more than one chunk (pass `kind`), "
+						             "or an earlier element of this call changed the target.";
+					r.message += UnnamedChunkHint_( judged, patch.target, patch.kind );
+					return r;
+				}
 				if( !clause.empty() ) {
 					r.applied     = false;
 					r.retriable   = false;
@@ -11908,6 +12011,7 @@ namespace RISE
 				else if( r.applied && haveOrphanPreDoc && ReadHeadDocumentAt_( r.headVersion, headDoc ) )
 					ApplyOrphanPressureCheck_( r, orphanPreDoc, headDoc,
 					                          patch.target, patch.kind, patch.param );
+				if( mExternalHarness && IsAnalysableRejection_( r ) ) AttachPatchDeriveReason_( r, ScopedLogCapture::FirstReason() );
 				return r;
 			}
 
@@ -12071,6 +12175,7 @@ namespace RISE
 			else if( r.applied && mJob->GetCstDocument() )
 				ApplyOrphanPressureCheck_( r, orphanPreDoc, *mJob->GetCstDocument(),
 				                          patch.target, patch.kind, patch.param );
+			if( mExternalHarness && code == 0 ) AttachPatchDeriveReason_( r, ScopedLogCapture::FirstReason() );
 			return r;
 		}
 
@@ -13306,14 +13411,40 @@ namespace RISE
 
 		struct AgentSession::BatchHead_
 		{
-			explicit BatchHead_( AgentSession& session )
+			//! `base` (external sessions only): the caller's baseHeadVersion, held for the whole call -- Stale()
+			//! says it already is not the head, and a commit onto any other head is refused.
+			explicit BatchHead_( AgentSession& session, const RISE::Cst::CstHeadVersion* base = nullptr )
 			: s( session ), mine( session.mOwnHead == nullptr )
 			, start( mine ? session.ReadHeadVersion() : session.mOwnHead->head )
+			, stale( base && *base != start )
 			, pin( session.mJob, own ), scope( mine && session.mController ? &pin : nullptr )
 			{
 				own.head   = start;
-				own.landed = true;   // note a foreign edit, never refuse: the caller pins with baseHeadVersion
+				own.landed = !base;   // without a base: note a foreign edit, never refuse
 				if( mine ) s.mOwnHead = &own;
+			}
+			bool Stale() const { return stale; }
+			//! Nothing of the call landed, because the head was no longer `base` at its commit.
+			bool Moved() const { return pin.Fired(); }
+			//! The refusal of one element of a call whose base is not the head.
+			AgentChunkResult Conflict( const std::string& chunkText, bool moved ) const
+			{
+				AgentChunkResult r;
+				const RISE::Cst::Document d = RISE::Cst::ParseToCst( chunkText );
+				for( int i = 0, n = RISE::Cst::DocItemCount( d ); i < n; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk ) continue;
+					r.kind = it->role;
+					r.name = ChunkParamString_( it, "name" );
+					break;
+				}
+				r.status      = "conflict";
+				r.headVersion = moved ? s.ReadHeadVersion() : start;
+				r.message     = moved
+					? std::string( "the document changed while this call was being prepared, so nothing was written -- re-read and retry" )
+					: "baseHeadVersion does not match the current head (revision " + std::to_string( start.revision ) +
+					  "), so nothing was written -- re-read and re-propose";
+				return r;
 			}
 			~BatchHead_() { if( mine ) s.mOwnHead = nullptr; }
 			//! The head this call's last commit left -- never one read back later, which
@@ -13328,6 +13459,7 @@ namespace RISE
 			AgentSession&                   s;
 			const bool                      mine;
 			const RISE::Cst::CstHeadVersion start;
+			const bool                      stale;
 			OwnHead_                        own;
 			const HandoffHeadPin_<OwnHead_> pin;
 			ScopedCstCommitVeto             scope;
@@ -13547,7 +13679,7 @@ namespace RISE
 			ApplyToBatchPreview_( pe.edit );
 			if( !pe.isInsert && have ) pe.orphanPostDoc = b.previewDoc;
 			b.pending.push_back( pe );
-			if( mForTestAfterDeferHook ) mForTestAfterDeferHook( pe.outIndex );
+			if( mForTestAfterDeferHook && !pe.edit.companion ) mForTestAfterDeferHook( pe.outIndex );
 		}
 
 		// Batched agent edits (2026-10-16): see the header doc.  Every per-element step below is the SINGLE
@@ -13562,6 +13694,18 @@ namespace RISE
 			edits.reserve( pend.size() );
 			for( std::size_t i = 0; i < pend.size(); ++i ) edits.push_back( pend[i].edit );
 			return CstBatchLaterLandedWriteSameSlot( edits, landed, k );
+		}
+
+		std::vector<std::size_t> AgentSession::NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
+		                                                          const std::vector<char>& companionIn, std::size_t k )
+		{
+			std::vector<std::size_t> with;
+			const std::vector<std::string>& needs = pend[k].edit.needs;
+			for( std::size_t i = 0; i < pend.size(); ++i )
+				if( pend[i].edit.companion && !companionIn[i] &&
+				    std::find( needs.begin(), needs.end(), pend[i].edit.provides ) != needs.end() )
+					with.push_back( i );
+			return with;
 		}
 
 		namespace
@@ -13602,6 +13746,10 @@ namespace RISE
 					msg += " -- refused at commit: " + vetoWhy;
 			};
 			auto finishInsert = [&]( AgentChunkResult& r, PendingBatchEdit_& p ) {
+				if( p.edit.companion ) {   // doc 93 P4: nobody asked for it, so nobody is told; it is the element's all the same
+					if( ResultMutatedDocument_( r ) ) AttributeChunkToActiveElement_( r.name, r.kind );
+					return;
+				}
 				foldVeto( r.message, r.applied );
 				r.message += p.autoParentNotice;                                   // AutoParentNoticeFold_
 				if( ResultMutatedDocument_( r ) )                                  // AttributeOnApply_
@@ -13612,6 +13760,7 @@ namespace RISE
 					( *batch.chunkOut )[ p.outIndex ] = r;
 			};
 			auto finishPatch = [&]( AgentPatchResult& r, PendingBatchEdit_& p ) {
+				if( p.edit.companion ) return;
 				foldVeto( r.message, r.applied );
 				if( ResultMutatedDocument_( r ) && !p.attrName.empty() )           // AttributePatchOnApply_
 					AttributeChunkToActiveElement_( p.attrName, p.attrKind );
@@ -13625,6 +13774,7 @@ namespace RISE
 			if( mController )
 			{
 				// LIVE.  A lone element goes through the single verb -- byte-identical to an undeferred call.
+				std::vector<std::pair<std::size_t, SceneEditController::AgentCommitResult> > companionResults;
 				auto noteOwn = [&]( const SceneEditController::AgentCommitResult& r ) {
 					if( r.applied || r.status == String( "diagnosed" ) ) NoteOwnCommit_( r.headVersion );
 				};
@@ -13646,6 +13796,26 @@ namespace RISE
 							AttributionOf_( *this ) );
 					noteOwn( r );
 					return r;
+				};
+				// Doc 93 P4, the per-element fallback: an element is committed together with the companions it
+				// needs that have not landed yet -- a batch of one element, which never asks for a fallback.
+				std::vector<char> companionIn( n, 0 );
+				auto liveElement = [&]( std::size_t k ) {
+					if( pend[k].edit.companion ) {
+						SceneEditController::AgentCommitResult held;   // it goes with the element that needs it
+						held.status = "rejected";
+						return held;
+					}
+					const std::vector<std::size_t> with = NeededCompanions_( pend, companionIn, k );
+					if( with.empty() || HostEnded_() ) return liveSingle( pend[k] );
+					std::vector<CstBatchEdit> edits;
+					for( std::size_t i = 0; i < with.size(); ++i ) edits.push_back( pend[with[i]].edit );
+					edits.push_back( pend[k].edit );
+					const std::vector<SceneEditController::AgentCommitResult> rs = mController->ApplyAgentEditBatch( edits, AttributionOf_( *this ) );
+					noteOwn( rs.back() );
+					if( rs.back().applied || rs.back().status == String( "diagnosed" ) )
+						for( std::size_t i = 0; i < with.size(); ++i ) { companionIn[with[i]] = 1; companionResults.push_back( std::make_pair( with[i], rs[i] ) ); }
+					return rs.back();
 				};
 				std::vector<SceneEditController::AgentCommitResult> crs;
 				if( n == 1 ) {
@@ -13672,17 +13842,18 @@ namespace RISE
 						// These fallback commits are per-element undo steps (each single verb pushes its own
 						// record; a CompositeBegin/End bracket cannot be used -- an open composite refuses agent
 						// commits by design).
-						for( std::size_t k = 0; k < n; ++k ) crs[k] = liveSingle( pend[k] );
+						for( std::size_t k = 0; k < n; ++k ) crs[k] = liveElement( k );
 						std::vector<char> landedFlags( n, 0 );
 						for( std::size_t k = 0; k < n; ++k ) landedFlags[k] = ( crs[k].rawCode >= 1 ) ? 1 : 0;
 						for( std::size_t k = 0; k < n; ++k ) {
 							// Structured flag (review round 3), never the message text.
 							if( crs[k].applied || !crs[k].wouldNotDerive ) continue;
 							if( LaterLandedPatchWritesSameSlot_( pend, landedFlags, k ) ) continue;
-							const SceneEditController::AgentCommitResult again = liveSingle( pend[k] );
+							const SceneEditController::AgentCommitResult again = liveElement( k );
 							// Landed = in the document (a diagnosed retry counts too; review round 4).
 							if( again.applied || again.status == String( "diagnosed" ) ) { crs[k] = again; landedFlags[k] = 1; }
 						}
+						for( std::size_t i = 0; i < companionResults.size(); ++i ) crs[companionResults[i].first] = companionResults[i].second;
 						const RISE::Cst::CstHeadVersion h = ReadHeadVersion();
 						for( std::size_t k = 0; k < crs.size(); ++k ) crs[k].headVersion = h;
 					}
@@ -13721,6 +13892,7 @@ namespace RISE
 							AttachChunkIssueWarnings( r, headDoc, p.applyText );
 						else if( IsAnalysableRejection_( r ) && readHeadAt( r.headVersion ) )
 							AttachRejectionIssues( r, headDoc, p.applyText );
+						if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 						finishInsert( r, p );
 					}
 					else
@@ -13738,6 +13910,7 @@ namespace RISE
 						else if( r.applied && p.haveOrphanPreDoc )
 							ApplyOrphanPressureCheck_( r, p.orphanPreDoc, p.orphanPostDoc,
 							                           p.patch.target, p.patch.kind, p.patch.param );
+						if( mExternalHarness ) AttachPatchDeriveReason_( r, n == 1 ? ScopedLogCapture::FirstReason() : std::string( cr.deriveReason.c_str() ) );
 						finishPatch( r, p );
 					}
 				}
@@ -13772,7 +13945,23 @@ namespace RISE
 				if( o.code >= 1 ) NoteOwnCommit_( mJob->GetCstHeadVersion() );
 				return o;
 			};
+			std::vector<char> companionIn( n, 0 );   // as on the live branch
 			std::vector<CstBatchOutcome> oc( n );
+			auto headlessElement = [&]( std::size_t k ) {
+				if( pend[k].edit.companion ) return CstBatchOutcome();
+				const std::vector<std::size_t> with = NeededCompanions_( pend, companionIn, k );
+				if( with.empty() ) return headlessSingle( pend[k] );
+				std::vector<CstBatchEdit> edits;
+				for( std::size_t i = 0; i < with.size(); ++i ) edits.push_back( pend[with[i]].edit );
+				edits.push_back( pend[k].edit );
+				std::vector<CstBatchOutcome> os;
+				mJob->ApplyCstEditBatch( edits, os );
+				if( os.back().code >= 1 ) {
+					NoteOwnCommit_( mJob->GetCstHeadVersion() );
+					for( std::size_t i = 0; i < with.size(); ++i ) { companionIn[with[i]] = 1; oc[with[i]] = os[i]; }
+				}
+				return os.back();
+			};
 			bool batchedRealization = false;
 			if( n == 1 ) {
 				oc[0] = headlessSingle( pend[0] );
@@ -13784,13 +13973,14 @@ namespace RISE
 					// Review P2-C: see the live branch -- per-element commits, then one in-order retry.
 					// Same retry restrictions as the live branch (headless has no policy gate at this layer: a
 					// code-0 refusal there is would-not-derive / unresolvable, so only the slot rule applies).
-					for( std::size_t k = 0; k < n; ++k ) oc[k] = headlessSingle( pend[k] );
+					for( std::size_t k = 0; k < n; ++k ) if( !companionIn[k] ) oc[k] = headlessElement( k );
 					std::vector<char> landedFlags( n, 0 );
 					for( std::size_t k = 0; k < n; ++k ) landedFlags[k] = ( oc[k].code >= 1 ) ? 1 : 0;
 					for( std::size_t k = 0; k < n; ++k ) {
 						if( oc[k].code != 0 ) continue;   // headless single primitives: code 0 IS would-not-derive / unresolvable
 						if( LaterLandedPatchWritesSameSlot_( pend, landedFlags, k ) ) continue;
-						const CstBatchOutcome again = headlessSingle( pend[k] );
+						if( pend[k].edit.companion ) continue;
+						const CstBatchOutcome again = headlessElement( k );
 						if( again.code > 0 ) { oc[k] = again; landedFlags[k] = 1; }
 					}
 				} else {
@@ -13839,6 +14029,7 @@ namespace RISE
 						AttachChunkIssueWarnings( r, *headDocPtr, p.applyText );
 					if( code == 0 && headDocPtr )
 						AttachRejectionIssues( r, *headDocPtr, p.applyText );
+					if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 					finishInsert( r, p );
 				}
 				else
@@ -13878,6 +14069,8 @@ namespace RISE
 					else if( r.applied && p.haveOrphanPreDoc )
 						ApplyOrphanPressureCheck_( r, p.orphanPreDoc, p.orphanPostDoc,
 						                           p.patch.target, p.patch.kind, p.patch.param );
+					if( mExternalHarness && code == 0 )
+						AttachPatchDeriveReason_( r, n == 1 ? ScopedLogCapture::FirstReason() : oc[k].wouldNotDerive ? oc[k].diag : std::string() );
 					finishPatch( r, p );
 				}
 			}
@@ -13885,7 +14078,7 @@ namespace RISE
 
 		bool AgentSession::InsertAutoParentActive_() const
 		{
-			return BuildProtocolActive_() && mBuildPhase == AgentBuildPhase::Pieces &&
+			return BuildProtocolActive_() && mBuildPhase == AgentBuildPhase::Pieces && !mSceneWidePass &&
 			       !mCreatingElementRoot && mAuthority != AgentAuthority::External &&
 			       mActiveElement < mBuildPlan.size();
 		}
@@ -13909,6 +14102,30 @@ namespace RISE
 		AgentChunkResult AgentSession::InsertChunk( const std::string& chunkText,
 		                                            const RISE::Cst::CstHeadVersion* baseOrNull )
 		{
+			if( mExternalHarness && !mEditBatch && InsertAutoParentActive_() ) {
+				// Doc 93 P4: an object inserted into an element may bring the element's root (and detach a
+				// composite's operands), so this is a batch of one element and its companions: one commit,
+				// judged against the caller's base, or none.
+				const BatchHead_ callHead( *this, baseOrNull );
+				if( callHead.Stale() ) return callHead.Conflict( chunkText, false );
+				std::vector<AgentChunkResult> out( 1 );
+				EditBatchCollector_ batch;
+				batch.chunkOut = &out;
+				{
+					struct BatchScope_
+					{
+						EditBatchCollector_*& slot;
+						~BatchScope_() { slot = nullptr; }
+					} batchScope{ mEditBatch };
+					mEditBatch = &batch;
+					const AgentChunkResult r = InsertChunkImpl_( chunkText, nullptr, 0 );
+					if( r.status != "deferred" ) out[0] = r;
+					FlushEditBatch_();
+				}
+				if( callHead.Moved() ) return callHead.Conflict( chunkText, true );
+				if( batch.flushedAny ) out[0].headVersion = callHead.Reported();
+				return out[0];
+			}
 			return InsertChunkImpl_( chunkText, baseOrNull, kNoDeferIndex );
 		}
 
@@ -14350,6 +14567,8 @@ namespace RISE
 			//------------------------------------------------------------------
 			std::string applyText = chunkText;
 			std::string autoParentNotice;
+			std::vector<PendingBatchEdit_> companions;   // doc 93 P4: what lands only with this chunk
+			std::vector<std::string>       needs;
 			if( InsertAutoParentActive_() )
 			{
 				RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
@@ -14376,7 +14595,49 @@ namespace RISE
 				if( chunkNodeId != 0 && InsertWouldAutoParent_( role, cname, existingParent, nullptr ) )
 				{
 					std::string rootName, whyNot;
-					if( EnsureElementRootChunk_( element, rootName, whyNot ) ) {
+					// Doc 93 P4: an external session's root, and the detach of a composite's operands, go into
+					// the SAME commit as the object they are for (companions, CstBatchEdit).  Committed first,
+					// as below, they made the caller's own baseHeadVersion stale, outlived a refused object, and
+					// were an undo step of their own.
+					const bool together = mExternalHarness && mEditBatch && mEditBatch->chunkOut && deferIndex != kNoDeferIndex && !baseOrNull;
+					bool mint = false;
+					if( EnsureElementRootChunk_( element, rootName, whyNot, together ? &mint : nullptr ) ) {
+						if( together ) {
+							needs.push_back( rootName );
+							if( mint ) {
+								PendingBatchEdit_ root;
+								root.isInsert       = true;
+								root.outIndex       = kNoDeferIndex;
+								root.applyText      = "standard_object\n{\n\tname " + rootName + "\n}\n";
+								root.edit.isInsert  = true;
+								root.edit.chunkText = root.applyText;
+								root.edit.companion = true;
+								root.edit.provides  = rootName;
+								companions.push_back( root );
+							}
+							if( role == "csg_object" ) {
+								const AgentDocumentSnapshot dsnap = ReadDocumentSnapshot();
+								const std::vector<std::string> detachNames = dsnap.hasDocument
+									? PlanElementRootOperandDetach_( dsnap.document, chunkText ) : std::vector<std::string>();
+								for( std::size_t d = 0; d < detachNames.size(); ++d ) {
+									PendingBatchEdit_ detach;
+									detach.outIndex        = kNoDeferIndex;
+									detach.patch.target    = detachNames[d];
+									detach.patch.kind      = "standard_object";
+									detach.patch.param     = "parent";
+									detach.patch.value     = "none";
+									detach.edit.entityName = detach.patch.target;
+									detach.edit.entityKind = detach.patch.kind;
+									detach.edit.role       = detach.patch.param;
+									detach.edit.value      = detach.patch.value;
+									detach.edit.companion  = true;
+									detach.edit.provides   = "detach " + detachNames[d] + " for " + cname;
+									needs.push_back( detach.edit.provides );
+									companions.push_back( detach );
+								}
+							}
+						}
+						else
 						// THE CSG-OPERAND REPAIR, applied for real here -- the
 						// same plan the E1 gate above judged, so the gate and
 						// the apply cannot disagree about what this insert
@@ -14521,7 +14782,9 @@ namespace RISE
 				pe.outIndex       = deferIndex;
 				pe.edit.isInsert  = true;
 				pe.edit.chunkText = applyText;
+				pe.edit.needs     = needs;
 				pe.applyText      = applyText;
+				for( std::size_t c = 0; c < companions.size(); ++c ) DeferBatchEdit_( companions[c] );
 				pe.autoParentNotice.swap( autoParentNotice );
 				pe.s1Notice.swap( s1Fold.notice );
 				pe.g2Notice.swap( g2Fold.notice );
@@ -14572,6 +14835,7 @@ namespace RISE
 				// resolve the candidate chunk's references against.
 				else if( IsAnalysableRejection_( r ) && ReadHeadDocumentAt_( r.headVersion, headDoc ) )
 					AttachRejectionIssues( r, headDoc, applyText );
+				if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 				return r;
 			}
 
@@ -14635,6 +14899,7 @@ namespace RISE
 			// re-check, not a stale one.
 			if( code == 0 && mJob->GetCstDocument() )
 				AttachRejectionIssues( r, *mJob->GetCstDocument(), applyText );
+			if( mExternalHarness && !r.applied ) AttachDeriveReason_( r.issues, ReasonInMessage_( r.message, r.kind ), r.name );
 			return r;
 		}
 
@@ -14650,6 +14915,19 @@ namespace RISE
 				return out;
 
 			out.reserve( chunkTexts.size() );
+
+			// Doc 93 P4: the caller's base is judged first, so a stale one writes nothing and spends nothing.
+			std::unique_ptr<const BatchHead_> callHead;
+			if( mExternalHarness ) {
+				FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order); a no-op otherwise
+				callHead.reset( new BatchHead_( *this, baseOrNull ) );
+				if( callHead->Stale() ) {
+					for( std::size_t i = 0; i < chunkTexts.size(); ++i ) out.push_back( callHead->Conflict( chunkTexts[i], false ) );
+					return out;
+				}
+				// callHead holds it from here, for every element and at the commit; a staged proposal still carries it.
+				if( mAuthority != AgentAuthority::External ) baseOrNull = nullptr;
+			}
 
 			// ARC 81 FIX-ROUND (2026-08-12, house lighting policy): the
 			// `ambient_light` ban's batch arm, an UP-FRONT WHOLE-BATCH scan and
@@ -14980,8 +15258,10 @@ namespace RISE
 			// previews the deferred elements, so each one is still judged
 			// against its predecessors.  An element pinned to the caller's base
 			// version commits immediately (the conflict rule is per element).
-			FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
-			const BatchHead_ callHead( *this );
+			if( !mExternalHarness ) {
+				FlushEditBatch_();   // an ENCLOSING batch's deferred elements land first (call order)
+				callHead.reset( new BatchHead_( *this ) );
+			}
 			EditBatchCollector_ batch;
 			batch.chunkOut = &out;
 			// Scoped, so an exception can never leave mEditBatch pointing at this stack frame.
@@ -15012,6 +15292,10 @@ namespace RISE
 			FlushEditBatch_();
 			if( mAfterBatchCommitHook ) mAfterBatchCommitHook();
 
+			if( mExternalHarness && callHead->Moved() ) {
+				for( std::size_t i = 0; i < out.size(); ++i ) out[i] = callHead->Conflict( chunkTexts[i], true );
+				return out;
+			}
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
 				AgentChunkResult& e = out[i];
@@ -15020,7 +15304,7 @@ namespace RISE
 				// pre-flush head -- echoing that back as baseHeadVersion would
 				// earn a guaranteed conflict.
 				// Doc 93 P4: the call's OWN last head, never one read back here.
-				if( batch.flushedAny && e.status != "staged" ) e.headVersion = callHead.Reported();
+				if( batch.flushedAny && e.status != "staged" ) e.headVersion = callHead->Reported();
 				// G2: fold this call's give-up notice (if any) into every
 				// element -- InsertChunk's OWN gate check sees the gate
 				// already disarmed by the up-front scan above, so it never
@@ -15040,6 +15324,39 @@ namespace RISE
 				}
 			}
 
+			return out;
+		}
+
+		std::vector<AgentChunkResult> AgentSession::InsertAnswerChunks_( const std::vector<std::string>& submit, bool handoff )
+		{
+			if( !handoff ) return InsertChunks( submit );
+			std::vector<AgentChunkResult> out( submit.size() );
+			std::vector<std::string> allowed;
+			std::vector<std::size_t> at;
+			for( std::size_t i = 0; i < submit.size(); ++i ) {
+				// The policies InsertChunks scans a whole batch for, in its order.
+				std::string why = CheckAmbientLightBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckFrozenChunkBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckDeprecatedParamBanForInsert( submit[i] );
+				if( why.empty() ) why = CheckOutputPathDeltaForInsertTexts_( std::vector<std::string>( 1, submit[i] ) );
+				if( why.empty() ) why = CheckZeroAreaLightConfirmationForTexts_( std::vector<std::string>( 1, submit[i] ) );
+				if( why.empty() ) why = CheckRasterizerAllowlistGateForInsert( submit[i] );
+				if( why.empty() ) { allowed.push_back( submit[i] ); at.push_back( i ); continue; }
+				AgentChunkResult& r = out[i];
+				const RISE::Cst::Document d = RISE::Cst::ParseToCst( submit[i] );
+				for( int c = 0, n = RISE::Cst::DocItemCount( d ); c < n; ++c ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, c ) );
+					if( !it || it->kind != RISE::Cst::NodeKind::Chunk ) continue;
+					r.kind = it->role;
+					r.name = ChunkParamString_( it, "name" );
+					break;
+				}
+				r.status      = "rejected";
+				r.headVersion = ReadHeadVersion();
+				r.message     = why;
+			}
+			const std::vector<AgentChunkResult> landed = InsertChunks( allowed );
+			for( std::size_t k = 0; k < landed.size() && k < at.size(); ++k ) out[at[k]] = landed[k];
 			return out;
 		}
 
@@ -19715,6 +20032,33 @@ namespace RISE
 					     "refused because of the plan.";
 				if( out.replacedPreviousPlan )
 					t += " The previous plan, its chunk records and any open tickets are gone; the scene is unchanged.";
+				{
+					// A name used before: its root is still where it was put, and new objects join it there.
+					RISE::Cst::Document doc;
+					const bool have = ReadHeadDocumentCopy_( doc );
+					std::string reused;
+					for( std::size_t i = 0; i < mBuildPlan.size(); ++i ) {
+						std::string stands;
+						std::size_t carries = 0;
+						const std::string rootName = ElementRootName( mBuildPlan[i].element );
+						const RISE::Cst::NodeRef root = have ? FindChunkByRoleAndName_( doc, "standard_object", rootName ) : RISE::Cst::NodeRef();
+						if( root ) {
+							for( const char* k : { "position", "orientation", "scale", "quaternion", "matrix" } ) {
+								const std::string v = ChunkParamString_( root, k );
+								if( !v.empty() ) stands += ( stands.empty() ? "" : ", " ) + std::string( k ) + " " + v;
+							}
+							if( stands.empty() ) stands = "the origin";
+							carries = ObjectsUnderRoot_( doc, rootName ).size();
+							reused += ( reused.empty() ? "\"" : ", \"" ) + mBuildPlan[i].element + "\"";
+						}
+						out.rootStands.push_back( stands );
+						out.rootCarries.push_back( carries );
+					}
+					if( !reused.empty() )
+						t += " Already in the scene from an earlier build: the root object of " + reused + " (see `existingRoot`). It "
+						     "keeps its place and what hangs under it; new objects of that element join it there, and "
+						     "place_element moves all of them.";
+				}
 				if( !out.compositePng.empty() ) {
 					t += " The image shows the outlines in order, left to right, " + std::to_string( kElementSketchTilesPerRow ) + " per row";
 					if( tiled < out.sketches.size() )
@@ -19838,6 +20182,31 @@ namespace RISE
 			message = "the build plan has ended (" + std::to_string( done ) + " of " + std::to_string( n ) +
 				( n == 1 ? " element" : " elements" ) + " finished). The scene is unchanged; new chunks belong to no element.";
 			return true;
+		}
+
+		std::vector<std::string> AgentSession::ObjectsUnderRoot_( const RISE::Cst::Document& doc, const std::string& root )
+		{
+			std::map<std::string, std::string> parentOf;
+			std::vector<std::string> names, out;
+			const int n = RISE::Cst::DocItemCount( doc );
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Chunk || !RoleIsParentableObject_( it->role ) ) continue;
+				const std::string name = ChunkParamString_( it, "name" );
+				if( name.empty() ) continue;
+				parentOf[name] = ChunkParamString_( it, "parent" );
+				names.push_back( name );
+			}
+			for( std::size_t i = 0; i < names.size(); ++i ) {
+				std::string at = names[i];
+				for( int hops = 0; hops < 256; ++hops ) {
+					const std::map<std::string, std::string>::const_iterator p = parentOf.find( at );
+					if( p == parentOf.end() || p->second.empty() || p->second == "none" ) break;
+					if( p->second == root ) { out.push_back( names[i] ); break; }
+					at = p->second;
+				}
+			}
+			return out;
 		}
 
 		bool AgentSession::PlanHasElement_( const std::string& element ) const
@@ -23309,7 +23678,7 @@ namespace RISE
 			// design's "never refuse on unattributed chunks" rule.  (3) An
 			// UNNAMED chunk (film, rasterizer, a bare camera) has no key to
 			// record it under -- and it is a phase-exempt kind anyway.
-			if( !BuildProtocolActive_() ) return;
+			if( !BuildProtocolActive_() || mSceneWidePass ) return;
 			if( mBuildPhase != AgentBuildPhase::Pieces ) return;
 			if( name.empty() ) return;
 			if( mActiveElement >= mBuildPlan.size() ) return;
@@ -23344,7 +23713,8 @@ namespace RISE
 
 		bool AgentSession::EnsureElementRootChunk_( const std::string& element,
 		                                            std::string& outRoot,
-		                                            std::string& outWhyNot )
+		                                            std::string& outWhyNot,
+		                                            bool* outMint )
 		{
 			outRoot.clear();
 			outWhyNot.clear();
@@ -23385,6 +23755,12 @@ namespace RISE
 					outRoot = rootName;
 					return true;
 				}
+			}
+
+			if( outMint ) {
+				*outMint = true;
+				outRoot  = rootName;
+				return true;
 			}
 
 			// MINT IT.  Through InsertChunk, so the root pays every gate an
@@ -23766,7 +24142,7 @@ namespace RISE
 			// a pure by-name resolve.
 			{
 				RISE::Cst::Document headCopy;
-				const RISE::Cst::Document* doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+				const RISE::Cst::Document* doc = DocumentToWalk_( headCopy );
 				if( doc ) {
 					int occ = 0;
 					const RISE::Cst::NodeId id =
@@ -23956,10 +24332,10 @@ namespace RISE
 			out.ok      = true;
 			out.element = entry.element;
 			out.chunks  = ElementChunks( entry.element );
-			// Doc 93 P4: a copy taken under the commit lock -- the next commit frees
-			// the retained Document.
+			// Doc 93 P4: for an external session a copy taken under the commit lock --
+			// the next commit frees the retained Document.
 			RISE::Cst::Document headCopy;
-			const RISE::Cst::Document* const doc = ReadHeadDocumentCopy_( headCopy ) ? &headCopy : nullptr;
+			const RISE::Cst::Document* doc = DocumentToWalk_( headCopy );
 			if( mExternalHarness && doc ) SplitMissingChunks_( *doc, out.chunks, out.missingChunks );
 
 			// THE PIECE CHECK IS A NAMING OBSERVATION.  A declared piece counts
@@ -24518,6 +24894,7 @@ namespace RISE
 			// matching the family's "silent unless there is something to
 			// say" convention (the ranking/cycling disclosure just above
 			// it, the render advisory before that).
+			if( !mExternalHarness ) doc = DocumentToWalk_( headCopy );   // the renders above let go of it
 			if( out.rendered && !isolateName.empty() ) {
 				const NodeRef objItem = doc
 					? FindChunkByNameInCategory_( *doc, isolateName, ChunkCategory::Object ) : NodeRef();
@@ -25233,9 +25610,6 @@ namespace RISE
 		bool AgentSession::ElementWorldBounds_( const std::string& element,
 		                                         double outMin[3], double outMax[3] ) const
 		{
-			bool any = false;
-			double lo[3] = { 0.0, 0.0, 0.0 };
-			double hi[3] = { 0.0, 0.0, 0.0 };
 			// 87 STEP 5: the element ROOT is a geometry-less container, so its
 			// bounding box is the DEFAULT-constructed one, not an empty-set
 			// sentinel -- folding it in would drag the reported box to include
@@ -25244,16 +25618,29 @@ namespace RISE
 			// this function can know without resolving a live object first.
 			const std::string rootName = ElementRootName( element );
 			const std::vector<std::string> chunks = ElementChunks( element );
+			std::vector<std::string> objects;
 			for( std::size_t i = 0; i < chunks.size(); ++i ) {
 				if( chunks[i] == rootName ) continue;
 				const ChunkAttribution_* a = FindChunkAttribution_( chunks[i] );
 				if( !a ) continue;
 				const ChunkDescriptor* d = DescriptorForKeyword( String( a->kind.c_str() ) );
 				if( !d || d->category != ChunkCategory::Object ) continue;
-				IObjectManager* objMgr = mJob ? mJob->GetObjects() : nullptr;
+				objects.push_back( chunks[i] );
+			}
+			return ObjectsWorldBounds_( objects, outMin, outMax );
+		}
+
+		bool AgentSession::ObjectsWorldBounds_( const std::vector<std::string>& objects,
+		                                        double outMin[3], double outMax[3] ) const
+		{
+			bool any = false;
+			double lo[3] = { 0.0, 0.0, 0.0 };
+			double hi[3] = { 0.0, 0.0, 0.0 };
+			IObjectManager* objMgr = ( mJob && !objects.empty() ) ? mJob->GetObjects() : nullptr;
+			for( std::size_t i = 0; i < objects.size(); ++i ) {
 				IObjectPriv* obj = nullptr;
 				std::string ignored;
-				if( !ResolveIsolateObject( objMgr, chunks[i], obj, ignored ) || !obj ) continue;
+				if( !ResolveIsolateObject( objMgr, objects[i], obj, ignored ) || !obj ) continue;
 				const BoundingBox bb = static_cast<const IObject*>( obj )->getBoundingBox();
 				const double bmin[3] = { bb.ll.x, bb.ll.y, bb.ll.z };
 				const double bmax[3] = { bb.ur.x, bb.ur.y, bb.ur.z };
@@ -26251,9 +26638,9 @@ namespace RISE
 			struct FlagScope_
 			{
 				bool& flag;
-				explicit FlagScope_( bool& f ) : flag( f ) { flag = true; }
+				explicit FlagScope_( bool& f, bool on = true ) : flag( f ) { flag = on; }
 				~FlagScope_() { flag = false; }
-			} liveReads( mParkLiveReads );
+			} liveReads( mParkLiveReads ), sceneWide( mSceneWidePass, std::string( verb ) != "build_element" );
 
 			AgentHandoffOutcome o;
 			const std::string startAgain = std::string( "call " ) + verb + " without `ticket` to start again.";
@@ -26779,7 +27166,7 @@ namespace RISE
 					// The clean room's own insertion must not be refused by the
 					// clean-room gate it arms (AgentSession.h's guard doc).
 					BuildElementInsertGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -27157,8 +27544,12 @@ namespace RISE
 			//------------------------------------------------------------------
 			std::vector<std::string> chunks = ElementChunks( element );
 			if( mExternalHarness ) {
+				const RISE::Cst::Document headDoc = RISE::Cst::ParseToCst( snap.document );
 				std::vector<std::string> gone;   // undone or removed in the window: there is nothing to carry
-				SplitMissingChunks_( RISE::Cst::ParseToCst( snap.document ), chunks, gone );
+				SplitMissingChunks_( headDoc, chunks, gone );
+				// What moves is what hangs under the root, recorded against the element or not (an earlier
+				// plan's objects, one the user parented there), so that is what is reported.
+				out.objects = ObjectsUnderRoot_( headDoc, rootName );
 			}
 			std::vector<char> reaches( chunks.size(), 0 );
 			if( !ReadLiveScene_( [&]() {
@@ -27175,7 +27566,7 @@ namespace RISE
 				const ChunkAttribution_* a = FindChunkAttribution_( chunks[c] );
 				if( !a || !RoleIsParentableObject_( a->kind ) ) continue;
 				if( reaches[c] ) {
-					out.objects.push_back( chunks[c] );
+					if( !mExternalHarness ) out.objects.push_back( chunks[c] );
 					continue;
 				}
 				AgentPlaceElementSkip sk;
@@ -27258,7 +27649,8 @@ namespace RISE
 				return out;
 			}
 			if( !ReadLiveScene_( [&]() {
-				out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+				out.bboxValid = mExternalHarness ? ObjectsWorldBounds_( out.objects, out.bboxMin, out.bboxMax )
+				                                 : ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
 			} ) ) out.bboxValid = false;
 
 			const bool rotating = ( rot[0] != 0.0 || rot[1] != 0.0 || rot[2] != 0.0 );
@@ -27269,7 +27661,7 @@ namespace RISE
 			if( rotating ) m += ", rotated (" + FormatVec3_( rot ) + ") degrees about it";
 			m += ". The root carries " + std::to_string( out.objects.size() ) +
 				( out.objects.size() == 1 ? " object" : " objects" ) +
-				" recorded against this element; each object's own position inside the element is "
+				( mExternalHarness ? "" : " recorded against this element" ) + "; each object's own position inside the element is "
 				"scaled, rotated and then added to it by the engine's `world = parent.world * local` "
 				"composition, so their relative arrangement is unchanged and their own authored "
 				"values were not rewritten. Rotation and scale are EXACT for every object under the "
@@ -36430,7 +36822,7 @@ namespace RISE
 					// an area light's geometry would otherwise trip (see
 					// LightSceneInsertGuard_'s doc).
 					LightSceneInsertGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -36807,6 +37199,12 @@ namespace RISE
 				}
 			} );
 			out.soloableLightCount = read ? static_cast<int>( all.size() ) : -1;   // -1: not read (hand-off only)
+			// Doc 93 P4: past the cap, the lights this call built come first -- they are what its caller asks
+			// about.  (In-app the order is the renderer's, as it was.)
+			const bool builtFirst = mExternalHarness && all.size() > static_cast<std::size_t>( kLightSceneMaxSolos );
+			if( builtFirst )
+				std::stable_partition( all.begin(), all.end(), [&]( const SoloableLight_& l ) {
+					return std::find( out.landed.begin(), out.landed.end(), l.name ) != out.landed.end(); } );
 			if( all.empty() ) return;
 
 			// ---- The solo frame's dims: the scene's own aspect at a small
@@ -36882,7 +37280,7 @@ namespace RISE
 
 				if( static_cast<int>( i ) >= kLightSceneMaxSolos ) {
 					c.reason = "not soloed: this pass measures at most " +
-						std::to_string( kLightSceneMaxSolos ) + " lights";
+						std::to_string( kLightSceneMaxSolos ) + " lights" + ( builtFirst ? ", the ones it built first" : "" );
 					out.contributions.push_back( c );
 					continue;
 				}
@@ -37873,7 +38271,7 @@ namespace RISE
 				// ONE InsertChunks call for the whole pre-checked batch (one
 				// re-derive).  Both caps were enforced exactly in the pre-check,
 				// so `expandedCount` is an upper bound on each chunk's object count (exact for ordinary objects).
-				const std::vector<AgentChunkResult> results = InsertChunks( submit );
+				const std::vector<AgentChunkResult> results = InsertAnswerChunks_( submit, p.handoff );
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
 					out.chunkResults.push_back( results[i] );
@@ -38715,7 +39113,7 @@ namespace RISE
 					// The clean room's own insertion is exempt from the gate it
 					// arms, exactly as LightScene's is.
 					EnvironmentSceneEditGuard_ guard( *this );
-					results = InsertChunks( submit );
+					results = InsertAnswerChunks_( submit, p.handoff );
 				}
 				bool landedAny = false;
 				for( std::size_t i = 0; i < results.size(); ++i ) {
@@ -43820,7 +44218,8 @@ namespace RISE
 						m += "damp (Oren-Nayar base, darkening only, no coat/film): ";
 					}
 					else {
-						m += "wet: ";
+						// Doc 93 P4: the coated (Lambertian) branch has no list to introduce.
+						m += ( mExternalHarness && out.reflectancePainter.empty() ) ? "wet" : "wet: ";
 					}
 					if( !out.reflectancePainter.empty() ) {
 						m += "its " + ( out.reflectanceSlot.empty() ? pick->colorSlot : out.reflectanceSlot ) +

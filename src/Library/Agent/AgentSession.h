@@ -432,6 +432,9 @@ namespace RISE
 			std::string              value;
 			std::string              reason;
 			std::vector<std::string> suggestions;
+			//! Doc 93 P4, external sessions: the derive's own words, with reason "derive_failed" -- the
+			//! static analysis found nothing and param/value cannot say it.
+			std::string              detail;
 		};
 
 		//! Model-B F5 slice S2: the structured result of InsertChunk /
@@ -3484,6 +3487,8 @@ namespace RISE
 			//!
 			//! `chunkTexts` empty -> returns an empty vector (no-op); no
 			//! InsertChunk call is made.
+			//! External sessions (doc 93 P4): `baseOrNull` covers the WHOLE call.  A stale one answers
+			//! `conflict` for every element with nothing written, and it is compared again at the commit.
 			std::vector<AgentChunkResult> InsertChunks( const std::vector<std::string>& chunkTexts,
 			                                            const RISE::Cst::CstHeadVersion* baseOrNull = nullptr );
 
@@ -4308,6 +4313,11 @@ namespace RISE
 				std::string                     message;
 				//! G3a: one entry per element, in filing order (empty when !ok).
 				std::vector<AgentElementSketch>    sketches;
+				//! External sessions, parallel to `elements`: the root object an earlier build left under this
+				//! name -- where it stands ("position 1 0 0, ...") and how many objects it carries.  "" / 0 when
+				//! there is none.
+				std::vector<std::string>           rootStands;
+				std::vector<std::size_t>           rootCarries;
 				//! G3a: the ONE composite PNG tiling every mask left-to-right,
 				//! wrapping every kElementSketchTilesPerRow tiles.  ONE image, not
 				//! N -- N inline images is N times the vision-token cost for a
@@ -6793,6 +6803,8 @@ namespace RISE
 			//! Test seam: runs after an insert_chunks / propose_patches call has landed
 			//! its last commit and before the results are stamped with a head version.
 			void ForTest_SetAfterBatchCommit( std::function<void()> hook ) { mAfterBatchCommitHook = std::move( hook ); }
+			//! Test seam: runs after each commit this session made (so between two of one call).
+			void ForTest_SetAfterOwnCommit( std::function<void()> hook ) { mAfterOwnCommitHook = std::move( hook ); }
 
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
@@ -9869,7 +9881,10 @@ namespace RISE
 			//! would (the batch-element primitive the batch preview uses).
 			bool ApplyEditToDocumentCopy_( RISE::Cst::Document& doc, const CstBatchEdit& edit ) const;
 			std::string CheckOutputPathDeltaForInsertTexts_( const std::vector<std::string>& chunkTexts ) const;
-			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch ) const;
+			//! `outUnapplied` (doc 93 P4): set when the refusal is that the patch applies to nothing in the
+			//! document it was judged against, which `outDoc` then holds.
+			std::string CheckOutputPathDeltaForPatch_( const AgentSetPatch& patch, bool* outUnapplied = nullptr,
+			                                           RISE::Cst::Document* outDoc = nullptr ) const;
 			std::string CheckOutputPathDeltaForCandidate_( const std::string& candidateText ) const;
 
 			//! Doc 92 S7 round 2/3: installs this session's commit veto (mOutputPathVeto -- the output-path
@@ -9883,6 +9898,7 @@ namespace RISE
 				void FoldInto( std::string& message );
 				ScopedCstCommitVeto scope;
 				ScopedCstCommitVeto hostScope;   //!< doc 92 S9: the host's veto (revocation), combined with `scope`
+				std::unique_ptr<ScopedLogCapture> log;   //!< external sessions: refusals carry the reason, not "see log"
 				bool                armed;
 			};
 			//! The commit bodies, wrapped by ProposePatchImpl_ / InsertChunkImpl_ which install the veto and
@@ -10538,9 +10554,12 @@ namespace RISE
 			// `outWhyNot` carries a caller-facing clause and NOTHING is
 			// parented -- the insert still proceeds, unparented, because a
 			// harness convenience must never cost the model its geometry.
+			//! `outMint` non-null (doc 93 P4, external sessions): do not create it; set *outMint when it is
+			//! missing, and the caller commits it together with the object it is for.
 			bool EnsureElementRootChunk_( const std::string& element,
 			                              std::string& outRoot,
-			                              std::string& outWhyNot );
+			                              std::string& outWhyNot,
+			                              bool* outMint = nullptr );
 
 			//! The ONE definition of when InsertChunk auto-parents a chunk to the
 			//! active element's root (87 step 5).  InsertChunk applies exactly this;
@@ -11557,6 +11576,11 @@ namespace RISE
 				std::string                     previewText;
 			};
 
+			//! Doc 93 P4: insert a clean-room answer.  In-app, InsertChunks: its policy scans refuse the whole
+			//! batch, and the repair retry sends it again.  A hand-off (`handoff`) refuses a banned chunk by
+			//! itself, with the ban's own reason, and lands the rest.  One result per chunk, in order.
+			std::vector<AgentChunkResult> InsertAnswerChunks_( const std::vector<std::string>& submit, bool handoff );
+
 			//! Batched agent edits (2026-10-16): COMMIT every deferred element
 			//! of the open batch -- ONE SceneEditController::ApplyAgentEditBatch
 			//! (live) / Job::ApplyCstEditBatch (headless) call, i.e. ONE full
@@ -11570,6 +11594,9 @@ namespace RISE
 			//! from inside a gate -- e.g. the element-root mint), so document
 			//! order always equals call order.  No-op when nothing is deferred.
 			void FlushEditBatch_();
+			//! Doc 93 P4: the companions element `k` needs that are in the batch and have not landed.
+			static std::vector<std::size_t> NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
+			                                                   const std::vector<char>& companionIn, std::size_t k );
 			static bool LaterLandedPatchWritesSameSlot_( const std::vector<PendingBatchEdit_>& pend,
 			                                             const std::vector<char>& landed, std::size_t k );
 
@@ -11754,6 +11781,7 @@ namespace RISE
 			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
 			std::function<void()> mBeforeHandoffReportHook;   //!< ForTest_SetBeforeHandoffReport
 			std::function<void()> mAfterBatchCommitHook;      //!< ForTest_SetAfterBatchCommit
+			std::function<void()> mAfterOwnCommitHook;        //!< ForTest_SetAfterOwnCommit
 
 			//! While a hand-off answer is applied: the head THIS session last left.
 			//! `head` starts as the ticket's and moves only with the pass's own commits,
@@ -11771,7 +11799,10 @@ namespace RISE
 			};
 			OwnHead_* mOwnHead = nullptr;
 			void NoteOwnCommit_( const RISE::Cst::CstHeadVersion& after )
-			{ if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; } }
+			{
+				if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; }
+				if( mAfterOwnCommitHook ) mAfterOwnCommitHook();
+			}
 			//! Doc 93 P4: the head version an insert_chunks / propose_patches call may
 			//! report.  Outside a hand-off it gives the call an OwnHead_ of its own
 			//! and notes an edit someone else lands between its commits.
@@ -11787,6 +11818,9 @@ namespace RISE
 			//! the element that is active when it lands; so every outstanding one goes.
 			void RetireTicketsForPlanChange_();
 			bool PlanHasElement_( const std::string& element ) const;
+			//! Doc 93 P4: every object chunk of `doc` whose `parent` chain reaches `root`, in document order --
+			//! whoever made it.  That is what moving the root moves.
+			static std::vector<std::string> ObjectsUnderRoot_( const RISE::Cst::Document& doc, const std::string& root );
 			//! Doc 93 P4: move the names in `chunks` that `doc` no longer holds (as the
 			//! kind they were recorded with) to `missing`.  External sessions only: the
 			//! ledger records what this session created, while the user edits, removes
@@ -11801,6 +11835,9 @@ namespace RISE
 			//! that runs on the endpoint's serve thread walks this copy, never
 			//! mJob->GetCstDocument().  False when there is none.
 			bool ReadHeadDocumentCopy_( RISE::Cst::Document& outDoc ) const;
+			//! Doc 93 P4: the document to walk -- an external session's locked copy, kept in `copy`; in-app the
+			//! retained one, read in place as before (a copy would wait for whatever render holds the lock).
+			const RISE::Cst::Document* DocumentToWalk_( RISE::Cst::Document& copy ) const;
 			std::function<void()> mAfterHeadCopyHook;   //!< ForTest_SetAfterHeadCopy
 
 			//! Run `body`, a pure READ of the live managers / retained Document.  A
@@ -11812,6 +11849,10 @@ namespace RISE
 			bool ReadLiveScene_( const std::function<void()>& body );
 			bool mParkLiveReads = false;
 			bool mExternalHarness = false;   //!< SetExternalHarness
+			//! Doc 93 P4: a hand-off of light_scene, populate_scene, environment_scene or frame_scene is
+			//! running.  What it adds belongs to the scene, so it is neither recorded against the active
+			//! element nor parented to its root.
+			bool mSceneWidePass = false;
 			//! Why the last refused ReadLiveScene_ was refused, as a clause ("a render
 			//! is running in the RISE window"), and whether waiting can help.
 			std::string mLiveReadRefusal;
@@ -11831,6 +11872,9 @@ namespace RISE
 			//! FinishElement's isolate pick uses, so "renderable" means one
 			//! thing in this class).  Returns false when it has none.
 			bool ElementWorldBounds_( const std::string& element,
+			                          double outMin[3], double outMax[3] ) const;
+			//! The same union over the named objects.
+			bool ObjectsWorldBounds_( const std::vector<std::string>& objects,
 			                          double outMin[3], double outMax[3] ) const;
 
 			//----------------------------------------------------------------

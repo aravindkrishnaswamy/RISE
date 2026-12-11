@@ -871,6 +871,15 @@ static void TestCopyRelocationAndHygiene( const std::string& dir, const std::str
 	Check( !r.get( "ok" ).asBool( true ) && !Exists( root + "/sub" ),
 	       "MONEY: copyTo elsewhere refuses a baseline relative cache whose meaning would change, creating nothing (" +
 	       r.get( "message" ).asString().substr( 0, 160 ) + ")" );
+	{
+		// Doc 93 P4: the message leads with the reason, and what it suggests works.
+		const std::string m = r.get( "message" ).asString();
+		Check( m.find( "copyTo refused: a copy in another folder would change where a relative path" ) == 0 &&
+		       m.find( "(copyTo:\"x.RISEscene\")" ) != std::string::npos && m.find( "caches/c" ) != std::string::npos &&
+		       m.find( "did not vet" ) == std::string::npos,
+		       "a copy refused only for its folder says so first, and suggests one beside the original: " + m );
+	}
+	Check( Tool( a, "save_scene", Args( "copyTo", "x.RISEscene" ) ).get( "status" ).asString() == "saved", "the suggested copy saves" );
 	r = Tool( a, "save_scene", Args( "copyTo", "beside.RISEscene" ) );
 	Check( r.get( "status" ).asString() == "saved", "copyTo beside the open scene keeps the meaning and saves" );
 

@@ -18,6 +18,12 @@
 //      5. The window commits at the worst moment, or is busy.
 //      6. Bounds: plan inputs, response size, one image, UTF-8.
 //      7. Visibility.
+//      8. An element's root object lands in the commit of its first object, or
+//         not at all: the caller's baseHeadVersion, refused objects, composites,
+//         the per-element fallback.  Scene-wide passes belong to no element.  A
+//         root an earlier plan left is reported, and so is all it moves.
+//      9. Answers a harness can act on: a banned chunk does not take the rest of
+//         an answer with it, and a refusal says why instead of "see log".
 //
 //////////////////////////////////////////////////////////////////////
 
@@ -948,7 +954,383 @@ static void TestVisibility( const std::string& scene )
 			Check( Tool( a, "file_build_plan", std::string( kPlan ) ).get( "filed" ).asBool( false ) && Tool( a, "finish_element", Obj() ).get( "ok" ).asBool( false ),
 			       L + "a plan may be filed and walked (it changes no document), as in-app under Read" );
 			Check( Tool( a, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"0 0 0\"}" ) ).has( "error" ), L + "place_element is refused" );
+			const JsonValue filed = Tool( a, "file_build_plan", std::string( kPlan ) );
+			bool callable = filed.get( "next" ).size() > 0;
+			for( std::size_t i = 0; i < filed.get( "next" ).size(); ++i ) {
+				const std::string step = filed.get( "next" ).at( i ).asString();
+				for( const char* v : { "build_element", "insert_chunks", "place_element", "light_scene" } ) callable = callable && !Has( step, v );
+			}
+			Check( callable && Has( filed.get( "message" ).asString(), "read-only" ), L + "the answer to a plan offers only what may be called: " + Show( filed.get( "next" ) ) );
 		}
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 8. The element root lands with its first object
+//////////////////////////////////////////////////////////////////////
+
+static const char* const kGeo = "box_geometry\n{\n\tname lantern_geo\n\twidth 0.4\n\theight 0.8\n\tdepth 0.4\n}\n";
+static std::string ObjectText( const std::string& name, const std::string& geometry )
+{
+	return "standard_object\n{\n\tname " + name + "\n\tgeometry " + geometry + "\n\tmaterial mat_grey\n}\n";
+}
+static const char* const kCsg =
+	"csg_object\n{\n\tname lantern_cut\n\tobja lantern_a\n\tobjb lantern_b\n\toperation subtraction\n\tmaterial mat_grey\n}\n";
+
+static JsonValue HeadOf( const Rig& rig )
+{
+	const RISE::Cst::CstHeadVersion v = rig.job->GetCstHeadVersion();
+	JsonValue h = Obj();
+	h.set( "uuid", JsonValue::MakeNumber( static_cast<double>( v.uuid ) ) );
+	h.set( "revision", JsonValue::MakeNumber( static_cast<double>( v.revision ) ) );
+	return h;
+}
+static double Rev( const JsonValue& head ) { return head.get( "revision" ).asNumber(); }
+static JsonValue Chunks( const std::vector<std::string>& texts )
+{
+	JsonValue arr = JsonValue::MakeArray(), o = Obj();
+	for( const std::string& t : texts ) arr.push_back( JsonValue::MakeString( t ) );
+	o.set( "chunks", arr );
+	return o;
+}
+static JsonValue Based( JsonValue o, const JsonValue& head ) { o.set( "baseHeadVersion", head ); return o; }
+static const char* const kRoot = "name lantern_element_root";
+
+static void TestRootWithFirstObject( const std::string& scene, bool live )
+{
+	const std::string L = live ? "8 window: " : "8 headless: ";
+	std::printf( "=== 8. the root lands with its first object (%s) ===\n", live ? "GuiFull" : "Headless" );
+
+	// One object, one batch, one composite; each guarded by a fresh and by a stale base.
+	enum { Single, Batch, Composite };
+	const char* const kWhat[] = { "a first object", "a batch", "a composite" };
+	for( int what = Single; what <= Composite; ++what )
+	{
+		const std::string W = L + kWhat[what] + ": ";
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		if( what == Composite )
+			Check( Tool( h, "insert_chunks", Chunks( { ObjectText( "lantern_a", "lantern_geo" ), ObjectText( "lantern_b", "ball" ) } ) ).get( "applied" ).asNumber() == 2 &&
+			       Has( ChunkOf( rig.Doc(), "standard_object", "lantern_a" ), "parent lantern_element_root" ), W + "(premise) its operands hang under the root" );
+		const JsonValue stale = Parse( "{\"uuid\":1,\"revision\":1}" );
+		const std::string before = rig.Doc();
+		const double      rev    = Rev( HeadOf( rig ) );
+		const std::size_t feed   = live ? rig.controller->ListAgentActivity( 0 ).size() : 0;
+		const auto insert = [&]( const JsonValue& base ) {
+			if( what == Single ) return Tool( h, "insert_chunk", Based( With( Obj(), "chunkText", ObjectText( "lantern_body", "lantern_geo" ) ), base ) );
+			if( what == Composite ) return Tool( h, "insert_chunk", Based( With( Obj(), "chunkText", kCsg ), base ) );
+			return Tool( h, "insert_chunks", Based( Chunks( { ObjectText( "lantern_body", "lantern_geo" ), ObjectText( "lantern_top", "ball" ) } ), base ) );
+		};
+		const JsonValue no = insert( stale );
+		const JsonValue first = what == Batch ? no.get( "results" ).at( 0 ) : no;
+		Check( first.get( "status" ).asString() == "conflict" && Rev( first.get( "headVersion" ) ) == rev && rig.Doc() == before && Rev( HeadOf( rig ) ) == rev,
+		       W + "a stale base is a conflict and writes nothing, not even the root: " + Show( no ) );
+		if( what == Batch ) Check( no.get( "applied" ).asNumber() == 0 && no.get( "results" ).at( 1 ).get( "status" ).asString() == "conflict", W + "for every chunk of the call" );
+		if( live ) Check( rig.controller->ListAgentActivity( 0 ).size() == feed, W + "and leaves no undo step or activity entry" );
+
+		const JsonValue yes = insert( HeadOf( rig ) );
+		const bool landed = what == Batch ? yes.get( "applied" ).asNumber() == 2 : yes.get( "applied" ).asBool( false );
+		const std::string after = rig.Doc();
+		Check( landed, W + "the current head as base is no conflict with the session's own root: " + Show( yes ) );
+		Check( Rev( HeadOf( rig ) ) == rev + 1, W + "everything is one commit" );
+		Check( what == Composite
+			? ( Has( ChunkOf( after, "csg_object", "lantern_cut" ), "parent lantern_element_root" ) &&
+			    !Has( ChunkOf( after, "standard_object", "lantern_a" ), "parent lantern" ) && !Has( ChunkOf( after, "standard_object", "lantern_b" ), "parent lantern" ) )
+			: ( Has( after, kRoot ) && Has( ChunkOf( after, "standard_object", "lantern_body" ), "parent lantern_element_root" ) ),
+			W + "the object hangs under the root (and a composite's operands no longer do)" );
+		Check( rig.sessions[0]->ChunkElement( "lantern_element_root" ) == "lantern", W + "the root is recorded as the element's" );
+		if( live ) {
+			Check( rig.controller->ListAgentActivity( 0 ).size() == feed + 1, W + "with one activity entry" );
+			Check( !Has( rig.controller->UndoLabel().c_str(), "element_root" ), W + "named for what was asked (" + std::string( rig.controller->UndoLabel().c_str() ) + ")" );
+			Check( Undo( rig.controller ) && rig.Doc() == before, W + "one undo takes all of it back" );
+			Check( Redo( rig.controller ) && rig.Doc() == after, W + "and redo puts it back" );
+		}
+	}
+
+	// An object that is refused takes its root (and a composite's detach) with it.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		const std::string before = rig.Doc();
+		const double      rev    = Rev( HeadOf( rig ) );
+		const JsonValue bad = Insert( h, ObjectText( "lantern_body", "no_such_geometry" ) );
+		Check( !bad.get( "applied" ).asBool( true ) && Has( bad.get( "message" ).asString(), "head unchanged" ) && rig.Doc() == before && Rev( HeadOf( rig ) ) == rev &&
+		       bad.get( "issues" ).at( 0 ).get( "value" ).asString() == "no_such_geometry", L + "a refused first object leaves no root, as its message says: " + Show( bad ) );
+		const JsonValue batch = Tool( h, "insert_chunks", Chunks( { ObjectText( "lantern_body", "no_such_geometry" ), ObjectText( "lantern_top", "also_missing" ) } ) );
+		Check( batch.get( "applied" ).asNumber() == 0 && rig.Doc() == before && Rev( HeadOf( rig ) ) == rev, L + "nor does a batch of refused objects: " + Show( batch ) );
+		const JsonValue part = Tool( h, "insert_chunks", Chunks( { ObjectText( "lantern_body", "no_such_geometry" ), ObjectText( "lantern_top", "ball" ) } ) );
+		Check( part.get( "applied" ).asNumber() == 1 && Has( rig.Doc(), kRoot ) && Has( ChunkOf( rig.Doc(), "standard_object", "lantern_top" ), "parent lantern_element_root" ) &&
+		       !Has( rig.Doc(), "lantern_body" ), L + "one that lands brings it: " + Show( part ) );
+		Insert( h, ObjectText( "lantern_a", "lantern_geo" ) );
+		Insert( h, ObjectText( "lantern_b", "ball" ) );
+		const std::string operands = rig.Doc();
+		std::string broken = kCsg;
+		broken.replace( broken.find( "mat_grey" ), 8, "no_such_mat" );
+		Check( !Insert( h, broken ).get( "applied" ).asBool( true ) && rig.Doc() == operands, L + "a refused composite leaves its operands where they were" );
+	}
+
+	// A hand-off whose whole answer is refused leaves nothing either.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		const std::string before = rig.Doc();
+		const JsonValue r = Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), ObjectText( "lantern_body", "no_such_geometry" ) );
+		Check( r.get( "landed" ).size() == 0 && r.get( "rejected" ).size() == 1 && rig.Doc() == before && Rev( HeadOf( rig ) ) == 1,
+		       L + "a build_element that lands nothing leaves the document as it was: " + Show( r ) );
+	}
+
+	// The per-element fallback (the batch would take too long to isolate).
+	for( const bool guarded : { false, true } )
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		rig.job->ForTest_SetCstBatchIsolationBudget( 1 );
+		const std::string before = rig.Doc();
+		JsonValue args = Chunks( { ObjectText( "lantern_x", "missing_one" ), ObjectText( "lantern_a", "lantern_geo" ), ObjectText( "lantern_y", "missing_two" ),
+		                           ObjectText( "lantern_b", "ball" ), kCsg } );
+		if( guarded ) args = Based( args, HeadOf( rig ) );
+		const JsonValue r = Tool( h, "insert_chunks", args );
+		const std::string doc = rig.Doc();
+		Check( r.get( "applied" ).asNumber() == 3 && Has( doc, kRoot ) && Has( ChunkOf( doc, "csg_object", "lantern_cut" ), "parent lantern_element_root" ) &&
+		       !Has( ChunkOf( doc, "standard_object", "lantern_a" ), "parent lantern" ) && rig.sessions[0]->ChunkElement( "lantern_element_root" ) == "lantern",
+		       L + std::string( guarded ? "guarded, " : "" ) + "element by element the result is the same: " + Show( r ) );
+		const JsonValue& lost = r.get( "results" ).at( 0 );
+		Check( lost.get( "status" ).asString() == "rejected" && lost.get( "issues" ).at( 0 ).get( "value" ).asString() == "missing_one", L + "and the first refused object still says why: " + Show( lost ) );
+		Check( r.get( "results" ).at( 4 ).get( "headVersion" ).get( "revision" ).asNumber() == Rev( HeadOf( rig ) ), L + "with the head it left" );
+		const double rev = Rev( HeadOf( rig ) );
+		Tool( h, "reopen_element", std::string( "{\"element\":\"stool\"}" ) );
+		const JsonValue none = Tool( h, "insert_chunks", Chunks( { ObjectText( "stool_x", "missing_one" ), ObjectText( "stool_y", "missing_two" ) } ) );
+		Check( none.get( "applied" ).asNumber() == 0 && rig.Doc() == doc && Rev( HeadOf( rig ) ) == rev, L + "and refused objects leave no root there either: " + Show( none ) );
+	}
+
+	// A scene-wide pass in the middle of an element adds to the scene, not to it.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		AgentSession* s = rig.sessions[0];
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		Check( Run( h, "light_scene", Obj(), kLights ).get( "ok" ).asBool( false ) && Run( h, "populate_scene", Obj(), kPopulation ).get( "ok" ).asBool( false ) &&
+		       Run( h, "environment_scene", Obj(), kDome ).get( "ok" ).asBool( false ) && Run( h, "frame_scene", Obj(), kCamera ).get( "ok" ).asBool( false ),
+		       L + "(premise) the four passes run while the lantern is active" );
+		const std::string doc = rig.Doc();
+		Check( s->ActiveElement() == "lantern" && Has( doc, "ball_two" ) && Has( doc, "window_light" ) && Has( doc, "dome_sky" ) &&
+		       !Has( ChunkOf( doc, "standard_object", "ball_two" ), "parent" ) && !Has( ChunkOf( doc, "rect_light", "window_light" ), "parent" ),
+		       L + "what they add does not hang under the element's root" );
+		Check( s->ChunkElement( "ball_two" ).empty() && s->ChunkElement( "window_light" ).empty() && s->ChunkElement( "dome_sky" ).empty() && s->ChunkElement( "cam" ).empty(),
+		       L + "and is not recorded as the element's" );
+		Insert( h, ObjectText( "lantern_top", "ball" ) );
+		Check( s->ChunkElement( "lantern_top" ) == "lantern" && Has( ChunkOf( rig.Doc(), "standard_object", "lantern_top" ), "parent lantern_element_root" ),
+		       L + "the next object inserted by hand is the element's again" );
+		const JsonValue fin = Tool( h, "finish_element", Obj() );
+		Check( !Lists( fin.get( "chunks" ), "ball_two" ) && Lists( fin.get( "chunks" ), "lantern_top" ), L + "finish_element counts neither" );
+	}
+
+	// A name used before: its root is where it was put.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		const JsonValue fresh = Tool( h, "file_build_plan", std::string( kPlan ) );
+		Check( !fresh.get( "elements" ).at( 0 ).has( "existingRoot" ) && !Has( fresh.get( "message" ).asString(), "existingRoot" ), L + "a new name has no root to report" );
+		Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) );
+		Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"3 0 0\"}" ) );
+		const JsonValue again = Tool( h, "file_build_plan", std::string( kPlan ) );
+		const JsonValue& root = again.get( "elements" ).at( 0 ).get( "existingRoot" );
+		Check( Has( root.get( "stands" ).asString(), "position 3 0 0" ) && root.get( "objects" ).asNumber() == 1 && Has( again.get( "message" ).asString(), "\"lantern\"" ) &&
+		       !again.get( "elements" ).at( 1 ).has( "existingRoot" ), L + "filing the name again says where its root stands and what it carries: " + Show( again.get( "elements" ) ) );
+		Insert( h, ObjectText( "lantern_top", "ball" ) );
+		const JsonValue pl = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"0 0 0\"}" ) );
+		Check( pl.get( "ok" ).asBool( false ) && Lists( pl.get( "objects" ), "lantern_body" ) && Lists( pl.get( "objects" ), "lantern_top" ) && pl.get( "objects" ).size() == 2 &&
+		       Has( pl.get( "message" ).asString(), "carries 2 objects" ) && !Has( pl.get( "message" ).asString(), "recorded against" ),
+		       L + "place_element reports every object it moves, the earlier plan's too: " + Show( pl ) );
+		Check( pl.get( "bbox" ).get( "max" ).at( 1 ).asNumber() > 0.7, L + "and the box is theirs" );
+	}
+
+	// The window commits while a guarded insert is being prepared.
+	if( live )
+	{
+		Rig rig;
+		rig.Load( scene, true );
+		AgentMcpAdapter& h = rig.Harness();
+		SceneEditController* c = rig.controller;
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		int edits = 0;
+		const auto user = [c, &edits]( std::size_t ) { if( edits++ == 0 ) UserEdit( c, "lamp", "omni_light", "power", "77" ); };
+		for( const bool batch : { false, true } )
+		{
+			edits = 0;
+			UserEdit( c, "lamp", "omni_light", "power", "40" );
+			const JsonValue head = HeadOf( rig );
+			rig.sessions[0]->ForTest_SetAfterDeferHook( user );
+			const JsonValue r = batch
+				? Tool( h, "insert_chunks", Based( Chunks( { ObjectText( "lantern_body", "lantern_geo" ), ObjectText( "lantern_top", "ball" ) } ), head ) ).get( "results" ).at( 1 )
+				: Tool( h, "insert_chunk", Based( With( Obj(), "chunkText", ObjectText( "lantern_body", "lantern_geo" ) ), head ) );
+			rig.sessions[0]->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+			Check( edits >= 1 && r.get( "status" ).asString() == "conflict" && Has( rig.Doc(), "power 77" ) && !Has( rig.Doc(), kRoot ) && !Has( rig.Doc(), "lantern_body" ),
+			       L + std::string( batch ? "a batch" : "an object" ) + " guarded by the head it knew does not land on the user's edit: " + Show( r ) );
+			Check( Rev( r.get( "headVersion" ) ) == Rev( HeadOf( rig ) ), L + "and is told the head to re-read" );
+		}
+		// Unguarded it lands, and reports the last head it knew.
+		edits = 0;
+		UserEdit( c, "lamp", "omni_light", "power", "40" );
+		const double known = Rev( HeadOf( rig ) );
+		rig.sessions[0]->ForTest_SetAfterDeferHook( user );
+		const JsonValue r = Insert( h, ObjectText( "lantern_body", "lantern_geo" ) );
+		rig.sessions[0]->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		Check( r.get( "applied" ).asBool( false ) && Has( rig.Doc(), "power 77" ) && Has( rig.Doc(), kRoot ) && Rev( r.get( "headVersion" ) ) == known,
+		       L + "an unguarded one lands, and its version does not cover the edit it was not told of: " + Show( r ) );
+	}
+}
+
+//! P3-1: finish_element in the chat reads the retained document in place, as before.
+static void TestInAppFinishTakesNoCopy( const std::string& scene )
+{
+	Rig rig;
+	rig.Load( scene, true );
+	for( const bool external : { false, true } )
+	{
+		std::unique_ptr<AgentSession> s = rig.Session();
+		if( external ) s->SetExternalHarness();
+		int copies = 0;
+		s->ForTest_SetAfterHeadCopy( [&copies]() { ++copies; } );
+		std::vector<AgentSession::AgentBuildPlanEntry> plan( 1 );
+		plan[0].element = "lantern"; plan[0].pieces.push_back( "body" ); plan[0].construction.push_back( "primitive" ); plan[0].outline = "0 0; 1 0; 1 2; 0 2";
+		Check( s->FileBuildPlan( plan ).ok, "8 (premise) a plan is filed" );
+		copies = 0;
+		Check( s->FinishElement().ok && ( copies > 0 ) == external, std::string( "8 finish_element copies the document " ) + ( external ? "for an external session" : "only for an external session" ) +
+		       " (" + std::to_string( copies ) + ")" );
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 9. Answers a harness can act on
+//////////////////////////////////////////////////////////////////////
+
+static const JsonValue* RejectedNamed( const JsonValue& r, const std::string& name )
+{
+	const JsonValue& rej = r.get( "rejected" );
+	for( std::size_t i = 0; i < rej.size(); ++i ) if( rej.at( i ).get( "name" ).asString() == name ) return &rej.at( i );
+	return nullptr;
+}
+
+static void TestUsableAnswers( const std::string& scene, bool live )
+{
+	const std::string L = live ? "9 window: " : "9 headless: ";
+	std::printf( "=== 9. answers a harness can act on (%s) ===\n", live ? "GuiFull" : "Headless" );
+
+	// One banned chunk does not take the answer with it.
+	const std::string ambient = "ambient_light\n{\n\tname lantern_amb\n\tpower 1.0\n\tcolor 1 1 1\n}\n";
+	const std::string ambientDome = "ambient_light\n{\n\tname dome_amb\n\tpower 1.0\n\tcolor 1 1 1\n}\n";
+	const struct { const char* verb; const char* args; std::string good, bad; const char* badName; const char* goodName; } answers[] = {
+		{ "build_element", "{\"element\":\"lantern\",\"height\":0.8,\"pieces\":[\"body\"]}", Element( "lantern" ), ambient, "lantern_amb", "lantern_body" },
+		{ "light_scene", "{}", kLights, ambient, "lantern_amb", "window_light" },
+		{ "populate_scene", "{}", kPopulation, ambient, "lantern_amb", "ball_two" },
+		{ "environment_scene", "{}", kDome, ambientDome, "dome_amb", "dome_sky" } };
+	for( const auto& c : answers )
+	for( const bool first : { true, false } )
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		const JsonValue r = Run( h, c.verb, Parse( c.args ), first ? c.bad + c.good : c.good + c.bad );
+		const JsonValue* rej = RejectedNamed( r, c.badName );
+		Check( Has( rig.Doc(), std::string( "name " ) + c.goodName ) && !Has( rig.Doc(), "ambient_light" ), L + c.verb + " lands the rest of an answer with an ambient_light in it: " + Show( r ) );
+		Check( rej && Has( rej->get( "reason" ).asString(), "ambient_light" ) && !Has( rej->get( "reason" ).asString(), "NOTHING" ) && r.get( "rejected" ).size() == 1,
+		       L + c.verb + " names the one it left out, and why: " + ( rej ? Show( *rej ) : std::string( "(none)" ) ) );
+	}
+
+	// Why an insert was refused, in the message and as an issue.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		const struct { const char* chunk; const char* param; const char* value; const char* reason; const char* says; } cases[] = {
+			{ "box_geometry\n{\n\tname ball\n\twidth 1\n\theight 1\n\tdepth 1\n}\n", "name", "ball", "duplicate_name", "duplicate geometry name" },
+			{ "perfectreflector_material\n{\n\tname mat_grey\n\treflectance pnt_grey\n}\n", "name", "mat_grey", "duplicate_name", "duplicate material name" },
+			{ "checker_painter\n{\n\tname pnt_grey\n\tcolora pnt_grey\n\tcolorb pnt_grey\n\tsize 0.1\n}\n", "name", "pnt_grey", "duplicate_name", "duplicate painter name" },
+			{ "sphere_geometry\n{\n\tname s1\n\tradius abc\n}\n", "radius", "abc", "invalid_value", "expects finite numeric" },
+			{ "uniformcolor_painter\n{\n\tname p1\n\tcolor 1 2\n}\n", "color", "1 2", "invalid_value", "expects exactly 3" },
+			{ "omni_light\n{\n\tname l1\n\tposition 0 x 0\n\tcolor 1 1 1\n\tpower 1\n}\n", "position", "0 x 0", "invalid_value", "expects" } };
+		for( const auto& c : cases )
+		{
+			const bool light = Has( c.chunk, "omni_light" );
+			JsonValue one = Insert( h, c.chunk );
+			if( light ) one = Insert( h, c.chunk );   // the first answers the zero-area confirmation
+			const JsonValue batch = Tool( h, "insert_chunks", Chunks( { "sphere_geometry\n{\n\tname fine\n\tradius 1\n}\n", c.chunk } ) );
+			Tool( h, "remove_chunk", std::string( "{\"target\":\"fine\"}" ) );
+			for( const JsonValue& r : { one, batch.get( "results" ).at( 1 ) } ) {
+				const JsonValue& issue = r.get( "issues" ).at( 0 );
+				Check( !r.get( "applied" ).asBool( true ) && Has( r.get( "message" ).asString(), c.says ) && !Has( r.get( "message" ).asString(), "see log" ) &&
+				       issue.get( "reason" ).asString() == c.reason && issue.get( "param" ).asString() == c.param && issue.get( "value" ).asString() == c.value,
+				       L + c.reason + " (" + c.param + " " + c.value + "): " + JsonSerialize( r ) );
+			}
+		}
+		const JsonValue dangling = Insert( h, "lambertian_material\n{\n\tname m1\n\treflectance nothere\n}\n" );
+		Check( !Has( dangling.get( "message" ).asString(), "see log" ) && dangling.get( "issues" ).at( 0 ).get( "reason" ).asString() == "unresolved_reference", L + "a dangling reference: " + Show( dangling ) );
+		const JsonValue checked = Tool( h, "validate", With( Obj(), "text", std::string( kSceneText ) + "\nbox_geometry\n{\n\tname ball\n\twidth 1\n\theight 1\n\tdepth 1\n}\n" ) );
+		Check( Has( JsonSerialize( checked ), "duplicate geometry name" ) && !Has( JsonSerialize( checked ), "see log" ), L + "validate says it too: " + Show( checked ) );
+
+		// A patch that matches nothing.
+		const JsonValue lost = Tool( h, "propose_patch", std::string( "{\"target\":\"bal\",\"kind\":\"sphere_geometry\",\"param\":\"radius\",\"value\":\"1\"}" ) );
+		Check( lost.get( "issues" ).at( 0 ).get( "reason" ).asString() == "unknown_target" && Lists( lost.get( "issues" ).at( 0 ).get( "suggestions" ), "ball" ) &&
+		       Has( lost.get( "message" ).asString(), "did you mean 'ball'" ) && !Has( lost.get( "message" ).asString(), "output path" ), L + "a target that is not there is named, with what is close: " + Show( lost ) );
+		const JsonValue two = Tool( h, "propose_patches", std::string( "{\"patches\":[{\"target\":\"bal\",\"param\":\"radius\",\"value\":\"1\"},{\"target\":\"ball\",\"param\":\"radius\",\"value\":\"0.6\"}]}" ) );
+		Check( two.get( "applied" ).asNumber() == 1 && Has( JsonSerialize( two.get( "results" ).at( 0 ) ), "did you mean 'ball'" ), L + "in a batch too, without stopping the rest: " + Show( two ) );
+		const JsonValue param = Tool( h, "propose_patch", std::string( "{\"target\":\"ball\",\"param\":\"radiuss\",\"value\":\"1\"}" ) );
+		Check( param.get( "issues" ).at( 0 ).get( "reason" ).asString() == "unknown_param" && Lists( param.get( "issues" ).at( 0 ).get( "suggestions" ), "radius" ), L + "and a parameter: " + Show( param ) );
+		Check( !Has( Tool( h, "propose_patch", std::string( "{\"target\":\"camera\",\"param\":\"fov\",\"value\":\"30\"}" ) ).get( "message" ).asString(), "has no name" ), L + "a named camera needs no hint" );
+	}
+	// The camera has no name.
+	{
+		std::string text = kSceneText;
+		text.erase( text.find( "\tname cam\n" ), 10 );
+		Rig rig;
+		rig.Load( WriteScene( "unnamed.RISEscene", text ), live );
+		AgentMcpAdapter& h = rig.Harness();
+		const JsonValue r = Tool( h, "propose_patch", std::string( "{\"target\":\"camera\",\"param\":\"fov\",\"value\":\"30\"}" ) );
+		Check( Has( r.get( "message" ).asString(), "has no name: address it with target \"\" and kind \"pinhole_camera\"" ), L + "an unnamed camera is addressed by kind, and the refusal says how: " + Show( r ) );
+		Check( Tool( h, "propose_patch", std::string( "{\"target\":\"\",\"kind\":\"pinhole_camera\",\"param\":\"fov\",\"value\":\"30\"}" ) ).get( "applied" ).asBool( false ), L + "... and that works" );
+	}
+	// light_scene measures what it built first.
+	{
+		std::string text = kSceneText;
+		for( int i = 0; i < 20; ++i )
+			text += "\nomni_light\n{\n\tname old_" + std::to_string( i ) + "\n\tposition 2 3 4\n\tcolor 1 1 1\n\tpower 4\n}\n";
+		Rig rig;
+		rig.Load( WriteScene( "manylights.RISEscene", text ), live );
+		AgentMcpAdapter& h = rig.Harness();
+		const JsonValue r = Run( h, "light_scene", Obj(), kLights );
+		bool soloed = false;
+		std::size_t measured = 0;
+		const JsonValue& con = r.get( "contributions" );
+		for( std::size_t i = 0; i < con.size(); ++i ) {
+			if( con.at( i ).get( "soloed" ).asBool( false ) ) { ++measured; soloed = soloed || con.at( i ).get( "name" ).asString() == "window_light"; }
+		}
+		Check( Lists( r.get( "landed" ), "window_light" ) && soloed && measured == 16, L + "past the cap, the light this call built is measured: " + std::to_string( measured ) + " measured" );
+		Check( Has( r.get( "message" ).asString(), "the ones it built first" ), L + "and the message says which were chosen" );
+	}
+	// add_wetness with nothing to list.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		const JsonValue r = Tool( h, "add_wetness", std::string( "{\"material\":\"mat_grey\"}" ) );
+		const std::string m = r.get( "message" ).asString();
+		Check( r.get( "applied" ).asBool( false ) && r.get( "wrappedInCoat" ).asBool( false ) && Has( m, "is now wet; " ) && !Has( m, ": ;" ), L + "add_wetness's message reads: " + m.substr( 0, 120 ) );
 	}
 }
 
@@ -966,6 +1348,11 @@ int main()
 	TestWindowRaces( scene );
 	TestBounds( scene );
 	TestVisibility( scene );
+	TestRootWithFirstObject( scene, false );
+	TestRootWithFirstObject( scene, true );
+	TestInAppFinishTakesNoCopy( scene );
+	TestUsableAnswers( scene, false );
+	TestUsableAnswers( scene, true );
 	std::error_code ec;
 	std::filesystem::remove_all( ScratchDir(), ec );
 	std::printf( "AgentStagedBuildTest: %d passed, %d failed\n", g_pass, g_fail );

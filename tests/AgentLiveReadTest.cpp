@@ -472,16 +472,22 @@ static void TestBatchHeads( const std::string& scene )
 		SceneEditController* c = w.controller;
 		int edits = 0;
 		const auto user = [c, &edits]() { if( edits++ == 0 ) UserEdit( c, "lamp", "omni_light", "power", "77" ); };
-		if( when == 1 || when == 2 ) w.last->ForTest_SetAfterDeferHook( [user]( std::size_t ) { user(); } );
+		// insert_chunks makes one commit; a chunk that is refused and a spent isolation budget make it one per chunk.
+		const bool perChunk = when == 1 && std::string( verb ) == "insert_chunks";
+		if( perChunk ) { w.job->ForTest_SetCstBatchIsolationBudget( 1 ); w.last->ForTest_SetAfterOwnCommit( user ); }
+		else if( when == 1 || when == 2 ) w.last->ForTest_SetAfterDeferHook( [user]( std::size_t ) { user(); } );
 		if( when == 3 ) w.last->ForTest_SetAfterBatchCommit( user );
-		// With a base the first element commits on its own, so the call makes two commits.
-		const std::string args = std::string( "{" ) + ( std::string( verb ) == "insert_chunks" ? kThreeChunks : kThreePatches ) +
+		// With a base the first patch commits on its own, so propose_patches makes two commits.
+		std::string list = std::string( verb ) == "insert_chunks" ? kThreeChunks : kThreePatches;
+		if( perChunk ) list.insert( list.size() - 1, ",\"sphere_geometry\\n{\\n\\tname b4\\n\\tradius x\\n}\\n\"" );
+		const std::string args = "{" + list +
 			( when == 2 ? std::string() : ",\"baseHeadVersion\":" + HeadNow( w ) ) + "}";
 		const JsonValue r = Tool( *a, verb, Parse( args ) );
 		w.last->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
 		w.last->ForTest_SetAfterBatchCommit( std::function<void()>() );
+		w.last->ForTest_SetAfterOwnCommit( std::function<void()>() );
 		const JsonValue& results = r.get( "results" );
-		Check( r.get( "applied" ).asNumber() == 3 && results.size() == 3, L + "(premise) all three landed: " + JsonSerialize( r ).substr( 0, 300 ) );
+		Check( r.get( "applied" ).asNumber() == 3 && results.size() == ( perChunk ? 4u : 3u ), L + "(premise) all three landed: " + JsonSerialize( r ).substr( 0, 300 ) );
 		Check( edits == 0 || when != 0, L + "(premise) the edit happened when it should" );
 		const std::string told = Head( results.at( 2 ) );
 		bool same = true;

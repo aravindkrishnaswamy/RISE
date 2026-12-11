@@ -312,6 +312,19 @@ namespace RISE
 			{
 				// Fix round P3-2: a copy elsewhere re-resolves scene-directory-relative values.
 				const std::string why = mOutputPathVeto->CheckForSave( doc, writtenSceneDirectory );
+				if( !why.empty() && r.copy && mOutputPathVeto->CheckForSave( doc, std::string() ).empty() ) {
+					// Doc 93 P4: the document is fine where it is; only the copy's folder is not.
+					const std::size_t  slash = copyTo.rfind( '/' );
+					const std::string& open  = mOutputPathContext.sceneDirectory;
+					const bool         under = open.compare( 0, root.size() + 1, root + "/" ) == 0;
+					r.message = "copyTo refused: a copy in another folder would change where a relative path in the scene "
+					            "points. Save the copy beside the original";
+					if( under || open == root )
+						r.message += " (copyTo:\"" + ( under ? open.substr( root.size() + 1 ) + "/" : std::string() ) +
+						             ( slash == std::string::npos ? copyTo : copyTo.substr( slash + 1 ) ) + "\")";
+					r.message += ". " + why;
+					return r;
+				}
 				if( !why.empty() ) {
 					r.message = "save_scene refused: the document carries an output location this session did not "
 					            "vet, so the harness will not write it (the user can save it from RISE). " + why;

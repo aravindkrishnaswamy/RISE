@@ -27,6 +27,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <memory>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
 #include <cerrno>   // P1-B: errno for the strtod ERANGE overflow check
 #include <cmath>
@@ -38,6 +39,7 @@
 #include <vector>
 #include "../Utilities/FiniteMath.h"
 #include "../Interfaces/IJobPriv.h"
+#include "../Interfaces/ILog.h"   // ScopedLogCapture
 #include "../SceneEditor/SceneEditController.h"     // RecordAgentActivity (doc 93 P1: a harness's bakes in the activity list)
 #include "../Simulation/SimulationBakeManager.h"   // BakeSceneSnapshot (render_job_start refuses incomplete simulations)
 
@@ -1002,7 +1004,7 @@ namespace RISE
 			//! The response to an external file_build_plan: what the caller does not know
 			//! yet (the chunk prefix, the root object, what the outline measured) and the
 			//! calls that follow, not an echo of what it sent.
-			JsonValue ExternalPlanJson( const AgentSession& s, const AgentSession::AgentBuildPlanResult& pr )
+			JsonValue ExternalPlanJson( const AgentSession& s, const AgentSession::AgentBuildPlanResult& pr, bool readOnly )
 			{
 				const auto num = []( double v ) { return JsonValue::MakeNumber( v ); };
 				JsonValue r = JsonValue::MakeObject();
@@ -1010,8 +1012,15 @@ namespace RISE
 				r.set( "replacedPreviousPlan", JsonValue::MakeBool( pr.replacedPreviousPlan ) );
 				if( !s.ActiveElement().empty() ) r.set( "activeElement", JsonValue::MakeString( s.ActiveElement() ) );
 				r.set( "phase", JsonValue::MakeString( AgentSession::BuildPhaseName( s.BuildPhase() ) ) );
-				r.set( "message", JsonValue::MakeString( pr.message ) );
-				if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces ) {
+				r.set( "message", JsonValue::MakeString( readOnly
+					? "This session is read-only: the plan is recorded and can be walked with finish_element and reopen_element, but "
+					  "nothing can be built or placed. " + pr.message : pr.message ) );
+				if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces && readOnly ) {
+					JsonValue next = JsonValue::MakeArray();   // only what this session may call
+					next.push_back( JsonValue::MakeString( "finish_element{}" ) );
+					r.set( "next", next );
+				}
+				else if( s.BuildPhase() == AgentSession::AgentBuildPhase::Pieces ) {
 					const std::string first = JsonSerialize( JsonValue::MakeString( pr.elements[0].element ) );
 					JsonValue next = JsonValue::MakeArray();
 					next.push_back( JsonValue::MakeString( "build_element{element:" + first + ", height:1.0}" ) );
@@ -1028,6 +1037,12 @@ namespace RISE
 					o.set( "element",    JsonValue::MakeString( pr.elements[i].element ) );
 					o.set( "prefix",     JsonValue::MakeString( AgentSession::ElementChunkNamePrefix( pr.elements[i].element ) ) );
 					o.set( "rootObject", JsonValue::MakeString( AgentSession::ElementRootName( pr.elements[i].element ) ) );
+					if( i < pr.rootStands.size() && !pr.rootStands[i].empty() ) {
+						JsonValue root = JsonValue::MakeObject();
+						root.set( "stands",  JsonValue::MakeString( pr.rootStands[i] ) );
+						root.set( "objects", num( static_cast<double>( pr.rootCarries[i] ) ) );
+						o.set( "existingRoot", root );
+					}
 					if( i < pr.sketches.size() ) {
 						o.set( "view",         JsonValue::MakeString( pr.sketches[i].view ) );
 						o.set( "pointCount",   num( static_cast<double>( pr.sketches[i].pointCount ) ) );
@@ -1210,6 +1225,7 @@ namespace RISE
 					for( std::size_t j = 0; j < u.suggestions.size(); ++j )
 						sugg.push_back( JsonValue::MakeString( u.suggestions[j] ) );
 					e.set( "suggestions", sugg );
+					if( !u.detail.empty() ) e.set( "detail", JsonValue::MakeString( u.detail ) );   // external sessions only
 					arr.push_back( e );
 				}
 				return arr;
@@ -2876,6 +2892,8 @@ namespace RISE
 						// (checked just above), so pass its real build phase
 						// through rather than ValidateText's conservative
 						// no-session default.
+						std::unique_ptr<ScopedLogCapture> reasons;   // doc 93 P4: a harness cannot "see log"
+						if( s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 						headResult.set( "diagnostics", diagnosticsArray(
 							AgentSession::ValidateText( snap.document,
 								s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -2899,6 +2917,8 @@ namespace RISE
 					// head/session loaded -- the no-head bootstrap case
 					// ValidateText's default is conservative for); when it
 					// exists, pass its real build phase through.
+					std::unique_ptr<ScopedLogCapture> reasons;   // as above
+					if( s && s->IsExternalHarness() ) reasons.reset( new ScopedLogCapture() );
 					result.set( "diagnostics", diagnosticsArray(
 						AgentSession::ValidateText( text->asString(),
 							s && s->BuildProtocolActive() && s->BuildPhase() == AgentSession::AgentBuildPhase::Pieces,
@@ -3531,7 +3551,7 @@ namespace RISE
 					// envelope -- a silent disagreement between the two layers
 					// would otherwise look like a successful filing.
 					if( !pr.ok ) return MakeError( idValue, kInvalidParams, pr.message );
-					if( external ) return StagedBuildReply( idValue, ExternalPlanJson( *s, pr ), mDocumentGuardBytes );
+					if( external ) return StagedBuildReply( idValue, ExternalPlanJson( *s, pr, mAutonomy == AgentAutonomy::Read ), mDocumentGuardBytes );
 					JsonValue elementsArr = JsonValue::MakeArray();
 					for( std::size_t i = 0; i < pr.elements.size(); ++i ) {
 						const AgentSession::AgentBuildPlanEntry& e = pr.elements[i];
