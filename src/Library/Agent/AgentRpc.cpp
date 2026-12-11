@@ -596,6 +596,342 @@ namespace RISE
 				}
 			}
 
+			//------------------------------------------------------------------
+			// Doc 93 P2: the five clean-room verbs in HAND-OFF form (external MCP
+			// classes; AgentRpcDispatcher::SetCompletionHandoff).  The session owns
+			// the mechanism (AgentSession.h, above AgentHandoffCall); this is only
+			// its wire shape.
+			//------------------------------------------------------------------
+			struct CleanRoomCall
+			{
+				bool                              handoff = false;
+				AgentSession::AgentHandoffCall    call;
+				std::size_t                       promptOffset = 0;
+				AgentSession::AgentHandoffOutcome outcome;
+			};
+
+			//! Parse `ticket` / `completion` / `promptOffset` and record the call's
+			//! other arguments.  With `handoff` false (in-app) nothing is read: those
+			//! names are not parameters there.
+			bool ParseCleanRoomCall( bool handoff, const JsonValue& params, CleanRoomCall& c, std::string& err )
+			{
+				c.handoff = handoff;
+				if( !handoff ) return true;
+				const JsonValue* t = params.find( "ticket" );
+				if( t && !t->isNull() ) {
+					if( !t->isString() || t->asString().empty() ) {
+						err = "Invalid params: 'ticket', when present, must be the string a previous response gave";
+						return false;
+					}
+					c.call.ticket = t->asString();
+				}
+				const JsonValue* a = params.find( "completion" );
+				if( a && !a->isNull() ) {
+					if( !a->isString() ) {
+						err = "Invalid params: 'completion' must be a string -- the answer to the ticket's prompt";
+						return false;
+					}
+					c.call.hasCompletion = true;
+					c.call.completion    = a->asString();
+				}
+				bool haveOffset = false;
+				if( !ParseUIntParam( params, "promptOffset", c.promptOffset, haveOffset, err ) ) return false;
+				if( c.call.ticket.empty() && ( c.call.hasCompletion || haveOffset ) ) {
+					err = std::string( "Invalid params: '" ) + ( c.call.hasCompletion ? "completion" : "promptOffset" ) +
+						"' needs the 'ticket' it belongs to; call without either to get one";
+					return false;
+				}
+				if( c.call.hasCompletion && haveOffset ) {
+					err = "Invalid params: 'promptOffset' reads the prompt and 'completion' answers it; send one of them";
+					return false;
+				}
+				const JsonValue* n = params.find( "notes" );
+				if( n && n->isString() && n->asString().size() > AgentSession::kHandoffMaxNotesBytes ) {
+					err = "Invalid params: 'notes' is " + std::to_string( n->asString().size() ) + " bytes; at most " +
+						std::to_string( AgentSession::kHandoffMaxNotesBytes ) + " are accepted (the prompt carries the first 2000)";
+					return false;
+				}
+				static const char* const kBound[] = { "element", "height", "pieces", "construction", "notes" };
+				for( const char* k : kBound ) {
+					const JsonValue* v = params.find( k );
+					if( !v || v->isNull() ) continue;
+					JsonValue canon = *v;
+					if( std::string( k ) == "construction" && v->isString() ) {   // "lathe" == ["lathe"]
+						canon = JsonValue::MakeArray();
+						canon.push_back( *v );
+					}
+					const std::string text = JsonSerialize( canon );
+					if( !IsValidUtf8( text ) ) {
+						err = std::string( "Invalid params: '" ) + k + "' is not valid UTF-8 text";
+						return false;
+					}
+					c.call.boundArgs.push_back( std::make_pair( std::string( k ), text ) );
+				}
+				return true;
+			}
+
+			//! Doc 93 P2: build_element without a filed plan takes the element's
+			//! description in the call: `pieces` and `construction`, both optional, by
+			//! file_build_plan's own rules.  The names and pieces are echoed into the
+			//! prompt, so their lengths are bounded.  With a plan filed the plan is the
+			//! description and repeating either here is an error, not ignored.
+			bool ParseDirectElement( const JsonValue& params, const std::string& element, bool planFiled,
+			                         AgentSession::AgentBuildPlanEntry& out, std::string& err )
+			{
+				const std::size_t kMaxElementName = 128, kMaxPieceName = 256;
+				if( element.size() > kMaxElementName ) {
+					err = "Invalid params: 'element' is over " + std::to_string( kMaxElementName ) + " bytes";
+					return false;
+				}
+				out.element = element;
+				const JsonValue* pieces = params.find( "pieces" );
+				const JsonValue* cons   = params.find( "construction" );
+				const bool havePieces = pieces && !pieces->isNull();
+				const bool haveCons   = cons && !cons->isNull();
+				if( planFiled ) {
+					if( !havePieces && !haveCons ) return true;
+					err = std::string( "Invalid params: a build plan is filed, so this element's '" ) +
+						( havePieces ? "pieces" : "construction" ) + "' come from it; leave the parameter out";
+					return false;
+				}
+				if( havePieces ) {
+					bool present = false;
+					if( !ParseStringArrayParam( params, "pieces", out.pieces, present, err ) ) return false;
+					if( out.pieces.size() > AgentSession::kBuildPlanMaxPiecesPerElement ) {
+						err = "Invalid params: 'pieces' has " + std::to_string( out.pieces.size() ) + " entries -- at most " +
+							std::to_string( AgentSession::kBuildPlanMaxPiecesPerElement ) + " are accepted";
+						return false;
+					}
+					for( std::size_t i = 0; i < out.pieces.size(); ++i ) {
+						if( !out.pieces[i].empty() && out.pieces[i].size() <= kMaxPieceName ) continue;
+						err = "Invalid params: pieces[" + std::to_string( i ) + "] must be 1 to " +
+							std::to_string( kMaxPieceName ) + " bytes";
+						return false;
+					}
+				}
+				if( haveCons ) {
+					if( cons->isString() ) out.construction.push_back( cons->asString() );
+					else {
+						bool present = false;
+						if( !ParseStringArrayParam( params, "construction", out.construction, present, err ) ) return false;
+					}
+					std::string cerr;
+					if( !AgentSession::ValidateConstructionList( out.construction, cerr ) ) {
+						err = "Invalid params: construction " + cerr;
+						return false;
+					}
+				}
+				return true;
+			}
+
+			//------------------------------------------------------------------
+			// The size of a hand-off response.  One completion can carry hundreds of
+			// chunks, each refused with a paragraph, and a chunk name can be any
+			// length, so the report is bounded here rather than field by field:
+			//   1. every string is cut (on a character boundary, saying how much);
+			//   2. a reason already stated is referred to, not repeated;
+			//   3. the list fields lose their tails, largest first, until the whole
+			//      fits, and `<field>Omitted` says how many entries are missing.
+			// Nothing is dropped without a count.
+			//------------------------------------------------------------------
+			const std::size_t kHandoffMaxString  = 2000;
+			const std::size_t kHandoffMaxMessage = 4000;
+			const std::size_t kHandoffMaxEntries = 64;
+
+			std::string CutText( const std::string& s, std::size_t maxBytes )
+			{
+				if( s.size() <= maxBytes ) return s;
+				const std::size_t n = Utf8CutLength( s, maxBytes );
+				return s.substr( 0, n ) + "... (" + std::to_string( s.size() - n ) + " more bytes)";
+			}
+
+			JsonValue CutStrings( const JsonValue& v, std::size_t maxBytes )
+			{
+				if( v.isString() ) return JsonValue::MakeString( CutText( v.asString(), maxBytes ) );
+				if( v.isArray() ) {
+					JsonValue out = JsonValue::MakeArray();
+					for( std::size_t i = 0; i < v.size(); ++i ) out.push_back( CutStrings( v.at( i ), maxBytes ) );
+					return out;
+				}
+				if( v.isObject() ) {
+					JsonValue out = JsonValue::MakeObject();
+					for( const auto& m : v.members() ) out.set( m.first, CutStrings( m.second, maxBytes ) );
+					return out;
+				}
+				return v;
+			}
+
+			JsonValue ArrayHead( const JsonValue& a, std::size_t n )
+			{
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < a.size() && i < n; ++i ) out.push_back( a.at( i ) );
+				return out;
+			}
+
+			//! `field` of every entry that repeats an earlier entry's text becomes a
+			//! pointer to it.  `seen` is shared between the lists, so a chunkResults
+			//! message that restates a `rejected` reason points there.
+			JsonValue PointToRepeats( const JsonValue& a, const char* list, const char* field,
+			                          std::map<std::string, std::string>& seen )
+			{
+				JsonValue out = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < a.size(); ++i ) {
+					const JsonValue& e = a.at( i );
+					JsonValue o = JsonValue::MakeObject();
+					for( const auto& m : e.members() ) {
+						if( m.first != field || !m.second.isString() || m.second.asString().size() < 60 ) { o.set( m.first, m.second ); continue; }
+						const std::string here = std::string( list ) + "[" + std::to_string( i ) + "]";
+						const auto it = seen.insert( std::make_pair( m.second.asString(), here ) );
+						o.set( m.first, it.second ? m.second : JsonValue::MakeString( "same as " + it.first->second ) );
+					}
+					out.push_back( o );
+				}
+				return out;
+			}
+
+			JsonValue BoundReport( const JsonValue& full, std::size_t budget )
+			{
+				if( budget == 0 ) return full;
+				// Entry caps first, so nothing below does work on what will not be sent.
+				std::vector<std::pair<std::string, JsonValue> > fields;
+				std::map<std::string, std::size_t> total;
+				std::map<std::string, std::string> seen;
+				const auto isParallel = []( const std::string& k ) { return k == "landed" || k == "landedKinds" || k == "landedAttempts"; };
+				for( const auto& m : full.members() ) {
+					JsonValue v = m.second;
+					if( v.isArray() ) {
+						total[m.first] = v.size();
+						if( m.first == "rejected" || m.first == "chunkResults" || m.first == "patchResults" ) v = ArrayHead( v, kHandoffMaxEntries );
+					}
+					if( m.first == "rejected" )          v = PointToRepeats( v, "rejected", "reason", seen );
+					else if( m.first == "chunkResults" ) v = PointToRepeats( v, "chunkResults", "message", seen );
+					else if( m.first == "patchResults" ) v = PointToRepeats( v, "patchResults", "message", seen );
+					fields.push_back( std::make_pair( m.first, CutStrings( v, m.first == "message" ? kHandoffMaxMessage : kHandoffMaxString ) ) );
+				}
+				const auto assemble = [&]() {
+					JsonValue out = JsonValue::MakeObject();
+					for( const auto& f : fields ) {
+						out.set( f.first, f.second );
+						if( f.second.isArray() && f.second.size() < total[f.first] )
+							out.set( f.first + "Omitted", JsonValue::MakeNumber( static_cast<double>( total[f.first] - f.second.size() ) ) );
+					}
+					return out;
+				};
+				JsonValue out = assemble();
+				while( WireCost( out ) > budget ) {
+					std::size_t worst = fields.size(), worstCost = 0;
+					for( std::size_t k = 0; k < fields.size(); ++k ) {
+						if( !fields[k].second.isArray() || fields[k].second.size() == 0 ) continue;
+						const std::size_t cost = WireCost( fields[k].second );
+						if( worst == fields.size() || cost > worstCost ) { worst = k; worstCost = cost; }
+					}
+					if( worst == fields.size() ) break;   // only scalars left, each already cut
+					const std::size_t keep = fields[worst].second.size() / 2;
+					const bool parallel = isParallel( fields[worst].first );   // landed / its kinds / its attempts stay aligned
+					for( auto& f : fields )
+						if( &f == &fields[worst] || ( parallel && isParallel( f.first ) ) ) f.second = ArrayHead( f.second, keep );
+					out = assemble();
+				}
+				return out;
+			}
+
+			//! The response that asks for a completion: {needsCompletion, ticket, step,
+			//! optional?, next?, nextStep, headVersion, promptBytes, promptOffset?,
+			//! prompt} and then `report`'s fields (the interim report of a repair step,
+			//! or none).  What the caller must not lose comes first.  The prompt is one
+			//! PAGE when the whole would push the MCP response over `guard` (doc 92 S4's
+			//! rule and measure; 0 = unbounded): `promptBytes` is the full length and
+			//! `next.promptOffset` is present until the last page.
+			JsonValue HandoffRequestJson( const JsonValue& report, const std::string& verb, const CleanRoomCall& c, std::size_t guard )
+			{
+				const AgentSession::AgentHandoffOutcome& o = c.outcome;
+				const std::string rest = o.prompt.substr( c.promptOffset );
+				const std::string answer = o.optional
+					? "Optional: what the pass already did stands, and you may stop here. To repair what was rejected, answer `prompt` "
+					  "in a fresh context and call " + verb + "{ticket, completion}."
+					: "Answer `prompt` in a fresh context, then call " + verb + "{ticket, completion} with the answer text verbatim.";
+				const std::string paged = "This is one page of the prompt. Call " + verb + "{ticket, promptOffset: next.promptOffset} "
+					"until `next` is absent and join the pages in order. ";
+				const auto compose = [&]( std::size_t len ) {
+					JsonValue r = JsonValue::MakeObject();
+					r.set( "needsCompletion", JsonValue::MakeBool( true ) );
+					r.set( "ticket",          JsonValue::MakeString( o.ticket ) );
+					r.set( "step",            JsonValue::MakeString( o.step ) );
+					if( o.optional ) r.set( "optional", JsonValue::MakeBool( true ) );
+					if( len < rest.size() ) {
+						JsonValue nx = JsonValue::MakeObject();
+						nx.set( "promptOffset", JsonValue::MakeNumber( static_cast<double>( c.promptOffset + len ) ) );
+						r.set( "next", nx );
+					}
+					r.set( "nextStep",    JsonValue::MakeString( len < rest.size() ? paged + answer : answer ) );
+					r.set( "headVersion", HeadVersionJson( o.headVersion ) );
+					r.set( "promptBytes", JsonValue::MakeNumber( static_cast<double>( o.prompt.size() ) ) );
+					if( c.promptOffset != 0 ) r.set( "promptOffset", JsonValue::MakeNumber( static_cast<double>( c.promptOffset ) ) );
+					r.set( "prompt", JsonValue::MakeString( rest.substr( 0, len ) ) );
+					for( const auto& m : report.members() ) r.set( m.first, m.second );
+					return r;
+				};
+				std::size_t len = rest.size();
+				if( guard != 0 ) {
+					const auto costOfLen = [&]( std::size_t n ) { return WireCost( JsonValue::MakeString( rest.substr( 0, n ) ) ); };
+					const std::size_t used = WireCost( compose( 0 ) ) + kWireSlack;   // as if paged: the longer form
+					const std::size_t room = guard > used ? guard - used : 1;
+					if( costOfLen( rest.size() ) > room ) len = FittingPrefix( rest, room, costOfLen );
+				}
+				return compose( len );
+			}
+
+			//! True (with the whole response in `reply`) when the hand-off has no verb
+			//! result to report: a refusal, a bad page, or a plain request for a
+			//! completion.
+			bool HandoffRepliesEarly( const JsonValue& id, const std::string& verb, const CleanRoomCall& c,
+			                          std::size_t guard, std::string& reply )
+			{
+				typedef AgentSession::AgentHandoffOutcome::Kind Kind;
+				if( !c.handoff ) return false;
+				const AgentSession::AgentHandoffOutcome& o = c.outcome;
+				if( o.kind == Kind::Refused ) {
+					// No headVersion: the caller has not seen the current document, so a
+					// version from here must not become its next baseHeadVersion.
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok",        JsonValue::MakeBool( false ) );
+					result.set( "status",    JsonValue::MakeString( o.refusal == "head_moved" ? "conflict" : "rejected" ) );
+					result.set( "refusal",   JsonValue::MakeString( o.refusal ) );
+					result.set( "retriable", JsonValue::MakeBool( o.retriable ) );
+					result.set( "message",   JsonValue::MakeString( o.message ) );
+					reply = MakeSuccess( id, result );
+					return true;
+				}
+				if( o.kind == Kind::Result || o.hasInterimResult ) return false;
+				if( c.promptOffset != 0 &&
+				    ( c.promptOffset >= o.prompt.size() ||
+				      ( static_cast<unsigned char>( o.prompt[c.promptOffset] ) & 0xC0 ) == 0x80 ) ) {
+					reply = MakeError( id, kInvalidParams, "Invalid params: 'promptOffset' must be a next.promptOffset this "
+						"ticket's prompt was paged with (the prompt is " + std::to_string( o.prompt.size() ) + " bytes)" );
+					return true;
+				}
+				reply = MakeSuccess( id, HandoffRequestJson( JsonValue::MakeObject(), verb, c, guard ) );
+				return true;
+			}
+
+			//! The response for a verb result: in-app, `result` untouched; a hand-off,
+			//! the bounded report with the head version it is safe to build on, behind
+			//! the repair step's ticket when there is one (half the budget each).
+			std::string CleanRoomReply( const JsonValue& id, const JsonValue& result, const std::string& verb,
+			                            const CleanRoomCall& c, std::size_t guard )
+			{
+				if( !c.handoff ) return MakeSuccess( id, result );
+				if( c.outcome.hasInterimResult )
+					return MakeSuccess( id, HandoffRequestJson( BoundReport( result, guard / 2 ), verb, c, guard ) );
+				JsonValue out = JsonValue::MakeObject();
+				out.set( "headVersion", HeadVersionJson( c.outcome.headVersion ) );
+				if( c.outcome.documentMoved ) out.set( "documentMoved", JsonValue::MakeBool( true ) );
+				const std::size_t head = WireCost( out ) + kWireSlack;
+				const JsonValue report = BoundReport( result, guard == 0 ? 0 : ( guard > head ? guard - head : 1 ) );
+				for( const auto& m : report.members() ) out.set( m.first, m.second );
+				return MakeSuccess( id, out );
+			}
+
 			//! Model-B F5 slice S2: parse the OPTIONAL `baseHeadVersion` param
 			//! shared by all 6 mutating verbs (propose_patch/propose_patches/
 			//! insert_chunk/insert_chunks/remove_chunk/remove_chunks).  Returns
@@ -3276,14 +3612,22 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "build_element" ) {
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					// Doc 93 P2: a call that carries a ticket resumes the pass that ticket
+					// holds, so the description is not repeated (if it is, the session
+					// checks that it matches).
+					const bool resuming = !cr.call.ticket.empty();
 					const JsonValue* elemVal = params.find( "element" );
-					if( !elemVal || !elemVal->isString() || elemVal->asString().empty() ) {
-						return MakeError( idValue, kInvalidParams,
-							"Invalid params: 'element' (non-empty string) is required -- the name of the "
-							"ACTIVE element in the filed build plan" );
+					if( !resuming && ( !elemVal || !elemVal->isString() || elemVal->asString().empty() ) ) {
+						return MakeError( idValue, kInvalidParams, cr.handoff
+							? "Invalid params: 'element' (non-empty string) is required -- the element's name"
+							: "Invalid params: 'element' (non-empty string) is required -- the name of the "
+							  "ACTIVE element in the filed build plan" );
 					}
 					const JsonValue* hVal = params.find( "height" );
-					if( !hVal || !hVal->isNumber() || !( hVal->asNumber() > 0.0 ) ) {
+					if( !resuming && ( !hVal || !hVal->isNumber() || !( hVal->asNumber() > 0.0 ) ) ) {
 						return MakeError( idValue, kInvalidParams,
 							"Invalid params: 'height' (a number greater than 0) is required -- the "
 							"element's target extent in Y, in world units" );
@@ -3300,8 +3644,18 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentBuildElementResult br =
-						s->BuildElement( elemVal->asString(), hVal->asNumber(), notes );
+					AgentSession::AgentBuildElementResult br;
+					if( cr.handoff ) {
+						AgentSession::AgentBuildPlanEntry direct;
+						std::string derr;
+						if( !resuming && !ParseDirectElement( params, elemVal->asString(), s->BuildPlanFiled(), direct, derr ) )
+							return MakeError( idValue, kInvalidParams, derr );
+						cr.outcome = s->BuildElementHandoff( cr.call, resuming ? std::string() : elemVal->asString(),
+							resuming ? 0.0 : hVal->asNumber(), notes,
+							( resuming || s->BuildPlanFiled() ) ? nullptr : &direct, br );
+					}
+					else br = s->BuildElement( elemVal->asString(), hVal->asNumber(), notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( br.ok ) );
@@ -3362,9 +3716,18 @@ namespace RISE
 							bbox.set( "height", JsonValue::MakeNumber( br.bboxMax[1] - br.bboxMin[1] ) );
 							result.set( "bbox", bbox );
 						}
+						// Doc 93 P2: only for an element described in the call (no plan).
+						if( !br.rootObject.empty() ) {
+							result.set( "rootObject", JsonValue::MakeString( br.rootObject ) );
+							result.set( "rootReused", JsonValue::MakeBool( br.rootReused ) );
+							JsonValue xf = JsonValue::MakeObject();
+							for( std::size_t i = 0; i < br.rootTransform.size(); ++i )
+								xf.set( br.rootTransform[i].first, JsonValue::MakeString( br.rootTransform[i].second ) );
+							result.set( "rootTransform", xf );
+						}
 					}
 					result.set( "message", JsonValue::MakeString( br.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3524,7 +3887,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentLightSceneResult lr = s->LightScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentLightSceneResult lr;
+					if( cr.handoff ) cr.outcome = s->LightSceneHandoff( cr.call, notes, lr );
+					else             lr = s->LightScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( lr.ok ) );
@@ -3620,7 +3989,7 @@ namespace RISE
 						result.set( "sources", srcArr );
 					}
 					result.set( "message", JsonValue::MakeString( lr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3657,7 +4026,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentPopulateSceneResult pr = s->PopulateScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentPopulateSceneResult pr;
+					if( cr.handoff ) cr.outcome = s->PopulateSceneHandoff( cr.call, notes, pr );
+					else             pr = s->PopulateScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( pr.ok ) );
@@ -3711,7 +4086,7 @@ namespace RISE
 							JsonValue::MakeNumber( static_cast<double>( pr.objectCountAfter ) ) );
 					}
 					result.set( "message", JsonValue::MakeString( pr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3752,7 +4127,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentEnvironmentSceneResult er = s->EnvironmentScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentEnvironmentSceneResult er;
+					if( cr.handoff ) cr.outcome = s->EnvironmentSceneHandoff( cr.call, notes, er );
+					else             er = s->EnvironmentScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( er.ok ) );
@@ -3843,7 +4224,7 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( er.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------
@@ -3882,7 +4263,13 @@ namespace RISE
 						}
 					}
 
-					const AgentSession::AgentFrameSceneResult fr = s->FrameScene( notes );
+					CleanRoomCall cr;
+					std::string crErr, crReply;
+					if( !ParseCleanRoomCall( mCompletionHandoff, params, cr, crErr ) ) return MakeError( idValue, kInvalidParams, crErr );
+					AgentSession::AgentFrameSceneResult fr;
+					if( cr.handoff ) cr.outcome = s->FrameSceneHandoff( cr.call, notes, fr );
+					else             fr = s->FrameScene( notes );
+					if( HandoffRepliesEarly( idValue, m, cr, mDocumentGuardBytes, crReply ) ) return crReply;
 
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok", JsonValue::MakeBool( fr.ok ) );
@@ -3961,7 +4348,7 @@ namespace RISE
 						result.set( "pushedOutOfFrame", outArr );
 					}
 					result.set( "message", JsonValue::MakeString( fr.message ) );
-					return MakeSuccess( idValue, result );
+					return CleanRoomReply( idValue, result, m, cr, mDocumentGuardBytes );
 				}
 
 				//--------------------------------------------------------------

@@ -5567,6 +5567,15 @@ namespace RISE
 				bool        bboxValid = false;
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
+				//! Doc 93 P2: the element's root object, set only for an element
+				//! described in the call itself (no plan filed) -- there it, not
+				//! place_element, is how the caller places the element.
+				std::string rootObject;
+				//! That root existed before this call (an earlier build of the same
+				//! element), so the new objects stand wherever it stands.
+				bool        rootReused = false;
+				//! Its authored transform, as (parameter, value) text.
+				std::vector<std::pair<std::string, std::string> > rootTransform;
 				std::string message;
 			};
 
@@ -6597,6 +6606,140 @@ namespace RISE
 			//! plus TWO small internal identity passes (before and after).
 			AgentFrameSceneResult FrameScene( const std::string& notes = std::string() );
 
+			//----------------------------------------------------------------
+			// DOC 93 P2 (2026-12-10): THE COMPLETION HAND-OFF.
+			//
+			// An external harness has no host AgentTextCompleter, and RISE never
+			// spends the user's provider key for one.  Instead each of the five
+			// clean-room verbs can PAUSE at the completion: it returns the exact
+			// prompt the in-app path would send, plus a ticket, and the same verb
+			// resumes when the harness sends its own answer back.
+			//
+			// ONE IMPLEMENTATION, TWO DRIVERS.  Each verb is a pass: Begin_
+			// (checks, measurements, first prompt), Answer_ (extract, judge,
+			// insert; maybe ask again) and Finish_ (measure, report).  The in-app
+			// verb runs the three in a loop around mTextCompleter.complete(); the
+			// hand-off runs the same three across calls.
+			//
+			// A STATE MACHINE, NOT A REPLAY.  Replaying the pre-mutation steps
+			// would re-run the identity / tone renders on every call and re-ask
+			// the zero-area-light confirmation (which records state), and it
+			// cannot cover the repair step at all, because by then chunks have
+			// landed.  So the pass object is kept, in this session, between calls.
+			// Nothing is blocked, no thread is started and no lock is held while
+			// the harness thinks.
+			//
+			// THE CALL CAPS DO NOT APPLY (kLightSceneMaxPerSession and its
+			// siblings bound billed provider calls; here the harness pays).  What
+			// is bounded is the state: kHandoffMaxTickets passes, each answer at
+			// most kHandoffMaxCompletionBytes.
+			//----------------------------------------------------------------
+
+			//! Outstanding tickets kept per session; issuing one more drops the oldest.
+			static constexpr std::size_t kHandoffMaxTickets = 4;
+			//! The largest completion a hand-off accepts.
+			static constexpr std::size_t kHandoffMaxCompletionBytes = 256 * 1024;
+			//! The most chunks one completion may carry.  A whole element or lighting
+			//! design is tens of chunks; an answer past this is not one, and is refused
+			//! before any of it is inserted.
+			static constexpr std::size_t kHandoffMaxChunks = 512;
+			//! The most brace problems reported for one completion.
+			static constexpr std::size_t kHandoffMaxProblems = 32;
+			//! The longest `notes` a hand-off call may carry.  Only the first 2,000
+			//! bytes reach the prompt; this bounds what a ticket stores.
+			static constexpr std::size_t kHandoffMaxNotesBytes = 8 * 1024;
+			//! Rejection text past this is condensed in the repair prompt (a reason
+			//! shared by many chunks is stated once).
+			static constexpr std::size_t kHandoffMaxRejectionText = 32 * 1024;
+			//! The largest prompt a ticket may hold.  The five first prompts are
+			//! far below it; only a repair prompt (which quotes the rejections) can
+			//! reach it, and then no repair step is offered and the result says so.
+			static constexpr std::size_t kHandoffMaxPromptBytes = 1024 * 1024;
+
+			//! One call of a clean-room verb in hand-off form.  `ticket` empty
+			//! starts a pass; a ticket without a completion re-reads its prompt; a
+			//! ticket with one resumes the pass.
+			struct AgentHandoffCall
+			{
+				std::string ticket;
+				bool        hasCompletion = false;
+				std::string completion;
+				//! The call's other arguments (name -> canonical JSON).  Recorded
+				//! on the ticket; a later call may omit them, but one that repeats
+				//! an argument must repeat its value.
+				std::vector<std::pair<std::string, std::string> > boundArgs;
+			};
+
+			struct AgentHandoffOutcome
+			{
+				enum class Kind
+				{
+					Result,            //!< finished: the verb's result struct is final
+					NeedsCompletion,   //!< `ticket` / `step` / `prompt` ask for one
+					Refused            //!< nothing ran and nothing changed
+				};
+				Kind        kind = Kind::Refused;
+				//! NeedsCompletion only: the verb's result struct was filled too --
+				//! the optional repair step, where something already landed or was
+				//! rejected and the caller may stop here.
+				bool        hasInterimResult = false;
+				//! NeedsCompletion only: this is the optional repair step -- on the
+				//! response that offers it and on every re-read of its prompt.
+				bool        optional = false;
+				std::string ticket;
+				std::string step;       //!< "sources" | "build" | "repair"
+				std::string prompt;
+				//! Refused only: "unknown_ticket" | "ticket_used" | "ticket_expired" |
+				//! "wrong_verb" | "arguments_changed" | "head_moved" |
+				//! "completion_empty" | "completion_too_large" | "too_many_chunks" |
+				//! "invalid_utf8" | "busy" | "revoked"
+				std::string refusal;
+				bool        retriable = false;   //!< Refused only: the same call can succeed later
+				std::string message;
+				//! Result / NeedsCompletion: a head version SAFE to pass as
+				//! baseHeadVersion -- the head the pass's own last commit left, or the
+				//! ticket's when nothing landed.  It is never read back afterwards, so an
+				//! edit someone else made meanwhile turns the next guarded call into a
+				//! conflict instead of being absorbed.  Unset on a refusal.
+				RISE::Cst::CstHeadVersion headVersion;
+				//! Result / interim: the document was also edited by someone else while
+				//! the pass ran (no repair ticket is issued then).
+				bool        documentMoved = false;
+			};
+
+			//! The five verbs in hand-off form.  `out` is valid when the outcome's
+			//! kind is Result or hasInterimResult is set.
+			//! `direct` (build_element only): the element described in the call
+			//! itself, used when NO build plan has been filed; with a plan filed the
+			//! plan's entry is used, exactly as in-app, and `direct` is ignored.
+			AgentHandoffOutcome BuildElementHandoff( const AgentHandoffCall& call, const std::string& element,
+			                                         double height, const std::string& notes,
+			                                         const AgentBuildPlanEntry* direct,
+			                                         AgentBuildElementResult& out );
+			AgentHandoffOutcome LightSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentLightSceneResult& out );
+			AgentHandoffOutcome PopulateSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                          AgentPopulateSceneResult& out );
+			AgentHandoffOutcome EnvironmentSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                             AgentEnvironmentSceneResult& out );
+			AgentHandoffOutcome FrameSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentFrameSceneResult& out );
+
+			//! Forget every outstanding ticket.  Closing the session, new_scene and a
+			//! revoke destroy the session and so its tickets; re-arming the output
+			//! paths in place (ArmOutputPathContainment) calls this.
+			void DropHandoffTickets();
+			std::size_t HandoffTicketCount() const { return mHandoffTickets.size(); }
+			//! Test seam: runs after a hand-off answer passed its ticket checks and
+			//! before it is applied -- the window a co-editor's commit can fall in.
+			//! Test seam: runs after an answer's edits and before its report is written.
+			void ForTest_SetBeforeHandoffReport( std::function<void()> hook ) { mBeforeHandoffReportHook = std::move( hook ); }
+			//! Test seam: runs each time a session method has taken its copy of the
+			//! head Document and is about to walk it.  A commit made here frees the
+			//! Document the copy was taken from.
+			void ForTest_SetAfterHeadCopy( std::function<void()> hook ) { mAfterHeadCopyHook = std::move( hook ); }
+			void ForTest_SetBeforeHandoffCommit( std::function<void()> hook ) { mBeforeHandoffCommitHook = std::move( hook ); }
+
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
 			//! session or a provider.  Splits `text` -- a builder's whole
@@ -6621,9 +6764,16 @@ namespace RISE
 			//!   * a stray `}` at depth 0 -> one entry naming the line.
 			//! Text outside any chunk (the builder's prose) is IGNORED
 			//! silently -- it is not malformed, it is just not a chunk.
-			static void ExtractChunkTexts( const std::string& text,
+			//!
+			//! BOUNDS (doc 93 P2).  The scan stops after `maxChunks` chunks or
+			//! `maxProblems` problems and says so in a last problem; the return is
+			//! false then.  Unlimited by default (the in-app callers); a hand-off
+			//! answer, which is text RISE did not ask a provider for, is bounded.
+			static bool ExtractChunkTexts( const std::string& text,
 			                               std::vector<std::string>& outChunks,
-			                               std::vector<std::string>& outProblems );
+			                               std::vector<std::string>& outProblems,
+			                               std::size_t maxChunks = static_cast<std::size_t>( -1 ),
+			                               std::size_t maxProblems = static_cast<std::size_t>( -1 ) );
 
 			//! The chunk-name prefix every chunk of `element` must start with:
 			//! the element name lowercased with every non-alphanumeric run
@@ -9686,7 +9836,8 @@ namespace RISE
 			//! Doc 92 S9: run `body` with the interactive render parked (RunPreviewRenderParked) -- the scene
 			//! inventory's manager walk must not race a main-thread re-derive.  False (with a retriable
 			//! message) when the park is refused (an open transaction / gesture / save, a coordinated render).
-			bool RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage );
+			bool RunInventoryParked_( const std::function<void()>& body, std::string& refusalMessage,
+			                          int* outRefusal = nullptr );   //!< a SceneEditController::RenderRefusal
 			//! Doc 92 S9 review: the Job's load-identity path, read race-free (the controller's copy when one is
 			//! attached).  "" when none was captured.
 			std::string LoadIdentityPath_() const;
@@ -11496,6 +11647,107 @@ namespace RISE
 			                                   double height,
 			                                   const std::string& notes,
 			                                   const std::string& rejectionText ) const;
+
+			//----------------------------------------------------------------
+			// Doc 93 P2: the resumable form of the five clean-room verbs (see the
+			// public block above AgentHandoffCall).  The structs are defined in
+			// the .cpp, beside the verbs.
+			//----------------------------------------------------------------
+			struct CleanRoomPass_;
+			struct BuildElementPass_;
+			struct LightScenePass_;
+			struct PopulateScenePass_;
+			struct EnvironmentScenePass_;
+			struct FrameScenePass_;
+			struct HandoffTicket_;
+
+			//! Begin_: the do-nothing checks, the BEFORE measurements and the first
+			//! prompt.  False = no completion is wanted and the pass's `out` is final.
+			//! Answer_: judge and insert one answer.  True = another completion is
+			//! wanted (`step` / `prompt` name it).
+			//! Finish_: measure and write the report into `out`.
+			bool Begin_( BuildElementPass_& p );
+			bool Answer_( BuildElementPass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( BuildElementPass_& p );
+			bool Begin_( LightScenePass_& p );
+			bool Answer_( LightScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( LightScenePass_& p );
+			bool Begin_( PopulateScenePass_& p );
+			bool Answer_( PopulateScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( PopulateScenePass_& p );
+			bool Begin_( EnvironmentScenePass_& p );
+			bool Answer_( EnvironmentScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( EnvironmentScenePass_& p );
+			bool Begin_( FrameScenePass_& p );
+			bool Answer_( FrameScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( FrameScenePass_& p );
+
+			//! The in-app driver: Begin_, then complete()/Answer_ until no more is
+			//! wanted, then Finish_.
+			template <class PassT> void RunWithCompleter_( PassT& p );
+			//! The hand-off driver: one leg of the same loop per call.  Fills `out`
+			//! from the pass when the outcome carries a result.
+			template <class PassT, class ResultT>
+			AgentHandoffOutcome RunHandoff_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<PassT>& fresh, ResultT& out );
+
+			//! Outstanding hand-offs, oldest first, and the last few retired ids
+			//! with the reason (so a reused ticket is told why, not just "unknown").
+			std::vector<std::shared_ptr<HandoffTicket_> > mHandoffTickets;
+			std::vector<std::pair<std::string, std::string> > mRetiredHandoffs;
+			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
+			std::function<void()> mBeforeHandoffReportHook;   //!< ForTest_SetBeforeHandoffReport
+
+			//! While a hand-off answer is applied: the head THIS session last left.
+			//! `head` starts as the ticket's and moves only with the pass's own commits,
+			//! each reported with the version it produced under the commit lock
+			//! (NoteOwnCommit_), so an edit someone else lands is never mistaken for
+			//! the pass's own.  `foreign` = a commit of the pass followed such an edit.
+			struct OwnHead_
+			{
+				RISE::Cst::CstHeadVersion head;
+				bool landed  = false;
+				bool foreign = false;
+			};
+			OwnHead_* mOwnHead = nullptr;
+			void NoteOwnCommit_( const RISE::Cst::CstHeadVersion& after )
+			{ if( mOwnHead ) { mOwnHead->head = after; mOwnHead->landed = true; } }
+			//! Has the host ended this session's commits (access revoked)?
+			bool HostEnded_() const { return mHostCommitVeto && mHostCommitVeto->CommitsEnded(); }
+			std::string IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<CleanRoomPass_>& pass,
+			                                 const RISE::Cst::CstHeadVersion& head );
+			void RetireHandoffTicket_( std::string id, const char* reason );   //!< by value: `id` may be the retired ticket's own
+
+			//! A COPY of the head Document, taken under the controller's commit lock
+			//! when one is attached (a persistent structure: no parse, no
+			//! serialization).  The retained Document is freed by the next commit, which
+			//! the window's main thread can make at any moment, so a session method
+			//! that runs on the endpoint's serve thread walks this copy, never
+			//! mJob->GetCstDocument().  False when there is none.
+			bool ReadHeadDocumentCopy_( RISE::Cst::Document& outDoc ) const;
+			std::function<void()> mAfterHeadCopyHook;   //!< ForTest_SetAfterHeadCopy
+
+			//! Run `body`, a pure READ of the live managers / retained Document.  A
+			//! hand-off pass runs on the endpoint's serve thread while the window's
+			//! main thread may re-derive the scene, so with a controller it runs
+			//! parked (doc 92 S9's endpoint-thread read audit); false = the park was
+			//! refused (an edit is open) and `body` did not run.  Outside a hand-off
+			//! -- every in-app call -- it just runs `body`.
+			bool ReadLiveScene_( const std::function<void()>& body );
+			bool mParkLiveReads = false;
+			//! Why the last refused ReadLiveScene_ was refused, as a clause ("a render
+			//! is running in the RISE window"), and whether waiting can help.
+			std::string mLiveReadRefusal;
+			bool        mLiveReadRetriable = true;
+
+			//! build_element with no plan filed: run the pass as if a one-element
+			//! plan holding the caller's description were filed and active, so the
+			//! prompt, the element root, the attribution and the bounding box all
+			//! come from the plan-based code.  The plan exists only inside the
+			//! scope; its attribution is carried on the pass between calls.
+			struct DirectElementScope_;
+			bool mDirectElementBuild = false;
 
 			//! S2: the element's realised WORLD bounding box -- the union over
 			//! the standard_objects attributed to it that the scene's object

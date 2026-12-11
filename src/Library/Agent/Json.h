@@ -129,6 +129,17 @@ namespace RISE
 		//! emitter) can share the ONE correct escaper rather than duplicate
 		//! it.  This is the exact routine JsonSerialize uses for strings.
 		void JsonAppendEscapedString( std::string& out, const std::string& s );
+
+		//! A JSON text must be valid UTF-8, but a JsonValue string is raw bytes
+		//! (scene files and model answers are not guaranteed to be UTF-8) and the
+		//! serializer passes bytes >= 0x80 through.  These keep the two apart.
+		//! IsValidUtf8 follows RFC 3629 (no overlong forms, surrogates or values
+		//! past U+10FFFF).  ReplaceInvalidUtf8 substitutes U+FFFD for every byte
+		//! that is not part of a valid sequence.  Utf8CutLength is the largest
+		//! length <= `maxBytes` that does not split a sequence of `s`.
+		bool        IsValidUtf8( const std::string& s );
+		std::string ReplaceInvalidUtf8( const std::string& s );
+		std::size_t Utf8CutLength( const std::string& s, std::size_t maxBytes );
 	}
 }
 

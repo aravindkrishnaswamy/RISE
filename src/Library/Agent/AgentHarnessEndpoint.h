@@ -117,6 +117,12 @@
 //        * validate (head form) -- SAFE: the head is read through
 //          ReadDocumentSnapshot (coherent, under the controller mutex) and
 //          judged as TEXT by a staging derive of its own.
+//      The five clean-room verbs (doc 93 P2) also measure and report on this
+//      thread.  Their reads of the live managers go through
+//      AgentSession::ReadLiveScene_ (parked), their walks of the retained
+//      Document through a copy taken under the commit lock
+//      (ReadHeadDocumentCopy_), and their renders through the controller.  The
+//      per-read list is in docs/agentic-redesign/93-external-harness-parity.md.
 //
 //    Re-arm on identity change (doc 92 S7/S9)
 //      Output-path containment is armed per session on the scene path the
@@ -174,6 +180,7 @@ namespace RISE
 			HarnessRevocationLatch() : mRevoked( false ) {}
 			void Revoke() { mRevoked.store( true ); }
 			bool Revoked() const { return mRevoked.load(); }
+			bool CommitsEnded() const override { return mRevoked.load(); }
 			std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
 			{
 				return mRevoked.load()

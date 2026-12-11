@@ -71,6 +71,14 @@
 //
 //      Clean-room scene passes (Commit-only; single-turn minimal provider completions):
 //        light_scene, populate_scene, environment_scene, frame_scene ({notes?}).
+//        build_element {element, height, notes?}: the active element of the build plan.
+//        External MCP classes (doc 93 P2) have no provider, so there the same five HAND THE
+//        COMPLETION OFF: a call answers {needsCompletion, ticket, step, prompt, promptBytes,
+//        next?:{promptOffset}}; {ticket, promptOffset?} re-reads the prompt, {ticket, completion}
+//        applies the answer (steps: sources -> build, then an optional repair).  build_element
+//        also takes {pieces?, construction?} there when no plan is filed.  Refusals are
+//        {ok:false, refusal, status, retriable, message} and change nothing.  Every response
+//        stays within the document output guard (`<list>Omitted` counts what a list leaves out).
 //
 //      Rendering & visual observation:
 //        render             {samples?, width?, height?, camera?, view?, quality?, mode?,
@@ -194,6 +202,13 @@ namespace RISE
 			std::size_t DocumentGuardBytes() const { return mDocumentGuardBytes; }
 			std::size_t SkillGuardBytes() const { return mSkillGuardBytes; }
 
+			//! Doc 93 P2: serve the five clean-room verbs by handing the completion to
+			//! the caller instead of calling the session's AgentTextCompleter (which an
+			//! external session never has).  Off by default: the in-app chat and tests
+			//! keep the completer path.  Never RPC-reachable.
+			void SetCompletionHandoff( bool on ) { mCompletionHandoff = on; }
+			bool CompletionHandoff() const { return mCompletionHandoff; }
+
 			//! `rise mcp --scene <f> --read-only` reaches Read posture through a
 			//! flag that is not --agent-autonomy: when set, the Read refusal tells
 			//! the user to relaunch without --read-only.  Wording only.
@@ -207,6 +222,7 @@ namespace RISE
 			std::unique_ptr<AgentSession> mSession;
 			AgentAutonomy                  mAutonomy;
 			bool                           mReadOnlyFlagWording = false;
+			bool                           mCompletionHandoff = false;
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
 			std::size_t                    mDocumentGuardBytes = 0;
 			std::size_t                    mSkillGuardBytes    = 0;

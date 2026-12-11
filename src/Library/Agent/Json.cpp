@@ -427,6 +427,69 @@ namespace RISE
 			return p ? *p : kNull;
 		}
 
+		namespace
+		{
+			//! The length of the valid UTF-8 sequence starting at s[i], or 0.
+			std::size_t Utf8SequenceLength( const std::string& s, std::size_t i )
+			{
+				const auto at = [&s]( std::size_t k ) -> unsigned int {
+					return k < s.size() ? static_cast<unsigned char>( s[k] ) : 0u;
+				};
+				const auto cont = [&at]( std::size_t k ) { return ( at( k ) & 0xC0 ) == 0x80; };
+				const unsigned int c = at( i );
+				if( c < 0x80 ) return 1;
+				if( c >= 0xC2 && c <= 0xDF ) return cont( i + 1 ) ? 2 : 0;
+				if( c >= 0xE0 && c <= 0xEF ) {
+					if( !cont( i + 1 ) || !cont( i + 2 ) ) return 0;
+					if( c == 0xE0 && at( i + 1 ) < 0xA0 ) return 0;    // overlong
+					if( c == 0xED && at( i + 1 ) > 0x9F ) return 0;    // surrogate
+					return 3;
+				}
+				if( c >= 0xF0 && c <= 0xF4 ) {
+					if( !cont( i + 1 ) || !cont( i + 2 ) || !cont( i + 3 ) ) return 0;
+					if( c == 0xF0 && at( i + 1 ) < 0x90 ) return 0;    // overlong
+					if( c == 0xF4 && at( i + 1 ) > 0x8F ) return 0;    // past U+10FFFF
+					return 4;
+				}
+				return 0;
+			}
+		}
+
+		bool IsValidUtf8( const std::string& s )
+		{
+			for( std::size_t i = 0; i < s.size(); ) {
+				const std::size_t n = Utf8SequenceLength( s, i );
+				if( n == 0 ) return false;
+				i += n;
+			}
+			return true;
+		}
+
+		std::string ReplaceInvalidUtf8( const std::string& s )
+		{
+			if( IsValidUtf8( s ) ) return s;
+			std::string out;
+			out.reserve( s.size() + 16 );
+			for( std::size_t i = 0; i < s.size(); ) {
+				const std::size_t n = Utf8SequenceLength( s, i );
+				if( n == 0 ) { out += "\xEF\xBF\xBD"; ++i; continue; }
+				out.append( s, i, n );
+				i += n;
+			}
+			return out;
+		}
+
+		std::size_t Utf8CutLength( const std::string& s, std::size_t maxBytes )
+		{
+			if( s.size() <= maxBytes ) return s.size();
+			std::size_t cut = maxBytes;
+			// At most three continuation bytes follow a lead byte; a longer run is
+			// not UTF-8 and has no boundary to respect.
+			for( int back = 0; back < 3 && cut > 0 && ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80; ++back ) --cut;
+			if( ( static_cast<unsigned char>( s[cut] ) & 0xC0 ) == 0x80 ) return maxBytes;
+			return cut;
+		}
+
 		void JsonAppendEscapedString( std::string& out, const std::string& s )
 		{
 			out += '"';
