@@ -36,6 +36,9 @@ void Columns(){
     expected+=Black(c.temperatureK)*(-std::expm1(-tau))*std::exp(-below);below+=tau;}
    expected+=Black(g.topTemperatureK)*std::exp(-below);Check(Near(out[i+g.nx*j],static_cast<double>(expected)),"column matches independent sum of attenuated layer sources");}
  }
+ ColumnGrid thin;thin.topTemperatureK=0;thin.cells.resize(1);thin.cells[0].temperatureK=5000;thin.cells[0].companionWaterAbsorptionPerM=1e-18;
+ Check(SweepFloorIrradiance(thin,out,e)&&Near(out[0]/(Black(5000)*1e-18),1),"optically thin companion emission retains sub-ULP optical depth");
+ thin.cells[0].companionWaterAbsorptionPerM=0;Check(SweepFloorIrradiance(thin,out,e)&&out[0]==0,"transparent hot gas cannot create floor radiation");
  ColumnGrid bad;bad.cells.resize(1);bad.cells[0].sprayAbsorptionPerM=-1;out={123};
  Check(!SweepFloorIrradiance(bad,out,e)&&out==std::vector<double>{123},"negative absorption refuses without mutating output");
  bad.cells[0].sprayAbsorptionPerM=0;bad.nx=std::numeric_limits<std::size_t>::max();bad.ny=2;
@@ -51,6 +54,11 @@ void BedCells(){
   Check(r.waterEvaporationKGPerM2S==0&&r.floorHeatingWPerM3==0&&r.radiationNetWPerM2==0,"equilibrium has zero sources and nonnegative evaporation");Conservation(r,f,.1);}
  CellState dry,target=dry;CellForcing heat;Options noRad;noRad.emissivity=0;StepResult hot;target.temperatureK=800;heat.depositionEnthalpyWPerM2=(Enthalpy(m,target)-Enthalpy(m,dry))/.25;
  Check(Advance(m,dry,heat,noRad,.25,hot)&&Near(hot.state.temperatureK,800),"implicit JANAF heating reaches independent enthalpy target");Conservation(hot,heat,.25);
+ CellForcing radiant;Options emissive;target=dry;target.temperatureK=600;radiant.incidentRadiationWPerM2=Black(600)+(Enthalpy(m,target)-Enthalpy(m,dry))/emissive.emissivity;StepResult lit;
+ Check(Advance(m,dry,radiant,emissive,1,lit)&&Near(lit.state.temperatureK,600),"implicit emission uses solved temperature and bed emissivity");Conservation(lit,radiant,1);
+ CellState warm=dry;warm.temperatureK=500;CellForcing convective;convective.convectionWPerM2K=100;StepResult convected;
+ Check(Advance(m,warm,convective,noRad,1,convected)&&convected.state.temperatureK<500,"hot bed heats bottom gas through sensible source");
+ Check(Near(convected.finalEnthalpyJPerM2-convected.initialEnthalpyJPerM2,-100*(convected.state.temperatureK-300)),"implicit convective exchange satisfies independent endpoint equation");Conservation(convected,convective,1);
  CellForcing clamp;clamp.gasTemperatureK=400;clamp.convectionWPerM2K=100;clamp.cellHeightM=.1;clamp.gasHeadroomAbove300JPerM3=1000;StepResult cooled;
  Check(Advance(m,dry,clamp,noRad,1,cooled),"cold bed solves with finite gas cooling headroom");Check(cooled.floorHeatingWPerM3==-1000&&cooled.unextractedCoolingJPerM2>0,"volumetric cooling stops at300K headroom");
  Check(Near(cooled.finalEnthalpyJPerM2-cooled.initialEnthalpyJPerM2,100),"throttled cooling gives only realizable energy to bed");Conservation(cooled,clamp,1);
@@ -68,6 +76,14 @@ void BedCells(){
  Check(!AdvanceCell(m,thin,impossible,noRad,1,untouched,e)&&untouched.state.temperatureK==4321,"negative evaporation refuses instead of condensing");
  CellForcing overheat;target=wet;target.temperatureK=450;overheat.depositionEnthalpyWPerM2=Enthalpy(m,target)-Enthalpy(m,wet);Check(!AdvanceCell(m,wet,overheat,noRad,1,untouched,e),"retained liquid above boiling refuses rather than inventing kinetics");
  StepResult replay;Check(Advance(m,wet,evap,noRad,.1,replay)&&replay.state.temperatureK==vapor.state.temperatureK&&replay.finalEnthalpyJPerM2==vapor.finalEnthalpyJPerM2,"tentative trial repeats bit-identically");Check(wet.temperatureK==350&&wet.waterMassKGPerM2==.2,"trial never mutates frozen input");
+ CellState chain=wet;double gasEnergy=0,externalEnergy=0;const double startEnergy=Enthalpy(m,chain);
+ for(unsigned i=0;i<100;++i){StepResult step;const bool ok=Advance(m,chain,evap,noRad,.1,step);Check(ok,"sequential tentative wet-bed step advances");if(!ok)break;
+  gasEnergy+=.1*(step.waterVaporEnthalpyWPerM3+step.floorHeatingWPerM3)*evap.cellHeightM;externalEnergy+=.1*evap.depositionEnthalpyWPerM2;chain=step.state;}
+ Check(Near(chain.waterMassKGPerM2,.1)&&Near(chain.temperatureK,350),"100 committed steps preserve mass and isothermal phase balance");
+ Check(Near(Enthalpy(m,chain)-startEnergy+gasEnergy,externalEnergy,2e-11),"100-step bed plus companion energy telescopes");
+ CellForcing invalid=evap;invalid.cellHeightM=std::numeric_limits<double>::quiet_NaN();
+ Check(!AdvanceCell(m,wet,invalid,noRad,.1,untouched,e)&&untouched.state.temperatureK==4321,"nonfinite forcing refuses transactionally");
+
 }
 }
 int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
