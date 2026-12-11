@@ -18,6 +18,7 @@
 #include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/Objects/SnapshotLeafClone.h"
 #include "../src/Library/SceneEditor/PainterPreview.h"
+#include "../src/Library/Rendering/HyperspectralRadiometricRasterizer.h"
 #include "../src/Library/Simulation/SimulationTimeline.h"
 #include <filesystem>
 #include <fstream>
@@ -67,7 +68,7 @@ bool WriteFireCache(const std::filesystem::path& root,char epoch,float carbon,st
    channel.indexToWorld[4*axis+axis]=descriptor.voxelSizeMeters[axis];channel.indexToWorld[4*axis+3]=descriptor.originMeters[axis];
    channel.background[axis]=axis<descriptor.background.size()?bits(float(descriptor.background[axis])):0;
   }
-  if(channel.name=="carbon") {GridBlock block;block.dimensions=channel.dimensions;block.constant=true;block.active={1};block.values={bits(carbon)};channel.blocks.push_back(block);}
+  if(channel.name=="carbon"||channel.name=="temperature") {GridBlock block;block.dimensions=channel.dimensions;block.constant=true;block.active={1};block.values={bits(channel.name=="carbon"?carbon:800.0f)};channel.blocks.push_back(block);}
   grid.channels.push_back(channel);
  }
  std::sort(grid.channels.begin(),grid.channels.end(),[](const auto& a,const auto& b){return a.name<b.name;});d.outputs.push_back(output);
@@ -307,6 +308,13 @@ int main() {
    check(controller.RefreshSimulationFrames(refreshed,error) && !refreshed,"unchanged bound source polling does not rebind");
 
    check(sequenceJob->SetGlobalMedium("smoke") && sequenceApi->HasTimeVaryingAssets(),"rebound global fire participates in prepared rendering");
+   const double cameraPosition[3]={0,0,-2},cameraTarget[3]={0,0,0},cameraUp[3]={0,1,0},cameraOrientation[3]={0,0,0},cameraShift[2]={0,0};
+   HyperspectralRadiometricConfig sequenceConfig;sequenceConfig.wavelengthsNm={500,600};sequenceConfig.samplesPerPixel=1;sequenceConfig.outputPrefix=(dir/"sequence-sweep").string();
+   check(sequenceJob->SetFilm(1,1,1)&&sequenceJob->AddPinholeCamera("sequence-camera",cameraPosition,cameraTarget,cameraUp,0.6,0,0,0,cameraOrientation,cameraShift)&&sequenceJob->SetHyperspectralRadiometricRasterizer(sequenceConfig),"native fire hyperspectral fixture configures");
+   const bool sequenceRendered=sequenceJob->Rasterize();
+   const auto* sequenceRaster=dynamic_cast<const Implementation::HyperspectralRadiometricRasterizer*>(sequenceJob->GetRasterizer());
+   const auto sequenceMetadata=sequenceRaster?sequenceRaster->PreparedFireMetadata():FrameStoreOutput::Metadata();
+   check(sequenceRendered&&!sequenceMetadata.activeFireMedia.empty()&&sequenceMetadata.activeFireMedia[0].mediaKind=="sequence_backed"&&!sequenceMetadata.activeFireMedia[0].preparedInputId.empty(),"hyperspectral native sequence publishes selected prepared input provenance");
    std::vector<unsigned char> first;check(medium->BuildBakedChannelRecord(first),"bound fire channel record available");
    const IMedium* frozen=Implementation::CloneMediumForSnapshot(medium);
    std::filesystem::remove_all(fireRoot);
@@ -330,6 +338,75 @@ int main() {
    check(sequenceJob->RefreshFireSources(changed,error) && changed && !medium->IsBound(),"replacement epoch without frames hides stale fire channels");
   }
   if(sequenceApi)sequenceApi->release();
+ }
+ {
+  const auto spectralGrid=dir/"spectral-grid";
+  {Simulation::CacheWriter writer;
+   check(writer.Begin(spectralGrid,GridDescription('7'),"",false,std::size_t(16)<<20,error)&&
+    writer.Append(0,"volume",0,GridBytes(800),error)&&writer.Append(1,"volume",1,GridBytes(900),error),"spectral grid publishes two temperatures");}
+  const auto staticScene=dir/"static-hyperspectral.RISEscene";
+  {std::ofstream out(staticScene);out<<"RISE ASCII SCENE 7\n"
+   "scene_options\n{\nscene_unit 1\nfidelity_mode preview\n}\n"
+   "film\n{\nwidth 1\nheight 1\n}\n"
+   "pinhole_camera\n{\nname camera\nlocation 0 0 -2\nlookat 0 0 0\nup 0 1 0\nfov 45\n}\n"
+   "scalar_painter\n{\nname carbon\nvalue 0.000001\n}\n"
+   "simulated_grid_scalar_painter\n{\nname temperature\ncache "<<spectralGrid.string()<<"\nchannel temperature\n}\n"
+   "multichannel_heterogeneous_medium\n{\nname fire\nchannel_carbon painter carbon\nchannel_temperature painter temperature\nchem_model none\nbake_resolution 2 2 2\nbbox_min 0 0 0\nbbox_max 0.000001 0.000001 0.000001\noptical_record fire_optics_v1\n}\n"
+   "global_medium\n{\nmedium fire\n}\n";}
+  IJobPriv* spectralApi=nullptr;RISE_CreateJobPriv(&spectralApi);
+  auto* spectral=dynamic_cast<Job*>(spectralApi);
+  HyperspectralRadiometricConfig config;config.wavelengthsNm={500,600};config.samplesPerPixel=1;config.outputPrefix=(dir/"static-sweep").string();
+  const bool setup=spectral&&spectral->LoadAsciiSceneViaCst(staticScene.string().c_str())&&spectral->SetHyperspectralRadiometricRasterizer(config);
+  check(setup,"static fire hyperspectral fixture loads");
+  if(setup) {
+   auto* raster=dynamic_cast<Implementation::HyperspectralRadiometricRasterizer*>(spectral->GetRasterizer());
+   check(raster&&!raster->GetFrameStore(),"dedicated sweep has no synthetic RGB frame store");
+   if(raster) {
+    raster->RasterizeScene(*spectral->GetScene(),nullptr,nullptr);
+    check(!raster->LastRenderCompleted()&&raster->LastError().find("preflight")!=std::string::npos,"raw hyperspectral fire entry refuses missing provenance authorization");
+   }
+   const bool rendered=spectral->Rasterize();
+   if(!rendered&&raster)std::cerr<<"hyperspectral error: "<<raster->LastError()<<std::endl;
+   check(rendered&&raster&&raster->LastSnapshots().size()==2,"Job hyperspectral fire render publishes prepared bands");
+   if(rendered&&raster) {
+    bool good=true;
+    for(const auto& frame:raster->LastSnapshots()) {
+     RISECBOR64::Value value;
+     good=good&&RISECBOR64::DecodeCanonical(frame.identity.provenance,value,&error);
+     const auto* fire=value.Find("fire_provenance");
+     good=good&&fire&&fire->Find("active_fire_media")&&fire->Find("render_fidelity_status")&&fire->Find("render_fidelity_status")->GetText()=="preview";
+    }
+    check(good,"each spectral band carries canonical static fire fidelity and source metadata");
+    std::ifstream in(raster->LastManifestPath());const std::string manifest((std::istreambuf_iterator<char>(in)),{});
+    check(manifest.find("fire_provenance_cbor_hex")!=std::string::npos&&manifest.find("fire_provenance_sha256")!=std::string::npos,"sweep manifest carries fire provenance identity");
+    const auto before=raster->PreparedFireMetadata();
+    check(FrameStoreOutput::ValidateFireOutputMetadata(before,error),"new hyperspectral kind passes unchanged fire metadata schema checks");
+    const auto blocker=std::filesystem::path(config.outputPrefix+"_500nm.exr");
+    std::filesystem::remove(blocker);std::filesystem::create_directory(blocker);
+    check(!spectral->RasterizeAtSceneTime(1),"hyperspectral publication failure is reported");
+    const auto afterFailure=raster->PreparedFireMetadata();
+    const auto* sampled=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(spectral->GetScalarPainters()->GetItem("temperature"));
+    RayIntersectionGeometric probe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);probe.ptIntersection=Point3(0,0,0);
+    check(!before.activeFireMedia.empty()&&!afterFailure.activeFireMedia.empty()&&before.activeFireMedia[0].authoredConfigDigest==afterFailure.activeFireMedia[0].authoredConfigDigest&&sampled&&sampled->GetValuesAt(probe).v[0]==800,"failed spectral render restores both asset frame and prior fire metadata");
+    std::filesystem::remove(blocker);
+    const bool advanced=spectral->RasterizeAtSceneTime(1);
+    const auto after=raster->PreparedFireMetadata();
+    check(advanced&&!after.activeFireMedia.empty()&&after.activeFireMedia[0].authoredConfigDigest!=before.activeFireMedia[0].authoredConfigDigest&&sampled->GetValuesAt(probe).v[0]==900,"spectral render installs target grid and refreshes authored fire digest before preflight");
+
+   }
+   struct Preparation: IRenderPreparationController {
+    unsigned prepared=0,acquired=0,released=0;double time=0;
+    bool PrepareMediaForRender(const RenderTimeSupport& support,std::string&)override{++prepared;time=support.nominal;return true;}
+    bool AcquireRenderFreeze(std::string&)override{++acquired;return true;}
+    bool ReleaseRenderFreeze(std::string&)override{++released;return true;}
+   } preparation;
+   const double zero[3]={0,0,0};
+   spectral->AddHomogeneousMedium("vacuum",zero,zero,"isotropic",0);spectral->SetGlobalMedium("vacuum");
+   if(raster)raster->RasterizeScenePrepared(*spectral->GetScene(),2.5,preparation,nullptr,nullptr);
+   if(raster&&!raster->LastRenderCompleted())std::cerr<<"prepared hyperspectral error: "<<raster->LastError()<<std::endl;
+   check(raster&&raster->LastRenderCompleted()&&preparation.prepared==1&&preparation.acquired==1&&preparation.released==1&&preparation.time==2.5,"prepared hyperspectral still prepares target time and releases freeze");
+  }
+  if(spectralApi)spectralApi->release();
  }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;

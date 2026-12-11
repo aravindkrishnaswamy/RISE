@@ -534,14 +534,14 @@ namespace
 			"auto_spectral_rasterizer", "bdpt_pel_rasterizer",
 			"bdpt_spectral_rasterizer", "vcm_pel_rasterizer",
 			"vcm_spectral_rasterizer", "mlt_rasterizer",
-			"mlt_spectral_rasterizer" },"resolved integrator",error) ||
+			"mlt_spectral_rasterizer", "hyperspectral_radiometric_rasterizer" },"resolved integrator",error) ||
 			!TextFieldIn(*integrator,"effective_kind",{
 			"pt", "bdpt", "vcm", "interactive_pel_rasterizer",
 			"pixelpel_rasterizer", "pixelintegratingspectral_rasterizer",
 			"pathtracing_pel_rasterizer", "pathtracing_spectral_rasterizer",
 			"bdpt_pel_rasterizer", "bdpt_spectral_rasterizer",
 			"vcm_pel_rasterizer", "vcm_spectral_rasterizer",
-			"mlt_rasterizer", "mlt_spectral_rasterizer" },
+			"mlt_rasterizer", "mlt_spectral_rasterizer", "hyperspectral_radiometric_rasterizer" },
 			"resolved integrator",error) ) return false;
 		if( !FieldType(*integrator,"merge_radius",RISECBOR64::Value::Float64,
 			"resolved integrator",error) ) return false;

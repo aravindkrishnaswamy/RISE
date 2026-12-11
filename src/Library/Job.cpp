@@ -14752,6 +14752,9 @@ bool Job::SetHyperspectralRadiometricRasterizer(
 	snap.oidnDenoise     = config.oidnDenoise;
 	snap.stability       = config.stabilityConfig;
 	snap.sms             = config.smsConfig;
+	snap.spectral.nmBegin=config.wavelengthsNm.empty()?config.lambdaBegin:config.wavelengthsNm.front();
+	snap.spectral.nmEnd=config.wavelengthsNm.empty()?config.lambdaEnd:config.wavelengthsNm.back();
+	snap.spectral.useHWSS=false;
 	return RegisterAndActivateRasterizer( "hyperspectral_radiometric_rasterizer", pRaster, snap );
 }
 
@@ -16207,14 +16210,17 @@ namespace
 	class FrameRenderRollback
 	{
 	public:
-		explicit FrameRenderRollback( RISE::Implementation::FrameStore* store )
-			: store_(store), original_(store ? store->Meta() : RISE::FrameStoreOutput::Metadata()),
+		explicit FrameRenderRollback( IRasterizer* rasterizer )
+			: store_(rasterizer ? rasterizer->GetFrameStore() : nullptr),
+			  hyper_(dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer)),
+			  original_(hyper_ ? hyper_->PreparedFireMetadata() : (store_ ? store_->Meta() : RISE::FrameStoreOutput::Metadata())),
 			  committed_(false)
 		{
 			if( store_ ) store_->addref();
 		}
 		~FrameRenderRollback()
 		{
+			if(hyper_ && !committed_)hyper_->SetPreparedFireMetadata(original_);
 			if( store_ && !committed_ ) {
 				try {
 					if( snapshot_ ) {
@@ -16241,8 +16247,9 @@ namespace
 		}
 		bool PreparedFire() const
 		{
-			return store_ && (!original_.renderFidelityStatus.empty() ||
-				!store_->Meta().renderFidelityStatus.empty());
+			return !original_.renderFidelityStatus.empty() ||
+				(store_ && !store_->Meta().renderFidelityStatus.empty()) ||
+				(hyper_ && !hyper_->PreparedFireMetadata().renderFidelityStatus.empty());
 		}
 		void Commit()
 		{
@@ -16252,6 +16259,7 @@ namespace
 
 	private:
 		RISE::Implementation::FrameStore* store_;
+		const HyperspectralRadiometricRasterizer* hyper_;
 		RISE::FrameStoreOutput::Metadata original_;
 		std::unique_ptr<RISE::Implementation::FrameStore::Snapshot> snapshot_;
 		bool committed_;
@@ -16276,6 +16284,7 @@ void Job::ClearFireRasterizerAuthorization( IRasterizer* rasterizer ) const
 	Implementation::Rasterizer* concrete =
 		dynamic_cast<Implementation::Rasterizer*>(rasterizer);
 	if( concrete ) concrete->ClearFireRenderPreflightAuthorization();
+	if( const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer) ) hyper->ClearFireAuthorization();
 }
 
 bool Job::AuthorizeFireRasterizer(
@@ -16288,7 +16297,8 @@ bool Job::AuthorizeFireRasterizer(
 	if( !SceneHasActiveFireMedium(*pScene) && !preparedFire ) return true;
 	Implementation::Rasterizer* concrete =
 		dynamic_cast<Implementation::Rasterizer*>(rasterizer);
-	if( !concrete || !concrete->AuthorizeFireRenderPreflight(*pScene,authorization) ) {
+	const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer);
+	if( !concrete || !(hyper ? hyper->AuthorizeFireMetadata(*pScene,authorization) : concrete->AuthorizeFireRenderPreflight(*pScene,authorization)) ) {
 		GlobalLog()->PrintEasyError(
 			"output_provenance_unavailable: Job could not bind fire preflight authorization");
 		return false;
@@ -16361,6 +16371,7 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		if( publishMetadata ) {
 			FrameStore* store = pRasterizer->GetFrameStore();
 			if( store ) store->SetFireFidelityMetadata("",{},{});
+			if(const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(pRasterizer))hyper->SetPreparedFireMetadata({});
 		}
 		return true;
 	}
@@ -16435,14 +16446,16 @@ bool Job::PrepareFireRenderFidelityMetadata(
 			if( current == rasterizerRegistry.end() ) return false;
 			RISECBOR64::Bytes currentConfig;
 			const Implementation::FrameStore* store = expectedRasterizer->GetFrameStore();
-			return store && BuildResolvedRenderConfig(current->second.params,
+			const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(expectedRasterizer);
+			const auto metadata=hyper?hyper->PreparedFireMetadata():(store?store->Meta():FrameStoreOutput::Metadata());
+			return (store||hyper) && BuildResolvedRenderConfig(current->second.params,
 				expectedRasterizerName.c_str(),expectedIntegrator.c_str(),*pScene,
 				store,nullptr,animationTimeStart,
 				animationTimeEnd,animationFrames,animationFields,animationInvertFields,
 				hasAnimationFrame ? &selectedAnimationFrame : nullptr,
 				hasRenderRegion ? &selectedRenderRegion : nullptr,nullptr,
 				&selectedSequence,currentConfig) && ResolvedConfigMatchesLeasedMetadata(
-					currentConfig,store->Meta().resolvedRenderConfigCoreV1);
+					currentConfig,metadata.resolvedRenderConfigCoreV1);
 		});
 	}
 	return prepared;
@@ -16486,6 +16499,7 @@ bool Job::PrepareExternalFireAtTime(
 		pScene->SetFireTemporalHold(false);
 		FrameStore* store = rasterizer ? rasterizer->GetFrameStore() : nullptr;
 		if( store ) store->SetFireFidelityMetadata("",{},{});
+		if(const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer))hyper->SetPreparedFireMetadata({});
 		return true;
 	}
 	if( !ResolveFireRasterizerForPreflight(rasterizer) ) return false;
@@ -16531,13 +16545,15 @@ bool Job::PrepareExternalFireAtTime(
 			if( !pScene ) return false;
 			RISECBOR64::Bytes currentConfig;
 			const Implementation::FrameStore* store = expectedRasterizer->GetFrameStore();
-			return store && BuildResolvedRenderConfig(expectedParams,
+			const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(expectedRasterizer);
+			const auto metadata=hyper?hyper->PreparedFireMetadata():(store?store->Meta():FrameStoreOutput::Metadata());
+			return (store||hyper) && BuildResolvedRenderConfig(expectedParams,
 				expectedRasterizerKind.c_str(),expectedIntegrator.c_str(),*pScene,
 				store,&expectedExternal,
 				animOptions.time_start,animOptions.time_end,animOptions.num_frames,
 				animOptions.do_fields,animOptions.invert_fields,nullptr,nullptr,
 				nullptr,nullptr,currentConfig) && ResolvedConfigMatchesLeasedMetadata(
-					currentConfig,store->Meta().resolvedRenderConfigCoreV1);
+					currentConfig,metadata.resolvedRenderConfigCoreV1);
 		});
 	}
 	return prepared;
@@ -16566,7 +16582,7 @@ bool Job::RasterizeExternalStillAtTime(IRasterizer* rasterizer, const char* rast
 	if( !request.IsValid() || !PreparedProgressSafe() ) return false;
 	const Scalar nominalTime = selectedTime ? *selectedTime : animOptions.time_start;
 	if( !std::isfinite(nominalTime) ) return false;
-	FrameRenderRollback renderRollback(rasterizer ? rasterizer->GetFrameStore() : nullptr);
+	FrameRenderRollback renderRollback(rasterizer);
 	if(!rasterizer||!pScene)return false;
 	std::string preparationError;
 	auto controllers=ActiveFireSequenceControllers(preparationError);
@@ -16906,6 +16922,7 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		const bool spectralTransport =
 			kind == "pixelintegratingspectral_rasterizer" ||
 			kind == "pathtracing_spectral_rasterizer" ||
+			kind == "hyperspectral_radiometric_rasterizer" ||
 			kind == "auto_spectral_rasterizer" ||
 			kind == "bdpt_spectral_rasterizer" ||
 			kind == "vcm_spectral_rasterizer" || kind == "mlt_spectral_rasterizer";
@@ -16997,7 +17014,8 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	}
 	if( publishMetadata ) {
 		FrameStore* store = rasterizer->GetFrameStore();
-		if( !store ) {
+		const auto* hyper=dynamic_cast<const HyperspectralRadiometricRasterizer*>(rasterizer);
+		if( !store && !hyper ) {
 			GlobalLog()->PrintEx(eLog_Error,
 				"Job:: fire render output_provenance_unavailable: no canonical frame store");
 			return false;
@@ -17011,10 +17029,20 @@ bool Job::PrepareFireRenderFidelityMetadata(
 				"Job:: fire render output provenance metadata is unavailable");
 			return false;
 		}
+		if(hyper) {
+			FrameStoreOutput::Metadata metadata;
+			metadata.renderFidelityStatus=status;
+			metadata.renderReasonCodes.assign(reasons.begin(),reasons.end());
+			metadata.activeFireOpticsRecordIds.assign(recordIds.begin(),recordIds.end());
+			metadata.activeFireMedia=fireMediaMetadata;metadata.resolvedRenderConfigCoreV1=resolvedConfig;
+			metadata.rendererBuildV1=rendererBuild;metadata.rendererBuildId=rendererBuildId;
+			if(!hyper->SetPreparedFireMetadata(metadata))return false;
+		}else {
 		store->SetPreparedFireFidelityMetadata(status,
 			std::vector<std::string>(reasons.begin(),reasons.end()),
 			std::vector<std::string>(recordIds.begin(),recordIds.end()),
 			fireMediaMetadata,resolvedConfig,rendererBuild,rendererBuildId);
+		}
 	}
 	changes.Commit();
 	return true;
@@ -17050,7 +17078,7 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 			"Job::Rasterize:: no active rasterizer (pRasterizer is null) -- nothing to render." );
 		return false;
 	}
-	FrameRenderRollback metadataRollback(pRasterizer->GetFrameStore());
+	FrameRenderRollback metadataRollback(pRasterizer);
 	std::string preparationError;
 	auto activeSequenceControllers=ActiveFireSequenceControllers(preparationError);
 	if(pScene->HasTimeVaryingMedia()&&activeSequenceControllers.empty())return false;
@@ -17149,7 +17177,7 @@ bool Job::RasterizeAnimationOwned(
 	}
 	ApplyAnimationTemporalConfig();
 	if( HasTimeVaryingAssets() ) {
-		FrameRenderRollback sequenceRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
+		FrameRenderRollback sequenceRollback(pRasterizer);
 		for( unsigned int frame=0; frame<num_frames; ++frame ) {
 			std::string preparationError;
 			auto activeControllers=ActiveFireSequenceControllers(preparationError);
@@ -17213,7 +17241,7 @@ bool Job::RasterizeAnimationOwned(
 		sequenceRollback.Commit();
 		return true;
 	}
-	FrameRenderRollback metadataRollback(pRasterizer->GetFrameStore());
+	FrameRenderRollback metadataRollback(pRasterizer);
 	ResolvedRasterSequence resolvedSequence;
 	if( !PrepareFireRenderFidelityMetadata(time_start,time_end,
 		num_frames,do_fields,invert_fields,nullptr,nullptr,&resolvedSequence) ) {
@@ -17259,7 +17287,7 @@ bool Job::RasterizeRegion(
 {
 	PreparedRequestGuard request(*this,true);
 	if( !request.IsValid() || !PreparedProgressSafe() ) return false;
-	FrameRenderRollback metadataRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
+	FrameRenderRollback metadataRollback(pRasterizer);
 	if( !pRasterizer || !pScene || !pScene->GetFilm() ) {
 		// See Job::Rasterize's matching comment -- same silent-false class, same fix.
 		GlobalLog()->PrintEx( eLog_Error,
@@ -21281,7 +21309,7 @@ bool Job::RasterizeAnimationUsingOptions(
 	if( !fireSequenceControllers.empty() || !ActiveTimeVaryingAssets().empty() )
 		return RasterizeAnimationOwned(aTs,aTe,aNf,aDf,aInvf);
 	ApplyAnimationTemporalConfig();
-	FrameRenderRollback metadataRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
+	FrameRenderRollback metadataRollback(pRasterizer);
 	ResolvedRasterSequence resolvedSequence;
 	if( !pRasterizer || !PrepareFireRenderFidelityMetadata(aTs,aTe,aNf,aDf,aInvf,
 		nullptr,nullptr,&resolvedSequence) ) {
@@ -21334,13 +21362,13 @@ bool Job::RasterizeAnimationUsingOptions(
 {
 	PreparedRequestGuard request(*this,true);
 	if( !request.IsValid() || !PreparedProgressSafe() ) return false;
-	FrameRenderRollback metadataRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
+	FrameRenderRollback metadataRollback(pRasterizer);
 	double aTs=0, aTe=1; unsigned int aNf=30; bool aDf=false, aInvf=false;
 	GetAnimationOptions( aTs, aTe, aNf, aDf, aInvf );
 	ApplyAnimationTemporalConfig();
 	if( HasTimeVaryingAssets() ) {
 		if( frame >= aNf ) return false;
-		FrameRenderRollback sequenceRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
+		FrameRenderRollback sequenceRollback(pRasterizer);
 		ResolvedRasterSequence resolved;
 		if( !pRasterizer || !PrepareFireRenderFidelityMetadata(aTs,aTe,aNf,aDf,aInvf,
 			&frame,nullptr,&resolved) ) return false;
