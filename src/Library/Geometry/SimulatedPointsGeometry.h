@@ -10,7 +10,9 @@
 //  the ray moved into the sphere's frame (origin minus centre), the same
 //  root solve, normal, spherical UV and closed-form derivatives -- so a
 //  non-blurred point hits exactly like a sphere_geometry of that radius at
-//  that centre.
+//  that centre. Overlapping spheres form one solid union: interior rays
+//  hand off across touching intervals until the connected component exits.
+//  The radial self-hit band uses unshifted object coordinates.
 //
 //  DEFORMATION BLUR.  As SimulatedMeshGeometry: two keys (shutter open and
 //  close centres from the frame velocities, or from neighbours matched by
@@ -34,6 +36,7 @@
 #include "../Interfaces/IRenderPreparationController.h"
 #include "../Simulation/SimulatedPointsSource.h"
 #include "../TreeElementProcessor.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -84,9 +87,14 @@ namespace RISE
 			Point3 Centre( std::size_t i ) const { return m_centre[i]; }
 			Scalar Radius( std::size_t i ) const { return m_radius[i]; }
 
+			//! Strict radial interior, using each particle's own self-hit band.
+			bool ContainsStrictInterior( const Point3& ) const;
+			static bool AnyActiveInstances() { return s_instances.load(std::memory_order_relaxed) != 0; }
+
 			// IGeometry
 			void IntersectRay( RayIntersectionGeometric& ri, const bool bHitFrontFaces, const bool bHitBackFaces, const bool bComputeExitInfo ) const override;
 			bool IntersectRay_IntersectionOnly( const Ray& ray, const Scalar dHowFar, const bool bHitFrontFaces, const bool bHitBackFaces ) const override;
+			bool SignedDistanceLower( const Point3&, const Scalar, Scalar&, bool& ) const override;
 			void GenerateBoundingSphere( Point3& ptCenter, Scalar& radius ) const override;
 			BoundingBox GenerateBoundingBox() const override;
 			bool DoPreHitTest() const override { return true; }
@@ -127,6 +135,9 @@ namespace RISE
 			bool PrepareFrame( const RenderTimeSupport& support, std::string& error, std::function<void()>* rollback );
 			//! Swaps `next` in (it then holds the previous state) and rebuilds the BVH.
 			void Install( State& next );
+			bool SphereInterval( const Ray&, std::uint32_t, Scalar, Scalar&, Scalar&, bool& ) const;
+			bool UnionHit( const Ray&, Scalar, bool, bool, std::uint32_t&, std::uint32_t&, HIT& ) const;
+			void FillHit( RayIntersectionGeometric&, std::uint32_t, std::uint32_t, const HIT& ) const;
 			Point3 CentreAt( std::uint32_t i, Scalar f ) const;
 
 			Options										m_options;
@@ -143,6 +154,8 @@ namespace RISE
 			std::int64_t		m_installedFrame;
 			std::string			m_identity;
 			Scalar				m_area;
+			Scalar m_maxRadius = 0;
+			static std::atomic<unsigned int> s_instances;
 			unsigned long long	m_installs;
 			std::int64_t		m_lastWarnedMissing;
 			std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot> m_preparedSnapshot;

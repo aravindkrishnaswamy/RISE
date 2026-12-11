@@ -166,6 +166,91 @@ namespace RISE
 		bool   BVH4Enabled() const { return useBVH4; }
 		const BoundingBox& GetBBox() const { return overallBox; }
 
+		//! Fixed-stack binary-tree queries for implicit particle unions. A
+		//! visitor returns false to stop. Mutable bounds prune later nodes.
+		template<class Visitor>
+		bool ForEachRayIntervalOverlap( const Ray& ray, const Scalar tMin, Scalar& tMax, Visitor visit ) const
+		{
+			if( nodes.empty() ) return true;
+			uint32_t stack[64]; unsigned int used = 0; stack[used++] = 0;
+			while( used ) {
+				const Node& n = nodes[stack[--used]];
+				Scalar lo = tMin, hi = tMax;
+				bool overlap = true;
+				for( unsigned int a = 0; a < 3; ++a ) {
+					const Scalar o = AxisVal( ray.origin, uint8_t(a) );
+					const Scalar d = a == 0 ? ray.Dir().x : ( a == 1 ? ray.Dir().y : ray.Dir().z );
+					if( std::fabs(d) <= 1e-300 ) {
+						if( o < n.bboxMin[a] || o > n.bboxMax[a] ) { overlap = false; break; }
+					} else {
+						Scalar x = ( Scalar(n.bboxMin[a]) - o ) / d;
+						Scalar y = ( Scalar(n.bboxMax[a]) - o ) / d;
+						if( x > y ) std::swap(x,y);
+						lo = std::max(lo,x); hi = std::min(hi,y);
+						if( lo > hi ) { overlap = false; break; }
+					}
+				}
+				if( !overlap ) continue;
+				if( n.primCount ) {
+					for( uint32_t k = 0; k < n.primCount; ++k ) if( !visit(prims[n.firstPrimOrLeft+k]) ) return false;
+				} else {
+					stack[used++] = n.firstPrimOrLeft + 1;
+					stack[used++] = n.firstPrimOrLeft;
+				}
+			}
+			return true;
+		}
+
+		template<class Visitor>
+		bool ForEachPointOverlap( const Point3& p, const Scalar padding, Visitor visit ) const
+		{
+			if( nodes.empty() ) return true;
+			uint32_t stack[64]; unsigned int used = 0; stack[used++] = 0;
+			while( used ) {
+				const Node& n = nodes[stack[--used]];
+				bool overlap = true;
+				for( unsigned int a = 0; a < 3; ++a ) {
+					const Scalar x = AxisVal(p,uint8_t(a));
+					if( x < Scalar(n.bboxMin[a])-padding || x > Scalar(n.bboxMax[a])+padding ) {overlap=false;break;}
+				}
+				if( !overlap ) continue;
+				if( n.primCount ) {
+					for( uint32_t k = 0; k < n.primCount; ++k ) if( !visit(prims[n.firstPrimOrLeft+k]) ) return false;
+				} else {
+					stack[used++] = n.firstPrimOrLeft + 1; stack[used++] = n.firstPrimOrLeft;
+				}
+			}
+			return true;
+		}
+
+		template<class Visitor>
+		void ForEachSignedDistanceCandidate( const Point3& p, Scalar& best, Visitor visit ) const
+		{
+			if( nodes.empty() ) return;
+			auto lower = [&](const Node& n) {
+				Scalar square = 0, inside = -RISE_INFINITY;
+				for( unsigned int a=0; a<3; ++a ) {
+					const Scalar x = AxisVal(p,uint8_t(a));
+					const Scalar q = std::max(Scalar(n.bboxMin[a])-x,x-Scalar(n.bboxMax[a]));
+					inside=std::max(inside,q); if(q>0) square+=q*q;
+				}
+				return square>0 ? std::sqrt(square) : inside;
+			};
+			uint32_t stack[64]; unsigned int used=0; stack[used++]=0;
+			while(used) {
+				const Node& n=nodes[stack[--used]];
+				if(lower(n)>best) continue;
+				if(n.primCount) {
+					for(uint32_t k=0;k<n.primCount;++k) visit(prims[n.firstPrimOrLeft+k]);
+				} else {
+					uint32_t first=n.firstPrimOrLeft,second=first+1;
+					if(lower(nodes[first])>lower(nodes[second]))std::swap(first,second);
+					stack[used++]=second;stack[used++]=first;
+				}
+			}
+		}
+
+
 		//! Ratio currentSAH / originalSAH (1.0 if baseline unset); > ~2.0 signals
 		//! that in-place refit has degraded traversal and caller should rebuild.
 		Scalar SAHDegradationRatio() const

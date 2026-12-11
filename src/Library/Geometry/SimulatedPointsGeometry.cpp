@@ -24,6 +24,8 @@
 using namespace RISE;
 using namespace RISE::Implementation;
 
+std::atomic<unsigned int> SimulatedPointsGeometry::s_instances{0};
+
 namespace
 {
 	void ToPoints( const std::vector<double>& xyz, std::vector<Point3>& out )
@@ -107,10 +109,12 @@ SimulatedPointsGeometry::SimulatedPointsGeometry( const Options& options, std::u
   m_leases( 0 ),
   m_generation( 0 ), m_frozenGeneration( 0 )
 {
+	s_instances.fetch_add(1,std::memory_order_relaxed);
 }
 
 SimulatedPointsGeometry::~SimulatedPointsGeometry()
 {
+	s_instances.fetch_sub(1,std::memory_order_relaxed);
 	safe_release( m_bvh );
 	if( m_clock ) m_clock->release();
 }
@@ -136,7 +140,8 @@ void SimulatedPointsGeometry::Install( State& next )
 	m_identity.swap( next.identity );
 	m_invSpan = m_closeTime > m_openTime ? 1.0 / ( m_closeTime - m_openTime ) : 0.0;
 	m_area = 0;
-	for( const Scalar r : m_radius ) m_area += FOUR_PI * r * r;
+	m_maxRadius = 0;
+	for( const Scalar r : m_radius ) { m_area += FOUR_PI * r * r; m_maxRadius=std::max(m_maxRadius,r); }
 
 	m_elements.resize( m_radius.size() );
 	for( std::uint32_t i = 0; i < m_elements.size(); ++i ) m_elements[i] = i;
@@ -300,16 +305,16 @@ Point3 SimulatedPointsGeometry::CentreAt( const std::uint32_t i, const Scalar f 
 	return Point3( a.x * g + b.x * f, a.y * g + b.y * f, a.z * g + b.z * f );
 }
 
-void SimulatedPointsGeometry::IntersectRay( RayIntersectionGeometric& ri, const bool bHitFrontFaces, const bool bHitBackFaces, const bool ) const
+void SimulatedPointsGeometry::IntersectRay( RayIntersectionGeometric& ri, const bool front, const bool back, const bool ) const
 {
-	if( m_hidden || !m_bvh ) return;
-	m_bvh->IntersectRay( ri, bHitFrontFaces, bHitBackFaces );
+ std::uint32_t first=0,last=0;HIT h;
+ if( UnionHit(ri.ray,ri.range,front,back,first,last,h) && h.dRange < ri.range ) FillHit(ri,first,last,h);
 }
 
-bool SimulatedPointsGeometry::IntersectRay_IntersectionOnly( const Ray& ray, const Scalar dHowFar, const bool bHitFrontFaces, const bool bHitBackFaces ) const
+bool SimulatedPointsGeometry::IntersectRay_IntersectionOnly( const Ray& ray, const Scalar limit, const bool front, const bool back ) const
 {
-	if( m_hidden || !m_bvh ) return false;
-	return m_bvh->IntersectRay_IntersectionOnly( ray, dHowFar, bHitFrontFaces, bHitBackFaces );
+ std::uint32_t first=0,last=0;HIT h;
+ return UnionHit(ray,limit,front,back,first,last,h);
 }
 
 void SimulatedPointsGeometry::RayElementIntersection( RayIntersectionGeometric& ri, const std::uint32_t elem, const bool bHitFrontFaces, const bool bHitBackFaces ) const
@@ -325,6 +330,15 @@ void SimulatedPointsGeometry::RayElementIntersection( RayIntersectionGeometric& 
 	HIT h;
 	RaySphereIntersection( local, h, r );
 	if( !h.bHit || !( h.dRange < ri.range ) ) return;
+	FillHit(ri,elem,elem,h);
+}
+
+void SimulatedPointsGeometry::FillHit( RayIntersectionGeometric& ri, const std::uint32_t elem, const std::uint32_t exitElem, const HIT& h ) const
+{
+ const Scalar r=m_radius[elem];
+ const Scalar f=m_blur?ShutterFraction():Scalar(0);
+ const Point3 c=CentreAt(elem,f);
+ const Ray local(Point3(ri.ray.origin.x-c.x,ri.ray.origin.y-c.y,ri.ray.origin.z-c.z),ri.ray.Dir());
 	ri.bHit = true;
 	ri.range = h.dRange;
 	ri.range2 = h.dRange2;
@@ -332,8 +346,10 @@ void SimulatedPointsGeometry::RayElementIntersection( RayIntersectionGeometric& 
 	ri.ptIntersection = Point3( p.x + c.x, p.y + c.y, p.z + c.z );
 	ri.vNormal = Vector3Ops::Normalize( Vector3Ops::mkVector3( p, Point3( 0, 0, 0 ) ) );
 	ri.vGeomNormal = ri.vNormal;
-	const Point3 pe = local.PointAtLength( h.dRange2 );
-	ri.ptExit = Point3( pe.x + c.x, pe.y + c.y, pe.z + c.z );
+	const Point3 ec = CentreAt(exitElem,f);
+	const Ray exitRay(Point3(ri.ray.origin.x-ec.x,ri.ray.origin.y-ec.y,ri.ray.origin.z-ec.z),ri.ray.Dir());
+	const Point3 pe = exitRay.PointAtLength( h.dRange2 );
+	ri.ptExit = Point3( pe.x + ec.x, pe.y + ec.y, pe.z + ec.z );
 	ri.vNormal2 = Vector3Ops::Normalize( Vector3Ops::mkVector3( pe, Point3( 0, 0, 0 ) ) );
 	ri.vGeomNormal2 = ri.vNormal2;
 	GeometricUtilities::SphereTextureCoord( Vector3( 0.0, 1.0, 0.0 ), Vector3( -1.0, 0.0, 0.0 ), ri.vNormal, ri.ptCoord );
@@ -428,4 +444,136 @@ void SimulatedPointsGeometry::UniformRandomPoint( Point3* point, Vector3* normal
 	if( point ) *point = Point3( p.x + m_centre[i].x, p.y + m_centre[i].y, p.z + m_centre[i].z );
 	if( normal ) *normal = n;
 	if( coord ) GeometricUtilities::SphereTextureCoord( Vector3( 0.0, 1.0, 0.0 ), Vector3( -1.0, 0.0, 0.0 ), n, *coord );
+}
+
+bool SimulatedPointsGeometry::SphereInterval( const Ray& ray, std::uint32_t i, Scalar f,
+ Scalar& t0, Scalar& t1, bool& enclosing ) const
+{
+ const Scalar r=m_radius[i]; if(!(r>0)) return false;
+ const Point3 c=CentreAt(i,f);
+ const Vector3 v(ray.origin.x-c.x,ray.origin.y-c.y,ray.origin.z-c.z);
+ const Vector3& d=ray.Dir();
+ const Scalar a=Vector3Ops::SquaredModulus(d),dot=Vector3Ops::Dot(d,v);
+ if(!(a>0)) return false;
+ const Scalar vv=Vector3Ops::SquaredModulus(v),b=2*dot,cc=vv-r*r;
+ Scalar disc=b*b-4*a*cc;
+ // The discriminant loses the small chord when large longitudinal terms
+ // cancel. The cross-product distance removes those terms algebraically.
+ const Scalar error=16*std::numeric_limits<Scalar>::epsilon()*(b*b+std::fabs(4*a*cc));
+ if(std::fabs(disc)<=error) {
+  const Vector3 cross=Vector3Ops::Cross(v,d);
+  disc=4*(a*r*r-Vector3Ops::SquaredModulus(cross));
+ }
+ if(disc<0) return false;
+ const Scalar root=std::sqrt(disc),factor=0.5/a;
+ t0=(-b-root)*factor;t1=(-b+root)*factor;
+ const Scalar radial=std::sqrt(vv)-r;
+ const Scalar band=ImplicitSelfHitBand(std::fabs(ray.origin.x)+std::fabs(ray.origin.y)+std::fabs(ray.origin.z)+r);
+ enclosing=radial < -band || (std::fabs(radial)<=band && dot<0 && disc>0 && t1>t0);
+ // Preserve the existing scene's root arithmetic away from the self band.
+ // The public sphere solver is compiled separately; duplicating its math
+ // here can change contraction and therefore render pixels.
+ if(std::fabs(radial)>band && std::fabs(disc)>error) {
+  const Ray local(Point3(v.x,v.y,v.z),d); HIT legacy; RaySphereIntersection(local,legacy,r);
+  if(legacy.bHit) {
+   if(radial>0 && legacy.dRange2>legacy.dRange) {t0=legacy.dRange;t1=legacy.dRange2;}
+   else if(radial<0 && legacy.dRange2==0) t1=legacy.dRange;
+  }
+ }
+
+ if(!enclosing && std::fabs(radial)<=band) {
+  if(std::fabs(t0)<=std::fabs(t1))t0=t1;
+  else t1=t0;
+  // An outward origin in its own radial band has no forward entry.
+  if(dot>=0) return false;
+ }
+ return t1>=0;
+}
+
+bool SimulatedPointsGeometry::UnionHit( const Ray& ray, Scalar limit, bool front, bool back,
+ std::uint32_t& first, std::uint32_t& last, HIT& hit ) const
+{
+	if( m_hidden || !m_bvh || (!front && !back) ) return false;
+	const Scalar f = m_blur ? ShutterFraction() : Scalar(0);
+	const Scalar padding = ImplicitSelfHitBand(std::fabs(ray.origin.x)+std::fabs(ray.origin.y)+std::fabs(ray.origin.z)+m_maxRadius);
+	bool inside = false;
+	Scalar end = 0;
+	m_bvh->ForEachPointOverlap(ray.origin,padding,[&](std::uint32_t i) {
+		Scalar a,b; bool enclosing = false;
+		if( SphereInterval(ray,i,f,a,b,enclosing) && enclosing && (!inside || b>end) ) {
+			inside = true; end = b; last = i;
+		}
+		return true;
+	});
+	// Fixed-point radial handoff: intervals that overlap the connected
+	// segment extend its exit. Revisit after an extension so a node pruned
+	// against the previous endpoint cannot hide a later link.
+	auto extend = [&](Scalar start) {
+		bool changed;
+		do {
+			changed = false;
+			Scalar bound = end;
+			m_bvh->ForEachRayIntervalOverlap(ray,start,bound,[&](std::uint32_t i) {
+				Scalar a,b; bool enclosing = false;
+				if( SphereInterval(ray,i,f,a,b,enclosing) && a<=end && b>end ) {
+					end = b; last = i; changed = true; bound = end;
+				}
+				return true;
+			});
+		} while( changed );
+	};
+	Scalar start = 0;
+	if( inside ) {
+		extend(0);
+		if( back ) {
+			first = last; hit.bHit = true; hit.dRange = end; hit.dRange2 = 0;
+			return end>0 && end<=limit;
+		}
+		// Front-only queries can still enter a later disjoint component.
+		start = end;
+	}
+	if( !front ) return false;
+	bool found = false;
+	Scalar entry = limit, bound = limit;
+	m_bvh->ForEachRayIntervalOverlap(ray,start,bound,[&](std::uint32_t i) {
+		Scalar a,b; bool enclosing = false;
+		if( SphereInterval(ray,i,f,a,b,enclosing) && a>start && (found ? a<entry : a<=entry) ) {
+			found = true; entry = a; end = b; first = last = i; bound = a;
+		}
+		return true;
+	});
+	if( !found ) return false;
+	extend(entry);
+	hit.bHit = true; hit.dRange = entry; hit.dRange2 = end;
+	return entry>0 && entry<=limit;
+}
+
+bool SimulatedPointsGeometry::SignedDistanceLower( const Point3& p, const Scalar,
+ Scalar& outSigned, bool& outExact ) const
+{
+ outExact=false;if(m_hidden || !m_bvh || m_radius.empty())return false;
+ Scalar best=RISE_INFINITY;const Scalar f=m_blur?ShutterFraction():Scalar(0);
+ m_bvh->ForEachSignedDistanceCandidate(p,best,[&](std::uint32_t i){
+  if(m_radius[i]>0)best=std::min(best,Point3Ops::Distance(p,CentreAt(i,f))-m_radius[i]);
+ });
+ if(best==RISE_INFINITY)return false;
+ outSigned=best;outExact=m_radius.size()==1 || best>0;return true;
+}
+
+// A remote large particle must not widen a micron particle's self-hit band.
+bool SimulatedPointsGeometry::ContainsStrictInterior( const Point3& p ) const
+{
+	if( m_hidden || !m_bvh ) return false;
+	const Scalar f = m_blur ? ShutterFraction() : Scalar(0);
+	const Scalar originScale = std::fabs(p.x)+std::fabs(p.y)+std::fabs(p.z);
+	bool inside = false;
+	m_bvh->ForEachPointOverlap(p,Scalar(0),[&](std::uint32_t i) {
+		const Scalar r = m_radius[i];
+		if( r>0 && Point3Ops::Distance(p,CentreAt(i,f))-r < -ImplicitSelfHitBand(originScale+r) ) {
+			inside = true;
+			return false;
+		}
+		return true;
+	});
+	return inside;
 }

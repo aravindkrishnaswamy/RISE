@@ -12,6 +12,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "pch.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "ObjectManager.h"
 #include "../Interfaces/IScene.h"
 #include "../Utilities/ExpressionMemo.h"
@@ -921,6 +922,9 @@ bool ObjectManager::GetPerSampleRecomposePlan( std::vector< std::pair<IObjectPri
 
 void ObjectManager::RayElementIntersection( RayIntersection& ri, const MYOBJ elem, const bool bHitFrontFaces, const bool bHitBackFaces, const bool bComputeExitInfo ) const
 {
+	if( ri.geometric.bSkipSimulatedPoints && SimulatedPointsGeometry::AnyActiveInstances() &&
+		dynamic_cast<const SimulatedPointsGeometry*>(elem->GetGeometry()) ) return;
+
 	RISE_PROFILE_INC(nObjectIntersectionTests);
 	if( !elem->IsWorldVisible() ) {
 		return;
@@ -969,6 +973,9 @@ void ObjectManager::RayElementIntersection( RayIntersection& ri, const MYOBJ ele
 
 void ObjectManager::RayElementIntersection( RayIntersectionGeometric& ri, const MYOBJ elem, const bool bHitFrontFaces, const bool bHitBackFaces ) const
 {
+	if( ri.bSkipSimulatedPoints && SimulatedPointsGeometry::AnyActiveInstances() &&
+		dynamic_cast<const SimulatedPointsGeometry*>(elem->GetGeometry()) ) return;
+
 	if( !elem->IsWorldVisible() ) {
 		return;
 	}
@@ -1987,7 +1994,8 @@ void ObjectManager::IntersectRayTraversalOnly( RayIntersection& ri, const bool b
 		GenericManager<IObjectPriv>::ItemListType::const_iterator		i, e;
 		for( i=items.begin(), e=items.end(); i!=e; i++ )
 		{
-			if( i->second.first->IsWorldVisible() )
+			if( i->second.first->IsWorldVisible() && !(ri.geometric.bSkipSimulatedPoints &&
+				SimulatedPointsGeometry::AnyActiveInstances() && dynamic_cast<const SimulatedPointsGeometry*>(i->second.first->GetGeometry())) )
 			{
 				RayIntersection		this_ri( ri.geometric.ray, ri.geometric.rast );
 				this_ri.geometric.PropagateCastInputs( ri.geometric );
