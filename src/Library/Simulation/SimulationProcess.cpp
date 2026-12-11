@@ -322,6 +322,14 @@ bool KillProcess(std::uint64_t pid, std::uint64_t startStamp, std::string& error
 	return SignalProcess(pid, startStamp, SIGKILL, error);
 }
 
+bool KillProcessGroup(std::uint64_t pid, std::uint64_t startStamp, std::string& error)
+{
+	if (!ProcessAlive(pid, startStamp)) return Fail(error, "process " + std::to_string(pid) + " is not the worker it was");
+	const pid_t p = static_cast<pid_t>(pid);
+	if (p > 1 && ::getpgid(p) == p && ::kill(-p, SIGKILL) == 0) return true;
+	return KillProcess(pid, startStamp, error);
+}
+
 // Non-blocking exclusive flock on an owner-only file (O_NOFOLLOW|O_CLOEXEC).
 struct AdvisoryFileLock::Impl { int fd = -1; };
 
@@ -468,6 +476,11 @@ bool KillProcess(std::uint64_t pid, std::uint64_t startStamp, std::string& error
 	const BOOL ok = TerminateProcess(h, 137);
 	CloseHandle(h);
 	return ok ? true : Fail(error, "TerminateProcess failed");
+}
+
+bool KillProcessGroup(std::uint64_t pid, std::uint64_t startStamp, std::string& error)
+{
+	return KillProcess(pid, startStamp, error);
 }
 
 // Byte-0 exclusive LockFileEx matching the POSIX non-blocking AdvisoryFileLock contract.

@@ -55,6 +55,10 @@ bool InterruptProcess(std::uint64_t pid, std::uint64_t startStamp, std::string& 
 //! Ends it at once (SIGKILL / TerminateProcess): no checkpoint is written.
 bool KillProcess(std::uint64_t pid, std::uint64_t startStamp, std::string& error);
 
+//! Ends process `pid` and, when it leads a process group (a worker started by
+//! SpawnDetachedProcess does), everything in that group.  Verified like KillProcess.
+bool KillProcessGroup(std::uint64_t pid, std::uint64_t startStamp, std::string& error);
+
 //! An exclusive advisory lock on a file (flock / LockFileEx), released when
 //! the object is destroyed or the process exits.  The file is created 0600
 //! with missing parent directories 0700; a symlink is refused.

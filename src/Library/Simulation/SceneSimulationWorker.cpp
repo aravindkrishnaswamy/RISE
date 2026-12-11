@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "SceneSimulationWorker.h"
 #include "SceneSimulation.h"
+#include "SimulationCache.h"
 #include "SimulationGroup.h"
 #include "../Job.h"
 #include "../Utilities/Reference.h"
@@ -83,6 +84,8 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	if (command == "resume" && !allPartial) { out << "rise-sim: " << spec.name << ": nothing to resume\n"; return WorkerFinished; }
 	std::string error;
 	SimulationGroup group;
+	// A stop that arrived while the scene loaded: before any cache is retired for the new run.
+	if (WorkerStopSignalled()) { out << "rise-sim: " << spec.name << ": stopped before it began\n"; return WorkerStopped; }
 	if (!BuildSceneGroup(spec, plans, group, error)) { err << "rise-sim: " << spec.name << ": " << error << "\n"; return WorkerFailed; }
 	const fs::path dir = spec.cacheDir;
 	if (!CheckCacheLocation(dir, true, error)) { err << "rise-sim: " << spec.name << ": " << error << "\n"; return WorkerFailed; }
@@ -97,6 +100,13 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	for (const auto& m : members)
 		if (!group.Record(m, planOf(m)->spec->cacheDir, options.budget, resume, error)) {
 			err << "rise-sim: " << spec.name << ": member " << m << ": " << error << "\n"; return WorkerFailed; }
+	// A stop file left by an earlier run is not a request to this one (as the single-solver bake).
+	ClearStaleStopFile(dir);
+	for (const auto& m : members) ClearStaleStopFile(planOf(m)->spec->cacheDir);
+	std::vector<fs::path> written{dir};
+	for (const auto& m : members) if (planOf(m)->spec->cacheDir != dir) written.push_back(planOf(m)->spec->cacheDir);
+	WorkerLimits limits(options, written);
+	std::string limit;
 	Bytes header;
 	const auto restore = [&](std::string& e) {
 		if (!streamed) return group.Restore(state, e);
@@ -141,6 +151,9 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	};
 	auto stopRequested = [&]() {
 		std::error_code ec;
+		if (WorkerStopSignalled()) return true;
+		limit = limits.Reached();
+		if (!limit.empty()) return true;
 		if (fs::exists(dir/kWorkerStopFileName, ec)) return true;
 		for (const auto& m : members) if (fs::exists(planOf(m)->spec->cacheDir/kWorkerStopFileName, ec)) return true;
 		return false;
@@ -151,7 +164,8 @@ int BakeCoupled(const SceneSimulationSpec& spec, const std::vector<SceneSimulati
 	while (!group.Finished()) {
 		if (stopRequested() || (options.stopAfter && steps >= options.stopAfter)) {
 			if (!checkpoint()) { status("failed", "cannot write the group checkpoint"); return WorkerFailed; }
-			status("stopped", "");
+			status("stopped", limit);
+			if (!limit.empty()) out << "rise-sim: " << spec.name << ": " << limit << "\n";
 			out << "rise-sim: " << spec.name << ": stopped at t = " << group.Time() << " s; `resume` continues\n";
 			return WorkerStopped;
 		}
@@ -251,23 +265,57 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			err << "rise-sim: --expect-key names " << e.first << ", which the scene does not declare\n";
 			return WorkerUsage;
 		}
-	// --expect-cache pins WHERE the named simulations write: the key says nothing
-	// about the cache directory, so a file whose `cache` changed after the request
-	// was accepted is refused here, before any cache is touched.
-	for (const auto& e : options.expectCaches) {
-		const SceneSimulationPlan* p = planOf(e.first);
-		const auto canonical = [](const std::filesystem::path& dir) {
-			std::error_code ec;
-			const auto c = std::filesystem::weakly_canonical(dir, ec);
-			return ec ? dir.lexically_normal() : c;
-		};
-		if (!p || canonical(p->spec->cacheDir) != canonical(e.second)) {
-			err << "rise-sim: " << kWorkerSceneMismatch << ": " << e.first << ": the scene file " << scene << " names cache " <<
-				(p ? p->spec->cacheDir.string() : std::string("(no such simulation)")) << " but the bake was requested for " <<
-				e.second << "; save the scene and ask again\n";
-			return WorkerFailed;
+	// A confined bake (--expect-cache): the request was judged on exactly these
+	// simulations, upstreams and directories.  The file may have changed since,
+	// and so may the directories: every difference is a refusal, and from here on
+	// this process writes no cache directory but the literals.
+	const bool confined = !options.expectCaches.empty();
+	std::unique_ptr<CacheWriteConfinement> confinement;
+	const auto mismatch = [&](const std::string& name, const std::string& what) {
+		err << "rise-sim: " << kWorkerSceneMismatch << ": " << name << ": " << what << " (scene file " << scene <<
+			"); the bake was requested for another scene: save it and ask again\n";
+		return int(WorkerFailed);
+	};
+	if (confined) {
+		std::vector<std::filesystem::path> literals;
+		for (const auto& e : options.expectCaches) {
+			const SceneSimulationPlan* p = planOf(e.first);
+			if (!p) return mismatch(e.first, "the scene no longer declares it");
+			const auto now = ResolveCacheDirectory(p->spec->cacheDir);
+			if (now.string() != e.second)
+				return mismatch(e.first, "its cache " + p->spec->cacheDir.string() + " is now " + now.string() + ", not " + e.second);
+			std::set<std::string> expected;
+			for (const auto& u : options.expectUpstreams) if (u.first == e.first) expected.insert(u.second);
+			if (expected != std::set<std::string>(p->upstream.begin(), p->upstream.end()))
+				return mismatch(e.first, "its upstream simulations changed");
+			literals.emplace_back(e.second);
 		}
+		confinement.reset(new CacheWriteConfinement(literals));
 	}
+	// The simulations one run writes must be exactly the ones the request named.
+	const auto sameRun = [&](const std::vector<std::string>& written) {
+		std::set<std::string> expected;
+		for (const auto& e : options.expectCaches) expected.insert(e.first);
+		return !confined || expected == std::set<std::string>(written.begin(), written.end());
+	};
+	// M5: the document that asked for this bake planned it with a key; the
+	// file on disk must plan the same one, or the bake would not be what the
+	// document shows (unsaved edits, or the file changed since it loaded).
+	const auto keyAgrees = [&](const std::string& name) {
+		const SceneSimulationPlan* p = planOf(name);
+		for (const auto& e : options.expectKeys) {
+			if (e.first != name || !p) continue;
+			const std::string onDisk = p->configured ? p->description.cache.key : std::string();
+			if (onDisk != e.second) {
+				err << "rise-sim: " << kWorkerSceneMismatch << ": " << name << ": the scene file " << scene <<
+					" plans key " << (onDisk.empty() ? std::string("(unknown)") : Short(onDisk)) <<
+					" but the loaded document expects " << Short(e.second) <<
+					"; save the scene first (the bake runs from the file on disk)\n";
+				return false;
+			}
+		}
+		return true;
+	};
 	// Plans are in dependency order: each upstream is final before its consumers.
 	// The scene is planned again before each bake: a consumer's scene inputs
 	// read its upstream's cache, which the previous bake may just have written.
@@ -287,6 +335,11 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 		const SceneSimulationSpec* group = spec.keyword == kSimulationGroupKeyword ? &spec : SceneGroupOf(specs, name);
 		if (group || !spec.portSources.empty()) {
 			const SceneSimulationSpec& run = group ? *group : spec;
+			std::vector<std::string> written = SceneGroupLiveMembers(run);
+			if (group) written.push_back(run.name);
+			if (!sameRun(written))
+				return mismatch(name, "it bakes as `" + run.name + "`, which writes other simulations than the ones requested");
+			for (const auto& w : written) if (!keyAgrees(w)) return WorkerFailed;
 			coupledDone.insert(run.name);
 			for (const auto& m : SceneGroupLiveMembers(run)) coupledDone.insert(m);
 			// Upstreams outside the run must be complete.
@@ -326,20 +379,8 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			return WorkerFailed;
 		}
 		if (!plan.inputs) { err << "rise-sim: " << spec.name << ": no scene inputs\n"; return WorkerFailed; }
-		// M5: the document that asked for this bake planned it with a key; the
-		// file on disk must plan the same one, or the bake would not be what the
-		// document shows (unsaved edits, or the file changed since it loaded).
-		for (const auto& e : options.expectKeys) {
-			if (e.first != name) continue;
-			const std::string onDisk = plan.configured ? plan.description.cache.key : std::string();
-			if (onDisk != e.second) {
-				err << "rise-sim: " << kWorkerSceneMismatch << ": " << name << ": the scene file " << scene <<
-					" plans key " << (onDisk.empty() ? std::string("(unknown)") : Short(onDisk)) <<
-					" but the loaded document expects " << Short(e.second) <<
-					"; save the scene first (the bake runs from the file on disk)\n";
-				return WorkerFailed;
-			}
-		}
+		if (!sameRun({name})) return mismatch(name, "it no longer bakes with the simulations the request named");
+		if (!keyAgrees(name)) return WorkerFailed;
 		const auto& caps = plan.description.capabilities;
 		out << "rise-sim: " << spec.name << " (" << spec.solverId << (caps.backend.empty() ? "" : ", " + caps.backend) <<
 			"): " << SceneSimulationStateName(state.state) << ", cache " << spec.cacheDir.string() << "\n";

@@ -80,6 +80,13 @@ bool ValidateCacheDescription(const CacheDescription& description, std::string& 
 // same name (a hosting worker does so under the cache writer lock).
 bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
 	const Bytes& bytes, std::string& error);
+// The same, refused unless the directory opened IS `mustBe` (a path from
+// ResolveCacheDirectory; judged on the open descriptor).  Empty = no demand.
+bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
+	const Bytes& bytes, std::string& error, const std::filesystem::path& mustBe);
+// Removes such a sidecar through the opened directory (missing = success).
+bool RemoveSidecarFile(const std::filesystem::path& directory, const std::string& name, std::string& error,
+	const std::filesystem::path& mustBe = std::filesystem::path());
 // The same, writing the concatenation of `parts` without assembling it.
 bool ReplaceFileDurably(const std::filesystem::path& directory, const std::string& name,
 	const std::vector<std::pair<const std::uint8_t*, std::size_t>>& parts, std::string& error);
@@ -156,6 +163,52 @@ std::vector<std::filesystem::path> TrustedCacheRoots(); // canonical: environmen
 bool FindTrustedCacheRoot(const std::filesystem::path& path, std::filesystem::path& root);
 // Would the writer accept (and, with `create`, create) this cache directory?
 bool CheckCacheLocation(const std::filesystem::path& root, bool create, std::string& error);
+
+// ---- Write confinement (docs/agentic-redesign/93-external-harness-parity.md, P1)
+//
+// A bake an external agent session asked for may write only the cache
+// directories its request was judged on.  The request records each one as a
+// LITERAL canonical path; the worker confines itself to that list, and every
+// function in this file that writes a cache directory (CacheWriter,
+// ReplaceFileDurably, RemoveSidecarFile, DurableSidecarWriter, the directory
+// creation behind CheckCacheLocation) refuses any other.  The judgement is made
+// on the OPEN directory's real path, so a symbolic link planted anywhere in the
+// path after the request resolves elsewhere and is refused, and what is
+// written through that descriptor cannot be redirected afterwards.
+
+//! Where a cache at `directory` really is: absolute, normalised, symbolic
+//! links of its existing part resolved, no trailing separator ("" on error).
+std::filesystem::path ResolveCacheDirectory(const std::filesystem::path& directory);
+
+//! While one exists, this process writes no cache directory but these.  One at
+//! a time; an empty list allows nothing.
+class CacheWriteConfinement {
+public:
+	explicit CacheWriteConfinement(const std::vector<std::filesystem::path>& literals);
+	~CacheWriteConfinement();
+	CacheWriteConfinement(const CacheWriteConfinement&) = delete;
+	CacheWriteConfinement& operator=(const CacheWriteConfinement&) = delete;
+};
+bool CacheWritesConfined();
+//! True when not confined, or when `directory` opens as one of the literals
+//! (with `sub`: and its subdirectory `sub` is a real directory there).  For the
+//! path-based writers this layer cannot see (a solver's side output).
+bool CheckCacheWriteAllowed(const std::filesystem::path& directory, std::string& error,
+	const std::string& sub = std::string());
+
+//! Confined: makes the (checked, opened) directory the working directory for
+//! this object's life, so recursive removals and renames by relative path stay
+//! inside it whatever happens to the path.  Not confined: does nothing.
+class CacheDirectoryAnchor {
+public:
+	~CacheDirectoryAnchor();
+	bool Enter(const std::filesystem::path& directory, std::string& error);
+	//! `directory` itself, or "" (relative to the working directory) when anchored.
+	const std::filesystem::path& Base() const { return base_; }
+private:
+	std::filesystem::path base_;
+	int previous_ = -1;
+};
 
 bool MakeCacheKey(const std::string& solver, const std::string& version,
 	const RISECBOR64::Value& effectiveParameters,
