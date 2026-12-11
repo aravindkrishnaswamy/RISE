@@ -12,6 +12,8 @@ complete physical methane record required by the r51 solver bring-up rule.
 from __future__ import annotations
 
 import argparse
+import copy
+import functools
 import hashlib
 import io
 import itertools
@@ -1079,11 +1081,14 @@ def float_matrix(matrix):
 
 
 def nullspace_certificate(name: str, row_order: list[str], state_order: list[str],
-                          constraint, require_conditioning: bool = True):
-    # The solver contract defines exact A as the canonical binary64 entries
-    # interpreted as dyadic rationals, not as their source-decimal precursors.
-    constraint = [[Fraction.from_float(float(value)) for value in row]
-                  for row in constraint]
+                          constraint, require_conditioning: bool = True,
+                          preserve_source_rationals: bool = False):
+    # V1 defines its numerical A using binary64 entries as dyadic rationals.
+    # V2 keeps source-rational element/stream identities authoritative and
+    # separately certifies the binary64 approximation to its exact nullspace.
+    if not preserve_source_rationals:
+        constraint = [[Fraction.from_float(float(value)) for value in row]
+                      for row in constraint]
     reduced, pivot_columns = exact_rref(constraint)
     rank = len(pivot_columns)
     exact_basis, _ = exact_nullspace(constraint)
@@ -2503,12 +2508,394 @@ def generate(snapshot_path: Path, methane_constants_path: Path) -> str:
     return target.getvalue()
 
 
+# V2 is deliberately separate: default V1 generation above remains byte-frozen.
+V2_TEMPERATURE_DOMAIN = (250.0, 5000.0)
+V2_TRANSPORT_DOMAIN = (250.0, 3000.0)
+V2_WATER_LATENT_REFERENCE = 2438000.0
+
+
+def _read_rational(value: dict) -> Fraction:
+    return Fraction(int(value['numerator']), int(value['denominator']))
+
+
+def _read_matrix(value: dict) -> list[list[Fraction]]:
+    return [[_read_rational(x) for x in row] for row in value['entries']]
+
+
+def cp_derivative(coefficients: list[float], temperature: float) -> float:
+    a = coefficients
+    return (-2*a[0]/temperature**3 - a[1]/temperature**2 + a[3] +
+            2*a[4]*temperature + 3*a[5]*temperature**2 + 4*a[6]*temperature**3)
+
+
+def _cp_derivative_bound_v2(a: tuple[float, ...], lo: float, hi: float) -> float:
+    # Bound the polynomial derivative in a centered basis. Bounding powers of
+    # absolute T independently destroys the Hermite polynomial cancellations.
+    midpoint=(lo+hi)*0.5; radius=(hi-lo)*0.5
+    polynomial=[a[3]+2*a[4]*midpoint+3*a[5]*midpoint**2+4*a[6]*midpoint**3,
+                2*a[4]+6*a[5]*midpoint+12*a[6]*midpoint**2,
+                3*a[5]+12*a[6]*midpoint,4*a[6]]
+    bound=2*abs(a[0])/lo**3+abs(a[1])/lo**2+math.fsum(abs(c)*radius**i for i,c in enumerate(polynomial))
+    return math.nextafter(bound,math.inf)
+
+
+@functools.lru_cache(maxsize=128)
+def _certified_cp_lower_v2(coefficients: tuple[float, ...], lo: float, hi: float,
+                           molecular_weight: float) -> float:
+    count = min(65536, max(1, math.ceil((hi-lo)*64.0)))
+    minimum = math.inf
+    for index in range(count):
+        lower = lo + (hi-lo)*index/count
+        upper = lo + (hi-lo)*(index+1)/count
+        midpoint = (lower+upper)*0.5
+        bound = cp_over_r(coefficients, midpoint) - _cp_derivative_bound_v2(
+            coefficients, lower, upper)*(upper-lower)*0.5
+        minimum = min(minimum, bound*R_KMOL/molecular_weight)
+    return math.nextafter(minimum, -math.inf)
+
+
+def clipped_thermo_species_v2(source: dict, domain_min: float, domain_max: float,
+                              reference_temperature: float) -> dict:
+    if not all(math.isfinite(x) for x in (domain_min,domain_max,reference_temperature)) or domain_min>=domain_max:
+        raise ValueError('invalid V2 thermochemistry domain')
+    mw=source.get('molecular_weight_kg_per_kmol')
+    if not isinstance(mw,(int,float)) or not math.isfinite(mw) or mw<=0:
+        raise ValueError('invalid V2 molecular weight')
+    previous=None
+    for segment in source.get('segments',[]):
+        lo,hi=segment['temperature_min_K'],segment['temperature_max_K']
+        coefficients=segment['coefficients']
+        if (not math.isfinite(lo) or not math.isfinite(hi) or lo>=hi or
+            (previous is not None and lo!=previous) or len(coefficients)!=9 or
+            any(not math.isfinite(x) for x in coefficients)):
+            raise ValueError('invalid or discontinuous V2 source intervals')
+        previous=hi
+    if not domain_min <= reference_temperature <= domain_max:
+        raise ValueError('reference temperature outside thermochemistry domain')
+    result = clipped_thermo_species(source, domain_min, domain_max, reference_temperature)
+    segments = result['cp_hs_model']['segments']
+    factor = R_KMOL / float(source['molecular_weight_kg_per_kmol'])
+    # Anchor the containing segment, then propagate in both directions. At a
+    # shared endpoint either segment owns the same enthalpy by construction.
+    anchor = next(i for i, s in enumerate(segments)
+                  if s['temperature_min_K'] <= reference_temperature <= s['temperature_max_K'])
+    segments[anchor]['hs_offset_J_per_kg'] = -factor*cp_antiderivative(
+        segments[anchor]['coefficients'], reference_temperature)
+    for index in range(anchor+1, len(segments)):
+        prior, current = segments[index-1], segments[index]
+        t = current['temperature_min_K']
+        current['hs_offset_J_per_kg'] = (factor*cp_antiderivative(prior['coefficients'],t) +
+            prior['hs_offset_J_per_kg'] - factor*cp_antiderivative(current['coefficients'],t))
+    for index in range(anchor-1, -1, -1):
+        current, following = segments[index], segments[index+1]
+        t = current['temperature_max_K']
+        current['hs_offset_J_per_kg'] = (factor*cp_antiderivative(following['coefficients'],t) +
+            following['hs_offset_J_per_kg'] - factor*cp_antiderivative(current['coefficients'],t))
+    for segment in segments:
+        segment['certified_cp_lower_J_per_kg_K'] = _certified_cp_lower_v2(
+            tuple(segment['coefficients']),segment['temperature_min_K'],
+            segment['temperature_max_K'],float(source['molecular_weight_kg_per_kmol']))
+        if not segment['certified_cp_lower_J_per_kg_K'] > 0:
+            raise ValueError(f"V2 heat capacity is not certified positive for {source['name']}")
+    result['cp_hs_model']['certificate_subdivision_rule'] = 'min(65536,max(1,ceil(span_K*64)))'
+    if 'v2_continuation' in source:
+        result['v2_continuation'] = copy.deepcopy(source['v2_continuation'])
+    return result
+
+
+def _continue_source_v2(source: dict) -> dict:
+    result = copy.deepcopy(source)
+    first = result['segments'][0]
+    minimum = float(first['temperature_min_K'])
+    if minimum <= 250.0:
+        return result
+    if minimum != 300.0:
+        raise ValueError(f"unsupported V2 continuation boundary for {source['name']}")
+    a = first['coefficients']; cp = cp_over_r(a,300.0); slope = cp_derivative(a,300.0)
+    continuation = [0.0,0.0,cp-300.0*slope,slope,0.0,0.0,0.0,0.0,0.0]
+    result['segments'].insert(0, {'temperature_min_K':250.0,'temperature_max_K':300.0,
+                                  'coefficients':continuation})
+    result['v2_continuation'] = {
+        'kind':'linear_cp_c1_at_300K_v1','domain_K':[250.0,300.0],
+        'basis':'value and derivative of pinned NASA-9 cp at 300 K; explicit model continuation',
+        'source_fit_below_300K':False,
+    }
+    return result
+
+
+def _water_liquid_source_v2(water: dict) -> dict:
+    result = copy.deepcopy(water)
+    mw = float(water['molecular_weight_kg_per_kmol']); factor = mw/R_KMOL
+    vapor = next(s for s in water['segments'] if s['temperature_min_K'] <= 500 <= s['temperature_max_K'])
+    cp_right = cp_over_r(vapor['coefficients'],500.0)/factor
+    derivative_right = cp_derivative(vapor['coefficients'],500.0)/factor
+    lo, hi, cp_left = 373.15,500.0,4180.0
+    span = hi-lo
+    # Cubic Hermite Cp: cp_liquid and zero slope at boiling, gas Cp and
+    # its derivative at 500 K. Expand in T before encoding NASA-9.
+    u_coeff = [cp_left,0.0,3*(cp_right-cp_left)-span*derivative_right,
+               2*(cp_left-cp_right)+span*derivative_right]
+    powers = [0.0]*4
+    for degree, value in enumerate(u_coeff):
+        for term in range(degree+1):
+            powers[term] += value*math.comb(degree,term)*(-lo)**(degree-term)/span**degree
+    bridge = [0.0,0.0] + [x*factor for x in powers] + [0.0,0.0,0.0]
+    result['name']='H2O(l)'
+    result['source_header']='V2 aerosol-liquid water: constant Cp, C1 Hermite bridge, pinned CEA vapor Cp above500K'
+    result['segments']=[
+        {'temperature_min_K':250.0,'temperature_max_K':lo,'coefficients':[0.0,0.0,cp_left*factor,0.0,0.0,0.0,0.0,0.0,0.0]},
+        {'temperature_min_K':lo,'temperature_max_K':hi,'coefficients':bridge},
+        {'temperature_min_K':500.0,'temperature_max_K':1000.0,'coefficients':list(vapor['coefficients'])},
+        {'temperature_min_K':1000.0,'temperature_max_K':5000.0,'coefficients':list(next(s for s in water['segments'] if s['temperature_min_K']==1000.0)['coefficients'])},
+    ]
+    # Formation enthalpy is defined at298.15 K, whereas latent heat is
+    # anchored at300 K. Account for their sensible-enthalpy difference.
+    vapor_h = R_KMOL/mw*(cp_antiderivative(vapor['coefficients'],298.15)-cp_antiderivative(vapor['coefficients'],300.0))
+    latent_298 = V2_WATER_LATENT_REFERENCE + vapor_h - cp_left*(298.15-300.0)
+    result['formation_enthalpy_J_per_kmol_298p15K'] -= latent_298*mw
+    return result
+
+
+def _v2_raw_sources(snapshot: dict, source: dict | None, fuel: str) -> dict:
+    sources={s['name']:copy.deepcopy(s) for s in snapshot['nasa_cea']['thermochemistry']}
+    if source:
+        sources.update({s['name']:copy.deepcopy(s) for s in source['nasa_cea']['thermochemistry']})
+    if fuel=='wood':
+        components={s['name']:_continue_source_v2(s) for s in source['nasa_cea']['component_thermochemistry']}
+        total=sum(count for _,count in WOOD_VOLATILE_MOLES)
+        coefficients=[0.0]*9
+        for name,count in WOOD_VOLATILE_MOLES:
+            component=next(s for s in components[name]['segments'] if s['temperature_min_K']<=250 and s['temperature_max_K']>=300)
+            for i,value in enumerate(component['coefficients']):
+                coefficients[i] += (count/float(total))*value
+        sources['WOOD_VOL']['segments'].insert(0,{'temperature_min_K':250.0,'temperature_max_K':300.0,'coefficients':coefficients})
+        sources['WOOD_VOL']['v2_continuation']={
+            'kind':'fixed_mole_mixture_of_component_continuations_v1',
+            'domain_K':[250.0,300.0],
+            'continued_components':[name for name in components if 'v2_continuation' in components[name]],
+            'source_fit_below_300K':False,
+        }
+    return {name:_continue_source_v2(s) for name,s in sources.items()}
+
+
+def v2_fuel_payload(fuel: str, snapshot: dict, constants: dict,
+                    source: dict | None = None) -> dict:
+    if fuel not in ('methane','propane','wood'):
+        raise ValueError('unknown V2 fuel')
+    if fuel!='methane' and source is None:
+        raise ValueError('V2 fuel source snapshot required')
+    base = (methane_payload(snapshot,constants) if fuel=='methane' else
+            propane_payload(snapshot,source,constants,hashlib.sha256((json.dumps(constants,indent=2,sort_keys=True)+'\n').encode()).hexdigest()) if fuel=='propane' else
+            wood_payload(snapshot,source,constants,hashlib.sha256((json.dumps(constants,indent=2,sort_keys=True)+'\n').encode()).hexdigest()))
+    result=copy.deepcopy(base)
+    result.update(schema_version=2,version='2.0.0-preview.1',
+                  record_name=f'fire-sim-{fuel}-physical-v2',
+                  common_temperature_domain_K=[250.0,5000.0])
+    sources=_v2_raw_sources(snapshot,source,fuel)
+    species=[]
+    for old in base['species']:
+        raw=copy.deepcopy(sources[old['species_id']])
+        raw['molecular_weight_kg_per_kmol']=old['molecular_weight_kg_per_kmol']['value']
+        raw['formation_enthalpy_J_per_kmol_298p15K']=old['formation_enthalpy_J_per_kmol_298p15K']['value']
+        current=clipped_thermo_species_v2(raw,250.0,5000.0,300.0)
+        for key in ('molecular_weight_kg_per_kmol','formation_enthalpy_J_per_kmol_298p15K'):
+            current[key]['exact_rational']=copy.deepcopy(old[key]['exact_rational'])
+        species.append(current)
+    liquid=clipped_thermo_species_v2(_water_liquid_source_v2(sources['H2O']),250.0,5000.0,300.0)
+    liquid['phase']='aerosol_liquid'
+    liquid['latent_heat_reference_J_per_kg']=V2_WATER_LATENT_REFERENCE
+    liquid['cp_hs_model']['table_metadata']['provenance']=provenance(
+        'V2 water model: Cp_l=4180 J/kg/K; C1 cubic Hermite373.15-500K; pinned NASA CEA H2O Cp above500K',
+        'docs/MULTI_SIMULATION_MOLECULAR_INTERACTION.md#21-common-reference-state')
+    species.append(liquid)
+    result['species']=species; result['species_order']=base['species_order']+['H2O(l)']
+    element=_read_matrix(base['element_mass_fraction_matrix']); water_index=base['species_order'].index('H2O')
+    for row in element: row.append(row[water_index])
+    ambient=[_read_rational(x) for x in base['ambient_state']['mass_fractions']]+[Fraction(0)]
+    injected=[_read_rational(x) for x in base['injected_fuel_state']['mass_fractions']]+[Fraction(0)]
+    air=[_read_rational(x) for x in base['ambient_state']['element_mass_fractions']]
+    gas=[_read_rational(x) for x in base['injected_fuel_state']['element_mass_fractions']]
+    water=[row[water_index] for row in element]
+    full=[[-(gas[r]-air[r]),-(water[r]-air[r])]+[value-air[r] for value in element[r]] for r in range(4)]
+    a,rows=maximal_independent_rows(full,list(METHANE_ELEMENTS))
+    if rows!=['C','H','O']: raise ValueError('V2 independent element row set changed')
+    state=['rho_tot_Z_f','rho_tot_Z_w']+['q:'+name for name in result['species_order']]
+    c=a+[[Fraction(0),Fraction(0)]+[Fraction(1)]*8]
+    result.pop('conservative_reconstruction_v1'); result.pop('nonadvective_flux_projection_v1')
+    result['conservative_reconstruction_v2']=nullspace_certificate('conservative_reconstruction_v2',rows,state,a,preserve_source_rationals=True)
+    result['nonadvective_flux_projection_v2']=nullspace_certificate('nonadvective_flux_projection_v2',rows+['sum_constituent_flux'],state,c,preserve_source_rationals=True)
+    directions=[]
+    for old in base['physical_kernel_consistency']['physical_directions']:
+        q=[_read_rational(x) for x in old['state_delta']]
+        directions.append({'name':old['name'],'state_delta':[q[0],Fraction(0)]+q[1:]+[Fraction(0)]})
+    water_mass=[Fraction(int(i==water_index)) for i in range(8)]
+    directions.append({'name':'water_minus_ambient_stream','state_delta':[Fraction(0),Fraction(1)]+[water_mass[i]-ambient[i] for i in range(8)]})
+    phase=[Fraction(0)]*10; phase[2+water_index]=Fraction(-1); phase[-1]=Fraction(1)
+    directions.append({'name':'water_condensation','state_delta':phase})
+    verify_exact_physical_directions(full,directions)
+    consistency=result['physical_kernel_consistency']
+    consistency['certificate_version']='physical_kernel_consistency_v2'
+    consistency['symbolic_derived_constraints']['b_of_Z']='b=b_air+Z_f*(b_fuel-b_air)+Z_w*(b_water-b_air)'
+    consistency['physical_directions']=[{'name':d['name'],'state_delta':[rational(x) for x in d['state_delta']],
+                                         'exact_A_Q_residual':[rational(Fraction(0))]*4} for d in directions]
+    result['element_mass_fraction_matrix']=rational_matrix(element)
+    result['ambient_state']['mass_fractions']=[rational(x) for x in ambient]
+    result['ambient_state']['mole_fractions']['H2O(l)']=rational(Fraction(0))
+    result['injected_fuel_state']['mass_fractions']=[rational(x) for x in injected]
+    result['primary_reaction']['constituent_delta_kg_per_kg_fuel'].append(rational(Fraction(0)))
+    result.pop('accepted_state_feasibility_envelope',None)
+    nu=_read_rational(result['primary_reaction']['product_coefficients_kg_per_kg_fuel']['H2O'])
+    bounds=[]
+    for label,coeff in [('fuel_nonnegative',[-1,0]+[0]*9),('total_water_nonnegative',[-nu,-1]+[0]*9),('carrier_nonnegative',[1,1]+[-1]*8+[0])]:
+        bounds.append({'name':label,'coefficients':[rational(Fraction(x)) for x in coeff]})
+    for i,name in enumerate(result['species_order']):
+        coeff=[Fraction(0)]*11; coeff[2+i]=Fraction(-1)
+        bounds.append({'name':name+'_nonnegative','coefficients':[rational(x) for x in coeff]})
+    for label,temperature,sign in [('enthalpy_lower',250.0,1),('enthalpy_upper',5000.0,-1)]:
+        enthalpies=[]
+        for item in species:
+            seg=next(s for s in item['cp_hs_model']['segments'] if s['temperature_min_K']<=temperature<=s['temperature_max_K'])
+            enthalpies.append(R_KMOL/item['molecular_weight_kg_per_kmol']['value']*cp_antiderivative(seg['coefficients'],temperature)+seg['hs_offset_J_per_kg'])
+        bounds.append({'name':label,'coefficients_binary64':[0.0,0.0]+[sign*h for h in enthalpies]+[-float(sign)]})
+    result['admissibility_bounds_v2']={'state_order':state+['H_s'],'comparison':'dot(row,Q)<=0','rows':bounds,
+                                     'mass_block_fuel_scale':float(max(Fraction(1),nu))}
+    result['lookup_subdomains']={'transport_K':[250.0,3000.0],'opacity_K':[300.0,2500.0],
+                                'out_of_subdomain_policy':'clamp_lookup_only_preserve_state_temperature'}
+    result['predictive_blockers'].append('v2_runtime_integration_not_part_of_record_generator')
+    return result
+
+
+def extract_v2_low_temp_transport(gri_yaml: Path, output: Path) -> None:
+    """Extract genuine Cantera evaluations; never extrapolate frozen V1 rows."""
+    try:
+        import cantera as ct
+    except ImportError as exc:
+        raise ValueError('V2 sidecar extraction requires Cantera3.1.0; no transport knots were generated') from exc
+    if ct.__version__ != '3.1.0':
+        raise ValueError(f'V2 sidecar extraction requires Cantera3.1.0, got {ct.__version__}')
+    digest=require_source_digest(gri_yaml,'cantera_gri30_yaml')
+    gas=ct.Solution(str(gri_yaml))
+    if (gas.min_temp,gas.max_temp)!=(300.0,3000.0):
+        raise ValueError('pinned Cantera phase temperature domain changed')
+    compositions={name:{'AR' if name=='Ar' else name:1.0} for name in PROPANE_TRANSPORT_NAMES}
+    total=sum(count for _,count in WOOD_VOLATILE_MOLES)
+    compositions['WOOD_VOL']={WOOD_CEA_TO_CANTERA[name]:count/float(total) for name,count in WOOD_VOLATILE_MOLES}
+    rows={}
+    for name,composition in compositions.items():
+        values=[]
+        for temperature in (250.0,275.0):
+            gas.TPX=temperature,101325.0,composition
+            values.append([temperature,float(gas.viscosity),float(gas.thermal_conductivity)])
+        rows[name]=values
+    sidecar={'schema_version':1,'source_kind':'fire_sim_v2_low_temp_transport',
+             'cantera_version':'3.1.0','cantera_gri30_yaml_sha256':digest,
+             'pressure_Pa':101325.0,'temperatures_K':[250.0,275.0],
+             'columns':['temperature_K','viscosity_Pa_s','conductivity_W_m_K'],
+             'tables':rows,
+             'applicability':'Cantera3.1.0 evaluation below the pinned GRI phase nominal300K boundary; V2 only'}
+    validate_v2_low_temp_transport(sidecar)
+    output.write_text(json.dumps(sidecar,indent=2,sort_keys=True)+'\n',encoding='utf-8')
+
+
+def validate_v2_low_temp_transport(sidecar: dict) -> None:
+    if not isinstance(sidecar,dict):
+        raise ValueError('V2 sidecar must be a map')
+    if (type(sidecar.get('schema_version')) is not int or sidecar.get('schema_version')!=1 or sidecar.get('source_kind')!='fire_sim_v2_low_temp_transport' or
+        sidecar.get('cantera_version')!='3.1.0' or
+        sidecar.get('cantera_gri30_yaml_sha256')!=EXPECTED_SOURCE_SHA256['cantera_gri30_yaml'] or
+        sidecar.get('pressure_Pa')!=101325.0 or sidecar.get('temperatures_K')!=[250.0,275.0] or
+        sidecar.get('columns')!=['temperature_K','viscosity_Pa_s','conductivity_W_m_K']):
+        raise ValueError('V2 sidecar provenance or schema mismatch')
+    tables=sidecar.get('tables')
+    if not isinstance(tables,dict) or set(tables)!=set(PROPANE_TRANSPORT_NAMES+('WOOD_VOL',)):
+        raise ValueError('V2 sidecar must cover every methane/propane/wood transport species')
+    for name,rows in tables.items():
+        if not isinstance(rows,list) or len(rows)!=2:
+            raise ValueError(f'V2 sidecar needs exactly250/275K rows for{name}')
+        for temperature,row in zip((250.0,275.0),rows):
+            if (not isinstance(row,list) or len(row)!=3 or row[0]!=temperature or
+                any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(x) or x<=0 for x in row)):
+                raise ValueError(f'V2 sidecar contains invalid transport row for{name}')
+
+
+def v2_transport_payload(fuel: str, snapshot: dict, source: dict | None,
+                         sidecar: dict | None) -> dict:
+    if sidecar is None:
+        raise ValueError('V2 transport requires the pinned low-temperature Cantera sidecar')
+    validate_v2_low_temp_transport(sidecar)
+    if fuel not in ('methane','propane','wood'):
+        raise ValueError('unknown V2 fuel')
+    if fuel!='methane' and source is None:
+        raise ValueError('V2 fuel transport source snapshot required')
+    base=(transport_payload(snapshot) if fuel=='methane' else
+          propane_transport_payload(snapshot,source) if fuel=='propane' else wood_transport_payload(snapshot,source))
+    result=copy.deepcopy(base)
+    result.update(schema_version=2,version='2.0.0-preview.1',record_name=f'fire-sim-transport-{fuel}-v2',
+                  common_temperature_domain_K=[250.0,3000.0])
+    result['low_temperature_sidecar_sha256']=hashlib.sha256(encode(sidecar)).hexdigest()
+    result['state_temperature_domain_K']=[250.0,5000.0]
+    result['lookup_temperature_policy']='clamp_to_transport_domain'
+    for species in result['species']:
+        for kind,column in [('viscosity_model',1),('conductivity_model',2)]:
+            model=species[kind]
+            rows=copy.deepcopy(sidecar['tables'][species['species_id']])+model['rows']
+            if len(rows)!=111 or [row[0] for row in rows]!=[250.+25.*i for i in range(111)]:
+                raise ValueError('V2 transport must have exactly111 ordered knots on250-3000K')
+            model['rows']=rows
+            model['interpolation']=tabulated_spectrum([row[0] for row in rows],[row[column] for row in rows])
+            model['table_metadata']['out_of_domain_policy']='clamp'
+            model['table_metadata']['provenance']['citation'] += '; low-temperature knots from pinned V2 Cantera sidecar'
+    result['molecular_diffusivity_relationship']=exact_value('D_mol=mu_mol/(rho_tot*Sc)',
+        'MULTI_SIMULATION_MOLECULAR_INTERACTION.md Phase3','V2 total-mixture density and declared molecular Schmidt number')
+    return result
+
+
+def generate_v2(snapshot_path: Path, constants_path: Path, fuel: str,
+                source_path: Path | None = None, sidecar_path: Path | None = None,
+                thermo_only: bool = False) -> str:
+    snapshot=json.loads(snapshot_path.read_text(encoding='utf-8'))
+    if hashlib.sha256(encode(snapshot)).hexdigest()!=EXPECTED_SOURCE_SNAPSHOT_SHA256:
+        raise ValueError('open-source snapshot identity mismatch')
+    constants=json.loads(constants_path.read_text(encoding='utf-8'))
+    if fuel=='methane': load_methane_constants(constants_path)
+    source=json.loads(source_path.read_text(encoding='utf-8')) if source_path else None
+    if 'burcat' in json.dumps(source).lower() or 'hitemp' in json.dumps(source).lower():
+        raise ValueError('license-gated coefficients forbidden in V2 generator')
+    payload=v2_fuel_payload(fuel,snapshot,constants,source)
+    payload['operational_constants_source']['source_file_sha256']=sha256(constants_path)
+    sidecar=json.loads(sidecar_path.read_text(encoding='utf-8')) if sidecar_path else None
+    if not thermo_only and sidecar is None:
+        raise ValueError('V2 generation requires --v2-low-temp-transport sidecar or explicit --v2-thermo-only')
+    gas={'schema_version':2,'record_kind':'fire_sim_gas_thermochemistry_v2',
+         'record_name':f'fire-sim-gas-{fuel}-v2','record_status':'preview_only',
+         'common_temperature_domain_K':[250.0,5000.0],
+         'source_snapshot_sha256':payload['source_snapshot_sha256'],
+         'species':[s for s in payload['species'] if s['phase']=='gas']}
+    aerosol={'schema_version':2,'record_kind':'fire_sim_aerosol_thermochemistry_v2',
+             'record_name':f'fire-sim-aerosol-{fuel}-v2','record_status':'preview_only',
+             'common_temperature_domain_K':[250.0,5000.0],
+             'source_snapshot_sha256':payload['source_snapshot_sha256'],
+             'species':[s for s in payload['species'] if s['phase']!='gas']}
+    target=io.StringIO(newline='\n'); title=fuel.capitalize()
+    target.write('// Generated V2 '+fuel+' records; V1 records are unchanged.\n')
+    if thermo_only: target.write('// Thermochemistry only: low-temperature transport is not supplied or certified here.\n')
+    target.write('\n')
+    for symbol,item in [(f'kFireSim{title}PhysicalV2',payload),(f'kFireSimGas{title}V2',gas),(f'kFireSimAerosol{title}V2',aerosol)]:
+        emit_array(target,symbol,encode(item))
+    if not thermo_only: emit_array(target,f'kFireSimTransport{title}V2',encode(v2_transport_payload(fuel,snapshot,source,sidecar)))
+    return target.getvalue()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--extract-sources", action="store_true")
     parser.add_argument("--extract-propane-source", action="store_true")
     parser.add_argument("--extract-wood-source", action="store_true")
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--v2", action="store_true")
+    parser.add_argument("--v2-thermo-only", action="store_true")
+    parser.add_argument("--v2-low-temp-transport", type=Path)
+    parser.add_argument("--extract-v2-low-temp-transport", action="store_true")
     parser.add_argument("--thermo", type=Path)
     parser.add_argument("--transport", type=Path)
     parser.add_argument("--thermoml", type=Path)
@@ -2530,6 +2917,13 @@ def main() -> None:
     parser.add_argument("output", type=Path, nargs="?")
     args = parser.parse_args()
     validate_unicode17_authority()
+    if args.extract_v2_low_temp_transport:
+        if not args.gri_yaml:
+            parser.error("--extract-v2-low-temp-transport requires --gri-yaml")
+        extract_v2_low_temp_transport(args.gri_yaml, args.source_snapshot)
+        return
+    if (args.v2_thermo_only or args.v2_low_temp_transport) and not args.v2:
+        parser.error("V2 options require --v2")
     if args.extract_propane_source:
         if not args.thermo or not args.gri_yaml:
             parser.error("--extract-propane-source requires --thermo and --gri-yaml")
@@ -2566,6 +2960,11 @@ def main() -> None:
         if not args.methane_constants:
             parser.error("--methane-constants is required for physical methane generation")
         generated = generate(args.source_snapshot,args.methane_constants)
+    if args.v2:
+        fuel = "propane" if args.propane_source else "wood" if args.wood_source else "methane"
+        constants = args.propane_constants if fuel == "propane" else args.wood_constants if fuel == "wood" else args.methane_constants
+        source = args.propane_source if fuel == "propane" else args.wood_source
+        generated = generate_v2(args.source_snapshot, constants, fuel, source, args.v2_low_temp_transport, args.v2_thermo_only)
     if args.check:
         if not args.output.is_file() or args.output.read_text(encoding="utf-8") != generated:
             raise SystemExit(f"{args.output} is stale")

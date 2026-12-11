@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Independent Phase 3 generator gates; no renderer or Metal required."""
 import copy
-import hashlib
 import json
-import math
 from pathlib import Path
 import sys
+import tempfile
+import subprocess
 import unittest
 from fractions import Fraction
 
@@ -84,7 +84,7 @@ class V2RecordGeneratorTest(unittest.TestCase):
             self.assertEqual('aerosol_liquid',liquid['phase'])
             segs=liquid['cp_hs_model']['segments']
             self.assertEqual([250.,373.15,500.,1000.], [s['temperature_min_K'] for s in segs])
-            self.assertGreater(segs[1]['certified_cp_lower_J_per_kg_K'],1900.)
+            self.assertGreaterEqual(segs[1]['certified_cp_lower_J_per_kg_K'],1948.1)
             for s in p['species']:
                 self.assertAlmostEqual(0.,evaluate(s,300.)[1],delta=1e-7)
                 self.assertEqual([250.,5000.],s['cp_hs_model']['temperature_domain_K'])
@@ -94,7 +94,15 @@ class V2RecordGeneratorTest(unittest.TestCase):
                 self.assertGreaterEqual(latent,2110000.)
             for left,right in zip(segs,segs[1:]):
                 t=left['temperature_max_K']; factor=records.R_KMOL/liquid['molecular_weight_kg_per_kmol']['value']
-                self.assertAlmostEqual(factor*records.cp_over_r(left['coefficients'],t),factor*records.cp_over_r(right['coefficients'],t),delta=1e-7)
+                if t in (373.15,500.):
+                    self.assertAlmostEqual(factor*records.cp_over_r(left['coefficients'],t),factor*records.cp_over_r(right['coefficients'],t),delta=1e-7)
+                    self.assertAlmostEqual(factor*records.cp_derivative(left['coefficients'],t),factor*records.cp_derivative(right['coefficients'],t),delta=1e-7)
+                else:
+                    # Frozen CEA H2O has a4.94e-7 Cp mismatch at1000K.
+                    # The contract preserves those coefficients, not a new fit.
+                    raw=next(x for x in self.snapshot['nasa_cea']['thermochemistry'] if x['name']=='H2O')
+                    self.assertEqual(raw['segments'][0]['coefficients'],left['coefficients'])
+                    self.assertEqual(raw['segments'][1]['coefficients'],right['coefficients'])
                 hleft=factor*records.cp_antiderivative(left['coefficients'],t)+left['hs_offset_J_per_kg']
                 hright=factor*records.cp_antiderivative(right['coefficients'],t)+right['hs_offset_J_per_kg']
                 self.assertAlmostEqual(hleft,hright,delta=1e-7)
@@ -112,6 +120,85 @@ class V2RecordGeneratorTest(unittest.TestCase):
         self.assertTrue(hasattr(records,'v2_transport_payload'),'V2_TRANSPORT: missing fail-closed sidecar path')
         with self.assertRaisesRegex(ValueError,'sidecar'):
             records.v2_transport_payload('methane',self.snapshot,None,None)
+
+    def test_all_continuations_join_value_and_slope(self):
+        for fuel in self.constants:
+            for species in self.payload(fuel)['species']:
+                if 'v2_continuation' not in species:
+                    continue
+                segments=species['cp_hs_model']['segments']; left,right=segments[:2]
+                self.assertEqual(300.,left['temperature_max_K'])
+                factor=records.R_KMOL/species['molecular_weight_kg_per_kmol']['value']
+                self.assertAlmostEqual(factor*records.cp_over_r(left['coefficients'],300.),factor*records.cp_over_r(right['coefficients'],300.),delta=1e-7)
+                self.assertAlmostEqual(factor*records.cp_derivative(left['coefficients'],300.),factor*records.cp_derivative(right['coefficients'],300.),delta=1e-7)
+
+    def test_low_temperature_transport_validator_and_frozen_tail(self):
+        # Synthetic values test the schema and concatenation contract only;
+        # these are not physical data and are never written as a source sidecar.
+        sidecar={'schema_version':1,'source_kind':'fire_sim_v2_low_temp_transport',
+                 'cantera_version':'3.1.0','cantera_gri30_yaml_sha256':records.EXPECTED_SOURCE_SHA256['cantera_gri30_yaml'],
+                 'pressure_Pa':101325.,'temperatures_K':[250.,275.],
+                 'columns':['temperature_K','viscosity_Pa_s','conductivity_W_m_K'],
+                 'tables':{name:[[250.,1e-5,.01],[275.,1.1e-5,.011]] for name in records.PROPANE_TRANSPORT_NAMES+('WOOD_VOL',)}}
+        for fuel,source in [('methane',None),('propane',self.propane),('wood',self.wood)]:
+            result=records.v2_transport_payload(fuel,self.snapshot,source,sidecar)
+            base=(records.transport_payload(self.snapshot) if fuel=='methane' else records.propane_transport_payload(self.snapshot,source) if fuel=='propane' else records.wood_transport_payload(self.snapshot,source))
+            self.assertEqual([250.,3000.],result['common_temperature_domain_K'])
+            for actual,old in zip(result['species'],base['species']):
+                for key in ('viscosity_model','conductivity_model'):
+                    self.assertEqual(111,len(actual[key]['rows']))
+                    self.assertEqual(old[key]['rows'],actual[key]['rows'][2:])
+                    self.assertEqual('clamp',actual[key]['table_metadata']['out_of_domain_policy'])
+        bad=copy.deepcopy(sidecar);bad['tables']['H2O'][0][1]=-1
+        with self.assertRaises(ValueError): records.validate_v2_low_temp_transport(bad)
+        bad=copy.deepcopy(sidecar);del bad['tables']['C3H8']
+        with self.assertRaises(ValueError): records.validate_v2_low_temp_transport(bad)
+        bad=copy.deepcopy(sidecar);bad['cantera_gri30_yaml_sha256']='0'*64
+        with self.assertRaises(ValueError): records.validate_v2_low_temp_transport(bad)
+        bad=copy.deepcopy(sidecar);bad['tables']['H2O'][0][0]=275.
+        with self.assertRaises(ValueError): records.validate_v2_low_temp_transport(bad)
+        with self.assertRaises(ValueError): records.validate_v2_low_temp_transport([])
+
+    def test_invalid_thermo_input_refuses(self):
+        raw=next(s for s in self.snapshot['nasa_cea']['thermochemistry'] if s['name']=='H2O')
+        bad=copy.deepcopy(raw);bad['segments'][1]['temperature_min_K']+=1
+        with self.assertRaises(ValueError): records.clipped_thermo_species_v2(bad,250.,5000.,300.)
+        bad=copy.deepcopy(raw);bad['molecular_weight_kg_per_kmol']=0.
+        with self.assertRaises(ValueError): records.clipped_thermo_species_v2(bad,250.,5000.,300.)
+        with self.assertRaises(ValueError): records.clipped_thermo_species_v2(raw,250.,5000.,100.)
+
+    def test_generation_requires_sidecar_or_explicit_thermo_only(self):
+        args=(PULLS/'fire_sim_open_sources_v1.json',DATA/'fire_fuel_methane_v1.draft.json','methane')
+        with self.assertRaisesRegex(ValueError,'sidecar'):
+            records.generate_v2(*args)
+        generated=records.generate_v2(*args,thermo_only=True)
+        self.assertIn('kFireSimMethanePhysicalV2',generated)
+        self.assertIn('kFireSimGasMethaneV2',generated)
+        self.assertIn('kFireSimAerosolMethaneV2',generated)
+        self.assertNotIn('kFireSimTransportMethaneV2',generated)
+        self.assertEqual(generated,records.generate_v2(*args,thermo_only=True))
+
+    def test_committed_v2_records_match(self):
+        for fuel in self.constants:
+            source=None if fuel=='methane' else PULLS/f'fire_sim_{fuel}_source_v1.json'
+            generated=records.generate_v2(PULLS/'fire_sim_open_sources_v1.json',DATA/f'fire_fuel_{fuel}_v1.draft.json',fuel,source,thermo_only=True)
+            path=ROOT/'src/Library/Utilities'/f'FireSimulation{fuel.capitalize()}V2RecordData.inc'
+            self.assertEqual(path.read_bytes(),generated.encode())
+
+    def test_cli_missing_sidecar_and_stale_check_fail(self):
+        with tempfile.TemporaryDirectory(prefix='phase3-record-test-',dir=ROOT.parent) as directory:
+            output=Path(directory)/'record.inc'
+            cmd=[sys.executable,str(ROOT/'tools/generate_fire_simulation_records.py'),'--v2',
+                 '--methane-constants',str(DATA/'fire_fuel_methane_v1.draft.json'),
+                 str(PULLS/'fire_sim_open_sources_v1.json'),str(output)]
+            missing=subprocess.run(cmd,capture_output=True,text=True)
+            self.assertNotEqual(0,missing.returncode)
+            self.assertIn('sidecar',missing.stderr)
+            self.assertFalse(output.exists())
+            output.write_text('// stale fixture')
+            stale=subprocess.run(cmd[:3]+['--v2-thermo-only','--check']+cmd[3:],capture_output=True,text=True)
+            self.assertNotEqual(0,stale.returncode)
+            self.assertIn('is stale',stale.stderr)
 
 if __name__ == '__main__':
     unittest.main()
