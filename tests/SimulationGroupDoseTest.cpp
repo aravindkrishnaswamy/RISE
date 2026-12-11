@@ -105,6 +105,21 @@ void CanonicalBricks() {
  auto dense=x.channels[0].blocks[0];dense.constant=false;dense.active={255,3};dense.values.assign(10,F32(3));y.channels[0].blocks={dense};
  Check(EncodeGrid(x,Budget,xb,e)&&EncodeGrid(y,Budget,yb,e)&&CanonicalizeSparseGridPair(xb,yb,ca,cb,e)&&*ca==*cb,"active constant and dense representations agree",e);
 }
+void SpeciesRouter() {
+ std::string e;Check(RegisterBuiltinPortAdapters(e),"register species router factory",e);
+ PortDeclaration offered;offered.name="sources";offered.quantity="continuum_sources";offered.units="SI";offered.codec="grid.v1";offered.offers=true;
+ offered.channels={{"momentum","momentum","1",1,true},{"optical","state","1",1,false},{"rate","rate","1",1,true}};
+ auto accepted=offered;accepted.offers=false;PortAdapterContext context;context.offer=&offered;context.accept=&accepted;
+ const auto params=V::MapValue({{"source_species",V::String("C3H8")},{"target_species",V::String("C3H8")}});
+ auto router=CreatePortAdapter("species_source_router",params,context,e);Check(router && router->Fidelity()=="predictive","identical vapor species route can qualify",e);
+ if(router) {auto raw=Grid(0.125,7,e);std::shared_ptr<const Bytes> converted;Check(raw&&router->Convert(offered,accepted,*raw,{},converted,e)&&converted&&*converted==*raw,"exact-species router preserves every payload byte",e);}
+ auto surrogate=CreatePortAdapter("species_source_router",V::MapValue({{"source_species",V::String("C7H16")},{"target_species",V::String("C3H8")}}),context,e);
+ Check(!surrogate&&e.find("surrogate")!=std::string::npos,"surrogate routing refuses until target enthalpy mapping exists",e);
+ Check(!CreatePortAdapter("species_source_router",V::MapValue({}),context,e),"missing species identity refuses");
+ accepted.channels.back().units="kg/s";Check(!CreatePortAdapter("species_source_router",params,context,e),"species identity cannot hide incompatible units");
+ double scale=0;Check(UnitFactor("g/(m3*s)","kg/(m3*s)",scale)&&scale==0.001,"source mass-rate units convert explicitly");
+}
+
 void VetoRollback() {
  SimulationGroup g;std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25);
@@ -119,7 +134,7 @@ void VetoRollback() {
 
 }
 int main(){
- CanonicalBricks();VetoRollback();
+ CanonicalBricks();VetoRollback();SpeciesRouter();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
  std::string e;auto steady=Make(32,0.25,true,false,true);Check(steady.group->StepMacro(e)&&steady.group->StepMacro(e),"steady implicit steps",e);Check(steady.group->LastStep().iterations==1,"implicit steady state converges in one warm-start pass");

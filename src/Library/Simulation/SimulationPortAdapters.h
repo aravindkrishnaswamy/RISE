@@ -40,6 +40,7 @@
 
 namespace RISE { namespace Simulation {
 
+constexpr const char* SpeciesSourceRouterAdapterId = "species_source_router";
 constexpr const char* UnitScaleAdapterId = "unit_scale";
 constexpr const char* FieldRelabelAdapterId = "field_relabel";
 constexpr const char* RigidSurfaceAdapterId = "rigid_surface";

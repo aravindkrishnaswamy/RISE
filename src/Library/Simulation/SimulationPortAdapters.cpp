@@ -129,7 +129,18 @@ const UnitRow Units[] = {
 	{"pressure", "Pa", 1}, {"pressure", "kPa", 1e3}, {"pressure", "MPa", 1e6}, {"pressure", "bar", 1e5},
 	{"temperature", "K", 1},
 	{"angular velocity", "rad/s", 1},
-	{"dimensionless", "1", 1}};
+	{"dimensionless", "1", 1},
+ {"molar_mass", "kg/kmol", 1}, {"molar_mass", "g/mol", 1},
+ {"specific_heat", "J/(kg*K)", 1}, {"specific_heat", "kJ/(kg*K)", 1000},
+ {"conductivity", "W/(m*K)", 1}, {"viscosity", "Pa*s", 1},
+ {"volumetric_mass_rate", "kg/(m3*s)", 1}, {"volumetric_mass_rate", "g/(m3*s)", 0.001},
+ {"areal_mass_rate", "kg/(m2*s)", 1}, {"areal_mass_rate", "g/(m2*s)", 0.001},
+ {"mass_rate", "kg/s", 1}, {"mass_rate", "g/s", 0.001},
+ {"power_density", "W/m3", 1}, {"power_density", "kW/m3", 1000},
+ {"power_area", "W/m2", 1}, {"power_area", "kW/m2", 1000},
+ {"power", "W", 1}, {"power", "kW", 1000},
+ {"momentum_rate_density", "kg/(m2*s2)", 1}, {"momentum_rate_density", "N/m3", 1},
+ {"inverse_length", "1/m", 1}, {"inverse_length", "1/cm", 100}};
 }
 
 // Computes multiplicative scale factor between compatible units of the same physical quantity.
@@ -942,6 +953,44 @@ bool RecordBodyNames(const CacheDescription* d, std::vector<std::string>& names)
 	return true;
 }
 
+// Exact species identity is a qualification gate, not a thermochemistry model.
+// Surrogate routing must first supply target-anchored sensible enthalpies.
+class SpeciesSourceRouter final : public IPortAdapter {
+public:
+ explicit SpeciesSourceRouter(V parameters):parameters_(std::move(parameters)) {}
+ bool Handles(const PortDeclaration& offer,const PortDeclaration& accept) const override {
+  std::string error;return offer.codec=="grid.v1" && PortsCompatible(offer,accept,error);
+ }
+ bool Convert(const PortDeclaration& offer,const PortDeclaration& accept,const Bytes& offered,
+  const StaticPayloadResolver&,std::shared_ptr<const Bytes>& accepted,std::string& error) const override {
+  if(!Handles(offer,accept))return Fail(error,"species_source_router: incompatible port declarations");
+  GridFrame grid;if(!DecodeGrid(offered,CodecBudget,grid,error))return false;
+  if(grid.channels.size()!=accept.channels.size())return Fail(error,"species_source_router: channel count differs from declaration");
+  for(const auto& c:grid.channels) {
+   const auto channel=std::find_if(accept.channels.begin(),accept.channels.end(),[&](const PortChannel& p){return p.name==c.name;});
+   if(channel==accept.channels.end()||channel->units!=c.units||channel->components!=c.components)
+    return Fail(error,"species_source_router: payload channel differs from declaration");
+  }
+  accepted=std::make_shared<const Bytes>(offered);return true;
+ }
+ std::string Identity() const override {return PortAdapterIdentity(SpeciesSourceRouterAdapterId,"1",parameters_);}
+ std::string Fidelity() const override {return "predictive";}
+ std::string Scope() const override {return "byte-identical source transfer between explicitly identical vapor species; no surrogate thermochemistry";}
+private:
+ V parameters_;
+};
+std::shared_ptr<const IPortAdapter> MakeSpeciesSourceRouter(const V& parameters,const PortAdapterContext& context,std::string& error)
+{
+ Params p(parameters,SpeciesSourceRouterAdapterId,error);
+ const auto source=p.Text("source_species",""),target=p.Text("target_species","");
+ if(!p.Finish())return nullptr;
+ if(source.empty()||target.empty()){error="species_source_router: explicit nonempty source_species and target_species are required";return nullptr;}
+ if(source!=target){error="species_source_router: surrogate routing requires target-anchored thermochemistry and is not available yet";return nullptr;}
+ auto router=std::make_shared<SpeciesSourceRouter>(p.Effective());
+ if(!context.offer||!context.accept||!router->Handles(*context.offer,*context.accept)){error="species_source_router: compatible source and target schemas are required";return nullptr;}
+ return router;
+}
+
 std::shared_ptr<const IPortAdapter> MakeUnitScale(const V& p, const PortAdapterContext&, std::string& error)
 {
 	Params r(p, "unit_scale", error);
@@ -1246,14 +1295,15 @@ std::vector<std::string> RegisteredPortAdapterFactories()
 	return ids;
 }
 
-// Idempotently registers all 6 built-in factories plus automatic unit_scale/field_relabel instances.
+// Idempotently registers the built-in factories plus automatic unit_scale/field_relabel instances.
 bool RegisterBuiltinPortAdapters(std::string& error)
 {
 	static std::mutex once;
 	static bool done = false;
 	std::lock_guard<std::mutex> hold(once);
 	if (done) return true;
-	if (!RegisterPortAdapterFactory(UnitScaleAdapterId, MakeUnitScale, error) ||
+	if (!RegisterPortAdapterFactory(SpeciesSourceRouterAdapterId, MakeSpeciesSourceRouter, error) ||
+     !RegisterPortAdapterFactory(UnitScaleAdapterId, MakeUnitScale, error) ||
 		!RegisterPortAdapterFactory(FieldRelabelAdapterId, MakeRelabel, error) ||
 		!RegisterPortAdapterFactory(RigidSurfaceAdapterId, MakeRigidSurface, error) ||
 		!RegisterPortAdapterFactory(AerodynamicDragAdapterId, MakeDrag, error) ||
