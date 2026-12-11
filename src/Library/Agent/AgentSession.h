@@ -5480,6 +5480,10 @@ namespace RISE
 				bool        bboxValid = false;
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
+				//! Doc 93 P2: the element's root object, set only for an element
+				//! described in the call itself (no plan filed) -- there it, not
+				//! place_element, is how the caller places the element.
+				std::string rootObject;
 				std::string message;
 			};
 
@@ -6509,6 +6513,109 @@ namespace RISE
 			//! Blocking: one provider round trip, at most ONE repair retry,
 			//! plus TWO small internal identity passes (before and after).
 			AgentFrameSceneResult FrameScene( const std::string& notes = std::string() );
+
+			//----------------------------------------------------------------
+			// DOC 93 P2 (2026-12-10): THE COMPLETION HAND-OFF.
+			//
+			// An external harness has no host AgentTextCompleter, and RISE never
+			// spends the user's provider key for one.  Instead each of the five
+			// clean-room verbs can PAUSE at the completion: it returns the exact
+			// prompt the in-app path would send, plus a ticket, and the same verb
+			// resumes when the harness sends its own answer back.
+			//
+			// ONE IMPLEMENTATION, TWO DRIVERS.  Each verb is a pass: Begin_
+			// (checks, measurements, first prompt), Answer_ (extract, judge,
+			// insert; maybe ask again) and Finish_ (measure, report).  The in-app
+			// verb runs the three in a loop around mTextCompleter.complete(); the
+			// hand-off runs the same three across calls.
+			//
+			// A STATE MACHINE, NOT A REPLAY.  Replaying the pre-mutation steps
+			// would re-run the identity / tone renders on every call and re-ask
+			// the zero-area-light confirmation (which records state), and it
+			// cannot cover the repair step at all, because by then chunks have
+			// landed.  So the pass object is kept, in this session, between calls.
+			// Nothing is blocked, no thread is started and no lock is held while
+			// the harness thinks.
+			//
+			// THE CALL CAPS DO NOT APPLY (kLightSceneMaxPerSession and its
+			// siblings bound billed provider calls; here the harness pays).  What
+			// is bounded is the state: kHandoffMaxTickets passes, each answer at
+			// most kHandoffMaxCompletionBytes.
+			//----------------------------------------------------------------
+
+			//! Outstanding tickets kept per session; issuing one more drops the oldest.
+			static constexpr std::size_t kHandoffMaxTickets = 4;
+			//! The largest completion a hand-off accepts.
+			static constexpr std::size_t kHandoffMaxCompletionBytes = 256 * 1024;
+			//! The largest prompt a ticket may hold.  The five first prompts are
+			//! far below it; only a repair prompt (which quotes the rejections) can
+			//! reach it, and then no repair step is offered and the result says so.
+			static constexpr std::size_t kHandoffMaxPromptBytes = 1024 * 1024;
+
+			//! One call of a clean-room verb in hand-off form.  `ticket` empty
+			//! starts a pass; a ticket without a completion re-reads its prompt; a
+			//! ticket with one resumes the pass.
+			struct AgentHandoffCall
+			{
+				std::string ticket;
+				bool        hasCompletion = false;
+				std::string completion;
+				//! The call's other arguments (name -> canonical JSON).  Recorded
+				//! on the ticket; a later call may omit them, but one that repeats
+				//! an argument must repeat its value.
+				std::vector<std::pair<std::string, std::string> > boundArgs;
+			};
+
+			struct AgentHandoffOutcome
+			{
+				enum class Kind
+				{
+					Result,            //!< finished: the verb's result struct is final
+					NeedsCompletion,   //!< `ticket` / `step` / `prompt` ask for one
+					Refused            //!< nothing ran and nothing changed
+				};
+				Kind        kind = Kind::Refused;
+				//! NeedsCompletion only: the verb's result struct was filled too --
+				//! the optional repair step, where something already landed or was
+				//! rejected and the caller may stop here.
+				bool        hasInterimResult = false;
+				std::string ticket;
+				std::string step;       //!< "sources" | "build" | "repair"
+				std::string prompt;
+				//! Refused only: "unknown_ticket" | "ticket_used" | "ticket_expired" |
+				//! "wrong_verb" | "arguments_changed" | "head_moved" |
+				//! "completion_empty" | "completion_too_large" | "busy"
+				std::string refusal;
+				std::string message;
+				RISE::Cst::CstHeadVersion headVersion;
+			};
+
+			//! The five verbs in hand-off form.  `out` is valid when the outcome's
+			//! kind is Result or hasInterimResult is set.
+			//! `direct` (build_element only): the element described in the call
+			//! itself, used when NO build plan has been filed; with a plan filed the
+			//! plan's entry is used, exactly as in-app, and `direct` is ignored.
+			AgentHandoffOutcome BuildElementHandoff( const AgentHandoffCall& call, const std::string& element,
+			                                         double height, const std::string& notes,
+			                                         const AgentBuildPlanEntry* direct,
+			                                         AgentBuildElementResult& out );
+			AgentHandoffOutcome LightSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentLightSceneResult& out );
+			AgentHandoffOutcome PopulateSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                          AgentPopulateSceneResult& out );
+			AgentHandoffOutcome EnvironmentSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                             AgentEnvironmentSceneResult& out );
+			AgentHandoffOutcome FrameSceneHandoff( const AgentHandoffCall& call, const std::string& notes,
+			                                       AgentFrameSceneResult& out );
+
+			//! Forget every outstanding ticket.  Closing the session, new_scene and a
+			//! revoke destroy the session and so its tickets; re-arming the output
+			//! paths in place (ArmOutputPathContainment) calls this.
+			void DropHandoffTickets();
+			std::size_t HandoffTicketCount() const { return mHandoffTickets.size(); }
+			//! Test seam: runs after a hand-off answer passed its ticket checks and
+			//! before it is applied -- the window a co-editor's commit can fall in.
+			void ForTest_SetBeforeHandoffCommit( std::function<void()> hook ) { mBeforeHandoffCommitHook = std::move( hook ); }
 
 			//! The balanced-brace CHUNK EXTRACTOR (design sec 2.2), exposed
 			//! static so a test can drive it on hostile input without a
@@ -11384,6 +11491,76 @@ namespace RISE
 			                                   double height,
 			                                   const std::string& notes,
 			                                   const std::string& rejectionText ) const;
+
+			//----------------------------------------------------------------
+			// Doc 93 P2: the resumable form of the five clean-room verbs (see the
+			// public block above AgentHandoffCall).  The structs are defined in
+			// the .cpp, beside the verbs.
+			//----------------------------------------------------------------
+			struct CleanRoomPass_;
+			struct BuildElementPass_;
+			struct LightScenePass_;
+			struct PopulateScenePass_;
+			struct EnvironmentScenePass_;
+			struct FrameScenePass_;
+			struct HandoffTicket_;
+
+			//! Begin_: the do-nothing checks, the BEFORE measurements and the first
+			//! prompt.  False = no completion is wanted and the pass's `out` is final.
+			//! Answer_: judge and insert one answer.  True = another completion is
+			//! wanted (`step` / `prompt` name it).
+			//! Finish_: measure and write the report into `out`.
+			bool Begin_( BuildElementPass_& p );
+			bool Answer_( BuildElementPass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( BuildElementPass_& p );
+			bool Begin_( LightScenePass_& p );
+			bool Answer_( LightScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( LightScenePass_& p );
+			bool Begin_( PopulateScenePass_& p );
+			bool Answer_( PopulateScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( PopulateScenePass_& p );
+			bool Begin_( EnvironmentScenePass_& p );
+			bool Answer_( EnvironmentScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( EnvironmentScenePass_& p );
+			bool Begin_( FrameScenePass_& p );
+			bool Answer_( FrameScenePass_& p, const AgentTextCompletionOutcome& comp );
+			void Finish_( FrameScenePass_& p );
+
+			//! The in-app driver: Begin_, then complete()/Answer_ until no more is
+			//! wanted, then Finish_.
+			template <class PassT> void RunWithCompleter_( PassT& p );
+			//! The hand-off driver: one leg of the same loop per call.  Fills `out`
+			//! from the pass when the outcome carries a result.
+			template <class PassT, class ResultT>
+			AgentHandoffOutcome RunHandoff_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<PassT>& fresh, ResultT& out );
+
+			//! Outstanding hand-offs, oldest first, and the last few retired ids
+			//! with the reason (so a reused ticket is told why, not just "unknown").
+			std::vector<std::shared_ptr<HandoffTicket_> > mHandoffTickets;
+			std::vector<std::pair<std::string, std::string> > mRetiredHandoffs;
+			std::function<void()> mBeforeHandoffCommitHook;   //!< ForTest_SetBeforeHandoffCommit
+			std::string IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
+			                                 const std::shared_ptr<CleanRoomPass_>& pass,
+			                                 const RISE::Cst::CstHeadVersion& head );
+			void RetireHandoffTicket_( std::string id, const char* reason );   // by value: `id` may be the retired ticket's own
+
+			//! Run `body`, a pure READ of the live managers / retained Document.  A
+			//! hand-off pass runs on the endpoint's serve thread while the window's
+			//! main thread may re-derive the scene, so with a controller it runs
+			//! parked (doc 92 S9's endpoint-thread read audit); false = the park was
+			//! refused (an edit is open) and `body` did not run.  Outside a hand-off
+			//! -- every in-app call -- it just runs `body`.
+			bool ReadLiveScene_( const std::function<void()>& body );
+			bool mParkLiveReads = false;
+
+			//! build_element with no plan filed: run the pass as if a one-element
+			//! plan holding the caller's description were filed and active, so the
+			//! prompt, the element root, the attribution and the bounding box all
+			//! come from the plan-based code.  The plan exists only inside the
+			//! scope; its attribution is carried on the pass between calls.
+			struct DirectElementScope_;
+			bool mDirectElementBuild = false;
 
 			//! S2: the element's realised WORLD bounding box -- the union over
 			//! the standard_objects attributed to it that the scene's object

@@ -117,6 +117,7 @@
 #include <iterator> // Facet 5 slice S1: istreambuf_iterator for whole-file reads
 #include <limits>
 #include <filesystem>   // Doc 92 S7: the project root is the loaded scene's directory
+#include <random>   // Doc 93 P2: unguessable hand-off ticket ids
 #include <set>      // 88 step 2: collapse_to_instances' member-name / member-item sets
 #include <mutex>    // F5 S3: std::once_flag for AllChunkKeywords' one-time cache (also already relied on by AgentSession.h's mAsyncCacheMutex)
 #include <unordered_set>  // Toolkit slice 3a fix-round P2-1: objectmap palette byte-uniqueness set
@@ -3510,6 +3511,7 @@ namespace RISE
 			const std::filesystem::path cwd = std::filesystem::current_path( ec );
 			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
 			mOutputPathContext = ctx;
+			DropHandoffTickets();   // doc 93 P2: a new root is a new footing for every pending answer
 			OutputPathKeyCounts baseline;
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
@@ -25637,18 +25639,475 @@ namespace RISE
 			}
 		}
 
+		//----------------------------------------------------------------------
+		// Doc 93 P2 (2026-12-10): THE CLEAN-ROOM PASS, in resumable form.  See
+		// AgentSession.h's block above AgentHandoffCall for the contract.  Every
+		// field a pass carries from one completion to the next lives here; the
+		// five verbs' Begin_ / Answer_ / Finish_ are below and beside their
+		// prompt composers.
+		//----------------------------------------------------------------------
+		struct AgentSession::CleanRoomPass_
+		{
+			std::string notes;                  //!< the caller's, as given
+			std::string useNotes;               //!< length-capped, what the prompts carry
+			bool        notesTruncated = false;
+			bool        handoff = false;        //!< driven by RunHandoff_, not by a completer
+			//! Hand-off only: a live read could not park (an edit is open in the
+			//! window).  Set before anything is inserted; the caller may retry.
+			bool        busy = false;
+			std::string step;                   //!< the completion wanted: "sources" | "build" | "repair"
+			std::string prompt;
+			std::string answeredBy;             //!< "<provider>/<model>", as the reports name it
+			std::string giveUpNotice;           //!< a phase gate's give-up, folded into the final message
+			std::string inventoryText;
+			std::vector<std::string> landedNames;
+			std::vector<std::string> landedKinds;
+			std::vector<std::string> rejectionLines;   //!< what the ONE repair retry is told
+			std::string providerFailure;
+			std::vector<std::string> unquotedNames;
+			std::string lastCompletionText;
+			virtual ~CleanRoomPass_() {}
+
+			//! The rejection text the ONE repair retry is given: the attempt's own
+			//! rejection lines, verbatim.
+			std::string RejectionText() const
+			{
+				std::string t;
+				if( !providerFailure.empty() )
+					t += "- the previous attempt did not complete: " + providerFailure + "\n";
+				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
+					t += "- " + rejectionLines[i] + "\n";
+				return t;
+			}
+			//! Append the phase gates' give-up notice, as every gated verb does.
+			void FoldGiveUp( std::string& message ) const { BuildPlanGiveUpFold_ fold{ message, giveUpNotice }; }
+			//! Carry what an INTERIM report did to the scene back to the pass the
+			//! repair step resumes (environment_scene's dome binding).
+			void AdoptInterim( const CleanRoomPass_& ) {}
+		};
+
+		struct AgentSession::BuildElementPass_ : AgentSession::CleanRoomPass_
+		{
+			std::string element;
+			double      height = 0.0;
+			bool        direct = false;         //!< no plan filed: `directEntry` describes the element
+			AgentBuildPlanEntry            directEntry;
+			std::vector<ChunkAttribution_> directAttribution;   //!< between calls; see DirectElementScope_
+			AgentBuildElementResult out;
+		};
+
+		struct AgentSession::LightScenePass_ : AgentSession::CleanRoomPass_
+		{
+			AgentLightSceneResult out;
+		};
+
+		struct AgentSession::PopulateScenePass_ : AgentSession::CleanRoomPass_
+		{
+			std::vector<PopulationStock_> stock;
+			std::string example;
+			//! Exact objects accepted for insertion across the whole call (both attempts).
+			long long   callObjectTotal = 0;
+			AgentPopulateSceneResult out;
+		};
+
+		struct AgentSession::EnvironmentScenePass_ : AgentSession::CleanRoomPass_
+		{
+			bool hosekPresent = false;
+			//! The dome an interim report already bound ("" = none), and its patch
+			//! results: the final report does not write the same binding twice.
+			std::string boundDome;
+			std::vector<AgentPatchResult> boundPatches;
+			AgentEnvironmentSceneResult out;
+			void AdoptInterim( const EnvironmentScenePass_& interim )
+			{
+				if( !interim.out.bindingApplied ) return;
+				boundDome    = interim.out.boundPainter;
+				boundPatches = interim.out.patchResults;
+			}
+		};
+
+		struct AgentSession::FrameScenePass_ : AgentSession::CleanRoomPass_
+		{
+			unsigned int fw = 0, fh = 0;
+			std::map<std::string, bool> onScreenBefore;
+			std::string activeCameraName;
+			std::string cameraTextBefore;
+			bool        applied = false;
+			AgentFrameSceneResult out;
+		};
+
+		struct AgentSession::HandoffTicket_
+		{
+			std::string id;
+			std::string verb;
+			std::vector<std::pair<std::string, std::string> > boundArgs;
+			RISE::Cst::CstHeadVersion head;
+			std::shared_ptr<CleanRoomPass_> pass;
+		};
+
+		struct AgentSession::DirectElementScope_
+		{
+			DirectElementScope_( AgentSession& s, BuildElementPass_& p )
+			: mS( s ), mP( p )
+			, mPhase( s.mBuildPhase ), mActive( s.mActiveElement )
+			, mProtocol( s.mBuildProtocolEnabled ), mGate( s.mBuildPlanGateEnabled )
+			{
+				if( !mP.direct ) return;
+				mPlan.assign( 1, mP.directEntry );
+				mS.mBuildPlan.swap( mPlan );
+				mS.mChunkAttribution.swap( mP.directAttribution );
+				mS.mBuildPhase           = AgentBuildPhase::Pieces;
+				mS.mActiveElement        = 0;
+				mS.mBuildProtocolEnabled = true;
+				mS.mBuildPlanGateEnabled = true;
+				mS.mDirectElementBuild   = true;
+			}
+			~DirectElementScope_()
+			{
+				if( !mP.direct ) return;
+				mS.mBuildPlan.swap( mPlan );
+				mS.mChunkAttribution.swap( mP.directAttribution );
+				mS.mBuildPhase           = mPhase;
+				mS.mActiveElement        = mActive;
+				mS.mBuildProtocolEnabled = mProtocol;
+				mS.mBuildPlanGateEnabled = mGate;
+				mS.mDirectElementBuild   = false;
+			}
+		private:
+			DirectElementScope_( const DirectElementScope_& );
+			DirectElementScope_& operator=( const DirectElementScope_& );
+			AgentSession&      mS;
+			BuildElementPass_& mP;
+			std::vector<AgentBuildPlanEntry> mPlan;
+			AgentBuildPhase    mPhase;
+			std::size_t        mActive;
+			bool               mProtocol, mGate;
+		};
+
+		bool AgentSession::ReadLiveScene_( const std::function<void()>& body )
+		{
+			if( !mParkLiveReads || !mController ) { body(); return true; }
+			std::string ignored;
+			return RunInventoryParked_( body, ignored );
+		}
+
+		template <class PassT>
+		void AgentSession::RunWithCompleter_( PassT& p )
+		{
+			p.answeredBy = mTextCompleter.providerName + "/" + mTextCompleter.modelId;
+			if( Begin_( p ) ) {
+				while( Answer_( p, mTextCompleter.complete( p.prompt ) ) ) {}
+				Finish_( p );
+			}
+			// The phase gates' give-up notice reaches the caller whichever way the
+			// pass ended.
+			p.FoldGiveUp( p.out.message );
+		}
+
+		namespace
+		{
+			//! Doc 93 P2: pins a hand-off answer's FIRST commit to the head its
+			//! ticket was issued for.  RunHandoff_ compares the versions before it
+			//! starts, but a co-editor can commit between that look and this
+			//! session's first commit; the Job asks this veto at the commit point,
+			//! under the lock that serialises commits.  Later commits of the same
+			//! answer follow this session's own edits and are not pinned.
+			class HandoffHeadPin_ : public ICstCommitVeto
+			{
+			public:
+				HandoffHeadPin_( const IJobPriv* job, const RISE::Cst::CstHeadVersion& head )
+				: mJob( job ), mHead( head ) {}
+				std::string VetoCstCommit( const RISE::Cst::Document&, const RISE::Cst::Document& ) const override
+				{
+					if( mPassed ) return std::string();
+					if( !mJob || mJob->GetCstHeadVersion() == mHead ) { mPassed = true; return std::string(); }
+					mFired = true;
+					return "the document changed while this answer was being applied";
+				}
+				bool Fired() const { return mFired; }
+			private:
+				const IJobPriv*           mJob;
+				RISE::Cst::CstHeadVersion mHead;
+				mutable bool              mPassed = false;
+				mutable bool              mFired  = false;
+			};
+
+			//! 128 random bits as hex: a ticket id no other session can guess.
+			std::string MintHandoffTicketId_()
+			{
+				std::random_device rd;
+				std::string id = "ho_";
+				for( int i = 0; i < 4; ++i ) {
+					char b[12];
+					std::snprintf( b, sizeof( b ), "%08x", static_cast<unsigned int>( rd() ) );
+					id += b;
+				}
+				return id;
+			}
+		}
+
+		void AgentSession::RetireHandoffTicket_( std::string id, const char* reason )
+		{
+			for( std::size_t i = 0; i < mHandoffTickets.size(); ++i ) {
+				if( mHandoffTickets[i]->id != id ) continue;
+				mHandoffTickets.erase( mHandoffTickets.begin() + static_cast<std::ptrdiff_t>( i ) );
+				break;
+			}
+			mRetiredHandoffs.push_back( std::make_pair( id, std::string( reason ) ) );
+			if( mRetiredHandoffs.size() > 16 ) mRetiredHandoffs.erase( mRetiredHandoffs.begin() );
+		}
+
+		void AgentSession::DropHandoffTickets()
+		{
+			mHandoffTickets.clear();
+			mRetiredHandoffs.clear();
+		}
+
+		std::string AgentSession::IssueHandoffTicket_( const char* verb, const AgentHandoffCall& call,
+		                                                const std::shared_ptr<CleanRoomPass_>& pass,
+		                                                const RISE::Cst::CstHeadVersion& head )
+		{
+			while( mHandoffTickets.size() >= kHandoffMaxTickets )
+				RetireHandoffTicket_( mHandoffTickets.front()->id, "ticket_expired" );
+			std::shared_ptr<HandoffTicket_> t = std::make_shared<HandoffTicket_>();
+			t->id        = MintHandoffTicketId_();
+			t->verb      = verb;
+			t->boundArgs = call.boundArgs;
+			t->head      = head;
+			t->pass      = pass;
+			mHandoffTickets.push_back( t );
+			return t->id;
+		}
+
+		template <class PassT, class ResultT>
+		AgentSession::AgentHandoffOutcome AgentSession::RunHandoff_(
+			const char* verb, const AgentHandoffCall& call, const std::shared_ptr<PassT>& fresh, ResultT& out )
+		{
+			typedef AgentHandoffOutcome::Kind Kind;
+			struct FlagScope_
+			{
+				bool& flag;
+				explicit FlagScope_( bool& f ) : flag( f ) { flag = true; }
+				~FlagScope_() { flag = false; }
+			} liveReads( mParkLiveReads );
+
+			AgentHandoffOutcome o;
+			const std::string startAgain = std::string( "call " ) + verb + " without `ticket` to start again.";
+			const auto refuse = [&]( const char* why, const std::string& message ) {
+				o.kind        = Kind::Refused;
+				o.refusal     = why;
+				o.message     = std::string( verb ) + " refused: " + message + " Nothing was changed.";
+				o.headVersion = ReadHeadVersion();
+				return o;
+			};
+			const auto refuseBusy = [&]( const char* keep ) {
+				return refuse( "busy", std::string( "the RISE window has an edit or gesture open, so the scene "
+				                                    "could not be read; retry the same call shortly" ) + keep + "." );
+			};
+			const auto ask = [&]( const std::shared_ptr<PassT>& pass, const AgentHandoffCall& from,
+			                      const RISE::Cst::CstHeadVersion& head ) {
+				o.kind        = Kind::NeedsCompletion;
+				o.step        = pass->step;
+				o.prompt      = pass->prompt;
+				o.headVersion = head;
+				o.ticket      = IssueHandoffTicket_( verb, from, pass, head );
+			};
+
+			//------------------------------------------------------------------
+			// A FRESH START: the checks, the measurements and the first prompt.
+			// The ticket is bound to the head read BEFORE the measurements, so an
+			// edit that lands during them makes the ticket stale, never the prompt
+			// silently out of date.
+			//------------------------------------------------------------------
+			if( call.ticket.empty() ) {
+				const RISE::Cst::CstHeadVersion head = ReadHeadVersion();
+				fresh->handoff    = true;
+				fresh->answeredBy = "the calling harness's own model";
+				const bool asks = Begin_( *fresh );
+				if( fresh->busy ) return refuseBusy( "" );
+				if( !asks ) {
+					fresh->FoldGiveUp( fresh->out.message );
+					out           = fresh->out;
+					o.kind        = Kind::Result;
+					o.headVersion = ReadHeadVersion();
+					return o;
+				}
+				ask( fresh, call, head );
+				return o;
+			}
+
+			//------------------------------------------------------------------
+			// A RESUMED ONE.  Every refusal below happens before the answer is
+			// looked at.
+			//------------------------------------------------------------------
+			std::shared_ptr<HandoffTicket_> t;
+			for( std::size_t i = 0; i < mHandoffTickets.size() && !t; ++i )
+				if( mHandoffTickets[i]->id == call.ticket ) t = mHandoffTickets[i];
+			if( !t ) {
+				for( std::size_t i = 0; i < mRetiredHandoffs.size(); ++i ) {
+					if( mRetiredHandoffs[i].first != call.ticket ) continue;
+					const std::string& why = mRetiredHandoffs[i].second;
+					if( why == "ticket_used" )
+						return refuse( "ticket_used", "this ticket was already answered, and each one works once. "
+							"Use the ticket of the latest response, or " + startAgain );
+					if( why == "head_moved" )
+						return refuse( "head_moved", "the document changed after this ticket was issued, so its "
+							"prompt describes an older scene; " + startAgain );
+					return refuse( "ticket_expired", "this ticket expired: a session keeps its latest " +
+						std::to_string( kHandoffMaxTickets ) + "; " + startAgain );
+				}
+				return refuse( "unknown_ticket", "this session issued no such ticket (tickets end with the "
+					"session, with new_scene and when access is revoked); " + startAgain );
+			}
+			if( t->verb != verb )
+				return refuse( "wrong_verb", "this ticket belongs to " + t->verb + "; answer it with that verb, or " +
+					startAgain );
+			for( std::size_t i = 0; i < call.boundArgs.size(); ++i ) {
+				bool same = false;
+				for( std::size_t k = 0; k < t->boundArgs.size() && !same; ++k ) same = ( t->boundArgs[k] == call.boundArgs[i] );
+				if( !same )
+					return refuse( "arguments_changed", "`" + call.boundArgs[i].first + "` is not what this ticket was "
+						"issued for; send only `ticket` and `completion`, or " + startAgain );
+			}
+			if( ReadHeadVersion() != t->head ) {
+				RetireHandoffTicket_( t->id, "head_moved" );
+				return refuse( "head_moved", "the document changed after this ticket was issued, so its prompt "
+					"describes an older scene; " + startAgain );
+			}
+			if( !call.hasCompletion ) {   // re-read (or page through) the prompt; the ticket stays good
+				o.kind        = Kind::NeedsCompletion;
+				o.ticket      = t->id;
+				o.step        = t->pass->step;
+				o.prompt      = t->pass->prompt;
+				o.headVersion = t->head;
+				return o;
+			}
+			if( call.completion.find_first_not_of( " \t\r\n\f\v" ) == std::string::npos )
+				return refuse( "completion_empty", "`completion` is empty; answer the prompt and send the answer. "
+					"The ticket is still good." );
+			if( call.completion.size() > kHandoffMaxCompletionBytes )
+				return refuse( "completion_too_large", "`completion` is " + std::to_string( call.completion.size() ) +
+					" bytes and at most " + std::to_string( kHandoffMaxCompletionBytes ) +
+					" are accepted. The ticket is still good: send a shorter answer." );
+
+			// An open edit in the window would refuse every insert below, so ask
+			// first and leave the ticket alone.
+			if( !ReadLiveScene_( [](){} ) ) return refuseBusy( " (the ticket is still good)" );
+
+			//------------------------------------------------------------------
+			// THE ANSWER.  The ticket is spent first, so nothing below -- an
+			// exception included -- can leave it usable twice.
+			//------------------------------------------------------------------
+			const std::shared_ptr<PassT> pass = std::static_pointer_cast<PassT>( t->pass );
+			const std::shared_ptr<PassT> before = std::make_shared<PassT>( *pass );   // for a busy retry
+			const std::size_t slot = static_cast<std::size_t>(
+				std::find( mHandoffTickets.begin(), mHandoffTickets.end(), t ) - mHandoffTickets.begin() );
+			RetireHandoffTicket_( t->id, "ticket_used" );
+
+			AgentTextCompletionOutcome comp;
+			comp.ok   = true;
+			comp.text = call.completion;
+			bool more = false;
+			{
+				const HandoffHeadPin_ pin( mJob, t->head );
+				if( mBeforeHandoffCommitHook ) mBeforeHandoffCommitHook();
+				ScopedCstCommitVeto pinScope( &pin );
+				more = Answer_( *pass, comp );
+				if( pin.Fired() ) {
+					mRetiredHandoffs.back().second = "head_moved";
+					return refuse( "head_moved", "the document changed while this answer was being applied; " + startAgain );
+				}
+			}
+			if( pass->busy ) {
+				// The live reads come before the first insert, so nothing landed:
+				// the ticket goes back exactly as it was.
+				mRetiredHandoffs.pop_back();
+				t->pass = before;
+				mHandoffTickets.insert( mHandoffTickets.begin() + static_cast<std::ptrdiff_t>( slot ), t );
+				return refuseBusy( " (the ticket is still good)" );
+			}
+
+			AgentHandoffCall bound;
+			bound.boundArgs = t->boundArgs;
+			if( more && pass->step != "repair" ) {   // nothing has been inserted yet
+				ask( pass, bound, t->head );
+				return o;
+			}
+
+			if( !more ) {
+				Finish_( *pass );
+				pass->FoldGiveUp( pass->out.message );
+				out           = pass->out;
+				o.kind        = Kind::Result;
+				o.headVersion = ReadHeadVersion();
+				return o;
+			}
+
+			// THE OPTIONAL REPAIR STEP.  The caller gets the whole report of what
+			// this answer did NOW -- it may stop here and fix things itself -- and
+			// the repair prompt beside it.  The report is written on a copy, so the
+			// pass resumes where the attempt left it; the new ticket is bound to the
+			// head this answer produced.
+			{
+				const std::shared_ptr<PassT> interim = std::make_shared<PassT>( *pass );
+				Finish_( *interim );
+				interim->FoldGiveUp( interim->out.message );
+				pass->AdoptInterim( *interim );
+				out = interim->out;
+			}
+			if( pass->prompt.size() > kHandoffMaxPromptBytes ) {
+				out.message += " No repair step is offered: the rejections above are too long to send back as a "
+				               "prompt. Fix the rejected chunks with insert_chunks or propose_patch.";
+				o.kind        = Kind::Result;
+				o.headVersion = ReadHeadVersion();
+				return o;
+			}
+			ask( pass, bound, ReadHeadVersion() );
+			o.hasInterimResult = true;
+			return o;
+		}
+
 		AgentSession::AgentBuildElementResult AgentSession::BuildElement(
 			const std::string& element, double height, const std::string& notes )
 		{
-			AgentBuildElementResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			BuildElementPass_ p;
+			p.element = element;
+			p.height  = height;
+			p.notes   = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::BuildElementHandoff(
+			const AgentHandoffCall& call, const std::string& element, double height,
+			const std::string& notes, const AgentBuildPlanEntry* direct, AgentBuildElementResult& out )
+		{
+			const std::shared_ptr<BuildElementPass_> p = std::make_shared<BuildElementPass_>();
+			p->element = element;
+			p->height  = height;
+			p->notes   = notes;
+			if( direct && !mBuildPlanFiled ) {
+				p->direct              = true;
+				p->directEntry         = *direct;
+				p->directEntry.element = element;
+			}
+			return RunHandoff_( "build_element", call, p, out );
+		}
+
+		bool AgentSession::Begin_( BuildElementPass_& p )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string& element   = p.element;
+			const double       height    = p.height;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// G2 fix-round (2026-08-11): build_element's OWN give-up fold --
-			// same destructor-time appender InsertChunk/ProposePatch declare
-			// up front, bound to `out.message` so a give-up notice reaches
-			// the caller regardless of which of this function's many
-			// `return out;` statements ultimately fires, success included.
-			BuildPlanGiveUpFold_ g2Fold{ out.message, std::string() };
+			// the same appender InsertChunk/ProposePatch declare up front.  The
+			// gate writes `p.giveUpNotice` and the driver folds it into
+			// `out.message` whichever way the pass ends, success included.
 
 			//------------------------------------------------------------------
 			// THE DO-NOTHING CASES.  None is a phase refusal: each changes no
@@ -25656,18 +26115,18 @@ namespace RISE
 			//------------------------------------------------------------------
 			if( element.empty() ) {
 				out.message = "build_element: `element` must be a non-empty string. Nothing was built.";
-				return out;
+				return false;
 			}
 			if( !RISE::IsFiniteDouble( height ) || height <= 0.0 ) {
 				out.message = "build_element: `height` must be a finite number greater than 0. "
 				              "Nothing was built.";
-				return out;
+				return false;
 			}
 			if( !BuildProtocolActive_() ) {
 				out.message = "build_element did nothing: the staged build protocol is off for this "
 				              "session, so no element window is open. Author the element's chunks "
 				              "directly with insert_chunk or insert_chunks.";
-				return out;
+				return false;
 			}
 			if( mBuildPhase != AgentBuildPhase::Pieces ) {
 				out.message = std::string( "build_element did nothing: this session is in the " ) +
@@ -25678,21 +26137,21 @@ namespace RISE
 						               "active." )
 						: std::string( "reopen_element with an element name re-enters that element's "
 						               "window." ) );
-				return out;
+				return false;
 			}
 			if( mActiveElement >= mBuildPlan.size() ) {
 				out.message = "build_element did nothing: the active element index does not resolve "
 				              "against the filed build plan.";
-				return out;
+				return false;
 			}
 			const std::string active = mBuildPlan[ mActiveElement ].element;
 			if( element != active ) {
 				out.message = "build_element did nothing: \"" + element + "\" is not the active "
 					"element -- \"" + active + "\" is. reopen_element with element \"" + element +
 					"\" makes it active, if it is in the filed build plan.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -25702,7 +26161,7 @@ namespace RISE
 					"construct the element in. Nothing was built and nothing else about this session "
 					"changes -- authoring the element's chunks directly with insert_chunk or "
 					"insert_chunks is not blocked by this.";
-				return out;
+				return false;
 			}
 
 			// G2 fix-round (2026-08-11): build_element's OWN build-plan-gate
@@ -25725,72 +26184,78 @@ namespace RISE
 			// something this call special-cases: calling the shared gate
 			// unconditionally is what keeps the two paths from ever drifting
 			// apart on what "satisfied" means.
-			{
-				const std::string g2Clause = CheckBuildPlanGate_( "build_element", &g2Fold.notice );
+			// Doc 93 P2: an element described in the call itself is its own plan.
+			if( !p.direct ) {
+				const std::string g2Clause = CheckBuildPlanGate_( "build_element", &p.giveUpNotice );
 				if( !g2Clause.empty() ) {
 					out.message = g2Clause;
-					return out;
+					return false;
 				}
 				// g2Clause.empty() here means either "not armed / already
-				// resolved" OR "this call is the give-up" -- g2Fold.notice
+				// resolved" OR "this call is the give-up" -- p.giveUpNotice
 				// was written in the latter case and stays empty in the
 				// former; either way, normal build_element processing
-				// continues below and g2Fold's destructor folds any notice
-				// into out.message whichever return statement fires.
+				// continues below and the driver folds any notice into
+				// out.message whichever way the pass ends.
 			}
 
-			if( mBuildElementCalls >= kBuildElementMaxPerSession ) {
+			if( !p.handoff && mBuildElementCalls >= kBuildElementMaxPerSession ) {
 				char capBuf[224];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"build_element has already run %d builder completions this session -- the "
 					"per-session cap. Nothing was built; the document is unchanged.",
 					kBuildElementMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mBuildElementCalls;
+			if( !p.handoff ) ++mBuildElementCalls;   // the cap bounds billed provider calls
 
 			out.element = element;
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kBuildElementMaxNotes ) {
-				useNotes.resize( kBuildElementMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kBuildElementMaxNotes ) {
+				p.useNotes.resize( kBuildElementMaxNotes );
+				p.notesTruncated = true;
 			}
 
-			const std::string basePrompt = ComposeBuilderPrompt_( element, height, useNotes,
-			                                                      std::string() );
-			const std::string prefix = ElementChunkNamePrefix( element );
+			p.step   = "build";
+			p.prompt = ComposeBuilderPrompt_( element, height, p.useNotes, std::string() );
+			return true;
+		}
+
+		bool AgentSession::Answer_( BuildElementPass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string prefix = ElementChunkNamePrefix( p.element );
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, prefix-check, insert.
 			// Everything the attempt learned rides back in `attemptRejections`,
 			// which is also the exact text the repair retry is given.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
+			std::vector<std::string>& landedNames     = p.landedNames;
+			std::vector<std::string>& rejectionLines  = p.rejectionLines;
+			std::string&              providerFailure = p.providerFailure;
 			// Fix 1 (2026-08-11, live-run defect): chunk names the builder
 			// quoted (`name "foo"` instead of `name foo` -- this scene
 			// language has no quoted-string syntax, so the quotes come back
 			// as literal characters in the extracted name) but that are
 			// otherwise fine, across both attempts.  Disclosed to the caller
 			// as a statement of what this harness did, never as advice.
-			std::vector<std::string> unquotedNames;
+			std::vector<std::string>& unquotedNames   = p.unquotedNames;
 			// Fix 3: the most recent completion's raw text, kept so a
 			// TOTAL rejection (every chunk the builder wrote was refused)
 			// can show an excerpt of what it actually returned -- today
 			// that text is retained nowhere once extraction/validation
 			// finishes, so a total rejection is undiagnosable after the
 			// fact.
-			std::string lastCompletionText;
+			std::string& lastCompletionText           = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -25939,29 +26404,40 @@ namespace RISE
 				for( std::size_t k = rejectedFrom; k < out.rejected.size(); ++k ) out.rejected[k].attempt = attempt;
 				while( out.landedAttempts.size() < out.landed.size() ) out.landedAttempts.push_back( attempt );
 			};
-			runAttempt( basePrompt );
-			stampAttempt( 0, 1 );
-
-			// THE ONE REPAIR RETRY.  It fires when the first attempt rejected
-			// ANYTHING -- an unbalanced chunk, a prefix violation, an insert
-			// refusal -- or when the provider itself failed.  Exactly one, then
-			// stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			// THE ONE REPAIR RETRY's answer, when that is what this is.
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				const std::size_t rejectedBefore = out.rejected.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				runAttempt( ComposeBuilderPrompt_( element, height, useNotes, rejectionText ) );
+				runAttempt();
 				stampAttempt( rejectedBefore, 2 );
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+			stampAttempt( 0, 1 );
+
+			// THE ONE REPAIR RETRY.  It is asked for when the first attempt
+			// rejected ANYTHING -- an unbalanced chunk, a prefix violation, an
+			// insert refusal -- or when the provider itself failed.  Exactly one,
+			// then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step   = "repair";
+			p.prompt = ComposeBuilderPrompt_( p.element, p.height, p.useNotes, p.RejectionText() );
+			return true;
+		}
+
+		void AgentSession::Finish_( BuildElementPass_& p )
+		{
+			DirectElementScope_ directScope( *this, p );
+			AgentBuildElementResult& out = p.out;
+			const std::string& element   = p.element;
+			const double       height    = p.height;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result: `ok`
@@ -25979,11 +26455,13 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
-			out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			if( !ReadLiveScene_( [&]() {
+				out.bboxValid = ElementWorldBounds_( element, out.bboxMin, out.bboxMax );
+			} ) ) out.bboxValid = false;
 
 			//------------------------------------------------------------------
 			// THE REPORT: facts only.  What landed, what did not and why,
@@ -25996,7 +26474,7 @@ namespace RISE
 			// the list (on a 20-chunk element the repeat was most of the
 			// message, re-sent on every later turn of the session).
 			std::string m = "build_element ran one builder completion for \"" + element + "\" on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". Chunks inserted: ";
+				p.answeredBy + ". Chunks inserted: ";
 			if( out.landed.empty() ) m += "none";
 			else m += std::to_string( out.landed.size() ) + " (named in `landed`)";
 			m += ".";
@@ -26069,17 +26547,30 @@ namespace RISE
 				m += " No object recorded against \"" + element + "\" resolves in the scene, so there "
 				     "is no bounding box to report.";
 			}
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
 					static_cast<unsigned int>( kBuildElementMaxNotes ) );
 				m += nb;
 			}
-			m += " place_element moves everything recorded against this element into the scene as one "
-			     "rigid transform.";
+			if( !p.direct ) {
+				m += " place_element moves everything recorded against this element into the scene as one "
+				     "rigid transform.";
+			}
+			else {
+				// Doc 93 P2: no plan, so no place_element -- the element root IS
+				// the handle.  Named only when an object landed, which is what
+				// mints it.
+				const std::string root = ElementRootName( element );
+				if( FindChunkAttribution_( root ) ) {
+					out.rootObject = root;
+					m += " Every object of this element is parented to \"" + root + "\", at the origin: "
+					     "set that object's position, orientation or scale with propose_patch to place the "
+					     "whole element.";
+				}
+			}
 			out.message = m;
-			return out;
 		}
 
 		AgentSession::AgentPlaceElementResult AgentSession::PlaceElement(
@@ -34802,9 +35293,27 @@ namespace RISE
 
 		AgentSession::AgentLightSceneResult AgentSession::LightScene( const std::string& notes )
 		{
-			AgentLightSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			LightScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::LightSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentLightSceneResult& out )
+		{
+			const std::shared_ptr<LightScenePass_> p = std::make_shared<LightScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "light_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( LightScenePass_& p )
+		{
+			AgentLightSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD HERE, unlike build_element -- and the absence is
 			// deliberate rather than an omission.  build_element consults
 			// CheckBuildPlanGate_ itself and therefore needs somewhere to put
@@ -34834,9 +35343,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "light_scene did nothing: no head is loaded, so there is no scene to "
 				              "light.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -34846,12 +35355,12 @@ namespace RISE
 					"lighting in. Nothing was changed and nothing else about this session changes -- "
 					"authoring light chunks directly with insert_chunk or insert_chunks is not "
 					"blocked by this.";
-				return out;
+				return false;
 			}
 			// THE CAP COUNTS CALLS, NOT COMPLETIONS -- one call is one
 			// enumeration completion plus one build completion, plus at most
 			// one repair retry.
-			if( mLightSceneCalls >= kLightSceneMaxPerSession ) {
+			if( !p.handoff && mLightSceneCalls >= kLightSceneMaxPerSession ) {
 				char capBuf[320];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"light_scene has already run %d lighting passes this session -- the per-session "
@@ -34860,9 +35369,9 @@ namespace RISE
 					"the document is unchanged.",
 					kLightSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mLightSceneCalls;
+			if( !p.handoff ) ++mLightSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave hand-authoring refused for the
 			// rest of the session -- the clean room has had its turn either
@@ -34871,11 +35380,10 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kLightSceneMaxNotes ) {
-				useNotes.resize( kLightSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kLightSceneMaxNotes ) {
+				p.useNotes.resize( kLightSceneMaxNotes );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
@@ -34888,18 +35396,19 @@ namespace RISE
 			// stays accurate for both -- there is no per-unit staleness to
 			// account for here, unlike slice 1's per-intent loop.
 			//------------------------------------------------------------------
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
 
 			//------------------------------------------------------------------
@@ -34915,9 +35424,17 @@ namespace RISE
 			// enumeration completion would double the cheapest part of the
 			// call to guess at the reason.
 			//------------------------------------------------------------------
-			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete(
-					ComposeLightSourceEnumerationPrompt_( inventoryText, useNotes ) );
+			p.step = "sources";
+			if( !ReadLiveScene_( [&]() {
+				p.prompt = ComposeLightSourceEnumerationPrompt_( p.inventoryText, p.useNotes );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( LightScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentLightSceneResult& out = p.out;
+			if( p.step == "sources" ) {
 				++out.completionsSpent;
 				if( !comp.ok || comp.text.empty() ) {
 					out.enumerationFailure = comp.error.empty()
@@ -34936,13 +35453,13 @@ namespace RISE
 						out.enumerationFailure = "the enumeration answer carried no line this harness "
 						                          "could read as a light source";
 				}
-			}
-			if( out.sources.empty() ) {
-				out.message = "light_scene did not complete: it could not enumerate this scene's "
-					"light sources -- " + out.enumerationFailure +
-					". Nothing was inserted and the document is unchanged. One completion was spent "
-					"on the enumeration and none on the build; the enumeration step has no retry.";
-				return out;
+				if( out.sources.empty() ) return false;   // Finish_ reports it
+
+				p.step = "build";
+				if( !ReadLiveScene_( [&]() {
+					p.prompt = ComposeLightingPrompt_( p.inventoryText, p.useNotes, std::string(), out.sources );
+				} ) ) { p.busy = true; return false; }
+				return true;
 			}
 
 			//------------------------------------------------------------------
@@ -34956,12 +35473,12 @@ namespace RISE
 			// to the WHOLE answer, exactly as arc 81's original single-call
 			// design worked before slice 1 split it.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;      // whole call
-			std::vector<std::string> landedKinds;      // their keywords, for the form tally
-			std::vector<std::string> rejectionLines;   // what the ONE repair retry is told
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;    // whole call
-			std::string lastCompletionText;            // whole call
+			std::vector<std::string>& landedNames        = p.landedNames;
+			std::vector<std::string>& landedKinds        = p.landedKinds;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
 			//--------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
@@ -34971,9 +35488,8 @@ namespace RISE
 			// owning element for a `<element>_` prefix to identify, and the
 			// real constraint is WHAT KIND of chunk a lighting pass may land.
 			//--------------------------------------------------------------
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -35213,25 +35729,41 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeLightingPrompt_( inventoryText, useNotes, std::string(), out.sources ) );
-
-			// THE ONE REPAIR RETRY, on build_element's exact terms: it fires
-			// when the build rejected ANYTHING or when the provider itself
-			// failed.  Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeLightingPrompt_( inventoryText, useNotes, rejectionText, out.sources ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
+			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on build_element's exact terms: it is asked
+			// for when the build rejected ANYTHING or when the provider itself
+			// failed.  Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeLightingPrompt_( p.inventoryText, p.useNotes, p.RejectionText(), out.sources );
+			} );
+		}
+
+		void AgentSession::Finish_( LightScenePass_& p )
+		{
+			AgentLightSceneResult& out = p.out;
+			const std::vector<std::string>& landedKinds        = p.landedKinds;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
+
+			if( out.sources.empty() ) {
+				out.message = "light_scene did not complete: it could not enumerate this scene's "
+					"light sources -- " + out.enumerationFailure +
+					". Nothing was inserted and the document is unchanged. One completion was spent "
+					"on the enumeration and none on the build; the enumeration step has no retry.";
+				return;
 			}
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was
@@ -35250,7 +35782,7 @@ namespace RISE
 					" It spent " + std::to_string( out.completionsSpent ) + " completions enumerating "
 					"and attempting to build " + std::to_string( out.sources.size() ) +
 					( out.sources.size() == 1 ? " light source." : " light sources." );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -35293,7 +35825,7 @@ namespace RISE
 			// characterization of the lighting, no advice, no score.
 			//------------------------------------------------------------------
 			std::string m = "light_scene enumerated this scene's light sources and then built them in "
-				"one pass on " + mTextCompleter.providerName + "/" + mTextCompleter.modelId +
+				"one pass on " + p.answeredBy +
 				". It spent " + std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) +
 				": 1 on the enumeration and " + std::to_string( out.completionsSpent - 1 ) +
@@ -35383,7 +35915,7 @@ namespace RISE
 				m += ExcerptWholeLines_( lastCompletionText, 400 );
 			}
 			m += " " + FormatLightContributions_( out );
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -35399,7 +35931,6 @@ namespace RISE
 				m += ib;
 			}
 			out.message = m;
-			return out;
 		}
 
 		void AgentSession::RecordLightSoloMeasurements( const AgentLightSceneResult& measured )
@@ -35537,7 +36068,17 @@ namespace RISE
 
 		void AgentSession::MeasureLightContributions_( AgentLightSceneResult& out )
 		{
-			const std::vector<SoloableLight_> all = CollectSoloableLights_( mJob );
+			std::vector<SoloableLight_> all;
+			unsigned int fw = 0, fh = 0;
+			ReadLiveScene_( [&]() {
+				all = CollectSoloableLights_( mJob );
+				if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
+					if( const IFilm* film = scene->GetFilm() ) {
+						fw = film->GetWidth();
+						fh = film->GetHeight();
+					}
+				}
+			} );
 			out.soloableLightCount = static_cast<int>( all.size() );
 			if( all.empty() ) return;
 
@@ -35546,13 +36087,6 @@ namespace RISE
 			// picture does, so this is a real measurement at a tiny cost.
 			unsigned int pw = kLightSceneSoloLongEdge, ph = kLightSceneSoloLongEdge;
 			{
-				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
-					}
-				}
 				if( !( fw > 0 && fh > 0 ) ) { fw = 4; fh = 3; }
 				double s = static_cast<double>( kLightSceneSoloLongEdge ) /
 					static_cast<double>( fw >= fh ? fw : fh );
@@ -36050,9 +36584,27 @@ namespace RISE
 
 		AgentSession::AgentPopulateSceneResult AgentSession::PopulateScene( const std::string& notes )
 		{
-			AgentPopulateSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			PopulateScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::PopulateSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentPopulateSceneResult& out )
+		{
+			const std::shared_ptr<PopulateScenePass_> p = std::make_shared<PopulateScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "populate_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( PopulateScenePass_& p )
+		{
+			AgentPopulateSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD, for LightScene's reason exactly: this verb
 			// consults no phase gate of its own (it is callable in every phase
 			// and with the protocol off), and no arm on the insert path fires
@@ -36066,9 +36618,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "populate_scene did nothing: no head is loaded, so there is no scene to "
 				              "populate.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -36078,7 +36630,7 @@ namespace RISE
 					"Nothing was changed and nothing else about this session changes -- authoring "
 					"standard_object chunks directly with insert_chunk or insert_chunks is not blocked "
 					"by this.";
-				return out;
+				return false;
 			}
 
 			// NO RAW MATERIAL, NO PASS.  A repeat is made out of a geometry and
@@ -36086,62 +36638,71 @@ namespace RISE
 			// naming both has nothing for this verb to work from, and sending a
 			// prompt whose vocabulary list is empty would spend real provider
 			// money to be told so.
-			const std::vector<PopulationStock_> stock = CollectPopulationStock_();
-			if( stock.empty() ) {
+			if( !ReadLiveScene_( [&]() {
+				p.stock = CollectPopulationStock_();
+				out.objectCountBefore = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			} ) ) { p.busy = true; return false; }
+			if( p.stock.empty() ) {
 				out.message = "populate_scene did nothing: this scene has no standard_object naming "
 				              "both a geometry and a material, so there is nothing for a placement to "
 				              "reference. The document is unchanged.";
-				return out;
+				return false;
 			}
 
-			if( mPopulateSceneCalls >= kPopulateSceneMaxPerSession ) {
+			if( !p.handoff && mPopulateSceneCalls >= kPopulateSceneMaxPerSession ) {
 				char capBuf[240];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"populate_scene has already run %d population completions this session -- the "
 					"per-session cap. Nothing was changed; the document is unchanged.",
 					kPopulateSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mPopulateSceneCalls;
+			if( !p.handoff ) ++mPopulateSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave the session unable to render
 			// for the rest of its life -- the clean room has had its turn
 			// either way (see mPopulateSceneRan).
 			mPopulateSceneRan = true;
 
-			out.objectCountBefore = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
-
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kPopulateSceneMaxNotes ) {
-				useNotes.resize( kPopulateSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kPopulateSceneMaxNotes ) {
+				p.useNotes.resize( kPopulateSceneMaxNotes );
+				p.notesTruncated = true;
 			}
 
 			// The arc-80 inventory, measured NOW: what makes a placement relate
 			// to real geometry.  One small identity pass, affordable because
 			// this verb runs once per scene rather than once per render.
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
 
-			std::string exampleName;
-			const std::string example = ComposePopulationExample_( stock, exampleName );
-			const std::string basePrompt = ComposePopulationPrompt_( inventoryText, stock, example,
-			                                                          useNotes, std::string() );
+			p.step = "build";
+			if( !ReadLiveScene_( [&]() {
+				std::string exampleName;
+				p.example = ComposePopulationExample_( p.stock, exampleName );
+				p.prompt  = ComposePopulationPrompt_( p.inventoryText, p.stock, p.example, p.useNotes, std::string() );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( PopulateScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentPopulateSceneResult& out = p.out;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
@@ -36149,18 +36710,17 @@ namespace RISE
 			// replaced by this verb's own: standard_object only, and only when
 			// the geometry and the material it names already exist.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			long long callObjectTotal = 0;           //!< exact objects accepted for insertion across the whole call (both attempts)
+			std::vector<std::string>& landedNames        = p.landedNames;
+			long long&                callObjectTotal    = p.callObjectTotal;
 			const long long kCloneCap = kPopulateSceneMaxCloneObjects;
 			const long long kCallCap  = kPopulateSceneMaxObjectsPerCall;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;
-			std::string lastCompletionText;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -36190,6 +36750,10 @@ namespace RISE
 					return false;
 				}
 
+				std::vector<std::string> submit;
+				std::vector<AgentPopulateSceneCreation> submitInfo;
+				// The whole pre-check reads the live managers (see ReadLiveScene_).
+				const bool checked = ReadLiveScene_( [&]() {
 				IGeometryManager* geos = mJob->GetGeometries();
 				IMaterialManager* mats = mJob->GetMaterials();
 
@@ -36252,8 +36816,6 @@ namespace RISE
 					}
 				}
 
-				std::vector<std::string> submit;
-				std::vector<AgentPopulateSceneCreation> submitInfo;
 				for( std::size_t i = 0; i < chunks.size(); ++i ) {
 					RISE::Cst::Document doc = RISE::Cst::ParseToCst( chunks[i] );
 					std::string kind, oname, gname, mname, sname, cuText, cvText, dupParam;
@@ -36571,6 +37133,8 @@ namespace RISE
 					submit.push_back( chunks[i] );
 					submitInfo.push_back( info );
 				}
+				} );
+				if( !checked ) { p.busy = true; return false; }
 				if( submit.empty() ) return false;
 
 				// ONE InsertChunks call for the whole pre-checked batch (one
@@ -36619,28 +37183,39 @@ namespace RISE
 				return landedAny;
 			};
 
-			runAttempt( basePrompt );
-
-			// THE ONE REPAIR RETRY, on LightScene's exact terms: it fires when
-			// the first attempt rejected ANYTHING or when the provider itself
-			// failed.  Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				runAttempt( ComposePopulationPrompt_( inventoryText, stock, example, useNotes,
-				                                       rejectionText ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+			if( p.busy ) return false;
 
-			out.objectCountAfter = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			// THE ONE REPAIR RETRY, on LightScene's exact terms: it is asked for
+			// when the first attempt rejected ANYTHING or when the provider itself
+			// failed.  Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposePopulationPrompt_( p.inventoryText, p.stock, p.example, p.useNotes, p.RejectionText() );
+			} );
+		}
+
+		void AgentSession::Finish_( PopulateScenePass_& p )
+		{
+			AgentPopulateSceneResult& out = p.out;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
+
+			const bool counted = ReadLiveScene_( [&]() {
+				out.objectCountAfter = static_cast<int>( CountRenderableObjects_( mJob->GetObjects() ) );
+			} );
+			if( !counted ) out.objectCountAfter = -1;   // hand-off only: not measured
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result -- `ok`
@@ -36655,7 +37230,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -36668,7 +37243,7 @@ namespace RISE
 			// measures, so the payload states it and stops.
 			//------------------------------------------------------------------
 			std::string m = "populate_scene ran one population completion on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". Objects created: ";
+				p.answeredBy + ". Objects created: ";
 			if( out.created.empty() ) m += "none";
 			else {
 				for( std::size_t i = 0; i < out.created.size(); ++i ) {
@@ -36730,9 +37305,10 @@ namespace RISE
 			}
 			m += " The scene had " + std::to_string( out.objectCountBefore ) +
 				( out.objectCountBefore == 1 ? " object" : " objects" ) + " before this call and " +
-				std::to_string( out.objectCountAfter ) +
-				( out.objectCountAfter == 1 ? " object" : " objects" ) + " after it.";
-			if( notesTruncated ) {
+				( counted ? std::to_string( out.objectCountAfter ) +
+				            ( out.objectCountAfter == 1 ? " object" : " objects" ) + " after it."
+				          : std::string( "was not counted after it (an edit was open in the window)." ) );
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -36740,7 +37316,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 		//======================================================================
@@ -36915,12 +37490,14 @@ namespace RISE
 			unsigned int pw = kEnvironmentSceneToneLongEdge, ph = kEnvironmentSceneToneLongEdge;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} );
 				if( !( fw > 0 && fh > 0 ) ) { fw = 4; fh = 3; }
 				double s = static_cast<double>( kEnvironmentSceneToneLongEdge ) /
 					static_cast<double>( fw >= fh ? fw : fh );
@@ -37135,9 +37712,27 @@ namespace RISE
 
 		AgentSession::AgentEnvironmentSceneResult AgentSession::EnvironmentScene( const std::string& notes )
 		{
-			AgentEnvironmentSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			EnvironmentScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::EnvironmentSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentEnvironmentSceneResult& out )
+		{
+			const std::shared_ptr<EnvironmentScenePass_> p = std::make_shared<EnvironmentScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "environment_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( EnvironmentScenePass_& p )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// NO GIVE-UP FOLD, for LightScene's reason exactly: this verb
 			// consults no phase gate of its own (it is callable in every phase
 			// and with the protocol off), and the one gate its chunks could
@@ -37151,9 +37746,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "environment_scene did nothing: no head is loaded, so there is no scene "
 				              "to give an environment to.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -37163,9 +37758,9 @@ namespace RISE
 					"environment in. Nothing was changed and nothing else about this session changes -- "
 					"authoring painter and medium chunks directly with insert_chunk or insert_chunks is "
 					"not blocked by this.";
-				return out;
+				return false;
 			}
-			if( mEnvironmentSceneCalls >= kEnvironmentSceneMaxPerSession ) {
+			if( !p.handoff && mEnvironmentSceneCalls >= kEnvironmentSceneMaxPerSession ) {
 				char capBuf[288];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"environment_scene has already run %d environment passes this session -- the "
@@ -37174,9 +37769,9 @@ namespace RISE
 					"unchanged.",
 					kEnvironmentSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
-			++mEnvironmentSceneCalls;
+			if( !p.handoff ) ++mEnvironmentSceneCalls;   // the cap bounds billed provider calls
 			// THE CHECKLIST ITEM LIFTS HERE, before the completion rather than
 			// after it.  A provider failure must not leave the session unable
 			// to render for the rest of its life -- the clean room has had its
@@ -37185,58 +37780,67 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kEnvironmentSceneMaxNotes ) {
-				useNotes.resize( kEnvironmentSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kEnvironmentSceneMaxNotes ) {
+				p.useNotes.resize( kEnvironmentSceneMaxNotes );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
 			// THE BEFORE MEASUREMENTS.  Two facts about the live scene and one
 			// small render, all taken BEFORE anything is inserted.
 			//------------------------------------------------------------------
-			{
+			if( !ReadLiveScene_( [&]() {
 				const IScenePriv* scene = mJob->GetScene();
 				out.radianceMapBefore  = scene && scene->GetGlobalRadianceMap() != nullptr;
 				out.globalMediumBefore = scene && scene->GetGlobalMedium() != nullptr;
-			}
+				p.hosekPresent         = DocumentCarriesHosekSkylight_();
+			} ) ) { p.busy = true; return false; }
 			out.toneBefore = MeasureFrameTone_();
-
-			const bool hosekPresent = DocumentCarriesHosekSkylight_();
 
 			// The arc-80 inventory, measured NOW.  One small identity pass,
 			// affordable because this verb runs once per scene rather than once
 			// per render.
-			std::string inventoryText;
 			{
 				unsigned int fw = 0, fh = 0;
-				if( const IScenePriv* scene = mJob->GetScene() ) {
-					if( const IFilm* film = scene->GetFilm() ) {
-						fw = film->GetWidth();
-						fh = film->GetHeight();
+				if( !ReadLiveScene_( [&]() {
+					if( const IScenePriv* scene = mJob->GetScene() ) {
+						if( const IFilm* film = scene->GetFilm() ) {
+							fw = film->GetWidth();
+							fh = film->GetHeight();
+						}
 					}
-				}
+				} ) ) { p.busy = true; return false; }
 				const AgentSceneInventoryResult inv =
 					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
-				if( inv.ok ) inventoryText = inv.text;
+				if( inv.ok ) p.inventoryText = inv.text;
 			}
+
+			p.step = "build";
+			if( !ReadLiveScene_( [&]() {
+				p.prompt = ComposeEnvironmentPrompt_( p.inventoryText, p.useNotes, std::string(), p.hosekPresent );
+			} ) ) { p.busy = true; return false; }
+			return true;
+		}
+
+		bool AgentSession::Answer_( EnvironmentScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, insert.  The
 			// shape is LightScene's runAttempt with its admissibility rule
 			// replaced by this verb's own.
 			//------------------------------------------------------------------
-			std::vector<std::string> landedNames;
-			std::vector<std::string> landedKinds;
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::vector<std::string> unquotedNames;
-			std::string lastCompletionText;
+			std::vector<std::string>& landedNames        = p.landedNames;
+			std::vector<std::string>& landedKinds        = p.landedKinds;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			std::string&              lastCompletionText = p.lastCompletionText;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -37415,27 +38019,36 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeEnvironmentPrompt_( inventoryText, useNotes, std::string(), hosekPresent ) );
-
-			// THE ONE REPAIR RETRY, on LightScene's exact terms: it fires when
-			// the pass rejected ANYTHING or when the provider itself failed.
-			// Exactly one, then stop, whatever the outcome.
-			if( !rejectionLines.empty() || !providerFailure.empty() ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				const std::size_t landedBefore = landedNames.size();
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeEnvironmentPrompt_( inventoryText, useNotes, rejectionText,
-				                                        hosekPresent ) );
+				runAttempt();
 				out.retrySucceeded = ( landedNames.size() > landedBefore );
+				return false;
 			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on LightScene's exact terms: it is asked for
+			// when the pass rejected ANYTHING or when the provider itself failed.
+			// Exactly one, then stop, whatever the outcome.
+			if( rejectionLines.empty() && providerFailure.empty() ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeEnvironmentPrompt_( p.inventoryText, p.useNotes, p.RejectionText(), p.hosekPresent );
+			} );
+		}
+
+		void AgentSession::Finish_( EnvironmentScenePass_& p )
+		{
+			AgentEnvironmentSceneResult& out = p.out;
+			const bool                      hosekPresent       = p.hosekPresent;
+			const std::vector<std::string>& landedNames        = p.landedNames;
+			const std::vector<std::string>& landedKinds        = p.landedKinds;
+			const std::string&              providerFailure    = p.providerFailure;
+			const std::vector<std::string>& unquotedNames      = p.unquotedNames;
+			const std::string&              lastCompletionText = p.lastCompletionText;
 
 			// A PURE PROVIDER FAILURE (nothing landed AND nothing was rejected,
 			// because no answer was ever parsed) is NOT an ok result -- `ok`
@@ -37449,7 +38062,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -37526,7 +38139,7 @@ namespace RISE
 			}
 			else {
 				out.boundPainter = domePainter;
-				out.rasterizerKind = mJob->GetActiveRasterizerName();
+				ReadLiveScene_( [&]() { out.rasterizerKind = mJob->GetActiveRasterizerName(); } );
 				if( out.rasterizerKind.empty() ) {
 					out.bindingReason = "the painter \"" + domePainter + "\" was not bound as the "
 						"scene's dome: this session has no active rasterizer to bind it on, so nothing "
@@ -37557,7 +38170,10 @@ namespace RISE
 						patches.push_back( sp );
 					}
 					std::vector<AgentPatchResult> results;
-					{
+					// Doc 93 P2: an interim report (the optional repair step) may have
+					// written this very binding already; it is not written twice.
+					if( domePainter == p.boundDome ) results = p.boundPatches;
+					else {
 						EnvironmentSceneEditGuard_ guard( *this );
 						results = ProposePatches( patches );
 					}
@@ -37573,9 +38189,17 @@ namespace RISE
 					}
 					// THE VERIFICATION, and it is the load-bearing half of this
 					// block.  A committed patch does NOT mean an installed dome.
-					const IScenePriv* scene = mJob->GetScene();
-					const bool live = scene && scene->GetGlobalRadianceMap() != nullptr;
-					if( allApplied && live ) {
+					bool live = false;
+					const bool readBack = ReadLiveScene_( [&]() {
+						const IScenePriv* scene = mJob->GetScene();
+						live = scene && scene->GetGlobalRadianceMap() != nullptr;
+					} );
+					if( allApplied && !readBack ) {
+						out.bindingReason = "the `" + out.rasterizerKind + "` chunk now names \"" + domePainter +
+							"\" as its `radiance_map`, but whether the live scene carries a dome was not "
+							"read back: an edit was open in the RISE window";
+					}
+					else if( allApplied && live ) {
 						out.bindingApplied = true;
 						out.bindingReason  = "the painter \"" + domePainter + "\" is bound as this "
 							"scene's environment radiance map, with the camera background on, on its "
@@ -37607,11 +38231,11 @@ namespace RISE
 			//------------------------------------------------------------------
 			// THE AFTER MEASUREMENTS, taken exactly as the before ones were.
 			//------------------------------------------------------------------
-			{
+			const bool afterRead = ReadLiveScene_( [&]() {
 				const IScenePriv* scene = mJob->GetScene();
 				out.radianceMapAfter  = scene && scene->GetGlobalRadianceMap() != nullptr;
 				out.globalMediumAfter = scene && scene->GetGlobalMedium() != nullptr;
-			}
+			} );
 			out.toneAfter = MeasureFrameTone_();
 
 			//------------------------------------------------------------------
@@ -37621,7 +38245,7 @@ namespace RISE
 			// score.
 			//------------------------------------------------------------------
 			std::string m = "environment_scene authored this scene's surround in one pass on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". It spent " +
+				p.answeredBy + ". It spent " +
 				std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) + ".";
 
@@ -37702,6 +38326,8 @@ namespace RISE
 				std::string( out.globalMediumBefore ? "had" : "had no" ) +
 				" global medium before and " +
 				std::string( out.globalMediumAfter ? "has one" : "has none" ) + " after.";
+			if( !afterRead )
+				m += " (The two AFTER facts were not read: an edit was open in the RISE window.)";
 
 			// THE HEADLINE, and it is a MEASUREMENT of the same small frame at
 			// two moments -- not a judgement of the environment, and not a
@@ -37711,7 +38337,7 @@ namespace RISE
 				". Both readings are of the same small internal render at the scene's own aspect; "
 				"neither is compared to anything.";
 
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -37719,7 +38345,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 
@@ -38036,19 +38661,36 @@ namespace RISE
 
 		AgentSession::AgentFrameSceneResult AgentSession::FrameScene( const std::string& notes )
 		{
-			AgentFrameSceneResult out;
-			out.providerName = mTextCompleter.providerName;
-			out.modelId      = mTextCompleter.modelId;
+			FrameScenePass_ p;
+			p.notes = notes;
+			RunWithCompleter_( p );
+			return p.out;
+		}
+
+		AgentSession::AgentHandoffOutcome AgentSession::FrameSceneHandoff(
+			const AgentHandoffCall& call, const std::string& notes, AgentFrameSceneResult& out )
+		{
+			const std::shared_ptr<FrameScenePass_> p = std::make_shared<FrameScenePass_>();
+			p->notes = notes;
+			return RunHandoff_( "frame_scene", call, p, out );
+		}
+
+		bool AgentSession::Begin_( FrameScenePass_& p )
+		{
+			AgentFrameSceneResult& out = p.out;
+			if( !p.handoff ) {
+				out.providerName = mTextCompleter.providerName;
+				out.modelId      = mTextCompleter.modelId;
+			}
 			// ARC 83 SLICE 6 POSTSCRIPT (2026-08-14): UNLIKE LightScene, this
 			// verb now consults ONE phase gate of its own -- the ordering arm
 			// below, which refuses frame_scene itself while populate_scene
-			// has not yet run.  BuildPlanGiveUpFold_ folds that arm's give-up
-			// notice into `out.message` no matter which of this function's
-			// returns fires, exactly like every other RefuseForPhase_ caller.
+			// has not yet run.  The driver folds that arm's give-up notice into
+			// `out.message` no matter which way the pass ends, exactly like
+			// every other RefuseForPhase_ caller.
 			// frame_scene's own edit stays exempt from the OTHER arm that can
 			// fire on it (the camera-edit arm, mInFrameSceneEdit); that
 			// exemption is unrelated to this fold.
-			BuildPlanGiveUpFold_ orderFold{ out.message, std::string() };
 
 			//------------------------------------------------------------------
 			// THE DO-NOTHING CASES.  None is a phase refusal: each changes no
@@ -38057,9 +38699,9 @@ namespace RISE
 			if( !mJob ) {
 				out.message = "frame_scene did nothing: no head is loaded, so there is no scene to "
 				              "frame.";
-				return out;
+				return false;
 			}
-			if( !BuildCapable() ) {
+			if( !p.handoff && !BuildCapable() ) {
 				out.capabilityRefusal = true;
 				const std::string who = mTextCompleter.providerName.empty()
 					? std::string( "this session's provider" )
@@ -38068,9 +38710,9 @@ namespace RISE
 					"completion through this build, so there is no fresh context to design the framing "
 					"in. Nothing was changed and nothing else about this session changes -- editing the "
 					"camera directly with propose_patch or insert_chunk is not blocked by this.";
-				return out;
+				return false;
 			}
-			if( mFrameSceneCalls >= kFrameSceneMaxPerSession ) {
+			if( !p.handoff && mFrameSceneCalls >= kFrameSceneMaxPerSession ) {
 				char capBuf[288];
 				std::snprintf( capBuf, sizeof( capBuf ),
 					"frame_scene has already run %d framing passes this session -- the per-session cap. "
@@ -38078,7 +38720,7 @@ namespace RISE
 					"ration the work. Nothing was changed; the document is unchanged.",
 					kFrameSceneMaxPerSession );
 				out.message = capBuf;
-				return out;
+				return false;
 			}
 
 			//------------------------------------------------------------------
@@ -38091,14 +38733,14 @@ namespace RISE
 			//------------------------------------------------------------------
 			{
 				const std::string clause =
-					CheckPopulateSceneBeforeFrameScene_( "frame_scene", &orderFold.notice );
+					CheckPopulateSceneBeforeFrameScene_( "frame_scene", &p.giveUpNotice );
 				if( !clause.empty() ) {
 					out.message = clause;
-					return out;
+					return false;
 				}
 			}
 
-			++mFrameSceneCalls;
+			if( !p.handoff ) ++mFrameSceneCalls;   // the cap bounds billed provider calls
 			// THE GATE LIFTS HERE, before the completion rather than after it.
 			// A provider failure must not leave hand-authored camera edits
 			// refused for the rest of the session -- the clean room has had its
@@ -38107,11 +38749,10 @@ namespace RISE
 
 			// The caller's notes, length-capped BEFORE composition and with the
 			// truncation stated rather than silent.
-			std::string useNotes = notes;
-			bool notesTruncated = false;
-			if( useNotes.size() > kFrameSceneMaxNotes ) {
-				useNotes.resize( kFrameSceneMaxNotes );
-				notesTruncated = true;
+			p.useNotes = p.notes;
+			if( p.useNotes.size() > kFrameSceneMaxNotes ) {
+				p.useNotes.resize( kFrameSceneMaxNotes );
+				p.notesTruncated = true;
 			}
 
 			//------------------------------------------------------------------
@@ -38119,27 +38760,26 @@ namespace RISE
 			// the scene has right now -- both the prompt's input and the first
 			// half of this call's own honesty check.
 			//------------------------------------------------------------------
-			unsigned int fw = 0, fh = 0;
-			if( const IScenePriv* scene = mJob->GetScene() ) {
-				if( const IFilm* film = scene->GetFilm() ) {
-					fw = film->GetWidth();
-					fh = film->GetHeight();
+			if( !ReadLiveScene_( [&]() {
+				if( const IScenePriv* scene = mJob->GetScene() ) {
+					if( const IFilm* film = scene->GetFilm() ) {
+						p.fw = film->GetWidth();
+						p.fh = film->GetHeight();
+					}
 				}
-			}
-			std::string inventoryText;
-			std::map<std::string, bool> onScreenBefore;
+			} ) ) { p.busy = true; return false; }
 			{
 				const AgentSceneInventoryResult inv =
-					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
+					ComputeSceneInventory_( AgentRenderParams(), p.fw, p.fh, /*assumeParked=*/false );
 				if( inv.ok ) {
 					out.measuredBefore = true;
 					out.objectsBefore  = inv.objectCount;
 					out.coveredBefore  = inv.coveredCount;
-					inventoryText      = FormatSceneInventory_( inv, kFrameSceneInventoryLines,
+					p.inventoryText    = FormatSceneInventory_( inv, kFrameSceneInventoryLines,
 					                                             kFrameSceneInventoryLines,
 					                                             kFrameSceneInventoryLines );
 					for( std::size_t i = 0; i < inv.entries.size(); ++i )
-						onScreenBefore[ inv.entries[i].name ] = inv.entries[i].onScreen;
+						p.onScreenBefore[ inv.entries[i].name ] = inv.entries[i].onScreen;
 				}
 			}
 			out.toneBefore = MeasureFrameTone_();
@@ -38153,26 +38793,32 @@ namespace RISE
 			// chunk that declares none) is the address that resolves the sole
 			// unnamed camera chunk even once a second, named one has been
 			// inserted beside it.
-			const std::string activeCameraName = mJob->GetActiveCameraName();
-			FindActiveCameraChunk_( out.cameraKindBefore, out.cameraNameBefore, out.cameraKindAfter );
-			// FindActiveCameraChunk_'s third output is the chunk TEXT; it was
-			// borrowed above only to avoid a second local, so move it into the
-			// local the prompt uses and clear the result field, which holds the
-			// AFTER kind and is filled from a fresh read at the end.
-			const std::string cameraTextBefore = out.cameraKindAfter;
-			out.cameraKindAfter.clear();
+			if( !ReadLiveScene_( [&]() {
+				p.activeCameraName = mJob->GetActiveCameraName();
+				FindActiveCameraChunk_( out.cameraKindBefore, out.cameraNameBefore, p.cameraTextBefore );
+				p.prompt = ComposeFramingPrompt_( p.inventoryText, p.cameraTextBefore,
+				                                  FormatToneReading_( out.toneBefore ),
+				                                  p.useNotes, std::string() );
+			} ) ) { p.busy = true; return false; }
+			p.step = "build";
+			return true;
+		}
+
+		bool AgentSession::Answer_( FrameScenePass_& p, const AgentTextCompletionOutcome& comp )
+		{
+			AgentFrameSceneResult& out = p.out;
+			const std::string& activeCameraName = p.activeCameraName;
 
 			//------------------------------------------------------------------
 			// ONE ATTEMPT = one completion, extract, classify, apply.
 			//------------------------------------------------------------------
-			std::vector<std::string> rejectionLines;
-			std::string providerFailure;
-			std::string lastCompletionText;
-			bool applied = false;
+			std::vector<std::string>& rejectionLines     = p.rejectionLines;
+			std::string&              providerFailure    = p.providerFailure;
+			std::string&              lastCompletionText = p.lastCompletionText;
+			bool&                     applied            = p.applied;
 
-			const auto runAttempt = [&]( const std::string& prompt ) -> bool
+			const auto runAttempt = [&]() -> bool
 			{
-				const AgentTextCompletionOutcome comp = mTextCompleter.complete( prompt );
 				if( !comp.ok || comp.text.empty() ) {
 					providerFailure = comp.error.empty()
 						? std::string( "the provider returned no text and no reason" )
@@ -38406,31 +39052,37 @@ namespace RISE
 			};
 
 			++out.completionsSpent;
-			runAttempt( ComposeFramingPrompt_( inventoryText, cameraTextBefore,
-			                                    FormatToneReading_( out.toneBefore ),
-			                                    useNotes, std::string() ) );
-
-			// THE ONE REPAIR RETRY, on its siblings' exact terms: it fires when
-			// the pass rejected ANYTHING or when the provider itself failed --
-			// but NOT once a camera has actually been applied, because a second
-			// camera edit is a second answer to a question already answered,
-			// and this verb's whole contract is ONE camera edit.
-			if( !applied && ( !rejectionLines.empty() || !providerFailure.empty() ) ) {
-				std::string rejectionText;
-				if( !providerFailure.empty() )
-					rejectionText += "- the previous attempt did not complete: " + providerFailure + "\n";
-				for( std::size_t i = 0; i < rejectionLines.size(); ++i )
-					rejectionText += "- " + rejectionLines[i] + "\n";
-
+			if( p.step == "repair" ) {
 				out.retryRan = true;
 				providerFailure.clear();
 				rejectionLines.clear();
-				++out.completionsSpent;
-				runAttempt( ComposeFramingPrompt_( inventoryText, cameraTextBefore,
-				                                    FormatToneReading_( out.toneBefore ),
-				                                    useNotes, rejectionText ) );
+				runAttempt();
 				out.retrySucceeded = applied;
+				return false;
 			}
+			runAttempt();
+
+			// THE ONE REPAIR RETRY, on its siblings' exact terms: it is asked for
+			// when the pass rejected ANYTHING or when the provider itself failed
+			// -- but NOT once a camera has actually been applied, because a second
+			// camera edit is a second answer to a question already answered, and
+			// this verb's whole contract is ONE camera edit.
+			if( applied || ( rejectionLines.empty() && providerFailure.empty() ) ) return false;
+			p.step = "repair";
+			return ReadLiveScene_( [&]() {
+				p.prompt = ComposeFramingPrompt_( p.inventoryText, p.cameraTextBefore,
+				                                  FormatToneReading_( out.toneBefore ),
+				                                  p.useNotes, p.RejectionText() );
+			} );
+		}
+
+		void AgentSession::Finish_( FrameScenePass_& p )
+		{
+			AgentFrameSceneResult& out = p.out;
+			const bool                         applied            = p.applied;
+			const std::string&                 providerFailure    = p.providerFailure;
+			const std::string&                 lastCompletionText = p.lastCompletionText;
+			const std::map<std::string, bool>& onScreenBefore     = p.onScreenBefore;
 
 			// A PURE PROVIDER FAILURE (nothing applied AND nothing rejected,
 			// because no answer was ever parsed) is NOT an ok result.
@@ -38443,7 +39095,7 @@ namespace RISE
 					( out.retryRan ? std::string( "; the one repair retry ran and did not complete "
 					                              "either, and there is no second retry." )
 					               : std::string( "." ) );
-				return out;
+				return;
 			}
 
 			out.ok = true;
@@ -38457,13 +39109,13 @@ namespace RISE
 			// two camera chunks in the document, and only a fresh read knows
 			// which one renders.
 			//------------------------------------------------------------------
-			{
+			ReadLiveScene_( [&]() {
 				std::string afterText;
 				FindActiveCameraChunk_( out.cameraKindAfter, out.cameraNameAfter, afterText );
-			}
+			} );
 			if( applied ) {
 				const AgentSceneInventoryResult inv =
-					ComputeSceneInventory_( AgentRenderParams(), fw, fh, /*assumeParked=*/false );
+					ComputeSceneInventory_( AgentRenderParams(), p.fw, p.fh, /*assumeParked=*/false );
 				if( inv.ok ) {
 					out.measuredAfter = true;
 					out.objectsAfter  = inv.objectCount;
@@ -38503,7 +39155,7 @@ namespace RISE
 			// reader is the number, not a verdict on it.
 			//------------------------------------------------------------------
 			std::string m = "frame_scene framed this scene in one pass on " +
-				mTextCompleter.providerName + "/" + mTextCompleter.modelId + ". It spent " +
+				p.answeredBy + ". It spent " +
 				std::to_string( out.completionsSpent ) +
 				( out.completionsSpent == 1 ? " completion" : " completions" ) + ".";
 
@@ -38605,7 +39257,7 @@ namespace RISE
 					" identity pass did not succeed), so no coverage change is reported.";
 			}
 
-			if( notesTruncated ) {
+			if( p.notesTruncated ) {
 				char nb[144];
 				std::snprintf( nb, sizeof( nb ),
 					" The `notes` string was truncated to the first %u characters before it was sent.",
@@ -38613,7 +39265,6 @@ namespace RISE
 				m += nb;
 			}
 			out.message = m;
-			return out;
 		}
 
 
@@ -45706,8 +46357,12 @@ namespace RISE
 			// DISPATCHER-THREAD call site, so the ledger is read LIVE -- this
 			// runs at the top of a mutating verb, on the one thread that
 			// writes mChunkAttribution.  (The two RENDER-WORKER call sites
-			// cannot do this; see RecordRevisionSnapshot_'s doc.)
-			RecordRevisionSnapshot_( snap.headVersion, snap.document, mChunkAttribution );
+			// cannot do this; see RecordRevisionSnapshot_'s doc.)  Doc 93 P2: a
+			// direct build's ledger is scratch (DirectElementScope_) and no plan
+			// is filed, so the ring records none -- a later revert must not bring
+			// back bookkeeping for an element the session has no plan for.
+			RecordRevisionSnapshot_( snap.headVersion, snap.document,
+				mDirectElementBuild ? std::vector<ChunkAttribution_>() : mChunkAttribution );
 		}
 
 		bool AgentSession::LookupRevisionText_( std::uint64_t revision, std::string& outText,
