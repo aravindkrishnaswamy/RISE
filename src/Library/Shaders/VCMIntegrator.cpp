@@ -2238,7 +2238,7 @@ namespace
 					// templated over `Tag`, so one call fixes both
 					// `EvaluateNEE` (Pel) and `EvaluateNEENM`.  `Po` is
 					// ungated and ray-free (`LightSampler::EmitterObjectPoint`).
-					LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+					LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 					// THE FOURTH `ApplyEmitterSurface` consumer of
 					// `SampleLight`'s one probed payload (slice S3,
 					// docs/SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md §5): VCM's

@@ -93,7 +93,9 @@ SimulatedPointsGeometry* SimulatedPointsGeometry::Create( const std::string& cac
 
 SimulatedPointsGeometry* SimulatedPointsGeometry::CreateUnbound( const Options& options )
 {
-	SimulatedPointsGeometry* g = new SimulatedPointsGeometry( options, nullptr );
+	Options resolved=options;
+	if(resolved.allowAreaLight)resolved.source.temperatureAttribute=resolved.temperatureAttribute;
+	SimulatedPointsGeometry* g = new SimulatedPointsGeometry( resolved, nullptr );
 	g->m_hidden = true;
 	g->m_identity = "unbound";
 	return g;
@@ -129,6 +131,7 @@ bool SimulatedPointsGeometry::RebindSource(std::unique_ptr<Simulation::PointsCac
  std::lock_guard<std::mutex> lock(m_freezeMutex);
  if(m_leases){error="mutation_frozen";return false;}
  if(!source){error="simulated points rebind requires a source";return false;}
+ if(m_options.allowAreaLight && source->Options().temperatureAttribute!=m_options.temperatureAttribute) {error="points rebind temperature attribute mismatch";return false;}
  const auto previousOptions=m_options.source;
  m_source.swap(source);m_options.source=m_source->Options();
  const double time=Simulation::PointsFrameSceneTime(*m_source,m_source->BindIndex());

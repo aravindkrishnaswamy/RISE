@@ -134,7 +134,9 @@ namespace RISE
 						const double xiU = geomsampler.CanonicalRandom();
 						const double xiV = geomsampler.CanonicalRandom();
 						const double xiW = geomsampler.CanonicalRandom();
-						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ) );
+						bool buried=false,hasColor=false; RISEPel color;
+                        object->SampleAreaLightPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ), buried, hasColor, color );
+                        if(buried) continue;
 						
 						// DL-320: the emitting face, chosen by remapping the
 						// first direction coordinate (no extra draw), so a
@@ -158,7 +160,7 @@ namespace RISE
 						// `LightSampler::FillEmitterRecord`).
 						LightSampler::FillEmitterRecord( rig, r.origin, normal, coord,
 							LightSampler::EmitterObjectPoint( object, r.origin, rig.ptObjIntersec ),
-							object, pScene ? pScene->GetCamera() : 0 );
+							object, pScene ? pScene->GetCamera() : 0, hasColor, color );
 
                         // Preserve the original emitter direction-proposal record.
                         // Only coverage receives physical/local/surface context.

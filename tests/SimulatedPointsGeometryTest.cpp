@@ -54,6 +54,10 @@
 #include "../src/Library/Utilities/SobolSampler.h"
 #include "../src/Library/Utilities/ThreadPool.h"
 #include "TestTempDir.h"
+#include "../src/Library/Lights/LightSampler.h"
+#include "../src/Library/Painters/VertexColorPainter.h"
+#include "../src/Library/Materials/LambertianMaterial.h"
+#include "../src/Library/Materials/LambertianLuminaireMaterial.h"
 
 #include <algorithm>
 #include <chrono>
@@ -868,6 +872,18 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  Check(std::abs(double(buriedCount)/count-.25)<.001,"V2 buried samples are counted zero draws, never resampled");
  Check(allColors,"V2 sampled emitter preserves vertex color");
  Check(std::abs(object->GetArea()*(1-double(buriedCount)/count)-6*PI)<.03,"V2 overlap union surface area oracle");
+ auto* vertexPainter=new VertexColorPainter(RISEPel(0,0,0));
+ auto* base=new LambertianMaterial(*vertexPainter);
+ auto* luminaire=new LambertianLuminaireMaterial(*vertexPainter,1,*base);
+ object->AssignMaterial(*luminaire);
+ const auto average=LightSampler::AverageLuminaryExitance(object);
+ Check(!average.uniform,"V2 burial makes emitter average nonuniform");
+ Check(std::abs(average.average[0]-900)<4,"V2 emitter mean includes hidden caps as zero and live vertex temperatures");
+ luminaire->release();base->release();vertexPainter->release();
+ object->SetStretch(Vector3(2,1,1));object->FinalizeTransformations();
+ const double eccentricity=std::sqrt(.75);
+ const double spheroidArea=2*PI*(1+2/eccentricity*std::asin(eccentricity));
+ Check(std::abs(object->GetArea()/(2*spheroidArea)-1)<.0001,"V2 anisotropic proposal area agrees with prolate spheroid formula");
  object->release();cloud->release();
 
 }

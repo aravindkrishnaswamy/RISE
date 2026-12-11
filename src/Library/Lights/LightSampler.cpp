@@ -43,6 +43,7 @@
 #include "../Shaders/SSS/SSSContainment.h"
 #include "../Interfaces/ISurfaceSignalProvider.h"	// SurfaceCurvatureDemand / SurfaceSignalDemand -- the emitter-probe gate
 #include "../Objects/CSGObject.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "../Interfaces/IObjectManager.h"		// the `signals.pScene` the probe stamps
 
 using namespace RISE;
@@ -1151,10 +1152,13 @@ void LightSampler::FillEmitterRecord(
 	const Point2&				coord,
 	const Point3&				ptObjIntersec,
 	const IObject*				pLum,
-	const ICamera*				pCamera
+	const ICamera*				pCamera,
+    bool hasVertexColor, const RISEPel& vertexColor
 	)
 {
 	rig.bHit          = true;
+    rig.bHasVertexColor = hasVertexColor;
+    rig.vColor = vertexColor;
 	rig.ptIntersection = position;
 	rig.vNormal       = normal;
 	// `normal` is `UniformRandomPoint`'s normal (the interpolated vertex
@@ -1249,7 +1253,7 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 	// average identically), and a golden-ratio sequence on the third
 	// coordinate, which a triangle mesh uses to pick its triangle by area.
 	// No render RNG is consumed.
-	static const int kGrid = 10;
+	const int kGrid = dynamic_cast<const SimulatedPointsGeometry*>(pLum->GetGeometry()) ? 64 : (pEmitter->ReadsWorldPosition() ? 32 : 10);
 	RISEPel sum( 0, 0, 0 );
 	RISEPel first( 0, 0, 0 );
 	bool uniform = true;
@@ -1262,10 +1266,12 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 		Point3 position;
 		Vector3 normal;
 		Point2 coord;
-		pLum->UniformRandomPoint( &position, &normal, &coord, prand );
+		bool buried=false, hasColor=false; RISEPel color;
+        pLum->SampleAreaLightPoint( &position, &normal, &coord, prand, buried, hasColor, color );
+        if(buried) { uniform=false; continue; }
 
 		RayIntersectionGeometric rig( Ray(), nullRasterizerState );
-		FillEmitterRecord( rig, position, normal, coord, EmitterObjectPoint( pLum, position, rig.ptObjIntersec ), pLum );
+		FillEmitterRecord( rig, position, normal, coord, EmitterObjectPoint( pLum, position, rig.ptObjIntersec ), pLum, nullptr, hasColor, color );
 
 		const RISEPel v = pEmitter->radiantExitanceAt( rig );
 		if( k == 0 ) {
@@ -1381,15 +1387,18 @@ SpectralSourceDomain::Mass LightSampler::EstimateSpectralPower(const IObject& ob
 {
     SpectralSourceDomain::Mass sum;
     const IEmitter* emitter = object.GetMaterial()->GetEmitter();
-    for (unsigned int y=0;y<10;++y) for (unsigned int x=0;x<10;++x) {
-        const unsigned int k = y*10+x;
+    const unsigned grid = dynamic_cast<const SimulatedPointsGeometry*>(object.GetGeometry()) ? 64 : (emitter->ReadsWorldPosition() ? 32 : 10);
+    for (unsigned int y=0;y<grid;++y) for (unsigned int x=0;x<grid;++x) {
+        const unsigned int k = y*grid+x;
         const Scalar z = Scalar(k+1)*Scalar(.6180339887498949);
         Point3 position; Vector3 normal; Point2 coord;
-        object.UniformRandomPoint(&position,&normal,&coord,
-            Point3((Scalar(x)+.5)/10,(Scalar(y)+.5)/10,z-Scalar(int(z))));
+        bool buried=false,hasColor=false; RISEPel color;
+        object.SampleAreaLightPoint(&position,&normal,&coord,
+            Point3((Scalar(x)+.5)/grid,(Scalar(y)+.5)/grid,z-Scalar(int(z))),buried,hasColor,color);
+        if(buried) continue;
         RayIntersectionGeometric rig(Ray(),nullRasterizerState);
         FillEmitterRecord(rig,position,normal,coord,EmitterObjectPoint(&object,position,rig.ptObjIntersec),&object,
-            pPreparedScene ? pPreparedScene->GetCamera() : nullptr);
+            pPreparedScene ? pPreparedScene->GetCamera() : nullptr,hasColor,color);
         rig.signals.pScene = pPreparedScene ? pPreparedScene->GetObjects() : nullptr;
         rig.signals.pSelf = &object;
         rig.signals.ptWorld = position;
@@ -1401,7 +1410,7 @@ SpectralSourceDomain::Mass LightSampler::EstimateSpectralPower(const IObject& ob
         const auto m = spectralDomain->Integrate([&](double nm) { return emitter->radiantExitanceAtNM(rig,nm); });
         if (m.positive) sum.AddLog(m.logarithm);
     }
-    sum.Multiply(1.0/100);
+    sum.Multiply(1.0/(grid*grid));
     sum.Multiply(object.GetArea());
     sum.Multiply(EmitterSides::FaceCount(LuminaryIsTwoSided(&object)));
     return sum;
@@ -1766,7 +1775,8 @@ void LightSampler::Prepare(
 			if( pSwept ) {
 				exitance = SweptSelectionWeight( *pSwept, exitance );
 			}
-			const bool bFloor = pSwept && !( exitance > 0 );
+			const bool spatial = pEmitter->ReadsWorldPosition() || dynamic_cast<const SimulatedPointsGeometry*>(luminaries[li].pLum->GetGeometry());
+            const bool bFloor = (pSwept || (spatial && luminaries[li].pLum->GetArea()>0)) && !( exitance > 0 );
 			if( spectralDomain ? (luminaries[li].pLum->GetGeometry() && luminaries[li].pLum->GetGeometry()->CanBeAreaLight() && luminaries[li].pLum->GetArea() > 0) : (exitance > 0 || bFloor) )
 			{
 				LightEntry entry;
@@ -2383,12 +2393,14 @@ bool LightSampler::SampleLight(
 			prandW
 			);
 		Point2 coord;
-		lumEntry.pLum->UniformRandomPoint(
+		bool buried=false;
+        lumEntry.pLum->SampleAreaLightPoint(
 			&sample.position,
 			&sample.normal,
 			&coord,
-			prand
+			prand, buried, sample.bHasVertexColor, sample.vColor
 			);
+        if(buried) return false;
 
 		// pdfPosition = 1 / area (uniform sampling on surface)
 		sample.pdfPosition = (area > 0) ? (Scalar(1.0) / area) : 0;
@@ -2495,7 +2507,7 @@ bool LightSampler::SampleLight(
 		// UV and `Po`), the same function every other emitter-evaluation
 		// record uses.  Before it, this record left `ptIntersection` at the
 		// default (0,0,0), so a `P`-keyed emission painter read the origin.
-		FillEmitterRecord( rig, sample.position, sample.normal, coord, sample.ptObjIntersec, lumEntry.pLum, scene.GetCamera() );
+		FillEmitterRecord( rig, sample.position, sample.normal, coord, sample.ptObjIntersec, lumEntry.pLum, scene.GetCamera(), sample.bHasVertexColor, sample.vColor );
 		ApplyEmitterSurface( rig, sample.surface );
 
 		if (!AcceptEmitterAlpha(lumEntry.pLum, scene.GetObjects(), sample.position, rig, sampler)) return false;
@@ -3364,7 +3376,8 @@ RISEPel LightSampler::EvaluateDirectLighting(
 			Point3 ptOnLum;
 			Vector3 lumNormal;
 			Point2 lumCoord;
-			lumEntry.pLum->UniformRandomPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand );
+			bool buried=false,hasColor=false; RISEPel color;
+            lumEntry.pLum->SampleAreaLightPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
 
 			// Geometry
 			Vector3 vToLight = Vector3Ops::mkVector3( ptOnLum, ri.ptIntersection );
@@ -3416,7 +3429,7 @@ RISEPel LightSampler::EvaluateDirectLighting(
 					ri.rast.x, ri.rast.y, kTechniqueNEE );
 			}
 
-			if( cosLight > 0 && (isVolumeScatter || cosSurface > 0) )
+			if( !buried && cosLight > 0 && (isVolumeScatter || cosSurface > 0) )
 			{
 				// Light-sample Russian roulette: estimate the geometric
 				// contribution before the expensive shadow ray.  When
@@ -3474,7 +3487,7 @@ RISEPel LightSampler::EvaluateDirectLighting(
 					// (0,0,0)).  CSG composites keep the zero fallback.
 					FillEmitterRecord( lumri, ptOnLum, lumNormal, lumCoord,
 						EmitterObjectPoint( lumEntry.pLum, ptOnLum, lumri.ptObjIntersec ),
-						lumEntry.pLum, pPreparedScene ? pPreparedScene->GetCamera() : 0 );
+						lumEntry.pLum, pPreparedScene ? pPreparedScene->GetCamera() : 0, hasColor, color );
 
 					// THE SHADING PAYLOAD for this sampled point (slice S3
 					// of docs/SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md §5).
@@ -4612,7 +4625,8 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 		Point3 ptOnLum;
 		Vector3 lumNormal;
 		Point2 lumCoord;
-		lumEntry.pLum->UniformRandomPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand );
+		bool buried=false,hasColor=false; RISEPel color;
+            lumEntry.pLum->SampleAreaLightPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
 
 		Vector3 vToLight = Vector3Ops::mkVector3( ptOnLum, ri.ptIntersection );
 		const Scalar dist = Vector3Ops::NormalizeMag( vToLight );
@@ -4651,7 +4665,7 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 				ri.rast.x, ri.rast.y, kTechniqueNEE );
 		}
 
-		if( cosLight <= 0 || (!isVolumeScatter && cosSurface <= 0) )
+		if( buried || cosLight <= 0 || (!isVolumeScatter && cosSurface <= 0) )
 		{
 			break;
 		}
@@ -4700,7 +4714,7 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 		// position, normals, `onb`, UV, `Po`).
 		FillEmitterRecord( lumri, ptOnLum, lumNormal, lumCoord,
 			EmitterObjectPoint( lumEntry.pLum, ptOnLum, lumri.ptObjIntersec ),
-			lumEntry.pLum, pPreparedScene ? pPreparedScene->GetCamera() : 0 );
+			lumEntry.pLum, pPreparedScene ? pPreparedScene->GetCamera() : 0, hasColor, color );
 
 		// THE SHADING PAYLOAD -- the NM twin of the RGB site above, calling
 		// the SAME functions with the same arguments, including the same

@@ -1968,7 +1968,7 @@ namespace
 		RayIntersectionGeometric rig( Ray( sample.position, out ), nullRasterizerState );
 		LightSampler::FillEmitterRecord(
 			rig, sample.position, normal, sample.ptCoord, sample.ptObjIntersec,
-			sample.pLuminary, pCamera );
+			sample.pLuminary, pCamera, sample.bHasVertexColor, sample.vColor );
 		LightSampler::ApplyEmitterSurface( rig, sample.surface );
 		return rig;
 	}

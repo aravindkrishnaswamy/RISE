@@ -152,6 +152,8 @@ namespace RISE
 			EmitterSurfacePayload	surface;	///< Probed signal payload (valid=false on delta/env or when gated off)
 			Point3					ptObjIntersec;	///< Ungated object-space emission point (`Po`); (0,0,0) on delta/env/CSG
 			Point2					ptCoord;		///< Ungated sampled surface UV; (0,0) on delta/env
+            bool bHasVertexColor = false;
+            RISEPel vColor = RISEPel(0,0,0);
 		};
 
 		/// Single entry in the combined light table (public for LightBVH and tests).
@@ -355,7 +357,9 @@ namespace RISE
 				const Point2&				coord,
 				const Point3&				ptObjIntersec,
 				const IObject*				pLum = 0,
-				const ICamera*				pCamera = 0
+				const ICamera*				pCamera = 0,
+                bool hasVertexColor = false,
+                const RISEPel& vertexColor = RISEPel(0,0,0)
 				);
 
             //! Alpha-coverage test for sampled emitter endpoints (ungated; leaves radiance record intact).

@@ -7250,7 +7250,7 @@ unsigned int GenerateLightSubpathImpl(
 				// same texel the RGB hero (`ls.Le`) did; `Po`, ungated and
 				// ray-free, is `ls.ptObjIntersec` (`(0,0,0)` for a delta
 				// light, an env sample and a CSG-composite luminary).
-				LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+				LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 				// THE NM HERO twin of LightSampler's own emission record
 				// (slice S3, docs/SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md
 				// §5).  `ls.surface` was probed ONCE inside `SampleLight`
@@ -7356,6 +7356,8 @@ unsigned int GenerateLightSubpathImpl(
 		// `v.ptCoord1` stays default (0,0), matching every real surface
 		// vertex on an object with no TEXCOORD_1.
 		v.ptCoord = ls.ptCoord;
+        v.bHasVertexColor = ls.bHasVertexColor;
+        v.vColor = ls.vColor;
 
 		// The environment root is angular; finite roots use emitting area.
 		// Emission beta below retains the full joint direction/disc density.
@@ -7454,7 +7456,7 @@ unsigned int GenerateLightSubpathImpl(
 						// field-for-field, by construction) so a hero-live /
 						// companion-neutral split cannot reappear -- the
 						// spectral form of the defect slice S3 closed.
-						LightSampler::FillEmitterRecord( rigW, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+						LightSampler::FillEmitterRecord( rigW, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 						LightSampler::ApplyEmitterSurface( rigW, ls.surface );
 						LeW = pEm->emittedRadianceNM(
 							rigW, ls.direction, ls.normal, pSwlHWSS->lambda[w] );
