@@ -28,6 +28,7 @@
 #include "../Interfaces/IRasterizerOutput.h"
 #include "../Interfaces/IProgressCallback.h"
 #include "../Interfaces/ILogPrinter.h"
+#include <limits>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -52,7 +53,7 @@ namespace RISE
 		struct PlaybackStatus;
 		struct LiveSimulationStatus;
 	}
-	namespace Simulation { class MeshCacheSource; struct BakeSceneSnapshot; }
+	namespace Simulation { class MeshCacheSource; struct BakeSceneSnapshot; struct SetupEstimate; }
 
 	//! Shells display real render pixels opaque even at coverage alpha 0;
 	//! negative alpha is reserved for the Last Render empty-placeholder sentinel.
@@ -1173,7 +1174,8 @@ namespace RISE
 		unsigned int LiveSimulationCount() const;
 		//! Run declared scene simulation `simulation` live (inputs captured detached under render park).
 		bool LiveSimulationAttachSimulation( const std::string& simulation, std::string& error );
-		//! Restart live scene simulations whose configuration or consumer changed after an edit.
+		//! Restart live scene simulations whose configuration or consumer changed after an edit.  Here when
+		//! their setup is quick, else on another thread (true then: the run follows when it is set up).
 		bool LiveSimulationResync( std::string& error );
 		//! Describe all declared simulations (non-blocking; false while scene busy).
 		bool GetSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses, std::string& error ) const;
@@ -1247,7 +1249,7 @@ namespace RISE
 			double	time = 0;
 		};
 		//! For a window's periodic poll.  `shown`: the scene time its playhead shows.  Answers `moved` once
-		//! after a harness moved the playhead, and when `shown` lies outside the timeline (the range was
+		//! after a harness (or an undo or redo) moved the scene time, and when `shown` lies outside the timeline (the range was
 		//! edited): then the scene time is brought back inside it, WITHOUT an undo record -- the user did
 		//! not move it, and a record here would undo their last Undo and drop their redo twice a second.
 		//! Nothing happens while anything plays or the user drags.
@@ -2048,6 +2050,10 @@ namespace RISE
 		//! Test seam: a harness's run is set up and about to be attached.  No lock is held.
 		virtual void ForTest_OnHarnessRunBuilt() {}
 
+		//! Test seam: a harness's run took the rebuilt scene's consumer and is about to be bound to it.  The
+		//! live-run locks are held; a render may start.
+		virtual void ForTest_OnConsumerAdopted() {}
+
 		//! Test seam: called under mMutex after OnPointerMove is counted in-flight.
 		virtual void ForTest_OnPointerMoveAdmitted() {}
 
@@ -2782,6 +2788,7 @@ namespace RISE
 		unsigned int                         mUserLiveCalls = 0;		//!< the user's live calls in progress (UserLiveCall_)
 		std::atomic<std::uint64_t>           mHarnessPlayheadMoves{ 0 }; //!< seeks, starts and ends by a harness
 		std::uint64_t                        mPolledPlayheadMoves = 0;	//!< PollPlayhead (the window's thread only)
+		double                               mPolledSceneTime = std::numeric_limits<double>::quiet_NaN();	// HYGIENE-OK: "no poll yet"; tested with isfinite
 		std::atomic<std::uint64_t>           mUserPlaybackEpoch{ 0 };	//!< bumped (under the mutex) by every user playback action
 		std::atomic<bool>                    mHarnessSuspended{ false }, mHarnessShutdown{ false };
 		std::atomic<bool>                    mClockWithoutHistory{ false };	//!< the running clock was started by a harness
@@ -2797,14 +2804,17 @@ namespace RISE
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();
 		struct UserLiveCall_;	//!< a live call of the user's: takes playback over now and when it returns, pending between
-		//! The solver setup a HARNESS's edit asks of the USER's run, off the edit's thread: a revoke waits
-		//! for the edit.
-		void ResyncLater_();
+		//! The solver setup an edit asks of the USER's run, off the edit's thread: a harness's edit (a revoke
+		//! waits for it; `harnessEdit`: the run ends if it is over a harness's limits now), and the user's own
+		//! when the setup is long or one is already going on (their window waits for it).
+		void ResyncLater_( bool harnessEdit );
+		bool Resync_( bool background, bool harnessEdit, std::string& error );
 		std::mutex                           mResyncMutex;			//!< leaf; guards the next two and the future
-		bool                                 mResyncWanted = false, mResyncRunning = false;
+		bool                                 mResyncWanted = false, mResyncHarness = false, mResyncRunning = false;
 		std::future<void>                    mResyncing;
 		std::map<std::string, std::string>   mHarnessNotices;		//!< TakeHarnessNotice (mAgentActivityMutex)
 		bool HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r );
+		static bool EstimateSetup_( const SceneLiveConfig_& config, Simulation::SetupEstimate& estimate, std::string& error );
 		static bool HarnessMaySetUp_( const SceneLiveConfig_& config, std::string& error );	//!< the size limits
 		bool StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, std::string& error );
 		bool EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene );

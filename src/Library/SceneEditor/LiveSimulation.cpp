@@ -125,7 +125,7 @@ struct LiveSimulation::Run
 	~Run()
 	{
 		if( host ) {
-			host->Pause();
+			host->Abandon();	// the step in progress ends at its next iteration
 			std::string ignored;
 			host->WaitIdle( ignored );
 		}
@@ -154,6 +154,8 @@ bool LiveSimulation::StartTransformRun( const std::string& solverId, const std::
 	std::unique_ptr<Simulation::ISimulationSolver> solver = Simulation::CreateSolver( solverId, error );
 	if( !solver ) return false;
 	auto host = std::make_unique<Simulation::InProcessHost>( std::move( solver ) );
+	// A run in memory carries no label; one recorded to a cache does, and needs the evidence behind it.
+	const Simulation::EvidenceDeferral noEvidence( !record );
 	if( !host->Configure( value, run.sceneInputs ? *run.sceneInputs : static_cast<const Simulation::ISceneInputs&>( run.inputs ),
 		error ) ) return false;
 	if( !host->Description().capabilities.interactive )
@@ -228,6 +230,8 @@ bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<un
 	std::unique_ptr<Simulation::ISimulationSolver> solver = Simulation::CreateSolver( solverId, error );
 	if( !solver ) return false;
 	auto host = std::make_unique<Simulation::InProcessHost>( std::move( solver ) );
+	// A run in memory carries no label; one recorded to a cache does, and needs the evidence behind it.
+	const Simulation::EvidenceDeferral noEvidence( !record );
 	if( !host->Configure( value, run.sceneInputs ? *run.sceneInputs : static_cast<const Simulation::ISceneInputs&>( run.inputs ),
 		error ) ) return false;
 	if( !host->Description().capabilities.interactive )
@@ -318,6 +322,7 @@ LiveSimulation::~LiveSimulation()
 	pending.reset();
 	run.reset();
 	m_original.reset();
+	SettleConsumer( true );
 	if( m_geometry ) m_geometry->release();
 }
 
@@ -351,12 +356,27 @@ bool LiveSimulation::AdoptConsumer( const std::string& name, SimulatedMeshGeomet
 			};
 		if( !Simulation::MeshCacheSource::OpenLive( provider, m_options, m_run->bind, error ) ) return false;
 		geometry->addref();
-		m_geometry->release();
-		m_geometry = geometry;
-		m_original.reset();		// the old consumer's
 	}
+	m_previous.reset( new Consumer() );
+	m_previous->name = m_name;
+	m_previous->geometry = m_geometry;
+	m_previous->original = std::move( m_original );
+	m_geometry = geometry;
 	m_name = name;
 	return true;
+}
+
+void LiveSimulation::SettleConsumer( const bool bound )
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	if( !m_previous ) return;
+	if( !bound ) {
+		std::swap( m_name, m_previous->name );
+		std::swap( m_geometry, m_previous->geometry );
+		m_original = std::move( m_previous->original );
+	}
+	if( m_previous->geometry ) m_previous->geometry->release();
+	m_previous.reset();
 }
 
 bool LiveSimulation::Play( std::string& error )
@@ -371,6 +391,13 @@ void LiveSimulation::Pause()
 {
 	std::lock_guard<std::mutex> lock( m_mutex );
 	if( m_run && m_run->host ) m_run->host->Pause();
+}
+
+void LiveSimulation::Abandon()
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	for( const std::unique_ptr<Run>* run : { &m_run, &m_pending } )
+		if( *run && ( *run )->host ) ( *run )->host->Abandon();
 }
 
 bool LiveSimulation::WaitIdle( std::string& error )

@@ -145,10 +145,15 @@ namespace RISE
 			//! Doc 93 P5: the scene was rebuilt and `name` / `geometry` is the consumer now (`geometry` null: a
 			//! transform run).  The run goes on; the caller binds TakeBindSource() under the render park.
 			bool AdoptConsumer( const std::string& name, SimulatedMeshGeometry* geometry, std::string& error );
+			//! ... and ends it: the new consumer shows the run (`bound`), or it could not be bound and the run
+			//! keeps its old one, so nothing here ever touches the new one's own source.
+			void SettleConsumer( bool bound );
 
 			bool Play( std::string& error );	//!< solver steps on the host's worker thread
 			void Pause();						//!< interrupts the current step at a safe point
 			bool WaitIdle( std::string& error );
+			//! Nobody wants the run any more: its solver leaves the step it is in.  Destroy it next.
+			void Abandon();
 
 			//! A run from the initial state, with new parameters (a new cache
 			//! key) or a disk recording (`record`: InProcessHost::Record) if
@@ -180,6 +185,8 @@ namespace RISE
 			SimulatedMeshGeometry*			m_geometry = nullptr;	//!< counted reference
 			Simulation::MeshSourceOptions	m_options;
 			std::unique_ptr<Simulation::MeshCacheSource> m_original;
+			struct Consumer { std::string name; SimulatedMeshGeometry* geometry = nullptr; std::unique_ptr<Simulation::MeshCacheSource> original; };
+			std::unique_ptr<Consumer>		m_previous;	//!< between AdoptConsumer and SettleConsumer (its reference is counted)
 			mutable std::mutex				m_mutex;	//!< guards the run pointers (swapped by restart)
 			std::unique_ptr<Run>			m_run, m_pending;
 			std::uint64_t					m_restarts = 0;
