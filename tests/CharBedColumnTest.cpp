@@ -110,6 +110,28 @@ void BedCells(){
   Check(result.fuelOutgassingKGPerM2S==.1,"uncapped fuel rate is preserved without multiply/divide round trip");Conservation(result,balanced,dt);
  }
 
+ // Spec 4.4: material deposited at the bed temperature changes its
+ // inventory, not its temperature. Both liquid enthalpies share the 300 K
+ // vapor reference, so the deposition burden cancels their combined input.
+ // Form that input the same way a caller sums the two incoming energy fluxes.
+ CellState depositionEquilibrium;CellForcing mixedDeposition;
+ mixedDeposition.waterDepositionKGPerM2S=.001;
+ mixedDeposition.fuelDepositionKGPerM2S=.001;
+ mixedDeposition.depositionEnthalpyWPerM2=
+  mixedDeposition.waterDepositionKGPerM2S*m.water.LiquidEnthalpy(300)+
+  mixedDeposition.fuelDepositionKGPerM2S*m.fuel.LiquidEnthalpy(300);
+ StepResult mixedResult;std::string mixedError;
+ const bool mixedOK=AdvanceCell(m,depositionEquilibrium,mixedDeposition,noRad,.1,mixedResult,mixedError);
+ if(!mixedOK)std::cerr<<"mixed deposition (water=fuel=0.001 kg/m2/s, T=300 K, dt=0.1 s): "<<mixedError<<'\n';
+ Check(mixedOK,"mixed 300 K deposition has an admissible isothermal bed root");
+ if(mixedOK) {
+  Check(Near(mixedResult.state.temperatureK,300)&&
+   Near(mixedResult.state.waterMassKGPerM2,.0001)&&
+   Near(mixedResult.state.fuelMassKGPerM2,.0001),
+   "mixed 300 K deposition changes only the liquid inventories");
+  Conservation(mixedResult,mixedDeposition,.1);
+ }
+
 }
 }
 int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
