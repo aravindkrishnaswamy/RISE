@@ -25,16 +25,16 @@ int main(){
  Check(SpaldingMassNumber(0,1)==-0.9,"condensation number bounded below");
  Check(Near(CarrierMolarMass(18.01528,1-1e-7,18.01528),28.97),"near-pure vapor uses physical carrier fallback");
  std::string error;SubstanceRecord water,propane,heptane,charcoal;FindSubstance("water",water,error);FindSubstance("propane",propane,error);FindSubstance("heptane",heptane,error);FindSubstance("char_ember",charcoal,error);
- // An isothermal analytic Godsave fixture: huge positive heat capacity makes
- // the 0.001s test's temperature change <1e-9 K, while keeping real mass transfer.
- auto iso=water;iso.liquidCp=1e15;iso.absorptionEfficiency=0;
+ // Initial d2 slope against the analytic stagnant-gas Godsave law; the
+ // short step bounds thermal drift without changing thermophysical properties.
+ auto iso=water;iso.absorptionEfficiency=0;
  MediumSample air;air.gravity={0,0,0};air.temperature=300;
  const Parcel p=Make(iso,100e-6,300);ParcelStep step;
- Check(AdvanceParcel(iso,p,air,0.001,step,error),"d2 fixture advances");
+ Check(AdvanceParcel(iso,p,air,1e-6,step,error),"d2 fixture advances");
  const double x=iso.SaturationPressure(300)/air.pressure;
  const double ys=x*iso.molarMass/(x*iso.molarMass+(1-x)*air.carrierMolarMass);
  const double slope=-8*air.density*air.diffusivity/iso.density*std::log1p(ys/(1-ys));
- const double actual=4*(std::pow(ParcelRadius(iso,step.parcel.mass),2)-1e-8)/0.001;
+ const double actual=4*(std::pow(ParcelRadius(iso,step.parcel.mass),2)-1e-8)/1e-6;
  Check(std::abs(actual-slope)/std::abs(slope)<0.01,"Godsave d2-law error below1percent");
  for(const auto& s:{propane,heptane}) {
   const double t=s.id=="propane"?231.02:300.0;const auto drop=Make(s,100e-6,t);
