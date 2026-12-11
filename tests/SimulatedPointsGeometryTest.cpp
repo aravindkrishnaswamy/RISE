@@ -882,6 +882,16 @@ void TestAreaLightTemperature(const fs::path& scratch) {
    hit.geometric.ptIntersection,hit.geometric.ray.Dir()),"area support restores authored local ray backoff under nonuniform scaling");
  }
 
+ // Area support must agree with a real emitter hit at ordinary scene distances.
+ supportObject->SetSurfaceIntersecError(1e-12);
+ for(const Scalar distance:{Scalar(10),Scalar(100),Scalar(1000)}) {
+  RayIntersection hit(Ray(Point3(100.2469,0,distance),Vector3(0,0,-1)),nullRasterizerState);
+  supportObject->IntersectRay(hit,RISE_INFINITY,true,true,false);
+  const bool supported=hit.geometric.bHit && LightSampler::AreaLightSupportsPoint(*supportObject,
+   hit.geometric.ptIntersection,hit.geometric.ray.Dir());
+  Check(supported,"R2 hot sphere hit remains in NEE support at distance "+std::to_string(distance),
+   Fmt("hit=%d point=(%.17g,%.17g,%.17g)",int(hit.geometric.bHit),hit.geometric.ptIntersection.x,hit.geometric.ptIntersection.y,hit.geometric.ptIntersection.z));
+ }
  supportObject->release();
  Point3 p;Vector3 n;Point2 uv;cloud->UniformRandomPoint(&p,&n,&uv,Point3(.3,.4,.99));
  Check(std::abs(Point3Ops::Distance(p,Point3(0,0,0))-1)<1e-12,"V2 area sample never selects cold sphere");
