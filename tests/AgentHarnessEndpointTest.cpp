@@ -2275,9 +2275,10 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		if( how == "scene detach" ) ep.AttachScene( S.Snapshot() );
 	}
 
-	// --- the user acts while a harness's run is being set up: theirs wins.
-	{
-		const std::string sid = connect();
+	// --- the user acts while a harness's run is being set up: theirs wins.  A seek leaves nothing behind to
+	// see afterwards; that it happened is enough.
+	for( const bool play : { true, false } ) {
+		const std::string what = play ? "play" : "seek", sid = connect();
 		C.PlaybackSeek( 0.0 );
 		std::atomic<bool> entered( false );
 		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
@@ -2285,13 +2286,15 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		std::thread client( [&]() { started = call( sid, "sim_live_start", slowArgs ); } );
 		waitFor( [&]() { return entered.load(); }, 10000 );
 		sleepMs( 200 );
-		Check( C.PlaybackPlay( 30.0, true ), "P5 (premise) the user presses play during the setup" );
+		Check( play ? C.PlaybackPlay( 30.0, true ) : C.PlaybackSeek( 0.4 ), "P5 (premise) the user acts during the setup: " + what );
 		client.join();
 		ep.ForTest_SetDispatchHook( std::function<void()>() );
-		Check( !ok( started ) && C.LiveSimulationCount() == 0 && playing(), "P5 the start gives way to the user: " + msg( started ) );
+		Check( !ok( started ) && C.LiveSimulationCount() == 0 && playing() == play && started.get( "message" ).asString().find( "meanwhile" ) != std::string::npos,
+		       "P5 the start gives way to the user's " + what + ": " + msg( started ) );
+		Check( play || C.Editor().LastSceneTime() == 0.4, "P5 and their playhead stays where they put it" );
 		C.PlaybackPause();
 		sleepMs( 1700 );
-		Check( C.LiveSimulationCount() == 0, "P5 and its run never appears" );
+		Check( C.LiveSimulationCount() == 0, "P5 and its run never appears (" + what + ")" );
 	}
 
 	// --- no deadlock: an access change, a scene swap and the user's own controls during each verb, many times.
