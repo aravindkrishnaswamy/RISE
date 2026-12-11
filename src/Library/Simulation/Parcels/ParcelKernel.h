@@ -13,6 +13,8 @@ struct HeatPartition { double convection=0, radiation=0, radiationCap=1; };
 struct DragFactors { double e1=0, phi2=0; };
 struct ParcelStep {
  Parcel parcel;
+ // Thermal endpoint remains meaningful after zero-mass burnout.
+ double temperature=0;
  double aliveTime=0, meanRadius=0, meanRadiusSquared=0;
  double radiationEnergy=0, radiationCap=1, emissionEnergy=0;
  Vec3 gravityImpulse{};
