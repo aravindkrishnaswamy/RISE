@@ -62,6 +62,9 @@ namespace RISE
 			bool version2 = false, perNanometer = true;
 			Scalar cutoffKelvin = 0;
 
+			Scalar SampleTemperature(const RayIntersectionGeometric&) const;
+			Scalar V2Scale(Scalar) const;
+
 			// Given temperature and lambda, gives the intensity
 			// Uses Planck's radiation formula shown above
 			static Scalar IntensityForWavelength( const Scalar T, const Scalar lambda );

@@ -53,6 +53,8 @@ namespace RISE
 				const Scalar thickness_
 				);
 
+			virtual bool ReadsWorldPosition() const { return topEmitter.ReadsWorldPosition() || bottomEmitter.ReadsWorldPosition() || extinction.ReadsWorldPosition(); }
+
 			virtual RISEPel	emittedRadiance( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N ) const;
 			virtual Scalar	emittedRadianceNM( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N, const Scalar nm ) const;
 			virtual RISEPel	averageRadiantExitance() const;

@@ -18,11 +18,73 @@
 #include "../Utilities/GeometricUtilities.h"
 #include "../Utilities/PiecewiseLinearFunction.h"
 #include "../Animation/KeyframableHelper.h"
+#include "../Utilities/Color/RGBSpectra.h"
+#include "../Utilities/Color/ColorUtils.h"
+#include <array>
+#include <cmath>
 
 using namespace RISE;
 using namespace RISE::Implementation;
 
 static const Scalar NM_to_M = 1e-9;			// Convert an expression in nanometers to meters
+
+
+namespace {
+// V2 only. Keep the legacy constants and arithmetic in IntensityForWavelength.
+double PlanckExitance2019SI(double nm,double T,bool perNM) {
+ if(!(nm>0) || !std::isfinite(nm) || !(T>0) || !std::isfinite(T)) return 0;
+ constexpr double h=6.62607015e-34,c=299792458.0,k=1.380649e-23;
+ const double lambda=nm*1e-9, exponent=h*c/(lambda*k*T);
+ if(exponent>709.0) return 0;
+ return (2*PI*h*c*c)/(lambda*lambda*lambda*lambda*lambda*std::expm1(exponent))*(perNM?1e-9:1.0);
+}
+using LogXYZ=std::array<double,3>;
+constexpr unsigned BlackBodyTableSize=4096;
+XYZPel Integrate2019XYZ(double T,bool source) {
+ XYZPel sum(0,0,0);double ySum=0;
+ for(int nm=380;nm<=780;++nm) {
+  XYZPel cmf(0,0,0);if(!ColorUtils::XYZFromNM(cmf,Scalar(nm))) continue;
+  ySum+=cmf.Y;
+  const double weight=source?1:RGBIlluminantSpectrum::ReferenceIlluminant(nm);
+  sum=sum+cmf*(PlanckExitance2019SI(nm,T,true)*weight);
+ }
+ return sum*(1/ySum);
+}
+struct BlackBodyTables {
+ std::array<LogXYZ,BlackBodyTableSize> source,reflectance;
+ BlackBodyTables() {
+  for(unsigned i=0;i<BlackBodyTableSize;++i) {
+   const double T=200*std::exp(std::log(75.0)*i/(BlackBodyTableSize-1));
+   const auto a=Integrate2019XYZ(T,true),b=Integrate2019XYZ(T,false);
+   source[i]={{std::log(a.X),std::log(a.Y),std::log(a.Z)}};
+   reflectance[i]={{std::log(b.X),std::log(b.Y),std::log(b.Z)}};
+  }
+ }
+};
+static_assert(sizeof(BlackBodyTables)==192u*1024u,"two binary64 log-XYZ tables occupy192KiB");
+RISEPel Project2019(double T,bool source) {
+ if(T<200 || T>15000) return ColorUtils::XYZtoRec709RGB(Integrate2019XYZ(T,source));
+ static const BlackBodyTables tables;
+ const auto& table=source?tables.source:tables.reflectance;
+ const double x=std::log(T/200)/std::log(75.0)*(BlackBodyTableSize-1);
+ const unsigned index=std::min(unsigned(x),BlackBodyTableSize-2);
+ const double fraction=x-index;
+ const auto& a=table[index];const auto& b=table[index+1];
+ return ColorUtils::XYZtoRec709RGB(XYZPel(
+  std::exp(a[0]+fraction*(b[0]-a[0])),std::exp(a[1]+fraction*(b[1]-a[1])),std::exp(a[2]+fraction*(b[2]-a[2]))));
+}
+}
+Scalar BlackBodyPainter::SampleTemperature(const RayIntersectionGeometric& ri) const {
+ const double T=temperaturePainter?temperaturePainter->GetValuesAt(ri).v[0]:temperature;
+ return (!(T>0) || !std::isfinite(T) || T<cutoffKelvin || T<50)?0:T;
+}
+Scalar BlackBodyPainter::V2Scale(Scalar T) const {
+ if(!std::isfinite(scale) || scale<0) return 0;
+ if(!normalize) return scale;
+ const double peakNM=2.897771955185172e6/T;
+ const double peak=PlanckExitance2019SI(peakNM,T,perNanometer);
+ return peak>0?scale/peak:0;
+}
 
 Scalar BlackBodyPainter::IntensityForWavelength( const Scalar T, const Scalar lambda )
 {
@@ -100,23 +162,32 @@ BlackBodyPainter::~BlackBodyPainter( )
  if(temperaturePainter) temperaturePainter->release();
 }
 
-RISEPel BlackBodyPainter::GetColor( const RayIntersectionGeometric& ) const
+RISEPel BlackBodyPainter::GetColor( const RayIntersectionGeometric& ri ) const
 {
+ if(version2) { const double T=SampleTemperature(ri); return T>0?Project2019(T,false)*(V2Scale(T)*(perNanometer?1.0:1e9)):RISEPel(0,0,0); }
 	return reflectanceRGB;
 }
 
-RISEPel BlackBodyPainter::GetRadianceColor( const RayIntersectionGeometric& ) const
+RISEPel BlackBodyPainter::GetRadianceColor( const RayIntersectionGeometric& ri ) const
 {
+ if(version2) { const double T=SampleTemperature(ri); return T>0?Project2019(T,true)*(V2Scale(T)*(perNanometer?1.0:1e9)):RISEPel(0,0,0); }
 	return radianceRGB;
 }
 
 SpectralPacket BlackBodyPainter::GetSpectrum( const RayIntersectionGeometric& ri ) const
 {
+ if(version2) {
+  SpectralPacket packet(lambda_begin,lambda_end,numfreq); const double T=SampleTemperature(ri);
+  const double factor=T>0?V2Scale(T):0,delta=numfreq?(lambda_end-lambda_begin)/numfreq:0;
+  for(unsigned i=0;i<numfreq;++i) packet.SetAtIndex(i,T>0?PlanckExitance2019SI(lambda_begin+i*delta,T,perNanometer)*factor:0);
+  return packet;
+ }
 	return spectrum;
 }
 
 Scalar BlackBodyPainter::GetColorNM( const RayIntersectionGeometric& ri, const Scalar nm ) const
 {
+ if(version2) { const double T=SampleTemperature(ri); return T>0?PlanckExitance2019SI(nm,T,perNanometer)*V2Scale(T):0; }
 	return IntensityForWavelength(temperature, nm*NM_to_M) * effectiveScale;
 }
 
@@ -176,6 +247,7 @@ static Scalar EvalPlanck( const void* ctx, const Scalar nm )
 
 void BlackBodyPainter::RegenerateData( )
 {
+ if(version2) return;
 	Transformable::PreparedExternalMutationScope preparedMutation; if( !preparedMutation.IsValid() ) return;
 	// DL-464: the normalisation is recomputed from the AUTHORED scale every
 	// time (this used to divide `scale` in place, so each keyframed
