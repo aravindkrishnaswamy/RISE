@@ -11596,7 +11596,23 @@ bool Job::SetObjectTransformSource( const char* object, const char* source )
 		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = message;
 		return false;
 	};
-	if( !object || !source ) return false;
+	if( !object || !source ) return fail( "object and source must be supplied" );
+	if( std::string( source ) == "none" || !source[0] ) {
+		IObjectPriv* pObj = pObjectManager ? pObjectManager->GetItem( object ) : nullptr;
+		if( !pObj ) return fail( std::string( "standard_object `" ) + object + "`: no such object" );
+		// Only a tracked source owns these derived timelines. An ordinary
+		// object's authored animation must survive parser re-finalization.
+		if( transformSourceStates.count( object ) ) {
+			Implementation::Animator* animator = pScene ? dynamic_cast<Implementation::Animator*>( pScene->GetAnimator() ) : nullptr;
+			if( animator ) {
+				animator->RemoveKeyframes( pObj, "position", String() );
+				animator->RemoveKeyframes( pObj, "orientation", String() );
+			}
+		}
+		transformSourceObjects.erase( object );
+		transformSourceStates.erase( object );
+		return true;
+	}
 	const std::string text( source );
 	const auto dot = text.find( '.' ), open = text.find( '[' );
 	if( dot == std::string::npos || open == std::string::npos || open < dot || text.back() != ']' || open + 2 > text.size() - 1 )
@@ -17463,7 +17479,9 @@ bool Job::RemoveGeometry(
 	const char* name								///< [in] Name of the geometry to remove
 	)
 {
-	return pGeomManager->RemoveItem( name );
+	const bool removed = pGeomManager->RemoveItem( name );
+	if( removed && name ) simulatedGeometries.erase( name );
+	return removed;
 }
 
 //! Removes the given object from the scene
@@ -17486,7 +17504,18 @@ bool Job::RemoveObject(
 	// rebuild and TLAS rebuild beat a light sampler emitting from a position
 	// where no geometry is any more.
 	const bool hadChildren = pObjectManager->HasChildren( name );
+	if( pRObj && name && transformSourceStates.count( name ) ) {
+		Implementation::Animator* animator = pScene ? dynamic_cast<Implementation::Animator*>( pScene->GetAnimator() ) : nullptr;
+		if( animator ) {
+			animator->RemoveKeyframes( pRObj, "position", String() );
+			animator->RemoveKeyframes( pRObj, "orientation", String() );
+		}
+	}
 	const bool ok = pObjectManager->RemoveItem( name );
+	if( ok && name ) {
+		transformSourceObjects.erase( name );
+		transformSourceStates.erase( name );
+	}
 	if( ok && ( wasEmissive || hadInteriorMedium || hadChildren ) ) BumpSceneLightGen( pScene );
 	// Invalidate UNCONDITIONALLY on a successful removal, not just when the
 	// object had children.  The top-level BVH stores raw IObjectPriv pointers
