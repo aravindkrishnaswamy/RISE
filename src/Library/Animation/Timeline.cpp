@@ -137,10 +137,18 @@ bool Timeline::InsertKeyframe(
 	GlobalLog()->PrintNew( kf, __FILE__, __LINE__, "keyframe" );
 	safe_release( pKF );
 
+	// Keys usually arrive in time order (a simulated body has one per frame, in
+	// order): append to both lists.  Rebuilding them on every insertion makes a
+	// timeline of thousands of keys take seconds to minutes to build.
+	const bool inOrder = keyframes.empty() || time >= keyframes.back()->time;
 	keyframes.push_back( kf );
-	std::sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
+	if( inOrder ) {
+		runtimekeyframes.push_back( KeyframeParameterDispatch( kf->param ) );
+	} else {
+		std::sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
+		CreateRuntimeKeyframesList();
+	}
 	EvaluateRange();
-	CreateRuntimeKeyframesList();
 	return true;
 }
 
