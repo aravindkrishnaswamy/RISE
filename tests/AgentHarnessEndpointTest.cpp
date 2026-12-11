@@ -2014,18 +2014,21 @@ static void TestP5WindowPoll( const std::string& scenePath )
 	const SceneEditController::AgentCommitResult r =
 		C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
 	double a0 = 0, a1 = 0; unsigned int an = 0;
-	C.GetAnimationOptions( a0, a1, an );
+	const auto readRange = [&]() {   // non-blocking: false while a pass starts or ends
+		for( int i = 0; i < 2000 && !C.GetAnimationOptions( a0, a1, an ); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+	};
+	readRange();
 	Check( r.applied && a1 == 5.0 && depth() == d0 + 1, "P5 poll: (premise) the user shortens the timeline: " + std::string( r.message.c_str() ) );
 	SceneEditController::PlayheadPoll p = poll( 8.0 );
 	Check( p.moved && p.time == 5.0 && C.Editor().LastSceneTime() == 5.0, "P5 poll: the playhead comes back inside it: " + std::to_string( p.time ) );
 	Check( depth() == d0 + 1, "P5 poll MONEY: which is no undo step: " + std::to_string( depth() - d0 ) );
 	Check( UndoOnce( S.controller ), "P5 poll: Cmd-Z" );
-	C.GetAnimationOptions( a0, a1, an );
+	readRange();
 	Check( a1 == 10.0, "P5 poll MONEY: undoes the user's edit: " + std::to_string( a1 ) );
 	for( int i = 0; i < 5; ++i ) Check( !poll( 5.0 ).moved, "P5 poll: and the next polls leave it alone" );
 	Check( depth() == d0 && redos() == 1, "P5 poll MONEY: the redo is still there" );
 	Check( C.Redo(), "P5 poll: redo" );
-	C.GetAnimationOptions( a0, a1, an );
+	readRange();
 	Check( a1 == 5.0, "P5 poll: works" );
 	UndoOnce( S.controller );
 
@@ -2171,7 +2174,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		Check( ok( idle ) && !idle.get( "playing" ).asBool( true ) && std::fabs( C.Editor().LastSceneTime() - 0.5 ) < 1e-9, "P5 with nothing playing a seek moves the playhead: " + msg( idle ) );
 		const JsonValue far = call( sid, "sim_seek", "{\"time\":1e9}" );
 		double a0 = 0, a1 = 0; unsigned int an = 0;
-		C.GetAnimationOptions( a0, a1, an );
+		for( int i = 0; i < 2000 && !C.GetAnimationOptions( a0, a1, an ); ++i ) sleepMs( 1 );
 		Check( ok( far ) && std::fabs( far.get( "time" ).asNumber() - a1 ) < 1e-9 && a1 < 100, "P5 clamped to the timeline: " + msg( far ) );
 		Check( UndoLabelOf( S.controller ) == undo1 && redo1 == C.RedoLabel().c_str() && !redo1.empty(),
 		       "P5 live playback, stop and seeks leave the undo and redo stacks alone (" + undo1 + " / " + redo1 + ")" );
