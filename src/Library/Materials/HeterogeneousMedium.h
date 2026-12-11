@@ -544,6 +544,11 @@ namespace RISE
 		bool m_forTestBlockFireDerivedRebuild;
 		bool m_valid;
 		bool m_sequenceBacked;
+		bool m_bound = true;
+		bool m_dynamicScalarSources = false;
+		const IScalarPainter* m_scalarSources[6]{};
+		std::uint64_t m_scalarSourceGenerations[6]{};
+		bool ScalarSourcesChanged() const;
 		/// Inputs of RecomputeFireFidelity besides the frame's condensed
 		/// inventory: the bound sequence's source qualification (empty for
 		/// static_authored media) and whether the medium carries chem
@@ -627,7 +632,7 @@ namespace RISE
 		{
 			m_fireDerivedStructuresCurrent = false;
 		}
-		bool RebuildFireDerivedStructuresForRender();
+		bool RebuildFireDerivedStructuresForRender(std::function<void()>* rollback = nullptr);
 		bool FlatCellEmpty(
 			const int cx,
 			const int cy,
@@ -778,10 +783,12 @@ namespace RISE
 			);
 
 		bool IsValid() const { return m_valid; }
-		bool IsTimeVaryingMedium() const override { return m_sequenceBacked; }
+		bool IsTimeVaryingMedium() const override { return m_sequenceBacked && m_bound; }
+		bool IsBound() const { return m_bound; }
+		bool HasDynamicScalarSources() const { return m_dynamicScalarSources; }
 		bool FireDerivedStructuresCurrent() const
 		{
-			return m_fireDerivedStructuresCurrent;
+			return m_fireDerivedStructuresCurrent && !ScalarSourcesChanged();
 		}
 		bool BindSequencePreparationController(
 			Implementation::FireSequencePreparationController& controller,
@@ -870,7 +877,7 @@ namespace RISE
 			const Scalar nm
 			) const override;
 
-		bool IsFireMedium() const override { return true; }
+		bool IsFireMedium() const override { return IsBound(); }
 		/// Fire scattering is wavelength/local-mixture bound.  Returning no
 		/// legacy phase makes an accidental GetPhaseFunction fallback fail
 		/// closed instead of silently using the constructor's base-class phase.

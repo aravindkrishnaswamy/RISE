@@ -44,6 +44,7 @@ double Voxel(const Simulation::GridChannel& channel,const std::int64_t x,const s
  return Value(channel.background[0]);
 }
 }
+bool SimulatedGridScalarPainter::HasSamples() const { return state_&&state_->present; }
 void SimulatedGridScalarPainter::ConfigureBinding(std::filesystem::path root,std::string simulation) {
  bindingRoot_=std::move(root);simulationName_=std::move(simulation);
 }

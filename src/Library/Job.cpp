@@ -2117,6 +2117,7 @@ void Job::DestroyContainers()
 	// Release all named media
 	{
 		fireAuthoredConfigDigests.clear();
+	fireAuthoredInputs.clear();
 		fireSequenceControllers.clear();
 		fireSequenceManifests.clear();
 		MediumMap::iterator it;
@@ -10350,6 +10351,9 @@ std::string Job::FinalizeFireAuthoredConfigDigest(
 		{ "chem_spd_definitions", RISECBOR64::Value::ArrayValue(chemDefinitions) }
 	},"static_fire_medium_authored_config_v1",
 		"resolved static fire-medium authoring",resolvedRecord) ) return std::string();
+	FireAuthoredInputs inputs;inputs.parameters=authoredParameterRecord;
+	if(chemSPDs)for(unsigned band=0;band<3;++band)inputs.chemSPDs[band]=chemSPDs[band];
+	fireAuthoredInputs[&medium]=std::move(inputs);
 	return RISECBOR64::SHA256Hex(resolvedRecord);
 }
 
@@ -12192,6 +12196,38 @@ bool Job::RefreshPointsSources(bool& changed,std::string& error)
   }
  }
  return ok;
+}
+
+bool Job::RefreshDynamicFireMedia(std::string& error,std::function<void()>* rollback)
+{
+ struct Changes {
+  std::vector<std::function<void()>> undo;
+  ~Changes(){for(auto i=undo.rbegin();i!=undo.rend();++i)if(*i)(*i)();}
+ } changes;
+ for(const auto& named:mediaMap) {
+  auto* medium=dynamic_cast<MultichannelHeterogeneousMedium*>(named.second);
+  if(!medium||!medium->HasDynamicScalarSources()||medium->FireDerivedStructuresCurrent())continue;
+  const auto authored=fireAuthoredInputs.find(medium);
+  if(authored==fireAuthoredInputs.end()){error="dynamic fire authored inputs are unavailable";return false;}
+  const auto inputs=authored->second;
+  std::function<void()> restoreMedium;
+  if(!medium->RebuildFireDerivedStructuresForRender(&restoreMedium)){error="dynamic fire scalar channel bake failed";return false;}
+  const auto oldDigest=fireAuthoredConfigDigests.find(medium);
+  const bool hadDigest=oldDigest!=fireAuthoredConfigDigests.end();
+  const std::string savedDigest=hadDigest?oldDigest->second:std::string();
+  changes.undo.push_back([this,medium,restoreMedium,hadDigest,savedDigest] {
+   if(restoreMedium)restoreMedium();
+   if(hadDigest)fireAuthoredConfigDigests[medium]=savedDigest;else fireAuthoredConfigDigests.erase(medium);
+  });
+  const auto digest=FinalizeFireAuthoredConfigDigest(*medium,inputs.parameters,inputs.chemSPDs.data());
+  if(digest.empty()){error="dynamic fire provenance refresh failed";return false;}
+  fireAuthoredConfigDigests[medium]=digest;
+ }
+ if(rollback) {
+  const auto undo=changes.undo;
+  *rollback=[undo]{for(auto i=undo.rbegin();i!=undo.rend();++i)if(*i)(*i)();};
+ }
+ changes.undo.clear();return true;
 }
 
 bool Job::SetFireFidelityMode( const char* mode )
@@ -15834,10 +15870,13 @@ namespace
 			undo_.emplace_back();
 			return asset.PrepareAssetForRender(support,error,&undo_.back());
 		}
+		bool PrepareDynamicFire(Job& job,std::string& error) {
+			undo_.emplace_back();return job.RefreshDynamicFireMedia(error,&undo_.back());
+		}
 		void Commit() { undo_.clear(); }
 	};
 
-	bool PrepareInitialInputs(
+	bool PrepareInitialInputs(Job& job,
 		const std::vector<std::shared_ptr<Implementation::FireSequencePreparationController>>& controllers,
 		const std::vector<ITimeVaryingAssetProvider*>& assets,const RenderTimeSupport& support,
 		PreparedFireChanges& changes,std::string& error)
@@ -15845,7 +15884,7 @@ namespace
 		for(auto* asset:assets)if(!changes.PrepareAsset(*asset,support,error))return false;
 		const Implementation::FireSequenceRenderTimeSupport fireSupport{support.nominal,support.open,support.close};
 		for(const auto& controller:controllers)if(!changes.Prepare(*controller,fireSupport,error))return false;
-		return true;
+		return changes.PrepareDynamicFire(job,error);
 	}
 
 	//! The per-frame preparation controller handed to the rasterizer: fire
@@ -15858,15 +15897,16 @@ namespace
 		std::function<bool(const RenderTimeSupport&)> afterPrepare_;
 		std::vector<ITimeVaryingAssetProvider*> assets_;
 		std::vector<ITimeVaryingAssetProvider*> frozenAssets_;
+		Job* job_;
 		bool assetsAtNominal_ = false;
 		bool Frozen() const { return !leases_.empty() || !frozenAssets_.empty(); }
 	public:
 		FireSequencePreparationGroup(
 			std::vector<std::shared_ptr<Implementation::FireSequencePreparationController> > controllers,
 			std::function<bool(const RenderTimeSupport&)> afterPrepare,
-			std::vector<ITimeVaryingAssetProvider*> assets = {} )
+			std::vector<ITimeVaryingAssetProvider*> assets = {}, Job* job = nullptr )
 			: controllers_(std::move(controllers)), afterPrepare_(std::move(afterPrepare)),
-			  assets_(std::move(assets)) {}
+			  assets_(std::move(assets)), job_(job) {}
 		//! Simulation M3c: a still rendered through RasterizeScene (the
 		//! editor's viewport) gives no ray a sample time, so deformation keys
 		//! would only widen the mesh's boxes: assets install at the nominal
@@ -15884,6 +15924,7 @@ namespace
 				RenderTimeSupport{support.nominal,support.nominal,support.nominal} : support;
 			for( ITimeVaryingAssetProvider* asset : assets_ )
 				if( !changes.PrepareAsset(*asset,assetSupport,error) ) return false;
+			if(job_&&!changes.PrepareDynamicFire(*job_,error))return false;
 			if( afterPrepare_ && !afterPrepare_(support) ) {
 				error="prepared fire fidelity publication failed"; return false;
 			}
@@ -15955,7 +15996,7 @@ bool Job::PredictRasterizationTime(
 				return PrepareFireRenderFidelityMetadata(false) &&
 					AuthorizeFireRasterizer(pRasterizer,
 						FireRenderPreflightAuthorization::Prediction);
-			},ActiveTimeVaryingAssets());
+			},ActiveTimeVaryingAssets(),this);
 		nMs=pRasterizer->PredictTimeToRasterizeScenePrepared(*pScene,*pSampling,
 			actual,Scalar(animOptions.time_start),preparation);
 	} else {
@@ -16164,6 +16205,8 @@ bool Job::PrepareFireRenderFidelityMetadata(
 	if( !pScene || !pRasterizer ) {
 		return false;
 	}
+	std::string scalarError;
+	if(!RefreshDynamicFireMedia(scalarError)){GlobalLog()->PrintEx(eLog_Error,"%s",scalarError.c_str());return false;}
 	ClearFireRasterizerAuthorization(pRasterizer);
 	if( !SceneHasActiveFireMedium(*pScene) ) {
 		pScene->SetFireTemporalHold(false);
@@ -16295,6 +16338,8 @@ bool Job::PrepareExternalFireAtTime(
 	IRasterizer* rasterizer, const char* rasterizerKind, const FireExternalRenderConfig& config,
 	const Implementation::FireSequenceRenderTimeSupport* support )
 {
+	std::string scalarError;
+	if(!RefreshDynamicFireMedia(scalarError)){GlobalLog()->PrintEx(eLog_Error,"%s",scalarError.c_str());return false;}
 	ClearFireRasterizerAuthorization(rasterizer);
 	if( pScene && !SceneHasActiveFireMedium(*pScene) ) {
 		pScene->SetFireTemporalHold(false);
@@ -16392,6 +16437,7 @@ bool Job::RasterizeExternalStillAtTime(IRasterizer* rasterizer, const char* rast
 	const auto support=ComputePathTimeSupport(*pScene,nominalTime,region,2u);
 	for(const auto& controller:controllers)if(!initialChanges.Prepare(*controller,
 		{support.nominal,support.open,support.close},preparationError))return false;
+	if(!initialChanges.PrepareDynamicFire(*this,preparationError))return false;
 	if( !rasterizer || !PrepareExternalFireAtTime(
 		rasterizer,rasterizerKind,config,nullptr) ) return false;
 	renderRollback.ArmPixelStateForFire();
@@ -16401,7 +16447,7 @@ bool Job::RasterizeExternalStillAtTime(IRasterizer* rasterizer, const char* rast
 			return PrepareExternalFireAtTime(
 				rasterizer,rasterizerKind,config,nullptr) && AuthorizeFireRasterizer(
 					rasterizer,FireRenderPreflightAuthorization::Render);
-		},assets);
+		},assets,this);
 	preparation.InstallAssetsAtNominal();
 	if( !AuthorizeFireRasterizer(
 		rasterizer,FireRenderPreflightAuthorization::Render) ) return false;
@@ -16869,7 +16915,7 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 	if(pScene->HasTimeVaryingMedia()&&activeSequenceControllers.empty())return false;
 	const auto assets=ActiveTimeVaryingAssets();
 	PreparedFireChanges initialChanges;
-	if(!PrepareInitialInputs(activeSequenceControllers,assets,
+	if(!PrepareInitialInputs(*this,activeSequenceControllers,assets,
 		ComputePathTimeSupport(*pScene,nominalTime,nullptr,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
 	if( !PrepareFireRenderFidelityMetadata(
@@ -16886,7 +16932,7 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 				animOptions.invert_fields,nullptr,nullptr,nullptr,true) &&
 				AuthorizeFireRasterizer(pRasterizer,
 					FireRenderPreflightAuthorization::Render);
-		},assets);
+		},assets,this);
 
 	IRasterizeSequence* pSeq = RasterizeSequenceFromResolution(resolvedSequence);
 	if( !pSeq ) return false;
@@ -16970,7 +17016,7 @@ bool Job::RasterizeAnimationOwned(
 			const auto assets=ActiveTimeVaryingAssets();
 			const double nominal=time_start+(num_frames>1u?double(frame)*(time_end-time_start)/double(num_frames-1u):0.0);
 			PreparedFireChanges initialChanges;
-			if(!PrepareInitialInputs(activeControllers,assets,
+			if(!PrepareInitialInputs(*this,activeControllers,assets,
 				ComputePathTimeSupport(*pScene,nominal,nullptr,2u),initialChanges,preparationError))return false;
 			ResolvedRasterSequence resolved;
 			if( !pRasterizer || !PrepareFireRenderFidelityMetadata(time_start,time_end,
@@ -17005,7 +17051,7 @@ bool Job::RasterizeAnimationOwned(
 						do_fields,invert_fields,&frame,nullptr,nullptr,true) &&
 						AuthorizeFireRasterizer(pRasterizer,
 							FireRenderPreflightAuthorization::Render);
-				},assets);
+				},assets,this);
 			if( !AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render) ) {
 				return false;
 			}
@@ -17099,7 +17145,7 @@ bool Job::RasterizeRegion(
 	if(pScene->HasTimeVaryingMedia()&&controllers.empty())return false;
 	const auto assets=ActiveTimeVaryingAssets();
 	PreparedFireChanges initialChanges;
-	if(!PrepareInitialInputs(controllers,assets,
+	if(!PrepareInitialInputs(*this,controllers,assets,
 		ComputePathTimeSupport(*pScene,animOptions.time_start,&rc,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
 	if( !PrepareFireRenderFidelityMetadata(animOptions.time_start,
@@ -17144,7 +17190,7 @@ bool Job::RasterizeRegion(
 				return PrepareFireRenderFidelityMetadata(animOptions.time_start,animOptions.time_end,
 					animOptions.num_frames,animOptions.do_fields,animOptions.invert_fields,nullptr,&rc,nullptr,true) &&
 					AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render);
-			},assets);
+			},assets,this);
 		pRasterizer->RasterizeScenePrepared(*pScene,animOptions.time_start,preparation,&rc,pSeq);
 	}else pRasterizer->RasterizeScene(*pScene,&rc,pSeq);
 	if( !FireRasterizerLastRenderCompleted(pRasterizer) ) return false;
@@ -21188,7 +21234,7 @@ bool Job::RasterizeAnimationUsingOptions(
 				return PrepareFireRenderFidelityMetadata(aTs,aTe,aNf,aDf,aInvf,
 					&frame,nullptr,nullptr,true) && AuthorizeFireRasterizer(
 						pRasterizer,FireRenderPreflightAuthorization::Render);
-			},ActiveTimeVaryingAssets());
+			},ActiveTimeVaryingAssets(),this);
 		if( !AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render) ) {
 			return false;
 		}

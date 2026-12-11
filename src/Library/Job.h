@@ -413,6 +413,11 @@ namespace RISE
 		typedef std::map<String, IMedium*>		MediumMap;
 		MediumMap									mediaMap;				// Named participating media
 		std::map<const IMedium*, std::string>		fireAuthoredConfigDigests;
+		struct FireAuthoredInputs {
+			std::vector<unsigned char> parameters;
+			std::array<const IFunction1D*,3> chemSPDs{};
+		};
+		std::map<const IMedium*,FireAuthoredInputs> fireAuthoredInputs;
 		std::map<const IMedium*, std::shared_ptr<Implementation::FireSequenceManifest> >
 											fireSequenceManifests;
 		std::map<const IMedium*, std::shared_ptr<Implementation::FireSequencePreparationController> >
@@ -2463,6 +2468,7 @@ namespace RISE
 		bool AddSimulatedGridScalarPainterImpl(const char* name, const char* cache,
 			const char* source, const SimulatedGridScalarPainterOptions& options);
 		bool RefreshGridSources(bool& changed, std::string& error);
+		bool RefreshDynamicFireMedia(std::string& error, std::function<void()>* rollback = nullptr);
 		bool HasTimeVaryingAssets();
 		bool RefreshPointsSources(bool& changed, std::string& error);
 		bool AddSimulatedPointsGeometryV2(const char* name, const char* cache, const SimulatedPointsGeometryV2Options& options);

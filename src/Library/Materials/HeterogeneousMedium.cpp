@@ -14,6 +14,7 @@
 
 #include "pch.h"
 #include "HeterogeneousMedium.h"
+#include "../Painters/SimulatedGridScalarPainter.h"
 #include "HenyeyGreensteinPhaseFunction.h"
 #include "../Intersection/RayIntersectionGeometric.h"
 #include "../Utilities/FiniteMath.h"
@@ -2305,6 +2306,15 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_valid( false ),
 	  m_sequenceBacked( false )
 {
+	const IScalarPainter* scalarSources[6]={&carbonPainter,&temperaturePainter,condensedPainter,chemCHPainter,chemC2Painter,chemCO2Painter};
+	for(unsigned i=0;i<6;++i) {
+		m_scalarSources[i]=scalarSources[i];
+		if(scalarSources[i])scalarSources[i]->addref();
+		if(const auto* grid=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(scalarSources[i])) {
+			m_dynamicScalarSources=true;m_scalarSourceGenerations[i]=grid->PortGeneration();
+			if(!grid->HasSamples())m_bound=false;
+		}
+	}
 	const IScalarPainter* chemPainters[3] = {
 		chemCHPainter, chemC2Painter, chemCO2Painter };
 	const IFunction1D* chemSPDs[3] = { chemCHSPD, chemC2SPD, chemCO2SPD };
@@ -2406,16 +2416,16 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	}
 
 	m_pCarbonAccessor = BakeScalarChannel(
-		carbonPainter, volWidth, volHeight, volDepth, bboxMin, bboxMax, "carbon", false );
+		m_bound ? carbonPainter : SequenceZeroPainter(), volWidth, volHeight, volDepth, bboxMin, bboxMax, "carbon", false );
 	if( !m_pCarbonAccessor ) return;
 
 	m_pTemperatureAccessor = BakeScalarChannel(
-		temperaturePainter, volWidth, volHeight, volDepth, bboxMin, bboxMax, "temperature", true );
+		m_bound ? temperaturePainter : SequenceTemperaturePainter(), volWidth, volHeight, volDepth, bboxMin, bboxMax, "temperature", true );
 	if( !m_pTemperatureAccessor ) return;
 	if( condensedPainter ) {
 		Scalar maximumCondensed = 0.0;
 		m_pCondensedAccessor = BakeScalarChannel(
-			*condensedPainter, volWidth, volHeight, volDepth,
+			m_bound ? *condensedPainter : SequenceZeroPainter(), volWidth, volHeight, volDepth,
 			bboxMin, bboxMax, "condensed", false, &maximumCondensed );
 		if( !m_pCondensedAccessor ) return;
 		m_hasNonzeroCondensedInventory = maximumCondensed > 0.0;
@@ -2438,7 +2448,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		static const char* chemNames[3] = { "chem_CH", "chem_C2", "chem_CO2" };
 		for( unsigned int band = 0; band < 3u; ++band ) {
 			m_pChemAccessor[band] = BakeScalarChannel(
-				*chemPainters[band], volWidth, volHeight, volDepth,
+				m_bound ? *chemPainters[band] : SequenceZeroPainter(), volWidth, volHeight, volDepth,
 				bboxMin, bboxMax, chemNames[band], false );
 			if( !m_pChemAccessor[band] ) return;
 		}
@@ -2525,6 +2535,7 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 
 MultichannelHeterogeneousMedium::~MultichannelHeterogeneousMedium()
 {
+	for(auto*& source:m_scalarSources)safe_release(source);
 	safe_release( m_pCarbonAccessor );
 	safe_release( m_pTemperatureAccessor );
 	safe_release( m_pCondensedAccessor );
@@ -2742,8 +2753,47 @@ void MultichannelHeterogeneousMedium::RecomputeFireFidelity()
 		m_hasChemRecord,m_sequenceBacked,m_sourceQualification);
 }
 
-bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender()
+bool MultichannelHeterogeneousMedium::ScalarSourcesChanged() const
 {
+ if(!m_dynamicScalarSources||m_sequenceBacked)return false;
+ for(unsigned i=0;i<6;++i)
+  if(const auto* grid=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(m_scalarSources[i]))
+   if(grid->PortGeneration()!=m_scalarSourceGenerations[i])return true;
+ return false;
+}
+
+bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std::function<void()>* rollback)
+{
+	if(ScalarSourcesChanged()) {
+		if(m_forTestBlockFireDerivedRebuild)return false;
+		// A candidate medium validates and bakes every channel before the live
+		// sampling state changes. Its destructor releases the previous state.
+		auto* candidate=new MultichannelHeterogeneousMedium(*m_scalarSources[0],*m_scalarSources[1],
+			m_scalarSources[2],m_scalarSources[3],m_scalarSources[4],m_scalarSources[5],
+			m_pChemSPD[0],m_pChemSPD[1],m_pChemSPD[2],m_chemIntervalMin[0],m_chemIntervalMax[0],
+			m_chemIntervalMin[1],m_chemIntervalMax[1],m_chemIntervalMin[2],m_chemIntervalMax[2],
+			m_volWidth,m_volHeight,m_volDepth,m_bboxMin,m_bboxMax,m_sceneUnitMeters,m_optics,*m_pPhase);
+		if(!candidate->IsValid()){candidate->release();return false;}
+		if(m_effectiveAbsorptionAblation!=NoEffectiveAbsorptionAblation &&
+			(!candidate->ForTest_SetEffectiveAbsorptionAblation(m_effectiveAbsorptionAblation) ||
+			 !candidate->RebuildFireDerivedStructuresForRender())){candidate->release();return false;}
+		const auto majorant=m_fireMajorantGeneration,emission=m_fireEmissionGeneration;
+		const bool oldBound=m_bound;
+		std::array<std::uint64_t,6> oldGenerations;
+		for(unsigned i=0;i<6;++i)oldGenerations[i]=m_scalarSourceGenerations[i];
+		auto previous=std::make_shared<FrameStorage>();
+		std::function<void()> restore=[this,previous,oldBound,oldGenerations] {
+			previous->Swap(*this);m_bound=oldBound;
+			for(unsigned i=0;i<6;++i)m_scalarSourceGenerations[i]=oldGenerations[i];
+		};
+		previous->Swap(*this);
+		FrameStorage next;next.Swap(*candidate);next.Swap(*this);
+		m_bound=candidate->m_bound;
+		m_fireMajorantGeneration=majorant+1;m_fireEmissionGeneration=emission+1;
+		for(unsigned i=0;i<6;++i)m_scalarSourceGenerations[i]=candidate->m_scalarSourceGenerations[i];
+		candidate->release();if(rollback)*rollback=std::move(restore);return true;
+	}
+
 	m_fireDerivedStructuresCurrent = false;
 	RecomputeFireFidelity();
 	if( m_forTestBlockFireDerivedRebuild || !m_valid ||

@@ -16,6 +16,7 @@
 #include "../Painters/SimulatedGridScalarPainter.h"
 #include "../Interfaces/IScalarPainterManager.h"
 #include "../Interfaces/IJobPriv.h"
+#include "../Job.h"
 #include "../Interfaces/ILog.h"
 #include "../Simulation/SimulationHost.h"
 #include "../Simulation/SimulationTimeline.h"
@@ -96,6 +97,10 @@ bool RISE::Implementation::InstallSimulatedMeshesAtTime( IJobPriv& job, const do
 			std::string why;
 			if(!painter->PrepareAssetForRender(support,why,nullptr)){if(ok)error="`"+name+"`: "+why;ok=false;}
 		}
+	}
+	if(auto* concrete=dynamic_cast<Job*>(&job)) {
+		std::string why;
+		if(!concrete->RefreshDynamicFireMedia(why)){if(ok)error=why;ok=false;}
 	}
 	scene->GetObjects()->InvalidateSpatialStructure();
 	job.BumpLightTopologyGeneration();

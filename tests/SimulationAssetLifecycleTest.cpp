@@ -7,6 +7,9 @@
 #include "../src/Library/Painters/SimulatedGridScalarPainter.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
 #include <cstring>
+#include "../src/Library/Materials/HeterogeneousMedium.h"
+#include "../src/Library/Materials/HenyeyGreensteinPhaseFunction.h"
+#include "../src/Library/Painters/UniformScalarPainter.h"
 #include "../src/Library/Geometry/SimulatedPointsGeometry.h"
 #include "../src/Library/SceneEditor/LiveSimulation.h"
 #include "../src/Library/Simulation/SimulationTimeline.h"
@@ -203,6 +206,37 @@ int main() {
    check(!dynamic_cast<IFireRasterizerState*>(renderJob->GetRasterizer())->LastRenderCompleted(),"prepared MLT refusal clears prior completion");
   }
   if(renderApi)renderApi->release();
+ }
+ {
+  Simulation::GridSourceOptions fireOptions;fireOptions.output="volume";
+  auto* temperature=Implementation::SimulatedGridScalarPainter::CreateUnbound(fireOptions);
+  auto* carbon=new Implementation::UniformScalarPainter(1e-6);
+  auto* phase=new HenyeyGreensteinPhaseFunction(0);
+  struct RebuildableFire:MultichannelHeterogeneousMedium {
+   using MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium;
+   using MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender;
+  };
+  auto* fire=new RebuildableFire(*carbon,*temperature,2,2,2,Point3(0,0,0),Point3(1e-6,1e-6,1e-6),
+   1,0.3,1800,0.2,0.2,5,1,0.2,0.2,*phase);
+  carbon->release();phase->release();
+  check(fire->IsValid() && !fire->IsBound() && !fire->IsFireMedium() && fire->LookupCarbon(Point3(0,0,0))==0,"unbound grid-driven fire defers temperature bake and is transparent");
+  std::unique_ptr<Simulation::GridCacheSource> source;
+  check(Simulation::GridCacheSource::Open(partialRoot,fireOptions,source,error) && temperature->RebindSource(source,error),"fire temperature grid binds");
+  const bool staleFire=!fire->FireDerivedStructuresCurrent();const bool rebuiltFire=fire->RebuildFireDerivedStructuresForRender();
+  check(staleFire && rebuiltFire && fire->IsBound() && fire->IsFireMedium() && fire->LookupTemperature(Point3(5e-7,5e-7,5e-7))>699,"grid-driven fire rebakes on source generation");
+
+  std::unique_ptr<Simulation::GridCacheSource> rebound;
+  check(Simulation::GridCacheSource::Open(partialRoot,fireOptions,rebound,error) && temperature->RebindSource(rebound,error),"fire transactional rebake source changes");
+  const auto previousEmission=fire->ForTest_FireEmissionGeneration();std::function<void()> restoreFire;
+  check(fire->RebuildFireDerivedStructuresForRender(&restoreFire) && bool(restoreFire),"fire rebake provides rollback");
+  if(restoreFire)restoreFire();
+  check(fire->ForTest_FireEmissionGeneration()==previousEmission && fire->IsBound(),"fire rollback restores prior derived generation and binding");
+  const auto majorant=fire->ForTest_FireMajorantGeneration();
+  std::unique_ptr<Simulation::GridCacheSource> old;
+  check(temperature->UnbindSource(old,error) && fire->RebuildFireDerivedStructuresForRender() && !fire->IsFireMedium() && fire->LookupCarbon(Point3(0,0,0))==0 && fire->ForTest_FireMajorantGeneration()>majorant,"grid-driven fire unbind clears old volume and advances derived generation");
+  temperature->release(); // the medium owns the retained scalar input
+  check(fire->RebuildFireDerivedStructuresForRender(),"grid-driven fire retains scalar painter lifetime");
+  fire->release();
  }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
