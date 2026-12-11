@@ -59,6 +59,14 @@ Registry& TheRegistry()
 }
 } // namespace
 
+double EstimateParameter(const RISECBOR64::Value& parameters, const char* key, double fallback)
+{
+	const RISECBOR64::Value* v = parameters.Find(key);
+	if (v && v->GetType() == RISECBOR64::Value::UnsignedInteger) return static_cast<double>(v->GetIntegerArgument());
+	if (v && v->GetType() == RISECBOR64::Value::Float64) return v->GetFloat();
+	return fallback;
+}
+
 const SchemaParameter* FindSchemaParameter(const ParameterSchema& schema, const std::string& name)
 {
 	for (const auto& p : schema.parameters) if (p.name == name) return &p;

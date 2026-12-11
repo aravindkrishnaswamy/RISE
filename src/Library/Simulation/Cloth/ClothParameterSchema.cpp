@@ -247,6 +247,22 @@ bool SkinFrictionText(const std::string& text)
 
 // Builds the authoritative cloth.shell parameter schema (scalar/enum/vector defaults,
 // mode overrides, repeatable chunk directives, and mesh.v2 surface output).
+// Measured on the development Mac (vertices: setup time, peak memory): 2,601: 0.05 s, 237 MiB;
+// 10,201: 0.36 s, 897 MiB; 40,000: 3.5 s, 3.4 GiB; 90,000: 15 s, 7.7 GiB.  Configure lists every
+// stiffness block in canonical CBOR to name the coupling ports' index spaces, which is most of it.
+// A mesh collider adds 25 ns and 40 bytes per encoded byte (719,000 triangles: 0.3 s, 500 MB).
+// Each output frame keeps position, velocity and normal (36 bytes per vertex).
+SetupEstimate EstimateSetup(const V& parameters, std::uint64_t inputBytes)
+{
+	const double n = EstimateParameter(parameters, "vertices_u", 51)*EstimateParameter(parameters, "vertices_v", 51);
+	const double frames = EstimateParameter(parameters, "frames", 121);
+	SetupEstimate e;
+	e.seconds = 0.36*std::pow(n/10201, 1.71) + 2.5e-8*static_cast<double>(inputBytes) + EstimateParameter(parameters, "pace_ms", 0)/1000;
+	e.bytes = static_cast<std::uint64_t>(11.0*1048576 + 91136*n + 40.0*static_cast<double>(inputBytes) + 36*n*frames);
+	e.size = std::to_string(static_cast<std::uint64_t>(n)) + " vertices, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
+	return e;
+}
+
 ParameterSchema Build()
 {
 	ParameterSchema s;
@@ -356,6 +372,7 @@ ParameterSchema Build()
 		"connection, e.g. from a rigid body's body_state via rigid_surface); the cloth then offers `collider_reaction`");
 	s.outputs = {{"surface", "mesh.v2", "The sheet: positions (m), velocities (m/s), normals, material UVs (m)"}};
 	s.translate = Translate;
+	s.estimateSetup = EstimateSetup;
 	return s;
 }
 } // namespace

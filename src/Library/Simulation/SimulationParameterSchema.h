@@ -76,6 +76,17 @@ struct SchemaTranslation {
 	std::vector<std::string> sceneInputs;  // scene elements (objects) read, in first-use order
 };
 
+//! Doc 93 P5: what setting one configuration up in this process costs, and what
+//! its whole run keeps in memory, from the parameters alone.
+struct SetupEstimate {
+	double seconds = 0;        // Configure, Start and the first output: nothing can interrupt them
+	std::uint64_t bytes = 0;   // peak of the setup plus every output frame a live run keeps
+	std::string size;          // what drives it, for a message: "40,000 vertices"
+};
+
+//! A numeric parameter for such an estimate, or `fallback` when it is not stated (or not a number).
+double EstimateParameter(const RISECBOR64::Value& parameters, const char* key, double fallback);
+
 struct ParameterSchema {
 	std::string solverId;
 	std::string summary;                // one paragraph for the chunk description
@@ -111,6 +122,11 @@ struct ParameterSchema {
 	//! and the Capabilities cost/memory estimates.  Null: left at their
 	//! defaults.  Never changes the key, the epoch or the outputs.
 	std::function<void(const RISECBOR64::Value& effective, SolverDescription& d)> describeUnkeyed;
+	//! Doc 93 P5, additive: SetupEstimate without Configure, which is the very
+	//! cost being estimated.  `parameters` are the authored ones (defaults may be
+	//! missing); `inputBytes` is the encoded size of the scene inputs at t = 0.
+	//! Null: the solver does not run live inside an application.
+	std::function<SetupEstimate(const RISECBOR64::Value& parameters, std::uint64_t inputBytes)> estimateSetup;
 };
 
 //! A schema entry by name, or null.
