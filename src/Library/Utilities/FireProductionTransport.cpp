@@ -20,6 +20,7 @@
 
 #include "pch.h"
 #include "FireProductionTransport.h"
+#include "ExactContentHashMemo.h"
 #include "FireCase.h"
 
 #include "FireProductionAdvection.h"
@@ -198,73 +199,16 @@ namespace RISE
 			hash=FireProductionFNV1aWords(hash,words.data(),words.size(),8u,0u);
 		}
 
-		//! Exact memo for a pure content hash. A hit requires every input byte (and
-		//! every input length) to equal the retained copy of the last computed input,
-		//! so it returns precisely the value the hash would recompute; any change
-		//! in content recomputes. Seal checks re-hash the same immutable packet
-		//! several times per step; this keeps each check without the repeated FNV.
-		class ExactContentHashMemo
+		using ExactContentHashMemo = RISE::FireContentHash::SourceMemo;
+		template<std::size_t Capacity> using ExactContentHashMemoSet =
+			RISE::FireContentHash::ExactContentHashMemoSet<Capacity>;
+		template<typename Value> RISE::FireContentHash::Span MemoSpan( const std::vector<Value>& values )
 		{
-		public:
-			struct Span { const void* data;std::size_t bytes; };
-			template<std::size_t N,typename Hash>
-			std::uint64_t Evaluate(const std::array<Span,N>& spans,const Hash& hash)
-			{
-				std::lock_guard<std::mutex> lock(mutex_);
-				bool hit=valid_&&copies_.size()==N;
-				for(std::size_t index=0u;hit&&index<N;++index)hit=copies_[index].size()==spans[index].bytes&&
-					(spans[index].bytes==0u||std::memcmp(copies_[index].data(),spans[index].data,
-						spans[index].bytes)==0);
-				if(hit)return value_;
-				valid_=false;value_=hash();copies_.resize(N);
-				for(std::size_t index=0u;index<N;++index){
-					const unsigned char* first=static_cast<const unsigned char*>(spans[index].data);
-					copies_[index].assign(first,first+spans[index].bytes);}
-				valid_=true;return value_;
-			}
-		private:
-			std::mutex mutex_;bool valid_=false;std::uint64_t value_=0u;
-			std::vector<std::vector<unsigned char> > copies_;
-		};
-		//! M8d: the same exact memo with a few entries (least recently used replaced),
-		//! for a content hash re-evaluated on several live objects in turn. Each hit
-		//! compares every input byte with a retained copy, so it returns exactly the
-		//! value the hash would recompute.
-		template<std::size_t Capacity> class ExactContentHashMemoSet
-		{
-		public:
-			template<std::size_t N,typename Hash>
-			std::uint64_t Evaluate(const std::array<ExactContentHashMemo::Span,N>& spans,const Hash& hash)
-			{
-				std::lock_guard<std::mutex> lock(mutex_);
-				++clock_;
-				for(Entry& entry:entries_){
-					bool hit=entry.valid&&entry.copies.size()==N;
-					for(std::size_t index=0u;hit&&index<N;++index)hit=entry.copies[index].size()==spans[index].bytes&&
-						(spans[index].bytes==0u||std::memcmp(entry.copies[index].data(),spans[index].data,
-							spans[index].bytes)==0);
-					if(hit){entry.used=clock_;return entry.value;}
-				}
-				Entry* victim=&entries_[0];
-				for(Entry& entry:entries_)if(!entry.valid||entry.used<victim->used){victim=&entry;if(!entry.valid)break;}
-				victim->valid=false;const std::uint64_t value=hash();victim->copies.resize(N);
-				for(std::size_t index=0u;index<N;++index){
-					const unsigned char* first=static_cast<const unsigned char*>(spans[index].data);
-					victim->copies[index].assign(first,first+spans[index].bytes);}
-				victim->value=value;victim->used=clock_;victim->valid=true;return value;
-			}
-		private:
-			struct Entry { bool valid=false;std::uint64_t value=0u,used=0u;
-				std::vector<std::vector<unsigned char> > copies; };
-			std::mutex mutex_;std::uint64_t clock_=0u;std::array<Entry,Capacity> entries_;
-		};
-		template<typename Value> ExactContentHashMemo::Span MemoSpan( const std::vector<Value>& values )
-		{
-			return ExactContentHashMemo::Span{values.data(),values.size()*sizeof(Value)};
+			return RISE::FireContentHash::Span{values.data(),values.size()*sizeof(Value)};
 		}
-		template<typename Value> ExactContentHashMemo::Span MemoScalar( const Value& value )
+		template<typename Value> RISE::FireContentHash::Span MemoScalar( const Value& value )
 		{
-			return ExactContentHashMemo::Span{&value,sizeof(Value)};
+			return RISE::FireContentHash::Span{&value,sizeof(Value)};
 		}
 
 		std::uint64_t SourcePacketContentIdentityUncached(
@@ -300,7 +244,7 @@ namespace RISE
 			const FireProductionFrozenSourcePacketSeal& seal )
 		{
 			static ExactContentHashMemo memo;
-			const std::array<ExactContentHashMemo::Span,14> spans={{MemoSpan(seal.SourceDelta()),
+			const std::array<RISE::FireContentHash::Span,14> spans={{MemoSpan(seal.SourceDelta()),
 				MemoSpan(seal.DivergenceTargetPerS()),MemoSpan(seal.ReactedFuelKGPerM3()),
 				MemoSpan(seal.OxidizedCarbonKGPerM3()),MemoSpan(seal.GrossCarbonFormedKGPerM3()),
 				MemoSpan(seal.GasHeatReleaseWPerM3()),MemoSpan(seal.SootHeatReleaseWPerM3()),
@@ -334,7 +278,7 @@ namespace RISE
 			const std::uint64_t sourceInput=seal.SourceInputIdentity();
 			const double beta=seal.RadiationBeta(),gamma=seal.RadiationGamma(),
 				escape=seal.RadiationEscapeFactor();
-			const std::array<ExactContentHashMemo::Span,7> spans={{MemoScalar(sourceInput),
+			const std::array<RISE::FireContentHash::Span,7> spans={{MemoScalar(sourceInput),
 				MemoScalar(beta),MemoScalar(gamma),MemoScalar(escape),
 				MemoSpan(seal.GasHeatReleaseWPerM3()),MemoSpan(seal.SootHeatReleaseWPerM3()),
 				MemoSpan(seal.RadiativeCoolingWPerM3())}};
@@ -660,7 +604,7 @@ namespace RISE
 			// its copies); with one worker (calibration, the mirrors' tests) it is not used.
 			if(FireProductionCPUParallelWorkers()>1u){
 				static ExactContentHashMemoSet<3u> memo;
-				const std::array<ExactContentHashMemo::Span,17> spans={{MemoScalar(hash),MemoSpan(pair.lowFlux),
+				const std::array<RISE::FireContentHash::Span,17> spans={{MemoScalar(hash),MemoSpan(pair.lowFlux),
 					MemoSpan(pair.fluxDelta),MemoSpan(stage.bottomFuelMask),MemoSpan(stage.bottomFuelMassFluxKGPerM2S),
 					MemoScalar(stage.injectedConservative),MemoSpan(stage.physicalMassFluxKGPerM2S),
 					MemoSpan(stage.physicalEnergyFluxWPerM2),
