@@ -1341,6 +1341,8 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
 
 ## 6. Owner rulings (DECIDED 2026-12-10)
 
+Rulings 5 and 6 are superseded by [doc 93](93-external-harness-parity.md): external harnesses get full parity.
+
 1. **Full control persists** across launches in UserDefaults, with a one-time confirmation and a
    persistent pill.
 2. **Headless `rise mcp --scene` defaults to Commit**, with `--read-only` as the opt-out.

@@ -83,6 +83,7 @@
 | [`40-dynamic-ui.md`](40-dynamic-ui.md) | Schema-driven reactive UI, widget↔CST binding, split form/source | **R2** (derived-overlay contract), cross-platform thin-bridge |
 | [`50-agentic-surface.md`](50-agentic-surface.md) | Thin MCP server, edit→validate→derive→render loop, git-native scenes | Latency dependence, agent-edit safety, branch/PR mode |
 | [`92-external-harness-surface.md`](92-external-harness-surface.md) | **ACTIVE DIRECTION (2026-12-10).** RISE as a first-class local MCP server for Claude Code / Codex CLI / Gemini CLI (S1-S12), then the in-app harness freeze (S13) and external-harness measurement (S14). Partly reverses doc 50 §2.4 "external is propose-only" | Is each capability a verb + skill, not a new in-app tool? Does the surface stay within the `tools/list` budget? |
+| [`93-external-harness-parity.md`](93-external-harness-parity.md) | **IN PROGRESS (2026-12-10).** Gives a connected harness everything the in-app agent can do: simulation bakes and live control, the clean-room passes (the harness answers the prompt, RISE validates and inserts), reference and target images, and an opt-in staged build. | Is every in-app verb routable for Headless/Commit and GuiFull, or on the reasoned exception list? |
 | [`60-supersession-and-migration.md`](60-supersession-and-migration.md) | Component-fate inventory, phased migration, risk register | Migration realism, coexistence, the two tar-pits |
 
 ## 1. The one-paragraph synthesis
