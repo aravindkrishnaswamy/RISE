@@ -354,6 +354,8 @@ bool DescribeFromCache(const SceneSimulationSpec& spec, const std::string& confi
 }
 }
 
+namespace { constexpr char notYet[] = "not evaluated yet"; }
+
 // Whether an Interactive call may configure these simulations (together: a group's members) now; their
 // estimated seconds count against the window's allowance.  No estimate: free (fire, whose key is
 // predicted without Configure).
@@ -390,7 +392,7 @@ bool SceneSimulationGraph::MayConfigureNow(const std::vector<const SceneSimulati
 	const auto now = std::chrono::steady_clock::now();
 	if (now - windowStart_ > std::chrono::seconds(10)) { windowStart_ = now; windowSeconds_ = 0; }
 	if (windowSeconds_ > 0 && windowSeconds_ + seconds > limitSeconds_) {
-		why = "not evaluated yet (" + size + "): several simulations here are large, and they are worked out a few at a time; ask again in ten seconds";
+		why = std::string(notYet) + " (" + size + "): several simulations here are large, and they are worked out a few at a time; ask again in ten seconds";
 		return false;
 	}
 	windowSeconds_ += seconds;
@@ -933,6 +935,7 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 	s.inputs = spec.sceneInputs;
 	s.configuration = plan.configuration;
 	s.notEvaluated = plan.notEvaluated;
+	s.pending = plan.notEvaluated && plan.error.find(notYet) != std::string::npos;   // also what reads such a one
 	// GUI status pass: the couplings as authored (a group's connect lines and
 	// ownership, then any port_source lines).
 	if (spec.keyword == kSimulationGroupKeyword) {

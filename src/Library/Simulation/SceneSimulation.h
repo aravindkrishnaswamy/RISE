@@ -108,6 +108,8 @@ struct SceneSimulationStatus {
 	//! Doc 93 P5: the key was not worked out in this process (see Unchecked; `error` has the reason).
 	//! The cache may still be missing, or be baking: `state` says what the disk shows.
 	bool notEvaluated = false;
+	//! ... only for the moment: several are large, and they are worked out a few at a time. Ask again.
+	bool pending = false;
 	//! What the scene asks for: a digest of the solver, its version and the authored parameters and
 	//! couplings, then, when nothing else enters the key (no coupling) and the scene inputs could be
 	//! read, "." and a digest of their identities.  Equal digests with both parts mean equal keys, so a

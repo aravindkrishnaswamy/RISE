@@ -300,7 +300,11 @@ bool Translate(const SchemaFieldValues& values, SchemaTranslation& out, std::str
 }
 
 // Configure, evidence left out, does not depend on the grid (under a millisecond at 512 cells a side);
-// Start and the first output take 41 ns and 600 bytes a cell (measured to 33.5 million cells).
+// Start and the first output take 41 ns and 600 bytes a cell (measured to 33.5 million cells).  A frame's
+// surface is 36 bytes a vertex and 12 a triangle: 230 to 950 bytes for each of cells^(2/3), as calm or
+// broken up.  Marker particles fill the cells near the surface: 5 to 34 times cells^(2/3), never much more
+// than all; 110 bytes each in the solver and 40 in a published frame.  A published field takes 20.4 bytes a
+// cell.  These are means with a margin, not bounds: a harness's live run also has a hard limit.
 SetupEstimate EstimateSetup(const V& parameters, std::uint64_t inputBytes)
 {
 	const V* size = parameters.Find("domain_size");
@@ -316,7 +320,14 @@ SetupEstimate EstimateSetup(const V& parameters, std::uint64_t inputBytes)
 	e.configureSeconds = 1e-3 + 5e-8*inputs;
 	e.configureBytes = static_cast<std::uint64_t>(30.0*1048576 + 40*inputs);
 	e.seconds = e.configureSeconds + 4.1e-8*cells;
-	e.bytes = e.configureBytes + static_cast<std::uint64_t>(600*cells + 300*std::pow(cells, 2.0/3)*frames);
+	const auto on = [&](const char* key, bool fallback) {
+		const V* v = parameters.Find(key);
+		return v && v->GetType() == V::Boolean ? v->GetBoolean() : fallback;
+	};
+	const double area = std::pow(cells, 2.0/3);
+	const double particles = on("particles", true) ? EstimateParameter(parameters, "particles_per_cell", 16)*std::min(1.2*cells, 20*area) : 0;
+	const double frame = 900*area + 640 + (on("publish_particles", false) ? 40*particles + 640 : 0) + (on("publish_fields", false) ? 21*cells + 640 : 0);
+	e.bytes = e.configureBytes + static_cast<std::uint64_t>(600*cells + 110*particles + frame*frames);
 	e.interactive = cells <= static_cast<double>(LiquidInteractiveCells);
 	e.size = std::to_string(static_cast<std::uint64_t>(cells)) + " cells, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
 	return e;

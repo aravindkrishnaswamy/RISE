@@ -179,7 +179,7 @@ ParameterSchema Build()
 		SetupEstimate e;
 		e.configureSeconds = e.seconds = 1e-5*bodies + 2.5e-8*static_cast<double>(inputBytes);
 		e.configureBytes = static_cast<std::uint64_t>(1048576 + 4096*bodies + 40.0*static_cast<double>(inputBytes));
-		e.bytes = static_cast<std::uint64_t>(1048576 + 4096*bodies + 40.0*static_cast<double>(inputBytes) + 160*bodies*frames);
+		e.bytes = static_cast<std::uint64_t>(1048576 + 4096*bodies + 40.0*static_cast<double>(inputBytes) + (160*bodies + 640)*frames);
 		e.size = std::to_string(static_cast<std::uint64_t>(bodies)) + " bodies, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
 		return e;
 	};

@@ -13,6 +13,7 @@
 #include "pch.h"
 #include "SimulationHost.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -223,6 +224,13 @@ void MemoryPublisher::Reset(const CacheDescription& description)
 	first->complete_=description.count==0;
 	std::lock_guard<std::mutex> hold(mutex_);
 	current_=std::move(first);
+	stored_=0;
+}
+
+std::uint64_t MemoryPublisher::StoredBytes() const
+{
+	std::lock_guard<std::mutex> hold(mutex_);
+	return stored_;
 }
 
 // The next generation sharing everything with the current one, its chain
@@ -261,6 +269,7 @@ bool MemoryPublisher::Publish(std::int64_t index,const std::string& output,doubl
 		if (current_->ReadStatic(r,(std::numeric_limits<std::size_t>::max)(),ignored,why)!=FrameStatus::Ready)
 			return Fail(error,"frame references an unpublished static payload "+r);
 	}
+	std::uint64_t stored=stored_+payload->capacity()+EntryOverhead;
 	MemoryCacheSnapshot::Item item{CacheEntry{index,output,time,payload->size(),RISECBOR64::SHA256Hex(*payload),receipt},payload};
 	auto next=Next("frame",V::ArrayValue({V::Signed(index),V::String(output),V::Float(time),
 		V::String(item.entry.digest),V::BytesValue(receipt)}),error);
@@ -268,6 +277,7 @@ bool MemoryPublisher::Publish(std::int64_t index,const std::string& output,doubl
 	const auto at=current_->LowerBound(index,output);
 	auto& items=next->items_;
 	if (at<items.size() && items[at].entry.index==index && items[at].entry.output==output) {
+		stored-=items[at].payload->capacity()+EntryOverhead;
 		items=items.set(at,std::move(item));
 	} else {
 		auto sp=std::find_if(next->spans_.begin(),next->spans_.end(),[&](const auto& s){return s.first==output;});
@@ -289,6 +299,7 @@ bool MemoryPublisher::Publish(std::int64_t index,const std::string& output,doubl
 	}
 	next->complete_=items.size()==d.outputs.size()*d.count;
 	current_=std::move(next);
+	stored_=stored;
 	return true;
 }
 
@@ -310,12 +321,14 @@ bool MemoryPublisher::PublishStatic(const std::string& type,std::shared_ptr<cons
 	if (!next) return false;
 	auto set=std::make_shared<MemoryCacheSnapshot::StaticSet>();
 	if (current_->statics_) *set=*current_->statics_;
+	const std::uint64_t stored=stored_+payload->capacity()+EntryOverhead;
 	const auto at=static_cast<std::size_t>(it-old.begin());
 	set->list.insert(set->list.begin()+static_cast<std::ptrdiff_t>(at),CacheStatic{hash,type,payload->size()});
 	set->payloads.insert(set->payloads.begin()+static_cast<std::ptrdiff_t>(at),std::move(payload));
 	next->statics_=std::move(set);
 	next->complete_=current_->complete_;
 	current_=std::move(next);
+	stored_=stored;
 	digest=hash;
 	return true;
 }
@@ -330,6 +343,7 @@ void MemoryPublisher::DiscardFrom(std::int64_t index)
 	std::string ignored;
 	auto next=Next("discard",V::Signed(index),ignored);
 	if (!next) return;
+	for (std::size_t i=at;i<next->items_.size();++i) stored_-=next->items_[i].payload->capacity()+EntryOverhead;
 	next->items_=next->items_.truncate(at);
 	next->spans_.clear(); // rare: recompute the per-output spans of what is left
 	for (std::size_t i=0;i<next->items_.size();++i) {
@@ -361,16 +375,25 @@ public:
 	bool Publish(std::int64_t index,const std::string& output,double time,std::shared_ptr<const Bytes> payload,
 		const Bytes& receipt,std::string& error) override {
 		if (!payload) return Fail(error,"null frame payload");
+		if (!Fits(*payload,error)) return false;
 		if (host_.recorder_ && !host_.recorder_->Append(index,output,time,*payload,error,receipt)) return false;
 		return host_.publisher_.Publish(index,output,time,std::move(payload),receipt,error);
 	}
 	bool PublishStatic(const std::string& type,std::shared_ptr<const Bytes> payload,std::string& digest,
 		std::string& error) override {
 		if (!payload) return Fail(error,"null static payload");
+		if (!Fits(*payload,error)) return false;
 		if (host_.recorder_ && !host_.recorder_->AppendStatic(type,*payload,digest,error)) return false;
 		return host_.publisher_.PublishStatic(type,std::move(payload),digest,error);
 	}
 private:
+	// The limit itself: nothing is stored past it, whatever a step was expected to take.
+	bool Fits(const Bytes& payload,std::string& error) {
+		const std::uint64_t limit=host_.StoreLimitBytes();
+		if (limit==0 || host_.publisher_.StoredBytes()+payload.capacity()+MemoryPublisher::EntryOverhead<=limit) return true;
+		host_.overLimit_=true;
+		return Fail(error,"the run reached the limit of what it may keep in memory");
+	}
 	InProcessHost& host_;
 };
 
@@ -465,6 +488,9 @@ bool InProcessHost::StepLocked(const AdvanceRequest& request,AdvanceResult& resu
 	std::lock_guard<std::mutex> step(stepMutex_);
 	if (!started_) return Fail(error,"host not started");
 	Sink sink(*this);
+	overLimit_=false;
+	const std::uint64_t storedBefore=publisher_.StoredBytes();
+	const std::int64_t firstIndex=Position().nextIndex;
 	bool stale;
 	{
 		std::lock_guard<std::mutex> hold(mutex_);
@@ -492,6 +518,15 @@ bool InProcessHost::StepLocked(const AdvanceRequest& request,AdvanceResult& resu
 		}
 	}
 	const auto position=solver_->Position();
+	if (!ok && overLimit_) {
+		// A frame was refused: keep whole outputs only.
+		publisher_.DiscardFrom(firstIndex);
+		std::lock_guard<std::mutex> hold(mutex_);
+		refusedInside_=true;
+		return false;   // position_ stays at the first frame that is missing
+	}
+	const std::uint64_t stored=publisher_.StoredBytes();
+	if (stored>storedBefore) largestStep_=std::max(largestStep_,stored-storedBefore);
 	{
 		std::lock_guard<std::mutex> hold(mutex_);
 		position_=position;
@@ -526,6 +561,7 @@ bool InProcessHost::Play(std::string& error,std::int64_t untilIndex)
 	if (!started_) return Fail(error,"host not started");
 	std::lock_guard<std::mutex> hold(mutex_);
 	if (shutdown_) return Fail(error,"host shutting down");
+	if (refusedInside_) return Fail(error,"the run stopped inside a frame at its memory limit; reset it to run it again");
 	playing_=true;
 	failed_=false;
 	workerError_.clear();
@@ -539,7 +575,7 @@ void InProcessHost::Pause()
 {
 	{
 		std::lock_guard<std::mutex> hold(mutex_);
-		playing_=false;
+		playing_=waitsForRoom_=false;
 		if (stepping_) {
 			// Under mutex_, so the worker cannot clear the request between our
 			// check and the solver call; the request may still miss the Advance
@@ -555,7 +591,7 @@ void InProcessHost::Abandon()
 {
 	{
 		std::lock_guard<std::mutex> hold(mutex_);
-		playing_=false;
+		playing_=waitsForRoom_=false;
 	}
 	if (solver_) solver_->Abandon();
 	wake_.notify_all();
@@ -586,8 +622,15 @@ void InProcessHost::WorkerLoop()
 {
 	std::unique_lock<std::mutex> lock(mutex_);
 	for (;;) {
-		wake_.wait(lock,[&]{return shutdown_ || playing_;});
+		if (waitsForRoom_ && !playing_ && !shutdown_) {   // whoever lifts the limit has no lock to wake this with
+			wake_.wait_for(lock,std::chrono::milliseconds(50));
+			if (waitsForRoom_ && !playing_ && StoreLimitBytes()==0) playing_=true;
+			if (!playing_) continue;
+		}
+		wake_.wait(lock,[&]{return shutdown_ || playing_ || waitsForRoom_;});
 		if (shutdown_) break;
+		if (!playing_) continue;
+		waitsForRoom_=false;
 		if (position_.finished || position_.nextIndex>until_) {
 			playing_=false;
 			wake_.notify_all();
@@ -597,9 +640,15 @@ void InProcessHost::WorkerLoop()
 		lock.unlock();
 		AdvanceResult result;
 		std::string error;
-		const bool ok=StepLocked(AdvanceRequest{},result,true,error);
+		// largestStep_ is this thread's while it plays (a caller's Step is refused then).
+		const std::uint64_t limit=StoreLimitBytes();
+		const bool full=limit>0 && publisher_.StoredBytes()+largestStep_+largestStep_/4>limit;
+		const bool ok=full || StepLocked(AdvanceRequest{},result,true,error);
+		const bool limited=full || (!ok && overLimit_);
+		if (limited && limit_->reached && !limitTold_.exchange(true)) limit_->reached();
 		lock.lock();
 		stepping_=false;
+		if (full && playing_) { playing_=false; waitsForRoom_=true; }   // (else a Pause came meanwhile)
 		if (!ok) {
 			failed_=true;
 			workerError_=error;

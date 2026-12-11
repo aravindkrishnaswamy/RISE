@@ -259,7 +259,7 @@ SetupEstimate EstimateSetup(const V& parameters, std::uint64_t inputBytes)
 	e.configureSeconds = 2.9e-6*n + 2.5e-8*inputs;
 	e.configureBytes = static_cast<std::uint64_t>(20.0*1048576 + 9400*n + 40*inputs);
 	e.seconds = 5.3e-6*n + 5e-8*inputs + EstimateParameter(parameters, "pace_ms", 0)/1000;
-	e.bytes = e.configureBytes + static_cast<std::uint64_t>(36*n*frames);
+	e.bytes = e.configureBytes + static_cast<std::uint64_t>((36*n + 640)*frames);
 	e.size = std::to_string(static_cast<std::uint64_t>(n)) + " vertices, " + std::to_string(static_cast<std::uint64_t>(frames)) + " frames";
 	return e;
 }

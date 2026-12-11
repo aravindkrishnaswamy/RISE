@@ -324,9 +324,15 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 		}
 		for (const auto& e : options.expectConfigurations) {
 			if (e.first != name || !p || SameConfiguration(e.second, p->configuration)) continue;
+			// The digest's two parts: what the scene states, and the geometry and motion it reads.
+			const auto part = [](const std::string& c, bool second) {
+				const auto dot = c.find('.');
+				return second ? (dot == std::string::npos ? std::string("not readable") : Short(c.substr(dot + 1))) : Short(c.substr(0, dot));
+			};
+			const bool inputs = part(p->configuration, false) == part(e.second, false);
 			err << "rise-sim: " << kWorkerSceneMismatch << ": " << name << ": the scene file " << scene <<
-				" states another configuration (" << Short(p->configuration) << ") than the loaded document (" << Short(e.second) <<
-				"); save the scene first (the bake runs from the file on disk)\n";
+				(inputs ? " gives its scene inputs other contents (" : " states another configuration (") << part(p->configuration, inputs) <<
+				") than the loaded document (" << part(e.second, inputs) << "); save the scene first (the bake runs from the file on disk)\n";
 			return false;
 		}
 		return true;
