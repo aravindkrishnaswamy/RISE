@@ -409,6 +409,60 @@ void TestEvidenceDeferral()
 	Check(!again.evidenceDeferred, "once run, a status has them too");
 }
 
+// Doc 93 P5: what a status configures in this process is bounded for several simulations together, and
+// for a coupled run as a whole.
+void TestInteractiveLimits()
+{
+	std::printf("E3: several simulations, and a coupled run, against the limits of a status\n");
+	{
+		SceneSimulationGraph graph;
+		std::vector<SceneSimulationSpec> specs(3);
+		for (std::size_t i = 0; i < specs.size(); ++i) {
+			specs[i].keyword = "cloth_simulation";
+			specs[i].name = "s" + std::to_string(i);
+			specs[i].solverId = "cloth.shell";
+			specs[i].parameters = V::MapValue({{"vertices_u", V::Unsigned(21 + i)}, {"vertices_v", V::Unsigned(20)}, {"frames", V::Unsigned(3)}});
+			specs[i].cacheDir = "/nonexistent/rise-p5-" + specs[i].name;
+		}
+		const double one = FindSolverSchema("cloth.shell")->estimateSetup(specs[0].parameters, 0).configureSeconds;
+		graph.ForTest_SetInteractiveLimits(2.5*one, std::uint64_t(1) << 30);
+		NoInputs provider;
+		std::string error;
+		std::vector<SceneSimulationPlan> plans;
+		for (int round = 0; round < 2; ++round) {
+			Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans.size() == 3, "a plan", error);
+			Check(plans[0].configured && plans[1].configured && plans[2].notEvaluated && plans[2].error.find("not evaluated yet") == 0 && graph.ConfigureCount() == 2,
+				"two fit the allowance, the third waits (round " + std::to_string(round) + ")", plans[2].error);
+		}
+		Check(graph.Plan(specs, provider, plans, error) && plans[2].configured, "a full plan has no limit", plans[2].error);
+		Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans[2].configured, "and what it worked out serves a status", plans[2].error);
+	}
+	{
+		Scene scene;
+		Check(Load("scenes/Tests/Simulation/rigid_cloth_trampoline.RISEscene", scene), "the trampoline scene loads (run from the repository's root)");
+		Job* job = scene.job ? dynamic_cast<Job*>(scene.job) : nullptr;
+		if (!job) return;
+		const auto evaluated = [&](bool want) {
+			const auto all = Statuses(scene);
+			bool ok = all.size() == 3;
+			for (const auto& s : all) {
+				ok = ok && s.notEvaluated != want && (s.keyword == kSimulationGroupKeyword || s.expectedKey.empty() != want);
+				if (!want) ok = ok && s.error.find("too large to evaluate here") != std::string::npos;
+			}
+			return ok;
+		};
+		job->SimulationGraph().ForTest_SetInteractiveLimits(0, 0);
+		Check(evaluated(false), "over the limits no member of a coupled run has a key, and the group says why");
+		job->SimulationGraph().ForTest_SetInteractiveLimits(10, std::uint64_t(1) << 34);
+		Check(evaluated(true), "under them all do");
+		const auto quick = Statuses(scene);
+		job->SetSimulationEffort(SimulationEffort::Full);
+		const auto full = Statuses(scene);
+		for (std::size_t i = 0; i < quick.size() && i < full.size(); ++i)
+			Check(quick[i].expectedKey == full[i].expectedKey, "with the key a bake gives " + quick[i].name);
+	}
+}
+
 void TestKeySensitivity()
 {
 	std::printf("E: the key changes with every keyed parameter\n");
@@ -1417,6 +1471,7 @@ int Run(int argc, char** argv)
 	TestBakeEquivalence(root);
 	TestKeySensitivity();
 	TestEvidenceDeferral();
+	TestInteractiveLimits();
 	TestSceneInputs(root);
 	TestChain(root);
 	TestEditsAndLegality(root);

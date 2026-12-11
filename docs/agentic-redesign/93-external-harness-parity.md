@@ -649,8 +649,8 @@ the rule the window applies; `fps` at most 1000; no loop, so playback ends with 
 
 **A solver can be abandoned.** `ISimulationSolver::Abandon` (additive) asks for the end of a step from inside
 its iterations, for good: the solver can only be destroyed afterwards. It is used only where the run is being
-thrown away. A solver that is not abandoned computes what it did: seven test scenes baked before and after
-are equal in every frame, manifest and checkpoint.
+thrown away. A solver that is not abandoned computes what it did: seven test scenes, baked to their sixth
+output step before and after, are equal in every frame, manifest and checkpoint.
 
 **What is left open, plainly.**
 - Configuring a solver cannot be interrupted. After a revoke an abandoned one keeps its thread until it is
