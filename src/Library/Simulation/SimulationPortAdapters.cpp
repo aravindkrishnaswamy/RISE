@@ -19,6 +19,8 @@
 #include "SimulationMesh.h"
 #include "SimulationTransform.h"
 #include "Rigid/RigidSolver.h"
+#include "Fire/FireRunHostMemory.h"
+#include <limits>
 
 #include <algorithm>
 #include <cmath>
@@ -28,9 +30,16 @@
 
 namespace RISE { namespace Simulation {
 
+std::size_t SimulationGridCodecBudget()
+{
+ const std::uint64_t physical=FireRunHostMemory::PhysicalBytes();
+ const std::uint64_t ceiling=physical ? std::min(physical/2,UINT64_C(32)<<30) : (UINT64_C(2)<<30);
+ return static_cast<std::size_t>(std::min(ceiling,static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())));
+}
+
 namespace {
 using V = RISECBOR64::Value;
-constexpr std::size_t CodecBudget = std::size_t(1) << 30;
+const std::size_t CodecBudget = SimulationGridCodecBudget();
 
 bool Fail(std::string& error, const std::string& message) { error = message; return false; }
 
@@ -1255,6 +1264,76 @@ bool RegisterBuiltinPortAdapters(std::string& error)
 		!RegisterPortAdapter(FieldRelabelAdapterId, std::make_shared<FieldRelabelAdapter>(), error)) return false;
 	done = true;
 	return true;
+}
+
+namespace {
+using BrickOrigin=std::array<std::int32_t,3>;
+std::int64_t BrickFloor(std::int64_t x) { return x>=0 ? (x/8)*8 : -((7-x)/8)*8; }
+bool CanonicalGridPair(GridFrame& a,GridFrame& b,std::size_t budget,std::string& error)
+{
+ if(a.channels.size()!=b.channels.size()) return Fail(error,"grid coupling channel count changed");
+ std::uint64_t required=0;
+ for(std::size_t c=0;c<a.channels.size();++c) {
+  auto& x=a.channels[c];auto& y=b.channels[c];
+  if(x.name!=y.name || x.units!=y.units || x.components!=y.components || x.origin!=y.origin ||
+     x.dimensions!=y.dimensions || x.indexToWorld!=y.indexToWorld)
+   return Fail(error,"grid coupling schema or transform changed");
+  std::map<BrickOrigin,std::array<std::uint32_t,3>> bricks;
+  for(const auto* src:{&x,&y}) for(const auto& block:src->blocks) {
+   const auto& o=block.origin;const auto& d=block.dimensions;
+   for(std::int64_t z=BrickFloor(o[2]);z<std::int64_t(o[2])+d[2];z+=8)
+    for(std::int64_t v=BrickFloor(o[1]);v<std::int64_t(o[1])+d[1];v+=8)
+     for(std::int64_t u=BrickFloor(o[0]);u<std::int64_t(o[0])+d[0];u+=8) {
+      const std::int64_t start[3]={u,v,z};BrickOrigin key;std::array<std::uint32_t,3> size;
+      std::uint64_t cells=1;
+      for(unsigned k=0;k<3;++k) {const auto lo=std::max(start[k],std::int64_t(x.origin[k]));const auto hi=std::min(start[k]+8,std::int64_t(x.origin[k])+x.dimensions[k]);key[k]=static_cast<std::int32_t>(lo);size[k]=static_cast<std::uint32_t>(hi-lo);cells*=size[k];}
+      if(bricks.emplace(key,size).second) {
+       // Two dense candidates, retained inputs/outputs, and numeric residuals.
+       const std::uint64_t cost=cells*(32*x.components+2)+2*sizeof(GridBlock);
+       if(cost>budget || required>budget-cost)return Fail(error,"canonical grid pair exceeds host codec budget");
+       required+=cost;
+      }
+     }
+  }
+  auto expand=[&](GridChannel& channel) {
+   std::vector<GridBlock> out;out.reserve(bricks.size());std::map<BrickOrigin,std::size_t> index;
+   for(const auto& entry:bricks) {
+    GridBlock block;block.origin=entry.first;block.dimensions=entry.second;
+    const std::size_t n=std::size_t(block.dimensions[0])*block.dimensions[1]*block.dimensions[2];
+    block.active.assign((n+7)/8,0);block.values.resize(n*channel.components);
+    for(std::size_t j=0;j<n;++j)for(unsigned k=0;k<channel.components;++k)block.values[j*channel.components+k]=channel.background[k];
+    index[entry.first]=out.size();out.push_back(std::move(block));
+   }
+   for(const auto& block:channel.blocks) {
+    for(std::uint32_t z=0;z<block.dimensions[2];++z)for(std::uint32_t y=0;y<block.dimensions[1];++y)for(std::uint32_t x=0;x<block.dimensions[0];++x) {
+     const std::int64_t at[3]={std::int64_t(block.origin[0])+x,std::int64_t(block.origin[1])+y,std::int64_t(block.origin[2])+z};
+     BrickOrigin key;for(unsigned k=0;k<3;++k)key[k]=static_cast<std::int32_t>(std::max(BrickFloor(at[k]),std::int64_t(channel.origin[k])));
+     auto& dst=out[index.at(key)];
+     const std::size_t src=std::size_t(x)+block.dimensions[0]*(std::size_t(y)+std::size_t(block.dimensions[1])*z);
+     const std::size_t q=std::size_t(at[0]-dst.origin[0])+dst.dimensions[0]*(std::size_t(at[1]-dst.origin[1])+dst.dimensions[1]*std::size_t(at[2]-dst.origin[2]));
+     const bool active=block.constant ? block.active[0]!=0 : (block.active[src/8]&(1u<<(src%8)))!=0;
+     if(active)dst.active[q/8]|=std::uint8_t(1u<<(q%8));
+     for(unsigned k=0;k<channel.components;++k)dst.values[q*channel.components+k]=active ? block.values[(block.constant?0:src)*channel.components+k] : channel.background[k];
+    }
+   }
+   channel.blocks=std::move(out);
+  };
+  expand(x);expand(y);
+  // The common support must retain cells newly activated by either iterate.
+  for(std::size_t i=0;i<x.blocks.size();++i)for(std::size_t j=0;j<x.blocks[i].active.size();++j)
+   x.blocks[i].active[j]=y.blocks[i].active[j]=x.blocks[i].active[j]|y.blocks[i].active[j];
+ }
+ return true;
+}
+}
+bool CanonicalizeSparseGridPair(const Bytes& left,const Bytes& right,
+ std::shared_ptr<const Bytes>& canonicalLeft,std::shared_ptr<const Bytes>& canonicalRight,std::string& error)
+{
+ GridFrame a,b;const auto budget=SimulationGridCodecBudget();
+ if(!DecodeGrid(left,budget,a,error)||!DecodeGrid(right,budget,b,error)||!CanonicalGridPair(a,b,budget,error))return false;
+ auto x=std::make_shared<Bytes>(),y=std::make_shared<Bytes>();
+ if(!EncodeGrid(a,budget,*x,error)||!EncodeGrid(b,budget,*y,error))return false;
+ canonicalLeft=std::move(x);canonicalRight=std::move(y);return true;
 }
 
 } }

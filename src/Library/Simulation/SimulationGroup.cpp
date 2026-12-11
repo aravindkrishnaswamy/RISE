@@ -26,6 +26,7 @@
 #include <mutex>
 #include <set>
 #include <sstream>
+#include <limits>
 
 namespace RISE { namespace Simulation {
 
@@ -35,8 +36,11 @@ const char* const kGroupManifestName = "rise-sim.group.cbor";
 namespace {
 using V = RISECBOR64::Value;
 namespace fs = std::filesystem;
-constexpr std::size_t CodecBudget = std::size_t(1) << 30;
+const std::size_t CodecBudget = SimulationGridCodecBudget();
 constexpr const char* StateFormat = "rise.simulation.group.state.v1";
+constexpr const char* StateFormatV2 = "rise.simulation.group.state.v2";
+constexpr double SimQuantum = 0x1p-22;
+double QuantizeTime(double t) { return std::round(t/SimQuantum)*SimQuantum; }
 
 bool Fail(std::string& error, const std::string& message) { error = message; return false; }
 
@@ -118,7 +122,7 @@ bool ReplaceVector(const std::string& codec, const Bytes& bytes, const std::vect
 {
 	auto result = std::make_shared<Bytes>();
 	std::size_t k = 0;
-	auto next = [&]() { return k < v.size() ? v[k++] : 0.0; };
+	auto next = [&]() { const double x = k < v.size() ? v[k++] : 0.0; return x == 0 ? 0.0 : x; };
 	if (codec == "field.v1") {
 		FieldFrame f;
 		if (!DecodeField(bytes, CodecBudget, f, error)) return false;
@@ -157,8 +161,119 @@ bool ReplaceVector(const std::string& codec, const Bytes& bytes, const std::vect
 		}
 		if (!EncodeGrid(g, CodecBudget, *result, error)) return false;
 	} else return Fail(error, "no numeric view of codec " + codec);
+	if (k != v.size()) return Fail(error, "numeric payload layout changed during relaxation");
 	out = std::move(result);
 	return true;
+}
+
+struct GridDose {
+ std::shared_ptr<const Bytes> layout;
+ std::vector<double> values;
+};
+// Both inputs have dense canonical 8-cubed bricks. Expand the old numeric
+// vector onto the union without ever rounding its binary64 doses to binary32.
+bool RemapGridNumbers(const Bytes& oldBytes,const std::vector<double>& old,const Bytes& targetBytes,
+ std::vector<double>& result,std::string& error)
+{
+ GridFrame src,dst;
+ if(!DecodeGrid(oldBytes,CodecBudget,src,error)||!DecodeGrid(targetBytes,CodecBudget,dst,error))return false;
+ if(src.channels.size()!=dst.channels.size())return Fail(error,"dose channel count changed");
+ std::size_t at=0;result.clear();
+ for(std::size_t c=0;c<src.channels.size();++c) {
+  const auto& a=src.channels[c];const auto& b=dst.channels[c];
+  if(a.name!=b.name || a.components!=b.components || a.origin!=b.origin || a.dimensions!=b.dimensions || a.indexToWorld!=b.indexToWorld)
+   return Fail(error,"dose channel layout changed");
+  if(at+3>old.size())return Fail(error,"short dose background");
+  const std::size_t background=at;result.insert(result.end(),old.begin()+at,old.begin()+at+3);at+=3;
+  std::map<std::array<std::int32_t,3>,std::pair<const GridBlock*,std::size_t>> offsets;
+  for(const auto& block:a.blocks){offsets.emplace(block.origin,std::make_pair(&block,at));at+=block.values.size();}
+  if(at>old.size())return Fail(error,"short dose block");
+  for(const auto& block:b.blocks) {
+   const auto i=offsets.find(block.origin);
+   if(i!=offsets.end()) {
+    if(i->second.first->dimensions!=block.dimensions || i->second.first->constant || block.constant)
+     return Fail(error,"noncanonical dose brick");
+    result.insert(result.end(),old.begin()+i->second.second,old.begin()+i->second.second+block.values.size());
+   } else for(std::size_t n=0;n<block.values.size();++n)result.push_back(old[background+n%b.components]);
+  }
+ }
+ return at==old.size() || Fail(error,"long dose vector");
+}
+bool PruneDose(GridDose& dose,std::string& error)
+{
+ if(!dose.layout)return true;
+ GridFrame grid;if(!DecodeGrid(*dose.layout,CodecBudget,grid,error))return false;
+ std::vector<double> compact;std::size_t at=0;bool any=false;
+ for(auto& c:grid.channels) {
+  std::array<double,3> background{};
+  for(unsigned k=0;k<3;++k){background[k]=dose.values[at++];compact.push_back(background[k]);any=any||background[k]!=0;c.background[k]=0;}
+  std::vector<GridBlock> kept;
+  for(auto& block:c.blocks) {
+   bool equal=true;
+   for(std::size_t j=0;j<block.values.size();++j)equal=equal&&dose.values[at+j]==background[j%c.components];
+   const auto count=block.values.size();
+   if(!equal){compact.insert(compact.end(),dose.values.begin()+at,dose.values.begin()+at+count);std::fill(block.values.begin(),block.values.end(),0u);kept.push_back(std::move(block));any=true;}
+   at+=count;
+  }
+  c.blocks=std::move(kept);
+ }
+ if(!any){dose={};return true;}
+ auto bytes=std::make_shared<Bytes>();if(!EncodeGrid(grid,CodecBudget,*bytes,error))return false;
+ dose.layout=bytes;dose.values=std::move(compact);return true;
+}
+
+bool TransferSupport(const std::shared_ptr<const Bytes>& input,const std::vector<DoseTransfer>& transfers,
+ std::shared_ptr<const Bytes>& output,std::string& error)
+{
+ output=input;if(transfers.empty())return true;
+ std::shared_ptr<const Bytes> canonical,other;
+ if(!CanonicalizeSparseGridPair(*input,*input,canonical,other,error))return false;
+ GridFrame support;if(!DecodeGrid(*canonical,CodecBudget,support,error))return false;
+ const auto base=support;
+ for(const auto& transfer:transfers) {
+  const auto src=std::find_if(base.channels.begin(),base.channels.end(),[&](const GridChannel& c){return c.name==transfer.sourceChannel;});
+  auto dst=std::find_if(support.channels.begin(),support.channels.end(),[&](const GridChannel& c){return c.name==transfer.targetChannel;});
+  if(src==base.channels.end()||dst==support.channels.end()||src->origin!=dst->origin||src->dimensions!=dst->dimensions||src->indexToWorld!=dst->indexToWorld)
+   return Fail(error,"dose transfer channels must share a spatial domain");
+  std::map<std::array<std::int32_t,3>,GridBlock> blocks;
+  for(const auto& b:dst->blocks)blocks.emplace(b.origin,b);
+  for(const auto& b:src->blocks)if(!blocks.count(b.origin)) {
+   GridBlock zero=b;zero.values.assign(b.values.size()/src->components*dst->components,0);
+   for(std::size_t q=0;q<zero.values.size();++q)zero.values[q]=dst->background[q%dst->components];
+   blocks.emplace(zero.origin,std::move(zero));
+  }
+  dst->blocks.clear();for(auto& b:blocks)dst->blocks.push_back(std::move(b.second));
+ }
+ Bytes bytes;if(!EncodeGrid(support,CodecBudget,bytes,error))return false;
+ return CanonicalizeSparseGridPair(*canonical,bytes,output,other,error);
+}
+bool ApplyDoseTransfers(const Bytes& bytes,const std::vector<DoseTransfer>& transfers,const std::vector<double>& before,
+ std::vector<double>& after,double dt,std::string& error)
+{
+ if(transfers.empty())return true;
+ GridFrame grid;if(!DecodeGrid(bytes,CodecBudget,grid,error))return false;
+ struct Layout {const GridChannel* channel=nullptr;std::size_t background=0;std::map<std::array<std::int32_t,3>,std::size_t> blocks;};
+ std::map<std::string,Layout> layout;std::size_t offset=0;
+ for(const auto& c:grid.channels) {
+  Layout l;l.channel=&c;l.background=offset;offset+=3;
+  for(const auto& b:c.blocks){l.blocks.emplace(b.origin,offset);offset+=b.values.size();}
+  layout.emplace(c.name,std::move(l));
+ }
+ if(offset!=after.size()||before.size()!=after.size())return Fail(error,"dose transfer vector mismatch");
+ const auto untransferred=after;
+ for(const auto& t:transfers) {
+  const auto& a=layout.at(t.sourceChannel);const auto& b=layout.at(t.targetChannel);
+  auto add=[&](std::size_t src,std::size_t dst){after[dst]+=0.5*(before[src]+untransferred[src])*t.ratePerSecond*dt;};
+  add(a.background+t.sourceComponent,b.background+t.targetComponent);
+  for(const auto& block:b.channel->blocks) {
+   const auto source=a.blocks.find(block.origin);const std::size_t dst=b.blocks.at(block.origin);
+   const std::size_t count=block.values.size()/b.channel->components;
+   for(std::size_t q=0;q<count;++q)add(source==a.blocks.end()?a.background+t.sourceComponent:
+    source->second+q*a.channel->components+t.sourceComponent,dst+q*b.channel->components+t.targetComponent);
+  }
+ }
+ for(auto& x:after){if(!std::isfinite(x))return Fail(error,"dose transfer overflow");if(std::fabs(x)<=1e-30)x=0;}
+ return true;
 }
 
 double Norm(const std::vector<double>& v)
@@ -334,7 +449,10 @@ struct SimulationGroup::Link {
 	// m3a.11: a bracketing adapter's memo also holds the later payload and the times.
 	std::shared_ptr<const Bytes> memoAfter;
 	double memoTimes[3] = {0, 0, 0};
-	std::string identity;
+ std::string identity;
+ bool hasConservedDose = false;
+ double rawOfferTime = 0;
+ GridDose carryDose;
 };
 
 // Per-member IPortExchange facade routing offers into sorted time tables and
@@ -601,7 +719,37 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		for (const auto& a : c.auxiliary) aux.push_back(V::ArrayValue({V::String(a.first), V::String(a.second)}));
 		l->identity = Hash(V::ArrayValue({V::String(c.fromMember), V::String(c.fromPort), V::String(c.toMember),
 			V::String(c.toPort), V::String(adapterId), V::ArrayValue(aux)}));
+  V::Values doseMask;
+  for(const auto& channel:l->accept.channels) {
+   l->hasConservedDose=l->hasConservedDose||channel.conserveIntegralDose;
+   doseMask.push_back(V::ArrayValue({V::String(channel.name),V::Bool(channel.conserveIntegralDose)}));
+  }
+  if(!l->hasConservedDose && !l->accept.doseTransfers.empty())return Fail(error,"dose transfers require conserved channels");
+  if(l->hasConservedDose) {
+   if(!std::is_sorted(l->accept.channels.begin(),l->accept.channels.end(),[](const PortChannel& a,const PortChannel& b){return a.name<b.name;}))return Fail(error,"dose channel declarations must be sorted");
+   if(l->accept.codec!="grid.v1")return Fail(error,"integral-dose group coupling currently requires grid.v1");
+   l->identity=Hash(V::ArrayValue({V::String(l->identity),V::String("integral-dose.v1"),V::ArrayValue(doseMask)}));
+   if(!l->accept.doseTransfers.empty()) {
+    V::Values transferIdentity;std::map<std::string,std::set<std::string>> edges;
+    for(const auto& transfer:l->accept.doseTransfers) {
+     const PortChannel* a=nullptr;const PortChannel* b=nullptr;
+     for(const auto& channel:l->accept.channels){if(channel.name==transfer.sourceChannel)a=&channel;if(channel.name==transfer.targetChannel)b=&channel;}
+     if(!a||!b||!a->conserveIntegralDose||!b->conserveIntegralDose||transfer.sourceComponent>=a->components||transfer.targetComponent>=b->components||!std::isfinite(transfer.ratePerSecond))
+      return Fail(error,"invalid integral dose transfer");
+     const std::string from=a->name+":"+std::to_string(transfer.sourceComponent),to=b->name+":"+std::to_string(transfer.targetComponent);
+     edges[from].insert(to);
+     transferIdentity.push_back(V::ArrayValue({V::String(a->name),V::String(b->name),V::Unsigned(transfer.sourceComponent),V::Unsigned(transfer.targetComponent),V::Float(transfer.ratePerSecond)}));
+    }
+    std::map<std::string,int> visited;
+    std::function<bool(const std::string&)> visit=[&](const std::string& node){if(visited[node]==1)return false;if(visited[node]==2)return true;visited[node]=1;for(const auto& next:edges[node])if(!visit(next))return false;visited[node]=2;return true;};
+    for(const auto& edge:edges)if(!visit(edge.first))return Fail(error,"cyclic integral dose transfers");
+    l->identity=Hash(V::ArrayValue({V::String(l->identity),V::ArrayValue(transferIdentity)}));
+   }
+   quantized_=true;
+  }
 	}
+ if(quantized_)for(std::size_t i:order_)if(!members_[i]->description.capabilities.rollback)
+  return Fail(error,"integral dose groups need rollback on every live member");
 	// M7 prerequisites: owned implicit exchanges.
 	if (!policy.ownedExchanges.empty()) {
 		if (policy.order != ExchangeOrder::GaussSeidel) return Fail(error, "an owned exchange needs Gauss-Seidel order");
@@ -848,6 +996,7 @@ bool SimulationGroup::Start(std::string& error)
 	}
 	if (!WriteGroupManifests(error)) return false;
 	// Every member publishes its first frame and offers its initial state.
+	if(quantized_ && QuantizeTime(time_)!=time_) return Fail(error,"dose group start time must lie on simQuanta");
 	stepStart_ = stepEnd_ = time_;
 	iteration_ = 0;
 	for (std::size_t i : order_) {
@@ -900,8 +1049,15 @@ PortStatus SimulationGroup::ResolveStatic(const std::string& digest, std::size_t
 // latest offer up to step-start/step-end, running and memoizing any port adapter.
 bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::string& error)
 {
-	value.reset();
-	if (l.relaxed) { value = l.relaxed; return true; }
+ value.reset();
+ if (l.relaxed) { value=l.relaxed;return true; }
+ std::shared_ptr<const Bytes> raw;
+ return ServeRawAdapted(l,raw,error) && ApplyCarryDose(l,raw,value,error);
+}
+
+bool SimulationGroup::ServeRawAdapted(Link& l,std::shared_ptr<const Bytes>& value,std::string& error)
+{
+ value.reset();
 	// Jacobi reads the step-start values on the first pass; Gauss-Seidel and the
 	// later passes of an implicit step read the end-of-step offers.  A cache
 	// stands in for a member that has always advanced (Gauss-Seidel) or not
@@ -940,7 +1096,13 @@ bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::s
 		}
 		raw = bracket.before;
 	} else if (!Latest(*members_[l.from], l.c.fromPort, limit, raw)) return true;   // nothing yet: Unavailable
-	if (!l.adapter) { value = raw; return true; }
+ l.rawOfferTime=limit;
+ if(!members_[l.from]->cached) {
+  const auto it=members_[l.from]->offers.find(l.c.fromPort);
+  if(it!=members_[l.from]->offers.end())for(auto e=it->second.rbegin();e!=it->second.rend();++e)
+   if(e->first<=limit){l.rawOfferTime=e->first;break;}
+ }
+ if (!l.adapter) { l.memoRaw=raw;l.memoOut=raw;value=raw;return true; }
 	std::vector<std::shared_ptr<const Bytes>> aux;
 	for (const auto& a : l.aux) {
 		std::shared_ptr<const Bytes> x;
@@ -966,6 +1128,75 @@ bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::s
 	return true;
 }
 
+bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>& raw,std::shared_ptr<const Bytes>& value,std::string& error)
+{
+ value=raw;const double dt=stepEnd_-stepStart_;
+ if(!raw || !l.hasConservedDose || dt<=0)return true;
+ std::shared_ptr<const Bytes> layout=raw,oldLayout;
+ // Canonicalization is unconditional, including uniform inactive bricks.
+ if(!CanonicalizeSparseGridPair(*raw,l.carryDose.layout?*l.carryDose.layout:*raw,layout,oldLayout,error))return false;
+ std::vector<double> numbers,carry;std::vector<int> groups;
+ GridFrame schema;if(!DecodeGrid(*layout,CodecBudget,schema,error))return false;
+ if(schema.channels.size()!=l.accept.channels.size())return Fail(error,"dose payload channel count differs from its declaration");
+ for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l.accept.channels[c].name||schema.channels[c].units!=l.accept.channels[c].units||schema.channels[c].components!=l.accept.channels[c].components)return Fail(error,"dose payload channel differs from its declaration");
+ if(!PayloadVector("grid.v1",*layout,{},numbers,groups,error))return false;
+ carry.assign(numbers.size(),0);
+ if(l.carryDose.layout && !RemapGridNumbers(*l.carryDose.layout,l.carryDose.values,*layout,carry,error))return false;
+ const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
+ const bool stale=!members_[l.from]->cached && ((!multiPass && l.rawOfferTime<=stepStart_) || l.rawOfferTime<stepStart_);
+ for(std::size_t q=0;q<numbers.size();++q) {
+  if(!l.accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose)continue;
+  const double base=stale?0:numbers[q],target=base*dt+carry[q];
+  float f=static_cast<float>(base+carry[q]/dt);
+  if(target==0)f=0;
+  else if((target>0 && double(f)*dt>target)||(target<0 && double(f)*dt<target))f=std::nextafter(f,0.0f);
+  if(f==0)f=0;
+  if(!std::isfinite(f))return Fail(error,"integral dose overflow");
+  numbers[q]=f;
+ }
+ return ReplaceVector("grid.v1",*layout,numbers,value,error);
+}
+
+bool SimulationGroup::CommitCarryDose(std::string& error)
+{
+ const double dt=stepEnd_-stepStart_;if(!(dt>0))return true;
+ std::vector<GridDose> next;next.reserve(links_.size());
+ for(auto& l:links_) {
+  if(!l->hasConservedDose){next.push_back(l->carryDose);continue;}
+  const unsigned saved=iteration_;iteration_=1;
+  std::shared_ptr<const Bytes> raw;const bool ok=ServeRawAdapted(*l,raw,error);iteration_=saved;
+  if(!ok)return false;
+  if(!raw){next.push_back(l->carryDose);continue;}
+  GridFrame schema;if(!DecodeGrid(*raw,CodecBudget,schema,error))return false;
+  if(schema.channels.size()!=l->accept.channels.size())return Fail(error,"dose offer channel count mismatch");
+  for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l->accept.channels[c].name||schema.channels[c].units!=l->accept.channels[c].units||schema.channels[c].components!=l->accept.channels[c].components)return Fail(error,"dose offer channel schema mismatch");
+  const bool stale=!members_[l->from]->cached && l->rawOfferTime<=stepStart_;
+  if(!TransferSupport(raw,l->accept.doseTransfers,raw,error))return false;
+  std::shared_ptr<const Bytes> fresh,served;
+  if(!CanonicalizeSparseGridPair(*raw,l->served?*l->served:*raw,fresh,served,error))return false;
+  if(l->carryDose.layout) {
+   std::shared_ptr<const Bytes> ignored,expanded;
+   if(!CanonicalizeSparseGridPair(*fresh,*l->carryDose.layout,expanded,ignored,error) ||
+      !CanonicalizeSparseGridPair(*expanded,*served,fresh,served,error))return false;
+  }
+  std::vector<double> a,b,d;std::vector<int> groups,ignored;
+  if(!PayloadVector("grid.v1",*fresh,{},a,groups,error)||!PayloadVector("grid.v1",*served,{},b,ignored,error))return false;
+  d.assign(a.size(),0);
+  if(l->carryDose.layout&&!RemapGridNumbers(*l->carryDose.layout,l->carryDose.values,*fresh,d,error))return false;
+  const auto oldDose=d;
+  for(std::size_t q=0;q<d.size();++q) {
+   if(!l->accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose){d[q]=0;continue;}
+   d[q]+=dt*((stale?0:a[q])-(l->served?b[q]:0));
+   if(!std::isfinite(d[q]))return Fail(error,"nonfinite integral dose ledger");
+   if(std::fabs(d[q])<=1e-30)d[q]=0;
+  }
+  if(!ApplyDoseTransfers(*fresh,l->accept.doseTransfers,oldDose,d,dt,error))return false;
+  GridDose carry{fresh,std::move(d)};if(!PruneDose(carry,error))return false;next.push_back(std::move(carry));
+ }
+ for(std::size_t i=0;i<links_.size();++i)links_[i]->carryDose=std::move(next[i]);
+ return true;
+}
+
 bool SimulationGroup::AdvanceAll(double b, bool buffered, std::string& error)
 {
 	for (std::size_t i : order_) {
@@ -979,6 +1210,7 @@ bool SimulationGroup::AdvanceAll(double b, bool buffered, std::string& error)
 		DetailProgress progress(m.detail);
 		if (!m.solver->Advance(r, sink, m.exchange.get(), &progress, result, error))
 			return Fail(error, "member " + m.name + " at t = " + std::to_string(b) + ": " + error);
+  if(m.solver->HasCouplingVeto()){couplingVeto_=true;return Fail(error,"member "+m.name+" vetoed the coupling attempt");}
 		if (result.status == AdvanceResult::Status::Stopped) return Fail(error, "member " + m.name + " stopped inside a macro step");
 	}
 	return true;
@@ -1006,16 +1238,41 @@ void SimulationGroup::Prune(double t)
 
 // Advances all members over [a, b]: single pass for explicit/owned coupling, or
 // rollback-based Aitken-relaxed fixed-point sub-iteration with optional halving.
-bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& error)
+bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& error)
+{
+ const bool transactional=quantized_ || policy_.subIterations>1;
+ if(!transactional)return StepIntervalAttempt(a,b,depth,error);
+ std::vector<std::shared_ptr<const SolverStateToken>> states(members_.size());
+ std::vector<decltype(Member::offers)> offers;
+ std::vector<std::vector<Member::HeldFrame>> held;
+ std::vector<std::shared_ptr<const Bytes>> accepted;
+ std::vector<GridDose> doses;
+ for(const auto& m:members_){offers.push_back(m->offers);held.push_back(m->heldFrames);}
+ for(const auto& l:links_){doses.push_back(l->carryDose);accepted.push_back(l->accepted);}
+ for(std::size_t i:order_)if(!members_[i]->Finished() && !members_[i]->solver->SaveState(states[i],error))return false;
+ if(StepIntervalAttempt(a,b,depth,error)) {
+  if(depth==0)for(std::size_t i:order_)if(!Sink::Flush(*members_[i],error))return false;
+  return true;
+ }
+ const std::string reason=error;
+ for(std::size_t i:order_)if(states[i] && !members_[i]->solver->RestoreState(*states[i],error))return false;
+ for(std::size_t i=0;i<members_.size();++i){members_[i]->offers=std::move(offers[i]);members_[i]->heldFrames=std::move(held[i]);}
+ for(std::size_t i=0;i<links_.size();++i){links_[i]->carryDose=std::move(doses[i]);links_[i]->accepted=accepted[i];links_[i]->served.reset();links_[i]->relaxed.reset();}
+ stepStart_=a;stepEnd_=b;error=reason;return false;
+}
+
+bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::string& error)
 {
 	stepStart_ = a;
 	stepEnd_ = b;
 	for (auto& l : links_) { l->served.reset(); l->relaxed.reset(); }
 	// M7 prerequisites: with owned exchanges (every member belongs to one when
 	// sub-iterating, Configure) the step is one exchange.
-	if (policy_.subIterations <= 1 || !policy_.ownedExchanges.empty()) {
-		iteration_ = 0;
+ const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
+ if (!multiPass && !quantized_) {
+		iteration_ = 0;couplingVeto_=false;
 		if (!AdvanceAll(b, false, error)) return false;
+		if(!CommitCarryDose(error))return false;
 		for (auto& l : links_) l->accepted = l->served;
 		report_.iterations = 1;
 		++report_.totalIterations;
@@ -1028,12 +1285,13 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 		m.saved.reset();
 		if (!m.Finished() && !m.solver->SaveState(m.saved, error)) return Fail(error, "member " + m.name + ": " + error);
 	}
-	auto restore = [&]() {
+ std::vector<std::vector<Member::HeldFrame>> heldAtStart;for(const auto& m:members_)heldAtStart.push_back(m->heldFrames);
+ auto restore = [&]() {
 		for (std::size_t i : order_) {
 			Member& m = *members_[i];
 			// Statics stay: they are immutable, and a solver that published one in a
 			// repeated pass need not publish it again after RestoreState.
-			m.heldFrames.clear();
+   m.heldFrames=heldAtStart[i];
 			if (m.saved && !m.solver->RestoreState(*m.saved, error)) return Fail(error, "member " + m.name + ": " + error);
 		}
 		return true;
@@ -1042,15 +1300,18 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 		return ResolveStatic(d, bud, p, e) == PortStatus::Ready;
 	};
 	std::ostringstream diagnostic;
-	struct Pending { Link* link; std::vector<double> served, r; std::vector<int> groups; std::shared_ptr<const Bytes> fresh; };
+	struct Pending { Link* link; std::vector<double> served, r; std::vector<int> groups; std::shared_ptr<const Bytes> fresh, canonicalServed; };
 	std::vector<Pending> pending;
 	std::map<const Link*, std::map<int,double>> omega;
+ std::map<const Link*,std::string> lastLayout;
 	std::map<const Link*, std::vector<double>> lastR;
-	for (unsigned k = 0; k < policy_.subIterations; ++k) {
+ const unsigned maxPasses=multiPass?policy_.subIterations:1;
+ for (unsigned k = 0; k < maxPasses; ++k) {
 		iteration_ = k;
 		if (k > 0 && !restore()) return false;
 		for (auto& l : links_) l->served.reset();
-		if (!AdvanceAll(b, true, error)) return false;
+  couplingVeto_=false;
+  if (!AdvanceAll(b, true, error)) {if(couplingVeto_)break;return false;}
 		++report_.totalIterations;
 		// Residuals: what each connection would serve now (the end-of-step offers) against what it served.
 		bool converged = true;
@@ -1058,6 +1319,7 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 		std::vector<std::pair<std::string,double>> residuals;
 		diagnostic.str("");
 		for (auto& l : links_) {
+   if(!multiPass)break;
 			if (!l->served) continue;
 			const auto relaxed = l->relaxed;
 			l->relaxed.reset();
@@ -1069,26 +1331,35 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 			l->relaxed = relaxed;
 			if (!ok) return false;
 			if (!fresh) continue;
+   std::shared_ptr<const Bytes> canonicalServed=l->served;
+   if(l->accept.codec=="grid.v1" && !CanonicalizeSparseGridPair(*fresh,*l->served,fresh,canonicalServed,error))return false;
 			std::vector<double> vn, vs;
 			std::vector<int> groups, ignoredGroups;
 			if (!PayloadVector(l->accept.codec, *fresh, resolve, vn, groups, error) ||
-				!PayloadVector(l->accept.codec, *l->served, resolve, vs, ignoredGroups, error))
+				!PayloadVector(l->accept.codec, *canonicalServed, resolve, vs, ignoredGroups, error))
 				return Fail(error, "coupling residual: " + error);
 			std::vector<double> r(vn.size());
 			bool shape = vn.size() == vs.size();
 			if (shape) for (std::size_t q = 0; q < vn.size(); ++q) r[q] = vn[q] - vs[q];
 			const double rn = shape ? Norm(r) : INFINITY, nn = Norm(vn);
-			const double rel = rn/std::max(nn, 1e-300);
+   double rel = rn/std::max(nn, 1e-300);
+   bool channelConverged=true;
+   if(l->accept.codec=="grid.v1" && shape) {
+    std::map<int,std::pair<double,double>> norms;
+    for(std::size_t q=0;q<r.size();++q){norms[groups[q]].first+=r[q]*r[q];norms[groups[q]].second+=vn[q]*vn[q];}
+    rel=0;
+    for(const auto& n:norms){const double nr=std::sqrt(n.second.first),nv=std::sqrt(n.second.second);rel=std::max(rel,nr/std::max(nv,1e-300));channelConverged=channelConverged && nr<=policy_.convergenceTolerance*nv+policy_.absoluteTolerance;}
+   }
 			const std::string name = l->c.fromMember + "." + l->c.fromPort + "->" + l->c.toMember + "." + l->c.toPort;
 			residuals.emplace_back(name, rel);
 			worst = std::max(worst, std::isfinite(rel) ? rel : 1e300);
 			diagnostic << " " << name << " " << rn << " (relative " << rel << ")";
 			const bool linkConverged = policy_.convergenceTolerance > 0 ?
-				rn <= policy_.convergenceTolerance*nn + policy_.absoluteTolerance : false;
+    (l->accept.codec=="grid.v1" ? channelConverged && shape : rn <= policy_.convergenceTolerance*nn + policy_.absoluteTolerance) : false;
 			converged = converged && linkConverged;
 			// The next iterate: under-relaxed, unless the source always advances first.
 			if (l->fresh || !shape) { l->relaxed.reset(); continue; }
-			pending.push_back({l.get(), std::move(vs), std::move(r), std::move(groups), fresh});
+			pending.push_back({l.get(), std::move(vs), std::move(r), std::move(groups), fresh, canonicalServed});
 		}
 		// Relaxation factors per (connection, group) -- a position and a velocity
 		// beside it relax separately -- updated by Aitken's rule from the second
@@ -1097,6 +1368,13 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 		for (auto& p : pending) {
 			std::map<int, std::pair<double,double>> sums;   // group -> (num, den)
 			auto& last = lastR[p.link];
+   if(p.link->accept.codec=="grid.v1") {
+    GridFrame grid;if(!DecodeGrid(*p.canonicalServed,CodecBudget,grid,error))return false;
+    V::Values channels;
+    for(const auto& c:grid.channels) {V::Values blocks;for(const auto& b:c.blocks)blocks.push_back(V::ArrayValue({V::Signed(b.origin[0]),V::Signed(b.origin[1]),V::Signed(b.origin[2]),V::Unsigned(b.dimensions[0]),V::Unsigned(b.dimensions[1]),V::Unsigned(b.dimensions[2])}));channels.push_back(V::ArrayValue({V::String(c.name),V::ArrayValue(blocks)}));}
+    const std::string layout=Hash(V::ArrayValue(channels));
+    if(lastLayout[p.link]!=layout){last.clear();omega[p.link].clear();lastLayout[p.link]=layout;}
+   }
 			const bool have = policy_.aitken && last.size() == p.r.size();
 			if (have)
 				for (std::size_t q = 0; q < p.r.size(); ++q) {
@@ -1111,25 +1389,37 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 					if (sgrp.second.second > 0 && std::isfinite(sgrp.second.first/sgrp.second.second))
 					{
 						const double f = -w[sgrp.first]*sgrp.second.first/sgrp.second.second;
-						w[sgrp.first] = std::copysign(std::min(2.0, std::max(1e-4, std::fabs(f))), f);
+      w[sgrp.first] = p.link->accept.codec=="grid.v1" ? std::min(1.0,std::max(1e-4,f>0?f:policy_.relaxation)) :
+       std::copysign(std::min(2.0, std::max(1e-4, std::fabs(f))), f);
 					}
 			last = p.r;
+   std::vector<double> rawVector,freshVector;std::vector<int> freshGroups;
+   if(!PayloadVector(p.link->accept.codec,*p.fresh,resolve,freshVector,freshGroups,error))return false;
+   if(p.link->hasConservedDose) {
+    std::shared_ptr<const Bytes> raw,aligned,ignored;const unsigned prior=iteration_;iteration_=1;
+    const bool ok=ServeRawAdapted(*p.link,raw,error);iteration_=prior;
+    std::vector<int> ignoredGroups;
+    if(!ok || !raw || !CanonicalizeSparseGridPair(*raw,*p.canonicalServed,aligned,ignored,error) ||
+       !PayloadVector("grid.v1",*aligned,{},rawVector,ignoredGroups,error))return false;
+    if(rawVector.size()!=p.served.size())return Fail(error,"raw dose relaxation layout mismatch");
+   }
 			std::vector<double> next(p.served.size());
 			bool all1 = true;
 			for (std::size_t q = 0; q < next.size(); ++q) {
-				const double f = w[p.groups[q]];
+    const bool cease=p.link->hasConservedDose && p.link->accept.channels[static_cast<std::size_t>(p.groups[q])].conserveIntegralDose && rawVector[q]==0;
+    const double f = cease?1.0:w[p.groups[q]];
 				all1 = all1 && f == 1;
-				next[q] = p.served[q] + f*p.r[q];
+    next[q] = f==1 ? freshVector[q] : p.served[q]+f*p.r[q];
 			}
 			std::shared_ptr<const Bytes> relaxedNext;
 			std::string why;
-			if (!all1 && ReplaceVector(p.link->accept.codec, *p.link->served, next, relaxedNext, why)) p.link->relaxed = relaxedNext;
+			if (!all1 && ReplaceVector(p.link->accept.codec, *p.canonicalServed, next, relaxedNext, why)) p.link->relaxed = relaxedNext;
 			else p.link->relaxed = p.fresh;
 		}
 		pending.clear();
 		if (policy_.convergenceTolerance == 0 && k + 1 == policy_.subIterations) converged = true;
 		if (converged) {
-			for (std::size_t i : order_) if (!Sink::Flush(*members_[i], error)) return false;
+			if(!CommitCarryDose(error))return false;
 			for (auto& l : links_) { l->accepted = l->served; l->relaxed.reset(); }
 			report_.iterations = k + 1;
 			report_.residual = worst;
@@ -1144,7 +1434,8 @@ bool SimulationGroup::StepInterval(double a, double b, int depth, std::string& e
 	if (policy_.onNonConvergence == GroupPolicy::NonConvergence::Halve && (b - a)/2 >= floor) {
 		DropAfter(a);
 		++report_.halvings;
-		const double m = a + (b - a)/2;
+  const double m = quantized_ ? a + std::floor((b-a)/SimQuantum/2)*SimQuantum : a+(b-a)/2;
+  if(!(m>a && m<b) || m-a<floor || b-m<floor)return Fail(error,"simQuanta halving reached its minimum step");
 		return StepInterval(a, m, depth + 1, error) && StepInterval(m, b, depth + 1, error);
 	}
 	std::ostringstream out;
@@ -1172,6 +1463,8 @@ bool SimulationGroup::StepMacro(std::string& error)
 		const double t = d.startTime + k*d.interval;
 		if (t != b && t > a && std::fabs(t - b) <= 1e-6*macroStep_) { b = t; break; }
 	}
+ if(quantized_)b=QuantizeTime(b);
+ if(!(b>a))return Fail(error,"macro step is smaller than one simulation quantum");
 	report_ = StepReport();
 	if (!StepInterval(a, b, 0, error)) return false;
 	time_ = b;
@@ -1203,6 +1496,54 @@ bool SimulationGroup::SealRecordings(std::string& error)
 
 // ------------------------------------------------------------------ checkpointing and streaming restore
 
+bool SimulationGroup::CarryDoseValue(V& value,std::string& error) const
+{
+ V::Values entries;
+ for(const auto& l:links_)if(l->carryDose.layout) {
+  Bytes packed;packed.reserve(l->carryDose.values.size()*8);
+  for(double x:l->carryDose.values) {
+   if(!std::isfinite(x))return Fail(error,"nonfinite checkpoint dose");
+   std::uint64_t w;std::memcpy(&w,&x,8);for(unsigned b=0;b<8;++b)packed.push_back(static_cast<std::uint8_t>(w>>(8*b)));
+  }
+  entries.push_back(V::ArrayValue({V::String(l->identity),V::BytesValue(*l->carryDose.layout),V::BytesValue(packed)}));
+ }
+ value=V::ArrayValue(entries);return true;
+}
+
+bool SimulationGroup::RestoreCarryDose(const V* value,std::string& error)
+{
+ if(!value){for(auto& l:links_)l->carryDose={};return true;}
+ if(value->GetType()!=V::Array || value->GetArray().empty())return Fail(error,"invalid group dose list");
+ std::vector<GridDose> pending(links_.size());std::set<std::size_t> seen;
+ for(const auto& entry:value->GetArray()) {
+  if(entry.GetType()!=V::Array || entry.GetArray().size()!=3)return Fail(error,"invalid group dose entry");
+  const auto& a=entry.GetArray();
+  if(a[0].GetType()!=V::Text || a[1].GetType()!=V::ByteString || a[2].GetType()!=V::ByteString)return Fail(error,"invalid group dose types");
+  std::size_t index=links_.size();for(std::size_t i=0;i<links_.size();++i)if(links_[i]->identity==a[0].GetText())index=i;
+  if(index==links_.size() || !links_[index]->hasConservedDose || !seen.insert(index).second)return Fail(error,"unknown or duplicate dose connection");
+  auto& d=pending[index];d.layout=std::make_shared<const Bytes>(a[1].GetBytes());
+  std::vector<double> numeric;std::vector<int> groups;
+  GridFrame schema;if(!DecodeGrid(*d.layout,CodecBudget,schema,error))return false;
+  const auto& channels=links_[index]->accept.channels;
+  if(schema.channels.size()!=channels.size())return Fail(error,"dose checkpoint channel count mismatch");
+  for(std::size_t c=0;c<channels.size();++c)if(schema.channels[c].name!=channels[c].name||schema.channels[c].units!=channels[c].units||schema.channels[c].components!=channels[c].components)return Fail(error,"dose checkpoint channel schema mismatch");
+  if(!PayloadVector("grid.v1",*d.layout,{},numeric,groups,error))return false;
+  const auto& bits=a[2].GetBytes();if(numeric.size()>CodecBudget/8 || bits.size()!=numeric.size()*8)return Fail(error,"invalid dose vector size");
+  d.values.resize(numeric.size());
+  for(std::size_t i=0;i<d.values.size();++i) {
+   std::uint64_t w=0;for(unsigned b=0;b<8;++b)w|=std::uint64_t(bits[8*i+b])<<(8*b);
+   std::memcpy(&d.values[i],&w,8);
+   if(!std::isfinite(d.values[i]) || (d.values[i]==0 && std::signbit(d.values[i])))return Fail(error,"invalid binary64 dose");
+   if(!links_[index]->accept.channels[static_cast<std::size_t>(groups[i])].conserveIntegralDose && d.values[i]!=0)return Fail(error,"state channel carries an integral dose");
+  }
+  std::shared_ptr<const Bytes> canonical,other;
+  if(!CanonicalizeSparseGridPair(*d.layout,*d.layout,canonical,other,error) || *canonical!=*d.layout)return Fail(error,"dose checkpoint layout is not canonical");
+  if(!PruneDose(d,error) || !d.layout)return Fail(error,"empty dose entry must use v1");
+ }
+ for(std::size_t i=0;i<links_.size();++i)links_[i]->carryDose=std::move(pending[i]);
+ return true;
+}
+
 // Serializes all live members, active offers, and statics into one CBOR blob.
 bool SimulationGroup::Checkpoint(Bytes& state, std::string& error)
 {
@@ -1220,9 +1561,12 @@ bool SimulationGroup::Checkpoint(Bytes& state, std::string& error)
 				offers.push_back(V::ArrayValue({V::String(m->name), V::String(p.first), V::Float(e.first), V::BytesValue(*e.second)}));
 		for (const auto& s : m->statics) statics.push_back(V::ArrayValue({V::String(m->name), V::BytesValue(*s.second)}));
 	}
-	return RISECBOR64::Encode(V::MapValue({{"format", V::String(StateFormat)}, {"identity", V::String(identity_)},
-		{"time", V::Float(time_)}, {"steps", V::Unsigned(steps_)}, {"members", V::ArrayValue(ms)},
-		{"offers", V::ArrayValue(offers)}, {"statics", V::ArrayValue(statics)}}), state, &error);
+ V dose;if(!CarryDoseValue(dose,error))return false;const bool carries=!dose.GetArray().empty();
+ V::Members fields{{"format",V::String(carries?StateFormatV2:StateFormat)},{"identity",V::String(identity_)},
+  {"time",V::Float(time_)},{"steps",V::Unsigned(steps_)},{"members",V::ArrayValue(ms)},
+  {"offers",V::ArrayValue(offers)},{"statics",V::ArrayValue(statics)}};
+ if(carries)fields.push_back({"carry_dose",dose});
+ return RISECBOR64::Encode(V::MapValue(fields),state,&error);
 }
 
 bool SimulationGroup::Restore(const Bytes& state, std::string& error)
@@ -1233,11 +1577,14 @@ bool SimulationGroup::Restore(const Bytes& state, std::string& error)
 		return Fail(error, "invalid group state");
 	const V *format = v.Find("format"), *identity = v.Find("identity"), *time = v.Find("time"), *steps = v.Find("steps"),
 		*ms = v.Find("members"), *offers = v.Find("offers"), *statics = v.Find("statics");
-	if (!format || format->GetType() != V::Text || format->GetText() != StateFormat || !identity || identity->GetType() != V::Text ||
+	if (!format || format->GetType() != V::Text || (format->GetText() != StateFormat && format->GetText() != StateFormatV2) || !identity || identity->GetType() != V::Text ||
 		!time || time->GetType() != V::Float64 || !steps || steps->GetType() != V::UnsignedInteger || !ms || ms->GetType() != V::Array ||
 		!offers || offers->GetType() != V::Array || !statics || statics->GetType() != V::Array)
 		return Fail(error, "invalid group state fields");
 	if (identity->GetText() != identity_) return Fail(error, "the group state belongs to another group configuration");
+ const V* carry=v.Find("carry_dose");
+ if((format->GetText()==StateFormatV2)!=(carry!=nullptr))return Fail(error,"group state version disagrees with carry dose");
+ if(!RestoreCarryDose(carry,error))return false;
 	auto member = [&](const std::string& name) -> Member* {
 		for (auto& m : members_) if (m->name == name) return m.get();
 		return nullptr;
@@ -1275,6 +1622,7 @@ bool SimulationGroup::Restore(const Bytes& state, std::string& error)
 
 namespace {
 constexpr const char* StreamFormat = "rise.simulation.group.stream.v1";
+constexpr const char* StreamFormatV2 = "rise.simulation.group.stream.v2";
 
 class CountingSink final : public ICheckpointSink {
 public:
@@ -1333,9 +1681,12 @@ bool SimulationGroup::CheckpointTo(ICheckpointSink& sink, std::string& error)
 		for (const auto& s : m->statics) statics.push_back(V::ArrayValue({V::String(m->name), V::BytesValue(*s.second)}));
 	}
 	Bytes index;
-	if (!RISECBOR64::Encode(V::MapValue({{"format", V::String(StreamFormat)}, {"identity", V::String(identity_)},
-		{"time", V::Float(time_)}, {"steps", V::Unsigned(steps_)}, {"members", V::ArrayValue(ms)},
-		{"offers", V::ArrayValue(offers)}, {"statics", V::ArrayValue(statics)}}), index, &error)) return false;
+ V dose;if(!CarryDoseValue(dose,error))return false;const bool carries=!dose.GetArray().empty();
+ V::Members fields{{"format",V::String(carries?StreamFormatV2:StreamFormat)},{"identity",V::String(identity_)},
+  {"time",V::Float(time_)},{"steps",V::Unsigned(steps_)},{"members",V::ArrayValue(ms)},
+  {"offers",V::ArrayValue(offers)},{"statics",V::ArrayValue(statics)}};
+ if(carries)fields.push_back({"carry_dose",dose});
+ if(!RISECBOR64::Encode(V::MapValue(fields),index,&error))return false;
 	std::uint8_t size[8];
 	for (unsigned k = 0; k < 8; ++k) size[k] = static_cast<std::uint8_t>(std::uint64_t(index.size()) >> (8*k));
 	if (!sink.Write(size, 8, error) || !sink.Write(index.data(), index.size(), error)) return false;
@@ -1364,11 +1715,14 @@ bool SimulationGroup::RestoreFrom(ICheckpointSource& source, std::string& error)
 		return Fail(error, "invalid group stream index");
 	const V *format = v.Find("format"), *identity = v.Find("identity"), *time = v.Find("time"), *steps = v.Find("steps"),
 		*ms = v.Find("members"), *offers = v.Find("offers"), *statics = v.Find("statics");
-	if (!format || format->GetType() != V::Text || format->GetText() != StreamFormat || !identity || identity->GetType() != V::Text ||
+	if (!format || format->GetType() != V::Text || (format->GetText() != StreamFormat && format->GetText() != StreamFormatV2) || !identity || identity->GetType() != V::Text ||
 		!time || time->GetType() != V::Float64 || !steps || steps->GetType() != V::UnsignedInteger || !ms || ms->GetType() != V::Array ||
 		!offers || offers->GetType() != V::Array || !statics || statics->GetType() != V::Array)
 		return Fail(error, "invalid group stream fields");
 	if (identity->GetText() != identity_) return Fail(error, "the group state belongs to another group configuration");
+ const V* carry=v.Find("carry_dose");
+ if((format->GetText()==StreamFormatV2)!=(carry!=nullptr))return Fail(error,"group state version disagrees with carry dose");
+ if(!RestoreCarryDose(carry,error))return false;
 	auto member = [&](const std::string& name) -> Member* {
 		for (auto& m : members_) if (m->name == name) return m.get();
 		return nullptr;

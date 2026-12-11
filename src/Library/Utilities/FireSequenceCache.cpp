@@ -16,6 +16,7 @@
 #include "FireSequence.h"
 #include "../Simulation/SimulationCache.h"
 #include "../Simulation/SimulationGrid.h"
+#include "../Simulation/SimulationPortAdapters.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +48,7 @@ using Value = RISECBOR64::Value;
 // Budgets, converter constants, and default platform resolver lookup
 // ------------------------------------------------------------------
 constexpr std::size_t manifestBudget = 64u * 1024 * 1024;
-constexpr std::size_t frameBudget = 1024u * 1024 * 1024;
+const std::size_t frameBudget = Simulation::SimulationGridCodecBudget();
 constexpr char converter[] = "rise.fire.vdb-import";
 constexpr char version[] = "1";
 constexpr char volume[] = "volume";

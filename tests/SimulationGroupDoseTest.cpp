@@ -1,2 +1,128 @@
-#include <cstdio>
-int main() { std::puts("SKIP: SimulationGroupDoseTest scaffold only; acceptance gate not implemented"); return 0; }
+#include "../src/Library/Simulation/SimulationGroup.h"
+#include "../src/Library/Simulation/SimulationGrid.h"
+#include "../src/Library/Simulation/SimulationPortAdapters.h"
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <memory>
+using namespace RISE::Simulation;
+namespace RISECBOR64=RISE::RISECBOR64;
+using V=RISECBOR64::Value;
+namespace {
+constexpr std::size_t Budget=1u<<24;
+int failures=0;
+void Check(bool ok,const std::string& label,const std::string& error={}) {if(!ok){++failures;std::cerr<<"FAIL: "<<label<<" "<<error<<'\n';}else std::cout<<"PASS: "<<label<<'\n';}
+std::uint32_t F32(double x) {float f=static_cast<float>(x);std::uint32_t w;std::memcpy(&w,&f,4);return w;}
+double Number(std::uint32_t w) {float f;std::memcpy(&f,&w,4);return f;}
+std::shared_ptr<const Bytes> Grid(double rate,double optical,std::string& error) {
+ GridFrame g;
+ for(const auto& v:{std::pair<const char*,double>{"momentum",0},{"optical",optical},{"rate",rate}}) {
+  GridChannel c;c.name=v.first;c.units="1";c.dimensions={{1,1,1}};
+  GridBlock b;b.dimensions=c.dimensions;b.constant=true;b.active={1};b.values={F32(v.second)};c.blocks.push_back(b);g.channels.push_back(c);
+ }
+ auto b=std::make_shared<Bytes>();if(!EncodeGrid(g,Budget,*b,error))return nullptr;return b;
+}
+double Rate(const Bytes& b,const char* name) {GridFrame g;std::string e;if(!DecodeGrid(b,Budget,g,e))return -1e100;for(const auto& c:g.channels)if(c.name==name)return c.blocks.empty()?Number(c.background[0]):Number(c.blocks[0].values[0]);return -1e100;}
+struct Token final:SolverStateToken {double t=0,dose=0,lastRate=0,momentum=0;std::int64_t next=0;};
+class PulseSolver final:public ISimulationSolver {
+public:
+ PulseSolver(bool source,double interval,double amplitude,bool steady=false,bool conserved=true,bool transfer=false):source_(source),interval_(interval),amplitude_(amplitude),steady_(steady),conserved_(conserved),transfer_(transfer){}
+ bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string&)override {
+  d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
+  d.cache.count=16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
+  PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
+  d.capabilities.externalMacroStep=true;d.capabilities.rollback=true;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
+ }
+ bool Start(std::string&)override {state_={};return true;}
+ bool Advance(const AdvanceRequest& r,IFrameSink&,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
+  stateBefore_=state_.t;++calls_;
+  const double dt=r.macroEnd-state_.t;
+  if(source_) {
+   const double rate=dt==0?0:(steady_||state_.t<interval_*0.5?amplitude_:0);
+   auto bytes=Grid(rate,1e20,error);if(!bytes||!ports->Offer("dose",r.macroEnd,bytes,error))return false;
+  } else if(dt>0) {
+   std::shared_ptr<const Bytes> b;auto status=ports->Accept("dose",state_.t,b,error);if(status!=PortStatus::Ready)return false;
+   state_.lastRate=Rate(*b,"rate");state_.dose+=state_.lastRate*dt;state_.momentum+=Rate(*b,"momentum")*dt;
+   if(state_.lastRate==0 && std::signbit(state_.lastRate)){error="negative-zero served rate";return false;}
+  }
+  state_.t=r.macroEnd;++state_.next;result.position=Position();return true;
+ }
+ bool Checkpoint(Bytes& out,std::string& e)override {return RISECBOR64::Encode(V::ArrayValue({V::Float(state_.t),V::Float(state_.dose),V::Float(state_.lastRate),V::Signed(state_.next),V::Float(state_.momentum)}),out,&e);}
+ bool Restore(const Bytes& in,std::string& e)override {V v;if(!RISECBOR64::DecodeCanonical(in,v,&e)||v.GetType()!=V::Array||v.GetArray().size()!=5)return false;const auto&a=v.GetArray();state_.t=a[0].GetFloat();state_.dose=a[1].GetFloat();state_.lastRate=a[2].GetFloat();state_.next=static_cast<std::int64_t>(a[3].GetIntegerArgument());state_.momentum=a[4].GetFloat();return true;}
+ SolverPosition Position()const override{return {state_.t,state_.next,state_.t>=15*interval_};}
+ void RequestStop()override{}
+ bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string&)override {token=std::make_shared<Token>(state_);return true;}
+ bool RestoreState(const SolverStateToken& token,std::string&)override {state_=dynamic_cast<const Token&>(token);return true;}
+ double Momentum()const{return state_.momentum;}
+ double Dose()const{return state_.dose;} double LastRate()const{return state_.lastRate;}
+ bool HasCouplingVeto()const override{return veto_ && state_.t-stateBefore_>vetoLimit_;}
+ void VetoAfter(double limit){veto_=true;vetoLimit_=limit;}
+ double Time()const{return state_.t;}
+ int Calls()const{return calls_;}
+private:
+ bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
+ bool veto_=false;double vetoLimit_=0,stateBefore_=0;int calls_=0;
+};
+struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
+Pair Make(double fps,double amplitude,bool implicit,bool fresh,bool steady=false,bool start=true,bool conserved=true,bool transfer=false) {
+ Pair p;p.group=std::make_unique<SimulationGroup>();auto sink=std::make_unique<PulseSolver>(false,1/fps,amplitude,steady,conserved,transfer);p.sink=sink.get();std::string e;
+ GroupPolicy policy;policy.order=fresh?ExchangeOrder::GaussSeidel:ExchangeOrder::Jacobi;policy.subIterations=implicit?12:1;policy.convergenceTolerance=1e-8;policy.absoluteTolerance=1e-30;policy.relaxation=0.5;policy.aitken=true;
+ bool ok=p.group->AddMember("source",std::make_unique<PulseSolver>(true,1/fps,amplitude,steady,conserved,transfer),V::MapValue({}),e)&&p.group->AddMember("sink",std::move(sink),V::MapValue({}),e)&&p.group->Connect({"source","dose","sink","dose"},e)&&p.group->Configure(policy,EmptySceneInputs(),e);
+ if(start)ok=ok&&p.group->Start(e);Check(ok,"configure pulse group",e);return p;
+}
+std::string Format(const Bytes& b){V v;std::string e;if(!RISECBOR64::DecodeCanonical(b,v,&e))return "bad";return v.Find("format")->GetText();}
+void Pulse(double fps,double amplitude,bool implicit,bool fresh) {
+ auto p=Make(fps,amplitude,implicit,fresh);std::string e;Check(p.group->StepMacro(e),"pulse step",e);const double expected=Number(F32(amplitude))*p.group->Time();
+ Check(std::round(p.group->Time()/0x1p-22)*0x1p-22==p.group->Time(),"dose group events lie on simQuanta");
+ if(implicit&&!fresh)Check(p.group->LastStep().iterations>1&&p.sink->Dose()==expected,"radiation scale cannot hide rate residual");
+ if(!implicit&&!fresh)Check(p.sink->Dose()==0,"lagged first pulse banks all dose");
+ Bytes state;Check(p.group->Checkpoint(state,e),"checkpoint at pulse",e);
+ if(!implicit&&!fresh)Check(Format(state)=="rise.simulation.group.state.v2","outstanding dose selects v2");
+ auto resumed=Make(fps,amplitude,implicit,fresh,false,false);Check(resumed.group->Restore(state,e),"restore dose checkpoint",e);
+ MemoryCheckpointSink stream;Check(p.group->CheckpointTo(stream,e),"write streamed dose",e);auto streamed=Make(fps,amplitude,implicit,fresh,false,false);MemoryCheckpointSource source(stream.bytes);Check(streamed.group->RestoreFrom(source,e),"restore streamed dose",e);
+ for(int i=0;i<5;++i){
+  Check(p.group->StepMacro(e)&&resumed.group->StepMacro(e)&&streamed.group->StepMacro(e),"drain step",e);
+  Check((amplitude>0?p.sink->LastRate()>=0:p.sink->LastRate()<=0),"drain never reverses sign");
+  Check(amplitude>0?p.sink->Dose()<=expected:p.sink->Dose()>=expected,"integral dose never overshoots");
+  if(i==0)Check(std::fabs(expected-p.sink->Dose())<std::fabs(expected)*1e-7,"first cessation step drains more than 99.99999 percent");
+  Check(p.sink->Dose()==resumed.sink->Dose()&&p.sink->Dose()==streamed.sink->Dose(),"checkpoint and stream resume bit-identically");
+ }
+ Check(std::fabs(p.sink->Dose()-expected)<=1e-30,"exact accumulated dose after drain");
+ Check(p.group->Checkpoint(state,e)&&Format(state)=="rise.simulation.group.state.v1","empty carry returns to v1 within five drain steps",e);
+}
+void CanonicalBricks() {
+ GridChannel a;a.name="a";a.units="1";a.origin={{-2,0,0}};a.dimensions={{10,1,1}};a.background[0]=0x3dcccccd;
+ GridBlock block;block.origin=a.origin;block.dimensions=a.dimensions;block.constant=true;block.active={0};block.values={F32(77)};a.blocks={block};
+ GridFrame x,y;x.channels={a};a.blocks.clear();y.channels={a};Bytes xb,yb;std::string e;
+ Check(EncodeGrid(x,Budget,xb,e)&&EncodeGrid(y,Budget,yb,e),"encode inactive uniform grid",e);
+ std::shared_ptr<const Bytes> ca,cb;Check(CanonicalizeSparseGridPair(xb,yb,ca,cb,e),"canonicalize inactive constant bricks",e);
+ if(!ca||!cb)return;GridFrame g;Check(DecodeGrid(*ca,Budget,g,e),"decode canonical brick grid",e);
+ bool words=true,clipped=true;
+ for(const auto& b:g.channels[0].blocks){clipped=clipped&&!b.constant&&b.origin[0]>=-2&&b.origin[0]+static_cast<std::int64_t>(b.dimensions[0])<=8;for(auto w:b.values)words=words&&w==0x3dcccccd;}
+ Check(words,"inactive constants expand from raw background words");Check(clipped&&g.channels[0].blocks.size()==2,"canonical bricks are domain clipped");Check(*ca==*cb,"equivalent sparse partitions canonicalize byte-identically");
+ // A constant active block versus dense equivalent must compare the same values.
+ x.channels[0].blocks[0].active[0]=1;x.channels[0].blocks[0].values[0]=F32(3);
+ auto dense=x.channels[0].blocks[0];dense.constant=false;dense.active={255,3};dense.values.assign(10,F32(3));y.channels[0].blocks={dense};
+ Check(EncodeGrid(x,Budget,xb,e)&&EncodeGrid(y,Budget,yb,e)&&CanonicalizeSparseGridPair(xb,yb,ca,cb,e)&&*ca==*cb,"active constant and dense representations agree",e);
+}
+void VetoRollback() {
+ SimulationGroup g;std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25);
+ auto* a=source.get();auto* b=sink.get();a->VetoAfter(0.01);
+ GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;policy.subIterations=4;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
+ Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure veto-halving group",e);
+ Check(g.StepMacro(e)&&g.LastStep().halvings>0&&a->Time()==1.0/32&&b->Time()==1.0/32,"coupling veto halves immediately and reaches exact quantum boundary",e);
+ const int before=b->Calls();a->VetoAfter(0);Bytes saved;Check(g.Checkpoint(saved,e),"save before failed halving",e);
+ Check(!g.StepMacro(e),"veto at quantum floor fails");Bytes after;Check(g.Checkpoint(after,e)&&after==saved,"failed halving restores all member, offer and carry bytes",e);
+ Check(b->Calls()==before,"veto stops before advancing the next member");
+}
+
+}
+int main(){
+ CanonicalBricks();VetoRollback();
+ {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
+ for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
+ std::string e;auto steady=Make(32,0.25,true,false,true);Check(steady.group->StepMacro(e)&&steady.group->StepMacro(e),"steady implicit steps",e);Check(steady.group->LastStep().iterations==1,"implicit steady state converges in one warm-start pass");
+ auto legacy=Make(20,0.25,false,true,false,true,false);Check(legacy.group->StepMacro(e)&&legacy.group->Time()==0.05,"legacy group retains exact non-dyadic time",e);
+ std::cout<<"SimulationGroupDoseTest: "<<failures<<" failed\n";return failures?1:0;
+}
