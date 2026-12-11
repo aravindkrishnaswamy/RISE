@@ -2170,11 +2170,12 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		Check( edited.get( "applied" ).asBool( false ) && clean() &&
 		       edited.get( "liveSimulation" ).asString() == "live run of `flag` stopped: its setup changed; call sim_live_start again",
 		       "P5 an edit of the run's setup ends it and says so: " + msg( edited ) );
+		Check( C.LiveNotice( "flag" ) == "the harness's live run of `flag` stopped: an edit changed its setup", "P5 MONEY: and its row in the panel: " + C.LiveNotice( "flag" ) );
 		Check( !call( sid, "sim_list", "{}" ).has( "liveSimulation" ), "P5 once" );
 		Check( C.Editor().History().UndoDepth() == depth0 + 2, "P5 and each edit is ONE undo step: " + std::to_string( C.Editor().History().UndoDepth() - depth0 ) );
 		Check( UndoOnce( S.controller ) && UndoOnce( S.controller ), "P5 (cleanup) undo them" );
 		const std::string undo1 = UndoLabelOf( S.controller ), redo1 = RedoLabelOf( S.controller );
-		Check( ok( startLive( sid, flagArgs ) ), "P5 it starts again" );
+		Check( ok( startLive( sid, flagArgs ) ) && C.LiveNotice( "flag" ).empty(), "P5 it starts again, and the row says nothing" );
 		const JsonValue again = call( sid, "sim_live_start", flagArgs ), second = call( sid, "sim_live_start", "{\"simulation\":\"other\"}" );
 		Check( !ok( again ) && !ok( second ) && second.get( "message" ).asString().find( "one live run is the limit" ) != std::string::npos &&
 		       C.LiveSimulationCount() == 1, "P5 one live run at a time: " + msg( second ) );
@@ -2824,15 +2825,65 @@ static void TestP5Memory( const std::string& scenePath )
 		const JsonValue grown = call( "sim_param_set", "{\"simulation\":\"flag\",\"param\":\"frames\",\"value\":\"20000\"}" );
 		Check( waitFor( [&]() { return C.LiveSimulationCount() == 0 && !C.LiveNotice( "flag" ).empty(); }, 20000 ), "P5m one that does ends it" );
 		const std::string notice = C.LiveNotice( "flag" );
-		Check( notice.find( "live run of `flag` stopped: a harness's edit made it larger: `flag` is too large" ) == 0 && notice.find( "20000 frames" ) != std::string::npos &&
-		       notice.find( "Live runs it all the same" ) != std::string::npos && notice.find( "sim_bake" ) == std::string::npos, "P5m MONEY: and the panel says why: " + notice );
+		Check( notice.find( "live run of `flag` stopped: a harness's edit made it too large to restart by itself, 3600 vertices, 20000 frames: " ) == 0 &&
+		       notice.find( " GiB (limit 1 GiB)" ) != std::string::npos && notice.find( "Live runs it all the same" ) != std::string::npos && notice.find( "sim_bake" ) == std::string::npos, "P5m MONEY: and the panel says why: " + notice );
 		const auto act = C.ListAgentActivity( 0 );
-		Check( act.size() == act1 + 2 && act.back().verb == "sim_live_stop" && act.back().summary.find( "flag: the user's live run stopped: a harness's edit" ) == 0,
-		       "P5m MONEY: and the activity list: " + act.back().summary );
+		Check( act.size() == act1 + 2 && act.back().verb == "sim_live_stop" && act.back().summary.find( "flag: user's live run ended at 3600 vertices, 20000 frames: " ) == 0 &&
+		       act.back().summary.find( " GiB (limit 1 GiB)" ) != std::string::npos, "P5m MONEY: and the activity list, sizes and all: " + act.back().summary );
 		const JsonValue next = call( "sim_list", "{}" );
 		Check( ( grown.has( "liveSimulation" ) ? grown : next ).get( "liveSimulation" ).asString() == notice, "P5m and the harness learns it, from that call or the next" );
 		Check( C.LiveSimulationAttachSimulation( "flag", e ) && C.LiveNotice( "flag" ).empty(), "P5m Live runs it all the same: " + e );
 		C.LiveSimulationDetachSimulation( "flag", e );
+	}
+	// The user's edit and a harness's in one restart (`slow` takes 1.5 s to set up).  400,000 frames are 1.3 GB,
+	// over a harness's limit: what counts is whose edit made them so many.
+	{
+		const auto user = [&]( const char* param, const char* value ) {
+			return C.ApplyAgentParamEdit( String( "slow" ), String( "" ), String( param ), String( value ), nullptr ).applied; };
+		const auto harness = [&]( const char* param, const char* value, bool batch = false ) {
+			const std::string patch = std::string( "{\"target\":\"slow\",\"param\":\"" ) + param + "\",\"value\":\"" + value + "\"}";
+			return batch ? call( "propose_patches", "{\"patches\":[" + patch + "]}" ) : call( "propose_patch", patch ); };
+		struct Case { const char* what; bool userFirst, userEnlarges, batch; };
+		for( const Case& c : { Case{ "the user enlarges it, then a harness edits something else", true, true, false },
+		                       Case{ "a harness edits something else, then the user enlarges it", false, true, false },
+		                       Case{ "the user edits something else, then a harness enlarges it", true, false, false },
+		                       Case{ "a harness enlarges it (in a batch), then the user edits something else", false, false, true } } ) {
+			std::string e;
+			connect();
+			Check( user( "frames", "1801" ) && user( "gravity", "0 -9 0" ) && C.LiveSimulationAttachSimulation( "slow", e ), "P5m (premise) the user's slow run: " + e );
+			const std::string key0 = status( "slow_mesh" ).cacheKey;
+			const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+			for( const bool byUser : { c.userFirst, !c.userFirst } ) {
+				const bool enlarge = byUser == c.userEnlarges;
+				const char* const param = enlarge ? "frames" : "gravity";
+				const char* const value = enlarge ? "400000" : "0 -2 0";
+				if( byUser ) Check( user( param, value ), "P5m (premise) the user's edit" );
+				else {
+					const JsonValue r = harness( param, value, c.batch );
+					Check( JsonSerialize( r ).find( "\"applied\":true" ) != std::string::npos, "P5m (premise) the harness's edit: " + JsonSerialize( r ).substr( 0, 200 ) );
+				}
+				sleepMs( 200 );   // well inside the restart the first one asked for
+			}
+			if( c.userEnlarges ) {
+				// Two setups of 1.5 s at most; the run that stays has both edits.
+				std::string key = key0;
+				for( int i = 0; i < 400 && C.LiveSimulationCount() == 1; ++i ) {
+					const Implementation::LiveSimulationStatus st2 = status( "slow_mesh" );
+					if( st2.framesTotal == 400000 && i > 80 ) { key = st2.cacheKey; break; }
+					sleepMs( 50 );
+				}
+				Check( C.LiveSimulationCount() == 1 && key != key0 && status( "slow_mesh" ).framesTotal == 400000 && C.LiveNotice( "slow" ).empty(),
+				       std::string( "P5m MONEY: " ) + c.what + ": their run goes on: " + C.LiveNotice( "slow" ) );
+			} else {
+				Check( waitFor( [&]() { return C.LiveSimulationCount() == 0 && !C.LiveNotice( "slow" ).empty(); }, 20000 ) &&
+				       C.LiveNotice( "slow" ).find( "a harness's edit made it too large" ) != std::string::npos && C.LiveNotice( "slow" ).find( "400000 frames" ) != std::string::npos,
+				       std::string( "P5m MONEY: " ) + c.what + ": the run ends, with the reason: " + C.LiveNotice( "slow" ) );
+				const auto list = C.ListAgentActivity( 0 );
+				Check( list.size() > act0 && list.back().verb == "sim_live_stop" && list.back().summary.find( "400000 frames" ) != std::string::npos, "P5m and the activity list has it: " + list.back().summary );
+			}
+			C.LiveSimulationDetachSimulation( "slow", e );
+		}
+		user( "frames", "1801" );
 	}
 	// Their own edit that stops a run leaves the reason too.
 	{

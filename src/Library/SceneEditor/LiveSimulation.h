@@ -133,10 +133,8 @@ namespace RISE
 			//! The scene simulation this run plays (empty for an API attach).
 			const std::string& SimulationName() const { return m_simulation; }
 			const std::string& Fingerprint() const { return m_fingerprint; }
-			//! Never reused: tells a run from one that replaced it under the same name.
+			//! Never reused: tells a run from one that replaced it under the same name (its status carries it).
 			std::uint64_t Id() const { return m_id; }
-			//! What setting the run up was estimated to take (ParameterSchema::estimateSetup).
-			struct Setup { double seconds = 0; std::uint64_t bytes = 0; bool interactive = true; } setup;
 			//! Doc 93 P5: what the run may keep in memory (before it plays; InProcessHost::SetStoreLimit).
 			void SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit );
 

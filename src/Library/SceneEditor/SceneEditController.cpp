@@ -8288,6 +8288,50 @@ namespace
 	}
 }
 
+//! Around one edit, with the admission lock held (no other edit comes between): did it take one of the
+//! user's live runs over a harness's limits?
+struct SceneEditController::HarnessEditMeasure_
+{
+	SceneEditController& controller;
+	const std::string who;
+	struct Run { std::string simulation; bool known = false; Simulation::SetupEstimate before; };
+	std::vector<Run> runs;
+
+	HarnessEditMeasure_( SceneEditController& c, const std::vector<std::string>& simulations, const AgentEditAttribution& attribution ) :
+	  controller( c ), who( attribution.who.c_str() )
+	{
+		for( const std::string& simulation : simulations ) {
+			Run run;
+			run.simulation = simulation;
+			run.known = controller.EstimateSimulation_( simulation, run.before );
+			runs.push_back( run );
+		}
+	}
+	~HarnessEditMeasure_()
+	{
+		try {
+			for( const Run& run : runs ) {
+				Simulation::SetupEstimate now;
+				if( !run.known || !controller.EstimateSimulation_( run.simulation, now ) ) continue;
+				const bool seconds = now.seconds > kHarnessSetupSeconds, bytes = now.bytes > kHarnessRunBytes;
+				std::lock_guard<std::mutex> lk( controller.mResyncMutex );
+				if( now.interactive && !seconds && !bytes ) { controller.mHarnessOver.erase( run.simulation ); continue; }
+				if( !( seconds && now.seconds > run.before.seconds ) && !( bytes && now.bytes > run.before.bytes ) &&
+					!( !now.interactive && run.before.interactive ) ) continue;
+				char over[96];
+				if( bytes ) std::snprintf( over, sizeof( over ), ": %.1f GiB (limit %.0f GiB)", static_cast<double>( now.bytes ) / 1073741824.0,
+					static_cast<double>( kHarnessRunBytes ) / 1073741824.0 );
+				else if( seconds ) std::snprintf( over, sizeof( over ), ": %.1f s to set up (limit %.0f s)", now.seconds, kHarnessSetupSeconds );
+				else std::snprintf( over, sizeof( over ), ": not interactive" );
+				controller.mHarnessOver[run.simulation] = { who, now.size + over };
+			}
+		}
+		catch( const std::exception& ) {}	// no verdict: the run restarts, as the user's do
+	}
+	HarnessEditMeasure_( const HarnessEditMeasure_& ) = delete;
+	HarnessEditMeasure_& operator=( const HarnessEditMeasure_& ) = delete;
+};
+
 SceneEditController::AgentAttributionScope_::AgentAttributionScope_( const AgentEditAttribution& a )
 : mPrev( tAgentEditAttribution )
 {
@@ -8378,11 +8422,11 @@ std::string SceneEditController::SanitizeAgentLabelText( const std::string& text
 }
 
 void SceneEditController::NoteLiveStop_( const std::string& simulation, const std::string& who, const std::string& message,
-	const std::string& summary )
+	const std::string& summary, const bool outlivesRun )
 {
 	{
 		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
-		mLiveNotices[simulation] = message;
+		mLiveNotices[simulation] = { message, outlivesRun };
 		if( !who.empty() ) mHarnessNotices[who] = message;
 	}
 	if( who.empty() ) return;
@@ -8399,7 +8443,7 @@ std::string SceneEditController::LiveNotice( const std::string& simulation ) con
 {
 	std::lock_guard<std::mutex> lk( mAgentActivityMutex );   // leaf
 	const auto it = mLiveNotices.find( simulation );
-	return it == mLiveNotices.end() ? std::string() : it->second;
+	return it == mLiveNotices.end() ? std::string() : it->second.text;
 }
 
 std::string SceneEditController::TakeHarnessNotice( const std::string& who, const bool keep )
@@ -8453,6 +8497,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChun
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8499,9 +8544,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentInsertChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentChunkCrud_( /*isInsert*/ true, chunkText, String(), baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -8512,6 +8559,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8532,9 +8580,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentChunkCrud_( /*isInsert*/ false, target, kind, baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -8811,6 +8861,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8831,9 +8882,11 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentRemoveChun
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentRemoveChunksCrud_( targets, kinds, baseVersionOrNull );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -8844,6 +8897,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	std::vector<AgentCommitResult> out;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -8866,9 +8920,11 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 			out.assign( edits.size(), r );
 			return out;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		out = ApplyAgentEditBatchCrud_( edits );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return out;
 }
 
@@ -9361,6 +9417,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -9381,10 +9438,12 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentReplaceGeo
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentReplaceGeometryCrud_( objectName, candidateDocText, baseVersionOrNull, verbLabel,
 		                                    entityKind );
 	}
 	mEditor.DrainDirtyNotification();   // Document-first phase 1: post-unlock drain
+	FollowHarnessEdit_( attribution );
 	return r;
 }
 
@@ -20124,6 +20183,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 	const AgentEditAttribution& attribution )
 {
 	AgentAttributionScope_ attributionScope( attribution );   // doc 92 S9
+	const std::vector<std::string> runs = RunsToMeasure_( attribution );
 	AgentCommitResult r;
 	{
 		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -20144,6 +20204,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 			r.headVersion = mJob.GetCstHeadVersion();
 			return r;
 		}
+		const HarnessEditMeasure_ measure( *this, runs, attribution );	// doc 93 P5
 		r = ApplyAgentParamEditInner_(
 			entityName, entityKind, param, value, baseVersionOrNull, occ, occAddressed );
 	}
@@ -21721,7 +21782,8 @@ void SceneEditController::SetHarnessRun_( const std::string& owner, const std::s
 		mHarnessStore->bytes.store( 0 );
 		mHarnessStore.reset();
 		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
-		mLiveNotices.erase( mHarnessSimulation );
+		const auto notice = mLiveNotices.find( mHarnessSimulation );
+		if( notice != mLiveNotices.end() && !notice->second.outlivesRun ) mLiveNotices.erase( notice );
 	}
 	mHarnessOwner = owner;
 	mHarnessSimulation = simulation;
@@ -21945,6 +22007,10 @@ bool SceneEditController::AttachLiveLocked_( std::unique_ptr<Implementation::Liv
 		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
 		mLiveNotices.erase( live->SimulationName() );
 	}
+	{
+		std::lock_guard<std::mutex> lk( mResyncMutex );
+		mHarnessOver.erase( live->SimulationName() );
+	}
 	mLiveSims.push_back( std::move( live ) );
 	return true;
 }
@@ -22101,9 +22167,6 @@ bool SceneEditController::BuildSceneLive_( const SceneLiveConfig_& config, std::
 	else
 		live = Implementation::LiveSimulation::CreateForSimulation( config.simulation, config.geometryName, *config.mesh, config.solverId,
 			config.parameters, config.inputs, config.options, config.hasBound ? &config.bound : nullptr, config.fingerprint, error );
-	Simulation::SetupEstimate setup;
-	std::string ignored;
-	if( live && EstimateSetup_( config, setup, ignored ) ) live->setup = { setup.seconds, setup.bytes, setup.interactive };
 	return live != nullptr;
 }
 
@@ -22144,15 +22207,12 @@ bool SceneEditController::StopHarnessRunAfterEdit_( const std::string& owner, co
 	}
 	// (Or its simulation or consumer is gone, or the rebuilt scene does not take the run.)
 	error = "live run of `" + simulation + "` stopped: its setup changed; call sim_live_start again";
-	AgentActivityEntry entry;
-	entry.label = owner;
-	entry.verb = "sim_live_stop";
-	entry.summary = SanitizeAgentLabelText( simulation + ": live run stopped, its setup changed", 96 );
-	entry.timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-		std::chrono::system_clock::now().time_since_epoch() ).count();
-	RecordAgentActivity( entry, /*playback=*/true );
-	std::lock_guard<std::mutex> lk( mAgentActivityMutex );
-	mHarnessNotices[owner] = error;
+	NoteLiveStop_( simulation, owner, error, "live run stopped, its setup changed", /*outlivesRun=*/true );
+	{
+		// The panel is the user's: there the last part says nothing.
+		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
+		mLiveNotices[simulation].text = "the harness's live run of `" + simulation + "` stopped: an edit changed its setup";
+	}
 	return true;
 }
 
@@ -22192,15 +22252,55 @@ bool SceneEditController::LiveSimulationResync( std::string& error )
 	return Resync_( /*background=*/false, std::string(), error );
 }
 
-namespace {
-// The edit made a run too much for a harness: over a limit, and more than it was.  A run of the user's
-// that was over it before, and is no larger, is not the edit's doing.
-bool TookOverLimits( const Implementation::LiveSimulation::Setup& before, const Simulation::SetupEstimate& now )
+std::vector<std::string> SceneEditController::RunsToMeasure_( const AgentEditAttribution& attribution ) const
 {
-	return ( now.seconds > SceneEditController::kHarnessSetupSeconds && now.seconds > before.seconds ) ||
-		( now.bytes > SceneEditController::kHarnessRunBytes && now.bytes > before.bytes ) ||
-		( !now.interactive && before.interactive );
+	std::vector<std::string> runs;
+	if( attribution.Empty() || HarnessDrivesPlayback() ) return runs;	// the user's edit; or the harness's own run, which just ends
+	std::lock_guard<std::mutex> liveLk( mLiveMutex );
+	for( const auto& live : mLiveSims ) if( !live->SimulationName().empty() ) runs.push_back( live->SimulationName() );
+	return runs;
 }
+
+bool SceneEditController::EstimateSimulation_( const std::string& simulation, Simulation::SetupEstimate& estimate ) const
+{
+	std::lock_guard<std::mutex> lk( mMutex );
+	const Job* job = dynamic_cast<const Job*>( &mJob );
+	if( !job || !mJob.GetScene() ) return false;
+	for( const Simulation::SceneSimulationSpec& spec : job->SimulationSpecs() ) {
+		if( spec.name != simulation ) continue;
+		const Simulation::ParameterSchema* schema = Simulation::FindSolverSchema( spec.solverId );
+		if( !schema || !schema->estimateSetup ) return false;
+		std::uint64_t inputBytes = 0;
+		if( !spec.sceneInputs.empty() ) {
+			Simulation::SceneObjectInputProvider provider( *mJob.GetScene(),
+				[job]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return job->SimulatedGeometryBindingOf( g, b ); } );
+			bool upstream = false;	// another simulation's output: not worth planning that one for a size
+			std::string ignored;
+			for( const auto& input : spec.sceneInputs ) {
+				std::vector<std::string> deps;
+				upstream = upstream || !provider.InputDependencies( input, deps, ignored ) || !deps.empty();
+			}
+			const std::shared_ptr<const Simulation::ISceneInputs> inputs = upstream ? nullptr : provider.Capture( spec.sceneInputs, {}, ignored );
+			for( const auto& input : spec.sceneInputs ) {
+				std::shared_ptr<const Simulation::Bytes> sample;
+				std::string codec;
+				if( inputs && inputs->Sample( input, 0.0, sample, codec, ignored ) && sample ) inputBytes += sample->size();
+			}
+		}
+		estimate = schema->estimateSetup( spec.parameters, inputBytes );
+		return true;
+	}
+	return false;
+}
+
+void SceneEditController::FollowHarnessEdit_( const AgentEditAttribution& attribution )
+{
+	bool over = false;
+	{
+		std::lock_guard<std::mutex> lk( mResyncMutex );
+		over = !mHarnessOver.empty();
+	}
+	if( over ) ResyncLater_( attribution.who.c_str() );
 }
 
 bool SceneEditController::Resync_( const bool background, const std::string& harness, std::string& error )
@@ -22226,17 +22326,26 @@ bool SceneEditController::Resync_( const bool background, const std::string& har
 		// costs no setup.
 		SceneLiveConfig_ config;
 		std::unique_ptr<Implementation::LiveSimulation> fresh;
-		std::string why;
+		std::string why, who = harness;
+		// A harness's edit that made the user's run too large: taken before the scene is read, so what is read
+		// holds that edit.  Put back where this pass leaves the run as it is for a later one.
+		HarnessOver_ over;
+		{
+			std::lock_guard<std::mutex> lk( mResyncMutex );
+			const auto it = mHarnessOver.find( simulation );
+			if( it != mHarnessOver.end() ) { over = it->second; mHarnessOver.erase( it ); }
+		}
+		const auto later = [&]() {
+			if( over.who.empty() ) return;
+			std::lock_guard<std::mutex> lk( mResyncMutex );
+			mHarnessOver.emplace( simulation, over );
+		};
 		bool prepared = CaptureSceneLive_( simulation, !owner.empty(), config, why );
-		std::uint64_t examined = 0;			// the run looked at: the user may replace it while no lock is held
-		Implementation::LiveSimulation::Setup before;
 		{
 			std::lock_guard<std::mutex> liveLk( mLiveMutex );
 			const auto it = std::find_if( mLiveSims.begin(), mLiveSims.end(),
 				[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->SimulationName() == simulation; } );
 			if( it == mLiveSims.end() || ( prepared && SameSceneLive_( **it, config ) ) ) continue;
-			examined = ( *it )->Id();
-			before = ( *it )->setup;
 			if( !owner.empty() && prepared && ( *it )->Fingerprint() == config.fingerprint ) {
 				// Doc 93 P5: the edit rebuilt the scene and with it the consumer, not the setup.  A harness's
 				// run goes on in the new one (the user's restarts, as it always has).
@@ -22261,17 +22370,15 @@ bool SceneEditController::Resync_( const bool background, const std::string& har
 		if( prepared && owner.empty() ) {
 			Simulation::SetupEstimate setup;
 			std::string unknown;
-			if( EstimateSetup_( config, setup, unknown ) ) {
-				if( !background && setup.seconds > kSetUpHereSeconds ) {
-					ResyncLater_( std::string() );
-					continue;
-				}
-				if( !harness.empty() && TookOverLimits( before, setup ) ) {
-					prepared = HarnessMaySetUp_( config, why );
-					const auto advice = why.find( "; bake it with" );	// for a harness; this is the user's run
-					if( advice != std::string::npos ) why.erase( advice );
-					why = "a harness's edit made it larger: " + why + "; Live runs it all the same";
-				}
+			if( !background && EstimateSetup_( config, setup, unknown ) && setup.seconds > kSetUpHereSeconds ) {
+				later();
+				ResyncLater_( std::string() );
+				continue;
+			}
+			if( !over.who.empty() && !HarnessMaySetUp_( config, unknown ) ) {
+				prepared = false;
+				who = over.who;
+				why = "a harness's edit made it too large to restart by itself, " + over.size + "; Live runs it all the same";
 			}
 		}
 		if( prepared ) {
@@ -22298,19 +22405,16 @@ bool SceneEditController::Resync_( const bool background, const std::string& har
 				[&]( const std::unique_ptr<Implementation::LiveSimulation>& l ) { return l->SimulationName() == simulation; } );
 			if( it == mLiveSims.end() ) continue;
 			Implementation::LiveSimulation& old = **it;
-			if( old.Id() != examined ) {
-				// Stopped and started again meanwhile: already what the scene asks for, or looked at anew.
-				if( !SameSceneLive_( old, config ) ) ResyncLater_( harness );
-				continue;
-			}
 			const bool sameConsumer = prepared && old.IsTransform() == fresh->IsTransform() &&
 				( old.IsTransform() ? old.GeometryName() == fresh->GeometryName() : &old.Geometry() == &fresh->Geometry() );
+			// (Also when the user stopped the run and started it again meanwhile.)
 			if( sameConsumer && old.Fingerprint() == fresh->Fingerprint() ) continue;
 			bool orphaned = false;
 			if( !old.IsTransform() ) {
 				// Read under the scene lock: an edit on another thread replaces the managers.
 				std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 				if( prepared && mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
+					later();
 					ok = false;
 					error = "live simulation `" + simulation + "` did not restart: a production or agent render owns the scene";
 					continue;
@@ -22334,8 +22438,9 @@ bool SceneEditController::Resync_( const bool background, const std::string& har
 				mLiveSims.erase( it );
 				ok = false;
 				error = "live simulation `" + simulation + "` stopped: " + why;
-				NoteLiveStop_( simulation, harness, "live run of `" + simulation + "` stopped: " + why,
-					harness.empty() ? std::string() : "the user's live run stopped: " + why );
+				// (The activity list cuts a line at 96 bytes: the size first.)
+				NoteLiveStop_( simulation, who, "live run of `" + simulation + "` stopped: " + why,
+					over.who.empty() ? "user's live run ended: " + why : "user's live run ended at " + over.size, /*outlivesRun=*/true );
 			} else {
 				std::unique_ptr<Simulation::MeshCacheSource> source = fresh->TakeBindSource();
 				first = fresh->IsTransform() ? fresh->FirstSceneTime() :
@@ -22785,7 +22890,7 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 		store->reached = [this, simulation, who, limit]() {	// on the solver's thread, which ends before this controller
 			if( limit->bytes.load() == 0 ) return;	// taken over this instant: it goes on
 			NoteLiveStop_( simulation, who, "live run of `" + simulation + "` stopped: it reached the 1 GiB live limit; use sim_bake",
-				"live run stopped, it reached the 1 GiB live limit" );
+				"live run stopped, it reached the 1 GiB live limit", /*outlivesRun=*/false );
 		};
 		mHarnessBuild = std::async( std::launch::async, [this, build, simulation, store]() {
 			std::unique_ptr<Implementation::LiveSimulation> live;
@@ -22929,9 +23034,7 @@ bool SceneEditController::EndHarnessRunLocked_( std::string& error, bool& render
 				return false;
 			}
 			run = std::move( *it );
-			mLiveSims.erase( it );
-			std::lock_guard<std::mutex> lk( mAgentActivityMutex );
-			mLiveNotices.erase( mHarnessSimulation );
+			mLiveSims.erase( it );	// (its notice goes with SetHarnessRun_)
 		}
 	}
 	SetHarnessRun_( std::string(), std::string() );

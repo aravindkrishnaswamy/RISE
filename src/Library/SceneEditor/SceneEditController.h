@@ -1238,8 +1238,8 @@ namespace RISE
 		bool EndHarnessPlayback( const std::string& who, unsigned int waitMs = 2000 );
 		static constexpr double        kHarnessSetupSeconds = 2.0;
 		static constexpr std::uint64_t kHarnessRunBytes = std::uint64_t( 1 ) << 30;
-		//! Why `simulation`'s live run stopped by itself ("" = it did not), until it is started again or the
-		//! user stops it.  Never waits for the scene.
+		//! Why `simulation`'s live run stopped by itself ("" = it did not), until it is started again or
+		//! whoever runs it stops it.  Never waits for the scene.
 		std::string LiveNotice( const std::string& simulation ) const;
 		//! For tests: what a harness's run may store instead of kHarnessRunBytes.
 		void ForTest_SetHarnessStoreBytes( std::uint64_t bytes ) { mHarnessStoreBytes.store( bytes ); }
@@ -2842,20 +2842,31 @@ namespace RISE
 		std::unique_lock<std::mutex> UserTakesPlayback_();
 		struct UserLiveCall_;	//!< a live call of the user's: takes playback over now and when it returns, pending between
 		//! The solver setup an edit asks of the USER's run, off the edit's thread: a harness's edit (a revoke
-		//! waits for it; `harness`, its label: the run ends if the edit took it over a harness's limits), and the user's own
-		//! when the setup is long or one is already going on (their window waits for it).
+		//! waits for it; `harness` is its label), and the user's own when the setup is long or one is already
+		//! going on (their window waits for it).
 		void ResyncLater_( const std::string& harness );
 		bool Resync_( bool background, const std::string& harness, std::string& error );
 		std::mutex                           mResyncMutex;			//!< leaf; guards the next two and the future
 		bool                                 mResyncWanted = false, mResyncRunning = false;
 		std::string                          mResyncHarness;		//!< the harness whose edit asked ("" = none did)
 		std::future<void>                    mResyncing;
+		//! A harness's edit that took the user's live run of a simulation over a harness's limits: judged at
+		//! the edit, from the scene before and after it, because the restart that follows may find the user's
+		//! edits too.  The run ends at that restart, if it is still over them (mResyncMutex).
+		struct HarnessOver_ { std::string who, size; };
+		std::map<std::string, HarnessOver_>  mHarnessOver;			//!< by simulation
+		struct HarnessEditMeasure_;
+		std::vector<std::string> RunsToMeasure_( const AgentEditAttribution& attribution ) const;	//!< before the admission lock
+		bool EstimateSimulation_( const std::string& simulation, Simulation::SetupEstimate& estimate ) const;
+		void FollowHarnessEdit_( const AgentEditAttribution& attribution );	//!< after it: ends what the edit took over the limits
 		std::map<std::string, std::string>   mHarnessNotices;		//!< TakeHarnessNotice (mAgentActivityMutex)
-		std::map<std::string, std::string>   mLiveNotices;			//!< LiveNotice, by simulation (mAgentActivityMutex)
+		struct LiveNotice_ { std::string text; bool outlivesRun = false; };	//!< outlivesRun: why there is no run any more
+		std::map<std::string, LiveNotice_>   mLiveNotices;			//!< LiveNotice, by simulation (mAgentActivityMutex)
 		std::shared_ptr<Simulation::StoreLimit> mHarnessStore;		//!< of the harness's run (mPlaybackControlMutex)
 		//! A live run stopped by itself: for the Simulations panel and, when a harness had to do with it
 		//! (`who`), its next call and the activity list.  Takes only a leaf lock: any thread.
-		void NoteLiveStop_( const std::string& simulation, const std::string& who, const std::string& message, const std::string& summary );
+		void NoteLiveStop_( const std::string& simulation, const std::string& who, const std::string& message, const std::string& summary,
+			bool outlivesRun );
 		bool HarnessMayDrive_( const std::string& who, HarnessPlaybackResult& r );
 		static bool EstimateSetup_( const SceneLiveConfig_& config, Simulation::SetupEstimate& estimate, std::string& error );
 		static bool HarnessMaySetUp_( const SceneLiveConfig_& config, std::string& error );	//!< the size limits
