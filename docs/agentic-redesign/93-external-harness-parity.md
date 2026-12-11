@@ -70,7 +70,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 | Slice | Content | State |
 |---|---|---|
 | P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | in implementation |
-| P2 | Completion hand-off for the five clean-room verbs | in implementation |
+| P2 | Completion hand-off for the five clean-room verbs | implemented (see "P2 as built") |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | in implementation |
 | P4 | Opt-in staged build | planned |
 | P5 | Live simulation under Full control | planned |

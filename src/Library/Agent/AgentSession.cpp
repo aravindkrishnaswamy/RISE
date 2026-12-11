@@ -34941,6 +34941,8 @@ namespace RISE
 			//! states any cap rather than showing a quietly short list.
 			std::string FormatLightContributions_( const AgentSession::AgentLightSceneResult& r )
 			{
+				if( r.soloableLightCount < 0 )
+					return "No contribution was measured: an edit was open in the RISE window.";
 				if( r.soloableLightCount == 0 )
 					return "The scene has no light, emissive object or environment that a solo "
 					       "render can name, so no contribution was measured.";
@@ -36070,7 +36072,7 @@ namespace RISE
 		{
 			std::vector<SoloableLight_> all;
 			unsigned int fw = 0, fh = 0;
-			ReadLiveScene_( [&]() {
+			const bool read = ReadLiveScene_( [&]() {
 				all = CollectSoloableLights_( mJob );
 				if( const IScenePriv* scene = mJob ? mJob->GetScene() : nullptr ) {
 					if( const IFilm* film = scene->GetFilm() ) {
@@ -36079,7 +36081,7 @@ namespace RISE
 					}
 				}
 			} );
-			out.soloableLightCount = static_cast<int>( all.size() );
+			out.soloableLightCount = read ? static_cast<int>( all.size() ) : -1;   // -1: not read (hand-off only)
 			if( all.empty() ) return;
 
 			// ---- The solo frame's dims: the scene's own aspect at a small
@@ -38139,8 +38141,12 @@ namespace RISE
 			}
 			else {
 				out.boundPainter = domePainter;
-				ReadLiveScene_( [&]() { out.rasterizerKind = mJob->GetActiveRasterizerName(); } );
-				if( out.rasterizerKind.empty() ) {
+				if( !ReadLiveScene_( [&]() { out.rasterizerKind = mJob->GetActiveRasterizerName(); } ) ) {
+					out.bindingReason = "the painter \"" + domePainter + "\" was not bound as the scene's dome: "
+						"an edit was open in the RISE window, so the rasterizer to bind it on could not be read "
+						"-- set `radiance_map` and `radiance_background` on the rasterizer chunk to bind it";
+				}
+				else if( out.rasterizerKind.empty() ) {
 					out.bindingReason = "the painter \"" + domePainter + "\" was not bound as the "
 						"scene's dome: this session has no active rasterizer to bind it on, so nothing "
 						"references it and it does not light the scene";
@@ -39109,7 +39115,7 @@ namespace RISE
 			// two camera chunks in the document, and only a fresh read knows
 			// which one renders.
 			//------------------------------------------------------------------
-			ReadLiveScene_( [&]() {
+			const bool cameraRead = ReadLiveScene_( [&]() {
 				std::string afterText;
 				FindActiveCameraChunk_( out.cameraKindAfter, out.cameraNameAfter, afterText );
 			} );
@@ -39183,6 +39189,8 @@ namespace RISE
 			else {
 				m += " No camera edit was applied.";
 			}
+			if( !cameraRead )
+				m += " (The camera was not read back: an edit was open in the RISE window.)";
 
 			if( !out.rejected.empty() ) {
 				m += " Not applied: ";
