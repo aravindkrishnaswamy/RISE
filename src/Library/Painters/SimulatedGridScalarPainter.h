@@ -4,6 +4,7 @@
 #include "../Interfaces/IRenderPreparationController.h"
 #include "../Utilities/Reference.h"
 #include "../Simulation/SimulatedGridSource.h"
+#include "../Utilities/GradedIndexMedium.h"
 #include <mutex>
 namespace RISE { namespace Implementation {
 class SimulatedGridScalarPainter : public virtual IScalarPainter, public virtual Reference,
@@ -29,6 +30,7 @@ private:
  explicit SimulatedGridScalarPainter(const Simulation::GridSourceOptions& options) : options_(options) {}
  struct State { Simulation::GridChannel channel; std::string identity; bool present = false; };
  bool Prepare(double, std::string&, std::function<void()>*);
+ GradedIndexDemand::Registration m_gradedDemand{true};
  Simulation::GridSourceOptions options_;
  std::unique_ptr<Simulation::GridCacheSource> source_;
  std::shared_ptr<const State> state_;
