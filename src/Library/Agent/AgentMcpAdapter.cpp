@@ -571,7 +571,7 @@ namespace RISE
 				{ "sim_status", "Bake job state: with jobId {found,job}, without {jobs:[...]}. job.state: queued, waiting-gpu, running, stopping, stopped, finished, failed, cancelled; also progress, etaSeconds (null when unknown), resumable (a partial cache continues on the next sim_bake). Read-only." },
 				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
 				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
-				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). In a RISE window only bakes this session started. Returns {cancelled,found,job}." },
+				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). Only bakes this session started. Returns {cancelled,found,job}." },
 				{ "sim_live_start", "Run an interactive simulation live in the app viewport (no cache is written). Needs the in-app viewport: headless it returns supported:false. Needs commit autonomy." },
 				{ "sim_live_stop", "Pause playback and detach a live simulation; the viewport shows the baked cache again. supported:false when headless." },
 				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
@@ -3727,8 +3727,8 @@ namespace RISE
 				// none of the three is an undo step or an attributed activity entry.  Hidden for GuiFull until a
 				// revoke hook that stops harness-started playback exists.  Headless keeps them (they answer
 				// supported:false).  sim_bake and sim_cancel ARE shown to both commit classes (S7 as built):
-				// a bake is confined to <root>/caches/, carries the session's label, is stopped by Revoke, and
-				// for GuiFull sim_cancel reaches only that session's own bakes (SetSimCancelOwnOnly).
+				// a bake is confined to <root>/caches/, carries the session's label, is stopped by Revoke, and an
+				// external sim_cancel reaches only that session's own bakes (AgentSimulationCaller).
 				if( cls == McpSessionClass::GuiFull &&
 				    ( name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
 					return false;
@@ -3782,7 +3782,6 @@ namespace RISE
 			if( sessionClass != McpSessionClass::InProcess )
 				mDispatcher->SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes,
 				                              AgentRpcDispatcher::kExternalSkillGuardBytes );
-			mDispatcher->SetSimCancelOwnOnly( sessionClass == McpSessionClass::GuiFull );
 			switch( sessionClass ) {
 				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
 				case McpSessionClass::GuiReview:

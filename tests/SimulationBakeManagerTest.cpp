@@ -23,6 +23,14 @@
 //   H  external sessions (doc 92 S7/S9): sim_bake only inside <root>/caches/ and only from a saved
 //      file, GuiFull sim_cancel reaches only its own bakes, CancelByRequesterPrefix (the revoke) stops
 //      labelled bakes and no other, --expect-cache
+//   C  write confinement in the cache layer: only the literal directories, judged on the open one
+//   X  an external bake against a hostile scene file: an option-like name, a group, member or
+//      upstream that changed while it was queued, a link planted while it was queued or running, a
+//      file changed on disk; another scene's jobs are not found; Headless cancels only its own
+//   K  a coupled bake: SIGINT while it starts; a leftover stop file, and one meant for this run
+//   M  labelled bakes: four per requester, after the user's, wall-clock and disk limits, and the
+//      end of a worker that ignores a revoke
+//   W  the recorded requester: a revoke reaches an adopted bake, nobody gains a right to cancel it
 //   R  a live controller through the C API: bake from the document, the job rows, the
 //      change counter, and RefreshSimulationFrames binding an unbound consumer as frames
 //      land and rebinding it after a rebake (a new epoch)
@@ -58,6 +66,7 @@
 #include "SimulationReferenceSolvers.h"
 #include "TestTempDir.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1144,7 +1153,7 @@ void TestExternalBakes(const fs::path& root)
 		Check(j.state == BakeJobState::Stopped, "and it ends stopped", Describe(j));
 	}
 	{
-		// The file's `cache` moves while the accepted job waits in the queue: same key, so only --expect-cache sees it.
+		// The file's `cache` moves while the accepted job waits in the queue: the key does not cover it.
 		const fs::path moved = dir/"moved.RISEscene";
 		const std::string before = std::string(Header) + Camera() + Cloth("flag", 3, "\tcache\tcaches/moved\n");
 		WriteText(moved, before);
@@ -1172,6 +1181,497 @@ void TestExternalBakes(const fs::path& root)
 		Check(j.state == BakeJobState::Failed && j.lastError.find(kWorkerSceneMismatch) != std::string::npos && !fs::exists(outside/"moved"),
 			"the worker refuses a file that now names another cache directory, and writes nothing there", Describe(j));
 	}
+	TrackJobs(m);
+}
+
+// ---------------------------------------------------------------- X (doc 93 P1 fix round)
+
+// A worker that never stops when asked: ignores SIGINT/SIGTERM and the stop file, starts a helper in its
+// process group, and records both pids in <cwd-independent> argv: `--stub-worker <pid file>`.
+int StubWorker(const char* pidFile)
+{
+#ifndef _WIN32
+	::signal(SIGINT, SIG_IGN);
+	::signal(SIGTERM, SIG_IGN);
+	const pid_t helper = ::fork();
+	if (helper == 0) { for (;;) ::pause(); }
+	{ std::ofstream f(pidFile, std::ios::trunc); f << ::getpid() << " " << helper << "\n"; }
+	for (int i = 0; i < 1200; ++i) ::usleep(100000);
+#else
+	(void)pidFile;
+#endif
+	return 1;
+}
+
+std::string GroupOf(const std::string& name, std::initializer_list<const char*> members, const std::string& cache)
+{
+	std::string s = "simulation_group\n{\n\tname\t" + name + "\n\tcache\t" + cache + "\n";
+	for (const char* m : members) s += std::string("\tmembers\t") + m + "\n";
+	return s + "}\n\n";
+}
+
+int RunWorker(const std::vector<std::string>& args, std::string& log)
+{
+	std::ostringstream out, err;
+	const int rc = WorkerMain(args, out, err);
+	log = out.str() + err.str();
+	return rc;
+}
+
+// A request as an external session makes it, with the location policy open: what the WORKER enforces is under test.
+BakeRequest ConfinedRequest(const char* name, const char* label = "harness:x#1")
+{
+	BakeRequest r;
+	r.simulations = {name};
+	r.requester = label;
+	r.admit = [](const SceneSimulationStatus&) { return std::string(); };
+	return r;
+}
+
+void TestConfinement(const fs::path& root)
+{
+	std::printf("C: write confinement (the cache layer)\n");
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "confine"));
+	const fs::path a = dir/"caches"/"a", b = dir/"caches"/"b";
+	std::error_code ec;
+	std::string error;
+	for (const fs::path& d : {a, b}) { fs::create_directories(d, ec); fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec); }
+	fs::permissions(dir/"caches", fs::perms::owner_all, fs::perm_options::replace, ec);
+	const Bytes bytes{'x'};
+	Check(ReplaceFileDurably(b, "before", bytes, error), "unconfined: any cache directory", error);
+	{
+		CacheWriteConfinement confinement({a});
+		Check(ReplaceFileDurably(a, "file", bytes, error), "confined: the literal may be written", error);
+		Check(!ReplaceFileDurably(b, "file", bytes, error) && !fs::exists(b/"file"), "confined: a sidecar elsewhere is refused", error);
+		Check(!RemoveSidecarFile(b, "before", error) && fs::exists(b/"before"), "confined: a removal elsewhere is refused", error);
+		DurableSidecarWriter writer;
+		Check(!writer.Begin(b, "stream", error), "confined: a streamed sidecar elsewhere is refused", error);
+		Check(!CheckCacheLocation(dir/"caches"/"new", true, error) && !fs::exists(dir/"caches"/"new"), "confined: no directory is created elsewhere", error);
+		Check(!CheckCacheWriteAllowed(b, error) && CheckCacheWriteAllowed(a, error), "confined: the explicit check agrees");
+#ifndef _WIN32
+		// The same path, now leading elsewhere through a link in its middle.
+		fs::rename(dir/"caches", dir/"moved", ec);
+		fs::create_directory_symlink(dir/"moved", dir/"caches", ec);
+		Check(!ec && !ReplaceFileDurably(a, "late", bytes, error) && !fs::exists(dir/"moved"/"a"/"late"),
+			"confined: a path that resolves elsewhere is refused though it spells the literal", error);
+		fs::remove(dir/"caches", ec);
+		fs::rename(dir/"moved", dir/"caches", ec);
+		// The anchor: what is removed by relative name is inside the directory that was checked.
+		fs::create_directories(a/"side", ec);
+		fs::create_directories(dir/"victim"/"side", ec);
+		const fs::path cwd = fs::current_path(ec);
+		{
+			CacheDirectoryAnchor anchor;
+			Check(anchor.Enter(a, error) && anchor.Base().empty(), "confined: the anchor enters", error);
+			fs::rename(a, dir/"a-was", ec);
+			fs::create_directory_symlink(dir/"victim", a, ec);
+			fs::remove_all(anchor.Base()/"side", ec);
+		}
+		Check(fs::exists(dir/"victim"/"side") && !fs::exists(dir/"a-was"/"side") && fs::current_path(ec) == cwd,
+			"a swap under an anchored removal does not redirect it, and the working directory is restored");
+#endif
+	}
+	Check(ReplaceFileDurably(b, "after", bytes, error) && !CacheWritesConfined(), "the confinement ends with its object", error);
+}
+
+void TestEscapes(const fs::path& root)
+{
+	std::printf("X: what a scene file may not do to a queued or running external bake\n");
+	using J = JsonValue;
+	SimulationBakeManager::Instance().SetSettings(Settings(root));
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "escape"));
+	const fs::path outside = fs::weakly_canonical(PrivateDir(root, "escape-outside"));
+	std::string error, log;
+	std::error_code ec;
+	std::vector<std::uint64_t> ids;
+	BakeManagerSettings one = Settings(root);
+	one.maxCpuBakes = 1;
+	const fs::path blockScene = dir/"block.RISEscene";
+	WriteText(blockScene, std::string(Header) + Camera() + Cloth("block", 200, Pace(50)));
+	// Queues `request` behind a running bake, lets `change` happen, frees the slot and returns the job's end.
+	const auto behind = [&](const fs::path& scene, const BakeRequest& request, const std::function<void()>& change) {
+		SimulationBakeManager m(one);
+		BakeRequest block;
+		block.simulations = {"block"};
+		std::vector<std::uint64_t> blocker, job;
+		Check(m.RequestBake(Snapshot(blockScene), block, blocker, error) && blocker.size() == 1 &&
+			WaitFor([&] { BakeJob b; return m.Job(blocker[0], b) && b.state == BakeJobState::Running; }, 20), "a bake holds the CPU slot", error);
+		TrackJobs(m);
+		Check(m.RequestBake(Snapshot(scene), request, job, error) && job.size() == 1, "the external bake is queued", error);
+		change();
+		m.Stop(blocker[0], true, error);
+		const BakeJob j = job.empty() ? BakeJob() : WaitJob(m, job[0], 30);
+		WaitJob(m, blocker[0], 10);
+		fs::remove_all(dir/"caches"/"block", ec);
+		return j;
+	};
+
+	// 1. A simulation whose name reads as an option.
+	{
+		const fs::path scene = dir/"option.RISEscene";
+		WriteText(scene, std::string(Header) + Camera() + Cloth("--all", 2, "\tcache\tcaches/x\n") +
+			Cloth("precious", 2, "\tcache\t" + (outside/"precious").string() + "\n", "0.6 1 0.5"));
+		auto mcp = External(scene, "harness:claude-code#1", Agent::McpSessionClass::Headless);
+		if (!mcp) return;
+		const JsonValue r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("--all")}, {"force", J::MakeBool(true)}}));
+		Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("rename it") != std::string::npos,
+			"an external bake of a simulation named `--all` is refused", Agent::JsonSerialize(r));
+		// The user's own bake of it bakes it, and only it.
+		SimulationBakeManager m(Settings(root));
+		BakeRequest mine;
+		mine.simulations = {"--all"};
+		mine.force = true;
+		Check(m.RequestBake(Snapshot(scene), mine, ids, error) && ids.size() == 1, "the user bakes `--all`", error);
+		const BakeJob j = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 30);
+		Check(j.state == BakeJobState::Finished && fs::exists(dir/"caches"/"x"/"manifest.cbor") && !fs::exists(outside/"precious"),
+			"the name reaches the worker as a name: the other simulation is not baked", Describe(j));
+	}
+	// 2. The scene gains a group around the queued simulation.
+	{
+		const fs::path scene = dir/"group.RISEscene";
+		const std::string two = std::string(Header) + Camera() + Cloth("a", 2, "\tcache\tcaches/grp-a\n") +
+			Cloth("precious", 2, "\tcache\t" + (outside/"precious").string() + "\n", "0.6 1 0.5");
+		WriteText(scene, two);
+		const BakeJob j = behind(scene, ConfinedRequest("a"), [&] {
+			WriteText(scene, two + GroupOf("grp", {"a", "precious"}, "caches/grp"));
+		});
+		Check(j.state == BakeJobState::Failed && j.lastError.find(kWorkerSceneMismatch) != std::string::npos &&
+			j.lastError.find("bakes as `grp`") != std::string::npos, "a group inserted while the bake was queued is a refusal", Describe(j));
+		Check(!fs::exists(outside/"precious") && !fs::exists(dir/"caches"/"grp") && !fs::exists(dir/"caches"/"grp-a"),
+			"and no directory was written, outside or inside");
+		// The other way round: a requested group that lost or gained a member.
+		WriteText(scene, two + Cloth("b", 2, "\tcache\tcaches/grp-b\n", "1.7 1 0.5") + GroupOf("grp", {"a", "b"}, "caches/grp"));
+		const BakeJob g = behind(scene, ConfinedRequest("grp"), [&] {
+			WriteText(scene, two + Cloth("b", 2, "\tcache\tcaches/grp-b\n", "1.7 1 0.5") + GroupOf("grp", {"a", "b", "precious"}, "caches/grp"));
+		});
+		Check(g.state == BakeJobState::Failed && g.lastError.find(kWorkerSceneMismatch) != std::string::npos && !fs::exists(outside/"precious"),
+			"a requested group that gained a member is a refusal", Describe(g));
+		// A member's configuration changed: the coupled path checks the key too.
+		WriteText(scene, two + Cloth("b", 2, "\tcache\tcaches/grp-b\n", "1.7 1 0.5") + GroupOf("grp", {"a", "b"}, "caches/grp"));
+		const BakeSceneSnapshot snap = Snapshot(scene);
+		Check(Find(snap, "b") && !Find(snap, "b")->expectedKey.empty(), "(premise) a group member's key is known");
+		const BakeJob k = behind(scene, ConfinedRequest("grp"), [&] {
+			WriteText(scene, two + Cloth("b", 3, "\tcache\tcaches/grp-b\n", "1.7 1 0.5") + GroupOf("grp", {"a", "b"}, "caches/grp"));
+		});
+		Check(k.state == BakeJobState::Failed && k.lastError.find("plans key") != std::string::npos && !fs::exists(dir/"caches"/"grp-b"),
+			"a changed group member fails its key check on the coupled path", Describe(k));
+		const BakeJob fine = behind(scene, ConfinedRequest("grp"), [&] {});
+		Check(fine.state == BakeJobState::Finished && fs::exists(dir/"caches"/"grp-a"/"manifest.cbor") && fs::exists(dir/"caches"/"grp-b"/"manifest.cbor"),
+			"(control) an unchanged group bakes confined", Describe(fine));
+	}
+	// 3. A changed upstream.
+	{
+		const fs::path scene = dir/"upstream.RISEscene";
+		const std::string base = std::string(Header) + Camera() + Cloth("up", 2, "") + Consumer("geo_up", "up.surface");
+		WriteText(scene, base + Cloth("down", 2, "", "0.6 1 0.5"));
+		const BakeJob j = behind(scene, ConfinedRequest("down"), [&] {
+			WriteText(scene, base + Cloth("down", 2, "\tcollider_object\tobj_geo_up\n", "0.6 1 0.5"));
+		});
+		Check(j.state == BakeJobState::Failed && j.lastError.find("upstream simulations changed") != std::string::npos,
+			"an upstream added while the bake was queued is a refusal", Describe(j));
+	}
+#ifndef _WIN32
+	// 4. A symbolic link planted in the path after the request.
+	{
+		const fs::path scene = dir/"link.RISEscene";
+		WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 3, "\tcache\tcaches/sub/flag\n"));
+		const BakeJob j = behind(scene, ConfinedRequest("flag"), [&] {
+			fs::create_directory_symlink(outside, dir/"caches"/"sub", ec);
+			Check(!ec, "plant the link");
+		});
+		Check(j.state == BakeJobState::Failed && j.lastError.find(kWorkerSceneMismatch) != std::string::npos && !fs::exists(outside/"flag"),
+			"a link planted while the bake was queued is a refusal; nothing is written through it", Describe(j));
+		fs::remove(dir/"caches"/"sub", ec);
+		// ... and while it runs: the payloads go through the opened directory, and the run is failed.
+		WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 100, Pace(50) + "\tcache\tcaches/sub/flag\n"));
+		SimulationBakeManager m(Settings(root));
+		Check(m.RequestBake(Snapshot(scene), ConfinedRequest("flag"), ids, error) && ids.size() == 1, "a confined bake starts", error);
+		BakeJob r;
+		Check(!ids.empty() && WaitFor([&] { return m.Job(ids[0], r) && r.framesWritten >= 2; }, 20), "it writes frames", Describe(r));
+		TrackJobs(m);
+		fs::create_directory(outside/"flag", ec);
+		fs::rename(dir/"caches"/"sub", dir/"caches"/"sub-was", ec);
+		fs::create_directory_symlink(outside, dir/"caches"/"sub", ec);
+		r = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 20);
+		Check((r.state == BakeJobState::Failed || r.state == BakeJobState::Stopped) && fs::is_empty(outside/"flag", ec),
+			"a link swapped in mid-run ends the bake and receives nothing", Describe(r));
+		// The manager's stop file obeys the same literal.
+		fs::remove(dir/"caches"/"sub", ec);
+		fs::rename(dir/"caches"/"sub-was", dir/"caches"/"sub", ec);
+		Check(m.RequestBake(Snapshot(scene), ConfinedRequest("flag"), ids, error) && ids.size() == 1 &&
+			WaitFor([&] { return m.Job(ids[0], r) && r.state == BakeJobState::Running && r.pid != 0; }, 20), "it bakes again", error);
+		TrackJobs(m);
+		::kill(static_cast<pid_t>(r.pid), SIGSTOP);   // so the worker itself cannot react first
+		fs::rename(dir/"caches"/"sub", dir/"caches"/"sub-was", ec);
+		fs::create_directory_symlink(outside, dir/"caches"/"sub", ec);
+		m.CancelByRequesterPrefix("harness:");
+		m.PollNow();
+		Check(!fs::exists(outside/"flag"/kWorkerStopFileName), "the manager's stop file is not written through a planted link");
+		::kill(static_cast<pid_t>(r.pid), SIGCONT);
+		WaitJob(m, ids[0], 20);
+		fs::remove(dir/"caches"/"sub", ec);
+	}
+#endif
+	// 5. A file changed on disk behind the session.
+	{
+		const fs::path scene = dir/"changed.RISEscene";
+		const std::string text = std::string(Header) + Camera() + Cloth("flag", 2, "\tcache\tcaches/changed\n");
+		WriteText(scene, text);
+		auto mcp = External(scene, "harness:claude-code#1", Agent::McpSessionClass::Headless);
+		if (!mcp) return;
+		WriteText(scene, text + Cloth("other", 2, "", "0.6 1 0.5"));
+		const JsonValue r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("flag")}}));
+		Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("changed on disk") != std::string::npos &&
+			!fs::exists(dir/"caches"/"changed"), "a scene file changed on disk refuses the bake and says so", Agent::JsonSerialize(r));
+	}
+	// 6. Another scene's jobs do not exist for an external session; Headless cancels only its own.
+	{
+		SimulationBakeManager& m = SimulationBakeManager::Instance();
+		BakeRequest mine;
+		mine.simulations = {"block"};
+		Check(m.RequestBake(Snapshot(blockScene), mine, ids, error) && ids.size() == 1, "the user bakes", error);
+		const std::uint64_t user = ids.empty() ? 0 : ids[0];
+		BakeJob j;
+		Check(WaitFor([&] { return m.Job(user, j) && j.state == BakeJobState::Running && j.framesWritten >= 1; }, 20), "it runs", Describe(j));
+		TrackJobs(m);
+		auto here = External(blockScene, "", Agent::McpSessionClass::Headless);
+		auto elsewhere = External(dir/"option.RISEscene", "", Agent::McpSessionClass::Headless);
+		if (!here || !elsewhere) return;
+		const J id = J::MakeNumber(static_cast<double>(user));
+		JsonValue r = Tool(*here, "sim_cancel", Obj({{"jobId", id}, {"kill", J::MakeBool(true)}}));
+		Check(r.has("cancelled") && !r.get("cancelled").asBool() && !r.get("found").asBool() &&
+			r.get("message").asString().find("started by this session") != std::string::npos,
+			"a Headless external session cannot cancel the user's bake", Agent::JsonSerialize(r));
+		r = Tool(*here, "sim_status", Obj({{"jobId", id}}));
+		Check(r.get("found").asBool(), "it can read the state of its own scene's bake", Agent::JsonSerialize(r));
+		r = Tool(*elsewhere, "sim_status", Obj({{"jobId", id}}));
+		Check(r.has("found") && !r.get("found").asBool() && !r.has("job"), "sim_status answers another scene's job as not found", Agent::JsonSerialize(r));
+		r = Tool(*elsewhere, "sim_wait", Obj({{"jobId", id}, {"timeoutMs", J::MakeNumber(0)}}));
+		Check(r.has("found") && !r.get("found").asBool() && !r.get("completed").asBool() && !r.has("job"), "and so does sim_wait", Agent::JsonSerialize(r));
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		Check(m.Job(user, j) && j.state == BakeJobState::Running, "the user's bake still runs", Describe(j));
+		m.Stop(user, true, error);
+		WaitJob(m, user, 10);
+	}
+}
+
+void TestCoupledStops(const fs::path& root)
+{
+	std::printf("K: a coupled bake: SIGINT while it starts, a leftover stop file\n");
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "coupled"));
+	const fs::path scene = dir/"pair.RISEscene";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("a", 3, "") + Cloth("b", 3, "", "0.6 1 0.5") + GroupOf("pair", {"a", "b"}, "caches/pair"));
+	std::string log;
+	std::error_code ec;
+#ifndef _WIN32
+	{
+		// Repeated signals, ignored until the worker installs its handler: the first one it sees is early.
+		const auto old = ::signal(SIGINT, SIG_IGN);
+		std::atomic<bool> done{false};
+		std::thread sender([&] { while (!done) { ::kill(::getpid(), SIGINT); std::this_thread::sleep_for(std::chrono::milliseconds(2)); } });
+		const int rc = RunWorker({"bake", "--", scene.string(), "pair"}, log);
+		done = true;
+		sender.join();
+		::signal(SIGINT, old);
+		Check(rc == WorkerStopped, "SIGINT while a coupled bake starts stops it (no stop file is there to see)", log);
+	}
+	fs::remove_all(dir/"caches", ec);
+#endif
+	for (const char* where : {"pair", "a", "b"}) {
+		for (const char* d : {"pair", "a", "b"}) {
+			fs::create_directories(dir/"caches"/d, ec);
+			fs::permissions(dir/"caches"/d, fs::perms::owner_all, fs::perm_options::replace, ec);
+		}
+		fs::permissions(dir/"caches", fs::perms::owner_all, fs::perm_options::replace, ec);
+		const fs::path stop = dir/"caches"/where/kWorkerStopFileName;
+		WriteText(stop, "stop\n");
+		fs::last_write_time(stop, fs::file_time_type::clock::now() - std::chrono::hours(1), ec);
+		int rc = RunWorker({"bake", "--", scene.string(), "pair"}, log);
+		Check(rc == WorkerFinished && !fs::exists(stop), std::string("a stop file left in ") + where + "'s directory does not stop the next group bake", log);
+		// One written since the worker started (here: dated ahead) is meant for this run.
+		WriteText(stop, "stop\n");
+		fs::last_write_time(stop, fs::file_time_type::clock::now() + std::chrono::hours(1), ec);
+		rc = RunWorker({"bake", "--force", "--", scene.string(), "pair"}, log);
+		Check(rc == WorkerStopped, std::string("a stop aimed at this run, in ") + where + "'s directory, is honoured", log);
+		fs::remove_all(dir/"caches", ec);
+	}
+}
+
+// A snapshot of `names`, each one job of its own on `backend`; nothing here is ever baked (the stub worker runs).
+BakeSceneSnapshot Synthetic(const fs::path& scene, const fs::path& caches, std::initializer_list<const char*> names, const char* backend)
+{
+	BakeSceneSnapshot s;
+	s.scene = scene;
+	for (const char* n : names) {
+		SceneSimulationStatus x;
+		x.name = n; x.keyword = "cloth_simulation"; x.solverId = "cloth.shell"; x.backend = backend;
+		x.cacheDir = caches/n;
+		s.simulations.push_back(x);
+	}
+	return s;
+}
+
+void TestLimits(const fs::path& root)
+{
+	std::printf("M: limits on labelled bakes: how many, after whom, how long, how large; the end of a revoke's patience\n");
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "limits"));
+	const fs::path scene = dir/"limits.RISEscene", pids = dir/"stub.pids";
+	std::string error;
+	std::error_code ec;
+	std::vector<std::uint64_t> ids, more;
+	BakeManagerSettings stub = Settings(root);
+	stub.workerCommand = {g_self.string(), "--stub-worker", pids.string()};
+	stub.maxCpuBakes = 1;
+	Check(kLabelledBakesPerRequester == 4 && kLabelledBakeWallSeconds == 6 * 3600 && kLabelledBakeDiskBytes == (std::uint64_t(32) << 30) &&
+		kRevokeGraceSeconds == 30 && stub.labelledBakesPerRequester == 4 && stub.labelledWallSeconds == 6 * 3600 &&
+		stub.labelledDiskBytes == (std::uint64_t(32) << 30) && stub.revokeGraceSeconds == 30, "the defaults");
+	const auto request = [](std::initializer_list<const char*> names, const char* label) {
+		BakeRequest r;
+		for (const char* n : names) r.simulations.push_back(n);
+		r.requester = label;
+		return r;
+	};
+	const auto state = [](SimulationBakeManager& m, std::uint64_t id) { BakeJob j; m.Job(id, j); return j; };
+	const auto endAll = [&](SimulationBakeManager& m) {
+		m.CancelQueued("");
+		TrackJobs(m);
+		for (const auto& j : m.Jobs()) if (!BakeJobTerminal(j.state)) { m.Stop(j.id, true, error); WaitJob(m, j.id, 10); }
+	};
+	for (const char* backend : {"cpu", "test-gpu"}) {
+		SimulationBakeManager m(stub);
+		const BakeSceneSnapshot s = Synthetic(scene, dir/"caches", {"s1", "s2", "s3", "s4", "s5", "u1", "u2"}, backend);
+		const std::string where = std::string(" (") + backend + ")";
+		Check(m.RequestBake(s, request({"u1"}, ""), ids, error) && ids.size() == 1, "the user's bake takes the slot" + where, error);
+		const std::uint64_t first = ids.empty() ? 0 : ids[0];
+		Check(WaitFor([&] { return state(m, first).state == BakeJobState::Running; }, 10), "it runs" + where);
+		Check(!m.RequestBake(s, request({"s1", "s2", "s3", "s4", "s5"}, "harness:a#1"), ids, error) && error.find("limit of 4") != std::string::npos &&
+			m.Jobs().size() == 1, "five at once are refused, and none is queued" + where, error);
+		Check(m.RequestBake(s, request({"s1", "s2", "s3", "s4"}, "harness:a#1"), ids, error) && ids.size() == 4, "four are queued" + where, error);
+		Check(!m.RequestBake(s, request({"s5"}, "harness:a#1"), more, error), "a fifth is refused while they wait" + where, error);
+		Check(m.RequestBake(s, request({"s1"}, "harness:a#1"), more, error) && more == std::vector<std::uint64_t>{ids[0]}, "asking again for one of them is no new bake" + where, error);
+		Check(m.RequestBake(s, request({"u2"}, ""), more, error) && more.size() == 1, "the user has no such limit" + where, error);
+		const std::uint64_t second = more.empty() ? 0 : more[0];
+		m.PollNow();
+		Check(state(m, ids[0]).waitingFor.find("user's own bakes") != std::string::npos, "a labelled bake says it waits for the user's" + where, Describe(state(m, ids[0])));
+		m.Stop(first, true, error);
+		WaitJob(m, first, 10);
+		Check(WaitFor([&] { return state(m, second).state == BakeJobState::Running; }, 10) && state(m, ids[0]).state == BakeJobState::Queued,
+			"the user's later bake starts before the labelled ones" + where, Describe(state(m, ids[0])));
+		m.Stop(second, true, error);
+		WaitJob(m, second, 10);
+		Check(WaitFor([&] { return state(m, ids[0]).state == BakeJobState::Running; }, 10), "then they run" + where);
+		endAll(m);
+	}
+#ifndef _WIN32
+	{
+		// A worker that ignores every request: a revoke ends it and its helper after the grace period.
+		BakeManagerSettings impatient = stub;
+		impatient.revokeGraceSeconds = 0.5;
+		SimulationBakeManager m(impatient);
+		fs::remove(pids, ec);
+		const BakeSceneSnapshot s = Synthetic(scene, dir/"caches", {"s1", "u1"}, "cpu");
+		Check(m.RequestBake(s, request({"s1"}, "harness:a#1"), ids, error) && ids.size() == 1, "a stubborn worker", error);
+		long worker = 0, helper = 0;
+		Check(WaitFor([&] { std::ifstream f(pids); return static_cast<bool>(f >> worker >> helper) && helper > 0; }, 10), "it and its helper run");
+		TrackJobs(m);
+		Check(m.CancelByRequesterPrefix("harness:") == 1, "revoked");
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		Check(ProcessAlive(static_cast<std::uint64_t>(worker), 0), "it is given its grace period");
+		const BakeJob j = WaitJob(m, ids.empty() ? 0 : ids[0], 5);
+		Check(BakeJobTerminal(j.state) && !ProcessAlive(static_cast<std::uint64_t>(worker), 0) &&
+			WaitFor([&] { return !ProcessAlive(static_cast<std::uint64_t>(helper), 0); }, 5), "then its process group is ended", Describe(j));
+		if (helper > 0) ::kill(static_cast<pid_t>(helper), SIGKILL);
+		// An ordinary stop is a request: no such deadline.
+		fs::remove(pids, ec);
+		fs::create_directories(dir/"caches"/"u1", ec);
+		Check(m.RequestBake(s, request({"u1"}, ""), ids, error) && WaitFor([&] { std::ifstream f(pids); return static_cast<bool>(f >> worker >> helper) && helper > 0; }, 10), "the user's stubborn worker", error);
+		TrackJobs(m);
+		m.Stop(ids[0], false, error);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+		Check(ProcessAlive(static_cast<std::uint64_t>(worker), 0), "a plain stop never escalates");
+		endAll(m);
+		if (helper > 0) ::kill(static_cast<pid_t>(helper), SIGKILL);
+	}
+#endif
+	{
+		const fs::path real = dir/"real.RISEscene";
+		WriteText(real, std::string(Header) + Camera() + Cloth("slow", 40, Pace(50)) + Cloth("a", 40, Pace(25), "0.6 1 0.5") +
+			Cloth("b", 40, Pace(25), "1.7 1 0.5") + GroupOf("pair", {"a", "b"}, "caches/pair") + Cloth("mine", 12, Pace(100), "2.8 1 0.5"));
+		BakeManagerSettings brief = Settings(root);
+		brief.labelledWallSeconds = 0.8;
+		brief.maxCpuBakes = 4;
+		SimulationBakeManager m(brief);
+		for (const char* n : {"slow", "pair"}) {
+			Check(m.RequestBake(Snapshot(real), request({n}, "harness:a#1"), ids, error) && ids.size() == 1, std::string("bake ") + n, error);
+			const BakeJob j = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 20);
+			Check(j.state == BakeJobState::Stopped && j.lastError.find("wall-clock limit") != std::string::npos && j.framesWritten < 40,
+				std::string("the wall-clock limit stops `") + n + "` at a checkpoint and says so", Describe(j));
+			Check(Find(Snapshot(real), n)->state == SceneSimulationState::Partial, std::string("`") + n + "` can be continued");
+		}
+		Check(m.RequestBake(Snapshot(real), request({"mine"}, ""), ids, error), "the user's bake", error);
+		const BakeJob free = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 20);
+		Check(free.state == BakeJobState::Finished, "the user's bake has no such limit", Describe(free));
+		BakeManagerSettings small = Settings(root);
+		small.labelledDiskBytes = 1;
+		SimulationBakeManager n(small);
+		fs::remove_all(dir/"caches", ec);
+		for (const char* name : {"slow", "pair"}) {
+			Check(n.RequestBake(Snapshot(real), request({name}, "harness:a#1"), ids, error) && ids.size() == 1, std::string("bake ") + name, error);
+			const BakeJob j = ids.empty() ? BakeJob() : WaitJob(n, ids[0], 20);
+			Check(j.state == BakeJobState::Stopped && j.lastError.find("disk limit") != std::string::npos, std::string("the disk limit stops `") + name + "`", Describe(j));
+		}
+	}
+}
+
+void TestRecordedRequester(const fs::path& root)
+{
+	std::printf("W: the requester label survives adoption, for a revoke only\n");
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "recorded"));
+	const fs::path scene = dir/"recorded.RISEscene";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 200, Pace(50)) + Cloth("a", 200, Pace(25), "0.6 1 0.5") +
+		Cloth("b", 200, Pace(25), "1.7 1 0.5") + GroupOf("pair", {"a", "b"}, "caches/pair"));
+	const std::string key = SimulationBakeManager::SceneKey(scene), label = "harness:claude-code#1";
+	std::string error;
+	std::vector<std::uint64_t> ids;
+	BakeRequest request;
+	request.requester = label;
+	const auto frames = [&](SimulationBakeManager& m, const char* n) {
+		BakeJob j;
+		return WaitFor([&] { WorkerStatus w; std::string e; return m.LatestJob(key, n, j) && j.pid != 0 &&
+			ReadWorkerStatus(dir/"caches"/(std::string(n) == "pair" ? "a" : n), w, e) && w.pid == j.pid && w.framesWritten >= 1; }, 20);
+	};
+	{
+		SimulationBakeManager first(Settings(root));
+		request.simulations = {"flag"};
+		Check(first.RequestBake(Snapshot(scene), request, ids, error) && frames(first, "flag"), "a harness bake runs", error);
+		TrackJobs(first);
+	}   // its manager is gone: a crash, or another process
+	{
+		SimulationBakeManager second(Settings(root));
+		second.Attach(Snapshot(scene), error);
+		BakeJob j;
+		Check(second.LatestJob(key, "flag", j) && j.adopted && j.requester.empty() && j.recordedRequester == label, "adopted with its recorded label", j.recordedRequester);
+		Check(!second.Stop(j.id, true, error, &label) && error.find("started by this session") != std::string::npos,
+			"the recorded label gives no session the right to cancel it", error);
+		Check(second.CancelByRequesterPrefix("harness:") == 1, "a revoke reaches it");
+		j = WaitJob(second, j.id, 20);
+		Check(j.state == BakeJobState::Stopped && j.resumable, "and stops it at a checkpoint", Describe(j));
+	}
+	SimulationBakeManager m(Settings(root));
+	request.simulations = {"pair"};
+	Check(m.RequestBake(Snapshot(scene), request, ids, error) && frames(m, "pair"), "a harness group bake runs", error);
+	TrackJobs(m);
+	m.Attach(Snapshot(scene), error);
+	unsigned members = 0;
+	for (const auto& j : m.Jobs()) if (j.adopted && !BakeJobTerminal(j.state)) { ++members; Check(j.recordedRequester == label, "a member job carries the group's label: " + j.simulation, j.recordedRequester); }
+	Check(members == 2, "(premise) the running group's members are listed", std::to_string(members));
+	// The user asks for the group: the members' labels go with it.
+	BakeRequest mine;
+	mine.simulations = {"pair"};
+	std::vector<std::uint64_t> joined;
+	Check(m.RequestBake(Snapshot(scene), mine, joined, error) && joined == ids, "the user joins it", error);
+	Check(m.CancelByRequesterPrefix("harness:") == 0, "no label is left for a revoke, on the group or on its members");
+	if (!ids.empty()) { m.Stop(ids[0], true, error); WaitJob(m, ids[0], 10); }
 	TrackJobs(m);
 }
 
@@ -1524,6 +2024,7 @@ int main(int argc, char** argv)
 		RegisterTestSolvers();
 		return WorkerMain(argc - 1, argv + 1);
 	}
+	if (argc >= 3 && std::string(argv[1]) == "--stub-worker") return StubWorker(argv[2]);
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	std::printf("SimulationBakeManagerTest (simulation M5)\n");
 	g_self = CurrentExecutablePath();
@@ -1549,6 +2050,11 @@ int main(int argc, char** argv)
 	TestSaveRule(root);
 	TestAgentVerbs(root);
 	TestExternalBakes(root);
+	TestConfinement(root);
+	TestEscapes(root);
+	TestCoupledStops(root);
+	TestLimits(root);
+	TestRecordedRequester(root);
 	TestControllerRefresh(root);
 	TestRigidRefresh(root);
 	TestCacheDeleted(root);

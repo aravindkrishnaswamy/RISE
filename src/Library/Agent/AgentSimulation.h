@@ -61,10 +61,10 @@ namespace RISE
 			//! ("" = no root: refused).
 			bool        external = false;
 			std::string projectRoot;
-			//! sim_cancel reaches only the bakes carrying `requester`; any
-			//! other job is refused like an unknown id (a harness in the user's
-			//! window must never stop the user's bake).
-			bool        cancelOwnOnly = false;
+			//! Both external rules on jobs follow from `external`: sim_cancel
+			//! reaches only the bakes this session started (`requester`), and
+			//! sim_status / sim_wait only this scene's; any other job answers
+			//! like an unknown id.
 		};
 
 		//! Runs a sim_* verb.  `controller` is the session's live controller,
@@ -82,8 +82,10 @@ namespace RISE
 		//! What a session tells the bake manager about its document: the
 		//! Job's scene file, unsaved changes (the serialized Document against
 		//! the file's bytes), and its simulations.
+		//! `alwaysCompareFile`: compare the file's bytes with the document even
+		//! when the controller's edit trackers are clean (external callers).
 		bool AgentSimulationSnapshot( IJobPriv& job, SceneEditController* controller,
-			Simulation::BakeSceneSnapshot& snapshot, std::string& error );
+			Simulation::BakeSceneSnapshot& snapshot, std::string& error, bool alwaysCompareFile = false );
 	}
 }
 

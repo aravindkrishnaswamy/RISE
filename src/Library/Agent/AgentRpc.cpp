@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <map>
 #include <cctype>   // P1-B: std::isspace for the whitespace-split camera-vector shape check
@@ -37,6 +38,7 @@
 #include <vector>
 #include "../Utilities/FiniteMath.h"
 #include "../Interfaces/IJobPriv.h"
+#include "../SceneEditor/SceneEditController.h"     // RecordAgentActivity (doc 93 P1: a harness's bakes in the activity list)
 #include "../Simulation/SimulationBakeManager.h"   // BakeSceneSnapshot (render_job_start refuses incomplete simulations)
 
 namespace RISE
@@ -6291,10 +6293,30 @@ namespace RISE
 						caller.requester   = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
 						caller.projectRoot = s->ProjectRoot();
 					}
-					caller.cancelOwnOnly = mSimCancelOwnOnly;
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
 					                                simResult, simCode, simError, mWaitCapMs, caller ) )
 						return MakeError( idValue, simCode, simError );
+					// Doc 93 P1: a harness's bakes and cancels show in the window's activity list like its commits
+					// (no undo label: a bake is not an undo step).
+					if( ( m == "sim_bake" && simResult.get( "ok" ).asBool( false ) ) ||
+					    ( m == "sim_cancel" && simResult.get( "cancelled" ).asBool( false ) ) )
+						if( s->SimulationController() && s->IsHarnessLabelled() ) {
+							std::string what;
+							if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
+							else {
+								const JsonValue& jobs = simResult.get( "jobs" );
+								for( std::size_t i = 0; i < jobs.size(); ++i )
+									what += ( i ? ", " : "" ) + jobs.at( i ).get( "simulation" ).asString();
+							}
+							SceneEditController::AgentActivityEntry entry;
+							entry.label        = s->SessionLabel();
+							entry.verb         = m;
+							entry.summary      = SceneEditController::SanitizeAgentLabelText( what, 96 );
+							// headRevision stays 0: no commit, and reading the head could wait behind a render.
+							entry.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
+								std::chrono::system_clock::now().time_since_epoch() ).count();
+							s->SimulationController()->RecordAgentActivity( entry );
+						}
 					return MakeSuccess( idValue, simResult );
 				}
 

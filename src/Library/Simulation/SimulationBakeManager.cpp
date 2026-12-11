@@ -114,6 +114,24 @@ const SceneSimulationStatus* Find(const BakeSceneSnapshot& scene, const std::str
 	return nullptr;
 }
 
+// A label as it goes to a worker's command line, log and status record.
+std::string RecordableLabel(const std::string& label)
+{
+	std::string out;
+	for (const char c : label.substr(0, 200)) out += c >= 0x20 && c < 0x7f ? c : '_';
+	return out;
+}
+
+// A name a worker's command line carries unambiguously: in NAME=VALUE pairs and as a positional.
+bool PlainWorkerName(const std::string& name)
+{
+	if (name.empty() || name[0] == '-') return false;
+	for (const char c : name) if (c == '=' || static_cast<unsigned char>(c) < 0x20 || c == 0x7f) return false;
+	return true;
+}
+
+bool HasPrefix(const std::string& text, const std::string& prefix) { return text.compare(0, prefix.size(), prefix) == 0; }
+
 // Not complete with the current key, or reading an upstream that is not.
 bool OutOfDate(const SceneSimulationStatus& s)
 {
@@ -161,7 +179,11 @@ struct SimulationBakeManager::Entry {
 	bool child = false;               // started by this manager object (waitpid gives its exit code)
 	bool interruptSent = false;
 	std::vector<std::pair<std::string, std::string>> expect;
-	std::vector<std::pair<std::string, std::string>> expectCaches; // BakeRequest::admit: (simulation, cache directory)
+	// A confined job (BakeRequest::admit): the simulations it writes with their literal canonical cache
+	// directories, their upstreams, and this job's own literal (the stop file goes nowhere else).
+	std::vector<std::pair<std::string, std::string>> expectCaches, expectUpstreams;
+	fs::path literal;
+	Clock::time_point revokedAt{};    // when a revoke asked it to stop (zero = it did not)
 	double obsWall = -1, obsSim = 0;  // first progress observation of this process (ETA)
 	std::vector<std::string> upstreamNames;
 };
@@ -507,6 +529,8 @@ void SimulationBakeManager::Finalize_(Entry& e, bool haveExit, int exitCode, std
 			e.job.logFile.empty() ? std::string("the worker failed") : LastWorkerMessage(e.job.logFile);
 		if (e.job.lastError.find(kWorkerSceneMismatch) != std::string::npos)
 			e.job.lastError = "save first: " + e.job.lastError;
+	} else if (state == BakeJobState::Stopped && !e.job.interrupted && status && !s.lastError.empty()) {
+		e.job.lastError = s.lastError;   // it stopped itself: a limit
 	} else if (e.job.interrupted && e.job.lastError.empty()) {
 		e.job.lastError = haveExit ? "the worker was ended by signal " + std::to_string(exitCode - 128) +
 			" (no checkpoint at the stop; a resume continues from the last periodic checkpoint)" :
@@ -519,8 +543,7 @@ void SimulationBakeManager::Finalize_(Entry& e, bool haveExit, int exitCode, std
 	e.job.state = state;
 	std::string why;
 	e.job.resumable = state != BakeJobState::Finished && InspectCache(e.job.cacheDir, kManifestBudget, why) == CacheState::Partial;
-	std::error_code ec;
-	fs::remove(e.job.cacheDir / kWorkerStopFileName, ec);
+	RemoveSidecarFile(e.job.cacheDir, kWorkerStopFileName, ignored, e.literal);
 	Update_(e, events, e.job.framesWritten > before || state == BakeJobState::Finished);
 }
 
@@ -542,8 +565,6 @@ bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 		argv.push_back(found.string());
 	}
 	argv.push_back(e.job.resume ? "resume" : "bake");
-	argv.push_back(e.job.scene);
-	argv.push_back(e.job.simulation);
 	if (!e.job.resume) argv.push_back("--no-upstream");
 	if (e.job.force && !e.job.resume) argv.push_back("--force");
 	if (!settings_.gpuLock.empty()) { argv.push_back("--gpu-lock"); argv.push_back(settings_.gpuLock.string()); }
@@ -555,6 +576,22 @@ bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 	}
 	for (const auto& x : e.expect) { argv.push_back("--expect-key"); argv.push_back(x.first + "=" + x.second); }
 	for (const auto& x : e.expectCaches) { argv.push_back("--expect-cache"); argv.push_back(x.first + "=" + x.second); }
+	for (const auto& x : e.expectUpstreams) { argv.push_back("--expect-upstream"); argv.push_back(x.first + "=" + x.second); }
+	if (!e.job.requester.empty()) {
+		argv.push_back("--requester");
+		argv.push_back(RecordableLabel(e.job.requester));
+		if (settings_.labelledWallSeconds > 0) {
+			std::ostringstream s;
+			s << settings_.labelledWallSeconds;
+			argv.push_back("--wall-limit");
+			argv.push_back(s.str());
+		}
+		if (settings_.labelledDiskBytes) { argv.push_back("--disk-limit"); argv.push_back(std::to_string(settings_.labelledDiskBytes)); }
+	}
+	// Names come from the scene: never let one be read as an option.
+	argv.push_back("--");
+	argv.push_back(e.job.scene);
+	argv.push_back(e.job.simulation);
 	const fs::path dir = (settings_.stateDirectory.empty() ? DefaultBakeStateDirectory() : settings_.stateDirectory) / "logs";
 	if (!CreatePrivateDirectories(dir, error)) return false;
 	std::string leaf;
@@ -656,15 +693,22 @@ void SimulationBakeManager::Tick_(Lock&, std::vector<BakeEvent>& events)
 			// Re-assert the stop file: a worker that was still starting removes
 			// a stale one before it begins.
 			std::error_code ec;
-			if (!fs::exists(e.job.cacheDir / kWorkerStopFileName, ec)) {
-				std::string ignored;
-				ReplaceFileDurably(e.job.cacheDir, kWorkerStopFileName, Bytes{'s', 't', 'o', 'p', '\n'}, ignored);
+			std::string ignored;
+			if (!fs::exists(e.job.cacheDir / kWorkerStopFileName, ec)) WriteStopFile_(e, ignored);
+			// A revoke is not a request: past its grace period the worker ends, checkpoint or not.
+			if (e.revokedAt != Clock::time_point{} && e.job.pid != 0 &&
+				std::chrono::duration<double>(Clock::now() - e.revokedAt).count() >= settings_.revokeGraceSeconds &&
+				KillProcessGroup(e.job.pid, e.startStamp, ignored)) {
+				e.revokedAt = Clock::time_point{};
+				e.job.detail = "did not stop in time after access was revoked; ended without a checkpoint";
+				Update_(e, events);
 			}
 		}
 		ReadProgress_(e, events);
 	}
 
-	// 2. The queue, in id order.
+	// 2. The queue: the user's bakes first, then the labelled ones, each in id order.  A labelled job also
+	// leaves a slot alone that a waiting user's job could take next.
 	unsigned cpuRunning = 0;
 	bool gpuRunning = false;
 	std::uint64_t memoryRunning = 0;
@@ -676,9 +720,13 @@ void SimulationBakeManager::Tick_(Lock&, std::vector<BakeEvent>& events)
 	}
 	const std::uint64_t budget = MemoryBudget_();
 	const unsigned maxCpu = std::max(1u, settings_.maxCpuBakes);
-	for (auto& j : jobs_) {
-		Entry& e = *j.second;
-		if (e.job.state != BakeJobState::Queued) continue;
+	std::vector<Entry*> queue;
+	for (const bool labelled : {false, true})
+		for (auto& j : jobs_)
+			if (j.second->job.state == BakeJobState::Queued && !j.second->job.requester.empty() == labelled) queue.push_back(j.second.get());
+	bool userWaitsGpu = false, userWaitsCpu = false;
+	for (Entry* entry : queue) {
+		Entry& e = *entry;
 		std::string waiting;
 		bool cancel = false;
 		for (const std::uint64_t d : e.job.dependsOn) {
@@ -696,8 +744,11 @@ void SimulationBakeManager::Tick_(Lock&, std::vector<BakeEvent>& events)
 		}
 		if (cancel) { e.job.state = BakeJobState::Cancelled; e.job.waitingFor.clear(); Update_(e, events); continue; }
 		const bool gpu = IsGpuBackend(e.job.backend) || e.job.backend.empty();
+		const bool labelled = !e.job.requester.empty();
 		if (waiting.empty()) {
-			if (gpu && gpuRunning) waiting = "the GPU slot (another GPU or unstated-backend bake of this app runs)";
+			bool memory = false;
+			if (labelled && (gpu ? userWaitsGpu : userWaitsCpu)) waiting = "the user's own bakes, which go first";
+			else if (gpu && gpuRunning) waiting = "the GPU slot (another GPU or unstated-backend bake of this app runs)";
 			else if (!gpu && cpuRunning >= maxCpu) waiting = "a CPU bake slot (" + std::to_string(cpuRunning) + " of " +
 				std::to_string(maxCpu) + " running)";
 			else if (e.job.memoryEstimate > budget) {
@@ -706,8 +757,14 @@ void SimulationBakeManager::Tick_(Lock&, std::vector<BakeEvent>& events)
 				e.job.waitingFor.clear();
 				Update_(e, events);
 				continue;
-			} else if (e.job.memoryEstimate && memoryRunning + e.job.memoryEstimate > budget)
+			} else if (e.job.memoryEstimate && memoryRunning + e.job.memoryEstimate > budget) {
 				waiting = "memory (" + MiB(memoryRunning) + " of " + MiB(budget) + " in use by running bakes)";
+				memory = true;
+			}
+			if (!labelled && !waiting.empty()) {   // memory is shared by both kinds
+				userWaitsGpu = userWaitsGpu || gpu || memory;
+				userWaitsCpu = userWaitsCpu || !gpu || memory;
+			}
 		}
 		if (!waiting.empty()) {
 			if (waiting != e.job.waitingFor) { e.job.waitingFor = waiting; Update_(e, events); }
@@ -735,6 +792,14 @@ bool SimulationBakeManager::AttachLocked_(const BakeSceneSnapshot& scene, std::v
 	const std::string key = SceneKey(scene.scene);
 	if (key.empty()) return true;
 	bool any = false;
+	// Who asked for an adopted worker.  A member of a group run this manager started carries the group
+	// job's label, taken over or not; otherwise the worker's own record says.
+	const auto recorded = [&](const WorkerStatus& w) {
+		for (const auto& j : jobs_)
+			if (w.pid != 0 && j.second->job.pid == w.pid && !BakeJobTerminal(j.second->job.state))
+				return j.second->job.requester.empty() ? j.second->job.recordedRequester : j.second->job.requester;
+		return RecordableLabel(w.requester);
+	};
 	for (const auto& s : scene.simulations) {
 		if (s.solverId.empty() || s.cacheDir.empty()) continue;
 		// The newest job for this cache.
@@ -753,8 +818,10 @@ bool SimulationBakeManager::AttachLocked_(const BakeSceneSnapshot& scene, std::v
 		const bool current = s.state == SceneSimulationState::Partial || s.state == SceneSimulationState::Failed ||
 			s.state == SceneSimulationState::Baking;
 		if (liveState && VerifiedLiveWorker(s.cacheDir, w)) {
+			const std::string who = recorded(w);
 			Entry& e = NewEntry_(key, s);
 			e.job.adopted = true;
+			e.job.recordedRequester = who;
 			e.job.pid = w.pid;
 			e.startStamp = w.pidStart;
 			e.job.state = w.state == "waiting-gpu" ? BakeJobState::WaitingForGpu : BakeJobState::Running;
@@ -786,7 +853,7 @@ bool SimulationBakeManager::AttachLocked_(const BakeSceneSnapshot& scene, std::v
 			e.job.framesTotal = w.framesTotal;
 			e.job.wallSeconds = w.wallSeconds;
 			e.job.lastError = liveState ? "interrupted: the worker (pid " + std::to_string(w.pid) +
-				") is gone without a clean stop" : std::string();
+				") is gone without a clean stop" : w.lastError;
 			if (!current) e.job.detail = "the cache holds another configuration (stale); bake to replace it";
 			Update_(e, events);
 			any = true;
@@ -879,31 +946,63 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					"); the bake runs from the file on disk");
 			}
 		}
-		// Location policy: every cache a new job would write, before anything is queued.
-		if (request.admit) {
-			std::set<std::string> runs;   // what is or will be baking (simulations come in dependency order)
-			for (const auto& s : scene.simulations) {
-				if (!wanted.count(s.name)) continue;
-				if (Active_(key, s.name)) { runs.insert(s.name); continue; }
-				const bool upstreamRuns = std::any_of(s.upstream.begin(), s.upstream.end(),
-					[&](const std::string& u) { return runs.count(u) || Active_(key, u); });
-				if (!(request.force && named.count(s.name)) && !OutOfDate(s) && !upstreamRuns) continue;   // up to date: writes nothing
-				runs.insert(s.name);
-				std::string why = request.admit(s);
-				if (why.empty() && s.keyword == kSimulationGroupKeyword)   // the group's worker writes its members' caches
-					for (const auto& m : s.upstream) {
-						const SceneSimulationStatus* ms = Find(scene, m);
-						if (ms && !(why = request.admit(*ms)).empty()) break;
+		// What a new job would write, and whether this requester may: before anything is queued.
+		std::map<std::string, fs::path> literals;   // admitted: simulation -> canonical cache directory
+		if (request.admit || !request.requester.empty()) {
+			// The jobs that will run: out of date, forced, or downstream of one that runs.
+			std::set<std::string> starts;
+			for (bool grew = true; grew;) {
+				grew = false;
+				for (const auto& s : scene.simulations) {
+					if (!wanted.count(s.name) || starts.count(s.name) || Active_(key, s.name)) continue;
+					const bool upstreamRuns = std::any_of(s.upstream.begin(), s.upstream.end(),
+						[&](const std::string& u) { return starts.count(u) || Active_(key, u); });
+					if ((request.force && named.count(s.name)) || OutOfDate(s) || upstreamRuns) grew = starts.insert(s.name).second;
+				}
+			}
+			if (request.admit)
+				for (const auto& n : starts) {
+					const SceneSimulationStatus& s = *Find(scene, n);
+					std::vector<const SceneSimulationStatus*> writes{&s};
+					if (s.keyword == kSimulationGroupKeyword)   // the group's worker writes its members' caches
+						for (const auto& m : s.upstream) if (const SceneSimulationStatus* ms = Find(scene, m)) writes.push_back(ms);
+					for (const SceneSimulationStatus* w : writes) {
+						for (const std::string* name : [&] { std::vector<const std::string*> all{&w->name};
+							for (const auto& u : w->upstream) all.push_back(&u); return all; }())
+							if (!PlainWorkerName(*name))
+								return Fail(error, "the simulation name `" + *name + "` cannot be baked this way (it starts with `-`, or "
+									"contains `=` or a control character); rename it");
+						// Judge and pin the same path: the worker is held to this literal.
+						SceneSimulationStatus seen = *w;
+						seen.cacheDir = ResolveCacheDirectory(w->cacheDir);
+						if (seen.cacheDir.empty()) return Fail(error, "cannot resolve the cache directory " + w->cacheDir.string());
+						const std::string why = request.admit(seen);
+						if (!why.empty()) return Fail(error, why);
+						literals[w->name] = seen.cacheDir;
 					}
-				if (!why.empty()) return Fail(error, why);
+				}
+			if (!request.requester.empty()) {
+				std::size_t active = 0;
+				for (const auto& j : jobs_) if (!BakeJobTerminal(j.second->job.state) && j.second->job.requester == request.requester) ++active;
+				if (active + starts.size() > settings_.labelledBakesPerRequester)
+					return Fail(error, "too many bakes: this session has " + std::to_string(active) + " queued or running and asks for " +
+						std::to_string(starts.size()) + " more, over the limit of " + std::to_string(settings_.labelledBakesPerRequester) +
+						"; wait for one to end (sim_wait) or stop one (sim_cancel)");
 			}
 		}
 		for (const auto& s : scene.simulations) {
 			if (!wanted.count(s.name)) continue;
 			if (Entry* active = Active_(key, s.name)) {
-				if (request.requester.empty() && !active->job.requester.empty()) {
-					active->job.requester.clear();   // the user asked for this bake too: it is theirs now
-					Update_(*active, events);
+				if (request.requester.empty() && !(active->job.requester.empty() && active->job.recordedRequester.empty())) {
+					// The user asked for this bake too: it is theirs now, with any member jobs of the same worker.
+					const std::uint64_t pid = active->job.pid;
+					for (auto& j : jobs_) {
+						Entry& e = *j.second;
+						if (&e != active && (pid == 0 || e.job.pid != pid || BakeJobTerminal(e.job.state))) continue;
+						e.job.requester.clear();
+						e.job.recordedRequester.clear();
+						Update_(e, events);
+					}
 				}
 				jobs.push_back(active->job.id);
 				continue;
@@ -914,10 +1013,17 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 			e.job.requester = request.requester;
 			if (!s.expectedKey.empty()) e.expect.emplace_back(s.name, s.expectedKey);
 			if (request.admit) {
-				e.expectCaches.emplace_back(s.name, s.cacheDir.string());
+				const auto pin = [&](const SceneSimulationStatus& w) {
+					const auto at = literals.find(w.name);
+					if (at == literals.end()) return;   // up to date: it starts no worker
+					e.expectCaches.emplace_back(w.name, at->second.string());
+					for (const auto& u : w.upstream) e.expectUpstreams.emplace_back(w.name, u);
+					if (w.name != s.name && !w.expectedKey.empty()) e.expect.emplace_back(w.name, w.expectedKey);
+				};
+				pin(s);
+				if (!e.expectCaches.empty()) e.literal = e.expectCaches.front().second;
 				if (s.keyword == kSimulationGroupKeyword)
-					for (const auto& m : s.upstream)
-						if (const SceneSimulationStatus* ms = Find(scene, m)) e.expectCaches.emplace_back(m, ms->cacheDir.string());
+					for (const auto& m : s.upstream) if (const SceneSimulationStatus* ms = Find(scene, m)) pin(*ms);
 			}
 			for (const auto& u : s.upstream) if (Entry* up = Active_(key, u)) if (up != &e) e.job.dependsOn.push_back(up->job.id);
 			if (!force && !OutOfDate(s) && e.job.dependsOn.empty()) {
@@ -973,6 +1079,12 @@ bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::st
 	return true;
 }
 
+// A confined job's stop file goes only into the directory its request was judged on.
+bool SimulationBakeManager::WriteStopFile_(const Entry& e, std::string& error) const
+{
+	return ReplaceFileDurably(e.job.cacheDir, kWorkerStopFileName, Bytes{'s', 't', 'o', 'p', '\n'}, error, e.literal);
+}
+
 // Cancels a queued job or stops/kills a running worker via stop file + SIGINT (or hard kill).
 bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEvent>& events, std::string& error)
 {
@@ -993,7 +1105,7 @@ bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEve
 	}
 	// The stop file works everywhere (and is the only stop on Windows); SIGINT
 	// makes a POSIX worker notice within its 20 ms watcher tick.
-	if (!ReplaceFileDurably(e.job.cacheDir, kWorkerStopFileName, Bytes{'s', 't', 'o', 'p', '\n'}, error)) return false;
+	if (!WriteStopFile_(e, error)) return false;
 #ifndef _WIN32
 	if (!e.interruptSent) {
 		std::string ignored;
@@ -1071,7 +1183,7 @@ unsigned SimulationBakeManager::CancelByRequesterPrefix(const std::string& prefi
 		Lock lock(mutex_);
 		for (auto& j : jobs_) {
 			Entry& e = *j.second;
-			if (BakeJobTerminal(e.job.state) || e.job.requester.compare(0, prefix.size(), prefix) != 0) continue;
+			if (BakeJobTerminal(e.job.state) || !(HasPrefix(e.job.requester, prefix) || HasPrefix(e.job.recordedRequester, prefix))) continue;
 			std::string error;
 			if (!StopLocked_(e, /*kill=*/false, events, error)) {
 				// No stop file could be written: a worker that is still starting has not made its cache
@@ -1084,8 +1196,10 @@ unsigned SimulationBakeManager::CancelByRequesterPrefix(const std::string& prefi
 				e.job.detail = "stopping at the next safe point (checkpoint)";
 				Update_(e, events);
 			}
+			if (!BakeJobTerminal(e.job.state)) e.revokedAt = Clock::now();
 			++n;
 		}
+		if (n) EnsureMonitor_(lock);   // the grace period, also in a manager that only adopted
 	}
 	wake_.notify_all();
 	Dispatch_(events);

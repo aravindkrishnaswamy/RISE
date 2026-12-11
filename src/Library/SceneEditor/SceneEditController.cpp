@@ -21978,7 +21978,7 @@ bool SceneEditController::GetSimulations( std::vector<Simulation::SceneSimulatio
 }
 
 bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapshot& snapshot, const bool blocking,
-	std::string& error, const bool checkUnsaved ) const
+	std::string& error, const bool checkUnsaved, const bool alwaysCompareFile ) const
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) )
 		return LiveFail( error, "a production render owns the scene; try again when it finishes" );
@@ -21990,7 +21990,7 @@ bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapsh
 	if( !mJob.DescribeSimulations( snapshot.simulations, error ) ) return false;
 	// The dirty trackers are conservative (an edit then its undo stays dirty);
 	// the bytes decide.  Only paid when the trackers say dirty.
-	if( !snapshot.scene.empty() && mEditor.HasUnsavedChanges() ) {
+	if( !snapshot.scene.empty() && ( alwaysCompareFile || mEditor.HasUnsavedChanges() ) ) {
 		snapshot.unsavedChanges = true;
 		const RISE::Cst::Document* doc = mJob.HasRetainedCstDocument() ? mJob.GetCstDocument() : nullptr;
 		if( doc && checkUnsaved ) {
@@ -22000,6 +22000,9 @@ bool SceneEditController::GetSimulationBakeSnapshot( Simulation::BakeSceneSnapsh
 				snapshot.unsavedChanges = disk != RISE::Cst::SerializeCst( *doc );
 			}
 		}
+		if( alwaysCompareFile && snapshot.unsavedChanges )
+			snapshot.fileChangedOnDisk = !SameFileIdentity( CaptureFileIdentity( snapshot.scene.string().c_str() ),
+				mJob.GetCstLoadFileIdentity() );
 	}
 	return true;
 }

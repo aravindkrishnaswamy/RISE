@@ -1857,6 +1857,7 @@ static void TestS7RevokeStopsBakes( const std::string& scenePath )
 		if( !ids.empty() ) user = ids[0];
 		Check( waitRunning( user, j ), "S7-B the user's bake runs: " + j.lastError );
 	}
+	std::size_t activity = S.controller->ListAgentActivity( 0 ).size();
 	for( int round = 0; round < 2; ++round ) {
 		const bool viaStop = round == 1;
 		const std::string how = viaStop ? "Off (Stop)" : "Full -> Review";
@@ -1874,11 +1875,36 @@ static void TestS7RevokeStopsBakes( const std::string& scenePath )
 		HttpResp foreign = Post( ep.Port(), ep.Token(), init.sessionId, Call( 60 + round, "sim_cancel",
 			"{\"jobId\":" + std::to_string( user ) + ",\"kill\":true}" ) );
 		Check( foreign.body.find( "started by this session" ) != std::string::npos, "S7-B sim_cancel refuses the user's job: " + foreign.body.substr( 0, 240 ) );
+		{
+			const std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+			Check( act.size() == activity + 1 && act.back().verb == "sim_bake" && act.back().summary == "harness_cloth" &&
+			       act.back().label == j.requester && act.back().undoLabel.empty(),
+			       "S7-B the bake is in the Harness activity list, and the refused cancel is not" );
+			activity = act.size();
+		}
 		if( viaStop ) ep.Stop(); else ep.SetAccess( HarnessAccess::Review );
 		Check( bakes.Wait( id, 15000, j ) && j.state == BakeJobState::Stopped && j.resumable,
 		       "S7-B " + how + " stopped the harness's bake at a checkpoint: " + BakeJobStateName( j.state ) );
 		Check( pid != 0 && PidGone( pid ), "S7-B and its worker process is gone" );
 		Check( bakes.Job( user, j ) && j.state == BakeJobState::Running, "S7-B the user's bake still runs after " + how + ": " + BakeJobStateName( j.state ) );
+	}
+	// Its own cancel is listed too; and a file changed on disk behind a clean window refuses the bake.
+	{
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		HttpResp st = Post( ep.Port(), ep.Token(), init.sessionId, Call( 70, "sim_bake", "{\"simulation\":\"harness_cloth\"}" ) );
+		HttpResp can = Post( ep.Port(), ep.Token(), init.sessionId, Call( 71, "sim_cancel", "{\"simulation\":\"harness_cloth\"}" ) );
+		std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+		Check( act.size() == activity + 2 && act.back().verb == "sim_cancel" && act.back().summary == "harness_cloth",
+		       "S7-B the harness's own cancel is in the activity list: " + can.body.substr( 0, 240 ) );
+		BakeJob own;
+		if( bakes.LatestJob( SimulationBakeManager::SceneKey( scenePath ), "harness_cloth", own ) ) bakes.Wait( own.id, 15000, own );
+
+		Check( !S.controller->HasUnsavedChanges(), "S7-B (premise) the window's document is clean" );
+		{ std::ofstream f( scenePath.c_str(), std::ios::binary | std::ios::app ); f << "\n# changed outside RISE\n"; }
+		st = Post( ep.Port(), ep.Token(), init.sessionId, Call( 72, "sim_bake", "{\"simulation\":\"harness_cloth\"}" ) );
+		Check( st.body.find( "changed on disk" ) != std::string::npos, "S7-B a file changed on disk behind a clean window refuses the bake: " + st.body.substr( 0, 300 ) );
+		Check( S.controller->ListAgentActivity( 0 ).size() == act.size(), "S7-B a refused bake is not in the activity list" );
 	}
 	bakes.Stop( user, true, err );
 	Check( bakes.Wait( user, 15000, j ), "S7-B (cleanup) the user's bake is stopped" );

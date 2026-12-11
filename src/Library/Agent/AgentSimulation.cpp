@@ -73,7 +73,8 @@ namespace RISE
 				if( !j.detail.empty() ) o.set( "detail", Str( j.detail ) );
 				if( !j.lastError.empty() ) o.set( "error", Str( j.lastError ) );
 				if( !j.logFile.empty() ) o.set( "log", Str( j.logFile.string() ) );
-				if( !j.requester.empty() ) o.set( "requester", Str( j.requester ) );
+				if( !j.requester.empty() || !j.recordedRequester.empty() )
+					o.set( "requester", Str( j.requester.empty() ? j.recordedRequester : j.requester ) );
 				return o;
 			}
 
@@ -246,7 +247,7 @@ namespace RISE
 		}
 
 		bool AgentSimulationSnapshot( IJobPriv& job, SceneEditController* controller,
-			Simulation::BakeSceneSnapshot& snapshot, std::string& error )
+			Simulation::BakeSceneSnapshot& snapshot, std::string& error, bool alwaysCompareFile )
 		{
 			// A simulation's key needs its solver registered in THIS process
 			// (the headless CLI never registers them; the worker does its own).
@@ -256,7 +257,8 @@ namespace RISE
 				return Simulation::RegisterBuiltinSolvers( ignored );
 			}();
 			(void)registered;
-			if( controller ) return controller->GetSimulationBakeSnapshot( snapshot, /*blocking=*/true, error );
+			if( controller ) return controller->GetSimulationBakeSnapshot( snapshot, /*blocking=*/true, error,
+				/*checkUnsaved=*/true, alwaysCompareFile );
 			snapshot = Simulation::BakeSceneSnapshot();
 			snapshot.scene = job.GetCstLoadFileIdentity().filePath;
 			if( !job.DescribeSimulations( snapshot.simulations, error ) ) return false;
@@ -269,6 +271,9 @@ namespace RISE
 					const std::string disk( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
 					snapshot.unsavedChanges = disk != RISE::Cst::SerializeCst( *doc );
 				}
+				if( alwaysCompareFile && snapshot.unsavedChanges )
+					snapshot.fileChangedOnDisk = !SameFileIdentity( CaptureFileIdentity( snapshot.scene.string().c_str() ),
+						job.GetCstLoadFileIdentity() );
 			}
 			return true;
 		}
@@ -342,6 +347,12 @@ namespace RISE
 		{
 			errorCode = kInvalidParams;
 			result = JsonValue::MakeObject();
+			// An external session sees only this scene's bakes (an untitled one has no scene of its own).
+			const auto visible = [&]( const BakeJob& j ) {
+				if( !caller.external ) return true;
+				const std::string path = controller ? controller->CstLoadIdentityPath() : job.GetCstLoadFileIdentity().filePath;
+				return !caller.projectRoot.empty() && !path.empty() && j.scene == SimulationBakeManager::SceneKey( path );
+			};
 
 			//------------------------------------------------------------------
 			// sim_list {} -> {ok, scene, unsavedChanges, liveSupported, simulations:[...]}
@@ -555,7 +566,12 @@ namespace RISE
 				if( caller.external && caller.projectRoot.empty() )
 					return Refuse( result, "this scene has no project root (it was never saved), and an external session bakes only "
 						"inside <project root>/" + std::string( kOutputPathCachesSubdir ) + "/: ask the user to save the scene in RISE first" );
-				if( !AgentSimulationSnapshot( job, controller, snapshot, error ) ) return Refuse( result, error );
+				if( !AgentSimulationSnapshot( job, controller, snapshot, error, /*alwaysCompareFile=*/caller.external ) )
+					return Refuse( result, error );
+				if( caller.external && snapshot.fileChangedOnDisk )
+					return Refuse( result, "the scene file " + snapshot.scene.string() + " was changed on disk since RISE loaded it, "
+						"so a bake would not be of the scene this session sees (and save_scene will not overwrite it). "
+						"Ask the user to reopen the scene, or start a new session on the file." );
 				if( caller.external && snapshot.unsavedChanges )
 					return Refuse( result, "save first: the bake runs from the scene file " + snapshot.scene.string() +
 						", which does not hold the document's current edits. Call save_scene, then sim_bake again." );
@@ -598,14 +614,15 @@ namespace RISE
 				if( present < 0 ) return false;
 				if( present ) {
 					BakeJob j;
-					const bool found = Bakes().Job( id, j );
+					const bool found = Bakes().Job( id, j ) && visible( j );
 					result.set( "found", Bool( found ) );
 					if( found ) result.set( "job", JobJson( j ) );
 					return true;
 				}
 				Simulation::BakeSceneSnapshot snapshot;
 				std::string error;
-				const std::string key = AgentSimulationSnapshot( job, controller, snapshot, error ) ?
+				const std::string key = ( !caller.external || !caller.projectRoot.empty() ) &&
+					AgentSimulationSnapshot( job, controller, snapshot, error ) ?
 					SimulationBakeManager::SceneKey( snapshot.scene ) : std::string();
 				JsonValue jobs = JsonValue::MakeArray();
 				if( !key.empty() ) for( const auto& j : Bakes().Jobs( key ) ) jobs.push_back( JobJson( j ) );
@@ -626,8 +643,9 @@ namespace RISE
 				if( ParseNumber( params, "timeoutMs", timeout, errorMessage ) < 0 ) return false;
 				timeout = std::min( static_cast<double>( waitCapMs ), std::max( 0.0, timeout ) );
 				BakeJob j;
-				const bool completed = Bakes().Wait( id, static_cast<unsigned>( timeout ), j );
-				const bool found = Bakes().Job( id, j );
+				const bool mine = Bakes().Job( id, j ) && visible( j );
+				const bool completed = mine && Bakes().Wait( id, static_cast<unsigned>( timeout ), j );
+				const bool found = mine && Bakes().Job( id, j );
 				result.set( "completed", Bool( completed ) );
 				result.set( "found", Bool( found ) );
 				if( found ) result.set( "job", JobJson( j ) );
@@ -653,7 +671,7 @@ namespace RISE
 				}
 				std::string error;
 				bool ok = false;
-				const std::string* only = caller.cancelOwnOnly ? &caller.requester : nullptr;
+				const std::string* only = caller.external ? &caller.requester : nullptr;
 				if( idPresent ) {
 					ok = Bakes().Stop( id, kill, error, only );
 					// Another requester's job answers exactly like an unknown id.
