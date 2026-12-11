@@ -1815,7 +1815,7 @@ int main()
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
-			// S9 review: GuiFull hides the 3 live-simulation verbs.
+			// Doc 93 P5: +3 live-simulation verbs in GuiFull (headless had them: they answer supported:false).
 			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
 			// Doc 93 P2: +5 clean-room verbs (completion handed off) in Headless/Commit, GuiFull and
 			// Headless/Read (with the read note); no Propose posture has them.  Budget raised to 62,000
@@ -1825,7 +1825,7 @@ int main()
 			// gate of those rows is doc 93 decision 6's.
 			// Doc 93 P1: +sim_bake in Headless (every posture) and GuiFull, +sim_cancel in GuiFull.
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  52, 62000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  48, 62000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  51, 62000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    52, 62000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
@@ -1861,14 +1861,11 @@ int main()
 			for( const char* simBake : { "sim_bake", "sim_cancel" } )
 				Check( listed.count( simBake ) == ( c.cls == McpSessionClass::GuiReview ? 0u : 1u ),
 				       std::string( "S7 " ) + c.label + ( c.cls == McpSessionClass::GuiReview ? " hides '" : " shows '" ) + simBake + "'" );
-			// Doc 92 S9 review (P2): the live-simulation verbs act outside full control's revoke / undo /
-			// attribution guarantees in the user's window -- hidden for GuiFull, kept headless.
-			for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } ) {
-				if( c.cls == McpSessionClass::GuiFull )
-					Check( listed.count( simCtl ) == 0, std::string( "S9 GuiFull hides '" ) + simCtl + "'" );
-				if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Commit )
-					Check( listed.count( simCtl ) == 1, std::string( "S9 Headless/Commit keeps '" ) + simCtl + "'" );
-			}
+			// Doc 93 P5: a live run ends with its session and never touches the user's, so full control has the
+			// live-simulation verbs; GuiReview, which may only stage, does not.
+			for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } )
+				Check( listed.count( simCtl ) == ( c.cls == McpSessionClass::GuiReview ? 0u : 1u ),
+				       std::string( "P5 " ) + c.label + ( c.cls == McpSessionClass::GuiReview ? " hides '" : " shows '" ) + simCtl + "'" );
 			if( c.cls == McpSessionClass::Headless ) {
 				for( std::size_t i = 0; i < tools.size(); ++i )
 					if( tools.at( i ).get( "name" ).asString() == "render" )

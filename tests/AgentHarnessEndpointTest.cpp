@@ -36,6 +36,11 @@
 //     12. Doc 93 P1 simulation bakes: Revoke stops the harness-started ones
 //         only (a real rise-sim worker: this program re-run with
 //         --rise-sim-worker).
+//     13. Doc 93 P5 live simulation: a harness's live run ends with its
+//         session (revoke, Review, scene switch, DELETE), never the user's;
+//         refusals, takeover, activity and coalescing, no undo records, a
+//         revoke during a setup or a long solver step, a render in the way,
+//         and access changes during every verb.
 //
 //    POSIX only (fork, sockets, file modes); trivially passes on Windows.
 //
@@ -50,7 +55,9 @@
 #include "../src/Library/Agent/RenderJobManager.h"
 #include "../src/Library/Job.h"
 #include "../src/Library/Cst/Cst.h"
+#include "../src/Library/SceneEditor/LiveSimulation.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
+#include "../src/Library/Geometry/SimulatedMeshGeometry.h"
 #include "../src/Library/Simulation/BuiltinSolvers.h"
 #include "../src/Library/Simulation/SimulationBakeManager.h"
 #include "../src/Library/Simulation/SimulationProcess.h"
@@ -1338,12 +1345,12 @@ static void TestS9FullControl( const std::string& scenePath )
 			HttpResp sb = Post( ep.Port(), ep.Token(), sid, Call( 4, simBake, "{\"jobId\":1}" ) );
 			Check( !HasMethodNotFound( sb.body ), std::string( "S7 " ) + simBake + " is routable for GuiFull" );
 		}
-		// S9 review (P2): the live-simulation verbs are outside revoke / undo / attribution -- hidden.
+		// Doc 93 P5: so are the live-simulation verbs (section 13 has what they may do).
 		for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } ) {
-			Check( tl.body.find( std::string( "\"" ) + simCtl + "\"" ) == std::string::npos,
-			       std::string( "S9 GuiFull tools/list hides " ) + simCtl );
-			HttpResp sc = Post( ep.Port(), ep.Token(), sid, Call( 4, simCtl, "{\"jobId\":1,\"kill\":true}" ) );
-			Check( HasMethodNotFound( sc.body ), std::string( "S9 " ) + simCtl + " is unroutable for GuiFull (-32601)" );
+			Check( tl.body.find( std::string( "\"" ) + simCtl + "\"" ) != std::string::npos,
+			       std::string( "P5 GuiFull tools/list shows " ) + simCtl );
+			HttpResp sc = Post( ep.Port(), ep.Token(), sid, Call( 4, simCtl, "{}" ) );
+			Check( !HasMethodNotFound( sc.body ), std::string( "P5 " ) + simCtl + " is routable for GuiFull" );
 		}
 	}
 
@@ -1959,6 +1966,409 @@ static void TestS7RevokeStopsBakes( const std::string& scenePath )
 	S.Close();
 }
 
+//////////////////////////////////////////////////////////////////////
+// 13. Doc 93 P5: live simulation under Full control
+//////////////////////////////////////////////////////////////////////
+
+//! Three interactive cloths, each with its mesh and object: `flag` (fast), `other` (fast) and `slow`,
+//! whose every output frame sleeps 1.5 s INSIDE the solver step, where no stop request reaches it.
+static std::string P5SceneText()
+{
+	const auto cloth = []( const char* name, const char* x, const char* pace ) {
+		const std::string n( name );
+		return "\ncloth_simulation\n{\n\tname " + n + "\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes 1801\n"
+			"\torigin " + x + " 1 0.5\n\tpace_ms " + pace + "\n\tpin u0v0\n\tpin u1v0\n}\n"
+			"\nsimulated_mesh_geometry\n{\n\tname " + n + "_mesh\n\tsource " + n + ".surface\n\tdouble_sided TRUE\n}\n"
+			"\nstandard_object\n{\n\tname " + n + "_obj\n\tgeometry " + n + "_mesh\n\tmaterial mat_diffuse\n}\n";
+	};
+	return SceneText( "p5_marker" ) + cloth( "flag", "-0.5", "0" ) + cloth( "other", "1.5", "0" ) + cloth( "slow", "3.5", "1500" );
+}
+
+static void TestP5LiveSimulation( const std::string& scenePath )
+{
+	std::printf( "=== 13. P5 live simulation: a harness's playback ends with it, the user's is the user's ===\n" );
+	using Clock = std::chrono::steady_clock;
+	const auto msSince = []( Clock::time_point t0 ) {
+		return std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+	};
+	const auto sleepMs = []( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); };
+	const auto waitFor = [&]( const std::function<bool()>& done, int ms ) {
+		const Clock::time_point t0 = Clock::now();
+		while( !done() ) { if( msSince( t0 ) > ms ) return false; std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); }
+		return true;
+	};
+	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }
+
+	LiveScene S;
+	Check( S.Open( scenePath ), "P5 the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "p5_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "P5 Start(Full): " + err );
+
+	int id = 100;
+	struct Client { std::string sid; };
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		return inner;
+	};
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 300 ); };
+	const auto playing = [&]() { Implementation::PlaybackStatus st; C.GetPlaybackStatus( st ); return st.playing; };
+	const auto flagArgs = std::string( "{\"simulation\":\"flag\"}" ), slowArgs = std::string( "{\"simulation\":\"slow\"}" );
+	//! Nothing of a harness's is left: no run, no clock, no owner, and the mesh shows what it did before.
+	const auto clean = [&]() {
+		auto* mesh = dynamic_cast<Implementation::SimulatedMeshGeometry*>( S.job->GetGeometries()->GetItem( "flag_mesh" ) );
+		return C.LiveSimulationCount() == 0 && !playing() && C.HarnessPlaybackOwner().empty() && mesh && !mesh->HasSource() && mesh->Hidden();
+	};
+	const auto userDetach = [&]() {
+		C.PlaybackPause();
+		std::string e;
+		for( const char* s : { "flag", "other", "slow" } ) C.LiveSimulationDetachSimulation( s, e );
+	};
+
+	// --- start, seek, stop by one harness session; the activity list; no undo step, and redo survives.
+	{
+		const std::string sid = connect();
+		Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "p5_redo" ) ) );
+		Check( UndoOnce( S.controller ), "P5 (premise) a redo is pending" );
+		const std::string undo0 = UndoLabelOf( S.controller ), redo0 = C.RedoLabel().c_str();
+		const unsigned int depth0 = C.Editor().History().UndoDepth();
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		const JsonValue st = call( sid, "sim_live_start", flagArgs );
+		Check( ok( st ) && st.get( "playing" ).asBool() && st.get( "supported" ).asBool() && C.LiveSimulationCount() == 1 && playing(),
+		       "P5 a harness starts a live run and it plays: " + msg( st ) );
+		Check( C.HarnessPlaybackOwner().compare( 0, 20, "harness:claude-code#" ) == 0, "P5 it is recorded as that client's: " + C.HarnessPlaybackOwner() );
+		Implementation::LiveSimulationStatus ls;
+		Check( waitFor( [&]() { return C.GetLiveSimulationStatus( "flag_mesh", ls ) && ls.framesPublished >= 20; }, 20000 ) &&
+		       waitFor( [&]() { return C.Editor().LastSceneTime() > 0.2; }, 20000 ), "P5 the solver publishes and the playhead moves" );
+		// An edit of its own while it plays: committed, and the run follows the edited scene, still the harness's.
+		const JsonValue edited = call( sid, "sim_param_set", "{\"simulation\":\"flag\",\"param\":\"gravity\",\"value\":\"0 -5 0\"}" );
+		Check( edited.get( "applied" ).asBool( false ) && C.LiveSimulationCount() == 1 && !C.HarnessPlaybackOwner().empty(),
+		       "P5 a harness edits while its run plays; the run restarts and stays its own: " + msg( edited ) );
+		Check( C.Editor().History().UndoDepth() == depth0 + 1, "P5 and that is ONE undo step: " + std::to_string( C.Editor().History().UndoDepth() - depth0 ) );
+		Check( UndoOnce( S.controller ), "P5 (cleanup) undo it" );
+		const std::string undo1 = UndoLabelOf( S.controller ), redo1 = C.RedoLabel().c_str();
+		const JsonValue again = call( sid, "sim_live_start", flagArgs ), second = call( sid, "sim_live_start", "{\"simulation\":\"other\"}" );
+		Check( !ok( again ) && !ok( second ) && second.get( "message" ).asString().find( "one live run is the limit" ) != std::string::npos &&
+		       C.LiveSimulationCount() == 1, "P5 one live run at a time: " + msg( second ) );
+		JsonValue seek;
+		const std::size_t actSeek = C.ListAgentActivity( 0 ).size();
+		for( int i = 0; i < 40; ++i ) seek = call( sid, "sim_seek", "{\"time\":" + std::to_string( 0.001 * ( i + 1 ) ) + "}" );
+		Check( ok( seek ) && seek.get( "playing" ).asBool() && std::fabs( seek.get( "time" ).asNumber() - 0.04 ) < 1e-6, "P5 it seeks its own run: " + msg( seek ) );
+		{
+			const auto act = C.ListAgentActivity( 0 );
+			Check( act.size() == actSeek + 1 && act.back().verb == "sim_seek" && act.back().count == 40 && act.back().group != act.back().seq &&
+			       act.back().summary == "to 0.04 s (40 calls)" && act.back().undoLabel.empty(),
+			       "P5 forty seeks are one activity entry: " + std::to_string( act.size() - actSeek ) + " " + act.back().summary );
+		}
+		const JsonValue wrong = call( sid, "sim_live_stop", "{\"simulation\":\"other\"}" );
+		Check( !ok( wrong ) && C.LiveSimulationCount() == 1, "P5 stopping a simulation that does not run is refused: " + msg( wrong ) );
+		// Past the scene's own timeline (0 .. 1 s: the simulation was never baked), which the stop restores.
+		Check( waitFor( [&]() { return C.GetLiveSimulationStatus( "flag_mesh", ls ) && ls.framesPublished >= 100; }, 60000 ), "P5 (premise) three seconds are simulated" );
+		call( sid, "sim_seek", "{\"time\":2.5}" );
+		Check( waitFor( [&]() { return C.Editor().LastSceneTime() > 2.4; }, 10000 ), "P5 (premise) the playhead is past the scene's own timeline" );
+		const JsonValue stop = call( sid, "sim_live_stop", flagArgs );
+		Check( ok( stop ) && clean(), "P5 it stops its own run: " + msg( stop ) );
+		Check( C.Editor().LastSceneTime() == 1.0, "P5 and the playhead is back inside the timeline: " + std::to_string( C.Editor().LastSceneTime() ) );
+		// Nothing plays: the playhead may be moved (the user sees it move), within the timeline.
+		const JsonValue idle = call( sid, "sim_seek", "{\"time\":0.5}" );
+		Check( ok( idle ) && !idle.get( "playing" ).asBool( true ) && std::fabs( C.Editor().LastSceneTime() - 0.5 ) < 1e-9, "P5 with nothing playing a seek moves the playhead: " + msg( idle ) );
+		const JsonValue far = call( sid, "sim_seek", "{\"time\":1e9}" );
+		double a0 = 0, a1 = 0; unsigned int an = 0;
+		C.GetAnimationOptions( a0, a1, an );
+		Check( ok( far ) && std::fabs( far.get( "time" ).asNumber() - a1 ) < 1e-9 && a1 < 100, "P5 clamped to the timeline: " + msg( far ) );
+		Check( UndoLabelOf( S.controller ) == undo1 && redo1 == C.RedoLabel().c_str() && !redo1.empty(),
+		       "P5 live playback, stop and seeks leave the undo and redo stacks alone (" + undo1 + " / " + redo1 + ")" );
+		Check( undo0 == undo1 && !redo0.empty(), "P5 (premise) the stacks are back where they were" );
+		Check( C.Editor().History().UndoDepth() == depth0, "P5 no undo record was pushed: " + std::to_string( C.Editor().History().UndoDepth() ) );
+		std::string verbs;
+		const auto act = C.ListAgentActivity( 0 );
+		for( std::size_t i = act0; i < act.size(); ++i ) verbs += act[i].verb + ":" + act[i].summary + ";";
+		Check( verbs == "sim_live_start:flag;sim_param_set:flag.gravity;sim_seek:to 2.5 s (41 calls);sim_live_stop:flag;sim_seek:to 1 s (2 calls);",
+		       "P5 every accepted call is listed, no refused one: " + verbs );
+		Check( act.back().label == act[act0].label && act[act0].label.compare( 0, 20, "harness:claude-code#" ) == 0, "P5 with the client's name" );
+		// Two clients seeking in turn are two entries, not a flood.
+		const std::string sid2 = connect();
+		const std::size_t n0 = C.ListAgentActivity( 0 ).size();
+		for( int i = 0; i < 10; ++i ) { call( sid, "sim_seek", "{\"time\":0.1}" ); call( sid2, "sim_seek", "{\"time\":0.2}" ); }
+		Check( C.ListAgentActivity( 0 ).size() == n0 + 1, "P5 two clients seeking in turn: one entry each" );
+	}
+
+	// --- every way the session ends stops its playback.
+	const auto drop = [&]( const std::string& sid ) {
+		RawRequest( ep.Port(), "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + ep.Token() +
+			"\r\nMcp-Session-Id: " + sid + "\r\nContent-Length: 0\r\n\r\n" );
+	};
+	for( const std::string how : { "Full -> Review", "Off", "scene detach", "session DELETE" } ) {
+		const std::string sid = connect();
+		const JsonValue st = call( sid, "sim_live_start", flagArgs );
+		Check( ok( st ) && playing(), "P5 (premise) a live run plays before " + how + ": " + msg( st ) );
+		sleepMs( 60 );
+		if( how == "Full -> Review" ) ep.SetAccess( HarnessAccess::Review );
+		else if( how == "Off" ) ep.Stop();
+		else if( how == "scene detach" ) ep.DetachScene();
+		else drop( sid );
+		Check( clean(), "P5 MONEY: " + how + " stopped the harness's playback and put the viewport back" );
+		if( how == "scene detach" ) ep.AttachScene( S.Snapshot() );
+	}
+
+	// --- the user's playback: no harness verb touches it, and no revoke does.
+	{
+		const std::string sid = connect();
+		const auto refusedAll = [&]( const std::string& state ) {
+			const JsonValue a = call( sid, "sim_live_start", flagArgs ), b = call( sid, "sim_live_stop", flagArgs ), c = call( sid, "sim_seek", "{\"time\":0.25}" );
+			Check( !ok( a ) && a.get( "message" ).asString().find( "the user" ) != std::string::npos, "P5 " + state + ": sim_live_start is refused: " + msg( a ) );
+			Check( !ok( b ) && b.get( "message" ).asString().find( "the user" ) != std::string::npos, "P5 " + state + ": sim_live_stop is refused: " + msg( b ) );
+			Check( !ok( c ) && c.get( "message" ).asString().find( "the user" ) != std::string::npos, "P5 " + state + ": sim_seek is refused: " + msg( c ) );
+		};
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		C.PlaybackSeek( 0.0 );
+		Check( C.PlaybackPlay( 30.0, true ) && playing(), "P5 (premise) the user plays" );
+		refusedAll( "while the user plays" );
+		Check( playing() && C.ListAgentActivity( 0 ).size() == act0, "P5 the user still plays, and no refused call is listed" );
+		ep.SetAccess( HarnessAccess::Review );
+		Check( playing(), "P5 MONEY: a revoke leaves the user's playback running" );
+		C.PlaybackPause();
+	}
+	{
+		std::string e;
+		const std::string sid = connect();
+		const auto refused = [&]( const char* verb, const std::string& args ) {
+			const JsonValue v = call( sid, verb, args );
+			Check( !ok( v ) && v.get( "message" ).asString().find( "the user" ) != std::string::npos, std::string( "P5 refused on the user's run: " ) + verb + " " + msg( v ) );
+		};
+		Check( C.LiveSimulationAttachSimulation( "flag", e ), "P5 (premise) the user has a live run attached, paused: " + e );
+		const double t0 = C.Editor().LastSceneTime();
+		refused( "sim_live_start", flagArgs );
+		refused( "sim_live_start", "{\"simulation\":\"other\"}" );
+		refused( "sim_live_stop", flagArgs );
+		refused( "sim_seek", "{\"time\":0.0}" );
+		Check( C.LiveSimulationCount() == 1 && C.Editor().LastSceneTime() == t0, "P5 the user's run is as it was" );
+		ep.Stop();
+		Check( C.LiveSimulationCount() == 1, "P5 MONEY: Off leaves the user's live run attached" );
+		userDetach();
+	}
+	{
+		const std::string sid = connect();
+		Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 0.3 ), "P5 (premise) the user is dragging the playhead" );
+		const JsonValue a = call( sid, "sim_seek", "{\"time\":0.9}" ), b = call( sid, "sim_live_start", flagArgs );
+		Check( !ok( a ) && !ok( b ) && a.get( "message" ).asString().find( "scrubbing" ) != std::string::npos && C.Editor().LastSceneTime() == 0.3,
+		       "P5 a harness does not move the playhead under the user's drag: " + msg( a ) );
+		C.OnTimeScrubEnd();
+		Check( ok( call( sid, "sim_seek", "{\"time\":0.9}" ) ), "P5 (control) after the drag it may" );
+	}
+
+	// --- takeover: whichever control the user touches, the run is theirs from then on.
+	{
+		struct Take { const char* what; std::function<void()> act; bool plays; };
+		const Take takes[] = {
+			{ "play", [&]() { C.PlaybackPlay( 0, true ); }, true },
+			{ "pause", [&]() { C.PlaybackPause(); }, false },
+			{ "seek", [&]() { C.PlaybackSeek( 0.0 ); }, true },
+			{ "scrub", [&]() { C.OnTimeScrubBegin(); C.OnTimeScrub( 0.0 ); C.OnTimeScrubEnd(); }, false },
+			{ "Live", [&]() { std::string e; C.LiveSimulationAttachSimulation( "flag", e ); }, true },
+			{ "Reset", [&]() { std::string e; C.LiveSimulationReset( "flag_mesh", e ); }, true } };
+		for( const Take& t : takes ) {
+			const std::string sid = connect();
+			Check( ok( call( sid, "sim_live_start", flagArgs ) ), std::string( "P5 (premise) a run to take over by " ) + t.what );
+			t.act();
+			Check( C.HarnessPlaybackOwner().empty() && C.LiveSimulationCount() == 1 && playing() == t.plays,
+			       std::string( "P5 the user's " ) + t.what + " takes the run over, and it stays attached" );
+			const JsonValue stop = call( sid, "sim_live_stop", flagArgs ), seek = call( sid, "sim_seek", "{\"time\":0.1}" );
+			Check( !ok( stop ) && !ok( seek ), std::string( "P5 the harness that started it can no longer stop or move it (" ) + t.what + "): " + msg( stop ) );
+			ep.SetAccess( HarnessAccess::Review );
+			Check( C.LiveSimulationCount() == 1 && playing() == t.plays, std::string( "P5 MONEY: nor does a revoke stop it (" ) + t.what + ")" );
+			userDetach();
+		}
+	}
+
+	// --- another harness session is as foreign as the user.
+	{
+		const std::string a = connect(), b = connect();
+		Check( ok( call( a, "sim_live_start", flagArgs ) ), "P5 (premise) session A runs live" );
+		const JsonValue s1 = call( b, "sim_live_stop", flagArgs ), s2 = call( b, "sim_seek", "{\"time\":0.0}" ), s3 = call( b, "sim_live_start", flagArgs );
+		Check( !ok( s1 ) && !ok( s2 ) && !ok( s3 ) && s1.get( "message" ).asString().find( "another harness session" ) != std::string::npos,
+		       "P5 session B can neither stop, move nor replace A's run: " + msg( s1 ) );
+		drop( b );
+		Check( C.LiveSimulationCount() == 1 && playing(), "P5 B's end leaves A's run" );
+		drop( a );
+		Check( clean(), "P5 A's end stops it" );
+	}
+
+	// --- a render owns the scene: the verbs refuse, and a revoke returns at once and finishes afterwards.
+	{
+		const std::string sid = connect();
+		Check( ok( call( sid, "sim_live_start", flagArgs ) ), "P5 (premise) a run attached before a render" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				waitFor( [&]() { return release.load(); }, 20000 );
+			} );
+		} );
+		Check( waitFor( [&]() { return rendering.load(); }, 10000 ), "P5 (premise) a render owns the scene" );
+		const JsonValue seek = call( sid, "sim_seek", "{\"time\":0.0}" ), stop = call( sid, "sim_live_stop", flagArgs );
+		Check( !ok( seek ) && !ok( stop ) && stop.get( "retriable" ).asBool() && stop.get( "message" ).asString().find( "render owns" ) != std::string::npos,
+		       "P5 refused behind a render, retriable: " + msg( stop ) );
+		const Clock::time_point t0 = Clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		const double ms = msSince( t0 );
+		Check( ms < 1000 && !playing(), "P5 a revoke does not wait for the render, and the clock is stopped: " + std::to_string( ms ) + " ms" );
+		Check( C.LiveSimulationCount() == 1, "P5 (premise) the run could not be detached under the render" );
+		release.store( true );
+		render.join();
+		Check( waitFor( clean, 5000 ), "P5 MONEY: it is detached as soon as the render ends" );
+	}
+
+	// --- a solver step does not hold a revoke: `slow` sleeps 1.5 s inside each step.
+	{
+		const std::string sid = connect();
+		const JsonValue st = call( sid, "sim_live_start", slowArgs );
+		Check( ok( st ), "P5 (premise) the slow run plays: " + msg( st ) );
+		sleepMs( 300 );   // well inside a step
+		const Clock::time_point t0 = Clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		const double ms = msSince( t0 );
+		Check( ms < 700 && C.LiveSimulationCount() == 0 && !playing(), "P5 MONEY: a revoke in the middle of a 1.5 s solver step took " + std::to_string( ms ) + " ms" );
+		// The step is still finishing, detached: a new start says so instead of piling up solvers.
+		const JsonValue again = call( connect(), "sim_live_start", flagArgs );
+		Check( !ok( again ) && again.get( "retriable" ).asBool() && again.get( "message" ).asString().find( "still finishing" ) != std::string::npos,
+		       "P5 solvers do not pile up: " + msg( again ) );
+		sleepMs( 1700 );
+		ep.SetAccess( HarnessAccess::Review );
+	}
+
+	// --- a revoke racing a start: the setup (1.5 s here) is abandoned, and nothing appears afterwards.
+	for( const std::string how : { "Full -> Review", "Off", "scene detach" } ) {
+		const std::string sid = connect();
+		std::atomic<bool> entered( false );
+		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
+		JsonValue started;
+		std::thread client( [&]() { started = call( sid, "sim_live_start", slowArgs ); } );
+		Check( waitFor( [&]() { return entered.load(); }, 10000 ), "P5 (premise) the start was accepted for dispatch" );
+		sleepMs( 200 );
+		const Clock::time_point t0 = Clock::now();
+		if( how == "Full -> Review" ) ep.SetAccess( HarnessAccess::Review );
+		else if( how == "Off" ) ep.Stop();
+		else ep.DetachScene();
+		const double ms = msSince( t0 );
+		client.join();
+		Check( ms < 700, "P5 MONEY: " + how + " during a start took " + std::to_string( ms ) + " ms" );
+		Check( !ok( started ), "P5 the raced start is refused: " + msg( started ) );
+		sleepMs( 1700 );
+		Check( clean(), "P5 MONEY: and its run never appears (" + how + ")" );
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		if( how == "scene detach" ) ep.AttachScene( S.Snapshot() );
+	}
+
+	// --- the user acts while a harness's run is being set up: theirs wins.
+	{
+		const std::string sid = connect();
+		C.PlaybackSeek( 0.0 );
+		std::atomic<bool> entered( false );
+		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
+		JsonValue started;
+		std::thread client( [&]() { started = call( sid, "sim_live_start", slowArgs ); } );
+		waitFor( [&]() { return entered.load(); }, 10000 );
+		sleepMs( 200 );
+		Check( C.PlaybackPlay( 30.0, true ), "P5 (premise) the user presses play during the setup" );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		Check( !ok( started ) && C.LiveSimulationCount() == 0 && playing(), "P5 the start gives way to the user: " + msg( started ) );
+		C.PlaybackPause();
+		sleepMs( 1700 );
+		Check( C.LiveSimulationCount() == 0, "P5 and its run never appears" );
+	}
+
+	// --- no deadlock: an access change, a scene swap and the user's own controls during each verb, many times.
+	// (Each endpoint start is a fresh rate-limit window, and the client paces itself inside it: a call
+	// the limiter refuses never reaches the controller and would prove nothing.)
+	ep.Stop();
+	connect();
+	{
+		std::atomic<bool> stop( false );
+		std::atomic<int> calls( 0 ), started( 0 );
+		std::thread client( [&]() {
+			const char* const verbs[] = { "sim_live_start", "sim_seek", "sim_live_stop" };
+			const std::string args[] = { flagArgs, "{\"time\":0.02}", flagArgs };
+			std::string sid;
+			for( int i = 0; !stop.load(); ++i ) {
+				if( sid.empty() ) sid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+				const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( 5000 + i, verbs[i % 3], args[i % 3] ) );
+				if( h.status != 200 ) sid.clear();
+				else if( h.body.find( "rate" ) == std::string::npos ) {
+					++calls;
+					if( i % 3 == 0 && h.body.find( "\\\"playing\\\":true" ) != std::string::npos ) ++started;
+				}
+				std::this_thread::sleep_for( std::chrono::milliseconds( 4 ) );
+			}
+		} );
+		std::atomic<bool> finished( false );
+		std::thread watchdog( [&]() {
+			for( int i = 0; i < 1200 && !finished.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+			if( !finished.load() ) { std::printf( "  FAIL: P5 DEADLOCK between a live verb and the window\n" ); std::fflush( stdout ); std::_Exit( 1 ); }
+		} );
+		double worst = 0;
+		for( int i = 0; i < 60; ++i ) {
+			sleepMs( 5 + ( i * 7 ) % 40 );
+			const Clock::time_point t0 = Clock::now();
+			switch( i % 5 ) {
+			case 0: ep.SetAccess( HarnessAccess::Review ); break;
+			case 1: ep.SetAccess( HarnessAccess::Full ); break;
+			case 2: ep.AttachScene( S.Snapshot() ); break;
+			case 3: C.PlaybackPlay( 0, true ); userDetach(); break;
+			default: ep.DetachScene(); ep.AttachScene( S.Snapshot() ); break;
+			}
+			worst = std::max( worst, msSince( t0 ) );
+		}
+		stop.store( true );
+		client.join();
+		finished.store( true );
+		watchdog.join();
+		std::printf( "    (%d calls served, %d runs started; the window's longest wait %.0f ms)\n", calls.load(), started.load(), worst );
+		Check( started.load() > 5, "P5 (premise) live runs were started under the storm: " + std::to_string( started.load() ) );
+		Check( calls.load() > 20 && worst < 3000, "P5 no access change, swap or control waited long: " + std::to_string( worst ) + " ms" );
+		ep.SetAccess( HarnessAccess::Review );
+		userDetach();
+		Check( clean(), "P5 and nothing is left running" );
+	}
+	ep.Stop();
+	ep.Start( HarnessAccess::Review, opt, err );
+
+	// --- Review has none of the three.
+	{
+		ep.SetAccess( HarnessAccess::Review );
+		const std::string sid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const HttpResp tl = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		for( const char* v : { "sim_live_start", "sim_live_stop", "sim_seek" } )
+			Check( tl.body.find( std::string( "\"" ) + v + "\"" ) == std::string::npos &&
+			       HasMethodNotFound( Post( ep.Port(), ep.Token(), sid, Call( ++id, v, flagArgs ) ).body ), std::string( "P5 Review hides " ) + v );
+	}
+	// The scene closes with a run attached and playing, the endpoint told first (the GUI's order).
+	{
+		const std::string sid = connect();
+		Check( ok( call( sid, "sim_live_start", slowArgs ) ), "P5 (premise) a run plays when the scene closes" );
+		ep.DetachScene();
+		S.Close();
+		Check( true, "P5 the scene closes" );
+		ep.Stop();
+	}
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -1982,6 +2392,18 @@ int main( int argc, char** argv )
 	// start stamp make a live record).  Forked before any thread exists.
 	const pid_t other = fork();
 	if( other == 0 ) { for( ;; ) pause(); }
+
+	// `--live` (a development aid, e.g. under ThreadSanitizer): section 13 alone.
+	const auto liveSection = []() {
+		const std::string p5dir = MakeDir( "p5_scenes" );
+		TestP5LiveSimulation( WriteFile( p5dir + "/p5_scene.RISEscene", P5SceneText() ) );
+	};
+	if( argc >= 2 && std::string( argv[1] ) == "--live" ) {
+		liveSection();
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		std::printf( "\nAgentHarnessEndpointTest --live: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
 
 	TestDiscoveryRecord();
 	TestEndpoint( a, b );
@@ -2016,6 +2438,7 @@ int main( int argc, char** argv )
 		TestS7RevokeStopsBakes( WriteFile( s7dir + "/s7_bake.RISEscene", SceneText( "s7_bake_marker" ) +
 			cloth( "harness_cloth", "-0.5 1 0.5" ) + cloth( "user_cloth", "0.6 1 0.5" ) ) );
 	}
+	liveSection();
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
 		kill( other, SIGKILL );

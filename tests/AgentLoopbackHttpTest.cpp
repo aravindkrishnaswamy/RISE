@@ -1017,12 +1017,12 @@ public:
 		mCreated.push_back( a.get() );
 		return a;
 	}
-	void OnSessionClosed( const std::string& id ) override { mClosed.push_back( id ); }
+	void OnSessionClosed( const std::string& id, const std::string& label ) override { mClosed.push_back( id ); mClosedLabels.push_back( label ); }
 	McpSessionClass SessionClass() const override { return mClass; }
 	std::string mScene;
 	McpSessionClass mClass;
 	bool mRefuse = false;
-	std::vector<std::string> mNames, mClosed;
+	std::vector<std::string> mNames, mClosed, mClosedLabels;
 	std::vector<AgentMcpAdapter*> mCreated;   // raw; valid only while the session lives
 };
 
@@ -1142,6 +1142,8 @@ static void TestHttpFitnessAndSessions()
 		Check( DoRequestEx( port, "DELETE", "/mcp", "", withSid( sidB ) ).status == 200, "S6: DELETE closes a session (200)" );
 		Check( DoRequestEx( port, "POST", "/mcp", ping, withSid( sidB ) ).status == 404, "S6: a deleted session is 404" );
 		Check( host.mClosed.size() == 1, "S6: OnSessionClosed fired once for the DELETE" );
+		Check( host.mClosedLabels.size() == 1 && host.mClosedLabels[0].compare( 0, 8, "harness:" ) == 0,
+		       "P5: OnSessionClosed names the closed session's label" );
 		Check( DoRequestEx( port, "DELETE", "/mcp", "", withSid( sidB ) ).status == 404, "S6: deleting twice is 404" );
 		Check( DoRequestEx( port, "DELETE", "/mcp", "", ex ).status == 400, "S6: DELETE without an id is 400" );
 
