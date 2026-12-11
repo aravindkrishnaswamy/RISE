@@ -425,6 +425,25 @@ static void TestVerbIndexAndFetch( AgentRpcDispatcher& rpc )
 		       std::string( kSeedSkills[i] ) + " has a non-empty hook" );
 	}
 
+	// Doc 93 P6: skills/agent/working-with-rise.md is for external harnesses only.  The in-app
+	// surface (which this dispatcher is) neither lists it nor serves it, so the in-app system
+	// prompt's skill index is what it was; the external surface lists it FIRST.
+	{
+		const AgentSkillResult inApp = AgentSession::ReadSkill();
+		bool inAppHasGuide = false;
+		for( const AgentSkillEntry& e : inApp.index ) inAppHasGuide = inAppHasGuide || e.name == "working-with-rise";
+		Check( !inAppHasGuide && inApp.index.size() == kSeedSkillCount, "P6: the in-app index does not list working-with-rise" );
+		Check( AgentSession::RenderSkillIndex( inApp ).find( "working-with-rise" ) == std::string::npos,
+		       "P6: the in-app system prompt's skill index does not mention working-with-rise" );
+		const JsonValue guide = ParseLine( rpc.HandleLine( SkillRequest( 90, "working-with-rise" ) ) );
+		Check( guide.find( "error" ) != nullptr, "P6: an in-app read_skill{working-with-rise} is an unknown skill" );
+		const AgentSkillResult ext = AgentSession::ReadSkill( std::string(), std::string(), true );
+		Check( ext.index.size() == kSeedSkillCount + 1 && ext.index[0].name == "working-with-rise" && !ext.index[0].hook.empty(),
+		       "P6: the external index lists working-with-rise first, with a hook" );
+		const AgentSkillResult got = AgentSession::ReadSkill( "working-with-rise", std::string(), true );
+		Check( got.ok && got.markdown.size() > 2000 && got.markdown.size() <= 8192, "P6: the external guide is fetchable and at most 8 KB" );
+	}
+
 	// Named fetch: the markdown opens with the indexed title.
 	for( std::size_t i = 0; i < kSeedSkillCount && i < skills.size(); ++i ) {
 		const std::string title = skills.at( i ).get( "title" ).asString();

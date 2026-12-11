@@ -5976,5 +5976,12 @@ namespace RISE
 			}
 			return out;
 		}
+
+		std::vector<std::string> ChatToolNames()
+		{
+			std::vector<std::string> out;
+			for( std::size_t i = 0; i < kToolDefCount; ++i ) out.push_back( kToolDefs[i].name );
+			return out;
+		}
 	}
 }

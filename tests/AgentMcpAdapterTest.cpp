@@ -27,6 +27,7 @@
 //
 //////////////////////////////////////////////////////////////////////
 
+#include "../src/Library/Agent/AgentChatCodecs.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
 #include "../src/Library/Agent/AgentRpc.h"
 #include "../src/Library/Agent/AgentSession.h"
@@ -317,7 +318,8 @@ static void TestP3ImageFiles()
 	                         { "/no/such/place.png", "outside_root" } };
 	for( const Bad& b : badPaths ) {
 		for( const char* verb : { "set_reference_image", "imagine_scene" } ) {
-			r = CallTool( a, verb, std::string( "{\"name\":\"x\",\"description\":\"d\",\"" ) +
+			// Each verb gets only its own arguments: an external session refuses one the schema lacks (doc 93 P6).
+			r = CallTool( a, verb, std::string( std::string( verb ) == "imagine_scene" ? "{\"description\":\"d\",\"" : "{\"name\":\"x\",\"" ) +
 				( std::string( verb ) == "imagine_scene" ? "imagePath" : "path" ) + "\":\"" + b.path + "\"}" );
 			Check( !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
 			       std::string( "P3 " ) + verb + " refuses `" + b.path + "` as " + b.reason + " (" + r.text.substr( 0, 200 ) + ")" );
@@ -2014,6 +2016,219 @@ int main()
 			}
 			Check( longRender && !anyPointer, "S3 InProcess descriptions are the long originals (no tool: pointers)" );
 		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6 (doc 93 decision 7): the parity pin.  Every tool the in-app agent has
+	// (kToolDefs) is listed and routable for an external session that commits
+	// (Headless/Commit and GuiFull/Commit), except the entries below, each with
+	// a reason.  An exception that has become false fails too, so the list
+	// cannot outlive the gap it records.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] parity pin: the in-app tool table against the external surface\n" );
+	{
+		struct ParityException { const char* tool; bool headless; bool guiFull; const char* reason; };
+		static const ParityException kExceptions[] = {
+			{ "ask_user", true, true, "in-app only: it puts a question card in the chat panel; a harness talks to its own user" },
+			// P5, remove on merge: the live-simulation verbs are not yet covered by revoke, undo or
+			// attribution under Full control (doc 93 slice P5).  Headless lists them (supported:false).
+			{ "sim_live_start", false, true, "P5, remove on merge: not covered by revoke, undo or attribution under GuiFull" },
+			{ "sim_live_stop",  false, true, "P5, remove on merge: not covered by revoke, undo or attribution under GuiFull" },
+			{ "sim_seek",       false, true, "P5, remove on merge: not covered by revoke, undo or attribution under GuiFull" },
+		};
+		const std::vector<std::string> inApp = ChatToolNames();
+		Check( inApp.size() >= 45, "P6 the in-app tool table is non-empty (" + std::to_string( inApp.size() ) + " tools)" );
+		for( const ParityException& e : kExceptions ) {
+			bool inTable = false;
+			for( const std::string& n : inApp ) if( n == e.tool ) inTable = true;
+			Check( inTable, std::string( "P6 exception '" ) + e.tool + "' names a tool the in-app table still has" );
+			Check( e.reason && e.reason[0], std::string( "P6 exception '" ) + e.tool + "' carries a reason" );
+		}
+		int id = 9700;
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+			const bool full = ( cls == McpSessionClass::GuiFull );
+			const std::string label = full ? "GuiFull/Commit" : "Headless/Commit";
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
+			++id;
+			std::set<std::string> listed;
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			for( std::size_t i = 0; i < tools.size(); ++i ) listed.insert( tools.at( i ).get( "name" ).asString() );
+			for( const std::string& name : inApp ) {
+				const ParityException* ex = nullptr;
+				for( const ParityException& e : kExceptions )
+					if( name == e.tool && ( full ? e.guiFull : e.headless ) ) ex = &e;
+				JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( id, name, JsonValue::MakeObject() ) ), id );
+				++id;
+				const bool routable = !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32601 );
+				const bool isListed = listed.count( name ) != 0;
+				if( ex ) {
+					Check( !routable && !isListed,
+					       "P6 " + label + ": '" + name + "' is a listed exception (" + ex->reason + ") and is still hidden; "
+					       "if it is now routable, delete the exception" );
+				} else {
+					Check( routable && isListed,
+					       "P6 " + label + ": in-app tool '" + name + "' is listed and routable for an external session "
+					       "(add it, or list it in kExceptions with a reason)" );
+				}
+			}
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6: strict arguments.  An external class refuses an argument the listed
+	// schema does not declare (-32602, nothing run); InProcess is unchanged.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] strict arguments for external sessions\n" );
+	{
+		auto call = []( AgentMcpAdapter& a, int id, const std::string& tool, const std::string& argsJson ) {
+			JsonValue args;
+			std::string err;
+			JsonParse( argsJson, args, err );
+			return ParseResponse( a.HandleLine( ReqToolCall( id, tool, args ) ), id );
+		};
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			const std::string who = cls == McpSessionClass::Headless ? "Headless" : cls == McpSessionClass::GuiFull ? "GuiFull" : "GuiReview";
+			JsonValue r = call( a, 9900, "validate", "{\"document\":\"x\"}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602, "P6 " + who + ": validate{document} is -32602" );
+			const std::string m = r.get( "error" ).get( "message" ).asString();
+			Check( m.find( "'document'" ) != std::string::npos && m.find( "'text'" ) != std::string::npos &&
+			       m.find( "Valid names: text" ) != std::string::npos,
+			       "P6 " + who + ": the refusal names the argument, the closest valid one and the list (" + m + ")" );
+			// `_meta` is the protocol's, not an argument of ours.
+			r = call( a, 9901, "validate", "{\"_meta\":{\"progressToken\":1}}" );
+			Check( !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 ), "P6 " + who + ": `_meta` in arguments is accepted" );
+			r = call( a, 9902, "scene_inventory", "{\"x\":1}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "takes no arguments" ) != std::string::npos,
+			       "P6 " + who + ": a verb with no arguments says so" );
+			// nested: patches[] entries and file_build_plan elements[]
+			r = call( a, 9903, "propose_patches", "{\"patches\":[{\"target\":\"a\",\"param\":\"b\",\"value\":\"c\",\"paramm\":\"d\"}]}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "patches[0].paramm" ) != std::string::npos,
+			       "P6 " + who + ": an unknown key inside patches[0] is named with its path" );
+			if( cls != McpSessionClass::GuiReview ) {
+				r = call( a, 9904, "file_build_plan", "{\"elements\":[{\"element\":\"a\",\"pieces\":[\"p\"],\"construction\":[\"lathe\"],\"outline\":\"0 0; 1 0; 1 1\",\"heigth\":2}]}" );
+				Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "elements[0].heigth" ) != std::string::npos,
+				       "P6 " + who + ": an unknown key inside elements[0] is named with its path" );
+			}
+			r = call( a, 9905, "render", "{\"camera\":{\"location\":\"0 0 5\",\"lookat\":\"0 0 0\",\"fovv\":40}}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "camera.fovv" ) != std::string::npos &&
+			       r.get( "error" ).get( "message" ).asString().find( "'fov'" ) != std::string::npos,
+			       "P6 " + who + ": an unknown key inside render.camera is named, with the closest valid one" );
+			r = call( a, 9906, "render", "{\"async\":true}" );
+			Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602,
+			       "P6 " + who + ": render{async} is refused (async is not offered to external sessions)" );
+		}
+		// Every declared argument of every listed tool passes the check.  Each schema property is sent
+		// by name (null; the dispatcher may refuse the VALUE, but 'unknown argument' would be a drift).
+		for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } ) {
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9910, "tools/list", JsonValue::MakeObject() ) ), 9910 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			int id = 9920;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string name = tools.at( i ).get( "name" ).asString();
+				const JsonValue& props = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				for( const auto& p : props.members() ) {
+					JsonValue args = JsonValue::MakeObject();
+					args.set( p.first, JsonValue::MakeNull() );
+					JsonValue r = ParseResponse( a.HandleLine( ReqToolCall( id, name, args ) ), id );
+					++id;
+					const bool unknown = r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "unknown argument" ) != std::string::npos;
+					Check( !unknown, "P6 '" + name + "." + p.first + "' is declared, so it is not refused as unknown" );
+				}
+			}
+		}
+		// InProcess keeps the old behaviour: an unknown argument is ignored.
+		{
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::InProcess );
+			JsonValue r = call( a, 9990, "validate", "{\"document\":\"x\"}" );
+			Check( !( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 ), "P6 InProcess: validate{document} is not refused (in-app behaviour unchanged)" );
+		}
+	}
+
+	//----------------------------------------------------------------------
+	// P6: guidance parity.  The working-rules guide (skills/agent/working-with-rise.md) is
+	// first in an external session's index, absent from the in-app one, pointed at by
+	// `instructions` (still <= 1200 bytes) and by the rise_build_scene prompt, and it
+	// names only tools an external session that commits can call.
+	//----------------------------------------------------------------------
+	std::printf( "[P6] guidance parity: the working guide\n" );
+	{
+		const std::string kGuide = "working-with-rise";
+		for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiReview, McpSessionClass::GuiFull } ) {
+			const bool external = cls != McpSessionClass::InProcess;
+			const std::string who = external ? "external" : "InProcess";
+			const std::string ins = AgentMcpAdapter::InstructionsFor( cls );
+			std::printf( "    class %d instructions %zu bytes\n", static_cast<int>( cls ), ins.size() );
+			Check( ins.size() <= 1200, "P6 " + who + " instructions stay within 1200 bytes (" + std::to_string( ins.size() ) + ")" );
+			Check( ( ins.find( kGuide ) != std::string::npos ) == external, "P6 " + who + " instructions " + ( external ? "point at" : "do not mention" ) + " the guide" );
+
+			AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, cls );
+			JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( 9800, "read_skill", JsonValue::MakeObject() ) ), 9800 );
+			const std::string idx = JsonSerialize( env );
+			JsonValue idxObj;
+			std::string perr;
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), idxObj, perr );
+			const JsonValue& skills = idxObj.get( "skills" );
+			const bool first = skills.size() > 0 && skills.at( 0 ).get( "name" ).asString() == kGuide;
+			bool listed = false;
+			for( std::size_t i = 0; i < skills.size(); ++i ) listed = listed || skills.at( i ).get( "name" ).asString() == kGuide;
+			Check( first == external && listed == external, "P6 " + who + " read_skill index " + ( external ? "lists the guide first" : "does not list the guide" ) );
+
+			JsonValue args = JsonValue::MakeObject();
+			args.set( "name", JsonValue::MakeString( kGuide ) );
+			env = ParseResponse( a.HandleLine( ReqToolCall( 9801, "read_skill", args ) ), 9801 );
+			if( external ) {
+				JsonValue g;
+				JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), g, perr );
+				const std::string md = g.get( "markdown" ).asString();
+				Check( !md.empty() && !g.has( "truncated" ) && md.size() <= 8192, "P6 the guide comes back whole and is at most 8 KB (" + std::to_string( md.size() ) + ")" );
+				Check( md.find( "provider" ) == std::string::npos && md.find( "API key" ) == std::string::npos &&
+				       md.find( "in-app" ) == std::string::npos, "P6 the guide speaks of no provider, key or in-app agent" );
+				// Every tool it names is one an external session that commits can call.
+				std::set<std::string> routable;
+				for( McpSessionClass c2 : { McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+					AgentMcpAdapter b( nullptr, AgentAutonomy::Commit, c2 );
+					JsonValue l = ParseResponse( b.HandleLine( Req( 9802, "tools/list", JsonValue::MakeObject() ) ), 9802 );
+					std::set<std::string> here;
+					const JsonValue& t = l.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < t.size(); ++i ) here.insert( t.at( i ).get( "name" ).asString() );
+					if( routable.empty() ) routable = here;
+					else { std::set<std::string> both; for( const std::string& n : routable ) if( here.count( n ) ) both.insert( n ); routable = both; }
+				}
+				std::vector<std::string> everyName = ChatToolNames();
+				for( const char* extra : { "save_scene", "new_scene", "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
+				                           "set_reference_image", "list_proposals", "resolve_proposal", "render_status", "render_wait", "render_cancel" } )
+					everyName.push_back( extra );
+				for( const std::string& n : everyName ) {
+					bool named = false;
+					for( std::size_t at = md.find( n ); at != std::string::npos && !named; at = md.find( n, at + 1 ) ) {
+						const auto word = []( char ch ) { return ( ch >= 'a' && ch <= 'z' ) || ch == '_'; };
+						named = ( at == 0 || !word( md[at - 1] ) ) && ( at + n.size() >= md.size() || !word( md[at + n.size()] ) );
+					}
+					if( named ) Check( routable.count( n ) == 1, "P6 the guide names '" + n + "', which both Headless/Commit and GuiFull/Commit can call" );
+				}
+			} else {
+				Check( env.has( "error" ) || env.get( "result" ).get( "isError" ).asBool( false ),
+				       "P6 InProcess read_skill{working-with-rise} is an unknown skill" );
+			}
+
+			JsonValue pa = JsonValue::MakeObject();
+			pa.set( "name", JsonValue::MakeString( "rise_build_scene" ) );
+			JsonValue pargs = JsonValue::MakeObject();
+			pargs.set( "description", JsonValue::MakeString( "a crate" ) );
+			pa.set( "arguments", pargs );
+			env = ParseResponse( a.HandleLine( Req( 9803, "prompts/get", pa ) ), 9803 );
+			Check( ( JsonSerialize( env ).find( kGuide ) != std::string::npos ) == external,
+			       "P6 " + who + " rise_build_scene prompt " + ( external ? "points at" : "does not mention" ) + " the guide" );
+
+			env = ParseResponse( a.HandleLine( Req( 9804, "resources/list", JsonValue::MakeObject() ) ), 9804 );
+			Check( ( JsonSerialize( env ).find( "rise://skills/" + kGuide ) != std::string::npos ) == external,
+			       "P6 " + who + " resources/list " + ( external ? "lists" : "does not list" ) + " the guide" );
+		}
+		Check( AgentMcpAdapter::WaitingProxyInstructions().find( kGuide ) != std::string::npos &&
+		       AgentMcpAdapter::WaitingProxyInstructions().size() <= 1200, "P6 the waiting proxy's instructions point at the guide, within 1200 bytes" );
 	}
 
 	//----------------------------------------------------------------------

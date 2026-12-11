@@ -3251,8 +3251,18 @@ namespace RISE
 			//! slug is ok=false and lists the valid ones.  The size guard for
 			//! whole-skill reads lives in the transport (AgentRpcDispatcher),
 			//! not here, so in-process callers keep the whole file.
+			//!
+			//! EXTERNAL-ONLY SKILLS (doc 93 P6): `externalSurface` is true only for
+			//! the dispatcher of an external MCP session.  A skill that is meant for
+			//! external harnesses alone (kExternalOnlySkills in AgentSession.cpp:
+			//! working-with-rise, the working rules the in-app system prompt already
+			//! carries) is then listed FIRST in the index and fetchable; without the
+			//! flag it is neither listed nor fetchable, so the in-app index, the
+			//! system prompt built from it and every in-app test see exactly the
+			//! skills they saw before the file existed.
 			static AgentSkillResult ReadSkill( const std::string& name = std::string(),
-			                                   const std::string& section = std::string() );
+			                                   const std::string& section = std::string(),
+			                                   bool externalSurface = false );
 
 			//! Doc 92 S5: the bare verbs that have a tool guide
 			//! (skills/tools/<verb>.md), sorted.  Empty when the guides root is
@@ -8597,13 +8607,60 @@ namespace RISE
 				int         vantageKind = 0;   //!< 0 SceneCamera / 1 FreeFly / 2 NamedView / 3 SceneCameraNamed
 				std::string namedView;    //!< referenced name when vantageKind==2 or 3
 			};
+			//! Doc 93 P6 (viewport parity): one camera's pose, value-typed, in the
+			//! words an external harness uses.  `kind` is "pinhole", "thin_lens",
+			//! "fisheye" or "orthographic"; `hasFov` only for a pinhole camera.
+			struct AgentCameraFacts
+			{
+				bool        valid = false;
+				std::string kind;
+				double      location[3] = { 0, 0, 0 };
+				double      lookat[3]   = { 0, 0, 0 };
+				double      up[3]       = { 0, 1, 0 };
+				bool        hasFov = false;
+				double      fov = 0;   //!< degrees
+			};
+			//! The camera the window's viewport pane shows, and the scene's own.
+			struct ViewportCameraFacts
+			{
+				bool              available = false;   //!< `viewport` could be read
+				std::string       reason;              //!< why not (no_controller, ...), when !available
+				unsigned int      pane = 0;            //!< the pane read
+				bool              freeFly = false;     //!< the pane shows a free-fly pose, not the scene camera
+				AgentCameraFacts  viewport;
+				AgentCameraFacts  scene;
+				std::string       sceneCameraName;
+			};
 			struct ViewportPanesInfo
 			{
 				int              layout = 0;      //!< 0 Single/1 TwoH/2 OnePlusTwo/3 Quad
 				unsigned int     primary = 0;
 				unsigned int     sourcePane = 0;  //!< whose pixels ReadViewport returns
 				ViewportPaneInfo panes[4];
+				//! Doc 93 P6: the camera of `sourcePane`, read in the same parked window as
+				//! the frame.  Serialized for external sessions only (AgentRpc read_viewport).
+				ViewportCameraFacts camera;
 			};
+
+			//! Doc 93 P6: the camera `render` used, in the same words.  `source` is
+			//! "scene" (the document's active camera, `name`), "override" (the caller's
+			//! `camera`, with the scene camera's up and fov where it gave none), "view"
+			//! (a named view, `name`) or "auto" (isolate / zoom / target framing chosen by
+			//! RISE; no pose).
+			struct AgentRenderCameraFacts
+			{
+				std::string      source;
+				std::string      name;
+				AgentCameraFacts camera;   //!< valid unless source == "auto"
+			};
+
+			//! Doc 93 P6: read the window's viewport camera (primary pane) and describe
+			//! the camera `params` made `render` use, in one parked read.  Returns false
+			//! when there is no controller (headless) or the park was refused (`viewport`
+			//! then says why in `reason`).  `render` is filled either way, from the scene
+			//! camera if the park was refused.  Never changes the scene.
+			bool ReadCameraFacts( const AgentRenderParams& params, ViewportCameraFacts& viewport,
+			                      AgentRenderCameraFacts& render ) const;
 
 			//! Toolkit slice 1 (read_viewport): fetch the CURRENT live
 			//! interactive GUI viewport's pixels as PNG bytes -- the exact
@@ -10633,7 +10690,7 @@ namespace RISE
 			//! `needs` to every companion of the batch the chunk relies on, its own or an earlier chunk's.
 			void PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
 			                            std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
-			                            std::string& judgeText );
+			                            std::string& judgeText, std::string& operandOf, std::string& operandRoot );
 			//! The same for a patch that points a composite's operand at an object hanging under the
 			//! composite's own root: that object's name, "" when nothing has to be detached.
 			std::string OperandToDetachForPatch_( const AgentSetPatch& patch ) const;
@@ -11576,6 +11633,8 @@ namespace RISE
 				RISE::Cst::Document  orphanPreDoc;      //!< patch: the preview immediately BEFORE it
 				RISE::Cst::Document  orphanPostDoc;     //!< patch: the preview immediately AFTER it (shares NodeIds)
 				std::string          autoParentNotice;  //!< insert only
+				std::string          operandOf;         //!< insert, external: the composite already in the batch that names this object as an operand
+				std::string          operandRoot;       //!< ... and the element root this object would have hung under
 				std::string          s1Notice;
 				std::string          g2Notice;
 				std::string          attrName;          //!< patch: AttributePatchOnApply_'s name/kind
@@ -11590,6 +11649,10 @@ namespace RISE
 				std::vector<AgentPatchResult>*  patchOut = nullptr;
 				std::vector<PendingBatchEdit_>  pending;
 				bool                            flushedAny = false;
+				//! Doc 93 P6: objects left unparented because a composite in the batch names them as operands:
+				//! {result index, composite, element root}.  See ParentOrphanedOperands_.
+				struct OperandNote_ { std::size_t index; std::string composite; std::string root; };
+				std::vector<OperandNote_>       operandNotes;
 				//! The INCREMENTAL preview (review P2-E): a persistent copy of
 				//! the head as of `previewBase`, with every deferred element
 				//! applied as it was deferred; `previewText` caches its
@@ -11600,6 +11663,13 @@ namespace RISE
 				std::size_t                     previewTextFor = static_cast<std::size_t>( -1 );
 				std::string                     previewText;
 			};
+
+			//! A composite sent BEFORE its operands keeps them from hanging under the element's root while it is
+			//! in the batch.  If it is then refused they stay outside the element (place_element will not move
+			//! them), so the note on each says that and what to do, instead of claiming they are operands of a
+			//! composite that never landed.  Nothing to do for a composite that landed.
+			void ExplainOrphanedOperands_( std::vector<AgentChunkResult>& results,
+			                               const std::vector<EditBatchCollector_::OperandNote_>& notes );
 
 			//! Doc 93 P4: insert a clean-room answer.  In-app, InsertChunks: its policy scans refuse the whole
 			//! batch, and the repair retry sends it again.  A hand-off (`handoff`) refuses a banned chunk by

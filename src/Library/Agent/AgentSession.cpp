@@ -714,7 +714,20 @@ namespace RISE
 			}
 		}
 
-		AgentSkillResult AgentSession::ReadSkill( const std::string& name, const std::string& section )
+		namespace
+		{
+			//! Doc 93 P6: skills written for external harnesses only.  See
+			//! AgentSession::ReadSkill's EXTERNAL-ONLY SKILLS note.
+			const char* const kExternalOnlySkills[] = { "working-with-rise" };
+
+			bool IsExternalOnlySkill( const std::string& name )
+			{
+				for( const char* n : kExternalOnlySkills ) if( name == n ) return true;
+				return false;
+			}
+		}
+
+		AgentSkillResult AgentSession::ReadSkill( const std::string& name, const std::string& section, bool externalSurface )
 		{
 			AgentSkillResult r;
 			const std::string root = SkillsRoot();
@@ -730,6 +743,11 @@ namespace RISE
 					e.name = names[i];
 					ParseSkillHeader( text, e.title, e.hook );
 					if( e.title.empty() ) e.title = e.name;   // lenient: never a blank index row
+					if( IsExternalOnlySkill( e.name ) ) {
+						if( !externalSurface ) continue;                                   // in-app: not listed
+						r.index.insert( r.index.begin(), e );                              // external: FIRST
+						continue;
+					}
 					r.index.push_back( e );
 				}
 				// AN EMPTY INDEX IS NEVER SILENT.  A zero-skill result used
@@ -793,7 +811,8 @@ namespace RISE
 			// in ListSkillNames' regular-*.md-files index, so none reach
 			// ReadFileText.
 			const std::vector<std::string> listed = ListSkillNames( root );
-			if( std::find( listed.begin(), listed.end(), name ) == listed.end() ) {
+			if( std::find( listed.begin(), listed.end(), name ) == listed.end() ||
+			    ( !externalSurface && IsExternalOnlySkill( name ) ) ) {
 				r.ok = false;
 				r.error = "unknown skill '" + name +
 				          "' -- call read_skill with no name for the index";
@@ -13836,6 +13855,8 @@ namespace RISE
 				}
 				foldVeto( r.message, r.applied );
 				r.message += p.autoParentNotice;                                   // AutoParentNoticeFold_
+					if( !p.operandOf.empty() && ResultMutatedDocument_( r ) )          // doc 93 P6
+						batch.operandNotes.push_back( EditBatchCollector_::OperandNote_{ p.outIndex, p.operandOf, p.operandRoot } );
 				if( ResultMutatedDocument_( r ) )                                  // AttributeOnApply_
 					AttributeChunkToActiveElement_( r.name, r.kind );
 				foldNotice( r.message, p.s1Notice );                               // s1Fold
@@ -14654,12 +14675,13 @@ namespace RISE
 			std::vector<PendingBatchEdit_> companions;   // doc 93 P4: what lands only with this chunk
 			std::vector<std::string>       needs;
 			std::string                    judgeText;
+			std::string                    operandOf, operandRoot;   // doc 93 P6
 			// Doc 93 P4: an external session's root, and the detach of a composite's operands, go into
 			// the SAME commit as the object they are for (companions, CstBatchEdit).  Committed first,
 			// as below, they made the caller's own baseHeadVersion stale, outlived a refused object, and
 			// were an undo step of their own.
 			if( CompanionsActive_() && mEditBatch && mEditBatch->chunkOut && deferIndex != kNoDeferIndex && !baseOrNull )
-				PlanInsertCompanions_( chunkText, applyText, autoParentNotice, companions, needs, judgeText );
+				PlanInsertCompanions_( chunkText, applyText, autoParentNotice, companions, needs, judgeText, operandOf, operandRoot );
 			else if( InsertAutoParentActive_() )
 			{
 				RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
@@ -14834,6 +14856,8 @@ namespace RISE
 				pe.edit.needs     = needs;
 				pe.judgeText      = judgeText;
 				pe.applyText      = applyText;
+				pe.operandOf      = operandOf;
+				pe.operandRoot    = operandRoot;
 				for( std::size_t c = 0; c < companions.size(); ++c ) DeferBatchEdit_( companions[c] );
 				pe.autoParentNotice.swap( autoParentNotice );
 				pe.s1Notice.swap( s1Fold.notice );
@@ -15346,6 +15370,9 @@ namespace RISE
 				for( std::size_t i = 0; i < out.size(); ++i ) out[i] = callHead->Conflict( chunkTexts[i], true );
 				return out;
 			}
+			// Doc 93 P6: a composite that was refused leaves the objects that were waiting for it outside the
+			// element; say so, and what to do (before this the note claimed they were its operands).
+			if( mExternalHarness && !batch.operandNotes.empty() ) ExplainOrphanedOperands_( out, batch.operandNotes );
 			for( std::size_t i = 0; i < out.size(); ++i )
 			{
 				AgentChunkResult& e = out[i];
@@ -23923,9 +23950,18 @@ namespace RISE
 			return false;
 		}
 
+		namespace
+		{
+			//! The note an object carries when a composite already in the batch names it as an operand.
+			std::string OperandOfNotice_( const std::string& composite )
+			{
+				return " It is an operand of `" + composite + "`, so it was not parented to the element's root object.";
+			}
+		}
+
 		void AgentSession::PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
 		                                          std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
-		                                          std::string& judgeText )
+		                                          std::string& judgeText, std::string& operandOf, std::string& operandRoot )
 		{
 			RISE::Cst::Document cdoc = RISE::Cst::ParseToCst( chunkText );
 			RISE::Cst::NodeId  chunkId = 0;
@@ -23938,12 +23974,24 @@ namespace RISE
 			if( !chunk ) return;
 			const std::string name   = ChunkParamString_( chunk, "name" );
 			const std::string parent = ChunkParamString_( chunk, "parent" );
-			const AgentDocumentSnapshot snap = ReadDocumentSnapshot();   // the batch's preview: earlier chunks and companions are in it
-			const RISE::Cst::Document   head = RISE::Cst::ParseToCst( snap.document );
+			// Doc 93 P6: the head is read and parsed only for a chunk that can have something to plan from it: a
+			// composite (its operands) or an object that would hang under the element's root.  A painter, a
+			// material or a geometry cannot, and parsing the whole document for each of sixty of them in a
+			// six-thousand-chunk scene was most of what a plan cost.
+			std::string parentTo;   // what to write as `parent`
+			InsertWouldAutoParent_( chunk->role, name, parent, &parentTo );
+			const bool needHead = !parentTo.empty() || chunk->role == "csg_object";
+			AgentDocumentSnapshot snap;
+			RISE::Cst::Document   head;
+			if( needHead ) {
+				snap = ReadDocumentSnapshot();   // the batch's preview: earlier chunks and companions are in it
+				head = RISE::Cst::ParseToCst( snap.document );
+			}
 
 			// A composite's operands may not have a parent: they let go of theirs, and the composite -- unless it
 			// names a parent itself -- takes their place under it, so what they show stays where it was.
-			const std::vector<std::string> operands = PlanElementRootOperandDetach_( snap.document, chunkText );
+			const std::vector<std::string> operands = needHead ? PlanElementRootOperandDetach_( snap.document, chunkText )
+			                                                   : std::vector<std::string>();
 			std::string from;
 			bool        oneRoot = true;
 			for( std::size_t d = 0; d < operands.size(); ++d ) {
@@ -23952,13 +24000,13 @@ namespace RISE
 				from = r;
 			}
 
-			std::string parentTo;   // what to write as `parent`
-			InsertWouldAutoParent_( chunk->role, name, parent, &parentTo );
 			if( !parentTo.empty() ) {
 				const std::string composite = CompositeUsing_( head, name );
 				if( !composite.empty() ) {   // sent before its operands: hanging this one under the root would break it
+					operandOf   = composite;
+					operandRoot = parentTo;
 					parentTo.clear();
-					notice += " It is an operand of `" + composite + "`, so it was not parented to the element's root object.";
+					notice += OperandOfNotice_( composite );
 				}
 			}
 			if( parent.empty() && !name.empty() && oneRoot && !from.empty() ) parentTo = from;
@@ -24019,6 +24067,33 @@ namespace RISE
 			};
 			for( std::size_t i = 0; i < mEditBatch->pending.size(); ++i ) declare( mEditBatch->pending[i] );
 			for( std::size_t i = 0; i < companions.size(); ++i ) declare( companions[i] );
+		}
+
+		void AgentSession::ExplainOrphanedOperands_( std::vector<AgentChunkResult>& results,
+		                                             const std::vector<EditBatchCollector_::OperandNote_>& notes )
+		{
+			for( std::size_t n = 0; n < notes.size(); ++n ) {
+				const EditBatchCollector_::OperandNote_& note = notes[n];
+				if( note.index >= results.size() ) continue;
+				// Refused only if the composite is in THIS call's results and did not land; one from an
+				// earlier call, or one that landed, is a real operand relationship and stays as it is.
+				bool refused = false;
+				for( std::size_t j = 0; j < results.size(); ++j )
+					if( results[j].name == note.composite && !ResultMutatedDocument_( results[j] ) ) refused = true;
+				if( !refused ) continue;
+				// Parenting it now would need the root declared BEFORE it, which a document cannot be
+				// rewritten to do.  What does work is the composite again: an object inserted into the
+				// element is parented to its root, and its operands (which hang under nothing) go with it.
+				AgentChunkResult& e = results[note.index];
+				const std::string root = note.root.empty() ? std::string( "the element's root object" ) : "`" + note.root + "`";
+				const std::string now = " It was to be an operand of `" + note.composite + "`, which was refused, so it hangs under no root object yet"
+					" and place_element will not move it. Send a corrected `" + note.composite + "` again: as an object of the element it is parented to " +
+					root + ", and its operands go with it. Or remove_chunk this one and insert it again to parent it to " + root + " by itself.";
+				const std::string was = OperandOfNotice_( note.composite );
+				const std::size_t at = e.message.find( was );
+				if( at != std::string::npos ) e.message.replace( at, was.size(), now );
+				else e.message += now;
+			}
 		}
 
 		AgentSession::PendingBatchEdit_ AgentSession::DetachCompanion_( const std::string& operand, const std::string& kind )
@@ -41210,6 +41285,106 @@ namespace RISE
 		// would only invite drift.  The ViewportPaneInfo / ViewportPanesInfo wire
 		// structs live on -- ReadViewport fills them.
 
+		namespace
+		{
+			//! Doc 93 P6: a CameraSnapshot in the words an external harness uses.
+			void CameraFactsFromSnapshot( const CameraSnapshot& snap, AgentSession::AgentCameraFacts& out )
+			{
+				out = AgentSession::AgentCameraFacts();
+				switch( snap.type ) {
+					case CameraSnapshot::Pinhole:      out.kind = "pinhole";      break;
+					case CameraSnapshot::ThinLens:     out.kind = "thin_lens";    break;
+					case CameraSnapshot::Fisheye:      out.kind = "fisheye";      break;
+					case CameraSnapshot::Orthographic: out.kind = "orthographic"; break;
+					default:                           out.kind = "unknown";      break;
+				}
+				for( int i = 0; i < 3; ++i ) {
+					out.location[i] = snap.location[i];
+					out.lookat[i]   = snap.lookat[i];
+					out.up[i]       = snap.up[i];
+				}
+				out.hasFov = ( snap.type == CameraSnapshot::Pinhole );
+				out.fov    = out.hasFov ? snap.fov * ( 180.0 / 3.14159265358979323846 ) : 0.0;   // the snapshot keeps radians
+				out.valid  = true;
+			}
+
+			void CameraFactsFromController( const SceneEditController::ViewportCameraSnapshot& snap, unsigned int pane,
+			                                AgentSession::ViewportCameraFacts& out )
+			{
+				out.pane    = pane;
+				out.freeFly = snap.freeFly;
+				out.sceneCameraName = snap.sceneCameraName;
+				if( snap.haveViewport ) CameraFactsFromSnapshot( snap.viewport, out.viewport );
+				if( snap.haveScene )    CameraFactsFromSnapshot( snap.scene, out.scene );
+				out.available = out.viewport.valid;
+				if( !out.available ) out.reason = "no_camera";
+			}
+
+			bool ParseThreeNumbers( const std::string& text, double out[3] )
+			{
+				return std::sscanf( text.c_str(), "%lf %lf %lf", &out[0], &out[1], &out[2] ) == 3;
+			}
+		}
+
+		bool AgentSession::ReadCameraFacts( const AgentRenderParams& params, ViewportCameraFacts& viewport,
+		                                    AgentRenderCameraFacts& render ) const
+		{
+			viewport = ViewportCameraFacts();
+			render   = AgentRenderCameraFacts();
+			if( !mController ) {
+				viewport.reason = "no_controller";
+				return false;
+			}
+			// The pose of a named view comes from the controller's own store (a leaf lock),
+			// so it is read outside the park, as the render itself reads it.
+			CameraSnapshot viewPose;
+			bool haveViewPose = false;
+			if( !params.view.empty() )
+				haveViewPose = mController->FindNamedViewPose( String( params.view.c_str() ), viewPose );
+
+			SceneEditController::ViewportCameraSnapshot snap;
+			bool read = false;
+			unsigned int primary = 0;
+			SceneEditController::RenderRefusal refusal = SceneEditController::RenderRefusal::None;
+			const bool parked = mController->RunPreviewRenderParked( [&]() {
+				SceneEditController::PaneSetSnapshot panes;
+				mController->SnapshotPaneSetForParkedRead( panes );
+				primary = panes.primary;
+				mController->SnapshotViewportCameraForParkedRead( primary, snap );
+				read = true;
+			}, SceneEditController::RenderClass::AgentPreview, String(), /*outJobId=*/nullptr, &refusal );
+			if( !parked || !read ) {
+				viewport.reason = ( refusal == SceneEditController::RenderRefusal::CoordinatedRenderBusy ||
+				                    refusal == SceneEditController::RenderRefusal::PinnedRenderBusy )
+					? "render_in_progress" : "editor_busy";
+				return false;
+			}
+			CameraFactsFromController( snap, primary, viewport );
+
+			// The camera the render used.
+			if( !params.isolate.empty() || !params.zoom.empty() || !params.target.empty() ) {
+				render.source = "auto";
+			} else if( !params.view.empty() ) {
+				render.source = "view";
+				render.name   = params.view;
+				if( haveViewPose ) CameraFactsFromSnapshot( viewPose, render.camera );
+			} else {
+				const AgentCameraOverride& c = params.camera;
+				const bool overridden = c.hasLocation || c.hasLookAt || c.hasUp || c.hasFov;
+				render.source = overridden ? "override" : "scene";
+				if( !overridden ) render.name = viewport.sceneCameraName;
+				render.camera = viewport.scene;   // the base: the scene camera's own optics
+				if( overridden && render.camera.valid ) {
+					double v[3];
+					if( c.hasLocation && ParseThreeNumbers( c.location, v ) ) for( int i = 0; i < 3; ++i ) render.camera.location[i] = v[i];
+					if( c.hasLookAt   && ParseThreeNumbers( c.lookAt, v ) )   for( int i = 0; i < 3; ++i ) render.camera.lookat[i]   = v[i];
+					if( c.hasUp       && ParseThreeNumbers( c.up, v ) )       for( int i = 0; i < 3; ++i ) render.camera.up[i]       = v[i];
+					if( c.hasFov && render.camera.hasFov ) render.camera.fov = std::atof( c.fov.c_str() );
+				}
+			}
+			return true;
+		}
+
 		std::vector<unsigned char> AgentSession::ReadViewport(
 			unsigned int maxEdge, unsigned int& outWidth, unsigned int& outHeight,
 			bool& outAvailable, std::string& outReason,
@@ -41246,6 +41421,8 @@ namespace RISE
 			bool fireOutputRejected = false;
 			SceneEditController::PaneSetSnapshot paneSnap;   // user-review P1-3
 			bool haveSnap = false;
+			SceneEditController::ViewportCameraSnapshot camSnap;   // doc 93 P6
+			bool haveCamSnap = false;
 			// Fix-round-8 P1 (sibling site): this call used to take the
 			// one-arg overload and hard-code `editor_transaction_in_progress`
 			// as the reason for EVERY refusal -- the same
@@ -41277,6 +41454,10 @@ namespace RISE
 				// mMutex is already held across this closure.
 				mController->SnapshotPaneSetForParkedRead( paneSnap );
 				haveSnap = true;
+				// Doc 93 P6: the camera of the pane the frame came from, same window.
+				mController->SnapshotViewportCameraForParkedRead(
+					copiedFrame ? outSourcePane : paneSnap.primary, camSnap );
+				haveCamSnap = true;
 				if( copiedFrame ) {
 					ResolveBeautyDisplayTransform_( vExposureEV, vDisplayTransform, vColorSpace );
 				}
@@ -41362,6 +41543,8 @@ namespace RISE
 						? paneSnap.panes[i].namedView.c_str() : "";
 				}
 			}
+			if( haveCamSnap )
+				CameraFactsFromController( camSnap, copiedFrame ? outSourcePane : paneSnap.primary, outPaneSet.camera );
 			if( !copiedFrame ) {
 				outReason = "no_frame_yet";
 				return std::vector<unsigned char>();

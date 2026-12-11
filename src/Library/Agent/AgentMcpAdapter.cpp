@@ -15,7 +15,10 @@
 #include "../RISE_API.h"
 
 #include <cstdio>
+#include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -3446,6 +3449,121 @@ namespace RISE
 				return out;
 			}
 
+			//------------------------------------------------------------------
+			// Doc 93 P6: strict arguments for external sessions.
+			//
+			// A live test called validate{"document": ...} (the real name is
+			// `text`); the dispatcher ignored the unknown argument and validated
+			// the OPEN scene instead, a confident answer to a question nobody
+			// asked.  An external class now refuses an unknown argument with
+			// -32602 before anything runs.  The valid names are read from the
+			// very schema tools/list serves for the same class and autonomy
+			// (CompactTool), so the two cannot drift apart.
+			//------------------------------------------------------------------
+
+			std::size_t EditDistance( const std::string& a, const std::string& b )
+			{
+				std::vector<std::size_t> prev( b.size() + 1 ), cur( b.size() + 1 );
+				for( std::size_t j = 0; j <= b.size(); ++j ) prev[j] = j;
+				for( std::size_t i = 1; i <= a.size(); ++i ) {
+					cur[0] = i;
+					for( std::size_t j = 1; j <= b.size(); ++j ) {
+						const std::size_t sub = prev[j - 1] + ( a[i - 1] == b[j - 1] ? 0 : 1 );
+						cur[j] = std::min( std::min( prev[j] + 1, cur[j - 1] + 1 ), sub );
+					}
+					prev.swap( cur );
+				}
+				return prev[b.size()];
+			}
+
+			//! The inputSchema tools/list serves for `tool` in this class and
+			//! autonomy (null JSON when the tool is not listed).  Built once per
+			//! (class, autonomy, tool); the build is the same code tools/list runs.
+			JsonValue ListedInputSchema( const std::string& tool, McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				static std::mutex mu;
+				static std::map<std::string, JsonValue> cache;
+				static std::map<int, JsonValue> fullByAutonomy;
+				const std::string key = std::to_string( static_cast<int>( cls ) ) + "/" +
+				                        std::to_string( static_cast<int>( autonomy ) ) + "/" + tool;
+				std::lock_guard<std::mutex> lock( mu );
+				const auto hit = cache.find( key );
+				if( hit != cache.end() ) return hit->second;
+				auto fit = fullByAutonomy.find( static_cast<int>( autonomy ) );
+				if( fit == fullByAutonomy.end() )
+					fit = fullByAutonomy.insert( std::make_pair( static_cast<int>( autonomy ), BuildToolsListFull( autonomy ) ) ).first;
+				JsonValue schema;   // null
+				const JsonValue& full = fit->second;
+				for( std::size_t i = 0; i < full.size(); ++i )
+					if( full.at( i ).get( "name" ).asString() == tool ) {
+						schema = CompactTool( full.at( i ), cls, autonomy ).get( "inputSchema" );
+						break;
+					}
+				cache[key] = schema;
+				return schema;
+			}
+
+			//! Walk `value` against `schema`; on the first object with a key the
+			//! schema does not declare, fill the refusal text.  Nested objects are
+			//! checked where the schema spells their members (an object schema with
+			//! no `properties`, e.g. baseHeadVersion, is opaque and passes).
+			bool FindUnknownArgument( const JsonValue& value, const JsonValue& schema, const std::string& path,
+			                          bool topLevel, std::string& outWhat, std::string& outClosest,
+			                          std::string& outValid )
+			{
+				if( value.isArray() ) {
+					const JsonValue* items = schema.find( "items" );
+					if( !items || !items->isObject() ) return false;
+					for( std::size_t i = 0; i < value.size(); ++i )
+						if( FindUnknownArgument( value.at( i ), *items, path + "[" + std::to_string( i ) + "]",
+						                         false, outWhat, outClosest, outValid ) ) return true;
+					return false;
+				}
+				if( !value.isObject() ) return false;
+				const JsonValue* props = schema.find( "properties" );
+				const bool declared = props && props->isObject() && !props->members().empty();
+				if( !declared && !topLevel ) return false;   // opaque nested object
+				std::vector<std::string> names;
+				if( declared ) for( const auto& p : props->members() ) names.push_back( p.first );
+				for( const auto& m : value.members() ) {
+					if( topLevel && m.first == "_meta" ) continue;   // MCP's own envelope key, never an argument of ours
+					bool known = false;
+					for( const std::string& n : names ) if( n == m.first ) { known = true; break; }
+					if( !known ) {
+						outWhat = path.empty() ? m.first : path + "." + m.first;
+						outClosest.clear();
+						std::size_t best = ~static_cast<std::size_t>( 0 );
+						for( const std::string& n : names ) {
+							const std::size_t d = EditDistance( m.first, n );
+							if( d < best ) { best = d; outClosest = n; }
+						}
+						outValid.clear();
+						for( const std::string& n : names ) outValid += ( outValid.empty() ? "" : ", " ) + n;
+						return true;
+					}
+					const JsonValue* child = props ? props->find( m.first ) : nullptr;
+					if( child && FindUnknownArgument( m.second, *child,
+					                                  path.empty() ? m.first : path + "." + m.first,
+					                                  false, outWhat, outClosest, outValid ) ) return true;
+				}
+				return false;
+			}
+
+			//! Empty when `arguments` are all declared; otherwise the -32602 text.
+			std::string UnknownArgumentMessage( const std::string& tool, const JsonValue& arguments,
+			                                    McpSessionClass cls, AgentAutonomy autonomy )
+			{
+				const JsonValue schema = ListedInputSchema( tool, cls, autonomy );
+				if( !schema.isObject() ) return std::string();
+				std::string what, closest, valid;
+				if( !FindUnknownArgument( arguments, schema, std::string(), true, what, closest, valid ) ) return std::string();
+				std::string msg = "Invalid params: unknown argument '" + what + "' for " + tool + ". ";
+				if( valid.empty() ) msg += tool + " takes no arguments here.";
+				else msg += "Closest valid name: '" + closest + "'. Valid names: " + valid + ".";
+				msg += " Nothing was run.";
+				return msg;
+			}
+
 			//! Build the internal AgentRpc JSON-RPC request line for a
 			//! `tools/call {name,arguments}` -- reusing the wrapped
 			//! dispatcher's OWN method names and param shapes verbatim (this
@@ -3641,11 +3759,14 @@ namespace RISE
 			{
 				// Doc 93 P4: a session that commits is offered the plan and the five
 				// clean-room passes; the other two postures have neither.
+				// Doc 93 P6: the external working guide leads every reading list.
+				const std::string guide = cls == McpSessionClass::InProcess ? std::string()
+					: "read_skill{name:\"working-with-rise\"} first (how to work here), then ";
 				if( posture == EditPosture::Commit ) {
 					std::string c =
 						"Build this RISE scene: " + description + "\n\n"
 						"Recommended route. Nothing enforces it: ordinary edits work at any point.\n"
-						"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+						"1. Read first: " + guide + "read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
 						"modeling-workflow-and-geometry, lighting-recipes), then read_document.\n"
 						"2. Plan: split the scene into a handful of ELEMENTS (a hero object, its props) and declare them with "
 						"file_build_plan. RISE then records each chunk against the active element and gives every element one root object.\n"
@@ -3669,7 +3790,7 @@ namespace RISE
 				std::string t =
 					"Build this RISE scene: " + description + "\n\n"
 					"Method (clean-room construction):\n"
-					"1. Read first: read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
+					"1. Read first: " + guide + "read_skill (index), then the skills that fit (scene-skeleton-and-conventions, "
 					"modeling-workflow-and-geometry, lighting-recipes). read_document, then read_schema for the chunk kinds you will use.\n"
 					"2. Split the scene into a handful of ELEMENTS (a hero object, its props). "
 					"Author each element AS IF IT STOOD ALONE, in a local frame: origin at its base-centre (lowest point at y = 0, "
@@ -3895,6 +4016,8 @@ namespace RISE
 				// Doc 93 P2: an external session never has the host's text completer,
 				// so the clean-room verbs hand their completions to the harness.
 				mDispatcher->SetCompletionHandoff( true );
+				// Doc 93 P6: the external working guide (read_skill, first), the camera facts.
+				mDispatcher->SetExternalSurface( true );
 			}
 			switch( sessionClass ) {
 				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
@@ -3909,16 +4032,25 @@ namespace RISE
 			return IsSupportedProtocolVersion( v );
 		}
 
+		namespace
+		{
+			//! Doc 93 P6: the one line of `initialize` instructions that points at the
+			//! external working guide (skills/agent/working-with-rise.md).
+			const char* const kWorkingGuideLine =
+				"FIRST read_skill{name:\"working-with-rise\"} (co-editing, edit verbs, what to verify, "
+				"build cadence).\n";
+		}
+
 		std::string AgentMcpAdapter::InstructionsFor( McpSessionClass cls )
 		{
 			std::string t =
 				"RISE is a physically based renderer; this server edits a .RISEscene document "
 				"through typed verbs and renders previews.\n"
 				"Edit loop: read_document (note headVersion) -> insert_chunks or propose_patch with "
-				"baseHeadVersion (a stale one returns a conflict; re-read and retry) -> "
-				"render{imageMaxEdge:256} to look at the result. read_schema lists chunk kinds and "
-				"parameters. Pull guidance with read_skill (skills are not preloaded; read the "
-				"relevant one before building).\n";
+				"baseHeadVersion (stale = conflict; re-read, retry) -> render{imageMaxEdge:256}. "
+				"read_schema lists chunk kinds. Skills (read_skill) are not preloaded; read the relevant one first.\n";
+			if( cls != McpSessionClass::InProcess )   // doc 93 P6: the external working guide
+				t.insert( t.find( '\n' ) + 1, kWorkingGuideLine );
 			switch( cls ) {
 				case McpSessionClass::GuiReview:
 					t += "Posture: REVIEW. Edits are staged as proposals that the user approves in the "
@@ -3926,17 +4058,17 @@ namespace RISE
 					break;
 				case McpSessionClass::GuiFull:
 					t += "Posture: FULL CONTROL. Edits commit immediately and appear live in the user's "
-					     "window. Each committed edit is one step on the window's undo stack, labelled with "
+					     "window. Each committed edit is one undo step in the window, labelled with "
 					     "your client name, so the user can undo it. revert_to_revision backs out. save_scene "
 					     "saves the window's scene; its copyTo writes a copy and leaves the window as it is. "
 					     "The user can revoke access at any time.\n";
 					break;
 				case McpSessionClass::Headless:
-					t += "Posture: headless, in-memory document of the scene given at launch; save_scene "
-					     "writes it (copyTo: a new file under the project root), new_scene starts another. By "
-					     "autonomy: read refuses edits; propose refuses them headless (no review queue); "
-					     "commit applies them (`rise mcp --scene` commits unless --read-only; "
-					     "--agent-stdio --mcp defaults to read). revert_to_revision backs out.\n";
+					t += "Posture: headless, in-memory document; save_scene writes it (copyTo: a new file "
+					     "under the project root), new_scene starts another. Autonomy read refuses edits; "
+					     "propose refuses them headless (no review queue); commit applies them (`rise mcp "
+					     "--scene` commits unless --read-only; --agent-stdio --mcp defaults to read). "
+					     "revert_to_revision backs out.\n";
 					break;
 				case McpSessionClass::InProcess:
 					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
@@ -3956,6 +4088,7 @@ namespace RISE
 			// The InProcess text is posture-neutral; swap its posture line for
 			// one that says who decides (the window, once it is reachable).
 			std::string t = InstructionsFor( McpSessionClass::InProcess );
+			t.insert( t.find( '\n' ) + 1, kWorkingGuideLine );   // doc 93 P6: the window will be an external session
 			const std::string neutral = "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
 			const std::size_t at = t.find( neutral );
 			if( at != std::string::npos ) {
@@ -4147,7 +4280,7 @@ namespace RISE
 				//----------------------------------------------------------
 				if( m == "resources/list" ) {
 					JsonValue arr = JsonValue::MakeArray();
-					const AgentSkillResult idx = AgentSession::ReadSkill();
+					const AgentSkillResult idx = AgentSession::ReadSkill( std::string(), std::string(), mSessionClass != McpSessionClass::InProcess );
 					for( const AgentSkillEntry& e : idx.index )
 						arr.push_back( MakeResourceEntry( "rise://skills/" + e.name, e.name, e.title, e.hook, "text/markdown" ) );
 					for( const std::string& v : AgentSession::ListToolGuides() ) {
@@ -4371,6 +4504,14 @@ namespace RISE
 						if( a->isObject() ) arguments = *a;
 						else if( !a->isNull() )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'arguments' must be an object" );
+					}
+
+					// Doc 93 P6: an external session may not pass an argument the
+					// tool's listed schema does not declare (it used to be ignored,
+					// so a misspelt name ran the verb on other input).
+					if( mSessionClass != McpSessionClass::InProcess ) {
+						const std::string unknown = UnknownArgumentMessage( toolName, arguments, mSessionClass, mAutonomy );
+						if( !unknown.empty() ) return MakeError( idValue, kInvalidParams, unknown );
 					}
 
 					// Dispatch through the WRAPPED AgentRpcDispatcher --

@@ -15150,6 +15150,27 @@ void SceneEditController::SnapshotPaneSetForParkedRead( PaneSetSnapshot& out ) c
 	}
 }
 
+// Doc 93 P6: the camera a pane shows, read the way SnapshotPaneSetForParkedRead reads
+// the pane set -- directly, the caller holding mMutex with the render parked, so the
+// pose is the one the frame copied in the same closure was drawn from.
+void SceneEditController::SnapshotViewportCameraForParkedRead( unsigned int pane, ViewportCameraSnapshot& out ) const
+{
+	out = ViewportCameraSnapshot();
+	if( pane >= kViewportPaneCount ) pane = mPrimaryPane;
+	const IScene* scene = mJob.GetScene();
+	if( !scene ) return;
+	const ICamera* sceneCam = scene->GetCamera();
+	if( sceneCam ) {
+		out.haveScene = CameraIntrospection::CaptureCameraSnapshot( *sceneCam, out.scene );
+		out.sceneCameraName = mJob.GetActiveCameraName();
+	}
+	const ICamera* cam = PaneEffectiveCameraLocked_( pane, scene );
+	if( cam ) {
+		out.haveViewport = CameraIntrospection::CaptureCameraSnapshot( *cam, out.viewport );
+		out.freeFly = ( cam != sceneCam );
+	}
+}
+
 bool SceneEditController::SetPrimaryPane( unsigned int pane )
 {
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );

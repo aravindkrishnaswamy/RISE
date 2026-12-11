@@ -786,7 +786,9 @@ static void TestThroughAdapter()
 		a.SetWaitCapMs( 25000 );
 		RenderJobInfo j;
 		RenderJobManager::Instance().Job( id, j );
-		const JsonValue c = TextResult( Call( a, "render_job_cancel", w ) );
+		JsonValue wc = Obj();   // render_job_cancel takes only the id (an external session refuses `timeoutMs`, doc 93 P6)
+		wc.set( "jobId", JsonValue::MakeString( id ) );
+		const JsonValue c = TextResult( Call( a, "render_job_cancel", wc ) );
 		Check( c.get( "cancelled" ).asBool(), "render_job_cancel accepts it" );
 		JsonValue w2 = Obj();
 		w2.set( "jobId", JsonValue::MakeString( id ) );

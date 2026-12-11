@@ -1853,6 +1853,23 @@ namespace RISE
 		//! Capture pane set into `out`. REQUIRES non-recursive `mMutex` already held (parked read).
 		void SnapshotPaneSetForParkedRead( PaneSetSnapshot& out ) const;
 
+		//! Doc 93 P6 (viewport parity): the camera pose a pane shows, beside the scene's
+		//! own active camera, so an external harness can tell whether the user is looking
+		//! at the view it rendered.  Value-typed; filled by SnapshotViewportCameraForParkedRead.
+		struct ViewportCameraSnapshot
+		{
+			bool           haveViewport = false;   //!< `viewport` holds the pane's effective camera
+			bool           freeFly      = false;   //!< the pane shows a free-fly pose, not the scene camera
+			CameraSnapshot viewport {};
+			bool           haveScene    = false;   //!< `scene` holds the scene's active camera
+			CameraSnapshot scene {};
+			std::string    sceneCameraName;        //!< the active camera's registered name ("" when unnamed)
+		};
+
+		//! Capture the camera of `pane` (>= kViewportPaneCount: the primary pane) into `out`.
+		//! REQUIRES the render parked with `mMutex` held, as SnapshotPaneSetForParkedRead does.
+		void SnapshotViewportCameraForParkedRead( unsigned int pane, ViewportCameraSnapshot& out ) const;
+
 		//! Panes a layout makes visible: Single=1, TwoH=2, OnePlusTwo=3, Quad=4.
 		static unsigned int PaneCountForLayout( ViewportLayout layout );
 

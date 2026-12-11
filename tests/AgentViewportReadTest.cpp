@@ -51,6 +51,7 @@
 #include "../src/Library/Interfaces/IScenePriv.h"
 #include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
+#include "../src/Library/SceneEditor/CameraIntrospection.h"
 #include "../src/Library/Utilities/Color/Color_Template.h"   // RISEColor
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Interfaces/IMemoryBuffer.h"
@@ -59,6 +60,7 @@
 #include "../src/Library/Utilities/MemoryBuffer.h"
 
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <map>
 #include <thread>
@@ -454,6 +456,76 @@ static void RunPositiveAndIsolation()
 				    && panes.at( 1 ).get( "namedView" ).asString() == "cam",
 					"MONEY ASSERTION T2/T4: read_viewport serializes LastRender "
 					"orthogonally to kind 3 and the exact named scene-camera reference" );
+			}
+
+			// Doc 93 P6 (viewport parity): the in-app result is byte-for-byte what it was; an
+			// external session's carries the camera the pane shows, read in the frame's window.
+			{
+				const auto near3 = []( const JsonValue& a, double x, double y, double z ) {
+					return a.isArray() && a.size() == 3 && std::fabs( a.at( 0 ).asNumber() - x ) < 1e-9 &&
+					       std::fabs( a.at( 1 ).asNumber() - y ) < 1e-9 && std::fabs( a.at( 2 ).asNumber() - z ) < 1e-9;
+				};
+				JsonValue env = ParseResponse( rpc.HandleLine( Req( 90, "read_viewport", JsonValue::MakeObject() ) ), 90 );
+				Check( !env.get( "result" ).has( "viewportCamera" ), "P6: an in-app read_viewport has no viewportCamera (result unchanged)" );
+				rpc.SetExternalSurface( true );
+				env = ParseResponse( rpc.HandleLine( Req( 91, "read_viewport", JsonValue::MakeObject() ) ), 91 );
+				const JsonValue& vc = env.get( "result" ).get( "viewportCamera" );
+				Check( vc.get( "available" ).asBool() && vc.get( "source" ).asString() == "scene_camera" && vc.get( "name" ).asString() == "cam" &&
+				       vc.get( "kind" ).asString() == "pinhole" && std::fabs( vc.get( "fov" ).asNumber() - 40.0 ) < 1e-9 &&
+				       near3( vc.get( "location" ), 0, 0, 3.5 ) && near3( vc.get( "lookat" ), 0, 0, 0 ) && near3( vc.get( "up" ), 0, 1, 0 ),
+				       "P6: an external read_viewport carries the scene camera the pane shows (location, lookat, up, fov, name): " + JsonSerialize( vc ) );
+
+				// render: the camera it used, the viewport's, and whether they agree.
+				JsonValue rp = JsonValue::MakeObject();
+				rp.set( "width", JsonValue::MakeNumber( 16 ) );
+				rp.set( "height", JsonValue::MakeNumber( 12 ) );
+				rp.set( "samples", JsonValue::MakeNumber( 1 ) );
+				rpc.SetExternalSurface( false );
+				env = ParseResponse( rpc.HandleLine( Req( 92, "render", rp ) ), 92 );
+				Check( env.has( "result" ) && !env.get( "result" ).has( "renderCamera" ) && !env.get( "result" ).has( "viewportCamera" ),
+				       "P6: an in-app render has neither renderCamera nor viewportCamera (result unchanged)" );
+				rpc.SetExternalSurface( true );
+				env = ParseResponse( rpc.HandleLine( Req( 93, "render", rp ) ), 93 );
+				const JsonValue& rr = env.get( "result" );
+				Check( rr.get( "renderCamera" ).get( "source" ).asString() == "scene" && rr.get( "renderCamera" ).get( "name" ).asString() == "cam" &&
+				       near3( rr.get( "renderCamera" ).get( "location" ), 0, 0, 3.5 ) &&
+				       rr.get( "viewportCamera" ).get( "source" ).asString() == "scene_camera" && rr.get( "sameView" ).asBool() == true,
+				       "P6: a render of the scene camera reports renderCamera, viewportCamera and sameView:true" );
+
+				JsonValue ro = rp;
+				JsonValue cam = JsonValue::MakeObject();
+				cam.set( "location", JsonValue::MakeString( "2 1 3" ) );
+				cam.set( "lookat", JsonValue::MakeString( "0 0 0" ) );
+				cam.set( "fov", JsonValue::MakeNumber( 55 ) );
+				ro.set( "camera", cam );
+				env = ParseResponse( rpc.HandleLine( Req( 94, "render", ro ) ), 94 );
+				const JsonValue& rc = env.get( "result" ).get( "renderCamera" );
+				Check( rc.get( "source" ).asString() == "override" && near3( rc.get( "location" ), 2, 1, 3 ) && near3( rc.get( "lookat" ), 0, 0, 0 ) &&
+				       near3( rc.get( "up" ), 0, 1, 0 ) && std::fabs( rc.get( "fov" ).asNumber() - 55.0 ) < 1e-9 &&
+				       env.get( "result" ).get( "sameView" ).asBool() == false &&
+				       near3( env.get( "result" ).get( "viewportCamera" ).get( "location" ), 0, 0, 3.5 ),
+				       "P6: a render with a camera override reports it (up from the scene), the unchanged viewport camera, sameView:false" );
+
+				// A free-fly pose is what the user is looking at, whatever the scene camera says.
+				CameraSnapshot pose;
+				Check( controller.EnterFreeFlyFromActiveCamera(), "P6: the pane enters free-fly" );
+				if( controller.ForTest_WaitForRenders( 1, 5000 ) ) {}
+				if( const IScene* sc = pJob->GetScene() ) {
+					if( const ICamera* ac = sc->GetCamera() ) CameraIntrospection::CaptureCameraSnapshot( *ac, pose );
+				}
+				pose.location[0] = 1.0; pose.location[1] = 0.5; pose.location[2] = 2.5;
+				Check( controller.SetViewportPose( pose ), "P6: a free-fly pose is set" );
+				controller.ForTest_WaitForRenders( 2, 5000 );
+				env = ParseResponse( rpc.HandleLine( Req( 95, "read_viewport", JsonValue::MakeObject() ) ), 95 );
+				const JsonValue& fv = env.get( "result" ).get( "viewportCamera" );
+				Check( fv.get( "source" ).asString() == "free_fly" && !fv.has( "name" ) && near3( fv.get( "location" ), 1.0, 0.5, 2.5 ),
+				       "P6: a free-fly viewport is reported as free_fly with its own pose" );
+				env = ParseResponse( rpc.HandleLine( Req( 96, "render", rp ) ), 96 );
+				Check( env.get( "result" ).get( "renderCamera" ).get( "source" ).asString() == "scene" &&
+				       env.get( "result" ).get( "sameView" ).asBool() == false,
+				       "P6: with the user in free-fly, a scene-camera render says sameView:false" );
+				controller.ExitFreeFly();
+				rpc.SetExternalSurface( false );
 			}
 
 			// Downscaled read_viewport (maxEdge = 16 -> dims <= 16).

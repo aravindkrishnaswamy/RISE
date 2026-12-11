@@ -1388,6 +1388,73 @@ namespace RISE
 				return result;
 			}
 
+			//! Doc 93 P6: one camera's pose as an external harness reads it.
+			JsonValue CameraFactsJson( const AgentSession::AgentCameraFacts& c )
+			{
+				JsonValue o = JsonValue::MakeObject();
+				o.set( "kind", JsonValue::MakeString( c.kind ) );
+				const auto vec = [&]( const double v[3] ) {
+					JsonValue a = JsonValue::MakeArray();
+					for( int i = 0; i < 3; ++i ) a.push_back( JsonValue::MakeNumber( v[i] ) );
+					return a;
+				};
+				o.set( "location", vec( c.location ) );
+				o.set( "lookat",   vec( c.lookat ) );
+				o.set( "up",       vec( c.up ) );
+				if( c.hasFov ) o.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				return o;
+			}
+
+			//! The window's viewport camera: the pose, whether it is the scene camera or
+			//! a free-fly pose, and which pane.  Not available: why.
+			JsonValue ViewportCameraJson( const AgentSession::ViewportCameraFacts& v )
+			{
+				if( !v.available ) {
+					JsonValue o = JsonValue::MakeObject();
+					o.set( "available", JsonValue::MakeBool( false ) );
+					o.set( "reason", JsonValue::MakeString( v.reason ) );
+					return o;
+				}
+				JsonValue o = CameraFactsJson( v.viewport );
+				o.set( "available", JsonValue::MakeBool( true ) );
+				o.set( "source", JsonValue::MakeString( v.freeFly ? "free_fly" : "scene_camera" ) );
+				if( !v.freeFly && !v.sceneCameraName.empty() ) o.set( "name", JsonValue::MakeString( v.sceneCameraName ) );
+				o.set( "pane", JsonValue::MakeNumber( static_cast<double>( v.pane ) ) );
+				return o;
+			}
+
+			bool SameCameraPose( const AgentSession::AgentCameraFacts& a, const AgentSession::AgentCameraFacts& b )
+			{
+				if( !a.valid || !b.valid ) return false;
+				const auto close = []( const double* x, const double* y ) {
+					for( int i = 0; i < 3; ++i ) if( std::fabs( x[i] - y[i] ) > 1e-6 * ( 1.0 + std::fabs( x[i] ) ) ) return false;
+					return true;
+				};
+				return close( a.location, b.location ) && close( a.lookat, b.lookat ) &&
+				       ( !a.hasFov || !b.hasFov || std::fabs( a.fov - b.fov ) <= 1e-6 * ( 1.0 + std::fabs( a.fov ) ) );
+			}
+
+			//! Doc 93 P6 (viewport parity, doc 92 S9 "Deferred"): an external session
+			//! under a window adds `renderCamera` (the camera this render used) and
+			//! `viewportCamera` (the camera the window's viewport shows now), plus
+			//! `sameView` when both have a pose.  Headless has no viewport: nothing is
+			//! added.  In-app results never reach this (mExternalSurface is false).
+			void AddRenderCameraFacts( JsonValue& result, const AgentRenderParams& params, const AgentSession& session )
+			{
+				AgentSession::ViewportCameraFacts viewport;
+				AgentSession::AgentRenderCameraFacts used;
+				if( !session.ReadCameraFacts( params, viewport, used ) && viewport.reason == "no_controller" ) return;
+				if( !used.source.empty() ) {
+					JsonValue rc = used.camera.valid ? CameraFactsJson( used.camera ) : JsonValue::MakeObject();
+					rc.set( "source", JsonValue::MakeString( used.source ) );
+					if( !used.name.empty() ) rc.set( used.source == "view" ? "view" : "name", JsonValue::MakeString( used.name ) );
+					result.set( "renderCamera", rc );
+				}
+				result.set( "viewportCamera", ViewportCameraJson( viewport ) );
+				if( viewport.available && used.camera.valid )
+					result.set( "sameView", JsonValue::MakeBool( SameCameraPose( used.camera, viewport.viewport ) ) );
+			}
+
 			//! Model-B F2 slice S2b: serialize an AgentRenderResult into the
 			//! SAME {ok,width,height,meanR,meanG,meanB,integrator,
 			//! previewWidth,previewHeight,cameraOverridden,message,
@@ -2665,7 +2732,7 @@ namespace RISE
 					}
 					if( !section.empty() && name.empty() )
 						return MakeError( idValue, kInvalidParams, "Invalid params: 'section' needs a skill 'name'" );
-					const AgentSkillResult sr = AgentSession::ReadSkill( name, section );
+					const AgentSkillResult sr = AgentSession::ReadSkill( name, section, mExternalSurface );
 					if( !sr.ok ) {
 						return MakeError( idValue, kInvalidParams, "Invalid params: " + sr.error );
 					}
@@ -6580,6 +6647,7 @@ namespace RISE
 					// build inline -- factored out so render_wait's
 					// post-completion echo can return an IDENTICAL shape.
 					JsonValue renderResult = RenderResultJson( rr );
+					if( mExternalSurface && rr.ok ) AddRenderCameraFacts( renderResult, rparams, *s );   // doc 93 P6
 					// R1b (2026-08-09): the honest `agentRenderCap` fact --
 					// see BuildAgentRenderCapJson's doc.  Combines what THIS
 					// handler alone knows (the caller's raw pre-clamp width/
@@ -7442,6 +7510,10 @@ namespace RISE
 						panesObj.set( "panes", arr );
 						result.set( "paneSet", panesObj );
 					}
+					// Doc 93 P6: the camera of the pane the frame came from, read in the same
+					// parked window as the frame (external sessions only).
+					if( mExternalSurface && havePaneSet )
+						result.set( "viewportCamera", ViewportCameraJson( panesInfo.camera ) );
 					return MakeSuccess( idValue, result );
 				}
 
