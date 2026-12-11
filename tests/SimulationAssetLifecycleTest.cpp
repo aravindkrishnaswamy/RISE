@@ -408,6 +408,31 @@ int main() {
   }
   if(spectralApi)spectralApi->release();
  }
+ {
+  // An omitted output stays unresolved until a previously missing foreign
+  // cache arrives; its sole grid output need not be called "volume".
+  const auto lateRoot=dir/"late-inferred-grid";
+  const auto lateScene=dir/"late-inferred-grid.RISEscene";
+  {std::ofstream out(lateScene);out<<"RISE ASCII SCENE 7\n"
+   "simulation_cache\n{\n name late-cache\n cache "<<lateRoot.string()<<"\n}\n"
+   "simulated_grid_scalar_painter\n{\n name late-density\n source late-cache\n channel density\n}\n";}
+  IJobPriv* lateApi=nullptr;
+  const bool loaded=RISE_CreateJobPriv(&lateApi)&&lateApi&&lateApi->LoadAsciiSceneViaCst(lateScene.string().c_str());
+  check(loaded,"late inferred grid fixture loads without a cache");
+  auto* lateJob=dynamic_cast<Job*>(lateApi);
+  if(loaded&&lateJob) {
+   auto* latePainter=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(lateJob->GetScalarPainters()->GetItem("late-density"));
+   check(latePainter&&!latePainter->HasSource(),"late inferred grid starts unbound");
+   std::filesystem::copy("tests/data/simulation_golden_cache",lateRoot,std::filesystem::copy_options::recursive);
+   bool changed=false;
+   const bool refreshed=lateJob->RefreshGridSources(changed,error);
+   RayIntersectionGeometric probe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);
+   probe.ptIntersection=Point3(-1.75,0.75,4.0);
+   check(refreshed&&changed&&latePainter&&latePainter->HasSource()&&latePainter->GetValuesAt(probe).v[0]==1,
+    "late cache arrival infers its sole grid output and installs samples");
+  }
+  if(lateApi)lateApi->release();
+ }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
