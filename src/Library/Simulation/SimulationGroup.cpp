@@ -641,6 +641,11 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		end_ = std::max(end_, s + static_cast<double>(m->description.cache.count ? m->description.cache.count - 1 : 0)*h);
 	}
 	if (first) return Fail(error, "a group needs at least one live member");
+ // Single-pass state coupling can veto too. Buffer it whenever every live
+ // member can roll back, so rejection uses the same halving transaction.
+ transactional_ = std::all_of(members_.begin(), members_.end(), [](const auto& m) {
+  return m->cached || m->description.capabilities.rollback;
+ });
 	macroStep_ = policy.macroStep > 0 ? policy.macroStep : smallest;
 	if (!(macroStep_ > 0) || !std::isfinite(macroStep_)) return Fail(error, "invalid macro step");
 	time_ = start;
@@ -1060,7 +1065,7 @@ bool SimulationGroup::Serve(Link& l, std::shared_ptr<const Bytes>& value, std::s
  return ServeRawAdapted(l,raw,error) && ApplyCarryDose(l,raw,value,error);
 }
 
-bool SimulationGroup::ServeRawAdapted(Link& l,std::shared_ptr<const Bytes>& value,std::string& error)
+bool SimulationGroup::ServeRawAdapted(Link& l,std::shared_ptr<const Bytes>& value,std::string& error,bool producerEndOfStep)
 {
  value.reset();
 	// Jacobi reads the step-start values on the first pass; Gauss-Seidel and the
@@ -1068,7 +1073,8 @@ bool SimulationGroup::ServeRawAdapted(Link& l,std::shared_ptr<const Bytes>& valu
 	// stands in for a member that has always advanced (Gauss-Seidel) or not
 	// yet (Jacobi), on every pass alike.
 	const bool jacobi = policy_.order == ExchangeOrder::Jacobi;
-	const double limit = members_[l.from]->cached ? (jacobi ? stepStart_ : stepEnd_) :
+	const double limit = producerEndOfStep && !members_[l.from]->cached ? stepEnd_ :
+  members_[l.from]->cached ? (jacobi ? stepStart_ : stepEnd_) :
 		// M7e: a port that reads its source's state at the macro step's start gets it in any order.
 		l.accept.startOfStep ? stepStart_ : (jacobi && iteration_ == 0 ? stepStart_ : stepEnd_);
 	std::shared_ptr<const Bytes> raw;
@@ -1168,8 +1174,9 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
  std::vector<GridDose> next;next.reserve(links_.size());
  for(auto& l:links_) {
   if(!l->hasConservedDose){next.push_back(l->carryDose);continue;}
-  const unsigned saved=iteration_;iteration_=1;
-  std::shared_ptr<const Bytes> raw;const bool ok=ServeRawAdapted(*l,raw,error);iteration_=saved;
+  // Account for what the producer generated even when the receiver deliberately
+  // consumed its start-of-step state. That unserved fresh dose must be banked.
+  std::shared_ptr<const Bytes> raw;const bool ok=ServeRawAdapted(*l,raw,error,true);
   if(!ok)return false;
   if(!raw){next.push_back(l->carryDose);continue;}
   GridFrame schema;if(!DecodeGrid(*raw,CodecBudget,schema,error))return false;
@@ -1245,8 +1252,7 @@ void SimulationGroup::Prune(double t)
 // rollback-based Aitken-relaxed fixed-point sub-iteration with optional halving.
 bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& error)
 {
- const bool transactional=quantized_ || policy_.subIterations>1;
- if(!transactional)return StepIntervalAttempt(a,b,depth,error);
+ if(!transactional_)return StepIntervalAttempt(a,b,depth,error);
  const auto observationCount=observations_.size();
  std::vector<std::shared_ptr<const SolverStateToken>> states(members_.size());
  std::vector<decltype(Member::offers)> offers;
@@ -1283,7 +1289,7 @@ bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& erro
 void SimulationGroup::ObserveAcceptedStep(double time)
 {
  if(!observer_)return;
- if(!quantized_ && policy_.subIterations<=1){observer_(time,*this);return;}
+ if(!transactional_){observer_(time,*this);return;}
  StepObservation observation;observation.time=time;observation.report=report_;
  for(const auto& l:links_)observation.accepted.push_back(l->accepted);
  observations_.push_back(std::move(observation));
@@ -1297,7 +1303,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::st
 	// M7 prerequisites: with owned exchanges (every member belongs to one when
 	// sub-iterating, Configure) the step is one exchange.
  const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
- if (!multiPass && !quantized_) {
+ if (!transactional_) {
 		iteration_ = 0;couplingVeto_=false;
 		if (!AdvanceAll(b, false, error)) return false;
 		if(!CommitCarryDose(error))return false;

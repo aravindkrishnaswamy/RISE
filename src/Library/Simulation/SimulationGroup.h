@@ -155,7 +155,7 @@ private:
  bool StepIntervalAttempt(double a,double b,int depth,std::string& error);
 	bool AdvanceAll(double b, bool buffered, std::string& error);
 	bool Serve(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);
- bool ServeRawAdapted(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);
+ bool ServeRawAdapted(Link& link, std::shared_ptr<const Bytes>& value, std::string& error, bool producerEndOfStep = false);
  bool ApplyCarryDose(Link& link, const std::shared_ptr<const Bytes>& raw, std::shared_ptr<const Bytes>& value, std::string& error);
  bool CommitCarryDose(std::string& error);
  bool CarryDoseValue(RISECBOR64::Value& value, std::string& error) const;
@@ -174,6 +174,7 @@ private:
 	const ISceneInputs* inputs_ = nullptr;
 	bool configured_ = false, started_ = false;
  bool quantized_ = false;
+ bool transactional_ = false;
  bool couplingVeto_ = false;
 	double macroStep_ = 0, time_ = 0, end_ = 0;
 	std::uint64_t steps_ = 0;

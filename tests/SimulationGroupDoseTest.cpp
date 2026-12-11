@@ -182,7 +182,8 @@ void StartOfStepDose() {
  sink->StartOfStep();auto* consumer=sink.get();
  GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;
  Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure start-of-step dose",e);
- for(int i=0;i<6;++i)Check(g.StepMacro(e),"drain start-of-step dose",e);
+ Check(g.StepMacro(e)&&consumer->Dose()==0,"start-of-step receiver remains lagged while fresh pulse is banked",e);
+ for(int i=0;i<5;++i)Check(g.StepMacro(e),"drain start-of-step dose",e);
  Check(consumer->Dose()==0.25/32,"start-of-step source pulse is banked and drained",std::to_string(consumer->Dose())+" expected "+std::to_string(0.25/32));
 }
 
@@ -190,11 +191,22 @@ void StateOnlyVeto() {
  SimulationGroup g;std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,false,false);
  auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,false,false);
+ sink->PublishFrames();
  auto* producer=source.get();auto* consumer=sink.get();producer->VetoAfter(0.01);
  GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
  Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure state-only veto group",e);
+ int observations=0;
+ g.SetStepObserver([&](double t,const SimulationGroup& accepted) {
+  ++observations;CacheEntry entry;
+  Check(accepted.Snapshot("sink")->FindEntry(observations,"state",entry)&&entry.time==t,"state-only accepted substep frames precede callbacks");
+ });
  const bool advanced=g.StepMacro(e);
  Check(advanced&&producer->Time()==1.0/32&&consumer->Time()==1.0/32&&g.LastStep().halvings>0,"state-only coupling veto retries by halving",e);
+ Bytes before,after;Check(g.Checkpoint(before,e),"checkpoint state-only accepted macro",e);
+ const int acceptedObservations=observations;producer->RejectFrom(1.0/32+1.0/64);
+ Check(!g.StepMacro(e),"state-only late veto rejects an accepted prefix");
+ Check(g.Checkpoint(after,e)&&before==after&&producer->Time()==1.0/32&&consumer->Time()==1.0/32,"state-only failed halving restores complete macro state",e);
+ CacheEntry rejected;Check(observations==acceptedObservations&&!g.Snapshot("sink")->FindEntry(acceptedObservations+1,"state",rejected),"state-only rejected prefix exposes neither frames nor callbacks");
 }
 
 }
