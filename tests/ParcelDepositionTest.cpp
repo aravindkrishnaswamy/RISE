@@ -62,5 +62,171 @@ void Momentum() {
   Check(m[0]/2>=vg && vg>=0 && m[0]/2<=10,"condensation drag monotonicity for every sampled E1");
  }
 }
+constexpr double Pi=3.141592653589793238462643383279502884;
+double Mass(const SubstanceRecord& s,double radius) {return 4.0/3.0*Pi*s.density*radius*radius*radius;}
+MediumSample Gas(const SubstanceRecord& s,double temperature,double vaporFraction=0) {
+ MediumSample m;m.temperature=temperature;m.vaporMassFraction=vaporFraction;
+ m.cp=(1-vaporFraction)*1006+(s.hasVaporPhase?vaporFraction*s.VaporCp(temperature):0);
+ m.molarMass=s.hasVaporPhase?1/(vaporFraction/s.molarMass+(1-vaporFraction)/28.97):28.97;
+ m.gravity={{0,0,0}};return m;
 }
-int main(){CSR();Momentum();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
+ParcelState Droplet(const SubstanceRecord& s,double temperature,double radius,double multiplicity=1) {
+ ParcelState state;Parcel p;p.mass=Mass(s,radius);p.specificEnthalpy=s.CondensedEnthalpy(temperature);
+ p.multiplicity=multiplicity;std::string e;Check(state.Append(p,e),"physical parcel append");return state;
+}
+bool Advance(const SubstanceRecord& s,const GridDomain& d,ParcelState& state,std::vector<CellShadow>& cells,
+ double substep,double macro,std::vector<CellLedger>& ledger,unsigned workers,const std::string& label) {
+ std::string e;const bool ok=AdvanceDepositedParcels(s,d,state,cells,substep,macro,ledger,workers,e);
+ Check(ok,label+": "+e);return ok;
+}
+void ShadowAndConservation() {
+ std::string e;SubstanceRecord ember,water;
+ Check(FindSubstance("char_ember",ember,e),"char record: "+e);Check(FindSubstance("water",water,e),"water record: "+e);
+ ember.absorptionEfficiency=0;water.absorptionEfficiency=0;GridDomain domain;
+ // Zero headroom at exactly the anchor: many substeps must neither divide
+ // 0/0 nor spend a newly recomputed budget. The parcel is substantially colder.
+ auto state=Droplet(ember,200,1e-4,1e6);const auto initial=state;
+ std::vector<CellShadow> cells(1);cells[0].medium=Gas(ember,300);
+ Check(InitializeCellShadows(ember,cells,300,e),"anchor shadow initialization: "+e);
+ std::vector<CellLedger> ledger;
+ for(unsigned k=0;k<16;++k)if(!Advance(ember,domain,state,cells,1.0/16,1,ledger,1,"anchor-equality substep"))return;
+ Check(cells[0].medium.temperature==300 && cells[0].anchorTemperature==300,"multi-substep anchor equality remains exact");
+ Check(cells[0].secantCapacity>0 && std::isfinite(cells[0].secantCapacity),"anchor secant uses finite removable-singularity value");
+ Check(state.specificEnthalpy==initial.specificEnthalpy && ledger[0].enthalpy==0,"zero macro headroom admits no gas cooling");
+ // A heavily loaded cold cloud must spend at most the original 45% over
+ // every substep combined, even as the current temperature changes.
+ state=Droplet(ember,200,1e-4,1e12);const double initialH=state.mass[0]*state.specificEnthalpy[0]*state.multiplicity[0];
+ cells.assign(1,CellShadow{});cells[0].medium=Gas(ember,500);
+ Check(InitializeCellShadows(ember,cells,300,e),"loaded shadow initialization: "+e);
+ const double budget=cells[0].remainingThermalBudget,headroom=cells[0].headroom;ledger.clear();
+ for(unsigned k=0;k<16;++k)if(!Advance(ember,domain,state,cells,1.0/16,1,ledger,4,"loaded macro substep"))return;
+ Check(-ledger[0].enthalpy<=budget*(1+2e-12),"all substeps share one 45-percent headroom budget");
+ Check(cells[0].anchorEnergy>=0.55*headroom*(1-2e-12),"one macro retains at least 55-percent initial headroom");
+ const double parcelDelta=state.mass[0]*state.specificEnthalpy[0]*state.multiplicity[0]-initialH;
+ Check(Near(parcelDelta+ledger[0].enthalpy,0,0,2e-12*std::max(1.0,std::fabs(initialH))),"parcel and gas enthalpy telescope at large multiplicity");
+ // Pure vapor at its boiling plateau must bypass the psychrometric cap:
+ // the non-vapor carrier is zero, yet positive convective boiling survives.
+ state=Droplet(water,water.boilingTemperature,5e-5,10);const double initialMass=state.mass[0];
+ cells.assign(1,CellShadow{});cells[0].medium=Gas(water,400,1);
+ Check(InitializeCellShadows(water,cells,300,e),"pure-steam shadow initialization: "+e);ledger.clear();
+ if(Advance(water,domain,state,cells,0.01,0.01,ledger,1,"pure-steam boiling step")) {
+  Check(state.mass[0]<initialMass && ledger[0].mass>0,"boiling in pure steam is not psychrometrically frozen");
+  Check(Near(10*(state.mass[0]-initialMass)+ledger[0].mass,0,0,1e-22),"pure-steam mass ledger closes");
+ }
+ // A tentative drop that reaches boiling cannot consume supersaturated
+ // vapor under Stage2A's surface-equilibrium cap; retain that edge case.
+ state=Droplet(water,250,5e-5,1e9);const double beforeMass=state.mass[0];
+ cells.assign(1,CellShadow{});cells[0].medium=Gas(water,350,0.8);
+ Check(InitializeCellShadows(water,cells,300,e),"condensation shadow initialization: "+e);ledger.clear();
+ ParcelStep boilingTrial;Check(AdvanceParcel(water,state.Get(0),cells[0].medium,0.1,boilingTrial,e),"provisional boiling condensation: "+e);
+ double liquid=0;
+ Check(water.TemperatureFromEnthalpy(boilingTrial.parcel.specificEnthalpy,liquid)==water.boilingTemperature,"long condensation trial reaches boiling plateau");
+ if(Advance(water,domain,state,cells,0.1,0.1,ledger,1,"boiling-limited condensation"))
+  Check(state.mass[0]==beforeMass && ledger[0].mass==0,"boiling trial is trimmed to zero condensation by its surface equilibrium");
+ // A shorter trial stays sub-boiling. Increase loading to make its depletion
+ // cap bind without changing the per-droplet thermal trajectory.
+ state=Droplet(water,250,5e-5,1e11);const double coldMass=state.mass[0];
+ cells.assign(1,CellShadow{});cells[0].medium=Gas(water,350,0.8);
+ Check(InitializeCellShadows(water,cells,300,e),"sub-boiling condensation initialization: "+e);
+ const double vapor=cells[0].vaporDensity,carrier=cells[0].medium.density-vapor;ledger.clear();
+ ParcelStep coldTrial;Check(AdvanceParcel(water,state.Get(0),cells[0].medium,0.001,coldTrial,e),"sub-boiling provisional condensation: "+e);
+ Check(water.TemperatureFromEnthalpy(coldTrial.parcel.specificEnthalpy,liquid)<water.boilingTemperature,"short condensation trial remains below boiling");
+ if(Advance(water,domain,state,cells,0.001,0.001,ledger,1,"depletion-limited condensation")) {
+  Check(state.mass[0]>coldMass && ledger[0].mass<0,"sub-boiling cold cloud condenses vapor");
+  Check(-ledger[0].mass<=0.45*vapor*(1+2e-12),"Stage2A withdrawal respects 45-percent vapor depletion bound");
+  Check(Near(cells[0].medium.density-cells[0].vaporDensity,carrier),"species-specific carrier mass is preserved");
+  Check(state.specificEnthalpy[0]<=water.LiquidEnthalpy(water.boilingTemperature),"mass-trim heat re-evaluation respects boiling endpoint");
+ }
+
+}
+void RadiationAndTrimmedArea() {
+ std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"radiation water record: "+e);
+ constexpr double sigma=5.670374419e-8;
+ GridDomain domain;auto state=Droplet(water,250,5e-5,1e11);const Parcel before=state.Get(0);
+ std::vector<CellShadow> cells(1);cells[0].medium=Gas(water,350,0.8);
+ cells[0].medium.radiationG=4*sigma*std::pow(350.0,4);
+ Check(InitializeCellShadows(water,cells,300,e),"radiative condensation initialization: "+e);
+ ParcelStep raw;
+ Check(AdvanceParcel(water,before,cells[0].medium,0.001,raw,e),"radiative condensation provisional solve: "+e);
+ const double available=0.45*cells[0].vaporDensity;
+ Check((raw.parcel.mass-before.mass)*before.multiplicity>available,"radiative fixture has an active Stage2A mass cap");
+ const double locked=before.mass+available/before.multiplicity;ParcelStep trimmed;
+ Check(ReevaluateParcelHeat(water,before,cells[0].medium,0.001,locked,trimmed,e),"independent locked-mass heat endpoint solve: "+e);
+ const double gasMass=-(trimmed.parcel.mass-before.mass);
+ const double gasHeat=-(trimmed.parcel.mass*trimmed.parcel.specificEnthalpy-before.mass*before.specificEnthalpy-trimmed.radiationEnergy);
+ const double demand=before.multiplicity*std::max(0.0,-(gasHeat-gasMass*water.VaporEnthalpy(cells[0].anchorTemperature)));
+ const double floor=demand>0?std::min(1.0,cells[0].remainingThermalBudget/demand):1;
+ const double expectedOpacity=before.multiplicity*floor*trimmed.radiationCap*trimmed.aliveTime*water.absorptionEfficiency*Pi*trimmed.meanRadiusSquared;
+ const double rawOpacity=before.multiplicity*floor*raw.radiationCap*raw.aliveTime*water.absorptionEfficiency*Pi*raw.meanRadiusSquared;
+ Check(std::fabs(expectedOpacity-rawOpacity)>1e-3*expectedOpacity,"post-trim area differs materially from provisional area");
+ std::vector<CellLedger> ledger;
+ if(Advance(water,domain,state,cells,0.001,0.001,ledger,4,"post-trim radiation deposition")) {
+  Check(Near(ledger[0].absorption,expectedOpacity,2e-12),"spray opacity uses post-Stage2A radius and heat-cap factors");
+  Check(Near(ledger[0].radiationEmission,before.multiplicity*floor*trimmed.emissionEnergy,2e-12),"spray emission uses realized post-trim nonnegative emission");
+  Check(ledger[0].radiationEmission>=0 && ledger[0].absorption>=0,"optical source channels remain nonnegative");
+ }
+ // A straddling boiling drop sees unequal radiation fields. Gas sensible
+ // enthalpy is symmetric; radiation extraction uses each cell's own G.
+ domain.dimensions={{2,1,1}};state=Droplet(water,water.boilingTemperature,1e-4,1);state.position[0][0]=0.5;
+ const double initialH=state.mass[0]*state.specificEnthalpy[0];
+ cells.assign(2,CellShadow{});for(auto& c:cells)c.medium=Gas(water,water.boilingTemperature);
+ cells[0].medium.radiationG=0;cells[1].medium.radiationG=1e8;
+ Check(InitializeCellShadows(water,cells,300,e),"straddling radiation initialization: "+e);ledger.clear();
+ if(Advance(water,domain,state,cells,0.0001,0.0001,ledger,1,"cell-local radiation step")) {
+  Check(ledger[0].enthalpy==ledger[1].enthalpy,"radiation field contrast cannot create a phantom gas enthalpy kick");
+  Check(ledger[0].radiationNet<0 && ledger[1].radiationNet>0,"cold radiation cell emits while illuminated cell absorbs");
+  Check(ledger[0].radiationEmission==ledger[1].radiationEmission,"parcel thermal emission follows CIC without field contrast");
+  Check(Near(ledger[1].radiationNet-ledger[0].radiationNet,ledger[0].absorption*1e8,2e-13),"radiation net extraction is cell-local absorption times G minus emission");
+  const double deltaH=state.mass[0]*state.specificEnthalpy[0]-initialH;
+  Check(Near(deltaH+ledger[0].enthalpy+ledger[1].enthalpy,ledger[0].radiationNet+ledger[1].radiationNet,2e-12),"straddling parcel gas and radiation energy telescope");
+ }
+}
+
+bool SameBits(const std::vector<double>& a,const std::vector<double>& b) {
+ return a.size()==b.size() && (a.empty() || std::memcmp(a.data(),b.data(),a.size()*sizeof(double))==0);
+}
+void ThreadAndMacroGravity() {
+ std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"thread test water record: "+e);
+ water.absorptionEfficiency=0;GridDomain domain;domain.dimensions={{2,2,2}};
+ ParcelState initial;
+ for(unsigned i=0;i<256;++i) {
+  Parcel p;p.position={{(i%7)/6.0,((i/7)%7)/6.0,((i/49)%6)/5.0}};
+  p.velocity={{0.2,-0.1,0.3}};p.mass=Mass(water,2e-6+(i%13)*1e-6);
+  p.specificEnthalpy=water.CondensedEnthalpy(290+(i%5)*5);p.multiplicity=100;
+  Check(initial.Append(p,e),"thread test append");
+ }
+ std::vector<CellShadow> shadows(8);
+ for(auto& c:shadows){c.medium=Gas(water,450,0.01);c.medium.gravity={{0,0,-9.80665}};}
+ Check(InitializeCellShadows(water,shadows,300,e),"thread shadow initialization: "+e);
+ auto serial=initial,parallel=initial;auto serialCells=shadows,parallelCells=shadows;
+ std::vector<CellLedger> serialLedger,parallelLedger;
+ for(unsigned k=0;k<4;++k) {
+  if(!Advance(water,domain,serial,serialCells,0.00025,0.001,serialLedger,1,"one-worker substep"))return;
+  if(!Advance(water,domain,parallel,parallelCells,0.00025,0.001,parallelLedger,4,"four-worker substep"))return;
+ }
+ Check(serial.ids==parallel.ids && SameBits(serial.mass,parallel.mass) && SameBits(serial.specificEnthalpy,parallel.specificEnthalpy),"1-vs-N thermodynamic state bit identity");
+ for(unsigned a=0;a<3;++a)Check(SameBits(serial.position[a],parallel.position[a]) && SameBits(serial.velocity[a],parallel.velocity[a]) &&
+  SameBits(serial.macroGravityImpulse[a],parallel.macroGravityImpulse[a]),"1-vs-N kinematic state bit identity");
+ bool ledgersEqual=serialLedger.size()==parallelLedger.size();
+ for(std::size_t c=0;c<serialLedger.size()&&ledgersEqual;++c) {
+  const auto& a=serialLedger[c];const auto& b=parallelLedger[c];
+  ledgersEqual=SameBits({a.mass,a.enthalpy,a.radiationNet,a.radiationEmission,a.absorption},
+   {b.mass,b.enthalpy,b.radiationNet,b.radiationEmission,b.absorption}) && a.momentum==b.momentum;
+ }
+ Check(ledgersEqual,"1-vs-N fixed-order deposited ledger bit identity");
+ double massDelta=0,massScale=0;Vec3 momentumDelta{},expectedGravity{};
+ for(std::size_t p=0;p<initial.Size();++p) {
+  const double multiplicity=initial.multiplicity[p];massDelta+=multiplicity*(serial.mass[p]-initial.mass[p]);massScale+=multiplicity*initial.mass[p];
+  for(unsigned a=0;a<3;++a) {
+   momentumDelta[a]+=multiplicity*(serial.mass[p]*serial.velocity[a][p]-initial.mass[p]*initial.velocity[a][p]);
+   expectedGravity[a]+=multiplicity*0.5*(initial.mass[p]+serial.mass[p])*shadows[0].medium.gravity[a]*0.001;
+  }
+ }
+ for(const auto& c:serialLedger){massDelta+=c.mass;for(unsigned a=0;a<3;++a)momentumDelta[a]+=c.momentum[a];}
+ Check(std::fabs(massDelta)<=2e-12*massScale,"multi-substep parcel and grid mass telescope");
+ for(unsigned a=0;a<3;++a)Check(Near(momentumDelta[a],expectedGravity[a],2e-12,2e-12*massScale),"macro momentum includes exact trapezoidal gravity timing residual");
+ Check(serial.macroElapsed==0 && parallel.macroElapsed==0,"macro completion resets elapsed marker");
+}
+
+}
+int main(){CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
