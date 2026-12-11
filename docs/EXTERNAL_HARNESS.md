@@ -93,7 +93,7 @@ scene path, `--pid <n>` matches the process; with neither, the newest window win
 must be inside it); there is never a working-directory default. `--root` WIDENS the jail: every
 directory under it becomes writable to `copyTo` / `new_scene` (new files only) and to the
 `rendered/` / `caches/` output rule. The root is that directory, not its name: if it is moved or
-replaced while a session is open, saves, image reads and render-job deliveries are refused until
+replaced while a session is open, saves, image reads, simulation bakes and render-job deliveries are refused until
 it is back or the scene is reopened. Point it at the project directory, never at your home folder
 or a directory that holds unrelated work.
 
@@ -172,7 +172,7 @@ after 5 s; call again.
   started stop at a checkpoint and can be resumed; one that has not stopped after 30 s is killed.
   Moving from Full to Review does the same. Quitting the app also asks them to stop, but nothing is
   left to kill one that does not, and after a crash or a force quit they keep running (within their
-  limits, section 8) until you open the scene again and revoke. Jobs and bakes started in the app or
+  limits, section 8) until you open the scene again, look at the Simulations panel, and revoke. Jobs and bakes started in the app or
   by a headless session are not touched, nor is a harness's bake once you ask for that bake yourself.
 - **Path rule (S7).** A NEW output location a harness writes into scene text (a render
   `pattern`, a hyperspectral prefix, a simulation `cache`) must land strictly inside the project

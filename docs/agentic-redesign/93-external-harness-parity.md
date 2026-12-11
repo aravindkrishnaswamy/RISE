@@ -102,6 +102,9 @@ request, and `--expect-upstream NAME=UP`. The worker then
   the path's spelling, and the write goes through that descriptor, so a symbolic link planted before or
   after the check does not redirect it. Clearing a side output happens with the checked directory as the
   working directory, for the same reason;
+- checks the project root by identity: `--expect-root` carries the session's pin (`JailRootPin`, P3), and a
+  root that was moved or replaced is refused when the bake starts and at every later write. The request
+  itself is refused the same way, and so is the manager's stop file;
 - reads scene names only after a `--` terminator.
 
 `RenderJobManager` was checked for the same argv problem and has none: its worker gets two fixed
@@ -130,11 +133,15 @@ earlier run ended the next group bake with no frames (one written since the work
 **What is left open, plainly.**
 - The fire solver writes its side output (`<cache>/legacy/...`) itself, by path, for the whole run. The
   directories are checked before and after every step and about once a second, and a failed check ends
-  the bake. Replacing a directory by a link between two checks can still redirect those files until the
-  next one. It takes a process with write access to the project's directories; no RISE verb can do it.
+  the bake. Replacing a directory, or the project root, between two checks can still redirect those files
+  until the next one. It takes a process with write access to the project's directories; no RISE verb
+  can do it. Every other cache file goes through a descriptor that was checked.
+- The confinement covers cache directories. The per-user files any bake writes (the GPU lock, job logs,
+  solver evidence and the fire import cache) are RISE's own, under names the scene cannot choose.
 - Quitting the app is weaker than Revoke: it asks every harness bake to stop, but nothing is left running
   to kill one that does not. After a crash or a force quit harness bakes keep running, within their
-  limits, until a RISE window opens the scene and Revoke is used.
+  limits. A later Revoke reaches one only after RISE has found it again: open its scene and look at the
+  Simulations panel (or let an agent call `sim_list`), then revoke.
 - The four-bake limit is per session label. A client that reconnects has a new label, and its older bakes
   no longer count.
 - The disk limit is per bake and is measured about every 5 s, so a bake can overshoot it.
@@ -145,8 +152,9 @@ earlier run ended the next group bake with no frames (one written since the work
 - If RISE dies after a takeover, the worker's record still has the harness label, so a later revoke may
   stop that bake (at a checkpoint).
 
-**Gates.** `SimulationBakeManagerTest` H, C, X, K, M, W; `AgentHarnessEndpointTest` section 11;
-`AgentMcpAdapterTest` S3. `tools/list` (gate 62,000 B): BYTES
+**Gates.** `SimulationBakeManagerTest` H, C, X, K, M, W; `AgentHarnessEndpointTest` §12; `AgentMcpAdapterTest` S3.
+**`tools/list`** (gate 62,000): Headless/Commit 47 tools, 54,911 bytes; GuiFull/Commit 43 tools, 52,587;
+Headless/Read 47, 55,694; Headless/Propose 39, 45,524; GuiReview/Propose unchanged at 22 tools, 29,090.
 
 ### P3 as built
 

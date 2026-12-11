@@ -2142,7 +2142,8 @@ int main()
 			const std::set<std::string> rev  = listUris( McpSessionClass::GuiReview, AgentAutonomy::Propose );
 			const std::set<std::string> inp  = listUris( McpSessionClass::InProcess, AgentAutonomy::Commit );
 			Check( head.count( "rise://tools/render" ) == 1 && head.count( "rise://tools/list_proposals" ) == 0 &&
-			       head.count( "rise://tools/sim_bake" ) == 0, "P3 Headless lists guides for routable tools only (no list_proposals, no sim_bake)" );
+			       head.count( "rise://tools/sim_bake" ) == 1 && rev.count( "rise://tools/sim_bake" ) == 0,
+			       "P3 guides follow the routable tools (Headless: sim_bake, no list_proposals; Review: no sim_bake)" );
 			for( const char* g : { "set_reference_image", "imagine_scene", "compare_to_reference" } )
 				Check( head.count( std::string( "rise://tools/" ) + g ) == 1 && rev.count( std::string( "rise://tools/" ) + g ) == 0,
 				       std::string( "93-P3 the " ) + g + " guide is served to Headless and not to GuiReview" );
