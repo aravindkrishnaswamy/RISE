@@ -99,8 +99,23 @@
 //      bake keeps its checkpoint and can be resumed, and one that has not
 //      stopped after 30 s is killed.  The app quitting (Stop, from the host's
 //      shutdown) asks them to stop too, but the process that would kill a
-//      stubborn one is gone by then; the user's own bakes keep running.  The live-simulation verbs (sim_live_start/stop, sim_seek)
-//      are hidden for GuiFull.
+//      stubborn one is gone by then; the user's own bakes keep running.
+//
+//    Live simulation (doc 93 P5: sim_live_start / sim_live_stop / sim_seek)
+//      A live run belongs to the SESSION that started it and ends with it:
+//      every way a session closes (DELETE, eviction, expiry, revoke, access
+//      change, scene swap) reaches OnSessionClosed, which calls
+//      SceneEditController::EndHarnessPlayback( label ).  Playback the user
+//      started, or took over, is not touched.
+//        * The verbs run on the serve thread, on the controller's own
+//          locks; nothing is sent to the main thread.  (The in-app agent
+//          calls the same controller from the main thread.)
+//        * A revoke, access change or scene swap first suspends harness
+//          playback, so a sim_live_start in flight is abandoned within
+//          milliseconds: its solver is configured on a thread of its own.
+//        * Ending a run never waits for its solver (it finishes its step
+//          detached from the scene), and not for a render either: while one
+//          owns the scene the run is ended in the background when it stops.
 //
 //    Endpoint-thread read audit (doc 92 S9 gate item)
 //      Read-safe verbs run on the serve thread while the main thread may
@@ -268,7 +283,7 @@ namespace RISE
 
 			// IMcpSessionHost
 			std::unique_ptr<AgentMcpAdapter> CreateAdapter( const std::string& clientName ) override;
-			void OnSessionClosed( const std::string& sessionId ) override;
+			void OnSessionClosed( const std::string& sessionId, const std::string& label ) override;
 			//! Read on the serve thread (the rate limit); the host swaps it under the session lock.
 			McpSessionClass SessionClass() const override
 			{

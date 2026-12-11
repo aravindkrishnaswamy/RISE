@@ -182,6 +182,20 @@ namespace RISE
 				return true;
 			}
 
+			// Doc 93 P5: an external session's live verb (SceneEditController's Harness* calls).
+			void HarnessResult( JsonValue& result, const SceneEditController::HarnessPlaybackResult& r )
+			{
+				result.set( "ok", Bool( r.ok ) );
+				result.set( "supported", Bool( true ) );
+				if( r.ok ) {
+					result.set( "time", Num( r.time ) );
+					result.set( "playing", Bool( r.playing ) );
+					return;
+				}
+				result.set( "retriable", Bool( r.retriable ) );
+				result.set( "message", Str( r.message ) );
+			}
+
 			// 1 = present and valid, 0 = absent, -1 = invalid (errorMessage set).
 			int ParseJobId( const JsonValue& params, std::uint64_t& id, std::string& errorMessage )
 			{
@@ -706,6 +720,11 @@ namespace RISE
 				double fps = 0;
 				if( ParseNumber( params, "fps", fps, errorMessage ) < 0 ) return false;
 				if( !controller ) return Unsupported( result, m );
+				if( caller.external ) {
+					HarnessResult( result, m == "sim_live_start" ? controller->HarnessLiveStart( caller.requester, simulation, fps ) :
+						controller->HarnessLiveStop( caller.requester, simulation ) );
+					return true;
+				}
 				std::string error;
 				bool ok;
 				if( m == "sim_live_start" ) {
@@ -726,6 +745,7 @@ namespace RISE
 				if( present < 0 ) return false;
 				if( !present ) { errorMessage = "Invalid params: 'time' (number) is required"; return false; }
 				if( !controller ) return Unsupported( result, m );
+				if( caller.external ) { HarnessResult( result, controller->HarnessSeek( caller.requester, t ) ); return true; }
 				const bool ok = controller->PlaybackSeek( t );
 				result.set( "ok", Bool( ok ) );
 				result.set( "supported", Bool( true ) );

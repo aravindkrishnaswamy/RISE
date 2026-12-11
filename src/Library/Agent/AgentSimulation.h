@@ -9,6 +9,8 @@
 //   sim_live_start {simulation, fps?}                  live controller only
 //   sim_live_stop  {simulation}                        live controller only
 //   sim_seek       {time}                              live controller only
+//     (an external session: SceneEditController::HarnessLiveStart / Stop / Seek,
+//     which never touch playback the user started; doc 93 P5)
 //   sim_cache      {}                                  read-safe: where the caches live, per simulation
 //   sim_param_get  {simulation, param?}                read-safe: the solver's schema with this chunk's values
 //   sim_param_set  {simulation, param, value, occurrence?, baseHeadVersion?}
@@ -55,7 +57,8 @@ namespace RISE
 		//! own session: unlabelled bakes, no location rule, any job.
 		struct AgentSimulationCaller
 		{
-			//! The label its bakes carry (BakeRequest::requester); "" = the app.
+			//! The label its bakes (BakeRequest::requester) and its live run
+			//! (SceneEditController::HarnessPlaybackOwner) carry; "" = the app.
 			std::string requester;
 			//! An external session (output-path containment armed): sim_bake
 			//! needs a saved document and bakes only into `projectRoot`/caches/

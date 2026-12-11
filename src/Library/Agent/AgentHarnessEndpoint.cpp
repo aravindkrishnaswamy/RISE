@@ -125,9 +125,11 @@ namespace RISE
 			// flight: the agent-render slot is shared with the in-app chat,
 			// whose render must survive the user turning harness access Off.
 			if( controller && mDispatchInFlight.load() ) controller->CancelAgentRender_();
+			if( controller ) controller->SuspendHarnessPlayback( true );   // a sim_live_start in flight is abandoned
 			if( mServer ) mServer->Stop();                        // no new connections
 			if( mServeThread.joinable() ) mServeThread.join();     // the in-flight call finishes
-			if( mServer ) mServer->DropAllSessions();              // adapters die here, scene still alive
+			if( mServer ) mServer->DropAllSessions();              // adapters die here, scene still alive (and live playback: OnSessionClosed)
+			if( controller ) controller->SuspendHarnessPlayback( false );
 			mServer.reset();
 			mDetaching.store( false, std::memory_order_release );
 			mRunning = false;
@@ -156,7 +158,9 @@ namespace RISE
 			}
 			mDetaching.store( true );
 			if( controller && mDispatchInFlight.load() ) controller->CancelAgentRender_();
-			mServer->DropAllSessions( [this, access]() {
+			if( controller ) controller->SuspendHarnessPlayback( true );
+			mServer->DropAllSessions( [this, access, controller]() {
+				if( controller ) controller->SuspendHarnessPlayback( false );
 				mFullControl.store( access == HarnessAccess::Full );
 				{
 					std::lock_guard<std::mutex> lk( mSceneMutex );
@@ -240,7 +244,9 @@ namespace RISE
 			// flag, or the dispatch sees `detaching` and is refused.
 			mDetaching.store( true );
 			if( oldController && mDispatchInFlight.load() ) oldController->CancelAgentRender_();
-			mServer->DropAllSessions( [this, &next]() {
+			if( oldController ) oldController->SuspendHarnessPlayback( true );
+			mServer->DropAllSessions( [this, &next, oldController]() {
+				if( oldController ) oldController->SuspendHarnessPlayback( false );
 				{
 					std::lock_guard<std::mutex> lk( mSceneMutex );
 					mScene = next;
@@ -322,8 +328,18 @@ namespace RISE
 			return adapter;
 		}
 
-		void AgentHarnessEndpoint::OnSessionClosed( const std::string& /*sessionId*/ )
+		void AgentHarnessEndpoint::OnSessionClosed( const std::string& /*sessionId*/, const std::string& label )
 		{
+			// Doc 93 P5: live playback does not outlive the session that started it.  Every way a session ends
+			// passes here -- a revoke, an access change and a scene swap included (DropAllSessions, with the
+			// old scene still current) -- so this is the one place that stops it.  What the user started, or
+			// took over, is not the label's and stays.  Never waits for a solver or a render.
+			SceneEditController* controller = nullptr;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				controller = mScene.controller;
+			}
+			if( controller ) controller->EndHarnessPlayback( label );
 		}
 
 		bool AgentHarnessEndpoint::AcceptDispatch()

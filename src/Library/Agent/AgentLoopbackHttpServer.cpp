@@ -979,9 +979,9 @@ bool AgentLoopbackHttpServer::CloseSession( const std::string& id )
 {
 	for( auto it = mSessions.begin(); it != mSessions.end(); ++it ) {
 		if( ConstantTimeEquals( it->id, id ) ) {
-			const std::string closedId = it->id;
+			const std::string closedId = it->id, closedLabel = it->label;
 			mSessions.erase( it );   // destroys the adapter (and its AgentSession)
-			if( mHost ) mHost->OnSessionClosed( closedId );
+			if( mHost ) mHost->OnSessionClosed( closedId, closedLabel );
 			return true;
 		}
 	}
@@ -1018,6 +1018,7 @@ AgentLoopbackHttpServer::Session* AgentLoopbackHttpServer::CreateSession( const 
 	FillCryptoRandom( raw, sizeof( raw ) );
 	Session sess;
 	sess.id = HexEncode( raw, sizeof( raw ) );
+	sess.label = label;
 	sess.adapter = std::move( adapter );
 	sess.lastUsedMs = NowSessionMs();
 	mSessions.push_front( std::move( sess ) );

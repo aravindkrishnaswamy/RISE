@@ -578,12 +578,12 @@ namespace RISE
 				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
 				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
 				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). Only bakes this session started. Returns {cancelled,found,job}." },
-				{ "sim_live_start", "Run an interactive simulation live in the app viewport (no cache is written). Needs the in-app viewport: headless it returns supported:false. Needs commit autonomy." },
-				{ "sim_live_stop", "Pause playback and detach a live simulation; the viewport shows the baked cache again. supported:false when headless." },
+				{ "sim_live_start", "Run an interactive simulation live in the user's viewport and play it once; no cache, no undo step. Refused while the user plays, scrubs or has a live run; one live run at a time. Ends with your session or a revoke. Returns {ok,time,playing,message?}; supported:false headless." },
+				{ "sim_live_stop", "Stop the live run you started; the baked cache shows again. Refused once the user took it over (play, pause, stop, scrub). supported:false headless." },
 				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
 				{ "sim_param_get", "Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders). set:false means the default applies. ok:false for a group or cache chunk. Read-only." },
 				{ "sim_param_set", "Set one simulation parameter, validated against the solver schema and applied as one undoable propose_patch edit. Marks the cache stale and starts NO bake. A schema refusal returns {applied:false,validated:false,message}. Needs commit autonomy." },
-				{ "sim_seek", "Move the viewport playhead to a scene time (clamped to the latest live frame while a live simulation runs). supported:false when headless." },
+				{ "sim_seek", "Move the playhead the user sees to a scene time, clamped to the timeline and your live run's latest frame. Refused while the user plays, scrubs or has a live run. No undo step. supported:false headless." },
 				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
 				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
 				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
@@ -3767,16 +3767,13 @@ namespace RISE
 				// (GuiReview included: composite passes have no staged form).
 				if( IsCompletionHandoffTool( name ) ) return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
-				// Doc 92 S9 review (P2): the live-simulation verbs act outside full control's guarantees in the
-				// user's window -- sim_live_start starts viewport playback that keeps running after Revoke, and
-				// none of the three is an undo step or an attributed activity entry.  Hidden for GuiFull until a
-				// revoke hook that stops harness-started playback exists.  Headless keeps them (they answer
-				// supported:false).  sim_bake and sim_cancel ARE shown to both commit classes (S7 as built):
-				// a bake is confined to <root>/caches/, carries the session's label, is stopped by Revoke, and an
-				// external sim_cancel reaches only that session's own bakes (AgentSimulationCaller).
-				if( cls == McpSessionClass::GuiFull &&
-				    ( name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
-					return false;
+				// The simulation control verbs are shown to both commit classes (GuiReview gets none: they are
+				// neither read-safe nor propose-safe, below).  Doc 92 S7: a bake is confined to <root>/caches/,
+				// carries the session's label, is stopped by Revoke, and an external sim_cancel reaches only that
+				// session's own bakes.  Doc 93 P5: a live run belongs to the session that started it, ends with it
+				// (Revoke included), is listed in the activity feed, and never replaces, stops or moves playback
+				// the user started (SceneEditController, "Playback an external harness drives").  Headless the
+				// three live verbs answer supported:false.
 				// Doc 92 §3.2 / S11: render jobs write under the project root, so
 				// the review class (which may only stage) never sees them; the
 				// commit classes do (they are jailed, S7).

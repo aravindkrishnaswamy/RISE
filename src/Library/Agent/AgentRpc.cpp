@@ -6684,13 +6684,20 @@ namespace RISE
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
 					                                simResult, simCode, simError, mWaitCapMs, caller ) )
 						return MakeError( idValue, simCode, simError );
-					// Doc 93 P1: a harness's bakes and cancels show in the window's activity list like its commits
-					// (no undo label: a bake is not an undo step).
-					if( ( m == "sim_bake" && simResult.get( "ok" ).asBool( false ) ) ||
+					// Doc 93 P1/P5: a harness's bakes, cancels, live runs and seeks show in the window's activity
+					// list like its commits (no undo label: none of them is an undo step).
+					const bool live = m == "sim_live_start" || m == "sim_live_stop" || m == "sim_seek";
+					if( ( ( m == "sim_bake" || live ) && simResult.get( "ok" ).asBool( false ) ) ||
 					    ( m == "sim_cancel" && simResult.get( "cancelled" ).asBool( false ) ) )
 						if( s->SimulationController() && s->IsHarnessLabelled() ) {
 							std::string what;
-							if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
+							if( m == "sim_seek" ) {
+								char at[64];
+								std::snprintf( at, sizeof( at ), "to %.4g s", simResult.get( "time" ).asNumber() );
+								what = at;
+							}
+							else if( live ) what = params.get( "simulation" ).asString();
+							else if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
 							else {
 								const JsonValue& jobs = simResult.get( "jobs" );
 								for( std::size_t i = 0; i < jobs.size(); ++i )
@@ -6703,7 +6710,7 @@ namespace RISE
 							// headRevision stays 0: no commit, and reading the head could wait behind a render.
 							entry.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
 								std::chrono::system_clock::now().time_since_epoch() ).count();
-							s->SimulationController()->RecordAgentActivity( entry );
+							s->SimulationController()->RecordAgentActivity( entry, /*coalesce=*/m == "sim_seek" );
 						}
 					return MakeSuccess( idValue, simResult );
 				}

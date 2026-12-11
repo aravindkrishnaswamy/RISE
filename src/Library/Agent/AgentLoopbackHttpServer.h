@@ -54,7 +54,7 @@ namespace RISE
 		//! CreateAdapter when a client sends `initialize` (one adapter, so one
 		//! AgentSession, per client) and OnSessionClosed after it has destroyed
 		//! that adapter (DELETE, LRU eviction, idle expiry, DropAllSessions,
-		//! shutdown).  The host must outlive the server.  Every callback runs
+		//! shutdown); `label` is the session's `harness:<name>#k`.  The host must outlive the server.  Every callback runs
 		//! with the server's session lock held: on the serve thread, or (doc 92
 		//! S8) on the thread that called DropAllSessions.
 		class IMcpSessionHost
@@ -67,7 +67,7 @@ namespace RISE
 			//! Return null to refuse (the client gets 503).
 			virtual std::unique_ptr<AgentMcpAdapter> CreateAdapter( const std::string& clientName ) = 0;
 
-			virtual void OnSessionClosed( const std::string& sessionId ) = 0;
+			virtual void OnSessionClosed( const std::string& sessionId, const std::string& label ) = 0;
 
 			//! Sizes the mutating rate limit (GuiFull is trusted, so higher).
 			virtual McpSessionClass SessionClass() const = 0;
@@ -237,6 +237,7 @@ namespace RISE
 			struct Session
 			{
 				std::string                       id;
+				std::string                       label;        //!< `harness:<name>#k`
 				std::unique_ptr<AgentMcpAdapter>  adapter;
 				std::int64_t                      lastUsedMs;
 			};
