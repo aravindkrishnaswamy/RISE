@@ -42,6 +42,15 @@ constexpr const char* StateFormatV2 = "rise.simulation.group.state.v2";
 constexpr double SimQuantum = 0x1p-22;
 double QuantizeTime(double t) { return std::round(t/SimQuantum)*SimQuantum; }
 
+// A live solver may finish inside the requested macro interval. Its last
+// offer then averages only the time it actually advanced, while the receiver
+// still integrates over the whole group interval. Cached and warm-start
+// rates retain their existing full-interval interpretation.
+double OfferedDoseDuration(bool cached,double offerTime,double start,double end)
+{
+ return !cached && offerTime>start && offerTime<end ? offerTime-start : end-start;
+}
+
 bool Fail(std::string& error, const std::string& message) { error = message; return false; }
 
 double FromF32(std::uint32_t bits) { float f; std::memcpy(&f, &bits, 4); return f; }
@@ -1154,11 +1163,14 @@ bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>&
  carry.assign(numbers.size(),0);
  if(l.carryDose.layout && !RemapGridNumbers(*l.carryDose.layout,l.carryDose.values,*layout,carry,error))return false;
  const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
- const bool stale=!members_[l.from]->cached && ((!multiPass && l.rawOfferTime<=stepStart_) || l.rawOfferTime<stepStart_);
+ // A completed producer has no next iterate to replace a warm-start rate.
+ const bool finishedAtStart=!members_[l.from]->cached && members_[l.from]->solver->Position().finished && members_[l.from]->solver->Position().time<=stepStart_;
+ const bool stale=!members_[l.from]->cached && (((!multiPass || finishedAtStart) && l.rawOfferTime<=stepStart_) || l.rawOfferTime<stepStart_);
+ const double sourceDt=OfferedDoseDuration(members_[l.from]->cached,l.rawOfferTime,stepStart_,stepEnd_);
  for(std::size_t q=0;q<numbers.size();++q) {
   if(!l.accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose)continue;
-  const double base=stale?0:numbers[q],target=base*dt+carry[q];
-  float f=static_cast<float>(base+carry[q]/dt);
+  const double base=stale?0:numbers[q],target=base*sourceDt+carry[q];
+  float f=static_cast<float>(sourceDt==dt ? base+carry[q]/dt : target/dt);
   if(target==0)f=0;
   else if((target>0 && double(f)*dt>target)||(target<0 && double(f)*dt<target))f=std::nextafter(f,0.0f);
   if(f==0)f=0;
@@ -1183,6 +1195,7 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
   if(schema.channels.size()!=l->accept.channels.size())return Fail(error,"dose offer channel count mismatch");
   for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l->accept.channels[c].name||schema.channels[c].units!=l->accept.channels[c].units||schema.channels[c].components!=l->accept.channels[c].components)return Fail(error,"dose offer channel schema mismatch");
   const bool stale=!members_[l->from]->cached && l->rawOfferTime<=stepStart_;
+  const double sourceDt=OfferedDoseDuration(members_[l->from]->cached,l->rawOfferTime,stepStart_,stepEnd_);
   if(!TransferSupport(raw,l->accept.doseTransfers,raw,error))return false;
   std::shared_ptr<const Bytes> fresh,served;
   if(!CanonicalizeSparseGridPair(*raw,l->served?*l->served:*raw,fresh,served,error))return false;
@@ -1198,7 +1211,8 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
   const auto oldDose=d;
   for(std::size_t q=0;q<d.size();++q) {
    if(!l->accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose){d[q]=0;continue;}
-   d[q]+=dt*((stale?0:a[q])-(l->served?b[q]:0));
+   const double produced=stale?0:a[q],delivered=l->served?b[q]:0;
+   d[q]+=sourceDt==dt ? dt*(produced-delivered) : produced*sourceDt-delivered*dt;
    if(!std::isfinite(d[q]))return Fail(error,"nonfinite integral dose ledger");
    if(std::fabs(d[q])<=1e-30)d[q]=0;
   }

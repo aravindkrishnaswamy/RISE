@@ -1,6 +1,7 @@
 #include "../src/Library/Simulation/SimulationGroup.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/SimulationPortAdapters.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -29,35 +30,37 @@ public:
  PulseSolver(bool source,double interval,double amplitude,bool steady=false,bool conserved=true,bool transfer=false):source_(source),interval_(interval),amplitude_(amplitude),steady_(steady),conserved_(conserved),transfer_(transfer){}
  bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string&)override {
   d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
-  d.cache.count=16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
+  d.cache.count=terminal_?2:16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
   PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
   d.capabilities.externalMacroStep=true;d.capabilities.rollback=true;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
  bool Advance(const AdvanceRequest& r,IFrameSink& sink,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
   stateBefore_=state_.t;++calls_;
-  const double dt=r.macroEnd-state_.t;
+  const double end=terminal_?std::min(r.macroEnd,interval_):r.macroEnd;
+  const double dt=end-state_.t;
   if(source_) {
    const double rate=dt==0?0:(steady_||state_.t<interval_*0.5?amplitude_:0);
-   auto bytes=Grid(rate,1e20,error,inactiveMomentum_);if(!bytes||!ports->Offer("dose",r.macroEnd,bytes,error))return false;
+   auto bytes=Grid(rate,1e20,error,inactiveMomentum_);if(!bytes||!ports->Offer("dose",end,bytes,error))return false;
   } else if(dt>0) {
    std::shared_ptr<const Bytes> b;auto status=ports->Accept("dose",state_.t,b,error);if(status!=PortStatus::Ready)return false;
    state_.lastRate=Rate(*b,"rate");state_.dose+=state_.lastRate*dt;state_.momentum+=Rate(*b,"momentum")*dt;
    if(state_.lastRate==0 && std::signbit(state_.lastRate)){error="negative-zero served rate";return false;}
   }
-  state_.t=r.macroEnd;
+  state_.t=end;
   if(publishFrames_) {auto bytes=Grid(state_.dose,0,error);if(!bytes||!sink.Publish(state_.next,"state",state_.t,bytes,{},error))return false;}
   ++state_.next;result.position=Position();return true;
  }
  bool Checkpoint(Bytes& out,std::string& e)override {return RISECBOR64::Encode(V::ArrayValue({V::Float(state_.t),V::Float(state_.dose),V::Float(state_.lastRate),V::Signed(state_.next),V::Float(state_.momentum)}),out,&e);}
  bool Restore(const Bytes& in,std::string& e)override {V v;if(!RISECBOR64::DecodeCanonical(in,v,&e)||v.GetType()!=V::Array||v.GetArray().size()!=5)return false;const auto&a=v.GetArray();state_.t=a[0].GetFloat();state_.dose=a[1].GetFloat();state_.lastRate=a[2].GetFloat();state_.next=static_cast<std::int64_t>(a[3].GetIntegerArgument());state_.momentum=a[4].GetFloat();return true;}
- SolverPosition Position()const override{return {state_.t,state_.next,state_.t>=15*interval_};}
+ SolverPosition Position()const override{return {state_.t,state_.next,state_.t>=(terminal_?interval_:15*interval_)};}
  void RequestStop()override{}
  bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string&)override {token=std::make_shared<Token>(state_);return true;}
  bool RestoreState(const SolverStateToken& token,std::string&)override {state_=dynamic_cast<const Token&>(token);return true;}
  void StartOfStep(){startOfStep_=true;}
  void PublishFrames(){publishFrames_=true;}
  void InactiveMomentum(){inactiveMomentum_=true;}
+ void FinishAtFirstOutput(){terminal_=true;}
  double Momentum()const{return state_.momentum;}
  double Dose()const{return state_.dose;} double LastRate()const{return state_.lastRate;}
  bool HasCouplingVeto()const override{return (veto_ && state_.t-stateBefore_>vetoLimit_) || (rejectFrom_>=0 && stateBefore_>=rejectFrom_);}
@@ -67,17 +70,41 @@ public:
  int Calls()const{return calls_;}
 private:
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
- bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false;
+ bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false,terminal_=false;
  bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
 };
 struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
-Pair Make(double fps,double amplitude,bool implicit,bool fresh,bool steady=false,bool start=true,bool conserved=true,bool transfer=false) {
+Pair Make(double fps,double amplitude,bool implicit,bool fresh,bool steady=false,bool start=true,bool conserved=true,bool transfer=false,bool terminal=false) {
  Pair p;p.group=std::make_unique<SimulationGroup>();auto sink=std::make_unique<PulseSolver>(false,1/fps,amplitude,steady,conserved,transfer);p.sink=sink.get();std::string e;
  GroupPolicy policy;policy.order=fresh?ExchangeOrder::GaussSeidel:ExchangeOrder::Jacobi;policy.subIterations=implicit?12:1;policy.convergenceTolerance=1e-8;policy.absoluteTolerance=1e-30;policy.relaxation=0.5;policy.aitken=true;
- bool ok=p.group->AddMember("source",std::make_unique<PulseSolver>(true,1/fps,amplitude,steady,conserved,transfer),V::MapValue({}),e)&&p.group->AddMember("sink",std::move(sink),V::MapValue({}),e)&&p.group->Connect({"source","dose","sink","dose"},e)&&p.group->Configure(policy,EmptySceneInputs(),e);
+ auto producer=std::make_unique<PulseSolver>(true,1/fps,amplitude,steady,conserved,transfer);if(terminal)producer->FinishAtFirstOutput();
+ bool ok=p.group->AddMember("source",std::move(producer),V::MapValue({}),e)&&p.group->AddMember("sink",std::move(sink),V::MapValue({}),e)&&p.group->Connect({"source","dose","sink","dose"},e)&&p.group->Configure(policy,EmptySceneInputs(),e);
  if(start)ok=ok&&p.group->Start(e);Check(ok,"configure pulse group",e);return p;
 }
 std::string Format(const Bytes& b){V v;std::string e;if(!RISECBOR64::DecodeCanonical(b,v,&e))return "bad";return v.Find("format")->GetText();}
+// The final physical output may lie before, after, or exactly on the first
+// dyadic macro boundary. A constant source has the independent dose A / fps.
+void TerminalPulse(double fps,double amplitude,bool implicit,bool fresh) {
+ const std::string label="terminal "+std::to_string(fps)+(amplitude>0?" positive":" negative")+(implicit?" implicit":" staggered")+(fresh?" GaussSeidel":" Jacobi");
+ auto p=Make(fps,amplitude,implicit,fresh,true,true,true,false,true);std::string e;
+ const double expected=amplitude/fps;
+ bool ok=p.group->StepMacro(e);Check(ok,label+" first step",e);if(!ok)return;
+ Bytes state;MemoryCheckpointSink stream;
+ ok=p.group->Checkpoint(state,e)&&p.group->CheckpointTo(stream,e);
+ auto resumed=Make(fps,amplitude,implicit,fresh,true,false,true,false,true);
+ auto streamed=Make(fps,amplitude,implicit,fresh,true,false,true,false,true);MemoryCheckpointSource source(stream.bytes);
+ ok=ok&&resumed.group->Restore(state,e)&&streamed.group->RestoreFrom(source,e);
+ Check(ok,label+" restores before or after the terminal boundary",e);if(!ok)return;
+ for(unsigned step=0;step<6;++step) {
+  Check(amplitude>0?p.sink->Dose()<=expected:p.sink->Dose()>=expected,label+" never overshoots actual source duration");
+  ok=p.group->StepMacro(e)&&resumed.group->StepMacro(e)&&streamed.group->StepMacro(e);
+  Check(ok,label+" drains after source completion",e);if(!ok)return;
+  Bytes a,b,c;ok=p.sink->Checkpoint(a,e)&&resumed.sink->Checkpoint(b,e)&&streamed.sink->Checkpoint(c,e);
+  Check(ok&&a==b&&a==c,label+" terminal delivery replays bit-identically",e);
+ }
+ Check(std::fabs(p.sink->Dose()-expected)<=1e-30,label+" delivers exactly the terminal dose");
+ Check(p.group->Checkpoint(state,e)&&Format(state)=="rise.simulation.group.state.v1",label+" terminal carry drains to v1",e);
+}
 void Pulse(double fps,double amplitude,bool implicit,bool fresh) {
  auto p=Make(fps,amplitude,implicit,fresh);std::string e;Check(p.group->StepMacro(e),"pulse step",e);const double expected=Number(F32(amplitude))*p.group->Time();
  Check(std::round(p.group->Time()/0x1p-22)*0x1p-22==p.group->Time(),"dose group events lie on simQuanta");
@@ -211,6 +238,7 @@ void StateOnlyVeto() {
 
 }
 int main(){
+ for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
  StartOfStepDose();StateOnlyVeto();
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
