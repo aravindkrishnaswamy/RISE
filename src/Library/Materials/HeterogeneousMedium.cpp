@@ -22,6 +22,7 @@
 #include "../Painters/Atan2ScalarPainter.h"
 #include "../Painters/PainterChannelScalarPainter.h"
 #include "../Painters/BlendPainter.h"
+#include "../Painters/CheckerPainter.h"
 #include "../Painters/RampPainter.h"
 #include <set>
 #include "HenyeyGreensteinPhaseFunction.h"
@@ -80,6 +81,7 @@ namespace
     if(!color||!seenColors.insert(color).second)continue;
     if(const auto* expression=dynamic_cast<const ExpressionPainter*>(color))program(expression->GetProgram());
     else if(const auto* blend=dynamic_cast<const BlendPainter*>(color)){colors.push_back(&blend->GetA());colors.push_back(&blend->GetB());colors.push_back(&blend->GetMask());}
+    else if(const auto* checker=dynamic_cast<const CheckerPainter*>(color)){colors.push_back(&checker->GetEmissionChildA());colors.push_back(&checker->GetEmissionChildB());}
     else if(const auto* ramp=dynamic_cast<const RampPainter*>(color))colors.push_back(&ramp->GetInput());
    }
   }
