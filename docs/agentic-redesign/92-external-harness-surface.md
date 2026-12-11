@@ -896,7 +896,8 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     shows "<client> · full control · Revoke" whenever Full is on (Revoke = Off). The Harness activity
     list polls every 0.5 s while Full is on.
   - **Deferred, no code:** `render` results' `camera` / `viewportCamera` (viewport parity) and
-    `AgentViewportReadTest`'s `viewportCamera`; the first-commit banner (the pill is persistent).
+    `AgentViewportReadTest`'s `viewportCamera` (both shipped in [doc 93](93-external-harness-parity.md) P6, as `renderCamera`, `viewportCamera` and `sameView`);
+    the first-commit banner (the pill is persistent).
     (`sim_bake`, deferred here, is now shown: S7, as built.)
 
 ### S10 — Scene lifecycle verbs: `save_scene`, `new_scene`
