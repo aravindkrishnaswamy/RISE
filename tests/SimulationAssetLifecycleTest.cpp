@@ -406,6 +406,36 @@ int main() {
    if(raster&&!raster->LastRenderCompleted())std::cerr<<"prepared hyperspectral error: "<<raster->LastError()<<std::endl;
    check(raster&&raster->LastRenderCompleted()&&preparation.prepared==1&&preparation.acquired==1&&preparation.released==1&&preparation.time==2.5,"prepared hyperspectral still prepares target time and releases freeze");
   }
+  {
+   // A scalar expression is a supported identity wrapper around the grid;
+   // static fire must not keep the bake from the wrapper's initial frame.
+   std::ifstream input(staticScene);
+   std::string wrappedText((std::istreambuf_iterator<char>(input)),{});
+   const std::string direct="channel_temperature painter temperature\n";
+   const auto at=wrappedText.find(direct);
+   if(at!=std::string::npos)wrappedText.replace(at,direct.size(),"channel_temperature painter wrapped-temperature\n");
+   wrappedText.insert(wrappedText.find("multichannel_heterogeneous_medium\n"),"scalar_painter\n{\nname wrapped-temperature\nexpression sample_scalar(temperature)\n}\n");
+   const auto wrappedScene=dir/"wrapped-grid-fire.RISEscene";
+   {std::ofstream out(wrappedScene);out<<wrappedText;}
+   IJobPriv* wrappedApi=nullptr;
+   const bool loaded=RISE_CreateJobPriv(&wrappedApi)&&wrappedApi&&wrappedApi->LoadAsciiSceneViaCst(wrappedScene.string().c_str());
+   check(loaded,"expression-wrapped fire grid fixture loads");
+   auto* wrappedJob=dynamic_cast<Job*>(wrappedApi);
+   if(loaded&&wrappedJob) {
+    const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(wrappedJob->GetMedium("fire"));
+    const Point3 point(5e-7,5e-7,5e-7);
+    const double before=fire?fire->LookupTemperature(point):0;
+    unsigned installed=0;
+    const bool advanced=Implementation::InstallSimulatedMeshesAtTime(*wrappedJob,1,installed,error);
+    RayIntersectionGeometric probe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);
+    probe.ptIntersection=point;
+    const auto* grid=wrappedJob->GetScalarPainters()->GetItem("temperature");
+    check(advanced&&grid&&grid->GetValuesAt(probe).v[0]>899,"wrapped fire source grid advances to 900 K");
+    check(advanced&&fire&&before>799&&fire->LookupTemperature(point)>before+90,
+     "fire rebakes when a sample_scalar expression's grid advances");
+   }
+   if(wrappedApi)wrappedApi->release();
+  }
   if(spectralApi)spectralApi->release();
  }
  {
