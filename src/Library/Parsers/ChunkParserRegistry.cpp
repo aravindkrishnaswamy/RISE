@@ -6846,6 +6846,42 @@ namespace RISE
 
 			// M7 prerequisites: a particle set (points.v1) read from a simulation
 			// cache, each point a sphere (docs/SIMULATION_SOLVER_CONTRACT.md).
+			struct SimulatedGridScalarPainterAsciiChunkParser : public IAsciiChunkParser
+			{
+				bool Finalize(const ParseStateBag& bag,IJob& job) const override {
+					const std::string output=bag.GetString("output",""),channel=bag.GetString("channel","temperature"),
+						end=bag.GetString("end_policy","cache"),missing=bag.GetString("missing_frame","hold"),fidelity=bag.GetString("fidelity","preview");
+					SimulatedGridScalarPainterOptions options;
+					options.output=output.c_str();options.channel=channel.c_str();options.endPolicy=end.c_str();
+					options.missingFrame=missing.c_str();options.fidelity=fidelity.c_str();
+					options.timeOffset=bag.GetDouble("time_offset",0);options.timeScale=bag.GetDouble("time_scale",1);
+					if(bag.Has("cache")==bag.Has("source")) {
+						SetFinalizeDiagIfEmpty("simulated_grid_scalar_painter requires exactly one cache or source");return false;
+					}
+					const std::string name=bag.GetString("name","noname");
+					return bag.Has("source")?job.AddSimulatedGridScalarPainterFromSimulation(name.c_str(),bag.GetString("source").c_str(),options):
+						job.AddSimulatedGridScalarPainter(name.c_str(),bag.GetString("cache").c_str(),options);
+				}
+				const ChunkDescriptor& Describe() const override {
+					static const ChunkDescriptor d=[] {
+						ChunkDescriptor cd;cd.keyword="simulated_grid_scalar_painter";cd.category=ChunkCategory::Painter;
+						cd.description="World-space scalar channel sampled from a grid.v1 simulation cache; frame changes follow scene time. Unbaked preview sources sample zero until bound.";
+						auto P=[&cd]()->ParameterDescriptor&{cd.parameters.emplace_back();return cd.parameters.back();};
+						{auto& p=P();p.name="name";p.kind=ValueKind::String;p.description="Unique scalar painter name";p.defaultValueHint="noname";}
+						{auto& p=P();p.name="source";p.kind=ValueKind::Reference;p.referenceCategories={ChunkCategory::Simulation};p.semantics.pipe=ParameterPipe::Other;p.semantics.note="Resolves against the simulation table";p.description="Simulation and grid output, <simulation>.<output>; exclusive with cache";}
+						{auto& p=P();p.name="cache";p.kind=ValueKind::String;p.description="Native simulation cache directory; exclusive with source";}
+						{auto& p=P();p.name="output";p.kind=ValueKind::String;p.description="grid.v1 output name; required for a cache binding";}
+						{auto& p=P();p.name="channel";p.kind=ValueKind::String;p.description="Single-component grid channel";p.defaultValueHint="temperature";}
+						{auto& p=P();p.name="time_offset";p.kind=ValueKind::Double;p.description="Scene time offset before scaling";p.defaultValueHint="0";p.unitLabel="s";}
+						{auto& p=P();p.name="time_scale";p.kind=ValueKind::Double;p.description="Nonzero playback rate";p.defaultValueHint="1";}
+						{auto& p=P();p.name="end_policy";p.kind=ValueKind::Enum;p.enumValues={"cache","hold","loop","error"};p.description="Outside-cache playback policy";p.defaultValueHint="cache";}
+						{auto& p=P();p.name="missing_frame";p.kind=ValueKind::Enum;p.enumValues={"hold","hide"};p.description="Unbaked preview frame keeps the last frame or samples zero";p.defaultValueHint="hold";}
+						{auto& p=P();p.name="fidelity";p.kind=ValueKind::Enum;p.enumValues={"preview","predictive"};p.description="Predictive requires a complete qualified cache and every frame";p.defaultValueHint="preview";}
+						return cd;
+					}();return d;
+				}
+			};
+
 			struct SimulatedPointsGeometryAsciiChunkParser : public IAsciiChunkParser
 			{
 				bool Finalize( const ParseStateBag& bag, IJob& pJob ) const override
@@ -15647,6 +15683,7 @@ namespace RISE
 		add( "plymesh_geometry",                      std::make_unique<PLYMeshGeometryAsciiChunkParser>() );
 		add( "simulated_mesh_geometry",               std::make_unique<SimulatedMeshGeometryAsciiChunkParser>() );
 		add( "simulated_points_geometry",             std::make_unique<SimulatedPointsGeometryAsciiChunkParser>() );
+				add( "simulated_grid_scalar_painter", std::make_unique<SimulatedGridScalarPainterAsciiChunkParser>() );
 		add( "gltfmesh_geometry",                     std::make_unique<GLTFMeshGeometryAsciiChunkParser>() );
 		add( "gltf_import",                           std::make_unique<GLTFImportAsciiChunkParser>() );
 		add( "circulardisk_geometry",                 std::make_unique<CircularDiskGeometryAsciiChunkParser>() );
