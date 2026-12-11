@@ -54,6 +54,7 @@
 #include "../src/Library/Utilities/SobolSampler.h"
 #include "../src/Library/Utilities/ThreadPool.h"
 #include "TestTempDir.h"
+#include "../src/Library/Utilities/SMSPhotonMap.h"
 #include "../src/Library/Utilities/IndependentSampler.h"
 #include "../src/Library/Managers/LightManager.h"
 #include "../src/Library/Scene.h"
@@ -844,6 +845,15 @@ namespace
 }
 
 namespace {
+class CountedAreaObject : public Object {
+public:
+ mutable unsigned draws=0;
+ explicit CountedAreaObject(const IGeometry* geometry):Object(geometry) {}
+ void SampleAreaLightPoint(Point3* point,Vector3* normal,Point2* uv,const Point3& random,
+  bool& buried,bool& hasColor,RISEPel& color) const override {
+  ++draws;Object::SampleAreaLightPoint(point,normal,uv,random,buried,hasColor,color);
+ }
+};
 void TestAreaLightTemperature(const fs::path& scratch) {
  Fixture fx;fx.n=2;fx.count=1;fx.velocities=false;
  auto frame=fx.Frame(0);frame.positions={Bits(0),Bits(0),Bits(0),Bits(5),Bits(0),Bits(0)};
@@ -868,7 +878,7 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  Check(WriteCache(overlapRoot,fx,96,1,"preview",{{0,frame}}),"overlap area cache");
  options.areaLightMinTemperatureK=500;options.source.colorAttribute="temperature";
  cloud=Bind(overlapRoot,options,error);Check(cloud!=nullptr,"overlap area cloud binds",error);if(!cloud)return;
- Object* object=new Object(cloud);object->FinalizeTransformations();
+ Object* object=new CountedAreaObject(cloud);object->FinalizeTransformations();
  unsigned buriedCount=0;bool allColors=true;constexpr unsigned count=65536;
  for(unsigned i=0;i<count;++i) {
   bool buried=false,hasColor=false;RISEPel color;
@@ -905,6 +915,11 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  }
  Check(std::abs(double(successful)/16384-.75)<.015,"V2 SampleLight counts buried proposals as failed draws");
  Check(payloadCorrect && successful>0,"V2 SampleLight evaluates and carries live temperature color");
+ auto* counted=static_cast<CountedAreaObject*>(object);counted->draws=0;
+ SMSPhotonMap photonMap;photonMap.Build(*emissionScene,128);
+ // Build estimates total and per-emitter power (two 4096-draw grids),
+ // followed by exactly the requested photon attempts, including burial.
+ Check(counted->draws==2*4096+128,"V2 SMS photon attempts include buried draws in the fixed budget");
  lightSampler->release();emissionScene->release();emissionObjects->release();lights->release();
  auto* ior=new UniformScalarPainter(1.5);
  auto* refractor=new PerfectRefractorMaterial(*vertexPainter,*ior);
@@ -939,6 +954,29 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  }
  Check(std::abs(moment/count-weightedMoment/weight)<.004,"V2 affine samples match independent world-area second moment");
  object->release();cloud->release();
+ Fixture moving;moving.n=1;
+ const auto motionRoot=scratch/"area-motion";
+ Check(WriteCache(motionRoot,moving,97,moving.count),"area shutter cache");
+ options.motionBlur=true;options.areaLightMinTemperatureK=250;
+ cloud=Bind(motionRoot,options,error);
+ const RenderTimeSupport support{.5,.4375,.5625};
+ Check(cloud && cloud->PrepareAssetForRender(support,error,nullptr),"area shutter cloud prepared",error);
+ if(cloud) {
+  const auto frame=moving.Frame(2);
+  bool correct=true;
+  for(double fraction:{0.,.5,1.}) {
+   SampleTimeScope scope(support.open+fraction*(support.close-support.open));
+   SimulatedPointsGeometry::AreaLightSample sample;
+   cloud->SampleAreaLightPoint(Point3(.27,.63,.1),sample);
+   for(unsigned axis=0;axis<3;++axis) {
+    const double center=Value(frame.positions[axis])+Value(frame.velocities[axis])*(fraction-.5)*.125;
+    const double surface=sample.point[axis]-sample.normal[axis]*Value(frame.radii[0]);
+    correct=correct && sample.valid && std::abs(surface-center)<1e-12;
+   }
+  }
+  Check(correct,"V2 raw area samples follow shutter-time particle centers");
+  cloud->release();
+ }
 
 }
 }
