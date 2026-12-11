@@ -7,6 +7,8 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Utilities/FireProductionCompute.h"
+#include "../src/Library/Utilities/ExactContentHashMemo.h"
+#include <thread>
 #include "../src/Library/Utilities/FireProductionAdvection.h"
 #include "../src/Library/Utilities/FireProductionTables.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
@@ -750,6 +752,63 @@ namespace
 			[relative](float a,float b){return NearFloat(a,b,relative);});
 	}
 
+	bool SameLimiterWithin(const RISE::FireProductionRemapRequest&,std::size_t,
+		float first,float second,float relative)
+	{
+		return NearFloat(first,second,relative);
+	}
+
+	void Phase0CPUUtilities()
+	{
+		using namespace RISE::FireContentHash;
+		SourceMemo memo;
+		std::array<std::array<unsigned char,4>,4> packets={{{{1,2,3,4}},{{2,3,4,5}},{{3,4,5,6}},{{4,5,6,7}}}};
+		unsigned hashes=0;
+		bool exact=true;
+		for(unsigned repeat=0;repeat<8;++repeat)for(unsigned i=0;i<packets.size();++i){
+			const std::array<Span,2> spans={{{packets[i].data(),packets[i].size()},{nullptr,0}}};
+			const auto value=memo.Evaluate(spans,[&](){++hashes;return std::uint64_t(10+4*i);});
+			exact=exact&&value==10+4*i;
+		}
+		Check(exact,"phase0 memo interleaving preserves exact content hash values");
+		Check(hashes==4,"phase0 memo retains four interleaved immutable packets");
+		packets[0][0]=99;
+		const std::array<Span,2> changed={{{packets[0].data(),packets[0].size()},{nullptr,0}}};
+		const unsigned before=hashes;
+		Check(memo.Evaluate(changed,[&](){++hashes;return UINT64_C(108);})==108&&hashes==before+1,
+			"phase0 memo mutation at same address recomputes the hash");
+		const std::array<Span,2> shorter={{{packets[0].data(),3},{nullptr,0}}};
+		Check(memo.Evaluate(shorter,[&](){++hashes;return UINT64_C(104);})==104&&hashes==before+2,
+			"phase0 memo span length participates in identity");
+		SourceMemo concurrent;
+		unsigned concurrentHashes=0;
+		std::array<std::thread,4> threads;
+		std::array<bool,4> threadExact={{true,true,true,true}};
+		for(unsigned i=0;i<threads.size();++i) threads[i]=std::thread([&,i](){
+			const std::array<Span,1> spans={{{packets[i].data(),packets[i].size()}}};
+			for(unsigned repeat=0;repeat<32;++repeat){
+				const auto value=concurrent.Evaluate(spans,[&](){++concurrentHashes;return std::uint64_t(100+i);});
+				threadExact[i]=threadExact[i]&&value==100+i;
+			}
+		});
+		for(auto& thread:threads)thread.join();
+		Check(std::all_of(threadExact.begin(),threadExact.end(),[](bool v){return v;}),
+			"phase0 memo concurrent callers retain their exact values");
+		Check(concurrentHashes==4,"phase0 memo concurrent four-packet reuse hashes each once");
+		RISE::FireProductionRemapRequest flat=PeriodicRequest(7,1,0.3f);
+		flat.values.assign(7,0.1f);
+		Check(SameLimiterWithin(flat,3,0.25f,1.0f,2.0e-5f),
+			"phase0 limiter exactly flat reconstruction is alpha-independent");
+		Check(!SameLimiterWithin(flat,3,-0.5f,-0.5f,2.0e-5f)&&
+			!SameLimiterWithin(flat,3,1.5f,1.5f,2.0e-5f),
+			"phase0 limiter invalid alpha is rejected even on a flat field");
+		RISE::FireProductionRemapRequest sloped=flat;
+		sloped.values={0.0f,0.0f,0.0f,0.5f,1.0f,1.0f,1.0f};
+		Check(!SameLimiterWithin(sloped,3,0.25f,1.0f,2.0e-5f),
+			"phase0 limiter rejects a materially changed PPM reconstruction");
+
+	}
+
 	bool SameRemapWithin( const RISE::FireProductionRemapResult& cpu,
 		const RISE::FireProductionRemapResult& gpu, float relative )
 	{
@@ -872,6 +931,11 @@ namespace
 int main( int argc, char** argv )
 {
 	using namespace RISE;
+	if(argc==2&&std::strcmp(argv[1],"--phase0-cpu-utilities")==0){
+		Phase0CPUUtilities();
+		std::cout<<"Phase0 CPU utilities: "<<failures<<" failed\n";
+		return failures?1:0;
+	}
 	if( argc==2 && std::strcmp(argv[1],"--fire-production-metal-capability")==0 ) {
 		FireProductionComputeCapability probe;
 		if( !QueryFireProductionComputeCapability(probe) ) {

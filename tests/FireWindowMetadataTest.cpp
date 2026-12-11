@@ -170,6 +170,20 @@ int Compare(const std::string& label, const FireCapstoneOptions& base, const Set
 	Check(SameWindow(launch.window, metadata.window), label + ": window plan",
 		Hex(launch.window.targetTimeS) + " vs " + Hex(metadata.window.targetTimeS));
 	if (caseRecordId) *caseRecordId = metadata.caseRecordId;
+	// Identity pins captured from the unfactored driver/planner before this refactor.
+	const std::pair<const char*,const char*> identityPins[]={
+		{"methane 0.3 m 33 kW tier 4 cpu bare","b119f383b90a320887f474174d82b142919eae5f802316661b0af5b691b9c6a1"},
+		{"methane 0.3 m 33 kW tier 4 cpu soot defaults","9bb29a1dce270ecc5dd4b85b88f531f422645793d914e4c3fda8e868ec6bc3fc"},
+		{"methane 0.3 m 33 kW tier 4 cpu all options","21f0ee0a9f130a1fefad36bed743a486ead91d6a922d11815b59fe8331748633"},
+		{"propane 0.3 m 33 kW tier 4 cpu bare","5516cb1a2a86c71693b7f028fb2266db400b8b09687565e70be48b66a0b46de7"},
+		{"propane 0.3 m 33 kW tier 4 cpu soot defaults","97cea4954dfcac55ddb57a8b2f4d053b1cd7ba01ae6fcd6c6d9fff75e41c4a31"},
+		{"propane 0.3 m 33 kW tier 4 cpu all options","70ec5c532cfb3f66d8ccdb939f89cbdba4c76a1e7402ce1d975aac17bfded01c"},
+		{"wood 0.3 m 33 kW tier 4 cpu bare","a2fa031f2851a38f42d5b7bccb701e5129b0964fd5909b484b1b34942447bdc9"},
+		{"wood 0.3 m 33 kW tier 4 cpu soot defaults","575219c99b5084052b346f9978ee0821342de1b98ca369049842f4dd16fe2f80"},
+		{"wood 0.3 m 33 kW tier 4 cpu all options","c9739449eb8e478d694a41d2f0f0f68e37b70c32621369fd03fc26798f8d3479"},
+	};
+	for(const auto& pin:identityPins)if(label==pin.first)
+		Check(metadata.caseRecordId==pin.second,label+": pre-refactor case identity");
 	if (launchCode == 0 && metadataCode == 0) {
 		++tally.succeeded;
 		// No solver state: FireCase's one-byte-per-cell pilot mask is the largest thing it builds.
