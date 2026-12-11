@@ -15,7 +15,7 @@
 #define IOBJECT_
 
 #include "IReference.h"
-#include "../Color/Color.h"
+#include "../Utilities/Color/Color.h"
 #include "ITransformable.h"
 #include "IEnumCallback.h"
 #include "../Utilities/BoundingBox.h"
