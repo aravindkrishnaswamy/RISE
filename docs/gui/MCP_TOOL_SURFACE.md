@@ -290,6 +290,9 @@ unknown), pid, dependsOn, waitingFor?, detail?, error?, log?}`, `state` one of `
   found next to the `rise` binary, `bin/tools/rise_sim`); the default read posture allows only the five
   read verbs, so `sim_bake` needs `--agent-autonomy=commit`. The live verbs need an in-app viewport and
   answer `{ok:false, supported:false}` headless (not an RPC error, the `render_cancel` honesty convention).
+- **External sessions** (doc 92 S7, as built): `sim_bake` needs a saved document and bakes only inside
+  `<root>/caches/`; its result adds `scene`, and its jobs carry `requester`. In a full-control window
+  `sim_cancel` reaches only the session's own bakes. Review sessions see neither.
 - **Resume** is `sim_bake` of the same simulation: a partial cache of the current key is continued from its
   checkpoint.
 - **Annotations.** Under `--agent-autonomy=read` the six control tools carry the read-refusal note; under

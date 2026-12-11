@@ -128,7 +128,9 @@ Posture per class (doc 92 section 3.2, as built):
 | `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
 | `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
 | `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
-| `sim_cancel` / `sim_live_start` / `sim_live_stop` / `sim_seek` | shown | shown | hidden |
+| `sim_bake` (S7; from the saved scene, only into the root's `caches/`) | shown | hidden | shown |
+| `sim_cancel` | shown | hidden | shown; only bakes this session started |
+| `sim_live_start` / `sim_live_stop` / `sim_seek` | shown (answer `supported:false`) | hidden | hidden |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -166,8 +168,10 @@ after 5 s; call again.
   "<client> - full control" with a **Revoke** button. Switching to **Off** (or Revoke, which
   sets Off) is the revoke: no harness edit lands after it begins, the record is removed, every
   harness session is dropped, and render jobs the harness started are cancelled (queued ones
-  end at once, running ones are interrupted and then killed). Moving from Full to Review does
-  the same cancellation. Jobs started in the app or by a headless session are not touched.
+  end at once, running ones are interrupted and then killed). Simulation bakes the harness
+  started stop at a checkpoint and can be resumed. Moving from Full to Review, and quitting the
+  app, do the same. Jobs and bakes started in the app or by a headless session are not touched,
+  nor is a harness's bake once you ask for that bake yourself.
 - **Path rule (S7).** A NEW output location a harness writes into scene text (a render
   `pattern`, a hyperspectral prefix, a simulation `cache`) must land strictly inside the project
   root's `rendered/` (file outputs) or `caches/` (simulation caches), with no `..` and no `~`;
@@ -364,7 +368,10 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
 - The worker never writes under your project: it renders into a private per-user job directory
   and RISE copies the result into `<root>/rendered/`. The scene needs a project root, so an
   untitled scene is refused. Start is also refused while any simulation in the scene is not
-  baked and current; `sim_bake` is hidden from external sessions, so bake in the app first.
+  baked and current: `save_scene`, `sim_bake`, `sim_wait`, then start the job. `sim_bake` runs
+  from the saved file and writes only inside `<root>/caches/`. A simulation whose cache is
+  elsewhere, or that names no `cache`, is refused until you set `cache caches/<name>` on it or
+  bake it in the app.
 - Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)
