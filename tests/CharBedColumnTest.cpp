@@ -84,6 +84,18 @@ void BedCells(){
  CellForcing invalid=evap;invalid.cellHeightM=std::numeric_limits<double>::quiet_NaN();
  Check(!AdvanceCell(m,wet,invalid,noRad,.1,untouched,e)&&untouched.state.temperatureK==4321,"nonfinite forcing refuses transactionally");
 
+ // A requested rate below the inventory cap must preserve an exact endpoint
+ // energy balance even when (dt * rate) / dt rounds to a neighbouring double.
+ for(double endpoint:{300.0,m.water.boilingTemperature}) {
+  CellState boundary;boundary.waterMassKGPerM2=1;boundary.temperatureK=endpoint;
+  CellForcing balanced;balanced.gasTemperatureK=endpoint;
+  const double dt=endpoint==300.0?.1:.7;
+  balanced.requestedWaterEvaporationKGPerM2S=.1;
+  balanced.depositionEnthalpyWPerM2=balanced.requestedWaterEvaporationKGPerM2S*m.water.LatentHeat(endpoint);
+  StepResult result;
+  Check(Advance(m,boundary,balanced,noRad,dt,result)&&result.state.temperatureK==endpoint,
+   endpoint==300.0?"isothermal evaporation at 300 K accepts an uncapped requested rate":"isothermal evaporation at boiling accepts an uncapped requested rate");
+ }
 }
 }
 int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
