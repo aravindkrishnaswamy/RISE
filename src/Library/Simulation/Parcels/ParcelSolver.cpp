@@ -288,7 +288,7 @@ bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error
 }
 
 bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& error) {
- PointsFrame frame;frame.velocityUnits="m/s";
+ PointsFrame frame;
  PointAttribute mass{"mass","kg",1,{}},multiplicity{"multiplicity","1",1,{}},temperature{"temperature","K",1,{}};
  for(std::size_t i=0;i<s_.parcels.Size();++i) {
   const Parcel p=s_.parcels.Get(i);if(p.mass==0)continue;
@@ -298,6 +298,7 @@ bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& e
   frame.radii.push_back(F32(r));mass.values.push_back(F32(p.mass));multiplicity.values.push_back(F32(p.multiplicity));
   double fraction=0;temperature.values.push_back(F32(c_.substance.TemperatureFromEnthalpy(p.specificEnthalpy,fraction)));
  }
+ if(!frame.velocities.empty())frame.velocityUnits="m/s";
  frame.attributes={std::move(mass),std::move(multiplicity),std::move(temperature)};
  auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,Budget,*points,error))return false;
  Bytes sources;
@@ -309,7 +310,11 @@ bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& e
  ++result.framesPublished;++s_.next;s_.finished=s_.next==c_.frames;return true;
 }
 bool ParcelSolver::Offer(IPortExchange* ports,std::string& error) {
- return !ports || ports->Offer("continuum_sources",s_.time,std::make_shared<Bytes>(s_.lastSources),error);
+ if(!ports)return true;
+ // Interior output offers observe the accumulated dose without committing or
+ // resetting the held macro state. The final offer still uses the whole dose.
+ Bytes sources;if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,error))return false;}else sources=s_.lastSources;
+ return ports->Offer("continuum_sources",s_.time,std::make_shared<Bytes>(std::move(sources)),error);
 }
 bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,AdvanceResult& result,std::string& error) {
  result=AdvanceResult{};if(!started_)return Fail(error,"start or restore parcels before Advance");
@@ -325,8 +330,8 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
    s_.macroActive=false;s_.segmentCount=s_.segmentIndex=0;if(!Offer(ports,error))return false;
   }
   if(s_.time==c_.OutputTime(s_.next)) {
-   if(!Publish(sink,result,error))return false;
-   if(!macro && !s_.macroActive){if(!Offer(ports,error))return false;return Done(result,s_.finished?AdvanceResult::Status::Finished:AdvanceResult::Status::Advanced);}
+   if(!Publish(sink,result,error) || !Offer(ports,error))return false;
+   if(!macro)return Done(result,s_.finished?AdvanceResult::Status::Finished:AdvanceResult::Status::Advanced);
   }
   if(s_.finished)return Done(result,AdvanceResult::Status::Finished);
   if(s_.time==target && !s_.macroActive){if(!Offer(ports,error))return false;return Done(result,AdvanceResult::Status::Advanced);}

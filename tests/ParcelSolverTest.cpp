@@ -246,5 +246,16 @@ int main(){
  Check(singleOK && result.framesPublished==2 && result.position.nextIndex==previousIndex+1
   && result.position.time==1.0/32,
   "NextOutput after stopped macro publishes one index at t=0.03125 (payloads="+std::to_string(result.framesPublished)+", time="+std::to_string(result.position.time)+")");
+ // Partial publication/checkpointing must not reset the full macro dose or
+ // resample the held medium. Compare complete bytes against uninterrupted work.
+ if(singleOK) {
+  MemoryCheckpointSink partialStream;singleOK=singleOutput->CheckpointTo(partialStream,error);
+  auto partialRestored=New(hotParams,rd,error);MemoryCheckpointSource partialSource(partialStream.bytes);Sink partialTail;Offers partialOffers;
+  singleOK=singleOK && partialRestored && partialRestored->RestoreFrom(partialSource,error)
+   && partialRestored->Advance(macro,partialTail,&partialOffers,nullptr,result,error);
+  Check(singleOK && partialTail.frames[{2,"parcels"}]==spanningSink.frames[{2,"parcels"}]
+   && partialOffers.sourceHistory[macro.macroEnd]==spanningOffers.sourceHistory[macro.macroEnd],
+   "interior NextOutput plus streamed restore preserves full macro source dose and particles");
+ }
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
