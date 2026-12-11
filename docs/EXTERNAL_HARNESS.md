@@ -239,6 +239,26 @@ them before `insert_chunk`.
 - `outline:true` with `offset` pages the outline; `kinds:["film"]` or `chunks:["name"]` select
   pieces (same paging).
 
+### Passes your model answers: `build_element`, `light_scene`, `populate_scene`, `environment_scene`, `frame_scene`
+
+In the app these five send a focused prompt to the user's provider. RISE never spends the user's API
+key for a harness, so here they hand the prompt to you (Headless at Commit and GUI Full control):
+
+1. Call the verb (`build_element{element, height, pieces?, construction?, notes?}`; the others take
+   only `notes?`). You get `{needsCompletion:true, ticket, step, prompt, ...}`; nothing has changed.
+2. Answer `prompt` in a fresh context. A subagent is best, and it can make the calls itself, so the
+   prompt (3 to 55 KB) stays out of the main conversation. A long prompt comes in pages: call
+   `{ticket, promptOffset: next.promptOffset}` until `next` is absent.
+3. Call the verb again with `{ticket, completion}`. RISE checks the chunks exactly as it does in the
+   app and inserts the good ones. `light_scene` asks twice (`sources`, then `build`).
+4. If something was rejected, the response reports what landed and offers one optional `repair` step.
+   Answer it, or fix the scene with ordinary edits.
+
+A ticket works once, for that verb and those arguments, while the document stays as it was: any edit
+in between (yours or the user's) answers `refusal:"head_moved"` and you start again. A session keeps
+its latest 4 tickets; they end with the session, with `new_scene`, and when access is revoked. In the
+GUI each pass lands as ordinary labelled undo steps. Details: `read_skill{name:"tool:build_element"}`.
+
 ### Skills: `read_skill`
 
 No `name` returns the index (9 skills). A skill over 36 KB (e.g. `procedural-textures`, 72 KB)
