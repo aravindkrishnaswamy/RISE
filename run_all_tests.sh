@@ -271,6 +271,9 @@ if [ "$run_fire_record_gates" -eq 1 ]; then
 	printf 'Testing physical methane record arithmetic ... '
 	"$python_bin" "$FIRE_SIM_GENERATOR_TEST"
 	echo "pass"
+	printf 'Testing V2 thermochemistry and frozen V1 parity ... '
+	"$python_bin" "$REPO_ROOT/tests/test_fire_simulation_record_generator_v2.py"
+	echo "pass"
 	printf 'Checking production HITEMP Planck-mean record ... '
 	"$python_bin" "$FIRE_GAS_PLANCK_GENERATOR" --check \
 		"$FIRE_GAS_PLANCK_MANIFEST" "$FIRE_GAS_PLANCK_EMBEDDED" \
