@@ -29,6 +29,8 @@
 //            --requester LABEL      (recorded in the status sidecar: who asked)
 //            --wall-limit SECONDS, --disk-limit BYTES
 //                                   (stop at a checkpoint, resumable, when reached)
+//                                   (--expect-root, --expect-upstream, --requester and the two
+//                                    limits are refused without --expect-cache)
 //            --                     (what follows is positional, whatever it looks like)
 //
 // M5: a configuration whose Capabilities::backend needs the GPU (stated and

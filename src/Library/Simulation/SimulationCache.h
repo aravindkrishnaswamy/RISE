@@ -209,6 +209,13 @@ bool CacheWritesConfined();
 bool CheckCacheWriteAllowed(const std::filesystem::path& directory, std::string& error,
 	const std::string& sub = std::string());
 
+//! Confined: everything a solver could follow out of its side output
+//! `directory`/`sub` by a path it writes.  Walks the tree through opened
+//! directories, following nothing, and refuses a symbolic link, anything that
+//! is neither a file nor a directory, and a file with another hard link.  An
+//! entry that vanishes during the walk is the solver's own work.
+bool CheckSideOutputTree(const std::filesystem::path& directory, const std::string& sub, std::string& error);
+
 //! Confined: makes the (checked, opened) directory the working directory for
 //! this object's life, so recursive removals and renames by relative path stay
 //! inside it whatever happens to the path.  Not confined: does nothing.

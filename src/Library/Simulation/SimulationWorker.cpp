@@ -19,6 +19,7 @@
 #include "SimulationProcess.h"
 #include "../Agent/Json.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -448,8 +449,19 @@ int Run(ISimulationSolver& solver,const SolverDescription& d,CacheWriter& writer
 	update("running","");
 
 	// A confined bake: the solver writes its side output by path, which the cache
-	// layer cannot check, so the directories are looked at again between steps.
-	const auto confinedHere=[&](std::string& error) { return CheckCacheWriteAllowed(root,error,d.sideOutput); };
+	// layer cannot check, so the directories are looked at again between steps,
+	// and everything in the side output about once a second (less often when the
+	// walk is slow: it never takes more than a fiftieth of the run).
+	auto nextWalk=Clock::now();
+	const auto confinedHere=[&](std::string& error) {
+		if (!CheckCacheWriteAllowed(root,error,d.sideOutput)) return false;
+		const auto now=Clock::now();
+		if (d.sideOutput.empty() || now<nextWalk) return true;
+		if (!CheckSideOutputTree(root,d.sideOutput,error)) return false;
+		const auto done=Clock::now();
+		nextWalk=done+std::max<Clock::duration>(std::chrono::seconds(1),50*(done-now));
+		return true;
+	};
 	std::atomic<bool> stop{false}, done{false};
 	std::mutex limitMutex;
 	std::string limit;
@@ -567,7 +579,9 @@ bool PrepareSideOutput(ISimulationSolver& solver,const SolverDescription& d,cons
 		if (!ec) fs::permissions(dir,fs::perms::owner_all,fs::perm_options::replace,ec);
 	}
 	if (ec || !fs::is_directory(fs::symlink_status(dir,ec))) return Fail(error,"cannot create side output directory "+dir.string());
-	return CheckCacheWriteAllowed(root,error,d.sideOutput) && solver.SetSideOutputDirectory(root/d.sideOutput,error);
+	// A resume keeps what is there, so what is there must not lead elsewhere.
+	return CheckCacheWriteAllowed(root,error,d.sideOutput) && CheckSideOutputTree(root,d.sideOutput,error) &&
+		solver.SetSideOutputDirectory(root/d.sideOutput,error);
 }
 
 double PriorWall(const fs::path& root)
@@ -760,6 +774,7 @@ struct SignalScope {
 	~SignalScope() {
 		std::signal(SIGINT,oldInt==SIG_ERR?SIG_DFL:oldInt);
 		std::signal(SIGTERM,oldTerm==SIG_ERR?SIG_DFL:oldTerm);
+		g_signal=0;
 	}
 };
 } // namespace
@@ -930,6 +945,12 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 	}
 	if (positional.empty()) { Usage(err); return WorkerUsage; }
 	const auto& command=positional[0];
+	if (options.expectCaches.empty() && (options.expectRoot.IsSet() || !options.expectUpstreams.empty() ||
+		!options.requester.empty() || options.wallLimitSeconds>0 || options.diskLimitBytes>0)) {
+		// Whoever passes one of these means a confined bake; without the list it would not be one.
+		err<<"rise-sim: --expect-root, --expect-upstream, --requester, --wall-limit and --disk-limit need --expect-cache\n";
+		return WorkerUsage;
+	}
 	SignalScope signals;
 	g_requester=options.requester;
 	// M4: a scene file in place of a solver id or a cache directory.

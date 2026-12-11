@@ -29,6 +29,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -878,6 +879,67 @@ bool CheckCacheWriteAllowed(const fs::path& directory,std::string& error,const s
 	if (sub.empty()) return true;
 	Descriptor inner(::openat(dir.fd,sub.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
 	return inner.fd>=0 || Fail(error,"refused: "+(directory/sub).string()+" is not a directory of this cache");
+#endif
+}
+
+#if !defined(_WIN32)
+namespace {
+// `fd` is consumed.  One stat per file (its link count is nowhere cheaper).
+bool WalkSideOutput(int fd,const fs::path& shown,unsigned depth,std::string& error)
+{
+	const auto refuse=[&](const char* name,const char* what) {
+		return Fail(error,"refused: "+(shown/name).string()+" is "+what+"; a solver writing its side output could follow it out of the cache");
+	};
+	DIR* dir=::fdopendir(fd);
+	if (!dir) { ::close(fd); return Fail(error,"cannot list "+shown.string()); }
+	struct Close { DIR* d; ~Close(){::closedir(d);} } close{dir};
+	if (depth>16) return Fail(error,"refused: "+shown.string()+" is nested too deeply for a side output");
+	for (;;) {
+		errno=0;
+		const dirent* e=::readdir(dir);
+		if (!e) return errno==0 || Fail(error,"cannot list "+shown.string());
+		const char* name=e->d_name;
+		if (std::strcmp(name,".")==0 || std::strcmp(name,"..")==0) continue;
+		struct stat info{};
+		if (::fstatat(::dirfd(dir),name,&info,AT_SYMLINK_NOFOLLOW)!=0) {
+			if (errno==ENOENT) continue;
+			return Fail(error,"cannot inspect "+(shown/name).string());
+		}
+		if (S_ISREG(info.st_mode)) {
+			if (info.st_nlink>1) return refuse(name,"a file with another hard link");
+		} else if (S_ISDIR(info.st_mode)) {
+			const int inner=::openat(::dirfd(dir),name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+			if (inner<0) {
+				if (errno==ENOENT) continue;
+				return refuse(name,"not a directory that can be opened");
+			}
+			if (!WalkSideOutput(inner,shown/name,depth+1,error)) return false;
+		} else return refuse(name,S_ISLNK(info.st_mode) ? "a symbolic link" : "neither a file nor a directory");
+	}
+}
+}
+#endif
+
+bool CheckSideOutputTree(const fs::path& directory,const std::string& sub,std::string& error)
+{
+	if (sub.empty() || !CacheWritesConfined()) return true;
+#if defined(_WIN32)
+	if (!CheckCacheWriteAllowed(directory,error,sub)) return false;
+	std::error_code ec;
+	for (fs::recursive_directory_iterator it(directory/sub,ec),end; !ec && it!=end; it.increment(ec)) {
+		const auto st=it->symlink_status(ec);
+		if (ec || (st.type()!=fs::file_type::regular && st.type()!=fs::file_type::directory) ||
+			(st.type()==fs::file_type::regular && it->hard_link_count(ec)>1))
+			return Fail(error,"refused: "+it->path().string()+" is a link or not a file; a solver could follow it out of the cache");
+	}
+	return !ec || Fail(error,"cannot list "+(directory/sub).string());
+#else
+	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	if (dir.fd<0) return Fail(error,"cannot open cache directory "+directory.string());
+	if (!WritableDescriptor(dir.fd,directory,fs::path(),error)) return false;
+	const int inner=::openat(dir.fd,sub.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+	if (inner<0) return Fail(error,"refused: "+(directory/sub).string()+" is not a directory of this cache");
+	return WalkSideOutput(inner,directory/sub,0,error);
 #endif
 }
 

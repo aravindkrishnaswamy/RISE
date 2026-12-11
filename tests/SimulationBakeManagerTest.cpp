@@ -30,6 +30,10 @@
 //   K  a coupled bake: SIGINT while it starts; a leftover stop file, and one meant for this run
 //   M  labelled bakes: four per requester, after the user's, wall-clock and disk limits, and the
 //      end of a worker that ignores a revoke
+//   Y  a confined bake's side output folder: no link, pipe or second hard link in it, at a resume and
+//      while it runs; nothing the solver makes itself is refused; the cost of looking
+//   Z  a forged status record: a revoke never signals the process it names, nor does an explicit kill
+//   O  the confined options without --expect-cache, and a labelled job without its caches, are refused
 //   W  the recorded requester: a revoke reaches an adopted bake, nobody gains a right to cancel it
 //   R  a live controller through the C API: bake from the document, the job rows, the
 //      change counter, and RefreshSimulationFrames binding an unbound consumer as frames
@@ -79,7 +83,9 @@
 #include <thread>
 
 #ifndef _WIN32
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -128,12 +134,46 @@ private:
 	Reference::AdvectionDiffusionSolver inner_;
 };
 
+// test.advection_diffusion with a side output it writes BY PATH, as the fire solver does: fixed names it truncates
+// (one at Restore, one per step), a file per step in a folder, a file renamed into place.
+class SideOutputSolver final : public ISimulationSolver {
+public:
+	static constexpr const char* Id = "test.side_output";
+	bool Configure(const V& parameters, const ISceneInputs& inputs, SolverDescription& d, std::string& error) override {
+		if (!inner_.Configure(parameters, inputs, d, error)) return false;
+		d.solverId = Id;
+		d.sideOutput = "legacy";
+		return true;
+	}
+	bool SetSideOutputDirectory(const fs::path& directory, std::string&) override { side_ = directory; return true; }
+	bool Start(std::string& error) override { Folders(); return inner_.Start(error); }
+	bool Restore(const Bytes& state, std::string& error) override { Folders(); Put(side_/"restore.checkpoint"); return inner_.Restore(state, error); }
+	bool Advance(const AdvanceRequest& request, IFrameSink& sink, IPortExchange* ports, IProgress* progress,
+		AdvanceResult& result, std::string& error) override {
+		Put(side_/"summary.txt");
+		Put(side_/"frames"/(std::to_string(inner_.Position().nextIndex) + ".frame"));
+		Put(side_/"manifest.tmp");
+		std::error_code ec;
+		fs::rename(side_/"manifest.tmp", side_/"manifest", ec);
+		return inner_.Advance(request, sink, ports, progress, result, error);
+	}
+	bool Checkpoint(Bytes& state, std::string& error) override { return inner_.Checkpoint(state, error); }
+	SolverPosition Position() const override { return inner_.Position(); }
+	void RequestStop() override { inner_.RequestStop(); }
+private:
+	void Folders() { std::error_code ec; fs::create_directories(side_/"frames", ec); }
+	static void Put(const fs::path& p) { std::ofstream f(p, std::ios::trunc); f << "solver output\n"; }
+	Reference::AdvectionDiffusionSolver inner_;
+	fs::path side_;
+};
+
 void RegisterTestSolvers()
 {
 	std::string error;
 	RegisterBuiltinSolvers(error);
 	Reference::RegisterReferenceSolvers();
 	RegisterSolver(FakeGpuSolver::Id, []{ return std::unique_ptr<ISimulationSolver>(new FakeGpuSolver); }, error);
+	RegisterSolver(SideOutputSolver::Id, []{ return std::unique_ptr<ISimulationSolver>(new SideOutputSolver); }, error);
 }
 
 // ---------------------------------------------------------------- processes
@@ -600,15 +640,17 @@ void TestAdoption(const fs::path& root)
 // ---------------------------------------------------------------- P
 
 bool WriteStatusRecord(const fs::path& cache, const std::string& state, std::uint64_t pid, std::uint64_t start,
-	const std::string& host)
+	const std::string& host, const std::string& requester = std::string())
 {
 	Bytes bytes;
 	std::string error;
-	return RISECBOR64::Encode(V::MapValue({{"format", V::String("rise.sim.status.v1")}, {"state", V::String(state)},
+	V::Members record{{"format", V::String("rise.sim.status.v1")}, {"state", V::String(state)},
 		{"solver", V::String("cloth.shell")}, {"simulated", V::Float(0.1)}, {"end", V::Float(0.3)},
 		{"frames", V::Unsigned(2)}, {"total", V::Unsigned(8)}, {"wall", V::Float(1.0)}, {"error", V::String("")},
 		{"detail", V::String("")}, {"pid", V::Unsigned(pid)}, {"pid_start", V::Unsigned(start)},
-		{"host", V::String(host)}}), bytes, &error) && ReplaceFileDurably(cache, "rise-sim.status.cbor", bytes, error);
+		{"host", V::String(host)}};
+	if (!requester.empty()) record.emplace_back("requester", V::String(requester));
+	return RISECBOR64::Encode(V::MapValue(record), bytes, &error) && ReplaceFileDurably(cache, "rise-sim.status.cbor", bytes, error);
 }
 
 void TestStalePid(const fs::path& root)
@@ -1155,6 +1197,7 @@ void TestExternalBakes(const fs::path& root)
 		BakeRequest request;
 		request.simulations = {"mine"};
 		request.requester = "harness:x#1";
+		request.admit = [](const SceneSimulationStatus&) { return std::string(); };
 		Check(own.RequestBake(Snapshot(two), request, ids, error) && ids.size() == 1, "queue a harness bake", error);
 		BakeJob j;
 		Check(!ids.empty() && WaitFor([&] { own.Job(ids[0], j); if (j.pid == 0) own.PollNow(); own.Job(ids[0], j); return j.pid != 0; }, 10),
@@ -1594,13 +1637,14 @@ void TestLimits(const fs::path& root)
 	BakeManagerSettings stub = Settings(root);
 	stub.workerCommand = {g_self.string(), "--stub-worker", pids.string()};
 	stub.maxCpuBakes = 1;
-	Check(kLabelledBakesPerRequester == 4 && kLabelledBakeWallSeconds == 6 * 3600 && kLabelledBakeDiskBytes == (std::uint64_t(32) << 30) &&
-		kRevokeGraceSeconds == 30 && stub.labelledBakesPerRequester == 4 && stub.labelledWallSeconds == 6 * 3600 &&
+	Check(kLabelledBakesAtOnce == 4 && kLabelledBakeWallSeconds == 6 * 3600 && kLabelledBakeDiskBytes == (std::uint64_t(32) << 30) &&
+		kRevokeGraceSeconds == 30 && stub.labelledBakesAtOnce == 4 && stub.labelledWallSeconds == 6 * 3600 &&
 		stub.labelledDiskBytes == (std::uint64_t(32) << 30) && stub.revokeGraceSeconds == 30, "the defaults");
 	const auto request = [](std::initializer_list<const char*> names, const char* label) {
 		BakeRequest r;
 		for (const char* n : names) r.simulations.push_back(n);
 		r.requester = label;
+		if (*label) r.admit = [](const SceneSimulationStatus&) { return std::string(); };
 		return r;
 	};
 	const auto state = [](SimulationBakeManager& m, std::uint64_t id) { BakeJob j; m.Job(id, j); return j; };
@@ -1620,6 +1664,10 @@ void TestLimits(const fs::path& root)
 			m.Jobs().size() == 1, "five at once are refused, and none is queued" + where, error);
 		Check(m.RequestBake(s, request({"s1", "s2", "s3", "s4"}, "harness:a#1"), ids, error) && ids.size() == 4, "four are queued" + where, error);
 		Check(!m.RequestBake(s, request({"s5"}, "harness:a#1"), more, error), "a fifth is refused while they wait" + where, error);
+		Check(!m.RequestBake(s, request({"s5"}, "harness:a#2"), more, error) && !m.RequestBake(s, request({"s5"}, "harness:b#3"), more, error) &&
+			error.find("shared limit of 4") != std::string::npos, "also under a new harness label: a reconnect gets no new allowance" + where, error);
+		Check(m.RequestBake(s, request({"s5"}, "session-9"), more, error) && more.size() == 1 && m.Stop(more[0], false, error),
+			"a label of another kind has its own" + where, error);
 		Check(m.RequestBake(s, request({"s1"}, "harness:a#1"), more, error) && more == std::vector<std::uint64_t>{ids[0]}, "asking again for one of them is no new bake" + where, error);
 		Check(m.RequestBake(s, request({"u2"}, ""), more, error) && more.size() == 1, "the user has no such limit" + where, error);
 		const std::uint64_t second = more.empty() ? 0 : more[0];
@@ -1647,6 +1695,8 @@ void TestLimits(const fs::path& root)
 		Check(WaitFor([&] { std::ifstream f(pids); return static_cast<bool>(f >> worker >> helper) && helper > 0; }, 10), "it and its helper run");
 		TrackJobs(m);
 		Check(m.CancelByRequesterPrefix("harness:") == 1, "revoked");
+		Check(!m.RequestBake(s, request({"s1"}, ""), more, error) && error.find("access was revoked") != std::string::npos,
+			"the user cannot join a bake that a revoke is stopping, and is told", error);
 		std::this_thread::sleep_for(std::chrono::milliseconds(200));
 		Check(ProcessAlive(static_cast<std::uint64_t>(worker), 0), "it is given its grace period");
 		const BakeJob j = WaitJob(m, ids.empty() ? 0 : ids[0], 5);
@@ -1707,6 +1757,7 @@ void TestRecordedRequester(const fs::path& root)
 	std::vector<std::uint64_t> ids;
 	BakeRequest request;
 	request.requester = label;
+	request.admit = [](const SceneSimulationStatus&) { return std::string(); };
 	const auto frames = [&](SimulationBakeManager& m, const char* n) {
 		BakeJob j;
 		return WaitFor([&] { WorkerStatus w; std::string e; return m.LatestJob(key, n, j) && j.pid != 0 &&
@@ -1723,6 +1774,16 @@ void TestRecordedRequester(const fs::path& root)
 		second.Attach(Snapshot(scene), error);
 		BakeJob j;
 		Check(second.LatestJob(key, "flag", j) && j.adopted && j.requester.empty() && j.recordedRequester == label, "adopted with its recorded label", j.recordedRequester);
+		{
+			BakeManagerSettings tight = Settings(root);
+			tight.labelledBakesAtOnce = 1;
+			second.SetSettings(tight);
+			BakeRequest another = request;
+			another.simulations = {"pair"};
+			another.requester = "harness:other#7";
+			Check(!second.RequestBake(Snapshot(scene), another, ids, error) && error.find("shared limit of 1") != std::string::npos,
+				"an adopted harness bake counts against the shared limit", error);
+		}
 		Check(!second.Stop(j.id, true, error, &label) && error.find("started by this session") != std::string::npos,
 			"the recorded label gives no session the right to cancel it", error);
 		Check(second.CancelByRequesterPrefix("harness:") == 1, "a revoke reaches it");
@@ -1745,6 +1806,194 @@ void TestRecordedRequester(const fs::path& root)
 	Check(m.CancelByRequesterPrefix("harness:") == 0, "no label is left for a revoke, on the group or on its members");
 	if (!ids.empty()) { m.Stop(ids[0], true, error); WaitJob(m, ids[0], 10); }
 	TrackJobs(m);
+}
+
+// ---------------------------------------------------------------- Y, Z (doc 93 P1, last round)
+
+void TestSideOutput(const fs::path& root)
+{
+	std::printf("Y: a confined bake and what its solver's side output folder holds\n");
+#ifndef _WIN32
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "side"));
+	const fs::path cache = dir/"caches"/"c", side = cache/"legacy", outside = dir/"outside";
+	std::string error;
+	std::error_code ec;
+	const V parameters = V::MapValue({{"frames", V::Unsigned(8)}, {"pace_ms", V::Unsigned(0)}});
+	const V paced = V::MapValue({{"frames", V::Unsigned(60)}, {"pace_ms", V::Unsigned(50)}});
+	const auto bake = [&](const V& p, std::uint64_t stopAfter, std::string& log) {
+		WorkerOptions options;
+		options.checkpointSeconds = 0;
+		options.stopAfter = stopAfter;
+		CacheWriteConfinement confinement({cache});
+		std::ostringstream out, err;
+		const int rc = WorkerBakeConfiguration(SideOutputSolver::Id, p, EmptySceneInputs(), cache, options, true, out, err);
+		log = out.str() + err.str();
+		return rc;
+	};
+	const auto reset = [&] {
+		fs::remove_all(dir/"caches", ec);
+		fs::remove_all(outside, ec);
+		for (const fs::path& d : {dir/"caches", outside}) { fs::create_directories(d, ec); fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec); }
+		WriteText(outside/"victim", "precious\n");
+	};
+	const auto untouched = [&] {
+		const Bytes b = ReadAll(outside/"victim");
+		return std::string(b.begin(), b.end()) == "precious\n" && std::distance(fs::directory_iterator(outside), fs::directory_iterator()) == 1;
+	};
+	std::string log;
+	reset();
+	Check(bake(parameters, 2, log) == WorkerStopped && fs::exists(side/"frames") && bake(parameters, 0, log) == WorkerFinished &&
+		fs::exists(side/"restore.checkpoint"), "(control) what a solver writes itself trips nothing, in a bake and in its resume", log);
+	struct Plant { const char* what; std::function<void()> plant; };
+	const Plant plants[] = {
+		{"a file that is a link", [&] { fs::create_symlink(outside/"victim", side/"restore.checkpoint", ec); }},
+		{"a folder that is a link", [&] { fs::remove_all(side/"frames", ec); fs::create_directory_symlink(outside, side/"frames", ec); }},
+		{"a link deeper down", [&] { fs::create_directories(side/"frames"/"a"/"b", ec); fs::create_symlink(outside/"victim", side/"frames"/"a"/"b"/"x", ec); }},
+		{"a dangling link", [&] { fs::create_symlink(outside/"new", side/"restore.checkpoint", ec); }},
+		{"a file with a second hard link", [&] { fs::remove(side/"summary.txt", ec); fs::create_hard_link(outside/"victim", side/"summary.txt", ec); }},
+		{"a pipe", [&] { ::mkfifo((side/"frames"/"pipe").c_str(), 0600); }},
+	};
+	for (const Plant& p : plants) {
+		reset();
+		Check(bake(parameters, 2, log) == WorkerStopped, "a stopped bake", log);
+		ec.clear();
+		p.plant();
+		Check(!ec, std::string("plant ") + p.what, ec.message());
+		const int rc = bake(parameters, 0, log);
+		Check(rc == WorkerFailed && log.find("refused: ") != std::string::npos && untouched(),
+			std::string("resuming over ") + p.what + " is refused before the solver writes", log);
+	}
+	// Planted while it runs: the next look ends it.
+	reset();
+	{
+		std::thread planter([&] {
+			WaitFor([&] { return fs::exists(side/"frames"/"3.frame"); }, 10);
+			std::error_code e2;
+			fs::create_symlink(outside/"victim", side/"frames"/"unused-name", e2);
+		});
+		const int rc = bake(paced, 0, log);
+		planter.join();
+		Check(rc == WorkerFailed && log.find("unused-name is a symbolic link") != std::string::npos,
+			"a link planted during the run ends it at the next look", log);
+	}
+	// A fresh bake clears whatever was there, following nothing.
+	reset();
+	Check(bake(parameters, 2, log) == WorkerStopped, "a stopped bake", log);
+	fs::create_directory_symlink(outside, side/"frames"/"link", ec);
+	const V other = V::MapValue({{"frames", V::Unsigned(4)}, {"pace_ms", V::Unsigned(0)}});
+	Check(bake(other, 0, log) == WorkerFinished && untouched(), "a rebake clears the folder without following a link in it", log);
+	// What the walk costs on a folder with many frames.
+	{
+		const fs::path many = dir/"caches"/"many";
+		const int count = 20000;
+		for (const char* d : {"checkpoints", "frames"}) fs::create_directories(many/"legacy"/d, ec);
+		for (int i = 0; i < count; ++i) { const int fd = ::open((many/"legacy"/(i % 2 ? "checkpoints" : "frames")/("frame_" + std::to_string(i) + ".vdb")).c_str(), O_CREAT | O_WRONLY, 0600); if (fd >= 0) ::close(fd); }
+		CacheWriteConfinement confinement({many});
+		double worst = 0, total = 0;
+		bool ok = true;
+		for (int i = 0; i < 10; ++i) {
+			const auto a = Clock::now();
+			ok = CheckSideOutputTree(many, "legacy", error) && ok;
+			const double ms = std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+			worst = std::max(worst, ms); total += ms;
+		}
+		std::printf("   walk of %d files: mean %.1f ms, worst %.1f ms (%.2f us a file)\n", count, total / 10, worst, 1000 * total / 10 / count);
+		Check(ok && worst < 2000, "the walk of 20,000 files is quick enough to repeat", error + " " + std::to_string(worst) + " ms");
+	}
+	fs::remove_all(dir, ec);
+#else
+	(void)root;
+#endif
+}
+
+#ifndef _WIN32
+// Holds a cache's writer lock, as a running worker does.
+struct HeldLock {
+	int fd;
+	explicit HeldLock(const fs::path& cache) : fd(::open((cache/"writer.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600)) { if (fd >= 0) ::flock(fd, LOCK_EX | LOCK_NB); }
+	~HeldLock() { if (fd >= 0) ::close(fd); }
+};
+#endif
+
+void TestForgedRecord(const fs::path& root)
+{
+	std::printf("Z: an adopted job's pid comes from a file: what a revoke and a kill may do to it\n");
+#ifndef _WIN32
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "forged"));
+	const fs::path scene = dir/"forged.RISEscene", pids = dir/"stub.pids", cache = dir/"caches"/"flag";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 8, ""));
+	std::error_code ec;
+	std::string error;
+	fs::create_directories(cache, ec);
+	for (const fs::path& d : {dir/"caches", cache}) fs::permissions(d, fs::perms::owner_all, fs::perm_options::replace, ec);
+	BakeManagerSettings impatient = Settings(root);
+	impatient.revokeGraceSeconds = 0.2;
+	const std::string key = SimulationBakeManager::SceneKey(scene);
+	struct Case { const char* what; std::vector<std::string> argv; bool worker; };
+	const Case cases[] = {
+		{"an unrelated process", {"/bin/sleep", "60"}, false},
+		{"a worker of this program that ignores SIGINT", {g_self.string(), "--stub-worker", pids.string()}, true},
+	};
+	for (const Case& c : cases) {
+		std::uint64_t pid = 0;
+		fs::remove(pids, ec);
+		Check(SpawnDetachedProcess(c.argv, dir/"process.log", pid, error) && pid > 1, std::string("start ") + c.what, error);
+		if (pid <= 1) continue;
+		g_pids.insert(pid);
+		if (c.worker) Check(WaitFor([&] { std::ifstream f(pids); long w = 0, h = 0; return static_cast<bool>(f >> w >> h) && h > 0; }, 10), "it ignores signals from here on");
+		const std::uint64_t stamp = ProcessStartStamp(pid);
+		const auto alive = [&] { int code; bool notChild = false; return !ReapChildProcess(pid, code, notChild) && ProcessAlive(pid, stamp); };
+		Check(ProcessIsWorker(pid, stamp, g_self) == c.worker && !ProcessIsWorker(pid, stamp + 1, g_self) && !ProcessIsWorker(0, 0, g_self),
+			std::string("ProcessIsWorker tells ") + c.what);
+		Check(WriteStatusRecord(cache, "running", pid, stamp, CurrentHostName(), "harness:claude-code#1"), "a status record that names it");
+		HeldLock held(cache);
+		SimulationBakeManager m(impatient);
+		m.Attach(Snapshot(scene), error);
+		BakeJob j;
+		Check(m.LatestJob(key, "flag", j) && j.adopted && j.pid == pid && j.recordedRequester == "harness:claude-code#1", "the record is adopted", Describe(j));
+		Check(m.CancelByRequesterPrefix("harness:") == 1 && fs::exists(cache/kWorkerStopFileName), "a revoke leaves it a stop file");
+		std::this_thread::sleep_for(std::chrono::milliseconds(800));
+		m.PollNow();
+		Check(alive(), std::string("but neither interrupts nor, after the grace period, kills ") + c.what);
+		const bool killed = m.Stop(j.id, /*kill=*/true, error);
+		if (c.worker) Check(killed && WaitFor([&] { return !alive(); }, 5), "the user's explicit kill does end a real worker", error);
+		else {
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			Check(!killed && error.find("not a rise-sim") != std::string::npos && alive(), "the user's explicit kill is refused, and says why", error);
+			Signal(static_cast<long>(pid), SIGKILL);
+		}
+		WaitFor([&] { return !alive(); }, 5);
+	}
+#else
+	(void)root;
+#endif
+}
+
+void TestFailClosedOptions(const fs::path& root)
+{
+	std::printf("O: the options of a confined bake mean nothing without its list of caches\n");
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "options"));
+	const fs::path scene = dir/"options.RISEscene";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 2, ""));
+	std::string log, error;
+	const std::vector<std::vector<std::string>> alone = {{"--expect-root", "1:2:/tmp"}, {"--expect-upstream", "flag=up"},
+		{"--requester", "harness:x#1"}, {"--wall-limit", "5"}, {"--disk-limit", "5"}};
+	for (const auto& option : alone) {
+		std::vector<std::string> args{"bake"};
+		args.insert(args.end(), option.begin(), option.end());
+		args.insert(args.end(), {"--", scene.string(), "flag"});
+		Check(RunWorker(args, log) == WorkerUsage && log.find("need --expect-cache") != std::string::npos && !fs::exists(dir/"caches"),
+			option[0] + " alone is refused by the worker", log);
+	}
+	SimulationBakeManager m(Settings(root));
+	BakeRequest request;
+	request.simulations = {"flag"};
+	request.requester = "harness:x#1";   // and no `admit`
+	std::vector<std::uint64_t> ids;
+	Check(m.RequestBake(Snapshot(scene), request, ids, error) && ids.size() == 1, "a labelled request without a policy", error);
+	const BakeJob j = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 10);
+	Check(j.state == BakeJobState::Failed && j.pid == 0 && j.lastError.find("needs the caches") != std::string::npos && !fs::exists(dir/"caches"),
+		"its job is never started", Describe(j));
 }
 
 // ---------------------------------------------------------------- R
@@ -2136,6 +2385,9 @@ int main(int argc, char** argv)
 	TestCoupledStops(root);
 	TestLimits(root);
 	TestRecordedRequester(root);
+	TestSideOutput(root);
+	TestForgedRecord(root);
+	TestFailClosedOptions(root);
 	TestControllerRefresh(root);
 	TestRigidRefresh(root);
 	TestCacheDeleted(root);

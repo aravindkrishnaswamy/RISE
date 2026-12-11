@@ -51,10 +51,13 @@ namespace RISE { namespace Simulation {
 
 //! Limits on LABELLED bakes (BakeRequest::requester: ones an external agent
 //! session asked for).  The user's own bakes have none of them.
-constexpr unsigned kLabelledBakesPerRequester = 4;                       // active at once, queued ones included
+//! Active at once, queued ones included, for ALL labels of one kind together
+//! (the text before the first ':', so every "harness:..." session shares it and
+//! a client that reconnects under a new label gets no new allowance).
+constexpr unsigned kLabelledBakesAtOnce = 4;
 constexpr unsigned kLabelledBakeWallSeconds = 6 * 60 * 60;               // then it stops at a checkpoint, resumable
 constexpr std::uint64_t kLabelledBakeDiskBytes = std::uint64_t(32) << 30; // per bake, over the caches it writes; the same
-constexpr unsigned kRevokeGraceSeconds = 30;                             // then a revoked worker's process group is killed
+constexpr unsigned kRevokeGraceSeconds = 30;                             // then a revoked worker this manager started is killed
 
 enum class BakeJobState {
 	Queued,        // waiting for its upstream, a CPU slot, this manager's GPU slot or memory (see waitingFor)
@@ -123,7 +126,9 @@ struct BakeRequest {
 	//! agent session's label, e.g. "harness:claude-code#1"; see
 	//! CancelByRequesterPrefix).  "" = the user or the app.  An unlabelled
 	//! request that finds a labelled job already active takes it over (its
-	//! label is cleared): the user now wants that bake too.
+	//! label is cleared): the user now wants that bake too.  A request that
+	//! sets a label must also set `admit`: a labelled job without the caches it
+	//! was admitted for is never started.
 	std::string requester;
 	//! Optional policy on WHERE the request may write: called for every
 	//! simulation whose cache a new job would write (upstreams it adds and a
@@ -166,7 +171,7 @@ struct BakeManagerSettings {
 	unsigned pollMilliseconds = 250;      // monitor cadence (status records are small; >= 20)
 	double checkpointSeconds = -1;        // < 0: the worker's default; else --checkpoint-seconds
 	// The labelled-bake limits (tests lower them).
-	unsigned labelledBakesPerRequester = kLabelledBakesPerRequester;
+	unsigned labelledBakesAtOnce = kLabelledBakesAtOnce;
 	double labelledWallSeconds = kLabelledBakeWallSeconds;
 	std::uint64_t labelledDiskBytes = kLabelledBakeDiskBytes;
 	double revokeGraceSeconds = kRevokeGraceSeconds;
@@ -219,7 +224,9 @@ public:
 	//! safe point (stop file, and SIGINT on POSIX): it checkpoints and ends
 	//! Stopped, resumable.  `kill` ends the process at once (no checkpoint:
 	//! a resume continues from the last periodic checkpoint) -- only on an
-	//! explicit request.  With `onlyRequester`, a job with any other requester
+	//! explicit request, and for an adopted worker only when the process its
+	//! record names is a rise-sim of this user (else refused; the same test
+	//! guards the SIGINT).  With `onlyRequester`, a job with any other requester
 	//! label is refused exactly like an unknown id (checked under the lock).
 	bool Stop(std::uint64_t job, bool kill, std::string& error, const std::string* onlyRequester = nullptr);
 	//! The active job of (scene, simulation), stopped as Stop does.
@@ -231,11 +238,15 @@ public:
 	//! (non-empty; "harness:" is what a revoke passes): queued ones are
 	//! cancelled, running ones checkpoint and end Stopped (resumable), also
 	//! one whose worker is still starting, and one adopted from another
-	//! process whose status record carries such a label.  A worker that has not
-	//! stopped after the grace period (kRevokeGraceSeconds) is killed with its
-	//! process group by the monitor; a manager that is gone by then kills
-	//! nothing (the worker still stops at its next safe point).  Non-blocking;
-	//! the count.
+	//! process whose status record carries such a label.  A worker THIS MANAGER
+	//! STARTED that has not stopped after the grace period
+	//! (kRevokeGraceSeconds) is killed with its process group by the monitor; a
+	//! manager that is gone by then kills nothing (the worker still stops at
+	//! its next safe point).  An adopted one is never killed here: its record
+	//! is a file that may name any process, so it gets the stop file, and
+	//! SIGINT only when the process it names really is a rise-sim of this user.
+	//! A bake being stopped this way cannot be joined (RequestBake refuses).
+	//! Non-blocking; the count.
 	unsigned CancelByRequesterPrefix(const std::string& prefix);
 
 	std::vector<BakeJob> Jobs(const std::string& scene = std::string()) const; // "" = every scene; id order
@@ -285,6 +296,8 @@ private:
 	Entry* Active_(const std::string& scene, const std::string& simulation);
 	Entry& NewEntry_(const std::string& scene, const SceneSimulationStatus& s);
 	bool WriteStopFile_(const Entry& e, std::string& error) const;
+	bool MaySignal_(const Entry& e) const;
+	void Interrupt_(Entry& e);
 	bool StopLocked_(Entry& e, bool kill, std::vector<BakeEvent>& events, std::string& error);
 	void Dispatch_(std::vector<BakeEvent>& events);
 	unsigned VerifyCachesLocked_(std::vector<BakeEvent>& events);

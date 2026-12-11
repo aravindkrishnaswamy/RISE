@@ -47,6 +47,11 @@ bool ReapChildProcess(std::uint64_t pid, int& exitCode, bool& notChild);
 //! stamp when `startStamp` is 0).  A zombie child counts as gone.
 bool ProcessAlive(std::uint64_t pid, std::uint64_t startStamp);
 
+//! True when process `pid` (verified by `startStamp`) runs as this user and its
+//! executable is `worker`, or is named rise-sim / rise_sim.  For a pid read from
+//! a file: the file may name any process.  False when the platform cannot say.
+bool ProcessIsWorker(std::uint64_t pid, std::uint64_t startStamp, const std::filesystem::path& worker);
+
 //! Asks process `pid` (verified by `startStamp`) to stop at a safe point:
 //! SIGINT on POSIX.  Windows has no signal to send: callers use the stop
 //! file (rise-sim honours it on every platform).  False when the process is

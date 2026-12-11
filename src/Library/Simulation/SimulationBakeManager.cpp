@@ -130,6 +130,9 @@ bool PlainWorkerName(const std::string& name)
 	return true;
 }
 
+// "harness:claude-code#1" -> "harness": the labels that share one allowance.
+std::string LabelKind(const std::string& label) { return label.substr(0, label.find(':')); }
+
 bool HasPrefix(const std::string& text, const std::string& prefix) { return text.compare(0, prefix.size(), prefix) == 0; }
 
 // Not complete with the current key, or reading an upstream that is not.
@@ -184,7 +187,8 @@ struct SimulationBakeManager::Entry {
 	std::vector<std::pair<std::string, std::string>> expectCaches, expectUpstreams;
 	fs::path literal;
 	DirectoryIdentity root;           // BakeRequest::root
-	Clock::time_point revokedAt{};    // when a revoke asked it to stop (zero = it did not)
+	bool revoked = false;             // a revoke asked it to stop: nobody may join it any more
+	Clock::time_point revokedAt{};    // ... and when; zeroed once its process group was killed
 	double obsWall = -1, obsSim = 0;  // first progress observation of this process (ETA)
 	std::vector<std::string> upstreamNames;
 };
@@ -553,6 +557,8 @@ void SimulationBakeManager::Finalize_(Entry& e, bool haveExit, int exitCode, std
 // Spawns a detached rise-sim worker for a queued bake/resume job and opens its log.
 bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 {
+	if (!e.job.requester.empty() && e.expectCaches.empty())
+		return Fail(error, "a bake for " + RecordableLabel(e.job.requester) + " needs the caches it was admitted for");
 	std::vector<std::string> argv;
 	if (!settings_.workerCommand.empty()) argv = settings_.workerCommand;
 	else {
@@ -700,8 +706,9 @@ void SimulationBakeManager::Tick_(Lock&, std::vector<BakeEvent>& events)
 			std::error_code ec;
 			std::string ignored;
 			if (!fs::exists(e.job.cacheDir / kWorkerStopFileName, ec)) WriteStopFile_(e, ignored);
-			// A revoke is not a request: past its grace period the worker ends, checkpoint or not.
-			if (e.revokedAt != Clock::time_point{} && e.job.pid != 0 &&
+			// A revoke is not a request: past its grace period the worker ends, checkpoint or not.  Only one
+			// this manager started: an adopted job's pid comes from a file anyone with the folder can write.
+			if (e.child && e.revokedAt != Clock::time_point{} && e.job.pid != 0 &&
 				std::chrono::duration<double>(Clock::now() - e.revokedAt).count() >= settings_.revokeGraceSeconds &&
 				KillProcessGroup(e.job.pid, e.startStamp, ignored)) {
 				e.revokedAt = Clock::time_point{};
@@ -951,6 +958,11 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					"); the bake runs from the file on disk");
 			}
 		}
+		// A bake that a revoke is stopping will not go on for anybody: say so rather than hand it out.
+		for (const auto& n : wanted)
+			if (const Entry* active = Active_(key, n))
+				if (active->revoked)
+					return Fail(error, "`" + n + "` is being stopped because access was revoked; bake it again when it has stopped (it continues from its checkpoint)");
 		// What a new job would write, and whether this requester may: before anything is queued.
 		std::map<std::string, fs::path> literals;   // admitted: simulation -> canonical cache directory
 		if (request.admit || !request.requester.empty()) {
@@ -989,12 +1001,26 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					}
 				}
 			if (!request.requester.empty()) {
+				// Every session of this kind counts, also through what an adopted worker's record says (once per
+				// worker: a group's members are listed as jobs of their own).
+				const std::string kind = LabelKind(request.requester);
+				std::set<std::uint64_t> workers;
 				std::size_t active = 0;
-				for (const auto& j : jobs_) if (!BakeJobTerminal(j.second->job.state) && j.second->job.requester == request.requester) ++active;
-				if (active + starts.size() > settings_.labelledBakesPerRequester)
-					return Fail(error, "too many bakes: this session has " + std::to_string(active) + " queued or running and asks for " +
-						std::to_string(starts.size()) + " more, over the limit of " + std::to_string(settings_.labelledBakesPerRequester) +
-						"; wait for one to end (sim_wait) or stop one (sim_cancel)");
+				for (const auto& j : jobs_) {
+					const BakeJob& b = j.second->job;
+					if (BakeJobTerminal(b.state) || b.requester.empty() || LabelKind(b.requester) != kind) continue;
+					++active;
+					if (b.pid) workers.insert(b.pid);
+				}
+				for (const auto& j : jobs_) {
+					const BakeJob& b = j.second->job;
+					if (BakeJobTerminal(b.state) || !b.requester.empty() || b.recordedRequester.empty() || LabelKind(b.recordedRequester) != kind) continue;
+					if (workers.insert(b.pid).second) ++active;
+				}
+				if (active + starts.size() > settings_.labelledBakesAtOnce)
+					return Fail(error, "too many bakes: " + std::to_string(active) + " started by " + kind + " sessions are queued or running and this asks for " +
+						std::to_string(starts.size()) + " more, over their shared limit of " + std::to_string(settings_.labelledBakesAtOnce) +
+						"; wait for one to end (sim_wait) or stop one of yours (sim_cancel)");
 			}
 		}
 		for (const auto& s : scene.simulations) {
@@ -1093,6 +1119,27 @@ bool SimulationBakeManager::WriteStopFile_(const Entry& e, std::string& error) c
 	return ReplaceFileDurably(e.job.cacheDir, kWorkerStopFileName, Bytes{'s', 't', 'o', 'p', '\n'}, error, e.literal);
 }
 
+// This manager's own child, or an adopted pid that really is a worker.
+bool SimulationBakeManager::MaySignal_(const Entry& e) const
+{
+	if (e.child) return true;
+	fs::path worker;
+	if (!settings_.workerCommand.empty()) worker = settings_.workerCommand.front();
+	else LocateWorker(workerOverride_, worker);
+	return ProcessIsWorker(e.job.pid, e.startStamp, worker);
+}
+
+// SIGINT, once: a POSIX worker notices within its 20 ms watcher tick.  Windows has only the stop file.
+void SimulationBakeManager::Interrupt_(Entry& e)
+{
+#ifndef _WIN32
+	std::string ignored;
+	if (!e.interruptSent && MaySignal_(e) && InterruptProcess(e.job.pid, e.startStamp, ignored)) e.interruptSent = true;
+#else
+	(void)e;
+#endif
+}
+
 // Cancels a queued job or stops/kills a running worker via stop file + SIGINT (or hard kill).
 bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEvent>& events, std::string& error)
 {
@@ -1107,6 +1154,9 @@ bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEve
 	if (!e.job.stoppable || e.job.pid == 0)
 		return Fail(error, "this bake runs in a process that does not record its pid; stop it where it was started");
 	if (kill) {
+		if (!MaySignal_(e))
+			return Fail(error, "process " + std::to_string(e.job.pid) + ", which the cache's status record names, is not a rise-sim of this user; "
+				"nothing was ended (a normal stop leaves a stop file for the worker)");
 		if (!KillProcess(e.job.pid, e.startStamp, error)) return false;
 		if (e.job.state != BakeJobState::Stopping) { e.job.state = BakeJobState::Stopping; Update_(e, events); }
 		return true;
@@ -1114,12 +1164,7 @@ bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEve
 	// The stop file works everywhere (and is the only stop on Windows); SIGINT
 	// makes a POSIX worker notice within its 20 ms watcher tick.
 	if (!WriteStopFile_(e, error)) return false;
-#ifndef _WIN32
-	if (!e.interruptSent) {
-		std::string ignored;
-		if (InterruptProcess(e.job.pid, e.startStamp, ignored)) e.interruptSent = true;
-	}
-#endif
+	Interrupt_(e);
 	if (e.job.state != BakeJobState::Stopping) {
 		e.job.state = BakeJobState::Stopping;
 		e.job.detail = "stopping at the next safe point (checkpoint)";
@@ -1198,13 +1243,12 @@ unsigned SimulationBakeManager::CancelByRequesterPrefix(const std::string& prefi
 				// directory yet.  Mark it Stopping all the same (the monitor re-asserts the stop file once
 				// the directory is there) and interrupt it now.
 				if (!e.job.stoppable || e.job.pid == 0) continue;
-				std::string ignored;
-				if (InterruptProcess(e.job.pid, e.startStamp, ignored)) e.interruptSent = true;
+				Interrupt_(e);
 				e.job.state = BakeJobState::Stopping;
 				e.job.detail = "stopping at the next safe point (checkpoint)";
 				Update_(e, events);
 			}
-			if (!BakeJobTerminal(e.job.state)) e.revokedAt = Clock::now();
+			if (!BakeJobTerminal(e.job.state)) { e.revoked = true; e.revokedAt = Clock::now(); }
 			++n;
 		}
 		if (n) EnsureMonitor_(lock);   // the grace period, also in a manager that only adopted

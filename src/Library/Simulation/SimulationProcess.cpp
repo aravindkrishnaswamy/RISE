@@ -242,6 +242,33 @@ bool ProcessAlive(std::uint64_t pid, std::uint64_t startStamp)
 	return startStamp == 0 || stamp == startStamp;
 }
 
+bool ProcessIsWorker(std::uint64_t pid, std::uint64_t startStamp, const fs::path& worker)
+{
+	if (pid <= 1 || startStamp == 0 || !ProcessAlive(pid, startStamp)) return false;
+	fs::path executable;
+#ifdef __APPLE__
+	proc_bsdinfo info;
+	std::memset(&info, 0, sizeof(info));
+	if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 0, &info, PROC_PIDTBSDINFO_SIZE) != PROC_PIDTBSDINFO_SIZE ||
+		info.pbi_uid != ::geteuid() || info.pbi_ruid != ::getuid()) return false;
+	char path[PROC_PIDPATHINFO_MAXSIZE] = {};
+	if (::proc_pidpath(static_cast<int>(pid), path, sizeof(path)) <= 0) return false;
+	executable = path;
+#else
+	const std::string proc = "/proc/" + std::to_string(pid);
+	struct stat info{};
+	std::error_code link;
+	if (::stat(proc.c_str(), &info) != 0 || info.st_uid != ::geteuid()) return false;
+	executable = fs::read_symlink(proc + "/exe", link);
+	if (link) return false;
+#endif
+	const std::string name = executable.filename().string();
+	std::error_code ec;
+	const bool named = name == "rise-sim" || name == "rise_sim";
+	const bool same = !worker.empty() && fs::weakly_canonical(worker, ec) == executable && !ec;
+	return (named || same) && ProcessAlive(pid, startStamp);   // still the process that was looked at
+}
+
 // Spawns a detached worker in a new session/pgroup: stdin=/dev/null, stdout+stderr
 // appended to owner-only logFile (O_NOFOLLOW), close-on-exec, default SIGINT/TERM/PIPE.
 bool SpawnDetachedProcess(const std::vector<std::string>& argv, const fs::path& logFile, std::uint64_t& pid,
@@ -413,6 +440,22 @@ bool ProcessAlive(std::uint64_t pid, std::uint64_t startStamp)
 {
 	const std::uint64_t stamp = ProcessStartStamp(pid);
 	return stamp != 0 && (startStamp == 0 || stamp == startStamp);
+}
+
+bool ProcessIsWorker(std::uint64_t pid, std::uint64_t startStamp, const fs::path& worker)
+{
+	if (pid == 0 || startStamp == 0 || !ProcessAlive(pid, startStamp)) return false;
+	HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+	if (!h) return false;
+	wchar_t path[32768];
+	DWORD size = 32768;
+	const bool known = QueryFullProcessImageNameW(h, 0, path, &size) != 0;
+	CloseHandle(h);
+	if (!known) return false;
+	const fs::path executable(std::wstring(path, size));
+	std::error_code ec;
+	const std::string stem = executable.stem().string();
+	return stem == "rise-sim" || stem == "rise_sim" || (!worker.empty() && fs::equivalent(worker, executable, ec) && !ec);
 }
 
 bool SpawnDetachedProcess(const std::vector<std::string>& argv, const fs::path& logFile, std::uint64_t& pid,
