@@ -59,6 +59,9 @@ namespace RISE
 			{
 				Simulation::PointsSourceOptions source;
 				bool motionBlur = true;
+				bool allowAreaLight = false;
+				double areaLightMinTemperatureK = 500;
+				std::string temperatureAttribute = "temperature";
 			};
 
 			//! Binds the cache (fails closed, see PointsCacheSource::Open) and

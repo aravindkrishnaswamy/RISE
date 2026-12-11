@@ -831,6 +831,27 @@ namespace
 	}
 }
 
+namespace {
+void TestAreaLightTemperature(const fs::path& scratch) {
+ Fixture fx;fx.n=2;fx.count=1;fx.velocities=false;
+ auto frame=fx.Frame(0);frame.positions={Bits(0),Bits(0),Bits(0),Bits(5),Bits(0),Bits(0)};
+ frame.radii={Bits(1),Bits(2)};frame.attributes[0].values={Bits(1200),Bits(400)};
+ const auto root=scratch/"area-temperature";
+ Check(WriteCache(root,fx,94,1,"preview",{{0,frame}}),"area test cache");
+ SimulatedPointsGeometry::Options options;options.allowAreaLight=true;options.motionBlur=false;
+ std::string error;auto* cloud=Bind(root,options,error);
+ Check(cloud!=nullptr,"area cloud binds",error);if(!cloud)return;
+ Check(cloud->CanBeAreaLight(),"V2 area-light permission is unconditional");
+ Check(std::abs(cloud->GetArea()-FOUR_PI)<1e-12,"V2 area CDF filters cold particles");
+ Point3 p;Vector3 n;Point2 uv;cloud->UniformRandomPoint(&p,&n,&uv,Point3(.3,.4,.99));
+ Check(std::abs(Point3Ops::Distance(p,Point3(0,0,0))-1)<1e-12,"V2 area sample never selects cold sphere");
+ cloud->release();
+ options.areaLightMinTemperatureK=1300;cloud=Bind(root,options,error);
+ Check(cloud && cloud->CanBeAreaLight() && cloud->GetArea()==0,"V2 quenched cloud has zero area but keeps permission");
+ safe_release(cloud);
+}
+}
+
 int main( int argc, char** argv )
 {
 	std::setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -847,6 +868,7 @@ int main( int argc, char** argv )
 	if( bench ) {
 		Bench( scratch, extended );
 	} else {
+		TestAreaLightTemperature( scratch );
 		TestStatic( scratch );
 		TestKeys( scratch );
 		TestRadiiAndColour( scratch );
