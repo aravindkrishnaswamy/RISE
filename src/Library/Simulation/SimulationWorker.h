@@ -20,6 +20,10 @@
 //            --expect-key NAME=KEY  (M5, scene bake/resume: refuse, before touching any cache,
 //                                    when the scene file plans NAME with another key -- the
 //                                    loaded document and the file on disk differ: save first)
+//            --expect-configuration NAME=DIGEST (scene bake/resume: the same, for a simulation
+//                                    whose key the requesting process did not work out:
+//                                    SceneSimulationStatus::configuration, everything the key
+//                                    is made of as the scene states it)
 //            --expect-cache NAME=DIR (scene bake/resume, repeatable: a CONFINED bake.  DIR is the
 //                                    literal canonical directory the request was judged on; only
 //                                    these simulations and directories may be written)
@@ -81,7 +85,7 @@ struct WorkerStatus {
 };
 //! M5: the stop file a worker polls in its cache directory.
 extern const char* const kWorkerStopFileName;   // "rise-sim.stop"
-//! M5: the prefix of the error a scene bake reports when --expect-key or --expect-cache fails.
+//! M5: the prefix of the error a scene bake reports when --expect-key, --expect-configuration or --expect-cache fails.
 extern const char* const kWorkerSceneMismatch;  // "scene mismatch"
 
 bool ReadWorkerStatus(const std::filesystem::path& cache, WorkerStatus& status, std::string& error);
@@ -91,6 +95,13 @@ bool WriteWorkerStatus(const std::filesystem::path& cache, const WorkerStatus& s
 //! effective parameters and the key of the bake).
 bool ReadWorkerJobRecord(const std::filesystem::path& cache, std::string& solver, std::string& version,
 	RISECBOR64::Value& effectiveParameters, std::string& key, std::string& error);
+//! rise-sim.scene.cbor: the key a scene bake worked out for a SceneSimulationStatus::configuration, so
+//! that a process which does not configure the solver (too large for it) can tell that the cache is
+//! current.  It vouches only for a cache that holds `key`.
+bool ReadSceneConfigurationRecord(const std::filesystem::path& cache, std::string& configuration, std::string& key,
+	std::string& error);
+bool WriteSceneConfigurationRecord(const std::filesystem::path& cache, const std::string& configuration,
+	const std::string& key, std::string& error);
 
 // Solver parameters as `rise-sim bake` reads them: a JSON object (integral
 // numbers become integers) or a canonical CBOR map. Also used by the
@@ -124,6 +135,7 @@ struct WorkerOptions {
 	std::filesystem::path gpuLock;            // empty: RISE_SIM_GPU_LOCK or DefaultGpuLockPath()
 	bool noUpstream = false;                  // scene bake: only the named simulations
 	std::vector<std::pair<std::string, std::string>> expectKeys; // scene bake/resume: (simulation, key)
+	std::vector<std::pair<std::string, std::string>> expectConfigurations; // ... (simulation, configuration digest)
 	//! Scene bake/resume: (simulation, literal cache directory).  Non-empty = a
 	//! CONFINED bake: exactly these simulations may be written (a run that now
 	//! involves another set is refused), each must still resolve to its literal,

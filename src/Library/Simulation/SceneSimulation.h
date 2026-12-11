@@ -17,6 +17,7 @@
 #define RISE_SIMULATION_SCENE_SIMULATION_H
 
 #include "SimulationSolver.h"
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -48,7 +49,9 @@ enum class SceneSimulationState {
 	Partial,   // current key, not sealed
 	Complete,  // current key, sealed
 	Stale,     // the cache holds another configuration (its key differs); it still plays, marked
-	Failed     // configuration refused, cache corrupt, or the last bake failed and left no complete cache
+	Failed,    // configuration refused, cache corrupt, or the last bake failed and left no complete cache
+	Unchecked  // there is a cache, and the key to compare it with was not worked out in this process
+	           // (the simulation, or one it reads, is too large to configure here): `error` says which
 };
 const char* SceneSimulationStateName(SceneSimulationState state);
 
@@ -102,6 +105,14 @@ struct SceneSimulationStatus {
 	//! group's `connect` lines and ownership (`owned a b`), and any
 	//! `port_source` lines -- as authored.  Empty for an uncoupled simulation.
 	std::vector<std::string> connections;
+	//! Doc 93 P5: the key was not worked out in this process (see Unchecked; `error` has the reason).
+	//! The cache may still be missing, or be baking: `state` says what the disk shows.
+	bool notEvaluated = false;
+	//! What the scene asks for: a digest of the solver, its version and the authored parameters and
+	//! couplings, then, when nothing else enters the key (no coupling) and the scene inputs could be
+	//! read, "." and a digest of their identities.  Equal digests with both parts mean equal keys, so a
+	//! bake can be held to one when there is no key to hold it to.
+	std::string configuration;
 };
 
 //! M5c: "≈ 5 h, 4.0 GB" (either part may be missing; "" when both are
@@ -141,7 +152,25 @@ struct SceneSimulationPlan {
 	//! prediction needs a value only a bake derives: the key is unknown until
 	//! the first bake.  Not a refusal: the worker configures and bakes it.
 	bool keyUnknown = false;
+	//! SceneSimulationStatus::notEvaluated (keyUnknown is not set for it) and ::configuration.
+	bool notEvaluated = false;
+	std::string configuration;
 	std::string error;
+};
+
+//! How much a plan may compute.
+enum class SimulationEffort {
+	Full,         //!< everything: the rise-sim process
+	Keys,         //!< no validation case is run (EvidenceDeferral: labels may be missing, keys are right)
+	//! For a status inside an application, often on a window's main thread: as
+	//! Keys, and a simulation over kInProcessConfigureSeconds /
+	//! kInProcessConfigureBytes is not configured. It is current when its cache
+	//! says which configuration it was baked for (ReadSceneConfigurationRecord)
+	//! and that is this one; else SceneSimulationPlan::notEvaluated, as is what
+	//! depends on it. Several under the limit are configured up to that many
+	//! seconds in any ten; the rest wait for a later call, which finds the first
+	//! in the memo.
+	Interactive
 };
 
 //! The graph.  Thread-safe; it memoizes the description of each
@@ -149,25 +178,47 @@ struct SceneSimulationPlan {
 //! configures nothing.
 class SceneSimulationGraph {
 public:
+	SceneSimulationGraph();
 	//! Plans every simulation in dependency order (upstream first).  False
 	//! only for a structural error (a dependency cycle, an unknown upstream);
 	//! a simulation that does not configure gets a plan with its error.
 	bool Plan(const std::vector<SceneSimulationSpec>& specs, const ISceneInputProvider& provider,
-		std::vector<SceneSimulationPlan>& plans, std::string& error);
+		std::vector<SceneSimulationPlan>& plans, std::string& error, SimulationEffort effort = SimulationEffort::Full);
 	//! Plan, then inspect every cache on disk, with propagation.
 	bool Describe(const std::vector<SceneSimulationSpec>& specs, const ISceneInputProvider& provider,
-		std::vector<SceneSimulationStatus>& statuses, std::string& error);
+		std::vector<SceneSimulationStatus>& statuses, std::string& error, SimulationEffort effort = SimulationEffort::Full);
 	//! The configured descriptions remembered (for tests: how many Configure calls were avoided).
 	std::size_t MemoSize() const;
 	std::uint64_t ConfigureCount() const;
 	void ClearMemo();
+	//! For tests: other limits than kInProcessConfigureSeconds / kInProcessConfigureBytes.
+	void ForTest_SetInteractiveLimits(double seconds, std::uint64_t bytes);
 private:
-	bool Configure(const SceneSimulationSpec& spec, const ISceneInputs& inputs, SolverDescription& d,
-		bool& keyUnknown, std::string& error);
+	double limitSeconds_;
+	std::uint64_t limitBytes_;
+	bool Configure(const SceneSimulationSpec& spec, const ISceneInputs& inputs, const std::string& configuration,
+		SimulationEffort effort, SolverDescription& d,
+		bool& keyUnknown, bool& notEvaluated, std::string& error);
+	// The group's descriptions (its live members'), remembered like Configure's.
+	struct GroupMemo { std::map<std::string, SolverDescription> members; std::string identity; bool deferred = false; };
+	bool ConfigureGroup(const SceneSimulationSpec& spec, const std::vector<SceneSimulationPlan>& plans, SimulationEffort effort,
+		GroupMemo& out, bool& notEvaluated, std::string& error);
+	bool MayConfigureNow(const std::vector<const SceneSimulationPlan*>& plans, std::string& why);
 	mutable std::mutex mutex_;
 	std::map<std::string, SolverDescription> memo_;   // by solver | parameters | identities
+	std::map<std::string, GroupMemo> groupMemo_;      // by spec | live members' own keys | cached members' manifests
+	struct Refusal { std::string error; std::chrono::steady_clock::time_point at; };
+	std::map<std::string, Refusal> refused_;          // Interactive calls: a refused Configure, for ten seconds
 	std::uint64_t configures_ = 0;
+	std::chrono::steady_clock::time_point windowStart_{};   // bounded calls: estimated seconds spent since
+	double windowSeconds_ = 0;
 };
+
+//! The digest has both parts: it stands for the key.
+inline bool CompleteConfiguration(const std::string& configuration) { return configuration.find('.') != std::string::npos; }
+//! What a scene file states (`now`) is what a request was made for: the same digest, or the same
+//! first part when the request's has no second.
+bool SameConfiguration(const std::string& requested, const std::string& now);
 
 //! The state of one planned simulation against its cache directory.
 void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStatus& status);

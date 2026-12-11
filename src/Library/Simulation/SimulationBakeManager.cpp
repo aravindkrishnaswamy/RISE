@@ -182,6 +182,12 @@ struct SimulationBakeManager::Entry {
 	bool child = false;               // started by this manager object (waitpid gives its exit code)
 	bool interruptSent = false;
 	std::vector<std::pair<std::string, std::string>> expect;
+	std::vector<std::pair<std::string, std::string>> expectConfigurations;   // where the key is not known here
+	void Expect(const SceneSimulationStatus& s)
+	{
+		if (!s.expectedKey.empty()) expect.emplace_back(s.name, s.expectedKey);
+		else if (!s.configuration.empty()) expectConfigurations.emplace_back(s.name, s.configuration);
+	}
 	// A confined job (BakeRequest::admit): the simulations it writes with their literal canonical cache
 	// directories, their upstreams, and this job's own literal (the stop file goes nowhere else).
 	std::vector<std::pair<std::string, std::string>> expectCaches, expectUpstreams;
@@ -582,6 +588,7 @@ bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 		argv.push_back(s.str());
 	}
 	for (const auto& x : e.expect) { argv.push_back("--expect-key"); argv.push_back(x.first + "=" + x.second); }
+	for (const auto& x : e.expectConfigurations) { argv.push_back("--expect-configuration"); argv.push_back(x.first + "=" + x.second); }
 	for (const auto& x : e.expectCaches) { argv.push_back("--expect-cache"); argv.push_back(x.first + "=" + x.second); }
 	if (!e.expectCaches.empty() && e.root.IsSet()) {
 		argv.push_back("--expect-root");
@@ -952,7 +959,8 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 		// Save rule (see the header).
 		if (scene.unsavedChanges) {
 			for (const auto& s : scene.simulations) {
-				if (!wanted.count(s.name) || !s.expectedKey.empty() || Active_(key, s.name)) continue;
+				// A complete configuration digest stands for the key (--expect-configuration).
+				if (!wanted.count(s.name) || !s.expectedKey.empty() || CompleteConfiguration(s.configuration) || Active_(key, s.name)) continue;
 				return Fail(error, "save the scene first: the document has unsaved changes, and the key of `" + s.name +
 					"` cannot be checked against the file yet (" + (s.error.empty() ? std::string("not known before a bake") : s.error) +
 					"); the bake runs from the file on disk");
@@ -1044,14 +1052,14 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 			Entry& e = NewEntry_(key, s);
 			e.job.force = force;
 			e.job.requester = request.requester;
-			if (!s.expectedKey.empty()) e.expect.emplace_back(s.name, s.expectedKey);
+			e.Expect(s);
 			if (request.admit) {
 				const auto pin = [&](const SceneSimulationStatus& w) {
 					const auto at = literals.find(w.name);
 					if (at == literals.end()) return;   // up to date: it starts no worker
 					e.expectCaches.emplace_back(w.name, at->second.string());
 					for (const auto& u : w.upstream) e.expectUpstreams.emplace_back(w.name, u);
-					if (w.name != s.name && !w.expectedKey.empty()) e.expect.emplace_back(w.name, w.expectedKey);
+					if (w.name != s.name) e.Expect(w);
 				};
 				pin(s);
 				if (!e.expectCaches.empty()) { e.literal = e.expectCaches.front().second; e.root = request.root; }
@@ -1094,15 +1102,16 @@ bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::st
 			Dispatch_(events);
 			return Fail(error, "`" + simulation + "` is already " + BakeJobStateName(active->job.state));
 		}
-		if (s->state != SceneSimulationState::Partial && s->state != SceneSimulationState::Failed)
+		// Unchecked: the worker works out whether there is something to resume.
+		if (s->state != SceneSimulationState::Partial && s->state != SceneSimulationState::Failed && s->state != SceneSimulationState::Unchecked)
 			return Fail(error, "nothing to resume: `" + simulation + "` is " + SceneSimulationStateName(s->state) +
 				(s->state == SceneSimulationState::Stale ? " (bake it to replace the cache)" : ""));
-		if (scene.unsavedChanges && s->expectedKey.empty())
+		if (scene.unsavedChanges && s->expectedKey.empty() && !CompleteConfiguration(s->configuration))
 			return Fail(error, "save the scene first: the document has unsaved changes and the key of `" + simulation +
 				"` cannot be checked against the file");
 		Entry& e = NewEntry_(key, *s);
 		e.job.resume = true;
-		if (!s->expectedKey.empty()) e.expect.emplace_back(s->name, s->expectedKey);
+		e.Expect(*s);
 		job = e.job.id;
 		Update_(e, events);
 		EnsureMonitor_(lock);

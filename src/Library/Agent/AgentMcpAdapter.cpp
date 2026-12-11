@@ -578,7 +578,7 @@ namespace RISE
 				{ "remove_chunk", "Remove one chunk by name (+ optional kind). Result gating as propose_patch. Refused while still referenced: issues reason 'still_referenced' names the referrers (edit or remove them first). Ambiguous names are rejected with a hint." },
 				{ "remove_chunks", "Remove several chunks atomically in one call (one undo step): if ANY target fails, nothing is removed. Chunks referenced only within the batch go together, in any order; 'still_referenced' names referrers outside it. Bare names only (use remove_chunk with kind for ambiguous ones). Duplicates are deduped." },
 				{ "render", "Render the head synchronously: {width,height,meanR/G/B (linear means),integrator,effectiveSamples,renderMode} plus `legend` and `inventory` (per-object frame coverage) blocks. Capped at 256 px / 16 spp; larger values are clamped. No image unless imageMaxEdge is set (about 192). quality:\"draft\" is a fixed-light preview: judge composition only." },
-				{ "sim_list", "List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}. state: missing|baking|partial|complete|stale|failed. keyStatus: current|stale|missing|unknown. Read-only; adopts bakes still running from an earlier session." },
+				{ "sim_list", "List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}. state: missing|baking|partial|complete|stale|failed|unchecked (too large to check here; sim_bake does). keyStatus: current|stale|missing|unknown. Read-only; adopts bakes still running from an earlier session." },
 				{ "sim_status", "Bake job state: with jobId {found,job}, without {jobs:[...]}. job.state: queued, waiting-gpu, running, stopping, stopped, finished, failed, cancelled; also progress, etaSeconds (null when unknown), resumable (a partial cache continues on the next sim_bake). Read-only." },
 				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
 				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
@@ -2824,10 +2824,13 @@ namespace RISE
 						"liveSupported,simulations:[{name,keyword,solver,state,upstreamOutOfDate,keyStatus,"
 						"expectedKey,cacheKey,fidelity,cacheDir,interactive,backend,framesAvailable,"
 						"framesTotal,startTime,interval,endTime,upstream,inputs,error?,job?}]}. `state` is "
-						"missing / baking / partial / complete / stale / failed. `keyStatus` compares the key "
+						"missing / baking / partial / complete / stale / failed / unchecked (there is a cache, and "
+						"the simulation is too large for this process to tell whether it is current; `error` says "
+						"so). `keyStatus` compares the key "
 						"the scene asks for with the cache's: current, stale, missing (no cache) or unknown "
 						"(not computable yet: an upstream simulation is not baked, or the solver's key is "
-						"known only after a bake). `job` is the newest bake job of that simulation, same "
+						"known only after a bake; or too large to work out here). sim_bake settles an unknown "
+						"key in its own process: a current cache is kept as it is. `job` is the newest bake job of that simulation, same "
 						"shape as sim_status's. READ-ONLY; also adopts bakes still running from an earlier "
 						"session so they appear as jobs.",
 						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );

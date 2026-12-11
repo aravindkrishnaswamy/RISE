@@ -46,6 +46,7 @@ using Clock = std::chrono::steady_clock;
 constexpr char jobName[] = "rise-sim.job.cbor";
 constexpr char checkpointName[] = "rise-sim.checkpoint";
 constexpr char statusName[] = "rise-sim.status.cbor";
+constexpr char sceneName[] = "rise-sim.scene.cbor";
 constexpr char checkpointMagic[] = "RISESIMC";
 constexpr std::size_t maximumParameterFile = 64u<<20;
 
@@ -751,6 +752,7 @@ void Usage(std::ostream& err)
 		"       rise-sim status <scene.RISEscene>\n"
 		"options: --checkpoint-seconds S  --budget-mb N  --stop-after-frames N  --force (bake)\n"
 		"         --gpu-lock PATH  --no-upstream (scene bake)  --expect-key NAME=KEY (scene bake/resume)\n"
+		"         --expect-configuration NAME=DIGEST (scene bake/resume)\n"
 		"         --expect-cache NAME=DIR  --expect-upstream NAME=UP (scene bake/resume: confine the writes)\n"
 		"         --expect-root DEVICE:INODE:PATH (with --expect-cache)\n"
 		"         --requester LABEL  --wall-limit S  --disk-limit BYTES  -- (end of options)\n"
@@ -831,6 +833,23 @@ bool ReadWorkerJobRecord(const fs::path& root,std::string& solver,std::string& v
 	return true;
 }
 
+bool ReadSceneConfigurationRecord(const fs::path& root,std::string& configuration,std::string& key,std::string& error)
+{
+	V v;
+	std::string format;
+	if (!ReadRecord(root,sceneName,std::size_t(1)<<16,v,error)) return false;
+	if (v.GetType()!=V::Map || !Text(v,"format",format) || format!="rise.sim.scene.v1" ||
+		!Text(v,"configuration",configuration) || !Text(v,"key",key)) return Fail(error,"invalid scene configuration record");
+	return true;
+}
+
+bool WriteSceneConfigurationRecord(const fs::path& root,const std::string& configuration,const std::string& key,std::string& error)
+{
+	Bytes bytes;
+	return RISECBOR64::Encode(V::MapValue({{"format",V::String("rise.sim.scene.v1")},{"configuration",V::String(configuration)},
+		{"key",V::String(key)}}),bytes,&error) && ReplaceFileDurably(root,sceneName,bytes,error);
+}
+
 // M6: the status sidecar for a host other than this file's single-solver
 // worker (the scene group bake), with this process stamped in it.
 bool WriteWorkerStatus(const fs::path& root,const WorkerStatus& status,std::string& error)
@@ -905,6 +924,9 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 		else if (a=="--expect-key") {
 			if (i+1>=args.size() || !pairOf(args[++i],true,options.expectKeys)) { Usage(err); return WorkerUsage; }
 		}
+		else if (a=="--expect-configuration") {
+			if (i+1>=args.size() || !pairOf(args[++i],true,options.expectConfigurations)) { Usage(err); return WorkerUsage; }
+		}
 		else if (a=="--expect-cache") {
 			if (i+1>=args.size() || !pairOf(args[++i],false,options.expectCaches)) { Usage(err); return WorkerUsage; }
 		}
@@ -957,7 +979,7 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 	if (positional.size()>=2 && IsSceneFilePath(positional[1]) && (command=="bake" || command=="resume" || command=="status"))
 		return SceneWorkerMain(command,positional[1],
 			std::vector<std::string>(positional.begin()+2,positional.end()),options,out,err);
-	if (options.all || options.noUpstream || !options.expectKeys.empty() || !options.expectCaches.empty() ||
+	if (options.all || options.noUpstream || !options.expectKeys.empty() || !options.expectConfigurations.empty() || !options.expectCaches.empty() ||
 		!options.expectUpstreams.empty() || options.expectRoot.IsSet()) { Usage(err); return WorkerUsage; }
 	if (command=="bake" && positional.size()==4) return Bake(positional[1],positional[2],positional[3],options,out,err);
 	if (command=="resume" && positional.size()==2 && !options.force) return Resume(positional[1],options,EmptySceneInputs(),out,err);

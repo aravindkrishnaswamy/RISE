@@ -466,6 +466,7 @@ namespace RISE
 		std::string									simulationSceneFile;	// set by LoadAsciiSceneViaCst: identity of the default cache directory
 		bool										simulationSceneIdentityPinned = false;	// doc 92 S11: the load keeps the two above
 		std::unique_ptr<Simulation::SceneSimulationGraph>	simulationGraph;
+		Simulation::SimulationEffort						simulationEffort = Simulation::SimulationEffort::Interactive;
 		bool ResolveSimulationCache( const std::string& name, const std::string& authored,
 			std::filesystem::path& dir, std::string& error ) const;
 
@@ -652,6 +653,10 @@ namespace RISE
 		//! Caller holds the scene stable.
 		bool PlanSimulations( std::vector<Simulation::SceneSimulationPlan>& plans,
 			std::vector<Simulation::SceneSimulationSpec>& specs, std::string& error );
+		//! How much DescribeSimulations and PlanSimulations may compute in this
+		//! process (default Interactive: a status never configures a solver for
+		//! long; rise-sim sets Full, a render job's worker Keys).
+		void SetSimulationEffort( Simulation::SimulationEffort effort ) { simulationEffort = effort; }
 		//! How a simulated mesh geometry is bound (false: not a simulated mesh).
 		bool SimulatedGeometryBindingOf( const IGeometry* geometry,
 			Simulation::SimulatedGeometryBinding& binding ) const;

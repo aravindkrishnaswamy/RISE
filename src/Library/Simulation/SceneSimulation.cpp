@@ -6,6 +6,7 @@
 #include "SimulationGroup.h"
 #include "Cloth/ClothSolver.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <sstream>
 
@@ -288,6 +289,7 @@ const char* SceneSimulationStateName(SceneSimulationState s)
 	case SceneSimulationState::Partial: return "partial";
 	case SceneSimulationState::Complete: return "complete";
 	case SceneSimulationState::Stale: return "stale";
+	case SceneSimulationState::Unchecked: return "unchecked";
 	case SceneSimulationState::Failed: break;
 	}
 	return "failed";
@@ -301,10 +303,158 @@ bool SceneSimulationParameters(const SceneSimulationSpec& spec, V& parameters, s
 	return true;
 }
 
-bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISceneInputs& inputs,
-	SolverDescription& d, bool& keyUnknown, std::string& error)
+namespace {
+// SceneSimulationStatus::configuration.
+std::string ConfigurationDigest(const SceneSimulationSpec& spec, const ISceneInputs* inputs)
 {
-	keyUnknown = false;
+	Bytes parameters, encoded;
+	std::string ignored;
+	if (!RISECBOR64::Encode(spec.parameters, parameters, &ignored)) return std::string();
+	V::Values names, sources;
+	for (const auto& n : spec.sceneInputs) names.push_back(V::String(n));
+	for (const auto& p : spec.portSources) sources.push_back(V::String(p));
+	const ParameterSchema* schema = FindSolverSchema(spec.solverId);
+	const std::string version = schema ? schema->solverVersion : std::string();
+	if (!RISECBOR64::Encode(V::ArrayValue({V::String("rise.scene-simulation.configuration.v1"), V::String(spec.keyword),
+		V::String(spec.solverId), V::String(version), V::BytesValue(parameters), V::ArrayValue(names), V::ArrayValue(sources)}), encoded, &ignored)) return std::string();
+	std::string digest = RISECBOR64::SHA256Hex(encoded);
+	if (version.empty() || !spec.portSources.empty() || (!inputs && !spec.sceneInputs.empty())) return digest;
+	V::Values identities;
+	for (const auto& n : spec.sceneInputs) {
+		std::string hash;
+		if (!inputs->Identity(n, hash, ignored)) return digest;
+		identities.push_back(V::String(hash));
+	}
+	if (!RISECBOR64::Encode(V::ArrayValue(identities), encoded, &ignored)) return digest;
+	return digest + "." + RISECBOR64::SHA256Hex(encoded);
+}
+
+}
+
+bool SameConfiguration(const std::string& requested, const std::string& now)
+{
+	return CompleteConfiguration(requested) ? requested == now : !requested.empty() && now.substr(0, now.find('.')) == requested;
+}
+
+namespace {
+// The description of a simulation whose cache says it was baked for `configuration`: what the cache
+// and its job record hold, without Configure.
+bool DescribeFromCache(const SceneSimulationSpec& spec, const std::string& configuration, const V& parameters, SolverDescription& d)
+{
+	std::string recorded, key, jobKey, ignored;
+	CacheSnapshot snapshot;
+	if (!CompleteConfiguration(configuration) || !ReadSceneConfigurationRecord(spec.cacheDir, recorded, key, ignored) ||
+		recorded != configuration || !CacheSnapshot::Open(spec.cacheDir, manifestBudget, snapshot, ignored) ||
+		snapshot.Description().key != key ||
+		!ReadWorkerJobRecord(spec.cacheDir, d.solverId, d.version, d.effectiveParameters, jobKey, ignored) || jobKey != key) return false;
+	d.cache = snapshot.Description();
+	const ParameterSchema* schema = FindSolverSchema(spec.solverId);
+	d.capabilities.interactive = schema && schema->estimateSetup && schema->estimateSetup(parameters, 0).interactive;
+	return true;
+}
+}
+
+// Whether an Interactive call may configure these simulations (together: a group's members) now; their
+// estimated seconds count against the window's allowance.  No estimate: free (fire, whose key is
+// predicted without Configure).
+bool SceneSimulationGraph::MayConfigureNow(const std::vector<const SceneSimulationPlan*>& plans, std::string& why)
+{
+	double seconds = 0;
+	std::uint64_t bytes = 0;
+	std::string size;
+	for (const SceneSimulationPlan* plan : plans) {
+		const SceneSimulationSpec& spec = *plan->spec;
+		const ParameterSchema* schema = FindSolverSchema(spec.solverId);
+		if (!schema || !schema->estimateSetup) continue;
+		V parameters;
+		if (!SceneSimulationParameters(spec, parameters, why)) return false;
+		std::uint64_t inputBytes = 0;
+		for (const auto& n : spec.sceneInputs) {
+			std::shared_ptr<const Bytes> sample;
+			std::string codec, ignored;
+			if (plan->inputs && plan->inputs->Sample(n, 0.0, sample, codec, ignored) && sample) inputBytes += sample->size();
+		}
+		const SetupEstimate e = schema->estimateSetup(parameters, inputBytes);
+		seconds += e.configureSeconds;
+		bytes += e.configureBytes;
+		size += (size.empty() ? "" : " + ") + e.size;
+	}
+	std::lock_guard<std::mutex> hold(mutex_);
+	if (!(seconds <= limitSeconds_) || bytes > limitBytes_) {
+		char text[160];
+		std::snprintf(text, sizeof(text), "about %.0f s and %.1f GiB; the limits are %.0f s and %.0f GiB", std::max(1.0, seconds),
+			static_cast<double>(bytes)/1073741824.0, limitSeconds_, static_cast<double>(limitBytes_)/1073741824.0);
+		why = "too large to evaluate here (" + size + ": " + text + "); sim_bake works it out";
+		return false;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (now - windowStart_ > std::chrono::seconds(10)) { windowStart_ = now; windowSeconds_ = 0; }
+	if (windowSeconds_ > 0 && windowSeconds_ + seconds > limitSeconds_) {
+		why = "not evaluated yet (" + size + "): several simulations here are large, and they are worked out a few at a time; ask again in ten seconds";
+		return false;
+	}
+	windowSeconds_ += seconds;
+	return true;
+}
+
+bool SceneSimulationGraph::ConfigureGroup(const SceneSimulationSpec& spec, const std::vector<SceneSimulationPlan>& plans,
+	const SimulationEffort effort, GroupMemo& out, bool& notEvaluated, std::string& error)
+{
+	notEvaluated = false;
+	const std::vector<std::string> live = SceneGroupLiveMembers(spec);
+	// Everything the coupled run's description depends on: the couplings as authored, each live
+	// member's own key, each cached one's manifest.
+	Bytes encoded;
+	V::Values sources, members;
+	std::vector<const SceneSimulationPlan*> configured;
+	for (const auto& line : spec.portSources) sources.push_back(V::String(line));
+	for (const auto& p : plans) {
+		const std::string& name = p.spec->name;
+		if (std::find(live.begin(), live.end(), name) != live.end()) {
+			members.push_back(V::ArrayValue({V::String(name), V::String(p.configured ? p.description.cache.key : std::string())}));
+			configured.push_back(&p);
+			continue;
+		}
+		bool coupled = false;
+		for (const auto& line : spec.portSources) {
+			PortConnection c;
+			std::string ignored;
+			coupled = coupled || (ParsePortSource(line, spec.name, c, ignored) && c.fromMember == name);
+		}
+		if (!coupled) continue;
+		CacheSnapshot snapshot;
+		std::string ignored;
+		members.push_back(V::ArrayValue({V::String(name), V::String("cache"),
+			V::String(CacheSnapshot::Open(p.spec->cacheDir, manifestBudget, snapshot, ignored) ? snapshot.Digest() : std::string())}));
+	}
+	if (!RISECBOR64::Encode(V::ArrayValue({V::String(spec.name), V::String(spec.keyword), spec.keyword == kSimulationGroupKeyword ?
+		spec.parameters : V::MapValue({}), V::ArrayValue(sources), V::ArrayValue(members)}), encoded, &error)) return false;
+	const std::string key = RISECBOR64::SHA256Hex(encoded);
+	{
+		std::lock_guard<std::mutex> hold(mutex_);
+		const auto it = groupMemo_.find(key);
+		if (it != groupMemo_.end() && (effort != SimulationEffort::Full || !it->second.deferred)) { out = it->second; return true; }
+	}
+	if (effort == SimulationEffort::Interactive && !MayConfigureNow(configured, error)) { notEvaluated = true; return false; }
+	const EvidenceDeferral deferral(effort != SimulationEffort::Full);
+	SimulationGroup group;
+	if (!BuildSceneGroup(spec, plans, group, error)) return false;
+	GroupMemo result;
+	for (const auto& name : live)
+		if (const SolverDescription* d = group.Description(name)) result.members[name] = *d;
+	result.identity = group.GroupIdentity();
+	result.deferred = deferral.Skipped();
+	for (auto& m : result.members) m.second.evidenceDeferred = result.deferred;
+	std::lock_guard<std::mutex> hold(mutex_);
+	groupMemo_[key] = result;
+	out = std::move(result);
+	return true;
+}
+
+bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISceneInputs& inputs,
+	const std::string& configuration, const SimulationEffort effort, SolverDescription& d, bool& keyUnknown, bool& notEvaluated, std::string& error)
+{
+	keyUnknown = notEvaluated = false;
 	const ParameterSchema* schema = FindSolverSchema(spec.solverId);
 	V parameters;
 	if (!SceneSimulationParameters(spec, parameters, error)) return false;
@@ -335,10 +485,12 @@ bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISce
 	const std::string memoKey = RISECBOR64::SHA256Hex(memo);
 	{
 		std::lock_guard<std::mutex> hold(mutex_);
+		// A description whose evidence was left out does not serve a Full request.
 		const auto it = memo_.find(memoKey);
-		if (it != memo_.end()) { d = it->second; return true; }
+		if (it != memo_.end() && (effort != SimulationEffort::Full || !it->second.evidenceDeferred)) { d = it->second; return true; }
 	}
 	SolverDescription candidate;
+	const EvidenceDeferral deferral(effort != SimulationEffort::Full);
 	if (schema && schema->predictEffectiveParameters) {
 		// Keyed without Configure (the schema's prediction); the worker's
 		// Configure remains authoritative, so a wrong prediction reads as stale.
@@ -356,16 +508,47 @@ bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISce
 			return false;
 		if (schema->describeUnkeyed) schema->describeUnkeyed(candidate.effectiveParameters, candidate);   // M5c
 	} else {
+		if (effort == SimulationEffort::Interactive) {
+			{
+				// A panel asks several times a second: a refusal is not worked out again each time.
+				std::lock_guard<std::mutex> hold(mutex_);
+				const auto it = refused_.find(memoKey);
+				if (it != refused_.end() && std::chrono::steady_clock::now() - it->second.at < std::chrono::seconds(10))
+					return Fail(error, it->second.error);
+			}
+			SceneSimulationPlan self;
+			self.spec = &spec;
+			self.inputs = std::shared_ptr<const ISceneInputs>(std::shared_ptr<const ISceneInputs>(), &inputs);   // not owned
+			if (!MayConfigureNow({&self}, error)) {
+				if (DescribeFromCache(spec, configuration, parameters, candidate)) { error.clear(); d = std::move(candidate); return true; }
+				notEvaluated = true;
+				d.capabilities.interactive = schema->estimateSetup(parameters, 0).interactive;   // it may be run live all the same
+				return false;
+			}
+		}
 		auto solver = CreateSolver(spec.solverId, error);
 		if (!solver) return false;
-		if (!solver->Configure(parameters, inputs, candidate, error)) return false;
-		if (!PrepareCacheDescription(candidate, inputs, "", error)) return false;
+		if (!solver->Configure(parameters, inputs, candidate, error) || !PrepareCacheDescription(candidate, inputs, "", error)) {
+			std::lock_guard<std::mutex> hold(mutex_);
+			refused_[memoKey] = {error, std::chrono::steady_clock::now()};
+			return false;
+		}
+		candidate.evidenceDeferred = deferral.Skipped();
 	}
 	std::lock_guard<std::mutex> hold(mutex_);
 	++configures_;
 	memo_[memoKey] = candidate;
 	d = std::move(candidate);
 	return true;
+}
+
+SceneSimulationGraph::SceneSimulationGraph() : limitSeconds_(kInProcessConfigureSeconds), limitBytes_(kInProcessConfigureBytes) {}
+
+void SceneSimulationGraph::ForTest_SetInteractiveLimits(const double seconds, const std::uint64_t bytes)
+{
+	std::lock_guard<std::mutex> hold(mutex_);
+	limitSeconds_ = seconds;
+	limitBytes_ = bytes;
 }
 
 std::size_t SceneSimulationGraph::MemoSize() const
@@ -384,11 +567,14 @@ void SceneSimulationGraph::ClearMemo()
 {
 	std::lock_guard<std::mutex> hold(mutex_);
 	memo_.clear();
+	groupMemo_.clear();
+	refused_.clear();
 }
 
 bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, const ISceneInputProvider& provider,
-	std::vector<SceneSimulationPlan>& plans, std::string& error)
+	std::vector<SceneSimulationPlan>& plans, std::string& error, const SimulationEffort effort)
 {
+	const EvidenceDeferral deferral(effort != SimulationEffort::Full);   // no coupling evidence is prefetched either
 	plans.clear();
 	std::map<std::string, std::size_t> byName;
 	for (std::size_t i = 0; i < specs.size(); ++i) {
@@ -471,22 +657,40 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 		SceneSimulationPlan plan;
 		plan.spec = &spec;
 		plan.upstream = upstream[i];
+		plan.configuration = ConfigurationDigest(spec, nullptr);
 		if (spec.keyword == kSimulationGroupKeyword) {
 			// M6: the members' keys and labels are the group's.
-			SimulationGroup group;
+			GroupMemo group;
 			std::string why;
-			if (!BuildSceneGroup(spec, plans, group, why)) plan.error = why;
-			else {
+			const auto members = SceneGroupLiveMembers(spec);
+			const auto memberOf = [&members](const SceneSimulationPlan& p) {
+				return std::find(members.begin(), members.end(), p.spec->name) != members.end(); };
+			for (const auto& p : plans)
+				if (memberOf(p) && p.notEvaluated && why.empty()) why = p.spec->name + " is " + p.error;
+			plan.notEvaluated = !why.empty();
+			if (!plan.notEvaluated && ConfigureGroup(spec, plans, effort, group, plan.notEvaluated, why)) {
 				for (auto& p : plans) {
-					const SolverDescription* d = p.spec ? group.Description(p.spec->name) : nullptr;
-					if (!d) continue;
-					p.description = *d;
-					keys[p.spec->name] = d->cache.key;
+					const auto d = group.members.find(p.spec->name);
+					if (d == group.members.end()) continue;
+					const bool deferred = p.description.evidenceDeferred || d->second.evidenceDeferred;
+					p.description = d->second;
+					p.description.evidenceDeferred = deferred;
+					keys[p.spec->name] = d->second.cache.key;
 				}
 				plan.configured = true;
 				plan.description.solverId = kSimulationGroupKeyword;
-				plan.description.cache.key = group.GroupIdentity();
-				keys[spec.name] = group.GroupIdentity();
+				plan.description.cache.key = group.identity;
+				keys[spec.name] = group.identity;
+			} else {
+				plan.error = why;
+				// A member's key is the coupled run's: without the group, no member's is known.
+				if (plan.notEvaluated) for (auto& p : plans) {
+					if (!memberOf(p) || !p.configured) continue;
+					p.notEvaluated = true;
+					p.configured = false;
+					p.error = "coupled in " + spec.name + ": " + why;
+					keys.erase(p.spec->name);
+				}
 			}
 			plans.push_back(std::move(plan));
 			continue;
@@ -509,6 +713,12 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 			for (const auto& p : plans) if (p.spec->name == d) up = &p;
 			SceneSimulationStatus upState;
 			if (up) InspectSceneSimulation(*up, upState);
+			if (up && (up->notEvaluated || upState.notEvaluated)) {
+				upstreamOk = false;
+				plan.notEvaluated = true;
+				plan.error = "reads " + d + ", which is " + up->error;
+				break;
+			}
 			if (k == keys.end() || k->second.empty() || !up || upState.state != SceneSimulationState::Complete) {
 				upstreamOk = false;
 				plan.waitingForUpstream = true;
@@ -521,9 +731,10 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 		if (upstreamOk) {
 			std::string why;
 			plan.inputs = provider.Capture(spec.sceneInputs, upstreamKeys, why);
+			if (plan.inputs) plan.configuration = ConfigurationDigest(spec, plan.inputs.get());
 			if (!plan.inputs) plan.error = "scene inputs: " + why;
-			else if (!Configure(spec, *plan.inputs, plan.description, plan.keyUnknown, why))
-				plan.error = (plan.keyUnknown ? "key unknown until the first bake: " : "configure: ") + why;
+			else if (!Configure(spec, *plan.inputs, plan.configuration, effort, plan.description, plan.keyUnknown, plan.notEvaluated, why))
+				plan.error = (plan.keyUnknown ? "key unknown until the first bake: " : plan.notEvaluated ? "" : "configure: ") + why;
 			else {
 				plan.configured = true;
 				keys[spec.name] = plan.description.cache.key;
@@ -539,12 +750,18 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 			}
 			SceneSimulationPlan self;
 			self.spec = plan.spec; self.configured = true; self.inputs = plan.inputs;
+			self.description.cache.key = plan.description.cache.key;
 			view.push_back(self);
-			SimulationGroup group;
+			GroupMemo group;
 			std::string why;
-			if (!BuildSceneGroup(spec, view, group, why)) { plan.configured = false; plan.error = "coupling: " + why; keys.erase(spec.name); }
-			else {
-				plan.description = *group.Description(spec.name);
+			if (!ConfigureGroup(spec, view, effort, group, plan.notEvaluated, why)) {
+				plan.configured = false;
+				plan.error = plan.notEvaluated ? why : "coupling: " + why;
+				keys.erase(spec.name);
+			} else {
+				const bool deferred = plan.description.evidenceDeferred || group.deferred;
+				plan.description = group.members[spec.name];
+				plan.description.evidenceDeferred = deferred;
 				keys[spec.name] = plan.description.cache.key;
 			}
 		}
@@ -714,6 +931,8 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 	s.cacheDir = spec.cacheDir;
 	s.upstream = plan.upstream;
 	s.inputs = spec.sceneInputs;
+	s.configuration = plan.configuration;
+	s.notEvaluated = plan.notEvaluated;
 	// GUI status pass: the couplings as authored (a group's connect lines and
 	// ownership, then any port_source lines).
 	if (spec.keyword == kSimulationGroupKeyword) {
@@ -724,6 +943,10 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 	if (plan.configured && !spec.solverId.empty()) {
 		const auto& d = plan.description;
 		s.fidelityLimit = d.capabilities.fidelityLimit;
+		// A coupled member's reason is worked out from evidence too.
+		const bool coupled = std::find(d.inputs.begin(), d.inputs.end(), std::string(kCouplingInput)) != d.inputs.end();
+		if (d.evidenceDeferred && (s.fidelityLimit.empty() || coupled))
+			s.fidelityLimit = "no label yet: the validation cases for these settings have not been run here (a bake runs them)";
 		s.expectedKey = d.cache.key;
 		s.interactive = d.capabilities.interactive;
 		s.backend = d.capabilities.backend;
@@ -760,6 +983,8 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 		s.fidelity = d.fidelity;
 		s.evidenceScope = d.evidenceScope;
 		s.evidenceCases = static_cast<std::uint32_t>(d.evidence.size());
+		if (plan.description.evidenceDeferred && s.fidelityLimit.rfind("no label yet", 0) == 0)
+			s.fidelityLimit = d.fidelity == "predictive" ? std::string() : "`rise-sim status` of the scene works out why (its validation cases have not been run here)";
 		const auto outputs = d.outputs.size();
 		s.framesAvailable = outputs ? snapshot.Entries().size() / outputs : 0;
 		if (spec.solverId.empty()) {
@@ -768,6 +993,18 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 			s.startTime = d.startTime;
 			s.interval = d.interval;
 		}
+	}
+	if (plan.notEvaluated) {
+		s.interactive = plan.description.capabilities.interactive;
+		s.state = disk == CacheState::Missing ? SceneSimulationState::Missing :
+			disk == CacheState::Baking ? SceneSimulationState::Baking : SceneSimulationState::Unchecked;
+		s.error = plan.error;
+		if (open && s.framesTotal == 0) {   // what the cache holds, for a display
+			s.framesTotal = snapshot.Description().count;
+			s.startTime = snapshot.Description().startTime;
+			s.interval = snapshot.Description().interval;
+		}
+		return;
 	}
 	if (plan.keyUnknown) {
 		s.state = disk == CacheState::Missing ? SceneSimulationState::Missing :
@@ -812,11 +1049,11 @@ void InspectSceneSimulation(const SceneSimulationPlan& plan, SceneSimulationStat
 }
 
 bool SceneSimulationGraph::Describe(const std::vector<SceneSimulationSpec>& specs,
-	const ISceneInputProvider& provider, std::vector<SceneSimulationStatus>& statuses, std::string& error)
+	const ISceneInputProvider& provider, std::vector<SceneSimulationStatus>& statuses, std::string& error, const SimulationEffort effort)
 {
 	statuses.clear();
 	std::vector<SceneSimulationPlan> plans;
-	if (!Plan(specs, provider, plans, error)) return false;
+	if (!Plan(specs, provider, plans, error, effort)) return false;
 	std::vector<SceneSimulationStatus> ordered;
 	ordered.reserve(plans.size());
 	for (const auto& plan : plans) {
@@ -837,6 +1074,7 @@ bool SceneSimulationGraph::Describe(const std::vector<SceneSimulationSpec>& spec
 		for (const auto& u : ordered[i].upstream) {
 			for (std::size_t j = 0; j < i; ++j) {
 				if (ordered[j].name != u) continue;
+				if (ordered[i].notEvaluated) continue;   // unknown, not out of date
 				if (ordered[j].state != SceneSimulationState::Complete || ordered[j].upstreamOutOfDate) {
 					ordered[i].upstreamOutOfDate = true;
 					// M5c: an input that changed because its upstream did is the upstream's doing.
@@ -850,12 +1088,13 @@ bool SceneSimulationGraph::Describe(const std::vector<SceneSimulationSpec>& spec
 	for (auto& g : ordered) {
 		if (g.keyword != kSimulationGroupKeyword) continue;
 		if (g.state == SceneSimulationState::Failed && !g.error.empty()) continue;
-		bool all = true, any = false, stale = false, baking = false, failed = false;
+		bool all = true, any = false, stale = false, baking = false, failed = false, unchecked = false;
 		for (const auto& m : g.upstream)
 			for (const auto& s : ordered) if (s.name == m) {
 				all = all && s.state == SceneSimulationState::Complete;
 				any = any || s.state != SceneSimulationState::Missing;
 				stale = stale || s.state == SceneSimulationState::Stale;
+				unchecked = unchecked || s.state == SceneSimulationState::Unchecked;
 				baking = baking || s.state == SceneSimulationState::Baking;
 				failed = failed || s.state == SceneSimulationState::Failed;
 				g.framesAvailable = std::max(g.framesAvailable, s.framesAvailable);
@@ -876,7 +1115,7 @@ bool SceneSimulationGraph::Describe(const std::vector<SceneSimulationSpec>& spec
 						g.staleReason += (g.staleReason.empty() ? "" : "; ") + m + ": " + s.staleReason;
 		}
 		g.state = all ? SceneSimulationState::Complete : failed ? SceneSimulationState::Failed : baking ? SceneSimulationState::Baking :
-			stale ? SceneSimulationState::Stale : any ? SceneSimulationState::Partial : SceneSimulationState::Missing;
+			stale ? SceneSimulationState::Stale : unchecked ? SceneSimulationState::Unchecked : any ? SceneSimulationState::Partial : SceneSimulationState::Missing;
 		g.upstreamOutOfDate = false;
 	}
 	// Report in declaration order.

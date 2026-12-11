@@ -26,6 +26,9 @@
 #include "../Interfaces/IProgressCallback.h"
 #include "../Utilities/MediaPathLocator.h"
 #include "../Simulation/SimulationProcess.h"
+#include "../Simulation/SceneSimulation.h"
+#include "../Simulation/BuiltinSolvers.h"
+#include "../Job.h"
 
 #include <algorithm>
 #include <cctype>
@@ -719,6 +722,30 @@ namespace RISE
 				status.Write( "failed", 0, "the scene snapshot did not load (see the job log)" );
 				safe_release( pJob );
 				return 2;
+			}
+			// A job only plays simulations back, and only current ones: whoever asked for it may not have
+			// been able to check (too large to configure there), and a cache can change in between.
+			{
+				std::vector<Simulation::SceneSimulationStatus> sims;
+				std::string why;
+				Job* concrete = dynamic_cast<Job*>( pJob );
+				if( concrete ) concrete->SetSimulationEffort( Simulation::SimulationEffort::Keys );
+				Simulation::RegisterBuiltinSolvers( why );
+				why.clear();
+				if( !concrete || !concrete->DescribeSimulations( sims, why ) )
+					why = "cannot read the scene's simulations: " + ( why.empty() ? std::string( "unexpected job type" ) : why );
+				for( const Simulation::SceneSimulationStatus& s : sims )
+					if( why.empty() && ( s.state != Simulation::SceneSimulationState::Complete || s.upstreamOutOfDate ) )
+						why = "simulation `" + s.name + "` is " + Simulation::SceneSimulationStateName( s.state ) +
+							( s.upstreamOutOfDate ? " (an upstream simulation is out of date)" : "" ) +
+							( s.staleReason.empty() ? "" : " (" + s.staleReason + ")" ) + ( s.error.empty() ? "" : ": " + s.error ) +
+							"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it";
+				if( !why.empty() ) {
+					status.Write( "failed", 0, why );
+					std::fprintf( stderr, "rise --render-job: %s\n", why.c_str() );
+					safe_release( pJob );
+					return 2;
+				}
 			}
 			InMemoryRasterizerOutput* sink = new InMemoryRasterizerOutput();
 			sink->SetDisplayTransform( 0.0, 2 /*ACES, the LDR file default*/ );

@@ -11481,7 +11481,7 @@ bool Job::PlanSimulations( std::vector<Simulation::SceneSimulationPlan>& plans,
 	Simulation::SceneObjectInputProvider provider( *pScene,
 		[this]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return SimulatedGeometryBindingOf( g, b ); } );
 	provider.SetSimulationDriven( TransformSourceAuthoredPoses_() );   // M6
-	return simulationGraph->Plan( specs, provider, plans, error );
+	return simulationGraph->Plan( specs, provider, plans, error, simulationEffort );
 }
 
 bool Job::DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses, std::string& error )
@@ -11494,7 +11494,7 @@ bool Job::DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& s
 	Simulation::SceneObjectInputProvider provider( *pScene,
 		[this]( const IGeometry* g, Simulation::SimulatedGeometryBinding& b ) { return SimulatedGeometryBindingOf( g, b ); } );
 	provider.SetSimulationDriven( TransformSourceAuthoredPoses_() );   // M6
-	if( !simulationGraph->Describe( specs, provider, statuses, error ) ) return false;
+	if( !simulationGraph->Describe( specs, provider, statuses, error, simulationEffort ) ) return false;
 	// M5: which consumer geometries show each simulation (the GUI's live
 	// controls address a live run by its geometry).
 	for( Simulation::SceneSimulationStatus& status : statuses )

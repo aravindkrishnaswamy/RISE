@@ -220,6 +220,7 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 	}
 	Job* job = dynamic_cast<Job*>(holder.job);
 	if (!job) { err << "rise-sim: unexpected job type\n"; return WorkerFailed; }
+	job->SetSimulationEffort(SimulationEffort::Full);
 	std::string error;
 	if (command == "status") {
 		std::vector<SceneSimulationStatus> statuses;
@@ -263,6 +264,11 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 	for (const auto& e : options.expectKeys)
 		if (!planOf(e.first)) {
 			err << "rise-sim: --expect-key names " << e.first << ", which the scene does not declare\n";
+			return WorkerUsage;
+		}
+	for (const auto& e : options.expectConfigurations)
+		if (!planOf(e.first)) {
+			err << "rise-sim: --expect-configuration names " << e.first << ", which the scene does not declare\n";
 			return WorkerUsage;
 		}
 	// A confined bake (--expect-cache): the request was judged on exactly these
@@ -316,7 +322,26 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 				return false;
 			}
 		}
+		for (const auto& e : options.expectConfigurations) {
+			if (e.first != name || !p || SameConfiguration(e.second, p->configuration)) continue;
+			err << "rise-sim: " << kWorkerSceneMismatch << ": " << name << ": the scene file " << scene <<
+				" states another configuration (" << Short(p->configuration) << ") than the loaded document (" << Short(e.second) <<
+				"); save the scene first (the bake runs from the file on disk)\n";
+			return false;
+		}
 		return true;
+	};
+	// What an application that does not configure this solver can recognise the cache by.  Best effort:
+	// without it the application only says that it did not check.
+	const auto recordConfiguration = [&](const SceneSimulationPlan& plan) {
+		if (!plan.configured || !CompleteConfiguration(plan.configuration)) return;
+		CacheSnapshot snapshot;
+		std::string recorded, key, ignored;
+		const std::string& now = plan.description.cache.key;
+		if (!CacheSnapshot::Open(plan.spec->cacheDir, options.budget, snapshot, ignored) || snapshot.Description().key != now) return;
+		if (ReadSceneConfigurationRecord(plan.spec->cacheDir, recorded, key, ignored) && recorded == plan.configuration && key == now) return;
+		if (!WriteSceneConfigurationRecord(plan.spec->cacheDir, plan.configuration, now, ignored))
+			out << "rise-sim: " << plan.spec->name << ": note: cannot record the configuration: " << ignored << "\n";
 	};
 	// Plans are in dependency order: each upstream is final before its consumers.
 	// The scene is planned again before each bake: a consumer's scene inputs
@@ -395,6 +420,7 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			code = WorkerResumeConfiguration(spec.cacheDir, *plan.inputs, options, out, err);
 		} else {
 			if (state.state == SceneSimulationState::Complete && !options.force) {
+				recordConfiguration(plan);
 				out << "rise-sim: " << spec.name << ": up to date\n";
 				continue;
 			}
@@ -403,6 +429,7 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			code = WorkerBakeConfiguration(spec.solverId, parameters, *plan.inputs, spec.cacheDir, options,
 				/*replace=*/true, out, err);
 		}
+		recordConfiguration(plan);
 		if (code != WorkerFinished) return code;
 	}
 	return WorkerFinished;

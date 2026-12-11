@@ -7069,13 +7069,16 @@ namespace RISE
 						req.requester = requester;
 						if( req.projectRoot.empty() )
 							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );
-						// Jobs only play simulations back: refuse while any is incomplete.
+						// Jobs only play simulations back: refuse while any is incomplete.  One too large
+						// to check here is checked by the job's own process, which fails instead of
+						// rendering a cache that is not current (RunRenderJobWorker).
 						{
 							Simulation::BakeSceneSnapshot sims;
 							std::string simError;
 							if( !AgentSimulationSnapshot( *s->SimulationJob(), s->SimulationController(), sims, simError ) )
 								return refuse( "cannot read the scene's simulations: " + simError );
 							for( const Simulation::SceneSimulationStatus& st : sims.simulations ) {
+								if( st.state == Simulation::SceneSimulationState::Unchecked ) continue;
 								if( st.state != Simulation::SceneSimulationState::Complete || st.upstreamOutOfDate )
 									return refuse( "simulation `" + st.name + "` is " +
 										Simulation::SceneSimulationStateName( st.state ) +

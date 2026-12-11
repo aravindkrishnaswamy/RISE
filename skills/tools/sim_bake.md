@@ -18,6 +18,8 @@ A `fire_simulation` can take hours of GPU time: ask the user before baking one.
 - **An option-like name.** A simulation whose name starts with `-`, or contains `=` or a control character, must be renamed.
 - **A file changed on disk.** If something other than RISE changed the scene file, ask the user to reopen it.
 
+A simulation too large for this process to work its key out (`sim_list`: `unchecked`, or `keyStatus` unknown with "too large to evaluate here") bakes like any other: rise-sim works the key out, keeps a cache that is current, and from then on `sim_list` recognises it.
+
 The bake starts later than the call and reads the file then. If you saved a change to its simulations in the meantime (a cache moved, a group or an upstream added or changed, a parameter edited), the job ends `failed` with "scene mismatch" before it writes a cache: call `sim_bake` again for the scene as it is now. Do not edit the simulations of a scene while its bakes are queued.
 
 ## What it replaces
