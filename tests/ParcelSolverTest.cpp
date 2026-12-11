@@ -6,6 +6,7 @@
 #include "../src/Library/Simulation/Parcels/ParcelPorts.h"
 #include "../src/Library/Simulation/BuiltinSolvers.h"
 #include "../src/Library/Simulation/SimulationHost.h"
+#include "../src/Library/Simulation/SimulationGroup.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
 #include "../src/Library/Cst/Cst.h"
 #include <algorithm>
@@ -72,6 +73,97 @@ std::unique_ptr<ISimulationSolver> New(const V& parameters,SolverDescription& de
  auto solver=CreateSolver(ParcelSolverId,error);
  if(!solver || !solver->Configure(parameters,EmptySceneInputs(),desc,error)) return {};
  return solver;
+}
+// Integration-only consumer: uses the producer's complete, authoritative port
+// declaration and integrates every served channel over the actual group dt.
+struct ContinuumToken:SolverStateToken {
+ double time=0;std::int64_t next=0;std::array<double,9> dose{},rate{};
+};
+class ContinuumConsumer final:public ISimulationSolver {
+public:
+ ContinuumConsumer(PortDeclaration port,double interval):port_(std::move(port)),interval_(interval){}
+ bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string&)override {
+  d={};d.solverId="test.parcel.continuum.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)}});
+  d.cache.count=10;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"mass","kg","f32"}}}};
+  port_.offers=false;port_.output.clear();d.ports={port_};
+  d.capabilities.externalMacroStep=d.capabilities.rollback=d.capabilities.resumable=d.capabilities.deterministic=d.capabilities.threadCountInvariant=true;return true;
+ }
+ bool Start(std::string&)override{state_={};return true;}
+ bool Advance(const AdvanceRequest& r,IFrameSink&,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
+  const double dt=r.macroEnd-state_.time;
+  if(dt>0){std::shared_ptr<const Bytes> payload;if(!ports || ports->Accept("continuum_sources",state_.time,payload,error)!=PortStatus::Ready || !payload)return false;
+   GridFrame g;if(!DecodeGrid(*payload,std::size_t(64)<<20,g,error) || g.channels.size()!=9)return false;
+   for(std::size_t i=0;i<g.channels.size();++i){const auto& c=g.channels[i];if(c.name!=port_.channels[i].name || c.dimensions!=std::array<std::uint32_t,3>{{1,1,1}})return false;
+    const auto word=c.blocks.empty() || !(c.blocks[0].active[0]&1u)?c.background[0]:c.blocks[0].values[0];
+    const double rate=F32(word);
+    if(!std::isfinite(rate) || word==0x80000000u || ((c.name=="mass_rate_h2o" || c.name=="mass_rate_fuel") && rate<0)){error="invalid served continuum rate";return false;}
+    state_.rate[i]=rate;state_.dose[i]+=rate*dt;
+   }
+  }
+  state_.time=r.macroEnd;++state_.next;result.position=Position();return true;
+ }
+ bool Checkpoint(Bytes& out,std::string& error)override {
+  V::Values values={V::Float(state_.time),V::Unsigned(static_cast<std::uint64_t>(state_.next))};
+  for(double v:state_.dose)values.push_back(V::Float(v));for(double v:state_.rate)values.push_back(V::Float(v));return RISECBOR64::Encode(V::ArrayValue(values),out,&error);
+ }
+ bool Restore(const Bytes& in,std::string& error)override {
+  V v;if(!RISECBOR64::DecodeCanonical(in,v,&error) || v.GetType()!=V::Array || v.GetArray().size()!=20)return false;
+  const auto& a=v.GetArray();state_.time=a[0].GetFloat();state_.next=static_cast<std::int64_t>(a[1].GetIntegerArgument());
+  for(unsigned i=0;i<9;++i){state_.dose[i]=a[2+i].GetFloat();state_.rate[i]=a[11+i].GetFloat();}return true;
+ }
+ SolverPosition Position()const override{return {state_.time,state_.next,state_.time>=9*interval_};}
+ void RequestStop()override{}
+ bool SaveState(std::shared_ptr<const SolverStateToken>& out,std::string&)override{out=std::make_shared<ContinuumToken>(state_);return true;}
+ bool RestoreState(const SolverStateToken& in,std::string&)override{state_=dynamic_cast<const ContinuumToken&>(in);return true;}
+ double MassDose()const{return state_.dose[2];}
+private:
+ PortDeclaration port_;double interval_;ContinuumToken state_;
+};
+struct ParcelGroup {std::unique_ptr<SimulationGroup> group;ContinuumConsumer* consumer=nullptr;};
+ParcelGroup MakeParcelGroup(const V& params,const PortDeclaration& port,double fps,bool implicit,bool fresh,bool start,std::string& error) {
+ ParcelGroup p;p.group=std::make_unique<SimulationGroup>();auto consumer=std::make_unique<ContinuumConsumer>(port,1/fps);p.consumer=consumer.get();
+ GroupPolicy policy;policy.order=fresh?ExchangeOrder::GaussSeidel:ExchangeOrder::Jacobi;policy.subIterations=implicit?12:1;policy.convergenceTolerance=1e-8;policy.absoluteTolerance=1e-30;policy.relaxation=.5;policy.aitken=true;
+ bool ok=p.group->AddMember("parcels",CreateSolver(ParcelSolverId,error),params,error)
+  && p.group->AddMember("continuum",std::move(consumer),V::MapValue({}),error)
+  && p.group->Connect({"parcels","continuum_sources","continuum","continuum_sources"},error)
+  && p.group->Configure(policy,EmptySceneInputs(),error);
+ if(ok && start)ok=p.group->Start(error);if(!ok){p.group.reset();p.consumer=nullptr;}return p;
+}
+void RealParcelGroupPulse(double fps,bool implicit,bool fresh) {
+ const std::string label="real parcel group "+std::to_string(fps)+(implicit?" implicit":" staggered")+(fresh?" GaussSeidel":" Jacobi");
+ const V params=Changed(Changed(Changed(Changed(Changed(Changed(Params(),"frames",V::Unsigned(10)),"frame_rate",V::Float(fps)),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000)),"head_floor",V::Float(200));
+ std::string error;SolverDescription d;auto reference=New(params,d,error);Sink referenceSink;Offers referenceOffers;AdvanceResult result;
+ AdvanceRequest first;first.mode=AdvanceRequest::Mode::MacroStep;first.macroEnd=std::round((1/fps)*4194304)/4194304;
+ bool referenceOK=reference && reference->Start(error) && reference->Advance(first,referenceSink,&referenceOffers,nullptr,result,error);
+ double expected=0,initialMass=0;PortDeclaration port;
+ if(referenceOK){GridFrame g;PointsFrame points;referenceOK=DecodeGrid(referenceOffers.values["continuum_sources"],std::size_t(64)<<20,g,error) && DecodePoints(referenceSink.frames[{0,"parcels"}],std::size_t(64)<<20,points,error);
+  if(referenceOK){for(const auto& c:g.channels)if(c.name=="mass_rate_h2o")expected=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))*first.macroEnd;
+   const PointAttribute *m=nullptr,*n=nullptr;for(const auto& a:points.attributes){if(a.name=="mass")m=&a;if(a.name=="multiplicity")n=&a;}
+   if(!m || !n)referenceOK=false;else for(std::size_t i=0;i<points.Count();++i)initialMass+=F32(m->values[i])*F32(n->values[i]);
+  }
+  for(const auto& declared:d.ports)if(declared.offers && declared.name=="continuum_sources")port=declared;
+  if(referenceOK)referenceOK=reference->Advance({},referenceSink,nullptr,nullptr,result,error);
+  PointsFrame extinct;if(referenceOK)referenceOK=DecodePoints(referenceSink.frames[{1,"parcels"}],std::size_t(64)<<20,extinct,error) && extinct.Count()==0;
+ }
+ Check(referenceOK && expected>0 && std::fabs(expected-initialMass)<=1e-6*initialMass,label+" burns out in first macro and exported dose closes mass: "+error);
+ if(!referenceOK || expected<=0)return;
+ auto p=MakeParcelGroup(params,port,fps,implicit,fresh,true,error);
+ bool ok=p.group && p.group->StepMacro(error);Check(ok,label+" first real production step: "+error);if(!ok)return;
+ Check(p.group->Time()==first.macroEnd,label+" uses the expected dyadic endpoint");
+ if(!implicit && !fresh)Check(p.consumer->MassDose()==0,label+" first lagged step banks the whole pulse");
+ Bytes state;MemoryCheckpointSink stream;ok=p.group->Checkpoint(state,error) && p.group->CheckpointTo(stream,error);
+ auto resumed=MakeParcelGroup(params,port,fps,implicit,fresh,false,error);auto streamed=MakeParcelGroup(params,port,fps,implicit,fresh,false,error);MemoryCheckpointSource source(stream.bytes);
+ ok=ok && resumed.group && streamed.group && resumed.group->Restore(state,error) && streamed.group->RestoreFrom(source,error);
+ Check(ok,label+" restores both group checkpoint paths: "+error);if(!ok)return;
+ for(unsigned step=0;step<5;++step){
+  ok=p.group->StepMacro(error) && resumed.group->StepMacro(error) && streamed.group->StepMacro(error);
+  Check(ok,label+" cessation step "+std::to_string(step+1)+" accepts finite signed-zero-clean sources: "+error);if(!ok)return;
+  Check(p.consumer->MassDose()<=expected,label+" never overshoots exported mass");
+  if(step==0)Check(std::fabs(p.consumer->MassDose()-expected)<expected*1e-7,label+" drains more than 99.99999 percent on first cessation step");
+  Bytes a,b,c;p.consumer->Checkpoint(a,error);resumed.consumer->Checkpoint(b,error);streamed.consumer->Checkpoint(c,error);
+  Check(a==b && a==c,label+" all nine integrated channels replay bit-identically");
+ }
+ Check(std::fabs(p.consumer->MassDose()-expected)<=1e-30,label+" final consumer mass equals actual exported pulse dose");
 }
 bool Finish(ISimulationSolver& s,Sink& sink,std::string& error) {
  AdvanceResult result;
@@ -308,5 +400,6 @@ int main(){
   for(const auto& c:f.channels)if(c.name=="mass_rate_h2o")betweenMass+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))/32;
  }
  Check(betweenOK && std::fabs(betweenMass-pulseInitialMass)<=1e-6*pulseInitialMass,"R2 restored cache includes pre-output macro dose exactly once");
+ for(double fps:{32.,30.})for(bool implicit:{false,true})for(bool fresh:{false,true})RealParcelGroupPulse(fps,implicit,fresh);
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
