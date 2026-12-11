@@ -241,15 +241,15 @@ Measured at the doc 93 P6 build, headless unless noted:
   with the newest) and returns an `instructions` string (edit loop, posture, limits, and the pointer to
   the working guide), at most 1,200 bytes (1,184 headless at Commit). Capabilities
   are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
-- `tools/list` is compact and only lists what the class can call. At the P6 build:
+- `tools/list` is compact and only lists what the class can call. With P5 and P6:
 
   | Class | Tools | Bytes | Gate |
   |---|---|---|---|
-  | Headless, Commit (`rise mcp --scene`, `--new`) | 56 | 65,047 | 68,000 |
-  | Headless, Read (`--read-only`; `--agent-stdio` default) | 56 | 66,004 | 68,000 |
-  | Headless, Propose | 39 | 45,524 | 62,000 |
-  | GUI Full | 52 | 62,723 | 68,000 |
-  | GUI Review | 22 | 29,090 | 30,000 |
+  | Headless, Commit (`rise mcp --scene`, `--new`) | 56 | 65,306 | 68,000 |
+  | Headless, Read (`--read-only`; `--agent-stdio` default) | 56 | 66,263 | 68,000 |
+  | Headless, Propose | 39 | 45,783 | 62,000 |
+  | GUI Full | 55 | 64,539 | 68,000 |
+  | GUI Review | 22 | 29,141 | 30,000 |
 
   At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.
   Every tool carries `readOnlyHint` / `destructiveHint`. Descriptions are at most 400 characters; the
@@ -493,7 +493,8 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
 - Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
   checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
 - Live simulation (Full only): one harness live run at a time, interactive simulations only, and only ones
-  that set up in about 2 s and stay under 1 GiB. An edit of the simulation, yours or the harness's, stops a
+  that set up in about 2 s and stay under 1 GiB (it stops when its frames reach that; what it has can
+  still be played). An edit of the simulation, yours or the harness's, stops a
   harness's run; other edits leave it playing. When it ends, the playhead goes back to where you had it. A harness
   cannot start, stop or seek while you play or scrub the timeline or have a live run of your own. With
   nothing playing, `sim_seek` moves the playhead you see. Starts, stops and seeks are in the Harness

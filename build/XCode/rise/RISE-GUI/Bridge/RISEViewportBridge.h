@@ -340,6 +340,10 @@ typedef NS_ENUM(NSInteger, RISERewireClosure) {
 @property (nonatomic, readonly, copy) NSString *evidenceScope;
 @property (nonatomic, readonly) NSUInteger evidenceCases;
 @property (nonatomic, readonly, copy) NSString *fidelityLimit;
+/// Why its live run stopped by itself (its memory limit, an edit); "" when it did not.
+@property (nonatomic, readonly, copy) NSString *liveNotice;
+/// Its key is not worked out yet, only for the moment: read again.
+@property (nonatomic, readonly) BOOL pending;
 @property (nonatomic, readonly, copy) NSString *connections;
 @end
 

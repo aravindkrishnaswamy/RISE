@@ -611,6 +611,8 @@ static NSString *RISEM5String(const char *text) {
 @property (nonatomic, readwrite, copy) NSString *evidenceScope;
 @property (nonatomic, readwrite) NSUInteger evidenceCases;
 @property (nonatomic, readwrite, copy) NSString *fidelityLimit;
+@property (nonatomic, readwrite, copy) NSString *liveNotice;
+@property (nonatomic, readwrite) BOOL pending;
 @property (nonatomic, readwrite, copy) NSString *connections;
 @end
 @implementation RISESimulationInfo
@@ -3707,6 +3709,11 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
         }
         info.evidenceScope = RISEM5String(scope); info.fidelityLimit = RISEM5String(limit);
         info.connections = RISEM5String(connections);
+        // Doc 93 P5: why its live run stopped by itself, and whether its key is still being worked out.
+        char notice[1024] = {0};
+        bool pending = false;
+        RISE_API_SceneEditController_GetSimulationNotice(_controller, i, notice, sizeof(notice), &pending);
+        info.liveNotice = RISEM5String(notice); info.pending = pending;
         [out addObject:info];
     }
     return out;

@@ -550,16 +550,44 @@ costs no setup, so the user's own edits are as fast with a live run attached as 
 harness's. If it differs, a harness's run ends (above) and a user's restarts. It restarts inside the edit
 when the setup is estimated at 0.25 s or less, else on another thread, as it always does after a harness's
 edit. That thread holds no lock while the solver is set up: another edit, which only asks it to look again,
-and the user's Stop do not wait for it. When a harness's edit takes the user's run over the limits below,
-the run ends instead.
+and the user's Stop do not wait for it. If the user stopped the run and started it again meanwhile, the new
+run is left alone. A harness's edit ends the user's run only when it took the run over the limits below: over
+a limit, and more than it was. A run that was over them before, and is no larger, restarts as after any edit.
+
+**When a live run stops by itself** the reason is shown in its row of the Simulations panel until the run is
+started again or ended (`SceneEditController::LiveNotice`), whoever's run it was. If a harness had to do with
+it (its own run, or its edit), the reason is also an entry in the activity list, and `liveSimulation` in that
+harness's next result.
 
 **Size.** A solver's schema estimates a setup without configuring it (`ParameterSchema::estimateSetup`:
 time, and memory for the setup and every frame the run keeps). A harness's run must fit
 `kHarnessSetupSeconds` (2 s) and `kHarnessRunBytes` (1 GiB); the user's is not limited. Measured for cloth
 on the development Mac (Configure, Start and first frame; peak memory): 10,201 vertices 45 ms and 112 MiB;
 40,000 vertices 0.2 s and 0.4 GiB; 160,000 vertices 0.8 s and 1.5 GiB; 1,000,000 vertices 5.3 s and 9 GiB.
-Memory is the limit that binds. A liquid runs live up to 32,768 cells. A simulation that takes another one's
+Memory is the limit that binds. A liquid runs live up to 32,768 cells; its estimate counts the marker
+particles in the solver, and the particles and fields it publishes. A simulation that takes another one's
 output as a scene input is refused.
+
+**The limit on memory is hard.** An estimate can be wrong: liquids accepted at under 100 MB had used 3 to
+8 GB. A live run keeps every frame, so what is stored is counted as it is stored, for every solver
+(`InProcessHost::SetStoreLimit`: payloads plus 640 bytes an entry). A harness's run stops before the step that
+may not fit, judged by its largest step so far and a quarter more; a step that turns out larger still is
+refused inside, and nothing of it is kept. Then playback ends, the reason is told as above ("live run of
+`pool` stopped: it reached the 1 GiB live limit; use sim_bake"), and what was stored stays playable until the
+run is ended. The limit is on stored frames. The solver's own state comes on top, which the estimate bounds.
+
+Measured with the estimate out of the way, played until the limit (1 m cubes):
+
+| Liquid | Used before | Stored | Peak memory of the process | Estimate now |
+|---|---|---|---|---|
+| 32^3, 121 frames, `publish_particles` | 3.2 GB | 1,005 MiB, 56 frames | 1,181 MiB | 1.7 GiB: refused |
+| 24^3, 2,900 frames, particles and fields | 7.6 GB and growing | 1,019 MiB, 181 frames | 1,082 MiB | 22 GiB: refused |
+| 20^3, 121 frames, 256 particles a cell, published | 5.8 GB and growing | 968 MiB, 22 frames | 1,220 MiB | 9.5 GiB: refused |
+
+**The user's own runs have no limit.** That is the rule for a run they start, and for a harness's run from the
+moment they take it over: neither the estimate nor the store limit applies, and it grows until it is finished
+or they stop it. A run that had already stopped at the limit goes on when they play it. Only one stopped inside
+a step cannot go on, and says to reset it.
 
 **Configure is cheap, or is not called.** The state of a simulation in `sim_list`, the Simulations panel and
 the other status calls needs its cache key, and a key needs the solver's `Configure`, with the scene locked
@@ -577,12 +605,14 @@ and often on the window's main thread. A 400 x 400 cloth froze the window for 48
   `error` is "too large to evaluate here (...); sim_bake works it out", and a cache that may or may not be
   current has the state `unchecked`, with its frames. What reads such a simulation, or is coupled with it,
   is not evaluated either. Several that are each under the limit are configured for up to 2 s in any ten;
-  the rest follow at later calls.
+  the rest read "not evaluated yet" and follow at later calls. The panel asks again every second while it
+  shows such a row.
 
 **A bake of a simulation with no key** runs like any other: rise-sim configures it. What held the worker to
 the document was the key (`--expect-key`). Without one it is now `--expect-configuration`: a digest of the
 solver, its version and the authored parameters and couplings, and of the scene inputs' identities, which is
-everything the key is made of. The worker computes it from the file and refuses a difference before it writes.
+everything the key is made of. The worker computes it from the file and refuses a difference before it writes,
+and says which part differs.
 When the inputs cannot be read yet, or the simulation is coupled, only the first part is compared, and a
 document with unsaved changes is refused as before. (A fire that has never been baked had no key either,
 and nothing held its worker to the document's parameters. It is held now.)

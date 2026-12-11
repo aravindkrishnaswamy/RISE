@@ -188,6 +188,15 @@ private struct SimulationRowView: View {
                     .help("stale: " + row.staleReason)
             }
 
+            if !row.liveNotice.isEmpty {
+                Text(row.liveNotice)
+                    .font(Theme.mono(9.5))
+                    .foregroundColor(Theme.warn)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .help(row.liveNotice)
+            }
+
             // Not evaluated here (too large), or waiting for an upstream: say why the state is all there is.
             if (row.state == .unchecked || row.state == .missing) && !row.errorMessage.isEmpty {
                 Text(row.errorMessage)
