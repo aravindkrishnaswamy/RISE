@@ -116,6 +116,11 @@
 //        * Ending a run never waits for its solver (it finishes its step
 //          detached from the scene), and not for a render either: while one
 //          owns the scene the run is ended in the background when it stops.
+//        * An edit never sets a harness's run up again: one that changes its
+//          setup ends it, and the edit's response says so.  A harness's edit
+//          under the USER's run restarts that run on another thread.
+//        * A client that dies sends no request, so a thread of the endpoint
+//          looks for expired sessions every few seconds.
 //
 //    Endpoint-thread read audit (doc 92 S9 gate item)
 //      Read-safe verbs run on the serve thread while the main thread may
@@ -163,6 +168,7 @@
 #include "../Interfaces/IJobPriv.h"   // doc 92 S9: ICstCommitVeto (the revocation latch)
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -298,6 +304,8 @@ namespace RISE
 			//! this endpoint creates.
 			void ForTest_SetDispatchHook( std::function<void()> hook ) { mDispatchHook = std::move( hook ); }
 			void ForTest_SetSessionHook( std::function<void( AgentSession& )> hook ) { mSessionHook = std::move( hook ); }
+			//! Before Start: the session clock, and how often idle sessions are looked for.
+			void ForTest_SetSessionExpiry( std::int64_t (*clock)(), int tickMs ) { mSessionClockFn = clock; mExpiryTickMs = tickMs; }
 			bool ForTest_IsDetaching() const { return mDetaching.load( std::memory_order_acquire ); }
 			//! True once the CURRENT generation's revocation latch has fired (between a revoke's first step
 			//! and the fresh latch it mints at the end).
@@ -335,6 +343,14 @@ namespace RISE
 			// Host-thread state.
 			std::unique_ptr<AgentLoopbackHttpServer> mServer;
 			std::thread          mServeThread;
+			//! Closes idle sessions when no request arrives to do it (a client that died).
+			std::thread          mExpiryThread;
+			std::mutex           mExpiryMutex;
+			std::condition_variable mExpiryCV;
+			bool                 mExpiryStop = false;
+			int                  mExpiryTickMs = 5000;
+			std::int64_t       (*mSessionClockFn)() = nullptr;
+			unsigned int         mNextClientOrdinal = 1;   //!< carried over a restart: a label names one session
 			bool                 mRunning;
 			HarnessAccess        mAccess;
 			std::string          mRecordDir;

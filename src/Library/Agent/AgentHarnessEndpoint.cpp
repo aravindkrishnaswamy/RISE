@@ -95,7 +95,18 @@ namespace RISE
 			mRunning = true;
 
 			AgentLoopbackHttpServer* raw = mServer.get();
+			raw->SetNextClientOrdinal( mNextClientOrdinal );
+			if( mSessionClockFn ) raw->ForTest_SetSessionClockFn( mSessionClockFn );
 			mServeThread = std::thread( [raw]() { raw->Serve(); } );
+			mExpiryStop = false;
+			mExpiryThread = std::thread( [this, raw]() {
+				std::unique_lock<std::mutex> lk( mExpiryMutex );
+				while( !mExpiryCV.wait_for( lk, std::chrono::milliseconds( mExpiryTickMs ), [this]() { return mExpiryStop; } ) ) {
+					lk.unlock();
+					raw->ExpireIdle();
+					lk.lock();
+				}
+			} );
 
 			if( !WriteRecord_( error ) ) {
 				mLastError = error;
@@ -128,6 +139,13 @@ namespace RISE
 			if( controller ) controller->SuspendHarnessPlayback( true );   // a sim_live_start in flight is abandoned
 			if( mServer ) mServer->Stop();                        // no new connections
 			if( mServeThread.joinable() ) mServeThread.join();     // the in-flight call finishes
+			{
+				std::lock_guard<std::mutex> lk( mExpiryMutex );
+				mExpiryStop = true;
+			}
+			mExpiryCV.notify_all();
+			if( mExpiryThread.joinable() ) mExpiryThread.join();
+			if( mServer ) mNextClientOrdinal = mServer->NextClientOrdinal();
 			if( mServer ) mServer->DropAllSessions();              // adapters die here, scene still alive (and live playback: OnSessionClosed)
 			if( controller ) controller->SuspendHarnessPlayback( false );
 			mServer.reset();
@@ -339,7 +357,10 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				controller = mScene.controller;
 			}
-			if( controller ) controller->EndHarnessPlayback( label );
+			if( controller ) {
+				controller->EndHarnessPlayback( label );
+				controller->TakeHarnessNotice( label );   // nobody is left to tell
+			}
 		}
 
 		bool AgentHarnessEndpoint::AcceptDispatch()

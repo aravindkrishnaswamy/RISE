@@ -206,6 +206,15 @@ namespace RISE
 			//! one in between.  Clients then get 404 and re-initialize.
 			void DropAllSessions( const std::function<void()>& whileLocked = std::function<void()>() );
 
+			//! Doc 93 P5: close the sessions idle for kSessionIdleExpiryMs, from any thread.  A request
+			//! does the same first; this is for a client that died and sends none (what it started in the
+			//! host must still end).  Waits for a dispatch in flight.
+			void ExpireIdle();
+			//! The `k` the next session's label gets.  A host that replaces its server carries it over, so a
+			//! label names one session for the host's whole life.  Set before Serve.
+			void SetNextClientOrdinal( unsigned int k ) { mNextClientOrdinal = k; }
+			unsigned int NextClientOrdinal() const;
+
 			//! Test seams (call before Serve() or between single-threaded test sections).
 			void ForTest_SetTotalRequestDeadlineMs( int ms );
 			void ForTest_SetTotalResponseWriteDeadlineMs( int ms );

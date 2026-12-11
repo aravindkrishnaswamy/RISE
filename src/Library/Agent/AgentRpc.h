@@ -216,6 +216,10 @@ namespace RISE
 			bool ReadOnlyFlagWording() const { return mReadOnlyFlagWording; }
 
 		private:
+			//! The dispatch itself.  HandleLine adds what happened to the session's live run meanwhile (doc 93
+			//! P5): a harness's edit that changed it, or the user's since the last call.
+			std::string HandleLineInner_( const std::string& jsonRpcRequest );
+
 			AgentRpcDispatcher( const AgentRpcDispatcher& );             // deleted
 			AgentRpcDispatcher& operator=( const AgentRpcDispatcher& );  // deleted
 

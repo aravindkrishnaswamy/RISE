@@ -993,6 +993,18 @@ void AgentLoopbackHttpServer::CloseAllSessions()
 	while( !mSessions.empty() ) CloseSession( mSessions.back().id );
 }
 
+void AgentLoopbackHttpServer::ExpireIdle()
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	ExpireIdleSessions();
+}
+
+unsigned int AgentLoopbackHttpServer::NextClientOrdinal() const
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	return mNextClientOrdinal;
+}
+
 void AgentLoopbackHttpServer::ExpireIdleSessions()
 {
 	const std::int64_t now = NowSessionMs();

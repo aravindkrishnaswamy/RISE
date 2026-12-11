@@ -1876,7 +1876,48 @@ namespace RISE
 		{
 		}
 
+		namespace
+		{
+			//! Doc 93 P5: after a harness's call that may have edited the document, a harness's live run is
+			//! checked against it.  sim_param_set and propose_patch did that at their commit; the other edits
+			//! (chunks, scaffolds, whole-scene passes) have no such step.
+			struct HarnessRunCheck
+			{
+				SceneEditController* controller = nullptr;
+				HarnessRunCheck( AgentSession* s, const std::string& verb )
+				{
+					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) )
+						controller = s->SimulationController();
+				}
+				~HarnessRunCheck()
+				{
+					if( !controller || !controller->HarnessDrivesPlayback() ) return;
+					std::string ignored;   // TakeHarnessNotice tells the session
+					try { controller->LiveSimulationResync( ignored ); } catch( const std::exception& ) {}
+				}
+				HarnessRunCheck( const HarnessRunCheck& ) = delete;
+				HarnessRunCheck& operator=( const HarnessRunCheck& ) = delete;
+			};
+		}
+
 		std::string AgentRpcDispatcher::HandleLine( const std::string& jsonRpcRequest )
+		{
+			std::string response = HandleLineInner_( jsonRpcRequest );
+			AgentSession* s = mSession.get();
+			if( !s || !s->IsHarnessLabelled() || !s->SimulationController() ) return response;
+			const std::string notice = s->SimulationController()->TakeHarnessNotice( s->SessionLabel(), /*keep=*/true );
+			if( notice.empty() ) return response;
+			JsonValue env;
+			std::string error;
+			if( !JsonParse( response, env, error ) || !env.get( "result" ).isObject() ) return response;   // with the next one
+			s->SimulationController()->TakeHarnessNotice( s->SessionLabel() );
+			JsonValue result = env.get( "result" );
+			result.set( "liveSimulation", JsonValue::MakeString( notice ) );
+			env.set( "result", result );
+			return JsonSerialize( env );
+		}
+
+		std::string AgentRpcDispatcher::HandleLineInner_( const std::string& jsonRpcRequest )
 		{
 			// The id defaults to null: a request that fails to parse (or whose
 			// envelope is invalid before we can read an id) responds with
@@ -1912,6 +1953,7 @@ namespace RISE
 				// Doc 92 S9: name the verb being served, so a harness session's commit --
 				// however deep inside a composite -- is attributed to what the harness called.
 				AgentSession::ScopedCurrentVerb currentVerb( mSession.get(), m );
+				const HarnessRunCheck liveRunCheck( mSession.get(), m );
 
 				// (5) `params` is optional; when present it must be an object
 				// (this set uses named params only).  Absent -> empty object.
@@ -6710,7 +6752,7 @@ namespace RISE
 							// headRevision stays 0: no commit, and reading the head could wait behind a render.
 							entry.timeMs       = std::chrono::duration_cast<std::chrono::milliseconds>(
 								std::chrono::system_clock::now().time_since_epoch() ).count();
-							s->SimulationController()->RecordAgentActivity( entry, /*coalesce=*/m == "sim_seek" );
+							s->SimulationController()->RecordAgentActivity( entry, /*playback=*/live );
 						}
 					return MakeSuccess( idValue, simResult );
 				}
