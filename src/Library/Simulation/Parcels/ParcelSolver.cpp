@@ -19,7 +19,7 @@ using namespace Parcels;
 using V=RISECBOR64::Value;
 constexpr double Pi=3.1415926535897932384626433832795;
 constexpr std::size_t Budget=std::size_t(1)<<30;
-constexpr const char* StateFormat="dispersed.parcels.state.v1";
+constexpr const char* StateFormat="dispersed.parcels.state.v2";
 bool Fail(std::string& error,const std::string& text){error=text;return false;}
 bool Number(const V& v,double& out) {
  if(v.GetType()==V::Float64)out=v.GetFloat();
@@ -114,7 +114,7 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
 struct State {
  ParcelState parcels;
  std::vector<CellShadow> cells;
- std::vector<CellLedger> ledger;
+ std::vector<CellLedger> ledger,outputLedger;
  double time=0,macroStart=0,macroEnd=0,segmentStart=0,segmentEnd=0;
  std::uint64_t next=0,segmentCount=0,segmentIndex=0;
  bool macroActive=false,finished=false;
@@ -134,7 +134,7 @@ public:
 private:
  struct Token:SolverStateToken {const ParcelSolver* owner=nullptr;std::uint64_t revision=0;State state;};
  bool BeginMacro(double,IPortExchange*,std::string&);
- bool BuildSources(Bytes&,double,std::string&)const;
+ bool BuildSources(Bytes&,double,const std::vector<CellLedger>&,std::string&)const;
  bool Publish(IFrameSink&,AdvanceResult&,std::string&);
  bool Offer(IPortExchange*,std::string&);
  bool Done(AdvanceResult& r,AdvanceResult::Status status){r.position=Position();r.status=status;return true;}
@@ -206,20 +206,21 @@ bool ParcelSolver::Start(std::string& error) {
   }
   if(!candidate.parcels.Append(initial,error))return false;
  }
- s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,error))return false;
+ candidate.outputLedger.resize(c_.Cells());
+ s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,s_.ledger,error))return false;
  started_=true;return true;
 }
 
-bool ParcelSolver::BuildSources(Bytes& bytes,double duration,std::string& error)const {
+bool ParcelSolver::BuildSources(Bytes& bytes,double duration,const std::vector<CellLedger>& ledger,std::string& error)const {
  GridFrame frame;const auto declaration=ContinuumSourcesPort();
  for(const auto& pc:declaration.channels) {
   GridChannel ch;ch.name=pc.name;ch.units=pc.units;ch.components=pc.components;ch.dimensions=c_.grid.dimensions;
   ch.indexToWorld={{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
-  if(duration>0 && !s_.ledger.empty()) {
+  if(duration>0 && !ledger.empty()) {
    GridBlock block;block.dimensions=ch.dimensions;block.active.assign((c_.Cells()+7)/8,255);
    if(c_.Cells()%8)block.active.back()=static_cast<std::uint8_t>((1u<<(c_.Cells()%8))-1);
    block.values.reserve(c_.Cells());bool nonzero=false;
-   for(const auto& l:s_.ledger) {
+   for(const auto& l:ledger) {
     double value=0;
     if(pc.name=="enthalpy_rate")value=l.enthalpy;
     else if(pc.name=="mass_rate_fuel" && c_.substance.vaporSpeciesId!="H2O")value=l.mass;
@@ -302,18 +303,19 @@ bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& e
  frame.attributes={std::move(mass),std::move(multiplicity),std::move(temperature)};
  auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,Budget,*points,error))return false;
  Bytes sources;
- if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,error))return false;}else sources=s_.lastSources;
+ if(!BuildSources(sources,s_.next?s_.time-c_.OutputTime(s_.next-1):0,s_.outputLedger,error))return false;
  auto grid=std::make_shared<Bytes>(std::move(sources));
  if(!sink.Publish(static_cast<std::int64_t>(s_.next),"parcels",s_.time,points,{},error))return false;
  ++result.framesPublished;
  if(!sink.Publish(static_cast<std::int64_t>(s_.next),"continuum_sources",s_.time,grid,{},error))return false;
+ s_.outputLedger.assign(c_.Cells(),CellLedger{});
  ++result.framesPublished;++s_.next;s_.finished=s_.next==c_.frames;return true;
 }
 bool ParcelSolver::Offer(IPortExchange* ports,std::string& error) {
  if(!ports)return true;
  // Interior output offers observe the accumulated dose without committing or
  // resetting the held macro state. The final offer still uses the whole dose.
- Bytes sources;if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,error))return false;}else sources=s_.lastSources;
+ Bytes sources;if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,s_.ledger,error))return false;}else sources=s_.lastSources;
  return ports->Offer("continuum_sources",s_.time,std::make_shared<Bytes>(std::move(sources)),error);
 }
 bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,AdvanceResult& result,std::string& error) {
@@ -326,7 +328,7 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
  const double target=s_.macroActive?s_.macroEnd:(macro?std::min(request.macroEnd,c_.OutputTime(c_.frames-1)):c_.OutputTime(s_.next));
  for(;;) {
   if(s_.macroActive && s_.time==s_.macroEnd) {
-   if(!BuildSources(s_.lastSources,s_.macroEnd-s_.macroStart,error))return false;
+   if(!BuildSources(s_.lastSources,s_.macroEnd-s_.macroStart,s_.ledger,error))return false;
    s_.macroActive=false;s_.segmentCount=s_.segmentIndex=0;if(!Offer(ports,error))return false;
   }
   if(s_.time==c_.OutputTime(s_.next)) {
@@ -347,7 +349,19 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
   const double next=s_.segmentIndex+1==s_.segmentCount?s_.segmentEnd:
    s_.segmentStart+(s_.segmentEnd-s_.segmentStart)*static_cast<double>(s_.segmentIndex+1)/static_cast<double>(s_.segmentCount);
   if(!(next>s_.time))return Fail(error,"parcel substep cannot advance representable time");
-  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,next-s_.time,s_.macroEnd-s_.macroStart,s_.ledger,c_.workers,error))return false;
+  // Deposition returns this substep's dose. Accumulate independently over the
+  // held coupling macro and the cache output interval, whose boundaries differ.
+  std::vector<CellLedger> increment;
+  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,next-s_.time,s_.macroEnd-s_.macroStart,increment,c_.workers,error))return false;
+  auto add=[](CellLedger& total,const CellLedger& dose){
+   total.mass+=dose.mass;total.enthalpy+=dose.enthalpy;total.radiationNet+=dose.radiationNet;
+   total.radiationEmission+=dose.radiationEmission;total.absorption+=dose.absorption;
+   for(unsigned a=0;a<3;++a)total.momentum[a]+=dose.momentum[a];
+   return std::isfinite(total.mass) && std::isfinite(total.enthalpy) && std::isfinite(total.radiationNet) &&
+    std::isfinite(total.radiationEmission) && std::isfinite(total.absorption) &&
+    std::isfinite(total.momentum[0]) && std::isfinite(total.momentum[1]) && std::isfinite(total.momentum[2]);
+  };
+  for(std::size_t i=0;i<increment.size();++i)if(!add(s_.ledger[i],increment[i]) || !add(s_.outputLedger[i],increment[i]))return Fail(error,"parcel accumulated source dose overflow");
   s_.time=next;if(++s_.segmentIndex==s_.segmentCount)s_.segmentCount=s_.segmentIndex=0;
  }
 }
@@ -411,11 +425,11 @@ bool ParcelSolver::Checkpoint(Bytes& state,std::string& error) {
  {"segment_start",V::Float(s_.segmentStart)},{"segment_end",V::Float(s_.segmentEnd)},
  {"segment_count",V::Unsigned(s_.segmentCount)},{"segment_index",V::Unsigned(s_.segmentIndex)},
  {"parcels",V::BytesValue(PackParcels(s_.parcels))},{"cells",V::BytesValue(PackCells(s_.cells))},
- {"ledger",V::BytesValue(PackLedger(s_.ledger))},{"last_sources",V::BytesValue(s_.lastSources)}}),state,&error);
+ {"ledger",V::BytesValue(PackLedger(s_.ledger))},{"output_ledger",V::BytesValue(PackLedger(s_.outputLedger))},{"last_sources",V::BytesValue(s_.lastSources)}}),state,&error);
 }
 bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  started_=false;if(!configured_)return Fail(error,"configure parcels before Restore");
- V value;if(!CanDecodeCanonicalRecord(bytes,Budget) || !RISECBOR64::DecodeCanonical(bytes,value,&error) || value.GetType()!=V::Map || value.GetMap().size()!=16)return Fail(error,"invalid parcel checkpoint");
+ V value;if(!CanDecodeCanonicalRecord(bytes,Budget) || !RISECBOR64::DecodeCanonical(bytes,value,&error) || value.GetType()!=V::Map || value.GetMap().size()!=17)return Fail(error,"invalid parcel checkpoint");
  auto field=[&](const char* name,V::Type type)->const V*{const V* v=value.Find(name);return v && v->GetType()==type?v:nullptr;};
  const auto* format=field("format",V::Text);const auto* key=field("configuration",V::Text);
  if(!format || format->GetText()!=StateFormat || !key || key->GetText()!=c_.key)return Fail(error,"parcel checkpoint configuration differs");
@@ -423,8 +437,9 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  auto real=[&](const char* name,double& x){const V* v=field(name,V::Float64);if(!v)return false;x=v->GetFloat();return std::isfinite(x);};
  auto count=[&](const char* name,std::uint64_t& n){const V* v=field(name,V::UnsignedInteger);if(!v)return false;n=v->GetIntegerArgument();return true;};
  const auto* finished=field("finished",V::Boolean);const auto* active=field("macro_active",V::Boolean);
+ const auto* outputLedger=field("output_ledger",V::ByteString);
  const auto* parcels=field("parcels",V::ByteString);const auto* cells=field("cells",V::ByteString);const auto* ledger=field("ledger",V::ByteString);const auto* sources=field("last_sources",V::ByteString);
- if(!finished || !active || !parcels || !cells || !ledger || !sources || !real("time",candidate.time) || !real("macro_start",candidate.macroStart) || !real("macro_end",candidate.macroEnd) ||
+ if(!finished || !active || !outputLedger || !parcels || !cells || !ledger || !sources || !real("time",candidate.time) || !real("macro_start",candidate.macroStart) || !real("macro_end",candidate.macroEnd) ||
  !real("segment_start",candidate.segmentStart) || !real("segment_end",candidate.segmentEnd) || !count("next",candidate.next) || !count("segment_count",candidate.segmentCount) || !count("segment_index",candidate.segmentIndex))return Fail(error,"missing parcel checkpoint fields");
  candidate.finished=finished->GetBoolean();candidate.macroActive=active->GetBoolean();
  if(candidate.next>c_.frames || candidate.finished!=(candidate.next==c_.frames) || candidate.time<0 || candidate.time>c_.OutputTime(c_.frames-1) ||
@@ -432,8 +447,8 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  (candidate.next<c_.frames && candidate.time>c_.OutputTime(candidate.next)) || candidate.segmentIndex>candidate.segmentCount || candidate.segmentCount>1000000 ||
  (candidate.macroActive && !(candidate.macroStart<=candidate.time && candidate.time<=candidate.macroEnd && candidate.macroStart<candidate.macroEnd)) ||
  (candidate.segmentCount && !(candidate.macroActive && candidate.segmentStart<=candidate.time && candidate.time<=candidate.segmentEnd && candidate.segmentEnd<=candidate.macroEnd)) ||
- (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex)))return Fail(error,"inconsistent parcel checkpoint time state");
- if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) ||
+ (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex || candidate.time!=candidate.macroEnd)))return Fail(error,"inconsistent parcel checkpoint time state");
+ if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
  candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
  GridFrame grid;const auto sourceSchema=ContinuumSourcesPort();
  if(!DecodeGrid(sources->GetBytes(),Budget,grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");

@@ -293,5 +293,20 @@ int main(){
   && skippedTail.frames[{3,"parcels"}]!=originalTail.frames[{3,"parcels"}];
  Check(!inactiveAccepted,"R2 checkpoint refuses time beyond its inactive macro end (accepted="
   +std::to_string(inactiveAccepted)+", changed_tail="+std::to_string(skippedPhysics)+")");
+ // A real committed macro may end between output timestamps. Preserve the
+ // not-yet-published dose across this checkpoint, then emit each dose once.
+ auto between=New(burnoutParams,rd,error);Sink betweenInitial;AdvanceRequest half;half.mode=AdvanceRequest::Mode::MacroStep;half.macroEnd=1.0/64;
+ bool betweenOK=between && between->Start(error) && between->Advance(half,betweenInitial,nullptr,nullptr,result,error);
+ MemoryCheckpointSink betweenState;if(betweenOK)betweenOK=between->CheckpointTo(betweenState,error);
+ auto betweenRestored=New(burnoutParams,rd,error);MemoryCheckpointSource betweenSource(betweenState.bytes);Sink betweenA,betweenB;
+ betweenOK=betweenOK && betweenRestored && betweenRestored->RestoreFrom(betweenSource,error)
+  && between->Advance(macro,betweenA,nullptr,nullptr,result,error)
+  && betweenRestored->Advance(macro,betweenB,nullptr,nullptr,result,error);
+ Check(betweenOK && betweenA.frames==betweenB.frames,"R2 legitimate non-output macro checkpoint restores pending cache dose bit-identically");
+ double betweenMass=0;
+ if(betweenOK)for(unsigned index=1;index<=2;++index){GridFrame f;betweenOK=DecodeGrid(betweenB.frames[{index,"continuum_sources"}],std::size_t(64)<<20,f,error);if(!betweenOK)break;
+  for(const auto& c:f.channels)if(c.name=="mass_rate_h2o")betweenMass+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))/32;
+ }
+ Check(betweenOK && std::fabs(betweenMass-pulseInitialMass)<=1e-6*pulseInitialMass,"R2 restored cache includes pre-output macro dose exactly once");
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
