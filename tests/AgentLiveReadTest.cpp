@@ -82,7 +82,9 @@ static const char* const kSceneText =
 	"standard_object\n{\n\tname blob_obj\n\tgeometry blob\n\tmaterial mat_grey\n\tposition 0 1 0\n}\n\n"
 	"omni_light\n{\n\tname lamp\n\tposition 2 3 4\n\tcolor 1 1 1\n\tpower 40\n}\n\n"
 	"cloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 3\n\tsubsteps 4\n"
-	"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n";
+	"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n\tpin u1v0\n}\n"
+	"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+	"\nstandard_object\n{\n\tname flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_grey\n}\n";
 
 static std::string ScratchDir()
 {
@@ -337,6 +339,11 @@ static const AuditCall kAudit[] = {
 	{ "sim_param_get",   "{\"simulation\":\"flag\",\"param\":\"frames\"}", true, "" },
 	{ "sim_param_set",   "{\"simulation\":\"flag\",\"param\":\"frames\",\"value\":\"4\"}", true, "" },
 	{ "sim_param_set",   "{\"simulation\":\"flag\",\"param\":\"pin\",\"value\":\"u0v1\",\"occurrence\":1}", true, "" },
+	{ "sim_live_start",  "{\"simulation\":\"flag\"}", true, "" },   // doc 93 P5: its setup runs on another thread
+	{ "propose_patch",   "{\"target\":\"lamp\",\"param\":\"power\",\"value\":\"42\"}", true, "" },   // under the run
+	{ "sim_list",        "{}", true, "" },
+	{ "sim_seek",        "{\"time\":0.0}", true, "" },
+	{ "sim_live_stop",   "{\"simulation\":\"flag\"}", true, "" },
 	{ "sim_bake",        "{\"simulation\":\"no_such\"}", false, "" },   // refused after everything it reads
 	{ "sim_cancel",      "{\"simulation\":\"flag\"}", false, "" },
 	{ "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}", false, "" },

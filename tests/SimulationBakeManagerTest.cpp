@@ -18,6 +18,8 @@
 //      is never adopted: the bake is reported interrupted and resumable
 //   F  the save rule: no file; unsaved edits that change the key (the worker refuses, "save
 //      first", the cache untouched); unsaved edits with a key not known yet (refused at once)
+//   U  a simulation too large to evaluate in this process (doc 93 P5): no status configures it, a bake is
+//      held to what the document states, its cache is recognised by its record, and nothing else is
 //   V  agent verbs end to end over AgentRpc: sim_list, sim_bake, sim_wait, sim_status,
 //      sim_cancel mid-bake, resume, live verbs headless, autonomy
 //   H  external sessions (doc 92 S7/S9): sim_bake only inside <root>/caches/ and only from a saved
@@ -780,6 +782,116 @@ void TestSaveRule(const fs::path& root)
 			"unsaved changes with a key not known yet: save first, at once", error);
 		Check(!fs::exists(dir/"caches"/"upper"), "nothing was started");
 	}
+	TrackJobs(m);
+}
+
+// ---------------------------------------------------------------- B
+
+// A simulation this process does not configure (too large; here the limit is zero): nothing is
+// configured for a status, a bake still runs and is held to what the document states, and the cache
+// it leaves is recognised.
+void TestTooLargeToEvaluate(const fs::path& root)
+{
+	std::printf("U: a simulation too large to evaluate in this process\n");
+	const fs::path dir = PrivateDir(root, "large");
+	const fs::path scene = dir/"flag.RISEscene", cache = dir/"caches"/"flag";
+	const auto text = [](unsigned substeps) {
+		std::string cloth = Cloth("flag", 4, "");
+		cloth.replace(cloth.find("substeps\t4"), 10, "substeps\t" + std::to_string(substeps));
+		return std::string(Header) + Camera() + cloth + Consumer("geo_flag", "flag.surface") +
+			Cloth("lower", 4, "\tcollider_object\tobj_geo_flag\n", "-0.5 1.4 0.5") + Consumer("geo_lower", "lower.surface");
+	};
+	WriteText(scene, text(4));
+	SimulationBakeManager m(Settings(root));
+	Scene s;
+	Check(Load(scene, s), "load");
+	Job* job = dynamic_cast<Job*>(s.job);
+	if (!job) { Check(false, "a Job"); return; }
+	job->SimulationGraph().ForTest_SetInteractiveLimits(0, 0);
+	std::string error;
+	BakeSceneSnapshot snap;
+	const auto look = [&](const char* name = "flag") -> SceneSimulationStatus {
+		snap = BakeSceneSnapshot();
+		if (!Agent::AgentSimulationSnapshot(*s.job, nullptr, snap, error)) { Check(false, "snapshot", error); return {}; }
+		const auto* f = Find(snap, name);
+		return f ? *f : SceneSimulationStatus();
+	};
+	const auto show = [](const SceneSimulationStatus& f) {
+		return std::string(SceneSimulationStateName(f.state)) + " key " + f.expectedKey.substr(0, 8) + " frames " +
+			std::to_string(f.framesAvailable) + "/" + std::to_string(f.framesTotal) + " " + f.error; };
+	const std::uint64_t configured = job->SimulationGraph().ConfigureCount();
+	SceneSimulationStatus f = look();
+	Check(f.state == SceneSimulationState::Missing && f.notEvaluated && f.expectedKey.empty() &&
+		f.error.find("too large to evaluate here") == 0 && f.error.find("81 vertices") != std::string::npos &&
+		f.error.find("sim_bake works it out") != std::string::npos, "not baked: missing, with the reason", show(f));
+	Check(CompleteConfiguration(f.configuration), "what it states is known all the same", f.configuration);
+	f = look("lower");
+	Check(f.notEvaluated && f.state == SceneSimulationState::Missing && f.error.find("reads flag, which is too large") == 0 &&
+		!CompleteConfiguration(f.configuration), "what reads it is not evaluated either", show(f));
+	Check(job->SimulationGraph().ConfigureCount() == configured, "and no solver was configured");
+
+	BakeRequest request;
+	request.simulations = {"flag"};
+	std::vector<std::uint64_t> ids;
+	const auto bake = [&](const char* what) {
+		BakeJob j;
+		if (!m.RequestBake(snap, request, ids, error) || ids.size() != 1) { Check(false, what, error); return j; }
+		j = WaitJob(m, ids[0], 30);
+		return j;
+	};
+	// The document has an unsaved edit: the worker is given no key, and refuses all the same.
+	s.job->ApplyCstParamEdit("flag", "", "substeps", 0, "5");
+	look();
+	BakeJob j = bake("an unsaved edit: queued (what it states is known)");
+	Check(snap.unsavedChanges && j.state == BakeJobState::Failed && j.lastError.find(kWorkerSceneMismatch) != std::string::npos &&
+		j.lastError.find("another configuration") != std::string::npos && !fs::exists(cache),
+		"MONEY: without a key the worker still refuses a file that states something else, before it writes", Describe(j));
+	{
+		// An upstream neither baked nor known: save first, as for any unknown key.
+		BakeRequest lower;
+		lower.simulations = {"lower"};
+		Check(!m.RequestBake(snap, lower, ids, error) && error.find("save the scene first") != std::string::npos,
+			"unsaved, and what it states is not known completely: save first", error);
+	}
+	s.job->ApplyCstParamEdit("flag", "", "substeps", 0, "4");
+	look();
+	j = bake("the bake");
+	Check(j.state == BakeJobState::Finished && j.framesWritten == 4, "it bakes in the worker", Describe(j));
+	f = look();
+	Check(f.state == SceneSimulationState::Complete && !f.notEvaluated && !f.expectedKey.empty() && f.expectedKey == f.cacheKey &&
+		f.framesAvailable == 4 && f.framesTotal == 4 && f.error.empty(), "MONEY: and is recognised as current", show(f));
+	{
+		const BakeSceneSnapshot full = Snapshot(scene);
+		Check(Find(full, "flag") && Find(full, "flag")->expectedKey == f.expectedKey, "with the key a configured solver gives");
+	}
+	Check(job->SimulationGraph().ConfigureCount() == configured, "still without configuring it");
+	f = look("lower");
+	Check(f.error.find("too large to evaluate here") == 0, "what reads it has only its own size left", show(f));
+
+	// Another configuration is never taken for it.
+	s.job->ApplyCstParamEdit("flag", "", "substeps", 0, "5");
+	f = look();
+	Check(f.state == SceneSimulationState::Unchecked && f.notEvaluated && f.expectedKey.empty() && !f.cacheKey.empty() &&
+		f.framesAvailable == 4 && f.framesTotal == 4 && f.error.find("too large") == 0,
+		"MONEY: after an edit the cache is `unchecked`, with its frames and the reason", show(f));
+	s.job->ApplyCstParamEdit("flag", "", "substeps", 0, "4");
+
+	// A cache without the record (an older bake): the worker says it is current, and writes the record.
+	std::error_code ec;
+	Check(fs::remove(cache/"rise-sim.scene.cbor", ec), "the bake left its record");
+	Check(look().state == SceneSimulationState::Unchecked, "without it: unchecked");
+	const auto sealed = Sealed(cache);
+	j = bake("a bake of a cache that is current");
+	Check(j.state == BakeJobState::Finished && Sealed(cache) == sealed, "the worker finds it up to date", Describe(j));
+	Check(look().state == SceneSimulationState::Complete, "and it is recognised again", show(look()));
+
+	// A record that lies about another cache's key vouches for nothing.
+	Check(WriteSceneConfigurationRecord(cache, look().configuration, std::string(64, '0'), error), "a record of another key", error);
+	Check(look().state == SceneSimulationState::Unchecked, "does not vouch for this cache", show(look()));
+	// Resume asks the worker, which has nothing to do.
+	std::uint64_t id = 0;
+	Check(m.Resume(snap, "flag", id, error), "resume of an unchecked cache is the worker's to decide", error);
+	Check(WaitJob(m, id, 30).state == BakeJobState::Finished && Sealed(cache) == sealed, "and leaves a complete one alone");
 	TrackJobs(m);
 }
 
@@ -2378,6 +2490,7 @@ int main(int argc, char** argv)
 	TestAdoption(root);
 	TestStalePid(root);
 	TestSaveRule(root);
+	TestTooLargeToEvaluate(root);
 	TestAgentVerbs(root);
 	TestExternalBakes(root);
 	TestConfinement(root);

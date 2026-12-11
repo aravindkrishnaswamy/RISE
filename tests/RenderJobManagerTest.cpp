@@ -39,6 +39,11 @@
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Agent/Base64.h"
 #include "../src/Library/Simulation/SimulationProcess.h"
+#include "../src/Library/Simulation/SimulationWorker.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"
+#include "../src/Library/Simulation/SceneSimulation.h"
+#include "../src/Library/Job.h"
+#include <sstream>
 #include "TestTempDir.h"
 
 #include <cerrno>
@@ -678,6 +683,58 @@ static std::set<std::string> ToolNames( AgentMcpAdapter& a )
 
 static JsonValue Obj() { return JsonValue::MakeObject(); }
 
+//! Doc 93 P5: the session may not have checked a simulation's cache (too large to configure there), so the
+//! job's own process does, and fails rather than render one that is not current.
+static void TestSimulationsInTheWorker()
+{
+	const std::string cloth = g_shapes + "\ncloth_simulation\n{\n\tname flag\n\tvertices_u 9\n\tvertices_v 9\n\tframes 2\n\tsubsteps 4\n"
+		"\torigin -0.5 1 0.5\n\tcache caches/flag\n\tpin u0v0\n}\n";
+	const fs::path proj = MakeProject( "simworker", cloth );
+	const std::string file = ( proj / "shapes.RISEscene" ).string();
+	std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile( file );
+	Check( session != nullptr, "loaded a scene with a cloth" );
+	if( !session ) return;
+	Job* job = dynamic_cast<Job*>( session->SimulationJob() );
+	if( job ) job->SimulationGraph().ForTest_SetInteractiveLimits( 0, 0 );   // everything is too large here
+	AgentMcpAdapter a( std::move( session ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	JsonValue args = Obj();
+	args.set( "width", JsonValue::MakeNumber( 64 ) );
+	args.set( "height", JsonValue::MakeNumber( 64 ) );
+	args.set( "samples", JsonValue::MakeNumber( 1 ) );
+	const auto run = [&]( std::string& state, std::string& error ) {
+		const JsonValue st = TextResult( Call( a, "render_job_start", args ) );
+		state = "refused"; error = st.get( "message" ).asString();
+		if( !st.get( "ok" ).asBool() ) return;
+		JsonValue w = Obj(), res;
+		w.set( "jobId", st.get( "jobId" ) );
+		w.set( "timeoutMs", JsonValue::MakeNumber( 25000 ) );
+		for( int i = 0; i < 4 && !res.get( "completed" ).asBool( false ); ++i ) res = TextResult( Call( a, "render_job_wait", w ) );
+		state = res.get( "job" ).get( "state" ).asString();
+		error = res.get( "job" ).get( "error" ).asString();
+	};
+	const auto bake = [&]() {
+		std::ostringstream out, err;
+		const int rc = Simulation::WorkerMain( { "bake", file, "flag" }, out, err );
+		Check( rc == 0, "the cloth is baked", out.str() + err.str() );
+	};
+	std::string state, error;
+	run( state, error );
+	Check( state == "refused" && error.find( "simulation `flag` is missing" ) == 0, "no cache: refused at once", state + " " + error );
+	bake();
+	std::error_code ec;
+	fs::remove( proj / "caches" / "flag" / "rise-sim.scene.cbor", ec );   // the session cannot recognise it
+	run( state, error );
+	Check( state == "finished", "a cache the session could not check: the job does, and renders", state + " " + error );
+	// The same cache, the document asking for something else.
+	const JsonValue set = TextResult( Call( a, "sim_param_set", [] { JsonValue p = Obj();
+		p.set( "simulation", JsonValue::MakeString( "flag" ) ); p.set( "param", JsonValue::MakeString( "substeps" ) );
+		p.set( "value", JsonValue::MakeString( "5" ) ); return p; }() ) );
+	Check( set.get( "applied" ).asBool( false ), "(premise) the cache is stale now", JsonSerialize( set ) );
+	run( state, error );
+	Check( state == "failed" && error.find( "simulation `flag` is stale" ) != std::string::npos && error.find( "bake it first" ) != std::string::npos,
+	       "MONEY: the job fails and says why, instead of rendering a stale cache", state + " " + error );
+}
+
 static void TestThroughAdapter()
 {
 	std::printf( "[6] the render_job_* verbs through AgentMcpAdapter\n" );
@@ -837,6 +894,7 @@ static void TestThroughAdapter()
 		Check( !u.get( "ok" ).asBool( true ) && u.get( "message" ).asString().find( "save" ) != std::string::npos,
 		       "a session with no project root is refused (save first)", JsonSerialize( u ) );
 
+		TestSimulationsInTheWorker();
 		// An incomplete simulation refuses the job.
 		const fs::path sim = MakeProject( "sim", g_shapes + "\nsimulation_cache\n{\n\tname rj_sim\n\tcache caches/rj_sim\n}\n" );
 		std::unique_ptr<AgentSession> ss = AgentSession::LoadFromFile( ( sim / "shapes.RISEscene" ).string() );

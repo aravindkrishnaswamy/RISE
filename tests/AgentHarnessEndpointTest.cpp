@@ -147,7 +147,9 @@ class TestController : public SceneEditController
 public:
 	explicit TestController( IJobPriv& job ) : SceneEditController( job, 0 ) {}
 	std::function<void()> mOnHarnessRunBuilt;   //!< doc 93 P5: between a run's setup and its attach
+	std::function<void()> mOnConsumerAdopted;   //!< ... and between taking a rebuilt consumer and showing the run in it
 protected:
+	void ForTest_OnConsumerAdopted() override { if( mOnConsumerAdopted ) mOnConsumerAdopted(); }
 	void ForTest_OnHarnessRunBuilt() override { if( mOnHarnessRunBuilt ) mOnHarnessRunBuilt(); }
 	void DoOneRenderPass() override
 	{
@@ -1019,11 +1021,13 @@ static void TestProxy( const std::string& scenePathA, const std::string& scenePa
 		// The waiting adapter is GuiFull/Commit (widest attachable set); compare
 		// against that class's own list rather than a literal count.
 		AgentMcpAdapter ref( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, McpSessionClass::GuiFull );
-		JsonValue rv; std::string re;
-		const bool refOk = JsonParse( ref.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), rv, re );
+		AgentMcpAdapter headless( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, McpSessionClass::Headless );
+		JsonValue rv, hv; std::string re;
+		const char* const list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+		const bool refOk = JsonParse( ref.HandleLine( list ), rv, re ) && JsonParse( headless.HandleLine( list ), hv, re );
 		Check( refOk && out.size() == 1 && JsonParse( out[0], v, e ) &&
 		       v.get( "result" ).get( "tools" ).size() == rv.get( "result" ).get( "tools" ).size() &&
-		       v.get( "result" ).get( "tools" ).size() < 54,
+		       v.get( "result" ).get( "tools" ).size() < hv.get( "result" ).get( "tools" ).size(),
 		       "waiting: tools/list comes from the null-session GuiFull adapter (the S3 external set)" );
 	}
 	out = proxy.HandleLine( Call( 3, "read_document" ) );
@@ -2041,13 +2045,26 @@ static void TestP5WindowPoll( const std::string& scenePath )
 	Check( C.Redo(), "P5 poll: redo" );
 	readRange();
 	Check( a1 == 5.0, "P5 poll: works" );
+	// Back past the drag and forward again: the redo of the drag puts the scene at 8, past the end.
+	Check( UndoOnce( S.controller ) && UndoOnce( S.controller ) && C.Editor().LastSceneTime() != 5.0, "P5 poll: (premise) the drag is undone too" );
+	const double undone = C.Editor().LastSceneTime();
+	const unsigned int redo0 = redos();
+	p = poll( 5.0 );
+	Check( p.moved && p.time == undone && redos() == redo0, "P5 poll: the playhead follows the undo: " + std::to_string( p.time ) );
+	Check( C.Redo() && C.Redo() && C.Editor().LastSceneTime() == 8.0, "P5 poll: (premise) redone, the viewport shows 8 with the timeline ending at 5" );
+	p = poll( undone );
+	Check( p.moved && p.time == 5.0 && C.Editor().LastSceneTime() == 5.0,
+	       "P5 poll MONEY: the viewport and the playhead agree after a redo: " + std::to_string( p.time ) + " / " + std::to_string( C.Editor().LastSceneTime() ) );
+	Check( !poll( 5.0 ).moved && depth() == d0 + 1, "P5 poll: once, and with no undo step" );
 	UndoOnce( S.controller );
 
-	// The user's undo of a drag moves the scene time; that is not a harness's move to adopt.
-	Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 2.0 ) && C.OnTimeScrubEnd() && UndoOnce( S.controller ) && C.Editor().LastSceneTime() != 2.0,
+	// The user's undo of a drag moves the scene time, which the window does not see by itself.
+	Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 2.0 ) && C.OnTimeScrubEnd() && !poll( 2.0 ).moved && UndoOnce( S.controller ) && C.Editor().LastSceneTime() != 2.0,
 	       "P5 poll: (premise) an undone drag" );
 	const unsigned int redo1 = redos();
-	Check( !poll( 2.0 ).moved && redo1 > 0 && redos() == redo1, "P5 poll: is not a harness's move" );
+	p = poll( 2.0 );
+	Check( p.moved && p.time == C.Editor().LastSceneTime() && redo1 > 0 && redos() == redo1, "P5 poll: the playhead follows it, and the redo is still there" );
+	Check( !poll( p.time ).moved, "P5 poll: once" );
 
 	// A harness's seek is, once.
 	Check( C.HarnessSeek( "harness:t#1", 3.0 ).ok, "P5 poll: a harness seeks" );
@@ -2279,17 +2296,49 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		C.ApplyAgentParamEdit( String( "p5_marker" ), String( "" ), String( "radius" ), String( "0.6" ), nullptr );
 		double ms = msSince( t0 );
 		Check( ms < 700 && key() == key0, "P5 the user's unrelated edit does not touch their own run either: " + std::to_string( ms ) + " ms" );
+		t0 = Clock::now();
 		Check( C.ApplyAgentParamEdit( String( "slow" ), String( "" ), String( "gravity" ), String( "0 -3 0" ), nullptr ).applied, "P5 the user edits its setup" );
+		ms = msSince( t0 );
+		Check( ms < 700, "P5 MONEY: a setup of 1.5 s does not hold their edit either: " + std::to_string( ms ) + " ms" );
+		Check( waitFor( [&]() { return key() != key0; }, 20000 ) && C.LiveSimulationCount() == 1, "P5 and the run follows it" );
 		const std::string key1 = key();
-		Check( key1 != key0 && C.LiveSimulationCount() == 1, "P5 and it has restarted when the edit returns, as before" );
 		t0 = Clock::now();
 		const JsonValue edit = call( sid, "sim_param_set", "{\"simulation\":\"slow\",\"param\":\"gravity\",\"value\":\"0 -2 0\"}" );
 		ep.SetAccess( HarnessAccess::Review );
 		ms = msSince( t0 );
 		Check( edit.get( "applied" ).asBool( false ) && ms < 700, "P5 MONEY: a harness's edit under the user's run, and a revoke after it, took " + std::to_string( ms ) + " ms" );
-		Check( waitFor( [&]() { return key() != key1; }, 8000 ) && C.LiveSimulationCount() == 1, "P5 and the user's run follows it" );
+		// While that run is being set up on another thread: the user's next edits and their Stop.
+		sleepMs( 200 );
+		for( int i = 0; i < 2; ++i ) {
+			t0 = Clock::now();
+			C.ApplyAgentParamEdit( String( "p5_marker" ), String( "" ), String( "radius" ), String( i ? "0.8" : "0.7" ), nullptr );
+			ms = msSince( t0 );
+			std::printf( "    (the user's edit during a restart after a harness's: %.0f ms)\n", ms );
+			Check( ms < 700, "P5 MONEY: the user's unrelated edit meanwhile took " + std::to_string( ms ) + " ms" );
+		}
+		Check( waitFor( [&]() { return key() != key1; }, 20000 ) && C.LiveSimulationCount() == 1, "P5 and the user's run follows the harness's edit" );
+		const std::string sid3 = connect();
+		const std::string key2 = key();
+		call( sid3, "sim_param_set", "{\"simulation\":\"slow\",\"param\":\"gravity\",\"value\":\"0 -1 0\"}" );
+		sleepMs( 200 );
+		t0 = Clock::now();
 		userDetach();
-		for( int i = 0; i < 3; ++i ) UndoOnce( S.controller );
+		ms = msSince( t0 );
+		Check( ms < 700 && C.LiveSimulationCount() == 0, "P5 MONEY: the user's Stop during such a setup took " + std::to_string( ms ) + " ms" );
+		sleepMs( 1800 );
+		Check( C.LiveSimulationCount() == 0 && key2 != key1, "P5 and the run does not come back" );
+		for( int i = 0; i < 6; ++i ) UndoOnce( S.controller );
+	}
+	// A harness cannot make the user's run too large to set up in reasonable time: it ends instead.
+	{
+		std::string e;
+		const std::string sid = connect();
+		Check( C.LiveSimulationAttachSimulation( "flag", e ), "P5 (premise) the user's run: " + e );
+		const JsonValue grown = call( sid, "sim_param_set", "{\"simulation\":\"flag\",\"param\":\"vertices_v\",\"value\":\"2000\"}" );
+		Check( grown.get( "applied" ).asBool( false ) && waitFor( [&]() { return C.LiveSimulationCount() == 0; }, 10000 ),
+		       "P5 a harness's edit that takes the user's run over the limits ends it: " + msg( grown ) );
+		userDetach();
+		UndoOnce( S.controller );
 	}
 
 	// --- what is too large is refused before a solver is asked.
@@ -2664,6 +2713,213 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	}
 }
 
+//! Doc 93 P5: what a harness can make expensive in an application's own process.  `heavy`: cheap to set up,
+//! minutes a step (the solver's iteration settings); `big`: too large to configure for a status.
+static void TestP5Expensive( const std::string& dir )
+{
+	std::printf( "=== 13b. P5 expensive steps and large simulations do not hold the window ===\n" );
+	using Clock = std::chrono::steady_clock;
+	const auto msSince = []( Clock::time_point t0 ) { return std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count(); };
+	const auto sleepMs = []( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); };
+	const auto scene = []( const std::string& size, const std::string& extra ) {
+		return SceneText( "p5_marker" ) + "\ncloth_simulation\n{\n\tname heavy\n\tmode interactive\n\tvertices_u " + size + "\n\tvertices_v " + size +
+			"\n\tframes 31\n\torigin -0.5 1 0.5\n\tpin u0v0\n\tpin u1v0\n" + extra + "}\n"
+			"\nsimulated_mesh_geometry\n{\n\tname heavy_mesh\n\tsource heavy.surface\n\tdouble_sided TRUE\n}\n"
+			"\nstandard_object\n{\n\tname heavy_obj\n\tgeometry heavy_mesh\n\tmaterial mat_diffuse\n}\n";
+	};
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "p5x_record" );
+	opt.appVersion = "test";
+	std::string err, sid;
+	int id = 100;
+	const auto call = [&]( const std::string& verb, const std::string& args ) {
+		JsonValue env, inner; std::string e;
+		JsonParse( Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) ).body, env, e );
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		return inner;
+	};
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		sid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const std::string heavy = "{\"simulation\":\"heavy\"}";
+	for( const std::string solver : { "pcg", "direct" } ) {
+		const std::string path = WriteFile( dir + "/p5_heavy_" + solver + ".RISEscene", scene( "151", "\tsubsteps 1\n\tnewton_iterations 1000\n"
+			"\tcg_iterations 1000000\n\tnewton_tolerance 1e-30\n\tcg_tolerance 1e-30\n\tlinear_solver " + solver + "\n" ) );
+		LiveScene S;
+		Check( S.Open( path ), "P5x the scene opens: " + solver );
+		if( !S.job ) return;
+		SceneEditController& C = *S.controller;
+		ep.AttachScene( S.Snapshot() );
+		connect();
+		const auto inStep = [&]( const std::string& what ) {   // the run is there, and its first step is not done
+			const JsonValue st = call( "sim_live_start", heavy );
+			sleepMs( 400 );
+			Implementation::LiveSimulationStatus ls;
+			for( int i = 0; i < 2000 && !C.GetLiveSimulationStatus( "heavy_mesh", ls ); ++i ) sleepMs( 1 );
+			Check( st.get( "ok" ).asBool( false ) && ls.playing && ls.framesPublished == 1, "P5x (premise) " + solver + ", inside a step: " + what + " " +
+			       JsonSerialize( st ).substr( 0, 200 ) + " frames " + std::to_string( ls.framesPublished ) );
+		};
+		inStep( "a revoke" );
+		Clock::time_point t0 = Clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		double ms = msSince( t0 );
+		Check( ms < 1000 && C.LiveSimulationCount() == 0, "P5x a revoke took " + std::to_string( ms ) + " ms" );
+		connect();
+		JsonValue again;
+		t0 = Clock::now();
+		for( int i = 0; i < 500; ++i ) {
+			again = call( "sim_live_start", heavy );
+			if( again.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			sleepMs( 20 );
+		}
+		ms = msSince( t0 );
+		Check( again.get( "ok" ).asBool( false ) && ms < 5000, "P5x MONEY: the solver left its step, so a run can start again after " + std::to_string( ms ) + " ms" );
+		// The user takes it over and presses Reset, then Stop.
+		sleepMs( 300 );
+		std::string e;
+		t0 = Clock::now();
+		Check( C.LiveSimulationReset( "heavy_mesh", e ), "P5x the user's Reset: " + e );
+		ms = msSince( t0 );
+		Check( ms < 2500, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
+		C.PlaybackPlay( 0, true );
+		sleepMs( 300 );
+		t0 = Clock::now();
+		Check( C.LiveSimulationDetach( "heavy_mesh", e ), "P5x the user's Stop: " + e );
+		ms = msSince( t0 );
+		Check( ms < 2500, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
+		C.PlaybackPause();
+		inStep( "closing the scene" );
+		ep.DetachScene();
+		t0 = Clock::now();
+		S.Close();
+		ms = msSince( t0 );
+		std::printf( "    (%s: the scene closed in %.0f ms)\n", solver.c_str(), ms );
+		Check( ms < 5000, "P5x MONEY: the scene closes in the middle of a step that takes minutes: " + std::to_string( ms ) + " ms" );
+		ep.Stop();
+	}
+	// A baked simulation, a harness's live run over it, an edit that rebuilds the scene, and a render that
+	// gets in just before the run is shown in the rebuilt mesh: that mesh keeps its baked cache.
+	{
+		const std::string path = WriteFile( dir + "/p5_baked.RISEscene", scene( "9", "\tcache caches/p5_baked\n" ) );
+		std::ostringstream out, errs;
+		Check( RISE::Simulation::WorkerMain( { "bake", path, "heavy" }, out, errs ) == 0, "P5x (premise) the cloth is baked: " + errs.str() );
+		LiveScene S;
+		Check( S.Open( path ), "P5x the scene opens: baked" );
+		if( !S.job ) return;
+		SceneEditController& C = *S.controller;
+		const auto mesh = [&]() { return dynamic_cast<Implementation::SimulatedMeshGeometry*>( S.job->GetGeometries()->GetItem( "heavy_mesh" ) ); };
+		Check( mesh() && mesh()->HasSource() && !mesh()->Source().Live(), "P5x (premise) the mesh shows its cache" );
+		ep.AttachScene( S.Snapshot() );
+		connect();
+		Check( call( "sim_live_start", heavy ).get( "ok" ).asBool( false ) && mesh()->Source().Live(), "P5x (premise) then the live run" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render;
+		S.controller->mOnConsumerAdopted = [&]() {
+			if( render.joinable() ) return;
+			render = std::thread( [&]() {
+				C.RunPreviewRenderParked( [&]() {
+					rendering.store( true );
+					for( int i = 0; i < 10000 && !release.load(); ++i ) sleepMs( 2 );
+				} );
+			} );
+			for( int i = 0; i < 5000 && !rendering.load(); ++i ) sleepMs( 2 );
+		};
+		const JsonValue gone = call( "remove_chunk", "{\"target\":\"heavy_obj\"}" );
+		Check( gone.get( "applied" ).asBool( false ) && rendering.load(), "P5x (premise) the render got in: " + JsonSerialize( gone ).substr( 0, 200 ) );
+		release.store( true );
+		if( render.joinable() ) render.join();
+		S.controller->mOnConsumerAdopted = std::function<void()>();
+		for( int i = 0; i < 5000 && C.LiveSimulationCount() > 0; ++i ) sleepMs( 2 );
+		Check( C.LiveSimulationCount() == 0 && mesh() && mesh()->HasSource() && !mesh()->Source().Live(),
+		       "P5x MONEY: the run ended and the rebuilt mesh still shows its baked cache" );
+		ep.DetachScene();
+		S.Close();
+		ep.Stop();
+	}
+	// 160,000 vertices: under the limits, configured once (it took 48 s), also while a revoke waits.
+	{
+		const std::string path = WriteFile( dir + "/p5_160k.RISEscene", scene( "400", "" ) );
+		LiveScene S;
+		Check( S.Open( path ), "P5x the scene opens: 160,000 vertices" );
+		if( !S.job ) return;
+		ep.AttachScene( S.Snapshot() );
+		connect();
+		std::atomic<bool> entered( false );
+		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
+		JsonValue list;
+		std::thread client( [&]() { list = call( "sim_list", "{}" ); } );
+		for( int i = 0; i < 5000 && !entered.load(); ++i ) sleepMs( 1 );
+		Clock::time_point t0 = Clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		const double revoke = msSince( t0 );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		std::vector<RISE::Simulation::SceneSimulationStatus> rows;
+		std::string e;
+		t0 = Clock::now();
+		for( int i = 0; i < 2000 && !S.controller->GetSimulations( rows, e ); ++i ) sleepMs( 1 );
+		const double panel = msSince( t0 );
+		std::printf( "    (160,000 vertices: a revoke during the first sim_list %.0f ms, the panel's refresh after it %.0f ms)\n", revoke, panel );
+		Check( revoke < 10000 && panel < 10000 && rows.size() == 1 && !rows[0].notEvaluated && !rows[0].expectedKey.empty(),
+		       "P5x 160,000 vertices are evaluated, quickly enough: " + std::to_string( revoke ) + " / " + std::to_string( panel ) + " ms " + e );
+		ep.DetachScene();
+		S.Close();
+		ep.Stop();
+	}
+	// 250,000 vertices: over the limits in which an application configures a solver for a status.
+	{
+		const std::string path = WriteFile( dir + "/p5_big.RISEscene", scene( "500", "" ) );
+		LiveScene S;
+		Check( S.Open( path ), "P5x the scene opens: big" );
+		if( !S.job ) return;
+		SceneEditController& C = *S.controller;
+		ep.AttachScene( S.Snapshot() );
+		connect();
+		const std::uint64_t configured = S.job->SimulationGraph().ConfigureCount();
+		std::vector<RISE::Simulation::SceneSimulationStatus> rows;
+		std::string e;
+		Clock::time_point t0 = Clock::now();
+		for( int i = 0; i < 2000 && !C.GetSimulations( rows, e ); ++i ) sleepMs( 1 );
+		double ms = msSince( t0 );
+		std::printf( "    (big: the panel's refresh %.0f ms)\n", ms );
+		Check( ms < 1000 && rows.size() == 1 && rows[0].notEvaluated && rows[0].error.find( "too large to evaluate here" ) == 0,
+		       "P5x MONEY: the Simulations panel's refresh took " + std::to_string( ms ) + " ms: " + ( rows.empty() ? e : rows[0].error ) );
+		const auto timed = [&]( const std::string& verb, const std::string& args ) {
+			t0 = Clock::now();
+			const JsonValue r = call( verb, args );
+			ms = msSince( t0 );
+			std::printf( "    (big: %s %.0f ms)\n", verb.c_str(), ms );
+			Check( ms < 1500, "P5x MONEY: " + verb + " took " + std::to_string( ms ) + " ms: " + JsonSerialize( r ).substr( 0, 200 ) );
+			return r;
+		};
+		const JsonValue list = timed( "sim_list", "{}" );
+		const JsonValue& row = list.get( "simulations" ).at( 0 );
+		Check( row.get( "keyStatus" ).asString() == "unknown" && row.get( "state" ).asString() == "missing" && row.get( "error" ).asString().find( "sim_bake works it out" ) != std::string::npos,
+		       "P5x sim_list says why the key is unknown: " + row.get( "error" ).asString() );
+		timed( "sim_status", "{}" );
+		timed( "sim_param_get", "{\"simulation\":\"heavy\",\"param\":\"frames\"}" );
+		const JsonValue set = timed( "sim_param_set", "{\"simulation\":\"heavy\",\"param\":\"frames\",\"value\":\"30\"}" );
+		Check( set.get( "applied" ).asBool( false ), "P5x its parameters are still checked and edited" );
+		Check( !timed( "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}" ).get( "ok" ).asBool( true ), "P5x a render job without its cache is refused" );
+		Check( !timed( "sim_live_start", heavy ).get( "ok" ).asBool( true ), "P5x and it is too large to run live" );
+		Check( S.job->SimulationGraph().ConfigureCount() == configured, "P5x no solver was configured" );
+		t0 = Clock::now();
+		std::thread client( [&]() { call( "sim_list", "{}" ); } );
+		sleepMs( 5 );
+		ep.SetAccess( HarnessAccess::Review );
+		ms = msSince( t0 );
+		client.join();
+		std::printf( "    (big: a revoke during sim_list %.0f ms)\n", ms );
+		Check( ms < 1500, "P5x MONEY: a revoke during sim_list took " + std::to_string( ms ) + " ms" );
+		ep.DetachScene();
+		S.Close();
+		ep.Stop();
+	}
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -2695,6 +2951,7 @@ int main( int argc, char** argv )
 			"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
 			"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 0.2 0 0\n}\n" ) );
 		TestP5LiveSimulation( WriteFile( p5dir + "/p5_scene.RISEscene", P5SceneText() ) );
+		TestP5Expensive( p5dir );
 	};
 	if( argc >= 2 && std::string( argv[1] ) == "--live" ) {
 		liveSection();

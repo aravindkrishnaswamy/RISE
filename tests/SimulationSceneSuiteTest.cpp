@@ -370,7 +370,8 @@ public:
 		std::string&) const override { return std::make_shared<NoSceneInputs>(); }
 };
 
-std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters)
+std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters, SimulationEffort effort = SimulationEffort::Full,
+	SolverDescription* description = nullptr)
 {
 	SceneSimulationSpec spec;
 	spec.keyword = "cloth_simulation";
@@ -382,11 +383,30 @@ std::string KeyOf(SceneSimulationGraph& graph, const V::Members& parameters)
 	std::string error;
 	NoInputs provider;
 	const std::vector<SceneSimulationSpec> specs{spec};
-	if (!graph.Plan(specs, provider, plans, error) || plans.size() != 1 || !plans[0].configured) {
+	if (!graph.Plan(specs, provider, plans, error, effort) || plans.size() != 1 || !plans[0].configured) {
 		Check(false, "key computation configures", error + (plans.empty() ? "" : plans[0].error));
 		return std::string();
 	}
+	if (description) *description = plans[0].description;
 	return plans[0].description.cache.key;
+}
+
+// Doc 93 P5: a status runs no validation case (minutes, for some settings) and has the bake's key.
+void TestEvidenceDeferral()
+{
+	std::printf("E2: a status in an application leaves the evidence out, not the key\n");
+	SceneSimulationGraph graph;
+	V::Members m{{"vertices_u", V::Unsigned(5)}, {"vertices_v", V::Unsigned(5)}, {"frames", V::Unsigned(3)}, {"air_model", V::String("normal")},
+		{"air_density", V::Float(0.1234567890123 + 1e-9*static_cast<double>(std::chrono::system_clock::now().time_since_epoch().count() % 1000000))}};
+	SolverDescription quick, full, again;
+	const std::string key = KeyOf(graph, m, SimulationEffort::Interactive, &quick);
+	Check(!key.empty() && quick.evidenceDeferred, "the validation cases of settings seen for the first time are not run");
+	Check(KeyOf(graph, m, SimulationEffort::Full, &full) == key && !full.evidenceDeferred && full.evidence.cases.size() > quick.evidence.cases.size(),
+		"MONEY: the full configuration has the same key, runs them, and is not served the one without");
+	Check(full.cache.outputs.size() == quick.cache.outputs.size() && full.cache.count == quick.cache.count && full.cache.interval == quick.cache.interval,
+		"and the same outputs and time support");
+	KeyOf(graph, m, SimulationEffort::Interactive, &again);
+	Check(!again.evidenceDeferred, "once run, a status has them too");
 }
 
 void TestKeySensitivity()
@@ -1396,6 +1416,7 @@ int Run(int argc, char** argv)
 	TestSchemaDefaults();
 	TestBakeEquivalence(root);
 	TestKeySensitivity();
+	TestEvidenceDeferral();
 	TestSceneInputs(root);
 	TestChain(root);
 	TestEditsAndLegality(root);
