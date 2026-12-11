@@ -1065,6 +1065,23 @@ void TestV2EmberRender(const fs::path& scratch) {
   Check(referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
    std::string("V2 ember NEE/MIS matches explicit ellipsoids within 3%: ")+mode.name);
  }
+ // A uniform physical blackbody is accepted with the same cutoff as the
+ // particle CDF. Its temperature need not equal the cache attribute: all
+ // three surfaces emit at1800K, including the particle cached at300K.
+ // The equivalent explicit ellipsoids therefore all use1800K as well.
+ std::string constantParticles=particles,constantSpheres=spheres;
+ const std::string dynamicTemperature="temperature_painter temperature";
+ constantParticles.replace(constantParticles.find(dynamicTemperature),dynamicTemperature.size(),"temperature 1800");
+ for(const std::string oldTemperature:{"temperature 1500", "temperature 300"}) {
+  constantSpheres.replace(constantSpheres.find(oldTemperature),oldTemperature.size(),"temperature 1800");
+ }
+ const std::string settings="pathtracing_pel_rasterizer\n{\n samples 512\n oidn_denoise FALSE\n pixel_filter box\n}\n";
+ double actual=0,reference=0;g_render=0;
+ const bool rendered=Render(scratch,common+constantParticles+settings,0,actual);
+ g_render=0;const bool referenceRendered=Render(scratch,common+constantSpheres+settings,0,reference);
+ std::printf("  V2 uniform-temperature PT points %.9g explicit ellipsoids %.9g\n",actual,reference);
+ Check(rendered && referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
+  "V2 uniform temperature emitter preserves NEE/MIS support with cold cache particles");
 }
 }
 
