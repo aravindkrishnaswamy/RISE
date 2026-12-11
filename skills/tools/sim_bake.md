@@ -26,13 +26,13 @@ The bake starts later than the call and reads the file then. If you saved a chan
 
 ## Limits
 
-- At most 4 bakes of your session are queued or running at once. A call that would exceed that is refused and queues nothing.
+- At most 4 harness bakes are queued or running at once, counting every connected harness session and earlier ones of yours. A call that would exceed that is refused and queues nothing.
 - The user's own bakes start before yours.
 - A bake stops at a checkpoint after 6 hours, or when its cache reaches 32 GiB. It ends `stopped` with the reason in `job.error`; after the time limit, `sim_bake` continues it.
 
 ## Who can stop it
 
-The job carries your session's label (`job.requester`). `sim_cancel` reaches only the bakes your session started. In a RISE window (full control) the user's Revoke stops them at a checkpoint. If the simulation is already baking, the call returns that job instead of starting another; if the user started it, you cannot cancel it.
+The job carries your session's label (`job.requester`). `sim_cancel` reaches only the bakes your session started. In a RISE window (full control) the user's Revoke stops them at a checkpoint. If the simulation is already baking, the call returns that job instead of starting another; if the user started it, you cannot cancel it. A bake that is being stopped because access was revoked cannot be joined: bake again once it has stopped.
 
 ## Parameters
 

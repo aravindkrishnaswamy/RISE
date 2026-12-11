@@ -69,7 +69,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 
 | Slice | Content | State |
 |---|---|---|
-| P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | implemented, one review fix round done; see "P1 as built" |
+| P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P2 | Completion hand-off for the five clean-room verbs | in implementation |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P4 | Opt-in staged build | planned |
@@ -85,7 +85,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 **What is refused at the request.** No project root (untitled); a document that differs from its file
 (always compared byte for byte; "changed on disk" when the file is not the one RISE loaded or saved); a
 cache of any new job that does not resolve strictly inside `<root>/caches/`; a simulation name that
-starts with `-` or contains `=` or a control character; more than four active bakes for the requester.
+starts with `-` or contains `=` or a control character; more than four active harness bakes.
 A refusal queues nothing.
 
 **What the worker enforces (fail closed).** A bake runs later than its request and from the scene FILE,
@@ -105,7 +105,14 @@ request, and `--expect-upstream NAME=UP`. The worker then
 - checks the project root by identity: `--expect-root` carries the session's pin (`JailRootPin`, P3), and a
   root that was moved or replaced is refused when the bake starts and at every later write. The request
   itself is refused the same way, and so is the manager's stop file;
-- reads scene names only after a `--` terminator.
+- looks inside a solver's side output folder (the fire solver's `<cache>/legacy/`), which the solver writes
+  by path and a resume keeps: a symbolic link, anything but files and directories, and a file with a
+  second hard link are refused, before the solver starts or resumes and about once a second while it
+  runs. The walk follows nothing. It takes about 23 ms for 20,000 files on the development Mac, and is
+  spaced so that it never takes more than a fiftieth of the run. A complete fire bake and its resume
+  were run confined: nothing the solver makes is refused;
+- reads scene names only after a `--` terminator, and refuses the confined options without
+  `--expect-cache`. The manager in turn never starts a labelled job that has no admitted caches.
 
 `RenderJobManager` was checked for the same argv problem and has none: its worker gets two fixed
 arguments and a path built from a random job id.
@@ -113,14 +120,18 @@ arguments and a path built from a random job id.
 **Who can stop what.** Jobs carry the session's label. An external `sim_cancel` (Headless too) reaches
 only that session's jobs, checked under the manager's lock; any other id answers as unknown, and
 `sim_status` / `sim_wait` answer another scene's jobs the same way. A revoke (Off, Full -> Review) stops
-every `harness:` bake: queued ones are cancelled, running ones checkpoint and stop, and a worker that has
-not stopped after 30 s is killed with its process group (pid and start stamp verified). The label is also
-in the worker's status record, so a bake adopted after a crash, or by another process, is still stopped by
-a revoke. That recorded label is untrusted: it never lets a session cancel anything. If the user asks for
-a bake a harness is running, it becomes the user's and its label is cleared.
+every `harness:` bake: queued ones are cancelled, and running ones checkpoint and stop. A worker that THIS
+process started and that has not stopped after 30 s is killed with its process group. The label is also in
+the worker's status record, so a bake adopted after a crash, or from another process, is still asked to
+stop by a revoke. That record is a file and is not trusted: its label lets no session cancel anything, and
+its pid may name any process. So an adopted worker is never killed by a revoke. It gets the stop file, and
+SIGINT only when the process is a rise-sim of this user (executable and user checked, `ProcessIsWorker`);
+the user's own explicit kill of an adopted bake passes the same check or is refused. If the user asks for
+a bake a harness is running, it becomes the user's and its label is cleared; while a revoke is stopping
+it, the request is refused with that reason instead.
 
-**Limits on harness bakes** (constants in `SimulationBakeManager.h`): 4 active per requester
-(`kLabelledBakesPerRequester`); the user's bakes start first in the CPU and GPU queues; 6 h of wall clock
+**Limits on harness bakes** (constants in `SimulationBakeManager.h`): 4 active for all harness sessions
+of the app together (`kLabelledBakesAtOnce`), so reconnecting gives no new allowance; the user's bakes start first in the CPU and GPU queues; 6 h of wall clock
 (`kLabelledBakeWallSeconds`) and 32 GiB per bake (`kLabelledBakeDiskBytes`), enforced by the worker, which
 stops at a checkpoint, resumable, and says which limit it was. The user's own bakes have none of these.
 
@@ -131,28 +142,30 @@ activity list, without an undo label. No Swift change was needed.
 earlier run ended the next group bake with no frames (one written since the worker started still counts).
 
 **What is left open, plainly.**
-- The fire solver writes its side output (`<cache>/legacy/...`) itself, by path, for the whole run. The
-  directories are checked before and after every step and about once a second, and a failed check ends
-  the bake. Replacing a directory, or the project root, between two checks can still redirect those files
-  until the next one. It takes a process with write access to the project's directories; no RISE verb
-  can do it. Every other cache file goes through a descriptor that was checked.
+- The fire solver opens its side output files itself, by path. A link planted, or a directory or the
+  project root replaced, between two checks (about a second while it runs, an instant at its start) can
+  still redirect what it writes until the next check ends the bake. It takes a process with write access
+  to the project's directories; no RISE verb can do it. Every other cache file goes through a descriptor
+  that was checked.
+- A forged status record can still make a revoke stop, at a checkpoint, ANOTHER rise-sim of the same user,
+  or let the user's explicit kill of that adopted job end it. Forging one takes write access to the cache.
 - The confinement covers cache directories. The per-user files any bake writes (the GPU lock, job logs,
   solver evidence and the fire import cache) are RISE's own, under names the scene cannot choose.
 - Quitting the app is weaker than Revoke: it asks every harness bake to stop, but nothing is left running
   to kill one that does not. After a crash or a force quit harness bakes keep running, within their
   limits. A later Revoke reaches one only after RISE has found it again: open its scene and look at the
-  Simulations panel (or let an agent call `sim_list`), then revoke.
-- The four-bake limit is per session label. A client that reconnects has a new label, and its older bakes
-  no longer count.
+  Simulations panel (or let an agent call `sim_list`), then revoke. It asks that bake to stop and does not
+  kill it.
 - The disk limit is per bake and is measured about every 5 s, so a bake can overshoot it.
 - A bake the user took over keeps the limits its worker was started with: it may stop after 6 h and need
   to be started again.
 - `force`, or a changed parameter, REPLACES the cache the scene names, and that may be a bake the user
   made, as long as it lies inside `<root>/caches/`.
-- If RISE dies after a takeover, the worker's record still has the harness label, so a later revoke may
-  stop that bake (at a checkpoint).
+- Taking a bake over clears its label in this process only; the worker's record keeps it. So a revoke in a
+  second RISE window that runs as its own process and has the same scene open, or in this app after a
+  crash, can still stop a bake the user took over (at a checkpoint).
 
-**Gates.** `SimulationBakeManagerTest` H, C, X, K, M, W; `AgentHarnessEndpointTest` §12; `AgentMcpAdapterTest` S3.
+**Gates.** `SimulationBakeManagerTest` H, C, X, K, M, W, Y, Z, O; `AgentHarnessEndpointTest` §12; `AgentMcpAdapterTest` S3.
 **`tools/list`** (gate 62,000): Headless/Commit 47 tools, 54,911 bytes; GuiFull/Commit 43 tools, 52,587;
 Headless/Read 47, 55,694; Headless/Propose 39, 45,524; GuiReview/Propose unchanged at 22 tools, 29,090.
 

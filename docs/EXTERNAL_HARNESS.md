@@ -172,8 +172,10 @@ after 5 s; call again.
   started stop at a checkpoint and can be resumed; one that has not stopped after 30 s is killed.
   Moving from Full to Review does the same. Quitting the app also asks them to stop, but nothing is
   left to kill one that does not, and after a crash or a force quit they keep running (within their
-  limits, section 8) until you open the scene again, look at the Simulations panel, and revoke. Jobs and bakes started in the app or
-  by a headless session are not touched, nor is a harness's bake once you ask for that bake yourself.
+  limits, section 8) until you open the scene again, look at the Simulations panel, and revoke; that
+  asks them to stop and does not kill them. Jobs and bakes started in the app or by a headless session
+  are not touched, nor is a harness's bake once you ask for that bake yourself (a second RISE window
+  with the same scene does not know that you did, and its revoke can still stop it at a checkpoint).
 - **Path rule (S7).** A NEW output location a harness writes into scene text (a render
   `pattern`, a hyperspectral prefix, a simulation `cache`) must land strictly inside the project
   root's `rendered/` (file outputs) or `caches/` (simulation caches), with no `..` and no `~`;
@@ -377,7 +379,7 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
 - **A harness can replace your bakes inside `<root>/caches/`.** `sim_bake` with `force`, or after a
   parameter changed, rebakes the cache the scene names, whoever made it. Keep a bake you want to keep
   outside `caches/`.
-- Harness bakes are limited: four active per session, yours start first, and each stops at a
+- Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
   checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
 - Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
