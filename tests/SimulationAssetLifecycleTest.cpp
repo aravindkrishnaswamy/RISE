@@ -189,6 +189,9 @@ int main() {
   authored.output="grid";authored.channel="density";
   const auto cache=std::filesystem::absolute("tests/data/simulation_golden_cache").string();
   check(job->AddSimulatedGridScalarPainter("density",cache.c_str(),authored),"job adds grid painter");
+  SimulatedGridScalarPainterOptions inferred;inferred.output=nullptr;inferred.channel="density";
+  check(job->AddSimulatedGridScalarPainter("inferred-grid",cache.c_str(),inferred),"grid cache binding infers its sole grid output");
+  job->RemoveScalarPainter("inferred-grid");
   auto* installed=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(job->GetScalarPainters()->GetItem("density"));
   std::vector<Simulation::TimelineRange> ranges;
   check(job->DescribeTimeVaryingAssets(ranges,true) && ranges.size()==1 && ranges[0].kind==Simulation::TimelineRange::SimulatedGrid && ranges[0].framesAvailable==3,"grid-only timeline has all frames");

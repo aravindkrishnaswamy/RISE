@@ -12151,7 +12151,13 @@ bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,c
   if(found==simulationsMap.end())return fail("source simulation must be declared first");
   if(g_cstResolutionSink)g_cstResolutionSink->push_back(static_cast<const void*>(&found->second));
   const auto& spec=found->second;root=spec.cacheDir.string();
-  if(output.empty())for(const auto& out:spec.outputs)if(out.second=="grid.v1"){output=out.first;break;}
+  if(output.empty()&&!spec.outputs.empty()) {
+   std::vector<std::string> grids;
+   for(const auto& candidate:spec.outputs)if(candidate.second=="grid.v1")grids.push_back(candidate.first);
+   if(std::find(grids.begin(),grids.end(),"volume")!=grids.end())output="volume";
+   else if(grids.size()==1)output=grids.front();
+   else return fail("source output is ambiguous; name a grid.v1 output");
+  }
   if(!spec.outputs.empty()){
    const auto out=std::find_if(spec.outputs.begin(),spec.outputs.end(),[&](const auto& item){return item.first==output;});
    if(out==spec.outputs.end()||out->second!="grid.v1")return fail("source must name a grid.v1 output");
@@ -12165,7 +12171,16 @@ bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,c
    root=std::filesystem::path(manifest).parent_path().string();
   }
  }
- if(output.empty())return fail("output is required");
+ if(output.empty()) {
+  Simulation::CacheSnapshot snapshot;std::string why;
+  if(Simulation::CacheSnapshot::Open(root,std::size_t(64)<<20,snapshot,why)) {
+   std::vector<std::string> grids;
+   for(const auto& candidate:snapshot.Description().outputs)if(candidate.type=="grid.v1")grids.push_back(candidate.name);
+   if(std::find(grids.begin(),grids.end(),"volume")!=grids.end())output="volume";
+   else if(grids.size()==1)output=grids.front();
+   else return fail("output is ambiguous; name a grid.v1 output");
+  }else output="volume";
+ }
  Implementation::SimulatedMeshGeometry::Options common;
  if(!ParseSimulatedMeshOptions("Job::AddSimulatedGridScalarPainter",output.c_str(),supplied.timeOffset,supplied.timeScale,
   supplied.endPolicy,supplied.missingFrame,supplied.fidelity,false,false,false,common))return false;

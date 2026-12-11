@@ -6870,7 +6870,7 @@ namespace RISE
 						{auto& p=P();p.name="name";p.kind=ValueKind::String;p.description="Unique scalar painter name";p.defaultValueHint="noname";}
 						{auto& p=P();p.name="source";p.kind=ValueKind::Reference;p.referenceCategories={ChunkCategory::Simulation};p.semantics.pipe=ParameterPipe::Other;p.semantics.note="Resolves against the simulation table";p.description="Simulation and grid output, <simulation>.<output>; exclusive with cache";}
 						{auto& p=P();p.name="cache";p.kind=ValueKind::String;p.description="Native simulation cache directory; exclusive with source";}
-						{auto& p=P();p.name="output";p.kind=ValueKind::String;p.description="grid.v1 output name; required for a cache binding";}
+						{auto& p=P();p.name="output";p.kind=ValueKind::String;p.description="grid.v1 output name; defaults to volume or the sole grid output";}
 						{auto& p=P();p.name="channel";p.kind=ValueKind::String;p.description="Single-component grid channel";p.defaultValueHint="temperature";}
 						{auto& p=P();p.name="time_offset";p.kind=ValueKind::Double;p.description="Scene time offset before scaling";p.defaultValueHint="0";p.unitLabel="s";}
 						{auto& p=P();p.name="time_scale";p.kind=ValueKind::Double;p.description="Nonzero playback rate";p.defaultValueHint="1";}
