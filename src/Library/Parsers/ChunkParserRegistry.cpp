@@ -1140,9 +1140,9 @@ namespace RISE
 				{ auto& p = P(); p.name = "roll";               p.kind = ValueKind::Double;     p.description = "Roll rotation (degrees)"; }
 				{ auto& p = P(); p.name = "yaw";                p.kind = ValueKind::Double;     p.description = "Yaw rotation (degrees)"; }
 				{ auto& p = P(); p.name = "orientation";        p.kind = ValueKind::DoubleVec3; p.description = "Euler orientation (degrees)"; }
-				{ auto& p = P(); p.name = "theta";              p.kind = ValueKind::Double;     p.description = "Polar angle (radians)"; }
-				{ auto& p = P(); p.name = "phi";                p.kind = ValueKind::Double;     p.description = "Azimuthal angle (radians)"; }
-				{ auto& p = P(); p.name = "target_orientation"; p.kind = ValueKind::DoubleVec2; p.description = "Target Euler orientation (theta, phi)"; p.defaultValueHint = "0 0"; }
+				{ auto& p = P(); p.name = "theta";              p.kind = ValueKind::Double;     p.description = "Polar angle (degrees)"; }
+				{ auto& p = P(); p.name = "phi";                p.kind = ValueKind::Double;     p.description = "Azimuthal angle (degrees)"; }
+				{ auto& p = P(); p.name = "target_orientation"; p.kind = ValueKind::DoubleVec2; p.description = "Target Euler orientation (theta, phi; degrees)"; p.defaultValueHint = "0 0"; }
 				{ auto& p = P(); p.name = "near_clip";          p.kind = ValueKind::Double;     p.description = "Near-clip distance in scene units (0 = disabled; planar along camera forward axis for pinhole/thinlens/orthographic, radial distance for fisheye). Primary rays advance to the near-clip boundary; BDPT/VCM reject points before it; AOV depth reports true unclipped distance."; p.defaultValueHint = "0"; p.unitLabel = "scene units"; }
 			}
 			static bool ValidateCameraNearClip( const ParseStateBag& bag, const char* chunkKind, double& outNearClip ) {

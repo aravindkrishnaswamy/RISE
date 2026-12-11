@@ -1,14 +1,17 @@
 # Connecting an external harness to RISE
 
-Status: doc 92 slices S1-S14 are on master. The wire numbers and outputs in sections 6-7 were
-measured on a build at `f48022ab9` plus the `--read-only` wording fix, before the render-job
-verbs and Full control landed, so the tool counts and byte sizes there predate them and will
-have grown. Everything
+Status: doc 92 slices S1-S14 and doc 93 slices P1-P4 and P6 are on master (P5, live simulation under
+Full control, is separate). The wire numbers in section 7 were measured at the P6 build of doc 93
+(`tools/list` sizes by the gate in `AgentMcpAdapterTest`, the rest on `rise mcp --new`). A connected
+harness that commits (Headless, or the GUI under Full control) can do everything the in-app chat agent
+can; the one list of exceptions is in `AgentMcpAdapterTest` [P6]. Everything
 harness-specific (Claude Code, Codex CLI, Gemini CLI flags, config keys, file paths) is marked
 **verify against the harness's current docs**: those tools change quickly and only the Claude Code
 `claude mcp add --help` text was checked here (v2.1.337).
 
-Design and rationale: [agentic-redesign/92-external-harness-surface.md](agentic-redesign/92-external-harness-surface.md).
+Design and rationale: [agentic-redesign/92-external-harness-surface.md](agentic-redesign/92-external-harness-surface.md)
+and, for the parity with the in-app agent, [agentic-redesign/93-external-harness-parity.md](agentic-redesign/93-external-harness-parity.md).
+A harness that has just connected should read `read_skill{name:"working-with-rise"}` first (section 7).
 
 ## 1. What this is
 
@@ -132,6 +135,9 @@ Posture per class (doc 92 section 3.2, as built):
 | `sim_cancel` (only bakes this session started) | shown | hidden | shown |
 | `sim_live_start` / `sim_live_stop` / `sim_seek` (doc 93 P5; never the user's playback) | shown (answer `supported:false`) | hidden | shown |
 | `read_viewport` | `no_controller` | yes | yes |
+| `build_element`, `light_scene`, `populate_scene`, `environment_scene`, `frame_scene` (doc 93 P2) | yes at Commit and at Read (refused there) | hidden | yes |
+| `file_build_plan`, `finish_element`, `reopen_element`, `place_element` (doc 93 P4) | yes at Commit and at Read | hidden | yes |
+| `viewportCamera` / `renderCamera` / `sameView` in `render` and `read_viewport` (doc 93 P6) | none (no viewport) | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
 Other transports (same server, different flags):
@@ -221,22 +227,54 @@ after 5 s; call again.
 - **See what the harness sends.** `RISE_MCP_TRACE=1` makes each `initialize` log one line to
   stderr: `[rise mcp trace] initialize protocolVersion=... answered=... clientInfo=...
   capabilities=...` (never headers or tokens). Set it in the harness's `env` for the RISE process.
+- **"Invalid params: unknown argument 'x' for <tool>. Closest valid name: 'y'."** The tool does not take
+  that argument (RISE used to ignore it and run the call on the other inputs). Use the name it gives, or
+  see `tools/list` for the valid ones; nothing was run.
 - **Edits refused.** `rise mcp --scene --read-only` says "relaunch without --read-only";
   `--agent-stdio --mcp` (default Read) says "relaunch with --agent-autonomy=commit".
 
 ## 7. What you get on the wire
 
-Measured at `f48022ab9` (+ wording fix), headless unless noted:
+Measured at the doc 93 P6 build, headless unless noted:
 
 - `initialize` negotiates `2025-06-18` or `2025-03-26` (an unknown client version is answered
-  with the newest) and returns an `instructions` string (edit loop, posture, limits). Capabilities
+  with the newest) and returns an `instructions` string (edit loop, posture, limits, and the pointer to
+  the working guide), at most 1,200 bytes (1,184 headless at Commit). Capabilities
   are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
-- `tools/list` is compact: **37 tools, about 46 KB at Commit** (47,144 bytes for `rise mcp
-  --scene`; waiting mode 47,303). `--read-only` and `--agent-stdio` at Read list the same 37
-  (50,840 bytes: the edit verbs stay listed and are refused); `--agent-stdio` at Propose lists 31
-  (41,990 bytes), because propose cannot stage headless. Every tool carries `readOnlyHint` /
-  `destructiveHint`. Descriptions are short; the long form is `read_skill{name:"tool:<verb>"}`.
+- `tools/list` is compact and only lists what the class can call. At the P6 build:
+
+  | Class | Tools | Bytes | Gate |
+  |---|---|---|---|
+  | Headless, Commit (`rise mcp --scene`, `--new`) | 56 | 65,047 | 68,000 |
+  | Headless, Read (`--read-only`; `--agent-stdio` default) | 56 | 66,004 | 68,000 |
+  | Headless, Propose | 39 | 45,524 | 62,000 |
+  | GUI Full | 52 | 62,723 | 68,000 |
+  | GUI Review | 22 | 29,090 | 30,000 |
+
+  At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.
+  Every tool carries `readOnlyHint` / `destructiveHint`. Descriptions are at most 400 characters; the
+  long form is `read_skill{name:"tool:<verb>"}`.
+- **Arguments are strict (doc 93 P6).** An argument the tool's listed schema does not declare is refused
+  with `-32602`, before anything runs: `validate{document}` (the real name is `text`) is refused,
+  naming the argument, the closest valid name and the valid list, instead of validating the open scene.
+  Keys inside `patches[]`, `elements[]`, `camera` and the other nested objects whose members the schema
+  spells are checked the same way, with their path (`patches[0].valu`). The names come from the very
+  schema `tools/list` serves for your class, so they cannot drift. An argument a class does not list
+  (for example `render{async}`, or `render{target}` where no plan is offered) is refused too. `_meta` is
+  accepted. The in-app agent keeps its old behaviour.
 - Preview renders cap at 256 px / 16 spp; larger requests are clamped.
+
+### The working guide: `read_skill{name:"working-with-rise"}`
+
+The in-app agent's system prompt carries working rules that a harness never sees: how to co-edit with
+the user, batching `read_schema`, which mutation path to take, what to verify with a render and what
+not to, the build cadence, how to patch an unnamed chunk, and what to say afterwards.
+`skills/agent/working-with-rise.md` (about 8 KB, with a short paragraph on the posture you have: Full and Commit apply, Review stages, Read refuses; an untitled scene has no project root) is those rules written for a harness: your own model,
+subagents for the five passes, `save_scene`, render jobs, `sim_bake`, reference images. The
+`instructions` string, the `rise_build_scene` prompt and the first line of the `read_skill` index all point
+at it. It is external-only: the in-app skill index, and so the in-app system prompt, do not list it, and
+`read_skill` there answers "unknown skill". It ships with the other skills (the GUI bundles the whole
+`skills/` folder).
 
 ### Paging a large scene: `read_document`
 
@@ -299,23 +337,23 @@ when the session is (`new_scene`, a scene switch, a change of access, a revoke).
 
 ### Skills: `read_skill`
 
-No `name` returns the index (9 skills). A skill over 36 KB (e.g. `procedural-textures`, 72 KB)
+No `name` returns the index (10 skills, the working guide first; the in-app index has 9). A skill over 36 KB (e.g. `procedural-textures`, 72 KB)
 returns only `truncated:true` and a `sections` list of slugs. Fetch one with
 `read_skill{name, section:"<slug>"}`. An unknown section is a -32602 error that lists the valid
 slugs. Smaller skills come back whole.
 
 ### Resources and prompts
 
-- `resources/list` (47 at Commit: 9 skills, 37 tools, 1 scene). `rise://skills/<name>` with an
-  optional `#<section>`; `rise://tools/<verb>` for routable tools only (the Propose list has 41:
-  hidden verbs have no resource); `rise://scene/document` (JSON pages as above, plus `nextUri`,
+- `resources/list` (67 at Headless/Commit: 10 skills, 56 tool guides, 1 scene). `rise://skills/<name>` with an
+  optional `#<section>`; `rise://tools/<verb>` for routable tools only (hidden verbs have no resource); `rise://scene/document` (JSON pages as above, plus `nextUri`,
   for example `rise://scene/document?offset=6&byteOffset=0&uuid=1&rev=1`). The scene resource says
   "no scene is loaded" until the headless session's first tool call. An unknown URI is -32602.
 - `resources/templates/list`: `rise://skills/{name}` and `rise://scene/document{?offset,byteOffset}`.
 - `prompts/list`: `rise_build_scene{description}` (the clean-room recipe) and `rise_review_render`.
-  The build recipe is posture-aware: a read-only session is told not to edit and to hand back the
+  The build recipe is posture-aware: a session that commits is offered the plan and the five passes
+  (and told that nothing enforces them); a read-only session is told not to edit and to hand back the
   plan (`--read-only` says "relaunch without --read-only"); a Propose session is told to stage and
-  ask for approval.
+  ask for approval. All of them start with the working guide.
 - Harness caveat: a harness that auto-attaches every resource would defeat the compact
   `tools/list`. The smoke matrix checks this. Resource support varies by harness (**verify**).
 
@@ -344,6 +382,18 @@ category and never quotes the file. Both kinds belong to the session: they are d
 client disconnects, on Revoke or any access change, when the window's scene is saved as another
 file, and by `new_scene`. Neither touches the document or the undo stack, so both also work with
 `--read-only`.
+
+### Which camera: `renderCamera`, `viewportCamera`, `sameView` (GUI Review and Full)
+
+Under a RISE window, a successful `render` also returns `renderCamera` (the camera the render used:
+`source` is `scene`, `override`, `view` or `auto`), `viewportCamera` (the camera the window's viewport
+shows now: `source` is `scene_camera`, `free_fly` or `named_view`, with `name` where it has one) and
+`sameView`. `read_viewport` carries `viewportCamera`, read in the same moment as its pixels. A camera
+is `{kind, location, lookat, up, fov?, optics?, cameraArgument}`. The pose is the effective one, the
+user's orbit and roll included, and `cameraArgument` is it in the form `render{camera}` takes, so
+passing it back draws the same picture (for an external session `camera` replaces the camera's orbit and
+roll). `sameView` is true when kind, eye, viewing direction, up, fov and optics all agree. A headless
+session has no viewport and none of these fields.
 
 ### Measuring a harness
 
@@ -396,6 +446,18 @@ needs no cooperation.
 
 Because a headless session is in-memory, the scenario's scene is copied and the original is never
 modified. Scenarios that attach images or need `propose` autonomy cannot run this way.
+
+### Stress test: `tools/harness_stress.py`
+
+`tools/harness_stress.py <path-to-rise>` (Python standard library only; about 5 seconds) starts `rise mcp
+--new` in a temporary project and drives it as a harness would, asserting on every result: the
+instructions and `tools/list` budgets, the guide first in the index, the strict-argument refusal, a
+`file_build_plan`, a `build_element` hand-off whose answer holds a forbidden light, a wrong prefix and an
+unresolved material, `finish_element` and `place_element`, `frame_scene`, `light_scene` (two steps) and
+`populate_scene` by hand-off, a render, a small cloth that is saved and baked, a render job with an edit
+made while it runs, a stale base, a stale ticket, paths outside the root, and a revert. It checks that
+stdout carries only JSON, prints a timing table and exits 0 only if every assertion held (1 on a failed
+assertion, 2 if the server died). Run it against a fresh build before connecting a real harness.
 
 ## 8. Render jobs and not-built items
 
@@ -459,3 +521,5 @@ note for anything odd.
 | Full control: commit and undo | | | |
 | `save_scene` | | | |
 | Render job; revoke cancels it | | | |
+| `tools/harness_stress.py <rise>` exits 0 (any binary: source build or app bundle) | | | |
+| Read `working-with-rise` first; an argument typo answers -32602 and the harness corrects it | | | |

@@ -1295,6 +1295,55 @@ static void TestCompositesAndVerdicts( const std::string& scene, bool live )
 		if( !shape.namesRoot ) Check( verdicts[NoPlan] == verdicts[Whole], L + shape.what + ": and the verdicts are those of a session without a plan: " + Join( verdicts[NoPlan] ) + " vs " + Join( verdicts[Whole] ) );
 	}
 
+	// Doc 93 P6: a composite sent before its operands is refused.  The operands were left unparented while it
+	// stood in the batch, so they hang under no root, and the note on each used to say they were an operand of
+	// a composite that never landed.  It now says what is true and what to do; doing it works: the corrected
+	// composite, sent again, is an object of the element, parented to its root, and place_element moves it.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		const JsonValue r = Tool( h, "insert_chunks", Chunks( { CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ), a, b } ) );
+		const JsonValue& res = r.get( "results" );
+		Check( res.size() == 3 && !res.at( 0 ).get( "applied" ).asBool( true ) && res.at( 1 ).get( "applied" ).asBool( false ) && res.at( 2 ).get( "applied" ).asBool( false ),
+		       L + "a refused composite before its operands: the composite is refused, the operands land: " + Show( r ) );
+		for( int i = 1; i <= 2; ++i ) {
+			const std::string msg = res.at( i ).get( "message" ).asString();
+			Check( !Has( msg, "so it was not parented" ) && Has( msg, "which was refused" ) && Has( msg, "hangs under no root object" ) &&
+			       Has( msg, "Send a corrected `lantern_x` again" ) && Has( msg, "`lantern_element_root`" ),
+			       L + "operand " + std::to_string( i ) + " says it is outside the element and what to do: " + msg );
+		}
+		const JsonValue again = Insert( h, CsgText( "lantern_x", "lantern_a", "lantern_b" ) );
+		Check( again.get( "applied" ).asBool( false ) && Has( ChunkOf( rig.Doc(), "csg_object", "lantern_x" ), "parent lantern_element_root" ),
+		       L + "the corrected composite lands under the element's root: " + Show( again ) );
+		const JsonValue placed = Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"2 0 0\"}" ) );
+		Check( placed.get( "ok" ).asBool( false ) && placed.get( "objects" ).size() >= 1,
+		       L + "place_element now has something to move: " + Show( placed ) );
+		// ... and a composite that DID land keeps the old note.
+		Rig good;
+		good.Load( scene, live );
+		AgentMcpAdapter& g = good.Harness();
+		Tool( g, "file_build_plan", std::string( kPlan ) );
+		Insert( g, kGeo );
+		const JsonValue gr = Tool( g, "insert_chunks", Chunks( { CsgText( "lantern_x", "lantern_a", "lantern_b" ), a, b } ) );
+		Check( Has( gr.get( "results" ).at( 1 ).get( "message" ).asString(), "It is an operand of `lantern_x`, so it was not parented to the element's root object." ),
+		       L + "an operand of a composite that landed keeps its note: " + Show( gr ) );
+		// ... also when a same-named duplicate of the composite is refused beside the one that landed.
+		Rig dup;
+		dup.Load( scene, live );
+		AgentMcpAdapter& d = dup.Harness();
+		Tool( d, "file_build_plan", std::string( kPlan ) );
+		Insert( d, kGeo );
+		const JsonValue dr = Tool( d, "insert_chunks", Chunks( { CsgText( "lantern_x", "lantern_a", "lantern_b" ), a, b, CsgText( "lantern_x", "lantern_a", "lantern_b" ) } ) );
+		const JsonValue& dres = dr.get( "results" );
+		Check( dres.size() == 4 && dr.get( "applied" ).asNumber() == 3 && Has( ChunkOf( dup.Doc(), "csg_object", "lantern_x" ), "operation subtraction" ) &&
+		       Has( dres.at( 1 ).get( "message" ).asString(), "It is an operand of `lantern_x`, so it was not parented" ) &&
+		       !Has( dres.at( 1 ).get( "message" ).asString(), "which was refused" ),
+		       L + "a refused duplicate of the composite does not make its landed twin's operands orphans: " + Show( dr ) );
+	}
+
 	// The same shape as a build_element answer.
 	{
 		Rig rig;

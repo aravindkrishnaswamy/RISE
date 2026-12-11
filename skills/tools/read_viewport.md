@@ -10,3 +10,11 @@ Read the user's LIVE interactive viewport -- the exact frame they are looking at
 ## Parameters
 
 - `maxEdge` (number): OPTIONAL long-edge bound in pixels, CLAMPED to [16,1024]. Downscales the copied viewport frame (box filter, aspect-preserving, NEVER upscales) before encoding -- no re-render. Omit for the native viewport resolution.
+
+## External sessions: the camera behind the frame (doc 93 P6)
+
+Over MCP under a RISE window, the text block also carries `viewportCamera`: the camera of the pane the frame came from, read in the same moment as the pixels. `{available:true, source, name?, kind:"pinhole"|"thin_lens"|"fisheye"|"orthographic", location:[x,y,z], lookat:[x,y,z], up:[x,y,z], fov? (degrees, pinhole only), optics? (orthographic scale, thin-lens lens parameters, fisheye scale), cameraArgument, pane}`.
+- The pose is the EFFECTIVE one: where the eye really is and which way it looks, with the user's orbit and roll included (an orbit changes only a stored angle, never the stored location). `lookat` is a point along the view direction.
+- `source` is `scene_camera` (the active camera, or one named scene camera; `name` is its name), `free_fly` (a transient pose the user flew to; no name) or `named_view` (a saved view; `name`).
+- `cameraArgument` is the same pose in the form `render{camera}` takes (`"x y z"` strings, `fov`): pass it back to render the picture the user sees, provided the active camera has the same kind and optics.
+When the camera cannot be read it is `{available:false, reason}`. A headless session has no viewport and no such field.

@@ -377,6 +377,11 @@ namespace RISE
 		//! Provider-neutral fingerprint source over `kToolDefs` for trajectory hashing.
 		std::string ChatToolDefsFingerprint();
 
+		//! The tool names of the in-app table (`kToolDefs`), in order.  Doc 93 P6: the
+		//! parity pin (AgentMcpAdapterTest) compares it with what an external session
+		//! can route; nothing else reads it.
+		std::vector<std::string> ChatToolNames();
+
 		//--------------------------------------------------------------
 		// Provider image generation (`imagine_scene` wire helpers) and
 		// single-turn text completion (`build_element` / clean-room passes;

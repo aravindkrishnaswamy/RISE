@@ -211,6 +211,14 @@ namespace RISE
 			void SetCompletionHandoff( bool on ) { mCompletionHandoff = on; }
 			bool CompletionHandoff() const { return mCompletionHandoff; }
 
+			//! Doc 93 P6: this dispatcher fronts an external (non-InProcess) MCP session.
+			//! read_skill then serves the external working guide (first in the index);
+			//! render and read_viewport add the camera facts.  Off for the in-app chat
+			//! and tests, so their results are byte-for-byte what they were.  Never
+			//! RPC-reachable.
+			void SetExternalSurface( bool on ) { mExternalSurface = on; }
+			bool ExternalSurface() const { return mExternalSurface; }
+
 			//! `rise mcp --scene <f> --read-only` reaches Read posture through a
 			//! flag that is not --agent-autonomy: when set, the Read refusal tells
 			//! the user to relaunch without --read-only.  Wording only.
@@ -232,6 +240,7 @@ namespace RISE
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
 			std::size_t                    mDocumentGuardBytes = 0;
 			std::size_t                    mSkillGuardBytes    = 0;
+			bool                           mExternalSurface    = false;   //!< doc 93 P6
 			//! Doc 92 S11 review P2-2: who this dispatcher's session is to the
 			//! render-job and bake managers when the session has no label (unique per
 			//! dispatcher; a labelled session uses its label).

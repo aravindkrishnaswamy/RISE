@@ -1388,6 +1388,120 @@ namespace RISE
 				return result;
 			}
 
+			//! Doc 93 P6: the `camera` argument of an external session is an EFFECTIVE pose (what
+			//! `renderCamera` / `viewportCamera` report, and what a harness passes back), so it replaces
+			//! the camera's orbit (target_orientation) and roll (orientation) instead of stacking on them:
+			//! an orbited camera given location/lookat/up would otherwise be orbited a second time.
+			//! In-app, the override is what it always was.
+			AgentCameraOverride ExternalEffectiveCamera( const AgentCameraOverride& in, bool external )
+			{
+				AgentCameraOverride c = in;
+				if( external ) {
+					c.hasOrientation = true;        c.orientation = "0 0 0";
+					c.hasTargetOrientation = true;  c.targetOrientation = "0 0 0";
+				}
+				return c;
+			}
+
+			//! Doc 93 P6: one camera's pose as an external harness reads it.
+			JsonValue CameraFactsJson( const AgentSession::AgentCameraFacts& c )
+			{
+				JsonValue o = JsonValue::MakeObject();
+				o.set( "kind", JsonValue::MakeString( c.kind ) );
+				const auto vec = [&]( const double v[3] ) {
+					JsonValue a = JsonValue::MakeArray();
+					for( int i = 0; i < 3; ++i ) a.push_back( JsonValue::MakeNumber( v[i] ) );
+					return a;
+				};
+				const auto text = [&]( const double v[3] ) {
+					char b[160];
+					std::snprintf( b, sizeof( b ), "%.12g %.12g %.12g", v[0], v[1], v[2] );
+					return JsonValue::MakeString( b );
+				};
+				o.set( "location", vec( c.location ) );
+				o.set( "lookat",   vec( c.lookat ) );
+				o.set( "up",       vec( c.up ) );
+				if( c.hasFov ) o.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				if( !c.optics.empty() ) {
+					JsonValue op = JsonValue::MakeObject();
+					for( const auto& kv : c.optics ) op.set( kv.first, JsonValue::MakeNumber( kv.second ) );
+					o.set( "optics", op );
+				}
+				// Ready to pass back as render{camera} (and query_object_at / compare_to_reference): the same
+				// pose in the form that argument takes.  The camera argument sets pose and fov only, so a
+				// picture matches the one this camera draws when the active camera's kind and optics match.
+				JsonValue arg = JsonValue::MakeObject();
+				arg.set( "location", text( c.location ) );
+				arg.set( "lookat",   text( c.lookat ) );
+				arg.set( "up",       text( c.up ) );
+				if( c.hasFov ) arg.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				o.set( "cameraArgument", arg );
+				return o;
+			}
+
+			//! The window's viewport camera: the pose, what the pane is bound to (`source`:
+			//! scene_camera, free_fly or named_view; `name` where it has one) and which pane.
+			//! Not available: why.
+			JsonValue ViewportCameraJson( const AgentSession::ViewportCameraFacts& v )
+			{
+				if( !v.available ) {
+					JsonValue o = JsonValue::MakeObject();
+					o.set( "available", JsonValue::MakeBool( false ) );
+					o.set( "reason", JsonValue::MakeString( v.reason ) );
+					return o;
+				}
+				JsonValue o = CameraFactsJson( v.viewport );
+				o.set( "available", JsonValue::MakeBool( true ) );
+				o.set( "source", JsonValue::MakeString( v.source ) );
+				if( !v.name.empty() ) o.set( "name", JsonValue::MakeString( v.name ) );
+				o.set( "pane", JsonValue::MakeNumber( static_cast<double>( v.pane ) ) );
+				return o;
+			}
+
+			//! The same view: same kind, same eye, same viewing direction (not the look-at POINT, which
+			//! depends on a distance nobody renders), same up (roll), same fov and optics.
+			bool SameCameraPose( const AgentSession::AgentCameraFacts& a, const AgentSession::AgentCameraFacts& b )
+			{
+				if( !a.valid || !b.valid || a.kind != b.kind ) return false;
+				const auto nearEq = []( double x, double y ) { return std::fabs( x - y ) <= 1e-6 * ( 1.0 + std::fabs( x ) ); };
+				const auto dir = [&]( const AgentSession::AgentCameraFacts& c, double d[3] ) {
+					double n = 0;
+					for( int i = 0; i < 3; ++i ) { d[i] = c.lookat[i] - c.location[i]; n += d[i] * d[i]; }
+					n = std::sqrt( n );
+					if( n > 0 ) for( int i = 0; i < 3; ++i ) d[i] /= n;
+				};
+				double da[3], db[3];
+				dir( a, da ); dir( b, db );
+				for( int i = 0; i < 3; ++i )
+					if( !nearEq( a.location[i], b.location[i] ) || !nearEq( da[i], db[i] ) || !nearEq( a.up[i], b.up[i] ) ) return false;
+				if( a.hasFov && b.hasFov && !nearEq( a.fov, b.fov ) ) return false;
+				if( a.optics.size() != b.optics.size() ) return false;
+				for( std::size_t i = 0; i < a.optics.size(); ++i )
+					if( a.optics[i].first != b.optics[i].first || !nearEq( a.optics[i].second, b.optics[i].second ) ) return false;
+				return true;
+			}
+
+			//! Doc 93 P6 (viewport parity, doc 92 S9 "Deferred"): an external session
+			//! under a window adds `renderCamera` (the camera this render used) and
+			//! `viewportCamera` (the camera the window's viewport shows now), plus
+			//! `sameView` when both have a pose.  Headless has no viewport: nothing is
+			//! added.  In-app results never reach this (mExternalSurface is false).
+			void AddRenderCameraFacts( JsonValue& result, const AgentRenderParams& params, const AgentSession& session )
+			{
+				AgentSession::ViewportCameraFacts viewport;
+				AgentSession::AgentRenderCameraFacts used;
+				if( !session.ReadCameraFacts( params, viewport, used ) && viewport.reason == "no_controller" ) return;
+				if( !used.source.empty() ) {
+					JsonValue rc = used.camera.valid ? CameraFactsJson( used.camera ) : JsonValue::MakeObject();
+					rc.set( "source", JsonValue::MakeString( used.source ) );
+					if( !used.name.empty() ) rc.set( used.source == "view" ? "view" : "name", JsonValue::MakeString( used.name ) );
+					result.set( "renderCamera", rc );
+				}
+				result.set( "viewportCamera", ViewportCameraJson( viewport ) );
+				if( viewport.available && used.camera.valid )
+					result.set( "sameView", JsonValue::MakeBool( SameCameraPose( used.camera, viewport.viewport ) ) );
+			}
+
 			//! Model-B F2 slice S2b: serialize an AgentRenderResult into the
 			//! SAME {ok,width,height,meanR,meanG,meanB,integrator,
 			//! previewWidth,previewHeight,cameraOverridden,message,
@@ -2707,7 +2821,7 @@ namespace RISE
 					}
 					if( !section.empty() && name.empty() )
 						return MakeError( idValue, kInvalidParams, "Invalid params: 'section' needs a skill 'name'" );
-					const AgentSkillResult sr = AgentSession::ReadSkill( name, section );
+					const AgentSkillResult sr = AgentSession::ReadSkill( name, section, mExternalSurface );
 					if( !sr.ok ) {
 						return MakeError( idValue, kInvalidParams, "Invalid params: " + sr.error );
 					}
@@ -6319,7 +6433,7 @@ namespace RISE
 					std::string camErr;
 					const int camPresent = ParseCameraOverrideParam( params, camOverride, camErr );
 					if( camPresent < 0 ) return MakeError( idValue, kInvalidParams, camErr );
-					if( camPresent == 1 ) rparams.camera = camOverride;
+					if( camPresent == 1 ) rparams.camera = ExternalEffectiveCamera( camOverride, mExternalSurface );
 
 					// Model-B F2 slice S2a ADDITIVE param: {"async":true} ->
 					// submit to the controller's dedicated agent-render worker
@@ -6622,6 +6736,7 @@ namespace RISE
 					// build inline -- factored out so render_wait's
 					// post-completion echo can return an IDENTICAL shape.
 					JsonValue renderResult = RenderResultJson( rr );
+					if( mExternalSurface && rr.ok ) AddRenderCameraFacts( renderResult, rparams, *s );   // doc 93 P6
 					// R1b (2026-08-09): the honest `agentRenderCap` fact --
 					// see BuildAgentRenderCapJson's doc.  Combines what THIS
 					// handler alone knows (the caller's raw pre-clamp width/
@@ -6913,7 +7028,7 @@ namespace RISE
 								std::snprintf( at, sizeof( at ), "to %.4g s", simResult.get( "time" ).asNumber() );
 								what = at;
 							}
-							else if( live ) what = params.get( "simulation" ).asString();
+							else if( m == "sim_live_start" || m == "sim_live_stop" ) what = params.get( "simulation" ).asString();
 							else if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
 							else {
 								const JsonValue& jobs = simResult.get( "jobs" );
@@ -7494,6 +7609,10 @@ namespace RISE
 						panesObj.set( "panes", arr );
 						result.set( "paneSet", panesObj );
 					}
+					// Doc 93 P6: the camera of the pane the frame came from, read in the same
+					// parked window as the frame (external sessions only).
+					if( mExternalSurface && havePaneSet )
+						result.set( "viewportCamera", ViewportCameraJson( panesInfo.camera ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -7552,7 +7671,7 @@ namespace RISE
 					std::string qCamErr;
 					const int qCamPresent = ParseCameraOverrideParam( params, qCamOverride, qCamErr );
 					if( qCamPresent < 0 ) return MakeError( idValue, kInvalidParams, qCamErr );
-					if( qCamPresent == 1 ) qparams.camera = qCamOverride;
+					if( qCamPresent == 1 ) qparams.camera = ExternalEffectiveCamera( qCamOverride, mExternalSurface );
 
 					const AgentSession::AgentQueryObjectResult qr = s->QueryObjectAt( qx, qy, qparams );
 					if( qr.outOfRange ) {
@@ -7820,7 +7939,7 @@ namespace RISE
 					std::string crCamErr;
 					const int crCamPresent = ParseCameraOverrideParam( params, crCamOverride, crCamErr );
 					if( crCamPresent < 0 ) return MakeError( idValue, kInvalidParams, crCamErr );
-					if( crCamPresent == 1 ) cparams.camera = crCamOverride;
+					if( crCamPresent == 1 ) cparams.camera = ExternalEffectiveCamera( crCamOverride, mExternalSurface );
 
 					const AgentCompareToReferenceResult cr = s->CompareToReference( cparams );
 					if( !cr.ok ) {
