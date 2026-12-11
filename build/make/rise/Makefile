@@ -257,9 +257,6 @@ STRICT_FP_LIB_SRCS = \
 	Painters/SimulatedGridScalarPainter.cpp \
 	Rendering/BeautyMoments.cpp \
 	Rendering/HyperspectralRadiometricRasterizer.cpp \
-	STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o)) \
-	STRICT_FP_LIB_MM_SRCS = \
-	STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o)) \
 	Simulation/Bed/CharBedColumn.cpp \
 	Simulation/Cloth/ClothContact.cpp \
 	Simulation/Cloth/ClothLinearAlgebra.cpp \
@@ -277,7 +274,6 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/Fire/FireRunDriver.cpp \
 	Simulation/Fire/FireRunFrames.cpp \
 	Simulation/Fire/FireSolver.cpp \
-	Simulation/Fire/PremixedBurnerMac.mm \
 	Simulation/Fire/PremixedBurnerSolver.cpp \
 	Simulation/Fire/PremixedChemistry.cpp \
 	Simulation/Fire/PremixedProjection.cpp \
@@ -303,15 +299,10 @@ STRICT_FP_LIB_SRCS = \
 	Simulation/SimulationGroup.cpp \
 	Simulation/SimulationPortAdapters.cpp \
 	Simulation/SimulationTransform.cpp \
-	TESTS_LINK_LTO = SSSNearUnityFresnelTest FireSimulationSolverTest \
 	Utilities/FireOptics.cpp \
 	Utilities/FireProductionAdvection.cpp \
-	Utilities/FireProductionAdvectionMac.mm \
-	Utilities/FireProductionComputeMac.mm \
 	Utilities/FireProductionForce.cpp \
-	Utilities/FireProductionForceMac.mm \
 	Utilities/FireProductionProjection.cpp \
-	Utilities/FireProductionProjectionMac.mm \
 	Utilities/FireProductionSource.cpp \
 	Utilities/FireProductionTables.cpp \
 	Utilities/FireProductionTransport.cpp \
@@ -325,6 +316,15 @@ STRICT_FP_LIB_SRCS = \
 	Utilities/OslVector.cpp \
 	Utilities/OslVoronoi.cpp \
 	Utilities/PremixedChemistryRecords.cpp
+STRICT_FP_LIB_MM_SRCS = \
+	Simulation/Fire/PremixedBurnerMac.mm \
+	Utilities/FireProductionAdvectionMac.mm \
+	Utilities/FireProductionComputeMac.mm \
+	Utilities/FireProductionForceMac.mm \
+	Utilities/FireProductionProjectionMac.mm
+STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o))
+STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o))
+TESTS_LINK_LTO = SSSNearUnityFresnelTest FireSimulationSolverTest
 
 ifneq ($(filter -flto%,$(CPPFLAGS) $(CXXFLAGS)),)
 ifeq ($(filter-out 0,$(strip $(TEST_LTO))),)
