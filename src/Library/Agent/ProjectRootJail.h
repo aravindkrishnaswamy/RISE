@@ -1,13 +1,14 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  ProjectRootJail.h - doc 92 S7: the WRITE half of the project-root
-//    jail, and the output-path containment rule for scene-named write
+//  ProjectRootJail.h - the project-root jail for files an external
+//    harness names (doc 92 S7, the write half; doc 93 P3, the read half),
+//    and the output-path containment rule for scene-named write
 //    locations (docs/agentic-redesign/92-external-harness-surface.md
 //    §3.4, F18).
 //
 //    TWO pieces, one file, because they answer the same question --
-//    "may an external harness cause a write HERE?" -- for the two ways a
-//    write location is named:
+//    "may an external harness touch a file HERE?" -- for the two ways a
+//    location is named:
 //
 //    1. ProjectRootJail: a write a VERB performs itself (save_scene,
 //       copyTo, a production render's result; S10/S11).  Paths are
@@ -34,6 +35,23 @@
 //       so re-pointing the root's symlink after Open does not move the
 //       jail.  Below the root nothing may be a symlink.  CanonicalRoot()
 //       reports the resolved path for messages.
+//
+//       A jail lives for one call, a session for hours.  So a session PINS
+//       its root when it is armed (PinRoot: the resolved path, device and
+//       inode) and opens every jail with Open( pin ), which refuses when
+//       that path no longer leads to that directory -- renamed away and
+//       replaced by a symlink or by another directory (doc 93 P3 review).
+//
+//       READ HALF (doc 93 P3): ReadFileBytes, for an image a harness
+//       names by path.  The same walk, then ONE openat(O_NOFOLLOW |
+//       O_NONBLOCK) of the leaf; every check (a regular file, singly
+//       linked, on the root's device, within the byte cap) is an fstat of
+//       that descriptor and the bytes come from it, so nothing swapped in
+//       afterwards can be read and a FIFO can neither block nor be read.
+//       An absolute path is accepted only when it spells CanonicalRoot()
+//       as its prefix; any other is refused WITHOUT touching the disk, in
+//       one wording, so a refusal never tells whether a file outside the
+//       root exists.
 //
 //       POSIX only.  On Windows (unmaintained) every operation refuses.
 //
@@ -104,6 +122,30 @@ namespace RISE
 			std::string leaf;
 		};
 
+		//! A project root by identity.  Unset until PinRoot or Pin() fills it.
+		struct JailRootPin
+		{
+			std::string   path;             //!< resolved, absolute
+			std::uint64_t dev = 0, ino = 0;
+			bool IsSet() const { return !path.empty(); }
+		};
+
+		//! Why ProjectRootJail::ReadFileBytes refused.  A category, never file content.
+		enum class JailReadStatus
+		{
+			Ok,
+			BadPath,       //!< lexically refused (empty, `~`, `..`, a backslash, NUL, over-long)
+			OutsideRoot,   //!< an absolute path not under the root (never looked at)
+			NotFound,
+			SymbolicLink,  //!< a component or the leaf is one
+			NotAFile,      //!< a directory, FIFO, socket or device
+			HardLinked,    //!< more than one hard link: it may be shared with a file outside the root
+			TooLarge,
+			Unreadable     //!< permission, I/O error, another volume
+		};
+		//! The stable wire spelling ("ok", "bad_path", "outside_root", ...).
+		const char* JailReadStatusName( JailReadStatus s );
+
 		class ProjectRootJail
 		{
 		public:
@@ -111,6 +153,14 @@ namespace RISE
 			//! directory (see the canonicalisation rule above).  Null and
 			//! `error` set on failure.
 			static std::unique_ptr<ProjectRootJail> Open( const std::string& root, std::string& error );
+			//! Open the jail on a pinned root, or refuse when `pin` is unset or
+			//! its path no longer resolves to the pinned directory.
+			static std::unique_ptr<ProjectRootJail> Open( const JailRootPin& pin, std::string& error );
+			//! The identity of `root` now; unset (with `error`) when it cannot
+			//! be opened.
+			static JailRootPin PinRoot( const std::string& root, std::string& error );
+			//! This jail's root as a pin.
+			JailRootPin Pin() const;
 			~ProjectRootJail();
 
 			//! The root as resolved by Open (for messages).
@@ -179,6 +229,21 @@ namespace RISE
 			                          const std::string& bytes, bool& existed,
 			                          std::uint64_t& dev, std::uint64_t& ino, std::string& error );
 
+			//! The longest path ReadFileBytes accepts.
+			static constexpr std::size_t kMaxReadPathBytes = 1024;
+
+			//! Doc 93 P3: read the regular file at `path` (root-relative, or
+			//! absolute under CanonicalRoot()) into `bytes`.  A file larger
+			//! than `maxBytes` is refused from its fstat size, before a byte
+			//! is read; one that grows while being read is refused too.  See
+			//! the header's READ HALF.  On any refusal `bytes` is empty and
+			//! `error` is a sentence for the caller.
+			JailReadStatus ReadFileBytes( const std::string& path, std::size_t maxBytes,
+			                              std::string& bytes, std::string& error ) const;
+			//! Test seam: run between ReadFileBytes' checks and its first read
+			//! (null = nothing), so a test can grow or replace the file there.
+			static void ForTest_SetBeforeRead( void (*fn)() );
+
 		private:
 			ProjectRootJail() {}
 			ProjectRootJail( const ProjectRootJail& );             // deleted
@@ -196,6 +261,7 @@ namespace RISE
 
 			JailFd                                              mRoot;
 			std::uint64_t                                       mRootDev = 0;
+			std::uint64_t                                       mRootIno = 0;
 			std::string                                         mCanonicalRoot;
 			std::set< std::pair<std::uint64_t, std::uint64_t> > mOwn;   //!< (st_dev, st_ino)
 		};

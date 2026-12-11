@@ -50,6 +50,12 @@
 //        reopen_element     {element} -> re-enters an element from any phase (incl. compose).
 //        imagine_scene      {description} -> generates/stores whole-scene target PNG (capability-
 //                           conditional; provider failure disarms requirement anti-stranding).
+//                           Armed external MCP sessions (doc 93 P3): {description, imagePath?};
+//                           the target is the harness's own PNG/JPEG under the project root, no
+//                           provider is called.
+//        set_reference_image {name, path | remove:true} -> registers, replaces or drops one named
+//                           reference for compare_to_reference, read through the project-root
+//                           jail (armed external MCP sessions only; doc 93 P3).
 //
 //      Mutations (optimistic concurrency via optional `baseHeadVersion:{uuid,revision}`):
 //        propose_patch      / propose_patches: single or sequential-batch param edits (stale base
@@ -131,7 +137,7 @@ namespace RISE
 		std::string AgentRpcBatchChunkResultJsonText( const AgentChunkResult& cr, const std::string& element );
 
 		//! Exported view of AgentRpc.cpp's IsReadSafeVerb (the single source of
-		//! truth for "touches neither document nor filesystem").  AgentMcpAdapter
+		//! truth for "changes neither document nor filesystem").  AgentMcpAdapter
 		//! derives each tool's `readOnlyHint` annotation from it; tests use it
 		//! as the parity oracle.
 		bool        AgentRpcVerbIsReadSafe( const std::string& method );
@@ -144,7 +150,7 @@ namespace RISE
 		//! Launch-time wire autonomy posture (class default: Commit; CLI default: Read).
 		enum class AgentAutonomy
 		{
-			Read,     //!< Deny-by-default: allows only IsReadSafeVerb -- read_document/read_schema/read_skill/validate/render/render_status/render_wait/render_cancel/sim_list/sim_status/sim_wait/render_job_status/render_job_wait/sim_cache/sim_param_get/read_image/read_viewport/list_proposals/query_object_at/scene_inventory/compare_to_reference/file_build_plan/finish_element/reopen_element/imagine_scene/set_render_anchor; all other methods return kAutonomyRefused (-32011).
+			Read,     //!< Deny-by-default: allows only IsReadSafeVerb -- read_document/read_schema/read_skill/validate/render/render_status/render_wait/render_cancel/sim_list/sim_status/sim_wait/render_job_status/render_job_wait/sim_cache/sim_param_get/read_image/read_viewport/list_proposals/query_object_at/scene_inventory/compare_to_reference/file_build_plan/finish_element/reopen_element/imagine_scene/set_reference_image/set_render_anchor; all other methods return kAutonomyRefused (-32011).
 			Propose,  //!< Allows IsReadSafeVerb plus IsProposeSafeVerb (see AgentRpc.cpp) through to AgentSession; pairs with AgentAuthority::External so mutations stage. Excludes scaffolds and resolve_proposal.
 			Commit    //!< Unrestricted dispatch; C++ constructor default for back-compat.
 		};

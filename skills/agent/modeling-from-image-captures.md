@@ -339,7 +339,8 @@ on a beauty render's ambiguity.
 reconstruction eval registers its prompt attachments as `view1`,
 `view2`, ... for this purpose; a live chat host may register attached
 images the same way -- check what names are actually registered rather
-than assuming), end EVERY iteration of this loop with
+than assuming; over MCP from another harness you register them
+yourself with `set_reference_image`), end EVERY iteration of this loop with
 `compare_to_reference` against the primary view instead of eyeballing
 convergence -- the returned `rmse` IS the graded objective, and the
 job is to make it fall monotonically across iterations, not to feel

@@ -28,7 +28,10 @@
 //      2. If a harness call is in flight, the old controller's agent render
 //         is cancelled (SceneEditController::CancelAgentRender_,
 //         non-blocking), which bounds that one call together with the 5 s
-//         HTTP wait clamp and the 256 px / 16 spp preview caps.  With no
+//         HTTP wait clamp, the 256 px / 16 spp preview caps and, for the
+//         two verbs that load an image file (a decode cannot be
+//         cancelled), ImageFileCheck.h's work bound: about a second for
+//         the worst file it accepts.  With no
 //         harness call in flight nothing is cancelled: the slot is shared
 //         with the in-app chat.
 //      3. AgentLoopbackHttpServer::DropAllSessions takes the server's

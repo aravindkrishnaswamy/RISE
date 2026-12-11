@@ -92,7 +92,9 @@ scene path, `--pid <n>` matches the process; with neither, the newest window win
 **Saving (doc 92 S10).** The project root is the scene's directory, or `--root <dir>` (the scene
 must be inside it); there is never a working-directory default. `--root` WIDENS the jail: every
 directory under it becomes writable to `copyTo` / `new_scene` (new files only) and to the
-`rendered/` / `caches/` output rule. Point it at the project directory, never at your home folder
+`rendered/` / `caches/` output rule. The root is that directory, not its name: if it is moved or
+replaced while a session is open, saves, image reads and render-job deliveries are refused until
+it is back or the scene is reopened. Point it at the project directory, never at your home folder
 or a directory that holds unrelated work.
 
 - `save_scene{}` rewrites the open scene's own file, the only existing file a harness may
@@ -125,6 +127,7 @@ Posture per class (doc 92 section 3.2, as built):
 | `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
 | `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
 | `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
+| `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
 | `sim_cancel` / `sim_live_start` / `sim_live_stop` / `sim_seek` | shown | shown | hidden |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
@@ -281,6 +284,32 @@ slugs. Smaller skills come back whole.
   ask for approval.
 - Harness caveat: a harness that auto-attaches every resource would defeat the compact
   `tools/list`. The smoke matrix checks this. Resource support varies by harness (**verify**).
+
+### Reference and target images
+
+A harness can give RISE two kinds of picture, both as PNG or JPEG files under the project root
+(doc 93 P3). RISE never generates an image for a harness and never uses your provider key for one.
+
+- **A reference to match.** `set_reference_image{name, path}`, then
+  `compare_to_reference{reference: name}` returns the RMSE, per-channel and 3x3 grid differences,
+  and a [render | reference | difference] picture. Up to 8 references; the same name replaces,
+  `remove:true` drops one. A reference is kept at a long edge of at most 256 px, and the comparison
+  renders at that size.
+- **A target to aim at.** `imagine_scene{description, imagePath}` holds a picture the harness made
+  with its own image tool. Every later full-frame production render that returns an image shows
+  the target above the render. There is no score. Without `imagePath` the verb explains the steps.
+
+Limits: 16 MiB and 4096x4096 pixels per file, not too long and narrow (under 16:1 for a
+reference, 32:1 for a target); the type is decided by content. A file crafted to decode slowly is
+refused (`too_complex`), so one image holds RISE for about a second at most. Over HTTP both verbs
+count against the mutating-call rate limit. The path is relative
+to the project root (an absolute one must lie under it), with no `..`, no `~`, no symbolic link
+below the root and no extra hard links. An untitled scene has no root, so save it first. EXIF
+rotation, colour profiles and transparency are ignored. A refusal is `ok:false` with a `reason`
+category and never quotes the file. Both kinds belong to the session: they are dropped when the
+client disconnects, on Revoke or any access change, when the window's scene is saved as another
+file, and by `new_scene`. Neither touches the document or the undo stack, so both also work with
+`--read-only`.
 
 ### Measuring a harness
 

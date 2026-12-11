@@ -1238,12 +1238,18 @@ static void TestHttpFitnessAndSessions()
 				return code && code->isNumber() && code->asNumber() == -32013.0;
 			};
 			// Alternate sim mutators the old hand list missed.
-			const char* verbs[] = { "sim_param_set", "sim_live_start", "sim_bake" };
+			// Doc 93 P3: and the two verbs that load an image file, which change no document but hold
+			// this serial server for a decode.
+			const char* verbs[] = { "sim_param_set", "set_reference_image", "sim_live_start", "imagine_scene", "sim_bake" };
 			bool underCapOk = true;
-			for( int i = 0; i < c.cap; ++i ) if( isLimited( verbs[i % 3], i + 1 ) ) { underCapOk = false; break; }
-			Check( underCapOk, std::string( "S6: " ) + c.what + ": the first cap sim_* mutator calls are not limited" );
+			for( int i = 0; i < c.cap; ++i ) if( isLimited( verbs[i % 5], i + 1 ) ) { underCapOk = false; break; }
+			Check( underCapOk, std::string( "S6: " ) + c.what + ": the first cap sim_* mutator and image-file calls are not limited" );
 			Check( isLimited( "sim_param_set", 100000 ), std::string( "S6: " ) + c.what + ": sim_param_set past the cap IS rate-limited" );
 			Check( isLimited( "sim_live_start", 100001 ), std::string( "S6: " ) + c.what + ": sim_live_start past the cap IS rate-limited" );
+			Check( isLimited( "set_reference_image", 100005 ) && isLimited( "imagine_scene", 100006 ),
+			       std::string( "93-P3: " ) + c.what + ": set_reference_image and imagine_scene past the cap ARE rate-limited" );
+			Check( !isLimited( "compare_to_reference", 100007 ) && !isLimited( "set_render_anchor", 100008 ),
+			       std::string( "93-P3: " ) + c.what + ": compare_to_reference and set_render_anchor stay unmetered" );
 			Check( !isLimited( "sim_wait", 100002 ) && !isLimited( "render_wait", 100003 ) && !isLimited( "read_document", 100004 ),
 			       std::string( "S6: " ) + c.what + ": read-safe verbs stay unmetered in an exhausted window" );
 			server.Stop(); th.join();

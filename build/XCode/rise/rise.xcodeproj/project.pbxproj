@@ -210,14 +210,19 @@
 		6FF42388C07D78DF9D2FC91A /* AgentSimulation.h in Sources */ = {isa = PBXBuildFile; fileRef = E1209B8E52C012621DEACB48 /* AgentSimulation.h */; };
 		A6E7B081000000000000C0DE /* AgentMcpAdapter.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */; };
 		5D7A00030000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
+		5F9300030000000000000C93 /* ImageFileCheck.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5F9300010000000000000C93 /* ImageFileCheck.cpp */; };
 		5E5A00030000000000000D11 /* RenderJobManager.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E5A00010000000000000D11 /* RenderJobManager.cpp */; };
 		5D7A00040000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
+		5F9300040000000000000C93 /* ImageFileCheck.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5F9300010000000000000C93 /* ImageFileCheck.cpp */; };
 		5E5A00040000000000000D11 /* RenderJobManager.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E5A00010000000000000D11 /* RenderJobManager.cpp */; };
 		5D7A00050000000000000C07 /* ProjectRootJail.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D7A00020000000000000C07 /* ProjectRootJail.h */; };
+		5F9300050000000000000C93 /* ImageFileCheck.h in Headers */ = {isa = PBXBuildFile; fileRef = 5F9300020000000000000C93 /* ImageFileCheck.h */; };
 		5E5A00050000000000000D11 /* RenderJobManager.h in Headers */ = {isa = PBXBuildFile; fileRef = 5E5A00020000000000000D11 /* RenderJobManager.h */; };
 		5D7A00060000000000000C07 /* ProjectRootJail.h in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00020000000000000C07 /* ProjectRootJail.h */; };
+		5F9300060000000000000C93 /* ImageFileCheck.h in Sources */ = {isa = PBXBuildFile; fileRef = 5F9300020000000000000C93 /* ImageFileCheck.h */; };
 		5E5A00060000000000000D11 /* RenderJobManager.h in Sources */ = {isa = PBXBuildFile; fileRef = 5E5A00020000000000000D11 /* RenderJobManager.h */; };
 		5D7A00070000000000000C07 /* ProjectRootJail.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5D7A00010000000000000C07 /* ProjectRootJail.cpp */; };
+		5F9300070000000000000C93 /* ImageFileCheck.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5F9300010000000000000C93 /* ImageFileCheck.cpp */; };
 		5E10A0030000000000000C10 /* AgentSceneLifecycle.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E10A0010000000000000C10 /* AgentSceneLifecycle.cpp */; };
 		5E10A0040000000000000C10 /* AgentSceneLifecycle.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E10A0010000000000000C10 /* AgentSceneLifecycle.cpp */; };
 		5E10A0070000000000000C10 /* AgentSceneLifecycle.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E10A0010000000000000C10 /* AgentSceneLifecycle.cpp */; };
@@ -3203,9 +3208,11 @@
 		A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentMcpAdapter.cpp; sourceTree = "<group>"; };
 		A6E7E082000000000000C0DE /* AgentMcpAdapter.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentMcpAdapter.h; sourceTree = "<group>"; };
 		5D7A00010000000000000C07 /* ProjectRootJail.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = ProjectRootJail.cpp; sourceTree = "<group>"; };
+		5F9300010000000000000C93 /* ImageFileCheck.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = ImageFileCheck.cpp; sourceTree = "<group>"; };
 		5E10A0010000000000000C10 /* AgentSceneLifecycle.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentSceneLifecycle.cpp; sourceTree = "<group>"; };
 		5E5A00010000000000000D11 /* RenderJobManager.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = RenderJobManager.cpp; sourceTree = "<group>"; };
 		5D7A00020000000000000C07 /* ProjectRootJail.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = ProjectRootJail.h; sourceTree = "<group>"; };
+		5F9300020000000000000C93 /* ImageFileCheck.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = ImageFileCheck.h; sourceTree = "<group>"; };
 		5E5A00020000000000000D11 /* RenderJobManager.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = RenderJobManager.h; sourceTree = "<group>"; };
 		A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = AgentLoopbackHttpServer.cpp; sourceTree = "<group>"; };
 		A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = AgentLoopbackHttpServer.h; sourceTree = "<group>"; };
@@ -4622,9 +4629,11 @@
 				A6E7E081000000000000C0DE /* AgentMcpAdapter.cpp */,
 				A6E7E082000000000000C0DE /* AgentMcpAdapter.h */,
 				5D7A00010000000000000C07 /* ProjectRootJail.cpp */,
+				5F9300010000000000000C93 /* ImageFileCheck.cpp */,
 				5E10A0010000000000000C10 /* AgentSceneLifecycle.cpp */,
 				5E5A00010000000000000D11 /* RenderJobManager.cpp */,
 				5D7A00020000000000000C07 /* ProjectRootJail.h */,
+				5F9300020000000000000C93 /* ImageFileCheck.h */,
 				5E5A00020000000000000D11 /* RenderJobManager.h */,
 				A6E7E091000000000000C0DE /* AgentLoopbackHttpServer.cpp */,
 				A6E7E092000000000000C0DE /* AgentLoopbackHttpServer.h */,
@@ -6398,6 +6407,7 @@
 				A6E7B033000000000000C0DE /* AgentRpc.h in Headers */,
 				A6E7B083000000000000C0DE /* AgentMcpAdapter.h in Headers */,
 				5D7A00050000000000000C07 /* ProjectRootJail.h in Headers */,
+				5F9300050000000000000C93 /* ImageFileCheck.h in Headers */,
 				5E5A00050000000000000D11 /* RenderJobManager.h in Headers */,
 				A6E7B093000000000000C0DE /* AgentLoopbackHttpServer.h in Headers */,
 				27F4CCCCBA7C696A75858B53 /* AgentDiscoveryRecord.h in Headers */,
@@ -7435,6 +7445,7 @@
 				A6E7B031000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B081000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
 				5D7A00030000000000000C07 /* ProjectRootJail.cpp in Sources */,
+				5F9300030000000000000C93 /* ImageFileCheck.cpp in Sources */,
 				5E10A0030000000000000C10 /* AgentSceneLifecycle.cpp in Sources */,
 				5E5A00030000000000000D11 /* RenderJobManager.cpp in Sources */,
 				A6E7B091000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
@@ -8015,6 +8026,7 @@
 				A6E7B032000000000000C0DE /* AgentRpc.cpp in Sources */,
 				A6E7B082000000000000C0DE /* AgentMcpAdapter.cpp in Sources */,
 				5D7A00040000000000000C07 /* ProjectRootJail.cpp in Sources */,
+				5F9300040000000000000C93 /* ImageFileCheck.cpp in Sources */,
 				5E10A0040000000000000C10 /* AgentSceneLifecycle.cpp in Sources */,
 				5E5A00040000000000000D11 /* RenderJobManager.cpp in Sources */,
 				A6E7B092000000000000C0DE /* AgentLoopbackHttpServer.cpp in Sources */,
@@ -8036,6 +8048,7 @@
 				A6E7B034000000000000C0DE /* AgentRpc.h in Sources */,
 				A6E7B084000000000000C0DE /* AgentMcpAdapter.h in Sources */,
 				5D7A00060000000000000C07 /* ProjectRootJail.h in Sources */,
+				5F9300060000000000000C93 /* ImageFileCheck.h in Sources */,
 				5E5A00060000000000000D11 /* RenderJobManager.h in Sources */,
 				A6E7B094000000000000C0DE /* AgentLoopbackHttpServer.h in Sources */,
 				F0F6F66D1C76FEAF84317A60 /* AgentDiscoveryRecord.h in Sources */,
@@ -9079,6 +9092,7 @@
 				76C85AC5A9CDA0B121BB8C85 /* AgentRpc.cpp in Sources */,
 				ECBB2FD8D804A3F11FACCAEF /* AgentMcpAdapter.cpp in Sources */,
 				5D7A00070000000000000C07 /* ProjectRootJail.cpp in Sources */,
+				5F9300070000000000000C93 /* ImageFileCheck.cpp in Sources */,
 				5E10A0070000000000000C10 /* AgentSceneLifecycle.cpp in Sources */,
 				5E5A00070000000000000D11 /* RenderJobManager.cpp in Sources */,
 				3A293916D62EF621109C29C2 /* AgentLoopbackHttpServer.cpp in Sources */,

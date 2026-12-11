@@ -840,7 +840,7 @@ namespace RISE
 			//! Copy the worker's images into <root>/<stem><suffix><ext>: one
 			//! openat per component (ProjectRootJail), O_EXCL | O_NOFOLLOW
 			//! create, never an overwrite.  Runs WITHOUT the manager's lock.
-			Delivery_ DeliverFiles_( const std::string& root, const fs::path& dir, const std::string& stem, const std::string& stemExt )
+			Delivery_ DeliverFiles_( const JailRootPin& root, const fs::path& dir, const std::string& stem, const std::string& stemExt )
 			{
 				Delivery_ r;
 #ifndef _WIN32
@@ -934,6 +934,7 @@ namespace RISE
 			enum class Stop { None, User, Timeout, Disk };
 			RenderJobInfo  info;
 			std::string    sceneKey;                 //!< one running job per scene
+			JailRootPin    rootPin;                  //!< the root as Start opened it; delivery refuses any other directory
 			std::string    outputStem;               //!< root-relative, no extension: rendered/<name>
 			std::string    outputExt;                //!< ".png" ...
 			fs::path       dir;                      //!< the private job directory ("" once removed)
@@ -1108,7 +1109,9 @@ namespace RISE
 				if( stem == kOutputPathRenderedSubdir || stem.empty() ) return Fail_( error, "output needs a file name" );
 			}
 
-			std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( request.projectRoot, error );
+			std::unique_ptr<ProjectRootJail> jail = request.projectRootPin.IsSet()
+				? ProjectRootJail::Open( request.projectRootPin, error )
+				: ProjectRootJail::Open( request.projectRoot, error );
 			if( !jail ) return Fail_( error, "the project root cannot be opened: " + error );
 			// Early refusal of an existing target (the O_EXCL copy decides at the end).
 			for( const std::string& rel : { stem + format->ext, stem + "_denoised" + format->ext } ) {
@@ -1209,6 +1212,7 @@ namespace RISE
 			e->info.snapshotRevision = request.snapshotRevision;
 			e->info.plannedOutput = stem + format->ext;
 			e->sceneKey = request.sceneFile.empty() ? request.projectRoot : request.sceneFile;
+			e->rootPin = jail->Pin();
 			e->outputStem = stem;
 			e->outputExt = format->ext;
 			e->queuedAt = Clock::now();
@@ -1354,7 +1358,8 @@ namespace RISE
 				if( !e ) return;
 				e->deliverPending = false;
 				// A Delivering entry is not terminal, so nothing erases it while unlocked.
-				const std::string root = e->info.projectRoot, stem = e->outputStem, ext = e->outputExt;
+				const JailRootPin root = e->rootPin;
+				const std::string stem = e->outputStem, ext = e->outputExt;
 				const fs::path dir = e->dir;
 				lock.unlock();
 				Delivery_ d = DeliverFiles_( root, dir, stem, ext );

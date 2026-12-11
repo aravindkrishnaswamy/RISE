@@ -91,6 +91,7 @@
 #include "../Objects/CSGObject.h"   // G1 fix-round (2026-08-10, FIX 6): concrete CSGObject::GetOperandA/GetOperandB -- the real parent-composite lookup for ResolveIsolateObject's CSG-operand failure message
 #include "../Scene.h"   // G1 (2026-08-10, render{isolate:}): concrete Scene::BumpLightTopologyGeneration -- the luminary-list rebuild trigger the object-solo apply/restore pair needs (not on IScenePriv; same downcast RayCaster.cpp's SceneLightGeneration uses)
 #include "../RISE_API.h"
+#include "ImageFileCheck.h"   // Doc 93 P3: bounds a harness-named image file before any decoder sees it
 #include "../SceneEditor/SceneEditController.h"   // Facet 5 slice 1b: LIVE-mode routing through the render-safe edit path
 #include "../SceneEditor/CameraIntrospection.h"   // preview-render: ephemeral camera-pose override
 #include "../SceneEditor/ChunkDescriptorRegistry.h"
@@ -3526,6 +3527,11 @@ namespace RISE
 			if( !ec ) ctx.workingDirectory = CanonicalDirectory_( cwd.string() );
 			mOutputPathContext = ctx;
 			DropHandoffTickets();   // doc 93 P2: a new root is a new footing for every pending answer
+			// Doc 93 P3 review: the root by identity, not only by name.  A root
+			// that cannot be opened now leaves an unset pin, which every later
+			// jail Open refuses.
+			std::string pinError;
+			mRootPin = ProjectRootJail::PinRoot( ctx.root, pinError );
 			OutputPathKeyCounts baseline;
 			const AgentDocumentSnapshot snap = ReadDocumentSnapshotReal_();
 			if( snap.hasDocument )
@@ -32098,10 +32104,11 @@ namespace RISE
 		//! agent-surface resolution axis (kAgentSurfaceMaxRenderEdge) -- see `rparams.width`/`rparams.height`
 		//! being forced to the reference image's own `refW`/`refH` a few lines below.  RMSE comparison
 		//! REQUIRES the comparison render and the reference to share exact dimensions (see the defensive
-		//! `candW != refW || candH != refH` guard further down), and the reference's dims are HOST-registered
-		//! by the eval author via whatever attached the reference image, never model-chosen -- capping
-		//! resolution here would just break the feature for no honesty gain (an agent can't inflate cost by
-		//! picking a large reference; it isn't the one choosing the dims).  The SAMPLES axis, by contrast, IS
+		//! `candW != refW || candH != refH` guard further down), and a HOST-registered reference's dims come
+		//! from the eval author, never the model -- capping resolution here would just break the feature for
+		//! no honesty gain.  A reference a HARNESS registers by file (doc 93 P3) is caller-chosen, so it is
+		//! reduced to the same edge cap when it is registered (kFileReferenceMaxEdge) and arrives here
+		//! already small.  The SAMPLES axis, by contrast, IS
 		//! capped -- at the RPC layer (AgentRpc.cpp's `compare_to_reference` handler clamps an explicit
 		//! `samples` to [1,kAgentSurfaceMaxSamples] before it ever reaches this function; see the comment
 		//! there for the full rationale), so an agent-driven comparison render still can't run away on sample
@@ -32668,6 +32675,42 @@ namespace RISE
 				return out;
 			}
 
+			if( !StoreSceneTarget_( description, rgb, w, h, mImageGenerator.providerName, mImageGenerator.modelId,
+			                        gen.mimeType, out ) ) {
+				// A HOST-side encode failure, not a provider one -- so it does
+				// NOT disarm the requirement (nothing about the provider is
+				// broken) and the previous target, if any, stands.
+				out.message = "imagine_scene: the provider returned an image but this build could not "
+					"re-encode it for return. This session's scene target is unchanged. Call "
+					"imagine_scene again to retry.";
+				return out;
+			}
+			out.ok = true;
+
+			// The echo: FACTS ONLY.  It states what was generated and what
+			// will now happen automatically, and says nothing at all about
+			// whether the image is any good -- characterizing the model's own
+			// imagination is exactly what this mechanism must not do (design
+			// doc sec 5.4).
+			out.message = "scene imagined: " + mImageGenerator.providerName + "/" +
+				mImageGenerator.modelId + " generated one " + std::to_string( out.width ) + "x" +
+				std::to_string( out.height ) + " image from your description, returned with this call and "
+				"held as this session's scene target. From now on every full-frame production render "
+				"(not draft, not a mode: render, not an isolate render) reports `sceneTarget`, and any "
+				"such render you ask an image of shows this target ABOVE your render in one picture, at "
+				"the same render size you would have got anyway. There is no score and nothing is "
+				"gated: look at the two and decide for yourself what to change. Calling imagine_scene "
+				"again replaces this target.";
+			if( out.replacedPreviousTarget )
+				out.message += " This replaced the scene target imagined earlier in this session.";
+			return out;
+		}
+
+		bool AgentSession::StoreSceneTarget_( const std::string& description, std::vector<unsigned char>& rgb,
+		                                      unsigned int w, unsigned int h, const std::string& providerName,
+		                                      const std::string& modelId, const std::string& mimeType,
+		                                      AgentImagineResult& out )
+		{
 			// Cap the LONG edge (see kSceneTargetMaxEdge): a provider image
 			// arrives at 1024+ and every agent-surface render is capped at
 			// 256, so the full-size original could never widen the comparison
@@ -32693,16 +32736,8 @@ namespace RISE
 				}
 			}
 
-			std::vector<unsigned char> png = EncodeRgb8Png_( rgb, storeW, storeH );
-			if( png.empty() ) {
-				// A HOST-side encode failure, not a provider one -- so it does
-				// NOT disarm the requirement (nothing about the provider is
-				// broken) and the previous target, if any, stands.
-				out.message = "imagine_scene: the provider returned an image but this build could not "
-					"re-encode it for return. This session's scene target is unchanged. Call "
-					"imagine_scene again to retry.";
-				return out;
-			}
+			const std::vector<unsigned char> png = EncodeRgb8Png_( rgb, storeW, storeH );
+			if( png.empty() ) return false;
 
 			// COMMIT.  Build the whole object first and publish it by
 			// REPLACING the pointer -- the pointee is never mutated after
@@ -32714,34 +32749,232 @@ namespace RISE
 			next->width          = storeW;
 			next->height         = storeH;
 			next->png            = png;
-			next->providerName   = mImageGenerator.providerName;
-			next->modelId        = mImageGenerator.modelId;
-			next->sourceMimeType = gen.mimeType;
+			next->providerName   = providerName;
+			next->modelId        = modelId;
+			next->sourceMimeType = mimeType;
 
 			out.replacedPreviousTarget = ( mSceneTarget != nullptr );
 			mSceneTarget = next;
-
-			out.ok     = true;
 			out.width  = storeW;
 			out.height = storeH;
 			out.png    = png;
+			return true;
+		}
 
-			// The echo: FACTS ONLY.  It states what was generated and what
-			// will now happen automatically, and says nothing at all about
-			// whether the image is any good -- characterizing the model's own
-			// imagination is exactly what this mechanism must not do (design
-			// doc sec 5.4).
-			out.message = "scene imagined: " + mImageGenerator.providerName + "/" +
-				mImageGenerator.modelId + " generated one " + std::to_string( storeW ) + "x" +
-				std::to_string( storeH ) + " image from your description, returned with this call and "
-				"held as this session's scene target. From now on every full-frame production render "
-				"(not draft, not a mode: render, not an isolate render) reports `sceneTarget`, and any "
-				"such render you ask an image of shows this target ABOVE your render in one picture, at "
-				"the same render size you would have got anyway. There is no score and nothing is "
-				"gated: look at the two and decide for yourself what to change. Calling imagine_scene "
-				"again replaces this target.";
+		//==================================================================
+		// Doc 93 P3: images an external harness supplies as files.  See the
+		// block above kProjectImageMaxFileBytes in AgentSession.h.
+		//==================================================================
+
+		namespace
+		{
+			//! 1..kReferenceNameMaxBytes of [A-Za-z0-9._-], starting with a
+			//! letter or digit: the name is echoed in results and errors.
+			bool IsValidReferenceName_( const std::string& n )
+			{
+				if( n.empty() || n.size() > AgentSession::kReferenceNameMaxBytes ) return false;
+				for( std::size_t i = 0; i < n.size(); ++i ) {
+					const char c = n[i];
+					const bool alnum = ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ) || ( c >= '0' && c <= '9' );
+					if( !alnum && ( i == 0 || ( c != '.' && c != '_' && c != '-' ) ) ) return false;
+				}
+				return true;
+			}
+		}
+
+		bool AgentSession::LoadProjectImage_( const std::string& path, unsigned int keptMaxEdge, AgentProjectImage& out ) const
+		{
+			out = AgentProjectImage();
+			if( !mOutputPathArmed ) {
+				out.reason  = "unavailable";
+				out.message = "image files are available only to an external MCP session with a project root";
+				return false;
+			}
+			if( mOutputPathContext.root.empty() ) {
+				out.reason  = "no_project_root";
+				out.message = "this scene has no project root (an untitled scene), so there is no folder images may be read "
+				              "from: save the scene first (File > Save As in RISE), then put the image beside it";
+				return false;
+			}
+			std::string file;
+			{
+				std::string error;
+				const std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( mRootPin, error );
+				if( !jail ) { out.reason = "unreadable"; out.message = error; return false; }
+				const JailReadStatus st = jail->ReadFileBytes( path, kProjectImageMaxFileBytes, file, error );
+				if( st != JailReadStatus::Ok ) {
+					out.reason  = JailReadStatusName( st );
+					out.message = error + " (project root: " + jail->CanonicalRoot() + ")";
+					return false;
+				}
+			}
+
+			// Type by content, dimensions, and the WORK the decode will do, all
+			// from the file's structure; what comes back is what the decoder gets.
+			ImageFileLimits limits;
+			limits.minEdge   = kProjectImageMinEdge;
+			limits.maxPixels = kProjectImageMaxPixels;
+			limits.maxAspect = keptMaxEdge / kProjectImageMinEdge;   // so the reduced copy keeps kProjectImageMinEdge too
+			ImageFileCheck check = CheckImageFile( file, limits );
+			std::string().swap( file );
+			if( !check.ok ) {
+				out.reason  = check.reason;
+				out.message = check.message;
+				return false;
+			}
+			out.mimeType = check.isPng ? "image/png" : "image/jpeg";
+
+			// The decoder ImagineScene uses.  Its messages speak of a provider,
+			// so only the fact of the failure is reported.
+			std::string ignored;
+			if( !DecodeGeneratedImageToRgb8_( check.bytes, out.mimeType, out.rgb, out.width, out.height, ignored ) ||
+			    out.width != check.width || out.height != check.height ) {
+				out.rgb.clear();
+				out.reason  = "decode_failed";
+				out.message = "the " + std::to_string( check.width ) + "x" + std::to_string( check.height ) +
+				              ( check.isPng ? " PNG" : " JPEG" ) + " did not decode (damaged, or a variant this build does not read)";
+				return false;
+			}
+			return true;
+		}
+
+		AgentSession::AgentSetReferenceImageResult AgentSession::SetReferenceImageFromFile(
+			const std::string& name, const std::string& path )
+		{
+			AgentSetReferenceImageResult out;
+			out.name = name;
+			auto listNames = [&]() {
+				for( const AgentReferenceImage& r : mReferenceImages ) out.references.push_back( r.name );
+			};
+			if( !IsValidReferenceName_( name ) ) {
+				out.name.clear();
+				out.reason  = "bad_name";
+				out.message = "a reference name is 1 to " + std::to_string( kReferenceNameMaxBytes ) +
+				              " characters of letters, digits, `.`, `_` and `-`, starting with a letter or digit";
+				listNames();
+				return out;
+			}
+			std::size_t slot = 0;
+			while( slot < mReferenceImages.size() && mReferenceImages[slot].name != name ) ++slot;
+			const bool replacing = slot < mReferenceImages.size();
+			if( !replacing && mReferenceImages.size() >= kReferenceImagesMax ) {
+				out.reason  = "too_many";
+				out.message = "this session already holds " + std::to_string( kReferenceImagesMax ) +
+				              " reference images, the most it keeps; replace one by its name, or drop one with remove:true";
+				listNames();
+				return out;
+			}
+
+			AgentProjectImage img;
+			if( !LoadProjectImage_( path, kFileReferenceMaxEdge, img ) ) {
+				out.reason  = img.reason;
+				out.message = "set_reference_image: " + img.message +
+				              ( replacing ? ". The image registered earlier under this name still stands." : "." );
+				listNames();
+				return out;
+			}
+			unsigned int w = 0, h = 0;
+			FrameDimsAtMaxEdge_( img.width, img.height, kFileReferenceMaxEdge, w, h );
+			std::vector<unsigned char> scaled;
+			std::vector<unsigned char> png;
+			if( BoxDownscaleRgb8_( img.rgb, img.width, img.height, w, h, scaled ) ) png = EncodeRgb8Png_( scaled, w, h );
+			if( png.empty() ) {
+				out.reason  = "encode_failed";
+				out.message = "set_reference_image: the image decoded but could not be re-encoded. Nothing changed.";
+				listNames();
+				return out;
+			}
+
+			AgentReferenceImage entry;
+			entry.name = name;
+			entry.pngBytes.assign( png.begin(), png.end() );
+			if( replacing ) mReferenceImages[slot] = std::move( entry );
+			else            mReferenceImages.push_back( std::move( entry ) );
+
+			out.ok           = true;
+			out.status       = replacing ? "replaced" : "registered";
+			out.sourceWidth  = img.width;
+			out.sourceHeight = img.height;
+			out.width        = w;
+			out.height       = h;
+			listNames();
+			const std::string kept = std::to_string( w ) + "x" + std::to_string( h );
+			out.message = "reference `" + name + "` " + out.status + " at " + kept +
+				( w != img.width || h != img.height
+					? " (reduced from " + std::to_string( img.width ) + "x" + std::to_string( img.height ) + ")"
+					: std::string() ) +
+				". compare_to_reference{reference:\"" + name + "\"} renders the scene at that size, so give the film "
+				"the same aspect ratio. It is kept for this session only; the document is unchanged.";
+			return out;
+		}
+
+		AgentSession::AgentSetReferenceImageResult AgentSession::RemoveReferenceImage( const std::string& name )
+		{
+			AgentSetReferenceImageResult out;
+			const bool valid = IsValidReferenceName_( name );
+			if( valid ) out.name = name;
+			for( std::size_t i = 0; valid && i < mReferenceImages.size(); ++i ) {
+				if( mReferenceImages[i].name != name ) continue;
+				mReferenceImages.erase( mReferenceImages.begin() + static_cast<std::ptrdiff_t>( i ) );
+				out.ok      = true;
+				out.status  = "removed";
+				out.message = "reference `" + name + "` removed";
+				break;
+			}
+			if( !out.ok ) {
+				out.reason  = "unknown_name";
+				out.message = "no reference image is registered under that name; `references` lists the registered ones";
+			}
+			for( const AgentReferenceImage& r : mReferenceImages ) out.references.push_back( r.name );
+			return out;
+		}
+
+		AgentSession::AgentImagineResult AgentSession::ImagineSceneFromFile( const std::string& description,
+		                                                                     const std::string& imagePath )
+		{
+			AgentImagineResult out;
+			out.description = description;
+			const std::string unchanged = std::string( " This session's scene target is unchanged" ) +
+				( mSceneTarget ? " (the one set earlier still stands)." : " (there is none)." );
+			if( description.empty() || description.size() > kImagineDescriptionMaxBytes ) {
+				out.reason  = "bad_description";
+				out.message = "imagine_scene: `description` must be 1 to " +
+				              std::to_string( kImagineDescriptionMaxBytes ) + " bytes of text." + unchanged;
+				return out;
+			}
+			if( imagePath.empty() ) {
+				out.needsImage = true;
+				out.reason     = "needs_image";
+				out.message =
+					"imagine_scene: RISE does not generate images for an external session; you supply the picture. Make one "
+					"image of your description with your own image tool (a simple, flat-shaded 3D-render look is easiest to "
+					"build towards), save it as PNG or JPEG under the project root" +
+					( mOutputPathContext.root.empty() ? std::string() : " (" + mOutputPathContext.root + ")" ) +
+					", and call imagine_scene again with the same description and imagePath set to it. If you cannot make "
+					"images, carry on without a target: nothing is blocked by its absence." + unchanged;
+				return out;
+			}
+			AgentProjectImage img;
+			if( !LoadProjectImage_( imagePath, kSceneTargetMaxEdge, img ) ) {
+				out.reason  = img.reason;
+				out.message = "imagine_scene: " + img.message + "." + unchanged;
+				return out;
+			}
+			if( !StoreSceneTarget_( description, img.rgb, img.width, img.height, std::string(), std::string(),
+			                        img.mimeType, out ) ) {
+				out.reason  = "encode_failed";
+				out.message = "imagine_scene: the image decoded but could not be re-encoded." + unchanged;
+				return out;
+			}
+			out.ok = true;
+			out.message = "scene target set from your image file, kept at " + std::to_string( out.width ) + "x" +
+				std::to_string( out.height ) + " and returned with this call. From now on every full-frame production "
+				"render (not draft, not a mode: render, not an isolate or zoom render) reports `sceneTarget`, and any such "
+				"render you ask an image of shows this target ABOVE your render in one picture, at the same render size you "
+				"would have got anyway. There is no score and nothing is gated: look at the two and decide for yourself "
+				"what to change. Calling imagine_scene again replaces this target.";
 			if( out.replacedPreviousTarget )
-				out.message += " This replaced the scene target imagined earlier in this session.";
+				out.message += " This replaced the scene target set earlier in this session.";
 			return out;
 		}
 

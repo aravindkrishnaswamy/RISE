@@ -167,7 +167,7 @@ namespace RISE
 				       method == "scene_inventory" ||
 				       // compare_to_reference is a PURE READ -- it renders
 				       // (never mutates the retained Document, exactly like
-				       // render itself) and grades against a HOST-registered
+				       // render itself) and grades against a registered
 				       // reference image; available under every autonomy
 				       // posture, including Read.
 				       method == "compare_to_reference" ||
@@ -209,6 +209,18 @@ namespace RISE
 				       // unblock the autonomy layer refuses would be an
 				       // un-unlockable session.
 				       method == "imagine_scene" ||
+				       // Doc 93 P3: set_reference_image names a picture for this
+				       // session's own compare_to_reference.  Session state only --
+				       // no chunk, no head bump, no undo step, and it WRITES
+				       // nothing (it reads one image through the project-root
+				       // jail) -- so it passes the set_render_anchor test, and a
+				       // read-only session that may render and compare may also say
+				       // what to compare against.  AgentMcpAdapter still reports
+				       // readOnlyHint:false (doc 92 F15), and the HTTP limiter
+				       // counts it, with imagine_scene: loading a file can take
+				       // about a second (ImageFileCheck.h bounds it), and that
+				       // server serves one call at a time.
+				       method == "set_reference_image" ||
 				       // Doc 90 slice R1 (2026-08-22): set_render_anchor
 				       // re-points a per-session BOOKMARK (which completed
 				       // render the next render is shown beside) and touches
@@ -4377,7 +4389,22 @@ namespace RISE
 							"Invalid params: 'description' (non-empty string) is required -- your own "
 							"words for what the finished scene should look like" );
 					}
-					const AgentSession::AgentImagineResult ir = s->ImagineScene( descVal->asString() );
+					// Doc 93 P3: an ARMED (external MCP) session never reaches a
+					// provider -- its picture comes from a file the harness made.
+					// Every other session takes the path it always took, and
+					// ignores `imagePath` as it ignores any unknown parameter.
+					const bool fromFile = s->OutputPathContainmentArmed();
+					std::string imagePath;
+					if( fromFile ) {
+						if( const JsonValue* ip = params.find( "imagePath" ) ) {
+							if( ip->isString() ) imagePath = ip->asString();
+							else if( !ip->isNull() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'imagePath' must be a string" );
+						}
+					}
+					const AgentSession::AgentImagineResult ir = fromFile
+						? s->ImagineSceneFromFile( descVal->asString(), imagePath )
+						: s->ImagineScene( descVal->asString() );
 					JsonValue result = JsonValue::MakeObject();
 					result.set( "ok",      JsonValue::MakeBool( ir.ok ) );
 					// `imagined` is the same bool under the name a reader of
@@ -4396,6 +4423,10 @@ namespace RISE
 						result.set( "capabilityAvailable", JsonValue::MakeBool( false ) );
 					if( ir.requirementDisarmed )
 						result.set( "requirementDisarmed", JsonValue::MakeBool( true ) );
+					if( ir.needsImage )
+						result.set( "needsImage", JsonValue::MakeBool( true ) );
+					if( !ir.reason.empty() )
+						result.set( "reason", JsonValue::MakeString( ir.reason ) );
 					if( ir.ok ) {
 						result.set( "width",  JsonValue::MakeNumber( static_cast<double>( ir.width ) ) );
 						result.set( "height", JsonValue::MakeNumber( static_cast<double>( ir.height ) ) );
@@ -4407,6 +4438,60 @@ namespace RISE
 						}
 					}
 					result.set( "message", JsonValue::MakeString( ir.message ) );
+					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// set_reference_image {name, path | remove:true}
+				//   -> {ok, status, reason?, name?, width?, height?,
+				//       sourceWidth?, sourceHeight?, references:[names], message}
+				//   Doc 93 P3.  READ-SAFE session state (see IsReadSafeVerb): the
+				//   named picture compare_to_reference grades against, read from a
+				//   PNG/JPEG under the project root.  A wrongly SHAPED call is a
+				//   -32602; everything else (a refused path, a bad image, a full
+				//   set, an unknown name) is ok:false with a category, and
+				//   changes nothing.  Only an armed external MCP session has a
+				//   root to read from (AgentSession::LoadProjectImage_).
+				//--------------------------------------------------------------
+				if( m == "set_reference_image" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					const JsonValue* nameVal = params.find( "name" );
+					if( !nameVal || !nameVal->isString() )
+						return MakeError( idValue, kInvalidParams, "Invalid params: 'name' (string) is required" );
+					bool remove = false;
+					if( const JsonValue* rv = params.find( "remove" ) ) {
+						if( rv->isBool() ) remove = rv->asBool();
+						else if( !rv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'remove' must be a boolean" );
+					}
+					std::string path;
+					bool hasPath = false;
+					if( const JsonValue* pv = params.find( "path" ) ) {
+						if( pv->isString() ) { path = pv->asString(); hasPath = true; }
+						else if( !pv->isNull() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' must be a string" );
+					}
+					if( hasPath == remove )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: pass exactly one of 'path' (register or replace) and 'remove':true" );
+					const AgentSession::AgentSetReferenceImageResult rr = remove
+						? s->RemoveReferenceImage( nameVal->asString() )
+						: s->SetReferenceImageFromFile( nameVal->asString(), path );
+					JsonValue result = JsonValue::MakeObject();
+					result.set( "ok", JsonValue::MakeBool( rr.ok ) );
+					if( !rr.status.empty() ) result.set( "status", JsonValue::MakeString( rr.status ) );
+					if( !rr.reason.empty() ) result.set( "reason", JsonValue::MakeString( rr.reason ) );
+					if( !rr.name.empty() )   result.set( "name",   JsonValue::MakeString( rr.name ) );
+					if( rr.width != 0 ) {
+						result.set( "width",        JsonValue::MakeNumber( static_cast<double>( rr.width ) ) );
+						result.set( "height",       JsonValue::MakeNumber( static_cast<double>( rr.height ) ) );
+						result.set( "sourceWidth",  JsonValue::MakeNumber( static_cast<double>( rr.sourceWidth ) ) );
+						result.set( "sourceHeight", JsonValue::MakeNumber( static_cast<double>( rr.sourceHeight ) ) );
+					}
+					JsonValue refs = JsonValue::MakeArray();
+					for( const std::string& n : rr.references ) refs.push_back( JsonValue::MakeString( n ) );
+					result.set( "references", refs );
+					result.set( "message", JsonValue::MakeString( rr.message ) );
 					return MakeSuccess( idValue, result );
 				}
 
@@ -6723,6 +6808,7 @@ namespace RISE
 						req.height = height;
 						req.samples = samples;
 						req.projectRoot = s->ProjectRoot();
+						req.projectRootPin = s->ProjectRootPin();
 						req.requester = requester;
 						if( req.projectRoot.empty() )
 							return refuse( "render jobs need a saved scene with a project root (an untitled scene has none): save it first" );
@@ -7352,8 +7438,9 @@ namespace RISE
 				//    split?:{ok,objectRmse,backgroundRmse,objectPixelFraction,note}}
 				//   The reconstruction feedback instrument: see AgentRpc.h's
 				//   file-header doc for the full contract.  `reference`
-				//   (REQUIRED, non-empty string) names a HOST-registered
-				//   image (AgentSession::SetReferenceImages) -- an unknown
+				//   (REQUIRED, non-empty string) names a registered image
+				//   (by the host, AgentSession::SetReferenceImages, or by an
+				//   external session's set_reference_image) -- an unknown
 				//   name is a clean -32602 naming every registered
 				//   reference (AgentSession::AgentCompareToReferenceResult::
 				//   badReference distinguishes this from every other
@@ -7387,6 +7474,12 @@ namespace RISE
 				//--------------------------------------------------------------
 				if( m == "compare_to_reference" ) {
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					// Doc 93 P3: the external classes list this verb always, so
+					// with nothing to compare against it says what to do first.
+					if( s->OutputPathContainmentArmed() && !s->HasReferenceImages() )
+						return MakeError( idValue, kInvalidParams,
+							"no reference image is registered in this session: save the picture as PNG or JPEG under the "
+							"project root, call set_reference_image{name, path}, then compare_to_reference{reference: name}" );
 
 					const JsonValue* refVal = params.find( "reference" );
 					if( !refVal || !refVal->isString() || refVal->asString().empty() ) {
