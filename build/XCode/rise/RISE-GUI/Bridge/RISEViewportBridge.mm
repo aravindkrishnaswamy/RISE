@@ -3622,6 +3622,14 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     return st;
 }
 
+- (BOOL)pollPlayheadShown:(double)shown time:(double *)time harnessPlays:(BOOL *)harnessPlays {
+    if (!_controller) return NO;
+    const SceneEditController::PlayheadPoll poll = _controller->PollPlayhead(shown);
+    if (time) *time = poll.moved ? poll.time : shown;
+    if (harnessPlays) *harnessPlays = poll.harnessPlays ? YES : NO;
+    return poll.moved ? YES : NO;
+}
+
 - (BOOL)harnessDrivesPlayback {
     return _controller && _controller->HarnessDrivesPlayback() ? YES : NO;
 }

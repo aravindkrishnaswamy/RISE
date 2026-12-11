@@ -2089,18 +2089,21 @@ final class RenderViewModel: ObservableObject {
         pollPlaybackStatus()
     }
 
-    /// Doc 93 P5: what a harness under Full control does to playback shows on
-    /// the transport: its live run turns the button to Stop, and the playhead
-    /// follows its seeks.  Reads only: pressing the button, not this, is what
-    /// makes the run the user's.
-    private func adoptHarnessPlayback(_ vb: RISEViewportBridge) {
+    /// Doc 93 P5: what happens to the playhead without the window's doing -- a
+    /// harness under Full control plays or seeks, an edit moves the timeline's
+    /// end -- shows on the transport.  The library decides (PollPlayhead); this
+    /// only displays, so nothing here is a user action or an undo step.
+    private func pollPlayhead(_ vb: RISEViewportBridge) {
         guard !isPreviewPlaying, !manualTimelineScrubActive else { return }
-        if vb.harnessDrivesPlayback, vb.playbackStatus()?.playing == true {
+        var time: Double = 0
+        var harnessPlays: ObjCBool = false
+        if vb.pollPlayhead(shown: sceneTime, time: &time, harnessPlays: &harnessPlays) {
+            adoptDisplayedSceneTime(time)
+        }
+        if harnessPlays.boolValue {
             isPreviewPlaying = true
             startPlaybackPoll()
             simulations.refresh()   // its row, with Stop live
-        } else if vb.playbackStatus()?.playing != true {
-            adoptDisplayedSceneTime(vb.lastSceneTime())
         }
     }
 
@@ -2169,7 +2172,7 @@ final class RenderViewModel: ObservableObject {
     /// performed synchronously between Begin and End, before SwiftUI later
     /// observes the published binding change.
     func jumpTimelineSceneTime(to time: Double, using vb: RISEViewportBridge) {
-        reconcileSceneTime(to: time, using: vb, force: true)
+        reconcileSceneTime(to: time, using: vb)
     }
 
     /// Consume a scene-time write that `reconcileSceneTime` already applied
@@ -2181,13 +2184,11 @@ final class RenderViewModel: ObservableObject {
         return applied == time
     }
 
-    /// Park an out-of-range playhead through the same native composite used
-    /// by an explicit timeline jump.  Failed admission leaves both the UI
-    /// value and marker untouched so the next 2 Hz poll retries safely.
-    private func reconcileSceneTime(to time: Double, using vb: RISEViewportBridge,
-                                    force: Bool = false) {
-        guard !manualTimelineScrubActive, (force || sceneTime != time),
-              vb.scrubTimeBegin() else { return }
+    /// The user's jump, through the same native composite a drag uses (one
+    /// undo step).  Failed admission leaves the UI value and marker untouched.
+    /// An edited timeline's clamp is not this: see pollPlayhead.
+    private func reconcileSceneTime(to time: Double, using vb: RISEViewportBridge) {
+        guard !manualTimelineScrubActive, vb.scrubTimeBegin() else { return }
         let applied = vb.scrubTime(time)
         _ = vb.scrubTimeEnd()
         guard applied else { return }
@@ -2252,8 +2253,6 @@ final class RenderViewModel: ObservableObject {
         // change counter says when to re-read jobs and install new frames.
         simulations.bakeCounterObserved(RISEViewportBridge.simulationBakeChangeCounter())
 
-        adoptHarnessPlayback(vb)
-
         let liveAnimationPresence = vb.animationPresence
         if liveAnimationPresence >= 0 {
             let liveHasAnimation = liveAnimationPresence != 0
@@ -2278,16 +2277,13 @@ final class RenderViewModel: ObservableObject {
                     // about to disappear, so it explicitly finalizes first.
                     if !optionsChanged || !manualTimelineScrubActive {
                         // A harness's live run brings its own range with it: its
-                        // clock already plays that one, and stopping it (or a
-                        // scrub, below) here would hand the run to the user
-                        // unasked (doc 93 P5).
-                        let harnessDrives = vb.harnessDrivesPlayback
-                        if optionsChanged && !harnessDrives { stopPreviewPlay() }
+                        // clock already plays that one, and stopping it here
+                        // would hand the run to the user unasked (doc 93 P5).
+                        if optionsChanged && !vb.harnessDrivesPlayback { stopPreviewPlay() }
                         if animationTimeStart != liveStart { animationTimeStart = liveStart }
                         if animationTimeEnd != liveEnd { animationTimeEnd = liveEnd }
                         if animationNumFrames != liveFrames { animationNumFrames = liveFrames }
-                        let clampedTime = min(max(sceneTime, liveStart), liveEnd)
-                        if !harnessDrives { reconcileSceneTime(to: clampedTime, using: vb) }
+                        pollPlayhead(vb)
                     }
                 }
             } else {
