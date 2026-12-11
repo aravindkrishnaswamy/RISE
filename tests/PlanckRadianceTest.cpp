@@ -9,6 +9,20 @@
 #include <cmath>
 #include <algorithm>
 #include "../src/Library/Painters/BlackBodyPainter.h"
+#include "../src/Library/Painters/UVTransformPainter.h"
+#include "../src/Library/Painters/CheckerPainter.h"
+#include "../src/Library/Painters/UniformScalarPainter.h"
+#include "../src/Library/Scene.h"
+#include "../src/Library/Materials/HeterogeneousMedium.h"
+#include "../src/Library/Rendering/RadianceMap.h"
+#include "../src/Library/Managers/ObjectManager.h"
+#include "../src/Library/Objects/Object.h"
+#include "../src/Library/Objects/CSGObject.h"
+#include "../src/Library/Geometry/SphereGeometry.h"
+#include "../src/Library/Materials/LambertianMaterial.h"
+#include "../src/Library/Materials/LambertianLuminaireMaterial.h"
+#include "../src/Library/Materials/MixMaterial.h"
+#include "../src/Library/Painters/UniformColorPainter.h"
 #include "../src/Library/Interfaces/IScalarPainter.h"
 #include "../src/Library/Utilities/Reference.h"
 #include <cstdint>
@@ -284,10 +298,15 @@ static void TestV2BlackBody() {
  std::uint64_t bits=UINT64_C(0x7ff8000000000000); std::memcpy(&field->value,&bits,sizeof(bits));
  Check(nm->GetColorNM(ri,500)==0 && nm->GetColor(ri)[0]==0 && nm->GetRadianceColor(ri)[0]==0 && nm->GetSpectrum(ri).ValueAtNM(500)==0,
   "V2 NaN temperature becomes zero across all accessors");
+ bits=UINT64_C(0x7ff0000000000000);std::memcpy(&field->value,&bits,sizeof(bits));
+ Check(nm->GetColorNM(ri,500)==0 && nm->GetRadianceNM(ri,500)==0 && nm->GetColor(ri)[0]==0 && nm->GetRadianceColor(ri)[0]==0 && nm->GetSpectrum(ri).ValueAtNM(500)==0,
+  "V2 infinite temperature becomes zero across all accessors");
  field->value=500;
  Check(nm->GetColorNM(ri,500)>0,"V2 cutoff endpoint remains active");
  nm->release();metre->release();
  BlackBodyPainter* lut=new BlackBodyPainter(1200,380,780,40,false,1,field,true,0);
+ field->value=49.99;
+ Check(lut->GetColorNM(ri,100000)==0 && lut->GetSpectrum(ri).ValueAtNM(500)==0 && lut->GetRadianceColor(ri)[0]==0,"V2 50 K guard is independent of authored cutoff");
  double worst=0;
  for(unsigned i=0;i<350;++i) {
   const Scalar t=50*std::pow(400.0,(i+.37)/350); field->value=t;
@@ -303,8 +322,68 @@ static void TestV2BlackBody() {
  lut->release();field->release();
 }
 
+class UnknownPhysicalPainter : public Implementation::UniformColorPainter {
+public:
+ UnknownPhysicalPainter():UniformColorPainter(RISEPel(1)) {}
+ bool IsSpectrallyDefined() const override {return true;}
+};
+static void TestEmissionUnitPolicy() {
+ using namespace Implementation;
+ auto* perMeter=new BlackBodyPainter(1200,380,780,40,false,1);
+ auto* perNM=new BlackBodyPainter(1200,380,780,40,false,1,nullptr,true,500);
+ auto* normalized=new BlackBodyPainter(1200,380,780,40,true,1,nullptr,false,500);
+ auto* checker=new CheckerPainter(1,*perNM,*perMeter);
+ auto* wrapped=new UVTransformPainter(*checker,.1,.2,.3,2,2);
+ std::string error;
+ auto* unknown=new UnknownPhysicalPainter;
+ Check(!BlackBodyPainter::ValidateEmissionPainter(*unknown,true,false,-1,error),"unclassified physical painter fails closed during mixed units validation");
+ unknown->release();
+ Check(!BlackBodyPainter::ValidateEmissionPainter(*perMeter,true,false,-1,error),"mixed thermal medium refuses legacy per-meter blackbody");
+ Check(!BlackBodyPainter::ValidateEmissionPainter(*wrapped,true,false,-1,error),"mixed thermal medium refuses nested per-meter blackbody");
+ Check(BlackBodyPainter::ValidateEmissionPainter(*wrapped,true,true,-1,error),"explicit preview override permits per-meter emission");
+ Check(BlackBodyPainter::ValidateEmissionPainter(*perNM,true,false,500,error),"per-nm matching-cutoff blackbody accepted");
+ Check(!BlackBodyPainter::ValidateEmissionPainter(*perNM,false,false,501,error),"particle light cutoff mismatch refused");
+ Check(BlackBodyPainter::ValidateEmissionPainter(*normalized,true,false,500,error),"normalized per-meter blackbody has no unit mismatch");
+ auto* scene=new Scene;
+ auto* carbon=new UniformScalarPainter(.001);
+ auto* temperature=new UniformScalarPainter(1200);
+ IPhaseFunction* phase=nullptr;RISE_API_CreateIsotropicPhaseFunction(&phase);
+ auto* medium=new MultichannelHeterogeneousMedium(*carbon,*temperature,2,2,2,
+  Point3(0,0,0),Point3(1,1,1),1,.26,1800,.1,.5,8.7,1.2,.6,.6,*phase);
+ Check(medium->IsValid(),"mixed units thermal fixture valid");
+ scene->SetGlobalMedium(medium);
+ auto* environment=new RadianceMap(*wrapped,1);
+ scene->SetGlobalRadianceMap(environment);
+ Check(!BlackBodyPainter::ValidateSceneEmission(*scene,false,error),"mixed units scene traverses thermal medium and nested environment painter");
+ Check(BlackBodyPainter::ValidateSceneEmission(*scene,true,error),"mixed units scene permits explicit preview override");
+ auto* legacyScene=new Scene;legacyScene->SetGlobalRadianceMap(environment);
+ Check(BlackBodyPainter::ValidateSceneEmission(*legacyScene,false,error),"legacy per-meter scene remains accepted without thermal medium");
+ legacyScene->release();
+ auto* objectScene=new Scene;objectScene->SetGlobalMedium(medium);
+ auto* objects=new ObjectManager(false,false,4,8);objectScene->SetObjectManager(objects);
+ auto* geometry=new SphereGeometry(1);auto* object=new Object(geometry);
+ auto* base=new LambertianMaterial(*perNM);
+ auto* luminaire=new LambertianLuminaireMaterial(*wrapped,1,*base);
+ const IMaterial* children[]={luminaire};const IScalarPainter* weights[]={temperature};
+ auto* mix=new MixMaterial(children,weights,nullptr,1,nullptr);
+ object->AssignMaterial(*mix);object->FinalizeTransformations();objects->AddItem(object,"mixed_emitter");
+ Check(!BlackBodyPainter::ValidateSceneEmission(*objectScene,false,error),"mixed units validation traverses effective mix-material emission");
+ object->SetWorldVisible(false);
+ Check(BlackBodyPainter::ValidateSceneEmission(*objectScene,false,error),"hidden emitter is inactive in mixed units validation");
+ object->SetWorldVisible(true);
+ auto* other=new Object(geometry);other->AssignMaterial(*base);other->FinalizeTransformations();objects->AddItem(other,"other");
+ auto* csg=new CSGObject(CsgOpFromChar('u'));Check(csg->AssignObjects(object,other),"mixed units CSG fixture binds");objects->AddItem(csg,"union");
+ Check(!BlackBodyPainter::ValidateSceneEmission(*objectScene,false,error),"mixed units validation traverses inherited CSG operand emission");
+ csg->AssignMaterial(*base);
+ Check(BlackBodyPainter::ValidateSceneEmission(*objectScene,false,error),"CSG material override removes inactive operand emitter");
+ csg->release();other->release();object->release();geometry->release();mix->release();luminaire->release();base->release();objects->release();objectScene->release();
+ environment->release();medium->release();phase->release();carbon->release();temperature->release();scene->release();
+ wrapped->release();checker->release();perMeter->release();perNM->release();normalized->release();
+}
+
 int main()
 {
+ TestEmissionUnitPolicy();
 	TestV2BlackBody();
 	std::cout << std::setprecision( std::numeric_limits<Scalar>::max_digits10 );
 	TestPinnedPointAnchor();

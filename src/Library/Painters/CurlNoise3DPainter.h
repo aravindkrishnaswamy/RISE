@@ -44,6 +44,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			CurlNoise3DPainter(
 				const Scalar dPersistence,
 				const unsigned int nOctaves,

@@ -19,6 +19,9 @@
 #include "../Interfaces/IPainter.h"
 #include "../Interfaces/IScalarPainter.h"
 #include "Painter.h"
+#include <string>
+
+namespace RISE { class IScene; }
 
 namespace RISE
 {
@@ -92,6 +95,10 @@ namespace RISE
 
 			BlackBodyPainter( Scalar temp, Scalar lambda_begin, Scalar lambda_end, unsigned int num_freq,
 				bool normalize, Scalar scale, const IScalarPainter* temperaturePainter, bool perNanometer, Scalar cutoffKelvin );
+            // Render preflight; no changes to the public painter vtable.
+            static bool ValidateEmissionPainter(const IPainter&, bool mixedThermalMedium,
+                bool allowPerMeter, Scalar requiredCutoff, std::string& error);
+            static bool ValidateSceneEmission(const IScene&, bool allowPerMeter, std::string& error);
 			bool IsVersion2() const { return version2; }
 			bool UsesPerNanometer() const { return version2 && perNanometer; }
 			Scalar CutoffKelvin() const { return cutoffKelvin; }

@@ -76,6 +76,7 @@ namespace RISE
 			const std::filesystem::path& BindingRoot() const { return m_bindingRoot; }
 			const std::string& SimulationName() const { return m_simulationName; }
 			const Simulation::PointsSourceOptions& SourceOptions() const { return m_options.source; }
+            Scalar AreaLightMinimumTemperatureK() const { return m_options.areaLightMinTemperatureK; }
 			void SetSampleClock( const Animator* clock );
 
 			// ITimeVaryingAssetProvider

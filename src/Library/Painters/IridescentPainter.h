@@ -36,6 +36,8 @@ namespace RISE
 			virtual ~IridescentPainter( );
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			IridescentPainter( const IPainter& a_, const IPainter& b_, const Scalar bias_ );
 
 			RISEPel							GetColor( const RayIntersectionGeometric& ri  ) const;

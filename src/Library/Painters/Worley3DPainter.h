@@ -49,6 +49,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			Worley3DPainter(
 				const Scalar dJitter,
 				const WorleyDistanceMetric eMetric,

@@ -90,6 +90,7 @@ namespace RISE
 		class MappingPainter : public Painter
 		{
 		public:
+            const IPainter& GetEmissionSource() const { return source; }
 			enum Projection
 			{
 				Proj_UV        = 0,

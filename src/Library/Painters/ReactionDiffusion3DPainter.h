@@ -45,6 +45,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			ReactionDiffusion3DPainter(
 				const unsigned int nGridSize,
 				const Scalar dDa,

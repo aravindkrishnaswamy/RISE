@@ -49,6 +49,8 @@ namespace RISE
 		class ControlledSmoothness2DPainter : public Painter
 		{
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			enum SmoothnessMode
 			{
 				eHeaviside = 0,	///< C⁻¹: value step at r=radius

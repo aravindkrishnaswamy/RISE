@@ -71,6 +71,8 @@ namespace RISE
 			void GenerateWaves();
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			GerstnerWavePainter(
 				const IPainter&		a_,
 				const IPainter&		b_,

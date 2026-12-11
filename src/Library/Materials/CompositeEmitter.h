@@ -46,6 +46,8 @@ namespace RISE
 			virtual ~CompositeEmitter();
 
 		public:
+            const IEmitter& GetTopEmitter() const { return topEmitter; }
+            const IEmitter& GetBottomEmitter() const { return bottomEmitter; }
 			CompositeEmitter(
 				const IEmitter& top_,
 				const IEmitter& bottom_,
