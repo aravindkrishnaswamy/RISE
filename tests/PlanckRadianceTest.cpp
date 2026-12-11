@@ -30,6 +30,11 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <fstream>
+#include "TestTempDir.h"
+#include "../src/Library/Interfaces/IJobPriv.h"
+#include "../src/Library/Interfaces/IPainterManager.h"
+#include "../src/Library/Interfaces/IScalarPainterManager.h"
 
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
@@ -381,8 +386,54 @@ static void TestEmissionUnitPolicy() {
  wrapped->release();checker->release();perMeter->release();perNM->release();normalized->release();
 }
 
+static void TestV2JobAndParser() {
+ IJobPriv* job=nullptr;Check(RISE_CreateJobPriv(&job) && job,"V2 API test job created");
+ if(!job)return;
+ auto* temperature=new TemperatureField;temperature->value=1200;
+ job->GetScalarPainters()->AddItem(temperature,"temperature");
+ BlackBodyPainterV2Options options;options.temperaturePainter="temperature";options.cutoffKelvin=500;
+ Check(job->AddBlackBodyPainterV2("api_bb",options),"V2 public job method creates dynamic per-nm blackbody");
+ auto* apiPainter=job->GetPainters()->GetItem("api_bb");
+ auto ri=MakeDummyIntersection();const Scalar t=1200;
+ if(apiPainter)Check(IsRelativeClose(apiPainter->GetRadianceNM(ri,500),ReferenceExitance(&t,500),2e-13),"V2 public job units default to per_nm");
+ options.units="invalid";Check(!job->AddBlackBodyPainterV2("invalid_units",options),"V2 API rejects unknown units");
+ options.units="per_nm";options.cutoffKelvin=-1;Check(!job->AddBlackBodyPainterV2("invalid_cutoff",options),"V2 API rejects negative cutoff");
+ options.cutoffKelvin=500;options.temperaturePainter="missing";Check(!job->AddBlackBodyPainterV2("missing_temperature",options),"V2 API rejects unresolved scalar temperature");
+ temperature->release();job->release();
+ const auto root=std::filesystem::path(TestSupport::ScratchRunDir("rise_planck_v2_","parser"));
+ std::filesystem::create_directories(root);
+ unsigned serial=0;
+ const auto load=[&](const std::string& body) {
+  const auto path=root/(std::to_string(serial++)+".RISEscene");
+  {std::ofstream out(path);out<<"RISE ASCII SCENE 7\n\n"<<body;}
+  IJobPriv* parsed=nullptr;RISE_CreateJobPriv(&parsed);
+  if(parsed && !parsed->LoadAsciiSceneViaCst(path.string().c_str())) {parsed->release();parsed=nullptr;}
+  return parsed;
+ };
+ auto* legacy=load("blackbody_painter\n{\n name bb\n temperature 1200\n normalize FALSE\n}\n");
+ Check(legacy!=nullptr,"legacy blackbody parser still loads");
+ if(legacy) {
+  const auto* bb=dynamic_cast<const Implementation::BlackBodyPainter*>(legacy->GetPainters()->GetItem("bb"));
+  Check(bb && !bb->IsVersion2() && IsRelativeClose(bb->GetColorNM(ri,500),LegacyPainterExitancePerMetre(1200,500e-9),1e-12),"no authored V2 parameter retains legacy constants and per-meter units");
+  legacy->release();
+ }
+ const std::string prefix="scalar_painter\n{\n name temperature\n value 1200\n}\nblackbody_painter\n{\n name bb\n temperature_painter temperature\n normalize FALSE\n cutoff_kelvin 500\n";
+ auto* parsed=load(prefix+"}\n");
+ Check(parsed!=nullptr,"temperature_painter dispatches blackbody parser to V2");
+ if(parsed) {
+  const auto* bb=dynamic_cast<const Implementation::BlackBodyPainter*>(parsed->GetPainters()->GetItem("bb"));
+  Check(bb && bb->IsVersion2() && bb->UsesPerNanometer() && IsRelativeClose(bb->GetColorNM(ri,500),ReferenceExitance(&t,500),2e-13),"V2 parser default units match SI per-nm oracle");
+  parsed->release();
+ }
+ parsed=load(prefix+" units invalid\n}\n");Check(!parsed,"V2 parser rejects unknown units");safe_release(parsed);
+ parsed=load("blackbody_painter\n{\n name bb\n temperature 1200\n units per_nm\n normalize FALSE\n}\n");
+ Check(parsed!=nullptr,"units alone selects V2 without temperature painter");safe_release(parsed);
+ std::filesystem::remove_all(root);
+}
+
 int main()
 {
+ TestV2JobAndParser();
  TestEmissionUnitPolicy();
 	TestV2BlackBody();
 	std::cout << std::setprecision( std::numeric_limits<Scalar>::max_digits10 );

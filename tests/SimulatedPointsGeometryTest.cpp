@@ -981,6 +981,61 @@ void TestAreaLightTemperature(const fs::path& scratch) {
 }
 }
 
+namespace {
+void TestV2EmberRender(const fs::path& scratch) {
+ Fixture fx;fx.n=3;fx.count=1;fx.velocities=false;
+ auto frame=fx.Frame(0);
+ frame.positions={Bits(-.6),Bits(0),Bits(2.5),Bits(.6),Bits(0),Bits(2.5),Bits(0),Bits(1),Bits(2.5)};
+ frame.radii={Bits(.15),Bits(.2),Bits(.12)};
+ frame.attributes[0].values={Bits(1500),Bits(1800),Bits(300)};
+ const auto root=scratch/"render-embers";
+ Check(WriteCache(root,fx,98,1,"preview",{{0,frame}}),"V2 ember render cache");
+ const std::string common=
+  "RISE ASCII SCENE 7\nfilm\n{\n width 16\n height 16\n}\n"
+  "orthographic_camera\n{\n location 0 0 2\n lookat 0 0 0\n up 0 1 0\n viewport_scale 2 2\n exposure 0\n}\n"
+  "uniformcolor_painter\n{\n name white\n color .8 .8 .8\n}\n"
+  "lambertian_material\n{\n name receiver\n reflectance white\n}\n"
+  "clippedplane_geometry\n{\n name floor\n pta -2 -2 0\n ptb 2 -2 0\n ptc 2 2 0\n ptd -2 2 0\n}\n"
+  "standard_object\n{\n name floor\n geometry floor\n material receiver\n}\n"
+  "standard_shader\n{\n name global\n shaderop DefaultPathTracing\n}\n";
+ const std::string particles=
+  "vertex_color_painter\n{\n name temperatures\n fallback 0 0 0\n}\n"
+  "scalar_painter\n{\n name temperature\n painter temperatures\n channel R\n}\n"
+  "blackbody_painter\n{\n name heat\n temperature_painter temperature\n units per_nm\n normalize FALSE\n cutoff_kelvin 500\n}\n"
+  "lambertian_luminaire_material\n{\n name ember\n exitance heat\n scale 1\n material none\n}\n"
+  "simulated_points_geometry\n{\n name embers\n cache "+root.string()+
+  "\n color_attribute temperature\n allow_area_light TRUE\n area_light_min_temperature_k 500\n motion_blur FALSE\n}\n"
+  "standard_object\n{\n name embers\n geometry embers\n material ember\n scale 1.5 1 1\n}\n";
+ std::string spheres;
+ for(unsigned i=0;i<3;++i) {
+  spheres+=Fmt("blackbody_painter\n{\n name heat%u\n temperature %.17g\n units per_nm\n normalize FALSE\n cutoff_kelvin 500\n}\n",i,Value(frame.attributes[0].values[i]));
+  spheres+=Fmt("lambertian_luminaire_material\n{\n name ember%u\n exitance heat%u\n scale 1\n material none\n}\n",i,i);
+  spheres+=Fmt("sphere_geometry\n{\n name sphere%u\n radius %.17g\n}\n",i,Value(frame.radii[i]));
+  spheres+=Fmt("standard_object\n{\n name sphere%u\n geometry sphere%u\n material ember%u\n position %.17g %.17g %.17g\n scale 1.5 1 1\n}\n",i,i,i,1.5*Value(frame.positions[3*i]),Value(frame.positions[3*i+1]),Value(frame.positions[3*i+2]));
+ }
+ struct Mode { const char* name; const char* settings; };
+ const Mode modes[]={
+  {"PT Pel","pathtracing_pel_rasterizer\n{\n samples 512\n"},
+  {"BDPT Pel","bdpt_pel_rasterizer\n{\n max_eye_depth 3\n max_light_depth 3\n samples 512\n"},
+  {"VCM Pel","vcm_pel_rasterizer\n{\n max_eye_depth 3\n max_light_depth 3\n samples 512\n merge_radius 0\n vc_enabled TRUE\n vm_enabled FALSE\n"},
+  {"PT spectral","pathtracing_spectral_rasterizer\n{\n samples 512\n nmbegin 380\n nmend 780\n num_wavelengths 4\n spectral_samples 1\n hwss TRUE\n"},
+  {"BDPT spectral","bdpt_spectral_rasterizer\n{\n max_eye_depth 3\n max_light_depth 3\n samples 512\n nmbegin 380\n nmend 780\n num_wavelengths 4\n spectral_samples 1\n hwss TRUE\n"},
+  {"VCM spectral","vcm_spectral_rasterizer\n{\n max_eye_depth 3\n max_light_depth 3\n samples 512\n nmbegin 380\n nmend 780\n num_wavelengths 4\n spectral_samples 1\n hwss TRUE\n merge_radius 0\n vc_enabled TRUE\n vm_enabled FALSE\n"}
+ };
+ for(const auto& mode:modes) {
+  const std::string settings=std::string(mode.settings)+" oidn_denoise FALSE\n pixel_filter box\n}\n";
+  double actual=0,reference=0;g_render=0;
+  const bool rendered=Render(scratch,common+particles+settings,0,actual);
+  Check(rendered,std::string("V2 ember render completes: ")+mode.name);
+  if(!rendered)return;
+  g_render=0;const bool referenceRendered=Render(scratch,common+spheres+settings,0,reference);
+  std::printf("  V2 %s points %.9g explicit ellipsoids %.9g\n",mode.name,actual,reference);
+  Check(referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
+   std::string("V2 ember NEE/MIS matches explicit ellipsoids within 3%: ")+mode.name);
+ }
+}
+}
+
 int main( int argc, char** argv )
 {
 	std::setvbuf( stdout, nullptr, _IONBF, 0 );
@@ -998,6 +1053,7 @@ int main( int argc, char** argv )
 		Bench( scratch, extended );
 	} else {
 		TestAreaLightTemperature( scratch );
+        TestV2EmberRender( scratch );
 		TestStatic( scratch );
 		TestKeys( scratch );
 		TestRadiiAndColour( scratch );
