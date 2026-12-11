@@ -3863,9 +3863,17 @@ namespace RISE
 
 		std::string AgentMcpAdapter::HandleLine( const std::string& mcpRequestLine )
 		{
-			if( !mTrajectory ) return HandleLineImpl( mcpRequestLine );
+			// Doc 93 P2: a response is JSON, so it must be valid UTF-8, but scene text,
+			// chunk names and file names are raw bytes and reach it from every verb.
+			// Bytes >= 0x80 occur only inside its strings, so replacing the invalid ones
+			// cannot change its structure.  The in-app surface is left as it was.
+			const auto serve = [&]() {
+				const std::string line = HandleLineImpl( mcpRequestLine );
+				return mSessionClass == McpSessionClass::InProcess ? line : ReplaceInvalidUtf8( line );
+			};
+			if( !mTrajectory ) return serve();
 			const int64_t startMs = mTrajectory->NowMs();
-			const std::string response = HandleLineImpl( mcpRequestLine );
+			const std::string response = serve();
 			mTrajectory->Observe( mcpRequestLine, response, startMs );   // never throws
 			return response;
 		}

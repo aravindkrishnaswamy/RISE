@@ -11,7 +11,7 @@ The answer is exactly ONE camera chunk; a second one, a `film` or anything else 
 
 Object coverage is measured through the old and the new camera. A frame that covers fewer objects is reported, not undone. Once a camera edit has been applied there is no repair step. Populate and light first: this verb frames what the scene contains.
 
-Returns `{ok, action:"patched"|"replaced"|"inserted", paramsApplied, cameraKindBefore, cameraKindAfter, objectsBefore, coveredBefore, objectsAfter, coveredAfter, broughtIntoFrame, pushedOutOfFrame, rejected, patchResults, chunkResults, retryRan, retrySucceeded, completions, headVersion, message}`.
+Returns `{ok, action:"patched"|"replaced"|"inserted", paramsApplied, cameraKindBefore, cameraKindAfter, objectsBefore, coveredBefore, objectsAfter, coveredAfter, broughtIntoFrame, pushedOutOfFrame, rejected, patchResults, chunkResults, retryRan, retrySucceeded, completions, headVersion, documentMoved?, message}`.
 
 ## How to answer
 
@@ -23,15 +23,19 @@ Returns `{ok, action:"patched"|"replaced"|"inserted", paramsApplied, cameraKindB
 
 **The repair step is optional.** If any chunk was rejected, the response reports everything that landed AND carries `optional:true`, `step:"repair"` and a new ticket whose prompt quotes the rejections. Answer it the same way (send the corrected set whole; chunks that already landed are skipped), or ignore it and fix the scene with insert_chunks / propose_patch. There is one repair, not a loop.
 
+**If someone else edits the scene while your answer is being applied**, what you sent still lands, the result says `documentMoved:true`, and no repair is offered, because it could overwrite that edit. Re-read the document first. `headVersion` in a result is always safe as a `baseHeadVersion`: after such an edit, a call guarded by it answers `conflict`.
+
+**Long reports are shortened, never silently.** A reason several chunks share is written once (`same as rejected[0]`), and `<list>Omitted` counts the entries a list leaves out.
+
 ## Ticket rules
 
 - A ticket works once, for this verb, for the arguments it was issued with, and for the document it was issued against. Later calls send only `ticket` and `completion`.
-- Refusals are `{ok:false, refusal, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `completion_empty` and `completion_too_large` (256 KB; the ticket stays good), `busy` (the RISE window has an edit open; retry the same call).
+- Refusals are `{ok:false, refusal, retriable, message}` and change nothing: `head_moved` (the document was edited since; start again), `ticket_used`, `ticket_expired` (a session keeps its latest 4), `unknown_ticket` (tickets end with the session, with new_scene and when access is revoked), `wrong_verb`, `arguments_changed`, `completion_empty`, `completion_too_large` (256 KB), `too_many_chunks` (512), `invalid_utf8`, and `busy` (the message says why: an open edit, a running render, a closing scene; retry the same call when `retriable` is true). After `busy` and the four `completion` refusals the ticket is still good.
 - Do not edit the scene between asking and answering: any edit, yours or the user's, makes the ticket stale.
 
 ## Parameters
 
-- `notes` (string): OPTIONAL free text for the prompt (what the picture is of), up to 2000 characters.
+- `notes` (string): OPTIONAL free text for the prompt (what the picture is of), up to 8 KB; the prompt carries the first 2000 bytes.
 - `ticket` (string): from the previous response.
 - `completion` (string): the answer to that ticket's prompt, up to 256 KB.
 - `promptOffset` (number): read a later page of the ticket's prompt; pass back `next.promptOffset`.

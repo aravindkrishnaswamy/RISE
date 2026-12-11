@@ -207,6 +207,9 @@ namespace RISE
 		//! moved to ANOTHER directory (a Save-As, a reopen): relative output paths the veto judged against the
 		//! old directory would now resolve somewhere it never looked.
 		virtual bool PinnedIdentityDirectory( std::string& /*dir*/ ) const { return false; }
+		//! Doc 93 P2: true once this veto will refuse every further commit (a harness's access was revoked).
+		//! A long agent batch polls it to stop early instead of preparing edits that cannot land.
+		virtual bool CommitsEnded() const { return false; }
 	};
 	//! The canonical directory of a scene identity path ("" for an empty path): the parent directory, made
 	//! absolute and weakly canonical, without a trailing separator.  The one spelling a pin and a Job compare.

@@ -26,6 +26,13 @@
 //         veto, and a co-edit landing between the ticket check and the commit.
 //      7. Visibility and the in-app path: no completer still answers with the
 //         capability statement, and the hand-off names are not parameters.
+//      8. Review fix round: the document walks of a report use a locked copy
+//         (run this suite under ASan to see a live one freed); co-edits during
+//         an answer are never absorbed into a repair ticket or a headVersion;
+//         every response is bounded, says what it left out, starts with the
+//         ticket and is valid UTF-8; a rebuilt element reports its reused
+//         root; `busy` names its cause; answers are bounded and a revoke stops
+//         one part-way; the house bans hold; the guides match the schemas.
 //
 //////////////////////////////////////////////////////////////////////
 
@@ -38,6 +45,7 @@
 #include "../src/Library/Job.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -118,6 +126,7 @@ static JsonValue Rpc( AgentRpcDispatcher& d, const std::string& method, const Js
 
 //! One tools/call on an adapter: the parsed inner result (an object) -- or,
 //! for a protocol / tool error, {"error":<text>}.
+static std::string gLastLine;   //!< the last raw response line Tool() got
 static JsonValue Tool( AgentMcpAdapter& a, const std::string& tool, const JsonValue& args, std::size_t* lineBytes = nullptr )
 {
 	JsonValue p = JsonValue::MakeObject();
@@ -129,6 +138,7 @@ static JsonValue Tool( AgentMcpAdapter& a, const std::string& tool, const JsonVa
 	req.set( "method", JsonValue::MakeString( "tools/call" ) );
 	req.set( "params", p );
 	const std::string line = a.HandleLine( JsonSerialize( req ) );
+	gLastLine = line;
 	if( lineBytes ) *lineBytes = line.size();
 	JsonValue env, inner; std::string err;
 	JsonParse( line, env, err );
@@ -903,6 +913,550 @@ static void TestVisibilityAndInApp( const std::string& scenePath )
 	}
 }
 
+//////////////////////////////////////////////////////////////////////
+// 8. The review fix round
+//////////////////////////////////////////////////////////////////////
+
+static void CoEdit( SceneEditController* c, const char* target, const char* kind, const char* param, const std::string& value )
+{
+	for( int i = 0; i < 400; ++i ) {
+		const SceneEditController::AgentCommitResult r =
+			c->ApplyAgentParamEdit( String( target ), String( kind ), String( param ), String( value.c_str() ), nullptr );
+		if( r.applied || !r.retriable ) return;
+		std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+	}
+}
+
+static std::string Head( const JsonValue& r ) { return JsonSerialize( r.get( "headVersion" ) ); }
+
+//! 8.1 (P1): no walk of the retained Document outside the commit lock.
+static void TestReadsUseACopy( const std::string& scenePath )
+{
+	std::printf( "=== 8.1 document walks use a locked copy ===\n" );
+	{
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		const Asked a1 = Ask( h, "light_scene", Obj() );
+		const Asked a2 = Ask( h, "light_scene", Answer( a1.ticket, kSources ) );
+		int walks = 0;
+		TestController* c = ext.controller;
+		es->ForTest_SetAfterHeadCopy( [&walks, c]() {
+			// The commit that frees the Document the copy came from, in the middle
+			// of the walk.  Run under ASan this is a use-after-free on a raw pointer.
+			++walks;
+			CoEdit( c, "lamp", "omni_light", "power", std::to_string( 40 + walks ) );
+		} );
+		const JsonValue r = Tool( h, "light_scene", Answer( a2.ticket, kLightsGood ) );
+		es->ForTest_SetAfterHeadCopy( std::function<void()>() );
+		Check( r.get( "ok" ).asBool( false ) && walks >= 1, "8.1 light_scene records its solo measurements from a copy of the document (" +
+		       std::to_string( walks ) + " walk(s))" );
+		Check( es->LightSoloMeasurements().count( "window_light" ) == 1 && es->LightSoloMeasurements().count( "lamp" ) == 1,
+		       "8.1 ... and they are recorded although the document was replaced mid-walk" );
+		Check( r.get( "documentMoved" ).asBool( false ), "8.1 ... and the co-edit is reported" );
+	}
+	{
+		// The other raw walk the audit found: the camera-patch note, live once
+		// frame_scene has measured a baseline.
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		Tool( h, "frame_scene", Answer( Ask( h, "frame_scene", Obj() ).ticket, kFramingGood ) );
+		int walks = 0;
+		TestController* c = ext.controller;
+		es->ForTest_SetAfterHeadCopy( [&walks, c]() { ++walks; CoEdit( c, "lamp", "omni_light", "power", std::to_string( 40 + walks ) ); } );
+		const JsonValue r = Tool( h, "frame_scene", Answer( Ask( h, "frame_scene", Obj() ).ticket, kFramingGood ) );
+		es->ForTest_SetAfterHeadCopy( std::function<void()>() );
+		Check( r.get( "ok" ).asBool( false ) && walks >= 1, "8.1 a camera patch resolves its target on a copy too (" + std::to_string( walks ) + ")" );
+	}
+	// All five, with the window's thread committing throughout the answer.
+	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene" } )
+	{
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		const std::string v = verb;
+		Asked a = Ask( h, v, ArgsFor( v ) );
+		if( v == "light_scene" ) a = Ask( h, v, Answer( a.ticket, kSources ) );
+		std::atomic<bool> go( false ), stop( false );
+		std::atomic<int> edits( 0 );
+		TestController* c = ext.controller;
+		std::thread window( [&]() {
+			while( !stop.load() ) {
+				if( !go.load() ) { std::this_thread::sleep_for( std::chrono::microseconds( 200 ) ); continue; }
+				CoEdit( c, "lamp", "omni_light", "power", std::to_string( 41 + edits.load() % 50 ) );
+				++edits;
+			}
+		} );
+		es->ForTest_SetBeforeHandoffReport( [&go, &edits]() {
+			go.store( true );
+			for( int i = 0; i < 1000 && edits.load() < 2; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		} );
+		const JsonValue r = Tool( h, v, Answer( a.ticket, v == "build_element" ? kElementGood : v == "light_scene" ? kLightsGood :
+			v == "populate_scene" ? kPopulationGood : v == "environment_scene" ? kEnvironmentGood : kFramingGood ) );
+		stop.store( true );
+		window.join();
+		es->ForTest_SetBeforeHandoffReport( std::function<void()>() );
+		Check( r.get( "ok" ).asBool( false ) && r.get( "documentMoved" ).asBool( false ) && edits.load() >= 2,
+		       "8.1 " + v + " reports while the window commits (" + std::to_string( edits.load() ) + " edits): " + JsonSerialize( r ).substr( 0, 160 ) );
+	}
+}
+
+//! 8.2: a co-edit is never absorbed.
+static void TestCoEditsAreNotAbsorbed( const std::string& scenePath )
+{
+	std::printf( "=== 8.2 co-edits during an answer ===\n" );
+	const auto guarded = []( AgentMcpAdapter& h, const JsonValue& head ) {
+		JsonValue p = With( With( With( Obj(), "target", "ball" ), "param", "radius" ), "value", "0.61" );
+		p.set( "baseHeadVersion", head );
+		return Tool( h, "propose_patch", p ).get( "status" ).asString();
+	};
+	{
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		const Asked a = Ask( h, "frame_scene", Obj() );
+		TestController* c = ext.controller;
+		es->ForTest_SetBeforeHandoffReport( [c]() { CoEdit( c, "", "camera", "fov", "77" ); } );
+		const JsonValue r = Tool( h, "frame_scene", Answer( a.ticket, kFramingBad ) );
+		es->ForTest_SetBeforeHandoffReport( std::function<void()>() );
+		Check( DocText( ext.job ).find( "77" ) != std::string::npos, "8.2 (premise) the user's fov landed while the answer was being reported" );
+		Check( !r.has( "needsCompletion" ) && !r.has( "ticket" ) && r.get( "documentMoved" ).asBool( false ) &&
+		       r.get( "message" ).asString().find( "no repair step is offered" ) != std::string::npos && es->HandoffTicketCount() == 0,
+		       "8.2 MONEY: no repair ticket is offered over the user's edit, and the result says why: " + r.get( "message" ).asString() );
+		Check( guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 the result's headVersion does not vouch for the edit: a guarded edit conflicts" );
+	}
+	{
+		// Landed, then co-edited: the version is the pass's own, not the latest.
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		const Asked a = Ask( h, "populate_scene", Obj() );
+		TestController* c = ext.controller;
+		RISE::Cst::CstHeadVersion own;
+		Job* job = ext.job;
+		es->ForTest_SetBeforeHandoffReport( [c, job, &own]() { own = job->GetCstHeadVersion(); CoEdit( c, "lamp", "omni_light", "power", "55" ); } );
+		const JsonValue r = Tool( h, "populate_scene", Answer( a.ticket, kPopulationPartBad ) );
+		es->ForTest_SetBeforeHandoffReport( std::function<void()>() );
+		Check( !r.has( "ticket" ) && r.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( own.revision ) &&
+		       guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 headVersion is the one the pass's own last commit left" );
+		for( std::size_t i = 0; i < r.get( "chunkResults" ).size(); ++i )
+			Check( Head( r.get( "chunkResults" ).at( i ) ) == Head( r ), "8.2 ... and the per-chunk results say the same" );
+	}
+	{
+		// Between two commits of one pass: build_element commits its root object on
+		// its own, and an edit slips in before the last batch.
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		const Asked a = Ask( h, "build_element", ArgsFor( "build_element" ) );
+		TestController* c = ext.controller;
+		bool slipped = false;
+		es->ForTest_SetAfterDeferHook( [c, &slipped]( std::size_t index ) {
+			if( index == 3 && !slipped ) { slipped = true; CoEdit( c, "lamp", "omni_light", "power", "66" ); }
+		} );
+		const JsonValue r = Tool( h, "build_element", Answer( a.ticket, kElementGood ) );
+		es->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		Check( slipped && r.get( "ok" ).asBool( false ) && r.get( "landed" ).size() == 4, "8.2 (premise) an edit slipped in between the pass's commits" );
+		Check( r.get( "documentMoved" ).asBool( false ) && Head( r ) == Head( a.first ),
+		       "8.2 then even the pass's own last version contains it, so the ticket's is reported (" + Head( r ) + ")" );
+		Check( guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 ... and a guarded edit conflicts" );
+	}
+	{
+		// The quiet case: the version IS safe, and works.
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath );
+		const JsonValue r = Tool( h, "populate_scene", Answer( Ask( h, "populate_scene", Obj() ).ticket, kPopulationGood ) );
+		Check( !r.has( "documentMoved" ) && guarded( h, r.get( "headVersion" ) ) == "applied", "8.2 with no co-edit the headVersion is good as a baseHeadVersion" );
+	}
+	{
+		// The head pin, live: an edit after the ticket check, before the first commit.
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		for( const char* verb : { "build_element", "populate_scene", "frame_scene" } ) {
+			const std::string v = verb;
+			const Asked a = Ask( h, v, ArgsFor( v ) );
+			TestController* c = ext.controller;
+			std::string after;
+			Job* job = ext.job;
+			es->ForTest_SetBeforeHandoffCommit( [c, job, &after, &v]() {
+				CoEdit( c, "lamp", "omni_light", "power", std::to_string( 50 + v.size() ) );
+				after = DocText( job );
+			} );
+			const JsonValue r = Tool( h, v, Answer( a.ticket, v == "build_element" ? kElementGood : v == "populate_scene" ? kPopulationGood : kFramingGood ) );
+			es->ForTest_SetBeforeHandoffCommit( std::function<void()>() );
+			Check( r.get( "refusal" ).asString() == "head_moved" && !r.has( "headVersion" ) && DocText( ext.job ) == after,
+			       "8.2 GuiFull " + v + ": the commit itself refuses a head that moved, and only the user's edit is in: " + JsonSerialize( r ).substr( 0, 160 ) );
+		}
+	}
+}
+
+//! Every response: bounded, valid UTF-8, the ticket first, omissions counted.
+static void CheckBounded( const JsonValue& r, const std::string& L )
+{
+	Check( gLastLine.size() <= 40960, L + ": the response is within the output budget (" + std::to_string( gLastLine.size() ) + " bytes)" );
+	Check( IsValidUtf8( gLastLine ), L + ": the response is valid UTF-8" );
+	if( r.has( "needsCompletion" ) ) {
+		const std::vector<std::pair<std::string, JsonValue> >& m = r.members();
+		Check( m.size() > 4 && m[0].first == "needsCompletion" && m[1].first == "ticket" && m[2].first == "step" &&
+		       gLastLine.find( "ticket" ) < 400, L + ": ticket and step come first" );
+	}
+}
+
+static void TestBoundedResponses( const std::string& scenePath )
+{
+	std::printf( "=== 8.3 bounded responses ===\n" );
+	std::string manyAmbient, manyDistinct;
+	for( int i = 0; i < 300; ++i )
+		manyAmbient += "ambient_light\n{\n\tname lantern_amb" + std::to_string( i ) + "\n\tcolor 1 1 1\n\tpower 1\n}\n";
+	for( int i = 0; i < 300; ++i )
+		manyDistinct += "uniformcolor_painter\n{\n\tname wrong" + std::to_string( i ) + std::string( 60, 'q' ) + "\n\tcolor 1 1 1\n}\n";
+	const std::string hugeName = "uniformcolor_painter\n{\n\tname " + std::string( 100000, 'n' ) + "\n\tcolor 1 1 1\n}\n";
+	struct Case { const char* label; const char* verb; std::string text; std::size_t total; };
+	const std::vector<Case> cases = {
+		{ "300 chunks, one shared refusal", "build_element",     manyAmbient,  300 },
+		{ "300 distinct refusals",          "build_element",     manyDistinct, 300 },
+		{ "a 100 KB name",                  "build_element",     hugeName,       1 },
+		{ "256 KB of }",                    "populate_scene",    std::string( 256 * 1024, '}' ), AgentSession::kHandoffMaxProblems + 1 },
+		{ "256 KB of {}",                   "environment_scene", [] { std::string t; while( t.size() + 2 <= 256 * 1024 ) t += "{}"; return t; }(), AgentSession::kHandoffMaxProblems + 1 },
+		{ "256 KB of {",                    "frame_scene",       std::string( 256 * 1024, '{' ), 2 } };
+	for( const Case& c : cases )
+	{
+		const std::string L = std::string( "8.3 " ) + c.label;
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		const std::string before = DocText( ext.job );
+		const Asked a = Ask( h, c.verb, ArgsFor( c.verb ) );
+		const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		const JsonValue r = Tool( h, c.verb, Answer( a.ticket, c.text ) );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		std::printf( "    %-32s %6zu-byte answer -> %6zu-byte response, %.0f ms\n", c.label, c.text.size(), gLastLine.size(), ms );
+		CheckBounded( r, L );
+		const std::size_t omitted = r.has( "rejectedOmitted" ) ? static_cast<std::size_t>( r.get( "rejectedOmitted" ).asNumber() ) : 0;
+		Check( r.get( "rejected" ).size() >= 1 && r.get( "rejected" ).size() + omitted == c.total, L + ": rejections shown + omitted = all (" +
+		       std::to_string( r.get( "rejected" ).size() ) + " + " + std::to_string( omitted ) + " of " + std::to_string( c.total ) + ")" );
+		Check( DocText( ext.job ) == before, L + ": nothing landed" );
+		// The repair prompt is usable too: every page within budget.
+		const Asked again = Ask( h, c.verb, With( Obj(), "ticket", r.get( "ticket" ).asString() ) );
+		Check( again.asked && again.largestLine <= 40960 && again.promptBytes <= 128 * 1024,
+		       L + ": the repair prompt pages within the budget (" + std::to_string( again.promptBytes ) + " bytes)" );
+	}
+	// The shared refusal is stated once.
+	{
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		std::string few;
+		for( int i = 0; i < 6; ++i ) few += "ambient_light\n{\n\tname lantern_amb" + std::to_string( i ) + "\n\tcolor 1 1 1\n\tpower 1\n}\n";
+		const JsonValue r = Tool( h, "build_element", Answer( Ask( h, "build_element", ArgsFor( "build_element" ) ).ticket, few ) );
+		const JsonValue& rej = r.get( "rejected" );
+		Check( rej.size() == 6 && rej.at( 0 ).get( "reason" ).asString().size() > 200 && rej.at( 5 ).get( "reason" ).asString() == "same as rejected[0]",
+		       "8.3 a refusal shared by six chunks is stated once: " + rej.at( 5 ).get( "reason" ).asString() );
+		Check( r.get( "chunkResults" ).at( 0 ).get( "message" ).asString() == "same as rejected[0]", "8.3 ... across the lists too" );
+	}
+	// A success with many chunks keeps its parallel lists aligned.
+	{
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		std::string many;
+		for( int i = 0; i < 400; ++i )
+			many += "uniformcolor_painter\n{\n\tname lantern_" + std::string( 80, 'p' ) + std::to_string( i ) + "\n\tcolor 1 1 1\n}\n";
+		const JsonValue r = Tool( h, "build_element", Answer( Ask( h, "build_element", ArgsFor( "build_element" ) ).ticket, many ) );
+		CheckBounded( r, "8.3 400 landed chunks" );
+		Check( r.get( "landed" ).size() > 10 && r.get( "landed" ).size() == r.get( "landedKinds" ).size() &&
+		       r.get( "landed" ).size() == r.get( "landedAttempts" ).size() &&
+		       r.get( "landed" ).size() + static_cast<std::size_t>( r.get( "landedOmitted" ).asNumber() ) == 400,
+		       "8.3 landed, its kinds and its attempts are cut together and counted (" + std::to_string( r.get( "landed" ).size() ) + ")" );
+	}
+}
+
+static void TestUtf8( const std::string& scenePath )
+{
+	std::printf( "=== 8.4 UTF-8 ===\n" );
+	// The helpers.
+	Check( IsValidUtf8( "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80" ) && !IsValidUtf8( "\xC3" ) && !IsValidUtf8( "\xC0\x80" ) &&
+	       !IsValidUtf8( "\xED\xA0\x80" ) && !IsValidUtf8( "\xF4\x90\x80\x80" ) && !IsValidUtf8( "a\xFF" ), "8.4 IsValidUtf8 follows RFC 3629" );
+	Check( Utf8CutLength( "ab\xE2\x82\xAC", 3 ) == 2 && Utf8CutLength( "ab\xE2\x82\xAC", 4 ) == 2 && Utf8CutLength( "ab\xE2\x82\xAC", 5 ) == 5 &&
+	       Utf8CutLength( "abcdef", 3 ) == 3, "8.4 Utf8CutLength never splits a sequence" );
+
+	const std::string euro = "\xE2\x82\xAC";
+	std::string notes = "x";                       // 1 + 3n: byte 2000 falls inside a character
+	while( notes.size() < 2400 ) notes += euro;
+	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene" } )
+	{
+		const std::string v = verb;
+		JsonValue args = With( Obj(), "notes", notes );
+		if( v == "build_element" ) args = With( With( args, "element", "lantern" ), "height", 0.8 );
+		Rig app;
+		app.Load( scenePath, false );
+		std::vector<std::string> prompts;
+		AgentSession* s = app.InApp( { "nothing\n" }, &prompts );
+		if( v == "build_element" ) s->FileBuildPlan( std::vector<AgentSession::AgentBuildPlanEntry>( 1, LanternEntry( true ) ) );
+		Rpc( *app.inApp, v, args );
+		Check( !prompts.empty() && IsValidUtf8( prompts[0] ) && prompts[0].find( euro ) != std::string::npos,
+		       "8.4 " + v + ": long notes are cut between characters in the in-app prompt" );
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		const Asked a = Ask( h, v, args );
+		Check( a.asked && IsValidUtf8( gLastLine ) && a.prompt.find( "\xEF\xBF\xBD" ) == std::string::npos, "8.4 " + v + ": and in the hand-off's, with nothing replaced" );
+	}
+	{
+		// A 240-byte source line and a 400-byte excerpt, both cut inside a character.
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		std::string line = "a ";
+		while( line.size() < 400 ) line += euro;
+		const Asked b = Ask( h, "light_scene", Answer( Ask( h, "light_scene", Obj() ).ticket, line + "\n" ) );
+		Check( b.asked && IsValidUtf8( b.prompt ) && b.prompt.find( "\xEF\xBF\xBD" ) == std::string::npos && b.prompt.find( "a " + euro ) != std::string::npos,
+		       "8.4 a long source line is cut between characters" );
+		std::string prose = "ab";
+		while( prose.size() < 900 ) prose += euro;
+		const JsonValue r = Tool( h, "light_scene", Answer( b.ticket, prose ) );
+		Check( IsValidUtf8( gLastLine ) && r.get( "message" ).asString().find( euro ) != std::string::npos &&
+		       r.get( "message" ).asString().find( "\xEF\xBF\xBD" ) == std::string::npos, "8.4 the excerpt of a refused answer is cut between characters" );
+	}
+	{
+		// Bytes that are not UTF-8: refused on the way in, replaced on the way out.
+		std::string bad = kSceneText;
+		const std::size_t at = bad.find( "name ball_obj" );
+		bad.insert( at + std::string( "name ball_obj" ).size(), "\xFF\xE9" );
+		const std::string p = WriteScene( "latin1.RISEscene", bad );
+		Rig ext;
+		Check( ext.Load( p, false ), "8.4 (premise) a scene whose object name is not UTF-8 loads" );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, p, nullptr, &es );
+		for( const char* v : { "populate_scene", "frame_scene", "light_scene" } ) {
+			const Asked a = Ask( h, v, Obj() );
+			Check( a.asked && IsValidUtf8( gLastLine ) && IsValidUtf8( a.prompt ) && a.prompt.size() == a.promptBytes,
+			       std::string( "8.4 " ) + v + " over a scene that is not UTF-8 still answers valid JSON" );
+		}
+		Tool( h, "read_document", Obj() );
+		Check( IsValidUtf8( gLastLine ), "8.4 so does read_document" );
+		const Asked a = Ask( h, "populate_scene", Obj() );
+		const std::string before = DocText( ext.job );
+		const JsonValue r = Tool( h, "populate_scene", Answer( a.ticket, "standard_object\n{\n\tname caf\xE9\n\tgeometry ball\n\tmaterial mat_grey\n}\n" ) );
+		Check( r.get( "refusal" ).asString() == "invalid_utf8" && DocText( ext.job ) == before && IsValidUtf8( gLastLine ),
+		       "8.4 a completion that is not UTF-8 is refused: " + JsonSerialize( r ).substr( 0, 160 ) );
+		Check( Tool( h, "populate_scene", Answer( a.ticket, kPopulationGood ) ).get( "ok" ).asBool( false ), "8.4 ... and the ticket is still good" );
+		Check( Tool( h, "frame_scene", With( Obj(), "notes", "caf\xE9" ) ).get( "error" ).asString().find( "-32602" ) != std::string::npos,
+		       "8.4 notes that are not UTF-8 are -32602" );
+	}
+}
+
+static void TestRebuiltElement( const std::string& scenePath )
+{
+	std::printf( "=== 8.5 rebuilding an element ===\n" );
+	Rig ext;
+	ext.Load( scenePath, false );
+	AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+	const JsonValue first = Tool( h, "build_element", Answer( Ask( h, "build_element", ArgsFor( "build_element" ) ).ticket, kElementGood ) );
+	Check( first.get( "rootObject" ).asString() == "lantern_element_root" && first.has( "rootReused" ) && !first.get( "rootReused" ).asBool( true ) &&
+	       first.get( "rootTransform" ).get( "position" ).asString() == "0 0 0", "8.5 a first build reports a new root at the origin" );
+	Tool( h, "propose_patch", With( With( With( With( Obj(), "target", "lantern_element_root" ), "kind", "standard_object" ), "param", "position" ), "value", "3 0 1" ) );
+	JsonValue names = JsonValue::MakeArray();
+	for( const char* n : { "lantern_body", "lantern_body_geo", "lantern_mat", "lantern_pnt" } ) names.push_back( JsonValue::MakeString( n ) );
+	JsonValue rm = Obj();
+	rm.set( "targets", names );
+	Tool( h, "remove_chunks", rm );
+	Check( DocText( ext.job ).find( "lantern_body" ) == std::string::npos && DocText( ext.job ).find( "lantern_element_root" ) != std::string::npos,
+	       "8.5 (premise) the old build is gone and its moved root is not" );
+	const JsonValue again = Tool( h, "build_element", Answer( Ask( h, "build_element", ArgsFor( "build_element" ) ).ticket, kElementGood ) );
+	Check( again.get( "rootObject" ).asString() == "lantern_element_root" && again.get( "rootReused" ).asBool( false ) &&
+	       again.get( "rootTransform" ).get( "position" ).asString() == "3 0 1" &&
+	       again.get( "message" ).asString().find( "reused as it stands (position 3 0 1" ) != std::string::npos,
+	       "8.5 MONEY: a rebuild says the root was reused and where it stands: " + JsonSerialize( again.get( "rootTransform" ) ) + " " + again.get( "message" ).asString() );
+	const IObject* body = ext.job->GetObjects()->GetItem( "lantern_body" );
+	Check( body && std::fabs( body->getBoundingBox().ll.x - 2.8 ) < 1e-6, "8.5 ... which is where the new objects are" );
+	// Nothing lands: the root is still reported.
+	const JsonValue none = Tool( h, "build_element", Answer( Ask( h, "build_element", ArgsFor( "build_element" ) ).ticket, kElementGood ) );
+	Check( none.get( "landed" ).size() == 0 && none.get( "rootObject" ).asString() == "lantern_element_root" && none.get( "rootReused" ).asBool( false ),
+	       "8.5 a rebuild over the old chunks lands nothing and still names the root" );
+}
+
+static void TestRefusalReasonsAndBounds( const std::string& scenePath )
+{
+	std::printf( "=== 8.6-8.10 bounds, busy, re-reads, revoke ===\n" );
+	{
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath, nullptr, &es );
+		const JsonValue r = Tool( h, "populate_scene", With( Obj(), "notes", std::string( AgentSession::kHandoffMaxNotesBytes + 1, 'n' ) ) );
+		Check( r.get( "error" ).asString().find( "8192" ) != std::string::npos && es->HandoffTicketCount() == 0, "8.6 over-long notes are refused with the limit, and store nothing" );
+		Check( Ask( h, "populate_scene", With( Obj(), "notes", std::string( AgentSession::kHandoffMaxNotesBytes, 'n' ) ) ).asked, "8.6 notes at the limit are fine" );
+
+		// 8.8: the repair step keeps its wording on a re-read.
+		const JsonValue interim = Tool( h, "populate_scene", Answer( Ask( h, "populate_scene", Obj() ).ticket, kPopulationPartBad ) );
+		const JsonValue reread  = Tool( h, "populate_scene", With( Obj(), "ticket", interim.get( "ticket" ).asString() ) );
+		Check( reread.get( "optional" ).asBool( false ) && reread.get( "nextStep" ).asString().find( "you may stop here" ) != std::string::npos &&
+		       interim.get( "nextStep" ).asString().find( "you may stop here" ) != std::string::npos, "8.8 a re-read repair ticket is still optional and says so" );
+
+		// 8.10: too many chunks.
+		std::string many;
+		for( std::size_t i = 0; i <= AgentSession::kHandoffMaxChunks; ++i )
+			many += "standard_object\n{\n\tname m" + std::to_string( i ) + "\n\tgeometry ball\n\tmaterial mat_grey\n}\n";
+		const std::string before = DocText( ext.job );
+		const Asked a = Ask( h, "populate_scene", Obj() );
+		const JsonValue t = Tool( h, "populate_scene", Answer( a.ticket, many ) );
+		Check( t.get( "refusal" ).asString() == "too_many_chunks" && DocText( ext.job ) == before, "8.10 an answer over the chunk limit is refused whole" );
+		Check( Ask( h, "populate_scene", With( Obj(), "ticket", a.ticket ) ).asked, "8.10 ... and its ticket is still good" );
+	}
+	// 8.7: busy names its cause.
+	{
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
+		ext.controller->BeginTransaction();
+		const JsonValue edit = Tool( h, "populate_scene", Obj() );
+		ext.controller->EndTransaction();
+		Check( edit.get( "refusal" ).asString() == "busy" && edit.get( "retriable" ).asBool( false ) &&
+		       edit.get( "message" ).asString().find( "an edit or gesture is open" ) != std::string::npos, "8.7 an open edit: " + edit.get( "message" ).asString() );
+
+		// A render takes the controller after the ticket check.
+		const Asked a = Ask( h, "populate_scene", Obj() );
+		std::atomic<bool> holding( false ), release( false );
+		std::thread render;
+		TestController* c = ext.controller;
+		es->ForTest_SetBeforeHandoffCommit( [&]() {
+			render = std::thread( [&]() {
+				c->RunPreviewRenderParked( [&]() {
+					holding.store( true );
+					while( !release.load() ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+				} );
+			} );
+			while( !holding.load() ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		} );
+		const JsonValue busy = Tool( h, "populate_scene", Answer( a.ticket, kPopulationGood ) );
+		release.store( true );
+		if( render.joinable() ) render.join();
+		es->ForTest_SetBeforeHandoffCommit( std::function<void()>() );
+		Check( busy.get( "refusal" ).asString() == "busy" && busy.get( "retriable" ).asBool( false ) &&
+		       busy.get( "message" ).asString().find( "a render is running" ) != std::string::npos, "8.7 a running render: " + busy.get( "message" ).asString() );
+		Check( Tool( h, "populate_scene", Answer( a.ticket, kPopulationGood ) ).get( "ok" ).asBool( false ), "8.7 ... and the ticket survived it" );
+
+		ext.controller->Stop();
+		const JsonValue gone = Tool( h, "populate_scene", Obj() );
+		Check( gone.get( "refusal" ).asString() == "busy" && !gone.get( "retriable" ).asBool( true ) &&
+		       gone.get( "message" ).asString().find( "being closed" ) != std::string::npos &&
+		       gone.get( "message" ).asString().find( "retry" ) == std::string::npos, "8.7 a closing scene is not retriable: " + gone.get( "message" ).asString() );
+	}
+	// 8.10: a revoke stops a long answer where it stands.
+	{
+		std::shared_ptr<HarnessRevocationLatch> latch = std::make_shared<HarnessRevocationLatch>();
+		Rig ext;
+		ext.Load( scenePath, true );
+		AgentSession* es = nullptr;
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, latch, &es );
+		std::string many;
+		for( int i = 0; i < 400; ++i ) many += "uniformcolor_painter\n{\n\tname lantern_p" + std::to_string( i ) + "\n\tcolor 1 1 1\n}\n";
+		const std::string before = DocText( ext.job );
+		const Asked a = Ask( h, "build_element", ArgsFor( "build_element" ) );
+		int prepared = 0;
+		es->ForTest_SetAfterDeferHook( [&prepared, latch]( std::size_t i ) { ++prepared; if( i == 5 ) latch->Revoke(); } );
+		const JsonValue r = Tool( h, "build_element", Answer( a.ticket, many ) );
+		es->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
+		Check( prepared == 6 && DocText( ext.job ) == before, "8.10 MONEY: a revoke at the 6th of 400 chunks stops the answer there (" + std::to_string( prepared ) + " prepared)" );
+		Check( r.get( "refusal" ).asString() == "revoked", "8.10 ... and says so: " + JsonSerialize( r ).substr( 0, 200 ) );
+	}
+}
+
+static void TestHouseBans( const std::string& scenePath )
+{
+	std::printf( "=== 8.11 house bans ===\n" );
+	struct Ban { const char* label; const char* verb; const char* text; const char* never; const char* says; };
+	const Ban bans[] = {
+		{ "ambient_light", "light_scene", "ambient_light\n{\n\tname amb\n\tcolor 1 1 1\n\tpower 1\n}\n", "ambient_light", "ambient" },
+		{ "ambient_light", "build_element", "ambient_light\n{\n\tname lantern_amb\n\tcolor 1 1 1\n\tpower 1\n}\n", "ambient_light", "ambient" },
+		{ "a frozen chunk", "build_element", "isotropic_phong_material\n{\n\tname lantern_phong\n\trd pnt_grey\n\trs pnt_grey\n\tN 10\n}\n", "isotropic_phong_material", "frozen" },
+		{ "a frozen chunk", "light_scene", "isotropic_phong_material\n{\n\tname lit_phong\n\trd pnt_grey\n\trs pnt_grey\n\tN 10\n}\n", "isotropic_phong_material", "frozen" },
+		{ "a blocked rasterizer", "build_element", "bdpt_pel_rasterizer\n{\n\tname lantern_bdpt\n\tsamples 4\n}\n", "bdpt_pel_rasterizer", "rasterizer" },
+		{ "a rasterizer", "light_scene", "pathtracing_pel_rasterizer\n{\n\tsamples 4096\n}\n", "4096", "rasterizer" },
+		{ "a rasterizer", "environment_scene", "bdpt_pel_rasterizer\n{\n\tsamples 4\n}\n", "bdpt_pel_rasterizer", "rasterizer" } };
+	for( const Ban& b : bans )
+	{
+		const std::string L = std::string( "8.11 " ) + b.verb + ", " + b.label;
+		Rig ext;
+		ext.Load( scenePath, false );
+		AgentMcpAdapter& h = ext.Harness( McpSessionClass::Headless, scenePath );
+		const std::string before = DocText( ext.job );
+		Asked a = Ask( h, b.verb, ArgsFor( b.verb ) );
+		if( std::string( b.verb ) == "light_scene" ) a = Ask( h, b.verb, Answer( a.ticket, kSources ) );
+		const JsonValue r = Tool( h, b.verb, Answer( a.ticket, b.text ) );
+		const JsonValue r2 = Tool( h, b.verb, Answer( r.get( "ticket" ).asString(), b.text ) );   // the repair step is no way round it
+		Check( r.get( "rejected" ).size() == 1 && r.get( "rejected" ).at( 0 ).get( "reason" ).asString().find( b.says ) != std::string::npos,
+		       L + " is refused: " + r.get( "rejected" ).at( 0 ).get( "reason" ).asString().substr( 0, 160 ) );
+		Check( DocText( ext.job ) == before && DocText( ext.job ).find( b.never ) == std::string::npos && r2.get( "rejected" ).size() == 2,
+		       L + " never lands, on the repair step either" );
+	}
+}
+
+//! The guides' examples, checked against the advertised schemas: every
+//! `verb{...}` in a "## Example" section uses known properties of the right type.
+static void TestGuideExamples()
+{
+	std::printf( "=== 8.9 guide examples match the schemas ===\n" );
+	AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+	JsonValue env; std::string err;
+	JsonParse( a.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}" ), env, err );
+	const JsonValue& tools = env.get( "result" ).get( "tools" );
+	std::size_t examples = 0;
+	for( const char* verb : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene" } )
+	{
+		const AgentSkillResult g = AgentSession::ReadSkill( std::string( "tool:" ) + verb );
+		const std::size_t at = g.markdown.find( "## Example" );
+		Check( g.ok && at != std::string::npos, std::string( "8.9 " ) + verb + " has an example" );
+		if( at == std::string::npos ) continue;
+		const std::string ex = g.markdown.substr( at );
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string name = tools.at( i ).get( "name" ).asString();
+			const JsonValue& props = tools.at( i ).get( "inputSchema" ).get( "properties" );
+			for( std::size_t p = ex.find( "`" + name + "{" ); p != std::string::npos; p = ex.find( "`" + name + "{", p + 1 ) ) {
+				++examples;
+				std::size_t k = p + name.size() + 2;
+				while( k < ex.size() && ex[k] != '}' ) {
+					std::size_t e = k;
+					while( e < ex.size() && ( std::isalnum( static_cast<unsigned char>( ex[e] ) ) || ex[e] == '_' ) ) ++e;
+					const std::string key = ex.substr( k, e - k );
+					Check( !key.empty() && props.has( key ), std::string( "8.9 " ) + verb + ": " + name + "." + key + " is a property" );
+					if( key.empty() ) break;
+					k = e;
+					if( k < ex.size() && ex[k] == ':' ) {          // key:value (a bare key stands for "pass it on")
+						const char c = ex[++k];
+						const std::string want = props.get( key ).get( "type" ).asString();
+						const std::string got  = c == '"' ? "string" : c == '[' ? "array" : c == '{' ? "object" : ( c == 't' || c == 'f' ) ? "boolean" : "number";
+						Check( want == got, std::string( "8.9 " ) + verb + ": " + name + "." + key + " is written as its schema's " + want + " (" + got + ")" );
+						int depth = 0;
+						bool quoted = false;
+						for( ; k < ex.size(); ++k ) {
+							if( quoted ) { if( ex[k] == '\\' ) ++k; else if( ex[k] == '"' ) quoted = false; continue; }
+							if( ex[k] == '"' ) quoted = true;
+							else if( ex[k] == '[' || ex[k] == '{' ) ++depth;
+							else if( ex[k] == ']' ) --depth;
+							else if( depth == 0 && ( ex[k] == ',' || ex[k] == '}' ) ) break;
+						}
+					}
+					while( k < ex.size() && ( ex[k] == ',' || ex[k] == ' ' ) ) ++k;
+				}
+			}
+		}
+	}
+	Check( examples >= 12, "8.9 (premise) the examples were found (" + std::to_string( examples ) + ")" );
+}
+
 int main()
 {
 	std::printf( "=== AgentCompletionHandoffTest ===\n" );
@@ -914,6 +1468,14 @@ int main()
 	TestPaging( scene );
 	TestGuiFull( scene );
 	TestVisibilityAndInApp( scene );
+	TestReadsUseACopy( scene );
+	TestCoEditsAreNotAbsorbed( scene );
+	TestBoundedResponses( scene );
+	TestUtf8( scene );
+	TestRebuiltElement( scene );
+	TestRefusalReasonsAndBounds( scene );
+	TestHouseBans( scene );
+	TestGuideExamples();
 	std::error_code ec;
 	std::filesystem::remove_all( ScratchDir(), ec );
 	std::printf( "AgentCompletionHandoffTest: %d passed, %d failed\n", g_pass, g_fail );

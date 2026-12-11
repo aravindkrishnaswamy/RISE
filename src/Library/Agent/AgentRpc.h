@@ -71,7 +71,8 @@
 //        next?:{promptOffset}}; {ticket, promptOffset?} re-reads the prompt, {ticket, completion}
 //        applies the answer (steps: sources -> build, then an optional repair).  build_element
 //        also takes {pieces?, construction?} there when no plan is filed.  Refusals are
-//        {ok:false, refusal, status, message} and change nothing.
+//        {ok:false, refusal, status, retriable, message} and change nothing.  Every response
+//        stays within the document output guard (`<list>Omitted` counts what a list leaves out).
 //
 //      Rendering & visual observation:
 //        render             {samples?, width?, height?, camera?, view?, quality?, mode?,

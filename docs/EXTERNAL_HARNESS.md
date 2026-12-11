@@ -252,7 +252,8 @@ key for a harness, so here they hand the prompt to you (Headless at Commit and G
 3. Call the verb again with `{ticket, completion}`. RISE checks the chunks exactly as it does in the
    app and inserts the good ones. `light_scene` asks twice (`sources`, then `build`).
 4. If something was rejected, the response reports what landed and offers one optional `repair` step.
-   Answer it, or fix the scene with ordinary edits.
+   Answer it, or fix the scene with ordinary edits. If someone else edited the scene meanwhile, the
+   result says `documentMoved` and offers no repair: re-read first.
 
 A ticket works once, for that verb and those arguments, while the document stays as it was: any edit
 in between (yours or the user's) answers `refusal:"head_moved"` and you start again. A session keeps

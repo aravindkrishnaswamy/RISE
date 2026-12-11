@@ -90,10 +90,23 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
 - **A state machine, not a replay.** The pass object is kept in the session between calls. Replaying
   would repeat the identity and tone renders, re-record the zero-area-light confirmations, and could
   not cover the repair step, where chunks have already landed. No thread, no lock, no blocking.
-- **Wire.** Start: the verb's own arguments. Response: `{needsCompletion, ticket, step, prompt,
-  promptBytes, headVersion, nextStep}`, `step` being `sources` (light_scene only), `build` or `repair`.
-  `{ticket, completion}` answers; `{ticket}` or `{ticket, promptOffset}` re-reads. A finished pass
-  returns the in-app result plus `headVersion`, without `provider` / `model`.
+- **Wire.** Start: the verb's own arguments. Response, in this order: `{needsCompletion, ticket, step,
+  optional?, next?, nextStep, headVersion, promptBytes, prompt, ...}`, `step` being `sources`
+  (light_scene only), `build` or `repair`. `{ticket, completion}` answers; `{ticket}` or
+  `{ticket, promptOffset}` re-reads (a repair ticket stays `optional` on a re-read). A finished pass
+  returns `headVersion`, `documentMoved?` and the in-app result, without `provider` / `model`.
+- **Every response fits the 36 KB budget**, not only the prompt pages. The report is bounded in one
+  place (`BoundReport`): strings are cut on a character boundary and say by how much; a reason several
+  chunks share is written once (`same as rejected[0]`); lists lose their tails, largest first, and
+  `<list>Omitted` counts what is missing. A hand-off's `message` states counts and leaves the reasons to
+  `rejected`. In-app results are not touched.
+- **Answers are bounded too:** 256 KB, 512 chunks (more is refused whole, before anything is inserted),
+  32 reported brace problems, notes 8 KB. The extractor counts lines incrementally, so 256 KB of `}` takes
+  milliseconds (it took 9 s, and answered 33 MB, before the review).
+- **UTF-8.** Cuts never split a character (the five `notes` caps, the source-line cap, the excerpt; in-app
+  this only changes text that was already broken). A completion or argument that is not UTF-8 is refused.
+  Scene bytes that are not UTF-8 are replaced by U+FFFD in the prompt, and `AgentMcpAdapter::HandleLine`
+  does the same for every response of an external class, so no verb can emit invalid JSON.
 - **Paging.** A prompt whose response would exceed the 36 KB budget (measured doubly escaped, as S4
   does) is served in pages with `next:{promptOffset}`; pages never split a UTF-8 sequence. Sizes on
   `shapes.RISEscene` / `dreamscape_coral_queens_hour.RISEscene`: build_element (lathe) 52,983 B
@@ -105,25 +118,53 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
   composed. At most 4 outstanding (the oldest expires), completions at most 256 KB. Refusals are
   `{ok:false, refusal, status, message}` and change nothing: `unknown_ticket`, `ticket_used`,
   `ticket_expired`, `wrong_verb`, `arguments_changed`, `head_moved`, `completion_empty`,
-  `completion_too_large`, `busy`. Of these only `head_moved` retires a ticket that was still good.
-- **The head is also pinned at the commit.** A commit veto (`HandoffHeadPin_`) refuses the answer's
-  first commit if a co-editor's edit landed after the ticket check. Later commits of the same answer
-  follow its own edits and are not pinned.
-- **Repair.** When chunks were rejected, the response is the full report of what happened (with the
-  measurements) plus `optional:true` and a repair ticket bound to the new head. For environment_scene
+  `completion_too_large`, `too_many_chunks`, `invalid_utf8`, `busy`, `revoked`. Of these only `head_moved`
+  retires a ticket that was still good.
+- **Someone else's edit is never absorbed.** While an answer is applied the session tracks the head its OWN
+  last commit left, as reported under the commit lock (`OwnHead_`). A commit veto (`HandoffHeadPin_`)
+  compares it at every commit: until something has landed, a foreign head refuses the answer; after that
+  the pass goes on and the edit is noted. If the document moved beyond the pass's own head, the result says
+  `documentMoved`, no repair ticket is issued (a repair rewrites what the pass wrote, and would have
+  overwritten the edit), and the message says why.
+- **`headVersion` is safe as a `baseHeadVersion`.** It is the pass's own last head, never one read back
+  later; if a foreign edit fell between two of the pass's commits it is the ticket's head, which conflicts.
+  The per-chunk and per-patch results carry the same value. Refusals carry none.
+- **Repair.** When chunks were rejected, the response is the report of what happened (with the
+  measurements) plus `optional:true` and a repair ticket bound to the pass's own head. For environment_scene
   the interim report already binds the dome that landed; a repair re-binds only if its dome differs, so
-  that pass can take one more undo step than in-app.
+  that pass can take one more undo step than in-app. Rejection text over 32 KB is condensed in the repair
+  prompt (the one case where it is not the in-app prompt byte for byte).
 - **Commits** go through `InsertChunks` / `ProposePatches` / `RemoveChunk` as in-app. Tested under
   GuiFull: the same number of Undo steps as the in-app pass, each labelled `<client>: <verb> ...` and
   listed in the activity feed; output-path containment by the pre-check and by the commit veto alone;
-  a revoke between hand-off and answer, and one racing an accepted answer, commit nothing.
-- **Reads are parked.** A hand-off pass runs on the endpoint's serve thread, so its reads of the live
-  managers (counts, bounds, stock, lights, camera, film) go through `ReadLiveScene_`, which parks the
-  interactive render (doc 92 S9's read audit). An edit open in the window answers `busy`.
+  a revoke between hand-off and answer, and one racing an accepted answer, commit nothing. A revoke during
+  an answer stops it at the next chunk (`ICstCommitVeto::CommitsEnded`), skips the report's renders, and so
+  waits for at most the one commit or render in progress.
+- **Reads on the serve thread.** A hand-off pass runs on the endpoint's serve thread while the window's main
+  thread may commit, which frees the retained Document and replaces every manager. The first version of
+  this note said "reads are parked"; that was not true of two document walks, one of them a
+  use-after-free. Every read the five passes reach, and what protects it:
+
+  | Read | Protection |
+  |---|---|
+  | Film size, object count, population stock and example, lights, dome and medium flags, camera chunk and name, rasterizer name, every prompt's scene facts, populate_scene's whole pre-check, the element's bounding box | `ReadLiveScene_`: one park of the interactive render, holding the commit lock |
+  | `RecordLightSoloMeasurements` (was a raw walk: the P1), `ResolveCameraPatchKind_` / `PatchTargetIsCamera_` (raw walks after every camera patch once frame_scene has run; reachable from `propose_patch` too), the element root lookup | `ReadHeadDocumentCopy_`: a copy taken under the commit lock |
+  | The object inventory before and after | one park for pass and walk (`ComputeSceneInventory_`) |
+  | Tone and solo renders, including the display transform and design-note walks inside them | the controller's render path (`RunPreviewRenderParked` / `SubmitAgentRenderSync`) |
+  | Head version, document snapshot, batch preview, `ReadHeadDocumentAt_`, rejection analysis | `SceneEditController` calls that lock, then the returned copy |
+  | Insert, patch, remove | `SceneEditController::ApplyAgent*`; the raw `mJob` branches beside them are headless-only |
+  | `HandoffHeadPin_`'s head version | read by the Job inside the commit, under its lock |
+  | `TargetIsFormBearing_` (raw; frame_scene's camera replacement) | not reached: its caller is inert in a REFINING session, which every external session is. P4 must keep it so, or convert it |
+  | Extraction, admissibility, schemas, attribution, the report text | no shared state: the answer's text, the static registry, the session's own fields |
+
+  `busy` names what refused the park (an open edit, a running render, a closing scene) and whether a retry
+  can help.
 - **build_element without a plan** takes `element`, `height`, `pieces?`, `construction?`, `notes?` and
   runs as if a one-element plan holding them were filed (`DirectElementScope_`, scratch state only).
   Its document equals the plan-based one. The objects hang under `<prefix>element_root`, named in
-  `rootObject`: propose_patch on it places the element, because `place_element` stays hidden. With a
+  `rootObject` with its `rootTransform`: propose_patch on it places the element, because `place_element`
+  stays hidden. A root left by an earlier build of the same name is reused where it stands; the result says
+  so (`rootReused`) and the guide explains it. With a
   plan filed (P4) the plan's entry is used and repeating `pieces` / `construction` is an error.
 - **Different from in-app, on purpose:** the per-session call caps (16 / 4 / 4 / 2 / 2) bound billed
   provider calls and do not apply to hand-offs.
