@@ -202,6 +202,21 @@ static void TestPng()
 	const std::string withText = SolidPng( 24, 24, 1, 2, 3, PngChunk( "zTXt", std::string( "k\0\0", 3 ) + ZeroFlood( 8 ) ) );
 	c = CheckImageFile( withText, Limits() );
 	Check( c.ok && c.bytes.size() == SolidPng( 24, 24, 1, 2, 3 ).size(), "a compressed text chunk never reaches the decoder" );
+
+	// libpng writes one warning per repeated PLTE / tRNS: keep the first of each, and none after the pixels.
+	std::string flooded = PngHeaderEx( 17, 19, 8, 3, 0 ) + PngChunk( "PLTE", std::string( 48, 'p' ) ) + PngChunk( "tRNS", "t" );
+	const std::string plain = flooded;
+	for( int i = 0; i < 1000; ++i ) flooded += PngChunk( "tRNS", "" ) + PngChunk( "PLTE", std::string( 48, 'q' ) );
+	const std::string pixels = PngChunk( "IDAT", ZlibStored( std::string( 19u * 18u, '\0' ) ) );
+	std::string after;
+	for( int i = 0; i < 1000; ++i ) after += PngChunk( "PLTE", std::string( 48, 'r' ) ) + PngChunk( "tRNS", "" );
+	const std::string end = PngChunk( "IEND", "" ), wanted = plain + pixels + end;
+	c = CheckImageFile( flooded + pixels + after + end, Limits() );
+	Check( c.ok && std::string( c.bytes.begin(), c.bytes.end() ) == wanted,
+		"only the first palette and transparency chunk, before the pixels, reach the decoder (" + std::to_string( c.bytes.size() ) + " bytes)" );
+	c = CheckImageFile( PngHeader( 16, 16 ) + PngChunk( "IDAT", ZlibStored( raw ) ) + after + end, Limits() );
+	Check( c.ok && std::string( c.bytes.begin(), c.bytes.end() ) == PngHeader( 16, 16 ) + PngChunk( "IDAT", ZlibStored( raw ) ) + end,
+		"none after the pixels reaches the decoder" );
 }
 
 static void TestDimensions()

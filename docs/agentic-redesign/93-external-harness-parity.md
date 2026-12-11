@@ -71,7 +71,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 |---|---|---|
 | P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | in implementation |
 | P2 | Completion hand-off for the five clean-room verbs | in implementation |
-| P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | built, pending review ([as built](#p3-as-built)) |
+| P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P4 | Opt-in staged build | planned |
 | P5 | Live simulation under Full control | planned |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, guide update | planned |
@@ -101,8 +101,8 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
   - JPEG: a marker walk from SOI to EOI sums, over all scans, blocks visited times coefficients
     decoded, with stb's own geometry, up to `kJpegMaxWork`. A sequential file may scan each
     component once only. Bytes after EOI (a motion photo's video) are neither counted nor decoded.
-    A 4096x4096 4:4:4 file with libjpeg's 10-scan progressive script uses 65% of the limit.
-  - PNG: only IHDR, PLTE, tRNS, IDAT and IEND are kept. The IDAT stream is inflated into a 64 KB
+    A 4096x4096 4:4:4 file with libjpeg's 10-scan progressive script uses 62% of the limit.
+  - PNG: only IHDR, IDAT, IEND and the first PLTE and tRNS ahead of the pixels are kept. The IDAT stream is inflated into a 64 KB
     scratch buffer and must hold exactly the raw size IHDR implies; its number of deflate blocks
     is bounded too.
   - The decode is the in-app `DecodeGeneratedImageToRgb8_`. EXIF rotation, colour profiles and

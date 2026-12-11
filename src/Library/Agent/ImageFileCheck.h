@@ -22,8 +22,9 @@
 //        bytes are bounded too (each table rebuilds a lookup).  Nothing
 //        after EOI is looked at or handed on, so an appended payload (a
 //        motion photo's video) neither costs nor counts.
-//      * PNG: only the chunks the pixels need are kept (libpng would
-//        inflate up to 1000 compressed text / profile chunks of 8 MB), and
+//      * PNG: only the chunks the pixels need are kept, the palette and the
+//        transparency once each (libpng would inflate up to 1000 compressed
+//        text / profile chunks of 8 MB, and print a line per repeat), and
 //        the IDAT stream is inflated into a small scratch buffer, stopping
 //        at the raw size IHDR implies (depth, colour type, Adam7).  Work =
 //        raw bytes; one byte more, or fewer, refuses the file.  The number
@@ -58,8 +59,8 @@ namespace RISE
 		//! picture with no chroma subsampling uses 57M as baseline, 147M with
 		//! libjpeg's standard 10-scan progressive script, and about 200M with
 		//! three refinements of luma and two of chroma, as deep as mozjpeg's
-		//! scripts go; with 4:2:0 chroma about half.
-		static constexpr std::uint64_t kJpegMaxWork = 224u * 1000u * 1000u;
+		//! scripts go; with 4:2:0 chroma about half.  Progressive CMYK uses 232M.
+		static constexpr std::uint64_t kJpegMaxWork = 236u * 1000u * 1000u;
 		//! The most Huffman-table (DHT) bytes in one JPEG: hundreds of
 		//! tables, where real files carry at most a few per scan.
 		static constexpr std::size_t kJpegMaxHuffmanBytes = 256u * 1024u;

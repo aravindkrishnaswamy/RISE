@@ -141,7 +141,7 @@ namespace RISE
 				std::vector<Slice_> keep, idat;
 				unsigned int depth = 0, colourType = 0, interlace = 0;
 				std::size_t at = kSig;
-				bool first = true, ended = false;
+				bool first = true, ended = false, sawPalette = false, sawTransparency = false;
 				while( !ended && file.size() - at >= kOverhead ) {
 					const std::size_t len = BE32_( file, at );
 					if( len > file.size() - at - kOverhead ) return Damaged_( c );
@@ -160,7 +160,12 @@ namespace RISE
 					}
 					ended = ( type == "IEND" );
 					if( type == "IDAT" ) idat.push_back( Slice_{ at + 8, len } );
-					if( ended || type == "IHDR" || type == "PLTE" || type == "tRNS" || type == "IDAT" )
+					// One palette and one transparency chunk, where the format puts them (before the
+					// pixels).  libpng prints a warning for every further one, and 16 MiB holds a million.
+					bool* const once = type == "PLTE" ? &sawPalette : type == "tRNS" ? &sawTransparency : nullptr;
+					const bool keepOnce = once && !*once && idat.empty();
+					if( keepOnce ) *once = true;
+					if( ended || type == "IHDR" || type == "IDAT" || keepOnce )
 						keep.push_back( Slice_{ at, len + kOverhead } );
 					at += len + kOverhead;
 				}
