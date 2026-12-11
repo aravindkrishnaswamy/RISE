@@ -54,6 +54,13 @@
 #include "../src/Library/Utilities/SobolSampler.h"
 #include "../src/Library/Utilities/ThreadPool.h"
 #include "TestTempDir.h"
+#include "../src/Library/Utilities/IndependentSampler.h"
+#include "../src/Library/Managers/LightManager.h"
+#include "../src/Library/Scene.h"
+#include "../src/Library/Managers/ObjectManager.h"
+#include "../src/Library/Utilities/ManifoldSolver.h"
+#include "../src/Library/Painters/UniformScalarPainter.h"
+#include "../src/Library/Materials/PerfectRefractorMaterial.h"
 #include "../src/Library/Lights/LightSampler.h"
 #include "../src/Library/Painters/VertexColorPainter.h"
 #include "../src/Library/Materials/LambertianMaterial.h"
@@ -879,11 +886,58 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  const auto average=LightSampler::AverageLuminaryExitance(object);
  Check(!average.uniform,"V2 burial makes emitter average nonuniform");
  Check(std::abs(average.average[0]-900)<4,"V2 emitter mean includes hidden caps as zero and live vertex temperatures");
+ auto* emissionScene=new Scene;
+ auto* emissionObjects=new ObjectManager(false,false,4,8);
+ auto* lights=new LightManager;
+ emissionObjects->AddItem(object,"emitter");
+ emissionScene->SetObjectManager(emissionObjects);emissionScene->SetLightManager(lights);
+ LuminaryManager::LuminariesList luminaries(1);luminaries[0].pLum=object;
+ auto* lightSampler=new LightSampler;lightSampler->Prepare(*emissionScene,luminaries);
+ RandomNumberGenerator rng(41851);IndependentSampler sampler(rng);
+ unsigned successful=0;bool payloadCorrect=true;
+ for(unsigned i=0;i<16384;++i) {
+  LightSample sample;
+  if(lightSampler->SampleLight(*emissionScene,luminaries,sampler,sample)) {
+   ++successful;
+   payloadCorrect=payloadCorrect && sample.bHasVertexColor && sample.vColor[0]==1200 &&
+    std::abs(sample.Le[0]-1200/PI)<1e-10 && std::abs(sample.pdfPosition-1/(8*PI))<1e-14;
+  }
+ }
+ Check(std::abs(double(successful)/16384-.75)<.015,"V2 SampleLight counts buried proposals as failed draws");
+ Check(payloadCorrect && successful>0,"V2 SampleLight evaluates and carries live temperature color");
+ lightSampler->release();emissionScene->release();emissionObjects->release();lights->release();
+ auto* ior=new UniformScalarPainter(1.5);
+ auto* refractor=new PerfectRefractorMaterial(*vertexPainter,*ior);
+ object->AssignMaterial(*refractor);
+ auto* objects=new ObjectManager(false,false,4,8);
+ objects->AddItem(object,"particles");
+ auto* scene=new Scene;scene->SetObjectManager(objects);
+ std::vector<const IObject*> casters;
+ ManifoldSolver::EnumerateSpecularCasters(*scene,casters);
+ Check(casters.empty(),"V2 dielectric points excluded from legacy SMS casters");
+ objects->PrepareForRendering();
+ Check(objects->ExtendedSMSCasters().empty(),"V2 dielectric points excluded from extended SMS casters");
+ scene->release();objects->release();refractor->release();ior->release();
  luminaire->release();base->release();vertexPainter->release();
  object->SetStretch(Vector3(2,1,1));object->FinalizeTransformations();
  const double eccentricity=std::sqrt(.75);
  const double spheroidArea=2*PI*(1+2/eccentricity*std::asin(eccentricity));
  Check(std::abs(object->GetArea()/(2*spheroidArea)-1)<.0001,"V2 anisotropic proposal area agrees with prolate spheroid formula");
+ object->release();cloud->release();
+ cloud=Bind(root,options,error);
+ object=new Object(cloud);object->SetStretch(Vector3(2,1,1));object->FinalizeTransformations();
+ double moment=0;
+ for(unsigned i=0;i<count;++i) {
+  bool buried=false,hasColor=false;RISEPel color;
+  object->SampleAreaLightPoint(&p,&n,&uv,Point3(SobolSequence::Sample(i,0,179u),SobolSequence::Sample(i,1,179u),SobolSequence::Sample(i,2,179u)),buried,hasColor,color);
+  moment+=p.x*p.x/4;
+ }
+ double weight=0,weightedMoment=0;
+ for(unsigned i=0;i<10000;++i) {
+  const double u=(i+.5)/10000, jacobian=std::sqrt(4-3*u*u);
+  weight+=jacobian;weightedMoment+=u*u*jacobian;
+ }
+ Check(std::abs(moment/count-weightedMoment/weight)<.004,"V2 affine samples match independent world-area second moment");
  object->release();cloud->release();
 
 }

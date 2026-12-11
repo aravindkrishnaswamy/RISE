@@ -22,6 +22,7 @@
 #include "../Interfaces/IObject.h"
 #include "../Interfaces/IMaterial.h"
 #include "../Interfaces/IGeometry.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "../Interfaces/IEmitter.h"
 #include "../Interfaces/ISPF.h"
 #include "../Interfaces/ILightPriv.h"
@@ -301,7 +302,7 @@ namespace
 			}
 
 			// MIX §I.3: a mix is never a specular caster; stop chain building here.
-			if( ri.bMaterialFromMix ) {
+			if( ri.bMaterialFromMix || (ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) ) {
 				return false;
 			}
 
@@ -499,8 +500,8 @@ unsigned int SMSPhotonMap::Build(
 			ColorMath::MaxValue( emitterTotal ) / totalExitance * numPhotons );
 		if( target == 0 ) continue;
 
-		unsigned int shotThisEmitter = 0;
-		while( shotThisEmitter < target ) {
+		for(unsigned int attempt=0;attempt<target;++attempt) {
+            ++numShot;
 			Ray r;
 			Vector3 normal;
 			Point2 coord;
@@ -508,8 +509,10 @@ unsigned int SMSPhotonMap::Build(
 			const double xiU = geomRng.CanonicalRandom();
 			const double xiV = geomRng.CanonicalRandom();
 			const double xiW = geomRng.CanonicalRandom();
-			i->pLum->UniformRandomPoint( &r.origin, &normal, &coord,
-				Point3( xiU, xiV, xiW ) );
+			bool buried=false,hasColor=false; RISEPel color;
+            i->pLum->SampleAreaLightPoint( &r.origin, &normal, &coord,
+				Point3( xiU, xiV, xiW ),buried,hasColor,color );
+            if(buried) continue;
 
 			// DL-320: the emitting face, chosen by remapping the first
 			// direction coordinate (no extra draw).
@@ -530,11 +533,11 @@ unsigned int SMSPhotonMap::Build(
 			// normals, `onb`, UV, `Po`).
 			LightSampler::FillEmitterRecord( rig, r.origin, normal, coord,
 				LightSampler::EmitterObjectPoint( i->pLum, r.origin, rig.ptObjIntersec ),
-				i->pLum, scene.GetCamera() );
+				i->pLum, scene.GetCamera(),hasColor,color );
 
 			r.SetDir( pEmitter->getEmmittedPhotonDir( rig, dirRand ) );
 
-			const RISEPel power = emitterTotal;
+			const RISEPel power = pEmitter->radiantExitanceAt(rig)*area;
 
 			// Seed the IOR stack with the chain of dielectric objects
 			// that physically contain the emit point.  Without this, a
@@ -550,13 +553,7 @@ unsigned int SMSPhotonMap::Build(
 			if( TraceSMSPhoton( scene, r, power, rng, iorStack, out ) ) {
 				mPhotons.push_back( out );
 			}
-			shotThisEmitter++;
-			numShot++;
 
-			// Safety: abort if storage is clearly saturated with failures.
-			if( shotThisEmitter > target * 100 && mPhotons.empty() ) {
-				break;
-			}
 		}
 	}
 

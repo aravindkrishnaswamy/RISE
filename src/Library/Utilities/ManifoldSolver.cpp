@@ -17,6 +17,7 @@
 #include "ManifoldSolver.h"
 #include "../Managers/ObjectManager.h"
 #include "../Geometry/SphereGeometry.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "../Geometry/BoxGeometry.h"
 #include "../Geometry/EllipsoidGeometry.h"
 #include "../Geometry/TorusGeometry.h"
@@ -5191,7 +5192,7 @@ namespace {
 			// pGeometry == 0) the moment SMS classification enumerated it -- before
 			// the CanBeAreaLight() gate further down even runs.  Skip it up front
 			// with the same refusal semantics as that gate.
-			if( !obj.GetGeometry() ) {
+			if( !obj.GetGeometry() || dynamic_cast<const SimulatedPointsGeometry*>(obj.GetGeometry()) ) {
 				return true;   // continue enumeration
 			}
 
@@ -5553,7 +5554,7 @@ unsigned int ManifoldSolver::SnellContinueChain(
 
 		// Check if the hit material is specular (MIX §I.3: mix leaves are never SMS casters)
 		const IMaterial* pMat = ri.pMaterial;
-		if( !pMat || ri.bMaterialFromMix )
+		if( !pMat || ri.bMaterialFromMix || (ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) )
 		{
 			break;
 		}
@@ -12097,7 +12098,7 @@ namespace
 
 			const IMaterial* pMat = ri.pMaterial;
 			bool isPureSpecular = false;
-			if( pMat && !ri.bMaterialFromMix ) {
+			if( pMat && !ri.bMaterialFromMix && !(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) ) {
 				IORStack dummyStack( 1.0 );
 				SpecularInfo specInfo = pMat->GetSpecularInfo( ri.geometric, dummyStack );
 				isPureSpecular = specInfo.isSpecular;

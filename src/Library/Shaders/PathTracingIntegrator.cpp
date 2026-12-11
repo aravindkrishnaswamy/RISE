@@ -16,6 +16,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "pch.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "PathTracingIntegrator.h"
 #include "../Materials/RoughDielectricMaterial.h"
 #include "../Materials/HyLIoS/HyLIoSSkinMaterial.h"
@@ -899,7 +900,9 @@ namespace
 		if( !bSMSEnabled ) {
 			return false;
 		}
-		return !( !ri.bMaterialFromMix && ri.pMaterial && ri.pMaterial->GetSpecularInfo( ri.geometric, iorStack ).isSpecular );
+		return !( !ri.bMaterialFromMix && ri.pMaterial &&
+            !(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) &&
+            ri.pMaterial->GetSpecularInfo( ri.geometric, iorStack ).isSpecular );
 	}
 
 	static inline Scalar GuidingTrainingLuminance( const RISEPel& pel )
@@ -4797,7 +4800,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// non-delta one here is no SMS anchor (no PART 2 ran).
 				if( smsChain ) {
 					if( pS->isDelta ) {
-						smsChain->Append( ri.geometric, ri.pObject,
+						if(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) smsChain->broken=true;
+                        smsChain->Append( ri.geometric, ri.pObject,
 							ri.geometric.ray.Dir(), pS->ray.Dir() );
 					} else {
 						smsChain->Invalidate();
@@ -6113,7 +6117,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			// what SMS was given here).
 			if( smsChain ) {
 				if( pS->isDelta ) {
-					smsChain->Append( ri.geometric, ri.pObject,
+					if(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) smsChain->broken=true;
+                        smsChain->Append( ri.geometric, ri.pObject,
 						ri.geometric.ray.Dir(), traceRay.Dir() );
 				} else if( smsPendingValid ) {
 					smsChain->SetAnchor( smsPendingPos, smsPendingGN,
