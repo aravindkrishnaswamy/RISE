@@ -28,7 +28,7 @@ protected:
  ~SimulatedGridScalarPainter() override = default;
 private:
  explicit SimulatedGridScalarPainter(const Simulation::GridSourceOptions& options) : options_(options) {}
- struct State { Simulation::GridChannel channel; std::string identity; bool present = false; };
+ struct State { std::array<double,12> worldToIndex{}; Simulation::GridChannel channel; std::string identity; bool present = false; };
  bool Prepare(double, std::string&, std::function<void()>*);
  GradedIndexDemand::Registration m_gradedDemand{true};
  Simulation::GridSourceOptions options_;

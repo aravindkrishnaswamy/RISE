@@ -9,6 +9,7 @@ struct GridSourceOptions {
  MeshEndPolicy end = MeshEndPolicy::Cache;
  MeshMissingPolicy missing = MeshMissingPolicy::Hold;
  bool predictive = false;
+ // Decoder admission includes retained bytes and logical sparse expansion.
  std::size_t frameBudget = std::size_t(512) * 1024 * 1024;
 };
 struct GridFrameSample {
