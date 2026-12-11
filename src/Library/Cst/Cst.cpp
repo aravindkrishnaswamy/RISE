@@ -29,6 +29,7 @@
 #include "../Simulation/Liquid/LiquidParameterSchema.h"
 #include <cctype>
 #include "../Interfaces/IJob.h"
+#include "../Job.h"
 #include "../Interfaces/IJobPriv.h"      // GetObjects() (manager access for the slice-3 stable-object apply)
 #include "../Interfaces/IObjectManager.h" // IObjectPriv getBoundingBox / GetMaterial, spatial-structure generation
 #include "../Managers/GenericManager.h"  // D35 record-during-derive sinks (g_cstProduction/ResolutionSink)
@@ -4259,6 +4260,13 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 		if( old ) old->addref();   // survive the drop; released on success or after the rollback restore
 		entCaps.push_back( EntCap{ p.cat, p.name, old } );
 	}
+	std::function<void()> restoreGeometryBindings;
+	if( auto* concreteJob = dynamic_cast<Job*>(&pJob) ) {
+		std::vector<std::string> geometryNames;
+		for( const auto& capture : entCaps )
+			if( capture.cat == ChunkCategory::Geometry ) geometryNames.push_back(capture.name);
+		restoreGeometryBindings = concreteJob->CaptureGeometryBindingRestore(geometryNames);
+	}
 	// Restore the captured pre-edit entities after a mid-apply failure: remove any entity a
 	// partial re-Finalize re-created (or left half-built), then re-add the captured original
 	// under the same name.  Objects that were never re-pointed still hold their refs on these
@@ -4277,6 +4285,7 @@ int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<N
 				default: break;
 			}
 		}
+		if( restoreGeometryBindings ) restoreGeometryBindings();
 	};
 	auto releaseCaps = [&]() { for( const EntCap& c : entCaps ) if( c.old ) c.old->release(); };
 
@@ -5385,6 +5394,22 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 	// expression_painter/scalar_painter expr/expression/def field) so the rewrite loop below
 	// runs RewriteSampleCallRefs on it instead of the plain-Reference/tuple substitution --
 	// its value is expression TEXT, not a bare chunk name.
+	// body_object implicitly names its emitted transform body after the scene
+	// object. Renaming that object changes both namespaces. Until body-selector
+	// rewrites are represented explicitly, refuse when a selector would dangle.
+	std::set<std::string> renamedBodySimulations;
+	if( targetCat == static_cast<int>(ChunkCategory::Object) ) {
+		for( const auto& item : items ) {
+			if( item->kind != NodeKind::Chunk || (item->role != "rigid_simulation" && item->role != "liquid_simulation") ) continue;
+			std::string simulationName;
+			if( !ParamValue(item.get(),"name",simulationName) ) continue;
+			for( const auto& param : item->kids ) {
+				if( param->kind != NodeKind::Param || param->role != "body_object" ) continue;
+				const auto tokens = ReferenceTokens(ParamNodeValue(param.get()));
+				if( !tokens.empty() && tokens.front().text == oldName ) renamedBodySimulations.insert(simulationName);
+			}
+		}
+	}
 	struct Loc { NodeId chunk; std::string role; int occ; const std::vector<ValueKind>* tk; bool exprBody; bool mixRef; StructuredRefs structured; bool simulationRef; };
 	std::map<NodeId, Loc> paramLoc;
 	bool collision = false;
@@ -5413,6 +5438,18 @@ Document DocRename( const Document& doc, NodeId chunkId, const std::string& newN
 				structured=ExtractStructuredRefs(c->role,*desc,role,ParamNodeValue(kid.get()));
 				for(const auto& p:desc->parameters) if(p.name==role)
 					simulationRef=std::find(p.referenceCategories.begin(),p.referenceCategories.end(),ChunkCategory::Simulation)!=p.referenceCategories.end();
+			}
+			if( c->role == "standard_object" && role == "transform_source" && !renamedBodySimulations.empty() ) {
+				const auto tokens = ReferenceTokens(ParamNodeValue(kid.get()));
+				if( tokens.size() == 1 ) {
+					const auto& source = tokens.front().text;
+					const auto dot = source.find('.'), open = source.find('[');
+					if( dot != std::string::npos && open != std::string::npos && source.back() == ']' &&
+						renamedBodySimulations.count(source.substr(0,dot)) && source.substr(open+1,source.size()-open-2) == oldName ) {
+						diags.push_back("rename: object names an emitted body selected by transform_source; refused atomically");
+						return doc;
+					}
+				}
 			}
 			if(structured.recognized && !structured.valid) {
 				diags.push_back("rename: "+c->role+"."+role+" has malformed or ambiguous structured references; refused");

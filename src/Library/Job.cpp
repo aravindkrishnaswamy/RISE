@@ -11439,6 +11439,24 @@ bool Job::SimulatedGeometryBindingOf( const IGeometry* geometry, Simulation::Sim
 	return false;
 }
 
+std::function<void()> Job::CaptureGeometryBindingRestore( const std::vector<std::string>& names )
+{
+	std::map<std::string, SimulatedGeometryRecord> captured;
+	for( const auto& name : names ) {
+		const auto found = simulatedGeometries.find(name);
+		if( found != simulatedGeometries.end() && pGeomManager->GetItem(name.c_str()) == found->second.geometry )
+			captured.emplace(*found);
+	}
+	// No retained tombstones: success simply destroys this local snapshot. The
+	// caller restores manager pointers before invoking the callback on failure.
+	return [this, names, captured]() {
+		for( const auto& name : names ) simulatedGeometries.erase(name);
+		for( const auto& item : captured )
+			if( pGeomManager->GetItem(item.first.c_str()) == item.second.geometry )
+				simulatedGeometries.emplace(item);
+	};
+}
+
 bool Job::SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const
 {
 	if( !geometry ) return false;

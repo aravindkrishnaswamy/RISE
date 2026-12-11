@@ -17,6 +17,7 @@
 #ifndef JOB_
 #define JOB_
 
+#include <functional>
 #include "Interfaces/IJobPriv.h"
 #include <cstdint>
 #include <atomic>
@@ -657,6 +658,8 @@ namespace RISE
 		//! The simulation a simulated_mesh_geometry is bound to by `source`
 		//! (empty when it is bound by a cache path or is not a simulated mesh).
 		bool SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const;
+		//! Synchronous CST transaction callback; caller keeps this Job and captured geometry alive.
+		std::function<void()> CaptureGeometryBindingRestore( const std::vector<std::string>& names );
 		const std::string& GetSimulationSceneDirectory() const { return simulationSceneDirectory; }
 		Simulation::SceneSimulationGraph& SimulationGraph() { return *simulationGraph; }
 

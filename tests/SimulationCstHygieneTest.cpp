@@ -116,6 +116,10 @@ int main() {
   Check(DeriveToJobIncremental(bad,*job,{sheet},&errors)==0,"missing simulation output edit is refused");
   Check(job->GetGeometries()->GetItem("sheet")==original,"failed simulation edit restores original geometry");
   Check(job->SimulationOfGeometry("sheet",sim,output) && sim=="fabric" && output=="surface","failed simulation edit restores simulation binding");
+  errors.clear();
+  Check(DeriveToJobIncremental(d,*job,{sheet},&errors)>0 && job->SimulationOfGeometry("sheet",sim,output),"successful simulation edit retains replacement binding");
+  Check(job->RemoveGeometry("sheet") && !job->SimulationOfGeometry("sheet",sim,output),"successful geometry removal erases binding");
+  Check(job->AddSphereGeometry("sheet",0.2) && !job->SimulationOfGeometry("sheet",sim,output),"same-name ordinary geometry has no stale simulation binding");
   job->release();
  }
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
