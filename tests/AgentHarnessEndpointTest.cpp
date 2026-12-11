@@ -30,6 +30,9 @@
 //         insert accepted for dispatch when the user revokes never lands.
 //      9. S9 re-arm on identity change: after a Save-As the old sessions
 //         cannot commit (identity pin); the re-attach re-arms on the new file.
+//     10. S11 render jobs: Revoke cancels the jobs harness sessions started.
+//     11. Doc 93 P3: a reference image and the scene target belong to one
+//         client session of one grant, and Review routes none of their verbs.
 //
 //    POSIX only (fork, sockets, file modes); trivially passes on Windows.
 //
@@ -60,6 +63,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "TestImageBytes.h"
 #include "TestTempDir.h"
 
 using namespace RISE;
@@ -1640,6 +1644,61 @@ static void TestS9ReArm( const std::string& scenePath )
 	std::filesystem::remove_all( newDir, ec );
 }
 
+//! Doc 93 P3: references and the scene target belong to ONE client session of ONE grant.  A second client
+//! does not see them, an access change (the revoke path) drops them, and Review never serves the verbs.
+static void TestP3ReferenceLifetime( const std::string& scenePath )
+{
+	std::printf( "=== 11. doc 93 P3 reference and target lifetime ===\n" );
+	const std::string img = std::filesystem::path( scenePath ).parent_path().string() + "/ref.png";
+	WriteFile( img, RISE::TestSupport::SolidPng( 24, 24, 90, 90, 90 ) );
+	LiveScene S;
+	Check( S.Open( scenePath ), "P3 the scene opens" );
+	if( !S.job ) return;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "p3_refs" );
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "P3 Start(Full)" );
+	const std::size_t act0 = S.controller->ListAgentActivity( 0 ).size();
+	const std::string doc0 = DocText( S.job );
+
+	const std::string reg = Call( 2, "set_reference_image", "{\"name\":\"a\",\"path\":\"ref.png\"}" );
+	const std::string cmp = Call( 3, "compare_to_reference", "{\"reference\":\"a\",\"visual\":false}" );
+	const std::string img1 = Call( 4, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"ref.png\"}" );
+	const std::string shot = Call( 5, "render", "{\"samples\":1,\"width\":24,\"height\":24}" );
+	auto noReference = []( const HttpResp& r ) {
+		return IsToolError( r.body ) && r.body.find( "no reference image is registered" ) != std::string::npos;
+	};
+
+	const std::string sid1 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	HttpResp r = Post( ep.Port(), ep.Token(), sid1, reg );
+	Check( IsToolOk( r.body ) && r.body.find( "registered" ) != std::string::npos, "P3 GuiFull registers a reference: " + r.body.substr( 0, 240 ) );
+	r = Post( ep.Port(), ep.Token(), sid1, cmp );
+	Check( IsToolOk( r.body ) && r.body.find( "rmse" ) != std::string::npos, "P3 GuiFull compares: " + r.body.substr( 0, 200 ) );
+	r = Post( ep.Port(), ep.Token(), sid1, img1 );
+	Check( IsToolOk( r.body ) && r.body.find( "\"type\":\"image\"" ) != std::string::npos, "P3 GuiFull sets a scene target" );
+	Check( Post( ep.Port(), ep.Token(), sid1, shot ).body.find( "sceneTarget" ) != std::string::npos, "P3 its renders carry the target" );
+	Check( DocText( S.job ) == doc0 && S.controller->ListAgentActivity( 0 ).size() == act0,
+	       "P3 none of it edits the document or adds an activity entry" );
+
+	const std::string sid2 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	Check( sid2 != sid1 && noReference( Post( ep.Port(), ep.Token(), sid2, cmp ) ), "P3 another client session does not see the reference" );
+	Check( Post( ep.Port(), ep.Token(), sid2, shot ).body.find( "sceneTarget" ) == std::string::npos, "P3 nor the target" );
+
+	Check( ep.SetAccess( HarnessAccess::Review ), "P3 Full -> Review" );
+	const std::string sidR = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	for( const std::string& call : { reg, cmp, img1 } )
+		Check( HasMethodNotFound( Post( ep.Port(), ep.Token(), sidR, call ).body ), "P3 Review routes none of the three (-32601)" );
+	Check( ep.SetAccess( HarnessAccess::Full ), "P3 Review -> Full" );
+	Check( !IsToolOk( Post( ep.Port(), ep.Token(), sid1, cmp ).body ), "P3 the old client session is gone after the change" );
+	const std::string sid3 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	Check( noReference( Post( ep.Port(), ep.Token(), sid3, cmp ) ), "P3 a fresh grant starts with no reference" );
+	Check( Post( ep.Port(), ep.Token(), sid3, shot ).body.find( "sceneTarget" ) == std::string::npos, "P3 and no target" );
+	ep.Stop();
+	S.Close();
+}
+
 //! Doc 92 S11 + S9: Revoke cancels the render jobs harness sessions started (Full -> Review and Off), and
 //! leaves other requesters' jobs alone.  The worker is the real `bin/rise --render-job`.
 static std::string RenderJobIdFrom( const std::string& body )
@@ -1770,6 +1829,10 @@ int main()
 		TestS9FullControl( WriteFile( s9dir + "/s9_scene.RISEscene", S9SceneText() ) );
 		const std::string s9rdir = MakeDir( "s9_rearm_scenes" );
 		TestS9ReArm( WriteFile( s9rdir + "/s9_rearm.RISEscene", SceneText( "s9_rearm_marker" ) ) );
+	}
+	{
+		const std::string p3dir = MakeDir( "p3_scenes" );
+		TestP3ReferenceLifetime( WriteFile( p3dir + "/p3_scene.RISEscene", SceneText( "p3_marker" ) ) );
 	}
 	{
 		const std::string s11dir = MakeDir( "s11_scenes" );

@@ -76,13 +76,13 @@ namespace RISE
 		//! contract; duplicated rather than exported because the eval
 		//! runner's copy is a file-local helper in an anonymous namespace).
 		//!
-		//! READ-SIDE HYGIENE: compare_to_reference can ONLY see images the
-		//! host explicitly registered via AgentSession::SetReferenceImages
-		//! -- there is no wire parameter that names a filesystem path or
-		//! arbitrary bytes.  This mirrors read_skill's bare-name rule (a
-		//! caller picks a NAME off a host-curated index; it never supplies
-		//! a path the host then opens) -- a remote/agent caller cannot use
-		//! this verb to read an arbitrary file off the host's disk.
+		//! READ-SIDE HYGIENE: compare_to_reference can ONLY see images that
+		//! were registered under a name -- by the host via
+		//! AgentSession::SetReferenceImages, or (doc 93 P3, an ARMED external
+		//! MCP session only) by AgentSession::SetReferenceImageFromFile, which
+		//! reads a PNG/JPEG through the project-root jail, bounds it and
+		//! re-encodes it.  The compare verb itself has no parameter that names
+		//! a path or carries bytes.
 		struct AgentReferenceImage
 		{
 			std::string name;
@@ -5129,9 +5129,9 @@ namespace RISE
 				unsigned int               width = 0;
 				unsigned int               height = 0;
 				std::vector<unsigned char> png;           //!< the same image, PNG-encoded
-				std::string                providerName;  //!< which provider generated it
-				std::string                modelId;       //!< which image model
-				std::string                sourceMimeType;//!< what the provider actually sent
+				std::string                providerName;  //!< which provider generated it ("" = the harness's own file, doc 93 P3)
+				std::string                modelId;       //!< which image model ("" likewise)
+				std::string                sourceMimeType;//!< what the provider actually sent, or the file's sniffed type
 			};
 
 			//! One image-generation attempt's outcome, as the HOST reports it
@@ -5198,6 +5198,12 @@ namespace RISE
 				unsigned int               height = 0;
 				std::vector<unsigned char> png;
 				std::string                message;
+				//! Doc 93 P3 (ImagineSceneFromFile only): true iff the call
+				//! named no image, so the caller was told how to supply one.
+				bool                       needsImage = false;
+				//! Doc 93 P3: a refusal's category ("" on ok); see
+				//! AgentProjectImage::reason.
+				std::string                reason;
 			};
 
 			//! Ask the provider for an image of `description` and hold it as
@@ -5206,6 +5212,73 @@ namespace RISE
 			//! host-installed generator.  See the block above for the
 			//! capability, replacement and anti-stranding contracts.
 			AgentImagineResult ImagineScene( const std::string& description );
+
+			//----------------------------------------------------------------
+			// Doc 93 P3: IMAGES AN EXTERNAL HARNESS SUPPLIES AS FILES.
+			//
+			// RISE never spends the user's provider key for a harness, so
+			// the harness makes (or already has) the picture, saves it under
+			// the project root, and names it by path.  Both verbs below read
+			// it the same way (LoadProjectImage_): through
+			// ProjectRootJail::ReadFileBytes; PNG or JPEG decided by content;
+			// the dimensions taken from the header and capped BEFORE the full
+			// decode; then one decode and one re-encode, so what the session
+			// keeps is a small RGB PNG of its own and no file byte survives.
+			// Available only to an armed external MCP session with a project
+			// root: an untitled scene has none and is told to save first.
+			//
+			// LIFETIME.  Both the references and the scene target are
+			// members of THIS session and go with it: closing the client
+			// session, Revoke, an access change, and a Save-As re-root all
+			// destroy the session, and new_scene replaces it with a fresh one
+			// that inherits neither.
+			//----------------------------------------------------------------
+
+			//! The largest image file read, and the largest pixel count
+			//! decoded (4096 x 4096).
+			static constexpr std::size_t        kProjectImageMaxFileBytes = 16u * 1024u * 1024u;
+			static constexpr unsigned long long kProjectImageMaxPixels    = 4096ull * 4096ull;
+			//! The shortest edge accepted, before and after the reduction.
+			static constexpr unsigned int       kProjectImageMinEdge      = 16;
+			//! References a harness may hold at once, and the long edge each
+			//! is reduced to.  compare_to_reference renders at the
+			//! reference's own size, so this IS the agent-surface preview cap
+			//! (kAgentSurfaceMaxRenderEdge) applied to a size the caller now
+			//! chooses; it also bounds the set's bytes: at most 8 images of
+			//! 256 x 256 RGB.
+			static constexpr std::size_t        kReferenceImagesMax       = 8;
+			static constexpr unsigned int       kFileReferenceMaxEdge     = kAgentSurfaceMaxRenderEdge;
+			static constexpr std::size_t        kReferenceNameMaxBytes    = 64;
+			//! The longest `description` ImagineSceneFromFile keeps.
+			static constexpr std::size_t        kImagineDescriptionMaxBytes = 8192;
+
+			struct AgentSetReferenceImageResult
+			{
+				bool                     ok = false;
+				std::string              status;   //!< "registered" | "replaced" | "removed"; "" when !ok
+				std::string              reason;   //!< the refusal's category when !ok
+				std::string              name;
+				unsigned int             width = 0, height = 0;               //!< as kept (what a comparison renders at)
+				unsigned int             sourceWidth = 0, sourceHeight = 0;   //!< as decoded from the file
+				std::vector<std::string> references;                          //!< every registered name afterwards
+				std::string              message;
+			};
+
+			//! Register the image file at `path` as reference `name`, or
+			//! replace the one already there.  A refusal changes nothing: a
+			//! failed replacement keeps the old image.
+			AgentSetReferenceImageResult SetReferenceImageFromFile( const std::string& name, const std::string& path );
+
+			//! Drop reference `name`.
+			AgentSetReferenceImageResult RemoveReferenceImage( const std::string& name );
+
+			//! imagine_scene for an external session: hold the image file at
+			//! `imagePath` as this session's scene target, described by
+			//! `description`.  Everything after the load is ImagineScene's own
+			//! path (StoreSceneTarget_).  An empty `imagePath` changes nothing
+			//! and says what to do (`needsImage`).  No provider is called and
+			//! none is named in the result.
+			AgentImagineResult ImagineSceneFromFile( const std::string& description, const std::string& imagePath );
 
 			//! The current scene target, or null when none has been imagined.
 			//! SINGLE-THREADED-CALLER, exactly like the build-plan state: the
@@ -7925,9 +7998,9 @@ namespace RISE
 
 			//! compare_to_reference: register (or wholesale REPLACE) the set
 			//! of reference images THIS session's compare_to_reference verb
-			//! may grade against.  HOST-PROVIDED ONLY -- there is no wire
-			//! verb that lets a remote/agent caller add, remove, or rename
-			//! an entry; only the embedding host calls this (the eval
+			//! may grade against.  HOST-PROVIDED: only the embedding host
+			//! calls this (a harness's own route is
+			//! SetReferenceImageFromFile, one name at a time) (the eval
 			//! runner pre-flight-loading a scenario's prompt-attachment
 			//! images -- see AgentEvalRunner.cpp's RunScenarioDriven; a
 			//! future GUI could pass chat attachments the same way),
@@ -7944,8 +8017,7 @@ namespace RISE
 				mReferenceImages = std::move( images );
 			}
 
-			//! True when a host registered at least one reference image
-			//! (doc 92 S3: compare_to_reference is advertised only then).
+			//! True when at least one reference image is registered.
 			bool HasReferenceImages() const { return !mReferenceImages.empty(); }
 
 			//! compare_to_reference: render the live head at the NAMED
@@ -9608,12 +9680,36 @@ namespace RISE
 			                                       std::size_t deferIndex );
 
 			//! compare_to_reference: the HOST-registered reference set (see
-			//! SetReferenceImages's doc).  Empty until a host registers at
-			//! least one image; single-threaded like the rest of this
-			//! class's non-Render surface (set once by the host before the
-			//! session serves requests, never mutated concurrently with a
-			//! CompareToReference call).
+			//! SetReferenceImages's doc), or the ones a harness registered
+			//! by file (SetReferenceImageFromFile).  Empty until then;
+			//! single-threaded like the rest of this class's non-Render
+			//! surface (written only by the host before the session serves
+			//! requests, or on the thread that dispatches its verbs, never
+			//! concurrently with a CompareToReference call).
 			std::vector<AgentReferenceImage> mReferenceImages;
+
+			//! Doc 93 P3: one image file, read through the project-root jail,
+			//! bounded, and decoded to tightly-packed RGB8.  `reason` is a
+			//! JailReadStatusName, or "unavailable", "no_project_root",
+			//! "not_an_image", "bad_dimensions", "decode_failed".
+			struct AgentProjectImage
+			{
+				std::vector<unsigned char> rgb;
+				unsigned int               width = 0, height = 0;
+				std::string                mimeType;
+				std::string                reason;
+				std::string                message;   //!< never quotes file content
+			};
+			bool LoadProjectImage_( const std::string& path, AgentProjectImage& out ) const;
+
+			//! Cap, encode and publish `rgb` as the scene target, filling
+			//! `out`'s size, png and replacedPreviousTarget: the one
+			//! downstream path of ImagineScene and ImagineSceneFromFile.
+			//! False (nothing changed) when the encode fails.
+			bool StoreSceneTarget_( const std::string& description, std::vector<unsigned char>& rgb,
+			                        unsigned int w, unsigned int h, const std::string& providerName,
+			                        const std::string& modelId, const std::string& mimeType,
+			                        AgentImagineResult& out );
 
 			//! Facet 5 slice 1b: the attached LIVE controller (null = headless
 			//! direct-Job mode).  BORROWED (never released); the caller owns it.
@@ -11407,7 +11503,7 @@ namespace RISE
 			//! construction site.
 			AgentImageGenerator mImageGenerator;
 			//! The imagined whole-scene target, or null.  Written ONLY by
-			//! ImagineScene, and always by REPLACING the pointer -- the
+			//! StoreSceneTarget_, and always by REPLACING the pointer -- the
 			//! pointee is never mutated after publication, which is what
 			//! makes a held snapshot safe.
 			std::shared_ptr<const AgentSceneTarget> mSceneTarget;

@@ -1,15 +1,17 @@
 # compare_to_reference
-> hook: RMSE of the current render against a host-registered reference image: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}.
+> hook: RMSE of the current render against a registered reference image: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}.
 
 Full reference for the `compare_to_reference` tool. The short description in tools/list carries the gotchas; this is the long form.
 
 ## Description
 
+Register the picture first: `set_reference_image{name, path}` with a PNG or JPEG under the project root. Until then this tool answers with an error that says so. The comparison renders at the size the reference is kept at (long edge at most 256 pixels).
+
 Measure how closely the current scene's render matches a reference photo -- the SAME RMSE objective function an image-reconstruction grader uses, handed to you directly instead of leaving you to render-then-eyeball. Renders the live scene at the NAMED reference's exact pixel dimensions (no width/height override -- the comparison needs pixel-for-pixel alignment) and returns {rmse, channelDelta:{r,g,b}, grid, worstCell, width, height, reference, summary}. `rmse` = sqrt(mean((render-reference)/255)^2) over all pixels -- lower is better, 0 is a perfect match; treat this as the primary objective to minimize, not a vague color the render "looks close". `channelDelta` is the mean SIGNED per-channel difference (render minus reference, [-1,1]) -- positive means your render runs brighter than the reference on that channel (e.g. channelDelta.b > 0 means your render is too blue). `grid` is a 3x3 ROW-MAJOR array (index 0 = top-left ... index 8 = bottom-right; row = index/3, col = index%3) of {rmse,dr,dg,db} giving the SAME two measures broken down spatially -- use this to find WHICH region of the frame is worst (background/environment staging is the most common weak spot) rather than guessing from the single overall number; `worstCell` names that region directly (e.g. "top-right"). `summary` is a one-line human-readable synthesis of all of the above. See the `samples` parameter's own description for the draft-vs-production quality tradeoff -- read it before relying on a reading for anything beyond composition/geometry. See the `split` and `splitObjects` parameters' own descriptions for the object-vs-background RMSE breakdown -- reach for it once your RMSE plateaus, to tell whether the residual is staging or the object, and scope it to your hero object's name for an accurate reading when your scene has a modeled ground plane/backdrop.
 
 ## Parameters
 
-- `reference` (string): REQUIRED. The name of a HOST-registered reference image (e.g. the eval harness's "view1", "view2", ... prompt-attachment naming contract, in prompt-then-attachment order). An unknown name is an error listing every registered reference name -- there is no way to compare against an arbitrary path; only images the host explicitly registered are reachable.
+- `reference` (string): REQUIRED. The name you gave the picture in `set_reference_image`. An unknown name is an error listing every registered name; this parameter never takes a path.
 - `camera` (object): OPTIONAL ephemeral override of the ACTIVE camera's pose for THIS render only. The camera's properties are captured before the override and restored after, so they are byte-for-byte identical before and after the call whether or not an override was requested. location/lookat must be supplied together; each vector field must parse as EXACTLY 3 finite numbers (wrong token count or non-numeric components are rejected, not silently ignored).
 - `camera.location` (string): Camera position "x y z" -- EXACTLY 3 whitespace-separated finite numbers (e.g. "0 5 10"). Required together with lookat.
 - `camera.lookat` (string): Look-at target "x y z" -- EXACTLY 3 whitespace-separated finite numbers. Required together with location.

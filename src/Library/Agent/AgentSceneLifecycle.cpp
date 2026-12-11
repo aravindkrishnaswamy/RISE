@@ -538,6 +538,10 @@ namespace RISE
 			out.root        = fresh->ProjectRoot();
 			out.headVersion = fresh->HeadVersion();
 			out.message     = "created and opened " + abs;
+			// Doc 93 P3: the fresh session starts with neither; say so when there was one to lose.
+			if( !mReferenceImages.empty() || mSceneTarget )
+				out.message += "; the previous scene's reference images and scene target were dropped (set them again if "
+				               "they apply here)";
 			return fresh;
 		}
 	}

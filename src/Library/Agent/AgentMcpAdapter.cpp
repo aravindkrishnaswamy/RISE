@@ -225,7 +225,8 @@ namespace RISE
 				const bool changesSessionState =
 					( name == "set_render_anchor" || name == "file_build_plan" ||
 					  name == "finish_element"    || name == "reopen_element" ||
-					  name == "imagine_scene"     || name == "render_cancel" );
+					  name == "imagine_scene"     || name == "render_cancel" ||
+					  name == "set_reference_image" );
 				const bool readSafe = ( AgentRpcVerbIsReadSafe( name ) && !changesSessionState );
 				// destructiveHint: removes OR overwrites content/files -- the
 				// rewrite verbs that edit existing chunks in place count too.
@@ -580,7 +581,9 @@ namespace RISE
 				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
 				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
 				{ "scene_inventory", "Where is everything: one line per object with frame coverage and position, or, if it covered no pixels, where it lies (behind the camera, off-frame, occluded, crossing the plane). No arguments; uses the ACTIVE camera at one ray per pixel. Beauty renders already return this as `inventory`, so you rarely need it." },
-				{ "compare_to_reference", "RMSE of the current render against a host-registered reference image: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}. Lower is better; channelDelta>0 means your render is brighter on that channel. Default is a draft render (composition only); pass `samples` for the real reading. `split` adds object-vs-background RMSE." },
+				{ "set_reference_image", "Register, or replace, a named reference picture for compare_to_reference from a PNG or JPEG under the project root. Kept for this session only, at most 8, long edge reduced to 256 px. remove:true drops one. No document change, no undo step. ok:false is a refusal (see reason, message) and changes nothing." },
+				{ "imagine_scene", "Hold a picture YOU made as this session's scene target: describe the finished scene, make one image of it with your own image tool, save it under the project root, pass imagePath. Every later full-frame production render that returns an image shows the target above it. No score, nothing is gated. No image tool? Skip it." },
+				{ "compare_to_reference", "RMSE of the current render against a set_reference_image reference: {rmse,channelDelta,grid (3x3 row-major),worstCell,summary}. Lower is better; channelDelta>0 means your render is brighter on that channel. Default is a draft render (composition only); pass `samples` for the real reading. `split` adds object-vs-background RMSE." },
 				{ "list_proposals", "List every proposal staged on the live scene's queue, pending and resolved: {proposals:[{id,kind,target,param,value,status}]}. status: pending|applied|rejected|conflict. Read-only. Needs a live GUI controller (headless returns an empty list)." },
 			};
 
@@ -671,11 +674,21 @@ namespace RISE
 				{ "read_viewport.maxEdge", "OPTIONAL long edge in px, clamped to [16,1024] (never upscales). Omit for native." },
 				{ "query_object_at.x", "REQUIRED integer pixel X within the effective dims (the width/height override, else the scene's)." },
 				{ "query_object_at.width", "OPTIONAL film width override, clamped to [16,512]; pair with `height`." },
-				{ "compare_to_reference.reference", "REQUIRED name of a host-registered reference image; an unknown name lists the registered ones." },
+				{ "imagine_scene.description", "REQUIRED. Your own words for what the finished scene should look like." },
+				{ "compare_to_reference.reference", "REQUIRED name given to set_reference_image; an unknown name lists the registered ones." },
 				{ "compare_to_reference.visual", "OPTIONAL, default true: also return a [render | reference | diff] composite image." },
 				{ "compare_to_reference.samples", "OPTIONAL samples, clamped to [1,16]. Omit for a draft render (composition only); set for a production reading." },
 				{ "compare_to_reference.split", "OPTIONAL, default false: add objectRmse/backgroundRmse from an extra objectmap render (-1 means not measured)." },
 				{ "compare_to_reference.splitObjects", "OPTIONAL object names scoping `split`'s OBJECT bucket to the hero object(s); other pixels count as background." },
+			};
+
+			//! String properties only the EXTERNAL classes advertise: the in-app
+			//! form of the same verb does not take them (its schema and text are
+			//! frozen, doc 92 S13).  All optional.
+			struct ExternalPropDoc { const char* tool; const char* prop; const char* text; };
+			const ExternalPropDoc kExternalOnlyProps[] = {
+				// Doc 93 P3: the in-app path asks the provider for the picture.
+				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one." },
 			};
 
 			//! Properties the external classes do not advertise because they only
@@ -1761,6 +1774,19 @@ namespace RISE
 						"{ok,imagined,replacedPreviousTarget,provider,model,width,height,png_base64,message} "
 						"-- the generated image also rides back as an MCP image content block.";
 					tools.push_back( MakeTool( "imagine_scene", desc, ObjectProp( "", props, required ) ) );
+				}
+
+				// set_reference_image (doc 93 P3) -- READ-SAFE session state (no
+				// autonomy note).  External Headless/GuiFull only (IsRoutableTool),
+				// so its text lives in the compact tables above.
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "name", StringProp( "REQUIRED handle: 1-64 of letters, digits, . _ -, starting with a letter or digit." ) );
+					props.set( "path", StringProp( "PNG or JPEG file, relative to the project root (no `..`, no symlinks). Required unless remove." ) );
+					props.set( "remove", BoolProp( "OPTIONAL: true drops the reference `name` instead (omit path)." ) );
+					std::vector<std::string> required;
+					required.push_back( "name" );
+					tools.push_back( MakeTool( "set_reference_image", "", ObjectProp( "", props, required ) ) );
 				}
 
 				// set_render_anchor (doc 90 slice R1, 2026-08-22) -- READ-SAFE
@@ -3241,6 +3267,9 @@ namespace RISE
 							if( IsHiddenExternalProp( cls, tool, cp ) ) continue;
 							props.set( p.first, CompactSchema( p.second, cls, tool, cp ) );
 						}
+						if( path.empty() )
+							for( const ExternalPropDoc& x : kExternalOnlyProps )
+								if( tool == x.tool ) props.set( x.prop, StringProp( x.text ) );
 						out.set( "properties", props );
 					} else if( m.first == "items" && m.second.isObject() ) {
 						out.set( "items", CompactSchema( m.second, cls, tool, path + "[]" ) );
@@ -3628,6 +3657,7 @@ namespace RISE
 					"environment_scene", // Arc 83 slice 5 (2026-08-13): MUTATING, the clean-room environment pass
 					"frame_scene",       // Arc 83 slice 6 (2026-08-13): MUTATING, the clean-room framing pass
 					"compare_to_reference",
+					"set_reference_image",   // doc 93 P3: read-safe session state (Headless/GuiFull only; see IsRoutableTool)
 					"list_proposals", "resolve_proposal",
 					"save_scene", "new_scene"   // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
 				};
@@ -3654,11 +3684,29 @@ namespace RISE
 					if( name == "new_scene" ) return cls == McpSessionClass::Headless;
 					return true;
 				}
+				// Doc 93 P3: the verbs whose pictures come from files under the
+				// project root, plus the comparison they feed.  Headless and
+				// GuiFull, statically (the list does not change when a reference is
+				// registered; with none, compare_to_reference says what to call).
+				//   InProcess is never armed, so it has no root to read from:
+				// set_reference_image is absent there and the other two keep their
+				// in-app meaning (provider picture, host references).
+				//   GuiReview: the in-app agent under Propose may imagine and
+				// compare, but with pictures that never come from a path it names;
+				// nothing on the Propose surface reads a file it names, and the user
+				// who granted Review was asked about edits, not files.  So the two
+				// path verbs stay hidden there, and compare_to_reference still
+				// follows a host-registered reference, as before.
+				if( name == "set_reference_image" || name == "imagine_scene" || name == "compare_to_reference" ) {
+					if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull ) return true;
+					if( cls == McpSessionClass::InProcess ) return name != "set_reference_image";
+					return name == "compare_to_reference" && session && session->HasReferenceImages();
+				}
 				if( cls == McpSessionClass::InProcess ) return true;
 				static const char* const kHiddenExternal[] = {
-					// provider verbs (F17): need a SetTextCompleter / SetImageGenerator
-					// that no external session has
-					"imagine_scene", "light_scene", "populate_scene", "environment_scene",
+					// provider verbs (F17): need a SetTextCompleter that no external
+					// session has
+					"light_scene", "populate_scene", "environment_scene",
 					"frame_scene", "build_element",
 					// staged-build protocol: external sessions start REFINING (S2)
 					"file_build_plan", "finish_element", "reopen_element", "place_element",
@@ -3691,7 +3739,6 @@ namespace RISE
 				// their staging note points at the hidden list_proposals/resolve_proposal.
 				if( cls == McpSessionClass::Headless && autonomy == AgentAutonomy::Propose &&
 				    AgentRpcVerbIsProposeSafe( name ) ) return false;
-				if( name == "compare_to_reference" ) return session && session->HasReferenceImages();
 				// Under Propose the dispatcher refuses everything outside these two
 				// sets, so the review class advertises exactly them.
 				if( cls == McpSessionClass::GuiReview )

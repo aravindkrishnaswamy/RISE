@@ -361,6 +361,10 @@ namespace
 		// swap); and it is read-safe in IsReadSafeVerb.  Unlike the three
 		// verbs above it unblocks no gate, so there is no stranding argument
 		// -- the first count alone keeps it off.
+		//
+		// Doc 93 P3: `set_reference_image` (and imagine_scene's file form) is
+		// likewise unmetered: session state, no document change, and one
+		// bounded image decode, which costs less than an unmetered `render`.
 		return false;
 	}
 

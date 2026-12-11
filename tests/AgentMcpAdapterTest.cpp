@@ -35,7 +35,9 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <map>
 #include <set>
@@ -48,6 +50,7 @@
 	#include <unistd.h>			// getpid()
 #endif
 #include <vector>
+#include "TestImageBytes.h"
 #include "TestTempDir.h"
 
 using namespace RISE;
@@ -180,6 +183,295 @@ static const std::set<std::string> kExpectDestructive = {
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 	"resolve_proposal", "new_scene" };
+
+//----------------------------------------------------------------------
+// Doc 93 P3: images a harness supplies as files -- set_reference_image,
+// compare_to_reference and imagine_scene, end to end over MCP.
+//----------------------------------------------------------------------
+
+//! One tools/call, unpacked: the result object (parsed back from the text
+//! block), whether it was a tool error, its raw text, and any image block.
+struct ToolReply
+{
+	bool        protocolError = false;
+	bool        isError = false;
+	std::string text;
+	JsonValue   json;
+	std::string imageB64;
+};
+
+static ToolReply CallTool( AgentMcpAdapter& a, const std::string& tool, const std::string& argsJson )
+{
+	static double id = 20000;
+	id += 1;
+	JsonValue args; std::string err;
+	Check( JsonParse( argsJson, args, err ), "P3 test arguments parse: " + argsJson );
+	const JsonValue env = ParseResponse( a.HandleLine( ReqToolCall( id, tool, args ) ), id );
+	ToolReply r;
+	if( env.has( "error" ) ) { r.protocolError = true; r.text = JsonSerialize( env.get( "error" ) ); return r; }
+	r.isError = env.get( "result" ).get( "isError" ).asBool( true );
+	const JsonValue& content = env.get( "result" ).get( "content" );
+	for( std::size_t i = 0; i < content.size(); ++i ) {
+		if( content.at( i ).get( "type" ).asString() == "image" ) r.imageB64 = content.at( i ).get( "data" ).asString();
+		else r.text = content.at( i ).get( "text" ).asString();
+	}
+	JsonParse( r.text, r.json, err );
+	return r;
+}
+
+static std::string Field( const ToolReply& r, const char* f ) { return r.json.get( f ).asString(); }
+
+static void TestP3ImageFiles()
+{
+	namespace fs = std::filesystem;
+	using namespace RISE::TestSupport;
+	std::printf( "[93-P3] images supplied as files: set_reference_image, compare_to_reference, imagine_scene\n" );
+
+	std::error_code ec;
+	const fs::path base = fs::path( ScratchTestRoot( "rise_mcp_p3_" ) );
+	fs::remove_all( base, ec );
+	const fs::path root = base / "project", outside = base / "outside";
+	fs::create_directories( root / "refs" );
+	fs::create_directories( outside );
+	auto put = []( const fs::path& p, const std::string& b ) { std::ofstream( p, std::ios::binary ).write( b.data(), (std::streamsize)b.size() ); };
+	put( root / "scene.RISEscene", kScene );
+	put( root / "refs" / "grey.png", SolidPng( 24, 24, 128, 128, 128 ) );
+	put( root / "refs" / "red.png", SolidPng( 24, 24, 255, 0, 0 ) );
+	put( root / "refs" / "wide.png", SolidPng( 1024, 512, 10, 200, 30 ) );
+	put( root / "refs" / "photo.jpg", SmallJpeg() );
+	put( root / "refs" / "photo_named.png", SmallJpeg() );
+	put( root / "refs" / "notes.png", "TOP-SECRET-NOTES this is not a picture" );
+	put( outside / "secret.png", SolidPng( 24, 24, 1, 2, 3 ) );
+	fs::create_symlink( outside / "secret.png", root / "refs" / "link.png" );
+
+	std::unique_ptr<AgentSession> owned = AgentSession::LoadFromFile( ( root / "scene.RISEscene" ).string(),
+		AgentAuthority::Owner, AgentSession::AgentSessionMode::Refining );
+	Check( owned != nullptr, "P3 the fixture loads" );
+	if( !owned ) return;
+	// A provider that must never be reached from an external session.
+	int providerCalls = 0;
+	{
+		AgentSession::AgentImageGenerator gen;
+		gen.supported = true; gen.providerName = "gemini"; gen.modelId = "must-not-run";
+		gen.generate = [&providerCalls]( const std::string& ) { ++providerCalls; return AgentSession::AgentImageGenOutcome(); };
+		owned->SetImageGenerator( std::move( gen ) );
+	}
+	AgentMcpAdapter a( std::move( owned ), AgentAutonomy::Commit, McpSessionClass::Headless );
+	const std::string before = CallTool( a, "read_document", "{}" ).text;
+
+	// --- nothing registered: compare says what to call, even for a malformed call.
+	for( const char* args : { "{\"reference\":\"photo\"}", "{}" } ) {
+		const ToolReply r = CallTool( a, "compare_to_reference", args );
+		Check( !r.protocolError && r.isError && r.text.find( "set_reference_image" ) != std::string::npos,
+		       "P3 compare_to_reference with no reference names set_reference_image (" + r.text.substr( 0, 160 ) + ")" );
+	}
+
+	// --- register, compare.
+	ToolReply r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/grey.png\"}" );
+	Check( !r.isError && r.json.get( "ok" ).asBool( false ) && Field( r, "status" ) == "registered" &&
+	       r.json.get( "width" ).asNumber() == 24 && r.json.get( "references" ).size() == 1 && r.imageB64.empty(),
+	       "P3 a PNG under the root registers (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "compare_to_reference", "{\"reference\":\"grey\"}" );
+	const double greyRmse = r.json.get( "rmse" ).asNumber( -1 );
+	Check( !r.isError && greyRmse >= 0 && r.json.get( "width" ).asNumber() == 24 && !r.imageB64.empty(),
+	       "P3 compare_to_reference measures against it and returns the composite image block (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "compare_to_reference", "{\"reference\":\"nope\"}" );
+	Check( r.isError && r.text.find( "grey" ) != std::string::npos, "P3 an unknown name lists the registered ones" );
+
+	// --- replace: same name, different picture, different measurement; a failed replace keeps it.
+	r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/red.png\"}" );
+	Check( Field( r, "status" ) == "replaced" && r.json.get( "references" ).size() == 1, "P3 the same name replaces" );
+	const double redRmse = CallTool( a, "compare_to_reference", "{\"reference\":\"grey\",\"visual\":false}" ).json.get( "rmse" ).asNumber( -1 );
+	Check( redRmse >= 0 && redRmse != greyRmse, "P3 the replaced picture is the one measured" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"grey\",\"path\":\"refs/notes.png\"}" );
+	Check( !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == "not_an_image" && r.text.find( "SECRET" ) == std::string::npos,
+	       "P3 a non-image is refused by content, quoting none of it (" + r.text + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"grey\",\"visual\":false}" ).json.get( "rmse" ).asNumber( -1 ) == redRmse,
+	       "P3 a failed replacement keeps the earlier picture" );
+
+	// --- a JPEG, by content whatever its name; and a large picture reduced to the preview cap.
+	r = CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/photo.jpg\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "width" ).asNumber() == 32 && r.json.get( "height" ).asNumber() == 16,
+	       "P3 a JPEG registers (" + r.text.substr( 0, 200 ) + ")" );
+	Check( !CallTool( a, "compare_to_reference", "{\"reference\":\"jpg\"}" ).isError, "P3 a JPEG reference compares" );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"jpg\",\"path\":\"refs/photo_named.png\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 a JPEG named .png is still read as the JPEG it is" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"wide\",\"path\":\"" + ( fs::canonical( root ) / "refs" / "wide.png" ).string() + "\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "sourceWidth" ).asNumber() == 1024 &&
+	       r.json.get( "width" ).asNumber() == AgentSession::kFileReferenceMaxEdge && r.json.get( "height" ).asNumber() == 128,
+	       "P3 an absolute path under the root works, and the long edge is reduced to the preview cap (" + r.text.substr( 0, 240 ) + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"wide\",\"visual\":false}" ).json.get( "width" ).asNumber() == 256,
+	       "P3 the comparison renders at the reduced size, never the file's" );
+
+	// --- the path jail, as the verb reports it.
+	struct Bad { const char* path; const char* reason; };
+	const std::string outsideAbs = ( outside / "secret.png" ).string();
+	const Bad badPaths[] = { { "../outside/secret.png", "bad_path" }, { "~/x.png", "bad_path" }, { "refs/link.png", "symlink" },
+	                         { "refs/none.png", "not_found" }, { "refs", "not_a_file" }, { outsideAbs.c_str(), "outside_root" },
+	                         { "/no/such/place.png", "outside_root" } };
+	for( const Bad& b : badPaths ) {
+		for( const char* verb : { "set_reference_image", "imagine_scene" } ) {
+			r = CallTool( a, verb, std::string( "{\"name\":\"x\",\"description\":\"d\",\"" ) +
+				( std::string( verb ) == "imagine_scene" ? "imagePath" : "path" ) + "\":\"" + b.path + "\"}" );
+			Check( !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
+			       std::string( "P3 " ) + verb + " refuses `" + b.path + "` as " + b.reason + " (" + r.text.substr( 0, 200 ) + ")" );
+		}
+	}
+
+	// --- decode bombs and damaged files: a category, before any full decode.
+	std::string scans;
+	for( int i = 0; i < 300; ++i ) scans += "\xFF\xDA";
+	struct BadImage { const char* file; std::string bytes; const char* reason; };
+	const BadImage badImages[] = {
+		{ "bomb.png",      PngClaiming( 100000, 100000 ),                        "bad_dimensions" },
+		{ "maxed.png",     PngClaiming( 0x7FFFFFFF, 0x7FFFFFFF ),                "bad_dimensions" },
+		{ "over.png",      PngClaiming( 4097, 4096 ),                            "bad_dimensions" },
+		{ "zero.png",      PngClaiming( 0, 64 ),                                 "bad_dimensions" },
+		{ "tiny.png",      SolidPng( 8, 8, 1, 1, 1 ),                            "bad_dimensions" },
+		{ "bomb.jpg",      JpegClaiming( 65000, 65000 ),                         "bad_dimensions" },
+		{ "scans.jpg",     SmallJpeg() + scans,                                  "decode_failed" },
+		{ "cut.png",       SolidPng( 24, 24, 9, 9, 9 ).substr( 0, 400 ),         "decode_failed" },
+		{ "short.png",     PngClaiming( 64, 64 ),                                "decode_failed" },
+		{ "cut.jpg",       SmallJpeg().substr( 0, 260 ),                         "decode_failed" },
+		{ "sig.png",       std::string( "\x89PNG\r\n\x1a\n", 8 ),                 "decode_failed" },
+		{ "text.jpg",      "hello",                                              "not_an_image" },
+		{ "empty.png",     "",                                                   "not_an_image" },
+		{ "gif.png",       std::string( "GIF89a\x01\x00\x01\x00\x00\x00\x00;", 14 ), "not_an_image" } };
+	for( const BadImage& b : badImages ) {
+		put( root / "refs" / b.file, b.bytes );
+		r = CallTool( a, "set_reference_image", std::string( "{\"name\":\"bad\",\"path\":\"refs/" ) + b.file + "\"}" );
+		Check( !r.isError && !r.json.get( "ok" ).asBool( true ) && Field( r, "reason" ) == b.reason,
+		       std::string( "P3 " ) + b.file + " is refused as " + b.reason + " (" + r.text.substr( 0, 240 ) + ")" );
+	}
+	// The pixel cap is inclusive, and a header at the cap still needs real pixels.
+	put( root / "refs" / "atcap.png", PngClaiming( 4096, 4096 ) );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/atcap.png\"}" ), "reason" ) == "decode_failed",
+	       "P3 4096x4096 passes the header cap (and then fails to decode: no pixels)" );
+	// Ancillary chunks never reach libpng: an unknown CRITICAL chunk, which libpng refuses, is dropped with them.
+	put( root / "refs" / "extra.png", SolidPng( 24, 24, 5, 5, 5, PngChunk( "zTXt", std::string( "k\0\0junk", 7 ) ) + PngChunk( "ABCD", "x" ) ) );
+	Check( CallTool( a, "set_reference_image", "{\"name\":\"extra\",\"path\":\"refs/extra.png\"}" ).json.get( "ok" ).asBool( false ),
+	       "P3 only the pixel-carrying PNG chunks reach the decoder" );
+	// File size: refused from the size alone.
+	put( root / "refs" / "big.png", "x" );
+	fs::resize_file( root / "refs" / "big.png", AgentSession::kProjectImageMaxFileBytes + 1, ec );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"bad\",\"path\":\"refs/big.png\"}" ), "reason" ) == "too_large",
+	       "P3 a file over the byte cap is too_large" );
+
+	// --- names, count, remove, and call shape.
+	for( const std::string& bad : { std::string( "" ), std::string( "a b" ), std::string( ".hid" ), std::string( "a/b" ), std::string( 65, 'n' ) } )
+		Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"" + bad + "\",\"path\":\"refs/grey.png\"}" ), "reason" ) == "bad_name",
+		       "P3 reference name `" + bad + "` is refused" );
+	for( const char* bad : { "{}", "{\"name\":\"a\"}", "{\"name\":\"a\",\"path\":\"refs/grey.png\",\"remove\":true}", "{\"name\":\"a\",\"path\":3}",
+	                         "{\"name\":\"a\",\"remove\":1}", "{\"name\":7,\"path\":\"refs/grey.png\"}" } )
+		Check( CallTool( a, "set_reference_image", bad ).text.find( "-32602" ) != std::string::npos, std::string( "P3 a wrongly shaped call is -32602: " ) + bad );
+	// grey, jpg, wide, extra are registered: four more fill the set of eight.
+	for( int i = 0; i < 4; ++i )
+		Check( CallTool( a, "set_reference_image", "{\"name\":\"n" + std::to_string( i ) + "\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 reference " + std::to_string( 5 + i ) + " of 8 registers" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"ninth\",\"path\":\"refs/grey.png\"}" );
+	Check( Field( r, "reason" ) == "too_many" && r.json.get( "references" ).size() == 8, "P3 a ninth reference is refused" );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"path\":\"refs/red.png\"}" ), "status" ) == "replaced",
+	       "P3 a full set still replaces" );
+	r = CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"remove\":true}" );
+	Check( Field( r, "status" ) == "removed" && r.json.get( "references" ).size() == 7, "P3 remove:true drops one" );
+	Check( Field( CallTool( a, "set_reference_image", "{\"name\":\"n0\",\"remove\":true}" ), "reason" ) == "unknown_name", "P3 removing it twice says so" );
+
+	// --- imagine_scene by file.
+	r = CallTool( a, "imagine_scene", "{\"description\":\"a red sphere\"}" );
+	Check( !r.isError && !r.json.get( "ok" ).asBool( true ) && r.json.get( "needsImage" ).asBool( false ) &&
+	       Field( r, "message" ).find( "imagePath" ) != std::string::npos && !r.json.has( "provider" ) && !r.json.has( "model" ),
+	       "P3 imagine_scene without imagePath explains how to supply one (" + r.text.substr( 0, 200 ) + ")" );
+	r = CallTool( a, "render", "{\"samples\":1,\"imageMaxEdge\":24}" );
+	Check( !r.json.has( "sceneTarget" ), "P3 no target yet: a render carries no sceneTarget" );
+	r = CallTool( a, "imagine_scene", "{\"description\":\"a red sphere\",\"imagePath\":\"refs/wide.png\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && r.json.get( "imagined" ).asBool( false ) && r.json.get( "width" ).asNumber() == 512 &&
+	       r.json.get( "height" ).asNumber() == 256 && !r.imageB64.empty(),
+	       "P3 imagine_scene{imagePath} sets the target and returns it as an image (" + r.text.substr( 0, 200 ) + ")" );
+	Check( !r.json.has( "provider" ) && !r.json.has( "model" ) && r.text.find( "gemini" ) == std::string::npos && r.text.find( "provider" ) == std::string::npos,
+	       "P3 nothing attributes the harness's picture to a provider" );
+	r = CallTool( a, "render", "{\"samples\":1,\"imageMaxEdge\":24}" );
+	const JsonValue st = r.json.get( "sceneTarget" );
+	Check( st.isObject() && st.get( "targetWidth" ).asNumber() == 512 && st.get( "composite" ).asBool( false ) &&
+	       st.get( "compositeWidth" ).asNumber() == 24 && st.get( "compositeHeight" ).asNumber() == 24 + 2 + 12 && !r.imageB64.empty(),
+	       "P3 the next full-frame render shows the target above it (" + JsonSerialize( st ) + ")" );
+	r = CallTool( a, "imagine_scene", "{\"description\":\"again\",\"imagePath\":\"refs/photo.jpg\"}" );
+	Check( r.json.get( "replacedPreviousTarget" ).asBool( false ) && r.json.get( "width" ).asNumber() == 32, "P3 a second picture (a JPEG) replaces the target" );
+	Check( CallTool( a, "imagine_scene", "{\"description\":\"d\",\"imagePath\":5}" ).text.find( "-32602" ) != std::string::npos, "P3 a non-string imagePath is -32602" );
+	Check( Field( CallTool( a, "imagine_scene", "{\"description\":\"" + std::string( AgentSession::kImagineDescriptionMaxBytes + 1, 'd' ) + "\",\"imagePath\":\"refs/red.png\"}" ), "reason" ) == "bad_description",
+	       "P3 an over-long description is refused" );
+	Check( providerCalls == 0, "P3 an external session never reaches the installed provider" );
+	Check( CallTool( a, "read_document", "{}" ).text == before, "P3 the document and its headVersion are untouched by all of it" );
+
+	// --- new_scene starts with neither.
+	r = CallTool( a, "new_scene", "{\"path\":\"next.RISEscene\"}" );
+	Check( r.json.get( "ok" ).asBool( false ) && Field( r, "message" ).find( "reference images" ) != std::string::npos,
+	       "P3 new_scene says the references and target were dropped (" + r.text.substr( 0, 240 ) + ")" );
+	Check( CallTool( a, "compare_to_reference", "{\"reference\":\"grey\"}" ).text.find( "no reference image is registered" ) != std::string::npos,
+	       "P3 after new_scene no reference is registered" );
+	Check( !CallTool( a, "render", "{\"samples\":1,\"width\":24,\"height\":24,\"imageMaxEdge\":24}" ).json.has( "sceneTarget" ), "P3 after new_scene there is no scene target" );
+
+	auto open = [&]( AgentAuthority auth ) {
+		return AgentSession::LoadFromFile( ( root / "scene.RISEscene" ).string(), auth, AgentSession::AgentSessionMode::Refining );
+	};
+	// --- an untitled window (declared scene path ""): refused, with what to do.
+	{
+		std::unique_ptr<AgentSession> u = open( AgentAuthority::Owner );
+		u->SetDeclaredScenePath( "" );
+		AgentMcpAdapter g( std::move( u ), AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		r = CallTool( g, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" );
+		Check( Field( r, "reason" ) == "no_project_root" && Field( r, "message" ).find( "save the scene first" ) != std::string::npos,
+		       "P3 an untitled scene refuses a reference and says to save first (" + r.text + ")" );
+		Check( Field( CallTool( g, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" ), "reason" ) == "no_project_root",
+		       "P3 an untitled scene refuses a target image" );
+	}
+	// --- a read-only session may still look: all three are session state, not edits.
+	{
+		AgentMcpAdapter ro( open( AgentAuthority::Owner ), AgentAutonomy::Read, McpSessionClass::Headless );
+		Check( CallTool( ro, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ) &&
+		       !CallTool( ro, "compare_to_reference", "{\"reference\":\"a\"}" ).isError &&
+		       CallTool( ro, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" ).json.get( "ok" ).asBool( false ),
+		       "P3 all three work under --read-only" );
+	}
+	// --- the in-app class: no new verb, no new parameter, and imagePath does nothing.
+	{
+		int calls = 0;
+		std::unique_ptr<AgentSession> u = open( AgentAuthority::Owner );
+		AgentSession::AgentImageGenerator gen;
+		gen.supported = true; gen.providerName = "gemini"; gen.modelId = "m";
+		gen.generate = [&calls]( const std::string& ) {
+			++calls;
+			AgentSession::AgentImageGenOutcome o;
+			const std::string png = SolidPng( 32, 32, 7, 8, 9 );
+			o.ok = true; o.bytes.assign( png.begin(), png.end() ); o.mimeType = "image/png";
+			return o;
+		};
+		u->SetImageGenerator( std::move( gen ) );
+		AgentMcpAdapter in( std::move( u ), AgentAutonomy::Commit, McpSessionClass::InProcess );
+		Check( CallTool( in, "set_reference_image", "{\"name\":\"a\",\"path\":\"refs/grey.png\"}" ).text.find( "-32601" ) != std::string::npos,
+		       "P3 InProcess does not route set_reference_image" );
+		r = CallTool( in, "imagine_scene", "{\"description\":\"d\",\"imagePath\":\"refs/grey.png\"}" );
+		Check( calls == 1 && Field( r, "provider" ) == "gemini" && r.json.get( "width" ).asNumber() == 32,
+		       "P3 InProcess imagine_scene still asks the provider and ignores imagePath" );
+		r = CallTool( in, "compare_to_reference", "{\"reference\":\"a\"}" );
+		Check( r.isError && r.text.find( "unknown reference 'a'" ) != std::string::npos && r.text.find( "set_reference_image" ) == std::string::npos,
+		       "P3 InProcess compare_to_reference keeps its own refusal text" );
+		AgentRpcDispatcher raw( open( AgentAuthority::Owner ) );
+		const std::string rr = raw.HandleLine( Req( 1, "set_reference_image", [] { JsonValue p = JsonValue::MakeObject();
+			p.set( "name", JsonValue::MakeString( "a" ) ); p.set( "path", JsonValue::MakeString( "refs/grey.png" ) ); return p; }() ) );
+		Check( rr.find( "\"unavailable\"" ) != std::string::npos, "P3 an unarmed session has no root to read from (" + rr.substr( 0, 200 ) + ")" );
+	}
+	// --- the advertised schema differs by class exactly as the behaviour does.
+	for( McpSessionClass cls : { McpSessionClass::InProcess, McpSessionClass::Headless, McpSessionClass::GuiFull } ) {
+		AgentMcpAdapter x( nullptr, AgentAutonomy::Commit, cls );
+		const JsonValue env = ParseResponse( x.HandleLine( Req( 9700, "tools/list", JsonValue::MakeObject() ) ), 9700 );
+		const JsonValue& t = env.get( "result" ).get( "tools" );
+		for( std::size_t i = 0; i < t.size(); ++i )
+			if( t.at( i ).get( "name" ).asString() == "imagine_scene" )
+				Check( t.at( i ).get( "inputSchema" ).get( "properties" ).has( "imagePath" ) == ( cls != McpSessionClass::InProcess ),
+				       "P3 imagePath is advertised to the external classes only" );
+	}
+	fs::remove_all( base, ec );
+}
 
 int main()
 {
@@ -1392,7 +1684,7 @@ int main()
 		}
 		Check( !AgentRpcVerbIsReadSafe( "insert_chunk" ), "S1 sanity: insert_chunk is not read-safe" );
 		// Session-state mutators are read-safe for AUTONOMY but not read-only HINTS.
-		for( const char* v : { "set_render_anchor", "file_build_plan", "finish_element", "reopen_element", "imagine_scene", "render_cancel" } )
+		for( const char* v : { "set_render_anchor", "file_build_plan", "finish_element", "reopen_element", "imagine_scene", "render_cancel", "set_reference_image" } )
 			Check( AgentRpcVerbIsReadSafe( v ), std::string( "S1 sanity: " ) + v + " is on the read-safe autonomy list" );
 	}
 
@@ -1461,19 +1753,23 @@ int main()
 			"scene_inventory", "light_scene", "populate_scene", "environment_scene", "frame_scene",
 			"compare_to_reference", "list_proposals", "resolve_proposal",
 			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
-			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" };   // doc 92 S11
+			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
+			"set_reference_image" };   // doc 93 P3: Headless/GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 60, "S3 literal tool roster has 60 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs)" );
+		Check( kAllCount == 61, "S3 literal tool roster has 61 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
 			// S9 review: GuiFull hides the 4 sim-control verbs.
 			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  43, 52000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  38, 52000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    43, 52000 },
-			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 35, 52000 },
+			// Doc 93 P3: +set_reference_image, compare_to_reference and imagine_scene in Headless
+			// (every posture: all three are read-safe) and GuiFull; GuiReview unchanged.  The byte
+			// gate of those rows is doc 93 decision 6's.
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  46, 62000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  41, 62000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    46, 62000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 38, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
 		for( const ClassCase& c : cases ) {
@@ -1571,8 +1867,8 @@ int main()
 				return m;
 			};
 			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
-			for( const char* n : { "light_scene", "imagine_scene", "build_element", "file_build_plan", "place_element",
-			                       "resolve_proposal", "list_proposals", "compare_to_reference", "render_status",
+			for( const char* n : { "light_scene", "build_element", "file_build_plan", "place_element",
+			                       "resolve_proposal", "list_proposals", "render_status",
 			                       "render_wait", "render_cancel", "sim_bake" } )
 				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
 			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render",
@@ -1590,7 +1886,8 @@ int main()
 			Check( rv.count( "list_proposals" ) == 1, "S3 GuiReview shows list_proposals" );
 			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
 			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_cancel", "resolve_proposal",
-			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
+			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
+			                       "set_reference_image", "imagine_scene", "compare_to_reference" } )
 				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );
 			for( const char* n : { "propose_patch", "insert_chunks", "remove_chunks", "set_render_anchor", "read_viewport", "sim_param_get" } )
 				Check( rv.count( n ) == 1, std::string( "S3 GuiReview keeps '" ) + n + "'" );
@@ -1608,15 +1905,17 @@ int main()
 				       "S3 render's `mode` keeps its generated view-mode list" );
 			}
 
-			// compare_to_reference appears once a host registers a reference.
+			// Doc 93 P3: the list does not depend on session state.  compare_to_reference is listed
+			// with no session and no reference (the rows above); only GuiReview still follows a
+			// host-registered reference.
 			std::ifstream in( "scenes/Templates/empty_starter.RISEscene", std::ios::binary );
 			std::string starter( ( std::istreambuf_iterator<char>( in ) ), std::istreambuf_iterator<char>() );
 			const std::string path = WriteTemp( "rise_mcp_adapter_s3_starter.RISEscene", starter );
-			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( path );
+			std::unique_ptr<AgentSession> u = AgentSession::LoadFromFile( path, AgentAuthority::External );
 			Check( u != nullptr, "S3 loaded a session for the reference-image check" );
 			if( u ) {
 				AgentSession* raw = u.get();
-				AgentMcpAdapter a( std::move( u ), AgentAutonomy::Commit, McpSessionClass::Headless );
+				AgentMcpAdapter a( std::move( u ), AgentAutonomy::Propose, McpSessionClass::GuiReview );
 				auto has = [&]( int id ) {
 					JsonValue env = ParseResponse( a.HandleLine( Req( id, "tools/list", JsonValue::MakeObject() ) ), id );
 					const JsonValue& t = env.get( "result" ).get( "tools" );
@@ -1624,10 +1923,10 @@ int main()
 						if( t.at( i ).get( "name" ).asString() == "compare_to_reference" ) return true;
 					return false;
 				};
-				Check( !has( 9403 ), "S3 compare_to_reference is hidden with no registered references" );
+				Check( !has( 9403 ), "S3 GuiReview hides compare_to_reference with no host-registered reference" );
 				AgentReferenceImage ref; ref.name = "view1"; ref.pngBytes = "x";
 				raw->SetReferenceImages( std::vector<AgentReferenceImage>( 1, ref ) );
-				Check( has( 9404 ), "S3 compare_to_reference appears once a reference is registered" );
+				Check( has( 9404 ), "S3 GuiReview shows compare_to_reference once the HOST registers one" );
 			}
 			std::remove( path.c_str() );
 		}
@@ -1783,7 +2082,10 @@ int main()
 			const std::set<std::string> rev  = listUris( McpSessionClass::GuiReview, AgentAutonomy::Propose );
 			const std::set<std::string> inp  = listUris( McpSessionClass::InProcess, AgentAutonomy::Commit );
 			Check( head.count( "rise://tools/render" ) == 1 && head.count( "rise://tools/list_proposals" ) == 0 &&
-			       head.count( "rise://tools/compare_to_reference" ) == 0, "P3 Headless lists guides for routable tools only (no list_proposals, no compare_to_reference)" );
+			       head.count( "rise://tools/sim_bake" ) == 0, "P3 Headless lists guides for routable tools only (no list_proposals, no sim_bake)" );
+			for( const char* g : { "set_reference_image", "imagine_scene", "compare_to_reference" } )
+				Check( head.count( std::string( "rise://tools/" ) + g ) == 1 && rev.count( std::string( "rise://tools/" ) + g ) == 0,
+				       std::string( "93-P3 the " ) + g + " guide is served to Headless and not to GuiReview" );
 			Check( rev.count( "rise://tools/list_proposals" ) == 1 && rev.count( "rise://tools/add_wear" ) == 0 && rev.count( "rise://tools/propose_patch" ) == 1,
 			       "P3 GuiReview lists list_proposals and propose_patch but not add_wear" );
 			Check( inp.count( "rise://tools/list_proposals" ) == 1 && inp.count( "rise://tools/add_wear" ) == 1, "P3 InProcess lists every guide" );
@@ -1910,6 +2212,8 @@ int main()
 			       "S7 " + label + ": a relative cache under the scene directory applies (" + text2.substr( 0, 200 ) + ")" );
 		}
 	}
+
+	TestP3ImageFiles();
 
 	//----------------------------------------------------------------------
 	// No-head bootstrap: an AgentMcpAdapter constructed with a NULL
