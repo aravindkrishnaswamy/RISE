@@ -482,6 +482,9 @@ namespace RISE
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
 			std::string& error ) = 0;
+
+		//! Internal lifecycle query, appended after existing private virtual slots.
+		virtual bool HasTimeVaryingAssets() { return false; }
 	};
 
 
