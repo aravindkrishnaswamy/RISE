@@ -243,5 +243,56 @@ void ThreadAndMacroGravity() {
  Check(serial.macroElapsed==0 && parallel.macroElapsed==0,"macro completion resets elapsed marker");
 }
 
+void CondensingSettlingLimit() {
+ std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"condensing settling record: "+e);
+ water.absorptionEfficiency=0;GridDomain domain;
+ // Negligible positive mass change must approach the ordinary Stokes
+ // trajectory continuously. Slightly cooler gas prevents the psychrometric
+ // cap from removing this weak condensation before the position commit.
+ const double dropTemperature=301,radius=1e-6,dt=0.01;
+ const double x=water.SaturationPressure(dropTemperature,1)/water.referencePressure;
+ const double surfaceFraction=x*water.molarMass/(x*water.molarMass+(1-x)*28.97);
+ auto state=Droplet(water,dropTemperature,radius);const double initialMass=state.mass[0];
+ std::vector<CellShadow> cells(1);cells[0].medium=Gas(water,300,surfaceFraction+1e-10);
+ cells[0].medium.gravity={{0,0,-9.80665}};
+ Check(InitializeCellShadows(water,cells,300,e),"condensing settling initialization: "+e);
+ const double tau=2*water.density*radius*radius/(9*cells[0].medium.viscosity);
+ const double expected=cells[0].medium.gravity[2]*tau*(dt-tau*(-std::expm1(-dt/tau)));
+ std::vector<CellLedger> ledger;
+ if(Advance(water,domain,state,cells,dt,dt,ledger,1,"weak-condensation settling step")) {
+  const double relativeGrowth=state.mass[0]/initialMass-1;
+  Check(relativeGrowth>0 && relativeGrowth<1e-6,"settling fixture changes mass by less than one ppm");
+  Check(std::fabs(state.velocity[2][0]/(cells[0].medium.gravity[2]*tau)-1)<0.02,
+   "weak-condensation terminal settling velocity stays within two percent");
+  const double relativeError=std::fabs(state.position[2][0]/expected-1);
+  Check(relativeError<0.02,"weak-condensation settling displacement stays within two percent");
+  if(relativeError>=0.02)std::cerr<<"  displacement="<<state.position[2][0]<<" expected="<<expected
+   <<" relativeGrowth="<<relativeGrowth<<" relativeError="<<relativeError<<'\n';
+ }
 }
-int main(){CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
+void SubBoilingBurnoutPsychrometricCap() {
+ std::string e;SubstanceRecord water;Check(FindSubstance("water",water,e),"burnout cap record: "+e);
+ water.absorptionEfficiency=0;GridDomain domain;
+ // With no radiation and both phases at 260 K, a diffusive burnout cannot
+ // reach the 373.15 K boiling plateau. Its zero-mass enthalpy sentinel must
+ // therefore not grant the universal boiling exemption in Stage 2A.
+ const double temperature=260,dt=1;
+ auto state=Droplet(water,temperature,0.6e-6,1e14);
+ std::vector<CellShadow> cells(1);cells[0].medium=Gas(water,temperature);
+ Check(InitializeCellShadows(water,cells,250,e),"sub-boiling burnout cap initialization: "+e);
+ ParcelStep trial;
+ Check(AdvanceParcel(water,state.Get(0),cells[0].medium,dt,trial,e),"sub-boiling burnout provisional solve: "+e);
+ Check(trial.parcel.mass==0 && trial.radiationEnergy==0,"cap fixture has purely diffusive provisional burnout");
+ const double x=water.SaturationPressure(temperature,1)/water.referencePressure;
+ const double surfaceFraction=x*water.molarMass/(x*water.molarMass+(1-x)*28.97);
+ const double cap=cells[0].medium.density*surfaceFraction/(1-surfaceFraction);
+ std::vector<CellLedger> ledger;
+ if(Advance(water,domain,state,cells,dt,dt,ledger,1,"sub-boiling burnout capped step")) {
+  Check(ledger[0].mass>0,"sub-boiling burnout fixture deposits vapor");
+  Check(ledger[0].mass<=cap*(1+2e-12),"sub-boiling burnout respects Stage-2A psychrometric cap");
+  if(ledger[0].mass>cap*(1+2e-12))std::cerr<<"  vaporDeposit="<<ledger[0].mass<<" cap="<<cap<<'\n';
+ }
+}
+
+}
+int main(){CondensingSettlingLimit();SubBoilingBurnoutPsychrometricCap();CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
