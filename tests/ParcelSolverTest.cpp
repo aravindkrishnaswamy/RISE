@@ -63,8 +63,8 @@ struct MediumExchange:IPortExchange {
  PortStatus Accept(const std::string&,double,std::shared_ptr<const Bytes>& value,std::string&)override{++accepted;value=payload;return PortStatus::Ready;}
 };
 struct Offers: IPortExchange {
- std::map<std::string,Bytes> values; double lastTime=-1;
- bool Offer(const std::string& name,double time,std::shared_ptr<const Bytes> value,std::string&) override {lastTime=time;values[name]=*value;return true;}
+ std::map<std::string,Bytes> values; std::map<double,Bytes> sourceHistory; double lastTime=-1;
+ bool Offer(const std::string& name,double time,std::shared_ptr<const Bytes> value,std::string&) override {lastTime=time;values[name]=*value;if(name=="continuum_sources")sourceHistory[time]=*value;return true;}
  PortStatus Accept(const std::string&,double,std::shared_ptr<const Bytes>&,std::string&) override {return PortStatus::Unbound;}
 };
 double F32(std::uint32_t bits){float f=0;std::memcpy(&f,&bits,4);return f;}
@@ -214,5 +214,37 @@ int main(){
  RISECBOR64::Encode(Changed(corrupted,"last_sources",V::BytesValue(wrongSources)),badState);
  auto wrongSourceRestore=New(Params(),rd,error);
  Check(wrongSourceRestore && !wrongSourceRestore->Restore(badState,error),"checkpoint refuses source channels with incompatible units");
+ // G review: an empty accepted population must still emit valid empty points.
+ auto emptyPopulation=New(Changed(Params(),"parcel_count",V::Unsigned(0)),rd,error);Sink emptySink;
+ bool emptyOK=emptyPopulation && emptyPopulation->Start(error) && Finish(*emptyPopulation,emptySink,error);
+ if(emptyOK){PointsFrame emptyPoints;emptyOK=DecodePoints(emptySink.frames[{3,"parcels"}],std::size_t(64)<<20,emptyPoints,error) && emptyPoints.Count()==0;}
+ Check(emptyOK,"zero-count population publishes valid empty frames: "+error);
+
+ // The identical empty-frame boundary is reached naturally by full evaporation.
+ V burnoutParams=Changed(Changed(Changed(Changed(Params(),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000)),"head_floor",V::Float(200));
+ auto burnout=New(burnoutParams,rd,error);Sink burnoutSink;
+ bool burnoutOK=burnout && burnout->Start(error) && Finish(*burnout,burnoutSink,error);
+ if(burnoutOK){PointsFrame extinct;burnoutOK=DecodePoints(burnoutSink.frames[{3,"parcels"}],std::size_t(64)<<20,extinct,error) && extinct.Count()==0;}
+ Check(burnoutOK,"micron burnout completes with valid zero-survivor frames: "+error);
+
+ // Contract section 8 requires an offer at every published output, including
+ // an output strictly inside an externally requested macro interval.
+ auto spanning=New(hotParams,rd,error);Sink spanningSink;Offers spanningOffers;
+ bool spanningOK=spanning && spanning->Start(error) && spanning->Advance(initial,spanningSink,&spanningOffers,nullptr,result,error)
+  && spanning->Advance(macro,spanningSink,&spanningOffers,nullptr,result,error);
+ Check(spanningOK && spanningOffers.sourceHistory.count(1.0/32)==1
+  && spanningOffers.sourceHistory[1.0/32]==spanningSink.frames[{1,"continuum_sources"}],
+  "macro spanning outputs offers the cached source payload at t=0.03125 (offers="+std::to_string(spanningOffers.sourceHistory.count(1.0/32))+")");
+ // A stopped macro retains its held physics, but NextOutput still requests
+ // precisely the next output index, not the remainder of that macro.
+ auto singleOutput=New(hotParams,rd,error);Sink singleOutputSink;StopInside singleOutputStop;
+ bool singleOK=singleOutput && singleOutput->Start(error)
+  && singleOutput->Advance(macro,singleOutputSink,nullptr,&singleOutputStop,result,error)
+  && result.status==AdvanceResult::Status::Stopped;
+ const auto previousIndex=singleOutput?singleOutput->Position().nextIndex:-1;
+ if(singleOK)singleOK=singleOutput->Advance({},singleOutputSink,nullptr,nullptr,result,error);
+ Check(singleOK && result.framesPublished==2 && result.position.nextIndex==previousIndex+1
+  && result.position.time==1.0/32,
+  "NextOutput after stopped macro publishes one index at t=0.03125 (payloads="+std::to_string(result.framesPublished)+", time="+std::to_string(result.position.time)+")");
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
