@@ -738,6 +738,7 @@ void Usage(std::ostream& err)
 		"options: --checkpoint-seconds S  --budget-mb N  --stop-after-frames N  --force (bake)\n"
 		"         --gpu-lock PATH  --no-upstream (scene bake)  --expect-key NAME=KEY (scene bake/resume)\n"
 		"         --expect-cache NAME=DIR  --expect-upstream NAME=UP (scene bake/resume: confine the writes)\n"
+		"         --expect-root DEVICE:INODE:PATH (with --expect-cache)\n"
 		"         --requester LABEL  --wall-limit S  --disk-limit BYTES  -- (end of options)\n"
 		"exit: 0 finished, 1 failed, 2 usage, 3 stopped (resumable)\n";
 	const auto ids=RegisteredSolvers();
@@ -895,6 +896,17 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 		else if (a=="--expect-upstream") {
 			if (i+1>=args.size() || !pairOf(args[++i],false,options.expectUpstreams)) { Usage(err); return WorkerUsage; }
 		}
+		else if (a=="--expect-root") {
+			const std::string text=i+1<args.size() ? args[++i] : std::string();
+			const auto first=text.find(':'), second=first==std::string::npos ? first : text.find(':',first+1);
+			char *end1=nullptr, *end2=nullptr;
+			if (second!=std::string::npos && second+1<text.size()) {
+				options.expectRoot.device=std::strtoull(text.c_str(),&end1,10);
+				options.expectRoot.inode=std::strtoull(text.c_str()+first+1,&end2,10);
+			}
+			if (!end1 || end1!=text.c_str()+first || first==0 || end2!=text.c_str()+second || second==first+1) { Usage(err); return WorkerUsage; }
+			options.expectRoot.path=text.substr(second+1);
+		}
 		else if (a=="--requester") {
 			if (i+1>=args.size()) { Usage(err); return WorkerUsage; }
 			options.requester=args[++i];
@@ -925,7 +937,7 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 		return SceneWorkerMain(command,positional[1],
 			std::vector<std::string>(positional.begin()+2,positional.end()),options,out,err);
 	if (options.all || options.noUpstream || !options.expectKeys.empty() || !options.expectCaches.empty() ||
-		!options.expectUpstreams.empty()) { Usage(err); return WorkerUsage; }
+		!options.expectUpstreams.empty() || options.expectRoot.IsSet()) { Usage(err); return WorkerUsage; }
 	if (command=="bake" && positional.size()==4) return Bake(positional[1],positional[2],positional[3],options,out,err);
 	if (command=="resume" && positional.size()==2 && !options.force) return Resume(positional[1],options,EmptySceneInputs(),out,err);
 	if (command=="status" && positional.size()==2) return Status(positional[1],options,out,err);

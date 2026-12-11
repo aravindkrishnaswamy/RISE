@@ -180,11 +180,24 @@ bool CheckCacheLocation(const std::filesystem::path& root, bool create, std::str
 //! links of its existing part resolved, no trailing separator ("" on error).
 std::filesystem::path ResolveCacheDirectory(const std::filesystem::path& directory);
 
-//! While one exists, this process writes no cache directory but these.  One at
-//! a time; an empty list allows nothing.
+//! A directory by identity, not name: the project root an external request was
+//! made for (Agent::JailRootPin).  Unset = no demand.
+struct DirectoryIdentity {
+	std::filesystem::path path;
+	std::uint64_t device = 0, inode = 0;
+	bool IsSet() const { return !path.empty(); }
+};
+//! Unset, or `path` is still that very directory (not a link, not another
+//! directory moved to its name).
+bool SameDirectory(const DirectoryIdentity& identity);
+
+//! While one exists, this process writes no cache directory but these, and none
+//! at all once `root` (when set) is no longer the directory it was.  One at a
+//! time; an empty list allows nothing.
 class CacheWriteConfinement {
 public:
-	explicit CacheWriteConfinement(const std::vector<std::filesystem::path>& literals);
+	explicit CacheWriteConfinement(const std::vector<std::filesystem::path>& literals,
+		const DirectoryIdentity& root = DirectoryIdentity());
 	~CacheWriteConfinement();
 	CacheWriteConfinement(const CacheWriteConfinement&) = delete;
 	CacheWriteConfinement& operator=(const CacheWriteConfinement&) = delete;

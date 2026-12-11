@@ -1735,6 +1735,7 @@ static bool WaitJobRunning( const std::string& id, RenderJobInfo& j )
 
 static bool PidGone( std::uint64_t pid )
 {
+	if( pid <= 1 ) return false;
 	for( int i = 0; i < 300; ++i ) {
 		if( kill( static_cast<pid_t>( pid ), 0 ) != 0 && errno == ESRCH ) {
 			const std::string cmd = "ps -p " + std::to_string( pid ) + " -o pid= >/dev/null 2>&1";
@@ -1970,9 +1971,11 @@ int main( int argc, char** argv )
 			cloth( "harness_cloth", "-0.5 1 0.5" ) + cloth( "user_cloth", "0.6 1 0.5" ) ) );
 	}
 
-	kill( other, SIGKILL );
-	int st = 0;
-	waitpid( other, &st, 0 );
+	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
+		kill( other, SIGKILL );
+		int st = 0;
+		waitpid( other, &st, 0 );
+	}
 
 	std::printf( "\nAgentHarnessEndpointTest: %d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

@@ -183,6 +183,7 @@ struct SimulationBakeManager::Entry {
 	// directories, their upstreams, and this job's own literal (the stop file goes nowhere else).
 	std::vector<std::pair<std::string, std::string>> expectCaches, expectUpstreams;
 	fs::path literal;
+	DirectoryIdentity root;           // BakeRequest::root
 	Clock::time_point revokedAt{};    // when a revoke asked it to stop (zero = it did not)
 	double obsWall = -1, obsSim = 0;  // first progress observation of this process (ETA)
 	std::vector<std::string> upstreamNames;
@@ -543,7 +544,7 @@ void SimulationBakeManager::Finalize_(Entry& e, bool haveExit, int exitCode, std
 	e.job.state = state;
 	std::string why;
 	e.job.resumable = state != BakeJobState::Finished && InspectCache(e.job.cacheDir, kManifestBudget, why) == CacheState::Partial;
-	RemoveSidecarFile(e.job.cacheDir, kWorkerStopFileName, ignored, e.literal);
+	if (SameDirectory(e.root)) RemoveSidecarFile(e.job.cacheDir, kWorkerStopFileName, ignored, e.literal);
 	Update_(e, events, e.job.framesWritten > before || state == BakeJobState::Finished);
 }
 
@@ -576,6 +577,10 @@ bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 	}
 	for (const auto& x : e.expect) { argv.push_back("--expect-key"); argv.push_back(x.first + "=" + x.second); }
 	for (const auto& x : e.expectCaches) { argv.push_back("--expect-cache"); argv.push_back(x.first + "=" + x.second); }
+	if (!e.expectCaches.empty() && e.root.IsSet()) {
+		argv.push_back("--expect-root");
+		argv.push_back(std::to_string(e.root.device) + ":" + std::to_string(e.root.inode) + ":" + e.root.path.string());
+	}
 	for (const auto& x : e.expectUpstreams) { argv.push_back("--expect-upstream"); argv.push_back(x.first + "=" + x.second); }
 	if (!e.job.requester.empty()) {
 		argv.push_back("--requester");
@@ -960,6 +965,8 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					if ((request.force && named.count(s.name)) || OutOfDate(s) || upstreamRuns) grew = starts.insert(s.name).second;
 				}
 			}
+			if (request.admit && !SameDirectory(request.root))
+				return Fail(error, "the project root " + request.root.path.string() + " was moved or replaced");
 			if (request.admit)
 				for (const auto& n : starts) {
 					const SceneSimulationStatus& s = *Find(scene, n);
@@ -1021,7 +1028,7 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					if (w.name != s.name && !w.expectedKey.empty()) e.expect.emplace_back(w.name, w.expectedKey);
 				};
 				pin(s);
-				if (!e.expectCaches.empty()) e.literal = e.expectCaches.front().second;
+				if (!e.expectCaches.empty()) { e.literal = e.expectCaches.front().second; e.root = request.root; }
 				if (s.keyword == kSimulationGroupKeyword)
 					for (const auto& m : s.upstream) if (const SceneSimulationStatus* ms = Find(scene, m)) pin(*ms);
 			}
@@ -1082,6 +1089,7 @@ bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::st
 // A confined job's stop file goes only into the directory its request was judged on.
 bool SimulationBakeManager::WriteStopFile_(const Entry& e, std::string& error) const
 {
+	if (!SameDirectory(e.root)) return Fail(error, "the project root " + e.root.path.string() + " was moved or replaced");
 	return ReplaceFileDurably(e.job.cacheDir, kWorkerStopFileName, Bytes{'s', 't', 'o', 'p', '\n'}, error, e.literal);
 }
 

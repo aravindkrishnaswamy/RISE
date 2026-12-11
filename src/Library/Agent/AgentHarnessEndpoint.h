@@ -96,9 +96,10 @@
 //      can start is an S11 render job or a simulation bake (sim_bake), and
 //      the endpoint stops those itself (StopHarnessWork_: every job whose
 //      requester label starts `harness:`) before the hook runs; a stopped
-//      bake keeps its checkpoint and can be resumed.  The app quitting (the
-//      destructor's Stop) does the same, while the user's own bakes keep
-//      running.  The live-simulation verbs (sim_live_start/stop, sim_seek)
+//      bake keeps its checkpoint and can be resumed, and one that has not
+//      stopped after 30 s is killed.  The app quitting (Stop, from the host's
+//      shutdown) asks them to stop too, but the process that would kill a
+//      stubborn one is gone by then; the user's own bakes keep running.  The live-simulation verbs (sim_live_start/stop, sim_seek)
 //      are hidden for GuiFull.
 //
 //    Endpoint-thread read audit (doc 92 S9 gate item)

@@ -32,6 +32,7 @@
 #define RISE_SIMULATION_SIMULATION_BAKE_MANAGER_H
 
 #include "SceneSimulation.h"
+#include "SimulationCache.h"   // DirectoryIdentity
 
 #include <atomic>
 #include <chrono>
@@ -135,6 +136,10 @@ struct BakeRequest {
 	//! could misread.  Runs under the manager's lock: it must not call the
 	//! manager.
 	std::function<std::string(const SceneSimulationStatus&)> admit;
+	//! With `admit`: the project root it judges by, as the directory itself.  A
+	//! root that was moved or replaced refuses the request, the start of its
+	//! jobs (--expect-root) and every later write, the stop file's included.
+	DirectoryIdentity root;
 };
 
 struct BakeEvent {

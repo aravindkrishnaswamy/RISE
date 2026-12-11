@@ -1,6 +1,5 @@
 #include "pch.h"
 #include "AgentSimulation.h"
-#include "ProjectRootJail.h"   // doc 92 S7: the location rule an external sim_bake shares with the commit veto
 
 #include "../Interfaces/IJobPriv.h"
 #include "../SceneEditor/SceneEditController.h"
@@ -566,6 +565,7 @@ namespace RISE
 				if( caller.external && caller.projectRoot.empty() )
 					return Refuse( result, "this scene has no project root (it was never saved), and an external session bakes only "
 						"inside <project root>/" + std::string( kOutputPathCachesSubdir ) + "/: ask the user to save the scene in RISE first" );
+				if( caller.external && !ProjectRootJail::Open( caller.rootPin, error ) ) return Refuse( result, error );
 				if( !AgentSimulationSnapshot( job, controller, snapshot, error, /*alwaysCompareFile=*/caller.external ) )
 					return Refuse( result, error );
 				if( caller.external && snapshot.fileChangedOnDisk )
@@ -577,10 +577,14 @@ namespace RISE
 						", which does not hold the document's current edits. Call save_scene, then sim_bake again." );
 				Simulation::BakeRequest request;
 				request.requester = caller.requester;
-				if( caller.external )
+				if( caller.external ) {
+					request.root.path   = caller.rootPin.path;
+					request.root.device = caller.rootPin.dev;
+					request.root.inode  = caller.rootPin.ino;
 					request.admit = [&]( const Simulation::SceneSimulationStatus& s ) {
 						return WhyExternalBakeRefused( s, caller.projectRoot, snapshot.scene );
 					};
+				}
 				request.all = all;
 				request.staleOnly = staleOnly;
 				request.force = force;

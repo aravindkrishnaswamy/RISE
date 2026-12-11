@@ -496,17 +496,19 @@ bool CreateDurableDirectory(const fs::path& path,std::string& error)
 std::mutex confinementMutex;
 bool confined=false;
 std::vector<fs::path> confinedTo; // literals, as given
+DirectoryIdentity confinedRoot;
 
 bool ConfinementAllows(const fs::path& real)
 {
 	std::lock_guard<std::mutex> hold(confinementMutex);
+	if (confined && !SameDirectory(confinedRoot)) return false;
 	return !confined || std::find(confinedTo.begin(),confinedTo.end(),real)!=confinedTo.end();
 }
 
 bool RefuseWrite(std::string& error,const fs::path& asked,const fs::path& real)
 {
 	return Fail(error,"refused: "+asked.string()+(real==asked ? std::string() : " is really "+real.string()+", which")+
-		" is not a cache directory this bake may write");
+		" is not a cache directory this bake may write (or its project root was moved or replaced)");
 }
 
 #if !defined(_WIN32)
@@ -828,11 +830,24 @@ fs::path ResolveCacheDirectory(const fs::path& directory)
 	return ec ? fs::path() : p;
 }
 
-CacheWriteConfinement::CacheWriteConfinement(const std::vector<fs::path>& literals)
+bool SameDirectory(const DirectoryIdentity& identity)
+{
+	if (!identity.IsSet()) return true;
+#if defined(_WIN32)
+	return ResolveCacheDirectory(identity.path)==identity.path;
+#else
+	struct stat info{};
+	return ::lstat(identity.path.c_str(),&info)==0 && S_ISDIR(info.st_mode) &&
+		static_cast<std::uint64_t>(info.st_dev)==identity.device && static_cast<std::uint64_t>(info.st_ino)==identity.inode;
+#endif
+}
+
+CacheWriteConfinement::CacheWriteConfinement(const std::vector<fs::path>& literals,const DirectoryIdentity& root)
 {
 	std::lock_guard<std::mutex> hold(confinementMutex);
 	confined=true;
 	confinedTo=literals;
+	confinedRoot=root;
 }
 
 CacheWriteConfinement::~CacheWriteConfinement()
@@ -840,6 +855,7 @@ CacheWriteConfinement::~CacheWriteConfinement()
 	std::lock_guard<std::mutex> hold(confinementMutex);
 	confined=false;
 	confinedTo.clear();
+	confinedRoot=DirectoryIdentity();
 }
 
 bool CacheWritesConfined()

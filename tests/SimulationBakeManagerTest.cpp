@@ -80,6 +80,7 @@
 
 #ifndef _WIN32
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -139,6 +140,19 @@ void RegisterTestSolvers()
 
 std::set<std::uint64_t> g_pids;
 
+#ifndef _WIN32
+// The only way this suite signals another process.  kill() takes 0 for "my own
+// group" and -1 for "everyone": a job that never started has pid 0.
+bool Signal(long pid, int signal)
+{
+	if (pid <= 1 || pid == static_cast<long>(::getpid())) {
+		Check(false, "a signal needs the pid of a worker", std::to_string(pid));
+		return false;
+	}
+	return ::kill(static_cast<pid_t>(pid), signal) == 0;
+}
+#endif
+
 void TrackJobs(const SimulationBakeManager& m)
 {
 	for (const auto& j : m.Jobs()) if (j.pid) g_pids.insert(j.pid);
@@ -148,7 +162,8 @@ void KillAll()
 {
 #ifndef _WIN32
 	for (const auto pid : g_pids) {
-		if (::kill(static_cast<pid_t>(pid), SIGKILL) == 0 || errno == ESRCH) {
+		if (pid <= 1) continue;
+		if (Signal(static_cast<long>(pid), SIGKILL) || errno == ESRCH) {
 			int status = 0;
 			::waitpid(static_cast<pid_t>(pid), &status, WNOHANG);
 			for (int i = 0; i < 100 && ::waitpid(static_cast<pid_t>(pid), &status, WNOHANG) == 0; ++i)
@@ -1193,10 +1208,12 @@ int StubWorker(const char* pidFile)
 #ifndef _WIN32
 	::signal(SIGINT, SIG_IGN);
 	::signal(SIGTERM, SIG_IGN);
+	// Both end by themselves: nothing this suite starts may outlive a failure of it.  The helper stays after
+	// its parent for a while on purpose (a revoke must reach the whole group), never for long.
 	const pid_t helper = ::fork();
-	if (helper == 0) { for (;;) ::pause(); }
+	if (helper == 0) { for (int i = 0, orphan = 0; i < 600 && orphan < 100; ++i) { ::usleep(100000); if (::getppid() == 1) ++orphan; } ::_exit(0); }
 	{ std::ofstream f(pidFile, std::ios::trunc); f << ::getpid() << " " << helper << "\n"; }
-	for (int i = 0; i < 1200; ++i) ::usleep(100000);
+	for (int i = 0; i < 600; ++i) ::usleep(100000);
 #else
 	(void)pidFile;
 #endif
@@ -1297,6 +1314,7 @@ void TestEscapes(const fs::path& root)
 		Check(m.RequestBake(Snapshot(blockScene), block, blocker, error) && blocker.size() == 1 &&
 			WaitFor([&] { BakeJob b; return m.Job(blocker[0], b) && b.state == BakeJobState::Running; }, 20), "a bake holds the CPU slot", error);
 		TrackJobs(m);
+		if (blocker.empty()) return BakeJob();
 		Check(m.RequestBake(Snapshot(scene), request, job, error) && job.size() == 1, "the external bake is queued", error);
 		change();
 		m.Stop(blocker[0], true, error);
@@ -1398,18 +1416,65 @@ void TestEscapes(const fs::path& root)
 		// The manager's stop file obeys the same literal.
 		fs::remove(dir/"caches"/"sub", ec);
 		fs::rename(dir/"caches"/"sub-was", dir/"caches"/"sub", ec);
-		Check(m.RequestBake(Snapshot(scene), ConfinedRequest("flag"), ids, error) && ids.size() == 1 &&
-			WaitFor([&] { return m.Job(ids[0], r) && r.state == BakeJobState::Running && r.pid != 0; }, 20), "it bakes again", error);
+		const bool again = m.RequestBake(Snapshot(scene), ConfinedRequest("flag"), ids, error) && ids.size() == 1 &&
+			WaitFor([&] { return m.Job(ids[0], r) && (BakeJobTerminal(r.state) || (r.state == BakeJobState::Running && r.pid != 0)); }, 20) &&
+			!BakeJobTerminal(r.state);
+		Check(again, "it bakes again", error + " " + Describe(r));
 		TrackJobs(m);
-		::kill(static_cast<pid_t>(r.pid), SIGSTOP);   // so the worker itself cannot react first
-		fs::rename(dir/"caches"/"sub", dir/"caches"/"sub-was", ec);
-		fs::create_directory_symlink(outside, dir/"caches"/"sub", ec);
-		m.CancelByRequesterPrefix("harness:");
-		m.PollNow();
-		Check(!fs::exists(outside/"flag"/kWorkerStopFileName), "the manager's stop file is not written through a planted link");
-		::kill(static_cast<pid_t>(r.pid), SIGCONT);
-		WaitJob(m, ids[0], 20);
+		if (again && Signal(static_cast<long>(r.pid), SIGSTOP)) {   // so the worker itself cannot react first
+			fs::rename(dir/"caches"/"sub", dir/"caches"/"sub-was", ec);
+			fs::create_directory_symlink(outside, dir/"caches"/"sub", ec);
+			m.CancelByRequesterPrefix("harness:");
+			m.PollNow();
+			Check(!fs::exists(outside/"flag"/kWorkerStopFileName), "the manager's stop file is not written through a planted link");
+			Signal(static_cast<long>(r.pid), SIGCONT);
+			WaitJob(m, ids[0], 20);
+		}
 		fs::remove(dir/"caches"/"sub", ec);
+	}
+#endif
+#ifndef _WIN32
+	// 4b. The project root replaced by another directory of the same name.
+	{
+		const fs::path project = dir/"project", other = dir/"project-other";
+		for (const fs::path& p : {project, other}) {
+			fs::create_directories(p/"caches", ec);
+			for (const fs::path& q : {p, p/"caches"}) fs::permissions(q, fs::perms::owner_all, fs::perm_options::replace, ec);
+			WriteText(p/"root.RISEscene", std::string(Header) + Camera() + Cloth("flag", 60, Pace(50) + "\tcache\tcaches/flag\n"));
+		}
+		const auto swap = [&] { fs::rename(project, dir/"project-was", ec); fs::rename(other, project, ec); };
+		const auto back = [&] { fs::rename(project, other, ec); fs::rename(dir/"project-was", project, ec); };
+		const auto identity = [](const fs::path& p) {
+			DirectoryIdentity d;
+			struct stat info{};
+			if (::stat(p.c_str(), &info) == 0) { d.path = p; d.device = static_cast<std::uint64_t>(info.st_dev); d.inode = static_cast<std::uint64_t>(info.st_ino); }
+			return d;
+		};
+		BakeRequest request = ConfinedRequest("flag");
+		request.root = identity(project);
+		Check(SameDirectory(request.root), "(premise) the root is itself");
+		auto mcp = External(project/"root.RISEscene", "harness:claude-code#1", Agent::McpSessionClass::Headless);
+		if (!mcp) return;
+		swap();
+		const JsonValue refused = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("flag")}}));
+		Check(refused.has("ok") && !refused.get("ok").asBool() && refused.get("message").asString().find("replaced") != std::string::npos,
+			"a session whose project root was replaced is refused, as its other writes are", Agent::JsonSerialize(refused));
+		SimulationBakeManager m(Settings(root));
+		Check(!m.RequestBake(Snapshot(project/"root.RISEscene"), request, ids, error) && m.Jobs().empty(), "and so is its request to the manager", error);
+		back();
+		const BakeJob j = behind(project/"root.RISEscene", request, swap);
+		Check(j.state == BakeJobState::Failed && j.lastError.find("moved or replaced") != std::string::npos && fs::is_empty(project/"caches", ec),
+			"a root replaced while the bake was queued is a refusal; the other directory is not written", Describe(j));
+		back();
+		Check(m.RequestBake(Snapshot(project/"root.RISEscene"), request, ids, error) && ids.size() == 1, "it bakes when the root is back", error);
+		BakeJob r;
+		Check(!ids.empty() && WaitFor([&] { return m.Job(ids[0], r) && (BakeJobTerminal(r.state) || r.framesWritten >= 2); }, 20) && !BakeJobTerminal(r.state), "it writes frames", Describe(r));
+		TrackJobs(m);
+		swap();
+		r = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 20);
+		Check(BakeJobTerminal(r.state) && r.state != BakeJobState::Finished && fs::is_empty(project/"caches", ec),
+			"a root replaced while it runs ends the bake; the other directory is not written", Describe(r));
+		back();
 	}
 #endif
 	// 5. A file changed on disk behind the session.
@@ -1580,7 +1645,7 @@ void TestLimits(const fs::path& root)
 		const BakeJob j = WaitJob(m, ids.empty() ? 0 : ids[0], 5);
 		Check(BakeJobTerminal(j.state) && !ProcessAlive(static_cast<std::uint64_t>(worker), 0) &&
 			WaitFor([&] { return !ProcessAlive(static_cast<std::uint64_t>(helper), 0); }, 5), "then its process group is ended", Describe(j));
-		if (helper > 0) ::kill(static_cast<pid_t>(helper), SIGKILL);
+		if (ProcessAlive(static_cast<std::uint64_t>(helper), 0)) Signal(helper, SIGKILL);
 		// An ordinary stop is a request: no such deadline.
 		fs::remove(pids, ec);
 		fs::create_directories(dir/"caches"/"u1", ec);
@@ -1590,7 +1655,7 @@ void TestLimits(const fs::path& root)
 		std::this_thread::sleep_for(std::chrono::milliseconds(1200));
 		Check(ProcessAlive(static_cast<std::uint64_t>(worker), 0), "a plain stop never escalates");
 		endAll(m);
-		if (helper > 0) ::kill(static_cast<pid_t>(helper), SIGKILL);
+		if (ProcessAlive(static_cast<std::uint64_t>(helper), 0)) Signal(helper, SIGKILL);
 	}
 #endif
 	{
@@ -2039,6 +2104,15 @@ int main(int argc, char** argv)
 	fs::create_directories(root, ec);
 	fs::permissions(root, fs::perms::owner_all, fs::perm_options::replace, ec);
 	struct Teardown { ~Teardown() { KillAll(); } } teardown;
+	// Every wait below has its own bound; this one is for the wait nobody thought of.
+	std::atomic<bool> over{false};
+	std::thread watchdog([&over] {
+		for (int i = 0; i < 1500 && !over; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		if (over) return;
+		std::cerr << "FAIL: the suite did not end within 300 s\n";
+		std::_Exit(1);
+	});
+	struct Watched { std::atomic<bool>& over; std::thread& t; ~Watched() { over = true; t.join(); } } watched{over, watchdog};
 	std::atexit([] { KillAll(); });
 	const auto began = Clock::now();
 	TestLocate(root);

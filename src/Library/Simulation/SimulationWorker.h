@@ -24,6 +24,8 @@
 //                                    literal canonical directory the request was judged on; only
 //                                    these simulations and directories may be written)
 //            --expect-upstream NAME=UP (with --expect-cache: NAME's upstreams are exactly these)
+//            --expect-root DEVICE:INODE:PATH (with --expect-cache: PATH must be that directory,
+//                                    when the bake starts and whenever it writes)
 //            --requester LABEL      (recorded in the status sidecar: who asked)
 //            --wall-limit SECONDS, --disk-limit BYTES
 //                                   (stop at a checkpoint, resumable, when reached)
@@ -43,6 +45,7 @@
 #ifndef RISE_SIMULATION_WORKER_H
 #define RISE_SIMULATION_WORKER_H
 
+#include "SimulationCache.h"
 #include "SimulationSolver.h"
 #include <chrono>
 #include <functional>
@@ -127,6 +130,7 @@ struct WorkerOptions {
 	//! Confined bake: (simulation, upstream simulation); each simulation of
 	//! expectCaches must still have exactly the upstreams given here.
 	std::vector<std::pair<std::string, std::string>> expectUpstreams;
+	DirectoryIdentity expectRoot;             // confined bake: the project root, by identity
 	std::string requester;                    // recorded in the status sidecar (WorkerStatus::requester)
 	double wallLimitSeconds = 0;              // > 0: stop at a checkpoint after this much wall time
 	std::uint64_t diskLimitBytes = 0;         // > 0: stop at a checkpoint when the caches being written reach it

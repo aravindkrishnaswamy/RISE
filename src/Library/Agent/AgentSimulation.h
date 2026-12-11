@@ -24,6 +24,7 @@
 #define RISE_AGENT_SIMULATION_H
 
 #include "Json.h"
+#include "ProjectRootJail.h"   // JailRootPin (held by value)
 #include <string>
 
 namespace RISE
@@ -61,6 +62,9 @@ namespace RISE
 			//! ("" = no root: refused).
 			bool        external = false;
 			std::string projectRoot;
+			//! That root as the directory the session was armed on
+			//! (AgentSession::ProjectRootPin): moved or replaced = refused.
+			JailRootPin rootPin;
 			//! Both external rules on jobs follow from `external`: sim_cancel
 			//! reaches only the bakes this session started (`requester`), and
 			//! sim_status / sim_wait only this scene's; any other job answers

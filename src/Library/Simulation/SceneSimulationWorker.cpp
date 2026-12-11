@@ -277,6 +277,8 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 		return int(WorkerFailed);
 	};
 	if (confined) {
+		if (!SameDirectory(options.expectRoot))
+			return mismatch(names.empty() ? scene : names.front(), "the project root " + options.expectRoot.path.string() + " was moved or replaced");
 		std::vector<std::filesystem::path> literals;
 		for (const auto& e : options.expectCaches) {
 			const SceneSimulationPlan* p = planOf(e.first);
@@ -290,7 +292,7 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 				return mismatch(e.first, "its upstream simulations changed");
 			literals.emplace_back(e.second);
 		}
-		confinement.reset(new CacheWriteConfinement(literals));
+		confinement.reset(new CacheWriteConfinement(literals, options.expectRoot));
 	}
 	// The simulations one run writes must be exactly the ones the request named.
 	const auto sameRun = [&](const std::vector<std::string>& written) {

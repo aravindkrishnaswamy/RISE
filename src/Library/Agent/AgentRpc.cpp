@@ -6292,6 +6292,7 @@ namespace RISE
 					if( caller.external ) {
 						caller.requester   = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
 						caller.projectRoot = s->ProjectRoot();
+						caller.rootPin     = s->ProjectRootPin();
 					}
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
 					                                simResult, simCode, simError, mWaitCapMs, caller ) )
