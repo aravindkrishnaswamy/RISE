@@ -20,6 +20,9 @@
 //      first", the cache untouched); unsaved edits with a key not known yet (refused at once)
 //   V  agent verbs end to end over AgentRpc: sim_list, sim_bake, sim_wait, sim_status,
 //      sim_cancel mid-bake, resume, live verbs headless, autonomy
+//   H  external sessions (doc 92 S7/S9): sim_bake only inside <root>/caches/ and only from a saved
+//      file, GuiFull sim_cancel reaches only its own bakes, CancelByRequesterPrefix (the revoke) stops
+//      labelled bakes and no other, --expect-cache
 //   R  a live controller through the C API: bake from the document, the job rows, the
 //      change counter, and RefreshSimulationFrames binding an unbound consumer as frames
 //      land and rebinding it after a rebake (a new epoch)
@@ -38,6 +41,7 @@
 #include "../src/Library/Interfaces/IJobPriv.h"
 #include "../src/Library/Job.h"
 #include "../src/Library/Agent/AgentSimulation.h"
+#include "../src/Library/Agent/AgentMcpAdapter.h"
 #include "../src/Library/Agent/AgentRpc.h"
 #include "../src/Library/Agent/AgentSession.h"
 #include "../src/Library/Agent/Json.h"
@@ -947,6 +951,228 @@ void TestAgentVerbs(const fs::path& root)
 	TrackJobs(SimulationBakeManager::Instance());
 }
 
+// ---------------------------------------------------------------- H
+
+// Calls one MCP tool and returns its JSON result (the first text block).
+JsonValue Tool(Agent::AgentMcpAdapter& mcp, const std::string& name, const JsonValue& args)
+{
+	static double id = 9000;
+	JsonValue params = Obj({{"name", JsonValue::MakeString(name)}, {"arguments", args}});
+	JsonValue req = Obj({{"jsonrpc", JsonValue::MakeString("2.0")}, {"id", JsonValue::MakeNumber(++id)},
+		{"method", JsonValue::MakeString("tools/call")}, {"params", params}});
+	JsonValue env, out;
+	std::string error;
+	Agent::JsonParse(mcp.HandleLine(Agent::JsonSerialize(req)), env, error);
+	if (env.has("error")) return env;
+	const JsonValue& content = env.get("result").get("content");
+	if (content.size() == 0 || !Agent::JsonParse(content.at(0).get("text").asString(), out, error)) return env;
+	return out;
+}
+
+std::unique_ptr<Agent::AgentMcpAdapter> External(const fs::path& scene, const char* label, Agent::McpSessionClass cls,
+	bool untitled = false)
+{
+	std::unique_ptr<Agent::AgentSession> session = Agent::AgentSession::LoadFromFile(scene.string());
+	if (!session) { Check(false, "the external session loads " + scene.string()); return nullptr; }
+	session->SetSessionLabel(label);
+	if (untitled) session->SetDeclaredScenePath("");
+	return std::unique_ptr<Agent::AgentMcpAdapter>(
+		new Agent::AgentMcpAdapter(std::move(session), Agent::AgentAutonomy::Commit, cls));
+}
+
+std::string Without(std::string text, const std::string& line)
+{
+	const auto at = text.find(line);
+	if (at != std::string::npos) text.erase(at, line.size());
+	return text;
+}
+
+void TestExternalBakes(const fs::path& root)
+{
+	std::printf("H: external sessions: where they bake, whose bakes they stop, revoke\n");
+	using J = JsonValue;
+	SimulationBakeManager& m = SimulationBakeManager::Instance();
+	m.SetSettings(Settings(root));
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "external"));
+	const fs::path outside = fs::weakly_canonical(PrivateDir(root, "external-outside"));
+	const std::string caches = (dir/"caches").string() + "/";
+	const fs::path scene = dir/"ext.RISEscene";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("in", 3, "") +
+		Cloth("out", 3, "\tcache\t" + (outside/"out").string() + "\n", "0.6 1 0.5") +
+		Without(Cloth("none", 3, "", "1.7 1 0.5"), "\tcache\tcaches/none\n") +
+		Cloth("upper", 3, "\tcache\t" + (outside/"upper").string() + "\n", "2.8 1 0.5") + Consumer("geo_upper", "upper.surface") +
+		Cloth("lower", 3, "\tcollider_object\tobj_geo_upper\n", "2.8 1.4 0.5"));
+	std::string error;
+	std::vector<std::uint64_t> ids;
+
+	// Where: only strictly inside <root>/caches/, judged on the directory the cache RESOLVED to.
+	{
+		auto mcp = External(scene, "harness:claude-code#1", Agent::McpSessionClass::Headless);
+		if (!mcp) return;
+		for (const char* bad : {"out", "none", "lower"}) {
+			const JsonValue r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString(bad)}}));
+			Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("only inside " + caches) != std::string::npos,
+				std::string("external sim_bake of `") + bad + "` is refused, naming <root>/caches/", Agent::JsonSerialize(r));
+		}
+		Check(Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("lower")}})).get("message").asString().find("`upper`") != std::string::npos,
+			"the refusal of `lower` names the upstream that would bake outside");
+		JsonValue r = Tool(*mcp, "sim_bake", Obj({{"all", J::MakeBool(true)}}));
+		Check(!r.get("ok").asBool() && m.Jobs(SimulationBakeManager::SceneKey(scene)).empty(),
+			"a refused `all` queues nothing at all", Agent::JsonSerialize(r));
+		Check(!fs::exists(outside/"out") && !fs::exists(outside/"upper") && !fs::exists(dir/"caches"), "and nothing was written");
+
+		// What: the saved file.  Unsaved edits are refused, save_scene clears it.
+		r = Tool(*mcp, "sim_param_set", Obj({{"simulation", J::MakeString("in")}, {"param", J::MakeString("substeps")}, {"value", J::MakeNumber(5)}}));
+		Check(r.get("applied").asBool(), "the harness edits a solver parameter", Agent::JsonSerialize(r));
+		r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("in")}}));
+		Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("save_scene") != std::string::npos &&
+			!fs::exists(dir/"caches"), "an external sim_bake with unsaved edits is refused at once: save_scene first", Agent::JsonSerialize(r));
+		r = Tool(*mcp, "save_scene", J::MakeObject());
+		Check(r.get("status").asString() == "saved", "save_scene", Agent::JsonSerialize(r));
+		r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("in")}}));
+		Check(r.get("ok").asBool() && SimulationBakeManager::SceneKey(r.get("scene").asString()) == scene.string(),
+			"saved: the bake is accepted and names the file it runs from", Agent::JsonSerialize(r));
+		const BakeJob j = WaitJob(m, static_cast<std::uint64_t>(r.get("jobId").asNumber()), 30);
+		Check(j.state == BakeJobState::Finished && j.requester == "harness:claude-code#1" && fs::exists(dir/"caches"/"in"/"manifest.cbor"),
+			"it finishes under <root>/caches/, labelled with the session", Describe(j) + " requester " + j.requester);
+	}
+	{
+		auto mcp = External(scene, "harness:claude-code#2", Agent::McpSessionClass::GuiFull, /*untitled=*/true);
+		if (!mcp) return;
+		const JsonValue r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("in")}, {"force", J::MakeBool(true)}}));
+		Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("no project root") != std::string::npos &&
+			r.get("message").asString().find("<project root>/caches/") != std::string::npos,
+			"an untitled scene (declared \"\") has no root: sim_bake is refused", Agent::JsonSerialize(r));
+	}
+	{
+		// A group's worker writes its members' caches: each one is asked about (a hand-made snapshot; nothing starts).
+		BakeSceneSnapshot s;
+		s.scene = scene;
+		SceneSimulationStatus member, group;
+		member.name = "member"; member.keyword = "cloth_simulation"; member.solverId = "cloth.shell"; member.cacheDir = outside/"member";
+		group.name = "grp"; group.keyword = kSimulationGroupKeyword; group.cacheDir = dir/"caches"/"grp"; group.upstream = {"member"};
+		s.simulations = {member, group};
+		BakeRequest request;
+		request.simulations = {"member"};
+		request.admit = [](const SceneSimulationStatus& x) { return x.name == "member" ? std::string("no: member") : std::string(); };
+		Check(!m.RequestBake(s, request, ids, error) && error == "no: member", "a group member's cache is judged too", error);
+	}
+
+	// Whose: the user's bake and a harness's, both running.
+	const fs::path two = dir/"two.RISEscene";
+	WriteText(two, std::string(Header) + Camera() + Cloth("mine", 60, Pace(80)) + Cloth("theirs", 60, Pace(80), "0.6 1 0.5"));
+	const std::string twoKey = SimulationBakeManager::SceneKey(two);
+	auto userBake = [&](const char* name) {
+		BakeRequest request;
+		request.simulations = {name};
+		Check(m.RequestBake(Snapshot(two), request, ids, error) && ids.size() == 1, std::string("the user bakes ") + name, error);
+		return ids.empty() ? std::uint64_t(0) : ids[0];
+	};
+	auto running = [&](std::uint64_t id) {
+		BakeJob j;
+		const bool ok = WaitFor([&] { return m.Job(id, j) && j.state == BakeJobState::Running && j.framesWritten >= 1; }, 20);
+		TrackJobs(m);
+		return ok;
+	};
+	{
+		auto mcp = External(two, "harness:claude-code#3", Agent::McpSessionClass::GuiFull);
+		if (!mcp) return;
+		const std::uint64_t user = userBake("theirs");
+		JsonValue r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("mine")}}));
+		const std::uint64_t mine = static_cast<std::uint64_t>(r.get("jobId").asNumber());
+		Check(r.get("ok").asBool() && running(user) && running(mine), "a user bake and a harness bake run", Agent::JsonSerialize(r));
+		for (const bool kill : {false, true}) {
+			r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(static_cast<double>(user))}, {"kill", J::MakeBool(kill)}}));
+			Check(r.has("cancelled") && !r.get("cancelled").asBool() && !r.get("found").asBool() && !r.has("job"),
+				"GuiFull sim_cancel refuses the user's job id like an unknown one", Agent::JsonSerialize(r));
+		}
+		r = Tool(*mcp, "sim_cancel", Obj({{"simulation", J::MakeString("theirs")}}));
+		Check(r.has("cancelled") && !r.get("cancelled").asBool() && !r.get("found").asBool(), "... and by simulation name", Agent::JsonSerialize(r));
+		r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(1e9)}}));
+		Check(r.has("cancelled") && !r.get("cancelled").asBool() && !r.get("found").asBool(), "... and an unknown id", Agent::JsonSerialize(r));
+		r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("theirs")}}));
+		BakeJob j;
+		Check(r.get("ok").asBool() && static_cast<std::uint64_t>(r.get("jobId").asNumber()) == user && m.Job(user, j) && j.requester.empty(),
+			"asking for a simulation the user is baking joins that job and does not take it over", Agent::JsonSerialize(r));
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		Check(m.Job(user, j) && j.state == BakeJobState::Running, "the user's bake is untouched", Describe(j));
+		r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(static_cast<double>(mine))}}));
+		Check(r.get("cancelled").asBool() && r.get("found").asBool(), "it stops its own", Agent::JsonSerialize(r));
+		j = WaitJob(m, mine, 20);
+		Check(j.state == BakeJobState::Stopped && j.resumable, "its own bake is stopped, resumable", Describe(j));
+
+		// Revoke: exactly the labelled ones.
+		r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("mine")}}));
+		const std::uint64_t again = static_cast<std::uint64_t>(r.get("jobId").asNumber());
+		Check(r.get("ok").asBool() && again > mine && running(again), "the harness resumes it", Agent::JsonSerialize(r));
+		Check(m.CancelByRequesterPrefix("") == 0, "an empty prefix names nobody");
+		Check(m.CancelByRequesterPrefix("harness:") == 1, "revoke finds the one harness bake");
+		j = WaitJob(m, again, 20);
+		Check(j.state == BakeJobState::Stopped && j.resumable, "revoke stops the harness bake at a checkpoint", Describe(j));
+		Check(m.Job(user, j) && j.state == BakeJobState::Running, "revoke leaves the user's bake running", Describe(j));
+
+		// The user asks for a bake a harness started: it is the user's from then on.
+		r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("mine")}}));
+		const std::uint64_t shared = static_cast<std::uint64_t>(r.get("jobId").asNumber());
+		Check(running(shared) && userBake("mine") == shared, "the user's request joins the running harness bake");
+		r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(static_cast<double>(shared))}}));
+		Check(m.CancelByRequesterPrefix("harness:") == 0 && !r.get("cancelled").asBool() && m.Job(shared, j) && j.state == BakeJobState::Running,
+			"neither the harness nor a revoke stops it now", Describe(j));
+		for (const std::uint64_t id : {shared, user}) { m.Stop(id, true, error); WaitJob(m, id, 20); }
+	}
+	{
+		// A revoke just after the spawn: the worker has no cache directory for a stop file yet.
+		fs::remove_all(dir/"caches"/"mine");
+		BakeManagerSettings slowPoll = Settings(root);
+		slowPoll.pollMilliseconds = 5000;   // only PollNow drives it
+		SimulationBakeManager own(slowPoll);
+		BakeRequest request;
+		request.simulations = {"mine"};
+		request.requester = "harness:x#1";
+		Check(own.RequestBake(Snapshot(two), request, ids, error) && ids.size() == 1, "queue a harness bake", error);
+		BakeJob j;
+		Check(!ids.empty() && WaitFor([&] { own.Job(ids[0], j); if (j.pid == 0) own.PollNow(); own.Job(ids[0], j); return j.pid != 0; }, 10),
+			"its worker is spawned", Describe(j));
+		const bool noDirectory = !fs::exists(dir/"caches"/"mine");
+		Check(own.CancelByRequesterPrefix("harness:") == 1 && own.Job(ids[0], j) &&
+			(j.state == BakeJobState::Stopping || BakeJobTerminal(j.state)),
+			std::string("a revoke reaches a worker that is still starting (cache directory ") + (noDirectory ? "absent)" : "present)"), Describe(j));
+		WaitFor([&] { own.PollNow(); return own.Job(ids[0], j) && BakeJobTerminal(j.state); }, 20);
+		TrackJobs(own);
+		Check(j.state == BakeJobState::Stopped, "and it ends stopped", Describe(j));
+	}
+	{
+		// The file's `cache` moves while the accepted job waits in the queue: same key, so only --expect-cache sees it.
+		const fs::path moved = dir/"moved.RISEscene";
+		const std::string before = std::string(Header) + Camera() + Cloth("flag", 3, "\tcache\tcaches/moved\n");
+		WriteText(moved, before);
+		BakeManagerSettings one = Settings(root);
+		one.maxCpuBakes = 1;
+		SimulationBakeManager own(one);
+		BakeRequest block;
+		block.simulations = {"theirs"};
+		std::vector<std::uint64_t> blocker;
+		Check(own.RequestBake(Snapshot(two), block, blocker, error) && blocker.size() == 1 &&
+			WaitFor([&] { BakeJob b; return own.Job(blocker[0], b) && b.state == BakeJobState::Running; }, 20), "a bake holds the CPU slot", error);
+		TrackJobs(own);
+		BakeRequest request;
+		request.simulations = {"flag"};
+		request.requester = "harness:x#2";
+		request.admit = [](const SceneSimulationStatus&) { return std::string(); };
+		Check(own.RequestBake(Snapshot(moved), request, ids, error) && ids.size() == 1, "the harness bake is queued", error);
+		const BakeSceneSnapshot was = Snapshot(moved);
+		WriteText(moved, std::string(Header) + Camera() + Cloth("flag", 3, "\tcache\t" + (outside/"moved").string() + "\n"));
+		const BakeSceneSnapshot now = Snapshot(moved);
+		Check(Find(was, "flag")->expectedKey == Find(now, "flag")->expectedKey && !Find(now, "flag")->expectedKey.empty(),
+			"(premise) the key does not cover the cache directory");
+		if (!blocker.empty()) own.Stop(blocker[0], true, error);
+		const BakeJob j = ids.empty() ? BakeJob() : WaitJob(own, ids[0], 30);
+		Check(j.state == BakeJobState::Failed && j.lastError.find(kWorkerSceneMismatch) != std::string::npos && !fs::exists(outside/"moved"),
+			"the worker refuses a file that now names another cache directory, and writes nothing there", Describe(j));
+	}
+	TrackJobs(m);
+}
+
 // ---------------------------------------------------------------- R
 
 void TestControllerRefresh(const fs::path& root)
@@ -1320,6 +1546,7 @@ int main(int argc, char** argv)
 	TestStalePid(root);
 	TestSaveRule(root);
 	TestAgentVerbs(root);
+	TestExternalBakes(root);
 	TestControllerRefresh(root);
 	TestRigidRefresh(root);
 	TestCacheDeleted(root);

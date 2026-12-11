@@ -12,6 +12,7 @@
 #include "AgentSession.h"
 #include "RenderJobManager.h"
 #include "../SceneEditor/SceneEditController.h"
+#include "../Simulation/SimulationBakeManager.h"
 #include "../Simulation/SimulationProcess.h"
 
 namespace RISE
@@ -134,7 +135,7 @@ namespace RISE
 			mFullControl.store( false );
 			MintRevocation_();
 			// Harness-started work that outlives a session (S11 render jobs; harness bakes).
-			CancelHarnessRenderJobs_();
+			StopHarnessWork_();
 			if( mRevokeHook ) mRevokeHook();
 		}
 
@@ -167,18 +168,20 @@ namespace RISE
 			mAccess = access;
 			std::string error;
 			if( !WriteRecord_( error ) ) mLastError = error;
-			if( leavingFull ) CancelHarnessRenderJobs_();
+			if( leavingFull ) StopHarnessWork_();
 			if( leavingFull && mRevokeHook ) mRevokeHook();
 			return true;
 		}
 
-		void AgentHarnessEndpoint::CancelHarnessRenderJobs_()
+		void AgentHarnessEndpoint::StopHarnessWork_()
 		{
 			// Doc 92 S11 + S9: every session this endpoint serves is labelled `harness:<name>#k`
-			// (AgentLoopbackHttpServer), and a render job's requester is its session's label, so the
-			// prefix names exactly the harness-started jobs (in-app and headless jobs are not touched).
-			// Non-blocking: queued jobs end at once, running workers are interrupted and then killed.
+			// (AgentLoopbackHttpServer), and a render job's or bake's requester is its session's label, so
+			// the prefix names exactly the harness-started jobs (in-app and headless jobs are not touched).
+			// Non-blocking: queued jobs end at once; a running render worker is interrupted and then killed,
+			// a running bake checkpoints and stops (resumable).
 			RenderJobManager::Instance().CancelByRequesterPrefix( kHarnessRequesterPrefix );
+			RISE::Simulation::SimulationBakeManager::Instance().CancelByRequesterPrefix( kHarnessRequesterPrefix );
 		}
 
 		unsigned short AgentHarnessEndpoint::Port() const

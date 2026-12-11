@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "AgentSimulation.h"
+#include "ProjectRootJail.h"   // doc 92 S7: the location rule an external sim_bake shares with the commit veto
 
 #include "../Interfaces/IJobPriv.h"
 #include "../SceneEditor/SceneEditController.h"
@@ -72,6 +73,7 @@ namespace RISE
 				if( !j.detail.empty() ) o.set( "detail", Str( j.detail ) );
 				if( !j.lastError.empty() ) o.set( "error", Str( j.lastError ) );
 				if( !j.logFile.empty() ) o.set( "log", Str( j.logFile.string() ) );
+				if( !j.requester.empty() ) o.set( "requester", Str( j.requester ) );
 				return o;
 			}
 
@@ -141,6 +143,33 @@ namespace RISE
 				result.set( "ok", Bool( false ) );
 				result.set( "message", Str( message ) );
 				return true;
+			}
+
+			//! Doc 92 S7: where an external session may bake -- strictly inside
+			//! `root`/caches/, the rule its commits are held to
+			//! (WhyOutputPathUncontained), applied to the directory the
+			//! simulation's cache RESOLVED to.  So a user-authored `cache`
+			//! elsewhere and the per-user default of a simulation with no
+			//! `cache` are refused too.  "" = allowed.
+			std::string WhyExternalBakeRefused( const Simulation::SceneSimulationStatus& s, const std::string& root,
+				const std::filesystem::path& scene )
+			{
+				OutputPathValue v;
+				v.keyword = s.keyword;
+				v.name = s.name;
+				v.param = "cache";
+				v.value = s.cacheDir.lexically_normal().string();
+				v.base = OutputPathBase::SceneDirectory;
+				OutputPathContext ctx;
+				ctx.root = root;
+				const std::string why = WhyOutputPathUncontained( v, ctx, /*requireFreshCache=*/false );
+				if( why.empty() ) return why;
+				const std::string caches = root + "/" + kOutputPathCachesSubdir + "/";
+				std::error_code ec;
+				const bool sceneAtRoot = std::filesystem::weakly_canonical( scene, ec ).parent_path() == std::filesystem::path( root );
+				return "`" + s.name + "` would bake into " + v.value + ": " + why + ". An external session bakes only inside " + caches +
+					". Set `cache` to `" + ( sceneAtRoot ? std::string( kOutputPathCachesSubdir ) + "/" : caches ) + s.name +
+					"` on it with propose_patch, then save_scene and sim_bake again; or ask the user to bake it in RISE.";
 			}
 
 			bool Unsupported( JsonValue& result, const std::string& verb )
@@ -309,7 +338,7 @@ namespace RISE
 		bool HandleAgentSimulationVerb( const std::string& m, const JsonValue& params,
 			IJobPriv& job, SceneEditController* controller,
 			JsonValue& result, int& errorCode, std::string& errorMessage,
-			unsigned int waitCapMs )
+			unsigned int waitCapMs, const AgentSimulationCaller& caller )
 		{
 			errorCode = kInvalidParams;
 			result = JsonValue::MakeObject();
@@ -504,6 +533,11 @@ namespace RISE
 
 			//------------------------------------------------------------------
 			// sim_bake {simulation? | all?, staleOnly?, force?} -> {ok, jobId, jobIds, jobs}
+			//   The worker bakes the scene FILE.  The app's session may ask with
+			//   unsaved changes (the worker refuses when they change the key); an
+			//   external one may not: the key does not cover `cache`, so a file
+			//   behind the head could name another directory than the one checked
+			//   here.  Its result adds `scene`, the file baked (== the head).
 			//------------------------------------------------------------------
 			if( m == "sim_bake" ) {
 				std::string simulation;
@@ -518,8 +552,19 @@ namespace RISE
 				}
 				Simulation::BakeSceneSnapshot snapshot;
 				std::string error;
+				if( caller.external && caller.projectRoot.empty() )
+					return Refuse( result, "this scene has no project root (it was never saved), and an external session bakes only "
+						"inside <project root>/" + std::string( kOutputPathCachesSubdir ) + "/: ask the user to save the scene in RISE first" );
 				if( !AgentSimulationSnapshot( job, controller, snapshot, error ) ) return Refuse( result, error );
+				if( caller.external && snapshot.unsavedChanges )
+					return Refuse( result, "save first: the bake runs from the scene file " + snapshot.scene.string() +
+						", which does not hold the document's current edits. Call save_scene, then sim_bake again." );
 				Simulation::BakeRequest request;
+				request.requester = caller.requester;
+				if( caller.external )
+					request.admit = [&]( const Simulation::SceneSimulationStatus& s ) {
+						return WhyExternalBakeRefused( s, caller.projectRoot, snapshot.scene );
+					};
 				request.all = all;
 				request.staleOnly = staleOnly;
 				request.force = force;
@@ -540,6 +585,7 @@ namespace RISE
 				result.set( "jobId", Num( static_cast<double>( primary ) ) );
 				result.set( "jobIds", idList );
 				result.set( "jobs", jobs );
+				if( caller.external ) result.set( "scene", Str( snapshot.scene.string() ) );
 				return true;
 			}
 
@@ -607,11 +653,17 @@ namespace RISE
 				}
 				std::string error;
 				bool ok = false;
-				if( idPresent ) ok = Bakes().Stop( id, kill, error );
+				const std::string* only = caller.cancelOwnOnly ? &caller.requester : nullptr;
+				if( idPresent ) {
+					ok = Bakes().Stop( id, kill, error, only );
+					// Another requester's job answers exactly like an unknown id.
+					BakeJob j;
+					if( !ok && only && Bakes().Job( id, j ) && j.requester != *only ) id = 0;
+				}
 				else {
 					Simulation::BakeSceneSnapshot snapshot;
 					if( !AgentSimulationSnapshot( job, controller, snapshot, error ) ) return Refuse( result, error );
-					ok = Bakes().StopSimulation( SimulationBakeManager::SceneKey( snapshot.scene ), simulation, kill, &id, error );
+					ok = Bakes().StopSimulation( SimulationBakeManager::SceneKey( snapshot.scene ), simulation, kill, &id, error, only );
 				}
 				BakeJob j;
 				const bool found = id != 0 && Bakes().Job( id, j );

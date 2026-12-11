@@ -1815,15 +1815,16 @@ int main()
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
-			// S9 review: GuiFull hides the 4 sim-control verbs.
+			// S9 review: GuiFull hides the 3 live-simulation verbs.
 			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
 			// Doc 93 P3: +set_reference_image, compare_to_reference and imagine_scene in Headless
 			// (every posture: all three are read-safe) and GuiFull; GuiReview unchanged.  The byte
 			// gate of those rows is doc 93 decision 6's.
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  46, 62000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  41, 62000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    46, 62000 },
-			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 38, 62000 },
+			// Doc 93 P1: +sim_bake in Headless (every posture) and GuiFull, +sim_cancel in GuiFull.
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  47, 62000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  43, 62000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    47, 62000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
 		for( const ClassCase& c : cases ) {
@@ -1852,9 +1853,14 @@ int main()
 			if( c.cls == McpSessionClass::GuiFull )
 				Check( listed.count( "resolve_proposal" ) == 0 && listed.count( "list_proposals" ) == 0,
 				       "S9 GuiFull hides resolve_proposal and list_proposals (a harness never approves other harnesses' proposals)" );
-			// Doc 92 S9 review (P2): the sim-control verbs act outside full control's revoke / undo /
+			// Doc 92 S7 as built: a bake is confined to <root>/caches/ and stopped by Revoke, and GuiFull's
+			// sim_cancel reaches only its own -- both shown to the commit classes, never to GuiReview.
+			for( const char* simBake : { "sim_bake", "sim_cancel" } )
+				Check( listed.count( simBake ) == ( c.cls == McpSessionClass::GuiReview ? 0u : 1u ),
+				       std::string( "S7 " ) + c.label + ( c.cls == McpSessionClass::GuiReview ? " hides '" : " shows '" ) + simBake + "'" );
+			// Doc 92 S9 review (P2): the live-simulation verbs act outside full control's revoke / undo /
 			// attribution guarantees in the user's window -- hidden for GuiFull, kept headless.
-			for( const char* simCtl : { "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek" } ) {
+			for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } ) {
 				if( c.cls == McpSessionClass::GuiFull )
 					Check( listed.count( simCtl ) == 0, std::string( "S9 GuiFull hides '" ) + simCtl + "'" );
 				if( c.cls == McpSessionClass::Headless && c.aut == AgentAutonomy::Commit )
@@ -1923,9 +1929,9 @@ int main()
 			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
 			for( const char* n : { "light_scene", "build_element", "file_build_plan", "place_element",
 			                       "resolve_proposal", "list_proposals", "render_status",
-			                       "render_wait", "render_cancel", "sim_bake" } )
+			                       "render_wait", "render_cancel" } )
 				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
-			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render",
+			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_bake", "sim_cancel", "add_wear", "render",
 			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
 				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
 			Check( hl.count( "render" ) && hl.at( "render" ).find( "256" ) != std::string::npos &&
@@ -1939,7 +1945,7 @@ int main()
 			const std::map<std::string, std::string> rv = listOf( McpSessionClass::GuiReview, AgentAutonomy::Propose, 9401 );
 			Check( rv.count( "list_proposals" ) == 1, "S3 GuiReview shows list_proposals" );
 			for( const char* n : { "revert_to_revision", "add_wear", "make_fabric", "insert_geometry_scaffold",
-			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_cancel", "resolve_proposal",
+			                       "collapse_to_instances", "vary_material", "sim_param_set", "sim_bake", "sim_cancel", "resolve_proposal",
 			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",
 			                       "set_reference_image", "imagine_scene", "compare_to_reference" } )
 				Check( rv.count( n ) == 0, std::string( "S3 GuiReview hides '" ) + n + "'" );

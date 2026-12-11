@@ -6282,8 +6282,18 @@ namespace RISE
 					JsonValue simResult;
 					int simCode = 0;
 					std::string simError;
+					// Doc 92 S7/S9: an external class (always armed) bakes under its session
+					// label, inside <root>/caches/ only; the in-app session (never armed)
+					// stays unlabelled: its bakes are the user's.
+					AgentSimulationCaller caller;
+					caller.external = s->OutputPathContainmentArmed();
+					if( caller.external ) {
+						caller.requester   = s->SessionLabel().empty() ? mRequesterId : s->SessionLabel();
+						caller.projectRoot = s->ProjectRoot();
+					}
+					caller.cancelOwnOnly = mSimCancelOwnOnly;
 					if( !HandleAgentSimulationVerb( m, params, *s->SimulationJob(), s->SimulationController(),
-					                                simResult, simCode, simError, mWaitCapMs ) )
+					                                simResult, simCode, simError, mWaitCapMs, caller ) )
 						return MakeError( idValue, simCode, simError );
 					return MakeSuccess( idValue, simResult );
 				}

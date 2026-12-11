@@ -181,6 +181,11 @@ namespace RISE
 			void SetWaitCapMs( unsigned int ms ) { mWaitCapMs = ms; }
 			unsigned int WaitCapMs() const { return mWaitCapMs; }
 
+			//! Doc 92 S9: sim_cancel reaches only the bakes this session started
+			//! (the GuiFull class: the window's other bakes are the user's).
+			//! Default off.  Never RPC-reachable.
+			void SetSimCancelOwnOnly( bool on ) { mSimCancelOwnOnly = on; }
+
 			//! Doc 92 S4: output-size guards for the external (non-InProcess) MCP
 			//! classes; 0 (the default, and what the in-app chat gets) means OFF.
 			//! `documentBytes`: a bare read_document over this answers the outline
@@ -208,10 +213,11 @@ namespace RISE
 			AgentAutonomy                  mAutonomy;
 			bool                           mReadOnlyFlagWording = false;
 			unsigned int                   mWaitCapMs = kDefaultWaitCapMs;
+			bool                           mSimCancelOwnOnly = false;
 			std::size_t                    mDocumentGuardBytes = 0;
 			std::size_t                    mSkillGuardBytes    = 0;
 			//! Doc 92 S11 review P2-2: who this dispatcher's session is to the
-			//! render-job manager when the session has no label (unique per
+			//! render-job and bake managers when the session has no label (unique per
 			//! dispatcher; a labelled session uses its label).
 			std::string                    mRequesterId;
 		};
