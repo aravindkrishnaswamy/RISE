@@ -553,6 +553,12 @@ namespace RISE
 				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
 				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session backs it up to <scene>.harness-bak[.N]). copyTo: a NEW .RISEscene path relative to the project root; never overwrites; the open scene keeps its path and dirty state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused." },
 				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch this session to it. Refused while the open scene has unsaved changes unless discardUnsaved:true. The new scene has a new headVersion: re-read before editing. ok:false is a refusal (see message)." },
+				// Doc 93 P2: the five clean-room verbs, completion handed off (skills/tools/<verb>.md).
+				{ "build_element", "Build ONE element at the origin in a fresh context. Describe it and get {ticket,prompt}; answer the prompt in a subagent and call again with {ticket,completion}. RISE checks the chunks and inserts them under one root object. Nothing changes before your answer; rejected chunks offer one optional repair step." },
+				{ "light_scene", "Light the whole scene in two hand-offs: `sources` (list what emits light), then `build` (write the chunks). Each gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Reports each light's contribution; rejected chunks offer one optional repair step." },
+				{ "populate_scene", "Place more copies of geometry the scene already has. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Only standard_object chunks using existing geometry and material (or `source` clones) land. One optional repair step." },
+				{ "environment_scene", "Author the surround: the dome behind the objects, and the medium. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Takes painter, function and medium chunks; the last painter is bound as the dome. One optional repair step." },
+				{ "frame_scene", "Re-frame the camera from the full object inventory. Gives {ticket,prompt}: answer it in a subagent and call again with {ticket,completion}. Takes exactly one camera chunk; object coverage is measured before and after." },
 				{ "revert_to_revision", "Restore the whole document to an earlier head revision as ONE new edit (history is kept; the revert can itself be reverted). Use revision numbers reported by renders and edit results. Refuses the current head, a future revision, or one no longer retained (the refusal names the oldest). Branch on `applied`." },
 				{ "insert_geometry_scaffold", "Expand a geometry template into a chunk graph: displaced_slab, sweep_rail, blended_vessel, sdf_column, blended_chain (needs points, taper), volume_bank (needs tone; emits its own object), quadruped/creature (skeleton_geometry; start here for animals). family, name, size required; aspect required except blended_chain and quadruped." },
 				{ "replace_geometry_scaffold", "Replace an existing object's form: expands a geometry family (as insert_geometry_scaffold; no volume_bank) and rebinds `target`, a standard_object (not a geometry chunk). Placement and material are preserved. Atomic: one undo step; any refusal changes nothing. Old geometry goes unless still referenced; orphans are reported." },
@@ -590,6 +596,14 @@ namespace RISE
 			const CompactPropDoc kCompactPropDocs[] = {
 				{ "*.baseHeadVersion", "OPTIONAL {uuid,revision} precondition; a stale one returns status=conflict (re-read, retry)." },
 				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
+				{ "*.notes", "OPTIONAL free text for the prompt (max 2000 characters)." },
+				{ "*.ticket", "From the previous response; each works once. Alone: re-read its prompt." },
+				{ "*.completion", "Your answer to the ticket's prompt, verbatim (max 256 KB)." },
+				{ "*.promptOffset", "OPTIONAL with `ticket`: next page of a long prompt (next.promptOffset)." },
+				{ "build_element.element", "Element name, also its chunk-name prefix. Required to start." },
+				{ "build_element.height", "Target height in world units, > 0. Required to start." },
+				{ "build_element.pieces", "OPTIONAL parts it breaks into, in your words (max 32)." },
+				{ "build_element.construction", "OPTIONAL, max 2: primitive, csg, sweep, lathe, chain, displaced, mesh. Each adds its grammar." },
 				{ "read_schema.keywords", "Chunk keywords (max 24) fetched in ONE call; 'schema' is positionally aligned, bad keywords give {keyword,error}." },
 				{ "read_schema.category", "OPTIONAL category (material, geometry, painter, light, rasterizer): lists its keywords. Ignored if keyword(s) given." },
 				{ "read_skill.name", "OPTIONAL bare skill name, or tool:<verb> for a tool guide. Omit for the index." },
@@ -3254,6 +3268,34 @@ namespace RISE
 				return out;
 			}
 
+			//! Doc 93 P2: the five clean-room verbs an external class serves by
+			//! handing the completion to the caller.
+			bool IsCompletionHandoffTool( const std::string& name )
+			{
+				return name == "build_element" || name == "light_scene" || name == "populate_scene" ||
+				       name == "environment_scene" || name == "frame_scene";
+			}
+
+			//! The hand-off parameters, which exist only in the external classes (the
+			//! InProcess schema is the in-app one).  A call that carries a ticket does
+			//! not repeat the description, so nothing is `required`.
+			JsonValue WithHandoffParams( const JsonValue& schema, const std::string& name )
+			{
+				JsonValue props = schema.get( "properties" );
+				const auto add = [&]( const char* key, JsonValue p ) {
+					p.set( "description", JsonValue::MakeString( FindCompactPropDoc( name, key ) ) );
+					props.set( key, p );
+				};
+				if( name == "build_element" ) {
+					add( "pieces",       StringArrayProp( "" ) );
+					add( "construction", StringArrayProp( "" ) );
+				}
+				add( "ticket",       StringProp( "" ) );
+				add( "completion",   StringProp( "" ) );
+				add( "promptOffset", NumberProp( "" ) );
+				return ObjectProp( "", props, std::vector<std::string>() );
+			}
+
 			//! The external-class form of one tool: compact description (the
 			//! autonomy refusal note, if any, is kept as the prefix), compact
 			//! schema, annotations untouched.
@@ -3289,7 +3331,8 @@ namespace RISE
 							d += " More: read_skill{name:\"tool:" + name + "\"}";
 						out.set( "description", JsonValue::MakeString( d ) );
 					} else if( m.first == "inputSchema" ) {
-						out.set( "inputSchema", CompactSchema( m.second, cls, name, std::string() ) );
+						const JsonValue schema = CompactSchema( m.second, cls, name, std::string() );
+						out.set( "inputSchema", IsCompletionHandoffTool( name ) ? WithHandoffParams( schema, name ) : schema );
 					} else {
 						out.set( m.first, m.second );
 					}
@@ -3527,7 +3570,9 @@ namespace RISE
 				switch( posture ) {
 					case EditPosture::Commit:
 						t +=
-							"4. Insert each element with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
+							"4. Build each element with build_element, which returns a focused prompt to answer in a subagent (read_skill{name:\"tool:build_element\"}); "
+							"light_scene, populate_scene, environment_scene and frame_scene do the same for the whole scene. Or insert "
+							"an element yourself with insert_chunks (referenced chunks BEFORE their referrers), check every result's status, "
 							"then validate. Fix rejected chunks and resubmit them whole once; do not silently drop anything.\n"
 							"5. Compose: place each element by setting its standard_object `position` (and `orientation`, `scale`) with propose_patch "
 							"(target the object's name, param `position`, value \"x y z\": put it at (x, 0, z)), then add ground, "
@@ -3656,10 +3701,9 @@ namespace RISE
 				}
 				if( cls == McpSessionClass::InProcess ) return true;
 				static const char* const kHiddenExternal[] = {
-					// provider verbs (F17): need a SetTextCompleter / SetImageGenerator
-					// that no external session has
-					"imagine_scene", "light_scene", "populate_scene", "environment_scene",
-					"frame_scene", "build_element",
+					// provider verb (F17): needs a SetImageGenerator that no external
+					// session has
+					"imagine_scene",
 					// staged-build protocol: external sessions start REFINING (S2)
 					"file_build_plan", "finish_element", "reopen_element", "place_element",
 					// approving proposals is the human's call (S3 -> S9)
@@ -3671,6 +3715,10 @@ namespace RISE
 					"sim_bake"
 				};
 				for( const char* h : kHiddenExternal ) if( name == h ) return false;
+				// Doc 93 P2: the clean-room verbs hand their completion to the harness,
+				// so they need no provider.  They commit, so no Propose posture has them
+				// (GuiReview included: composite passes have no staged form).
+				if( IsCompletionHandoffTool( name ) ) return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
 				// Doc 92 S9 review (P2): the sim-CONTROL verbs act outside full control's guarantees in the
 				// user's window -- sim_cancel reaches the process-global SimulationBakeManager::Stop with no
@@ -3731,8 +3779,13 @@ namespace RISE
 			// (a whole document or skill whose MCP response would exceed 36 KB).  InProcess
 			// (tests, in-app chat) keeps both unguarded.
 			if( sessionClass != McpSessionClass::InProcess )
+			{
 				mDispatcher->SetOutputGuards( AgentRpcDispatcher::kExternalDocumentGuardBytes,
 				                              AgentRpcDispatcher::kExternalSkillGuardBytes );
+				// Doc 93 P2: an external session never has the host's text completer,
+				// so the clean-room verbs hand their completions to the harness.
+				mDispatcher->SetCompletionHandoff( true );
+			}
 			switch( sessionClass ) {
 				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;
 				case McpSessionClass::GuiReview:
@@ -3779,6 +3832,10 @@ namespace RISE
 					t += "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
 					break;
 			}
+			if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull )   // doc 93 P2
+				t += "With commit access, build_element, light_scene, populate_scene, environment_scene and "
+				     "frame_scene each return a prompt to answer in a subagent; prefer them for whole elements "
+				     "and scene-wide passes.\n";
 			t += "Limits: render previews are capped at 256 px and 16 spp. Responses carry images as "
 			     "image blocks (not text).";
 			return t;

@@ -1470,9 +1470,12 @@ int main()
 			// Doc 92 S10: +save_scene/new_scene headless, +save_scene GuiFull; both hidden under Propose.
 			// S9 review: GuiFull hides the 4 sim-control verbs.
 			// S11: +4 render-job verbs in Headless (every posture) and GuiFull; GuiReview hides them.
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  43, 52000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  38, 52000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    43, 52000 },
+			// Doc 93 P2: +5 clean-room verbs (completion handed off) in Headless/Commit, GuiFull and
+			// Headless/Read (with the read note); no Propose posture has them.  Budget raised to 62,000
+			// by doc 93 decision 6.
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  48, 62000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  43, 62000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    48, 62000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 35, 52000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
@@ -1571,11 +1574,12 @@ int main()
 				return m;
 			};
 			const std::map<std::string, std::string> hl = listOf( McpSessionClass::Headless, AgentAutonomy::Commit, 9400 );
-			for( const char* n : { "light_scene", "imagine_scene", "build_element", "file_build_plan", "place_element",
+			for( const char* n : { "imagine_scene", "file_build_plan", "place_element",
 			                       "resolve_proposal", "list_proposals", "compare_to_reference", "render_status",
 			                       "render_wait", "render_cancel", "sim_bake" } )
 				Check( hl.count( n ) == 0, std::string( "S3 Headless hides '" ) + n + "'" );
-			for( const char* n : { "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render",
+			for( const char* n : { "build_element", "light_scene", "populate_scene", "environment_scene", "frame_scene",   // doc 93 P2
+			                       "set_render_anchor", "revert_to_revision", "sim_list", "sim_cancel", "add_wear", "render",
 			                       "render_job_start", "render_job_status", "render_job_wait", "render_job_cancel" } )
 				Check( hl.count( n ) == 1, std::string( "S3 Headless keeps '" ) + n + "'" );
 			Check( hl.count( "render" ) && hl.at( "render" ).find( "256" ) != std::string::npos &&

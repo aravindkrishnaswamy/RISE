@@ -1558,6 +1558,52 @@ static void TestS9FullControl( const std::string& scenePath )
 	Check( !ep.IsRunning() && access( ep.RecordPath().c_str(), F_OK ) != 0, "S9 revoke stopped the endpoint" );
 	raceRevoke( "s9_race_review", false );
 	Check( S.Proposals() == proposalsBefore, "S9 the raced inserts were not staged either" );
+	// Doc 93 P2: the same for a clean-room hand-off.  The ticket dies with its session, and an answer
+	// already accepted for dispatch when the user revokes commits nothing.
+	{
+		const char* const kStart  = "{\"element\":\"p2cart\",\"height\":1}";
+		const auto answerArgs = []( const std::string& ticket ) {
+			return "{\"ticket\":\"" + ticket + "\",\"completion\":\"sphere_geometry\\n{\\n\\tname p2cart_ball\\n\\tradius 0.25\\n}\\n\"}";
+		};
+		const auto field = []( const std::string& body, const char* key ) {
+			JsonValue env, inner; std::string e;
+			JsonParse( body, env, e );
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+			return inner.get( key ).asString();
+		};
+		ep.SetAccess( HarnessAccess::Full );
+		const std::string s1 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const std::string t1 = field( Post( ep.Port(), ep.Token(), s1, Call( 30, "build_element", kStart ) ).body, "ticket" );
+		Check( !t1.empty(), "P2 a GuiFull build_element hands its completion off" );
+		ep.SetAccess( HarnessAccess::Review );
+		ep.SetAccess( HarnessAccess::Full );
+		Check( Post( ep.Port(), ep.Token(), s1, Call( 31, "build_element", answerArgs( t1 ) ) ).status == 404, "P2 after a revoke the old session is gone" );
+		const std::string s2 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		Check( field( Post( ep.Port(), ep.Token(), s2, Call( 32, "build_element", answerArgs( t1 ) ) ).body, "refusal" ) == "unknown_ticket",
+		       "P2 and its ticket is unknown to the next one" );
+		const std::string t2 = field( Post( ep.Port(), ep.Token(), s2, Call( 33, "build_element", kStart ) ).body, "ticket" );
+		std::atomic<bool> armed( true ), entered( false );
+		AgentHarnessEndpoint* epp = &ep;
+		ep.ForTest_SetDispatchHook( [&armed, &entered, epp]() {
+			if( !armed.exchange( false ) ) return;
+			entered.store( true );
+			for( int i = 0; i < 1000 && !epp->ForTest_IsRevoking(); ++i )
+				std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		} );
+		HttpResp raced;
+		std::thread client( [&]() { raced = Post( ep.Port(), ep.Token(), s2, Call( 34, "build_element", answerArgs( t2 ) ) ); } );
+		for( int i = 0; i < 1000 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( !t2.empty() && entered.load(), "P2 (premise) the answer was accepted for dispatch" );
+		ep.SetAccess( HarnessAccess::Review );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		Check( DocText( S.job ).find( "p2cart" ) == std::string::npos, "P2 MONEY: an answer racing the revoke commits nothing (" + raced.body.substr( 0, 200 ) + ")" );
+		ep.SetAccess( HarnessAccess::Full );
+		const std::string s3 = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const std::string t3 = field( Post( ep.Port(), ep.Token(), s3, Call( 35, "build_element", kStart ) ).body, "ticket" );
+		Post( ep.Port(), ep.Token(), s3, Call( 36, "build_element", answerArgs( t3 ) ) );
+		Check( DocText( S.job ).find( "p2cart_ball" ) != std::string::npos, "P2 (control) an unraced answer lands" );
+	}
 	// A control: without a revoke the same insert lands (the hook alone does not refuse it).
 	{
 		ep.SetAccess( HarnessAccess::Full );

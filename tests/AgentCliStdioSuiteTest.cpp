@@ -601,7 +601,7 @@ int Run()
 			bool hasHidden = false;
 			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();
-				if( n == "light_scene" || n == "file_build_plan" || n == "resolve_proposal" || n == "sim_bake" ) hasHidden = true;
+				if( n == "imagine_scene" || n == "file_build_plan" || n == "resolve_proposal" || n == "sim_bake" ) hasHidden = true;
 			}
 			Check( !hasHidden, "Headless tools/list hides provider, staged-protocol, resolve_proposal and sim_bake verbs" );
 		}
