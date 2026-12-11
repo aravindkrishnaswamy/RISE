@@ -54,6 +54,7 @@
 #include "../src/Library/Utilities/SobolSampler.h"
 #include "../src/Library/Utilities/ThreadPool.h"
 #include "TestTempDir.h"
+#include "../src/Library/Painters/BlackBodyPainter.h"
 #include "../src/Library/Utilities/SMSPhotonMap.h"
 #include "../src/Library/Utilities/IndependentSampler.h"
 #include "../src/Library/Managers/LightManager.h"
@@ -845,6 +846,10 @@ namespace
 }
 
 namespace {
+class VertexKelvinField : public IScalarPainter, public Reference {
+public:
+ ScalarTriple GetValuesAt(const RayIntersectionGeometric& ri) const override {return ScalarTriple(ri.bHasVertexColor?ri.vColor[0]:0);}
+};
 class CountedAreaObject : public Object {
 public:
  mutable unsigned draws=0;
@@ -920,6 +925,24 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  // Build estimates total and per-emitter power (two 4096-draw grids),
  // followed by exactly the requested photon attempts, including burial.
  Check(counted->draws==2*4096+128,"V2 SMS photon attempts include buried draws in the fixed budget");
+ // At one wavelength, equal exposed areas at equal temperature have
+ // equal power. The cloud proposal has8pi area, its union has6pi.
+ auto* kelvin=new VertexKelvinField;
+ auto* dynamicBB=new BlackBodyPainter(0,380,780,40,false,1,kelvin,true,500);
+ auto* constantBB=new BlackBodyPainter(1200,380,780,40,false,1,nullptr,true,500);
+ auto* dynamicLum=new LambertianLuminaireMaterial(*dynamicBB,1,*base);
+ auto* constantLum=new LambertianLuminaireMaterial(*constantBB,1,*base);
+ object->AssignMaterial(*dynamicLum);
+ auto* referenceGeometry=new SphereGeometry(std::sqrt(1.5));
+ auto* referenceObject=new Object(referenceGeometry);
+ referenceObject->AssignMaterial(*constantLum);referenceObject->SetPosition(Point3(10,0,0));referenceObject->FinalizeTransformations();
+ emissionObjects->AddItem(referenceObject,"reference");
+ luminaries.emplace_back();luminaries.back().pLum=referenceObject;
+ lightSampler->SetSpectralSourceDomain(SpectralSourceDomain::Create({{500,1}}));
+ lightSampler->Prepare(*emissionScene,luminaries);
+ const double probability=lightSampler->PdfSelectLuminary(*emissionScene,luminaries,*object,Point3(0,0,5),Vector3(0,0,-1));
+ Check(std::abs(probability-.5)<.003,"V2 spectral power includes live vertex Kelvin and zero-valued buried draws");
+ referenceObject->release();referenceGeometry->release();dynamicLum->release();constantLum->release();dynamicBB->release();constantBB->release();kelvin->release();
  lightSampler->release();emissionScene->release();emissionObjects->release();lights->release();
  auto* ior=new UniformScalarPainter(1.5);
  auto* refractor=new PerfectRefractorMaterial(*vertexPainter,*ior);
