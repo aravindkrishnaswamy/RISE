@@ -10,3 +10,7 @@ Read the user's LIVE interactive viewport -- the exact frame they are looking at
 ## Parameters
 
 - `maxEdge` (number): OPTIONAL long-edge bound in pixels, CLAMPED to [16,1024]. Downscales the copied viewport frame (box filter, aspect-preserving, NEVER upscales) before encoding -- no re-render. Omit for the native viewport resolution.
+
+## External sessions: the camera behind the frame (doc 93 P6)
+
+Over MCP under a RISE window, the text block also carries `viewportCamera`: the camera of the pane the frame came from, read in the same moment as the pixels. `{available:true, source:"scene_camera"|"free_fly", name? (the scene camera's name, only for scene_camera), kind:"pinhole"|"thin_lens"|"fisheye"|"orthographic", location:[x,y,z], lookat:[x,y,z], up:[x,y,z], fov? (degrees, pinhole only), pane}`. `free_fly` means the user has orbited or flown the viewport away from the scene camera: the frame then shows a view no chunk in the document describes. When the camera cannot be read it is `{available:false, reason}`. Compare it with the `renderCamera` of your own `render` to tell whether you and the user are looking at the same thing. A headless session has no viewport and no such field.
