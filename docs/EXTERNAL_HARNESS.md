@@ -173,7 +173,9 @@ after 5 s; call again.
   Moving from Full to Review does the same. A live simulation the harness started stops, and the
   viewport shows the baked cache again; this also happens when its session ends or you open another
   scene. Once you press play, pause or stop, scrub, or use Live, Reset or Record, a live run is yours:
-  no harness can stop or move it, and a revoke leaves it running. Quitting the app also asks them to stop, but nothing is
+  no harness can stop or move it, and a revoke leaves it running. The app pausing playback for you, as it
+  does when you start a production render or the in-app agent renders, counts as you: press Stop live in the
+  Simulations panel to end that run. Quitting the app also asks them to stop, but nothing is
   left to kill one that does not, and after a crash or a force quit they keep running (within their
   limits, section 8) until you open the scene again, look at the Simulations panel, and revoke; that
   asks them to stop and does not kill them. Jobs and bakes started in the app or by a headless session
@@ -405,7 +407,9 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   outside `caches/`.
 - Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
   checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
-- Live simulation (Full only): one harness live run at a time, interactive simulations only. A harness
+- Live simulation (Full only): one harness live run at a time, interactive simulations only, and only ones
+  that set up in about 2 s and stay under 1 GiB. An edit of the simulation, yours or the harness's, stops a
+  harness's run; other edits leave it playing. When it ends, the playhead goes back to where you had it. A harness
   cannot start, stop or seek while you play or scrub the timeline or have a live run of your own. With
   nothing playing, `sim_seek` moves the playhead you see. Starts, stops and seeks are in the Harness
   activity list (a run of seeks is one line) and are not undo steps: there is nothing to undo.

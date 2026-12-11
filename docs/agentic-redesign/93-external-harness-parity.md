@@ -369,12 +369,36 @@ is one step with what it allows (`mPlaybackControlMutex`).
 | `sim_seek` | Moves the caller's own run; with nothing playing or attached, the window's playhead |
 | The user presses play, pause or stop, scrubs, or uses Live, Reset or Record | The run becomes the user's, as it is. The harness can no longer stop or move it, and no revoke ends it |
 | The user does any of those while a harness's run is still being set up | The start is refused; nothing is attached |
+| The user's own Live, Reset, Record or Stop live is still working | The harness is refused, as if the run were attached |
+| The user holds a drag still, so that the watchdog has closed its undo group | Still a drag: the harness is refused |
 | The run reaches its end | Playback stops; the run stays attached and the harness's |
-| An edit (anybody's) changes the simulation | The run restarts, as a user's does, and stays the harness's |
-| The session ends: revoke, Full -> Review, Off, scene switch, Save-As, DELETE, eviction, expiry | Clock stopped, run detached, baked cache shown again |
+| An edit (anybody's) changes what the run was set up from | The run ends. The edit's result, or the session's next one, carries `liveSimulation`, and the activity list has an entry |
+| Any other edit, also one that rebuilds the scene | The run goes on |
+| The session ends: revoke, Full -> Review, Off, scene switch, Save-As, DELETE, eviction, expiry | Clock stopped, run detached, baked cache shown again, playhead back where the user had it |
 
 The last row is one mechanism: `IMcpSessionHost::OnSessionClosed` now carries the session's label, and
-the endpoint answers it with `EndHarnessPlayback( label )`. A session cannot end without it.
+the endpoint answers it with `EndHarnessPlayback( label )`. A session cannot end without it. A client that
+died sends no request to expire its session, so a thread of the endpoint looks every 5 s. Labels are not
+reused: the session number goes on after Off.
+
+**No solver is set up inside an edit.** An edit first compares what the run would be configured from now
+(parameters, scene inputs' identities, consumer) with what it was; equal means nothing to do. That check
+costs no setup, so the user's own edits are as fast with a live run attached as without one, theirs or a
+harness's. If it differs, a harness's run ends (above) and a user's restarts as before. A harness's edit
+under the USER's run restarts that run on another thread, because a revoke waits for the edit.
+
+**Size.** A solver's schema estimates a setup without configuring it (`ParameterSchema::estimateSetup`:
+time, and memory for the setup and every frame the run keeps). A harness's run must fit
+`kHarnessSetupSeconds` (2 s) and `kHarnessRunBytes` (1 GiB); the user's is not limited. Measured for cloth
+on the development Mac: 10,201 vertices 0.36 s and 897 MiB; 40,000 vertices 3.5 s and 3.4 GiB; 90,000
+vertices 15 s and 7.7 GiB. Memory is the limit that binds, at about 11,000 vertices. A simulation that takes
+another one's output as a scene input is refused, because learning that one's key configures it.
+
+**The window's playhead.** Twice a second the window asks the library whether its playhead must show
+something else (`SceneEditController::PollPlayhead`). It must after a harness moved it, and when an edit
+put it outside the timeline. Bringing it back inside is not an undo step. (The first version copied the
+scene time whenever nothing played and clamped it with a recorded scrub: with a shortened timeline that
+undid the user's Undo and dropped their redo at every poll, with no harness connected.)
 
 **`sim_seek` with nothing playing is allowed.** It moves the user's playhead. The playhead is view state,
 the in-app agent can move it, and without it a harness cannot look at a baked frame (`read_viewport`).
@@ -388,9 +412,9 @@ A harness's playback and seeks go through the same path without the records
 while a harness's run plays.
 
 **Activity.** An accepted start, stop or seek is an entry with the client's label and no undo label.
-Repeated seeks replace the session's latest entry if that is a seek too ("to 0.04 s (40 calls)"): a new
-`seq`, so a poll sees it, and the same `group`, which the window uses as the row's identity. Two clients
-seeking in turn keep one entry each.
+Until the session does something else, its seeks are one entry ("to 0.04 s (40 calls)"), and so are its
+starts and its stops of one simulation: a new `seq`, so a poll sees it, and the same `group`, which the
+window uses as the row's identity. Two clients seeking in turn keep one entry each.
 
 **Threads.** The in-app agent calls the controller from the main thread; the window's Live, Stop live and
 Reset already call it from a background thread. The controller's locks, not a thread, are what makes
@@ -399,8 +423,10 @@ thread. What bounds each wait:
 
 | Wait | Bound |
 |---|---|
-| A solver configuring and publishing its first frame | On a thread of its own. The call waits at most 20 s, and gives up within about 10 ms when access is revoked or the user touches playback. The abandoned run ends on its own thread |
+| A solver configuring and publishing its first frame | On a thread of its own. The call gives up within about 10 ms when access is revoked or the user touches playback (and after 20 s in any case). The abandoned run ends on its own thread, within the 2 s the size limit allows |
 | A solver's current step, when a run ends | None. The run is detached from the scene and its solver finishes the step elsewhere. A new start is refused, retriable, until it has |
+| An edit of a harness's run | The check above, then the same detach |
+| Closing the scene | An abandoned setup and a step in progress: about 2 s each at most. The user's own runs as before |
 | A render that owns the scene | None. The verbs refuse, retriable. A revoke stops the clock and returns; the run is detached when the render ends |
 | The live-run lock (a frame being shown, or the user's own live call) | 2 s, then refused, retriable |
 | The window, in a revoke | The harness call in flight, then one frame's park; at most 2 s |
@@ -418,15 +444,18 @@ the rule the window applies; `fps` at most 1000; no loop, so playback ends with 
 
 **What is left open, plainly.**
 - Configuring a solver cannot be interrupted. After a revoke an abandoned one keeps its thread until it is
-  done, and closing the scene waits for it, as it does for the user's own Live.
-- An edit a harness makes while a live run is attached restarts the run inside the edit call. A revoke
-  during it waits for the new run's configuration (not for a solver step).
+  done, and closing the scene waits for it. The size limit is an estimate, measured on one Mac: a slower or
+  loaded machine takes longer in proportion.
+- The estimate covers a cloth's vertices, frames, `pace_ms` and mesh colliders, and a rigid scene's bodies.
+- When an input of the user's own run shows another simulation's output, each edit still plans that
+  simulation to learn its key.
+- Closing the scene after a harness edited under the user's large run waits for that run's restart, as after
+  the user's own edit.
 - The app pausing playback for its own reasons (a production render, the in-app agent's render) counts as
   the user: the run then stays attached after a revoke. Stop live in the Simulations panel ends it.
-- A client that dies without closing its session keeps its run until the run's end; the run then stays
-  attached until the session expires, or access is revoked. The `rise mcp` proxy closes its session when
-  its input ends.
-- A restart (an edit of the simulation, the user's Reset) pauses the solver for a moment. A clock already
+- A client that dies without closing its session keeps its run until the session expires (30 minutes after
+  its last call) or access is revoked. The `rise mcp` proxy closes its session when its input ends.
+- A restart of the user's run (an edit of the simulation, a Reset) pauses the solver for a moment. A clock already
   at the latest frame can take that for the end of the run and stop; the run stays attached. This is how
   the window's own live runs behave too, and is not changed here.
 - `render` does not follow the playhead: the agent's preview draws simulated geometry at the animation's
@@ -434,5 +463,17 @@ the rule the window applies; `fps` at most 1000; no loop, so playback ends with 
 
 **Gates.** `AgentHarnessEndpointTest` section 13 (`--live` runs it alone), `AgentMcpAdapterTest` S3,
 `AgentLoopbackHttpTest` S6, `AgentSkillsTest`.
+**Measured** on the thread that calls `SetAccess`, 300 ms into the harness's call, and on the one that stops
+the controller (`flag` with 100 vertices across):
+
+| Case | Before: revoke / scene close | Now |
+|---|---|---|
+| The harness edits its run to 30,000 vertices | 2,014 / 63 ms | 1 / 0 ms: the run ends, nothing is set up |
+| ... to 40,000 vertices | 3,322 / 68 ms | 1 / 0 ms |
+| ... to `pace_ms` 10000 (10 s a frame) | 9,792 / 10,014 ms | 1 / 0 ms |
+| A start of 40,000 vertices, revoked during its setup | 14 / 2,959 ms | 1 / 0 ms: refused by size |
+| A start with `pace_ms` 10000, the same | 4 / 9,705 ms | 0 / 0 ms: refused by size |
+| A start with a setup of 1.5 s, which the limit allows | | 7 / 1,190 ms |
+
 **`tools/list`** (gate 62,000): GuiFull/Commit 51 tools, 59,678 bytes; Headless/Commit 52, 60,445;
 Headless/Read 52, 61,373; GuiReview/Propose unchanged at 22 tools, 29,090.

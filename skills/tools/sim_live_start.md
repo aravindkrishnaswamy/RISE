@@ -5,7 +5,7 @@ Full reference for the `sim_live_start` tool. The short description in tools/lis
 
 ## Description
 
-Run an interactive simulation LIVE in the user's viewport and play it once from the playhead: the solver steps in the app, no cache is written. `sim_list` says which simulations can: `interactive:true`, with a `simulated_mesh_geometry` bound to them (or, for rigid bodies, an object that follows one). The rest bake instead (`sim_bake`).
+Run an interactive simulation LIVE in the user's viewport and play it once from its first frame: the solver steps in the app, no cache is written. `sim_list` says which simulations can: `interactive:true`, with a `simulated_mesh_geometry` bound to them (or, for rigid bodies, an object that follows one). The rest bake instead (`sim_bake`).
 
 Returns {ok,supported,time,playing}, or {ok:false,supported,retriable,message}. Needs the app's window under full control: in headless rise --agent-stdio / --mcp it returns supported:false. Needs commit autonomy.
 
@@ -13,7 +13,7 @@ It is the viewport's view state, not an edit: no undo step, nothing to save. The
 
 ## Whose playback it is
 
-The run is your session's. It ends, and the viewport shows the baked cache again, when you call `sim_live_stop`, when your session ends, and when the user revokes access, switches to Review or opens another scene. At the end of its range it stops playing and stays attached, so you can `sim_seek` in it.
+The run is your session's. It ends, and the viewport shows the baked cache again with the playhead where the user had it, when you call `sim_live_stop`, when your session ends, and when the user revokes access, switches to Review or opens another scene. At the end of its range it stops playing and stays attached, so you can `sim_seek` in it.
 
 It becomes the USER'S as soon as they press play, pause or stop, scrub the timeline, or use Live, Reset or Record. From then on `sim_live_stop` and `sim_seek` are refused for it, and a revoke leaves it running.
 
@@ -22,9 +22,11 @@ It becomes the USER'S as soon as they press play, pause or stop, scrub the timel
 - The user is playing or scrubbing the timeline, or has a live run attached. Do not work around it: ask them.
 - One live run is already attached: yours (`sim_live_stop` it first) or another harness session's.
 - `retriable:true`: a render owns the scene, or the previous run's solver is still finishing. Call again shortly.
-- A simulation that is not interactive, or that takes more than 20 s to set up: bake it.
+- A simulation that is not interactive, that takes another simulation's output as a scene input, or that is too large: its setup would take more than 2 s or its run more than 1 GiB (for a cloth with few frames, about 11,000 vertices). The message names the size and the limits. Bake it.
 
-An edit you make while the run is attached restarts it from its first frame with the edited scene.
+## Editing while it runs
+
+An edit that does not change the simulation's setup leaves the run playing. One that does (its parameters, its colliders, its consumer), yours or the user's, stops it: the result of your edit, or of your next call, carries `liveSimulation: "live run of `flag` stopped: its setup changed; call sim_live_start again"`. Finish the edits, then start it again.
 
 ## Parameters
 

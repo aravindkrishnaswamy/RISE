@@ -9,7 +9,7 @@ Move the viewport's playhead to a scene time. With your own live run attached (`
 
 Look at the result with `read_viewport`. `render` does not follow the playhead: it draws simulated geometry at the animation's start time.
 
-Returns {ok,supported,time,playing}: `time` is the time shown (while playing, where playback continues from), or {ok:false,supported,retriable,message}. supported:false when headless.
+Returns {ok,supported,time,playing}: `time` is the time shown (while playing, the time playback continues from: never past the latest frame), or {ok:false,supported,retriable,message}. supported:false when headless.
 
 Refused while the user plays or scrubs the timeline or has a live run attached, and while another harness session's run is attached. The playhead is view state, not an edit: no undo step. Each seek is in the window's Harness activity list; a run of seeks is one entry.
 
