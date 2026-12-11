@@ -52,8 +52,14 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  if(!Validate(m,s,f,o,dt,error))return false;
  const double waterAvailable=s.waterMassKGPerM2+dt*f.waterDepositionKGPerM2S,fuelAvailable=s.fuelMassKGPerM2+dt*f.fuelDepositionKGPerM2S;
  if(!std::isfinite(waterAvailable)||!std::isfinite(fuelAvailable))return Fail(error,"bed deposition inventory overflows");
- const double waterLost=std::min(waterAvailable,dt*f.requestedWaterEvaporationKGPerM2S),fuelLost=std::min(fuelAvailable,dt*f.requestedPyrolysisKGPerM2S);
- const double waterRate=waterLost/dt,fuelRate=fuelLost/dt;
+ // Apply the stated rate bounds directly. In particular, fresh deposition
+ // at rate r can leave at exactly r; (dt*r)/dt need not round back to r.
+ const double waterLimit=s.waterMassKGPerM2/dt+f.waterDepositionKGPerM2S;
+ const double fuelLimit=s.fuelMassKGPerM2/dt+f.fuelDepositionKGPerM2S;
+ const double waterRate=std::min(f.requestedWaterEvaporationKGPerM2S,waterLimit);
+ const double fuelRate=std::min(f.requestedPyrolysisKGPerM2S,fuelLimit);
+ const double waterLost=waterRate==waterLimit?waterAvailable:std::min(waterAvailable,dt*waterRate);
+ const double fuelLost=fuelRate==fuelLimit?fuelAvailable:std::min(fuelAvailable,dt*fuelRate);
  StepResult result;result.state=s;result.state.waterMassKGPerM2=waterAvailable-waterLost;result.state.fuelMassKGPerM2=fuelAvailable-fuelLost;
  double lo=o.minimumTemperatureK,hi=o.maximumTemperatureK;
  if(result.state.waterMassKGPerM2>0)hi=std::min(hi,m.water.boilingTemperature);

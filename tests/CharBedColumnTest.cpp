@@ -95,7 +95,21 @@ void BedCells(){
   StepResult result;
   Check(Advance(m,boundary,balanced,noRad,dt,result)&&result.state.temperatureK==endpoint,
    endpoint==300.0?"isothermal evaporation at 300 K accepts an uncapped requested rate":"isothermal evaporation at boiling accepts an uncapped requested rate");
+  Check(result.waterEvaporationKGPerM2S==balanced.requestedWaterEvaporationKGPerM2S,"uncapped water rate is preserved without multiply/divide round trip");
+  Conservation(result,balanced,dt);
  }
+ CellState emptyWet;CellForcing turnover;turnover.waterDepositionKGPerM2S=.1;turnover.requestedWaterEvaporationKGPerM2S=.1;StepResult through;
+ Check(Advance(m,emptyWet,turnover,noRad,.1,through)&&through.state.temperatureK==300&&through.state.waterMassKGPerM2==0&&through.waterEvaporationKGPerM2S==.1,"balanced deposition and evaporation preserve rate at exact inventory boundary");
+
+ for(double endpoint:{300.0,m.fuel.boilingTemperature}) {
+  CellState boundary;boundary.fuelMassKGPerM2=1;boundary.temperatureK=endpoint;
+  CellForcing balanced;balanced.gasTemperatureK=endpoint;balanced.requestedPyrolysisKGPerM2S=.1;
+  balanced.pyrolysisExcessJPerKG=1e5;balanced.depositionEnthalpyWPerM2=.1*(m.fuel.LatentHeat(endpoint)+balanced.pyrolysisExcessJPerKG);
+  StepResult result;const double dt=endpoint==300.0?.1:.7;
+  Check(Advance(m,boundary,balanced,noRad,dt,result)&&result.state.temperatureK==endpoint,"balanced fuel outgassing preserves endpoint temperature");
+  Check(result.fuelOutgassingKGPerM2S==.1,"uncapped fuel rate is preserved without multiply/divide round trip");Conservation(result,balanced,dt);
+ }
+
 }
 }
 int main(){Columns();BedCells();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
