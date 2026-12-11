@@ -162,7 +162,8 @@ struct RecordingSink final : IFrameSink {
 		{ frames[index] = payload ? *payload : Bytes(); return true; }
 };
 
-std::unique_ptr<ISimulationSolver> ConfiguredSolver(const V& parameters, std::string& key, std::string& error)
+std::unique_ptr<ISimulationSolver> ConfiguredSolver(const V& parameters, std::string& key, std::string& error,
+	std::vector<std::string>* notes = nullptr)
 {
 	auto solver = CreateSolver("fire.methane", error);
 	SolverDescription d;
@@ -170,6 +171,7 @@ std::unique_ptr<ISimulationSolver> ConfiguredSolver(const V& parameters, std::st
 	if (!solver || !solver->Configure(parameters, inputs, d, error) || !PrepareCacheDescription(d, inputs, "", error))
 		return nullptr;
 	key = d.cache.key;
+	if (notes) *notes = d.notes;
 	return solver;
 }
 
@@ -283,8 +285,10 @@ int SchemaWorkersChild(const char* workers, const char* backend)
 		std::cout << "SCHEMA_REFUSED " << error << "\n"; return 2; }
 	std::string predicted, key;
 	if (!MakeCacheKey("fire.methane", schema.solverVersion, effective, {}, predicted, error)) return 2;
-	auto solver = ConfiguredSolver(completed, key, error);
+	std::vector<std::string> notes;
+	auto solver = ConfiguredSolver(completed, key, error, &notes);
 	if (!solver) { std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 3; }
+	for (const auto& note : notes) std::cout << "NOTE " << note << "\n";   // SolverDescription::notes
 	std::cout << "PREDICTED " << predicted << "\nCONFIGURED " << key << "\n";
 	if (std::strcmp(workers, "-") == 0) return 0;
 	RecordingSink sink;
@@ -808,8 +812,10 @@ void Configuration(const fs::path& root, bool metal)
 		Check(s1.size() == 128 && s1 == s4, "a run through the scene path publishes byte-identical frames 0 and 1 "
 			"at 1 and 4 workers", ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
 		Check(many == 0 && k256 == k0 && c256 == k0 && s256 == s1 &&
+			ReadText(root/"workers_256.log").find("NOTE workers 256 exceeds this host's") != std::string::npos &&
 			ReadText(root/"workers_256.log").find("hardware threads; using") != std::string::npos,
-			"workers above the host's hardware threads is clamped with a note, and bakes the 1-worker key and frames",
+			"workers above the host's hardware threads is clamped with a SolverDescription note, and bakes the 1-worker "
+			"key and frames",
 			ReadText(root/"workers_256.log"));
 	}
 	std::cout << "configuration checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()

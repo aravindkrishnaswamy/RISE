@@ -687,8 +687,9 @@ bool FireSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescrip
 		const unsigned capacity=FireSim::FireWorkerCapacity();
 		unsigned workers=static_cast<unsigned>(count);
 		if (workers>capacity) {
-			std::fprintf(stderr,"fire.methane: note: workers %u exceeds this host's %u hardware threads; using %u\n",
-				workers,capacity,capacity);
+			// A configuration note: hosts show SolverDescription::notes (rise-sim prints them).
+			notes.push_back("workers "+std::to_string(workers)+" exceeds this host's "+std::to_string(capacity)+
+				" hardware threads; using "+std::to_string(capacity));
 			workers=capacity;
 		}
 		runConfig.Set(FireRunSetting::Workers,std::to_string(workers));
