@@ -445,9 +445,16 @@ the render (`ok:false`) with the filed part names in `message`.
 
 ## The imagined scene target: `imagine_scene`, then every full render
 
-`imagine_scene {description}` asks your provider to generate one image
-from your own written description of the finished scene, returns it to
-you, and holds it as the session's scene target. Your words are the
+Where the picture comes from depends on who you are. In the RISE app's
+own chat, `imagine_scene {description}` is all you pass: your provider
+draws the image. Connected to RISE over MCP from another harness, you
+draw it yourself, save it under the project root, and pass
+`imagine_scene {description, imagePath}`. Everything after that is the
+same for both.
+
+`imagine_scene` takes your own written description of the finished
+scene, returns the image to you, and holds it as the session's scene
+target. When RISE's provider draws it, your words are the
 SUBJECT; the host asks for the picture in a simple, flat-shaded
 3D-render style, so what comes back is something this renderer can
 actually approach rather than concept art it cannot.
@@ -479,9 +486,10 @@ wrong place. Nothing is gated on the target and no reproduction is
 expected -- it is a reminder of what you set out to make, not a
 specification. `read_image` still returns this render's own frame, so
 the composite costs you nothing you cannot get back. Calling
-`imagine_scene` again replaces the target. On a provider without image
-generation the call returns `ok:false` with a plain statement and
-nothing else changes.
+`imagine_scene` again replaces the target. When there is no image -- a
+provider without image generation, or an MCP call with no `imagePath` --
+the call returns `ok:false` with a plain statement and nothing else
+changes.
 
 ## Escalation ladder (cost, cheapest first)
 

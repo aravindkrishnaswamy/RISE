@@ -92,7 +92,9 @@ scene path, `--pid <n>` matches the process; with neither, the newest window win
 **Saving (doc 92 S10).** The project root is the scene's directory, or `--root <dir>` (the scene
 must be inside it); there is never a working-directory default. `--root` WIDENS the jail: every
 directory under it becomes writable to `copyTo` / `new_scene` (new files only) and to the
-`rendered/` / `caches/` output rule. Point it at the project directory, never at your home folder
+`rendered/` / `caches/` output rule. The root is that directory, not its name: if it is moved or
+replaced while a session is open, saves, image reads and render-job deliveries are refused until
+it is back or the scene is reopened. Point it at the project directory, never at your home folder
 or a directory that holds unrelated work.
 
 - `save_scene{}` rewrites the open scene's own file, the only existing file a harness may
@@ -276,7 +278,10 @@ A harness can give RISE two kinds of picture, both as PNG or JPEG files under th
   with its own image tool. Every later full-frame production render that returns an image shows
   the target above the render. There is no score. Without `imagePath` the verb explains the steps.
 
-Limits: 16 MiB and 4096x4096 pixels per file; the type is decided by content. The path is relative
+Limits: 16 MiB and 4096x4096 pixels per file, not too long and narrow (under 16:1 for a
+reference, 32:1 for a target); the type is decided by content. A file crafted to decode slowly is
+refused (`too_complex`), so one image holds RISE for about a second at most. Over HTTP both verbs
+count against the mutating-call rate limit. The path is relative
 to the project root (an absolute one must lie under it), with no `..`, no `~`, no symbolic link
 below the root and no extra hard links. An untitled scene has no root, so save it first. EXIF
 rotation, colour profiles and transparency are ignored. A refusal is `ok:false` with a `reason`

@@ -86,23 +86,43 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
   one wording, so it cannot be used to ask whether a file exists. `/tmp/...` for a root that
   resolves to `/private/tmp/...` is therefore refused; the message names the root and asks for a
   relative path. A hard-linked file is refused as on the write side; this goes beyond decision 3.
-- **Image load** (`AgentSession::LoadProjectImage_`), shared by both verbs.
-  - PNG or JPEG is decided by the leading bytes.
-  - The dimensions come from the header before any pixel is decoded: PNG from IHDR, JPEG through
-    `stbi_info_from_memory`, the parser the decoder itself starts with. Each edge must be at
-    least 16 px and the image at most 4096 x 4096 pixels.
-  - Only IHDR, PLTE, tRNS, IDAT and IEND are handed to libpng, which would otherwise inflate up
-    to 1000 compressed text or profile chunks of 8 MB each. A JPEG may have at most 256 scans.
+- **Root pin.** Each jail is opened per call, so arming a session records the root's resolved path,
+  device and inode (`JailRootPin`), and every jail is opened on that pin. A root that was moved and
+  replaced, by a symlink or by another directory, is refused with a message that says so. This
+  covers the two image verbs, `save_scene`, `copyTo`, `new_scene` (the new session inherits the
+  pin) and render jobs, at start and at delivery.
+- **Image load** (`AgentSession::LoadProjectImage_`), shared by both verbs. `CheckImageFile`
+  (`ImageFileCheck.h`) bounds the decode from the file's structure before any decoder sees it. This
+  matters because Revoke, an access change and a scene switch wait on the GUI's main thread for the
+  call in flight, and a decode cannot be cancelled.
+  - PNG or JPEG is decided by the leading bytes. The header's dimensions are checked first: each
+    edge at least 16 px, at most 4096 x 4096 pixels in all, and narrow only as far as the reduced
+    copy keeps 16 px too (under 16:1 for a reference, 32:1 for a target).
+  - JPEG: a marker walk from SOI to EOI sums, over all scans, blocks visited times coefficients
+    decoded, with stb's own geometry, up to `kJpegMaxWork`. A sequential file may scan each
+    component once only. Bytes after EOI (a motion photo's video) are neither counted nor decoded.
+    A 4096x4096 4:4:4 file with libjpeg's 10-scan progressive script uses 65% of the limit.
+  - PNG: only IHDR, PLTE, tRNS, IDAT and IEND are kept. The IDAT stream is inflated into a 64 KB
+    scratch buffer and must hold exactly the raw size IHDR implies; its number of deflate blocks
+    is bounded too.
   - The decode is the in-app `DecodeGeneratedImageToRgb8_`. EXIF rotation, colour profiles and
     alpha are ignored. Only a re-encoded RGB copy is kept.
+  - Measured through the whole load on the development Mac, `-O3`
+    (`ImageFileCheckTest --measure`), at 4096x4096: the costliest accepted JPEG found 1.1 s
+    (progressive, 16-bit codes, the limit filled), the costliest accepted PNG found 0.6 s (16-bit
+    RGBA, interlaced, near the byte cap). A 3840x2160 photo takes 0.2 s as baseline JPEG and 0.3 s
+    as progressive. The two files the review reproduced (72.7 s and 11.3 s) are refused in about
+    1 ms.
 - **`set_reference_image{name, path | remove:true}`.** Names are 1 to 64 of `[A-Za-z0-9._-]`. At
   most 8 references, each reduced to a 256 px long edge. That is the agent-surface preview cap:
   `compare_to_reference` renders at the reference's size, which the caller now chooses. Count and
   edge together bound the stored bytes, so there is no separate byte total. A failed replacement
   keeps the earlier picture. Refusals are `ok:false` with a `reason` category.
 - **Classification.** Both verbs are read-safe: they change per-session state only (the
-  `set_render_anchor` test, doc 92 F15), so they also work under `--read-only` and are not metered
-  by the HTTP mutation limiter. `readOnlyHint` is false for both.
+  `set_render_anchor` test, doc 92 F15), so they also work under `--read-only`. `readOnlyHint` is
+  false for both. The HTTP limiter counts them with the mutating calls all the same, because each
+  can hold the serial server for about a second. That limits their number, not the total time
+  (600 a minute under Full); `render`, unmetered, can hold the server as long.
 - **Visibility.** The two image verbs and `compare_to_reference` are listed statically for Headless
   (every autonomy) and GuiFull. With no reference registered, `compare_to_reference` answers with
   an error naming `set_reference_image`. `tools/list_changed` exists only in the `rise mcp` proxy,
@@ -125,6 +145,13 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
   50,992; Headless/Read 46, 54,840; Headless/Propose 38, 44,669; GuiReview/Propose unchanged at 22
   tools, 29,090 (gate 30,000).
 - **Gates.** `ProjectRootJailTest` (the read half, with a swap race that catches a
-  check-then-reopen), `AgentMcpAdapterTest` (`TestP3ImageFiles`), `AgentHarnessEndpointTest` §11.
-- **Residual.** Scene text can still name any file for a texture painter to read (doc 92 §3.4
-  "Chunk-embedded read paths stay unjailed"). P3 jails the new verbs, not that older path.
+  check-then-reopen; the root pin), `ImageFileCheckTest` (decode work, counted rather than timed),
+  `AgentMcpAdapterTest` (`TestP3ImageFiles`), `AgentHarnessEndpointTest` §11,
+  `RenderJobManagerTest` [3b], `AgentLoopbackHttpTest` (the limiter).
+- **Residuals.**
+  - Scene text can still name any file for a texture painter to read (doc 92 §3.4 "Chunk-embedded
+    read paths stay unjailed"), and such a texture's decode is not bounded here. P3 covers the new
+    verbs, not that older path.
+  - `save_scene{}` checks the pin, then the save engine writes the open scene's file by its path, so
+    a root swapped in that instant is not caught. The output-path rule for scene text also judges
+    by path.
