@@ -551,13 +551,15 @@ harness's. If it differs, a harness's run ends (above) and a user's restarts. It
 when the setup is estimated at 0.25 s or less, else on another thread, as it always does after a harness's
 edit. That thread holds no lock while the solver is set up: another edit, which only asks it to look again,
 and the user's Stop do not wait for it. If the user stopped the run and started it again meanwhile, the new
-run is left alone. A harness's edit ends the user's run only when it took the run over the limits below: over
-a limit, and more than it was. A run that was over them before, and is no larger, restarts as after any edit.
+run is left alone. A harness's edit ends the user's run only when that edit took it over the limits below: over
+a limit, and more than just before the edit. Each edit of a harness is judged by itself, with no other edit in
+between, so what the user enlarged is never put down to a harness whose edit meets the same restart. A run
+that the user made too large for a harness restarts as after any edit.
 
 **When a live run stops by itself** the reason is shown in its row of the Simulations panel until the run is
-started again or ended (`SceneEditController::LiveNotice`), whoever's run it was. If a harness had to do with
-it (its own run, or its edit), the reason is also an entry in the activity list, and `liveSimulation` in that
-harness's next result.
+started again or, while it is still there, ended (`SceneEditController::LiveNotice`), whoever's run it was.
+That holds for a harness's run that an edit ended too. If a harness had to do with it (its own run, or its
+edit), the reason is also an entry in the activity list, and `liveSimulation` in that harness's next result.
 
 **Size.** A solver's schema estimates a setup without configuring it (`ParameterSchema::estimateSetup`:
 time, and memory for the setup and every frame the run keeps). A harness's run must fit
@@ -605,8 +607,9 @@ and often on the window's main thread. A 400 x 400 cloth froze the window for 48
   `error` is "too large to evaluate here (...); sim_bake works it out", and a cache that may or may not be
   current has the state `unchecked`, with its frames. What reads such a simulation, or is coupled with it,
   is not evaluated either. Several that are each under the limit are configured for up to 2 s in any ten;
-  the rest read "not evaluated yet" and follow at later calls. The panel asks again every second while it
-  shows such a row.
+  the rest read "not evaluated yet" and follow at later calls. What fails to configure is not tried again for
+  a minute, then twice as long each time, so failures do not keep the others waiting. The panel asks again
+  every second while it shows such a row.
 
 **A bake of a simulation with no key** runs like any other: rise-sim configures it. What held the worker to
 the document was the key (`--expect-key`). Without one it is now `--expect-configuration`: a digest of the
@@ -743,7 +746,6 @@ Library: `AgentMcpAdapter` (strict arguments, instructions, prompts), `AgentRpc`
 | Exception | Classes | Reason |
 |---|---|---|
 | `ask_user` | Headless, GuiFull | in-app only: it puts a question card in the chat panel; a harness talks to its own user |
-| `sim_live_start`, `sim_live_stop`, `sim_seek` | GuiFull only | P5, remove on merge: not covered by revoke, undo or attribution under Full control (Headless lists them and answers `supported:false`) |
 
 **2. Strict arguments.** For Headless, GuiFull and GuiReview a `tools/call` whose `arguments` hold a key the tool's listed schema does not declare is `-32602`, before the dispatcher runs: `Invalid params: unknown argument 'document' for validate. Closest valid name: 'text'. Valid names: text. Nothing was run.` The valid names are read from the `inputSchema` that `tools/list` serves for the same class and autonomy (`CompactTool` over `BuildToolsListFull`, built once per class, autonomy and tool), so the two cannot drift: a property a class hides is refused, one it lists is accepted. The closest name is by edit distance.
 - **Covered:** the top level of every verb, and nested objects wherever the schema spells their members: `patches[]`, `elements[]` (file_build_plan), `camera` (render, query_object_at, compare_to_reference), and any other object schema with `properties`; the path is in the message (`patches[0].valu`, `camera.fovv`).
