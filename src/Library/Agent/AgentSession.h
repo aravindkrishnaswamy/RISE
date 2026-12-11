@@ -382,6 +382,9 @@ namespace RISE
 		//!                                   registered chunk type.
 		//!
 		//!     propose_patch / propose_patches ONLY:
+		//!       "ambiguous_target"          (external sessions) the `target` names
+		//!                                   several chunks: `suggestions` are their
+		//!                                   kinds, one of which to pass as `kind`
 		//!       "unknown_target"            the `target` entity name does not
 		//!                                   resolve to any chunk in the head
 		//!                                   (restricted to `kind` when given).
@@ -5620,9 +5623,9 @@ namespace RISE
 				bool        bboxValid = false;
 				double      bboxMin[3] = { 0.0, 0.0, 0.0 };
 				double      bboxMax[3] = { 0.0, 0.0, 0.0 };
-				//! Doc 93 P2: the element's root object, set only for an element
-				//! described in the call itself (no plan filed) -- there it, not
-				//! place_element, is how the caller places the element.
+				//! Doc 93 P2/P4: the element's root object, set only for a hand-off.
+				//! With no plan filed it, not place_element, is how the caller
+				//! places the element.
 				std::string rootObject;
 				//! That root existed before this call (an earlier build of the same
 				//! element), so the new objects stand wherever it stands.
@@ -10566,6 +10569,14 @@ namespace RISE
 			//! populate_scene's pre-check asks it too, so the size check sees the
 			//! parent the chunk will really land with.
 			bool InsertAutoParentActive_() const;
+			//! Doc 93 P4: may this session's edits bring companions (CstBatchEdit::companion)?
+			bool CompanionsActive_() const
+			{
+				return mExternalHarness && BuildProtocolActive_() && !mBuildPlan.empty() && !mCreatingElementRoot &&
+				       mAuthority != AgentAuthority::External;
+			}
+			//! Is `name` the root object of an element of the plan?
+			bool IsPlannedRoot_( const std::string& name ) const;
 			bool InsertWouldAutoParent_( const std::string& role, const std::string& name,
 			                             const std::string& existingParent,
 			                             std::string* outRootName ) const;
@@ -10614,6 +10625,18 @@ namespace RISE
 			//! first caller judges.  Pure; touches no document.
 			static std::string HeadTextWithOperandsDetached_( const std::string& headText,
 			                                                  const std::vector<std::string>& detach );
+
+			struct PendingBatchEdit_;
+			//! Doc 93 P4, external sessions: what must land with `chunkText` for a plan to cost it nothing --
+			//! the element's root (when missing) and the detach of a composite's operands from theirs.
+			//! Rewrites `applyText` with the root as `parent`, appends the missing companions, and sets
+			//! `needs` to every companion of the batch the chunk relies on, its own or an earlier chunk's.
+			void PlanInsertCompanions_( const std::string& chunkText, std::string& applyText, std::string& notice,
+			                            std::vector<PendingBatchEdit_>& companions, std::vector<std::string>& needs,
+			                            std::string& judgeText );
+			//! The same for a patch that points a composite's operand at an object hanging under the
+			//! composite's own root: that object's name, "" when nothing has to be detached.
+			std::string OperandToDetachForPatch_( const AgentSetPatch& patch ) const;
 
 			//! S1 fix-round (2026-08-11): DID THIS CALL LAND?  The ONE
 			//! predicate every attribution hook below keys off, and the reason
@@ -11540,12 +11563,14 @@ namespace RISE
 			//! destructor-time folds (BuildPlanGiveUpFold_ x2, the auto-parent
 			//! notice), moved here so they are folded AFTER the commit result
 			//! exists, in the single verb's own order.
-			struct PendingBatchEdit_
+			struct PendingBatchEdit_   // (declared ahead, with the companion planners)
 			{
 				bool                 isInsert = false;
 				std::size_t          outIndex = 0;
 				CstBatchEdit         edit;              //!< what the Job sees
 				std::string          applyText;         //!< insert: the (possibly auto-parented) chunk text
+				std::string          judgeText;         //!< insert, external: what a refusal is explained from -- the
+				                                        //!< chunk without the root RISE would have made for it; "" = applyText
 				AgentSetPatch        patch;             //!< patch: the element as submitted
 				bool                 haveOrphanPreDoc = false;
 				RISE::Cst::Document  orphanPreDoc;      //!< patch: the preview immediately BEFORE it
@@ -11595,6 +11620,8 @@ namespace RISE
 			//! order always equals call order.  No-op when nothing is deferred.
 			void FlushEditBatch_();
 			//! Doc 93 P4: the companions element `k` needs that are in the batch and have not landed.
+			//! The companion that takes `operand` (a chunk of `kind`) off its parent.
+			static PendingBatchEdit_ DetachCompanion_( const std::string& operand, const std::string& kind );
 			static std::vector<std::size_t> NeededCompanions_( const std::vector<PendingBatchEdit_>& pend,
 			                                                   const std::vector<char>& companionIn, std::size_t k );
 			static bool LaterLandedPatchWritesSameSlot_( const std::vector<PendingBatchEdit_>& pend,

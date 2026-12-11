@@ -22,11 +22,15 @@
 //         not at all: the caller's baseHeadVersion, refused objects, composites,
 //         the per-element fallback.  Scene-wide passes belong to no element.  A
 //         root an earlier plan left is reported, and so is all it moves.
+//         A batch, its per-element fallback and a session without a plan give
+//         the same verdicts; composites of any shape are never refused because
+//         of the plan.
 //      9. Answers a harness can act on: a banned chunk does not take the rest of
 //         an answer with it, and a refusal says why instead of "see log".
 //
 //////////////////////////////////////////////////////////////////////
 
+#include "../src/Library/Agent/AgentDiagnostic.h"
 #include "../src/Library/Agent/AgentHarnessEndpoint.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
 #include "../src/Library/Agent/AgentRpc.h"
@@ -1196,6 +1200,167 @@ static void TestRootWithFirstObject( const std::string& scene, bool live )
 	}
 }
 
+static std::string CsgText( const std::string& name, const std::string& a, const std::string& b, const std::string& material = "mat_grey", const std::string& extra = "" )
+{
+	return "csg_object\n{\n\tname " + name + "\n\tobja " + a + "\n\tobjb " + b + "\n\toperation subtraction\n\tmaterial " + material + "\n" + extra + "}\n";
+}
+
+static std::multiset<std::string> ChunkSet( const std::string& doc )
+{
+	std::multiset<std::string> out;
+	std::size_t at = 0;
+	for( std::size_t end = doc.find( "\n}", at ); end != std::string::npos; end = doc.find( "\n}", at ) ) {
+		std::string c = doc.substr( at, end - at );
+		c.erase( 0, c.find_first_not_of( " \n\t" ) == std::string::npos ? 0 : c.find_first_not_of( " \n\t" ) );
+		out.insert( c );
+		at = end + 2;
+	}
+	return out;
+}
+
+//! "applied" or the refusal's issues, per chunk.
+static std::vector<std::string> Verdicts( const JsonValue& r )
+{
+	std::vector<std::string> out;
+	const JsonValue& results = r.get( "results" );
+	for( std::size_t i = 0; i < results.size(); ++i ) {
+		const JsonValue& c = results.at( i );
+		std::string v = c.get( "applied" ).asBool( false ) ? "applied" : c.get( "status" ).asString();
+		if( v != "applied" ) for( std::size_t k = 0; k < c.get( "issues" ).size(); ++k )
+			v += " " + c.get( "issues" ).at( k ).get( "reason" ).asString() + "=" + c.get( "issues" ).at( k ).get( "value" ).asString();
+		out.push_back( v );
+	}
+	return out;
+}
+
+static std::string Join( const std::vector<std::string>& v )
+{
+	std::string out;
+	for( const std::string& s : v ) out += "[" + s + "]";
+	return out;
+}
+
+static void TestCompositesAndVerdicts( const std::string& scene, bool live )
+{
+	const std::string L = live ? "8 window: " : "8 headless: ";
+	std::printf( "=== 8. composites, and one verdict on every path (%s) ===\n", live ? "GuiFull" : "Headless" );
+	const std::string a = ObjectText( "lantern_a", "lantern_geo" ), b = ObjectText( "lantern_b", "ball" ), c = ObjectText( "lantern_c", "ball" );
+	const std::string pnt = "uniformcolor_painter\n{\n\tname lantern_pnt\n\tcolor 0.5 0.4 0.3\n}\n";
+	const std::string bad = ObjectText( "lantern_bad", "missing_geo" );
+	std::string rooted = ObjectText( "lantern_rooted", "ball" ), child = ObjectText( "lantern_child", "ball" );
+	rooted.insert( rooted.size() - 2, "\tparent lantern_element_root\n" );
+	child.insert( child.size() - 2, "\tparent lantern_a\n" );
+	const std::string light = "rect_light\n{\n\tname lantern_glow\n\tcenter 0 1 0\n\tsize 0.1 0.1\n\tfacing 0 -1 0\n\tcolor 1 1 1\n\texitance 3\n\tparent lantern_element_root\n}\n";
+	struct Shape { const char* what; std::vector<std::string> chunks; std::size_t lands; bool namesRoot; };
+	const Shape shapes[] = {
+		{ "a good composite after a bad one on the same operands", { pnt, a, b, CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ), CsgText( "lantern_y", "lantern_a", "lantern_b" ) }, 4, false },
+		{ "a good composite before a bad one on the same operands", { pnt, a, b, CsgText( "lantern_y", "lantern_a", "lantern_b" ), CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ) }, 4, false },
+		{ "one shared operand", { a, b, c, CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ), CsgText( "lantern_y", "lantern_b", "lantern_c" ) }, 4, false },
+		{ "only a bad composite", { pnt, a, b, CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ) }, 3, false },
+		{ "a composite of a composite", { a, b, c, CsgText( "lantern_x", "lantern_a", "lantern_b" ), CsgText( "lantern_y", "lantern_x", "lantern_c" ) }, 5, false },
+		{ "a bad inner composite", { a, b, c, CsgText( "lantern_x", "lantern_a", "lantern_b", "missing_mat" ), CsgText( "lantern_y", "lantern_x", "lantern_c" ) }, 3, false },
+		{ "a bad outer composite beside a good one", { a, b, c, CsgText( "lantern_x", "lantern_a", "lantern_b" ), CsgText( "lantern_y", "lantern_x", "lantern_c", "missing_mat" ), CsgText( "lantern_z", "lantern_x", "lantern_c" ) }, 5, false },
+		{ "a composite that names no parent on purpose", { a, b, CsgText( "lantern_x", "lantern_a", "lantern_b", "mat_grey", "\tparent none\n" ), bad }, 3, false },
+		{ "a composite before its operands", { CsgText( "lantern_x", "lantern_a", "lantern_b" ), a, b }, 3, false },
+		{ "an object that names the root, after a refused one", { pnt, bad, rooted }, 2, true },
+		{ "an object that names the root, before a refused one", { rooted, bad }, 1, true },
+		{ "a light that names the root, after a refused object", { bad, light }, 1, true },
+		{ "an object under another", { a, bad, child }, 2, false },
+		{ "nothing good", { bad, CsgText( "lantern_x", "lantern_bad", "lantern_bad" ) }, 0, false } };
+	for( const Shape& shape : shapes )
+	{
+		enum { Whole, OneByOne, NoPlan, Paths };
+		std::vector<std::string> verdicts[Paths];
+		std::multiset<std::string> docs[Paths];
+		std::string shown;
+		for( int path = 0; path < Paths; ++path ) {
+			Rig rig;
+			rig.Load( scene, live );
+			AgentMcpAdapter& h = rig.Harness();
+			if( path != NoPlan ) Tool( h, "file_build_plan", std::string( kPlan ) );
+			Insert( h, kGeo );
+			if( path == OneByOne ) rig.job->ForTest_SetCstBatchIsolationBudget( 0 );
+			const JsonValue r = Tool( h, "insert_chunks", Chunks( shape.chunks ) );
+			verdicts[path] = Verdicts( r );
+			docs[path] = ChunkSet( rig.Doc() );
+			if( path == Whole ) shown = JsonSerialize( r ).substr( 0, 900 );
+		}
+		const std::size_t landed = static_cast<std::size_t>( std::count( verdicts[Whole].begin(), verdicts[Whole].end(), "applied" ) );
+		Check( landed == shape.lands, L + shape.what + ": " + std::to_string( landed ) + " land, not " + std::to_string( shape.lands ) + ": " + shown );
+		bool reasons = true;
+		for( const std::string& v : verdicts[Whole] ) reasons = reasons && ( v == "applied" || Has( v, "=" ) );
+		Check( reasons, L + shape.what + ": every refusal says why: " + shown );
+		Check( !Has( Join( verdicts[Whole] ) + Join( verdicts[OneByOne] ), "element_root" ), L + shape.what + ": and none blames the root object RISE makes" );
+		Check( verdicts[OneByOne] == verdicts[Whole] && docs[OneByOne] == docs[Whole], L + shape.what + ": element by element the verdicts and the document are the same" );
+		if( !shape.namesRoot ) Check( verdicts[NoPlan] == verdicts[Whole], L + shape.what + ": and the verdicts are those of a session without a plan: " + Join( verdicts[NoPlan] ) + " vs " + Join( verdicts[Whole] ) );
+	}
+
+	// The same shape as a build_element answer.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		const JsonValue r = Run( h, "build_element", Parse( "{\"element\":\"lantern\",\"height\":0.8}" ), Element( "lantern" ) + b +
+			CsgText( "lantern_x", "lantern_body", "lantern_b", "missing_mat" ) + CsgText( "lantern_y", "lantern_body", "lantern_b" ) );
+		Check( r.get( "landed" ).size() == 6 && r.get( "rejected" ).size() == 1 && Has( rig.Doc(), "name lantern_y" ), L + "a build_element answer with one bad composite lands the rest: " + Show( r ) );
+		Check( r.get( "rootObject" ).asString() == "lantern_element_root" && !r.get( "rootReused" ).asBool( true ) && r.get( "rootTransform" ).get( "position" ).asString() == "0 0 0",
+		       L + "and names the element's root object under a plan too" );
+	}
+
+	// Composites the plan used to cost something, one call each.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Insert( h, kGeo );
+		for( const char* n : { "lantern_a", "lantern_b", "lantern_c", "lantern_d", "lantern_e", "lantern_f", "lantern_g", "lantern_h" } ) Insert( h, ObjectText( n, "ball" ) );
+		const auto parent = [&]( const char* kind, const char* name ) {
+			const std::string t = ChunkOf( rig.Doc(), kind, name );
+			const std::size_t at = t.find( "parent " );
+			return at == std::string::npos ? std::string() : t.substr( at + 7, t.find( '\n', at ) - at - 7 );
+		};
+		const JsonValue inner = Insert( h, CsgText( "lantern_in", "lantern_a", "lantern_b" ) );
+		const JsonValue outer = Insert( h, CsgText( "lantern_out", "lantern_in", "lantern_c" ) );
+		Check( inner.get( "applied" ).asBool( false ) && outer.get( "applied" ).asBool( false ) && parent( "csg_object", "lantern_in" ) == "none" &&
+		       parent( "csg_object", "lantern_out" ) == "lantern_element_root", L + "a composite is taken as an operand: " + Show( outer ) );
+
+		// Re-pointing an operand.
+		const double rev = Rev( HeadOf( rig ) );
+		const std::string before = rig.Doc();
+		const JsonValue re = Tool( h, "propose_patch", std::string( "{\"target\":\"lantern_out\",\"param\":\"objb\",\"value\":\"lantern_d\"}" ) );
+		Check( re.get( "applied" ).asBool( false ) && parent( "standard_object", "lantern_d" ) == "none" && Rev( HeadOf( rig ) ) == rev + 1, L + "an operand is replaced by another object of the element, in one commit: " + Show( re ) );
+		if( live ) Check( Undo( rig.controller ) && rig.Doc() == before && Redo( rig.controller ), L + "and one undo takes both back" );
+		JsonValue guarded = Parse( "{\"patches\":[{\"target\":\"lantern_out\",\"param\":\"obja\",\"value\":\"lantern_e\"},{\"target\":\"ball\",\"kind\":\"sphere_geometry\",\"param\":\"radius\",\"value\":\"0.4\"}]}" );
+		const std::string held = rig.Doc();
+		const JsonValue no = Tool( h, "propose_patches", Based( guarded, Parse( "{\"uuid\":1,\"revision\":1}" ) ) );
+		Check( no.get( "results" ).at( 0 ).get( "status" ).asString() == "conflict" && no.get( "results" ).at( 1 ).get( "status" ).asString() == "conflict" && rig.Doc() == held, L + "with a stale base nothing of it is written: " + Show( no ) );
+		const JsonValue yes = Tool( h, "propose_patches", Based( guarded, HeadOf( rig ) ) );
+		Check( yes.get( "applied" ).asNumber() == 2 && parent( "standard_object", "lantern_e" ) == "none", L + "with the current one both land: " + Show( yes ) );
+		const std::string kept = rig.Doc();
+		Check( !Tool( h, "propose_patches", std::string( "{\"patches\":[{\"target\":\"lantern_in\",\"param\":\"obja\",\"value\":\"lantern_f\",\"occurrence\":5}]}" ) ).get( "results" ).at( 0 ).get( "applied" ).asBool( true ) &&
+		       rig.Doc() == kept, L + "a refused re-point leaves the operand where it was" );
+
+		// After the element is finished, and placed: the composite takes the operands' place under their root.
+		Tool( h, "finish_element", Obj() );
+		Tool( h, "finish_element", Obj() );
+		Tool( h, "place_element", std::string( "{\"element\":\"lantern\",\"position\":\"2 0 0\"}" ) );
+		const JsonValue late = Insert( h, CsgText( "late_cut", "lantern_g", "lantern_h" ) );
+		Check( late.get( "applied" ).asBool( false ) && parent( "csg_object", "late_cut" ) == "lantern_element_root" && rig.sessions[0]->ChunkElement( "late_cut" ).empty(),
+		       L + "a composite of a finished element's objects stands where they stood: " + Show( late ) );
+	}
+
+	// A root named by the author is made for the first object that names it.
+	{
+		Rig rig;
+		rig.Load( scene, live );
+		AgentMcpAdapter& h = rig.Harness();
+		Tool( h, "file_build_plan", std::string( kPlan ) );
+		Check( Insert( h, rooted ).get( "applied" ).asBool( false ) && Has( rig.Doc(), kRoot ), L + "naming the element's root object as `parent` works for the first object too" );
+	}
+}
+
 //! P3-1: finish_element in the chat reads the retained document in place, as before.
 static void TestInAppFinishTakesNoCopy( const std::string& scene )
 {
@@ -1284,6 +1449,40 @@ static void TestUsableAnswers( const std::string& scene, bool live )
 		const JsonValue checked = Tool( h, "validate", With( Obj(), "text", std::string( kSceneText ) + "\nbox_geometry\n{\n\tname ball\n\twidth 1\n\theight 1\n\tdepth 1\n}\n" ) );
 		Check( Has( JsonSerialize( checked ), "duplicate geometry name" ) && !Has( JsonSerialize( checked ), "see log" ), L + "validate says it too: " + Show( checked ) );
 
+		// validate's codes and positions do not depend on how the reason is worded.
+		{
+			std::unique_ptr<AgentSession> chat = rig.Session();
+			for( const char* chunk : { "sphere_geometry\n{\n\tname v1\n\tradius 1\n\tradiuss 2\n}\n", "sphere_geometry\n{\n\tname v1\n\tradius abc\n}\n",
+			                           "sphere_geometry\n{\n\tname v1\n\tradius\n}\n", "uniformcolor_painter\n{\n\tname v1\n\tcolor 1 2\n}\n",
+			                           "box_geometry\n{\n\tname ball\n\twidth 1\n\theight 1\n\tdepth 1\n}\n", "no_such_chunk\n{\n\tname v1\n}\n" } )
+			{
+				const std::string text = std::string( kSceneText ) + "\n" + chunk;
+				const std::vector<AgentDiagnostic> inApp = AgentSession::ValidateText( text, false );
+				const JsonValue ext = Tool( h, "validate", With( Obj(), "text", text ) ).get( "diagnostics" );
+				bool same = !inApp.empty() && ext.size() == inApp.size();
+				for( std::size_t i = 0; same && i < inApp.size(); ++i )
+					same = ext.at( i ).get( "code" ).asString() == inApp[i].code && ext.at( i ).get( "offset" ).asNumber() == static_cast<double>( inApp[i].offset ) &&
+					       ext.at( i ).get( "length" ).asNumber() == static_cast<double>( inApp[i].length );
+				Check( same, L + "validate classifies it as in the chat (" + ( inApp.empty() ? std::string( "nothing" ) : inApp[0].code ) + "): " + JsonSerialize( ext ).substr( 0, 300 ) );
+			}
+			const JsonValue typo = Tool( h, "validate", With( Obj(), "text", std::string( kSceneText ) + "\nsphere_geometry\n{\n\tname v1\n\tradius 1\n\tradiuss 2\n}\n" ) ).get( "diagnostics" ).at( 0 );
+			Check( typo.get( "code" ).asString() == AgentDiagnosticCode::UNKNOWN_PARAMETER && typo.get( "offset" ).asNumber() > 0 && typo.get( "length" ).asNumber() == 7, L + "a misspelled parameter is UNKNOWN_PARAMETER, at its place: " + Show( typo ) );
+		}
+
+		// One name, two chunks.
+		Insert( h, "standard_object\n{\n\tname ball\n\tgeometry ball\n\tmaterial mat_grey\n}\n" );
+		const JsonValue twin = Tool( h, "propose_patch", std::string( "{\"target\":\"ball\",\"param\":\"radius\",\"value\":\"0.6\"}" ) );
+		Check( twin.get( "issues" ).at( 0 ).get( "reason" ).asString() == "ambiguous_target" && Lists( twin.get( "issues" ).at( 0 ).get( "suggestions" ), "sphere_geometry" ) &&
+		       Lists( twin.get( "issues" ).at( 0 ).get( "suggestions" ), "standard_object" ) && Has( twin.get( "message" ).asString(), "`kind`" ) && !Has( twin.get( "message" ).asString(), "does not name any" ),
+		       L + "a name two chunks share asks for `kind`: " + Show( twin ) );
+		Check( Tool( h, "propose_patch", std::string( "{\"target\":\"ball\",\"kind\":\"sphere_geometry\",\"param\":\"radius\",\"value\":\"0.6\"}" ) ).get( "applied" ).asBool( false ), L + "... which settles it" );
+		Tool( h, "remove_chunk", std::string( "{\"target\":\"ball\",\"kind\":\"standard_object\"}" ) );
+		for( const char* t : { "m", "f", "film_grain_x", "ras", "campfire" } ) {
+			const std::string m = Tool( h, "propose_patch", With( With( With( Obj(), "target", t ), "param", "width" ), "value", "1" ) ).get( "message" ).asString();
+			Check( Has( m, "has no name" ) == ( std::string( t ) == "film_grain_x" ), L + "the hint about unnamed chunks needs a whole word, not `" + t + "`: " + m.substr( 0, 200 ) );
+		}
+		Check( Has( Tool( h, "propose_patch", std::string( "{\"target\":\"film\",\"param\":\"width\",\"value\":\"40\"}" ) ).get( "message" ).asString(), "kind \"film\"" ), L + "`film` gets it" );
+
 		// A patch that matches nothing.
 		const JsonValue lost = Tool( h, "propose_patch", std::string( "{\"target\":\"bal\",\"kind\":\"sphere_geometry\",\"param\":\"radius\",\"value\":\"1\"}" ) );
 		Check( lost.get( "issues" ).at( 0 ).get( "reason" ).asString() == "unknown_target" && Lists( lost.get( "issues" ).at( 0 ).get( "suggestions" ), "ball" ) &&
@@ -1350,6 +1549,8 @@ int main()
 	TestVisibility( scene );
 	TestRootWithFirstObject( scene, false );
 	TestRootWithFirstObject( scene, true );
+	TestCompositesAndVerdicts( scene, false );
+	TestCompositesAndVerdicts( scene, true );
 	TestInAppFinishTakesNoCopy( scene );
 	TestUsableAnswers( scene, false );
 	TestUsableAnswers( scene, true );

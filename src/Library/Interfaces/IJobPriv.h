@@ -98,7 +98,7 @@ namespace RISE
 		//! an element that `needs` what it `provides` does, so a refused object leaves nothing behind.
 		bool                     companion = false;
 		std::string              provides;   //!< companion: the name others need it by
-		std::vector<std::string> needs;      //!< the companions this element needs (those not in the batch are ignored)
+		std::vector<std::string> needs;      //!< EVERY companion this element relies on, whoever it was made for (those not in the batch are ignored)
 	};
 
 	//! Batched agent edits (2026-10-16, review round 3): the OPERATION-LEVEL inverse of ONE landed batch element,

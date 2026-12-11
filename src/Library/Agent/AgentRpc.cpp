@@ -3880,7 +3880,7 @@ namespace RISE
 							bbox.set( "height", JsonValue::MakeNumber( br.bboxMax[1] - br.bboxMin[1] ) );
 							result.set( "bbox", bbox );
 						}
-						// Doc 93 P2: only for an element described in the call (no plan).
+						// Doc 93 P2/P4: set for a hand-off only.
 						if( !br.rootObject.empty() ) {
 							result.set( "rootObject", JsonValue::MakeString( br.rootObject ) );
 							result.set( "rootReused", JsonValue::MakeBool( br.rootReused ) );

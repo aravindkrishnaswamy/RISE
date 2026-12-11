@@ -19912,8 +19912,18 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 		if( !anyLanded ) return 0;
 		// `accepted` is EXACTLY the document the last successful isolation dry-run validated (a refused run never
 		// modifies it), so the validate-before-destroy pass is already done.
+		const unsigned long vetoesBeforeFinal = RISE::CstCommitVetoRefusalCount();
 		code = RederiveCstDocumentFull_( std::move( st.accepted ), ctx, nullptr,
 		                                 /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ !pruned );   // pruned = a new document
+		if( code == 0 && pruned && RISE::CstCommitVetoRefusalCount() == vetoesBeforeFinal ) {
+			// An accepted element relied on a dropped companion without declaring it.  The verdicts above were
+			// reached with that companion in, so they are not this document's: let each element be judged alone.
+			GlobalLog()->PrintEx( eLog_Event,
+				"Job::ApplyCstEditBatch:: the document without its unneeded companions would not derive -- NOTHING "
+				"committed; the caller falls back to per-element commits" );
+			for( std::size_t i = 0; i < n; ++i ) { outcomes[i].code = 0; outcomes[i].insertedAt = -1; }
+			return kCstEditBatchNeedsSequential;
+		}
 	}
 
 	for( std::size_t i = 0; i < n; ++i ) {

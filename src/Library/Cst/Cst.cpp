@@ -3173,8 +3173,10 @@ static bool ExpandSourceInstance(
 	return true;
 }
 
-int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diagnostics, ReferenceGraph* outRecorded, const char* activeVariantOverride, bool warnDeprecated )
+int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diagnostics, ReferenceGraph* outRecorded, const char* activeVariantOverride, bool warnDeprecated,
+                 std::vector<std::size_t>* outParameterFailures )
 {
+	if( outParameterFailures ) outParameterFailures->clear();
 	std::vector<std::string> local;
 	std::vector<std::string>& diags = diagnostics ? *diagnostics : local;
 
@@ -3254,6 +3256,7 @@ int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diag
 		const std::size_t logMark = ScopedLogCapture::Mark();
 		if( !DispatchChunkParameters( parser->Describe(), bag, plist ) ) {
 			const std::string why = ScopedLogCapture::ReasonSince( logMark );   // "" unless someone collects
+			if( outParameterFailures ) outParameterFailures->push_back( diags.size() );
 			diags.push_back( c->role + ( why.empty() ? std::string( ": invalid parameter(s) (see log)" ) : ": " + why ) );
 			continue;
 		}
