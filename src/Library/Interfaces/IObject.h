@@ -340,6 +340,14 @@ namespace RISE
 		virtual const ObjectInfoData* GetObjectInfo() const { return 0; }
 		virtual const Matrix4* GetFinalTransformMatrixPtr() const { return 0; }
 		virtual const Matrix4* GetFinalInverseTransformMatrixPtr() const { return 0; }
+
+		//! Exact area proposal; buried draws contribute zero without resampling.
+		virtual void SampleAreaLightPoint(Point3* point, Vector3* normal, Point2* coord,
+			const Point3& prand, bool& outBuried, bool& hasVertexColor, RISEPel& vertexColor) const
+		{
+			UniformRandomPoint(point, normal, coord, prand);
+			outBuried=false; hasVertexColor=false; vertexColor=RISEPel(0,0,0);
+		}
 	};
 }
 
