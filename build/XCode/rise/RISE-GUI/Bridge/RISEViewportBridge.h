@@ -2109,8 +2109,10 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 
 /// Doc 92 S9: the harness activity feed (SceneEditController::
 /// ListAgentActivity) after `sinceSeq`, oldest first -- one entry per
-/// harness edit that committed in Full control.  Keys: `seq`,
-/// `headRevision`, `timeMs` (NSNumber); `label` (the session label,
+/// harness edit that committed in Full control, and per bake, live run or
+/// run of seeks it started.  Keys: `seq`, `group` (the row an entry updates:
+/// repeated seeks keep it while `seq` moves on), `headRevision`, `timeMs`
+/// (NSNumber); `label` (the session label,
 /// `harness:<name>#k`), `verb`, `summary`, `undoLabel` (NSString).
 /// Safe to poll on the main thread during a render: the feed has its own
 /// leaf lock and never waits on the controller mutex.  Empty after -shutdown.
@@ -2134,6 +2136,9 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 - (BOOL)playbackPause;
 - (BOOL)playbackSeek:(double)time;
 - (nullable RISEPlaybackStatus *)playbackStatus;
+/// A harness under Full control has a live run attached (doc 93 P5).  Any
+/// playback or live call above makes it the user's.  Never blocks.
+@property (nonatomic, readonly) BOOL harnessDrivesPlayback;
 
 /// Baked ranges for the timeline; nil while contended.
 - (nullable NSArray<RISETimeVaryingAssetInfo *> *)timeVaryingAssets;

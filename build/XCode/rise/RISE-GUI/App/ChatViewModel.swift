@@ -521,8 +521,11 @@ final class ChatViewModel: ObservableObject {
             guard let seq = (d["seq"] as? NSNumber)?.uint64Value else { continue }
             harnessActivitySeq = max(harnessActivitySeq, seq)
             let ms = (d["timeMs"] as? NSNumber)?.doubleValue ?? 0
+            // Repeated seeks share one entry: a newer one replaces its row.
+            let row = (d["group"] as? NSNumber)?.uint64Value ?? seq
+            next.removeAll { $0.id == row }
             next.append(HarnessActivityEntry(
-                id: seq,
+                id: row,
                 label: d["label"] as? String ?? "",
                 verb: d["verb"] as? String ?? "",
                 summary: d["summary"] as? String ?? "",

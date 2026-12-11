@@ -2089,6 +2089,21 @@ final class RenderViewModel: ObservableObject {
         pollPlaybackStatus()
     }
 
+    /// Doc 93 P5: what a harness under Full control does to playback shows on
+    /// the transport: its live run turns the button to Stop, and the playhead
+    /// follows its seeks.  Reads only: pressing the button, not this, is what
+    /// makes the run the user's.
+    private func adoptHarnessPlayback(_ vb: RISEViewportBridge) {
+        guard !isPreviewPlaying, !manualTimelineScrubActive else { return }
+        if vb.harnessDrivesPlayback, vb.playbackStatus()?.playing == true {
+            isPreviewPlaying = true
+            startPlaybackPoll()
+            simulations.refresh()   // its row, with Stop live
+        } else if vb.playbackStatus()?.playing != true {
+            adoptDisplayedSceneTime(vb.lastSceneTime())
+        }
+    }
+
     /// One playhead update from the library clock.  `outTime` is the last
     /// time it showed; `playing` goes false when the library stopped it
     /// (a manual scrub from another caller, the scene going away).
@@ -2237,6 +2252,8 @@ final class RenderViewModel: ObservableObject {
         // change counter says when to re-read jobs and install new frames.
         simulations.bakeCounterObserved(RISEViewportBridge.simulationBakeChangeCounter())
 
+        adoptHarnessPlayback(vb)
+
         let liveAnimationPresence = vb.animationPresence
         if liveAnimationPresence >= 0 {
             let liveHasAnimation = liveAnimationPresence != 0
@@ -2260,12 +2277,17 @@ final class RenderViewModel: ObservableObject {
                     // it.  Removal below cannot defer because the control is
                     // about to disappear, so it explicitly finalizes first.
                     if !optionsChanged || !manualTimelineScrubActive {
-                        if optionsChanged { stopPreviewPlay() }
+                        // A harness's live run brings its own range with it: its
+                        // clock already plays that one, and stopping it (or a
+                        // scrub, below) here would hand the run to the user
+                        // unasked (doc 93 P5).
+                        let harnessDrives = vb.harnessDrivesPlayback
+                        if optionsChanged && !harnessDrives { stopPreviewPlay() }
                         if animationTimeStart != liveStart { animationTimeStart = liveStart }
                         if animationTimeEnd != liveEnd { animationTimeEnd = liveEnd }
                         if animationNumFrames != liveFrames { animationNumFrames = liveFrames }
                         let clampedTime = min(max(sceneTime, liveStart), liveEnd)
-                        reconcileSceneTime(to: clampedTime, using: vb)
+                        if !harnessDrives { reconcileSceneTime(to: clampedTime, using: vb) }
                     }
                 }
             } else {

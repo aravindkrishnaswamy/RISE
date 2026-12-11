@@ -3563,6 +3563,7 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     for (const RISE::SceneEditController::AgentActivityEntry& e : entries) {
         [out addObject:@{
             @"seq":          @(e.seq),
+            @"group":        @(e.group),
             @"headRevision": @(e.headRevision),
             @"timeMs":       @(e.timeMs),
             @"label":        [NSString stringWithUTF8String:e.label.c_str()] ?: @"",
@@ -3619,6 +3620,10 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
     double scale = 1;
     st.timeScale = RISE_API_SceneEditController_GetPlaybackTimeScale(_controller, &scale) ? scale : 1;
     return st;
+}
+
+- (BOOL)harnessDrivesPlayback {
+    return _controller && _controller->HarnessDrivesPlayback() ? YES : NO;
 }
 
 - (nullable NSArray<RISETimeVaryingAssetInfo *> *)timeVaryingAssets {
