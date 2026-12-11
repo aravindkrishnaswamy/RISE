@@ -258,7 +258,11 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
   for(std::size_t q=csr.offsets[c];q<csr.offsets[c+1];++q) {
    const auto p=csr.pairs[q].parcel;const double w=WeightFor(csr.stencils[p],static_cast<std::uint32_t>(c));
    const double gasMass=-state.multiplicity[p]*w*(trial[p].parcel.mass-state.mass[p])/volume;
-   double fraction=0;const double temperature=substance.TemperatureFromEnthalpy(trial[p].parcel.specificEnthalpy,fraction);
+   double fraction=0;
+   // Burnout clears extensive state, but it must not turn a sub-boiling
+   // thermal endpoint into the boiling plateau through the zero-h sentinel.
+   const double temperature=trial[p].temperature;
+   if(trial[p].parcel.mass>0)substance.TemperatureFromEnthalpy(trial[p].parcel.specificEnthalpy,fraction);
    if(gasMass>0) {evaporated+=gasMass;maximumTemperature=std::max(maximumTemperature,temperature);}
    else if(gasMass<0) {
     condensed-=gasMass;
@@ -354,16 +358,17 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
   for(unsigned a=0;a<3;++a) {
    after.velocity[a]=after.mass>0?momentum[a]/after.mass:0;
    if(after.mass==0)after.position[a]=trial[p].parcel.position[a];
-   else if(after.mass<=before.mass) {
-    // Integrate the same endpoint Stokes response used by the velocity
-    // commit. A trapezoid loses half a settling step when dt >> tau.
+   else {
+    // Use the endpoint-radius Stokes trajectory for both mass signs.
+    // Infinitesimal condensation must not select a trapezoid that loses
+    // half a settling step when dt >> tau.
     const double x=dragRatio[p];
     const double decayIntegral=x>0?drag[p].e1/x:1;
     const double gravityIntegral=x>0?drag[p].phi2/x:0.5;
     after.position[a]=before.position[a]+effectiveDt[p]*((1-theta)*before.velocity[a]+
      theta*(before.velocity[a]*decayIntegral+medium[p].velocity[a]*drag[p].phi2)+
      medium[p].gravity[a]*effectiveDt[p]*(0.5*(1-theta)+theta*gravityIntegral));
-   } else after.position[a]=before.position[a]+0.5*(before.velocity[a]+after.velocity[a])*effectiveDt[p];
+   }
    nextState.macroGravityImpulse[a][p]+=gravity[p][a];
   }
   nextState.Set(p,after);
