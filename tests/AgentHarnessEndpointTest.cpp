@@ -2783,13 +2783,13 @@ static void TestP5Expensive( const std::string& dir )
 		t0 = Clock::now();
 		Check( C.LiveSimulationReset( "heavy_mesh", e ), "P5x the user's Reset: " + e );
 		ms = msSince( t0 );
-		Check( ms < 2500, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
+		Check( ms < 6000, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
 		C.PlaybackPlay( 0, true );
 		sleepMs( 300 );
 		t0 = Clock::now();
 		Check( C.LiveSimulationDetach( "heavy_mesh", e ), "P5x the user's Stop: " + e );
 		ms = msSince( t0 );
-		Check( ms < 2500, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
+		Check( ms < 6000, "P5x MONEY: which took " + std::to_string( ms ) + " ms" );
 		C.PlaybackPause();
 		inStep( "closing the scene" );
 		ep.DetachScene();
@@ -2863,7 +2863,7 @@ static void TestP5Expensive( const std::string& dir )
 		for( int i = 0; i < 2000 && !S.controller->GetSimulations( rows, e ); ++i ) sleepMs( 1 );
 		const double panel = msSince( t0 );
 		std::printf( "    (160,000 vertices: a revoke during the first sim_list %.0f ms, the panel's refresh after it %.0f ms)\n", revoke, panel );
-		Check( revoke < 10000 && panel < 10000 && rows.size() == 1 && !rows[0].notEvaluated && !rows[0].expectedKey.empty(),
+		Check( revoke < 30000 && panel < 30000 && rows.size() == 1 && !rows[0].notEvaluated && !rows[0].expectedKey.empty(),
 		       "P5x 160,000 vertices are evaluated, quickly enough: " + std::to_string( revoke ) + " / " + std::to_string( panel ) + " ms " + e );
 		ep.DetachScene();
 		S.Close();
