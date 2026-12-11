@@ -174,4 +174,4 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
   provider calls and do not apply to hand-offs.
 - **Visibility.** Headless/Commit and GuiFull; listed with the read note under Headless/Read; hidden
   under every Propose posture. An external session never uses a completer, even if one were installed.
-  `tools/list` gate: see `AgentMcpAdapterTest` [S3] (48 tools, 55,419 B at Headless/Commit; 43 tools, 52,325 B at GuiFull; 56,318 B at Headless/Read; gate 62,000).
+  `tools/list` gate: see `AgentMcpAdapterTest` [S3] (48 tools, 55,519 B at Headless/Commit; 43 tools, 52,425 B at GuiFull; 56,418 B at Headless/Read; gate 62,000).
