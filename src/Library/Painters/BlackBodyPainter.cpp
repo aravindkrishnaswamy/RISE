@@ -81,6 +81,13 @@ BlackBodyPainter::BlackBodyPainter(
 	RegenerateData();
 }
 
+BlackBodyPainter::BlackBodyPainter(Scalar temp, Scalar begin, Scalar end, unsigned int count,
+ bool norm, Scalar authoredScale, const IScalarPainter* painter, bool perNM, Scalar cutoff)
+ : BlackBodyPainter(temp,begin,end,count,norm,authoredScale) {
+ temperaturePainter=painter; if(temperaturePainter) temperaturePainter->addref();
+ version2=true; perNanometer=perNM; cutoffKelvin=cutoff;
+}
+
 /*
 BlackBodyPainter::BlackBodyPainter( const Scalar peak_lambda, const Scalar lambda_begin, const Scalar lambda_end, const unsigned int num_freq, const Scalar scale=1.0 )
 {
@@ -90,6 +97,7 @@ BlackBodyPainter::BlackBodyPainter( const Scalar peak_lambda, const Scalar lambd
 
 BlackBodyPainter::~BlackBodyPainter( )
 {
+ if(temperaturePainter) temperaturePainter->release();
 }
 
 RISEPel BlackBodyPainter::GetColor( const RayIntersectionGeometric& ) const

@@ -17,6 +17,7 @@
 #define BLACKBODY_PAINTER_
 
 #include "../Interfaces/IPainter.h"
+#include "../Interfaces/IScalarPainter.h"
 #include "Painter.h"
 
 namespace RISE
@@ -57,6 +58,10 @@ namespace RISE
 			const unsigned int		numfreq; 
 			const bool				normalize;
 
+			const IScalarPainter* temperaturePainter = nullptr;
+			bool version2 = false, perNanometer = true;
+			Scalar cutoffKelvin = 0;
+
 			// Given temperature and lambda, gives the intensity
 			// Uses Planck's radiation formula shown above
 			static Scalar IntensityForWavelength( const Scalar T, const Scalar lambda );
@@ -81,6 +86,15 @@ namespace RISE
 
 			// Constructor based on temperature of blackbody
 			BlackBodyPainter( const Scalar temp, const Scalar lambda_begin, const Scalar lambda_end, const unsigned int num_freq, const bool normalize, const Scalar scale );
+
+			BlackBodyPainter( Scalar temp, Scalar lambda_begin, Scalar lambda_end, unsigned int num_freq,
+				bool normalize, Scalar scale, const IScalarPainter* temperaturePainter, bool perNanometer, Scalar cutoffKelvin );
+			bool IsVersion2() const { return version2; }
+			bool UsesPerNanometer() const { return version2 && perNanometer; }
+			Scalar CutoffKelvin() const { return cutoffKelvin; }
+			const IScalarPainter* TemperaturePainter() const { return temperaturePainter; }
+			unsigned int GetPathDependence() const { return temperaturePainter ? temperaturePainter->GetPathDependence() : 0u; }
+			bool ReadsWorldPosition() const { return temperaturePainter && temperaturePainter->ReadsWorldPosition(); }
 
 			// Constructor based on the peak wavelength
 	//		BlackBodyPainter( const Scalar peak_lambda, const Scalar lambda_begin, const Scalar lambda_end, const unsigned int num_freq, const Scalar scale=1.0 );

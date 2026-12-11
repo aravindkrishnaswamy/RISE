@@ -7,6 +7,10 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <cmath>
+#include <algorithm>
+#include "../src/Library/Painters/BlackBodyPainter.h"
+#include "../src/Library/Interfaces/IScalarPainter.h"
+#include "../src/Library/Utilities/Reference.h"
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -246,8 +250,62 @@ static void TestSpectralPacketAssignmentUpdatesRange()
 		"fixed spectral packet upper endpoint is inside its last stored bin" );
 }
 
+
+class TemperatureField : public virtual IScalarPainter, public Implementation::Reference {
+public:
+ Scalar value = 1200;
+ ScalarTriple GetValuesAt(const RayIntersectionGeometric& ri) const override { return ScalarTriple(value + ri.ptIntersection.x); }
+ bool ReadsWorldPosition() const override { return true; }
+ unsigned int GetPathDependence() const override { return 2u; }
+};
+static Scalar ReferenceExitance(const void* context, Scalar nm) {
+ return PI * PlanckSpectralRadianceNM(nm,*static_cast<const Scalar*>(context));
+}
+static void TestV2BlackBody() {
+ using Implementation::BlackBodyPainter;
+ TemperatureField* field=new TemperatureField;
+ BlackBodyPainter* nm=new BlackBodyPainter(1200,400,700,3,false,1,field,true,500);
+ BlackBodyPainter* metre=new BlackBodyPainter(1200,400,700,3,false,1,field,false,500);
+ auto ri=MakeDummyIntersection(); ri.ptIntersection.x=73.15;
+ const Scalar temp=1273.15, expected=ReferenceExitance(&temp,500);
+ Check(IsRelativeClose(nm->GetColorNM(ri,500),expected,2e-13),"V2 SI per_nm dynamic temperature oracle");
+ Check(IsRelativeClose(nm->GetRadianceNM(ri,500),expected,2e-13),"V2 spectral radiance uses identical SI exitance");
+ Check(IsRelativeClose(nm->GetSpectrum(ri).ValueAtNM(500),expected,2e-13),"V2 packet respects dynamic temperature and units");
+ Check(IsRelativeClose(metre->GetColorNM(ri,500),expected*1e9,2e-13),"V2 per_meter conversion exactly1e9");
+ Check(nm->ReadsWorldPosition() && nm->GetPathDependence()==2u && nm->IsSpectrallyDefined(),"V2 scalar dependency flags forward");
+ ri.ptIntersection.x=0;
+ for(Scalar t:{0.,-1.,49.99,499.99}) {
+  field->value=t;
+  const auto color=nm->GetColor(ri),radiance=nm->GetRadianceColor(ri);
+  Check(nm->GetColorNM(ri,500)==0 && nm->GetRadianceNM(ri,500)==0 && nm->GetSpectrum(ri).ValueAtNM(500)==0 &&
+    color[0]==0 && color[1]==0 && color[2]==0 && radiance[0]==0 && radiance[1]==0 && radiance[2]==0,
+    "V2 all five accessors enforce cutoff and positive temperature");
+ }
+ std::uint64_t bits=UINT64_C(0x7ff8000000000000); std::memcpy(&field->value,&bits,sizeof(bits));
+ Check(nm->GetColorNM(ri,500)==0 && nm->GetColor(ri)[0]==0 && nm->GetRadianceColor(ri)[0]==0 && nm->GetSpectrum(ri).ValueAtNM(500)==0,
+  "V2 NaN temperature becomes zero across all accessors");
+ field->value=500;
+ Check(nm->GetColorNM(ri,500)>0,"V2 cutoff endpoint remains active");
+ nm->release();metre->release();
+ BlackBodyPainter* lut=new BlackBodyPainter(1200,380,780,40,false,1,field,true,0);
+ double worst=0;
+ for(unsigned i=0;i<350;++i) {
+  const Scalar t=50*std::pow(400.0,(i+.37)/350); field->value=t;
+  for(bool source:{false,true}) {
+   const auto actual=source?lut->GetRadianceColor(ri):lut->GetColor(ri);
+   const auto reference=Implementation::ProjectPhysicalSpectrumToRGB(&ReferenceExitance,&t,source);
+   const Scalar norm=std::max({std::abs(reference[0]),std::abs(reference[1]),std::abs(reference[2])});
+   for(unsigned c=0;c<3;++c) if(norm>0) worst=std::max(worst,std::abs(actual[c]-reference[c])/norm);
+  }
+ }
+ Check(worst<0.000018,"V2 both log-XYZ LUTs and direct fallback agree within0.0018percent");
+ std::cout<<"V2 maximum RGB projection relative error: "<<worst<<'\n';
+ lut->release();field->release();
+}
+
 int main()
 {
+	TestV2BlackBody();
 	std::cout << std::setprecision( std::numeric_limits<Scalar>::max_digits10 );
 	TestPinnedPointAnchor();
 	TestStefanBoltzmannIntegralIdentity();
