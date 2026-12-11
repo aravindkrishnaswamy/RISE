@@ -407,6 +407,39 @@ int main() {
    check(raster&&raster->LastRenderCompleted()&&preparation.prepared==1&&preparation.acquired==1&&preparation.released==1&&preparation.time==2.5,"prepared hyperspectral still prepares target time and releases freeze");
   }
   {
+   // A color selector with identical inputs is also an identity wrapper.
+   // Grid temperature must propagate through the supported color-to-scalar bridge.
+   std::ifstream input(staticScene);
+   std::string compositeText((std::istreambuf_iterator<char>(input)),{});
+   const std::string direct="channel_temperature painter temperature\n";
+   const auto at=compositeText.find(direct);
+   if(at!=std::string::npos)compositeText.replace(at,direct.size(),"channel_temperature painter selected-temperature\n");
+   compositeText.insert(compositeText.find("multichannel_heterogeneous_medium\n"),
+    "expression_painter\n{\nname temperature-color\nexpr sample_scalar(temperature)\n}\n"
+    "checker_painter\n{\nname temperature-selector\ncolora temperature-color\ncolorb temperature-color\n}\n"
+    "scalar_painter\n{\nname selected-temperature\npainter temperature-selector\nchannel R\n}\n");
+   const auto compositeScene=dir/"color-composite-grid-fire.RISEscene";
+   {std::ofstream out(compositeScene);out<<compositeText;}
+   IJobPriv* compositeApi=nullptr;
+   const bool loaded=RISE_CreateJobPriv(&compositeApi)&&compositeApi&&compositeApi->LoadAsciiSceneViaCst(compositeScene.string().c_str());
+   check(loaded,"color-composite fire grid fixture loads");
+   auto* compositeJob=dynamic_cast<Job*>(compositeApi);
+   if(loaded&&compositeJob) {
+    const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(compositeJob->GetMedium("fire"));
+    const Point3 point(5e-7,5e-7,5e-7);
+    const double before=fire?fire->LookupTemperature(point):0;
+    unsigned installed=0;
+    const bool advanced=Implementation::InstallSimulatedMeshesAtTime(*compositeJob,1,installed,error);
+    RayIntersectionGeometric probe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);probe.ptIntersection=point;
+    const auto* selected=compositeJob->GetScalarPainters()->GetItem("selected-temperature");
+    check(advanced&&selected&&selected->GetValuesAt(probe).v[0]>899,"color-composite scalar source advances to 900 K");
+    if(fire)std::cout<<"color-composite fire temperature before="<<before<<" after="<<fire->LookupTemperature(point)<<'\n';
+    check(advanced&&fire&&before>799&&fire->LookupTemperature(point)>before+90,
+     "fire rebakes grid dependencies through a color selector");
+   }
+   if(compositeApi)compositeApi->release();
+  }
+  {
    // A scalar expression is a supported identity wrapper around the grid;
    // static fire must not keep the bake from the wrapper's initial frame.
    std::ifstream input(staticScene);
