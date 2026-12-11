@@ -31,7 +31,10 @@ long double H(const ThermalSegment& s,long double t) {
  return s.referenceEnthalpy+PrimitiveH(s,t)-PrimitiveH(s,s.referenceTemperature);
 }
 const ThermalSegment* Segment(const std::vector<ThermalSegment>& segments,double t) {
- for(const auto& s:segments)if(t>=s.minimumTemperature && t<=s.maximumTemperature)return &s;
+ for(std::size_t i=0;i<segments.size();++i) {
+  const auto& s=segments[i];
+  if(t>=s.minimumTemperature && (t<s.maximumTemperature || (i+1==segments.size()&&t==s.maximumTemperature)))return &s;
+ }
  return nullptr;
 }
 double EvaluateH(const std::vector<ThermalSegment>& segments,double t) {

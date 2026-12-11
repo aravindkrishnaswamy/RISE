@@ -48,6 +48,21 @@ int main(){
  auto micro=Make(water,0.8e-6,300);MediumSample hot=air;hot.temperature=1200;hot.radiationG=4*5.670374419e-8*std::pow(1200.0,4);
  Check(AdvanceParcel(water,micro,hot,0.1,step,error)&&step.parcel.mass==0&&step.aliveTime<0.1,"micron burnout clips heat and gravity to survival time");
  Check(std::isfinite(step.gravityImpulse[2])&&std::isfinite(step.radiationEnergy)&&step.parcel.velocity==Vec3{},"zero-mass burnout never divides by zero relaxation time");
+ MediumSample warm=air;
+ const auto diffDrop=Make(water,0.8e-6,300);
+ const double xs=water.SaturationPressure(300)/warm.pressure;
+ const double ysDiff=xs*water.molarMass/(xs*water.molarMass+(1-xs)*warm.carrierMolarMass);
+ const double expectedLife=0.8e-6*0.8e-6*water.density/(2*warm.density*warm.diffusivity*std::log1p(ysDiff/(1-ysDiff)));
+ // Choose the gas temperature analytically so the full diffusive-burnout
+ // enthalpy equation has its interior root exactly at300K (not the boil cap).
+ const double bt=std::expm1(water.VaporCp(300)*warm.density*warm.diffusivity/warm.conductivity*std::log1p(ysDiff/(1-ysDiff)));
+ const double conductance=4*pi*(2.0/3)*0.8e-6*warm.conductivity*std::log1p(bt)/bt;
+ const double emitted300=expectedLife*water.absorptionEfficiency*pi*0.5*0.8e-6*0.8e-6*4*5.670374419e-8*std::pow(300.0,4);
+ warm.temperature=300+(diffDrop.mass*water.latentHeatAtReference+emitted300)/(expectedLife*conductance);
+ Check(AdvanceParcel(water,diffDrop,warm,0.1,step,error)&&step.parcel.mass==0&&Near(step.aliveTime,expectedLife,1e-10),"sub-boiling diffusive burnout uses exact d2 survival time");
+ const double emissionTemperature=std::pow(step.emissionEnergy/(step.aliveTime*water.absorptionEfficiency*pi*step.meanRadiusSquared*4*5.670374419e-8),0.25);
+ Check(emissionTemperature<water.boilingTemperature&&emissionTemperature>200,"diffusive burnout remains strictly sub-boiling");
+ if(!(emissionTemperature<water.boilingTemperature&&emissionTemperature>200))std::cerr<<"burnout fixture: expectedLife="<<expectedLife<<" actualLife="<<step.aliveTime<<" mass="<<step.parcel.mass<<" T="<<emissionTemperature<<" error="<<error<<"\n";
  const auto ember=Make(charcoal,100e-6,1000);
  Check(AdvanceParcel(charcoal,ember,air,0.001,step,error)&&step.parcel.mass==ember.mass&&step.parcel.specificEnthalpy<ember.specificEnthalpy,"inert ember cools without mass transfer");
  Check(step.emissionEnergy>=0,"ember emission remains nonnegative");
