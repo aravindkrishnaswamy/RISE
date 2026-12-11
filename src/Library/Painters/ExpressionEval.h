@@ -446,6 +446,8 @@ namespace RISE
 			const std::vector<SignalRadiusCall>& SurfaceSignalCalls() const { return m_signalCalls; }
 			const std::vector<std::string>& ColorPainterRefNames() const { return m_colorPainterRefNames; }
 			const std::vector<std::string>& ScalarPainterRefNames() const { return m_scalarPainterRefNames; }
+			//! Read-only dependency walk; ownership stays with the compiled program.
+			const BoundPainterRefs* GetBoundPainterRefs() const { return m_boundRefs.get(); }
 			bool UsesPainterSample() const { return !m_colorPainterRefNames.empty() || !m_scalarPainterRefNames.empty(); }
 			bool UsesSpaceTransform() const { return m_usesSpaceTransform; }
 			bool UsesViewRay() const { return m_usesViewRay; }

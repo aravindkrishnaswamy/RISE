@@ -425,6 +425,9 @@ int main() {
     const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(wrappedJob->GetMedium("fire"));
     const Point3 point(5e-7,5e-7,5e-7);
     const double before=fire?fire->LookupTemperature(point):0;
+    RayIntersectionGeometric warmProbe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);warmProbe.ptIntersection=point;
+    const auto* wrapped=wrappedJob->GetScalarPainters()->GetItem("wrapped-temperature");
+    check(wrapped&&wrapped->GetValuesAt(warmProbe).v[0]>799,"wrapped source evaluation warms expression memo at first frame");
     unsigned installed=0;
     const bool advanced=Implementation::InstallSimulatedMeshesAtTime(*wrappedJob,1,installed,error);
     RayIntersectionGeometric probe(Ray(Point3(0,0,0),Vector3(0,0,1)),nullRasterizerState);
@@ -433,6 +436,22 @@ int main() {
     check(advanced&&grid&&grid->GetValuesAt(probe).v[0]>899,"wrapped fire source grid advances to 900 K");
     check(advanced&&fire&&before>799&&fire->LookupTemperature(point)>before+90,
      "fire rebakes when a sample_scalar expression's grid advances");
+    check(wrapped&&wrapped->GetValuesAt(warmProbe).v[0]>899,"wrapped source evaluation invalidates the old frame memo");
+    std::filesystem::remove_all(spectralGrid);bool changed=false;
+    check(wrappedJob->RefreshGridSources(changed,error)&&changed&&Implementation::InstallSimulatedMeshesAtTime(*wrappedJob,1,installed,error)&&fire&&!fire->IsBound()&&fire->LookupCarbon(point)==0,"wrapped grid deletion makes its retained fire medium unbound");
+    std::string pendingText=wrappedText;
+    const auto cacheAt=pendingText.find("cache "+spectralGrid.string()+"\n");
+    if(cacheAt!=std::string::npos)pendingText.replace(cacheAt,std::string("cache "+spectralGrid.string()+"\n").size(),"source pending-temperature\n");
+    pendingText.insert(pendingText.find("simulated_grid_scalar_painter\n"),"simulation_cache\n{\nname pending-temperature\ncache "+spectralGrid.string()+"\n}\n");
+    const auto pendingScene=dir/"pending-wrapped-fire.RISEscene";{std::ofstream out(pendingScene);out<<pendingText;}
+    IJobPriv* pendingApi=nullptr;RISE_CreateJobPriv(&pendingApi);auto* pending=dynamic_cast<Job*>(pendingApi);
+    const bool pendingLoaded=pending&&pending->LoadAsciiSceneViaCst(pendingScene.string().c_str());
+    const auto* pendingFire=pendingLoaded?dynamic_cast<const MultichannelHeterogeneousMedium*>(pending->GetMedium("fire")):nullptr;
+    check(pendingLoaded&&pendingFire&&!pendingFire->IsBound(),"initially missing grid behind expression defers fire bake without invalid zero-K temperature");
+    {Simulation::CacheWriter writer;check(writer.Begin(spectralGrid,GridDescription('8'),"",false,std::size_t(16)<<20,error)&&writer.Append(0,"volume",0,GridBytes(850),error),"wrapped replacement temperature publishes");}
+    check(pendingLoaded&&pending->RefreshGridSources(changed,error)&&changed&&Implementation::InstallSimulatedMeshesAtTime(*pending,0,installed,error)&&pendingFire->IsBound()&&pendingFire->LookupTemperature(point)>849,"wrapped fire initial cache arrival binds and bakes the new temperature");
+    if(pendingApi)pendingApi->release();
+
    }
    if(wrappedApi)wrappedApi->release();
   }

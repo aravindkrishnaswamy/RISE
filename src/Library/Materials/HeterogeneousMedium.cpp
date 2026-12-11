@@ -15,6 +15,15 @@
 #include "pch.h"
 #include "HeterogeneousMedium.h"
 #include "../Painters/SimulatedGridScalarPainter.h"
+#include "../Painters/ExpressionPainter.h"
+#include "../Painters/AddScalarPainter.h"
+#include "../Painters/MultiplyScalarPainter.h"
+#include "../Painters/ScaledScalarPainter.h"
+#include "../Painters/Atan2ScalarPainter.h"
+#include "../Painters/PainterChannelScalarPainter.h"
+#include "../Painters/BlendPainter.h"
+#include "../Painters/RampPainter.h"
+#include <set>
 #include "HenyeyGreensteinPhaseFunction.h"
 #include "../Intersection/RayIntersectionGeometric.h"
 #include "../Utilities/FiniteMath.h"
@@ -40,6 +49,42 @@ using namespace RISE;
 
 namespace
 {
+ void CollectScalarGridDependencies(const IScalarPainter* root,
+  std::set<const Implementation::SimulatedGridScalarPainter*>& grids)
+ {
+  using namespace Implementation;
+  std::vector<const IScalarPainter*> scalars{root};
+  std::vector<const IPainter*> colors;
+  std::set<const IScalarPainter*> seenScalars;
+  std::set<const IPainter*> seenColors;
+  const auto program=[&](const ExpressionProgram& expression) {
+   if(const auto* refs=expression.GetBoundPainterRefs()) {
+    scalars.insert(scalars.end(),refs->scalar.begin(),refs->scalar.end());
+    colors.insert(colors.end(),refs->color.begin(),refs->color.end());
+   }
+  };
+  while(!scalars.empty()||!colors.empty()) {
+   if(!scalars.empty()) {
+    const auto* scalar=scalars.back();scalars.pop_back();
+    if(!scalar||!seenScalars.insert(scalar).second)continue;
+    if(const auto* grid=dynamic_cast<const SimulatedGridScalarPainter*>(scalar))grids.insert(grid);
+    else if(const auto* expression=dynamic_cast<const ExpressionScalarPainter*>(scalar))program(expression->GetProgram());
+    else if(const auto* add=dynamic_cast<const AddScalarPainter*>(scalar)){scalars.push_back(add->GetA());scalars.push_back(add->GetB());}
+    else if(const auto* multiply=dynamic_cast<const MultiplyScalarPainter*>(scalar)){scalars.push_back(multiply->GetA());scalars.push_back(multiply->GetB());}
+    else if(const auto* scale=dynamic_cast<const ScaledScalarPainter*>(scalar))scalars.push_back(scale->GetChild());
+    else if(const auto* atan=dynamic_cast<const Atan2ScalarPainter*>(scalar)){scalars.push_back(atan->GetX());scalars.push_back(atan->GetY());}
+    else if(const auto* channel=dynamic_cast<const PainterChannelScalarPainter*>(scalar))colors.push_back(&channel->GetSource());
+    else if(const auto* rgb=dynamic_cast<const PainterRGBScalarPainter*>(scalar))colors.push_back(&rgb->GetSource());
+   }else {
+    const auto* color=colors.back();colors.pop_back();
+    if(!color||!seenColors.insert(color).second)continue;
+    if(const auto* expression=dynamic_cast<const ExpressionPainter*>(color))program(expression->GetProgram());
+    else if(const auto* blend=dynamic_cast<const BlendPainter*>(color)){colors.push_back(&blend->GetA());colors.push_back(&blend->GetB());colors.push_back(&blend->GetMask());}
+    else if(const auto* ramp=dynamic_cast<const RampPainter*>(color))colors.push_back(&ramp->GetInput());
+   }
+  }
+ }
+
 	class SequenceBootstrapScalarPainter :
 		public virtual IScalarPainter,
 		public virtual Implementation::Reference
@@ -2307,14 +2352,17 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	  m_sequenceBacked( false )
 {
 	const IScalarPainter* scalarSources[6]={&carbonPainter,&temperaturePainter,condensedPainter,chemCHPainter,chemC2Painter,chemCO2Painter};
+	std::set<const Implementation::SimulatedGridScalarPainter*> grids;
 	for(unsigned i=0;i<6;++i) {
 		m_scalarSources[i]=scalarSources[i];
 		if(scalarSources[i])scalarSources[i]->addref();
-		if(const auto* grid=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(scalarSources[i])) {
-			m_dynamicScalarSources=true;m_scalarSourceGenerations[i]=grid->PortGeneration();
-			if(!grid->HasSamples())m_bound=false;
-		}
+		CollectScalarGridDependencies(scalarSources[i],grids);
 	}
+	for(const auto* grid:grids) {
+		m_gridSourceGenerations.push_back({grid,grid->PortGeneration()});
+		if(!grid->HasSamples())m_bound=false;
+	}
+	m_dynamicScalarSources=!m_gridSourceGenerations.empty();
 	const IScalarPainter* chemPainters[3] = {
 		chemCHPainter, chemC2Painter, chemCO2Painter };
 	const IFunction1D* chemSPDs[3] = { chemCHSPD, chemC2SPD, chemCO2SPD };
@@ -2718,7 +2766,7 @@ void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneou
 	swap(m_sourceQualification,other.m_sourceQualification);
 	swap(m_hasChemRecord,other.m_hasChemRecord);
 	swap(m_scalarSources,other.m_scalarSources);
-	swap(m_scalarSourceGenerations,other.m_scalarSourceGenerations);
+	swap(m_gridSourceGenerations,other.m_gridSourceGenerations);
 }
 
 bool MultichannelHeterogeneousMedium::RebindSequence(MultichannelHeterogeneousMedium& candidate,std::string& error)
@@ -2957,9 +3005,9 @@ void MultichannelHeterogeneousMedium::RecomputeFireFidelity()
 bool MultichannelHeterogeneousMedium::ScalarSourcesChanged() const
 {
  if(!m_dynamicScalarSources||m_sequenceBacked)return false;
- for(unsigned i=0;i<6;++i)
-  if(const auto* grid=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(m_scalarSources[i]))
-   if(grid->PortGeneration()!=m_scalarSourceGenerations[i])return true;
+ for(const auto& dependency:m_gridSourceGenerations)
+  if(const auto* grid=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(dependency.first))
+   if(grid->PortGeneration()!=dependency.second)return true;
  return false;
 }
 
@@ -2980,18 +3028,17 @@ bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender(std:
 			 !candidate->RebuildFireDerivedStructuresForRender())){candidate->release();return false;}
 		const auto majorant=m_fireMajorantGeneration,emission=m_fireEmissionGeneration;
 		const bool oldBound=m_bound;
-		std::array<std::uint64_t,6> oldGenerations;
-		for(unsigned i=0;i<6;++i)oldGenerations[i]=m_scalarSourceGenerations[i];
+		const auto oldGenerations=m_gridSourceGenerations;
 		auto previous=std::make_shared<FrameStorage>();
 		std::function<void()> restore=[this,previous,oldBound,oldGenerations] {
 			previous->Swap(*this);m_bound=oldBound;
-			for(unsigned i=0;i<6;++i)m_scalarSourceGenerations[i]=oldGenerations[i];
+			m_gridSourceGenerations=oldGenerations;
 		};
 		previous->Swap(*this);
 		FrameStorage next;next.Swap(*candidate);next.Swap(*this);
 		m_bound=candidate->m_bound;
 		m_fireMajorantGeneration=majorant+1;m_fireEmissionGeneration=emission+1;
-		for(unsigned i=0;i<6;++i)m_scalarSourceGenerations[i]=candidate->m_scalarSourceGenerations[i];
+		m_gridSourceGenerations=candidate->m_gridSourceGenerations;
 		candidate->release();if(rollback)*rollback=std::move(restore);return true;
 	}
 

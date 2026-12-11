@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "SimulatedGridScalarPainter.h"
 #include "../Intersection/RayIntersectionGeometric.h"
+#include "../Utilities/ExpressionMemo.h"
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -78,7 +79,7 @@ bool SimulatedGridScalarPainter::UnbindSource(std::unique_ptr<Simulation::GridCa
  std::lock_guard<std::mutex> lock(mutex_);
  if(leases_){error="mutation_frozen";return false;}
  previous=std::move(source_);
- if(state_){state_.reset();++generation_;}
+ if(state_){state_.reset();++generation_;ExpressionMemo::Invalidate();}
  return true;
 }
 bool SimulatedGridScalarPainter::Prepare(double time,std::string& error,std::function<void()>* rollback) {
@@ -92,8 +93,8 @@ bool SimulatedGridScalarPainter::Prepare(double time,std::string& error,std::fun
   next->channel=std::move(sample.channel);
   if(!Invert(next->channel.indexToWorld,next->worldToIndex)){error="grid affine inverse is not representable";return false;}
  }
- const auto previous=state_;state_=std::move(next);++generation_;
- if(rollback)*rollback=[this,previous]() {std::lock_guard<std::mutex> lock(mutex_);state_=previous;++generation_;};
+ const auto previous=state_;state_=std::move(next);++generation_;ExpressionMemo::Invalidate();
+ if(rollback)*rollback=[this,previous]() {std::lock_guard<std::mutex> lock(mutex_);state_=previous;++generation_;ExpressionMemo::Invalidate();};
  return true;
 }
 bool SimulatedGridScalarPainter::PrepareAssetForRender(const RenderTimeSupport& support,std::string& error,std::function<void()>* rollback) {

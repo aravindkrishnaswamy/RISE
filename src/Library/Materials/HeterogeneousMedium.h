@@ -64,6 +64,7 @@
 #include "../Utilities/AliasTable.h"
 #include "../Utilities/FireOptics.h"
 #include <vector>
+#include <utility>
 
 namespace RISE
 {
@@ -555,7 +556,7 @@ namespace RISE
 		bool m_bound = true;
 		bool m_dynamicScalarSources = false;
 		const IScalarPainter* m_scalarSources[6]{};
-		std::uint64_t m_scalarSourceGenerations[6]{};
+		std::vector<std::pair<const IScalarPainter*,std::uint64_t>> m_gridSourceGenerations;
 		bool ScalarSourcesChanged() const;
 		/// Inputs of RecomputeFireFidelity besides the frame's condensed
 		/// inventory: the bound sequence's source qualification (empty for
