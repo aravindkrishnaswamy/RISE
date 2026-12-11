@@ -876,6 +876,28 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  options.areaLightMinTemperatureK=1300;cloud=Bind(root,options,error);
  Check(cloud && cloud->CanBeAreaLight() && cloud->GetArea()==0,"V2 quenched cloud has zero area but keeps permission");
  safe_release(cloud);
+ // Coincident equal spheres describe exactly one sphere. Canonical
+ // duplicate ownership must not turn rounded surface points into interior
+ // points of the other copy and discard part of that visible sphere.
+ frame.positions={Bits(0),Bits(0),Bits(0),Bits(0),Bits(0),Bits(0)};
+ frame.radii={Bits(1),Bits(1)};frame.attributes[0].values={Bits(1200),Bits(1200)};
+ const auto duplicateRoot=scratch/"area-duplicates";
+ Check(WriteCache(duplicateRoot,fx,99,1,"preview",{{0,frame}}),"coincident area cache");
+ options.areaLightMinTemperatureK=500;
+ cloud=Bind(duplicateRoot,options,error);
+ Check(cloud!=nullptr,"coincident area cloud binds",error);
+ if(cloud) {
+  unsigned exposed=0;
+  for(unsigned i=0;i<65536;++i) {
+   SimulatedPointsGeometry::AreaLightSample sample;
+   cloud->SampleAreaLightPoint(Point3(SobolSequence::Sample(i,0,177u),SobolSequence::Sample(i,1,177u),SobolSequence::Sample(i,2,177u)),sample);
+   exposed+=sample.valid && !cloud->AreaLightPointBuried(sample);
+  }
+  const double exposedArea=cloud->GetArea()*exposed/65536.;
+  std::printf("  Coincident-sphere exposed area %.12g expected %.12g\n",exposedArea,FOUR_PI);
+  Check(std::abs(exposedArea/FOUR_PI-1)<.001,"V2 duplicate particles retain the full visible sphere area");
+  cloud->release();
+ }
  // Two equal spheres at separation one: each hides a cap of area pi.
  frame.positions={Bits(0),Bits(0),Bits(0),Bits(1),Bits(0),Bits(0)};
  frame.radii={Bits(1),Bits(1)};frame.attributes[0].values={Bits(1200),Bits(1200)};
