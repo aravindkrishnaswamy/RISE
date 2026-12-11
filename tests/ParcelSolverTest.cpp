@@ -165,6 +165,29 @@ void RealParcelGroupPulse(double fps,bool implicit,bool fresh) {
  }
  Check(std::fabs(p.consumer->MassDose()-expected)<=1e-30,label+" final consumer mass equals actual exported pulse dose");
 }
+// A finished producer can stop between dyadic macro boundaries. Its final
+// rate represents only its actual remaining interval, never a full group step.
+void RealParcelFinalInterval() {
+ const V params=Changed(Changed(Changed(Params(),"frames",V::Unsigned(2)),"frame_rate",V::Float(30)),"ambient_temperature",V::Float(450));
+ std::string error;SolverDescription d;auto reference=New(params,d,error);Sink sink;Offers offers;AdvanceResult result;
+ bool ok=reference && reference->Start(error);double expected=0;
+ for(unsigned step=1;ok && step<=2;++step) {
+  const double before=reference->Position().time;
+  AdvanceRequest request;request.mode=AdvanceRequest::Mode::MacroStep;request.macroEnd=std::round((double(step)/30)*4194304)/4194304;
+  ok=reference->Advance(request,sink,&offers,nullptr,result,error);
+  GridFrame frame;if(ok)ok=DecodeGrid(offers.values["continuum_sources"],std::size_t(64)<<20,frame,error);
+  if(ok)for(const auto& c:frame.channels)if(c.name=="mass_rate_h2o")expected+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))*(reference->Position().time-before);
+ }
+ Check(ok && reference->Position().finished && expected>0,"cross-lane final-interval reference exports positive dose: "+error);
+ if(!ok || expected<=0)return;
+ PortDeclaration port;for(const auto& p:d.ports)if(p.offers && p.name=="continuum_sources")port=p;
+ auto group=MakeParcelGroup(params,port,30,false,true,true,error);
+ ok=group.group && group.group->StepMacro(error) && group.group->StepMacro(error);
+ Check(ok,"cross-lane final-interval group reaches producer completion: "+error);
+ if(!ok)return;
+ std::cout<<"final-interval actual="<<group.consumer->MassDose()<<" expected="<<expected<<" ratio="<<group.consumer->MassDose()/expected<<'\n';
+ Check(group.consumer->MassDose()<=expected,"cross-lane final parcel interval cannot create extra delivered mass");
+}
 bool Finish(ISimulationSolver& s,Sink& sink,std::string& error) {
  AdvanceResult result;
  while(!s.Position().finished) if(!s.Advance({},sink,nullptr,nullptr,result,error))return false;
@@ -400,6 +423,7 @@ int main(){
   for(const auto& c:f.channels)if(c.name=="mass_rate_h2o")betweenMass+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))/32;
  }
  Check(betweenOK && std::fabs(betweenMass-pulseInitialMass)<=1e-6*pulseInitialMass,"R2 restored cache includes pre-output macro dose exactly once");
+ RealParcelFinalInterval();
  for(double fps:{32.,30.})for(bool implicit:{false,true})for(bool fresh:{false,true})RealParcelGroupPulse(fps,implicit,fresh);
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
