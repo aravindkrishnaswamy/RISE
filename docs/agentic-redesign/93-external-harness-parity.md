@@ -76,7 +76,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 | P2 | Completion hand-off for the five clean-room verbs | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P4 | Opt-in staged build; live-read safety for every routable verb | SHIPPED 2026-12-10; reviewed to zero P1 |
-| P5 | Live simulation under Full control | SHIPPED 2026-12-10; reviewed to zero P1 |
+| P5 | Live simulation under Full control | SHIPPED 2026-12-11; reviewed to zero P1 |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, strict arguments, the stress tool | SHIPPED 2026-12-10; reviewed to zero P1 |
 
 ### P1 as built
@@ -512,7 +512,7 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
     a root swapped in that instant is not caught. The output-path rule for scene text also judges
     by path.
 
-### P5 as built (2026-12-10)
+### P5 as built (2026-12-11)
 
 `sim_live_start`, `sim_live_stop` and `sim_seek` are shown for GuiFull, as they were for Headless (where
 they still answer `supported:false`), and hidden for GuiReview. `SceneEditController` ("Playback an
