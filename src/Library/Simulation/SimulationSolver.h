@@ -137,6 +137,15 @@ struct PortChannel {
 	bool conserveIntegralDose = false; // additive: legacy state ports do not bank dose
 };
 
+// Optional linear transfer between integral-dose reservoirs. For example,
+// gravity transfers retained mass dose into momentum dose. Hosts use only
+// this metadata; channel names and the physical interpretation are solver-owned.
+struct DoseTransfer {
+ std::string sourceChannel, targetChannel;
+ std::uint8_t sourceComponent = 0, targetComponent = 0;
+ double ratePerSecond = 0;
+};
+
 // A coupling port. Offered ports are written by the solver through
 // IPortExchange::Offer; accepted ports are read through Accept. `output`
 // names the cache output carrying the same payloads; empty means the port is
@@ -155,6 +164,7 @@ struct PortDeclaration {
 	// start in either order (under Gauss-Seidel with the source first, rather
 	// than its end-of-step offer).  Default false: every port before.
 	bool startOfStep = false;
+	std::vector<DoseTransfer> doseTransfers; // empty: legacy behavior
 };
 // Offer -> accept binding check: codec, quantity, units and the channel list
 // must match exactly, and the domains when both are stated. Anything else
