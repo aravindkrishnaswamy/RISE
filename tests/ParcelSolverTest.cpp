@@ -257,5 +257,41 @@ int main(){
    && partialOffers.sourceHistory[macro.macroEnd]==spanningOffers.sourceHistory[macro.macroEnd],
    "interior NextOutput plus streamed restore preserves full macro source dose and particles");
  }
+
+ // R2: each cached source frame covers the preceding output interval. A
+ // two-output macro must not publish the first interval's exhausted dose twice.
+ auto sourcePulse=New(burnoutParams,rd,error);Sink pulseSink;Offers pulseOffers;
+ bool pulseOK=sourcePulse && sourcePulse->Start(error)
+  && sourcePulse->Advance(initial,pulseSink,&pulseOffers,nullptr,result,error)
+  && sourcePulse->Advance(macro,pulseSink,&pulseOffers,nullptr,result,error);
+ double pulseInitialMass=0,pulseFinalMass=0,pulseIntegratedMass=0;
+ if(pulseOK)for(unsigned index=0;index<=2;++index) {
+  PointsFrame particles;GridFrame sources;
+  pulseOK=DecodePoints(pulseSink.frames[{index,"parcels"}],std::size_t(64)<<20,particles,error)
+   && DecodeGrid(pulseSink.frames[{index,"continuum_sources"}],std::size_t(64)<<20,sources,error);
+  if(!pulseOK)break;
+  const PointAttribute *m=nullptr,*n=nullptr;
+  for(const auto& a:particles.attributes){if(a.name=="mass")m=&a;if(a.name=="multiplicity")n=&a;}
+  if(!m || !n){pulseOK=false;break;}
+  double massSum=0;for(std::size_t i=0;i<particles.Count();++i)massSum+=F32(m->values[i])*F32(n->values[i]);
+  if(index==0)pulseInitialMass=massSum;if(index==2)pulseFinalMass=massSum;
+  if(index>0)for(const auto& c:sources.channels)if(c.name=="mass_rate_h2o")
+   pulseIntegratedMass+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))/32;
+ }
+ const double pulseRatio=pulseInitialMass>0?(pulseIntegratedMass+pulseFinalMass)/pulseInitialMass:0;
+ Check(pulseOK && pulseInitialMass>0 && std::fabs(pulseRatio-1)<=1e-6,
+  "R2 cached multi-output macro conserves condensed plus vapor mass (ratio="+std::to_string(pulseRatio)+")");
+
+ // R2: an inactive checkpoint cannot be later than its last committed macro
+ // end. This initial state has no evolved cells/ledger and macro_end == 0;
+ // moving only time to 1/64 silently skips the first half output interval.
+ Bytes impossibleTime;
+ RISECBOR64::Encode(Changed(corrupted,"time",V::Float(1.0/64)),impossibleTime);
+ auto inactiveTime=New(Params(),rd,error);
+ const bool inactiveAccepted=inactiveTime && inactiveTime->Restore(impossibleTime,error);
+ Sink skippedTail;const bool skippedPhysics=inactiveAccepted && Finish(*inactiveTime,skippedTail,error)
+  && skippedTail.frames[{3,"parcels"}]!=originalTail.frames[{3,"parcels"}];
+ Check(!inactiveAccepted,"R2 checkpoint refuses time beyond its inactive macro end (accepted="
+  +std::to_string(inactiveAccepted)+", changed_tail="+std::to_string(skippedPhysics)+")");
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
