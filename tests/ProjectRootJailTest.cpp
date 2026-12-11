@@ -414,7 +414,7 @@ static void TestRead( const fs::path& root, const fs::path& outside )
 	// the inside bytes or a refusal, never the outside ones.
 	fs::create_directories( root / "race" );
 	const fs::path leaf = root / "race" / "leaf.png", dirA = root / "race" / "dir";
-	Write( outside / "in.png", secret );          // what race/dir/in.png reaches through the swapped directory
+	Write( outside / "in.png", secret );          // not secret.png: its hard link above would refuse it and hide a leak
 	fs::create_directory( root / "race" / "real" );
 	Write( root / "race" / "real" / "in.png", "INSIDE" );
 	std::atomic<bool> stop( false );
@@ -426,7 +426,7 @@ static void TestRead( const fs::path& root, const fs::path& outside )
 			fs::rename( tmp, leaf, e );
 			fs::rename( root / "race" / "real", dirA, e );
 			std::this_thread::yield();
-			fs::create_symlink( outside / "secret.png", tmp, e );
+			fs::create_symlink( outside / "in.png", tmp, e );
 			fs::rename( tmp, leaf, e );
 			fs::rename( dirA, root / "race" / "real", e );
 			fs::create_directory_symlink( outside, dirA, e );
