@@ -2713,6 +2713,153 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	}
 }
 
+//! Doc 93 P5: what a harness's live run may keep in memory is a hard limit; the user's run has none, and a
+//! harness's edit ends it only when the edit made it larger.
+static void TestP5Memory( const std::string& scenePath )
+{
+	std::printf( "=== 13c. P5 memory: the live limit, and the user's own run ===\n" );
+	const auto sleepMs = []( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); };
+	const auto waitFor = [&]( const std::function<bool()>& done, int ms ) {
+		for( int i = 0; i < ms / 5; ++i ) { if( done() ) return true; sleepMs( 5 ); }
+		return done();
+	};
+	LiveScene S;
+	Check( S.Open( scenePath ), "P5m the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "p5m_record" );
+	opt.appVersion = "test";
+	std::string err, sid;
+	int id = 100;
+	ep.AttachScene( S.Snapshot() );
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		sid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& verb, const std::string& args ) {
+		JsonValue env, inner; std::string e;
+		JsonParse( Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) ).body, env, e );
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		return inner;
+	};
+	const auto start = [&]() {
+		JsonValue v;
+		for( int i = 0; i < 500; ++i ) {
+			v = call( "sim_live_start", "{\"simulation\":\"flag\"}" );
+			if( v.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			sleepMs( 20 );
+		}
+		return v.get( "ok" ).asBool( false );
+	};
+	const auto status = [&]( const char* mesh = "flag_mesh" ) {
+		Implementation::LiveSimulationStatus st;
+		for( int i = 0; i < 4000 && !C.GetLiveSimulationStatus( mesh, st ); ++i ) sleepMs( 1 );
+		return st;
+	};
+	const std::string reached = "live run of `flag` stopped: it reached the 1 GiB live limit; use sim_bake";
+
+	// `flag` stores 4 to 5 kB a frame, 1801 frames: 2 MB holds about a quarter of them.
+	constexpr std::uint64_t cap = 2000000;
+	C.ForTest_SetHarnessStoreBytes( cap );
+	connect();
+	const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+	Check( start(), "P5m a harness's run starts" );
+	Check( C.LiveNotice( "flag" ).empty(), "P5m (premise) nothing to tell yet" );
+	Check( waitFor( [&]() { return !status().playing; }, 120000 ), "P5m the run stops by itself" );
+	Implementation::LiveSimulationStatus st = status();
+	Check( !st.finished && st.framesPublished > 50 && st.storedBytes <= cap && st.storedBytes > cap * 9 / 10 && C.LiveSimulationCount() == 1,
+	       "P5m MONEY: it stored no more than its limit: " + std::to_string( st.storedBytes ) + " bytes, " + std::to_string( st.framesPublished ) + " frames" );
+	Check( C.LiveNotice( "flag" ) == reached, "P5m MONEY: the panel has the reason: " + C.LiveNotice( "flag" ) );
+	{
+		const auto act = C.ListAgentActivity( 0 );
+		Check( act.size() == act0 + 2 && act.back().verb == "sim_live_stop" && act.back().summary == "flag: live run stopped, it reached the 1 GiB live limit" &&
+		       act.back().label.compare( 0, 20, "harness:claude-code#" ) == 0, "P5m MONEY: so has the activity list: " + act.back().summary );
+	}
+	Check( waitFor( [&]() { Implementation::PlaybackStatus p; C.GetPlaybackStatus( p ); return !p.playing; }, 120000 ), "P5m and playback ends at the last frame it has" );
+	const JsonValue seek = call( "sim_seek", "{\"time\":2.0}" );
+	Check( seek.get( "liveSimulation" ).asString() == reached, "P5m MONEY: the harness's next call says it: " + JsonSerialize( seek ).substr( 0, 300 ) );
+	{
+		auto* mesh = dynamic_cast<Implementation::SimulatedMeshGeometry*>( S.job->GetGeometries()->GetItem( "flag_mesh" ) );
+		Check( seek.get( "ok" ).asBool( false ) && C.Editor().LastSceneTime() == 2.0 && mesh && mesh->HasSource() && mesh->Source().Live() && !mesh->Hidden(),
+		       "P5m what it stored can still be looked at: " + std::to_string( C.Editor().LastSceneTime() ) );
+	}
+	Check( !call( "sim_list", "{}" ).has( "liveSimulation" ), "P5m once" );
+	Check( call( "sim_live_stop", "{\"simulation\":\"flag\"}" ).get( "ok" ).asBool( false ) && C.LiveNotice( "flag" ).empty() && C.LiveSimulationCount() == 0,
+	       "P5m and the harness can end it" );
+
+	// Taken over, before and after it reached the limit: the user's runs have none.
+	for( const bool after : { false, true } ) {
+		const std::string when = after ? "after" : "before";
+		connect();
+		Check( start(), "P5m a run to take over " + when + " the limit" );
+		if( after ) Check( waitFor( [&]() { return !status().playing; }, 120000 ), "P5m (premise) it has reached it" );
+		const std::uint64_t had = status().storedBytes;
+		C.PlaybackPlay( 0, true );
+		Check( waitFor( [&]() { return status().storedBytes > 2 * cap; }, 60000 ), "P5m MONEY: the user's play " + when + " the limit goes on past it (" +
+		       std::to_string( had ) + " -> " + std::to_string( status().storedBytes ) + " bytes)" );
+		ep.SetAccess( HarnessAccess::Review );
+		C.PlaybackPause();
+		std::string e;
+		C.LiveSimulationDetachSimulation( "flag", e );
+		Check( C.LiveSimulationCount() == 0 && C.LiveNotice( "flag" ).empty(), "P5m and it is theirs to end" );
+	}
+	C.ForTest_SetHarnessStoreBytes( SceneEditController::kHarnessRunBytes );
+
+	// The user's own run, far over what a harness may start (its frames alone are estimated at 1.3 GB).
+	{
+		std::string e;
+		connect();
+		for( const auto& p : { std::make_pair( "vertices_u", "60" ), std::make_pair( "vertices_v", "60" ), std::make_pair( "frames", "10000" ) } )
+			Check( C.ApplyAgentParamEdit( String( "flag" ), String( "" ), String( p.first ), String( p.second ), nullptr ).applied, "P5m (premise) the user's flag is large" );
+		Check( !start(), "P5m (premise) too large for a harness" );
+		Check( C.LiveSimulationAttachSimulation( "flag", e ), "P5m (premise) the user runs it live: " + e );
+		const std::string key0 = status().cacheKey;
+		call( "sim_param_set", "{\"simulation\":\"flag\",\"param\":\"gravity\",\"value\":\"0 -3 0\"}" );
+		Check( waitFor( [&]() { return C.LiveSimulationCount() == 0 || status().cacheKey != key0; }, 20000 ) && C.LiveSimulationCount() == 1 && C.LiveNotice( "flag" ).empty(),
+		       "P5m MONEY: a harness's edit that does not enlarge it restarts it, as before: " + C.LiveNotice( "flag" ) );
+		const std::size_t act1 = C.ListAgentActivity( 0 ).size();
+		const JsonValue grown = call( "sim_param_set", "{\"simulation\":\"flag\",\"param\":\"frames\",\"value\":\"20000\"}" );
+		Check( waitFor( [&]() { return C.LiveSimulationCount() == 0 && !C.LiveNotice( "flag" ).empty(); }, 20000 ), "P5m one that does ends it" );
+		const std::string notice = C.LiveNotice( "flag" );
+		Check( notice.find( "live run of `flag` stopped: a harness's edit made it larger: `flag` is too large" ) == 0 && notice.find( "20000 frames" ) != std::string::npos &&
+		       notice.find( "Live runs it all the same" ) != std::string::npos && notice.find( "sim_bake" ) == std::string::npos, "P5m MONEY: and the panel says why: " + notice );
+		const auto act = C.ListAgentActivity( 0 );
+		Check( act.size() == act1 + 2 && act.back().verb == "sim_live_stop" && act.back().summary.find( "flag: the user's live run stopped: a harness's edit" ) == 0,
+		       "P5m MONEY: and the activity list: " + act.back().summary );
+		const JsonValue next = call( "sim_list", "{}" );
+		Check( ( grown.has( "liveSimulation" ) ? grown : next ).get( "liveSimulation" ).asString() == notice, "P5m and the harness learns it, from that call or the next" );
+		Check( C.LiveSimulationAttachSimulation( "flag", e ) && C.LiveNotice( "flag" ).empty(), "P5m Live runs it all the same: " + e );
+		C.LiveSimulationDetachSimulation( "flag", e );
+	}
+	// Their own edit that stops a run leaves the reason too.
+	{
+		std::string e;
+		Check( C.LiveSimulationAttachSimulation( "other", e ), "P5m (premise) a run of the user's: " + e );
+		const auto edit = C.ApplyAgentParamEdit( String( "other" ), String( "" ), String( "pin" ), String( "u9v9" ), nullptr );
+		if( edit.applied ) Check( waitFor( [&]() { return !C.LiveNotice( "other" ).empty(); }, 10000 ), "P5m an edit that no longer configures says why: " + C.LiveNotice( "other" ) );
+		C.LiveSimulationDetachSimulation( "other", e );
+	}
+	// Stopped and started again while a restart is set up elsewhere (1.5 s): that run is left alone.
+	{
+		std::string e;
+		connect();
+		Check( C.LiveSimulationAttachSimulation( "slow", e ), "P5m (premise) the user's slow run: " + e );
+		call( "sim_param_set", "{\"simulation\":\"slow\",\"param\":\"gravity\",\"value\":\"0 -2 0\"}" );
+		sleepMs( 200 );
+		Check( C.LiveSimulationDetachSimulation( "slow", e ) && C.LiveSimulationAttachSimulation( "slow", e ), "P5m they stop it and start it again: " + e );
+		const std::uint64_t run = status( "slow_mesh" ).id;
+		sleepMs( 4000 );
+		Check( run != 0 && status( "slow_mesh" ).id == run && C.LiveSimulationCount() == 1, "P5m the new run is not restarted" );
+		C.LiveSimulationDetachSimulation( "slow", e );
+	}
+	ep.DetachScene();
+	S.Close();
+	ep.Stop();
+}
+
 //! Doc 93 P5: what a harness can make expensive in an application's own process.  `heavy`: cheap to set up,
 //! minutes a step (the solver's iteration settings); `big`: too large to configure for a status.
 static void TestP5Expensive( const std::string& dir )
@@ -2951,6 +3098,7 @@ int main( int argc, char** argv )
 			"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
 			"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 0.2 0 0\n}\n" ) );
 		TestP5LiveSimulation( WriteFile( p5dir + "/p5_scene.RISEscene", P5SceneText() ) );
+		TestP5Memory( WriteFile( p5dir + "/p5_memory.RISEscene", P5SceneText() ) );
 		TestP5Expensive( p5dir );
 	};
 	if( argc >= 2 && std::string( argv[1] ) == "--live" ) {

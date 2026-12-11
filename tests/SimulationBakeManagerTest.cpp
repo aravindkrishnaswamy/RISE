@@ -885,6 +885,27 @@ void TestTooLargeToEvaluate(const fs::path& root)
 	Check(j.state == BakeJobState::Finished && Sealed(cache) == sealed, "the worker finds it up to date", Describe(j));
 	Check(look().state == SceneSimulationState::Complete, "and it is recognised again", show(look()));
 
+	{
+		// Only what a scene input holds changed: the two digests in the refusal are that part's, and differ.
+		const fs::path other = dir/"ball.RISEscene";
+		WriteText(other, std::string(Header) + Camera() + "sphere_geometry\n{\n\tname\tball\n\tradius\t0.1\n}\n\n"
+			"standard_object\n{\n\tname\tball_obj\n\tgeometry\tball\n\tposition\t0 0.3 0\n}\n\n" +
+			Cloth("over", 4, "\tcollider_object\tball_obj\n") + Consumer("geo_over", "over.surface"));
+		Scene t;
+		Check(Load(other, t), "load the collider scene");
+		Job* tj = dynamic_cast<Job*>(t.job);
+		if (tj) tj->SimulationGraph().ForTest_SetInteractiveLimits(0, 0);
+		t.job->ApplyCstParamEdit("ball", "", "radius", 0, "0.11");
+		BakeSceneSnapshot s2;
+		BakeRequest over;
+		over.simulations = {"over"};
+		Check(Agent::AgentSimulationSnapshot(*t.job, nullptr, s2, error) && m.RequestBake(s2, over, ids, error) && ids.size() == 1, "its bake is queued", error);
+		const BakeJob k = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 30);
+		const auto a = k.lastError.find("other contents ("), b = k.lastError.find("the loaded document (");
+		Check(k.state == BakeJobState::Failed && a != std::string::npos && b != std::string::npos &&
+			k.lastError.substr(a + 16, 12) != k.lastError.substr(b + 21, 12), "a changed scene input is named, with two different digests", k.lastError);
+	}
+
 	// A record that lies about another cache's key vouches for nothing.
 	Check(WriteSceneConfigurationRecord(cache, look().configuration, std::string(64, '0'), error), "a record of another key", error);
 	Check(look().state == SceneSimulationState::Unchecked, "does not vouch for this cache", show(look()));

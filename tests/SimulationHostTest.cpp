@@ -341,6 +341,111 @@ void InMemoryCheckpoint()
 	Check(!b.RestoreCheckpoint(foreign, error), "checkpoint for another configuration refused");
 }
 
+// Two outputs a step, of the sizes it is told: what a live run stores is the payloads' business.
+class StoringSolver final : public ISimulationSolver {
+public:
+	std::vector<std::size_t> sizes;          // of output "b", by index; the last one repeats
+	std::atomic<bool> published{false};
+	bool Configure(const V& parameters, const ISceneInputs&, SolverDescription& d, std::string&) override {
+		d.solverId = "test.storing"; d.version = "1"; d.effectiveParameters = parameters;
+		d.cache.count = Count; d.cache.interval = 0.1;
+		d.cache.outputs = {{"a", "grid.v1", {{"x", "1", "f32"}}}, {"b", "grid.v1", {{"x", "1", "f32"}}}};
+		return true;
+	}
+	bool Start(std::string&) override { next_ = 0; return true; }
+	bool Restore(const Bytes&, std::string& error) override { error = "no"; return false; }
+	bool Advance(const AdvanceRequest&, IFrameSink& sink, IPortExchange*, IProgress*, AdvanceResult& r, std::string& error) override {
+		const auto i = static_cast<std::size_t>(next_);
+		const std::size_t b = sizes[std::min(i, sizes.size() - 1)];
+		if (!sink.Publish(next_, "a", 0.1*static_cast<double>(next_), std::make_shared<Bytes>(1000, std::uint8_t(i)), {}, error) ||
+			!sink.Publish(next_, "b", 0.1*static_cast<double>(next_), std::make_shared<Bytes>(b, std::uint8_t(i)), {}, error)) return false;
+		++next_;
+		r.position = Position();
+		r.status = next_ == Count ? AdvanceResult::Status::Finished : AdvanceResult::Status::Advanced;
+		return true;
+	}
+	bool Checkpoint(Bytes&, std::string& error) override { error = "no"; return false; }
+	SolverPosition Position() const override { return {0.1*static_cast<double>(next_), next_, next_ == Count}; }
+	void RequestStop() override {}
+	static constexpr std::int64_t Count = 200;
+private:
+	std::int64_t next_ = 0;
+};
+
+// Doc 93 P5: the limit on what a live run stores is exact, whatever was estimated.
+void Stores()
+{
+	const std::uint64_t entry = MemoryPublisher::EntryOverhead, step = 1000 + 9000 + 2*entry;
+	const auto make = [&](std::vector<std::size_t> sizes, std::uint64_t bytes, std::shared_ptr<StoreLimit>& limit, std::atomic<int>& told) {
+		auto solver = std::make_unique<StoringSolver>();
+		solver->sizes = std::move(sizes);
+		auto host = std::make_unique<InProcessHost>(std::move(solver));
+		std::string error;
+		limit = std::make_shared<StoreLimit>();
+		limit->bytes = bytes;
+		limit->reached = [&told] { ++told; };
+		AdvanceResult r;
+		Check(host->Configure(Map({}), EmptySceneInputs(), error) && host->Start(error) && host->Step(AdvanceRequest{}, r, error), "a storing run starts", error);
+		host->SetStoreLimit(limit);
+		return host;
+	};
+	const auto whole = [](const InProcessHost& host) {   // every stored index has both outputs, from 0 on
+		const auto s = host.Snapshot();
+		return s->Span("a").count == s->Span("b").count && static_cast<std::int64_t>(s->Span("a").count) == host.Position().nextIndex;
+	};
+	std::string error;
+	std::shared_ptr<StoreLimit> limit;
+	{
+		// Even steps: the run stops between two of them, under the limit, and goes on when it is lifted.
+		std::atomic<int> told{0};
+		auto host = make({9000}, 20*step, limit, told);
+		Check(host->Play(error) && host->WaitIdle(error), "it plays and stops without failing", error);
+		const auto n = host->Snapshot()->Span("a").count;
+		Check(host->StoredBytes() == n*step && host->StoredBytes() <= 20*step && n == 19 && whole(*host) && told == 1,
+			"MONEY: it stored no more than the limit, whole outputs only, and said so once", std::to_string(n) + " steps, told " + std::to_string(told.load()));
+		Check(host->Play(error) && host->WaitIdle(error) && host->Snapshot()->Span("a").count == n && told == 1, "playing it again stores nothing more", error);
+		std::shared_ptr<const Bytes> b;
+		Check(host->Snapshot()->Read(0, "b", budget, b, error) == FrameStatus::Ready && b->size() == 9000, "what it stored stays readable", error);
+		limit->bytes = 0;
+		for (int i = 0; i < 4000 && !host->Position().finished; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		Check(host->WaitIdle(error) && host->Position().finished && host->Snapshot()->Complete(), "MONEY: when the limit is lifted it goes on by itself, to its end", error);
+	}
+	{
+		// Paused while it waits: lifting the limit does not set it going.
+		std::atomic<int> told{0};
+		auto host = make({9000}, 20*step, limit, told);
+		Check(host->Play(error) && host->WaitIdle(error), "it reaches its limit", error);
+		host->Pause();
+		const auto n = host->Snapshot()->Span("a").count;
+		limit->bytes = 0;
+		std::this_thread::sleep_for(std::chrono::milliseconds(300));
+		Check(!host->Busy() && host->Snapshot()->Span("a").count == n, "a paused run stays paused");
+		Check(host->Play(error) && host->WaitIdle(error) && host->Position().finished, "and plays on when asked", error);
+	}
+	{
+		// A step far larger than any before it: refused inside, and its first output is not kept.
+		std::atomic<int> told{0};
+		auto host = make({9000, 9000, 9000, 400000}, 20*step, limit, told);
+		Check(host->Play(error) && !host->WaitIdle(error) && error.find("limit") != std::string::npos, "it stops, with the reason", error);
+		Check(host->StoredBytes() == 3*step && host->Position().nextIndex == 3 && whole(*host) && told == 1,
+			"MONEY: a step the limit has no room for is not stored, not even in part", std::to_string(host->StoredBytes()) + " bytes");
+		limit->bytes = 0;
+		Check(!host->Play(error) && error.find("reset it") != std::string::npos, "and the run does not go on from inside a step", error);
+	}
+	{
+		// The accounting after a replay: replaced and discarded frames do not count.
+		MemoryPublisher p;
+		CacheDescription d;
+		d.key = std::string(64, '1'); d.epoch = std::string(64, '2'); d.count = 10; d.interval = 1; d.outputs = {{"a", "grid.v1", {{"x", "1", "f32"}}}};
+		p.Reset(d);
+		for (int i = 0; i < 4; ++i) p.Publish(i, "a", i, std::make_shared<Bytes>(100, std::uint8_t(0)), {}, error);
+		p.Publish(2, "a", 2, std::make_shared<Bytes>(700, std::uint8_t(0)), {}, error);
+		Check(p.StoredBytes() == 3*100 + 700 + 4*entry, "a replaced frame counts once", std::to_string(p.StoredBytes()));
+		p.DiscardFrom(1);
+		Check(p.StoredBytes() == 100 + entry, "and discarded ones not at all", std::to_string(p.StoredBytes()));
+	}
+}
+
 void Recording(const fs::path& root)
 {
 	std::string error;
@@ -894,6 +999,7 @@ int main()
 		MacroSteps();
 		WorkerThreadAndSnapshots();
 		InMemoryCheckpoint();
+		Stores();
 		PortTiming();
 		Rollback(MembraneSolver::Id, Map({}), ConstantGrid(17, 0.5f, 1.0/16), ConstantGrid(17, -2.0f, 1.0/16));
 		{

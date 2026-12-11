@@ -409,6 +409,29 @@ void TestEvidenceDeferral()
 	Check(!again.evidenceDeferred, "once run, a status has them too");
 }
 
+// Doc 93 P5: what a liquid keeps in memory is mostly its particles and fields when it publishes them.  The
+// sizes are measured ones (a run of the first frames, its payloads added up).
+void TestLiquidEstimate()
+{
+	std::printf("E4: the estimate of a liquid's live run counts what it publishes\n");
+	const ParameterSchema* schema = FindSolverSchema("liquid.mac");
+	const auto bytes = [&](std::uint64_t n, std::uint64_t frames, V::Members more) {
+		more.emplace_back("domain_size", V::ArrayValue({V::Float(1), V::Float(1), V::Float(1)}));
+		more.emplace_back("resolution", V::Unsigned(n));
+		more.emplace_back("frames", V::Unsigned(frames));
+		return static_cast<double>(schema->estimateSetup(V::MapValue(more), 0).bytes);
+	};
+	const double GiB = 1073741824;
+	const auto particles = std::make_pair(std::string("publish_particles"), V::Bool(true));
+	const auto fields = std::make_pair(std::string("publish_fields"), V::Bool(true));
+	Check(bytes(32, 121, {particles}) > GiB, "32^3, 121 frames with particles (used 3.2 GB) is over a harness's limit", std::to_string(bytes(32, 121, {particles})/GiB));
+	Check(bytes(24, 2900, {particles, fields}) > 7.6e9, "24^3, 2,900 frames with particles and fields (7.6 GB and growing)", std::to_string(bytes(24, 2900, {particles, fields})/GiB));
+	Check(bytes(20, 121, {particles, {"particles_per_cell", V::Unsigned(256)}}) > 5.8e9, "20^3 with 256 particles a cell (5.8 GB and growing)");
+	Check(bytes(24, 1001, {fields}) - bytes(24, 1001, {}) > 0.27e9, "fields count (282 kB a frame)");
+	Check(bytes(32, 121, {}) > 121*744e3, "a broken-up surface without particles (745 kB a frame)", std::to_string(bytes(32, 121, {})/1e6));
+	Check(bytes(24, 121, {}) < 0.2*GiB && bytes(32, 121, {}) < 0.3*GiB, "and an ordinary small liquid is far under the limit", std::to_string(bytes(32, 121, {})/GiB));
+}
+
 // Doc 93 P5: what a status configures in this process is bounded for several simulations together, and
 // for a coupled run as a whole.
 void TestInteractiveLimits()
@@ -431,6 +454,9 @@ void TestInteractiveLimits()
 		std::vector<SceneSimulationPlan> plans;
 		for (int round = 0; round < 2; ++round) {
 			Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans.size() == 3, "a plan", error);
+			std::vector<SceneSimulationStatus> rows;
+			Check(graph.Describe(specs, provider, rows, error, SimulationEffort::Interactive) && rows.size() == 3 &&
+				!rows[0].pending && rows[2].pending, "a waiting row says that it only waits (a panel reads it again)", error);
 			Check(plans[0].configured && plans[1].configured && plans[2].notEvaluated && plans[2].error.find("not evaluated yet") == 0 && graph.ConfigureCount() == 2,
 				"two fit the allowance, the third waits (round " + std::to_string(round) + ")", plans[2].error);
 		}
@@ -1472,6 +1498,7 @@ int Run(int argc, char** argv)
 	TestKeySensitivity();
 	TestEvidenceDeferral();
 	TestInteractiveLimits();
+	TestLiquidEstimate();
 	TestSceneInputs(root);
 	TestChain(root);
 	TestEditsAndLegality(root);
