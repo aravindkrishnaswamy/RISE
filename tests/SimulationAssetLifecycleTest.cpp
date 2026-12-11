@@ -298,6 +298,8 @@ int main() {
   auto* sequenceJob=dynamic_cast<Job*>(sequenceApi);
   auto* medium=sequenceJob?dynamic_cast<const MultichannelHeterogeneousMedium*>(sequenceJob->GetMedium("smoke")):nullptr;
   check(medium && !medium->IsBound() && !medium->IsFireMedium(),"missing fire source retains an unbound fire medium identity");
+  Point3 fireBoundsMin,fireBoundsMax;
+  check(medium && medium->IsHomogeneous() && !medium->GetBoundingBox(fireBoundsMin,fireBoundsMax),"unbound fire exposes uniform vacuum without synthetic bounds");
   if(sequenceJob&&medium) {
    SceneEditController controller(*sequenceApi,nullptr);
    bool refreshed=false;
@@ -305,6 +307,7 @@ int main() {
    check(WriteFireCache(fireRoot,'2',0.5f,error),"native fire fixture publishes");
    bool changed=false;
    check(controller.RefreshSimulationFrames(refreshed,error) && refreshed && medium->IsBound() && medium->IsFireMedium() && sequenceJob->GetMedium("smoke")==medium,"external native fire arrival poll rebinds in place");
+   check(!medium->IsHomogeneous() && medium->GetBoundingBox(fireBoundsMin,fireBoundsMax),"bound fire exposes its heterogeneous cache domain");
    check(controller.RefreshSimulationFrames(refreshed,error) && !refreshed,"unchanged bound source polling does not rebind");
 
    check(sequenceJob->SetGlobalMedium("smoke") && sequenceApi->HasTimeVaryingAssets(),"rebound global fire participates in prepared rendering");
@@ -319,6 +322,7 @@ int main() {
    const IMedium* frozen=Implementation::CloneMediumForSnapshot(medium);
    std::filesystem::remove_all(fireRoot);
    check(controller.RefreshSimulationFrames(refreshed,error) && refreshed && !medium->IsBound() && !medium->IsFireMedium(),"external native fire deletion poll unbinds in place");
+   check(medium->IsHomogeneous() && !medium->GetBoundingBox(fireBoundsMin,fireBoundsMax),"deleted fire returns to uniform vacuum without stale bounds");
 
    std::vector<unsigned char> frozenRecord;
    const auto* frozenFire=dynamic_cast<const MultichannelHeterogeneousMedium*>(frozen);

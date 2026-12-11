@@ -794,6 +794,13 @@ namespace RISE
 		bool IsValid() const { return m_valid; }
 		bool IsTimeVaryingMedium() const override { return m_sequenceBacked && m_bound; }
 		bool IsBound() const { return m_bound; }
+		// Without samples the retained binding represents uniform vacuum, not
+		// the bootstrap lattice's synthetic unit-cube domain.
+		bool IsHomogeneous() const override { return !m_bound; }
+		bool GetBoundingBox(Point3& bbMin, Point3& bbMax) const override
+		{
+			return m_bound && HeterogeneousMedium::GetBoundingBox(bbMin, bbMax);
+		}
 		static MultichannelHeterogeneousMedium* CreateUnbound();
 		MultichannelHeterogeneousMedium* CloneFrozen() const;
 		bool RebindSequence(MultichannelHeterogeneousMedium& candidate, std::string& error);
