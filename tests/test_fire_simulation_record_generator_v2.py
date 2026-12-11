@@ -167,6 +167,30 @@ class V2RecordGeneratorTest(unittest.TestCase):
         with self.assertRaises(ValueError): records.clipped_thermo_species_v2(bad,250.,5000.,300.)
         with self.assertRaises(ValueError): records.clipped_thermo_species_v2(raw,250.,5000.,100.)
 
+    def test_v2_transport_viscosity_uses_total_mixture_density(self):
+        # Appendix A 2.2.3 requires mu_eff = mu_mol + rho_tot * nu_t.
+        # These synthetic knots exercise record construction only; no physical
+        # transport sidecar is produced or claimed by this regression test.
+        sidecar = {
+            'schema_version': 1,
+            'source_kind': 'fire_sim_v2_low_temp_transport',
+            'cantera_version': '3.1.0',
+            'cantera_gri30_yaml_sha256': records.EXPECTED_SOURCE_SHA256['cantera_gri30_yaml'],
+            'pressure_Pa': 101325.,
+            'temperatures_K': [250., 275.],
+            'columns': ['temperature_K', 'viscosity_Pa_s', 'conductivity_W_m_K'],
+            'tables': {name: [[250., 1e-5, .01], [275., 1.1e-5, .011]]
+                       for name in records.PROPANE_TRANSPORT_NAMES + ('WOOD_VOL',)},
+        }
+        for fuel, source in [('methane', None), ('propane', self.propane), ('wood', self.wood)]:
+            with self.subTest(fuel=fuel):
+                result = records.v2_transport_payload(fuel, self.snapshot, source, sidecar)
+                self.assertEqual(
+                    'mu_eff=mu_mol+rho_tot*nu_sgs',
+                    result['effective_viscosity_relationship']['value'],
+                    'V2 co-moving mist must contribute to the SGS momentum viscosity: '
+                    'rho_g=1, rho_mist=9, nu_sgs=1 requires mu_mol+10, not mu_mol+1')
+
     def test_generation_requires_sidecar_or_explicit_thermo_only(self):
         args=(PULLS/'fire_sim_open_sources_v1.json',DATA/'fire_fuel_methane_v1.draft.json','methane')
         with self.assertRaisesRegex(ValueError,'sidecar'):
