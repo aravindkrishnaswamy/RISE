@@ -722,6 +722,11 @@ namespace RISE
 				const Vector3& shadingNormal
 				) const;
 
+			//! Whether the area proposal can generate this emitter hit. Particle
+			//! temperature filtering can give a luminous hit zero NEE density.
+			static bool AreaLightSupportsPoint(const IObject&, const Point3& worldPoint,
+				const Vector3& incomingDirection = Vector3(0,0,0));
+
 			bool IsRISActive() const { return risCandidates > 0 && !IsLightBVHActive(); }
 			bool IsLightBVHActive() const { return pLightBVH && pLightBVH->IsBuilt(); }
 			void SetUseLightBVH(

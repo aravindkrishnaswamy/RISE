@@ -2717,6 +2717,25 @@ Scalar LightSampler::PdfSelectLight(
 	return 0;
 }
 
+bool LightSampler::AreaLightSupportsPoint(const IObject& object,const Point3& worldPoint,const Vector3& incomingDirection)
+{
+ const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(object.GetGeometry());
+ if(!cloud)return true;
+ const Matrix4 inverse=object.GetFinalInverseTransformMatrix();
+ Point3 local=Point3Ops::Transform(inverse,worldPoint);
+ // Object reports a shading point backed off along the local incoming ray.
+ // Recover the boundary used by the area proposal, including authored backoff.
+ if(const auto* concrete=dynamic_cast<const Object*>(&object)) {
+  Vector3 direction=Vector3Ops::Transform(inverse,incomingDirection);
+  const Scalar length=Vector3Ops::Magnitude(direction);
+  if(length>0) {
+   const Scalar step=concrete->GetSurfaceIntersecError()/length;
+   local=Point3(local.x+direction.x*step,local.y+direction.y*step,local.z+direction.z*step);
+  }
+ }
+ return cloud->AreaLightSupportsPoint(local);
+}
+
 Scalar LightSampler::PdfSelectLuminary(
 	const IScene& /*scene*/,
 	const LuminaryManager::LuminariesList& /*luminaries*/,

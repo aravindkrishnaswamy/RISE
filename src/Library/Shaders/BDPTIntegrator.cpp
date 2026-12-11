@@ -4494,7 +4494,9 @@ ConnectAndEvaluateImplCore(
 			// remap0 exists for; see that field's contract in BDPTVertex.h
 			// and the walk's own comment.
 			const IGeometry* pEyeEndGeom = eyeEnd.pObject->GetGeometry();
-			const bool eyeEndAreaSampleable = pEyeEndGeom && pEyeEndGeom->CanBeAreaLight();
+			const bool eyeEndAreaSampleable = pEyeEndGeom && pEyeEndGeom->CanBeAreaLight() &&
+				LightSampler::AreaLightSupportsPoint(*eyeEnd.pObject,eyeEnd.position,
+					Vector3(eyeEnd.position.x-predVert_s0.position.x,eyeEnd.position.y-predVert_s0.position.y,eyeEnd.position.z-predVert_s0.position.z));
 			const Scalar area = eyeEndAreaSampleable ? eyeEnd.pObject->GetArea() : Scalar( 0 );
 			const Scalar pdfPosition = (area > 0) ? (Scalar(1.0) / area) : 0;
 			const Scalar eyeEndPdfRev = pdfSelect * pdfPosition;

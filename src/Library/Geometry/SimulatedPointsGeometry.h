@@ -109,6 +109,7 @@ namespace RISE
 			};
 			void SampleAreaLightPoint(const Point3&, AreaLightSample&) const;
 			bool AreaLightPointBuried(const AreaLightSample&) const;
+			bool AreaLightSupportsPoint(const Point3& localPoint) const;
 
 			// IGeometry
 			void IntersectRay( RayIntersectionGeometric& ri, const bool bHitFrontFaces, const bool bHitBackFaces, const bool bComputeExitInfo ) const override;

@@ -501,6 +501,24 @@ void SimulatedPointsGeometry::SampleAreaLightPoint(const Point3& prand,AreaLight
  sample.hasColor=!m_color.empty();if(sample.hasColor)sample.color=RISEPel(m_color[3*i],m_color[3*i+1],m_color[3*i+2]);
  sample.valid=true;
 }
+bool SimulatedPointsGeometry::AreaLightSupportsPoint(const Point3& point) const {
+ if(!m_options.allowAreaLight || m_hidden || !(m_area>0) || !m_bvh)return false;
+ // World-to-object round trips and sphere intersections can differ by a few
+ // ulps. This padding locates the surface; it does not enlarge temperature support.
+ const Scalar tolerance=64*std::numeric_limits<Scalar>::epsilon()*
+  std::max(Scalar(1),std::abs(point.x)+std::abs(point.y)+std::abs(point.z)+m_maxRadius);
+ bool supported=false;const Scalar f=m_blur?ShutterFraction():Scalar(0);
+ m_bvh->ForEachPointOverlap(point,tolerance,[&](std::uint32_t i) {
+  if(i>=m_temperature.size() || m_temperature[i]<m_options.areaLightMinTemperatureK)return true;
+  const Point3 c=CentreAt(i,f);const Vector3 offset(point.x-c.x,point.y-c.y,point.z-c.z);
+  if(std::abs(Vector3Ops::Magnitude(offset)-m_radius[i])<=tolerance) {
+   AreaLightSample sample;sample.valid=true;sample.point=point;sample.primitive=i;
+   if(!AreaLightPointBuried(sample)) {supported=true;return false;}
+  }
+  return true;
+ });
+ return supported;
+}
 bool SimulatedPointsGeometry::AreaLightPointBuried(const AreaLightSample& sample) const {
  if(!sample.valid || !m_bvh)return true;
  bool buried=false;const Scalar f=m_blur?ShutterFraction():Scalar(0);
@@ -508,8 +526,11 @@ bool SimulatedPointsGeometry::AreaLightPointBuried(const AreaLightSample& sample
  m_bvh->ForEachPointOverlap(sample.point,Scalar(0),[&](std::uint32_t i){
   if(i==sample.primitive)return true;
   const Point3 center=CentreAt(i,f);const Vector3 offset(sample.point.x-center.x,sample.point.y-center.y,sample.point.z-center.z);
-  const bool duplicate=i<sample.primitive && center.x==own.x && center.y==own.y && center.z==own.z && m_radius[i]==m_radius[sample.primitive];
-  if(duplicate || Vector3Ops::SquaredModulus(offset)<m_radius[i]*m_radius[i]) {buried=true;return false;}
+  const bool duplicate=center.x==own.x && center.y==own.y && center.z==own.z && m_radius[i]==m_radius[sample.primitive];
+  // Coincident boundaries belong to the lowest index, independently of the
+  // rounded point's radial distance. Only distinct spheres test strict interior.
+  if(duplicate) {if(i<sample.primitive) {buried=true;return false;}return true;}
+  if(Vector3Ops::SquaredModulus(offset)<m_radius[i]*m_radius[i]) {buried=true;return false;}
   return true;
  });return buried;
 }

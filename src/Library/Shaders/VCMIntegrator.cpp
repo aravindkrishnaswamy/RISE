@@ -1952,7 +1952,9 @@ namespace
 			const Scalar pdfSelect = pLS->PdfSelectLuminary(
 				scene, luminaries, *v.pObject, prev.position, prev.normal );
 			const IGeometry* pEmitGeom = v.pObject->GetGeometry();
-			const bool emitterNeeSampleable = pEmitGeom && pEmitGeom->CanBeAreaLight();
+			const bool emitterNeeSampleable = pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+				LightSampler::AreaLightSupportsPoint(*v.pObject,v.position,
+					Vector3(v.position.x-prev.position.x,v.position.y-prev.position.y,v.position.z-prev.position.z));
 			const Scalar area = emitterNeeSampleable ? v.pObject->GetArea() : Scalar( 0 );
 			const Scalar pdfPosition = ( area > 0 ) ? ( Scalar( 1 ) / area ) : Scalar( 0 );
 			const Scalar directPdfA = pdfSelect * pdfPosition;

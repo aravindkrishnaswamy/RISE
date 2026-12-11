@@ -3621,7 +3621,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// independently be treated as "NOT NEE-sampleable", matching the
 				// CanBeAreaLight()==false precedent, not the inverted default).
 				const IGeometry* pEmitGeom = ri.pObject ? ri.pObject->GetGeometry() : 0;
-				const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() );
+				const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+					LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 
 				// DL-74 (round-3 review): EITHER density -- see the env
 				// escape block above for why the gate cannot name just one.
@@ -8874,7 +8875,8 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					// the null case is `pEmitGeomHW && ...` (NOT NEE-sampleable) rather than the
 					// previous inverted `!pEmitGeomHW || ...`.
 					const IGeometry* pEmitGeomHW = ri.pObject ? ri.pObject->GetGeometry() : 0;
-					const bool emitterNeeSampleableHW = ( pEmitGeomHW && pEmitGeomHW->CanBeAreaLight() );
+					const bool emitterNeeSampleableHW = ( pEmitGeomHW && pEmitGeomHW->CanBeAreaLight() &&
+						LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 					// DL-74: gate on EITHER density; the weight below uses
 					// the MIS partner (RGB/NM twin's rule).
 					// DL-170: the partner is THIS LANE's own aggregate

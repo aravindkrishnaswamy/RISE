@@ -96,7 +96,8 @@ void EmissionShaderOp::PerformOperation(
 		// condition is corrected to treat null the same as CanBeAreaLight()==false: NOT
 		// NEE-sampleable, full BSDF weight, and no GetArea() call is even reached.
 		const IGeometry* pEmitGeom = ri.pObject ? ri.pObject->GetGeometry() : 0;
-		const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() );
+		const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+					LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 		// DL-74 (docs/DEBT_LEDGER.md): `p_bsdf` below is
 		// the MIS PARTNER, not the training denominator, so it reads
 		// `MisPartnerPdf()`.  The two differ for RayCaster's volume
@@ -213,7 +214,8 @@ Scalar EmissionShaderOp::PerformOperationNM(
 		// case is `pEmitGeom && ...` (NOT NEE-sampleable) rather than the previous
 		// inverted `!pEmitGeom || ...`.
 		const IGeometry* pEmitGeom = ri.pObject ? ri.pObject->GetGeometry() : 0;
-		const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() );
+		const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+					LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 		// DL-74 -- see the RGB twin above.
 		const Scalar misPartnerPdf = rs.MisPartnerPdf();
 		if( ( rs.bsdfPdf > 0 || misPartnerPdf > 0 ) && ri.pObject && emitterNeeSampleable )

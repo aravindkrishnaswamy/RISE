@@ -870,6 +870,19 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  Check(cloud!=nullptr,"area cloud binds",error);if(!cloud)return;
  Check(cloud->CanBeAreaLight(),"V2 area-light permission is unconditional");
  Check(std::abs(cloud->GetArea()-FOUR_PI)<1e-12,"V2 area CDF filters cold particles");
+ auto* supportObject=new Object(cloud);supportObject->SetPosition(Point3(100,0,0));
+ supportObject->SetStretch(Vector3(2,1,1));supportObject->FinalizeTransformations();
+ Check(LightSampler::AreaLightSupportsPoint(*supportObject,Point3(102,0,0)),"hot surface hit has area-proposal support after object transform");
+ Check(!LightSampler::AreaLightSupportsPoint(*supportObject,Point3(110,0,2)),"cold surface hit has zero area-proposal support after object transform");
+ for(const Scalar backoff:{Scalar(1e-12),Scalar(1e-6)}) {
+  supportObject->SetSurfaceIntersecError(backoff);
+  RayIntersection hit(Ray(Point3(101,0,5),Vector3(0,0,-1)),nullRasterizerState);
+  supportObject->IntersectRay(hit,RISE_INFINITY,true,true,false);
+  Check(hit.geometric.bHit && LightSampler::AreaLightSupportsPoint(*supportObject,
+   hit.geometric.ptIntersection,hit.geometric.ray.Dir()),"area support restores authored local ray backoff under nonuniform scaling");
+ }
+
+ supportObject->release();
  Point3 p;Vector3 n;Point2 uv;cloud->UniformRandomPoint(&p,&n,&uv,Point3(.3,.4,.99));
  Check(std::abs(Point3Ops::Distance(p,Point3(0,0,0))-1)<1e-12,"V2 area sample never selects cold sphere");
  cloud->release();
@@ -1104,6 +1117,16 @@ void TestV2EmberRender(const fs::path& scratch) {
  std::printf("  V2 uniform-temperature PT points %.9g explicit ellipsoids %.9g\n",actual,reference);
  Check(rendered && referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
   "V2 uniform temperature emitter preserves NEE/MIS support with cold cache particles");
+ for(unsigned modeIndex=1;modeIndex<sizeof(modes)/sizeof(modes[0]);++modeIndex) {
+  const auto& mode=modes[modeIndex];
+  const std::string modeSettings=std::string(mode.settings)+" oidn_denoise FALSE\n pixel_filter box\n}\n";
+  double mean=0,expected=0;g_render=0;
+  const bool completed=Render(scratch,common+constantParticles+modeSettings,0,mean);
+  g_render=0;const bool expectedCompleted=Render(scratch,common+constantSpheres+modeSettings,0,expected);
+  std::printf("  V2 uniform-temperature %s points %.9g explicit ellipsoids %.9g\n",mode.name,mean,expected);
+  Check(completed && expectedCompleted && expected>0 && std::abs(mean/expected-1)<.03,
+   std::string("V2 constant emission with partial NEE support matches explicit ellipsoids: ")+mode.name);
+ }
 }
 }
 
