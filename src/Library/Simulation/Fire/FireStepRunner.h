@@ -97,16 +97,23 @@ namespace RISE
 					if(fs::create_directory(candidate,ec)&&!ec)scratch_=candidate;
 				}
 				if(scratch_.empty()){error="cannot create the fire run's working directory in "+base.string();return false;}
+				// Owner-only, whatever the umask, as the hosts make side-output directories.
+				fs::permissions(scratch_,fs::perms::owner_all,fs::perm_options::replace,ec);
+				if(ec){error="cannot make the fire run's working directory owner-only: "+ec.message();return false;}
 				std::ofstream marker(scratch_/"owner.pid",std::ios::trunc);
 				marker<<pid<<"\n";
 				marker.close();
 				if(!marker||!fs::create_directory(scratch_/"run",ec)||ec){
 					error="cannot prepare the fire run's working directory "+scratch_.string();return false;}
+				fs::permissions(scratch_/"run",fs::perms::owner_all,fs::perm_options::replace,ec);
+				if(ec){error="cannot make the fire run's working directory owner-only: "+ec.message();return false;}
 			}else if(reset){
 				fs::remove_all(scratch_/"run",ec);
 				if(ec||!fs::create_directory(scratch_/"run",ec)||ec){
 					error="cannot empty the fire run's working directory "+(scratch_/"run").string()+
 						(ec?": "+ec.message():std::string());return false;}
+				fs::permissions(scratch_/"run",fs::perms::owner_all,fs::perm_options::replace,ec);
+				if(ec){error="cannot make the fire run's working directory owner-only: "+ec.message();return false;}
 			}
 			directory=scratch_/"run";
 			return true;

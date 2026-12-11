@@ -778,6 +778,26 @@ void Configuration(const fs::path& root, bool metal)
 		fs::remove_all(fresh, ec);
 		Check(ok, "each fire run's private directory is unique, reset on a fresh start, removed with its runner, and "
 			"stale directories of dead processes are swept", why);
+#if !defined(_WIN32)
+		// Owner-only (0700) whatever the umask: created and reset under umask 0.
+		{
+			const mode_t previous = ::umask(0);
+			bool owner = false;
+			std::string modes;
+			{
+				FireRun::FireStepRunner runner{FireRunConfig()};
+				fs::path run, again;
+				auto mode = [](const fs::path& p) { return fs::status(p).permissions() & fs::perms::all; };
+				owner = runner.ScratchDirectory(run, why) && mode(run.parent_path()) == fs::perms::owner_all &&
+					mode(run) == fs::perms::owner_all && runner.ScratchDirectory(again, why, true) &&
+					mode(again) == fs::perms::owner_all;
+				modes = std::to_string(static_cast<unsigned>(mode(run.parent_path()))) + " " +
+					std::to_string(static_cast<unsigned>(mode(again)));
+			}
+			::umask(previous);
+			Check(owner, "the fire run's private directory and its run/ are owner-only (0700) under umask 0", modes + why);
+		}
+#endif
 	}
 
 	// The run-control parameter workers through the scene path (chunk -> schema -> Configure):
