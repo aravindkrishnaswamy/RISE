@@ -596,8 +596,8 @@ int Run()
 		       "SECOND response echoes id==2 (tools/list -- the notification in between produced no line)" );
 		if( ok ) {
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
-			Check( tools.isArray() && tools.size() == 46,
-			       "tools/list response lists exactly the 46 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P3's three image verbs; was all 54)" );
+			Check( tools.isArray() && tools.size() == 47,
+			       "tools/list response lists exactly the 47 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P3's three image verbs + P1's sim_bake; was all 54)" );
 			bool hasHidden = false;
 			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();

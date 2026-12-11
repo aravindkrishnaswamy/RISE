@@ -1116,8 +1116,10 @@ void TestExternalBakes(const fs::path& root)
 		const std::uint64_t shared = static_cast<std::uint64_t>(r.get("jobId").asNumber());
 		Check(running(shared) && userBake("mine") == shared, "the user's request joins the running harness bake");
 		r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(static_cast<double>(shared))}}));
-		Check(m.CancelByRequesterPrefix("harness:") == 0 && !r.get("cancelled").asBool() && m.Job(shared, j) && j.state == BakeJobState::Running,
-			"neither the harness nor a revoke stops it now", Describe(j));
+		Check(r.has("cancelled") && !r.get("cancelled").asBool(), "the harness can no longer cancel a bake the user joined", Agent::JsonSerialize(r));
+		Check(m.CancelByRequesterPrefix("harness:") == 0, "a revoke no longer names it");
+		m.Job(shared, j);
+		Check(j.state == BakeJobState::Running && j.requester.empty(), "and it keeps running, as the user's", Describe(j));
 		for (const std::uint64_t id : {shared, user}) { m.Stop(id, true, error); WaitJob(m, id, 20); }
 	}
 	{
