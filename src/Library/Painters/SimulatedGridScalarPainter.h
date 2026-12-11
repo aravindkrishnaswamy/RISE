@@ -14,6 +14,9 @@ public:
  static SimulatedGridScalarPainter* CreateUnbound(const Simulation::GridSourceOptions&);
  bool RebindSource(std::unique_ptr<Simulation::GridCacheSource>&, std::string&);
  bool UnbindSource(std::unique_ptr<Simulation::GridCacheSource>&, std::string&);
+ void ConfigureBinding(std::filesystem::path root, std::string simulation);
+ const std::filesystem::path& BindingRoot() const { return bindingRoot_; }
+ const std::string& SimulationName() const { return simulationName_; }
  bool HasSource() const { return bool(source_); }
  const Simulation::GridCacheSource& Source() const { return *source_; }
  const Simulation::GridSourceOptions& Options() const { return options_; }
@@ -31,6 +34,8 @@ private:
  struct State { std::array<double,12> worldToIndex{}; Simulation::GridChannel channel; std::string identity; bool present = false; };
  bool Prepare(double, std::string&, std::function<void()>*);
  GradedIndexDemand::Registration m_gradedDemand{true};
+ std::filesystem::path bindingRoot_;
+ std::string simulationName_;
  Simulation::GridSourceOptions options_;
  std::unique_ptr<Simulation::GridCacheSource> source_;
  std::shared_ptr<const State> state_;
