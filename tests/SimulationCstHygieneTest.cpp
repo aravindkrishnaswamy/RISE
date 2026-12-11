@@ -2,6 +2,7 @@
 #include "../src/Library/SceneEditor/ConnectionLegality.h"
 #include "../src/Library/Parsers/AsciiCommandParser.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Simulation/Rigid/RigidSolver.h"
 #include "../src/Library/Interfaces/IGeometryManager.h"
 #include <algorithm>
 #include <iostream>
@@ -121,6 +122,40 @@ int main() {
   Check(job->RemoveGeometry("sheet") && !job->SimulationOfGeometry("sheet",sim,output),"successful geometry removal erases binding");
   Check(job->AddSphereGeometry("sheet",0.2) && !job->SimulationOfGeometry("sheet",sim,output),"same-name ordinary geometry has no stale simulation binding");
   job->release();
+ }
+ {
+  // An incremental batch may clear one source before another object's
+  // Finalize fails. A rejected batch must retain the pre-edit binding.
+  Job* job=new Job();
+  const auto d=ParseToCst("RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nbody ball sphere 0.1\n}\nsphere_geometry\n{\nname sphere\nradius 0.1\n}\nstandard_object\n{\nname first\ngeometry sphere\ntransform_source drop.bodies[ball]\n}\nstandard_object\n{\nname second\ngeometry sphere\ntransform_source none\n}\n");
+  std::vector<std::string> errors;
+  Check(DeriveToJob(d,*job,&errors)>0 && job->TransformSourceObjectsOf("drop").size()==1,"batch rollback fixture has one transform binding");
+  const auto first=DocFindByName(d,"standard_object/first"),second=DocFindByName(d,"standard_object/second");
+  const auto cleared=DocRemoveParam(d,first,"transform_source");
+  const auto bad=DocSetParamValue(cleared,second,"transform_source",0,"missing.bodies[ball]");
+  Check(DeriveToJobIncremental(bad,*job,{first,second},&errors)==0,"batch with unknown transform simulation refuses");
+  const auto bindings=job->TransformSourceObjectsOf("drop");
+  Check(bindings.size()==1 && bindings.front()=="first","failed incremental batch restores cleared transform-source binding");
+  job->release();
+ }
+ {
+  // body_object contributes the object name to the solver's separate body
+  // namespace. A scene-object rename cannot collide with an analytic body.
+  const auto d=ParseToCst("RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nframes 2\nbody orb sphere 0.1 contact off\nbody_object ball mass 0.1 contact off\n}\nsphere_geometry\n{\nname sphere\nradius 0.1\n}\nstandard_object\n{\nname ball\ngeometry sphere\n}\n");
+  Job* original=new Job();std::vector<std::string> errors;
+  std::vector<Simulation::SceneSimulationPlan> plans;
+  std::vector<Simulation::SceneSimulationSpec> specs;std::string error;
+  Check(Simulation::RegisterRigidSolver(error) && DeriveToJob(d,*original,&errors)>0 && original->PlanSimulations(plans,specs,error) && plans.size()==1 && plans.front().configured,"body-name collision fixture plans before rename");
+  if(!plans.empty()) std::cout<<"original planning: "<<plans.front().error<<'\n';
+  errors.clear();
+  const auto renamed=DocRename(d,DocFindByName(d,"standard_object/ball"),"orb",&errors);
+  const bool refused=SerializeCst(renamed)==SerializeCst(d) && !errors.empty();
+  Job* changed=new Job();std::vector<std::string> deriveErrors;
+  plans.clear();specs.clear();error.clear();
+  const bool coherent=errors.empty() && DeriveToJob(renamed,*changed,&deriveErrors)>0 && changed->PlanSimulations(plans,specs,error) && plans.size()==1 && plans.front().configured;
+  if(!plans.empty()) std::cout<<"renamed planning: "<<plans.front().error<<'\n';
+  Check(refused || coherent,"scene-object rename refuses a body_object collision in the solver body namespace");
+  changed->release();original->release();
  }
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
