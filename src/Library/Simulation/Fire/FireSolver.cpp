@@ -13,6 +13,7 @@
 #include "pch.h"
 #include "FireSolver.h"
 #include "../SimulationGrid.h"
+#include "../SimulationPortAdapters.h"
 #include "../../Utilities/FireProductionCompute.h"
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireSimulationRecords.h"
@@ -201,7 +202,7 @@ constexpr char legacyName[] = "legacy";
 constexpr char restoreName[] = ".rise-sim.restore.checkpoint";
 constexpr char checkpointMagic[] = "RISEFSA1";
 constexpr char checkpointFormat[] = "rise.fire.methane.solver-checkpoint.v1";
-constexpr std::size_t frameBudget = std::size_t(1024)<<20; // the legacy importer's frame budget
+const std::size_t frameBudget = SimulationGridCodecBudget();
 constexpr double capstoneCadenceS = 0.0625;
 
 // Setting text of an option value ("" = leave the setting unset).
