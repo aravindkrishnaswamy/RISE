@@ -338,6 +338,27 @@ std::unique_ptr<Simulation::MeshCacheSource> LiveSimulation::TakeOriginalSource(
 	return std::move( m_original );
 }
 
+bool LiveSimulation::AdoptConsumer( const std::string& name, SimulatedMeshGeometry* geometry, std::string& error )
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	if( !m_run || !m_run->host || m_transform != ( geometry == nullptr ) ) return Fail( error, "the live run does not fit the rebuilt scene" );
+	if( geometry ) {
+		std::shared_ptr<Feed> feed = m_run->feed;
+		const Simulation::MeshCacheSource::SnapshotProvider provider =
+			[feed]() -> std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot> {
+				std::lock_guard<std::mutex> feedLock( feed->mutex );
+				return feed->host ? feed->host->Snapshot() : nullptr;
+			};
+		if( !Simulation::MeshCacheSource::OpenLive( provider, m_options, m_run->bind, error ) ) return false;
+		geometry->addref();
+		m_geometry->release();
+		m_geometry = geometry;
+		m_original.reset();		// the old consumer's
+	}
+	m_name = name;
+	return true;
+}
+
 bool LiveSimulation::Play( std::string& error )
 {
 	std::lock_guard<std::mutex> lock( m_mutex );

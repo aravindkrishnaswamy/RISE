@@ -133,12 +133,6 @@ namespace RISE
 			const std::string& SimulationName() const { return m_simulation; }
 			const std::string& Fingerprint() const { return m_fingerprint; }
 
-			//! Doc 93 P5: an external harness started this run, so binding it and
-			//! following it moves scene time without undo records.  Set before the
-			//! run is attached; carried over when an edit restarts it.
-			void SetTimeWithoutHistory( bool on ) { m_timeWithoutHistory = on; }
-			bool TimeWithoutHistory() const { return m_timeWithoutHistory; }
-
 			const std::string& GeometryName() const { return m_name; }
 			SimulatedMeshGeometry& Geometry() const { return *m_geometry; }
 
@@ -147,6 +141,10 @@ namespace RISE
 			//! The geometry's baked source while live; restored on detach.
 			void KeepOriginalSource( std::unique_ptr<Simulation::MeshCacheSource> source );
 			std::unique_ptr<Simulation::MeshCacheSource> TakeOriginalSource();
+
+			//! Doc 93 P5: the scene was rebuilt and `name` / `geometry` is the consumer now (`geometry` null: a
+			//! transform run).  The run goes on; the caller binds TakeBindSource() under the render park.
+			bool AdoptConsumer( const std::string& name, SimulatedMeshGeometry* geometry, std::string& error );
 
 			bool Play( std::string& error );	//!< solver steps on the host's worker thread
 			void Pause();						//!< interrupts the current step at a safe point
@@ -193,7 +191,6 @@ namespace RISE
 			// A transform run: the publication a Job follows across restarts.
 			struct Hub;
 			bool							m_transform = false;
-			bool							m_timeWithoutHistory = false;
 			std::shared_ptr<Hub>			m_hub;
 		};
 
