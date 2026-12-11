@@ -30,7 +30,7 @@ public:
  bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string&)override {
   d={};d.solverId=source_?"test.dose.source":"test.dose.consumer";d.version="1";d.effectiveParameters=V::MapValue({{"interval",V::Float(interval_)},{"amplitude",V::Float(amplitude_)},{"steady",V::Bool(steady_)}});
   d.cache.count=16;d.cache.interval=interval_;d.cache.outputs={{"state","grid.v1",{{"momentum","1","binary32"},{"optical","1","binary32"},{"rate","1","binary32"}}}};
-  PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
+  PortDeclaration p;p.name="dose";p.quantity="rate";p.units="1";p.codec="grid.v1";p.offers=source_;p.startOfStep=startOfStep_;p.channels={{"momentum","momentum","1",1,conserved_},{"optical","state","1",1,false},{"rate","rate","1",1,conserved_}};if(transfer_)p.doseTransfers={{"rate","momentum",0,0,-8.0}};d.ports={p};
   d.capabilities.externalMacroStep=true;d.capabilities.rollback=true;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
@@ -55,6 +55,7 @@ public:
  void RequestStop()override{}
  bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string&)override {token=std::make_shared<Token>(state_);return true;}
  bool RestoreState(const SolverStateToken& token,std::string&)override {state_=dynamic_cast<const Token&>(token);return true;}
+ void StartOfStep(){startOfStep_=true;}
  void PublishFrames(){publishFrames_=true;}
  void InactiveMomentum(){inactiveMomentum_=true;}
  double Momentum()const{return state_.momentum;}
@@ -66,7 +67,7 @@ public:
  int Calls()const{return calls_;}
 private:
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
- bool inactiveMomentum_=false,publishFrames_=false;
+ bool inactiveMomentum_=false,publishFrames_=false,startOfStep_=false;
  bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
 };
 struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
@@ -174,8 +175,31 @@ void VetoRollback() {
  CacheEntry rejected;Check(observed==acceptedObservations&&!g.Snapshot("sink")->FindEntry(acceptedObservations+1,"state",rejected),"rejected macro prefix exposes neither frames nor callbacks");
 }
 
+void StartOfStepDose() {
+ SimulationGroup g;std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25);
+ auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25);
+ sink->StartOfStep();auto* consumer=sink.get();
+ GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;
+ Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure start-of-step dose",e);
+ for(int i=0;i<6;++i)Check(g.StepMacro(e),"drain start-of-step dose",e);
+ Check(consumer->Dose()==0.25/32,"start-of-step source pulse is banked and drained",std::to_string(consumer->Dose())+" expected "+std::to_string(0.25/32));
+}
+
+void StateOnlyVeto() {
+ SimulationGroup g;std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,false,false);
+ auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,false,false);
+ auto* producer=source.get();auto* consumer=sink.get();producer->VetoAfter(0.01);
+ GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
+ Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure state-only veto group",e);
+ const bool advanced=g.StepMacro(e);
+ Check(advanced&&producer->Time()==1.0/32&&consumer->Time()==1.0/32&&g.LastStep().halvings>0,"state-only coupling veto retries by halving",e);
+}
+
 }
 int main(){
+ StartOfStepDose();StateOnlyVeto();
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
