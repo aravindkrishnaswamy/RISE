@@ -65,6 +65,7 @@
 #include "Geometry/TriangleMeshGeometryIndexed.h"
 #include "Geometry/SimulatedMeshGeometry.h"
 #include "Geometry/SimulatedPointsGeometry.h"
+#include "Painters/SimulatedGridScalarPainter.h"
 #include "Animation/Animator.h"
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -11084,7 +11085,6 @@ std::vector<ITimeVaryingAssetProvider*> Job::ActiveTimeVaryingAssets()
 		}
 	} objects(bound);
 	pScene->GetObjects()->EnumerateObjects(objects);
-	if( bound.empty() ) return result;
 	struct Geometries : public IEnumCallback<const char*>
 	{
 		const IGeometryManager& manager;
@@ -11114,6 +11114,18 @@ std::vector<ITimeVaryingAssetProvider*> Job::ActiveTimeVaryingAssets()
 	for( Implementation::SimulatedPointsGeometry* set : geometries.points ) {
 		set->SetSampleClock(clock);
 		result.push_back(set);
+	}
+	if( pScalarPntManager ) {
+		struct Painters : public IEnumCallback<const char*> {
+			IScalarPainterManager& manager;
+			std::vector<ITimeVaryingAssetProvider*>& assets;
+			Painters(IScalarPainterManager& m, std::vector<ITimeVaryingAssetProvider*>& a) : manager(m), assets(a) {}
+			bool operator()(const char* const& name) override {
+				if(auto* painter=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(manager.GetItem(name))) assets.push_back(painter);
+				return true;
+			}
+		} painters(*pScalarPntManager,result);
+		pScalarPntManager->EnumerateItemNames(painters);
 	}
 	return result;
 }
@@ -11177,6 +11189,16 @@ bool Job::DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ran
 		}
 		range.name = name;
 		ranges.push_back(std::move(range));
+	}
+	if(pScalarPntManager) {
+		Names painters; pScalarPntManager->EnumerateItemNames(painters);
+		for(const auto& name:painters.names) {
+			const auto* painter=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(pScalarPntManager->GetItem(name.c_str()));
+			if(!painter||!painter->HasSource())continue;
+			Simulation::TimelineRange range;std::string error;
+			if(!Simulation::DescribeGridSource(painter->Source(),availability,range,error)) {ok=false;continue;}
+			range.name=name;ranges.push_back(std::move(range));
+		}
 	}
 	// Fire media bound to a sequence.  Their frames are the manifest's; a
 	// native cache that is still growing reports partial.
@@ -12038,6 +12060,97 @@ bool Job::AddSimulatedPointsGeometry(
 	const bool added = pGeomManager->AddItem( geometry, name );
 	safe_release( geometry );
 	return added;
+}
+
+bool Job::AddSimulatedGridScalarPainter(const char* name,const char* cache,const SimulatedGridScalarPainterOptions& options)
+{
+ return AddSimulatedGridScalarPainterImpl(name,cache,nullptr,options);
+}
+bool Job::AddSimulatedGridScalarPainterFromSimulation(const char* name,const char* source,const SimulatedGridScalarPainterOptions& options)
+{
+ return AddSimulatedGridScalarPainterImpl(name,nullptr,source,options);
+}
+bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,const char* source,const SimulatedGridScalarPainterOptions& supplied)
+{
+ std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+ if(PreparedMutationLocked()){GlobalLog()->PrintEasyError("mutation_frozen");return false;}
+ const auto fail=[name](const std::string& error){
+  SetFinalizeDiagIfEmpty("simulated_grid_scalar_painter `"+std::string(name?name:"")+"`: "+error);
+  GlobalLog()->PrintEx(eLog_Error,"simulated_grid_scalar_painter: %s",error.c_str());return false;
+ };
+ if(!name||!name[0])return fail("name is required");
+ const bool hasSource=source&&source[0],hasCache=cache&&cache[0];
+ if(hasSource==hasCache)return fail("give exactly one cache or simulation source");
+ std::string root,simulation,output=supplied.output?supplied.output:"";
+ if(hasSource) {
+  simulation=source;const auto dot=simulation.find('.');
+  if(dot!=std::string::npos){const auto named=simulation.substr(dot+1);simulation.resize(dot);
+   if(!output.empty()&&output!=named)return fail("source and output disagree");output=named;}
+  const auto found=simulationsMap.find(simulation);
+  if(found==simulationsMap.end())return fail("source simulation must be declared first");
+  if(g_cstResolutionSink)g_cstResolutionSink->push_back(static_cast<const void*>(&found->second));
+  const auto& spec=found->second;root=spec.cacheDir.string();
+  if(output.empty())for(const auto& out:spec.outputs)if(out.second=="grid.v1"){output=out.first;break;}
+  if(!spec.outputs.empty()){
+   const auto out=std::find_if(spec.outputs.begin(),spec.outputs.end(),[&](const auto& item){return item.first==output;});
+   if(out==spec.outputs.end()||out->second!="grid.v1")return fail("source must name a grid.v1 output");
+  }
+ } else {
+  root=cache;
+  if(root.size()>=2&&root[0]=='~'&&(root[1]=='/'||root[1]=='\\')){
+   if(!ExpandHome(root))return fail("cache home directory is unavailable");
+  }else if(!std::filesystem::path(root).is_absolute()){
+   const std::string manifest=GlobalMediaPathLocator().Find((root+"/manifest.cbor").c_str()).c_str();
+   root=std::filesystem::path(manifest).parent_path().string();
+  }
+ }
+ if(output.empty())return fail("output is required");
+ Implementation::SimulatedMeshGeometry::Options common;
+ if(!ParseSimulatedMeshOptions("Job::AddSimulatedGridScalarPainter",output.c_str(),supplied.timeOffset,supplied.timeScale,
+  supplied.endPolicy,supplied.missingFrame,supplied.fidelity,false,false,false,common))return false;
+ Simulation::GridSourceOptions options;
+ options.output=output;options.channel=supplied.channel?supplied.channel:"";
+ if(options.channel.empty())return fail("channel is required");
+ options.timeOffset=common.source.timeOffset;options.timeScale=common.source.timeScale;
+ options.end=common.source.end;options.missing=common.source.missing;options.predictive=common.source.predictive;
+ std::string error;Implementation::SimulatedGridScalarPainter* painter=nullptr;
+ if(hasSource&&Simulation::InspectCache(root,std::size_t(64)<<20,error)==Simulation::CacheState::Missing){
+  if(options.predictive)return fail("predictive source has no cache");
+  painter=Implementation::SimulatedGridScalarPainter::CreateUnbound(options);
+ }else painter=Implementation::SimulatedGridScalarPainter::Create(root,options,error);
+ if(!painter)return fail(error);
+ painter->ConfigureBinding(root,simulation);
+ GlobalLog()->PrintNew(painter,__FILE__,__LINE__,"simulated grid scalar painter");
+ const bool added=pScalarPntManager->AddItem(painter,name);painter->release();return added;
+}
+bool Job::RefreshGridSources(bool& changed,std::string& error)
+{
+ changed=false;
+ struct Names: public IEnumCallback<const char*> {std::vector<std::string> names;bool operator()(const char* const& n)override{names.push_back(n);return true;}} names;
+ if(!pScalarPntManager)return true;
+ pScalarPntManager->EnumerateItemNames(names);bool ok=true;
+ for(const auto& name:names.names){
+  auto* painter=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(pScalarPntManager->GetItem(name.c_str()));
+  if(!painter||painter->BindingRoot().empty())continue;
+  std::string why;Simulation::CacheSnapshot snapshot;
+  const bool open=Simulation::CacheSnapshot::Open(painter->BindingRoot(),std::size_t(64)<<20,snapshot,why);
+  const bool replaced=open&&painter->HasSource()&&!Simulation::SameCacheBinding(snapshot.Description(),painter->Source().Description());
+  const bool deleted=!open&&Simulation::InspectCache(painter->BindingRoot(),std::size_t(64)<<20,why)==Simulation::CacheState::Missing;
+  if(painter->HasSource()&&deleted){
+   std::unique_ptr<Simulation::GridCacheSource> previous;
+   if(painter->UnbindSource(previous,why))changed=true;else{ok=false;error=why;}
+   continue;
+  }
+  if(painter->HasSource()&&!replaced)continue;
+  std::unique_ptr<Simulation::GridCacheSource> source;
+  if(open&&Simulation::GridCacheSource::Open(painter->BindingRoot(),painter->Options(),source,why)){
+   if(painter->RebindSource(source,why))changed=true;else{ok=false;error=why;}
+  }else if(replaced){
+   std::unique_ptr<Simulation::GridCacheSource> previous;
+   if(painter->UnbindSource(previous,why))changed=true;else{ok=false;error=why;}
+  }
+ }
+ return ok;
 }
 
 bool Job::SetFireFidelityMode( const char* mode )
@@ -16947,7 +17060,18 @@ bool Job::RasterizeRegion(
 		return false;
 	}
 	CallbackOutputRenderScope callbackOutputs( *this );
-	pRasterizer->RasterizeScene( *pScene, &rc, pSeq );
+	if(HasTimeVaryingAssets()) {
+		std::string preparationError;
+		auto controllers=ActiveFireSequenceControllers(preparationError);
+		if(pScene->HasTimeVaryingMedia()&&controllers.empty())return false;
+		FireSequencePreparationGroup preparation(std::move(controllers),
+			[this,&rc](const RenderTimeSupport&) {
+				return PrepareFireRenderFidelityMetadata(animOptions.time_start,animOptions.time_end,
+					animOptions.num_frames,animOptions.do_fields,animOptions.invert_fields,nullptr,&rc,nullptr,true) &&
+					AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render);
+			},ActiveTimeVaryingAssets());
+		pRasterizer->RasterizeScenePrepared(*pScene,animOptions.time_start,preparation,&rc,pSeq);
+	}else pRasterizer->RasterizeScene(*pScene,&rc,pSeq);
 	if( !FireRasterizerLastRenderCompleted(pRasterizer) ) return false;
 	metadataRollback.Commit();
 

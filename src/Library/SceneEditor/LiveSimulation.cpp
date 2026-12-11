@@ -13,6 +13,8 @@
 #include "LiveSimulation.h"
 #include "../Geometry/SimulatedMeshGeometry.h"
 #include "../Geometry/SimulatedPointsGeometry.h"
+#include "../Painters/SimulatedGridScalarPainter.h"
+#include "../Interfaces/IScalarPainterManager.h"
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/ILog.h"
 #include "../Simulation/SimulationHost.h"
@@ -63,7 +65,6 @@ bool RISE::Implementation::InstallSimulatedMeshesAtTime( IJobPriv& job, const do
 		}
 	} objects;
 	scene->GetObjects()->EnumerateObjects( objects );
-	if( objects.bound.empty() ) return true;
 	struct Names : public IEnumCallback<const char*>
 	{
 		std::vector<std::string> names;
@@ -87,7 +88,17 @@ bool RISE::Implementation::InstallSimulatedMeshesAtTime( IJobPriv& job, const do
 		}
 		++meshes;
 	}
+	if(auto* painters=job.GetScalarPainters()) {
+		Names painterNames;painters->EnumerateItemNames(painterNames);
+		for(const auto& name:painterNames.names) {
+			auto* painter=dynamic_cast<SimulatedGridScalarPainter*>(painters->GetItem(name.c_str()));
+			if(!painter)continue;
+			std::string why;
+			if(!painter->PrepareAssetForRender(support,why,nullptr)){if(ok)error="`"+name+"`: "+why;ok=false;}
+		}
+	}
 	scene->GetObjects()->InvalidateSpatialStructure();
+	job.BumpLightTopologyGeneration();
 	return ok;
 }
 

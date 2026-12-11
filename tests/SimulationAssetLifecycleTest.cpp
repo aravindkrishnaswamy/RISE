@@ -4,15 +4,39 @@
 #include "../src/Library/Interfaces/IAnimator.h"
 #include "../src/Library/Simulation/SimulationProcess.h"
 #include "TestTempDir.h"
+#include "../src/Library/Painters/SimulatedGridScalarPainter.h"
+#include "../src/Library/Intersection/RayIntersectionGeometric.h"
+#include <cstring>
+#include "../src/Library/SceneEditor/LiveSimulation.h"
+#include "../src/Library/Simulation/SimulationTimeline.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 namespace RISE { bool RISE_CreateJobPriv(IJobPriv**); }
+namespace {
+RISE::Simulation::Bytes GridBytes(float value) {
+ using namespace RISE::Simulation;
+ GridFrame frame;GridChannel channel;
+ channel.name="temperature";channel.units="K";channel.dimensions={{1,1,1}};
+ GridBlock block;block.constant=true;block.dimensions={{1,1,1}};block.active={1};
+ std::uint32_t bits=0;std::memcpy(&bits,&value,sizeof(bits));block.values={bits};
+ channel.blocks.push_back(block);frame.channels.push_back(channel);
+ Bytes bytes;std::string error;
+ if(!EncodeGrid(frame,std::size_t(16)<<20,bytes,error))return {};
+ return bytes;
+}
+RISE::Simulation::CacheDescription GridDescription(char epoch) {
+ RISE::Simulation::CacheDescription d;
+ d.key=std::string(64,'a');d.epoch=std::string(64,epoch);d.producer="rise.lifecycle";d.producerVersion="1";
+ d.count=3;d.interval=1;d.outputs={{"volume","grid.v1",{{"temperature","K","f32"}}}};
+ return d;
+}
+}
 int main() {
  using namespace RISE;
  unsigned failed=0,passed=0;
  auto check=[&](bool ok,const char* message){ if(ok){++passed;std::cout<<"PASS: lifecycle "<<message<<'\n';}else{++failed;std::cerr<<"FAIL: lifecycle "<<message<<'\n';} };
- const std::filesystem::path dir=TestSupport::ScratchPath("rise-phase1-lifecycle");
+ const std::filesystem::path dir=TestSupport::ScratchTestRoot("rise-phase1-lifecycle-");
  std::filesystem::create_directories(dir);
  std::string error;
  check(Simulation::AddTrustedCacheRoot(dir,error),"private root accepted");
@@ -38,6 +62,91 @@ int main() {
   check(!job->GetScene()->GetAnimator()->AreThereAnyKeyframedObjects(),"object removal erases derived keys");
   check(!job->SetObjectTransformSource("missing","none"),"clearing an unknown object refuses");
  }
+ // Grid playback uses the committed native codec fixture: scalar channel,
+ // nonsymmetric affine lattice, sparse background and three distinct frames.
+ Simulation::GridSourceOptions gridOptions;
+ gridOptions.output="grid"; gridOptions.channel="density";
+ auto* painter=Implementation::SimulatedGridScalarPainter::CreateUnbound(gridOptions);
+ RayIntersectionGeometric hit(Ray(Point3(0,0,0),Vector3(0,0,1)),RasterizerState());
+ hit.ptIntersection=Point3(-1.75,0.75,4.0); // index (-1,0,2), first active voxel
+ check(painter && painter->GetValuesAt(hit).v[0]==0,"unbound grid is zero");
+ std::unique_ptr<Simulation::GridCacheSource> grid;
+ check(Simulation::GridCacheSource::Open("tests/data/simulation_golden_cache",gridOptions,grid,error),"grid cache opens");
+ check(painter->RebindSource(grid,error) && !grid,"grid rebind transfers source");
+ const auto firstGeneration=painter->PortGeneration();
+ check(firstGeneration>0 && painter->GetValuesAt(hit).v[0]==1,"grid bind samples affine world coordinate");
+ hit.ptIntersection=Point3(-1.5,0.75,4.5); // inactive nonbackground index (0,0,3)
+ check(painter->GetValuesAt(hit).v[0]==-7,"grid preserves inactive nonbackground samples");
+ hit.ptIntersection=Point3(-1.75,0.75,4.0);
+ check(painter->PrepareAssetForRender({0.5,0.5,0.5},error,nullptr) && painter->GetValuesAt(hit).v[0]==2,"grid scrub installs next frame");
+ const auto secondGeneration=painter->PortGeneration();
+ check(secondGeneration>firstGeneration,"grid changes advance generation");
+ check(painter->PrepareAssetForRender({0.5,0.5,0.5},error,nullptr) && painter->PortGeneration()==secondGeneration,"same grid frame does not advance generation");
+ std::function<void()> rollback;
+ check(painter->PrepareAssetForRender({1,1,1},error,&rollback) && painter->GetValuesAt(hit).v[0]==3,"grid transactional prepare");
+ if(rollback)rollback();
+ check(painter->GetValuesAt(hit).v[0]==2 && painter->PortGeneration()>secondGeneration,"grid rollback restores values with monotonic generation");
+ check(painter->AcquireAssetFreeze(error),"grid freeze acquires");
+ check(!painter->PrepareAssetForRender({0,0,0},error,nullptr) && error=="mutation_frozen","grid frozen scrub refuses");
+ check(!painter->UnbindSource(grid,error) && painter->HasSource(),"grid frozen unbind refuses");
+ check(painter->ReleaseAssetFreeze(error),"grid freeze releases intact");
+ check(painter->UnbindSource(grid,error) && grid && !painter->HasSource() && painter->GetValuesAt(hit).v[0]==0,"grid unbind keeps painter identity and clears values");
+ gridOptions.channel="velocity";
+ std::unique_ptr<Simulation::GridCacheSource> vectorGrid;
+ check(!Simulation::GridCacheSource::Open("tests/data/simulation_golden_cache",gridOptions,vectorGrid,error),"vector grid refuses scalar binding");
+
+
+ const auto partialRoot=dir/"partial-grid";
+ Simulation::GridSourceOptions partialOptions;partialOptions.output="volume";
+ {
+  Simulation::CacheWriter writer;
+  check(writer.Begin(partialRoot,GridDescription('1'),"",false,std::size_t(16)<<20,error) && writer.Append(0,"volume",0,GridBytes(300),error),"partial grid first frame publishes");
+  auto* hold=Implementation::SimulatedGridScalarPainter::Create(partialRoot.string(),partialOptions,error);
+  partialOptions.missing=Simulation::MeshMissingPolicy::Hide;
+  auto* hide=Implementation::SimulatedGridScalarPainter::Create(partialRoot.string(),partialOptions,error);
+  hit.ptIntersection=Point3(0,0,0);
+  check(hold && hide,"partial grid painters bind");
+  if(hold&&hide) {
+   check(hold->PrepareAssetForRender({1,1,1},error,nullptr) && hold->GetValuesAt(hit).v[0]==300,"partial missing hold preserves installed frame");
+   check(hide->PrepareAssetForRender({1,1,1},error,nullptr) && hide->GetValuesAt(hit).v[0]==0,"partial missing hide samples zero");
+   check(writer.Append(1,"volume",1,GridBytes(400),error),"partial next frame publishes");
+   check(hold->PrepareAssetForRender({1,1,1},error,nullptr) && hide->PrepareAssetForRender({1,1,1},error,nullptr) &&
+    hold->GetValuesAt(hit).v[0]==400 && hide->GetValuesAt(hit).v[0]==400,"partial painters see newly published frame");
+  }
+  if(hold)hold->release();if(hide)hide->release();
+  partialOptions.predictive=true;
+  std::unique_ptr<Simulation::GridCacheSource> refused;
+  check(!Simulation::GridCacheSource::Open(partialRoot,partialOptions,refused,error),"predictive binding refuses incomplete grid cache");
+ }
+ if(job) {
+  SimulatedGridScalarPainterOptions refreshOptions;refreshOptions.output="volume";
+  check(job->AddSimulatedGridScalarPainter("live-temperature",partialRoot.string().c_str(),refreshOptions),"job adds partial grid for refresh");
+  auto* live=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(job->GetScalarPainters()->GetItem("live-temperature"));
+  const void* identity=live;
+  std::filesystem::remove_all(partialRoot);
+  bool changed=false;
+  check(job->RefreshGridSources(changed,error) && changed && live && !live->HasSource() && live->GetValuesAt(hit).v[0]==0,"deleted cache unbinds existing grid painter");
+  {
+   Simulation::CacheWriter writer;
+   check(writer.Begin(partialRoot,GridDescription('2'),"",false,std::size_t(16)<<20,error) && writer.Append(0,"volume",0,GridBytes(700),error),"replacement grid epoch publishes");
+  }
+  check(job->RefreshGridSources(changed,error) && changed && live->HasSource() && live->GetValuesAt(hit).v[0]==700 && identity==live,"replacement grid rebinds same painter identity");
+  check(job->RemoveScalarPainter("live-temperature"),"refreshed grid painter removes");
+ }
+ hit.ptIntersection=Point3(-1.75,0.75,4.0);
+ if(job) {
+  SimulatedGridScalarPainterOptions authored;
+  authored.output="grid";authored.channel="density";
+  const auto cache=std::filesystem::absolute("tests/data/simulation_golden_cache").string();
+  check(job->AddSimulatedGridScalarPainter("density",cache.c_str(),authored),"job adds grid painter");
+  auto* installed=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(job->GetScalarPainters()->GetItem("density"));
+  std::vector<Simulation::TimelineRange> ranges;
+  check(job->DescribeTimeVaryingAssets(ranges,true) && ranges.size()==1 && ranges[0].kind==Simulation::TimelineRange::SimulatedGrid && ranges[0].framesAvailable==3,"grid-only timeline has all frames");
+  const auto lights=job->GetLightTopologyGeneration();unsigned meshes=0;
+  check(Implementation::InstallSimulatedMeshesAtTime(*job,1,meshes,error) && installed && installed->GetValuesAt(hit).v[0]==3,"grid-only viewport installs without bound geometry");
+  check(job->GetLightTopologyGeneration()>lights,"viewport asset install advances light topology");
+ }
+ painter->release();
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }

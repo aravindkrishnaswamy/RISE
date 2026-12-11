@@ -96,13 +96,18 @@ namespace
 		IRenderPreparationController& controller )
 	{
 		EvaluatePreparedAnimator(scene,nominal);
-		if( scene.GetObjects() ) scene.GetObjects()->InvalidateSpatialStructure();
-		caster.InvalidateLightSamplers();
 		SetPreparedNominalSceneTime(scene,nominal);
 		std::string error;
 		if( !controller.PrepareMediaForRender(
-			ComputePathTimeSupport(scene,nominal,crop,field),error) ||
-			!controller.AcquireRenderFreeze(error) ) {
+			ComputePathTimeSupport(scene,nominal,crop,field),error) ) {
+			GlobalLog()->PrintEx(eLog_Error,"prepared render rejected: %s",error.c_str());
+			return false;
+		}
+		// Preparation can replace geometry and emission distributions. Drop
+		// acceleration/light caches only after the new asset state is installed.
+		if(scene.GetObjects())scene.GetObjects()->InvalidateSpatialStructure();
+		caster.InvalidateLightSamplers();
+		if(!controller.AcquireRenderFreeze(error)) {
 			GlobalLog()->PrintEx(eLog_Error,"prepared render rejected: %s",error.c_str());
 			return false;
 		}

@@ -2457,6 +2457,14 @@ namespace RISE
 			const bool motion_blur, const double radius, const double radius_scale,
 			const char* color_attribute );
 
+		bool AddSimulatedGridScalarPainter(const char* name, const char* cache,
+			const SimulatedGridScalarPainterOptions& options);
+		bool AddSimulatedGridScalarPainterFromSimulation(const char* name, const char* source,
+			const SimulatedGridScalarPainterOptions& options);
+		bool AddSimulatedGridScalarPainterImpl(const char* name, const char* cache,
+			const char* source, const SimulatedGridScalarPainterOptions& options);
+		bool RefreshGridSources(bool& changed, std::string& error);
+
 		//! Adds a unit-transmission medium boundary distinct from "none".
 		//! Appended beside IJob's corresponding ABI-tail extension.
 		/// \return TRUE if successful, FALSE otherwise
