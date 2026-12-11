@@ -73,5 +73,32 @@ int main(){
  Check(step.emissionEnergy>=0&&step.radiationCap>=0&&step.radiationCap<=1,"post-trim heat partition remains physical");
  ParcelStep untouched;untouched.aliveTime=42;
  Check(!AdvanceParcel(water,drop,air,-1,untouched,error)&&untouched.aliveTime==42,"negative time refused without mutating result");
+
+ // At normal boiling in pure propane vapor there is no concentration
+ // gradient: only conduction supplies latent heat. This closed-form oracle
+ // must not acquire a condensation flux from enthalpy-inversion roundoff.
+ {
+  auto fuel=propane;fuel.absorptionEfficiency=0;
+  MediumSample pure;pure.gravity={0,0,0};pure.temperature=500;
+  pure.vaporMassFraction=1;pure.molarMass=fuel.molarMass;
+  pure.density=pure.pressure*fuel.molarMass/(8314.46261815324*pure.temperature);
+  pure.diffusivity=fuel.vaporDiffusivity;
+  const auto initial=Make(fuel,100e-6,fuel.boilingTemperature);
+  const double power=4*pi*100e-6*pure.conductivity*(pure.temperature-fuel.boilingTemperature);
+  const double lifetime=initial.mass*425000.0/power; // Built-in normal-boiling latent anchor.
+  Check(AdvanceParcel(fuel,initial,pure,lifetime*0.25,step,error),"pure-propane quarter-life step succeeds");
+  if(!Near(step.parcel.mass,0.75*initial.mass,1e-12)) {
+   std::cerr.precision(17);
+   const double initialT=fuel.TemperatureFromEnthalpy(initial.specificEnthalpy,fraction);
+   std::cerr<<"pure propane: T="<<initialT<<" Tsat="<<fuel.boilingTemperature
+    <<" psat="<<fuel.SaturationPressure(initialT)<<" p="<<pure.pressure
+    <<" final mass="<<step.parcel.mass<<" expected="<<0.75*initial.mass<<'\n';
+  }
+  Check(Near(step.parcel.mass,0.75*initial.mass,1e-12),"pure-propane conduction consumes exactly one-quarter mass");
+  Check(AdvanceParcel(fuel,initial,pure,lifetime*2,step,error),"pure-propane burnout step succeeds");
+  if(!(step.parcel.mass==0&&Near(step.aliveTime,lifetime,1e-12)))
+   std::cerr<<"pure propane: alive="<<step.aliveTime<<" expected="<<lifetime<<'\n';
+  Check(step.parcel.mass==0&&Near(step.aliveTime,lifetime,1e-12),"pure-propane burnout matches conduction lifetime");
+ }
  std::cout<<"ParcelKernelTest: "<<pass<<" passed, "<<fail<<" failed\n";return fail?1:0;
 }
