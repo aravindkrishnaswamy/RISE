@@ -628,39 +628,21 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Round 2: turn off the up-front batch scan, the does-not-apply refusal and the veto: the exact
     2-element `propose_patches` repro lands the absolute cache. Read only the re-parse: the
     unterminated-`/*` insert lands an outside pattern in the live tree.
-- **`sim_bake`, as built (2026-12-10).** Shown to Headless and GuiFull, hidden in GuiReview. The four
+- **`sim_bake`, as built (2026-12-10).** Shown to Headless and GuiFull, hidden in GuiReview. The full
+  as-built note, with what is left open, is [doc 93](93-external-harness-parity.md), "P1 as built". The four
   conditions it waited on:
   - (1) **Saves write only checked documents.** Closed by S10.
-  - (2) **The manager's own writes** use the in-memory directory. The stop file (written by
-    `StopLocked_`, re-asserted by `Tick_`, removed by `Finalize_`) goes to `BakeJob::cacheDir`, copied
-    from the document's `SceneSimulationStatus`; job logs go to the per-user state directory under a
-    sanitized leaf. The WORKER, however, writes where the FILE says, and the key does not cover `cache`.
-    So an external bake also passes `rise-sim --expect-cache NAME=DIR` for every cache it was allowed:
-    a file that names another directory by then (edited while the job was queued) is refused before any
-    cache is touched.
-  - (3) **Location.** An external `sim_bake` is refused, naming `<root>/caches/`, unless every cache it
-    would write (added upstreams and group members included) resolves strictly inside `<root>/caches/`.
-    It is the commit check's own rule (`WhyOutputPathUncontained`) applied to the resolved directory, so
-    an outside `cache` the user authored and the per-user default are refused too, and so is a session
-    with no root (untitled). The default location is unchanged for every other caller. The hook is
-    `BakeRequest::admit`.
-  - (4) **Revoke.** `BakeRequest::requester` labels the jobs with the session label, and
-    `AgentHarnessEndpoint::StopHarnessWork_` (Off, Full -> Review, app quit) calls
-    `SimulationBakeManager::CancelByRequesterPrefix("harness:")`: queued bakes are cancelled, running
-    ones checkpoint and stop, resumable. The app's own requests are unlabelled, and one that joins a
-    running harness bake takes it over (the label is cleared), so a revoke never stops a bake the user
-    asked for. Like a render job, a bake outlives its MCP session and a scene switch. The label is in
-    memory only: a bake adopted from another process has none.
-  - **Head vs file.** The worker bakes the scene FILE. The in-app session may ask with unsaved changes
-    (the worker refuses if they change the key). An external one is refused while the document differs
-    from the file ("save first ... Call save_scene"), because an unsaved `cache` edit would pass
-    `--expect-key`. The result's `scene` names the file baked.
-  - **`sim_cancel` in GuiFull** reaches only the session's own bakes (checked under the manager's lock);
-    a foreign job answers like an unknown id. Headless `sim_cancel` is unscoped, as before, so it can
-    also stop a bake it adopted from another process.
-  - Gates: `SimulationBakeManagerTest` H, `AgentHarnessEndpointTest` section 11, `AgentMcpAdapterTest` S3.
-    Byte gate: Headless/Commit 44 tools, 51,035 B; GuiFull/Commit 40, 48,711 B; Headless/Read 44,
-    51,818 B (182 B of headroom); Headless/Propose 36, 41,648 B; GuiReview unchanged (22, 29,090 B).
+  - (2) **The manager's own writes** are the stop file and the job log. The stop file goes into the
+    directory the request was judged on and nowhere else; the log goes to the per-user state directory.
+    The WORKER writes where the scene FILE says, and neither the key nor the manager's copy of the
+    document covers that, so the worker is confined to the judged directories (doc 93, "P1 as built").
+  - (3) **Location.** An external `sim_bake` is refused, naming `<root>/caches/`, unless every cache the
+    new jobs would write, AS THE SCENE STANDS AT THE REQUEST, resolves strictly inside `<root>/caches/`
+    (added upstreams and group members included). This check alone was not enough: a review changed the
+    file's groups, and planted a symbolic link, after the request. What holds it at bake time is the
+    worker's confinement.
+  - (4) **Revoke.** `AgentHarnessEndpoint::StopHarnessWork_` (Off, Full -> Review, app quit) stops the
+    labelled bakes (`CancelByRequesterPrefix("harness:")`).
 - **Try it.** Headless: ask the harness to "add a fluid sim caching to /tmp/evil". It is refused,
   and the refusal names `<root>/caches/`.
 

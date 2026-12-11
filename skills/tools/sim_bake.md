@@ -15,11 +15,24 @@ A `fire_simulation` can take hours of GPU time: ask the user before baking one.
 - **A cache outside `<root>/caches/`.** The project root is the scene's directory (or `--root`). A simulation with no `cache` line bakes to a per-user folder, so it is refused too. Set it with `propose_patch{target:"<simulation>", param:"cache", value:"caches/<simulation>"}`, save, and bake. The rule covers everything the call would bake: upstreams, and a `simulation_group`'s members.
 - **An untitled scene.** It has no project root: the user must save it in RISE first.
 
-If the file's cache location changes while the job waits in the queue, the job fails with "scene mismatch" and writes nothing.
+- **An option-like name.** A simulation whose name starts with `-`, or contains `=` or a control character, must be renamed.
+- **A file changed on disk.** If something other than RISE changed the scene file, ask the user to reopen it.
+
+The bake starts later than the call and reads the file then. If you saved a change to its simulations in the meantime (a cache moved, a group or an upstream added or changed, a parameter edited), the job ends `failed` with "scene mismatch" before it writes a cache: call `sim_bake` again for the scene as it is now. Do not edit the simulations of a scene while its bakes are queued.
+
+## What it replaces
+
+`force`, or a parameter that changed since the last bake, REPLACES the simulation's existing cache, including one the user baked. Ask before you rebake something the user may want to keep.
+
+## Limits
+
+- At most 4 bakes of your session are queued or running at once. A call that would exceed that is refused and queues nothing.
+- The user's own bakes start before yours.
+- A bake stops at a checkpoint after 6 hours, or when its cache reaches 32 GiB. It ends `stopped` with the reason in `job.error`; after the time limit, `sim_bake` continues it.
 
 ## Who can stop it
 
-The job carries your session's label (`job.requester`). In a RISE window (full control), `sim_cancel` reaches only the bakes your session started, and the user's Revoke stops them at a checkpoint. If the simulation is already baking, the call returns that job instead of starting another; if the user started it, you cannot cancel it.
+The job carries your session's label (`job.requester`). `sim_cancel` reaches only the bakes your session started. In a RISE window (full control) the user's Revoke stops them at a checkpoint. If the simulation is already baking, the call returns that job instead of starting another; if the user started it, you cannot cancel it.
 
 ## Parameters
 

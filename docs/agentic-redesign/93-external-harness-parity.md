@@ -69,12 +69,84 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 
 | Slice | Content | State |
 |---|---|---|
-| P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | in implementation |
+| P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | implemented, one review fix round done; see "P1 as built" |
 | P2 | Completion hand-off for the five clean-room verbs | in implementation |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P4 | Opt-in staged build | planned |
 | P5 | Live simulation under Full control | planned |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, guide update | planned |
+
+### P1 as built
+
+`sim_bake` and `sim_cancel` are listed and routable for Headless and GuiFull, never for GuiReview.
+`SimulationBakeManager`, the `rise-sim` worker (`SimulationWorker`, `SceneSimulationWorker`,
+`SimulationCache`), `AgentSimulation`, `AgentHarnessEndpoint`. The in-app agent's behaviour is unchanged.
+
+**What is refused at the request.** No project root (untitled); a document that differs from its file
+(always compared byte for byte; "changed on disk" when the file is not the one RISE loaded or saved); a
+cache of any new job that does not resolve strictly inside `<root>/caches/`; a simulation name that
+starts with `-` or contains `=` or a control character; more than four active bakes for the requester.
+A refusal queues nothing.
+
+**What the worker enforces (fail closed).** A bake runs later than its request and from the scene FILE,
+which the same harness can save again, so the request's judgement is not enough. The manager hands the
+worker the complete set it was judged on: `--expect-cache NAME=DIR` for every simulation the run writes
+(a group's members and the group's own directory included), DIR being the canonical path resolved at the
+request, and `--expect-upstream NAME=UP`. The worker then
+- refuses ("scene mismatch") when a simulation is gone, its cache resolves to anything but the literal,
+  its upstream set differs, or the run it belongs to writes another set of simulations (a group that
+  appeared, gained or lost a member); `--expect-key` is checked on the coupled path as well;
+- confines itself (`CacheWriteConfinement`): `CacheWriter`, `ReplaceFileDurably`, `RemoveSidecarFile`,
+  `DurableSidecarWriter` and the directory creation behind `CheckCacheLocation` refuse any directory that
+  is not on the list. The judgement is made on the OPEN directory's path as the kernel reports it, not on
+  the path's spelling, and the write goes through that descriptor, so a symbolic link planted before or
+  after the check does not redirect it. Clearing a side output happens with the checked directory as the
+  working directory, for the same reason;
+- reads scene names only after a `--` terminator.
+
+`RenderJobManager` was checked for the same argv problem and has none: its worker gets two fixed
+arguments and a path built from a random job id.
+
+**Who can stop what.** Jobs carry the session's label. An external `sim_cancel` (Headless too) reaches
+only that session's jobs, checked under the manager's lock; any other id answers as unknown, and
+`sim_status` / `sim_wait` answer another scene's jobs the same way. A revoke (Off, Full -> Review) stops
+every `harness:` bake: queued ones are cancelled, running ones checkpoint and stop, and a worker that has
+not stopped after 30 s is killed with its process group (pid and start stamp verified). The label is also
+in the worker's status record, so a bake adopted after a crash, or by another process, is still stopped by
+a revoke. That recorded label is untrusted: it never lets a session cancel anything. If the user asks for
+a bake a harness is running, it becomes the user's and its label is cleared.
+
+**Limits on harness bakes** (constants in `SimulationBakeManager.h`): 4 active per requester
+(`kLabelledBakesPerRequester`); the user's bakes start first in the CPU and GPU queues; 6 h of wall clock
+(`kLabelledBakeWallSeconds`) and 32 GiB per bake (`kLabelledBakeDiskBytes`), enforced by the worker, which
+stops at a checkpoint, resumable, and says which limit it was. The user's own bakes have none of these.
+
+**Activity.** An accepted `sim_bake` and a successful `sim_cancel` are entries in the window's Harness
+activity list, without an undo label. No Swift change was needed.
+
+**Also fixed:** a SIGINT during the start of a coupled bake was ignored; a stop file left behind by an
+earlier run ended the next group bake with no frames (one written since the worker started still counts).
+
+**What is left open, plainly.**
+- The fire solver writes its side output (`<cache>/legacy/...`) itself, by path, for the whole run. The
+  directories are checked before and after every step and about once a second, and a failed check ends
+  the bake. Replacing a directory by a link between two checks can still redirect those files until the
+  next one. It takes a process with write access to the project's directories; no RISE verb can do it.
+- Quitting the app is weaker than Revoke: it asks every harness bake to stop, but nothing is left running
+  to kill one that does not. After a crash or a force quit harness bakes keep running, within their
+  limits, until a RISE window opens the scene and Revoke is used.
+- The four-bake limit is per session label. A client that reconnects has a new label, and its older bakes
+  no longer count.
+- The disk limit is per bake and is measured about every 5 s, so a bake can overshoot it.
+- A bake the user took over keeps the limits its worker was started with: it may stop after 6 h and need
+  to be started again.
+- `force`, or a changed parameter, REPLACES the cache the scene names, and that may be a bake the user
+  made, as long as it lies inside `<root>/caches/`.
+- If RISE dies after a takeover, the worker's record still has the harness label, so a later revoke may
+  stop that bake (at a checkpoint).
+
+**Gates.** `SimulationBakeManagerTest` H, C, X, K, M, W; `AgentHarnessEndpointTest` section 11;
+`AgentMcpAdapterTest` S3. `tools/list` (gate 62,000 B): BYTES
 
 ### P3 as built
 
