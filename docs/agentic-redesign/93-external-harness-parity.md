@@ -71,7 +71,60 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 |---|---|---|
 | P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | in implementation |
 | P2 | Completion hand-off for the five clean-room verbs | in implementation |
-| P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | in implementation |
+| P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | built, pending review ([as built](#p3-as-built)) |
 | P4 | Opt-in staged build | planned |
 | P5 | Live simulation under Full control | planned |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, guide update | planned |
+
+### P3 as built
+
+- **Read jail** (`ProjectRootJail::ReadFileBytes`). The write half's component walk, then one
+  `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)`. Every check is an `fstat` of that descriptor: a
+  regular file, one hard link, the root's volume, at most 16 MiB. The bytes come from the same
+  descriptor, and a file that grows while it is read is refused. An absolute path must spell the
+  canonical root as its prefix. Any other absolute path is refused without touching the disk, in
+  one wording, so it cannot be used to ask whether a file exists. `/tmp/...` for a root that
+  resolves to `/private/tmp/...` is therefore refused; the message names the root and asks for a
+  relative path. A hard-linked file is refused as on the write side; this goes beyond decision 3.
+- **Image load** (`AgentSession::LoadProjectImage_`), shared by both verbs.
+  - PNG or JPEG is decided by the leading bytes.
+  - The dimensions come from the header before any pixel is decoded: PNG from IHDR, JPEG through
+    `stbi_info_from_memory`, the parser the decoder itself starts with. Each edge must be at
+    least 16 px and the image at most 4096 x 4096 pixels.
+  - Only IHDR, PLTE, tRNS, IDAT and IEND are handed to libpng, which would otherwise inflate up
+    to 1000 compressed text or profile chunks of 8 MB each. A JPEG may have at most 256 scans.
+  - The decode is the in-app `DecodeGeneratedImageToRgb8_`. EXIF rotation, colour profiles and
+    alpha are ignored. Only a re-encoded RGB copy is kept.
+- **`set_reference_image{name, path | remove:true}`.** Names are 1 to 64 of `[A-Za-z0-9._-]`. At
+  most 8 references, each reduced to a 256 px long edge. That is the agent-surface preview cap:
+  `compare_to_reference` renders at the reference's size, which the caller now chooses. Count and
+  edge together bound the stored bytes, so there is no separate byte total. A failed replacement
+  keeps the earlier picture. Refusals are `ok:false` with a `reason` category.
+- **Classification.** Both verbs are read-safe: they change per-session state only (the
+  `set_render_anchor` test, doc 92 F15), so they also work under `--read-only` and are not metered
+  by the HTTP mutation limiter. `readOnlyHint` is false for both.
+- **Visibility.** The two image verbs and `compare_to_reference` are listed statically for Headless
+  (every autonomy) and GuiFull. With no reference registered, `compare_to_reference` answers with
+  an error naming `set_reference_image`. `tools/list_changed` exists only in the `rise mcp` proxy,
+  for attaching to a window or a change of access, and was not extended.
+- **GuiReview sees none of the three.** In the app under Propose the dispatcher allows
+  `imagine_scene` and `compare_to_reference`, but their pictures come from the provider or the
+  host. Nothing on that surface reads a file the agent names, and the user who granted Review was
+  asked about edits, not files. `compare_to_reference` still appears there if a host registers a
+  reference, as before; none does.
+- **`imagine_scene` by file.** An armed session always takes `ImagineSceneFromFile`, even if an
+  image generator is installed, so no external call reaches a provider. Storage is
+  `StoreSceneTarget_`, split out of `ImagineScene` and used by both. The result carries no
+  `provider` or `model`. The in-app path keeps its messages, spend cap and schema; `imagePath` is
+  added to the external classes' schema only (`kExternalOnlyProps`), and an in-app call that sends
+  it is ignored as any unknown parameter is.
+- **Lifetime.** References and target are members of the client's `AgentSession`. Session close,
+  Revoke, any access change and a Save-As re-root destroy that session. `new_scene` starts a fresh
+  one with neither, and says so when something was dropped.
+- **`tools/list`** (gate 62,000): Headless/Commit 46 tools, 54,086 bytes; GuiFull/Commit 41 tools,
+  50,992; Headless/Read 46, 54,840; Headless/Propose 38, 44,669; GuiReview/Propose unchanged at 22
+  tools, 29,090 (gate 30,000).
+- **Gates.** `ProjectRootJailTest` (the read half, with a swap race that catches a
+  check-then-reopen), `AgentMcpAdapterTest` (`TestP3ImageFiles`), `AgentHarnessEndpointTest` §11.
+- **Residual.** Scene text can still name any file for a texture painter to read (doc 92 §3.4
+  "Chunk-embedded read paths stay unjailed"). P3 jails the new verbs, not that older path.

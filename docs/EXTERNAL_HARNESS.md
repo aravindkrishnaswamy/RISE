@@ -125,6 +125,7 @@ Posture per class (doc 92 section 3.2, as built):
 | `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
 | `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
 | `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
+| `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
 | `sim_cancel` / `sim_live_start` / `sim_live_stop` / `sim_seek` | shown | shown | hidden |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
@@ -260,6 +261,29 @@ slugs. Smaller skills come back whole.
   ask for approval.
 - Harness caveat: a harness that auto-attaches every resource would defeat the compact
   `tools/list`. The smoke matrix checks this. Resource support varies by harness (**verify**).
+
+### Reference and target images
+
+A harness can give RISE two kinds of picture, both as PNG or JPEG files under the project root
+(doc 93 P3). RISE never generates an image for a harness and never uses your provider key for one.
+
+- **A reference to match.** `set_reference_image{name, path}`, then
+  `compare_to_reference{reference: name}` returns the RMSE, per-channel and 3x3 grid differences,
+  and a [render | reference | difference] picture. Up to 8 references; the same name replaces,
+  `remove:true` drops one. A reference is kept at a long edge of at most 256 px, and the comparison
+  renders at that size.
+- **A target to aim at.** `imagine_scene{description, imagePath}` holds a picture the harness made
+  with its own image tool. Every later full-frame production render that returns an image shows
+  the target above the render. There is no score. Without `imagePath` the verb explains the steps.
+
+Limits: 16 MiB and 4096x4096 pixels per file; the type is decided by content. The path is relative
+to the project root (an absolute one must lie under it), with no `..`, no `~`, no symbolic link
+below the root and no extra hard links. An untitled scene has no root, so save it first. EXIF
+rotation, colour profiles and transparency are ignored. A refusal is `ok:false` with a `reason`
+category and never quotes the file. Both kinds belong to the session: they are dropped when the
+client disconnects, on Revoke or any access change, when the window's scene is saved as another
+file, and by `new_scene`. Neither touches the document or the undo stack, so both also work with
+`--read-only`.
 
 ### Measuring a harness
 
