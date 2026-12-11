@@ -42,6 +42,11 @@
 #include "../src/Library/Simulation/Fire/FireStepRunner.h"
 #include "../src/Library/Simulation/SimulationParameterSchema.h"
 #include "../tools/FireRunConfigEnvironment.h"
+#include "../src/Library/RISE_API.h"
+#include "../src/Library/Job.h"
+#include "../src/Library/Interfaces/IRasterImageReader.h"
+#include "../src/Library/Rendering/FileEncoderObserver.h"
+#include "../src/Library/Utilities/MemoryBuffer.h"
 #include "TestChildProcess.h"
 #include "TestTempDir.h"
 
@@ -943,6 +948,266 @@ bool CheckFrame(const Implementation::FireSequenceManifest& original, const Impl
 }
 #endif
 
+// Child entry (Phase 0 gate "native grid.v1 fire_medium render"): renders a baked native
+// cache through a scene -- `fire_medium source <sim>.volume` -- with Job::Rasterize, a small
+// spectral rasterizer and a linear 32-bit EXR primary.  <sim> is the producer chunk
+// (`fire_simulation` with the bake's parameters, mode "producer") or `simulation_cache`
+// (mode "cache", for a tier-4 bake the scene schema's 6..10 tier range cannot state); either
+// names the cache with `cache`.  The cache is first copied WITHOUT its legacy/ run
+// directory, so the medium can only read the native frames (CacheSnapshot grid.v1
+// payloads), even in a build that links OpenVDB.  Prints the fidelity fields, the pixel
+// statistics and RENDER_OK.
+// Renders one scene with Job::Rasterize; verifies the primary EXR's provenance and decodes
+// its linear RGB.  Prints the fidelity fields; returns false (with `why`) on any failure.
+bool RenderScene(const fs::path& stage, const std::string& name, const std::string& text, std::vector<double>& rgb,
+	std::string& artifactFidelity, std::string& renderFidelity, std::string& why)
+{
+	const fs::path scenePath = stage/(name + ".RISEscene");
+	WriteText(scenePath, text);
+	IJobPriv* job = nullptr;
+	if (!RISE_CreateJobPriv(&job) || !job || !job->LoadAsciiSceneViaCst(scenePath.string().c_str())) {
+		if (job) job->release();
+		why = "SCENE_FAILED"; return false; }
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool rendered = job->Rasterize();
+	job->release();
+	std::cout << name << " render_s " << std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() << "\n";
+	if (!rendered) { why = "RASTERIZE_FAILED"; return false; }
+	// The primary and its provenance sidecar (the encoder may publish just after Rasterize returns).
+	Bytes exr, sidecar;
+	std::string error;
+	bool verified = false;
+	for (int attempt = 0; attempt < 3000 && !verified; ++attempt) {
+		exr = ReadAll(stage/(name + ".exr"));
+		sidecar = ReadAll(stage/(name + ".exr.provenance.cbor"));
+		verified = !exr.empty() && !sidecar.empty() && Implementation::VerifyFireProvenanceEXR(exr, sidecar, error);
+		if (!verified) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (!verified) { why = "PROVENANCE_FAILED " + error; return false; }
+	V envelope;
+	const V* payload = nullptr;
+	const V* artifact = nullptr;
+	const V* render = nullptr;
+	if (!RISECBOR64::DecodeCanonical(sidecar, envelope, &error) || !(payload = envelope.Find("payload")) ||
+		!(artifact = payload->Find("artifact_fidelity")) || !(render = payload->Find("render_fidelity_status")) ||
+		artifact->GetType() != V::Text || render->GetType() != V::Text) { why = "SIDECAR_FIELDS_MISSING"; return false; }
+	artifactFidelity = artifact->GetText();
+	renderFidelity = render->GetText();
+	Implementation::MemoryBuffer* buffer = new Implementation::MemoryBuffer(reinterpret_cast<char*>(exr.data()),
+		static_cast<unsigned int>(exr.size()), false);
+	IRasterImageReader* reader = nullptr;
+	unsigned int width = 0, height = 0;
+	if (!RISE_API_CreateEXRReader(&reader, *buffer, eColorSpace_Rec709RGB_Linear) || !reader || !reader->BeginRead(width, height)) {
+		if (reader) reader->release();
+		buffer->release();
+		why = "EXR_DECODE_FAILED"; return false; }
+	rgb.clear();
+	for (unsigned int y = 0; y < height; ++y) for (unsigned int x = 0; x < width; ++x) {
+		RISEColor pixel;
+		reader->ReadColor(pixel, x, y);
+		rgb.push_back(pixel.base.r); rgb.push_back(pixel.base.g); rgb.push_back(pixel.base.b);
+	}
+	reader->EndRead();
+	reader->release();
+	buffer->release();
+	return true;
+}
+
+// Child entry (Phase 0 gate "native grid.v1 fire_medium render"): renders a baked native
+// cache through a scene -- `fire_medium source <sim>.volume` -- with Job::Rasterize, a small
+// spectral rasterizer and a linear 32-bit EXR primary.  <sim> is the producer chunk
+// (`fire_simulation` with the bake's parameters, mode "producer") or `simulation_cache`
+// (mode "cache", for a tier-4 bake the scene schema's 6..10 tier range cannot state); either
+// names the cache with `cache`.  The cache is first copied WITHOUT its legacy/ run
+// directory, so the medium can only read the native frames (CacheSnapshot grid.v1
+// payloads), even in a build that links OpenVDB.  Prints the fidelity fields, the pixel
+// statistics and RENDER_OK.
+int RenderNativeChild(const char* cacheArgument, const char* stageArgument, const char* backend, const char* mode)
+{
+	const fs::path cache = cacheArgument, stage = stageArgument;
+	std::error_code ec;
+	fs::remove_all(stage, ec);
+	fs::create_directories(stage/"native", ec);
+	for (const auto& entry : fs::directory_iterator(cache, ec)) {
+		if (entry.path().filename() == "legacy") continue;
+		fs::copy(entry.path(), stage/"native"/entry.path().filename(), fs::copy_options::recursive, ec);
+		if (ec) { std::cout << "COPY_FAILED " << ec.message() << "\n"; return 2; }
+	}
+	if (fs::exists(stage/"native"/"legacy")) { std::cout << "LEGACY_COPIED\n"; return 2; }
+	// The grid's horizontal centre (the scalar channels start at the origin); the camera
+	// frames the burner and the first 0.4 m of flame above it.
+	Implementation::FireSequenceManifest manifest;
+	std::string error;
+	if (!manifest.LoadPlaybackFile((stage/"native"/"manifest.cbor").string(), error) || manifest.Channels().empty()) {
+		std::cout << "MANIFEST_FAILED " << error << "\n"; return 3; }
+	const auto& channel = manifest.Channels().front();
+	const double w = channel.voxelSizeMeters[0];
+	const double cx = 0.5*double(channel.dimensions[0])*w, cy = 0.5*double(channel.dimensions[1])*w, cz = 0.2;
+	auto sceneText = [&](const std::string& output, const std::string& binding) {
+		std::ostringstream scene;
+		scene << "RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode preview\n}\n\n"
+			<< "standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+			<< "pathtracing_spectral_rasterizer\n{\nsamples 4\nnmbegin 380\nnmend 780\nnum_wavelengths 8\n"
+			<< "spectral_samples 1\nhwss false\npixel_filter box\noidn_denoise false\n}\n\n"
+			<< "file_rasterizeroutput\n{\npattern " << output << "\ntype EXR\nbpp 32\ncolor_space Rec709RGB_Linear\n"
+			<< "exposure 0\ndisplay_transform none\nexr_compression piz\n}\n\n"
+			<< "film\n{\nwidth 24\nheight 24\n}\n\n"
+			<< "pinhole_camera\n{\nname camera\nlocation " << cx << ' ' << cy - 1.2 << ' ' << cz
+			<< "\nlookat " << cx << ' ' << cy << ' ' << cz << "\nup 0 0 1\nfov 30\n}\n\n"
+			<< binding
+			<< "channel_carbon carbon\nchannel_temperature temperature\nchannel_reaction reaction\nchannel_chem_ch chem_CH\n"
+			<< "channel_chem_c2 chem_C2\nchannel_chem_co2 chem_CO2\nchannel_velocity velocity\n}\n\nglobal_medium\n{\nmedium flame\n}\n";
+		return scene.str();
+	};
+	const std::string producer = std::strcmp(mode, "producer") == 0 ?
+		"fire_simulation\n{\nname native_fire\ncache " + (stage/"native").string() +
+			"\ntier 6\nframe_origin_s 0.0625\nend_time_s 0.13\n" + (std::strcmp(backend, "cpu") == 0 ? "backend cpu\n" : "") + "}\n\n" :
+		"simulation_cache\n{\nname native_fire\ncache " + (stage/"native").string() + "\n}\n\n";
+	std::vector<double> rgb;
+	std::string artifact, render, why;
+	if (!RenderScene(stage, "native_primary", sceneText("native_primary",
+			producer + "fire_medium\n{\nname flame\nfidelity_mode preview\nsource native_fire.volume\n"), rgb, artifact, render, why)) {
+		std::cout << why << "\n"; return 5; }
+	std::cout << "ARTIFACT_FIDELITY " << artifact << "\nRENDER_FIDELITY " << render << "\n";
+	std::size_t finite = 0, lit = 0;
+	double maximum = 0.0, sum = 0.0;
+	for (std::size_t p = 0; p + 2 < rgb.size(); p += 3) {
+		if (std::isfinite(rgb[p]) && std::isfinite(rgb[p+1]) && std::isfinite(rgb[p+2])) {
+			++finite;
+			const double m = std::max({rgb[p], rgb[p+1], rgb[p+2]});
+			if (m > 0.0) ++lit;
+			maximum = std::max(maximum, m);
+			sum += rgb[p] + rgb[p+1] + rgb[p+2];
+		}
+	}
+	std::cout << "PIXELS " << rgb.size()/3 << " FINITE " << finite << " LIT " << lit << " MAX " << maximum << " SUM " << sum << "\n";
+	if (finite != rgb.size()/3) return 8;
+	std::cout << "RENDER_OK\n";
+	return 0;
+}
+
+// Child entry: Job::SetFireSequencePreflightPolicy at fire_medium bind.  The two-frame
+// native cache is copied twice (without legacy/): intact, and with frame 1's payload
+// corrupted (one byte flipped).  Binding `fire_medium source <sim>.volume` (simulation_cache)
+// with AllFrames verifies every payload at bind: the corrupt copy is refused, the intact one
+// binds.  OnDemand (the default) binds the corrupt copy -- frame 0 is sound -- and the
+// corruption surfaces only when frame 1 is loaded.
+int PreflightChild(const char* cacheArgument, const char* stageArgument)
+{
+	const fs::path cache = cacheArgument, stage = stageArgument;
+	std::error_code ec;
+	fs::remove_all(stage, ec);
+	for (const char* copy : {"intact", "corrupt"}) {
+		fs::create_directories(stage/copy, ec);
+		for (const auto& entry : fs::directory_iterator(cache, ec))
+			if (entry.path().filename() != "legacy")
+				fs::copy(entry.path(), stage/copy/entry.path().filename(), fs::copy_options::recursive, ec);
+	}
+	CacheSnapshot snap;
+	std::string error;
+	if (ec || !CacheSnapshot::Open(stage/"corrupt", budget, snap, error) || snap.Entries().size() != 2) {
+		std::cout << "SETUP_FAILED " << ec.message() << error << "\n"; return 2; }
+	const fs::path frame1 = stage/"corrupt"/(snap.Entries()[1].digest + ".frame");
+	Bytes bytes = ReadAll(frame1);
+	if (bytes.size() < 64) { std::cout << "NO_FRAME1 " << frame1.string() << "\n"; return 2; }
+	bytes[bytes.size()/2] ^= 0x5a;
+	{ std::ofstream out(frame1, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())); }
+	auto bind = [&](const char* copy, Job::FireSequencePreflightPolicy policy) {
+		std::ostringstream scene;
+		scene << "RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode preview\n}\n\n"
+			<< "simulation_cache\n{\nname cached_fire\ncache " << (stage/copy).string() << "\n}\n\n"
+			<< "fire_medium\n{\nname flame\nfidelity_mode preview\nsource cached_fire.volume\nchannel_carbon carbon\n"
+			<< "channel_temperature temperature\nchannel_reaction reaction\nchannel_chem_ch chem_CH\nchannel_chem_c2 chem_C2\n"
+			<< "channel_chem_co2 chem_CO2\nchannel_velocity velocity\n}\n";
+		const fs::path path = stage/(std::string(copy) + (policy == Job::FireSequencePreflightPolicy::AllFrames ? "_all" : "_demand") +
+			".RISEscene");
+		WriteText(path, scene.str());
+		Job* job = new Job();
+		job->SetFireSequencePreflightPolicy(policy);
+		const bool loaded = job->LoadAsciiSceneViaCst(path.string().c_str()) && job->GetFireSequencePreflightPolicy() == policy;
+		job->release();
+		return loaded;
+	};
+	// Each bind runs before its result is printed (the job logs to this stream too).
+	const bool allIntact = bind("intact", Job::FireSequencePreflightPolicy::AllFrames);
+	const bool allCorrupt = bind("corrupt", Job::FireSequencePreflightPolicy::AllFrames);
+	const bool demandCorrupt = bind("corrupt", Job::FireSequencePreflightPolicy::OnDemand);
+	std::cout << "\nALLFRAMES_INTACT " << allIntact << "\nALLFRAMES_CORRUPT " << allCorrupt << "\nONDEMAND_CORRUPT "
+		<< demandCorrupt << "\n";
+	Implementation::FireSequenceManifest manifest;
+	Implementation::FireSequencePreparedFrame frame;
+	const bool opened = manifest.LoadPlaybackFile((stage/"corrupt"/"manifest.cbor").string(), error);
+	std::cout << "CORRUPT_FRAME0_LOADS " << (opened && manifest.LoadFrame(0, frame, error)) << "\n";
+	std::cout << "CORRUPT_FRAME1_LOADS " << (opened && manifest.LoadFrame(1, frame, error)) << " " << error << "\n";
+	return 0;
+}
+
+struct NativeRender { int code = -1; std::string log; std::size_t pixels = 0, finite = 0, lit = 0; };
+NativeRender RenderNative(const fs::path& root, const fs::path& cache, const std::string& label, const char* mode)
+{
+	NativeRender r;
+	const auto stage = root/("native-render-" + label);
+	r.code = Run({"--render-native-child", cache.string(), stage.string(), bakeBackend.empty() ? "metal" : "cpu", mode},
+		{"RISE_MEDIA_PATH=" + stage.string() + "/"}, root/("native-render-" + label + ".log"));
+	r.log = ReadText(root/("native-render-" + label + ".log"));
+	const auto at = r.log.find("PIXELS ");
+	std::string word;
+	if (at != std::string::npos) { std::istringstream stats(r.log.substr(at + 7)); stats >> r.pixels >> word >> r.finite >> word >> r.lit; }
+	return r;
+}
+std::string RenderField(const std::string& log, const std::string& tag)
+{
+	const auto at = log.find(tag + " ");
+	return at == std::string::npos ? std::string() : log.substr(at + tag.size() + 1, log.find('\n', at) - at - tag.size() - 1);
+}
+
+// Phase 0 gate: a native version-6 cache renders through fire_medium.  The two-frame
+// tier-6 window above (0.0625, 0.125 s) is still pre-ignition (at most 580 K), so it checks
+// the producer binding, finiteness and fidelity; a tier-4 bake of one frame at 0.25 s, just
+// after ignition (about 1500 K), checks that the fire is visible.
+void CheckNativeRender(const fs::path& root, const fs::path& cache)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	const NativeRender cold = RenderNative(root, cache, "producer", "producer");
+	Check(cold.code == 0 && cold.log.find("RENDER_OK") != std::string::npos && cold.pixels == 576 &&
+		cold.finite == cold.pixels && RenderField(cold.log, "RENDER_FIDELITY") == "preview" &&
+		RenderField(cold.log, "ARTIFACT_FIDELITY") == "preview_primary",
+		"fire_simulation's native version-6 cache (no legacy VDBs) renders through fire_medium source <sim>.volume and "
+		"Job::Rasterize to a finite linear 32-bit EXR, preview, its sidecar verifying as preview_primary", cold.log);
+	// The preview preflight policy at bind (Job::SetFireSequencePreflightPolicy).
+	{
+		const int code = Run({"--preflight-child", cache.string(), (root/"preflight").string()}, {}, root/"preflight.log");
+		const std::string log = ReadText(root/"preflight.log");
+		Check(code == 0 && RenderField(log, "ALLFRAMES_INTACT") == "1" && RenderField(log, "ALLFRAMES_CORRUPT") == "0",
+			"with the AllFrames preflight policy a fire_medium bind verifies every frame: a corrupt frame 1 is refused, the "
+			"intact cache binds", log);
+		Check(code == 0 && RenderField(log, "ONDEMAND_CORRUPT") == "1" && RenderField(log, "CORRUPT_FRAME0_LOADS") == "1" &&
+			RenderField(log, "CORRUPT_FRAME1_LOADS").rfind("0 ", 0) == 0,
+			"with the default OnDemand policy the same corrupt cache binds and the corruption is refused when frame 1 loads",
+			log);
+	}
+	const auto parameters = root/"render.json", hot = root/"render-cache";
+	WriteText(parameters, "{\"tier\": 4, \"frame_origin_s\": 0.25, \"end_time_s\": 0.25" + bakeBackend + "}");
+	const int baked = Bake(parameters, hot, root/"render-bake.log", {"--checkpoint-seconds", "0"});
+	Check(baked == WorkerFinished, "rise-sim bakes one tier-4 frame just after ignition", ReadText(root/"render-bake.log"));
+	if (baked != WorkerFinished) return;
+	const NativeRender r = RenderNative(root, hot, "cache", "cache");
+	const std::string& log = r.log;
+	const int code = r.code;
+	auto field = [&log](const std::string& tag) { return RenderField(log, tag); };
+	const std::size_t lit = r.lit, pixels = r.pixels, finite = r.finite;
+	Check(code == 0 && log.find("RENDER_OK") != std::string::npos && pixels == 576 && finite == pixels,
+		"a scene binding fire_medium source <sim>.volume to a native version-6 cache (simulation_cache, no legacy VDBs) "
+		"renders through Job::Rasterize to a linear 32-bit EXR whose every pixel is finite", log);
+	// The burner region: at least one pixel in twenty above the black background (about half are, measured).
+	Check(code == 0 && lit*20 > pixels && pixels > 0,
+		"the native fire render is not black: the fire region is lit above the background", log);
+	Check(code == 0 && field("RENDER_FIDELITY") == "preview" && field("ARTIFACT_FIDELITY") == "preview_primary",
+		"the native fire render's fidelity status is preview and its provenance sidecar verifies as preview_primary", log);
+	std::cout << "native render check: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()
+		<< " s\n";
+}
+
 // The bake's native cache against its own legacy export.
 void CheckBake(const fs::path& root, const fs::path& cache)
 {
@@ -1130,6 +1395,7 @@ void BakeAndResume(const fs::path& root, bool extended)
 	std::cout << "uninterrupted bake: " << bakeS << " s\n";
 	if (baked != WorkerFinished) return;
 	CheckBake(root, reference);
+	CheckNativeRender(root, reference);
 
 	// Stop after the first frame, resume and stop between frames, resume to the end.
 	const auto resumed = root/"resumed";
@@ -1223,6 +1489,8 @@ int main(int argc, char** argv)
 	if (argc == 3 && std::strcmp(argv[1], "--configure-child") == 0) return ConfigureChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--start-mismatch-child") == 0) return StartMismatchChild(argv[2], argv[3]);
 	if (argc == 3 && std::strcmp(argv[1], "--two-solvers-child") == 0) return TwoSolversChild(argv[2]);
+	if (argc == 4 && std::strcmp(argv[1], "--preflight-child") == 0) return PreflightChild(argv[2], argv[3]);
+	if (argc == 6 && std::strcmp(argv[1], "--render-native-child") == 0) return RenderNativeChild(argv[2], argv[3], argv[4], argv[5]);
 	if (argc == 4 && std::strcmp(argv[1], "--schema-workers-child") == 0) return SchemaWorkersChild(argv[2], argv[3]);
 #if defined(RISE_ENABLE_OPENVDB)
 	if (argc == 3 && std::strcmp(argv[1], "--capstone-child") == 0) return CapstoneChild(argv[2]);
