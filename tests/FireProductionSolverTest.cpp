@@ -972,7 +972,7 @@ namespace
 int main( int argc, char** argv )
 {
 	using namespace RISE;
-	Phase0CPUUtilities();
+	if(argc!=2||std::strcmp(argv[1],"--fire-production-metal-capability")!=0)Phase0CPUUtilities();
 	if(argc==2&&std::strcmp(argv[1],"--phase0-cpu-utilities")==0){
 		std::cout<<"Phase0 CPU utilities: "<<failures<<" failed\n";
 		return failures?1:0;

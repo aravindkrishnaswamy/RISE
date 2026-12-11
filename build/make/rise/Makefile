@@ -542,9 +542,8 @@ $(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp
 # compile with the library flags like the library; the others follow the test-library flags.
 # FireSimulationSolverTest (and SSSNearUnityFresnelTest) are deliberately NOT here: their gates hold only
 # for fast-math code with FMA contraction (see TESTS_LINK_LTO).
-# FireProductionSolverTest is not here either: compiled strict it fails ("Metal applies one shared tuple limiter
-# to a cancellation-sensitive affine row"); it is not re-pinned.
-STRICT_FP_TESTS = SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
+# The shared limiter test compares the conditioned output effect under strict FP.
+STRICT_FP_TESTS = FireProductionSolverTest SubstanceRecordTest ParcelKernelTest ParcelDepositionTest ParcelSolverTest ParcelPortsTest SimulationGroupDoseTest SimulatedPointsMultiscaleTest SimulationCstHygieneTest SimulationAssetLifecycleTest FireOpticsPresetTest PremixedFlame1DTest PremixedBurner3DTest PremixedChemQuadratureTest \
 	PremixedStoveCrownTest HyLIoSGeometrySumTest HyLIoSParticleGeometrySuiteTest HyLIoSAdjointAndSourceSuiteTest \
 	HyperspectralOutputTest RadiometricPrimitivesTest FireProductionCalibrationTest FireSequenceTest \
 	FireCPUBackendTest FireCPUMetalAgreementTest FireCachePlaybackTest FireCaseTest FireFidelityProvenanceTest \
