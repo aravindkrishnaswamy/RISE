@@ -17,6 +17,7 @@ public:
  void ConfigureBinding(std::filesystem::path root, std::string simulation);
  const std::filesystem::path& BindingRoot() const { return bindingRoot_; }
  const std::string& SimulationName() const { return simulationName_; }
+ bool HasSamples() const;
  bool HasSource() const { return bool(source_); }
  const Simulation::GridCacheSource& Source() const { return *source_; }
  const Simulation::GridSourceOptions& Options() const { return options_; }
