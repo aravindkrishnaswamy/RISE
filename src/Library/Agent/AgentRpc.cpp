@@ -7023,12 +7023,12 @@ namespace RISE
 					    ( m == "sim_cancel" && simResult.get( "cancelled" ).asBool( false ) ) )
 						if( s->SimulationController() && s->IsHarnessLabelled() ) {
 							std::string what;
-							if( m == "sim_seek" ) {
+							if( live && m != "sim_seek" ) what = params.get( "simulation" ).asString();
+							else if( m == "sim_seek" ) {
 								char at[64];
 								std::snprintf( at, sizeof( at ), "to %.4g s", simResult.get( "time" ).asNumber() );
 								what = at;
 							}
-							else if( m == "sim_live_start" || m == "sim_live_stop" ) what = params.get( "simulation" ).asString();
 							else if( m == "sim_cancel" ) what = simResult.get( "job" ).get( "simulation" ).asString();
 							else {
 								const JsonValue& jobs = simResult.get( "jobs" );

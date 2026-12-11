@@ -19,6 +19,7 @@
 #include "../Simulation/SimulationTimeline.h"
 #include "../Simulation/SimulationTransform.h"
 #include "../Simulation/SimulationWorker.h"
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -311,6 +312,18 @@ std::unique_ptr<LiveSimulation> LiveSimulation::CreateForSimulation( const std::
 	return live;
 }
 
+LiveSimulation::LiveSimulation()
+{
+	static std::atomic<std::uint64_t> next( 1 );
+	m_id = next.fetch_add( 1 );
+}
+
+void LiveSimulation::SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit )
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	if( m_run && m_run->host ) m_run->host->SetStoreLimit( limit );
+}
+
 LiveSimulation::~LiveSimulation()
 {
 	std::unique_ptr<Run> run, pending;
@@ -505,6 +518,8 @@ LiveSimulationStatus LiveSimulation::GetStatus() const
 	std::lock_guard<std::mutex> lock( m_mutex );
 	status.solverId = m_solverId;
 	status.restarts = m_restarts;
+	status.id = m_id;
+	if( m_run && m_run->host ) status.storedBytes = m_run->host->StoredBytes();
 	if( m_transform && m_run && m_run->host ) {
 		const Simulation::InProcessHost& host = *m_run->host;
 		const Simulation::SolverPosition position = host.Position();

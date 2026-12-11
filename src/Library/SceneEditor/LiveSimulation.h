@@ -42,7 +42,7 @@
 
 namespace RISE
 {
-	namespace Simulation { class InProcessHost; }
+	namespace Simulation { class InProcessHost; struct StoreLimit; }
 	class IJobPriv;
 
 	namespace Implementation
@@ -61,7 +61,8 @@ namespace RISE
 			double			latestSceneTime = 0;	//!< its scene time (valid when latestFrame >= first)
 			double			firstSceneTime = 0, lastSceneTime = 0;	//!< the run's whole span
 			std::uint64_t	framesPublished = 0, framesTotal = 0;
-			std::uint64_t	restarts = 0;
+			std::uint64_t	restarts = 0, id = 0;	//!< LiveSimulation::Id
+			std::uint64_t	storedBytes = 0;		//!< what its frames take in memory
 			std::string		solverId, cacheKey, error;
 		};
 
@@ -132,6 +133,12 @@ namespace RISE
 			//! The scene simulation this run plays (empty for an API attach).
 			const std::string& SimulationName() const { return m_simulation; }
 			const std::string& Fingerprint() const { return m_fingerprint; }
+			//! Never reused: tells a run from one that replaced it under the same name.
+			std::uint64_t Id() const { return m_id; }
+			//! What setting the run up was estimated to take (ParameterSchema::estimateSetup).
+			struct Setup { double seconds = 0; std::uint64_t bytes = 0; bool interactive = true; } setup;
+			//! Doc 93 P5: what the run may keep in memory (before it plays; InProcessHost::SetStoreLimit).
+			void SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit );
 
 			const std::string& GeometryName() const { return m_name; }
 			SimulatedMeshGeometry& Geometry() const { return *m_geometry; }
@@ -174,7 +181,7 @@ namespace RISE
 		private:
 			struct Feed;
 			struct Run;
-			LiveSimulation() = default;
+			LiveSimulation();
 			static bool StartTransformRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
 				const std::filesystem::path* record, Run& run, std::string& error );
 			static bool StartRun( const std::string& solverId, const std::vector<unsigned char>& parameters,
@@ -189,7 +196,7 @@ namespace RISE
 			std::unique_ptr<Consumer>		m_previous;	//!< between AdoptConsumer and SettleConsumer (its reference is counted)
 			mutable std::mutex				m_mutex;	//!< guards the run pointers (swapped by restart)
 			std::unique_ptr<Run>			m_run, m_pending;
-			std::uint64_t					m_restarts = 0;
+			std::uint64_t					m_restarts = 0, m_id = 0;
 			// M4: the scene simulation, its captured scene inputs (shared by
 			// restarts; they outlive every solver configured with them) and
 			// the configuration fingerprint.

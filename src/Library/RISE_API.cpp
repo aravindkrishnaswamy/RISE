@@ -14188,6 +14188,20 @@ namespace RISE
 		} );
 	}
 
+	bool RISE_API_SceneEditController_GetSimulationNotice(
+		SceneEditController* p, unsigned int index,
+		char* noticeBuf, unsigned int noticeBufLen, bool* outPending )
+	{
+		if( !p ) return false;
+		return M3cGuard( nullptr, 0, [&]( std::string& error ) {
+			std::vector<Simulation::SceneSimulationStatus> statuses;
+			if( !p->GetSimulations( statuses, error ) || index >= statuses.size() ) return false;
+			M3cCopyText( p->LiveNotice( statuses[index].name ), noticeBuf, noticeBufLen );
+			M3cSet( outPending, statuses[index].pending );
+			return true;
+		} );
+	}
+
 	bool RISE_API_SceneEditController_GetSimulationEvidence(
 		SceneEditController* p, unsigned int index,
 		char* scopeBuf, unsigned int scopeBufLen, unsigned int* outEvidenceCases,

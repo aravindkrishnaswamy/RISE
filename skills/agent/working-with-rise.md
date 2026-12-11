@@ -127,7 +127,7 @@ round trips, never to skip the looks between groups.
   writes a copy. A headless session is in memory until you save.
 - A simulation (cloth, fire, liquid, rigid) must be baked and current before a
   render job: `save_scene`, `sim_bake`, `sim_wait`, then render. A bake writes
-  only under the project's `caches/`.
+  only under the project's `caches/`. `sim_live_start` plays a small one live.
 - A reference picture to match: `set_reference_image{name, path}` (a PNG or JPEG
   under the project root), then `compare_to_reference{reference:name}`. A target
   to aim at: make the picture with your own image tool and pass it to

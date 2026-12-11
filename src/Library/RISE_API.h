@@ -6283,6 +6283,14 @@ bool RISE_API_CreateFinalGatherShaderOp(
 	//! earn `predictive` ("" when it can, or the solver is not configured here);
 	//! `connectionsBuf`: a group's `connect` / `owned` lines and any
 	//! `port_source` lines as authored, joined by '\n' ("" when uncoupled).
+	//! Doc 93 P5: what a window must tell about simulation `index` beside its state.  `noticeBuf`: why its
+	//! live run stopped by itself (a harness's run reached its memory limit, an edit ended the run), "" when
+	//! it did not.  `outPending`: its key is not worked out yet, only for the moment -- ask again (the
+	//! error text of GetSimulationDetails says so).  False as for GetSimulation.
+	bool RISE_API_SceneEditController_GetSimulationNotice(
+		SceneEditController* p, unsigned int index,
+		char* noticeBuf, unsigned int noticeBufLen, bool* outPending );
+
 	bool RISE_API_SceneEditController_GetSimulationEvidence(
 		SceneEditController* p, unsigned int index,
 		char* scopeBuf, unsigned int scopeBufLen, unsigned int* outEvidenceCases,
