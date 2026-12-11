@@ -517,7 +517,25 @@ bool SimulatedPointsGeometry::AreaLightSupportsPoint(const Point3& point) const 
   }
   return true;
  });
- return supported;
+ if(supported)return true;
+ // This query receives an actual emitter hit. A long incoming ray can leave
+ // cancellation error larger than the local ulp band even after its authored
+ // backoff is restored. Attribute that hit to the nearest sphere boundary,
+ // considering cold spheres as well, then test the exact projected boundary.
+ // No tolerance is enlarged and an excluded particle cannot acquire support.
+ Scalar nearest=RISE_INFINITY;std::uint32_t primitive=std::numeric_limits<std::uint32_t>::max();
+ m_bvh->ForEachSignedDistanceCandidate(point,nearest,[&](std::uint32_t i) {
+  const Point3 c=CentreAt(i,f);const Vector3 offset(point.x-c.x,point.y-c.y,point.z-c.z);
+  const Scalar distance=std::abs(Vector3Ops::Magnitude(offset)-m_radius[i]);
+  if(distance<nearest || (distance==nearest && i<primitive)) {nearest=distance;primitive=i;}
+ });
+ if(primitive>=m_temperature.size() || m_temperature[primitive]<m_options.areaLightMinTemperatureK)return false;
+ const Point3 c=CentreAt(primitive,f);const Vector3 offset(point.x-c.x,point.y-c.y,point.z-c.z);
+ const Scalar length=Vector3Ops::Magnitude(offset);if(!(length>0))return false;
+ const Scalar scale=m_radius[primitive]/length;
+ AreaLightSample sample;sample.valid=true;sample.primitive=primitive;
+ sample.point=Point3(c.x+offset.x*scale,c.y+offset.y*scale,c.z+offset.z*scale);
+ return !AreaLightPointBuried(sample);
 }
 bool SimulatedPointsGeometry::AreaLightPointBuried(const AreaLightSample& sample) const {
  if(!sample.valid || !m_bvh)return true;

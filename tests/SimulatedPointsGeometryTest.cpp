@@ -892,6 +892,12 @@ void TestAreaLightTemperature(const fs::path& scratch) {
   Check(supported,"R2 hot sphere hit remains in NEE support at distance "+std::to_string(distance),
    Fmt("hit=%d point=(%.17g,%.17g,%.17g)",int(hit.geometric.bHit),hit.geometric.ptIntersection.x,hit.geometric.ptIntersection.y,hit.geometric.ptIntersection.z));
  }
+ {
+  RayIntersection cold(Ray(Point3(110.2469,0,1000),Vector3(0,0,-1)),nullRasterizerState);
+  supportObject->IntersectRay(cold,RISE_INFINITY,true,true,false);
+  Check(cold.geometric.bHit && !LightSampler::AreaLightSupportsPoint(*supportObject,
+   cold.geometric.ptIntersection,cold.geometric.ray.Dir()),"distant cold sphere hit remains outside NEE support");
+ }
  supportObject->release();
  Point3 p;Vector3 n;Point2 uv;cloud->UniformRandomPoint(&p,&n,&uv,Point3(.3,.4,.99));
  Check(std::abs(Point3Ops::Distance(p,Point3(0,0,0))-1)<1e-12,"V2 area sample never selects cold sphere");
