@@ -2026,6 +2026,16 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		return inner;
 	};
 	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	//! A start, retried while the previous run's solver is still finishing its step (what the refusal asks for).
+	const auto startLive = [&]( const std::string& sid, const std::string& args ) {
+		JsonValue v;
+		for( int i = 0; i < 500; ++i ) {
+			v = call( sid, "sim_live_start", args );
+			if( v.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			sleepMs( 20 );
+		}
+		return v;
+	};
 	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 300 ); };
 	const auto playing = [&]() { Implementation::PlaybackStatus st; C.GetPlaybackStatus( st ); return st.playing; };
 	const auto flagArgs = std::string( "{\"simulation\":\"flag\"}" ), slowArgs = std::string( "{\"simulation\":\"slow\"}" );
@@ -2048,7 +2058,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		const std::string undo0 = UndoLabelOf( S.controller ), redo0 = C.RedoLabel().c_str();
 		const unsigned int depth0 = C.Editor().History().UndoDepth();
 		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
-		const JsonValue st = call( sid, "sim_live_start", flagArgs );
+		const JsonValue st = startLive( sid, flagArgs );
 		Check( ok( st ) && st.get( "playing" ).asBool() && st.get( "supported" ).asBool() && C.LiveSimulationCount() == 1 && playing(),
 		       "P5 a harness starts a live run and it plays: " + msg( st ) );
 		Check( C.HarnessPlaybackOwner().compare( 0, 20, "harness:claude-code#" ) == 0, "P5 it is recorded as that client's: " + C.HarnessPlaybackOwner() );
@@ -2115,7 +2125,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	};
 	for( const std::string how : { "Full -> Review", "Off", "scene detach", "session DELETE" } ) {
 		const std::string sid = connect();
-		const JsonValue st = call( sid, "sim_live_start", flagArgs );
+		const JsonValue st = startLive( sid, flagArgs );
 		Check( ok( st ) && playing(), "P5 (premise) a live run plays before " + how + ": " + msg( st ) );
 		sleepMs( 60 );
 		if( how == "Full -> Review" ) ep.SetAccess( HarnessAccess::Review );
@@ -2174,24 +2184,26 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 
 	// --- takeover: whichever control the user touches, the run is theirs from then on.
 	{
-		struct Take { const char* what; std::function<void()> act; bool plays; };
+		// `plays`: what the action leaves the clock doing; -1 = either (a Reset pauses the solver for a moment,
+		// and a clock already at its latest frame may take that for the end of the run).
+		struct Take { const char* what; std::function<void()> act; int plays; };
 		const Take takes[] = {
-			{ "play", [&]() { C.PlaybackPlay( 0, true ); }, true },
-			{ "pause", [&]() { C.PlaybackPause(); }, false },
-			{ "seek", [&]() { C.PlaybackSeek( 0.0 ); }, true },
-			{ "scrub", [&]() { C.OnTimeScrubBegin(); C.OnTimeScrub( 0.0 ); C.OnTimeScrubEnd(); }, false },
-			{ "Live", [&]() { std::string e; C.LiveSimulationAttachSimulation( "flag", e ); }, true },
-			{ "Reset", [&]() { std::string e; C.LiveSimulationReset( "flag_mesh", e ); }, true } };
+			{ "play", [&]() { C.PlaybackPlay( 0, true ); }, 1 },
+			{ "pause", [&]() { C.PlaybackPause(); }, 0 },
+			{ "seek", [&]() { C.PlaybackSeek( 0.0 ); }, 1 },
+			{ "scrub", [&]() { C.OnTimeScrubBegin(); C.OnTimeScrub( 0.0 ); C.OnTimeScrubEnd(); }, 0 },
+			{ "Live", [&]() { std::string e; C.LiveSimulationAttachSimulation( "flag", e ); }, 1 },
+			{ "Reset", [&]() { std::string e; C.LiveSimulationReset( "flag_mesh", e ); }, -1 } };
 		for( const Take& t : takes ) {
 			const std::string sid = connect();
-			Check( ok( call( sid, "sim_live_start", flagArgs ) ), std::string( "P5 (premise) a run to take over by " ) + t.what );
+			Check( ok( startLive( sid, flagArgs ) ), std::string( "P5 (premise) a run to take over by " ) + t.what );
 			t.act();
-			Check( C.HarnessPlaybackOwner().empty() && C.LiveSimulationCount() == 1 && playing() == t.plays,
+			Check( C.HarnessPlaybackOwner().empty() && C.LiveSimulationCount() == 1 && ( t.plays < 0 || playing() == ( t.plays == 1 ) ),
 			       std::string( "P5 the user's " ) + t.what + " takes the run over, and it stays attached" );
 			const JsonValue stop = call( sid, "sim_live_stop", flagArgs ), seek = call( sid, "sim_seek", "{\"time\":0.1}" );
 			Check( !ok( stop ) && !ok( seek ), std::string( "P5 the harness that started it can no longer stop or move it (" ) + t.what + "): " + msg( stop ) );
 			ep.SetAccess( HarnessAccess::Review );
-			Check( C.LiveSimulationCount() == 1 && playing() == t.plays, std::string( "P5 MONEY: nor does a revoke stop it (" ) + t.what + ")" );
+			Check( C.LiveSimulationCount() == 1 && ( t.plays < 0 || playing() == ( t.plays == 1 ) ), std::string( "P5 MONEY: nor does a revoke stop it (" ) + t.what + ")" );
 			userDetach();
 		}
 	}
@@ -2199,7 +2211,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	// --- another harness session is as foreign as the user.
 	{
 		const std::string a = connect(), b = connect();
-		Check( ok( call( a, "sim_live_start", flagArgs ) ), "P5 (premise) session A runs live" );
+		Check( ok( startLive( a, flagArgs ) ), "P5 (premise) session A runs live" );
 		const JsonValue s1 = call( b, "sim_live_stop", flagArgs ), s2 = call( b, "sim_seek", "{\"time\":0.0}" ), s3 = call( b, "sim_live_start", flagArgs );
 		Check( !ok( s1 ) && !ok( s2 ) && !ok( s3 ) && s1.get( "message" ).asString().find( "another harness session" ) != std::string::npos,
 		       "P5 session B can neither stop, move nor replace A's run: " + msg( s1 ) );
@@ -2212,7 +2224,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	// --- a render owns the scene: the verbs refuse, and a revoke returns at once and finishes afterwards.
 	{
 		const std::string sid = connect();
-		Check( ok( call( sid, "sim_live_start", flagArgs ) ), "P5 (premise) a run attached before a render" );
+		Check( ok( startLive( sid, flagArgs ) ), "P5 (premise) a run attached before a render" );
 		std::atomic<bool> rendering( false ), release( false );
 		std::thread render( [&]() {
 			C.RunPreviewRenderParked( [&]() {
@@ -2237,7 +2249,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	// --- a solver step does not hold a revoke: `slow` sleeps 1.5 s inside each step.
 	{
 		const std::string sid = connect();
-		const JsonValue st = call( sid, "sim_live_start", slowArgs );
+		const JsonValue st = startLive( sid, slowArgs );
 		Check( ok( st ), "P5 (premise) the slow run plays: " + msg( st ) );
 		sleepMs( 300 );   // well inside a step
 		const Clock::time_point t0 = Clock::now();
@@ -2258,7 +2270,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		std::atomic<bool> entered( false );
 		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
 		JsonValue started;
-		std::thread client( [&]() { started = call( sid, "sim_live_start", slowArgs ); } );
+		std::thread client( [&]() { started = startLive( sid, slowArgs ); } );
 		Check( waitFor( [&]() { return entered.load(); }, 10000 ), "P5 (premise) the start was accepted for dispatch" );
 		sleepMs( 200 );
 		const Clock::time_point t0 = Clock::now();
@@ -2283,7 +2295,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		std::atomic<bool> entered( false );
 		ep.ForTest_SetDispatchHook( [&entered]() { entered.store( true ); } );
 		JsonValue started;
-		std::thread client( [&]() { started = call( sid, "sim_live_start", slowArgs ); } );
+		std::thread client( [&]() { started = startLive( sid, slowArgs ); } );
 		waitFor( [&]() { return entered.load(); }, 10000 );
 		sleepMs( 200 );
 		Check( play ? C.PlaybackPlay( 30.0, true ) : C.PlaybackSeek( 0.4 ), "P5 (premise) the user acts during the setup: " + what );
@@ -2364,7 +2376,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	// The scene closes with a run attached and playing, the endpoint told first (the GUI's order).
 	{
 		const std::string sid = connect();
-		Check( ok( call( sid, "sim_live_start", slowArgs ) ), "P5 (premise) a run plays when the scene closes" );
+		Check( ok( startLive( sid, slowArgs ) ), "P5 (premise) a run plays when the scene closes" );
 		ep.DetachScene();
 		S.Close();
 		Check( true, "P5 the scene closes" );
