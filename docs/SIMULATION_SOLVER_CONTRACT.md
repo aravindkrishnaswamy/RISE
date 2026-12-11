@@ -253,8 +253,13 @@ accepts static payloads; `PrepareCacheDescription`; a private, owner-only side-o
 declared and the run is on disk (`SetSideOutputDirectory` before `Start`/`Restore`, emptied for a new epoch); stop
 requests through `RequestStop` only; checkpoint bytes returned unchanged.
 
-Solvers guarantee: no file, thread, clock or global-state side effects beyond the side-output directory (fire, one
-per process, is the documented exception: it keeps process-wide state and refuses a second live instance);
+Solvers guarantee: no file, thread, clock or global-state side effects beyond the side-output directory. `fire.methane`
+is the documented exception, in three ways. Without a side-output directory it runs in a private, owner-only directory
+under the system temp folder (`rise-fire-run-<pid>-<token>`, removed with the solver; at creation it sweeps this user's
+`rise-fire-run-*` directories older than a day whose owner process is gone; POSIX only). It shares process-wide
+immutable caches (compiled Metal pipelines and a bounded LRU of EOS prefix tables) and CPU worker pools across
+instances, so several fire solvers can live in one process. And its memory admission samples the whole process, so
+concurrent fire solvers count against one another's ceiling;
 honest capabilities and evidence; payloads valid in their declared codecs; statics before references; the
 timing rules of §8; exact checkpoints when `resumable`.
 
