@@ -1,2 +1,406 @@
+// Phase 1 CPU parcels: solver-owned state, host-owned publication and lifetime.
 #include "ParcelSolver.h"
-// Implementation follows in its owning lane.
+#include "ParcelParameterSchema.h"
+#include "ParcelDeposition.h"
+#include "ParcelPorts.h"
+#include "../SimulationPoints.h"
+#include "../SimulationGrid.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <set>
+
+namespace RISE { namespace Simulation {
+namespace {
+using namespace Parcels;
+using V=RISECBOR64::Value;
+constexpr double Pi=3.1415926535897932384626433832795;
+constexpr std::size_t Budget=std::size_t(1)<<30;
+constexpr const char* StateFormat="dispersed.parcels.state.v1";
+bool Fail(std::string& error,const std::string& text){error=text;return false;}
+bool Number(const V& v,double& out) {
+ if(v.GetType()==V::Float64)out=v.GetFloat();
+ else if(v.GetType()==V::UnsignedInteger)out=static_cast<double>(v.GetIntegerArgument());
+ else if(v.GetType()==V::NegativeInteger)out=-1-static_cast<double>(v.GetIntegerArgument());
+ else return false;
+ if(out==0)out=0;return std::isfinite(out);
+}
+std::uint32_t F32(double value) {
+ float f=static_cast<float>(value);if(f==0)f=0;
+ std::uint32_t word=0;std::memcpy(&word,&f,4);return word;
+}
+double FromF32(std::uint32_t word){float value=0;std::memcpy(&value,&word,4);return value;}
+void PackWord(Bytes& bytes,std::uint64_t word){for(unsigned k=0;k<8;++k)bytes.push_back(static_cast<std::uint8_t>(word>>(8*k)));}
+void PackDouble(Bytes& bytes,double x){std::uint64_t w=0;std::memcpy(&w,&x,8);PackWord(bytes,w);}
+struct Reader {
+ const Bytes& bytes;std::size_t offset=0;bool valid=true;
+ std::uint64_t Word(){if(bytes.size()-std::min(offset,bytes.size())<8){valid=false;return 0;}std::uint64_t w=0;for(unsigned k=0;k<8;++k)w|=std::uint64_t(bytes[offset++])<<(8*k);return w;}
+ double Real(){const auto w=Word();double x=0;std::memcpy(&x,&w,8);if(!std::isfinite(x))valid=false;return x;}
+ bool Done()const{return valid && offset==bytes.size();}
+};
+struct Config {
+ V effective;std::string key;
+ SubstanceRecord substance;GridDomain grid;MediumSample ambient;
+ Vec3 position{},velocity{};
+ std::uint64_t frames=121,count=1,substeps=8;
+ unsigned workers=1;std::uint8_t producerTag=0;
+ double interval=1.0/30,radius=1e-4,multiplicity=1,temperature=300,liquidFraction=1,headFloor=300,carrierCp=1006;
+ std::size_t Cells()const{return std::size_t(grid.dimensions[0])*grid.dimensions[1]*grid.dimensions[2];}
+ double OutputTime(std::uint64_t i)const{return static_cast<double>(i)*interval;}
+};
+bool ConfigureValues(const V& authored,Config& c,std::string& error) {
+ if(authored.GetType()!=V::Map)return Fail(error,"parcel parameters must be a map");
+ if(!RegisterParcelParameterSchema(error))return false;
+ const auto* schema=FindSolverSchema(ParcelSolverId);if(!schema)return Fail(error,"parcel schema is unavailable");
+ const auto* substance=authored.Find("substance");
+ if(substance && substance->GetType()!=V::Text)return Fail(error,"parcel substance must be text");
+ if(!FindSubstance(substance?substance->GetText():"water",c.substance,error))return false;
+ std::set<std::string> keys;
+ for(const auto& entry:authored.GetMap())if(!keys.insert(entry.first).second || !FindSchemaParameter(*schema,entry.first))return Fail(error,"unknown or duplicate parcel parameter: "+entry.first);
+ V::Members all,effective;
+ for(const auto& p:schema->parameters) {
+  V v;const V* a=authored.Find(p.name);
+  if(a)v=*a;
+  else if(p.name=="temperature")v=V::Float(std::min(300.0,c.substance.hasVaporPhase?c.substance.boilingTemperature:300.0));
+  else if(p.name=="ambient_diffusivity")v=V::Float(c.substance.vaporDiffusivity);
+  else if(!SchemaDefaultValue(p,v))return Fail(error,"missing parcel parameter: "+p.name);
+  V canonical;
+  if(p.type==SchemaType::Real || p.type==SchemaType::Count) {
+   double x=0;if(!Number(v,x) || x<p.minimum || x>p.maximum || (p.type==SchemaType::Count && x!=std::floor(x)))return Fail(error,"invalid parcel parameter: "+p.name);
+   canonical=p.type==SchemaType::Count?V::Unsigned(static_cast<std::uint64_t>(x)):V::Float(x);
+  }else if(p.type==SchemaType::Vector3) {
+   if(v.GetType()!=V::Array || v.GetArray().size()!=3)return Fail(error,"parcel vector needs three numbers: "+p.name);
+   V::Values values;for(const auto& value:v.GetArray()){double x=0;if(!Number(value,x))return Fail(error,"nonfinite parcel vector: "+p.name);values.push_back(V::Float(x));}canonical=V::ArrayValue(values);
+  }else {
+   if(v.GetType()!=V::Text || std::find(p.values.begin(),p.values.end(),v.GetText())==p.values.end())return Fail(error,"invalid parcel enum: "+p.name);canonical=v;
+  }
+  all.emplace_back(p.name,canonical);if(p.keyed)effective.emplace_back(p.name,canonical);
+ }
+ const V values=V::MapValue(all);
+ auto real=[&](const char* name){return values.Find(name)->GetFloat();};
+ auto count=[&](const char* name){return values.Find(name)->GetIntegerArgument();};
+ auto vector=[&](const char* name){Vec3 result{};for(unsigned a=0;a<3;++a)result[a]=values.Find(name)->GetArray()[a].GetFloat();return result;};
+ if(!FindSubstance(values.Find("substance")->GetText(),c.substance,error))return false;
+ c.frames=count("frames");c.count=count("parcel_count");c.substeps=count("substeps");c.workers=static_cast<unsigned>(count("workers"));c.producerTag=static_cast<std::uint8_t>(count("producer_tag"));
+ c.interval=1/real("frame_rate");c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
+ c.position=vector("position");c.velocity=vector("velocity");c.grid.origin=vector("grid_origin");c.grid.cellWidth=real("cell_width");
+ c.grid.dimensions={{static_cast<std::uint32_t>(count("grid_nx")),static_cast<std::uint32_t>(count("grid_ny")),static_cast<std::uint32_t>(count("grid_nz"))}};
+ if(c.Cells()>262144)return Fail(error,"parcel continuum grid exceeds 262144-cell host budget");
+ c.ambient.temperature=real("ambient_temperature");c.ambient.density=real("ambient_density");c.ambient.molarMass=real("ambient_molar_mass");c.ambient.vaporMassFraction=real("ambient_vapor_fraction");
+ c.ambient.velocity=vector("ambient_velocity");c.ambient.gravity=vector("gravity");c.ambient.viscosity=real("ambient_viscosity");c.ambient.conductivity=real("ambient_conductivity");
+ c.carrierCp=real("ambient_cp");c.ambient.diffusivity=real("ambient_diffusivity");c.ambient.radiationG=real("radiation_G");c.ambient.pressure=real("pressure");c.headFloor=real("head_floor");
+ if(c.ambient.pressure!=c.substance.referencePressure)return Fail(error,"parcel pressure must equal the substance reference pressure; variable-pressure boiling is not implemented");
+ if(c.substance.hasVaporPhase && c.temperature>c.substance.boilingTemperature)return Fail(error,"initial volatile parcel temperature exceeds its boiling plateau");
+ if(!std::isfinite(c.OutputTime(c.frames-1)) || c.interval/static_cast<double>(c.substeps)<=0)return Fail(error,"parcel time support is not finite");
+ for(unsigned a=0;a<3;++a) {
+  const double edge=c.grid.origin[a]+c.grid.cellWidth*static_cast<double>(c.grid.dimensions[a]);
+  if(!std::isfinite(edge) || std::fabs(c.position[a])>1e12 || std::fabs(c.velocity[a])>1e6 || std::fabs(c.ambient.gravity[a])>1e6 || std::fabs(c.ambient.velocity[a])>1e6)return Fail(error,"parcel world coordinate or kinematic input exceeds supported bounds");
+ }
+ const double y=c.substance.hasVaporPhase?c.ambient.vaporMassFraction:0;
+ if(!c.substance.hasVaporPhase && c.ambient.vaporMassFraction!=0)return Fail(error,"inert parcels have no vapor fraction");
+ c.ambient.cp=(1-y)*c.carrierCp+y*c.substance.VaporCp(c.ambient.temperature);
+ c.ambient.carrierMolarMass=CarrierMolarMass(c.ambient.molarMass,y,c.substance.molarMass);
+ c.effective=V::MapValue(effective);
+ return MakeCacheKey(ParcelSolverId,"1",c.effective,{},c.key,error);
+}
+struct State {
+ ParcelState parcels;
+ std::vector<CellShadow> cells;
+ std::vector<CellLedger> ledger;
+ double time=0,macroStart=0,macroEnd=0,segmentStart=0,segmentEnd=0;
+ std::uint64_t next=0,segmentCount=0,segmentIndex=0;
+ bool macroActive=false,finished=false;
+ Bytes lastSources;
+};
+class ParcelSolver final:public ISimulationSolver {
+public:
+ bool Configure(const V&,const ISceneInputs&,SolverDescription&,std::string&)override;
+ bool Start(std::string&)override;
+ bool Advance(const AdvanceRequest&,IFrameSink&,IPortExchange*,IProgress*,AdvanceResult&,std::string&)override;
+ bool Checkpoint(Bytes&,std::string&)override;
+ bool Restore(const Bytes&,std::string&)override;
+ SolverPosition Position()const override{return {s_.time,static_cast<std::int64_t>(s_.next),s_.finished};}
+ void RequestStop()override{stop_.store(true);}
+ bool SaveState(std::shared_ptr<const SolverStateToken>&,std::string&)override;
+ bool RestoreState(const SolverStateToken&,std::string&)override;
+private:
+ struct Token:SolverStateToken {const ParcelSolver* owner=nullptr;std::uint64_t revision=0;State state;};
+ bool BeginMacro(double,IPortExchange*,std::string&);
+ bool BuildSources(Bytes&,double,std::string&)const;
+ bool Publish(IFrameSink&,AdvanceResult&,std::string&);
+ bool Offer(IPortExchange*,std::string&);
+ bool Done(AdvanceResult& r,AdvanceResult::Status status){r.position=Position();r.status=status;return true;}
+ Config c_;State s_;bool configured_=false,started_=false;std::uint64_t revision_=0;std::atomic<bool> stop_{false};
+};
+
+bool ParcelSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescription& description,std::string& error) {
+ configured_=started_=false;++revision_;stop_.store(false);s_=State{};
+ Config candidate;if(!ConfigureValues(parameters,candidate,error))return false;
+ SolverDescription d;d.solverId=ParcelSolverId;d.version="1";d.effectiveParameters=candidate.effective;
+ d.cache.count=candidate.frames;d.cache.interval=candidate.interval;
+ d.cache.outputs={{"continuum_sources","grid.v1",{}},{"parcels","points.v1",{{"position","m","f32x3"},{"radius","m","f32"},{"velocity","m/s","f32x3"}}}};
+ auto source=ContinuumSourcesPort();source.output="continuum_sources";
+ for(const char* mass:{"mass_rate_fuel","mass_rate_h2o"})for(unsigned a=0;a<3;++a)if(candidate.ambient.gravity[a]!=0)
+  source.doseTransfers.push_back({mass,std::string("momentum_rate_")+"xyz"[a],0,0,candidate.ambient.gravity[a]});
+ for(const auto& channel:source.channels)d.cache.outputs[0].channels.push_back({channel.name,channel.units,channel.components==3?"f32x3":"f32"});
+ d.ports={MediumStatePort(),source};
+ auto& cap=d.capabilities;cap.backends={{"cpu",BackendStatus::Experimental,true,"Deterministic Phase 1 parcel solver"}};cap.backend="cpu";
+ cap.deterministic=cap.resumable=cap.externalMacroStep=cap.rollback=cap.threadCountInvariant=true;
+ cap.interactive=candidate.count<=10000 && candidate.Cells()<=4096;cap.modes={"bake"};cap.earnableFidelity={"preview"};
+ cap.fidelityLimit="Phase 1 standalone parcel/continuum exchange; no qualified coupled fire evidence or scene surface deposition";
+ cap.memoryEstimate=candidate.count*256+candidate.Cells()*512;
+ d.evidence.fidelity="preview";
+ if(!RISECBOR64::Encode(V::MapValue({{"format",V::String("dispersed.parcels.record.v1")},{"substance",V::String(candidate.substance.id)},
+ {"vapor_species",V::String(candidate.substance.vaporSpeciesId)},{"density",V::Float(candidate.substance.density)}}),d.cache.physicalRecords,&error))return false;
+ c_=std::move(candidate);configured_=true;description=std::move(d);return true;
+}
+bool ParcelSolver::Start(std::string& error) {
+ started_=false;if(!configured_)return Fail(error,"configure parcels before Start");
+ State candidate;candidate.parcels.producerTag=c_.producerTag;
+ Parcel p;p.position=c_.position;p.velocity=c_.velocity;p.multiplicity=c_.multiplicity;
+ p.mass=(4.0/3)*Pi*c_.substance.density*c_.radius*c_.radius*c_.radius;
+ p.specificEnthalpy=c_.substance.CondensedEnthalpy(c_.temperature,c_.liquidFraction);
+ for(std::uint64_t i=0;i<c_.count;++i)if(!candidate.parcels.Append(p,error))return false;
+ s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,error))return false;
+ started_=true;return true;
+}
+
+bool ParcelSolver::BuildSources(Bytes& bytes,double duration,std::string& error)const {
+ GridFrame frame;const auto declaration=ContinuumSourcesPort();
+ for(const auto& pc:declaration.channels) {
+  GridChannel ch;ch.name=pc.name;ch.units=pc.units;ch.components=pc.components;ch.dimensions=c_.grid.dimensions;
+  ch.indexToWorld={{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
+  if(duration>0 && !s_.ledger.empty()) {
+   GridBlock block;block.dimensions=ch.dimensions;block.active.assign((c_.Cells()+7)/8,255);
+   if(c_.Cells()%8)block.active.back()=static_cast<std::uint8_t>((1u<<(c_.Cells()%8))-1);
+   block.values.reserve(c_.Cells());bool nonzero=false;
+   for(const auto& l:s_.ledger) {
+    double value=0;
+    if(pc.name=="enthalpy_rate")value=l.enthalpy;
+    else if(pc.name=="mass_rate_fuel" && c_.substance.vaporSpeciesId!="H2O")value=l.mass;
+    else if(pc.name=="mass_rate_h2o" && c_.substance.vaporSpeciesId=="H2O")value=l.mass;
+    else if(pc.name=="momentum_rate_x")value=l.momentum[0];
+    else if(pc.name=="momentum_rate_y")value=l.momentum[1];
+    else if(pc.name=="momentum_rate_z")value=l.momentum[2];
+    else if(pc.name=="spray_kappa_abs")value=l.absorption;
+    else if(pc.name=="spray_rad_emit")value=l.radiationEmission;
+    else if(pc.name=="spray_rad_net_rate")value=l.radiationNet;
+    value/=duration;
+    if(!std::isfinite(value) || std::fabs(value)>std::numeric_limits<float>::max())return Fail(error,"parcel source cannot be represented as binary32");
+    const auto word=F32(value);block.values.push_back(word);nonzero=nonzero || word!=0;
+   }
+   if(nonzero)ch.blocks.push_back(std::move(block));
+  }
+  frame.channels.push_back(std::move(ch));
+ }
+ return EncodeGrid(frame,Budget,bytes,error);
+}
+
+bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error) {
+ s_.cells.assign(c_.Cells(),CellShadow{});s_.ledger.assign(c_.Cells(),CellLedger{});
+ for(auto& cell:s_.cells)cell.medium=c_.ambient;
+ if(ports) {
+  std::shared_ptr<const Bytes> bytes;const auto status=ports->Accept("medium_state",s_.time,bytes,error);
+  if(status==PortStatus::Failed)return false;
+  if(status==PortStatus::Ready) {
+   if(!bytes)return Fail(error,"medium_state offered a null payload");
+   GridFrame frame;if(!DecodeGrid(*bytes,Budget,frame,error))return false;
+   const auto schema=MediumStatePort();if(frame.channels.size()!=schema.channels.size())return Fail(error,"medium_state must contain the nine canonical channels");
+   const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
+   for(std::size_t k=0;k<frame.channels.size();++k) {
+    const auto& ch=frame.channels[k];const auto& pc=schema.channels[k];
+    if(ch.name!=pc.name || ch.units!=pc.units || ch.components!=pc.components || ch.origin!=std::array<std::int32_t,3>{} || ch.dimensions!=c_.grid.dimensions || ch.indexToWorld!=transform)return Fail(error,"medium_state schema or grid differs from the configured parcel domain");
+    auto install=[&](std::size_t i,const std::uint32_t* tuple)->bool {
+     auto& m=s_.cells[i].medium;double v=FromF32(tuple[0]);if(!std::isfinite(v))return false;
+     if(ch.name=="T")m.temperature=v;else if(ch.name=="W_g")m.molarMass=v;
+     else if((ch.name=="Y_H2O" && c_.substance.vaporSpeciesId=="H2O") || (ch.name=="Y_FUEL" && c_.substance.vaporSpeciesId!="H2O" && c_.substance.hasVaporPhase))m.vaporMassFraction=v;
+     else if(ch.name=="mu_g")m.viscosity=v;else if(ch.name=="k_g")m.conductivity=v;
+     else if(ch.name=="rho_g")m.density=v;else if(ch.name=="radiation_G")m.radiationG=v;
+     else if(ch.name=="u_g")for(unsigned a=0;a<3;++a){m.velocity[a]=FromF32(tuple[a]);if(!std::isfinite(m.velocity[a]))return false;}
+     return true;
+    };
+    for(std::size_t i=0;i<c_.Cells();++i)if(!install(i,ch.background.data()))return Fail(error,"nonfinite medium_state background");
+    for(const auto& b:ch.blocks)for(std::uint32_t z=0;z<b.dimensions[2];++z)for(std::uint32_t y=0;y<b.dimensions[1];++y)for(std::uint32_t x=0;x<b.dimensions[0];++x) {
+     const std::size_t local=x+std::size_t(b.dimensions[0])*(y+std::size_t(b.dimensions[1])*z);
+     const bool active=b.constant?b.active[0]!=0:(b.active[local/8]&(1u<<(local%8)))!=0;
+     const auto* tuple=active?b.values.data()+(b.constant?0:local*ch.components):ch.background.data();
+     const std::size_t cell=static_cast<std::size_t>(b.origin[0]+x)+c_.grid.dimensions[0]*(static_cast<std::size_t>(b.origin[1]+y)+std::size_t(c_.grid.dimensions[1])*static_cast<std::size_t>(b.origin[2]+z));
+     if(!install(cell,tuple))return Fail(error,"nonfinite medium_state sample");
+    }
+   }
+  }
+ }
+ for(auto& cell:s_.cells) {
+  auto& m=cell.medium;
+  if(!(m.temperature>=200 && m.temperature<=5000 && m.density>0 && m.molarMass>=2 && m.molarMass<=200 && m.vaporMassFraction>=0 && m.vaporMassFraction<=1 && m.viscosity>0 && m.conductivity>0 && m.radiationG>=0))return Fail(error,"medium_state has a nonphysical sample");
+  const double y=c_.substance.hasVaporPhase?m.vaporMassFraction:0;
+  m.cp=(1-y)*c_.carrierCp+y*c_.substance.VaporCp(m.temperature);
+  m.carrierMolarMass=CarrierMolarMass(m.molarMass,y,c_.substance.molarMass);
+ }
+ if(!InitializeCellShadows(c_.substance,s_.cells,c_.headFloor,error))return false;
+ s_.macroStart=s_.time;s_.macroEnd=end;s_.macroActive=true;s_.segmentCount=s_.segmentIndex=0;
+ s_.parcels.macroElapsed=0;return true;
+}
+
+bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& error) {
+ PointsFrame frame;frame.velocityUnits="m/s";
+ PointAttribute mass{"mass","kg",1,{}},multiplicity{"multiplicity","1",1,{}},temperature{"temperature","K",1,{}};
+ for(std::size_t i=0;i<s_.parcels.Size();++i) {
+  const Parcel p=s_.parcels.Get(i);if(p.mass==0)continue;
+  frame.ids.push_back(p.id);
+  for(unsigned a=0;a<3;++a){frame.positions.push_back(F32(p.position[a]));frame.velocities.push_back(F32(p.velocity[a]));}
+  const double r=ParcelRadius(c_.substance,p.mass)*(c_.substance.hasVaporPhase?std::cbrt(p.multiplicity):std::sqrt(p.multiplicity));
+  frame.radii.push_back(F32(r));mass.values.push_back(F32(p.mass));multiplicity.values.push_back(F32(p.multiplicity));
+  double fraction=0;temperature.values.push_back(F32(c_.substance.TemperatureFromEnthalpy(p.specificEnthalpy,fraction)));
+ }
+ frame.attributes={std::move(mass),std::move(multiplicity),std::move(temperature)};
+ auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,Budget,*points,error))return false;
+ Bytes sources;
+ if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,error))return false;}else sources=s_.lastSources;
+ auto grid=std::make_shared<Bytes>(std::move(sources));
+ if(!sink.Publish(static_cast<std::int64_t>(s_.next),"parcels",s_.time,points,{},error))return false;
+ ++result.framesPublished;
+ if(!sink.Publish(static_cast<std::int64_t>(s_.next),"continuum_sources",s_.time,grid,{},error))return false;
+ ++result.framesPublished;++s_.next;s_.finished=s_.next==c_.frames;return true;
+}
+bool ParcelSolver::Offer(IPortExchange* ports,std::string& error) {
+ return !ports || ports->Offer("continuum_sources",s_.time,std::make_shared<Bytes>(s_.lastSources),error);
+}
+bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,AdvanceResult& result,std::string& error) {
+ result=AdvanceResult{};if(!started_)return Fail(error,"start or restore parcels before Advance");
+ const bool macro=request.mode==AdvanceRequest::Mode::MacroStep;
+ if(macro && (!std::isfinite(request.macroEnd) || request.macroEnd<s_.time))return Fail(error,"parcel macro end is nonfinite or in the past");
+ if(stop_.exchange(false))return Done(result,AdvanceResult::Status::Stopped);
+ if(s_.finished)return Done(result,AdvanceResult::Status::Finished);
+ if(s_.macroActive && macro && request.macroEnd!=s_.macroEnd)return Fail(error,"resume the interrupted parcel macro step at the same end time");
+ const double target=s_.macroActive?s_.macroEnd:(macro?std::min(request.macroEnd,c_.OutputTime(c_.frames-1)):c_.OutputTime(s_.next));
+ for(;;) {
+  if(s_.macroActive && s_.time==s_.macroEnd) {
+   if(!BuildSources(s_.lastSources,s_.macroEnd-s_.macroStart,error))return false;
+   s_.macroActive=false;s_.segmentCount=s_.segmentIndex=0;if(!Offer(ports,error))return false;
+  }
+  if(s_.time==c_.OutputTime(s_.next)) {
+   if(!Publish(sink,result,error))return false;
+   if(!macro && !s_.macroActive){if(!Offer(ports,error))return false;return Done(result,s_.finished?AdvanceResult::Status::Finished:AdvanceResult::Status::Advanced);}
+  }
+  if(s_.finished)return Done(result,AdvanceResult::Status::Finished);
+  if(s_.time==target && !s_.macroActive){if(!Offer(ports,error))return false;return Done(result,AdvanceResult::Status::Advanced);}
+  if(!s_.macroActive && !BeginMacro(target,ports,error))return false;
+  if(s_.segmentCount==0) {
+   s_.segmentStart=s_.time;s_.segmentEnd=std::min(s_.macroEnd,c_.OutputTime(s_.next));
+   const double nominal=c_.interval/static_cast<double>(c_.substeps);
+   const double steps=std::ceil((s_.segmentEnd-s_.time)/nominal);
+   if(!(steps>=1 && steps<=1000000))return Fail(error,"parcel macro segment exceeds substep work limit");
+   s_.segmentCount=static_cast<std::uint64_t>(steps);s_.segmentIndex=0;
+  }
+  if(stop_.exchange(false) || (progress && !progress->Report(s_.time,c_.OutputTime(c_.frames-1),"dispersed parcels")))return Done(result,AdvanceResult::Status::Stopped);
+  const double next=s_.segmentIndex+1==s_.segmentCount?s_.segmentEnd:
+   s_.segmentStart+(s_.segmentEnd-s_.segmentStart)*static_cast<double>(s_.segmentIndex+1)/static_cast<double>(s_.segmentCount);
+  if(!(next>s_.time))return Fail(error,"parcel substep cannot advance representable time");
+  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,next-s_.time,s_.macroEnd-s_.macroStart,s_.ledger,c_.workers,error))return false;
+  s_.time=next;if(++s_.segmentIndex==s_.segmentCount)s_.segmentCount=s_.segmentIndex=0;
+ }
+}
+
+// Checkpoints keep binary64 field words rather than canonical CBOR floats so
+// substep arithmetic resumes from the exact accepted state.
+void PackMedium(Bytes& bytes,const MediumSample& m) {
+ for(double v:{m.temperature,m.density,m.molarMass,m.vaporMassFraction,m.pressure,m.viscosity,m.conductivity,m.cp,m.diffusivity,m.radiationG,m.carrierMolarMass})PackDouble(bytes,v);
+ for(double v:m.velocity)PackDouble(bytes,v);for(double v:m.gravity)PackDouble(bytes,v);
+}
+void ReadMedium(Reader& reader,MediumSample& m) {
+ double* fields[]={&m.temperature,&m.density,&m.molarMass,&m.vaporMassFraction,&m.pressure,&m.viscosity,&m.conductivity,&m.cp,&m.diffusivity,&m.radiationG,&m.carrierMolarMass};
+ for(auto* field:fields)*field=reader.Real();for(auto& v:m.velocity)v=reader.Real();for(auto& v:m.gravity)v=reader.Real();
+}
+Bytes PackParcels(const ParcelState& p) {
+ Bytes out;PackWord(out,p.Size());PackWord(out,p.nextSequence);PackWord(out,p.producerTag);PackDouble(out,p.macroElapsed);
+ for(std::size_t i=0;i<p.Size();++i){const auto v=p.Get(i);PackWord(out,v.id);for(double x:v.position)PackDouble(out,x);for(double x:v.velocity)PackDouble(out,x);PackDouble(out,v.mass);PackDouble(out,v.specificEnthalpy);PackDouble(out,v.multiplicity);}
+ PackWord(out,p.macroStartMass.size());for(double x:p.macroStartMass)PackDouble(out,x);
+ for(const auto& axis:p.macroGravityImpulse){PackWord(out,axis.size());for(double x:axis)PackDouble(out,x);}return out;
+}
+bool ReadParcels(const Bytes& bytes,const Config& c,ParcelState& p) {
+ Reader r{bytes};const auto count=r.Word();if(count!=c.count)return false;
+ p.nextSequence=r.Word();const auto tag=r.Word();p.producerTag=static_cast<std::uint8_t>(tag);p.macroElapsed=r.Real();
+ if(p.nextSequence!=c.count || tag!=c.producerTag || p.macroElapsed<0)return false;
+ p.ids.resize(static_cast<std::size_t>(count));p.mass.resize(p.ids.size());p.specificEnthalpy.resize(p.ids.size());p.multiplicity.resize(p.ids.size());
+ for(unsigned a=0;a<3;++a){p.position[a].resize(p.ids.size());p.velocity[a].resize(p.ids.size());}
+ for(std::size_t i=0;i<p.Size();++i) {
+  Parcel v;v.id=r.Word();for(auto& x:v.position)x=r.Real();for(auto& x:v.velocity)x=r.Real();v.mass=r.Real();v.specificEnthalpy=r.Real();v.multiplicity=r.Real();
+  if(v.id!=(std::uint64_t(i)<<8 | c.producerTag) || v.mass<0 || v.multiplicity<1 || v.multiplicity>1e12)return false;
+  if(v.mass>0){double fraction=0;const double t=c.substance.TemperatureFromEnthalpy(v.specificEnthalpy,fraction);if(!std::isfinite(t) || t<c.substance.minimumTemperature || t>c.substance.maximumTemperature)return false;}
+  p.Set(i,v);
+ }
+ auto vector=[&](std::vector<double>& dest){const auto size=r.Word();if(size!=0 && size!=count)return false;dest.resize(static_cast<std::size_t>(size));for(auto& x:dest)x=r.Real();return r.valid;};
+ if(!vector(p.macroStartMass))return false;for(auto& a:p.macroGravityImpulse)if(!vector(a) || a.size()!=p.macroStartMass.size())return false;
+ return r.Done();
+}
+Bytes PackCells(const std::vector<CellShadow>& cells) {
+ Bytes out;PackWord(out,cells.size());for(const auto& c:cells){PackWord(out,c.initialized?1:0);
+ for(double v:{c.carrierHeatCapacity,c.vaporDensity,c.macroElapsed,c.anchorTemperature,c.headroom,c.anchorEnergy,c.secantCapacity,c.minimumCapacity,c.remainingThermalBudget})PackDouble(out,v);PackMedium(out,c.medium);}return out;
+}
+bool ReadCells(const Bytes& bytes,const Config& config,std::vector<CellShadow>& cells) {
+ Reader r{bytes};const auto n=r.Word();if(n!=0 && n!=config.Cells())return false;cells.resize(static_cast<std::size_t>(n));
+ for(auto& c:cells){const auto initialized=r.Word();if(initialized>1)return false;c.initialized=initialized==1;
+ double* fields[]={&c.carrierHeatCapacity,&c.vaporDensity,&c.macroElapsed,&c.anchorTemperature,&c.headroom,&c.anchorEnergy,&c.secantCapacity,&c.minimumCapacity,&c.remainingThermalBudget};
+ for(auto* f:fields)*f=r.Real();ReadMedium(r,c.medium);
+ const auto& m=c.medium;if(c.carrierHeatCapacity<0 || c.vaporDensity<0 || c.macroElapsed<0 || c.headroom<0 || c.remainingThermalBudget<0 || !(m.density>0) || m.vaporMassFraction<0 || m.vaporMassFraction>1 || !(m.cp>0) || m.gravity!=config.ambient.gravity)return false;
+ }return r.Done();
+}
+Bytes PackLedger(const std::vector<CellLedger>& ledger) {
+ Bytes out;PackWord(out,ledger.size());for(const auto& l:ledger){for(double v:{l.mass,l.enthalpy,l.radiationNet,l.radiationEmission,l.absorption})PackDouble(out,v);for(double v:l.momentum)PackDouble(out,v);}return out;
+}
+bool ReadLedger(const Bytes& bytes,const Config& c,std::vector<CellLedger>& ledger) {
+ Reader r{bytes};const auto n=r.Word();if(n!=0 && n!=c.Cells())return false;ledger.resize(static_cast<std::size_t>(n));
+ for(auto& l:ledger){l.mass=r.Real();l.enthalpy=r.Real();l.radiationNet=r.Real();l.radiationEmission=r.Real();l.absorption=r.Real();for(auto& v:l.momentum)v=r.Real();if(l.radiationEmission<0 || l.absorption<0)return false;}return r.Done();
+}
+bool ParcelSolver::Checkpoint(Bytes& state,std::string& error) {
+ if(!started_)return Fail(error,"no parcel state to checkpoint");
+ return RISECBOR64::Encode(V::MapValue({{"format",V::String(StateFormat)},{"configuration",V::String(c_.key)},
+ {"time",V::Float(s_.time)},{"next",V::Unsigned(s_.next)},{"finished",V::Bool(s_.finished)},
+ {"macro_active",V::Bool(s_.macroActive)},{"macro_start",V::Float(s_.macroStart)},{"macro_end",V::Float(s_.macroEnd)},
+ {"segment_start",V::Float(s_.segmentStart)},{"segment_end",V::Float(s_.segmentEnd)},
+ {"segment_count",V::Unsigned(s_.segmentCount)},{"segment_index",V::Unsigned(s_.segmentIndex)},
+ {"parcels",V::BytesValue(PackParcels(s_.parcels))},{"cells",V::BytesValue(PackCells(s_.cells))},
+ {"ledger",V::BytesValue(PackLedger(s_.ledger))},{"last_sources",V::BytesValue(s_.lastSources)}}),state,&error);
+}
+bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
+ started_=false;if(!configured_)return Fail(error,"configure parcels before Restore");
+ V value;if(!CanDecodeCanonicalRecord(bytes,Budget) || !RISECBOR64::DecodeCanonical(bytes,value,&error) || value.GetType()!=V::Map || value.GetMap().size()!=16)return Fail(error,"invalid parcel checkpoint");
+ auto field=[&](const char* name,V::Type type)->const V*{const V* v=value.Find(name);return v && v->GetType()==type?v:nullptr;};
+ const auto* format=field("format",V::Text);const auto* key=field("configuration",V::Text);
+ if(!format || format->GetText()!=StateFormat || !key || key->GetText()!=c_.key)return Fail(error,"parcel checkpoint configuration differs");
+ State candidate;
+ auto real=[&](const char* name,double& x){const V* v=field(name,V::Float64);if(!v)return false;x=v->GetFloat();return std::isfinite(x);};
+ auto count=[&](const char* name,std::uint64_t& n){const V* v=field(name,V::UnsignedInteger);if(!v)return false;n=v->GetIntegerArgument();return true;};
+ const auto* finished=field("finished",V::Boolean);const auto* active=field("macro_active",V::Boolean);
+ const auto* parcels=field("parcels",V::ByteString);const auto* cells=field("cells",V::ByteString);const auto* ledger=field("ledger",V::ByteString);const auto* sources=field("last_sources",V::ByteString);
+ if(!finished || !active || !parcels || !cells || !ledger || !sources || !real("time",candidate.time) || !real("macro_start",candidate.macroStart) || !real("macro_end",candidate.macroEnd) ||
+ !real("segment_start",candidate.segmentStart) || !real("segment_end",candidate.segmentEnd) || !count("next",candidate.next) || !count("segment_count",candidate.segmentCount) || !count("segment_index",candidate.segmentIndex))return Fail(error,"missing parcel checkpoint fields");
+ candidate.finished=finished->GetBoolean();candidate.macroActive=active->GetBoolean();
+ if(candidate.next>c_.frames || candidate.finished!=(candidate.next==c_.frames) || candidate.time<0 || candidate.time>c_.OutputTime(c_.frames-1) ||
+ (candidate.next==0 && candidate.time!=0) || (candidate.next>0 && candidate.time<c_.OutputTime(candidate.next-1)) ||
+ (candidate.next<c_.frames && candidate.time>c_.OutputTime(candidate.next)) || candidate.segmentIndex>candidate.segmentCount || candidate.segmentCount>1000000 ||
+ (candidate.macroActive && !(candidate.macroStart<=candidate.time && candidate.time<=candidate.macroEnd && candidate.macroStart<candidate.macroEnd)) ||
+ (candidate.segmentCount && !(candidate.macroActive && candidate.segmentStart<=candidate.time && candidate.time<=candidate.segmentEnd && candidate.segmentEnd<=candidate.macroEnd)) ||
+ (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex)))return Fail(error,"inconsistent parcel checkpoint time state");
+ if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) ||
+ candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
+ GridFrame grid;if(!DecodeGrid(sources->GetBytes(),Budget,grid,error) || grid.channels.size()!=9)return Fail(error,"invalid parcel checkpoint source frame");
+ candidate.lastSources=sources->GetBytes();s_=std::move(candidate);started_=true;return true;
+}
+bool ParcelSolver::SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error) {
+ if(!started_)return Fail(error,"no parcel state to snapshot");auto t=std::make_shared<Token>();t->owner=this;t->revision=revision_;t->state=s_;token=std::move(t);return true;
+}
+bool ParcelSolver::RestoreState(const SolverStateToken& token,std::string& error) {
+ const auto* t=dynamic_cast<const Token*>(&token);if(!configured_ || !t || t->owner!=this || t->revision!=revision_)return Fail(error,"parcel token belongs to another instance or configuration");s_=t->state;started_=true;return true;
+}
+} // namespace
+bool RegisterParcelSolver(std::string& error) {
+ static std::mutex mutex;static bool registered=false;std::lock_guard<std::mutex> hold(mutex);
+ if(registered)return true;if(!RegisterSolver(ParcelSolverId,[]{return std::unique_ptr<ISimulationSolver>(new ParcelSolver);},error))return false;
+ registered=true;return true;
+}
+} }
