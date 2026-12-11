@@ -414,6 +414,25 @@ static void RunS8McpSubcommandChecks( const char* kBin )
 			       "S8 `rise mcp --scene` commits by default: insert_chunk applies" );
 		}
 	}
+	// (a2) `rise mcp --new <file>` is headless too: a render, which logs, leaves stdout to the protocol.
+	for( const bool joined : { false, true } ) {
+		std::string file = RISE::TestSupport::ScratchBaseDir();
+		if( !file.empty() && file.back() != '/' ) file += '/';
+		file += "rise_cli_new_" + std::to_string( (long)getpid() ) + ( joined ? "b" : "a" ) + ".RISEscene";
+		std::remove( file.c_str() );
+		const std::string req = insert +
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"width\":32,\"height\":24,\"samples\":1}}}\n";
+		std::vector<std::string> args = { "mcp" };
+		if( joined ) args.push_back( "--new=" + file ); else { args.push_back( "--new" ); args.push_back( file ); }
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, args, req, lines, rc );
+		std::remove( file.c_str() );
+		std::string stray;
+		for( const std::string& l : lines ) { JsonValue env; std::string err; if( !JsonParse( l, env, err ) && stray.empty() ) stray = l; }
+		Check( ran && rc == 0 && lines.size() == 3 && stray.empty(),
+		       std::string( "`rise mcp --new" ) + ( joined ? "=" : " " ) + "<file>` with a render writes protocol frames only (" +
+		       std::to_string( lines.size() ) + " lines; first stray: " + stray.substr( 0, 120 ) + ")" );
+	}
 	// (b) --read-only refuses the same insert.
 	{
 		std::vector<std::string> lines; int rc = -1;
