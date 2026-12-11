@@ -581,7 +581,8 @@ namespace RISE
 				{ "sim_list", "List the scene's simulations against their caches: {simulations:[{name,solver,state,keyStatus,cacheDir,framesAvailable,framesTotal,job?}]}. state: missing|baking|partial|complete|stale|failed. keyStatus: current|stale|missing|unknown. Read-only; adopts bakes still running from an earlier session." },
 				{ "sim_status", "Bake job state: with jobId {found,job}, without {jobs:[...]}. job.state: queued, waiting-gpu, running, stopping, stopped, finished, failed, cancelled; also progress, etaSeconds (null when unknown), resumable (a partial cache continues on the next sim_bake). Read-only." },
 				{ "sim_wait", "Block up to timeoutMs for a bake job to end. Returns {completed,found,job}; completed is true iff it ended within the timeout. A long bake needs several calls: check job.progress and etaSeconds between them. Read-only." },
-				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). kill:true ends the worker with no checkpoint. Returns {cancelled,found,job}. Needs commit autonomy." },
+				{ "sim_bake", "Bake a simulation from the SAVED scene file into its cache, in the background: save_scene first (unsaved edits are refused). Upstreams bake first; a partial cache resumes. Its cache must lie inside <root>/caches/. Returns {ok,jobId,jobIds,jobs}; then sim_wait." },
+				{ "sim_cancel", "Stop a bake: a queued job is cancelled; a running one stops at a safe point with a checkpoint (resumable:true). Only bakes this session started. Returns {cancelled,found,job}." },
 				{ "sim_live_start", "Run an interactive simulation live in the app viewport (no cache is written). Needs the in-app viewport: headless it returns supported:false. Needs commit autonomy." },
 				{ "sim_live_stop", "Pause playback and detach a live simulation; the viewport shows the baked cache again. supported:false when headless." },
 				{ "sim_cache", "Where simulation caches live and whether the cache writer accepts each location: {cacheBase,trustedRoots,simulations:[{name,cacheDir,exists,accepted,reason?}]}. Creates nothing. Read-only." },
@@ -682,6 +683,10 @@ namespace RISE
 				{ "render.light", "OPTIONAL light name: render with ONLY that light active. Ignored for draft, objectmap and false-colour modes." },
 				{ "render.perception", "OPTIONAL, default true: capture albedo/normal/depth for read_image representation:\"perception\"." },
 				{ "render.imageMaxEdge", "OPTIONAL long edge in px, clamped to [16,1024]: return the PNG inline. Refused with mode:\"objectmap\"." },
+				{ "sim_bake.simulation", "Name of the simulation to bake; or give `all`." },
+				{ "sim_bake.all", "OPTIONAL: bake every simulation with a solver." },
+				{ "sim_bake.staleOnly", "OPTIONAL, with all: only the out-of-date ones." },
+				{ "sim_bake.force", "OPTIONAL: rebake even when complete (not upstreams)." },
 				{ "sim_cancel.kill", "OPTIONAL, default false: end the worker at once with NO checkpoint. Use only if a normal stop fails." },
 				// Doc 92 S11: render jobs (long form in skills/tools/render_job_*.md).
 				{ "render_job_start", "Render a SNAPSHOT of the head out of process at full size/spp (no preview caps). Returns {ok,jobId} at once; then render_job_wait. Writes <root>/rendered/<scene>-<jobId>.png (or `output`). Refused over budget or while a simulation is unbaked." },
@@ -3812,10 +3817,7 @@ namespace RISE
 					// approving proposals is the human's call (S3 -> S9)
 					"resolve_proposal",
 					// the async preview family: stdio/HTTP renders are synchronous
-					"render_status", "render_wait", "render_cancel",
-					// S7 (ProjectRootJail + output-path containment) re-enables sim_bake
-					// for the external classes; until then it can write outside any root.
-					"sim_bake"
+					"render_status", "render_wait", "render_cancel"
 				};
 				for( const char* h : kHiddenExternal ) if( name == h ) return false;
 				// Doc 93 P2: the clean-room verbs hand their completion to the harness,
@@ -3826,15 +3828,15 @@ namespace RISE
 				if( name == "file_build_plan" || name == "finish_element" || name == "reopen_element" || name == "place_element" )
 					return HasStagedBuild( cls, autonomy );
 				if( name == "list_proposals" ) return cls == McpSessionClass::GuiReview;
-				// Doc 92 S9 review (P2): the sim-CONTROL verbs act outside full control's guarantees in the
-				// user's window -- sim_cancel reaches the process-global SimulationBakeManager::Stop with no
-				// scene or requester scoping (a harness could kill any bake the user started, any scene), and
-				// sim_live_start starts viewport playback that keeps running after Revoke; none of the four is
-				// an undo step or an attributed activity entry.  Hidden for GuiFull until a requester-scoped
-				// cancel and a revoke hook that stops harness-started playback exist.  Headless keeps them:
-				// there they act on the CLI's own process.
+				// Doc 92 S9 review (P2): the live-simulation verbs act outside full control's guarantees in the
+				// user's window -- sim_live_start starts viewport playback that keeps running after Revoke, and
+				// none of the three is an undo step or an attributed activity entry.  Hidden for GuiFull until a
+				// revoke hook that stops harness-started playback exists.  Headless keeps them (they answer
+				// supported:false).  sim_bake and sim_cancel ARE shown to both commit classes (S7 as built):
+				// a bake is confined to <root>/caches/, carries the session's label, is stopped by Revoke, and an
+				// external sim_cancel reaches only that session's own bakes (AgentSimulationCaller).
 				if( cls == McpSessionClass::GuiFull &&
-				    ( name == "sim_cancel" || name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
+				    ( name == "sim_live_start" || name == "sim_live_stop" || name == "sim_seek" ) )
 					return false;
 				// Doc 92 §3.2 / S11: render jobs write under the project root, so
 				// the review class (which may only stage) never sees them; the

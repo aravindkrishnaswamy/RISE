@@ -210,7 +210,8 @@ scene's own file, and create files under the project root without per-edit appro
     `# */ pattern <outside>` closed by `multiple FALSE /*`), and the same hole in the
     `}`-pre-filtered ambient, frozen-chunk and deprecated-parameter bans. Chunk creation through
     a patch value is therefore no longer possible on any path.
-  - **`sim_bake`** stays hidden for external classes; see S7 for what remains before unhiding.
+  - **`sim_bake`** (Headless, GuiFull) writes only strictly inside `<root>/caches/`; user-authored
+    locations elsewhere and the per-user default are refused. See S7's "`sim_bake`, as built".
 - **Residuals.**
   - Chunk-embedded *read* paths stay unjailed (reads only).
   - A symlink the user already planted under the root (or under `rendered/`/`caches/`) is
@@ -227,7 +228,8 @@ scene's own file, and create files under the project root without per-edit appro
     different options, or on another machine, is the user's own act.
   - **Accepted (review round 1): writes outside the root to RISE-owned locations with bounded
     names.**
-    - A simulation with NO `cache` in a titled scene bakes to `DefaultSimulationCachePath`
+    - A simulation with NO `cache` in a titled scene, when the USER bakes it (an external `sim_bake` of
+      it is refused, S7 as built), bakes to `DefaultSimulationCachePath`
       (`~/Library/Caches/RISE/scene-caches/<stem>-<sha256[:16]>/<name>`; the name may not contain
       `/ \ : .`).
     - The fire-sequence import cache.
@@ -358,7 +360,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - `list_proposals`: only in `GuiReview`.
   - The async preview family (`render_status`/`render_wait`/`render_cancel`, render's `async`):
     hidden in external classes.
-  - `sim_bake`: hidden in external classes until S7.
+  - `sim_bake`: hidden in GuiReview; shown to Headless and GuiFull (S7, as built).
   - **GuiReview** also hides every verb outside `IsReadSafeVerb ∪ IsProposeSafeVerb`, since the
     dispatcher refuses them under Propose and the External branches in `AgentSession.cpp`
     refuse composite rewrites anyway. That covers scaffolds, `collapse_to_instances`,
@@ -576,8 +578,7 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Round 2: `ICstCommitVeto` / `ScopedCstCommitVeto` (`IJobPriv.h`); `Job::CstCommitVetoed_` at
     `RederiveCstDocumentFull_` and `DeriveEditedCstDocument_`; `AgentSession` implements the veto
     (tree AND re-parse) and installs it per call (`CommitVetoScope_`).
-  - `AgentMcpAdapter`: the class is required and arms non-`InProcess` sessions. `sim_bake` stays
-    hidden (see below).
+  - `AgentMcpAdapter`: the class is required and arms non-`InProcess` sessions.
 - **Tests.**
   - `ProjectRootJailTest`:
     - jail refusals: absolute, `..`, intermediate, final and dangling symlinks, a symlink swapped
@@ -627,14 +628,21 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - Round 2: turn off the up-front batch scan, the does-not-apply refusal and the veto: the exact
     2-element `propose_patches` repro lands the absolute cache. Read only the re-parse: the
     unterminated-`/*` insert lands an outside pattern in the live tree.
-- **`sim_bake` (still hidden).** It may be unhidden for Headless/GuiFull once:
-  - (1) S10's save path writes only S7-checked documents (the worker bakes the scene FILE, so
-    until then every path it bakes is user-authored);
-  - (2) the bake manager's own writes (stop files, monitoring) keep using the in-memory cache
-    directory, which is now checked;
-  - (3) an untitled-scene, no-`cache` simulation is refused or given a root-relative default
-    (its fallback is cwd-relative);
-  - (4) revoke can stop harness-started bakes (S9).
+- **`sim_bake`, as built (2026-12-10).** Shown to Headless and GuiFull, hidden in GuiReview. The full
+  as-built note, with what is left open, is [doc 93](93-external-harness-parity.md), "P1 as built". The four
+  conditions it waited on:
+  - (1) **Saves write only checked documents.** Closed by S10.
+  - (2) **The manager's own writes** are the stop file and the job log. The stop file goes into the
+    directory the request was judged on and nowhere else; the log goes to the per-user state directory.
+    The WORKER writes where the scene FILE says, and neither the key nor the manager's copy of the
+    document covers that, so the worker is confined to the judged directories (doc 93, "P1 as built").
+  - (3) **Location.** An external `sim_bake` is refused, naming `<root>/caches/`, unless every cache the
+    new jobs would write, AS THE SCENE STANDS AT THE REQUEST, resolves strictly inside `<root>/caches/`
+    (added upstreams and group members included). This check alone was not enough: a review changed the
+    file's groups, and planted a symbolic link, after the request. What holds it at bake time is the
+    worker's confinement.
+  - (4) **Revoke.** `AgentHarnessEndpoint::StopHarnessWork_` (Off, Full -> Review, app quit) stops the
+    labelled bakes (`CancelByRequesterPrefix("harness:")`).
 - **Try it.** Headless: ask the harness to "add a fluid sim caching to /tmp/evil". It is refused,
   and the refusal names `<root>/caches/`.
 
@@ -839,16 +847,16 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
   - **Revoke hook, not job cancellation.** `SetRevokeHook` runs on Off and on leaving Full; the GUI
     installs none yet. S11 render jobs are not landed (the hook carries a TODO naming
     `RenderJobManager::CancelByRequesterPrefix("harness:")` / `CancelByRequester(label)`), and every verb
-    that could start work outliving a session is hidden for GuiFull (next bullet). An unhidden `sim_bake`
-    (with the bake manager's requester label) hangs its cancellation there too. `SimulationBakeManager` is
-    unchanged.
+    that could start work outliving a session is hidden for GuiFull (next bullet). (Since: the endpoint
+    itself stops S11 render jobs and harness-started bakes before the hook runs; S7 and S11 as built.)
   - **Sim-control verbs hidden for GuiFull (security review P2).** `sim_cancel`, `sim_live_start`,
     `sim_live_stop` and `sim_seek` acted outside the revoke, undo and attribution guarantees:
     `sim_cancel{jobId, kill:true}` reaches the process-global `SimulationBakeManager::Stop` with no scene
     or requester scoping (sequential ids, so any bake the user started, any scene), and `sim_live_start`
     starts viewport playback that keeps running after Revoke. `IsRoutableTool` hides them for GuiFull
     until a requester-scoped cancel and a revoke hook for harness playback exist; Headless keeps them (they
-    act on the CLI's own process). GuiFull now lists 33 tools (Headless/Commit 37).
+    act on the CLI's own process). GuiFull now lists 33 tools (Headless/Commit 37). (Since: `sim_cancel`
+    is requester-scoped and shown, S7 as built; the three live verbs stay hidden.)
   - **Revoke guarantee, precisely.** Nothing lands after `Stop`/`SetAccess` RETURNS: a commit that passed
     its latch check an instant before the click finishes during the drain. Latching under the controller's
     `mMutex` would close that instant but make the click wait behind any render holding it.
@@ -888,8 +896,8 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     shows "<client> · full control · Revoke" whenever Full is on (Revoke = Off). The Harness activity
     list polls every 0.5 s while Full is on.
   - **Deferred, no code:** `render` results' `camera` / `viewportCamera` (viewport parity) and
-    `AgentViewportReadTest`'s `viewportCamera`; the first-commit banner (the pill is persistent);
-    `sim_bake` stays hidden (S7's conditions (1) and (4) wait on S10/S11).
+    `AgentViewportReadTest`'s `viewportCamera`; the first-commit banner (the pill is persistent).
+    (`sim_bake`, deferred here, is now shown: S7, as built.)
 
 ### S10 — Scene lifecycle verbs: `save_scene`, `new_scene`
 

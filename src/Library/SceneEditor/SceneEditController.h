@@ -306,7 +306,7 @@ namespace RISE
 			std::string   verb;               //!< the wire verb
 			std::string   summary;            //!< what landed (chunk, entity.param, n edits)
 			std::string   undoLabel;          //!< the undo-menu label of the step ("<name>: <verb> <summary>")
-			std::uint64_t headRevision = 0;   //!< the head revision AFTER the commit
+			std::uint64_t headRevision = 0;   //!< the head revision AFTER the commit (0: not a commit -- a bake or its cancel)
 			std::int64_t  timeMs = 0;         //!< wall clock (ms since the epoch)
 		};
 		static const std::size_t kAgentActivityCapacity = 256;
@@ -1164,8 +1164,10 @@ namespace RISE
 
 		//! Snapshot scene file identity, unsaved status, and simulations for SimulationBakeManager.
 		//! `blocking=false` returns false if busy; `checkUnsaved=false` skips full-file byte compare.
+		//! The compare normally runs only when the edit trackers say dirty; `alwaysCompareFile` runs it
+		//! regardless, so a file changed on disk behind a clean document is seen (`fileChangedOnDisk`).
 		bool GetSimulationBakeSnapshot( Simulation::BakeSceneSnapshot& snapshot, bool blocking,
-			std::string& error, bool checkUnsaved = true ) const;
+			std::string& error, bool checkUnsaved = true, bool alwaysCompareFile = false ) const;
 		//! Rebind `source`-backed simulated meshes and re-derive rigid-body transform keyframes when
 		//! bake manager `FramesGeneration` advances (poll on `RISE_API_SimulationBake_ChangeCounter`).
 		bool RefreshSimulationFrames( bool& refreshed, std::string& error );

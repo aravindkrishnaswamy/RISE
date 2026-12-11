@@ -33,6 +33,9 @@
 //     10. S11 render jobs: Revoke cancels the jobs harness sessions started.
 //     11. Doc 93 P3: a reference image and the scene target belong to one
 //         client session of one grant, and Review routes none of their verbs.
+//     12. Doc 93 P1 simulation bakes: Revoke stops the harness-started ones
+//         only (a real rise-sim worker: this program re-run with
+//         --rise-sim-worker).
 //
 //    POSIX only (fork, sockets, file modes); trivially passes on Windows.
 //
@@ -48,7 +51,10 @@
 #include "../src/Library/Job.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"
+#include "../src/Library/Simulation/SimulationBakeManager.h"
 #include "../src/Library/Simulation/SimulationProcess.h"
+#include "../src/Library/Simulation/SimulationWorker.h"
 
 #include <atomic>
 #include <chrono>
@@ -1325,8 +1331,15 @@ static void TestS9FullControl( const std::string& scenePath )
 		Check( HasMethodNotFound( rp.body ), "S9 resolve_proposal is unroutable for GuiFull (-32601): " + rp.body.substr( 0, 160 ) );
 		HttpResp lp = Post( ep.Port(), ep.Token(), sid, Call( 4, "list_proposals" ) );
 		Check( HasMethodNotFound( lp.body ), "S9 list_proposals is unroutable for GuiFull (-32601)" );
-		// S9 review (P2): the sim-control verbs are outside revoke / undo / attribution -- hidden.
-		for( const char* simCtl : { "sim_cancel", "sim_live_start", "sim_live_stop", "sim_seek" } ) {
+		// S7 as built: sim_bake and the (own-bakes-only) sim_cancel are shown.
+		for( const char* simBake : { "sim_bake", "sim_cancel" } ) {
+			Check( tl.body.find( std::string( "\"" ) + simBake + "\"" ) != std::string::npos,
+			       std::string( "S7 GuiFull tools/list shows " ) + simBake );
+			HttpResp sb = Post( ep.Port(), ep.Token(), sid, Call( 4, simBake, "{\"jobId\":1}" ) );
+			Check( !HasMethodNotFound( sb.body ), std::string( "S7 " ) + simBake + " is routable for GuiFull" );
+		}
+		// S9 review (P2): the live-simulation verbs are outside revoke / undo / attribution -- hidden.
+		for( const char* simCtl : { "sim_live_start", "sim_live_stop", "sim_seek" } ) {
 			Check( tl.body.find( std::string( "\"" ) + simCtl + "\"" ) == std::string::npos,
 			       std::string( "S9 GuiFull tools/list hides " ) + simCtl );
 			HttpResp sc = Post( ep.Port(), ep.Token(), sid, Call( 4, simCtl, "{\"jobId\":1,\"kill\":true}" ) );
@@ -1768,6 +1781,7 @@ static bool WaitJobRunning( const std::string& id, RenderJobInfo& j )
 
 static bool PidGone( std::uint64_t pid )
 {
+	if( pid <= 1 ) return false;
 	for( int i = 0; i < 300; ++i ) {
 		if( kill( static_cast<pid_t>( pid ), 0 ) != 0 && errno == ESRCH ) {
 			const std::string cmd = "ps -p " + std::to_string( pid ) + " -o pid= >/dev/null 2>&1";
@@ -1841,8 +1855,117 @@ static void TestS11RevokeCancelsRenderJobs( const std::string& scenePath )
 	S.Close();
 }
 
-int main()
+//! Doc 92 S7 + S9: Revoke stops the simulation bakes harness sessions started (Full -> Review and Off) and
+//! leaves the user's running.  The worker is the real `rise-sim` main, run by re-executing this program.
+static void TestS7RevokeStopsBakes( const std::string& scenePath )
 {
+	std::printf( "=== 12. P1 simulation bakes: Revoke stops harness-started bakes ===\n" );
+	using namespace RISE::Simulation;
+	SimulationBakeManager& bakes = SimulationBakeManager::Instance();
+	{
+		const std::string state = MakeDir( "s7_bake_state" );
+		BakeManagerSettings st;
+		st.workerCommand = { CurrentExecutablePath().string(), "--rise-sim-worker" };
+		st.gpuLock = state + "/gpu.lock";
+		st.stateDirectory = state;
+		st.pollMilliseconds = 40;
+		st.checkpointSeconds = 0;
+		st.maxCpuBakes = 4;
+		bakes.SetSettings( st );
+	}
+	LiveScene S;
+	Check( S.Open( scenePath ), "S7-B the scene opens" );
+	if( !S.job ) return;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "s7_bake_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+
+	auto waitRunning = [&]( std::uint64_t id, BakeJob& j ) {
+		for( int i = 0; i < 2000; ++i ) {
+			if( bakes.Job( id, j ) && j.state == BakeJobState::Running && j.framesWritten >= 1 ) return true;
+			if( bakes.Job( id, j ) && BakeJobTerminal( j.state ) ) return false;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
+		}
+		return false;
+	};
+	// The user's own bake (the app asks with no requester).
+	std::uint64_t user = 0;
+	BakeJob j;
+	{
+		BakeSceneSnapshot snap;
+		BakeRequest r;
+		r.simulations.push_back( "user_cloth" );
+		std::vector<std::uint64_t> ids;
+		Check( S.controller->GetSimulationBakeSnapshot( snap, true, err ) && bakes.RequestBake( snap, r, ids, err ) && ids.size() == 1,
+		       "S7-B the user's bake is queued: " + err );
+		if( !ids.empty() ) user = ids[0];
+		Check( waitRunning( user, j ), "S7-B the user's bake runs: " + j.lastError );
+	}
+	std::size_t activity = S.controller->ListAgentActivity( 0 ).size();
+	for( int round = 0; round < 2; ++round ) {
+		const bool viaStop = round == 1;
+		const std::string how = viaStop ? "Off (Stop)" : "Full -> Review";
+		if( !ep.IsRunning() ) Check( ep.Start( HarnessAccess::Full, opt, err ), "S7-B Start(Full): " + err );
+		if( ep.Access() != HarnessAccess::Full ) ep.SetAccess( HarnessAccess::Full );
+		HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		HttpResp st = Post( ep.Port(), ep.Token(), init.sessionId, Call( 50 + round, "sim_bake", "{\"simulation\":\"harness_cloth\"}" ) );
+		JsonValue v, inner; std::string e;
+		JsonParse( st.body, v, e );
+		JsonParse( v.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		const std::uint64_t id = static_cast<std::uint64_t>( inner.get( "jobId" ).asNumber() );
+		Check( inner.get( "ok" ).asBool() && waitRunning( id, j ), "S7-B a GuiFull session's bake runs (" + how + "): " + st.body.substr( 0, 300 ) );
+		Check( j.requester.rfind( "harness:claude-code#", 0 ) == 0, "S7-B its requester is the harness session label: " + j.requester );
+		const std::uint64_t pid = j.pid;
+		HttpResp foreign = Post( ep.Port(), ep.Token(), init.sessionId, Call( 60 + round, "sim_cancel",
+			"{\"jobId\":" + std::to_string( user ) + ",\"kill\":true}" ) );
+		Check( foreign.body.find( "started by this session" ) != std::string::npos, "S7-B sim_cancel refuses the user's job: " + foreign.body.substr( 0, 240 ) );
+		{
+			const std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+			Check( act.size() == activity + 1 && act.back().verb == "sim_bake" && act.back().summary == "harness_cloth" &&
+			       act.back().label == j.requester && act.back().undoLabel.empty(),
+			       "S7-B the bake is in the Harness activity list, and the refused cancel is not" );
+			activity = act.size();
+		}
+		if( viaStop ) ep.Stop(); else ep.SetAccess( HarnessAccess::Review );
+		Check( bakes.Wait( id, 15000, j ) && j.state == BakeJobState::Stopped && j.resumable,
+		       "S7-B " + how + " stopped the harness's bake at a checkpoint: " + BakeJobStateName( j.state ) );
+		Check( pid != 0 && PidGone( pid ), "S7-B and its worker process is gone" );
+		Check( bakes.Job( user, j ) && j.state == BakeJobState::Running, "S7-B the user's bake still runs after " + how + ": " + BakeJobStateName( j.state ) );
+	}
+	// Its own cancel is listed too; and a file changed on disk behind a clean window refuses the bake.
+	{
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		HttpResp init = Post( ep.Port(), ep.Token(), "", kInitClaude );
+		HttpResp st = Post( ep.Port(), ep.Token(), init.sessionId, Call( 70, "sim_bake", "{\"simulation\":\"harness_cloth\"}" ) );
+		HttpResp can = Post( ep.Port(), ep.Token(), init.sessionId, Call( 71, "sim_cancel", "{\"simulation\":\"harness_cloth\"}" ) );
+		std::vector<SceneEditController::AgentActivityEntry> act = S.controller->ListAgentActivity( 0 );
+		Check( act.size() == activity + 2 && act.back().verb == "sim_cancel" && act.back().summary == "harness_cloth",
+		       "S7-B the harness's own cancel is in the activity list: " + can.body.substr( 0, 240 ) );
+		BakeJob own;
+		if( bakes.LatestJob( SimulationBakeManager::SceneKey( scenePath ), "harness_cloth", own ) ) bakes.Wait( own.id, 15000, own );
+
+		Check( !S.controller->HasUnsavedChanges(), "S7-B (premise) the window's document is clean" );
+		{ std::ofstream f( scenePath.c_str(), std::ios::binary | std::ios::app ); f << "\n# changed outside RISE\n"; }
+		st = Post( ep.Port(), ep.Token(), init.sessionId, Call( 72, "sim_bake", "{\"simulation\":\"harness_cloth\"}" ) );
+		Check( st.body.find( "changed on disk" ) != std::string::npos, "S7-B a file changed on disk behind a clean window refuses the bake: " + st.body.substr( 0, 300 ) );
+		Check( S.controller->ListAgentActivity( 0 ).size() == act.size(), "S7-B a refused bake is not in the activity list" );
+	}
+	bakes.Stop( user, true, err );
+	Check( bakes.Wait( user, 15000, j ), "S7-B (cleanup) the user's bake is stopped" );
+	if( ep.IsRunning() ) ep.Stop();
+	S.Close();
+}
+
+int main( int argc, char** argv )
+{
+	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
+		std::string error;
+		RISE::Simulation::RegisterBuiltinSolvers( error );
+		return RISE::Simulation::WorkerMain( argc - 1, argv + 1 );
+	}
 	AgentSession::SetBuildPlanGateDefaultEnabled( false );
 	// Doc 92 S11: render jobs (the endpoint cancels them on revoke) live in a private scratch jobs dir,
 	// never the user's ~/Library/Caches/RISE/render-jobs.
@@ -1884,10 +2007,21 @@ int main()
 		const std::string s11dir = MakeDir( "s11_scenes" );
 		TestS11RevokeCancelsRenderJobs( WriteFile( s11dir + "/s11_scene.RISEscene", SceneText( "s11_marker" ) ) );
 	}
+	{
+		const std::string s7dir = MakeDir( "s7_bake_scenes" );
+		auto cloth = []( const char* name, const char* origin ) {
+			return std::string( "\ncloth_simulation\n{\n\tname " ) + name + "\n\tvertices_u 9\n\tvertices_v 9\n\tframes 200\n\tsubsteps 4\n"
+				"\tpace_ms 100\n\torigin " + origin + "\n\tcache caches/" + name + "\n\tpin u0v0\n\tpin u1v0\n}\n";
+		};
+		TestS7RevokeStopsBakes( WriteFile( s7dir + "/s7_bake.RISEscene", SceneText( "s7_bake_marker" ) +
+			cloth( "harness_cloth", "-0.5 1 0.5" ) + cloth( "user_cloth", "0.6 1 0.5" ) ) );
+	}
 
-	kill( other, SIGKILL );
-	int st = 0;
-	waitpid( other, &st, 0 );
+	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
+		kill( other, SIGKILL );
+		int st = 0;
+		waitpid( other, &st, 0 );
+	}
 
 	std::printf( "\nAgentHarnessEndpointTest: %d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

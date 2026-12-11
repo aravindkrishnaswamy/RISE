@@ -7,6 +7,8 @@ Full reference for the `sim_cancel` tool. The short description in tools/list ca
 
 Stop a bake. A queued job is cancelled. A running one stops at its next safe point, writes a checkpoint and ends `stopped` with resumable:true -- sim_bake the same simulation later to continue exactly where it stopped. Returns {cancelled,found,job,message?}; cancelled is true when the request was accepted (the job then goes stopping -> stopped: sim_wait for it). Needs commit autonomy.
 
+It reaches only the bakes your session started: the user's bake, another session's, and an unknown id all answer `cancelled:false, found:false`.
+
 ## Parameters
 
 - `jobId` (number): The job to stop (or give `simulation`).

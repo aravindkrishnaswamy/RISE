@@ -414,6 +414,25 @@ static void RunS8McpSubcommandChecks( const char* kBin )
 			       "S8 `rise mcp --scene` commits by default: insert_chunk applies" );
 		}
 	}
+	// (a2) `rise mcp --new <file>` is headless too: a render, which logs, leaves stdout to the protocol.
+	for( const bool joined : { false, true } ) {
+		std::string file = RISE::TestSupport::ScratchBaseDir();
+		if( !file.empty() && file.back() != '/' ) file += '/';
+		file += "rise_cli_new_" + std::to_string( (long)getpid() ) + ( joined ? "b" : "a" ) + ".RISEscene";
+		std::remove( file.c_str() );
+		const std::string req = insert +
+			"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"render\",\"arguments\":{\"width\":32,\"height\":24,\"samples\":1}}}\n";
+		std::vector<std::string> args = { "mcp" };
+		if( joined ) args.push_back( "--new=" + file ); else { args.push_back( "--new" ); args.push_back( file ); }
+		std::vector<std::string> lines; int rc = -1;
+		const bool ran = SpawnRise( kBin, args, req, lines, rc );
+		std::remove( file.c_str() );
+		std::string stray;
+		for( const std::string& l : lines ) { JsonValue env; std::string err; if( !JsonParse( l, env, err ) && stray.empty() ) stray = l; }
+		Check( ran && rc == 0 && lines.size() == 3 && stray.empty(),
+		       std::string( "`rise mcp --new" ) + ( joined ? "=" : " " ) + "<file>` with a render writes protocol frames only (" +
+		       std::to_string( lines.size() ) + " lines; first stray: " + stray.substr( 0, 120 ) + ")" );
+	}
 	// (b) --read-only refuses the same insert.
 	{
 		std::vector<std::string> lines; int rc = -1;
@@ -596,14 +615,14 @@ int Run()
 		       "SECOND response echoes id==2 (tools/list -- the notification in between produced no line)" );
 		if( ok ) {
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
-			Check( tools.isArray() && tools.size() == 55,
-			       "tools/list response lists exactly the 55 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P2's five clean-room verbs + P3's three image verbs + P4's four staged-build verbs)" );
+			Check( tools.isArray() && tools.size() == 56,
+			       "tools/list response lists exactly the 56 routable Headless verbs (doc 92 S3's 37 + S10 save_scene/new_scene + the S11 render jobs + doc 93 P2's five clean-room verbs + P3's three image verbs + P1's sim_bake + P4's four staged-build verbs)" );
 			bool hasHidden = false;
 			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();
-				if( n == "resolve_proposal" || n == "list_proposals" || n == "sim_bake" ) hasHidden = true;
+				if( n == "resolve_proposal" || n == "list_proposals" ) hasHidden = true;
 			}
-			Check( !hasHidden, "Headless tools/list hides resolve_proposal, list_proposals and sim_bake" );
+			Check( !hasHidden, "Headless tools/list hides resolve_proposal and list_proposals" );
 		}
 	}
 

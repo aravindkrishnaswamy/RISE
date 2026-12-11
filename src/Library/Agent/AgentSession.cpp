@@ -13767,6 +13767,9 @@ namespace RISE
 						p.patch.hasOccurrence ? p.patch.occurrence : 0,
 						p.patch.value.c_str() );
 				}
+				// As noteOwn on the live branch: the fallback below commits element by element, and the
+				// hand-off's head pin (doc 93 P2) must know each of those commits as this pass's own.
+				if( o.code >= 1 ) NoteOwnCommit_( mJob->GetCstHeadVersion() );
 				return o;
 			};
 			std::vector<CstBatchOutcome> oc( n );

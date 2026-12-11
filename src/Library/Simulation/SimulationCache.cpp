@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #endif
 #include <windows.h>
 #else
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -492,6 +494,51 @@ bool CreateDurableDirectory(const fs::path& path,std::string& error)
 
 // ---------------------------------------------------------------- cache location policy
 
+std::mutex confinementMutex;
+bool confined=false;
+std::vector<fs::path> confinedTo; // literals, as given
+DirectoryIdentity confinedRoot;
+
+bool ConfinementAllows(const fs::path& real)
+{
+	std::lock_guard<std::mutex> hold(confinementMutex);
+	if (confined && !SameDirectory(confinedRoot)) return false;
+	return !confined || std::find(confinedTo.begin(),confinedTo.end(),real)!=confinedTo.end();
+}
+
+bool RefuseWrite(std::string& error,const fs::path& asked,const fs::path& real)
+{
+	return Fail(error,"refused: "+asked.string()+(real==asked ? std::string() : " is really "+real.string()+", which")+
+		" is not a cache directory this bake may write (or its project root was moved or replaced)");
+}
+
+#if !defined(_WIN32)
+// The path the kernel gives an open directory (no links, whatever path opened it).
+bool DescriptorPath(int fd,fs::path& real)
+{
+#ifdef __APPLE__
+	char buffer[PATH_MAX];
+	if (::fcntl(fd,F_GETPATH,buffer)!=0) return false;
+	real=buffer;
+#else
+	std::error_code ec;
+	real=fs::read_symlink("/proc/self/fd/"+std::to_string(fd),ec);
+	if (ec) return false;
+#endif
+	return true;
+}
+
+// An opened cache directory about to be written: allowed by the confinement, and `mustBe` when stated.
+bool WritableDescriptor(int fd,const fs::path& asked,const fs::path& mustBe,std::string& error)
+{
+	if (!CacheWritesConfined() && mustBe.empty()) return true;
+	fs::path real;
+	if (!DescriptorPath(fd,real)) return Fail(error,"cannot tell where "+asked.string()+" really is");
+	if ((!mustBe.empty() && real!=mustBe) || !ConfinementAllows(real)) return RefuseWrite(error,asked,real);
+	return true;
+}
+#endif
+
 std::mutex trustedMutex;
 std::vector<fs::path> trustedRoots; // canonical, added through AddTrustedCacheRoot
 
@@ -580,6 +627,11 @@ bool SecureCacheDirectory(const fs::path& root,bool create,fs::path& location,st
 		return Fail(error,"cache directory is a symbolic link: "+wanted.string());
 	fs::path base;
 	if (!Canonical(existing,base)) return Fail(error,"invalid cache ancestor: "+existing.string());
+	if (create && CacheWritesConfined()) {
+		fs::path target=base;
+		for (auto it=missing.rbegin(); it!=missing.rend(); ++it) target/=*it;
+		if (!ConfinementAllows(target)) return RefuseWrite(error,wanted,target);
+	}
 #if defined(_WIN32)
 	location=base;
 	for (auto it=missing.rbegin(); it!=missing.rend(); ++it) location/=*it;
@@ -590,6 +642,10 @@ bool SecureCacheDirectory(const fs::path& root,bool create,fs::path& location,st
 	FindTrustedCacheRoot(base,start);
 	Descriptor current(::open(start.c_str(),O_RDONLY|O_DIRECTORY|O_CLOEXEC|(start==fs::path("/")?0:O_NOFOLLOW)));
 	if (current.fd<0) return Fail(error,"cannot open cache ancestor "+start.string());
+	if (create && CacheWritesConfined()) {   // the walk below follows no link: anchoring its start anchors all of it
+		fs::path real;
+		if (!DescriptorPath(current.fd,real) || real!=start) return Fail(error,"cache ancestor changed: "+start.string());
+	}
 	fs::path walked=start;
 	const fs::path below=base.lexically_relative(start);
 	std::vector<fs::path> components;
@@ -716,16 +772,202 @@ bool ReplaceFileDurably(const fs::path& directory,const std::string& name,const 
 	return ReplaceFileDurably(directory,name,Parts{{bytes.data(),bytes.size()}},error);
 }
 
-bool ReplaceFileDurably(const fs::path& directory,const std::string& name,const Parts& parts,std::string& error)
+namespace {
+bool ReplaceSidecar(const fs::path& directory,const std::string& name,const Parts& parts,std::string& error,
+	const fs::path& mustBe)
 {
 	if (!SidecarName(name)) return Fail(error,"invalid sidecar file name");
 	const std::string pending="."+name+".pending";
 #if defined(_WIN32)
+	if (!CheckCacheWriteAllowed(directory,error)) return false;
+	if (!mustBe.empty() && ResolveCacheDirectory(directory)!=mustBe) return RefuseWrite(error,directory,ResolveCacheDirectory(directory));
 	return WindowsWrite(directory,name,parts,true,error,pending.c_str());
 #else
 	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
 	if (dir.fd<0) return Fail(error,"cannot open sidecar directory");
+	if (!WritableDescriptor(dir.fd,directory,mustBe,error)) return false;
 	return SyncWrite(dir.fd,name,parts,true,error,pending.c_str());
+#endif
+}
+}
+
+bool ReplaceFileDurably(const fs::path& directory,const std::string& name,const Parts& parts,std::string& error)
+{
+	return ReplaceSidecar(directory,name,parts,error,fs::path());
+}
+
+bool ReplaceFileDurably(const fs::path& directory,const std::string& name,const Bytes& bytes,std::string& error,
+	const fs::path& mustBe)
+{
+	return ReplaceSidecar(directory,name,Parts{{bytes.data(),bytes.size()}},error,mustBe);
+}
+
+bool RemoveSidecarFile(const fs::path& directory,const std::string& name,std::string& error,const fs::path& mustBe)
+{
+	if (!SidecarName(name)) return Fail(error,"invalid sidecar file name");
+#if defined(_WIN32)
+	if (!CheckCacheWriteAllowed(directory,error)) return false;
+	if (!mustBe.empty() && ResolveCacheDirectory(directory)!=mustBe) return RefuseWrite(error,directory,ResolveCacheDirectory(directory));
+	std::error_code ec;
+	fs::remove(directory/name,ec);
+	return !ec || Fail(error,"cannot remove "+name);
+#else
+	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	if (dir.fd<0) return errno==ENOENT || Fail(error,"cannot open sidecar directory");
+	if (!WritableDescriptor(dir.fd,directory,mustBe,error)) return false;
+	return ::unlinkat(dir.fd,name.c_str(),0)==0 || errno==ENOENT || Fail(error,"cannot remove "+name);
+#endif
+}
+
+// ---------------------------------------------------------------- write confinement
+
+fs::path ResolveCacheDirectory(const fs::path& directory)
+{
+	std::error_code ec;
+	fs::path p=fs::absolute(directory,ec).lexically_normal();
+	if (ec || p.empty()) return fs::path();
+	if (p.filename().empty() && p!=p.root_path()) p=p.parent_path();
+	p=fs::weakly_canonical(p,ec);
+	return ec ? fs::path() : p;
+}
+
+bool SameDirectory(const DirectoryIdentity& identity)
+{
+	if (!identity.IsSet()) return true;
+#if defined(_WIN32)
+	return ResolveCacheDirectory(identity.path)==identity.path;
+#else
+	struct stat info{};
+	return ::lstat(identity.path.c_str(),&info)==0 && S_ISDIR(info.st_mode) &&
+		static_cast<std::uint64_t>(info.st_dev)==identity.device && static_cast<std::uint64_t>(info.st_ino)==identity.inode;
+#endif
+}
+
+CacheWriteConfinement::CacheWriteConfinement(const std::vector<fs::path>& literals,const DirectoryIdentity& root)
+{
+	std::lock_guard<std::mutex> hold(confinementMutex);
+	confined=true;
+	confinedTo=literals;
+	confinedRoot=root;
+}
+
+CacheWriteConfinement::~CacheWriteConfinement()
+{
+	std::lock_guard<std::mutex> hold(confinementMutex);
+	confined=false;
+	confinedTo.clear();
+	confinedRoot=DirectoryIdentity();
+}
+
+bool CacheWritesConfined()
+{
+	std::lock_guard<std::mutex> hold(confinementMutex);
+	return confined;
+}
+
+bool CheckCacheWriteAllowed(const fs::path& directory,std::string& error,const std::string& sub)
+{
+	if (!CacheWritesConfined()) return true;
+#if defined(_WIN32)
+	const fs::path real=ResolveCacheDirectory(directory);
+	if (!ConfinementAllows(real)) return RefuseWrite(error,directory,real);
+	return sub.empty() || ResolveCacheDirectory(directory/sub)==real/sub || RefuseWrite(error,directory/sub,ResolveCacheDirectory(directory/sub));
+#else
+	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	if (dir.fd<0) return Fail(error,"cannot open cache directory "+directory.string());
+	if (!WritableDescriptor(dir.fd,directory,fs::path(),error)) return false;
+	if (sub.empty()) return true;
+	Descriptor inner(::openat(dir.fd,sub.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	return inner.fd>=0 || Fail(error,"refused: "+(directory/sub).string()+" is not a directory of this cache");
+#endif
+}
+
+#if !defined(_WIN32)
+namespace {
+// `fd` is consumed.  One stat per file (its link count is nowhere cheaper).
+bool WalkSideOutput(int fd,const fs::path& shown,unsigned depth,std::string& error)
+{
+	const auto refuse=[&](const char* name,const char* what) {
+		return Fail(error,"refused: "+(shown/name).string()+" is "+what+"; a solver writing its side output could follow it out of the cache");
+	};
+	DIR* dir=::fdopendir(fd);
+	if (!dir) { ::close(fd); return Fail(error,"cannot list "+shown.string()); }
+	struct Close { DIR* d; ~Close(){::closedir(d);} } close{dir};
+	if (depth>16) return Fail(error,"refused: "+shown.string()+" is nested too deeply for a side output");
+	for (;;) {
+		errno=0;
+		const dirent* e=::readdir(dir);
+		if (!e) return errno==0 || Fail(error,"cannot list "+shown.string());
+		const char* name=e->d_name;
+		if (std::strcmp(name,".")==0 || std::strcmp(name,"..")==0) continue;
+		struct stat info{};
+		if (::fstatat(::dirfd(dir),name,&info,AT_SYMLINK_NOFOLLOW)!=0) {
+			if (errno==ENOENT) continue;
+			return Fail(error,"cannot inspect "+(shown/name).string());
+		}
+		if (S_ISREG(info.st_mode)) {
+			if (info.st_nlink>1) return refuse(name,"a file with another hard link");
+		} else if (S_ISDIR(info.st_mode)) {
+			const int inner=::openat(::dirfd(dir),name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+			if (inner<0) {
+				if (errno==ENOENT) continue;
+				return refuse(name,"not a directory that can be opened");
+			}
+			if (!WalkSideOutput(inner,shown/name,depth+1,error)) return false;
+		} else return refuse(name,S_ISLNK(info.st_mode) ? "a symbolic link" : "neither a file nor a directory");
+	}
+}
+}
+#endif
+
+bool CheckSideOutputTree(const fs::path& directory,const std::string& sub,std::string& error)
+{
+	if (sub.empty() || !CacheWritesConfined()) return true;
+#if defined(_WIN32)
+	if (!CheckCacheWriteAllowed(directory,error,sub)) return false;
+	std::error_code ec;
+	for (fs::recursive_directory_iterator it(directory/sub,ec),end; !ec && it!=end; it.increment(ec)) {
+		const auto st=it->symlink_status(ec);
+		if (ec || (st.type()!=fs::file_type::regular && st.type()!=fs::file_type::directory) ||
+			(st.type()==fs::file_type::regular && it->hard_link_count(ec)>1))
+			return Fail(error,"refused: "+it->path().string()+" is a link or not a file; a solver could follow it out of the cache");
+	}
+	return !ec || Fail(error,"cannot list "+(directory/sub).string());
+#else
+	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	if (dir.fd<0) return Fail(error,"cannot open cache directory "+directory.string());
+	if (!WritableDescriptor(dir.fd,directory,fs::path(),error)) return false;
+	const int inner=::openat(dir.fd,sub.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+	if (inner<0) return Fail(error,"refused: "+(directory/sub).string()+" is not a directory of this cache");
+	return WalkSideOutput(inner,directory/sub,0,error);
+#endif
+}
+
+CacheDirectoryAnchor::~CacheDirectoryAnchor()
+{
+#if !defined(_WIN32)
+	if (previous_>=0) {
+		const int rc=::fchdir(previous_);
+		(void)rc;   // it was the working directory a moment ago; nothing better to do if it is gone
+		::close(previous_);
+	}
+#endif
+}
+
+bool CacheDirectoryAnchor::Enter(const fs::path& directory,std::string& error)
+{
+	base_=directory;
+	if (!CacheWritesConfined()) return true;
+#if defined(_WIN32)
+	return CheckCacheWriteAllowed(directory,error);
+#else
+	Descriptor dir(::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC));
+	if (dir.fd<0) return Fail(error,"cannot open cache directory "+directory.string());
+	if (!WritableDescriptor(dir.fd,directory,fs::path(),error)) return false;
+	previous_=::open(".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+	if (previous_<0 || ::fchdir(dir.fd)!=0) return Fail(error,"cannot enter cache directory "+directory.string());
+	base_=fs::path();
+	return true;
 #endif
 }
 
@@ -823,6 +1065,7 @@ bool DurableSidecarWriter::Begin(const fs::path& directory,const std::string& na
 #else
 	dir_=::open(directory.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
 	if (dir_<0) return Fail(error,"cannot open sidecar directory");
+	if (!WritableDescriptor(dir_,directory,fs::path(),error)) { Abandon(); return false; }
 	if (::unlinkat(dir_,pending_.c_str(),0)!=0 && errno!=ENOENT) { Abandon(); return Fail(error,"cannot clean interrupted sidecar write"); }
 	file_=::openat(dir_,pending_.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
 	if (file_<0) { Abandon(); return Fail(error,"cannot create staged sidecar file"); }
@@ -1183,6 +1426,7 @@ struct CacheWriter::Lock {
 	bool Acquire(const fs::path& root,bool wait,std::string& error) {
 		dir.fd=::open(root.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
 		if (dir.fd<0) return Fail(error,"cannot open cache directory");
+		if (!WritableDescriptor(dir.fd,root,fs::path(),error)) return false;
 		file.fd=::openat(dir.fd,"writer.lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
 		struct stat info{};
 		if (file.fd<0 || ::fstat(file.fd,&info)!=0 || !S_ISREG(info.st_mode))

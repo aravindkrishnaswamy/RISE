@@ -93,7 +93,7 @@ scene path, `--pid <n>` matches the process; with neither, the newest window win
 must be inside it); there is never a working-directory default. `--root` WIDENS the jail: every
 directory under it becomes writable to `copyTo` / `new_scene` (new files only) and to the
 `rendered/` / `caches/` output rule. The root is that directory, not its name: if it is moved or
-replaced while a session is open, saves, image reads and render-job deliveries are refused until
+replaced while a session is open, saves, image reads, simulation bakes and render-job deliveries are refused until
 it is back or the scene is reopened. Point it at the project directory, never at your home folder
 or a directory that holds unrelated work.
 
@@ -128,7 +128,9 @@ Posture per class (doc 92 section 3.2, as built):
 | `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
 | `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
 | `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
-| `sim_cancel` / `sim_live_start` / `sim_live_stop` / `sim_seek` | shown | shown | hidden |
+| `sim_bake` (S7; from the saved scene, only into the root's `caches/`) | shown | hidden | shown |
+| `sim_cancel` (only bakes this session started) | shown | hidden | shown |
+| `sim_live_start` / `sim_live_stop` / `sim_seek` | shown (answer `supported:false`) | hidden | hidden |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -166,8 +168,14 @@ after 5 s; call again.
   "<client> - full control" with a **Revoke** button. Switching to **Off** (or Revoke, which
   sets Off) is the revoke: no harness edit lands after it begins, the record is removed, every
   harness session is dropped, and render jobs the harness started are cancelled (queued ones
-  end at once, running ones are interrupted and then killed). Moving from Full to Review does
-  the same cancellation. Jobs started in the app or by a headless session are not touched.
+  end at once, running ones are interrupted and then killed). Simulation bakes the harness
+  started stop at a checkpoint and can be resumed; one that has not stopped after 30 s is killed.
+  Moving from Full to Review does the same. Quitting the app also asks them to stop, but nothing is
+  left to kill one that does not, and after a crash or a force quit they keep running (within their
+  limits, section 8) until you open the scene again, look at the Simulations panel, and revoke; that
+  asks them to stop and does not kill them. Jobs and bakes started in the app or by a headless session
+  are not touched, nor is a harness's bake once you ask for that bake yourself (a second RISE window
+  with the same scene does not know that you did, and its revoke can still stop it at a checkpoint).
 - **Path rule (S7).** A NEW output location a harness writes into scene text (a render
   `pattern`, a hyperspectral prefix, a simulation `cache`) must land strictly inside the project
   root's `rendered/` (file outputs) or `caches/` (simulation caches), with no `..` and no `~`;
@@ -406,7 +414,15 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
 - The worker never writes under your project: it renders into a private per-user job directory
   and RISE copies the result into `<root>/rendered/`. The scene needs a project root, so an
   untitled scene is refused. Start is also refused while any simulation in the scene is not
-  baked and current; `sim_bake` is hidden from external sessions, so bake in the app first.
+  baked and current: `save_scene`, `sim_bake`, `sim_wait`, then start the job. `sim_bake` runs
+  from the saved file and writes only inside `<root>/caches/`. A simulation whose cache is
+  elsewhere, or that names no `cache`, is refused until you set `cache caches/<name>` on it or
+  bake it in the app.
+- **A harness can replace your bakes inside `<root>/caches/`.** `sim_bake` with `force`, or after a
+  parameter changed, rebakes the cache the scene names, whoever made it. Keep a bake you want to keep
+  outside `caches/`.
+- Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
+  checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
 - Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)

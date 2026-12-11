@@ -1481,6 +1481,38 @@ static void TestGuideExamples()
 	Check( examples >= 12, "8.9 (premise) the examples were found (" + std::to_string( examples ) + ")" );
 }
 
+//////////////////////////////////////////////////////////////////////
+// 9. An answer whose batch falls back to one commit per chunk
+//////////////////////////////////////////////////////////////////////
+
+//! Several broken chunks exhaust the batch's isolation budget, and every good
+//! chunk is then its own commit.  Those commits are the pass's own: the head pin
+//! must not take the second one for someone else's edit.
+static void TestChunkByChunkLanding( const std::string& scenePath )
+{
+	std::printf( "=== 9. an answer that lands chunk by chunk ===\n" );
+	const std::string broken = std::string( kElementGood ) +
+		"standard_object\n{\n\tname lantern_ghost_a\n\tgeometry lantern_body_geo\n\tmaterial lantern_no_mat\n}\n"
+		"standard_object\n{\n\tname lantern_ghost_b\n\tgeometry lantern_no_geo\n\tmaterial lantern_mat\n}\n";
+	for( int c = 0; c < 4; ++c ) {
+		const bool live = ( c & 1 ) != 0, rootThere = ( c & 2 ) != 0;   // a root left by an earlier attempt: no commit of this pass comes first
+		const std::string L = std::string( live ? "9 GuiFull" : "9 Headless" ) + ( rootThere ? ", root already there: " : ": " );
+		Rig ext;
+		ext.Load( scenePath, live );
+		ext.job->ForTest_SetCstBatchIsolationBudget( 0 );   // straight to the per-chunk fallback
+		AgentMcpAdapter& h = ext.Harness( live ? McpSessionClass::GuiFull : McpSessionClass::Headless, scenePath );
+		if( rootThere )
+			Tool( h, "insert_chunk", With( Obj(), "chunkText", "standard_object\n{\n\tname lantern_element_root\n}\n" ) );
+		const Asked q = Ask( h, "build_element", With( With( Obj(), "element", "lantern" ), "height", 0.8 ) );
+		const JsonValue r = Tool( h, "build_element", Answer( q.ticket, broken ) );
+		Check( r.get( "ok" ).asBool( false ) && r.get( "landed" ).size() == 4 && r.get( "rejected" ).size() == 2,
+		       L + "every good chunk lands and only the broken ones are refused: " + JsonSerialize( r ).substr( 0, 300 ) );
+		Check( !r.get( "documentMoved" ).asBool( false ) && r.get( "step" ).asString() == "repair" &&
+		       r.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( ext.Head().revision ),
+		       L + "nobody else edited, so the repair step is offered against the head the last chunk left" );
+	}
+}
+
 int main()
 {
 	std::printf( "=== AgentCompletionHandoffTest ===\n" );
@@ -1500,6 +1532,7 @@ int main()
 	TestRefusalReasonsAndBounds( scene );
 	TestHouseBans( scene );
 	TestGuideExamples();
+	TestChunkByChunkLanding( scene );
 	std::error_code ec;
 	std::filesystem::remove_all( ScratchDir(), ec );
 	std::printf( "AgentCompletionHandoffTest: %d passed, %d failed\n", g_pass, g_fail );

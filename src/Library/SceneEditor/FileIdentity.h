@@ -51,6 +51,14 @@ namespace RISE
     /// Defined in SaveEngine.cpp (its sole library consumer besides
     /// Job::RefreshCstLoadFileIdentity; no dedicated .cpp TU).
     FileIdentity CaptureFileIdentity( const char* path );
+
+    /// Both captured, and the same file with the same contents as far as the
+    /// metadata says.
+    inline bool SameFileIdentity( const FileIdentity& a, const FileIdentity& b )
+    {
+        return a.captured && b.captured && a.sizeBytes == b.sizeBytes && a.mtimeSec == b.mtimeSec &&
+               a.mtimeNsec == b.mtimeNsec && a.deviceId == b.deviceId && a.fileId == b.fileId;
+    }
 }
 
 #endif

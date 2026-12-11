@@ -32,6 +32,7 @@
 #define RISE_SIMULATION_SIMULATION_BAKE_MANAGER_H
 
 #include "SceneSimulation.h"
+#include "SimulationCache.h"   // DirectoryIdentity
 
 #include <atomic>
 #include <chrono>
@@ -47,6 +48,16 @@
 #include <vector>
 
 namespace RISE { namespace Simulation {
+
+//! Limits on LABELLED bakes (BakeRequest::requester: ones an external agent
+//! session asked for).  The user's own bakes have none of them.
+//! Active at once, queued ones included, for ALL labels of one kind together
+//! (the text before the first ':', so every "harness:..." session shares it and
+//! a client that reconnects under a new label gets no new allowance).
+constexpr unsigned kLabelledBakesAtOnce = 4;
+constexpr unsigned kLabelledBakeWallSeconds = 6 * 60 * 60;               // then it stops at a checkpoint, resumable
+constexpr std::uint64_t kLabelledBakeDiskBytes = std::uint64_t(32) << 30; // per bake, over the caches it writes; the same
+constexpr unsigned kRevokeGraceSeconds = 30;                             // then a revoked worker this manager started is killed
 
 enum class BakeJobState {
 	Queued,        // waiting for its upstream, a CPU slot, this manager's GPU slot or memory (see waitingFor)
@@ -64,6 +75,11 @@ bool BakeJobTerminal(BakeJobState state);
 
 struct BakeJob {
 	std::uint64_t id = 0;                 // unique in this process, increasing (the queue order)
+	std::string requester;                // who asked (BakeRequest::requester); "" = the user or the app, or an adopted worker
+	//! An adopted worker's own record of who asked.  It comes from a file in the
+	//! cache directory, so it is only ever used to let a revoke stop the job
+	//! (CancelByRequesterPrefix); it gives nobody the right to cancel it.
+	std::string recordedRequester;
 	std::string scene;                    // the scene file the worker bakes (canonical absolute path)
 	std::string simulation, solverId;
 	std::string backend;                  // Capabilities::backend as planned ("" = not stated)
@@ -95,6 +111,9 @@ struct BakeJob {
 struct BakeSceneSnapshot {
 	std::filesystem::path scene;          // its scene file; empty when it was never saved
 	bool unsavedChanges = false;          // the document differs from that file
+	//! ... and the file is not the one that was loaded or last saved: someone
+	//! changed it on disk (filled in only when the bytes were compared).
+	bool fileChangedOnDisk = false;
 	std::vector<SceneSimulationStatus> simulations; // Job::DescribeSimulations of the loaded document, in dependency order
 };
 
@@ -103,6 +122,29 @@ struct BakeRequest {
 	bool all = false;                     // every simulation with a solver
 	bool staleOnly = false;               // with `all`: only those not complete with their current key ("bake all stale")
 	bool force = false;                   // rebake the named ones even when complete (not their upstreams)
+	//! Who asks, recorded on the jobs this request creates (doc 92 S7: an
+	//! agent session's label, e.g. "harness:claude-code#1"; see
+	//! CancelByRequesterPrefix).  "" = the user or the app.  An unlabelled
+	//! request that finds a labelled job already active takes it over (its
+	//! label is cleared): the user now wants that bake too.  A request that
+	//! sets a label must also set `admit`: a labelled job without the caches it
+	//! was admitted for is never started.
+	std::string requester;
+	//! Optional policy on WHERE the request may write: called for every
+	//! simulation whose cache a new job would write (upstreams it adds and a
+	//! group's members included), "" = allowed, else the refusal; one refusal
+	//! refuses the whole request and queues nothing.  When set, the worker is
+	//! CONFINED to the canonical directories `admit` was shown (--expect-cache,
+	//! --expect-upstream): it writes no other, and refuses a scene file whose
+	//! caches, group or upstreams have changed by the time the job starts.
+	//! Such a request may not name a simulation the worker's command line
+	//! could misread.  Runs under the manager's lock: it must not call the
+	//! manager.
+	std::function<std::string(const SceneSimulationStatus&)> admit;
+	//! With `admit`: the project root it judges by, as the directory itself.  A
+	//! root that was moved or replaced refuses the request, the start of its
+	//! jobs (--expect-root) and every later write, the stop file's included.
+	DirectoryIdentity root;
 };
 
 struct BakeEvent {
@@ -128,6 +170,11 @@ struct BakeManagerSettings {
 	std::uint64_t memoryBudget = 0;
 	unsigned pollMilliseconds = 250;      // monitor cadence (status records are small; >= 20)
 	double checkpointSeconds = -1;        // < 0: the worker's default; else --checkpoint-seconds
+	// The labelled-bake limits (tests lower them).
+	unsigned labelledBakesAtOnce = kLabelledBakesAtOnce;
+	double labelledWallSeconds = kLabelledBakeWallSeconds;
+	std::uint64_t labelledDiskBytes = kLabelledBakeDiskBytes;
+	double revokeGraceSeconds = kRevokeGraceSeconds;
 };
 
 class SimulationBakeManager {
@@ -177,13 +224,30 @@ public:
 	//! safe point (stop file, and SIGINT on POSIX): it checkpoints and ends
 	//! Stopped, resumable.  `kill` ends the process at once (no checkpoint:
 	//! a resume continues from the last periodic checkpoint) -- only on an
-	//! explicit request.
-	bool Stop(std::uint64_t job, bool kill, std::string& error);
+	//! explicit request, and for an adopted worker only when the process its
+	//! record names is a rise-sim of this user (else refused; the same test
+	//! guards the SIGINT).  With `onlyRequester`, a job with any other requester
+	//! label is refused exactly like an unknown id (checked under the lock).
+	bool Stop(std::uint64_t job, bool kill, std::string& error, const std::string* onlyRequester = nullptr);
 	//! The active job of (scene, simulation), stopped as Stop does.
 	bool StopSimulation(const std::string& scene, const std::string& simulation, bool kill, std::uint64_t* job,
-		std::string& error);
+		std::string& error, const std::string* onlyRequester = nullptr);
 	//! Cancels every queued job of `scene` ("" = every scene); the count.
 	unsigned CancelQueued(const std::string& scene);
+	//! Doc 92 S9: stops every active job whose requester starts with `prefix`
+	//! (non-empty; "harness:" is what a revoke passes): queued ones are
+	//! cancelled, running ones checkpoint and end Stopped (resumable), also
+	//! one whose worker is still starting, and one adopted from another
+	//! process whose status record carries such a label.  A worker THIS MANAGER
+	//! STARTED that has not stopped after the grace period
+	//! (kRevokeGraceSeconds) is killed with its process group by the monitor; a
+	//! manager that is gone by then kills nothing (the worker still stops at
+	//! its next safe point).  An adopted one is never killed here: its record
+	//! is a file that may name any process, so it gets the stop file, and
+	//! SIGINT only when the process it names really is a rise-sim of this user.
+	//! A bake being stopped this way cannot be joined (RequestBake refuses).
+	//! Non-blocking; the count.
+	unsigned CancelByRequesterPrefix(const std::string& prefix);
 
 	std::vector<BakeJob> Jobs(const std::string& scene = std::string()) const; // "" = every scene; id order
 	bool Job(std::uint64_t id, BakeJob& job) const;
@@ -231,6 +295,9 @@ private:
 	bool AttachLocked_(const BakeSceneSnapshot& scene, std::vector<BakeEvent>& events);
 	Entry* Active_(const std::string& scene, const std::string& simulation);
 	Entry& NewEntry_(const std::string& scene, const SceneSimulationStatus& s);
+	bool WriteStopFile_(const Entry& e, std::string& error) const;
+	bool MaySignal_(const Entry& e) const;
+	void Interrupt_(Entry& e);
 	bool StopLocked_(Entry& e, bool kill, std::vector<BakeEvent>& events, std::string& error);
 	void Dispatch_(std::vector<BakeEvent>& events);
 	unsigned VerifyCachesLocked_(std::vector<BakeEvent>& events);
