@@ -11,6 +11,7 @@ namespace RISE { namespace Simulation {
 
 class MeshCacheSource;
 class PointsCacheSource;
+class GridCacheSource;
 
 //! One time-varying asset's frames on the scene timeline.  Times are scene
 //! seconds; `start` / `end` are the first and last frame of the cache's time
@@ -18,7 +19,7 @@ class PointsCacheSource;
 //! the first one (end of the drawable baked range).
 struct TimelineRange
 {
-	enum Kind { SimulatedMesh = 0, FireMedium = 1, SimulatedPoints = 2 /* M7 prerequisites */ };
+	enum Kind { SimulatedMesh = 0, FireMedium = 1, SimulatedPoints = 2 /* M7 prerequisites */, SimulatedGrid = 3 };
 	enum State { Complete = 0, Partial = 1, Baking = 2, Live = 3 };
 	std::string name;
 	Kind kind = SimulatedMesh;
@@ -42,6 +43,9 @@ bool DescribeMeshSource( const MeshCacheSource& source, bool availability,
 
 //! M7 prerequisites: the same for a simulated points binding (disk caches only).
 bool DescribePointsSource( const PointsCacheSource& source, bool availability,
+	TimelineRange& range, std::string& error );
+
+bool DescribeGridSource( const GridCacheSource& source, bool availability,
 	TimelineRange& range, std::string& error );
 
 //! The last frame index of the run of present frames starting at the
