@@ -11,7 +11,7 @@ render job with an edit made while it runs, stale bases and tickets, paths outsi
 project root, and a revert.  Every line the server prints on stdout must be JSON.
 
 Prints a timing table; exits 0 if every assertion held, 1 otherwise, 2 if the server died
-or stopped answering.  Standard library only; about 30 seconds on a development Mac.
+or stopped answering.  Standard library only; about 5 seconds on a development Mac.
 """
 import argparse
 import json
@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 import threading
 import time
 
@@ -151,6 +152,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("binary", help="path to the rise executable (bin/rise, or RISE-GUI.app/Contents/MacOS/rise)")
     ap.add_argument("--keep", action="store_true", help="keep the temporary project directory")
+    ap.add_argument("--media-path", help="RISE_MEDIA_PATH for the server (default: the repository this script is in)")
     ap.add_argument("--call-timeout", type=float, default=120.0, help="seconds to wait for one answer (default 120)")
     args = ap.parse_args()
     binary = os.path.abspath(args.binary)
@@ -161,8 +163,10 @@ def main():
     root = tempfile.mkdtemp(prefix="rise_stress_")
     scene = os.path.join(root, "stress.RISEscene")
     env = dict(os.environ)
+    # The media path (skills, templates) is the repository this script lives in, never an inherited value:
+    # one that points at another checkout gives misleading failures.  --media-path overrides it.
     here = os.path.dirname(os.path.abspath(__file__))
-    env.setdefault("RISE_MEDIA_PATH", os.path.dirname(here) + os.sep)
+    env["RISE_MEDIA_PATH"] = (args.media_path or os.path.dirname(here)).rstrip(os.sep) + os.sep
     t_start = time.perf_counter()
     srv = Server(binary, scene, root, env, args.call_timeout)
     step = Steps()
@@ -173,22 +177,29 @@ def main():
         print("SERVER DIED: %s" % e)
         FAILURES.append("server died: %s" % e)
         code = 2
-    status = srv.close()
-    check(status == 0 or code == 2, "the server exits cleanly when its input closes (status %s)" % status)
-    check(not STDOUT_VIOLATIONS, "stdout carried only JSON (%d stray lines: %s)" % (len(STDOUT_VIOLATIONS), STDOUT_VIOLATIONS[:2]))
-
-    total = time.perf_counter() - t_start
-    print("\n%-58s %8s" % ("step", "seconds"))
-    for name, secs in TIMINGS:
-        print("%-58s %8.2f" % (name, secs))
-    print("%-58s %8.2f" % ("total", total))
-    print("\n%d checks passed, %d failed" % (PASS, FAIL))
-    for f in FAILURES:
-        print("  - " + f)
-    if not args.keep:
-        shutil.rmtree(root, ignore_errors=True)
-    else:
-        print("project kept at " + root)
+    except Exception:
+        # An unexpected failure of the script or of an answer's shape: report it as a failure, then still
+        # print the summary and clean up.
+        tb = traceback.format_exc()
+        print(tb)
+        FAILURES.append("unexpected exception in step '%s': %s" % (step.name, tb.strip().splitlines()[-1]))
+        code = 2
+    finally:
+        status = srv.close()
+        check(status == 0 or code == 2, "the server exits cleanly when its input closes (status %s)" % status)
+        check(not STDOUT_VIOLATIONS, "stdout carried only JSON (%d stray lines: %s)" % (len(STDOUT_VIOLATIONS), STDOUT_VIOLATIONS[:2]))
+        total = time.perf_counter() - t_start
+        print("\n%-58s %8s" % ("step", "seconds"))
+        for name, secs in TIMINGS:
+            print("%-58s %8.2f" % (name, secs))
+        print("%-58s %8.2f" % ("total", total))
+        print("\n%d checks passed, %d failed" % (PASS, FAIL))
+        for f in FAILURES:
+            print("  - " + f)
+        if not args.keep:
+            shutil.rmtree(root, ignore_errors=True)
+        else:
+            print("project kept at " + root)
     if code:
         return code
     return 0 if FAIL == 0 else 1

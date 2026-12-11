@@ -264,7 +264,7 @@ Measured at the doc 93 P6 build, headless unless noted:
 The in-app agent's system prompt carries working rules that a harness never sees: how to co-edit with
 the user, batching `read_schema`, which mutation path to take, what to verify with a render and what
 not to, the build cadence, how to patch an unnamed chunk, and what to say afterwards.
-`skills/agent/working-with-rise.md` (about 7.6 KB) is those rules written for a harness: your own model,
+`skills/agent/working-with-rise.md` (about 8 KB, with a short paragraph on the posture you have: Full and Commit apply, Review stages, Read refuses; an untitled scene has no project root) is those rules written for a harness: your own model,
 subagents for the five passes, `save_scene`, render jobs, `sim_bake`, reference images. The
 `instructions` string, the `rise_build_scene` prompt and the first line of the `read_skill` index all point
 at it. It is external-only: the in-app skill index, and so the in-app system prompt, do not list it, and
@@ -381,11 +381,13 @@ file, and by `new_scene`. Neither touches the document or the undo stack, so bot
 ### Which camera: `renderCamera`, `viewportCamera`, `sameView` (GUI Review and Full)
 
 Under a RISE window, a successful `render` also returns `renderCamera` (the camera the render used:
-`source` is `scene`, `override`, `view` or `auto`, with `location`, `lookat`, `up`, `fov`, and `name`),
-`viewportCamera` (the camera the window's viewport shows now, `source: scene_camera` or `free_fly`, the
-same fields) and `sameView` (true when the two agree). `read_viewport` carries `viewportCamera`, read in
-the same moment as its pixels. So a harness can tell whether the user is looking at the view it just
-rendered: after the user has orbited the viewport it is `free_fly`, and `sameView` is false. A headless
+`source` is `scene`, `override`, `view` or `auto`), `viewportCamera` (the camera the window's viewport
+shows now: `source` is `scene_camera`, `free_fly` or `named_view`, with `name` where it has one) and
+`sameView`. `read_viewport` carries `viewportCamera`, read in the same moment as its pixels. A camera
+is `{kind, location, lookat, up, fov?, optics?, cameraArgument}`. The pose is the effective one, the
+user's orbit and roll included, and `cameraArgument` is it in the form `render{camera}` takes, so
+passing it back draws the same picture (for an external session `camera` replaces the camera's orbit and
+roll). `sameView` is true when kind, eye, viewing direction, up, fov and optics all agree. A headless
 session has no viewport and none of these fields.
 
 ### Measuring a harness
@@ -442,7 +444,7 @@ modified. Scenarios that attach images or need `propose` autonomy cannot run thi
 
 ### Stress test: `tools/harness_stress.py`
 
-`tools/harness_stress.py <path-to-rise>` (Python standard library only; a few seconds) starts `rise mcp
+`tools/harness_stress.py <path-to-rise>` (Python standard library only; about 5 seconds) starts `rise mcp
 --new` in a temporary project and drives it as a harness would, asserting on every result: the
 instructions and `tools/list` budgets, the guide first in the index, the strict-argument refusal, a
 `file_build_plan`, a `build_element` hand-off whose answer holds a forbidden light, a wrong prefix and an

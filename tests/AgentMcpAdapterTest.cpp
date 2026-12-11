@@ -41,6 +41,7 @@
 #include <functional>
 #include <memory>
 #include <map>
+#include <regex>
 #include <set>
 #include <string>
 // Round-8 review P2: per-process temp filenames -- see WriteTemp below.
@@ -2137,6 +2138,86 @@ int main()
 					const bool unknown = r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "unknown argument" ) != std::string::npos;
 					Check( !unknown, "P6 '" + name + "." + p.first + "' is declared, so it is not refused as unknown" );
 				}
+			}
+		}
+		// The other direction: every argument a handler READS is declared.  The loop above proves a declared
+		// argument is accepted; this proves there is no argument that works only because nobody refused it
+		// (the failure that strictness would turn into a break).  Source level: for each verb block in the
+		// handlers, the keys read from `params` (params.find/get/has("k"), Parse...(params, "k"),
+		// ParseJobId(params)) must be among the properties some external class lists for that verb.
+		{
+			struct Reasoned { const char* verb; const char* key; const char* reason; };
+			static const Reasoned kReadButNotListed[] = {
+				{ "render", "async", "async submission is not offered to external sessions (the tool text says so); refused as unknown on purpose" },
+				{ "replace_geometry_scaffold", "tone", "read only to refuse volume_bank with its real reason; accepted by the strict check for that" },
+			};
+			std::map<std::string, std::set<std::string> > listedProps;
+			for( McpSessionClass cls : { McpSessionClass::Headless, McpSessionClass::GuiFull, McpSessionClass::GuiReview } )
+				for( AgentAutonomy aut : { AgentAutonomy::Commit, AgentAutonomy::Read, AgentAutonomy::Propose } ) {
+					AgentMcpAdapter a( nullptr, aut, cls );
+					JsonValue env = ParseResponse( a.HandleLine( Req( 9930, "tools/list", JsonValue::MakeObject() ) ), 9930 );
+					const JsonValue& tools = env.get( "result" ).get( "tools" );
+					for( std::size_t i = 0; i < tools.size(); ++i )
+						for( const auto& pm : tools.at( i ).get( "inputSchema" ).get( "properties" ).members() )
+							listedProps[ tools.at( i ).get( "name" ).asString() ].insert( pm.first );
+				}
+			const std::regex blockStart( "^\\s*if\\(\\s*(?:m|method)\\s*==\\s*\"" );
+			const std::regex quoted( "\"(\\w+)\"" );
+			const std::regex readKey( "params\\s*\\.\\s*(?:find|get|has)\\s*\\(\\s*\"(\\w+)\"|Parse\\w*\\(\\s*params\\s*,\\s*\"(\\w+)\"" );
+			std::size_t audited = 0, files = 0;
+			for( const char* file : { "src/Library/Agent/AgentRpc.cpp", "src/Library/Agent/AgentSimulation.cpp", "src/Library/Agent/AgentSceneLifecycle.cpp" } ) {
+				std::ifstream in( file );
+				if( !in ) { Check( false, std::string( "P6 source audit: cannot open " ) + file + " (run from the repository root)" ); continue; }
+				++files;
+				std::vector<std::string> lines;
+				for( std::string l; std::getline( in, l ); ) lines.push_back( l );
+				std::vector<std::string> verbs;
+				std::set<std::string> keys;
+				const auto close = [&]() {
+					if( verbs.empty() ) return;
+					bool known = false;
+					std::set<std::string> allowed;
+					for( const std::string& v : verbs ) if( listedProps.count( v ) ) { known = true; allowed.insert( listedProps[v].begin(), listedProps[v].end() ); }
+					if( !known ) return;
+					++audited;
+					for( const std::string& k : keys ) {
+						if( allowed.count( k ) ) continue;
+						bool excused = false;
+						for( const Reasoned& r : kReadButNotListed )
+							for( const std::string& v : verbs ) excused = excused || ( v == r.verb && k == r.key );
+						Check( excused, std::string( "P6 source audit: " ) + file + ": '" + verbs[0] + "' reads argument '" + k +
+						       "' that no external class lists (add it to the schema, or to kReadButNotListed with a reason)" );
+					}
+				};
+				for( const std::string& l : lines ) {
+					if( std::regex_search( l, blockStart ) && l.find( "&&" ) == std::string::npos ) {
+						close();
+						verbs.clear(); keys.clear();
+						for( std::sregex_iterator it( l.begin(), l.end(), quoted ), end; it != end; ++it ) verbs.push_back( ( *it )[1] );
+						continue;
+					}
+					for( std::sregex_iterator it( l.begin(), l.end(), readKey ), end; it != end; ++it )
+						keys.insert( ( *it )[1].matched ? ( *it )[1].str() : ( *it )[2].str() );
+					if( l.find( "ParseJobId( params" ) != std::string::npos ) keys.insert( "jobId" );
+				}
+				close();
+			}
+			Check( files == 3 && audited >= 40, "P6 source audit: it read the three handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
+			for( const Reasoned& r : kReadButNotListed ) {
+				bool stillRead = false;   // an exception whose key is no longer read anywhere is stale
+				for( const char* file : { "src/Library/Agent/AgentRpc.cpp" } ) {
+					std::ifstream in( file );
+					for( std::string l; std::getline( in, l ); )
+						if( l.find( std::string( "params.find( \"" ) + r.key + "\" )" ) != std::string::npos ) stillRead = true;
+				}
+				Check( stillRead && r.reason[0], std::string( "P6 source audit: exception " ) + r.verb + "." + r.key + " is still read by a handler" );
+			}
+			// And the accepted-for-its-refusal pair really gets the verb's own reason, not 'unknown argument'.
+			{
+				AgentMcpAdapter a( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+				JsonValue r = call( a, 9940, "replace_geometry_scaffold", "{\"tone\":\"1 1 1\"}" );
+				Check( !( r.has( "error" ) && r.get( "error" ).get( "message" ).asString().find( "unknown argument" ) != std::string::npos ),
+				       "P6 replace_geometry_scaffold{tone} is not refused as an unknown argument" );
 			}
 		}
 		// InProcess keeps the old behaviour: an unknown argument is ignored.

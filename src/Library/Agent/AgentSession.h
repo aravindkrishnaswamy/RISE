@@ -8619,6 +8619,11 @@ namespace RISE
 				double      up[3]       = { 0, 1, 0 };
 				bool        hasFov = false;
 				double      fov = 0;   //!< degrees
+				//! Everything else that makes two cameras draw differently, by name (orthographic
+				//! viewportScale, a thin lens's focalLength / sensorSize / fstop / focusDistance /
+				//! tilt / shift, a fisheye's scale), so a comparison does not call two views the same
+				//! because their poses agree.
+				std::vector<std::pair<std::string, double> > optics;
 			};
 			//! The camera the window's viewport pane shows, and the scene's own.
 			struct ViewportCameraFacts
@@ -8626,7 +8631,10 @@ namespace RISE
 				bool              available = false;   //!< `viewport` could be read
 				std::string       reason;              //!< why not (no_controller, ...), when !available
 				unsigned int      pane = 0;            //!< the pane read
-				bool              freeFly = false;     //!< the pane shows a free-fly pose, not the scene camera
+				//! What the pane is bound to: "scene_camera" (the active camera, or one named scene camera),
+				//! "free_fly" (a transient pose the user flew to) or "named_view" (a saved view).
+				std::string       source;
+				std::string       name;                //!< the camera's or the view's name, when it has one
 				AgentCameraFacts  viewport;
 				AgentCameraFacts  scene;
 				std::string       sceneCameraName;

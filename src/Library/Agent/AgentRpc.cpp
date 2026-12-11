@@ -1388,6 +1388,21 @@ namespace RISE
 				return result;
 			}
 
+			//! Doc 93 P6: the `camera` argument of an external session is an EFFECTIVE pose (what
+			//! `renderCamera` / `viewportCamera` report, and what a harness passes back), so it replaces
+			//! the camera's orbit (target_orientation) and roll (orientation) instead of stacking on them:
+			//! an orbited camera given location/lookat/up would otherwise be orbited a second time.
+			//! In-app, the override is what it always was.
+			AgentCameraOverride ExternalEffectiveCamera( const AgentCameraOverride& in, bool external )
+			{
+				AgentCameraOverride c = in;
+				if( external ) {
+					c.hasOrientation = true;        c.orientation = "0 0 0";
+					c.hasTargetOrientation = true;  c.targetOrientation = "0 0 0";
+				}
+				return c;
+			}
+
 			//! Doc 93 P6: one camera's pose as an external harness reads it.
 			JsonValue CameraFactsJson( const AgentSession::AgentCameraFacts& c )
 			{
@@ -1398,15 +1413,35 @@ namespace RISE
 					for( int i = 0; i < 3; ++i ) a.push_back( JsonValue::MakeNumber( v[i] ) );
 					return a;
 				};
+				const auto text = [&]( const double v[3] ) {
+					char b[160];
+					std::snprintf( b, sizeof( b ), "%.12g %.12g %.12g", v[0], v[1], v[2] );
+					return JsonValue::MakeString( b );
+				};
 				o.set( "location", vec( c.location ) );
 				o.set( "lookat",   vec( c.lookat ) );
 				o.set( "up",       vec( c.up ) );
 				if( c.hasFov ) o.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				if( !c.optics.empty() ) {
+					JsonValue op = JsonValue::MakeObject();
+					for( const auto& kv : c.optics ) op.set( kv.first, JsonValue::MakeNumber( kv.second ) );
+					o.set( "optics", op );
+				}
+				// Ready to pass back as render{camera} (and query_object_at / compare_to_reference): the same
+				// pose in the form that argument takes.  The camera argument sets pose and fov only, so a
+				// picture matches the one this camera draws when the active camera's kind and optics match.
+				JsonValue arg = JsonValue::MakeObject();
+				arg.set( "location", text( c.location ) );
+				arg.set( "lookat",   text( c.lookat ) );
+				arg.set( "up",       text( c.up ) );
+				if( c.hasFov ) arg.set( "fov", JsonValue::MakeNumber( c.fov ) );
+				o.set( "cameraArgument", arg );
 				return o;
 			}
 
-			//! The window's viewport camera: the pose, whether it is the scene camera or
-			//! a free-fly pose, and which pane.  Not available: why.
+			//! The window's viewport camera: the pose, what the pane is bound to (`source`:
+			//! scene_camera, free_fly or named_view; `name` where it has one) and which pane.
+			//! Not available: why.
 			JsonValue ViewportCameraJson( const AgentSession::ViewportCameraFacts& v )
 			{
 				if( !v.available ) {
@@ -1417,21 +1452,33 @@ namespace RISE
 				}
 				JsonValue o = CameraFactsJson( v.viewport );
 				o.set( "available", JsonValue::MakeBool( true ) );
-				o.set( "source", JsonValue::MakeString( v.freeFly ? "free_fly" : "scene_camera" ) );
-				if( !v.freeFly && !v.sceneCameraName.empty() ) o.set( "name", JsonValue::MakeString( v.sceneCameraName ) );
+				o.set( "source", JsonValue::MakeString( v.source ) );
+				if( !v.name.empty() ) o.set( "name", JsonValue::MakeString( v.name ) );
 				o.set( "pane", JsonValue::MakeNumber( static_cast<double>( v.pane ) ) );
 				return o;
 			}
 
+			//! The same view: same kind, same eye, same viewing direction (not the look-at POINT, which
+			//! depends on a distance nobody renders), same up (roll), same fov and optics.
 			bool SameCameraPose( const AgentSession::AgentCameraFacts& a, const AgentSession::AgentCameraFacts& b )
 			{
-				if( !a.valid || !b.valid ) return false;
-				const auto close = []( const double* x, const double* y ) {
-					for( int i = 0; i < 3; ++i ) if( std::fabs( x[i] - y[i] ) > 1e-6 * ( 1.0 + std::fabs( x[i] ) ) ) return false;
-					return true;
+				if( !a.valid || !b.valid || a.kind != b.kind ) return false;
+				const auto nearEq = []( double x, double y ) { return std::fabs( x - y ) <= 1e-6 * ( 1.0 + std::fabs( x ) ); };
+				const auto dir = [&]( const AgentSession::AgentCameraFacts& c, double d[3] ) {
+					double n = 0;
+					for( int i = 0; i < 3; ++i ) { d[i] = c.lookat[i] - c.location[i]; n += d[i] * d[i]; }
+					n = std::sqrt( n );
+					if( n > 0 ) for( int i = 0; i < 3; ++i ) d[i] /= n;
 				};
-				return close( a.location, b.location ) && close( a.lookat, b.lookat ) &&
-				       ( !a.hasFov || !b.hasFov || std::fabs( a.fov - b.fov ) <= 1e-6 * ( 1.0 + std::fabs( a.fov ) ) );
+				double da[3], db[3];
+				dir( a, da ); dir( b, db );
+				for( int i = 0; i < 3; ++i )
+					if( !nearEq( a.location[i], b.location[i] ) || !nearEq( da[i], db[i] ) || !nearEq( a.up[i], b.up[i] ) ) return false;
+				if( a.hasFov && b.hasFov && !nearEq( a.fov, b.fov ) ) return false;
+				if( a.optics.size() != b.optics.size() ) return false;
+				for( std::size_t i = 0; i < a.optics.size(); ++i )
+					if( a.optics[i].first != b.optics[i].first || !nearEq( a.optics[i].second, b.optics[i].second ) ) return false;
+				return true;
 			}
 
 			//! Doc 93 P6 (viewport parity, doc 92 S9 "Deferred"): an external session
@@ -6344,7 +6391,7 @@ namespace RISE
 					std::string camErr;
 					const int camPresent = ParseCameraOverrideParam( params, camOverride, camErr );
 					if( camPresent < 0 ) return MakeError( idValue, kInvalidParams, camErr );
-					if( camPresent == 1 ) rparams.camera = camOverride;
+					if( camPresent == 1 ) rparams.camera = ExternalEffectiveCamera( camOverride, mExternalSurface );
 
 					// Model-B F2 slice S2a ADDITIVE param: {"async":true} ->
 					// submit to the controller's dedicated agent-render worker
@@ -7572,7 +7619,7 @@ namespace RISE
 					std::string qCamErr;
 					const int qCamPresent = ParseCameraOverrideParam( params, qCamOverride, qCamErr );
 					if( qCamPresent < 0 ) return MakeError( idValue, kInvalidParams, qCamErr );
-					if( qCamPresent == 1 ) qparams.camera = qCamOverride;
+					if( qCamPresent == 1 ) qparams.camera = ExternalEffectiveCamera( qCamOverride, mExternalSurface );
 
 					const AgentSession::AgentQueryObjectResult qr = s->QueryObjectAt( qx, qy, qparams );
 					if( qr.outOfRange ) {
@@ -7840,7 +7887,7 @@ namespace RISE
 					std::string crCamErr;
 					const int crCamPresent = ParseCameraOverrideParam( params, crCamOverride, crCamErr );
 					if( crCamPresent < 0 ) return MakeError( idValue, kInvalidParams, crCamErr );
-					if( crCamPresent == 1 ) cparams.camera = crCamOverride;
+					if( crCamPresent == 1 ) cparams.camera = ExternalEffectiveCamera( crCamOverride, mExternalSurface );
 
 					const AgentCompareToReferenceResult cr = s->CompareToReference( cparams );
 					if( !cr.ok ) {

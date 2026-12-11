@@ -1,9 +1,8 @@
 # Working With RISE From an External Harness
 > hook: Read FIRST when you drive RISE over MCP (Claude Code, Codex, Gemini, ...) -- how to co-edit safely, which edit verb to pick, what to verify with a render and what not, the build cadence, how to use subagents for the passes, and how to finish (save_scene, render jobs, sim_bake).
 
-These are the working rules RISE's own editing agent follows, written for a harness.
-The other skills say WHAT to write; this one says HOW to work. Tool-by-tool detail
-is in `read_skill{name:"tool:<verb>"}`.
+The other skills say WHAT to write; this one says HOW to work. Tool-by-tool
+detail: `read_skill{name:"tool:<verb>"}`.
 
 ## Co-editing and ground truth
 
@@ -19,9 +18,22 @@ So:
 - Tool output (read_document, scene_inventory, validate diagnostics,
   query_object_at, rendered images) is ground truth. Your memory of an earlier
   turn and your own coordinate arithmetic are not.
-- Every GUI edit is one undo step labelled with your client name; prefer one
-  `insert_chunks` per element over many single inserts. `revert_to_revision`
-  backs out a bad edit.
+- Under Full control a committed edit is an undo step in the user's window,
+  labelled with your client name; prefer one `insert_chunks` per element over many
+  single inserts (a batch that lands together is one step; chunks the call has to
+  apply one at a time can be several). `revert_to_revision` backs out a bad edit.
+
+## Your posture
+
+The tool list shows which you have.
+- Full control (GUI) and headless Commit apply your edits at once.
+- Review (GUI) STAGES them: an edit answers `status:"staged"`, nothing is in the
+  scene until the user approves it in the window, and you re-read the document
+  afterwards. The build verbs and the five passes are not offered there.
+- Read (headless `--read-only`, or the default of `--agent-stdio`) refuses edits;
+  look, validate and say what you would do.
+- An untitled scene has no project root. Saving, baking, render jobs and reference
+  images are refused until the user saves it.
 
 ## Find out before you write
 
@@ -30,8 +42,7 @@ So:
   first (`{category:"material"}`), then ask for every chunk kind you decided on in
   ONE call: `{keywords:["sdf_geometry","pbr_metallic_roughness_material",
   "omni_light","standard_object"]}` (at most 24; results come back in the order
-  asked). One call per kind wastes round trips. A bare `read_schema` returns the
-  whole grammar; avoid it.
+  asked). A bare `read_schema` returns the whole grammar; avoid it.
 
 ## Choosing the mutation path
 
@@ -50,8 +61,9 @@ So:
   and tells you what it rejected. Any edit between the two calls retires the
   ticket (`head_moved`): start again.
 - For a BIG multi-chunk addition, compose the whole candidate and `validate{text}`
-  it ONCE, then insert. An empty `diagnostics` array has told you everything it
-  can; do not validate a growing prefix chunk by chunk. For one or two chunks,
+  it ONCE, then insert. An empty `diagnostics` array means the chunks parse and
+  derive (it does not check the document's `RISE ASCII SCENE` header line); do not
+  validate a growing prefix chunk by chunk. For one or two chunks,
   insert directly: the insert response is itself the validation.
 
 ## What to verify, and how
@@ -104,8 +116,6 @@ round trips, never to skip the looks between groups.
   Unnamed film and rasterizer chunks cannot be removed once inserted.
 - To SWAP cameras remove the old one FIRST, then insert the new one. Inserting
   first leaves two cameras and strands the unnamed one.
-- An edit that would leave the document unable to derive is refused and the head
-  stays as it was.
 
 ## Finishing, saving, rendering
 
@@ -122,6 +132,5 @@ round trips, never to skip the looks between groups.
   under the project root), then `compare_to_reference{reference:name}`. A target
   to aim at: make the picture with your own image tool and pass it to
   `imagine_scene{description, imagePath}`. RISE never generates an image for you.
-- Say what you changed in plain terms: entity, parameter, old and new value when
-  known, the resulting `headVersion`, and what you saw in the render. Keep it
-  short and grounded in tool results.
+- Report plainly: entity, parameter, old and new value, the new `headVersion`, and
+  what you saw in the render.

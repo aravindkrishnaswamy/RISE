@@ -1330,6 +1330,18 @@ static void TestCompositesAndVerdicts( const std::string& scene, bool live )
 		const JsonValue gr = Tool( g, "insert_chunks", Chunks( { CsgText( "lantern_x", "lantern_a", "lantern_b" ), a, b } ) );
 		Check( Has( gr.get( "results" ).at( 1 ).get( "message" ).asString(), "It is an operand of `lantern_x`, so it was not parented to the element's root object." ),
 		       L + "an operand of a composite that landed keeps its note: " + Show( gr ) );
+		// ... also when a same-named duplicate of the composite is refused beside the one that landed.
+		Rig dup;
+		dup.Load( scene, live );
+		AgentMcpAdapter& d = dup.Harness();
+		Tool( d, "file_build_plan", std::string( kPlan ) );
+		Insert( d, kGeo );
+		const JsonValue dr = Tool( d, "insert_chunks", Chunks( { CsgText( "lantern_x", "lantern_a", "lantern_b" ), a, b, CsgText( "lantern_x", "lantern_a", "lantern_b" ) } ) );
+		const JsonValue& dres = dr.get( "results" );
+		Check( dres.size() == 4 && dr.get( "applied" ).asNumber() == 3 && Has( ChunkOf( dup.Doc(), "csg_object", "lantern_x" ), "operation subtraction" ) &&
+		       Has( dres.at( 1 ).get( "message" ).asString(), "It is an operand of `lantern_x`, so it was not parented" ) &&
+		       !Has( dres.at( 1 ).get( "message" ).asString(), "which was refused" ),
+		       L + "a refused duplicate of the composite does not make its landed twin's operands orphans: " + Show( dr ) );
 	}
 
 	// The same shape as a build_element answer.

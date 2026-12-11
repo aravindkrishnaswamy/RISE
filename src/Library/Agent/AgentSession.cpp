@@ -24075,12 +24075,15 @@ namespace RISE
 			for( std::size_t n = 0; n < notes.size(); ++n ) {
 				const EditBatchCollector_::OperandNote_& note = notes[n];
 				if( note.index >= results.size() ) continue;
-				// Refused only if the composite is in THIS call's results and did not land; one from an
-				// earlier call, or one that landed, is a real operand relationship and stays as it is.
-				bool refused = false;
-				for( std::size_t j = 0; j < results.size(); ++j )
-					if( results[j].name == note.composite && !ResultMutatedDocument_( results[j] ) ) refused = true;
-				if( !refused ) continue;
+				// An orphan only if no composite in the document uses this object: the one it waited for may
+				// have landed (under that name, or an earlier one), and a same-named duplicate that was refused
+				// beside it changes nothing.  Judged on the document as it stands, not on the results.
+				if( !ResultMutatedDocument_( results[note.index] ) ) continue;
+				const AgentDocumentSnapshot snap = ReadDocumentSnapshot();
+				if( snap.hasDocument ) {
+					const RISE::Cst::Document headDoc = RISE::Cst::ParseToCst( snap.document );
+					if( !CompositeUsing_( headDoc, results[note.index].name ).empty() ) continue;
+				}
 				// Parenting it now would need the root declared BEFORE it, which a document cannot be
 				// rewritten to do.  What does work is the composite again: an object inserted into the
 				// element is parented to its root, and its operands (which hang under nothing) go with it.
@@ -41287,8 +41290,12 @@ namespace RISE
 
 		namespace
 		{
-			//! Doc 93 P6: a CameraSnapshot in the words an external harness uses.
-			void CameraFactsFromSnapshot( const CameraSnapshot& snap, AgentSession::AgentCameraFacts& out )
+			//! Doc 93 P6: a camera in the words an external harness uses.  The pose is the EFFECTIVE one
+			//! (what a render from the camera sees), not the stored fields: an orbit changes only
+			//! target_orientation and a roll only orientation, and neither is in the stored location,
+			//! look-at or up.  `pose` is null for a camera whose frame cannot be read (the stored values then).
+			void CameraFactsFromSnapshot( const CameraSnapshot& snap, const SceneEditController::EffectivePose* pose,
+			                              AgentSession::AgentCameraFacts& out )
 			{
 				out = AgentSession::AgentCameraFacts();
 				switch( snap.type ) {
@@ -41298,24 +41305,38 @@ namespace RISE
 					case CameraSnapshot::Orthographic: out.kind = "orthographic"; break;
 					default:                           out.kind = "unknown";      break;
 				}
+				const bool eff = pose && pose->valid;
 				for( int i = 0; i < 3; ++i ) {
-					out.location[i] = snap.location[i];
-					out.lookat[i]   = snap.lookat[i];
-					out.up[i]       = snap.up[i];
+					out.location[i] = eff ? pose->location[i] : snap.location[i];
+					out.lookat[i]   = eff ? pose->lookat[i]   : snap.lookat[i];
+					out.up[i]       = eff ? pose->up[i]       : snap.up[i];
 				}
 				out.hasFov = ( snap.type == CameraSnapshot::Pinhole );
 				out.fov    = out.hasFov ? snap.fov * ( 180.0 / 3.14159265358979323846 ) : 0.0;   // the snapshot keeps radians
+				const auto opt = [&]( const char* n, double v ) { out.optics.push_back( std::make_pair( std::string( n ), v ) ); };
+				if( snap.type == CameraSnapshot::Orthographic ) { opt( "viewportScaleX", snap.viewportScale[0] ); opt( "viewportScaleY", snap.viewportScale[1] ); }
+				if( snap.type == CameraSnapshot::Fisheye ) opt( "scale", snap.fisheyeScale );
+				if( snap.type == CameraSnapshot::ThinLens ) {
+					opt( "focalLength", snap.focalLength ); opt( "sensorSize", snap.sensorSize ); opt( "fstop", snap.fstop );
+					opt( "focusDistance", snap.focusDistance ); opt( "tiltX", snap.tiltX ); opt( "tiltY", snap.tiltY );
+					opt( "shiftX", snap.shiftX ); opt( "shiftY", snap.shiftY );
+				}
 				out.valid  = true;
 			}
 
 			void CameraFactsFromController( const SceneEditController::ViewportCameraSnapshot& snap, unsigned int pane,
 			                                AgentSession::ViewportCameraFacts& out )
 			{
-				out.pane    = pane;
-				out.freeFly = snap.freeFly;
+				out.pane = pane;
 				out.sceneCameraName = snap.sceneCameraName;
-				if( snap.haveViewport ) CameraFactsFromSnapshot( snap.viewport, out.viewport );
-				if( snap.haveScene )    CameraFactsFromSnapshot( snap.scene, out.scene );
+				switch( snap.vantageKind ) {
+					case SceneEditController::PaneVantageKind::FreeFly:    out.source = "free_fly";     break;
+					case SceneEditController::PaneVantageKind::NamedView:  out.source = "named_view";   break;
+					default:                                               out.source = "scene_camera"; break;
+				}
+				out.name = snap.vantageKind == SceneEditController::PaneVantageKind::FreeFly ? std::string() : snap.vantageName;
+				if( snap.haveViewport ) CameraFactsFromSnapshot( snap.viewport, &snap.viewportPose, out.viewport );
+				if( snap.haveScene )    CameraFactsFromSnapshot( snap.scene, &snap.scenePose, out.scene );
 				out.available = out.viewport.valid;
 				if( !out.available ) out.reason = "no_camera";
 			}
@@ -41367,13 +41388,21 @@ namespace RISE
 			} else if( !params.view.empty() ) {
 				render.source = "view";
 				render.name   = params.view;
-				if( haveViewPose ) CameraFactsFromSnapshot( viewPose, render.camera );
+				// A named view's pose is its stored one only when it carries no orbit or roll of its own;
+				// otherwise the effective pose is not known without rendering from it, and none is claimed.
+				const bool plain = viewPose.orientation[0] == 0 && viewPose.orientation[1] == 0 && viewPose.orientation[2] == 0 &&
+				                   viewPose.target_orientation[0] == 0 && viewPose.target_orientation[1] == 0;
+				if( haveViewPose && plain ) CameraFactsFromSnapshot( viewPose, nullptr, render.camera );
 			} else {
 				const AgentCameraOverride& c = params.camera;
 				const bool overridden = c.hasLocation || c.hasLookAt || c.hasUp || c.hasFov;
 				render.source = overridden ? "override" : "scene";
 				if( !overridden ) render.name = viewport.sceneCameraName;
 				render.camera = viewport.scene;   // the base: the scene camera's own optics
+				// An external override replaces the camera's orbit and roll (AgentRpc zeroes them), so what it
+				// does not name keeps the STORED up, not the rolled one the frame shows.
+				if( overridden && snap.haveScene && !c.hasUp )
+					for( int i = 0; i < 3; ++i ) render.camera.up[i] = snap.scene.up[i];
 				if( overridden && render.camera.valid ) {
 					double v[3];
 					if( c.hasLocation && ParseThreeNumbers( c.location, v ) ) for( int i = 0; i < 3; ++i ) render.camera.location[i] = v[i];

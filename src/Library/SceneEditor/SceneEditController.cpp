@@ -15150,9 +15150,31 @@ void SceneEditController::SnapshotPaneSetForParkedRead( PaneSetSnapshot& out ) c
 	}
 }
 
-// Doc 93 P6: the camera a pane shows, read the way SnapshotPaneSetForParkedRead reads
-// the pane set -- directly, the caller holding mMutex with the render parked, so the
-// pose is the one the frame copied in the same closure was drawn from.
+namespace
+{
+	//! The camera's real pose, from its live frame (see EffectivePose).  The look-at keeps the stored
+	//! look-at's distance from the rest location, so a pose handed back as location/lookat/up (with the
+	//! orientation fields zeroed) rebuilds the same frame.
+	bool EffectivePoseOf( const ICamera& cam, SceneEditController::EffectivePose& out )
+	{
+		const Implementation::CameraCommon* cc = dynamic_cast<const Implementation::CameraCommon*>( &cam );
+		if( !cc ) return false;
+		Point3 o; Vector3 r, u, f;
+		if( !cc->GetCameraFrame( o, r, u, f ) ) return false;
+		const Vector3 stored = Vector3Ops::mkVector3( cc->GetStoredLookAt(), cc->GetRestLocation() );
+		double d = Vector3Ops::Magnitude( stored );
+		if( !( d > 1e-9 ) ) d = 1.0;
+		out.valid = true;
+		out.location[0] = o.x; out.location[1] = o.y; out.location[2] = o.z;
+		out.lookat[0] = o.x + f.x * d; out.lookat[1] = o.y + f.y * d; out.lookat[2] = o.z + f.z * d;
+		out.up[0] = u.x; out.up[1] = u.y; out.up[2] = u.z;
+		return true;
+	}
+}
+
+// Doc 93 P6: the camera a pane shows, read the way SnapshotPaneSetForParkedRead reads the pane
+// set -- directly, the caller holding mMutex with the render parked, so the pose is the one the
+// frame copied in the same closure was drawn from.
 void SceneEditController::SnapshotViewportCameraForParkedRead( unsigned int pane, ViewportCameraSnapshot& out ) const
 {
 	out = ViewportCameraSnapshot();
@@ -15162,13 +15184,20 @@ void SceneEditController::SnapshotViewportCameraForParkedRead( unsigned int pane
 	const ICamera* sceneCam = scene->GetCamera();
 	if( sceneCam ) {
 		out.haveScene = CameraIntrospection::CaptureCameraSnapshot( *sceneCam, out.scene );
+		if( out.haveScene ) EffectivePoseOf( *sceneCam, out.scenePose );
 		out.sceneCameraName = mJob.GetActiveCameraName();
 	}
 	const ICamera* cam = PaneEffectiveCameraLocked_( pane, scene );
 	if( cam ) {
 		out.haveViewport = CameraIntrospection::CaptureCameraSnapshot( *cam, out.viewport );
-		out.freeFly = ( cam != sceneCam );
+		if( out.haveViewport ) EffectivePoseOf( *cam, out.viewportPose );
 	}
+	// What the pane is bound to (the same reading SnapshotPaneSetForParkedRead makes).
+	PaneSetSnapshot panes;
+	SnapshotPaneSetForParkedRead( panes );
+	out.vantageKind = panes.panes[pane].vantageKind;
+	out.vantageName = std::string( panes.panes[pane].namedView.c_str() );
+	if( out.vantageKind == PaneVantageKind::SceneCamera ) out.vantageName = out.sceneCameraName;
 }
 
 bool SceneEditController::SetPrimaryPane( unsigned int pane )

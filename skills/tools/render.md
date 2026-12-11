@@ -32,7 +32,7 @@ Render the current scene head SYNCHRONOUSLY and return {ok,width,height,meanR,me
 ## External sessions: which camera, and is the user looking there (doc 93 P6)
 
 Over MCP under a RISE window, a successful `render` also returns:
-- `renderCamera`: the camera this render used. `source` is `scene` (the document's active camera, with its `name`), `override` (your `camera`, with up and fov taken from the scene camera where you gave none), `view` (a named view, with `view`) or `auto` (an `isolate`, `zoom` or `target` render framed by RISE: no pose). Otherwise `{kind, location:[x,y,z], lookat:[x,y,z], up:[x,y,z], fov?}`.
-- `viewportCamera`: the camera the window's viewport shows now, as `read_viewport` reports it, or `{available:false, reason}` when the window was busy.
-- `sameView`: true when both have a pose and the location, look-at and fov agree. False means the user is looking at something else: free-fly, a different camera, or your override.
-A headless session has none of these.
+- `renderCamera`: the camera this render used. `source` is `scene` (the document's active camera, with its `name`), `override` (your `camera`, with up and fov taken from the scene camera where you gave none), `view` (a named view, with `view`; the pose is given only when the view carries no orbit or roll of its own) or `auto` (an `isolate`, `zoom` or `target` render framed by RISE: no pose). Otherwise `{kind, location:[x,y,z], lookat:[x,y,z], up:[x,y,z], fov?, optics?, cameraArgument}`.
+- `viewportCamera`: the camera the window's viewport shows now, as `read_viewport` reports it (`source` scene_camera, free_fly or named_view), or `{available:false, reason}` when the window was busy.
+- `sameView`: true when the two have the same kind, eye, viewing direction, up (roll), fov and optics. False means the user is looking at something else: a free-fly pose, another camera or view, or your override.
+The poses are EFFECTIVE: the user's orbit and roll are in them. `cameraArgument` is the pose in the form `camera` takes; passing it back draws the same picture. For an external session `camera` replaces the camera's orbit and roll rather than adding to them. A headless session has none of these fields.

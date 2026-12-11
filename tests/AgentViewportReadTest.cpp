@@ -1968,6 +1968,180 @@ static void RunFireViewportProvenanceRejection()
 	std::remove(scenePath.c_str());
 }
 
+//------------------------------------------------------------------
+// Doc 93 P6 (review fix): the camera facts are the EFFECTIVE pose.  An orbit changes only
+// target_orientation and a roll only orientation (a scene camera may be authored with either, or with
+// theta/phi), and the stored location / look-at / up carry none of it.  So a harness that passes the
+// reported camera back to render{camera} must get the same picture: compared by rendering, not by
+// reading numbers.  The gestures are the real camera ops (OrbitCamera / RollCamera through the
+// controller's pointer path), never edits of fields.
+//------------------------------------------------------------------
+#ifndef NO_PNG_SUPPORT
+static std::vector<float> DecodeRgb( const std::string& b64 )
+{
+	std::vector<float> out;
+	std::vector<unsigned char> bytes;
+	if( !Base64Decode( b64, bytes ) || bytes.empty() ) return out;
+	IMemoryBuffer* buf = nullptr;
+	RISE_API_CreateCompatibleMemoryBuffer( &buf, const_cast<char*>( reinterpret_cast<const char*>( bytes.data() ) ),
+		(unsigned int)bytes.size(), false );
+	IRasterImageReader* rd = nullptr;
+	if( buf && RISE_API_CreatePNGReader( &rd, *buf, eColorSpace_Rec709RGB_Linear ) && rd ) {
+		unsigned int w = 0, h = 0;
+		if( rd->BeginRead( w, h ) ) {
+			for( unsigned int y = 0; y < h; ++y )
+				for( unsigned int x = 0; x < w; ++x ) {
+					RISEColor c; rd->ReadColor( c, x, y );
+					out.push_back( (float)c.base.r ); out.push_back( (float)c.base.g ); out.push_back( (float)c.base.b );
+				}
+			rd->EndRead();
+		}
+		rd->release();
+	}
+	if( buf ) buf->release();
+	return out;
+}
+
+static double MeanAbsDiff( const std::vector<float>& a, const std::vector<float>& b )
+{
+	if( a.empty() || a.size() != b.size() ) return 1e9;
+	double d = 0;
+	for( std::size_t i = 0; i < a.size(); ++i ) d += std::fabs( a[i] - b[i] );
+	return d / static_cast<double>( a.size() );
+}
+
+static std::string Vec3Text( const double v[3] )
+{
+	char b[160];
+	std::snprintf( b, sizeof( b ), "%.12g %.12g %.12g", v[0], v[1], v[2] );
+	return b;
+}
+
+static void RunEffectiveCameraRoundTrip( const char* label, const std::string& sceneText, SceneEditController::Tool gesture, bool doGesture )
+{
+	std::printf( "=== P6 effective camera round trip: %s ===\n", label );
+	const std::string L = std::string( "P6 " ) + label + ": ";
+	const std::string scenePath = WriteTemp( "agent_viewport_effective.RISEscene", sceneText +
+		"\nsphere_geometry\n{\n\tname sph_off\n\tradius 0.35\n}\n\n"
+		"standard_object\n{\n\tname obj_sph_off\n\tgeometry sph_off\n\tmaterial mat_diffuse\n\tposition 1.1 0.5 0.2\n}\n" );   // off-centre, so a pose error shows
+	Job* pJob = new Job();
+	Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), L + "the scene loads" );
+	{
+		SceneEditController controller( *pJob, pJob->GetRasterizer() );
+		controller.Start();
+		Check( controller.ForTest_WaitForRenders( 1, 5000 ), L + "the viewport renders" );
+		if( doGesture ) {
+			controller.SetTool( gesture );
+			controller.OnPointerDown( Point2( 10, 10 ) );
+			controller.OnPointerMove( Point2( 60, 38 ) );
+			controller.OnPointerUp( Point2( 60, 38 ) );
+			controller.ForTest_WaitForRenders( 3, 5000 );
+		}
+		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
+		session->AttachController( &controller );
+		AgentRpcDispatcher rpc( std::move( session ) );
+		rpc.SetExternalSurface( true );
+
+		// The stored pose the old code reported, for contrast.
+		CameraSnapshot stored;
+		if( const IScene* sc = pJob->GetScene() ) if( const ICamera* ac = sc->GetCamera() ) CameraIntrospection::CaptureCameraSnapshot( *ac, stored );
+
+		JsonValue rp = JsonValue::MakeObject();
+		rp.set( "width", JsonValue::MakeNumber( 48 ) );
+		rp.set( "height", JsonValue::MakeNumber( 36 ) );
+		rp.set( "samples", JsonValue::MakeNumber( 16 ) );
+		rp.set( "imageMaxEdge", JsonValue::MakeNumber( 48 ) );
+		rp.set( "quality", JsonValue::MakeString( "draft" ) );   // no anchor composite beside the frame; pose is what is compared
+		const auto render = [&]( double id, const JsonValue& args ) { return ParseResponse( rpc.HandleLine( Req( id, "render", args ) ), id ); };
+
+		JsonValue envA = render( 200, rp );
+		const JsonValue& rA = envA.get( "result" );
+		Check( rA.get( "ok" ).asBool(), L + "the scene-camera render succeeded" );
+		const JsonValue& used = rA.get( "renderCamera" );
+		const JsonValue& view = rA.get( "viewportCamera" );
+		Check( used.get( "source" ).asString() == "scene" && view.get( "source" ).asString() == "scene_camera" && rA.get( "sameView" ).asBool( false ),
+		       L + "the render and the viewport are the same view (sameView:true)" );
+		// The point of the fix: the reported pose is not the stored one when the camera is orbited or rolled.
+		const double loc[3] = { used.get( "location" ).at( 0 ).asNumber(), used.get( "location" ).at( 1 ).asNumber(), used.get( "location" ).at( 2 ).asNumber() };
+		const double up[3]  = { used.get( "up" ).at( 0 ).asNumber(), used.get( "up" ).at( 1 ).asNumber(), used.get( "up" ).at( 2 ).asNumber() };
+		double dLoc = 0, dUp = 0;
+		for( int i = 0; i < 3; ++i ) { dLoc += std::fabs( loc[i] - stored.location[i] ); dUp += std::fabs( up[i] - stored.up[i] ); }
+		std::printf( "    effective location off the stored by %.4f, up off the stored by %.4f\n", dLoc, dUp );
+		Check( dLoc > 0.05 || dUp > 0.05, L + "the reported pose is the effective one: it differs from the stored location/up" );
+
+		// Re-render with the reported camera: the same picture.  And with the STORED pose (what was reported
+		// before): a different one.  Noise floor: a second render of the scene camera.
+		JsonValue rb = rp;
+		rb.set( "camera", used.get( "cameraArgument" ) );
+		JsonValue envB = render( 201, rb );
+		Check( envB.get( "result" ).get( "ok" ).asBool(), L + "the render with the reported cameraArgument succeeded: " + JsonSerialize( envB ).substr( 0, 300 ) );
+		JsonValue stArg = JsonValue::MakeObject();
+		stArg.set( "location", JsonValue::MakeString( Vec3Text( stored.location ) ) );
+		stArg.set( "lookat", JsonValue::MakeString( Vec3Text( stored.lookat ) ) );
+		stArg.set( "up", JsonValue::MakeString( Vec3Text( stored.up ) ) );
+		JsonValue rc = rp;
+		rc.set( "camera", stArg );
+		JsonValue envC = render( 202, rc );
+		JsonValue envA2 = render( 203, rp );
+		const std::vector<float> a = DecodeRgb( rA.get( "png_base64" ).asString() ), a2 = DecodeRgb( envA2.get( "result" ).get( "png_base64" ).asString() );
+		const std::vector<float> b = DecodeRgb( envB.get( "result" ).get( "png_base64" ).asString() ), c = DecodeRgb( envC.get( "result" ).get( "png_base64" ).asString() );
+		std::printf( "    png b64 lengths: %zu %zu %zu %zu; decoded floats %zu\n", rA.get( "png_base64" ).asString().size(), envB.get( "result" ).get( "png_base64" ).asString().size(), envC.get( "result" ).get( "png_base64" ).asString().size(), envA2.get( "result" ).get( "png_base64" ).asString().size(), a.size() );
+		const double noise = MeanAbsDiff( a, a2 ), dAB = MeanAbsDiff( a, b ), dAC = MeanAbsDiff( a, c );
+		std::printf( "    mean |diff|: noise %.5f, reported camera %.5f, stored pose %.5f\n", noise, dAB, dAC );
+		Check( !a.empty() && dAB <= noise * 3.0 + 0.004, L + "the reported camera, passed back, draws the same picture" );
+		if( dLoc > 0.05 || dUp > 0.05 )
+			Check( dAC > dAB * 4.0 && dAC > 0.01, L + "the stored pose would not have (it draws a different picture): the test discriminates" );
+		// ... and the reported camera says it is the view the render used.
+		JsonValue envB2 = ParseResponse( rpc.HandleLine( Req( 204, "render", rb ) ), 204 );
+		Check( envB2.get( "result" ).get( "renderCamera" ).get( "source" ).asString() == "override" &&
+		       envB2.get( "result" ).get( "sameView" ).asBool( false ),
+		       L + "an override of the reported camera is sameView:true against the viewport: " + JsonSerialize( envB2.get( "result" ).get( "renderCamera" ) ).substr( 0, 300 ) );
+		controller.Stop();
+	}
+	pJob->release();
+	std::remove( scenePath.c_str() );
+}
+
+static void RunViewportVantageNames()
+{
+	std::printf( "=== P6 viewport vantage: named view and named scene camera are not free_fly ===\n" );
+	const std::string scenePath = WriteTemp( "agent_viewport_vantage.RISEscene", kScene );
+	Job* pJob = new Job();
+	Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "P6 vantage: the scene loads" );
+	{
+		SceneEditController controller( *pJob, pJob->GetRasterizer() );
+		controller.Start();
+		controller.ForTest_WaitForRenders( 1, 5000 );
+		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
+		session->AttachController( &controller );
+		AgentRpcDispatcher rpc( std::move( session ) );
+		rpc.SetExternalSurface( true );
+		const auto viewportCamera = [&]( double id ) {
+			JsonValue p = JsonValue::MakeObject();
+			p.set( "width", JsonValue::MakeNumber( 16 ) ); p.set( "height", JsonValue::MakeNumber( 12 ) );
+			p.set( "samples", JsonValue::MakeNumber( 1 ) );
+			return ParseResponse( rpc.HandleLine( Req( id, "render", p ) ), id ).get( "result" ).get( "viewportCamera" );
+		};
+		Check( controller.CaptureNamedView( String( "front_view" ) ), "P6 vantage: a named view is captured" );
+		Check( controller.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ), "P6 vantage: two panes" );
+		Check( controller.SetPaneVantageNamedView( 1, "front_view" ), "P6 vantage: pane 1 is bound to the named view" );
+		Check( controller.SetPrimaryPane( 1 ), "P6 vantage: pane 1 is the primary" );
+		controller.ForTest_WaitForRenders( 4, 5000 );
+		JsonValue v = viewportCamera( 210 );
+		Check( v.get( "source" ).asString() == "named_view" && v.get( "name" ).asString() == "front_view" && v.get( "pane" ).asNumber() == 1,
+		       "P6 vantage: a pane showing a named view is named_view with its name (not free_fly): " + JsonSerialize( v ).substr( 0, 300 ) );
+		Check( controller.SetPaneVantageSceneCameraNamed( 1, "cam" ), "P6 vantage: pane 1 is bound to the scene camera by name" );
+		controller.ForTest_WaitForRenders( 6, 5000 );
+		v = viewportCamera( 211 );
+		Check( v.get( "source" ).asString() == "scene_camera" && v.get( "name" ).asString() == "cam",
+		       "P6 vantage: a pane bound to a named scene camera is scene_camera with that name: " + JsonSerialize( v ).substr( 0, 300 ) );
+		controller.Stop();
+	}
+	pJob->release();
+	std::remove( scenePath.c_str() );
+}
+#endif
+
 int main()
 {
 	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
@@ -1989,6 +2163,22 @@ int main()
 	RunDisplayTransformOrdering();
 	RunCompareToReference();
 	RunCompareToReferenceSplit();
+	{
+		// The same scene with its camera authored orbited and rolled (target_orientation / orientation) and with theta/phi.
+		std::string authored = kScene, thetaPhi = kScene;
+		const std::string camTail = "\tfov 40.0\n}";
+		const std::size_t at = authored.find( camTail );
+		if( at != std::string::npos ) {
+			authored.insert( at + std::string( "\tfov 40.0\n" ).size(), "\ttarget_orientation 0.45 0.7\n\torientation 0 18 0\n" );
+			thetaPhi.insert( at + std::string( "\tfov 40.0\n" ).size(), "\ttheta 25\n\tphi 60\n" );
+		}
+		Check( at != std::string::npos, "P6: the camera chunk was found to author orbit, roll and theta/phi into" );
+		RunEffectiveCameraRoundTrip( "orbited by the OrbitCamera op", kScene, SceneEditController::Tool::OrbitCamera, true );
+		RunEffectiveCameraRoundTrip( "rolled by the RollCamera op", kScene, SceneEditController::Tool::RollCamera, true );
+		RunEffectiveCameraRoundTrip( "authored with orientation and target_orientation", authored, SceneEditController::Tool::OrbitCamera, false );
+		RunEffectiveCameraRoundTrip( "authored with theta and phi", thetaPhi, SceneEditController::Tool::OrbitCamera, false );
+		RunViewportVantageNames();
+	}
 #endif
 	RunNoController();
 	RunNoFrameYet();

@@ -1856,14 +1856,28 @@ namespace RISE
 		//! Doc 93 P6 (viewport parity): the camera pose a pane shows, beside the scene's
 		//! own active camera, so an external harness can tell whether the user is looking
 		//! at the view it rendered.  Value-typed; filled by SnapshotViewportCameraForParkedRead.
+		//! The pose a camera REALLY has: the eye (`GetLocation()`), a look-at point derived from the live
+		//! frame's forward direction at the stored look-at distance, and the frame's up (roll included).
+		//! `CameraSnapshot` holds the STORED values, which an orbit (target_orientation), a roll
+		//! (orientation) or theta/phi leave untouched; this is what a render from the camera sees.
+		struct EffectivePose
+		{
+			bool   valid = false;
+			double location[3] = { 0, 0, 0 };
+			double lookat[3]   = { 0, 0, 1 };
+			double up[3]       = { 0, 1, 0 };
+		};
 		struct ViewportCameraSnapshot
 		{
-			bool           haveViewport = false;   //!< `viewport` holds the pane's effective camera
-			bool           freeFly      = false;   //!< the pane shows a free-fly pose, not the scene camera
-			CameraSnapshot viewport {};
-			bool           haveScene    = false;   //!< `scene` holds the scene's active camera
-			CameraSnapshot scene {};
-			std::string    sceneCameraName;        //!< the active camera's registered name ("" when unnamed)
+			bool            haveViewport = false;   //!< `viewport` holds the pane's effective camera
+			PaneVantageKind vantageKind  = PaneVantageKind::SceneCamera;   //!< what the pane is bound to
+			std::string     vantageName;            //!< the named view, or the named scene camera, when bound to one
+			CameraSnapshot  viewport {};            //!< the pane's camera: its type and optics (stored values)
+			EffectivePose   viewportPose;           //!< ... and its effective pose
+			bool            haveScene    = false;   //!< `scene` holds the scene's active camera
+			CameraSnapshot  scene {};
+			EffectivePose   scenePose;
+			std::string     sceneCameraName;        //!< the active camera's registered name ("" when unnamed)
 		};
 
 		//! Capture the camera of `pane` (>= kViewportPaneCount: the primary pane) into `out`.

@@ -3507,7 +3507,16 @@ namespace RISE
 			//! schema does not declare, fill the refusal text.  Nested objects are
 			//! checked where the schema spells their members (an object schema with
 			//! no `properties`, e.g. baseHeadVersion, is opaque and passes).
-			bool FindUnknownArgument( const JsonValue& value, const JsonValue& schema, const std::string& path,
+			//! Arguments a verb reads although its schema does not list them, because reading them is how it
+			//! gives the real reason: replace_geometry_scaffold has no volume_bank, and `tone` is that
+			//! family's argument, so a call that sends it is told volume_bank cannot replace a form, not
+			//! that `tone` is unknown.  (The source audit in AgentMcpAdapterTest lists the same pair.)
+			bool IsReadForItsRefusal( const std::string& tool, const std::string& key )
+			{
+				return tool == "replace_geometry_scaffold" && key == "tone";
+			}
+
+			bool FindUnknownArgument( const std::string& tool, const JsonValue& value, const JsonValue& schema, const std::string& path,
 			                          bool topLevel, std::string& outWhat, std::string& outClosest,
 			                          std::string& outValid )
 			{
@@ -3515,7 +3524,7 @@ namespace RISE
 					const JsonValue* items = schema.find( "items" );
 					if( !items || !items->isObject() ) return false;
 					for( std::size_t i = 0; i < value.size(); ++i )
-						if( FindUnknownArgument( value.at( i ), *items, path + "[" + std::to_string( i ) + "]",
+						if( FindUnknownArgument( tool, value.at( i ), *items, path + "[" + std::to_string( i ) + "]",
 						                         false, outWhat, outClosest, outValid ) ) return true;
 					return false;
 				}
@@ -3527,6 +3536,7 @@ namespace RISE
 				if( declared ) for( const auto& p : props->members() ) names.push_back( p.first );
 				for( const auto& m : value.members() ) {
 					if( topLevel && m.first == "_meta" ) continue;   // MCP's own envelope key, never an argument of ours
+					if( topLevel && IsReadForItsRefusal( tool, m.first ) ) continue;
 					bool known = false;
 					for( const std::string& n : names ) if( n == m.first ) { known = true; break; }
 					if( !known ) {
@@ -3542,7 +3552,7 @@ namespace RISE
 						return true;
 					}
 					const JsonValue* child = props ? props->find( m.first ) : nullptr;
-					if( child && FindUnknownArgument( m.second, *child,
+					if( child && FindUnknownArgument( tool, m.second, *child,
 					                                  path.empty() ? m.first : path + "." + m.first,
 					                                  false, outWhat, outClosest, outValid ) ) return true;
 				}
@@ -3556,7 +3566,7 @@ namespace RISE
 				const JsonValue schema = ListedInputSchema( tool, cls, autonomy );
 				if( !schema.isObject() ) return std::string();
 				std::string what, closest, valid;
-				if( !FindUnknownArgument( arguments, schema, std::string(), true, what, closest, valid ) ) return std::string();
+				if( !FindUnknownArgument( tool, arguments, schema, std::string(), true, what, closest, valid ) ) return std::string();
 				std::string msg = "Invalid params: unknown argument '" + what + "' for " + tool + ". ";
 				if( valid.empty() ) msg += tool + " takes no arguments here.";
 				else msg += "Closest valid name: '" + closest + "'. Valid names: " + valid + ".";
@@ -4088,7 +4098,8 @@ namespace RISE
 			// The InProcess text is posture-neutral; swap its posture line for
 			// one that says who decides (the window, once it is reachable).
 			std::string t = InstructionsFor( McpSessionClass::InProcess );
-			t.insert( t.find( '\n' ) + 1, kWorkingGuideLine );   // doc 93 P6: the window will be an external session
+			// Doc 93 P6: the window will be an external session, but its guide cannot be read until one is attached.
+			t.insert( t.find( '\n' ) + 1, "Once a RISE window is attached, read_skill{name:\"working-with-rise\"} first.\n" );
 			const std::string neutral = "Mutating verbs follow the session's autonomy posture; refused ones say so.\n";
 			const std::size_t at = t.find( neutral );
 			if( at != std::string::npos ) {
