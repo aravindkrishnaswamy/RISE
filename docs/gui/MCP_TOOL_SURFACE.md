@@ -274,7 +274,7 @@ A bake is a separate `rise-sim` process run on the scene **file**, managed by th
 | `sim_status` | `{jobId?}` | read-safe | `{found, job}`, or `{jobs:[...]}` for the scene |
 | `sim_wait` | `{jobId, timeoutMs?}` | read-safe | `{completed, found, job}`; `timeoutMs` default 5000, clamped `[0,60000]` exactly like `render_wait` |
 | `sim_cancel` | `{jobId}` or `{simulation}`, `kill?` | commit, owner session | `{cancelled, found, job, message?}`: queued → cancelled; running → stopping → stopped (checkpoint, `resumable:true`) |
-| `sim_live_start` | `{simulation, fps?}` | commit, owner session | `{ok, supported, message?}` |
+| `sim_live_start` | `{simulation, fps?}` | commit, owner session | `{ok, supported, message?}` (an external session under Full control: also `time`, `playing`, `retriable`, and only its own run; doc 93 P5) |
 | `sim_live_stop` | `{simulation}` | commit, owner session | `{ok, supported, message?}` |
 | `sim_seek` | `{time}` | commit, owner session | `{ok, supported, time, message?}` |
 | `sim_cache` | `{}` | read-safe | `{ok, scene, cacheBase, baseFromEnvironment, sceneCacheDir?, trustedRoots, simulations:[{name, keyword, cacheDir, defaultLocation, exists, accepted, reason?}], note}`: where the caches live and whether the writer would accept each location (nothing is created) (GUI status pass, 2026-11-26) |

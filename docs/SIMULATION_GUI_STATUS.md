@@ -43,7 +43,7 @@ authored `connect` lines), the individual validation cases (ids, errors, toleran
 | Verb | Autonomy | State |
 |---|---|---|
 | `sim_list`, `sim_status`, `sim_wait` | read-safe | Before. **Added to `sim_list` rows:** `evidenceScope`, `evidenceCases`, `fidelityLimit`, `connections`, `meshConsumers` |
-| `sim_bake`, `sim_cancel`, `sim_live_start`, `sim_live_stop`, `sim_seek` | commit, owner | Before |
+| `sim_bake`, `sim_cancel`, `sim_live_start`, `sim_live_stop`, `sim_seek` | commit, owner | Before. An external harness under Full control has them too, with ownership rules (doc 93 P1, P5) |
 | `sim_cache` | read-safe | **Added.** Cache base, whether the base comes from `RISE_SIMULATION_CACHE_DIR`, per-scene folder, trusted roots, and for each simulation: directory, exists, default location, whether the writer accepts it and why not |
 | `sim_param_get` | read-safe | **Added.** The solver's schema (type, default, range, enum values, units, keyed) with the chunk's value and whether it is set; chunk-only fields with every occurrence |
 | `sim_param_set` | commit, owner | **Added.** Schema-validated, then applied through `AgentSession::ProposePatch` |

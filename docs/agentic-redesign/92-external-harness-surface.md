@@ -856,7 +856,8 @@ lists (`BuildParityTest`). Every slice that adds or reshapes a tool re-runs the 
     starts viewport playback that keeps running after Revoke. `IsRoutableTool` hides them for GuiFull
     until a requester-scoped cancel and a revoke hook for harness playback exist; Headless keeps them (they
     act on the CLI's own process). GuiFull now lists 33 tools (Headless/Commit 37). (Since: `sim_cancel`
-    is requester-scoped and shown, S7 as built; the three live verbs stay hidden.)
+    is requester-scoped and shown, S7 as built. The three live verbs are shown too: a harness's live run
+    belongs to its session, ends with it, and never touches playback the user started; doc 93 P5.)
   - **Revoke guarantee, precisely.** Nothing lands after `Stop`/`SetAccess` RETURNS: a commit that passed
     its latch check an instant before the click finishes during the drain. Latching under the controller's
     `mMutex` would close that instant but make the click wait behind any render holding it.

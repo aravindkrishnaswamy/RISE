@@ -130,7 +130,7 @@ Posture per class (doc 92 section 3.2, as built):
 | `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
 | `sim_bake` (S7; from the saved scene, only into the root's `caches/`) | shown | hidden | shown |
 | `sim_cancel` (only bakes this session started) | shown | hidden | shown |
-| `sim_live_start` / `sim_live_stop` / `sim_seek` | shown (answer `supported:false`) | hidden | hidden |
+| `sim_live_start` / `sim_live_stop` / `sim_seek` (doc 93 P5; never the user's playback) | shown (answer `supported:false`) | hidden | shown |
 | `read_viewport` | `no_controller` | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -170,7 +170,10 @@ after 5 s; call again.
   harness session is dropped, and render jobs the harness started are cancelled (queued ones
   end at once, running ones are interrupted and then killed). Simulation bakes the harness
   started stop at a checkpoint and can be resumed; one that has not stopped after 30 s is killed.
-  Moving from Full to Review does the same. Quitting the app also asks them to stop, but nothing is
+  Moving from Full to Review does the same. A live simulation the harness started stops, and the
+  viewport shows the baked cache again; this also happens when its session ends or you open another
+  scene. Once you press play, pause or stop, scrub, or use Live, Reset or Record, a live run is yours:
+  no harness can stop or move it, and a revoke leaves it running. Quitting the app also asks them to stop, but nothing is
   left to kill one that does not, and after a crash or a force quit they keep running (within their
   limits, section 8) until you open the scene again, look at the Simulations panel, and revoke; that
   asks them to stop and does not kill them. Jobs and bakes started in the app or by a headless session
@@ -402,6 +405,10 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   outside `caches/`.
 - Harness bakes are limited: four active for all harness sessions together, yours start first, and each stops at a
   checkpoint after 6 hours or 32 GiB. Your own bakes have no such limits.
+- Live simulation (Full only): one harness live run at a time, interactive simulations only. A harness
+  cannot start, stop or seek while you play or scrub the timeline or have a live run of your own. With
+  nothing playing, `sim_seek` moves the playhead you see. Starts, stops and seeks are in the Harness
+  activity list (a run of seeks is one line) and are not undo steps: there is nothing to undo.
 - Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)
