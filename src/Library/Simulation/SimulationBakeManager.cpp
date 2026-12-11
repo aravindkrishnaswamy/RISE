@@ -161,6 +161,7 @@ struct SimulationBakeManager::Entry {
 	bool child = false;               // started by this manager object (waitpid gives its exit code)
 	bool interruptSent = false;
 	std::vector<std::pair<std::string, std::string>> expect;
+	std::vector<std::pair<std::string, std::string>> expectCaches; // BakeRequest::admit: (simulation, cache directory)
 	double obsWall = -1, obsSim = 0;  // first progress observation of this process (ETA)
 	std::vector<std::string> upstreamNames;
 };
@@ -553,6 +554,7 @@ bool SimulationBakeManager::StartJob_(Entry& e, std::string& error)
 		argv.push_back(s.str());
 	}
 	for (const auto& x : e.expect) { argv.push_back("--expect-key"); argv.push_back(x.first + "=" + x.second); }
+	for (const auto& x : e.expectCaches) { argv.push_back("--expect-cache"); argv.push_back(x.first + "=" + x.second); }
 	const fs::path dir = (settings_.stateDirectory.empty() ? DefaultBakeStateDirectory() : settings_.stateDirectory) / "logs";
 	if (!CreatePrivateDirectories(dir, error)) return false;
 	std::string leaf;
@@ -877,16 +879,46 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 					"); the bake runs from the file on disk");
 			}
 		}
+		// Location policy: every cache a new job would write, before anything is queued.
+		if (request.admit) {
+			std::set<std::string> runs;   // what is or will be baking (simulations come in dependency order)
+			for (const auto& s : scene.simulations) {
+				if (!wanted.count(s.name)) continue;
+				if (Active_(key, s.name)) { runs.insert(s.name); continue; }
+				const bool upstreamRuns = std::any_of(s.upstream.begin(), s.upstream.end(),
+					[&](const std::string& u) { return runs.count(u) || Active_(key, u); });
+				if (!(request.force && named.count(s.name)) && !OutOfDate(s) && !upstreamRuns) continue;   // up to date: writes nothing
+				runs.insert(s.name);
+				std::string why = request.admit(s);
+				if (why.empty() && s.keyword == kSimulationGroupKeyword)   // the group's worker writes its members' caches
+					for (const auto& m : s.upstream) {
+						const SceneSimulationStatus* ms = Find(scene, m);
+						if (ms && !(why = request.admit(*ms)).empty()) break;
+					}
+				if (!why.empty()) return Fail(error, why);
+			}
+		}
 		for (const auto& s : scene.simulations) {
 			if (!wanted.count(s.name)) continue;
 			if (Entry* active = Active_(key, s.name)) {
+				if (request.requester.empty() && !active->job.requester.empty()) {
+					active->job.requester.clear();   // the user asked for this bake too: it is theirs now
+					Update_(*active, events);
+				}
 				jobs.push_back(active->job.id);
 				continue;
 			}
 			const bool force = request.force && named.count(s.name);
 			Entry& e = NewEntry_(key, s);
 			e.job.force = force;
+			e.job.requester = request.requester;
 			if (!s.expectedKey.empty()) e.expect.emplace_back(s.name, s.expectedKey);
+			if (request.admit) {
+				e.expectCaches.emplace_back(s.name, s.cacheDir.string());
+				if (s.keyword == kSimulationGroupKeyword)
+					for (const auto& m : s.upstream)
+						if (const SceneSimulationStatus* ms = Find(scene, m)) e.expectCaches.emplace_back(m, ms->cacheDir.string());
+			}
 			for (const auto& u : s.upstream) if (Entry* up = Active_(key, u)) if (up != &e) e.job.dependsOn.push_back(up->job.id);
 			if (!force && !OutOfDate(s) && e.job.dependsOn.empty()) {
 				// Up to date: nothing to run.
@@ -976,14 +1008,15 @@ bool SimulationBakeManager::StopLocked_(Entry& e, bool kill, std::vector<BakeEve
 	return true;
 }
 
-bool SimulationBakeManager::Stop(std::uint64_t id, bool kill, std::string& error)
+bool SimulationBakeManager::Stop(std::uint64_t id, bool kill, std::string& error, const std::string* onlyRequester)
 {
 	std::vector<BakeEvent> events;
 	bool ok = false;
 	{
 		Lock lock(mutex_);
 		const auto it = jobs_.find(id);
-		if (it == jobs_.end()) return Fail(error, "no bake job " + std::to_string(id));
+		if (it == jobs_.end() || (onlyRequester && it->second->job.requester != *onlyRequester))
+			return Fail(error, "no bake job " + std::to_string(id) + (onlyRequester ? " started by this session" : ""));
 		ok = StopLocked_(*it->second, kill, events, error);
 	}
 	wake_.notify_all();
@@ -992,14 +1025,15 @@ bool SimulationBakeManager::Stop(std::uint64_t id, bool kill, std::string& error
 }
 
 bool SimulationBakeManager::StopSimulation(const std::string& scene, const std::string& simulation, bool kill,
-	std::uint64_t* job, std::string& error)
+	std::uint64_t* job, std::string& error, const std::string* onlyRequester)
 {
 	std::vector<BakeEvent> events;
 	bool ok = false;
 	{
 		Lock lock(mutex_);
 		Entry* e = Active_(scene, simulation);
-		if (!e) return Fail(error, "`" + simulation + "` has no queued or running bake");
+		if (!e || (onlyRequester && e->job.requester != *onlyRequester))
+			return Fail(error, "`" + simulation + "` has no queued or running bake" + (onlyRequester ? " started by this session" : ""));
 		if (job) *job = e->job.id;
 		ok = StopLocked_(*e, kill, events, error);
 	}
@@ -1020,6 +1054,36 @@ unsigned SimulationBakeManager::CancelQueued(const std::string& scene)
 			e.job.state = BakeJobState::Cancelled;
 			e.job.waitingFor.clear();
 			Update_(e, events);
+			++n;
+		}
+	}
+	wake_.notify_all();
+	Dispatch_(events);
+	return n;
+}
+
+unsigned SimulationBakeManager::CancelByRequesterPrefix(const std::string& prefix)
+{
+	if (prefix.empty()) return 0;   // would name the user's own bakes too
+	std::vector<BakeEvent> events;
+	unsigned n = 0;
+	{
+		Lock lock(mutex_);
+		for (auto& j : jobs_) {
+			Entry& e = *j.second;
+			if (BakeJobTerminal(e.job.state) || e.job.requester.compare(0, prefix.size(), prefix) != 0) continue;
+			std::string error;
+			if (!StopLocked_(e, /*kill=*/false, events, error)) {
+				// No stop file could be written: a worker that is still starting has not made its cache
+				// directory yet.  Mark it Stopping all the same (the monitor re-asserts the stop file once
+				// the directory is there) and interrupt it now.
+				if (!e.job.stoppable || e.job.pid == 0) continue;
+				std::string ignored;
+				if (InterruptProcess(e.job.pid, e.startStamp, ignored)) e.interruptSent = true;
+				e.job.state = BakeJobState::Stopping;
+				e.job.detail = "stopping at the next safe point (checkpoint)";
+				Update_(e, events);
+			}
 			++n;
 		}
 	}

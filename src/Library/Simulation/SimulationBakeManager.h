@@ -64,6 +64,7 @@ bool BakeJobTerminal(BakeJobState state);
 
 struct BakeJob {
 	std::uint64_t id = 0;                 // unique in this process, increasing (the queue order)
+	std::string requester;                // who asked (BakeRequest::requester); "" = the user or the app, or an adopted worker
 	std::string scene;                    // the scene file the worker bakes (canonical absolute path)
 	std::string simulation, solverId;
 	std::string backend;                  // Capabilities::backend as planned ("" = not stated)
@@ -103,6 +104,20 @@ struct BakeRequest {
 	bool all = false;                     // every simulation with a solver
 	bool staleOnly = false;               // with `all`: only those not complete with their current key ("bake all stale")
 	bool force = false;                   // rebake the named ones even when complete (not their upstreams)
+	//! Who asks, recorded on the jobs this request creates (doc 92 S7: an
+	//! agent session's label, e.g. "harness:claude-code#1"; see
+	//! CancelByRequesterPrefix).  "" = the user or the app.  An unlabelled
+	//! request that finds a labelled job already active takes it over (its
+	//! label is cleared): the user now wants that bake too.
+	std::string requester;
+	//! Optional policy on WHERE the request may write: called for every
+	//! simulation whose cache a new job would write (upstreams it adds and a
+	//! group's members included), "" = allowed, else the refusal; one refusal
+	//! refuses the whole request and queues nothing.  When set, the worker is
+	//! also given --expect-cache, so it refuses a scene file that names
+	//! another cache directory by the time the job starts.  Runs under the
+	//! manager's lock: it must not call the manager.
+	std::function<std::string(const SceneSimulationStatus&)> admit;
 };
 
 struct BakeEvent {
@@ -177,13 +192,19 @@ public:
 	//! safe point (stop file, and SIGINT on POSIX): it checkpoints and ends
 	//! Stopped, resumable.  `kill` ends the process at once (no checkpoint:
 	//! a resume continues from the last periodic checkpoint) -- only on an
-	//! explicit request.
-	bool Stop(std::uint64_t job, bool kill, std::string& error);
+	//! explicit request.  With `onlyRequester`, a job with any other requester
+	//! label is refused exactly like an unknown id (checked under the lock).
+	bool Stop(std::uint64_t job, bool kill, std::string& error, const std::string* onlyRequester = nullptr);
 	//! The active job of (scene, simulation), stopped as Stop does.
 	bool StopSimulation(const std::string& scene, const std::string& simulation, bool kill, std::uint64_t* job,
-		std::string& error);
+		std::string& error, const std::string* onlyRequester = nullptr);
 	//! Cancels every queued job of `scene` ("" = every scene); the count.
 	unsigned CancelQueued(const std::string& scene);
+	//! Doc 92 S9: stops every active job whose requester starts with `prefix`
+	//! (non-empty; "harness:" is what a revoke passes): queued ones are
+	//! cancelled, running ones checkpoint and end Stopped (resumable), also
+	//! one whose worker is still starting.  Non-blocking; the count.
+	unsigned CancelByRequesterPrefix(const std::string& prefix);
 
 	std::vector<BakeJob> Jobs(const std::string& scene = std::string()) const; // "" = every scene; id order
 	bool Job(std::uint64_t id, BakeJob& job) const;

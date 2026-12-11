@@ -708,6 +708,7 @@ void Usage(std::ostream& err)
 		"       rise-sim status <scene.RISEscene>\n"
 		"options: --checkpoint-seconds S  --budget-mb N  --stop-after-frames N  --force (bake)\n"
 		"         --gpu-lock PATH  --no-upstream (scene bake)  --expect-key NAME=KEY (scene bake/resume)\n"
+		"         --expect-cache NAME=DIR (scene bake/resume)\n"
 		"exit: 0 finished, 1 failed, 2 usage, 3 stopped (resumable)\n";
 	const auto ids=RegisteredSolvers();
 	err<<"solvers:";
@@ -806,6 +807,13 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 			if (eq==std::string::npos || eq==0 || eq+1>=pair.size()) { Usage(err); return WorkerUsage; }
 			options.expectKeys.emplace_back(pair.substr(0,eq),pair.substr(eq+1));
 		}
+		else if (a=="--expect-cache") {
+			if (i+1>=args.size()) { Usage(err); return WorkerUsage; }
+			const std::string& pair=args[++i];
+			const auto eq=pair.find('=');
+			if (eq==std::string::npos || eq==0 || eq+1>=pair.size()) { Usage(err); return WorkerUsage; }
+			options.expectCaches.emplace_back(pair.substr(0,eq),pair.substr(eq+1));
+		}
 		else if (a=="--checkpoint-seconds") { if (!number(value)) { Usage(err); return WorkerUsage; } options.checkpointSeconds=value; }
 		else if (a=="--budget-mb") {
 			if (!number(value) || value<1 || value>32768) { Usage(err); return WorkerUsage; }
@@ -825,7 +833,7 @@ int WorkerMain(const std::vector<std::string>& args,std::ostream& out,std::ostre
 	if (positional.size()>=2 && IsSceneFilePath(positional[1]) && (command=="bake" || command=="resume" || command=="status"))
 		return SceneWorkerMain(command,positional[1],
 			std::vector<std::string>(positional.begin()+2,positional.end()),options,out,err);
-	if (options.all || options.noUpstream || !options.expectKeys.empty()) { Usage(err); return WorkerUsage; }
+	if (options.all || options.noUpstream || !options.expectKeys.empty() || !options.expectCaches.empty()) { Usage(err); return WorkerUsage; }
 	if (command=="bake" && positional.size()==4) return Bake(positional[1],positional[2],positional[3],options,out,err);
 	if (command=="resume" && positional.size()==2 && !options.force) return Resume(positional[1],options,EmptySceneInputs(),out,err);
 	if (command=="status" && positional.size()==2) return Status(positional[1],options,out,err);

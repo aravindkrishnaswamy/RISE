@@ -20,6 +20,9 @@
 //            --expect-key NAME=KEY  (M5, scene bake/resume: refuse, before touching any cache,
 //                                    when the scene file plans NAME with another key -- the
 //                                    loaded document and the file on disk differ: save first)
+//            --expect-cache NAME=DIR (scene bake/resume: refuse, before touching any cache, when
+//                                    the scene file puts NAME's cache in another directory; the
+//                                    key does not cover the directory)
 //
 // M5: a configuration whose Capabilities::backend needs the GPU (stated and
 // not "cpu") waits for the GPU lock before Start/Restore, with worker state
@@ -64,7 +67,7 @@ struct WorkerStatus {
 };
 //! M5: the stop file a worker polls in its cache directory.
 extern const char* const kWorkerStopFileName;   // "rise-sim.stop"
-//! M5: the prefix of the error a scene bake reports when --expect-key fails.
+//! M5: the prefix of the error a scene bake reports when --expect-key or --expect-cache fails.
 extern const char* const kWorkerSceneMismatch;  // "scene mismatch"
 
 bool ReadWorkerStatus(const std::filesystem::path& cache, WorkerStatus& status, std::string& error);
@@ -107,6 +110,7 @@ struct WorkerOptions {
 	std::filesystem::path gpuLock;            // empty: RISE_SIM_GPU_LOCK or DefaultGpuLockPath()
 	bool noUpstream = false;                  // scene bake: only the named simulations
 	std::vector<std::pair<std::string, std::string>> expectKeys; // scene bake/resume: (simulation, key)
+	std::vector<std::pair<std::string, std::string>> expectCaches; // scene bake/resume: (simulation, cache directory)
 };
 
 //! M4: bakes one configuration with scene inputs into `cache`, as `rise-sim

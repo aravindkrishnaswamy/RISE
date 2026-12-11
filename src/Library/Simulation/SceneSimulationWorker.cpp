@@ -251,6 +251,23 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			err << "rise-sim: --expect-key names " << e.first << ", which the scene does not declare\n";
 			return WorkerUsage;
 		}
+	// --expect-cache pins WHERE the named simulations write: the key says nothing
+	// about the cache directory, so a file whose `cache` changed after the request
+	// was accepted is refused here, before any cache is touched.
+	for (const auto& e : options.expectCaches) {
+		const SceneSimulationPlan* p = planOf(e.first);
+		const auto canonical = [](const std::filesystem::path& dir) {
+			std::error_code ec;
+			const auto c = std::filesystem::weakly_canonical(dir, ec);
+			return ec ? dir.lexically_normal() : c;
+		};
+		if (!p || canonical(p->spec->cacheDir) != canonical(e.second)) {
+			err << "rise-sim: " << kWorkerSceneMismatch << ": " << e.first << ": the scene file " << scene << " names cache " <<
+				(p ? p->spec->cacheDir.string() : std::string("(no such simulation)")) << " but the bake was requested for " <<
+				e.second << "; save the scene and ask again\n";
+			return WorkerFailed;
+		}
+	}
 	// Plans are in dependency order: each upstream is final before its consumers.
 	// The scene is planned again before each bake: a consumer's scene inputs
 	// read its upstream's cache, which the previous bake may just have written.
