@@ -7,11 +7,15 @@
 #include "../src/Library/Painters/SimulatedGridScalarPainter.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
 #include <cstring>
+#include <algorithm>
+#include "../src/Library/Utilities/FireSequence.h"
+#include "../src/Library/Simulation/Fire/FireRunFrames.h"
 #include "../src/Library/Materials/HeterogeneousMedium.h"
 #include "../src/Library/Materials/HenyeyGreensteinPhaseFunction.h"
 #include "../src/Library/Painters/UniformScalarPainter.h"
 #include "../src/Library/Geometry/SimulatedPointsGeometry.h"
 #include "../src/Library/SceneEditor/LiveSimulation.h"
+#include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/Simulation/SimulationTimeline.h"
 #include <filesystem>
 #include <fstream>
@@ -35,6 +39,46 @@ RISE::Simulation::CacheDescription GridDescription(char epoch) {
  d.count=3;d.interval=1;d.outputs={{"volume","grid.v1",{{"temperature","K","f32"}}}};
  return d;
 }
+bool WriteFireCache(const std::filesystem::path& root,char epoch,float carbon,std::string& error,unsigned frames=2) {
+ using namespace RISE;using namespace RISE::Implementation;using namespace RISE::Simulation;
+ using V=RISECBOR64::Value;
+ const auto sealed=FireRun::ManifestBytes(std::string(64,'4'),std::string(64,'5'),"hold",false);
+ V original;if(!RISECBOR64::DecodeCanonical(sealed,original,&error))return false;
+ V::Members members;
+ for(const auto& field:original.Find("payload")->GetMap())
+  if(field.first!="frames"&&field.first!="frame_count"&&field.first!="first_frame_index"&&field.first!="last_frame_index")members.push_back(field);
+ const auto payload=V::MapValue(members);Bytes bytes,envelope;
+ if(!RISECBOR64::Encode(payload,bytes,&error)||!RISECBOR64::Encode(V::MapValue({{"payload",payload},{"sequence_id",V::String(RISECBOR64::SHA256Hex(bytes))}}),envelope,&error))return false;
+ FireSequenceManifest record;if(!record.LoadFrameTemplate(envelope,error))return false;
+ const auto& map=record.TimeMap();CacheDescription d;
+ d.key=std::string(64,'1');d.epoch=std::string(64,epoch);d.producer=FireMethaneSolverId;d.producerVersion=FireMethaneSolverVersion;
+ d.firstIndex=map.firstFrameIndex;d.count=2;d.startTime=map.simulationTimeOrigin;d.interval=map.frameStepSeconds;
+ d.sceneOrigin=map.sceneTimeOrigin;d.timeScale=map.sceneToSimulationScale;d.hold=true;d.physicalRecords=envelope;
+ CacheOutput output{"volume","grid.v1",{}};
+ GridFrame grid;
+ const auto bits=[](float value){std::uint32_t b;std::memcpy(&b,&value,4);return b;};
+ for(const auto& descriptor:record.Channels()) {
+  output.channels.push_back({descriptor.name,descriptor.units,descriptor.valueType});
+  GridChannel channel;channel.name=descriptor.name;channel.units=descriptor.units;channel.components=std::uint8_t(descriptor.background.size());
+  for(unsigned axis=0;axis<3;++axis) {
+   channel.dimensions[axis]=std::uint32_t(descriptor.dimensions[axis]);
+   channel.indexToWorld[4*axis+axis]=descriptor.voxelSizeMeters[axis];channel.indexToWorld[4*axis+3]=descriptor.originMeters[axis];
+   channel.background[axis]=axis<descriptor.background.size()?bits(float(descriptor.background[axis])):0;
+  }
+  if(channel.name=="carbon") {GridBlock block;block.dimensions=channel.dimensions;block.constant=true;block.active={1};block.values={bits(carbon)};channel.blocks.push_back(block);}
+  grid.channels.push_back(channel);
+ }
+ std::sort(grid.channels.begin(),grid.channels.end(),[](const auto& a,const auto& b){return a.name<b.name;});d.outputs.push_back(output);
+ if(!EncodeGrid(grid,std::size_t(64)<<20,bytes,error))return false;
+ CacheWriter writer;if(!writer.Begin(root,d,"",false,std::size_t(64)<<20,error))return false;
+ for(unsigned index=0;index<frames;++index) {
+  Bytes receipt;
+  if(!RISECBOR64::Encode(V::MapValue({{"accepted_step",V::Unsigned(index)},{"format",V::String(FireMethaneFrameReceiptFormatV2)},{"grid_sha256",V::String(RISECBOR64::SHA256Hex(bytes))}}),receipt,&error)||
+   !writer.Append(map.firstFrameIndex+index,"volume",map.simulationTimeOrigin+index*map.frameStepSeconds,bytes,error,receipt))return false;
+ }
+ return frames==2?writer.Seal(error):true;
+}
+
 }
 int main() {
  using namespace RISE;
@@ -237,6 +281,45 @@ int main() {
   temperature->release(); // the medium owns the retained scalar input
   check(fire->RebuildFireDerivedStructuresForRender(),"grid-driven fire retains scalar painter lifetime");
   fire->release();
+ }
+ {
+  const auto fireRoot=dir/"fire-sequence";const auto scenePath=dir/"fire-sequence.RISEscene";
+  {std::ofstream out(scenePath);out<<"RISE ASCII SCENE 7\n"
+   "simulation_cache\n{\n name source-fire\n cache "<<fireRoot.string()<<"\n}\n"
+   "fire_medium\n{\n name smoke\n fidelity_mode preview\n source source-fire.volume\n channel_carbon carbon\n channel_temperature temperature\n channel_reaction reaction\n channel_velocity velocity\n chem_model none\n}\n";}
+  IJobPriv* sequenceApi=nullptr;
+  check(RISE_CreateJobPriv(&sequenceApi)&&sequenceApi&&sequenceApi->LoadAsciiSceneViaCst(scenePath.string().c_str()),"missing native fire scene loads");
+  auto* sequenceJob=dynamic_cast<Job*>(sequenceApi);
+  auto* medium=sequenceJob?dynamic_cast<const MultichannelHeterogeneousMedium*>(sequenceJob->GetMedium("smoke")):nullptr;
+  check(medium && !medium->IsBound() && !medium->IsFireMedium(),"missing fire source retains an unbound fire medium identity");
+  if(sequenceJob&&medium) {
+   SceneEditController controller(*sequenceApi,nullptr);
+   bool refreshed=false;
+   check(controller.RefreshSimulationFrames(refreshed,error) && !refreshed,"unchanged source polling does not park the viewport");
+   check(WriteFireCache(fireRoot,'2',0.5f,error),"native fire fixture publishes");
+   bool changed=false;
+   check(controller.RefreshSimulationFrames(refreshed,error) && refreshed && medium->IsBound() && medium->IsFireMedium() && sequenceJob->GetMedium("smoke")==medium,"external native fire arrival poll rebinds in place");
+   check(controller.RefreshSimulationFrames(refreshed,error) && !refreshed,"unchanged bound source polling does not rebind");
+
+   check(sequenceJob->SetGlobalMedium("smoke") && sequenceApi->HasTimeVaryingAssets(),"rebound global fire participates in prepared rendering");
+   std::vector<unsigned char> first;check(medium->BuildBakedChannelRecord(first),"bound fire channel record available");
+   std::filesystem::remove_all(fireRoot);
+   check(controller.RefreshSimulationFrames(refreshed,error) && refreshed && !medium->IsBound() && !medium->IsFireMedium(),"external native fire deletion poll unbinds in place");
+
+   check(sequenceJob->SetFireFidelityMode("predictive") && !sequenceJob->RefreshDynamicFireMedia(error) && error.find("unbound")!=std::string::npos,"deleted predictive fire source refuses empty rendering");
+   sequenceJob->SetFireFidelityMode("preview");
+   check(WriteFireCache(fireRoot,'3',0.25f,error),"replacement native fire epoch publishes");
+   std::vector<unsigned char> second;
+   check(sequenceJob->RefreshFireSources(changed,error) && changed && medium->IsBound() && medium->BuildBakedChannelRecord(second) && first!=second && sequenceJob->GetMedium("smoke")==medium,"replacement native fire epoch installs changed channels on same medium");
+   std::filesystem::remove_all(fireRoot);
+   check(WriteFireCache(fireRoot,'4',0.75f,error),"changed bound native fire epoch publishes");
+   std::vector<unsigned char> third;
+   check(sequenceJob->RefreshFireSources(changed,error) && changed && medium->IsBound() && medium->BuildBakedChannelRecord(third) && third!=second,"bound fire epoch replacement updates channels in place");
+   std::filesystem::remove_all(fireRoot);
+   check(WriteFireCache(fireRoot,'5',0.5f,error,0),"replacement native fire epoch without frames publishes");
+   check(sequenceJob->RefreshFireSources(changed,error) && changed && !medium->IsBound(),"replacement epoch without frames hides stale fire channels");
+  }
+  if(sequenceApi)sequenceApi->release();
  }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;

@@ -63,6 +63,7 @@
 
 namespace RISE
 {
+	class MultichannelHeterogeneousMedium;
 	namespace Implementation
 	{
 		class FireSequenceManifest;
@@ -2398,6 +2399,15 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none );
+		bool AddFireMediumBoundImpl(
+			const char* name, const char* sequence_manifest,
+			const char* channel_carbon, const char* channel_temperature,
+			const char* channel_condensed, const char* channel_reaction,
+			const char* channel_chem_ch, const char* channel_chem_c2,
+			const char* channel_chem_co2, const char* channel_velocity,
+			bool chem_model_none, MultichannelHeterogeneousMedium* rebindTarget, bool mutationAlreadyLocked = false);
+		std::string SimulationSourceDiskRevision() const;
+		bool RefreshFireSources(bool& changed,std::string& error);
 		bool SetFireFidelityMode( const char* mode );
 
 		//! Simulation M3b: a deforming triangle mesh read from a simulation

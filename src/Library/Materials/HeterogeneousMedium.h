@@ -422,7 +422,15 @@ namespace RISE
 			PresetTiltOnly
 		};
 
+	public:
+		struct SequenceSourceBinding {
+			std::string cacheRoot, simulation, output, cacheKey, cacheEpoch;
+			std::array<std::string,8> channels;
+			bool chemModelNone = false;
+		};
 	protected:
+		SequenceSourceBinding m_sequenceSource;
+		void SwapSequenceState(MultichannelHeterogeneousMedium& other);
 		IVolumeAccessor* m_pCarbonAccessor;
 		IVolumeAccessor* m_pTemperatureAccessor;
 		IVolumeAccessor* m_pCondensedAccessor;
@@ -785,6 +793,11 @@ namespace RISE
 		bool IsValid() const { return m_valid; }
 		bool IsTimeVaryingMedium() const override { return m_sequenceBacked && m_bound; }
 		bool IsBound() const { return m_bound; }
+		static MultichannelHeterogeneousMedium* CreateUnbound();
+		bool RebindSequence(MultichannelHeterogeneousMedium& candidate, std::string& error);
+		bool UnbindSequence(std::string& error);
+		void ConfigureSequenceSource(SequenceSourceBinding source) { m_sequenceSource=std::move(source); }
+		const SequenceSourceBinding& SequenceSource() const { return m_sequenceSource; }
 		bool HasDynamicScalarSources() const { return m_dynamicScalarSources; }
 		bool FireDerivedStructuresCurrent() const
 		{

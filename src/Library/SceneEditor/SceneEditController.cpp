@@ -426,6 +426,8 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 	// re-derive).  Test harnesses that build a SceneEditor directly skip this and degrade to "transform /
 	// camera ops only" mode.
 	RebindEditorToJob();
+	if( const auto* concrete = dynamic_cast<const Job*>( &mJob ) )
+		mBakeSourceRevision = concrete->SimulationSourceDiskRevision();
 
 	// Model-B F2 slice S2a: spawn the dedicated agent-render worker HERE
 	// (constructor), not in Start() -- it is independent of the
@@ -21781,7 +21783,6 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	const std::string key = Simulation::SimulationBakeManager::SceneKey( scene );
 	if( key.empty() ) return true;
 	const std::uint64_t generation = Simulation::SimulationBakeManager::Instance().FramesGeneration( key );
-	if( generation == mBakeFramesSeen ) return true;
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return true;	// later: generation not consumed
 	// Lock order: mLiveMutex -> mRenderAdmissionMutex -> mMutex (M3c).
@@ -21791,8 +21792,10 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return true;
 	std::unique_lock<std::mutex> lk( mMutex );
-	CancelAndParkRender_( lk );
 	Job* job = dynamic_cast<Job*>( &mJob );
+	const std::string sourceRevision = job ? job->SimulationSourceDiskRevision() : std::string();
+	if( generation == mBakeFramesSeen && sourceRevision == mBakeSourceRevision ) return true;
+	CancelAndParkRender_( lk );
 	IGeometryManager* geometries = mJob.GetGeometries();
 	std::string problems;
 	if( job && geometries ) {
@@ -21845,6 +21848,9 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	// render reads the animator or the objects, and the re-pose invalidates the
 	// top-level structure and the per-object runtime state (what a scrub does).
 	if( job ) {
+		bool fireChanged=false;std::string fireError;
+		if(!job->RefreshFireSources(fireChanged,fireError))
+			problems += (problems.empty()? "" : "; ") + fireError;
 		bool pointsChanged=false;std::string pointsError;
 		if(!job->RefreshPointsSources(pointsChanged,pointsError))
 			problems += (problems.empty()? "" : "; ") + pointsError;
@@ -21869,6 +21875,7 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	lk.unlock();
 	mCV.notify_one();
 	mBakeFramesSeen = generation;
+	mBakeSourceRevision = sourceRevision;
 	refreshed = true;
 	if( !problems.empty() ) return LiveFail( error, problems );
 	return true;

@@ -1772,6 +1772,7 @@ Job::~Job( )
 
 namespace
 {
+	bool SceneHasUnboundFireMedium( const IScene& scene );
 	bool SceneHasActiveFireMedium( const IScene& scene );	// defined with the fire render helpers below
 }
 
@@ -10827,10 +10828,23 @@ bool Job::AddFireMediumBound(
 	const char* channelChemCO2, const char* channelVelocity,
 	const bool chemModelNone )
 {
-	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+ return AddFireMediumBoundImpl(name,sequenceManifest,channelCarbon,channelTemperature,channelCondensed,
+  channelReaction,channelChemCH,channelChemC2,channelChemCO2,channelVelocity,chemModelNone,nullptr);
+}
+
+bool Job::AddFireMediumBoundImpl(
+	const char* name, const char* sequenceManifest,
+	const char* channelCarbon, const char* channelTemperature,
+	const char* channelCondensed, const char* channelReaction,
+	const char* channelChemCH, const char* channelChemC2,
+	const char* channelChemCO2, const char* channelVelocity,
+	const bool chemModelNone, MultichannelHeterogeneousMedium* rebindTarget, const bool mutationAlreadyLocked )
+{
+	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex,std::defer_lock);
+	if(!mutationAlreadyLocked)preparedLock.lock();
 	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
 	if( !name || !name[0] || !sequenceManifest || !sequenceManifest[0] ||
-		mediaMap.find(name) != mediaMap.end() ) return false;
+		(mediaMap.find(name) != mediaMap.end() && (!rebindTarget || mediaMap.find(name)->second!=rebindTarget)) ) return false;
 	const std::string resolved = GlobalMediaPathLocator().Find(sequenceManifest).c_str();
 	std::shared_ptr<Implementation::FireSequenceManifest> manifest(
 		new Implementation::FireSequenceManifest());
@@ -10981,6 +10995,21 @@ bool Job::AddFireMediumBound(
 		GlobalLog()->PrintEasyError("Job::AddFireMedium:: prepared sequence medium is invalid");
 		return false;
 	}
+	// The candidate owns the previous optical state during an in-place
+	// rebind. A later installer/preflight refusal restores that state.
+	struct MediumTransaction {
+		MultichannelHeterogeneousMedium* candidate;
+		MultichannelHeterogeneousMedium* target;
+		bool committed=false, rebound=false;
+		~MediumTransaction(){
+			if(target&&rebound&&!committed){std::string ignored;target->RebindSequence(*candidate,ignored);}
+			if(target||!committed)candidate->release();
+		}
+	} mediumTransaction{medium,rebindTarget};
+	if(rebindTarget) {
+		if(!rebindTarget->RebindSequence(*medium,error))return refuse(error);
+		mediumTransaction.rebound=true;medium=rebindTarget;
+	}
 	std::shared_ptr<Implementation::FireSequencePreparationController> controller(
 		new Implementation::FireSequencePreparationController(*manifest));
 	RISECBOR64::Bytes installerBytes;
@@ -10995,7 +11024,6 @@ bool Job::AddFireMediumBound(
 	if( !RISECBOR64::Encode(installerRecord,installerBytes,&error) ||
 		!medium->BindSequencePreparationController(*controller,
 			RISECBOR64::SHA256Hex(installerBytes),error) ) {
-		medium->release();
 		return refuse("binding the sequence preparation controller failed: " + error);
 	}
 	RISECBOR64::Bytes initialBindingBytes;
@@ -11004,17 +11032,16 @@ bool Job::AddFireMediumBound(
 		{"manager_name",RISECBOR64::Value::String(name)}
 	}),initialBindingBytes,&error) || !controller->SetActiveBindingIdentity(
 		RISECBOR64::SHA256Hex(initialBindingBytes),error) ) {
-		medium->release();
 		return refuse("setting the initial binding identity failed: " + error);
 	}
 	Implementation::FireSequenceRenderTimeSupport support{
 		manifest->TimeMap().sceneTimeOrigin,manifest->TimeMap().sceneTimeOrigin,
 		manifest->TimeMap().sceneTimeOrigin};
 	if( !controller->PrepareMediaForRender(support,false,error) ) {
-		medium->release();
 		return refuse("preparing the first frame for rendering failed: " + error);
 	}
 	mediaMap[name] = medium;
+	mediumTransaction.committed=true;
 	fireSequenceManifests[medium] = manifest;
 	fireSequenceControllers[medium] = controller;
 	if( g_cstProductionSink ) g_cstProductionSink->push_back(static_cast<const void*>(medium));
@@ -11560,6 +11587,11 @@ bool Job::AddFireMediumFromSimulation(
 		if( o->second != "grid.v1" )
 			return fail( "output `" + sim + "." + out + "` is " + o->second + "; fire_medium binds a fire grid output (grid.v1) only" );
 	}
+	MultichannelHeterogeneousMedium::SequenceSourceBinding binding;
+	binding.cacheRoot=spec.cacheDir.string();binding.simulation=sim;binding.output=out;
+	const char* channels[8]={channel_carbon,channel_temperature,channel_condensed,channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity};
+	for(unsigned i=0;i<8;++i)binding.channels[i]=channels[i]?channels[i]:"";
+	binding.chemModelNone=chem_model_none;
 	std::string error;
 	const Simulation::CacheState disk = Simulation::InspectCache( spec.cacheDir, std::size_t(256) << 20, error );
 	if( disk == Simulation::CacheState::Missing ) {
@@ -11568,8 +11600,13 @@ bool Job::AddFireMediumFromSimulation(
 		GlobalLog()->PrintEx( eLog_Warning,
 			"Job::AddFireMedium:: `%s`: simulation `%s` has no cache yet (%s); the medium is empty until it is baked "
 			"(rise-sim bake <scene> %s)", name, sim.c_str(), spec.cacheDir.string().c_str(), sim.c_str() );
-		const double zero[3] = { 0, 0, 0 };
-		return AddHomogeneousMedium( name, zero, zero, "isotropic", 0.0 );
+		std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+		if(PreparedMutationLocked()||mediaMap.find(name)!=mediaMap.end())return false;
+		auto* medium=MultichannelHeterogeneousMedium::CreateUnbound();
+		if(!medium->IsValid()){medium->release();return fail("could not create an empty fire binding");}
+		medium->ConfigureSequenceSource(binding);mediaMap[name]=medium;
+		if(g_cstProductionSink)g_cstProductionSink->push_back(static_cast<const void*>(medium));
+		return true;
 	}
 	if( spec.solverId.empty() ) {
 		// A foreign cache: the output must be a grid carrying the fire channels.
@@ -11586,8 +11623,16 @@ bool Job::AddFireMediumFromSimulation(
 			return fail( "output `" + sim + "." + out + "` is not a fire grid (grid.v1 with carbon and temperature)" );
 	}
 	const std::string manifest = ( spec.cacheDir / "manifest.cbor" ).string();
-	return AddFireMediumBound( name, manifest.c_str(), channel_carbon, channel_temperature, channel_condensed,
-		channel_reaction, channel_chem_ch, channel_chem_c2, channel_chem_co2, channel_velocity, chem_model_none );
+	const bool added=AddFireMediumBound(name,manifest.c_str(),channel_carbon,channel_temperature,channel_condensed,
+		channel_reaction,channel_chem_ch,channel_chem_c2,channel_chem_co2,channel_velocity,chem_model_none);
+	if(added) {
+		Simulation::CacheSnapshot snapshot;
+		if(Simulation::CacheSnapshot::Open(spec.cacheDir,std::size_t(64)<<20,snapshot,error)) {
+			binding.cacheKey=snapshot.Description().key;binding.cacheEpoch=snapshot.Description().epoch;
+		}
+		dynamic_cast<MultichannelHeterogeneousMedium*>(mediaMap[name])->ConfigureSequenceSource(binding);
+	}
+	return added;
 }
 
 namespace
@@ -12198,6 +12243,71 @@ bool Job::RefreshPointsSources(bool& changed,std::string& error)
  return ok;
 }
 
+std::string Job::SimulationSourceDiskRevision() const
+{
+ std::set<std::filesystem::path> roots;
+ for(const auto& named:simulationsMap)if(!named.second.cacheDir.empty())roots.insert(named.second.cacheDir);
+ for(const auto& named:simulatedGeometries)if(!named.second.binding.cacheDir.empty())roots.insert(named.second.binding.cacheDir);
+ struct Names: public IEnumCallback<const char*> {std::vector<std::string> names;bool operator()(const char* const& n)override{names.push_back(n);return true;}} names;
+ if(pScalarPntManager) {
+  pScalarPntManager->EnumerateItemNames(names);
+  for(const auto& name:names.names) {
+   const auto* painter=dynamic_cast<const Implementation::SimulatedGridScalarPainter*>(pScalarPntManager->GetItem(name.c_str()));
+   if(painter&&!painter->BindingRoot().empty())roots.insert(painter->BindingRoot());
+  }
+ }
+ names.names.clear();
+ if(pGeomManager) {
+  pGeomManager->EnumerateItemNames(names);
+  for(const auto& name:names.names) {
+   const auto* geometry=dynamic_cast<const Implementation::SimulatedPointsGeometry*>(pGeomManager->GetItem(name.c_str()));
+   if(geometry&&!geometry->BindingRoot().empty())roots.insert(geometry->BindingRoot());
+  }
+ }
+ for(const auto& named:mediaMap) {
+  const auto* medium=dynamic_cast<const MultichannelHeterogeneousMedium*>(named.second);
+  if(medium&&!medium->SequenceSource().cacheRoot.empty())roots.insert(medium->SequenceSource().cacheRoot);
+ }
+ std::ostringstream revision;
+ for(const auto& root:roots) {
+  const std::string manifest=(root/"manifest.cbor").string();
+  const auto id=CaptureFileIdentity(manifest.c_str());
+  revision<<manifest.size()<<':'<<manifest<<':'<<id.captured<<':'<<id.deviceId<<':'<<id.fileId<<':'<<id.sizeBytes<<':'<<id.mtimeSec<<':'<<id.mtimeNsec<<';';
+ }
+ return revision.str();
+}
+
+bool Job::RefreshFireSources(bool& changed,std::string& error)
+{
+ changed=false;
+ std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+ if(PreparedMutationLocked()){error="mutation_frozen";return false;}
+ for(const auto& named:mediaMap) {
+  auto* medium=dynamic_cast<MultichannelHeterogeneousMedium*>(named.second);
+  if(!medium||medium->SequenceSource().cacheRoot.empty())continue;
+  auto binding=medium->SequenceSource();std::string why;Simulation::CacheSnapshot snapshot;
+  const bool open=Simulation::CacheSnapshot::Open(binding.cacheRoot,std::size_t(64)<<20,snapshot,why);
+  const bool replaced=open&&medium->IsBound()&&(binding.cacheKey!=snapshot.Description().key||binding.cacheEpoch!=snapshot.Description().epoch);
+  const bool deleted=!open&&Simulation::InspectCache(binding.cacheRoot,std::size_t(64)<<20,why)==Simulation::CacheState::Missing;
+  if(medium->IsBound()&&deleted) {
+   if(!medium->UnbindSequence(error))return false;
+   fireSequenceControllers.erase(medium);fireSequenceManifests.erase(medium);changed=true;continue;
+  }
+  if(medium->IsBound()&&!replaced)continue;
+  const auto& c=binding.channels;
+  const bool hasFrames=open&&std::any_of(snapshot.Entries().begin(),snapshot.Entries().end(),[&](const auto& entry){return entry.output==binding.output;});
+  if(hasFrames&&AddFireMediumBoundImpl(named.first.c_str(),(std::filesystem::path(binding.cacheRoot)/"manifest.cbor").string().c_str(),
+   c[0].c_str(),c[1].c_str(),c[2].c_str(),c[3].c_str(),c[4].c_str(),c[5].c_str(),c[6].c_str(),c[7].c_str(),binding.chemModelNone,medium,true)) {
+   binding.cacheKey=snapshot.Description().key;binding.cacheEpoch=snapshot.Description().epoch;
+   medium->ConfigureSequenceSource(std::move(binding));changed=true;
+  }else if(replaced) {
+   if(!medium->UnbindSequence(error))return false;
+   fireSequenceControllers.erase(medium);fireSequenceManifests.erase(medium);changed=true;
+  }
+ }
+ return true;
+}
+
 bool Job::RefreshDynamicFireMedia(std::string& error,std::function<void()>* rollback)
 {
  struct Changes {
@@ -12223,6 +12333,7 @@ bool Job::RefreshDynamicFireMedia(std::string& error,std::function<void()>* roll
   if(digest.empty()){error="dynamic fire provenance refresh failed";return false;}
   fireAuthoredConfigDigests[medium]=digest;
  }
+ if(m_firePredictiveRequested&&pScene&&SceneHasUnboundFireMedium(*pScene)){error="predictive fire source is unbound";return false;}
  if(rollback) {
   const auto undo=changes.undo;
   *rollback=[undo]{for(auto i=undo.rbegin();i!=undo.rend();++i)if(*i)(*i)();};
@@ -16040,6 +16151,21 @@ static IRasterizeSequence* RasterizeSequenceFromResolution(
 
 namespace
 {
+	bool SceneHasUnboundFireMedium(const IScene& scene)
+	{
+		const auto unbound=[](const IMedium* medium){const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(medium);return fire&&!fire->IsBound();};
+		if(unbound(scene.GetGlobalMedium()))return true;
+		struct Objects: IEnumCallback<IObject> {
+			bool found=false;
+			bool operator()(const IObject& object)override {
+				const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(object.GetInteriorMedium());
+				found=fire&&!fire->IsBound();return !found;
+			}
+		} objects;
+		if(scene.GetObjects())scene.GetObjects()->EnumerateObjects(objects);
+		return objects.found;
+	}
+
 	bool SceneHasActiveFireMedium( const IScene& scene )
 	{
 		const IMedium* global = scene.GetGlobalMedium();

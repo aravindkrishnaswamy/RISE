@@ -2533,6 +2533,113 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	if( m_valid && !InstallPreparedFireSequenceFrame(frame) ) m_valid = false;
 }
 
+MultichannelHeterogeneousMedium* MultichannelHeterogeneousMedium::CreateUnbound()
+{
+ auto* phase=new HenyeyGreensteinPhaseFunction(0);
+ auto* medium=new MultichannelHeterogeneousMedium(SequenceZeroPainter(),SequenceTemperaturePainter(),
+  2,2,2,Point3(0,0,0),Point3(1,1,1),1,0.3,1800,0.2,0.2,5,1,0.2,0.2,*phase);
+ phase->release();medium->m_bound=false;return medium;
+}
+
+void MultichannelHeterogeneousMedium::SwapSequenceState(MultichannelHeterogeneousMedium& other)
+{
+ // Move every owned optical/tracking input together, leaving the authored
+ // source binding and the reference-counted medium identity in place.
+ using std::swap;
+	swap(m_max_sigma_a,other.m_max_sigma_a);
+	swap(m_max_sigma_s,other.m_max_sigma_s);
+	swap(m_max_sigma_t,other.m_max_sigma_t);
+	swap(m_emission,other.m_emission);
+	swap(m_emissionSpectrum,other.m_emissionSpectrum);
+	swap(m_sigma_t_majorant,other.m_sigma_t_majorant);
+	swap(m_pPhase,other.m_pPhase);
+	swap(m_pAccessor,other.m_pAccessor);
+	swap(m_pMajorantGrid,other.m_pMajorantGrid);
+	swap(m_bboxMin,other.m_bboxMin);
+	swap(m_bboxMax,other.m_bboxMax);
+	swap(m_bboxExtent,other.m_bboxExtent);
+	swap(m_volWidth,other.m_volWidth);
+	swap(m_volHeight,other.m_volHeight);
+	swap(m_volDepth,other.m_volDepth);
+	swap(m_pCarbonAccessor,other.m_pCarbonAccessor);
+	swap(m_pTemperatureAccessor,other.m_pTemperatureAccessor);
+	swap(m_pCondensedAccessor,other.m_pCondensedAccessor);
+	swap(m_pChemAccessor,other.m_pChemAccessor);
+	swap(m_pChemSPD,other.m_pChemSPD);
+	swap(m_chemIntervalMin,other.m_chemIntervalMin);
+	swap(m_chemIntervalMax,other.m_chemIntervalMax);
+	swap(m_chemSPDArea,other.m_chemSPDArea);
+	swap(m_exactChemQuadrature,other.m_exactChemQuadrature);
+	swap(m_optics,other.m_optics);
+	swap(m_previewFidelity,other.m_previewFidelity);
+	swap(m_predictiveFidelity,other.m_predictiveFidelity);
+	swap(m_hasNonzeroCondensedInventory,other.m_hasNonzeroCondensedInventory);
+	swap(m_sceneUnitMeters,other.m_sceneUnitMeters);
+	swap(m_sootEm,other.m_sootEm);
+	swap(m_sootDensity,other.m_sootDensity);
+	swap(m_sootAlbedoHot,other.m_sootAlbedoHot);
+	swap(m_sootGHot,other.m_sootGHot);
+	swap(m_smokeKmCarbon,other.m_smokeKmCarbon);
+	swap(m_smokeNCarbon,other.m_smokeNCarbon);
+	swap(m_smokeAlbedoCarbon,other.m_smokeAlbedoCarbon);
+	swap(m_smokeGCarbon,other.m_smokeGCarbon);
+	swap(m_smokeKmCond,other.m_smokeKmCond);
+	swap(m_smokeNCond,other.m_smokeNCond);
+	swap(m_smokeAlbedoCond,other.m_smokeAlbedoCond);
+	swap(m_smokeGCond,other.m_smokeGCond);
+	swap(m_hotAbsorptionMass633,other.m_hotAbsorptionMass633);
+	swap(m_hotExtinctionMass633,other.m_hotExtinctionMass633);
+	swap(m_coolExtinctionMass633,other.m_coolExtinctionMass633);
+	swap(m_condExtinctionMass633,other.m_condExtinctionMass633);
+	swap(m_pelResponseMass,other.m_pelResponseMass);
+	swap(m_pelHotMean,other.m_pelHotMean);
+	swap(m_pelCoolMean,other.m_pelCoolMean);
+	swap(m_pelCondMean,other.m_pelCondMean);
+	swap(m_samplingHotMass,other.m_samplingHotMass);
+	swap(m_samplingCoolMass,other.m_samplingCoolMass);
+	swap(m_samplingCondMass,other.m_samplingCondMass);
+	swap(m_effectiveAbsorptionAblation,other.m_effectiveAbsorptionAblation);
+	swap(m_emissionCellAlias,other.m_emissionCellAlias);
+	swap(m_emissionCells,other.m_emissionCells);
+	swap(m_emissionBinWeights,other.m_emissionBinWeights);
+	swap(m_emissionBinProbabilities,other.m_emissionBinProbabilities);
+	swap(m_emissionBinSize,other.m_emissionBinSize);
+	swap(m_thermalEmissionImportance,other.m_thermalEmissionImportance);
+	swap(m_minPositiveThermalEmissionPdf,other.m_minPositiveThermalEmissionPdf);
+	swap(m_fireMajorantGeneration,other.m_fireMajorantGeneration);
+	swap(m_fireEmissionGeneration,other.m_fireEmissionGeneration);
+	swap(m_flat,other.m_flat);
+	swap(m_flatChem,other.m_flatChem);
+	swap(m_flatCellOccupied,other.m_flatCellOccupied);
+	swap(m_flatCellChemOccupied,other.m_flatCellChemOccupied);
+	swap(m_flatCurrent,other.m_flatCurrent);
+	swap(m_hasAnyExtinction,other.m_hasAnyExtinction);
+	swap(m_opticsEpoch,other.m_opticsEpoch);
+	swap(m_fireDerivedStructuresCurrent,other.m_fireDerivedStructuresCurrent);
+	swap(m_forTestBlockFireDerivedRebuild,other.m_forTestBlockFireDerivedRebuild);
+	swap(m_valid,other.m_valid);
+	swap(m_sequenceBacked,other.m_sequenceBacked);
+	swap(m_bound,other.m_bound);
+	swap(m_dynamicScalarSources,other.m_dynamicScalarSources);
+	swap(m_sourceQualification,other.m_sourceQualification);
+	swap(m_hasChemRecord,other.m_hasChemRecord);
+	swap(m_scalarSources,other.m_scalarSources);
+	swap(m_scalarSourceGenerations,other.m_scalarSourceGenerations);
+}
+
+bool MultichannelHeterogeneousMedium::RebindSequence(MultichannelHeterogeneousMedium& candidate,std::string& error)
+{
+ if(!candidate.IsValid()){error="replacement fire medium is invalid";return false;}
+ if(&candidate==this)return true;
+ SwapSequenceState(candidate);return true;
+}
+
+bool MultichannelHeterogeneousMedium::UnbindSequence(std::string& error)
+{
+ auto* empty=CreateUnbound();
+ const bool ok=RebindSequence(*empty,error);empty->release();return ok;
+}
+
 MultichannelHeterogeneousMedium::~MultichannelHeterogeneousMedium()
 {
 	for(auto*& source:m_scalarSources)safe_release(source);
