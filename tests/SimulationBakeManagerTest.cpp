@@ -1470,9 +1470,16 @@ void TestEscapes(const fs::path& root)
 		BakeJob r;
 		Check(!ids.empty() && WaitFor([&] { return m.Job(ids[0], r) && (BakeJobTerminal(r.state) || r.framesWritten >= 2); }, 20) && !BakeJobTerminal(r.state), "it writes frames", Describe(r));
 		TrackJobs(m);
+		// The other project has a cache directory of that name.  The worker is held, so the manager acts first.
+		fs::create_directory(other/"caches"/"flag", ec);
+		const bool held = !BakeJobTerminal(r.state) && Signal(static_cast<long>(r.pid), SIGSTOP);
 		swap();
+		m.CancelByRequesterPrefix("harness:");
+		m.PollNow();
+		Check(held && fs::is_empty(project/"caches"/"flag", ec), "the manager's stop file does not go into the other directory either");
+		if (held) Signal(static_cast<long>(r.pid), SIGCONT);
 		r = ids.empty() ? BakeJob() : WaitJob(m, ids[0], 20);
-		Check(BakeJobTerminal(r.state) && r.state != BakeJobState::Finished && fs::is_empty(project/"caches", ec),
+		Check(BakeJobTerminal(r.state) && r.state != BakeJobState::Finished && fs::is_empty(project/"caches"/"flag", ec),
 			"a root replaced while it runs ends the bake; the other directory is not written", Describe(r));
 		back();
 	}
