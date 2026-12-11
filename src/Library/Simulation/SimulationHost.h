@@ -202,6 +202,10 @@ public:
 	bool Play(std::string& error, std::int64_t untilIndex = (std::numeric_limits<std::int64_t>::max)());
 	void Pause();
 	bool WaitIdle(std::string& error);                         // false if the worker failed
+	// For good, from any thread: playing ends and the step in progress fails
+	// inside it (ISimulationSolver::Abandon). Frames already published stay
+	// readable; the host may only be destroyed.
+	void Abandon();
 	bool Busy() const;
 
 	std::shared_ptr<const IReadOnlyCacheSnapshot> Snapshot() const { return publisher_.Current(); }

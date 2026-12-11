@@ -43,6 +43,9 @@ constexpr const char* RigidSolverId = "rigid.bodies";
 //! frame (the adapter rigid_surface reads it).
 constexpr const char* RigidBodiesRecordFormat = "rigid.bodies.v1";
 
+//! The solver version string it describes (SolverDescription::version).
+const char* RigidSolverVersion();
+
 //! Registers the rigid-body solver factory under "rigid.bodies".  Idempotent.
 bool RegisterRigidSolver(std::string& error);
 

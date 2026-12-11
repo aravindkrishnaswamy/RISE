@@ -241,6 +241,7 @@ bool CouplingEvidence(const std::string& kind, Evidence& evidence, std::string& 
 		for (const auto& e : r.entries) if (e->kind == kind) entry = e;
 	}
 	if (!entry) return Fail(error, "no coupling evidence is registered for " + kind);
+	if (!entry->done && EvidenceDeferral::Skip()) return Fail(error, "the coupling evidence for " + kind + " was not computed here");
 	// The computation may configure a group of the same kind itself: a nested
 	// request while it runs finds no evidence (that inner group is preview).
 	static std::recursive_mutex computing;
@@ -261,6 +262,7 @@ bool CouplingEvidence(const std::string& kind, Evidence& evidence, std::string& 
 std::future<void> PrefetchCouplingEvidence(const std::string& kind)
 {
 	bool pending = false;
+	if (EvidenceDeferral::Active()) return std::future<void>();
 	{
 		auto& r = Registry();
 		std::lock_guard<std::mutex> hold(r.mutex);

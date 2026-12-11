@@ -37,6 +37,8 @@
 #ifndef RISE_SIMULATION_LIQUID_FLOW_H
 #define RISE_SIMULATION_LIQUID_FLOW_H
 
+#include <atomic>
+
 #include "LiquidGrid.h"
 
 namespace RISE { namespace Simulation { namespace Liquid {
@@ -130,6 +132,7 @@ struct FaceTheta {
 struct PressureOptions {
 	double tolerance = 1e-8;     // ||r||_inf <= tolerance ||b||_inf
 	int maxIterations = 1000;
+	const std::atomic<bool>* abandon = nullptr;   // true: the solve fails at its next iteration (the solver is being thrown away)
 	double thetaMin = 1e-3;
 	int smoothing = 2;           // red-black Gauss-Seidel sweeps before and after each coarse correction
 	bool openTop = false;        // +y boundary: p = 0 there

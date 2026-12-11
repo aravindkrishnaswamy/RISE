@@ -179,7 +179,7 @@ bool ConjugateGradient(const BlockMatrix& a, const std::vector<double>& b, std::
 	double rtol, int maxIterations, LinearSolveStats& stats, Precondition&& precondition)
 {
 	const std::size_t dofs = 3*static_cast<std::size_t>(a.Blocks());
-	stats = LinearSolveStats{};
+	stats.Reset();
 	x.assign(dofs, 0.0);
 	const double bnorm = std::sqrt(Dot(b, b));
 	if (bnorm == 0) { stats.converged = true; return true; }
@@ -189,6 +189,7 @@ bool ConjugateGradient(const BlockMatrix& a, const std::vector<double>& b, std::
 	double rz = Dot(r, z);
 	if (!(rz > 0) || !std::isfinite(rz)) { stats.residual = 1; return false; }
 	for (int it = 0; it < maxIterations; ++it) {
+		if (stats.Abandoned()) return false;
 		a.Multiply(p, ap);
 		const double pap = Dot(p, ap);
 		if (!(pap > 0) || !std::isfinite(pap)) {
@@ -318,7 +319,7 @@ bool PooledConjugateGradient(const BlockMatrix& a, const std::vector<double>& b,
 	double rtol, int maxIterations, LinearSolveStats& stats, ParallelPool* pool, Precondition&& precondition)
 {
 	const std::size_t dofs = 3*static_cast<std::size_t>(a.Blocks());
-	stats = LinearSolveStats{};
+	stats.Reset();
 	x.assign(dofs, 0.0);
 	std::vector<double> partial;
 	auto dot = [&](const std::vector<double>& u, const std::vector<double>& v) { return ChunkedDot(u, v, pool, partial); };
@@ -332,6 +333,7 @@ bool PooledConjugateGradient(const BlockMatrix& a, const std::vector<double>& b,
 	constexpr std::size_t span = 3*1024;
 	const std::size_t chunks = Chunks(dofs, span);
 	for (int it = 0; it < maxIterations; ++it) {
+		if (stats.Abandoned()) return false;
 		a.Multiply(p, ap, pool);
 		const double pap = dot(p, ap);
 		if (!(pap > 0) || !std::isfinite(pap)) {
@@ -1051,7 +1053,7 @@ void EnvelopeCholesky::Analyse(const BlockMatrix& a, bool useDecoupled)
 }
 
 // Row-oriented skyline/envelope Cholesky L L^T; falls back to full pattern if a decoupled vertex couples.
-bool EnvelopeCholesky::Factor(const BlockMatrix& a)
+bool EnvelopeCholesky::Factor(const BlockMatrix& a, const std::atomic<bool>* abandon)
 {
 	if (!analysed_ || a.RowStart() != patternRowStart_ || a.Column() != patternColumn_) Analyse(a, true);
 	const std::uint32_t nb = a.Blocks();
@@ -1076,6 +1078,7 @@ bool EnvelopeCholesky::Factor(const BlockMatrix& a)
 		Analyse(a, false);          // a decoupled vertex is coupled after all
 	}
 	for (std::size_t i = 0; i < n_; ++i) {
+		if (abandon && abandon->load(std::memory_order_relaxed)) return false;
 		const std::size_t fi = first_[i];
 		double* li = &values_[rowStart_[i]] - fi; // li[j] = L(i, j)
 		for (std::size_t j = fi; j < i; ++j) {

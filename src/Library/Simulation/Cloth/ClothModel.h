@@ -77,6 +77,7 @@
 
 #include "ClothMaterial.h"
 #include "ClothLinearAlgebra.h"
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -329,6 +330,9 @@ struct NewtonTrace {
 struct NewtonOptions {
 	//! Diagnostics only (never changes results): called after every Newton iteration.
 	std::function<void(const NewtonTrace&)> trace;
+	//! When it becomes true the step fails at its next Newton or CG iteration, without halving (the
+	//! solver is being thrown away).  Never changes a step that finishes.
+	const std::atomic<bool>* abandon = nullptr;
 	int maxIterations = 50;
 	double tolerance = 1e-6;        // converged when max_i |grad_i| / m_i <= tolerance (m/s^2)
 	double cgTolerance = 1e-5;      // relative CG residual
@@ -460,6 +464,13 @@ public:
 	//! M7h: the elements of the corotational model about `pos` (binary32 values,
 	//! frames built, rotations the identity): what surface_elements carries.
 	void LinearElements(const std::vector<double>& pos, CorotatedElements& out) const;
+	//! The same elements in the same order, connectivity only (kind, vertices, count): O(elements).
+	template <class Visit> void VisitElements(Visit&& visit) const
+	{
+		for (const Triangle& t : sheet_.triangles) visit(CorotatedElements::Membrane, t.v, 3);
+		for (const Hinge& h : sheet_.hinges) visit(CorotatedElements::Hinge, h.v, 4);
+		for (const Rod& r : sheet_.rods) visit(CorotatedElements::Rod, r.v, 3);
+	}
 	//! M7h: the largest angle (rad) between the last step's element rotations and
 	//! the rotations at the current x (0 outside the corotational model).
 	double RotationLag() const;

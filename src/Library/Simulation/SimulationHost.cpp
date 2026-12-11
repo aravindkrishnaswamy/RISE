@@ -385,7 +385,7 @@ InProcessHost::~InProcessHost()
 		shutdown_=true;
 		playing_=false;
 	}
-	if (solver_) solver_->RequestStop();
+	if (solver_) solver_->Abandon();   // nobody can read another frame: do not wait for the step's end
 	wake_.notify_all();
 	if (worker_.joinable()) worker_.join();
 }
@@ -548,6 +548,16 @@ void InProcessHost::Pause()
 			solver_->RequestStop();
 		}
 	}
+	wake_.notify_all();
+}
+
+void InProcessHost::Abandon()
+{
+	{
+		std::lock_guard<std::mutex> hold(mutex_);
+		playing_=false;
+	}
+	if (solver_) solver_->Abandon();
 	wake_.notify_all();
 }
 

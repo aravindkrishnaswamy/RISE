@@ -28,6 +28,7 @@
 #define RISE_SIMULATION_CLOTH_LINEAR_ALGEBRA_H
 
 #include "ClothParallel.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -77,6 +78,11 @@ struct LinearSolveStats {
 	double residual = 0;    // relative residual reached
 	bool direct = false;    // the banded factorisation was used
 	bool converged = false;
+	//! In: when it becomes true the solve returns false at its next iteration (its caller is being
+	//! thrown away).  Kept across the reset of the other fields; never changes a solve that finishes.
+	const std::atomic<bool>* abandon = nullptr;
+	bool Abandoned() const { return abandon && abandon->load(std::memory_order_relaxed); }
+	void Reset() { const std::atomic<bool>* a = abandon; *this = LinearSolveStats{}; abandon = a; }
 };
 
 enum class Preconditioner { BlockJacobi, SymmetricGaussSeidel };
@@ -120,7 +126,8 @@ public:
 	//! The vertices whose off-diagonal blocks are zero, and orderings (vertex order
 	//! -> position lists) to compare with reverse Cuthill-McKee.  Invalidates the analysis.
 	void Prepare(const std::vector<char>& decoupled, const std::vector<std::vector<std::uint32_t>>& candidates);
-	bool Factor(const BlockMatrix& a);
+	//! False when `a` is not positive definite, or when *abandon becomes true (LinearSolveStats::abandon).
+	bool Factor(const BlockMatrix& a, const std::atomic<bool>* abandon = nullptr);
 	void Solve(const std::vector<double>& b, std::vector<double>& x) const;
 	//! Deterministic reverse Cuthill-McKee ordering (position -> vertex) of the
 	//! pattern of `a` without the couplings of `decoupled` vertices.

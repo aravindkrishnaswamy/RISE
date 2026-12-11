@@ -158,6 +158,21 @@ std::filesystem::path EvidenceStoreDirectory()
 }
 }
 
+namespace {
+thread_local unsigned t_deferrals = 0;
+thread_local std::uint64_t t_skipped = 0;
+}
+EvidenceDeferral::EvidenceDeferral(bool active) : active_(active), skippedBefore_(t_skipped) { if (active_) ++t_deferrals; }
+EvidenceDeferral::~EvidenceDeferral() { if (active_) --t_deferrals; }
+bool EvidenceDeferral::Skipped() const { return t_skipped != skippedBefore_; }
+bool EvidenceDeferral::Active() { return t_deferrals > 0; }
+bool EvidenceDeferral::Skip()
+{
+	if (t_deferrals == 0) return false;
+	++t_skipped;
+	return true;
+}
+
 // Returns the current binary's Mach-O LC_UUID on macOS so persisted evidence invalidates
 // on rebuild; returns empty on other platforms (disabling on-disk evidence reuse).
 const std::string& EvidenceBuildIdentity()

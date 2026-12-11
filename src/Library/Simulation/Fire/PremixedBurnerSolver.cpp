@@ -3024,6 +3024,16 @@ namespace RISE
 				vol.codec = "grid.v1";
 				vol.doc = "Sealed schema_version=2 premixed fire sequence (temperature, carbon=0, reaction, velocity, chem_CH, chem_C2, chem_CO2)";
 				s.outputs.push_back( std::move( vol ) );
+				// Configure builds the cut-cell grid: 32 ns and 110 bytes a cell (measured: 25.2 million cells, 0.8 s, 2.7 GB).
+				s.estimateSetup = []( const RISECBOR64::Value& parameters, std::uint64_t ) {
+					const double nxy = EstimateParameter( parameters, "nxy", 128 ), cells = nxy * nxy * EstimateParameter( parameters, "nz", 192 );
+					SetupEstimate e;
+					e.seconds = e.configureSeconds = 3.2e-8 * cells;
+					e.bytes = e.configureBytes = static_cast<std::uint64_t>( 110 * cells );
+					e.interactive = false;
+					e.size = std::to_string( static_cast<std::uint64_t>( cells ) ) + " cells";
+					return e;
+				};
 				return s;
 			}();
 			return schema;

@@ -85,7 +85,6 @@ constexpr const char* MassPort = "body_mass_properties";
 // friction and at each other (Rigid::ResolvePairs), instead of at the domain walls with fixed settings.
 constexpr const char* ContactPort = "body_contact";
 constexpr const char* LoadPort = "body_load";
-constexpr std::size_t InteractiveCells = 32768;   // 32^3: interactive below this size
 
 bool Fail(std::string& error, const std::string& message) { error = message; return false; }
 
@@ -767,6 +766,7 @@ std::vector<EvidenceCase> MemoisedEvidence(std::mutex& mutex, std::map<std::stri
 	Evidence stored;
 	std::vector<EvidenceCase> cases;
 	if (LoadPersistedEvidence(LiquidSolverId, storeKey, stored)) cases = std::move(stored.cases);
+	else if (EvidenceDeferral::Skip()) return cases;
 	else {
 		cases = compute();
 		stored.cases = cases;
@@ -1215,6 +1215,7 @@ public:
 	bool RestoreFrom(ICheckpointSource& source, std::string& error) override;
 	SolverPosition Position() const override { return {s_.t, static_cast<std::int64_t>(s_.next), s_.finished}; }
 	void RequestStop() override { stop_ = true; }
+	void Abandon() override { abandon_ = true; stop_ = true; }
 	bool SaveState(std::shared_ptr<const SolverStateToken>& token, std::string& error) override;
 	bool RestoreState(const SolverStateToken& token, std::string& error) override;
 
@@ -1246,6 +1247,7 @@ private:
 	LiquidModel model_;
 	Segment s_;
 	std::atomic<bool> stop_{false};
+	std::atomic<bool> abandon_{false};   // for good (options_.pressure.abandon points here)
 	bool portBodies_ = false, implicitPorts_ = false;
 	bool macroOpen_ = false;
 	double macroStart_ = 0;
@@ -1482,6 +1484,7 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 	candidate.effectiveParameters = V::MapValue(p.out);
 	setup_ = setup;
 	options_ = o;
+	options_.pressure.abandon = &abandon_;
 	threads_ = threads;
 	count_ = frames;
 	interval_ = 1/rate;
@@ -1582,7 +1585,7 @@ bool LiquidSolver::Configure(const V& parameters, const ISceneInputs& inputs, So
 	caps.backends = {{"cpu", BackendStatus::Supported, true, "portable C++17; `threads` does not change results; built and tested on macOS (with and without "
 		"Metal), Windows and Android builds not yet compiled"}};
 	const std::size_t cells = setup.grid.Cells();
-	caps.interactive = cells <= InteractiveCells;
+	caps.interactive = cells <= LiquidInteractiveCells;
 	caps.deterministic = caps.resumable = caps.externalMacroStep = caps.rollback = true;
 	caps.threadCountInvariant = true;
 	caps.modes = {"bake"};
@@ -3095,6 +3098,8 @@ bool LiquidSolver::RestoreState(const SolverStateToken& token, std::string& erro
 	return true;
 }
 } // namespace
+
+const char* LiquidSolverVersion() { return SolverVersion; }
 
 bool RegisterLiquidSolver(std::string& error)
 {

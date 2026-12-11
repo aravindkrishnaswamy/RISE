@@ -843,6 +843,7 @@ std::vector<EvidenceCase> Memoised(const EvidenceKey& k, EvidencePart part)
 	Evidence stored;
 	std::vector<EvidenceCase> cases;
 	if (LoadPersistedEvidence(ClothSolverId, storeKey, stored)) cases = std::move(stored.cases);
+	else if (EvidenceDeferral::Skip()) return cases;
 	else {
 		cases = RunEvidence(k, part);
 		stored.cases = cases;
@@ -1016,6 +1017,38 @@ struct ClothToken final : SolverStateToken {
 	ClothState state;
 };
 
+// SHA-256 of the canonical CBOR of [format, topology, [[index, ...], ...]], hashed as it is written:
+// a large sheet has millions of items, and as a tree of values they took gigabytes and most of
+// Configure's time (tests/ClothSuiteTest.cpp pins digests that encoding gave).
+class IndexSpaceDigest {
+public:
+	IndexSpaceDigest(const char* format, const std::string& topology, std::uint64_t items)
+	{
+		Head(4, 3);
+		Text(format);
+		Text(topology);
+		Head(4, items);
+	}
+	void Item(std::initializer_list<std::uint64_t> indices)
+	{
+		Head(4, indices.size());
+		for (const std::uint64_t i : indices) Head(0, i);
+		if (buffer_.size() > 65536) Flush();
+	}
+	std::string Hex() { Flush(); return hash_.FinalHex(); }
+private:
+	void Head(unsigned major, std::uint64_t n)
+	{
+		const int extra = n < 24 ? 0 : n <= 0xff ? 1 : n <= 0xffff ? 2 : n <= 0xffffffffu ? 4 : 8;
+		buffer_.push_back(static_cast<unsigned char>(major << 5 | (extra == 0 ? static_cast<unsigned>(n) : extra == 1 ? 24u : extra == 2 ? 25u : extra == 4 ? 26u : 27u)));
+		for (int k = extra - 1; k >= 0; --k) buffer_.push_back(static_cast<unsigned char>(n >> (8*k) & 0xff));
+	}
+	void Text(const std::string& t) { Head(3, t.size()); buffer_.insert(buffer_.end(), t.begin(), t.end()); }
+	void Flush() { if (!buffer_.empty()) hash_.Update(buffer_.data(), buffer_.size()); buffer_.clear(); }
+	Bytes buffer_;
+	RISECBOR64::SHA256Accumulator hash_;
+};
+
 class ClothSolver final : public ISimulationSolver {
 public:
 	bool Configure(const V& parameters, const ISceneInputs&, SolverDescription& d, std::string& error) override;
@@ -1026,6 +1059,7 @@ public:
 	bool Checkpoint(Bytes& state, std::string& error) override;
 	SolverPosition Position() const override { return {t_, next_, finished_}; }
 	void RequestStop() override { stop_ = true; }
+	void Abandon() override { abandon_ = true; stop_ = true; }
 	bool SaveState(std::shared_ptr<const SolverStateToken>& token, std::string& error) override;
 	bool RestoreState(const SolverStateToken& token, std::string& error) override;
 
@@ -1088,6 +1122,7 @@ private:
 	std::uint64_t airUnavailable_ = 0;
 	double airUnavailableFrom_ = 0;
 	std::atomic<bool> stop_{false};
+	std::atomic<bool> abandon_{false};   // for good (newton_.abandon points here)
 };
 
 bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, SolverDescription& d, std::string& error)
@@ -1196,6 +1231,7 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	newton.solver = solver == "auto" ? LinearSolver::Auto : solver == "pcg" ? LinearSolver::ConjugateGradient :
 		solver == "mg_pcg" ? LinearSolver::MultigridCG : LinearSolver::Direct;
 	newton.requireConvergence = !interactive;
+	newton.abandon = &abandon_;
 	const unsigned pace = static_cast<unsigned>(p.Count("pace_ms", 0, 0, 10000));
 	p.out.pop_back(); // pace never enters the key
 	// Results are bitwise the same for any thread count (ClothParallel.h), so
@@ -1245,25 +1281,25 @@ bool ClothSolver::Configure(const V& parameters, const ISceneInputs& inputs, Sol
 	{
 		// M7e: the stiffness blocks (row <= column) in pattern order name surface_stiffness's index space.
 		const BlockMatrix& pat = probe.StiffnessPattern();
-		V::Values pairs;
-		for (std::uint32_t i = 0; i < pat.Blocks(); ++i)
-			for (std::size_t k = pat.RowStart()[i]; k < pat.RowStart()[i + 1]; ++k)
-				if (pat.Column()[k] >= i) pairs.push_back(V::ArrayValue({V::Unsigned(i), V::Unsigned(pat.Column()[k])}));
-		Bytes encoded;
-		RISECBOR64::Encode(V::ArrayValue({V::String("cloth.stiffness.v1"), V::String(topology_), V::ArrayValue(pairs)}), encoded, nullptr);
-		stiffnessDomain_ = RISECBOR64::SHA256Hex(encoded);
+		std::uint64_t pairs = 0;
+		const auto eachPair = [&](auto&& visit) {
+			for (std::uint32_t i = 0; i < pat.Blocks(); ++i)
+				for (std::size_t k = pat.RowStart()[i]; k < pat.RowStart()[i + 1]; ++k)
+					if (pat.Column()[k] >= i) visit(i, pat.Column()[k]);
+		};
+		eachPair([&](std::uint32_t, std::uint32_t) { ++pairs; });
+		IndexSpaceDigest stiffness("cloth.stiffness.v1", topology_, pairs);
+		eachPair([&](std::uint32_t i, std::uint32_t j) { stiffness.Item({i, j}); });
+		stiffnessDomain_ = stiffness.Hex();
 		// M7h: the elements' blocks (element, kind, row, column) name surface_elements' index space.
-		CorotatedElements elems;
-		probe.LinearElements(built.initial, elems);
-		V::Values items;
-		for (std::size_t e = 0; e < elems.Size(); ++e) {
-			const CorotatedElements::Element& el = elems.elements[e];
-			for (int a = 0; a < el.count; ++a) for (int b = a; b < el.count; ++b)
-				items.push_back(V::ArrayValue({V::Unsigned(e), V::Unsigned(el.kind), V::Unsigned(el.v[a]), V::Unsigned(el.v[b])}));
-		}
-		Bytes encodedElements;
-		RISECBOR64::Encode(V::ArrayValue({V::String("cloth.elements.v1"), V::String(topology_), V::ArrayValue(items)}), encodedElements, nullptr);
-		elementsDomain_ = RISECBOR64::SHA256Hex(encodedElements);
+		std::uint64_t items = 0, e = 0;
+		probe.VisitElements([&](CorotatedElements::Kind, const std::uint32_t*, int count) { items += static_cast<std::uint64_t>(count*(count + 1)/2); });
+		IndexSpaceDigest elements("cloth.elements.v1", topology_, items);
+		probe.VisitElements([&](CorotatedElements::Kind kind, const std::uint32_t* v, int count) {
+			for (int a = 0; a < count; ++a) for (int b = a; b < count; ++b) elements.Item({e, static_cast<std::uint64_t>(kind), v[a], v[b]});
+			++e;
+		});
+		elementsDomain_ = elements.Hex();
 	}
 	staticReady_ = false;   // the static record is rebuilt for this configuration on first use
 	tracks_ = scene.tracks;

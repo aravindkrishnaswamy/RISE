@@ -24,6 +24,11 @@
 namespace RISE { namespace Simulation {
 
 constexpr const char* LiquidSolverId = "liquid.mac";
+//! Capabilities::interactive up to this many cells (32^3).
+constexpr std::size_t LiquidInteractiveCells = 32768;
+
+//! The solver version string it describes (SolverDescription::version).
+const char* LiquidSolverVersion();
 
 //! Registers "liquid.mac" (idempotent).
 bool RegisterLiquidSolver(std::string& error);

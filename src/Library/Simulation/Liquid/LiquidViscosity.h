@@ -73,6 +73,7 @@ struct ViscosityOptions {
 	bool openTop = false;        // +y boundary open: traction free
 	double tolerance = 1e-8;     // ||r||_inf <= tolerance ||b||_inf
 	int maxIterations = 20000;
+	const std::atomic<bool>* abandon = nullptr;   // as PressureOptions::abandon
 	double thetaMin = 0.05;      // smallest wall fraction of a no-slip difference
 	double massThetaMin = 1e-3;  // the pressure's theta_min (face masses)
 	double massFloor = 1e-6;     // mass of unknown faces with no kinetic weight

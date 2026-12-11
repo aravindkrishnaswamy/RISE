@@ -597,6 +597,7 @@ bool LiquidModel::Viscous(MacField& s, double dt, std::vector<Vec6>& w, std::vec
 	vo.thetaMin = options_.viscousThetaMin;
 	vo.cvSamples = options_.viscousSamples;
 	vo.massThetaMin = options_.pressure.thetaMin;
+	vo.abandon = options_.pressure.abandon;
 	ViscosityInput in;
 	std::vector<ViscousTwist> twists;
 	if (HasSolids()) in.solidNodes = &solidNodes;
