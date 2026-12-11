@@ -77,7 +77,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P4 | Opt-in staged build; live-read safety for every routable verb | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P5 | Live simulation under Full control | planned |
-| P6 | Guidance parity, viewport camera in `render`, the parity pin, strict arguments, the stress tool | implemented, pending review |
+| P6 | Guidance parity, viewport camera in `render`, the parity pin, strict arguments, the stress tool | SHIPPED 2026-12-10; reviewed to zero P1 |
 
 ### P1 as built
 
