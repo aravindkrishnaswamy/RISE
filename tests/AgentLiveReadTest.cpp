@@ -226,8 +226,16 @@ static void Probe( const Job* job, const char* accessor )
 		if( !g_unlocked[g_label].insert( accessor ).second ) return;
 	}
 	// The worst timing, every time: the window commits while the reader holds what
-	// it just read.  Under ASan the reader's next step is the use-after-free.
-	std::thread window( [c]() { UserEdit( c, "lamp", "omni_light", "power", "43" ); } );
+	// it just read.  Under ASan the reader's next step is the use-after-free.  An
+	// insert, because it always rebuilds the managers (a parameter edit may not).
+	static std::atomic<int> n( 0 );
+	const std::string chunk = "uniformcolor_painter\n{\n\tname probe_" + std::to_string( ++n ) + "\n\tcolor 0.5 0.5 0.5\n}\n";
+	std::thread window( [c, &chunk]() {
+		for( int i = 0; i < 400; ++i ) {
+			if( !c->ApplyAgentInsertChunk( String( chunk.c_str() ), nullptr ).retriable ) return;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		}
+	} );
 	window.join();
 }
 

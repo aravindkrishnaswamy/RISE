@@ -58,6 +58,9 @@ under Propose is refused the same verbs.
    started.
 6. **Budgets.** The Headless/GuiFull `tools/list` gate rises from 52,000 to 62,000 bytes for the new
    verbs. The 400-character description rule holds; long guidance goes to `skills/tools/<verb>.md`.
+   P4 raises the Headless/Commit, Headless/Read and GuiFull gates to 68,000: the four staged-build verbs
+   cost 4.8 KB (a plan's elements are a nested schema), the list stood 1.7 KB under the old gate, and P1
+   and P5 still add to it. The other rows keep their gates.
 7. **Parity is pinned by a test (P6).** Every `kToolDefs` name is routable under Headless/Commit and
    GuiFull/Commit, except an explicit, reasoned exception list. Adding an in-app-only ability then
    fails the test.
@@ -72,7 +75,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 | P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | in implementation |
 | P2 | Completion hand-off for the five clean-room verbs | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
-| P4 | Opt-in staged build | planned |
+| P4 | Opt-in staged build; live-read safety for every routable verb | implemented, pending review |
 | P5 | Live simulation under Full control | planned |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, guide update | planned |
 
@@ -175,6 +178,114 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
 - **Visibility.** Headless/Commit and GuiFull; listed with the read note under Headless/Read; hidden
   under every Propose posture. An external session never uses a completer, even if one were installed.
   `tools/list` gate: see `AgentMcpAdapterTest` [S3] (with P3: 51 tools, 59,412 B at Headless/Commit; 46 tools, 56,318 B at GuiFull; 60,311 B at Headless/Read; gate 62,000).
+
+### P4 as built (2026-12-10)
+
+Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `AgentSceneLifecycle`,
+`AgentHarnessEndpoint`, `SceneEditController`, `Job` (a test probe). Guides:
+`skills/tools/{file_build_plan,finish_element,reopen_element,place_element}.md`. Gates:
+`AgentLiveReadTest` and `AgentStagedBuildTest` (new), `AgentMcpAdapterTest` [S3].
+
+**Part A: no routable verb reads live scene state without the commit lock.**
+
+- **What was raw** (all predating this arc, found by review, each a use-after-free when the window
+  commits at that moment): session construction (`JobStartedEmpty_`), `add_fuzz`'s object sizes,
+  `sim_param_get`, `sim_param_set` with an `occurrence`, and the path strings `save_scene` and
+  `render_job_start` read while a Save As rewrites them.
+- **The rule, in one place.** `AgentMcpAdapter` marks every session of an external class
+  (`AgentSession::SetExternalHarness`). For those, `ReadLiveScene_` always parks, not only during a
+  hand-off. Document walks use `ReadHeadDocumentCopy_`. The endpoint passes the controller to session
+  construction. In-app, `ReadLiveScene_` just runs its body, as before.
+- **The mechanism.** Every `Job` accessor that hands out live state (the managers, the Document, the head
+  version, the load identity, the simulations) reports to `Job::LiveReadProbe`, null in the product.
+  `AgentLiveReadTest` installs a hook and calls every verb routable for GuiFull and GuiReview over a session
+  the endpoint itself built. An accessor reached while nobody holds the controller's lock fails the verb; at
+  that point the hook also commits from another thread, so under AddressSanitizer a regression is a
+  use-after-free at the exact read. **A routable verb with no call in the test fails it**, so a verb
+  unhidden later (P5) must join the audit. Its limit: it sees accessors, not a pointer kept past the lock;
+  those were checked by reading.
+- **The audit.** Run on the code before the fixes it found the reads above and nothing else. The per-read
+  table is under P2; the rows P4 adds or changes:
+
+  | Read | Protection |
+  |---|---|
+  | The document a new session classifies | a copy under the lock (`CopyAgentHeadDocument`) |
+  | `add_fuzz`'s areas and boxes | `ReadLiveScene_`; a busy window refuses the call (`retriable`) |
+  | `sim_param_get`, `sim_param_set`'s occurrence count | a copy |
+  | The load identity (`save_scene`), the simulation identity (`render_job_start`) | `CstLoadIdentityPath`; `ReadAgentSimulationSceneIdentity` |
+  | The visibility census's camera (reached once chunks are attributed) | `ReadLiveScene_`, or the park it already runs in |
+  | `FinishElement`: candidates, form digest, blend scan | `ReadLiveScene_` and one copy, read before anything changes |
+  | `PlaceElement`: the parent chains, the box afterwards | `ReadLiveScene_` |
+  | `TargetIsFormBearing_` | still not reached (its caller is inert without compulsion), converted all the same |
+
+- **A batch never vouches for someone else's edit.** `insert_chunks` and `propose_patches` report the head
+  their own last commit left, not one read back afterwards. When an edit by someone else fell between two of
+  the call's commits (or before its only one), even that head contains it, so the version from before the
+  call is reported, which makes the next guarded edit conflict. With nobody else editing the value is the
+  one reported before.
+- **`environment_scene` does not replace a dome bound meanwhile.** The binding is written only onto the head
+  the pass left; the commit compares the versions under its lock, so there is no gap between look and write.
+  Otherwise the painter lands unbound, and the result says so and how to bind it.
+- **The chunk limit counts chunks.** Exactly 512 chunks followed by stray braces are applied.
+
+**Part B: the staged build.**
+
+- **Nothing is compelled.** An external session never has construction compulsion: not through its mode (the
+  pin of doc 92 S2), and not if the pin were missing (`ConstructionCompulsionActive_` asks for the harness
+  mark too). The plan gate, the part and clean-room refusals, the compose-phase bans and
+  populate-before-render stay silent with a plan and without one, and nothing is counted towards them.
+- **What a plan turns on** is the in-app bookkeeping, by the in-app code: the active element, attribution of
+  every chunk created, the element's root object and automatic parenting, build_element on the plan's entry,
+  finish_element's facts and two-panel isolate render, reopen_element, place_element, `render{target}`
+  (advertised again), and the first full-frame render after the last finish as the render anchor. The
+  resulting document equals the in-app one. The responses are written for a harness: no text about
+  refusals, no echo of the plan; instead each element's prefix, root object and outline measurements, the
+  calls that usually follow, and the outline grammar with examples in every outline error.
+- **The life of a plan.** It is state of the client's own session.
+
+  | Event | Effect |
+  |---|---|
+  | `file_build_plan` again | replaces the plan, its records and its sketches; first element active; the scene is untouched. A refused filing changes nothing |
+  | `file_build_plan{elements:[]}` | ends it (`{filed:false, ended:true}`): back to ordinary editing |
+  | The harness's turn ends | nothing: it does not cross the wire, and guessing would be worse |
+  | A user edit, undo or redo | the plan, its phase and active element stay. A recorded chunk that is gone is left out and counted (`missingChunks`); if a redo brings it back it counts again |
+  | `revert_to_revision` | as above; records come back with their chunks, unless their element is in no current plan |
+  | `new_scene`, a scene switch, a Save As re-root, a change of access, a revoke | a new session, so no plan (`new_scene` says so) |
+  | A second client | has its own plan, or none |
+
+- **Tickets.** Filing, ending, finish_element, and reopen_element when it changes the active element retire
+  the session's open hand-off tickets (`plan_changed`). A ticket is bound to the head version, which none of
+  them moves, while its answer is recorded against whichever element is active when it lands.
+- **`place_element`** commits through the controller as one batch: one undo step labelled
+  `<client>: place_element ...`, one activity entry, the output-path veto and the revoke latch. It adds
+  `status`, `headVersion` and an optional `baseHeadVersion`. Everything it read comes from one head, and the
+  commit refuses any other (`conflict`, nothing written). Root objects are minted by `InsertChunk`, so they
+  take the same path.
+- **Busy window.** finish_element and place_element read the scene first; if the park is refused they change
+  nothing, the element stays open, and `retriable` says whether to call again.
+- **Bounds.** On top of the in-app counts (64 elements, 32 pieces, 512 outline points): names 128 bytes,
+  pieces 256, notes 2,000, outlines 16 KB, 256 KB in all, valid UTF-8, and no two names with one chunk
+  prefix. Responses go through `BoundReport` (36 KB, cuts on character boundaries, every omission counted);
+  the one picture is an image block and is neither cut nor counted.
+- **Visibility.** Headless/Commit and GuiFull; under Headless/Read all four are listed and `place_element`
+  carries the read note, as in-app (filing a plan changes no document); no Propose posture has them.
+  `tools/list`: Headless/Commit 55 tools, 64,222 B; GuiFull 50, 61,128; Headless/Read 55, 65,150 (gate
+  68,000); Headless/Propose and GuiReview unchanged (44,669 and 29,090).
+- **Prompt.** `rise_build_scene` for a session that commits recommends the plan and the five passes, says
+  that nothing enforces them, and is shorter than before; the review and read-only texts are unchanged and
+  name none of the verbs.
+- **In-app is unchanged.** A driver printed every response of the in-app dispatcher over 104 configurations
+  (with and without a controller, building and refining, with and without a completer, three autonomies, nine
+  scripts of plan verbs, refusals past their give-up, compose-phase removals, placement, batches and
+  simulation parameters; 1,664 calls, 244 images). Built against the code before P4 and after it, the two
+  outputs are byte-identical, prompts and resulting documents included. `kToolDefs` is untouched.
+- **Residuals.**
+  - A scene-wide pass run while an element is active records what it adds against that element, as in-app; the
+    guide says to finish the elements first.
+  - finish_element's two renders hold the serial server like `render` does. A revoke between them skips the
+    second.
+  - A launch with `--agent-build-protocol=off` or `--agent-part-plan-gate=off` turns the bookkeeping off for
+    external sessions too; filing says so.
 
 ### P3 as built
 
