@@ -979,8 +979,7 @@ static void TestReadsUseACopy( const std::string& scenePath )
 		AgentSession* es = nullptr;
 		AgentMcpAdapter& h = ext.Harness( McpSessionClass::GuiFull, scenePath, nullptr, &es );
 		const std::string v = verb;
-		Asked a = Ask( h, v, ArgsFor( v ) );
-		if( v == "light_scene" ) a = Ask( h, v, Answer( a.ticket, kSources ) );
+		Asked a;
 		std::atomic<bool> go( false ), stop( false );
 		std::atomic<int> edits( 0 );
 		TestController* c = ext.controller;
@@ -991,12 +990,34 @@ static void TestReadsUseACopy( const std::string& scenePath )
 				++edits;
 			}
 		} );
+		const char* const good = v == "build_element" ? kElementGood : v == "light_scene" ? kLightsGood :
+			v == "populate_scene" ? kPopulationGood : v == "environment_scene" ? kEnvironmentGood : kFramingGood;
+		// While a prompt is being measured and composed ...
+		go.store( true );
+		for( int i = 0; i < 3; ++i ) Ask( h, v, ArgsFor( v ) );
+		go.store( false );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );   // let the last edit finish
+		// ... while an answer is judged and inserted (the first commit then refuses it) ...
+		a = Ask( h, v, ArgsFor( v ) );
+		if( v == "light_scene" ) a = Ask( h, v, Answer( a.ticket, kSources ) );
+		es->ForTest_SetBeforeHandoffCommit( [&go, &edits]() {
+			const int from = edits.load();
+			go.store( true );
+			for( int i = 0; i < 1000 && edits.load() < from + 1; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		} );
+		Check( Tool( h, v, Answer( a.ticket, good ) ).get( "refusal" ).asString() == "head_moved", "8.1 " + v + " is refused while the window commits" );
+		es->ForTest_SetBeforeHandoffCommit( std::function<void()>() );
+		go.store( false );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		// ... and while its report is measured.
+		a = Ask( h, v, ArgsFor( v ) );
+		if( v == "light_scene" ) a = Ask( h, v, Answer( a.ticket, kSources ) );
+		edits.store( 0 );
 		es->ForTest_SetBeforeHandoffReport( [&go, &edits]() {
 			go.store( true );
 			for( int i = 0; i < 1000 && edits.load() < 2; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
 		} );
-		const JsonValue r = Tool( h, v, Answer( a.ticket, v == "build_element" ? kElementGood : v == "light_scene" ? kLightsGood :
-			v == "populate_scene" ? kPopulationGood : v == "environment_scene" ? kEnvironmentGood : kFramingGood ) );
+		const JsonValue r = Tool( h, v, Answer( a.ticket, good ) );
 		stop.store( true );
 		window.join();
 		es->ForTest_SetBeforeHandoffReport( std::function<void()>() );
@@ -1045,8 +1066,6 @@ static void TestCoEditsAreNotAbsorbed( const std::string& scenePath )
 		es->ForTest_SetBeforeHandoffReport( std::function<void()>() );
 		Check( !r.has( "ticket" ) && r.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( own.revision ) &&
 		       guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 headVersion is the one the pass's own last commit left" );
-		for( std::size_t i = 0; i < r.get( "chunkResults" ).size(); ++i )
-			Check( Head( r.get( "chunkResults" ).at( i ) ) == Head( r ), "8.2 ... and the per-chunk results say the same" );
 	}
 	{
 		// Between two commits of one pass: build_element commits its root object on
@@ -1061,9 +1080,13 @@ static void TestCoEditsAreNotAbsorbed( const std::string& scenePath )
 		es->ForTest_SetAfterDeferHook( [c, &slipped]( std::size_t index ) {
 			if( index == 3 && !slipped ) { slipped = true; CoEdit( c, "lamp", "omni_light", "power", "66" ); }
 		} );
-		const JsonValue r = Tool( h, "build_element", Answer( a.ticket, kElementGood ) );
+		// One chunk that InsertChunks itself refuses, so the report has a per-chunk entry.
+		const JsonValue r = Tool( h, "build_element", Answer( a.ticket, std::string( kElementGood ) +
+			"standard_object\n{\n\tname lantern_lost\n\tgeometry no_such_geometry\n\tmaterial lantern_mat\n}\n" ) );
 		es->ForTest_SetAfterDeferHook( std::function<void( std::size_t )>() );
 		Check( slipped && r.get( "ok" ).asBool( false ) && r.get( "landed" ).size() == 4, "8.2 (premise) an edit slipped in between the pass's commits" );
+		Check( !r.has( "ticket" ) && r.get( "chunkResults" ).size() == 1 && Head( r.get( "chunkResults" ).at( 0 ) ) == Head( r ),
+		       "8.2 no repair is offered, and the per-chunk result's version is the safe one too: " + JsonSerialize( r.get( "chunkResults" ) ).substr( 0, 200 ) );
 		Check( r.get( "documentMoved" ).asBool( false ) && Head( r ) == Head( a.first ),
 		       "8.2 then even the pass's own last version contains it, so the ticket's is reported (" + Head( r ) + ")" );
 		Check( guarded( h, r.get( "headVersion" ) ) == "conflict", "8.2 ... and a guarded edit conflicts" );
@@ -1383,7 +1406,7 @@ static void TestHouseBans( const std::string& scenePath )
 		{ "ambient_light", "build_element", "ambient_light\n{\n\tname lantern_amb\n\tcolor 1 1 1\n\tpower 1\n}\n", "ambient_light", "ambient" },
 		{ "a frozen chunk", "build_element", "isotropic_phong_material\n{\n\tname lantern_phong\n\trd pnt_grey\n\trs pnt_grey\n\tN 10\n}\n", "isotropic_phong_material", "frozen" },
 		{ "a frozen chunk", "light_scene", "isotropic_phong_material\n{\n\tname lit_phong\n\trd pnt_grey\n\trs pnt_grey\n\tN 10\n}\n", "isotropic_phong_material", "frozen" },
-		{ "a blocked rasterizer", "build_element", "bdpt_pel_rasterizer\n{\n\tname lantern_bdpt\n\tsamples 4\n}\n", "bdpt_pel_rasterizer", "rasterizer" },
+		{ "a blocked rasterizer", "build_element", "bdpt_pel_rasterizer\n{\n\tname lantern_bdpt\n\tsamples 4\n}\n", "bdpt_pel_rasterizer", "SPECIALIZED rasterizer" },
 		{ "a rasterizer", "light_scene", "pathtracing_pel_rasterizer\n{\n\tsamples 4096\n}\n", "4096", "rasterizer" },
 		{ "a rasterizer", "environment_scene", "bdpt_pel_rasterizer\n{\n\tsamples 4\n}\n", "bdpt_pel_rasterizer", "rasterizer" } };
 	for( const Ban& b : bans )

@@ -596,7 +596,7 @@ namespace RISE
 			const CompactPropDoc kCompactPropDocs[] = {
 				{ "*.baseHeadVersion", "OPTIONAL {uuid,revision} precondition; a stale one returns status=conflict (re-read, retry)." },
 				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
-				{ "*.notes", "OPTIONAL free text for the prompt (max 2000 characters)." },
+				{ "*.notes", "OPTIONAL free text for the prompt (max 8 KB; the first 2000 bytes are used)." },
 				{ "*.ticket", "From the previous response; each works once. Alone: re-read its prompt." },
 				{ "*.completion", "Your answer to the ticket's prompt, verbatim (max 256 KB)." },
 				{ "*.promptOffset", "OPTIONAL with `ticket`: next page of a long prompt (next.promptOffset)." },

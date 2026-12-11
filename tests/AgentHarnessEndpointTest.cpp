@@ -1257,7 +1257,7 @@ static bool UndoOnce( SceneEditController* c )
 }
 
 //! Independent of the code under test: is `t` well-formed UTF-8 (no split or stray bytes)?
-static bool IsValidUtf8( const std::string& t )
+static bool IsWellFormedUtf8( const std::string& t )
 {
 	std::size_t i = 0;
 	while( i < t.size() ) {
@@ -1407,7 +1407,7 @@ static void TestS9FullControl( const std::string& scenePath )
 		bool boundary = cut.size() <= 96 && cut.size() >= 3 && cut.compare( cut.size() - 3, 3, "..." ) == 0;
 		for( std::size_t i = 2; boundary && i + 3 < cut.size(); i += 2 )   // "st" then whole "é" pairs
 			boundary = ( (unsigned char)cut[i] == 0xC3 && (unsigned char)cut[i + 1] == 0xA9 );
-		Check( boundary && IsValidUtf8( cut ) && ( cut.size() - 5 ) % 2 == 0, "S9 a long multibyte summary is cut on a code-point boundary (" +
+		Check( boundary && IsWellFormedUtf8( cut ) && ( cut.size() - 5 ) % 2 == 0, "S9 a long multibyte summary is cut on a code-point boundary (" +
 		       std::to_string( cut.size() ) + " bytes)" );
 
 		// End to end: chunk names carrying a bidi override and a long multibyte run.
@@ -1425,7 +1425,7 @@ static void TestS9FullControl( const std::string& scenePath )
 		const std::string l2 = UndoLabelOf( S.controller );
 		const std::string& sum = act.empty() ? std::string() : act.back().summary;
 		Check( IsToolOk( b2.body ) && !sum.empty() && sum.size() <= 96 && sum.compare( sum.size() - 3, 3, "..." ) == 0 &&
-		       IsValidUtf8( sum ) && IsValidUtf8( l2 ) && l2 == act.back().undoLabel,
+		       IsWellFormedUtf8( sum ) && IsWellFormedUtf8( l2 ) && l2 == act.back().undoLabel,
 		       "S9 a long multibyte chunk name gives a valid-UTF-8, truncated summary and label (" + std::to_string( sum.size() ) + " bytes)" );
 		UndoOnce( S.controller );
 		UndoOnce( S.controller );

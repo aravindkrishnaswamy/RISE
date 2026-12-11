@@ -116,8 +116,8 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
 - **Tickets.** 128 random bits; per session; spent before the answer is applied; bound to the verb, its
   arguments (omit them or repeat them exactly) and the `headVersion` read before the prompt was
   composed. At most 4 outstanding (the oldest expires), completions at most 256 KB. Refusals are
-  `{ok:false, refusal, status, message}` and change nothing: `unknown_ticket`, `ticket_used`,
-  `ticket_expired`, `wrong_verb`, `arguments_changed`, `head_moved`, `completion_empty`,
+  `{ok:false, refusal, status, retriable, message}` and change nothing (`revoked` alone may follow
+  commits already made, and says so): `unknown_ticket`, `ticket_used`, `ticket_expired`, `wrong_verb`, `arguments_changed`, `head_moved`, `completion_empty`,
   `completion_too_large`, `too_many_chunks`, `invalid_utf8`, `busy`, `revoked`. Of these only `head_moved`
   retires a ticket that was still good.
 - **Someone else's edit is never absorbed.** While an answer is applied the session tracks the head its OWN
@@ -159,6 +159,10 @@ and `AgentChunkCrudTest` (unmodified) for the in-app path.
 
   `busy` names what refused the park (an open edit, a running render, a closing scene) and whether a retry
   can help.
+  `AgentCompletionHandoffTest` runs each verb with another thread committing while the prompt is composed,
+  while the answer is applied and while the report is measured; it is clean under AddressSanitizer and
+  ThreadSanitizer, and putting the raw walk back is a use-after-free in both the sanitized and the plain
+  build.
 - **build_element without a plan** takes `element`, `height`, `pieces?`, `construction?`, `notes?` and
   runs as if a one-element plan holding them were filed (`DirectElementScope_`, scratch state only).
   Its document equals the plan-based one. The objects hang under `<prefix>element_root`, named in
