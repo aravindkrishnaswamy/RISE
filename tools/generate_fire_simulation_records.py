@@ -2847,6 +2847,9 @@ def v2_transport_payload(fuel: str, snapshot: dict, source: dict | None,
             model['table_metadata']['provenance']['citation'] += '; low-temperature knots from pinned V2 Cantera sidecar'
     result['molecular_diffusivity_relationship']=exact_value('D_mol=mu_mol/(rho_tot*Sc)',
         'MULTI_SIMULATION_MOLECULAR_INTERACTION.md Phase3','V2 total-mixture density and declared molecular Schmidt number')
+    result['effective_viscosity_relationship']=exact_value('mu_eff=mu_mol+rho_tot*nu_sgs',
+        'MULTI_SIMULATION_MOLECULAR_INTERACTION.md SS2.2.3',
+        'V2 SGS momentum transport includes co-moving condensed water in total-mixture density')
     return result
 
 
