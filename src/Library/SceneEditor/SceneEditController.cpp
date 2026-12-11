@@ -21845,6 +21845,9 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	// render reads the animator or the objects, and the re-pose invalidates the
 	// top-level structure and the per-object runtime state (what a scrub does).
 	if( job ) {
+		bool pointsChanged=false;std::string pointsError;
+		if(!job->RefreshPointsSources(pointsChanged,pointsError))
+			problems += (problems.empty()? "" : "; ") + pointsError;
 		bool gridsChanged=false;
 		std::string gridError;
 		if(!job->RefreshGridSources(gridsChanged,gridError))

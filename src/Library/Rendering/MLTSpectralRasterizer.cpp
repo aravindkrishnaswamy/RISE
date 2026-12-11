@@ -1077,6 +1077,7 @@ void MLTSpectralRasterizer::RasterizeScene(
 	IRasterizeSequence* /*pRasterSequence*/
 	) const
 {
+	m_lastRenderCompleted.store(false,std::memory_order_release);
 	FireOutputTopologyLease fireOutputTopologyLease(
 		*this,pScene,FireRenderPreflightAuthorization::Render);
 	// Snapshot once at entry — structural changes serialize against rendering.
@@ -1113,7 +1114,7 @@ void MLTSpectralRasterizer::RasterizeScene(
 
 	IRasterImage* pImage = 0;
 	RasterImageGuard imageGuard( pImage );
-	(void) RenderFrameOfMLTSpectral( pScene, *pCamera, width, height, pImage );
+	const bool completed = RenderFrameOfMLTSpectral( pScene, *pCamera, width, height, pImage );
 
 	if( pImage )
 	{
@@ -1150,6 +1151,7 @@ void MLTSpectralRasterizer::RasterizeScene(
 			FlushToOutputs( *pImage, 0, 0 );
 		}
 	}
+	m_lastRenderCompleted.store(completed,std::memory_order_release);
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1175,6 +1177,8 @@ void MLTSpectralRasterizer::RasterizeSceneAnimation(
 	IRasterizeSequence* /*pRasterSequence*/
 	) const
 {
+	m_lastRenderCompleted.store(false,std::memory_order_release);
+	if(!num_frames||(specificFrame&&*specificFrame>=num_frames))return;
 	FireOutputTopologyLease fireOutputTopologyLease(
 		*this,pScene,FireRenderPreflightAuthorization::Render);
 	// Snapshot once at entry — structural changes serialize against rendering.
@@ -1320,4 +1324,5 @@ void MLTSpectralRasterizer::RasterizeSceneAnimation(
 	} else {
 		GlobalLog()->PrintEx( eLog_Event, "MLTSpectralRasterizer:: Animation complete" );
 	}
+	m_lastRenderCompleted.store(!cancelled,std::memory_order_release);
 }

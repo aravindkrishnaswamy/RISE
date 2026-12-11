@@ -67,6 +67,12 @@ namespace RISE
 			//! A producer with no cache yet: no points, every prepare a no-op.
 			static SimulatedPointsGeometry* CreateUnbound( const Options& options );
 
+			bool RebindSource(std::unique_ptr<Simulation::PointsCacheSource>& source, std::string& error);
+			bool UnbindSource(std::unique_ptr<Simulation::PointsCacheSource>& previous, std::string& error);
+			void ConfigureBinding(std::filesystem::path root, std::string simulation) { m_bindingRoot=std::move(root);m_simulationName=std::move(simulation); }
+			const std::filesystem::path& BindingRoot() const { return m_bindingRoot; }
+			const std::string& SimulationName() const { return m_simulationName; }
+			const Simulation::PointsSourceOptions& SourceOptions() const { return m_options.source; }
 			void SetSampleClock( const Animator* clock );
 
 			// ITimeVaryingAssetProvider
@@ -140,6 +146,8 @@ namespace RISE
 			void FillHit( RayIntersectionGeometric&, std::uint32_t, std::uint32_t, const HIT& ) const;
 			Point3 CentreAt( std::uint32_t i, Scalar f ) const;
 
+			std::filesystem::path m_bindingRoot;
+			std::string m_simulationName;
 			Options										m_options;
 			std::unique_ptr<Simulation::PointsCacheSource>	m_source;
 			const Animator*								m_clock;

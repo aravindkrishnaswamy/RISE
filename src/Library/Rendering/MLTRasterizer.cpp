@@ -81,6 +81,7 @@
 #include "pch.h"
 #include "../Utilities/RenderParallelScope.h"
 #include "MLTRasterizer.h"
+#include "PixelBasedRasterizerHelper.h"
 #include "../Managers/ObjectManager.h"
 #include "../RasterImages/RasterImage.h"
 #include "../Utilities/Profiling.h"
@@ -1352,6 +1353,7 @@ void MLTRasterizer::RasterizeScene(
 	IRasterizeSequence* /*pRasterSequence*/
 	) const
 {
+	m_lastRenderCompleted.store(false,std::memory_order_release);
 	FireOutputTopologyLease fireOutputTopologyLease(
 		*this,pScene,FireRenderPreflightAuthorization::Render);
 	// Snapshot once at entry — structural changes serialize against rendering.
@@ -1395,7 +1397,7 @@ void MLTRasterizer::RasterizeScene(
 
 	IRasterImage* pImage = 0;
 	RasterImageGuard imageGuard( pImage );
-	(void) RenderFrameOfMLT( pScene, *pCamera, width, height, pImage );
+	const bool completed = RenderFrameOfMLT( pScene, *pCamera, width, height, pImage );
 
 	// Flush the final image at frameIdx=0.  Even on cancel we still
 	// flush + denoise so the partial image is a useful preview
@@ -1440,6 +1442,7 @@ void MLTRasterizer::RasterizeScene(
 			FlushToOutputs( *pImage, 0, 0 );
 		}
 	}
+	m_lastRenderCompleted.store(completed,std::memory_order_release);
 }
 
 //////////////////////////////////////////////////////////////////////
@@ -1485,6 +1488,8 @@ void MLTRasterizer::RasterizeSceneAnimation(
 	IRasterizeSequence* /*pRasterSequence*/
 	) const
 {
+	m_lastRenderCompleted.store(false,std::memory_order_release);
+	if(!num_frames||(specificFrame&&*specificFrame>=num_frames))return;
 	FireOutputTopologyLease fireOutputTopologyLease(
 		*this,pScene,FireRenderPreflightAuthorization::Render);
 	// Snapshot once at entry — structural changes serialize against rendering.
@@ -1644,6 +1649,7 @@ void MLTRasterizer::RasterizeSceneAnimation(
 	} else {
 		GlobalLog()->PrintEx( eLog_Event, "MLTRasterizer:: Animation complete" );
 	}
+	m_lastRenderCompleted.store(!cancelled,std::memory_order_release);
 }
 
 // L6d-2b — Helper: copy a fully-rendered local `IRasterImage` into
@@ -1756,4 +1762,75 @@ void MLTRasterizer::FlushDenoisedToOutputs( const IRasterImage& img, const Rect*
 		}
 		if( copied ) mFrameStore->MarkDenoiseComplete( frame );
 	});
+}
+
+namespace {
+class MLTPreparedLease {
+ IRenderPreparationController& controller_;
+ std::atomic<bool>& completed_;
+ bool active_=true;
+public:
+ MLTPreparedLease(IRenderPreparationController& controller,std::atomic<bool>& completed):controller_(controller),completed_(completed){}
+ ~MLTPreparedLease(){if(active_)Finish();}
+ bool Finish(){
+  active_=false;std::string error;
+  if(controller_.ReleaseRenderFreeze(error))return true;
+  completed_.store(false,std::memory_order_release);
+  GlobalLog()->PrintEx(eLog_Error,"MLT prepared freeze failed: %s",error.c_str());return false;
+ }
+};
+bool PrepareMLT(const IScene& scene,IRayCaster& caster,const Scalar nominal,const Rect* crop,
+ IRenderPreparationController& controller)
+{
+ if(!std::isfinite(nominal))return false;
+ {
+  struct TransformScope{TransformScope(){Transformable::BeginPreparedInternalMutation();}~TransformScope(){Transformable::EndPreparedInternalMutation();}} scope;
+  if(scene.GetAnimator())scene.GetAnimator()->EvaluateAtTime(nominal);
+  scene.SetSceneTimeForPreview(nominal);
+ }
+ std::string error;
+ if(!controller.PrepareMediaForRender(ComputePathTimeSupport(scene,nominal,crop,2u),error)) {
+  GlobalLog()->PrintEx(eLog_Error,"MLT prepared render refused: %s",error.c_str());return false;
+ }
+ if(scene.GetObjects())scene.GetObjects()->InvalidateSpatialStructure();
+ caster.InvalidateLightSamplers();
+ if(!controller.AcquireRenderFreeze(error)) {
+  GlobalLog()->PrintEx(eLog_Error,"MLT prepared freeze refused: %s",error.c_str());return false;
+ }
+ return true;
+}
+}
+unsigned int MLTRasterizer::PredictTimeToRasterizeScenePrepared(const IScene& scene,const ISampling2D& sampling,
+ unsigned int* actual,const Scalar nominal,IRenderPreparationController& controller) const
+{
+ if(!PrepareMLT(scene,*pCaster,nominal,nullptr,controller))return 0xFFFFFFFFu;
+ MLTPreparedLease lease(controller,m_lastRenderCompleted);
+ const auto result=PredictTimeToRasterizeScene(scene,sampling,actual);
+ return lease.Finish()?result:0xFFFFFFFFu;
+}
+void MLTRasterizer::RasterizeScenePrepared(const IScene& scene,const Scalar nominal,
+ IRenderPreparationController& controller,const Rect* crop,IRasterizeSequence* sequence) const
+{
+ m_lastRenderCompleted.store(false,std::memory_order_release);
+ if(!PrepareMLT(scene,*pCaster,nominal,crop,controller))return;
+ MLTPreparedLease lease(controller,m_lastRenderCompleted);
+ // Virtual dispatch keeps the spectral subclass on its NM/HWSS implementation.
+ RasterizeScene(scene,crop,sequence);
+ lease.Finish();
+}
+void MLTRasterizer::RasterizeSceneAnimationPrepared(const IScene& scene,const Scalar start,const Scalar end,
+ const unsigned int frames,const bool fields,const bool invert,IRenderPreparationController& controller,
+ const Rect* crop,const unsigned int* selected,IRasterizeSequence* sequence) const
+{
+ m_lastRenderCompleted.store(false,std::memory_order_release);
+ if(!frames||(selected&&*selected>=frames)||!std::isfinite(start)||!std::isfinite(end))return;
+ const unsigned count=selected?1:frames;
+ for(unsigned i=0;i<count;++i) {
+  const unsigned frame=selected?*selected:i;
+  const Scalar nominal=start+(frames>1?Scalar(frame)*(end-start)/Scalar(frames-1):0);
+  if(!PrepareMLT(scene,*pCaster,nominal,crop,controller)){m_lastRenderCompleted.store(false,std::memory_order_release);return;}
+  MLTPreparedLease lease(controller,m_lastRenderCompleted);
+  RasterizeSceneAnimation(scene,start,end,frames,fields,invert,crop,&frame,sequence);
+  if(!lease.Finish()||!LastRenderCompleted())return;
+ }
 }

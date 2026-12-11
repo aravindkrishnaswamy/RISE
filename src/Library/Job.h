@@ -424,7 +424,6 @@ namespace RISE
 		std::vector<ITimeVaryingAssetProvider*> ActiveTimeVaryingAssets();
 		//! Time-varying media or a bound simulated mesh: the render goes
 		//! through the prepared (per-frame install, frozen) path.
-		bool HasTimeVaryingAssets();
 		std::map<const IFunction1D*, std::vector<unsigned char> >
 											fireFunction1DDefinitionRecords;
 		bool										m_firePredictiveRequested = false;
@@ -2464,6 +2463,10 @@ namespace RISE
 		bool AddSimulatedGridScalarPainterImpl(const char* name, const char* cache,
 			const char* source, const SimulatedGridScalarPainterOptions& options);
 		bool RefreshGridSources(bool& changed, std::string& error);
+		bool HasTimeVaryingAssets();
+		bool RefreshPointsSources(bool& changed, std::string& error);
+		bool AddSimulatedPointsGeometryV2(const char* name, const char* cache, const SimulatedPointsGeometryV2Options& options);
+		bool AddSimulatedPointsGeometryFromSimulationV2(const char* name, const char* source, const SimulatedPointsGeometryV2Options& options);
 
 		//! Adds a unit-transmission medium boundary distinct from "none".
 		//! Appended beside IJob's corresponding ABI-tail extension.

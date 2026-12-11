@@ -7,6 +7,7 @@
 #include "../src/Library/Painters/SimulatedGridScalarPainter.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
 #include <cstring>
+#include "../src/Library/Geometry/SimulatedPointsGeometry.h"
 #include "../src/Library/SceneEditor/LiveSimulation.h"
 #include "../src/Library/Simulation/SimulationTimeline.h"
 #include <filesystem>
@@ -147,6 +148,62 @@ int main() {
   check(job->GetLightTopologyGeneration()>lights,"viewport asset install advances light topology");
  }
  painter->release();
+
+
+ Implementation::SimulatedPointsGeometry::Options pointOptions;pointOptions.source.output="points";
+ auto* points=Implementation::SimulatedPointsGeometry::CreateUnbound(pointOptions);
+ std::unique_ptr<Simulation::PointsCacheSource> pointSource;
+ check(Simulation::PointsCacheSource::Open("tests/data/simulation_golden_cache",pointOptions.source,pointSource,error),"points source opens");
+ check(points->RebindSource(pointSource,error) && !pointSource && points->HasSource() && !points->Hidden() && points->PointCount()>0,"points rebind installs initial frame");
+ check(points->AcquireAssetFreeze(error) && !points->UnbindSource(pointSource,error) && error=="mutation_frozen","points frozen unbind refuses");
+ check(points->ReleaseAssetFreeze(error) && points->UnbindSource(pointSource,error) && pointSource && !points->HasSource() && points->Hidden(),"points unbind hides same geometry");
+ check(points->RebindSource(pointSource,error) && !points->Hidden(),"points source rebind recovers hidden geometry");
+ points->release();
+ const auto parsedGrid=dir/"grid.RISEscene";
+ {std::ofstream out(parsedGrid);out<<"RISE ASCII SCENE 7\nsimulated_grid_scalar_painter\n{\n name grid-temperature\n cache "
+  <<partialRoot.string()<<"\n output volume\n channel temperature\n}\n";}
+ IJobPriv* parsed=nullptr;
+ check(RISE_CreateJobPriv(&parsed) && parsed && parsed->LoadAsciiSceneViaCst(parsedGrid.string().c_str()),"grid scalar scene chunk derives");
+ check(parsed && parsed->GetScalarPainters()->GetItem("grid-temperature") && !parsed->GetPainters()->GetItem("grid-temperature"),"grid scalar chunk registers in scalar manager only");
+ if(parsed)parsed->release();
+ for(unsigned family=0;family<4;++family) {
+  const auto renderScene=dir/("prepared-mlt-"+std::to_string(family)+".RISEscene");
+  {std::ofstream out(renderScene);out<<"RISE ASCII SCENE 7\n"
+   "film\n{\n width 2\n height 2\n}\n"
+   "orthographic_camera\n{\n location 0 0 1\n lookat 0 0 0\n up 0 1 0\n viewport_scale 1 1\n}\n"
+   "uniformcolor_painter\n{\n name white\n color 1 1 1\n}\n"
+   "lambertian_luminaire_material\n{\n name glow\n exitance white\n scale 1\n material none\n}\n"
+   "clippedplane_geometry\n{\n name plane\n pta -1 -1 0\n ptb 1 -1 0\n ptc 1 1 0\n ptd -1 1 0\n doublesided FALSE\n}\n"
+   "standard_object\n{\n name emitter\n geometry plane\n material glow\n}\n"
+   "standard_shader\n{\n name global\n shaderop DefaultPathTracing\n}\n"
+   "simulated_grid_scalar_painter\n{\n name density\n cache "<<std::filesystem::absolute("tests/data/simulation_golden_cache").string()<<"\n output grid\n channel density\n}\n"
+   <<(family?"mlt_spectral_rasterizer":"mlt_rasterizer")<<"\n{\n bootstrap_samples "<<8<<"\n chains 1\n mutations_per_pixel 1\n max_eye_depth 2\n max_light_depth 2\n pixel_filter box\n oidn_denoise FALSE\n";
+   if(family)out<<" hwss "<<(family==2?"TRUE":"FALSE")<<"\n";
+   out<<"}\n";}
+  IJobPriv* renderApi=nullptr;
+  const bool loaded=RISE_CreateJobPriv(&renderApi)&&renderApi&&renderApi->LoadAsciiSceneViaCst(renderScene.string().c_str());
+  check(loaded,"prepared MLT scene loads");
+  auto* renderJob=dynamic_cast<Job*>(renderApi);
+  if(loaded&&renderJob) {
+   auto* density=dynamic_cast<Implementation::SimulatedGridScalarPainter*>(renderJob->GetScalarPainters()->GetItem("density"));
+   hit.ptIntersection=Point3(-1.75,0.75,4.0);
+   if(family==3) {
+    check(renderJob->SetMLTRasterizer(2,2,0,1,1,0.3,"global",true,false,StabilityConfig()),"API installs refusing zero-bootstrap rasterizer");
+    check(!renderJob->RasterizeAtSceneTime(0.5) && !dynamic_cast<IFireRasterizerState*>(renderJob->GetRasterizer())->LastRenderCompleted() && density->GetValuesAt(hit).v[0]==1,"failed prepared render restores initial asset frame");
+    renderApi->release();continue;
+   }
+   check(renderJob->RasterizeAtSceneTime(0.5) && dynamic_cast<IFireRasterizerState*>(renderJob->GetRasterizer())->LastRenderCompleted() && density->GetValuesAt(hit).v[0]==2,"prepared MLT still completes at selected asset time");
+   check(renderJob->RasterizeAnimation(0,1,2,false,false) && dynamic_cast<IFireRasterizerState*>(renderJob->GetRasterizer())->LastRenderCompleted() && density->GetValuesAt(hit).v[0]==3,"prepared MLT animation completes at final asset time");
+   struct Refuse:IRenderPreparationController {
+    bool PrepareMediaForRender(const RenderTimeSupport&,std::string& e)override{e="test refusal";return false;}
+    bool AcquireRenderFreeze(std::string&)override{return true;}
+    bool ReleaseRenderFreeze(std::string&)override{return true;}
+   } refuse;
+   renderJob->GetRasterizer()->RasterizeScenePrepared(*renderJob->GetScene(),0,refuse,nullptr,nullptr);
+   check(!dynamic_cast<IFireRasterizerState*>(renderJob->GetRasterizer())->LastRenderCompleted(),"prepared MLT refusal clears prior completion");
+  }
+  if(renderApi)renderApi->release();
+ }
  if(api)api->release();
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }

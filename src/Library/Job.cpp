@@ -11100,7 +11100,7 @@ std::vector<ITimeVaryingAssetProvider*> Job::ActiveTimeVaryingAssets()
 			if( mesh && bound.count(geometry) ) found.push_back(mesh);
 			Implementation::SimulatedPointsGeometry* set =
 				dynamic_cast<Implementation::SimulatedPointsGeometry*>(geometry);
-			if( set && set->HasSource() && bound.count(geometry) ) points.push_back(set);
+			if( set && bound.count(geometry) ) points.push_back(set);
 			return true;
 		}
 	} geometries(*pGeomManager,bound);
@@ -12046,12 +12046,13 @@ bool Job::AddSimulatedPointsGeometry(
 		if( options.source.predictive )
 			return fail( "simulation `" + sim + "` has no cache at " + root + "; a predictive binding fails closed" );
 		GlobalLog()->PrintEx( eLog_Warning, "Job::AddSimulatedPointsGeometry:: `%s`: simulation `%s` has no cache yet (%s); "
-			"the points are empty until it is baked and the scene reloaded", name, sim.c_str(), root.c_str() );
+			"the points are empty until it is baked", name, sim.c_str(), root.c_str() );
 		geometry = Implementation::SimulatedPointsGeometry::CreateUnbound( options );
 	} else {
 		geometry = Implementation::SimulatedPointsGeometry::Create( root, options, error );
 		if( !geometry ) return fail( root + ": " + error );
 	}
+	geometry->ConfigureBinding(root,sim);
 	GlobalLog()->PrintNew( geometry, __FILE__, __LINE__, "simulated points geometry" );
 	if( geometry->HasSource() )
 		GlobalLog()->PrintEx( eLog_Info, "Job::AddSimulatedPointsGeometry:: `%s` bound to %s output `%s` (%zu points in the bind frame, %llu frames)",
@@ -12060,6 +12061,17 @@ bool Job::AddSimulatedPointsGeometry(
 	const bool added = pGeomManager->AddItem( geometry, name );
 	safe_release( geometry );
 	return added;
+}
+
+bool Job::AddSimulatedPointsGeometryV2(const char* name,const char* cache,const SimulatedPointsGeometryV2Options& o)
+{
+ if(o.allowAreaLight){SetFinalizeDiagIfEmpty("simulated points area emission requires Phase 2");return false;}
+ return AddSimulatedPointsGeometry(name,cache,nullptr,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute);
+}
+bool Job::AddSimulatedPointsGeometryFromSimulationV2(const char* name,const char* source,const SimulatedPointsGeometryV2Options& o)
+{
+ if(o.allowAreaLight){SetFinalizeDiagIfEmpty("simulated points area emission requires Phase 2");return false;}
+ return AddSimulatedPointsGeometry(name,nullptr,source,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute);
 }
 
 bool Job::AddSimulatedGridScalarPainter(const char* name,const char* cache,const SimulatedGridScalarPainterOptions& options)
@@ -12147,6 +12159,35 @@ bool Job::RefreshGridSources(bool& changed,std::string& error)
    if(painter->RebindSource(source,why))changed=true;else{ok=false;error=why;}
   }else if(replaced){
    std::unique_ptr<Simulation::GridCacheSource> previous;
+   if(painter->UnbindSource(previous,why))changed=true;else{ok=false;error=why;}
+  }
+ }
+ return ok;
+}
+bool Job::RefreshPointsSources(bool& changed,std::string& error)
+{
+ changed=false;
+ struct Names: public IEnumCallback<const char*> {std::vector<std::string> names;bool operator()(const char* const& n)override{names.push_back(n);return true;}} names;
+ if(!pGeomManager)return true;
+ pGeomManager->EnumerateItemNames(names);bool ok=true;
+ for(const auto& name:names.names){
+  auto* painter=dynamic_cast<Implementation::SimulatedPointsGeometry*>(pGeomManager->GetItem(name.c_str()));
+  if(!painter||painter->BindingRoot().empty())continue;
+  std::string why;Simulation::CacheSnapshot snapshot;
+  const bool open=Simulation::CacheSnapshot::Open(painter->BindingRoot(),std::size_t(64)<<20,snapshot,why);
+  const bool replaced=open&&painter->HasSource()&&!Simulation::SameCacheBinding(snapshot.Description(),painter->Source().Description());
+  const bool deleted=!open&&Simulation::InspectCache(painter->BindingRoot(),std::size_t(64)<<20,why)==Simulation::CacheState::Missing;
+  if(painter->HasSource()&&deleted){
+   std::unique_ptr<Simulation::PointsCacheSource> previous;
+   if(painter->UnbindSource(previous,why))changed=true;else{ok=false;error=why;}
+   continue;
+  }
+  if(painter->HasSource()&&!replaced)continue;
+  std::unique_ptr<Simulation::PointsCacheSource> source;
+  if(open&&Simulation::PointsCacheSource::Open(painter->BindingRoot(),painter->SourceOptions(),source,why)){
+   if(painter->RebindSource(source,why))changed=true;else{ok=false;error=why;}
+  }else if(replaced){
+   std::unique_ptr<Simulation::PointsCacheSource> previous;
    if(painter->UnbindSource(previous,why))changed=true;else{ok=false;error=why;}
   }
  }
@@ -15796,6 +15837,17 @@ namespace
 		void Commit() { undo_.clear(); }
 	};
 
+	bool PrepareInitialInputs(
+		const std::vector<std::shared_ptr<Implementation::FireSequencePreparationController>>& controllers,
+		const std::vector<ITimeVaryingAssetProvider*>& assets,const RenderTimeSupport& support,
+		PreparedFireChanges& changes,std::string& error)
+	{
+		for(auto* asset:assets)if(!changes.PrepareAsset(*asset,support,error))return false;
+		const Implementation::FireSequenceRenderTimeSupport fireSupport{support.nominal,support.open,support.close};
+		for(const auto& controller:controllers)if(!changes.Prepare(*controller,fireSupport,error))return false;
+		return true;
+	}
+
 	//! The per-frame preparation controller handed to the rasterizer: fire
 	//! sequence media, then (simulation M3b) every other time-varying asset
 	//! of the render -- one transaction, one freeze.
@@ -16329,20 +16381,27 @@ bool Job::RasterizeExternalStillAtTime(IRasterizer* rasterizer, const char* rast
 	const Scalar nominalTime = selectedTime ? *selectedTime : animOptions.time_start;
 	if( !std::isfinite(nominalTime) ) return false;
 	FrameRenderRollback renderRollback(rasterizer ? rasterizer->GetFrameStore() : nullptr);
-	// RasterizeScenePrepared supplies the actual shutter window to the group.
+	if(!rasterizer||!pScene)return false;
+	std::string preparationError;
+	auto controllers=ActiveFireSequenceControllers(preparationError);
+	if(pScene->HasTimeVaryingMedia()&&controllers.empty())return false;
+	const auto assets=ActiveTimeVaryingAssets();
+	PreparedFireChanges initialChanges;
+	// Viewport geometry has nominal-only support; fire keeps the full shutter.
+	for(auto* asset:assets)if(!initialChanges.PrepareAsset(*asset,{nominalTime,nominalTime,nominalTime},preparationError))return false;
+	const auto support=ComputePathTimeSupport(*pScene,nominalTime,region,2u);
+	for(const auto& controller:controllers)if(!initialChanges.Prepare(*controller,
+		{support.nominal,support.open,support.close},preparationError))return false;
 	if( !rasterizer || !PrepareExternalFireAtTime(
 		rasterizer,rasterizerKind,config,nullptr) ) return false;
 	renderRollback.ArmPixelStateForFire();
-	std::string preparationError;
-	auto controllers=ActiveFireSequenceControllers(preparationError);
-	if( pScene->HasTimeVaryingMedia() && controllers.empty() ) return false;
 	FireSequencePreparationGroup preparation(std::move(controllers),
 		[this,rasterizer,rasterizerKind,config](const RenderTimeSupport&) {
 			// The group has already installed the full nominal/shutter support.
 			return PrepareExternalFireAtTime(
 				rasterizer,rasterizerKind,config,nullptr) && AuthorizeFireRasterizer(
 					rasterizer,FireRenderPreflightAuthorization::Render);
-		},ActiveTimeVaryingAssets());
+		},assets);
 	preparation.InstallAssetsAtNominal();
 	if( !AuthorizeFireRasterizer(
 		rasterizer,FireRenderPreflightAuthorization::Render) ) return false;
@@ -16350,6 +16409,7 @@ bool Job::RasterizeExternalStillAtTime(IRasterizer* rasterizer, const char* rast
 		*pScene,nominalTime,preparation,region,nullptr);
 	else rasterizer->RasterizeScene(*pScene,region,nullptr);
 	if( !FireRasterizerLastRenderCompleted(rasterizer) ) return false;
+	initialChanges.Commit();
 	renderRollback.Commit();
 	return true;
 }
@@ -16804,6 +16864,13 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 		return false;
 	}
 	FrameRenderRollback metadataRollback(pRasterizer->GetFrameStore());
+	std::string preparationError;
+	auto activeSequenceControllers=ActiveFireSequenceControllers(preparationError);
+	if(pScene->HasTimeVaryingMedia()&&activeSequenceControllers.empty())return false;
+	const auto assets=ActiveTimeVaryingAssets();
+	PreparedFireChanges initialChanges;
+	if(!PrepareInitialInputs(activeSequenceControllers,assets,
+		ComputePathTimeSupport(*pScene,nominalTime,nullptr,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
 	if( !PrepareFireRenderFidelityMetadata(
 		animOptions.time_start,animOptions.time_end,animOptions.num_frames,
@@ -16812,9 +16879,6 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 		return false;
 	}
 	metadataRollback.ArmPixelStateForFire();
-	std::string preparationError;
-	auto activeSequenceControllers=ActiveFireSequenceControllers(preparationError);
-	if( pScene->HasTimeVaryingMedia() && activeSequenceControllers.empty() ) return false;
 	FireSequencePreparationGroup preparation(std::move(activeSequenceControllers),
 		[this](const RenderTimeSupport&) {
 			return PrepareFireRenderFidelityMetadata(animOptions.time_start,
@@ -16822,7 +16886,7 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 				animOptions.invert_fields,nullptr,nullptr,nullptr,true) &&
 				AuthorizeFireRasterizer(pRasterizer,
 					FireRenderPreflightAuthorization::Render);
-		},ActiveTimeVaryingAssets());
+		},assets);
 
 	IRasterizeSequence* pSeq = RasterizeSequenceFromResolution(resolvedSequence);
 	if( !pSeq ) return false;
@@ -16860,6 +16924,7 @@ bool Job::RasterizeStillAtTime( const Scalar* selectedTime )
 		*pScene,nominalTime,preparation,0,pSeq);
 	else pRasterizer->RasterizeScene(*pScene,0,pSeq);
 	if( !FireRasterizerLastRenderCompleted(pRasterizer) ) return false;
+	initialChanges.Commit();
 	metadataRollback.Commit();
 
 	return true;
@@ -16899,6 +16964,14 @@ bool Job::RasterizeAnimationOwned(
 	if( HasTimeVaryingAssets() ) {
 		FrameRenderRollback sequenceRollback(pRasterizer ? pRasterizer->GetFrameStore() : 0);
 		for( unsigned int frame=0; frame<num_frames; ++frame ) {
+			std::string preparationError;
+			auto activeControllers=ActiveFireSequenceControllers(preparationError);
+			if(activeControllers.empty()&&pScene->HasTimeVaryingMedia())return false;
+			const auto assets=ActiveTimeVaryingAssets();
+			const double nominal=time_start+(num_frames>1u?double(frame)*(time_end-time_start)/double(num_frames-1u):0.0);
+			PreparedFireChanges initialChanges;
+			if(!PrepareInitialInputs(activeControllers,assets,
+				ComputePathTimeSupport(*pScene,nominal,nullptr,2u),initialChanges,preparationError))return false;
 			ResolvedRasterSequence resolved;
 			if( !pRasterizer || !PrepareFireRenderFidelityMetadata(time_start,time_end,
 				num_frames,do_fields,invert_fields,&frame,nullptr,&resolved) ) return false;
@@ -16906,9 +16979,6 @@ bool Job::RasterizeAnimationOwned(
 			IRasterizeSequence* sequence = RasterizeSequenceFromResolution(resolved);
 			if( !sequence ) return false;
 			ScopedRasterizeSequenceRelease sequenceOwner{ sequence };
-			std::string preparationError;
-			auto activeControllers=ActiveFireSequenceControllers(preparationError);
-			if( activeControllers.empty() && pScene->HasTimeVaryingMedia() ) return false;
 			if( do_fields ) {
 				const double step=num_frames>1u ? (time_end-time_start)/double(num_frames-1u) : 0.0;
 				const double upper=time_start+double(frame)*step;
@@ -16935,7 +17005,7 @@ bool Job::RasterizeAnimationOwned(
 						do_fields,invert_fields,&frame,nullptr,nullptr,true) &&
 						AuthorizeFireRasterizer(pRasterizer,
 							FireRenderPreflightAuthorization::Render);
-				},ActiveTimeVaryingAssets());
+				},assets);
 			if( !AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render) ) {
 				return false;
 			}
@@ -16951,6 +17021,7 @@ bool Job::RasterizeAnimationOwned(
 			pRasterizer->RasterizeSceneAnimationPrepared(*pScene,time_start,time_end,
 				num_frames,do_fields,invert_fields,preparation,0,&frame,sequence);
 			if( !FireRasterizerLastRenderCompleted(pRasterizer) ) return false;
+			initialChanges.Commit();
 		}
 		sequenceRollback.Commit();
 		return true;
@@ -17023,6 +17094,13 @@ bool Job::RasterizeRegion(
 	const unsigned int clippedRight = r_min( right, width-1 );
 	const unsigned int clippedBottom = r_min( bottom, height-1 );
 	Rect rc( top, left, clippedBottom, clippedRight );
+	std::string preparationError;
+	auto controllers=ActiveFireSequenceControllers(preparationError);
+	if(pScene->HasTimeVaryingMedia()&&controllers.empty())return false;
+	const auto assets=ActiveTimeVaryingAssets();
+	PreparedFireChanges initialChanges;
+	if(!PrepareInitialInputs(controllers,assets,
+		ComputePathTimeSupport(*pScene,animOptions.time_start,&rc,2u),initialChanges,preparationError))return false;
 	ResolvedRasterSequence resolvedSequence;
 	if( !PrepareFireRenderFidelityMetadata(animOptions.time_start,
 		animOptions.time_end,animOptions.num_frames,animOptions.do_fields,
@@ -17061,18 +17139,16 @@ bool Job::RasterizeRegion(
 	}
 	CallbackOutputRenderScope callbackOutputs( *this );
 	if(HasTimeVaryingAssets()) {
-		std::string preparationError;
-		auto controllers=ActiveFireSequenceControllers(preparationError);
-		if(pScene->HasTimeVaryingMedia()&&controllers.empty())return false;
 		FireSequencePreparationGroup preparation(std::move(controllers),
 			[this,&rc](const RenderTimeSupport&) {
 				return PrepareFireRenderFidelityMetadata(animOptions.time_start,animOptions.time_end,
 					animOptions.num_frames,animOptions.do_fields,animOptions.invert_fields,nullptr,&rc,nullptr,true) &&
 					AuthorizeFireRasterizer(pRasterizer,FireRenderPreflightAuthorization::Render);
-			},ActiveTimeVaryingAssets());
+			},assets);
 		pRasterizer->RasterizeScenePrepared(*pScene,animOptions.time_start,preparation,&rc,pSeq);
 	}else pRasterizer->RasterizeScene(*pScene,&rc,pSeq);
 	if( !FireRasterizerLastRenderCompleted(pRasterizer) ) return false;
+	initialChanges.Commit();
 	metadataRollback.Commit();
 
 	return true;

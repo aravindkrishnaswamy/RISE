@@ -119,6 +119,28 @@ SimulatedPointsGeometry::~SimulatedPointsGeometry()
 	if( m_clock ) m_clock->release();
 }
 
+bool SimulatedPointsGeometry::RebindSource(std::unique_ptr<Simulation::PointsCacheSource>& source,std::string& error)
+{
+ std::lock_guard<std::mutex> lock(m_freezeMutex);
+ if(m_leases){error="mutation_frozen";return false;}
+ if(!source){error="simulated points rebind requires a source";return false;}
+ const auto previousOptions=m_options.source;
+ m_source.swap(source);m_options.source=m_source->Options();
+ const double time=Simulation::PointsFrameSceneTime(*m_source,m_source->BindIndex());
+ if(!PrepareFrame({time,time,time},error,nullptr)) {
+  m_source.swap(source);m_options.source=previousOptions;return false;
+ }
+ m_preparedSnapshot.reset();m_lastWarnedMissing=std::numeric_limits<std::int64_t>::min();
+ ++m_generation;return true;
+}
+bool SimulatedPointsGeometry::UnbindSource(std::unique_ptr<Simulation::PointsCacheSource>& previous,std::string& error)
+{
+ std::lock_guard<std::mutex> lock(m_freezeMutex);
+ if(m_leases){error="mutation_frozen";return false;}
+ previous=std::move(m_source);m_hidden=true;m_preparedSnapshot.reset();m_identity="unbound";
+ m_lastWarnedMissing=std::numeric_limits<std::int64_t>::min();++m_generation;BumpShapeRevision();return true;
+}
+
 void SimulatedPointsGeometry::SetSampleClock( const Animator* clock )
 {
 	if( clock == m_clock ) return;
@@ -172,7 +194,7 @@ bool SimulatedPointsGeometry::PrepareAssetForRender( const RenderTimeSupport& su
 		std::lock_guard<std::mutex> lock( m_freezeMutex );
 		if( m_leases ) { error = "mutation_frozen"; return false; }
 	}
-	if( !m_source ) return true;
+	if( !m_source ) { if(m_options.source.predictive){error="predictive points source is unbound";return false;} return true; }
 	std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot> cheap = m_source->CheapSnapshot();
 	if( cheap && cheap == m_preparedSnapshot && support.nominal == m_preparedSupport.nominal &&
 		support.open == m_preparedSupport.open && support.close == m_preparedSupport.close ) return true;
