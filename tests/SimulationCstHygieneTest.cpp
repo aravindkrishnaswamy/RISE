@@ -2,6 +2,7 @@
 #include "../src/Library/SceneEditor/ConnectionLegality.h"
 #include "../src/Library/Parsers/AsciiCommandParser.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Interfaces/IGeometryManager.h"
 #include <algorithm>
 #include <iostream>
 using namespace RISE;
@@ -89,6 +90,32 @@ int main() {
   const std::string tokens[]={"scalarpainter","density"};
   Check(Implementation::AsciiCommandParser::ParseRemove(tokens,2,*job,nullptr),"remove scalarpainter dispatches scalar manager");
   Check(!Implementation::AsciiCommandParser::ParseRemove(tokens,2,*job,nullptr),"remove scalarpainter missing name refuses");
+  job->release();
+ }
+ {
+  // body_object uses its scene object name as the emitted transform body name.
+  // Renaming that object must update dependent body selectors or refuse atomically.
+  const auto d=ParseToCst("RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nbody_object ball mass 0.1\n}\nsphere_geometry\n{\nname sphere\nradius 0.1\n}\nstandard_object\n{\nname ball\ngeometry sphere\ntransform_source drop.bodies[ball]\n}\n");
+  std::vector<std::string> errors;
+  const auto renamed=DocRename(d,DocFindByName(d,"standard_object/ball"),"orb",&errors);
+  const std::string text=SerializeCst(renamed);
+  const bool refused=text==SerializeCst(d) && !errors.empty();
+  const bool coherent=errors.empty() && text.find("body_object orb mass 0.1")!=std::string::npos && text.find("transform_source drop.bodies[orb]")!=std::string::npos;
+  Check(refused || coherent,"scene-object rename preserves body_object transform selectors or refuses atomically");
+ }
+ {
+  // A failed incremental Finalize must restore both the original geometry
+  // and its simulation binding, so a subsequent live/bake refresh can find it.
+  Job* job=new Job();
+  const auto d=ParseToCst("RISE ASCII SCENE 7\ncloth_simulation\n{\nname fabric\n}\nsimulated_mesh_geometry\n{\nname sheet\nsource fabric.surface\n}\n");
+  std::vector<std::string> errors;std::string sim,output;
+  Check(DeriveToJob(d,*job,&errors)>0 && job->SimulationOfGeometry("sheet",sim,output) && sim=="fabric" && output=="surface","rollback fixture has simulation binding");
+  const IGeometry* original=job->GetGeometries()->GetItem("sheet");
+  const auto sheet=DocFindByName(d,"simulated_mesh_geometry/sheet");
+  const auto bad=DocSetParamValue(d,sheet,"source",0,"fabric.missing_output");
+  Check(DeriveToJobIncremental(bad,*job,{sheet},&errors)==0,"missing simulation output edit is refused");
+  Check(job->GetGeometries()->GetItem("sheet")==original,"failed simulation edit restores original geometry");
+  Check(job->SimulationOfGeometry("sheet",sim,output) && sim=="fabric" && output=="surface","failed simulation edit restores simulation binding");
   job->release();
  }
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
