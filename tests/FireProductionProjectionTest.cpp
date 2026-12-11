@@ -25,7 +25,9 @@
 
 namespace
 {
-	bool denyTestAllocations=false;
+	// Per thread: Metal and system frameworks allocate on their own threads, and an
+	// injected failure there ends the process.
+	thread_local bool denyTestAllocations=false;
 }
 
 void* operator new( std::size_t bytes )
