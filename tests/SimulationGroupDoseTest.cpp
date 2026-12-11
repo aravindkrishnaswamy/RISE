@@ -14,15 +14,15 @@ int failures=0;
 void Check(bool ok,const std::string& label,const std::string& error={}) {if(!ok){++failures;std::cerr<<"FAIL: "<<label<<" "<<error<<'\n';}else std::cout<<"PASS: "<<label<<'\n';}
 std::uint32_t F32(double x) {float f=static_cast<float>(x);std::uint32_t w;std::memcpy(&w,&f,4);return w;}
 double Number(std::uint32_t w) {float f;std::memcpy(&f,&w,4);return f;}
-std::shared_ptr<const Bytes> Grid(double rate,double optical,std::string& error) {
+std::shared_ptr<const Bytes> Grid(double rate,double optical,std::string& error,bool inactiveMomentum=false) {
  GridFrame g;
  for(const auto& v:{std::pair<const char*,double>{"momentum",0},{"optical",optical},{"rate",rate}}) {
   GridChannel c;c.name=v.first;c.units="1";c.dimensions={{1,1,1}};
-  GridBlock b;b.dimensions=c.dimensions;b.constant=true;b.active={1};b.values={F32(v.second)};c.blocks.push_back(b);g.channels.push_back(c);
+  GridBlock b;b.dimensions=c.dimensions;b.constant=true;b.active={static_cast<std::uint8_t>(inactiveMomentum && std::string(v.first)=="momentum" ? 0 : 1)};b.values={F32(v.second)};c.blocks.push_back(b);g.channels.push_back(c);
  }
  auto b=std::make_shared<Bytes>();if(!EncodeGrid(g,Budget,*b,error))return nullptr;return b;
 }
-double Rate(const Bytes& b,const char* name) {GridFrame g;std::string e;if(!DecodeGrid(b,Budget,g,e))return -1e100;for(const auto& c:g.channels)if(c.name==name)return c.blocks.empty()?Number(c.background[0]):Number(c.blocks[0].values[0]);return -1e100;}
+double Rate(const Bytes& b,const char* name) {GridFrame g;std::string e;if(!DecodeGrid(b,Budget,g,e))return -1e100;for(const auto& c:g.channels)if(c.name==name)return c.blocks.empty() || (c.blocks[0].active[0]&1u)==0 ? Number(c.background[0]):Number(c.blocks[0].values[0]);return -1e100;}
 struct Token final:SolverStateToken {double t=0,dose=0,lastRate=0,momentum=0;std::int64_t next=0;};
 class PulseSolver final:public ISimulationSolver {
 public:
@@ -34,18 +34,20 @@ public:
   d.capabilities.externalMacroStep=true;d.capabilities.rollback=true;d.capabilities.resumable=true;d.capabilities.deterministic=true;d.capabilities.threadCountInvariant=true;return true;
  }
  bool Start(std::string&)override {state_={};return true;}
- bool Advance(const AdvanceRequest& r,IFrameSink&,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
+ bool Advance(const AdvanceRequest& r,IFrameSink& sink,IPortExchange* ports,IProgress*,AdvanceResult& result,std::string& error)override {
   stateBefore_=state_.t;++calls_;
   const double dt=r.macroEnd-state_.t;
   if(source_) {
    const double rate=dt==0?0:(steady_||state_.t<interval_*0.5?amplitude_:0);
-   auto bytes=Grid(rate,1e20,error);if(!bytes||!ports->Offer("dose",r.macroEnd,bytes,error))return false;
+   auto bytes=Grid(rate,1e20,error,inactiveMomentum_);if(!bytes||!ports->Offer("dose",r.macroEnd,bytes,error))return false;
   } else if(dt>0) {
    std::shared_ptr<const Bytes> b;auto status=ports->Accept("dose",state_.t,b,error);if(status!=PortStatus::Ready)return false;
    state_.lastRate=Rate(*b,"rate");state_.dose+=state_.lastRate*dt;state_.momentum+=Rate(*b,"momentum")*dt;
    if(state_.lastRate==0 && std::signbit(state_.lastRate)){error="negative-zero served rate";return false;}
   }
-  state_.t=r.macroEnd;++state_.next;result.position=Position();return true;
+  state_.t=r.macroEnd;
+  if(publishFrames_) {auto bytes=Grid(state_.dose,0,error);if(!bytes||!sink.Publish(state_.next,"state",state_.t,bytes,{},error))return false;}
+  ++state_.next;result.position=Position();return true;
  }
  bool Checkpoint(Bytes& out,std::string& e)override {return RISECBOR64::Encode(V::ArrayValue({V::Float(state_.t),V::Float(state_.dose),V::Float(state_.lastRate),V::Signed(state_.next),V::Float(state_.momentum)}),out,&e);}
  bool Restore(const Bytes& in,std::string& e)override {V v;if(!RISECBOR64::DecodeCanonical(in,v,&e)||v.GetType()!=V::Array||v.GetArray().size()!=5)return false;const auto&a=v.GetArray();state_.t=a[0].GetFloat();state_.dose=a[1].GetFloat();state_.lastRate=a[2].GetFloat();state_.next=static_cast<std::int64_t>(a[3].GetIntegerArgument());state_.momentum=a[4].GetFloat();return true;}
@@ -53,15 +55,19 @@ public:
  void RequestStop()override{}
  bool SaveState(std::shared_ptr<const SolverStateToken>& token,std::string&)override {token=std::make_shared<Token>(state_);return true;}
  bool RestoreState(const SolverStateToken& token,std::string&)override {state_=dynamic_cast<const Token&>(token);return true;}
+ void PublishFrames(){publishFrames_=true;}
+ void InactiveMomentum(){inactiveMomentum_=true;}
  double Momentum()const{return state_.momentum;}
  double Dose()const{return state_.dose;} double LastRate()const{return state_.lastRate;}
- bool HasCouplingVeto()const override{return veto_ && state_.t-stateBefore_>vetoLimit_;}
+ bool HasCouplingVeto()const override{return (veto_ && state_.t-stateBefore_>vetoLimit_) || (rejectFrom_>=0 && stateBefore_>=rejectFrom_);}
  void VetoAfter(double limit){veto_=true;vetoLimit_=limit;}
+ void RejectFrom(double time){rejectFrom_=time;}
  double Time()const{return state_.t;}
  int Calls()const{return calls_;}
 private:
  bool source_;double interval_,amplitude_;bool steady_,conserved_,transfer_;Token state_;
- bool veto_=false;double vetoLimit_=0,stateBefore_=0;int calls_=0;
+ bool inactiveMomentum_=false,publishFrames_=false;
+ bool veto_=false;double vetoLimit_=0,stateBefore_=0,rejectFrom_=-1;int calls_=0;
 };
 struct Pair {std::unique_ptr<SimulationGroup> group;PulseSolver* sink=nullptr;};
 Pair Make(double fps,double amplitude,bool implicit,bool fresh,bool steady=false,bool start=true,bool conserved=true,bool transfer=false) {
@@ -120,21 +126,57 @@ void SpeciesRouter() {
  double scale=0;Check(UnitFactor("g/(m3*s)","kg/(m3*s)",scale)&&scale==0.001,"source mass-rate units convert explicitly");
 }
 
+
+
+void ObserverAcceptedFrame() {
+ auto p=Make(32,0.25,true,true,false,false,false);p.sink->PublishFrames();std::string e;
+ Check(p.group->Start(e),"start observer regression group",e);
+ bool called=false,visible=false;
+ p.group->SetStepObserver([&](double t,const SimulationGroup& group){
+  called=true;const auto snapshot=group.Snapshot("sink");CacheEntry entry;
+  visible=snapshot && snapshot->FindEntry(1,"state",entry) && entry.time==t;
+ });
+ Check(p.group->StepMacro(e),"observer regression implicit step",e);
+ Check(called&&visible,"accepted-step observer sees the frame for its reported end time");
+ CacheEntry entry;Check(p.group->Snapshot("sink")->FindEntry(1,"state",entry),"accepted frame appears after observer returns");
+}
+
+void InactiveTransferSupport() {
+ SimulationGroup g;std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,false,true,true);
+ auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,false,true,true);
+ source->InactiveMomentum();auto* consumer=sink.get();
+ GroupPolicy policy;policy.order=ExchangeOrder::Jacobi;
+ Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure inactive momentum transfer",e);
+ for(int i=0;i<6;++i)Check(g.StepMacro(e),"drain inactive momentum transfer",e);
+ const double expected=-8.0*0.25/(32*32);
+ Check(consumer->Dose()==0.25/32,"inactive momentum leaves mass dose intact");
+ Check(consumer->Momentum()==expected,"gravity reaches initially inactive momentum cells",std::to_string(consumer->Momentum())+" expected "+std::to_string(expected));
+}
+
 void VetoRollback() {
  SimulationGroup g;std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25);
- auto* a=source.get();auto* b=sink.get();a->VetoAfter(0.01);
+ auto* a=source.get();auto* b=sink.get();a->VetoAfter(0.01);b->PublishFrames();
  GroupPolicy policy;policy.order=ExchangeOrder::GaussSeidel;policy.subIterations=4;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
  Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"configure veto-halving group",e);
+ int observed=0;bool visible=true;
+ g.SetStepObserver([&](double time,const SimulationGroup& group){CacheEntry entry;++observed;visible=visible&&group.Snapshot("sink")->FindEntry(observed,"state",entry)&&entry.time==time;});
  Check(g.StepMacro(e)&&g.LastStep().halvings>0&&a->Time()==1.0/32&&b->Time()==1.0/32,"coupling veto halves immediately and reaches exact quantum boundary",e);
+ Check(observed==4&&visible,"accepted half-step callbacks see each corresponding published frame");
+ const int acceptedObservations=observed;
  const int before=b->Calls();a->VetoAfter(0);Bytes saved;Check(g.Checkpoint(saved,e),"save before failed halving",e);
  Check(!g.StepMacro(e),"veto at quantum floor fails");Bytes after;Check(g.Checkpoint(after,e)&&after==saved,"failed halving restores all member, offer and carry bytes",e);
  Check(b->Calls()==before,"veto stops before advancing the next member");
+ a->VetoAfter(0.01);a->RejectFrom(1.0/32+1.0/128);
+ Check(!g.StepMacro(e)&&b->Calls()>before,"a later failed half rejects an already accepted prefix");
+ Check(g.Checkpoint(after,e)&&after==saved,"late halving failure restores checkpoint exactly",e);
+ CacheEntry rejected;Check(observed==acceptedObservations&&!g.Snapshot("sink")->FindEntry(acceptedObservations+1,"state",rejected),"rejected macro prefix exposes neither frames nor callbacks");
 }
 
 }
 int main(){
- CanonicalBricks();VetoRollback();SpeciesRouter();
+ CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
  std::string e;auto steady=Make(32,0.25,true,false,true);Check(steady.group->StepMacro(e)&&steady.group->StepMacro(e),"steady implicit steps",e);Check(steady.group->LastStep().iterations==1,"implicit steady state converges in one warm-start pass");

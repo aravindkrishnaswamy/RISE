@@ -237,10 +237,15 @@ bool TransferSupport(const std::shared_ptr<const Bytes>& input,const std::vector
    return Fail(error,"dose transfer channels must share a spatial domain");
   std::map<std::array<std::int32_t,3>,GridBlock> blocks;
   for(const auto& b:dst->blocks)blocks.emplace(b.origin,b);
-  for(const auto& b:src->blocks)if(!blocks.count(b.origin)) {
-   GridBlock zero=b;zero.values.assign(b.values.size()/src->components*dst->components,0);
-   for(std::size_t q=0;q<zero.values.size();++q)zero.values[q]=dst->background[q%dst->components];
-   blocks.emplace(zero.origin,std::move(zero));
+  for(const auto& b:src->blocks) {
+   const auto existing=blocks.find(b.origin);
+   if(existing!=blocks.end()) {
+    for(std::size_t q=0;q<b.active.size();++q)existing->second.active[q]|=b.active[q];
+   } else {
+    GridBlock zero=b;zero.values.assign(b.values.size()/src->components*dst->components,0);
+    for(std::size_t q=0;q<zero.values.size();++q)zero.values[q]=dst->background[q%dst->components];
+    blocks.emplace(zero.origin,std::move(zero));
+   }
   }
   dst->blocks.clear();for(auto& b:blocks)dst->blocks.push_back(std::move(b.second));
  }
@@ -1242,6 +1247,7 @@ bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& erro
 {
  const bool transactional=quantized_ || policy_.subIterations>1;
  if(!transactional)return StepIntervalAttempt(a,b,depth,error);
+ const auto observationCount=observations_.size();
  std::vector<std::shared_ptr<const SolverStateToken>> states(members_.size());
  std::vector<decltype(Member::offers)> offers;
  std::vector<std::vector<Member::HeldFrame>> held;
@@ -1251,14 +1257,36 @@ bool SimulationGroup::StepInterval(double a,double b,int depth,std::string& erro
  for(const auto& l:links_){doses.push_back(l->carryDose);accepted.push_back(l->accepted);}
  for(std::size_t i:order_)if(!members_[i]->Finished() && !members_[i]->solver->SaveState(states[i],error))return false;
  if(StepIntervalAttempt(a,b,depth,error)) {
-  if(depth==0)for(std::size_t i:order_)if(!Sink::Flush(*members_[i],error))return false;
+  if(depth==0) {
+   for(std::size_t i:order_)if(!Sink::Flush(*members_[i],error)){observations_.resize(observationCount);return false;}
+   // Publish only once the complete macro step is accepted. Replay diagnostics
+   // after publication, retaining each accepted substep's report and inputs.
+   auto observations=std::move(observations_);observations_.clear();
+   const auto finalReport=report_;std::vector<std::shared_ptr<const Bytes>> finalAccepted;
+   for(const auto& l:links_)finalAccepted.push_back(l->accepted);
+   for(const auto& observation:observations) {
+    report_=observation.report;
+    for(std::size_t i=0;i<links_.size();++i)links_[i]->accepted=observation.accepted[i];
+    if(observer_)observer_(observation.time,*this);
+   }
+   report_=finalReport;for(std::size_t i=0;i<links_.size();++i)links_[i]->accepted=finalAccepted[i];
+  }
   return true;
  }
- const std::string reason=error;
+ const std::string reason=error;observations_.resize(observationCount);
  for(std::size_t i:order_)if(states[i] && !members_[i]->solver->RestoreState(*states[i],error))return false;
  for(std::size_t i=0;i<members_.size();++i){members_[i]->offers=std::move(offers[i]);members_[i]->heldFrames=std::move(held[i]);}
  for(std::size_t i=0;i<links_.size();++i){links_[i]->carryDose=std::move(doses[i]);links_[i]->accepted=accepted[i];links_[i]->served.reset();links_[i]->relaxed.reset();}
  stepStart_=a;stepEnd_=b;error=reason;return false;
+}
+
+void SimulationGroup::ObserveAcceptedStep(double time)
+{
+ if(!observer_)return;
+ if(!quantized_ && policy_.subIterations<=1){observer_(time,*this);return;}
+ StepObservation observation;observation.time=time;observation.report=report_;
+ for(const auto& l:links_)observation.accepted.push_back(l->accepted);
+ observations_.push_back(std::move(observation));
 }
 
 bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::string& error)
@@ -1277,7 +1305,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::st
 		report_.iterations = 1;
 		++report_.totalIterations;
 		report_.residual = 0;
-		if (observer_) observer_(b, *this);
+		ObserveAcceptedStep(b);
 		return true;
 	}
 	for (std::size_t i : order_) {
@@ -1424,7 +1452,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, std::st
 			report_.iterations = k + 1;
 			report_.residual = worst;
 			report_.connectionResiduals = residuals;
-			if (observer_) observer_(b, *this);
+			ObserveAcceptedStep(b);
 			return true;
 		}
 	}

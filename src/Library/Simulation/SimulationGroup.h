@@ -140,7 +140,7 @@ public:
 		std::vector<std::pair<std::string,double>> connectionResiduals;
 	};
 	const StepReport& LastStep() const { return report_; }
-	//! A diagnostic hook: called after every accepted (sub)step with its end time.
+	//! A diagnostic hook: called for every accepted (sub)step after the macro step's frames are published.
 	void SetStepObserver(std::function<void(double, const SimulationGroup&)> observer) { observer_ = std::move(observer); }
 	//! The value a connection served in the last accepted iterate (decoded by the caller), for diagnostics.
 	std::shared_ptr<const Bytes> ServedValue(std::size_t connection) const;
@@ -182,6 +182,13 @@ private:
 	double stepStart_ = 0, stepEnd_ = 0;
 	unsigned iteration_ = 0;
 	StepReport report_;
+ struct StepObservation {
+  double time=0;
+  StepReport report;
+  std::vector<std::shared_ptr<const Bytes>> accepted;
+ };
+ void ObserveAcceptedStep(double time);
+ std::vector<StepObservation> observations_;
 	std::function<void(double, const SimulationGroup&)> observer_;
 	std::atomic<bool> stop_{false};
 };
