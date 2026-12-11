@@ -1270,6 +1270,17 @@ static std::string UndoLabelOf( SceneEditController* c )
 	return std::string();
 }
 
+//! The same for the redo: non-blocking, so "" may only mean a pass was starting.
+static std::string RedoLabelOf( SceneEditController* c )
+{
+	for( int i = 0; i < 400; ++i ) {
+		const String l = c->RedoLabel();
+		if( l.size() > 1 ) return std::string( l.c_str() );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+	}
+	return std::string();
+}
+
 static bool UndoOnce( SceneEditController* c )
 {
 	for( int i = 0; i < 400; ++i ) {
@@ -2123,7 +2134,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		C.PlaybackSeek( 0.3 );   // where the user has the playhead
 		Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "p5_redo" ) ) );
 		Check( UndoOnce( S.controller ), "P5 (premise) a redo is pending" );
-		const std::string undo0 = UndoLabelOf( S.controller ), redo0 = C.RedoLabel().c_str();
+		const std::string undo0 = UndoLabelOf( S.controller ), redo0 = RedoLabelOf( S.controller );
 		const unsigned int depth0 = C.Editor().History().UndoDepth();
 		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
 		const JsonValue st = startLive( sid, flagArgs );
@@ -2145,7 +2156,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		Check( !call( sid, "sim_list", "{}" ).has( "liveSimulation" ), "P5 once" );
 		Check( C.Editor().History().UndoDepth() == depth0 + 2, "P5 and each edit is ONE undo step: " + std::to_string( C.Editor().History().UndoDepth() - depth0 ) );
 		Check( UndoOnce( S.controller ) && UndoOnce( S.controller ), "P5 (cleanup) undo them" );
-		const std::string undo1 = UndoLabelOf( S.controller ), redo1 = C.RedoLabel().c_str();
+		const std::string undo1 = UndoLabelOf( S.controller ), redo1 = RedoLabelOf( S.controller );
 		Check( ok( startLive( sid, flagArgs ) ), "P5 it starts again" );
 		const JsonValue again = call( sid, "sim_live_start", flagArgs ), second = call( sid, "sim_live_start", "{\"simulation\":\"other\"}" );
 		Check( !ok( again ) && !ok( second ) && second.get( "message" ).asString().find( "one live run is the limit" ) != std::string::npos &&
@@ -2176,7 +2187,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		double a0 = 0, a1 = 0; unsigned int an = 0;
 		for( int i = 0; i < 2000 && !C.GetAnimationOptions( a0, a1, an ); ++i ) sleepMs( 1 );
 		Check( ok( far ) && std::fabs( far.get( "time" ).asNumber() - a1 ) < 1e-9 && a1 < 100, "P5 clamped to the timeline: " + msg( far ) );
-		Check( UndoLabelOf( S.controller ) == undo1 && redo1 == C.RedoLabel().c_str() && !redo1.empty(),
+		Check( UndoLabelOf( S.controller ) == undo1 && redo1 == RedoLabelOf( S.controller ) && !redo1.empty(),
 		       "P5 live playback, stop and seeks leave the undo and redo stacks alone (" + undo1 + " / " + redo1 + ")" );
 		Check( undo0 == undo1 && !redo0.empty(), "P5 (premise) the stacks are back where they were" );
 		Check( C.Editor().History().UndoDepth() == depth0, "P5 no undo record was pushed: " + std::to_string( C.Editor().History().UndoDepth() ) );
@@ -2380,15 +2391,16 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		Check( !ok( a ) && !ok( b ) && a.get( "message" ).asString().find( "scrubbing" ) != std::string::npos && C.Editor().LastSceneTime() == 0.3,
 		       "P5 a harness does not move the playhead under the user's drag: " + msg( a ) );
 		// Held still: after 1.5 s the watchdog closes the drag's undo group.  It is a drag all the same.
+		// (An open group's top record is a "Set Time"; the label is read under the controller's lock.)
+		Check( UndoLabelOf( S.controller ) != "Scrub" && waitFor( [&]() { return UndoLabelOf( S.controller ) == "Scrub"; }, 15000 ),
+		       "P5 (premise) the watchdog closed the group: " + UndoLabelOf( S.controller ) );
 		const unsigned int depth = C.Editor().History().UndoDepth();
-		sleepMs( 2200 );
-		Check( C.Editor().History().UndoDepth() == depth + 1, "P5 (premise) the watchdog closed the group" );
 		const JsonValue held = call( sid, "sim_seek", "{\"time\":0.9}" );
 		Check( !ok( held ) && held.get( "message" ).asString().find( "scrubbing" ) != std::string::npos && C.Editor().LastSceneTime() == 0.3,
 		       "P5 nor under a drag held still: " + msg( held ) );
 		for( int i = 0; i < 5; ++i ) C.OnTimeScrub( 0.3 + 0.01 * i );
 		C.OnTimeScrubEnd();
-		Check( UndoOnce( S.controller ) && C.Editor().History().UndoDepth() == depth + 1, "P5 and the rest of the drag is one undo step" );
+		Check( UndoOnce( S.controller ) && C.Editor().History().UndoDepth() == depth, "P5 and the rest of the drag is one undo step" );
 		Check( ok( call( sid, "sim_seek", "{\"time\":0.9}" ) ), "P5 (control) after the drag it may" );
 	}
 	// The user's Live is still setting up (1.5 s): the harness does not get in between.
@@ -2586,7 +2598,7 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 			if( !finished.load() ) { std::printf( "  FAIL: P5 DEADLOCK between a live verb and the window\n" ); std::fflush( stdout ); std::_Exit( 1 ); }
 		} );
 		double worst = 0;
-		for( int i = 0; i < 60; ++i ) {
+		for( int i = 0; i < 60 || ( started.load() <= 5 && i < 600 ); ++i ) {   // longer where the client is slow (sanitizers)
 			sleepMs( 5 + ( i * 7 ) % 40 );
 			const Clock::time_point t0 = Clock::now();
 			switch( i % 5 ) {

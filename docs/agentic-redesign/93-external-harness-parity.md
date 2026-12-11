@@ -447,6 +447,10 @@ the rule the window applies; `fps` at most 1000; no loop, so playback ends with 
   done, and closing the scene waits for it. The size limit is an estimate, measured on one Mac: a slower or
   loaded machine takes longer in proportion.
 - The estimate covers a cloth's vertices, frames, `pace_ms` and mesh colliders, and a rigid scene's bodies.
+- The size limit covers live runs. `sim_list`, `sim_status` without a job, `sim_bake` and the Simulations
+  panel learn a simulation's state by configuring it once per configuration, whatever its size. After an
+  edit to a very large cloth the next of them takes that long, and a revoke waits for a call in flight.
+  That was so before this slice.
 - When an input of the user's own run shows another simulation's output, each edit still plans that
   simulation to learn its key.
 - Closing the scene after a harness edited under the user's large run waits for that run's restart, as after
