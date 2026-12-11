@@ -5381,8 +5381,37 @@ static void TestPainterSampleRefusesCompositeWithSpectralChild()
 	}
 }
 
+static void TestScalarSampleWorldFields()
+{
+ const auto make=[](const char* text,const std::vector<IScalarPainter*>& children) {
+  ExpressionProgram program=ExpressionProgram::Invalid();ExpressionProgram::Builder builder;
+  builder.EnableContextVars(true);
+  if(!builder.Finalize(text,program) || !program.BindPainterRefs({},children)) return static_cast<ExpressionScalarPainter*>(nullptr);
+  return new ExpressionScalarPainter(program,{});
+ };
+ auto* field=make("1 + 0.01*P.y",{});
+ auto* constant=make("2",{});
+ auto* surface=make("u",{});
+ Check(field && constant && surface,"scalar field trait fixtures compile");
+ if(!field || !constant || !surface) return;
+ auto* composite=make("sample_scalar(field)+sample_scalar(constant)",{field,constant});
+ auto* nested=make("2*sample_scalar(composite)",{composite});
+ auto* independent=make("sample_scalar(constant)",{constant});
+ auto* invalid=make("sample_scalar(field)+sample_scalar(surface)",{field,surface});
+ auto* uv=make("sample_scalar(field)+u",{field});
+ Check(composite && composite->IsWorldPositionField() && composite->ReadsWorldPosition() && !composite->IsPositionIndependent(),"scalar-only sample composition retains world field semantics");
+ Check(nested && nested->IsWorldPositionField(),"nested scalar-only sample composition retains world field semantics");
+ Check(independent && independent->IsPositionIndependent() && !independent->IsWorldPositionField(),"sample of constant scalar is position independent");
+ Check(invalid && !invalid->IsWorldPositionField() && uv && !uv->IsWorldPositionField(),"surface-dependent scalar samples refuse world-field classification");
+ RayIntersectionGeometric ri(Ray(),nullRasterizerState);ri.ptIntersection=Point3(0,100,0);
+ Check(nested && std::abs(nested->GetValuesAt(ri).v[0]-8)<1e-12,"nested field evaluates using caller world position");
+ safe_release(composite);safe_release(nested);safe_release(independent);safe_release(invalid);safe_release(uv);
+ field->release();constant->release();surface->release();
+}
+
 int main( int, char** )
 {
+ TestScalarSampleWorldFields();
 	std::cout << "TextureExpressionVMTest -- ExpressionEval VM S1 (vec3, context vars, noise builtins, ramp, offsets, param-spec)" << std::endl << std::endl;
 	TestVec3Arithmetic();
 	TestNoiseBuiltins();
