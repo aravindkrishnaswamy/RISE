@@ -523,8 +523,10 @@ namespace RISE
 	public:
 		Job( );
 
-		//! Test seam (doc 93 P4): every accessor that hands out live state -- a manager, the retained Document,
-		//! the head version, the load identity -- reports its name here.  A commit on another thread frees the
+		//! Test seam (doc 93 P4): the public accessors that read live scene state -- a manager, the retained
+		//! Document, the head version, the load identity, the enumerations, the animations and variants, the
+		//! simulation graph, the rasterizer registry -- report their name here; the plain counters and render
+		//! settings (GetLightTopologyGeneration, GetProgress, GetLightSampleRRThreshold) do not.  A commit on another thread frees the
 		//! Document and rebuilds the managers, so a session served off the window's thread may call these only
 		//! with the controller's commit lock held.  AgentLiveReadTest installs a hook that checks this over
 		//! every routable verb.  Null in the product.
@@ -574,10 +576,10 @@ namespace RISE
 		// reseated).  Inline like the other manager getters; matches Job's
 		// no-`override` convention (see SetSuppressFileRasterizerOutputs
 		// comment).
-		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return pBaseTransforms.get(); }
-		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return pBaseTransforms.get(); }
-		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return pLoadedTransforms.get(); }
-		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return pLoadedTransforms.get(); }
+		TransformSnapshot*			GetBaseTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", pBaseTransforms.get() ); }
+		const TransformSnapshot*	GetBaseTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetBaseTransformSnapshot", static_cast<const TransformSnapshot*>( pBaseTransforms.get() ) ); }
+		TransformSnapshot*			GetLoadedTransformSnapshotMutable()	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", pLoadedTransforms.get() ); }
+		const TransformSnapshot*	GetLoadedTransformSnapshot() const	{ return LiveReadProbe::Of( this, "GetLoadedTransformSnapshot", static_cast<const TransformSnapshot*>( pLoadedTransforms.get() ) ); }
 		// Model-B P5 Slice 6a: the CST-load file identity, read by the SaveEngine CST-save external-mod
 		// guard directly off the Job member (decoupled from pSourceSpanIndex).  Inline, no-`override`
 		// convention like the other getters.
@@ -657,7 +659,7 @@ namespace RISE
 		//! (empty when it is bound by a cache path or is not a simulated mesh).
 		bool SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const;
 		const std::string& GetSimulationSceneDirectory() const { LiveReadProbe::Note( this, "GetSimulationSceneDirectory" ); return simulationSceneDirectory; }
-		Simulation::SceneSimulationGraph& SimulationGraph() { return *simulationGraph; }
+		Simulation::SceneSimulationGraph& SimulationGraph() { LiveReadProbe::Note( this, "SimulationGraph" ); return *simulationGraph; }
 
 		// L5d — suppress file_rasterizeroutput at parse time.
 		// See member-variable comment for rationale.
@@ -2441,7 +2443,7 @@ namespace RISE
 		//! thread-safe.  Takes effect at the next RefreshTransformSources.
 		typedef std::function<std::shared_ptr<const Simulation::IReadOnlyCacheSnapshot>()> LiveSnapshotProvider;
 		void SetLiveTransformProvider( const std::string& simulation, LiveSnapshotProvider provider );
-		bool HasLiveTransformSources() const { return !liveTransformProviders.empty(); }
+		bool HasLiveTransformSources() const { LiveReadProbe::Note( this, "HasLiveTransformSources" ); return !liveTransformProviders.empty(); }
 		//! The transform_source objects that follow `simulation` (declaration order is not kept: by name).
 		std::vector<std::string> TransformSourceObjectsOf( const std::string& simulation ) const;
 
@@ -3907,11 +3909,11 @@ namespace RISE
 		bool DeclareSceneVariant( const char* name, const char* active_camera );
 		bool SetActiveSceneVariant( const char* name );
 		bool GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const;
-		const std::map<String,String>& GetSceneVariantCameras() const { return sceneVariantCameras; }
-		const String& GetActiveSceneVariantName() const { return activeSceneVariant; }
-		unsigned int GetSceneVariantCount() const { return (unsigned int)sceneVariantCameras.size(); }
+		const std::map<String,String>& GetSceneVariantCameras() const { LiveReadProbe::Note( this, "GetSceneVariantCameras" ); return sceneVariantCameras; }
+		const String& GetActiveSceneVariantName() const { LiveReadProbe::Note( this, "GetActiveSceneVariantName" ); return activeSceneVariant; }
+		unsigned int GetSceneVariantCount() const { LiveReadProbe::Note( this, "GetSceneVariantCount" ); return (unsigned int)sceneVariantCameras.size(); }
 		bool GetSceneVariantName( unsigned int idx, char* buf, const unsigned int bufLen ) const;
-		bool HasSceneVariants() const { return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
+		bool HasSceneVariants() const { LiveReadProbe::Note( this, "HasSceneVariants" ); return !sceneVariantCameras.empty() || !activeSceneVariant.empty(); }
 		void ClearSceneVariants() { sceneVariantCameras.clear(); activeSceneVariant.clear(); }
 
 		//! Sets progress class to report progress for anything we do

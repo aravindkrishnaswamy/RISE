@@ -3251,8 +3251,10 @@ int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diag
 		const IAsciiChunkParser* parser = ResolveChunkParams( c, registry, plist, diags, lets, isSrc ? &instZero : nullptr, &doc, i );
 		if( !parser ) continue;                       // unknown chunk type (diagnostic already pushed)
 		ParseStateBag bag( &parser->Describe() );
+		const std::size_t logMark = ScopedLogCapture::Mark();
 		if( !DispatchChunkParameters( parser->Describe(), bag, plist ) ) {
-			diags.push_back( c->role + ": invalid parameter(s) (see log)" );
+			const std::string why = ScopedLogCapture::ReasonSince( logMark );   // "" unless someone collects
+			diags.push_back( c->role + ( why.empty() ? std::string( ": invalid parameter(s) (see log)" ) : ": " + why ) );
 			continue;
 		}
 		pending.push_back( Pending{ parser, std::move(bag), c->role, DocNodeIdAt( doc, (int)i ), i, isSrc } );   // nodeId: D35 recording attribution
@@ -3459,6 +3461,7 @@ int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diag
 		// override may sit after the objects, as the watch night block does); the override's own slot + every inactive
 		// override are then dropped, and so is the now-superseded base.
 		const Pending* applyP = &p;
+		const std::size_t logMark = ScopedLogCapture::Mark();
 		if( p.parser->Describe().category == ChunkCategory::Material ) {
 			std::string svv = p.bag.GetString( "variant", "" );
 			if( svv == "none" ) svv.clear();   // `variant none` sentinel -> base, not a tag (mirrors svActiveName=="none")
@@ -3524,9 +3527,12 @@ int DeriveToJob( const Document& doc, IJob& pJob, std::vector<std::string>* diag
 		}
 
 		if( !expandDiagnosed )
-			diags.push_back( finalizeDiag.empty()
-				? applyP->keyword + ": apply failed (e.g. unresolved reference); see log"
-				: applyP->keyword + ": " + finalizeDiag );
+		{
+			const std::string why = finalizeDiag.empty() ? ScopedLogCapture::ReasonSince( logMark ) : finalizeDiag;
+			diags.push_back( !why.empty() ? applyP->keyword + ": " + why
+				: applyP->keyword + ( ScopedLogCapture::Active() ? ": apply failed (e.g. unresolved reference)"
+				                                                 : ": apply failed (e.g. unresolved reference); see log" ) );
+		}
 		++failedCount;
 		// CONTINUE, not break (see the header comment above): a later chunk
 		// unrelated to this failure still deserves the chance to apply --

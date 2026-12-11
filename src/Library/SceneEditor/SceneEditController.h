@@ -281,6 +281,8 @@ namespace RISE
 			bool                       needsSequential = false;
 			//! True iff refusal was a would-not-derive failure (Job code 0), not a policy/syntax gate.
 			bool                       wouldNotDerive = false;
+			//! ApplyAgentEditBatch, a refused param edit: the derive's own reason ("" when there is none).
+			String                     deriveReason;
 		};
 
 		//! Doc 92 S9: WHO made an agent edit.  `who` is the session label (`harness:<name>#k`), `verb` the wire

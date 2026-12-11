@@ -11123,6 +11123,7 @@ std::vector<ITimeVaryingAssetProvider*> Job::ActiveTimeVaryingAssets()
 
 bool Job::HasTimeVaryingAssets()
 {
+	LiveReadProbe::Note( this, "HasTimeVaryingAssets" );
 	return pScene && (pScene->HasTimeVaryingMedia() || !ActiveTimeVaryingAssets().empty());
 }
 
@@ -11130,6 +11131,7 @@ bool Job::HasTimeVaryingAssets()
 bool Job::DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
 	const bool availability )
 {
+	LiveReadProbe::Note( this, "DescribeTimeVaryingAssets" );
 	ranges.clear();
 	if( !pScene || !pGeomManager ) return false;
 	// Simulated meshes some object renders, by geometry name.
@@ -11427,6 +11429,7 @@ bool Job::RemoveSimulation( const char* name )
 
 void Job::EnumerateSimulationNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateSimulationNames" );
 	for( const std::string& n : simulationOrder ) {
 		const char* p = n.c_str();
 		if( !cb( p ) ) return;
@@ -12146,6 +12149,7 @@ bool Job::ForTest_SetBlockFireDerivedRebuild(
 
 void Job::EnumerateMediumNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateMediumNames" );
 	for( MediumMap::const_iterator it = mediaMap.begin(); it != mediaMap.end(); ++it ) {
 		const char* n = it->first.c_str();
 		if( !cb( n ) ) return;
@@ -12154,6 +12158,7 @@ void Job::EnumerateMediumNames( IEnumCallback<const char*>& cb ) const
 
 void Job::EnumerateHairGuideNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateHairGuideNames" );
 	for( std::map<String, HairGuideStore>::const_iterator it = hairGuidesMap.begin(); it != hairGuidesMap.end(); ++it ) {
 		const char* n = it->first.c_str();
 		if( !cb( n ) ) return;
@@ -12169,12 +12174,14 @@ const IGeometry* Job::GetGeometry( const char* name ) const
 
 void Job::EnumerateGeometryNames( IEnumCallback<const char*>& cb ) const
 {
+	LiveReadProbe::Note( this, "EnumerateGeometryNames" );
 	if( !pGeomManager ) return;
 	pGeomManager->EnumerateItemNames( cb );
 }
 
 bool Job::IsMaterialComposed( const char* name ) const
 {
+	LiveReadProbe::Note( this, "IsMaterialComposed" );
 	if( !name ) return false;
 	return composedMaterialNames.find( String( name ) ) != composedMaterialNames.end();
 }
@@ -17508,6 +17515,7 @@ void Job::NoteObjectOverride()
 
 unsigned int Job::GetObjectOverrideCount() const
 {
+	LiveReadProbe::Note( this, "GetObjectOverrideCount" );
 	return m_objectOverrideCount;
 }
 
@@ -18159,6 +18167,7 @@ RISE::Cst::NodeId Job::ResolveCstParamEditOwner_( const RISE::Cst::Document& doc
 
 bool Job::CstParamEditOwnerChunkText( const char* entityName, const char* entityKind, const char* role, std::string& out ) const
 {
+	LiveReadProbe::Note( this, "CstParamEditOwnerChunkText" );
 	out.clear();
 	if( !pCstDocument || !role ) return false;
 	const RISE::Cst::NodeId ownerId = ResolveCstParamEditOwner_( *pCstDocument, entityName, entityKind, std::string( role ) );
@@ -18624,6 +18633,7 @@ int Job::ApplyCstObjectMatrixEdit( const char* objectName, const char* matrix16 
 // object, or a SCALE on a components-only csg) -- so the live object never diverges from an un-committable CST.
 int Job::CstObjectTransformKind( const char* name ) const
 {
+	LiveReadProbe::Note( this, "CstObjectTransformKind" );
 	if( !pCstDocument || !name ) return 0;
 	// standard_object FIRST (the suffix also narrows past a same-named override_object).
 	RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, name, nullptr, "standard_object", false );
@@ -19450,6 +19460,7 @@ bool Job::CopyCstDocument( RISE::Cst::Document& out ) const
 // container, so this gate must too.
 bool Job::CstTargetIsContainerObject( const RISE::Cst::Document& doc, const char* entityName, const char* entityKind ) const
 {
+	LiveReadProbe::Note( this, "CstTargetIsContainerObject" );
 	const std::string ekind( entityKind ? entityKind : "" );
 	const char* bareName = entityName ? entityName : "";
 	const bool uniqueFallback = ( ekind == "camera" )
@@ -19714,6 +19725,55 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 	}
 	if( !anyWrote ) return 0;   // every element refused at validation: head + live scene untouched
 
+	// Doc 93 P4: COMPANIONS (CstBatchEdit::companion) land only with an element that needs them.  `orphaned`
+	// = landed companions no landed element needs; `writeLanded` writes the landed elements, in landing order,
+	// into a fresh copy of the head.  A batch without companions runs none of this.
+	bool hasCompanions = false;
+	std::size_t mains = 0, mainAt = 0;
+	for( std::size_t i = 0; i < n; ++i ) { if( edits[i].companion ) hasCompanions = true; else { ++mains; mainAt = i; } }
+	const auto orphaned = [&]() {
+		std::vector<std::size_t> drop;
+		for( std::size_t i = 0; i < n; ++i ) {
+			if( !landed[i] || !edits[i].companion ) continue;
+			bool needed = false;
+			for( std::size_t k = 0; k < n && !needed; ++k )
+				if( landed[k] && !edits[k].companion )
+					needed = std::find( edits[k].needs.begin(), edits[k].needs.end(), edits[i].provides ) != edits[k].needs.end();
+			if( !needed ) drop.push_back( i );
+		}
+		return drop;
+	};
+	const auto writeLanded = [&]( RISE::Cst::Document& doc ) {
+		std::vector<std::size_t> order;
+		for( std::size_t i = 0; i < n; ++i ) if( landed[i] ) order.push_back( i );
+		std::stable_sort( order.begin(), order.end(),
+			[&]( std::size_t a, std::size_t b ) { return outcomes[a].landOrder < outcomes[b].landOrder; } );
+		doc = *pCstDocument;
+		for( std::size_t k = 0; k < order.size(); ++k ) {
+			CstBatchOutcome& oc = outcomes[order[k]];
+			const bool atEnd = edits[order[k]].isInsert && oc.undo.appendedAtEnd;
+			const int rc = ApplyCstBatchElement_( doc, edits[order[k]], oc, atEnd, /*logRefusals*/ false );
+			oc.code = ( rc == 1 ) ? 2 : rc;
+			if( rc != 1 ) landed[order[k]] = 0;
+			else oc.landOrder = static_cast<int>( k );
+		}
+	};
+	const auto refuse = [&]( std::size_t i, const std::string& why ) {
+		landed[i] = 0;
+		outcomes[i].code = 0;
+		outcomes[i].insertedAt = -1;
+		outcomes[i].diag = why;
+	};
+	if( hasCompanions ) {
+		const std::vector<std::size_t> drop = orphaned();
+		if( !drop.empty() ) {
+			for( std::size_t k = 0; k < drop.size(); ++k ) refuse( drop[k], "nothing that needs it landed" );
+			writeLanded( whole );
+			anyWrote = std::find( landed.begin(), landed.end(), 1 ) != landed.end();
+			if( !anyWrote ) return 0;
+		}
+	}
+
 	char ctx[96];
 	std::snprintf( ctx, sizeof( ctx ), "edit batch (%u elements)", static_cast<unsigned int>( n ) );
 	std::string firstDiag;
@@ -19726,6 +19786,25 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 		// isolation path below is not entered: its final commit would be vetoed again anyway.)
 		for( std::size_t i = 0; i < n; ++i ) { outcomes[i].code = 0; outcomes[i].insertedAt = -1; outcomes[i].diag = "refused by the commit veto"; }
 		return 0;
+	}
+	if( code == 0 && hasCompanions && mains == 1 && landed[mainAt] ) {
+		// One element and its companions, which cannot fail by themselves: nothing to isolate.  The element gets the
+		// single insert verb's append-at-end retry, then it is refused and takes them with it.
+		bool ok = false;
+		if( edits[mainAt].isInsert && !outcomes[mainAt].undo.appendedAtEnd ) {
+			outcomes[mainAt].undo.appendedAtEnd = true;
+			writeLanded( whole );
+			std::string endDiag;
+			code = RederiveCstDocumentFull_( std::move( whole ), ctx, &endDiag, /*restoreActiveRasterizer*/ !anyRasterizer,
+			                                 /*skipDryRun*/ false );
+			ok = ( code != 0 );
+			if( !ok && !endDiag.empty() ) firstDiag = endDiag;
+		}
+		if( !ok ) {
+			for( std::size_t i = 0; i < n; ++i ) refuse( i, i == mainAt ? firstDiag : std::string( "nothing that needs it landed" ) );
+			outcomes[mainAt].wouldNotDerive = true;
+			return 0;
+		}
 	}
 	// When it fails this was ONLY the (cold, whole-batch) dry-run -- the realistic unit cost of an isolation step.
 	const double wholeDryRunSeconds =
@@ -19820,11 +19899,21 @@ int Job::ApplyCstEditBatch( const std::vector<CstBatchEdit>& edits, std::vector<
 			if( !landed[i] && st.deriveRefused[i] )
 				GlobalLog()->PrintEx( eLog_Warning, "Job::ApplyCstEditBatch:: element %u would not derive in context; refused: %s",
 				                      static_cast<unsigned int>( i ), outcomes[i].diag.c_str() );
+		bool pruned = false;
+		if( hasCompanions ) {
+			const std::vector<std::size_t> drop = orphaned();
+			if( !drop.empty() ) {
+				for( std::size_t k = 0; k < drop.size(); ++k ) refuse( drop[k], "nothing that needs it landed" );
+				writeLanded( st.accepted );
+				pruned = true;
+				anyLanded = std::find( landed.begin(), landed.end(), 1 ) != landed.end();
+			}
+		}
 		if( !anyLanded ) return 0;
 		// `accepted` is EXACTLY the document the last successful isolation dry-run validated (a refused run never
 		// modifies it), so the validate-before-destroy pass is already done.
 		code = RederiveCstDocumentFull_( std::move( st.accepted ), ctx, nullptr,
-		                                 /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ true );
+		                                 /*restoreActiveRasterizer*/ !anyRasterizer, /*skipDryRun*/ !pruned );   // pruned = a new document
 	}
 
 	for( std::size_t i = 0; i < n; ++i ) {
@@ -20755,6 +20844,7 @@ bool Job::GetAnimationOptions(
 	bool& invert_fields
 	) const
 {
+	LiveReadProbe::Note( this, "GetAnimationOptions" );
 	// Prefer the ACTIVE named animation's options (so the GUI timeline range
 	// and renderanimation-using-options follow the selected animation); fall
 	// back to the legacy global preset when nothing is declared.
@@ -20797,11 +20887,13 @@ bool Job::SetActiveAnimationByIndex( const unsigned int index )
 
 unsigned int Job::GetAnimationCount() const
 {
+	LiveReadProbe::Note( this, "GetAnimationCount" );
 	return pScene->GetAnimator()->GetAnimationCount();
 }
 
 bool Job::GetAnimationName( const unsigned int index, char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetAnimationName" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -20821,11 +20913,13 @@ bool Job::GetAnimationName( const unsigned int index, char* buf, const unsigned 
 
 unsigned int Job::GetActiveAnimationIndex() const
 {
+	LiveReadProbe::Note( this, "GetActiveAnimationIndex" );
 	return pScene->GetAnimator()->GetActiveAnimationIndex();
 }
 
 bool Job::GetActiveAnimationName( char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetActiveAnimationName" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -20861,6 +20955,7 @@ bool Job::SetActiveSceneVariant( const char* name )
 
 bool Job::GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetActiveSceneVariant" );
 	if( !buf || bufLen == 0 ) {
 		return false;
 	}
@@ -20876,6 +20971,7 @@ bool Job::GetActiveSceneVariant( char* buf, const unsigned int bufLen ) const
 // P5: the idx-th declared scene_variant name (sorted-map order) -- feeds the GUI accordion's variant list.
 bool Job::GetSceneVariantName( unsigned int idx, char* buf, const unsigned int bufLen ) const
 {
+	LiveReadProbe::Note( this, "GetSceneVariantName" );
 	if( !buf || bufLen == 0 || idx >= sceneVariantCameras.size() ) {
 		return false;
 	}
@@ -21166,6 +21262,7 @@ bool Job::RegisterAndActivateRasterizer( const std::string& name, IRasterizer* p
 
 const Job::RasterizerParams* Job::GetRasterizerParams( const std::string& name ) const
 {
+	LiveReadProbe::Note( this, "GetRasterizerParams" );
 	RasterizerRegistry::const_iterator it = rasterizerRegistry.find( name );
 	if( it == rasterizerRegistry.end() ) return 0;
 	return &it->second.params;

@@ -9032,6 +9032,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 					r.message = String( m.c_str() );
 				} else {
 					r.wouldNotDerive = true;
+					if( oc.wouldNotDerive ) r.deriveReason = String( diag );
 					r.message = String( "edit rejected (entity/param not found or the edit would not derive) -- head unchanged" );
 				}
 				break;
@@ -9040,6 +9041,7 @@ std::vector<SceneEditController::AgentCommitResult> SceneEditController::ApplyAg
 		if( ( oc.code == 2 || oc.code == 3 ) )
 		{
 			if( e.isInsert && oc.isRasterizer ) anyRasterizerLanded = true;
+			if( e.companion ) continue;   // doc 93 P4: named by the element it came with
 			if( !label.empty() ) label += ", ";
 			label += e.isInsert ? ( oc.name.empty() ? oc.keyword : oc.name )
 			                    : ( e.entityName + "." + e.role );
