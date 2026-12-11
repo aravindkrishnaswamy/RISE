@@ -194,7 +194,7 @@ public:
 	std::uint64_t ConfigureCount() const;
 	void ClearMemo();
 	//! For tests: other limits than kInProcessConfigureSeconds / kInProcessConfigureBytes.
-	void ForTest_SetInteractiveLimits(double seconds, std::uint64_t bytes);
+	void ForTest_SetInteractiveLimits(double seconds, std::uint64_t bytes, unsigned windowMilliseconds = 10000);
 private:
 	double limitSeconds_;
 	std::uint64_t limitBytes_;
@@ -209,11 +209,17 @@ private:
 	mutable std::mutex mutex_;
 	std::map<std::string, SolverDescription> memo_;   // by solver | parameters | identities
 	std::map<std::string, GroupMemo> groupMemo_;      // by spec | live members' own keys | cached members' manifests
-	struct Refusal { std::string error; std::chrono::steady_clock::time_point at; };
-	std::map<std::string, Refusal> refused_;          // Interactive calls: a refused Configure, for ten seconds
+	// What refused to configure (a simulation or a coupled run), for Interactive calls: not tried again for six
+	// windows, then twice as long each time, so that failures do not take every window's allowance and what
+	// waits for a turn gets one.  Another configuration is another key.
+	struct Refusal { std::string error; std::chrono::steady_clock::time_point until; unsigned times = 0; };
+	std::map<std::string, Refusal> refused_;
+	bool Refused(const std::string& key, std::string& error) const;
+	void Refuse(const std::string& key, const std::string& error);
 	std::uint64_t configures_ = 0;
 	std::chrono::steady_clock::time_point windowStart_{};   // bounded calls: estimated seconds spent since
 	double windowSeconds_ = 0;
+	std::chrono::milliseconds window_{10000};
 };
 
 //! The digest has both parts: it stands for the key.

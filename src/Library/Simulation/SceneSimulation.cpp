@@ -390,7 +390,7 @@ bool SceneSimulationGraph::MayConfigureNow(const std::vector<const SceneSimulati
 		return false;
 	}
 	const auto now = std::chrono::steady_clock::now();
-	if (now - windowStart_ > std::chrono::seconds(10)) { windowStart_ = now; windowSeconds_ = 0; }
+	if (now - windowStart_ > window_) { windowStart_ = now; windowSeconds_ = 0; }
 	if (windowSeconds_ > 0 && windowSeconds_ + seconds > limitSeconds_) {
 		why = std::string(notYet) + " (" + size + "): several simulations here are large, and they are worked out a few at a time; ask again in ten seconds";
 		return false;
@@ -437,10 +437,13 @@ bool SceneSimulationGraph::ConfigureGroup(const SceneSimulationSpec& spec, const
 		const auto it = groupMemo_.find(key);
 		if (it != groupMemo_.end() && (effort != SimulationEffort::Full || !it->second.deferred)) { out = it->second; return true; }
 	}
-	if (effort == SimulationEffort::Interactive && !MayConfigureNow(configured, error)) { notEvaluated = true; return false; }
+	if (effort == SimulationEffort::Interactive) {
+		if (Refused(key, error)) return false;
+		if (!MayConfigureNow(configured, error)) { notEvaluated = true; return false; }
+	}
 	const EvidenceDeferral deferral(effort != SimulationEffort::Full);
 	SimulationGroup group;
-	if (!BuildSceneGroup(spec, plans, group, error)) return false;
+	if (!BuildSceneGroup(spec, plans, group, error)) { Refuse(key, error); return false; }
 	GroupMemo result;
 	for (const auto& name : live)
 		if (const SolverDescription* d = group.Description(name)) result.members[name] = *d;
@@ -511,13 +514,7 @@ bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISce
 		if (schema->describeUnkeyed) schema->describeUnkeyed(candidate.effectiveParameters, candidate);   // M5c
 	} else {
 		if (effort == SimulationEffort::Interactive) {
-			{
-				// A panel asks several times a second: a refusal is not worked out again each time.
-				std::lock_guard<std::mutex> hold(mutex_);
-				const auto it = refused_.find(memoKey);
-				if (it != refused_.end() && std::chrono::steady_clock::now() - it->second.at < std::chrono::seconds(10))
-					return Fail(error, it->second.error);
-			}
+			if (Refused(memoKey, error)) return false;
 			SceneSimulationPlan self;
 			self.spec = &spec;
 			self.inputs = std::shared_ptr<const ISceneInputs>(std::shared_ptr<const ISceneInputs>(), &inputs);   // not owned
@@ -531,8 +528,7 @@ bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISce
 		auto solver = CreateSolver(spec.solverId, error);
 		if (!solver) return false;
 		if (!solver->Configure(parameters, inputs, candidate, error) || !PrepareCacheDescription(candidate, inputs, "", error)) {
-			std::lock_guard<std::mutex> hold(mutex_);
-			refused_[memoKey] = {error, std::chrono::steady_clock::now()};
+			Refuse(memoKey, error);
 			return false;
 		}
 		candidate.evidenceDeferred = deferral.Skipped();
@@ -546,11 +542,30 @@ bool SceneSimulationGraph::Configure(const SceneSimulationSpec& spec, const ISce
 
 SceneSimulationGraph::SceneSimulationGraph() : limitSeconds_(kInProcessConfigureSeconds), limitBytes_(kInProcessConfigureBytes) {}
 
-void SceneSimulationGraph::ForTest_SetInteractiveLimits(const double seconds, const std::uint64_t bytes)
+void SceneSimulationGraph::ForTest_SetInteractiveLimits(const double seconds, const std::uint64_t bytes, const unsigned windowMilliseconds)
 {
 	std::lock_guard<std::mutex> hold(mutex_);
 	limitSeconds_ = seconds;
 	limitBytes_ = bytes;
+	window_ = std::chrono::milliseconds(windowMilliseconds);
+}
+
+bool SceneSimulationGraph::Refused(const std::string& key, std::string& error) const
+{
+	std::lock_guard<std::mutex> hold(mutex_);
+	const auto it = refused_.find(key);
+	if (it == refused_.end() || std::chrono::steady_clock::now() >= it->second.until) return false;
+	error = it->second.error;
+	return true;
+}
+
+void SceneSimulationGraph::Refuse(const std::string& key, const std::string& error)
+{
+	std::lock_guard<std::mutex> hold(mutex_);
+	Refusal& r = refused_[key];
+	r.error = error;
+	r.until = std::chrono::steady_clock::now() + window_*(6u << std::min(r.times, 8u));
+	++r.times;
 }
 
 std::size_t SceneSimulationGraph::MemoSize() const

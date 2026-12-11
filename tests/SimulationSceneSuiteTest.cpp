@@ -464,6 +464,36 @@ void TestInteractiveLimits()
 		Check(graph.Plan(specs, provider, plans, error, SimulationEffort::Interactive) && plans[2].configured, "and what it worked out serves a status", plans[2].error);
 	}
 	{
+		// Three that fail to configure, then a valid one: failures are remembered, so it gets its turn.
+		SceneSimulationGraph graph;
+		std::vector<SceneSimulationSpec> specs(4);
+		for (std::size_t i = 0; i < specs.size(); ++i) {
+			specs[i].keyword = "cloth_simulation";
+			specs[i].name = "s" + std::to_string(i);
+			specs[i].solverId = "cloth.shell";
+			V::Members m{{"vertices_u", V::Unsigned(21)}, {"vertices_v", V::Unsigned(20)}, {"frames", V::Unsigned(3 + i)}};
+			if (i < 3) m.emplace_back("pins", V::ArrayValue({V::MapValue({{"select", V::String("nowhere")}})}));
+			specs[i].parameters = V::MapValue(m);
+			specs[i].cacheDir = "/nonexistent/rise-p5-" + specs[i].name;
+		}
+		const double one = FindSolverSchema("cloth.shell")->estimateSetup(specs[0].parameters, 0).configureSeconds;
+		graph.ForTest_SetInteractiveLimits(2.5*one, std::uint64_t(1) << 30, /*windowMilliseconds=*/100);
+		NoInputs provider;
+		std::string error;
+		std::vector<SceneSimulationStatus> rows;
+		bool settled = false;
+		int polls = 0;
+		for (; polls < 100 && !settled; ++polls) {   // ten seconds, a hundred windows
+			if (!graph.Describe(specs, provider, rows, error, SimulationEffort::Interactive) || rows.size() != 4) break;
+			settled = std::none_of(rows.begin(), rows.end(), [](const auto& r) { return r.pending; });
+			std::this_thread::sleep_for(std::chrono::milliseconds(105));
+		}
+		Check(settled && !rows[3].expectedKey.empty(), "MONEY: a valid simulation behind three that fail is worked out, and no row waits for ever",
+			std::to_string(polls) + " polls: " + (rows.size() == 4 ? rows[3].error : error));
+		Check(rows.size() == 4 && rows[0].state == SceneSimulationState::Failed && rows[2].state == SceneSimulationState::Failed && !rows[2].error.empty(),
+			"and the failures say what is wrong", rows.size() == 4 ? rows[2].error : error);
+	}
+	{
 		Scene scene;
 		Check(Load("scenes/Tests/Simulation/rigid_cloth_trampoline.RISEscene", scene), "the trampoline scene loads (run from the repository's root)");
 		Job* job = scene.job ? dynamic_cast<Job*>(scene.job) : nullptr;
