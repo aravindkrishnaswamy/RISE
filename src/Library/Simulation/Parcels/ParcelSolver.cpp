@@ -42,7 +42,8 @@ struct Reader {
  bool Done()const{return valid && offset==bytes.size();}
 };
 struct Config {
- V effective;std::string key;
+ V effective;std::string key,emitterName;
+ MeshFrame emitterMesh;std::vector<double> emitterArea;
  SubstanceRecord substance;GridDomain grid;MediumSample ambient;
  Vec3 position{},velocity{};
  std::uint64_t frames=121,count=1,substeps=8;
@@ -59,7 +60,7 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  if(substance && substance->GetType()!=V::Text)return Fail(error,"parcel substance must be text");
  if(!FindSubstance(substance?substance->GetText():"water",c.substance,error))return false;
  std::set<std::string> keys;
- for(const auto& entry:authored.GetMap())if(!keys.insert(entry.first).second || !FindSchemaParameter(*schema,entry.first))return Fail(error,"unknown or duplicate parcel parameter: "+entry.first);
+ for(const auto& entry:authored.GetMap())if(!keys.insert(entry.first).second || (!FindSchemaParameter(*schema,entry.first) && entry.first!="emitter_input"))return Fail(error,"unknown or duplicate parcel parameter: "+entry.first);
  V::Members all,effective;
  for(const auto& p:schema->parameters) {
   V v;const V* a=authored.Find(p.name);
@@ -78,6 +79,10 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
    if(v.GetType()!=V::Text || std::find(p.values.begin(),p.values.end(),v.GetText())==p.values.end())return Fail(error,"invalid parcel enum: "+p.name);canonical=v;
   }
   all.emplace_back(p.name,canonical);if(p.keyed)effective.emplace_back(p.name,canonical);
+ }
+ if(const auto* emitter=authored.Find("emitter_input")) {
+  if(emitter->GetType()!=V::Text || emitter->GetText().empty())return Fail(error,"emitter_input must name a scene object");
+  c.emitterName=emitter->GetText();effective.emplace_back("emitter_input",*emitter);
  }
  const V values=V::MapValue(all);
  auto real=[&](const char* name){return values.Find(name)->GetFloat();};
@@ -136,9 +141,29 @@ private:
  Config c_;State s_;bool configured_=false,started_=false;std::uint64_t revision_=0;std::atomic<bool> stop_{false};
 };
 
-bool ParcelSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescription& description,std::string& error) {
+bool ParcelSolver::Configure(const V& parameters,const ISceneInputs& inputs,SolverDescription& description,std::string& error) {
  configured_=started_=false;++revision_;stop_.store(false);s_=State{};
  Config candidate;if(!ConfigureValues(parameters,candidate,error))return false;
+ if(!candidate.emitterName.empty()) {
+  std::string hash,codec;std::shared_ptr<const Bytes> bytes;
+  if(!inputs.Identity(candidate.emitterName,hash,error) || !inputs.Sample(candidate.emitterName,0,bytes,codec,error))return false;
+  if(!bytes || (codec!="mesh.v1" && codec!="mesh.v2"))return Fail(error,"parcel emitter requires a mesh input");
+  auto resolver=[&inputs](const std::string& digest,std::size_t budget,std::shared_ptr<const Bytes>& payload,std::string& detail){return inputs.ResolveStatic(digest,budget,payload,detail);};
+  if(!DecodeMesh(*bytes,Budget,resolver,candidate.emitterMesh,error))return false;
+  const auto& mesh=candidate.emitterMesh;
+  if(mesh.positionUnits!="m" || (!mesh.velocities.empty() && mesh.velocityUnits!="m/s"))return Fail(error,"parcel emitter mesh must use metres and metres per second");
+  double total=0;
+  for(std::size_t i=0;i<mesh.indices.size();i+=3) {
+   Vec3 a{},b{};
+   for(unsigned axis=0;axis<3;++axis){const double origin=FromF32(mesh.positions[3*mesh.indices[i]+axis]);a[axis]=FromF32(mesh.positions[3*mesh.indices[i+1]+axis])-origin;b[axis]=FromF32(mesh.positions[3*mesh.indices[i+2]+axis])-origin;}
+   const Vec3 cross{{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}};
+   const double area=0.5*std::hypot(cross[0],cross[1],cross[2]);
+   if(!std::isfinite(area))return Fail(error,"parcel emitter triangle area is not finite");
+   total+=area;candidate.emitterArea.push_back(total);
+  }
+  if(!(total>0) || !std::isfinite(total))return Fail(error,"parcel emitter must have finite nonzero surface area");
+  if(!MakeCacheKey(ParcelSolverId,"1",candidate.effective,{{candidate.emitterName,hash}},candidate.key,error))return false;
+ }
  SolverDescription d;d.solverId=ParcelSolverId;d.version="1";d.effectiveParameters=candidate.effective;
  d.cache.count=candidate.frames;d.cache.interval=candidate.interval;
  d.cache.outputs={{"continuum_sources","grid.v1",{}},{"parcels","points.v1",{{"position","m","f32x3"},{"radius","m","f32"},{"velocity","m/s","f32x3"}}}};
@@ -147,6 +172,7 @@ bool ParcelSolver::Configure(const V& parameters,const ISceneInputs&,SolverDescr
   source.doseTransfers.push_back({mass,std::string("momentum_rate_")+"xyz"[a],0,0,candidate.ambient.gravity[a]});
  for(const auto& channel:source.channels)d.cache.outputs[0].channels.push_back({channel.name,channel.units,channel.components==3?"f32x3":"f32"});
  d.ports={MediumStatePort(),source};
+ if(!candidate.emitterName.empty())d.inputs={candidate.emitterName};
  auto& cap=d.capabilities;cap.backends={{"cpu",BackendStatus::Experimental,true,"Deterministic Phase 1 parcel solver"}};cap.backend="cpu";
  cap.deterministic=cap.resumable=cap.externalMacroStep=cap.rollback=cap.threadCountInvariant=true;
  cap.interactive=candidate.count<=10000 && candidate.Cells()<=4096;cap.modes={"bake"};cap.earnableFidelity={"preview"};
@@ -163,7 +189,23 @@ bool ParcelSolver::Start(std::string& error) {
  Parcel p;p.position=c_.position;p.velocity=c_.velocity;p.multiplicity=c_.multiplicity;
  p.mass=(4.0/3)*Pi*c_.substance.density*c_.radius*c_.radius*c_.radius;
  p.specificEnthalpy=c_.substance.CondensedEnthalpy(c_.temperature,c_.liquidFraction);
- for(std::uint64_t i=0;i<c_.count;++i)if(!candidate.parcels.Append(p,error))return false;
+ for(std::uint64_t i=0;i<c_.count;++i) {
+  Parcel initial=p;
+  if(!c_.emitterArea.empty()) {
+   // Counter-based draws make placement independent of thread scheduling and replay.
+   auto unit=[](std::uint64_t counter){counter+=0x9e3779b97f4a7c15ULL;counter=(counter^(counter>>30))*0xbf58476d1ce4e5b9ULL;counter=(counter^(counter>>27))*0x94d049bb133111ebULL;counter^=counter>>31;return static_cast<double>(counter>>11)*0x1p-53;};
+   const double draw=unit(3*i)*c_.emitterArea.back();
+   const auto found=std::upper_bound(c_.emitterArea.begin(),c_.emitterArea.end(),draw);
+   const std::size_t triangle=std::min<std::size_t>(static_cast<std::size_t>(found-c_.emitterArea.begin()),c_.emitterArea.size()-1);
+   const double u=std::sqrt(unit(3*i+1)),v=unit(3*i+2);const std::array<double,3> weight{{1-u,u*(1-v),u*v}};
+   for(unsigned axis=0;axis<3;++axis)for(unsigned vertex=0;vertex<3;++vertex) {
+    const auto index=3*c_.emitterMesh.indices[3*triangle+vertex]+axis;
+    initial.position[axis]+=weight[vertex]*FromF32(c_.emitterMesh.positions[index]);
+    if(!c_.emitterMesh.velocities.empty())initial.velocity[axis]+=weight[vertex]*FromF32(c_.emitterMesh.velocities[index]);
+   }
+  }
+  if(!candidate.parcels.Append(initial,error))return false;
+ }
  s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,error))return false;
  started_=true;return true;
 }
@@ -388,7 +430,13 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex)))return Fail(error,"inconsistent parcel checkpoint time state");
  if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) ||
  candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
- GridFrame grid;if(!DecodeGrid(sources->GetBytes(),Budget,grid,error) || grid.channels.size()!=9)return Fail(error,"invalid parcel checkpoint source frame");
+ GridFrame grid;const auto sourceSchema=ContinuumSourcesPort();
+ if(!DecodeGrid(sources->GetBytes(),Budget,grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");
+ const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
+ for(std::size_t i=0;i<grid.channels.size();++i) {
+  const auto& ch=grid.channels[i];const auto& expected=sourceSchema.channels[i];
+  if(ch.name!=expected.name || ch.units!=expected.units || ch.components!=expected.components || ch.origin!=std::array<std::int32_t,3>{} || ch.dimensions!=c_.grid.dimensions || ch.indexToWorld!=transform)return Fail(error,"parcel checkpoint source schema differs");
+ }
  candidate.lastSources=sources->GetBytes();s_=std::move(candidate);started_=true;return true;
 }
 bool ParcelSolver::SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error) {

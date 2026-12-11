@@ -5,7 +5,7 @@ namespace RISE { namespace Simulation {
 namespace {
 ParameterSchema BuildSchema() {
  ParameterSchema s;s.solverId=ParcelSolverId;
- s.summary="CPU dispersed parcels with per-droplet thermodynamics, deterministic continuum-source deposition and replayable points. Initial parcels share the authored position and velocity. Scene surface emission and collision deposition are not supported.";
+ s.summary="CPU dispersed parcels with per-droplet thermodynamics, deterministic continuum-source deposition and replayable points. Initial parcels use the authored position or an optional scene mesh emitter sampled at time zero. Continuous emission and collision deposition are not supported.";
  auto add=[&](const char* name,SchemaType type,const char* def,const char* units,const char* doc,double lo,double hi)->SchemaParameter& {
   s.parameters.emplace_back();auto& p=s.parameters.back();p.name=name;p.type=type;p.defaultText=def;p.units=units;p.doc=doc;
   if(type==SchemaType::Real || type==SchemaType::Count){p.hasRange=true;p.minimum=lo;p.maximum=hi;}return p;
@@ -42,6 +42,12 @@ ParameterSchema BuildSchema() {
  add("radiation_G",SchemaType::Real,"0","W/m2","Incident radiative irradiance",0,1e12);
  add("pressure",SchemaType::Real,"101325","Pa","Ambient pressure; currently the substance record reference pressure",1,1e9);
  add("head_floor",SchemaType::Real,"300","K","Macro-step thermal headroom floor",200,5000);
+ s.chunkFields.push_back({"emitter",SchemaChunkField::Kind::ObjectReference,false,"",{},"Scene mesh surface for initial parcel placement; sampled at time zero, with deterministic area-weighted points. No continuous emission."});
+ s.translate=[](const SchemaFieldValues& fields,SchemaTranslation& out,std::string& error) {
+  const auto found=fields.find("emitter");if(found==fields.end() || found->second.empty())return true;
+  if(found->second.size()!=1 || found->second[0].empty()){error="emitter requires one scene object";return false;}
+  out.parameters.emplace_back("emitter_input",RISECBOR64::Value::String(found->second[0]));out.sceneInputs.push_back(found->second[0]);return true;
+ };
  s.outputs={{"parcels","points.v1","Stable IDs, centers, velocities, effective radii, temperature, mass and multiplicity"},
  {"continuum_sources","grid.v1","Nine signed source-rate and optical-state channels"}};
  return s;

@@ -3,6 +3,13 @@
 #include "../src/Library/Simulation/Parcels/ParcelParameterSchema.h"
 #include "../src/Library/Simulation/SimulationPoints.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
+#include "../src/Library/Simulation/Parcels/ParcelPorts.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"
+#include "../src/Library/Simulation/SimulationHost.h"
+#include "../src/Library/Interfaces/IJobPriv.h"
+#include "../src/Library/Cst/Cst.h"
+#include <algorithm>
+namespace RISE { bool RISE_CreateJobPriv(IJobPriv**); }
 #include <cmath>
 #include <cstring>
 #include <iostream>
@@ -19,6 +26,21 @@ V Params(unsigned workers=1,const char* substance="water") {
  {"parcel_count",V::Unsigned(3)},{"radius",V::Float(1e-4)},{"multiplicity",V::Float(8)},
  {"temperature",V::Float(300)}});
 }
+V Changed(const V& base,const std::string& key,const V& replacement) {
+ auto entries=base.GetMap();entries.erase(std::remove_if(entries.begin(),entries.end(),[&](const auto& e){return e.first==key;}),entries.end());entries.emplace_back(key,replacement);return V::MapValue(entries);
+}
+std::uint32_t Bits(double x){float f=static_cast<float>(x);std::uint32_t w=0;std::memcpy(&w,&f,4);return w;}
+struct MeshInput:ISceneInputs {
+ std::shared_ptr<Bytes> payload;
+ std::string identity=std::string(64,'a');
+ MeshInput() {
+  MeshFrame mesh;mesh.positions={Bits(0),Bits(0),Bits(1),Bits(2),Bits(0),Bits(1),Bits(0),Bits(2),Bits(1)};mesh.indices={0,1,2};
+  payload=std::make_shared<Bytes>();std::string error;EncodeMesh(mesh,std::size_t(1)<<20,*payload,error);
+ }
+ bool Identity(const std::string& name,std::string& hash,std::string& error)const override {if(name!="emitter"){error="no input";return false;}hash=identity;return true;}
+ bool Sample(const std::string& name,double,std::shared_ptr<const Bytes>& out,std::string& codec,std::string& error)const override {if(name!="emitter"){error="no input";return false;}out=payload;codec="mesh.v1";return true;}
+};
+struct StopInside:IProgress {unsigned calls=0;bool Report(double,double,const std::string&)override{return ++calls<3;}};
 struct Sink: IFrameSink {
  std::map<std::pair<std::int64_t,std::string>,Bytes> frames;
  bool Publish(std::int64_t i,const std::string& output,double,std::shared_ptr<const Bytes> p,const Bytes&,std::string& error) override {
@@ -26,9 +48,23 @@ struct Sink: IFrameSink {
   if(it!=frames.end() && it->second!=*p){error="different replay";return false;}frames[key]=*p;return true;
  }
 };
+struct MediumExchange:IPortExchange {
+ std::shared_ptr<Bytes> payload=std::make_shared<Bytes>();unsigned accepted=0;
+ MediumExchange(double temperature=450,double vapor=0) {
+  GridFrame f;
+  for(const auto& pc:Parcels::MediumStatePort().channels){GridChannel ch;ch.name=pc.name;ch.units=pc.units;ch.components=pc.components;ch.dimensions={{1,1,1}};
+   double value=0;if(ch.name=="T")value=temperature;else if(ch.name=="W_g")value=28.97;else if(ch.name=="Y_H2O")value=vapor;
+   else if(ch.name=="k_g")value=.02624;else if(ch.name=="mu_g")value=1.846e-5;else if(ch.name=="rho_g")value=1.1766;
+   ch.background[0]=Bits(value);f.channels.push_back(ch);
+  }
+  std::string error;EncodeGrid(f,std::size_t(1)<<20,*payload,error);
+ }
+ bool Offer(const std::string&,double,std::shared_ptr<const Bytes>,std::string&)override{return true;}
+ PortStatus Accept(const std::string&,double,std::shared_ptr<const Bytes>& value,std::string&)override{++accepted;value=payload;return PortStatus::Ready;}
+};
 struct Offers: IPortExchange {
- std::map<std::string,Bytes> values;
- bool Offer(const std::string& name,double,std::shared_ptr<const Bytes> value,std::string&) override {values[name]=*value;return true;}
+ std::map<std::string,Bytes> values; double lastTime=-1;
+ bool Offer(const std::string& name,double time,std::shared_ptr<const Bytes> value,std::string&) override {lastTime=time;values[name]=*value;return true;}
  PortStatus Accept(const std::string&,double,std::shared_ptr<const Bytes>&,std::string&) override {return PortStatus::Unbound;}
 };
 double F32(std::uint32_t bits){float f=0;std::memcpy(&f,&bits,4);return f;}
@@ -92,5 +128,91 @@ int main(){
  Check(stopped->Advance({},stopSink,nullptr,nullptr,result,error) && result.status==AdvanceResult::Status::Stopped,"sticky RequestStop is consumed at a safe point");
  Check(Finish(*stopped,stopSink,error) && stopSink.frames==beforeRollback.frames,"stop then resume repeats uninterrupted frames");
  auto wrong=New(Params(1,"ice"),rd,error);Check(wrong && !wrong->Restore(checkpoint,error),"cross-substance checkpoint is refused");
+
+ // Exact source timing around the group's dyadic clock, including an output boundary within a macro.
+ auto thirty=New(Changed(Params(),"frame_rate",V::Float(30)),rd,error);Sink thirtySink;Offers thirtyOffers;
+ bool thirtyOK=thirty && thirty->Start(error);
+ if(thirtyOK)for(unsigned i=1;i<=2;++i){AdvanceRequest q;q.mode=AdvanceRequest::Mode::MacroStep;q.macroEnd=std::round((double(i)/30)*4194304)/4194304;
+  thirtyOK=thirty->Advance(q,thirtySink,&thirtyOffers,nullptr,result,error) && thirtyOffers.lastTime==q.macroEnd;if(!thirtyOK)break;}
+ Check(thirtyOK,"30fps quantized macro endpoints publish sources at actual macro end: "+error);
+ auto mid=New(Changed(Params(),"ambient_temperature",V::Float(450)),rd,error);Sink midSink;StopInside inside;
+ AdvanceRequest macro;macro.mode=AdvanceRequest::Mode::MacroStep;macro.macroEnd=0.0625;
+ bool midOK=mid && mid->Start(error) && mid->Advance(macro,midSink,nullptr,&inside,result,error) && result.status==AdvanceResult::Status::Stopped && mid->Position().time>0 && mid->Position().time<macro.macroEnd;
+ Check(midOK,"progress stop lands inside a held macro interval: "+error);
+ if(midOK){MemoryCheckpointSink checkpointStream;midOK=mid->CheckpointTo(checkpointStream,error);auto resumed=New(Changed(Params(),"ambient_temperature",V::Float(450)),rd,error);MemoryCheckpointSource checkpointSource(checkpointStream.bytes);
+  midOK=midOK && resumed && resumed->RestoreFrom(checkpointSource,error);Sink midA,midB;
+  midOK=midOK && mid->Advance(macro,midA,nullptr,nullptr,result,error) && resumed->Advance(macro,midB,nullptr,nullptr,result,error) && midA.frames==midB.frames;
+  Check(midOK,"mid-macro streamed restore preserves held shadow and integrated dose bits: "+error);}
+ // A malformed time record is rejected before exposing started state.
+ V corrupted;Bytes badState;RISECBOR64::DecodeCanonical(checkpoint,corrupted);RISECBOR64::Encode(Changed(corrupted,"time",V::Float(-1)),badState);
+ auto malformed=New(Params(),rd,error);Check(malformed && !malformed->Restore(badState,error) && !malformed->Advance({},sink,nullptr,nullptr,result,error),"malformed checkpoint time leaves solver unstarted");
+ MeshInput input;SolverDescription emittedDesc;auto emitted=CreateSolver(ParcelSolverId,error);
+ const V emittedParams=Changed(Params(),"emitter_input",V::String("emitter"));
+ bool emitterOK=emitted && emitted->Configure(emittedParams,input,emittedDesc,error) && emitted->Start(error);Sink emittedSink;
+ if(emitterOK)emitterOK=emitted->Advance({},emittedSink,nullptr,nullptr,result,error);
+ Check(emitterOK,"scene mesh emitter configures and publishes initial surface samples: "+error);
+ if(emitterOK){PointsFrame f;emitterOK=DecodePoints(emittedSink.frames[{0,"parcels"}],std::size_t(64)<<20,f,error);
+  for(std::size_t i=0;emitterOK && i<f.Count();++i){const double x=F32(f.positions[3*i]),y=F32(f.positions[3*i+1]),z=F32(f.positions[3*i+2]);emitterOK=x>=0 && y>=0 && x+y<=2.000001 && z==1;}
+  Check(emitterOK && emittedDesc.inputs==std::vector<std::string>{"emitter"},"emitter samples lie on the declared triangle and input is keyed");
+  Bytes emittedState;emitted->Checkpoint(emittedState,error);input.identity=std::string(64,'b');auto changedInput=CreateSolver(ParcelSolverId,error);
+  Check(changedInput && changedInput->Configure(emittedParams,input,rd,error) && !changedInput->Restore(emittedState,error),"checkpoint refuses changed emitter identity");}
+ // Scene route exercises the actual registered parser and schema, without baking.
+ IJobPriv* job=nullptr;bool parsed=RegisterBuiltinSolvers(error) && RISE_CreateJobPriv(&job) && job;
+ if(parsed){auto doc=Cst::ParseToCst("RISE ASCII SCENE 7\ndispersed_parcels_simulation\n{\n name spray\n substance water\n frames 2\n parcel_count 1\n}\n");std::vector<std::string> diagnostics;
+  parsed=Cst::DeriveToJob(doc,*job,&diagnostics)==1 && diagnostics.empty();job->release();}
+ Check(parsed,"dispersed_parcels_simulation parses through the registered schema");
+
+ // Publication conservation oracle: recover total condensed mass/enthalpy from points,
+ // integrate the independently decoded source rates over the 1 m^3 cell.
+ const V hotParams=Changed(Params(),"ambient_temperature",V::Float(450));auto hot=New(hotParams,rd,error);Sink hotSink;
+ bool conservation=hot && hot->Start(error) && Finish(*hot,hotSink,error);double gasMass=0,gasEnergy=0,radiation=0;
+ double initialMass=0,finalMass=0,initialEnergy=0,finalEnergy=0;
+ if(conservation)for(unsigned frame=0;frame<4;++frame) {
+  PointsFrame f;GridFrame sourcesFrame;conservation=DecodePoints(hotSink.frames[{frame,"parcels"}],std::size_t(64)<<20,f,error) && DecodeGrid(hotSink.frames[{frame,"continuum_sources"}],std::size_t(64)<<20,sourcesFrame,error);
+  if(!conservation)break;
+  const PointAttribute *m=nullptr,*n=nullptr,*t=nullptr;
+  for(const auto& attr:f.attributes){if(attr.name=="mass")m=&attr;if(attr.name=="multiplicity")n=&attr;if(attr.name=="temperature")t=&attr;}
+  if(!m || !n || !t){conservation=false;break;}
+  double totalM=0,totalH=0;
+  for(std::size_t i=0;i<f.Count();++i){const double mi=F32(m->values[i])*F32(n->values[i]);totalM+=mi;totalH+=mi*(-2438000+4180*(F32(t->values[i])-300));}
+  if(frame==0){initialMass=totalM;initialEnergy=totalH;}if(frame==3){finalMass=totalM;finalEnergy=totalH;}
+  if(frame>0)for(const auto& c:sourcesFrame.channels){const double value=c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]);
+   if(c.name=="mass_rate_h2o")gasMass+=value/32;
+   if(c.name=="enthalpy_rate")gasEnergy+=value/32;
+   if(c.name=="spray_rad_net_rate")radiation+=value/32;
+   if(c.name=="spray_kappa_abs" || c.name=="spray_rad_emit")conservation=conservation && value>=0;
+  }
+ }
+ Check(conservation && gasMass>0 && std::fabs(finalMass+gasMass-initialMass)<=1e-6*initialMass,"published water mass plus integrated vapor sources conserves inventory");
+ Check(conservation && std::fabs(finalEnergy-initialEnergy+gasEnergy-radiation)<=2e-6*std::fabs(initialEnergy),"published enthalpy plus gas/radiation source integrals closes First Law");
+ Check(PrepareCacheDescription(rd,EmptySceneInputs(),"",error),"host accepts the parcel cache description and port metadata: "+error);
+ // Inert solid effective radii preserve radiative cross-section (sqrt N), unlike liquid volume radii.
+ auto ember=New(Changed(Params(1,"char_ember"),"temperature",V::Float(800)),rd,error);Sink emberSink;
+ bool emberOK=ember && ember->Start(error) && ember->Advance({},emberSink,nullptr,nullptr,result,error);PointsFrame emberPoints;
+ emberOK=emberOK && DecodePoints(emberSink.frames[{0,"parcels"}],std::size_t(64)<<20,emberPoints,error);
+ Check(emberOK && emberPoints.radii.size()==3 && std::fabs(F32(emberPoints.radii[0])-std::sqrt(8.0)*1e-4)<2e-11,"char radius is sqrt multiplicity times physical radius");
+ // Hot physics exercises the deterministic reduction, rather than only zero-dose states.
+ auto hotThreaded=New(Changed(hotParams,"workers",V::Unsigned(4)),rd,error);Sink hotThreadedSink;
+ Check(hotThreaded && hotThreaded->Start(error) && Finish(*hotThreaded,hotThreadedSink,error) && hotThreadedSink.frames==hotSink.frames,"hot evaporating one versus four workers is bit-identical: "+error);
+ bool ratesOK=true;
+ for(double rate:{24.,30.,60.,100.}) {
+  const V timing=Changed(Changed(Changed(hotParams,"frame_rate",V::Float(rate)),"substeps",V::Unsigned(7)),"frames",V::Unsigned(6));
+  auto timed=New(timing,rd,error);Sink timedSink;ratesOK=ratesOK && timed && timed->Start(error) && Finish(*timed,timedSink,error);
+ }
+ Check(ratesOK,"non-dyadic output intervals complete exact held macro steps: "+error);
+ MediumExchange medium;auto coupled=New(Params(),rd,error);Sink coupledSink;StopInside couplingStop;
+ bool coupledOK=coupled && coupled->Start(error) && coupled->Advance(macro,coupledSink,&medium,&couplingStop,result,error) && result.status==AdvanceResult::Status::Stopped;
+ if(coupledOK)coupledOK=coupled->Advance(macro,coupledSink,&medium,nullptr,result,error) && medium.accepted==1;
+ Check(coupledOK,"coupled medium is sampled only once through a stopped/resumed macro interval: "+error);
+ for(double badVapor:{-0.01,1.01}) {
+  MediumExchange invalid(450,badVapor);auto refuse=New(Params(),rd,error);Sink rejectSink;
+  Check(refuse && refuse->Start(error) && !refuse->Advance(macro,rejectSink,&invalid,nullptr,result,error),"nonphysical coupled vapor fraction is refused");
+ }
+ // A valid grid with the wrong nine-channel schema must never be replayed as sources.
+ GridFrame wrongSchema;DecodeGrid(offers.values["continuum_sources"],std::size_t(64)<<20,wrongSchema,error);wrongSchema.channels[0].units="K";
+ Bytes wrongSources;EncodeGrid(wrongSchema,std::size_t(64)<<20,wrongSources,error);
+ RISECBOR64::Encode(Changed(corrupted,"last_sources",V::BytesValue(wrongSources)),badState);
+ auto wrongSourceRestore=New(Params(),rd,error);
+ Check(wrongSourceRestore && !wrongSourceRestore->Restore(badState,error),"checkpoint refuses source channels with incompatible units");
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
