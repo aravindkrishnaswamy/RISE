@@ -1875,6 +1875,7 @@
 		8D49D549CFC1598F2BE3272F /* ParcelKernel.h in Headers */ = {isa = PBXBuildFile; fileRef = 46D7F4C119DE7541E0E37FE2 /* ParcelKernel.h */; };
 		1B9A48B611BE7ADA79DB4F8F /* ParcelState.h in Headers */ = {isa = PBXBuildFile; fileRef = F8BEC5B536CCA5E8A51C405A /* ParcelState.h */; };
 		5E1194DC0ADE3339448FA848 /* SubstanceRecord.h in Headers */ = {isa = PBXBuildFile; fileRef = 34FC0D471F093FCD78AB5148 /* SubstanceRecord.h */; };
+		389FEBF80FF880CAE8B65F23 /* ExactContentHashMemo.h in Headers */ = {isa = PBXBuildFile; fileRef = 976EA382EDF761E75775C67F /* ExactContentHashMemo.h */; };
 		13E99112CC31280D6899AF94 /* BuiltinSolvers.h in Headers */ = {isa = PBXBuildFile; fileRef = 8B97ACC97187C257354D2C36 /* BuiltinSolvers.h */; };
 		687420977F475B3D47096C70 /* SceneSimulationWorker.h in Headers */ = {isa = PBXBuildFile; fileRef = 64BC895F923FF647F39E1BD1 /* SceneSimulationWorker.h */; };
 		E4A5A63448390BAEB6C4C765 /* SimulationBakeManager.h in Headers */ = {isa = PBXBuildFile; fileRef = F8A849107808C8467BC680A7 /* SimulationBakeManager.h */; };
@@ -3934,6 +3935,7 @@
 		46D7F4C119DE7541E0E37FE2 /* ParcelKernel.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "Parcels/ParcelKernel.h"; sourceTree = "<group>"; };
 		F8BEC5B536CCA5E8A51C405A /* ParcelState.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "Parcels/ParcelState.h"; sourceTree = "<group>"; };
 		34FC0D471F093FCD78AB5148 /* SubstanceRecord.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "Parcels/SubstanceRecord.h"; sourceTree = "<group>"; };
+		976EA382EDF761E75775C67F /* ExactContentHashMemo.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Utilities/ExactContentHashMemo.h"; sourceTree = "<group>"; };
 		1286D33CD6909D4585E48B7F /* BuiltinSolvers.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = BuiltinSolvers.cpp; sourceTree = "<group>"; };
 		81DA346FD8DB9F547489E960 /* SceneSimulationWorker.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = SceneSimulationWorker.cpp; sourceTree = "<group>"; };
 		0B18A20D0C3EAE3685B0A8FB /* SimulationBakeManager.cpp */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.cpp.cpp; path = SimulationBakeManager.cpp; sourceTree = "<group>"; };
@@ -5747,6 +5749,7 @@
 				46D7F4C119DE7541E0E37FE2 /* ParcelKernel.h */,
 				F8BEC5B536CCA5E8A51C405A /* ParcelState.h */,
 				34FC0D471F093FCD78AB5148 /* SubstanceRecord.h */,
+				976EA382EDF761E75775C67F /* ExactContentHashMemo.h */,
 				1286D33CD6909D4585E48B7F /* BuiltinSolvers.cpp */,
 				81DA346FD8DB9F547489E960 /* SceneSimulationWorker.cpp */,
 				0B18A20D0C3EAE3685B0A8FB /* SimulationBakeManager.cpp */,
@@ -7048,6 +7051,7 @@
 				8D49D549CFC1598F2BE3272F /* ParcelKernel.h in Headers */,
 				1B9A48B611BE7ADA79DB4F8F /* ParcelState.h in Headers */,
 				5E1194DC0ADE3339448FA848 /* SubstanceRecord.h in Headers */,
+				389FEBF80FF880CAE8B65F23 /* ExactContentHashMemo.h in Headers */,
 				13E99112CC31280D6899AF94 /* BuiltinSolvers.h in Headers */,
 				687420977F475B3D47096C70 /* SceneSimulationWorker.h in Headers */,
 				E4A5A63448390BAEB6C4C765 /* SimulationBakeManager.h in Headers */,

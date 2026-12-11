@@ -1474,6 +1474,7 @@
     <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelKernel.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\ParcelState.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\SubstanceRecord.h" />
+    <ClInclude Include="..\..\..\src\Library\Utilities\ExactContentHashMemo.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedProjection.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedBurnerSolver.h" />

@@ -112,6 +112,12 @@ namespace RISE
 	const std::string& ProductionBurnerPolicyId();
 	//! The run's identity-bearing case options (FireRunConfig.h), applied to the
 	//! authored production case; false: a malformed or contradictory setting.
+	//! Shared case derivation for driver and metadata planning.
+	bool BuildProductionCase(const FireRunConfig& config, const FireSimulationMethaneRecord& fuel,
+		double poolDiameterM, double heatReleaseRateKW, double durationS, double resolutionTier,
+		double framesPerS, bool lateralDouble, bool topDouble, bool prescribedBurner,
+		FireCase::AuthoredV1& authored, FireCase::RecordV1& record, std::string& error);
+
 	bool ApplyFloorEmissivityOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplyPilotDurationOption(const FireRunConfig& config,FireCase::AuthoredV1& authored);
 	bool ApplySootClosureOptions(const FireRunConfig& config,FireCase::AuthoredV1& authored);

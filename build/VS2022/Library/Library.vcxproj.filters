@@ -1947,6 +1947,9 @@
     <ClInclude Include="..\..\..\src\Library\Simulation\Parcels\SubstanceRecord.h">
       <Filter>Simulation</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Utilities\ExactContentHashMemo.h">
+      <Filter>Utilities</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\PremixedChemistry.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
