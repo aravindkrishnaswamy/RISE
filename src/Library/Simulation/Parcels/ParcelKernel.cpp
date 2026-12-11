@@ -56,6 +56,7 @@ double TargetHeat(const SubstanceRecord& s,const Parcel& p,double mass,double en
  return mass*enthalpy-p.mass*p.specificEnthalpy+(p.mass-mass)*s.VaporEnthalpy(t);
 }
 void FinishHeat(const HeatModel& heat,double temperature,double target,bool cap,ParcelStep& out) {
+ out.temperature=temperature;
  out.aliveTime=heat.alive;out.meanRadius=heat.meanRadius;out.meanRadiusSquared=heat.meanRadiusSquared;
  const auto partition=cap?ApportionCappedHeat(heat.Convection(temperature),heat.Radiation(temperature),target):
   HeatPartition{heat.Convection(temperature),heat.Radiation(temperature),1};
