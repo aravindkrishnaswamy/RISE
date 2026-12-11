@@ -72,7 +72,11 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  const auto residual=[&](double t){
   // Liquid differences use Cp*dT directly, avoiding latent-anchor cancellation.
   const double storage=s.charMassKGPerM2*(m.charcoal.CondensedEnthalpy(t)-initialCharH)+(s.waterMassKGPerM2*m.water.liquidCp+s.fuelMassKGPerM2*m.fuel.liquidCp)*(t-s.temperatureK);
-  const double net=radiation(t)-wall(t)+f.depositionEnthalpyWPerM2-f.waterDepositionKGPerM2S*m.water.LiquidEnthalpy(t)-f.fuelDepositionKGPerM2S*m.fuel.LiquidEnthalpy(t)-waterRate*m.water.LatentHeat(t)-fuelRate*(m.fuel.LatentHeat(t)+f.pyrolysisExcessJPerKG);
+  // Sum the liquid burden before subtracting it from the combined incoming
+  // flux, so isothermal mixed deposition cancels exactly at a thermal bound.
+  const double depositionBurden=f.waterDepositionKGPerM2S*m.water.LiquidEnthalpy(t)+f.fuelDepositionKGPerM2S*m.fuel.LiquidEnthalpy(t);
+  const double depositionNet=f.depositionEnthalpyWPerM2-depositionBurden;
+  const double net=radiation(t)-wall(t)+depositionNet-waterRate*m.water.LatentHeat(t)-fuelRate*(m.fuel.LatentHeat(t)+f.pyrolysisExcessJPerKG);
   return storage-dt*net;
  };
  double lowValue=residual(lo),highValue=residual(hi);

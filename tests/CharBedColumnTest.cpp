@@ -125,7 +125,7 @@ void BedCells(){
  if(!mixedOK)std::cerr<<"mixed deposition (water=fuel=0.001 kg/m2/s, T=300 K, dt=0.1 s): "<<mixedError<<'\n';
  Check(mixedOK,"mixed 300 K deposition has an admissible isothermal bed root");
  if(mixedOK) {
-  Check(Near(mixedResult.state.temperatureK,300)&&
+  Check(mixedResult.state.temperatureK==300&&
    Near(mixedResult.state.waterMassKGPerM2,.0001)&&
    Near(mixedResult.state.fuelMassKGPerM2,.0001),
    "mixed 300 K deposition changes only the liquid inventories");
