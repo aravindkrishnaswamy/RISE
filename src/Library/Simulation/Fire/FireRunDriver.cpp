@@ -1912,54 +1912,16 @@ namespace RISE
 		Check(fuel.MixtureSensibleEnergyJPerM3(ThermochemicalDensities(state,fuel),state.temperatureK,
 			state.sensibleEnergyJPerM3,&error),"capstone initial fuel state closes thermochemistry");
 		FireCase::AuthoredV1 authored;
-		authored.fuelRecordId=fuel.RecordId(); authored.poolDiameterM=poolDiameterM;
-		authored.heatReleaseRateKW=heatReleaseRateKW; authored.envelope={{0.0,1.0}};
-		authored.durationS=caseDurationS; authored.quality="dstar";
-		authored.numericDStarTier=resolutionTier; authored.seed=1234;
-		authored.outputFramesPerS=caseFramesPerS;
-		authored.plumeLaw=true;
-		if(persistence.r244LateralDouble)authored.domainStudy=persistence.r246TopDouble?
-			"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
-		// Only the canonical source authority implements the r270 floor.
-		if(!ApplyFloorEmissivityOption(runConfig,authored)){
-			values.structuredError="case_derivation_failure:floor emissivity is invalid";
-			return values;
-		}
-		if(!ApplyPilotDurationOption(runConfig,authored)){
-			values.structuredError="case_derivation_failure:pilot duration is invalid";
-			return values;
-		}
-		if(!ApplySootClosureOptions(runConfig,authored)){
-			values.structuredError="case_derivation_failure:soot closure options are invalid";
-			return values;
-		}
-		if(!ApplyCondensableYieldOption(runConfig,authored)){
-			values.structuredError="case_derivation_failure:condensable yield option is invalid";
-			return values;
-		}
-		if(!ApplyEnclosureSkirtOption(runConfig,authored)){
-			values.structuredError="case_derivation_failure:enclosure skirt option is invalid";
-			return values;
-		}
 		FireCase::RecordV1 caseRecord;
-		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
-			authored.hasCondensableYield?authored.condensableYield:0.0);
-		const RISECBOR64::Bytes chem=SyntheticChemRecord();
-		std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
-			RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
-			RISECBOR64::SHA256Hex(transportRecord.RecordBytes()),
-			RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
-			RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
-			RISECBOR64::SHA256Hex(chem)};
-		if(persistence.portedProductionTransport)caseReferences.push_back(ProductionBurnerPolicyId());
-		const bool caseBuilt=FireCase::BuildMethaneV1(authored,fuel,caseReferences,caseRecord,error);
-		Check(caseBuilt,
-			"capstone solver consumes the canonical r57 methane case");
+		const bool caseBuilt=BuildProductionCase(runConfig,fuel,poolDiameterM,heatReleaseRateKW,
+			caseDurationS,resolutionTier,caseFramesPerS,persistence.r244LateralDouble,
+			persistence.r246TopDouble,persistence.portedProductionTransport,authored,caseRecord,error);
 		if(!caseBuilt) {
-			std::fprintf(stderr,"capstone case derivation rejected: %s\n",error.c_str());
+			// Expected option refusals travel through the structured error channel.
 			values.structuredError="case_derivation_failure:"+error;
 			return values;
 		}
+		Check(true,"capstone solver consumes the canonical r57 methane case");
 		// Refused diagnostic attempts still publish evidence under the case that
 		// supplied their inputs; successful state publication remains separate.
 		values.caseRecordId=caseRecord.caseRecordId;

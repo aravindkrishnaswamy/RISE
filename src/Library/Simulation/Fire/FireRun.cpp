@@ -294,37 +294,12 @@ namespace RISE
 			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
 			// reached: a probe with productionMetal also runs the ported transport.)
 			FireCase::AuthoredV1 authored;
-			authored.fuelRecordId=fuel.RecordId();authored.poolDiameterM=options.poolDiameterM;
-			authored.heatReleaseRateKW=options.heatReleaseRateKW;authored.envelope={{0.0,1.0}};
-			authored.durationS=probe.caseDurationS;authored.quality="dstar";
-			authored.numericDStarTier=resolutionTier;authored.seed=1234;
-			authored.outputFramesPerS=probe.caseFramesPerS;
-			authored.plumeLaw=true;
-			if(r244LateralDouble)authored.domainStudy=r246TopDouble?
-				"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
-			if(!ApplyFloorEmissivityOption(config,authored)){
-				structuredError="case_derivation_failure:floor emissivity is invalid";return false;}
-			if(!ApplyPilotDurationOption(config,authored)){
-				structuredError="case_derivation_failure:pilot duration is invalid";return false;}
-			if(!ApplySootClosureOptions(config,authored)){
-				structuredError="case_derivation_failure:soot closure options are invalid";return false;}
-			if(!ApplyCondensableYieldOption(config,authored)){
-				structuredError="case_derivation_failure:condensable yield option is invalid";return false;}
-			if(!ApplyEnclosureSkirtOption(config,authored)){
-				structuredError="case_derivation_failure:enclosure skirt option is invalid";return false;}
-			const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
-				authored.hasCondensableYield?authored.condensableYield:0.0);
-			const RISECBOR64::Bytes chem=SyntheticChemRecord();
-			std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
-				RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
-				RISECBOR64::SHA256Hex(FireSimulationTransportRecord::ForFuel(fuel).RecordBytes()),
-				RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
-				RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
-				RISECBOR64::SHA256Hex(chem)};
-			if(probe.portedProductionTransport)caseReferences.push_back(ProductionBurnerPolicyId());
 			std::string error;
-			if(!FireCase::BuildMethaneV1(authored,fuel,caseReferences,caseRecord,error)){
+			if(!BuildProductionCase(config,fuel,options.poolDiameterM,options.heatReleaseRateKW,
+				probe.caseDurationS,resolutionTier,probe.caseFramesPerS,r244LateralDouble,
+				r246TopDouble,probe.portedProductionTransport,authored,caseRecord,error)){
 				structuredError="case_derivation_failure:"+error;return false;}
+
 			if(probe.cpuBackend){
 				// The driver's CPU scope refusal, reachable here only by the r246 study.
 				if(r246TopDouble){
