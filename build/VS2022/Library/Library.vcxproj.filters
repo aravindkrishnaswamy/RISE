@@ -1920,6 +1920,9 @@
     <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h">
       <Filter>Interfaces</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Interfaces\BlackBodyPainterV2Options.h">
+      <Filter>Interfaces</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h">
       <Filter>Interfaces</Filter>
     </ClInclude>

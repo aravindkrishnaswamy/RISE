@@ -1866,6 +1866,7 @@
 		6E84FDA2E93DDBF446CC4793 /* SimulatedMeshSource.h in Headers */ = {isa = PBXBuildFile; fileRef = F821D440C19007500CF128AD /* SimulatedMeshSource.h */; };
 		0F14C400B4F40B64D3D5714E /* SimulatedPointsSource.h in Headers */ = {isa = PBXBuildFile; fileRef = 87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */; };
 		EA7018AE7BDB438FA0EFE4C7 /* FinalizeDiagnostic.h in Headers */ = {isa = PBXBuildFile; fileRef = C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */; };
+		6508648CC5BBB2F345BC6BDB /* BlackBodyPainterV2Options.h in Headers */ = {isa = PBXBuildFile; fileRef = 3E76F64C432ADA4312C3770E /* BlackBodyPainterV2Options.h */; };
 		F38B84705E2ED6E680476B60 /* SimulationPlaybackOptions.h in Headers */ = {isa = PBXBuildFile; fileRef = 5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */; };
 		7A68EB5A45A1C841E27D2C5E /* SimulatedGridScalarPainter.h in Headers */ = {isa = PBXBuildFile; fileRef = 102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */; };
 		21AA43C009E8643E40C0612C /* SimulatedGridSource.h in Headers */ = {isa = PBXBuildFile; fileRef = CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */; };
@@ -3927,6 +3928,7 @@
 		F821D440C19007500CF128AD /* SimulatedMeshSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = SimulatedMeshSource.h; sourceTree = "<group>"; };
 		87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = SimulatedPointsSource.h; sourceTree = "<group>"; };
 		C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Interfaces/FinalizeDiagnostic.h"; sourceTree = "<group>"; };
+		3E76F64C432ADA4312C3770E /* BlackBodyPainterV2Options.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Interfaces/BlackBodyPainterV2Options.h"; sourceTree = "<group>"; };
 		5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Interfaces/SimulationPlaybackOptions.h"; sourceTree = "<group>"; };
 		102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "../Painters/SimulatedGridScalarPainter.h"; sourceTree = "<group>"; };
 		CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */ = {isa = PBXFileReference; fileEncoding = 30; lastKnownFileType = sourcecode.c.h; path = "SimulatedGridSource.h"; sourceTree = "<group>"; };
@@ -5742,6 +5744,7 @@
 				F821D440C19007500CF128AD /* SimulatedMeshSource.h */,
 				87F29CA899929B3DBF5206F4 /* SimulatedPointsSource.h */,
 				C7C5D38CAA35404FA6CC6613 /* FinalizeDiagnostic.h */,
+				3E76F64C432ADA4312C3770E /* BlackBodyPainterV2Options.h */,
 				5D0B09121E565B5E92CFCFB3 /* SimulationPlaybackOptions.h */,
 				102FB1C79250071BAF4C7A0D /* SimulatedGridScalarPainter.h */,
 				CB1167CD90EA64254EE1D045 /* SimulatedGridSource.h */,
@@ -7045,6 +7048,7 @@
 				6E84FDA2E93DDBF446CC4793 /* SimulatedMeshSource.h in Headers */,
 				0F14C400B4F40B64D3D5714E /* SimulatedPointsSource.h in Headers */,
 				EA7018AE7BDB438FA0EFE4C7 /* FinalizeDiagnostic.h in Headers */,
+				6508648CC5BBB2F345BC6BDB /* BlackBodyPainterV2Options.h in Headers */,
 				F38B84705E2ED6E680476B60 /* SimulationPlaybackOptions.h in Headers */,
 				7A68EB5A45A1C841E27D2C5E /* SimulatedGridScalarPainter.h in Headers */,
 				21AA43C009E8643E40C0612C /* SimulatedGridSource.h in Headers */,
