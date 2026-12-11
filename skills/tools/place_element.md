@@ -25,4 +25,6 @@ It needs a filed plan and an element with at least one object; the root is creat
 
 ## Example
 
-`place_element{element:"lantern", position:"0.3 0.8 -0.2", orientation:"0 25 0"}`, then `scene_inventory{}` to see where it landed in the frame.
+All three transforms are STRINGS, numbers separated by spaces, never arrays or bare numbers:
+
+`place_element{element:"lantern", position:"0.3 0.8 -0.2", orientation:"0 25 0", scale:"1.5"}` (or `scale:"1.5 1 1.5"`), then `scene_inventory{}` to see where it landed in the frame.

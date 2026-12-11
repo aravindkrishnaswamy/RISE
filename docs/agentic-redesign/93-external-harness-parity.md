@@ -75,7 +75,7 @@ every new guarantee, independent review to zero P1, then merge and an "as built"
 | P1 | `sim_bake` unhidden; requester-labelled bakes; scoped `sim_cancel`; revoke stops harness bakes | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P2 | Completion hand-off for the five clean-room verbs | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P3 | Read jail, `set_reference_image`, `compare_to_reference`, `imagine_scene` by file | SHIPPED 2026-12-10; reviewed to zero P1 |
-| P4 | Opt-in staged build; live-read safety for every routable verb | implemented, pending review |
+| P4 | Opt-in staged build; live-read safety for every routable verb | SHIPPED 2026-12-10; reviewed to zero P1 |
 | P5 | Live simulation under Full control | planned |
 | P6 | Guidance parity, viewport camera in `render`, the parity pin, guide update | planned |
 
@@ -331,12 +331,22 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   build_element that landed nothing, and minted a root even when the base was stale. They are now COMPANIONS
   in the object's commit (`CstBatchEdit::companion`, `needs`): `Job::ApplyCstEditBatch` drops a companion none
   of whose elements landed, and the per-element fallback commits an element together with the companions it
-  still needs. So an element's first object is one commit, one undo step and one activity entry; in-app it is
+  still needs. Every chunk declares each companion of the batch it relies on, also one made for an earlier chunk
+  (`PlanInsertCompanions_`): a second composite on the same operands, an object that names the root itself. If
+  the document without the dropped companions still does not derive, nothing is refused on its account: the batch
+  goes element by element. `AgentStagedBuildTest` section 8 runs fourteen shapes through the batch, the fallback
+  and a session without a plan, and requires the same verdicts. So an element's first object is one commit, one undo step and one activity entry; in-app it is
   still two or more, and the resulting document is the same.
 - **`baseHeadVersion` covers the whole `insert_chunks` call.** It is compared before anything is checked or
   written, and again at the commit under its lock. A stale one is `conflict` for every chunk with nothing
   written. (Before, only chunk 0 was guarded and the rest landed.) `insert_chunk` into an element behaves the
-  same way.
+  same way. In the per-element fallback the base guards the first commit; a later foreign edit does not stop the
+  rest, and the version reported is then the one from before the call.
+- **A plan never causes a refusal.** An operand of a composite may not have a parent, and RISE parents every
+  object of an element, so the detach covers what a harness can write: operands that are composites themselves,
+  a composite with a `parent` of its own, one sent before its operands, one made after the element is finished
+  (it takes the operands' place under their root), and a patch that points a composite at another object of its
+  element. In-app only `standard_object` operands inside the active element are detached, as before.
 - **A banned chunk is refused alone.** `insert_chunks` still refuses a whole batch that carries an
   `ambient_light`, a frozen or deprecated construct, an escaping output path, an unconfirmed zero-area light or
   a rasterizer that is not allowed. The five passes now judge each chunk of an answer by those rules first and
@@ -347,7 +357,10 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   The refusal carries the reason in `message` and as an `issues` entry (`duplicate_name`, `invalid_value`, or
   `derive_failed` with `detail`). In-app texts are as they were. Diagnostics of an edit that landed but was
   `diagnosed`, and a scene that fails to load, still name the log.
-- **A patch that matches nothing** names the target or parameter, with suggestions, and says how to address a
+- **`validate`** keeps its codes and positions whatever the wording: `DeriveToJob` reports which diagnostics are
+  parameter failures (`outParameterFailures`), and those are classified from the document.
+- **A patch that matches nothing** names the target or parameter, with suggestions (a name several chunks share
+  is `ambiguous_target`, with their kinds), and says how to address a
   camera, film or rasterizer that has no name (empty target and its kind), instead of reporting that its output
   paths could not be checked.
 - **`save_scene{copyTo}` into another folder** of a scene with a relative cache leads with that reason and
@@ -412,7 +425,7 @@ Library: `AgentSession`, `AgentRpc`, `AgentMcpAdapter`, `AgentSimulation`, `Agen
   outputs are byte-identical, prompts and resulting documents included. `kToolDefs` is untouched. Repeated for
   the fix round against the merged branch, with a tenth script for what it touched (refusal texts, stale and
   fresh bases, composites, a banned chunk in each pass, more than 16 lights, refiling, wetness): 112
-  configurations, 1,936 calls, byte-identical.
+  configurations, 1,936 calls, byte-identical. Once more after the re-review (1,992 calls): byte-identical.
 - **Residuals.**
   - finish_element's two renders hold the serial server like `render` does. A revoke between them skips the
     second.
