@@ -650,10 +650,10 @@ int main( int argc, char** argv )
 	}
 
 	// Doc 92 S8: `rise mcp ...` is a SUBCOMMAND, recognised before any flag
-	// or the scene positional.  Proxy mode (no --scene) needs no media path,
+	// or the scene positional.  Proxy mode (no --scene or --new) needs no media path,
 	// log file or Job: it only relays stdio to a RISE window's endpoint, so
 	// it runs before any of that is set up (and writes nothing to the
-	// harness's working directory).  Headless mode (--scene) takes the
+	// harness's working directory).  Headless mode (--scene, --new) takes the
 	// agent-mode setup below and is dispatched after it.
 	const bool mcpSubcommand = ( argc >= 2 && strcmp( argv[1], "mcp" ) == 0 );
 	std::vector<std::string> mcpArgs;
@@ -661,7 +661,8 @@ int main( int argc, char** argv )
 		bool mcpHeadless = false;
 		for( int ai = 2; ai < argc; ai++ ) {
 			mcpArgs.push_back( argv[ai] );
-			if( strcmp( argv[ai], "--scene" ) == 0 || strncmp( argv[ai], "--scene=", 8 ) == 0 ) mcpHeadless = true;
+			if( strcmp( argv[ai], "--scene" ) == 0 || strncmp( argv[ai], "--scene=", 8 ) == 0 ||
+			    strcmp( argv[ai], "--new" ) == 0 || strncmp( argv[ai], "--new=", 6 ) == 0 ) mcpHeadless = true;
 		}
 		if( !mcpHeadless ) return RISE::Agent::RunMcpSubcommand( mcpArgs, std::cin, std::cout, std::cerr );
 	}
@@ -793,7 +794,7 @@ int main( int argc, char** argv )
 		}
 	}
 
-	// Doc 92 S8: `rise mcp --scene <file>` -- headless, after the agent-mode
+	// Doc 92 S8: `rise mcp --scene <file>` / `--new <file>` -- headless, after the agent-mode
 	// stdout hygiene above and before the interactive CLI's Job exists.
 	if( mcpSubcommand ) {
 		return RISE::Agent::RunMcpSubcommand( mcpArgs, std::cin, std::cout, std::cerr );
