@@ -51,7 +51,9 @@ struct StepResult {
 };
 double Enthalpy(const Materials&, const CellState&);
 // Frozen input snapshot -> tentative output; no caller mutation on refusal.
-// Requested nonnegative rates are inventory-capped, never guessed from a kinetic law.
+// By default, inventory-cap the prescribed rates. In saturation mode each
+// liquid boils at its record's reference pressure until exhausted, in order
+// of increasing boiling point (water first for a tie).
 // Refuses a missing physical root or retained volatile inventory above its boiling point.
 bool AdvanceCell(const Materials&, const CellState&, const CellForcing&, const Options&,
  double dt, StepResult&, std::string& error);

@@ -50,21 +50,17 @@ bool DefaultMaterials(Materials& materials,std::string& error){
 double Enthalpy(const Materials& m,const CellState& s){return s.charMassKGPerM2*m.charcoal.CondensedEnthalpy(s.temperatureK)+s.waterMassKGPerM2*m.water.LiquidEnthalpy(s.temperatureK)+s.fuelMassKGPerM2*m.fuel.LiquidEnthalpy(s.temperatureK);}
 bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,const Options& o,double dt,StepResult& output,std::string& error){
  if(!Validate(m,s,f,o,dt,error))return false;
+ if (o.solveSaturation && (f.requestedWaterEvaporationKGPerM2S!=0 || f.requestedPyrolysisKGPerM2S!=0))
+    return Fail(error,"a saturation solve cannot also prescribe evaporation or outgassing rates");
  const double waterAvailable=s.waterMassKGPerM2+dt*f.waterDepositionKGPerM2S,fuelAvailable=s.fuelMassKGPerM2+dt*f.fuelDepositionKGPerM2S;
  if(!std::isfinite(waterAvailable)||!std::isfinite(fuelAvailable))return Fail(error,"bed deposition inventory overflows");
  // Apply the stated rate bounds directly. In particular, fresh deposition
  // at rate r can leave at exactly r; (dt*r)/dt need not round back to r.
  const double waterLimit=s.waterMassKGPerM2/dt+f.waterDepositionKGPerM2S;
  const double fuelLimit=s.fuelMassKGPerM2/dt+f.fuelDepositionKGPerM2S;
- const double waterRate=std::min(f.requestedWaterEvaporationKGPerM2S,waterLimit);
- const double fuelRate=std::min(f.requestedPyrolysisKGPerM2S,fuelLimit);
- const double waterLost=waterRate==waterLimit?waterAvailable:std::min(waterAvailable,dt*waterRate);
- const double fuelLost=fuelRate==fuelLimit?fuelAvailable:std::min(fuelAvailable,dt*fuelRate);
- StepResult result;result.state=s;result.state.waterMassKGPerM2=waterAvailable-waterLost;result.state.fuelMassKGPerM2=fuelAvailable-fuelLost;
+ double waterRate = std::min(f.requestedWaterEvaporationKGPerM2S,waterLimit);
+ double fuelRate = std::min(f.requestedPyrolysisKGPerM2S,fuelLimit);
  double lo=o.minimumTemperatureK,hi=o.maximumTemperatureK;
- if(result.state.waterMassKGPerM2>0)hi=std::min(hi,m.water.boilingTemperature);
- if(result.state.fuelMassKGPerM2>0)hi=std::min(hi,m.fuel.boilingTemperature);
- if(lo>hi)return Fail(error,"no temperature interval retains the requested liquid inventory");
  const double coolingLimit=f.gasHeadroomAbove300JPerM3*f.cellHeightM/dt;
  const auto wall=[&](double t){return std::max(f.convectionWPerM2K*(t-f.gasTemperatureK),-coolingLimit);};
  const auto radiation=[&](double t){return o.emissivity*(f.incidentRadiationWPerM2-Black(t));};
@@ -92,6 +88,55 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
     }
     return value;
  };
+ if (o.solveSaturation) {
+    // Each liquid adds a jump of limit*latent to the otherwise increasing
+    // residual at its boiling point. Walk the two jumps in temperature order.
+    // At a common boiling point use water first to break the degeneracy.
+    struct Phase {
+        const Parcels::SubstanceRecord& liquid;
+        double limit;
+        double extra;
+        double& rate;
+    };
+    const Phase water{m.water,waterLimit,0,waterRate};
+    const Phase fuel{m.fuel,fuelLimit,f.pyrolysisExcessJPerKG,fuelRate};
+    const bool waterFirst = m.water.boilingTemperature <= m.fuel.boilingTemperature;
+    for (const Phase& phase : {waterFirst ? water : fuel, waterFirst ? fuel : water}) {
+        if (phase.limit == 0) continue;
+        const double boiling = phase.liquid.boilingTemperature;
+        if (boiling > hi) break;
+        if (boiling < lo) {
+            // A newly deposited volatile may boil below the gas domain.
+            phase.rate = phase.limit;
+            continue;
+        }
+        if (s.temperatureK >= lo && s.temperatureK <= boiling && residual(s.temperatureK,true) == 0)
+            break;
+        const double before = residual(boiling,true);
+        if (!std::isfinite(before)) return Fail(error,"bed saturation residual overflows");
+        if (before >= 0) break;  // subcooled or just reaching saturation
+
+        phase.rate = phase.limit;
+        const double after = residual(boiling,true);
+        if (!std::isfinite(after)) return Fail(error,"bed outgassing residual overflows");
+        lo = boiling;
+        if (after < 0) continue;  // fully vaporized, sensible heat remains
+
+        // Saturated endpoint. At exact exhaustion preserve the cap directly.
+        if (after > 0) {
+            const double burden = phase.liquid.LatentHeat(boiling)+phase.extra;
+            phase.rate = std::min(phase.limit,(-before/dt)/burden);
+        }
+        hi = boiling;
+        break;
+    }
+ }
+ const double waterLost=waterRate==waterLimit?waterAvailable:std::min(waterAvailable,dt*waterRate);
+ const double fuelLost=fuelRate==fuelLimit?fuelAvailable:std::min(fuelAvailable,dt*fuelRate);
+ StepResult result;result.state=s;result.state.waterMassKGPerM2=waterAvailable-waterLost;result.state.fuelMassKGPerM2=fuelAvailable-fuelLost;
+ if(result.state.waterMassKGPerM2>0)hi=std::min(hi,m.water.boilingTemperature);
+ if(result.state.fuelMassKGPerM2>0)hi=std::min(hi,m.fuel.boilingTemperature);
+ if(lo>hi)return Fail(error,"no temperature interval retains the requested liquid inventory");
  double lowValue=residual(lo,true),highValue=residual(hi,true);
  // Prefer a balanced frozen state even one ULP inside a bound. The
  // independently evaluated graphite primitive can round in either direction.
