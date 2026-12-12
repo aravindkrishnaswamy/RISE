@@ -332,6 +332,8 @@ namespace RISE
 		//! a macOS firmlink such as /System/Volumes/Data/Users is /Users) `path` itself or a directory above
 		//! it?  `path` is absolute and lexically normal; its missing tail is allowed (a folder new_scene will
 		//! make).  `rel` is `path` below the pin ("" = the pin itself).  POSIX; false on Windows.
+		//! The walk uses stat (it FOLLOWS symlinks), so its answer is advisory: open `rel` only through
+		//! the pinned jail (pinned fd, O_NOFOLLOW per component), never by the original `path`.
 		bool RelativeToPinByIdentity( const std::string& path, const JailRootPin& pin, std::string& rel );
 
 		//! Resolve `v` to the absolute, canonical location the writer will
