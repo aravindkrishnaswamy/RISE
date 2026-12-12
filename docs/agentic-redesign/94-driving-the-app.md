@@ -661,3 +661,51 @@ swapped back 5 to 30 ms after the read, after which `save_scene{copyTo}` wrote t
   `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI`
   Development build. `tools/list` unchanged: GuiFull/Commit 62 tools, 67,199 bytes; Headless/Commit 58, 65,396;
   Headless/Read 58, 66,353.
+
+### Q2 follow-ups (2026-12-11, branch `q2-followups`)
+
+**P2-1: the scene editor re-read the scene by path.** After every load, success or failure, the window filled
+its scene editor with `String(contentsOfFile: path)` (`RenderViewModel.refreshEditorContents`). A folder swapped
+in for that read put outside bytes into the editor without marking it dirty, and Save & Reload (enabled when
+nothing was dirty) wrote them over the scene inside the root with one click; a deliberately failed load (a
+FIFO) still won the editor read.
+- `refreshEditorContents` now fills the editor from the retained document (`serializedSceneText`: the bytes the
+  scene was loaded from, and what a save writes), whenever a scene is loaded. That covers the load and the four
+  save paths that refresh it (Save, Save As, the Properties panel's save and Save As).
+- After a failed load the harness asked for, nothing is read by path: the editor is left empty and the error is
+  shown (the top bar, the log). A user's own failed open still shows the file so they can fix it (the P1-6
+  behaviour); the user chose that path, and no harness is in the loop.
+- Save & Reload is disabled while the editor holds no unsaved text.
+- Audit of other by-path reads of the open scene in Swift: recent files hold paths only; there are no
+  thumbnails; jump-to-source takes its locations from the retained document (`getEntitySourceLocation`); Reveal in Finder only shows a simulation cache folder. The simulation probes
+  (`SimulationProbes.swift`, a developer bootstrap behind environment variables) read a scene by path for their
+  own checks; they are not reachable by a harness.
+- Only a real window shows this (no unit-test seam for `RenderViewModel`); it builds warning-free.
+
+**P2-2: the tests now load as the app does.** The stand-in window (`Q2Host`) loads through
+`LoadAsciiSceneAuto`, the app's route (`RISEBridge.loadAsciiScene`), not `LoadAsciiSceneViaCst`. Section 14d
+checks that route directly: the load identity is the file read (inode and size), a FIFO is refused at once, a
+missing file is refused, and a file written while it is read is refused.
+
+**P3s.**
+- Open and read errors carry `strerror(errno)`.
+- The open adds `O_NOCTTY`.
+- The identity is taken from the descriptor BEFORE the read and again after it; a change in between (size,
+  mtime, inode, or bytes read short of the size) refuses the load, so the save guard's baseline describes exactly
+  the bytes read.
+- An open refused with `EWOULDBLOCK` / `EAGAIN` (a Linux lease under `O_NONBLOCK`) is retried blocking. A FIFO
+  never answers that (its non-blocking open succeeds and is refused as non-regular), so the retry cannot wait on
+  one.
+- The test hook pointer is atomic.
+- **Pipes stay refused for every load**, the CLI's included (`rise <(...)`, `/dev/stdin`): the reader cannot tell
+  a harness's load from another, a pipe has no identity to check, and a process-wide switch for the CLI would
+  also reach `rise mcp` in the same binary. Write the scene to a file.
+- The JSON index rebuild after copy-then-set and the `use_count()` copy-on-write test are left as noted.
+
+**Red-proofs.**
+- `LoadAsciiSceneAuto` handing on no read identity (so the load identity falls back to a stat by path): section
+  14's "swap put back after the read ... fails closed", "no session reads the outside content" and "nothing of it
+  is saved inside the root" fail. These had stayed green before because the host loaded through
+  `LoadAsciiSceneViaCst`.
+- The before/after identity comparison removed: "Q2r a file that changed while it was read is refused" fails.
+- The FIFO refusal's red-proof is the previous round's (the old blocking read).
