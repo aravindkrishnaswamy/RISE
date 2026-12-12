@@ -335,12 +335,10 @@ probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 3
 - **Redo from the chunk after.** See the Redo bullet above.
 - **Environment edits undo.** Pre-existing: the `radiance_*` edits (intensity, rotation, background, and the bind and
   unbind inside Add and Remove) mirrored into the Document with no history record, so an undo left the rasterizer's
-  text changed, and Add / Set file were two or more records. Each Environment panel action now runs inside
-  `SceneEditController::EnvironmentStep_`, which snapshots the document and the history marker under the admission
-  lock and afterwards folds what the action recorded and what it did not into ONE whole-document swap
-  (`SceneEditor::FoldIntoDocumentSwap`, the `AgentReplaceGeometry` route), labelled Add Environment, Set Environment
-  Intensity, Rotate Environment, Show / Hide Environment Background, Set Environment, or Remove Environment. An action
-  that changes nothing records nothing; a legacy scene with no Document is unchanged. After a Remove the live
+  text changed, and Add / Set file were two or more records. Each Environment panel action is now one labelled step
+  (Add Environment, Set Environment Intensity, Rotate Environment, Show / Hide Environment Background, Set
+  Environment, Remove Environment); see the review fix round below for how it is recorded (the first version swapped
+  the whole document, which lost edits made since). A legacy scene with no Document is unchanged. After a Remove the live
   `radiance_scale` / `radiance_background` keep their values while the document drops them (they act on no map); a redo,
   a re-derive, reads the document's defaults.
 
@@ -360,7 +358,70 @@ Environment step).
 | A neighbour by ordinal only (the old rule) | T2h MONEY, "byte for byte where it was" |
 | Redo from the chunk after points past the bytes (the old rule) | T2j MONEY (the by-name fallback refuses: two unnamed timelines) |
 | Light undo / redo without the owner swap | T2k: all four checks |
-| `EnvironmentStep_` folds nothing | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed; `AgentChunkCrudTest` BR14 [environment]: 3 checks |
+| The Environment step records nothing (first version) | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed; `AgentChunkCrudTest` BR14 [environment]: 3 checks |
+
+### Q3 leftovers, review fix round
+
+**P1: an Environment step's Undo or Redo discarded later edits that had no history record.** The step recorded the
+whole document, so its Undo or Redo put that text back over everything changed since; the Film inspector's edits and
+film presets wrote the document with no record, so Set Environment Intensity, then film height 40, then Cmd-Z put the
+film back to 24, in the text and live. Now:
+- **One chunk, not the document.** `SceneEdit::PanelChunkSwap` records ONE singleton chunk's text before and after (the
+  active rasterizer, or `film`) and the live state the edit found and left. Undo / Redo swap that chunk's text byte for
+  byte, Document-only (`Job::ApplyCstSingletonChunkSwap`, appended to `IJobPriv`), then replay the live state as the
+  forward edit did (`SetRasterizerParameter` and `ClearGlobalRadianceMap`, or `SetFilm`). When the chunk no longer
+  holds the expected text the step refuses with a notice; nothing else in the Document is touched. No re-derive, and no
+  whole document in the history.
+- **The step.** `SceneEditController::PanelStep_` (it replaces `EnvironmentStep_`) takes the chunk's text and the live
+  state before the action and, after it, pushes the swap together with what the action recorded itself -- Add's
+  painter insert (the anchored `AgentInsertChunk` record), Set file's `file` edit (`SetAgentCstParam`, with its owner
+  text) -- as one labelled record or one composite (`SceneEditor::PushPanelStep`). An action that changed nothing
+  records nothing, and a no-op record it pushed is dropped.
+- **The audit.** The controller's other Document writers with no history record were the Film inspector (width,
+  height, pixelAR) and film presets; both are now panel steps ("Set Film Width", "Set Film Height", "Set Film Pixel
+  Aspect Ratio", "Film Preset <label>"). Rasterizer, animation, geometry, painter and simulation inspector edits already
+  ride the recorded agent param path; camera, rasterizer, animation and variant activations write no Document text.
+  A film chunk the scene lacked is appended by the first film edit (`ApplyCstFilmEdit`'s insert), and that step's undo
+  removes exactly that tail again.
+
+**P2: an Environment action during an agent render froze the window.** The step took the editor mutex (which the
+render holds) before checking the render gates, so `SetEnvironmentScale` waited out a 3 s render with the admission
+lock held. The step now checks `mAgentRenderBlocksInteractive` / `mRenderOwnsScene` first and refuses at once.
+
+**P3.** Set file to the file already bound is a no-op: no step, and the redo stack is kept. The dirty notification
+goes out after the admission lock is released (the step defers it for its life).
+
+**Tests.** `EntityTemplatesTest` T2m: an out-of-band film edit (a direct Job call, what the inspector used to do)
+survives an Environment step's undo and redo -- intensity, Add, Remove -- in the text and live; the reviewer's
+sequence with the inspector undoes the film edit, then the intensity; a step whose rasterizer chunk changed out of band
+refuses with a notice and changes nothing. T2n: the Film inspector's width, height and pixelAR edits and a preset are
+each one labelled step, byte for byte both ways with the live film following; the same preset again records nothing.
+T2l: Set file to the bound file records nothing and keeps the redo. T2f: the probe adds film edits and presets
+(**407 steps checked, 407 exact**, 151 of them Environment or film steps). `EnvironmentEditTest` E8: during a 1.5 s
+agent render every Environment action refuses in 0 ms and nothing changes. `AgentChunkCrudTest` BR14, `RewireConnectionTest` 9
+and `GeometryPanelJumpTest` T29d used the film inspector as their "edit outside the history"; it is a step now, so
+they make that edit out of band (a direct Job call), and BR14 checks a film inspector edit after a batch is its own
+step.
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The pre-fix library (`e16d332c6`) under the new tests | T2m: 16 checks; T2n; T2l same file; T2f: 19 seeds; E8: 7 (1,504 ms) |
+| Render gates checked after the editor mutex (the old order) | E8: 7 checks (the first action waits 1,502 ms) |
+| Set file: no bound-file check (with and without the no-op filter) | T2l "the bound file again records nothing and keeps the redo" |
+| Film inspector without a step | T2f: 17 seeds; T2m (seq), T2n |
+
+**Undo timings on `watch_dial`** (67 kB document, `pathtracing_spectral_rasterizer`, 3 runs):
+
+| | forward | undo | redo |
+|---|---|---|---|
+| Environment intensity, before | 0.3 ms | 1,160-1,200 ms | 1,150-1,180 ms |
+| Environment intensity, after | 0.1-0.4 ms | 0.10-0.15 ms | 0.05-0.07 ms |
+| Film height, after (no step before) | 0.5-3 ms | 0.6-1.4 ms | 0.8-1.1 ms |
+
+An Add Environment step's undo still removes the painter it inserted through the anchored chunk record, a full
+re-derive, as every chunk insert's undo does.
 
 `AgentChunkCrudTest` BR14's environment case assumed an environment edit is outside the history; it now checks the
 first Undo takes the environment edit back, the second the batch, and both Redos put them back (the film case still
