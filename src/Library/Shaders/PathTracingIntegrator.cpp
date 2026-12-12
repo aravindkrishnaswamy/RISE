@@ -840,7 +840,7 @@ namespace
 
 	//! Is this hit on an emitter that light sampling cannot draw at all?
 	//! `LightSampler::Prepare` leaves a luminary out of the light table when
-	//! its average exitance reads zero -- 100 stratified samples, or the
+	//! its average exitance reads zero -- 32x32 stratified samples, or the
 	//! emitter's own construction-time average when those all agree -- so
 	//! emission confined to the gaps between the samples is left out while
 	//! the surface still emits.  Nothing that draws from the table then

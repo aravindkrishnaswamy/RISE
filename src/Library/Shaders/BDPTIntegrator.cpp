@@ -4526,7 +4526,7 @@ ConnectAndEvaluateImplCore(
 			// is why the flag was once kept apart from the pdf.)
 			//
 			// A luminary dropped from the table is NOT necessarily dark: the
-			// average is 100 stratified samples (or the emitter's own
+			// average is 32x32 stratified samples (or the emitter's own
 			// construction-time average when those all agree), and emission
 			// confined to the gaps between them -- a sparse emission map --
 			// reads zero while the surface still emits.  Until DL-633 the

@@ -380,7 +380,7 @@ namespace RISE
 			//! True when luminary geometry is double-sided (emits from both faces); false for null/CSG.
 			static bool LuminaryIsTwoSided( const IObject* pLum );
 
-			//! Surface-mean radiant exitance via 10x10 stratified UniformRandomPoint
+			//! Surface-mean radiant exitance via 32x32 stratified UniformRandomPoint
 			//! samples through FillEmitterRecord (returns cached average verbatim if uniform).
 			struct LuminaryExitance
 			{

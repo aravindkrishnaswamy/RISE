@@ -80,7 +80,7 @@ CompositeEmitter::CompositeEmitter(
 	RISEPel avgExtinction;
 	Scalar  avgExtinctionNM[40] = { Scalar(0) };
 	RayIntersectionGeometric rig( Ray(), nullRasterizerState );
-	// Deterministic 10x10 stratified UV grid (cell centres), NOT 100 GlobalRNG samples: reproducible and
+	// Deterministic 32x32 stratified UV grid (cell centres, the same grid LightSampler uses), NOT GlobalRNG samples: reproducible and
 	// consumes no render-RNG at parse (this runs at emitter construction).  averageRadEx/averageSpectrum feed
 	// light-importance weights (LightSampler) + photon power/budget (PhotonTracer / SpectralPhotonTracer /
 	// SMSPhotonMap), NOT the emitted radiance (emittedRadiance reads the painter at the hit point) -- so this
@@ -88,18 +88,18 @@ CompositeEmitter::CompositeEmitter(
 	// to the old RNG mean; for a NON-uniform (textured) painter it is a different deterministic estimate of
 	// the same integral, so a FINITE photon-map / SMS render of a textured emitter can differ slightly
 	// (converging to the same result), and a regular grid can alias a painter whose period resonates with
-	// the 0.1-UV pitch.  The determinism is required for a reproducible parse (the v6->v7 cutover gate).
-	for( int gy=0; gy<10; gy++ ) for( int gx=0; gx<10; gx++ ) {
-		rig.ptCoord = Point2( (Scalar(gx)+Scalar(0.5))/Scalar(10), (Scalar(gy)+Scalar(0.5))/Scalar(10) );
+	// the 1/32-UV pitch.  The determinism is required for a reproducible parse (the v6->v7 cutover gate).
+	for( int gy=0; gy<32; gy++ ) for( int gx=0; gx<32; gx++ ) {
+		rig.ptCoord = Point2( (Scalar(gx)+Scalar(0.5))/Scalar(32), (Scalar(gy)+Scalar(0.5))/Scalar(32) );
 		const ScalarTriple e = extinction_.GetValuesAt(rig);
 		avgExtinction = avgExtinction + RISEPel( e.v[0], e.v[1], e.v[2] );
 		for( unsigned int i=0; i<40; i++ ) {
 			avgExtinctionNM[i] += extinction_.GetValueAtNM( rig, Scalar(380 + i * 10) );
 		}
 	}
-	avgExtinction = avgExtinction * (1.0/100.0);
+	avgExtinction = avgExtinction * (1.0/1024.0);
 	for( unsigned int i=0; i<40; i++ ) {
-		avgExtinctionNM[i] *= (1.0/100.0);
+		avgExtinctionNM[i] *= (1.0/1024.0);
 	}
 
 	// Average attenuation: integrate exp(-ext*thickness/cos(theta)) * cos(theta) * sin(theta) dtheta

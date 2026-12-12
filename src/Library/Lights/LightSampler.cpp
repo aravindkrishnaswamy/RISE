@@ -1256,12 +1256,13 @@ void LightSampler::SampleAreaLightPoint( const IObject& object, Point3* point, V
 	color = RISEPel(0,0,0);
 }
 
-// Only the new particle proposal opts into spatial (32x32) or
-// particle (4096-draw) quadrature. Existing world-space painters
-// keep their exact 10x10 PMF and their original sample stream.
+// Every luminary estimates its power on at least a 32x32 grid, so a
+// spatially varying emitter (UV- or world-keyed) gets an accurate
+// selection weight. A particle cloud whose emitter does not read world
+// position uses 64x64 (4096 draws) to reach enough distinct particles.
 static unsigned PowerGrid( const IObject& object, const IEmitter& emitter )
 {
-	if( !SimulatedPointsGeometry::IsPoints(object.GetGeometry()) ) return 10;
+	if( !SimulatedPointsGeometry::IsPoints(object.GetGeometry()) ) return 32;
 	return emitter.ReadsWorldPosition() ? 32 : 64;
 }
 
@@ -1294,10 +1295,8 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 		return result;
 	}
 
-	// Deterministic: a 10x10 stratified grid over the two surface coordinates
-	// (the same 100 points -- and the same cell centres -- the emitter's own UV
-	// grid used, which is what makes a UV-keyed painter on a parametric plane
-	// average identically), and a golden-ratio sequence on the third
+	// Deterministic: a stratified PowerGrid() grid over the two surface
+	// coordinates, and a golden-ratio sequence on the third
 	// coordinate, which a triangle mesh uses to pick its triangle by area.
 	// No render RNG is consumed.
 	const int kGrid = PowerGrid( *pLum, *pEmitter );

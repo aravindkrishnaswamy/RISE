@@ -1105,6 +1105,37 @@ void TestOrdinaryHit()
 	sphere->release();
 }
 
+class CountedOrdinaryObject : public Object
+{
+public:
+	using Object::Object;
+	mutable unsigned draws = 0;
+	void UniformRandomPoint( Point3* point, Vector3* normal, Point2* coord, const Point3& prand ) const override
+	{ ++draws; Object::UniformRandomPoint( point, normal, coord, prand ); }
+};
+
+void TestOrdinaryPowerGrid()
+{
+	auto* dark = new UniformColorPainter( RISEPel(0,0,0) );
+	auto* hot = new UniformColorPainter( RISEPel(1) );
+	auto* field = new Perlin3DPainter( .5, 5, *dark, *hot, Vector3(3,1,1), Vector3(0,0,0) );
+	auto* surface = new LambertianMaterial( *dark );
+	auto* spatial = new LambertianLuminaireMaterial( *field, 1, *surface );
+	auto* constant = new LambertianLuminaireMaterial( *hot, 1, *surface );
+	auto* sphere = new SphereGeometry( 1 );
+	auto* object = new CountedOrdinaryObject( sphere );
+	object->FinalizeTransformations();
+	object->AssignMaterial( *spatial );
+	LightSampler::AverageLuminaryExitance( object );
+	Check( object->draws == 32*32, "ordinary world-position emitters use the 32x32 power grid" );
+	object->draws = 0;
+	object->AssignMaterial( *constant );
+	LightSampler::AverageLuminaryExitance( object );
+	Check( object->draws == 32*32, "ordinary uniform emitters use the 32x32 power grid" );
+	object->release(); sphere->release(); constant->release(); spatial->release();
+	surface->release(); field->release(); hot->release(); dark->release();
+}
+
 class LegacyPerlin : public Perlin3DPainter
 {
 public:
@@ -1147,7 +1178,7 @@ void TestWorldEmitter( const fs::path& scratch, const std::string& common, const
 		if( a.base.r != b.base.r || a.base.g != b.base.g || a.base.b != b.base.b || a.a != b.a ) ++changed;
 	}
 	std::printf( "  Two-luminary Perlin changed pixels %u / 256\n", changed );
-	Check( equal && changed == 0, "Perlin emitter retains all prior pixels under the 10x10 selection rule" );
+	Check( equal && changed == 0, "ordinary emitters use one power grid whatever their world-position hint" );
 
 	auto* sceneObj = new Scene;
 	auto* objects = new ObjectManager( false, false, 4, 8 );
@@ -1351,7 +1382,7 @@ void TestPhotonProposal( const fs::path& scratch )
 	object->draws = rival->draws = 0;
 	map.Build( *scene, 128 );
 	const int rareShots = int(object->draws)-2*4096;
-	const int otherShots = int(rival->draws)-2*100;
+	const int otherShots = int(rival->draws)-2*32*32;
 	std::printf("  SMS competing source attempts %d + %d of 128\n",rareShots,otherShots);
 	Check( rareShots>0 && otherShots>0 && rareShots+otherShots==128,
 		"R1 SMS gives the rare emitter support under competition without exceeding the budget" );
@@ -1360,7 +1391,7 @@ void TestPhotonProposal( const fs::path& scratch )
 		object->draws = rival->draws = 0;
 		const bool traced = tracer->TracePhotons( 16384, 0, false, nullptr );
 		const int rare = int(object->draws)-4096;
-		const int other = int(rival->draws)-100;
+		const int other = int(rival->draws)-32*32;
 		std::printf("  %s competing source attempts %d + %d of 16384\n",mode,rare,other);
 		Check( traced && rare>0 && other>0 && rare+other==16384,
 			std::string(mode) + " keeps both competing photon sources selectable" );
@@ -1370,7 +1401,7 @@ void TestPhotonProposal( const fs::path& scratch )
 	checkCompetition( new ParticleNMTracer, "NM" );
 	object->draws = rival->draws = 0;
 	map.Build( *scene, 1 );
-	Check( object->draws+rival->draws==2*(4096+100)+1,
+	Check( object->draws+rival->draws==2*(4096+32*32)+1,
 		"R1 SMS honors a photon budget smaller than the number of eligible sources" );
 	bright->release();
 	white->release();
@@ -1634,6 +1665,7 @@ int main( int argc, char** argv )
 		Bench( scratch, extended );
 	} else {
 		TestOrdinaryHit();
+		TestOrdinaryPowerGrid();
 		TestAreaLightTemperature( scratch );
         TestV2EmberRender( scratch );
 		TestStatic( scratch );
