@@ -25,6 +25,10 @@ struct SubstanceRecord {
  double minimumTemperature = 200, maximumTemperature = 5000;
  double vaporDiffusivity = 2.5e-5;
  std::vector<ThermalSegment> vaporThermo, solidThermo;
+ // A surrogate changes gas-phase sensible heat, including Stage 2B. The
+ // liquid, molecular transport and saturation curve remain the source's.
+ std::vector<ThermalSegment> routedVaporThermo;
+ bool RouteFuelVapor(const std::string& targetSpecies,std::string& error);
  double VaporEnthalpy(double temperature) const;
  double VaporCp(double temperature) const;
  double LiquidEnthalpy(double temperature) const;

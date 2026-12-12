@@ -953,10 +953,12 @@ bool RecordBodyNames(const CacheDescription* d, std::vector<std::string>& names)
 }
 
 // Exact species identity is a qualification gate, not a thermochemistry model.
-// Surrogate routing must first supply target-anchored sensible enthalpies.
+// A nine-channel aggregate cannot recover the substep temperatures needed
+// to retarget h_s. Require a producer that already solved against the target
+// gas, then preserve its heat and mass bytes through dose accounting.
 class SpeciesSourceRouter final : public IPortAdapter {
 public:
- explicit SpeciesSourceRouter(V parameters):parameters_(std::move(parameters)) {}
+ SpeciesSourceRouter(V parameters,bool surrogate):parameters_(std::move(parameters)),surrogate_(surrogate) {}
  bool Handles(const PortDeclaration& offer,const PortDeclaration& accept) const override {
   std::string error;return offer.codec=="grid.v1" && PortsCompatible(offer,accept,error);
  }
@@ -973,10 +975,14 @@ public:
   accepted=std::make_shared<const Bytes>(offered);return true;
  }
  std::string Identity() const override {return PortAdapterIdentity(SpeciesSourceRouterAdapterId,"1",parameters_);}
- std::string Fidelity() const override {return "predictive";}
- std::string Scope() const override {return "byte-identical source transfer between explicitly identical vapor species; no surrogate thermochemistry";}
+ std::string Fidelity() const override {return surrogate_?"preview":"predictive";}
+ std::string Scope() const override {
+  return surrogate_?"preview_only: producer uses target fuel sensible enthalpy":
+   "byte-identical source transfer between explicitly identical vapor species";
+ }
 private:
  V parameters_;
+ bool surrogate_;
 };
 std::shared_ptr<const IPortAdapter> MakeSpeciesSourceRouter(const V& parameters,const PortAdapterContext& context,std::string& error)
 {
@@ -984,8 +990,33 @@ std::shared_ptr<const IPortAdapter> MakeSpeciesSourceRouter(const V& parameters,
  const auto source=p.Text("source_species",""),target=p.Text("target_species","");
  if(!p.Finish())return nullptr;
  if(source.empty()||target.empty()){error="species_source_router: explicit nonempty source_species and target_species are required";return nullptr;}
- if(source!=target){error="species_source_router: surrogate routing requires target-anchored thermochemistry and is not available yet";return nullptr;}
- auto router=std::make_shared<SpeciesSourceRouter>(p.Effective());
+ const bool surrogate=source!=target;
+ bool anchored=false;
+ if(context.offering && !context.offering->physicalRecords.empty()) {
+  V record;
+  if(!RISECBOR64::DecodeCanonical(context.offering->physicalRecords,record,&error))return nullptr;
+  const auto text=[&](const char* key) {
+   const auto* v=record.GetType()==V::Map?record.Find(key):nullptr;
+   return v && v->GetType()==V::Text?v->GetText():std::string();
+  };
+  if(text("format")=="dispersed.parcels.record.v1") {
+   const auto native=text("vapor_species");
+   const auto routed=text("target_species");
+   if(native!=source || (routed.empty()?native:routed)!=target) {
+    error="species_source_router: route disagrees with parcel source or target species";
+    return nullptr;
+   }
+   anchored=!routed.empty() && text("qualification")=="preview_only";
+  }
+ }
+ if(surrogate) {
+  const auto fuel=[](const std::string& id){return id=="CH4" || id=="C3H8" || id=="C7H16,n-heptane";};
+  if(!anchored || !fuel(source) || !fuel(target) || !context.offer || context.offer->quantity!="continuum_sources") {
+   error="species_source_router: surrogate transfer requires target-anchored preview_only fuel records";
+   return nullptr;
+  }
+ }
+ auto router=std::make_shared<SpeciesSourceRouter>(p.Effective(),surrogate);
  if(!context.offer||!context.accept||!router->Handles(*context.offer,*context.accept)){error="species_source_router: compatible source and target schemas are required";return nullptr;}
  return router;
 }

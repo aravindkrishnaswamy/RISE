@@ -42,7 +42,7 @@ struct Reader {
  bool Done()const{return valid && offset==bytes.size();}
 };
 struct Config {
- V effective;std::string key,emitterName;
+ V effective;std::string key,emitterName,targetSpecies;
  MeshFrame emitterMesh;std::vector<double> emitterArea;
  SubstanceRecord substance;GridDomain grid;MediumSample ambient;
  Vec3 position{},velocity{};
@@ -87,7 +87,8 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
   }else {
    if(v.GetType()!=V::Text || std::find(p.values.begin(),p.values.end(),v.GetText())==p.values.end())return Fail(error,"invalid parcel enum: "+p.name);canonical=v;
   }
-  all.emplace_back(p.name,canonical);if(p.keyed && !(p.name=="emission_rate" && canonical.GetFloat()==0))effective.emplace_back(p.name,canonical);
+  all.emplace_back(p.name,canonical);if(p.keyed && !(p.name=="emission_rate" && canonical.GetFloat()==0) &&
+   !(p.name=="target_species" && canonical.GetText()=="native"))effective.emplace_back(p.name,canonical);
  }
  if(const auto* emitter=authored.Find("emitter_input")) {
   if(emitter->GetType()!=V::Text || emitter->GetText().empty())return Fail(error,"emitter_input must name a scene object");
@@ -98,6 +99,8 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  auto count=[&](const char* name){return values.Find(name)->GetIntegerArgument();};
  auto vector=[&](const char* name){Vec3 result{};for(unsigned a=0;a<3;++a)result[a]=values.Find(name)->GetArray()[a].GetFloat();return result;};
  if(!FindSubstance(values.Find("substance")->GetText(),c.substance,error))return false;
+ c.targetSpecies=values.Find("target_species")->GetText();
+ if(!c.substance.RouteFuelVapor(c.targetSpecies,error))return false;
  c.frames=count("frames");c.count=count("parcel_count");c.substeps=count("substeps");c.workers=static_cast<unsigned>(count("workers"));c.producerTag=static_cast<std::uint8_t>(count("producer_tag"));
  c.interval=1/real("frame_rate");c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
  c.emissionRate=real("emission_rate");
@@ -197,8 +200,14 @@ bool ParcelSolver::Configure(const V& parameters,const ISceneInputs& inputs,Solv
  cap.fidelityLimit="Phase 1 standalone parcel/continuum exchange; no qualified coupled fire evidence or scene surface deposition";
  cap.memoryEstimate=candidate.maximumCount*2048+candidate.Cells()*512;
  d.evidence.fidelity="preview";
- if(!RISECBOR64::Encode(V::MapValue({{"format",V::String("dispersed.parcels.record.v1")},{"substance",V::String(candidate.substance.id)},
- {"vapor_species",V::String(candidate.substance.vaporSpeciesId)},{"density",V::Float(candidate.substance.density)}}),d.cache.physicalRecords,&error))return false;
+ V::Members record={{"format",V::String("dispersed.parcels.record.v1")},{"substance",V::String(candidate.substance.id)},
+ {"vapor_species",V::String(candidate.substance.vaporSpeciesId)},{"density",V::Float(candidate.substance.density)}};
+ if(!candidate.substance.routedVaporThermo.empty()) {
+  record.emplace_back("target_species",V::String(candidate.targetSpecies));
+  record.emplace_back("qualification",V::String("preview_only"));
+  cap.fidelityLimit="preview_only: surrogate fuel modeled with target vapor sensible enthalpy";
+ }
+ if(!RISECBOR64::Encode(V::MapValue(record),d.cache.physicalRecords,&error))return false;
  c_=std::move(candidate);configured_=true;description=std::move(d);return true;
 }
 bool ParcelSolver::Emit(ParcelState& parcels,double offset,std::string& error)const {

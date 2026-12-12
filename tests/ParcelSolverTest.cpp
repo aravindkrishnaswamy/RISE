@@ -1,5 +1,7 @@
 // Phase 1 solver lifecycle gates: independent codec observations and exact replay.
 #include "../src/Library/Simulation/Parcels/ParcelSolver.h"
+#include "../src/Library/Simulation/Parcels/SubstanceRecord.h"
+#include "../src/Library/Simulation/SimulationPortAdapters.h"
 #include "../src/Library/Simulation/Parcels/ParcelParameterSchema.h"
 #include "../src/Library/Simulation/SimulationPoints.h"
 #include "../src/Library/Simulation/Fire/FireRunHostMemory.h"
@@ -463,6 +465,59 @@ void ContinuousInjection()
 	Check(!New(Changed(Changed(parameters, "frames", V::Unsigned(1000000)),
 		"emission_rate", V::Float(1000000)), description, error), "unaffordable birth inventory refused before Start");
 }
+void PreviewFuelRouting()
+{
+	std::string e;
+	SolverDescription d;
+	const V parameters = V::MapValue({
+		{"frames", V::Unsigned(2)}, {"frame_rate", V::Float(32)}, {"substeps", V::Unsigned(1)},
+		{"substance", V::String("heptane")}, {"temperature", V::Float(325)},
+		{"ambient_temperature", V::Float(500)}, {"head_floor", V::Float(250)},
+		{"radius", V::Float(1e-4)}, {"multiplicity", V::Float(1e10)},
+		{"target_species", V::String("C3H8")}});
+	auto solver = New(parameters,d,e);
+	Sink sink;
+	bool ok = solver && solver->Start(e) && Finish(*solver,sink,e);
+	Check(ok, "preview heptane source can solve directly against propane vapor " + e);
+	if (!ok) return;
+	const auto from = Parcels::ContinuumSourcesPort();
+	const auto to = Parcels::ContinuumSourcesPort(false);
+	PortAdapterContext context{&from,&to,&d.cache,nullptr};
+	const auto route = V::MapValue({{"source_species",V::String("C7H16,n-heptane")},{"target_species",V::String("C3H8")}});
+	Check(RegisterBuiltinPortAdapters(e), "species router available");
+	auto adapter = CreatePortAdapter("species_source_router",route,context,e);
+	std::shared_ptr<const Bytes> delivered;
+	const auto& raw = sink.frames[{1,"continuum_sources"}];
+	ok = adapter && adapter->Fidelity()=="preview" && adapter->Scope().find("preview_only")!=std::string::npos
+		&& adapter->Convert(from,to,raw,{},delivered,e) && delivered && *delivered==raw;
+	Check(ok, "verified target-anchored source reaches only preview coupling " + e);
+	GridFrame frame;
+	Parcels::SubstanceRecord target,source;
+	ok = ok && DecodeGrid(*delivered,1u<<20,frame,e) && Parcels::FindSubstance("propane",target,e)
+		&& Parcels::FindSubstance("heptane",source,e);
+	double mass=0,enthalpy=0;
+	for (const auto& c : frame.channels) {
+		const double integral = F32(c.blocks.empty()?c.background[0]:c.blocks[0].values[0]) / 32;
+		if (c.name=="mass_rate_fuel") mass=integral;
+		if (c.name=="enthalpy_rate") enthalpy=integral;
+	}
+	// A dense sub-boiling spray consumes all Stage 2B headroom. Only the
+	// Eulerian target reference closes the anchored cell-energy equation.
+	const double budget=0.45*1.1766*1006*(500-250);
+	const double targetSpent=mass*target.VaporEnthalpy(250)-enthalpy;
+	const double nativeSpent=mass*source.VaporEnthalpy(250)-enthalpy;
+	Check(ok && mass>0 && std::abs(targetSpent-budget)<1e-6*budget && std::abs(nativeSpent-budget)>1e-3*budget,
+		"preview enthalpy and thermal limiter close against target propane, not native heptane "
+		+std::to_string(targetSpent)+" native "+std::to_string(nativeSpent)+" expected "+std::to_string(budget));
+	Check(!CreatePortAdapter("species_source_router",Changed(route,"target_species",V::String("CH4")),context,e)
+		&& !CreatePortAdapter("species_source_router",Changed(route,"source_species",V::String("C3H8")),context,e),
+		"router rejects false target or a forged exact-species claim");
+	SolverDescription ignored;
+	Check(!New(Changed(parameters,"target_species",V::String("H2O")),ignored,e),
+		"no surrogate mapping between water and fuel");
+	Check(bool(New(Changed(parameters,"target_species",V::String("CH4")),ignored,e)),
+		"preview also supports Eulerian methane");
+}
 }
 int main(){
  std::string error;
@@ -713,6 +768,7 @@ int main(){
 		CachedParcelDose(fps, ExchangeOrder::GaussSeidel);
 		CachedParcelDose(fps, ExchangeOrder::Jacobi);
 	}
+ PreviewFuelRouting();
  ContinuousInjection();
  RealParcelFinalInterval();
  for(bool im:{false,true})for(bool fr:{false,true}){RevCgClosure(im,fr,3,24);RevCgClosure(im,fr,4,30);}

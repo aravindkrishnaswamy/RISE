@@ -12,6 +12,7 @@ ParameterSchema BuildSchema() {
  };
  add("backend",SchemaType::Enum,"cpu","","Portable CPU backend",0,0).values={"cpu"};
  add("substance",SchemaType::Enum,"water","","One physical substance for this parcel population",0,0).values={"water","propane","heptane","ice","char_ember"};
+ add("target_species",SchemaType::Enum,"native","","Eulerian fuel used for preview sensible enthalpy and thermal limits; native preserves physical identity",0,0).values={"native","CH4","C3H8","C7H16,n-heptane","H2O"};
  add("frames",SchemaType::Count,"121","","Number of output frames including time zero",1,1000000);
  add("frame_rate",SchemaType::Real,"30","Hz","Output rate; frame i is at i / frame_rate",1e-6,1000000);
  add("substeps",SchemaType::Count,"8","","Synchronized substeps per output interval",1,100000);

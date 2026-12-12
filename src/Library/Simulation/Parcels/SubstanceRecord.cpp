@@ -114,8 +114,28 @@ bool ValidThermo(const std::vector<ThermalSegment>& table) {
 }
 }
 
-double SubstanceRecord::VaporEnthalpy(double t) const {return EvaluateH(vaporThermo,t);}
-double SubstanceRecord::VaporCp(double t) const {const auto* s=Segment(vaporThermo,t);return s?static_cast<double>(Cp(*s,t)):0;}
+bool SubstanceRecord::RouteFuelVapor(const std::string& target,std::string& error)
+{
+ if(target=="native" || target==vaporSpeciesId) {
+  routedVaporThermo.clear();
+  return true;
+ }
+ const FireThermochemistrySpecies* gas=nullptr;
+ if(hasVaporPhase && vaporSpeciesId!="H2O") {
+  if(target=="CH4")gas=FireSimulationMethaneRecord::PhysicalV1().FindSpecies("CH4");
+  else if(target=="C3H8")gas=FireSimulationMethaneRecord::PhysicalPropaneV1().FindSpecies("C3H8");
+  else if(target=="C7H16,n-heptane")gas=FireSimulationThermochemistryRecord::OpenSubsetV1().FindSpecies("C7H16,n-heptane");
+ }
+ if(!gas){error="surrogate routing requires two supported fuel species";return false;}
+ std::vector<ThermalSegment> table;
+ CopyThermo(*gas,table);
+ if(!ValidThermo(table)){error="invalid target vapor thermochemistry";return false;}
+ routedVaporThermo=std::move(table);
+ return Validate(error);
+}
+
+double SubstanceRecord::VaporEnthalpy(double t) const {return EvaluateH(routedVaporThermo.empty()?vaporThermo:routedVaporThermo,t);}
+double SubstanceRecord::VaporCp(double t) const {const auto* s=Segment(routedVaporThermo.empty()?vaporThermo:routedVaporThermo,t);return s?static_cast<double>(Cp(*s,t)):0;}
 double SubstanceRecord::LiquidEnthalpy(double t) const {return -latentHeatAtReference+liquidCp*(t-300);}
 double SubstanceRecord::CondensedEnthalpy(double t,double fraction) const {
  if(!hasVaporPhase)return EvaluateH(solidThermo,t);
