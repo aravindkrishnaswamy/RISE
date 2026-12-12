@@ -1955,6 +1955,7 @@ static double HarnessStateNumber(NSDictionary<NSString *, id> *d, NSString *key,
     s.renderPaused         = HarnessStateNumber(state, @"renderPaused", 0) != 0;
     s.renderRegion         = HarnessStateNumber(state, @"renderRegion", 0) != 0;
     s.historyNotice        = HarnessStateString(state, @"historyNotice");
+    s.editorTextDirty      = HarnessStateNumber(state, @"editorTextDirty", 0) != 0;
     s.simulationsMessage   = HarnessStateString(state, @"simulationsMessage");
     id recent = state[@"recentFiles"];
     if ([recent isKindOfClass:[NSArray class]]) {
@@ -1977,6 +1978,11 @@ static double HarnessStateNumber(NSDictionary<NSString *, id> *d, NSString *key,
         }
     }
     _controller->PublishHostWindowState(s);
+}
+
+- (void)setHarnessEditorTextDirty:(BOOL)dirty {
+    if (!_controller) return;
+    _controller->SetHostEditorTextDirty(dirty ? true : false);
 }
 
 - (NSString *)undoActionLabel {

@@ -330,8 +330,25 @@ final class RenderViewModel: ObservableObject {
     // nil while the ETA is still warming up or otherwise unavailable.
     @Published var remainingTime: TimeInterval? = nil
     @Published var logMessages: [LogMessage] = []
-    @Published var editorText: String = ""
-    @Published var editorOriginalText: String = ""
+    @Published var editorText: String = "" {
+        didSet { pushHarnessEditorTextDirty() }
+    }
+    @Published var editorOriginalText: String = "" {
+        didSet { pushHarnessEditorTextDirty() }
+    }
+    /// Doc 94 Q1 fix round: what the controller was last told about the scene
+    /// editor's unapplied text (nil = nothing yet, or a new bridge).
+    private var pushedHarnessEditorTextDirty: Bool? = nil
+
+    /// Doc 94 Q1 fix round: tell the controller the moment the scene editor
+    /// gains or loses unapplied text, so a harness's `app_state` reports the
+    /// unsaved work the window's own close prompt would.  Not @Published.
+    private func pushHarnessEditorTextDirty() {
+        let dirty = isEditorDirty
+        guard pushedHarnessEditorTextDirty != dirty, let vb = viewportBridge else { return }
+        pushedHarnessEditorTextDirty = dirty
+        vb.setHarnessEditorTextDirty(dirty)
+    }
     /// CST <-> scene-file live sync (item 1): true when the live CST has
     /// moved on (`getSceneTextVersionUuid:revision:` differs from the
     /// last-synced version) while the editor buffer has unsaved text
@@ -810,6 +827,9 @@ final class RenderViewModel: ObservableObject {
     /// have silently staled the menu bar.  Publish it directly.
     @Published private(set) var viewportBridge: RISEViewportBridge? = nil {
         didSet {
+            // Doc 94 Q1 fix round: a new scene's controller starts not knowing the editor's state.
+            pushedHarnessEditorTextDirty = nil
+            pushHarnessEditorTextDirty()
             if manualTimelineScrubActive {
                 _ = oldValue?.scrubTimeEnd()
                 manualTimelineScrubActive = false
@@ -2395,6 +2415,7 @@ final class RenderViewModel: ObservableObject {
             "renderRegion": isRegionProductionRender,
             "recentFiles": recentFiles,
             "historyNotice": historyNotice ?? "",
+            "editorTextDirty": isEditorDirty,
             "simulationsMessage": simulations.lastMessage,
             "simulationIssues": issues,
         ])
@@ -3362,7 +3383,6 @@ final class RenderViewModel: ObservableObject {
 
     func clearLog() {
         logMessages.removeAll()
-        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
         // Doc 94 Q1: `read_log` without a cursor shows what the drawer shows.
         RISEHarnessEndpointBridge.noteLogDrawerCleared()
     }
