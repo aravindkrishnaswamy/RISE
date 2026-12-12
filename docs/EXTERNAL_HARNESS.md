@@ -148,6 +148,10 @@ empty starter and opens it; `close_scene{}` is Clear Scene. All three:
 - are refused while the window has unsaved changes (its scene, or unsaved text in its scene editor):
   RISE never discards your work for a harness and never shows you a prompt on its behalf. The harness
   is told to call `save_scene` or to ask you;
+- are refused while the in-app chat holds an unsent message, an attachment or a proposal awaiting
+  review (ask the user); a switch resets that chat as your own Open does;
+- fail closed if the file the window loaded is not the one checked under the root (a folder or the
+  file replaced while it loaded): no harness session works on that scene, and the root does not move;
 - are refused, retriable, while the window is busy: a production render, a dialog or sheet, your
   playback, scrub, drag or edit in progress, a live simulation run that is yours or another harness
   client's, a save, or RISE's own agent at work. A request the window does not answer within 5 s is

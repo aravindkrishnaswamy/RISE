@@ -85,7 +85,7 @@ regular file with one link on the root's volume, reached without a symbolic link
 through the endpoint's scene-request hook (the bridge posts to the main queue and returns). The serve thread
 waits at most 5 s. It holds the server's session lock while it waits and no other lock; every host-thread
 endpoint entry that takes that lock (`Stop`, `SetAccess`, `AttachScene`, `DetachScene`, `SceneLoadFailed`)
-first abandons a waiting request, so the main thread never waits behind it. A request not decided in time
+first abandons a waiting request and blocks new ones until it returns (review P3), so the main thread never waits behind a scene request (it can still wait for one ordinary call in flight, bounded as before). A request not decided in time
 is abandoned; a late decision on it does nothing.
 
 **The decision (main thread), in order.** The window's own refusals (`RenderViewModel`): unsaved scene-editor
@@ -228,3 +228,83 @@ user's Clear Scene, and a long load of a large scene against the 60 s bound.
 162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 67 checks. No warnings in `make all`, any test
 build, or the Xcode `RISE-GUI` Development build. (`AbiAndCodeInvariantsTest` scans the worktree, so it must
 run after the Xcode DerivedData folder is removed: it counts the bundled skills copy as an unregistered surface.)
+
+### Q2 review fix round (2026-12-11)
+
+**P1-1: a folder swapped while the window loads.** The jail checks `rel` without following symbolic links, but
+the window loads the absolute path by name, later and on another thread. A folder replaced by a symlink in
+between made the window load a file outside the root, and the arrival then rooted sessions at the scene's own
+folder (the symlink's target), or, if the request had been cancelled first, pinned that folder as the user's root.
+- **What is recorded.** At acceptance (under the request lock) the checked leaf's device and inode, the pin and
+  `rel` go into `mHarnessLoad`, beside the request bookkeeping. It survives a cancel (Stop, SetAccess, another
+  scene first), so a late arrival of that path is still the harness's.
+- **On arrival** (`VerifyHarnessLoad_`): the Job's load identity (a stat of what it loaded) must be that inode,
+  AND a fresh symlink-free walk of `rel` under the pin must reach that inode at the same absolute path.
+- **Fail closed.** If either differs, no harness session works on the scene at all (`SceneRooting_::
+  HarnessUnverified`): every client's adapter is session-less, so nothing reads it, saves it or roots at it; the
+  answer to the waiting call is `load_failed` saying so, and the activity entry says "not the checked file".
+  `open_scene` / `new_scene` still work over it, under the user's root.
+- **A harness-caused attach never moves a root.** `mGrantedRoot` is set only by a user attach (and cleared by
+  Revoke). A verified harness scene is rooted ONLY at the granted root; when there is none (after a Revoke) its
+  sessions have no root (`SetDeclaredScenePath("")` with a reason), never the scene's own folder. Audit: the
+  only writers of `mGrantedRoot` are `SwapScene_`'s user branch and `Stop`; the only place containment is
+  armed from an attach is `CreateAdapter`, which follows `mSceneRooting`.
+- **Residual.** The window reads the file by path, so a swap that is put back between the read and the Job's
+  stat could show outside content with a matching identity. It needs write access to the root and exact timing;
+  the root itself still cannot move (it is never taken from the scene).
+- **Tests.** `AgentHarnessEndpointTest` 14: the reviewer's probe (a 400 ms load; `rename(sub, sub_real)`,
+  `symlink(outside, sub)` after acceptance), in both orders (during the load, and after a SetAccess cancel): the
+  window loads the outside file; `read_document` and `save_scene{copyTo}` are refused, nothing is written inside
+  or outside the root, `b.RISEscene` (only outside) does not exist under the root, and `a.RISEscene` opens
+  again. After a Revoke a harness-opened scene has no root and nothing can be written beside it.
+
+**P1-2: duplicate JSON keys.** `JsonValue::set` appended, and `find` took the last, so a rewritten result
+carried `status` twice. `set` now REPLACES an existing key in place (keeping its position). Objects under 32
+keys scan; from 32 keys an index (`shared_ptr<unordered_map>`, copy-on-write when a copy shares it) keeps `set`
+and `find` O(1) amortised: 200,000 keys set one by one take about 20 to 40 ms. A parsed object with a repeated
+key keeps it once (last value). Audit: the only producer of a duplicate on the wire was `tools/list` itself,
+`file_build_plan`'s `elements` added again by `WithStagedBuildParams`; the fix removes about 1 KB from every list
+that has it. Wire checks: `AgentHarnessEndpointTest` scans every response body (and every tool result text that
+is JSON, through HTTP and through `rise mcp`) with an independent scanner; `tools/harness_stress.py` parses every
+message and result with an `object_pairs_hook` that records duplicates.
+
+**P2: the in-app chat.** A switch resets the in-app chat exactly as the user's own Open does (`sceneClosed`:
+transcript, input, attachments, proposals). The transcript going is accepted. Work the user has not sent or
+approved is not: `RenderViewModel` refuses (not retriable, "ask the user") while the chat has an unsent draft,
+an attachment or a pending proposal.
+
+**P3.**
+- **Block, not only abandon.** Every host-thread entry that takes the session lock (`Stop`, `SetAccess`,
+  `SwapScene_`, `SceneLoadFailed`) holds a scene-request block (`SceneRequestBlock_`) for its whole run; a
+  request submitted meanwhile is refused at once (checked under `mSceneRequestMutex`), so none can register just
+  after the abandon and keep the main thread waiting 5 s.
+- **What a switch loses, as the user's own Open does.** Named views and the Home view, a production render
+  shown only in the window (not saved with File > Save Rendered Image or the scene's file output), an
+  uncommitted Properties field, the in-app chat's transcript, viewport layout state tied to the scene. The window
+  cannot tell whether a finished production render was written to disk by the scene's own file output, so a
+  switch is not refused for it; this is the harness's to know (ask the user before switching away from a render
+  they have not seen saved).
+- `close_scene` is `destructiveHint:true`.
+- The Full-control confirmation says a harness switch disconnects other connected tools and resets the chat.
+
+**`tools/list` after the fix round** (the duplicate `elements` gone): Headless/Commit 56 tools, 64,218 bytes;
+GuiFull/Commit 58, 65,111 (gate 80,000; `open_scene` 582, `close_scene` 402, `new_scene` 604); Headless/Read 56,
+65,175; Headless/Propose 39, 45,783; GuiReview 22, 29,141.
+
+**Red-proofs of the fix round** (temporary edits, reverted; `git status` clean after each).
+
+| Mutation | Failing assertions |
+|---|---|
+| `VerifyHarnessLoad_` always true | both probe orders: "the open_scene answer says the loaded file is not the checked one", "P1-1 MONEY: no session reads the outside file", "nothing can be saved from it", "the session opens a checked scene again" (10) |
+| a harness-caused attach pins its own folder as the granted root | the probes ("the root did not move to the outside folder", "no session reads the outside file", ...) and every later root check (22) |
+| a verified harness scene with no granted root falls back to its own folder | "P1-1: after a Revoke a harness-opened scene has NO root", "... and nothing can be written beside it" |
+| `JsonValue::set` appends again | `AgentMcpAdapterTest`: "P1-2 a second set replaces in place", "a parsed duplicate key is held once", "an indexed object replaces in place"; `AgentHarnessEndpointTest`: "P1-2 no response ... carried a JSON key twice (... `elements` in tools/list)"; `harness_stress.py`: "no JSON object ... carried a key twice (duplicates: ['elements'])" |
+| `SubmitSceneRequest_` ignores the scene-request block | "review P3: a request while a host-thread entry holds the block is refused at once (3001 ms)" |
+
+P2 (the chat refusal) lives in `RenderViewModel` and has no test seam without a window; it compiles warning-free.
+
+**Suites (fix round, final tree).** `AgentHarnessEndpointTest` 682 (section 14 to 14c: 95), `AgentMcpAdapterTest`
+7,407 (fewer than before: the duplicated `elements` property was checked twice), `AgentLiveReadTest` 375,
+`AgentLiveCommitTest` 888, `AgentSkillsTest` 626, `AgentCliStdioSuiteTest` (13 + 40), `AbiAndCodeInvariantsTest`
+428, `BuildParityTest` 36, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 68
+checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
