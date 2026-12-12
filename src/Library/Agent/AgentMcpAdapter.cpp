@@ -744,9 +744,9 @@ namespace RISE
 				// Doc 93 P3: the in-app path asks the provider for the picture.
 				{ "imagine_scene", "imagePath", "PNG or JPEG you generated, relative to the project root. Omit it to be told how to supply one.", "" },
 				// Doc 94 Q6: the window's Render Animation, Render Region, Resume, Reset and Record.
-				{ "render_job_start", "frames", "OPTIONAL: the animation's frames start..end (end omitted: the last) every step, a file each (<name>NNNN.<ext>), as Render Animation. Not with region.", "{start,end,step}" },
+				{ "render_job_start", "frames", "OPTIONAL: animation frames start..end (default: the last) every step, a file each (<name>NNNN.<ext>). Not with region.", "{start,end,step}" },
 				{ "render_job_start", "region", "OPTIONAL film pixels {x,y,w,h} of one frame, the rest left empty, as Render Region.", "{x,y,w,h}" },
-				{ "sim_bake", "resume", "OPTIONAL, with simulation: only continue its partial cache (never rebake); refused unless it is a partial one of the current key.", "b" },
+				{ "sim_bake", "resume", "OPTIONAL, with simulation: only continue its partial cache of the current key (never rebake); else refused.", "b" },
 				{ "sim_live_start", "reset", "OPTIONAL: restart your own run of it from its first frame.", "b" },
 				{ "sim_live_start", "record", "OPTIONAL: also write its frames to its cache (inside <root>/caches/), replacing it; restarts your run if attached.", "b" },
 			};

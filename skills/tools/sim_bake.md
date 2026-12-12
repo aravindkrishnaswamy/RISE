@@ -22,6 +22,10 @@ A simulation too large for this process to work its key out (`sim_list`: `unchec
 
 The bake starts later than the call and reads the file then. If you saved a change to its simulations in the meantime (a cache moved, a group or an upstream added or changed, a parameter edited), the job ends `failed` with "scene mismatch" before it writes a cache: call `sim_bake` again for the scene as it is now. Do not edit the simulations of a scene while its bakes are queued.
 
+## Resuming only: `resume:true`
+
+`sim_bake{simulation, resume:true}` is the Simulations panel's Resume: it continues the simulation's partial cache from its checkpoint and never rebakes or replaces it. It is refused (ok:false, nothing queued) when there is nothing to resume (no cache, a complete one, or a stale one of another key: bake it without `resume`), for a simulation that bakes only in a coupled run (`simulation_group` member or `port_source`: bake the run, which continues its own checkpoint), and by every rule above (saved file, cache inside `<root>/caches/`, the limits; it counts as one of your four bakes). The worker checks again before it appends: if the cache is by then not a partial one of the key the scene file plans, the job ends `failed` with "nothing to resume" and writes nothing. It takes no `all`, `staleOnly` or `force`.
+
 ## What it replaces
 
 `force`, or a parameter that changed since the last bake, REPLACES the simulation's existing cache, including one the user baked. Ask before you rebake something the user may want to keep.
@@ -42,6 +46,7 @@ The job carries your session's label (`job.requester`). `sim_cancel` reaches onl
 - `all` (boolean): OPTIONAL. true: bake every simulation that has a solver.
 - `staleOnly` (boolean): OPTIONAL, with all:true: only the simulations that are not complete with their current key.
 - `force` (boolean): OPTIONAL. Rebake the named simulation(s) even when complete (not their upstreams).
+- `resume` (boolean): OPTIONAL, with `simulation`: only continue its partial cache (above).
 
 ## Example
 

@@ -875,3 +875,76 @@ templates (the sky among them): **876 steps checked, 876 exact** (354 of them en
 | No camera-size refresh after undo / redo | T2o "the cached camera size follows the undo" (32 vs film 960) |
 | Remove Environment clears to no map (the old rule) | T2p: "keeps the sky's map live", "and so do its undo and redo" |
 
+
+### Q6 as built (2026-12-11, branch `q6-render-sim`, pending review)
+
+The window's Render Animation, Render Region, the Simulations panel's Resume, Reset and Record, for a harness. No new
+verb: four optional arguments on three existing ones. Library: `RenderJobManager` (request, rewrite, worker,
+delivery), `AgentRpc` (`render_job_start`, activity), `AgentSimulation` (`sim_bake`, `sim_live_start`),
+`SimulationBakeManager::Resume` (a policy overload), `SceneSimulationWorker` (a confined resume), `CacheWriter::
+RequireDirectory`, `InProcessHost::Record`, `LiveSimulation::CreateFor*Simulation` (a recording from the first frame),
+`SceneEditController::HarnessLiveStart` (`HarnessLiveOptions`), `AgentMcpAdapter` (external-only properties). No
+Swift or Objective-C changed. Guides: `skills/tools/{render_job_start,sim_bake,sim_live_start}.md`.
+
+**Animation jobs: `render_job_start{frames:{start?, end?, step?}}`.** The worker loads the snapshot as before, reads
+the active animation as the window's Render Animation does (`GetAnimationOptions`), and renders frame indices `start`
+to `end` (default: the last) every `step` (default 1) with `RasterizeAnimationUsingOptions(frame)`, each at its own
+scene time, into one `file_rasterizeroutput` with `multiple TRUE`: one file per frame, `<stem>NNNN.<ext>` (and
+`<stem>_denoisedNNNN`). The default stem is a folder per job, `rendered/<scene>-<jobId>/frame`; `output:"walk.png"`
+gives `rendered/walk0000.png`. Progress is frames done of total (`job.frames {start,end,step,done,total}`; `progress`
+counts within the frame), written by the worker to its status file. The same machinery throughout: the out-of-process
+worker, the private job directory, the output jail, status/wait/cancel, the wall-clock limit and the disk cap.
+- **The budget covers every frame.** With `end` given, Start multiplies the frame's pixel-samples by the count and
+  refuses over the budget (and over 10,000 frames, `kRenderJobMaxFrames`). With `end` open the count is the scene's,
+  known only after the load: the worker gets the budget and the per-frame cost in `job.json` and fails, before
+  rendering any frame, when the total is over it. A range past the animation fails with its frame count.
+- **Delivery checks every target first.** A frame file that exists (or a link planted at one) refuses the whole
+  delivery before anything is copied; with `end` given, Start refuses an existing frame file at once.
+- **No movie.** The window's movie writer (`MovieRasterizerOutput`, AVFoundation) lives in the GUI bridge, not in
+  `rise`; an out-of-process job writes frames only, and the guide says so.
+
+**Region jobs: `render_job_start{region:{x,y,w,h}}`.** Film pixels of the job's film (its `width`/`height` if given),
+as `setInteractiveRegion*` / `rasterizeRegion...` take them; the worker calls `RasterizeRegion` with the inclusive
+rectangle and the rest of the image stays empty. The rewrite refuses a rectangle not inside the film and a region for
+an active (last) rasterizer that ignores regions (`mlt_rasterizer`, `mlt_spectral_rasterizer`: `HonorsRegion` false,
+the window's `productionRasterizerHonorsRegion`); the worker checks `HonorsRegion()` again (an `auto_rasterizer`'s
+delegate). The budget counts the region's pixels. `frames` and `region` together are refused.
+
+**Bake resume: `sim_bake{simulation, resume:true}`.** The panel's Resume (`rise-sim resume`), held to P1's rules for a
+harness bake by `SimulationBakeManager::Resume(scene, simulation, policy, ...)`: the same request checks as
+`sim_bake` (a project root, the root by identity, the saved file, no change on disk), then, under the manager's lock,
+the cache is judged by the session's `admit` on the directory it RESOLVES to and pinned as a literal
+(`--expect-cache`, `--expect-upstream`, `--expect-root`, with `--expect-key` / `--expect-configuration`), the label
+and its limits go on the worker (`--requester`, `--wall-limit`, `--disk-limit`), and it counts against the four
+shared harness bakes. It never rebakes or replaces: refused when there is nothing to resume (missing, complete or
+stale), for a simulation that bakes only in a coupled run (a `simulation_group` member or `port_source`: bake the
+run, which continues its own checkpoint), and for a labelled resume with no cache policy. The confined worker then
+checks again before it appends: a cache that is by then not a partial one of the key the file plans (or a failed
+bake's partial cache of it) ends the job `failed`, "nothing to resume ... nothing was written", where an unconfined
+resume still answers "nothing to resume" and finishes (the user's Resume is unchanged). `all`, `staleOnly` and
+`force` with `resume` are -32602. The in-app `sim_bake` is unchanged (its schema has no `resume`).
+
+**Live Reset and Record: `sim_live_start{simulation, reset?, record?}`** (GuiFull; hidden for Headless, so -32602).
+Both go through `HarnessLiveStart` with `HarnessLiveOptions`, so every P5 rule holds: `HarnessMayDrive_` before and
+after the setup, the setup on its own thread (abandoned on a revoke or a takeover), the size estimate, the epoch.
+- `reset:true` replaces the caller's own attached run of that simulation: a fresh run is set up off every lock, then,
+  under the playback-control lock, the old run is ended (`EndHarnessRunLocked_`) and the new one attached and played.
+  The playhead the user had before the FIRST run is kept, so whenever the run ends the playhead goes back there.
+  Refused without a run of the caller's own; a run the user took over is the user's (refused as P5 refuses).
+- `record:true` also writes every frame to a new cache generation, sealed at the run's end (the window's Record,
+  which replaces the cache there). The agent judges the cache as `sim_bake` does (`WhyExternalBakeRefused` on the
+  resolved directory: strictly inside `<root>/caches/`, the root opened by its pin) and passes the canonical path
+  down; the setup thread refuses when the scene's `cache` no longer resolves to it, and the writer is bound to it:
+  `CacheWriter::RequireDirectory` makes the directory it opens (and writes through) be exactly that path, so a
+  component swapped for a link after the judgement is refused instead of followed. With the caller's run attached it
+  restarts it, recording; while that run already records it is refused (its writer holds the cache's lock). The run
+  carries the harness store limit, so it stops at 1 GiB of stored frames and the cache stays partial. The result
+  adds `recording:true, cache:"caches/<name>"`; a reset adds `reset:true`. The activity entry reads `flag (reset)`
+  or `flag (recording)`.
+- Recording runs the solver's validation cases at Configure (a labelled cache needs them), so a record can take
+  longer to set up than a plain run; the 20 s setup bound and the abandonment rules are P5's.
+
+**`tools/list`** (gates: GuiFull 80,000, Headless 68,000): GuiFull/Commit 62 tools, 68,115 bytes (+916 against
+the last recorded 67,199); Headless/Commit 58, 66,051 (+655); Headless/Read 58, 67,008 (+655, 992 under its gate);
+Headless/Propose 41, 47,616 (+655); GuiReview/Propose unchanged, 22, 29,141. The new properties are external-only
+(`kExternalOnlyProps`, now with boolean and integer-object kinds), so the InProcess schema is the in-app one.

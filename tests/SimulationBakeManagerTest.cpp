@@ -2379,6 +2379,138 @@ void TestRigidRefresh(const fs::path& root)
 // own (a stat of the manifest, no verification): the job says so, the counter
 // and the frames generation move, the status reads missing, and the refresh
 // drops the frames the consumer still showed.
+// ---------------------------------------------------------------- Q
+
+// Doc 94 Q6: the Simulations panel's Resume for a harness (sim_bake{resume:true}): confined as a labelled bake.
+void TestHarnessResume(const fs::path& root)
+{
+	std::printf("Q6: a harness resumes a partial bake, confined (doc 94 Q6)\n");
+	using J = JsonValue;
+	SimulationBakeManager& m = SimulationBakeManager::Instance();
+	m.SetSettings(Settings(root));
+	const fs::path dir = fs::weakly_canonical(PrivateDir(root, "resume"));
+	const fs::path outside = fs::weakly_canonical(PrivateDir(root, "resume-outside"));
+	const fs::path scene = dir/"res.RISEscene";
+	const std::string label = "harness:claude-code#7";
+	WriteText(scene, std::string(Header) + Camera() + Cloth("flag", 12, Pace(70)) + Consumer("geo_flag", "flag.surface") +
+		Cloth("out", 12, Pace(70) + "\tcache\t" + (outside/"out").string() + "\n", "0.6 1 0.5"));
+	std::string error;
+	auto mcp = External(scene, label.c_str(), Agent::McpSessionClass::Headless);
+	if (!mcp) return;
+	const auto resume = [&](const char* sim) { return Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString(sim)}, {"resume", J::MakeBool(true)}})); };
+	// Shape: one named simulation, nothing else.
+	for (const auto& bad : {Obj({{"all", J::MakeBool(true)}, {"resume", J::MakeBool(true)}}),
+	                        Obj({{"simulation", J::MakeString("flag")}, {"force", J::MakeBool(true)}, {"resume", J::MakeBool(true)}}),
+	                        Obj({{"simulation", J::MakeString("flag")}, {"resume", J::MakeString("yes")}})})
+	{
+		const JsonValue e = Tool(*mcp, "sim_bake", bad);   // the envelope's error, or the isError result's text
+		Check((e.has("error") ? e.get("error").get("code") : e.get("code")).asNumber() == -32602,
+			"sim_bake " + Agent::JsonSerialize(bad) + " is -32602", Agent::JsonSerialize(e));
+	}
+	JsonValue r = resume("flag");
+	Check(r.has("ok") && !r.get("ok").asBool() && r.get("message").asString().find("nothing to resume") != std::string::npos &&
+		!fs::exists(dir/"caches"/"flag"), "nothing baked yet: resume is refused and writes nothing", Agent::JsonSerialize(r));
+	// A labelled bake, stopped at a checkpoint.
+	r = Tool(*mcp, "sim_bake", Obj({{"simulation", J::MakeString("flag")}}));
+	const std::uint64_t first = static_cast<std::uint64_t>(r.get("jobId").asNumber());
+	BakeJob j;
+	Check(r.get("ok").asBool() && WaitFor([&] { m.Job(first, j); return j.state == BakeJobState::Running && j.framesWritten >= 3; }, 20),
+		"the harness's bake runs", Describe(j));
+	r = Tool(*mcp, "sim_cancel", Obj({{"jobId", J::MakeNumber(static_cast<double>(first))}}));
+	j = WaitJob(m, first, 20);
+	Check(j.state == BakeJobState::Stopped && j.resumable && j.framesWritten < 12, "stopped, resumable", Describe(j));
+	const std::uint64_t stoppedAt = j.framesWritten;
+	// The shared limit counts a resume.
+	{
+		BakeManagerSettings none = Settings(root);
+		none.labelledBakesAtOnce = 0;
+		m.SetSettings(none);
+		r = resume("flag");
+		Check(!r.get("ok").asBool() && r.get("message").asString().find("too many bakes") != std::string::npos,
+			"a resume counts against the harness bake limit", Agent::JsonSerialize(r));
+		m.SetSettings(Settings(root));
+	}
+	r = resume("flag");
+	const std::uint64_t resumed = static_cast<std::uint64_t>(r.get("jobId").asNumber());
+	Check(r.get("ok").asBool() && resumed != first && r.get("jobs").size() == 1 && r.get("jobs").at(0).get("resume").asBool(),
+		"sim_bake{resume:true} continues it", Agent::JsonSerialize(r));
+	j = WaitJob(m, resumed, 30);
+	Check(j.state == BakeJobState::Finished && j.resume && j.requester == label && j.framesWritten == 12,
+		"MONEY: the resume finishes the partial cache, labelled with the session", Describe(j) + " requester " + j.requester);
+	{
+		std::ifstream log(j.logFile);
+		std::string argv;
+		std::getline(log, argv);
+		Check(argv.find(" resume ") != std::string::npos && argv.find("--expect-cache flag=" + (dir/"caches"/"flag").string()) != std::string::npos &&
+			argv.find("--expect-root") != std::string::npos && argv.find("--expect-key flag=") != std::string::npos &&
+			argv.find("--requester " + label) != std::string::npos && argv.find("--wall-limit") != std::string::npos,
+			"MONEY: the resumed worker is confined: the cache literal, the root, the key, the label and the limits", argv);
+		Check(stoppedAt > 0 && argv.find("--force") == std::string::npos, "and it is a resume, never a rebake");
+	}
+	r = resume("flag");
+	Check(!r.get("ok").asBool() && r.get("message").asString().find("is complete") != std::string::npos, "a complete cache has nothing to resume",
+		Agent::JsonSerialize(r));
+	// A partial cache outside <root>/caches/ (the user's own bake, stopped) is not the harness's to append to.
+	{
+		BakeRequest user;
+		user.simulations = {"out"};
+		std::vector<std::uint64_t> ids;
+		Check(m.RequestBake(Snapshot(scene), user, ids, error) && ids.size() == 1, "the user bakes `out` outside the root", error);
+		if (!ids.empty()) {
+			WaitFor([&] { m.Job(ids[0], j); return j.state == BakeJobState::Running && j.framesWritten >= 2; }, 20);
+			m.Stop(ids[0], false, error);
+			j = WaitJob(m, ids[0], 20);
+			const auto before = Sealed(outside/"out");
+			r = resume("out");
+			Check(j.state == BakeJobState::Stopped && !r.get("ok").asBool() &&
+				r.get("message").asString().find("only inside " + (dir/"caches").string() + "/") != std::string::npos,
+				"MONEY: a partial cache outside <root>/caches/ is refused, as sim_bake refuses it", Agent::JsonSerialize(r));
+			Check(Sealed(outside/"out") == before && m.Jobs(SimulationBakeManager::SceneKey(scene)).back().id == ids[0],
+				"no job was queued and the outside cache is untouched");
+		}
+	}
+	// A coupled simulation resumes as its run (a hand-made snapshot: nothing starts).
+	{
+		BakeSceneSnapshot s;
+		s.scene = scene;
+		SceneSimulationStatus member, group;
+		member.name = "member"; member.keyword = "cloth_simulation"; member.solverId = "cloth.shell"; member.cacheDir = dir/"caches"/"member";
+		member.state = SceneSimulationState::Partial;
+		group.name = "grp"; group.keyword = kSimulationGroupKeyword; group.cacheDir = dir/"caches"/"grp"; group.upstream = {"member"};
+		s.simulations = {member, group};
+		BakeRequest policy;
+		policy.requester = label;
+		policy.admit = [](const SceneSimulationStatus&) { return std::string(); };
+		std::uint64_t id = 0;
+		Check(!m.Resume(s, "member", policy, id, error) && error.find("coupled run of simulation_group `grp`") != std::string::npos,
+			"a group member's resume is refused, naming the run to bake", error);
+		policy.admit = nullptr;
+		s.simulations = {member};
+		Check(!m.Resume(s, "member", policy, id, error) && error.find("needs a cache policy") != std::string::npos,
+			"a labelled resume without a cache policy is refused", error);
+	}
+	// The worker: a confined resume appends only to a partial cache of the key the file plans.
+	{
+		std::string log;
+		const auto sealed = Sealed(dir/"caches"/"flag");
+		const std::vector<std::string> confined = {"resume", "--expect-cache", "flag=" + (dir/"caches"/"flag").string(), "--", scene.string(), "flag"};
+		int rc = RunWorker(confined, log);
+		Check(rc != WorkerFinished && log.find("nothing to resume") != std::string::npos && log.find("complete") != std::string::npos &&
+			log.find("nothing was written") != std::string::npos, "MONEY: a confined resume of a complete cache fails and says so", log);
+		rc = RunWorker({"resume", "--", scene.string(), "flag"}, log);
+		Check(rc == WorkerFinished && log.find("nothing to resume") != std::string::npos, "(the user's own resume is unchanged: nothing to do)", log);
+		// The file now plans another key: the cache is stale, not this key's partial cache.
+		std::string changed = Cloth("flag", 12, Pace(70));
+		changed.replace(changed.find("substeps\t4"), 10, "substeps\t5");
+		WriteText(scene, std::string(Header) + Camera() + changed + Consumer("geo_flag", "flag.surface"));
+		rc = RunWorker(confined, log);
+		Check(rc != WorkerFinished && log.find("nothing to resume") != std::string::npos && log.find("stale") != std::string::npos,
+			"MONEY: a confined resume of a cache of another key fails, appending nothing", log);
+		Check(Sealed(dir/"caches"/"flag") == sealed, "the cache is byte for byte what it was");
+	}
+	TrackJobs(m);
+}
+
 void TestCacheDeleted(const fs::path& root)
 {
 	std::printf("D: a cache deleted outside the manager\n");
@@ -2525,6 +2657,7 @@ int main(int argc, char** argv)
 	TestControllerRefresh(root);
 	TestRigidRefresh(root);
 	TestCacheDeleted(root);
+	TestHarnessResume(root);
 	KillAll();
 	fs::remove_all(RISE::TestSupport::ScratchTestRoot("rise_bake_manager_"), ec);
 	std::printf("\n%d passed, %d failed (%.1f s)\n", passes, failures,

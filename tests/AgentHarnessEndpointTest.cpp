@@ -2849,6 +2849,179 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 	}
 }
 
+//! Doc 94 Q6: the Simulations panel's Reset and Record for a harness: sim_live_start{reset} and {record}.
+static void TestQ6LiveResetRecord( const std::string& dir )
+{
+	std::printf( "=== 13d. Q6 live Reset and Record under the P5 rules ===\n" );
+	using Clock = std::chrono::steady_clock;
+	const auto sleepMs = []( int ms ) { std::this_thread::sleep_for( std::chrono::milliseconds( ms ) ); };
+	const auto waitFor = [&]( const std::function<bool()>& done, int ms ) {
+		const Clock::time_point t0 = Clock::now();
+		while( !done() ) {
+			if( std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count() > ms ) return false;
+			sleepMs( 2 );
+		}
+		return true;
+	};
+	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }
+	const std::string outside = MakeDir( "q6_outside" );
+	const auto cloth = []( const std::string& name, const std::string& x, const std::string& cache ) {
+		return "\ncloth_simulation\n{\n\tname " + name + "\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes 121\n"
+			"\torigin " + x + " 1 0.5\n\tpace_ms 20\n\tpin u0v0\n\tpin u1v0\n\tcache " + cache + "\n}\n"
+			"\nsimulated_mesh_geometry\n{\n\tname " + name + "_mesh\n\tsource " + name + ".surface\n\tdouble_sided TRUE\n}\n"
+			"\nstandard_object\n{\n\tname " + name + "_obj\n\tgeometry " + name + "_mesh\n\tmaterial mat_diffuse\n}\n";
+	};
+	const std::string scenePath = WriteFile( dir + "/q6_scene.RISEscene", SceneText( "q6_marker" ) +
+		cloth( "flag", "-0.5", "caches/flag" ) + cloth( "out", "1.5", outside + "/out" ) );
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q6 live: the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q6_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q6 live: Start(Full): " + err );
+	int id = 600;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) return env;
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		return inner;
+	};
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto startLive = [&]( const std::string& sid, const std::string& args ) {
+		JsonValue v;
+		for( int i = 0; i < 500; ++i ) {
+			v = call( sid, "sim_live_start", args );
+			if( v.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			sleepMs( 20 );
+		}
+		return v;
+	};
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 300 ); };
+	const auto playing = [&]() { Implementation::PlaybackStatus st; C.GetPlaybackStatus( st ); return st.playing; };
+	const auto published = [&]() {
+		Implementation::LiveSimulationStatus ls;
+		for( int i = 0; i < 2000 && !C.GetLiveSimulationStatus( "flag_mesh", ls ); ++i ) sleepMs( 1 );
+		return ls;
+	};
+	const std::string flag = "{\"simulation\":\"flag\"}", reset = "{\"simulation\":\"flag\",\"reset\":true}",
+		record = "{\"simulation\":\"flag\",\"record\":true}";
+	const std::string root = std::filesystem::canonical( dir ).string(), cache = root + "/caches/flag";
+	const auto cacheFrames = [&]() {
+		RISE::Simulation::BakeSceneSnapshot snap;
+		std::string e;
+		C.GetSimulationBakeSnapshot( snap, true, e, false );
+		for( const auto& s : snap.simulations ) if( s.name == "flag" ) return static_cast<std::uint64_t>( s.framesAvailable );
+		return std::uint64_t( 0 );
+	};
+
+	const std::string sid = connect();
+	C.PlaybackSeek( 0.3 );   // where the user has the playhead
+	// Reset needs a run of the caller's own.
+	JsonValue r = call( sid, "sim_live_start", reset );
+	Check( !ok( r ) && r.get( "message" ).asString().find( "nothing to reset" ) != std::string::npos && C.LiveSimulationCount() == 0,
+	       "Q6 reset with no run of yours is refused: " + msg( r ) );
+	// Reset: the run starts again from its first frame and is still the caller's.
+	Check( ok( startLive( sid, flag ) ) && waitFor( [&]() { return published().framesPublished >= 30; }, 20000 ), "Q6 (premise) the harness's run plays" );
+	const std::string owner = C.HarnessPlaybackOwner();
+	const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+	r = startLive( sid, reset );
+	const std::uint64_t after = published().framesPublished;
+	Check( ok( r ) && r.get( "playing" ).asBool() && playing() && C.LiveSimulationCount() == 1 && C.HarnessPlaybackOwner() == owner && after < 20,
+	       "Q6 MONEY: reset restarts the caller's run from its first frame, still its own (" + std::to_string( after ) + " frames): " + msg( r ) );
+	{
+		const auto act = C.ListAgentActivity( 0 );
+		Check( act.size() > act0 && act.back().verb == "sim_live_start" && act.back().summary == "flag (reset)" && act.back().undoLabel.empty(),
+		       "Q6 the reset is in the Harness activity list: " + ( act.empty() ? std::string() : act.back().summary ) );
+	}
+	r = call( sid, "sim_live_start", "{\"simulation\":\"out\",\"reset\":true}" );
+	Check( !ok( r ) && r.get( "message" ).asString().find( "`flag` does" ) != std::string::npos && C.LiveSimulationCount() == 1 && playing(),
+	       "Q6 reset of another simulation is refused; the run plays on: " + msg( r ) );
+	r = call( sid, "sim_live_start", "{\"simulation\":\"out\",\"record\":true}" );
+	Check( !ok( r ) && r.get( "message" ).asString().find( "only inside " + root + "/caches/" ) != std::string::npos &&
+	       !std::filesystem::exists( outside + "/out" ) && C.LiveSimulationCount() == 1,
+	       "Q6 MONEY: record into a cache outside <root>/caches/ is refused and creates nothing: " + msg( r ) );
+	// Record: the caller's attached run restarts, writing its frames to its cache inside <root>/caches/.
+	Check( !std::filesystem::exists( cache ), "Q6 (premise) no cache yet" );
+	r = startLive( sid, record );
+	Check( ok( r ) && r.get( "recording" ).asBool() && r.get( "cache" ).asString() == "caches/flag" && published().recording &&
+	       C.HarnessPlaybackOwner() == owner, "Q6 record restarts the caller's run, recording to caches/flag: " + msg( r ) );
+	Check( waitFor( [&]() { return std::filesystem::exists( cache + "/manifest.cbor" ) && cacheFrames() >= 10; }, 20000 ),
+	       "Q6 MONEY: the recorded frames land in <root>/caches/flag (" + std::to_string( cacheFrames() ) + ")" );
+	Check( C.ListAgentActivity( 0 ).back().summary == "flag (recording)", "Q6 the record is in the activity list: " + C.ListAgentActivity( 0 ).back().summary );
+	r = call( sid, "sim_live_start", record );
+	Check( !ok( r ) && r.get( "message" ).asString().find( "already records" ) != std::string::npos && published().recording,
+	       "Q6 recording a run that already records is refused (its writer holds the cache): " + msg( r ) );
+	r = call( sid, "sim_live_stop", flag );
+	Check( ok( r ) && C.LiveSimulationCount() == 0 && C.HarnessPlaybackOwner().empty() && std::filesystem::exists( cache + "/manifest.cbor" ),
+	       "Q6 its stop ends the run; what it recorded stays: " + msg( r ) );
+	Check( std::fabs( C.Editor().LastSceneTime() - 0.3 ) < 1e-9, "Q6 MONEY: after a reset and a record the playhead is where the user had it: " +
+	       std::to_string( C.Editor().LastSceneTime() ) );
+	// The 1 GiB cap holds for a recording run: it stops at the (lowered) limit, the cache partial.
+	{
+		C.ForTest_SetHarnessStoreBytes( 64 * 1024 );
+		r = startLive( sid, record );
+		Check( ok( r ) && r.get( "recording" ).asBool(), "Q6 (premise) a fresh recording run under a 64 KiB store: " + msg( r ) );
+		Check( waitFor( [&]() { return C.LiveNotice( "flag" ).find( "1 GiB live limit" ) != std::string::npos; }, 20000 ),
+		       "Q6 MONEY: a harness's recording run stops at the store limit: " + C.LiveNotice( "flag" ) );
+		const std::uint64_t n = published().framesPublished;
+		sleepMs( 200 );
+		Check( published().framesPublished == n && n < 121 && cacheFrames() <= n, "Q6 and records no further (" + std::to_string( n ) + " frames)" );
+		C.ForTest_SetHarnessStoreBytes( SceneEditController::kHarnessRunBytes );
+		Check( ok( call( sid, "sim_live_stop", flag ) ) && C.LiveSimulationCount() == 0, "Q6 (cleanup) stop it" );
+	}
+	// Once the user takes a run over, a harness can neither reset nor record it.
+	{
+		Check( ok( startLive( sid, flag ) ), "Q6 (premise) a harness's run" );
+		C.PlaybackPause();   // the user's pause: the run is theirs now
+		const JsonValue a = call( sid, "sim_live_start", reset ), b = call( sid, "sim_live_start", record );
+		Check( !ok( a ) && !ok( b ) && a.get( "message" ).asString().find( "the user has `flag`" ) != std::string::npos &&
+		       C.LiveSimulationCount() == 1 && !published().recording, "Q6 MONEY: the user's run cannot be reset or recorded by a harness: " + msg( a ) );
+		std::string e;
+		C.LiveSimulationDetachSimulation( "flag", e );
+	}
+	// The controller records only where the scene's cache resolves now (the literal the session judged).
+	{
+		SceneEditController::HarnessLiveOptions o;
+		o.record = root + "/caches/not_flag";
+		SceneEditController::HarnessPlaybackResult res;
+		for( int i = 0; i < 500; ++i ) {
+			res = C.HarnessLiveStart( "harness:q6-direct#1", "flag", 0, o );
+			if( res.message.find( "still finishing" ) == std::string::npos ) break;
+			sleepMs( 20 );
+		}
+		Check( !res.ok && res.message.find( "now resolves to" ) != std::string::npos && !std::filesystem::exists( o.record ) &&
+		       C.LiveSimulationCount() == 0, "Q6 MONEY: a record directory the scene's cache does not resolve to is refused, nothing created: " +
+		       res.message );
+	}
+	// A revoke ends a recording run like any other.
+	{
+		Check( ok( startLive( sid, record ) ), "Q6 (premise) a recording run" );
+		ep.SetAccess( HarnessAccess::Review );
+		Check( waitFor( [&]() { return C.LiveSimulationCount() == 0 && C.HarnessPlaybackOwner().empty(); }, 5000 ), "Q6 a revoke ends a recording run" );
+	}
+	// Review lists neither.
+	{
+		const std::string rsid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const HttpResp tl = Post( ep.Port(), ep.Token(), rsid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( tl.body.find( "\"sim_live_start\"" ) == std::string::npos, "Q6 Review hides sim_live_start (and so reset and record)" );
+	}
+	ep.DetachScene();
+	S.Close();
+	ep.Stop();
+}
+
 //! Doc 93 P5: what a harness's live run may keep in memory is a hard limit; the user's run has none, and a
 //! harness's edit ends it only when the edit made it larger.
 static void TestP5Memory( const std::string& scenePath )
@@ -4625,6 +4798,7 @@ int main( int argc, char** argv )
 		TestP5LiveSimulation( WriteFile( p5dir + "/p5_scene.RISEscene", P5SceneText() ) );
 		TestP5Memory( WriteFile( p5dir + "/p5_memory.RISEscene", P5SceneText() ) );
 		TestP5Expensive( p5dir );
+		TestQ6LiveResetRecord( MakeDir( "q6_live" ) );
 	};
 	const auto qSection = []() {
 		const std::string qdir = MakeDir( "q_scenes" );

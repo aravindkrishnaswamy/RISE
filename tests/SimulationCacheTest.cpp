@@ -474,6 +474,47 @@ void LocationPolicy(const fs::path& root)
 		Check(!w.Begin(shared/"api2",d,"",false,budget,error),"clearing the API roots restores the refusal");
 	}
 }
+
+// Doc 94 Q6: a writer told the directory it must open (a harness's live Record, judged inside the
+// project's caches/) writes no other, also when the judged path leads elsewhere by the time it opens.
+void RequiredDirectory(const fs::path& root)
+{
+	std::string error;
+	const auto base=root/"required";
+	fs::create_directories(base/"caches");
+	fs::permissions(base,fs::perms::owner_all,fs::perm_options::replace);
+	fs::permissions(base/"caches",fs::perms::owner_all,fs::perm_options::replace);
+	const fs::path real=fs::weakly_canonical(base), literal=real/"caches"/"flag";
+	auto d=Description(); d.fidelity="preview"; d.evidence.clear();
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(w.Begin(literal,d,"",false,budget,error) && fs::exists(literal/"manifest.cbor"),"a writer bound to the literal writes it",error);
+	}
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(!w.Begin(real/"caches"/"other",d,"",false,budget,error) && !fs::exists(real/"caches"/"other"/"manifest.cbor"),
+			"a writer bound to one directory refuses another",error);
+	}
+	// The judged path now leads elsewhere: caches/ was replaced by a link to another private directory.
+	fs::create_directories(real/"elsewhere"/"flag");
+	fs::permissions(real/"elsewhere",fs::perms::owner_all,fs::perm_options::replace);
+	fs::permissions(real/"elsewhere"/"flag",fs::perms::owner_all,fs::perm_options::replace);
+	fs::rename(real/"caches",real/"caches_was");
+	fs::create_directory_symlink(real/"elsewhere",real/"caches");
+	{
+		CacheWriter w;
+		w.RequireDirectory(literal);
+		Check(!w.Begin(literal,d,"",false,budget,error) && !fs::exists(real/"elsewhere"/"flag"/"manifest.cbor"),
+			"MONEY: the judged path swapped to lead elsewhere is refused, nothing written there",error);
+	}
+	{
+		CacheWriter w;
+		Check(w.Begin(literal,d,"",false,budget,error) && fs::exists(real/"elsewhere"/"flag"/"manifest.cbor"),
+			"(premise) an unbound writer would have followed it",error);
+	}
+}
 #endif
 } // namespace
 
@@ -499,6 +540,7 @@ int main()
 		EvidenceManifest(root);
 #ifndef _WIN32
 		LocationPolicy(root);
+		RequiredDirectory(root);
 #endif
 		LimitsAndAdmission(root);
 		ConcurrentDemand(root);

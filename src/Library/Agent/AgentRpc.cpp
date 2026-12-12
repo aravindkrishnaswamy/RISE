@@ -7123,9 +7123,10 @@ namespace RISE
 									what += ( i ? ", " : "" ) + jobs.at( i ).get( "simulation" ).asString();
 							}
 							// Doc 94 Q6: the panel's Resume, Reset and Record say which they were.
-							if( m == "sim_bake" && params.get( "resume" ).asBool( false ) ) what += " (resume)";
+							if( m == "sim_bake" && simResult.get( "jobs" ).size() == 1 && simResult.get( "jobs" ).at( 0 ).get( "resume" ).asBool( false ) )
+								what += " (resume)";
 							if( m == "sim_live_start" && simResult.get( "recording" ).asBool( false ) ) what += " (recording)";
-							else if( m == "sim_live_start" && params.get( "reset" ).asBool( false ) ) what += " (reset)";
+							else if( m == "sim_live_start" && simResult.get( "reset" ).asBool( false ) ) what += " (reset)";
 							SceneEditController::AgentActivityEntry entry;
 							entry.label        = s->SessionLabel();
 							entry.verb         = m;

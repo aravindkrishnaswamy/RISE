@@ -783,7 +783,7 @@ namespace RISE
 					if( record && result.get( "ok" ).asBool( false ) ) {
 						result.set( "recording", Bool( true ) );
 						result.set( "cache", Str( cacheRel ) );
-					}
+					} else if( reset && result.get( "ok" ).asBool( false ) ) result.set( "reset", Bool( true ) );
 					return true;
 				}
 				std::string error;
