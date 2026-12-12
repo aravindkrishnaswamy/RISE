@@ -3505,7 +3505,7 @@ static void TestQ2WindowScene( const std::string& root )
 		       "Q2 MONEY: after its own close_scene the same session opens a scene into the empty window: " + ToolText( op.body ).substr( 0, 200 ) );
 		// The user's own Clear Scene (a user detach): a NEW client can open into the empty window, same root.
 		ep.DetachScene();
-		host.scene->Close(); delete host.scene; host.scene = nullptr;
+		if( host.scene ) { host.scene->Close(); delete host.scene; host.scene = nullptr; }
 		const std::string z = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 		const std::size_t accepted2 = host.accepted.load();
 		HttpResp nz = post( z, 86, "new_scene", "{\"path\":\"made/q2_empty.RISEscene\"}" );
@@ -3584,7 +3584,7 @@ static void TestQ2WindowScene( const std::string& root )
 		       "Q2 after a Revoke the root is the shown scene's own folder (a.RISEscene is outside it now)" );
 		// Revoke clears the pin: an empty window after a Revoke has no root until the user opens a scene.
 		ep.DetachScene();
-		host.scene->Close(); delete host.scene; host.scene = nullptr;
+		if( host.scene ) { host.scene->Close(); delete host.scene; host.scene = nullptr; }
 		ep.Stop();
 		Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Full again, empty window" );
 		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
