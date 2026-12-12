@@ -709,3 +709,8 @@ missing file is refused, and a file written while it is read is refused.
   `LoadAsciiSceneViaCst`.
 - The before/after identity comparison removed: "Q2r a file that changed while it was read is refused" fails.
 - The FIFO refusal's red-proof is the previous round's (the old blocking read).
+
+**Gate (follow-ups).** `AgentHarnessEndpointTest` 817 (`--q2` 115), `AgentSaveSceneTest` 162, `AgentMcpAdapterTest`
+7,552, `CliOverridesTest` 77, `SceneVariantTest` 32, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68;
+`tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development
+build.
