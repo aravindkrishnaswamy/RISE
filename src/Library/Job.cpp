@@ -82,6 +82,7 @@
 #include "Rendering/Rasterizer.h"
 #include "Rendering/RayCaster.h"		// concrete RayCaster — dynamic_cast target for SetTransparentShadows (PT only)
 #include "Rendering/HyperspectralRadiometricRasterizer.h"
+#include "Painters/BlackBodyPainter.h"
 #include "Rendering/PixelBasedRasterizerHelper.h"	// GetRayCaster() — reach the active rasterizer's caster for radiance_scale
 #include "Rendering/BlockRasterizeSequence.h"
 #include "Rendering/AdaptiveTileSizer.h"
@@ -4571,6 +4572,40 @@ bool Job::AddBlackBodyPainter(
 	const bool ok = RegisterPainterDual( pPntManager, pFunc2DManager, pPainter, name );
 	safe_release( pPainter );
 	return ok;
+}
+
+bool Job::AddBlackBodyPainterV2(const char* name, const BlackBodyPainterV2Options& o)
+{
+	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
+	const auto fail = [](const char* message) {
+		SetFinalizeDiagIfEmpty(message);
+		GlobalLog()->PrintEasyError(message);
+		return false;
+	};
+	if( PreparedMutationLocked() ) return fail("mutation_frozen");
+	if( o.version != 1 ) return fail("blackbody_painter V2: unsupported options version");
+	if( !name || !name[0] || !RISE::IsFiniteDouble(o.temperature) || o.temperature < 0 ||
+		!RISE::IsFiniteDouble(o.lambdaBegin) || o.lambdaBegin <= 0 ||
+		!RISE::IsFiniteDouble(o.lambdaEnd) || o.lambdaEnd <= o.lambdaBegin || !o.numFreq ||
+		!RISE::IsFiniteDouble(o.scale) || o.scale < 0 ||
+		!RISE::IsFiniteDouble(o.cutoffKelvin) || o.cutoffKelvin < 0 )
+		return fail("blackbody_painter V2: invalid temperature, wavelength range, scale or cutoff");
+	if( !o.units || (std::strcmp(o.units,"per_nm") && std::strcmp(o.units,"per_meter")) )
+		return fail("blackbody_painter V2: units must be per_nm or per_meter");
+	IScalarPainter* temperature = nullptr;
+	if( o.temperaturePainter && o.temperaturePainter[0] ) {
+		temperature = pScalarPntManager->GetItem(o.temperaturePainter);
+		if( !temperature || temperature->HasPerChannelVariation() )
+			return fail("blackbody_painter V2: temperature_painter must name a single scalar painter");
+	}
+	IPainter* painter = new Implementation::BlackBodyPainter(o.temperature,
+		o.lambdaBegin,o.lambdaEnd,o.numFreq,o.normalize,o.scale,temperature,
+		std::strcmp(o.units,"per_nm") == 0,o.cutoffKelvin);
+	GlobalLog()->PrintNew(painter,__FILE__,__LINE__,"blackbody painter V2");
+	const bool added = RegisterPainterDual(pPntManager,pFunc2DManager,painter,name);
+	safe_release(painter);
+	if( !added ) SetFinalizeDiagIfEmpty("blackbody_painter V2: could not register painter");
+	return added;
 }
 
 //! Adds a channel-extraction painter.  See IJob.h for the doc.
@@ -9777,6 +9812,13 @@ bool Job::AddObject(
 	IPainter* pRadPnt = 0;
 	if( !( radianceMapConfig.name == "none" ) ) { pRadPnt = pPntManager->GetItem( radianceMapConfig.name.c_str() ); if( !pRadPnt ) { GlobalLog()->PrintEx( eLog_Warning, "Job::AddObject:: Painter for radiance map not found `%s`", radianceMapConfig.name.c_str() ); return false; } }
 
+	std::string emissionError;
+	if( !Implementation::BlackBodyPainter::ValidateAreaLightMaterial(pGeometry,pMat,emissionError) ) {
+		SetFinalizeDiagIfEmpty(emissionError);
+		GlobalLog()->PrintEx(eLog_Error,"Job::AddObject:: %s",emissionError.c_str());
+		return false;
+	}
+
 	if(RefuseVolumeFreeRandomWalk_(pGeometry,pMat,name)) return false;
 
 	// Slice 3 (stable-object apply): in incremental re-point mode an EXISTING same-named
@@ -9912,6 +9954,13 @@ bool Job::AddObjectMatrix(
 	if( shader ) { pShaderObj = pShaderManager->GetItem( shader ); if( !pShaderObj ) { GlobalLog()->PrintEx( eLog_Warning, "Job::AddObjectMatrix:: Shader not found `%s`", shader ); return false; } }
 	IPainter* pRadPnt = 0;
 	if( !( radianceMapConfig.name == "none" ) ) { pRadPnt = pPntManager->GetItem( radianceMapConfig.name.c_str() ); if( !pRadPnt ) { GlobalLog()->PrintEx( eLog_Warning, "Job::AddObjectMatrix:: Painter for radiance map not found `%s`", radianceMapConfig.name.c_str() ); return false; } }
+
+	std::string emissionError;
+	if( !Implementation::BlackBodyPainter::ValidateAreaLightMaterial(pGeometry,pMat,emissionError) ) {
+		SetFinalizeDiagIfEmpty(emissionError);
+		GlobalLog()->PrintEx(eLog_Error,"Job::AddObjectMatrix:: %s",emissionError.c_str());
+		return false;
+	}
 
 	IObjectPriv* object = 0;
 	bool repoint = false;
@@ -12117,6 +12166,17 @@ bool Job::AddSimulatedPointsGeometry(
 	const bool motion_blur, const double radius, const double radius_scale,
 	const char* color_attribute )
 {
+	return AddSimulatedPointsGeometryImpl(name,cache,source,output,time_offset,time_scale,
+		end_policy,missing_frame,fidelity,motion_blur,radius,radius_scale,color_attribute,nullptr);
+}
+
+bool Job::AddSimulatedPointsGeometryImpl(
+	const char* name, const char* cache, const char* source, const char* output,
+	const double time_offset, const double time_scale,
+	const char* end_policy, const char* missing_frame, const char* fidelity,
+	const bool motion_blur, const double radius, const double radius_scale,
+	const char* color_attribute, const SimulatedPointsGeometryV2Options* areaOptions )
+{
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddSimulatedPointsGeometry:: `%s`: %s", name ? name : "", message.c_str() );
 		SetFinalizeDiagIfEmpty( std::string( "simulated_points_geometry `" ) + ( name ? name : "" ) + "`: " + message );
@@ -12186,6 +12246,15 @@ bool Job::AddSimulatedPointsGeometry(
 	options.source.radiusScale = radius_scale;
 	options.source.colorAttribute = color_attribute ? color_attribute : "";
 	options.motionBlur = motion_blur;
+	if( areaOptions ) {
+		options.allowAreaLight = areaOptions->allowAreaLight;
+		options.areaLightMinTemperatureK = areaOptions->areaLightMinTemperatureK;
+		options.temperatureAttribute = areaOptions->temperatureAttribute ? areaOptions->temperatureAttribute : "";
+		if( options.allowAreaLight && (options.temperatureAttribute.empty() ||
+			!RISE::IsFiniteDouble(options.areaLightMinTemperatureK) || options.areaLightMinTemperatureK < 0) )
+			return fail("invalid points area-light temperature policy");
+	}
+
 	std::string error;
 	Implementation::SimulatedPointsGeometry* geometry = nullptr;
 	if( hasSource && Simulation::InspectCache( root, std::size_t(256) << 20, error ) == Simulation::CacheState::Missing ) {
@@ -12208,6 +12277,28 @@ bool Job::AddSimulatedPointsGeometry(
 	if( !added ) SetFinalizeDiagIfEmpty( std::string("could not register geometry `") + name + "`" );
 	safe_release( geometry );
 	return added;
+}
+
+bool Job::AddSimulatedPointsGeometryV2(
+	const char* name, const char* cache, const SimulatedPointsGeometryV2Options& o )
+{
+	if( o.version != 1 ) {
+		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
+		return false;
+	}
+	return AddSimulatedPointsGeometryImpl( name, cache, nullptr, o.output, o.timeOffset, o.timeScale,
+		o.endPolicy, o.missingFrame, o.fidelity, o.motionBlur, o.radius, o.radiusScale, o.colorAttribute, &o );
+}
+
+bool Job::AddSimulatedPointsGeometryFromSimulationV2(
+	const char* name, const char* source, const SimulatedPointsGeometryV2Options& o )
+{
+	if( o.version != 1 ) {
+		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
+		return false;
+	}
+	return AddSimulatedPointsGeometryImpl( name, nullptr, source, o.output, o.timeOffset, o.timeScale,
+		o.endPolicy, o.missingFrame, o.fidelity, o.motionBlur, o.radius, o.radiusScale, o.colorAttribute, &o );
 }
 
 bool Job::AddSimulatedGridScalarPainter(const char* name,const char* cache,const SimulatedGridScalarPainterOptions& options)
@@ -16720,6 +16811,14 @@ bool Job::PrepareFireRenderFidelityMetadata(
 		return false;
 	}
 	ClearFireRasterizerAuthorization(rasterizer);
+	const auto* hyperspectral = dynamic_cast<const Implementation::HyperspectralRadiometricRasterizer*>(rasterizer);
+	std::string emissionError;
+	if( !Implementation::BlackBodyPainter::ValidateSceneEmission(*pScene,
+		hyperspectral && hyperspectral->GetConfig().allowRGBUpliftSources,emissionError) ) {
+		GlobalLog()->PrintEx(eLog_Error,"Job:: emission preflight: %s",emissionError.c_str());
+		return false;
+	}
+
 	pScene->SetFireTemporalHold(false);
 	Implementation::FrameStore* const preparedFrameStore = rasterizer->GetFrameStore();
 
@@ -17736,6 +17835,13 @@ bool Job::SetObjectMaterial(
 	IMaterial* pMat = pMatManager->GetItem( materialName );
 	if( !pMat ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::SetObjectMaterial:: material not found `%s`", materialName );
+		return false;
+	}
+
+	std::string emissionError;
+	if( !Implementation::BlackBodyPainter::ValidateAreaLightMaterial(pObj->GetGeometry(),pMat,emissionError) ) {
+		SetFinalizeDiagIfEmpty(emissionError);
+		GlobalLog()->PrintEx(eLog_Error,"Job::SetObjectMaterial:: %s",emissionError.c_str());
 		return false;
 	}
 

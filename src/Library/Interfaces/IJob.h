@@ -29,6 +29,7 @@
 #include "ProceduralDescriptors.h" // sweep / path-instances parameter blocks
 #include "SimulationPlaybackOptions.h"
 #include "FinalizeDiagnostic.h"
+#include "BlackBodyPainterV2Options.h"
 #include "SimulationDescriptor.h"   // Simulation M4: AddSimulation
 #include <string>
 #include <utility>   // std::pair -- ApplyCstParamEdits' (param, value) batch
@@ -5133,6 +5134,14 @@ namespace RISE
 		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainter: not available yet"); return false; }
 		virtual bool AddSimulatedGridScalarPainterFromSimulation(const char*, const char*, const SimulatedGridScalarPainterOptions&)
 		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainterFromSimulation: not available yet"); return false; }
+
+		// Proposed Phase 2 API; retained on its feature branch until owner review.
+		virtual bool AddSimulatedPointsGeometryV2(const char*, const char*, const SimulatedPointsGeometryV2Options&)
+		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryV2: not available yet"); return false; }
+		virtual bool AddSimulatedPointsGeometryFromSimulationV2(const char*, const char*, const SimulatedPointsGeometryV2Options&)
+		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryFromSimulationV2: not available yet"); return false; }
+		virtual bool AddBlackBodyPainterV2(const char*, const BlackBodyPainterV2Options&)
+		{ RISE::SetFinalizeDiagIfEmpty("AddBlackBodyPainterV2: not available yet"); return false; }
 
 	};
 

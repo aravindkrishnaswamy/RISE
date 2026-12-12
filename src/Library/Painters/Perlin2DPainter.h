@@ -43,6 +43,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			Perlin2DPainter( const Scalar dPersistence, const unsigned int nOctaves, const IPainter& cA_, const IPainter& cB_, const Vector2& vScale_, const Vector2& vShift_ );
 
 			RISEPel							GetColor( const RayIntersectionGeometric& ri  ) const;

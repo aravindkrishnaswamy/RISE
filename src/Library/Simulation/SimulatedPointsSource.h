@@ -28,6 +28,7 @@ struct PointsSourceOptions
 	std::size_t frameBudget = std::size_t( 512 ) * 1024 * 1024;	//!< per payload read and per decode
 	double radius = 0.01;		//!< metres, for a frame that carries no radius
 	double radiusScale = 1.0;	//!< multiplies every radius (frame or default)
+	std::string temperatureAttribute; //!< optional scalar kelvin field for emissive support
 	std::string colorAttribute;	//!< a 1- or 3-component attribute exposed as the hit's vertex colour; empty = none
 };
 
@@ -44,6 +45,7 @@ struct PointsFrameSample
 	std::vector<double> nominal;		//!< centres at the nominal time
 	std::vector<double> open, close;	//!< centres at shutter open / close (motion only)
 	std::vector<double> radii;
+	std::vector<float> temperatures; //!< one scalar per point when requested
 	std::vector<float> colors;			//!< 3 per point when PointsSourceOptions::colorAttribute is set
 	std::string identity;
 };

@@ -48,6 +48,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			SDF3DPainter(
 				const SDFPrimitiveType eType,
 				const Scalar dParam1,

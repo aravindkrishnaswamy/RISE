@@ -1504,7 +1504,7 @@ See [ALPHA_COVERAGE.md](../docs/ALPHA_COVERAGE.md) for the estimator definitions
   hit that light sampling could not have made keeps full weight. Section 0
   asserts the premise (light sampling alone reaches the kept emitter and not
   the dropped one). Section 1: a 2x2 emitter whose exitance is discs about the
-  corners of the light table's 10x10 sample grid (95% of the quad emits, every
+  corners of the light table's 32x32 sample grid (95% of the quad emits, every
   sample reads zero) against the same discs about the cell centres and a
   closed form, in PT RGB (also under light RIS), BDPT RGB (also with other
   lights listed), VCM RGB, PT spectral, the HWSS loop's hand-off to the NM body,

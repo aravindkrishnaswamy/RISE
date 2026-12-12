@@ -1401,6 +1401,8 @@ namespace RISE
 									const double scale				///< [in] Value to scale radiant exitance by
 									);
 
+		bool AddBlackBodyPainterV2(const char* name, const BlackBodyPainterV2Options& options);
+
 		//! Adds a blend painter
 		/// \return TRUE if successful, FALSE otherwise
 		bool AddBlendPainter(
@@ -2489,6 +2491,14 @@ namespace RISE
 		bool RefreshDynamicFireMedia(std::string& error, std::function<void()>* rollback = nullptr);
 		bool HasTimeVaryingAssets();
 		bool RefreshPointsSources(bool& changed, std::string& error);
+		bool AddSimulatedPointsGeometryImpl(
+			const char* name, const char* cache, const char* source, const char* output,
+			double time_offset, double time_scale, const char* end_policy,
+			const char* missing_frame, const char* fidelity, bool motion_blur,
+			double radius, double radius_scale, const char* color_attribute,
+			const SimulatedPointsGeometryV2Options* areaOptions);
+		bool AddSimulatedPointsGeometryV2(const char* name, const char* cache, const SimulatedPointsGeometryV2Options& options);
+		bool AddSimulatedPointsGeometryFromSimulationV2(const char* name, const char* source, const SimulatedPointsGeometryV2Options& options);
 
 		//! Adds a unit-transmission medium boundary distinct from "none".
 		//! Appended beside IJob's corresponding ABI-tail extension.

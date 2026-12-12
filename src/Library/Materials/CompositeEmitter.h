@@ -46,12 +46,16 @@ namespace RISE
 			virtual ~CompositeEmitter();
 
 		public:
+            const IEmitter& GetTopEmitter() const { return topEmitter; }
+            const IEmitter& GetBottomEmitter() const { return bottomEmitter; }
 			CompositeEmitter(
 				const IEmitter& top_,
 				const IEmitter& bottom_,
 				const IScalarPainter& extinction_,
 				const Scalar thickness_
 				);
+
+			bool ReadsWorldPosition() const { return topEmitter.ReadsWorldPosition() || bottomEmitter.ReadsWorldPosition() || extinction.ReadsWorldPosition(); }
 
 			virtual RISEPel	emittedRadiance( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N ) const;
 			virtual Scalar	emittedRadianceNM( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N, const Scalar nm ) const;

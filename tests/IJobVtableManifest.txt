@@ -387,3 +387,6 @@ virtual bool SetAnimationTemporalOptions(const AnimationTemporalConfig&){ return
 virtual bool RemoveScalarPainter(const char*){ return false;}
 virtual bool AddSimulatedGridScalarPainter(const char*,const char*,const SimulatedGridScalarPainterOptions&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainter: not available yet");return false;}
 virtual bool AddSimulatedGridScalarPainterFromSimulation(const char*,const char*,const SimulatedGridScalarPainterOptions&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainterFromSimulation: not available yet");return false;}
+virtual bool AddSimulatedPointsGeometryV2(const char*,const char*,const SimulatedPointsGeometryV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryV2: not available yet");return false;}
+virtual bool AddSimulatedPointsGeometryFromSimulationV2(const char*,const char*,const SimulatedPointsGeometryV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryFromSimulationV2: not available yet");return false;}
+virtual bool AddBlackBodyPainterV2(const char*,const BlackBodyPainterV2Options&){ RISE::SetFinalizeDiagIfEmpty("AddBlackBodyPainterV2: not available yet");return false;}

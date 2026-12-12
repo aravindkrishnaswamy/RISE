@@ -493,6 +493,20 @@ namespace RISE
 
 			bool IsPainterRefsBound() const { return !UsesPainterSample() || ( m_boundRefs != nullptr ); }
 
+            // Scalar samples can be evaluated at an interior world point only
+            // when every child is itself a world field or a constant.
+            bool ScalarSamplesWorldCompatible(bool& anyWorldField) const
+            {
+                anyWorldField = false;
+                if(!m_colorPainterRefNames.empty() || !IsPainterRefsBound()) return false;
+                if(m_boundRefs) for(const IScalarPainter* child : m_boundRefs->scalar) {
+                    if(!child || (!child->IsWorldPositionField() && !child->IsPositionIndependent())) return false;
+                    anyWorldField = anyWorldField || child->IsWorldPositionField();
+                }
+                return true;
+            }
+
+
 			//! Attach-time resolution of `sample*()` names (index-aligned with
 			//! Color/ScalarPainterRefNames, all non-null; addrefs each pointer).
 			//! Returns false binding nothing on size mismatch or null entry.

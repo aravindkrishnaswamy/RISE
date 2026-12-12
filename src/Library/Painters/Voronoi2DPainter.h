@@ -64,6 +64,8 @@ namespace RISE
 			//! position, this must OR over EVERY child that could be selected,
 			//! not just `border`.  See IPainter::IsSpectrallyDefined's own doc
 			//! comment for the full rationale.
+            const IPainter& GetEmissionBorder() const { return border; }
+            const GeneratorsList& GetEmissionGenerators() const { return generators; }
 			bool IsSpectrallyDefined() const
 			{
 				if( border.IsSpectrallyDefined() ) { return true; }

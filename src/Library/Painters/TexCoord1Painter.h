@@ -47,6 +47,7 @@ namespace RISE
 			}
 
 		public:
+            const IPainter& GetEmissionSource() const { return source; }
 			TexCoord1Painter( const IPainter& src ) :
 			  source( src )
 			{

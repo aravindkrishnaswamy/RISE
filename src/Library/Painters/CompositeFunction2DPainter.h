@@ -51,6 +51,8 @@ namespace RISE
 		class CompositeFunction2DPainter : public Painter
 		{
 		public:
+            const IPainter& GetEmissionChildA() const { return colA; }
+            const IPainter& GetEmissionChildB() const { return colB; }
 			enum CompositeOp
 			{
 				eSum         = 0,	///< wA*A + wB*B

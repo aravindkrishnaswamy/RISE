@@ -65,7 +65,7 @@ namespace Suite_EmitterAverageExitanceTest {
 //    default-constructed record (P = Po = (0,0,0)).
 //
 //    THE BUG: LambertianEmitter / PhongEmitter / CompositeEmitter
-//    ::RefreshAverages sampled a 10x10 UV grid at construction, where an
+//    ::RefreshAverages sampled a 10x10 (now 32x32) UV grid at construction, where an
 //    emitter does not know its geometry, so emission keyed on world /
 //    object position was weighted by its value AT THE ORIGIN.  A field that
 //    vanishes there got zero importance and was never sampled; one that

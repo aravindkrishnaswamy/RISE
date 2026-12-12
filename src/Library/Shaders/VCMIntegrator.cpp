@@ -1952,7 +1952,9 @@ namespace
 			const Scalar pdfSelect = pLS->PdfSelectLuminary(
 				scene, luminaries, *v.pObject, prev.position, prev.normal );
 			const IGeometry* pEmitGeom = v.pObject->GetGeometry();
-			const bool emitterNeeSampleable = pEmitGeom && pEmitGeom->CanBeAreaLight();
+			const bool emitterNeeSampleable = pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+				LightSampler::AreaLightSupportsPoint(*v.pObject,v.position,
+					Vector3(v.position.x-prev.position.x,v.position.y-prev.position.y,v.position.z-prev.position.z));
 			const Scalar area = emitterNeeSampleable ? v.pObject->GetArea() : Scalar( 0 );
 			const Scalar pdfPosition = ( area > 0 ) ? ( Scalar( 1 ) / area ) : Scalar( 0 );
 			const Scalar directPdfA = pdfSelect * pdfPosition;
@@ -2238,7 +2240,7 @@ namespace
 					// templated over `Tag`, so one call fixes both
 					// `EvaluateNEE` (Pel) and `EvaluateNEENM`.  `Po` is
 					// ungated and ray-free (`LightSampler::EmitterObjectPoint`).
-					LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+					LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 					// THE FOURTH `ApplyEmitterSurface` consumer of
 					// `SampleLight`'s one probed payload (slice S3,
 					// docs/SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md §5): VCM's

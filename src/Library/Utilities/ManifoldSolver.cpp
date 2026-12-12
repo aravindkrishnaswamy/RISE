@@ -17,6 +17,7 @@
 #include "ManifoldSolver.h"
 #include "../Managers/ObjectManager.h"
 #include "../Geometry/SphereGeometry.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "../Geometry/BoxGeometry.h"
 #include "../Geometry/EllipsoidGeometry.h"
 #include "../Geometry/TorusGeometry.h"
@@ -1968,7 +1969,7 @@ namespace
 		RayIntersectionGeometric rig( Ray( sample.position, out ), nullRasterizerState );
 		LightSampler::FillEmitterRecord(
 			rig, sample.position, normal, sample.ptCoord, sample.ptObjIntersec,
-			sample.pLuminary, pCamera );
+			sample.pLuminary, pCamera, sample.bHasVertexColor, sample.vColor );
 		LightSampler::ApplyEmitterSurface( rig, sample.surface );
 		return rig;
 	}
@@ -5191,7 +5192,7 @@ namespace {
 			// pGeometry == 0) the moment SMS classification enumerated it -- before
 			// the CanBeAreaLight() gate further down even runs.  Skip it up front
 			// with the same refusal semantics as that gate.
-			if( !obj.GetGeometry() ) {
+			if( !obj.GetGeometry() || SimulatedPointsGeometry::IsPoints(obj.GetGeometry()) ) {
 				return true;   // continue enumeration
 			}
 
@@ -5553,7 +5554,7 @@ unsigned int ManifoldSolver::SnellContinueChain(
 
 		// Check if the hit material is specular (MIX §I.3: mix leaves are never SMS casters)
 		const IMaterial* pMat = ri.pMaterial;
-		if( !pMat || ri.bMaterialFromMix )
+		if( !pMat || ri.bMaterialFromMix || (ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) )
 		{
 			break;
 		}
@@ -8822,6 +8823,7 @@ bool ManifoldSolver::ExtendedEmitterHitOwned(const SMSChainRecord& rec,const IOb
     SMSWorkerScratchLease scratch(true,config.referenceCounters);
     Point3 y;
     if(!ExtendedLuminaryPoint(luminary,hitPoint,yNormal,y)) return uncertain();
+    if(!LightSampler::AreaLightSupportsPoint(luminary,y)) return false;
     const int answer=ClassifyExtendedChain(rec,luminary,y,yNormal,scene,domain,raster,nullptr);
     if(answer<0) return uncertain();
     if(answer>0 && counters) counters->partitionOwned.fetch_add(1,std::memory_order_relaxed);
@@ -8867,6 +8869,7 @@ void ManifoldSolver::ExtendedEmitterHitOwnedRGB(const SMSChainRecord& rec,const 
     SMSWorkerScratchLease scratch(true,config.referenceCounters);
     Point3 y;
     if(!ExtendedLuminaryPoint(luminary,hitPoint,yNormal,y)) {uncertain();return;}
+    if(!LightSampler::AreaLightSupportsPoint(luminary,y)) return;
     // Collapse: identical replays in every evaluated component, no coating
     // (wavelength-dependent) Fresnel anywhere -> one classification.
     int shared=-2;
@@ -11851,7 +11854,7 @@ SMSChainCoverage ManifoldSolver::ClassifyEmitterHitCoverage(
 	const Vector3& yNormal,
 	const IScene& scene,
 	const IRayCaster& caster,
-	const Scalar nm
+	const Scalar nm, const IObject& luminary
 	) const
 {
 	if( !rec.anchorValid || rec.broken ) {
@@ -11861,6 +11864,11 @@ SMSChainCoverage ManifoldSolver::ClassifyEmitterHitCoverage(
 	if( k == 0 || k > SMSChainRecord::kMaxVertices ) {
 		return eSMSChainCoverageUnknown;
 	}
+
+	// The light table is per object, but a particle proposal covers
+	// only exposed hot surfaces. PT owns the remaining emitter hits.
+	if( !LightSampler::AreaLightSupportsPoint( luminary, y,
+		Vector3Ops::mkVector3(y, rec.v[k-1].position) ) ) return eSMSChainNotCovered;
 
     if( !SplitSuppressionExact(caster, nm>0) ) {
         // DL-339: an exact *impossibility* proof, not a Snell-root test for
@@ -12097,7 +12105,7 @@ namespace
 
 			const IMaterial* pMat = ri.pMaterial;
 			bool isPureSpecular = false;
-			if( pMat && !ri.bMaterialFromMix ) {
+			if( pMat && !ri.bMaterialFromMix && !(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) ) {
 				IORStack dummyStack( 1.0 );
 				SpecularInfo specInfo = pMat->GetSpecularInfo( ri.geometric, dummyStack );
 				isPureSpecular = specInfo.isSpecular;

@@ -4494,7 +4494,9 @@ ConnectAndEvaluateImplCore(
 			// remap0 exists for; see that field's contract in BDPTVertex.h
 			// and the walk's own comment.
 			const IGeometry* pEyeEndGeom = eyeEnd.pObject->GetGeometry();
-			const bool eyeEndAreaSampleable = pEyeEndGeom && pEyeEndGeom->CanBeAreaLight();
+			const bool eyeEndAreaSampleable = pEyeEndGeom && pEyeEndGeom->CanBeAreaLight() &&
+				LightSampler::AreaLightSupportsPoint(*eyeEnd.pObject,eyeEnd.position,
+					Vector3(eyeEnd.position.x-predVert_s0.position.x,eyeEnd.position.y-predVert_s0.position.y,eyeEnd.position.z-predVert_s0.position.z));
 			const Scalar area = eyeEndAreaSampleable ? eyeEnd.pObject->GetArea() : Scalar( 0 );
 			const Scalar pdfPosition = (area > 0) ? (Scalar(1.0) / area) : 0;
 			const Scalar eyeEndPdfRev = pdfSelect * pdfPosition;
@@ -4524,7 +4526,7 @@ ConnectAndEvaluateImplCore(
 			// is why the flag was once kept apart from the pdf.)
 			//
 			// A luminary dropped from the table is NOT necessarily dark: the
-			// average is 100 stratified samples (or the emitter's own
+			// average is 32x32 stratified samples (or the emitter's own
 			// construction-time average when those all agree), and emission
 			// confined to the gaps between them -- a sparse emission map --
 			// reads zero while the surface still emits.  Until DL-633 the
@@ -7250,7 +7252,7 @@ unsigned int GenerateLightSubpathImpl(
 				// same texel the RGB hero (`ls.Le`) did; `Po`, ungated and
 				// ray-free, is `ls.ptObjIntersec` (`(0,0,0)` for a delta
 				// light, an env sample and a CSG-composite luminary).
-				LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+				LightSampler::FillEmitterRecord( rig, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 				// THE NM HERO twin of LightSampler's own emission record
 				// (slice S3, docs/SIGNALS_UNDER_BIDIRECTIONAL_TRANSPORT.md
 				// §5).  `ls.surface` was probed ONCE inside `SampleLight`
@@ -7356,6 +7358,8 @@ unsigned int GenerateLightSubpathImpl(
 		// `v.ptCoord1` stays default (0,0), matching every real surface
 		// vertex on an object with no TEXCOORD_1.
 		v.ptCoord = ls.ptCoord;
+        v.bHasVertexColor = ls.bHasVertexColor;
+        v.vColor = ls.vColor;
 
 		// The environment root is angular; finite roots use emitting area.
 		// Emission beta below retains the full joint direction/disc density.
@@ -7454,7 +7458,7 @@ unsigned int GenerateLightSubpathImpl(
 						// field-for-field, by construction) so a hero-live /
 						// companion-neutral split cannot reappear -- the
 						// spectral form of the defect slice S3 closed.
-						LightSampler::FillEmitterRecord( rigW, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera() );
+						LightSampler::FillEmitterRecord( rigW, ls.position, ls.normal, ls.ptCoord, ls.ptObjIntersec, ls.pLuminary, scene.GetCamera(), ls.bHasVertexColor, ls.vColor );
 						LightSampler::ApplyEmitterSurface( rigW, ls.surface );
 						LeW = pEm->emittedRadianceNM(
 							rigW, ls.direction, ls.normal, pSwlHWSS->lambda[w] );

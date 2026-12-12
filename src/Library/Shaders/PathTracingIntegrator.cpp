@@ -16,6 +16,7 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "pch.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "PathTracingIntegrator.h"
 #include "../Materials/RoughDielectricMaterial.h"
 #include "../Materials/HyLIoS/HyLIoSSkinMaterial.h"
@@ -839,7 +840,7 @@ namespace
 
 	//! Is this hit on an emitter that light sampling cannot draw at all?
 	//! `LightSampler::Prepare` leaves a luminary out of the light table when
-	//! its average exitance reads zero -- 100 stratified samples, or the
+	//! its average exitance reads zero -- 32x32 stratified samples, or the
 	//! emitter's own construction-time average when those all agree -- so
 	//! emission confined to the gaps between the samples is left out while
 	//! the surface still emits.  Nothing that draws from the table then
@@ -855,7 +856,11 @@ namespace
 		if( !ri.pObject || !ri.pMaterial || !ri.pMaterial->GetEmitter() ) {
 			return false;
 		}
-		return !pLS || !pLS->IsLuminaryInLightTable( ri.pObject );
+		// Membership alone does not imply that SMS can draw this point.
+		// Apply this before suppression, including stochastic SMS paths
+		// that have no replay record and the HWSS-to-NM handoff.
+		return !pLS || !pLS->IsLuminaryInLightTable( ri.pObject ) ||
+			!Implementation::LightSampler::AreaLightSupportsPoint( *ri.pObject, ri.geometric.ptIntersection, ri.geometric.ray.Dir() );
 	}
 
 	//! DL-295 (docs/DEBT_LEDGER.md section 9):
@@ -899,7 +904,9 @@ namespace
 		if( !bSMSEnabled ) {
 			return false;
 		}
-		return !( !ri.bMaterialFromMix && ri.pMaterial && ri.pMaterial->GetSpecularInfo( ri.geometric, iorStack ).isSpecular );
+		return !( !ri.bMaterialFromMix && ri.pMaterial &&
+            !(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) &&
+            ri.pMaterial->GetSpecularInfo( ri.geometric, iorStack ).isSpecular );
 	}
 
 	static inline Scalar GuidingTrainingLuminance( const RISEPel& pel )
@@ -3562,7 +3569,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						}
 						coverage = pSolver->ClassifyEmitterHitCoverage( *smsChain,
 							ri.geometric.ptIntersection, ri.geometric.vGeomNormal,
-							scene, caster, smsNM );
+							scene, caster, smsNM, *ri.pObject );
 					}
 					if( coverage == eSMSChainNotCovered ) {
 						smsSuppressThisHit = false;
@@ -3618,7 +3625,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// independently be treated as "NOT NEE-sampleable", matching the
 				// CanBeAreaLight()==false precedent, not the inverted default).
 				const IGeometry* pEmitGeom = ri.pObject ? ri.pObject->GetGeometry() : 0;
-				const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() );
+				const bool emitterNeeSampleable = ( pEmitGeom && pEmitGeom->CanBeAreaLight() &&
+					LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 
 				// DL-74 (round-3 review): EITHER density -- see the env
 				// escape block above for why the gate cannot name just one.
@@ -4797,7 +4805,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// non-delta one here is no SMS anchor (no PART 2 ran).
 				if( smsChain ) {
 					if( pS->isDelta ) {
-						smsChain->Append( ri.geometric, ri.pObject,
+						if(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) smsChain->broken=true;
+                        smsChain->Append( ri.geometric, ri.pObject,
 							ri.geometric.ray.Dir(), pS->ray.Dir() );
 					} else {
 						smsChain->Invalidate();
@@ -6113,7 +6122,8 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			// what SMS was given here).
 			if( smsChain ) {
 				if( pS->isDelta ) {
-					smsChain->Append( ri.geometric, ri.pObject,
+					if(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) smsChain->broken=true;
+                        smsChain->Append( ri.geometric, ri.pObject,
 						ri.geometric.ray.Dir(), traceRay.Dir() );
 				} else if( smsPendingValid ) {
 					smsChain->SetAnchor( smsPendingPos, smsPendingGN,
@@ -8842,7 +8852,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
                         if(swl.terminated[w] || throughputComp[w]==0) continue;
                         const SMSChainCoverage coverage=geometry && geometry->CanBeAreaLight()
                             ? pSolver->ClassifyEmitterHitCoverage(*smsChainHWSS,
-                                ri.geometric.ptIntersection,ri.geometric.vGeomNormal,scene,caster,swl.lambda[w])
+                                ri.geometric.ptIntersection,ri.geometric.vGeomNormal,scene,caster,swl.lambda[w],*ri.pObject)
                             : eSMSChainNotCovered;
                         smsLaneKeep[w]=coverage==eSMSChainNotCovered;
                     }
@@ -8869,7 +8879,8 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
 					// the null case is `pEmitGeomHW && ...` (NOT NEE-sampleable) rather than the
 					// previous inverted `!pEmitGeomHW || ...`.
 					const IGeometry* pEmitGeomHW = ri.pObject ? ri.pObject->GetGeometry() : 0;
-					const bool emitterNeeSampleableHW = ( pEmitGeomHW && pEmitGeomHW->CanBeAreaLight() );
+					const bool emitterNeeSampleableHW = ( pEmitGeomHW && pEmitGeomHW->CanBeAreaLight() &&
+						LightSampler::AreaLightSupportsPoint(*ri.pObject,ri.geometric.ptIntersection,ri.geometric.ray.Dir()) );
 					// DL-74: gate on EITHER density; the weight below uses
 					// the MIS partner (RGB/NM twin's rule).
 					// DL-170: the partner is THIS LANE's own aggregate

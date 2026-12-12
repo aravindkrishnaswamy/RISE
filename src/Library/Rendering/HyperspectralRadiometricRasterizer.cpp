@@ -795,6 +795,9 @@ bool HyperspectralRadiometricRasterizer::ValidateSceneAndConfig(
 		return false;
 	}
 
+	if( !BlackBodyPainter::ValidateSceneEmission(pScene,config.allowRGBUpliftSources,outError) )
+		return false;
+
 	// HyLIoS wavelength band coverage preflight.
 	if( const ObjectManager* pObjMgr = dynamic_cast<const ObjectManager*>( pScene.GetObjects() ) ) {
 		std::string offender;

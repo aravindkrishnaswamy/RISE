@@ -22,7 +22,7 @@
 //
 //  SHADING.  The hit reports the sphere's UV; with `color_attribute` the
 //  point's attribute (1 or 3 components) is the hit's vertex colour
-//  (vertex_color_painter).  Points are not emitters (CanBeAreaLight false).
+//  (vertex_color_painter). Area emission requires explicit V2 opt-in.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -37,6 +37,7 @@
 #include "../Simulation/SimulatedPointsSource.h"
 #include "../TreeElementProcessor.h"
 #include <atomic>
+#include <typeinfo>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -59,6 +60,9 @@ namespace RISE
 			{
 				Simulation::PointsSourceOptions source;
 				bool motionBlur = true;
+				bool allowAreaLight = false;
+				double areaLightMinTemperatureK = 500;
+				std::string temperatureAttribute = "temperature";
 			};
 
 			//! Binds the cache (fails closed, see PointsCacheSource::Open) and
@@ -73,6 +77,7 @@ namespace RISE
 			const std::filesystem::path& BindingRoot() const { return m_bindingRoot; }
 			const std::string& SimulationName() const { return m_simulationName; }
 			const Simulation::PointsSourceOptions& SourceOptions() const { return m_options.source; }
+            Scalar AreaLightMinimumTemperatureK() const { return m_options.areaLightMinTemperatureK; }
 			void SetSampleClock( const Animator* clock );
 
 			// ITimeVaryingAssetProvider
@@ -97,6 +102,23 @@ namespace RISE
 			bool ContainsStrictInterior( const Point3& ) const;
 			static bool AnyActiveInstances() { return s_instances.load(std::memory_order_relaxed) != 0; }
 
+			// Skip even the type check when no cloud is live. In mixed
+			// scenes ordinary geometry needs no RTTI downcast either.
+			static bool IsPoints( const IGeometry* geometry )
+			{
+				return AnyActiveInstances() && geometry && typeid(*geometry) == typeid(SimulatedPointsGeometry);
+			}
+
+			struct AreaLightSample {
+				Point3 point; Vector3 normal; Point2 coord;
+				RISEPel color = RISEPel(0,0,0);
+				std::uint32_t primitive = 0;
+				bool hasColor = false, valid = false;
+			};
+			void SampleAreaLightPoint(const Point3&, AreaLightSample&) const;
+			bool AreaLightPointBuried(const AreaLightSample&) const;
+			bool AreaLightSupportsPoint(const Point3& localPoint) const;
+
 			// IGeometry
 			void IntersectRay( RayIntersectionGeometric& ri, const bool bHitFrontFaces, const bool bHitBackFaces, const bool bComputeExitInfo ) const override;
 			bool IntersectRay_IntersectionOnly( const Ray& ray, const Scalar dHowFar, const bool bHitFrontFaces, const bool bHitBackFaces ) const override;
@@ -104,11 +126,11 @@ namespace RISE
 			void GenerateBoundingSphere( Point3& ptCenter, Scalar& radius ) const override;
 			BoundingBox GenerateBoundingBox() const override;
 			bool DoPreHitTest() const override { return true; }
-			bool CanBeAreaLight() const override { return false; }
+			bool CanBeAreaLight() const override { return m_options.allowAreaLight; }
 			bool CanTessellate() const override { return false; }
 			bool TessellateToMesh( IndexTriangleListType&, VerticesListType&, NormalsListType&, TexCoordsListType&, const unsigned int ) const override { return false; }
 			void UniformRandomPoint( Point3* point, Vector3* normal, Point2* coord, const Point3& prand ) const override;
-			Scalar GetArea() const override { return m_area; }
+			Scalar GetArea() const override { return m_hidden ? 0 : m_area; }
 			IKeyframeParameter* KeyframeFromParameters( const String&, const String& ) override { return 0; }
 			void SetIntermediateValue( const IKeyframeParameter& ) override {}
 			void RegenerateData() override {}
@@ -132,7 +154,7 @@ namespace RISE
 			{
 				std::vector<Point3>	centre, open, close;
 				std::vector<Scalar>	radius;
-				std::vector<float>	color;
+				std::vector<float>	color, temperature;
 				bool				blur = false, hidden = false;
 				double				openTime = 0, closeTime = 0, nominal = 0;
 				std::int64_t		frame = 0;
@@ -156,7 +178,9 @@ namespace RISE
 			// The installed frame (written only between frames).
 			std::vector<Point3>	m_centre, m_open, m_close;
 			std::vector<Scalar>	m_radius;
-			std::vector<float>	m_color;
+			std::vector<float>	m_color, m_temperature;
+			std::vector<Scalar> m_areaCDF;
+			std::vector<std::uint32_t> m_areaOrder;  // Empty for the usual cache-order CDF.
 			bool				m_blur, m_hidden;
 			double				m_openTime, m_closeTime, m_nominal, m_invSpan;
 			std::int64_t		m_installedFrame;

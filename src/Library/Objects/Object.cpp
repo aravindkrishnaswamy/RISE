@@ -19,6 +19,8 @@
 #include "../Geometry/TriangleMeshGeometry.h"
 #include "../Geometry/TriangleMeshGeometryIndexed.h"
 #include "../Geometry/BoxGeometry.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
+#include "../Geometry/SphereGeometry.h"
 #include "../Materials/DielectricMaterial.h"
 #include "../Materials/RoughDielectricMaterial.h"
 #include "../Materials/PerfectRefractorMaterial.h"
@@ -2008,6 +2010,36 @@ void Object::UniformRandomPoint( Point3* point, Vector3* normal, Point2* coord, 
 	}
 }
 
+void Object::SampleAreaLightPoint(Point3* point,Vector3* normal,Point2* coord,const Point3& prand,
+ bool& buried,bool& hasColor,RISEPel& color) const {
+ if(const Object* clone=TimeClone()) {clone->SampleAreaLightPoint(point,normal,coord,prand,buried,hasColor,color);return;}
+ buried=false;hasColor=false;color=RISEPel(0,0,0);
+ const auto* cloud=SimulatedPointsGeometry::IsPoints(pGeometry) ? dynamic_cast<const SimulatedPointsGeometry*>(pGeometry) : nullptr;
+ if(!cloud || !cloud->CanBeAreaLight()) {UniformRandomPoint(point,normal,coord,prand);return;}
+ SimulatedPointsGeometry::AreaLightSample sample;
+ WorldAreaView view;
+ const WorldAreaView* metric=(m_needsWorldAreaSampling.load(std::memory_order_relaxed) && AcquireWorldAreaView(view))?&view:nullptr;
+ GeometricUtilities::PrandStream stream(prand,0x4F424A);
+ Point3 candidate=prand;
+ for(;;) {
+  cloud->SampleAreaLightPoint(candidate,sample);
+  if(!sample.valid) {buried=true;break;}
+  if(!metric || !metric->rejection) break;
+  const Scalar* K=metric->K;const Vector3& n=sample.normal;
+  const Scalar J=std::sqrt(std::max(Scalar(0),K[0]*n.x*n.x+K[1]*n.y*n.y+K[2]*n.z*n.z+
+    2*(K[3]*n.x*n.y+K[4]*n.x*n.z+K[5]*n.y*n.z)));
+  if(stream.Next()*metric->bound<=J)break;
+  const Scalar x=stream.Next(),y=stream.Next(),z=stream.Next();candidate=Point3(x,y,z);
+ }
+ // Burial is a zero-valued emission draw, never a rejection-resampling event.
+ if(sample.valid) buried=cloud->AreaLightPointBuried(sample);
+ hasColor=sample.hasColor;color=sample.color;
+ if(pUVGenerator && coord)pUVGenerator->GenerateUV(sample.point,sample.normal,sample.coord);
+ if(point)*point=Point3Ops::Transform(m_mxFinalTrans,sample.point);
+ if(normal)*normal=Vector3Ops::Normalize(Vector3Ops::Transform(m_mxInvTranspose,sample.normal));
+ if(coord)*coord=sample.coord;
+}
+
 Scalar Object::GetArea( ) const
 {
 	if( const Object* c = TimeClone() ) {	// DL-465: this thread's pose
@@ -2414,6 +2446,11 @@ void Object::ComputeWorldAreaKey( WorldAreaKey& key ) const
 	const BoundingBox bb = pGeometry->GenerateBoundingBox();
 	key.bbll = bb.ll;
 	key.bbur = bb.ur;
+	if(SimulatedPointsGeometry::IsPoints(pGeometry)) {
+		// Every sphere has the same normalized normal measure, independently
+		// of population, radii, temperature and the installed cache frame.
+		key.geomArea=FOUR_PI;key.bbll=Point3(-1,-1,-1);key.bbur=Point3(1,1,1);
+	}
 	// Row-vector convention: storage row i is the image of e_i, so the
 	// metric L^T L has entries row_i . row_j.  ONE snapshot of the live
 	// matrix; everything downstream derives from this key.
@@ -2602,6 +2639,9 @@ std::shared_ptr<const Object::GeometryAreaData> Object::BuildGeometryData( const
 		}
 	}
 
+	SphereGeometry* unitSphere=SimulatedPointsGeometry::IsPoints(pGeometry)?new SphereGeometry(1):nullptr;
+	const IGeometry& areaGeometry=unitSphere?*unitSphere:*pGeometry;
+
 	// CURVED SHAPES: the faces of two tessellations (for a Richardson step
 	// on E[J]) and the fine one's vertex normals (for the Lipschitz bound).
 	// The detail is capped so a MULTI-PATCH geometry (a 1000-patch bilinear
@@ -2612,14 +2652,14 @@ std::shared_ptr<const Object::GeometryAreaData> Object::BuildGeometryData( const
 	if( !g->triangleSurface ) {
 		static const Scalar kMaxFaces = 65536;
 		std::vector<Vector3> probeN; std::vector<Scalar> probeA;
-		if( TessellatedFaces( *pGeometry, 8, probeN, probeA, 0, 0 ) ) {
+		if( TessellatedFaces( areaGeometry, 8, probeN, probeA, 0, 0 ) ) {
 			const Scalar d = 8 * sqrt( kMaxFaces / Scalar( probeN.size() ) );
 			fineDetail = static_cast<unsigned int>( r_max( Scalar( 4 ), r_min( Scalar( 128 ), d ) ) ) & ~1u;
 		}
 	}
 	if( !g->triangleSurface &&
-		TessellatedFaces( *pGeometry, fineDetail, g->fineN, g->fineA, &g->vertexNormals, &g->maxNormalSpread ) ) {
-		TessellatedFaces( *pGeometry, fineDetail / 2, g->coarseN, g->coarseA, 0, 0 );
+		TessellatedFaces( areaGeometry, fineDetail, g->fineN, g->fineA, &g->vertexNormals, &g->maxNormalSpread ) ) {
+		TessellatedFaces( areaGeometry, fineDetail / 2, g->coarseN, g->coarseA, 0, 0 );
 		g->planar = true;
 		for( const Vector3& n : g->fineN ) {
 			if( Vector3Ops::Magnitude( Vector3Ops::Cross( n, g->fineN[0] ) ) > Scalar( 1e-9 ) ) {
@@ -2643,6 +2683,7 @@ std::shared_ptr<const Object::GeometryAreaData> Object::BuildGeometryData( const
 			g->histWSum += binW[b];
 		}
 	}
+	if(unitSphere)unitSphere->release();
 	return g;
 }
 
