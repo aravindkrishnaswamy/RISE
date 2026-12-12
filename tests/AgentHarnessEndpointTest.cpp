@@ -4520,6 +4520,114 @@ static void TestQ2RootApproval( const std::string& base )
 	std::filesystem::remove_all( base, ec );
 }
 
+//! Doc 94 root approval, review follow-ups: a call in flight across Full -> Review leaves no request; volume roots
+//! refused by identity; a closed session's request goes; firmlink spellings of an allowed folder ask nothing.
+static void TestQ2RootApprovalFollowups( const std::string& base )
+{
+	std::printf( "=== 14f. doc 94 root approval, review follow-ups ===\n" );
+	char rp[PATH_MAX];
+	const std::string canonBase = ::realpath( base.c_str(), rp ) ? std::string( rp ) : base;
+	for( const char* d : { "/proj", "/proj/sub", "/other" } ) mkdir( ( base + d ).c_str(), 0700 );
+	const std::string pathA = WriteFile( base + "/proj/a.RISEscene", SceneText( "q2rf_marker_a" ) );
+	WriteFile( base + "/proj/sub/b.RISEscene", SceneText( "q2rf_marker_b" ) );
+	const std::string pathC = WriteFile( base + "/other/c.RISEscene", SceneText( "q2rf_marker_c" ) );
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q2rf_rec" );
+	// RA1: hold ONE armed dispatch until the endpoint is detaching (an access change has begun).
+	std::atomic<bool> armed{ false }, inHook{ false };
+	ep.ForTest_SetDispatchHook( [&]() {
+		if( !armed.exchange( false ) ) return;
+		inHook = true;
+		for( int i = 0; i < 4000 && !ep.ForTest_IsDetaching(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+	} );
+	std::string err;
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "RF Start(Full): " + err );
+	Q2Host host( ep );
+	const auto post = [&]( const std::string& sid, int id, const std::string& tool, const std::string& args ) {
+		return Post( ep.Port(), ep.Token(), sid, Call( id, tool, args ) );
+	};
+	const auto pathArgs = []( const std::string& p, const std::string& root = std::string() ) {
+		return "{\"path\":" + JStr( p ) + ( root.empty() ? std::string() : ",\"root\":" + JStr( root ) ) + "}";
+	};
+	AgentHarnessEndpoint::RootRequestInfo pending;
+
+	// --- RA1 (follow-up 1): an open_scene in flight when Full -> Review begins records no request that outlives it.
+	{
+		const std::string x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		HttpResp r;
+		armed = true;
+		std::thread t( [&]() { r = post( x, 2, "open_scene", pathArgs( pathA ) ); } );
+		for( int i = 0; i < 4000 && !inHook.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+		Check( inHook.load(), "RA1 (premise) the open_scene is in flight" );
+		Check( ep.SetAccess( HarnessAccess::Review ), "RA1 (premise) Full -> Review while it is in flight" );
+		t.join();
+		const bool left = ep.PendingRootRequest( pending );
+		Check( !left && ToolJson( r.body ).get( "status" ).asString() != "awaiting_approval",
+		       "RA1 MONEY: a call in flight across leaving Full leaves no folder request (and is not told it awaits one): " +
+		       ToolText( r.body ).substr( 0, 200 ) );
+		Check( !ep.AnswerRootRequest( left ? pending.id : 1, true ), "RA1 in Review no answer is taken" );
+		Check( ep.SetAccess( HarnessAccess::Full ), "RA1 back to Full" );
+	}
+
+	// --- RA3 (follow-up 3): a request whose session closes is cleared (nobody is waiting on it).
+	{
+		const std::string y = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		HttpResp r = post( y, 10, "open_scene", pathArgs( pathC ) );
+		Check( ToolJson( r.body ).get( "status" ).asString() == "awaiting_approval" && ep.PendingRootRequest( pending ),
+		       "RA3 (premise) a request is pending" );
+		RawRequest( ep.Port(), "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + ep.Token() +
+			"\r\nMcp-Session-Id: " + y + "\r\nContent-Length: 0\r\n\r\n" );
+		AgentHarnessEndpoint::RootRequestInfo none;
+		Check( !ep.PendingRootRequest( none ), "RA3 the asking session's DELETE clears its request" );
+	}
+
+	const std::string x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	// macOS firmlinks: the scratch folder is the same directory spelled under the data volume's mount point.
+	struct stat viaData, direct;
+	const std::string data = "/System/Volumes/Data";
+	const bool firmlinks = ::stat( ( data + canonBase ).c_str(), &viaData ) == 0 && ::stat( canonBase.c_str(), &direct ) == 0 &&
+	                       viaData.st_dev == direct.st_dev && viaData.st_ino == direct.st_ino;
+
+	// --- RA2 (follow-up 2): a volume's mount point is refused by identity, whatever it contains.
+	if( firmlinks ) {
+		HttpResp r = post( x, 20, "open_scene", pathArgs( data + canonBase + "/proj/a.RISEscene", data ) );
+		const JsonValue j = ToolJson( r.body );
+		Check( !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ) && !j.has( "status" ) &&
+		       ToolText( r.body ).find( "never asks the user to allow" ) != std::string::npos && !ep.PendingRootRequest( pending ),
+		       "RA2 MONEY: `root` " + data + " (a mount point holding the home folder) is refused without a prompt: " +
+		       ToolText( r.body ).substr( 0, 220 ) );
+	}
+	else std::printf( "  (RA2/RA4 skipped: no /System/Volumes/Data firmlink volume here)\n" );
+
+	// --- RA4 (follow-up 4): an allowed folder spelled through its firmlink opens without asking again.
+	{
+		HttpResp r = post( x, 30, "open_scene", pathArgs( pathA ) );
+		Check( ToolJson( r.body ).get( "status" ).asString() == "awaiting_approval" && ep.PendingRootRequest( pending ) &&
+		       ep.AnswerRootRequest( pending.id, true ), "RA4 (premise) the project folder is asked for and allowed" );
+		if( firmlinks ) {
+			const std::string spelled = data + canonBase + "/proj/sub/b.RISEscene";
+			struct stat a, b;
+			const bool sameFile = ::stat( spelled.c_str(), &a ) == 0 && ::stat( ( canonBase + "/proj/sub/b.RISEscene" ).c_str(), &b ) == 0 &&
+			                      a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+			Check( sameFile, "RA4 (premise) " + spelled + " is the same file by identity" );
+			HttpResp o = post( x, 31, "open_scene", pathArgs( spelled ) );
+			AgentHarnessEndpoint::RootRequestInfo none;
+			Check( ToolJson( o.body ).get( "ok" ).asBool( false ) && !ep.PendingRootRequest( none ) && host.WaitDone( 1 ) &&
+			       host.scene && DocText( host.scene->job ).find( "q2rf_marker_b" ) != std::string::npos,
+			       "RA4 MONEY: the allowed folder spelled through " + data + " opens with no second request: " +
+			       ToolText( o.body ).substr( 0, 220 ) );
+		}
+	}
+
+	ep.Stop();
+	ep.ForTest_SetDispatchHook( std::function<void()>() );
+	if( host.scene ) { ep.DetachScene(); host.scene->Close(); delete host.scene; host.scene = nullptr; }
+	std::error_code ec;
+	std::filesystem::remove_all( base, ec );
+}
+
 //! Doc 94 Q2 through `rise mcp`: the proxy whose client asked keeps its session across the switch (no reset);
 //! another client's proxy re-attaches with the reset rule.
 static void TestQ2Proxy( const std::string& root )
@@ -6654,6 +6762,7 @@ int main( int argc, char** argv )
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
 		TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 		TestQ2RootApproval( MakeDir( "q2ra_root" ) );
+		TestQ2RootApprovalFollowups( MakeDir( "q2rf_root" ) );
 		TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
@@ -6712,6 +6821,7 @@ int main( int argc, char** argv )
 	TestQ2Proxy( MakeDir( "q2p_root" ) );
 	TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 	TestQ2RootApproval( MakeDir( "q2ra_root" ) );
+	TestQ2RootApprovalFollowups( MakeDir( "q2rf_root" ) );
 	TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 	liveSection();
 	qSection();

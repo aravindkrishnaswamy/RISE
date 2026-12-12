@@ -1571,15 +1571,17 @@ deputy), so the harness ASKS and the user approves in the window.
 - **Prompt.** `AgentHarnessEndpoint::SetRootRequestHook` tells the window (serve thread, non-blocking; the GUI posts
   to its main queue); `PendingRootRequest` reads it. The window shows an in-window banner under the top bar
   (`HarnessRootRequestBanner`), not an app-modal alert: the session's label in quotes, the full folder path, and
-  that RISE will open and create files and write in that folder for that harness. Only `AnswerRootRequest` (host
-  thread) answers it; no MCP verb reaches it. `/`, the home folder and any folder above it are refused outright.
-- **Answer.** Allow sets `mGrantedRoot` to the pin taken when the request was recorded (`ProjectRootJail::PinRoot`,
+  that the folder becomes the project root of every connected Full-control harness (control and bidi characters
+  escaped). Only `AnswerRootRequest` (host thread, Full control only) answers it; no MCP verb reaches it. `/`, the
+  home folder, any folder above it and any mount point are refused outright, by identity.
+- **Answer.** Allow sets `mGrantedRoot` -- the ENDPOINT's root, which every Full-control session uses until Revoke,
+  quit or the user's own Open, not only the asking harness's -- to the pin taken when the request was recorded (`ProjectRootJail::PinRoot`,
   by identity: a folder moved or replaced since is refused by every jail Open). The harness's next identical call
   then goes through the Q2 flow unchanged (unsaved work, busy window, load wait). Deny: the next call from the same
   session for the same folder answers `{ok:false, retriable:false, status:"declined"}` once, then the request is
   gone. One request at a time (a different one while it waits: refused, retriable, "another folder request is
-  waiting for the user"); it expires after 5 minutes (`kRootRequestExpiryMs`); Stop (Revoke, quit) and leaving
-  Full clear it.
+  waiting for the user"); it expires after 5 minutes (`kRootRequestExpiryMs`); Stop (Revoke, quit), leaving
+  Full and the asking session closing clear it.
 - **app_state** carries `rootRequest: {folder, label, state:"waiting"|"declined"}` while there is one (an empty
   window and a session over a scene alike); an empty window's `canOpen` still means "a granted root exists".
 - **Tests.** `AgentHarnessEndpointTest` section 14e (`TestQ2RootApproval`): the schema, a relative path with no
@@ -1589,3 +1591,25 @@ deputy), so the harness ASKS and the user approves in the window.
   folders, and leaving Full.
 - **tools/list bytes.** `root` on `open_scene` / `new_scene` and the absolute-path note on `open_scene`: GuiFull/Commit
   74,046 (gate 80,000); the Headless rows are unchanged (`root` is hidden there).
+
+### Root approval, review follow-ups (2026-12-12)
+
+An independent review found no P1; these five follow-ups landed on `root-approval`:
+1. **Leaving Full could leave a live request.** `SetAccess` cleared the request before the latch and the drain, so
+   an `open_scene` in flight could record one after the clear that survived into Review. Now `GateRoot_` refuses
+   while the endpoint is detaching or not in Full control (retriable, "nothing was asked"), the request is cleared
+   again inside the drain (no dispatch can run there), and `AnswerRootRequest` requires a running endpoint in Full
+   control. Test: "RA1 ..." (an open_scene held in flight across Full -> Review).
+2. **Never-ask by identity.** The string check missed volume roots (`root:"/System/Volumes/Data"` contains the home
+   folder). Now `/`, the home folder and every folder above it are compared by device and inode, and a mount point
+   (`fstatfs` `f_mntonname` naming the same directory; elsewhere a `..` on another device) is refused.
+3. **Grant scope stated truthfully.** Allow sets the endpoint-wide root; the banner, this section and
+   EXTERNAL_HARNESS say "every connected Full-control harness". A request whose session closes is cleared (not the
+   session a scene switch keeps).
+4. **Firmlink spellings.** The scene directory came from `realpath` (keeps `/System/Volumes/Data/...`) while the pin's
+   path comes from `F_GETPATH` (folds it), so an allowed folder spelled the other way asked again and then failed.
+   Containment is now by the pin's identity (`RelativeToPinByIdentity`, ProjectRootJail.h) everywhere the root is
+   matched: the session's root, the granted root, `root`, and the rooting of a harness-opened scene.
+5. **Escaped banner text.** Control, format and bidirectional-override characters in the folder and the label are
+   shown as `\u{XXXX}`.
+

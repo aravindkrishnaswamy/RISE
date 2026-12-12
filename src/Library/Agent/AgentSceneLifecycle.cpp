@@ -596,16 +596,15 @@ namespace RISE
 				return std::string();
 			}
 
-			//! `dir` + "/" + `leaf` relative to `root` when `dir` is within it ("" when not).
-			std::string RelativeUnder_( const std::string& dir, const std::string& leaf, const std::string& root )
+			//! `dir` + "/" + `leaf` relative to the root `pin` when `dir` is within it ("" when not).  By the root's
+			//! IDENTITY, not its spelling (review follow-up 4): the pin's path is the descriptor's (F_GETPATH folds
+			//! a macOS firmlink such as /System/Volumes/Data/private/var to /private/var) while `dir` keeps the
+			//! spelling realpath gave, so a string comparison would ask the user again for a folder already allowed.
+			std::string RelativeUnder_( const std::string& dir, const std::string& leaf, const JailRootPin& pin )
 			{
-				if( !PathIsWithin( dir, root ) ) return std::string();
-				std::string r = root;
-				while( r.size() > 1 && r.back() == '/' ) r.pop_back();
-				std::string d = dir;
-				while( d.size() > 1 && d.back() == '/' ) d.pop_back();
-				if( d == r ) return leaf;
-				return d.substr( r == "/" ? 1 : r.size() + 1 ) + "/" + leaf;
+				std::string below;
+				if( !RelativeToPinByIdentity( dir, pin, below ) ) return std::string();
+				return below.empty() ? leaf : below + "/" + leaf;
 			}
 
 			//! The harness's `root` argument, canonical ("" with `why` when it is not an absolute path).
@@ -678,14 +677,18 @@ namespace RISE
 					if( !rootArg.empty() ) {
 						rootDir = CanonicalRootArg_( rootArg, why );
 						if( rootDir.empty() ) { r.message = verb + " refused: " + why; return r; }
-						if( !PathIsWithin( dir, rootDir ) ) {
+						std::string error, below;
+						const JailRootPin rootId = ProjectRootJail::PinRoot( rootDir, error );
+						if( !rootId.IsSet() ) { r.message = verb + " refused: `root` (" + rootDir + ") cannot be opened: " + error; return r; }
+						if( !RelativeToPinByIdentity( dir, rootId, below ) ) {
 							r.message = verb + " refused: `root` (" + rootDir + ") does not contain `" + path + "`";
 							return r;
 						}
 					}
 					rel.clear();
-					if( rootPin.IsSet() && ( rootDir.empty() || PathIsWithin( rootDir, rootPin.path ) ) )
-						rel = RelativeUnder_( dir, leaf, rootPin.path );
+					std::string rootBelow;
+					if( rootPin.IsSet() && ( rootDir.empty() || RelativeToPinByIdentity( rootDir, rootPin, rootBelow ) ) )
+						rel = RelativeUnder_( dir, leaf, rootPin );
 					if( rel.empty() ) {
 						if( !rootHost ) {
 							r.message = verb + " refused: `" + path + "` is outside the project root" +
@@ -696,7 +699,7 @@ namespace RISE
 						const WindowRootGate g = rootHost( kind, dir, rootDir, label );
 						if( !g.proceed ) return g.answer;
 						rootPin = g.pin;
-						rel = RelativeUnder_( dir, leaf, rootPin.path );
+						rel = RelativeUnder_( dir, leaf, rootPin );
 						if( rel.empty() ) {
 							r.message = verb + " refused: `" + path + "` is outside the allowed folder " + rootPin.path;
 							return r;

@@ -734,6 +734,36 @@ namespace RISE
 			return p.size() > a.size() && p.compare( 0, a.size(), a ) == 0 && p[a.size()] == '/';
 		}
 
+		bool RelativeToPinByIdentity( const std::string& path, const JailRootPin& pin, std::string& rel )
+		{
+			rel.clear();
+#ifdef _WIN32
+			( void )path; ( void )pin;
+			return false;
+#else
+			if( !pin.IsSet() || path.empty() || path[0] != '/' ) return false;
+			std::string p = std::filesystem::path( path ).lexically_normal().string();
+			while( p.size() > 1 && p.back() == '/' ) p.pop_back();
+			std::vector<std::string> below;   // the components under the candidate, innermost first
+			for( ;; ) {
+				struct stat st;
+				if( ::stat( p.c_str(), &st ) == 0 && S_ISDIR( st.st_mode ) &&
+				    static_cast<std::uint64_t>( st.st_dev ) == pin.dev && static_cast<std::uint64_t>( st.st_ino ) == pin.ino ) {
+					for( std::vector<std::string>::reverse_iterator it = below.rbegin(); it != below.rend(); ++it )
+						rel += ( rel.empty() ? std::string() : std::string( "/" ) ) + *it;
+					return true;
+				}
+				if( p == "/" ) return false;
+				const std::size_t slash = p.rfind( '/' );
+				if( slash == std::string::npos ) return false;
+				const std::string leaf = p.substr( slash + 1 );
+				if( leaf.empty() || leaf == "." || leaf == ".." ) return false;
+				below.push_back( leaf );
+				p = slash == 0 ? std::string( "/" ) : p.substr( 0, slash );
+			}
+#endif
+		}
+
 		namespace
 		{
 			//! Lexical refusals shared by every base, on one spelling.

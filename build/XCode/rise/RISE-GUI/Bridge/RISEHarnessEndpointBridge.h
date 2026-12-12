@@ -36,8 +36,8 @@ typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
 /// lets a harness pick its own root: the USER answers here (no MCP verb can).
 @interface RISEHarnessRootRequest : NSObject
 @property (nonatomic, readonly) uint64_t requestId;
-/// The folder, resolved and absolute, that RISE would open, create and write
-/// files in for the harness.
+/// The folder, resolved and absolute, that Allow makes the project root of
+/// every connected Full-control harness (open, create and write files there).
 @property (nonatomic, readonly, copy) NSString *folder;
 /// The asking session's label (`harness:<name>#k`) -- harness-supplied text.
 @property (nonatomic, readonly, copy) NSString *label;
@@ -128,8 +128,8 @@ typedef NS_ENUM(NSInteger, RISEHarnessSceneRequestKind) {
 - (nullable RISEHarnessRootRequest *)pendingRootRequest;
 
 /// Doc 94 root approval: the user's Allow (the folder becomes the project root
-/// the harness may open, create and write files in, until Revoke or quit) or
-/// Deny.  NO when the request is no longer waiting (nothing changed).
+/// every connected Full-control harness may open, create and write files in,
+/// until Revoke, quit or the user's own Open) or Deny.  Full control only.  NO when the request is no longer waiting (nothing changed).
 - (BOOL)answerRootRequest:(uint64_t)requestId allow:(BOOL)allow
     NS_SWIFT_NAME(answerRootRequest(_:allow:));
 

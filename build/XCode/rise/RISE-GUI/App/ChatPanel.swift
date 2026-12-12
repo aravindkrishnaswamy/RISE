@@ -1280,6 +1280,25 @@ struct HarnessActivityList: View {
 /// Revoke clears it.
 struct HarnessRootRequestBanner: View {
     @ObservedObject var chat: ChatViewModel
+
+    /// Review follow-up 5: harness-supplied or on-disk text shown to the
+    /// user with every control character and every bidirectional
+    /// formatting character (which can make a path read as another)
+    /// written out as `\u{XXXX}`, so what the user reads is what RISE uses.
+    static func visible(_ text: String) -> String {
+        var out = ""
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            let bidi = v == 0x061C || v == 0x200E || v == 0x200F || (0x202A...0x202E).contains(v)
+                || (0x2066...0x2069).contains(v)
+            if bidi || scalar.properties.generalCategory == .control || scalar.properties.generalCategory == .format {
+                out += String(format: "\\u{%04X}", v)
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
     private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -1293,12 +1312,13 @@ struct HarnessRootRequestBanner: View {
                         Text("A connected harness asks to use a folder")
                             .font(.callout.weight(.semibold))
                         // The label is harness-supplied text: quoted, never styled as RISE's own words.
-                        Text("\u{201C}\(rq.label)\u{201D} asked to \(rq.creates ? "create a scene" : "open a scene") here. "
-                             + "If you allow it, RISE will open and create files and write in this folder for that "
-                             + "harness until you Revoke or quit RISE:")
+                        Text("\u{201C}\(Self.visible(rq.label))\u{201D} asked to \(rq.creates ? "create a scene" : "open a scene") here. "
+                             + "If you allow it, this folder becomes the project root of every connected harness with "
+                             + "Full control: RISE will open and create files and write in it for them until you Revoke, "
+                             + "quit RISE, or open a scene yourself:")
                             .font(.callout)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(rq.folder)
+                        Text(Self.visible(rq.folder))
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
