@@ -39,6 +39,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
 
 #include "../src/Library/Job.h"
 #include "../src/Library/RISE_API.h"
@@ -340,22 +344,22 @@ namespace
 	}
 
 	//------------------------------------------------------------------
-	// E7: AddEnvironment after a LIVE-ONLY rasterizer switch still persists.
+	// E7: AddEnvironment after a LIVE-ONLY rasterizer switch is refused.
 	// A live SetActiveRasterizer to a kind absent from the scene text does
-	// NOT touch the CST; AddEnvironment's painter insert then runs a D2
-	// re-derive that rebuilds the scene from the CST, resetting the active
-	// rasterizer to the CST-authored one -- so the radiance_map binding lands
-	// on a chunk that actually saves.  This documents that the "chunkless
-	// active rasterizer" path self-heals into an honest, persisting bind
-	// (rather than a silent applied-but-dropped-on-save).
+	// NOT touch the CST.  The add used to land its binding on whichever
+	// chunk the painter insert's re-derive re-activated, outside the undo
+	// step (doc 94 Q3 leftovers, final review: Undo then left a dangling
+	// `radiance_map` in the document).  It now refuses, changing nothing,
+	// and says to switch to the scene's own rasterizer.
 	//------------------------------------------------------------------
 	void TestAddAfterLiveRasterizerSwitch()
 	{
-		std::printf( "E7: AddEnvironment after a live-only rasterizer switch persists (re-derive rebinds to the CST rasterizer)...\n" );
+		std::printf( "E7: AddEnvironment after a live-only rasterizer switch is refused and changes nothing...\n" );
 		const std::string tmp = TempPath( "env_e7.RISEscene" );
 		Job* pJob = LoadScene( kNoEnvScene, tmp );   // authors only pathtracing_pel_rasterizer
 		Check( pJob != nullptr, "E7 fixture loads" );
 		if( !pJob ) return;
+		const std::string before = SerializedScene( *pJob );
 
 		// Live-only switch to a kind absent from the scene text (lazy-built).
 		Check( pJob->SetActiveRasterizer( "vcm_pel_rasterizer" ), "live switch active rasterizer to vcm_pel" );
@@ -364,15 +368,10 @@ namespace
 		String nm;
 		const SceneEditController::AgentCommitResult r =
 			ctrl.AddEnvironment( String( kHdriFile.c_str() ), &nm );
-		// The insert's re-derive resets active to the CST-authored pathtracing_pel,
-		// so the bind lands on a chunk that persists -> honest "applied".
-		Check( r.applied, "AddEnvironment applied (bind lands on the re-derived CST rasterizer)" );
-		Check( std::string( r.status.c_str() ) == "applied", "status == applied (not a dropped partial)" );
-		Env e;
-		Check( ctrl.GetEnvironment( e ) && e.hasEnvironment, "environment bound after add" );
-		const std::string ser = SerializedScene( *pJob );
-		Check( Contains( ser, "radiance_map " + std::string( nm.c_str() ) ),
-			"CST records the binding on the (re-derived) rasterizer chunk -- no silent loss on save" );
+		Check( !r.applied, "AddEnvironment refused (the active rasterizer has no chunk)" );
+		Check( Contains( std::string( r.message.c_str() ), "no chunk" ), "the refusal says why" );
+		Check( SerializedScene( *pJob ) == before, "E7 MONEY: the document is unchanged (no unrecorded binding)" );
+		Check( ctrl.Editor().History().UndoDepth() == 0, "no history step was recorded" );
 
 		pJob->release();
 		std::remove( tmp.c_str() );
@@ -401,6 +400,51 @@ namespace
 		pJob->release();
 		std::remove( tmp.c_str() );
 	}
+	//------------------------------------------------------------------
+	// E8 (doc 94 Q3 leftovers, review P2): an Environment action during an
+	// agent render refuses at once -- it does not wait for the render (which
+	// holds the editor mutex) with the admission lock held.
+	//------------------------------------------------------------------
+	void TestRefusesDuringAgentRender()
+	{
+		std::printf( "E8: an Environment action during an agent render refuses at once...\n" );
+		const std::string tmp = TempPath( "rise_env_test_e8.RISEscene" );
+		Job* pJob = LoadScene( EnvBoundScene(), tmp );
+		Check( pJob != nullptr, "E8 fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			ctrl.Start( /*suppressInitialRender*/ true );
+			const std::string before = SerializedScene( *pJob );
+			std::atomic<bool> running( false );
+			SceneEditController::RenderJobId id = 0;
+			const bool submitted = ctrl.SubmitAgentRenderAsync(
+				[&]{ running.store( true ); std::this_thread::sleep_for( std::chrono::milliseconds( 1500 ) ); },
+				String( "e8" ), &id );
+			Check( submitted, "E8 (premise) a 1.5 s agent render is submitted" );
+			for( int i = 0; i < 200 && !running.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			Check( running.load(), "E8 (premise) the agent render is running" );
+			const auto timed = [&]( const char* what, const std::function<bool()>& f ) {
+				const auto t0 = std::chrono::steady_clock::now();
+				const bool ok = f();
+				const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - t0 ).count();
+				Check( !ok && ms < 200, std::string( "E8 MONEY: " ) + what + " refuses at once (" + std::to_string( ms ) + " ms)" );
+			};
+			timed( "Set Environment Intensity", [&]{ return ctrl.SetEnvironmentScale( 3.0 ); } );
+			timed( "Rotate Environment",        [&]{ return ctrl.SetEnvironmentOrient( 10, 20, 30 ); } );
+			timed( "Hide Environment Background", [&]{ return ctrl.SetEnvironmentBackground( false ); } );
+			timed( "Set Environment",           [&]{ return ctrl.SetEnvironmentFile( String( TempPath( "e8_other.hdr" ).c_str() ) ); } );
+			timed( "Remove Environment",        [&]{ return ctrl.RemoveEnvironment(); } );
+			timed( "Add Environment",           [&]{ return ctrl.AddEnvironment( String( kHdriFile.c_str() ), nullptr ).applied; } );
+			Check( ctrl.WaitForRenderJob( id, 10000 ), "E8 (premise) the agent render ends" );
+			Check( SerializedScene( *pJob ) == before, "E8 nothing changed" );
+			Check( ctrl.SetEnvironmentScale( 3.0 ), "E8 after the render the edit applies" );
+			ctrl.Stop();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
 }   // anonymous namespace
 
 int main()
@@ -414,6 +458,7 @@ int main()
 	TestMltRefusal();
 	TestPixelPelNotEditable();
 	TestAddAfterLiveRasterizerSwitch();
+	TestRefusesDuringAgentRender();
 
 	std::printf( "\n%d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

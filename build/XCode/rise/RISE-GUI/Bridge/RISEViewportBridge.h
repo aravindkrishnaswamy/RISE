@@ -2164,12 +2164,13 @@ typedef NS_ENUM(NSInteger, RISEAgentAutonomyLevel) {
 - (BOOL)playbackPause;
 - (BOOL)playbackSeek:(double)time;
 - (nullable RISEPlaybackStatus *)playbackStatus;
-/// A harness under Full control has a live run attached (doc 93 P5).  Any
+/// A harness under Full control has a live run attached (doc 93 P5), or plays
+/// the timeline (doc 94 Q4: `timeline`).  Any
 /// playback or live call above makes it the user's.  Never blocks.
 @property (nonatomic, readonly) BOOL harnessDrivesPlayback;
 /// The transport's periodic question (SceneEditController::PollPlayhead, where
 /// the rules are): `shown` is the scene time the playhead shows.  YES: show
-/// `*time` instead.  `*harnessPlays`: a harness's live run is playing.  May
+/// `*time` instead.  `*harnessPlays`: a harness's live run or timeline playback is playing.  May
 /// bring the scene time back inside an edited timeline; pushes no undo step.
 - (BOOL)pollPlayheadShown:(double)shown time:(double *)time harnessPlays:(BOOL *)harnessPlays
     NS_SWIFT_NAME(pollPlayhead(shown:time:harnessPlays:));

@@ -157,6 +157,7 @@
 #include <string>
 #include <vector>
 
+#include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/Job.h"
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Cst/Cst.h"
@@ -1843,8 +1844,12 @@ static void Part9_ScalarAdapter()
             Check(c.Undo() && DocText(*j) == before, "9: procedural adapter undo is byte-exact");
         }
         Check(insert("pnt_white", &adapter).commit.applied, "9: undo-isolation adapter commits");
-        // A later edit outside this controller's history must survive adapter Undo.
-        Check(c.SetPropertyForCategory(SceneEditController::Category::Film, String("height"), String("48")), "9: independent non-history film-height edit commits");
+        // A later edit outside this controller's history must survive adapter Undo.  Doc 94 Q3 leftovers: the film
+        // inspector's edit is a history step now, so the non-history edit is made out of band (a direct Job call --
+        // what the inspector used to do).
+        Check(j->GetScene() && j->GetScene()->GetFilm()
+              && j->SetFilm(j->GetScene()->GetFilm()->GetWidth(), 48, j->GetScene()->GetFilm()->GetPixelAR())
+              && j->ApplyCstFilmEdit(nullptr, "48", nullptr) == 1, "9: independent non-history film-height edit commits");
         Check(j->ApplyCstParamEdit("mat_four", "ggx_material", "alphay", 0, "scal_smooth") >= 1, "9: independent edit on target chunk commits");
         Check(c.ApplyAgentParamEdit(String(""), String("film"), String("width"), String("64"), nullptr).applied, "9: unrelated undoable film-width edit commits");
         Check(c.Undo(), "9: first Undo reverts film width");

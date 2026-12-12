@@ -359,6 +359,11 @@ static const AuditCall kAudit[] = {
 	{ "read_log",        "{\"since\":0,\"limit\":5}", true, "" },
 	{ "undo",            "{}", true, "", "\"undone\"" },
 	{ "redo",            "{}", true, "", "\"redone\"" },
+	// Doc 94 Q4: the window's transport (the play reads whether the scene animates, the answer the range).
+	{ "timeline",        "{\"action\":\"seek\",\"time\":0.0}", true, "", "\"changed\":true" },
+	{ "timeline",        "{\"action\":\"play\",\"fps\":30}", true, "", "\"owner\":\"you\"" },
+	{ "timeline",        "{\"action\":\"pause\"}", true, "" },
+	{ "timeline",        "{\"action\":\"stop\"}", true, "", "\"animated\":true" },
 	{ "save_scene",      "{}", true, "" },
 	{ "save_scene",      "{\"copyTo\":\"copy.RISEscene\"}", true, "" },
 	{ "save_scene",      "{}", true, "" },

@@ -1,8 +1,9 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  AgentAppState.h - doc 94 Q1 and Q3: a harness sees what the user at
-//    the window sees, and steps the shared history as their Cmd-Z does.
-//    AgentRpc dispatches the four verbs here.
+//  AgentAppState.h - doc 94 Q1, Q3 and Q4: a harness sees what the user at
+//    the window sees, steps the shared history as their Cmd-Z does, and
+//    drives the timeline as their transport does.  AgentRpc dispatches the
+//    five verbs here.
 //
 //      app_state {}                read-safe.  The scene (path, unsaved changes,
 //                                  head), the selection, the Edit menu's undo and
@@ -25,9 +26,19 @@
 //      select {category?, name?}   doc 94 Q5: what the inspector shows (a camera
 //                                  pick makes it the active camera, as the
 //                                  outliner's does); {} clears it.
+//      timeline {action, time?, fps?, loop?}
+//                                  Owner, Commit, a window only.  play, pause,
+//                                  seek, stop for any animation; the answer is
+//                                  the timeline after it.  Playback it starts is
+//                                  the session's until the user touches the
+//                                  transport; the user's is never touched.  No
+//                                  undo step.  `stop` and the session's end put
+//                                  the playhead back where the user had it
+//                                  (SceneEditController::HarnessTimeline).
 //
 //    Where each field comes from, and what is refused when, is in
-//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built").
+//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built",
+//    "Q4 as built").
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -115,7 +126,7 @@ namespace RISE
 		//! Doc 94 Q5: the camera `pane` shows, as read_viewport's viewportCamera says it (AgentRpc.cpp).
 		JsonValue AgentRpcPaneCameraJson( const AgentSession& session, unsigned int pane );
 
-		//! app_state, read_log, undo, redo, view, select.
+		//! app_state, read_log, undo, redo, timeline, view, select.
 		bool IsAgentAppStateVerb( const std::string& method );
 
 		//! Doc 94 Q2: read_log in a window with no scene open (the log ring is the process's).

@@ -606,6 +606,8 @@ namespace RISE
 				// Doc 94 Q5 (skills/tools/<verb>.md).
 				{ "view", "Set what a viewport pane shows, as the user's controls do: free_fly (at a pose), scene_camera, named_restore, home, set_home, axis, mode (render mode, x-ray), named_capture/update/delete/promote. Only promote edits the document (an undo step). Returns viewportCamera and app_state's viewport. ok:false changes nothing. Your session's end gives the view back." },
 				{ "select", "Select an entity, as an outliner pick: what the inspector shows; a camera pick makes it the active camera. {} clears. {ok,selection}. ok:false (reason, retriable) changes nothing." },
+				// Doc 94 Q4 (skills/tools/timeline.md).
+				{ "timeline", "The window's transport for any animation: play, pause, seek, stop (back to the user's playhead). Returns the timeline after it {start,end,frames,time,playing,owner,restoreTime?}. Never touches playback the user started (user_playing: ask them). No undo step; ends with your session." },
 				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
 				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
 				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
@@ -624,6 +626,10 @@ namespace RISE
 				{ "read_log.since", "OPTIONAL: the `next` of an earlier read_log; returns the lines after it." },
 				{ "read_log.limit", "OPTIONAL lines, 1-200 (default 50)." },
 				{ "view.camera", "free_fly: the pose, in render{camera}'s form (a viewportCamera.cameraArgument fits); parts left out keep the view." },
+				{ "timeline.action", "play, pause, seek or stop (stop: your playback ends and the playhead goes back where the user had it)." },
+				{ "timeline.time", "seek only: scene time in seconds, clamped to the timeline (and your live run's latest frame)." },
+				{ "timeline.fps", "play only, OPTIONAL: frames per scene second, at most 1000. Omitted: the Play button's rate." },
+				{ "timeline.loop", "play only, OPTIONAL (default false): wrap at the end. Not with your live run." },
 				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
 				{ "*.notes", "OPTIONAL free text for the prompt (max 8 KB; the first 2000 bytes are used)." },
 				{ "*.ticket", "From the previous response; each works once. Alone: re-read its prompt." },
@@ -3100,6 +3106,21 @@ namespace RISE
 					tools.push_back( MakeTool( "select", "Select an entity in the window, as an outliner pick does.",
 						ObjectProp( "", props, std::vector<std::string>() ) ) );
 				}
+				// Doc 94 Q4: the window's transport.  GuiFull only (IsRoutableTool).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue action = StringProp( "play, pause, seek or stop." );
+					JsonValue vals = JsonValue::MakeArray();
+					for( const char* v : { "play", "pause", "seek", "stop" } ) vals.push_back( JsonValue::MakeString( v ) );
+					action.set( "enum", vals );
+					props.set( "action", action );
+					props.set( "time", NumberProp( "seek only: scene time in seconds." ) );
+					props.set( "fps", NumberProp( "play only, OPTIONAL: frames per scene second." ) );
+					props.set( "loop", BoolProp( "play only, OPTIONAL: wrap at the end." ) );
+					std::vector<std::string> required; required.push_back( "action" );
+					tools.push_back( MakeTool( "timeline", "Play, pause, seek or stop the window's timeline, as the user's transport does.",
+						ObjectProp( "", props, required ) ) );
+				}
 
 				// read_image
 				{
@@ -4005,7 +4026,8 @@ namespace RISE
 					"save_scene", "new_scene",  // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
 					"open_scene", "close_scene", // doc 94 Q2: the window's scene (GuiFull only; see IsRoutableTool)
 					"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3 (external classes only; see IsRoutableTool)
-					"view", "select"                           // doc 94 Q5 (GuiFull only; see IsRoutableTool)
+					"view", "select",                          // doc 94 Q5 (GuiFull only; see IsRoutableTool)
+					"timeline"   // doc 94 Q4 (GuiFull only; see IsRoutableTool)
 				};
 				for( const char* n : kNames ) if( name == n ) return true;
 				return false;
@@ -4060,7 +4082,8 @@ namespace RISE
 					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
 				// Doc 94 Q5: the window's view and selection.  Main-thread window state: a headless session has
 				// none, the in-app agent has the window itself, and a Review grant was asked about edits.
-				if( name == "view" || name == "select" )
+				// Doc 94 Q4: the window's transport.  Hidden headless (no playhead) and wherever undo is.
+				if( name == "view" || name == "select" || name == "timeline" )
 					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
 				if( name == "set_reference_image" || name == "imagine_scene" || name == "compare_to_reference" ) {
 					if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull ) return true;

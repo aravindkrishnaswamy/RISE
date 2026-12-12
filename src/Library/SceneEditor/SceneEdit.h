@@ -441,6 +441,21 @@ namespace RISE
 			//!   * `agentChunkIndex`   = UNUSED.
 			AgentEditBatch,
 
+			//! Doc 94 Q3 leftovers: a PANEL edit of a singleton chunk that the panel applies live and mirrors
+			//! into the Document with no re-derive -- the Film inspector and presets (`film`), the Environment
+			//! panel's radiance_* edits (the active rasterizer chunk).  Undo and Redo do the same: they swap the
+			//! chunk's own text, byte for byte and nothing else (Job::ApplyCstSingletonChunkSwap), and replay the
+			//! live state the edit left or found.  When the chunk no longer holds the expected text the step
+			//! refuses with a notice; it never touches another chunk, so edits elsewhere survive.
+			//!
+			//! FIELD USE:
+			//!   * `propertyName`       = the chunk keyword ("film", or the rasterizer's).
+			//!   * `agentOwnerPreText`  / `agentOwnerPostText` = the chunk's text before / after ("" = absent).
+			//!   * `prevPropertyValue`  / `propertyValue` = the live state before / after
+			//!                            (SceneEditor::EncodePanelLive_: film w h pixelAR, or the four radiance_*).
+			//!   * `objectName`         = a DISPLAY-ONLY label; `cstEntityKind` left EMPTY (boolean CST-head channel).
+			PanelChunkSwap,
+
 			// Composite markers — bracket a user drag so undo
 			// collapses one drag into one history entry.
 			CompositeBegin,         ///< objectName = label for UI

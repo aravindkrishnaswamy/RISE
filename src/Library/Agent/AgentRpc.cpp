@@ -2162,13 +2162,13 @@ namespace RISE
 		{
 			//! Doc 93 P5: after a harness's call that may have edited the document, a harness's live run is
 			//! checked against it.  sim_param_set and propose_patch did that at their commit; the other edits
-			//! (chunks, scaffolds, whole-scene passes) have no such step.
+			//! (chunks, scaffolds, whole-scene passes) have no such step.  Doc 94 Q4: `timeline` edits nothing.
 			struct HarnessRunCheck
 			{
 				SceneEditController* controller = nullptr;
 				HarnessRunCheck( AgentSession* s, const std::string& verb )
 				{
-					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) )
+					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) && verb != "timeline" )
 						controller = s->SimulationController();
 				}
 				~HarnessRunCheck()
@@ -7207,6 +7207,7 @@ namespace RISE
 						hv.uuid = j.snapshotUuid;
 						hv.revision = j.snapshotRevision;
 						o.set( "snapshotHeadVersion", HeadVersionJson( hv ) );
+						if( j.hasSceneTime ) o.set( "sceneTime", JsonValue::MakeNumber( j.sceneTime ) );   // doc 94 Q4
 						o.set( "requester", JsonValue::MakeString( j.requester ) );
 						o.set( "root", JsonValue::MakeString( j.projectRoot ) );
 						o.set( "output", JsonValue::MakeString( j.plannedOutput ) );
@@ -7306,7 +7307,15 @@ namespace RISE
 										"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it" );
 							}
 						}
-						const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
+						AgentSession::AgentDocumentSnapshot snap;
+						if( SceneEditController* controller = s->SimulationController() ) {
+							// Doc 94 Q4: a window's job renders at its playhead, as the window's own production
+							// render does -- read with the document, under the same lock, and clamped to the
+							// timeline that document describes.  Headless has none: the animation's start.
+							controller->ReadAgentSceneSnapshot( snap.hasDocument, snap.document, snap.headVersion, &req.sceneTime );
+							req.hasSceneTime = snap.hasDocument;
+						}
+						else snap = s->ReadDocumentSnapshot();
 						if( !snap.hasDocument ) return refuse( "the session retains no scene document" );
 						req.sceneText = snap.document;
 						req.snapshotUuid = snap.headVersion.uuid;

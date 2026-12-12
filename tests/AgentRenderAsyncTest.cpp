@@ -34,6 +34,7 @@
 #include "../src/Library/Agent/AgentRpc.h"   // slice S2b: render_cancel verb round-trip through HandleLine
 #include "../src/Library/Agent/Json.h"       // slice S2b: JsonValue/JsonParse/JsonSerialize for the RPC-verb round-trip
 #include "../src/Library/Job.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"   // doc 94 Q4 review: the second pass's cloth
 #include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/SceneEditor/CancellableProgressCallback.h"   // Model-B F2 slice S4: composed progress/cancel test
 #include "../src/Library/Interfaces/ILogPriv.h"   // round-2 P1-1 red-prove: capture the escalating cancel-ignored warning
@@ -110,7 +111,7 @@ static bool RunWatchdogged( const std::string& what, unsigned int timeoutMs, con
 
 // Mirrors AgentProposeRenderTest.cpp's kScene -- a small lit diffuse
 // sphere, path-traced at a low sample count with OIDN off.
-static const char* const kScene =
+static const char* const kSceneStill =
 	"RISE ASCII SCENE 7\n"
 	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
 	"pathtracing_pel_rasterizer\n{\n\tsamples 8\n\tpixel_filter box\n\toidn_denoise false\n}\n\n"
@@ -124,6 +125,19 @@ static const char* const kScene =
 	"lambertian_luminaire_material\n{\n\tname mat_emit\n\texitance pnt_emit\n\tscale 30.0\n\tmaterial none\n}\n\n"
 	"clippedplane_geometry\n{\n\tname quad_emit\n\tpta -0.6 0.6 3.5\n\tptb 0.6 0.6 3.5\n\tptc 0.6 -0.6 3.5\n\tptd -0.6 -0.6 3.5\n}\n\n"
 	"standard_object\n{\n\tname obj_emit\n\tgeometry quad_emit\n\tmaterial mat_emit\n}\n";
+
+// Doc 94 Q4 review: the suite runs twice.  The second pass adds an (unbaked, hidden) simulated mesh, which
+// makes the scene time-varying: AgentSession then renders it through Job::RasterizeAtSceneTime (the prepared
+// path, posed at the window's playhead) instead of Job::Rasterize(), and every seam below must hold there too.
+// The mesh draws nothing, so every image-based expectation is the same in both passes.
+static std::string g_sceneText = kSceneStill;
+static std::atomic<int> g_atSceneTimeCalls{ 0 };   //!< the seams' RasterizeAtSceneTime calls
+static const char* SceneText() { return g_sceneText.c_str(); }
+static const char* const kTimeVaryingChunks =
+	"\ncloth_simulation\n{\n\tname flag\n\tmode interactive\n\tvertices_u 5\n\tvertices_v 5\n\tframes 31\n"
+	"\torigin -0.5 1 0.5\n\tpin u0v0\n\tpin u1v0\n}\n"
+	"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+	"\nstandard_object\n{\n\tname zz_flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_diffuse\n}\n";
 
 static std::string WriteTemp( const char* name, const std::string& text )
 {
@@ -255,7 +269,15 @@ class ConcurrencyProofJob : public Job
 {
 public:
 	explicit ConcurrencyProofJob( ConcurrencyProof& proof ) : Job(), mProof( proof ) {}
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
+	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
 	{
 		mProof.Enter();
 		mRasterizeCallCount.fetch_add( 1, std::memory_order_acq_rel );
@@ -263,7 +285,7 @@ public:
 		// realistic window to land in even though the real render itself
 		// is fast on this tiny 24x24 scene.
 		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
-		const bool ok = Job::Rasterize();
+		const bool ok = baseFn();
 		std::this_thread::sleep_for( std::chrono::milliseconds( 10 ) );
 		mProof.Leave();
 		return ok;
@@ -290,10 +312,18 @@ class SlowRasterizeJob : public Job
 public:
 	SlowRasterizeJob() : Job() {}
 	void SetSleepMs( unsigned int ms ) { mSleepMs = ms; }
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
+	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
 	{
 		std::this_thread::sleep_for( std::chrono::milliseconds( mSleepMs ) );
-		return Job::Rasterize();
+		return baseFn();
 	}
 private:
 	unsigned int mSleepMs = 40;
@@ -313,7 +343,15 @@ public:
 	CanaryJob( unsigned int sleepMs, std::shared_ptr<std::atomic<int>> counter )
 	: Job(), mSleepMs( sleepMs ), mCounter( std::move( counter ) ) {}
 	void ReleaseEarly() { mReleaseEarly.store( true, std::memory_order_release ); }
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
+	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
 	{
 		mCounter->fetch_add( 1, std::memory_order_acq_rel );
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( mSleepMs );
@@ -321,7 +359,7 @@ public:
 		       std::chrono::steady_clock::now() < deadline ) {
 			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
 		}
-		const bool ok = Job::Rasterize();
+		const bool ok = baseFn();
 		mCounter->fetch_sub( 1, std::memory_order_acq_rel );
 		return ok;
 	}
@@ -339,9 +377,17 @@ class ThrowingRasterizeJob : public Job
 public:
 	ThrowingRasterizeJob() : Job(), mThrowOnRasterize( true ) {}
 	void SetThrowOnRasterize( bool on ) { mThrowOnRasterize = on; }
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
 	{
-		const bool base = Job::Rasterize();
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
+	{
+		const bool base = baseFn();
 		if( mThrowOnRasterize ) {
 			throw std::runtime_error( "AgentRenderAsyncTest: simulated OIDN-class throw from Rasterize()" );
 		}
@@ -360,7 +406,7 @@ static void RunAsyncReturnsQuicklyTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (a) SubmitAgentRenderAsync returns quickly, Status/Wait observe completion ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_quick.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_quick.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the async-quick scene to a temp file" );
 
 	SlowRasterizeJob* pJob = new SlowRasterizeJob();
@@ -451,7 +497,7 @@ static void RunSingleSlotRejectionTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (b) single-slot rejection (second submit while one runs) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_singleslot.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_singleslot.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the single-slot scene to a temp file" );
 
 	SlowRasterizeJob* pJob = new SlowRasterizeJob();
@@ -539,7 +585,7 @@ static void RunPinnedRenderTests()
 	//     work again.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_pinned_reject.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_pinned_reject.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the pinned-rejection scene to a temp file" );
 
 		SlowRasterizeJob* pJob = new SlowRasterizeJob();
@@ -798,7 +844,7 @@ static void RunConcurrencyRaceClosureTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (c) RED-PROVE no-override race closure (max observed concurrency == 1) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_race.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_race.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the race-closure scene to a temp file" );
 
 	ConcurrencyProof proof;
@@ -893,7 +939,7 @@ static void RunSyncStillWorksTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (c) sync Render() still works for override AND no-override ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_syncstillworks.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_syncstillworks.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the sync-still-works scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -946,7 +992,7 @@ static void RunStatusWaitOddIdRejectionTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (d) render_status/render_wait ODD-id rejection ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_oddid.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_oddid.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the odd-id scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1018,7 +1064,7 @@ static void RunAsyncThrowSurvivesTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (e) async throw path -- worker survives, next render works ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_throw.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_throw.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the async-throw scene to a temp file" );
 
 	ThrowingRasterizeJob* pJob = new ThrowingRasterizeJob();
@@ -1075,7 +1121,7 @@ static void RunFirstControllerIdIsTwoTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (f) first controller-minted renderJobId is 2 (S1-delta fix) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_firstid.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_firstid.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the first-id scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1124,7 +1170,7 @@ static void RunPostStopRefusalTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (g) P1-1 RED-PROVE: post-Stop() submission is refused, not hung ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_poststop.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_poststop.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the post-stop scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1183,7 +1229,7 @@ static void RunQueuedSyncWaiterUnblocksOnStopTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (h) P1-1 RED-PROVE: a sync waiter queued at Stop()-time unblocks honestly ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_queuedstop.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_queuedstop.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the queued-stop scene to a temp file" );
 
 	SlowRasterizeJob* pJob = new SlowRasterizeJob();
@@ -1259,7 +1305,7 @@ static void RunStopCancelsInFlightAgentRenderTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (i) P2-C RED-PROVE: Stop() cancels an in-flight agent render ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_stopcancel.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_stopcancel.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the stop-cancels scene to a temp file" );
 
 	// A LARGE sample count so the render has plenty of progress-callback
@@ -1634,7 +1680,7 @@ static void RunFairSlotReservationTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (j) P1-2 RED-PROVE: fair slot reservation under async-spam contention ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_fairness.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_fairness.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the fairness scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1711,7 +1757,7 @@ static void RunTxnOpenRenderRefusalTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (k) P2-B RED-PROVE: txn-open override render is refused ONCE, cleanly ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_txnrender.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_txnrender.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the txn-render scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1809,7 +1855,7 @@ static void RunSessionDestroyedMidFlightTest()
 	// real UAF might not crash on this run; this canary catches the BUG,
 	// not just its occasional visible symptom).
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_async_destroymidflight.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_async_destroymidflight.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the destroy-mid-flight scene to a temp file" );
 
 		auto insideRasterize = std::make_shared<std::atomic<int>>( 0 );
@@ -1860,7 +1906,7 @@ static void RunSessionDestroyedMidFlightTest()
 	// Sub-case 2: AttachController(nullptr) mid-flight (detach, not full
 	// destruction) must drain the SAME way -- same canary-counter proof.
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_async_detachmidflight.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_async_detachmidflight.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the detach-mid-flight scene to a temp file" );
 
 		auto insideRasterize2 = std::make_shared<std::atomic<int>>( 0 );
@@ -1931,7 +1977,15 @@ class CancelIgnoringSlowJob : public Job
 public:
 	CancelIgnoringSlowJob( unsigned int totalMs, std::shared_ptr<std::atomic<int>> counter )
 	: Job(), mTotalMs( totalMs ), mCounter( std::move( counter ) ) {}
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
+	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
 	{
 		mCounter->fetch_add( 1, std::memory_order_acq_rel );
 		const unsigned int sliceMs = 10;
@@ -1940,7 +1994,7 @@ public:
 			// No cancel check here -- that is the point of this class.
 			std::this_thread::sleep_for( std::chrono::milliseconds( sliceMs ) );
 		}
-		const bool ok = Job::Rasterize();
+		const bool ok = baseFn();
 		mCounter->fetch_sub( 1, std::memory_order_acq_rel );
 		return ok;
 	}
@@ -2016,7 +2070,7 @@ static void RunUnboundedDrainLoopTest()
 	CapturingLogPrinter* pCap = pCapOwned;
 	safe_release( pCapOwned );   // drop OUR construction ref; pCap remains valid via the log's own reference
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_unbounded_drain.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_unbounded_drain.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the unbounded-drain scene to a temp file" );
 
 	// A render whose natural duration (~1000ms) is comfortably more than
@@ -2102,7 +2156,7 @@ static void RunNoStaleOutstandingIdTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (n) P1-2 RED-PROVE: no stale mAsyncOutstandingJobId after a fast render ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_nostaleid.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_nostaleid.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the no-stale-id scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2243,7 +2297,7 @@ static void RunProgressRestoredOnThrowTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (o) P2-A RED-PROVE: progress hook restored after a controller-attached throw ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_progressthrow.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_progressthrow.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the progress-throw scene to a temp file" );
 
 	ThrowingRasterizeJob* pJob = new ThrowingRasterizeJob();
@@ -2341,7 +2395,7 @@ static void RunInterleavedMintNoClobberTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (p) fix-round-3 RED-PROVE: interactive completion does not clobber an interleaved agent job ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_clobber.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_clobber.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the clobber scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2562,7 +2616,7 @@ static void RunQueuedCancellationSurvivesWorkerStartTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (q0) queued cancellation survives worker Reset ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_queued_cancel.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_queued_cancel.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the queued-cancel scene" );
 
 	Job* pJob = new Job();
@@ -2639,7 +2693,7 @@ static void RunMintClobberRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (q) fix-round-4 P2 RED-PROVE: RenderLoop's own mint does not clobber an interleaved agent mint ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_mintclobber.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_mintclobber.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the mint-clobber scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2792,7 +2846,7 @@ static void RunLostEditWedgeRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (r) fix-round-5 RED-PROVE: a bounced mint-site re-check does not drop the edit that woke it ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_lostedit.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_lostedit.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the lost-edit-wedge scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2891,7 +2945,7 @@ static void RunChurnConcurrentInteractiveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (s) fix-round-3 RED-PROVE: session churn under a concurrent interactive stream (no UAF) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_churn.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_churn.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the churn scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -3039,7 +3093,7 @@ static void RunSaveVsRenderRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (t) fix-round-6 RED-PROVE: a save in flight bounces the interactive mint, and the bounced edit still renders with no further kick ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_savevsrender.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_savevsrender.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the save-vs-render scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -3149,7 +3203,7 @@ static void RunSaveSnapshotConcurrentEditTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (t2) save serializes an immutable CST snapshot while a newer edit remains dirty ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_save_snapshot.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_save_snapshot.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the save-snapshot scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -3236,7 +3290,7 @@ static void RunProductionTripleConcurrencyProofTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (u) production/agent/interactive triple-class concurrency proof ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_triple.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_triple.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the production-triple scene to a temp file" );
 
 	ConcurrencyProof proof;
@@ -3347,7 +3401,7 @@ static void RunDirectRasterizeRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (u) RED-PROVE: direct uncoordinated Rasterize() call hits concurrency 2 ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_direct_redprove.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_direct_redprove.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the direct-rasterize red-prove scene to a temp file" );
 
 	ConcurrencyProof proof;
@@ -3418,8 +3472,17 @@ class SlowProgressJob : public Job
 {
 public:
 	SlowProgressJob() : Job() {}
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
 	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
+	{
+		( void )baseFn;
 		// Report a handful of progress ticks through whatever callback is
 		// installed, honouring its cancel return -- mirrors a real
 		// rasterizer's block-fetch loop polling IProgressCallback between
@@ -3443,7 +3506,7 @@ static void RunProductionProgressCompositionTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (v) production render progress/cancel composition ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_progress.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_progress.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the production-progress scene to a temp file" );
 
 	// ---- (v-1) GUI-side ("inner") progress ticks are forwarded, and a
@@ -3565,7 +3628,7 @@ static void RunProductionQueueSemanticsTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (w) production queue semantics + status record ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_queue.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_queue.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the production-queue scene to a temp file" );
 
 	// ---- (w-1) status record: Production class + clientLabel visible
@@ -3979,7 +4042,7 @@ static void RunExplicitGuiProgressNotInstalledOnJobRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z) RED-PROVE: explicit guiProgress reaches the render even when NOT installed on the Job (Windows shape) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_windows_shape.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_windows_shape.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the windows-shape scene to a temp file" );
 
 	// A counting + cancellable callback that mirrors ProgressCallbackAdapter
@@ -4150,7 +4213,7 @@ static void RunRefusedProductionSubmitNoFallbackRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (aa) RED-PROVE: refused production submit does not fall back to an uncoordinated Rasterize() ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_production_refused_fallback.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_production_refused_fallback.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the refused-fallback scene to a temp file" );
 
 	// A dedicated slow-and-counting Job: the occupant needs to hold the
@@ -4333,7 +4396,7 @@ static void RunViewportPauseThenProductionSubmitRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (bb) RED-PROVE: app call order (Start -> StopInteractive -> production submit) succeeds ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_viewport_pause_production.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_viewport_pause_production.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the viewport-pause-production scene to a temp file" );
 
 	// SlowProgressJob (defined above, used by tests (v)/(z)): its
@@ -4483,12 +4546,12 @@ static void RunProgressSlotAtomicClearTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z2) progress-slot CAS clear + null-slot rasterize detach ===\n" );
 
-	// kScene at 96x96 / 2 spp: the block dispatcher reports Progress()
+	// SceneText() at 96x96 / 2 spp: the block dispatcher reports Progress()
 	// only from the SECOND block on (RasterizeDispatchers.h `idx > 0`),
 	// so the 24x24 shared scene -- a single block -- would fire zero
 	// ticks and starve the z2-b control assertion.  96x96 yields a
 	// multi-block grid at any plausible block size while staying fast.
-	std::string sceneText( kScene );
+	std::string sceneText( SceneText() );
 	auto replaceOnce = []( std::string& s, const char* from, const char* to ) {
 		const std::string::size_type at = s.find( from );
 		Check( at != std::string::npos, std::string( "z2 scene tweak found its anchor: " ) + from );
@@ -4602,7 +4665,7 @@ static void RunComposedPriorCapturedInSlotRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z3) RED-PROVE: composed render captures its restore value IN-SLOT, not the transient occupant ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_prior_in_slot.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_prior_in_slot.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the prior-in-slot scene to a temp file (z3)" );
 
 	Job* pJob = new Job();
@@ -4726,7 +4789,7 @@ static void RunAgentRenderRestoresPersistentCallbackRedProveTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z4) RED-PROVE: agent render restores the persistent (mac-shape) progress callback ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_persistent_restore.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_persistent_restore.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the persistent-restore scene to a temp file (z4)" );
 
 	Job* pJob = new Job();
@@ -4778,7 +4841,7 @@ static void RunLegacyProductionPreservesAgentWorkerTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z5) legacy production render preserves the agent worker ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_legacy_production_worker.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_legacy_production_worker.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the legacy-production scene (z5)" );
 	Job* pJob = new Job();
 	Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ),
@@ -4822,7 +4885,7 @@ static void RunGestureRenderAdmissionTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (z6) gestures and coordinated renders exclude each other ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_gesture_render_admission.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_gesture_render_admission.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the gesture-admission scene (z6)" );
 	Job* pJob = new Job();
 	Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ),
@@ -5314,7 +5377,7 @@ static void RunRenderOwnsSceneGuardTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (guard) UI mMutex methods no-op (never wedge) while a render owns the scene ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_render_owns_scene_guard.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_render_owns_scene_guard.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the guard-test scene" );
 
 	auto insideRasterize = std::make_shared<std::atomic<int>>( 0 );
@@ -5420,7 +5483,7 @@ static void RunPerSessionImageCacheTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (img-cache) ReadImage()'s cache is PER-SESSION ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_per_session_image_cache.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_per_session_image_cache.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the per-session-image-cache scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -5522,7 +5585,7 @@ static void RunSharedImageCacheTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (shared-img-cache) the OPT-IN shared last-render cache ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_shared_image_cache.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_shared_image_cache.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the shared-image-cache scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -5731,7 +5794,7 @@ static void RunEphemeralGuardRestoresAsyncResultTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (guard-async) query_object_at RESTORES the async-render result record ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_guard_async_restore.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_guard_async_restore.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the guard-async-restore scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -5878,7 +5941,7 @@ static void RunEphemeralGuardCtorWindowTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (guard-ctor) the ephemeral window really OPENS (ctor half) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_guard_ctor_window.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_guard_ctor_window.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the guard-ctor-window scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -5999,7 +6062,7 @@ static void RunPinnedFieldNotStaleAfterCompletionTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (pinned-stale) round-10 finding 2 RED-PROVE: a completed pinned render does not poison later refusals ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_pinned_stale.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_pinned_stale.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the pinned-stale scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -6149,7 +6212,7 @@ static void RunRefusalCauseAttributionTest()
 
 	// --- ARM 1: transaction open WHILE the viewport is drawing ----------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_refusal_cause_txn.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_refusal_cause_txn.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the refusal-cause (txn arm) scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -6204,7 +6267,7 @@ static void RunRefusalCauseAttributionTest()
 
 	// --- ARM 2: no transaction, the coordinated gate genuinely claimed ---
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_refusal_cause_busy.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_refusal_cause_busy.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the refusal-cause (busy arm) scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -6284,7 +6347,7 @@ static void RunRefusalCauseAttributionTest()
 // edge, with an authored sample count well over kAgentSurfaceMaxSamples
 // (16) -- so a PLAIN render{} (no width/height/samples at all) exercises
 // BOTH implicit agent-surface defaults in one fixture.  Cheap geometry (the
-// same lit sphere as kScene) keeps the CAPPED 256x128@16spp render fast
+// same lit sphere as SceneText()) keeps the CAPPED 256x128@16spp render fast
 // despite the large authored film -- that boundedness is exactly the
 // property this arc exists to guarantee.
 static const char* const kWideBigFilmScene =
@@ -6399,7 +6462,7 @@ static void RunAgentSurfaceRenderCapTest()
 
 	// --- (a) explicit width/height 512x512 -> clamped to 256x256, fact reported ---
 	{
-		const std::string scenePath = WriteTemp( "rise_r1b_explicit_dims.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_r1b_explicit_dims.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "R1b(a): scene loads" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -6465,7 +6528,7 @@ static void RunAgentSurfaceRenderCapTest()
 
 	// --- (c) explicit samples:64 -> clamped to 16, fact reported ---
 	{
-		const std::string scenePath = WriteTemp( "rise_r1b_explicit_samples.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_r1b_explicit_samples.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "R1b(c): scene loads" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -6495,7 +6558,7 @@ static void RunAgentSurfaceRenderCapTest()
 	// --- (d) draft and objectmap renders are UNTOUCHED: no agentRenderCap
 	//     fact, and neither one's own pre-existing fixed fidelity changes.
 	{
-		const std::string scenePath = WriteTemp( "rise_r1b_draft_objectmap.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_r1b_draft_objectmap.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "R1b(d): scene loads" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -6760,7 +6823,7 @@ static void RunAsyncTargetSnapshotTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (G3b FIX 1) async target comparison snapshots the plan at submission ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_target.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_target.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the async-target scene to a temp file" );
 
 	// ---- (a) end-to-end through the REAL wire, and (b) THE RACE PIN,
@@ -6969,7 +7032,7 @@ static void RunAsyncSceneTargetSnapshotTest()
 {
 	std::printf( "=== AgentRenderAsyncTest: (Arc 77 Phase 2) async scene-target snapshot ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_async_scenetarget.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_async_scenetarget.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the async scene-target scene to a temp file" );
 
 	// Two canned, decodable PNGs of DIFFERENT sizes, minted from a throwaway
@@ -7094,15 +7157,8 @@ static void RunAsyncSceneTargetSnapshotTest()
 		g_pass, g_fail );
 }
 
-int main()
+static void RunAllTests()
 {
-	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
-	// construction site nobody remembered to touch gets it -- the fail-safe
-	// polarity).  This binary does not test the gate, and its fixtures insert
-	// geometry directly, so opt OUT once here rather than at every session.
-	// The gate's own coverage lives in AgentChunkCrudTest's G2 block, which
-	// re-enables it explicitly per session.
-	RISE::Agent::AgentSession::SetBuildPlanGateDefaultEnabled( false );
 	RunAsyncReturnsQuicklyTest();
 	RunRenderOwnsSceneGuardTest();
 	RunSingleSlotRejectionTest();
@@ -7152,6 +7208,26 @@ int main()
 	RunAgentSurfaceRenderCapTest();
 	RunAsyncTargetSnapshotTest();
 	RunAsyncSceneTargetSnapshotTest();   // Arc 77 Phase 2 (2026-08-11)
+}
+
+int main()
+{
+	// G2 (2026-08-10): the build-plan gate is ON by default in production (a
+	// construction site nobody remembered to touch gets it -- the fail-safe
+	// polarity).  This binary does not test the gate, and its fixtures insert
+	// geometry directly, so opt OUT once here rather than at every session.
+	// The gate's own coverage lives in AgentChunkCrudTest's G2 block, which
+	// re-enables it explicitly per session.
+	RISE::Agent::AgentSession::SetBuildPlanGateDefaultEnabled( false );
+	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }   // the second pass's cloth
+	RunAllTests();
+	Check( g_atSceneTimeCalls.load() == 0, "pass 1 (a still scene) renders through Job::Rasterize() only" );
+	// Doc 94 Q4 review: the same suite on a time-varying scene (see g_sceneText).
+	g_sceneText = std::string( kSceneStill ) + kTimeVaryingChunks;
+	std::printf( "=== AgentRenderAsyncTest: PASS 2, a time-varying scene (Job::RasterizeAtSceneTime) ===\n" );
+	RunAllTests();
+	Check( g_atSceneTimeCalls.load() > 0, "pass 2 rendered through the seams' RasterizeAtSceneTime (" +
+	       std::to_string( g_atSceneTimeCalls.load() ) + " calls)" );
 
 	std::printf( "=== AgentRenderAsyncTest TOTAL: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

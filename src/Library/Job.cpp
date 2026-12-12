@@ -2071,6 +2071,7 @@ void Job::InitializeContainers()
 
 void Job::DestroyContainers()
 {
+	safe_release( pProceduralRadianceMap );   // doc 94 Q3 leftovers: the scene's sky goes with it
 	// Every registered rasterizer (and with it every callback output)
 	// is released below; drop the callback-output registry first.
 	DropCallbackOutputRegistry_();
@@ -4681,7 +4682,10 @@ bool Job::ClearGlobalRadianceMap()
 	// RemoveEnvironment: a rasterizer rebuild with radiance_map "none" does NOT
 	// clear the previously-installed map (rasterizer setup only ever INSTALLS one),
 	// so without this the stale IRadianceMap keeps rendering until a reload.
-	pScene->SetGlobalRadianceMap( nullptr );   // null CLEARS (Scene::SetGlobalRadianceMap)
+	// Doc 94 Q3 leftovers: un-install only what the environment panel owns.  A procedural sky
+	// (hosek_wilkie_skylight) installed its own map, which a fresh load of the unbound document installs
+	// again -- so it becomes the scene's map once more, rather than none.
+	pScene->SetGlobalRadianceMap( pProceduralRadianceMap );   // null CLEARS (Scene::SetGlobalRadianceMap)
 	BumpSceneLightGen( pScene );               // environment removed -> env sampler stale
 	return true;
 }
@@ -4704,6 +4708,10 @@ bool Job::AddHosekWilkieSkylight(
 		return false;
 	}
 	SetGlobalRadianceMap( pRm );
+	// Doc 94 Q3 leftovers: remembered, so removing the panel's environment gives the sky its map back.
+	pRm->addref();
+	safe_release( pProceduralRadianceMap );
+	pProceduralRadianceMap = pRm;
 
 	if( createSun ) {
 		// RISE convention: direction is FROM surface TO light.
@@ -20805,6 +20813,91 @@ int Job::ApplyCstFilmEdit( const char* width, const char* height, const char* pi
 	if( pixelAR ) d1 = RISE::Cst::DocSetOrAddParamValue( d1, filmId, "pixelAR", 0, pixelAR );
 	pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit ONCE (Document-only; no re-derive)
 	BumpCstHeadRevision();   // Facet 5 slice 1a: the retained Document content changed (film dims patched) -> bump revision
+	return 1;
+}
+
+// Doc 94 Q3 leftovers: see the IJobPriv doc.
+std::string Job::CstSingletonChunkText( const char* kind ) const
+{
+	LiveReadProbe::Note( this, "CstSingletonChunkText" );
+	if( !pCstDocument || !kind || !kind[0] ) return std::string();
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *pCstDocument, id ) : RISE::Cst::NodeRef();
+	return chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+}
+
+int Job::ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText, const std::string& newText )
+{
+	if( !pCstDocument || !kind || !kind[0] ) return -1;
+	if( expectText == newText ) return 1;
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	// The separators ApplyCstFilmEdit's insert puts around a chunk it appends.
+	const auto parseOne = []( const std::string& text, bool wantChunk ) {
+		RISE::Cst::Document d = RISE::Cst::ParseToCst( text );
+		const int n = RISE::Cst::DocItemCount( d );
+		for( int i = 0; i < n; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) );
+			if( it && ( !wantChunk || it->kind == RISE::Cst::NodeKind::Chunk ) ) return it;
+		}
+		return RISE::Cst::NodeRef();
+	};
+	RISE::Cst::Document d1 = *pCstDocument;
+	if( expectText.empty() ) {
+		// Absent now: append, exactly as ApplyCstFilmEdit's insert does.
+		if( id != 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = parseOne( newText, true );
+		const RISE::Cst::NodeRef lead = parseOne( "\n", false );
+		const RISE::Cst::NodeRef trail = parseOne( "\n", false );
+		if( !chunk || !lead || !trail || RISE::Cst::SerializeNode( chunk ) != newText || chunk->role != kind ) return -1;
+		const int at = RISE::Cst::DocItemCount( d1 );
+		d1 = RISE::Cst::DocInsertItem( d1, at,     lead );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 1, chunk );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 2, trail );
+	} else {
+		if( id == 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = RISE::Cst::DocResolveNodeId( d1, id );
+		if( !chunk || RISE::Cst::SerializeNode( chunk ) != expectText ) return -1;
+		const int idx = RISE::Cst::DocIndexOfNodeId( d1, id, nullptr );
+		if( idx < 0 ) return -1;
+		if( newText.empty() ) {
+			// Remove the tail that insert made, "\n" + chunk + "\n", matched by its BYTES: a re-parse since (a
+			// Delete's undo, any whole-document swap) can group the trivia around it into other items, e.g. the
+			// leading "\n" folded into a comment block before it.  The chunk must start right after that "\n".
+			const std::string text = RISE::Cst::SerializeCst( d1 );
+			const std::string tail = "\n" + expectText + "\n";
+			if( text.size() < tail.size() || text.compare( text.size() - tail.size(), tail.size(), tail ) != 0 ) return -2;
+			const std::size_t cut = text.size() - tail.size();
+			const int n = RISE::Cst::DocItemCount( d1 );
+			std::size_t at = 0, firstStart = 0, chunkStart = std::string::npos;
+			int first = -1;
+			for( int i = 0; i < n; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, i ) );
+				const std::size_t len = it ? RISE::Cst::SerializeNode( it ).size() : 0;
+				if( first < 0 && at + len > cut ) { first = i; firstStart = at; }
+				if( i == idx ) chunkStart = at;
+				at += len;
+			}
+			if( first < 0 || chunkStart != cut + 1 ) return -2;
+			// The items from the one holding that "\n" to the end give way to the parse of what precedes it there.
+			for( int i = n - 1; i >= first; --i ) d1 = RISE::Cst::DocRemoveItem( d1, i );
+			const std::string rest = text.substr( firstStart, cut - firstStart );
+			if( !rest.empty() ) {
+				RISE::Cst::Document restDoc = RISE::Cst::ParseToCst( rest );
+				const int m = RISE::Cst::DocItemCount( restDoc );
+				for( int i = 0; i < m; ++i ) {
+					const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( restDoc, RISE::Cst::DocNodeIdAt( restDoc, i ) );
+					if( it ) d1 = RISE::Cst::DocInsertItem( d1, first + i, it );
+				}
+			}
+			if( RISE::Cst::SerializeCst( d1 ) != text.substr( 0, cut ) ) return -2;   // should not happen: lossless
+		} else {
+			bool replaced = false;
+			d1 = RISE::Cst::DocReplaceChunkIfText( d1, id, expectText, newText, &replaced );
+			if( !replaced ) return -1;
+		}
+	}
+	pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit (Document-only; no re-derive)
+	BumpCstHeadRevision();
 	return 1;
 }
 

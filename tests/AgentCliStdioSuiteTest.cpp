@@ -620,10 +620,10 @@ int Run()
 			bool hasHidden = false, hasAppState = false;
 			for( std::size_t i = 0; tools.isArray() && i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();
-				if( n == "resolve_proposal" || n == "list_proposals" || n == "undo" || n == "redo" ) hasHidden = true;
+				if( n == "resolve_proposal" || n == "list_proposals" || n == "undo" || n == "redo" || n == "timeline" ) hasHidden = true;
 				if( n == "app_state" ) hasAppState = true;
 			}
-			Check( !hasHidden, "Headless tools/list hides resolve_proposal, list_proposals, undo and redo" );
+			Check( !hasHidden, "Headless tools/list hides resolve_proposal, list_proposals, undo, redo and timeline" );
 			Check( hasAppState, "Headless tools/list lists app_state (doc 94 Q1)" );
 		}
 	}

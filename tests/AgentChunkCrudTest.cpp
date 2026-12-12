@@ -142,6 +142,7 @@
 #include <cmath>
 
 #include "../src/Library/Job.h"
+#include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Interfaces/IMaterialManager.h"
@@ -14610,12 +14611,15 @@ static void TestBatchPreviewRebuildsOnHeadMove()
 	std::remove( tmp.c_str() );
 }
 
-//! BR14 (round-3 P1): edits made OUTSIDE the history -- a film inspector edit, an environment edit -- survive an
-//! Undo AND a Redo of an agent batch, even on the very chunk the batch patched (the record is operation-level:
-//! it touches only the slots the batch wrote).
+//! BR14 (round-3 P1): edits made OUTSIDE the history survive an Undo AND a Redo of an agent batch, even on the very
+//! chunk the batch patched (the record is operation-level: it touches only the slots the batch wrote).  Doc 94 Q3
+//! leftovers: the film inspector's edit is a history step now, so the non-history edit is made out of band (a direct
+//! Job call -- what the inspector used to do), and a film inspector edit after the batch is checked to be its own step.  Doc 94 Q3 leftovers: an environment edit is no longer outside the history -- it is its own
+//! step, so the environment case now checks that the first Undo takes back the environment edit, the second the
+//! batch, and the Redos put both back.
 static void TestBatchUndoKeepsNonHistoryEdits()
 {
-	std::printf( "BR14: batch undo/redo keeps later film / environment edits ...\n" );
+	std::printf( "BR14: batch undo/redo keeps a later non-history film edit; environment and film inspector edits are their own steps ...\n" );
 	for( int which = 0; which < 2; ++which )
 	{
 		const std::string tmp = TempPath( "agentcrud_br14.RISEscene" );
@@ -14638,8 +14642,10 @@ static void TestBatchUndoKeepsNonHistoryEdits()
 
 			// The non-history edit, on the SAME chunk the batch patched.
 			if( which == 0 ) {
-				controller.ForTest_SetSelection( SceneEditController::Category::Film, String( "" ) );
-				Check( controller.SetProperty( String( "height" ), String( "40" ) ), w + "film height edit applies" );
+				const IScene* scene = pJob->GetScene();
+				const IFilm* film = scene ? scene->GetFilm() : nullptr;
+				Check( film && pJob->SetFilm( film->GetWidth(), 40, film->GetPixelAR() ) &&
+				       pJob->ApplyCstFilmEdit( nullptr, "40", nullptr ) == 1, w + "film height edit applies (out of band)" );
 			} else {
 				Check( controller.SetEnvironmentScale( 2.5 ), w + "environment scale edit applies" );
 			}
@@ -14652,18 +14658,60 @@ static void TestBatchUndoKeepsNonHistoryEdits()
 			Check( std::fabs( BrParamNumber_( sess->ReadDocument(), "", keptKind, keptParam ) - keptVal ) < 1e-9,
 			       w + "the non-history edit is in the document" );
 
-			Check( controller.Undo(), w + "Undo of the batch applies" );
-			const std::string du = sess->ReadDocument();
-			Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
-			       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
-			       w + "Undo reverts the batch's own slots" );
-			Check( std::fabs( BrParamNumber_( du, "", keptKind, keptParam ) - keptVal ) < 1e-9,
-			       w + "MONEY: Undo KEEPS the later non-history edit" );
-			Check( controller.Redo(), w + "Redo of the batch applies" );
-			const std::string dr = sess->ReadDocument();
-			Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
-			       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
-			       w + "MONEY: Redo re-applies the batch and STILL keeps the non-history edit" );
+			if( which == 1 ) {
+				Check( controller.Undo() &&
+				       !( std::fabs( BrParamNumber_( sess->ReadDocument(), "", keptKind, keptParam ) - keptVal ) < 1e-9 ),
+				       w + "the first Undo takes back the environment edit (its own step)" );
+				Check( controller.Undo(), w + "Undo of the batch applies" );
+				const std::string du = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
+				       w + "Undo reverts the batch's own slots" );
+				Check( controller.Redo() && controller.Redo(), w + "Redo of the batch and of the environment edit apply" );
+				const std::string dr = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: the Redos give back the batch and the environment edit" );
+			} else {
+				Check( controller.Undo(), w + "Undo of the batch applies" );
+				const std::string du = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, batchParam ) - preVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( du, "sph", "", "radius" ) - 0.8 ) < 1e-9,
+				       w + "Undo reverts the batch's own slots" );
+				Check( std::fabs( BrParamNumber_( du, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: Undo KEEPS the later non-history edit" );
+				Check( controller.Redo(), w + "Redo of the batch applies" );
+				const std::string dr = sess->ReadDocument();
+				Check( std::fabs( BrParamNumber_( dr, "", keptKind, batchParam ) - postVal ) < 1e-9 &&
+				       std::fabs( BrParamNumber_( dr, "", keptKind, keptParam ) - keptVal ) < 1e-9,
+				       w + "MONEY: Redo re-applies the batch and STILL keeps the non-history edit" );
+			}
+			sess->AttachController( nullptr );
+			sess.reset();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+	{
+		const std::string tmp = TempPath( "agentcrud_br14b.RISEscene" );
+		Job* pJob = LoadScene( kScene, tmp );
+		if( !pJob ) return;
+		{
+			SceneEditController controller( *pJob, /*interactiveRasterizer*/0 );
+			std::unique_ptr<Agent::AgentSession> sess = Agent::AgentSession::WrapJob( pJob );
+			sess->AttachController( &controller );
+			std::vector<Agent::AgentSetPatch> ps;
+			Agent::AgentSetPatch p;
+			p.target = ""; p.kind = "film"; p.param = "width"; p.value = "32"; ps.push_back( p );
+			const std::vector<Agent::AgentPatchResult> res = sess->ProposePatches( ps );
+			Check( res.size() == 1 && res[0].applied, "BR14 [inspector] the batch applies" );
+			const std::string afterBatch = sess->ReadDocument();
+			controller.ForTest_SetSelection( SceneEditController::Category::Film, String( "" ) );
+			Check( controller.SetProperty( String( "height" ), String( "40" ) ), "BR14 [inspector] film height edit applies" );
+			const std::string afterFilm = sess->ReadDocument();
+			Check( controller.Undo() && sess->ReadDocument() == afterBatch,
+			       "BR14 [inspector] the first Undo takes back the film edit (its own step)" );
+			Check( controller.Redo() && sess->ReadDocument() == afterFilm, "BR14 [inspector] ... and Redo puts it back" );
 			sess->AttachController( nullptr );
 			sess.reset();
 		}

@@ -1103,7 +1103,7 @@ namespace RISE
 				controller = mScene.controller;
 			}
 			if( controller ) {
-				controller->EndHarnessPlayback( label );
+				controller->EndHarnessSession( label );   // doc 94 Q4: its timeline playback and playhead too
 				controller->TakeHarnessNotice( label );   // nobody is left to tell
 				// Doc 94 Q5: the view it changed is given back (the window's next poll does it, on its thread).
 				controller->ReleaseHarnessViewLease( label );

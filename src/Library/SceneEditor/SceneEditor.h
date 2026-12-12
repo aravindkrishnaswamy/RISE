@@ -227,8 +227,10 @@ namespace RISE
 		//! The byte offset in `text` that `anchor` names, or -1 with `why` when neither neighbour still stands
 		//! where the anchor says (the step then refuses: a chunk is never put back somewhere else).
 		//! `outExact`: the text on BOTH sides of the point is what the removal left (no out-of-band change).
+		//! `present`: the removed bytes are in `text` at the point (a Redo resolving from either side); 0 for Undo.
 		static long ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
-		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr );
+		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr,
+		                                  std::size_t present = 0 );
 
 		//! Record an already-applied atomic batch chunk remove as one EditHistory entry
 		//! (clears redo; caller marks dirty). `priorDocText` is the Undo payload;
@@ -241,6 +243,16 @@ namespace RISE
 		//! EditHistory entry using byte-exact `priorDocText`/`postDocText` (caller marks dirty).
 		void PushAgentReplaceGeometryEdit(
 			const String& objectName, const String& priorDocText, const String& postDocText );
+
+		//! Doc 94 Q3 leftovers: make what a panel action did since `seq` (EditHistory::NextSeq() taken before it)
+		//! ONE labelled step: the records it pushed (no-ops dropped) plus `swap` (a PanelChunkSwap, or op None-
+		//! like when `hasSwap` is false), as one record or a composite.  Nothing changed: nothing is pushed, and
+		//! the records the action pushed are dropped.  Returns whether a step was pushed.
+		bool PushPanelStep( unsigned long long seq, const std::string& label, bool hasSwap, const SceneEdit& swap );
+
+		//! Doc 94 Q3 leftovers: PanelChunkSwap's live state, encoded / decoded (length-prefixed fields).
+		static std::string EncodePanelLive( const std::vector<std::string>& fields );
+		static bool DecodePanelLive( const std::string& in, std::vector<std::string>& fields );
 
 		//! Record an already-applied positioned Duplicate-node fork as one EditHistory
 		//! entry using byte-exact `priorDocText`/`postDocText` (docs/gui/NODE_GRAPH_CANVAS.md §6;
@@ -504,6 +516,10 @@ namespace RISE
 
 		//! Mutation-keyed (`r >= 1`) CST routes for agent Undo/Redo; `outDiagnosed` flags code-3 re-derives.
 		bool RouteCstParamRemove_( const char* entityName, const char* entityKind, const char* role, int occ, bool* outDiagnosed = nullptr );
+		//! Doc 94 Q3 leftovers: a PanelChunkSwap's Undo (forward false) or Redo (see the .cpp).
+		bool RoutePanelChunkSwap_( const SceneEdit& edit, bool forward );
+		//! Doc 94 Q3 leftovers: a light edit's verbatim owner-text swap (see the .cpp).
+		int RouteLightOwnerRestore_( const SceneEdit& edit, bool forward );
 		bool RouteCstParamEditChecked_( const char* entityName, const char* entityKind, const char* role, const char* value, int occ, bool* outDiagnosed = nullptr );
 		//! Verbatim owner-chunk swap for SetAgentCstParam Undo/Redo: -1 = N/A, 0 = failed derive, 1 = landed.
 		int RouteCstParamOwnerRestore_( const SceneEdit& edit, bool forward, bool* outDiagnosed = nullptr );

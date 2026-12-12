@@ -1,8 +1,9 @@
 # Connecting an external harness to RISE
 
 Status: doc 92 slices S1-S14 and doc 93 slices P1-P6 are on master; doc 94 slices Q1 (`app_state`,
-`read_log`) and Q3 (`undo`, `redo`) are built and pending review, as is Q5 (`view`, `select`). The `tools/list`
-sizes in section 7 are the gate in `AgentMcpAdapterTest` at Q5; the rest was measured on `rise mcp --new` at the P6
+`read_log`), Q2 (`open_scene`, `new_scene`, `close_scene` in the window), Q3 (`undo`, `redo`) and Q4 (`timeline`) are
+built; Q4 and Q5 (`view`, `select`) are pending review. The `tools/list` sizes in section 7 are the gate in
+`AgentMcpAdapterTest` at Q5 merged with Q4; the rest was measured on `rise mcp --new` at the P6
 build of doc 93. A connected
 harness that commits (Headless, or the GUI under Full control) can do everything the in-app chat agent
 can; the one list of exceptions is in `AgentMcpAdapterTest` [P6]. Everything
@@ -142,6 +143,7 @@ Posture per class (doc 92 section 3.2, as built):
 | `viewportCamera` / `renderCamera` / `sameView` in `render` and `read_viewport` (doc 93 P6) | none (no viewport) | yes | yes |
 | `app_state`, `read_log` (doc 94 Q1) | yes, every posture (the scene part; no window) | hidden | yes |
 | `undo`, `redo` of the window's shared history (doc 94 Q3) | hidden (`revert_to_revision`) | hidden | yes |
+| `timeline` (play, pause, seek, stop any animation; doc 94 Q4) | hidden (no playhead) | hidden | yes |
 | `view`, `select`: the window's view and selection (doc 94 Q5) | hidden (no viewport; `render{camera}` looks elsewhere) | hidden | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -282,14 +284,14 @@ Measured at the doc 93 P6 build, headless unless noted:
   with the newest) and returns an `instructions` string (edit loop, posture, limits, and the pointer to
   the working guide), at most 1,200 bytes (1,184 headless at Commit). Capabilities
   are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
-- `tools/list` is compact and only lists what the class can call. With doc 94 Q1 to Q3 and Q5:
+- `tools/list` is compact and only lists what the class can call. With doc 94 Q1-Q5:
 
   | Class | Tools | Bytes | Gate |
   |---|---|---|---|
   | Headless, Commit (`rise mcp --scene`, `--new`) | 58 | 65,396 | 68,000 |
   | Headless, Read (`--read-only`; `--agent-stdio` default) | 58 | 66,353 | 68,000 |
   | Headless, Propose | 41 | 46,961 | 62,000 |
-  | GUI Full | 64 | 69,697 | 80,000 |
+  | GUI Full | 65 | 70,803 | 80,000 |
   | GUI Review | 22 | 29,141 | 30,000 |
 
   At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.
@@ -455,6 +457,19 @@ while the user drags or scrubs, anything plays, a render owns the scene, there i
 would bring back an output location outside the project root; see
 `read_skill{name:"tool:undo"}`. Revoke re-applies nothing: a step a harness undid waits on the redo stack.
 
+### The timeline: `timeline` (doc 94 Q4)
+
+Under Full control, `timeline{action}` is the window's transport for any animation (keyframes, baked
+simulations, fire media), not only a harness's own live run: `seek {time}` (the same call as `sim_seek`),
+`play {fps?, loop?}` (the Play button's rate unless `fps` is given; `loop` defaults to false), `pause`, and
+`stop`, which ends the session's playback and live run and puts the playhead back where the user had it.
+Every answer is the timeline after the call (`start`, `end`, `frames`, `time`, `playing`, `owner`,
+`restoreTime`). Playback a harness starts is its session's until the user presses play or pause, drags the
+playhead or uses Live, Reset or Record; playback the user started is never touched (`user_playing`, not
+retriable: ask them). Nothing is an undo step. When the session ends (revoke, Review, Off, another scene,
+DELETE, expiry) its playback stops and the playhead goes back where the user had it, unless the user moved it
+since. A window's `render` and `render_job_start` render the moment the playhead shows (`job.sceneTime`);
+headless they render the animation's start. See `read_skill{name:"tool:timeline"}`.
 ### Driving the view: `view`, `select` (doc 94 Q5, Full control)
 
 `view{action, ...}` sets what a viewport pane shows with the user's own controls: `free_fly` (from what the
@@ -589,6 +604,10 @@ the harness's tool timeout. Available in Headless and GUI Full; hidden in GUI Re
   cannot start, stop or seek while you play or scrub the timeline or have a live run of your own. With
   nothing playing, `sim_seek` moves the playhead you see. Starts, stops and seeks are in the Harness
   activity list (a run of seeks is one line) and are not undo steps: there is nothing to undo.
+- Timeline (Full only, doc 94 Q4): a harness can play, pause and seek any animation with `timeline`. Your
+  transport shows its playback; pressing play or pause, or dragging the playhead, makes it yours, and the
+  harness can then no longer stop or move it. When its session ends, its playback stops and the playhead goes
+  back where you had it, unless you moved it in between. Nothing of it is an undo step.
 - Not built: `rise mcp --print-http-config`; use the `--agent-http` stderr banner.
 
 ## 9. Smoke-test matrix (to fill in)

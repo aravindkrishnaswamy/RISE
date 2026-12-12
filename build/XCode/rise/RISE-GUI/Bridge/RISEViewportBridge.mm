@@ -3692,7 +3692,9 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
 }
 
 - (BOOL)harnessDrivesPlayback {
-    return _controller && _controller->HarnessDrivesPlayback() ? YES : NO;
+    // Doc 94 Q4: a harness's timeline playback too.  The window must not stop it on a range edit (that would
+    // hand it to the user); the library re-ranges it instead (SceneEditController::PollPlayhead).
+    return _controller && ( _controller->HarnessDrivesPlayback() || _controller->HarnessPlaysTimeline() ) ? YES : NO;
 }
 
 - (nullable NSArray<RISETimeVaryingAssetInfo *> *)timeVaryingAssets {

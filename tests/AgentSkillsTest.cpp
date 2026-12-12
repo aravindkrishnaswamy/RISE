@@ -1695,7 +1695,8 @@ static void TestToolGuides()
 		"set_reference_image", "imagine_scene",     // doc 93 P3
 		"open_scene", "close_scene",                // doc 94 Q2
 		"app_state", "read_log", "undo", "redo",    // doc 94 Q1/Q3
-		"view", "select" };                         // doc 94 Q5
+		"view", "select",                           // doc 94 Q5
+		"timeline" };                               // doc 94 Q4
 	for( const char* v : kGuided ) {
 		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
 		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,
@@ -1949,7 +1950,7 @@ static void TestResourcesMatchSkillIndex()
 	for( const std::string& g : AgentSession::ListToolGuides() )
 		if( g != "save_scene" && g != "new_scene" && g != "set_reference_image" &&
 		    g != "open_scene" && g != "close_scene" &&
-		    g != "app_state" && g != "read_log" && g != "undo" && g != "redo" &&
+		    g != "app_state" && g != "read_log" && g != "undo" && g != "redo" && g != "timeline" &&
 		    g != "view" && g != "select" ) guides.push_back( g );
 	Check( !toolUris.empty() && toolUris == guides, "the tool resources are exactly the tool guides (InProcess: minus the S10 lifecycle verbs, P3's set_reference_image and doc 94's window verbs)" );
 	Check( sceneSeen, "rise://scene/document is listed" );

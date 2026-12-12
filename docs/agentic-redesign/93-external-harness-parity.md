@@ -637,7 +637,8 @@ undo step. (A redo after such a correction had left the viewport at 8 s and the 
 scene time whenever nothing played and clamped it with a recorded scrub: with a shortened timeline that
 undid the user's Undo and dropped their redo at every poll, with no harness connected.)
 
-**`sim_seek` with nothing playing is allowed.** It moves the user's playhead. The playhead is view state,
+**`sim_seek` with nothing playing is allowed.** It moves the user's playhead. (Since doc 94 Q4 the session's end
+puts it back where the user had it, unless the user moved it since: the playhead lease, shared with `timeline`.) The playhead is view state,
 the in-app agent can move it, and without it a harness cannot look at a baked frame (`read_viewport`).
 It is listed in the activity list and refused whenever the user is using the timeline. The time is
 clamped to the timeline.
@@ -714,8 +715,10 @@ output step before and after, are equal in every frame, manifest and checkpoint.
 - A restart of the user's run (an edit of the simulation, a Reset) pauses the solver for a moment. A clock already
   at the latest frame can take that for the end of the run and stop; the run stays attached. This is how
   the window's own live runs behave too, and is not changed here.
-- `render` does not follow the playhead: the agent's preview draws simulated geometry at the animation's
-  start time. This is so in the app as well, and is not changed here. `read_viewport` shows the frame.
+- ~~`render` does not follow the playhead: the agent's preview draws simulated geometry at the animation's
+  start time.~~ Fixed by doc 94 Q4: a window session's `render` and `render_job_start` render the moment the
+  playhead shows (the app's own production render already did; the `SceneBindsSimulatedMesh` bug that made it
+  miss some scenes is fixed there too).
 
 **Gates.** `AgentHarnessEndpointTest` section 13 (`--live` runs it alone), `AgentMcpAdapterTest` S3,
 `AgentLoopbackHttpTest` S6, `AgentSkillsTest`.

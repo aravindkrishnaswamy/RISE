@@ -64,6 +64,7 @@
 #include <vector>
 
 #include "../src/Library/Job.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"   // doc 94 Q4 review: the time-varying run
 #include "../src/Library/RISE_API.h"
 #include "../src/Library/Interfaces/IPainter.h"
 #include "../src/Library/Interfaces/IPainterManager.h"
@@ -744,18 +745,28 @@ struct CanaryGate
 	}
 };
 
+static std::atomic<int> g_atSceneTimeCalls{ 0 };   //!< doc 94 Q4 review: the seam's RasterizeAtSceneTime calls
+
 class CanaryJob : public Job
 {
 public:
 	CanaryJob( std::shared_ptr<CanaryGate> gate, std::shared_ptr<std::atomic<int>> counter )
 	: Job(), mGate( std::move( gate ) ), mCounter( std::move( counter ) ) {}
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
+	{
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
 	{
 		mCounter->fetch_add( 1, std::memory_order_acq_rel );
 		if( mGate ) {
 			mGate->Wait( 5000 );
 		}
-		const bool ok = Job::Rasterize();
+		const bool ok = baseFn();
 		mCounter->fetch_sub( 1, std::memory_order_acq_rel );
 		return ok;
 	}
@@ -785,11 +796,19 @@ static bool RunWatchdogged( const std::string& what, unsigned int timeoutMs, con
 	return false;
 }
 
-static void TestConcurrencyRefusal()
+//! `timeVarying` (doc 94 Q4 review): the scene also binds an unbaked, hidden simulated mesh, so the agent render
+//! goes through Job::RasterizeAtSceneTime; the refusal must hold there too.
+static const char* const kTimeVaryingChunks =
+	"\ncloth_simulation\n{\n\tname flag\n\tmode interactive\n\tvertices_u 5\n\tvertices_v 5\n\tframes 31\n"
+	"\torigin -0.5 1 0.5\n\tpin u0v0\n\tpin u1v0\n}\n"
+	"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+	"\nstandard_object\n{\n\tname zz_flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_diffuse\n}\n";
+
+static void TestConcurrencyRefusal( const bool timeVarying = false )
 {
-	std::cout << "Test 6: PainterPreview REFUSES (does not wedge) while a render owns the scene..." << std::endl;
+	std::cout << "Test 6: PainterPreview REFUSES (does not wedge) while a render owns the scene" << ( timeVarying ? " (time-varying scene)" : "" ) << "..." << std::endl;
 	const std::string tmp_path_ = RISE::TestSupport::ScratchPath( "painterpreview_concurrency.RISEscene" ); const char* tmp = tmp_path_.c_str();
-	{ std::ofstream o( tmp, std::ios::binary ); o << kLiveScene; }
+	{ std::ofstream o( tmp, std::ios::binary ); o << kLiveScene << ( timeVarying ? kTimeVaryingChunks : "" ); }
 
 	auto gate = std::make_shared<CanaryGate>();
 	auto insideRasterize = std::make_shared<std::atomic<int>>( 0 );
@@ -1266,6 +1285,13 @@ int main()
 	TestHighFrequencyNoiseBodyIsNotFlat();
 	TestEvaluationBudgetDecimatesLargeRequests();
 	TestConcurrencyRefusal();
+	{
+		std::string e;
+		RISE::Simulation::RegisterBuiltinSolvers( e );
+		const int before = g_atSceneTimeCalls.load();
+		TestConcurrencyRefusal( /*timeVarying=*/true );
+		Check( before == 0 && g_atSceneTimeCalls.load() > 0, "the time-varying run rendered through RasterizeAtSceneTime" );
+	}
 	TestCAbiSmoke();
 	TestMaterialPreviewShaderball();
 	TestSpectralDifferentiatorsSlice6();
