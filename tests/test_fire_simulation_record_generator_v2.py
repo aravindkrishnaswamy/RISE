@@ -236,7 +236,8 @@ class V2RecordGeneratorTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_cli_missing_sidecar_and_stale_check_fail(self):
-        with tempfile.TemporaryDirectory(prefix='phase3-record-test-',dir=ROOT.parent) as directory:
+        with tempfile.TemporaryDirectory(prefix='phase3-record-test-') as directory:
+            self.assertEqual(Path(tempfile.gettempdir()).resolve(), Path(directory).resolve().parent)
             output=Path(directory)/'record.inc'
             cmd=[sys.executable,str(ROOT/'tools/generate_fire_simulation_records.py'),'--v2',
                  '--methane-constants',str(DATA/'fire_fuel_methane_v1.draft.json'),
