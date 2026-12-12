@@ -6,9 +6,8 @@ detail: `read_skill{name:"tool:<verb>"}`.
 
 ## Co-editing and ground truth
 
-The scene may change under you. In a GUI session the user is looking at the same
-document and may edit it; in any session another call of yours may have moved it.
-So:
+The scene may change under you: in a GUI session the user sees and may edit the
+same document, and in any session another call of yours may have moved it. So:
 
 - Work from a fresh `read_document`; note its `headVersion` and pass it as
   `baseHeadVersion` on every edit. `status:"conflict"` means the head moved:
@@ -22,10 +21,11 @@ So:
   labelled with your client name; prefer one `insert_chunks` per element over many
   single inserts (a batch that lands together is one step; chunks the call has to
   apply one at a time can be several). `revert_to_revision` backs out a bad edit.
+- `app_state` is what the user sees (selection, undo/redo, playhead, render);
+  `read_log` tails the log.
 
 ## Your posture
 
-The tool list shows which you have.
 - Full control (GUI) and headless Commit apply your edits at once.
 - Review (GUI) STAGES them: an edit answers `status:"staged"`, nothing is in the
   scene until the user approves it in the window, and you re-read the document
@@ -41,8 +41,8 @@ The tool list shows which you have.
 - `read_schema` is cheap when batched. List the categories you are unsure of
   first (`{category:"material"}`), then ask for every chunk kind you decided on in
   ONE call: `{keywords:["sdf_geometry","pbr_metallic_roughness_material",
-  "omni_light","standard_object"]}` (at most 24; results come back in the order
-  asked). A bare `read_schema` returns the whole grammar; avoid it.
+  "omni_light","standard_object"]}` (at most 24, answered in order). A bare
+  `read_schema` returns the whole grammar; avoid it.
 
 ## Choosing the mutation path
 
@@ -93,10 +93,10 @@ Verify by KIND of change.
 ## Build cadence
 
 Look after each object group you place, not once at the end: a small render
-(about 192 px, or draft) per object or pair. Four renders for a six-object scene
-is too few; discovering at chunk sixty that the hero has floated since chunk
-twelve is the expensive failure. Batch chunks into one `insert_chunks` to save
-round trips, never to skip the looks between groups.
+(about 192 px, or draft) per object or pair; four renders for six objects is too
+few: finding at chunk sixty that the hero floated at chunk twelve costs most.
+Batch chunks into one `insert_chunks` to save round trips, never to skip the
+looks between groups.
 
 ## Capability scope and chunk mechanics
 

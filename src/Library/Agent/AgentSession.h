@@ -2801,6 +2801,16 @@ namespace RISE
 			//! and an empty declared path means NO root and no scene directory: every new output value is
 			//! refused.  Call before arming (AgentHarnessEndpoint does, before building the adapter).
 			void SetDeclaredScenePath( const std::string& path ) { mHasDeclaredScenePath = true; mDeclaredScenePath = path; }
+			//! Doc 94 Q1: the scene path the host declared ("" = untitled), and whether one was declared (a
+			//! window's session; headless sessions report their load identity instead).
+			bool HasDeclaredScenePath() const { return mHasDeclaredScenePath; }
+			const std::string& DeclaredScenePath() const { return mDeclaredScenePath; }
+			//! Doc 94 Q3: has the host ended this session's commits (the revoke latch)?  Asked by a shared
+			//! undo or redo at the last moment before its step.
+			bool HostCommitsEnded() const { return HostEnded_(); }
+			//! Doc 94 Q3: record the head a shared undo or redo starts from, as every mutating verb does,
+			//! so revert_to_revision can come back to it.
+			void CaptureHeadForRevert() { CaptureHeadRevisionSnapshot_(); }
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }

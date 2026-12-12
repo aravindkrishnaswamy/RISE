@@ -152,7 +152,7 @@ namespace RISE
 		//! Launch-time wire autonomy posture (class default: Commit; CLI default: Read).
 		enum class AgentAutonomy
 		{
-			Read,     //!< Deny-by-default: allows only IsReadSafeVerb -- read_document/read_schema/read_skill/validate/render/render_status/render_wait/render_cancel/sim_list/sim_status/sim_wait/render_job_status/render_job_wait/sim_cache/sim_param_get/read_image/read_viewport/list_proposals/query_object_at/scene_inventory/compare_to_reference/file_build_plan/finish_element/reopen_element/imagine_scene/set_reference_image/set_render_anchor; all other methods return kAutonomyRefused (-32011).
+			Read,     //!< Deny-by-default: allows only IsReadSafeVerb -- read_document/read_schema/read_skill/validate/render/render_status/render_wait/render_cancel/sim_list/sim_status/sim_wait/render_job_status/render_job_wait/sim_cache/sim_param_get/read_image/read_viewport/list_proposals/query_object_at/scene_inventory/compare_to_reference/file_build_plan/finish_element/reopen_element/imagine_scene/set_reference_image/set_render_anchor/app_state/read_log; all other methods return kAutonomyRefused (-32011).
 			Propose,  //!< Allows IsReadSafeVerb plus IsProposeSafeVerb (see AgentRpc.cpp) through to AgentSession; pairs with AgentAuthority::External so mutations stage. Excludes scaffolds and resolve_proposal.
 			Commit    //!< Unrestricted dispatch; C++ constructor default for back-compat.
 		};

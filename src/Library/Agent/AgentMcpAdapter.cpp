@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "AgentMcpAdapter.h"
 
+#include "AgentAppState.h"   // doc 94 Q1: AgentLogRing
 #include "AgentChatCodecs.h"
 #include "AgentRpc.h"
 #include "AgentSession.h"
@@ -238,7 +239,8 @@ namespace RISE
 					"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-					"resolve_proposal", "new_scene"
+					"resolve_proposal", "new_scene",
+					"undo", "redo"   // doc 94 Q3: they rewrite the shared history (a step's content goes or comes back)
 				};
 				bool destructive = false;
 				for( const char* d : kDestructive ) if( name == d ) destructive = true;
@@ -592,6 +594,11 @@ namespace RISE
 				{ "sim_param_get", "Read a simulation's solver parameter schema (type, default, range, enum, units, keyed) with the chunk's current values, plus chunk-only fields (pins, colliders). set:false means the default applies. ok:false for a group or cache chunk. Read-only." },
 				{ "sim_param_set", "Set one simulation parameter, validated against the solver schema and applied as one undoable propose_patch edit. Marks the cache stale and starts NO bake. A schema refusal returns {applied:false,validated:false,message}. Needs commit autonomy." },
 				{ "sim_seek", "Move the playhead the user sees to a scene time, clamped to the timeline and your live run's latest frame. Refused while the user plays, scrubs or has a live run. No undo step. supported:false headless." },
+				// Doc 94 Q1/Q3 (skills/tools/<verb>.md).
+				{ "app_state", "What the user sees in the window, in one read: scene (path, unsavedChanges, headVersion), selection, the Edit menu's undo/redo, timeline and who plays it, viewport (mode, x-ray, tool, panes, named views), the window's render progress, recent files, notices. `unavailable` names parts not read. Headless: the scene only. Read-only." },
+				{ "read_log", "The log drawer's lines (events, warnings, errors), oldest first: {lines:[{seq,level,text,timeMs}],next,more}. Without since: the drawer's last lines. Pass next back as since to tail it. Read-only." },
+				{ "undo", "Undo the newest step of the window's SHARED history, as the user's Cmd-Z: yours or theirs; it keeps its label and redo brings it back. {ok,undone,undo,redo,headVersion}. ok:false (reason: nothing_to_undo, user_gesture, playing, render_owns_scene...; see retriable) changes nothing." },
+				{ "redo", "Redo the step an undo (yours or the user's Cmd-Z) took back, as Shift-Cmd-Z. {ok,redone,undo,redo,headVersion}. ok:false (reason, retriable) changes nothing. A new edit clears the redo." },
 				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
 				{ "read_viewport", "Read the user's LIVE GUI viewport frame (not your render; it never triggers one): an image plus {available,reason,width,height,paneSet}. Check sourcePane before reasoning about a pane. available:false means no image; some reasons are transient, so retry once. Headless: no_controller." },
 				{ "query_object_at", "Name the single object at pixel (x,y): {hit,name,kind,...}. hit:false (empty background) is a normal result; out-of-range x/y is an error. width/height/camera compose like render's overrides. `name` matches the objectmap legend; for an instance (grid[i,j]) edit the GENERATOR chunk." },
@@ -607,6 +614,8 @@ namespace RISE
 			//! "*.<path>" is the cross-tool fallback.
 			const CompactPropDoc kCompactPropDocs[] = {
 				{ "*.baseHeadVersion", "OPTIONAL {uuid,revision} precondition; a stale one returns status=conflict (re-read, retry)." },
+				{ "read_log.since", "OPTIONAL: the `next` of an earlier read_log; returns the lines after it." },
+				{ "read_log.limit", "OPTIONAL lines, 1-200 (default 50)." },
 				{ "*.camera", "OPTIONAL one-call camera pose override: location+lookat required together; up, fov optional." },
 				{ "*.notes", "OPTIONAL free text for the prompt (max 8 KB; the first 2000 bytes are used)." },
 				{ "*.ticket", "From the previous response; each works once. Alone: re-read its prompt." },
@@ -3018,6 +3027,25 @@ namespace RISE
 						ObjectProp( "", props, required ) ) );
 				}
 
+				// Doc 94 Q1/Q3: what the window shows, and the shared history.  External
+				// classes only (IsRoutableTool); the compact text is what they see.
+				tools.push_back( MakeTool( "app_state",
+					"What the user sees in the window: the scene (path, unsaved changes, head), the selection, the "
+					"Edit menu's undo and redo, the timeline and who plays it, the viewport, the window's render, "
+					"recent files and the notices on screen.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "since", NumberProp( "OPTIONAL: the `next` of an earlier read_log." ) );
+					props.set( "limit", NumberProp( "OPTIONAL lines, 1-200 (default 50)." ) );
+					tools.push_back( MakeTool( "read_log", "The log drawer's lines, with a cursor to tail them.",
+						ObjectProp( "", props, std::vector<std::string>() ) ) );
+				}
+				tools.push_back( MakeTool( "undo", "Undo the newest step of the window's shared history, as the user's Cmd-Z.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				tools.push_back( MakeTool( "redo", "Redo the step an undo took back, as the user's Shift-Cmd-Z.",
+					ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+
 				// read_image
 				{
 					JsonValue props = JsonValue::MakeObject();
@@ -3904,7 +3932,8 @@ namespace RISE
 					"compare_to_reference",
 					"set_reference_image",   // doc 93 P3: read-safe session state (Headless/GuiFull only; see IsRoutableTool)
 					"list_proposals", "resolve_proposal",
-					"save_scene", "new_scene"   // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
+					"save_scene", "new_scene",  // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
+					"app_state", "read_log", "undo", "redo"   // doc 94 Q1/Q3 (external classes only; see IsRoutableTool)
 				};
 				for( const char* n : kNames ) if( name == n ) return true;
 				return false;
@@ -3942,6 +3971,15 @@ namespace RISE
 				// who granted Review was asked about edits, not files.  So the two
 				// path verbs stay hidden there, and compare_to_reference still
 				// follows a host-registered reference, as before.
+				// Doc 94 Q1/Q3: what the window shows, and its shared history.  External
+				// commit classes only: the in-app agent has its own window (kToolDefs is
+				// frozen), and a Review grant was asked about edits, not the window's state
+				// or log.  app_state and read_log also answer headless (the scene part; the
+				// process's log); undo and redo need the window's history.
+				if( name == "app_state" || name == "read_log" )
+					return cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull;
+				if( name == "undo" || name == "redo" )
+					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
 				if( name == "set_reference_image" || name == "imagine_scene" || name == "compare_to_reference" ) {
 					if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull ) return true;
 					if( cls == McpSessionClass::InProcess ) return name != "set_reference_image";
@@ -4028,6 +4066,8 @@ namespace RISE
 				mDispatcher->SetCompletionHandoff( true );
 				// Doc 93 P6: the external working guide (read_skill, first), the camera facts.
 				mDispatcher->SetExternalSurface( true );
+				// Doc 94 Q1: read_log reads the log ring; headless installs it with its first session.
+				AgentLogRing::Install();
 			}
 			switch( sessionClass ) {
 				case McpSessionClass::Headless:  mDispatcher->SetWaitCapMs( 25000 ); break;

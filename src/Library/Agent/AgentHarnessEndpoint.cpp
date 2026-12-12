@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "AgentHarnessEndpoint.h"
 
+#include "AgentAppState.h"   // doc 94 Q1: the log ring read_log reads
 #include "AgentDiscoveryRecord.h"
 #include "AgentMcpAdapter.h"
 #include "AgentSession.h"
@@ -32,6 +33,8 @@ namespace RISE
 			, mAccess( HarnessAccess::Off )
 			, mStickyPort( 0 )
 		{
+			// Doc 94 Q1: from the app's start, keep the lines its log drawer shows, for read_log.
+			AgentLogRing::Install();
 		}
 
 		void AgentHarnessEndpoint::LatchRevocation_()

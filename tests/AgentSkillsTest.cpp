@@ -1692,7 +1692,8 @@ static void TestToolGuides()
 		"sim_param_set", "read_image", "read_viewport", "query_object_at", "scene_inventory",
 		"compare_to_reference", "list_proposals", "save_scene", "new_scene",
 		"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",   // doc 92 S11
-		"set_reference_image", "imagine_scene" };   // doc 93 P3
+		"set_reference_image", "imagine_scene",   // doc 93 P3
+		"app_state", "read_log", "undo", "redo" };   // doc 94 Q1/Q3
 	for( const char* v : kGuided ) {
 		const AgentSkillResult r = AgentSession::ReadSkill( std::string( "tool:" ) + v );
 		Check( r.ok && r.markdown.rfind( std::string( "# " ) + v, 0 ) == 0,
@@ -1944,8 +1945,9 @@ static void TestResourcesMatchSkillIndex()
 	// (never armed, so it has no project root), so their guides are served only to the external classes that can.
 	std::vector<std::string> guides;
 	for( const std::string& g : AgentSession::ListToolGuides() )
-		if( g != "save_scene" && g != "new_scene" && g != "set_reference_image" ) guides.push_back( g );
-	Check( !toolUris.empty() && toolUris == guides, "the tool resources are exactly the tool guides (InProcess: minus the S10 lifecycle verbs and P3's set_reference_image)" );
+		if( g != "save_scene" && g != "new_scene" && g != "set_reference_image" &&
+		    g != "app_state" && g != "read_log" && g != "undo" && g != "redo" ) guides.push_back( g );
+	Check( !toolUris.empty() && toolUris == guides, "the tool resources are exactly the tool guides (InProcess: minus the S10 lifecycle verbs, P3's set_reference_image and doc 94's window verbs)" );
 	Check( sceneSeen, "rise://scene/document is listed" );
 	for( const std::string& n : idx ) {
 		JsonValue r;
