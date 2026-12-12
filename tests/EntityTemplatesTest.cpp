@@ -938,6 +938,38 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2g (doc 94 Q3 follow-up): a light property edit's undo writes back the
+	// chunk's own text (`power 3.0`), not the live light's (`power 3`) -- for
+	// a light from the file and for one a template added.
+	//------------------------------------------------------------------
+	void TestLightEditUndoExact()
+	{
+		std::printf( "T2g: a light property edit undoes byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2g.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2g fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, String( "lgt_unused" ) );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "power" ), String( "5" ) ) &&
+		       DocText( pJob ) != original, "T2g (premise) the user sets lgt_unused's power" );
+		Check( ctrl.Undo() && DocText( pJob ) == original, "T2g MONEY: undo gives `power 3.0` back, byte for byte" );
+		Check( ctrl.Redo() && ctrl.Undo() && DocText( pJob ) == original, "T2g ... and again after a redo" );
+
+		String added;
+		Check( ctrl.InstantiateEntityTemplate( Category::Light, 0, &added ).applied, "T2g (premise) a template adds a light" );
+		const std::string withTemplate = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, added );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "power" ), String( "7" ) ) &&
+		       DocText( pJob ) != withTemplate, "T2g (premise) the user sets the template light's power" );
+		Check( ctrl.Undo() && DocText( pJob ) == withTemplate, "T2g MONEY: the template light's undo is byte for byte too" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -1979,6 +2011,7 @@ static int RunTests()
 	TestUndoRemoveAtStalePosition();
 	TestDeleteUndoAnchored();
 	TestMixedSequenceProbe();
+	TestLightEditUndoExact();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

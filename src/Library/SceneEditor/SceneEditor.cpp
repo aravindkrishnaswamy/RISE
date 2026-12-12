@@ -3837,6 +3837,20 @@ bool SceneEditor::CaptureForApply( SceneEdit& edit )
 			return true;
 		}
 		edit.prevPropertyValue = ReadLightProperty( *light, edit.propertyName );
+		// Doc 94 Q3 follow-up: the parameter's own text in the chunk, for an exact Undo (see SceneEdit).
+		edit.lightCstPrevCaptured = false;
+		if( mJob && mJob->HasRetainedCstDocument() && IsCstRoutedOp( edit.op ) ) {
+			const RISE::Cst::Document* doc = mJob->GetCstDocument();
+			const RISE::Cst::NodeId id = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, edit.objectName.c_str(), nullptr, "light", false ) : 0;
+			const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *doc, id ) : RISE::Cst::NodeRef();
+			const std::string role( edit.propertyName.c_str() );
+			const int count = chunk ? RISE::Cst::ParamOccurrenceCount( chunk, role ) : -1;
+			if( count == 0 || count == 1 ) {
+				edit.lightCstPrevCaptured = true;
+				edit.lightCstPrevAbsent   = ( count == 0 );
+				edit.lightCstPrevText     = count == 1 ? RISE::Cst::ParamValueAtOccurrence( chunk, role, 0 ) : std::string();
+			}
+		}
 		// Light-colour CST composite (round 2): a `color` edit on a chunk that spells some OTHER colour
 		// space converts it to the linear convention as part of the SAME atomic edit -- so the history
 		// entry must also carry the chunk's ORIGINAL `color` and `colorspace` TEXT, or Undo could restore
@@ -4585,7 +4599,13 @@ bool SceneEditor::ApplyRevertMutation( const SceneEdit& edit )
 				mLastScope = Dirty_Camera;
 				return true;
 			}
-			if( !RouteCstParamEdit_( edit.objectName.c_str(), "light", edit.propertyName.c_str(), edit.prevPropertyValue.c_str() ) ) return false;
+			// Doc 94 Q3 follow-up: the chunk's own text when it was captured (exact), else the live value.
+			if( edit.lightCstPrevCaptured && edit.lightCstPrevAbsent ) {
+				if( !RouteCstParamRemove_( edit.objectName.c_str(), "light", edit.propertyName.c_str(), 0 ) ) return false;
+			}
+			else if( !RouteCstParamEdit_( edit.objectName.c_str(), "light", edit.propertyName.c_str(),
+			                              edit.lightCstPrevCaptured ? edit.lightCstPrevText.c_str() : edit.prevPropertyValue.c_str() ) )
+				return false;
 			mLastScope = Dirty_Camera;
 			return true;
 		}
