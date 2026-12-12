@@ -1881,7 +1881,7 @@ bool SceneEditor::DrainDirtyNotificationState_(
 	return state->ownerAlive.load( std::memory_order_acquire );
 }
 
-void SceneEditor::CaptureSavedHeadVersion_()
+void SceneEditor::CaptureSavedHeadVersion_( const std::uint64_t* documentHash )
 {
 	// GetCstHeadVersion lives on IJobPriv (mJob is stored as IJob*); the
 	// downcast is safe in-tree (the controller always binds the concrete
@@ -1893,7 +1893,8 @@ void SceneEditor::CaptureSavedHeadVersion_()
 		mSavedHeadVersion = RISE::Cst::CstHeadVersion();
 	// The history save point (see ReconcileSavePoint): a load, a save and a Save As all arrive here.
 	mSavePointEmptyHistory = !mHistory.PeekUndoSeq( mSavePointSeq );
-	mSavePointHashed = CurrentDocumentHash_( mSavePointHash );
+	if( documentHash ) { mSavePointHash = *documentHash; mSavePointHashed = true; }
+	else mSavePointHashed = CurrentDocumentHash_( mSavePointHash );
 	RecomputeHeadDiffers_();   // round-5 P1: the cache must track the new baseline
 	RecomputeHasUnsavedChangesCached_();
 }
@@ -1904,11 +1905,16 @@ bool SceneEditor::CurrentDocumentHash_( std::uint64_t& outHash ) const
 	if( !priv || !priv->HasRetainedCstDocument() ) return false;
 	const RISE::Cst::Document* doc = priv->GetCstDocument();
 	if( !doc ) return false;
-	const std::string bytes = RISE::Cst::SerializeCst( *doc );
+	outHash = HashDocument( *doc );
+	return true;
+}
+
+std::uint64_t SceneEditor::HashDocument( const RISE::Cst::Document& doc )
+{
+	const std::string bytes = RISE::Cst::SerializeCst( doc );
 	std::uint64_t h = 1469598103934665603ull;
 	for( const char ch : bytes ) { h ^= static_cast<unsigned char>( ch ); h *= 1099511628211ull; }
-	outHash = h;
-	return true;
+	return h;
 }
 
 bool SceneEditor::ReconcileSavePoint()
@@ -1919,7 +1925,7 @@ bool SceneEditor::ReconcileSavePoint()
 	if( empty != mSavePointEmptyHistory || ( !empty && seq != mSavePointSeq ) ) return false;
 	std::uint64_t hash = 0;
 	if( !CurrentDocumentHash_( hash ) || hash != mSavePointHash ) return false;
-	ClearDirtyState();   // the Document is the saved one: clean, with the baseline re-pointed at this head
+	ClearDirtyState( &hash );   // the Document is the saved one: clean, with the baseline re-pointed at this head
 	return true;
 }
 

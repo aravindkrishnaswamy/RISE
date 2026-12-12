@@ -329,6 +329,23 @@ void TestBakeEquivalence(const fs::path& root)
 			"no animation_options: the Job's animation options are the simulation's span and its 6 frames",
 			std::to_string(ts) + " " + std::to_string(te) + " " + std::to_string(nf));
 	}
+	// A keyframe creates an implicit `(default)` animation (0-1, 30 frames).  That is not a declaration: the
+	// simulation span still applies.
+	{
+		Scene scene;
+		Check(Load(scenePath, scene), "the baked scene loads again for a keyframed variant");
+		const bool keyed = scene.job->AddKeyframe("camera", "", "location", "0 1 3", 0.0, 0, 0) &&
+			scene.job->AddKeyframe("camera", "", "location", "0 1 4", 0.5, 0, 0);
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		std::vector<Simulation::TimelineRange> ranges;
+		scene.job->DescribeTimeVaryingAssets(ranges, false);
+		Check(keyed && ranges.size() == 1 && ts == ranges[0].start && te == ranges[0].end && nf == 6,
+			"a keyframe's implicit default animation does not hide the simulation span",
+			std::to_string(keyed) + " " + std::to_string(ts) + " " + std::to_string(te) + " " + std::to_string(nf));
+	}
 	// A scene that declares its animation keeps it.
 	{
 		const fs::path declared = dir/"flag_declared.RISEscene";
@@ -1526,6 +1543,30 @@ void TestPoseHolderInputPolicy()
     }
 }
 
+// A rigid drop with no animation_options: its playback is object keyframes, whose cache span is the timeline.
+void TestRigidSpanIsTheTimeline(const fs::path& root)
+{
+	std::printf( "a rigid scene without animation_options animates over its cache span\n" );
+	const fs::path dir = root/"rigidspan";
+	fs::create_directories( dir );
+	const fs::path scenePath = dir / "drop.RISEscene";
+	WriteText( scenePath, std::string( "RISE ASCII SCENE 7\n\nfilm\n{\n\twidth 64\n\theight 36\n}\n\n" )
+		+ "pinhole_camera\n{\n\tlocation 1.2 0.8 1.6\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40\n}\n\n"
+		"rigid_simulation\n{\n\tname drop\n\tframes 7\n\tcache caches/drop\n\tbody_object ball mass 0.05\n}\n\n"
+		"sphere_geometry\n{\n\tname geo_ball\n\tradius 0.1\n}\n\n"
+		"standard_object\n{\n\tname ball\n\tgeometry geo_ball\n\tposition 0 0.15 0\n\ttransform_source drop.bodies[ball]\n}\n\n" );
+	std::string log;
+	Check( Worker( { "bake", scenePath.string(), "drop" }, &log ) == WorkerFinished, "the rigid drop bakes", log );
+	Scene scene;
+	Check( Load( scenePath, scene ), "the baked rigid scene loads" );
+	double ts = -1, te = -1;
+	unsigned int nf = 0;
+	bool df = false, inv = false;
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( te > ts && nf == 7, "the keyframes' implicit default animation does not hide the rigid cache's span and 7 frames",
+		std::to_string( ts ) + " " + std::to_string( te ) + " " + std::to_string( nf ) );
+}
+
 } // namespace
 
 int Run(int argc, char** argv)
@@ -1551,6 +1592,7 @@ int Run(int argc, char** argv)
 	if (!hadOrigCacheDir) SetOverride((root/"uc").string().c_str());
 	TestSchemaDefaults();
 	TestBakeEquivalence(root);
+	TestRigidSpanIsTheTimeline(root);
 	TestKeySensitivity();
 	TestEvidenceDeferral();
 	TestInteractiveLimits();

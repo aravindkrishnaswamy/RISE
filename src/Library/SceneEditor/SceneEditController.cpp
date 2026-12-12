@@ -11724,6 +11724,12 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath,
 			filePath.c_str() );
 	}
 
+	// The save point's content identity, hashed here OFF the lock from the snapshot the engine wrote -- the
+	// bytes the file now holds -- so the step-3 critical section never serializes the Document.
+	std::uint64_t savedHash = 0;
+	const bool haveSavedHash = Succeeded( result.status ) && documentSnapshot;
+	if( haveSavedHash ) savedHash = SceneEditor::HashDocument( *documentSnapshot );
+
 	// ---- Step 3: publish results + release render loop --------------
 	// notify_one runs INSIDE the lock_guard scope (P2.3 review fix):
 	// without that, the render thread could enter cv.wait between our
@@ -11750,7 +11756,7 @@ SaveResult SceneEditController::RequestSave( const std::string& filePath,
 			// one. A moved head means the file is a valid OLD snapshot, so the
 			// newer scene stays dirty and its tracker state remains untouched.
 			if( mJob.GetCstHeadVersion() == headAtSerialize ) {
-				mEditor.ClearDirtyState();
+				mEditor.ClearDirtyState( haveSavedHash ? &savedHash : nullptr );
 			} else {
 				GlobalLog()->PrintEx( eLog_Info,
 					"SceneEditController::RequestSave: the Document head moved during the save -- "
