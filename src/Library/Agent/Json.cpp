@@ -165,7 +165,10 @@ namespace RISE
 						SkipWs();
 						JsonValue val;
 						if( !ParseValue( val ) ) return false;
-						out.set( key, val );
+						// Parsing keeps a repeated key as written (lookups take the last), so a validator that
+						// must refuse one -- HyLIoSResolvedExperiment's ValidateTree -- still sees it.  Only `set`
+						// replaces; what RISE builds never carries a key twice.
+						out.AppendParsedMember( key, val );
 						SkipWs();
 						if( mPos >= mS.size() )
 							return Fail( "unterminated object" );
@@ -411,9 +414,47 @@ namespace RISE
 			return mArray[i];
 		}
 
+		void JsonValue::BuildIndex_()
+		{
+			std::shared_ptr<std::unordered_map<std::string, std::size_t>> idx =
+				std::make_shared<std::unordered_map<std::string, std::size_t>>();
+			idx->reserve( mObject.size() * 2 );
+			for( std::size_t i = 0; i < mObject.size(); ++i ) ( *idx )[mObject[i].first] = i;
+			mIndex = idx;
+		}
+
+		void JsonValue::AppendParsedMember( const std::string& key, const JsonValue& v )
+		{
+			mObject.emplace_back( key, v );
+			mIndex.reset();   // a repeated key would break the index's one-position-per-key map; rebuilt on demand
+		}
+
+		void JsonValue::set( const std::string& key, const JsonValue& v )
+		{
+			if( mObject.size() < kIndexedKeys || ( mIndex && mIndex->size() != mObject.size() ) ) {
+				// Small, or holding a parsed repeated key: the LAST occurrence is the one `find` returns.
+				for( std::size_t i = mObject.size(); i > 0; --i )
+					if( mObject[i-1].first == key ) { mObject[i-1].second = v; return; }
+				mObject.emplace_back( key, v );
+				if( mObject.size() == kIndexedKeys ) BuildIndex_();
+				return;
+			}
+			// Copy-on-write: a copy of this value shares the index; mutate only an index of our own.
+			if( !mIndex || mIndex.use_count() > 1 ) BuildIndex_();
+			const auto it = mIndex->find( key );
+			if( it != mIndex->end() ) { mObject[it->second].second = v; return; }
+			( *mIndex )[key] = mObject.size();
+			mObject.emplace_back( key, v );
+		}
+
 		const JsonValue* JsonValue::find( const std::string& key ) const
 		{
-			// Last-set wins: scan from the end.
+			if( mIndex && mIndex->size() == mObject.size() ) {
+				const auto it = mIndex->find( key );
+				return ( it != mIndex->end() && it->second < mObject.size() && mObject[it->second].first == key )
+					? &mObject[it->second].second : nullptr;
+			}
+			// (A key is held once: `set` replaces.)
 			for( std::size_t i = mObject.size(); i > 0; --i ) {
 				if( mObject[i-1].first == key ) return &mObject[i-1].second;
 			}

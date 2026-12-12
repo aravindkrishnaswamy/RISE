@@ -23333,6 +23333,20 @@ std::string SceneEditController::HarnessPlaybackOwner() const
 	return mHarnessOwner;
 }
 
+std::string SceneEditController::HarnessSceneSwapRefusal( const std::string& who )
+{
+	// Doc 94 Q2: the playback rules a harness's live verbs follow (HarnessMayDrive_), then the edits in hand.
+	{
+		HarnessPlaybackResult r;
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( !HarnessMayDrive_( who, r ) ) return r.message;
+	}
+	if( IsTransactionOpen() ) return "the user is in the middle of an edit";
+	if( IsGizmoDragActive() ) return "the user is dragging in the viewport";
+	if( IsSaving() ) return "a save is in progress";
+	return std::string();
+}
+
 // ---------------------------------------------------------------------------
 // Doc 94 Q4: the timeline transport for a harness (see the header: ownership,
 // the playhead lease).  The same lock and checks as the live verbs above.
@@ -23630,11 +23644,22 @@ void SceneEditController::SetHostEditorTextDirty( const bool dirty )
 	mHostEditorTextKnown = true;
 }
 
+std::vector<std::string> SceneEditController::UnsavedReasons( bool* editorTextKnown ) const
+{
+	std::vector<std::string> reasons;
+	if( mEditor.HasUnsavedChanges() ) reasons.push_back( "edits" );
+	std::lock_guard<std::mutex> hostLk( mHostStateMutex );
+	if( mHostState.editorTextDirty ) reasons.push_back( "editorText" );
+	if( editorTextKnown ) *editorTextKnown = mHostEditorTextKnown;
+	return reasons;
+}
+
 void SceneEditController::ReadHarnessAppState( HarnessAppStateRead& out, const unsigned int waitMs ) const
 {
 	out = HarnessAppStateRead();
 	// Leaf reads first: none of them waits for the scene.
 	out.scenePath = CstLoadIdentityPath();
+	out.unsavedReasons = UnsavedReasons();
 	out.unsavedChanges = mEditor.HasUnsavedChanges();
 	{
 		std::lock_guard<std::mutex> hostLk( mHostStateMutex );

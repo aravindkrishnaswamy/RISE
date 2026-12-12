@@ -1115,6 +1115,79 @@ final class RenderViewModel: ObservableObject {
                 self.chat.appWillTerminate()
             }
         }
+
+        // Doc 94 Q2: a Full-control harness's open_scene / new_scene /
+        // close_scene arrive here (main queue) and are answered at once.
+        RISEHarnessEndpointBridge.shared.setSceneRequestHandler { [weak self] requestId in
+            MainActor.assumeIsolated {
+                self?.handleHarnessSceneRequest(requestId)
+            }
+        }
+    }
+
+    // MARK: - Doc 94 Q2: the harness opens, creates and closes the scene
+
+    /// Why the window refuses a harness's scene change right now ("" =
+    /// it does not; the library adds its own checks: unsaved live edits, a
+    /// render owning the scene, the user's playback, scrub, gesture or
+    /// live run, another harness's live run).  Never a prompt: the user's
+    /// unsaved work is never discarded for a harness, and no dialog is
+    /// shown on its behalf.  Returns (reason, retriable).
+    private func harnessSceneRefusal() -> (String, Bool) {
+        // (Unsaved work -- the scene's edits and the scene editor's unapplied text -- is the library's check,
+        // SceneEditController::UnsavedReasons, the same definition app_state reports; this window pushes the
+        // editor's state the moment it changes: pushHarnessEditorTextDirty.)
+        if NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            return ("the user is answering a dialog in the RISE window", true)
+        }
+        switch renderState {
+        case .rendering, .cancelling:
+            return ("a production render is running in the window", true)
+        case .loading:
+            return ("the window is loading a scene", true)
+        default:
+            break
+        }
+        if isPreviewPlaying { return ("the user is playing the timeline", true) }
+        if chat.isBusy { return ("RISE's own agent is working in the window", true) }
+        // Review P2: a switch resets the in-app chat (as the user's own Open does).  Its transcript may go, but
+        // not work the user has not sent or approved yet: refuse, and let the user decide.
+        if !chat.inputText.isEmpty || !chat.pendingAttachments.isEmpty {
+            return ("the user has an unsent message or attachment in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
+        if !chat.pendingProposals.isEmpty {
+            return ("proposals are waiting for the user's review in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
+        // An empty window takes open_scene / new_scene (the library refuses close_scene there).
+        return ("", false)
+    }
+
+    /// Doc 94 Q2 follow-up P2: the file a harness asked the window to load, until
+    /// that load ends -- a failed one is never read again by path for the editor.
+    private var harnessLoadPath: String? = nil
+
+    private func handleHarnessSceneRequest(_ requestId: UInt64) {
+        let (refusal, retriable) = harnessSceneRefusal()
+        var kind = RISEHarnessSceneRequestKind.open
+        var path: NSString? = nil
+        guard RISEHarnessEndpointBridge.shared.decideSceneRequest(
+            requestId, refusal: refusal, retriable: retriable, kind: &kind, path: &path) else { return }
+        switch kind {
+        case .close:
+            chat.refreshHarnessActivity()   // the close entry is in the scene being cleared
+            performClearScene()
+        default:
+            guard let p = path as String?, !p.isEmpty else { return }
+            harnessLoadPath = p
+            // As the user's Open: Clear & Load when a scene is open, minus the
+            // prompts (the library refused unsaved work and a render above, so
+            // neither branch is needed); a plain load into an empty window.
+            if loadedFilePath != nil || viewportBridge != nil {
+                continueClearAndLoad(at: p)
+            } else {
+                loadScene(at: p)
+            }
+        }
     }
 
     deinit {
@@ -1521,6 +1594,8 @@ final class RenderViewModel: ObservableObject {
                     }
                 } else {
                     self.renderState = .error("Failed to load scene")
+                    // Doc 94 Q2: if a harness asked for this load, it is told (no-op otherwise).
+                    RISEHarnessEndpointBridge.shared.sceneLoadFailed()
                     // A failed STARTER load must not leave its create-prompt
                     // staged (sceneOpened never fired to consume it) — the
                     // next successful open would auto-send it into an
@@ -3326,6 +3401,28 @@ final class RenderViewModel: ObservableObject {
     /// pattern; adversarial-review round 2 P3).
     func refreshEditorContents() {
         guard let path = loadedFilePath else { return }
+        // Doc 94 Q2 follow-up P2: the editor shows the bytes the scene was LOADED
+        // from (the retained document, which a save also writes), never a second
+        // read of the path -- a folder swapped in for that read would put outside
+        // bytes into the editor, one Save & Reload away from the scene file.
+        if let vb = viewportBridge {
+            guard isSceneEditableForAgents else { return }   // serializedSceneText's render caveat
+            harnessLoadPath = nil
+            let content = vb.serializedSceneText()
+            editorText = content
+            editorOriginalText = content
+            return
+        }
+        // No scene is loaded (the load failed).  A load a harness asked for is
+        // never read again by path: the editor stays empty and the error shows.
+        if harnessLoadPath == path {
+            harnessLoadPath = nil
+            editorText = ""
+            editorOriginalText = ""
+            return
+        }
+        // The user's own failed open: show the file so they can fix it (P1-6),
+        // as before -- the path is the one they chose.
         do {
             let content = try String(contentsOfFile: path, encoding: .utf8)
             editorText = content
@@ -3351,7 +3448,12 @@ final class RenderViewModel: ObservableObject {
         // case — see promptToSaveUnsavedWork).  A cancelled prompt/panel
         // or a refused save aborts the close.
         guard promptToSaveUnsavedWork(before: "closing") else { return }
+        performClearScene()
+    }
 
+    /// Clear Scene after its unsaved-work gate (the user's prompt above, or
+    /// doc 94 Q2's refusal of a harness's close_scene).
+    private func performClearScene() {
         // Viewport bridge borrows the underlying job — tear it down
         // BEFORE bridge.clearAll() so the controller's render thread
         // is joined before the scene is destroyed.

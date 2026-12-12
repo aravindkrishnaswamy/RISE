@@ -112,8 +112,10 @@
 
 #include "AgentRpc.h"   // AgentAutonomy (small header; the enum + dispatcher decl only)
 #include "ChatTrajectory.h"   // McpTrajectoryRecorder (doc 92 S14)
+#include "Json.h"             // doc 94 Q2: ScenelessAppState
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -201,6 +203,26 @@ namespace RISE
 			void SetReadOnlyFlagWording( bool on ) { mDispatcher->SetReadOnlyFlagWording( on ); }
 			void SetNoSessionMessage( const std::string& text ) { mNoSessionMessage = text; }
 
+			//! Doc 94 Q2: a Full-control window with NO scene open still takes open_scene and new_scene
+			//! (and read_skill, which needs no scene).  The host answers them; every other tool keeps
+			//! answering the no-scene message.  `kind` is 0 for open_scene, 1 for new_scene.
+			struct ScenelessSceneAnswer
+			{
+				bool        ok = false;
+				bool        retriable = false;
+				std::string status;
+				std::string message;
+				std::string path;
+			};
+			typedef std::function<ScenelessSceneAnswer( int kind, const std::string& rel, const std::string& label )> ScenelessWindowHost;
+			void SetScenelessWindowHost( ScenelessWindowHost host ) { mScenelessWindow = std::move( host ); }
+			//! Doc 94 Q2 + Q1: what app_state answers in such a window (the host knows the root and why there is
+			//! no scene); read_log needs no scene and goes through the dispatcher.
+			typedef std::function<JsonValue()> ScenelessAppState;
+			void SetScenelessAppState( ScenelessAppState fn ) { mScenelessAppState = std::move( fn ); }
+			//! The transport's label for this client session (`harness:<name>#k`), kept for a sessionless adapter.
+			void SetHostLabel( const std::string& label ) { mHostLabel = label; }
+
 			//! Doc 92 S14: share a server-side trajectory recorder with this
 			//! adapter.  HandleLine then reports every exchange to it (initialize
 			//! and tools/call produce records).  Null (the default) records
@@ -223,6 +245,9 @@ namespace RISE
 			const AgentAutonomy                 mAutonomy;
 			const McpSessionClass               mSessionClass;
 			std::string                         mNoSessionMessage;   //!< doc 92 S8; see SetNoSessionMessage
+			ScenelessWindowHost                 mScenelessWindow;    //!< doc 94 Q2; see SetScenelessWindowHost
+			ScenelessAppState                   mScenelessAppState;  //!< doc 94 Q2 + Q1; see SetScenelessAppState
+			std::string                         mHostLabel;
 			std::shared_ptr<McpTrajectoryRecorder> mTrajectory;      //!< doc 92 S14; null = not recording
 		};
 	}

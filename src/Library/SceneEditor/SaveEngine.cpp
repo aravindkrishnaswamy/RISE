@@ -56,6 +56,30 @@ namespace RISE
 // See the declaration's doc in FileIdentity.h: the single sanctioned
 // FileIdentity capture implementation, shared by the load-time baseline
 // (Job::RefreshCstLoadFileIdentity) and the save-time guard below.
+#if !defined(_WIN32)
+FileIdentity CaptureFileIdentityOfDescriptor( const int fd, const char* path )
+{
+	FileIdentity ident;
+	if( fd < 0 || !path ) return ident;
+	struct ::stat fileStats = {};
+	if( ::fstat( fd, &fileStats ) != 0 ) return ident;
+	ident.mtimeSec  = static_cast<long long>( fileStats.st_mtime );
+#if defined(__APPLE__)
+	ident.mtimeNsec = static_cast<long long>( fileStats.st_mtimespec.tv_nsec );
+#elif defined(__linux__) || defined(__unix__)
+	ident.mtimeNsec = static_cast<long long>( fileStats.st_mtim.tv_nsec );
+#else
+	ident.mtimeNsec = 0;
+#endif
+	ident.sizeBytes = static_cast<long long>( fileStats.st_size );
+	ident.deviceId  = static_cast<long long>( fileStats.st_dev );
+	ident.fileId    = static_cast<long long>( fileStats.st_ino );
+	ident.filePath  = path;
+	ident.captured  = true;
+	return ident;
+}
+#endif
+
 FileIdentity CaptureFileIdentity( const char* path )
 {
 	FileIdentity ident;

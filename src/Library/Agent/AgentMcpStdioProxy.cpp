@@ -332,6 +332,7 @@ namespace RISE
 		{
 			Detach_();
 			mTarget = rec;
+			mOwnSceneChange = false;   // doc 94 Q2: a fresh session owes nothing to an earlier one's request
 
 			JsonValue params;
 			std::string perr;
@@ -506,6 +507,18 @@ namespace RISE
 						mResetPending = false;
 					}
 				}
+				// Doc 94 Q2: an accepted scene change of this client's own (see mOwnSceneChange).
+				if( toolName == "open_scene" || toolName == "new_scene" || toolName == "close_scene" ) {
+					JsonValue env, inner;
+					std::string e;
+					if( JsonParse( r.body, env, e ) && env.isObject() && !env.get( "result" ).get( "isError" ).asBool( true ) ) {
+						const JsonValue& content = env.get( "result" ).get( "content" );
+						if( content.isArray() && content.size() > 0 &&
+						    JsonParse( content.at( 0 ).get( "text" ).asString(), inner, e ) && inner.isObject() &&
+						    inner.get( "ok" ).asBool( false ) && inner.has( "status" ) )
+							mOwnSceneChange = true;
+					}
+				}
 				out.push_back( r.body );
 			};
 			auto resetError = [&]() {
@@ -518,7 +531,21 @@ namespace RISE
 			// ---- Target validation, before EVERY forwarded call: the record
 			// must still name exactly this (pid, stamp, scene, generation,
 			// port, token).  Anything else is a re-attach (and a reset).
-			if( mAttached && !TargetStillCurrent_() ) Reattach_( out );
+			if( mAttached && !TargetStillCurrent_() ) {
+				// Doc 94 Q2: after this client's own accepted scene change, the same window's new record is
+				// adopted and the session kept (the endpoint kept it; a 404 below re-attaches if not).
+				AgentDiscoveryRecord now;
+				std::string why;
+				if( mOwnSceneChange && ReadDiscoveryRecordFile( mTarget.path, now, why ) == DiscoveryReadResult::Ok &&
+				    now.pid == mTarget.pid && now.startStamp == mTarget.startStamp && now.port == mTarget.port &&
+				    now.token == mTarget.token && now.mode == mTarget.mode ) {
+					now.path = mTarget.path;
+					mTarget = now;
+				} else {
+					mOwnSceneChange = false;
+					Reattach_( out );
+				}
+			}
 			// Waiting -> attached.  The first attach is not a reset.
 			if( !mAttached ) {
 				AgentDiscoveryRecord rec;

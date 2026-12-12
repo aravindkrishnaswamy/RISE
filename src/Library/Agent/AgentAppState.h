@@ -107,6 +107,10 @@ namespace RISE
 		//! app_state, read_log, undo, redo, timeline.
 		bool IsAgentAppStateVerb( const std::string& method );
 
+		//! Doc 94 Q2: read_log in a window with no scene open (the log ring is the process's).
+		bool HandleAgentReadLogWithoutScene( const JsonValue& params, JsonValue& result, int& errorCode,
+		                                     std::string& errorMessage );
+
 		//! Run one of them for `session`.  False with a JSON-RPC `errorCode` / `errorMessage` for a malformed
 		//! call; a refusal is a result ({ok:false, ...}).
 		bool HandleAgentAppStateVerb( const std::string& method, const JsonValue& params, AgentSession& session,

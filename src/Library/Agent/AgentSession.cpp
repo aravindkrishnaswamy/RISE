@@ -3555,6 +3555,15 @@ namespace RISE
 			std::string scene;
 			if( mHasDeclaredScenePath )  scene = mDeclaredScenePath;
 			else                          scene = LoadIdentityPath_();
+			if( mDeclaredNoRoot ) { ArmOutputPathContainment( std::string() ); return; }   // doc 94 Q2 review P1-1
+			// Doc 94 Q2: a root the host declared by identity (the directory the user's scene came from,
+			// kept while a harness opens other scenes under it) wins over the scene's own directory, and
+			// its pin is adopted as is -- never re-taken by name, so a root swapped since is refused.
+			if( !scene.empty() && mDeclaredRootPin.IsSet() ) {
+				ArmOutputPathContainment( mDeclaredRootPin.path );
+				mRootPin = mDeclaredRootPin;
+				return;
+			}
 			ArmOutputPathContainment( scene.empty() ? std::string() : std::filesystem::path( scene ).parent_path().string() );
 		}
 

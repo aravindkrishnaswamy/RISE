@@ -240,6 +240,7 @@ namespace RISE
 					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 					"resolve_proposal", "new_scene",
+					"close_scene",   // doc 94 Q2 review P3: it ends what the window shows
 					"undo", "redo"   // doc 94 Q3: they rewrite the shared history (a step's content goes or comes back)
 				};
 				bool destructive = false;
@@ -558,7 +559,10 @@ namespace RISE
 				{ "insert_material_scaffold", "Expand a material template (weathered_wood, rough_stone, brushed_metal, aged_bronze, glazed_ceramic) into 2-4 wired painters plus one material, named tmpl_<name>_<role>. family, name, tone, wear and scale are ALL required. The same name reproduces identical chunks. A bad param or a name collision refuses the whole call." },
 				{ "set_render_anchor", "Pin your most recent full-frame production render as the anchor that later renders are shown beside (anchor above, new render below, labelled by head revision). No arguments; changes nothing in the document. There is no score: judging better or worse is yours. ok:false means no full-frame production render has completed yet." },
 				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session backs it up to <scene>.harness-bak[.N]). copyTo: a NEW .RISEscene path relative to the project root; never overwrites; the open scene keeps its path and dirty state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused." },
-				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch this session to it. Refused while the open scene has unsaved changes unless discardUnsaved:true. The new scene has a new headVersion: re-read before editing. ok:false is a refusal (see message)." },
+				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch to it; a RISE window opens it. Refused while the scene has unsaved changes. Re-read before editing; ok:false is a refusal." },
+				// Doc 94 Q2: the window's scene (GuiFull).
+				{ "open_scene", "Open an existing .RISEscene (`path`, relative to the project root) in the RISE window. Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy. Waits for the load; answers its headVersion." },
+				{ "close_scene", "Clear the RISE window's scene (open_scene/new_scene still work after). Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy." },
 				// Doc 93 P2: the five clean-room verbs, completion handed off (skills/tools/<verb>.md).
 				{ "build_element", "Build ONE element at the origin in a fresh context. Describe it and get {ticket,prompt}; answer the prompt in a subagent and call again with {ticket,completion}. RISE checks the chunks and inserts them under one root object. Nothing changes before your answer; rejected chunks offer one optional repair step." },
 				// Doc 93 P4: the staged build, offered (skills/tools/<verb>.md).
@@ -762,6 +766,9 @@ namespace RISE
 				if( tool == "render" && path == "target" ) return !HasStagedBuild( cls, autonomy );
 				// `pinned` is meaningful only against a live GUI controller; headless has none.
 				if( tool == "render" && path == "pinned" && cls == McpSessionClass::Headless ) return true;
+				// Doc 94 Q2 (owner ruling 2): a window never discards the user's unsaved work for a harness.
+				// (`template` too: "empty" is the only one, and the window's budget is tight.)
+				if( tool == "new_scene" && ( path == "discardUnsaved" || path == "template" ) && cls == McpSessionClass::GuiFull ) return true;
 				return false;
 			}
 
@@ -3311,6 +3318,21 @@ namespace RISE
 						"unless discardUnsaved is true. Returns {ok,path,root,headVersion,message}." );
 					tools.push_back( MakeTool( "new_scene", desc, ObjectProp( "", props, required ) ) );
 				}
+				// open_scene / close_scene (doc 94 Q2; GuiFull only, see IsRoutableTool)
+				{
+					JsonValue props = JsonValue::MakeObject();
+					props.set( "path", StringProp( "REQUIRED existing .RISEscene, relative to the project root." ) );
+					std::vector<std::string> required;
+					required.push_back( "path" );
+					tools.push_back( MakeTool( "open_scene",
+						"Open an existing scene file in the RISE window, as File > Open does. Refused while the window "
+						"has unsaved changes. Returns {ok,status,path,retriable,message}.",
+						ObjectProp( "", props, required ) ) );
+					tools.push_back( MakeTool( "close_scene",
+						"Clear the RISE window's scene, as Clear Scene does. Refused while the window has unsaved "
+						"changes. Returns {ok,status,retriable,message}.",
+						ObjectProp( "", JsonValue::MakeObject(), std::vector<std::string>() ) ) );
+				}
 
 				// resolve_proposal (Secure-MCP slice 5b)
 				{
@@ -3954,6 +3976,7 @@ namespace RISE
 					"set_reference_image",   // doc 93 P3: read-safe session state (Headless/GuiFull only; see IsRoutableTool)
 					"list_proposals", "resolve_proposal",
 					"save_scene", "new_scene",  // doc 92 S10: scene lifecycle (external classes only; see IsRoutableTool)
+					"open_scene", "close_scene", // doc 94 Q2: the window's scene (GuiFull only; see IsRoutableTool)
 					"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3 (external classes only; see IsRoutableTool)
 					"timeline"   // doc 94 Q4 (GuiFull only; see IsRoutableTool)
 				};
@@ -3971,13 +3994,19 @@ namespace RISE
 				// Doc 92 S10: the lifecycle verbs write files through the project-root
 				// jail, so only an ARMED external class can use them.  InProcess
 				// (tests, in-app: never armed) and every Propose posture (the
-				// dispatcher refuses them) do not see them; new_scene is headless only
-				// (a RISE window's scene is opened by the user, §6.3).  GuiReview is
-				// covered by both rules.
+				// dispatcher refuses them) do not see them.  GuiReview is covered by
+				// both rules.
+				//   Doc 94 Q2 (owner ruling 1): under Full control new_scene creates the
+				// file and opens it IN THE WINDOW, and open_scene / close_scene open and
+				// clear the window's scene.  Those two have no headless meaning: a
+				// headless session is bound to the one file it was launched on, and
+				// new_scene is its only re-target (a session on another file is another
+				// `rise mcp --scene`).
+				if( name == "open_scene" || name == "close_scene" )
+					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
 				if( name == "save_scene" || name == "new_scene" ) {
 					if( cls == McpSessionClass::InProcess || cls == McpSessionClass::GuiReview ) return false;
 					if( autonomy == AgentAutonomy::Propose ) return false;
-					if( name == "new_scene" ) return cls == McpSessionClass::Headless;
 					return true;
 				}
 				// Doc 93 P3: the verbs whose pictures come from files under the
@@ -4568,8 +4597,12 @@ namespace RISE
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
 					}
 
+					// Doc 94 Q2: what a Full-control window with no scene still answers.
+					const bool sceneless = !mDispatcher->Session() && static_cast<bool>( mScenelessWindow ) &&
+						( toolName == "open_scene" || toolName == "new_scene" || toolName == "read_skill" ||
+						  toolName == "read_log" || ( toolName == "app_state" && static_cast<bool>( mScenelessAppState ) ) );
 					// Doc 92 S8: no scene behind this adapter, and the host says why.
-					if( !mNoSessionMessage.empty() && !mDispatcher->Session() ) {
+					if( !mNoSessionMessage.empty() && !mDispatcher->Session() && !sceneless ) {
 						JsonValue content = JsonValue::MakeArray();
 						content.push_back( TextBlock( mNoSessionMessage ) );
 						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/true ) );
@@ -4588,6 +4621,30 @@ namespace RISE
 					if( mSessionClass != McpSessionClass::InProcess ) {
 						const std::string unknown = UnknownArgumentMessage( toolName, arguments, mSessionClass, mAutonomy );
 						if( !unknown.empty() ) return MakeError( idValue, kInvalidParams, unknown );
+					}
+
+					// Doc 94 Q2: open_scene / new_scene in a window with no scene open (read_skill needs no
+					// scene and goes through the dispatcher as usual).
+					if( sceneless && toolName == "app_state" ) {
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( JsonSerialize( mScenelessAppState() ) ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
+					}
+					if( sceneless && ( toolName == "open_scene" || toolName == "new_scene" ) ) {
+						const JsonValue* pv = arguments.find( "path" );
+						if( !pv || !pv->isString() || pv->asString().empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' (string, a .RISEscene path "
+							                                           "relative to the project root) is required" );
+						const ScenelessSceneAnswer a = mScenelessWindow( toolName == "open_scene" ? 0 : 1, pv->asString(), mHostLabel );
+						JsonValue o = JsonValue::MakeObject();
+						o.set( "ok", JsonValue::MakeBool( a.ok ) );
+						if( !a.status.empty() ) o.set( "status", JsonValue::MakeString( a.status ) );
+						if( !a.path.empty() )   o.set( "path", JsonValue::MakeString( a.path ) );
+						o.set( "retriable", JsonValue::MakeBool( a.retriable ) );
+						o.set( "message", JsonValue::MakeString( a.message ) );
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( JsonSerialize( o ) ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
 					}
 
 					// Dispatch through the WRAPPED AgentRpcDispatcher --

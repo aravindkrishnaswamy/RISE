@@ -50,9 +50,13 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 | Q8 | Guide, parity statement, stress tool coverage, docs | planned |
 
 Each slice: red-proof every guarantee, independent adversarial review to zero P1, merge, then gate.
-New verbs are GuiFull-only (Headless answers `supported:false` where a headless analogue does not exist) and
-go through `IsRoutableTool` (advertised ⇔ routable). The `tools/list` byte gate is 68,000; prefer one verb
-with an `action` enum over several near-identical verbs, and trim before raising a gate.
+New verbs are GuiFull-only (hidden for Headless, not listed with `supported:false`, where a headless analogue
+does not exist) and go through `IsRoutableTool` (advertised ⇔ routable). **Byte gates (owner-goal decision,
+2026-12-11):** driving the app adds window-only verbs; GuiFull's `tools/list` gate is 80,000 bytes; the
+Headless gates stay 68,000. Prefer one verb with an `action` enum over several near-identical verbs, and trim
+before raising a gate.
+
+## 4. As built
 
 ### Q1 as built (2026-12-11, pending review)
 
@@ -316,6 +320,400 @@ probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 3
 `DeleteDuplicateGraphNodeTest` 181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `ViewportConfigAndPoseSuiteTest`
 (3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
 `tools/list` unchanged (GuiFull 59 tools, 66,627 bytes). No Swift or Objective-C changed in the follow-up.
+
+### Q2 as built (2026-12-11)
+
+`open_scene{path}`, `new_scene{path, template?}` and `close_scene{}` drive the window's scene under Full
+control. Library: `AgentSession::RequestWindowScene` / `WhyNotOpenableScene` / `WriteStarterSceneFile` /
+`SetDeclaredProjectRoot` (`AgentSceneLifecycle.cpp`, `AgentSession.cpp`), `AgentHarnessEndpoint` (the request,
+the decision, the kept session, the granted root), `AgentLoopbackHttpServer::DropAllSessionsKeeping`,
+`SceneEditController::HarnessSceneSwapRefusal`, `AgentRpc` (the three verbs), `AgentMcpAdapter` (visibility,
+schemas), `AgentMcpStdioProxy` (its own change adopted). GUI: `RISEHarnessEndpointBridge`
+(`setSceneRequestHandler`, `decideSceneRequest`, `sceneLoadFailed`), `RenderViewModel`
+(`handleHarnessSceneRequest`, `performClearScene`), the Full-control confirmation text. Guides:
+`skills/tools/{open_scene,close_scene}.md`, `new_scene.md`. Gates: `AgentHarnessEndpointTest` section 14,
+`AgentMcpAdapterTest` [Q2] and S3, `AgentLiveReadTest`, `AgentSkillsTest`.
+
+**Visibility.** `open_scene` and `close_scene`: GuiFull only. `new_scene`: Headless (as before) and now
+GuiFull, whose schema has no `discardUnsaved` (strict arguments make it -32602). Headless has no
+`open_scene` / `close_scene` (hidden, so a call is -32601): a headless session is bound to the file it was launched on, and `new_scene` is
+its one re-target; another file is another `rise mcp --scene`. They are not in `kToolDefs` (frozen), so the
+P6 parity pin is untouched; like `save_scene` they are external-only and InProcess does not route them.
+
+**The ask, and why it cannot deadlock.** The session checks what it can see on the serve thread: Full
+control (a window-scene host, a controller, a harness label, Owner), the root (an untitled scene has none),
+and the path through the jail by the session's root pin: relative, no `..`/`~`/absolute, `.RISEscene`, a
+regular file with one link on the root's volume, reached without a symbolic link (`LeafStat` walk). For
+`new_scene` the created-path rules of S10 and "must not exist". Only then is the request posted to the host
+through the endpoint's scene-request hook (the bridge posts to the main queue and returns). The serve thread
+waits at most 5 s. It holds the server's session lock while it waits and no other lock; every host-thread
+endpoint entry that takes that lock (`Stop`, `SetAccess`, `AttachScene`, `DetachScene`, `SceneLoadFailed`)
+first abandons a waiting request and blocks new ones until it returns (review P3), so the main thread never waits behind a scene request (it can still wait for one ordinary call in flight, bounded as before). A request not decided in time
+is abandoned; a late decision on it does nothing.
+
+**The decision (main thread), in order.** The window's own refusals (`RenderViewModel`): unsaved scene-editor
+text (not retriable), a modal dialog or sheet, a production render, a load in progress, the user's preview
+playback, the in-app agent busy. Then the library's: no scene (close_scene only, see the follow-up); unsaved changes in the controller (not
+retriable: "call save_scene first, or ask the user"); `HarnessSceneSwapRefusal`, all retriable: a render
+owning the scene, the user's playback, scrub, live run or live call in progress, another harness session's
+live run (the P5 `HarnessMayDrive_` rules), an open transaction, a gizmo drag, a save. Under the request
+lock, so the waiter cannot give up in between: `open_scene` re-checks the path, `new_scene` writes the file
+(nothing is written for a refused request). No prompt is ever shown for a harness.
+
+**The change.** The window carries an accepted request out exactly as its own Clear & Load or Clear Scene
+(`continueClearAndLoad`, `performClearScene`), so the harness path drops the same things the user's path
+does: the in-app chat turn (refused if busy, above), every harness session's live run (P5: session close),
+staged builds and tickets (session state). Render jobs and bakes of any harness keep running, as on the
+user's own switch. The detach and the attach that follow keep the REQUESTING session
+(`DropAllSessionsKeeping`): same Mcp-Session-Id and label, its old adapter and `AgentSession` destroyed with
+the old scene (its live run ended), a fresh one built on the new scene. So no ticket, plan, revert ring,
+image reference or head of the old scene survives: an old `baseHeadVersion` is a conflict (the new load mints
+a new uuid) and an old ticket is `unknown_ticket` (tested). While the file loads the kept session answers
+"RISE is opening ..."; a load that fails answers "RISE could not load ..." (`sceneLoadFailed`). Every other
+session is dropped as on any switch (404, and `rise mcp` re-attaches with its reset rule, since the record's
+scene and generation changed). `rise mcp` adopts the record change that follows its own client's accepted
+request without re-attaching (`mOwnSceneChange`, same pid, stamp, port, token and mode); if the endpoint did
+not keep the session, the 404 re-attaches as before. Activity: `open_scene` / `new_scene` is an entry in the
+NEW scene's feed (the list the window shows after the switch); `close_scene` is an entry in the closed
+scene's feed, which the window reads just before clearing it.
+
+**Root after an open.** The project root is the directory of the scene the USER opened (or saved as), by
+identity (`JailRootPin`, taken at the user's attach), and stays so while the window shows scenes a harness
+opened under it: sessions arm on that pin (`SetDeclaredProjectRoot`, adopted as is, never re-pinned by name).
+So a harness can open `sub/b.RISEscene` and then `a.RISEscene` again, and `copyTo` still lands at the root; it
+can never reach above the root, and a root moved or replaced since is refused by every jail. A scene the user
+opens, or a Save As, sets the root again. Relative `cache` values in a subfolder scene resolve under that
+subfolder, which is not `<root>/caches/`, so new ones there are refused (as for headless `new_scene` into a
+subfolder).
+
+**Revoke.** A Revoke abandons a waiting request. One the window already accepted is not undone: the window
+keeps what it shows and the old scene is never reopened. Its hold ends, harness work stops as before (S11
+jobs, bakes, live runs), and the granted root is cleared, so the next grant's root is the shown scene's own
+folder (narrower or equal). Leaving Full for Review also ends a pending change's hold.
+
+**close_scene** leaves no scene; the kept session answers that the scene was closed (superseded by the
+follow-up below: it can open the next one itself). `open_scene` replaces the scene directly and is the way to
+switch.
+
+**Only a real window can show:** that the main-queue hook runs while an `NSAlert` is up (it is refused as a
+dialog; the GCD main queue is serviced in modal run-loop modes), the scene-editor dirty refusal, the
+production-render and preview-play refusals, the activity row ordering in the panel, and that the TopBar,
+recents and title follow a harness open as they do a user open (the same code path).
+
+**`tools/list`.** GuiFull/Commit 58 tools, 66,083 bytes (gate 68,000): +1,544 for `new_scene` (604, without
+`discardUnsaved` and `template`), `open_scene` (557) and `close_scene` (383). Headless/Commit 56 tools, 65,234;
+Headless/Read 56, 66,191 (the shared `new_scene` text is shorter than before); Headless/Propose 39, 45,783;
+GuiReview 22, 29,141.
+
+**Red-proofs** (each a temporary edit, reverted; `git status` clean after).
+
+| Mutation | Failing assertions |
+|---|---|
+| the controller's unsaved check skipped in `DecideSceneRequest` | `AgentHarnessEndpointTest` 14: "Q2 MONEY: open_scene is refused while the window has unsaved changes", the same for close_scene and new_scene, "the unsaved edit is still there; nothing was opened", and nine that follow from the scene having switched (13) |
+| the granted root not declared (sessions re-pinned at the opened scene's folder) | "the root did not narrow to sub/: copyTo lands at the root", "Q2 MONEY: back to the parent folder's scene", new_scene and load-failure checks (5) |
+| the asking session not kept (`keep.clear()`) | "Q2 MONEY: the SAME session id reads the new scene" (404), the stale base / stale ticket / root / new_scene / load-failure / closed-session checks, "Q2p MONEY: the asking client goes on in the same session" (12) |
+| `SetAccess` does not abandon a waiting request | "an access change abandons the waiting request at once (19941 ms, not the 20 s wait)" |
+| `WhyNotOpenableScene` accepts a non-regular leaf | "open_scene refuses a symbolic link to a file outside the root" and every later check (18) |
+| `new_scene.discardUnsaved` not hidden for GuiFull | `AgentMcpAdapterTest` [Q2]: "GuiFull/Commit new_scene listed WITHOUT discardUnsaved", "GuiFull new_scene{discardUnsaved} is -32602"; endpoint test "GuiFull lists ... without discardUnsaved" (the dispatcher's own refusal still answered -32602: defence in depth) |
+| the proxy never adopts its own change | "Q2p MONEY: ... with no reset" (the reset error came back) |
+| `HarnessSceneSwapRefusal` ignores an open transaction | "refused (retriable) while the user is in the middle of an edit" and the checks after it (the run then stalls with no scene) |
+
+Not red-proved separately: the abandon in `Stop` and `SwapScene_` (same call as `SetAccess`'s), the other
+refusals inside `HarnessMayDrive_` (P5's own tests cover them), and "fresh session" by keeping the old adapter
+(that would leave an `AgentSession` on a destroyed scene).
+
+**Suites (final tree).** `AgentHarnessEndpointTest` 649 (section 14 and 14b: 62), `AgentMcpAdapterTest` 7,425,
+`AgentLiveReadTest` 375, `AgentLiveCommitTest` 888, `AgentSkillsTest` 626, `AgentCliStdioSuiteTest` (13 + 40),
+`AbiAndCodeInvariantsTest` 428, `BuildParityTest` 36, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231;
+`tools/harness_stress.py` 67 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI`
+Development build.
+
+### Q2 follow-up (2026-12-11, coordinator rulings)
+
+1. **The answer waits for the load.** An accepted `open_scene` / `new_scene` now answers once the window has
+   attached the new scene: `{ok:true, status:"opened"|"created", path, headVersion}`, so a harness can edit at
+   once. A load that fails answers `{ok:false, status:"load_failed"}`. The wait is at most 60 s
+   (`kSceneLoadWaitMs`); past that the answer is `status:"opening"` and says to poll `app_state` or
+   `read_document`.
+   - **Why it cannot deadlock.** The window's detach and attach take the server's session lock, so the wait
+     cannot happen inside the dispatch. The acceptance creates a `SceneLoadWait_` (under the request lock,
+     before the window can attach anything); the dispatch returns; the server releases the session lock and
+     calls the new `IMcpSessionHost::AfterDispatch` on the serve thread with NO lock held, which waits on the
+     request condition variable and rewrites the verb's answer. Signals: the attach that completes the change
+     (`Loaded`, with `ReadAgentHeadVersion` of the new controller), `SceneLoadFailed` (`Failed`), and
+     `Cancelled` from `Stop` and `SetAccess` (both before they join or drain anything) and from an attach of
+     some other scene. A Revoke therefore returns at once and the waiting call is answered "opening ... harness
+     access was turned off".
+   - The serve loop is serial, so other clients wait while a scene loads; they were dropped by the switch
+     anyway, and the bound is 60 s. `rise mcp`'s call timeout is 120 s.
+2. **An empty window takes `open_scene` and `new_scene`.** A Full-control adapter with no scene gets a
+   scene-less window host (`AgentMcpAdapter::SetScenelessWindowHost`): `open_scene`, `new_scene` and
+   `read_skill` answer; every other tool answers the no-scene message, as before. The checks are the session's
+   (`AgentSession::RequestWindowSceneFor`, shared with the session path) on the endpoint's pinned root:
+   - the root is the last one pinned in this app run: the folder of the last scene the user opened or saved
+     as, by identity, kept across a close (the harness's or the user's Clear Scene) and across an untitled
+     scene (which pins nothing);
+   - no pin (nothing opened since launch, or after a Revoke, which clears it): refused, "ask the user to open
+     a scene first", before the window is asked;
+   - `close_scene` in an empty window is refused;
+   - the window side: `RenderViewModel` no longer refuses for "no scene" (the library does that for
+     `close_scene`), and loads into an empty window with the plain `loadScene`, as the user's Open does;
+   - the session keeps its id across it (the kept session's adapter carries the transport label,
+     `SetHostLabel`).
+   - **Record and `rise mcp`.** The record names no scene (`scene:""`) while the window is empty; `rise mcp`
+     attaches to it as to any window (`--match` matches the scene path, so it does not pick an empty window).
+     `tools/list` is the GuiFull list whatever the window shows (tested byte-for-byte against the null-session
+     GuiFull adapter), and every listed tool is routable (never -32601): in an empty window most answer the
+     no-scene message, as before.
+3. Headless keeps `open_scene` / `close_scene` hidden; the surface rule above now says so.
+4. Revoke clears the pinned root (unchanged).
+5. **Budget.** GuiFull's gate is 80,000 (owner-goal decision, in the surface rules and the S3 test comment);
+   Headless stays at 68,000. GuiFull/Commit is now 58 tools, 66,128 bytes (`open_scene` 582, `close_scene`
+   403, `new_scene` 604); Headless/Commit 65,234, Headless/Read 66,191 (unchanged).
+
+**Red-proofs of the follow-up** (temporary edits, reverted; one left a stray `a.RISEscene` in the worktree
+from the mutated root, removed).
+
+| Mutation | Failing assertions |
+|---|---|
+| `AfterDispatch` returns the answer without waiting | "open_scene is accepted" (status `opening`), "Q2 MONEY: the open_scene answer waited for the load and carries the new scene's headVersion (null vs ...)", "the open_scene answer is the load error", and the rest of the run then races the load |
+| `Stop` does not end the load wait | "Q2 MONEY: Revoke during a load returns at once and answers the waiting call (2888 ms)" |
+| `SetAccess` does not end the load wait | "Q2 MONEY: an access change ends the load wait at once (19893 ms, not the 30 s wait)" |
+| no scene-less host on an empty window | "an empty window still serves read_skill", "Q2 MONEY: after its own close_scene the same session opens a scene into the empty window", "Q2 MONEY: after the user's Clear Scene a client creates a scene in the empty window", the load-wait checks, "after a Revoke an empty window has no root ...", "Q2n MONEY: open_scene / new_scene in a window that has shown no scene ..." (9) |
+| an empty window with no pin falls back to the working directory | "Q2n MONEY: open_scene / new_scene in a window that has shown no scene is refused (no root)", "after a Revoke an empty window has no root", "Q2n nothing reached the window" (5) |
+
+**Only a real window can show** (in addition to the list above): the plain load into an empty window after the
+user's Clear Scene, and a long load of a large scene against the 60 s bound.
+
+**Suites (follow-up, final tree).** `AgentHarnessEndpointTest` 668 (sections 14, 14b, 14c: 81),
+`AgentMcpAdapterTest` 7,425, `AgentLiveReadTest` 375, `AgentLiveCommitTest` 888, `AgentSkillsTest` 626,
+`AgentCliStdioSuiteTest` (13 + 40), `AbiAndCodeInvariantsTest` 428, `BuildParityTest` 36, `AgentSaveSceneTest`
+162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 67 checks. No warnings in `make all`, any test
+build, or the Xcode `RISE-GUI` Development build. (`AbiAndCodeInvariantsTest` scans the worktree, so it must
+run after the Xcode DerivedData folder is removed: it counts the bundled skills copy as an unregistered surface.)
+
+### Q2 review fix round (2026-12-11)
+
+**P1-1: a folder swapped while the window loads.** The jail checks `rel` without following symbolic links, but
+the window loads the absolute path by name, later and on another thread. A folder replaced by a symlink in
+between made the window load a file outside the root, and the arrival then rooted sessions at the scene's own
+folder (the symlink's target), or, if the request had been cancelled first, pinned that folder as the user's root.
+- **What is recorded.** At acceptance (under the request lock) the checked leaf's device and inode, the pin and
+  `rel` go into `mHarnessLoad`, beside the request bookkeeping. It survives a cancel (Stop, SetAccess, another
+  scene first), so a late arrival of that path is still the harness's.
+- **On arrival** (`VerifyHarnessLoad_`): the Job's load identity (a stat of what it loaded) must be that inode,
+  AND a fresh symlink-free walk of `rel` under the pin must reach that inode at the same absolute path.
+- **Fail closed.** If either differs, no harness session works on the scene at all (`SceneRooting_::
+  HarnessUnverified`): every client's adapter is session-less, so nothing reads it, saves it or roots at it; the
+  answer to the waiting call is `load_failed` saying so, and the activity entry says "not the checked file".
+  `open_scene` / `new_scene` still work over it, under the user's root.
+- **A harness-caused attach never moves a root.** `mGrantedRoot` is set only by a user attach (and cleared by
+  Revoke). A verified harness scene is rooted ONLY at the granted root; when there is none (after a Revoke) its
+  sessions have no root (`SetDeclaredScenePath("")` with a reason), never the scene's own folder. Audit: the
+  only writers of `mGrantedRoot` are `SwapScene_`'s user branch and `Stop`; the only place containment is
+  armed from an attach is `CreateAdapter`, which follows `mSceneRooting`.
+- **Residual (corrected by the re-review fix below).** This round's text called a swap put back between the
+  window's read and the Job's stat a narrow "exact timing" race. It was not: the read was by path and the stat
+  came after the whole derive, so the window was as long as the derive, and with a FIFO leaf it was
+  deterministic. The re-review fix closes it by taking the identity from the descriptor the bytes were read
+  through.
+- **Tests.** `AgentHarnessEndpointTest` 14: the reviewer's probe (a 400 ms load; `rename(sub, sub_real)`,
+  `symlink(outside, sub)` after acceptance), in both orders (during the load, and after a SetAccess cancel): the
+  window loads the outside file; `read_document` and `save_scene{copyTo}` are refused, nothing is written inside
+  or outside the root, `b.RISEscene` (only outside) does not exist under the root, and `a.RISEscene` opens
+  again. After a Revoke a harness-opened scene has no root and nothing can be written beside it.
+
+**P1-2: duplicate JSON keys.** `JsonValue::set` appended, and `find` took the last, so a rewritten result
+carried `status` twice. `set` now REPLACES an existing key in place (keeping its position). Objects under 32
+keys scan; from 32 keys an index (`shared_ptr<unordered_map>`, copy-on-write when a copy shares it) keeps `set`
+and `find` O(1) amortised: 200,000 keys set one by one take about 20 to 40 ms. A parsed object with a repeated
+key keeps it once (last value). Audit: the only producer of a duplicate on the wire was `tools/list` itself,
+`file_build_plan`'s `elements` added again by `WithStagedBuildParams`; the fix removes about 1 KB from every list
+that has it. Wire checks: `AgentHarnessEndpointTest` scans every response body (and every tool result text that
+is JSON, through HTTP and through `rise mcp`) with an independent scanner; `tools/harness_stress.py` parses every
+message and result with an `object_pairs_hook` that records duplicates.
+
+**P2: the in-app chat.** A switch resets the in-app chat exactly as the user's own Open does (`sceneClosed`:
+transcript, input, attachments, proposals). The transcript going is accepted. Work the user has not sent or
+approved is not: `RenderViewModel` refuses (not retriable, "ask the user") while the chat has an unsent draft,
+an attachment or a pending proposal.
+
+**P3.**
+- **Block, not only abandon.** Every host-thread entry that takes the session lock (`Stop`, `SetAccess`,
+  `SwapScene_`, `SceneLoadFailed`) holds a scene-request block (`SceneRequestBlock_`) for its whole run; a
+  request submitted meanwhile is refused at once (checked under `mSceneRequestMutex`), so none can register just
+  after the abandon and keep the main thread waiting 5 s.
+- **What a switch loses, as the user's own Open does.** Named views and the Home view, a production render
+  shown only in the window (not saved with File > Save Rendered Image or the scene's file output), an
+  uncommitted Properties field, the in-app chat's transcript, viewport layout state tied to the scene. The window
+  cannot tell whether a finished production render was written to disk by the scene's own file output, so a
+  switch is not refused for it; this is the harness's to know (ask the user before switching away from a render
+  they have not seen saved).
+- `close_scene` is `destructiveHint:true`.
+- The Full-control confirmation says a harness switch disconnects other connected tools and resets the chat.
+
+**`tools/list` after the fix round** (the duplicate `elements` gone): Headless/Commit 56 tools, 64,218 bytes;
+GuiFull/Commit 58, 65,111 (gate 80,000; `open_scene` 582, `close_scene` 402, `new_scene` 604); Headless/Read 56,
+65,175; Headless/Propose 39, 45,783; GuiReview 22, 29,141.
+
+**Red-proofs of the fix round** (temporary edits, reverted; `git status` clean after each).
+
+| Mutation | Failing assertions |
+|---|---|
+| `VerifyHarnessLoad_` always true | both probe orders: "the open_scene answer says the loaded file is not the checked one", "P1-1 MONEY: no session reads the outside file", "nothing can be saved from it", "the session opens a checked scene again" (10) |
+| a harness-caused attach pins its own folder as the granted root | the probes ("the root did not move to the outside folder", "no session reads the outside file", ...) and every later root check (22) |
+| a verified harness scene with no granted root falls back to its own folder | "P1-1: after a Revoke a harness-opened scene has NO root", "... and nothing can be written beside it" |
+| `JsonValue::set` appends again | `AgentMcpAdapterTest`: "P1-2 a second set replaces in place", "a parsed duplicate key is held once", "an indexed object replaces in place"; `AgentHarnessEndpointTest`: "P1-2 no response ... carried a JSON key twice (... `elements` in tools/list)"; `harness_stress.py`: "no JSON object ... carried a key twice (duplicates: ['elements'])" |
+| `SubmitSceneRequest_` ignores the scene-request block | "review P3: a request while a host-thread entry holds the block is refused at once (3001 ms)" |
+
+P2 (the chat refusal) lives in `RenderViewModel` and has no test seam without a window; it compiles warning-free.
+
+**Suites (fix round, final tree).** `AgentHarnessEndpointTest` 682 (section 14 to 14c: 95), `AgentMcpAdapterTest`
+7,407 (fewer than before: the duplicated `elements` property was checked twice), `AgentLiveReadTest` 375,
+`AgentLiveCommitTest` 888, `AgentSkillsTest` 626, `AgentCliStdioSuiteTest` (13 + 40), `AbiAndCodeInvariantsTest`
+428, `BuildParityTest` 36, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 68
+checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
+
+### Q2 merged with Q1/Q3 and origin's multi-simulation Phase 0 (2026-12-11)
+
+`q2-documents` merges master `b493f91d4` (Q1/Q3) as `27cbb8dfd` and master `e56b7a6fb` (origin's multi-simulation
+Phase 0, no conflicts) as `c9ce7c7c7`.
+- **Conflicts and their resolutions.** The destructive-hint and known-tool lists, the controller (Q2's
+  `HarnessSceneSwapRefusal` beside Q1/Q3's functions), the S3 roster (67 names) and class rows, the skills test
+  lists, `AgentHarnessEndpointTest` (Q2 is section 14, Q1/Q3 section 15; both `--q2` and `--q`), and this doc:
+  everything from both slices was kept.
+- **One definition of unsaved work.** `SceneEditController::UnsavedReasons` ("edits" plus the scene editor's
+  unapplied text the window pushes) is what app_state reports as `scene.unsavedReasons` AND what
+  open_scene / new_scene / close_scene refuse on. The window's own `isEditorDirty` check in `RenderViewModel` is
+  gone (it pushes the state instead). An editor the window has not reported yet refuses, retriable.
+- **app_state across Q2.** After an open or new it reports the new path and headVersion, with the window's part
+  `unavailable` until the window's first poll for the new controller (tested). In an empty window (or over a
+  scene no harness session works on) the session-less adapter answers app_state itself: `scene.open`, path,
+  unsaved reasons, `projectRoot`, `canOpen` and `window.reason`; `read_log` answers too. A harness-opened scene
+  with no root keeps its path in app_state (`SetNoProjectRoot` instead of an empty declared path).
+- **Undo / redo across an open.** The old scene's history goes with it: `undo` on the new scene answers
+  `ok:false, reason:"nothing_to_undo"` and changes nothing; in an emptied window it answers the no-scene message.
+- **Opening guidance.** A load longer than the wait says to poll app_state until `scene.path` is the file.
+- **Json.** The wire scan now also runs over section 15 (Q1/Q3) and found no repeated key. The merge gate found
+  one regression of the review round's replacing `set`: it also de-duplicated PARSED input, so
+  `HyLIoSResolvedExperiment` (which must refuse a repeated key) accepted `{"x":1,"x":2}`. `JsonParse` now keeps a
+  repeated key as written (`AppendParsedMember`); `find`, `get` and `set` act on its last occurrence; what RISE
+  builds still never holds a key twice (`25e256425`).
+- **Red-proofs.** The refusal on `HasUnsavedChanges` alone: "Q1+Q2 unapplied editor text ... open_scene is
+  refused for it" fails. The unknown-editor refusal removed: "an editor the window has not reported yet refuses"
+  fails. No session-less app_state: "app_state in the emptied window ..." fails. The parser using `set` again:
+  `HyLIoSResolvedExperimentTest` fails ("unexpected rejection ... duplicate JSON key"; it did at the merge gate).
+- **`tools/list` (combined).** GuiFull/Commit 62 tools, 67,199 bytes (gate 80,000); Headless/Commit 58, 65,396;
+  Headless/Read 58, 66,353 (gate 68,000); Headless/Propose 41, 46,961; GuiReview 22, 29,141.
+- **Gate (one run over both merges and the Json fix).** `AgentHarnessEndpointTest` 803, `AgentMcpAdapterTest`
+  7,552, `AgentLiveReadTest` 392, `AgentLiveCommitTest` 897, `AgentSkillsTest` 630, `AgentCliStdioSuiteTest`
+  (13 + 41), `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231, `SceneEditTransactionTest` 275,
+  `EntityTemplatesTest` 531, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68; the JsonValue users
+  `AgentAutonomyPolicyTest` 404, `AgentChatLoopTest` 2,002, `AgentChunkCrudTest` 4,550,
+  `AgentCompletionHandoffTest` 649, `AgentEndToEndAuthoringJourneyTest`, `AgentEvalCheckTest` 1,767,
+  `AgentExternalEvalTest` 62, `AgentEvalLiveTransportTest` 450, `AgentEvalReplayTest` 270, `AgentFirstSliceTest`
+  380, `AgentJsonLifetimeTest`, `AgentJsonLocaleTest`, `AgentObjectMapTest` 254, `AgentGeometryVerbsSuiteTest`,
+  `AgentRenderAsyncTest` 850, `AgentRenderAnchorTest` 262, `AgentMaterialVerbsSuiteTest`,
+  `AgentProposeRenderTest` 555, `AgentStagedBuildTest` 744, `AgentViewportReadTest` 463,
+  `AgentRevertRevisionTest` 187, `AgentReadValidateTest` 436, `AgentTrajectoryTest` 206,
+  `AgentViewModeRenderTest` 833, `HyLIoSLocalBakeTest`, `HyperspectralOutputTest`, `HyLIoSResolvedExperimentTest`,
+  `RenderJobManagerTest` 227 (needs `RISE_MEDIA_PATH`), `SimulationBakeManagerTest` 418; `tools/harness_stress.py`
+  72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
+
+### Q2 re-review fix (2026-12-11): the load identity is the file read
+
+**P1.** `Job::LoadAsciiSceneViaCst` read the scene through `std::ifstream` by path and recorded the load
+identity with a second stat by path after the whole `DeriveToJob`; `LoadAsciiSceneAuto` read the file a further
+time to classify it. A folder swapped in for the read and put back before that stat passed both of
+`VerifyHarnessLoad_`'s checks: the reviewer's probe succeeded deterministically with a FIFO leaf (the reader
+blocks until the attacker has written and put the folder back), and in 6 of 8 tries with a regular outside scene
+swapped back 5 to 30 ms after the read, after which `save_scene{copyTo}` wrote the outside content inside the root.
+- **Fix (every load, POSIX).** `ReadSceneFileOnce_` opens the file once (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`, so
+  a FIFO can never hold the load), `fstat`s that descriptor and refuses anything but a regular file (FIFO, device,
+  socket, directory), reads the bytes through it, and records the identity from that same descriptor
+  (`CaptureFileIdentityOfDescriptor`, beside `CaptureFileIdentity`). `LoadAsciiSceneAuto` classifies and loads
+  those same bytes (`LoadAsciiSceneViaCstFromText_`); there is no second read. The arrival check's inode
+  comparison therefore compares the checked inode with the inode the scene was derived from, and the fresh
+  no-follow walk binds it to `rel`. A leaf symlink is still followed for users' own opens (a harness's `rel` is
+  already refused if any component is a link, and a leaf swapped to one reads another inode). Windows
+  (unmaintained) keeps the by-path read.
+- **The window's path.** `RenderViewModel.loadScene` -> `RISEBridge.loadAsciiScene` -> `Job::LoadAsciiSceneAuto`:
+  the one read above. Native v7 refuses `> load` includes; no CST re-read or reload happens on attach. Two by-path
+  reads remain and are not the scene: media a chunk names (textures, meshes; doc 92's unjailed-read residual) and
+  the scene editor's display text (`refreshEditorContents`), which the user applies or not.
+- **Tests.** `AgentHarnessEndpointTest` 14: the swap put back from `Job::ForTest_SetAfterSceneReadHook` (between
+  the read and the identity record, no sleeps): the window read the outside file and the folder is back, the
+  answer is `load_failed`, no session reads it, `copyTo` writes nothing. The reviewer's FIFO variant with a
+  writer thread playing the attacker: nothing loads (`load_failed`), nothing the FIFO carried is readable, and a
+  checked scene opens again.
+- **Red-proofs.** The by-path identity record restored: "swap put back after the read ... fails closed" (the
+  answer was `opened`), "no session reads the outside content", "nothing of it is saved inside the root" fail.
+  The whole old read restored (by-path `ifstream`, blocking, by-path identity): those three plus "(FIFO leaf) the
+  window refuses to read a FIFO" (`opened`) and "no session reads what the FIFO carried" fail, deterministically.
+- **P3s.** The index rebuilt after a copy-then-set and the `use_count()` copy-on-write test are left as they are
+  (noted by the review; the rebuild is O(n) once per shared copy).
+- **Merge and gate.** Master `66acdb691` (the Delete-undo anchor fix) merged as `b5c668aa1` (one doc conflict:
+  the Q3 follow-up section is kept before the Q2 sections). One gate over the fix and the merge:
+  `AgentHarnessEndpointTest` 812, `AgentMcpAdapterTest` 7,552, `AgentLiveReadTest` 392, `AgentLiveCommitTest` 897,
+  `AgentSkillsTest` 630, `AgentCliStdioSuiteTest` (13 + 41), `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231,
+  `SceneEditTransactionTest` 275, `EntityTemplatesTest` 550, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68,
+  and the 29 JsonValue users of the last round (all passing; `RenderJobManagerTest` 227 with `RISE_MEDIA_PATH`);
+  `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI`
+  Development build. `tools/list` unchanged: GuiFull/Commit 62 tools, 67,199 bytes; Headless/Commit 58, 65,396;
+  Headless/Read 58, 66,353.
+
+### Q2 follow-ups (2026-12-11, branch `q2-followups`)
+
+**P2-1: the scene editor re-read the scene by path.** After every load, success or failure, the window filled
+its scene editor with `String(contentsOfFile: path)` (`RenderViewModel.refreshEditorContents`). A folder swapped
+in for that read put outside bytes into the editor without marking it dirty, and Save & Reload (enabled when
+nothing was dirty) wrote them over the scene inside the root with one click; a deliberately failed load (a
+FIFO) still won the editor read.
+- `refreshEditorContents` now fills the editor from the retained document (`serializedSceneText`: the bytes the
+  scene was loaded from, and what a save writes), whenever a scene is loaded. That covers the load and the four
+  save paths that refresh it (Save, Save As, the Properties panel's save and Save As).
+- After a failed load the harness asked for, nothing is read by path: the editor is left empty and the error is
+  shown (the top bar, the log). A user's own failed open still shows the file so they can fix it (the P1-6
+  behaviour); the user chose that path, and no harness is in the loop.
+- Save & Reload is disabled while the editor holds no unsaved text.
+- Audit of other by-path reads of the open scene in Swift: recent files hold paths only; there are no
+  thumbnails; jump-to-source takes its locations from the retained document (`getEntitySourceLocation`); Reveal in Finder only shows a simulation cache folder. The simulation probes
+  (`SimulationProbes.swift`, a developer bootstrap behind environment variables) read a scene by path for their
+  own checks; they are not reachable by a harness.
+- Only a real window shows this (no unit-test seam for `RenderViewModel`); it builds warning-free.
+
+**P2-2: the tests now load as the app does.** The stand-in window (`Q2Host`) loads through
+`LoadAsciiSceneAuto`, the app's route (`RISEBridge.loadAsciiScene`), not `LoadAsciiSceneViaCst`. Section 14d
+checks that route directly: the load identity is the file read (inode and size), a FIFO is refused at once, a
+missing file is refused, and a file written while it is read is refused.
+
+**P3s.**
+- Open and read errors carry `strerror(errno)`.
+- The open adds `O_NOCTTY`.
+- The identity is taken from the descriptor BEFORE the read and again after it; a change in between (size,
+  mtime, inode, or bytes read short of the size) refuses the load, so the save guard's baseline describes exactly
+  the bytes read.
+- An open refused with `EWOULDBLOCK` / `EAGAIN` (a Linux lease under `O_NONBLOCK`) is retried blocking. A FIFO
+  never answers that (its non-blocking open succeeds and is refused as non-regular), so the retry cannot wait on
+  one.
+- The test hook pointer is atomic.
+- **Pipes stay refused for every load**, the CLI's included (`rise <(...)`, `/dev/stdin`): the reader cannot tell
+  a harness's load from another, a pipe has no identity to check, and a process-wide switch for the CLI would
+  also reach `rise mcp` in the same binary. Write the scene to a file.
+- The JSON index rebuild after copy-then-set and the `use_count()` copy-on-write test are left as noted.
+
+**Red-proofs.**
+- `LoadAsciiSceneAuto` handing on no read identity (so the load identity falls back to a stat by path): section
+  14's "swap put back after the read ... fails closed", "no session reads the outside content" and "nothing of it
+  is saved inside the root" fail. These had stayed green before because the host loaded through
+  `LoadAsciiSceneViaCst`.
+- The before/after identity comparison removed: "Q2r a file that changed while it was read is refused" fails.
+- The FIFO refusal's red-proof is the previous round's (the old blocking read).
+
+**Gate (follow-ups).** `AgentHarnessEndpointTest` 817 (`--q2` 115), `AgentSaveSceneTest` 162, `AgentMcpAdapterTest`
+7,552, `CliOverridesTest` 77, `SceneVariantTest` 32, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68;
+`tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development
+build.
 
 ### Q4 as built (2026-12-11, pending review)
 

@@ -2907,6 +2907,67 @@ namespace RISE
 			std::unique_ptr<AgentSession> NewScene( const std::string& rel, const std::string& templateName,
 			                                        bool discardUnsaved, AgentNewSceneResult& out );
 
+			//==============================================================
+			// Doc 94 Q2: the WINDOW's scene, opened, created and closed by a
+			// Full-control harness (open_scene, new_scene, close_scene).  The
+			// session checks what it can see (posture, root, the path through
+			// the jail) and hands the request to its host
+			// (AgentHarnessEndpoint), which asks the window's thread and
+			// answers within a bounded wait.  The window never discards
+			// unsaved work for a harness: such a request is refused.  On
+			// success the session is REPLACED by the endpoint (a fresh one on
+			// the new scene, same client session id and label); nothing of
+			// this one -- tickets, plan, revert ring, head -- carries over.
+			//==============================================================
+
+			struct WindowSceneRequest
+			{
+				enum class Kind { Open, New, Close };
+				Kind        kind = Kind::Open;
+				std::string rel;       //!< root-relative path (Open / New)
+				std::string absPath;   //!< the canonical root + "/" + rel (Open / New)
+				std::string label;     //!< the requesting session's label
+				JailRootPin rootPin;   //!< the requesting session's root, by identity
+			};
+			struct WindowSceneOutcome
+			{
+				bool        ok = false;
+				bool        retriable = false;
+				std::string status;    //!< "opening", "creating", "closed" when ok
+				std::string message;
+				std::string path;      //!< the file (Open / New)
+			};
+			typedef std::function<WindowSceneOutcome( const WindowSceneRequest& )> WindowSceneHost;
+			//! Installed by AgentHarnessEndpoint on GuiFull sessions only.
+			void SetWindowSceneHost( WindowSceneHost host ) { mWindowSceneHost = std::move( host ); }
+			bool HasWindowSceneHost() const { return static_cast<bool>( mWindowSceneHost ); }
+			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).
+			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel );
+			//! The same checks without a session (doc 94 Q2 follow-up: a window with no scene open): the
+			//! path through the jail on `rootPin` (unset: refused with `noRootMessage`), then `host`.
+			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const std::string& label,
+			                                                 const JailRootPin& rootPin, WindowSceneRequest::Kind kind,
+			                                                 const std::string& rel, const std::string& noRootMessage );
+			//! Doc 94 Q2: the root a host DECLARES by identity (the directory of the scene the USER opened,
+			//! kept when a harness opens another scene under it), used by ArmOutputPathContainment()
+			//! instead of the declared scene's own directory.  The pin is adopted as is: a root moved or
+			//! replaced since it was taken is refused by every jail Open.  Call before arming.
+			void SetDeclaredProjectRoot( const JailRootPin& pin ) { mDeclaredRootPin = pin; }
+			//! The starter scene written to `rel` under the root `pin` (missing directories made inside
+			//! the jail), nothing loaded: new_scene's file for the window.  False + `error`.
+			static bool WriteStarterSceneFile( const JailRootPin& pin, const std::string& rel,
+			                                   std::string& outAbsPath, std::string& error );
+			//! Why `rel` cannot be opened as the window's scene under the root `pin` ("" = it can): a
+			//! regular, singly linked `.RISEscene` reached without a symbolic link.  `outAbsPath` is set
+			//! when it can, and (review P1-1) the leaf's identity, which the endpoint compares with what the
+			//! window actually loaded.
+			static std::string WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
+			                                        std::string& outAbsPath, std::uint64_t* outDev = nullptr,
+			                                        std::uint64_t* outIno = nullptr );
+			//! Review P1-1: arm with NO project root although the scene has a path (its path stays what
+			//! app_state reports); `why` is what open_scene / new_scene say.  Call before arming.
+			void SetNoProjectRoot( const std::string& why ) { mNoRootReason = why; mDeclaredNoRoot = true; }
+
 			//! (CreateFromStarter, declared after AgentSessionMode, is the
 			//! file-creating primitive NewScene and `rise mcp --new` share.)
 
@@ -9928,6 +9989,10 @@ namespace RISE
 			std::shared_ptr<const OutputPathCommitVeto> mOutputPathVeto;
 			bool                  mHasDeclaredScenePath = false;
 			std::string           mDeclaredScenePath;
+			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
+			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
+			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoProjectRoot
+			bool                  mDeclaredNoRoot = false;
 			//! Doc 92 S10 (fix round P1): set once this session's first in-place
 			//! save CREATED its backup; the exact jail-relative name and inode it
 			//! created (never a pre-existing entry), re-verified before every

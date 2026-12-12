@@ -318,9 +318,10 @@ namespace RISE
 				// What the window's own close prompt asks about: the scene's edits, and the scene editor's text not
 				// yet applied (RenderViewModel.promptToSaveUnsavedWork: sceneEditsDirty || isEditorDirty).
 				{
+					// SceneEditController::UnsavedReasons, the one definition open_scene / new_scene / close_scene
+					// refuse on too (doc 94 Q2).
 					JsonValue reasons = JsonValue::MakeArray();
-					if( st.unsavedChanges ) reasons.push_back( Str( "edits" ) );
-					if( st.editorTextDirty ) reasons.push_back( Str( "editorText" ) );
+					for( const std::string& r : st.unsavedReasons ) reasons.push_back( Str( r ) );
 					scene.set( "unsavedChanges", Bool( reasons.size() > 0 ) );
 					scene.set( "unsavedReasons", reasons );
 					if( !st.editorTextKnown )
@@ -739,6 +740,12 @@ namespace RISE
 				}
 				return true;
 			}
+		}
+
+		bool HandleAgentReadLogWithoutScene( const JsonValue& params, JsonValue& result, int& errorCode,
+		                                     std::string& errorMessage )
+		{
+			return ReadLog( params.find( "since" ), params.find( "limit" ), result, errorCode, errorMessage );
 		}
 
 		bool HandleAgentAppStateVerb( const std::string& m, const JsonValue& params, AgentSession& s,

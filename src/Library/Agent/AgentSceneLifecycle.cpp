@@ -486,14 +486,42 @@ namespace RISE
 		// new_scene
 		//==================================================================
 
+		namespace
+		{
+			//! The starter text (the media path's template, else the compiled-in copy) written to `rel`
+			//! under the root, through the jail; nothing is loaded.  `source` says where the text came from.
+			bool WriteStarter_( const std::string& root, const std::string& rel, const JailRootPin* rootPin,
+			                    std::string& outAbsPath, std::string& source, std::string& error );
+		}
+
 		std::unique_ptr<AgentSession> AgentSession::CreateFromStarter( const std::string& root, const std::string& rel,
 		                                                               AgentAuthority authority, AgentSessionMode mode,
 		                                                               std::string& outAbsPath, std::string& error,
 		                                                               const JailRootPin* rootPin )
 		{
+			std::string source;
+			if( !WriteStarter_( root, rel, rootPin, outAbsPath, source, error ) ) return nullptr;
+			std::unique_ptr<AgentSession> s = LoadFromFile( outAbsPath, authority, mode );
+			if( !s ) error = "created " + outAbsPath + " but it failed to load (template: " + source + ")";
+			return s;
+		}
+
+		bool AgentSession::WriteStarterSceneFile( const JailRootPin& pin, const std::string& rel,
+		                                          std::string& outAbsPath, std::string& error )
+		{
+			std::string source;
+			if( !pin.IsSet() ) { error = "this session has no project root"; return false; }
+			return WriteStarter_( pin.path, rel, &pin, outAbsPath, source, error );
+		}
+
+		namespace
+		{
+		bool WriteStarter_( const std::string& root, const std::string& rel, const JailRootPin* rootPin,
+		                    std::string& outAbsPath, std::string& source, std::string& error )
+		{
 			outAbsPath.clear();
 			std::string text;
-			std::string source = "the compiled-in empty starter";
+			source = "the compiled-in empty starter";
 			if( const char* media = std::getenv( "RISE_MEDIA_PATH" ) ) {
 				if( *media ) {
 					const std::filesystem::path p =
@@ -509,15 +537,105 @@ namespace RISE
 			if( !outputs.empty() ) {
 				error = "the starter template (" + source + ") names an output location (`" + outputs.front().keyword +
 				        "`.`" + outputs.front().param + "`); a new scene must not start with one";
-				return nullptr;
+				return false;
 			}
 			std::unique_ptr<ProjectRootJail> jail = OpenJailForNewScene_( root, rel, error, rootPin );
-			if( !jail ) return nullptr;
-			if( !jail->CreateNewFile( rel, std::vector<std::string>{ kSceneExtension }, text, error ) ) return nullptr;
+			if( !jail ) return false;
+			if( !jail->CreateNewFile( rel, std::vector<std::string>{ kSceneExtension }, text, error ) ) return false;
 			outAbsPath = jail->CanonicalRoot() + "/" + rel;
-			std::unique_ptr<AgentSession> s = LoadFromFile( outAbsPath, authority, mode );
-			if( !s ) error = "created " + outAbsPath + " but it failed to load (template: " + source + ")";
-			return s;
+			return true;
+		}
+		}
+
+		//==================================================================
+		// Doc 94 Q2: the window's scene (open_scene / new_scene / close_scene)
+		//==================================================================
+
+		std::string AgentSession::WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
+		                                               std::string& outAbsPath, std::uint64_t* outDev,
+		                                               std::uint64_t* outIno )
+		{
+			outAbsPath.clear();
+			const std::string why = ProjectRootJail::ValidateRelativePath( rel );
+			if( !why.empty() ) return "`" + rel + "`: " + why + " (give a path relative to the project root)";
+			const std::size_t extLen = std::string( kSceneExtension ).size();
+			if( !EndsWithNoCase_( rel, kSceneExtension ) || rel.size() <= extLen || rel[rel.size() - extLen - 1] == '/' )
+				return "`" + rel + "` is not a .RISEscene file";
+			std::string error;
+			std::unique_ptr<ProjectRootJail> jail = ProjectRootJail::Open( pin, error );
+			if( !jail ) return error;
+			ProjectRootJail::LeafInfo info;
+			if( !jail->LeafStat( rel, info, error ) ) return "`" + rel + "`: " + error;
+			if( info.parentMissing || !info.exists )
+				return "`" + rel + "` does not exist under the project root " + jail->CanonicalRoot();
+			if( !info.regular )
+				return "`" + rel + "` is not a regular file (a symbolic link, a directory or a device is never opened)";
+			if( info.nlink != 1 )
+				return "`" + rel + "` has more than one hard link (it may be shared with a file outside the project root)";
+			if( info.dev != pin.dev ) return "`" + rel + "` is on another volume than the project root";
+			outAbsPath = jail->CanonicalRoot() + "/" + rel;
+			if( outDev ) *outDev = info.dev;
+			if( outIno ) *outIno = info.ino;
+			return std::string();
+		}
+
+		AgentSession::WindowSceneOutcome AgentSession::RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel )
+		{
+			WindowSceneOutcome r;
+			const std::string verb = kind == WindowSceneRequest::Kind::Open ? "open_scene"
+			                       : kind == WindowSceneRequest::Kind::New  ? "new_scene" : "close_scene";
+			if( !mWindowSceneHost || !mController || !IsHarnessLabelled() ) {
+				r.message = verb + " is available only to a harness with Full control of a RISE window";
+				return r;
+			}
+			if( mAuthority != AgentAuthority::Owner ) { r.message = verb + " is not available to a proposing session"; return r; }
+			// The root by identity, as every jail of this session: a root moved or replaced is refused.
+			const bool rooted = mOutputPathArmed && !mOutputPathContext.root.empty() && mRootPin.IsSet();
+			return RequestWindowSceneFor( mWindowSceneHost, mSessionLabel, rooted ? mRootPin : JailRootPin(), kind, rel,
+				!mNoRootReason.empty() ? mNoRootReason :
+				"the window's scene is untitled, so there is no project root to find `" + rel +
+				"` in: ask the user to save it (File > Save As) first" );
+		}
+
+		AgentSession::WindowSceneOutcome AgentSession::RequestWindowSceneFor( const WindowSceneHost& host,
+			const std::string& label, const JailRootPin& rootPin, WindowSceneRequest::Kind kind, const std::string& rel,
+			const std::string& noRootMessage )
+		{
+			WindowSceneOutcome r;
+			const std::string verb = kind == WindowSceneRequest::Kind::Open ? "open_scene"
+			                       : kind == WindowSceneRequest::Kind::New  ? "new_scene" : "close_scene";
+			if( !host || label.empty() ) {
+				r.message = verb + " is available only to a harness with Full control of a RISE window";
+				return r;
+			}
+			WindowSceneRequest q;
+			q.kind  = kind;
+			q.label = label;
+			if( kind != WindowSceneRequest::Kind::Close ) {
+				if( !rootPin.IsSet() ) { r.message = verb + " refused: " + noRootMessage; return r; }
+				q.rootPin = rootPin;
+				q.rel     = rel;
+				if( kind == WindowSceneRequest::Kind::Open ) {
+					const std::string why = WhyNotOpenableScene( rootPin, rel, q.absPath );
+					if( !why.empty() ) { r.message = "open_scene refused: " + why; return r; }
+				} else {
+					// The lexical rules and "must not exist" now; the file is written on the window's thread once
+					// the window has accepted (a refused request leaves nothing behind).
+					std::string error = WhyBadNewScenePath_( rel );
+					std::unique_ptr<ProjectRootJail> jail;
+					if( error.empty() ) jail = ProjectRootJail::Open( rootPin, error );
+					ProjectRootJail::LeafInfo info;
+					if( jail && !jail->LeafStat( rel, info, error ) ) jail.reset();
+					if( jail && info.exists ) {
+						error = "`" + rel + "` already exists under the project root; a new file is never written over an "
+						        "existing one (open it with open_scene, or pick another name)";
+						jail.reset();
+					}
+					if( !jail ) { r.message = "new_scene refused: " + error; return r; }
+					q.absPath = jail->CanonicalRoot() + "/" + rel;
+				}
+			}
+			return host( q );
 		}
 
 		std::unique_ptr<AgentSession> AgentSession::NewScene( const std::string& rel, const std::string& templateName,
@@ -525,8 +643,8 @@ namespace RISE
 		{
 			out = AgentNewSceneResult();
 			if( mController || mHasDeclaredScenePath ) {
-				out.message = "new_scene is available only to a headless session (`rise mcp --scene/--new`); a RISE "
-				              "window's scene is opened and created by the user";
+				out.message = "new_scene is available only to a headless session (`rise mcp --scene/--new`) or to a "
+				              "harness with Full control of a RISE window (doc 94 Q2)";
 				return nullptr;
 			}
 			if( mAuthority != AgentAuthority::Owner ) { out.message = "new_scene is not available to a proposing session"; return nullptr; }

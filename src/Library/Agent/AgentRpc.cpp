@@ -438,6 +438,18 @@ namespace RISE
 				return o;
 			}
 
+			//! Doc 94 Q2: open_scene / new_scene / close_scene in a window -> {ok,status?,path?,retriable,message}.
+			JsonValue WindowSceneJson_( const AgentSession::WindowSceneOutcome& w )
+			{
+				JsonValue o = JsonValue::MakeObject();
+				o.set( "ok", JsonValue::MakeBool( w.ok ) );
+				if( !w.status.empty() ) o.set( "status", JsonValue::MakeString( w.status ) );
+				if( !w.path.empty() )   o.set( "path", JsonValue::MakeString( w.path ) );
+				o.set( "retriable", JsonValue::MakeBool( w.retriable ) );
+				o.set( "message", JsonValue::MakeString( w.message ) );
+				return o;
+			}
+
 			//! Doc 92 S4: parse an OPTIONAL array-of-strings param.  Absent or
 			//! null -> outPresent=false.  Returns false (and `err`) for a
 			//! non-array or a non-string element.
@@ -2478,6 +2490,11 @@ namespace RISE
 							"(relaunch at --agent-autonomy=commit to reach it) -- insert_chunk/insert_chunks/"
 							"propose_patch/propose_patches/remove_chunk/remove_chunks remain available under Propose "
 							"and STAGE proposals as usual" );
+					}
+					if( m == "open_scene" || m == "close_scene" ) {   // doc 94 Q2
+						return MakeProposeAutonomyRefusedError( idValue, m,
+							"refused: this session runs with --agent-autonomy=propose; " + m +
+							" changes the window's scene and is unavailable at this posture (only under Full control)" );
 					}
 					if( m == "save_scene" || m == "new_scene" ) {
 						return MakeProposeAutonomyRefusedError( idValue, m,
@@ -5509,6 +5526,19 @@ namespace RISE
 							discard = dv->asBool( false );
 						}
 					}
+					// Doc 94 Q2: in a RISE window (Full control) the file is created and opened IN THE WINDOW,
+					// and the window's unsaved work is never discarded for a harness.
+					if( s->HasWindowSceneHost() ) {
+						if( discard )
+							return MakeError( idValue, kInvalidParams,
+								"Invalid params: 'discardUnsaved' does not exist in a RISE window: the user's unsaved work is "
+								"never discarded for a harness (call save_scene first, or ask the user)" );
+						if( !templ.empty() && templ != "empty" )
+							return MakeError( idValue, kInvalidParams,
+								"Invalid params: unknown template `" + templ + "`; the only template is \"empty\"" );
+						return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+							AgentSession::WindowSceneRequest::Kind::New, pv->asString() ) ) );
+					}
 					AgentSession::AgentNewSceneResult nr;
 					std::unique_ptr<AgentSession> fresh = s->NewScene( pv->asString(), templ, discard, nr );
 					if( fresh ) {
@@ -5522,6 +5552,31 @@ namespace RISE
 					result.set( "headVersion", HeadVersionJson( nr.headVersion ) );
 					if( !nr.message.empty() ) result.set( "message", JsonValue::MakeString( nr.message ) );
 					return MakeSuccess( idValue, result );
+				}
+
+				//--------------------------------------------------------------
+				// open_scene {path} / close_scene {}
+				//   -> {ok,status,path?,retriable,message}
+				//   Doc 94 Q2: the RISE window's scene, under Full control only
+				//   (AgentSession::RequestWindowScene; the endpoint asks the
+				//   window's thread and waits a bounded time).  open_scene opens
+				//   an existing .RISEscene under the project root as File > Open
+				//   does; close_scene is Clear Scene.  Both are refused while
+				//   the window has unsaved changes.  A refusal is ok=false.
+				//--------------------------------------------------------------
+				if( m == "open_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					const JsonValue* pv = params.find( "path" );
+					if( !pv || !pv->isString() || pv->asString().empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'path' (string, an existing .RISEscene path relative to the project root) is required" );
+					return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+						AgentSession::WindowSceneRequest::Kind::Open, pv->asString() ) ) );
+				}
+				if( m == "close_scene" ) {
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
+						AgentSession::WindowSceneRequest::Kind::Close, std::string() ) ) );
 				}
 
 				//--------------------------------------------------------------
@@ -6932,6 +6987,15 @@ namespace RISE
 				// the user's Cmd-Z does (Owner, a harness session, a window).
 				//--------------------------------------------------------------
 				if( IsAgentAppStateVerb( m ) ) {
+					if( !s && m == "read_log" ) {
+						// Doc 94 Q2: the log drawer is the process's, so an empty window still has one.
+						JsonValue logResult;
+						int logCode = 0;
+						std::string logError;
+						if( !HandleAgentReadLogWithoutScene( params, logResult, logCode, logError ) )
+							return MakeError( idValue, logCode, logError );
+						return MakeSuccess( idValue, logResult );
+					}
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
 					JsonValue appResult;
 					int appCode = 0;

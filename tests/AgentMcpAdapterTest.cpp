@@ -34,6 +34,7 @@
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Agent/Base64.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -185,8 +186,8 @@ static const std::set<std::string> kExpectDestructive = {
 	"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-	"resolve_proposal", "new_scene",
-	"undo", "redo" };   // doc 94 Q3: they rewrite the shared history
+	"resolve_proposal", "new_scene", "close_scene",
+	"undo", "redo" };   // doc 94 Q3: they rewrite the shared history; Q2: close_scene ends what the window shows
 
 //----------------------------------------------------------------------
 // Doc 93 P3: images a harness supplies as files -- set_reference_image,
@@ -1799,6 +1800,99 @@ int main()
 	// class, a byte budget per class, and per-description caps.  InProcess
 	// stays the long, unfiltered 54-tool list.
 	//----------------------------------------------------------------------
+	std::printf( "[Q2 review P1-2] JsonValue::set replaces: no key twice on the wire\n" );
+	{
+		JsonValue o = JsonValue::MakeObject();
+		o.set( "ok", JsonValue::MakeBool( true ) );
+		o.set( "status", JsonValue::MakeString( "opening" ) );
+		o.set( "ok", JsonValue::MakeBool( false ) );
+		o.set( "status", JsonValue::MakeString( "opened" ) );
+		Check( JsonSerialize( o ) == "{\"ok\":false,\"status\":\"opened\"}",
+		       "P1-2 a second set replaces in place (" + JsonSerialize( o ) + ")" );
+		JsonValue parsed; std::string e;
+		// A PARSED repeated key is kept as written, so a validator that must refuse it (HyLIoSResolvedExperiment)
+		// still sees it; lookups and `set` act on the last occurrence.
+		Check( JsonParse( "{\"a\":1,\"b\":2,\"a\":3}", parsed, e ) && parsed.members().size() == 3 &&
+		       parsed.get( "a" ).asNumber() == 3.0,
+		       "P1-2 a parsed repeated key is kept as written, and lookups take the last (" + JsonSerialize( parsed ) + ")" );
+		parsed.set( "a", JsonValue::MakeNumber( 4 ) );
+		Check( parsed.get( "a" ).asNumber() == 4.0 && JsonSerialize( parsed ) == "{\"a\":1,\"b\":2,\"a\":4}",
+		       "P1-2 set on a parsed repeated key replaces the occurrence lookups return (" + JsonSerialize( parsed ) + ")" );
+		JsonValue bigParsed;
+		std::string bigText = "{";
+		for( int i = 0; i < 40; ++i ) bigText += "\"k" + std::to_string( i ) + "\":" + std::to_string( i ) + ",";
+		bigText += "\"k3\":333}";
+		Check( JsonParse( bigText, bigParsed, e ) && bigParsed.members().size() == 41 && bigParsed.get( "k3" ).asNumber() == 333.0 &&
+		       bigParsed.get( "k39" ).asNumber() == 39.0,
+		       "P1-2 a large parsed object with a repeated key: kept as written, last wins" );
+		bigParsed.set( "k3", JsonValue::MakeNumber( 7 ) );
+		bigParsed.set( "fresh", JsonValue::MakeBool( true ) );
+		Check( bigParsed.get( "k3" ).asNumber() == 7.0 && bigParsed.members().size() == 42 && bigParsed.get( "fresh" ).asBool( false ),
+		       "P1-2 ... and set on it replaces the last occurrence and appends a new key once" );
+		// Large objects (indexed): replace, copy-on-write, and no quadratic build.
+		JsonValue big = JsonValue::MakeObject();
+		const int n = 200000;
+		const auto t0 = std::chrono::steady_clock::now();
+		for( int i = 0; i < n; ++i ) big.set( "k" + std::to_string( i ), JsonValue::MakeNumber( i ) );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		std::printf( "    %d keys set one by one: %.1f ms\n", n, ms );
+		Check( ms < 3000.0, "P1-2 building a 200,000-key object key by key stays linear (" + std::to_string( (int)ms ) + " ms)" );
+		JsonValue copy = big;
+		big.set( "k7", JsonValue::MakeString( "seven" ) );
+		big.set( "extra", JsonValue::MakeBool( true ) );
+		Check( big.members().size() == (std::size_t)n + 1 && big.get( "k7" ).asString() == "seven" &&
+		       big.members()[7].first == "k7" && big.get( "k199999" ).asNumber() == 199999.0,
+		       "P1-2 an indexed object replaces in place and appends a new key once" );
+		Check( copy.members().size() == (std::size_t)n && copy.get( "k7" ).asNumber() == 7.0 && !copy.has( "extra" ),
+		       "P1-2 a copy is untouched by the original's later sets (copy-on-write index)" );
+		copy.set( "k8", JsonValue::MakeString( "eight" ) );
+		Check( copy.get( "k8" ).asString() == "eight" && big.get( "k8" ).asNumber() == 8.0, "P1-2 ... and the other way round" );
+	}
+
+	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  true,  false, "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, true,  true,  "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, true,  true,  "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, false, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, false, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, false, false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9050, "tools/list", JsonValue::MakeObject() ) ), 9050 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool open = false, close = false, nw = false, discard = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				open = open || n == "open_scene";
+				close = close || n == "close_scene";
+				if( n == "new_scene" ) { nw = true; discard = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "discardUnsaved" ); }
+				if( ( n == "open_scene" || n == "close_scene" || n == "new_scene" ) && w.cls == McpSessionClass::GuiFull )
+					std::printf( "    GuiFull %-12s %zu bytes\n", n.c_str(), JsonSerialize( tools.at( i ) ).size() );
+				if( n == "open_scene" || n == "close_scene" )
+					Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+					       tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( false ) == ( n == "close_scene" ),
+					       std::string( "Q2 " ) + w.label + " " + n + " is not read-only; only close_scene is destructive (it ends what the window shows)" );
+			}
+			Check( open == w.openClose && close == w.openClose, std::string( "Q2 " ) + w.label +
+			       ( w.openClose ? " lists open_scene and close_scene" : " hides open_scene and close_scene" ) );
+			Check( nw == w.newScene && discard == w.discard, std::string( "Q2 " ) + w.label + " new_scene " +
+			       ( !w.newScene ? "hidden" : w.discard ? "listed with discardUnsaved" : "listed WITHOUT discardUnsaved" ) );
+		}
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "path", JsonValue::MakeString( "n.RISEscene" ) );
+		args.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9060, "new_scene", args ) ), 9060 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "discardUnsaved" ) != std::string::npos,
+		       "Q2 GuiFull new_scene{discardUnsaved} is -32602 (strict arguments: the window never discards)" );
+		JsonValue noPath = ParseResponse( g.HandleLine( ReqToolCall( 9061, "open_scene", JsonValue::MakeObject() ) ), 9061 );
+		Check( noPath.has( "error" ) || noPath.get( "result" ).get( "isError" ).asBool( false ), "Q2 open_scene without a path is refused" );
+	}
+
 	std::printf( "[S3] tools/list diet: advertised <=> routable, byte budgets, caps\n" );
 	{
 		static const char* const kAllTools[] = {
@@ -1816,10 +1910,11 @@ int main()
 			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
 			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
 			"set_reference_image",   // doc 93 P3: Headless/GuiFull only
+			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
 			"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
 			"timeline" };   // doc 94 Q4: GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 66, "S3 literal tool roster has 66 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's five)" );
+		Check( kAllCount == 68, "S3 literal tool roster has 68 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's seven)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1837,9 +1932,12 @@ int main()
 			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
 			// Doc 94 Q1/Q3: +app_state and read_log in every Headless posture and GuiFull; +undo and redo in
 			// GuiFull only (the shared history is the window's).  GuiReview unchanged.
+			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.  Doc 94 owner-goal
+			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
+			// gates stay 68,000.
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
 			// Doc 94 Q4: +timeline in GuiFull only (the window's transport).
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  60, 68000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  63, 80000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };

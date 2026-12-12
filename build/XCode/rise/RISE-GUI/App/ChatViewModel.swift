@@ -474,8 +474,9 @@ final class ChatViewModel: ObservableObject {
     static let fullControlConfirmationText =
         "A local tool you connect (Claude Code, Codex CLI, ...) will edit this window's scene directly, "
         + "without asking first. Every edit appears live, is listed under Harness activity, and is one "
-        + "step on the undo stack (Cmd-Z undoes it). It cannot run shell commands or open other scenes, "
-        + "and any NEW output path it writes into the scene (render outputs, simulation caches) must stay "
+        + "step on the undo stack (Cmd-Z undoes it). It cannot run shell commands. It can open, create and "
+        + "close scenes inside the scene's folder, never while you have unsaved changes; a switch it makes "
+        + "disconnects other connected tools and resets this chat, as your own Open does. Any NEW output path it writes into the scene (render outputs, simulation caches) must stay "
         + "under the scene folder's rendered/ and caches/. Any process running as you that can read RISE's private "
         + "connection file can use this access. A pill in the top bar shows while it is on; Revoke (or "
         + "Off) stops it at once. This setting persists across launches."

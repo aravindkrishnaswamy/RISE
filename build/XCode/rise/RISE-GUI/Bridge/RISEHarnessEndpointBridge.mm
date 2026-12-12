@@ -132,4 +132,42 @@
     if (_endpoint) _endpoint->Stop();
 }
 
+- (void)setSceneRequestHandler:(void (^ _Nullable)(uint64_t requestId))handler {
+    if (!_endpoint) return;
+    if (!handler) {
+        _endpoint->SetSceneRequestHook(RISE::Agent::AgentHarnessEndpoint::SceneRequestHook());
+        return;
+    }
+    void (^copied)(uint64_t) = [handler copy];
+    // The hook runs on the endpoint's serve thread and must not block: post to the main queue.
+    _endpoint->SetSceneRequestHook([copied](std::uint64_t requestId) {
+        dispatch_async(dispatch_get_main_queue(), ^{ copied(requestId); });
+    });
+}
+
+- (BOOL)decideSceneRequest:(uint64_t)requestId
+                   refusal:(NSString *)refusal
+                 retriable:(BOOL)retriable
+                      kind:(RISEHarnessSceneRequestKind *)kind
+                      path:(NSString * _Nullable * _Nonnull)path {
+    if (path) *path = nil;
+    if (!_endpoint) return NO;
+    const char* why = refusal ? [refusal UTF8String] : "";
+    RISE::Agent::AgentHarnessEndpoint::SceneRequestInfo info;
+    if (!_endpoint->DecideSceneRequest(requestId, why ? why : "", retriable ? true : false, info)) return NO;
+    if (kind) {
+        switch (info.kind) {
+            case RISE::Agent::AgentHarnessEndpoint::SceneRequestKind::Open:  *kind = RISEHarnessSceneRequestOpen;  break;
+            case RISE::Agent::AgentHarnessEndpoint::SceneRequestKind::New:   *kind = RISEHarnessSceneRequestNew;   break;
+            case RISE::Agent::AgentHarnessEndpoint::SceneRequestKind::Close: *kind = RISEHarnessSceneRequestClose; break;
+        }
+    }
+    if (path) *path = [NSString stringWithUTF8String:info.path.c_str()];
+    return YES;
+}
+
+- (void)sceneLoadFailed {
+    if (_endpoint) _endpoint->SceneLoadFailed();
+}
+
 @end

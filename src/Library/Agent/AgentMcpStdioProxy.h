@@ -196,6 +196,11 @@ namespace RISE
 			//! every mutating call returns the reset error until a successful
 			//! read_document.
 			bool                                mResetPending;
+			//! Doc 94 Q2: this client's own open_scene / new_scene / close_scene was accepted, so the record's
+			//! next scene and generation are its own doing: the same window (pid, stamp, port, token) is adopted
+			//! WITHOUT re-attaching, and the endpoint kept this session for it.  Anything the endpoint did not
+			//! keep answers 404, which re-attaches with the reset rule as before.
+			bool                                mOwnSceneChange = false;
 			AgentDiscoveryRecord                mTarget;
 			std::string                         mSessionId;
 			std::string                         mProtocolVersion;

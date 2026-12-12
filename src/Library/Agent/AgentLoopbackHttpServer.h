@@ -82,6 +82,11 @@ namespace RISE
 			//! Doc 92 S8: paired with every AcceptDispatch that returned true,
 			//! once the request is finished (response sent or refused).
 			virtual void EndDispatch() {}
+
+			//! Doc 94 Q2: on the serve thread after every accepted dispatch, with NO lock held (the session
+			//! lock is released and EndDispatch has run): the host may wait, bounded, for work the call
+			//! started outside it (the window loading a scene) and return the response to send instead.
+			virtual std::string AfterDispatch( const std::string& response ) { return response; }
 		};
 
 		//! Loopback-only HTTP/1.1 server fronting one borrowed AgentMcpAdapter.
@@ -205,6 +210,14 @@ namespace RISE
 			//! its scene there so no session can be created against the old
 			//! one in between.  Clients then get 404 and re-initialize.
 			void DropAllSessions( const std::function<void()>& whileLocked = std::function<void()>() );
+
+			//! Doc 94 Q2: DropAllSessions, except that the session labelled `keepLabel` keeps its id and
+			//! label: its adapter (and AgentSession) is destroyed with the others, OnSessionClosed included,
+			//! and after `whileLocked` it gets the adapter `rebuild` returns (built on the host's NEW scene),
+			//! so the client that asked for the scene change goes on with the same Mcp-Session-Id.  A null
+			//! `rebuild` result closes it after all.  No such session: exactly DropAllSessions.
+			void DropAllSessionsKeeping( const std::string& keepLabel, const std::function<void()>& whileLocked,
+			                             const std::function<std::unique_ptr<AgentMcpAdapter>()>& rebuild );
 
 			//! Doc 93 P5: close the sessions idle for kSessionIdleExpiryMs, from any thread.  A request
 			//! does the same first; this is for a client that died and sends none (what it started in the

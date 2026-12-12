@@ -1251,6 +1251,12 @@ namespace RISE
 		void ForTest_SetHarnessStoreBytes( std::uint64_t bytes ) { mHarnessStoreBytes.store( bytes ); }
 		//! The label whose live run is attached ("" = none, or the user's).
 		std::string HarnessPlaybackOwner() const;
+		//! Doc 94 Q2: why harness `who` may not replace this scene now ("" = it may), all passing states: a
+		//! render owns the scene; the user plays, scrubs, has or is changing a live run; another harness
+		//! session's live run is attached; an edit transaction, a gizmo drag or a save is in progress.
+		//! `who`'s own live run does not refuse (it ends with the scene).  Unsaved changes are the
+		//! caller's check (HasUnsavedChanges).
+		std::string HarnessSceneSwapRefusal( const std::string& who );
 
 		//! What a window's transport must show that the window did not do itself.
 		struct PlayheadPoll
@@ -2055,6 +2061,12 @@ namespace RISE
 		//! The window's scene editor gained or lost unapplied text: pushed the moment it changes, on the main
 		//! thread, so app_state's unsaved flag never lags the poll.  Leaf lock only.
 		void SetHostEditorTextDirty( bool dirty );
+		//! THE unsaved work the window's own close prompt asks about (RenderViewModel.promptToSaveUnsavedWork):
+		//! "edits" (SceneEditor::HasUnsavedChanges) and "editorText" (the scene editor's unapplied text, as the
+		//! window last pushed it).  One definition for app_state's scene.unsavedReasons (doc 94 Q1) and the
+		//! refusal of open_scene / new_scene / close_scene (Q2).  `editorTextKnown` false: the window has not
+		//! reported its scene editor yet.  Leaf lock only.
+		std::vector<std::string> UnsavedReasons( bool* editorTextKnown = nullptr ) const;
 
 		//! One read of everything the library knows.  `sceneRead` false: the parts guarded by the scene lock
 		//! (head, history, timeline, panes, x-ray) are absent, and `sceneReason` says why -- a render owns
@@ -2062,6 +2074,7 @@ namespace RISE
 		struct HarnessAppStateRead
 		{
 			std::string scenePath;              //!< the load identity ("" = untitled)
+			std::vector<std::string> unsavedReasons;	//!< UnsavedReasons(): "edits", "editorText"
 			bool        unsavedChanges = false;	//!< the scene's own edits (SceneEditor::HasUnsavedChanges)
 			bool        editorTextKnown = false;	//!< the window has reported its scene editor's text
 			bool        editorTextDirty = false;	//!< ... and it holds text not applied to the scene
