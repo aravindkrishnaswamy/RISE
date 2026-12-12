@@ -389,6 +389,9 @@ namespace RISE
 			};
 			static LuminaryExitance AverageLuminaryExitance( const IObject* pLum );
 
+			//! Selection only. Never use a proposal floor as the photon's flux.
+			static Scalar PhotonSourceWeight( const IObject& object, Scalar estimatedPower, Scalar area );
+
 			// Light solo (single-threaded, set before render): restricts direct lighting
 			// and emission to one target while CachedPdfSelectLuminary returns 1.0 for
 			// the soloed luminary (keeping NEE+BSDF MIS unbiased).

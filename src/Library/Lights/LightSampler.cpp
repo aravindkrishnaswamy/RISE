@@ -1265,6 +1265,16 @@ static unsigned PowerGrid( const IObject& object, const IEmitter& emitter )
 	return emitter.ReadsWorldPosition() ? 32 : 64;
 }
 
+Scalar LightSampler::PhotonSourceWeight( const IObject& object, Scalar estimatedPower, Scalar area )
+{
+	// The deterministic power grid can miss every exposed sphere. The
+	// unit fallback keeps the source selectable even in an all-dark grid.
+	if( estimatedPower == 0 && area > 0 && SimulatedPointsGeometry::IsPoints(object.GetGeometry()) ) {
+		return 1;
+	}
+	return estimatedPower;
+}
+
 LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObject* pLum )
 {
 	LuminaryExitance result;
@@ -1293,7 +1303,9 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 	const int kGrid = PowerGrid( *pLum, *pEmitter );
 	RISEPel sum( 0, 0, 0 );
 	RISEPel first( 0, 0, 0 );
-	bool uniform = true;
+	// A constant grid cannot certify constant emission across particles.
+	// Photon flux must use the sampled particle's own temperature.
+	bool uniform = !SimulatedPointsGeometry::IsPoints(pLum->GetGeometry());
 	for( int gy = 0; gy < kGrid; gy++ ) for( int gx = 0; gx < kGrid; gx++ ) {
 		const int k = gy * kGrid + gx;
 		const Scalar z = Scalar( k + 1 ) * Scalar( 0.6180339887498949 );

@@ -109,7 +109,8 @@ namespace RISE
                     // DL-431: weight by the luminary's own surface mean (the emitter's
                     // construction-time average is taken at P = Po = 0).
                     const LightSampler::LuminaryExitance mean = LightSampler::AverageLuminaryExitance(object);
-                    add(object, nullptr, ColorMath::MaxValue(mean.average)*area, mean.uniform);
+                    const Scalar power = ColorMath::MaxValue(mean.average)*area;
+                    add(object, nullptr, LightSampler::PhotonSourceWeight(*object, power, area), mean.uniform);
                 }
                 for (unsigned int attempt = 0; attempt < numPhotons; ++attempt) {
                     ++numshot; // includes rejected alpha, zero power, and zero deposits

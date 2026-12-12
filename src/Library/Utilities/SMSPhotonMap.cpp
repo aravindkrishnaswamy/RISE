@@ -450,7 +450,7 @@ unsigned int SMSPhotonMap::Build(
 			const Scalar area = i->pLum->GetArea() * EmitterSides::FaceCount( twoSided );
 			// DL-431: the luminary's own surface mean, not the emitter's P = Po = 0 estimate.
 			const RISEPel pw = LightSampler::AverageLuminaryExitance( i->pLum ).average * area;
-			totalExitance += ColorMath::MaxValue( pw );
+			totalExitance += LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(pw), area );
 		}
 	}
 	const ILightManager* pLm = scene.GetLights();
@@ -497,7 +497,7 @@ unsigned int SMSPhotonMap::Build(
 		const RISEPel emitterTotal = LightSampler::AverageLuminaryExitance( i->pLum ).average * area;
 
 		const unsigned int target = static_cast<unsigned int>(
-			ColorMath::MaxValue( emitterTotal ) / totalExitance * numPhotons );
+			LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(emitterTotal), area ) / totalExitance * numPhotons );
 		if( target == 0 ) continue;
 
 		for(unsigned int attempt=0;attempt<target;++attempt) {
@@ -537,7 +537,8 @@ unsigned int SMSPhotonMap::Build(
 
 			r.SetDir( pEmitter->getEmmittedPhotonDir( rig, dirRand ) );
 
-			const RISEPel power = pEmitter->radiantExitanceAt(rig)*area;
+			const RISEPel power = SimulatedPointsGeometry::IsPoints(i->pLum->GetGeometry()) ?
+				pEmitter->radiantExitanceAt(rig)*area : emitterTotal;
 
 			// Seed the IOR stack with the chain of dielectric objects
 			// that physically contain the emit point.  Without this, a
