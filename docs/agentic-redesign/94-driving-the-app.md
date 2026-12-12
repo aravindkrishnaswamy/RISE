@@ -441,3 +441,39 @@ checks a non-history edit survives a batch's undo and redo).
 `make all` or any test build. No Swift or Objective-C changed (the panel's calls are unchanged; the steps are made in
 the controller), so no Xcode build.
 
+### Q3 leftovers, re-review fix round
+
+**P1: on a scene with no `film` chunk, a film edit could block undo for good.** The first film edit appends a chunk
+(`ApplyCstFilmEdit`'s insert: "\n" + chunk + "\n" at the end), and its undo removed it only while the items were exactly
+newline, chunk, newline at the tail. A Delete's undo since gives the same bytes back but groups the trivia before the
+chunk differently (the leading newline folded into a comment block), so the film step refused -- with a wrong notice,
+"no longer holds the text" -- and so did every step before it. `Job::ApplyCstSingletonChunkSwap` now finds that tail
+by its bytes and re-parses only the trivia it trims back; a chunk no longer at the tail refuses with its own notice
+(code -2). The swap creates a chunk nowhere else: an environment edit on a scene with no rasterizer chunk is refused
+before it lands.
+
+**P2: an environment step's undo / redo switched the active rasterizer.** The live replay sets the radiance params
+through `SetRasterizerParameter`, which rebuilds and activates that rasterizer; the one active before (the viewport
+switched to BDPT) is made active again, and a map is un-installed only when the active rasterizer binds none of its own.
+
+**P3.** A film step's undo / redo refreshes the cached full-res camera size (`GetCameraDimensions`), as the forward edit
+does. Remove Environment, forward and in the undo replay, gives a procedural sky (`hosek_wilkie_skylight`) its map back
+rather than leaving the live scene with none -- what a fresh load of the unbound text installs (Job holds the sky's
+map). `CstDeriveGoldenTest`: the five fire scenes in `scenes/Tests/Simulation/` had no golden rows; regenerated with the
+documented `--generate`, the diff adds exactly those five rows (its own commit).
+
+**Tests (`EntityTemplatesTest`).** T2o: film width on a film-less scene with a comment block at the end, then Delete,
+Undo, Undo -- exact, and the camera size follows; redo and the whole sequence exact. T2p: BDPT stays active across an
+intensity step's undo and redo; with the Hosek-Wilkie sky template, Remove Environment keeps the sky's map live as a
+fresh load of the text has it, and through undo / redo. T2f: the probe also runs a film-less fixture and adds light
+templates (the sky among them): **876 steps checked, 876 exact** (354 of them environment, film or light-template steps).
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The film tail matched by item layout (the old rule) | T2f [film-less]: 19 of 20 seeds; T2o: 5 checks |
+| No active-rasterizer restore in the replay | T2p: both "leaves BDPT active" checks |
+| No camera-size refresh after undo / redo | T2o "the cached camera size follows the undo" (32 vs film 960) |
+| Remove Environment clears to no map (the old rule) | T2p: "keeps the sky's map live", "and so do its undo and redo" |
+
