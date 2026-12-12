@@ -3359,6 +3359,16 @@ struct Q2Host
 	}
 };
 
+//! Doc 94 Q2 re-review P1: run once, between the window's read of a scene file and its load-identity record
+//! (Job::ForTest_SetAfterSceneReadHook).
+static std::function<void()> g_afterSceneRead;
+static void AfterSceneReadTrampoline( const char* )
+{
+	std::function<void()> f;
+	f.swap( g_afterSceneRead );
+	if( f ) f();
+}
+
 static void TestQ2WindowScene( const std::string& root )
 {
 	std::printf( "=== 14. doc 94 Q2 open / new / close the window's scene ===\n" );
@@ -3803,6 +3813,90 @@ static void TestQ2WindowScene( const std::string& root )
 			Check( ToolJson( na.body ).get( "status" ).asString() == "opened" && host.WaitDone( (int)accepted1 + 1 ) &&
 			       post( x, 101, "read_document", "{}" ).body.find( "q2_marker_a" ) != std::string::npos,
 			       std::string( "Q2 P1-1 (" ) + tag + ") the session opens a checked scene again under the unchanged root" );
+		}
+
+		// Re-review P1: the folder put back after the window read the outside file and BEFORE it recorded what it
+		// read.  A second stat by path would then name the checked file; the identity now comes from the descriptor
+		// the bytes were read through.  Deterministic: the swap-back runs in Job's after-read hook.
+		{
+			Job::ForTest_SetAfterSceneReadHook( &AfterSceneReadTrampoline );
+			g_afterSceneRead = [&]() { swapOut(); };
+			host.loadDelayMs = 300;
+			const std::size_t accepted0 = host.accepted.load();
+			HttpResp w;
+			std::thread client( [&]() { w = post( x, 102, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+			for( int i = 0; i < 400 && host.accepted.load() <= (int)accepted0; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			swapIn();   // after the jail's check, before the window reads
+			client.join();
+			host.loadDelayMs = 0;
+			Job::ForTest_SetAfterSceneReadHook( nullptr );
+			g_afterSceneRead = nullptr;
+			Check( host.WaitDone( (int)accepted0 + 1 ) && host.scene &&
+			       DocText( host.scene->job ).find( "q2_swapped_outside" ) != std::string::npos &&
+			       std::filesystem::is_directory( root + "/sub" ) && !std::filesystem::is_symlink( root + "/sub" ),
+			       "Q2 re-review P1 (premise, swap put back after the read) the window read the outside file, and the folder is back" );
+			Check( !ToolJson( w.body ).get( "ok" ).asBool( true ) && ToolJson( w.body ).get( "status" ).asString() == "load_failed",
+			       "Q2 re-review P1 MONEY (swap put back after the read): the load identity is the file READ, so the arrival "
+			       "check fails closed: " + ToolText( w.body ).substr( 0, 200 ) );
+			HttpResp rd = post( x, 103, "read_document", "{}" );
+			Check( IsToolError( rd.body ) && rd.body.find( "q2_swapped_outside" ) == std::string::npos,
+			       "Q2 re-review P1 MONEY (swap put back after the read): no session reads the outside content" );
+			HttpResp cp = post( x, 104, "save_scene", "{\"copyTo\":\"q2_swapback_copy.RISEscene\"}" );
+			Check( !IsToolOk( cp.body ) && !std::filesystem::exists( root + "/q2_swapback_copy.RISEscene" ),
+			       "Q2 re-review P1 MONEY (swap put back after the read): nothing of it is saved inside the root" );
+			swapOut();
+			const std::size_t accepted1 = host.accepted.load();
+			HttpResp na = post( x, 105, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+			Check( ToolJson( na.body ).get( "status" ).asString() == "opened" && host.WaitDone( (int)accepted1 + 1 ),
+			       "Q2 re-review P1 (swap put back after the read) a checked scene opens again" );
+		}
+
+		// Re-review P1, the reviewer's FIFO variant: the swapped-in leaf is a FIFO.  A reader by path would block on
+		// it until the attacker had written the outside scene and put the folder back; the load now opens without
+		// blocking, sees a FIFO through the descriptor and refuses to read it.  (A writer thread plays the attacker:
+		// it writes the outside scene once a reader is there, puts the folder back, then closes.)
+		{
+			const std::string fifoDir = MakeDir( "q2_fifo_outside" );
+			( void )mkfifo( ( fifoDir + "/b.RISEscene" ).c_str(), 0600 );
+			const auto fifoIn = [&]() {
+				( void )std::rename( ( root + "/sub" ).c_str(), ( root + "/sub_real" ).c_str() );
+				( void )symlink( fifoDir.c_str(), ( root + "/sub" ).c_str() );
+			};
+			std::signal( SIGPIPE, SIG_IGN );
+			host.loadDelayMs = 300;
+			const std::size_t accepted0 = host.accepted.load();
+			HttpResp w;
+			std::thread client( [&]() { w = post( x, 106, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+			for( int i = 0; i < 400 && host.accepted.load() <= (int)accepted0; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			fifoIn();
+			std::thread attacker( [&]() {
+				const std::string outsideText = SceneText( "q2_fifo_outside_marker" );
+				for( int i = 0; i < 1500; ++i ) {
+					const int fd = ::open( ( fifoDir + "/b.RISEscene" ).c_str(), O_WRONLY | O_NONBLOCK );
+					if( fd < 0 ) { std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); continue; }
+					( void )!::write( fd, outsideText.data(), outsideText.size() );
+					swapOut();
+					::close( fd );
+					return;
+				}
+				swapOut();   // no reader ever came: just put the folder back
+			} );
+			client.join();
+			attacker.join();
+			host.loadDelayMs = 0;
+			Check( host.WaitDone( (int)accepted0 + 1 ) &&
+			       !ToolJson( w.body ).get( "ok" ).asBool( true ) && ToolJson( w.body ).get( "status" ).asString() == "load_failed",
+			       "Q2 re-review P1 MONEY (FIFO leaf): the window refuses to read a FIFO, so nothing loads: " + ToolText( w.body ).substr( 0, 200 ) );
+			HttpResp rd = post( x, 107, "read_document", "{}" );
+			Check( !( IsToolOk( rd.body ) && rd.body.find( "q2_fifo_outside_marker" ) != std::string::npos ),
+			       "Q2 re-review P1 MONEY (FIFO leaf): no session reads what the FIFO carried" );
+			swapOut();
+			const std::size_t accepted1 = host.accepted.load();
+			HttpResp na = post( x, 108, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+			Check( ToolJson( na.body ).get( "status" ).asString() == "opened" && host.WaitDone( (int)accepted1 + 1 ),
+			       "Q2 re-review P1 (FIFO leaf) a checked scene opens again" );
+			std::error_code fec;
+			std::filesystem::remove_all( fifoDir, fec );
 		}
 		std::error_code sec;
 		std::filesystem::remove_all( outsideDir, sec );

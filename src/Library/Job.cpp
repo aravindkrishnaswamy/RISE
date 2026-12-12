@@ -46,6 +46,10 @@
 #include <fstream>
 #include <sstream>
 #include <sys/stat.h>   // P5 Slice 4: capture the loaded file's mtime/size for the CST-save external-mod guard
+#if !defined(_WIN32)
+#include <fcntl.h>      // doc 94 Q2 re-review P1: ReadSceneFileOnce_ (one open, fstat, read)
+#include <unistd.h>
+#endif
 #include "RISE_API.h"
 #include "Rendering/Film.h"		// kDefaultFilm* / kMaxFilm* constants
 #include "Utilities/FiniteMath.h"
@@ -17662,6 +17666,62 @@ bool Job::ClearAll(
 // Double-parse note: the native-v7 classify here re-parses, and LoadAsciiSceneViaCst re-parses again on the
 // native branch.  That's a single extra ParseToCst on a one-time load -- acceptable; keeping the classify in
 // Job (where Cst is already included + the Document is retained) is cleaner than duplicating it per front-end.
+namespace
+{
+	void (*sAfterSceneReadHook)( const char* ) = nullptr;
+}
+
+void Job::ForTest_SetAfterSceneReadHook( void (*hook)( const char* path ) )
+{
+	sAfterSceneReadHook = hook;
+}
+
+namespace
+{
+	//! Doc 94 Q2 re-review P1: read a scene file ONCE and say which file was read.  POSIX: one open (O_NONBLOCK,
+	//! so a FIFO can never hold the load), fstat of THAT descriptor (only a regular file is read: a FIFO, device,
+	//! socket or directory is refused), the bytes through it, and its identity from that same descriptor after
+	//! the read.  So the load identity names the bytes the scene was derived from, whatever the path names
+	//! before or after.  Windows (unmaintained): by path, as before.
+	bool ReadSceneFileOnce_( const char* filename, std::string& text, RISE::FileIdentity& ident, std::string& error )
+	{
+		text.clear();
+		ident = RISE::FileIdentity();
+#if !defined(_WIN32)
+		const int fd = ::open( filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC );
+		if( fd < 0 ) { error = std::string( "cannot open scene file '" ) + filename + "'"; return false; }
+		struct ::stat st = {};
+		if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) ) {
+			::close( fd );
+			error = std::string( "'" ) + filename + "' is not a regular file (a FIFO, device, socket or directory is never read as a scene)";
+			return false;
+		}
+		const int flags = ::fcntl( fd, F_GETFL );
+		if( flags >= 0 ) ( void )::fcntl( fd, F_SETFL, flags & ~O_NONBLOCK );
+		char buf[65536];
+		for( ;; ) {
+			const ssize_t n = ::read( fd, buf, sizeof( buf ) );
+			if( n < 0 && errno == EINTR ) continue;
+			if( n < 0 ) { ::close( fd ); error = std::string( "cannot read scene file '" ) + filename + "'"; text.clear(); return false; }
+			if( n == 0 ) break;
+			text.append( buf, static_cast<std::size_t>( n ) );
+		}
+		if( sAfterSceneReadHook ) sAfterSceneReadHook( filename );
+		ident = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
+		::close( fd );
+		return true;
+#else
+		std::ifstream in( filename, std::ios::binary );
+		if( !in ) { error = std::string( "cannot open scene file '" ) + filename + "'"; return false; }
+		std::stringstream ss;
+		ss << in.rdbuf();
+		text = ss.str();
+		if( sAfterSceneReadHook ) sAfterSceneReadHook( filename );
+		return true;   // identity: RefreshCstLoadFileIdentity by path (ident not captured)
+#endif
+	}
+}
+
 bool Job::LoadAsciiSceneAuto(
 	const char* filename							///< [in] Name of the file containing the scene
 	)
@@ -17673,24 +17733,27 @@ bool Job::LoadAsciiSceneAuto(
 	// Classify the file: only a NATIVE-v7 document is accepted by the CST-only loader.  Read the bytes, parse to
 	// a CST, and ask IsNativeV7Document.  An unreadable/empty file is NOT native-v7 and falls into the hard-fail
 	// branch below with the same actionable diagnostic.
+	// Doc 94 Q2 re-review P1: the file is read ONCE (ReadSceneFileOnce_), and the bytes classified here are the
+	// bytes loaded, with the identity of the file they came from -- never a second read by path.
 	bool bNativeV7 = false;
+	std::string text;
+	RISE::FileIdentity readIdentity;
 	{
-		std::ifstream in( filename, std::ios::binary );
-		if( in ) {
-			std::stringstream ss;
-			ss << in.rdbuf();
-			const std::string text = ss.str();
-			if( !text.empty() ) {
-				RISE::Cst::Document classifyDoc = RISE::Cst::ParseToCst( text );
-				bNativeV7 = RISE::Cst::IsNativeV7Document( classifyDoc );
-			}
+		std::string readError;
+		if( !ReadSceneFileOnce_( filename, text, readIdentity, readError ) ) {
+			GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneAuto:: %s", readError.c_str() );
+			return false;
+		}
+		if( !text.empty() ) {
+			RISE::Cst::Document classifyDoc = RISE::Cst::ParseToCst( text );
+			bNativeV7 = RISE::Cst::IsNativeV7Document( classifyDoc );
 		}
 	}
 
 	// eLog_Event (not Info) so the resolved load path is visible on the console + in the log.
 	if( bNativeV7 ) {
 		GlobalLog()->PrintEx( eLog_Event, "Job::LoadAsciiSceneAuto:: '%s' is native v7-form -- loading via the canonical CST path (retains the CST Document for edit/save/variant)", filename );
-		return LoadAsciiSceneViaCst( filename );   // a derive error here is a REAL failure -- NO legacy fallback
+		return LoadAsciiSceneViaCstFromText_( filename, text, readIdentity );   // a derive error here is a REAL failure -- NO legacy fallback
 	}
 
 	// Hard fail: the legacy streaming loader has been retired (Slice 6c) -- there is NO fallback.  Name the file
@@ -17722,6 +17785,11 @@ void Job::RefreshCstLoadFileIdentity( const char* path )
 	// detection a silent no-op.
 	const RISE::FileIdentity ident = RISE::CaptureFileIdentity( path );
 	if( !ident.captured ) return;
+	ApplyCstLoadFileIdentity_( ident, path );
+}
+
+void Job::ApplyCstLoadFileIdentity_( const RISE::FileIdentity& ident, const char* path )
+{
 	const bool moved = !mCstLoadFileIdentity.captured || mCstLoadFileIdentity.filePath != ident.filePath;
 	mCstLoadFileIdentity = ident;                                   // survives ClearAll; the CST-save guard reads it via GetCstLoadFileIdentity
 	// Doc 92 S9 (S7 security check P3): a Save-As (or any other identity move) re-anchors the simulation
@@ -17765,18 +17833,28 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 		return false;
 	}
 
-	// Read the scene file as-given (same as the legacy loader's top-level open; inner media resolves via the
-	// ambient GlobalMediaPathLocator during DeriveToJob).  Input must be NATIVE v7-form -- the v6 corpus is
-	// converted OFFLINE (migrator, plan Slice 2); the runtime does NOT Migrate.
-	std::ifstream in( filename, std::ios::binary );
-	if( !in ) {
-		GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: cannot open scene file '%s'", filename );
+	// Read the scene file as-given, ONCE (inner media resolves via the ambient GlobalMediaPathLocator during
+	// DeriveToJob).  Input must be NATIVE v7-form -- the v6 corpus is converted OFFLINE (migrator, plan Slice 2);
+	// the runtime does NOT Migrate.
+	std::string text;
+	RISE::FileIdentity readIdentity;
+	{
+		std::string readError;
+		if( !ReadSceneFileOnce_( filename, text, readIdentity, readError ) ) {
+			GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: %s", readError.c_str() );
+			return false;
+		}
+	}
+	return LoadAsciiSceneViaCstFromText_( filename, text, readIdentity );
+}
+
+bool Job::LoadAsciiSceneViaCstFromText_( const char* filename, const std::string& text, const RISE::FileIdentity& readIdentity )
+{
+	if( text.empty() ) {
 		return false;
 	}
-	std::stringstream ss;
-	ss << in.rdbuf();
-	const std::string text = ss.str();
-	if( text.empty() ) {
+	if( pCstDocument ) {
+		GlobalLog()->PrintEx( eLog_Error, "Job::LoadAsciiSceneViaCst:: this Job already loaded a scene; re-load is not supported (use a fresh Job)" );
 		return false;
 	}
 
@@ -17825,7 +17903,11 @@ bool Job::LoadAsciiSceneViaCst( const char* filename )
 	// path can REFUSE an in-place save that would clobber EXTERNAL edits made to the file after load.  The save
 	// REFRESHES this after a successful write (RefreshCstLoadFileIdentity again), so a second save isn't falsely
 	// refused and a Save-As re-anchors to the new path.
-	RefreshCstLoadFileIdentity( filename );
+	// Doc 94 Q2 re-review P1: it is the identity of the file the bytes were READ from (fstat of the descriptor,
+	// ReadSceneFileOnce_), never a second stat by path after the derive, which a folder swapped and put back in
+	// between could point at another file.
+	if( readIdentity.captured ) ApplyCstLoadFileIdentity_( readIdentity, filename );
+	else RefreshCstLoadFileIdentity( filename );
 
 	PushJobFrameStoreToRasterizers();   // L6b parity with LoadAsciiScene
 	return true;

@@ -3716,6 +3716,14 @@ namespace RISE
 			const char* filename
 			);
 
+	private:
+		//! Doc 94 Q2 re-review P1: the CST load of bytes ALREADY read once (ReadSceneFileOnce_), with the identity
+		//! of the file they were read from.  Both public loaders read exactly once and come here.
+		bool LoadAsciiSceneViaCstFromText_( const char* filename, const std::string& text, const RISE::FileIdentity& readIdentity );
+		//! Record a load identity (RefreshCstLoadFileIdentity's body after its capture).
+		void ApplyCstLoadFileIdentity_( const RISE::FileIdentity& ident, const char* path );
+	public:
+
 		//! P5: re-derive the retained CST Document with a forced active scene_variant ("none"/"" = base).
 		bool RederiveCstWithVariant(
 			const char* variantName
@@ -3759,6 +3767,10 @@ namespace RISE
 		//! P5 Slice 4: (re)capture the CST-loaded file's identity (path/mtime/size) into the span index + a
 		//! ClearAll-surviving member.  Called at load and after a successful CST save (re-baseline / Save-As re-anchor).
 		void RefreshCstLoadFileIdentity( const char* path );
+
+		//! Doc 94 Q2 re-review P1 test seam: run right after a scene file's bytes were read and before the
+		//! load identity is recorded (null = nothing).  A test swaps a folder back there.
+		static void ForTest_SetAfterSceneReadHook( void (*hook)( const char* path ) );
 
 		//! P5 Slice 3 expansion (camera drag): commit a camera's NET pose (rest location/lookat/up/orientation/
 		//! target_orientation) to the retained CST as the authored chunk params.  Same 0/1/2/3 contract.
