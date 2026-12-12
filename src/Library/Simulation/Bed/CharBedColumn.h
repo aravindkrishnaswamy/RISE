@@ -26,6 +26,8 @@ struct CellState {
  double charMassKGPerM2=1, waterMassKGPerM2=0, fuelMassKGPerM2=0, temperatureK=300;
  // Gas cooling deferred by the floor. This energy enters the thermal
  // enthalpy only when a subsequent tentative step can actually extract it.
+ // It is cleared once the bed reaches the gas temperature: the deferred
+ // gas-to-bed transfer is then moot and must not heat the bed later.
  double pendingCoolingJPerM2=0;
 };
 struct CellForcing {
@@ -53,6 +55,7 @@ struct StepResult {
  double floorHeatingWPerM3=0, waterVaporEnthalpyWPerM3=0, fuelVaporEnthalpyWPerM3=0;
  double radiationNetWPerM2=0, pyrolysisReactionWPerM2=0;
  double unextractedCoolingJPerM2=0; // new deferral in this step only
+ double clearedCoolingJPerM2=0;     // deferral dropped because the bed reached the gas temperature
 };
 double Enthalpy(const Materials&, const CellState&);
 // Frozen input snapshot -> tentative output; no caller mutation on refusal.

@@ -312,9 +312,10 @@ void CoolingBank()
     forcing.gasHeadroomAboveFloorJPerM3 = 0;
     StepResult reversed;
     Check(Advance(m,frozen,forcing,options,.5,reversed) &&
-          reversed.state.pendingCoolingJPerM2 == frozen.pendingCoolingJPerM2 &&
+          reversed.state.pendingCoolingJPerM2 == 0 &&
+          reversed.clearedCoolingJPerM2 == frozen.pendingCoolingJPerM2 &&
           reversed.floorHeatingWPerM3 > 0,
-          "deferred cooling cannot reverse heat flow from hot bed to cold gas");
+          "deferred cooling cannot reverse heat flow, and a bed above the gas clears its stale balance");
     Conservation(reversed,forcing,.5);
 
     forcing.gasTemperatureK = 600;
@@ -323,6 +324,9 @@ void CoolingBank()
     Check(Advance(m,frozen,forcing,options,1,paid) && paid.state.pendingCoolingJPerM2 == 0 &&
           Near(-paid.floorHeatingWPerM3*.25,100*(600-paid.state.temperatureK)+left),
           "spare headroom returns the full balance once");
+    Check(paid.clearedCoolingJPerM2 == 0 && partial.clearedCoolingJPerM2 == 0 &&
+          first.clearedCoolingJPerM2 == 0,
+          "a bed still below the gas temperature keeps its balance");
     Conservation(paid,forcing,1);
     Check(Near(ReferenceBedH(paid.state)-ReferenceBedH(bed),
                6100-paid.floorHeatingWPerM3*.25),

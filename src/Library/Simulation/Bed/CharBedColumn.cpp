@@ -183,9 +183,15 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  result.unextractedCoolingJPerM2 = std::max(0.0,-coolingLimit-requestedWall)*dt;
  result.state.pendingCoolingJPerM2 = (s.pendingCoolingJPerM2-repayment(requestedWall))
                                     + result.unextractedCoolingJPerM2;
+ // A bed at or above the gas temperature owes the gas nothing: forget the
+ // deferral rather than let a stale balance heat the bed in a later step.
+ if (requestedWall >= 0) {
+    result.clearedCoolingJPerM2 = result.state.pendingCoolingJPerM2;
+    result.state.pendingCoolingJPerM2 = 0;
+ }
  if (!std::isfinite(result.state.pendingCoolingJPerM2))
     return Fail(error,"pending bed cooling overflows");
- for(double v:{result.initialEnthalpyJPerM2,result.finalEnthalpyJPerM2,waterRate,fuelRate,result.waterVaporSourceKGPerM3S,result.fuelVaporSourceKGPerM3S,result.floorHeatingWPerM3,result.waterVaporEnthalpyWPerM3,result.fuelVaporEnthalpyWPerM3,result.radiationNetWPerM2,result.pyrolysisReactionWPerM2,result.unextractedCoolingJPerM2})
+ for(double v:{result.initialEnthalpyJPerM2,result.finalEnthalpyJPerM2,waterRate,fuelRate,result.waterVaporSourceKGPerM3S,result.fuelVaporSourceKGPerM3S,result.floorHeatingWPerM3,result.waterVaporEnthalpyWPerM3,result.fuelVaporEnthalpyWPerM3,result.radiationNetWPerM2,result.pyrolysisReactionWPerM2,result.unextractedCoolingJPerM2,result.clearedCoolingJPerM2})
   if(!std::isfinite(v))return Fail(error,"bed source result overflows");
  output=std::move(result);return true;
 }
