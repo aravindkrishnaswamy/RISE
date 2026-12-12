@@ -28,7 +28,7 @@
 #include "IEnumCallback.h"      // for EnumerateMediumNames callback
 #include "ProceduralDescriptors.h" // sweep / path-instances parameter blocks
 #include "SimulationPlaybackOptions.h"
-#include "../Managers/GenericManager.h"
+#include "FinalizeDiagnostic.h"
 #include "SimulationDescriptor.h"   // Simulation M4: AddSimulation
 #include <string>
 #include <utility>   // std::pair -- ApplyCstParamEdits' (param, value) batch
@@ -5128,16 +5128,9 @@ namespace RISE
 		//! NB: appended at the IJob tail (append-only ABI convention).
 		virtual bool RemoveScalarPainter( const char* /*name*/ ) { return false; }
 
-		// PROPOSED Phase 1 ABI: see the run decision log.
-		virtual bool AddSimulatedPointsGeometryV2(const char*, const char*, const SimulatedPointsGeometryV2Options&)
-		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryV2: not available yet"); return false; }
-		// PROPOSED Phase 1 ABI: see the run decision log.
-		virtual bool AddSimulatedPointsGeometryFromSimulationV2(const char*, const char*, const SimulatedPointsGeometryV2Options&)
-		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedPointsGeometryFromSimulationV2: not available yet"); return false; }
-		// PROPOSED Phase 1 ABI: see the run decision log.
+		// Phase 1 grid playback. Existing implementation defaults report unavailable.
 		virtual bool AddSimulatedGridScalarPainter(const char*, const char*, const SimulatedGridScalarPainterOptions&)
 		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainter: not available yet"); return false; }
-		// PROPOSED Phase 1 ABI: see the run decision log.
 		virtual bool AddSimulatedGridScalarPainterFromSimulation(const char*, const char*, const SimulatedGridScalarPainterOptions&)
 		{ RISE::SetFinalizeDiagIfEmpty("AddSimulatedGridScalarPainterFromSimulation: not available yet"); return false; }
 

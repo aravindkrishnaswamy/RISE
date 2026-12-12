@@ -10,6 +10,7 @@
 #include "../src/Library/Painters/SimulatedGridScalarPainter.h"
 #include "../src/Library/Intersection/RayIntersectionGeometric.h"
 #include <cstring>
+#include <cstddef>
 #include <algorithm>
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Simulation/Fire/FireRunFrames.h"
@@ -227,6 +228,11 @@ int main() {
   authored.output="grid";authored.channel="density";
   const auto cache=std::filesystem::absolute("tests/data/simulation_golden_cache").string();
   check(job->AddSimulatedGridScalarPainter("density",cache.c_str(),authored),"job adds grid painter");
+  static_assert(offsetof(SimulatedGridScalarPainterOptions,version)==0,"version must lead the options");
+  auto unknown=authored;
+  unknown.version=2;
+  check(authored.version==1 && !job->AddSimulatedGridScalarPainter("unknown",cache.c_str(),unknown)
+        && !job->GetScalarPainters()->GetItem("unknown"),"unknown grid options version refused before registration");
   SimulatedGridScalarPainterOptions inferred;inferred.output=nullptr;inferred.channel="density";
   check(job->AddSimulatedGridScalarPainter("inferred-grid",cache.c_str(),inferred),"grid cache binding infers its sole grid output");
   job->RemoveScalarPainter("inferred-grid");

@@ -1917,6 +1917,9 @@
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h">
       <Filter>Simulation\Fire</Filter>
     </ClInclude>
+    <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h">
+      <Filter>Interfaces</Filter>
+    </ClInclude>
     <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h">
       <Filter>Interfaces</Filter>
     </ClInclude>

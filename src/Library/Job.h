@@ -2489,8 +2489,6 @@ namespace RISE
 		bool RefreshDynamicFireMedia(std::string& error, std::function<void()>* rollback = nullptr);
 		bool HasTimeVaryingAssets();
 		bool RefreshPointsSources(bool& changed, std::string& error);
-		bool AddSimulatedPointsGeometryV2(const char* name, const char* cache, const SimulatedPointsGeometryV2Options& options);
-		bool AddSimulatedPointsGeometryFromSimulationV2(const char* name, const char* source, const SimulatedPointsGeometryV2Options& options);
 
 		//! Adds a unit-transmission medium boundary distinct from "none".
 		//! Appended beside IJob's corresponding ABI-tail extension.

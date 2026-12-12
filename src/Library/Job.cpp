@@ -12210,17 +12210,6 @@ bool Job::AddSimulatedPointsGeometry(
 	return added;
 }
 
-bool Job::AddSimulatedPointsGeometryV2(const char* name,const char* cache,const SimulatedPointsGeometryV2Options& o)
-{
- if(o.allowAreaLight){SetFinalizeDiagIfEmpty("simulated points area emission requires Phase 2");return false;}
- return AddSimulatedPointsGeometry(name,cache,nullptr,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute);
-}
-bool Job::AddSimulatedPointsGeometryFromSimulationV2(const char* name,const char* source,const SimulatedPointsGeometryV2Options& o)
-{
- if(o.allowAreaLight){SetFinalizeDiagIfEmpty("simulated points area emission requires Phase 2");return false;}
- return AddSimulatedPointsGeometry(name,nullptr,source,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute);
-}
-
 bool Job::AddSimulatedGridScalarPainter(const char* name,const char* cache,const SimulatedGridScalarPainterOptions& options)
 {
  return AddSimulatedGridScalarPainterImpl(name,cache,nullptr,options);
@@ -12237,6 +12226,7 @@ bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,c
   GlobalLog()->PrintEx(eLog_Error,"simulated_grid_scalar_painter: %s",error.c_str());return false;
  };
  if(PreparedMutationLocked())return fail("mutation_frozen");
+ if(supplied.version!=1)return fail("unsupported grid painter options version");
  if(!name||!name[0])return fail("name is required");
  const bool hasSource=source&&source[0],hasCache=cache&&cache[0];
  if(hasSource==hasCache)return fail("give exactly one cache or simulation source");

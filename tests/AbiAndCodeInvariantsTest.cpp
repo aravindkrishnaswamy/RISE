@@ -1266,6 +1266,8 @@ int main()
 		const fs::path repoRoot = testsDir.parent_path();
 		const fs::path header = repoRoot / "src" / "Library" / "Interfaces" / "IJob.h";
 		const fs::path manifestPath = testsDir / "IJobVtableManifest.txt";
+		Check( StripCommentsPreservingLayout( SlurpFile( header ) ).find( "GenericManager.h" ) == std::string::npos,
+		       "public IJob header is independent of manager implementation" );
 
 		const std::vector<IJobVirtualDecl> extracted =
 			ExtractVirtualDecls( StripCommentsPreservingLayout( SlurpFile( header ) ) );

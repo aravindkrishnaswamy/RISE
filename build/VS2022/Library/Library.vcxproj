@@ -1464,6 +1464,7 @@
     <ClInclude Include="..\..\..\src\Library\Utilities\FireRunConfig.h" />
     <ClInclude Include="..\..\..\src\Library\Utilities\FireSequence.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\Fire\FireCondensableStream.h" />
+    <ClInclude Include="..\..\..\src\Library\Interfaces\FinalizeDiagnostic.h" />
     <ClInclude Include="..\..\..\src\Library\Interfaces\SimulationPlaybackOptions.h" />
     <ClInclude Include="..\..\..\src\Library\Painters\SimulatedGridScalarPainter.h" />
     <ClInclude Include="..\..\..\src\Library\Simulation\SimulatedGridSource.h" />
