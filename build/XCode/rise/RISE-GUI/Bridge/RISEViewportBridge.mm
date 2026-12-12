@@ -3688,7 +3688,8 @@ static NSArray<NSString *> *RISESplitJoinedNames(const char *buf) {
 }
 
 - (BOOL)harnessDrivesPlayback {
-    return _controller && _controller->HarnessDrivesPlayback() ? YES : NO;
+    // Doc 94 Q4: a harness's timeline playback too (its clock brings its own range, as a live run does).
+    return _controller && ( _controller->HarnessDrivesPlayback() || _controller->HarnessPlaysTimeline() ) ? YES : NO;
 }
 
 - (nullable NSArray<RISETimeVaryingAssetInfo *> *)timeVaryingAssets {
