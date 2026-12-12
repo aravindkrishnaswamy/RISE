@@ -4075,6 +4075,13 @@ void MultichannelHeterogeneousMedium::FetchCarbonTemperatureCondensed(
 	Scalar& condensed
 	) const
 {
+	// A missing fire cache has no samples. Keep this guard before both
+	// access paths so thermal emission can share the bound Planck kernel
+	// without a second branch in the wavelength calculation.
+	if( !m_bound ) {
+		carbon = temperature = condensed = 0.0;
+		return;
+	}
 	if( m_flatCurrent ) {
 		FetchFlat( worldPt, carbon, temperature, condensed );
 		return;
@@ -4457,7 +4464,7 @@ Scalar MultichannelHeterogeneousMedium::GetThermalEmissionNM(
 	const Scalar nm
 	) const
 {
-	if( !m_bound || !m_valid ) return 0.0;
+	if( !m_valid ) return 0.0;
 	Scalar carbon, temperature, condensed;
 	FetchCarbonTemperatureCondensed( pt, carbon, temperature, condensed );
 	return ThermalEmissionFromState( carbon, temperature, condensed, nm );
@@ -4472,7 +4479,7 @@ Scalar MultichannelHeterogeneousMedium::ThermalEmissionFromState(
 {
 	// Same arithmetic as GetCoefficientsNM for the absorption part, from an
 	// already fetched (carbon, temperature, condensed) state.
-	if( !m_bound || !m_valid ) return 0.0;
+	if( !m_valid ) return 0.0;
 	if( carbon == 0.0 && condensed == 0.0 ) return 0.0;	// sigma_t == 0 exactly
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return 0.0;
