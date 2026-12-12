@@ -494,6 +494,31 @@ void ContinuousInjection()
 			std::string("24 fps frame 45 and 11.2 Hz ")+(rate<11.2?"predecessor":rate>11.2?"successor":"coincidence")
 			+" count="+std::to_string(p.Count())+" "+(ok?"":error));
 	}
+	// Both schedules put birth 3 exactly on the indicated cache frame.
+	// At 24 fps, multiplying the predecessor by 5 still rounds to 72.
+	// At 20.1 fps, multiplying fps by 3 rounds to the successor of 60.3.
+	// The successor can also produce the same binary timestamp as the
+	// output, but has already experienced gravity at publication.
+	auto thirdBirth = [&](double fps, int frame, double exactRate) {
+		for (double rate : {std::nextafter(exactRate, 0.), exactRate, std::nextafter(exactRate, 100.)}) {
+			const auto timed = Changed(Changed(Changed(parameters, "frames", V::Unsigned(frame+1)),
+				"frame_rate", V::Float(fps)), "emission_rate", V::Float(rate));
+			auto aligned = New(timed, description, error);
+			Sink series;
+			PointsFrame p;
+			const bool decoded = aligned && aligned->Start(error) && Finish(*aligned, series, error)
+				&& DecodePoints(series.frames[{frame, "parcels"}], 1u<<20, p, error);
+			const auto expected = rate < exactRate ? 2u : 3u;
+			Check(decoded && p.Count() == expected
+				&& (rate == exactRate ? p.velocities.back() == 0 : F32(p.velocities.back()) < 0),
+				std::to_string(fps) + " fps frame " + std::to_string(frame) + " and "
+				+ std::to_string(exactRate) + " Hz "
+				+ (rate < exactRate ? "predecessor" : rate > exactRate ? "successor" : "coincidence")
+				+ " count=" + std::to_string(p.Count()) + " " + (decoded ? "" : error));
+		}
+	};
+	thirdBirth(24., 5, 14.4);
+	thirdBirth(20.1, 1, 60.3);
 }
 void PreviewFuelRouting()
 {
