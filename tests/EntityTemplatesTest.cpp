@@ -1051,6 +1051,68 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2j (doc 94 Q3 leftovers): a Redo that must anchor from the chunk
+	// AFTER.  An unnamed `timeline` is removed (keyword-addressed: the only
+	// one), and undone; then, out of band, a second timeline is put right
+	// after the chunk before it -- the chunk-before side no longer holds, and
+	// "the timeline" is ambiguous, so the by-name erase the redo used to fall
+	// back to refuses.  The anchored redo takes out exactly the Delete's
+	// bytes from the chunk-after side.
+	//------------------------------------------------------------------
+	const char* const kTimelineScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n\n"
+		"animation_options\n{\ntime_start 0\ntime_end 10\nnum_frames 11\n}\n\n"
+		"timeline\n{\nelement_type object\nelement obj_sph\nparam position\n\ntime 0\nvalue 0 0 0\n\ntime 10\nvalue 0.2 0 0\n}\n\n"
+		"omni_light\n{\nname lgt_after\npower 2\ncolor 1 1 1\nposition 0 3 0\n}\n";
+
+	void TestRedoFromTheChunkAfter()
+	{
+		std::printf( "T2j: a Delete's redo anchored on the chunk after...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2j.RISEscene" );
+		Job* pJob = LoadScene( kTimelineScene, tmp );
+		Check( pJob != nullptr, "T2j fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const SceneEditController::AgentCommitResult rm = ctrl.ApplyAgentRemoveChunk( String( "timeline" ), String( "timeline" ), nullptr );
+		Check( rm.applied, "T2j the timeline is removed: " + std::string( rm.message.c_str() ) );
+		const std::string afterDelete = DocText( pJob );
+		Check( ctrl.Undo(), "T2j Cmd-Z puts it back" );
+		// Out of band: a second timeline right after animation_options (no history).
+		const std::string marker = "num_frames 11\n}";
+		const std::string extra = "\ntimeline\n{\nelement_type object\nelement obj_sph\nparam position\n\ntime 0\nvalue 0 0 0\n\ntime 10\nvalue 0 0.3 0\n}";
+		std::string text = DocText( pJob );
+		const std::size_t at = text.find( marker );
+		Check( at != std::string::npos, "T2j (premise) animation_options found" );
+		if( at == std::string::npos ) { pJob->release(); return; }
+		text.insert( at + marker.size(), extra );
+		char diag[256];
+		const int code = pJob->ApplyCstReplaceDocumentText( text.c_str(), true, diag, sizeof( diag ) );
+		ctrl.Editor().RebindScene( *pJob->GetScene() );
+		ctrl.Editor().SetMaterialManager( pJob->GetMaterials() );
+		ctrl.Editor().SetShaderManager( pJob->GetShaders() );
+		ctrl.Editor().SetPainterManager( pJob->GetPainters() );
+		ctrl.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+		ctrl.Editor().SetJob( pJob );
+		Check( code == 2 || code == 3, "T2j (premise) the out-of-band timeline landed: " + std::string( diag ) );
+		std::string expect = afterDelete;
+		expect.insert( expect.find( marker ) + marker.size(), extra );
+		const bool redone = ctrl.Redo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		Check( redone && DocText( pJob ) == expect,
+		       "T2j MONEY: the redo takes out exactly the Delete's bytes, anchored on the chunk after (" + notice + ")" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -2094,6 +2156,7 @@ static int RunTests()
 	TestMixedSequenceProbe();
 	TestLightEditUndoExact();
 	TestDeleteUndoAmbiguousNeighbour();
+	TestRedoFromTheChunkAfter();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();
