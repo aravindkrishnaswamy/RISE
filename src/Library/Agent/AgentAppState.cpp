@@ -690,6 +690,7 @@ namespace RISE
 				}
 				else {
 					result.set( "changed", Bool( r.changed ) );
+					if( r.pending ) result.set( "pending", Bool( true ) );
 					if( !r.message.empty() ) result.set( "note", Str( Clean( r.message, 300 ) ) );
 				}
 

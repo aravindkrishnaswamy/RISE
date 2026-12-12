@@ -1228,6 +1228,7 @@ namespace RISE
 			//! live_run_plays_once, invalid, unsupported.
 			std::string	reason;
 			bool		changed = false;	//!< Q4: the call moved the playhead or started / stopped a clock
+			bool		pending = false;	//!< Q4 `stop`: a render holds the scene; the rest is done when it ends
 		};
 		//! Attach scene simulation `simulation` live and play it once.  `who`: the session label.
 		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps );
@@ -1510,9 +1511,12 @@ namespace RISE
 		//! Atomic `{hasDocument, document, headVersion}` snapshot under blocking `mMutex`.
 		//! AGENT RPC THREAD ONLY (blocks during async renders; never call from UI frame callbacks
 		//! or render closures). Returns empty/{0,0} without touching mJob once teardown starts.
+		//! `outSceneTime` (doc 94 Q4, optional): the playhead under the same lock, clamped to the timeline
+		//! the snapshot describes (an edit may have shortened it since the playhead was last moved).
 		void ReadAgentSceneSnapshot( bool& outHasDocument,
 		                             std::string& outDocument,
-		                             RISE::Cst::CstHeadVersion& outVersion ) const;
+		                             RISE::Cst::CstHeadVersion& outVersion,
+		                             double* outSceneTime = nullptr ) const;
 
 		//! Head-version-only twin of ReadAgentSceneSnapshot (same lock/thread/teardown contract).
 		RISE::Cst::CstHeadVersion ReadAgentHeadVersion() const;
@@ -2238,6 +2242,10 @@ namespace RISE
 
 		//! Test seam: a harness's run is set up and about to be attached.  No lock is held.
 		virtual void ForTest_OnHarnessRunBuilt() {}
+
+		//! Test seam (doc 94 Q4): a harness's `stop` passed its checks and is about to end what is its.  No
+		//! lock is held; a render may claim the scene here.
+		virtual void ForTest_OnHarnessStopAdmitted() {}
 
 		//! Test seam: a harness's run took the rebuilt scene's consumer and is about to be bound to it.  The
 		//! live-run locks are held; a render may start.
@@ -3021,6 +3029,8 @@ namespace RISE
 		//! False: a render owns the scene (or the session's live run is still attached): try again later.
 		bool EndHarnessTimelineLocked_( const std::string& who );
 		bool HasAnimationLocked_() const;								//!< mMutex held
+		//! A harness's timeline playback follows an edited range (PollPlayhead; mPlaybackControlMutex held).
+		void FollowHarnessRangeLocked_();
 		std::mutex                           mTimelineEndMutex;		//!< leaf; guards the next three
 		std::set<std::string>                mTimelineEndsPending;
 		bool                                 mTimelineEndRunning = false;

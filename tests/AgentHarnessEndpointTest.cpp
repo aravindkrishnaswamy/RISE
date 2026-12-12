@@ -154,10 +154,12 @@ class TestController : public SceneEditController
 public:
 	explicit TestController( IJobPriv& job ) : SceneEditController( job, 0 ) {}
 	std::function<void()> mOnHarnessRunBuilt;   //!< doc 93 P5: between a run's setup and its attach
+	std::function<void()> mOnHarnessStopAdmitted;   //!< doc 94 Q4: between a stop's checks and what it ends
 	std::function<void()> mOnConsumerAdopted;   //!< ... and between taking a rebuilt consumer and showing the run in it
 protected:
 	void ForTest_OnConsumerAdopted() override { if( mOnConsumerAdopted ) mOnConsumerAdopted(); }
 	void ForTest_OnHarnessRunBuilt() override { if( mOnHarnessRunBuilt ) mOnHarnessRunBuilt(); }
+	void ForTest_OnHarnessStopAdmitted() override { if( mOnHarnessStopAdmitted ) mOnHarnessStopAdmitted(); }
 	void DoOneRenderPass() override
 	{
 		for( int i = 0; i < 5; ++i ) {
@@ -3961,6 +3963,77 @@ static void TestQ4( const std::string& scenePath, const std::string& jobScenePat
 		Check( a1 == 10.0, "Q4 (cleanup) the timeline is 0 .. 10 again" );
 	}
 
+	// --- review P1-2: a harness's play that ran to its end, then the user's Cmd-Z: the playhead stays the user's.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 1.0 ) && C.OnTimeScrubBegin() && C.OnTimeScrub( 8.0 ) && C.OnTimeScrubEnd() && near( now(), 8.0 ),
+		       "Q4 (premise) the user at 1, then drags to 8" );
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":100}" ) ), "Q4 (premise) the harness plays, no loop" );
+		Check( waitFor( [&]() { return !playing(); }, 20000 ) && near( now(), 10.0 ), "Q4 (premise) its clock stops by itself at the end" );
+		Check( UndoOnce( S.controller ) && near( now(), 1.0 ), "Q4 (premise) the user's Cmd-Z takes the drag back: the playhead at 1" );
+		ep.Stop();
+		Check( near( now(), 1.0 ), "Q4 MONEY: revoke after the harness's playback ran to its end leaves the user's Cmd-Z alone: " + std::to_string( now() ) );
+		// The same, with nothing of the user's in between: back where the user had it.
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":100}" ) ) && waitFor( [&]() { return !playing(); }, 20000 ) && near( now(), 10.0 ),
+		       "Q4 (premise) the harness plays to the end again" );
+		ep.Stop();
+		Check( near( now(), 1.0 ), "Q4 ... and with nothing in between the revoke restores the user's 1: " + std::to_string( now() ) );
+	}
+
+	// --- review P3: a harness's looping playback follows an edited range (the window's poll).
+	{
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":4}" ) ) && ok( tl( sid, "{\"action\":\"play\",\"fps\":20,\"loop\":true}" ) ),
+		       "Q4 (premise) the harness plays from 4, looping" );
+		const SceneEditController::AgentCommitResult r =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( r.applied && playing(), "Q4 (premise) the user shortens the timeline to 5 while it plays" );
+		Implementation::PlaybackStatus st;
+		for( int i = 0; i < 200; ++i ) {   // the window's poll never waits: a busy scene is tried at the next one
+			C.PollPlayhead( now() );
+			C.GetPlaybackStatus( st );
+			if( st.end == 5.0 ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		}
+		Check( st.playing && st.end == 5.0, "Q4 the window's poll gives the harness's clock the new range: end " + std::to_string( st.end ) );
+		double highest = 0;
+		const bool wrapped = waitFor( [&]() { highest = std::max( highest, now() ); return highest >= 4.5 && now() < 1.0; }, 8000 );
+		Check( wrapped && highest <= 5.0 + 1e-9, "Q4 MONEY: it wraps at the new end, never past it (highest " + std::to_string( highest ) + ")" );
+		Check( ok( tl( sid, "{\"action\":\"stop\"}" ) ), "Q4 (cleanup) stop" );
+		UndoOnce( S.controller );
+		ep.Stop();
+	}
+
+	// --- review P3: a render that claims the scene between stop's checks and what it ends: ok, pending, finished after.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ) && ok( tl( sid, "{\"action\":\"seek\",\"time\":6}" ) ) &&
+		       ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) the user at 2; the harness seeks to 6 and plays" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render;
+		S.controller->mOnHarnessStopAdmitted = [&]() {
+			render = std::thread( [&]() {
+				C.RunPreviewRenderParked( [&]() {
+					rendering.store( true );
+					for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+				} );
+			} );
+			waitFor( [&]() { return rendering.load(); }, 10000 );
+		};
+		const JsonValue st = tl( sid, "{\"action\":\"stop\"}" );
+		S.controller->mOnHarnessStopAdmitted = nullptr;
+		Check( rendering.load(), "Q4 (premise) the render claimed the scene inside the stop" );
+		Check( ok( st ) && st.get( "pending" ).asBool() && st.get( "changed" ).asBool() && !playing() && !C.HarnessPlaysTimeline() &&
+		       st.has( "note" ), "Q4 MONEY: stop answers ok with what is pending (the playback is stopped; the rest waits for the render): " + msg( st ) );
+		release.store( true );
+		if( render.joinable() ) render.join();
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: ... and finishes when the render ends: the user's 2 again: " + std::to_string( now() ) );
+		const JsonValue again = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( again ) && !again.get( "changed" ).asBool( true ) && !again.has( "restoreTime" ), "Q4 nothing of the harness's is left" );
+		ep.Stop();
+	}
+
 	// --- renders follow the playhead (the prepared path: the scene has a simulated mesh).
 	{
 		sid = connect();
@@ -4001,6 +4074,23 @@ static void TestQ4( const std::string& scenePath, const std::string& jobScenePat
 		Check( ok( stop ) && C.LiveSimulationCount() == 0 && !playing() && near( now(), 2.0 ) && C.HarnessPlaybackOwner().empty(),
 		       "Q4 MONEY: stop ends its live run too, and the playhead is the user's again: " + msg( stop ) );
 		ep.Stop();
+		// Review P3: a live run's end clamps the playhead into a shortened timeline; the lease goes on from there.
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ) && ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) the user at 2; the harness seeks to 9" );
+		for( int i = 0; i < 500; ++i ) {
+			st = call( sid, "sim_live_start", "{\"simulation\":\"flag\"}" );
+			if( st.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+		Check( ok( st ), "Q4 (premise) and starts `flag` live there: " + msg( st ) );
+		const SceneEditController::AgentCommitResult shorter =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( shorter.applied && C.LiveSimulationCount() == 1, "Q4 (premise) the user shortens the timeline to 5; the run goes on" );
+		const JsonValue liveStop = call( sid, "sim_live_stop", "{\"simulation\":\"flag\"}" );
+		Check( ok( liveStop ) && near( now(), 5.0 ), "Q4 (premise) the run's end puts the playhead back at 9, clamped to 5: " + std::to_string( now() ) );
+		ep.Stop();
+		Check( near( now(), 2.0 ), "Q4 MONEY: the clamp was the harness's own: the session's end still gives the user their 2: " + std::to_string( now() ) );
+		UndoOnce( S.controller );
 	}
 	S.Close();
 
@@ -4050,6 +4140,29 @@ static void TestQ4( const std::string& scenePath, const std::string& jobScenePat
 		const double m10 = j10.meanLinear[0] + j10.meanLinear[1] + j10.meanLinear[2];
 		Check( m0 > 0.01 && m10 < 0.25 * m0, "Q4 MONEY: render_job_start renders the moment the playhead shows (" +
 		       std::to_string( m0 ) + " at 0, " + std::to_string( m10 ) + " at 10)" );
+		// The playhead outside the timeline the snapshot describes (the end shortened, no poll since): clamped.
+		{
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":8}" );
+			const SceneEditController::AgentCommitResult r =
+				J.controller->ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+			const JsonValue s = jcall( "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}" );
+			Check( r.applied && J.controller->Editor().LastSceneTime() == 8.0 && near( s.get( "job" ).get( "sceneTime" ).asNumber( -1 ), 5 ),
+			       "Q4 a job's playhead is clamped to the timeline of its snapshot: " + msg( s.get( "job" ) ) );
+			RenderJobInfo jc;
+			RenderJobManager::Instance().Wait( s.get( "jobId" ).asString(), 60000, jc );
+			UndoOnce( J.controller );
+		}
+		// A scene with keyframes only renders through Rasterize(): the scrub already posed it at the playhead.
+		{
+			const auto mean = [&]( const JsonValue& r ) { return r.get( "meanR" ).asNumber( -1 ) + r.get( "meanG" ).asNumber( -1 ) + r.get( "meanB" ).asNumber( -1 ); };
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":0}" );
+			const JsonValue r0 = jcall( "render", "{}" );
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":10}" );
+			const JsonValue r10 = jcall( "render", "{}" );
+			Check( mean( r0 ) > 0.01 && mean( r10 ) >= 0 && mean( r10 ) < 0.25 * mean( r0 ),
+			       "Q4 render of a keyframed-only scene follows the playhead too (" + std::to_string( mean( r0 ) ) + " at 0, " +
+			       std::to_string( mean( r10 ) ) + " at 10)" );
+		}
 		jep.Stop();
 		J.Close();
 	}

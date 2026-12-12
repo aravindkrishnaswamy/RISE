@@ -7225,18 +7225,20 @@ namespace RISE
 										"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it" );
 							}
 						}
-						const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
+						AgentSession::AgentDocumentSnapshot snap;
+						if( SceneEditController* controller = s->SimulationController() ) {
+							// Doc 94 Q4: a window's job renders at its playhead, as the window's own production
+							// render does -- read with the document, under the same lock, and clamped to the
+							// timeline that document describes.  Headless has none: the animation's start.
+							controller->ReadAgentSceneSnapshot( snap.hasDocument, snap.document, snap.headVersion, &req.sceneTime );
+							req.hasSceneTime = snap.hasDocument;
+						}
+						else snap = s->ReadDocumentSnapshot();
 						if( !snap.hasDocument ) return refuse( "the session retains no scene document" );
 						req.sceneText = snap.document;
 						req.snapshotUuid = snap.headVersion.uuid;
 						req.snapshotRevision = snap.headVersion.revision;
 						s->ReadSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
-						// Doc 94 Q4: a window's job renders at its playhead, as the window's own production render
-						// does.  Headless has none: the animation's start, as before.
-						if( SceneEditController* controller = s->SimulationController() ) {
-							req.hasSceneTime = true;
-							req.sceneTime = controller->LastSceneTime();
-						}
 						std::string id, error;
 						if( !jobs.Start( req, id, error ) ) return refuse( error );
 						JsonValue r = JsonValue::MakeObject();

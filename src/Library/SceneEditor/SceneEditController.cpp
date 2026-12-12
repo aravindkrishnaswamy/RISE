@@ -11813,7 +11813,8 @@ void SceneEditController::GetSceneTextVersion( std::uint64_t& outUuid,
 
 void SceneEditController::ReadAgentSceneSnapshot( bool& outHasDocument,
                                                   std::string& outDocument,
-                                                  RISE::Cst::CstHeadVersion& outVersion ) const
+                                                  RISE::Cst::CstHeadVersion& outVersion,
+                                                  double* const outSceneTime ) const
 {
 	// TERMINAL-LIFECYCLE REFUSAL FIRST, before borrowing mJob -- the same
 	// test StageProposal makes and the same one the agent-edit funnels'
@@ -11840,6 +11841,13 @@ void SceneEditController::ReadAgentSceneSnapshot( bool& outHasDocument,
 	const RISE::Cst::Document* doc = mJob.GetCstDocument();
 	outDocument    = doc ? RISE::Cst::SerializeCst( *doc ) : std::string();
 	outVersion     = mJob.GetCstHeadVersion();
+	if( outSceneTime ) {
+		// Scene time moves under this lock (ApplySceneTimeLocked_), so the pair is one moment.
+		double t = mEditor.LastSceneTime(), start = 0, end = 0;
+		unsigned int frames = 0;
+		if( TimelineRangeLocked_( start, end, frames ) && end > start ) t = std::min( std::max( t, start ), end );
+		*outSceneTime = t;
+	}
 }
 
 // Batched agent edits (2026-10-16): see the header doc -- ReadAgentSceneSnapshot's lifecycle refusal and lock,
@@ -23188,13 +23196,14 @@ bool SceneEditController::EndHarnessRunLocked_( std::string& error, bool& render
 	source.reset();
 	if( run ) RetireLive_( std::move( run ) );
 	mHarnessPlayheadMoves.fetch_add( 1 );
-	// Doc 94 Q4: the run put the playhead back where it found it; the session's lease goes on from there.
-	if( mHarnessLeaseOwner == owner ) mHarnessLeftTime = mEditor.LastSceneTime();
 	// An edit may have shortened the timeline meanwhile.
 	double start = 0, end = 0, fps = 0, timeScale = 1.0;
 	const double now = mEditor.LastSceneTime();
 	if( PlaybackArguments_( start, end, fps, timeScale ) && end > start && ( now < start || now > end ) )
 		ShowTimeNow_( std::min( std::max( now, start ), end ), true );
+	// Doc 94 Q4: the run put the playhead back where it found it (inside the timeline); the session's lease
+	// goes on from there.
+	if( mHarnessLeaseOwner == owner ) mHarnessLeftTime = mEditor.LastSceneTime();
 	return true;
 }
 
@@ -23283,6 +23292,7 @@ SceneEditController::PlayheadPoll SceneEditController::PollPlayhead( const doubl
 	if( !controlLk.owns_lock() ) return poll;
 	if( mPlayback->Playing() ) {
 		poll.harnessPlays = !mHarnessOwner.empty() || !mHarnessPlayOwner.empty();	// doc 94 Q4: its timeline playback too
+		if( mHarnessOwner.empty() && !mHarnessPlayOwner.empty() ) FollowHarnessRangeLocked_();
 		return poll;
 	}
 	{
@@ -23342,6 +23352,31 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessTimeline(
 	};
 	if( action == HarnessTransport::Play && ( !std::isfinite( fps ) || fps < 0 || fps > 1000.0 ) )
 		return refuse( false, "invalid", "`fps` must be between 0 and 1000" );
+	if( action == HarnessTransport::Stop ) {
+		// What the session's end does, while the session goes on -- and as it does, never half done: a render
+		// that claims the scene after the checks holds up the rest, which is finished when it ends (pending).
+		bool had = false, moving = false;
+		double now = 0;
+		{
+			std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+			if( !HarnessMayDrive_( who, r ) ) return r;
+			const bool ownRun = mHarnessOwner == who;
+			had = ownRun || mHarnessPlayOwner == who || mHarnessLeaseOwner == who;
+			moving = ownRun || ( mPlayback->Playing() && mHarnessPlayOwner == who );
+			now = mEditor.LastSceneTime();
+		}
+		ForTest_OnHarnessStopAdmitted();
+		const bool finished = !had || EndHarnessSession( who, 2000 );
+		r.ok = true;
+		r.pending = !finished;
+		r.changed = had && ( moving || !finished || mEditor.LastSceneTime() != now );
+		if( !had ) r.message = "nothing of yours was playing, and you had not moved the playhead";
+		else if( !finished )
+			r.message = "a render owns the scene: your playback is stopped, and your live run ends and the playhead goes back when it is over";
+		r.playing = mPlayback->Playing();
+		r.time = r.playing ? mPlayback->GetStatus().time : static_cast<double>( mEditor.LastSceneTime() );
+		return r;
+	}
 	std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
 	if( !HarnessMayDrive_( who, r ) ) return r;
 	const bool ownRun = mHarnessOwner == who;
@@ -23365,20 +23400,6 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessTimeline(
 			if( r.changed && mHarnessLeaseOwner == who ) mHarnessLeftTime = mEditor.LastSceneTime();
 			if( !r.changed ) r.message = "nothing of yours was playing";
 			return done();
-		case HarnessTransport::Stop: {
-			const double now = mEditor.LastSceneTime();
-			const bool had = ownRun || mHarnessPlayOwner == who || mHarnessLeaseOwner == who;
-			if( ownRun ) {
-				bool renderOwnsScene = false;
-				std::string error;
-				if( !EndHarnessRunLocked_( error, renderOwnsScene ) )
-					return refuse( true, renderOwnsScene ? "render_owns_scene" : "busy", error );
-			}
-			if( !EndHarnessTimelineLocked_( who ) ) return refuse( true, "render_owns_scene", kHarnessRenderBusy );
-			r.changed = had && ( ownRun || ownClock || mEditor.LastSceneTime() != now );
-			if( !had ) r.message = "nothing of yours was playing, and you had not moved the playhead";
-			return done();
-		}
 		case HarnessTransport::Play: {
 			if( ownRun && loop ) return refuse( false, "live_run_plays_once", "your live run plays once: `loop` is not available while it is attached" );
 			if( !ownRun ) {
@@ -23410,10 +23431,31 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessTimeline(
 			r.changed = true;
 			return done();
 		}
-		case HarnessTransport::Seek:
+		case HarnessTransport::Seek:	// (both handled above)
+		case HarnessTransport::Stop:
 			break;
 	}
 	return refuse( false, "invalid", "unknown action" );
+}
+
+void SceneEditController::FollowHarnessRangeLocked_()
+{
+	// The window stops the USER's playback when the range is edited (its options poll); a harness's it does
+	// not stop -- that would hand it to the user unasked -- so its clock takes the new range here: an end
+	// moved in wraps (or stops) there, an end moved out plays on to it.  Never waits for the scene.
+	double start = 0, end = 0;
+	unsigned int frames = 0;
+	{
+		std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex, std::try_to_lock );
+		if( !admissionLk.owns_lock() || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return;
+		std::unique_lock<std::mutex> lk( mMutex, std::try_to_lock );
+		if( !lk.owns_lock() || !TimelineRangeLocked_( start, end, frames ) || !( end > start ) ) return;
+	}
+	const Implementation::PlaybackStatus status = mPlayback->GetStatus();
+	if( !status.playing || ( status.start == start && status.end == end ) ) return;
+	std::string error;
+	if( !mPlayback->Play( start, end, std::min( std::max( status.time, start ), end ), status.fps, status.loop, error, status.timeScale ) )
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: a harness's playback kept its range: %s", error.c_str() );
 }
 
 bool SceneEditController::EndHarnessTimelineLocked_( const std::string& who )
@@ -23424,6 +23466,7 @@ bool SceneEditController::EndHarnessTimelineLocked_( const std::string& who )
 		if( mPlayback->Playing() ) {
 			mPlayback->Pause();
 			mHarnessPlayheadMoves.fetch_add( 1 );
+			if( mHarnessLeaseOwner == who ) mHarnessLeftTime = mEditor.LastSceneTime();	// stopped here, by us
 		}
 		SetHarnessPlay_( std::string() );
 	}
@@ -23431,10 +23474,14 @@ bool SceneEditController::EndHarnessTimelineLocked_( const std::string& who )
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return false;
 	// Back where the user had it -- unless something other than this session moved it since (the user's
-	// Cmd-Z of a time change, a clamp after an edit shortened the timeline): then it stays.  NaN: this
-	// session's clock had the playhead to the last.
+	// Cmd-Z of a time change, a clamp after an edit shortened the timeline): then it stays.
 	const double now = mEditor.LastSceneTime();
-	if( std::isfinite( mHarnessLeftTime ) && now != mHarnessLeftTime ) {
+	// NaN: this session's clock had the playhead.  A clock that stopped by itself (a play without loop ran
+	// to its end) left it at the last time it showed; anything since (the user's Cmd-Z of a time change)
+	// moved it off that.
+	double left = mHarnessLeftTime;
+	if( !std::isfinite( left ) && !mPlayback->Playing() ) left = mPlayback->GetStatus().time;
+	if( std::isfinite( left ) && now != left ) {
 		mHarnessLeaseOwner.clear();
 		return true;
 	}
