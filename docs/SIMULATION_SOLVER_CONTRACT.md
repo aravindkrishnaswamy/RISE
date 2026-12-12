@@ -195,6 +195,33 @@ solvers but cannot be fed from a cache.
 - **Status.** `Accept` returns `Ready`, `Unbound` (not connected), `Unavailable` (nothing at or before the time) or
   `Failed`. A solver treats `Unbound`/`Unavailable` as "no load" and `Failed` as an error.
 
+### Integral dose and transfer
+
+An accepting `PortChannel` with `conserveIntegralDose = true` represents a rate. Other channels retain their
+state semantics, including on a mixed port. Declare channels in name order. The host accounts separately
+for each link, spatial sample and component, in the receiving port's units after adaptation. A cached
+producer on a conserved link is refused at configuration, including through an adapter. Holding a cached
+rate would count its dose again on every consumer step.
+
+Let `P` be the fresh offered rate over its actual production interval `h`, `A` the rate actually served
+over the accepted step `dt`, and `D` the outstanding binary64 dose. Each accepted interval updates
+`D' = D + P*h - A*dt`. A stale offer contributes no new production and an unserved offer delivers zero.
+The next acceptance includes the outstanding dose divided by the step duration. If conversion to binary32
+would overdeliver, the host takes one representable step towards zero. The remainder stays in the ledger.
+Magnitudes at or below 1e-30 are cleared to positive zero. Iteration, relaxation and retries charge only the
+accepted result.
+
+A `DoseTransfer` names two conserved components on the same spatial domain and a finite `ratePerSecond`.
+The target also receives `0.5 * (D_source + D'_source) * ratePerSecond * dt`. Every edge reads the same
+pre-transfer update. No edge consumes its source or cascades another edge's contribution within the step.
+Unknown components and cycles are refused. The conservation mask and transfers enter the link identity.
+See [the grid format](SIMULATION_GRID_FORMAT.md) for sparse alignment. For `field.v1` deposition the
+topology digest and element count must remain stable across relaxation and carry.
+
+`Finished()` requires all live members to have finished and all carry to have drained. Allow extra steps
+for a lagged receiver. Advancing with outstanding carry for a finished receiver fails explicitly and
+preserves the outstanding dose for inspection.
+
 ## 9. Stepping
 
 `AdvanceRequest{NextOutput}` advances until the next output index has been published (or the end).
@@ -206,6 +233,21 @@ and a later `Advance` continues the same sequence of substeps. `AdvanceResult` r
 (`time`, `nextIndex`, `finished`) and the number of payloads published. An `Advance` after the end returns
 `Finished` and publishes nothing. `IProgress::Report(simulated time, end time = last output time, detail)` may be
 called inside long steps; returning false stops at the next safe point.
+
+### Group clock and veto
+
+Conserved links opt the group into the **simQuanta** clock. One tick is 2⁻²² s. The start time must lie
+on the clock. Each absolute macro endpoint is rounded to the nearest tick (ties away from zero), avoiding
+accumulation of step rounding error. Halving assigns the lower whole tick count to the first half. Refuse
+a step that cannot advance time or a split that violates the minimum step. State-only groups retain their
+original clock.
+
+A live solver that can veto a step declares `Capabilities::couplingVeto` (default false) and reports an
+unacceptable attempt through `HasCouplingVeto()`. If any live solver can veto, or the group uses simQuanta,
+every live member must support rollback. The host stages output and snapshots the macro step before the
+attempt. A veto rejects the attempt. When halving is allowed, the host restores the starting state before
+retrying. If a later half fails, the group rolls back the entire macro step, including earlier halves,
+offers and carry. Ordinary single-pass groups without these capabilities avoid this snapshot.
 
 ## 10. Frames and static payloads
 
@@ -238,6 +280,15 @@ called inside long steps; returning false stops at the next safe point.
   `Checkpoint`'s buffer in one call and read the stream into one buffer for `Restore`, so a solver that does not
   override them (fire, cloth, rigid) behaves as before. A solver with a multi-gigabyte state overrides them and
   never holds a second copy. `MemoryCheckpointSink` / `MemoryCheckpointSource` keep a stream in memory.
+
+- **Group carry** uses `rise.simulation.group.state.v2` in memory and `rise.simulation.group.stream.v2`
+  on the streamed path. In both cases the canonical CBOR map contains a nonempty `carry_dose` array of
+  triples `[link identity, layout bytes, dose bytes]`. The layout uses the link codec. The parallel vector
+  stores finite little-endian binary64 doses in channel order, with positive zero for state channels.
+  The stream prefixes the header's byte count as a little-endian u64, then writes the header and member
+  streams. Restore validates identities, duplicates, layouts and vector lengths. Empty carry uses the
+  original state.v1 or stream.v1 format without the extra field, even in a quantized group. These are
+  group checkpoints only. The solver contract and grid frame versions remain 1.
 
 ## 12. Determinism
 
