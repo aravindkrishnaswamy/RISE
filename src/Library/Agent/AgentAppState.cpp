@@ -565,10 +565,8 @@ namespace RISE
 				}
 				s.CaptureHeadForRevert();   // the head it starts from stays reachable for revert_to_revision
 				AgentSession* const session = &s;
-				// What the step logs when the window refuses it (the user's Cmd-Z refuses it too), so the answer
-				// carries the reason instead of "see log" (doc 93 P4).
-				ScopedLogCapture capture;
-				const std::size_t mark = ScopedLogCapture::Mark();
+				// A step the window refuses carries the user's own notice as its message: SceneEditor::Undo / Redo
+				// write one for every refusal, with the reason the refusal logged (doc 93 P4: never "see log").
 				// The commit-time output-path check, as on every edit this session makes: a step that would bring
 				// back an output location outside the project root (one the user or the in-app agent added after
 				// this session armed, and later removed) is refused at the commit, and the step stays where it was.
@@ -590,10 +588,6 @@ namespace RISE
 						( redo ? "Shift-Cmd-Z" : "Cmd-Z" ) + " can still take this step)";
 				}
 
-				else if( !h.ok && h.reason == "refused" ) {
-					const std::string why = ScopedLogCapture::ReasonSince( mark );
-					if( !why.empty() && h.message.find( why ) == std::string::npos ) h.message += ": " + why;
-				}
 				result.set( "ok", Bool( h.ok ) );
 				if( h.ok ) result.set( redo ? "redone" : "undone", Str( Clean( h.stepLabel, 256 ) ) );
 				else {

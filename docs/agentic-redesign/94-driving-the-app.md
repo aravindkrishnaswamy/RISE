@@ -184,10 +184,9 @@ offering it. User-only repro: Duplicate, Duplicate Node, Cmd-Z twice. Now:
   bytes when the recorded index is stale (the byte-identical twin nearest the index), as the batch inverse
   (`UndoInsert_`) does, and removes it with the newline its insert put on either side; no chunk with those bytes
   still refuses, so an edited chunk is never removed;
-- the single remove's inverse restores at the document's end when the recorded position no longer derives (nothing
-  can name a removed chunk; a re-parse only moves the index later, so this guards other shifts);
-- the other single-step paths have no index: a remove's redo and a param edit resolve by name, an insert's redo
-  places by kind, a whole-document swap carries its texts;
+- the single remove's inverse: see the follow-up below (this round's claim, an end-of-document fallback, was wrong:
+  a stale index is LATER, a later index still splices, and the chunk landed past its neighbours silently);
+- a param edit resolves by name, an insert's redo places by kind, a whole-document swap carries its texts;
 - every refused step leaves a notice (`SceneEditor::Undo` / `Redo`): which step, and the reason the refusal logged;
 - the user's own actions carry their own labels ("Duplicate mat_diffuse", "Delete lgt_unused", "Edit <entity>
   <param>", "Connect ...", "Add ..."): they commit through the agent primitives and read "Agent Insert Chunk" /
@@ -225,7 +224,7 @@ Fix round (each reverted after):
 |---|---|
 | The single-insert inverse refuses a stale index again | `EntityTemplatesTest` "T2b MONEY: the second Cmd-Z takes the Duplicate back, byte for byte" and the redo / undo-again checks; `AgentHarnessEndpointTest` "Q3 MONEY: the whole history undoes", "undo with nothing left" |
 | No notice for a refused step | `SceneEditTransactionTest` "[p1dep] ... and leaves a notice naming the step" |
-| No end-of-document fallback for a remove's inverse | `EntityTemplatesTest` "T2d MONEY: the material comes back, after the painter it names" |
+| (superseded by the follow-up: the end-of-document fallback is gone) | |
 | User actions not labelled | `EntityTemplatesTest` "T2b the user's Duplicate is labelled as theirs", "T2c the user's Delete is labelled as theirs" |
 | `editorText` left out of `unsavedReasons` | "Q1 MONEY: unapplied scene-editor text makes the scene unsaved, and says which" |
 | `read_log` honours a `since` from before the clear | "Q1 MONEY: read_log{since:0} after a clear returns only what the drawer shows" (it returned the pre-clear lines) |
@@ -255,6 +254,72 @@ watched in a running app. The library half of each is tested with the test threa
 `ViewportConfigAndPoseSuiteTest` (3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No
 warnings in `make all`, in any `build-test/<Name>` log, or in RISE sources under the Xcode `RISE-GUI` Development build.
 `tools/list` is unchanged by the review round (no schema or description changed): GuiFull 59 tools, 66,627 bytes.
+
+### Q3 follow-up: a Delete's undo, exactly (branch `q3-delete-undo`, pending review)
+
+**What was wrong.** The undo of a single remove spliced the captured bytes back at the top-level item index recorded
+at the remove. A whole-document re-parse since (Duplicate Node, `revert_to_revision`, a scaffold swap, the in-app
+agent's whole-document verbs, and their undo / redo) regroups the trivia items, so the index was LATER than it should
+be, and a later index still splices: the chunk came back after a comment, or after the next light (the light order,
+and so potentially the last-wins rasterizer, changed), with no notice. The record is never updated, so Redo's by-name
+erase saw the same stale world. The fallback this doc described (restore at the end when the position does not
+derive) only made that worse. T2c passed because its chunk was the document's last. A randomized probe by the
+reviewer (300 seeds x 30 operations) found 103 inexact steps, all Delete-undo misplacements.
+
+**Now.** A remove records an anchor (`SceneEdit::agentRemoveAnchor`, `SceneEditor::EncodeRemovalAnchor`): the chunk
+before and the chunk after the removal point (keyword, name path, and which of the chunks with that identity), and
+the exact text between each of them and the point. The text of a CST document is the concatenation of its items', so
+the anchor is a statement about TEXT, which no regrouping of trivia changes. It is taken only when the document after
+the remove is exactly the one before with the captured bytes cut out at the captured item's offset (else the record
+keeps the positional route, and the log says so).
+- **Undo** finds the chunk before (with the exact text after it), else the chunk after (with the exact text before
+  it), and puts the bytes back at that point; comments and blank lines that belonged around the chunk stay where they
+  were. The document then equals the one before the Delete, byte for byte.
+- **Redo** takes exactly those bytes out at that point (the by-name erase only when they are not there).
+- **Out of band.** When something outside the history changed the text on one side of the point (the anchor holds on
+  the other), the bytes still go at that point, with `ApplyCstRestoreChunkAt`'s glue rule (a newline only where a
+  non-space would touch the chunk). "Exact" means the text on both sides and the next chunk (or the document's end)
+  right after; then nothing is added.
+- **When neither neighbour stands where the anchor says**, the step refuses and the notice says why. A chunk is never
+  put back anywhere else, so a rasterizer or camera keeps its last-wins place or does not come back. The positional
+  route is left only for a record without an anchor (the capture check failed; the log says so at the remove): it
+  splices at the recorded index and refuses, with a notice, when that does not derive. The end-of-document fallback,
+  and its second attempt after a veto, are gone.
+
+**Pre-existing, fixed here: light edits did not round-trip.** The undo of a CST-routed light property edit wrote back
+the live light's `%g`-formatted value (`power 3` for `power 3.0`). The forward capture now keeps the parameter's own
+text in the chunk (when the chunk spells it at most once) and the undo writes that back, or removes the line the edit
+added. `AgentAppState`'s undo no longer appends a log reason itself (dead since `SceneEditor` writes the notice with
+it); the message is the user's notice.
+
+**Tests (`EntityTemplatesTest`).** T2e: the reviewer's two repros (`pnt_c` before `# the material`; `lgt_unused`
+before `# trailing comment` and `lgt_two`), byte for byte. T2f: the probe, deterministic: 20 fixed seeds x 24 steps
+of Duplicate, Delete and Duplicate Node on a fixture with comments and two lights (light property edits not among the
+steps); after every landed step, undo-all must give the original bytes and redo-all each step's bytes back:
+**431 steps checked, 431 exact, 0 inexact** (about 10 s). T2d: a record whose position does not derive refuses, with
+a notice, the document unchanged. T2g: a file light's and a template light's power edit undo byte for byte. T2c now
+says it covers only the last-chunk case. `AgentLiveCommitTest` 30 unchanged; `AgentHarnessEndpointTest` section 14
+checks a refused step's message is the user's notice with its reason.
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| Undo ignores the anchor (the positional route) | T2e (1) and (2) MONEY, the light-order check; T2f "every step ... exactly" (20 inexact of 97) |
+| The end-of-document fallback back on the positional route | T2d "refused, document unchanged, step kept, and a notice", "nothing was put back anywhere" |
+| Light undo writes the live value again | T2g (both MONEY checks, and the redo-undo one) |
+| No glue rule when one side changed out of band | `AgentLiveCommitTest` (last-chunk out-of-band append): "`obj`'s text is back in the Document after Undo", "the derived scene resolves `obj` again", "the reload resolves `obj`" |
+| The harness's refused message not the notice | section 14 "a step the window refuses answers with the user's notice and its reason" |
+| Redo erases by name again | none: the by-name erase gave the same bytes in every probe sequence; the anchored redo is kept as the same exact-bytes rule as the undo, without a discriminating test |
+
+**Suites (final tree of the follow-up).** `AgentHarnessEndpointTest` 695 (section 14: 108), `EntityTemplatesTest` 550 (the
+probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 385, `AgentLiveCommitTest` 897,
+`AgentSkillsTest` 628, `AgentCliStdioSuiteTest` (2 sub-suites), `SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest`
+428, `BuildParityTest` 36, `AgentChunkCrudTest` 4,550, `AgentStagedBuildTest` 744, `AgentRevertRevisionTest` 187,
+`AgentViewportReadTest` 463, `AgentCompletionHandoffTest` 649, `GeometryPanelJumpTest` 262, `ViewportPaneSchedulerTest` 909,
+`DeleteDuplicateGraphNodeTest` 181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `ViewportConfigAndPoseSuiteTest`
+(3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
+`tools/list` unchanged (GuiFull 59 tools, 66,627 bytes). No Swift or Objective-C changed in the follow-up.
 
 ### Q2 as built (2026-12-11)
 

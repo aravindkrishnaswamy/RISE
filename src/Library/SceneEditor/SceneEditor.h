@@ -218,7 +218,17 @@ namespace RISE
 		//! `wasRasterizer` applies to removes only.
 		void PushAgentChunkCrudEdit(
 			bool isInsert, const String& chunkName, const String& chunkKind, const String& chunkBytes,
-			int docIndex, bool wasRasterizer );
+			int docIndex, bool wasRasterizer, const std::string& removeAnchor = std::string() );
+
+		//! Doc 94 Q3 follow-up: describe the point `removedAt` (a byte offset into SerializeCst( post ), the
+		//! document just after a removal) by its neighbouring chunks and the exact text between them and it.
+		//! See SceneEdit::agentRemoveAnchor.
+		static std::string EncodeRemovalAnchor( const RISE::Cst::Document& post, std::size_t removedAt );
+		//! The byte offset in `text` that `anchor` names, or -1 with `why` when neither neighbour still stands
+		//! where the anchor says (the step then refuses: a chunk is never put back somewhere else).
+		//! `outExact`: the text on BOTH sides of the point is what the removal left (no out-of-band change).
+		static long ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
+		                                  const std::string& anchor, std::string& why, bool* outExact = nullptr );
 
 		//! Record an already-applied atomic batch chunk remove as one EditHistory entry
 		//! (clears redo; caller marks dirty). `priorDocText` is the Undo payload;
