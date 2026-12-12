@@ -3856,8 +3856,15 @@ static void TestQ4( const std::string& scenePath, const std::string& jobScenePat
 
 	// --- the user takes over: their pause, their play, their scrub.  Nothing of the harness's is restored after.
 	{
+		const double from = now();
 		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) the harness plays" );
+		// Its clock has the playhead (nothing to compare a restore against): only the takeover keeps it the user's.
+		Check( waitFor( [&]() { return std::fabs( now() - from ) > 0.15; }, 10000 ), "Q4 (premise) the harness's playback moves the playhead" );
 		Check( C.PlaybackPause(), "Q4 the user presses the transport's button (pause: the window's stopPreviewPlay)" );
+		const double pausedAt = now();
+		const JsonValue st0 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st0 ) && !st0.get( "changed" ).asBool( true ) && near( now(), pausedAt ) && !near( now(), from ),
+		       "Q4 MONEY: once the user paused it, stop does not take their playhead back to where the harness started: " + msg( st0 ) );
 		const JsonValue a = call( sid, "app_state", "{}" );
 		Check( !playing() && a.get( "timeline" ).get( "owner" ).asString() == "none" && !C.HarnessPlaysTimeline(),
 		       "Q4 the playback is the user's (stopped): " + msg( a.get( "timeline" ) ) );
