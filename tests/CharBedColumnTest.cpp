@@ -53,7 +53,8 @@ void MixedDeposition()
         return;
     }
     constexpr double dt = .5;
-    for (double t : {300.,317.25,350.,371.58}) {
+    for (double t : {300.,std::nextafter(300.,301.),317.25,350.,
+                     std::nextafter(371.58,370.),371.58}) {
         CellState bed;
         bed.temperatureK = t;
         CellForcing forcing;
@@ -87,6 +88,7 @@ void MixedDeposition()
                 }
             }
         }
+        std::cout.precision(17);
         std::cout << "Mixed deposition T=" << t << " K: " << refusals
                   << " refusals, " << drifts << " drifts (135 rate pairs, 3 roundings)\n";
         if (t == 300. || t == 371.58) {
