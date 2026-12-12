@@ -5514,7 +5514,7 @@ namespace RISE
 				}
 
 				//--------------------------------------------------------------
-				// new_scene {path, template?, discardUnsaved?}
+				// new_scene {path, template?, discardUnsaved?, root? (window only)}
 				//   -> {ok,path,root,headVersion,message}
 				//   Doc 92 S10, headless only: create `path` (relative to the
 				//   project root, .RISEscene, must not exist) from the empty
@@ -5537,6 +5537,14 @@ namespace RISE
 							templ = tv->asString();
 						}
 					}
+					// Doc 94 root approval: `root` (a broader folder to ask the user for) exists only in a window.
+					std::string rootArg;
+					if( const JsonValue* rv = params.find( "root" ) ) {
+						if( !rv->isNull() ) {
+							if( !rv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							rootArg = rv->asString();
+						}
+					}
 					bool discard = false;
 					if( const JsonValue* dv = params.find( "discardUnsaved" ) ) {
 						if( !dv->isNull() ) {
@@ -5555,8 +5563,11 @@ namespace RISE
 							return MakeError( idValue, kInvalidParams,
 								"Invalid params: unknown template `" + templ + "`; the only template is \"empty\"" );
 						return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
-							AgentSession::WindowSceneRequest::Kind::New, pv->asString() ) ) );
+							AgentSession::WindowSceneRequest::Kind::New, pv->asString(), rootArg ) ) );
 					}
+					if( !rootArg.empty() )
+						return MakeError( idValue, kInvalidParams,
+							"Invalid params: 'root' exists only in a RISE window (doc 94); a headless session's root is fixed" );
 					AgentSession::AgentNewSceneResult nr;
 					std::unique_ptr<AgentSession> fresh = s->NewScene( pv->asString(), templ, discard, nr );
 					if( fresh ) {
@@ -5573,7 +5584,7 @@ namespace RISE
 				}
 
 				//--------------------------------------------------------------
-				// open_scene {path} / close_scene {}
+				// open_scene {path, root?} / close_scene {}
 				//   -> {ok,status,path?,retriable,message}
 				//   Doc 94 Q2: the RISE window's scene, under Full control only
 				//   (AgentSession::RequestWindowScene; the endpoint asks the
@@ -5588,8 +5599,15 @@ namespace RISE
 					if( !pv || !pv->isString() || pv->asString().empty() )
 						return MakeError( idValue, kInvalidParams,
 							"Invalid params: 'path' (string, an existing .RISEscene path relative to the project root) is required" );
+					std::string rootArg;   // doc 94 root approval
+					if( const JsonValue* rv = params.find( "root" ) ) {
+						if( !rv->isNull() ) {
+							if( !rv->isString() ) return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							rootArg = rv->asString();
+						}
+					}
 					return MakeSuccess( idValue, WindowSceneJson_( s->RequestWindowScene(
-						AgentSession::WindowSceneRequest::Kind::Open, pv->asString() ) ) );
+						AgentSession::WindowSceneRequest::Kind::Open, pv->asString(), rootArg ) ) );
 				}
 				if( m == "close_scene" ) {
 					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );

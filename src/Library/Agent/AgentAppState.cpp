@@ -372,6 +372,17 @@ namespace RISE
 				}
 				if( st.sceneRead ) scene.set( "headVersion", HeadJson( st.head ) );
 				result.set( "scene", scene );
+				// Doc 94 root approval: a folder request the user has not answered yet, or just declined.
+				if( s.GetWindowRootRequestReader() ) {
+					AgentSession::WindowRootRequestView v;
+					if( s.GetWindowRootRequestReader()( v ) ) {
+						JsonValue rq = JsonValue::MakeObject();
+						rq.set( "folder", Str( v.folder ) );
+						rq.set( "label", Str( v.label ) );
+						rq.set( "state", Str( v.state ) );
+						result.set( "rootRequest", rq );
+					}
+				}
 
 				if( st.sceneRead ) {
 					JsonValue history = JsonValue::MakeObject();

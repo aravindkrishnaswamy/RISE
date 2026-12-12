@@ -214,7 +214,9 @@ namespace RISE
 				std::string message;
 				std::string path;
 			};
-			typedef std::function<ScenelessSceneAnswer( int kind, const std::string& rel, const std::string& label )> ScenelessWindowHost;
+			//! `path` relative to the root or absolute, `rootArg` the optional `root` argument (doc 94 root approval).
+			typedef std::function<ScenelessSceneAnswer( int kind, const std::string& path, const std::string& rootArg,
+			                                            const std::string& label )> ScenelessWindowHost;
 			void SetScenelessWindowHost( ScenelessWindowHost host ) { mScenelessWindow = std::move( host ); }
 			//! Doc 94 Q2 + Q1: what app_state answers in such a window (the host knows the root and why there is
 			//! no scene); read_log needs no scene and goes through the dispatcher.

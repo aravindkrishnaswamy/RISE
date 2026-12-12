@@ -1965,11 +1965,13 @@ int main()
 			JsonValue env = ParseResponse( a.HandleLine( Req( 9050, "tools/list", JsonValue::MakeObject() ) ), 9050 );
 			const JsonValue& tools = env.get( "result" ).get( "tools" );
 			bool open = false, close = false, nw = false, discard = false;
+			int withRoot = 0;   // doc 94 root approval: `root` on open_scene / new_scene, GuiFull only
 			for( std::size_t i = 0; i < tools.size(); ++i ) {
 				const std::string n = tools.at( i ).get( "name" ).asString();
 				open = open || n == "open_scene";
 				close = close || n == "close_scene";
 				if( n == "new_scene" ) { nw = true; discard = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "discardUnsaved" ); }
+				if( ( n == "new_scene" || n == "open_scene" ) && tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "root" ) ) ++withRoot;
 				if( ( n == "open_scene" || n == "close_scene" || n == "new_scene" ) && w.cls == McpSessionClass::GuiFull )
 					std::printf( "    GuiFull %-12s %zu bytes\n", n.c_str(), JsonSerialize( tools.at( i ) ).size() );
 				if( n == "open_scene" || n == "close_scene" )
@@ -1981,6 +1983,18 @@ int main()
 			       ( w.openClose ? " lists open_scene and close_scene" : " hides open_scene and close_scene" ) );
 			Check( nw == w.newScene && discard == w.discard, std::string( "Q2 " ) + w.label + " new_scene " +
 			       ( !w.newScene ? "hidden" : w.discard ? "listed with discardUnsaved" : "listed WITHOUT discardUnsaved" ) );
+			Check( withRoot == ( w.cls == McpSessionClass::GuiFull ? 2 : 0 ), std::string( "RA " ) + w.label +
+			       ( w.cls == McpSessionClass::GuiFull ? " open_scene and new_scene take `root`" : " lists no `root` (only a window asks its user for a folder)" ) );
+		}
+		{
+			AgentMcpAdapter h( nullptr, AgentAutonomy::Commit, McpSessionClass::Headless );
+			JsonValue hargs = JsonValue::MakeObject();
+			hargs.set( "path", JsonValue::MakeString( "n.RISEscene" ) );
+			hargs.set( "root", JsonValue::MakeString( "/" ) );
+			JsonValue hr = ParseResponse( h.HandleLine( ReqToolCall( 9059, "new_scene", hargs ) ), 9059 );
+			Check( hr.has( "error" ) && hr.get( "error" ).get( "code" ).asNumber() == -32602 &&
+			       hr.get( "error" ).get( "message" ).asString().find( "root" ) != std::string::npos,
+			       "RA Headless new_scene{root} is -32602 (a headless root is fixed; strict arguments)" );
 		}
 		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
 		JsonValue args = JsonValue::MakeObject();
