@@ -11,8 +11,9 @@ so this file is enough to resume the work. If the two ever disagree, change
 this file, not the outside copy.
 
 - Branch: `multi-simulation-molecular-interaction`
-- Status below is as of the end of Phase 0 (2026-12-10): commits `e7baeac56`
-  (slice 1a, on Windows) and `a0f3f7ee8` onward, on top of master `bc962e0d2`.
+- Status below is as of 2026-12-12: Phase 0 (commits `e7baeac56` onward, on
+  top of master `bc962e0d2`), Phase 1 and the first Phase 2 pieces (bed column,
+  light) merged on top of `ac7b3786a`.
 - Phases run in order: 0 → 1 → 2 → 3 → 4. Do **not** start Phase 1
   (`dispersed.parcels`) until every Phase 0 gate passes cleanly.
 
@@ -32,10 +33,17 @@ checks (about 20 minutes on Metal): every result-affecting fire option but
 certified fuels run concurrently past the EOS table bound. (`pilot_duration` first
 acts after about 2.1 s; `FireCaseTest` checks its setpoint.)
 
-**Next:** Phase 1, `dispersed.parcels` (Appendix A §3, §5.2, §7 Phase 1). Its
-first step is to design and append the Phase 1 `IJob` slots
-(`AddSimulatedPointsGeometryV2`, `AddSimulatedPointsGeometryFromSimulationV2`;
-decision 5) with their parameter lists.
+**Phase 1 is done on macOS** with the narrowed scope below, and Phase 2 has
+started: the standalone char-bed column and the light work (`BlackBodyPainter`
+V2, simulated-points V2 geometry, power-grid sampling) are merged; the companion
+adapter, Mie steam and the wiring of the bed into a group are not. See
+[Phases 1 and 2 decisions](#phases-1-and-2-decisions-2026-12-12).
+
+**Next:** the rest of Phase 2 (Appendix A §7 Phase 2): the `preview_only`
+staggered companion adapter, which is also where the fire-specific carrier
+bounds and the `|Δt S_div| ≤ 0.45` check start to apply, then wiring the bed
+column into it. The Phase 3 `V2` substance records exist as inert data on a
+local Codex branch (`codex/phase3-records`) and wait for Phase 3.
 
 **Deferred (owner decisions; not blocking Phase 1):**
 
@@ -179,13 +187,13 @@ pre-existing `CstDeriveGoldenTest` coverage gap above); the 16 heavy fire and
 simulation gates pass. `tests/TestChildProcess.h` compiles and runs on POSIX; the
 V1 MSL kernel strings, `R216KernelAccepted` and `R220KernelSHA` are unchanged.
 
-## Status by phase (end of Phase 0, 2026-12-10)
+## Status by phase (2026-12-12)
 
 | Phase | Scope (spec §7) | Status |
 |---|---|---|
 | 0 | Native Windows, OpenVDB-free, reentrant, rollback-capable CPU `fire.methane` v6 | **done on macOS** (slices 1–3); slice 4 and Windows-only work deferred (decision 4) |
-| 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | not started (next) |
-| 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | not started |
+| 1 | `dispersed.parcels` substance solver, conservation ports, dyadic `SimulationGroup` | **done on macOS**, narrowed scope (see below) |
+| 2 | `preview_only` staggered companion prototype (Mie steam, 2D char-bed quench) | **partial**: char-bed column and light work merged; companion adapter, Mie steam and bed wiring not started (next) |
 | 3 | Certified 11-component 3-stream $(Z_f, Z_w)$ manifold, `V2` records, implicit predictive coupling | not started |
 | 4 | Staggered 4-solver `liquid.mac` + PSD-sheet `cloth.shell` bridges + showcase | not started |
 
@@ -418,6 +426,48 @@ Appendix A's revision note.
   - No new hidden `static thread_local` caches outside `ExpressionMemo::Tables`.
   - `IJob` changes only append at the tail.
   - Compiler warnings are bugs.
+
+## Phases 1 and 2 decisions (2026-12-12)
+
+Phase 1 and the first Phase 2 pieces were built by Codex in parallel lanes,
+reviewed independently (20 findings, all fixed), then re-reviewed. The owner
+decided:
+
+- **Phase 1 scope is narrowed.** In scope: rate-based emission with exact
+  decimal birth times, affine grid exchange with conservative source transfer,
+  RAM admission (including an unconditional 128³ CPU test, which needs about
+  3.5 GB), field deposition and `preview_only` surrogate species routing.
+  Deferred:
+  - Thermodynamics stay at the reference pressure (the nine medium channels
+    carry no pressure; `Configure` refuses rather than extrapolating).
+  - Generic carriers keep the [2, 200] kg/kmol molar-mass bounds. The fire
+    bounds [16, 45] and `|Δt_macro S_div| ≤ 0.45` need a fire manifold, the
+    two-way fire ports and the fire EOS, so they arrive with the Phase 2
+    companion adapter and the Phase 3 predictive source authority.
+- **`IJob` tail.** The two simulated-points V2 slots moved from Phase 1 to the
+  light work in Phase 2. The tail after `RemoveScalarPainter` is now
+  `AddSimulatedGridScalarPainter`, `AddSimulatedGridScalarPainterFromSimulation`,
+  `AddSimulatedPointsGeometryV2`, `AddSimulatedPointsGeometryFromSimulationV2`,
+  `AddBlackBodyPainterV2`; every options type starts with
+  `std::uint32_t version = 1`.
+- **Particle births do not split substeps.** Every parcel born inside a substep
+  joins it at once and advances only from its exact birth time. Splitting the
+  substep at each birth re-stepped the whole population per birth, so cost grew
+  with the square of the parcel count.
+- **A producer may outlive its receiver.** Dose still in flight to a finished
+  receiver is dropped and reported (`SimulationGroup::DroppedDoses()`, printed
+  by `rise-sim`), not an error.
+- **Char-bed column.** The saturation (boiling) solve is opt-in; the default
+  keeps prescribed rates. Gas cooling the floor could not deliver is banked and
+  repaid at most one extra convective dose per step, and the bank is cleared
+  once the bed reaches the gas temperature, so a stale balance never heats the
+  bed later.
+- **Light.** Every luminary, and every emitter's own power average, estimates
+  power on a 32×32 grid (it was 10×10); the power floor stays particle-only.
+  Existing scenes render identically; spatially varying emitters change only in
+  noise. Direct C++ callers of `BlackBodyPainterV2Options` get
+  `normalize = false` (absolute per-nm radiance); scene files keep V1's
+  `normalize = true` default.
 
 ## Windows test baseline
 
