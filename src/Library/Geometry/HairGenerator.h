@@ -8,8 +8,11 @@
 //
 //  WHERE THIS RUNS.  Never at parse time.  `HairGeometry`'s deferred-
 //  groom constructor stores the recipe and `HairGeometry::Realize()`
-//  calls `GenerateHairStrands` once, single-threaded, before the
-//  parallel rasterize -- the same deferred-build contract
+//  calls `GenerateHairStrands` once, before the parallel rasterize
+//  (a painter-free groom grows its candidate ranges on
+//  GlobalThreadPool(), with the same strands in the same order as one
+//  loop would grow them; a groom with a bound painter grows on the
+//  calling thread) -- the same deferred-build contract
 //  `DisplacedGeometry` uses for its tessellate+displace bake
 //  (IGeometry.h's Realize() contract; DisplacedGeometry.cpp).  Three
 //  reasons, all from the design: generation needs the RESOLVED base
