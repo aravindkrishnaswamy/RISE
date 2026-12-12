@@ -15,15 +15,17 @@ bool Validate(const Materials& m,const CellState& s,const CellForcing& f,const O
  if(!m.charcoal.Validate(error)||!m.water.Validate(error)||!m.fuel.Validate(error))return false;
  if(m.charcoal.hasVaporPhase||!m.water.hasVaporPhase||!m.fuel.hasVaporPhase||m.water.phase!=Parcels::SubstancePhase::Liquid||m.fuel.phase!=Parcels::SubstancePhase::Liquid)
   return Fail(error,"bed requires inert char and liquid water/fuel thermodynamic records");
+ if (!Nonnegative(s.pendingCoolingJPerM2))
+    return Fail(error,"pending bed cooling must be finite and nonnegative");
  if(!Nonnegative(s.charMassKGPerM2)||!Nonnegative(s.waterMassKGPerM2)||!Nonnegative(s.fuelMassKGPerM2)||!(s.charMassKGPerM2+s.waterMassKGPerM2+s.fuelMassKGPerM2>0))
   return Fail(error,"bed masses must be finite, nonnegative and not all zero");
- if(!std::isfinite(dt)||!(dt>0)||!std::isfinite(o.minimumTemperatureK)||!std::isfinite(o.maximumTemperatureK)||o.minimumTemperatureK<300||o.maximumTemperatureK>5000||o.minimumTemperatureK>o.maximumTemperatureK||!std::isfinite(s.temperatureK)||s.temperatureK<o.minimumTemperatureK||s.temperatureK>o.maximumTemperatureK||!Nonnegative(o.emissivity)||o.emissivity>1)
+ if(!std::isfinite(dt)||!(dt>0)||!std::isfinite(o.minimumTemperatureK)||!std::isfinite(o.maximumTemperatureK)||o.minimumTemperatureK<250||o.maximumTemperatureK>5000||o.minimumTemperatureK>o.maximumTemperatureK||!std::isfinite(s.temperatureK)||s.temperatureK<o.minimumTemperatureK||s.temperatureK>o.maximumTemperatureK||!Nonnegative(o.emissivity)||o.emissivity>1)
   return Fail(error,"invalid bed interval, temperature bounds or emissivity");
  if((s.waterMassKGPerM2>0&&s.temperatureK>m.water.boilingTemperature)||(s.fuelMassKGPerM2>0&&s.temperatureK>m.fuel.boilingTemperature))
   return Fail(error,"initial retained liquid exceeds its boiling temperature");
- if(!Temperature(f.gasTemperatureK)||f.gasTemperatureK<300||!Nonnegative(f.incidentRadiationWPerM2)||!Nonnegative(f.convectionWPerM2K)||!Nonnegative(f.waterDepositionKGPerM2S)||!Nonnegative(f.fuelDepositionKGPerM2S)||!std::isfinite(f.depositionEnthalpyWPerM2)||!Nonnegative(f.requestedWaterEvaporationKGPerM2S)||!Nonnegative(f.requestedPyrolysisKGPerM2S)||!Nonnegative(f.pyrolysisExcessJPerKG)||!std::isfinite(f.cellHeightM)||!(f.cellHeightM>0)||!Nonnegative(f.gasHeadroomAboveFloorJPerM3))
+ if(!Temperature(f.gasTemperatureK)||f.gasTemperatureK<o.minimumTemperatureK||!Nonnegative(f.incidentRadiationWPerM2)||!Nonnegative(f.convectionWPerM2K)||!Nonnegative(f.waterDepositionKGPerM2S)||!Nonnegative(f.fuelDepositionKGPerM2S)||!std::isfinite(f.depositionEnthalpyWPerM2)||!Nonnegative(f.requestedWaterEvaporationKGPerM2S)||!Nonnegative(f.requestedPyrolysisKGPerM2S)||!Nonnegative(f.pyrolysisExcessJPerKG)||!std::isfinite(f.cellHeightM)||!(f.cellHeightM>0)||!Nonnegative(f.gasHeadroomAboveFloorJPerM3))
   return Fail(error,"invalid bed forcing or gas cooling headroom");
- if(f.gasTemperatureK==300&&f.gasHeadroomAboveFloorJPerM3!=0)return Fail(error,"gas at the300K floor has no cooling headroom");
+ if(f.gasTemperatureK==o.minimumTemperatureK&&f.gasHeadroomAboveFloorJPerM3!=0)return Fail(error,"gas at the temperature floor has no cooling headroom");
  return true;
 }
 }
@@ -62,7 +64,21 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  double fuelRate = std::min(f.requestedPyrolysisKGPerM2S,fuelLimit);
  double lo=o.minimumTemperatureK,hi=o.maximumTemperatureK;
  const double coolingLimit=f.gasHeadroomAboveFloorJPerM3*f.cellHeightM/dt;
- const auto wall=[&](double t){return std::max(f.convectionWPerM2K*(t-f.gasTemperatureK),-coolingLimit);};
+ // The bank is a deferred gas-to-bed transfer, not heat already received.
+ // New convection gets first use of gas headroom. Limit repayment to one
+ // additional convective dose so it vanishes continuously at equilibrium
+ // and the implicit residual remains monotone even as heat flow reverses.
+ const auto convection = [&](double t) {
+    return f.convectionWPerM2K*(t-f.gasTemperatureK);
+ };
+ const auto repayment = [&](double q) {
+    const double spare = std::max(0.0,std::min(-q,coolingLimit+q));
+    return std::min(s.pendingCoolingJPerM2,dt*spare);
+ };
+ const auto wall = [&](double t) {
+    const double q = convection(t);
+    return std::max(q-repayment(q)/dt,-coolingLimit);
+ };
  const auto radiation=[&](double t){return o.emissivity*(f.incidentRadiationWPerM2-Black(t));};
  const double initialCharH=m.charcoal.CondensedEnthalpy(s.temperatureK);
  const auto residual = [&](double t, bool checkEndpoint = false) {
@@ -163,7 +179,12 @@ bool AdvanceCell(const Materials& m,const CellState& s,const CellForcing& f,cons
  result.waterVaporEnthalpyWPerM3=result.waterVaporSourceKGPerM3S*m.water.VaporEnthalpy(temperature);
  result.fuelVaporEnthalpyWPerM3=result.fuelVaporSourceKGPerM3S*m.fuel.VaporEnthalpy(temperature);
  result.radiationNetWPerM2=radiation(temperature);result.pyrolysisReactionWPerM2=fuelRate*f.pyrolysisExcessJPerKG;
- result.unextractedCoolingJPerM2=std::max(0.0,wall(temperature)-f.convectionWPerM2K*(temperature-f.gasTemperatureK))*dt;
+ const double requestedWall = convection(temperature);
+ result.unextractedCoolingJPerM2 = std::max(0.0,-coolingLimit-requestedWall)*dt;
+ result.state.pendingCoolingJPerM2 = (s.pendingCoolingJPerM2-repayment(requestedWall))
+                                    + result.unextractedCoolingJPerM2;
+ if (!std::isfinite(result.state.pendingCoolingJPerM2))
+    return Fail(error,"pending bed cooling overflows");
  for(double v:{result.initialEnthalpyJPerM2,result.finalEnthalpyJPerM2,waterRate,fuelRate,result.waterVaporSourceKGPerM3S,result.fuelVaporSourceKGPerM3S,result.floorHeatingWPerM3,result.waterVaporEnthalpyWPerM3,result.fuelVaporEnthalpyWPerM3,result.radiationNetWPerM2,result.pyrolysisReactionWPerM2,result.unextractedCoolingJPerM2})
   if(!std::isfinite(v))return Fail(error,"bed source result overflows");
  output=std::move(result);return true;
