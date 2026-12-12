@@ -1565,6 +1565,18 @@ void TestRigidSpanIsTheTimeline(const fs::path& root)
 	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
 	Check( te > ts && nf == 7, "the keyframes' implicit default animation does not hide the rigid cache's span and 7 frames",
 		std::to_string( ts ) + " " + std::to_string( te ) + " " + std::to_string( nf ) );
+	// A re-derive replaces the object's span (not appends): with the cache gone, the span goes with it.
+	bool changed = false;
+	std::string refreshError;
+	Check( scene.J()->RefreshTransformSources( changed, refreshError ), "a refresh with the same cache succeeds", refreshError );
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( te > ts && nf == 7, "a refresh does not stack a second span", std::to_string( nf ) );
+	std::error_code ec;
+	fs::remove_all( root/"rigidspan"/"caches", ec );
+	scene.J()->RefreshTransformSources( changed, refreshError );
+	scene.job->GetAnimationOptions( ts, te, nf, df, inv );
+	Check( ts == 0 && te == 1 && nf == 30, "the cache cleared: the span follows to the default timeline",
+		std::to_string( ts ) + " " + std::to_string( te ) + " " + std::to_string( nf ) );
 }
 
 } // namespace
