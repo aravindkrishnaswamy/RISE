@@ -348,8 +348,10 @@ why (it is never invented).
 - `pause` halts the caller's clock where it is (its live run stays attached, as P5's run at its end does).
   Nothing of the caller's playing: a no-op, `changed:false` with a `note`.
 - `stop` ends what the session did to the timeline: its clock stops, its live run ends (`sim_live_stop`'s
-  path), and the playhead goes back to `restoreTime`. It is what the session's end does, while the session
-  goes on.
+  path), and the playhead goes back to `restoreTime`. It is what the session's end does (`EndHarnessSession`),
+  while the session goes on, and like it never half done: a render that claims the scene after the checks
+  answers `ok:true, pending:true` (the clock is stopped; the run's end and the restore follow when the render
+  ends).
 
 **One model with the live verbs.** `sim_live_start` / `sim_live_stop` / `sim_seek` are kept (no client breaks)
 and share the state: a harness's clock is its live run's or its timeline playback's; `sim_seek` and
@@ -364,6 +366,9 @@ playback is `another_harness` (retriable), the user's drag `user_scrubbing`, a r
 The window's transport adopts a harness's timeline playback as it adopts its live run (`PollPlayhead`'s
 `harnessPlays`), and its options poll does not stop it (`harnessDrivesPlayback`); adopting only reads, pressing
 the button is the takeover. With nothing playing after a takeover a harness may seek again (P5's rule).
+The window stops the USER's playback when the timeline's range is edited; a harness's it must not stop (that
+would hand it to the user), so `PollPlayhead` re-ranges a harness's timeline clock instead (review fix: it kept
+the range it had at play, and parked at a shortened end for the rest of each old loop).
 
 **The playhead lease.** The first seek, play or live start of a session remembers where the user had the
 playhead (`mHarnessLeaseTime`); a later session takes the lease over with that time. `stop` and the session's
@@ -372,9 +377,13 @@ put the playhead back there, clamped to the timeline (an edit may have shortened
 and the window's poll shows it. Not restored:
 - after the user touched the transport (the lease is dropped: the playhead is where they put it);
 - when something else moved the playhead after the harness last left it (`mHarnessLeftTime`: the user's Cmd-Z
-  of a time change, the window's clamp after an edit shortened the timeline). The harness's own clock running
-  to the end does not count: its clock had the playhead.
-A live run's end first puts the playhead back where the run found it (P5), then the lease. Behind a render the
+  of a time change, the window's clamp after an edit shortened the timeline). While the harness's own clock
+  has the playhead there is nothing to compare; a clock that stopped by itself (a play without loop ran to its
+  end) left it at the last time it showed (`PlaybackStatus::time`), so the user's Cmd-Z after it counts (review
+  fix: it was restored over).
+A live run's end first puts the playhead back where the run found it (P5), clamped into the timeline, and the
+lease goes on from there (review fix: it was recorded before the clamp, so a clamp of the harness's own read as
+someone else's move). Behind a render the
 restore waits on a thread of its own (`mTimelineEnding`, retried every 20 ms, joined at shutdown); a revoke
 never waits for it. Repeated seeks are one activity row (`timeline`, subject `seek`: "seek to 5.75 s (13
 calls)"), as are repeated plays or pauses; each row is the client's, with no undo label.
@@ -388,10 +397,16 @@ no step was added, Cmd-Z undoes the user's edit with its Redo kept through the w
 
 **Renders follow the playhead (the P5 gap, fixed here: contained).** `Job::Rasterize()` poses a scene with
 simulated geometry or time-varying media through the prepared path at the animation's START, and the prepared
-path evaluates every keyframe there too. A window session's `render` now calls `RasterizeAtSceneTime` with the
-controller's scene time, as the window's own production render does (`RequestProductionRender`); headless keeps
-the start. `render_job_start` from a window records the playhead (`RenderJobRequest::sceneTime`, `job.sceneTime`
-in every job answer) and the worker poses the animator there (`SetSceneTimeForPreview`), regenerates photon maps
+path evaluates every keyframe there too. A window session's `render` now gives such a scene the controller's
+scene time (`RasterizeAtSceneTime`), with the same test as the window's `RequestProductionRender`
+(`HasTimeVaryingMedia() || SceneBindsSimulatedMesh`); any other scene still renders through `Rasterize()`, already
+posed at the playhead by the scrub path (review fix: the first version called `RasterizeAtSceneTime` for every
+window render and bypassed the `Rasterize()` seams three render suites observe). Unlike the window's production
+render (`RISEBridge rasterizeAtSceneTime`), an agent `render` does not call `SetSceneTime`: photon maps are not
+regenerated at the playhead (an agent render is a capped preview; its photon maps are those last traced). Headless
+keeps the start. `render_job_start` from a window records the playhead, read with the document snapshot under the same scene
+lock and clamped to the timeline that snapshot describes (`ReadAgentSceneSnapshot`'s `outSceneTime`;
+`RenderJobRequest::sceneTime`, `job.sceneTime` in every job answer) and the worker poses the animator there (`SetSceneTimeForPreview`), regenerates photon maps
 there (`SetSceneTime`) and renders through `RasterizeAtSceneTime`. Draft, objectmap and view-mode renders rasterize
 the scene as the viewport last posed it (not prepared; not changed, and not tested here). The in-app agent's `render`
 follows the playhead too (it shares the session code; `kToolDefs` is unchanged).
@@ -451,3 +466,22 @@ app. The library half of each is tested with the test thread as the window (`Pol
 `SimulationToRenderJourneyTest` J1 22, `SceneEditorBasicsSuiteTest` (4), `SimulatedPointsGeometryTest` 65,
 `RenderJobManagerTest` 227, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing;
 `tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
+
+### Q4 review round 1 (2026-12-11)
+
+Two P1s and six P3s, all fixed on `q4-timeline` (the fixes are described in place above).
+
+| Finding | Fix | Red-proof (mutation: failing assertions) |
+|---|---|---|
+| P1: `render` called `RasterizeAtSceneTime` for every window render, bypassing the `Rasterize()` seams of AgentRenderAsyncTest (18), AgentProposeRenderTest (2), PainterPreviewTest (4) | `RasterizeAtSceneTime` only for a time-varying scene, `RequestProductionRender`'s test. Every Job seam in the three suites now wraps both calls, and their controller-attached cases run again on a time-varying scene (an unbaked, hidden simulated mesh: the same images): AgentRenderAsyncTest's whole suite twice, AgentProposeRenderTest's pre-S2 hardening, PainterPreviewTest's render-owns-scene refusal | The seams' `RasterizeAtSceneTime` bypassing the seam: exactly the reviewer's 18 / 2 / 4 failures, now in the time-varying passes. The first version again (every window render through `RasterizeAtSceneTime`): the three suites stay green, as they must now. `render` back to `Rasterize()` alone: "Q4 MONEY: render draws the moment the playhead shows" |
+| (found by the fix) `SceneBindsSimulatedMesh` let a later object clear an earlier match (`EnumerateObjects` ignores the callback's stop), so a scene whose last object by name was not simulated read as static: the window's production render posed it at the start, and its Play button hid. Pre-existing | `found` only ever set | The old assignment: "Q4 MONEY: render draws the moment the playhead shows" (7.153 at 0 and at 10) |
+| P1: the lease restored over the user's Cmd-Z after a harness play ran to its end | A stopped clock's last shown time is where the harness left the playhead | Without it: "Q4 MONEY: revoke after the harness's playback ran to its end leaves the user's Cmd-Z alone" (8, the user's Cmd-Z had put it at 1) |
+| P3: `EndHarnessRunLocked_` recorded the left time before its clamp | After it | Before it: "Q4 MONEY: the clamp was the harness's own: the session's end still gives the user their 2" (5) |
+| P3: a looping harness play kept its old range | `PollPlayhead` re-ranges it (`FollowHarnessRangeLocked_`, try-locks only) | Without it: "the window's poll gives the harness's clock the new range" (end 10), "MONEY: it wraps at the new end, never past it" (highest 10) |
+| P3: `stop` could half apply and answer `ok:false` | `stop` is `EndHarnessSession` after the checks: `ok:true, pending:true` when a render holds up the rest (test seam `ForTest_OnHarnessStopAdmitted`) | `ok` tied to finishing: "MONEY: stop answers ok with what is pending" |
+| P3: photon maps | Not regenerated by an agent `render`; doc says so (above) | doc only |
+| P3: `render_job_start` read the playhead apart from the snapshot, unclamped | `ReadAgentSceneSnapshot( ..., &sceneTime )`: one lock, clamped to that snapshot's timeline | Unclamped: "Q4 a job's playhead is clamped to the timeline of its snapshot" (8 with the end at 5) |
+| P3: docs | doc 93 P5's open item and its `sim_seek` paragraph; `timeline.md` reasons `invalid`, `unsupported`, `refused`, `pending`, range following | |
+
+Several mutations shared one build where their assertions are disjoint (the run-out restore, the re-range and
+`stop`; the left-time order and the job clamp). New checks in section 15: 136 (was 112).

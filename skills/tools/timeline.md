@@ -17,9 +17,9 @@ Every call answers with the timeline after it, so you rarely need `app_state` as
 Actions:
 
 - `seek {time}`: move the playhead (clamped to the timeline, and to your live run's latest frame). With nothing playing it moves the playhead the user sees; this is how you look at a moment with `read_viewport` or `render`. While your own playback plays, the clock jumps there.
-- `play {fps?, loop?}`: play from the playhead (from the start when it sits at the end). Without `fps` the Play button's rate applies: a scene with simulations or simulated media plays in real time on the timeline's frame grid, an ordinary animation one authored frame per 1/30 s. `loop` (default false) wraps at the end; your live run plays once, so `loop` is refused while it is attached. Playing again while yours plays changes its rate.
+- `play {fps?, loop?}`: play from the playhead (from the start when it sits at the end). If the user edits the timeline's range while it plays, your playback follows the new range. Without `fps` the Play button's rate applies: a scene with simulations or simulated media plays in real time on the timeline's frame grid, an ordinary animation one authored frame per 1/30 s. `loop` (default false) wraps at the end; your live run plays once, so `loop` is refused while it is attached. Playing again while yours plays changes its rate.
 - `pause`: halt your playback where it is (your live run stays attached). Pausing nothing of yours is a no-op (`changed:false`).
-- `stop`: end what you did to the timeline: your playback stops, your live run ends (as `sim_live_stop`), and the playhead goes back to `restoreTime`.
+- `stop`: end what you did to the timeline: your playback stops, your live run ends (as `sim_live_stop`), and the playhead goes back to `restoreTime`. If a render claims the scene in the middle, the answer is `ok` with `pending:true`: your playback has stopped, and the rest is done when the render ends.
 
 Whose playback it is:
 
@@ -40,6 +40,9 @@ No call is an undo step: seeks and playback leave the user's undo and redo alone
 - `no_animation`: `play` on a scene with nothing to play.
 - `live_run_plays_once`: `loop` with your live run attached.
 - `busy`, `closing`: retry, or access is being changed.
+- `invalid`: an argument the controller refused (`fps` out of range).
+- `unsupported`: not a Full-control window session (headless has no playhead).
+- `refused`: anything else the window refused; `message` says what.
 
 Arguments that do not belong to the action (`time` on play, `fps` on pause, ...) are `-32602`.
 
