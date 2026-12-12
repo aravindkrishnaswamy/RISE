@@ -19,6 +19,8 @@
 #define RISE_HYPERSPECTRAL_RADIOMETRIC_RASTERIZER_H
 
 #include "Rasterizer.h"
+#include "FrameStore.h"
+#include <atomic>
 #include "RadiometricFilm.h"
 #include "../Utilities/StabilityConfig.h"
 #include "../Utilities/SMSConfig.h"
@@ -97,12 +99,21 @@ namespace RISE
 			HyperspectralRadiometricConfig config;
 
 			mutable std::string                       lastError;
-			mutable bool                              lastCompleted;
+			mutable std::atomic<bool>                 lastCompleted;
 			mutable std::vector<RadiometricSnapshot>  lastSnapshots;
 			mutable std::string                       lastManifestPath;
 			mutable std::vector<double>               lastDerivedObservable;
 			mutable std::string                       lastDerivedObservablePath;
 
+			mutable FrameStoreOutput::Metadata fireMetadata;
+			mutable const IScene* fireAuthorizedScene = nullptr;
+			mutable FireRenderPreflightAuthorization fireAuthorization = FireRenderPreflightAuthorization::None;
+			mutable std::string fireBinding;
+			mutable bool fireMetadataLeased = false;
+			bool BeginFireMetadataLease(const IScene&, FireRenderPreflightAuthorization) const;
+			bool ValidateFireMetadataLease(const IScene&) const;
+			void EndFireMetadataLease() const;
+			bool PrepareInputs(const IScene&, Scalar, const Rect*, IRenderPreparationController&) const;
 			virtual ~HyperspectralRadiometricRasterizer();
 
 			bool ResolveWavelengths(
@@ -151,7 +162,16 @@ namespace RISE
 				IRasterizeSequence* pRasterSequence
 				) const override;
 
-			bool LastRenderCompleted() const override { return lastCompleted; }
+			unsigned int PredictTimeToRasterizeScenePrepared(const IScene&, const ISampling2D&, unsigned int*, Scalar, IRenderPreparationController&) const override;
+			void RasterizeScenePrepared(const IScene&, Scalar, IRenderPreparationController&, const Rect*, IRasterizeSequence*) const override;
+			void RasterizeSceneAnimationPrepared(const IScene&, Scalar, Scalar, unsigned int, bool, bool, IRenderPreparationController&, const Rect*, const unsigned int*, IRasterizeSequence*) const override;
+			using Rasterizer::SupportsFireMediaTransport;
+			bool SupportsFireMediaTransport(const IScene&) const;
+			bool SetPreparedFireMetadata(const FrameStoreOutput::Metadata&) const;
+			FrameStoreOutput::Metadata PreparedFireMetadata() const;
+			void ClearFireAuthorization() const;
+			bool AuthorizeFireMetadata(const IScene&, FireRenderPreflightAuthorization) const;
+			bool LastRenderCompleted() const override { return lastCompleted.load(std::memory_order_acquire); }
 			const std::string& LastError() const noexcept { return lastError; }
 			const std::vector<RadiometricSnapshot>& LastSnapshots() const noexcept { return lastSnapshots; }
 			const std::string& LastManifestPath() const noexcept { return lastManifestPath; }

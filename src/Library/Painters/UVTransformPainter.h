@@ -94,6 +94,7 @@ namespace RISE
 			}
 
 		public:
+            const IPainter& GetEmissionSource() const { return source; }
 			UVTransformPainter(
 				const IPainter& src,
 				Scalar          offset_u,

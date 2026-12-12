@@ -18,6 +18,29 @@ Decoding rejects malformed counts, arithmetic overflow, out-of-range boxes, over
 
 The independent golden fixture in tests/SimulationGridTest.cpp fixes field ordering, endian and activity independently of production encoding. Wrong-frame integrity remains the responsibility of the enclosing manifest reader.
 
+## Coupling grids and conserved dose
+
+`CanonicalizeSparseGridPair` aligns two iterates in memory. For each matching channel, check units, component
+count, origin, dimensions and index-to-world transform. Cover the union of stored blocks with 8×8×8 bricks,
+rounding signed cell coordinates down to multiples of eight and clipping each brick to the channel domain.
+Use the wire block order and dense x-fastest ordering above. Expand constant blocks. Use each input's own
+background bits at missing or inactive samples, then set both activity masks to their bitwise union.
+This rule applies to coupling arithmetic only. A native frame round trip still preserves inactive values
+and the authored partition.
+
+A channel accepting an integral dose carries a rate. The host tracks residual dose in binary64 across
+changes to the active bricks. Companion transfers extend target support to include the source. In the
+group state.v2 and stream.v2 `carry_dose` entries, a grid layout is itself a `grid.v1` payload. Read
+three binary64 background slots per channel followed by that channel's block values in dense tuple order.
+An absent brick uses the residual background. Bricks equal to this background may be omitted. A zero
+ledger needs no entry. The simQuanta clock, veto and rollback rules in the
+[solver contract](SIMULATION_SOLVER_CONTRACT.md) govern which updates commit.
+
+`SimulationGridCodecBudget()` computes admission on the receiving host at call time. Its cap is half
+physical RAM up to 32 GiB, bounded by the local address size, or 2 GiB if capacity is unknown. Canonical
+pair expansion also budgets working memory. A large frame accepted on one machine may exceed another
+machine's budget. The budget has no effect on frame bytes, cache identity or the offline import limits below.
+
 ## Offline OpenVDB import
 
 For an ordered foreign sequence, run `rise-cache-import --vdb CACHE INTERVAL name=units... -- FILE.vdb...`. The first frame time is zero, and the interval is in seconds. Declare every named grid's units (use `1` for dimensionless). The cache binds all channels under the `fields` output and records preview fidelity. Import hashes the declared interval, channel units, converter version and ordered SHA-256 digests of the original files. It verifies the digest of the private byte buffer that it actually decodes.

@@ -72,6 +72,12 @@ struct Capabilities {
 	// evidence (which must cover that joint solve) is predictive. Empty = not
 	// claimed (every solver before).
 	std::vector<std::string> ownedImplicitPorts;
+	// Set at Configure if this member can reject a coupling attempt through
+	// HasCouplingVeto. All live members must then support rollback.
+	bool couplingVeto = false;
+	// A zero-length initial offer may inherit the grid of an incoming
+	// state. Publish independent initial states first (no macro reordering).
+	bool initialOfferUsesInputs = false;
 };
 
 // One validation case. The solver computes error from an actual check; the
@@ -153,6 +159,16 @@ std::string ScopedEvidenceDigest(const std::string& caseDigest, const EvidenceCo
 struct PortChannel {
 	std::string name, quantity, units;
 	std::uint8_t components = 1;
+	bool conserveIntegralDose = false; // additive: legacy state ports do not bank dose
+};
+
+// Optional linear transfer between integral-dose reservoirs. For example,
+// gravity transfers retained mass dose into momentum dose. Hosts use only
+// this metadata; channel names and the physical interpretation are solver-owned.
+struct DoseTransfer {
+ std::string sourceChannel, targetChannel;
+ std::uint8_t sourceComponent = 0, targetComponent = 0;
+ double ratePerSecond = 0;
 };
 
 // A coupling port. Offered ports are written by the solver through
@@ -173,6 +189,7 @@ struct PortDeclaration {
 	// start in either order (under Gauss-Seidel with the source first, rather
 	// than its end-of-step offer).  Default false: every port before.
 	bool startOfStep = false;
+	std::vector<DoseTransfer> doseTransfers; // empty: legacy behavior
 };
 // Offer -> accept binding check: codec, quantity, units and the channel list
 // must match exactly, and the domains when both are stated. Anything else
@@ -418,6 +435,9 @@ public:
 	// buffer for Restore), so every existing solver streams unchanged.
 	virtual bool CheckpointTo(ICheckpointSink& sink, std::string& error);
 	virtual bool RestoreFrom(ICheckpointSource& source, std::string& error);
+	// A rejected coupling attempt must be rolled back before retry. Declare
+	// Capabilities::couplingVeto even when the first step need not veto.
+	virtual bool HasCouplingVeto() const { return false; }
 };
 
 // ---------------------------------------------------------------- registry

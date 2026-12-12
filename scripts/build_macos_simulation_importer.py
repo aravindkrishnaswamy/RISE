@@ -14,6 +14,7 @@ SOURCES = [
     LIB / "Simulation/SimulationGrid.cpp",
     LIB / "Simulation/SimulationCache.cpp",
     LIB / "Simulation/SimulationMesh.cpp",  # SimulationCache reads mesh payload references
+    LIB / "Simulation/SimulationPortAdapters.cpp",  # FireSequenceCache uses SimulationGridCodecBudget
     LIB / "Simulation/Fire/FireCondensableStream.cpp",  # FireSequence validates the condensable surrogate record
     LIB / "Utilities/FireSequence.cpp",
     LIB / "Utilities/FireSequenceCache.cpp",

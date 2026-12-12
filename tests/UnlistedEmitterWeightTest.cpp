@@ -40,7 +40,7 @@
 //         than letting the rest go vacuous.
 //      1. A 2x2 emitter behind the camera facing a diffuse wall (the
 //         DL-431 rig).  Its exitance is a disc of radius 0.6 cells
-//         about every CORNER of the 10x10 sample grid: 95% of the quad
+//         about every CORNER of the 32x32 sample grid: 95% of the quad
 //         emits and every sample reads zero.  The control is the same
 //         discs about the cell CENTRES.  Both have a closed form.
 //         An emitter with no BSDF takes the HWSS loop's hand-off to the
@@ -246,10 +246,10 @@ static const char* kEmitterObject =
 // Discs of radius 0.6 cells (squared: 0.36) about the grid CORNERS: no cell
 // centre is inside one (a centre is 0.707 cells from its corners).
 static const char* kCornerDiscs =
-	"expression_painter\n{\n\tname pnt_ex\n\texpr 1-step(0.36,(u*10-floor(u*10+0.5))*(u*10-floor(u*10+0.5))+(v*10-floor(v*10+0.5))*(v*10-floor(v*10+0.5)))\n}\n\n";
+	"expression_painter\n{\n\tname pnt_ex\n\texpr 1-step(0.36,(u*32-floor(u*32+0.5))*(u*32-floor(u*32+0.5))+(v*32-floor(v*32+0.5))*(v*32-floor(v*32+0.5)))\n}\n\n";
 // The same discs about the cell CENTRES: every sample reads 1.
 static const char* kCentreDiscs =
-	"expression_painter\n{\n\tname pnt_ex\n\texpr 1-step(0.36,(u*10-floor(u*10)-0.5)*(u*10-floor(u*10)-0.5)+(v*10-floor(v*10)-0.5)*(v*10-floor(v*10)-0.5))\n}\n\n";
+	"expression_painter\n{\n\tname pnt_ex\n\texpr 1-step(0.36,(u*32-floor(u*32)-0.5)*(u*32-floor(u*32)-0.5)+(v*32-floor(v*32)-0.5)*(v*32-floor(v*32)-0.5))\n}\n\n";
 
 //! The emitter material: `dropped` picks the pattern the light table leaves
 //! out; `blackBase` gives it a BSDF (that reflects nothing), which keeps an
@@ -347,7 +347,7 @@ static double ClosedForm( const bool corners )
 		const int S = 8;
 		int inside = 0;
 		for( int sb = 0; sb < S; sb++ ) for( int sa = 0; sa < S; sa++ ) {
-			const double u = ( a + ( sa + 0.5 ) / S ) / G * 10.0, v = ( b + ( sb + 0.5 ) / S ) / G * 10.0;
+			const double u = ( a + ( sa + 0.5 ) / S ) / G * 32.0, v = ( b + ( sb + 0.5 ) / S ) / G * 32.0;
 			const double du = corners ? u - std::floor( u + 0.5 ) : u - std::floor( u ) - 0.5;
 			const double dv = corners ? v - std::floor( v + 0.5 ) : v - std::floor( v ) - 0.5;
 			if( du * du + dv * dv < 0.36 ) inside++;

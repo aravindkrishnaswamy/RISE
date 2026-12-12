@@ -93,6 +93,8 @@ def transform(text: str, name: str, suffix: str) -> str:
             raise RuntimeError("accepted manifold publication seam changed")
         text = text[:token_match_begin] + text[end:]
     text = text.replace("namespace RISE", "namespace RISEFireProductionTrace")
+    text = text.replace('#include "ExactContentHashMemo.h"',
+                        '#include "../../src/Library/Utilities/ExactContentHashMemo.h"')
     text = text.replace('#include "RISECBOR64.h"',
                         '#include "../../src/Library/Utilities/RISECBOR64.h"')
     text = re.sub(r"(?<!:)\bRISECBOR64::", "RISE::RISECBOR64::", text)
@@ -545,6 +547,8 @@ def manifest() -> str:
                ("IndependentWalker", ROOT / "tests" / "FireProductionRoundoffWalker.h"))
     for name, path in support:
         lines.append(f'inline constexpr const char* {name}="{canonical_sha256(path)}";\n')
+    memo_digest = canonical_sha256(SOURCE / "ExactContentHashMemo.h")
+    lines.append(f'inline constexpr const char* ExactContentHashMemoHeader="{memo_digest}";\n')
     digest = canonical_sha256(pathlib.Path(__file__))
     lines.extend([f'inline constexpr const char* Generator="{digest}";\n',
                   "} }\n\n#endif\n"])

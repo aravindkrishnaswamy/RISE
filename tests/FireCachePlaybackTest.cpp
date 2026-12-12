@@ -2,6 +2,7 @@
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
 #include "../src/Library/Simulation/SimulationCache.h"
+#include "../src/Library/Simulation/Fire/FireRunHostMemory.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireRunFrames.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
@@ -388,6 +389,17 @@ bool Contains(const std::string& text,const char* part){return text.find(part)!=
 bool CheckSolverCacheFidelityCeiling(std::string& error)
 {
 	SolverCache predictive;
+	if(!WithSolverCache(predictive,"frame admission follows the current host memory budget",
+		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
+			if(!loaded) return false;
+			FireSequencePreparedFrame frame;
+			auto& physical=FireRunHostMemory::Overrides().physicalBytes;
+			const auto original=physical.exchange(128);
+			const bool refused=!f.LoadFrame(4,frame,why);
+			physical.store(original);
+			why.clear();
+			return refused && f.LoadFrame(4,frame,why) && frame.available;
+		},error)) return false;
 	if(!WithSolverCache(predictive,"a predictive cache of a qualified record attaches predictive",
 		[](const fs::path&,FireSequenceManifest& f,bool loaded,std::string& why){
 			return loaded && f.IsNativeCache() && f.IsComplete() && f.SourceQualification()=="predictive_qualified" &&

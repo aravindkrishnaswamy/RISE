@@ -42,7 +42,7 @@ void LambertianEmitter::RefreshAverages()
 
 	// Sample the texture space of the radiance exitance to compute the average radiant exitance
 	RayIntersectionGeometric rig( Ray(), nullRasterizerState );
-	// Deterministic 10x10 stratified UV grid (cell centres), NOT 100 GlobalRNG samples: reproducible and
+	// Deterministic 32x32 stratified UV grid (cell centres, the same grid LightSampler uses), NOT GlobalRNG samples: reproducible and
 	// consumes no render-RNG at parse (this runs at emitter construction).  averageRadEx/averageSpectrum feed
 	// light-importance weights (LightSampler) + photon power/budget (PhotonTracer / SpectralPhotonTracer /
 	// SMSPhotonMap), NOT the emitted radiance (emittedRadiance reads the painter at the hit point) -- so this
@@ -50,9 +50,9 @@ void LambertianEmitter::RefreshAverages()
 	// to the old RNG mean; for a NON-uniform (textured) painter it is a different deterministic estimate of
 	// the same integral, so a FINITE photon-map / SMS render of a textured emitter can differ slightly
 	// (converging to the same result), and a regular grid can alias a painter whose period resonates with
-	// the 0.1-UV pitch.  The determinism is required for a reproducible parse (the v6->v7 cutover gate).
-	for( int gy=0; gy<10; gy++ ) for( int gx=0; gx<10; gx++ ) {
-		rig.ptCoord = Point2( (Scalar(gx)+Scalar(0.5))/Scalar(10), (Scalar(gy)+Scalar(0.5))/Scalar(10) );
+	// the 1/32-UV pitch.  The determinism is required for a reproducible parse (the v6->v7 cutover gate).
+	for( int gy=0; gy<32; gy++ ) for( int gx=0; gx<32; gx++ ) {
+		rig.ptCoord = Point2( (Scalar(gx)+Scalar(0.5))/Scalar(32), (Scalar(gy)+Scalar(0.5))/Scalar(32) );
 		averageRadEx = averageRadEx + pRadEx->GetRadianceColor(rig);
 		// Sampled through GetRadianceNM, NOT GetSpectrum (Stage C slice 2).
 		// `averageSpectrum` is the per-wavelength EMITTED power that
@@ -70,8 +70,8 @@ void LambertianEmitter::RefreshAverages()
 		averageSpectrum = averageSpectrum + radSp;
 	}
 
-	averageRadEx = averageRadEx * (scale/Scalar(100.0));
-	averageSpectrum = averageSpectrum * (scale/Scalar(100.0));
+	averageRadEx = averageRadEx * (scale/Scalar(1024.0));
+	averageSpectrum = averageSpectrum * (scale/Scalar(1024.0));
 }
 
 void LambertianEmitter::SetRadEx( const IPainter& v )

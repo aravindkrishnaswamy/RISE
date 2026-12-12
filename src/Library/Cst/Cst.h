@@ -177,8 +177,11 @@ namespace RISE
 		//! entities if re-Finalize fails. Returns `chunkIds.size()` on success, or 0 (Job untouched; caller
 		//! must full re-derive) on refusal: unnamed chunks, non-single-manager categories (Painter/Camera/Function),
 		//! composed materials, `translucent_material`, `gltf_import`, other object-spawning chunks, CSG operand
-		//! re-binding, documents with animations/timelines, `override_object`, or `sourceInstanceCount > 0`.
+		//! re-binding, documents with animations/timelines (except in-place transform-source objects),
+		//! `override_object`, or `sourceInstanceCount > 0`. Source edits stage only the named objects
+		//! and their cached motion. A rejected source must not retry against a different provider.
 		int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<NodeId>& chunkIds, std::vector<std::string>* diagnostics = nullptr );
+		int DeriveToJobIncremental( const Document& doc, IJob& pJob, const std::vector<NodeId>& chunkIds, std::vector<std::string>* diagnostics, bool& invalidSource );
 
 		//==============================================================
 		// Persistent Document queries and O(log N) rope edits

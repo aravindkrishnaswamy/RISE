@@ -43,6 +43,8 @@ namespace RISE
 			ISimpleInterpolator<RISEPel>*	pColorInterp;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			Gabor3DPainter(
 				const Scalar dFrequency,
 				const Scalar dBandwidth,

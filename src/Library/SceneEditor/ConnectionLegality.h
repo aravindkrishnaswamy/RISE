@@ -81,6 +81,9 @@ namespace RISE
 		std::string diagnostic;
 	};
 
+	//! True for chunk kinds that produce IScalarPainter (never IPainter/IFunction2D).
+	bool ProducesScalarPainter( const std::string& keyword );
+
 	class ConnectionLegality
 	{
 	public:

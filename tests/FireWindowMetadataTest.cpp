@@ -22,6 +22,7 @@
 //
 // No fire step runs; the r246 probe's device preflight queries Metal.
 #include "../src/Library/Simulation/Fire/FireRun.h"
+#include "../src/Library/Simulation/Fire/FireRunCheckpoint.h"
 #include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
@@ -170,6 +171,20 @@ int Compare(const std::string& label, const FireCapstoneOptions& base, const Set
 	Check(SameWindow(launch.window, metadata.window), label + ": window plan",
 		Hex(launch.window.targetTimeS) + " vs " + Hex(metadata.window.targetTimeS));
 	if (caseRecordId) *caseRecordId = metadata.caseRecordId;
+	// Identity pins captured from the unfactored driver/planner before this refactor.
+	const std::pair<const char*,const char*> identityPins[]={
+		{"methane 0.3 m 33 kW tier 4 cpu bare","b119f383b90a320887f474174d82b142919eae5f802316661b0af5b691b9c6a1"},
+		{"methane 0.3 m 33 kW tier 4 cpu soot defaults","9bb29a1dce270ecc5dd4b85b88f531f422645793d914e4c3fda8e868ec6bc3fc"},
+		{"methane 0.3 m 33 kW tier 4 cpu all options","21f0ee0a9f130a1fefad36bed743a486ead91d6a922d11815b59fe8331748633"},
+		{"propane 0.3 m 33 kW tier 4 cpu bare","5516cb1a2a86c71693b7f028fb2266db400b8b09687565e70be48b66a0b46de7"},
+		{"propane 0.3 m 33 kW tier 4 cpu soot defaults","97cea4954dfcac55ddb57a8b2f4d053b1cd7ba01ae6fcd6c6d9fff75e41c4a31"},
+		{"propane 0.3 m 33 kW tier 4 cpu all options","70ec5c532cfb3f66d8ccdb939f89cbdba4c76a1e7402ce1d975aac17bfded01c"},
+		{"wood 0.3 m 33 kW tier 4 cpu bare","a2fa031f2851a38f42d5b7bccb701e5129b0964fd5909b484b1b34942447bdc9"},
+		{"wood 0.3 m 33 kW tier 4 cpu soot defaults","575219c99b5084052b346f9978ee0821342de1b98ca369049842f4dd16fe2f80"},
+		{"wood 0.3 m 33 kW tier 4 cpu all options","c9739449eb8e478d694a41d2f0f0f68e37b70c32621369fd03fc26798f8d3479"},
+	};
+	for(const auto& pin:identityPins)if(label==pin.first)
+		Check(metadata.caseRecordId==pin.second,label+": pre-refactor case identity");
 	if (launchCode == 0 && metadataCode == 0) {
 		++tally.succeeded;
 		// No solver state: FireCase's one-byte-per-cell pilot mask is the largest thing it builds.
@@ -406,8 +421,17 @@ int main(int argc, char** argv)
 		o.fuelId = "hydrogen";
 		Check(Compare("unknown fuel", o, {}, tally) == 93, "an unknown fuel refuses the case (93)");
 		o = Options(methane, 8.0);
+		static unsigned driverFailures = 0;
+		SetFireRunCheckHandler([](bool ok, const char* what) {
+			if (!ok) {
+				Check(std::string(what).find("canonical r57 methane case") != std::string::npos,
+					"invalid case raises the expected check", what);
+				++driverFailures;
+			}
+		});
 		Check(Compare("floor emissivity 2", o, {{"RISE_FIRE_FLOOR_EMISSIVITY", "2"}}, tally) == 93,
 			"an invalid floor emissivity refuses the case (93)");
+		Check(driverFailures == 1, "driver reports failed case derivation to its check handler");
 		Check(Compare("pilot duration 0.5", o, {{"RISE_FIRE_PILOT_DURATION", "0.5"}}, tally) == 93,
 			"an invalid pilot duration refuses the case (93)");
 		Check(Compare("enclosure skirt 2", o, {{"RISE_FIRE_ENCLOSURE_SKIRT_M", "2"}}, tally) == 93,
@@ -421,6 +445,8 @@ int main(int argc, char** argv)
 		o.r244LateralDouble = true;
 		o.poolDiameterM = 0.37;
 		Check(Compare("r244 with another pool", o, {}, tally) == 93, "the r244 study refuses another pool (93)");
+		SetFireRunCheckHandler(nullptr);
+		Check(driverFailures == 4, "all four case derivation failures reach the check handler");
 	}
 
 	// The historical r244 and r244+r245 domain studies (tier 6).

@@ -140,7 +140,15 @@ public:
 		std::vector<std::pair<std::string,double>> connectionResiduals;
 	};
 	const StepReport& LastStep() const { return report_; }
-	//! A diagnostic hook: called after every accepted (sub)step with its end time.
+	//! Integral dose still in flight to a receiver that has finished.  The producer outlived the
+	//! receiver, so the group drops it rather than failing the run, and records it here.
+	struct DroppedDose {
+		std::string connection;   // "from.port -> to.port"
+		double total = 0;         // sum of the dropped dose values
+		std::size_t values = 0;   // nonzero values dropped
+	};
+	const std::vector<DroppedDose>& DroppedDoses() const { return dropped_; }
+	//! A diagnostic hook: called for every accepted (sub)step after the macro step's frames are published.
 	void SetStepObserver(std::function<void(double, const SimulationGroup&)> observer) { observer_ = std::move(observer); }
 	//! The value a connection served in the last accepted iterate (decoded by the caller), for diagnostics.
 	std::shared_ptr<const Bytes> ServedValue(std::size_t connection) const;
@@ -152,8 +160,15 @@ private:
 	class Exchange;
 	class Sink;
 	bool StepInterval(double a, double b, int depth, std::string& error);
+	struct IntervalState;
+	bool StepIntervalAttempt(double a, double b, int depth, const IntervalState& initial, std::string& error);
 	bool AdvanceAll(double b, bool buffered, std::string& error);
 	bool Serve(Link& link, std::shared_ptr<const Bytes>& value, std::string& error);
+ bool ServeRawAdapted(Link& link, std::shared_ptr<const Bytes>& value, std::string& error, bool producerEndOfStep = false);
+ bool ApplyCarryDose(Link& link, const std::shared_ptr<const Bytes>& raw, std::shared_ptr<const Bytes>& value, std::string& error);
+ bool CommitCarryDose(std::string& error);
+ bool CarryDoseValue(RISECBOR64::Value& value, std::string& error) const;
+ bool RestoreCarryDose(const RISECBOR64::Value* value, std::string& error);
 	bool Latest(const Member& m, const std::string& port, double limit, std::shared_ptr<const Bytes>& value) const;
 	PortStatus ResolveStatic(const std::string& digest, std::size_t budget, std::shared_ptr<const Bytes>& payload,
 		std::string& error) const;
@@ -167,6 +182,9 @@ private:
 	GroupPolicy policy_;
 	const ISceneInputs* inputs_ = nullptr;
 	bool configured_ = false, started_ = false;
+ bool quantized_ = false;
+ bool transactional_ = false;
+ bool couplingVeto_ = false;
 	double macroStep_ = 0, time_ = 0, end_ = 0;
 	std::uint64_t steps_ = 0;
 	std::string identity_;
@@ -174,6 +192,14 @@ private:
 	double stepStart_ = 0, stepEnd_ = 0;
 	unsigned iteration_ = 0;
 	StepReport report_;
+	std::vector<DroppedDose> dropped_;
+ struct StepObservation {
+  double time=0;
+  StepReport report;
+  std::vector<std::shared_ptr<const Bytes>> accepted;
+ };
+ void ObserveAcceptedStep(double time);
+ std::vector<StepObservation> observations_;
 	std::function<void(double, const SimulationGroup&)> observer_;
 	std::atomic<bool> stop_{false};
 };

@@ -62,6 +62,7 @@ namespace RISE
 			void ComputeHexTiling( const Point2& coord, Scalar w[3], Point2 offsetUV[3] ) const;
 
 		public:
+            const IPainter& GetEmissionSource() const { return source; }
 			StochasticTilePainter(
 				const IPainter&		source_,
 				const Scalar		tileScale_,

@@ -12,6 +12,8 @@
 #include "Liquid/LiquidSolver.h"
 #include "Liquid/LiquidParameterSchema.h"
 #include "SimulationPortAdapters.h"
+#include "Parcels/ParcelSolver.h"
+#include "Parcels/ParcelParameterSchema.h"
 #include "Coupling/ClothRigidCoupling.h"
 #include "../Utilities/FireSequence.h"
 
@@ -49,6 +51,10 @@ bool RegisterBuiltinSolvers( std::string& error )
 	if( !RegisterLiquidSolver( e ) ) failures += ( failures.empty() ? "" : "; " ) + std::string( "liquid.mac: " ) + e;
 	e.clear();
 	if( !RegisterSolverSchema( LiquidSolverId, &LiquidParameterSchema, e ) ) failures += ( failures.empty() ? "" : "; " ) + e;
+	e.clear();
+	if( !RegisterParcelSolver( e ) ) failures += ( failures.empty() ? "" : "; " ) + std::string( "dispersed.parcels: " ) + e;
+	e.clear();
+	if( !RegisterParcelParameterSchema( e ) ) failures += ( failures.empty() ? "" : "; " ) + e;
 	e.clear();
 	if( !RegisterBuiltinPortAdapters( e ) ) failures += ( failures.empty() ? "" : "; " ) + std::string( "port adapters: " ) + e;
 	e.clear();

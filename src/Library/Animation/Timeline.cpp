@@ -137,10 +137,17 @@ bool Timeline::InsertKeyframe(
 	GlobalLog()->PrintNew( kf, __FILE__, __LINE__, "keyframe" );
 	safe_release( pKF );
 
+	AppendKeyframe( kf );
+	return true;
+}
+
+void Timeline::AppendKeyframe( Keyframe* kf )
+{
+	if( paramname == "position" || paramname == "orientation" ) transformOrder.push_back( kf );
 	// Keys usually arrive in time order (a simulated body has one per frame, in
 	// order): append to both lists.  Rebuilding them on every insertion makes a
 	// timeline of thousands of keys take seconds to minutes to build.
-	const bool inOrder = keyframes.empty() || time >= keyframes.back()->time;
+	const bool inOrder = keyframes.empty() || kf->time >= keyframes.back()->time;
 	keyframes.push_back( kf );
 	if( inOrder ) {
 		runtimekeyframes.push_back( KeyframeParameterDispatch( kf->param ) );
@@ -149,7 +156,16 @@ bool Timeline::InsertKeyframe(
 		CreateRuntimeKeyframesList();
 	}
 	EvaluateRange();
-	return true;
+}
+
+void Timeline::CopyAuthoredKeys( std::size_t generated, Timeline& dst ) const
+{
+	for( std::size_t i = generated; i < transformOrder.size(); ++i ) {
+		const Keyframe& src = *transformOrder[i];
+		auto* key = new Keyframe( src.param, src.time, src.pInterp );
+		GlobalLog()->PrintNew( key, __FILE__, __LINE__, "keyframe" );
+		dst.AppendKeyframe( key );
+	}
 }
 
 void Timeline::EvaluateRange( )

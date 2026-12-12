@@ -684,6 +684,30 @@ int main()
 	}
 	const fs::path repoRoot = testsDir.parent_path();
 
+
+	// Scalar-pipe classification is shared. Exact literals remaining in these six
+	// files construct/edit scalar_painter forms, or define the shared classifier.
+	// Pin normalized statements (not line numbers) so new classification
+	// sites cannot silently exclude simulated_grid_scalar_painter.
+	{
+		const std::map<std::string,std::multiset<std::string>> allowed = {
+			{"Cst/Cst.cpp", {}},
+			{"SceneEditor/ConnectionLegality.cpp", {NormalizeDeclSignature("return keyword == \"scalar_painter\" || keyword == \"simulated_grid_scalar_painter\";"), NormalizeDeclSignature("if( candidateKeyword == \"scalar_painter\" ) {")}},
+			{"SceneEditor/CstIntrospection.cpp", {NormalizeDeclSignature("if( !chunk || chunk->role != \"scalar_painter\" ) return false;"), NormalizeDeclSignature("if( dc->keyword == String( \"scalar_painter\" ) )")}},
+			{"SceneEditor/PainterIntrospection.cpp", {}},
+			{"SceneEditor/EntityTemplates.cpp", {NormalizeDeclSignature("{ \"scalar_painter\",        \"value\", \"0.5\" },")}},
+			{"SceneEditor/SceneEditController.cpp", {NormalizeDeclSignature("&& ConnectionLegality::CheckConnectionByKeyword( tc->role, param.c_str(), \"scalar_painter\", ChunkCategory::Painter ).legal ) {"), NormalizeDeclSignature("} else if( tChunk->role == \"scalar_painter\" && param == \"base\" ) {"), NormalizeDeclSignature("insertOp.keyword = \"scalar_painter\";"), NormalizeDeclSignature("mEditor.MarkCstHeadDirty( chosen.c_str(), \"scalar_painter\" );"), NormalizeDeclSignature("if( chunk->role == \"scalar_painter\" )"), NormalizeDeclSignature("else if( ownerKeyword == \"scalar_painter\" )"), NormalizeDeclSignature("std::string base( CanonicalCameraName( String( rawBase.c_str() ), \"scalar_painter\" ).c_str() );"), NormalizeDeclSignature("if( base.empty() ) base = \"scalar_painter\";"), NormalizeDeclSignature("mEditor.MarkCstHeadDirty( chosenIor.c_str(), \"scalar_painter\" );"), NormalizeDeclSignature("mEditor.MarkCstHeadDirty( chosenN.c_str(), \"scalar_painter\" );"), NormalizeDeclSignature("mEditor.MarkCstHeadDirty( chosenK.c_str(), \"scalar_painter\" );")}},
+		};
+		for(const auto& file:allowed) {
+			const auto text=StripCommentsPreservingLayout(SlurpFile(repoRoot / "src/Library" / file.first));
+			std::multiset<std::string> found;
+			std::istringstream lines(text); std::string line;
+			while(std::getline(lines,line)) if(line.find("\"scalar_painter\"")!=std::string::npos)
+				found.insert(NormalizeDeclSignature(line));
+			Check(found==file.second,"scalar-painter literal scope: "+file.first);
+		}
+	}
+
 	// (1) NaN/Inf sentinel ban & (2) Capturing IRasterizerOutput OIDN check across tests/
 	std::vector<std::string> offenders;
 	std::vector<std::string> undenoised;
@@ -1253,6 +1277,8 @@ int main()
 		const fs::path repoRoot = testsDir.parent_path();
 		const fs::path header = repoRoot / "src" / "Library" / "Interfaces" / "IJob.h";
 		const fs::path manifestPath = testsDir / "IJobVtableManifest.txt";
+		Check( StripCommentsPreservingLayout( SlurpFile( header ) ).find( "GenericManager.h" ) == std::string::npos,
+		       "public IJob header is independent of manager implementation" );
 
 		const std::vector<IJobVirtualDecl> extracted =
 			ExtractVirtualDecls( StripCommentsPreservingLayout( SlurpFile( header ) ) );
@@ -3646,6 +3672,7 @@ int main()
 		const std::set<std::string> readOnlyAllow = {
 			// A consumer's `cache` names a cache to READ (a producer writes it).
 			"simulated_mesh_geometry.cache", "simulated_points_geometry.cache",
+			"simulated_grid_scalar_painter.cache",
 			// "count-prefixed" generator LIST it reads, not an output prefix.
 			"voronoi3d_painter.file",
 		};

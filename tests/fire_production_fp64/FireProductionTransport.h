@@ -23,6 +23,7 @@
 #ifndef FP64_FIREPRODUCTIONTRANSPORT_
 #define FP64_FIREPRODUCTIONTRANSPORT_
 
+#include "../../src/Library/Utilities/ExactContentHashMemo.h"
 #include "FireProductionAdvection.h"
 #include "FireProductionProjection.h"
 #include "../../src/Library/Utilities/FireSimulationRecords.h"
@@ -440,6 +441,18 @@ namespace RISEFireProductionFP64
 		double currentTimeS=-1.0;
 	};
 
+	//! One pair per run. Only a seal can populate these exact hash memos.
+	class FireProductionSourceMemos
+	{
+		friend class FireProductionFrozenSourcePacketSeal;
+		RISE::FireContentHash::SourceMemo packet_, radiation_;
+	public:
+		std::size_t RetainedInputBytes()
+		{
+			return packet_.RetainedInputBytes() + radiation_.RetainedInputBytes();
+		}
+	};
+
 	//! Raw, authenticated inputs to the existing canonical methane source-map
 	//! producer.  The request contains no caller-authored source dose.  Ignition,
 	//! pilot, reaction, radiation, ledger, and expansion results are derived by
@@ -485,6 +498,8 @@ namespace RISEFireProductionFP64
 		const FireRunConfig* runConfig=nullptr;
 		//! The run's noncanonical-detail memory; null: the diagnostic keeps none.
 		FireProductionNoncanonicalDetail* noncanonicalDetail=nullptr;
+		//! Optional run-owned acceleration. Standalone callers can hash directly.
+		std::weak_ptr<FireProductionSourceMemos> sourceMemos;
 
 		FireProductionFrozenMethaneSourceRequest() : timeStepS(0.0),
 			beginningTimeS(0.0),attemptIdentity(0u),pilotEstablished(false),predictiveRadiation(false),
@@ -525,6 +540,8 @@ namespace RISEFireProductionFP64
 		bool sealed_;
 		//! Fast mode: the content identities are lineage tokens, not content hashes.
 		bool fastMode_=false;
+		// A copied seal can outlive the solver. It must not retain grid copies.
+		std::weak_ptr<FireProductionSourceMemos> sourceMemos_;
 		void FinalizeIdentities();
 		bool Matches(std::string* error) const;
 

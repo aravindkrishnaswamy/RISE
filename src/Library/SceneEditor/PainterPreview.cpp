@@ -15,6 +15,7 @@
 #include "../Interfaces/IScalarPainterManager.h"
 #include "../Painters/ExpressionPainter.h"
 #include "../Painters/RampPainter.h"
+#include "../Interfaces/IRenderPreparationController.h"
 #include "../Intersection/RayIntersectionGeometric.h"
 #include <algorithm>
 #include <cmath>
@@ -274,6 +275,15 @@ PainterPreview::Result PainterPreview::RenderPainterPreview(
 	if( !colourP && !scalarP ) {
 		out.refusalReason = std::string( "painter `" ) + painterName.c_str() + "` not found in either painter manager";
 		return out;
+	}
+
+	struct AssetLease {
+		ITimeVaryingAssetProvider* asset = nullptr;
+		~AssetLease(){if(asset){std::string ignored;asset->ReleaseAssetFreeze(ignored);}}
+	} lease;
+	if(auto* asset=dynamic_cast<ITimeVaryingAssetProvider*>(scalarP)) {
+		if(!asset->AcquireAssetFreeze(err)){out.refusalReason=err;return out;}
+		lease.asset=asset;
 	}
 
 	// P2-1: bound the number of distinct evaluations regardless of the

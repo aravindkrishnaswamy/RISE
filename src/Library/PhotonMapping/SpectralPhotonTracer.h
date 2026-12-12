@@ -109,7 +109,8 @@ namespace RISE
                     // DL-431: weight by the luminary's own surface mean (the emitter's
                     // construction-time average is taken at P = Po = 0).
                     const LightSampler::LuminaryExitance mean = LightSampler::AverageLuminaryExitance(object);
-                    add(object, nullptr, ColorMath::MaxValue(mean.average)*area, mean.uniform);
+                    const Scalar power = ColorMath::MaxValue(mean.average)*area;
+                    add(object, nullptr, LightSampler::PhotonSourceWeight(*object, power, area), mean.uniform);
                 }
                 for (unsigned int attempt = 0; attempt < numPhotons; ++attempt) {
                     ++numshot; // includes rejected alpha, zero power, and zero deposits
@@ -134,7 +135,9 @@ namespace RISE
 						const double xiU = geomsampler.CanonicalRandom();
 						const double xiV = geomsampler.CanonicalRandom();
 						const double xiW = geomsampler.CanonicalRandom();
-						object->UniformRandomPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ) );
+						bool buried=false,hasColor=false; RISEPel color;
+                        LightSampler::SampleAreaLightPoint( *object, &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ), buried, hasColor, color );
+                        if(buried) continue;
 						
 						// DL-320: the emitting face, chosen by remapping the
 						// first direction coordinate (no extra draw), so a
@@ -158,7 +161,7 @@ namespace RISE
 						// `LightSampler::FillEmitterRecord`).
 						LightSampler::FillEmitterRecord( rig, r.origin, normal, coord,
 							LightSampler::EmitterObjectPoint( object, r.origin, rig.ptObjIntersec ),
-							object, pScene ? pScene->GetCamera() : 0 );
+							object, pScene ? pScene->GetCamera() : 0, hasColor, color );
 
                         // Preserve the original emitter direction-proposal record.
                         // Only coverage receives physical/local/surface context.

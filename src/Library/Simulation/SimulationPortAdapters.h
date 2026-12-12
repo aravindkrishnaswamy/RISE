@@ -40,12 +40,21 @@
 
 namespace RISE { namespace Simulation {
 
+constexpr const char* SpeciesSourceRouterAdapterId = "species_source_router";
 constexpr const char* UnitScaleAdapterId = "unit_scale";
 constexpr const char* FieldRelabelAdapterId = "field_relabel";
 constexpr const char* RigidSurfaceAdapterId = "rigid_surface";
 constexpr const char* AerodynamicDragAdapterId = "aerodynamic_drag";
 constexpr const char* GasSampleAdapterId = "gas_sample";
 constexpr const char* ContactReactionAdapterId = "contact_reaction";
+
+//! Host codec ceiling: min(half physical RAM, 32 GiB), 2 GiB when unknown.
+//! Codec validation accounts for input, output and expansion within this ceiling.
+std::size_t SimulationGridCodecBudget();
+//! Semantically equivalent dense 8-cubed bricks on the union layout. Inactive
+//! samples use the channel's raw background words. Failure preserves outputs.
+bool CanonicalizeSparseGridPair(const Bytes& left, const Bytes& right,
+ std::shared_ptr<const Bytes>& canonicalLeft, std::shared_ptr<const Bytes>& canonicalRight, std::string& error);
 
 //! What a factory may read besides its parameters: the two port
 //! declarations and the cache descriptions of the offering and accepting

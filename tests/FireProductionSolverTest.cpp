@@ -7,6 +7,8 @@
 //////////////////////////////////////////////////////////////////////
 
 #include "../src/Library/Utilities/FireProductionCompute.h"
+#include "../src/Library/Utilities/ExactContentHashMemo.h"
+#include <thread>
 #include "../src/Library/Utilities/FireProductionAdvection.h"
 #include "../src/Library/Utilities/FireProductionTables.h"
 #include "../src/Library/Utilities/FireProductionTransport.h"
@@ -750,7 +752,122 @@ namespace
 			[relative](float a,float b){return NearFloat(a,b,relative);});
 	}
 
-	bool SameRemapWithin( const RISE::FireProductionRemapResult& cpu,
+	float LimiterStencilSample(const RISE::FireProductionRemapRequest& request,
+		std::size_t component,std::size_t line,long cell)
+	{
+		using namespace RISE;
+		const auto lower=request.asymmetricBoundaries?request.lowerBoundary:request.boundary;
+		const auto upper=request.asymmetricBoundaries?request.upperBoundary:request.boundary;
+		const long count=static_cast<long>(request.lineLength);
+		if(lower==FireProductionRemapPeriodic&&upper==FireProductionRemapPeriodic){
+			cell%=count;if(cell<0)cell+=count;
+		}
+		if(cell>=0&&cell<count)return request.values[RemapValueIndex(request,component,line,static_cast<std::size_t>(cell))];
+		const bool atLower=cell<0;
+		const float nearest=request.values[RemapValueIndex(request,component,line,atLower?0:request.lineLength-1)];
+		if((atLower?lower:upper)!=FireProductionRemapPressureOpen)return nearest;
+		const float ambient=request.lineSpecificAmbientValues?
+			(atLower?request.lowerAmbientValues:request.upperAmbientValues)[component*request.lineCount+line]:
+			request.ambientValues[component];
+		const float velocity=request.faceVelocityMPerS[line*(request.lineLength+1)+(atLower?0:request.lineLength)];
+		return FireProductionContinuousInflowValue(nearest,ambient,velocity,atLower,request.cellWidthM,request.timeStepS);
+	}
+
+	bool SameLimiterWithin(const RISE::FireProductionRemapRequest& request,std::size_t index,
+		float first,float second,float relative)
+	{
+		if(!std::isfinite(first)||!std::isfinite(second)||first<0.0f||first>1.0f||second<0.0f||second>1.0f)return false;
+		if(NearFloat(first,second,relative))return true;
+		if(!request.lineLength||index>=request.lineCount*request.lineLength)return false;
+		const std::size_t line=index/request.lineLength,cell=index%request.lineLength;
+		for(std::size_t component=0;component<request.componentCount;++component){
+			const double center=request.values[RemapValueIndex(request,component,line,cell)];
+			double range=0.0,scale=std::max(1.0,std::fabs(center));
+			for(long offset=-2;offset<=2;++offset){
+				const double sample=LimiterStencilSample(request,component,line,static_cast<long>(cell)+offset);
+				range=std::max(range,std::fabs(sample-center));scale=std::max(scale,std::fabs(sample));
+			}
+			// Each unlimited PPM edge deviation has neighbour-coefficient L1 norm3/4.
+			// The two edge basis functions have combined absolute weight<=1 throughout
+			// the cell. Four binary32 epsilons bound the edge arithmetic roundoff.
+			// Thus this bounds alpha's effect on the reconstructed field, using the
+			// SAME state tolerance below; a flat-field alpha is not itself observable.
+			const double deviationBound=0.75*range+4.0*std::numeric_limits<float>::epsilon()*scale;
+			if(std::fabs(static_cast<double>(first)-second)*deviationBound>relative*scale)return false;
+		}
+		return true;
+	}
+
+	void Phase0CPUUtilities()
+	{
+		using namespace RISE::FireContentHash;
+		// Five or more solvers interleaved on one thread must retain independent
+		// entries, each evicting its previous packet on the next distinct input.
+		std::array<SourceMemo,6> solvers;
+		unsigned misses=0;
+		bool correct=true;
+		for(unsigned pass : {0u,0u,1u,1u,0u}){
+			for(unsigned i=0;i<solvers.size();++i){
+				const unsigned input=pass*10+i;
+				const std::array<Span,1> spans={{{&input,sizeof(input)}}};
+				const auto value=solvers[i].Evaluate(spans,[&](){++misses;return std::uint64_t(input);});
+				correct=correct&&value==input;
+			}
+		}
+		Check(correct&&misses==3*solvers.size(),
+			"each solver retains exactly its most recent source input across interleaved steps");
+
+		// Keep the shared multi-entry LRU and its concurrent hit guarantees covered.
+		ExactContentHashMemoSet<4u> memo;
+		std::array<std::array<unsigned char,4>,4> packets={{{{1,2,3,4}},{{2,3,4,5}},{{3,4,5,6}},{{4,5,6,7}}}};
+		unsigned hashes=0;
+		bool exact=true;
+		for(unsigned repeat=0;repeat<8;++repeat)for(unsigned i=0;i<packets.size();++i){
+			const std::array<Span,2> spans={{{packets[i].data(),packets[i].size()},{nullptr,0}}};
+			const auto value=memo.Evaluate(spans,[&](){++hashes;return std::uint64_t(10+4*i);});
+			exact=exact&&value==10+4*i;
+		}
+		Check(exact,"phase0 memo interleaving preserves exact content hash values");
+		Check(hashes==4,"phase0 memo retains four interleaved immutable packets");
+		packets[0][0]=99;
+		const std::array<Span,2> changed={{{packets[0].data(),packets[0].size()},{nullptr,0}}};
+		const unsigned before=hashes;
+		Check(memo.Evaluate(changed,[&](){++hashes;return UINT64_C(108);})==108&&hashes==before+1,
+			"phase0 memo mutation at same address recomputes the hash");
+		const std::array<Span,2> shorter={{{packets[0].data(),3},{nullptr,0}}};
+		Check(memo.Evaluate(shorter,[&](){++hashes;return UINT64_C(104);})==104&&hashes==before+2,
+			"phase0 memo span length participates in identity");
+		ExactContentHashMemoSet<4u> concurrent;
+		unsigned concurrentHashes=0;
+		std::array<std::thread,4> threads;
+		std::array<bool,4> threadExact={{true,true,true,true}};
+		for(unsigned i=0;i<threads.size();++i) threads[i]=std::thread([&,i](){
+			const std::array<Span,1> spans={{{packets[i].data(),packets[i].size()}}};
+			for(unsigned repeat=0;repeat<32;++repeat){
+				const auto value=concurrent.Evaluate(spans,[&](){++concurrentHashes;return std::uint64_t(100+i);});
+				threadExact[i]=threadExact[i]&&value==100+i;
+			}
+		});
+		for(auto& thread:threads)thread.join();
+		Check(std::all_of(threadExact.begin(),threadExact.end(),[](bool v){return v;}),
+			"phase0 memo concurrent callers retain their exact values");
+		Check(concurrentHashes==4,"phase0 memo concurrent four-packet reuse hashes each once");
+		RISE::FireProductionRemapRequest flat=PeriodicRequest(7,1,0.3f);
+		flat.values.assign(7,0.1f);
+		Check(SameLimiterWithin(flat,3,0.25f,1.0f,2.0e-5f),
+			"phase0 limiter exactly flat reconstruction is alpha-independent");
+		Check(!SameLimiterWithin(flat,3,-0.5f,-0.5f,2.0e-5f)&&
+			!SameLimiterWithin(flat,3,1.5f,1.5f,2.0e-5f),
+			"phase0 limiter invalid alpha is rejected even on a flat field");
+		RISE::FireProductionRemapRequest sloped=flat;
+		sloped.values={0.0f,0.0f,0.0f,0.5f,1.0f,1.0f,1.0f};
+		Check(!SameLimiterWithin(sloped,3,0.25f,1.0f,2.0e-5f),
+			"phase0 limiter rejects a materially changed PPM reconstruction");
+
+	}
+
+	bool SameRemapWithin( const RISE::FireProductionRemapRequest& request,
+		const RISE::FireProductionRemapResult& cpu,
 		const RISE::FireProductionRemapResult& gpu, float relative )
 	{
 		if( cpu.updatedValues.size()!=gpu.updatedValues.size()||
@@ -761,7 +878,7 @@ namespace
 		for( std::size_t i=0;i<cpu.faceFluxes.size();++i )
 			if( !NearFloat(cpu.faceFluxes[i],gpu.faceFluxes[i],relative) ) return false;
 		for( std::size_t i=0;i<cpu.sharedLimiterAlpha.size();++i )
-			if( !NearFloat(cpu.sharedLimiterAlpha[i],gpu.sharedLimiterAlpha[i],relative) ) return false;
+			if( !SameLimiterWithin(request,i,cpu.sharedLimiterAlpha[i],gpu.sharedLimiterAlpha[i],relative) ) return false;
 		return true;
 	}
 
@@ -872,6 +989,11 @@ namespace
 int main( int argc, char** argv )
 {
 	using namespace RISE;
+	if(argc!=2||std::strcmp(argv[1],"--fire-production-metal-capability")!=0)Phase0CPUUtilities();
+	if(argc==2&&std::strcmp(argv[1],"--phase0-cpu-utilities")==0){
+		std::cout<<"Phase0 CPU utilities: "<<failures<<" failed\n";
+		return failures?1:0;
+	}
 	if( argc==2 && std::strcmp(argv[1],"--fire-production-metal-capability")==0 ) {
 		FireProductionComputeCapability probe;
 		if( !QueryFireProductionComputeCapability(probe) ) {
@@ -5096,7 +5218,7 @@ int main( int argc, char** argv )
 	const bool constantMetal=RemapFireProductionMetal(constant,constantGPU,&error);
 	if( !constantMetal ) std::cerr << "Metal remap detail: " << error << '\n';
 	const bool repeatedMetal=constantMetal&&RemapFireProductionMetal(constant,constantGPURepeated,&error);
-	if( constantMetal&&repeatedMetal&& !SameRemapWithin(constantCPU,constantGPU,2.0e-5f) ) {
+	if( constantMetal&&repeatedMetal&& !SameRemapWithin(constant,constantCPU,constantGPU,2.0e-5f) ) {
 		for( std::size_t i=0;i<constantCPU.updatedValues.size();++i )
 			if( constantCPU.updatedValues[i]!=constantGPU.updatedValues[i] ) {
 				std::cerr << "Constant CPU/GPU state mismatch " << i << ": " << std::hexfloat <<
@@ -5110,7 +5232,7 @@ int main( int argc, char** argv )
 					std::defaultfloat << '\n';break;
 			}
 		for( std::size_t i=0;i<constantCPU.sharedLimiterAlpha.size();++i )
-			if( !NearFloat(constantCPU.sharedLimiterAlpha[i],
+			if( !SameLimiterWithin(constant,i,constantCPU.sharedLimiterAlpha[i],
 				constantGPU.sharedLimiterAlpha[i],2.0e-5f) ) {
 				std::cerr << "Constant CPU/GPU alpha mismatch " << i << ": " << std::hexfloat <<
 					constantCPU.sharedLimiterAlpha[i] << " vs " <<
@@ -5121,23 +5243,23 @@ int main( int argc, char** argv )
 		constantGPU.updatedValues==constantGPURepeated.updatedValues&&
 		constantGPU.faceFluxes==constantGPURepeated.faceFluxes&&
 		constantGPU.sharedLimiterAlpha==constantGPURepeated.sharedLimiterAlpha&&
-		SameRemapWithin(constantCPU,constantGPU,2.0e-5f),
+		SameRemapWithin(constant,constantCPU,constantGPU,2.0e-5f),
 		"Metal remap is same-device byte deterministic and matches the fp32 oracle");
 	const bool openMetal=RemapFireProductionMetal(open,openGPU,&error);
 	if( !openMetal ) std::cerr << "Metal open-remap detail: " << error << '\n';
 	const bool wallMetal=RemapFireProductionMetal(wall,wallGPU,&error);
-	Check(openMetal&&SameRemapWithin(openCPU,openGPU,2.0e-5f)&&
+	Check(openMetal&&SameRemapWithin(open,openCPU,openGPU,2.0e-5f)&&
 		RemapFireProductionMetal(openNegative,openNegativeGPU,&error)&&
-		SameRemapWithin(openNegativeCPU,openNegativeGPU,2.0e-5f)&&
-		wallMetal&&SameRemapWithin(wallCPU,wallGPU,2.0e-5f)&&
+		SameRemapWithin(openNegative,openNegativeCPU,openNegativeGPU,2.0e-5f)&&
+		wallMetal&&SameRemapWithin(wall,wallCPU,wallGPU,2.0e-5f)&&
 		RemapFireProductionMetal(wallNegative,wallNegativeGPU,&error)&&
-		SameRemapWithin(wallNegativeCPU,wallNegativeGPU,2.0e-5f)&&
+		SameRemapWithin(wallNegative,wallNegativeCPU,wallNegativeGPU,2.0e-5f)&&
 		RemapFireProductionMetal(wallToOpen,wallToOpenGPU,&error)&&
-		SameRemapWithin(wallToOpenCPU,wallToOpenGPU,2.0e-5f)&&
+		SameRemapWithin(wallToOpen,wallToOpenCPU,wallToOpenGPU,2.0e-5f)&&
 		RemapFireProductionMetal(openToWall,openToWallGPU,&error)&&
-		SameRemapWithin(openToWallCPU,openToWallGPU,2.0e-5f)&&
+		SameRemapWithin(openToWall,openToWallCPU,openToWallGPU,2.0e-5f)&&
 		RemapFireProductionMetal(lineAmbient,lineAmbientGPU,&error)&&
-		SameRemapWithin(lineAmbientCPU,lineAmbientGPU,2.0e-5f),
+		SameRemapWithin(lineAmbient,lineAmbientCPU,lineAmbientGPU,2.0e-5f),
 		"Metal symmetric and asymmetric pressure-open/wall fluxes match the fp32 oracle");
 	Check(RemapFireProductionMetal(transitionOpen,transitionOpenGPU,&error)&&
 		SameFloatVectorBytes(transitionOpenCPU.updatedValues,
@@ -5173,15 +5295,15 @@ int main( int argc, char** argv )
 			affineGPU.updatedValues[RemapValueIndex(affine,2u,0u,cell)]-
 			(affineGPU.updatedValues[RemapValueIndex(affine,0u,0u,cell)]+
 			 affineGPU.updatedValues[RemapValueIndex(affine,1u,0u,cell)])));
-	Check(affineMetal&&SameRemapWithin(affineCPU,affineGPU,3.0e-5f)&&
+	Check(affineMetal&&SameRemapWithin(affine,affineCPU,affineGPU,3.0e-5f)&&
 		maximumGPUAffineResidual<=3.0e-5f,
 		"Metal applies one shared tuple limiter to a cancellation-sensitive affine row");
 	Check(RemapFireProductionMetal(latePrefix,latePrefixGPU,&error)&&
-		SameRemapWithin(latePrefixCPU,latePrefixGPU,3.0e-5f)&&
+		SameRemapWithin(latePrefix,latePrefixCPU,latePrefixGPU,3.0e-5f)&&
 		RemapFireProductionMetal(subUlpSweep,subUlpSweepGPU,&error)&&
 		subUlpSweepGPU.faceFluxes.front()>0.0f&&
 		subUlpSweepGPU.faceFluxes.front()==subUlpSweepCPU.faceFluxes.front()&&
-		SameRemapWithin(subUlpSweepCPU,subUlpSweepGPU,3.0e-5f)&&
+		SameRemapWithin(subUlpSweep,subUlpSweepCPU,subUlpSweepGPU,3.0e-5f)&&
 		RemapFireProductionMetal(blelloch,blellochGPU,&error)&&
 		blellochGPU.faceFluxes.front()==0.0f&&
 		blellochGPU.faceFluxes.front()==blellochGPU.faceFluxes.back(),
@@ -5192,7 +5314,7 @@ int main( int argc, char** argv )
 	FireProductionRemapResult largeMetalCPU,largeMetalGPU;
 	Check(RemapFireProductionCPU(largeMetalRequest,largeMetalCPU,&error)&&
 		RemapFireProductionMetal(largeMetalRequest,largeMetalGPU,&error)&&
-		SameRemapWithin(largeMetalCPU,largeMetalGPU,3.0e-5f),
+		SameRemapWithin(largeMetalRequest,largeMetalCPU,largeMetalGPU,3.0e-5f),
 		"Metal bounded quotient and remainder handle a large finite periodic Courant");
 	FireProductionRemapResult finiteOverflowGPU;finiteOverflowGPU.updatedValues.push_back(4.0f);
 	Check(!RemapFireProductionMetal(finiteOverflow,finiteOverflowGPU,&error)&&
@@ -5213,7 +5335,7 @@ int main( int argc, char** argv )
 	Check(smoothMetal&&smoothMetalRepeated&&smoothGPU.updatedValues==smoothGPURepeated.updatedValues&&
 		smoothGPU.faceFluxes==smoothGPURepeated.faceFluxes&&
 		smoothGPU.sharedLimiterAlpha==smoothGPURepeated.sharedLimiterAlpha&&
-		SameRemapWithin(smooth64Result,smoothGPU,3.0e-5f),
+		SameRemapWithin(smoothRequest,smooth64Result,smoothGPU,3.0e-5f),
 		"nontrivial Metal remap is byte deterministic and matches the fp32 oracle");
 
 	FireProductionRemapRequest tier10;

@@ -77,6 +77,7 @@
 #define MLT_RASTERIZER_
 
 #include "Rasterizer.h"
+#include <atomic>
 #include "SplatFilm.h"
 #include "../Shaders/BDPTIntegrator.h"
 #include "../Interfaces/IRayCaster.h"
@@ -218,6 +219,7 @@ namespace RISE
 		class MLTRasterizer : public virtual Rasterizer
 		{
 		protected:
+			mutable std::atomic<bool> m_lastRenderCompleted{false};
 			virtual bool SupportsFireMediaTransport() const { return false; }
 
 			IRayCaster*				pCaster;
@@ -490,6 +492,12 @@ namespace RISE
 			//
 			// Inheriting the default `true` from `Rasterizer` —
 			// override removed entirely.
+
+			bool LastRenderCompleted() const { return m_lastRenderCompleted.load(std::memory_order_acquire); }
+			unsigned int PredictTimeToRasterizeScenePrepared(const IScene&,const ISampling2D&,unsigned int*,const Scalar,IRenderPreparationController&) const;
+			void RasterizeScenePrepared(const IScene&,const Scalar,IRenderPreparationController&,const Rect*,IRasterizeSequence*) const;
+			void RasterizeSceneAnimationPrepared(const IScene&,const Scalar,const Scalar,const unsigned int,const bool,const bool,
+				IRenderPreparationController&,const Rect*,const unsigned int*,IRasterizeSequence*) const;
 
 			unsigned int PredictTimeToRasterizeScene(
 				const IScene& pScene,

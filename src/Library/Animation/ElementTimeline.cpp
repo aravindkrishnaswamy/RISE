@@ -89,6 +89,22 @@ bool ElementTimeline::RemoveTimeline( const String& animation, const String& par
 	return true;
 }
 
+void ElementTimeline::CopyAuthoredTransform( const String& animation, std::size_t generated, ElementTimeline& dst ) const
+{
+	const auto a = animations.find( animation );
+	if( a == animations.end() ) return;
+	for( const char* param : { "position", "orientation" } ) {
+		const auto src = a->second.find( param );
+		if( src == a->second.end() || !src->second->HasAuthoredKeys( generated ) ) continue;
+		auto& track = dst.animations[String()][param];
+		if( !track ) {
+			track = new Timeline( dst.pElement, param );
+			GlobalLog()->PrintNew( track, __FILE__, __LINE__, "timeline" );
+		}
+		src->second->CopyAuthoredKeys( generated, *track );
+	}
+}
+
 bool ElementTimeline::IsEmpty() const
 {
 	return animations.empty();

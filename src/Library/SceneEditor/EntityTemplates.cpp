@@ -1016,6 +1016,7 @@ namespace
 		const char* description;
 	};
 	const NodeExtraRequirement kNodeExtraRequirements[] = {
+		{ "simulated_grid_scalar_painter", "cache", false, "Native grid cache directory (or supply a simulation source)" },
 		{ "png_painter",         "file",     false, "Path to a PNG image file" },
 		{ "jpg_painter",         "file",     false, "Path to a JPEG image file" },
 		{ "hdr_painter",         "file",     false, "Path to a Radiance HDR image file" },

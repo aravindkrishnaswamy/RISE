@@ -540,6 +540,9 @@ namespace RISE
 		virtual bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
 			std::string& error ) = 0;
 
+		//! Internal lifecycle query, appended after existing private virtual slots.
+		virtual bool HasTimeVaryingAssets() { return false; }
+
 		//! Doc 92 S11: the identity simulation caches resolve against -- the
 		//! scene file whose path keys the default cache directory and the
 		//! directory a relative `cache` joins (LoadAsciiSceneViaCst sets both

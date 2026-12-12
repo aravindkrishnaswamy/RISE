@@ -97,6 +97,7 @@ namespace RISE
 		std::vector<Element>                 prims;
 		std::vector<TriangleFilterData>      fastFilter;  // empty = float pre-filter off
 		bool                                 hasFastFilter;
+		bool                                 boundPointQueries = false;
 		std::vector<BVH4Node>                nodes4;      // empty = BVH4 off
 		bool                                 useBVH4;
 		BoundingBox                          overallBox;
@@ -113,6 +114,7 @@ namespace RISE
 		{
 			bool parallel = false;	//!< build subtrees on GlobalThreadPool(); bit-identical to serial
 			bool quiet = false;		//!< suppress Info log lines (e.g. per-frame rebuild)
+			bool boundPointQueries = false; //!< subdivide sparse particle unions even where ray SAH would stop
 		};
 
 		BVH( const TreeElementProcessor<Element>& ep_,
@@ -165,6 +167,91 @@ namespace RISE
 		bool   FastFilterEnabled() const { return hasFastFilter; }
 		bool   BVH4Enabled() const { return useBVH4; }
 		const BoundingBox& GetBBox() const { return overallBox; }
+
+		//! Fixed-stack binary-tree queries for implicit particle unions. A
+		//! visitor returns false to stop. Mutable bounds prune later nodes.
+		template<class Visitor>
+		bool ForEachRayIntervalOverlap( const Ray& ray, const Scalar tMin, Scalar& tMax, Visitor visit ) const
+		{
+			if( nodes.empty() ) return true;
+			uint32_t stack[64]; unsigned int used = 0; stack[used++] = 0;
+			while( used ) {
+				const Node& n = nodes[stack[--used]];
+				Scalar lo = tMin, hi = tMax;
+				bool overlap = true;
+				for( unsigned int a = 0; a < 3; ++a ) {
+					const Scalar o = AxisVal( ray.origin, uint8_t(a) );
+					const Scalar d = a == 0 ? ray.Dir().x : ( a == 1 ? ray.Dir().y : ray.Dir().z );
+					if( std::fabs(d) <= 1e-300 ) {
+						if( o < n.bboxMin[a] || o > n.bboxMax[a] ) { overlap = false; break; }
+					} else {
+						Scalar x = ( Scalar(n.bboxMin[a]) - o ) / d;
+						Scalar y = ( Scalar(n.bboxMax[a]) - o ) / d;
+						if( x > y ) std::swap(x,y);
+						lo = std::max(lo,x); hi = std::min(hi,y);
+						if( lo > hi ) { overlap = false; break; }
+					}
+				}
+				if( !overlap ) continue;
+				if( n.primCount ) {
+					for( uint32_t k = 0; k < n.primCount; ++k ) if( !visit(prims[n.firstPrimOrLeft+k]) ) return false;
+				} else {
+					stack[used++] = n.firstPrimOrLeft + 1;
+					stack[used++] = n.firstPrimOrLeft;
+				}
+			}
+			return true;
+		}
+
+		template<class Visitor>
+		bool ForEachPointOverlap( const Point3& p, const Scalar padding, Visitor visit ) const
+		{
+			if( nodes.empty() ) return true;
+			uint32_t stack[64]; unsigned int used = 0; stack[used++] = 0;
+			while( used ) {
+				const Node& n = nodes[stack[--used]];
+				bool overlap = true;
+				for( unsigned int a = 0; a < 3; ++a ) {
+					const Scalar x = AxisVal(p,uint8_t(a));
+					if( x < Scalar(n.bboxMin[a])-padding || x > Scalar(n.bboxMax[a])+padding ) {overlap=false;break;}
+				}
+				if( !overlap ) continue;
+				if( n.primCount ) {
+					for( uint32_t k = 0; k < n.primCount; ++k ) if( !visit(prims[n.firstPrimOrLeft+k]) ) return false;
+				} else {
+					stack[used++] = n.firstPrimOrLeft + 1; stack[used++] = n.firstPrimOrLeft;
+				}
+			}
+			return true;
+		}
+
+		template<class Visitor>
+		void ForEachSignedDistanceCandidate( const Point3& p, Scalar& best, Visitor visit ) const
+		{
+			if( nodes.empty() ) return;
+			auto lower = [&](const Node& n) {
+				Scalar square = 0, inside = -RISE_INFINITY;
+				for( unsigned int a=0; a<3; ++a ) {
+					const Scalar x = AxisVal(p,uint8_t(a));
+					const Scalar q = std::max(Scalar(n.bboxMin[a])-x,x-Scalar(n.bboxMax[a]));
+					inside=std::max(inside,q); if(q>0) square+=q*q;
+				}
+				return square>0 ? std::sqrt(square) : inside;
+			};
+			uint32_t stack[64]; unsigned int used=0; stack[used++]=0;
+			while(used) {
+				const Node& n=nodes[stack[--used]];
+				if(lower(n)>best) continue;
+				if(n.primCount) {
+					for(uint32_t k=0;k<n.primCount;++k) visit(prims[n.firstPrimOrLeft+k]);
+				} else {
+					uint32_t first=n.firstPrimOrLeft,second=first+1;
+					if(lower(nodes[first])>lower(nodes[second]))std::swap(first,second);
+					stack[used++]=second;stack[used++]=first;
+				}
+			}
+		}
+
 
 		//! Ratio currentSAH / originalSAH (1.0 if baseline unset); > ~2.0 signals
 		//! that in-place refit has degraded traversal and caller should rebuild.
@@ -622,6 +709,7 @@ namespace RISE
 				"BVH:: Building over %u primitives (binCount=%u, maxLeafSize=%u)",
 				(unsigned)inputPrims.size(), cfg.binCount, cfg.maxLeafSize );
 
+			boundPointQueries = options.boundPointQueries;
 			prims = inputPrims;
 			nodes.clear();
 			if( prims.empty() ) {
@@ -685,7 +773,7 @@ namespace RISE
 
 			if( !parallel ) {
 				BuildRecursive( nodes, 0, idx, 0, (uint32_t)prims.size(),
-				                primBox, primCentroid, rootBox, rootCentroidBox );
+				                primBox, primCentroid, rootBox, rootCentroidBox, 0 );
 			} else {
 				BuildParallel( idx, primBox, primCentroid, rootBox, rootCentroidBox );
 			}
@@ -733,11 +821,12 @@ namespace RISE
 			const std::vector<BoundingBox>& primBox,
 			const std::vector<Point3>&      primCentroid,
 			const BoundingBox&              parentBox,
-			const BoundingBox&              centroidBox )
+			const BoundingBox&              centroidBox,
+			const uint32_t                  depth )
 		{
 			uint32_t mid = 0;
 			BoundingBox leftCBox, rightCBox;
-			if( !SplitNode( out[nodeIdx], idx, first, last, primBox, primCentroid, centroidBox, mid, leftCBox, rightCBox ) ) {
+			if( !SplitNode( out[nodeIdx], idx, first, last, primBox, primCentroid, centroidBox, depth, mid, leftCBox, rightCBox ) ) {
 				return;
 			}
 			// Allocate two children, contiguous (Node[leftIdx], Node[leftIdx+1]).
@@ -748,8 +837,8 @@ namespace RISE
 			out[nodeIdx].primCount       = 0;
 			// (splitAxis was set by SplitNode)
 
-			BuildRecursive( out, leftIdx,     idx, first, mid,  primBox, primCentroid, parentBox, leftCBox );
-			BuildRecursive( out, leftIdx + 1, idx, mid,   last, primBox, primCentroid, parentBox, rightCBox );
+			BuildRecursive( out, leftIdx,     idx, first, mid,  primBox, primCentroid, parentBox, leftCBox, depth + 1 );
+			BuildRecursive( out, leftIdx + 1, idx, mid,   last, primBox, primCentroid, parentBox, rightCBox, depth + 1 );
 		}
 
 		// One node of the build: its tight box, and either a leaf (false) or
@@ -763,6 +852,7 @@ namespace RISE
 			const std::vector<BoundingBox>& primBox,
 			const std::vector<Point3>&      primCentroid,
 			const BoundingBox&              centroidBox,
+			const uint32_t                  depth,
 			uint32_t&                       midOut,
 			BoundingBox&                    leftCBoxOut,
 			BoundingBox&                    rightCBoxOut )
@@ -781,7 +871,8 @@ namespace RISE
 			SetNodeBox( node, tightBox );
 
 			// Leaf-termination conditions.
-			if( count <= cfg.maxLeafSize ) {
+			const uint32_t maxLeafCap = std::min<uint32_t>( cfg.maxLeafSize, UINT16_MAX );
+			if( count <= maxLeafCap || ( depth >= 48 && count <= UINT16_MAX ) ) {
 				MakeLeaf( node, first, count );
 				return false;
 			}
@@ -794,13 +885,17 @@ namespace RISE
 			const Scalar cMin = AxisVal( centroidBox.ll, axis );
 			const Scalar cMax = AxisVal( centroidBox.ur, axis );
 
-			// Degenerate centroid box: all centroids coincide on this
-			// axis — no useful split.  Fall back to a leaf.
-			if( cMax - cMin < 1e-12 ) {
+			// A degenerate leaf must still fit its uint16_t primitive count.
+			const bool degenerate = cMax - cMin < 1e-12;
+			if( degenerate && count <= UINT16_MAX ) {
 				MakeLeaf( node, first, count );
 				return false;
 			}
 
+			// Above depth 28, median splits bound the remaining depth.
+			uint32_t mid = first;
+			bool median = degenerate || depth >= 28;
+			if( !median ) {
 			// SAH binning.
 			const uint32_t B = cfg.binCount;
 			std::vector<Bin> bins( B );
@@ -879,15 +974,19 @@ namespace RISE
 				}
 			}
 
-			// SAH says splitting is worse than a leaf — accept the leaf.
-			if( bestSplit < 0 ) {
+			// Ordinary ray traversal benefits both from overlapping leaves
+			// and from isolating a few large primitives. Particle unions also
+			// need bounded point queries, for which ray SAH is a poor proxy.
+			// The uint16 leaf limit and depth guard above apply to both.
+			if( !boundPointQueries && bestSplit < 0 && count <= UINT16_MAX ) {
 				MakeLeaf( node, first, count );
 				return false;
 			}
-
+			median = bestSplit < 0 || ( boundPointQueries && count > 64 &&
+				std::min( leftCount[bestSplit], rightCount[bestSplit] ) < count / 32 );
+			if( !median ) {
 			// Partition idx[first..last) by bin.
 			const Scalar splitVal = cMin + (cMax - cMin) * (Scalar)( bestSplit + 1 ) / (Scalar)B;
-			uint32_t mid = first;
 			for( uint32_t i = first; i < last; ++i ) {
 				const Scalar c = AxisVal( primCentroid[ idx[i] ], axis );
 				if( c < splitVal ) {
@@ -896,17 +995,18 @@ namespace RISE
 				}
 			}
 
-			// Edge case: partitioning collapsed to one side (e.g.
-			// exactly-on-boundary primitives).  Fall back to median.
-			if( mid == first || mid == last ) {
+			}
+			}
+			if( median || mid == first || mid == last ) {
 				mid = first + count / 2;
 				std::nth_element(
 					idx.begin() + first,
 					idx.begin() + mid,
 					idx.begin() + last,
 					[&]( uint32_t a, uint32_t b ){
-						return AxisVal( primCentroid[a], axis ) <
-						       AxisVal( primCentroid[b], axis );
+						const Scalar ca = AxisVal( primCentroid[a], axis );
+						const Scalar cb = AxisVal( primCentroid[b], axis );
+						return ca < cb || ( ca == cb && a < b );
 					});
 			}
 
@@ -940,6 +1040,7 @@ namespace RISE
 			int children[2] = { -1, -1 };	// TopNode indices when split
 			int task = -1;					// local tree index when a pool task builds it
 			uint32_t first = 0, last = 0;
+			uint32_t depth = 0;
 			BoundingBox centroidBox;
 		};
 
@@ -987,7 +1088,7 @@ namespace RISE
 				const auto splitOne = [&]( unsigned int k ) {
 					const TopNode& tn = top[ toSplit[k] ];
 					TopSplit& r = res[k];
-					r.split = SplitNode( r.node, idx, tn.first, tn.last, primBox, primCentroid, tn.centroidBox, r.mid, r.lc, r.rc );
+					r.split = SplitNode( r.node, idx, tn.first, tn.last, primBox, primCentroid, tn.centroidBox, depth, r.mid, r.lc, r.rc );
 				};
 				if( toSplit.size() == 1 ) {
 					splitOne( 0 );
@@ -1008,6 +1109,7 @@ namespace RISE
 					top.push_back( TopNode{} );
 					top.push_back( TopNode{} );
 					top[t].children[0] = l; top[t].children[1] = l + 1;
+					top[l].depth = top[l + 1].depth = depth + 1;
 					top[l].first = first; top[l].last = r.mid; top[l].centroidBox = r.lc;
 					top[l + 1].first = r.mid; top[l + 1].last = last; top[l + 1].centroidBox = r.rc;
 					next.push_back( l );
@@ -1022,7 +1124,7 @@ namespace RISE
 				std::vector<Node>& out = local[k];
 				out.reserve( 2 * ( t.last - t.first ) );
 				out.push_back( Node{} );
-				BuildRecursive( out, 0, idx, t.first, t.last, primBox, primCentroid, t.centroidBox, t.centroidBox );
+				BuildRecursive( out, 0, idx, t.first, t.last, primBox, primCentroid, t.centroidBox, t.centroidBox, t.depth );
 			} );
 
 			size_t total = 1;

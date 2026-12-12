@@ -81,6 +81,7 @@
 #include "../Simulation/Fire/PremixedBurnerSolver.h"
 #include "../Simulation/Rigid/RigidParameterSchema.h"
 #include "../Simulation/Liquid/LiquidParameterSchema.h"
+#include "../Simulation/Parcels/ParcelParameterSchema.h"
 #include "../Simulation/SceneSimulation.h"
 #include "../Managers/GenericManager.h"			// g_cstFinalizeDiagSink -- specific-reason channel for a Finalize failure (reserved camera name)
 // Phase B: descriptor-driven introspection used by
@@ -3369,6 +3370,18 @@ namespace RISE
 					double scale          = bag.GetDouble( "scale",       1.0 );
 					bool normalize        = bag.GetBool(   "normalize",   true );
 
+					if( bag.Has("temperature_painter") || bag.Has("units") || bag.Has("cutoff_kelvin") ) {
+						BlackBodyPainterV2Options options;
+						const std::string source = bag.GetString("temperature_painter", "");
+						const std::string units = bag.GetString("units", "per_nm");
+						options.temperature = temperature;
+						options.temperaturePainter = source.c_str();
+						options.lambdaBegin = lambda_begin; options.lambdaEnd = lambda_end;
+						options.numFreq = num_freq; options.scale = scale;
+						options.normalize = normalize;
+						options.units = units.c_str(); options.cutoffKelvin = bag.GetDouble("cutoff_kelvin", 0);
+						return pJob.AddBlackBodyPainterV2(name.c_str(), options);
+					}
 					return pJob.AddBlackBodyPainter( name.c_str(), temperature, lambda_begin, lambda_end, num_freq, normalize, scale );
 				}
 
@@ -3379,6 +3392,9 @@ namespace RISE
 						cd.description = "Planckian blackbody spectrum at `temperature` Kelvin -- a physically-derived incandescent / flame / hot-metal colour instead of a hand-guessed RGB triple.";
 						auto P = [&cd]() -> ParameterDescriptor& { cd.parameters.emplace_back(); return cd.parameters.back(); };
 						{ auto& p = P(); p.name = "name";         p.kind = ValueKind::String; p.description = "Unique name"; p.defaultValueHint = "noname"; }
+						{ auto& p = P(); p.name = "temperature_painter"; p.kind = ValueKind::Reference; p.referenceCategories = {ChunkCategory::Painter}; p.semantics.pipe = ParameterPipe::Scalar; p.semantics.requireSingle = true; p.description = "V2 temperature in Kelvin from a single scalar painter"; }
+						{ auto& p = P(); p.name = "units"; p.kind = ValueKind::Enum; p.enumValues = {"per_nm", "per_meter"}; p.description = "V2 spectral exitance units (per_nm by default)"; }
+						{ auto& p = P(); p.name = "cutoff_kelvin"; p.kind = ValueKind::Double; p.description = "V2 emits zero below this temperature; must match point area-light temperature support"; p.SoftRange(0,15000,50); }
 						{ auto& p = P(); p.name = "temperature";  p.kind = ValueKind::Double; p.description = "Temperature in Kelvin"; p.defaultValueHint = "5600"; p.SoftRange( 1000.0, 15000.0, 50.0 ); }
 						{ auto& p = P(); p.name = "nmbegin";      p.kind = ValueKind::Double; p.description = "Start wavelength (nm)"; p.defaultValueHint = "400"; }
 						{ auto& p = P(); p.name = "nmend";        p.kind = ValueKind::Double; p.description = "End wavelength (nm)";   p.defaultValueHint = "700"; }
@@ -6846,10 +6862,63 @@ namespace RISE
 
 			// M7 prerequisites: a particle set (points.v1) read from a simulation
 			// cache, each point a sphere (docs/SIMULATION_SOLVER_CONTRACT.md).
+			struct SimulatedGridScalarPainterAsciiChunkParser : public IAsciiChunkParser
+			{
+				bool Finalize(const ParseStateBag& bag,IJob& job) const override {
+					const std::string output=bag.GetString("output",""),channel=bag.GetString("channel","temperature"),
+						end=bag.GetString("end_policy","cache"),missing=bag.GetString("missing_frame","hold"),fidelity=bag.GetString("fidelity","preview");
+					SimulatedGridScalarPainterOptions options;
+					options.output=output.c_str();options.channel=channel.c_str();options.endPolicy=end.c_str();
+					options.missingFrame=missing.c_str();options.fidelity=fidelity.c_str();
+					options.timeOffset=bag.GetDouble("time_offset",0);options.timeScale=bag.GetDouble("time_scale",1);
+					if(bag.Has("cache")==bag.Has("source")) {
+						SetFinalizeDiagIfEmpty("simulated_grid_scalar_painter requires exactly one cache or source");return false;
+					}
+					const std::string name=bag.GetString("name","noname");
+					return bag.Has("source")?job.AddSimulatedGridScalarPainterFromSimulation(name.c_str(),bag.GetString("source").c_str(),options):
+						job.AddSimulatedGridScalarPainter(name.c_str(),bag.GetString("cache").c_str(),options);
+				}
+				const ChunkDescriptor& Describe() const override {
+					static const ChunkDescriptor d=[] {
+						ChunkDescriptor cd;cd.keyword="simulated_grid_scalar_painter";cd.category=ChunkCategory::Painter;
+						cd.description="World-space scalar channel sampled from a grid.v1 simulation cache; frame changes follow scene time. Unbaked preview sources sample zero until bound.";
+						auto P=[&cd]()->ParameterDescriptor&{cd.parameters.emplace_back();return cd.parameters.back();};
+						{auto& p=P();p.name="name";p.kind=ValueKind::String;p.description="Unique scalar painter name";p.defaultValueHint="noname";}
+						{auto& p=P();p.name="source";p.kind=ValueKind::Reference;p.referenceCategories={ChunkCategory::Simulation};p.semantics.pipe=ParameterPipe::Other;p.semantics.note="Resolves against the simulation table";p.description="Simulation and grid output, <simulation>.<output>; exclusive with cache";}
+						{auto& p=P();p.name="cache";p.kind=ValueKind::String;p.description="Native simulation cache directory; exclusive with source";}
+						{auto& p=P();p.name="output";p.kind=ValueKind::String;p.description="grid.v1 output name; defaults to volume or the sole grid output";}
+						{auto& p=P();p.name="channel";p.kind=ValueKind::String;p.description="Single-component grid channel";p.defaultValueHint="temperature";}
+						{auto& p=P();p.name="time_offset";p.kind=ValueKind::Double;p.description="Scene time offset before scaling";p.defaultValueHint="0";p.unitLabel="s";}
+						{auto& p=P();p.name="time_scale";p.kind=ValueKind::Double;p.description="Nonzero playback rate";p.defaultValueHint="1";}
+						{auto& p=P();p.name="end_policy";p.kind=ValueKind::Enum;p.enumValues={"cache","hold","loop","error"};p.description="Outside-cache playback policy";p.defaultValueHint="cache";}
+						{auto& p=P();p.name="missing_frame";p.kind=ValueKind::Enum;p.enumValues={"hold","hide"};p.description="Unbaked preview frame keeps the last frame or samples zero";p.defaultValueHint="hold";}
+						{auto& p=P();p.name="fidelity";p.kind=ValueKind::Enum;p.enumValues={"preview","predictive"};p.description="Predictive requires a complete qualified cache and every frame";p.defaultValueHint="preview";}
+						return cd;
+					}();return d;
+				}
+			};
+
 			struct SimulatedPointsGeometryAsciiChunkParser : public IAsciiChunkParser
 			{
 				bool Finalize( const ParseStateBag& bag, IJob& pJob ) const override
 				{
+					if( bag.Has("allow_area_light") || bag.Has("area_light_min_temperature_k") || bag.Has("temperature_attribute") ) {
+						SimulatedPointsGeometryV2Options options;
+						const std::string cache = bag.GetString("cache", ""), source = bag.GetString("source", "");
+						if( cache.empty() == source.empty() ) return false;
+						const std::string output = bag.GetString("output", ""), end = bag.GetString("end_policy", "cache");
+						const std::string missing = bag.GetString("missing_frame", "hold"), fidelity = bag.GetString("fidelity", "preview");
+						const std::string color = bag.GetString("color_attribute", ""), temperature = bag.GetString("temperature_attribute", "temperature");
+						options.output = output.c_str(); options.endPolicy = end.c_str(); options.missingFrame = missing.c_str(); options.fidelity = fidelity.c_str();
+						options.colorAttribute = color.c_str(); options.temperatureAttribute = temperature.c_str();
+						options.timeOffset = bag.GetDouble("time_offset", 0); options.timeScale = bag.GetDouble("time_scale", 1);
+						options.radius = bag.GetDouble("radius", .01); options.radiusScale = bag.GetDouble("radius_scale", 1);
+						options.motionBlur = bag.GetBool("motion_blur", true); options.allowAreaLight = bag.GetBool("allow_area_light", false);
+						options.areaLightMinTemperatureK = bag.GetDouble("area_light_min_temperature_k", 500);
+						const std::string name = bag.GetString("name", "noname");
+						return source.empty() ? pJob.AddSimulatedPointsGeometryV2(name.c_str(),cache.c_str(),options) :
+							pJob.AddSimulatedPointsGeometryFromSimulationV2(name.c_str(),source.c_str(),options);
+					}
 					return pJob.AddSimulatedPointsGeometry(
 						bag.GetString( "name", "noname" ).c_str(),
 						bag.Has( "cache" ) ? bag.GetString( "cache" ).c_str() : "",
@@ -6878,7 +6947,7 @@ namespace RISE
 							"shutter-close centres, interpolated per ray at the sample's time (without velocities, from "
 							"the adjacent frames matched by point id).  Positions and radii are object space, in metres.  "
 							"Hits report the sphere's UV; `color_attribute` exposes a per-point attribute as the vertex "
-							"colour (vertex_color_painter).  Points are not area lights.";
+							"colour (vertex_color_painter).  Area-light sampling requires allow_area_light TRUE.";
 						auto P = [&cd]() -> ParameterDescriptor& { cd.parameters.emplace_back(); return cd.parameters.back(); };
 						{ auto& p = P(); p.name = "name"; p.kind = ValueKind::String; p.description = "Unique name"; p.defaultValueHint = "noname"; }
 						{ auto& p = P(); p.name = "source"; p.kind = ValueKind::Reference; p.referenceCategories = { ChunkCategory::Simulation };
@@ -6903,6 +6972,9 @@ namespace RISE
 						{ auto& p = P(); p.name = "radius"; p.kind = ValueKind::Double; p.description = "Sphere radius for a frame that carries none (per-point or uniform radii in the frame win)"; p.defaultValueHint = "0.01"; p.unitLabel = "m"; }
 						{ auto& p = P(); p.name = "radius_scale"; p.kind = ValueKind::Double; p.description = "Multiplies every radius (the frame's or `radius`)"; p.defaultValueHint = "1"; }
 						{ auto& p = P(); p.name = "color_attribute"; p.kind = ValueKind::String; p.description = "A per-point attribute of 1 or 3 components exposed as the hit's vertex colour; every frame must carry it"; }
+						{ auto& p = P(); p.name = "allow_area_light"; p.kind = ValueKind::Bool; p.description = "Opt in to exact sphere area-light sampling"; p.defaultValueHint = "FALSE"; }
+						{ auto& p = P(); p.name = "area_light_min_temperature_k"; p.kind = ValueKind::Double; p.description = "Minimum eligible sphere temperature, matching the blackbody cutoff"; p.defaultValueHint = "500"; }
+						{ auto& p = P(); p.name = "temperature_attribute"; p.kind = ValueKind::String; p.description = "Kelvin scalar attribute used for area-light eligibility"; p.defaultValueHint = "temperature"; }
 						return cd;
 					}();
 					return d;
@@ -7097,6 +7169,19 @@ namespace RISE
 				}
 				const ChunkDescriptor& Describe() const override {
 					static const ChunkDescriptor d = SimulationChunks::Build( "liquid_simulation", Simulation::LiquidParameterSchema() );
+					return d;
+				}
+			};
+
+			// Phase 1: dispersed parcels, generated from the authoritative schema.
+			struct DispersedParcelsSimulationAsciiChunkParser : public IAsciiChunkParser
+			{
+				bool Finalize( const ParseStateBag& bag, IJob& pJob ) const override
+				{
+					return SimulationChunks::FinalizeSolverChunk( Describe(), Simulation::ParcelParameterSchema(), bag, pJob );
+				}
+				const ChunkDescriptor& Describe() const override {
+					static const ChunkDescriptor d = SimulationChunks::Build( "dispersed_parcels_simulation", Simulation::ParcelParameterSchema() );
 					return d;
 				}
 			};
@@ -10962,8 +11047,8 @@ namespace RISE
 					}
 
 					// Simulation M6: follow a simulated rigid body.
-					if( bRet && bag.Has( "transform_source" ) && bag.GetString( "transform_source", "none" ) != "none" )
-						bRet = pJob.SetObjectTransformSource( name.c_str(), bag.GetString( "transform_source" ).c_str() );
+					if( bRet )
+						bRet = pJob.SetObjectTransformSource( name.c_str(), bag.GetString( "transform_source", "none" ).c_str() );
 
 					// Object Info (osl_object_color / _alpha / _index / _random,
 					// osl_particle_random): the per-object values a Blender
@@ -15648,6 +15733,7 @@ namespace RISE
 		add( "plymesh_geometry",                      std::make_unique<PLYMeshGeometryAsciiChunkParser>() );
 		add( "simulated_mesh_geometry",               std::make_unique<SimulatedMeshGeometryAsciiChunkParser>() );
 		add( "simulated_points_geometry",             std::make_unique<SimulatedPointsGeometryAsciiChunkParser>() );
+				add( "simulated_grid_scalar_painter", std::make_unique<SimulatedGridScalarPainterAsciiChunkParser>() );
 		add( "gltfmesh_geometry",                     std::make_unique<GLTFMeshGeometryAsciiChunkParser>() );
 		add( "gltf_import",                           std::make_unique<GLTFImportAsciiChunkParser>() );
 		add( "circulardisk_geometry",                 std::make_unique<CircularDiskGeometryAsciiChunkParser>() );
@@ -15672,6 +15758,7 @@ namespace RISE
 		add( "rigid_simulation",                      std::make_unique<RigidSimulationAsciiChunkParser>() );   // M6
 		add( "simulation_group",                      std::make_unique<SimulationGroupAsciiChunkParser>() );   // M6
 		add( "liquid_simulation",                     std::make_unique<LiquidSimulationAsciiChunkParser>() );  // M7
+		add( "dispersed_parcels_simulation",          std::make_unique<DispersedParcelsSimulationAsciiChunkParser>() );
 
 		// Modifiers
 		add( "relief_modifier",                       std::make_unique<ReliefModifierAsciiChunkParser>() );

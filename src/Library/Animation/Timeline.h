@@ -29,6 +29,10 @@ namespace RISE
 			String paramname;							///< Parameter name we are keyframing
 			typedef std::vector<Keyframe*> KeyframesList;
 			KeyframesList keyframes;
+			// The timeline is sorted by sample time, but transform-source
+			// poses precede authored keys in declaration order, even at ties.
+			KeyframesList transformOrder;
+			void AppendKeyframe( Keyframe* key );
 
 			typedef std::vector<KeyframeParameterDispatch> RuntimeKeyframesList;
 			RuntimeKeyframesList runtimekeyframes;
@@ -54,6 +58,9 @@ namespace RISE
 				const Scalar time,
 				IFullInterpolator<KeyframeParameterDispatch>* pInterp
 				);
+			//! Append the authored suffix with its original interpolators.
+			bool HasAuthoredKeys( std::size_t generated ) const { return transformOrder.size() > generated; }
+			void CopyAuthoredKeys( std::size_t generated, Timeline& dst ) const;
 			void GetTimeRange( Scalar& begin, Scalar& end );
 			void EvaluateAtTime( const Scalar time );
 

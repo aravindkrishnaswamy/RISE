@@ -38,6 +38,7 @@
 #include "../Utilities/SobolSampler.h"
 #include "../RISE_API.h"
 #include "../Interfaces/IScenePriv.h"
+#include "../Scene.h"
 #include "../Utilities/RenderParallelScope.h"
 #include "../Utilities/RISECBOR64.h"
 #include "../Utilities/Transformable.h"
@@ -96,13 +97,19 @@ namespace
 		IRenderPreparationController& controller )
 	{
 		EvaluatePreparedAnimator(scene,nominal);
-		if( scene.GetObjects() ) scene.GetObjects()->InvalidateSpatialStructure();
-		caster.InvalidateLightSamplers();
 		SetPreparedNominalSceneTime(scene,nominal);
 		std::string error;
 		if( !controller.PrepareMediaForRender(
-			ComputePathTimeSupport(scene,nominal,crop,field),error) ||
-			!controller.AcquireRenderFreeze(error) ) {
+			ComputePathTimeSupport(scene,nominal,crop,field),error) ) {
+			GlobalLog()->PrintEx(eLog_Error,"prepared render rejected: %s",error.c_str());
+			return false;
+		}
+		// Preparation can replace geometry and emission distributions. Drop
+		// acceleration/light caches only after the new asset state is installed.
+		if(scene.GetObjects())scene.GetObjects()->InvalidateSpatialStructure();
+		if(const auto* concrete=dynamic_cast<const Scene*>(&scene))const_cast<Scene*>(concrete)->BumpLightTopologyGeneration();
+		caster.InvalidateLightSamplers();
+		if(!controller.AcquireRenderFreeze(error)) {
 			GlobalLog()->PrintEx(eLog_Error,"prepared render rejected: %s",error.c_str());
 			return false;
 		}
@@ -2095,6 +2102,10 @@ void PixelBasedRasterizerHelper::PrepareSceneForFrame(
 		pObjects->BeginMotionSweep();
 		pObjects->EndMotionSweep();
 		pObjects->PrepareForRendering();
+		// Geometry/grid preparation can advance the light generation even
+		// without animator keys. Attach checks that generation and refreshes
+		// stale proposal tables while leaving unchanged scenes on its fast path.
+		if(pCaster)pCaster->AttachScene(&pScene);
 		return;
 	}
 

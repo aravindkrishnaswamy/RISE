@@ -2441,6 +2441,7 @@ namespace
 		// scalar_painter/ramp_painter above it.
 		struct FileNeeded { const char* keyword; const char* param; };
 		const FileNeeded kFileNeeded[] = {
+			{ "simulated_grid_scalar_painter", "cache" },
 			{ "png_painter",         "file" },
 			{ "jpg_painter",         "file" },
 			{ "hdr_painter",         "file" },

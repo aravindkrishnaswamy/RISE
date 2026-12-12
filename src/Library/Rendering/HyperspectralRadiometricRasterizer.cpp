@@ -22,6 +22,10 @@
 #include "pch.h"
 #include "HyperspectralRadiometricRasterizer.h"
 #include "RadiometricCheckpoint.h"
+#include "PixelBasedRasterizerHelper.h"
+#include "../Utilities/Transformable.h"
+#include "../Interfaces/IAnimator.h"
+#include "../Materials/HeterogeneousMedium.h"
 #include "RadiometricPublication.h"
 #include "SpectralSourceDomain.h"
 #include "RayCaster.h"
@@ -537,6 +541,42 @@ std::string ComputeSceneFingerprintHex(
 	return sha.FinalHex();
 }
 
+std::string FireBinding(const IScene& scene)
+{
+ std::ostringstream binding;
+ const auto append=[&](const IMedium* medium,const char* owner) {
+  if(!medium||!medium->IsFireMedium())return;
+  binding<<owner<<':'<<medium<<':'<<medium->GetFireOpticsRecordId();
+  if(const auto* fire=dynamic_cast<const MultichannelHeterogeneousMedium*>(medium))
+   binding<<':'<<fire->ForTest_FireMajorantGeneration()<<':'<<fire->ForTest_FireEmissionGeneration();
+  binding<<';';
+ };
+ append(scene.GetGlobalMedium(),"global");
+ if(const auto* objects=scene.GetObjects()) {
+  struct Names: IEnumCallback<const char*> {std::vector<std::string> names;bool operator()(const char* const& n)override{names.push_back(n);return true;}} names;
+  objects->EnumerateItemNames(names);std::sort(names.names.begin(),names.names.end());
+  for(const auto& name:names.names)if(const auto* object=objects->GetItem(name.c_str()))append(object->GetInteriorMedium(),name.c_str());
+ }
+ return binding.str();
+}
+
+bool EncodeFireMetadata(const FrameStoreOutput::Metadata& metadata,RISECBOR64::Value& value,std::string& error)
+{
+ using V=RISECBOR64::Value;
+ if(!FrameStoreOutput::ValidateFireOutputMetadata(metadata,error))return false;
+ V resolved,renderer;
+ if(!RISECBOR64::DecodeCanonical(metadata.resolvedRenderConfigCoreV1,resolved,&error)||
+    !RISECBOR64::DecodeCanonical(metadata.rendererBuildV1,renderer,&error))return false;
+ V::Values reasons,records;
+ for(const auto& item:metadata.renderReasonCodes)reasons.push_back(V::String(item));
+ for(const auto& item:metadata.activeFireOpticsRecordIds)records.push_back(V::String(item));
+ value=V::MapValue({{"render_fidelity_status",V::String(metadata.renderFidelityStatus)},
+  {"render_reason_codes",V::ArrayValue(reasons)},{"active_fire_optics_record_ids",V::ArrayValue(records)},
+  {"active_fire_media",FrameStoreOutput::EncodeActiveFireMedia(metadata.activeFireMedia)},
+  {"resolved_render_config_core_v1",resolved},{"renderer_build_v1",renderer},{"renderer_build_id",V::String(metadata.rendererBuildId)}});
+ return true;
+}
+
 bool BuildProvenanceCBOR(
 	const double nm,
 	const std::uint32_t width,
@@ -546,12 +586,13 @@ bool BuildProvenanceCBOR(
 	const std::vector<double>& sweepWls,
 	const bool allowRGBUplift,
 	const std::string& sceneFingerprint,
+	const FrameStoreOutput::Metadata& fireMetadata,
 	RISECBOR64::Bytes& outBytes,
 	std::string& outError
 	)
 {
 	using V = RISECBOR64::Value;
-	const V doc = V::MapValue( {
+	V::Members fields = {
 		{ "allow_rgb_uplift", V::Bool( allowRGBUplift ) },
 		{ "height",           V::Unsigned( height ) },
 		{ "rasterizer",       V::String( "hyperspectral_radiometric_v1" ) },
@@ -563,8 +604,12 @@ bool BuildProvenanceCBOR(
 		{ "sweep_nodes",      V::Unsigned( sweepWls.size() ) },
 		{ "wavelength_nm",    V::Float( nm ) },
 		{ "width",            V::Unsigned( width ) }
-	} );
-	return RISECBOR64::Encode( doc, outBytes, &outError );
+	};
+	if(!fireMetadata.renderFidelityStatus.empty()) {
+		V fire;if(!EncodeFireMetadata(fireMetadata,fire,outError))return false;
+		fields.push_back({"fire_provenance",fire});
+	}
+	return RISECBOR64::Encode( V::MapValue(fields), outBytes, &outError );
 }
 
 } // namespace
@@ -750,6 +795,9 @@ bool HyperspectralRadiometricRasterizer::ValidateSceneAndConfig(
 		return false;
 	}
 
+	if( !BlackBodyPainter::ValidateSceneEmission(pScene,config.allowRGBUpliftSources,outError) )
+		return false;
+
 	// HyLIoS wavelength band coverage preflight.
 	if( const ObjectManager* pObjMgr = dynamic_cast<const ObjectManager*>( pScene.GetObjects() ) ) {
 		std::string offender;
@@ -880,6 +928,8 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 {
 	lastCompleted = false;
 	lastError.clear();
+	if(!BeginFireMetadataLease(pScene,FireRenderPreflightAuthorization::Render))return;
+	struct Lease {const HyperspectralRadiometricRasterizer* raster;~Lease(){raster->EndFireMetadataLease();}} lease{this};
 	lastSnapshots.clear();
 	lastManifestPath.clear();
 	lastDerivedObservable.clear();
@@ -937,6 +987,7 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 	bool cancelled = false;
 
 	for( std::size_t wlIdx = 0; wlIdx < wavelengths.size(); ++wlIdx ) {
+		if(!ValidateFireMetadataLease(pScene))return;
 		const double nm = wavelengths[wlIdx];
 		const std::string wlTag = FormatWavelengthTag( nm );
 		const std::string exrPath = config.outputPrefix + "_" + wlTag + ".exr";
@@ -946,7 +997,7 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 
 		RISECBOR64::Bytes provBytes;
 		if( !BuildProvenanceCBOR( nm, width, height, config.samplesPerPixel, config.seed,
-				wavelengths, config.allowRGBUpliftSources, sceneFingerprint, provBytes, lastError ) )
+				wavelengths, config.allowRGBUpliftSources, sceneFingerprint, fireMetadata, provBytes, lastError ) )
 		{
 			GlobalLog()->PrintEx( eLog_Error, "HyperspectralRadiometricRasterizer:: provenance encode failed: %s", lastError.c_str() );
 			return;
@@ -1077,6 +1128,7 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 			return;
 		}
 
+		if(!ValidateFireMetadataLease(pScene))return;
 		if( cancelled ) {
 			film->Cancel();
 			const RadiometricSnapshot snap = film->Snapshot();
@@ -1167,6 +1219,7 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 		lastDerivedObservablePath = derivedExrPath;
 	}
 
+	if(!ValidateFireMetadataLease(pScene))return;
 	// Emit atomic JSON sweep manifest.
 	{
 		using J = RISE::Agent::JsonValue;
@@ -1182,6 +1235,15 @@ void HyperspectralRadiometricRasterizer::RasterizeScene(
 		root.set( "units", J::MakeString( "W m^-2 sr^-1 nm^-1" ) );
 		root.set( "output_observable", J::MakeString( obsMode ) );
 		root.set( "allow_rgb_uplift_sources", J::MakeBool( config.allowRGBUpliftSources ) );
+		if(!fireMetadata.renderFidelityStatus.empty()) {
+			RISECBOR64::Value fire;RISECBOR64::Bytes bytes;
+			if(!EncodeFireMetadata(fireMetadata,fire,lastError)||!RISECBOR64::Encode(fire,bytes,&lastError))return;
+			std::string hex;hex.reserve(bytes.size()*2);static const char digits[]="0123456789abcdef";
+			for(auto byte:bytes){hex+=digits[byte>>4];hex+=digits[byte&15];}
+			root.set("fire_fidelity",J::MakeString(fireMetadata.renderFidelityStatus));
+			root.set("fire_provenance_cbor_hex",J::MakeString(hex));
+			root.set("fire_provenance_sha256",J::MakeString(RISECBOR64::SHA256Hex(bytes)));
+		}
 
 		if( obsMode != "radiance_density" ) {
 			J drv = J::MakeObject();
@@ -1233,4 +1295,116 @@ void HyperspectralRadiometricRasterizer::RasterizeSceneAnimation(
 	lastCompleted = false;
 	lastError = "hyperspectral_radiometric_rasterizer: animation sweeps are not supported; render individual frames";
 	GlobalLog()->PrintEx( eLog_Error, "%s", lastError.c_str() );
+}
+
+bool HyperspectralRadiometricRasterizer::SupportsFireMediaTransport(const IScene& scene) const
+{
+ std::vector<double> wavelengths;std::string error;
+ return ValidateSceneAndConfig(scene,wavelengths,error);
+}
+bool HyperspectralRadiometricRasterizer::SetPreparedFireMetadata(const FrameStoreOutput::Metadata& metadata) const
+{
+ std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+ if(fireMetadataLeased)return false;
+ std::string error;
+ if(!metadata.renderFidelityStatus.empty()&&!FrameStoreOutput::ValidateFireOutputMetadata(metadata,error)){lastError=error;GlobalLog()->PrintEx(eLog_Error,"hyperspectral fire metadata refused: %s",error.c_str());return false;}
+ fireMetadata=metadata;return true;
+}
+FrameStoreOutput::Metadata HyperspectralRadiometricRasterizer::PreparedFireMetadata() const
+{
+ std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);return fireMetadata;
+}
+void HyperspectralRadiometricRasterizer::ClearFireAuthorization() const
+{
+ std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+ fireAuthorization=FireRenderPreflightAuthorization::None;fireAuthorizedScene=nullptr;
+}
+bool HyperspectralRadiometricRasterizer::AuthorizeFireMetadata(const IScene& scene,FireRenderPreflightAuthorization authorization) const
+{
+ const auto binding=FireBinding(scene);
+ if(binding.empty()||!SupportsFireMediaTransport(scene))return false;
+ std::function<bool()> validator;
+ {
+  std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+  if(fireMetadataLeased)return false;
+  std::string error;
+  if(authorization==FireRenderPreflightAuthorization::Render&&
+     !FrameStoreOutput::ValidateFireOutputMetadata(fireMetadata,error))return false;
+  validator=mFireRenderStateValidator;
+ }
+ if(authorization==FireRenderPreflightAuthorization::Render&&(!validator||!validator()))return false;
+ std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+ fireAuthorizedScene=&scene;fireAuthorization=authorization;fireBinding=binding;return true;
+}
+bool HyperspectralRadiometricRasterizer::BeginFireMetadataLease(const IScene& scene,FireRenderPreflightAuthorization authorization) const
+{
+ const auto binding=FireBinding(scene);
+ {
+  std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+  if(fireMetadataLeased){lastError="hyperspectral fire output is already leased";return false;}
+  if(binding.empty()) {
+   fireAuthorization=FireRenderPreflightAuthorization::None;fireAuthorizedScene=nullptr;
+   fireMetadata=FrameStoreOutput::Metadata();return true;
+  }
+  const bool authorized=fireAuthorizedScene==&scene&&fireAuthorization==authorization&&fireBinding==binding&&!fireMetadataLeased;
+  fireAuthorization=FireRenderPreflightAuthorization::None;fireAuthorizedScene=nullptr;
+  if(!authorized){lastError="output_provenance_unavailable: hyperspectral fire render requires Job preflight";return false;}
+  fireMetadataLeased=true;
+ }
+ if(authorization==FireRenderPreflightAuthorization::Prediction)return true;
+ if(ValidateFireMetadataLease(scene))return true;
+ EndFireMetadataLease();return false;
+}
+bool HyperspectralRadiometricRasterizer::ValidateFireMetadataLease(const IScene& scene) const
+{
+ std::function<bool()> validator;
+ {
+  std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);
+  if(!fireMetadataLeased)return FireBinding(scene).empty();
+  std::string error;
+  if(fireBinding!=FireBinding(scene)||!FrameStoreOutput::ValidateFireOutputMetadata(fireMetadata,error)) {
+   lastError="output_provenance_unavailable: hyperspectral fire binding changed";return false;
+  }
+  validator=mFireRenderStateValidator;
+ }
+ if(validator&&validator())return true;
+ lastError="output_provenance_unavailable: hyperspectral resolved configuration changed";return false;
+}
+void HyperspectralRadiometricRasterizer::EndFireMetadataLease() const
+{
+ std::lock_guard<std::mutex> lock(mFireRenderPreflightMutex);fireMetadataLeased=false;
+}
+bool HyperspectralRadiometricRasterizer::PrepareInputs(const IScene& scene,Scalar nominal,const Rect* crop,IRenderPreparationController& controller) const
+{
+ if(!pCaster||!std::isfinite(nominal))return false;
+ {
+  struct Mutation {Mutation(){Transformable::BeginPreparedInternalMutation();}~Mutation(){Transformable::EndPreparedInternalMutation();}} mutation;
+  if(scene.GetAnimator())scene.GetAnimator()->EvaluateAtTime(nominal);
+  scene.SetSceneTimeForPreview(nominal);
+ }
+ if(!controller.PrepareMediaForRender(ComputePathTimeSupport(scene,nominal,crop,2u),lastError))return false;
+ if(scene.GetObjects())scene.GetObjects()->InvalidateSpatialStructure();
+ pCaster->InvalidateLightSamplers();
+ return controller.AcquireRenderFreeze(lastError);
+}
+unsigned int HyperspectralRadiometricRasterizer::PredictTimeToRasterizeScenePrepared(const IScene& scene,const ISampling2D& sampling,unsigned int* actual,Scalar nominal,IRenderPreparationController& controller) const
+{
+ if(!PrepareInputs(scene,nominal,nullptr,controller))return 0xFFFFFFFFu;
+ struct Lease {IRenderPreparationController& controller;~Lease(){std::string ignored;controller.ReleaseRenderFreeze(ignored);}} lease{controller};
+ if(!BeginFireMetadataLease(scene,FireRenderPreflightAuthorization::Prediction))return 0xFFFFFFFFu;
+ const auto result=PredictTimeToRasterizeScene(scene,sampling,actual);EndFireMetadataLease();return result;
+}
+void HyperspectralRadiometricRasterizer::RasterizeScenePrepared(const IScene& scene,Scalar nominal,IRenderPreparationController& controller,const Rect* crop,IRasterizeSequence* sequence) const
+{
+ lastCompleted=false;
+ if(!PrepareInputs(scene,nominal,crop,controller))return;
+ struct Lease {IRenderPreparationController& controller;bool active=true;~Lease(){if(active){std::string ignored;controller.ReleaseRenderFreeze(ignored);}}} lease{controller};
+ RasterizeScene(scene,crop,sequence);
+ lease.active=false;if(!controller.ReleaseRenderFreeze(lastError))lastCompleted=false;
+}
+void HyperspectralRadiometricRasterizer::RasterizeSceneAnimationPrepared(const IScene& scene,Scalar start,Scalar end,unsigned int frames,bool fields,bool invert,IRenderPreparationController&,const Rect* crop,const unsigned int* selected,IRasterizeSequence* sequence) const
+{
+ // The dedicated sweep has one output prefix and no animation publication
+ // contract. Preserve its explicit legacy refusal rather than overwrite bands.
+ RasterizeSceneAnimation(scene,start,end,frames,fields,invert,crop,selected,sequence);
 }

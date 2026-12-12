@@ -487,21 +487,24 @@ namespace RISE
 			//! SCALAR-typed body that reads the world position `P` and none
 			//! of the surface-record inputs (`u`, `v`, `Po`, `N`, `fw`,
 			//! `fwo`, `curv`, `curvR`), no surface signal and no `sample()`
-			//! of another painter.  Resolved from the compiled program's
+			//! of a colour painter. Scalar samples must themselves be world
+            //! fields or constants. Resolved from the compiled program's
 			//! context-variable mask, so it is a property of the program,
 			//! not a per-hit check.  `time` is allowed: it is a fixed
 			//! constant on this pipe (see the class comment).
 			static bool IsWorldPositionProgram( const ExpressionProgram& prog )
 			{
 				if( prog.ResultType() != ExpressionProgram::kScalar ) return false;
-				if( !prog.UsesContextVar( ExpressionProgram::kContextSlotP ) ) return false;
+				bool sampledWorldField = false;
+                if(!prog.ScalarSamplesWorldCompatible(sampledWorldField)) return false;
+                if(!prog.UsesContextVar(ExpressionProgram::kContextSlotP) && !sampledWorldField) return false;
 				if( prog.UsesContextVar( 0 ) || prog.UsesContextVar( 1 ) ) return false;				// u, v
 				if( prog.UsesContextVar( ExpressionProgram::kContextSlotPo ) ) return false;
 				if( prog.UsesContextVar( 8 ) ) return false;											// N
 				if( prog.UsesContextVar( ExpressionProgram::kContextSlotFw ) ||
 					prog.UsesContextVar( ExpressionProgram::kContextSlotFwo ) ) return false;
 				if( prog.UsesSurfaceCurvature() ) return false;
-				if( prog.UsesSurfaceSignals() || prog.UsesPainterSample() || prog.UsesSpaceTransform() ) return false;
+				if( prog.UsesSurfaceSignals() || prog.UsesSpaceTransform() || prog.GetPathDependence()!=0u ) return false;
 				return true;
 			}
 
@@ -565,7 +568,7 @@ namespace RISE
 			//! DL-292 (IScalarPainter::IsPositionIndependent): a program that
 			//! reads no hit input at all -- no context variable but `time`
 			//! (a fixed constant on this pipe), no surface signal, no
-			//! `sample()` of another painter.
+			//! samples of position-dependent painters.
 			bool IsPositionIndependent() const override
 			{
 				for( int slot = 0; slot < ExpressionProgram::kContextSlotCount; slot++ ) {
@@ -573,7 +576,9 @@ namespace RISE
 						return false;
 					}
 				}
-				return !m_prog.UsesSurfaceSignals() && !m_prog.UsesPainterSample() && !m_prog.UsesSpaceTransform();
+				bool sampledWorldField = false;
+                return !m_prog.UsesSurfaceSignals() && !m_prog.UsesSpaceTransform() && m_prog.GetPathDependence()==0u &&
+                    m_prog.ScalarSamplesWorldCompatible(sampledWorldField) && !sampledWorldField;
 			}
 
 			//! DL-292 (IScalarPainter::ReadsWorldPosition).

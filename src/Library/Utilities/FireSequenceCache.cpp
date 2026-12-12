@@ -16,6 +16,7 @@
 #include "FireSequence.h"
 #include "../Simulation/SimulationCache.h"
 #include "../Simulation/SimulationGrid.h"
+#include "../Simulation/SimulationPortAdapters.h"
 
 #include <algorithm>
 #include <cmath>
@@ -47,7 +48,6 @@ using Value = RISECBOR64::Value;
 // Budgets, converter constants, and default platform resolver lookup
 // ------------------------------------------------------------------
 constexpr std::size_t manifestBudget = 64u * 1024 * 1024;
-constexpr std::size_t frameBudget = 1024u * 1024 * 1024;
 constexpr char converter[] = "rise.fire.vdb-import";
 constexpr char version[] = "1";
 constexpr char volume[] = "volume";
@@ -247,7 +247,7 @@ bool Project(const FireSequenceManifest& source,const GridFrame* grid,
 {
 	// Budget the complete dense rendering projection, including the previous
 	// installed frame and the medium's new accessor/majorant preparation.
-	std::size_t remaining=frameBudget/sizeof(double);
+	std::size_t remaining=Simulation::SimulationGridCodecBudget()/sizeof(double);
 	if(grid && grid->channels.size()!=source.Channels().size()) return Fail(error,"native fire channel set differs");
 	for(const auto& d:source.Channels()){
 		const auto components=d.background.size();
@@ -571,6 +571,7 @@ bool FireSequenceManifest::LoadNativeFrame(std::int64_t index,FireSequencePrepar
 	const auto offset=static_cast<std::uint64_t>(index)-static_cast<std::uint64_t>(timeMap_.firstFrameIndex);
 	if(offset>=frames_.size()) return Fail(error,"fire frame is outside authored support");
 	std::shared_ptr<const Bytes> bytes;
+	const std::size_t frameBudget = Simulation::SimulationGridCodecBudget();
 	const auto status=native_->Read(index,volume,frameBudget,bytes,error);
 	Simulation::GridFrame grid;
 	FireSequencePreparedFrame candidate;
@@ -670,6 +671,7 @@ bool ImportFireSequenceCache(const std::string& sourceManifest,const std::string
 		*requestedOrdinal>source.Frames().back().index)) return Fail(error,"requested fire import ordinal is outside the source span");
 	const fs::path root(cacheDirectory);
 	CacheWriter writer;
+	const std::size_t frameBudget = Simulation::SimulationGridCodecBudget();
 	if(!writer.PrepareExtend(root,d,frameBudget,error)) return false;
 	const auto& current=writer.Snapshot();
 	if(!MatchesEntries(current,source,envelopeDigest,error)) return false;

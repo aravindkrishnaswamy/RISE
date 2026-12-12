@@ -66,6 +66,15 @@ namespace RISE
 			//! keyframes).  False if there was none.
 			bool RemoveTimeline( const String& animation, const String& parameter );
 
+			void CopyAuthoredTransform( const String& animation, std::size_t generated, ElementTimeline& dst ) const;
+
+			//! Move prevalidated tracks targeting this same element. The caller
+			//! has already removed the tracks they replace in the destination.
+			void AdoptPreparedKeys( ElementTimeline& prepared, const String& animation )
+			{
+				animations[animation].merge( prepared.animations[String()] );
+			}
+
 			//! True when no animation has any timeline left.
 			bool IsEmpty() const;
 

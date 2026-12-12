@@ -19,6 +19,8 @@
 #include "SimulationMesh.h"
 #include "SimulationTransform.h"
 #include "Rigid/RigidSolver.h"
+#include "Fire/FireRunHostMemory.h"
+#include <limits>
 
 #include <algorithm>
 #include <cmath>
@@ -28,9 +30,15 @@
 
 namespace RISE { namespace Simulation {
 
+std::size_t SimulationGridCodecBudget()
+{
+ const std::uint64_t physical=FireRunHostMemory::PhysicalBytes();
+ const std::uint64_t ceiling=physical ? std::min(physical/2,UINT64_C(32)<<30) : (UINT64_C(2)<<30);
+ return static_cast<std::size_t>(std::min(ceiling,static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())));
+}
+
 namespace {
 using V = RISECBOR64::Value;
-constexpr std::size_t CodecBudget = std::size_t(1) << 30;
 
 bool Fail(std::string& error, const std::string& message) { error = message; return false; }
 
@@ -120,7 +128,18 @@ const UnitRow Units[] = {
 	{"pressure", "Pa", 1}, {"pressure", "kPa", 1e3}, {"pressure", "MPa", 1e6}, {"pressure", "bar", 1e5},
 	{"temperature", "K", 1},
 	{"angular velocity", "rad/s", 1},
-	{"dimensionless", "1", 1}};
+	{"dimensionless", "1", 1},
+ {"molar_mass", "kg/kmol", 1}, {"molar_mass", "g/mol", 1},
+ {"specific_heat", "J/(kg*K)", 1}, {"specific_heat", "kJ/(kg*K)", 1000},
+ {"conductivity", "W/(m*K)", 1}, {"viscosity", "Pa*s", 1},
+ {"volumetric_mass_rate", "kg/(m3*s)", 1}, {"volumetric_mass_rate", "g/(m3*s)", 0.001},
+ {"areal_mass_rate", "kg/(m2*s)", 1}, {"areal_mass_rate", "g/(m2*s)", 0.001},
+ {"mass_rate", "kg/s", 1}, {"mass_rate", "g/s", 0.001},
+ {"power_density", "W/m3", 1}, {"power_density", "kW/m3", 1000},
+ {"power_area", "W/m2", 1}, {"power_area", "kW/m2", 1000},
+ {"power", "W", 1}, {"power", "kW", 1000},
+ {"momentum_rate_density", "kg/(m2*s2)", 1}, {"momentum_rate_density", "N/m3", 1},
+ {"inverse_length", "1/m", 1}, {"inverse_length", "1/cm", 100}};
 }
 
 // Computes multiplicative scale factor between compatible units of the same physical quantity.
@@ -177,7 +196,7 @@ public:
 		};
 		if (offer.codec == "field.v1") {
 			FieldFrame f;
-			if (!DecodeField(offered, CodecBudget, f, error)) return false;
+			if (!DecodeField(offered, SimulationGridCodecBudget(), f, error)) return false;
 			for (auto& c : f.channels) {
 				std::string to;
 				double k = 1;
@@ -185,10 +204,10 @@ public:
 				if (k != 1) for (auto& w : c.values) w = F32(FromF32(w)*k);
 				c.units = to;
 			}
-			if (!EncodeField(f, CodecBudget, *out, error)) return false;
+			if (!EncodeField(f, SimulationGridCodecBudget(), *out, error)) return false;
 		} else if (offer.codec == "transform.v1") {
 			TransformFrame f;
-			if (!DecodeTransforms(offered, CodecBudget, f, error)) return false;
+			if (!DecodeTransforms(offered, SimulationGridCodecBudget(), f, error)) return false;
 			double k = 1;
 			if (!UnitFactor(f.lengthUnits, accept.units, k)) return Fail(error, "unit_scale: no conversion from " + f.lengthUnits);
 			for (auto& b : f.bodies) {
@@ -196,10 +215,10 @@ public:
 				for (double& x : b.velocity) x *= k;
 			}
 			f.lengthUnits = accept.units;
-			if (!EncodeTransforms(f, CodecBudget, *out, error)) return false;
+			if (!EncodeTransforms(f, SimulationGridCodecBudget(), *out, error)) return false;
 		} else {
 			GridFrame g;
-			if (!DecodeGrid(offered, CodecBudget, g, error)) return false;
+			if (!DecodeGrid(offered, SimulationGridCodecBudget(), g, error)) return false;
 			for (auto& c : g.channels) {
 				std::string to;
 				double k = 1;
@@ -210,7 +229,7 @@ public:
 				}
 				c.units = to;
 			}
-			if (!EncodeGrid(g, CodecBudget, *out, error)) return false;
+			if (!EncodeGrid(g, SimulationGridCodecBudget(), *out, error)) return false;
 		}
 		accepted = std::move(out);
 		return true;
@@ -249,7 +268,7 @@ public:
 	bool Convert(const PortDeclaration& offer, const PortDeclaration& accept, const Bytes& offered,
 		const StaticPayloadResolver&, std::shared_ptr<const Bytes>& accepted, std::string& error) const override {
 		FieldFrame f;
-		if (!DecodeField(offered, CodecBudget, f, error)) return false;
+		if (!DecodeField(offered, SimulationGridCodecBudget(), f, error)) return false;
 		if (!accept.domain.empty() && f.domain != accept.domain) return Fail(error, "field_relabel: the payload's domain is not the accepted one");
 		for (auto& c : f.channels) {
 			c.name = Target(c.name, offer, accept);
@@ -259,7 +278,7 @@ public:
 		}
 		std::sort(f.channels.begin(), f.channels.end(), [](const FieldChannel& a, const FieldChannel& b) { return a.name < b.name; });
 		auto out = std::make_shared<Bytes>();
-		if (!EncodeField(f, CodecBudget, *out, error)) return false;
+		if (!EncodeField(f, SimulationGridCodecBudget(), *out, error)) return false;
 		accepted = std::move(out);
 		return true;
 	}
@@ -296,7 +315,7 @@ public:
 	bool Convert(const PortDeclaration&, const PortDeclaration& accept, const Bytes& offered, const StaticPayloadResolver&,
 		std::shared_ptr<const Bytes>& accepted, std::string& error) const override {
 		TransformFrame f;
-		if (!DecodeTransforms(offered, CodecBudget, f, error)) return false;
+		if (!DecodeTransforms(offered, SimulationGridCodecBudget(), f, error)) return false;
 		const TransformBody* b = nullptr;
 		for (const auto& x : f.bodies) if (x.name == body_) b = &x;
 		if (!b) return Fail(error, "rigid_surface: no body named " + body_ + " in the offered transforms");
@@ -337,11 +356,11 @@ public:
 		m.indices = triangles_;
 		auto out = std::make_shared<Bytes>();
 		if (accept.codec == "mesh.v1") {
-			if (!EncodeMesh(m, CodecBudget, *out, error)) return false;
+			if (!EncodeMesh(m, SimulationGridCodecBudget(), *out, error)) return false;
 		} else {
 			Bytes fixed;
 			std::string digest;
-			if (!EncodeMeshV2(m, MeshStaticLayout(), CodecBudget, *out, fixed, digest, error)) return false;
+			if (!EncodeMeshV2(m, MeshStaticLayout(), SimulationGridCodecBudget(), *out, fixed, digest, error)) return false;
 		}
 		accepted = std::move(out);
 		return true;
@@ -504,10 +523,10 @@ public:
 		if (auxiliary.empty() || !auxiliary[0])
 			return Fail(error, "aerodynamic_drag needs the loaded surface (its surface_state) as the connection's auxiliary port");
 		MeshFrame mesh;
-		if (!DecodeMesh(*auxiliary[0], CodecBudget, resolve, mesh, error)) return Fail(error, "aerodynamic_drag: surface: " + error);
+		if (!DecodeMesh(*auxiliary[0], SimulationGridCodecBudget(), resolve, mesh, error)) return Fail(error, "aerodynamic_drag: surface: " + error);
 		if (mesh.velocities.empty() || mesh.normals.empty()) return Fail(error, "aerodynamic_drag: the surface needs velocities and normals");
 		GridFrame g;
-		if (!DecodeGrid(offered, CodecBudget, g, error)) return false;
+		if (!DecodeGrid(offered, SimulationGridCodecBudget(), g, error)) return false;
 		const GridChannel *vel = nullptr, *rho = nullptr, *temp = nullptr;
 		for (const auto& c : g.channels) {
 			if (c.name == s_.velocity) vel = &c;
@@ -563,7 +582,7 @@ public:
 		out.count = static_cast<std::uint32_t>(n);
 		out.channels.push_back(std::move(traction));
 		auto bytes = std::make_shared<Bytes>();
-		if (!EncodeField(out, CodecBudget, *bytes, error)) return false;
+		if (!EncodeField(out, SimulationGridCodecBudget(), *bytes, error)) return false;
 		accepted = std::move(bytes);
 		return true;
 	}
@@ -600,7 +619,7 @@ public:
 	GasFrame(const GasFrame&) = delete;
 	GasFrame& operator=(const GasFrame&) = delete;
 	bool Bind(const Bytes& bytes, const GasSettings& s, std::string& error) {
-		if (!DecodeGrid(bytes, CodecBudget, g_, error)) return false;
+		if (!DecodeGrid(bytes, SimulationGridCodecBudget(), g_, error)) return false;
 		for (const auto& c : g_.channels) {
 			if (c.name == s.velocity) vel_ = &c;
 			if (!s.densityChannel.empty() && c.name == s.densityChannel) rho_ = &c;
@@ -720,7 +739,7 @@ public:
 			return Fail(error, "gas_sample needs the sampled surface (its surface_state) as the connection's auxiliary port");
 		if (!bracket.before) return Fail(error, "gas_sample: nothing to sample");
 		MeshFrame mesh;
-		if (!DecodeMesh(*auxiliary[0], CodecBudget, resolve, mesh, error)) return Fail(error, "gas_sample: surface: " + error);
+		if (!DecodeMesh(*auxiliary[0], SimulationGridCodecBudget(), resolve, mesh, error)) return Fail(error, "gas_sample: surface: " + error);
 		GasFrame a, b;
 		if (!a.Bind(*bracket.before, s_, error)) return false;
 		const double span = bracket.afterTime - bracket.beforeTime;
@@ -808,7 +827,7 @@ public:
 		if (field) out.channels.push_back(std::move(turbulence));
 		out.channels.push_back(std::move(velocity));
 		auto bytes = std::make_shared<Bytes>();
-		if (!EncodeField(out, CodecBudget, *bytes, error)) return false;
+		if (!EncodeField(out, SimulationGridCodecBudget(), *bytes, error)) return false;
 		accepted = std::move(bytes);
 		return true;
 	}
@@ -846,7 +865,7 @@ public:
 	bool Convert(const PortDeclaration&, const PortDeclaration&, const Bytes& offered, const StaticPayloadResolver&,
 		std::shared_ptr<const Bytes>& accepted, std::string& error) const override {
 		FieldFrame f;
-		if (!DecodeField(offered, CodecBudget, f, error)) return false;
+		if (!DecodeField(offered, SimulationGridCodecBudget(), f, error)) return false;
 		if (f.count != targets_.size()) return Fail(error, "contact_reaction: the reaction has " + std::to_string(f.count) +
 			" colliders, the adapter maps " + std::to_string(targets_.size()));
 		const FieldChannel *force = nullptr, *point = nullptr, *torque = nullptr;
@@ -882,7 +901,7 @@ public:
 		for (std::size_t i = 0; i < 3*nb; ++i) { cf.values.push_back(F32(F[i])); cp.values.push_back(F32(P[i])); ct.values.push_back(F32(T[i])); }
 		out.channels = {cf, cp, ct};
 		auto bytes = std::make_shared<Bytes>();
-		if (!EncodeField(out, CodecBudget, *bytes, error)) return false;
+		if (!EncodeField(out, SimulationGridCodecBudget(), *bytes, error)) return false;
 		accepted = std::move(bytes);
 		return true;
 	}
@@ -931,6 +950,75 @@ bool RecordBodyNames(const CacheDescription* d, std::vector<std::string>& names)
 		names.push_back(n->GetText());
 	}
 	return true;
+}
+
+// Exact species identity is a qualification gate, not a thermochemistry model.
+// A nine-channel aggregate cannot recover the substep temperatures needed
+// to retarget h_s. Require a producer that already solved against the target
+// gas, then preserve its heat and mass bytes through dose accounting.
+class SpeciesSourceRouter final : public IPortAdapter {
+public:
+ SpeciesSourceRouter(V parameters,bool surrogate):parameters_(std::move(parameters)),surrogate_(surrogate) {}
+ bool Handles(const PortDeclaration& offer,const PortDeclaration& accept) const override {
+  std::string error;return offer.codec=="grid.v1" && PortsCompatible(offer,accept,error);
+ }
+ bool Convert(const PortDeclaration& offer,const PortDeclaration& accept,const Bytes& offered,
+  const StaticPayloadResolver&,std::shared_ptr<const Bytes>& accepted,std::string& error) const override {
+  if(!Handles(offer,accept))return Fail(error,"species_source_router: incompatible port declarations");
+  GridFrame grid;if(!DecodeGrid(offered,SimulationGridCodecBudget(),grid,error))return false;
+  if(grid.channels.size()!=accept.channels.size())return Fail(error,"species_source_router: channel count differs from declaration");
+  for(const auto& c:grid.channels) {
+   const auto channel=std::find_if(accept.channels.begin(),accept.channels.end(),[&](const PortChannel& p){return p.name==c.name;});
+   if(channel==accept.channels.end()||channel->units!=c.units||channel->components!=c.components)
+    return Fail(error,"species_source_router: payload channel differs from declaration");
+  }
+  accepted=std::make_shared<const Bytes>(offered);return true;
+ }
+ std::string Identity() const override {return PortAdapterIdentity(SpeciesSourceRouterAdapterId,"1",parameters_);}
+ std::string Fidelity() const override {return surrogate_?"preview":"predictive";}
+ std::string Scope() const override {
+  return surrogate_?"preview_only: producer uses target fuel sensible enthalpy":
+   "byte-identical source transfer between explicitly identical vapor species";
+ }
+private:
+ V parameters_;
+ bool surrogate_;
+};
+std::shared_ptr<const IPortAdapter> MakeSpeciesSourceRouter(const V& parameters,const PortAdapterContext& context,std::string& error)
+{
+ Params p(parameters,SpeciesSourceRouterAdapterId,error);
+ const auto source=p.Text("source_species",""),target=p.Text("target_species","");
+ if(!p.Finish())return nullptr;
+ if(source.empty()||target.empty()){error="species_source_router: explicit nonempty source_species and target_species are required";return nullptr;}
+ const bool surrogate=source!=target;
+ bool anchored=false;
+ if(context.offering && !context.offering->physicalRecords.empty()) {
+  V record;
+  if(!RISECBOR64::DecodeCanonical(context.offering->physicalRecords,record,&error))return nullptr;
+  const auto text=[&](const char* key) {
+   const auto* v=record.GetType()==V::Map?record.Find(key):nullptr;
+   return v && v->GetType()==V::Text?v->GetText():std::string();
+  };
+  if(text("format")=="dispersed.parcels.record.v1") {
+   const auto native=text("vapor_species");
+   const auto routed=text("target_species");
+   if(native!=source || (routed.empty()?native:routed)!=target) {
+    error="species_source_router: route disagrees with parcel source or target species";
+    return nullptr;
+   }
+   anchored=!routed.empty() && text("qualification")=="preview_only";
+  }
+ }
+ if(surrogate) {
+  const auto fuel=[](const std::string& id){return id=="CH4" || id=="C3H8" || id=="C7H16,n-heptane";};
+  if(!anchored || !fuel(source) || !fuel(target) || !context.offer || context.offer->quantity!="continuum_sources") {
+   error="species_source_router: surrogate transfer requires target-anchored preview_only fuel records";
+   return nullptr;
+  }
+ }
+ auto router=std::make_shared<SpeciesSourceRouter>(p.Effective(),surrogate);
+ if(!context.offer||!context.accept||!router->Handles(*context.offer,*context.accept)){error="species_source_router: compatible source and target schemas are required";return nullptr;}
+ return router;
 }
 
 std::shared_ptr<const IPortAdapter> MakeUnitScale(const V& p, const PortAdapterContext&, std::string& error)
@@ -1237,14 +1325,15 @@ std::vector<std::string> RegisteredPortAdapterFactories()
 	return ids;
 }
 
-// Idempotently registers all 6 built-in factories plus automatic unit_scale/field_relabel instances.
+// Idempotently registers the built-in factories plus automatic unit_scale/field_relabel instances.
 bool RegisterBuiltinPortAdapters(std::string& error)
 {
 	static std::mutex once;
 	static bool done = false;
 	std::lock_guard<std::mutex> hold(once);
 	if (done) return true;
-	if (!RegisterPortAdapterFactory(UnitScaleAdapterId, MakeUnitScale, error) ||
+	if (!RegisterPortAdapterFactory(SpeciesSourceRouterAdapterId, MakeSpeciesSourceRouter, error) ||
+     !RegisterPortAdapterFactory(UnitScaleAdapterId, MakeUnitScale, error) ||
 		!RegisterPortAdapterFactory(FieldRelabelAdapterId, MakeRelabel, error) ||
 		!RegisterPortAdapterFactory(RigidSurfaceAdapterId, MakeRigidSurface, error) ||
 		!RegisterPortAdapterFactory(AerodynamicDragAdapterId, MakeDrag, error) ||
@@ -1255,6 +1344,76 @@ bool RegisterBuiltinPortAdapters(std::string& error)
 		!RegisterPortAdapter(FieldRelabelAdapterId, std::make_shared<FieldRelabelAdapter>(), error)) return false;
 	done = true;
 	return true;
+}
+
+namespace {
+using BrickOrigin=std::array<std::int32_t,3>;
+std::int64_t BrickFloor(std::int64_t x) { return x>=0 ? (x/8)*8 : -((7-x)/8)*8; }
+bool CanonicalGridPair(GridFrame& a,GridFrame& b,std::size_t budget,std::string& error)
+{
+ if(a.channels.size()!=b.channels.size()) return Fail(error,"grid coupling channel count changed");
+ std::uint64_t required=0;
+ for(std::size_t c=0;c<a.channels.size();++c) {
+  auto& x=a.channels[c];auto& y=b.channels[c];
+  if(x.name!=y.name || x.units!=y.units || x.components!=y.components || x.origin!=y.origin ||
+     x.dimensions!=y.dimensions || x.indexToWorld!=y.indexToWorld)
+   return Fail(error,"grid coupling schema or transform changed");
+  std::map<BrickOrigin,std::array<std::uint32_t,3>> bricks;
+  for(const auto* src:{&x,&y}) for(const auto& block:src->blocks) {
+   const auto& o=block.origin;const auto& d=block.dimensions;
+   for(std::int64_t z=BrickFloor(o[2]);z<std::int64_t(o[2])+d[2];z+=8)
+    for(std::int64_t v=BrickFloor(o[1]);v<std::int64_t(o[1])+d[1];v+=8)
+     for(std::int64_t u=BrickFloor(o[0]);u<std::int64_t(o[0])+d[0];u+=8) {
+      const std::int64_t start[3]={u,v,z};BrickOrigin key;std::array<std::uint32_t,3> size;
+      std::uint64_t cells=1;
+      for(unsigned k=0;k<3;++k) {const auto lo=std::max(start[k],std::int64_t(x.origin[k]));const auto hi=std::min(start[k]+8,std::int64_t(x.origin[k])+x.dimensions[k]);key[k]=static_cast<std::int32_t>(lo);size[k]=static_cast<std::uint32_t>(hi-lo);cells*=size[k];}
+      if(bricks.emplace(key,size).second) {
+       // Two dense candidates, retained inputs/outputs, and numeric residuals.
+       const std::uint64_t cost=cells*(32*x.components+2)+2*sizeof(GridBlock);
+       if(cost>budget || required>budget-cost)return Fail(error,"canonical grid pair exceeds host codec budget");
+       required+=cost;
+      }
+     }
+  }
+  auto expand=[&](GridChannel& channel) {
+   std::vector<GridBlock> out;out.reserve(bricks.size());std::map<BrickOrigin,std::size_t> index;
+   for(const auto& entry:bricks) {
+    GridBlock block;block.origin=entry.first;block.dimensions=entry.second;
+    const std::size_t n=std::size_t(block.dimensions[0])*block.dimensions[1]*block.dimensions[2];
+    block.active.assign((n+7)/8,0);block.values.resize(n*channel.components);
+    for(std::size_t j=0;j<n;++j)for(unsigned k=0;k<channel.components;++k)block.values[j*channel.components+k]=channel.background[k];
+    index[entry.first]=out.size();out.push_back(std::move(block));
+   }
+   for(const auto& block:channel.blocks) {
+    for(std::uint32_t z=0;z<block.dimensions[2];++z)for(std::uint32_t y=0;y<block.dimensions[1];++y)for(std::uint32_t x=0;x<block.dimensions[0];++x) {
+     const std::int64_t at[3]={std::int64_t(block.origin[0])+x,std::int64_t(block.origin[1])+y,std::int64_t(block.origin[2])+z};
+     BrickOrigin key;for(unsigned k=0;k<3;++k)key[k]=static_cast<std::int32_t>(std::max(BrickFloor(at[k]),std::int64_t(channel.origin[k])));
+     auto& dst=out[index.at(key)];
+     const std::size_t src=std::size_t(x)+block.dimensions[0]*(std::size_t(y)+std::size_t(block.dimensions[1])*z);
+     const std::size_t q=std::size_t(at[0]-dst.origin[0])+dst.dimensions[0]*(std::size_t(at[1]-dst.origin[1])+dst.dimensions[1]*std::size_t(at[2]-dst.origin[2]));
+     const bool active=block.constant ? block.active[0]!=0 : (block.active[src/8]&(1u<<(src%8)))!=0;
+     if(active)dst.active[q/8]|=std::uint8_t(1u<<(q%8));
+     for(unsigned k=0;k<channel.components;++k)dst.values[q*channel.components+k]=active ? block.values[(block.constant?0:src)*channel.components+k] : channel.background[k];
+    }
+   }
+   channel.blocks=std::move(out);
+  };
+  expand(x);expand(y);
+  // The common support must retain cells newly activated by either iterate.
+  for(std::size_t i=0;i<x.blocks.size();++i)for(std::size_t j=0;j<x.blocks[i].active.size();++j)
+   x.blocks[i].active[j]=y.blocks[i].active[j]=x.blocks[i].active[j]|y.blocks[i].active[j];
+ }
+ return true;
+}
+}
+bool CanonicalizeSparseGridPair(const Bytes& left,const Bytes& right,
+ std::shared_ptr<const Bytes>& canonicalLeft,std::shared_ptr<const Bytes>& canonicalRight,std::string& error)
+{
+ GridFrame a,b;const auto budget=SimulationGridCodecBudget();
+ if(!DecodeGrid(left,budget,a,error)||!DecodeGrid(right,budget,b,error)||!CanonicalGridPair(a,b,budget,error))return false;
+ auto x=std::make_shared<Bytes>(),y=std::make_shared<Bytes>();
+ if(!EncodeGrid(a,budget,*x,error)||!EncodeGrid(b,budget,*y,error))return false;
+ canonicalLeft=std::move(x);canonicalRight=std::move(y);return true;
 }
 
 } }

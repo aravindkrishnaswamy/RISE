@@ -70,6 +70,8 @@ namespace RISE
 			HitInfo Resolve( const RayIntersectionGeometric& ri ) const;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return source; }
+            const IPainter& GetEmissionChildB() const { return background; }
 			ScatterPainter(
 				const IPainter&		source_,
 				const IPainter&		background_,

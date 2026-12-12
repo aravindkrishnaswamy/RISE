@@ -124,6 +124,11 @@ bool PointsCacheSource::CheckFrame( const PointsFrame& frame, std::string& error
 		if( a->components != 1 && a->components != 3 )
 			return Fail( error, "simulated points colour attribute `" + options_.colorAttribute + "` must have 1 or 3 components" );
 	}
+	if( !options_.temperatureAttribute.empty() && frame.Count() ) {
+		const auto a=std::find_if(frame.attributes.begin(),frame.attributes.end(),[&](const PointAttribute& x){return x.name==options_.temperatureAttribute;});
+		if(a==frame.attributes.end() || a->components!=1 || a->units!="K")
+			return Fail(error,"simulated points area temperature requires a scalar Kelvin attribute `"+options_.temperatureAttribute+"`");
+	}
 	return true;
 }
 
@@ -218,6 +223,10 @@ bool PointsCacheSource::Sample( const double nominal, const double open, const d
 				sample.colors[3 * i + c] = v;
 			}
 		}
+	}
+	if(!options_.temperatureAttribute.empty()) for(const auto& a:frame.attributes) if(a.name==options_.temperatureAttribute) {
+		sample.temperatures.resize(n);
+		for(std::size_t i=0;i<n;++i) std::memcpy(&sample.temperatures[i],&a.values[i],4);
 	}
 	std::string identity = digest + "|" + std::to_string( index );
 

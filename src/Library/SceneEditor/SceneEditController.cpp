@@ -434,6 +434,8 @@ SceneEditController::SceneEditController( IJobPriv& job, IRasterizer* interactiv
 	// re-derive).  Test harnesses that build a SceneEditor directly skip this and degrade to "transform /
 	// camera ops only" mode.
 	RebindEditorToJob();
+	if( const auto* concrete = dynamic_cast<const Job*>( &mJob ) )
+		mBakeSourceRevision = concrete->SimulationSourceDiskRevision();
 
 	// Model-B F2 slice S2a: spawn the dedicated agent-render worker HERE
 	// (constructor), not in Start() -- it is independent of the
@@ -13827,9 +13829,9 @@ bool SceneEditController::WouldPersistDanglingReference_(
 	if( refIdx < 0 ) return false;   // cannot locate the referencer -> defer to the derive path
 	auto categorySatisfies = [&]( ChunkCategory chunkCat, const std::string& role, ChunkCategory rc ) {
 		if( pd->semantics.pipe == ParameterPipe::Scalar )
-			return role == "scalar_painter";
+			return ProducesScalarPainter( role );
 		if( pd->semantics.pipe == ParameterPipe::Color && !pd->semantics.colorAlsoAcceptsScalar )
-			return ( chunkCat == ChunkCategory::Painter && role != "scalar_painter" )
+			return ( chunkCat == ChunkCategory::Painter && !ProducesScalarPainter( role ) )
 				|| role == "piecewise_linear_function";
 		if( pd->semantics.pipe == ParameterPipe::Function1D )
 			return role == "piecewise_linear_function";
@@ -13837,7 +13839,7 @@ bool SceneEditController::WouldPersistDanglingReference_(
 			return ConnectionLegality::IsFunction2DCapable( role.c_str(), chunkCat );
 		if( chunkCat == rc ) return true;
 		if( rc == ChunkCategory::Function && chunkCat == ChunkCategory::Painter
-		 && role != "scalar_painter" ) return true;   // colour painter dual-registers as Function2D
+		 && !ProducesScalarPainter( role ) ) return true;   // colour painter dual-registers as Function2D
 		if( rc == ChunkCategory::Painter && role == "piecewise_linear_function" )
 			return true;                                 // 1D function dual-registers as a colour painter
 		return false;
@@ -17784,7 +17786,7 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 					if( td ) for( const ParameterDescriptor& p : td->parameters )
 						if( p.name == param.c_str() ) { pd = &p; break; }
 					if( pd && pd->kind == ValueKind::Reference && pd->semantics.pipe == ParameterPipe::Scalar
-					 && sc && sc->role != "scalar_painter"
+					 && sc && !ProducesScalarPainter( sc->role )
 					 && ConnectionLegality::IsColorCapable( sc->role, newRefCategory )
 					 && ( newRefCategory == ChunkCategory::Painter || newRefCategory == ChunkCategory::Function )
 					 && ConnectionLegality::CheckConnectionByKeyword( tc->role, param.c_str(), "scalar_painter", ChunkCategory::Painter ).legal ) {
@@ -19633,11 +19635,11 @@ bool SlotParamDomainMatchesChunk(
 	switch( pd.semantics.pipe )
 	{
 	case ParameterPipe::Scalar:
-		return dc.keyword == String( "scalar_painter" );
+		return ProducesScalarPainter( dc.keyword.c_str() );
 	case ParameterPipe::Color:
 		if( ConnectionLegality::IsColorCapable( dc.keyword.c_str(), dc.category ) )
 			return true;
-		if( pd.semantics.colorAlsoAcceptsScalar && dc.keyword == String( "scalar_painter" ) )
+		if( pd.semantics.colorAlsoAcceptsScalar && ProducesScalarPainter( dc.keyword.c_str() ) )
 			return true;
 		return false;
 	case ParameterPipe::Function1D:
@@ -19654,7 +19656,7 @@ bool SlotParamDomainMatchesChunk(
 		{
 			if( dc.category == rc ) return true;
 			if( rc == ChunkCategory::Function && dc.category == ChunkCategory::Painter
-				&& dc.keyword != String( "scalar_painter" ) )
+				&& !ProducesScalarPainter( dc.keyword.c_str() ) )
 				return true;
 			if( rc == ChunkCategory::Painter && dc.keyword == String( "piecewise_linear_function" ) )
 				return true;
@@ -19675,7 +19677,7 @@ const SceneReferenceGraph::DocumentChunk* SelectSingleBoundSlotPainterChunk(
 		std::vector<const SceneReferenceGraph::DocumentChunk*> scalarMatches;
 		for( const SceneReferenceGraph::DocumentChunk* dc : matches )
 		{
-			if( dc && dc->keyword == String( "scalar_painter" ) )
+			if( dc && ProducesScalarPainter( dc->keyword.c_str() ) )
 				scalarMatches.push_back( dc );
 		}
 		if( scalarMatches.size() == 1 ) return scalarMatches[0];
@@ -23074,7 +23076,6 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	const std::string key = Simulation::SimulationBakeManager::SceneKey( scene );
 	if( key.empty() ) return true;
 	const std::uint64_t generation = Simulation::SimulationBakeManager::Instance().FramesGeneration( key );
-	if( generation == mBakeFramesSeen ) return true;
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ||
 		mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return true;	// later: generation not consumed
 	// Lock order: mLiveMutex -> mRenderAdmissionMutex -> mMutex (M3c).
@@ -23084,8 +23085,10 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return true;
 	std::unique_lock<std::mutex> lk( mMutex );
-	CancelAndParkRender_( lk );
 	Job* job = dynamic_cast<Job*>( &mJob );
+	const std::string sourceRevision = job ? job->SimulationSourceDiskRevision() : std::string();
+	if( generation == mBakeFramesSeen && sourceRevision == mBakeSourceRevision ) return true;
+	CancelAndParkRender_( lk );
 	IGeometryManager* geometries = mJob.GetGeometries();
 	std::string problems;
 	if( job && geometries ) {
@@ -23138,6 +23141,16 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	// render reads the animator or the objects, and the re-pose invalidates the
 	// top-level structure and the per-object runtime state (what a scrub does).
 	if( job ) {
+		bool fireChanged=false;std::string fireError;
+		if(!job->RefreshFireSources(fireChanged,fireError))
+			problems += (problems.empty()? "" : "; ") + fireError;
+		bool pointsChanged=false;std::string pointsError;
+		if(!job->RefreshPointsSources(pointsChanged,pointsError))
+			problems += (problems.empty()? "" : "; ") + pointsError;
+		bool gridsChanged=false;
+		std::string gridError;
+		if(!job->RefreshGridSources(gridsChanged,gridError))
+			problems += (problems.empty() ? "" : "; ") + gridError;
 		bool transformsChanged = false;
 		std::string transformError;
 		if( !job->RefreshTransformSources( transformsChanged, transformError ) )
@@ -23155,6 +23168,7 @@ bool SceneEditController::RefreshSimulationFrames( bool& refreshed, std::string&
 	lk.unlock();
 	mCV.notify_one();
 	mBakeFramesSeen = generation;
+	mBakeSourceRevision = sourceRevision;
 	refreshed = true;
 	if( !problems.empty() ) return LiveFail( error, problems );
 	return true;

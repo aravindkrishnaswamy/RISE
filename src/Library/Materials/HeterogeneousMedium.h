@@ -64,6 +64,7 @@
 #include "../Utilities/AliasTable.h"
 #include "../Utilities/FireOptics.h"
 #include <vector>
+#include <utility>
 
 namespace RISE
 {
@@ -111,6 +112,9 @@ namespace RISE
 		unsigned int m_volWidth;
 		unsigned int m_volHeight;
 		unsigned int m_volDepth;
+		// Fire placeholders retain their identity for late binding. Until a
+		// source arrives even the shared DDA and PDF paths must see vacuum.
+		bool m_bound = true;
 
 		/// Compute ray-AABB intersection (entry/exit distances).
 		/// Returns false if the ray misses the box entirely.
@@ -422,7 +426,15 @@ namespace RISE
 			PresetTiltOnly
 		};
 
+	public:
+		struct SequenceSourceBinding {
+			std::string cacheRoot, simulation, output, cacheKey, cacheEpoch;
+			std::array<std::string,8> channels;
+			bool chemModelNone = false;
+		};
 	protected:
+		SequenceSourceBinding m_sequenceSource;
+		void SwapSequenceState(MultichannelHeterogeneousMedium& other);
 		IVolumeAccessor* m_pCarbonAccessor;
 		IVolumeAccessor* m_pTemperatureAccessor;
 		IVolumeAccessor* m_pCondensedAccessor;
@@ -544,6 +556,10 @@ namespace RISE
 		bool m_forTestBlockFireDerivedRebuild;
 		bool m_valid;
 		bool m_sequenceBacked;
+		bool m_dynamicScalarSources = false;
+		const IScalarPainter* m_scalarSources[6]{};
+		std::vector<std::pair<const IScalarPainter*,std::uint64_t>> m_gridSourceGenerations;
+		bool ScalarSourcesChanged() const;
 		/// Inputs of RecomputeFireFidelity besides the frame's condensed
 		/// inventory: the bound sequence's source qualification (empty for
 		/// static_authored media) and whether the medium carries chem
@@ -627,7 +643,7 @@ namespace RISE
 		{
 			m_fireDerivedStructuresCurrent = false;
 		}
-		bool RebuildFireDerivedStructuresForRender();
+		bool RebuildFireDerivedStructuresForRender(std::function<void()>* rollback = nullptr);
 		bool FlatCellEmpty(
 			const int cx,
 			const int cy,
@@ -778,10 +794,25 @@ namespace RISE
 			);
 
 		bool IsValid() const { return m_valid; }
-		bool IsTimeVaryingMedium() const override { return m_sequenceBacked; }
+		bool IsTimeVaryingMedium() const override { return m_sequenceBacked && m_bound; }
+		bool IsBound() const { return m_bound; }
+		// Without samples the retained binding represents uniform vacuum, not
+		// the bootstrap lattice's synthetic unit-cube domain.
+		bool IsHomogeneous() const override { return !m_bound; }
+		bool GetBoundingBox(Point3& bbMin, Point3& bbMax) const override
+		{
+			return m_bound && HeterogeneousMedium::GetBoundingBox(bbMin, bbMax);
+		}
+		static MultichannelHeterogeneousMedium* CreateUnbound();
+		MultichannelHeterogeneousMedium* CloneFrozen() const;
+		bool RebindSequence(MultichannelHeterogeneousMedium& candidate, std::string& error);
+		bool UnbindSequence(std::string& error);
+		void ConfigureSequenceSource(SequenceSourceBinding source) { m_sequenceSource=std::move(source); }
+		const SequenceSourceBinding& SequenceSource() const { return m_sequenceSource; }
+		bool HasDynamicScalarSources() const { return m_dynamicScalarSources; }
 		bool FireDerivedStructuresCurrent() const
 		{
-			return m_fireDerivedStructuresCurrent;
+			return m_fireDerivedStructuresCurrent && !ScalarSourcesChanged();
 		}
 		bool BindSequencePreparationController(
 			Implementation::FireSequencePreparationController& controller,
@@ -870,7 +901,7 @@ namespace RISE
 			const Scalar nm
 			) const override;
 
-		bool IsFireMedium() const override { return true; }
+		bool IsFireMedium() const override { return IsBound(); }
 		/// Fire scattering is wavelength/local-mixture bound.  Returning no
 		/// legacy phase makes an accidental GetPhaseFunction fallback fail
 		/// closed instead of silently using the constructor's base-class phase.

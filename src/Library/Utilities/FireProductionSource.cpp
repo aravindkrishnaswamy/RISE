@@ -650,6 +650,7 @@ namespace RISE
 					HashDouble(candidate.sourceInputIdentity_,sootRadCap);
 					HashUInt64(candidate.sourceInputIdentity_,static_cast<std::uint64_t>(sootSelfAbs));
 				}
+				candidate.sourceMemos_=request.sourceMemos;
 				candidate.FinalizeIdentities();
 				if(!candidate.Matches(error))return false;
 				result=std::move(candidate);return true;

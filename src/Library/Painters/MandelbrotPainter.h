@@ -47,6 +47,8 @@ namespace RISE
 			inline Scalar ComputeD( const RayIntersectionGeometric& ri ) const;
 
 		public:
+            const IPainter& GetEmissionChildA() const { return a; }
+            const IPainter& GetEmissionChildB() const { return b; }
 			MandelbrotPainter( 
 				const IPainter& cA_,
 				const IPainter& cB_,

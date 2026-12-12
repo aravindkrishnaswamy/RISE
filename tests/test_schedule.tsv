@@ -150,3 +150,14 @@ VolumeAbsorptionAttenuationTest	pool	19
 VolumeEnvFurnaceTest	pool	10
 WeaveGapShadowTransmittanceTest	pool	34
 WetTextureDetailRenderTest	wide:2	1	1.9 cores (measured)
+SubstanceRecordTest	pool	1
+ParcelKernelTest	pool	1
+ParcelDepositionTest	pool	1
+ParcelSolverTest	pool	1
+ParcelPortsTest	pool	1
+SimulationGroupDoseTest	pool	1
+SimulatedPointsMultiscaleTest	pool	1
+SimulationCstHygieneTest	pool	1
+SimulationAssetLifecycleTest	pool	1
+ConnectionLegalityTest	pool	1
+CharBedColumnTest	pool	1

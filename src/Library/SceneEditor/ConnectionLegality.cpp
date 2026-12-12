@@ -23,6 +23,11 @@
 
 namespace RISE
 {
+	bool ProducesScalarPainter( const std::string& keyword )
+	{
+		return keyword == "scalar_painter" || keyword == "simulated_grid_scalar_painter";
+	}
+
 	namespace
 	{
 		//! sprintf into a std::string. Small helper so the verbatim-message
@@ -90,7 +95,7 @@ namespace RISE
 					if( keyword == "piecewise_linear_function2d" ) return ParameterPipe::Function2D;
 					return ParameterPipe::Other;
 				case ChunkCategory::Painter:
-					return ( keyword == "scalar_painter" ) ? ParameterPipe::Scalar : ParameterPipe::Color;
+					return ( ProducesScalarPainter( keyword ) ) ? ParameterPipe::Scalar : ParameterPipe::Color;
 				case ChunkCategory::Geometry:
 				case ChunkCategory::Object:
 					return ParameterPipe::Geometry;
@@ -153,7 +158,7 @@ namespace RISE
 			ChunkCategory candidateCategory,
 			bool candidateIsPerChannelValues )
 		{
-			if( candidateKeyword == "scalar_painter" ) {
+			if( ProducesScalarPainter( candidateKeyword ) ) {
 				// DL-29/precision-slice P2-2 note: `candidateIsPerChannelValues`
 				// is `ChunkHasValuesParam`'s check of the CANDIDATE CHUNK'S
 				// OWN immediate authored form (true only when that chunk's
@@ -234,7 +239,7 @@ namespace RISE
 			// field rather than hard-coding the assumption keeps this branch
 			// meaningful (not a dead flag) if a future colorAlsoAcceptsScalar
 			// parameter genuinely accepts a per-channel triple.
-			if( candidateKeyword == "scalar_painter" && pd.semantics.colorAlsoAcceptsScalar ) {
+			if( ProducesScalarPainter( candidateKeyword ) && pd.semantics.colorAlsoAcceptsScalar ) {
 				if( pd.semantics.requireSingle && candidateIsPerChannelValues ) {
 					return { false, Fmt(
 						"%s: parameter `%s` is bound to per-channel scalar_painter `%s`, but this "
@@ -248,7 +253,7 @@ namespace RISE
 			// NO GlobalLog message at all. This diagnostic is therefore NOT always a
 			// verbatim parser quote; it exists so the canvas gives the author feedback
 			// where the real pipeline would otherwise fail silently. See the header.
-			if( candidateKeyword == "scalar_painter" ) {
+			if( ProducesScalarPainter( candidateKeyword ) ) {
 				return { false, Fmt(
 					"%s: parameter `%s` is bound to `scalar_painter` `%s`; this slot requires a colour "
 					"painter (IPainter) -- the physical-scalar pipe is not interchangeable with the "
@@ -273,7 +278,7 @@ namespace RISE
 			return candidateKeyword == "piecewise_linear_function2d";
 		}
 		if( candidateCategory == ChunkCategory::Painter ) {
-			return candidateKeyword != "expression_painter" && candidateKeyword != "scalar_painter";
+			return candidateKeyword != "expression_painter" && !ProducesScalarPainter( candidateKeyword );
 		}
 		return false;
 	}
@@ -294,7 +299,7 @@ namespace RISE
 		// unconditional -- not gated on anything the scene author writes).
 		// So it is a legal binding for ANY Color-pipe slot too, exactly like
 		// a `uniformcolor_painter` name would be.
-		if( candidateCategory == ChunkCategory::Painter )  return candidateKeyword != "scalar_painter";
+		if( candidateCategory == ChunkCategory::Painter )  return !ProducesScalarPainter( candidateKeyword );
 		if( candidateCategory == ChunkCategory::Function ) return candidateKeyword == "piecewise_linear_function";
 		return false;
 	}

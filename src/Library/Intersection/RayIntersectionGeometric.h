@@ -278,6 +278,8 @@ namespace RISE
 		//! Per-cast input: true for primary camera rays (preserved across alpha/passthrough skips).
 		//! Packed adjacent to bExactBoundaryOrigin to avoid tail padding.
 		bool						bIsCameraRay;
+		//! Probe-only exclusion: clouds are classified by one union query each.
+		bool bSkipSimulatedPoints = false;
 		//! Object-space stencil offset stamped only by ReliefModifier's 4-tap loop (0 otherwise).
 		Vector3						vReliefObjStep;
 		//! Cold/optional tail pointers (preserved at tail for layout stability):
@@ -297,6 +299,7 @@ namespace RISE
 			minimumSurfaceRange = src.minimumSurfaceRange;
 			bExactBoundaryOrigin = src.bExactBoundaryOrigin;
 			bIsCameraRay = src.bIsCameraRay;
+			bSkipSimulatedPoints = src.bSkipSimulatedPoints;
 			pCamera = src.pCamera;
 		}
 
@@ -393,6 +396,7 @@ namespace RISE
 		  minimumSurfaceRange( r.minimumSurfaceRange ),
 		  bExactBoundaryOrigin( r.bExactBoundaryOrigin ),
 		  bIsCameraRay( r.bIsCameraRay ),
+		  bSkipSimulatedPoints( r.bSkipSimulatedPoints ),
 		  vReliefObjStep( r.vReliefObjStep ),
 		  pmxObjectToWorld( r.pmxObjectToWorld ),
 		  pCamera( r.pCamera ),

@@ -85,6 +85,37 @@ namespace RISE
 	// r270: the radiatively adiabatic floor is opt-in and identity-bearing, so
 	// every derivation of the production case (the run and its manifest) reads
 	// the same option.
+	bool BuildProductionCase(const FireRunConfig& config,const FireSimulationMethaneRecord& fuel,
+		double poolDiameterM,double heatReleaseRateKW,double durationS,double resolutionTier,
+		double framesPerS,bool lateralDouble,bool topDouble,bool prescribedBurner,
+		FireCase::AuthoredV1& authored,FireCase::RecordV1& record,std::string& error)
+	{
+		authored=FireCase::AuthoredV1();
+		authored.fuelRecordId=fuel.RecordId();authored.poolDiameterM=poolDiameterM;
+		authored.heatReleaseRateKW=heatReleaseRateKW;authored.envelope={{0.0,1.0}};
+		authored.durationS=durationS;authored.quality="dstar";
+		authored.numericDStarTier=resolutionTier;authored.seed=1234;
+		authored.outputFramesPerS=framesPerS;authored.plumeLaw=true;
+		if(lateralDouble)authored.domainStudy=topDouble?
+			"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
+		if(!ApplyFloorEmissivityOption(config,authored)){error="floor emissivity is invalid";return false;}
+		if(!ApplyPilotDurationOption(config,authored)){error="pilot duration is invalid";return false;}
+		if(!ApplySootClosureOptions(config,authored)){error="soot closure options are invalid";return false;}
+		if(!ApplyCondensableYieldOption(config,authored)){error="condensable yield option is invalid";return false;}
+		if(!ApplyEnclosureSkirtOption(config,authored)){error="enclosure skirt option is invalid";return false;}
+		const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
+			authored.hasCondensableYield?authored.condensableYield:0.0);
+		const RISECBOR64::Bytes chem=SyntheticChemRecord();
+		std::vector<std::string> references={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
+			RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
+			RISECBOR64::SHA256Hex(FireSimulationTransportRecord::ForFuel(fuel).RecordBytes()),
+			RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
+			RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
+			RISECBOR64::SHA256Hex(chem)};
+		if(prescribedBurner)references.push_back(ProductionBurnerPolicyId());
+		return FireCase::BuildMethaneV1(authored,fuel,references,record,error);
+	}
+
 	bool ApplyFloorEmissivityOption(const FireRunConfig& config,FireCase::AuthoredV1& authored)
 	{
 		const char* floorOption=config.Get(FireRunSetting::FloorEmissivity);

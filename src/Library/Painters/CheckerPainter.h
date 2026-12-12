@@ -33,6 +33,8 @@ namespace RISE
 			inline const IPainter& ComputeWhich( const RayIntersectionGeometric& ri ) const;
 
 		public:
+			const IPainter& GetEmissionChildA() const { return a; }
+			const IPainter& GetEmissionChildB() const { return b; }
 			CheckerPainter( Scalar dSize_, const IPainter& a_, const IPainter& b_ );
 
 			RISEPel							GetColor( const RayIntersectionGeometric& ri  ) const;

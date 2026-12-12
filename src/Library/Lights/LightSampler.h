@@ -152,6 +152,8 @@ namespace RISE
 			EmitterSurfacePayload	surface;	///< Probed signal payload (valid=false on delta/env or when gated off)
 			Point3					ptObjIntersec;	///< Ungated object-space emission point (`Po`); (0,0,0) on delta/env/CSG
 			Point2					ptCoord;		///< Ungated sampled surface UV; (0,0) on delta/env
+            bool bHasVertexColor = false;
+            RISEPel vColor = RISEPel(0,0,0);
 		};
 
 		/// Single entry in the combined light table (public for LightBVH and tests).
@@ -355,7 +357,9 @@ namespace RISE
 				const Point2&				coord,
 				const Point3&				ptObjIntersec,
 				const IObject*				pLum = 0,
-				const ICamera*				pCamera = 0
+				const ICamera*				pCamera = 0,
+                bool hasVertexColor = false,
+                const RISEPel& vertexColor = RISEPel(0,0,0)
 				);
 
             //! Alpha-coverage test for sampled emitter endpoints (ungated; leaves radiance record intact).
@@ -376,7 +380,7 @@ namespace RISE
 			//! True when luminary geometry is double-sided (emits from both faces); false for null/CSG.
 			static bool LuminaryIsTwoSided( const IObject* pLum );
 
-			//! Surface-mean radiant exitance via 10x10 stratified UniformRandomPoint
+			//! Surface-mean radiant exitance via 32x32 stratified UniformRandomPoint
 			//! samples through FillEmitterRecord (returns cached average verbatim if uniform).
 			struct LuminaryExitance
 			{
@@ -384,6 +388,9 @@ namespace RISE
 				bool	uniform;		///< true: constant over surface, `average` is emitter's cached value
 			};
 			static LuminaryExitance AverageLuminaryExitance( const IObject* pLum );
+
+			//! Selection only. Never use a proposal floor as the photon's flux.
+			static Scalar PhotonSourceWeight( const IObject& object, Scalar estimatedPower, Scalar area );
 
 			// Light solo (single-threaded, set before render): restricts direct lighting
 			// and emission to one target while CachedPdfSelectLuminary returns 1.0 for
@@ -717,6 +724,15 @@ namespace RISE
 				const Point3& shadingPoint,
 				const Vector3& shadingNormal
 				) const;
+
+			//! Ordinary objects retain their historical uniform-area path.
+			static void SampleAreaLightPoint( const IObject& object, Point3* point, Vector3* normal,
+				Point2* uv, const Point3& random, bool& buried, bool& hasColor, RISEPel& color );
+
+			//! Whether the area proposal can generate this emitter hit. Particle
+			//! temperature filtering can give a luminous hit zero NEE density.
+			static bool AreaLightSupportsPoint(const IObject&, const Point3& worldPoint,
+				const Vector3& incomingDirection = Vector3(0,0,0));
 
 			bool IsRISActive() const { return risCandidates > 0 && !IsLightBVHActive(); }
 			bool IsLightBVHActive() const { return pLightBVH && pLightBVH->IsBuilt(); }

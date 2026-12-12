@@ -40,6 +40,7 @@
 #include "Transformable.h"
 #include "../Animation/TimeIndexedView.h"
 #include "../Geometry/Geometry.h"
+#include "../Geometry/SimulatedPointsGeometry.h"
 #include "../Objects/Object.h"
 #include "../Materials/PolishedSPF.h"
 #include "../Materials/RoughDielectricMaterial.h"
@@ -77,9 +78,16 @@ namespace RISE
 			int parity;
 			int firstExitStep;  // probe step of first exit (stack-order sort)
 			int firstEntryStep; // inward-wound closed solids swap entry/exit
+			Scalar firstExitDist = RISE_INFINITY, firstEntryDist = RISE_INFINITY;
 			bool repushParentIor; // true for `hasInterior`-only materials (re-push stack.top())
 			bool enclosureOnly;   // true for `NullBoundaryMaterial` (enclosure stack only)
 		};
+
+		inline bool IsSimulatedPointsObject( const IObject* object )
+		{
+			return Implementation::SimulatedPointsGeometry::AnyActiveInstances() && object &&
+				dynamic_cast<const Implementation::SimulatedPointsGeometry*>(object->GetGeometry());
+		}
 
 		//! Pushes one confirmed closed probe entry onto @a stack (current object already set).
 		inline void PushProbeEntry( IORStack& stack, const ProbeEntry& e )
@@ -1819,15 +1827,49 @@ namespace RISE
 			const int maxSteps = static_cast<int>( std::min<std::size_t>(
 				static_cast<std::size_t>( budget ), capacity ) );
 
+			// Dense or micron clouds cannot be parity-walked with the scene's
+			// coarse sheet backoff. Classify their signed union once, then
+			// query only the containing cloud for its true first exit.
+			if( Implementation::SimulatedPointsGeometry::AnyActiveInstances() ) {
+				EnsureCatalogPoseState(cat);
+				QueryCatalogBoxBvh(cat.closedTrackableBvh,cat.closedTrackableBoxes.data(),pos,Scalar(0),
+					[&](std::size_t ci) -> bool {
+						const IObject* cloud=closedTrackable[ci].pObj;
+						if(!IsSimulatedPointsObject(cloud))return true;
+						const IGeometry* geometry=cloud->GetGeometry();
+						const Point3 local=Point3Ops::Transform(cloud->GetFinalInverseTransformMatrix(),pos);
+						Scalar sd=0;bool exact=false;
+						const auto* points=dynamic_cast<const Implementation::SimulatedPointsGeometry*>(geometry);
+						if(!geometry->SignedDistanceLower(local,RISE_INFINITY,sd,exact) || !(sd < 0) ||
+							!points->ContainsStrictInterior(local))return true;
+						RayIntersection cri(Ray(pos,dir),nullRasterizerState);
+						cri.pObject=cloud;cri.pMaterial=cloud->GetMaterial();
+						cloud->IntersectRay(cri,RISE_INFINITY,true,true,false);
+						SpecularInfo info;
+						if(!cri.geometric.bHit || ClassifyMembershipHit(cri,dir,nm,info)!=kMembershipTransparent)return true;
+						if(count>=capacity)return false;
+						ProbeEntry& e=out[count++];e.pObj=cloud;e.ior=info.ior;e.parity=1;
+						e.firstExitStep=0;e.firstEntryStep=-1;
+						e.firstExitDist=cri.geometric.surfaceRange < RISE_INFINITY ? cri.geometric.surfaceRange : cri.geometric.range;
+						e.firstEntryDist=RISE_INFINITY;e.repushParentIor=!info.canRefract;
+						e.enclosureOnly=Implementation::IsExactNullBoundaryMaterial(cri.pMaterial);
+						if(pLanes)pLanes->diverged=true;
+						return true;
+					});
+			}
+
 			for( int step = 0; step < maxSteps; step++ )
 			{
 				RayIntersection ri( probe, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;
+				ri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( ri, true, true, false );
 				if( !ri.geometric.bHit ) {
 					break;
 				}
 
+				const Scalar stepDist = Vector3Ops::Dot(Vector3Ops::mkVector3(probe.origin,pos),dir) +
+					(ri.geometric.surfaceRange < RISE_INFINITY ? ri.geometric.surfaceRange : ri.geometric.range);
 				const Scalar cosN = ri.geometric.TrueGeomFacing( probe.Dir() );
 
 				SpecularInfo info;
@@ -1871,6 +1913,7 @@ namespace RISE
 						e->parity = 0;
 						e->firstExitStep = -1;
 						e->firstEntryStep = -1;
+						e->firstExitDist = e->firstEntryDist = RISE_INFINITY;
 						e->repushParentIor = !info.canRefract;
 						e->enclosureOnly = Implementation::IsExactNullBoundaryMaterial( ri.pMaterial );
 						if( e->enclosureOnly && pLanes ) {
@@ -1893,11 +1936,13 @@ namespace RISE
 							e->parity++;
 							if( e->firstExitStep < 0 ) {
 								e->firstExitStep = step;
+							e->firstExitDist = stepDist;
 							}
 						} else {
 							e->parity--;
 							if( e->firstEntryStep < 0 ) {
 								e->firstEntryStep = step;
+							e->firstEntryDist = stepDist;
 							}
 						}
 					}
@@ -1921,7 +1966,7 @@ namespace RISE
 						Scalar( 2 ) * kCoTol,
 						[&]( const std::size_t ci ) -> bool {
 							const OpenSheetCatalog::ClosedTrackableEntry& ct = closedTrackable[ci];
-							if( ct.pObj && ct.pObj != ri.pObject ) {
+							if( ct.pObj && ct.pObj != ri.pObject && !IsSimulatedPointsObject(ct.pObj) ) {
 								if( candCount < kInlineCands ) {
 									inlineCands[candCount++] = ci;
 								} else {
@@ -1975,6 +2020,7 @@ namespace RISE
 								ce->parity = 0;
 								ce->firstExitStep = -1;
 								ce->firstEntryStep = -1;
+								ce->firstExitDist = ce->firstEntryDist = RISE_INFINITY;
 								ce->repushParentIor = !ctInfo.canRefract;
 								ce->enclosureOnly = Implementation::IsExactNullBoundaryMaterial( ctRi.pMaterial );
 							}
@@ -1983,11 +2029,13 @@ namespace RISE
 									ce->parity++;
 									if( ce->firstExitStep < 0 ) {
 										ce->firstExitStep = step;
+										ce->firstExitDist = stepDist;
 									}
 								} else {
 									ce->parity--;
 									if( ce->firstEntryStep < 0 ) {
 										ce->firstEntryStep = step;
+										ce->firstEntryDist = stepDist;
 									}
 								}
 							}
@@ -2014,6 +2062,7 @@ namespace RISE
 				if( geometry->SignedDistanceLower( local, reach, signedDistance, exact ) && exact && signedDistance < 0 ) {
 					entry.parity = -entry.parity;
 					entry.firstExitStep = entry.firstEntryStep;
+					entry.firstExitDist = entry.firstEntryDist;
 				}
 			}
 			return count;
@@ -2026,6 +2075,17 @@ namespace RISE
 		//! first hit's normal alignment `Dot(n_hit, dir)` to @a outHitCos and
 		//! the total number of crossings of @a pSheet along the ray to
 		//! @a outTotalCrossings.
+		// Cloud exits are measured at the geometric boundary, not the legacy
+		// shading-point backoff. Use the same boundary for sheet distances so a
+		// flush micron interface cannot reverse its enclosing-medium order.
+		inline Point3 ProbeBoundaryPoint( const RayIntersectionGeometric& hit )
+		{
+			if( Implementation::SimulatedPointsGeometry::AnyActiveInstances() && hit.surfaceRange < RISE_INFINITY ) {
+				return hit.ray.PointAtLength( hit.surfaceRange );
+			}
+			return hit.ptIntersection;
+		}
+
 		inline bool CheckSheetAloneAlongRay(
 			const IObject* pSheet,
 			const Point3& pos,
@@ -2054,7 +2114,7 @@ namespace RISE
 				}
 				if( outHitDist ) {
 					*outHitDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( alone.geometric.ptIntersection, pos ), dir );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( alone.geometric ), pos ), dir );
 				}
 				return true;
 			}
@@ -2078,7 +2138,7 @@ namespace RISE
 					}
 					firstCos = Vector3Ops::Dot( alone.geometric.UnflippedGeomNormal(), dir );
 					firstDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( alone.geometric.ptIntersection, pos ), dir );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( alone.geometric ), pos ), dir );
 				}
 				if( facing > 0 ) {
 					++netBackMinusFront;
@@ -2242,6 +2302,13 @@ namespace RISE
 				if( !pClosed || std::find( crossedVec->begin(), crossedVec->end(), pClosed ) != crossedVec->end() ) {
 					continue;
 				}
+				if( IsSimulatedPointsObject(pClosed) ) {
+					RayIntersection cloudExit(Ray(origin,normal),nullRasterizerState);
+					pClosed->IntersectRay(cloudExit,RISE_INFINITY,true,true,false);
+					const Scalar distance=cloudExit.geometric.surfaceRange < RISE_INFINITY ? cloudExit.geometric.surfaceRange : cloudExit.geometric.range;
+					if(cloudExit.geometric.bHit && distance < hitDist)crossedVec->push_back(pClosed);
+					continue;
+				}
 				if( !PointNearBox( hitPt, pClosed->getBoundingBox(), Scalar( 2.5 ) * kSeedEps ) ) {
 					continue;
 				}
@@ -2310,6 +2377,7 @@ namespace RISE
 				}
 				RayIntersection bri( backRay, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;
+				bri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( bri, true, true, false );
 				if( !bri.geometric.bHit || backDist + bri.geometric.range >= Scalar( 3 ) * selfSkin ) {
 					return Point3Ops::mkPoint3( pos, -normal * maxStep );
@@ -2372,7 +2440,7 @@ namespace RISE
 			// entry face on `pObstacle` (`initialObstacleParity = 0`).
 			const Scalar kSeedEps = Scalar( 1e-4 );
 			const Scalar obsDist = Vector3Ops::Dot(
-				Vector3Ops::mkVector3( obstacleHit.geometric.ptIntersection, pos ), normal );
+				Vector3Ops::mkVector3( ProbeBoundaryPoint( obstacleHit.geometric ), pos ), normal );
 			int initialObstacleParity = obstacleIsSeedExit ? 0 : -1;
 			if( !obstacleIsSeedExit &&
 				obstacleHit.geometric.TrueGeomFacing( normal ) > 0 &&
@@ -2449,6 +2517,7 @@ namespace RISE
 				}
 				RayIntersection vri( vertProbe, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;
+				vri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( vri, true, true, false );
 				if( !vri.geometric.bHit ) {
 					break;
@@ -2457,7 +2526,7 @@ namespace RISE
 				const MembershipHit vMem = ClassifyMembershipHit( vri, normal, nm, vInfo );
 				if( vMem != kMembershipSkip && vri.pObject == pSheet ) {
 					const Scalar vDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					if( vMem == kMembershipSheetBack ) {
 						RayIntersection coBlockRi( vertProbe, nullRasterizerState );
@@ -2522,7 +2591,7 @@ namespace RISE
 						}
 					}
 					const Scalar blkDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, obstacleHit.geometric.ptIntersection,
@@ -2534,7 +2603,7 @@ namespace RISE
 					// target `pSheet` is coplanar within `2 * kSeedEps` before
 					// `vertProbe.Advance(kSeedEps)` steps past its plane.
 					const Scalar vDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					const bool nearTarget = ( targetColDist >= Scalar( 0 ) )
 						? ( std::fabs( targetColDist - vDist ) <= Scalar( 2 ) * kSeedEps )
@@ -2546,7 +2615,7 @@ namespace RISE
 						if( ProbeCoplanarSheetBackAt(
 								pSheet, obstacleHit.geometric.ptIntersection, normal, vDist, nm, coRi, coInfo ) ) {
 							const Scalar coDist = Vector3Ops::Dot(
-								Vector3Ops::mkVector3( coRi.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+								Vector3Ops::mkVector3( ProbeBoundaryPoint( coRi.geometric ), obstacleHit.geometric.ptIntersection ),
 								normal );
 							if( coDist > lastVertSheetDist + Scalar( 0.5 ) * kSeedEps ) {
 								RayIntersection coBlockRi( vertProbe, nullRasterizerState );
@@ -2706,6 +2775,7 @@ namespace RISE
 					RayIntersection sri( segProbe, nullRasterizerState );
 					Diagnostics::SceneRayCounter()++;
 					++raysSpent;
+					sri.geometric.bSkipSimulatedPoints = true;
 					pObjects->IntersectRay( sri, true, true, false );
 					if( !sri.geometric.bHit || travelled + sri.geometric.range >= segLen ) {
 						break;
@@ -2821,7 +2891,7 @@ namespace RISE
 			}
 			const Scalar kSeedEps = Scalar( 1e-4 );
 			const Scalar obsDist = Vector3Ops::Dot(
-				Vector3Ops::mkVector3( obstacleHit.geometric.ptIntersection, pos ), normal );
+				Vector3Ops::mkVector3( ProbeBoundaryPoint( obstacleHit.geometric ), pos ), normal );
 			int initialObstacleParity = obstacleIsSeedExit ? 0 : -1;
 			if( !obstacleIsSeedExit &&
 				obstacleHit.geometric.TrueGeomFacing( normal ) > 0 &&
@@ -2893,6 +2963,7 @@ namespace RISE
 			for( int step = 0; step < maxSteps && open > 0; ++step ) {
 				RayIntersection vri( vertProbe, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;	// the column walk is not charged
+				vri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( vri, true, true, false );
 				if( !vri.geometric.bHit ) {
 					break;
@@ -2905,7 +2976,7 @@ namespace RISE
 						addUnique( vertCrossed, vri.pObject );
 					}
 					const Scalar colDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, obstacleHit.geometric.ptIntersection,
@@ -2924,7 +2995,7 @@ namespace RISE
 						if( ProbeCoplanarSheetBackAt(
 								sheets[idx], obstacleHit.geometric.ptIntersection, normal, colDist, nm, coRi, coInfo ) ) {
 							const Scalar d = Vector3Ops::Dot(
-								Vector3Ops::mkVector3( coRi.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+								Vector3Ops::mkVector3( ProbeBoundaryPoint( coRi.geometric ), obstacleHit.geometric.ptIntersection ),
 								normal );
 							coHits.push_back( { idx, d } );
 						}
@@ -3031,7 +3102,7 @@ namespace RISE
 						}
 					}
 					const Scalar blkDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, obstacleHit.geometric.ptIntersection,
@@ -3040,7 +3111,7 @@ namespace RISE
 					break;
 				} else {
 					const Scalar skipDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( vri.geometric.ptIntersection, obstacleHit.geometric.ptIntersection ),
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( vri.geometric ), obstacleHit.geometric.ptIntersection ),
 						normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, obstacleHit.geometric.ptIntersection,
@@ -3190,6 +3261,7 @@ namespace RISE
 						RayIntersection sri( segProbe, nullRasterizerState );
 						Diagnostics::SceneRayCounter()++;
 						raysSpent++;
+						sri.geometric.bSkipSimulatedPoints = true;
 						pObjects->IntersectRay( sri, true, true, false );
 						if( !sri.geometric.bHit || travelled + sri.geometric.range >= segLen ) {
 							break;
@@ -3226,6 +3298,7 @@ namespace RISE
 						RayIntersection ri( probe, nullRasterizerState );
 						Diagnostics::SceneRayCounter()++;
 						raysSpent++;
+						ri.geometric.bSkipSimulatedPoints = true;
 						pObjects->IntersectRay( ri, true, true, false );
 						if( !ri.geometric.bHit ) {
 							break;
@@ -3238,7 +3311,7 @@ namespace RISE
 								addUnique( wCrossed, ri.pObject );
 							}
 							const Scalar wDist = Vector3Ops::Dot(
-								Vector3Ops::mkVector3( ri.geometric.ptIntersection, wm ), normal );
+								Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), wm ), normal );
 							RecordCoplanarOrderedExitsAt(
 								ordered, orderedCount, wm, normal, wDist, nm, &wCrossed );
 							struct CoSegHit { std::size_t idx; Scalar ior; IORStack::EntryContext ctx; };
@@ -3397,6 +3470,7 @@ namespace RISE
 				}
 				RayIntersection ri( probe, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;
+				ri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( ri, true, true, false );
 				if( !ri.geometric.bHit ) {
 					return false;
@@ -3405,7 +3479,7 @@ namespace RISE
 				const MembershipHit membership = ClassifyMembershipHit( ri, probe.Dir(), nm, info );
 				if( membership != kMembershipSkip && ri.pObject == pSheet ) {
 					const Scalar hitDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( ri.geometric.ptIntersection, pos ), normal );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), pos ), normal );
 					if( membership == kMembershipSheetBack ) {
 						RayIntersection coBlockRi( probe, nullRasterizerState );
 						const MembershipHit coBlockMem = ProbeCoplanarBlockingOpenSheetAt(
@@ -3457,7 +3531,7 @@ namespace RISE
 				}
 				if( membership == kMembershipBlock ) {
 					const Scalar blkDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( ri.geometric.ptIntersection, pos ), normal );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), pos ), normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, pos, normal, blkDist, nm, crossedClosed );
 					// DL-622 Gap 4 / DL-626 (4): an explicit `pSeedObject` is
@@ -3489,7 +3563,7 @@ namespace RISE
 					// within `2 * kSeedEps` before `probe.Advance(kSeedEps)` steps
 					// past `pSheet`'s plane (TLAS leaf tie-breaking, Witness B).
 					const Scalar hitDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( ri.geometric.ptIntersection, pos ), normal );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), pos ), normal );
 					const bool nearTarget = ( expectedSheetCrossings == 1 && targetAloneDist >= Scalar( 0 ) )
 						? ( std::fabs( targetAloneDist - hitDist ) <= Scalar( 2 ) * kSeedEps )
 						: PointNearBox( ri.geometric.ptIntersection, targetBox, Scalar( 2.5 ) * kSeedEps );
@@ -3499,7 +3573,7 @@ namespace RISE
 						SpecularInfo coInfo;
 						if( ProbeCoplanarSheetBackAt( pSheet, pos, normal, hitDist, nm, coRi, coInfo ) ) {
 							const Scalar coDist = Vector3Ops::Dot(
-								Vector3Ops::mkVector3( coRi.geometric.ptIntersection, pos ), normal );
+								Vector3Ops::mkVector3( ProbeBoundaryPoint( coRi.geometric ), pos ), normal );
 							if( coDist > lastSheetDist + Scalar( 0.5 ) * kSeedEps ) {
 								RayIntersection coBlockRi( probe, nullRasterizerState );
 								const MembershipHit coBlockMem = ProbeCoplanarBlockingOpenSheetAt(
@@ -3563,7 +3637,7 @@ namespace RISE
 					}
 				} else {
 					const Scalar skipDist = Vector3Ops::Dot(
-						Vector3Ops::mkVector3( ri.geometric.ptIntersection, pos ), normal );
+						Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), pos ), normal );
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, pos, normal, skipDist, nm, crossedClosed );
 				}
@@ -3829,7 +3903,7 @@ namespace RISE
 
 			auto runGroupDetour = [&]( const RayIntersection& obsRi, const bool obsSeedExit ) {
 				const Scalar obsDist = Vector3Ops::Dot(
-					Vector3Ops::mkVector3( obsRi.geometric.ptIntersection, pos ), normal );
+					Vector3Ops::mkVector3( ProbeBoundaryPoint( obsRi.geometric ), pos ), normal );
 				std::vector<const IObject*> remainingObjs;
 				std::vector<Scalar> remainingColDists;
 				for( std::size_t idx = 0; idx < activeObjects.size(); ++idx ) {
@@ -3870,6 +3944,7 @@ namespace RISE
 			for( int step = 0; step < maxSteps && remaining > 0; ++step ) {
 				RayIntersection ri( probe, nullRasterizerState );
 				Diagnostics::SceneRayCounter()++;
+				ri.geometric.bSkipSimulatedPoints = true;
 				pObjects->IntersectRay( ri, true, true, false );
 				if( !ri.geometric.bHit ) {
 					break;
@@ -3877,7 +3952,7 @@ namespace RISE
 				SpecularInfo info;
 				const MembershipHit membership = ClassifyMembershipHit( ri, probe.Dir(), nm, info );
 				const Scalar hitDist = Vector3Ops::Dot(
-					Vector3Ops::mkVector3( ri.geometric.ptIntersection, pos ), normal );
+					Vector3Ops::mkVector3( ProbeBoundaryPoint( ri.geometric ), pos ), normal );
 				if( membership == kMembershipSkip ) {
 					RecordCoplanarOrderedExitsAt(
 						ordered, orderedCount, pos, normal, hitDist, nm, &crossedSoFar );
@@ -4304,8 +4379,8 @@ namespace RISE
 						continue;
 					}
 					std::size_t j = orderedCount;
-					while( j > 0 && ( ordered[j - 1]->firstExitStep < containing[i].firstExitStep ||
-						( ordered[j - 1]->firstExitStep == containing[i].firstExitStep &&
+					while( j > 0 && ( ordered[j - 1]->firstExitDist < containing[i].firstExitDist - Scalar(1e-5) ||
+						( std::fabs(ordered[j - 1]->firstExitDist - containing[i].firstExitDist) <= Scalar(1e-5) &&
 						  SheetGeomKeyLess( containing[i].pObj, ordered[j - 1]->pObj ) ) ) ) {
 						ordered[j] = ordered[j - 1];
 						--j;
@@ -4399,8 +4474,8 @@ namespace RISE
 					continue;
 				}
 				std::size_t j = orderedCount;
-				while( j > 0 && ( ordered[j-1]->firstExitStep < containing[i].firstExitStep ||
-					( ordered[j-1]->firstExitStep == containing[i].firstExitStep &&
+				while( j > 0 && ( ordered[j-1]->firstExitDist < containing[i].firstExitDist - Scalar(1e-5) ||
+					( std::fabs(ordered[j-1]->firstExitDist - containing[i].firstExitDist) <= Scalar(1e-5) &&
 					  SheetGeomKeyLess( containing[i].pObj, ordered[j-1]->pObj ) ) ) )
 				{
 					ordered[j] = ordered[j-1];
@@ -4809,6 +4884,12 @@ namespace RISE
 			if( !pY ) {
 				return false;
 			}
+			if( IsSimulatedPointsObject( pY ) ) {
+				Scalar sd = 0;
+				bool exact = false;
+				if( pY->SignedDistanceLower( p, RISE_INFINITY, sd, exact ) ) return sd < 0;
+			}
+
 			const Scalar scale = Scalar( 1 ) + std::fabs( p.x ) + std::fabs( p.y ) + std::fabs( p.z );
 			const Ray probe( Point3Ops::mkPoint3( p, dir * ( Scalar( 1e-7 ) * scale ) ), dir );
 			RayIntersection pri( probe, nullRasterizerState );
@@ -4827,6 +4908,12 @@ namespace RISE
 			if( !pY ) {
 				return false;
 			}
+			if( IsSimulatedPointsObject( pY ) ) {
+				Scalar sd = 0;
+				bool exact = false;
+				if( pY->SignedDistanceLower( p, RISE_INFINITY, sd, exact ) ) return sd < 0;
+			}
+
 			const Scalar scale = Scalar( 1 ) + std::fabs( p.x ) + std::fabs( p.y ) + std::fabs( p.z );
 			Ray probe( Point3Ops::mkPoint3( p, dir * ( Scalar( 1e-7 ) * scale ) ), dir );
 			int crossings = 0;

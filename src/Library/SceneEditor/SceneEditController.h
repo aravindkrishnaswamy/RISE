@@ -3331,6 +3331,7 @@ namespace RISE
 		// M5 (appended): the bake manager's frames generation last refreshed.
 		std::mutex                           mBakeRefreshMutex;
 		std::uint64_t                        mBakeFramesSeen = 0;
+		std::string                          mBakeSourceRevision;
 		mutable std::mutex                   mBakeKeyMutex;
 		mutable std::string                  mBakeSceneKey, mBakeAttachedKey;
 

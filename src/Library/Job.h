@@ -17,6 +17,7 @@
 #ifndef JOB_
 #define JOB_
 
+#include <functional>
 #include "Interfaces/IJobPriv.h"
 #include <cstdint>
 #include <atomic>
@@ -62,6 +63,9 @@
 
 namespace RISE
 {
+	class MultichannelHeterogeneousMedium;
+	class IAsciiChunkParser;
+	class ParseStateBag;
 	namespace Implementation
 	{
 		class FireSequenceManifest;
@@ -415,6 +419,11 @@ namespace RISE
 		typedef std::map<String, IMedium*>		MediumMap;
 		MediumMap									mediaMap;				// Named participating media
 		std::map<const IMedium*, std::string>		fireAuthoredConfigDigests;
+		struct FireAuthoredInputs {
+			std::vector<unsigned char> parameters;
+			std::array<const IFunction1D*,3> chemSPDs{};
+		};
+		std::map<const IMedium*,FireAuthoredInputs> fireAuthoredInputs;
 		std::map<const IMedium*, std::shared_ptr<Implementation::FireSequenceManifest> >
 											fireSequenceManifests;
 		std::map<const IMedium*, std::shared_ptr<Implementation::FireSequencePreparationController> >
@@ -426,7 +435,6 @@ namespace RISE
 		std::vector<ITimeVaryingAssetProvider*> ActiveTimeVaryingAssets();
 		//! Time-varying media or a bound simulated mesh: the render goes
 		//! through the prepared (per-frame install, frozen) path.
-		bool HasTimeVaryingAssets();
 		std::map<const IFunction1D*, std::vector<unsigned char> >
 											fireFunction1DDefinitionRecords;
 		bool										m_firePredictiveRequested = false;
@@ -470,11 +478,13 @@ namespace RISE
 			std::string	simulation, output, body;
 			double		p0[3] = { 0, 0, 0 };
 			double		O0[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+			std::size_t derivedPoses = 0;   //!< generated prefix of each default transform track
 			std::string	authoredPosition, authoredOrientation;	//!< the authored pose as keyframe values
 			std::string	stamp;									//!< the cache generation the keys came from ("" = none)
 		};
 		std::map<std::string, TransformSourceState>	transformSourceStates;	//!< by object name
-		bool DeriveTransformSourceKeys_( const char* object, TransformSourceState& state, std::string& error );
+		bool DeriveTransformSourceKeys_( const char* object, TransformSourceState& state,
+			const Simulation::IReadOnlyCacheSnapshot* held, std::string& error );
 		//! The authored poses a scene-input capture reads the driven objects at.
 		std::map<std::string, Simulation::SceneObjectInputProvider::AuthoredPose> TransformSourceAuthoredPoses_() const;
 		//! The snapshot a transform_source of `simulation` follows now: the live
@@ -698,6 +708,8 @@ namespace RISE
 		//! The simulation a simulated_mesh_geometry is bound to by `source`
 		//! (empty when it is bound by a cache path or is not a simulated mesh).
 		bool SimulationOfGeometry( const char* geometry, std::string& simulation, std::string& output ) const;
+		//! Synchronous CST transaction callback; caller keeps this Job and captured geometry alive.
+		std::function<void()> CaptureGeometryBindingRestore( const std::vector<std::string>& names );
 		const std::string& GetSimulationSceneDirectory() const { LiveReadProbe::Note( this, "GetSimulationSceneDirectory" ); return simulationSceneDirectory; }
 		Simulation::SceneSimulationGraph& SimulationGraph() { LiveReadProbe::Note( this, "SimulationGraph" ); return *simulationGraph; }
 
@@ -1429,6 +1441,8 @@ namespace RISE
 									const bool normalize,			///< [in] Should the values be normalized to peak intensity?
 									const double scale				///< [in] Value to scale radiant exitance by
 									);
+
+		bool AddBlackBodyPainterV2(const char* name, const BlackBodyPainterV2Options& options);
 
 		//! Adds a blend painter
 		/// \return TRUE if successful, FALSE otherwise
@@ -2432,6 +2446,15 @@ namespace RISE
 			const char* channel_chem_ch, const char* channel_chem_c2,
 			const char* channel_chem_co2, const char* channel_velocity,
 			bool chem_model_none );
+		bool AddFireMediumBoundImpl(
+			const char* name, const char* sequence_manifest,
+			const char* channel_carbon, const char* channel_temperature,
+			const char* channel_condensed, const char* channel_reaction,
+			const char* channel_chem_ch, const char* channel_chem_c2,
+			const char* channel_chem_co2, const char* channel_velocity,
+			bool chem_model_none, MultichannelHeterogeneousMedium* rebindTarget, bool mutationAlreadyLocked = false);
+		std::string SimulationSourceDiskRevision() const;
+		bool RefreshFireSources(bool& changed,std::string& error);
 		bool SetFireFidelityMode( const char* mode );
 
 		//! Simulation M3b: a deforming triangle mesh read from a simulation
@@ -2462,6 +2485,10 @@ namespace RISE
 
 		//! Simulation M6: an object follows a body of a transform.v1 output
 		//! (IJob::SetObjectTransformSource).
+		//! Preflight the source and derived timelines of an incremental edit.
+		//! Invoke commit (if set) only after all in-place repoints succeeded.
+		bool PrepareTransformSourceEdit( const Cst::Document& doc, int index, const IAsciiChunkParser& parser, const ParseStateBag& bag,
+			std::function<void()>& commit );
 		bool SetObjectTransformSource( const char* object, const char* source );
 
 		//! Re-derives the keyframes of every transform_source object whose
@@ -2494,6 +2521,25 @@ namespace RISE
 			const char* end_policy, const char* missing_frame, const char* fidelity,
 			const bool motion_blur, const double radius, const double radius_scale,
 			const char* color_attribute );
+
+		bool AddSimulatedGridScalarPainter(const char* name, const char* cache,
+			const SimulatedGridScalarPainterOptions& options);
+		bool AddSimulatedGridScalarPainterFromSimulation(const char* name, const char* source,
+			const SimulatedGridScalarPainterOptions& options);
+		bool AddSimulatedGridScalarPainterImpl(const char* name, const char* cache,
+			const char* source, const SimulatedGridScalarPainterOptions& options);
+		bool RefreshGridSources(bool& changed, std::string& error);
+		bool RefreshDynamicFireMedia(std::string& error, std::function<void()>* rollback = nullptr);
+		bool HasTimeVaryingAssets();
+		bool RefreshPointsSources(bool& changed, std::string& error);
+		bool AddSimulatedPointsGeometryImpl(
+			const char* name, const char* cache, const char* source, const char* output,
+			double time_offset, double time_scale, const char* end_policy,
+			const char* missing_frame, const char* fidelity, bool motion_blur,
+			double radius, double radius_scale, const char* color_attribute,
+			const SimulatedPointsGeometryV2Options* areaOptions);
+		bool AddSimulatedPointsGeometryV2(const char* name, const char* cache, const SimulatedPointsGeometryV2Options& options);
+		bool AddSimulatedPointsGeometryFromSimulationV2(const char* name, const char* source, const SimulatedPointsGeometryV2Options& options);
 
 		//! Adds a unit-transmission medium boundary distinct from "none".
 		//! Appended beside IJob's corresponding ABI-tail extension.

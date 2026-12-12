@@ -116,6 +116,20 @@ Design and rationale: [docs/agentic-redesign/92-external-harness-surface.md](doc
 - Windows tests run (Debug): `.\run_all_tests.ps1 -Config Debug`
 - Batch scene render: `./run_scenes.sh`
 - Connect an external harness (Claude Code, Codex CLI, Gemini CLI) over MCP: [docs/EXTERNAL_HARNESS.md](docs/EXTERNAL_HARNESS.md)
+- Fire gates (macOS, Metal; about an hour, run one at a time): `FireCPUMetalAgreementTest`, `FireProductionProjectionTest`,
+  `FireProductionSolverTest`, `FireSequenceTest`, `FireSolverTest`, `FireSolverTest --settings-only` (~20 min),
+  `FireCPUBackendTest --agreement 10` (~20 min), `FireWindowMetadataTest`, `PremixedBurner3DTest`, `PremixedStoveCrownTest`,
+  `FireCPUBackendTest`, `SimulationSceneSuiteTest`, `SimulationGroupSuiteTest`, `SimulationGoldenCacheTest`,
+  `FireCachePlaybackTest` (each as `./bin/tests/<name> [args]`). Every change needs the build and `--tier fast`; run the fire
+  gates as well only when the change (for a merge: `git diff --name-only <last gated commit>..HEAD`) touches
+  - fire code: `src/Library/Simulation/Fire/`, `src/Library/Utilities/Fire*`, `src/Library/Utilities/Premixed*`, their
+    `.mm` Metal hosts and kernel strings;
+  - shared simulation code a fire bake runs through: `src/Library/Simulation/Simulation*`, `SceneSimulation*`,
+    `BuiltinSolvers.*`, `SceneInputs.*`, the solver contract;
+  - build configuration: `build/make/rise/` (Makefile, Filelist, `Config.*`, `STRICT_FP_*`), compiler, LTO or
+    floating-point flags, `build/XCode/`, `build/cmake/`, `extlib/`;
+  - a frozen fire invariant (fire bake bytes and cache keys, `kSolverContractVersion`, the V1 MSL kernels).
+  Renderer, parcel, bed, cloth, liquid, scene, doc and non-fire test changes need only the build and the fast tier.
 - Agent / MCP / eval CLI entry points: `./bin/rise mcp [--scene <file>] [--read-only]` (the external-harness server; headless with `--scene`, otherwise it proxies to a running RISE-GUI), `./bin/rise --agent-stdio [--mcp]`, `./bin/rise --agent-http[=PORT]`, `./bin/rise --agent-eval <runconfig.json>`, `./bin/rise --agent-eval-grade <scenario.json> [<scene>] [--trajectory <jsonl>]`
 - Sample scene render:
 
