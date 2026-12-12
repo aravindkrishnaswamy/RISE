@@ -15,6 +15,7 @@ import generate_fire_simulation_records as records
 
 DATA = ROOT / 'docs/data'
 PULLS = DATA / 'source_pulls'
+TRANSPORT = PULLS / 'fire_sim_v2_low_temp_transport_v1.json'
 
 
 def rational(value):
@@ -204,10 +205,28 @@ class V2RecordGeneratorTest(unittest.TestCase):
 
     def test_committed_v2_records_match(self):
         for fuel in self.constants:
-            source=None if fuel=='methane' else PULLS/f'fire_sim_{fuel}_source_v1.json'
-            generated=records.generate_v2(PULLS/'fire_sim_open_sources_v1.json',DATA/f'fire_fuel_{fuel}_v1.draft.json',fuel,source,thermo_only=True)
-            path=ROOT/'src/Library/Utilities'/f'FireSimulation{fuel.capitalize()}V2RecordData.inc'
-            self.assertEqual(path.read_bytes(),generated.encode())
+            with self.subTest(fuel=fuel):
+                source = None if fuel == 'methane' else PULLS / f'fire_sim_{fuel}_source_v1.json'
+                constants = DATA / f'fire_fuel_{fuel}_v1.draft.json'
+                path = ROOT / 'src/Library/Utilities' / f'FireSimulation{fuel.capitalize()}V2RecordData.inc'
+                generated = records.generate_v2(PULLS / 'fire_sim_open_sources_v1.json',
+                                                constants, fuel, source, TRANSPORT)
+                self.assertIn(f'kFireSimTransport{fuel.capitalize()}V2', generated)
+                self.assertEqual(path.read_bytes(), generated.encode())
+
+    def test_full_transport_cli_for_every_fuel(self):
+        # Both platform runners invoke this test without needing Cantera installed.
+        for fuel in self.constants:
+            with self.subTest(fuel=fuel):
+                command = [sys.executable, str(ROOT / 'tools/generate_fire_simulation_records.py'),
+                           '--check', '--v2', '--v2-low-temp-transport', str(TRANSPORT),
+                           f'--{fuel}-constants', str(DATA / f'fire_fuel_{fuel}_v1.draft.json')]
+                if fuel != 'methane':
+                    command.extend([f'--{fuel}-source', str(PULLS / f'fire_sim_{fuel}_source_v1.json')])
+                command.extend([str(PULLS / 'fire_sim_open_sources_v1.json'),
+                                str(ROOT / 'src/Library/Utilities' / f'FireSimulation{fuel.capitalize()}V2RecordData.inc')])
+                result = subprocess.run(command, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_cli_missing_sidecar_and_stale_check_fail(self):
         with tempfile.TemporaryDirectory(prefix='phase3-record-test-',dir=ROOT.parent) as directory:
