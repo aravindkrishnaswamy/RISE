@@ -41,7 +41,7 @@ ParameterSchema BuildSchema() {
  add("ambient_diffusivity",SchemaType::Real,"","m2/s","Vapor diffusivity",1e-12,100);
  add("radiation_G",SchemaType::Real,"0","W/m2","Incident radiative irradiance",0,1e12);
  add("pressure",SchemaType::Real,"101325","Pa","Ambient pressure; currently the substance record reference pressure",1,1e9);
- add("head_floor",SchemaType::Real,"300","K","Macro-step thermal headroom floor",200,5000);
+ add("head_floor",SchemaType::Real,"200","K","Macro-step thermal headroom floor. Defaults to the substance minimum.",200,5000);
  s.chunkFields.push_back({"emitter",SchemaChunkField::Kind::ObjectReference,false,"",{},"Scene mesh surface for initial parcel placement; sampled at time zero, with deterministic area-weighted points. No continuous emission."});
  s.translate=[](const SchemaFieldValues& fields,SchemaTranslation& out,std::string& error) {
   const auto found=fields.find("emitter");if(found==fields.end() || found->second.empty())return true;

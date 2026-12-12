@@ -48,7 +48,7 @@ struct Config {
  Vec3 position{},velocity{};
  std::uint64_t frames=121,count=1,substeps=8;
  unsigned workers=1;std::uint8_t producerTag=0;
- double interval=1.0/30,radius=1e-4,multiplicity=1,temperature=300,liquidFraction=1,headFloor=300,carrierCp=1006;
+ double interval=1.0/30,radius=1e-4,multiplicity=1,temperature=300,liquidFraction=1,headFloor=200,carrierCp=1006;
  std::size_t Cells()const{return std::size_t(grid.dimensions[0])*grid.dimensions[1]*grid.dimensions[2];}
  double OutputTime(std::uint64_t i)const{return static_cast<double>(i)*interval;}
 };

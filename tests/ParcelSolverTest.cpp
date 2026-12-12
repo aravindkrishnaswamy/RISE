@@ -74,6 +74,60 @@ std::unique_ptr<ISimulationSolver> New(const V& parameters,SolverDescription& de
  if(!solver || !solver->Configure(parameters,EmptySceneInputs(),desc,error)) return {};
  return solver;
 }
+// At defaults and for the 20 um water regression, compare the
+// loss of a single physical droplet with the independently published vapor rate.
+void DefaultEvaporation(const std::string& substance, bool smallWaterDrop = false)
+{
+    V::Members parameters = {{"substance", V::String(substance)}};
+    if (smallWaterDrop) {
+        parameters.emplace_back("radius", V::Float(20e-6));
+    }
+    const std::string label = substance + (smallWaterDrop ? " 20 um" : " defaults");
+    std::string error;
+    SolverDescription description;
+    auto solver = New(V::MapValue(parameters), description, error);
+    Sink sink;
+    AdvanceResult result;
+    bool ok = solver && solver->Start(error);
+    const unsigned last = smallWaterDrop ? 3 : 1;
+    double initialMass = 0, remainingMass = 0, evaporated = 0;
+    for (unsigned i = 0; ok && i <= last; ++i) {
+        PointsFrame points;
+        GridFrame sources;
+        ok = solver->Advance({}, sink, nullptr, nullptr, result, error)
+            && DecodePoints(sink.frames[{i, "parcels"}], 1u << 20, points, error)
+            && DecodeGrid(sink.frames[{i, "continuum_sources"}], 1u << 20, sources, error)
+            && points.Count() == 1;
+        if (!ok) break;
+        double temperature = 0;
+        remainingMass = 0;
+        for (const auto& a : points.attributes) {
+            if (a.name == "mass") remainingMass = F32(a.values[0]);
+            if (a.name == "temperature") temperature = F32(a.values[0]);
+        }
+        if (i == 0) {
+            initialMass = remainingMass;
+            const double expected = substance == "propane" ? 231.02 : 300;
+            Check(temperature == F32(Bits(expected)), label + " starts at " + std::to_string(expected) + " K");
+        } else {
+            const char* channel = substance == "water" ? "mass_rate_h2o" : "mass_rate_fuel";
+            for (const auto& c : sources.channels) {
+                if (c.name == channel) {
+                    const double rate = F32(c.blocks.empty() ? c.background[0] : c.blocks[0].values[0]);
+                    evaporated += rate / 30; // default 30 fps and 1 m^3
+                }
+            }
+        }
+    }
+    Check(ok && description.effectiveParameters.Find("head_floor")
+        && description.effectiveParameters.Find("head_floor")->GetFloat() == 200,
+        label + " uses the substance minimum for thermal headroom " + error);
+    std::cout << label << " initial kg=" << initialMass << " final kg=" << remainingMass
+        << " vapor kg=" << evaporated << '\n';
+    Check(ok && remainingMass > 0 && remainingMass < initialMass && evaporated > 0
+        && std::abs(initialMass - remainingMass - evaporated) <= 2e-7 * initialMass,
+        label + " evaporates in dry 300 K air and conserves published mass " + error);
+}
 // Integration-only consumer: uses the producer's complete, authoritative port
 // declaration and integrates every served channel over the actual group dt.
 struct ContinuumToken:SolverStateToken {
@@ -131,7 +185,7 @@ ParcelGroup MakeParcelGroup(const V& params,const PortDeclaration& port,double f
 }
 void RealParcelGroupPulse(double fps,bool implicit,bool fresh) {
  const std::string label="real parcel group "+std::to_string(fps)+(implicit?" implicit":" staggered")+(fresh?" GaussSeidel":" Jacobi");
- const V params=Changed(Changed(Changed(Changed(Changed(Changed(Params(),"frames",V::Unsigned(10)),"frame_rate",V::Float(fps)),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000)),"head_floor",V::Float(200));
+ const V params=Changed(Changed(Changed(Changed(Changed(Params(),"frames",V::Unsigned(10)),"frame_rate",V::Float(fps)),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000));
  std::string error;SolverDescription d;auto reference=New(params,d,error);Sink referenceSink;Offers referenceOffers;AdvanceResult result;
  AdvanceRequest first;first.mode=AdvanceRequest::Mode::MacroStep;first.macroEnd=std::round((1/fps)*4194304)/4194304;
  bool referenceOK=reference && reference->Start(error) && reference->Advance(first,referenceSink,&referenceOffers,nullptr,result,error);
@@ -269,6 +323,8 @@ int main(){
  std::string error;
  Check(RegisterParcelSolver(error) && RegisterParcelSolver(error),"factory registration is idempotent: "+error);
  Check(RegisterParcelParameterSchema(error) && RegisterParcelParameterSchema(error),"schema registration is idempotent: "+error);
+ for (const char* name : {"water", "propane", "heptane"}) DefaultEvaporation(name);
+ DefaultEvaporation("water", true);
  const auto* schema=FindSolverSchema(ParcelSolverId);
  Check(schema && schema->solverId==ParcelSolverId,"schema is discoverable");
  SolverDescription d;
@@ -407,7 +463,7 @@ int main(){
  Check(emptyOK,"zero-count population publishes valid empty frames: "+error);
 
  // The identical empty-frame boundary is reached naturally by full evaporation.
- V burnoutParams=Changed(Changed(Changed(Changed(Params(),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000)),"head_floor",V::Float(200));
+ V burnoutParams=Changed(Changed(Changed(Params(),"radius",V::Float(1e-6)),"temperature",V::Float(373.15)),"ambient_temperature",V::Float(1000));
  auto burnout=New(burnoutParams,rd,error);Sink burnoutSink;
  bool burnoutOK=burnout && burnout->Start(error) && Finish(*burnout,burnoutSink,error);
  if(burnoutOK){PointsFrame extinct;burnoutOK=DecodePoints(burnoutSink.frames[{3,"parcels"}],std::size_t(64)<<20,extinct,error) && extinct.Count()==0;}
