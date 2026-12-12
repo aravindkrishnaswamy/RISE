@@ -115,9 +115,9 @@ or a directory that holds unrelated work.
 - A save only writes a document whose output locations (render `pattern`, simulation `cache`,
   radiometric prefixes) the scene already had when the session started, or that lie inside the
   root's `rendered/` or `caches/`.
-- `new_scene{path}` (headless only) creates a new scene from the empty starter under the root and
-  switches to it. It is refused while there are unsaved changes, unless you pass
-  `discardUnsaved:true`.
+- `new_scene{path}` creates a new scene from the empty starter under the root and switches to it.
+  Headless, it is refused while there are unsaved changes, unless you pass `discardUnsaved:true`.
+  In a window under Full control the window opens it, and unsaved changes always refuse it (below).
 - `--new <file>` creates the file on the first tool call. A second launch with the same `--new`
   refuses, because the file exists; relaunch with `--scene` to keep working on it.
 
@@ -128,7 +128,8 @@ Posture per class (doc 92 section 3.2, as built):
 | Authority | Owner, Commit | External, Propose | Owner, Commit |
 | Mutations | commit; `revert_to_revision` backs out | the propose-safe verbs stage, you approve; other mutators hidden | commit through the app's undo |
 | `list_proposals` / `resolve_proposal` | hidden | shown / hidden | hidden |
-| `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | `save_scene` only (`copyTo` never re-roots the window) |
+| `save_scene` / `new_scene` (S10) | both (Commit; listed with a refusal note at Read) | hidden | both (`copyTo` never re-roots the window; `new_scene` opens the file in the window, no `discardUnsaved`) |
+| `open_scene` / `close_scene` (doc 94 Q2) | hidden (a headless session is bound to its file; `new_scene` is its one re-target) | hidden | shown |
 | `render_job_*` (S11) | all four | hidden | all four (the scene needs a project root) |
 | `set_reference_image`, `compare_to_reference`, `imagine_scene` (doc 93 P3) | yes, at every autonomy | hidden | yes (the scene needs a project root) |
 | `sim_bake` (S7; from the saved scene, only into the root's `caches/`) | shown | hidden | shown |
@@ -139,6 +140,28 @@ Posture per class (doc 92 section 3.2, as built):
 | `file_build_plan`, `finish_element`, `reopen_element`, `place_element` (doc 93 P4) | yes at Commit and at Read | hidden | yes |
 | `viewportCamera` / `renderCamera` / `sameView` in `render` and `read_viewport` (doc 93 P6) | none (no viewport) | yes | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
+
+**The window's scene under Full control (doc 94 Q2).** `open_scene{path}` opens an existing
+`.RISEscene` under the root in the window, as File > Open; `new_scene{path}` creates one from the
+empty starter and opens it; `close_scene{}` is Clear Scene. All three:
+
+- are refused while the window has unsaved changes (its scene, or unsaved text in its scene editor):
+  RISE never discards your work for a harness and never shows you a prompt on its behalf. The harness
+  is told to call `save_scene` or to ask you;
+- are refused, retriable, while the window is busy: a production render, a dialog or sheet, your
+  playback, scrub, drag or edit in progress, a live simulation run that is yours or another harness
+  client's, a save, or RISE's own agent at work. A request the window does not answer within 5 s is
+  dropped and nothing happens for it later;
+- keep the project root: it stays the folder of the scene YOU opened (by identity), so a harness can
+  go into a subfolder's scene and back, never above. A scene you open, or a Save As, sets the root
+  again. After a Revoke the root is the shown scene's own folder;
+- keep the calling client's session (same connection, a fresh session on the new scene: tickets,
+  build plan, revisions and head of the old scene are gone, and an old `baseHeadVersion` is a
+  conflict). Other harness clients are reset as on any scene switch. `rise mcp` adopts its own
+  client's change without a reset;
+- appear in the Harness activity list. A Revoke during or after one never reopens the old scene.
+
+After `close_scene` no scene is open until you open one.
 
 Other transports (same server, different flags):
 
@@ -193,10 +216,12 @@ after 5 s; call again.
   a cache directory must not exist yet or be empty (or already be a RISE cache). Anything else
   is refused at commit time with a message that says where to put it. Output paths already in
   the scene when the session started stay as they are and may be restored, but are not
-  multiplied. In the GUI the root is the open scene's directory, so an **untitled scene has no
-  root and every new output path is refused** until you save it.
+  multiplied. In the GUI the root is the directory of the scene you opened (a scene the harness
+  opens under it keeps it), so an **untitled scene has no root and every new output path is
+  refused** until you save it.
 - **What a harness can never do**, in any class (doc 92 section 3.2 retained list): run a shell, read or write arbitrary files,
-  load another scene in the GUI, use `ambient_light` or the frozen/deprecated chunk parameters,
+  open a scene outside the project root or over your unsaved work in the GUI (Full control opens
+  scenes under the root only, doc 94 Q2; Review none), use `ambient_light` or the frozen/deprecated chunk parameters,
   use `>` directives, pick a rasterizer outside the allowlist, or render above 256 px / 16 spp
   as a preview. Images go back once, as MCP image blocks, to the session that asked.
 

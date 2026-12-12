@@ -354,6 +354,12 @@ static const AuditCall kAudit[] = {
 	{ "save_scene",      "{}", true, "" },
 	{ "save_scene",      "{\"copyTo\":\"copy.RISEscene\"}", true, "" },
 	{ "save_scene",      "{}", true, "" },
+	// Doc 94 Q2: the window's scene.  This window takes no scene requests (no host hook), so each is
+	// refused after everything the session reads for it (the jail; never the live scene).
+	{ "open_scene",      "{\"path\":\"copy.RISEscene\"}", false, "" },
+	{ "open_scene",      "{\"path\":\"missing.RISEscene\"}", false, "" },
+	{ "new_scene",       "{\"path\":\"q2_new.RISEscene\"}", false, "" },
+	{ "close_scene",     "{}", false, "" },
 };
 
 //! Run every call for `access`'s class and fail each one that read live state without the lock.

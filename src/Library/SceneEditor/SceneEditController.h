@@ -1245,6 +1245,12 @@ namespace RISE
 		void ForTest_SetHarnessStoreBytes( std::uint64_t bytes ) { mHarnessStoreBytes.store( bytes ); }
 		//! The label whose live run is attached ("" = none, or the user's).
 		std::string HarnessPlaybackOwner() const;
+		//! Doc 94 Q2: why harness `who` may not replace this scene now ("" = it may), all passing states: a
+		//! render owns the scene; the user plays, scrubs, has or is changing a live run; another harness
+		//! session's live run is attached; an edit transaction, a gizmo drag or a save is in progress.
+		//! `who`'s own live run does not refuse (it ends with the scene).  Unsaved changes are the
+		//! caller's check (HasUnsavedChanges).
+		std::string HarnessSceneSwapRefusal( const std::string& who );
 
 		//! What a window's transport must show that the window did not do itself.
 		struct PlayheadPoll

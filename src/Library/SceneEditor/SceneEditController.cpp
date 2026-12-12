@@ -23174,6 +23174,20 @@ std::string SceneEditController::HarnessPlaybackOwner() const
 	return mHarnessOwner;
 }
 
+std::string SceneEditController::HarnessSceneSwapRefusal( const std::string& who )
+{
+	// Doc 94 Q2: the playback rules a harness's live verbs follow (HarnessMayDrive_), then the edits in hand.
+	{
+		HarnessPlaybackResult r;
+		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
+		if( !HarnessMayDrive_( who, r ) ) return r.message;
+	}
+	if( IsTransactionOpen() ) return "the user is in the middle of an edit";
+	if( IsGizmoDragActive() ) return "the user is dragging in the viewport";
+	if( IsSaving() ) return "a save is in progress";
+	return std::string();
+}
+
 void SceneEditController::ShutdownSimulation_()
 {
 	// Doc 93 P5 first: a harness's run being configured or ended, on threads that use this controller.

@@ -1797,6 +1797,50 @@ int main()
 	// class, a byte budget per class, and per-description caps.  InProcess
 	// stays the long, unfiltered 54-tool list.
 	//----------------------------------------------------------------------
+	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  true,  false, "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, true,  true,  "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, true,  true,  "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, false, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, false, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, false, false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9050, "tools/list", JsonValue::MakeObject() ) ), 9050 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool open = false, close = false, nw = false, discard = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				open = open || n == "open_scene";
+				close = close || n == "close_scene";
+				if( n == "new_scene" ) { nw = true; discard = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "discardUnsaved" ); }
+				if( ( n == "open_scene" || n == "close_scene" || n == "new_scene" ) && w.cls == McpSessionClass::GuiFull )
+					std::printf( "    GuiFull %-12s %zu bytes\n", n.c_str(), JsonSerialize( tools.at( i ) ).size() );
+				if( n == "open_scene" || n == "close_scene" )
+					Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+					       !tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( true ),
+					       std::string( "Q2 " ) + w.label + " " + n + " is neither read-only nor destructive (it never discards work)" );
+			}
+			Check( open == w.openClose && close == w.openClose, std::string( "Q2 " ) + w.label +
+			       ( w.openClose ? " lists open_scene and close_scene" : " hides open_scene and close_scene" ) );
+			Check( nw == w.newScene && discard == w.discard, std::string( "Q2 " ) + w.label + " new_scene " +
+			       ( !w.newScene ? "hidden" : w.discard ? "listed with discardUnsaved" : "listed WITHOUT discardUnsaved" ) );
+		}
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "path", JsonValue::MakeString( "n.RISEscene" ) );
+		args.set( "discardUnsaved", JsonValue::MakeBool( true ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9060, "new_scene", args ) ), 9060 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "discardUnsaved" ) != std::string::npos,
+		       "Q2 GuiFull new_scene{discardUnsaved} is -32602 (strict arguments: the window never discards)" );
+		JsonValue noPath = ParseResponse( g.HandleLine( ReqToolCall( 9061, "open_scene", JsonValue::MakeObject() ) ), 9061 );
+		Check( noPath.has( "error" ) || noPath.get( "result" ).get( "isError" ).asBool( false ), "Q2 open_scene without a path is refused" );
+	}
+
 	std::printf( "[S3] tools/list diet: advertised <=> routable, byte budgets, caps\n" );
 	{
 		static const char* const kAllTools[] = {
@@ -1813,9 +1857,10 @@ int main()
 			"compare_to_reference", "list_proposals", "resolve_proposal",
 			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
 			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
-			"set_reference_image" };   // doc 93 P3: Headless/GuiFull only
+			"set_reference_image",     // doc 93 P3: Headless/GuiFull only
+			"open_scene", "close_scene" };   // doc 94 Q2: GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 61, "S3 literal tool roster has 61 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image)" );
+		Check( kAllCount == 63, "S3 literal tool roster has 63 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + Q2's open_scene/close_scene)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1832,7 +1877,8 @@ int main()
 			// Doc 93 P4: +4 staged-build verbs (and render's `target`) in Headless/Commit, GuiFull and
 			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  56, 68000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  55, 68000 },
+			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  58, 68000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    56, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };

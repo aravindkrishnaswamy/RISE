@@ -170,6 +170,7 @@
 #define RISE_AGENT_AGENTHARNESSENDPOINT_
 
 #include "AgentLoopbackHttpServer.h"
+#include "ProjectRootJail.h"          // doc 94 Q2: JailRootPin (the granted root)
 #include "../Interfaces/IJobPriv.h"   // doc 92 S9: ICstCommitVeto (the revocation latch)
 
 #include <atomic>
@@ -303,6 +304,63 @@ namespace RISE
 			bool AcceptDispatch() override;
 			void EndDispatch() override;
 
+			//==============================================================
+			// Doc 94 Q2: the window's scene, opened / created / closed by a
+			// Full-control harness (open_scene, new_scene, close_scene).
+			//
+			// The ask.  A GuiFull session's request (AgentSession::
+			// RequestWindowScene, serve thread) is posted to the host through
+			// the scene-request hook, which must NOT block (the GUI posts to
+			// its main queue).  The serve thread then waits at most
+			// kSceneRequestWaitMs for the host's DecideSceneRequest.  It holds
+			// the server's session lock while it waits, and no other lock; every
+			// host-thread entry that takes that lock (Stop, SetAccess,
+			// AttachScene, DetachScene) first ABANDONS a waiting request, so
+			// the host never waits behind it.  A request the host has not
+			// decided in time is abandoned too: nothing happens for it later.
+			//
+			// The decision (host thread).  Refused when the host says so (its
+			// own unsaved editor text, a production render, a dialog, the in-app
+			// agent at work, ...), or when the controller has unsaved changes,
+			// a save in progress, a render owning the scene, the user's
+			// playback, scrub, live run, gesture or transaction, or another
+			// harness session's live run (SceneEditController::
+			// HarnessSceneSwapRefusal).  RISE never discards unsaved work for a
+			// harness, and never shows the user a prompt on its behalf.
+			// new_scene's file is written here, after every gate passed.
+			//
+			// The change.  An accepted request is carried out by the host
+			// exactly as its own File > Open / Clear Scene: DetachScene, then
+			// (open / new) AttachScene of the new file.  Those two keep the
+			// REQUESTING session (DropAllSessionsKeeping): same Mcp-Session-Id
+			// and label, a fresh AgentSession on the new scene (no ticket,
+			// plan, revert ring or head of the old one).  Every other session is
+			// dropped as on any scene switch (404; `rise mcp` re-attaches with
+			// its reset rule).  The root stays the directory of the scene the
+			// USER opened, by identity: a harness can move between scenes
+			// under it, never widen it.  A Revoke clears the change in flight
+			// (the window keeps whatever it shows) and the granted root.
+			//==============================================================
+			enum class SceneRequestKind { Open, New, Close };
+			struct SceneRequestInfo
+			{
+				SceneRequestKind kind = SceneRequestKind::Open;
+				std::string      path;    //!< absolute (Open / New)
+				std::string      label;   //!< the requesting session
+			};
+			//! Called on the SERVE thread with the server's session lock held: must not block.
+			typedef std::function<void( std::uint64_t requestId )> SceneRequestHook;
+			void SetSceneRequestHook( SceneRequestHook hook );
+			//! Host thread.  `hostRefusal` non-empty: the window refuses (`hostRetriable`).  True when the
+			//! request is accepted and the host must now carry it out (`out` says what); false when it was
+			//! refused, abandoned or is unknown (do nothing).
+			bool DecideSceneRequest( std::uint64_t requestId, const std::string& hostRefusal, bool hostRetriable,
+			                         SceneRequestInfo& out );
+			//! Host thread: the accepted open's load failed.  The kept session is told so.
+			void SceneLoadFailed();
+			static constexpr int kSceneRequestWaitMs = 5000;
+			void ForTest_SetSceneRequestWaitMs( int ms ) { mSceneRequestWaitMs = ms; }
+
 			//! Test seams.  Set before Start.  The dispatch hook runs on the
 			//! serve thread under the server's session lock as the first step
 			//! of every accepted dispatch; the session hook sees every session
@@ -318,6 +376,39 @@ namespace RISE
 			std::uint64_t ForTest_Generation() const;
 
 		private:
+			//! Doc 94 Q2 (serve thread): post, wait, answer.  See the block above.
+			struct SceneAnswer_
+			{
+				bool        ok = false;
+				bool        retriable = false;
+				std::string status;
+				std::string message;
+				std::string path;
+			};
+			SceneAnswer_ SubmitSceneRequest_( SceneRequestKind kind, const std::string& rel, const std::string& absPath,
+			                                  const std::string& label, const JailRootPin& rootPin );
+			//! Host thread, before taking the session lock: refuse a request not yet decided.
+			void AbandonSceneRequest_( const std::string& why );
+			struct SceneRequestState_;
+			std::mutex           mSceneRequestMutex;   //!< leaf (never held with mSceneMutex taken first)
+			std::condition_variable mSceneRequestCv;
+			std::shared_ptr<SceneRequestState_> mSceneRequest;   //!< the one waiting (or just decided)
+			SceneRequestHook     mSceneRequestHook;    //!< guarded by mSceneRequestMutex
+			std::uint64_t        mNextSceneRequestId = 0;
+			int                  mSceneRequestWaitMs = kSceneRequestWaitMs;
+			//! The accepted change the next DetachScene / AttachScene carry out; guarded by mSceneMutex.
+			struct SceneChange_
+			{
+				bool             active = false;
+				SceneRequestKind kind = SceneRequestKind::Open;
+				std::string      label;
+				std::string      path;   //!< absolute
+				std::string      rel;
+			};
+			SceneChange_         mSceneChange;
+			//! The directory of the scene the user opened, by identity: every session's root (guarded by mSceneMutex).
+			JailRootPin          mGrantedRoot;
+
 			void SwapScene_( const SceneSnapshot& next );
 			bool WriteRecord_( std::string& error );
 			//! Latch the current revocation veto; returns it (the caller mints a fresh one when done).

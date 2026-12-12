@@ -1107,6 +1107,33 @@ void AgentLoopbackHttpServer::DropAllSessions( const std::function<void()>& whil
 	if( whileLocked ) whileLocked();
 }
 
+void AgentLoopbackHttpServer::DropAllSessionsKeeping( const std::string& keepLabel, const std::function<void()>& whileLocked,
+                                                      const std::function<std::unique_ptr<AgentMcpAdapter>()>& rebuild )
+{
+	std::lock_guard<std::mutex> lk( mSessionMutex );
+	// Every other session closes as in DropAllSessions.
+	for( auto it = mSessions.begin(); it != mSessions.end(); ) {
+		if( it->label == keepLabel ) { ++it; continue; }
+		const std::string closedId = it->id, closedLabel = it->label;
+		it = mSessions.erase( it );
+		if( mHost ) mHost->OnSessionClosed( closedId, closedLabel );
+	}
+	// The kept one's adapter and AgentSession go too, while the old scene is still the host's (what its
+	// session started there ends with it, as for any closed session); only its id and label stay.
+	Session* kept = mSessions.empty() ? nullptr : &mSessions.front();
+	if( kept ) {
+		kept->adapter.reset();
+		if( mHost ) mHost->OnSessionClosed( kept->id, kept->label );
+	}
+	if( whileLocked ) whileLocked();
+	if( !kept ) return;
+	std::unique_ptr<AgentMcpAdapter> adapter = rebuild ? rebuild() : std::unique_ptr<AgentMcpAdapter>();
+	if( !adapter ) { mSessions.clear(); return; }
+	adapter->SetWaitCapMs( std::min( adapter->WaitCapMs(), kHttpWaitCapMs ) );
+	if( AgentSession* s = adapter->Session() ) s->SetSessionLabel( kept->label );
+	kept->adapter = std::move( adapter );
+}
+
 bool AgentLoopbackHttpServer::Bind( unsigned short port )
 {
 #ifdef WIN32

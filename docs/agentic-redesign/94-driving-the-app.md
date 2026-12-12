@@ -53,3 +53,84 @@ Each slice: red-proof every guarantee, independent adversarial review to zero P1
 New verbs are GuiFull-only (Headless answers `supported:false` where a headless analogue does not exist) and
 go through `IsRoutableTool` (advertised ⇔ routable). The `tools/list` byte gate is 68,000; prefer one verb
 with an `action` enum over several near-identical verbs, and trim before raising a gate.
+
+## 4. As built
+
+### Q2 as built (2026-12-11)
+
+`open_scene{path}`, `new_scene{path, template?}` and `close_scene{}` drive the window's scene under Full
+control. Library: `AgentSession::RequestWindowScene` / `WhyNotOpenableScene` / `WriteStarterSceneFile` /
+`SetDeclaredProjectRoot` (`AgentSceneLifecycle.cpp`, `AgentSession.cpp`), `AgentHarnessEndpoint` (the request,
+the decision, the kept session, the granted root), `AgentLoopbackHttpServer::DropAllSessionsKeeping`,
+`SceneEditController::HarnessSceneSwapRefusal`, `AgentRpc` (the three verbs), `AgentMcpAdapter` (visibility,
+schemas), `AgentMcpStdioProxy` (its own change adopted). GUI: `RISEHarnessEndpointBridge`
+(`setSceneRequestHandler`, `decideSceneRequest`, `sceneLoadFailed`), `RenderViewModel`
+(`handleHarnessSceneRequest`, `performClearScene`), the Full-control confirmation text. Guides:
+`skills/tools/{open_scene,close_scene}.md`, `new_scene.md`. Gates: `AgentHarnessEndpointTest` section 14,
+`AgentMcpAdapterTest` [Q2] and S3, `AgentLiveReadTest`, `AgentSkillsTest`.
+
+**Visibility.** `open_scene` and `close_scene`: GuiFull only. `new_scene`: Headless (as before) and now
+GuiFull, whose schema has no `discardUnsaved` (strict arguments make it -32602). Headless has no
+`open_scene` / `close_scene`: a headless session is bound to the file it was launched on, and `new_scene` is
+its one re-target; another file is another `rise mcp --scene`. They are not in `kToolDefs` (frozen), so the
+P6 parity pin is untouched; like `save_scene` they are external-only and InProcess does not route them.
+
+**The ask, and why it cannot deadlock.** The session checks what it can see on the serve thread: Full
+control (a window-scene host, a controller, a harness label, Owner), the root (an untitled scene has none),
+and the path through the jail by the session's root pin: relative, no `..`/`~`/absolute, `.RISEscene`, a
+regular file with one link on the root's volume, reached without a symbolic link (`LeafStat` walk). For
+`new_scene` the created-path rules of S10 and "must not exist". Only then is the request posted to the host
+through the endpoint's scene-request hook (the bridge posts to the main queue and returns). The serve thread
+waits at most 5 s. It holds the server's session lock while it waits and no other lock; every host-thread
+endpoint entry that takes that lock (`Stop`, `SetAccess`, `AttachScene`, `DetachScene`, `SceneLoadFailed`)
+first abandons a waiting request, so the main thread never waits behind it. A request not decided in time
+is abandoned; a late decision on it does nothing.
+
+**The decision (main thread), in order.** The window's own refusals (`RenderViewModel`): unsaved scene-editor
+text (not retriable), a modal dialog or sheet, a production render, a load in progress, the user's preview
+playback, the in-app agent busy. Then the library's: no scene; unsaved changes in the controller (not
+retriable: "call save_scene first, or ask the user"); `HarnessSceneSwapRefusal`, all retriable: a render
+owning the scene, the user's playback, scrub, live run or live call in progress, another harness session's
+live run (the P5 `HarnessMayDrive_` rules), an open transaction, a gizmo drag, a save. Under the request
+lock, so the waiter cannot give up in between: `open_scene` re-checks the path, `new_scene` writes the file
+(nothing is written for a refused request). No prompt is ever shown for a harness.
+
+**The change.** The window carries an accepted request out exactly as its own Clear & Load or Clear Scene
+(`continueClearAndLoad`, `performClearScene`), so the harness path drops the same things the user's path
+does: the in-app chat turn (refused if busy, above), every harness session's live run (P5: session close),
+staged builds and tickets (session state). Render jobs and bakes of any harness keep running, as on the
+user's own switch. The detach and the attach that follow keep the REQUESTING session
+(`DropAllSessionsKeeping`): same Mcp-Session-Id and label, its old adapter and `AgentSession` destroyed with
+the old scene (its live run ended), a fresh one built on the new scene. So no ticket, plan, revert ring,
+image reference or head of the old scene survives: an old `baseHeadVersion` is a conflict (the new load mints
+a new uuid) and an old ticket is `unknown_ticket` (tested). While the file loads the kept session answers
+"RISE is opening ..."; a load that fails answers "RISE could not load ..." (`sceneLoadFailed`). Every other
+session is dropped as on any switch (404, and `rise mcp` re-attaches with its reset rule, since the record's
+scene and generation changed). `rise mcp` adopts the record change that follows its own client's accepted
+request without re-attaching (`mOwnSceneChange`, same pid, stamp, port, token and mode); if the endpoint did
+not keep the session, the 404 re-attaches as before. Activity: `open_scene` / `new_scene` is an entry in the
+NEW scene's feed (the list the window shows after the switch); `close_scene` is an entry in the closed
+scene's feed, which the window reads just before clearing it.
+
+**Root after an open.** The project root is the directory of the scene the USER opened (or saved as), by
+identity (`JailRootPin`, taken at the user's attach), and stays so while the window shows scenes a harness
+opened under it: sessions arm on that pin (`SetDeclaredProjectRoot`, adopted as is, never re-pinned by name).
+So a harness can open `sub/b.RISEscene` and then `a.RISEscene` again, and `copyTo` still lands at the root; it
+can never reach above the root, and a root moved or replaced since is refused by every jail. A scene the user
+opens, or a Save As, sets the root again. Relative `cache` values in a subfolder scene resolve under that
+subfolder, which is not `<root>/caches/`, so new ones there are refused (as for headless `new_scene` into a
+subfolder).
+
+**Revoke.** A Revoke abandons a waiting request. One the window already accepted is not undone: the window
+keeps what it shows and the old scene is never reopened. Its hold ends, harness work stops as before (S11
+jobs, bakes, live runs), and the granted root is cleared, so the next grant's root is the shown scene's own
+folder (narrower or equal). Leaving Full for Review also ends a pending change's hold.
+
+**close_scene** leaves no scene; the kept session answers that the scene was closed. A harness cannot open a
+scene from there (no scene, no session to ask with); the user opens the next one. `open_scene` replaces the
+scene directly and is the way to switch.
+
+**Only a real window can show:** that the main-queue hook runs while an `NSAlert` is up (it is refused as a
+dialog; the GCD main queue is serviced in modal run-loop modes), the scene-editor dirty refusal, the
+production-render and preview-play refusals, the activity row ordering in the panel, and that the TopBar,
+recents and title follow a harness open as they do a user open (the same code path).

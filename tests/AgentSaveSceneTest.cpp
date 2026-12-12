@@ -232,7 +232,7 @@ static void TestVisibility( const std::string& dir )
 	{
 		AgentMcpAdapter a( LoadHeadless( scene ), AgentAutonomy::Commit, McpSessionClass::GuiFull );
 		const std::set<std::string> names = ToolNames( a );
-		Check( names.count( "save_scene" ) && !names.count( "new_scene" ), "GuiFull advertises save_scene but not new_scene" );
+		Check( names.count( "save_scene" ) && names.count( "new_scene" ), "GuiFull advertises save_scene and (doc 94 Q2: it opens the file in the window) new_scene" );
 	}
 	{
 		AgentMcpAdapter a( LoadHeadless( scene ), AgentAutonomy::Propose, McpSessionClass::Headless );

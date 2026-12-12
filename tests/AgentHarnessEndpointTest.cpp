@@ -76,7 +76,9 @@
 #include <filesystem>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1027,7 +1029,9 @@ static void TestProxy( const std::string& scenePathA, const std::string& scenePa
 		const bool refOk = JsonParse( ref.HandleLine( list ), rv, re ) && JsonParse( headless.HandleLine( list ), hv, re );
 		Check( refOk && out.size() == 1 && JsonParse( out[0], v, e ) &&
 		       v.get( "result" ).get( "tools" ).size() == rv.get( "result" ).get( "tools" ).size() &&
-		       v.get( "result" ).get( "tools" ).size() < hv.get( "result" ).get( "tools" ).size(),
+		       // (doc 94 Q2: GuiFull-only verbs exist, so the sizes alone no longer tell the two apart)
+		       out[0].find( "\"open_scene\"" ) != std::string::npos &&
+		       JsonSerialize( hv ).find( "\"open_scene\"" ) == std::string::npos,
 		       "waiting: tools/list comes from the null-session GuiFull adapter (the S3 external set)" );
 	}
 	out = proxy.HandleLine( Call( 3, "read_document" ) );
@@ -3118,6 +3122,447 @@ static void TestP5Expensive( const std::string& dir )
 	}
 }
 
+//////////////////////////////////////////////////////////////////////
+// 14. Doc 94 Q2: open_scene / new_scene / close_scene in the window
+//////////////////////////////////////////////////////////////////////
+
+//! The tool's own JSON (the text of a tools/call result).
+static JsonValue ToolJson( const std::string& body )
+{
+	JsonValue env, inner; std::string e;
+	if( !JsonParse( body, env, e ) ) return inner;
+	const JsonValue& c = env.get( "result" ).get( "content" );
+	if( c.isArray() && c.size() > 0 ) JsonParse( c.at( 0 ).get( "text" ).asString(), inner, e );
+	return inner;
+}
+
+static std::string ToolText( const std::string& body )
+{
+	JsonValue env; std::string e;
+	if( !JsonParse( body, env, e ) ) return std::string();
+	const JsonValue& c = env.get( "result" ).get( "content" );
+	return ( c.isArray() && c.size() > 0 ) ? c.at( 0 ).get( "text" ).asString() : std::string();
+}
+
+//! Stands in for the window's main thread: the endpoint's scene-request hook posts here, and an accepted
+//! request is carried out the way RenderViewModel does (DetachScene, tear the scene down, load the new file,
+//! AttachScene; SceneLoadFailed when it does not load).
+struct Q2Host
+{
+	AgentHarnessEndpoint& ep;
+	LiveScene*            scene = nullptr;   //!< the window's scene (owned)
+	std::mutex            mu;
+	std::condition_variable cv;
+	std::vector<std::uint64_t> queue;
+	bool                  stop = false;
+	std::thread           th;
+	// Policy (set by the test between calls).
+	std::atomic<bool>     silent{ false };   //!< never answer
+	std::string           refusal;           //!< the window refuses (guarded by mu)
+	bool                  retriable = true;
+	// What happened.
+	std::atomic<int>      posted{ 0 }, accepted{ 0 }, done{ 0 };
+	std::vector<std::uint64_t> unanswered;   //!< ids left by `silent` (guarded by mu)
+	std::vector<SceneEditController::AgentActivityEntry> closedFeed;   //!< the feed of the last scene closed
+
+	explicit Q2Host( AgentHarnessEndpoint& e ) : ep( e )
+	{
+		ep.SetSceneRequestHook( [this]( std::uint64_t id ) {
+			++posted;
+			std::lock_guard<std::mutex> lk( mu );
+			queue.push_back( id );
+			cv.notify_all();
+		} );
+		th = std::thread( [this]() { Run(); } );
+	}
+	~Q2Host()
+	{
+		{ std::lock_guard<std::mutex> lk( mu ); stop = true; }
+		cv.notify_all();
+		th.join();
+		ep.SetSceneRequestHook( AgentHarnessEndpoint::SceneRequestHook() );
+	}
+	void Run()
+	{
+		for( ;; ) {
+			std::uint64_t id = 0;
+			std::string refuse;
+			{
+				std::unique_lock<std::mutex> lk( mu );
+				cv.wait( lk, [this]() { return stop || !queue.empty(); } );
+				if( stop ) return;
+				id = queue.front();
+				queue.erase( queue.begin() );
+				if( silent.load() ) { unanswered.push_back( id ); continue; }
+				refuse = refusal;
+			}
+			AgentHarnessEndpoint::SceneRequestInfo info;
+			if( !ep.DecideSceneRequest( id, refuse, retriable, info ) ) continue;
+			++accepted;
+			// As RenderViewModel: detach first, then tear the old scene down.
+			ep.DetachScene();
+			if( scene ) {
+				if( info.kind == AgentHarnessEndpoint::SceneRequestKind::Close )
+					closedFeed = scene->controller->ListAgentActivity( 0 );
+				scene->Close();
+				delete scene;
+				scene = nullptr;
+			}
+			if( info.kind != AgentHarnessEndpoint::SceneRequestKind::Close ) {
+				LiveScene* next = new LiveScene();
+				if( next->Open( info.path ) ) { scene = next; ep.AttachScene( scene->Snapshot() ); }
+				else { next->Close(); delete next; ep.SceneLoadFailed(); }
+			}
+			++done;
+		}
+	}
+	bool WaitDone( int n )
+	{
+		for( int i = 0; i < 2000 && done.load() < n; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		return done.load() >= n;
+	}
+};
+
+static void TestQ2WindowScene( const std::string& root )
+{
+	std::printf( "=== 14. doc 94 Q2 open / new / close the window's scene ===\n" );
+	char rp[PATH_MAX];
+	const std::string canonRoot = ::realpath( root.c_str(), rp ) ? std::string( rp ) : root;
+	const std::string pathA = WriteFile( root + "/a.RISEscene", SceneText( "q2_marker_a" ) );
+	mkdir( ( root + "/sub" ).c_str(), 0700 );
+	WriteFile( root + "/sub/b.RISEscene", SceneText( "q2_marker_b" ) );
+	WriteFile( root + "/garbage.RISEscene", "this is not a scene\n" );
+	WriteFile( root + "/notascene.txt", SceneText( "q2_txt" ) );
+	const std::string outside = MakeDir( "q2_outside" );
+	WriteFile( outside + "/o.RISEscene", SceneText( "q2_outside_marker" ) );
+	( void )symlink( ( outside + "/o.RISEscene" ).c_str(), ( root + "/link.RISEscene" ).c_str() );
+	( void )symlink( outside.c_str(), ( root + "/linkdir" ).c_str() );
+	( void )link( ( root + "/a.RISEscene" ).c_str(), ( root + "/hard.RISEscene" ).c_str() );
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q2_rec" );
+	std::string err;
+	LiveScene* first = new LiveScene();
+	Check( first->Open( pathA ), "Q2 (premise) scene a opens" );
+	ep.AttachScene( first->Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Start(Full): " + err );
+	const auto post = [&]( const std::string& sid, int id, const std::string& tool, const std::string& args ) {
+		return Post( ep.Port(), ep.Token(), sid, Call( id, tool, args ) );
+	};
+	std::string x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+
+	// --- no host hook: the verb says so (it is routable, never -32601).
+	{
+		HttpResp r = post( x, 2, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		Check( !HasMethodNotFound( r.body ) && !ToolJson( r.body ).get( "ok" ).asBool( true ) &&
+		       ToolText( r.body ).find( "takes no scene requests" ) != std::string::npos,
+		       "Q2 with no host hook open_scene is refused, not unknown: " + r.body.substr( 0, 200 ) );
+	}
+
+	Q2Host host( ep );
+	host.scene = first;
+
+	// --- the surface: listed for GuiFull, new_scene without discardUnsaved (strict arguments refuse it).
+	{
+		HttpResp tl = Post( ep.Port(), ep.Token(), x, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}" );
+		JsonValue v; std::string e; JsonParse( tl.body, v, e );
+		bool open = false, close = false, discard = true;
+		const JsonValue& tools = v.get( "result" ).get( "tools" );
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string n = tools.at( i ).get( "name" ).asString();
+			open  = open  || n == "open_scene";
+			close = close || n == "close_scene";
+			if( n == "new_scene" ) discard = tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "discardUnsaved" );
+		}
+		Check( open && close && !discard, "Q2 GuiFull lists open_scene, close_scene and new_scene without discardUnsaved" );
+		HttpResp d = post( x, 4, "new_scene", "{\"path\":\"n.RISEscene\",\"discardUnsaved\":true}" );
+		Check( d.body.find( "-32602" ) != std::string::npos && host.posted.load() == 0,
+		       "Q2 new_scene{discardUnsaved} is -32602 under Full control, and nothing reached the window" );
+	}
+
+	// --- the jail: refused in the session, before the window is asked.
+	{
+		const char* const bad[][2] = {
+			{ "../a.RISEscene", "a `..` component" }, { "/etc/a.RISEscene", "an absolute path" },
+			{ "link.RISEscene", "a symbolic link to a file outside the root" },
+			{ "linkdir/o.RISEscene", "a path through a symlinked directory" },
+			{ "hard.RISEscene", "a hard-linked file" }, { "notascene.txt", "a file that is not .RISEscene" },
+			{ "missing.RISEscene", "a missing file" }, { "dir.RISEscene", "a directory" } };
+		mkdir( ( root + "/dir.RISEscene" ).c_str(), 0700 );
+		int id = 10;
+		for( const auto& b : bad ) {
+			HttpResp r = post( x, id++, "open_scene", std::string( "{\"path\":\"" ) + b[0] + "\"}" );
+			const JsonValue j = ToolJson( r.body );
+			Check( j.has( "ok" ) && !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ),
+			       std::string( "Q2 open_scene refuses " ) + b[1] + ": " + ToolText( r.body ).substr( 0, 160 ) );
+		}
+		Check( host.posted.load() == 0, "Q2 no jail refusal reached the window" );
+		HttpResp n = post( x, id++, "new_scene", "{\"path\":\"a.RISEscene\"}" );
+		Check( !ToolJson( n.body ).get( "ok" ).asBool( true ) && ToolText( n.body ).find( "already exists" ) != std::string::npos,
+		       "Q2 new_scene refuses an existing file" );
+		n = post( x, id++, "new_scene", "{\"path\":\"linkdir/n.RISEscene\"}" );
+		Check( !ToolJson( n.body ).get( "ok" ).asBool( true ) && !std::filesystem::exists( outside + "/n.RISEscene" ),
+		       "Q2 new_scene refuses a path through a symlinked directory (nothing written outside)" );
+	}
+
+	std::string y = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;   // a second client
+
+	// --- unsaved changes: refused, nothing discarded, nobody dropped.
+	{
+		HttpResp ins = post( x, 30, "insert_chunk", InsertArgs( "q2_unsaved" ) );
+		Check( IsToolOk( ins.body ) && host.scene->controller->HasUnsavedChanges(), "Q2 (premise) a harness edit leaves the window unsaved" );
+		HttpResp r = post( x, 31, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		const JsonValue j = ToolJson( r.body );
+		Check( !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ) &&
+		       ToolText( r.body ).find( "unsaved changes" ) != std::string::npos && ToolText( r.body ).find( "save_scene" ) != std::string::npos,
+		       "Q2 MONEY: open_scene is refused while the window has unsaved changes, and says save_scene: " + ToolText( r.body ).substr( 0, 240 ) );
+		for( const char* t : { "close_scene", "new_scene" } ) {
+			HttpResp q = post( x, 32, t, std::string( t ) == "new_scene" ? "{\"path\":\"q2_new.RISEscene\"}" : "{}" );
+			Check( !ToolJson( q.body ).get( "ok" ).asBool( true ) && ToolText( q.body ).find( "unsaved changes" ) != std::string::npos,
+			       std::string( "Q2 " ) + t + " is refused while the window has unsaved changes" );
+		}
+		Check( !std::filesystem::exists( root + "/q2_new.RISEscene" ), "Q2 a refused new_scene wrote no file" );
+		Check( host.accepted.load() == 0 && DocText( host.scene->job ).find( "q2_unsaved" ) != std::string::npos,
+		       "Q2 the unsaved edit is still there; nothing was opened" );
+		Check( IsToolOk( post( y, 33, "read_document", "{}" ).body ), "Q2 the other client is still connected" );
+		HttpResp s = post( x, 34, "save_scene", "{}" );
+		Check( ToolJson( s.body ).get( "ok" ).asBool( false ) && !host.scene->controller->HasUnsavedChanges(), "Q2 save_scene clears it" );
+	}
+
+	// --- the window refuses (a dialog, say): retriable, nothing changes.
+	{
+		{ std::lock_guard<std::mutex> lk( host.mu ); host.refusal = "the user is in a dialog"; }
+		HttpResp r = post( x, 40, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		Check( !ToolJson( r.body ).get( "ok" ).asBool( true ) && ToolJson( r.body ).get( "retriable" ).asBool( false ) &&
+		       ToolText( r.body ).find( "dialog" ) != std::string::npos, "Q2 the window's own refusal is passed on, retriable" );
+		{ std::lock_guard<std::mutex> lk( host.mu ); host.refusal.clear(); }
+	}
+
+	// --- a gesture (an open transaction): retriable.
+	{
+		Check( host.scene->controller->BeginTransaction(), "Q2 (premise) a transaction opens" );
+		HttpResp r = post( x, 41, "close_scene", "{}" );
+		Check( !ToolJson( r.body ).get( "ok" ).asBool( true ) && ToolJson( r.body ).get( "retriable" ).asBool( false ) &&
+		       ToolText( r.body ).find( "middle of an edit" ) != std::string::npos,
+		       "Q2 refused (retriable) while the user is in the middle of an edit: " + ToolText( r.body ).substr( 0, 200 ) );
+		host.scene->controller->EndTransaction();
+		Check( host.accepted.load() == 0, "Q2 still nothing accepted" );
+	}
+
+	// --- the bounded wait: a window that never answers; then the late decision does nothing.
+	{
+		host.silent = true;
+		ep.ForTest_SetSceneRequestWaitMs( 300 );
+		const auto t0 = std::chrono::steady_clock::now();
+		HttpResp r = post( x, 42, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		Check( !ToolJson( r.body ).get( "ok" ).asBool( true ) && ToolJson( r.body ).get( "retriable" ).asBool( false ) &&
+		       ToolText( r.body ).find( "did not take the request" ) != std::string::npos && ms < 3000,
+		       "Q2 an unanswered request is refused after the bounded wait (" + std::to_string( (int)ms ) + " ms)" );
+		std::uint64_t late = 0;
+		{ std::lock_guard<std::mutex> lk( host.mu ); if( !host.unanswered.empty() ) late = host.unanswered.back(); }
+		AgentHarnessEndpoint::SceneRequestInfo info;
+		Check( late != 0 && !ep.DecideSceneRequest( late, std::string(), false, info ),
+		       "Q2 the window's late decision on an abandoned request does nothing" );
+		host.silent = false;
+		ep.ForTest_SetSceneRequestWaitMs( 20000 );
+	}
+
+	// --- a host-thread entry abandons a waiting request first: no wait behind it.
+	{
+		host.silent = true;
+		const int posted0 = host.posted.load();
+		HttpResp r;
+		std::thread client( [&]() { r = post( x, 43, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+		for( int i = 0; i < 400 && host.posted.load() <= posted0; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 50 ) );
+		const auto t0 = std::chrono::steady_clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		client.join();
+		Check( ms < 2000 && ToolText( r.body ).find( "harness access changed" ) != std::string::npos,
+		       "Q2 an access change abandons the waiting request at once (" + std::to_string( (int)ms ) + " ms, not the 20 s wait): " +
+		       r.body.substr( 0, 200 ) );
+		host.silent = false;
+		ep.SetAccess( HarnessAccess::Full );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		y = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		ep.ForTest_SetSceneRequestWaitMs( 5000 );
+	}
+
+	// --- open: the calling session goes on on the new scene; the other is dropped; nothing stale applies.
+	{
+		JsonValue doc = ToolJson( post( x, 50, "read_document", "{}" ).body );
+		const JsonValue hvA = doc.get( "headVersion" );
+		JsonValue ticket = ToolJson( post( x, 51, "light_scene", "{}" ).body );
+		Check( ticket.get( "needsCompletion" ).asBool( false ) && !ticket.get( "ticket" ).asString().empty(),
+		       "Q2 (premise) a hand-off ticket on scene a" );
+		AgentDiscoveryRecord rec0; std::string why;
+		ReadDiscoveryRecordFile( ep.RecordPath(), rec0, why );
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 52, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		const JsonValue j = ToolJson( r.body );
+		Check( j.get( "ok" ).asBool( false ) && j.get( "status" ).asString() == "opening" &&
+		       j.get( "path" ).asString() == canonRoot + "/sub/b.RISEscene",
+		       "Q2 open_scene is accepted: " + ToolText( r.body ).substr( 0, 240 ) );
+		Check( host.WaitDone( (int)accepted0 + 1 ) && host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene",
+		       "Q2 the window opened sub/b" );
+		HttpResp rd = post( x, 53, "read_document", "{}" );
+		Check( rd.status == 200 && IsToolOk( rd.body ) && rd.body.find( "q2_marker_b" ) != std::string::npos,
+		       "Q2 MONEY: the SAME session id reads the new scene: " + rd.body.substr( 0, 160 ) );
+		const JsonValue hvB = ToolJson( rd.body ).get( "headVersion" );
+		Check( JsonSerialize( hvB ) != JsonSerialize( hvA ), "Q2 the new scene has another headVersion" );
+		Check( post( y, 54, "read_document", "{}" ).status == 404, "Q2 the other client's session was dropped (404: re-initialize)" );
+		HttpResp stale = post( x, 55, "propose_patch",
+			"{\"target\":\"pnt_albedo\",\"param\":\"color\",\"value\":\"0.1 0.1 0.1\",\"baseHeadVersion\":" + JsonSerialize( hvA ) + "}" );
+		Check( ToolJson( stale.body ).get( "status" ).asString() == "conflict" &&
+		       DocText( host.scene->job ).find( "0.1 0.1 0.1" ) == std::string::npos,
+		       "Q2 a baseHeadVersion from the old scene is a conflict on the new one: " + ToolText( stale.body ).substr( 0, 160 ) );
+		HttpResp t = post( x, 56, "light_scene", "{\"ticket\":\"" + ticket.get( "ticket" ).asString() + "\",\"completion\":\"rect_light\\n{\\n\\tname q2_l\\n}\\n\"}" );
+		Check( ToolText( t.body ).find( "unknown_ticket" ) != std::string::npos && DocText( host.scene->job ).find( "q2_l" ) == std::string::npos,
+		       "Q2 a hand-off ticket from the old scene is refused (unknown_ticket): " + ToolText( t.body ).substr( 0, 160 ) );
+		const std::vector<SceneEditController::AgentActivityEntry> act = host.scene->controller->ListAgentActivity( 0 );
+		Check( !act.empty() && act.front().verb == "open_scene" && act.front().summary == "sub/b.RISEscene" &&
+		       act.front().label.compare( 0, 20, "harness:claude-code#" ) == 0,
+		       "Q2 the Harness activity list of the new scene shows the open_scene" );
+		AgentDiscoveryRecord rec1;
+		ReadDiscoveryRecordFile( ep.RecordPath(), rec1, why );
+		Check( rec1.generation > rec0.generation && rec1.scene == canonRoot + "/sub/b.RISEscene",
+		       "Q2 the record names the new scene (other clients re-attach)" );
+		// The root stays the user's: a copy lands at the root, and the parent scene can be opened again.
+		HttpResp c = post( x, 57, "save_scene", "{\"copyTo\":\"q2_copy.RISEscene\"}" );
+		Check( ToolJson( c.body ).get( "path" ).asString() == canonRoot + "/q2_copy.RISEscene",
+		       "Q2 the root did not narrow to sub/: copyTo lands at the root: " + ToolText( c.body ).substr( 0, 200 ) );
+	}
+	{
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 60, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ) &&
+		       IsToolOk( post( x, 61, "read_document", "{}" ).body ) && host.scene && host.scene->path == canonRoot + "/a.RISEscene",
+		       "Q2 MONEY: back to the parent folder's scene (the jail is the user's root, not the harness-opened scene's folder)" );
+	}
+
+	// --- new_scene in the window.
+	{
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 70, "new_scene", "{\"path\":\"made/q2_new.RISEscene\"}" );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && ToolJson( r.body ).get( "status" ).asString() == "created" &&
+		       host.WaitDone( (int)accepted0 + 1 ) && std::filesystem::exists( root + "/made/q2_new.RISEscene" ),
+		       "Q2 new_scene creates the file and the window opens it: " + ToolText( r.body ).substr( 0, 200 ) );
+		HttpResp rd = post( x, 71, "read_document", "{}" );
+		Check( IsToolOk( rd.body ) && rd.body.find( "pinhole_camera" ) != std::string::npos && rd.body.find( "q2_marker" ) == std::string::npos,
+		       "Q2 the session reads the new starter scene" );
+		Check( host.scene && host.scene->controller->ListAgentActivity( 0 ).front().verb == "new_scene", "Q2 the activity list shows new_scene" );
+	}
+
+	// --- a file that does not load: the session is told, and the window has no scene.
+	{
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 75, "open_scene", "{\"path\":\"garbage.RISEscene\"}" );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ) && !host.scene,
+		       "Q2 (premise) the window accepted the unloadable file and failed to load it" );
+		HttpResp rd = post( x, 76, "read_document", "{}" );
+		Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "could not load" ) != std::string::npos,
+		       "Q2 the kept session says the load failed: " + rd.body.substr( 0, 200 ) );
+		// The user opens a scene again (a user attach: its folder is the root).
+		LiveScene* user = new LiveScene();
+		user->Open( pathA );
+		host.scene = user;
+		ep.AttachScene( user->Snapshot() );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	}
+
+	// --- close_scene.
+	{
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 80, "close_scene", "{}" );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && ToolJson( r.body ).get( "status" ).asString() == "closed" &&
+		       host.WaitDone( (int)accepted0 + 1 ) && !host.scene,
+		       "Q2 close_scene clears the window: " + ToolText( r.body ).substr( 0, 200 ) );
+		bool listed = false;
+		for( const auto& e : host.closedFeed ) listed = listed || ( e.verb == "close_scene" );
+		Check( listed, "Q2 the closed scene's activity list shows close_scene" );
+		HttpResp rd = post( x, 81, "read_document", "{}" );
+		Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "close_scene closed" ) != std::string::npos,
+		       "Q2 the same session answers that the scene was closed" );
+	}
+
+	// --- Revoke after an open: the window keeps what it shows; the next grant's root is that scene's folder.
+	{
+		LiveScene* user = new LiveScene();
+		user->Open( pathA );
+		host.scene = user;
+		ep.AttachScene( user->Snapshot() );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const std::size_t accepted0 = host.accepted.load();
+		HttpResp r = post( x, 90, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ), "Q2 (premise) opened sub/b" );
+		ep.Stop();
+		Check( host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene", "Q2 Revoke does not reopen the old scene" );
+		Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Full again" );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		HttpResp back = post( x, 91, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+		Check( !ToolJson( back.body ).get( "ok" ).asBool( true ) && ToolText( back.body ).find( "does not exist" ) != std::string::npos,
+		       "Q2 after a Revoke the root is the shown scene's own folder (a.RISEscene is outside it now)" );
+	}
+
+	ep.Stop();
+	host.ep.SetSceneRequestHook( AgentHarnessEndpoint::SceneRequestHook() );
+	if( host.scene ) { ep.DetachScene(); host.scene->Close(); delete host.scene; host.scene = nullptr; }
+	std::error_code ec;
+	std::filesystem::remove_all( outside, ec );
+	std::filesystem::remove_all( root, ec );
+}
+
+//! Doc 94 Q2 through `rise mcp`: the proxy whose client asked keeps its session across the switch (no reset);
+//! another client's proxy re-attaches with the reset rule.
+static void TestQ2Proxy( const std::string& root )
+{
+	std::printf( "=== 14b. doc 94 Q2 through rise mcp ===\n" );
+	const std::string pathA = WriteFile( root + "/a.RISEscene", SceneText( "q2p_marker_a" ) );
+	mkdir( ( root + "/sub" ).c_str(), 0700 );
+	WriteFile( root + "/sub/b.RISEscene", SceneText( "q2p_marker_b" ) );
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q2p_rec" );
+	std::string err;
+	LiveScene* first = new LiveScene();
+	Check( first->Open( pathA ), "Q2p (premise) scene a opens" );
+	ep.AttachScene( first->Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2p Start(Full)" );
+	Q2Host host( ep );
+	host.scene = first;
+
+	McpSubcommandOptions popt;
+	popt.recordDir = opt.recordDir;
+	AgentMcpStdioProxy me( popt ), other( popt );
+	for( AgentMcpStdioProxy* p : { &me, &other } ) {
+		p->SetCallTimeoutMs( 20000 );
+		p->HandleLine( kInitClaude );
+		p->HandleLine( "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" );
+		std::vector<std::string> o = p->HandleLine( Call( 2, "read_document" ) );
+		Check( !o.empty() && o.back().find( "q2p_marker_a" ) != std::string::npos, "Q2p (premise) a proxy reads scene a" );
+	}
+	const std::string sid = me.SessionId();
+	std::vector<std::string> o = me.HandleLine( Call( 3, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ) );
+	Check( o.size() == 1 && ToolJson( o[0] ).get( "ok" ).asBool( false ) && host.WaitDone( 1 ),
+	       "Q2p open_scene through the proxy is accepted and the window opens sub/b" );
+	o = me.HandleLine( Call( 4, "insert_chunk", InsertArgs( "q2p_after" ) ) );
+	Check( o.size() == 1 && IsToolOk( o[0] ) && me.SessionId() == sid && !me.ResetPending() &&
+	       host.scene && DocText( host.scene->job ).find( "q2p_after" ) != std::string::npos,
+	       "Q2p MONEY: the asking client goes on in the same session on the new scene, with no reset: " +
+	       ( o.empty() ? std::string() : o.back().substr( 0, 200 ) ) );
+	o = other.HandleLine( Call( 5, "insert_chunk", InsertArgs( "q2p_other" ) ) );
+	Check( !o.empty() && o.back().find( "was reset" ) != std::string::npos &&
+	       DocText( host.scene->job ).find( "q2p_other" ) == std::string::npos,
+	       "Q2p another client is reset (re-read before editing), and its edit did not land" );
+	ep.Stop();
+	if( host.scene ) { ep.DetachScene(); host.scene->Close(); delete host.scene; host.scene = nullptr; }
+	std::error_code ec;
+	std::filesystem::remove_all( root, ec );
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -3152,6 +3597,13 @@ int main( int argc, char** argv )
 		TestP5Memory( WriteFile( p5dir + "/p5_memory.RISEscene", P5SceneText() ) );
 		TestP5Expensive( p5dir );
 	};
+	if( argc >= 2 && std::string( argv[1] ) == "--q2" ) {   // section 14 alone (a development aid)
+		TestQ2WindowScene( MakeDir( "q2_root" ) );
+		TestQ2Proxy( MakeDir( "q2p_root" ) );
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		std::printf( "\nAgentHarnessEndpointTest --q2: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
 	if( argc >= 2 && std::string( argv[1] ) == "--live" ) {
 		liveSection();
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
@@ -3192,6 +3644,8 @@ int main( int argc, char** argv )
 		TestS7RevokeStopsBakes( WriteFile( s7dir + "/s7_bake.RISEscene", SceneText( "s7_bake_marker" ) +
 			cloth( "harness_cloth", "-0.5 1 0.5" ) + cloth( "user_cloth", "0.6 1 0.5" ) ) );
 	}
+	TestQ2WindowScene( MakeDir( "q2_root" ) );
+	TestQ2Proxy( MakeDir( "q2p_root" ) );
 	liveSection();
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
