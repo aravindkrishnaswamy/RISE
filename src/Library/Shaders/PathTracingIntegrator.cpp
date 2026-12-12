@@ -901,7 +901,7 @@ namespace
 			return false;
 		}
 		return !( !ri.bMaterialFromMix && ri.pMaterial &&
-            !(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) &&
+            !(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) &&
             ri.pMaterial->GetSpecularInfo( ri.geometric, iorStack ).isSpecular );
 	}
 
@@ -4801,7 +4801,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 				// non-delta one here is no SMS anchor (no PART 2 ran).
 				if( smsChain ) {
 					if( pS->isDelta ) {
-						if(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) smsChain->broken=true;
+						if(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) smsChain->broken=true;
                         smsChain->Append( ri.geometric, ri.pObject,
 							ri.geometric.ray.Dir(), pS->ray.Dir() );
 					} else {
@@ -6118,7 +6118,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 			// what SMS was given here).
 			if( smsChain ) {
 				if( pS->isDelta ) {
-					if(ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) smsChain->broken=true;
+					if(ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) smsChain->broken=true;
                         smsChain->Append( ri.geometric, ri.pObject,
 						ri.geometric.ray.Dir(), traceRay.Dir() );
 				} else if( smsPendingValid ) {

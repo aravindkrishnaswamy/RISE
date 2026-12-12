@@ -466,7 +466,7 @@ bool RejectedTransmissiveCaster(const IObject& object, const MaterialCensus& cen
     const IGeometry* geometry = object.GetGeometry();
     if(TransmissiveLive(material, census) && (!PotentialCasterLive(material, census)
         || object.GetInteriorMedium() || !geometry
-        || !geometry->CanBeAreaLight() || dynamic_cast<const SimulatedPointsGeometry*>(geometry))) return true;
+        || !geometry->CanBeAreaLight() || SimulatedPointsGeometry::IsPoints(geometry))) return true;
     if(HGPositionDependentLive(census)) return true;
     // A CSG hit can inherit a clear operand's material while the container
     // itself has no material. Its complete surface has no uniform-sampling
@@ -3184,7 +3184,7 @@ void ObjectManager::PrepareForRendering() const
                 smsRejectedTransmissiveCaster = true;
             if(PotentialCasterLive(object->GetMaterial(), entry.facts)
                 && object->GetGeometry() && object->GetGeometry()->CanBeAreaLight()
-                && !dynamic_cast<const SimulatedPointsGeometry*>(object->GetGeometry())) {
+                && !SimulatedPointsGeometry::IsPoints(object->GetGeometry())) {
                 std::unordered_set<const CSGObject*> pdVisited;
                 if( ObjectPathDependenceImpl( *object, pdVisited ) == 0u ) {
                     smsExtendedCasters.push_back(object);

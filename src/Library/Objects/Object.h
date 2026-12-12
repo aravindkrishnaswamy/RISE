@@ -661,7 +661,7 @@ namespace RISE
 				Vector3&      outWorldDndv
 				) const override;
 			virtual void UniformRandomPoint( Point3* point, Vector3* normal, Point2* coord, const Point3& prand ) const override;
-			void SampleAreaLightPoint(Point3*, Vector3*, Point2*, const Point3&, bool&, bool&, RISEPel&) const override;
+			virtual void SampleAreaLightPoint( Point3*, Vector3*, Point2*, const Point3&, bool&, bool&, RISEPel& ) const;
 			virtual Scalar GetArea( ) const override;
 
 			virtual const BoundingBox getBoundingBox() const override;

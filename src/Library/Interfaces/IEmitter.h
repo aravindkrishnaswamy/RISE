@@ -96,7 +96,7 @@ namespace RISE
 			const Point2& random										///< [in] Two random variables which determine the perturbation of the photon emmision vector
 			) const	= 0;
 		//! True when emitted power depends on world position.
-		virtual bool ReadsWorldPosition() const { return false; }
+		bool ReadsWorldPosition() const;
 	};
 
 	//! DL-320: the SIDEDNESS of an area emitter, shared by every strategy

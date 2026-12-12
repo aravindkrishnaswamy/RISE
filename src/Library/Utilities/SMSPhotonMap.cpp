@@ -302,7 +302,7 @@ namespace
 			}
 
 			// MIX §I.3: a mix is never a specular caster; stop chain building here.
-			if( ri.bMaterialFromMix || (ri.pObject && dynamic_cast<const SimulatedPointsGeometry*>(ri.pObject->GetGeometry())) ) {
+			if( ri.bMaterialFromMix || (ri.pObject && SimulatedPointsGeometry::IsPoints(ri.pObject->GetGeometry())) ) {
 				return false;
 			}
 
@@ -510,7 +510,7 @@ unsigned int SMSPhotonMap::Build(
 			const double xiV = geomRng.CanonicalRandom();
 			const double xiW = geomRng.CanonicalRandom();
 			bool buried=false,hasColor=false; RISEPel color;
-            i->pLum->SampleAreaLightPoint( &r.origin, &normal, &coord,
+            LightSampler::SampleAreaLightPoint( *i->pLum, &r.origin, &normal, &coord,
 				Point3( xiU, xiV, xiW ),buried,hasColor,color );
             if(buried) continue;
 

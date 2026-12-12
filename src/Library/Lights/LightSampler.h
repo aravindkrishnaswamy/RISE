@@ -722,6 +722,10 @@ namespace RISE
 				const Vector3& shadingNormal
 				) const;
 
+			//! Ordinary objects retain their historical uniform-area path.
+			static void SampleAreaLightPoint( const IObject& object, Point3* point, Vector3* normal,
+				Point2* uv, const Point3& random, bool& buried, bool& hasColor, RISEPel& color );
+
 			//! Whether the area proposal can generate this emitter hit. Particle
 			//! temperature filtering can give a luminous hit zero NEE density.
 			static bool AreaLightSupportsPoint(const IObject&, const Point3& worldPoint,

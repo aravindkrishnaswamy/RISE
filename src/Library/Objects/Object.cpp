@@ -2014,7 +2014,7 @@ void Object::SampleAreaLightPoint(Point3* point,Vector3* normal,Point2* coord,co
  bool& buried,bool& hasColor,RISEPel& color) const {
  if(const Object* clone=TimeClone()) {clone->SampleAreaLightPoint(point,normal,coord,prand,buried,hasColor,color);return;}
  buried=false;hasColor=false;color=RISEPel(0,0,0);
- const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(pGeometry);
+ const auto* cloud=SimulatedPointsGeometry::IsPoints(pGeometry) ? dynamic_cast<const SimulatedPointsGeometry*>(pGeometry) : nullptr;
  if(!cloud || !cloud->CanBeAreaLight()) {UniformRandomPoint(point,normal,coord,prand);return;}
  SimulatedPointsGeometry::AreaLightSample sample;
  WorldAreaView view;
@@ -2446,7 +2446,7 @@ void Object::ComputeWorldAreaKey( WorldAreaKey& key ) const
 	const BoundingBox bb = pGeometry->GenerateBoundingBox();
 	key.bbll = bb.ll;
 	key.bbur = bb.ur;
-	if(dynamic_cast<const SimulatedPointsGeometry*>(pGeometry)) {
+	if(SimulatedPointsGeometry::IsPoints(pGeometry)) {
 		// Every sphere has the same normalized normal measure, independently
 		// of population, radii, temperature and the installed cache frame.
 		key.geomArea=FOUR_PI;key.bbll=Point3(-1,-1,-1);key.bbur=Point3(1,1,1);
@@ -2639,7 +2639,7 @@ std::shared_ptr<const Object::GeometryAreaData> Object::BuildGeometryData( const
 		}
 	}
 
-	SphereGeometry* unitSphere=dynamic_cast<const SimulatedPointsGeometry*>(pGeometry)?new SphereGeometry(1):nullptr;
+	SphereGeometry* unitSphere=SimulatedPointsGeometry::IsPoints(pGeometry)?new SphereGeometry(1):nullptr;
 	const IGeometry& areaGeometry=unitSphere?*unitSphere:*pGeometry;
 
 	// CURVED SHAPES: the faces of two tessellations (for a Richardson step

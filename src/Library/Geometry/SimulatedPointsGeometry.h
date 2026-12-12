@@ -22,7 +22,7 @@
 //
 //  SHADING.  The hit reports the sphere's UV; with `color_attribute` the
 //  point's attribute (1 or 3 components) is the hit's vertex colour
-//  (vertex_color_painter).  Points are not emitters (CanBeAreaLight false).
+//  (vertex_color_painter). Area emission requires explicit V2 opt-in.
 //
 //  License Information: Please see the attached LICENSE.TXT file
 //
@@ -37,6 +37,7 @@
 #include "../Simulation/SimulatedPointsSource.h"
 #include "../TreeElementProcessor.h"
 #include <atomic>
+#include <typeinfo>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -100,6 +101,13 @@ namespace RISE
 			//! Strict radial interior, using each particle's own self-hit band.
 			bool ContainsStrictInterior( const Point3& ) const;
 			static bool AnyActiveInstances() { return s_instances.load(std::memory_order_relaxed) != 0; }
+
+			// Skip even the type check when no cloud is live. In mixed
+			// scenes ordinary geometry needs no RTTI downcast either.
+			static bool IsPoints( const IGeometry* geometry )
+			{
+				return AnyActiveInstances() && geometry && typeid(*geometry) == typeid(SimulatedPointsGeometry);
+			}
 
 			struct AreaLightSample {
 				Point3 point; Vector3 normal; Point2 coord;

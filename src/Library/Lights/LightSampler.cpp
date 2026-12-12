@@ -25,6 +25,9 @@
 #include "../Interfaces/IContinuationClosure.h"
 #include "../Interfaces/IEmitter.h"
 #include "../Materials/NullBoundaryMaterial.h"
+#include "../Materials/LambertianEmitter.h"
+#include "../Materials/PhongEmitter.h"
+#include "../Materials/CompositeEmitter.h"
 #include "../Interfaces/IGeometry.h"
 #include "../Interfaces/IRayCaster.h"
 #include "../Rendering/RayCaster.h"		// concrete RayCaster — dynamic_cast target for transparent (Fresnel-attenuated) shadow rays
@@ -1228,6 +1231,31 @@ namespace
 	}
 }
 
+// This classification runs once per power estimate. Keep the public
+// IEmitter vtable and the per-sample dispatch unchanged.
+bool IEmitter::ReadsWorldPosition() const
+{
+	if( const auto* e = dynamic_cast<const LambertianEmitter*>(this) ) return e->ReadsWorldPosition();
+	if( const auto* e = dynamic_cast<const PhongEmitter*>(this) ) return e->ReadsWorldPosition();
+	if( const auto* e = dynamic_cast<const CompositeEmitter*>(this) ) return e->ReadsWorldPosition();
+	return false;
+}
+
+void LightSampler::SampleAreaLightPoint( const IObject& object, Point3* point, Vector3* normal,
+	Point2* uv, const Point3& random, bool& buried, bool& hasColor, RISEPel& color )
+{
+	if( SimulatedPointsGeometry::AnyActiveInstances() && SimulatedPointsGeometry::IsPoints(object.GetGeometry()) ) {
+		if( const auto* native = dynamic_cast<const Object*>(&object) ) {
+			native->SampleAreaLightPoint( point, normal, uv, random, buried, hasColor, color );
+			return;
+		}
+	}
+	object.UniformRandomPoint( point, normal, uv, random );
+	buried = false;
+	hasColor = false;
+	color = RISEPel(0,0,0);
+}
+
 LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObject* pLum )
 {
 	LuminaryExitance result;
@@ -1267,7 +1295,7 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 		Vector3 normal;
 		Point2 coord;
 		bool buried=false, hasColor=false; RISEPel color;
-        pLum->SampleAreaLightPoint( &position, &normal, &coord, prand, buried, hasColor, color );
+        SampleAreaLightPoint( *pLum, &position, &normal, &coord, prand, buried, hasColor, color );
         if(buried) { uniform=false; continue; }
 
 		RayIntersectionGeometric rig( Ray(), nullRasterizerState );
@@ -1393,7 +1421,7 @@ SpectralSourceDomain::Mass LightSampler::EstimateSpectralPower(const IObject& ob
         const Scalar z = Scalar(k+1)*Scalar(.6180339887498949);
         Point3 position; Vector3 normal; Point2 coord;
         bool buried=false,hasColor=false; RISEPel color;
-        object.SampleAreaLightPoint(&position,&normal,&coord,
+        SampleAreaLightPoint(object,&position,&normal,&coord,
             Point3((Scalar(x)+.5)/grid,(Scalar(y)+.5)/grid,z-Scalar(int(z))),buried,hasColor,color);
         if(buried) continue;
         RayIntersectionGeometric rig(Ray(),nullRasterizerState);
@@ -2394,7 +2422,7 @@ bool LightSampler::SampleLight(
 			);
 		Point2 coord;
 		bool buried=false;
-        lumEntry.pLum->SampleAreaLightPoint(
+        SampleAreaLightPoint( *lumEntry.pLum,
 			&sample.position,
 			&sample.normal,
 			&coord,
@@ -2719,7 +2747,10 @@ Scalar LightSampler::PdfSelectLight(
 
 bool LightSampler::AreaLightSupportsPoint(const IObject& object,const Point3& worldPoint,const Vector3& incomingDirection)
 {
- const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(object.GetGeometry());
+ if( !SimulatedPointsGeometry::AnyActiveInstances() ) return true;
+ const auto* geometry = object.GetGeometry();
+ if( !SimulatedPointsGeometry::IsPoints(geometry) ) return true;
+ const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(geometry);
  if(!cloud)return true;
  const Matrix4 inverse=object.GetFinalInverseTransformMatrix();
  Point3 local=Point3Ops::Transform(inverse,worldPoint);
@@ -3396,7 +3427,7 @@ RISEPel LightSampler::EvaluateDirectLighting(
 			Vector3 lumNormal;
 			Point2 lumCoord;
 			bool buried=false,hasColor=false; RISEPel color;
-            lumEntry.pLum->SampleAreaLightPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
+            SampleAreaLightPoint( *lumEntry.pLum, &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
 
 			// Geometry
 			Vector3 vToLight = Vector3Ops::mkVector3( ptOnLum, ri.ptIntersection );
@@ -4645,7 +4676,7 @@ Scalar LightSampler::EvaluateDirectLightingNM(
 		Vector3 lumNormal;
 		Point2 lumCoord;
 		bool buried=false,hasColor=false; RISEPel color;
-            lumEntry.pLum->SampleAreaLightPoint( &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
+            SampleAreaLightPoint( *lumEntry.pLum, &ptOnLum, &lumNormal, &lumCoord, ptRand, buried, hasColor, color );
 
 		Vector3 vToLight = Vector3Ops::mkVector3( ptOnLum, ri.ptIntersection );
 		const Scalar dist = Vector3Ops::NormalizeMag( vToLight );

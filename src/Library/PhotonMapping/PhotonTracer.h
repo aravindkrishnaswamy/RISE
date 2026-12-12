@@ -140,7 +140,7 @@ namespace RISE
 						const double xiV = geomsampler.CanonicalRandom();
 						const double xiW = geomsampler.CanonicalRandom();
 						bool buried=false,hasColor=false; RISEPel color;
-                        object->SampleAreaLightPoint( &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ), buried, hasColor, color );
+                        LightSampler::SampleAreaLightPoint( *object, &r.origin, &normal, &coord, Point3( xiU, xiV, xiW ), buried, hasColor, color );
                         if(buried) continue;
 
 						// DL-320: the emitting face.  The first direction

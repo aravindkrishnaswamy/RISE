@@ -46,7 +46,7 @@ namespace RISE
 		public:
 			PhongEmitter( const IPainter& radEx_, const Scalar scale_, const IScalarPainter& N );
 
-			virtual bool ReadsWorldPosition() const { return pRadEx->ReadsWorldPosition() || pPhongN->ReadsWorldPosition(); }
+			bool ReadsWorldPosition() const { return pRadEx->ReadsWorldPosition() || pPhongN->ReadsWorldPosition(); }
 
 			virtual RISEPel	emittedRadiance( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N) const;
 			virtual Scalar	emittedRadianceNM( const RayIntersectionGeometric& ri, const Vector3& out, const Vector3& N, const Scalar nm ) const;
