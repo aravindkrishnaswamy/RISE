@@ -12,6 +12,7 @@
 #include "AgentSession.h"
 #include "Json.h"
 #include "RenderJobManager.h"
+#include "../SceneEditor/FileIdentity.h"
 #include "../SceneEditor/SceneEditController.h"
 #include "../Simulation/SimulationBakeManager.h"
 #include "../Simulation/SimulationProcess.h"
@@ -38,6 +39,7 @@ namespace RISE
 			State            state = Pending;
 			SceneAnswer_     answer;
 			std::shared_ptr<SceneLoadWait_> load;   //!< set at acceptance (open / new)
+			std::uint64_t    dev = 0, ino = 0;      //!< review P1-1: the checked leaf (open / new)
 		};
 
 		//! Doc 94 Q2 follow-up: see the header.
@@ -171,7 +173,7 @@ namespace RISE
 			if( !mRunning ) return;
 			// Doc 94 Q2: a scene request still waiting for this thread is refused now, so the serve thread
 			// (which holds the session lock while it waits) is not joined behind it.
-			AbandonSceneRequest_( "harness access was turned off in the RISE window; nothing was done" );
+			SceneRequestBlock_ block( *this, "harness access was turned off in the RISE window; nothing was done" );
 			// ... and a call waiting for an accepted scene to load is answered now (the serve thread is joined below).
 			FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "harness access was turned off in the RISE window while "
 			                      "the scene loaded", RISE::Cst::CstHeadVersion() );
@@ -229,7 +231,7 @@ namespace RISE
 			if( !mRunning || !mServer ) return false;
 			if( access == mAccess ) return true;
 			const bool leavingFull = ( mAccess == HarnessAccess::Full );
-			AbandonSceneRequest_( "harness access changed in the RISE window; nothing was done" );   // doc 94 Q2
+			SceneRequestBlock_ block( *this, "harness access changed in the RISE window; nothing was done" );   // doc 94 Q2
 			FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "harness access changed in the RISE window while the scene "
 			                      "loaded", RISE::Cst::CstHeadVersion() );
 			{
@@ -318,14 +320,49 @@ namespace RISE
 			if( match ) DetachScene();
 		}
 
+		bool AgentHarnessEndpoint::VerifyHarnessLoad_( const HarnessLoad_& load, const SceneSnapshot& next, std::string& why )
+		{
+			// What the Job actually read (its load identity is a stat of the path it loaded) must be the inode the
+			// jail checked when the window accepted...
+			const FileIdentity& id = next.job->GetCstLoadFileIdentity();
+			if( !id.captured || static_cast<std::uint64_t>( id.deviceId ) != load.dev ||
+			    static_cast<std::uint64_t>( id.fileId ) != load.ino ) {
+				why = "the file the RISE window loaded for `" + load.rel + "` is not the file that was checked inside the "
+				      "project root (a folder or the file was replaced while it loaded)";
+				return false;
+			}
+			// ... and `rel` must still reach that inode through the jail, with no symbolic link on the way.
+			std::string abs;
+			std::uint64_t dev = 0, ino = 0;
+			const std::string w = AgentSession::WhyNotOpenableScene( load.pin, load.rel, abs, &dev, &ino );
+			if( !w.empty() || dev != load.dev || ino != load.ino || abs != load.path ) {
+				why = "`" + load.rel + "` no longer names, inside the project root, the file the RISE window loaded (a folder "
+				      "or the file was replaced while it loaded)";
+				return false;
+			}
+			return true;
+		}
+
 		void AgentHarnessEndpoint::SwapScene_( const SceneSnapshot& next )
 		{
-			// Doc 94 Q2: a scene request the host has not decided is refused first: the serve thread holds the
-			// session lock while it waits, and this thread is about to take it.
-			AbandonSceneRequest_( "the RISE window changed its scene while this request waited; nothing was done for it" );
+			// Doc 94 Q2: a scene request the host has not decided is refused first, and none can start until this
+			// returns: the serve thread holds the session lock while it waits, and this thread is about to take it.
+			SceneRequestBlock_ block( *this, "the RISE window changed its scene while this request waited; nothing was done for it" );
+			// Review P1-1: is this the window attaching a file a harness asked for (accepted, cancelled since or
+			// not)?  Then it is verified against what the jail checked, and it never grants or moves a root.
+			HarnessLoad_ load;
+			if( next.job ) {
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				if( mHarnessLoad.active && ( next.scenePath == mHarnessLoad.path || SameScenePath_( next.scenePath, mHarnessLoad.path ) ) ) {
+					load = mHarnessLoad;
+					mHarnessLoad = HarnessLoad_();
+				}
+			}
+			std::string whyNot;
+			const bool verified = load.active && VerifyHarnessLoad_( load, next, whyNot );
 			// The root a USER attach grants: its scene's directory, by identity (taken here, outside every lock).
 			JailRootPin userRoot;
-			if( next.job && !next.scenePath.empty() ) {
+			if( next.job && !load.active && !next.scenePath.empty() ) {
 				std::string pinError;
 				userRoot = ProjectRootJail::PinRoot( std::filesystem::path( next.scenePath ).parent_path().string(), pinError );
 			}
@@ -346,22 +383,33 @@ namespace RISE
 							keptMessage = "RISE is opening `" + mSceneChange.rel + "` (" + VerbOf_( mSceneChange.kind ) +
 							              "); call read_document again in a moment";
 						}
-					} else if( mSceneChange.kind != SceneRequestKind::Close && SameScenePath_( next.scenePath, mSceneChange.path ) ) {
+					} else if( load.active && mSceneChange.kind != SceneRequestKind::Close && load.label == mSceneChange.label &&
+					           load.path == mSceneChange.path ) {
 						keep    = mSceneChange.label;
 						arrived = mSceneChange;
 						mSceneChange = SceneChange_();
 					} else {
-						mSceneChange = SceneChange_();   // something else opened: the user's
+						mSceneChange = SceneChange_();   // something else opened (the user's, or an older request's)
 						otherScene = true;
 					}
 				} else {
 					mSceneChange = SceneChange_();
 				}
-				// A scene the user opened (or saved under a new name) grants its directory; a scene the harness
-				// opened under the granted root keeps the granted one -- a harness never moves its own jail.
-				// An untitled scene pins nothing and keeps the last pin (follow-up ruling 2: the root is the last
-				// one pinned in this app run); a titled scene whose folder cannot be pinned clears it (fail closed).
-				if( next.job && !arrived.active && !next.scenePath.empty() ) mGrantedRoot = userRoot;
+				if( next.job ) {
+					if( load.active ) {
+						// A harness-caused scene: rooted only at the user's granted root (CreateAdapter), and if it is not
+						// the checked file, no session at all.  mGrantedRoot is NOT touched.
+						mSceneRooting = verified ? SceneRooting_::HarnessVerified : SceneRooting_::HarnessUnverified;
+						mSceneTaint   = verified ? std::string() : whyNot;
+					} else {
+						// A scene the user opened (or saved under a new name) grants its directory.  An untitled scene pins
+						// nothing and keeps the last pin (follow-up ruling 2); a titled scene whose folder cannot be pinned
+						// clears it (fail closed).
+						mSceneRooting = SceneRooting_::User;
+						mSceneTaint.clear();
+						if( !next.scenePath.empty() ) mGrantedRoot = userRoot;
+					}
+				}
 			}
 			if( !mRunning || !mServer ) {
 				std::lock_guard<std::mutex> lk( mSceneMutex );
@@ -402,12 +450,15 @@ namespace RISE
 				SceneEditController::AgentActivityEntry entry;
 				entry.label   = arrived.label;
 				entry.verb    = VerbOf_( arrived.kind );
-				entry.summary = SceneEditController::SanitizeAgentLabelText( arrived.rel, 96 );
+				entry.summary = SceneEditController::SanitizeAgentLabelText(
+					verified ? arrived.rel : arrived.rel + " (not the checked file: no harness session on it)", 96 );
 				entry.timeMs  = std::chrono::duration_cast<std::chrono::milliseconds>(
 					std::chrono::system_clock::now().time_since_epoch() ).count();
 				next.controller->RecordAgentActivity( entry );
 				// Doc 94 Q2 follow-up: the call that asked is waiting for exactly this.
-				FinishSceneLoadWait_( SceneLoadWait_::Loaded, std::string(), next.controller->ReadAgentHeadVersion() );
+				if( verified ) FinishSceneLoadWait_( SceneLoadWait_::Loaded, std::string(), next.controller->ReadAgentHeadVersion() );
+				else FinishSceneLoadWait_( SceneLoadWait_::Failed, whyNot + "; no harness session works on it (open_scene a "
+				                           "file under the project root, or ask the user)", RISE::Cst::CstHeadVersion() );
 			}
 			if( otherScene )
 				FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "the RISE window opened another scene before this one "
@@ -425,6 +476,22 @@ namespace RISE
 		{
 			std::lock_guard<std::mutex> lk( mSceneRequestMutex );
 			mSceneRequestHook = std::move( hook );
+		}
+
+		void AgentHarnessEndpoint::BlockSceneRequests_( const std::string& why )
+		{
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				++mSceneRequestBlocks;
+				mSceneRequestBlockWhy = why;
+			}
+			AbandonSceneRequest_( why );
+		}
+
+		void AgentHarnessEndpoint::UnblockSceneRequests_()
+		{
+			std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+			if( mSceneRequestBlocks > 0 ) --mSceneRequestBlocks;
 		}
 
 		void AgentHarnessEndpoint::AbandonSceneRequest_( const std::string& why )
@@ -456,6 +523,13 @@ namespace RISE
 				hook = mSceneRequestHook;
 				if( !hook ) {
 					r.message = std::string( VerbOf_( kind ) ) + " is not available: this RISE window takes no scene requests";
+					return r;
+				}
+				// Review P3: a host-thread entry that takes the session lock is running (Stop, SetAccess, a scene
+				// swap): refuse now rather than wait, so that entry never waits behind this request.
+				if( mSceneRequestBlocks > 0 ) {
+					r.retriable = true;
+					r.message = std::string( VerbOf_( kind ) ) + " refused for now: " + mSceneRequestBlockWhy;
 					return r;
 				}
 				st->id = ++mNextSceneRequestId;
@@ -520,14 +594,20 @@ namespace RISE
 				if( a.message.empty() ) {
 					// The last steps under the request lock, so the waiter cannot give up between them and the answer.
 					std::string error;
+					std::uint64_t dev = 0, ino = 0;   // review P1-1: the identity the arrival is checked against
 					if( st->kind == SceneRequestKind::Open ) {
 						std::string abs;
-						error = AgentSession::WhyNotOpenableScene( st->rootPin, st->rel, abs );
+						error = AgentSession::WhyNotOpenableScene( st->rootPin, st->rel, abs, &dev, &ino );
 						if( error.empty() ) st->absPath = abs;
 					} else if( st->kind == SceneRequestKind::New ) {
 						std::string abs;
-						if( AgentSession::WriteStarterSceneFile( st->rootPin, st->rel, abs, error ) ) st->absPath = abs;
+						if( AgentSession::WriteStarterSceneFile( st->rootPin, st->rel, abs, error ) ) {
+							st->absPath = abs;
+							error = AgentSession::WhyNotOpenableScene( st->rootPin, st->rel, abs, &dev, &ino );
+						}
 					}
+					st->dev = dev;
+					st->ino = ino;
 					if( !error.empty() ) a.message = verb + " refused: " + error;
 				}
 				accepted = a.message.empty();
@@ -548,6 +628,16 @@ namespace RISE
 					mSceneChange.kind   = st->kind;
 					mSceneChange.label  = st->label;
 					mSceneChange.path   = st->absPath;
+					if( st->kind != SceneRequestKind::Close ) {
+						mHarnessLoad.active = true;
+						mHarnessLoad.kind   = st->kind;
+						mHarnessLoad.rel    = st->rel;
+						mHarnessLoad.path   = st->absPath;
+						mHarnessLoad.label  = st->label;
+						mHarnessLoad.pin    = st->rootPin;
+						mHarnessLoad.dev    = st->dev;
+						mHarnessLoad.ino    = st->ino;
+					}
 					mSceneChange.rel    = st->rel;
 					if( st->kind != SceneRequestKind::Close ) {
 						// The asking call waits for the attach (AfterDispatch).  Made here, before the window can
@@ -653,7 +743,7 @@ namespace RISE
 
 		void AgentHarnessEndpoint::SceneLoadFailed()
 		{
-			AbandonSceneRequest_( "the RISE window failed to load a scene; nothing was done for this request" );
+			SceneRequestBlock_ block( *this, "the RISE window failed to load a scene; nothing was done for this request" );
 			FinishSceneLoadWait_( SceneLoadWait_::Failed, "the RISE window could not load the scene (it shows the error); "
 			                      "no scene is open now", RISE::Cst::CstHeadVersion() );
 			SceneChange_ failed;
@@ -661,6 +751,7 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				if( mSceneChange.active && mSceneChange.kind != SceneRequestKind::Close ) failed = mSceneChange;
 				mSceneChange = SceneChange_();
+				mHarnessLoad = HarnessLoad_();   // review P1-1: nothing of it will arrive
 			}
 			if( !failed.active || !mRunning || !mServer ) return;
 			// Nothing is open now (the old scene was closed first, as File > Open does).  The kept session,
@@ -723,8 +814,20 @@ namespace RISE
 				o.ok = a.ok; o.retriable = a.retriable; o.status = a.status; o.message = a.message; o.path = a.path;
 				return o;
 			};
+			// Review P1-1: how the shown scene came to be decides its root (see SwapScene_).
+			SceneRooting_ rooting = SceneRooting_::User;
+			std::string taint;
+			JailRootPin granted;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				rooting = mSceneRooting;
+				taint   = mSceneTaint;
+				granted = mGrantedRoot;
+			}
 			std::unique_ptr<AgentSession> session;
-			if( s.job ) {
+			// A harness-caused scene that is not the file the jail checked gets no session at all: nothing reads it,
+			// writes beside it or roots at it.  (Full control can still open a checked scene over it.)
+			if( s.job && rooting != SceneRooting_::HarnessUnverified ) {
 				// Review: External authority + Propose autonomy -- mutating verbs stage proposals the user
 				// approves.  Full (doc 92 S9): Owner authority + Commit autonomy -- edits commit through the
 				// controller, each one a labelled step on the window's shared undo stack (the server labels
@@ -742,18 +845,21 @@ namespace RISE
 				// names the app bundle's starter.  "" (untitled) = no root: every new output value refused.
 				if( session ) session->SetDeclaredScenePath( s.scenePath );
 				// Doc 94 Q2: the root is the directory of the scene the USER opened, by identity, also while the
-				// window shows a scene a harness opened under it.  (A scene outside it -- never one a harness
-				// opened -- falls back to its own directory.)
-				JailRootPin granted;
-				{
-					std::lock_guard<std::mutex> lk( mSceneMutex );
-					granted = mGrantedRoot;
-				}
+				// window shows a scene a harness opened under it.  A scene the USER opened outside it falls back to
+				// its own directory (the user's act).  A harness-opened scene NEVER falls back (review P1-1): with no
+				// granted root containing it (a Revoke cleared the root) its sessions have no root at all.
+				bool rooted = false;
 				if( session && granted.IsSet() && !s.scenePath.empty() ) {
 					std::error_code ec;
 					const std::filesystem::path dir = std::filesystem::weakly_canonical(
 						std::filesystem::path( s.scenePath ).parent_path(), ec );
-					if( !ec && PathIsWithin( dir.string(), granted.path ) ) session->SetDeclaredProjectRoot( granted );
+					if( !ec && PathIsWithin( dir.string(), granted.path ) ) { session->SetDeclaredProjectRoot( granted ); rooted = true; }
+				}
+				if( session && !rooted && rooting == SceneRooting_::HarnessVerified ) {
+					session->SetDeclaredScenePath( std::string() );
+					session->SetNoRootReason( "a harness opened the scene the RISE window shows, and the project root it was "
+					                          "opened under is gone (access was revoked since), so there is no project root: ask "
+					                          "the user to open or save a scene" );
 				}
 				// Doc 94 Q2: Full control may open, create and close the window's scene through this endpoint.
 				if( session && full ) session->SetWindowSceneHost( windowHost );
@@ -764,7 +870,10 @@ namespace RISE
 				std::move( session ),
 				full ? AgentAutonomy::Commit : AgentAutonomy::Propose,
 				full ? McpSessionClass::GuiFull : McpSessionClass::GuiReview ) );
-			if( !haveScene ) adapter->SetNoSessionMessage( kNoSceneMessage );
+			if( !haveScene ) adapter->SetNoSessionMessage( s.job && rooting == SceneRooting_::HarnessUnverified
+				? "no harness session works on the scene in the RISE window: " + taint + ". open_scene a file under the "
+				  "project root, or ask the user"
+				: std::string( kNoSceneMessage ) );
 			// Doc 94 Q2 follow-up: an EMPTY Full-control window still takes open_scene and new_scene.  The root is
 			// the last one pinned in this app run (the folder of the last scene the user opened or saved as, by
 			// identity, kept across a close; Revoke clears it).  None: the user must open a scene first.

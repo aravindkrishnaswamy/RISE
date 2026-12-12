@@ -367,6 +367,8 @@ namespace RISE
 			//! SetAccess and any other scene change end the wait at once.
 			static constexpr int kSceneLoadWaitMs = 60000;
 			void ForTest_SetSceneLoadWaitMs( int ms ) { mSceneLoadWaitMs = ms; }
+			//! Test seam (review P3): hold the scene-request block a host-thread entry holds while it runs.
+			void ForTest_BlockSceneRequests( bool on ) { if( on ) BlockSceneRequests_( "a test holds the block" ); else UnblockSceneRequests_(); }
 
 			//! Test seams.  Set before Start.  The dispatch hook runs on the
 			//! serve thread under the server's session lock as the first step
@@ -422,7 +424,41 @@ namespace RISE
 			};
 			SceneChange_         mSceneChange;
 			//! The directory of the scene the user opened, by identity: every session's root (guarded by mSceneMutex).
+			//! Set ONLY by a user attach (review P1-1): a harness-caused attach never sets or widens it.
 			JailRootPin          mGrantedRoot;
+			//! Review P1-1: the file a harness asked the window to load (accepted open / new), with the identity
+			//! the jail checked, until the window attaches it or fails to.  It outlives a cancel of the request
+			//! (Stop, SetAccess, another scene first), so a late arrival is still treated as the harness's.
+			//! Guarded by mSceneMutex.
+			struct HarnessLoad_
+			{
+				bool             active = false;
+				SceneRequestKind kind = SceneRequestKind::Open;
+				std::string      rel, path, label;
+				JailRootPin      pin;
+				std::uint64_t    dev = 0, ino = 0;
+			};
+			HarnessLoad_         mHarnessLoad;
+			//! How the shown scene came to be (guarded by mSceneMutex): the user's (rooted as before), a
+			//! harness's that was verified on arrival (rooted ONLY at mGrantedRoot), or a harness's that was not
+			//! (no session at all; mSceneTaint says why).
+			enum class SceneRooting_ { User, HarnessVerified, HarnessUnverified };
+			SceneRooting_        mSceneRooting = SceneRooting_::User;
+			std::string          mSceneTaint;
+			//! The window loaded exactly the file the jail checked, and `rel` still names it inside the root.
+			static bool VerifyHarnessLoad_( const HarnessLoad_& load, const SceneSnapshot& next, std::string& why );
+			//! Review P3: while a host-thread entry that takes the session lock runs, new scene requests are
+			//! refused at once (checked under mSceneRequestMutex), so none can start waiting behind it.
+			int                  mSceneRequestBlocks = 0;
+			std::string          mSceneRequestBlockWhy;
+			void BlockSceneRequests_( const std::string& why );
+			void UnblockSceneRequests_();
+			struct SceneRequestBlock_
+			{
+				SceneRequestBlock_( AgentHarnessEndpoint& e, const std::string& why ) : ep( e ) { ep.BlockSceneRequests_( why ); }
+				~SceneRequestBlock_() { ep.UnblockSceneRequests_(); }
+				AgentHarnessEndpoint& ep;
+			};
 
 			void SwapScene_( const SceneSnapshot& next );
 			bool WriteRecord_( std::string& error );

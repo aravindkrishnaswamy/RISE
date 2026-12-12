@@ -76,9 +76,11 @@
 #include <filesystem>
 #include <climits>
 #include <cmath>
+#include <cctype>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -204,6 +206,77 @@ struct HttpResp
 	std::string body;
 };
 
+//! Doc 94 Q2 review P1-2: an independent scan of JSON text for an object that holds a key twice (strict
+//! clients reject such a message; RISE's own parser would silently take the last).  Every response this test
+//! reads goes through it, and so does each tool result's text when that is JSON.
+static int g_wireBodies = 0, g_wireDuplicates = 0;
+static std::string g_wireDuplicateExample;
+namespace JsonDup
+{
+	static void Ws( const std::string& t, std::size_t& i ) { while( i < t.size() && std::isspace( (unsigned char)t[i] ) ) ++i; }
+	static bool Str( const std::string& t, std::size_t& i, std::string* out )
+	{
+		if( i >= t.size() || t[i] != '"' ) return false;
+		const std::size_t s = ++i;
+		while( i < t.size() && t[i] != '"' ) { if( t[i] == '\\' ) ++i; ++i; }
+		if( i >= t.size() ) return false;
+		if( out ) *out = t.substr( s, i - s );
+		++i;
+		return true;
+	}
+	static bool Value( const std::string& t, std::size_t& i, bool& dup, std::string& key, int depth );
+	static bool Value( const std::string& t, std::size_t& i, bool& dup, std::string& key, int depth )
+	{
+		if( depth > 200 ) return false;
+		Ws( t, i );
+		if( i >= t.size() ) return false;
+		if( t[i] == '{' ) {
+			++i;
+			std::set<std::string> seen;
+			Ws( t, i );
+			if( i < t.size() && t[i] == '}' ) { ++i; return true; }
+			for( ;; ) {
+				Ws( t, i );
+				std::string k;
+				if( !Str( t, i, &k ) ) return false;
+				if( !seen.insert( k ).second && !dup ) { dup = true; key = k; }
+				Ws( t, i );
+				if( i >= t.size() || t[i] != ':' ) return false;
+				++i;
+				if( !Value( t, i, dup, key, depth + 1 ) ) return false;
+				Ws( t, i );
+				if( i < t.size() && t[i] == ',' ) { ++i; continue; }
+				if( i < t.size() && t[i] == '}' ) { ++i; return true; }
+				return false;
+			}
+		}
+		if( t[i] == '[' ) {
+			++i;
+			Ws( t, i );
+			if( i < t.size() && t[i] == ']' ) { ++i; return true; }
+			for( ;; ) {
+				if( !Value( t, i, dup, key, depth + 1 ) ) return false;
+				Ws( t, i );
+				if( i < t.size() && t[i] == ',' ) { ++i; continue; }
+				if( i < t.size() && t[i] == ']' ) { ++i; return true; }
+				return false;
+			}
+		}
+		if( t[i] == '"' ) return Str( t, i, nullptr );
+		while( i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && !std::isspace( (unsigned char)t[i] ) ) ++i;
+		return true;
+	}
+	//! True when `t` parses as JSON and some object in it holds a key twice.
+	static bool HasDuplicate( const std::string& t, std::string& key )
+	{
+		std::size_t i = 0;
+		bool dup = false;
+		return Value( t, i, dup, key, 0 ) && dup;
+	}
+}
+
+static void CheckWireForDuplicates( const std::string& body );
+
 static HttpResp Post( unsigned short port, const std::string& token, const std::string& sid, const std::string& body )
 {
 	HttpResp r;
@@ -229,7 +302,29 @@ static HttpResp Post( unsigned short port, const std::string& token, const std::
 	const size_t k = head.find( "Mcp-Session-Id: " );
 	if( k != std::string::npos ) r.sessionId = head.substr( k + 16, head.find( "\r\n", k ) - k - 16 );
 	r.body = raw.substr( he + 4 );
+	CheckWireForDuplicates( r.body );
 	return r;
+}
+
+static void CheckWireForDuplicates( const std::string& body )
+{
+	if( body.empty() || body[0] != '{' ) return;
+	++g_wireBodies;
+	std::string key;
+	bool dup = JsonDup::HasDuplicate( body, key );
+	// The text a tool returns is itself JSON for most verbs: check that too.
+	JsonValue env; std::string e;
+	if( !dup && JsonParse( body, env, e ) ) {
+		const JsonValue& c = env.get( "result" ).get( "content" );
+		for( std::size_t i = 0; c.isArray() && i < c.size() && !dup; ++i ) {
+			const std::string t = c.at( i ).get( "text" ).asString();
+			if( !t.empty() && t[0] == '{' ) dup = JsonDup::HasDuplicate( t, key );
+		}
+	}
+	if( dup ) {
+		++g_wireDuplicates;
+		if( g_wireDuplicateExample.empty() ) g_wireDuplicateExample = "`" + key + "` in " + body.substr( 0, 200 );
+	}
 }
 
 static const char* const kInit =
@@ -3371,6 +3466,25 @@ static void TestQ2WindowScene( const std::string& root )
 		ep.ForTest_SetSceneRequestWaitMs( 20000 );
 	}
 
+	// --- review P3: while a host-thread entry that takes the session lock runs, a new request is refused at
+	//     once (it never starts waiting, so that entry never waits behind it).
+	{
+		host.silent = true;
+		ep.ForTest_SetSceneRequestWaitMs( 3000 );
+		const int posted0 = host.posted.load();
+		ep.ForTest_BlockSceneRequests( true );
+		const auto t0 = std::chrono::steady_clock::now();
+		HttpResp r = post( x, 44, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		ep.ForTest_BlockSceneRequests( false );
+		Check( ms < 1000 && host.posted.load() == posted0 && ToolJson( r.body ).get( "retriable" ).asBool( false ) &&
+		       ToolText( r.body ).find( "a test holds the block" ) != std::string::npos,
+		       "Q2 review P3: a request while a host-thread entry holds the block is refused at once (" +
+		       std::to_string( (int)ms ) + " ms) and never reaches the window: " + ToolText( r.body ).substr( 0, 160 ) );
+		host.silent = false;
+		ep.ForTest_SetSceneRequestWaitMs( 20000 );
+	}
+
 	// --- a host-thread entry abandons a waiting request first: no wait behind it.
 	{
 		host.silent = true;
@@ -3550,7 +3664,68 @@ static void TestQ2WindowScene( const std::string& root )
 		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 	}
 
-	// --- Revoke after an open: the window keeps what it shows; the next grant's root is that scene's folder.
+	// --- Review P1-1: a folder swapped for a symlink while the window loads.  The window loads a file outside the
+	//     root; the arrival is checked against what the jail checked, and fails closed (no session on it; the
+	//     user's root unchanged).  Both orders: the swap during the load, and with a cancel of the request between.
+	{
+		const std::string outsideDir = MakeDir( "q2_swap_outside" );
+		WriteFile( outsideDir + "/b.RISEscene", SceneText( "q2_swapped_outside" ) );
+		const auto swapIn = [&]() {
+			( void )std::rename( ( root + "/sub" ).c_str(), ( root + "/sub_real" ).c_str() );
+			( void )symlink( outsideDir.c_str(), ( root + "/sub" ).c_str() );
+		};
+		const auto swapOut = [&]() {
+			( void )unlink( ( root + "/sub" ).c_str() );
+			( void )std::rename( ( root + "/sub_real" ).c_str(), ( root + "/sub" ).c_str() );
+		};
+		for( int order = 0; order < 2; ++order ) {
+			const char* tag = order == 0 ? "swap during the load" : "swap after a cancel";
+			host.loadDelayMs = 400;
+			const std::size_t accepted0 = host.accepted.load();
+			HttpResp w;
+			std::thread client( [&]() { w = post( x, 95 + order, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+			for( int i = 0; i < 400 && host.accepted.load() <= (int)accepted0; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			if( order == 1 ) ep.SetAccess( HarnessAccess::Review );   // the request is cancelled; the window still loads
+			swapIn();
+			client.join();
+			Check( host.WaitDone( (int)accepted0 + 1 ) && host.scene &&
+			       DocText( host.scene->job ).find( "q2_swapped_outside" ) != std::string::npos,
+			       std::string( "Q2 P1-1 (premise, " ) + tag + ") the window loaded the file outside the root" );
+			if( order == 0 )
+				Check( !ToolJson( w.body ).get( "ok" ).asBool( true ) && ToolJson( w.body ).get( "status" ).asString() == "load_failed" &&
+				       ToolText( w.body ).find( "not the file that was checked" ) != std::string::npos,
+				       std::string( "Q2 P1-1 (" ) + tag + ") the open_scene answer says the loaded file is not the checked one: " +
+				       ToolText( w.body ).substr( 0, 200 ) );
+			if( order == 1 ) {
+				ep.SetAccess( HarnessAccess::Full );
+				x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+			}
+			HttpResp rd = post( x, 97, "read_document", "{}" );
+			Check( IsToolError( rd.body ) && rd.body.find( "q2_swapped_outside" ) == std::string::npos &&
+			       rd.body.find( "no harness session works on the scene" ) != std::string::npos,
+			       std::string( "Q2 P1-1 MONEY (" ) + tag + "): no session reads the outside file: " + rd.body.substr( 0, 200 ) );
+			HttpResp cp = post( x, 98, "save_scene", "{\"copyTo\":\"q2_swap_copy.RISEscene\"}" );
+			Check( !IsToolOk( cp.body ) && !std::filesystem::exists( outsideDir + "/q2_swap_copy.RISEscene" ) &&
+			       !std::filesystem::exists( root + "/q2_swap_copy.RISEscene" ),
+			       std::string( "Q2 P1-1 MONEY (" ) + tag + "): nothing can be saved from it, inside the root or out" );
+			// The user's root is unchanged: `b.RISEscene` (which exists only in the outside folder) is not under it,
+			// and a.RISEscene, at the root, opens.
+			HttpResp nb = post( x, 99, "open_scene", "{\"path\":\"b.RISEscene\"}" );
+			Check( !ToolJson( nb.body ).get( "ok" ).asBool( true ) && ToolText( nb.body ).find( "does not exist" ) != std::string::npos,
+			       std::string( "Q2 P1-1 MONEY (" ) + tag + "): the root did not move to the outside folder: " + ToolText( nb.body ).substr( 0, 200 ) );
+			swapOut();
+			host.loadDelayMs = 0;
+			const std::size_t accepted1 = host.accepted.load();
+			HttpResp na = post( x, 100, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+			Check( ToolJson( na.body ).get( "status" ).asString() == "opened" && host.WaitDone( (int)accepted1 + 1 ) &&
+			       post( x, 101, "read_document", "{}" ).body.find( "q2_marker_a" ) != std::string::npos,
+			       std::string( "Q2 P1-1 (" ) + tag + ") the session opens a checked scene again under the unchanged root" );
+		}
+		std::error_code sec;
+		std::filesystem::remove_all( outsideDir, sec );
+	}
+
+	// --- Revoke after an open: the window keeps what it shows; the next grant has no root on it.
 	{
 		LiveScene* user = new LiveScene();
 		user->Open( pathA );
@@ -3580,8 +3755,12 @@ static void TestQ2WindowScene( const std::string& root )
 		Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Full again" );
 		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 		HttpResp back = post( x, 91, "open_scene", "{\"path\":\"a.RISEscene\"}" );
-		Check( !ToolJson( back.body ).get( "ok" ).asBool( true ) && ToolText( back.body ).find( "does not exist" ) != std::string::npos,
-		       "Q2 after a Revoke the root is the shown scene's own folder (a.RISEscene is outside it now)" );
+		Check( !ToolJson( back.body ).get( "ok" ).asBool( true ) && ToolText( back.body ).find( "no project root" ) != std::string::npos,
+		       "Q2 review P1-1: after a Revoke a harness-opened scene has NO root (never its own folder): " +
+		       ToolText( back.body ).substr( 0, 200 ) );
+		HttpResp cp = post( x, 94, "save_scene", "{\"copyTo\":\"q2_after_revoke.RISEscene\"}" );
+		Check( !ToolJson( cp.body ).get( "ok" ).asBool( true ) && !std::filesystem::exists( root + "/sub/q2_after_revoke.RISEscene" ),
+		       "Q2 review P1-1: ... and nothing can be written beside it" );
 		// Revoke clears the pin: an empty window after a Revoke has no root until the user opens a scene.
 		ep.DetachScene();
 		if( host.scene ) { host.scene->Close(); delete host.scene; host.scene = nullptr; }
@@ -3665,6 +3844,7 @@ static void TestQ2Proxy( const std::string& root )
 	}
 	const std::string sid = me.SessionId();
 	std::vector<std::string> o = me.HandleLine( Call( 3, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ) );
+	for( const std::string& line : o ) CheckWireForDuplicates( line );   // through the proxy too (review P1-2)
 	Check( o.size() == 1 && ToolJson( o[0] ).get( "ok" ).asBool( false ) && host.WaitDone( 1 ),
 	       "Q2p open_scene through the proxy is accepted and the window opens sub/b" );
 	o = me.HandleLine( Call( 4, "insert_chunk", InsertArgs( "q2p_after" ) ) );
@@ -3721,6 +3901,7 @@ int main( int argc, char** argv )
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
 		TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
 		std::printf( "\nAgentHarnessEndpointTest --q2: %d passed, %d failed\n", g_pass, g_fail );
 		return g_fail == 0 ? 0 : 1;
 	}
@@ -3775,6 +3956,7 @@ int main( int argc, char** argv )
 		waitpid( other, &st, 0 );
 	}
 
+	Check( g_wireDuplicates == 0 && g_wireBodies > 200, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
 	std::printf( "\nAgentHarnessEndpointTest: %d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;
 }

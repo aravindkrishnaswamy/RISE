@@ -29,6 +29,23 @@ PASS, FAIL = 0, 0
 FAILURES = []
 TIMINGS = []          # (step, seconds)
 STDOUT_VIOLATIONS = []
+DUPLICATE_KEYS = []    # doc 94 Q2 review P1-2: an object that carried a key twice (on the wire or in a tool's text)
+JSON_MESSAGES = [0]    # how many were checked
+
+
+def _no_duplicate_pairs(pairs):
+    seen = set()
+    for k, _ in pairs:
+        if k in seen:
+            DUPLICATE_KEYS.append(k)
+        seen.add(k)
+    return dict(pairs)
+
+
+def strict_loads(text):
+    """json.loads that records every object key seen twice (strict clients reject those)."""
+    JSON_MESSAGES[0] += 1
+    return json.loads(text, object_pairs_hook=_no_duplicate_pairs)
 
 
 def check(ok, what):
@@ -85,7 +102,7 @@ class Server:
             if raw is None:
                 raise ServerDied("the server exited (status %s)" % self.proc.poll())
             try:
-                msg = json.loads(raw.decode("utf-8", "strict"))
+                msg = strict_loads(raw.decode("utf-8", "strict"))
             except Exception:
                 STDOUT_VIOLATIONS.append(raw[:120])
                 continue
@@ -102,7 +119,7 @@ class Server:
         texts = [b["text"] for b in res.get("content", []) if b.get("type") == "text"]
         body = texts[0] if texts else ""
         try:
-            obj = json.loads(body)
+            obj = strict_loads(body)
         except ValueError:
             obj = {"_text": body}
         if res.get("isError"):
@@ -188,6 +205,9 @@ def main():
         status = srv.close()
         check(status == 0 or code == 2, "the server exits cleanly when its input closes (status %s)" % status)
         check(not STDOUT_VIOLATIONS, "stdout carried only JSON (%d stray lines: %s)" % (len(STDOUT_VIOLATIONS), STDOUT_VIOLATIONS[:2]))
+        check(not DUPLICATE_KEYS and JSON_MESSAGES[0] > 50,
+              "no JSON object on the wire or in a tool result carried a key twice (%d checked; duplicates: %s)"
+              % (JSON_MESSAGES[0], DUPLICATE_KEYS[:5]))
         total = time.perf_counter() - t_start
         print("\n%-58s %8s" % ("step", "seconds"))
         for name, secs in TIMINGS:
@@ -336,7 +356,7 @@ def run(srv, step, root):
         resp, secs = srv.rpc("tools/call", {"name": "render", "arguments": {"imageMaxEdge": 128}})
         content = resp.get("result", {}).get("content", [])
         check(any(b.get("type") == "image" for b in content), "render returns an image block")
-        txt = json.loads([b["text"] for b in content if b["type"] == "text"][0])
+        txt = strict_loads([b["text"] for b in content if b["type"] == "text"][0])
         check(txt.get("ok") and txt.get("meanR", 0) > 0, "the render is not black (meanR %.3f)" % txt.get("meanR", 0))
         check("viewportCamera" not in txt and "renderCamera" not in txt, "a headless render carries no viewport camera fields")
         v, _, _ = srv.tool("read_viewport", {})

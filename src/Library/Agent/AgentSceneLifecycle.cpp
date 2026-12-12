@@ -552,7 +552,8 @@ namespace RISE
 		//==================================================================
 
 		std::string AgentSession::WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
-		                                               std::string& outAbsPath )
+		                                               std::string& outAbsPath, std::uint64_t* outDev,
+		                                               std::uint64_t* outIno )
 		{
 			outAbsPath.clear();
 			const std::string why = ProjectRootJail::ValidateRelativePath( rel );
@@ -573,6 +574,8 @@ namespace RISE
 				return "`" + rel + "` has more than one hard link (it may be shared with a file outside the project root)";
 			if( info.dev != pin.dev ) return "`" + rel + "` is on another volume than the project root";
 			outAbsPath = jail->CanonicalRoot() + "/" + rel;
+			if( outDev ) *outDev = info.dev;
+			if( outIno ) *outIno = info.ino;
 			return std::string();
 		}
 
@@ -589,6 +592,7 @@ namespace RISE
 			// The root by identity, as every jail of this session: a root moved or replaced is refused.
 			const bool rooted = mOutputPathArmed && !mOutputPathContext.root.empty() && mRootPin.IsSet();
 			return RequestWindowSceneFor( mWindowSceneHost, mSessionLabel, rooted ? mRootPin : JailRootPin(), kind, rel,
+				!mNoRootReason.empty() ? mNoRootReason :
 				"the window's scene is untitled, so there is no project root to find `" + rel +
 				"` in: ask the user to save it (File > Save As) first" );
 		}

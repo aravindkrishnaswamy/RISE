@@ -34,6 +34,7 @@
 #include "../src/Library/Agent/Json.h"
 #include "../src/Library/Agent/Base64.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -184,7 +185,7 @@ static const std::set<std::string> kExpectDestructive = {
 	"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-	"resolve_proposal", "new_scene" };
+	"resolve_proposal", "new_scene", "close_scene" };
 
 //----------------------------------------------------------------------
 // Doc 93 P3: images a harness supplies as files -- set_reference_image,
@@ -1797,6 +1798,38 @@ int main()
 	// class, a byte budget per class, and per-description caps.  InProcess
 	// stays the long, unfiltered 54-tool list.
 	//----------------------------------------------------------------------
+	std::printf( "[Q2 review P1-2] JsonValue::set replaces: no key twice on the wire\n" );
+	{
+		JsonValue o = JsonValue::MakeObject();
+		o.set( "ok", JsonValue::MakeBool( true ) );
+		o.set( "status", JsonValue::MakeString( "opening" ) );
+		o.set( "ok", JsonValue::MakeBool( false ) );
+		o.set( "status", JsonValue::MakeString( "opened" ) );
+		Check( JsonSerialize( o ) == "{\"ok\":false,\"status\":\"opened\"}",
+		       "P1-2 a second set replaces in place (" + JsonSerialize( o ) + ")" );
+		JsonValue parsed; std::string e;
+		Check( JsonParse( "{\"a\":1,\"b\":2,\"a\":3}", parsed, e ) && JsonSerialize( parsed ) == "{\"a\":3,\"b\":2}",
+		       "P1-2 a parsed duplicate key is held once, last value, first position (" + JsonSerialize( parsed ) + ")" );
+		// Large objects (indexed): replace, copy-on-write, and no quadratic build.
+		JsonValue big = JsonValue::MakeObject();
+		const int n = 200000;
+		const auto t0 = std::chrono::steady_clock::now();
+		for( int i = 0; i < n; ++i ) big.set( "k" + std::to_string( i ), JsonValue::MakeNumber( i ) );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		std::printf( "    %d keys set one by one: %.1f ms\n", n, ms );
+		Check( ms < 3000.0, "P1-2 building a 200,000-key object key by key stays linear (" + std::to_string( (int)ms ) + " ms)" );
+		JsonValue copy = big;
+		big.set( "k7", JsonValue::MakeString( "seven" ) );
+		big.set( "extra", JsonValue::MakeBool( true ) );
+		Check( big.members().size() == (std::size_t)n + 1 && big.get( "k7" ).asString() == "seven" &&
+		       big.members()[7].first == "k7" && big.get( "k199999" ).asNumber() == 199999.0,
+		       "P1-2 an indexed object replaces in place and appends a new key once" );
+		Check( copy.members().size() == (std::size_t)n && copy.get( "k7" ).asNumber() == 7.0 && !copy.has( "extra" ),
+		       "P1-2 a copy is untouched by the original's later sets (copy-on-write index)" );
+		copy.set( "k8", JsonValue::MakeString( "eight" ) );
+		Check( copy.get( "k8" ).asString() == "eight" && big.get( "k8" ).asNumber() == 8.0, "P1-2 ... and the other way round" );
+	}
+
 	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
 	{
 		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
@@ -1821,8 +1854,8 @@ int main()
 					std::printf( "    GuiFull %-12s %zu bytes\n", n.c_str(), JsonSerialize( tools.at( i ) ).size() );
 				if( n == "open_scene" || n == "close_scene" )
 					Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
-					       !tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( true ),
-					       std::string( "Q2 " ) + w.label + " " + n + " is neither read-only nor destructive (it never discards work)" );
+					       tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( false ) == ( n == "close_scene" ),
+					       std::string( "Q2 " ) + w.label + " " + n + " is not read-only; only close_scene is destructive (it ends what the window shows)" );
 			}
 			Check( open == w.openClose && close == w.openClose, std::string( "Q2 " ) + w.label +
 			       ( w.openClose ? " lists open_scene and close_scene" : " hides open_scene and close_scene" ) );

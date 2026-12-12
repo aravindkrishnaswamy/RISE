@@ -28,8 +28,11 @@
 //        stack -- it fails as a parse error instead).
 //
 //    Deliberately minimal corners (safe for the slice-0c message set):
-//      * duplicate object keys: last wins (we store an ordered vector of
-//        pairs; lookup returns the last).  The RPC set never sends dupes.
+//      * duplicate object keys: `set` REPLACES an existing key in place
+//        (doc 94 Q2 review P1-2: an appending `set` let a rewritten result
+//        carry `"status"` twice on the wire).  So a parsed object with a
+//        repeated key keeps the key once, at its first position, with the
+//        last value; serialization never emits a key twice.
 //      * a bare top-level scalar parses fine, but the RPC set is always a
 //        top-level object.
 //
@@ -45,6 +48,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,7 +58,7 @@ namespace RISE
 	{
 		//! A JSON value: one of null / bool / number / string / array /
 		//! object.  Value-semantics (copyable); objects preserve insertion
-		//! order and, on a duplicate key, last-set wins on lookup.
+		//! order, and `set` on an existing key replaces its value in place.
 		class JsonValue
 		{
 		public:
@@ -88,10 +92,14 @@ namespace RISE
 			const JsonValue& at( std::size_t i ) const;   //!< Null when out of range
 			void push_back( const JsonValue& v ) { mArray.push_back( v ); }
 
-			//! Object access.  `set` appends a key/value (last-set wins on
-			//! `find`).  `find` returns nullptr when the key is absent; `get`
-			//! returns a static Null.  `has` is a presence test.
-			void set( const std::string& key, const JsonValue& v ) { mObject.emplace_back( key, v ); }
+			//! Object access.  `set` adds a key/value, or REPLACES the value of an
+			//! existing key in place (keeping its position), so an object never
+			//! holds a key twice.  Small objects scan; from kIndexedKeys keys on an
+			//! index keeps `set` and `find` O(1) amortised (copy-on-write when a
+			//! copy shares it).  `find` returns nullptr when the key is absent;
+			//! `get` returns a static Null.  `has` is a presence test.
+			void set( const std::string& key, const JsonValue& v );
+			static constexpr std::size_t kIndexedKeys = 32;
 			const JsonValue* find( const std::string& key ) const;
 			const JsonValue& get( const std::string& key ) const;
 			bool has( const std::string& key ) const { return find( key ) != nullptr; }
@@ -106,6 +114,9 @@ namespace RISE
 			std::string                                     mString;
 			std::vector<JsonValue>                          mArray;
 			std::vector<std::pair<std::string, JsonValue>>  mObject;
+			//! key -> position in mObject, built once an object reaches kIndexedKeys keys.
+			std::shared_ptr<std::unordered_map<std::string, std::size_t>> mIndex;
+			void BuildIndex_();
 		};
 
 		//! Parse `text` into a JsonValue.  On success returns true and fills

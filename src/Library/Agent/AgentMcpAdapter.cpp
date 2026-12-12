@@ -238,7 +238,7 @@ namespace RISE
 					"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 					"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-					"resolve_proposal", "new_scene"
+					"resolve_proposal", "new_scene", "close_scene"   // doc 94 Q2 review P3: it ends what the window shows
 				};
 				bool destructive = false;
 				for( const char* d : kDestructive ) if( name == d ) destructive = true;

@@ -1130,6 +1130,14 @@ final class RenderViewModel: ObservableObject {
         }
         if isPreviewPlaying { return ("the user is playing the timeline", true) }
         if chat.isBusy { return ("RISE's own agent is working in the window", true) }
+        // Review P2: a switch resets the in-app chat (as the user's own Open does).  Its transcript may go, but
+        // not work the user has not sent or approved yet: refuse, and let the user decide.
+        if !chat.inputText.isEmpty || !chat.pendingAttachments.isEmpty {
+            return ("the user has an unsent message or attachment in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
+        if !chat.pendingProposals.isEmpty {
+            return ("proposals are waiting for the user's review in RISE's chat, which a scene switch would discard; ask the user", false)
+        }
         // An empty window takes open_scene / new_scene (the library refuses close_scene there).
         return ("", false)
     }

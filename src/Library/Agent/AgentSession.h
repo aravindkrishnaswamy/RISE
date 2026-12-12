@@ -2946,9 +2946,14 @@ namespace RISE
 			                                   std::string& outAbsPath, std::string& error );
 			//! Why `rel` cannot be opened as the window's scene under the root `pin` ("" = it can): a
 			//! regular, singly linked `.RISEscene` reached without a symbolic link.  `outAbsPath` is set
-			//! when it can.
+			//! when it can, and (review P1-1) the leaf's identity, which the endpoint compares with what the
+			//! window actually loaded.
 			static std::string WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
-			                                        std::string& outAbsPath );
+			                                        std::string& outAbsPath, std::uint64_t* outDev = nullptr,
+			                                        std::uint64_t* outIno = nullptr );
+			//! Review P1-1: why this session has no project root, said by open_scene / new_scene ("" = the
+			//! untitled-scene wording).  Set by the host with SetDeclaredScenePath( "" ).
+			void SetNoRootReason( const std::string& why ) { mNoRootReason = why; }
 
 			//! (CreateFromStarter, declared after AgentSessionMode, is the
 			//! file-creating primitive NewScene and `rise mcp --new` share.)
@@ -9973,6 +9978,7 @@ namespace RISE
 			std::string           mDeclaredScenePath;
 			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
 			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
+			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoRootReason
 			//! Doc 92 S10 (fix round P1): set once this session's first in-place
 			//! save CREATED its backup; the exact jail-relative name and inode it
 			//! created (never a pre-existing entry), re-verified before every
