@@ -123,6 +123,13 @@ void Pulse(double fps,double amplitude,bool implicit,bool fresh) {
  }
  Check(std::fabs(p.sink->Dose()-expected)<=1e-30,"exact accumulated dose after drain");
  Check(p.group->Checkpoint(state,e)&&Format(state)=="rise.simulation.group.state.v1","empty carry returns to v1 within five drain steps",e);
+ {auto v1=Make(fps,amplitude,implicit,fresh,false,false);MemoryCheckpointSink s1;Check(p.group->CheckpointTo(s1,e),"revcg stream v1",e);MemoryCheckpointSource src(s1.bytes);auto v1s=Make(fps,amplitude,implicit,fresh,false,false);
+  Bytes pa,pb;p.sink->Checkpoint(pa,e);
+  bool ok=v1.group->Restore(state,e)&&v1s.group->RestoreFrom(src,e);Check(ok,"revcg v1 state and stream restore into dose group",e);
+  // the sink member state in the restored group must equal the original's
+  if(ok){v1.sink->Checkpoint(pb,e);Check(pa==pb,"revcg v1 restore reproduces member state");
+   for(int i=0;i<3;++i){ok=p.group->StepMacro(e)&&v1.group->StepMacro(e)&&v1s.group->StepMacro(e);Check(ok&&p.sink->Dose()==v1.sink->Dose()&&p.sink->Dose()==v1s.sink->Dose(),"revcg v1 restore continues bit-identically",e);}}
+ }
 }
 void CanonicalBricks() {
  GridChannel a;a.name="a";a.units="1";a.origin={{-2,0,0}};a.dimensions={{10,1,1}};a.background[0]=0x3dcccccd;
@@ -236,10 +243,23 @@ void StateOnlyVeto() {
  CacheEntry rejected;Check(observations==acceptedObservations&&!g.Snapshot("sink")->FindEntry(acceptedObservations+1,"state",rejected),"state-only rejected prefix exposes neither frames nor callbacks");
 }
 
+void RevCgCarryRollback(bool implicit) {
+ SimulationGroup g;std::string e;
+ auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,true);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,true);
+ auto* a=source.get();
+ GroupPolicy policy;policy.order=ExchangeOrder::Jacobi;policy.subIterations=implicit?4:1;policy.convergenceTolerance=1e-8;policy.absoluteTolerance=1e-30;policy.relaxation=0.5;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
+ Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"revcg configure carry rollback",e);
+ Check(g.StepMacro(e)&&g.StepMacro(e),"revcg steady lagged steps",e);
+ Bytes saved;Check(g.Checkpoint(saved,e)&&Format(saved)=="rise.simulation.group.state.v2","revcg lagged steady source holds carry (v2)",e);
+ a->VetoAfter(0.01);a->RejectFrom(2.0/32+1.0/64);
+ {bool r=g.StepMacro(e);std::cout<<"revcg late error: "<<e<<" halvings="<<g.LastStep().halvings<<" srcT="<<a->Time()<<"\n";Check(!r,"revcg late veto rejects accepted prefix");}
+ Bytes after;bool okc=g.Checkpoint(after,e);std::cout<<"revcg sizes "<<saved.size()<<" "<<after.size()<<" "<<Format(after)<<" eq="<<(after==saved)<<" err="<<e<<"\n";Check(okc&&after==saved,"revcg rejected prefix restores carry dose exactly",e);
+}
+
 }
 int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
- StartOfStepDose();StateOnlyVeto();
+ RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);

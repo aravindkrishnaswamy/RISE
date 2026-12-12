@@ -188,6 +188,26 @@ void RealParcelFinalInterval() {
  std::cout<<"final-interval actual="<<group.consumer->MassDose()<<" expected="<<expected<<" ratio="<<group.consumer->MassDose()/expected<<'\n';
  Check(group.consumer->MassDose()<=expected,"cross-lane final parcel interval cannot create extra delivered mass");
 }
+
+// rev-cg: whole-run closure. Parcel mass lost (published points) must equal
+// mass delivered to the consumer through the group, including a substantial
+// terminal partial macro interval (parcels at 24 fps, consumer at 32 fps).
+double PointsMass(const IReadOnlyCacheSnapshot& snap,std::int64_t index){
+ std::shared_ptr<const Bytes> b;std::string e;if(snap.Read(index,"parcels",std::size_t(64)<<20,b,e)!=FrameStatus::Ready||!b)return -1;
+ PointsFrame pf;if(!DecodePoints(*b,std::size_t(64)<<20,pf,e))return -1;const PointAttribute *m=nullptr,*n=nullptr;
+ for(const auto& a:pf.attributes){if(a.name=="mass")m=&a;if(a.name=="multiplicity")n=&a;}
+ double t=0;if(!m||!n)return pf.Count()==0?0:-1;for(std::size_t i=0;i<pf.Count();++i)t+=F32(m->values[i])*F32(n->values[i]);return t;}
+void RevCgClosure(bool implicit,bool fresh,std::uint64_t frames,double fps){
+ const V params=Changed(Changed(Changed(Changed(Params(),"frames",V::Unsigned(frames)),"frame_rate",V::Float(fps)),"radius",V::Float(2e-5)),"ambient_temperature",V::Float(600));
+ std::string error;SolverDescription d;auto ref=New(params,d,error);PortDeclaration port;for(const auto& q:d.ports)if(q.offers&&q.name=="continuum_sources")port=q;
+ auto g=MakeParcelGroup(params,port,32,implicit,fresh,true,error);
+ bool ok=bool(g.group);int steps=0;while(ok&&!g.group->Finished()&&steps<40){ok=g.group->StepMacro(error);++steps;}
+ auto snap=ok?g.group->Snapshot("parcels"):nullptr;
+ const double m0=snap?PointsMass(*snap,0):-1,m1=snap?PointsMass(*snap,static_cast<std::int64_t>(frames-1)):-1;
+ const double lost=m0-m1,got=g.consumer?g.consumer->MassDose():0;
+ std::cout<<"revcg closure implicit="<<implicit<<" fresh="<<fresh<<" frames="<<frames<<" fps="<<fps<<" steps="<<steps<<" lost="<<lost<<" delivered="<<got<<" rel="<<(got-lost)/lost<<'\n';
+ Check(ok&&m0>0&&lost>0&&std::fabs(got-lost)<=1e-6*lost,"revcg whole-run parcel->group mass closure: "+error);
+}
 bool Finish(ISimulationSolver& s,Sink& sink,std::string& error) {
  AdvanceResult result;
  while(!s.Position().finished) if(!s.Advance({},sink,nullptr,nullptr,result,error))return false;
@@ -424,6 +444,7 @@ int main(){
  }
  Check(betweenOK && std::fabs(betweenMass-pulseInitialMass)<=1e-6*pulseInitialMass,"R2 restored cache includes pre-output macro dose exactly once");
  RealParcelFinalInterval();
+ for(bool im:{false,true})for(bool fr:{false,true}){RevCgClosure(im,fr,3,24);RevCgClosure(im,fr,4,30);}
  for(double fps:{32.,30.})for(bool implicit:{false,true})for(bool fresh:{false,true})RealParcelGroupPulse(fps,implicit,fresh);
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
 }
