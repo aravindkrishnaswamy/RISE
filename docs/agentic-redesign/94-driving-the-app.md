@@ -423,6 +423,13 @@ step.
 An Add Environment step's undo still removes the painter it inserted through the anchored chunk record, a full
 re-derive, as every chunk insert's undo does.
 
+**Suites (fix round, final tree).** `EntityTemplatesTest` 686, `AgentLiveCommitTest` 897, `SceneEditTransactionTest`
+275, `AgentChunkCrudTest` 4,554, `AgentRevertRevisionTest` 187, `DeleteDuplicateGraphNodeTest` 181,
+`RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `AgentHarnessEndpointTest` 702, `AgentStagedBuildTest` 744,
+`EnvironmentEditTest` 80, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, `GeometryPanelJumpTest` 262,
+`CstSliceThreeExpansionTest` 277, `SourceTraceTest` 71, all passing; no warnings in `make all` or any test build. No
+Swift or Objective-C changed.
+
 `AgentChunkCrudTest` BR14's environment case assumed an environment edit is outside the history; it now checks the
 first Undo takes the environment edit back, the second the batch, and both Redos put them back (the film case still
 checks a non-history edit survives a batch's undo and redo).
