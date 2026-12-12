@@ -112,6 +112,9 @@ namespace RISE
 		unsigned int m_volWidth;
 		unsigned int m_volHeight;
 		unsigned int m_volDepth;
+		// Fire placeholders retain their identity for late binding. Until a
+		// source arrives even the shared DDA and PDF paths must see vacuum.
+		bool m_bound = true;
 
 		/// Compute ray-AABB intersection (entry/exit distances).
 		/// Returns false if the ray misses the box entirely.
@@ -553,7 +556,6 @@ namespace RISE
 		bool m_forTestBlockFireDerivedRebuild;
 		bool m_valid;
 		bool m_sequenceBacked;
-		bool m_bound = true;
 		bool m_dynamicScalarSources = false;
 		const IScalarPainter* m_scalarSources[6]{};
 		std::vector<std::pair<const IScalarPainter*,std::uint64_t>> m_gridSourceGenerations;

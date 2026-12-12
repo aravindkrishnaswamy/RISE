@@ -265,16 +265,33 @@ int main() {
   struct RebuildableFire:MultichannelHeterogeneousMedium {
    using MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium;
    using MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender;
+			mutable unsigned lookups = 0;
+			MediumCoefficients GetCoefficients(const Point3& pt) const override
+			{
+				++lookups;
+				return MultichannelHeterogeneousMedium::GetCoefficients(pt);
+			}
   };
   auto* fire=new RebuildableFire(*carbon,*temperature,2,2,2,Point3(0,0,0),Point3(1e-6,1e-6,1e-6),
    1,0.3,1800,0.2,0.2,5,1,0.2,0.2,*phase);
   carbon->release();phase->release();
   check(fire->IsValid() && !fire->IsBound() && !fire->IsFireMedium() && fire->LookupCarbon(Point3(0,0,0))==0,"unbound grid-driven fire defers temperature bake and is transparent");
+		const Ray probe(Point3(-1e-6, 5e-7, 5e-7), Vector3(1, 0, 0));
+		const auto checkVacuum = [&] {
+			fire->lookups = 0;
+			check(fire->ClipDistanceToBounds(probe, 1) == 1, "unbound fire does not clip shadow segments");
+			check(fire->EvalTransmittance(probe, 1)[0] == 1 && fire->EvalTransmittanceNM(probe, 1, 550) == 1 &&
+				fire->EvalDistancePdf(probe, 1, false, 1) == 1 && fire->EvalDistancePdfNM(probe, 1, false, 1, 550) == 1 &&
+				fire->lookups == 0, "vacuum transmittance and survival skip the lattice");
+		};
+		checkVacuum();
   std::unique_ptr<Simulation::GridCacheSource> source;
   check(Simulation::GridCacheSource::Open(partialRoot,fireOptions,source,error) && temperature->RebindSource(source,error),"fire temperature grid binds");
   const bool staleFire=!fire->FireDerivedStructuresCurrent();const bool rebuiltFire=fire->RebuildFireDerivedStructuresForRender();
   check(staleFire && rebuiltFire && fire->IsBound() && fire->IsFireMedium() && fire->LookupTemperature(Point3(5e-7,5e-7,5e-7))>699,"grid-driven fire rebakes on source generation");
 
+		check(fire->EvalTransmittance(probe, 1)[0] < 1 && fire->lookups > 0,
+			"bound fire resumes lattice transport");
   std::unique_ptr<Simulation::GridCacheSource> rebound;
   check(Simulation::GridCacheSource::Open(partialRoot,fireOptions,rebound,error) && temperature->RebindSource(rebound,error),"fire transactional rebake source changes");
   const auto previousEmission=fire->ForTest_FireEmissionGeneration();std::function<void()> restoreFire;
@@ -284,6 +301,7 @@ int main() {
   const auto majorant=fire->ForTest_FireMajorantGeneration();
   std::unique_ptr<Simulation::GridCacheSource> old;
   check(temperature->UnbindSource(old,error) && fire->RebuildFireDerivedStructuresForRender() && !fire->IsFireMedium() && fire->LookupCarbon(Point3(0,0,0))==0 && fire->ForTest_FireMajorantGeneration()>majorant,"grid-driven fire unbind clears old volume and advances derived generation");
+		checkVacuum();
   temperature->release(); // the medium owns the retained scalar input
   check(fire->RebuildFireDerivedStructuresForRender(),"grid-driven fire retains scalar painter lifetime");
   fire->release();

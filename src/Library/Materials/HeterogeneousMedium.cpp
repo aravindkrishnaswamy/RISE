@@ -1218,7 +1218,7 @@ Scalar HeterogeneousMedium::SampleDistance(
 	bool& scattered
 	) const
 {
-	if( m_sigma_t_majorant <= 0.0 )
+	if( !m_bound || m_sigma_t_majorant <= 0.0 )
 	{
 		scattered = false;
 		return maxDist;
@@ -1325,7 +1325,7 @@ Scalar HeterogeneousMedium::SampleDistanceNM(
 {
 	const Scalar sigma_t_majorant_nm = SpectralTrackingMajorant( nm );
 
-	if( sigma_t_majorant_nm <= 0.0 )
+	if( !m_bound || sigma_t_majorant_nm <= 0.0 )
 	{
 		scattered = false;
 		return maxDist;
@@ -1660,6 +1660,7 @@ Scalar HeterogeneousMedium::ClipDistanceToBounds(
 	const Scalar dist
 	) const
 {
+	if( !m_bound ) return dist;
 	Scalar tEntry, tExit;
 	if( !IntersectBBox( ray, tEntry, tExit ) )
 	{
@@ -2032,6 +2033,7 @@ Scalar HeterogeneousMedium::EvalDistancePdf(
 	const Scalar maxDist
 	) const
 {
+	if( !m_bound ) return scattered ? 0.0 : 1.0;
 	// Deterministic technique density for MIS weights.
 	//
 	// The true marginal PDF of delta tracking is:
@@ -2073,6 +2075,7 @@ Scalar HeterogeneousMedium::EvalLogDistancePdfNM(
 	const Scalar nm
 	) const
 {
+	if( !m_bound ) return scattered ? -RISE_INFINITY : 0.0;
 	const Scalar targetDist = scattered ? t : maxDist;
 	const Scalar tau = EvalDeterministicOpticalDepthNM( ray, targetDist, nm );
 	if( !scattered ) return -tau;
@@ -2090,6 +2093,7 @@ Scalar HeterogeneousMedium::EvalDistancePdfNM(
 	const Scalar nm
 	) const
 {
+	if( !m_bound ) return scattered ? 0.0 : 1.0;
 	// Deterministic technique density — see EvalDistancePdf comment.
 	const Scalar targetDist = scattered ? t : maxDist;
 	const Scalar tau = EvalDeterministicOpticalDepthNM( ray, targetDist, nm );
@@ -2122,6 +2126,7 @@ Scalar HeterogeneousMedium::EvalEquiangularStrategyWeight(
 	const Scalar tEnd
 	) const
 {
+	if( !m_bound ) return IMedium::EvalEquiangularStrategyWeight( ray, tStart, tEnd );
 	if( m_sigma_t_majorant <= 0.0 || tEnd <= tStart ) {
 		return 0.0;
 	}
@@ -4291,6 +4296,7 @@ MediumCoefficients MultichannelHeterogeneousMedium::GetCoefficients(
 	const Point3& pt
 	) const
 {
+	if( !m_bound ) return { RISEPel(0.0), RISEPel(0.0), RISEPel(0.0) };
 	const Scalar carbon = LookupCarbon( pt );
 	const Scalar phi = HotOpticsFraction( pt );
 	const Scalar hotAbsorption633 = carbon * phi * m_hotAbsorptionMass633;
@@ -4333,7 +4339,7 @@ MediumCoefficientsNM MultichannelHeterogeneousMedium::GetCoefficientsNM(
 	c.sigma_t = 0.0;
 	c.sigma_s = 0.0;
 	c.emission = 0.0;
-	if( !m_valid ) return c;
+	if( !m_bound || !m_valid ) return c;
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return c;
 
@@ -4363,6 +4369,7 @@ RISEPel MultichannelHeterogeneousMedium::EvalTransmittance(
 	const Scalar dist
 	) const
 {
+	if( !m_bound ) return RISEPel( 1.0 );
 	if( !g_ratioTrackingTestState.active && m_flatCurrent ) {
 		return EvalDeterministicTransmittancePel( ray, dist );
 	}
@@ -4375,6 +4382,7 @@ Scalar MultichannelHeterogeneousMedium::EvalTransmittanceNM(
 	const Scalar nm
 	) const
 {
+	if( !m_bound ) return 1.0;
 	if( !g_ratioTrackingTestState.active ) {
 		Scalar tau = 0.0;
 		if( EvalDeterministicOpticalDepthNMFast( ray, dist, nm, tau ) ) {
@@ -4389,7 +4397,7 @@ const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosure(
 	const Scalar nm
 	) const
 {
-	if( !m_valid ) return 0;
+	if( !m_bound || !m_valid ) return 0;
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return 0;
 
@@ -4420,7 +4428,7 @@ const IPhaseFunction* MultichannelHeterogeneousMedium::MakePhaseClosurePel(
 	const Point3& pt
 	) const
 {
-	if( !m_valid ) return 0;
+	if( !m_bound || !m_valid ) return 0;
 
 	const Scalar carbon = LookupCarbon( pt );
 	const Scalar phi = HotOpticsFraction( pt );
@@ -4449,7 +4457,7 @@ Scalar MultichannelHeterogeneousMedium::GetThermalEmissionNM(
 	const Scalar nm
 	) const
 {
-	if( !m_valid ) return 0.0;
+	if( !m_bound || !m_valid ) return 0.0;
 	Scalar carbon, temperature, condensed;
 	FetchCarbonTemperatureCondensed( pt, carbon, temperature, condensed );
 	return ThermalEmissionFromState( carbon, temperature, condensed, nm );
@@ -4464,7 +4472,7 @@ Scalar MultichannelHeterogeneousMedium::ThermalEmissionFromState(
 {
 	// Same arithmetic as GetCoefficientsNM for the absorption part, from an
 	// already fetched (carbon, temperature, condensed) state.
-	if( !m_valid ) return 0.0;
+	if( !m_bound || !m_valid ) return 0.0;
 	if( carbon == 0.0 && condensed == 0.0 ) return 0.0;	// sigma_t == 0 exactly
 	const NMOptics optics = OpticsAtNM( nm );
 	if( !optics.supported ) return 0.0;
@@ -4493,7 +4501,7 @@ RISEPel MultichannelHeterogeneousMedium::GetThermalEmissionPel(
 	const Point3& pt
 	) const
 {
-	if( !m_valid ) return RISEPel( 0.0 );
+	if( !m_bound || !m_valid ) return RISEPel( 0.0 );
 	RISEPel emission( 0.0 );
 	for( unsigned int channel = 0; channel < 3u; ++channel ) {
 		emission[channel] = GaussLegendre21::IntegrateVisibleBand(
@@ -4512,7 +4520,7 @@ Scalar MultichannelHeterogeneousMedium::GetChemEmissionNM(
 	const Scalar nm
 	) const
 {
-	if( !m_valid || !m_pChemAccessor[0] ) return 0.0;
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] ) return 0.0;
 	Scalar sourceSI = 0.0;
 	Scalar bands[3];
 	if( FetchFlatChem( pt, bands ) ) {
@@ -4536,7 +4544,7 @@ Scalar MultichannelHeterogeneousMedium::EstimateChemEmissionSegmentNM(
 	ISampler& sampler
 	) const
 {
-	if( !m_valid || !m_pChemAccessor[0] ||
+	if( !m_bound || !m_valid || !m_pChemAccessor[0] ||
 		!RISE::IsFiniteDouble(segmentStart) ||
 		!RISE::IsFiniteDouble(segmentEnd) || segmentEnd <= segmentStart ) {
 		return 0.0;
