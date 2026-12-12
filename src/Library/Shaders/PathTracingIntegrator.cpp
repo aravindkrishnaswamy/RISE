@@ -856,7 +856,11 @@ namespace
 		if( !ri.pObject || !ri.pMaterial || !ri.pMaterial->GetEmitter() ) {
 			return false;
 		}
-		return !pLS || !pLS->IsLuminaryInLightTable( ri.pObject );
+		// Membership alone does not imply that SMS can draw this point.
+		// Apply this before suppression, including stochastic SMS paths
+		// that have no replay record and the HWSS-to-NM handoff.
+		return !pLS || !pLS->IsLuminaryInLightTable( ri.pObject ) ||
+			!LightSampler::AreaLightSupportsPoint( *ri.pObject, ri.geometric.ptIntersection, ri.geometric.ray.Dir() );
 	}
 
 	//! DL-295 (docs/DEBT_LEDGER.md section 9):
@@ -3565,7 +3569,7 @@ PathTracingIntegrator::IntegrateFromHitTemplated(
 						}
 						coverage = pSolver->ClassifyEmitterHitCoverage( *smsChain,
 							ri.geometric.ptIntersection, ri.geometric.vGeomNormal,
-							scene, caster, smsNM );
+							scene, caster, smsNM, *ri.pObject );
 					}
 					if( coverage == eSMSChainNotCovered ) {
 						smsSuppressThisHit = false;
@@ -8848,7 +8852,7 @@ void PathTracingIntegrator::IntegrateFromHitHWSS(
                         if(swl.terminated[w] || throughputComp[w]==0) continue;
                         const SMSChainCoverage coverage=geometry && geometry->CanBeAreaLight()
                             ? pSolver->ClassifyEmitterHitCoverage(*smsChainHWSS,
-                                ri.geometric.ptIntersection,ri.geometric.vGeomNormal,scene,caster,swl.lambda[w])
+                                ri.geometric.ptIntersection,ri.geometric.vGeomNormal,scene,caster,swl.lambda[w],*ri.pObject)
                             : eSMSChainNotCovered;
                         smsLaneKeep[w]=coverage==eSMSChainNotCovered;
                     }

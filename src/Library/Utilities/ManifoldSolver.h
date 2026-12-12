@@ -1009,7 +1009,7 @@ namespace RISE
 				const Vector3& yNormal,
 				const IScene& scene,
 				const IRayCaster& caster,
-				const Scalar nm
+				const Scalar nm, const IObject& luminary
 				) const;
 
 			/// Reverses a photon's specular chain (light->receiver) into an SMS seed
