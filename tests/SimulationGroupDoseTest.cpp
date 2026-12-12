@@ -1,5 +1,7 @@
 #include "../src/Library/Simulation/SimulationGroup.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
+#include "../src/Library/Simulation/SimulationField.h"
+#include "../src/Library/Simulation/Parcels/ParcelPorts.h"
 #include "../src/Library/Simulation/SimulationPortAdapters.h"
 #include <algorithm>
 #include <cmath>
@@ -143,6 +145,144 @@ void Pulse(double fps,double amplitude,bool implicit,bool fresh) {
    for(int i=0;i<3;++i){ok=p.group->StepMacro(e)&&v1.group->StepMacro(e)&&v1s.group->StepMacro(e);Check(ok&&p.sink->Dose()==v1.sink->Dose()&&p.sink->Dose()==v1s.sink->Dose(),"revcg v1 restore continues bit-identically",e);}}
  }
 }
+struct SurfaceToken final : SolverStateToken {
+	std::array<double,10> dose{};
+	double time = 0;
+	std::int64_t next = 0;
+};
+
+class SurfaceSolver final : public ISimulationSolver {
+public:
+	explicit SurfaceSolver(bool producer) : producer_(producer) {}
+	bool Configure(const V&, const ISceneInputs&, SolverDescription& d, std::string&) override
+	{
+		d = {};
+		d.solverId = producer_ ? "test.surface.source" : "test.surface.consumer";
+		d.version = "1";
+		d.effectiveParameters = V::MapValue({});
+		d.cache.count = 10;
+		d.cache.interval = 1.0 / 32;
+		d.cache.outputs = {{"state","field.v1",{{"mass_rate","kg/s","binary32"}}}};
+		auto p = Parcels::SurfaceDepositionPort(producer_);
+		p.doseTransfers = {{"mass_rate","momentum_rate",0,2,-8}};
+		d.ports = {p};
+		d.capabilities.externalMacroStep = d.capabilities.rollback = d.capabilities.resumable = true;
+		d.capabilities.deterministic = d.capabilities.threadCountInvariant = true;
+		return true;
+	}
+	bool Start(std::string&) override { state_ = {}; return true; }
+	bool Advance(const AdvanceRequest& request, IFrameSink&, IPortExchange* ports,
+		IProgress*, AdvanceResult& result, std::string& error) override
+	{
+		const double dt = request.macroEnd - state_.time;
+		FieldFrame field;
+		if (producer_) {
+			const double rate = dt > 0 && state_.time == 0 ? 1 : 0;
+			field.domain.assign(64, switchDomain && state_.time > 0 ? 'b' : 'a');
+			field.count = 2;
+			field.channels = {
+				{"enthalpy_rate","W",1,{F32(-2*rate),F32(4*rate)}},
+				{"mass_rate","kg/s",1,{F32(rate/4),F32(rate*1.5)}},
+				{"momentum_rate","N",3,{F32(2*rate),F32(3*rate),0,F32(-rate),F32(-3*rate),0}}};
+			auto bytes = std::make_shared<Bytes>();
+			if (!EncodeField(field,Budget,*bytes,error) ||
+				!ports->Offer("surface_deposition",request.macroEnd,bytes,error)) return false;
+		} else if (dt > 0) {
+			std::shared_ptr<const Bytes> bytes;
+			if (ports->Accept("surface_deposition",state_.time,bytes,error) != PortStatus::Ready ||
+				!bytes || !DecodeField(*bytes,Budget,field,error) || field.count != 2 ||
+				field.domain != std::string(64,'a')) return false;
+			std::size_t at = 0;
+			for (const auto& ch : field.channels) for (auto w : ch.values) {
+				if (at >= state_.dose.size() || w == 0x80000000u) return false;
+				state_.dose[at++] += dt * Number(w);
+			}
+			if (at != state_.dose.size()) return false;
+		}
+		state_.time = request.macroEnd;
+		++state_.next;
+		result.position = Position();
+		return true;
+	}
+	bool Checkpoint(Bytes& bytes, std::string& error) override
+	{
+		V::Values v = {V::Float(state_.time),V::Signed(state_.next)};
+		for (double x : state_.dose) v.push_back(V::Float(x));
+		return RISECBOR64::Encode(V::ArrayValue(v),bytes,&error);
+	}
+	bool Restore(const Bytes& bytes, std::string& error) override
+	{
+		V v;
+		if (!RISECBOR64::DecodeCanonical(bytes,v,&error) || v.GetType()!=V::Array || v.GetArray().size()!=12) return false;
+		state_.time = v.GetArray()[0].GetFloat();
+		state_.next = static_cast<std::int64_t>(v.GetArray()[1].GetIntegerArgument());
+		for (std::size_t i=0; i<state_.dose.size(); ++i) state_.dose[i] = v.GetArray()[2+i].GetFloat();
+		return true;
+	}
+	SolverPosition Position() const override { return {state_.time,state_.next,state_.next >= 10}; }
+	void RequestStop() override {}
+	bool SaveState(std::shared_ptr<const SolverStateToken>& token, std::string&) override
+	{ token = std::make_shared<SurfaceToken>(state_); return true; }
+	bool RestoreState(const SolverStateToken& token, std::string&) override
+	{ state_ = dynamic_cast<const SurfaceToken&>(token); return true; }
+	const std::array<double,10>& Dose() const { return state_.dose; }
+	bool switchDomain = false;
+private:
+	bool producer_;
+	SurfaceToken state_;
+};
+
+void SurfaceDeposition(bool implicit)
+{
+	std::string e;
+	GroupPolicy policy;
+	policy.order = ExchangeOrder::Jacobi;
+	policy.subIterations = implicit ? 12 : 1;
+	policy.convergenceTolerance = 1e-8;
+	policy.absoluteTolerance = 1e-30;
+	policy.relaxation = 0.5;
+	policy.aitken = true;
+	SimulationGroup group, resumed, streamed;
+	SurfaceSolver *source = nullptr, *sink = nullptr, *restored = nullptr, *fromStream = nullptr;
+	auto configure = [&](SimulationGroup& g, SurfaceSolver*& consumer) {
+		auto a = std::make_unique<SurfaceSolver>(true);
+		auto b = std::make_unique<SurfaceSolver>(false);
+		if (&g == &group) source = a.get();
+		consumer = b.get();
+		return g.AddMember("source",std::move(a),V::MapValue({}),e)
+			&& g.AddMember("sink",std::move(b),V::MapValue({}),e)
+			&& g.Connect({"source","surface_deposition","sink","surface_deposition"},e)
+			&& g.Configure(policy,EmptySceneInputs(),e);
+	};
+	bool ok = configure(group,sink) && group.Start(e) && group.StepMacro(e);
+	Check(ok, implicit ? "implicit field.v1 surface dose" : "staggered field.v1 surface dose",e);
+	if (!ok) return;
+	Bytes state;
+	MemoryCheckpointSink stream;
+	ok = group.Checkpoint(state,e) && group.CheckpointTo(stream,e);
+	if (!implicit) {
+		Check(ok && Format(state) == "rise.simulation.group.state.v2", "field pulse banks binary64 carry");
+		source->switchDomain = true;
+		Bytes rollback;
+		Check(!group.StepMacro(e) && group.Checkpoint(rollback,e) && rollback==state,
+			"surface domain digest cannot change under a live dose");
+		source->switchDomain = false;
+	}
+	MemoryCheckpointSource reader(stream.bytes);
+	ok = ok && configure(resumed,restored) && resumed.Restore(state,e)
+		&& configure(streamed,fromStream) && streamed.RestoreFrom(reader,e);
+	for (int i=0; ok && i<4; ++i)
+		ok = group.StepMacro(e) && resumed.StepMacro(e) && streamed.StepMacro(e)
+			&& sink->Dose()==restored->Dose() && sink->Dose()==fromStream->Dose();
+	Check(ok, "surface state and stream carry replay is bit-identical",e);
+	const double gravity = implicit ? 0 : -8.0 / 32;
+	std::array<double,10> expected{{-2,4,.25,1.5,2,3,.25*gravity,-1,-3,1.5*gravity}};
+	for (auto& x : expected) x /= 32;
+	Check(ok && sink->Dose()==expected, "both elements close signed energy, mass and three momentum components including gravity");
+	Check(ok && group.Checkpoint(state,e) && Format(state)=="rise.simulation.group.state.v1",
+		"empty surface carry returns to v1");
+}
+
 void CanonicalBricks() {
  GridChannel a;a.name="a";a.units="1";a.origin={{-2,0,0}};a.dimensions={{10,1,1}};a.background[0]=0x3dcccccd;
  GridBlock block;block.origin=a.origin;block.dimensions=a.dimensions;block.constant=true;block.active={0};block.values={F32(77)};a.blocks={block};
@@ -367,6 +507,7 @@ int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
 	StrandedCarry();
  RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
+ SurfaceDeposition(false);SurfaceDeposition(true);
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);

@@ -207,9 +207,95 @@ bool RemapGridNumbers(const Bytes& oldBytes,const std::vector<double>& old,const
  }
  return at==old.size() || Fail(error,"long dose vector");
 }
-bool PruneDose(GridDose& dose,std::string& error)
+// A discrete field already has dense, canonical element order. Equal vector
+// lengths alone do not prove element identity: check both topology and count.
+bool AlignDosePair(const PortDeclaration& port, const std::shared_ptr<const Bytes>& a,
+	const std::shared_ptr<const Bytes>& b, std::shared_ptr<const Bytes>& left,
+	std::shared_ptr<const Bytes>& right, std::string& error)
+{
+	if (port.codec == "grid.v1") return CanonicalizeSparseGridPair(*a,*b,left,right,error);
+	std::string domainA,domainB;
+	std::uint32_t countA=0,countB=0;
+	if (!PeekFieldDomain(*a,domainA,countA,error) || !PeekFieldDomain(*b,domainB,countB,error)) return false;
+	if (domainA != domainB || countA != countB)
+		return Fail(error,"field dose element domain or count changed");
+	left = a;
+	right = b;
+	return true;
+}
+
+bool ValidateDoseSchema(const PortDeclaration& port, const Bytes& bytes, std::string& error)
+{
+	auto matches = [&](const auto& frame) {
+		if (frame.channels.size() != port.channels.size())
+			return Fail(error,"dose channel count differs from its declaration");
+		for (std::size_t i=0; i<frame.channels.size(); ++i) {
+			const auto& c = frame.channels[i];
+			const auto& declared = port.channels[i];
+			if (c.name != declared.name || c.units != declared.units || c.components != declared.components)
+				return Fail(error,"dose channel schema differs from its declaration");
+		}
+		return true;
+	};
+	if (port.codec == "field.v1") {
+		FieldFrame field;
+		return DecodeField(bytes,SimulationGridCodecBudget(),field,error) && matches(field);
+	}
+	GridFrame grid;
+	return DecodeGrid(bytes,SimulationGridCodecBudget(),grid,error) && matches(grid);
+}
+
+bool RemapDose(const PortDeclaration& port, const GridDose& carry, const Bytes& target,
+	std::vector<double>& values, std::string& error)
+{
+	if (port.codec == "grid.v1")
+		return RemapGridNumbers(*carry.layout,carry.values,target,values,error);
+	// AlignDosePair has already checked element identity and order.
+	if (carry.values.size() != values.size()) return Fail(error,"field dose vector length changed");
+	values = carry.values;
+	return true;
+}
+
+bool ApplyFieldDoseTransfers(const Bytes& bytes, const std::vector<DoseTransfer>& transfers,
+	const std::vector<double>& before, std::vector<double>& after, double dt, std::string& error)
+{
+	if (transfers.empty()) return true;
+	FieldFrame field;
+	if (!DecodeField(bytes,SimulationGridCodecBudget(),field,error)) return false;
+	struct Span { std::size_t begin, stride; };
+	std::map<std::string,Span> layout;
+	std::size_t offset = 0;
+	for (const auto& c : field.channels) {
+		layout.emplace(c.name,Span{offset,c.components});
+		offset += c.values.size();
+	}
+	if (offset != after.size() || before.size() != after.size())
+		return Fail(error,"field dose transfer vector mismatch");
+	const auto untransferred = after;
+	for (const auto& t : transfers) {
+		const auto& src = layout.at(t.sourceChannel);
+		const auto& dst = layout.at(t.targetChannel);
+		for (std::size_t i=0; i<field.count; ++i) {
+			const auto q = src.begin + src.stride*i + t.sourceComponent;
+			after[dst.begin + dst.stride*i + t.targetComponent] +=
+				0.5*(before[q]+untransferred[q])*t.ratePerSecond*dt;
+		}
+	}
+	for (auto& x : after) {
+		if (!std::isfinite(x)) return Fail(error,"field dose transfer overflow");
+		if (std::fabs(x)<=1e-30) x=0;
+	}
+	return true;
+}
+
+bool PruneDose(const PortDeclaration& port,GridDose& dose,std::string& error)
 {
  if(!dose.layout)return true;
+ if(port.codec=="field.v1") {
+  if(std::none_of(dose.values.begin(),dose.values.end(),[](double x){return x!=0;})){dose={};return true;}
+  const std::vector<double> zero(dose.values.size(),0);
+  return ReplaceVector(port.codec,*dose.layout,zero,dose.layout,error);
+ }
  GridFrame grid;if(!DecodeGrid(*dose.layout,SimulationGridCodecBudget(),grid,error))return false;
  std::vector<double> compact;std::size_t at=0;bool any=false;
  for(auto& c:grid.channels) {
@@ -745,7 +831,7 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
   if(!l->hasConservedDose && !l->accept.doseTransfers.empty())return Fail(error,"dose transfers require conserved channels");
   if(l->hasConservedDose) {
    if(!std::is_sorted(l->accept.channels.begin(),l->accept.channels.end(),[](const PortChannel& a,const PortChannel& b){return a.name<b.name;}))return Fail(error,"dose channel declarations must be sorted");
-   if(l->accept.codec!="grid.v1")return Fail(error,"integral-dose group coupling currently requires grid.v1");
+   if(l->accept.codec!="grid.v1" && l->accept.codec!="field.v1")return Fail(error,"integral-dose group coupling requires grid.v1 or field.v1");
    l->identity=Hash(V::ArrayValue({V::String(l->identity),V::String("integral-dose.v1"),V::ArrayValue(doseMask)}));
    if(!l->accept.doseTransfers.empty()) {
     V::Values transferIdentity;std::map<std::string,std::set<std::string>> edges;
@@ -1163,14 +1249,12 @@ bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>&
  if(!raw || !l.hasConservedDose || dt<=0)return true;
  std::shared_ptr<const Bytes> layout=raw,oldLayout;
  // Canonicalization is unconditional, including uniform inactive bricks.
- if(!CanonicalizeSparseGridPair(*raw,l.carryDose.layout?*l.carryDose.layout:*raw,layout,oldLayout,error))return false;
+ if(!AlignDosePair(l.accept,raw,l.carryDose.layout?l.carryDose.layout:raw,layout,oldLayout,error))return false;
  std::vector<double> numbers,carry;std::vector<int> groups;
- GridFrame schema;if(!DecodeGrid(*layout,SimulationGridCodecBudget(),schema,error))return false;
- if(schema.channels.size()!=l.accept.channels.size())return Fail(error,"dose payload channel count differs from its declaration");
- for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l.accept.channels[c].name||schema.channels[c].units!=l.accept.channels[c].units||schema.channels[c].components!=l.accept.channels[c].components)return Fail(error,"dose payload channel differs from its declaration");
- if(!PayloadVector("grid.v1",*layout,{},numbers,groups,error))return false;
+ if(!ValidateDoseSchema(l.accept,*layout,error) ||
+    !PayloadVector(l.accept.codec,*layout,{},numbers,groups,error))return false;
  carry.assign(numbers.size(),0);
- if(l.carryDose.layout && !RemapGridNumbers(*l.carryDose.layout,l.carryDose.values,*layout,carry,error))return false;
+ if(l.carryDose.layout && !RemapDose(l.accept,l.carryDose,*layout,carry,error))return false;
  const bool multiPass=policy_.subIterations>1 && policy_.ownedExchanges.empty();
  // A completed producer has no next iterate to replace a warm-start rate.
  const bool finishedAtStart=!members_[l.from]->cached && members_[l.from]->solver->Position().finished && members_[l.from]->solver->Position().time<=stepStart_;
@@ -1186,7 +1270,7 @@ bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>&
   if(!std::isfinite(f))return Fail(error,"integral dose overflow");
   numbers[q]=f;
  }
- return ReplaceVector("grid.v1",*layout,numbers,value,error);
+ return ReplaceVector(l.accept.codec,*layout,numbers,value,error);
 }
 
 bool SimulationGroup::CommitCarryDose(std::string& error)
@@ -1200,23 +1284,22 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
   std::shared_ptr<const Bytes> raw;const bool ok=ServeRawAdapted(*l,raw,error,true);
   if(!ok)return false;
   if(!raw){next.push_back(l->carryDose);continue;}
-  GridFrame schema;if(!DecodeGrid(*raw,SimulationGridCodecBudget(),schema,error))return false;
-  if(schema.channels.size()!=l->accept.channels.size())return Fail(error,"dose offer channel count mismatch");
-  for(std::size_t c=0;c<schema.channels.size();++c)if(schema.channels[c].name!=l->accept.channels[c].name||schema.channels[c].units!=l->accept.channels[c].units||schema.channels[c].components!=l->accept.channels[c].components)return Fail(error,"dose offer channel schema mismatch");
+  if(!ValidateDoseSchema(l->accept,*raw,error))return false;
   const bool stale=!members_[l->from]->cached && l->rawOfferTime<=stepStart_;
   const double sourceDt=OfferedDoseDuration(members_[l->from]->cached,l->rawOfferTime,stepStart_,stepEnd_);
-  if(!TransferSupport(raw,l->accept.doseTransfers,raw,error))return false;
+  if(l->accept.codec=="grid.v1" && !TransferSupport(raw,l->accept.doseTransfers,raw,error))return false;
   std::shared_ptr<const Bytes> fresh,served;
-  if(!CanonicalizeSparseGridPair(*raw,l->served?*l->served:*raw,fresh,served,error))return false;
+  if(!AlignDosePair(l->accept,raw,l->served?l->served:raw,fresh,served,error))return false;
   if(l->carryDose.layout) {
    std::shared_ptr<const Bytes> ignored,expanded;
-   if(!CanonicalizeSparseGridPair(*fresh,*l->carryDose.layout,expanded,ignored,error) ||
-      !CanonicalizeSparseGridPair(*expanded,*served,fresh,served,error))return false;
+   if(!AlignDosePair(l->accept,fresh,l->carryDose.layout,expanded,ignored,error) ||
+      !AlignDosePair(l->accept,expanded,served,fresh,served,error))return false;
   }
   std::vector<double> a,b,d;std::vector<int> groups,ignored;
-  if(!PayloadVector("grid.v1",*fresh,{},a,groups,error)||!PayloadVector("grid.v1",*served,{},b,ignored,error))return false;
+  if(!PayloadVector(l->accept.codec,*fresh,{},a,groups,error)||!PayloadVector(l->accept.codec,*served,{},b,ignored,error))return false;
+  if(a.size()!=b.size() || groups!=ignored)return Fail(error,"delivered dose layout changed");
   d.assign(a.size(),0);
-  if(l->carryDose.layout&&!RemapGridNumbers(*l->carryDose.layout,l->carryDose.values,*fresh,d,error))return false;
+  if(l->carryDose.layout&&!RemapDose(l->accept,l->carryDose,*fresh,d,error))return false;
   const auto oldDose=d;
   for(std::size_t q=0;q<d.size();++q) {
    if(!l->accept.channels[static_cast<std::size_t>(groups[q])].conserveIntegralDose){d[q]=0;continue;}
@@ -1225,8 +1308,9 @@ bool SimulationGroup::CommitCarryDose(std::string& error)
    if(!std::isfinite(d[q]))return Fail(error,"nonfinite integral dose ledger");
    if(std::fabs(d[q])<=1e-30)d[q]=0;
   }
-  if(!ApplyDoseTransfers(*fresh,l->accept.doseTransfers,oldDose,d,dt,error))return false;
-  GridDose carry{fresh,std::move(d)};if(!PruneDose(carry,error))return false;next.push_back(std::move(carry));
+  const auto apply=l->accept.codec=="grid.v1"?ApplyDoseTransfers:ApplyFieldDoseTransfers;
+  if(!apply(*fresh,l->accept.doseTransfers,oldDose,d,dt,error))return false;
+  GridDose carry{fresh,std::move(d)};if(!PruneDose(l->accept,carry,error))return false;next.push_back(std::move(carry));
  }
  for(std::size_t i=0;i<links_.size();++i)links_[i]->carryDose=std::move(next[i]);
  return true;
@@ -1423,7 +1507,8 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 			if (!ok) return false;
 			if (!fresh) continue;
    std::shared_ptr<const Bytes> canonicalServed=l->served;
-   if(l->accept.codec=="grid.v1" && !CanonicalizeSparseGridPair(*fresh,*l->served,fresh,canonicalServed,error))return false;
+   if((l->accept.codec=="grid.v1" || l->hasConservedDose) &&
+      !AlignDosePair(l->accept,fresh,l->served,fresh,canonicalServed,error))return false;
 			std::vector<double> vn, vs;
 			std::vector<int> groups, ignoredGroups;
 			if (!PayloadVector(l->accept.codec, *fresh, resolve, vn, groups, error) ||
@@ -1435,7 +1520,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 			const double rn = shape ? Norm(r) : INFINITY, nn = Norm(vn);
    double rel = rn/std::max(nn, 1e-300);
    bool channelConverged=true;
-   if(l->accept.codec=="grid.v1" && shape) {
+   if((l->accept.codec=="grid.v1" || l->hasConservedDose) && shape) {
     std::map<int,std::pair<double,double>> norms;
     for(std::size_t q=0;q<r.size();++q){norms[groups[q]].first+=r[q]*r[q];norms[groups[q]].second+=vn[q]*vn[q];}
     rel=0;
@@ -1446,7 +1531,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 			worst = std::max(worst, std::isfinite(rel) ? rel : 1e300);
 			diagnostic << " " << name << " " << rn << " (relative " << rel << ")";
 			const bool linkConverged = policy_.convergenceTolerance > 0 ?
-    (l->accept.codec=="grid.v1" ? channelConverged && shape : rn <= policy_.convergenceTolerance*nn + policy_.absoluteTolerance) : false;
+    ((l->accept.codec=="grid.v1" || l->hasConservedDose) ? channelConverged && shape : rn <= policy_.convergenceTolerance*nn + policy_.absoluteTolerance) : false;
 			converged = converged && linkConverged;
 			// The next iterate: under-relaxed, unless the source always advances first.
 			if (l->fresh || !shape) { l->relaxed.reset(); continue; }
@@ -1480,7 +1565,7 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
 					if (sgrp.second.second > 0 && std::isfinite(sgrp.second.first/sgrp.second.second))
 					{
 						const double f = -w[sgrp.first]*sgrp.second.first/sgrp.second.second;
-      w[sgrp.first] = p.link->accept.codec=="grid.v1" ? std::min(1.0,std::max(1e-4,f>0?f:policy_.relaxation)) :
+      w[sgrp.first] = (p.link->accept.codec=="grid.v1" || p.link->hasConservedDose) ? std::min(1.0,std::max(1e-4,f>0?f:policy_.relaxation)) :
        std::copysign(std::min(2.0, std::max(1e-4, std::fabs(f))), f);
 					}
 			last = p.r;
@@ -1490,8 +1575,8 @@ bool SimulationGroup::StepIntervalAttempt(double a, double b, int depth, const I
     std::shared_ptr<const Bytes> raw,aligned,ignored;const unsigned prior=iteration_;iteration_=1;
     const bool ok=ServeRawAdapted(*p.link,raw,error);iteration_=prior;
     std::vector<int> ignoredGroups;
-    if(!ok || !raw || !CanonicalizeSparseGridPair(*raw,*p.canonicalServed,aligned,ignored,error) ||
-       !PayloadVector("grid.v1",*aligned,{},rawVector,ignoredGroups,error))return false;
+    if(!ok || !raw || !AlignDosePair(p.link->accept,raw,p.canonicalServed,aligned,ignored,error) ||
+       !PayloadVector(p.link->accept.codec,*aligned,{},rawVector,ignoredGroups,error))return false;
     if(rawVector.size()!=p.served.size())return Fail(error,"raw dose relaxation layout mismatch");
    }
 			std::vector<double> next(p.served.size());
@@ -1627,11 +1712,9 @@ bool SimulationGroup::RestoreCarryDose(const V* value,std::string& error)
   if(index==links_.size() || !links_[index]->hasConservedDose || !seen.insert(index).second)return Fail(error,"unknown or duplicate dose connection");
   auto& d=pending[index];d.layout=std::make_shared<const Bytes>(a[1].GetBytes());
   std::vector<double> numeric;std::vector<int> groups;
-  GridFrame schema;if(!DecodeGrid(*d.layout,SimulationGridCodecBudget(),schema,error))return false;
-  const auto& channels=links_[index]->accept.channels;
-  if(schema.channels.size()!=channels.size())return Fail(error,"dose checkpoint channel count mismatch");
-  for(std::size_t c=0;c<channels.size();++c)if(schema.channels[c].name!=channels[c].name||schema.channels[c].units!=channels[c].units||schema.channels[c].components!=channels[c].components)return Fail(error,"dose checkpoint channel schema mismatch");
-  if(!PayloadVector("grid.v1",*d.layout,{},numeric,groups,error))return false;
+  const auto& port=links_[index]->accept;
+  if(!ValidateDoseSchema(port,*d.layout,error) ||
+     !PayloadVector(port.codec,*d.layout,{},numeric,groups,error))return false;
   const auto& bits=a[2].GetBytes();if(numeric.size()>SimulationGridCodecBudget()/8 || bits.size()!=numeric.size()*8)return Fail(error,"invalid dose vector size");
   d.values.resize(numeric.size());
   for(std::size_t i=0;i<d.values.size();++i) {
@@ -1641,8 +1724,8 @@ bool SimulationGroup::RestoreCarryDose(const V* value,std::string& error)
    if(!links_[index]->accept.channels[static_cast<std::size_t>(groups[i])].conserveIntegralDose && d.values[i]!=0)return Fail(error,"state channel carries an integral dose");
   }
   std::shared_ptr<const Bytes> canonical,other;
-  if(!CanonicalizeSparseGridPair(*d.layout,*d.layout,canonical,other,error) || *canonical!=*d.layout)return Fail(error,"dose checkpoint layout is not canonical");
-  if(!PruneDose(d,error) || !d.layout)return Fail(error,"empty dose entry must use v1");
+  if(!AlignDosePair(port,d.layout,d.layout,canonical,other,error) || *canonical!=*d.layout)return Fail(error,"dose checkpoint layout is not canonical");
+  if(!PruneDose(port,d,error) || !d.layout)return Fail(error,"empty dose entry must use v1");
  }
  for(std::size_t i=0;i<links_.size();++i)links_[i]->carryDose=std::move(pending[i]);
  return true;
