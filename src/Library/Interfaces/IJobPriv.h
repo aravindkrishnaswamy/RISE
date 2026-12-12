@@ -528,7 +528,7 @@ namespace RISE
 		//! time maps.  Caller holds the scene stable (the editor's mutex).
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual bool DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-			bool availability ) = 0;
+			bool availability ) const = 0;
 
 		//! Simulation M4: every declared simulation with its expected cache
 		//! key against the scene, its state against its cache on disk

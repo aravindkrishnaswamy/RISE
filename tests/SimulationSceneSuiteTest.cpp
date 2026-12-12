@@ -317,6 +317,30 @@ void TestBakeEquivalence(const fs::path& root)
 			all[0].cacheKey == all[0].expectedKey, "describe: complete with the current key");
 		auto* mesh = Mesh(scene, "geo_flag");
 		Check(mesh && mesh->HasSource() && mesh->Source().VertexCount() == 81, "the consumer binds the producer's cache");
+		// The timeline a scene with no animation_options shows: the animation options a frame render reads
+		// (RasterizeAnimationUsingOptions, the harness render job) are that span and frame count, not the defaults.
+		std::vector<Simulation::TimelineRange> ranges;
+		scene.job->DescribeTimeVaryingAssets(ranges, false);
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		Check(ranges.size() == 1 && ranges[0].end > ranges[0].start && ts == ranges[0].start && te == ranges[0].end && nf == 6,
+			"no animation_options: the Job's animation options are the simulation's span and its 6 frames",
+			std::to_string(ts) + " " + std::to_string(te) + " " + std::to_string(nf));
+	}
+	// A scene that declares its animation keeps it.
+	{
+		const fs::path declared = dir/"flag_declared.RISEscene";
+		WriteText(declared, std::string(Header) + Camera() + Cloth("flag", "\tcache\t" + DefaultCache(scenePath, "flag").string() + "\n") +
+			Consumer("geo_flag", "flag.surface") + "animation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n");
+		Scene scene;
+		Check(Load(declared, scene), "a scene with animation_options and a simulation loads");
+		double ts = -1, te = -1;
+		unsigned int nf = 0;
+		bool df = false, inv = false;
+		scene.job->GetAnimationOptions(ts, te, nf, df, inv);
+		Check(ts == 0 && te == 10 && nf == 101, "a declared animation is unchanged by the simulation span", std::to_string(te) + " " + std::to_string(nf));
 	}
 	// Stale: another gravity; the old cache still loads and plays, marked.
 	const fs::path stalePath = dir/"flag_stale.RISEscene";

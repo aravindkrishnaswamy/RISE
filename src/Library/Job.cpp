@@ -11141,7 +11141,7 @@ bool Job::HasTimeVaryingAssets()
 
 // Simulation M3c: the timeline's view of the time-varying assets.
 bool Job::DescribeTimeVaryingAssets( std::vector<Simulation::TimelineRange>& ranges,
-	const bool availability )
+	const bool availability ) const
 {
 	LiveReadProbe::Note( this, "DescribeTimeVaryingAssets" );
 	ranges.clear();
@@ -21176,6 +21176,25 @@ bool Job::GetAnimationOptions(
 	num_frames    = animOptions.num_frames;
 	do_fields     = animOptions.do_fields;
 	invert_fields = animOptions.invert_fields;
+
+	// Simulation M3c: a scene that declares no animation but has simulation assets runs over the span of their
+	// frames (time maps only; no I/O).  This is THE timeline: the window's playhead, its Render Animation, a
+	// harness render job's frames and the `rise --render-job` worker all read it here, so frame i is the same
+	// moment everywhere -- start + i * (end - start) / (frames - 1).
+	std::vector<Simulation::TimelineRange> ranges;
+	DescribeTimeVaryingAssets( ranges, false );
+	if( ranges.empty() ) return true;
+	double start = ranges[0].start, end = ranges[0].end, interval = 0;
+	for( const Simulation::TimelineRange& r : ranges ) {
+		start = std::min( start, r.start );
+		end = std::max( end, r.end );
+		if( r.interval > 0 && ( interval == 0 || r.interval < interval ) ) interval = r.interval;
+	}
+	if( !std::isfinite( start ) || !std::isfinite( end ) || !( end > start ) || !( interval > 0 ) ) return true;
+	time_start = start;
+	time_end = end;
+	const double frames = std::floor( ( end - start ) / interval + 0.5 ) + 1.0;
+	num_frames = frames > 1.0 && frames < 1e7 ? static_cast<unsigned int>( frames ) : 2u;
 	return true;
 }
 

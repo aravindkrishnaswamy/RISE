@@ -7229,30 +7229,9 @@ bool SceneEditController::GetAnimationOptions( double& timeStart, double& timeEn
 bool SceneEditController::TimelineRangeLocked_( double& timeStart, double& timeEnd,
                                                 unsigned int& numFrames ) const
 {
+	// The Job's own answer: the declared animation, else the span of the simulation assets (Job::GetAnimationOptions).
 	bool doFields = false, invertFields = false;
-	if( !mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields ) ) return false;
-	// Simulation M3c: a scene that declares no animation but has simulation
-	// assets gets the span of their frames (time maps only; no I/O).
-	const IScene* scene = mJob.GetScene();
-	double s = 0, e = 0;
-	unsigned int n = 0;
-	if( !scene || !scene->GetAnimator() ||
-		scene->GetAnimator()->GetActiveAnimationOptions( s, e, n, doFields, invertFields ) ) return true;
-	std::vector<Simulation::TimelineRange> ranges;
-	mJob.DescribeTimeVaryingAssets( ranges, false );
-	if( ranges.empty() ) return true;
-	double start = ranges[0].start, end = ranges[0].end, interval = 0;
-	for( const Simulation::TimelineRange& r : ranges ) {
-		start = std::min( start, r.start );
-		end = std::max( end, r.end );
-		if( r.interval > 0 && ( interval == 0 || r.interval < interval ) ) interval = r.interval;
-	}
-	if( !std::isfinite( start ) || !std::isfinite( end ) || !( end > start ) || !( interval > 0 ) ) return true;
-	timeStart = start;
-	timeEnd = end;
-	const double frames = std::floor( ( end - start ) / interval + 0.5 ) + 1.0;
-	numFrames = frames > 1.0 && frames < 1e7 ? static_cast<unsigned int>( frames ) : 2u;
-	return true;
+	return mJob.GetAnimationOptions( timeStart, timeEnd, numFrames, doFields, invertFields );
 }
 
 bool SceneEditController::GetHasAnimation( bool& hasAnimation ) const
