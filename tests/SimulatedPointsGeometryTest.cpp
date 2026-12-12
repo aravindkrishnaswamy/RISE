@@ -548,7 +548,7 @@ namespace
 			SobolSamplerTestHooks::ValueSalt().store( SobolSequence::HashCombine( 4711u + g_render, 0x3b3u ) );
 			std::srand( 4711u + g_render++ );
 			if( direct ) {
-				job->GetRasterizer()->RasterizeScene( *job->GetScene(), nullptr, nullptr );
+				job->GetRasterizer()->RasterizeSceneAnimation( *job->GetScene(), t, t+1, 1, false, false, nullptr, nullptr, nullptr );
 				ok = !cap->pixels.empty();
 			} else {
 				ok = job->RasterizeAnimation( t, t + 1.0, 1, false, false ) && !cap->pixels.empty();
@@ -1368,6 +1368,89 @@ void TestV2EmberRender(const fs::path& scratch) {
 	"standard_object\n{\n name slab\n geometry slab\n material glass\n position 0 0 2.15\n}\n";
  const std::string sms = slab +
 	"pathtracing_pel_rasterizer\n{\n samples 512\n sms_enabled TRUE\n oidn_denoise FALSE\n pixel_filter box\n}\n";
+ // Valid, threshold-matched particle lights must agree with independent
+ // geometry in all three estimators, including a specular chain for SMS.
+ const auto compare = [&]( const char* mode, const std::string& extra ) {
+	double observed=0, expected=0;
+	g_render = 0;
+	const bool ok = Render( scratch, common+particles+extra, 0, observed );
+	g_render = 0;
+	const bool ref = Render( scratch, common+spheres+extra, 0, expected );
+	std::printf("  V2 %s points %.9g explicit ellipsoids %.9g\n", mode, observed, expected);
+	Check( ok && ref && expected>0 && std::abs(observed/expected-1)<.03,
+		std::string("V2 emitter parity within 3%: ") + mode );
+ };
+ compare( "SMS glass", sms );
+ compare( "MLT", "mlt_rasterizer\n{\n max_eye_depth 3\n max_light_depth 3\n"
+	" bootstrap_samples 524288\n chains 128\n mutations_per_pixel 1024\n oidn_denoise FALSE\n pixel_filter box\n}\n" );
+ compare( "VCM merging", "clippedplane_geometry\n{\n name roof\n pta -2 2 3\n ptb 2 2 3\n"
+	" ptc 2 -2 3\n ptd -2 -2 3\n}\nstandard_object\n{\n name roof\n geometry roof\n material receiver\n}\n"
+	"vcm_pel_rasterizer\n{\n max_eye_depth 4\n max_light_depth 4\n samples 512\n merge_radius .1\n"
+	" vc_enabled TRUE\n vm_enabled TRUE\n oidn_denoise FALSE\n pixel_filter box\n}\n" );
+
+ // Two intersecting hot particles. The reference uses ordinary objects,
+ // whose shadow tests hide the internal caps independently of the cloud BVH.
+ auto overlap = frame;
+ overlap.positions[0] = Bits(-.09);
+ overlap.positions[3] = Bits(.09);
+ const auto overlapPath = scratch / "overlap-render";
+ Check( WriteCache(overlapPath,fx,111,1,"preview",{{0,overlap}}), "overlap render cache" );
+ auto cloudBody = [&]( const fs::path& cache ) {
+	auto body = particles;
+	body.replace(body.find(root.string()),root.string().size(),cache.string());
+	return body;
+ };
+ auto explicitBody = [&]( double x0, double x1 ) {
+	auto body = spheres;
+	for( unsigned i=0; i<2; ++i ) {
+		const auto initial = Fmt("position %.17g ",1.5*Value(frame.positions[3*i]));
+		const auto moved = Fmt("position %.17g ",1.5*(i ? x1 : x0));
+		body.replace(body.find(initial),initial.size(),moved);
+	}
+	return body;
+ };
+ const std::string pt = "pathtracing_pel_rasterizer\n{\n samples 512\n oidn_denoise FALSE\n pixel_filter box\n}\n";
+ double exposed = 0, unionRef = 0;
+ g_render = 0;
+ const bool overlapOK = Render(scratch,common+cloudBody(overlapPath)+pt,0,exposed);
+ g_render = 0;
+ const bool unionOK = Render(scratch,common+explicitBody(Value(overlap.positions[0]),Value(overlap.positions[3]))+pt,0,unionRef);
+ std::printf("  V2 overlap points %.9g explicit ellipsoids %.9g\n",exposed,unionRef);
+ Check(overlapOK && unionOK && unionRef>0 && std::abs(exposed/unionRef-1)<.03,
+	"V2 overlapping emitters match independently occluded ellipsoids within 3%");
+
+ // One-second shutter centred on the middle frame. Move in opposite
+ // directions outside the camera footprint, keeping the emitters disjoint.
+ auto moving = frame;
+ moving.velocityUnits = "m/s";
+ moving.velocities = {Bits(-3),Bits(0),Bits(0),Bits(3),Bits(0),Bits(0),Bits(0),Bits(0),Bits(0)};
+ moving.positions[0] = Bits(-2);
+ moving.positions[3] = Bits(2);
+ auto timeline = fx;
+ timeline.start = -1.5;
+ timeline.dt = 2;
+ timeline.count = 3;
+ const auto motionPath = scratch / "motion-render";
+ Check( WriteCache(motionPath,timeline,112,3,"preview",{{0,moving},{1,moving},{2,moving}}), "moving light render cache" );
+ auto shutter = common;
+ shutter.replace(shutter.find("exposure 0"),10,"exposure 1");
+ auto body = cloudBody(motionPath);
+ body.replace(body.find("motion_blur FALSE"),17,"motion_blur TRUE");
+ double blurred=0, integrated=0, mid=0;
+ g_render = 0;
+ bool motionOK = Render(scratch,shutter+body+pt,.5,blurred);
+ constexpr int frames = 12;
+ for( int k=0; k<frames; ++k ) {
+	double m=0;
+	const double x = .5 + 3*(k+.5)/frames;
+	motionOK = Render(scratch,common+explicitBody(-x,x)+pt,0,m) && motionOK;
+	integrated += m/frames;
+ }
+ motionOK = Render(scratch,common+explicitBody(-2,2)+pt,0,mid) && motionOK;
+ std::printf("  V2 blurred points %.9g shutter integral %.9g static midpoint %.9g\n",blurred,integrated,mid);
+ Check(motionOK && integrated>0 && std::abs(blurred/integrated-1)<.03 && std::abs(mid/integrated-1)>.1,
+	"V2 moving emitters match explicit shutter quadrature within 3%, distinct from static midpoint");
+
  double smsActual=0, smsExpected=0;
  g_render=0;
  const bool smsRendered = directConstant(sms,smsActual);
