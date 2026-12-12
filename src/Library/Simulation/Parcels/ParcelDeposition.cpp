@@ -228,9 +228,10 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
  if(nextLedger.empty())nextLedger.resize(count);
  if(state.macroElapsed==0) {
   nextState.macroStartMass=state.mass;
+  nextState.macroBirthOffset.clear();
   for(auto& axis:nextState.macroGravityImpulse)axis.assign(n,0);
  } else {
-  if(state.macroStartMass.size()!=n) {error="parcel macro start masses are missing";return false;}
+  if((!state.macroBirthOffset.empty() && state.macroBirthOffset.size()!=n) || state.macroStartMass.size()!=n) {error="parcel macro start masses are missing";return false;}
   for(const auto& axis:state.macroGravityImpulse)if(axis.size()!=n) {error="parcel macro gravity history is missing";return false;}
  }
  const double volume=domain.cellWidth*domain.cellWidth*domain.cellWidth;
@@ -389,7 +390,10 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
    increment.radiationNet+=nw*(areaTime*cells[c].medium.radiationG-emission);
    for(unsigned a=0;a<3;++a) {
     double impulse=-(nextState.mass[p]*nextState.velocity[a][p]-state.mass[p]*state.velocity[a][p]-gravity[p][a]);
-    if(finalSubstep)impulse+=0.5*(nextState.macroStartMass[p]+nextState.mass[p])*medium[p].gravity[a]*macroStep-nextState.macroGravityImpulse[a][p];
+    if(finalSubstep) {
+     const double lifetime=macroStep-(nextState.macroBirthOffset.empty()?0:nextState.macroBirthOffset[p]);
+     impulse+=0.5*(nextState.macroStartMass[p]+nextState.mass[p])*medium[p].gravity[a]*lifetime-nextState.macroGravityImpulse[a][p];
+    }
     increment.momentum[a]+=nw*impulse;
    }
   }

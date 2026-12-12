@@ -17,6 +17,9 @@ struct ParcelState {
  std::array<std::vector<double>,3> position, velocity;
  std::vector<double> mass, specificEnthalpy, multiplicity;
  std::vector<double> macroStartMass;
+ // Empty for a population present at the beginning of the macro step.
+ // Reconstructed from each stable sequence number and the injection rate.
+ std::vector<double> macroBirthOffset;
  std::array<std::vector<double>,3> macroGravityImpulse;
  double macroElapsed = 0;
  std::uint64_t nextSequence = 0;

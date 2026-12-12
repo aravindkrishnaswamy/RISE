@@ -46,7 +46,16 @@ struct Config {
  MeshFrame emitterMesh;std::vector<double> emitterArea;
  SubstanceRecord substance;GridDomain grid;MediumSample ambient;
  Vec3 position{},velocity{};
- std::uint64_t frames=121,count=1,substeps=8;
+ std::uint64_t frames=121,count=1,substeps=8,maximumCount=1;
+ double emissionRate=0;
+ double BirthTime(std::uint64_t sequence)const {
+  return sequence<count?0:static_cast<double>(sequence-count+1)/emissionRate;
+ }
+ bool ValidPopulation(std::uint64_t size,double time)const {
+  if(size<count || size>maximumCount)return false;
+  if(emissionRate==0)return size==count;
+  return (size==count || BirthTime(size-1)<=time) && BirthTime(size)>time;
+ }
  unsigned workers=1;std::uint8_t producerTag=0;
  double interval=1.0/30,radius=1e-4,multiplicity=1,temperature=300,liquidFraction=1,headFloor=200,carrierCp=1006;
  std::size_t Cells()const{return std::size_t(grid.dimensions[0])*grid.dimensions[1]*grid.dimensions[2];}
@@ -78,7 +87,7 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
   }else {
    if(v.GetType()!=V::Text || std::find(p.values.begin(),p.values.end(),v.GetText())==p.values.end())return Fail(error,"invalid parcel enum: "+p.name);canonical=v;
   }
-  all.emplace_back(p.name,canonical);if(p.keyed)effective.emplace_back(p.name,canonical);
+  all.emplace_back(p.name,canonical);if(p.keyed && !(p.name=="emission_rate" && canonical.GetFloat()==0))effective.emplace_back(p.name,canonical);
  }
  if(const auto* emitter=authored.Find("emitter_input")) {
   if(emitter->GetType()!=V::Text || emitter->GetText().empty())return Fail(error,"emitter_input must name a scene object");
@@ -91,6 +100,14 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  if(!FindSubstance(values.Find("substance")->GetText(),c.substance,error))return false;
  c.frames=count("frames");c.count=count("parcel_count");c.substeps=count("substeps");c.workers=static_cast<unsigned>(count("workers"));c.producerTag=static_cast<std::uint8_t>(count("producer_tag"));
  c.interval=1/real("frame_rate");c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
+ c.emissionRate=real("emission_rate");
+ // Burnt-out entries retain their stable IDs, so budget the entire run.
+ const double births=std::ceil(c.OutputTime(c.frames-1)*c.emissionRate);
+ if(!(births>=0 && births<=std::numeric_limits<std::uint32_t>::max()-c.count))
+  return Fail(error,"parcel emission exceeds the 32-bit deposition index space");
+ c.maximumCount=c.count+static_cast<std::uint64_t>(births);
+ if(c.maximumCount>SimulationGridCodecBudget()/2048)
+  return Fail(error,"parcel emission inventory exceeds host memory budget");
  c.position=vector("position");c.velocity=vector("velocity");c.grid.origin=vector("grid_origin");c.grid.cellWidth=real("cell_width");
  c.grid.dimensions={{static_cast<std::uint32_t>(count("grid_nx")),static_cast<std::uint32_t>(count("grid_ny")),static_cast<std::uint32_t>(count("grid_nz"))}};
  if(c.Cells()>262144)return Fail(error,"parcel continuum grid exceeds 262144-cell host budget");
@@ -133,6 +150,7 @@ public:
  bool RestoreState(const SolverStateToken&,std::string&)override;
 private:
  struct Token:SolverStateToken {const ParcelSolver* owner=nullptr;std::uint64_t revision=0;State state;};
+ bool Emit(ParcelState&,double,std::string&)const;
  bool BeginMacro(double,IPortExchange*,std::string&);
  bool BuildSources(Bytes&,double,const std::vector<CellLedger>&,std::string&)const;
  bool Publish(IFrameSink&,AdvanceResult&,std::string&);
@@ -175,21 +193,19 @@ bool ParcelSolver::Configure(const V& parameters,const ISceneInputs& inputs,Solv
  if(!candidate.emitterName.empty())d.inputs={candidate.emitterName};
  auto& cap=d.capabilities;cap.backends={{"cpu",BackendStatus::Experimental,true,"Deterministic Phase 1 parcel solver"}};cap.backend="cpu";
  cap.deterministic=cap.resumable=cap.externalMacroStep=cap.rollback=cap.threadCountInvariant=true;
- cap.interactive=candidate.count<=10000 && candidate.Cells()<=4096;cap.modes={"bake"};cap.earnableFidelity={"preview"};
+ cap.interactive=candidate.maximumCount<=10000 && candidate.Cells()<=4096;cap.modes={"bake"};cap.earnableFidelity={"preview"};
  cap.fidelityLimit="Phase 1 standalone parcel/continuum exchange; no qualified coupled fire evidence or scene surface deposition";
- cap.memoryEstimate=candidate.count*256+candidate.Cells()*512;
+ cap.memoryEstimate=candidate.maximumCount*2048+candidate.Cells()*512;
  d.evidence.fidelity="preview";
  if(!RISECBOR64::Encode(V::MapValue({{"format",V::String("dispersed.parcels.record.v1")},{"substance",V::String(candidate.substance.id)},
  {"vapor_species",V::String(candidate.substance.vaporSpeciesId)},{"density",V::Float(candidate.substance.density)}}),d.cache.physicalRecords,&error))return false;
  c_=std::move(candidate);configured_=true;description=std::move(d);return true;
 }
-bool ParcelSolver::Start(std::string& error) {
- started_=false;if(!configured_)return Fail(error,"configure parcels before Start");
- State candidate;candidate.parcels.producerTag=c_.producerTag;
+bool ParcelSolver::Emit(ParcelState& parcels,double offset,std::string& error)const {
  Parcel p;p.position=c_.position;p.velocity=c_.velocity;p.multiplicity=c_.multiplicity;
  p.mass=(4.0/3)*Pi*c_.substance.density*c_.radius*c_.radius*c_.radius;
  p.specificEnthalpy=c_.substance.CondensedEnthalpy(c_.temperature,c_.liquidFraction);
- for(std::uint64_t i=0;i<c_.count;++i) {
+ const auto i=parcels.nextSequence;
   Parcel initial=p;
   if(!c_.emitterArea.empty()) {
    // Counter-based draws make placement independent of thread scheduling and replay.
@@ -204,8 +220,20 @@ bool ParcelSolver::Start(std::string& error) {
     if(!c_.emitterMesh.velocities.empty())initial.velocity[axis]+=weight[vertex]*FromF32(c_.emitterMesh.velocities[index]);
    }
   }
-  if(!candidate.parcels.Append(initial,error))return false;
+ if(!parcels.Append(initial,error))return false;
+ if(offset>0) {
+  parcels.macroStartMass.push_back(initial.mass);
+  for(auto& axis:parcels.macroGravityImpulse)axis.push_back(0);
+  parcels.macroBirthOffset.resize(parcels.Size());
+  parcels.macroBirthOffset.back()=offset;
  }
+ return true;
+}
+
+bool ParcelSolver::Start(std::string& error) {
+ started_=false;if(!configured_)return Fail(error,"configure parcels before Start");
+ State candidate;candidate.parcels.producerTag=c_.producerTag;
+ for(std::uint64_t i=0;i<c_.count;++i)if(!Emit(candidate.parcels,0,error))return false;
  candidate.outputLedger.resize(c_.Cells());
  s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,s_.ledger,error))return false;
  started_=true;return true;
@@ -346,13 +374,21 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
    s_.segmentCount=static_cast<std::uint64_t>(steps);s_.segmentIndex=0;
   }
   if(stop_.exchange(false) || (progress && !progress->Report(s_.time,c_.OutputTime(c_.frames-1),"dispersed parcels")))return Done(result,AdvanceResult::Status::Stopped);
-  const double next=s_.segmentIndex+1==s_.segmentCount?s_.segmentEnd:
+  const double boundary=s_.segmentIndex+1==s_.segmentCount?s_.segmentEnd:
    s_.segmentStart+(s_.segmentEnd-s_.segmentStart)*static_cast<double>(s_.segmentIndex+1)/static_cast<double>(s_.segmentCount);
+  // Split the held substep at the exact birth, without moving its end.
+  // Absolute event times avoid accumulated phase error or repeated births
+  // across accepted outputs, macro retries and checkpoint restores.
+  const double birth=c_.emissionRate>0?c_.BirthTime(s_.parcels.nextSequence):std::numeric_limits<double>::max();
+  const double next=std::min(boundary,birth);
   if(!(next>s_.time))return Fail(error,"parcel substep cannot advance representable time");
   // Deposition returns this substep's dose. Accumulate independently over the
   // held coupling macro and the cache output interval, whose boundaries differ.
   std::vector<CellLedger> increment;
-  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,next-s_.time,s_.macroEnd-s_.macroStart,increment,c_.workers,error))return false;
+  const double macroDt=s_.macroEnd-s_.macroStart;
+  const double dt=next==s_.macroEnd?macroDt-s_.parcels.macroElapsed:next-s_.time;
+  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,dt,macroDt,increment,c_.workers,error))return false;
+  if(next==birth && !Emit(s_.parcels,next-s_.macroStart,error))return false;
   auto add=[](CellLedger& total,const CellLedger& dose){
    total.mass+=dose.mass;total.enthalpy+=dose.enthalpy;total.radiationNet+=dose.radiationNet;
    total.radiationEmission+=dose.radiationEmission;total.absorption+=dose.absorption;
@@ -362,7 +398,7 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
     std::isfinite(total.momentum[0]) && std::isfinite(total.momentum[1]) && std::isfinite(total.momentum[2]);
   };
   for(std::size_t i=0;i<increment.size();++i)if(!add(s_.ledger[i],increment[i]) || !add(s_.outputLedger[i],increment[i]))return Fail(error,"parcel accumulated source dose overflow");
-  s_.time=next;if(++s_.segmentIndex==s_.segmentCount)s_.segmentCount=s_.segmentIndex=0;
+  s_.time=next;if(next==boundary && ++s_.segmentIndex==s_.segmentCount)s_.segmentCount=s_.segmentIndex=0;
  }
 }
 
@@ -382,16 +418,20 @@ Bytes PackParcels(const ParcelState& p) {
  PackWord(out,p.macroStartMass.size());for(double x:p.macroStartMass)PackDouble(out,x);
  for(const auto& axis:p.macroGravityImpulse){PackWord(out,axis.size());for(double x:axis)PackDouble(out,x);}return out;
 }
-bool ReadParcels(const Bytes& bytes,const Config& c,ParcelState& p) {
- Reader r{bytes};const auto count=r.Word();if(count!=c.count)return false;
+bool ReadParcels(const Bytes& bytes,const Config& c,ParcelState& p,double time,double macroStart) {
+ Reader r{bytes};const auto count=r.Word();if(!c.ValidPopulation(count,time) || count>bytes.size()/80)return false;
  p.nextSequence=r.Word();const auto tag=r.Word();p.producerTag=static_cast<std::uint8_t>(tag);p.macroElapsed=r.Real();
- if(p.nextSequence!=c.count || tag!=c.producerTag || p.macroElapsed<0)return false;
+ if(p.nextSequence!=count || tag!=c.producerTag || p.macroElapsed<0)return false;
  p.ids.resize(static_cast<std::size_t>(count));p.mass.resize(p.ids.size());p.specificEnthalpy.resize(p.ids.size());p.multiplicity.resize(p.ids.size());
  for(unsigned a=0;a<3;++a){p.position[a].resize(p.ids.size());p.velocity[a].resize(p.ids.size());}
  for(std::size_t i=0;i<p.Size();++i) {
   Parcel v;v.id=r.Word();for(auto& x:v.position)x=r.Real();for(auto& x:v.velocity)x=r.Real();v.mass=r.Real();v.specificEnthalpy=r.Real();v.multiplicity=r.Real();
   if(v.id!=(std::uint64_t(i)<<8 | c.producerTag) || v.mass<0 || v.multiplicity<1 || v.multiplicity>1e12)return false;
   if(v.mass>0){double fraction=0;const double t=c.substance.TemperatureFromEnthalpy(v.specificEnthalpy,fraction);if(!std::isfinite(t) || t<c.substance.minimumTemperature || t>c.substance.maximumTemperature)return false;}
+  if(i>=c.count && c.BirthTime(i)>macroStart) {
+   if(p.macroBirthOffset.empty())p.macroBirthOffset.resize(p.Size());
+   p.macroBirthOffset[i]=c.BirthTime(i)-macroStart;
+  }
   p.Set(i,v);
  }
  auto vector=[&](std::vector<double>& dest){const auto size=r.Word();if(size!=0 && size!=count)return false;dest.resize(static_cast<std::size_t>(size));for(auto& x:dest)x=r.Real();return r.valid;};
@@ -448,7 +488,7 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  (candidate.macroActive && !(candidate.macroStart<=candidate.time && candidate.time<=candidate.macroEnd && candidate.macroStart<candidate.macroEnd)) ||
  (candidate.segmentCount && !(candidate.macroActive && candidate.segmentStart<=candidate.time && candidate.time<=candidate.segmentEnd && candidate.segmentEnd<=candidate.macroEnd)) ||
  (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex || candidate.time!=candidate.macroEnd)))return Fail(error,"inconsistent parcel checkpoint time state");
- if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
+ if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels,candidate.time,candidate.macroStart) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
  candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
  GridFrame grid;const auto sourceSchema=ContinuumSourcesPort();
  if(!DecodeGrid(sources->GetBytes(),SimulationGridCodecBudget(),grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");

@@ -397,6 +397,72 @@ bool Finish(ISimulationSolver& s,Sink& sink,std::string& error) {
  while(!s.Position().finished) if(!s.Advance({},sink,nullptr,nullptr,result,error))return false;
  return true;
 }
+void ContinuousInjection()
+{
+	std::string error;
+	SolverDescription description;
+	const V parameters = V::MapValue({
+		{"frames", V::Unsigned(5)}, {"frame_rate", V::Float(32)},
+		{"substeps", V::Unsigned(1)}, {"parcel_count", V::Unsigned(0)},
+		{"substance", V::String("char_ember")}, {"emission_rate", V::Float(48)},
+		{"producer_tag", V::Unsigned(15)}, {"radius", V::Float(0.001)}});
+	auto solver = New(parameters, description, error);
+	Sink sink;
+	AdvanceResult result;
+	AdvanceRequest request;
+	request.mode = AdvanceRequest::Mode::MacroStep;
+	request.macroEnd = 1.0 / 8;
+	StopInside interrupt;
+	bool ok = solver && solver->Start(error)
+		&& solver->Advance(request, sink, nullptr, &interrupt, result, error)
+		&& result.status == AdvanceResult::Status::Stopped;
+	Check(ok, "mid-injection stop accepted at an exact event boundary " + error);
+	if (!ok) return;
+	Bytes checkpoint;
+	auto resume = New(Changed(parameters, "workers", V::Unsigned(4)), description, error);
+	auto wrong = New(Changed(parameters, "emission_rate", V::Float(49)), description, error);
+	Sink resumed = sink;
+	ok = solver->Checkpoint(checkpoint, error) && resume && resume->Restore(checkpoint, error)
+		&& solver->Advance(request, sink, nullptr, nullptr, result, error)
+		&& resume->Advance(request, resumed, nullptr, nullptr, result, error);
+	Check(ok && sink.frames == resumed.frames, "fractional emission phase and stable IDs replay across workers " + error);
+	Check(wrong && !wrong->Restore(checkpoint, error), "emission rate participates in parcel configuration identity");
+	if (!ok) return;
+	double condensedMomentum = 0, depositedMomentum = 0;
+	for (int i = 0; i <= 4; ++i) {
+		PointsFrame points;
+		GridFrame grid;
+		ok = DecodePoints(sink.frames[{i, "parcels"}], 1u<<20, points, error)
+			&& DecodeGrid(sink.frames[{i, "continuum_sources"}], 1u<<20, grid, error)
+			&& points.Count() == std::size_t(3*i/2);
+		for (std::size_t p = 0; ok && p < points.Count(); ++p) {
+			ok = points.ids[p] == (p<<8 | 15);
+			if (i == 4) condensedMomentum += F32(points.velocities[3*p+2]);
+		}
+		if (ok && i != 0 && i % 2 == 0) ok = points.positions.back() == 0 && points.velocities.back() == 0;
+		for (const auto& c : grid.channels) if (c.name == "momentum_rate_z" && !c.blocks.empty())
+			depositedMomentum += F32(c.blocks[0].values[0]) / 32;
+		if (!ok) break;
+	}
+	Check(ok, "zero initial population emits at n/rate including exact frame boundaries, ordered by stable ID");
+	const double mass = (4.0/3) * std::acos(-1.0) * 1350 * 1e-9;
+	const double expected = -9.80665 * mass * (5+4+3+2+1) / 48;
+	Check(ok && std::fabs(mass*condensedMomentum + depositedMomentum - expected) < 1e-6*std::fabs(expected),
+		"newborn parcels receive gravity only over the post-injection interval");
+	MeshInput input;
+	auto mesh = CreateSolver(ParcelSolverId, error);
+	Sink meshSink;
+	PointsFrame last;
+	ok = mesh && mesh->Configure(Changed(parameters,"emitter_input",V::String("emitter")), input, description, error)
+		&& mesh->Start(error) && Finish(*mesh, meshSink, error)
+		&& DecodePoints(meshSink.frames[{4,"parcels"}], 1u<<20, last, error);
+	Check(ok && last.Count() == 6 && F32(last.positions.back()) == 1 && last.positions[0] != last.positions[3],
+		"continuous mesh births use the configured triangle and per-ID draws " + error);
+	Check(!New(Changed(parameters, "emission_rate", V::Float(-1)), description, error),
+		"negative emission rate refused");
+	Check(!New(Changed(Changed(parameters, "frames", V::Unsigned(1000000)),
+		"emission_rate", V::Float(1000000)), description, error), "unaffordable birth inventory refused before Start");
+}
 }
 int main(){
  std::string error;
@@ -647,6 +713,7 @@ int main(){
 		CachedParcelDose(fps, ExchangeOrder::GaussSeidel);
 		CachedParcelDose(fps, ExchangeOrder::Jacobi);
 	}
+ ContinuousInjection();
  RealParcelFinalInterval();
  for(bool im:{false,true})for(bool fr:{false,true}){RevCgClosure(im,fr,3,24);RevCgClosure(im,fr,4,30);}
  for(double fps:{32.,30.})for(bool implicit:{false,true})for(bool fresh:{false,true})RealParcelGroupPulse(fps,implicit,fresh);

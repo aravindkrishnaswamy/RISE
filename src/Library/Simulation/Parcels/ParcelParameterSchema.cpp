@@ -5,7 +5,7 @@ namespace RISE { namespace Simulation {
 namespace {
 ParameterSchema BuildSchema() {
  ParameterSchema s;s.solverId=ParcelSolverId;
- s.summary="CPU dispersed parcels with per-droplet thermodynamics, deterministic continuum-source deposition and replayable points. Initial parcels use the authored position or an optional scene mesh emitter sampled at time zero. Continuous emission and collision deposition are not supported.";
+ s.summary="CPU dispersed parcels with per-droplet thermodynamics, deterministic continuum-source deposition and replayable points. Initial and continuous births use the authored position or a static mesh sampled at time zero.";
  auto add=[&](const char* name,SchemaType type,const char* def,const char* units,const char* doc,double lo,double hi)->SchemaParameter& {
   s.parameters.emplace_back();auto& p=s.parameters.back();p.name=name;p.type=type;p.defaultText=def;p.units=units;p.doc=doc;
   if(type==SchemaType::Real || type==SchemaType::Count){p.hasRange=true;p.minimum=lo;p.maximum=hi;}return p;
@@ -17,6 +17,7 @@ ParameterSchema BuildSchema() {
  add("substeps",SchemaType::Count,"8","","Synchronized substeps per output interval",1,100000);
  add("workers",SchemaType::Count,"1","","CPU run-control count; never part of the cache key",1,256).keyed=false;
  add("parcel_count",SchemaType::Count,"1","","Number of initially co-located super-parcels",0,1000000);
+ add("emission_rate",SchemaType::Real,"0","1/s","Super-parcels emitted per second after the initial population, first at 1/rate",0,1000000);
  add("producer_tag",SchemaType::Count,"0","","Low eight bits of stable parcel IDs",0,255);
  add("radius",SchemaType::Real,"0.0001","m","Physical radius of one droplet",1e-9,10);
  add("multiplicity",SchemaType::Real,"1","1","Droplets represented by one parcel",1,1e12);
@@ -42,7 +43,7 @@ ParameterSchema BuildSchema() {
  add("radiation_G",SchemaType::Real,"0","W/m2","Incident radiative irradiance",0,1e12);
  add("pressure",SchemaType::Real,"101325","Pa","Ambient pressure; currently the substance record reference pressure",1,1e9);
  add("head_floor",SchemaType::Real,"200","K","Macro-step thermal headroom floor. Defaults to the substance minimum.",200,5000);
- s.chunkFields.push_back({"emitter",SchemaChunkField::Kind::ObjectReference,false,"",{},"Scene mesh surface for initial parcel placement; sampled at time zero, with deterministic area-weighted points. No continuous emission."});
+ s.chunkFields.push_back({"emitter",SchemaChunkField::Kind::ObjectReference,false,"",{},"Static mesh sampled at time zero, with deterministic area-weighted placement for each initial and emitted parcel."});
  s.translate=[](const SchemaFieldValues& fields,SchemaTranslation& out,std::string& error) {
   const auto found=fields.find("emitter");if(found==fields.end() || found->second.empty())return true;
   if(found->second.size()!=1 || found->second[0].empty()){error="emitter requires one scene object";return false;}
