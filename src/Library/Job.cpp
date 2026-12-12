@@ -11754,6 +11754,7 @@ bool Job::RefreshTransformSources( bool& changed, std::string& error )
 bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& state, std::string& error )
 {
 	error.clear();
+	transformSourceRanges.erase( object );   // re-derived below; a cleared or shorter cache leaves no stale span
 	const auto failWith = [&]( const std::string& message ) { error = message; return false; };
 	const std::string& simulation = state.simulation;
 	const std::string& output = state.output;
@@ -11825,7 +11826,7 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 		range.availableEnd = end;
 		range.interval = interval;
 		range.framesAvailable = range.framesTotal = frames.size();
-		transformSourceRanges.push_back( range );
+		transformSourceRanges[ object ] = range;
 	}
 	for( const auto& fr : frames ) {
 		for( const double d : { -0.25*interval, 0.0, 0.25*interval } ) {
@@ -21198,7 +21199,7 @@ bool Job::GetAnimationOptions(
 	std::vector<Simulation::TimelineRange> ranges;
 	DescribeTimeVaryingAssets( ranges, false );
 	// A rigid body's playback is keyframes (SetObjectTransformSource), whose span is its cache's.
-	ranges.insert( ranges.end(), transformSourceRanges.begin(), transformSourceRanges.end() );
+	for( const auto& kv : transformSourceRanges ) ranges.push_back( kv.second );
 	if( ranges.empty() ) return true;
 	double start = ranges[0].start, end = ranges[0].end, interval = 0;
 	for( const Simulation::TimelineRange& r : ranges ) {

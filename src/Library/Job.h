@@ -671,7 +671,7 @@ namespace RISE
 			bool availability ) const;
 		//! Spans of the simulation caches rigid bodies follow (their playback is object keyframes, so no geometry
 		//! carries the range); GetAnimationOptions folds them into the timeline of a scene that declares none.
-		std::vector<Simulation::TimelineRange> transformSourceRanges;
+		std::map<std::string, Simulation::TimelineRange> transformSourceRanges;   // by object
 
 		// Simulation M4: simulations declared by the scene (see IJob::AddSimulation).
 		bool DescribeSimulations( std::vector<Simulation::SceneSimulationStatus>& statuses,
