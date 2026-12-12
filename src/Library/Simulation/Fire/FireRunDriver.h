@@ -22,6 +22,7 @@
 #define RISE_SIMULATION_FIRE_RUN_DRIVER_H
 
 #include "FireRunFrames.h"
+#include "../../Utilities/FireProductionTransport.h"
 #include "FireRunHostMemory.h"
 #include "FireProductionAcceptedStageBudget.h"
 #include <algorithm>
@@ -68,6 +69,7 @@ namespace RISE
 	struct FireRunState
 	{
 		FireProductionNoncanonicalDetail noncanonicalDetail;
+		std::shared_ptr<FireProductionSourceMemos> sourceMemos = std::make_shared<FireProductionSourceMemos>();
 		std::uint64_t fastModeConservationChecks=0u;
 	};
 

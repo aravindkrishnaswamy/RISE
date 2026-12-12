@@ -801,7 +801,24 @@ namespace
 	void Phase0CPUUtilities()
 	{
 		using namespace RISE::FireContentHash;
-		SourceMemo memo;
+		// Five or more solvers interleaved on one thread must retain independent
+		// entries, each evicting its previous packet on the next distinct input.
+		std::array<SourceMemo,6> solvers;
+		unsigned misses=0;
+		bool correct=true;
+		for(unsigned pass : {0u,0u,1u,1u,0u}){
+			for(unsigned i=0;i<solvers.size();++i){
+				const unsigned input=pass*10+i;
+				const std::array<Span,1> spans={{{&input,sizeof(input)}}};
+				const auto value=solvers[i].Evaluate(spans,[&](){++misses;return std::uint64_t(input);});
+				correct=correct&&value==input;
+			}
+		}
+		Check(correct&&misses==3*solvers.size(),
+			"each solver retains exactly its most recent source input across interleaved steps");
+
+		// Keep the shared multi-entry LRU and its concurrent hit guarantees covered.
+		ExactContentHashMemoSet<4u> memo;
 		std::array<std::array<unsigned char,4>,4> packets={{{{1,2,3,4}},{{2,3,4,5}},{{3,4,5,6}},{{4,5,6,7}}}};
 		unsigned hashes=0;
 		bool exact=true;
@@ -820,7 +837,7 @@ namespace
 		const std::array<Span,2> shorter={{{packets[0].data(),3},{nullptr,0}}};
 		Check(memo.Evaluate(shorter,[&](){++hashes;return UINT64_C(104);})==104&&hashes==before+2,
 			"phase0 memo span length participates in identity");
-		SourceMemo concurrent;
+		ExactContentHashMemoSet<4u> concurrent;
 		unsigned concurrentHashes=0;
 		std::array<std::thread,4> threads;
 		std::array<bool,4> threadExact={{true,true,true,true}};

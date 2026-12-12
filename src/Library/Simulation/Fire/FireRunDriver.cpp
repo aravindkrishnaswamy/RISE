@@ -2965,6 +2965,7 @@ namespace RISE
 					sourceRequest.predictiveRadiation=false;sourceRequest.workerCount=workerCount;
 					sourceRequest.runConfig=&runConfig;
 					sourceRequest.noncanonicalDetail=&runState.noncanonicalDetail;
+					sourceRequest.sourceMemos=runState.sourceMemos;
 					if(caseRecord.derived.floorEmissivity>0.0){
 						const std::size_t floorFaces=shape.nx*shape.ny;
 						sourceRequest.floorAbsorbingFaceMask.resize(floorFaces);

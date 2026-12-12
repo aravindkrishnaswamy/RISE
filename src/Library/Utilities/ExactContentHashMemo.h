@@ -17,6 +17,14 @@ struct Span { const void* data; std::size_t bytes; };
 		{
 		public:
 			static_assert(Capacity > 0u, "memo capacity must be positive");
+			std::size_t RetainedInputBytes()
+			{
+				std::lock_guard<std::mutex> lock(mutex_);
+				std::size_t bytes = 0;
+				for (const Entry& entry : entries_)
+					for (const auto& copy : entry.copies) bytes += copy.size();
+				return bytes;
+			}
 			template<std::size_t N,typename Hash>
 			std::uint64_t Evaluate(const std::array<Span,N>& spans,const Hash& hash)
 			{
@@ -44,7 +52,7 @@ struct Span { const void* data; std::size_t bytes; };
 			std::mutex mutex_;std::uint64_t clock_=0u;std::array<Entry,Capacity> entries_;
 		};
 
-// The packet and radiation hashes retain four exact inputs across interleaved runs.
-using SourceMemo = ExactContentHashMemoSet<4u>;
+// A run retains its most recent packet and radiation inputs independently.
+using SourceMemo = ExactContentHashMemoSet<1u>;
 } }
 #endif

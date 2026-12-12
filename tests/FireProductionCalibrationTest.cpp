@@ -2,6 +2,7 @@
 #include "FireProductionCalibrationMirror.h"
 #include "FireProductionRoundoffWalker.h"
 #include "FireProductionRoundoffTraceAdapter.h"
+#include "Simulation/Fire/FireRunDriver.h"
 #include "Utilities/FireCase.h"
 #include "Utilities/FireProductionAdvection.h"
 #include "Utilities/FireProductionForce.h"
@@ -3459,11 +3460,39 @@ int main()
 	sourceRequest.pilotCommandMask[0u]=1u;
 	sourceRequest.mixingTimeS.assign(sourceCells,sourceTransport.ChemicalTimeS());
 	sourceRequest.predictiveRadiation=false;sourceRequest.workerCount=2u;
+	RISE::FireRun::FireRunState runA, runB;
+	sourceRequest.sourceMemos = runA.sourceMemos;
 	RISE::FireProductionFrozenSourcePacketSeal sourceSeal;
 	const bool sourceSealOK=sourceCaseOK&&
 		RISE::FireSim::FireProductionCanonicalSourceAuthority::Build(
 			sourceRequest,sourceSeal,&error);
 	if(!sourceSealOK)std::fprintf(stderr,"canonical source detail: %s\n",error.c_str());
+	// Without floor radiation the packet spans contain 10 floats and 8
+	// doubles per cell. Radiation adds 3 doubles per cell and four scalars.
+	const std::size_t sourceMemoBytes = sourceCells*(10*sizeof(float) + 11*sizeof(double)) +
+		3*sizeof(double) + sizeof(std::uint64_t);
+	Check(sourceSealOK && runA.sourceMemos->RetainedInputBytes() == sourceMemoBytes &&
+		runB.sourceMemos->RetainedInputBytes() == 0,
+		"canonical source packet and radiation copies belong only to the producing run");
+	{
+		auto next = sourceRequest;
+		++next.attemptIdentity;
+		next.pilotCommandMask.assign(sourceCells, 0u);
+		RISE::FireProductionFrozenSourcePacketSeal nextSeal;
+		Check(RISE::FireSim::FireProductionCanonicalSourceAuthority::Build(next, nextSeal, &error) &&
+			nextSeal.SourceDelta() != sourceSeal.SourceDelta() &&
+			runA.sourceMemos->RetainedInputBytes() == sourceMemoBytes &&
+			RISE::FireProductionFrozenSourcePacketSealMatches(sourceSeal, &error) &&
+			runA.sourceMemos->RetainedInputBytes() == sourceMemoBytes,
+			"new source replaces one complete input and old seals still validate after eviction");
+		next.sourceMemos = runB.sourceMemos;
+		Check(RISE::FireSim::FireProductionCanonicalSourceAuthority::Build(next, nextSeal, &error) &&
+			runB.sourceMemos->RetainedInputBytes() == sourceMemoBytes,
+			"the same source in another run owns a separate exact copy");
+		runB.sourceMemos.reset();
+		Check(next.sourceMemos.expired() && RISE::FireProductionFrozenSourcePacketSealMatches(nextSeal, &error),
+			"a surviving seal validates uncached without keeping the run's input copies alive");
+	}
 	RISE::FireSim::ConservativeVector sourceBeginningVector;
 	for(std::size_t index=0u;index<9u;++index)sourceBeginningVector[index]=
 		static_cast<double>(sourceBeginningTuple[index]);

@@ -244,9 +244,9 @@ namespace RISEFireProductionTrace
 		}
 
 		std::uint64_t SourcePacketContentIdentity(
-			const FireProductionFrozenSourcePacketSeal& seal )
+			const FireProductionFrozenSourcePacketSeal& seal, ExactContentHashMemo* memo )
 		{
-			static ExactContentHashMemo memo;
+			if (!memo) return SourcePacketContentIdentityUncached(seal);
 			const std::array<RISE::FireContentHash::Span,14> spans={{MemoSpan(seal.SourceDelta()),
 				MemoSpan(seal.DivergenceTargetPerS()),MemoSpan(seal.ReactedFuelKGPerM3()),
 				MemoSpan(seal.OxidizedCarbonKGPerM3()),MemoSpan(seal.GrossCarbonFormedKGPerM3()),
@@ -255,7 +255,7 @@ namespace RISEFireProductionTrace
 				MemoSpan(seal.RadiativeCoolingWPerM3()),MemoSpan(seal.FloorHeatingWPerM3()),
 				MemoSpan(seal.FloorIrradianceWPerM2()),MemoSpan(seal.FloorWallTemperatureK()),
 				MemoSpan(seal.FloorConvectiveFluxWPerM2())}};
-			return memo.Evaluate(spans,[&](){return SourcePacketContentIdentityUncached(seal);});
+			return memo->Evaluate(spans,[&](){return SourcePacketContentIdentityUncached(seal);});
 		}
 
 		std::uint64_t SourceGlobalRadiationIdentityUncached(
@@ -275,9 +275,9 @@ namespace RISEFireProductionTrace
 		}
 
 		std::uint64_t SourceGlobalRadiationIdentity(
-			const FireProductionFrozenSourcePacketSeal& seal )
+			const FireProductionFrozenSourcePacketSeal& seal, ExactContentHashMemo* memo )
 		{
-			static ExactContentHashMemo memo;
+			if (!memo) return SourceGlobalRadiationIdentityUncached(seal);
 			const std::uint64_t sourceInput=seal.SourceInputIdentity();
 			const double beta=seal.RadiationBeta(),gamma=seal.RadiationGamma(),
 				escape=seal.RadiationEscapeFactor();
@@ -285,7 +285,7 @@ namespace RISEFireProductionTrace
 				MemoScalar(beta),MemoScalar(gamma),MemoScalar(escape),
 				MemoSpan(seal.GasHeatReleaseWPerM3()),MemoSpan(seal.SootHeatReleaseWPerM3()),
 				MemoSpan(seal.RadiativeCoolingWPerM3())}};
-			return memo.Evaluate(spans,[&](){return SourceGlobalRadiationIdentityUncached(seal);});
+			return memo->Evaluate(spans,[&](){return SourceGlobalRadiationIdentityUncached(seal);});
 		}
 
 		std::uint64_t SourcePacketIdentity(
@@ -1183,8 +1183,9 @@ namespace RISEFireProductionTrace
 			packetContentIdentity_=content==0u?1u:content;
 			globalRadiationIdentity_=radiation==0u?1u:radiation;
 		}else{
-			packetContentIdentity_=SourcePacketContentIdentity(*this);
-			globalRadiationIdentity_=SourceGlobalRadiationIdentity(*this);
+			const auto memos = sourceMemos_.lock();
+			packetContentIdentity_=SourcePacketContentIdentity(*this, memos ? &memos->packet_ : nullptr);
+			globalRadiationIdentity_=SourceGlobalRadiationIdentity(*this, memos ? &memos->radiation_ : nullptr);
 		}
 		packetIdentity_=SourcePacketIdentity(*this);
 		sealed_=true;
@@ -1243,9 +1244,10 @@ namespace RISEFireProductionTrace
 		for(const std::vector<double>* values:diagnostic)for(const double value:*values)
 			if(!std::isfinite(value)||(value==0.0&&std::signbit(value)))return Fail(error,
 				"canonical frozen source-packet diagnostic is noncanonical");
+		const auto memos = sourceMemos_.lock();
 		if((!fastMode_&&
-			 (packetContentIdentity_!=SourcePacketContentIdentity(*this)||
-			  globalRadiationIdentity_!=SourceGlobalRadiationIdentity(*this)))||
+			 (packetContentIdentity_!=SourcePacketContentIdentity(*this, memos ? &memos->packet_ : nullptr)||
+			  globalRadiationIdentity_!=SourceGlobalRadiationIdentity(*this, memos ? &memos->radiation_ : nullptr)))||
 			packetIdentity_!=SourcePacketIdentity(*this))return Fail(error,
 				"canonical frozen source-packet seal identity does not match its content");
 		if(error)error->clear();return true;
