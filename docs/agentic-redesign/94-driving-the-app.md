@@ -447,9 +447,11 @@ folder (the symlink's target), or, if the request had been cancelled first, pinn
   sessions have no root (`SetDeclaredScenePath("")` with a reason), never the scene's own folder. Audit: the
   only writers of `mGrantedRoot` are `SwapScene_`'s user branch and `Stop`; the only place containment is
   armed from an attach is `CreateAdapter`, which follows `mSceneRooting`.
-- **Residual.** The window reads the file by path, so a swap that is put back between the read and the Job's
-  stat could show outside content with a matching identity. It needs write access to the root and exact timing;
-  the root itself still cannot move (it is never taken from the scene).
+- **Residual (corrected by the re-review fix below).** This round's text called a swap put back between the
+  window's read and the Job's stat a narrow "exact timing" race. It was not: the read was by path and the stat
+  came after the whole derive, so the window was as long as the derive, and with a FIFO leaf it was
+  deterministic. The re-review fix closes it by taking the identity from the descriptor the bytes were read
+  through.
 - **Tests.** `AgentHarnessEndpointTest` 14: the reviewer's probe (a 400 ms load; `rename(sub, sub_real)`,
   `symlink(outside, sub)` after acceptance), in both orders (during the load, and after a SetAccess cancel): the
   window loads the outside file; `read_document` and `save_scene{copyTo}` are refused, nothing is written inside
@@ -552,3 +554,36 @@ Phase 0, no conflicts) as `c9ce7c7c7`.
   `AgentViewModeRenderTest` 833, `HyLIoSLocalBakeTest`, `HyperspectralOutputTest`, `HyLIoSResolvedExperimentTest`,
   `RenderJobManagerTest` 227 (needs `RISE_MEDIA_PATH`), `SimulationBakeManagerTest` 418; `tools/harness_stress.py`
   72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development build.
+
+### Q2 re-review fix (2026-12-11): the load identity is the file read
+
+**P1.** `Job::LoadAsciiSceneViaCst` read the scene through `std::ifstream` by path and recorded the load
+identity with a second stat by path after the whole `DeriveToJob`; `LoadAsciiSceneAuto` read the file a further
+time to classify it. A folder swapped in for the read and put back before that stat passed both of
+`VerifyHarnessLoad_`'s checks: the reviewer's probe succeeded deterministically with a FIFO leaf (the reader
+blocks until the attacker has written and put the folder back), and in 6 of 8 tries with a regular outside scene
+swapped back 5 to 30 ms after the read, after which `save_scene{copyTo}` wrote the outside content inside the root.
+- **Fix (every load, POSIX).** `ReadSceneFileOnce_` opens the file once (`O_RDONLY | O_NONBLOCK | O_CLOEXEC`, so
+  a FIFO can never hold the load), `fstat`s that descriptor and refuses anything but a regular file (FIFO, device,
+  socket, directory), reads the bytes through it, and records the identity from that same descriptor
+  (`CaptureFileIdentityOfDescriptor`, beside `CaptureFileIdentity`). `LoadAsciiSceneAuto` classifies and loads
+  those same bytes (`LoadAsciiSceneViaCstFromText_`); there is no second read. The arrival check's inode
+  comparison therefore compares the checked inode with the inode the scene was derived from, and the fresh
+  no-follow walk binds it to `rel`. A leaf symlink is still followed for users' own opens (a harness's `rel` is
+  already refused if any component is a link, and a leaf swapped to one reads another inode). Windows
+  (unmaintained) keeps the by-path read.
+- **The window's path.** `RenderViewModel.loadScene` -> `RISEBridge.loadAsciiScene` -> `Job::LoadAsciiSceneAuto`:
+  the one read above. Native v7 refuses `> load` includes; no CST re-read or reload happens on attach. Two by-path
+  reads remain and are not the scene: media a chunk names (textures, meshes; doc 92's unjailed-read residual) and
+  the scene editor's display text (`refreshEditorContents`), which the user applies or not.
+- **Tests.** `AgentHarnessEndpointTest` 14: the swap put back from `Job::ForTest_SetAfterSceneReadHook` (between
+  the read and the identity record, no sleeps): the window read the outside file and the folder is back, the
+  answer is `load_failed`, no session reads it, `copyTo` writes nothing. The reviewer's FIFO variant with a
+  writer thread playing the attacker: nothing loads (`load_failed`), nothing the FIFO carried is readable, and a
+  checked scene opens again.
+- **Red-proofs.** The by-path identity record restored: "swap put back after the read ... fails closed" (the
+  answer was `opened`), "no session reads the outside content", "nothing of it is saved inside the root" fail.
+  The whole old read restored (by-path `ifstream`, blocking, by-path identity): those three plus "(FIFO leaf) the
+  window refuses to read a FIFO" (`opened`) and "no session reads what the FIFO carried" fail, deterministically.
+- **P3s.** The index rebuilt after a copy-then-set and the `use_count()` copy-on-write test are left as they are
+  (noted by the review; the rebuild is O(n) once per shared copy).
