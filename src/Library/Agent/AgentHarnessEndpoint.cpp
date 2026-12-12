@@ -24,8 +24,14 @@
 #include <filesystem>
 #include <system_error>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/mount.h>
+#include <sys/param.h>
+#endif
 #endif
 
 namespace RISE
@@ -282,6 +288,9 @@ namespace RISE
 					std::lock_guard<std::mutex> lk( mSceneMutex );
 					mRevocation = std::make_shared<HarnessRevocationLatch>();
 					++mGeneration;   // `rise mcp` sees a new identity: re-attach, list_changed, reset rule
+					// Doc 94 root approval (review follow-up 1): a call in flight when the switch began may have
+					// recorded a request after the clear above; no dispatch runs now (the session lock is held).
+					mRootRequest = RootRequest_();
 				}
 				mDetaching.store( false );
 			} );
@@ -464,11 +473,13 @@ namespace RISE
 			if( keep.empty() ) mServer->DropAllSessions( swap );
 			else {
 				// Doc 94 Q2: the session that asked goes on, with a fresh AgentSession on the new scene.
+				{ std::lock_guard<std::mutex> lk( mSceneMutex ); mKeepingLabel = keep; }
 				mServer->DropAllSessionsKeeping( keep, swap, [this, &keptMessage]() {
 					std::unique_ptr<AgentMcpAdapter> a = CreateAdapter( std::string() );
 					if( a && !a->Session() && !keptMessage.empty() ) a->SetNoSessionMessage( keptMessage );
 					return a;
 				} );
+				{ std::lock_guard<std::mutex> lk( mSceneMutex ); mKeepingLabel.clear(); }
 			}
 			if( arrived.active && next.controller ) {
 				SceneEditController::AgentActivityEntry entry;
@@ -919,11 +930,13 @@ namespace RISE
 			// which was told "opening", answers why.
 			const std::string message = "RISE could not load `" + failed.rel + "` (the window shows the error); no "
 			                            "scene is open now until the user opens one";
+			{ std::lock_guard<std::mutex> lk( mSceneMutex ); mKeepingLabel = failed.label; }
 			mServer->DropAllSessionsKeeping( failed.label, std::function<void()>(), [this, &message]() {
 				std::unique_ptr<AgentMcpAdapter> a = CreateAdapter( std::string() );
 				if( a && !a->Session() ) a->SetNoSessionMessage( message );
 				return a;
 			} );
+			{ std::lock_guard<std::mutex> lk( mSceneMutex ); mKeepingLabel.clear(); }
 		}
 
 		bool AgentHarnessEndpoint::WriteRecord_( std::string& error )
@@ -1030,7 +1043,8 @@ namespace RISE
 					std::error_code ec;
 					const std::filesystem::path dir = std::filesystem::weakly_canonical(
 						std::filesystem::path( s.scenePath ).parent_path(), ec );
-					if( !ec && PathIsWithin( dir.string(), granted.path ) ) { session->SetDeclaredProjectRoot( granted ); rooted = true; }
+					std::string below;   // by the root's identity, whatever spelling (a firmlink) the scene path has
+					if( !ec && RelativeToPinByIdentity( dir.string(), granted, below ) ) { session->SetDeclaredProjectRoot( granted ); rooted = true; }
 				}
 				if( session && !rooted && rooting == SceneRooting_::HarnessVerified ) {
 					session->SetNoProjectRoot( "a harness opened the scene the RISE window shows, and the project root it was "
@@ -1152,6 +1166,52 @@ namespace RISE
 			}
 		}
 
+		namespace
+		{
+			//! Why RISE never asks the user to allow `pin` ("" = it may ask), by IDENTITY (review follow-up 2: a
+			//! spelling check missed /System/Volumes/Data, a mount point holding the home folder): the filesystem
+			//! root, the home folder or any folder above it (device and inode, so a firmlink or symlink spelling of
+			//! the same directory is the same), and any mount point (a whole volume).
+			std::string WhyNeverAsk_( const JailRootPin& pin )
+			{
+				if( pin.path == "/" ) return "the whole disk";
+#ifdef _WIN32
+				return std::string();
+#else
+				const auto same = [&pin]( const struct stat& st ) {
+					return static_cast<std::uint64_t>( st.st_dev ) == pin.dev && static_cast<std::uint64_t>( st.st_ino ) == pin.ino;
+				};
+				struct stat st;
+				if( ::stat( "/", &st ) == 0 && same( st ) ) return "the whole disk";
+				std::string p = HomeFolder_();
+				while( !p.empty() ) {
+					if( ::stat( p.c_str(), &st ) == 0 && same( st ) ) return "the home folder, or a folder above it";
+					if( p == "/" ) break;
+					const std::size_t slash = p.rfind( '/' );
+					if( slash == std::string::npos ) break;
+					p = slash == 0 ? std::string( "/" ) : p.substr( 0, slash );
+				}
+				const int fd = ::open( pin.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC );
+				if( fd < 0 ) return "it cannot be opened to check it";
+				std::string why;
+				if( ::fstat( fd, &st ) != 0 || !same( st ) ) why = "it changed while it was checked";
+#ifdef __APPLE__
+				struct statfs fs;
+				struct stat ms;
+				if( why.empty() && ::fstatfs( fd, &fs ) == 0 && ::stat( fs.f_mntonname, &ms ) == 0 &&
+				    ms.st_dev == st.st_dev && ms.st_ino == st.st_ino )
+					why = "a whole volume (a mount point)";
+#else
+				struct stat ps;
+				if( why.empty() && ::fstatat( fd, "..", &ps, 0 ) == 0 && ( ps.st_dev != st.st_dev || ps.st_ino == st.st_ino ) )
+					why = "a whole volume (a mount point)";
+#endif
+				::close( fd );
+				return why;
+#endif
+			}
+		}
+
 		void AgentHarnessEndpoint::ExpireRootRequest_()
 		{
 			if( mRootRequest.active &&
@@ -1164,15 +1224,27 @@ namespace RISE
 		{
 			RootGate_ g;
 			const std::string verb = VerbOf_( kind );
-			// A root the user granted (the folder of the scene they opened, or one they allowed) that contains it.
+			// Review follow-up 1: never while access is changing (or is not Full): a request recorded now would
+			// outlive the posture it was asked under.
+			if( mDetaching.load() || !mFullControl.load() ) {
+				g.answer.retriable = true;
+				g.answer.message = verb + " refused: the RISE window is changing its scene or harness access; nothing "
+					"was asked (try again)";
+				return g;
+			}
+			// A root the user granted (the folder of the scene they opened, or one they allowed) that contains it,
+			// by its identity (review follow-up 4: any spelling of the same folder).
+			JailRootPin granted;
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
-				if( mGrantedRoot.IsSet() && PathIsWithin( dir, mGrantedRoot.path ) &&
-				    ( rootDir.empty() || PathIsWithin( rootDir, mGrantedRoot.path ) ) ) {
-					g.proceed = true;
-					g.pin = mGrantedRoot;
-					return g;
-				}
+				granted = mGrantedRoot;
+			}
+			std::string below;
+			if( granted.IsSet() && RelativeToPinByIdentity( dir, granted, below ) &&
+			    ( rootDir.empty() || RelativeToPinByIdentity( rootDir, granted, below ) ) ) {
+				g.proceed = true;
+				g.pin = granted;
+				return g;
 			}
 			// The folder to ask for, by identity now: what the user is shown is what Allow pins.
 			const std::string want = rootDir.empty() ? dir : rootDir;
@@ -1185,11 +1257,10 @@ namespace RISE
 						: std::string() );
 				return g;
 			}
-			const std::string home = HomeFolder_();
-			if( pin.path == "/" || ( !home.empty() && PathIsWithin( home, pin.path ) ) ) {
-				g.answer.message = verb + " refused: RISE never asks the user to allow " + pin.path + " (the whole disk, "
-					"the home folder, or a folder above it); name the project's own folder (put the scene in one, or pass a "
-					"narrower `root`)";
+			const std::string never = WhyNeverAsk_( pin );
+			if( !never.empty() ) {
+				g.answer.message = verb + " refused: RISE never asks the user to allow " + pin.path + " (" + never +
+					"); name the project's own folder (put the scene in one, or pass a narrower `root`)";
 				return g;
 			}
 			bool notify = false;
@@ -1197,7 +1268,8 @@ namespace RISE
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				ExpireRootRequest_();
-				const bool same = mRootRequest.active && mRootRequest.label == label && mRootRequest.pin.path == pin.path;
+				const bool same = mRootRequest.active && mRootRequest.label == label &&
+				                  mRootRequest.pin.dev == pin.dev && mRootRequest.pin.ino == pin.ino;
 				if( mRootRequest.active && !mRootRequest.declined && !same ) {
 					g.answer.retriable = true;
 					g.answer.message = verb + " refused for now: another folder request is waiting for the user (" +
@@ -1227,9 +1299,10 @@ namespace RISE
 			if( notify && hook ) hook();
 			g.answer.retriable = true;
 			g.answer.status = "awaiting_approval";
-			g.answer.message = verb + " is waiting for the user: the RISE window is asking them to allow this harness to "
-				"open, create and write files in " + pin.path + ". Call " + verb + " again with the same arguments (or poll "
-				"app_state's rootRequest) after they answer; the request expires after 5 minutes.";
+			g.answer.message = verb + " is waiting for the user: the RISE window is asking them to allow " + pin.path +
+				" as the project root, where connected harnesses may open, create and write files. Call " + verb + " again "
+				"with the same arguments (or poll app_state's rootRequest) after they answer; the request expires after 5 "
+				"minutes.";
 			return g;
 		}
 
@@ -1265,6 +1338,8 @@ namespace RISE
 
 		bool AgentHarnessEndpoint::AnswerRootRequest( std::uint64_t requestId, bool allow )
 		{
+			// Review follow-up 1: only while Full control is on (host thread: mRunning and mAccess are its own).
+			if( !mRunning || mAccess != HarnessAccess::Full ) return false;
 			std::lock_guard<std::mutex> lk( mSceneMutex );
 			ExpireRootRequest_();
 			if( !mRootRequest.active || mRootRequest.declined || mRootRequest.id != requestId ) return false;
@@ -1290,6 +1365,9 @@ namespace RISE
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				controller = mScene.controller;
+				// Doc 94 root approval (review follow-up 3): its folder request, waiting or declined, has nobody to
+				// answer -- unless this is the session a scene switch keeps (same label, a fresh session).
+				if( mRootRequest.active && mRootRequest.label == label && label != mKeepingLabel ) mRootRequest = RootRequest_();
 			}
 			if( controller ) {
 				controller->EndHarnessSession( label );   // doc 94 Q4: its timeline playback and playhead too

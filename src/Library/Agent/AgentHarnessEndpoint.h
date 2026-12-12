@@ -381,7 +381,9 @@ namespace RISE
 			// ok:false, retriable, status "awaiting_approval".  The window shows
 			// the request (the hook below) and the USER answers it there; no
 			// MCP verb can.  Allow pins the folder (by identity, as every root)
-			// as the granted root, so the harness's next identical call goes
+			// as the ENDPOINT's granted root -- every Full-control session's,
+			// until Revoke, quit or the user's own Open -- so the harness's
+			// next identical call goes
 			// through the Q2 flow; Deny makes that next call answer "declined"
 			// once.  One request at a time; it expires after
 			// kRootRequestExpiryMs; Stop (Revoke, quit) and leaving Full clear
@@ -569,6 +571,9 @@ namespace RISE
 				std::chrono::steady_clock::time_point at;   //!< recorded (waiting) or answered (declined)
 			};
 			RootRequest_         mRootRequest;
+			//! The label a scene switch keeps (DropAllSessionsKeeping), so OnSessionClosed leaves its request
+			//! alone; guarded by mSceneMutex.
+			std::string          mKeepingLabel;
 			RootRequestHook      mRootRequestHook;     //!< guarded by mSceneMutex
 			std::uint64_t        mNextRootRequestId = 0;
 			int                  mRootRequestExpiryMs = kRootRequestExpiryMs;
