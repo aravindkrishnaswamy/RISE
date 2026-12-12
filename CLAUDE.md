@@ -7,6 +7,7 @@ Start with [README.md](README.md) for the repo map, [AGENTS.md](AGENTS.md) for t
 - Linux/macOS main build: `make -C build/make/rise -j8 all` (`LTO=thin|full|off` on macOS; default `LTO=thin`, `make clean` when switching — see [docs/BUILD_FLAGS.md](docs/BUILD_FLAGS.md))
 - Linux/macOS single test: `make -C build/make/rise build-test/<TestName>` (note: `make all` does not relink tests; rebuild the test target after library edits)
 - Linux/macOS tests: `make -C build/make/rise -j8 tests` then `./run_all_tests.sh` (`--tier all|fast|extended` [default `all`], `--filter "<glob>"`, `--timeout <sec>`, `--jobs <n>` [default: one test per core; tests marked `exclusive` in `tests/test_schedule.tsv` run alone])
+- Slow fire gates (~1 h, Metal): only when fire code, shared simulation code or build configuration changes; list and rule in [AGENTS.md](AGENTS.md) "Build And Test"
 - Stash-based red-proof helper: `tools/red_prove.sh [--args "<test-args>"] <TestName> <marker> <src-file>...`
 - Windows tests (UNMAINTAINED, best effort, not gated): `cmake -S build/cmake/rise-tests -B build/cmake/rise-tests/_out -A x64` then `cmake --build build/cmake/rise-tests/_out --config Release --target rise_all_tests --parallel` then `.\run_all_tests.ps1` (`-Tier all|fast|extended`, `-Filter "<glob>"`, `-TimeoutSeconds <sec>`, `-Jobs <n>`, `-Config Debug`)
 - Sample render:
