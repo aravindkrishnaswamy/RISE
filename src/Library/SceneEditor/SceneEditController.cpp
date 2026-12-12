@@ -11268,10 +11268,12 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 	bool   capturedWasRasterizer = false;
 	bool   haveChunkCapture = false;
 	int    preRemoveItemCount = 0;
+	RISE::Cst::Document preRemoveDoc;   // doc 94 Q3 follow-up: where the removal happened, for its anchor
 	if( !isInsert )
 	{
 		haveChunkCapture = CaptureAgentChunkForRemoveUndo_( a, b, capturedBytes, capturedIndex, capturedWasRasterizer );
 		preRemoveItemCount = RISE::Cst::DocItemCount( *mJob.GetCstDocument() );
+		if( haveChunkCapture ) preRemoveDoc = *mJob.GetCstDocument();
 	}
 
 	// The Job primitive (parsing/resolution + duplicate/reference validation +
@@ -11314,6 +11316,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 	// re-serialize the (now-current, post-remove) Document is NOT an option here (the items are gone) -- but
 	// `capturedBytes` already holds BOTH items' text concatenated in order, so re-parsing it and re-emitting
 	// only the first `droppedCount` items' bytes yields exactly the substring that was actually removed.
+	std::string removeAnchor;   // doc 94 Q3 follow-up
 	if( !isInsert && haveChunkCapture && ( code == 2 || code == 3 ) )
 	{
 		const int postRemoveItemCount = RISE::Cst::DocItemCount( *mJob.GetCstDocument() );
@@ -11328,6 +11331,24 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 		// droppedCount == 2 (or, defensively, anything else): keep the full two-item capture as-is -- either
 		// it is exactly right (2) or the diff was unexpected (should not happen; erring toward the
 		// conservative superset is safer than under-capturing and losing bytes on Undo).
+
+		// Doc 94 Q3 follow-up: the anchor.  The removed bytes started at the captured item's byte offset; the
+		// anchor is taken only when the document after equals the one before with exactly those bytes cut
+		// out there (else the record keeps the positional route).
+		std::size_t offset = 0;
+		for( int i = 0; i < capturedIndex; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( preRemoveDoc, RISE::Cst::DocNodeIdAt( preRemoveDoc, i ) );
+			if( it ) offset += RISE::Cst::SerializeNode( it ).size();
+		}
+		const std::string pre  = RISE::Cst::SerializeCst( preRemoveDoc );
+		const std::string post = RISE::Cst::SerializeCst( *mJob.GetCstDocument() );
+		const std::string removed( capturedBytes.c_str() );
+		if( offset + removed.size() <= pre.size() && pre.compare( offset, removed.size(), removed ) == 0 &&
+		    post == pre.substr( 0, offset ) + pre.substr( offset + removed.size() ) )
+			removeAnchor = SceneEditor::EncodeRemovalAnchor( *mJob.GetCstDocument(), offset );
+		else
+			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController:: the remove of `%s` left a document that is not the "
+			                      "one before with the captured bytes cut out; its undo falls back to the recorded index", a.c_str() );
 	}
 
 	// A chunk CRUD that landed is ALWAYS a D2 full re-derive (codes 2/3): the
@@ -11481,7 +11502,7 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentChunkCrud_
 		else if( haveChunkCapture )
 		{
 			mEditor.PushAgentChunkCrudEdit( /*isInsert*/ false, r.chunkName, r.chunkKeyword, capturedBytes,
-			                                capturedIndex, capturedWasRasterizer );
+			                                capturedIndex, capturedWasRasterizer, removeAnchor );
 			NoteAttributedAgentCommitLocked_( std::string( a.c_str() ), true );
 		}
 		else
