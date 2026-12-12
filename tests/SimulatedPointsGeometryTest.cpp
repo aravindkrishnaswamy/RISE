@@ -1427,11 +1427,21 @@ void TestV2EmberRender(const fs::path& scratch) {
  moving.positions[0] = Bits(-2);
  moving.positions[3] = Bits(2);
  auto timeline = fx;
- timeline.start = -1.5;
- timeline.dt = 2;
+ timeline.start = 0;
+ timeline.dt = .5;
  timeline.count = 3;
  const auto motionPath = scratch / "motion-render";
  Check( WriteCache(motionPath,timeline,112,3,"preview",{{0,moving},{1,moving},{2,moving}}), "moving light render cache" );
+ SimulatedPointsGeometry::Options policy;
+ policy.allowAreaLight = true;
+ policy.source.colorAttribute = "temperature";
+ std::string error;
+ auto* motionCloud = Bind(motionPath,policy,error);
+ PointsFrameSample sample;
+ Check(motionCloud && motionCloud->Source().Sample(.5,0,1,true,sample,error) && sample.index==1 &&
+	sample.open.size()==9 && sample.close.size()==9 && sample.open[3]==.5 && sample.close[3]==3.5,
+	"motion reference covers exactly the cached shutter endpoints",error);
+ safe_release(motionCloud);
  auto shutter = common;
  shutter.replace(shutter.find("exposure 0"),10,"exposure 1");
  auto body = cloudBody(motionPath);
