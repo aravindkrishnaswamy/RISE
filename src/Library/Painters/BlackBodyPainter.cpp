@@ -14,6 +14,8 @@
 #include "pch.h"
 #include "../Utilities/Transformable.h"
 #include "BlackBodyPainter.h"
+#include "PainterChannelScalarPainter.h"
+#include "VertexColorPainter.h"
 #include "../Interfaces/ILog.h"
 #include "../Utilities/GeometricUtilities.h"
 #include "../Utilities/PiecewiseLinearFunction.h"
@@ -369,14 +371,41 @@ bool GatherBlackBodies(const IPainter& painter,std::vector<const BlackBodyPainte
  // These are physical spectral leaves with no black-body child.
  return dynamic_cast<const SpectralColorPainter*>(&painter) || dynamic_cast<const Function1DSpectralPainter*>(&painter);
 }
-bool CheckEmitter(const IEmitter& emitter,bool mixed,bool overrideUnits,Scalar cutoff,std::string& error) {
- if(const auto* lambertian=dynamic_cast<const LambertianEmitter*>(&emitter))
-  return !(lambertian->GetScale()>0) || BlackBodyPainter::ValidateEmissionPainter(lambertian->GetRadEx(),mixed,overrideUnits,cutoff,error);
- if(const auto* phong=dynamic_cast<const PhongEmitter*>(&emitter))
-  return !(phong->GetScale()>0) || BlackBodyPainter::ValidateEmissionPainter(phong->GetRadEx(),mixed,overrideUnits,cutoff,error);
- if(const auto* composite=dynamic_cast<const CompositeEmitter*>(&emitter))
-  return CheckEmitter(composite->GetTopEmitter(),mixed,overrideUnits,cutoff,error) && CheckEmitter(composite->GetBottomEmitter(),mixed,overrideUnits,cutoff,error);
- error="unsupported emitter classification for thermal emission preflight";return false;
+// Establish support structurally, including unbaked sources and future
+// frames. A matching numeric cutoff alone says nothing about the value
+// passed to the painter. The temperature attribute is scalar, so each
+// unmodified RGB channel carries the same value as the area CDF.
+bool CheckExitance( const IPainter& painter, bool mixed, bool overrideUnits, Scalar cutoff, std::string& error )
+{
+	if( cutoff >= 0 ) {
+		const auto* bb = dynamic_cast<const BlackBodyPainter*>(&painter);
+		const auto* field = bb ? dynamic_cast<const PainterChannelScalarPainter*>(bb->TemperaturePainter()) : nullptr;
+		if( !bb || !bb->IsVersion2() || cutoff < 50 || !field ||
+			field->GetChannel() == PainterChannelScalarPainter::Channel_A ||
+			field->GetScale() != 1 || field->GetBias() != 0 || field->IsClamped() || field->IsSquared() ||
+			!dynamic_cast<const VertexColorPainter*>(&field->GetSource()) ) {
+			error = "particle area light requires a V2 blackbody driven by an unmodified vertex "
+				"temperature channel and an area_light_min_temperature_k of at least 50 K";
+			return false;
+		}
+	}
+	return BlackBodyPainter::ValidateEmissionPainter( painter, mixed, overrideUnits, cutoff, error );
+}
+
+bool CheckEmitter( const IEmitter& emitter, bool mixed, bool overrideUnits, Scalar cutoff, std::string& error )
+{
+	if( const auto* lambertian = dynamic_cast<const LambertianEmitter*>(&emitter) ) {
+		return !(lambertian->GetScale()>0) || CheckExitance( lambertian->GetRadEx(), mixed, overrideUnits, cutoff, error );
+	}
+	if( const auto* phong = dynamic_cast<const PhongEmitter*>(&emitter) ) {
+		return !(phong->GetScale()>0) || CheckExitance( phong->GetRadEx(), mixed, overrideUnits, cutoff, error );
+	}
+	if( const auto* composite = dynamic_cast<const CompositeEmitter*>(&emitter) ) {
+		return CheckEmitter( composite->GetTopEmitter(), mixed, overrideUnits, cutoff, error ) &&
+			CheckEmitter( composite->GetBottomEmitter(), mixed, overrideUnits, cutoff, error );
+	}
+	error = "unsupported emitter classification for thermal emission preflight";
+	return false;
 }
 bool CheckMaterial(const IMaterial* material,bool mixed,bool overrideUnits,Scalar cutoff,std::string& error) {
  if(!material)return true;
@@ -421,9 +450,15 @@ bool BlackBodyPainter::ValidateEmissionPainter(const IPainter& painter,bool mixe
  }
  return true;
 }
-bool BlackBodyPainter::ValidateAreaLightMaterial(const IGeometry* geometry,const IMaterial* material,std::string& error) {
- const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(geometry);
- return !cloud || !cloud->CanBeAreaLight() || CheckMaterial(material,false,false,cloud->AreaLightMinimumTemperatureK(),error);
+bool BlackBodyPainter::ValidateAreaLightMaterial( const IGeometry* geometry, const IMaterial* material, std::string& error )
+{
+	const auto* cloud = dynamic_cast<const SimulatedPointsGeometry*>(geometry);
+	if( !cloud || !cloud->CanBeAreaLight() || !material ) return true;
+	if( material->GetEmitter() && cloud->SourceOptions().colorAttribute != cloud->SourceOptions().temperatureAttribute ) {
+		error = "particle area light requires color_attribute to name the same Kelvin field as temperature_attribute";
+		return false;
+	}
+	return CheckMaterial( material, false, false, cloud->AreaLightMinimumTemperatureK(), error );
 }
 bool BlackBodyPainter::ValidateSceneEmission(const IScene& scene,bool overrideUnits,std::string& error) {
  struct Objects : IEnumCallback<IObject> {
@@ -435,11 +470,8 @@ bool BlackBodyPainter::ValidateSceneEmission(const IScene& scene,bool overrideUn
  bool mixed=thermal(scene.GetGlobalMedium());
  for(const IObject* object:objects.visible)mixed=mixed || thermal(object->GetInteriorMedium());
  for(const IObject* object:objects.visible) {
-  const auto* cloud=dynamic_cast<const SimulatedPointsGeometry*>(object->GetGeometry());
-  const Scalar cutoff=cloud && cloud->CanBeAreaLight()?cloud->AreaLightMinimumTemperatureK():Scalar(-1);
-  if((mixed && !overrideUnits) || cutoff>=0) {
-   if(!CheckObject(*object,mixed,overrideUnits,cutoff,error))return false;
-  }
+  if(!ValidateAreaLightMaterial(object->GetGeometry(),object->GetMaterial(),error))return false;
+  if(mixed && !overrideUnits && !CheckObject(*object,mixed,overrideUnits,-1,error))return false;
  }
  if(mixed && !overrideUnits && scene.GetGlobalRadianceMap()) {
   if(const auto* environment=dynamic_cast<const RadianceMap*>(scene.GetGlobalRadianceMap())) {
