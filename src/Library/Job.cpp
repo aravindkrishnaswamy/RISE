@@ -11692,8 +11692,16 @@ bool Job::PrepareTransformSourceEdit( const Cst::Document& doc, int index, const
 	auto* target = pObjectManager ? pObjectManager->GetItem( name.c_str() ) : nullptr;
 	auto* animator = pScene ? dynamic_cast<Implementation::Animator*>( pScene->GetAnimator() ) : nullptr;
 	if( !target || !animator ) return false;
+	const auto old = transformSourceStates.find( name );
+	const auto generated = old == transformSourceStates.end() ? 0 : old->second.derivedPoses;
 	if( clearing ) {
-		commit = [this,name] { SetObjectTransformSource( name.c_str(), "none" ); };
+		auto keys = std::make_shared<Implementation::ElementTimeline>( target );
+		animator->CopyAuthoredTransform( target, generated, *keys );
+		commit = [this,name,target,animator,keys] {
+			animator->ReplaceTransformKeys( target, *keys );
+			transformSourceObjects.erase( name );
+			transformSourceStates.erase( name );
+		};
 		return true;
 	}
 
@@ -11729,6 +11737,7 @@ bool Job::PrepareTransformSourceEdit( const Cst::Document& doc, int index, const
 	if( !parser.Finalize( pose, staging ) || pose.HadHardError() ) return false;
 	const auto state = staging.transformSourceStates.find( name );
 	if( state == staging.transformSourceStates.end() ) return false;
+	animator->CopyAuthoredTransform( target, generated, *staging.keys );
 	commit = [this,name,target,animator,keys=staging.keys,binding=std::move(state->second)]() mutable {
 		// Reuse the exact keys derived from the validated cache generation.
 		// No second read, even when a live producer publishes during the edit.
@@ -11902,6 +11911,7 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 	const Simulation::IReadOnlyCacheSnapshot* held, std::string& error )
 {
 	error.clear();
+	state.derivedPoses = 0;
 	const auto failWith = [&]( const std::string& message ) { error = message; return false; };
 	const std::string& simulation = state.simulation;
 	const std::string& output = state.output;
@@ -11997,6 +12007,7 @@ bool Job::DeriveTransformSourceKeys_( const char* object, TransformSourceState& 
 			++keys;
 		}
 	}
+	state.derivedPoses = keys;
 	GlobalLog()->PrintEx( eLog_Info, "Job::SetObjectTransformSource:: `%s` follows %s.%s[%s]: %u poses from %zu frames%s", object,
 		simulation.c_str(), output.c_str(), body.c_str(), keys, frames.size(), snapshot.Complete() ? "" : " (partial cache)" );
 	return true;

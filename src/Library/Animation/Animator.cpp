@@ -184,6 +184,13 @@ bool Animator::RemoveKeyframes( IKeyframable* element, const String& param, cons
 	return removed;
 }
 
+void Animator::CopyAuthoredTransform( IKeyframable* element, std::size_t generated, ElementTimeline& prepared ) const
+{
+	const auto current = elements.find( element );
+	if( current != elements.end() )
+		current->second->CopyAuthoredTransform( DEFAULT_ANIM_NAME, generated, prepared );
+}
+
 // Nothing is parsed or evaluated at commit. The staged keys already target
 // element. Replace only its two derived tracks, leaving unrelated parameters
 // and all named animations untouched.

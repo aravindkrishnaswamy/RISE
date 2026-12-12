@@ -475,6 +475,7 @@ namespace RISE
 			std::string	simulation, output, body;
 			double		p0[3] = { 0, 0, 0 };
 			double		O0[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+			std::size_t derivedPoses = 0;   //!< generated prefix of each default transform track
 			std::string	authoredPosition, authoredOrientation;	//!< the authored pose as keyframe values
 			std::string	stamp;									//!< the cache generation the keys came from ("" = none)
 		};

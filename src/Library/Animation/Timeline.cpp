@@ -137,11 +137,27 @@ bool Timeline::InsertKeyframe(
 	GlobalLog()->PrintNew( kf, __FILE__, __LINE__, "keyframe" );
 	safe_release( pKF );
 
+	AppendKeyframe( kf );
+	return true;
+}
+
+void Timeline::AppendKeyframe( Keyframe* kf )
+{
+	if( paramname == "position" || paramname == "orientation" ) transformOrder.push_back( kf );
 	keyframes.push_back( kf );
 	std::sort( keyframes.begin(), keyframes.end(), &Keyframe::KeyframeCompare );
 	EvaluateRange();
 	CreateRuntimeKeyframesList();
-	return true;
+}
+
+void Timeline::CopyAuthoredKeys( std::size_t generated, Timeline& dst ) const
+{
+	for( std::size_t i = generated; i < transformOrder.size(); ++i ) {
+		const Keyframe& src = *transformOrder[i];
+		auto* key = new Keyframe( src.param, src.time, src.pInterp );
+		GlobalLog()->PrintNew( key, __FILE__, __LINE__, "keyframe" );
+		dst.AppendKeyframe( key );
+	}
 }
 
 void Timeline::EvaluateRange( )

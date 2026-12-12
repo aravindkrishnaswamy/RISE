@@ -107,6 +107,8 @@ namespace RISE
 			//! and the caller re-poses it afterwards.  Not on IAnimator: a
 			//! simulation refresh replaces a transform_source object's keys.
 			bool RemoveKeyframes( IKeyframable* element, const String& param, const String& animation );
+			//! Replay explicit keys after the new source poses, in declaration order.
+			void CopyAuthoredTransform( IKeyframable* element, std::size_t generated, ElementTimeline& prepared ) const;
 			//! Replace derived position/orientation in the default animation.
 			void ReplaceTransformKeys( IKeyframable* element, ElementTimeline& prepared );
 			bool DeclareAnimation(

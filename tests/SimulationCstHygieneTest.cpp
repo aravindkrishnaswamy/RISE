@@ -214,7 +214,8 @@ int main() {
 			out << "RISE ASCII SCENE 7\nsimulation_cache\n{\nname drop\ncache " << root.string() << "\n}\n"
 				"sphere_geometry\n{\nname sphere\nradius 0.1\n}\n"
 				"standard_object\n{\nname first\ngeometry sphere\nposition 1 0 0\ntransform_source drop.bodies[ball]\n}\n"
-				"rigid_simulation\n{\nname late\nbody ball sphere 0.1\n}\n";
+				"rigid_simulation\n{\nname late\nbody ball sphere 0.1\n}\n"
+				"timeline\n{\nelement first\nparam position\ntime 2\nvalue 9 0 0\n}\n";
 		}
 		auto* job = new Job();
 		Check(job->LoadAsciiSceneViaCst(path.c_str()), "cached transform fixture loads");
@@ -231,6 +232,9 @@ int main() {
 		Check(rebound == 1 && follows(6), "switching to another body replaces its motion");
 		const int invalid = job->ApplyCstParamEdit("first", "object", "transform_source", 0, "drop.bodies[missing]");
 		Check(invalid == 0 && follows(6), "missing cached body leaves the last accepted motion intact");
+		job->GetScene()->GetAnimator()->EvaluateAtTime(2);
+		Check(job->GetObjects()->GetItem("first")->GetFinalTransformMatrix()._30 == 9,
+			"explicit key after generated poses survives a cached rebind");
 		auto current = std::make_shared<CacheSnapshot>();
 		Check(CacheSnapshot::Open(root, budget, *current, error), "live transform snapshot opens");
 		unsigned reads = 0;
@@ -241,6 +245,43 @@ int main() {
 		const int forward = job->ApplyCstParamEdit("first", "object", "transform_source", 0, "late.bodies[ball]");
 		Check(forward == 0 && follows(7) && text == SerializeCst(*job->GetCstDocument()),
 			"an edit cannot create a forward reference that would fail on reload");
+		job->release();
+	}
+	{
+		// A source can coexist with explicit default tracks, including ones
+		// with non-linear interpolation. Rebind and clear must match reload.
+		const auto path = TestSupport::ScratchTestRoot("rise-cst-authored-") + ".RISEscene";
+		{
+			std::ofstream out(path);
+			out << "RISE ASCII SCENE 7\nrigid_simulation\n{\nname drop\nbody ball sphere 0.1\nbody orb sphere 0.1\n}\n"
+				"sphere_geometry\n{\nname sphere\nradius 0.1\n}\n"
+				"standard_object\n{\nname first\ngeometry sphere\ntransform_source drop.bodies[ball]\n}\n"
+				"timeline\n{\nelement first\nparam position\ninterpolator cosine\ntime 0\nvalue 0 0 0\ntime 1\nvalue 7 0 0\n}\n"
+				"timeline\n{\nelement first\nparam orientation\ntime 0\nvalue 0 0 0\ntime 1\nvalue 0 0 54\n}\n";
+		}
+		auto* job = new Job();
+		Check(job->LoadAsciiSceneViaCst(path.c_str()), "source with authored timeline loads");
+		const auto* original = job->GetObjects()->GetItem("first");
+		auto matchesReload = [&](const char* parameter, const char* value) {
+			const int edited = job->ApplyCstParamEdit("first", "object", parameter, 0, value);
+			std::ofstream(path) << SerializeCst(*job->GetCstDocument());
+			auto* reloaded = new Job();
+			bool ok = edited == 1 && original == job->GetObjects()->GetItem("first") &&
+				reloaded->LoadAsciiSceneViaCst(path.c_str());
+			for (const double time : {0., 0.25, 1.}) {
+				if (!ok) break;
+				job->GetScene()->GetAnimator()->EvaluateAtTime(time);
+				reloaded->GetScene()->GetAnimator()->EvaluateAtTime(time);
+				const auto& a = original->GetFinalTransformMatrix();
+				const auto& b = reloaded->GetObjects()->GetItem("first")->GetFinalTransformMatrix();
+				ok = a._30 == b._30 && a._00 == b._00 && a._01 == b._01 && (time != 1 || a._30 == 7);
+			}
+			reloaded->release();
+			return ok;
+		};
+		Check(matchesReload("position", "3 0 0"), "position edit keeps authored motion on a source");
+		Check(matchesReload("transform_source", "drop.bodies[orb]"), "rebind keeps authored motion");
+		Check(matchesReload("transform_source", "none"), "clear keeps authored motion");
 		job->release();
 	}
  std::cout<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;
