@@ -2642,6 +2642,18 @@ bool SceneEditor::RouteAgentChunkCrud_( const SceneEdit& edit, bool forInsertOp,
 		r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), edit.agentChunkIndex,
 		                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
 		                                  diagBuf, sizeof( diagBuf ) );
+		// 2026-12-11 (doc 94 Q3 fix round): the recorded index can be stale after a whole-document text
+		// replace re-parsed the document (the same flaw the insert's inverse had).  The restore clamps and
+		// glue-guards, so it never refuses for range; but at a stale position the chunk could sit before
+		// something it names, which does not derive.  Nothing can name a removed chunk, so the document's end
+		// always derives when the chunk itself does: try there before refusing.
+		const RISE::Cst::Document* cur = ( r == 0 ) ? mJob->GetCstDocument() : nullptr;
+		if( cur && edit.agentChunkIndex < RISE::Cst::DocItemCount( *cur ) ) {
+			diagBuf[0] = '\0';
+			r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), RISE::Cst::DocItemCount( *cur ),
+			                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+			                                  diagBuf, sizeof( diagBuf ) );
+		}
 	}
 	else
 	{
@@ -3910,7 +3922,7 @@ bool SceneEditor::Apply( const SceneEdit& editIn )
 	return true;
 }
 
-bool SceneEditor::Undo()
+bool SceneEditor::UndoStep_()
 {
 	DirtyChangeNotifier _notifier( this );
 	SceneEdit edit;
@@ -4031,6 +4043,41 @@ void SceneEditor::NoteHistoryRefusal_( const SceneEdit& edit, bool forward, cons
 			               "dependency, then " ) + verb + " again."
 			: std::string( "This step can no longer be " ) + ( forward ? "redone" : "undone" ) +
 			  " automatically -- make the change by hand if you still want it." );
+	GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: %s", mHistoryNotice.c_str() );
+}
+
+// 2026-12-11 (doc 94 Q3 fix round): EVERY refused history step tells the user why -- a refusal used to be
+// silent unless it came from an agent batch, so a stuck step read as a dead Cmd-Z while the Edit menu kept
+// offering it.  The reason is what the refused step logged (a byte check, a derive diagnostic, a drift
+// guard), collected while it ran.  The batch path's own, more specific notice is kept when it set one.
+bool SceneEditor::Undo()
+{
+	const bool hadStep = mHistory.UndoDepth() > 0;
+	ScopedLogCapture capture;
+	const std::size_t mark = ScopedLogCapture::Mark();
+	const bool ok = UndoStep_();
+	if( !ok && hadStep && mHistoryNotice.empty() ) NoteRefusedStep_( /*forward*/ false, ScopedLogCapture::ReasonSince( mark ) );
+	return ok;
+}
+
+bool SceneEditor::Redo()
+{
+	const bool hadStep = mHistory.RedoDepth() > 0;
+	ScopedLogCapture capture;
+	const std::size_t mark = ScopedLogCapture::Mark();
+	const bool ok = RedoStep_();
+	if( !ok && hadStep && mHistoryNotice.empty() ) NoteRefusedStep_( /*forward*/ true, ScopedLogCapture::ReasonSince( mark ) );
+	return ok;
+}
+
+void SceneEditor::NoteRefusedStep_( bool forward, const std::string& why )
+{
+	// The refused step is back on top of its stack (the refusal restored it), so its label is the menu's.
+	const std::string label( forward ? mHistory.LabelForRedo() : mHistory.LabelForUndo() );
+	const std::string verb = forward ? "Redo" : "Undo";
+	mHistoryNotice = verb + " of \"" + label + "\" was refused and nothing changed: " +
+		( why.empty() ? std::string( "the scene no longer matches what this step recorded" ) : why ) +
+		".  The step stays in the history; make the change by hand if you still want it.";
 	GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: %s", mHistoryNotice.c_str() );
 }
 
@@ -5055,7 +5102,7 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 	return true;
 }
 
-bool SceneEditor::Redo()
+bool SceneEditor::RedoStep_()
 {
 	DirtyChangeNotifier _notifier( this );
 	SceneEdit edit;

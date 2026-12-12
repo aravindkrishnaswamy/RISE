@@ -3452,19 +3452,14 @@ static void TestQ1Q3( const std::string& scenePath )
 
 	// --- nothing to undo.
 	{
+		// Every step undoes, including inserts recorded before the revert_to_revision and the orbit drag above
+		// re-parsed the document (the stale-index Cmd-Z, fixed in this round).
 		for( int i = 0; i < 100 && depth() > 0; ++i ) {
 			const JsonValue u = call( sid, "undo", "{}" );
-			if( !ok( u ) ) {
-				// The window refused the step: so does the user's Cmd-Z, and the answer says why (not "see log").
-				Check( u.get( "reason" ).asString() == "refused" && !u.get( "retriable" ).asBool( true ) &&
-				       u.get( "message" ).asString().find( "would be" ) != std::string::npos &&
-				       u.get( "message" ).asString().find( "no longer matches" ) != std::string::npos,
-				       "Q3 a step the window refuses is refused with the log's reason: " + msg( u ) );
-				Check( !C.Undo(), "Q3 parity: the user's Cmd-Z refuses the same step" );
-				break;
-			}
+			if( !ok( u ) ) { Check( false, "Q3 every step of the history undoes: " + msg( u ) ); break; }
 		}
-		if( depth() == 0 ) refused( "undo", "nothing_to_undo", false, "undo with nothing left" );
+		Check( depth() == 0, "Q3 MONEY: the whole history undoes (no step stuck behind a re-parse)" );
+		refused( "undo", "nothing_to_undo", false, "undo with nothing left" );
 	}
 
 	// --- Revoke: an undo accepted for dispatch when the user revokes does not land; Revoke re-applies nothing.

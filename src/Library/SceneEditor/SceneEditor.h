@@ -342,6 +342,10 @@ namespace RISE
 		IJob*                         mJob;                   // borrowed; nullable
 		std::string                   mHistoryNotice;
 		void NoteHistoryRefusal_( const SceneEdit& edit, bool forward, const std::string& why, bool fixable );
+		//! Doc 94 Q3 fix round: Undo / Redo wrap these, and give every refused step a notice (NoteRefusedStep_).
+		bool UndoStep_();
+		bool RedoStep_();
+		void NoteRefusedStep_( bool forward, const std::string& why );
 		EditHistory  mHistory;
 		DirtyScope   mLastScope;
 		int          mCompositeDepth;

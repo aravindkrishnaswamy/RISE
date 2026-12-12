@@ -662,6 +662,125 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2b (doc 94 Q3 fix round): Cmd-Z past a whole-document text replace.
+	// Duplicate (an inserted chunk), then Duplicate Node in the material
+	// graph (a whole-document text swap, which re-parses and merges the
+	// insert's separators), then Cmd-Z twice: the second Cmd-Z used to be
+	// refused forever ("atIndex ... out of range"), with no notice and the
+	// Edit menu still offering it.  Also: the user's Duplicate is labelled
+	// as the user's action, not "Agent Insert Chunk".
+	//------------------------------------------------------------------
+	void TestUndoPastDocumentSwap()
+	{
+		std::printf( "T2b: Cmd-Z past a Duplicate Node reaches an earlier Duplicate...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2b.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2b fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const auto text = [&]() {
+			const RISE::Cst::Document* d = pJob->GetCstDocument();
+			return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		};
+		const std::string original = text();
+
+		String dupName;
+		const SceneEditController::AgentCommitResult dup =
+			ctrl.DuplicateEntity( Category::Material, String( "mat_diffuse" ), &dupName );
+		Check( dup.applied, "T2b the user duplicates mat_diffuse (" + std::string( dup.message.c_str() ) + ")" );
+		const std::string dupLabel( ctrl.UndoLabel().c_str() );
+		Check( dupLabel == "Duplicate mat_diffuse",
+			"T2b the user's Duplicate is labelled as theirs, not as an agent's (" + dupLabel + ")" );
+		const std::string afterDup = text();
+
+		const SceneEditController::DuplicateResult node =
+			ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_albedo" ), nullptr );
+		Check( node.commit.applied, "T2b the user duplicates the painter node (" + std::string( node.commit.message.c_str() ) + ")" );
+		const std::string afterNode = text();
+
+		Check( ctrl.Undo() && text() == afterDup, "T2b the first Cmd-Z takes the Duplicate Node back" );
+		const bool second = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		Check( second && text() == original,
+			"T2b MONEY: the second Cmd-Z takes the Duplicate back, byte for byte (" + notice + ")" );
+		Check( notice.empty() && std::string( ctrl.UndoLabel().c_str() ).empty(), "T2b no notice, and nothing left to undo" );
+		Check( ctrl.Redo() && text() == afterDup, "T2b Shift-Cmd-Z brings the Duplicate back" );
+		Check( ctrl.Redo() && text() == afterNode, "T2b ... and the Duplicate Node" );
+		Check( ctrl.Undo() && ctrl.Undo() && text() == original, "T2b and both undo again" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2c (doc 94 Q3 fix round): the same for a single REMOVE's undo, and
+	// for a remove whose recorded index is past a chunk it depends on.
+	//------------------------------------------------------------------
+	void TestUndoRemovePastDocumentSwap()
+	{
+		std::printf( "T2c: Cmd-Z of a Delete past a Duplicate Node...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2c.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2c fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const auto text = [&]() {
+			const RISE::Cst::Document* d = pJob->GetCstDocument();
+			return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		};
+		const std::string original = text();
+		const SceneEditController::AgentCommitResult del = ctrl.RemoveEntity( Category::Light, String( "lgt_unused" ) );
+		Check( del.applied, "T2c the user deletes lgt_unused (" + std::string( del.message.c_str() ) + ")" );
+		const std::string delLabel( ctrl.UndoLabel().c_str() );
+		Check( delLabel == "Delete lgt_unused", "T2c the user's Delete is labelled as theirs (" + delLabel + ")" );
+		const SceneEditController::DuplicateResult node =
+			ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_albedo" ), nullptr );
+		Check( node.commit.applied, "T2c the user duplicates the painter node" );
+		Check( ctrl.Undo(), "T2c the first Cmd-Z takes the Duplicate Node back" );
+		const bool second = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		const std::string now = text();
+		Check( second && now.find( "lgt_unused" ) != std::string::npos,
+			"T2c MONEY: the second Cmd-Z brings the light back (" + notice + ")" );
+		Check( now == original, "T2c ... byte for byte" );
+		Check( ctrl.Redo() && text().find( "lgt_unused" ) == std::string::npos, "T2c Shift-Cmd-Z deletes it again" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2d (doc 94 Q3 fix round): a removed chunk whose recorded position no
+	// longer derives (it would now sit before the painter it names) is put
+	// back at the document's end instead of refusing forever.  The record is
+	// pushed by hand: a re-parse only ever moves the recorded index later, so
+	// no user sequence reaches this; any other out-of-band shift would.
+	//------------------------------------------------------------------
+	void TestUndoRemoveAtStalePosition()
+	{
+		std::printf( "T2d: Cmd-Z of a Delete whose recorded position no longer derives...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2d.RISEscene" );
+		Job* pJob = LoadScene( kBaseScene, tmp );
+		Check( pJob != nullptr, "T2d fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const String bytes( "lambertian_material\n{\nname mat_extra\nreflectance pnt_albedo\n}\n" );
+		ctrl.Editor().PushAgentChunkCrudEdit( /*isInsert*/ false, String( "mat_extra" ), String( "lambertian_material" ),
+		                                      bytes, /*docIndex*/ 0, /*wasRasterizer*/ false );
+		const bool undone = ctrl.Undo();
+		const std::string notice = ctrl.ConsumeHistoryNotice();
+		const RISE::Cst::Document* d = pJob->GetCstDocument();
+		const std::string now = d ? RISE::Cst::SerializeCst( *d ) : std::string();
+		Check( undone && now.find( "name mat_extra" ) != std::string::npos &&
+		       now.find( "name mat_extra" ) > now.find( "name pnt_albedo" ),
+		       "T2d MONEY: the material comes back, after the painter it names (" + notice + ")" );
+		Check( NameInCategory( ctrl, Category::Material, "mat_extra" ), "T2d ... and is a live material" );
+
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -1703,6 +1822,9 @@ static int RunTests()
 	TestAllTemplatesInstantiate();
 	TestObjectBootstrapMaterial();
 	TestDuplicateRoundTrip();
+	TestUndoPastDocumentSwap();
+	TestUndoRemovePastDocumentSwap();
+	TestUndoRemoveAtStalePosition();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();
