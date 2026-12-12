@@ -370,7 +370,7 @@ private struct WireRefusalPanel: View {
                     Button {
                         onDuplicateAndRetry()
                     } label: {
-                        Text("Duplicate \u{201c}\(state.sourceName)\u{201d} & Retry")
+                        Text("Duplicate \u{201c}\(state.target.nodeName)\u{201d} & Retry")
                             .foregroundColor(Theme.textOnAccent)
                             .padding(.horizontal, 10).padding(.vertical, 5)
                             .background(Theme.accent)
@@ -1456,22 +1456,52 @@ struct NodeGraphCanvas: View {
         scheduleReload(debounced: false, force: true)
     }
 
-    /// The SharedTarget escape hatch (S19/S20), made interactive: fork
-    /// the dragged SOURCE node via `-duplicateGraphNode`, then retry the
-    /// exact same rewire against the fork's deduped name -- the fork
-    /// solely owns whatever the original shared, so the retry lands
-    /// Clean.
+    /// The SharedTarget escape hatch (S19/S20), made interactive and matching
+    /// the library flow (RewireConnectionTest 1c'): the node the refusal names
+    /// is the shared TARGET, so fork THAT via `-duplicateGraphNode`, re-point
+    /// the REQUESTING consumer (the target's parent the user is working from)
+    /// at the fork, then retry the exact same rewire on the fork, which it now
+    /// solely owns, so the retry lands Clean. The dragged source is never
+    /// duplicated.
     private func retryWithDuplicate(_ refusal: WireRefusalState) {
         guard let bridge, refusal.originBridge === bridge else { wireRefusal = nil; return }
-        let dup = bridge.duplicateGraphNode(category: refusal.sourceCategory, name: refusal.sourceName)
+        let target = refusal.target
+        guard let targetNode = snapshot.nodes.first(where: { $0.handle == target.nodeHandle }) else {
+            presentGraphAlert(title: "Couldn't duplicate \"\(target.nodeName)\"",
+                               message: "The graph changed since the wire was refused; drag again.")
+            wireRefusal = nil
+            return
+        }
+        // The requesting consumer: the target's one parent, or the selected
+        // node when it is one of several.
+        let parents = targetNode.inEdges.filter { $0.otherNodeIndex >= 0 && $0.otherNodeIndex < snapshot.nodes.count }
+        let selectedParent = parents.first { snapshot.nodes[$0.otherNodeIndex].handle == selectedHandle }
+        guard let parent = parents.count == 1 ? parents[0] : selectedParent else {
+            presentGraphAlert(title: "Which consumer should get the copy?",
+                               message: "\"\(target.nodeName)\" is used by \(parents.count) nodes. Select the node you are editing (or switch to Focused view) and try again.")
+            return
+        }
+        let consumer = snapshot.nodes[parent.otherNodeIndex]
+        let dup = bridge.duplicateGraphNode(category: target.nodeCategory, name: target.nodeName)
         guard let dup, dup.applied, !dup.newName.isEmpty else {
-            presentGraphAlert(title: "Couldn't duplicate \"\(refusal.sourceName)\"",
+            presentGraphAlert(title: "Couldn't duplicate \"\(target.nodeName)\"",
                                message: dup?.message.isEmpty == false ? dup!.message : "The duplicate was refused.")
             return
         }
         wireRefusal = nil
         refreshTrigger &+= 1
-        commitRewire(sourceHandle: refusal.sourceHandle, sourceName: dup.newName, sourceCategory: refusal.sourceCategory, target: refusal.target, bridge: bridge)
+        guard let repoint = bridge.rewireConnection(
+            targetCategory: consumer.category, targetName: consumer.name, param: parent.paramName,
+            occurrence: parent.occurrence, newRefCategory: target.nodeCategory, newRefName: dup.newName),
+              repoint.applied else {
+            presentGraphAlert(title: "Couldn't point \"\(consumer.name)\" at the copy",
+                               message: "The copy \"\(dup.newName)\" was made but \"\(consumer.name)\" still uses \"\(target.nodeName)\". Undo, or wire again.")
+            scheduleReload(debounced: false, force: true)
+            return
+        }
+        let forkTarget = WirePortTarget(nodeHandle: 0, nodeName: dup.newName, nodeCategory: target.nodeCategory,
+                                        paramName: target.paramName, occurrence: target.occurrence, anchor: target.anchor)
+        commitRewire(sourceHandle: refusal.sourceHandle, sourceName: refusal.sourceName, sourceCategory: refusal.sourceCategory, target: forkTarget, bridge: bridge)
     }
 
     // MARK: - S21: delete / duplicate
