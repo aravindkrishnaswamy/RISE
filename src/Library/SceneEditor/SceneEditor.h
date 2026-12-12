@@ -244,6 +244,12 @@ namespace RISE
 		void PushAgentReplaceGeometryEdit(
 			const String& objectName, const String& priorDocText, const String& postDocText );
 
+		//! Doc 94 Q3 leftovers: fold everything recorded since `seq` (EditHistory::NextSeq() taken before the
+		//! action) and the action's unrecorded Document changes into ONE step: the whole document before and
+		//! after, swapped byte for byte on Undo / Redo (the AgentReplaceGeometry route), labelled `label`.
+		void FoldIntoDocumentSwap( unsigned long long seq, const std::string& label,
+		                           const String& priorDocText, const String& postDocText );
+
 		//! Record an already-applied positioned Duplicate-node fork as one EditHistory
 		//! entry using byte-exact `priorDocText`/`postDocText` (docs/gui/NODE_GRAPH_CANVAS.md §6;
 		//! caller marks dirty).

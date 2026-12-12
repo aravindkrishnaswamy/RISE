@@ -86,6 +86,10 @@ namespace RISE
 		//! depth -- only the redo stack needs clearing.  No-op when the redo stack is empty.
 		void ClearRedo();
 
+		//! Doc 94 Q3 leftovers: drop the undo records pushed since `seq` (NextSeq() taken before), whose changes
+		//! the caller is about to fold into ONE record it pushes next.  The redo stack is left as it is.
+		void DiscardUndoSince( unsigned long long seq );
+
 		//! Drop everything.
 		void Clear();
 

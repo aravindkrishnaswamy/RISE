@@ -54,6 +54,7 @@
 #endif
 #endif
 #include <string>
+#include <functional>
 #include <vector>
 
 #include "../src/Library/Job.h"
@@ -882,7 +883,7 @@ namespace
 		const unsigned kSeeds[] = { 1u, 7u, 13u, 42u, 101u, 202u, 303u, 404u, 555u, 909u,
 		                            11u, 23u, 37u, 59u, 71u, 97u, 131u, 257u, 613u, 1024u };
 		const int kSteps = 24;
-		int exactSteps = 0, inexactSteps = 0, opsApplied = 0;
+		int exactSteps = 0, inexactSteps = 0, opsApplied = 0, envOps = 0;
 		for( const unsigned seed : kSeeds ) {
 			const std::string tmp = TempPath( "entitytemplates_probe.RISEscene" );
 			Job* pJob = LoadScene( kAnchorScene, tmp );
@@ -917,6 +918,22 @@ namespace
 						if( !painters.empty() ) ctrl.RemoveEntity( Category::Painter, String( painters[ rnd( static_cast<unsigned>( painters.size() ) ) ].c_str() ) );
 						else if( !lights.empty() ) ctrl.RemoveEntity( Category::Light, String( lights[0].c_str() ) );
 					}
+					// Doc 94 Q3 leftovers: the Environment panel's actions, each one step.
+					if( rnd( 2 ) == 0 ) {
+						SceneEditController::EnvironmentInfo env;
+						ctrl.GetEnvironment( env );
+						const std::string hdri = TempPath( rnd( 2 ) ? "probe_env_a.hdr" : "probe_env_b.exr" );
+						const unsigned envBefore = ctrl.Editor().History().UndoDepth();
+						switch( rnd( 6 ) ) {
+							case 0:  if( !env.hasEnvironment ) ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ); break;
+							case 1:  ctrl.SetEnvironmentScale( 0.5 + 0.25 * rnd( 8 ) ); break;
+							case 2:  ctrl.SetEnvironmentOrient( 10.0 * rnd( 9 ), 15.0 * rnd( 6 ), 0.0 ); break;
+							case 3:  ctrl.SetEnvironmentBackground( !env.background ); break;
+							case 4:  ctrl.SetEnvironmentFile( String( hdri.c_str() ) ); break;
+							default: ctrl.RemoveEnvironment(); break;
+						}
+						if( ctrl.Editor().History().UndoDepth() == envBefore + 1 ) ++envOps;
+					}
 					if( ctrl.Editor().History().UndoDepth() == before ) continue;
 					++opsApplied;
 					std::string why;
@@ -931,8 +948,8 @@ namespace
 			pJob->release();
 			std::remove( tmp.c_str() );
 		}
-		std::printf( "  probe: %d seeds, %d operations landed, %d steps checked exact, %d inexact\n",
-		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, exactSteps, inexactSteps );
+		std::printf( "  probe: %d seeds, %d operations landed (%d of them with an environment step), %d steps checked exact, %d inexact\n",
+		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, envOps, exactSteps, inexactSteps );
 		Check( inexactSteps == 0 && exactSteps >= 50, "T2f MONEY: every step of every sequence undoes and redoes exactly (" +
 		       std::to_string( exactSteps ) + " steps)" );
 	}
@@ -1141,6 +1158,72 @@ namespace
 		ctrl.ForTest_SetSelection( Category::Light, String( "lgt_two" ) );
 		Check( ctrl.SetPropertyForCategory( Category::Light, String( "position" ), String( "4 5 6" ) ) &&
 		       ctrl.Undo() && DocText( pJob ) == original, "T2k the original light's move undoes byte for byte too" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2l (doc 94 Q3 leftovers): every Environment panel action -- add,
+	// intensity, rotation, background, swap file, remove -- is ONE labelled
+	// history step whose undo and redo give the document back byte for byte
+	// (and the live environment with it).  The radiance_* edits used to
+	// record nothing: an undo left the rasterizer's text changed.
+	//------------------------------------------------------------------
+	void TestEnvironmentStepsUndo()
+	{
+		std::printf( "T2l: the Environment panel's actions undo and redo byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2l.RISEscene" );
+		Job* pJob = LoadScene( kAnchorScene, tmp );
+		Check( pJob != nullptr, "T2l fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		const std::string hdriA = TempPath( "t2l_env_a.hdr" );
+		const std::string hdriB = TempPath( "t2l_env_b.exr" );
+		struct Step { const char* label; std::function<bool()> run; };
+		const std::vector<Step> steps = {
+			{ "Add Environment",             [&]{ return ctrl.AddEnvironment( String( hdriA.c_str() ), nullptr ).applied; } },
+			{ "Set Environment Intensity",   [&]{ return ctrl.SetEnvironmentScale( 2.5 ); } },
+			{ "Rotate Environment",          [&]{ return ctrl.SetEnvironmentOrient( 30.0, 45.0, 0.0 ); } },
+			{ "Hide Environment Background", [&]{ return ctrl.SetEnvironmentBackground( false ); } },
+			{ "Set Environment",             [&]{ return ctrl.SetEnvironmentFile( String( hdriB.c_str() ) ); } },
+			{ "Remove Environment",          [&]{ return ctrl.RemoveEnvironment(); } },
+		};
+		for( const Step& st : steps ) {
+			const std::string label( st.label );
+			const std::string before = DocText( pJob );
+			SceneEditController::EnvironmentInfo envBefore;
+			ctrl.GetEnvironment( envBefore );
+			const unsigned depth = ctrl.Editor().History().UndoDepth();
+			Check( st.run(), "T2l (premise) " + label + " applies" );
+			const std::string after = DocText( pJob );
+			SceneEditController::EnvironmentInfo envAfter;
+			ctrl.GetEnvironment( envAfter );
+			Check( after != before, "T2l (premise) " + label + " changed the document" );
+			Check( ctrl.Editor().History().UndoDepth() == depth + 1, "T2l MONEY: " + label + " is ONE history step" );
+			Check( std::string( ctrl.UndoLabel().c_str() ).find( label ) != std::string::npos,
+			       "T2l " + label + " is labelled (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+			Check( ctrl.Undo() && DocText( pJob ) == before, "T2l MONEY: " + label + " undoes byte for byte" );
+			SceneEditController::EnvironmentInfo envUndone;
+			ctrl.GetEnvironment( envUndone );
+			Check( envUndone.hasEnvironment == envBefore.hasEnvironment && envUndone.scale == envBefore.scale &&
+			       envUndone.background == envBefore.background &&
+			       std::string( envUndone.painterName.c_str() ) == std::string( envBefore.painterName.c_str() ),
+			       "T2l " + label + "'s undo gives the live environment back too" );
+			Check( ctrl.Redo() && DocText( pJob ) == after, "T2l MONEY: " + label + " redoes byte for byte" );
+			SceneEditController::EnvironmentInfo envRedone;
+			ctrl.GetEnvironment( envRedone );
+			// (After a Remove the live radiance_scale / _background keep their values while the document drops
+			// them -- they act on no map; the redo, a re-derive, reads the document's defaults.  So only a bound
+			// environment's values are compared.)
+			Check( envRedone.hasEnvironment == envAfter.hasEnvironment &&
+			       std::string( envRedone.painterName.c_str() ) == std::string( envAfter.painterName.c_str() ) &&
+			       ( !envAfter.hasEnvironment ||
+			         ( envRedone.scale == envAfter.scale && envRedone.background == envAfter.background ) ),
+			       "T2l " + label + "'s redo gives the live environment back too" );
+		}
+		std::string why;
+		Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2l the whole sequence undoes and redoes exactly: " + why );
 		pJob->release();
 		std::remove( tmp.c_str() );
 	}
@@ -2191,6 +2274,7 @@ static int RunTests()
 	TestDeleteUndoAmbiguousNeighbour();
 	TestRedoFromTheChunkAfter();
 	TestLightEditIrregularSpacing();
+	TestEnvironmentStepsUndo();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

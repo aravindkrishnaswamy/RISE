@@ -119,6 +119,14 @@ void EditHistory::ClearRedo()
 	mRedoStack.clear();
 }
 
+void EditHistory::DiscardUndoSince( const unsigned long long seq )
+{
+	while( !mUndoStack.empty() && mUndoStack.back().historySeq >= seq ) {
+		mCurrentBytes -= HeavyPayloadBytes_( mUndoStack.back() );
+		mUndoStack.pop_back();
+	}
+}
+
 void EditHistory::Clear()
 {
 	mUndoStack.clear();

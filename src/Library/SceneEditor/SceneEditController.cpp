@@ -18917,26 +18917,75 @@ bool SceneEditController::SetEnvironmentRadianceParam_( const char* paramName, c
 	return true;
 }
 
+// Doc 94 Q3 leftovers: every Environment panel action is ONE labelled history step whose Undo and Redo give the
+// document back byte for byte.  The radiance_* edits are Document mirrors with no history of their own (their undo
+// left the rasterizer's text changed), and Add / Set file are an insert or a param edit PLUS such a mirror.  So
+// the action runs between a snapshot of the document and the history marker, and what it recorded and what it
+// did not are folded into one whole-document swap (SceneEditor::FoldIntoDocumentSwap).  The admission lock is
+// held across, so no other commit falls inside the fold.  A legacy scene (no retained Document) is unchanged.
+SceneEditController::EnvironmentStep_::EnvironmentStep_( SceneEditController& c, const char* label )
+: mController( c ), mLabel( label ), mAdmission( c.mRenderAdmissionMutex )
+{
+	std::lock_guard<std::mutex> lk( c.mMutex );
+	const RISE::Cst::Document* doc = c.mJob.HasRetainedCstDocument() ? c.mJob.GetCstDocument() : nullptr;
+	if( !doc ) return;
+	mPrior  = RISE::Cst::SerializeCst( *doc );
+	mMarker = c.mEditor.History().NextSeq();
+	mArmed  = true;
+}
+
+void SceneEditController::EnvironmentStep_::Finish()
+{
+	if( !mArmed ) return;
+	mArmed = false;
+	{
+		std::lock_guard<std::mutex> lk( mController.mMutex );
+		const RISE::Cst::Document* doc = mController.mJob.HasRetainedCstDocument() ? mController.mJob.GetCstDocument() : nullptr;
+		if( !doc ) return;
+		const std::string post = RISE::Cst::SerializeCst( *doc );
+		if( post == mPrior ) return;   // nothing changed: no step
+		mController.mEditor.FoldIntoDocumentSwap( mMarker, mLabel, String( mPrior.c_str() ), String( post.c_str() ) );
+	}
+	mController.mEditor.DrainDirtyNotification();
+}
+
 bool SceneEditController::SetEnvironmentScale( double scale )
 {
 	char buf[64];
 	std::snprintf( buf, sizeof(buf), "%g", scale );
-	return SetEnvironmentRadianceParam_( "radiance_scale", buf );
+	EnvironmentStep_ step( *this, "Set Environment Intensity" );
+	const bool ok = SetEnvironmentRadianceParam_( "radiance_scale", buf );
+	step.Finish();
+	return ok;
 }
 
 bool SceneEditController::SetEnvironmentBackground( bool background )
 {
-	return SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
+	EnvironmentStep_ step( *this, background ? "Show Environment Background" : "Hide Environment Background" );
+	const bool ok = SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
+	step.Finish();
+	return ok;
 }
 
 bool SceneEditController::SetEnvironmentOrient( double xDeg, double yDeg, double zDeg )
 {
 	char buf[96];
 	std::snprintf( buf, sizeof(buf), "%g %g %g", xDeg, yDeg, zDeg );
-	return SetEnvironmentRadianceParam_( "radiance_orient", buf );
+	EnvironmentStep_ step( *this, "Rotate Environment" );
+	const bool ok = SetEnvironmentRadianceParam_( "radiance_orient", buf );
+	step.Finish();
+	return ok;
 }
 
 bool SceneEditController::SetEnvironmentFile( const String& absPath )
+{
+	EnvironmentStep_ step( *this, "Set Environment" );   // doc 94 Q3 leftovers: one step (see EnvironmentStep_)
+	const bool ok = SetEnvironmentFileInner_( absPath );
+	step.Finish();
+	return ok;
+}
+
+bool SceneEditController::SetEnvironmentFileInner_( const String& absPath )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	const UserActionLabelScope_ userAction( std::string( "Set Environment" ) );   // doc 94 Q3 fix round
@@ -18959,6 +19008,14 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 }
 
 SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( const String& hdriPath, String* outPainterName )
+{
+	EnvironmentStep_ step( *this, "Add Environment" );   // doc 94 Q3 leftovers: one step (see EnvironmentStep_)
+	const AgentCommitResult r = AddEnvironmentInner_( hdriPath, outPainterName );
+	step.Finish();
+	return r;
+}
+
+SceneEditController::AgentCommitResult SceneEditController::AddEnvironmentInner_( const String& hdriPath, String* outPainterName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	const UserActionLabelScope_ userAction( std::string( "Add Environment" ) );   // doc 94 Q3 fix round
@@ -19080,6 +19137,14 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( cons
 }
 
 bool SceneEditController::RemoveEnvironment()
+{
+	EnvironmentStep_ step( *this, "Remove Environment" );   // doc 94 Q3 leftovers: one step (see EnvironmentStep_)
+	const bool ok = RemoveEnvironmentInner_();
+	step.Finish();
+	return ok;
+}
+
+bool SceneEditController::RemoveEnvironmentInner_()
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );

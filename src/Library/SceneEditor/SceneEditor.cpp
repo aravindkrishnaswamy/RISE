@@ -4061,6 +4061,22 @@ void SceneEditor::PushAgentRemoveChunksEdit(
 // the forward mutation (Job::ApplyCstReplaceDocumentText) already landed via
 // SceneEditController::ApplyAgentReplaceGeometry before this call, so this only records what a later
 // Undo/Redo needs.  ONE record for the whole composite is the point of the verb.
+void SceneEditor::FoldIntoDocumentSwap( unsigned long long seq, const std::string& label,
+                                        const String& priorDocText, const String& postDocText )
+{
+	mHistory.DiscardUndoSince( seq );
+	SceneEdit edit;
+	edit.op                      = SceneEdit::AgentReplaceGeometry;   // the whole-document swap route
+	edit.objectName              = String( label.c_str() );           // display only
+	edit.propertyValue           = priorDocText;                      // Undo payload
+	edit.prevPropertyValue       = postDocText;                       // Redo payload
+	edit.agentChunkWasRasterizer = false;
+	edit.agentUndoLabel          = label;
+	// cstEntityKind stays EMPTY: MarkEditEntityDirty then marks the boolean CST-head channel (the swap may touch
+	// any chunk), not a per-entity one.
+	mHistory.Push( edit );
+}
+
 void SceneEditor::PushAgentReplaceGeometryEdit(
 	const String& objectName, const String& priorDocText, const String& postDocText )
 {

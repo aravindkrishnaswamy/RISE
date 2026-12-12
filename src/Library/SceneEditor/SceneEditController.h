@@ -2317,6 +2317,25 @@ namespace RISE
 
 		//! Apply live rasterizer radiance param + CST mirror under park (empty `radiance_map` unbinds;
 		//! refuses in open txn or MLT; `*outPersisted` reports whether CST mirror succeeded).
+		//! Doc 94 Q3 leftovers: around an Environment panel action, folds what it did into ONE labelled
+		//! whole-document history step (see the .cpp).  Holds the admission lock for its life.
+		struct EnvironmentStep_
+		{
+			EnvironmentStep_( SceneEditController& c, const char* label );
+			void Finish();
+			SceneEditController&                   mController;
+			std::string                            mLabel;
+			std::unique_lock<std::recursive_mutex> mAdmission;
+			std::string                            mPrior;
+			unsigned long long                     mMarker = 0;
+			bool                                   mArmed = false;
+		private:
+			EnvironmentStep_( const EnvironmentStep_& );
+			EnvironmentStep_& operator=( const EnvironmentStep_& );
+		};
+		bool SetEnvironmentFileInner_( const String& absPath );
+		AgentCommitResult AddEnvironmentInner_( const String& hdriPath, String* outPainterName );
+		bool RemoveEnvironmentInner_();
 		bool SetEnvironmentRadianceParam_( const char* paramName, const std::string& value,
 			bool* outPersisted = nullptr );
 
