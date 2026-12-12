@@ -243,6 +243,49 @@ void StateOnlyVeto() {
  CacheEntry rejected;Check(observations==acceptedObservations&&!g.Snapshot("sink")->FindEntry(acceptedObservations+1,"state",rejected),"state-only rejected prefix exposes neither frames nor callbacks");
 }
 
+// A staggered Jacobi step emits its dose after the receiver has sampled.
+// Equal lifetimes leave one full pulse in flight with no way to consume it.
+void StrandedCarry()
+{
+	std::string error;
+	auto p = Make(32, 0.25, false, false, true);
+	bool ok = true;
+	for (int step = 0; step < 15 && ok; ++step) ok = p.group->StepMacro(error);
+	Check(ok && p.sink->Position().finished && p.sink->Dose() == 14 * 0.25 / 32,
+		"last steady Jacobi step leaves one pulse in flight", error);
+	if (!ok) return;
+	Bytes state;
+	MemoryCheckpointSink stream;
+	ok = p.group->Checkpoint(state, error) && Format(state) == "rise.simulation.group.state.v2"
+		&& p.group->CheckpointTo(stream, error);
+	Check(ok, "terminal carry is checkpointed", error);
+	if (!ok) return;
+	auto resumed = Make(32, 0.25, false, false, true, false);
+	auto streamed = Make(32, 0.25, false, false, true, false);
+	MemoryCheckpointSource source(stream.bytes);
+	ok = resumed.group->Restore(state, error) && streamed.group->RestoreFrom(source, error);
+	Check(ok, "restore both terminal carry formats", error);
+	if (!ok) return;
+	for (auto* group : {p.group.get(), resumed.group.get(), streamed.group.get()}) {
+		Check(!group->Finished(), "undelivered carry prevents successful completion");
+		error.clear();
+		Check(!group->StepMacro(error) && error.find("undelivered") != std::string::npos
+			&& error.find("sink.dose") != std::string::npos, "step diagnoses finished receiver", error);
+		error.clear();
+		Check(!group->Run(error) && error.find("undelivered") != std::string::npos,
+			"Run reports undelivered dose", error);
+		Bytes after;
+		Check(group->Checkpoint(after, error) && after == state, "failure preserves the last accepted checkpoint", error);
+	}
+	error.clear();
+	auto lagged = Make(32, 0.25, false, false, true, true, true, false, true);
+	Check(lagged.group->Run(error) && lagged.group->Finished() && lagged.sink->Dose() == 0.25 / 32,
+		"active receiver drains the completed producer and finishes", error);
+	auto fresh = Make(32, 0.25, false, true, true);
+	Check(fresh.group->Run(error) && fresh.group->Finished() && fresh.sink->Dose() == 15 * 0.25 / 32,
+		"steady fresh delivery finishes normally", error);
+}
+
 void RevCgCarryRollback(bool implicit) {
  SimulationGroup g;std::string e;
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,true);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,true);
@@ -283,6 +326,7 @@ void RevCgCarryRollback(bool implicit) {
 }
 int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
+	StrandedCarry();
  RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}

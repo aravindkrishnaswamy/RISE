@@ -208,6 +208,57 @@ void RevCgClosure(bool implicit,bool fresh,std::uint64_t frames,double fps){
  std::cout<<"revcg closure implicit="<<implicit<<" fresh="<<fresh<<" frames="<<frames<<" fps="<<fps<<" steps="<<steps<<" lost="<<lost<<" delivered="<<got<<" rel="<<(got-lost)/lost<<'\n';
  Check(ok&&m0>0&&lost>0&&std::fabs(got-lost)<=1e-6*lost,"revcg whole-run parcel->group mass closure: "+error);
 }
+
+// Cache samples are interval averages. Sampling the latest grid at a dyadic
+// boundary can miss an entire interval, even at nominally matching rates.
+void CachedParcelDose(double fps, ExchangeOrder order)
+{
+	const V params = Changed(Changed(Changed(Params(), "frames", V::Unsigned(2)),
+		"frame_rate", V::Float(fps)), "ambient_temperature", V::Float(450));
+	std::string error;
+	SimulationGroup producer;
+	bool ok = producer.AddMember("parcels", CreateSolver(ParcelSolverId, error), params, error)
+		&& producer.Configure({}, EmptySceneInputs(), error) && producer.Start(error) && producer.Run(error);
+	const auto snap = ok ? producer.Snapshot("parcels") : nullptr;
+	const double lost = snap ? PointsMass(*snap, 0) - PointsMass(*snap, 1) : 0;
+	Check(ok && lost > 0, "cached parcels publish a nonzero terminal interval " + error);
+	if (!ok || lost <= 0) return;
+
+	PortDeclaration input;
+	for (const auto& port : producer.Description("parcels")->ports)
+		if (port.offers && port.name == "continuum_sources") input = port;
+	const double interval = fps == 24 ? 1.0 / 32 : 1.0 / fps;
+	GroupPolicy policy;
+	policy.order = order;
+	for (bool conserve : {true, false}) {
+		if (!conserve) {
+			input.doseTransfers.clear();
+			for (auto& channel : input.channels) channel.conserveIntegralDose = false;
+		}
+		error.clear();
+		SimulationGroup replay;
+		auto consumer = std::make_unique<ContinuumConsumer>(input, interval);
+		auto* receiver = consumer.get();
+		ok = replay.AddCachedMember("cache", snap, error)
+			&& replay.AddMember("sink", std::move(consumer), V::MapValue({}), error)
+			&& replay.Connect({"cache", "continuum_sources", "sink", "continuum_sources"}, error);
+		Check(ok, "connect cached parcel source " + error);
+		if (!ok) return;
+		const bool configured = replay.Configure(policy, EmptySceneInputs(), error);
+		if (conserve) {
+			Check(!configured && error.find("cached") != std::string::npos && error.find("dose") != std::string::npos,
+				"Configure refuses cached integral dose at " + std::to_string(fps) + " fps " + error);
+			if (configured && replay.Start(error) && replay.StepMacro(error)) {
+				std::cerr << "cached source fps=" << fps << " first dt=" << replay.Time()
+					<< " interval loss=" << lost << " delivered=" << receiver->MassDose() << '\n';
+			}
+		} else {
+			ok = configured && replay.Start(error) && replay.StepMacro(error);
+			Check(ok, "cached state-only channels remain usable " + error);
+		}
+	}
+}
+
 bool Finish(ISimulationSolver& s,Sink& sink,std::string& error) {
  AdvanceResult result;
  while(!s.Position().finished) if(!s.Advance({},sink,nullptr,nullptr,result,error))return false;
@@ -443,6 +494,10 @@ int main(){
   for(const auto& c:f.channels)if(c.name=="mass_rate_h2o")betweenMass+=(c.blocks.empty()?F32(c.background[0]):F32(c.blocks[0].values[0]))/32;
  }
  Check(betweenOK && std::fabs(betweenMass-pulseInitialMass)<=1e-6*pulseInitialMass,"R2 restored cache includes pre-output macro dose exactly once");
+	for (double fps : {24., 30.}) {
+		CachedParcelDose(fps, ExchangeOrder::GaussSeidel);
+		CachedParcelDose(fps, ExchangeOrder::Jacobi);
+	}
  RealParcelFinalInterval();
  for(bool im:{false,true})for(bool fr:{false,true}){RevCgClosure(im,fr,3,24);RevCgClosure(im,fr,4,30);}
  for(double fps:{32.,30.})for(bool implicit:{false,true})for(bool fresh:{false,true})RealParcelGroupPulse(fps,implicit,fresh);
