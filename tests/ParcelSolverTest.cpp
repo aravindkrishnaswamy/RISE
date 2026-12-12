@@ -464,6 +464,21 @@ void ContinuousInjection()
 		"negative emission rate refused");
 	Check(!New(Changed(Changed(parameters, "frames", V::Unsigned(1000000)),
 		"emission_rate", V::Float(1000000)), description, error), "unaffordable birth inventory refused before Start");
+	// The cache timestamp is i*(1/fps), while a naive n/rate can be one
+	// representable tick later (frame 5 at 24 fps and frame 23 at 30 fps).
+	for (const double fps : {24.,30.}) {
+		const auto timed=Changed(Changed(Changed(parameters,"frames",V::Unsigned(33)),
+			"frame_rate",V::Float(fps)),"emission_rate",V::Float(2*fps));
+		auto aligned=New(timed,description,error);
+		Sink series;
+		ok=aligned && aligned->Start(error) && Finish(*aligned,series,error);
+		for (int i=1; ok && i<33; ++i) {
+			PointsFrame p;
+			ok=DecodePoints(series.frames[{i,"parcels"}],1u<<20,p,error)
+				&& p.Count()==std::size_t(2*i) && p.positions.back()==0 && p.velocities.back()==0;
+		}
+		Check(ok,"coincident births occur on the exact cache boundary at "+std::to_string(fps)+" fps");
+	}
 }
 void PreviewFuelRouting()
 {

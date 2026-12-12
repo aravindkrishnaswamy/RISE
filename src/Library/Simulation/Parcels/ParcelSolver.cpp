@@ -47,9 +47,17 @@ struct Config {
  SubstanceRecord substance;GridDomain grid;MediumSample ambient;
  Vec3 position{},velocity{};
  std::uint64_t frames=121,count=1,substeps=8,maximumCount=1;
- double emissionRate=0;
+ double emissionRate=0,frameRate=30;
  double BirthTime(std::uint64_t sequence)const {
-  return sequence<count?0:static_cast<double>(sequence-count+1)/emissionRate;
+  if(sequence<count)return 0;
+  const double event=static_cast<double>(sequence-count+1);
+  const double nominal=event/emissionRate;
+  const double frame=std::round(nominal/interval);
+  // Match coincident events in rate space. The host stamps output i
+  // with i*(1/fps), potentially one ULP away from division by fps.
+  if(frame>0 && frame<static_cast<double>(frames) && event*frameRate==frame*emissionRate)
+   return frame*interval;
+  return nominal;
  }
  bool ValidPopulation(std::uint64_t size,double time)const {
   if(size<count || size>maximumCount)return false;
@@ -201,7 +209,7 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  c.targetSpecies=values.Find("target_species")->GetText();
  if(!c.substance.RouteFuelVapor(c.targetSpecies,error))return false;
  c.frames=count("frames");c.count=count("parcel_count");c.substeps=count("substeps");c.workers=static_cast<unsigned>(count("workers"));c.producerTag=static_cast<std::uint8_t>(count("producer_tag"));
- c.interval=1/real("frame_rate");c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
+ c.frameRate=real("frame_rate");c.interval=1/c.frameRate;c.radius=real("radius");c.multiplicity=real("multiplicity");c.temperature=real("temperature");c.liquidFraction=real("liquid_fraction");
  c.emissionRate=real("emission_rate");
  // Burnt-out entries retain their stable IDs, so budget the entire run.
  const double births=std::ceil(c.OutputTime(c.frames-1)*c.emissionRate);
