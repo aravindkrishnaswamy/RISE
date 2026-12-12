@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Independent Phase 3 generator gates; no renderer or Metal required."""
+import ast
 import copy
 import hashlib
 import json
+import math
+import operator
 from pathlib import Path
 import sys
 import tempfile
@@ -25,6 +28,23 @@ def rational(value):
 
 def matrix(value):
     return [[rational(x) for x in row] for row in value['entries']]
+
+
+def transport_value(equation, quantity, variables):
+    """Interpret only names and arithmetic in a V2 transport declaration."""
+    lhs, rhs = equation.split('=')
+    if lhs != quantity:
+        raise AssertionError(f'expected {quantity}, got {equation}')
+    operators = {ast.Add: operator.add, ast.Mult: operator.mul, ast.Div: operator.truediv}
+
+    def value(node):
+        if isinstance(node, ast.Name) and node.id in variables:
+            return variables[node.id]
+        if isinstance(node, ast.BinOp) and type(node.op) in operators:
+            return operators[type(node.op)](value(node.left), value(node.right))
+        raise AssertionError(f'unsupported transport expression in {equation}')
+
+    return value(ast.parse(rhs, mode='eval').body)
 
 
 def evaluate(species, temperature):
@@ -79,6 +99,34 @@ class V2RecordGeneratorTest(unittest.TestCase):
             bounds=p['admissibility_bounds_v2']
             self.assertEqual(13,len(bounds['rows']))
             self.assertEqual(11,len(bounds['state_order']))
+
+    def test_water_formation_enthalpy_recovers_latent_heat_at_300K(self):
+        # Appendix A §2.1 anchors latent heat at 300 K, but formation
+        # enthalpies are tabulated at 298.15 K. Integrate the frozen NASA-9
+        # vapor Cp directly by Simpson's rule, independent of the generator.
+        vapor = next(s for s in self.snapshot['nasa_cea']['thermochemistry'] if s['name'] == 'H2O')
+        mw = vapor['molecular_weight_kg_per_kmol']
+        segment = next(s for s in vapor['segments']
+                       if s['temperature_min_K'] <= 298.15 and s['temperature_max_K'] >= 300.)
+
+        def vapor_cp(t):
+            terms = (a * t**(i - 2) for i, a in enumerate(segment['coefficients'][:7]))
+            return 8314.46261815324 * math.fsum(terms) / mw
+
+        delta_t = 300. - 298.15
+        vapor_gain = delta_t * (vapor_cp(298.15) + 4 * vapor_cp(299.075) + vapor_cp(300.)) / 6
+        liquid_gain = 4180. * delta_t
+        hf = 'formation_enthalpy_J_per_kmol_298p15K'
+        for fuel in self.constants:
+            with self.subTest(fuel=fuel):
+                species = {s['species_id']: s for s in self.payload(fuel)['species']}
+                liquid = species['H2O(l)']
+                self.assertEqual(mw, liquid['molecular_weight_kg_per_kmol']['value'])
+                self.assertEqual(vapor[hf], species['H2O'][hf]['value'])
+                self.assertEqual(2438000., liquid['latent_heat_reference_J_per_kg'])
+                latent_298 = (vapor[hf] - liquid[hf]['value']) / mw
+                self.assertAlmostEqual(2438000., latent_298 + vapor_gain - liquid_gain,
+                                       delta=1e-7, msg='water formation enthalpies imply wrong L_v(300 K)')
 
     def test_water_bridge_and_common_domain(self):
         for fuel in self.constants:
@@ -187,6 +235,19 @@ class V2RecordGeneratorTest(unittest.TestCase):
         for fuel, source in [('methane', None), ('propane', self.propane), ('wood', self.wood)]:
             with self.subTest(fuel=fuel):
                 result = records.v2_transport_payload(fuel, self.snapshot, source, sidecar)
+                viscosity = result['effective_viscosity_relationship']['value']
+                diffusivity = result['molecular_diffusivity_relationship']['value']
+                # With 1 kg/m³ gas, adding 9 kg/m³ mist increases the SGS
+                # viscosity term tenfold and divides D_mol by ten (§2.2.3).
+                for mist, expected_sgs, expected_d in [(0, 1, Fraction(1, 40000)),
+                                                       (9, 10, Fraction(1, 400000))]:
+                    with self.subTest(mist=mist):
+                        inputs = dict(rho_g=1, rho_tot=1 + mist, nu_sgs=1,
+                                      mu_mol=Fraction(1, 50000), Sc=Fraction(4, 5))
+                        self.assertEqual(inputs['mu_mol'] + expected_sgs,
+                                         transport_value(viscosity, 'mu_eff', inputs), viscosity)
+                        self.assertEqual(expected_d,
+                                         transport_value(diffusivity, 'D_mol', inputs), diffusivity)
                 self.assertEqual(
                     'mu_eff=mu_mol+rho_tot*nu_sgs',
                     result['effective_viscosity_relationship']['value'],
