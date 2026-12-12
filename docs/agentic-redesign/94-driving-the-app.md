@@ -326,6 +326,76 @@ probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 3
 (3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
 `tools/list` unchanged (GuiFull 59 tools, 66,627 bytes). No Swift or Objective-C changed in the follow-up.
 
+### Q7 as built (2026-12-12, pending review)
+
+`graph{action: check|connect|duplicate|delete, target, slot?, source?, category?, sourceCategory?, occurrence?,
+cascade?, baseHeadVersion?}`, GuiFull at Commit only. Library: `SceneEditController::HarnessGraphEdit` (+ `CheckRewire`,
+a `dryRun` on `RewireConnectionInner_`, an `attribution` on `DeleteGraphNode`), `AgentAppState` (the verb),
+`AgentSession::HostCommitCheck`, `AgentMcpAdapter`. Guide `skills/tools/graph.md`. Gates: `AgentHarnessEndpointTest`
+section 18 (`--q7`), `AgentMcpAdapterTest` [Q7] and S3, `AgentLiveReadTest`, `AgentSkillsTest`.
+
+**The canvas's gates, not a copy.** `connect` is `RewireConnection`, `delete` is `DeleteGraphNode`, `duplicate` is
+`DuplicateGraphNode`: the functions the canvas calls, so legality, cycle, ownership closure, the occurrence contract
+and the addressing seam are the canvas's. `check` is the same rewire function stopped before its commit
+(`dryRun`): it runs every gate `connect` runs and writes nothing (bytes, head, history, activity unchanged: tested).
+Not run by `check`: the derive, so a source declared after its target passes `check` and is refused by `connect`
+(`refused`, "would not derive"); the canvas shows the same. Pre-existing, not changed.
+
+**Attribution.** The controller entry installs the harness's attribution around the commit (as every `ApplyAgent*`
+does), so the history step reads `<client>: graph connect target.slot` / `graph duplicate <copy>` / `graph delete
+<names>` and a Harness activity entry (`verb` "graph connect" ...) is recorded; the user's own `Connect ...` label
+yields to it. `DeleteGraphNode` needed the attribution passed to the two remove commits it makes (they reset it
+otherwise). Live runs follow it as they follow any harness edit (`RunsToMeasure_`, `HarnessEditMeasure_`).
+`undo` of the step is byte-exact (tested for all three, and for the cascade as one step).
+
+**Refusals** (`ok:false`, `reason`, `retriable`, `message` = the canvas's text; nothing changes): `illegal` (also a
+missing slot; `canInsertScalarAdapter` when a scalar_painter adapter would fit), `cycle`, `shared` (with `shared`,
+`owners`, `referrers`), `still_referenced` (`referrers`), `cascade_shared`, `expression_driven`, `unresolved`,
+`ambiguous` (a name two kinds declare, no category given), `conflict`, `busy` (open transaction; retriable),
+`render_owns_scene`, `scene_closing`, `revoked`, `output_path`, `refused`. Strict arguments: each action takes
+only its own (-32602): `check` takes no `cascade` or `baseHeadVersion`, `delete` no `slot`, and so on.
+
+**Delete and duplicate stay, with reasons.** `remove_chunk` removes one chunk and reports what still names it;
+the canvas's delete adds the cascade (the solely-owned downstream nodes, never a node another material uses, one
+atomic undo step) and the labelled referrer list. `duplicate` adds a positioned fork (the copy right after the
+original, deduped name, one step) which `insert_chunk` would make a harness assemble by hand, and it is the canvas's
+way out of a `shared` refusal. No `disconnect`: the canvas has none (a rewire refuses to unbind; `propose_patch` with
+`none` does it, unchecked).
+
+**Visibility.** GuiFull at Commit only: the gates live on the window's controller, which a headless session does
+not have, and Headless/Read is at 67,441 of 68,000. Not GuiReview (it was asked about staging edits). Not
+InProcess (`kToolDefs` is frozen; the in-app agent has the canvas). `IsRoutableTool` is the one predicate;
+a hidden call is -32601 (tested for every other class).
+
+**Commit-time checks.** The session's output-path veto and the revoke latch are installed around the call (a rewire,
+duplicate or delete cannot introduce an output location, so the former is installed but not exercised by a test);
+a revoke racing the call changes nothing (tested), and `CaptureHeadForRevert` records the starting head.
+
+**`tools/list`** GuiFull/Commit 66 tools, 72,755 bytes (gate 80,000; `graph` 1,952 bytes); Headless unchanged
+(Commit 65,396, Read 66,353, Propose 46,961), GuiReview 29,141.
+
+**Red-proofs** (each a temporary edit, reverted):
+
+| Mutation | Failing assertions |
+|---|---|
+| `dryRun` never returns early | "check of a legal wire", "check changes nothing: bytes, head, history, activity" (the check committed), "the category settles it" |
+| `DeleteGraphNode` not given the attribution | "delete's step is labelled", "delete is in the Harness activity list" |
+| `connect` outside the attribution scope | "the step is labelled with the client and the action", "it is in the Harness activity list", "the harness's undo names the same step" |
+| No revoke check, no host veto | "a graph edit racing the revoke changes nothing" |
+| Per-action argument check off | "delete{slot}", "check{cascade}", "check{baseHeadVersion}", "duplicate{source}" are -32602, "no -32602 changed the scene" |
+| `shared` not mapped from the closure | "check/connect a node used by two materials: refused as shared" (x2) |
+| `graph` routable in every class | `AgentMcpAdapterTest` [Q7] "hides graph" and "-32601" for 5 classes, S3 counts and budgets; endpoint "headless: graph is not routable" |
+| Category lookup without the scene lock | `AgentLiveReadTest` crashes (SIGSEGV) at the graph rows (the audit probe) |
+
+**Suites.** `AgentHarnessEndpointTest` 1,152 (section 18: 87), `AgentMcpAdapterTest` 7,910, `AgentLiveReadTest` 448,
+`AgentLiveCommitTest` 897, `AgentSkillsTest` 634, `AgentCliStdioSuiteTest` 2 sub-suites, `RewireConnectionTest` 333,
+`DeleteDuplicateGraphNodeTest` 181, `EntityTemplatesTest` 708, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68,
+`tools/harness_stress.py` 72 checks. No warnings in `make all` or the test builds.
+
+**Not verified:** the window side (the canvas's own refresh after a harness edit rides the scene-epoch bump the commit
+already makes; not watched in a running app). The canvas's "Duplicate & Retry" duplicates the dragged SOURCE, while the
+shared node a refusal names is the TARGET (RewireConnectionTest 1c' forks the shared target); noted, not changed.
+
 ### Q2 as built (2026-12-11)
 
 `open_scene{path}`, `new_scene{path, template?}` and `close_scene{}` drive the window's scene under Full

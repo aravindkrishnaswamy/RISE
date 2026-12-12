@@ -391,12 +391,12 @@ static const AuditCall kAudit[] = {
 	{ "select",          "{\"category\":\"camera\",\"name\":\"cam\"}", true, "" },
 	{ "select",          "{}", true, "" },
 	// Doc 94 Q7: the canvas's gates (resolve by name, legality, cycle, ownership) and its three edits.
-	{ "graph",           "{\"action\":\"check\",\"target\":\"mat_grey\",\"slot\":\"reflectance\",\"source\":\"pnt_cloth\"}", true, "" },
-	{ "graph",           "{\"action\":\"check\",\"target\":\"mat_grey\",\"slot\":\"reflectance\",\"source\":\"nowhere\"}", false, "" },
-	{ "graph",           "{\"action\":\"connect\",\"target\":\"mat_grey\",\"slot\":\"reflectance\",\"source\":\"pnt_cloth\"}", true, "" },
+	{ "graph",           "{\"action\":\"check\",\"target\":\"mat_cloth\",\"slot\":\"reflectance\",\"source\":\"pnt_grey\"}", true, "" },
+	{ "graph",           "{\"action\":\"check\",\"target\":\"mat_cloth\",\"slot\":\"reflectance\",\"source\":\"nowhere\"}", false, "" },
+	{ "graph",           "{\"action\":\"connect\",\"target\":\"mat_cloth\",\"slot\":\"reflectance\",\"source\":\"pnt_grey\"}", true, "" },
 	{ "graph",           "{\"action\":\"duplicate\",\"target\":\"pnt_rust\"}", true, "" },
 	{ "graph",           "{\"action\":\"delete\",\"target\":\"pnt_rust\"}", false, "" },
-	{ "graph",           "{\"action\":\"delete\",\"target\":\"pnt_grey\",\"cascade\":true}", true, "" },
+	{ "graph",           "{\"action\":\"delete\",\"target\":\"pnt_cloth\",\"cascade\":true}", true, "" },
 };
 
 //! Run every call for `access`'s class and fail each one that read live state without the lock.

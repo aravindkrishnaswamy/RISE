@@ -2,7 +2,7 @@
 
 Status: doc 92 slices S1-S14 and doc 93 slices P1-P6 are on master; doc 94 slices Q1 (`app_state`,
 `read_log`), Q2 (`open_scene`, `new_scene`, `close_scene` in the window), Q3 (`undo`, `redo`) and Q4 (`timeline`) are
-built; Q4 and Q5 (`view`, `select`) are pending review. The `tools/list` sizes in section 7 are the gate in
+built; Q4, Q5 (`view`, `select`) and Q7 (`graph`) are pending review. The `tools/list` sizes in section 7 are the gate in
 `AgentMcpAdapterTest` at Q5 merged with Q4; the rest was measured on `rise mcp --new` at the P6
 build of doc 93. A connected
 harness that commits (Headless, or the GUI under Full control) can do everything the in-app chat agent
@@ -144,6 +144,7 @@ Posture per class (doc 92 section 3.2, as built):
 | `app_state`, `read_log` (doc 94 Q1) | yes, every posture (the scene part; no window) | hidden | yes |
 | `undo`, `redo` of the window's shared history (doc 94 Q3) | hidden (`revert_to_revision`) | hidden | yes |
 | `timeline` (play, pause, seek, stop any animation; doc 94 Q4) | hidden (no playhead) | hidden | yes |
+| `graph` (check, connect, duplicate, delete a graph node with the canvas's checks; doc 94 Q7) | hidden (no controller, no canvas) | hidden | yes |
 | `view`, `select`: the window's view and selection (doc 94 Q5) | hidden (no viewport; `render{camera}` looks elsewhere) | hidden | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
@@ -291,7 +292,7 @@ Measured at the doc 93 P6 build, headless unless noted:
   | Headless, Commit (`rise mcp --scene`, `--new`) | 58 | 65,396 | 68,000 |
   | Headless, Read (`--read-only`; `--agent-stdio` default) | 58 | 66,353 | 68,000 |
   | Headless, Propose | 41 | 46,961 | 62,000 |
-  | GUI Full | 65 | 70,803 | 80,000 |
+  | GUI Full | 66 | 72,755 | 80,000 |
   | GUI Review | 22 | 29,141 | 30,000 |
 
   At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.
@@ -470,6 +471,19 @@ retriable: ask them). Nothing is an undo step. When the session ends (revoke, Re
 DELETE, expiry) its playback stops and the playhead goes back where the user had it, unless the user moved it
 since. A window's `render` and `render_job_start` render the moment the playhead shows (`job.sceneTime`);
 headless they render the animation's start. See `read_skill{name:"tool:timeline"}`.
+### Editing the graph: `graph` (doc 94 Q7, Full control)
+
+Editing scene text skips what the Material Graph and Object Graph canvases check on every wire. `graph{action}`
+runs the same gates and makes the same single undo step, labelled with the client (`claude-code: graph connect
+mat.slot`) and listed in Harness activity. `check{target,slot,source}` asks whether the canvas would accept
+`target.slot = source` and changes nothing; `connect` makes it; `duplicate{target}` forks a painter, function
+or material next to the original; `delete{target,cascade?}` removes a node nothing uses (`cascade` also the
+nodes only it uses, one undo step). Nodes are named; `category` / `sourceCategory` are needed only when a name
+is declared as two kinds. A refusal (`illegal`, `cycle`, `shared`, `still_referenced`, `cascade_shared`,
+`ambiguous`, `unresolved`, `conflict`, `busy`, ...) carries the canvas's own message and changes nothing.
+GUI Full only: it needs the window's controller. `check` cannot see declaration order (a source declared after
+its target is refused by `connect` at the derive). See `read_skill{name:"tool:graph"}`.
+
 ### Driving the view: `view`, `select` (doc 94 Q5, Full control)
 
 `view{action, ...}` sets what a viewport pane shows with the user's own controls: `free_fly` (from what the

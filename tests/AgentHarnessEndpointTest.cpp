@@ -5785,7 +5785,9 @@ static std::string Q7SceneText()
 		"\nstandard_object\n{\n\tname obj_one\n\tgeometry q7_marker\n\tmaterial mat_one\n}\n"
 		"\nstandard_object\n{\n\tname obj_two\n\tgeometry q7_marker\n\tmaterial mat_two\n}\n"
 		"\nstandard_object\n{\n\tname obj_three\n\tgeometry q7_marker\n\tmaterial mat_three\n}\n"
-		"\nstandard_object\n{\n\tname obj_four\n\tgeometry q7_marker\n\tmaterial mat_four\n}\n";
+		"\nstandard_object\n{\n\tname obj_four\n\tgeometry q7_marker\n\tmaterial mat_four\n}\n"
+		"\nlambertian_material\n{\n\tname mat_early\n\treflectance pnt_white\n}\n"
+		"\nuniformcolor_painter\n{\n\tname pnt_late\n\tcolor 0.1 0.1 0.1\n}\n";
 }
 
 static void TestQ7Graph( const std::string& scenePath )
@@ -5885,6 +5887,16 @@ static void TestQ7Graph( const std::string& scenePath )
 		const JsonValue w = call( sid, "graph", "{\"action\":\"check\",\"target\":\"twin\",\"category\":\"material\",\"slot\":\"reflectance\",\"source\":\"pnt_white\"}" );
 		Check( ok( w ) && w.get( "category" ).asString() == "material", "Q7 ... and the category settles it: " + msg( w ) );
 		Check( doc() == before, "Q7 (neither touched the scene)" );
+	}
+
+	// --- a wire the canvas's gates accept but the scene's declaration order cannot hold: check cannot see it,
+	// the commit refuses it (the canvas behaves the same), and nothing changes.
+	{
+		const std::string before = doc();
+		const JsonValue c = call( sid, "graph", "{\"action\":\"check\",\"target\":\"mat_early\",\"slot\":\"reflectance\",\"source\":\"pnt_late\"}" );
+		const JsonValue v = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"mat_early\",\"slot\":\"reflectance\",\"source\":\"pnt_late\"}" );
+		Check( ok( c ) && !ok( v ) && v.get( "reason" ).asString() == "refused" && v.get( "message" ).asString().find( "derive" ) != std::string::npos && doc() == before,
+		       "Q7 a source declared after its target: check passes the canvas's gates, connect is refused at the derive, nothing changed: " + msg( v ) );
 	}
 
 	// --- strict arguments.
