@@ -63,9 +63,11 @@ bool InitializeCellShadows(const SubstanceRecord&, std::vector<CellShadow>&, dou
 bool CellStencil(const GridDomain&, const Vec3&, ParcelStencil&, std::string& error);
 bool BuildDepositionCSR(const GridDomain&, const ParcelState&, DepositionCSR&, std::string& error);
 // Fixed cell/parcel order, binary64 accumulation, independent of worker count.
+// birthLag (empty, or one entry per parcel) delays a parcel born inside this
+// substep: parcel p advances substep - birthLag[p], with 0 <= birthLag[p] < substep.
 bool AdvanceDepositedParcels(const SubstanceRecord&, const GridDomain&, ParcelState&, std::vector<CellShadow>&,
                              double substep, double macroStep, std::vector<CellLedger>&, unsigned workers,
-                             std::string& error);
+                             std::string& error, const std::vector<double>& birthLag = {});
 Vec3 CommitParcelMomentum(const Parcel& before, double finalMass, const MediumSample&, double dt,
                           const DragFactors&, double momentumTheta, const Vec3& gravityImpulse);
 }

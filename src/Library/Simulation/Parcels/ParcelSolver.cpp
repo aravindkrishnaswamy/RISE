@@ -913,22 +913,35 @@ bool ParcelSolver::Advance(const AdvanceRequest& request, IFrameSink& sink, IPor
 		                            : s_.segmentStart + (s_.segmentEnd - s_.segmentStart) *
 		                                                    static_cast<double>(s_.segmentIndex + 1) /
 		                                                    static_cast<double>(s_.segmentCount);
-		// Split the held substep at the exact birth, without moving its end.
-		// Absolute event times avoid accumulated phase error or repeated births
-		// across accepted outputs, macro retries and checkpoint restores.
-		const double birth =
-		    c_.emissionRate > 0 ? c_.BirthTime(s_.parcels.nextSequence) : std::numeric_limits<double>::max();
-		const double next = std::min(boundary, birth);
+		// Births keep their exact absolute event times, which avoids accumulated
+		// phase error or repeated births across accepted outputs, macro retries
+		// and checkpoint restores.  A parcel born inside the substep joins it at
+		// once and advances only from its birth, so the substep is stepped once
+		// whatever the birth rate (splitting it at every birth re-stepped the
+		// whole population per birth: quadratic in the parcel count).
+		const auto birth = [&]() {
+			return c_.emissionRate > 0 ? c_.BirthTime(s_.parcels.nextSequence) : std::numeric_limits<double>::max();
+		};
+		const double next = boundary;
 		if (!(next > s_.time)) return Fail(error, "parcel substep cannot advance representable time");
 		// Deposition returns this substep's dose. Accumulate independently over the
 		// held coupling macro and the cache output interval, whose boundaries differ.
 		std::vector<CellLedger> increment;
 		const double macroDt = s_.macroEnd - s_.macroStart;
 		const double dt = next == s_.macroEnd ? macroDt - s_.parcels.macroElapsed : next - s_.time;
+		std::vector<double> lag;
+		for (double b = birth(); b < next && dt - (b - s_.time) > 0; b = birth()) {
+			if (!(b > s_.time)) return Fail(error, "parcel birth precedes its substep");
+			if (!Emit(s_.parcels, b - s_.macroStart, error)) return false;
+			lag.resize(s_.parcels.Size(), 0);
+			lag.back() = b - s_.time;
+		}
 		if (!AdvanceDepositedParcels(c_.substance, s_.domain, s_.parcels, s_.cells, dt, macroDt, increment,
-		                             c_.workers, error))
+		                             c_.workers, error, lag))
 			return false;
-		if (next == birth && !Emit(s_.parcels, next - s_.macroStart, error)) return false;
+		// A birth at the substep end (or within rounding of it) starts at rest there.
+		for (double b = birth(); b <= next; b = birth())
+			if (!Emit(s_.parcels, b - s_.macroStart, error)) return false;
 		for (std::size_t i = 0; i < increment.size(); ++i) {
 			if (!AddDensity(s_.ledger[i], increment[i], 1))
 				return Fail(error, "parcel accumulated source dose overflow");

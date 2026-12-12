@@ -317,7 +317,8 @@ bool InitializeCellShadows(const SubstanceRecord& substance, std::vector<CellSha
 
 bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain& domain, ParcelState& state,
                              std::vector<CellShadow>& cells, double substep, double macroStep,
-                             std::vector<CellLedger>& ledger, unsigned workers, std::string& error)
+                             std::vector<CellLedger>& ledger, unsigned workers, std::string& error,
+                             const std::vector<double>& birthLag)
 {
 	std::size_t count = 0;
 	if (!DomainCells(domain, count, error) || !ValidState(state, error) || !substance.Validate(error)) return false;
@@ -333,6 +334,17 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 	}
 	const bool finalSubstep = substep == macroStep - state.macroElapsed;
 	const auto n = state.Size();
+	if (!birthLag.empty() && birthLag.size() != n) {
+		error = "parcel birth lags must cover every parcel";
+		return false;
+	}
+	for (double lag : birthLag)
+		if (!(lag >= 0 && lag < substep)) {
+			error = "a parcel birth lag must lie inside its substep";
+			return false;
+		}
+	// The time parcel p is alive in this substep.
+	const auto stepOf = [&](std::size_t p) { return birthLag.empty() ? substep : substep - birthLag[p]; };
 	for (const auto& cell : cells)
 		if (!cell.initialized || !ValidMedium(cell.medium) || cell.macroElapsed != state.macroElapsed ||
 		    !(cell.remainingThermalBudget >= 0) || !std::isfinite(cell.remainingThermalBudget)) {
@@ -353,6 +365,12 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 	if (state.macroElapsed == 0) {
 		nextState.macroStartMass = state.mass;
 		nextState.macroBirthOffset.clear();
+		// The substep starts the macro step, so a newborn's lag is its macro birth offset.
+		for (std::size_t p = 0; p < birthLag.size(); ++p)
+			if (birthLag[p] > 0) {
+				nextState.macroBirthOffset.resize(n, 0);
+				nextState.macroBirthOffset[p] = birthLag[p];
+			}
 		for (auto& axis : nextState.macroGravityImpulse)
 			axis.assign(n, 0);
 	} else {
@@ -388,7 +406,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 				    continue;
 			    }
 			    std::string detail;
-			    if (!AdvanceParcel(substance, before, medium[p], substep, trial[p], detail)) {
+			    if (!AdvanceParcel(substance, before, medium[p], stepOf(p), trial[p], detail)) {
 				    failure.Record(p, detail);
 				    break;
 			    }
@@ -456,7 +474,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 		}
 		if (theta < 1 && delta != 0) {
 			const double locked = state.mass[p] + theta * delta;
-			if (!ReevaluateParcelHeat(substance, state.Get(p), medium[p], substep, locked, trial[p], error))
+			if (!ReevaluateParcelHeat(substance, state.Get(p), medium[p], stepOf(p), locked, trial[p], error))
 				return false;
 		}
 	}
@@ -496,7 +514,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance, const GridDomain&
 		}
 		if (after.mass == 0) after.specificEnthalpy = 0;
 		nextState.Set(p, after);
-		effectiveDt[p] = after.mass == 0 ? trial[p].aliveTime : substep;
+		effectiveDt[p] = after.mass == 0 ? trial[p].aliveTime : stepOf(p);
 		gravity[p] = ExactGravityImpulse(substance, state.mass[p], after.mass, effectiveDt[p], medium[p].gravity);
 		if (after.mass > 0) {
 			const double radius = ParcelRadius(substance, after.mass);
