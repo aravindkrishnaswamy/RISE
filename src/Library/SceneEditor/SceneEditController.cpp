@@ -3239,11 +3239,13 @@ namespace
 }
 
 SceneEditController::HarnessEditTurn::HarnessEditTurn( SceneEditController& controller ) :
-  mController( controller ), mOutermost( tHarnessEditTurnDepth++ == 0 )
+  mController( controller ), mOutermost( tHarnessEditTurnDepth == 0 )
 {
-	if( !mOutermost ) return;
-	std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
-	mController.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+	if( mOutermost ) {
+		std::lock_guard<std::mutex> lk( mController.mHarnessTurnMutex );
+		mController.mHarnessEditsWaiting.fetch_add( 1, std::memory_order_acq_rel );
+	}
+	++tHarnessEditTurnDepth;	// only once the turn is held: a throwing lock leaves the depth as it was
 }
 
 SceneEditController::HarnessEditTurn::~HarnessEditTurn()
@@ -3272,7 +3274,9 @@ bool SceneEditController::TimeScrubTo_( double t, const bool withoutHistory )
 {
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	// Doc 94 Q7: a harness call that may edit goes first (HarnessEditTurn; bounded, before any lock of this step).
-	YieldToWaitingHarnessEdit_();
+	// Not for a step a render will refuse below: this unlocked read only spares it the pause; the check under
+	// the admission lock stays the one that decides.
+	if( !mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) YieldToWaitingHarnessEdit_();
 	// Simulation M3c: with a live simulation attached, time cannot pass its
 	// latest published frame (clamped; LastSceneTime reports the result).
 	// Held to the end, so a live restart cannot rebind between the clamp and
