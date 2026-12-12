@@ -535,26 +535,11 @@ void SimulatedPointsGeometry::SampleAreaLightPoint(const Point3& prand,AreaLight
 }
 bool SimulatedPointsGeometry::AreaLightSupportsPoint(const Point3& point) const {
  if(!m_options.allowAreaLight || m_hidden || !(m_area>0) || !m_bvh)return false;
- // World-to-object round trips and sphere intersections can differ by a few
- // ulps. This padding locates the surface; it does not enlarge temperature support.
- const Scalar tolerance=64*std::numeric_limits<Scalar>::epsilon()*
-  std::max(Scalar(1),std::abs(point.x)+std::abs(point.y)+std::abs(point.z)+m_maxRadius);
- bool supported=false;const Scalar f=m_blur?ShutterFraction():Scalar(0);
- m_bvh->ForEachPointOverlap(point,tolerance,[&](std::uint32_t i) {
-  if(i>=m_temperature.size() || m_temperature[i]<m_options.areaLightMinTemperatureK)return true;
-  const Point3 c=CentreAt(i,f);const Vector3 offset(point.x-c.x,point.y-c.y,point.z-c.z);
-  if(std::abs(Vector3Ops::Magnitude(offset)-m_radius[i])<=tolerance) {
-   AreaLightSample sample;sample.valid=true;sample.point=point;sample.primitive=i;
-   if(!AreaLightPointBuried(sample)) {supported=true;return false;}
-  }
-  return true;
- });
- if(supported)return true;
- // This query receives an actual emitter hit. A long incoming ray can leave
- // cancellation error larger than the local ulp band even after its authored
- // backoff is restored. Attribute that hit to the nearest sphere boundary,
- // considering cold spheres as well, then test the exact projected boundary.
- // No tolerance is enlarged and an excluded particle cannot acquire support.
+ // Identify the hit boundary before testing its temperature. An exposed
+ // cold surface can be closer than a hot one even within the roundoff of
+ // the world-to-object transform. Use the same nearest-boundary search
+ // for distant hits and break exact ties by canonical particle index.
+ const Scalar f=m_blur?ShutterFraction():Scalar(0);
  Scalar nearest=RISE_INFINITY;std::uint32_t primitive=std::numeric_limits<std::uint32_t>::max();
  m_bvh->ForEachSignedDistanceCandidate(point,nearest,[&](std::uint32_t i) {
   const Point3 c=CentreAt(i,f);const Vector3 offset(point.x-c.x,point.y-c.y,point.z-c.z);
