@@ -700,6 +700,12 @@ bool SimulationGroup::Configure(const GroupPolicy& policy, const ISceneInputs& i
 		}
 		const CacheDescription* offering = nullptr;
 		if (from.cached) {
+			// A cache frame averages dose over its own output interval. Holding
+			// that rate across a group step can skip or duplicate production.
+			if (std::any_of(l->accept.channels.begin(), l->accept.channels.end(),
+				[](const PortChannel& channel) { return channel.conserveIntegralDose; }))
+				return Fail(error, "cached member " + from.name + " cannot supply integral dose to " +
+					to.name + "." + c.toPort + ". Use a live producer.");
 			const auto& outs = from.snapshot->Description().outputs;
 			const auto o = std::find_if(outs.begin(), outs.end(), [&](const CacheOutput& x) { return x.name == c.fromPort; });
 			if (o == outs.end()) return Fail(error, "cached member " + from.name + " has no output " + c.fromPort);
@@ -1496,6 +1502,15 @@ bool SimulationGroup::StepMacro(std::string& error)
 {
 	if (!started_) return Fail(error, "start or restore the group first");
 	if (Finished()) return true;
+	// A finished receiver cannot accept another step. Keep the last
+	// checkpoint intact and fail rather than advancing an empty group.
+	if (quantized_) {
+		for (const auto& l : links_) {
+			if (l->carryDose.layout && members_[l->to]->Finished())
+				return Fail(error, "undelivered integral dose from " + l->c.fromMember + "." + l->c.fromPort +
+					" to finished receiver " + l->c.toMember + "." + l->c.toPort + ". Extend the receiver's run.");
+		}
+	}
 	const double a = time_;
 	double b = members_[order_.front()]->description.cache.startTime + static_cast<double>(steps_ + 1)*macroStep_;
 	// M7e: a macro end within 1e-6 of a macro step of an output time is that output time.
@@ -1524,6 +1539,7 @@ bool SimulationGroup::StepMacro(std::string& error)
 bool SimulationGroup::Finished() const
 {
 	for (std::size_t i : order_) if (!members_[i]->Finished()) return false;
+	for (const auto& l : links_) if (l->carryDose.layout) return false;
 	return true;
 }
 
