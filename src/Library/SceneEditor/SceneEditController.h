@@ -2423,6 +2423,18 @@ namespace RISE
 		//! attribution.  `pushed` = a record was pushed (false: activity only).
 		void NoteAttributedAgentCommitLocked_( const std::string& summary, bool pushed );
 		//! Installs `a` as the calling thread's attribution for one ApplyAgent* call (doc 92 S9).
+		//! Doc 94 Q3 fix round: around a USER action (Duplicate, Delete, Add, a property or graph edit) that commits
+		//! through the agent primitives, so its history step carries the action's own label (see the .cpp).
+		struct UserActionLabelScope_
+		{
+			explicit UserActionLabelScope_( const std::string& label );
+			~UserActionLabelScope_();
+			const std::string* mPrev;
+			std::string        mLabel;
+		private:
+			UserActionLabelScope_( const UserActionLabelScope_& );
+			UserActionLabelScope_& operator=( const UserActionLabelScope_& );
+		};
 		struct AgentAttributionScope_
 		{
 			explicit AgentAttributionScope_( const AgentEditAttribution& a );

@@ -8366,10 +8366,34 @@ SceneEditController::AgentAttributionScope_::~AgentAttributionScope_()
 	tAgentEditAttribution = mPrev;
 }
 
+// Doc 94 Q3 fix round: the label of the USER's own action whose commit the calling thread is making (null =
+// none).  The window's Duplicate, Delete, Add, property and graph edits commit through the same agent
+// primitives as an agent does, and their records used to read "Agent Insert Chunk" / "Agent Edit" in the Edit
+// menu and in a harness's app_state.  Thread-local, like the attribution above: a harness's commit on the
+// endpoint's thread never picks up the window's label.
+namespace
+{
+	thread_local const std::string* tUserActionLabel = nullptr;
+}
+
+SceneEditController::UserActionLabelScope_::UserActionLabelScope_( const std::string& label )
+: mPrev( tUserActionLabel ), mLabel( SanitizeAgentLabelText( label, 96 ) )
+{
+	tUserActionLabel = &mLabel;
+}
+
+SceneEditController::UserActionLabelScope_::~UserActionLabelScope_()
+{
+	tUserActionLabel = mPrev;
+}
+
 void SceneEditController::NoteAttributedAgentCommitLocked_( const std::string& summaryIn, bool pushed )
 {
 	const AgentEditAttribution* a = tAgentEditAttribution;
-	if( !a || a->Empty() ) return;
+	if( !a || a->Empty() ) {
+		if( pushed && tUserActionLabel && !tUserActionLabel->empty() ) mEditor.LabelTopAgentEdit( *tUserActionLabel );
+		return;
+	}
 	// Doc 92 S9 review (P3): every piece is harness-influenced -- sanitize, and cut on code points.
 	const std::string summary = SanitizeAgentLabelText( summaryIn, 96 );
 	std::string verb = SanitizeAgentLabelText( a->verb.size() > 1 ? std::string( a->verb.c_str() ) : std::string(), 48 );
@@ -17048,6 +17072,7 @@ SceneEditController::AgentCommitResult SceneEditController::InstantiateEntityTem
 	Category cat, unsigned int idx, String* outName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Add " ) + EntityTemplateLabel( cat, idx ).c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -17265,6 +17290,7 @@ SceneEditController::AgentCommitResult SceneEditController::CreateChunkNode(
 	const String& keyword, const String& baseName,
 	const std::vector<ChunkNodeArg>& args, String* outName )
 {
+	const UserActionLabelScope_ userAction( std::string( "Add " ) + keyword.c_str() );   // doc 94 Q3 fix round
 	// Same preamble as InstantiateEntityTemplate: defer the dirty
 	// notification until after the lock hold, then take the admission
 	// lock so the render-locked gate is evaluated exactly once for the
@@ -17483,6 +17509,7 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 	bool insertScalarAdapter, String* outAdapterName )
 {
 	RewireResult out;
+	const UserActionLabelScope_ userAction( std::string( "Connect " ) + targetName.c_str() + "." + param.c_str() );   // doc 94 Q3 fix round
 
 	// Same preamble as CreateChunkNode: defer the dirty notification until
 	// after the lock hold, then take the admission lock so the WHOLE
@@ -18033,6 +18060,7 @@ SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
 {
 	DeleteResult out;
+	const UserActionLabelScope_ userAction( std::string( "Delete " ) + name.c_str() );   // doc 94 Q3 fix round
 
 	// Same preamble as RewireConnection: defer the dirty notification until
 	// after the lock hold, then take the admission lock so the WHOLE
@@ -18603,6 +18631,7 @@ SceneEditController::AgentCommitResult SceneEditController::DuplicateEntity(
 	Category cat, const String& name, String* outName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Duplicate " ) + name.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -18676,6 +18705,7 @@ SceneEditController::AgentCommitResult SceneEditController::DuplicateEntity(
 SceneEditController::AgentCommitResult SceneEditController::RemoveEntity( Category cat, const String& name )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Delete " ) + name.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -18888,6 +18918,7 @@ bool SceneEditController::SetEnvironmentOrient( double xDeg, double yDeg, double
 bool SceneEditController::SetEnvironmentFile( const String& absPath )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Set Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
 	// Resolve the currently-bound painter, then edit its `file` via the Painter
@@ -18909,6 +18940,7 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( const String& hdriPath, String* outPainterName )
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Add Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -19273,6 +19305,7 @@ bool SceneEditController::SetReferenceSlotPainterValue(
 	if( slotParam.size() <= 1 || valueStr.size() <= 1 ) return false;
 
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
+	const UserActionLabelScope_ userAction( std::string( "Edit " ) + slotParam.c_str() );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
 		return false;
@@ -20249,6 +20282,7 @@ bool SceneEditController::SetPropertyInner_(
 	Category targetCategory, const String& targetName,
 	const String& name, const String& valueStr )
 {
+	const UserActionLabelScope_ userAction( std::string( "Edit " ) + ( targetName.size() > 1 ? std::string( targetName.c_str() ) + " " : std::string() ) + name.c_str() );   // doc 94 Q3 fix round
 	if( mRenderOwnsScene.load( std::memory_order_acquire ) ) return false;  // render-owns-scene guard
 	// External-review P1 (2026-07-22): general dangling-reference guard.  Reject
 	// BEFORE any arm mutates the scene when this edit would persist a reference
