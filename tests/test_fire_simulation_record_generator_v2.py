@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent Phase 3 generator gates; no renderer or Metal required."""
 import copy
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -202,6 +203,12 @@ class V2RecordGeneratorTest(unittest.TestCase):
         self.assertIn('kFireSimAerosolMethaneV2',generated)
         self.assertNotIn('kFireSimTransportMethaneV2',generated)
         self.assertEqual(generated,records.generate_v2(*args,thermo_only=True))
+
+    def test_committed_transport_source_identity(self):
+        # Pin the canonical data so reformatting JSON does not change its identity.
+        sidecar = json.loads(TRANSPORT.read_text(encoding='utf-8'))
+        self.assertEqual(hashlib.sha256(records.encode(sidecar)).hexdigest(),
+                         'eec8ba6bdf973890b04309f3df7c9ecfea75fee5cdf56e1c9da3d11c4b280b06')
 
     def test_committed_v2_records_match(self):
         for fuel in self.constants:
