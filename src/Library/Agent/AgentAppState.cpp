@@ -141,7 +141,7 @@ namespace RISE
 
 		bool IsAgentAppStateVerb( const std::string& m )
 		{
-			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo" || m == "timeline" || m == "view" || m == "select";
+			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo" || m == "timeline" || m == "view" || m == "select" || m == "graph";
 		}
 
 		namespace
@@ -1018,6 +1018,160 @@ namespace RISE
 			}
 		}
 
+		namespace
+		{
+			//! Doc 94 Q7: graph{action, target, ...}.  The node-graph canvas's rewire, duplicate and delete,
+			//! with its legality, cycle and ownership checks, attributed to the client.  Arguments are checked
+			//! first (-32602): each action takes only the ones named for it.
+			struct GraphAction { const char* name; const char* args; };
+			const GraphAction kGraphActions[] = {
+				{ "check",     "target slot source category sourceCategory occurrence" },
+				{ "connect",   "target slot source category sourceCategory occurrence baseHeadVersion" },
+				{ "duplicate", "target category baseHeadVersion" },
+				{ "delete",    "target category cascade baseHeadVersion" },
+			};
+
+			bool GraphName( const JsonValue* v, const char* key, std::string& out, int& errorCode, std::string& errorMessage )
+			{
+				if( !v || !v->isString() || v->asString().empty() || v->asString().size() > 256 || Clean( v->asString(), 256 ) != v->asString() )
+					return BadParams( errorCode, errorMessage, std::string( "'" ) + key + "' must be a node's name (a non-empty string)" );
+				out = v->asString();
+				return true;
+			}
+
+			JsonValue GraphList( const std::vector<std::string>& v )
+			{
+				JsonValue a = JsonValue::MakeArray();
+				for( std::size_t i = 0; i < v.size() && i < 32; ++i ) a.push_back( Str( Clean( v[i], 256 ) ) );
+				return a;
+			}
+
+			bool Graph( const JsonValue& params, AgentSession& s, JsonValue& result, int& errorCode, std::string& errorMessage )
+			{
+				const JsonValue* av = params.find( "action" );
+				if( !av || !av->isString() ) return BadParams( errorCode, errorMessage, "'action' is required (check, connect, duplicate, delete)" );
+				const std::string action = av->asString();
+				const GraphAction* ga = nullptr;
+				for( const GraphAction& x : kGraphActions ) if( action == x.name ) ga = &x;
+				if( !ga ) return BadParams( errorCode, errorMessage, "unknown action '" + action + "' (check, connect, duplicate, delete)" );
+				if( params.isObject() )
+					for( const auto& member : params.members() ) {
+						const std::string& key = member.first;
+						if( key == "action" || key == "_meta" ) continue;
+						if( !TakesArg( ga->args, key ) )
+							return BadParams( errorCode, errorMessage, "'" + key + "' does not belong to graph{action:\"" + action +
+								"\"}, which takes: " + ga->args + ". Nothing was changed." );
+					}
+				SEC::HarnessGraphRequest q;
+				q.action = action;
+				if( !GraphName( params.find( "target" ), "target", q.target, errorCode, errorMessage ) ) return false;
+				const bool rewire = action == "check" || action == "connect";
+				if( rewire ) {
+					const JsonValue* sl = params.find( "slot" );
+					if( !sl || !sl->isString() || sl->asString().empty() || sl->asString().size() > 128 || Clean( sl->asString(), 128 ) != sl->asString() )
+						return BadParams( errorCode, errorMessage, "graph{action:\"" + action + "\"} needs 'slot': the target's parameter name" );
+					q.slot = sl->asString();
+					if( !GraphName( params.find( "source" ), "source", q.source, errorCode, errorMessage ) ) return false;
+					if( const JsonValue* ov = params.find( "occurrence" ) ) {
+						const double d = ov->isNumber() ? ov->asNumber() : -1;
+						if( !( d >= 0 && d < 1000 ) || d != std::floor( d ) )
+							return BadParams( errorCode, errorMessage, "'occurrence' must be an integer from 0 (a repeatable slot's n-th line)" );
+						q.occurrence = static_cast<int>( d );
+					}
+				}
+				static const char* const kCategories = "painter, function, material, geometry, modifier, object, medium, light";
+				for( const char* key : { "category", "sourceCategory" } ) {
+					const JsonValue* cv = params.find( key );
+					if( !cv ) continue;
+					bool found = false;
+					if( cv->isString() )
+						for( const char* c : { "painter", "function", "material", "geometry", "modifier", "object", "medium", "light" } )
+							if( cv->asString() == c ) found = true;
+					if( !found ) return BadParams( errorCode, errorMessage, std::string( "'" ) + key + "' must be one of " + kCategories );
+					( std::string( key ) == "category" ? q.targetCategory : q.sourceCategory ) = cv->asString();
+				}
+				if( const JsonValue* cv = params.find( "cascade" ) ) {
+					if( !cv->isBool() ) return BadParams( errorCode, errorMessage, "'cascade' must be true or false" );
+					q.cascade = cv->asBool();
+				}
+				if( const JsonValue* bv = params.find( "baseHeadVersion" ) ) {
+					const JsonValue* u = bv->isObject() ? bv->find( "uuid" ) : nullptr;
+					const JsonValue* r = bv->isObject() ? bv->find( "revision" ) : nullptr;
+					const auto count = []( const JsonValue* n ) { return n && n->isNumber() && std::isfinite( n->asNumber() ) &&
+						n->asNumber() >= 0 && n->asNumber() <= 9007199254740992.0 && n->asNumber() == std::floor( n->asNumber() ); };
+					if( !count( u ) || !count( r ) )
+						return BadParams( errorCode, errorMessage, "'baseHeadVersion' must be {uuid,revision}: non-negative integers" );
+					q.hasBase = true;
+					q.base.uuid = static_cast<std::uint64_t>( u->asNumber() );
+					q.base.revision = static_cast<std::uint64_t>( r->asNumber() );
+				}
+
+				result = JsonValue::MakeObject();
+				SEC* controller = s.SimulationController();
+				if( !controller ) return Unsupported( result, "graph needs a RISE window (GUI Full control): headless has no node-graph canvas" );
+				if( !s.OutputPathContainmentArmed() || !s.IsHarnessLabelled() )
+					return Unsupported( result, "graph is a harness verb (GUI Full control); the canvas is the user's" );
+				if( s.Authority() != AgentAuthority::Owner ) return Unsupported( result, "graph needs Full control" );
+
+				const bool edits = action != "check";
+				if( edits ) {
+					if( s.HostCommitsEnded() ) {
+						result.set( "ok", Bool( false ) );
+						result.set( "retriable", Bool( false ) );
+						result.set( "reason", Str( "revoked" ) );
+						result.set( "message", Str( "harness access was revoked (or changed) in the RISE window; nothing was changed" ) );
+						return true;
+					}
+					s.CaptureHeadForRevert();   // the head it starts from stays reachable for revert_to_revision
+				}
+				// The commit-time checks every edit of this session passes: output-path containment and the revoke latch.
+				const unsigned long vetoesBefore = CstCommitVetoRefusalCount();
+				( void )TakeLastCstCommitVetoMessage();
+				SEC::HarnessGraphResult g;
+				{
+					const ScopedCstCommitVeto outputPaths( s.OutputPathCommitCheck() );
+					const ScopedCstCommitVeto host( s.HostCommitCheck() );
+					g = controller->HarnessGraphEdit( q, SEC::AgentEditAttribution( String( s.SessionLabel().c_str() ), String( ( "graph " + action ).c_str() ) ) );
+				}
+				if( !g.ok && CstCommitVetoRefusalCount() != vetoesBefore ) {
+					const std::string why = TakeLastCstCommitVetoMessage();
+					const bool revoked = s.HostCommitsEnded();
+					g.reason = revoked ? "revoked" : "output_path";
+					g.retriable = false;
+					g.message = revoked ? "harness access was revoked (or changed) in the RISE window; nothing was changed"
+						: "the edit would introduce an output location this session may not write" + ( why.empty() ? std::string() : ": " + why ) + "; nothing changed";
+				}
+
+				result.set( "ok", Bool( g.ok ) );
+				result.set( "action", Str( action ) );
+				if( !g.ok ) {
+					result.set( "retriable", Bool( g.retriable ) );
+					result.set( "reason", Str( g.reason ) );
+					result.set( "message", Str( Clean( g.message, 1000 ) ) );
+					if( g.changed ) result.set( "changed", Bool( true ) );
+					if( g.canInsertScalarAdapter ) result.set( "canInsertScalarAdapter", Bool( true ) );
+					if( !g.shared.empty() ) result.set( "shared", GraphList( g.shared ) );
+					if( !g.owners.empty() ) result.set( "owners", GraphList( g.owners ) );
+					if( !g.referrers.empty() ) result.set( "referrers", GraphList( g.referrers ) );
+				}
+				else {
+					if( !g.targetCategory.empty() ) result.set( "category", Str( g.targetCategory ) );
+					if( !g.sourceCategory.empty() ) result.set( "sourceCategory", Str( g.sourceCategory ) );
+					if( !g.nowUnreferenced.empty() ) result.set( "nowUnreferenced", GraphList( g.nowUnreferenced ) );
+					if( !g.removed.empty() ) result.set( "removed", GraphList( g.removed ) );
+					if( !g.newName.empty() ) result.set( "newName", Str( Clean( g.newName, 256 ) ) );
+					if( g.changed && g.message.find( "diagnostics" ) != std::string::npos ) result.set( "message", Str( Clean( g.message, 1000 ) ) );
+				}
+				if( g.head.uuid != 0 ) result.set( "headVersion", HeadJson( g.head ) );
+				if( g.ok && g.changed ) {
+					SEC::HarnessAppStateRead st;
+					controller->ReadHarnessAppState( st, kSceneWaitMs );
+					if( st.sceneRead ) result.set( "undo", StepJson( st.undoDepth > 0, st.undoLabel ) );
+				}
+				return true;
+			}
+		}
+
 		bool HandleAgentReadLogWithoutScene( const JsonValue& params, JsonValue& result, int& errorCode,
 		                                     std::string& errorMessage )
 		{
@@ -1040,6 +1194,7 @@ namespace RISE
 			if( m == "undo" || m == "redo" ) return UndoRedo( m, s, result );
 			if( m == "view" ) return View( params, s, result, errorCode, errorMessage );
 			if( m == "select" ) return Select( params, s, result, errorCode, errorMessage );
+			if( m == "graph" ) return Graph( params, s, result, errorCode, errorMessage );
 			errorCode = -32601;
 			errorMessage = "Method not found: " + m;
 			return false;

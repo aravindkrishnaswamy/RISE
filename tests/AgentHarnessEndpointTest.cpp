@@ -5758,6 +5758,317 @@ static void TestQ5View( const std::string& scenePath )
 	S.Close();
 }
 
+//////////////////////////////////////////////////////////////////////
+// 18. Doc 94 Q7: graph (check, connect, duplicate, delete)
+//////////////////////////////////////////////////////////////////////
+
+//! Painters and materials to wire: a solely-owned chain (blend_owned under blend_outer under mat_one), a painter
+//! two materials share (blend_shared), a scalar slot (mat_four.alphax), and a name two kinds declare (twin).
+static std::string Q7SceneText()
+{
+	return SceneText( "q7_marker" ) +
+		"\nuniformcolor_painter\n{\n\tname pnt_red\n\tcolor 1 0 0\n}\n"
+		"\nuniformcolor_painter\n{\n\tname pnt_green\n\tcolor 0 1 0\n}\n"
+		"\nuniformcolor_painter\n{\n\tname pnt_blue\n\tcolor 0 0 1\n}\n"
+		"\nuniformcolor_painter\n{\n\tname pnt_white\n\tcolor 1 1 1\n}\n"
+		"\nuniformcolor_painter\n{\n\tname pnt_mask\n\tcolor 0.5 0.5 0.5\n}\n"
+		"\nscalar_painter\n{\n\tname scal_rough\n\tvalue 0.3\n}\n"
+		"\nblend_painter\n{\n\tname blend_owned\n\tcolora pnt_red\n\tcolorb pnt_green\n\tmask pnt_mask\n}\n"
+		"\nblend_painter\n{\n\tname blend_outer\n\tcolora blend_owned\n\tcolorb pnt_white\n\tmask pnt_mask\n}\n"
+		"\nblend_painter\n{\n\tname blend_shared\n\tcolora pnt_green\n\tcolorb pnt_blue\n\tmask pnt_mask\n}\n"
+		"\nlambertian_material\n{\n\tname mat_one\n\treflectance blend_outer\n}\n"
+		"\nlambertian_material\n{\n\tname mat_two\n\treflectance blend_shared\n}\n"
+		"\nlambertian_material\n{\n\tname mat_three\n\treflectance blend_shared\n}\n"
+		"\nggx_material\n{\n\tname mat_four\n\trd pnt_white\n\talphax scal_rough\n\talphay scal_rough\n}\n"
+		"\nuniformcolor_painter\n{\n\tname twin\n\tcolor 0.2 0.2 0.2\n}\n"
+		"\nlambertian_material\n{\n\tname twin\n\treflectance pnt_red\n}\n"
+		"\nstandard_object\n{\n\tname obj_one\n\tgeometry q7_marker\n\tmaterial mat_one\n}\n"
+		"\nstandard_object\n{\n\tname obj_two\n\tgeometry q7_marker\n\tmaterial mat_two\n}\n"
+		"\nstandard_object\n{\n\tname obj_three\n\tgeometry q7_marker\n\tmaterial mat_three\n}\n"
+		"\nstandard_object\n{\n\tname obj_four\n\tgeometry q7_marker\n\tmaterial mat_four\n}\n";
+}
+
+static void TestQ7Graph( const std::string& scenePath )
+{
+	std::printf( "=== 18. Doc 94 Q7: graph ===\n" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q7 the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q7_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q7 Start(Full): " + err );
+	int id = 900;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		if( env.get( "result" ).get( "isError" ).asBool( false ) ) { JsonValue w = JsonValue::MakeObject(); w.set( "rpcError", inner ); return w; }
+		return inner;
+	};
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 500 ); };
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto invalid = []( const JsonValue& v ) {
+		const std::string t = JsonSerialize( v );
+		return v.has( "rpcError" ) && ( t.find( "-32602" ) != std::string::npos || t.find( "Invalid params" ) != std::string::npos );
+	};
+	const auto rev = [&]() { return S.job->GetCstHeadVersion().revision; };
+	const auto depth = [&]() { return C.Editor().History().UndoDepth(); };
+	const auto doc = [&]() { return DocText( S.job ); };
+	std::string sid = connect();
+
+	{
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( h.body.find( "\"name\":\"graph\"" ) != std::string::npos, "Q7 GuiFull lists graph" );
+	}
+
+	// --- check: legal, and it changes nothing at all.
+	{
+		const std::string before = doc();
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth();
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		const JsonValue c = call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_white\"}" );
+		Check( ok( c ) && c.get( "category" ).asString() == "painter" && c.get( "sourceCategory" ).asString() == "painter",
+		       "Q7 check of a legal wire: ok, kinds found by name: " + msg( c ) );
+		Check( doc() == before && rev() == r0 && depth() == d0 && C.ListAgentActivity( 0 ).size() == act0,
+		       "Q7 MONEY: check changes nothing: bytes, head, history, Harness activity" );
+		Check( !c.has( "undo" ), "Q7 check reports no undo step (there is none)" );
+	}
+
+	// --- the refusals, each one the canvas's own, each leaving everything where it was.
+	const auto refused = [&]( const char* what, const std::string& args, const char* reason, const char* in ) {
+		const std::string before = doc();
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth();
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		for( const char* action : { "check", "connect" } ) {
+			std::string a = args;
+			a.insert( 1, std::string( "\"action\":\"" ) + action + "\"," );
+			const JsonValue v = call( sid, "graph", a );
+			Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "message" ).asString().find( in ) != std::string::npos,
+			       std::string( "Q7 " ) + action + " " + what + ": refused as " + reason + " naming '" + in + "': " + msg( v ) );
+			Check( doc() == before && rev() == r0 && depth() == d0 && C.ListAgentActivity( 0 ).size() == act0,
+			       std::string( "Q7 MONEY: " ) + action + " " + what + " changes nothing (bytes, head, history, activity)" );
+		}
+	};
+	refused( "a cycle", "{\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"blend_outer\"}", "cycle", "cycle" );
+	refused( "a type mismatch (a colour into a scalar slot)", "{\"target\":\"mat_four\",\"slot\":\"alphax\",\"source\":\"pnt_red\"}", "illegal", "alphax" );
+	refused( "a slot the node does not have", "{\"target\":\"blend_owned\",\"slot\":\"sparkle\",\"source\":\"pnt_red\"}", "illegal", "sparkle" );
+	refused( "a node used by two materials", "{\"target\":\"blend_shared\",\"slot\":\"colora\",\"source\":\"pnt_white\"}", "shared", "blend_shared" );
+	refused( "a source that does not exist", "{\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"nowhere\"}", "unresolved", "nowhere" );
+	refused( "a target that does not exist", "{\"target\":\"nowhere\",\"slot\":\"colora\",\"source\":\"pnt_red\"}", "unresolved", "nowhere" );
+	{
+		const JsonValue v = call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_shared\",\"slot\":\"colora\",\"source\":\"pnt_white\"}" );
+		bool two = false;
+		for( std::size_t i = 0; i < v.get( "owners" ).size(); ++i ) two = two || v.get( "owners" ).at( i ).asString() == "mat_three";
+		Check( v.get( "owners" ).size() == 2 && two && v.get( "message" ).asString().find( "Duplicate" ) != std::string::npos,
+		       "Q7 the shared refusal names its owners and the Duplicate way out, as the canvas's: " + msg( v ) );
+		const JsonValue sc = call( sid, "graph", "{\"action\":\"check\",\"target\":\"mat_four\",\"slot\":\"alphax\",\"source\":\"pnt_red\"}" );
+		Check( sc.get( "canInsertScalarAdapter" ).asBool( false ), "Q7 a colour painter into a scalar slot offers the scalar_painter adapter: " + msg( sc ) );
+	}
+	{
+		// A name two kinds declare is refused until the category says which.
+		const std::string before = doc();
+		const JsonValue v = call( sid, "graph", "{\"action\":\"check\",\"target\":\"twin\",\"slot\":\"reflectance\",\"source\":\"pnt_white\"}" );
+		Check( !ok( v ) && v.get( "reason" ).asString() == "ambiguous" && v.get( "message" ).asString().find( "material" ) != std::string::npos,
+		       "Q7 an ambiguous name is refused naming the kinds: " + msg( v ) );
+		const JsonValue w = call( sid, "graph", "{\"action\":\"check\",\"target\":\"twin\",\"category\":\"material\",\"slot\":\"reflectance\",\"source\":\"pnt_white\"}" );
+		Check( ok( w ) && w.get( "category" ).asString() == "material", "Q7 ... and the category settles it: " + msg( w ) );
+		Check( doc() == before, "Q7 (neither touched the scene)" );
+	}
+
+	// --- strict arguments.
+	{
+		const std::string before = doc();
+		Check( invalid( call( sid, "graph", "{\"action\":\"delete\",\"target\":\"blend_owned\",\"slot\":\"colora\"}" ) ), "Q7 delete{slot} is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\",\"cascade\":true}" ) ), "Q7 check{cascade} is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\",\"baseHeadVersion\":{\"uuid\":1,\"revision\":1}}" ) ), "Q7 check{baseHeadVersion} is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"duplicate\",\"target\":\"blend_owned\",\"source\":\"pnt_red\"}" ) ), "Q7 duplicate{source} is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_owned\",\"source\":\"pnt_red\"}" ) ), "Q7 connect without a slot is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colora\"}" ) ), "Q7 connect without a source is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"wire\",\"target\":\"blend_owned\"}" ) ), "Q7 an unknown action is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\",\"category\":\"widget\"}" ) ), "Q7 an unknown category is -32602" );
+		Check( invalid( call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\",\"extra\":1}" ) ), "Q7 an undeclared argument is -32602" );
+		Check( doc() == before, "Q7 (no -32602 changed the scene)" );
+	}
+
+	// --- connect: one labelled, attributed step; undo and redo byte for byte.
+	std::string wired;
+	{
+		const std::string before = doc();
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth();
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		const JsonValue v = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_white\"}" );
+		Check( ok( v ), "Q7 connect lands: " + msg( v ) );
+		wired = doc();
+		Check( wired != before && wired.find( "name blend_owned\n\tcolora pnt_white" ) != std::string::npos, "Q7 the slot now names pnt_white" );
+		// Only that line differs from the document before.
+		std::string back = wired;
+		const std::size_t at = back.find( "colora pnt_white" );
+		if( at != std::string::npos ) back.replace( at, 16, "colora pnt_red" );
+		Check( back == before, "Q7 MONEY: exactly one line changed" );
+		Check( rev() > r0 && depth() == d0 + 1 && v.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( rev() ),
+		       "Q7 connect: one new step, the head moved and is reported" );
+		const std::string label = "claude-code: graph connect blend_owned.colora";
+		Check( v.get( "undo" ).get( "label" ).asString() == label && UndoLabelOf( S.controller ) == label,
+		       "Q7 MONEY: the step is labelled with the client and the action, in the Edit menu too: " + UndoLabelOf( S.controller ) );
+		const std::vector<SceneEditController::AgentActivityEntry> act = C.ListAgentActivity( 0 );
+		Check( act.size() == act0 + 1 && act.back().verb == "graph connect" && act.back().summary == "blend_owned.colora" &&
+		       act.back().undoLabel == label && act.back().label.compare( 0, 20, "harness:claude-code#" ) == 0 &&
+		       act.back().headRevision == rev(), "Q7 MONEY: it is in the Harness activity list under the client's name" );
+		Check( C.Undo() && doc() == before, "Q7 MONEY: undo restores the document byte for byte" );
+		Check( C.Redo() && doc() == wired, "Q7 ... and redo brings the connection back byte for byte" );
+		Check( C.Undo() && doc() == before, "Q7 (back to the start)" );
+		// The harness's own undo takes it back too.
+		C.Redo();
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ) && u.get( "undone" ).asString() == label && doc() == before, "Q7 the harness's undo names the same step: " + msg( u ) );
+		call( sid, "redo", "{}" );
+		Check( doc() == wired, "Q7 (wired again)" );
+	}
+
+	// --- a stale baseHeadVersion conflicts, changing nothing.
+	{
+		const std::string before = doc();
+		const JsonValue v = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_outer\",\"slot\":\"colorb\",\"source\":\"pnt_blue\","
+			"\"baseHeadVersion\":{\"uuid\":" + std::to_string( S.job->GetCstHeadVersion().uuid ) + ",\"revision\":1}}" );
+		Check( !ok( v ) && v.get( "reason" ).asString() == "conflict" && doc() == before, "Q7 a stale baseHeadVersion is a conflict, nothing changed: " + msg( v ) );
+		const JsonValue w = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_outer\",\"slot\":\"colorb\",\"source\":\"pnt_blue\","
+			"\"baseHeadVersion\":{\"uuid\":" + std::to_string( S.job->GetCstHeadVersion().uuid ) + ",\"revision\":" + std::to_string( rev() ) + "}}" );
+		Check( ok( w ) && doc().find( "colorb pnt_blue" ) != std::string::npos, "Q7 ... and the current head lands it: " + msg( w ) );
+		C.Undo();
+	}
+
+	// --- the shared way out: duplicate, re-point the other user, repeat.
+	{
+		const std::string before = doc();
+		const unsigned d0 = depth();
+		const JsonValue d = call( sid, "graph", "{\"action\":\"duplicate\",\"target\":\"blend_shared\"}" );
+		const std::string copy = d.get( "newName" ).asString();
+		Check( ok( d ) && !copy.empty() && copy != "blend_shared" && depth() == d0 + 1, "Q7 duplicate lands, names the copy: " + msg( d ) );
+		const std::string after = doc();
+		const std::size_t o = after.find( "name blend_shared\n" ), cpy = after.find( "name " + copy + "\n" ), consumer = after.find( "name mat_two\n" );
+		Check( o != std::string::npos && cpy != std::string::npos && consumer != std::string::npos && o < cpy && cpy < consumer,
+		       "Q7 the copy sits right after the original, before its users" );
+		Check( d.get( "undo" ).get( "label" ).asString() == "claude-code: graph duplicate " + copy, "Q7 duplicate's step is labelled: " + msg( d.get( "undo" ) ) );
+		const std::vector<SceneEditController::AgentActivityEntry> act = C.ListAgentActivity( 0 );
+		Check( !act.empty() && act.back().verb == "graph duplicate" && act.back().summary == copy &&
+		       act.back().label.compare( 0, 20, "harness:claude-code#" ) == 0, "Q7 duplicate is in the Harness activity list" );
+		const JsonValue re = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"mat_three\",\"slot\":\"reflectance\",\"source\":\"" + copy + "\"}" );
+		Check( ok( re ), "Q7 mat_three re-points at the copy: " + msg( re ) );
+		const JsonValue again = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_shared\",\"slot\":\"colora\",\"source\":\"pnt_white\"}" );
+		Check( ok( again ), "Q7 MONEY: the edit that was refused as shared now lands: " + msg( again ) );
+		for( int i = 0; i < 3; ++i ) C.Undo();
+		Check( doc() == before && depth() == d0, "Q7 MONEY: undoing the three steps restores the document byte for byte" );
+		Check( C.Redo() && C.Redo() && C.Redo() && doc().find( "colora pnt_white" ) != std::string::npos, "Q7 (and redo brings them back)" );
+		for( int i = 0; i < 3; ++i ) C.Undo();
+		const std::string once = doc();
+		const JsonValue dd = call( sid, "graph", "{\"action\":\"duplicate\",\"target\":\"blend_shared\"}" );
+		Check( C.Undo() && doc() == once && ok( dd ), "Q7 duplicate undoes in one step, byte for byte" );
+		const JsonValue nope = call( sid, "graph", "{\"action\":\"duplicate\",\"target\":\"obj_one\"}" );
+		Check( !ok( nope ) && doc() == once, "Q7 a node the canvas cannot duplicate (an object) is refused, changing nothing: " + msg( nope ) );
+	}
+
+	// --- delete: still referenced, then the lone node, then a cascade in one step.
+	{
+		const std::string before = doc();
+		const unsigned d0 = depth();
+		const JsonValue still = call( sid, "graph", "{\"action\":\"delete\",\"target\":\"blend_outer\"}" );
+		bool names = false;
+		for( std::size_t i = 0; i < still.get( "referrers" ).size(); ++i ) names = names || still.get( "referrers" ).at( i ).asString().find( "mat_one" ) != std::string::npos;
+		Check( !ok( still ) && still.get( "reason" ).asString() == "still_referenced" && names && doc() == before && depth() == d0,
+		       "Q7 delete of a node still used is refused naming its users, changing nothing: " + msg( still ) );
+		// Free blend_outer: point mat_one elsewhere, then take it (and what only it used) away.
+		const JsonValue free = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"mat_one\",\"slot\":\"reflectance\",\"source\":\"pnt_red\"}" );
+		Check( ok( free ) && free.get( "nowUnreferenced" ).size() >= 1, "Q7 rewiring mat_one away reports what it orphaned: " + msg( free ) );
+		const std::string freed = doc();
+		const unsigned d1 = depth();
+		const JsonValue one = call( sid, "graph", "{\"action\":\"delete\",\"target\":\"blend_outer\"}" );
+		Check( ok( one ) && one.get( "removed" ).size() == 1 && doc().find( "name blend_outer" ) == std::string::npos &&
+		       doc().find( "name blend_owned" ) != std::string::npos && depth() == d1 + 1,
+		       "Q7 delete removes the node only (blend_owned stays as an orphan): " + msg( one ) );
+		Check( one.get( "undo" ).get( "label" ).asString() == "claude-code: graph delete blend_outer", "Q7 delete's step is labelled: " + msg( one.get( "undo" ) ) );
+		{
+			const std::vector<SceneEditController::AgentActivityEntry> act = C.ListAgentActivity( 0 );
+			Check( !act.empty() && act.back().verb == "graph delete" && act.back().label.compare( 0, 20, "harness:claude-code#" ) == 0,
+			       "Q7 delete is in the Harness activity list" );
+		}
+		Check( C.Undo() && doc() == freed, "Q7 MONEY: delete undoes byte for byte" );
+		const JsonValue casc = call( sid, "graph", "{\"action\":\"delete\",\"target\":\"blend_outer\",\"cascade\":true}" );
+		Check( ok( casc ) && casc.get( "removed" ).size() == 2 && doc().find( "name blend_owned" ) == std::string::npos &&
+		       doc().find( "name pnt_white" ) != std::string::npos && depth() == d1 + 1,
+		       "Q7 cascade removes the node and the one only it used, in one step, keeping what others use: " + msg( casc ) );
+		Check( C.Undo() && doc() == freed, "Q7 MONEY: the cascade undoes in one step, byte for byte" );
+		// A cascade never sweeps a node another material uses: blend_shared stays when mat_two goes.
+		const JsonValue obj = call( sid, "graph", "{\"action\":\"delete\",\"target\":\"obj_two\"}" );
+		const JsonValue cs = call( sid, "graph", "{\"action\":\"delete\",\"target\":\"mat_two\",\"cascade\":true}" );
+		Check( ok( obj ) && ok( cs ) && cs.get( "removed" ).size() == 1 && doc().find( "name mat_two" ) == std::string::npos &&
+		       doc().find( "name blend_shared" ) != std::string::npos,
+		       "Q7 a cascade never takes a node another material uses: " + msg( cs ) );
+		for( int i = 0; i < 3; ++i ) C.Undo();
+		Check( doc() == before && depth() == d0, "Q7 (the delete steps all undo, byte for byte)" );
+	}
+
+	// --- revoke: a graph edit accepted for dispatch when the user revokes does not land.
+	{
+		const std::string before = doc();
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth();
+		std::atomic<bool> armed( true ), entered( false );
+		AgentHarnessEndpoint* epp = &ep;
+		ep.ForTest_SetDispatchHook( [&armed, &entered, epp]() {
+			if( !armed.exchange( false ) ) return;
+			entered.store( true );
+			for( int i = 0; i < 1000 && !epp->ForTest_IsRevoking(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		} );
+		HttpResp raced;
+		std::thread client( [&]() { raced = Post( ep.Port(), ep.Token(), sid, Call( ++id, "graph",
+			"{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}" ) ); } );
+		for( int i = 0; i < 1000 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( entered.load(), "Q7 (premise) the graph call was accepted for dispatch" );
+		ep.SetAccess( HarnessAccess::Review );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		Check( rev() == r0 && depth() == d0 && doc() == before && raced.body.find( "revoked" ) != std::string::npos,
+		       "Q7 MONEY: a graph edit racing the revoke changes nothing (" + raced.body.substr( 0, 200 ) + ")" );
+		sid = connect();
+	}
+
+	// --- a render that owns the scene refuses at once; the user's open edit refuses and says retry.
+	{
+		const std::string before = doc();
+		Check( C.BeginTransaction(), "Q7 (premise) a transaction is open" );
+		const JsonValue v = call( sid, "graph", "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}" );
+		Check( !ok( v ) && v.get( "retriable" ).asBool( false ) && v.get( "reason" ).asString() == "busy" && doc() == before,
+		       "Q7 an open transaction refuses the edit, retriable, changing nothing: " + msg( v ) );
+		const JsonValue c = call( sid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}" );
+		Check( ok( c ), "Q7 ... while check still answers: " + msg( c ) );
+		C.EndTransaction();
+	}
+
+	// --- Review access and headless do not have it.
+	{
+		ep.SetAccess( HarnessAccess::Review );
+		const std::string rsid = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const JsonValue v = call( rsid, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\"}" );
+		Check( v.has( "rpcError" ), "Q7 a Review session cannot call graph: " + msg( v ) );
+		sid = connect();
+		AgentMcpAdapter h( AgentSession::LoadFromFile( scenePath ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		JsonValue env; std::string e;
+		JsonParse( h.HandleLine( Call( ++id, "graph", "{\"action\":\"check\",\"target\":\"blend_owned\",\"slot\":\"colora\",\"source\":\"pnt_red\"}" ) ), env, e );
+		Check( env.has( "error" ) && env.get( "error" ).get( "code" ).asNumber() == -32601, "Q7 headless: graph is not routable" );
+	}
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -5808,6 +6119,14 @@ int main( int argc, char** argv )
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		Check( g_wireDuplicates == 0 && g_wireBodies > 20, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
 		std::printf( "\nAgentHarnessEndpointTest --q5: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
+	// `--q7` (a development aid): section 18 alone.
+	if( argc >= 2 && std::string( argv[1] ) == "--q7" ) {
+		TestQ7Graph( WriteFile( MakeDir( "q7_scenes" ) + "/q7_scene.RISEscene", Q7SceneText() ) );
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		Check( g_wireDuplicates == 0 && g_wireBodies > 20, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
+		std::printf( "\nAgentHarnessEndpointTest --q7: %d passed, %d failed\n", g_pass, g_fail );
 		return g_fail == 0 ? 0 : 1;
 	}
 	// `--q4` (a development aid): section 16 alone.
@@ -5884,6 +6203,7 @@ int main( int argc, char** argv )
 	qSection();
 	q4Section();
 	TestQ5View( WriteFile( MakeDir( "q5_scenes" ) + "/q5_scene.RISEscene", Q5SceneText() ) );
+	TestQ7Graph( WriteFile( MakeDir( "q7_scenes" ) + "/q7_scene.RISEscene", Q7SceneText() ) );
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
 		kill( other, SIGKILL );

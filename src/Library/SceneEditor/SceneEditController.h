@@ -1845,6 +1845,17 @@ namespace RISE
 			ChunkCategory newRefCategory, const String& newRefName,
 			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
 
+		//! Doc 94 Q7: RewireConnection's gates 1-4 (render lock, endpoint resolution, ConnectionLegality +
+		//! WouldCycle, the occurrence contract, OwnershipClosure, the addressing seam) with the commit left
+		//! out: the Document and history are untouched either way.  A connection the canvas would accept
+		//! answers `commit.status == "checked"` (`applied` false, `nowUnreferenced` as the commit would
+		//! report it); a refusal is RewireConnection's own, field for field.
+		RewireResult CheckRewire(
+			ChunkCategory targetCategory, const String& targetName,
+			const String& param, int occurrence,
+			ChunkCategory newRefCategory, const String& newRefName,
+			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
+
 		//! Insert an R-channel scalar_painter after the source and bind the
 		//! target slot, as one operation-level undo batch. Raster painters
 		//! use `texture`; other Color-capable painters use `painter`.
@@ -1898,10 +1909,13 @@ namespace RISE
 		//!   3. FindReferencesTo (any referrer refuses in both modes)
 		//!   4. Cascade: cross-check every member via OwnersOf + addressability
 		//!   5. Commit via ApplyAgentRemoveChunk (TargetOnly) or ApplyAgentRemoveChunks (Cascade, 1 Undo).
+		//! Doc 94 Q7: `attribution` (default none: the user's own delete) is carried to the commit, as every
+		//! ApplyAgent* carries it (a harness's step reads "<client>: graph delete <names>").
 		DeleteResult DeleteGraphNode(
 			ChunkCategory category, const String& name,
 			GraphDeleteMode mode,
-			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
+			const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+			const AgentEditAttribution& attribution = AgentEditAttribution() );
 
 		//! `DuplicateGraphNode`'s answer.
 		struct DuplicateResult
@@ -2128,6 +2142,36 @@ namespace RISE
 		};
 		HarnessHistoryResult HarnessUndoRedo( bool redo, const AgentEditAttribution& who,
 			const std::function<bool()>& accessEnded );
+
+		//! Doc 94 Q7: a harness's graph edit, through the SAME gates the node-graph canvas runs
+		//! (CheckRewire / RewireConnection, DeleteGraphNode, DuplicateGraphNode), attributed to `who` so the
+		//! history step and the Harness activity entry carry the client.  Nodes are addressed by name;
+		//! a category left empty is found by the name (refused when two categories declare it).  Any thread
+		//! except the window's lock holders; the caller installs its commit vetoes on this thread.
+		struct HarnessGraphRequest
+		{
+			std::string action;                 //!< check | connect | duplicate | delete
+			std::string target, slot, source;   //!< node names; slot = the target's parameter
+			std::string targetCategory, sourceCategory;   //!< "" = by name
+			int         occurrence = 0;         //!< a repeatable slot's occurrence
+			bool        cascade = false;        //!< delete: also the solely-owned downstream nodes
+			bool        hasBase = false;
+			RISE::Cst::CstHeadVersion base;     //!< the baseHeadVersion precondition
+		};
+		struct HarnessGraphResult
+		{
+			bool        ok = false;             //!< check: the connection is legal; else: the edit landed
+			std::string reason;                 //!< "" | unresolved | ambiguous | illegal | cycle | shared | expression_driven | still_referenced | cascade_shared | conflict | render_owns_scene | busy | scene_closing | refused
+			bool        retriable = false;
+			std::string message;
+			bool        changed = false;        //!< the Document changed (also a diagnosed commit)
+			bool        canInsertScalarAdapter = false;
+			std::string targetCategory, sourceCategory;   //!< as resolved
+			std::string newName;                //!< duplicate: the copy
+			std::vector<std::string> shared, referrers, owners, nowUnreferenced, removed;
+			RISE::Cst::CstHeadVersion head;
+		};
+		HarnessGraphResult HarnessGraphEdit( const HarnessGraphRequest& request, const AgentEditAttribution& who );
 		//! The controller is being torn down: nothing will be admitted again (no lock).
 		bool SceneClosingNow() const
 		{
@@ -2360,7 +2404,7 @@ namespace RISE
 			const String& param, int occurrence,
 			ChunkCategory newRefCategory, const String& newRefName,
 			const Cst::CstHeadVersion* baseVersionOrNull,
-			bool insertScalarAdapter, String* outAdapterName );
+			bool insertScalarAdapter, String* outAdapterName, bool dryRun = false );
 
 		// Node-graph spotlight / focused-view helpers -----------------
 

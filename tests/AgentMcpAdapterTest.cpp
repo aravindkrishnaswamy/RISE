@@ -187,7 +187,8 @@ static const std::set<std::string> kExpectDestructive = {
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 	"resolve_proposal", "new_scene", "close_scene",
-	"undo", "redo" };   // doc 94 Q3: they rewrite the shared history; Q2: close_scene ends what the window shows
+	"undo", "redo",     // doc 94 Q3: they rewrite the shared history; Q2: close_scene ends what the window shows
+	"graph" };          // doc 94 Q7: delete and rewire edit what the canvas shows
 
 //----------------------------------------------------------------------
 // Doc 93 P3: images a harness supplies as files -- set_reference_image,
@@ -1902,6 +1903,53 @@ int main()
 		       "Q5 view{camera:{fovv}} names the nested path" );
 	}
 
+	std::printf( "[Q7] doc 94: graph is GuiFull's; strict per-action arguments\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool listed; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9080, "tools/list", JsonValue::MakeObject() ) ), 9080 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool graph = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				if( tools.at( i ).get( "name" ).asString() != "graph" ) continue;
+				graph = true;
+				std::printf( "    %s graph %zu bytes\n", w.label, JsonSerialize( tools.at( i ) ).size() );
+				const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+				Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+				       tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( false ),
+				       std::string( "Q7 " ) + w.label + " graph is destructive (delete) and not read-only" );
+				Check( p.get( "action" ).get( "enum" ).size() == 4 && p.has( "target" ) && p.has( "slot" ) && p.has( "source" ) &&
+				       p.has( "cascade" ) && p.has( "baseHeadVersion" ) && p.get( "category" ).get( "enum" ).size() == 8,
+				       "Q7 graph's schema: action (4), target, slot, source, category (8), cascade, baseHeadVersion" );
+			}
+			Check( graph == w.listed, std::string( "Q7 " ) + w.label + ( w.listed ? " lists graph" : " hides graph" ) );
+			if( !w.listed ) {
+				JsonValue args = JsonValue::MakeObject();
+				args.set( "action", JsonValue::MakeString( "check" ) );
+				JsonValue c = ParseResponse( a.HandleLine( ReqToolCall( 9081, "graph", args ) ), 9081 );
+				Check( c.has( "error" ) && c.get( "error" ).get( "code" ).asNumber() == -32601,
+				       std::string( "Q7 " ) + w.label + ": a call to the hidden graph is -32601 (advertised <=> routable)" );
+			}
+		}
+		// Strict arguments at the adapter: an undeclared key is -32602 before the dispatcher runs.
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "action", JsonValue::MakeString( "delete" ) );
+		args.set( "target", JsonValue::MakeString( "a" ) );
+		args.set( "force", JsonValue::MakeBool( true ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9082, "graph", args ) ), 9082 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "force" ) != std::string::npos, "Q7 graph{force} is -32602 (strict arguments)" );
+	}
+
 	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
 	{
 		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
@@ -1966,9 +2014,10 @@ int main()
 			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
 			"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
 			"view", "select",   // doc 94 Q5: GuiFull only
-			"timeline" };   // doc 94 Q4: GuiFull only
+			"timeline",   // doc 94 Q4: GuiFull only
+			"graph" };    // doc 94 Q7: GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 70, "S3 literal tool roster has 70 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's nine)" );
+		Check( kAllCount == 71, "S3 literal tool roster has 71 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's ten)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1992,7 +2041,8 @@ int main()
 			// Doc 94 Q5: +view and select in GuiFull only (the window's main-thread view state).
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
 			// Doc 94 Q4: +timeline in GuiFull only (the window's transport).
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  65, 80000 },
+			// Doc 94 Q7: +graph in GuiFull only (the canvas's rewire, duplicate and delete need the window's controller).
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  66, 80000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };

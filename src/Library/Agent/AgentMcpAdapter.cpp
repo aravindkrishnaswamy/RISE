@@ -241,6 +241,7 @@ namespace RISE
 					"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
 					"resolve_proposal", "new_scene",
 					"close_scene",   // doc 94 Q2 review P3: it ends what the window shows
+					"graph",         // doc 94 Q7: delete and rewire edit what the canvas shows
 					"undo", "redo"   // doc 94 Q3: they rewrite the shared history (a step's content goes or comes back)
 				};
 				bool destructive = false;
@@ -606,6 +607,8 @@ namespace RISE
 				// Doc 94 Q5 (skills/tools/<verb>.md).
 				{ "view", "Set what a viewport pane shows, as the user's controls do: free_fly (at a pose), scene_camera, named_restore, home, set_home, axis, mode (render mode, x-ray), named_capture/update/delete/promote. Only promote edits the document (an undo step). Returns viewportCamera and app_state's viewport. ok:false changes nothing. Your session's end gives the view back." },
 				{ "select", "Select an entity, as an outliner pick: what the inspector shows; a camera pick makes it the active camera. {} clears. {ok,selection}. ok:false (reason, retriable) changes nothing." },
+				// Doc 94 Q7 (skills/tools/graph.md).
+				{ "graph", "Edit the Material / Object Graph as its canvas does, with its legality, cycle and ownership checks; one labelled undo step in Harness activity. check|connect {target,slot,source}: is / make target.slot = source; duplicate {target}: fork a node; delete {target,cascade?}. {ok,...}; ok:false (reason: illegal, cycle, shared, still_referenced...) changes nothing. Find slots and names with read_chunk or app_state." },
 				// Doc 94 Q4 (skills/tools/timeline.md).
 				{ "timeline", "The window's transport for any animation: play, pause, seek, stop (back to the user's playhead). Returns the timeline after it {start,end,frames,time,playing,owner,restoreTime?}. Never touches playback the user started (user_playing: ask them). No undo step; ends with your session." },
 				{ "read_image", "Read the last render as an MCP image plus metadata; render first. After an objectmap render read at NATIVE size (omit maxEdge). representation:\"perception\" returns one 2x2 atlas [beauty, albedo; normal, log depth] after a production beauty render." },
@@ -3106,6 +3109,33 @@ namespace RISE
 					tools.push_back( MakeTool( "select", "Select an entity in the window, as an outliner pick does.",
 						ObjectProp( "", props, std::vector<std::string>() ) ) );
 				}
+				// Doc 94 Q7: the node-graph canvas's rewire, duplicate and delete.  GuiFull only (IsRoutableTool).
+				{
+					JsonValue props = JsonValue::MakeObject();
+					JsonValue action = StringProp( "check, connect, duplicate or delete." );
+					JsonValue actions = JsonValue::MakeArray();
+					for( const char* a : { "check", "connect", "duplicate", "delete" } ) actions.push_back( JsonValue::MakeString( a ) );
+					action.set( "enum", actions );
+					props.set( "action", action );
+					props.set( "target", StringProp( "The node: its name." ) );
+					props.set( "slot", StringProp( "check, connect: the target's parameter to rewire." ) );
+					props.set( "source", StringProp( "check, connect: the node it should point at." ) );
+					JsonValue cats = JsonValue::MakeArray();
+					for( const char* c : { "painter", "function", "material", "geometry", "modifier", "object", "medium", "light" } )
+						cats.push_back( JsonValue::MakeString( c ) );
+					JsonValue category = StringProp( "OPTIONAL: the target's kind, when its name is also another kind's." );
+					category.set( "enum", cats );
+					props.set( "category", category );
+					JsonValue sourceCategory = StringProp( "check, connect, OPTIONAL: the source's kind." );
+					sourceCategory.set( "enum", cats );
+					props.set( "sourceCategory", sourceCategory );
+					props.set( "occurrence", NumberProp( "check, connect, OPTIONAL: which line of a repeatable slot (default 0)." ) );
+					props.set( "cascade", BoolProp( "delete, OPTIONAL: also the nodes only it uses." ) );
+					props.set( "baseHeadVersion", BaseHeadVersionSchema() );
+					std::vector<std::string> required; required.push_back( "action" ); required.push_back( "target" );
+					tools.push_back( MakeTool( "graph", "Rewire, duplicate or delete a Material / Object Graph node, as its canvas does.",
+						ObjectProp( "", props, required ) ) );
+				}
 				// Doc 94 Q4: the window's transport.  GuiFull only (IsRoutableTool).
 				{
 					JsonValue props = JsonValue::MakeObject();
@@ -4027,6 +4057,7 @@ namespace RISE
 					"open_scene", "close_scene", // doc 94 Q2: the window's scene (GuiFull only; see IsRoutableTool)
 					"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3 (external classes only; see IsRoutableTool)
 					"view", "select",                          // doc 94 Q5 (GuiFull only; see IsRoutableTool)
+					"graph",                                   // doc 94 Q7 (GuiFull only; see IsRoutableTool)
 					"timeline"   // doc 94 Q4 (GuiFull only; see IsRoutableTool)
 				};
 				for( const char* n : kNames ) if( name == n ) return true;
@@ -4083,7 +4114,8 @@ namespace RISE
 				// Doc 94 Q5: the window's view and selection.  Main-thread window state: a headless session has
 				// none, the in-app agent has the window itself, and a Review grant was asked about edits.
 				// Doc 94 Q4: the window's transport.  Hidden headless (no playhead) and wherever undo is.
-				if( name == "view" || name == "select" || name == "timeline" )
+				// Doc 94 Q7: graph edits go through the window's controller and the canvas's gates; headless has neither.
+				if( name == "view" || name == "select" || name == "timeline" || name == "graph" )
 					return cls == McpSessionClass::GuiFull && autonomy == AgentAutonomy::Commit;
 				if( name == "set_reference_image" || name == "imagine_scene" || name == "compare_to_reference" ) {
 					if( cls == McpSessionClass::Headless || cls == McpSessionClass::GuiFull ) return true;

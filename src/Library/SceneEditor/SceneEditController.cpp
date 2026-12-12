@@ -17556,6 +17556,16 @@ SceneEditController::RewireResult SceneEditController::RewireConnection(
 		newRefCategory, newRefName, baseVersionOrNull, false, nullptr );
 }
 
+SceneEditController::RewireResult SceneEditController::CheckRewire(
+	ChunkCategory targetCategory, const String& targetName,
+	const String& param, int occurrence,
+	ChunkCategory newRefCategory, const String& newRefName,
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+{
+	return RewireConnectionInner_( targetCategory, targetName, param, occurrence,
+		newRefCategory, newRefName, baseVersionOrNull, false, nullptr, /*dryRun=*/true );
+}
+
 SceneEditController::RewireResult SceneEditController::InsertScalarAdapterAndRewire(
 	ChunkCategory targetCategory, const String& targetName, const String& param, int occurrence,
 	ChunkCategory sourceCategory, const String& sourceName, String* outAdapterName,
@@ -17571,7 +17581,7 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 	const String& param, int occurrence,
 	ChunkCategory newRefCategory, const String& newRefName,
 	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
-	bool insertScalarAdapter, String* outAdapterName )
+	bool insertScalarAdapter, String* outAdapterName, bool dryRun )
 {
 	RewireResult out;
 	const UserActionLabelScope_ userAction( std::string( "Connect " ) + targetName.c_str() + "." + param.c_str() );   // doc 94 Q3 fix round
@@ -17903,6 +17913,16 @@ SceneEditController::RewireResult SceneEditController::RewireConnectionInner_(
 	if( !insertScalarAdapter && !adapterMismatch.empty() ) refusal = adapterMismatch;
 	if( !refusal.empty() ) { reject( refusal, /*retriable=*/false ); return out; }
 
+	if( dryRun ) {
+		// Doc 94 Q7: every gate above passed and nothing was written -- what CheckRewire reports.
+		std::lock_guard<std::mutex> hlk( mMutex );
+		out.commit.applied    = false;
+		out.commit.status     = String( "checked" );
+		out.commit.message    = String( "the connection is legal; nothing was changed" );
+		out.commit.headVersion = mJob.GetCstHeadVersion();
+		return out;
+	}
+
 	if( insertScalarAdapter ) {
 		out.canInsertScalarAdapter = false;
 		if( !adapterValidated ) {
@@ -18122,7 +18142,8 @@ std::string JoinNamesForDiagnostic( const std::vector<String>& names )
 SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	ChunkCategory category, const String& name,
 	GraphDeleteMode mode,
-	const RISE::Cst::CstHeadVersion* baseVersionOrNull )
+	const RISE::Cst::CstHeadVersion* baseVersionOrNull,
+	const AgentEditAttribution& attribution )
 {
 	DeleteResult out;
 	const UserActionLabelScope_ userAction( std::string( "Delete " ) + name.c_str() );   // doc 94 Q3 fix round
@@ -18399,9 +18420,9 @@ SceneEditController::DeleteResult SceneEditController::DeleteGraphNode(
 	// step.  See the header for why this and not BeginTransaction/EndTransaction.
 	// -----------------------------------------------------------------
 	if( removeTargets.size() == 1 )
-		out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull );
+		out.commit = ApplyAgentRemoveChunk( removeTargets[0], removeKinds[0], baseVersionOrNull, attribution );
 	else
-		out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull );
+		out.commit = ApplyAgentRemoveChunks( removeTargets, removeKinds, baseVersionOrNull, attribution );
 
 	// The same APPLIED GUARD RewireResult carries: this call, not `reject`
 	// above, is what can still refuse -- mid-transaction, a stale baseVersion
@@ -18689,6 +18710,184 @@ SceneEditController::DuplicateResult SceneEditController::DuplicateGraphNode(
 	// controller locks held" contract is about the non-recursive leaf
 	// `mMutex`, which this call does not hold.
 	mEditor.DrainDirtyNotification();
+	return out;
+}
+
+// =====================================================================
+// Doc 94 Q7 -- a harness's graph edit: the canvas's own gates, attributed.
+// =====================================================================
+namespace
+{
+	struct GraphCategoryName_ { const char* name; ChunkCategory category; };
+	const GraphCategoryName_ kGraphCategories_[] = {
+		{ "painter", ChunkCategory::Painter }, { "function", ChunkCategory::Function }, { "material", ChunkCategory::Material },
+		{ "geometry", ChunkCategory::Geometry }, { "modifier", ChunkCategory::Modifier }, { "object", ChunkCategory::Object },
+		{ "medium", ChunkCategory::Medium }, { "light", ChunkCategory::Light }
+	};
+
+	const char* GraphCategoryWire_( ChunkCategory c )
+	{
+		for( const GraphCategoryName_& g : kGraphCategories_ ) if( g.category == c ) return g.name;
+		return "";
+	}
+
+	std::vector<std::string> GraphNames_( const std::vector<String>& v )
+	{
+		std::vector<std::string> out;
+		for( const String& n : v ) out.push_back( n.c_str() );
+		return out;
+	}
+}
+
+SceneEditController::HarnessGraphResult SceneEditController::HarnessGraphEdit(
+	const HarnessGraphRequest& q, const AgentEditAttribution& who )
+{
+	HarnessGraphResult out;
+	const auto fail = [&]( const std::string& reason, const std::string& why, bool retriable ) {
+		out.ok = false;
+		out.reason = reason;
+		out.message = why;
+		out.retriable = retriable;
+		return out;
+	};
+	if( SceneClosingNow() ) return fail( "scene_closing", "the scene is closing; nothing was changed", false );
+	// Asked before the scene lock is: a render that owns the scene holds it for its whole run.
+	if( RenderOwnsSceneNow() )
+		return fail( "render_owns_scene", "a production or agent render owns the scene; retry when it ends", true );
+
+	const bool isRewire = q.action == "check" || q.action == "connect";
+
+	// ---- the nodes, by name (and category when the name is declared in more than one) ----
+	ChunkCategory targetCat = ChunkCategory::Painter, sourceCat = ChunkCategory::Painter;
+	{
+		const auto resolve = [&]( const std::string& name, const std::string& requested, ChunkCategory& cat,
+		                          std::string& wire, std::string& why, const char* role ) -> bool {
+			why.clear();
+			if( !requested.empty() ) {
+				bool known = false;
+				for( const GraphCategoryName_& g : kGraphCategories_ ) if( requested == g.name ) { cat = g.category; known = true; }
+				if( !known ) { why = std::string( "unknown " ) + role + " category `" + requested + "`"; return false; }
+				wire = requested;
+				return true;
+			}
+			std::lock_guard<std::mutex> lk( mMutex );
+			const RISE::Cst::Document* doc = mJob.GetCstDocument();
+			if( !doc ) { why = "no retained CST document to edit"; return false; }
+			std::vector<ChunkCategory> found;
+			for( const SceneReferenceGraph::DocumentChunk& c : SceneReferenceGraph::AllChunks( *doc ) ) {
+				if( !c.hasCategory || c.name.size() <= 1 || name != c.name.c_str() || !GraphCategoryWire_( c.category )[0] ) continue;
+				if( std::find( found.begin(), found.end(), c.category ) == found.end() ) found.push_back( c.category );
+			}
+			if( found.empty() ) { why = std::string( "no " ) + role + " node named `" + name + "`"; return false; }
+			if( found.size() > 1 ) {
+				why = std::string( "`" ) + name + "` names more than one kind of node (";
+				for( std::size_t i = 0; i < found.size(); ++i ) why += std::string( i ? ", " : "" ) + GraphCategoryWire_( found[i] );
+				why += "); pass the category";
+				return false;
+			}
+			cat = found[0];
+			wire = GraphCategoryWire_( cat );
+			return true;
+		};
+		std::string why;
+		if( !resolve( q.target, q.targetCategory, targetCat, out.targetCategory, why, "target" ) )
+			return fail( why.find( "more than one" ) != std::string::npos ? "ambiguous" : "unresolved", why, false );
+		if( isRewire && !resolve( q.source, q.sourceCategory, sourceCat, out.sourceCategory, why, "source" ) )
+			return fail( why.find( "more than one" ) != std::string::npos ? "ambiguous" : "unresolved", why, false );
+	}
+
+	const RISE::Cst::CstHeadVersion* base = q.hasBase ? &q.base : nullptr;
+	const String target( q.target.c_str() );
+	const auto closureReason = [&]( ClosureClassification c ) -> std::string {
+		switch( c ) {
+			case ClosureClassification::UnresolvedTarget:       return "unresolved";
+			case ClosureClassification::AmbiguousTargetName:    return "ambiguous";
+			case ClosureClassification::ExpressionDrivenTarget: return "expression_driven";
+			case ClosureClassification::SharedTarget:           return "shared";
+			default:                                            return std::string();
+		}
+	};
+	// The refusal a commit carries when no gate of the canvas named it.
+	const auto commitReason = [&]( const AgentCommitResult& c ) -> std::string {
+		const std::string status = c.status.c_str(), message = c.message.c_str();
+		if( c.conflict || status == "conflict" ) return "conflict";
+		if( message.find( "being destroyed" ) != std::string::npos ) return "scene_closing";
+		if( message.find( "render-locked" ) != std::string::npos || message.find( "render queued" ) != std::string::npos ) return "render_owns_scene";
+		if( c.retriable ) return "busy";
+		return "refused";
+	};
+	// Around a commit: the harness's attribution, the live-run measure (doc 93 P5), the follow-up after it.
+	const auto attributed = [&]( const std::function<void()>& body ) {
+		AgentAttributionScope_ scope( who );
+		const std::vector<std::string> runs = RunsToMeasure_( who );
+		{
+			std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
+			std::unique_ptr<HarnessEditMeasure_> measure;
+			if( !mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) )
+				measure.reset( new HarnessEditMeasure_( *this, runs, who ) );
+			body();
+		}
+		FollowHarnessEdit_( who );
+	};
+
+	if( isRewire ) {
+		RewireResult r;
+		if( q.action == "check" ) {
+			r = CheckRewire( targetCat, target, String( q.slot.c_str() ), q.occurrence, sourceCat, String( q.source.c_str() ), base );
+		} else {
+			attributed( [&]() {
+				r = RewireConnection( targetCat, target, String( q.slot.c_str() ), q.occurrence, sourceCat, String( q.source.c_str() ), base );
+			} );
+		}
+		const std::string status = r.commit.status.c_str();
+		out.head = r.commit.headVersion;
+		out.message = r.commit.message.c_str();
+		out.canInsertScalarAdapter = r.canInsertScalarAdapter;
+		out.shared = GraphNames_( r.sharedChunks );
+		out.referrers = GraphNames_( r.outOfClosureReferrers );
+		out.owners = GraphNames_( r.owners );
+		out.nowUnreferenced = GraphNames_( r.nowUnreferenced );
+		out.changed = r.commit.applied || status == "diagnosed";
+		out.retriable = r.commit.retriable;
+		out.ok = q.action == "check" ? status == "checked" : out.changed;
+		if( !out.ok ) {
+			out.reason = r.legalityRefused ? "illegal" : r.cycleRefused ? "cycle" : closureReason( r.closure );
+			if( out.reason.empty() ) out.reason = commitReason( r.commit );
+		}
+		return out;
+	}
+
+	if( q.action == "duplicate" ) {
+		DuplicateResult r;
+		attributed( [&]() { r = DuplicateGraphNode( targetCat, target, base ); } );
+		const std::string status = r.commit.status.c_str();
+		out.head = r.commit.headVersion;
+		out.message = r.commit.message.c_str();
+		out.changed = r.commit.applied || status == "diagnosed";
+		out.ok = out.changed;
+		out.retriable = r.commit.retriable;
+		if( out.ok ) out.newName = r.newName.c_str();
+		else {
+			out.reason = closureReason( r.closure );
+			if( out.reason.empty() ) out.reason = commitReason( r.commit );
+		}
+		return out;
+	}
+
+	// delete
+	DeleteResult r = DeleteGraphNode( targetCat, target, q.cascade ? GraphDeleteMode::Cascade : GraphDeleteMode::TargetOnly, base, who );
+	const std::string status = r.commit.status.c_str();
+	out.head = r.commit.headVersion;
+	out.message = r.commit.message.c_str();
+	out.changed = r.commit.applied || status == "diagnosed";
+	out.ok = out.changed;
+	out.retriable = r.commit.retriable;
+	out.referrers = GraphNames_( r.referrers );
+	out.removed = GraphNames_( r.removed );
+	if( !out.ok ) {
+		out.reason = r.referenceRefused ? "still_referenced" : r.cascadeRefused ? "cascade_shared" : closureReason( r.closure );
+		if( out.reason.empty() ) out.reason = commitReason( r.commit );
+	}
 	return out;
 }
 

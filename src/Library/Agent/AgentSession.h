@@ -2815,6 +2815,9 @@ namespace RISE
 			//! Doc 94 Q3 fix round: the commit-time output-path check (null when containment is not armed), for a
 			//! shared undo or redo to install around its step on the calling thread (ScopedCstCommitVeto).
 			const ICstCommitVeto* OutputPathCommitCheck() const { return mOutputPathArmed ? mOutputPathVeto.get() : nullptr; }
+			//! Doc 94 Q7: the host's commit veto (the revoke latch; null when none), for a verb that commits on the
+			//! calling thread outside the session's own commit scope (graph) to install beside the output-path check.
+			const ICstCommitVeto* HostCommitCheck() const { return mHostCommitVeto.get(); }
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
