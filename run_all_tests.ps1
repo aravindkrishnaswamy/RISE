@@ -1,3 +1,4 @@
+# NOTE: Windows is UNMAINTAINED (owner directive): this driver is kept in tree, best effort, and not gated.
 # -----------------------------------------------------------------------------
 # run_all_tests.ps1 - Windows test driver for RISE
 #

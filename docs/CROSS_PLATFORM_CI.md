@@ -1,5 +1,7 @@
 # Cross-platform compile check (Windows and Android)
 
+> **Windows is UNMAINTAINED (owner directive, 2026-12-10):** the Windows job is kept for occasional manual use, is best effort, and nothing is gated on it. Android is unaffected.
+
 `.github/workflows/cross-platform-compile.yml` compiles the RISE library on Windows (MSVC) and Android
 (NDK, arm64-v8a) so that platform breakage shows up as real compiler errors even when primary
 development happens on macOS.

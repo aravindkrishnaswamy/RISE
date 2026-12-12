@@ -79,12 +79,11 @@ The project intentionally favors physically motivated, readable code over aggres
 - Add parser support if the type should be usable from `.RISEscene`.
 - Add a scene and or test that demonstrates the feature.
   Use `scenes/Tests` for focused regression or baseline scenes, and `scenes/FeatureBased` for curated showcase scenes when the feature is user-facing.
-- Update all **5** lock-step build projects when adding or removing `.cpp` / `.h` files under `src/Library/`:
+- Update all **3** maintained build lists when adding or removing `.cpp` / `.h` files under `src/Library/`:
   - [../../build/make/rise/Filelist](../../build/make/rise/Filelist)
   - [../../build/cmake/rise-android/rise_sources.cmake](../../build/cmake/rise-android/rise_sources.cmake)
-  - [../../build/VS2022/Library/Library.vcxproj](../../build/VS2022/Library/Library.vcxproj)
-  - [../../build/VS2022/Library/Library.vcxproj.filters](../../build/VS2022/Library/Library.vcxproj.filters)
   - [../../build/XCode/rise/rise.xcodeproj/project.pbxproj](../../build/XCode/rise/rise.xcodeproj/project.pbxproj)
+  - Windows/VS2022 is unmaintained: updating [Library.vcxproj](../../build/VS2022/Library/Library.vcxproj) and its [.filters](../../build/VS2022/Library/Library.vcxproj.filters) is optional.
 
 ### Adding a new scene-visible feature
 

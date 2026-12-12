@@ -52,6 +52,14 @@ static void Check( bool condition, const std::string& testName )
 	else { failCount++; std::cout << "  FAIL: " << testName << std::endl; }
 }
 
+// Windows is UNMAINTAINED (kept in tree, best effort, not gated): Windows-side
+// parity results are printed but never counted as failures.
+static void WindowsInfo( bool condition, const std::string& testName )
+{
+	if( condition ) { std::cout << "  [windows-unmaintained] ok: " << testName << std::endl; }
+	else { std::cout << "  [windows-unmaintained] DRIFT (informational, not a failure): " << testName << std::endl; }
+}
+
 static const char* kForbidden[] = {
 	"std::nan(",
 	"quiet_NaN(",
@@ -1006,7 +1014,7 @@ int main()
 			"FireFrameSequenceEncodingDescriptor") ) {
 			Check( sequenceConfigWriter.find("descriptor."+member) != std::string::npos,
 				"movie provenance consumes FireFrameSequenceEncodingDescriptor::"+member );
-			Check( windowsMovieWriter.find("descriptor."+member) != std::string::npos,
+			WindowsInfo( windowsMovieWriter.find("descriptor."+member) != std::string::npos,
 				"Windows authored movie writer consumes descriptor field "+member );
 		}
 		const std::map<std::string,std::string> fileOutputEvidence = {
@@ -2437,7 +2445,7 @@ int main()
 		       "firstResponse` disconnects FIX 2 entirely while every other Check here stays green" );
 		const std::string winProcessNext = bodyBetween( winChatCode,
 			"void ChatPanel::processNextToolCall()", "void ChatPanel::startAsyncRenderToolCall" );
-		Check( !winProcessNext.empty()
+		WindowsInfo( !winProcessNext.empty()
 		       && winProcessNext.find(
 		              "isRetriableEditVerb(call.name) && editRefusalIsWhollyUnapplied(response)" )
 		          != std::string::npos
@@ -2491,7 +2499,7 @@ int main()
 		const std::string winGate = bodyBetween( winChat,
 			"bool editRefusalIsWhollyUnapplied(const QString& responseLine)",
 			"QString refusalHeadVersionKey(" );
-		Check( !winGate.empty()
+		WindowsInfo( !winGate.empty()
 		       && winGate.find( "result.value(\"applied\").isDouble()" ) != std::string::npos
 		       && winGate.find( "result.value(\"applied\").toDouble() != 0.0" ) != std::string::npos
 		       && winGate.find( "results.isEmpty()" ) != std::string::npos
@@ -2522,11 +2530,12 @@ int main()
 		//     means nobody has to reason about: a JSON number reads as a bool
 		//     on both toolchains (NSNumber bridging / QJsonValue::toBool).
 		Check( macGate.find( "result[\"results\"] as? [[String: Any]]" )
-		         < macGate.find( "let applied = result[\"applied\"] as? Bool" )
-		       && winGate.find( "result.value(\"results\").isArray()" )
-		            < winGate.find( "!result.value(\"applied\").isBool()" ),
-		       "edit-retry gate tests the BATCH shape BEFORE the singular shape on both platforms "
+		         < macGate.find( "let applied = result[\"applied\"] as? Bool" ),
+		       "macOS edit-retry gate tests the BATCH shape BEFORE the singular shape "
 		       "(defence in depth against a JSON number reading as a bool)" );
+		WindowsInfo( winGate.find( "result.value(\"results\").isArray()" )
+		               < winGate.find( "!result.value(\"applied\").isBool()" ),
+		       "Windows edit-retry gate tests the BATCH shape BEFORE the singular shape" );
 
 		// (3) The retry is BOUNDED and YIELDS between attempts -- never a
 		//     blocking wait on the thread that owns the editor transaction
@@ -2576,7 +2585,7 @@ int main()
 		// loops, and a negative assertion that a comment can trip (or that a
 		// reworded comment can silently satisfy) guards nothing.
 		const std::string winRetryCode = StripCommentsPreservingLayout( winRetry );
-		Check( !winRetry.empty()
+		WindowsInfo( !winRetry.empty()
 		       && winRetry.find( "QTimer::singleShot" ) != std::string::npos
 		       && winRetry.find( "attempts < kEditRetryMaxAttempts" ) != std::string::npos
 		       && winRetry.find( "m_editRetryToken != token" ) != std::string::npos
@@ -2607,7 +2616,7 @@ int main()
 		//      the Windows half lives in deliverEditToolCallResult.
 		const std::string winDeliver = bodyBetween( winChat,
 			"void ChatPanel::deliverEditToolCallResult", "void ChatPanel::cancelActiveTurn" );
-		Check( !winDeliver.empty()
+		WindowsInfo( !winDeliver.empty()
 		       && winDeliver.find( "(attempts > 1)" ) != std::string::npos
 		       && winDeliver.find( "stampDriverRetry(" ) != std::string::npos,
 		       "Windows edit-retry result is stamped only when attempts > 1 (the single-attempt path "
@@ -2642,10 +2651,14 @@ int main()
 			macChatCode, "private static let editRetryBackoffMs" );
 		const std::string winBackoff = numbersAfterAssignment(
 			winChatCode, "const int kEditRetryBackoffMs" );
-		Check( !macAttempts.empty() && macAttempts == winAttempts,
+		Check( !macAttempts.empty(),
+		       "macOS driver declares an edit-retry ATTEMPT BOUND" );
+		WindowsInfo( !macAttempts.empty() && macAttempts == winAttempts,
 		       "edit-retry ATTEMPT BOUND matches across the two drivers (macOS \"" + macAttempts
 		       + "\" vs Windows \"" + winAttempts + "\")" );
-		Check( !macBackoff.empty() && macBackoff == winBackoff,
+		Check( !macBackoff.empty(),
+		       "macOS driver declares an edit-retry BACKOFF TABLE" );
+		WindowsInfo( !macBackoff.empty() && macBackoff == winBackoff,
 		       "edit-retry BACKOFF TABLE matches across the two drivers (macOS \"" + macBackoff
 		       + "\" vs Windows \"" + winBackoff + "\")" );
 
@@ -2659,7 +2672,7 @@ int main()
 			"void ChatPanel::cancelActiveTurn", "void ChatPanel::refreshProposals()" );
 		const std::string winRequestStop = bodyBetween( winChat,
 			"void ChatPanel::requestStop()", "void ChatPanel::resetConversation()" );
-		Check( !winCancelTurn.empty()
+		WindowsInfo( !winCancelTurn.empty()
 		       && winCancelTurn.find( "++m_editRetryToken;" ) != std::string::npos
 		       && winCancelTurn.find( "if (m_editRetryPending)" ) != std::string::npos
 		       && winCancelTurn.find( "m_loop->AddToolResult(m_editRetryCall" ) != std::string::npos
@@ -2700,7 +2713,7 @@ int main()
 		Check( !macVerbSet.empty() && macMissing.empty()
 		       && quotedCount( macVerbSet ) == mutatingVerbs.size(),
 		       "macOS edit-retry verb set is exactly IsProposeSafeVerb's set" );
-		Check( !winVerbSet.empty() && winMissing.empty()
+		WindowsInfo( !winVerbSet.empty() && winMissing.empty()
 		       && quotedCount( winVerbSet ) == mutatingVerbs.size(),
 		       "Windows edit-retry verb set is exactly IsProposeSafeVerb's set" );
 
@@ -2730,8 +2743,10 @@ int main()
 			/ "RISE-GUI" / "ChatPanel.cpp" );
 		const std::string loopHeader = slurp( repoRoot / "src" / "Library" / "Agent"
 			/ "AgentChatLoop.h" );
-		Check( !macBridge.empty() && !winChat.empty() && !loopHeader.empty(),
-		       "context-budget wiring: read both GUI chat drivers and AgentChatLoop.h" );
+		Check( !macBridge.empty() && !loopHeader.empty(),
+		       "context-budget wiring: read the macOS chat driver and AgentChatLoop.h" );
+		WindowsInfo( !winChat.empty(),
+		       "context-budget wiring: read the Windows chat driver" );
 
 		// The constants must EXIST in the header the drivers cite.  This is
 		// NOT what stops a bare-literal driver -- the two driver checks below
@@ -2758,7 +2773,7 @@ int main()
 		       && macCode.find( "kDefaultContextBudgetHighTokens" ) != std::string::npos
 		       && macCode.find( "kDefaultContextBudgetLowTokens" ) != std::string::npos,
 		       "macOS chat bridge installs the shared context budget (span compaction is LIVE)" );
-		Check( winCode.find( "SetContextBudget" ) != std::string::npos
+		WindowsInfo( winCode.find( "SetContextBudget" ) != std::string::npos
 		       && winCode.find( "kDefaultContextBudgetHighTokens" ) != std::string::npos
 		       && winCode.find( "kDefaultContextBudgetLowTokens" ) != std::string::npos,
 		       "Windows chat panel installs the shared context budget (span compaction is LIVE)" );
@@ -2777,7 +2792,7 @@ int main()
 		//     concluded the mirror made a notice unnecessary.
 		// Asserted on comment-stripped source, so a comment mentioning the
 		// counter cannot stand in for reading it.
-		Check( winCode.find( "CompactedEntryCount" ) != std::string::npos,
+		WindowsInfo( winCode.find( "CompactedEntryCount" ) != std::string::npos,
 		       "Windows chat panel surfaces CompactedEntryCount() (compaction is not a "
 		       "silent history wipe -- it renders the loop transcript directly)" );
 		// COMMENT-STRIPPED, like the two driver checks above -- Swift's `//`
@@ -2842,7 +2857,7 @@ int main()
 		       macVm.find( "earlier turn(s)" ) == std::string::npos,
 		       "macOS compaction notice reports ENTRIES (\"transcript row(s)\"), matching "
 		       "what CompactedEntryCount counts and what Windows says" );
-		Check( winCode.find( "earlier transcript row(s)" ) != std::string::npos,
+		WindowsInfo( winCode.find( "earlier transcript row(s)" ) != std::string::npos,
 		       "Windows compaction notice reports the same unit" );
 
 		// Role::DriverNote: its only producer today is the malformed-tool-call
@@ -2865,7 +2880,7 @@ int main()
 		// GATE refusal needs no such mirror (it is a tool result, and the
 		// per-call tool-result row is already generic) -- so there is
 		// nothing left to check on the macOS side.
-		Check( winCode.find( "Role::DriverNote" ) != std::string::npos,
+		WindowsInfo( winCode.find( "Role::DriverNote" ) != std::string::npos,
 		       "Windows chat panel still handles Role::DriverNote (an exhaustive switch over "
 		       "a still-live enumerator, even with zero producers today)" );
 	}
