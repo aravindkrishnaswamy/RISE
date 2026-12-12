@@ -165,6 +165,21 @@ namespace RISE
 			//! embedded BVH.  Diagnostic only.
 			size_t ApproximateMemoryBytes() const;
 
+			//! 64-bit digest of everything a build produces: the strand
+			//! arrays, the groom box, the segment/rejection counts and the
+			//! segment BVH's serialization (nodes, leaf-order primitives,
+			//! root box).  Two builds with equal digests are, up to hash
+			//! collision, the same groom.  Diagnostic / test only.
+			uint64_t BuildDigest() const;
+
+			//! Test seam: when set, every subsequent build (strand
+			//! generation, segment emission, segment BVH) runs on the
+			//! calling thread alone instead of on GlobalThreadPool().
+			//! The result is identical either way; this exists so a test
+			//! can prove that.  Process-wide; never set in production.
+			static void ForTest_SetForceSerialBuild( const bool serial );
+			static bool ForceSerialBuild();
+
 		protected:
 			virtual ~HairGeometry();
 
@@ -193,7 +208,13 @@ namespace RISE
 			mutable std::atomic<bool>	bRealized;
 			mutable std::mutex		realizeMutex;			//!< serializes Realize(); never taken on hot path
 
+			//! Validates and stores the strands, then emits the segment
+			//! records and builds the segment BVH.  The per-strand work and
+			//! the BVH build run on GlobalThreadPool() for a large groom;
+			//! the result is bit-identical to a single-threaded build.
 			void BuildFromStrands( const std::vector<StrandDesc>& strands ) const;
+
+			static std::atomic<bool>	sForceSerialBuild;	//!< ForTest_SetForceSerialBuild
 
 			static const unsigned int kArcSamplesPerSpan = 16;
 
