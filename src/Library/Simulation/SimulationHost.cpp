@@ -429,7 +429,8 @@ bool InProcessHost::Configure(const V& parameters,const ISceneInputs& inputs,std
 	return true;
 }
 
-bool InProcessHost::Record(const std::filesystem::path& root,std::size_t budget,std::string& error)
+bool InProcessHost::Record(const std::filesystem::path& root,std::size_t budget,std::string& error,
+	const std::filesystem::path& mustBe)
 {
 	if (!configured_ || started_ || recorder_) return Fail(error,"record after Configure and before Start");
 	std::string parent;
@@ -442,6 +443,7 @@ bool InProcessHost::Record(const std::filesystem::path& root,std::size_t budget,
 	auto cache=description_.cache;
 	cache.epoch=DeriveEpoch(cache.key,parent);
 	auto writer=std::make_unique<CacheWriter>();
+	writer->RequireDirectory(mustBe);
 	if (!writer->Begin(root,cache,parent,false,budget,error)) return false;
 	description_.cache=cache;
 	publisher_.Reset(cache);

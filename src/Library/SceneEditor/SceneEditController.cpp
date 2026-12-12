@@ -22280,6 +22280,7 @@ bool SceneEditController::AttachPrepared_( std::unique_ptr<Implementation::LiveS
 struct SceneEditController::SceneLiveConfig_
 {
 	std::string simulation, geometryName, solverId, fingerprint;
+	std::filesystem::path cacheDir;		//!< the simulation's `cache` as the scene resolves it (doc 94 Q6: Record)
 	std::vector<unsigned char> parameters;
 	std::shared_ptr<const Simulation::ISceneInputs> inputs;
 	std::vector<std::string> inputNames;
@@ -22396,6 +22397,7 @@ bool SceneEditController::CaptureSceneLive_( const std::string& simulation, cons
 		if( !inputs ) return false;
 		if( !RISECBOR64::Encode( spec->parameters, config.parameters, &error ) ) return false;
 		config.solverId = spec->solverId;
+		config.cacheDir = spec->cacheDir;
 		std::string identities;
 		for( const auto& input : spec->sceneInputs ) {
 			std::string hash;
@@ -22414,14 +22416,15 @@ bool SceneEditController::CaptureSceneLive_( const std::string& simulation, cons
 }
 
 bool SceneEditController::BuildSceneLive_( const SceneLiveConfig_& config, std::unique_ptr<Implementation::LiveSimulation>& live,
-	std::string& error )
+	std::string& error, const std::filesystem::path* record )
 {
 	if( config.transform )
 		live = Implementation::LiveSimulation::CreateForTransformSimulation( config.simulation, config.geometryName, config.solverId,
-			config.parameters, config.inputs, config.fingerprint, error );
+			config.parameters, config.inputs, config.fingerprint, error, record );
 	else
 		live = Implementation::LiveSimulation::CreateForSimulation( config.simulation, config.geometryName, *config.mesh, config.solverId,
-			config.parameters, config.inputs, config.options, config.hasBound ? &config.bound : nullptr, config.fingerprint, error );
+			config.parameters, config.inputs, config.options, config.hasBound ? &config.bound : nullptr, config.fingerprint, error,
+			record );
 	return live != nullptr;
 }
 
@@ -23128,6 +23131,12 @@ bool SceneEditController::HarnessMayDrive_( const std::string& who, HarnessPlayb
 SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart( const std::string& who,
 	const std::string& simulation, double fps )
 {
+	return HarnessLiveStart( who, simulation, fps, HarnessLiveOptions() );
+}
+
+SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart( const std::string& who,
+	const std::string& simulation, double fps, const HarnessLiveOptions& options )
+{
 	HarnessPlaybackResult r;
 	const auto refuse = [&]( const bool retriable, const std::string& message ) {
 		r.ok = r.playing = false;
@@ -23140,11 +23149,30 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 	const std::shared_ptr<HarnessBuild_> build = std::make_shared<HarnessBuild_>();
 	const std::shared_ptr<Simulation::StoreLimit> store = std::make_shared<Simulation::StoreLimit>();
 	std::uint64_t epoch = 0;
+	bool replacing = false;
 	{
 		std::lock_guard<std::mutex> controlLk( mPlaybackControlMutex );
 		if( !HarnessMayDrive_( who, r ) ) return r;
-		if( !mHarnessOwner.empty() )
-			return refuse( false, "`" + mHarnessSimulation + "` already runs live, and one live run is the limit: sim_live_stop it first" );
+		// Doc 94 Q6: Reset (and Record of an attached run) replaces the caller's own run of this simulation.
+		const bool own = mHarnessOwner == who && mHarnessSimulation == simulation;
+		if( options.restart && !own )
+			return refuse( false, "`" + simulation + "` does not run live for you" +
+				( mHarnessOwner == who ? "; `" + mHarnessSimulation + "` does" : std::string() ) +
+				": nothing to reset (sim_live_start it, without reset)" );
+		replacing = own && ( options.restart || !options.record.empty() );
+		if( !mHarnessOwner.empty() && !replacing )
+			return refuse( false, "`" + mHarnessSimulation + "` already runs live, and one live run is the limit: sim_live_stop it first" +
+				( own ? std::string( " (or pass reset:true to restart it)" ) : std::string() ) );
+		if( replacing && !options.record.empty() ) {
+			// The run being replaced holds its cache's writer lock until it ends, so a second recording of it
+			// would only fail as "busy" after its setup.
+			std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+			if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
+			for( const auto& l : mLiveSims )
+				if( l->SimulationName() == simulation && l->GetStatus().recording )
+					return refuse( false, "your run of `" + simulation + "` already records to its cache; sim_live_stop it first "
+						"(what it recorded stays, partial), then record again" );
+		}
 		if( !FutureReady( mHarnessBuild ) || RetiringRuns_() > 0 )
 			return refuse( true, "the previous live run's solver is still finishing; retry shortly" );
 		epoch = mUserPlaybackEpoch.load();
@@ -23155,14 +23183,21 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 			NoteLiveStop_( simulation, who, "live run of `" + simulation + "` stopped: it reached the 1 GiB live limit; use sim_bake",
 				"live run stopped, it reached the 1 GiB live limit", /*outlivesRun=*/false );
 		};
-		mHarnessBuild = std::async( std::launch::async, [this, build, simulation, store]() {
+		const std::filesystem::path record = options.record;
+		mHarnessBuild = std::async( std::launch::async, [this, build, simulation, store, record]() {
 			std::unique_ptr<Implementation::LiveSimulation> live;
 			std::string error;
 			bool ok = false;
 			try {
 				SceneLiveConfig_ config;
-				ok = CaptureSceneLive_( simulation, true, config, error ) && HarnessMaySetUp_( config, error ) &&
-					BuildSceneLive_( config, live, error );
+				ok = CaptureSceneLive_( simulation, true, config, error ) && HarnessMaySetUp_( config, error );
+				// Doc 94 Q6: the cache the caller judged is the one the scene names now (doc 93 P1's literal rule).
+				if( ok && !record.empty() && Simulation::ResolveCacheDirectory( config.cacheDir ) != record ) {
+					error = "`" + simulation + "`'s cache now resolves to " + Simulation::ResolveCacheDirectory( config.cacheDir ).string() +
+						", not " + record.string() + "; nothing was recorded (call sim_live_start again)";
+					ok = false;
+				}
+				ok = ok && BuildSceneLive_( config, live, error, record.empty() ? nullptr : &record );
 				if( ok ) live->SetStoreLimit( store );
 			}
 			catch( const std::exception& e ) { error = e.what(); }
@@ -23199,10 +23234,20 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 	if( mUserPlaybackEpoch.load() != epoch ) return refuse( true, tookOver );
 	if( !HarnessMayDrive_( who, r ) ) return r;
 	std::string error;
+	// Doc 94 Q6: the run it replaces goes first (it is still `who`'s: the epoch did not move); the playhead the
+	// user had before the first run is kept for whenever this one ends.
+	double userTime = 0;
+	if( replacing ) {
+		if( mHarnessOwner != who || mHarnessSimulation != simulation )
+			return refuse( false, "your live run of `" + simulation + "` ended meanwhile; nothing was restarted" );
+		userTime = mHarnessTimeBefore;
+		bool renderOwnsScene = false;
+		if( !EndHarnessRunLocked_( error, renderOwnsScene ) ) return refuse( true, error );
+	}
 	{
 		std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
 		if( !LockLiveBounded_( liveLk ) ) return refuse( true, "the viewport is busy; retry" );
-		const double before = mEditor.LastSceneTime();
+		const double before = replacing ? userTime : static_cast<double>( mEditor.LastSceneTime() );
 		if( !AttachLiveLocked_( live, error, /*withoutHistory=*/true ) ) return refuse( true, error );
 		SetHarnessRun_( who, simulation );
 		mHarnessStore = store;

@@ -1087,6 +1087,12 @@ bool SimulationBakeManager::RequestBake(const BakeSceneSnapshot& scene, const Ba
 bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::string& simulation, std::uint64_t& job,
 	std::string& error)
 {
+	return Resume(scene, simulation, BakeRequest(), job, error);
+}
+
+bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::string& simulation, const BakeRequest& policy,
+	std::uint64_t& job, std::string& error)
+{
 	if (scene.scene.empty()) return Fail(error, "save the scene first: a bake runs rise-sim on the scene file");
 	const std::string key = SceneKey(scene.scene);
 	const SceneSimulationStatus* s = Find(scene, simulation);
@@ -1109,9 +1115,59 @@ bool SimulationBakeManager::Resume(const BakeSceneSnapshot& scene, const std::st
 		if (scene.unsavedChanges && s->expectedKey.empty() && !CompleteConfiguration(s->configuration))
 			return Fail(error, "save the scene first: the document has unsaved changes and the key of `" + simulation +
 				"` cannot be checked against the file");
+		// Doc 94 Q6: a labelled resume is confined as a labelled bake is (RequestBake): one simulation, its cache
+		// judged and pinned as a literal, its upstreams pinned, the root by identity, the shared limit.
+		fs::path literal;
+		if (policy.admit || !policy.requester.empty()) {
+			if (!policy.admit) return Fail(error, "a resume for " + RecordableLabel(policy.requester) + " needs a cache policy");
+			for (const auto& g : scene.simulations)
+				if (g.keyword == kSimulationGroupKeyword && std::find(g.upstream.begin(), g.upstream.end(), simulation) != g.upstream.end())
+					return Fail(error, "`" + simulation + "` bakes only in the coupled run of simulation_group `" + g.name +
+						"`; bake `" + g.name + "` (a partial coupled run continues from its checkpoint)");
+			for (const auto& c : s->connections)
+				if (c.rfind("port_source", 0) == 0)
+					return Fail(error, "`" + simulation + "` reads other simulations through port_source and bakes only as that "
+						"coupled run; bake it (a partial coupled run continues from its checkpoint)");
+			if (!SameDirectory(policy.root)) return Fail(error, "the project root " + policy.root.path.string() + " was moved or replaced");
+			if (!PlainWorkerName(s->name)) return Fail(error, "the simulation name `" + s->name + "` cannot be baked this way (it starts "
+				"with `-`, or contains `=` or a control character); rename it");
+			for (const auto& u : s->upstream)
+				if (!PlainWorkerName(u)) return Fail(error, "the simulation name `" + u + "` cannot be baked this way; rename it");
+			SceneSimulationStatus seen = *s;
+			seen.cacheDir = ResolveCacheDirectory(s->cacheDir);
+			if (seen.cacheDir.empty()) return Fail(error, "cannot resolve the cache directory " + s->cacheDir.string());
+			const std::string why = policy.admit(seen);
+			if (!why.empty()) return Fail(error, why);
+			literal = seen.cacheDir;
+			if (!policy.requester.empty()) {
+				const std::string kind = LabelKind(policy.requester);
+				std::set<std::uint64_t> workers;
+				std::size_t active = 0;
+				for (const auto& j : jobs_) {
+					const BakeJob& b = j.second->job;
+					if (BakeJobTerminal(b.state)) continue;
+					if (!b.requester.empty() && LabelKind(b.requester) == kind) { ++active; if (b.pid) workers.insert(b.pid); }
+				}
+				for (const auto& j : jobs_) {
+					const BakeJob& b = j.second->job;
+					if (BakeJobTerminal(b.state) || !b.requester.empty() || b.recordedRequester.empty() || LabelKind(b.recordedRequester) != kind) continue;
+					if (workers.insert(b.pid).second) ++active;
+				}
+				if (active + 1 > settings_.labelledBakesAtOnce)
+					return Fail(error, "too many bakes: " + std::to_string(active) + " started by " + kind + " sessions are queued or running, "
+						"their shared limit is " + std::to_string(settings_.labelledBakesAtOnce) + "; wait for one to end (sim_wait) or stop one of yours (sim_cancel)");
+			}
+		}
 		Entry& e = NewEntry_(key, *s);
 		e.job.resume = true;
+		e.job.requester = policy.requester;
 		e.Expect(*s);
+		if (!literal.empty()) {
+			e.expectCaches.emplace_back(s->name, literal.string());
+			for (const auto& u : s->upstream) e.expectUpstreams.emplace_back(s->name, u);
+			e.literal = literal;
+			e.root = policy.root;
+		}
 		job = e.job.id;
 		Update_(e, events);
 		EnsureMonitor_(lock);

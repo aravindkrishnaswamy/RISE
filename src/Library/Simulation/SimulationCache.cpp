@@ -1423,10 +1423,10 @@ struct CacheWriter::Lock {
 	}
 #else
 	Descriptor dir{-1},file{-1};
-	bool Acquire(const fs::path& root,bool wait,std::string& error) {
+	bool Acquire(const fs::path& root,bool wait,std::string& error,const fs::path& mustBe=fs::path()) {
 		dir.fd=::open(root.c_str(),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
 		if (dir.fd<0) return Fail(error,"cannot open cache directory");
-		if (!WritableDescriptor(dir.fd,root,fs::path(),error)) return false;
+		if (!WritableDescriptor(dir.fd,root,mustBe,error)) return false;
 		file.fd=::openat(dir.fd,"writer.lock",O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600);
 		struct stat info{};
 		if (file.fd<0 || ::fstat(file.fd,&info)!=0 || !S_ISREG(info.st_mode))
@@ -1510,7 +1510,13 @@ bool CacheWriter::Open(const fs::path& root,const CacheDescription& d,const std:
 	if (!fs::is_directory(fs::symlink_status(absolute,ec)) || ec)
 		return Fail(error,"invalid cache root directory");
 	auto lock=std::make_unique<Lock>();
+#if defined(_WIN32)
 	if (!lock->Acquire(absolute,mode==OpenMode::ExtendCurrent,error)) return false;
+#else
+	// Doc 94 Q6: a writer told which directory it must be (RequireDirectory) writes nothing anywhere else,
+	// whatever the path resolves to by now: every write below goes through this descriptor.
+	if (!lock->Acquire(absolute,mode==OpenMode::ExtendCurrent,error,required_)) return false;
+#endif
 	const auto state=fs::symlink_status(absolute/manifestName,ec);
 	if (ec && ec!=std::errc::no_such_file_or_directory) return Fail(error,"cannot inspect previous cache generation");
 	CacheSnapshot old;

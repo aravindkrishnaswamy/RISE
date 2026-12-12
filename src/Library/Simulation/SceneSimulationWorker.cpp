@@ -421,6 +421,18 @@ int SceneWorkerMain(const std::string& command, const std::string& scene, const 
 			"): " << SceneSimulationStateName(state.state) << ", cache " << spec.cacheDir.string() << "\n";
 		int code = WorkerFinished;
 		if (command == "resume") {
+			// Doc 94 Q6: a confined resume appends only to a partial cache of the key the file plans (a failed
+			// bake's partial cache included, not a cache that cannot be read), and says so when there is none:
+			// "nothing to resume" would read as done to the harness that asked.
+			const bool ownPartial = state.state == SceneSimulationState::Partial ||
+				(state.state == SceneSimulationState::Failed && !state.cacheKey.empty() && state.cacheKey == state.expectedKey);
+			if (confined && !ownPartial) {
+				err << "rise-sim: " << spec.name << ": nothing to resume: the cache " << spec.cacheDir.string() << " is " <<
+					SceneSimulationStateName(state.state) << (state.cacheKey.empty() ? std::string() : state.cacheKey != state.expectedKey ?
+					" (it holds another key than the scene plans)" : std::string()) << ", not a partial cache of this simulation's key; "
+					"nothing was written (sim_bake without resume bakes it)\n";
+				return WorkerFailed;
+			}
 			if (state.state != SceneSimulationState::Partial && state.state != SceneSimulationState::Failed) {
 				out << "rise-sim: " << spec.name << ": nothing to resume\n";
 				continue;

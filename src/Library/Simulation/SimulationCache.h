@@ -331,7 +331,12 @@ public:
 	bool AppendStatic(const std::string& type, const Bytes& payload, std::string& digest, std::string& error);
 	bool Seal(std::string& error);
 	const CacheSnapshot& Snapshot() const { return snapshot_; }
+	//! Doc 94 Q6: before Begin, the directory the writer must open (canonical, as
+	//! ResolveCacheDirectory gives it).  A directory that opens as anything else is
+	//! refused, and every write goes through the one opened (POSIX; empty: no demand).
+	void RequireDirectory(const std::filesystem::path& directory) { required_ = directory; }
 private:
+	std::filesystem::path required_;
 	enum class OpenMode { NewEpoch, ResumeVerified, ExtendCurrent };
 	bool Open(const std::filesystem::path& root,const CacheDescription& description,
 		const std::string& expectedParent,OpenMode mode,std::size_t budget,std::string& error);

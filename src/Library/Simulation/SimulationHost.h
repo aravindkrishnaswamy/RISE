@@ -200,7 +200,9 @@ public:
 	// new epoch of the disk cache at `root`, sealing it when the run finishes.
 	// A solver that declares a side output then gets <root>/<sideOutput>
 	// (emptied, owner-only) unless SetSideOutputDirectory chose another.
-	bool Record(const std::filesystem::path& root, std::size_t budget, std::string& error);
+	// `mustBe` (doc 94 Q6): the directory the cache writer must open (CacheWriter::RequireDirectory).
+	bool Record(const std::filesystem::path& root, std::size_t budget, std::string& error,
+		const std::filesystem::path& mustBe = std::filesystem::path());
 	// Optional, after Configure and before Start or RestoreCheckpoint: the
 	// directory for a solver that declares SolverDescription::sideOutput, so
 	// such a solver can also run in-process. Created owner-only if missing.
