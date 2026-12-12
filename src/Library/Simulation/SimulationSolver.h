@@ -75,6 +75,9 @@ struct Capabilities {
 	// Set at Configure if this member can reject a coupling attempt through
 	// HasCouplingVeto. All live members must then support rollback.
 	bool couplingVeto = false;
+	// A zero-length initial offer may inherit the grid of an incoming
+	// state. Publish independent initial states first (no macro reordering).
+	bool initialOfferUsesInputs = false;
 };
 
 // One validation case. The solver computes error from an actual check; the

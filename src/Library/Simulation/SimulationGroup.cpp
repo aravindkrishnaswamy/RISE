@@ -1113,7 +1113,13 @@ bool SimulationGroup::Start(std::string& error)
 	if(quantized_ && QuantizeTime(time_)!=time_) return Fail(error,"dose group start time must lie on simQuanta");
 	stepStart_ = stepEnd_ = time_;
 	iteration_ = 0;
-	for (std::size_t i : order_) {
+	// A conserved source's zero offer must already share its receiver's
+	// lattice, including when Jacobi consumes this offer on the first step.
+	auto initialOrder = order_;
+	std::stable_partition(initialOrder.begin(),initialOrder.end(),[&](std::size_t i){
+		return !members_[i]->description.capabilities.initialOfferUsesInputs;
+	});
+	for (std::size_t i : initialOrder) {
 		Member& m = *members_[i];
 		AdvanceRequest r;
 		r.mode = AdvanceRequest::Mode::MacroStep;

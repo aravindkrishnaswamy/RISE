@@ -4,7 +4,23 @@
 #include <cstdint>
 namespace RISE { namespace Simulation { namespace Parcels {
 // origin is the center of the first cell, as in grid.v1.
-struct GridDomain { std::array<std::uint32_t,3> dimensions{{1,1,1}};Vec3 origin{};double cellWidth=1; };
+struct GridDomain {
+ std::array<std::uint32_t,3> dimensions{{1,1,1}};
+ Vec3 origin{};
+ double cellWidth=1;
+ // An imported medium uses its actual affine cell basis. The original
+ // scalar-width path remains exact when the configured basis matches.
+ std::array<std::int32_t,3> indexOrigin{};
+ std::array<double,16> indexToWorld{};
+ std::array<double,9> inverse{};
+ double affineVolume=0;
+ double Volume() const {return affineVolume>0?affineVolume:cellWidth*cellWidth*cellWidth;}
+ std::size_t Cells() const {return std::size_t(dimensions[0])*dimensions[1]*dimensions[2];}
+ std::array<double,16> Transform() const {
+  if(affineVolume>0)return indexToWorld;
+  return {{cellWidth,0,0,origin[0],0,cellWidth,0,origin[1],0,0,cellWidth,origin[2],0,0,0,1}};
+ }
+};
 struct CellParcelPair {std::uint32_t cell=0,parcel=0;};
 static_assert(sizeof(CellParcelPair)==8,"CSR entries must remain 8 bytes");
 struct CellWeight {std::uint32_t cell=0;double weight=0;};
@@ -23,6 +39,7 @@ struct CellShadow {
  double remainingThermalBudget=0;
 };
 bool InitializeCellShadows(const SubstanceRecord&,std::vector<CellShadow>&,double headFloor,std::string& error);
+bool CellStencil(const GridDomain&,const Vec3&,ParcelStencil&,std::string& error);
 bool BuildDepositionCSR(const GridDomain&,const ParcelState&,DepositionCSR&,std::string& error);
 // Fixed cell/parcel order, binary64 accumulation, independent of worker count.
 bool AdvanceDepositedParcels(const SubstanceRecord&,const GridDomain&,ParcelState&,

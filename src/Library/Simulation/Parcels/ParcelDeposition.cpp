@@ -38,24 +38,23 @@ bool ValidState(const ParcelState& state,std::string& error)
 }
 }
 
-bool BuildDepositionCSR(const GridDomain& domain,const ParcelState& state,DepositionCSR& out,std::string& error)
+// The gather and conservative scatter use exactly the same normalized
+// stencil. Clamped faces keep the entire contribution in the domain.
+bool CellStencil(const GridDomain& domain,const Vec3& position,ParcelStencil& stencil,std::string& error)
 {
- std::size_t cells=0;
- if(!DomainCells(domain,cells,error) || !ValidState(state,error)) return false;
- DepositionCSR candidate;
- candidate.stencils.resize(state.Size());
- candidate.offsets.assign(cells+1,0);
- for(std::size_t p=0;p<state.Size();++p) {
   std::array<std::uint32_t,3> lo{},hi{};Vec3 fraction{};
   for(unsigned a=0;a<3;++a) {
-   const double coordinate=(state.position[a][p]-domain.origin[a])/domain.cellWidth;
+   double coordinate=0;
+   if(domain.affineVolume>0) {
+    for(unsigned k=0;k<3;++k)coordinate+=domain.inverse[3*a+k]*(position[k]-domain.origin[k]);
+   } else coordinate=(position[a]-domain.origin[a])/domain.cellWidth;
    if(!std::isfinite(coordinate)) {error="parcel grid coordinate overflow";return false;}
    const double clamped=std::clamp(coordinate,0.0,double(domain.dimensions[a]-1));
    lo[a]=static_cast<std::uint32_t>(std::floor(clamped));
    hi[a]=std::min(lo[a]+1,domain.dimensions[a]-1);
    fraction[a]=clamped-lo[a];
   }
-  auto& stencil=candidate.stencils[p];
+  stencil={};
   for(unsigned octant=0;octant<8;++octant) {
    std::array<std::uint32_t,3> index{};double w=1;
    for(unsigned a=0;a<3;++a) {const bool high=(octant&(1u<<a))!=0;index[a]=high?hi[a]:lo[a];w*=high?fraction[a]:1-fraction[a];}
@@ -70,6 +69,20 @@ bool BuildDepositionCSR(const GridDomain& domain,const ParcelState& state,Deposi
   for(unsigned j=0;j<stencil.count;++j) {sum+=stencil.entries[j].weight;if(stencil.entries[j].weight>stencil.entries[largest].weight)largest=j;}
   // Correct only the accumulation roundoff; no duplicate octant enters the CSR.
   stencil.entries[largest].weight+=1-sum;
+  return true;
+}
+
+bool BuildDepositionCSR(const GridDomain& domain,const ParcelState& state,DepositionCSR& out,std::string& error)
+{
+ std::size_t cells=0;
+ if(!DomainCells(domain,cells,error) || !ValidState(state,error)) return false;
+ DepositionCSR candidate;
+ candidate.stencils.resize(state.Size());
+ candidate.offsets.assign(cells+1,0);
+ for(std::size_t p=0;p<state.Size();++p) {
+  auto& stencil=candidate.stencils[p];
+  const Vec3 position{{state.position[0][p],state.position[1][p],state.position[2][p]}};
+  if(!CellStencil(domain,position,stencil,error))return false;
   for(unsigned j=0;j<stencil.count;++j) {
    candidate.pairs.push_back({stencil.entries[j].cell,static_cast<std::uint32_t>(p)});
    ++candidate.offsets[std::size_t(stencil.entries[j].cell)+1];
@@ -234,7 +247,7 @@ bool AdvanceDepositedParcels(const SubstanceRecord& substance,const GridDomain& 
   if((!state.macroBirthOffset.empty() && state.macroBirthOffset.size()!=n) || state.macroStartMass.size()!=n) {error="parcel macro start masses are missing";return false;}
   for(const auto& axis:state.macroGravityImpulse)if(axis.size()!=n) {error="parcel macro gravity history is missing";return false;}
  }
- const double volume=domain.cellWidth*domain.cellWidth*domain.cellWidth;
+ const double volume=domain.Volume();
  if(!(volume>0) || !std::isfinite(volume)) {error="parcel cell volume overflow or underflow";return false;}
  std::vector<ParcelStep> trial(n);
  std::vector<MediumSample> medium(n);

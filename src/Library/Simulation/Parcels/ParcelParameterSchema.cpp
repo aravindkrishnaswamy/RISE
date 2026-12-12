@@ -27,9 +27,9 @@ ParameterSchema BuildSchema() {
  add("position",SchemaType::Vector3,"0 0 0","m","Initial parcel position",0,0);
  add("velocity",SchemaType::Vector3,"0 0 0","m/s","Initial parcel velocity",0,0);
  add("gravity",SchemaType::Vector3,"0 0 -9.80665","m/s^2","Uniform gravitational acceleration",0,0);
- add("grid_nx",SchemaType::Count,"1","","Continuum grid cells in x",1,256);
- add("grid_ny",SchemaType::Count,"1","","Continuum grid cells in y",1,256);
- add("grid_nz",SchemaType::Count,"1","","Continuum grid cells in z",1,256);
+ add("grid_nx",SchemaType::Count,"1","","Continuum grid cells in x",1,2147483647);
+ add("grid_ny",SchemaType::Count,"1","","Continuum grid cells in y",1,2147483647);
+ add("grid_nz",SchemaType::Count,"1","","Continuum grid cells in z",1,2147483647);
  add("grid_origin",SchemaType::Vector3,"0 0 0","m","Center of the first continuum cell",0,0);
  add("cell_width",SchemaType::Real,"1","m","Continuum cell width",1e-8,1000000);
  add("ambient_temperature",SchemaType::Real,"300","K","Unbound medium temperature",200,5000);

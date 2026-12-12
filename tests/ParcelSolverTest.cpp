@@ -518,6 +518,224 @@ void PreviewFuelRouting()
 	Check(bool(New(Changed(parameters,"target_species",V::String("CH4")),ignored,e)),
 		"preview also supports Eulerian methane");
 }
+// Unit-cell indices (-2,3,2) and (-1,3,2) map to world (0,0,0)
+// and (0,1,0). Rotation, reflection, shear and nonuniform scale have
+// det=-3. One parcel at y=.25 must gather 450 K and scatter 3:1.
+const std::array<std::int32_t,3> kMediumOrigin{{-2,3,2}};
+const std::array<double,16> kMediumTransform{{0,2,0,-6, 1,.5,0,.5, 0,0,1.5,-3, 0,0,0,1}};
+struct AffineMedium : MediumExchange {
+	std::map<double,Bytes> offers;
+	bool Configure(bool large,std::string& e)
+	{
+		GridFrame frame;
+		const auto budget=SimulationGridCodecBudget();
+		if (!DecodeGrid(*payload,budget,frame,e)) return false;
+		for (auto& c : frame.channels) {
+			if (large) {
+				c.dimensions={{128,128,128}};
+				continue;
+			}
+			c.indexToWorld=kMediumTransform;
+			c.origin=kMediumOrigin;
+			c.dimensions={{2,1,1}};
+			if (c.name=="T") {
+				c.background[0]=Bits(400);
+				GridBlock b;
+				b.origin={{-1,3,2}};
+				b.dimensions={{1,1,1}};
+				b.constant=true;
+				b.active={1};
+				b.values={Bits(600)};
+				c.blocks={b};
+			}
+		}
+		return EncodeGrid(frame,budget,*payload,e);
+	}
+	bool Offer(const std::string&,double t,std::shared_ptr<const Bytes> value,std::string&) override
+	{
+		offers[t]=*value;
+		return true;
+	}
+};
+
+double Voxel(const GridChannel& c,std::array<int,3> at)
+{
+	for (const auto& b : c.blocks) {
+		std::array<std::size_t,3> d{};
+		for (unsigned k=0; k<3; ++k) d[k]=static_cast<std::size_t>(at[k]-b.origin[k]);
+		if (d[0]>=b.dimensions[0] || d[1]>=b.dimensions[1] || d[2]>=b.dimensions[2]) continue;
+		const auto q=b.constant?0:d[0]+b.dimensions[0]*(d[1]+b.dimensions[1]*d[2]);
+		if (b.active[q/8] & (1u<<(q%8))) return F32(b.values[q]);
+	}
+	return F32(c.background[0]);
+}
+
+V GridParameters(double y)
+{
+	return V::MapValue({{"frames",V::Unsigned(3)},{"frame_rate",V::Float(32)},
+		{"substeps",V::Unsigned(1)},{"cell_width",V::Float(2)},
+		{"position",V::ArrayValue({V::Float(0),V::Float(y),V::Float(0)})}});
+}
+void AffineCoupling(double y)
+{
+	std::string e;
+	SolverDescription d;
+	AdvanceRequest step;
+	step.mode=AdvanceRequest::Mode::MacroStep;
+	step.macroEnd=1.0/32;
+	AdvanceResult result;
+	Sink sink;
+	AffineMedium medium;
+	auto solver=New(GridParameters(y),d,e);
+	bool ok=medium.Configure(false,e) && solver && solver->Start(e)
+		&& solver->Advance(step,sink,&medium,nullptr,result,e);
+	Check(ok,"affine medium accepted with shifted index origin and signed determinant "+e);
+	if (!ok) return;
+	GridFrame offered,cached;
+	ok=DecodeGrid(medium.offers[step.macroEnd],1u<<20,offered,e)
+		&& DecodeGrid(sink.frames[{1,"continuum_sources"}],1u<<20,cached,e);
+	const double w=std::clamp(y,0.0,1.0);
+	bool evaporation=false;
+	for (std::size_t i=0; ok && i<offered.channels.size(); ++i) {
+		const auto& c=offered.channels[i];
+		const auto& local=cached.channels[i];
+		const double a=Voxel(c,{{-2,3,2}}), b=Voxel(c,{{-1,3,2}});
+		const double integral=8*Voxel(local,{{0,0,0}});
+		ok=c.origin==kMediumOrigin && c.indexToWorld==kMediumTransform
+			&& c.dimensions==std::array<std::uint32_t,3>{{2,1,1}}
+			&& local.dimensions==std::array<std::uint32_t,3>{{1,1,1}}
+			&& local.indexToWorld[0]==2 && std::abs(3*(a+b)-integral)<=2e-7*std::abs(integral)
+			&& std::abs(b-w*(a+b))<=2e-7*std::abs(a+b);
+		if (c.name=="mass_rate_h2o" && integral>0) evaporation=true;
+	}
+	Check(ok && evaporation,"all live vs cached channel integrals and clamped CIC weights agree");
+	MediumExchange uniform(400+200*w);
+	Sink expected;
+	auto reference=New(GridParameters(y),d,e);
+	ok=reference && reference->Start(e) && reference->Advance(step,expected,&uniform,nullptr,result,e);
+	PointsFrame a,b;
+	ok=ok && DecodePoints(sink.frames[{1,"parcels"}],1u<<20,a,e)
+		&& DecodePoints(expected.frames[{1,"parcels"}],1u<<20,b,e)
+		&& a.Count()==1 && b.Count()==1 && a.radii==b.radii;
+	Check(ok,"droplet thermal endpoint matches independent uniform-temperature gather");
+	Bytes state;
+	auto resumed=New(GridParameters(y),d,e);
+	Sink replay;
+	AffineMedium other;
+	ok=solver->Checkpoint(state,e) && resumed && resumed->Restore(state,e) && other.Configure(false,e);
+	step.macroEnd=2.0/32;
+	ok=ok && solver->Advance(step,sink,&medium,nullptr,result,e)
+		&& resumed->Advance(step,replay,&other,nullptr,result,e);
+	Check(ok && medium.offers[step.macroEnd]==other.offers[step.macroEnd]
+		&& sink.frames[{2,"parcels"}]==replay.frames[{2,"parcels"}],
+		"affine coupled checkpoint preserves physical domain and accepted source bytes "+e);
+}
+
+void LargeCoupledGrid()
+{
+	std::string e;
+	SolverDescription d;
+	V params=Changed(GridParameters(0),"cell_width",V::Float(1));
+	for (auto axis : {"grid_nx","grid_ny","grid_nz"}) params=Changed(params,axis,V::Unsigned(128));
+	auto solver=New(params,d,e);
+	Sink sink;
+	AdvanceResult result;
+	AdvanceRequest step;
+	step.mode=AdvanceRequest::Mode::MacroStep;
+	step.macroEnd=1.0/32;
+	AffineMedium medium;
+	bool ok=solver && d.capabilities.backend=="cpu" && d.capabilities.memoryEstimate>=128*128*128*512ULL
+		&& medium.Configure(true,e) && solver->Start(e) && solver->Advance(step,sink,&medium,nullptr,result,e);
+	GridFrame frame;
+	ok=ok && DecodeGrid(medium.offers[step.macroEnd],SimulationGridCodecBudget(),frame,e)
+		&& frame.channels.size()==9 && frame.channels[2].dimensions==std::array<std::uint32_t,3>{{128,128,128}}
+		&& Voxel(frame.channels[2],{{0,0,0}})>0;
+	Check(ok,"128 cubed CPU coupled medium returns nonzero vapor in the 128 cubed offer "+e);
+	auto wide=New(Changed(GridParameters(0),"grid_nx",V::Unsigned(513)),d,e);
+	Check(bool(wide),"memory admission permits a thin domain wider than 256 cells "+e);
+	for (auto axis : {"grid_nx","grid_ny","grid_nz"}) params=Changed(params,axis,V::Unsigned(512));
+	Check(!New(params,d,e) && e.find("memory")!=std::string::npos,"unaffordable grid rejected by memory before allocation");
+}
+class AffineFeedback final : public ISimulationSolver {
+public:
+	bool Configure(const V&,const ISceneInputs&,SolverDescription& d,std::string& e) override
+	{
+		d={};
+		d.solverId="test.feedback.affine";
+		d.version="1";
+		d.effectiveParameters=V::MapValue({});
+		d.cache.count=6;
+		d.cache.interval=1.0/32;
+		d.cache.outputs={{"state","grid.v1",{{"water","kg","f32"}}}};
+		d.ports={Parcels::MediumStatePort(true),Parcels::ContinuumSourcesPort(false)};
+		d.capabilities.externalMacroStep=d.capabilities.rollback=d.capabilities.resumable=true;
+		d.capabilities.deterministic=d.capabilities.threadCountInvariant=true;
+		return medium.Configure(false,e);
+	}
+	bool Start(std::string&) override { state={};return true; }
+	bool Advance(const AdvanceRequest& request,IFrameSink&,IPortExchange* ports,IProgress*,
+		AdvanceResult& result,std::string& e) override
+	{
+		if (!ports->Offer("medium_state",request.macroEnd,medium.payload,e)) return false;
+		const auto dt=request.macroEnd-state.time;
+		if (dt>0) {
+			std::shared_ptr<const Bytes> sources;
+			GridFrame frame;
+			if (ports->Accept("continuum_sources",state.time,sources,e)!=PortStatus::Ready ||
+				!sources || !DecodeGrid(*sources,1u<<20,frame,e)) return false;
+			const auto& c=frame.channels[2];
+			if (c.origin!=kMediumOrigin || c.indexToWorld!=kMediumTransform) {
+				e="consumer received sources on the parcel lattice";
+				return false;
+			}
+			state.dose[2]+=dt*3*(Voxel(c,{{-2,3,2}})+Voxel(c,{{-1,3,2}}));
+		}
+		state.time=request.macroEnd;
+		++state.next;
+		result.position=Position();
+		return true;
+	}
+	SolverPosition Position() const override { return {state.time,state.next,state.next>=6}; }
+	void RequestStop() override {}
+	bool Checkpoint(Bytes& b,std::string& e) override
+	{
+		return RISECBOR64::Encode(V::ArrayValue({V::Float(state.time),V::Signed(state.next),V::Float(state.dose[2])}),b,&e);
+	}
+	bool Restore(const Bytes& b,std::string& e) override
+	{
+		V v;
+		if (!RISECBOR64::DecodeCanonical(b,v,&e) || v.GetType()!=V::Array || v.GetArray().size()!=3) return false;
+		state.time=v.GetArray()[0].GetFloat();
+		state.next=static_cast<std::int64_t>(v.GetArray()[1].GetIntegerArgument());
+		state.dose[2]=v.GetArray()[2].GetFloat();
+		return true;
+	}
+	bool SaveState(std::shared_ptr<const SolverStateToken>& t,std::string&) override
+	{ t=std::make_shared<ContinuumToken>(state); return true; }
+	bool RestoreState(const SolverStateToken& t,std::string&) override
+	{ state=dynamic_cast<const ContinuumToken&>(t); return true; }
+	AffineMedium medium;
+	ContinuumToken state;
+};
+void AffineGroup(bool jacobi)
+{
+	std::string e;
+	SimulationGroup g;
+	auto receiver=std::make_unique<AffineFeedback>();
+	auto* gas=receiver.get();
+	GroupPolicy policy;
+	policy.order=jacobi?ExchangeOrder::Jacobi:ExchangeOrder::GaussSeidel;
+	auto params=Changed(Changed(GridParameters(.25),"frames",V::Unsigned(2)),"radius",V::Float(1e-6));
+	bool ok=g.AddMember("spray",CreateSolver(ParcelSolverId,e),params,e)
+		&& g.AddMember("gas",std::move(receiver),V::MapValue({}),e)
+		&& g.Connect({"gas","medium_state","spray","medium_state"},e)
+		&& g.Connect({"spray","continuum_sources","gas","continuum_sources"},e)
+		&& g.Configure(policy,EmptySceneInputs(),e) && g.Start(e)
+		&& g.StepMacro(e) && g.StepMacro(e) && g.StepMacro(e);
+	const double mass=(4.0/3)*std::acos(-1.0)*1000*1e-18;
+	Check(ok && std::abs(gas->state.dose[2]-mass)<=2e-7*mass,
+		std::string(jacobi?"Jacobi":"Gauss-Seidel")+" medium receives full dose on its own affine grid "+e);
+}
 }
 int main(){
  std::string error;
@@ -768,6 +986,8 @@ int main(){
 		CachedParcelDose(fps, ExchangeOrder::GaussSeidel);
 		CachedParcelDose(fps, ExchangeOrder::Jacobi);
 	}
+ AffineGroup(true); AffineGroup(false);
+ AffineCoupling(0.25); AffineCoupling(2.0); LargeCoupledGrid();
  PreviewFuelRouting();
  ContinuousInjection();
  RealParcelFinalInterval();

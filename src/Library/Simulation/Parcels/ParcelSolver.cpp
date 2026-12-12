@@ -61,6 +61,105 @@ struct Config {
  std::size_t Cells()const{return std::size_t(grid.dimensions[0])*grid.dimensions[1]*grid.dimensions[2];}
  double OutputTime(std::uint64_t i)const{return static_cast<double>(i)*interval;}
 };
+// Conservative peak estimate per run. Include next/current shadow state,
+// both ledgers, CSR, work arrays and rollback/codec copies; cache cells
+// need only their accumulated ledger and publication scratch.
+constexpr std::uint64_t ParticleBytes = 2048;
+constexpr std::uint64_t CoupledCellBytes = 1536;
+constexpr std::uint64_t CachedCellBytes = 128;
+
+bool AdmitGrid(const Config& config,const std::array<std::uint32_t,3>& dimensions,std::string& error)
+{
+ std::uint64_t count=1;
+ for(auto extent:dimensions) {
+  if(!extent || count>std::numeric_limits<std::uint32_t>::max()/extent)
+   return Fail(error,"parcel memory admission exceeds 32-bit cell indexing");
+  count*=extent;
+ }
+ // Check the configured product before evaluating Cells() on a 32-bit host.
+ const auto bytes=config.maximumCount*ParticleBytes+count*CoupledCellBytes+config.Cells()*CachedCellBytes;
+ return bytes<=SimulationGridCodecBudget() || Fail(error,"parcel grid and particle state exceed host memory budget");
+}
+
+bool MatchesDomain(const GridChannel& channel,const GridDomain& domain)
+{
+ return channel.dimensions==domain.dimensions && channel.origin==domain.indexOrigin && channel.indexToWorld==domain.Transform();
+}
+
+bool ExchangeDomain(const GridFrame& frame,const PortDeclaration& declaration,const Config& config,
+ GridDomain& domain,std::string& error)
+{
+ if(frame.channels.size()!=declaration.channels.size())return Fail(error,"parcel grid channel count differs");
+ const auto& first=frame.channels.front();
+ if(!AdmitGrid(config,first.dimensions,error))return false;
+ domain=config.grid;
+ if(!MatchesDomain(first,domain)) {
+  // grid.v1 maps absolute integer cell centers to world metres. Retain
+  // the signed orientation for the inverse, but use |det| for densities.
+  const auto& m=first.indexToWorld;
+  const std::array<double,9> adj{{
+   m[5]*m[10]-m[6]*m[9],m[2]*m[9]-m[1]*m[10],m[1]*m[6]-m[2]*m[5],
+   m[6]*m[8]-m[4]*m[10],m[0]*m[10]-m[2]*m[8],m[2]*m[4]-m[0]*m[6],
+   m[4]*m[9]-m[5]*m[8],m[1]*m[8]-m[0]*m[9],m[0]*m[5]-m[1]*m[4]}};
+  const double det=m[0]*adj[0]+m[1]*adj[3]+m[2]*adj[6];
+  if(!std::isfinite(det) || det==0)return Fail(error,"parcel medium cell volume is not representable");
+  domain.dimensions=first.dimensions;
+  domain.indexOrigin=first.origin;
+  domain.indexToWorld=m;
+  domain.affineVolume=std::fabs(det);
+  for(unsigned a=0;a<3;++a) {
+   domain.origin[a]=m[4*a+3];
+   for(unsigned b=0;b<3;++b) {
+    domain.origin[a]+=m[4*a+b]*first.origin[b];
+    domain.inverse[3*a+b]=adj[3*a+b]/det;
+    if(!std::isfinite(domain.inverse[3*a+b]))return Fail(error,"parcel medium inverse overflow");
+   }
+   if(!std::isfinite(domain.origin[a]))return Fail(error,"parcel medium origin overflow");
+  }
+ }
+ for(std::size_t i=0;i<frame.channels.size();++i) {
+  const auto& ch=frame.channels[i];const auto& pc=declaration.channels[i];
+  if(ch.name!=pc.name || ch.units!=pc.units || ch.components!=pc.components || !MatchesDomain(ch,domain))
+   return Fail(error,"parcel grid channel schema or shared affine domain differs");
+ }
+ return true;
+}
+
+bool AddDensity(CellLedger& total,const CellLedger& dose,double scale)
+{
+ total.mass+=dose.mass*scale;total.enthalpy+=dose.enthalpy*scale;total.radiationNet+=dose.radiationNet*scale;
+ total.radiationEmission+=dose.radiationEmission*scale;total.absorption+=dose.absorption*scale;
+ for(unsigned a=0;a<3;++a)total.momentum[a]+=dose.momentum[a]*scale;
+ return std::isfinite(total.mass) && std::isfinite(total.enthalpy) && std::isfinite(total.radiationNet) &&
+  std::isfinite(total.radiationEmission) && std::isfinite(total.absorption) &&
+  std::isfinite(total.momentum[0]) && std::isfinite(total.momentum[1]) && std::isfinite(total.momentum[2]);
+}
+
+// Scatter extensive amounts, never raw densities. The active medium is
+// authoritative for the physics, including local thermal and mass budgets.
+// Rebin only for the configured cache lattice, in deterministic cell order.
+bool AccumulateCache(const GridDomain& medium,std::size_t index,const CellLedger& dose,
+ const GridDomain& cache,std::vector<CellLedger>& output,std::string& error)
+{
+ if(medium.affineVolume==0)return AddDensity(output[index],dose,1) || Fail(error,"parcel cache dose overflow");
+ if(dose.mass==0 && dose.enthalpy==0 && dose.radiationNet==0 && dose.radiationEmission==0 &&
+    dose.absorption==0 && dose.momentum==Vec3{})return true;
+ Vec3 center=medium.origin;
+ for(unsigned k=0;k<3;++k) {
+  const auto i=index%medium.dimensions[k];
+  index/=medium.dimensions[k];
+  for(unsigned a=0;a<3;++a)center[a]+=medium.indexToWorld[4*a+k]*static_cast<double>(i);
+ }
+ ParcelStencil stencil;
+ if(!CellStencil(cache,center,stencil,error))return false;
+ for(unsigned j=0;j<stencil.count;++j) {
+  const auto& w=stencil.entries[j];
+  if(!AddDensity(output[w.cell],dose,w.weight*medium.Volume()/cache.Volume()))
+   return Fail(error,"parcel resampled cache dose overflow");
+ }
+ return true;
+}
+
 bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  if(authored.GetType()!=V::Map)return Fail(error,"parcel parameters must be a map");
  if(!RegisterParcelParameterSchema(error))return false;
@@ -109,11 +208,9 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  if(!(births>=0 && births<=std::numeric_limits<std::uint32_t>::max()-c.count))
   return Fail(error,"parcel emission exceeds the 32-bit deposition index space");
  c.maximumCount=c.count+static_cast<std::uint64_t>(births);
- if(c.maximumCount>SimulationGridCodecBudget()/2048)
-  return Fail(error,"parcel emission inventory exceeds host memory budget");
  c.position=vector("position");c.velocity=vector("velocity");c.grid.origin=vector("grid_origin");c.grid.cellWidth=real("cell_width");
  c.grid.dimensions={{static_cast<std::uint32_t>(count("grid_nx")),static_cast<std::uint32_t>(count("grid_ny")),static_cast<std::uint32_t>(count("grid_nz"))}};
- if(c.Cells()>262144)return Fail(error,"parcel continuum grid exceeds 262144-cell host budget");
+ if(!AdmitGrid(c,c.grid.dimensions,error))return false;
  c.ambient.temperature=real("ambient_temperature");c.ambient.density=real("ambient_density");c.ambient.molarMass=real("ambient_molar_mass");c.ambient.vaporMassFraction=real("ambient_vapor_fraction");
  c.ambient.velocity=vector("ambient_velocity");c.ambient.gravity=vector("gravity");c.ambient.viscosity=real("ambient_viscosity");c.ambient.conductivity=real("ambient_conductivity");
  c.carrierCp=real("ambient_cp");c.ambient.diffusivity=real("ambient_diffusivity");c.ambient.radiationG=real("radiation_G");c.ambient.pressure=real("pressure");c.headFloor=real("head_floor");
@@ -132,6 +229,7 @@ bool ConfigureValues(const V& authored,Config& c,std::string& error) {
  return MakeCacheKey(ParcelSolverId,"1",c.effective,{},c.key,error);
 }
 struct State {
+ GridDomain domain;
  ParcelState parcels;
  std::vector<CellShadow> cells;
  std::vector<CellLedger> ledger,outputLedger;
@@ -154,8 +252,9 @@ public:
 private:
  struct Token:SolverStateToken {const ParcelSolver* owner=nullptr;std::uint64_t revision=0;State state;};
  bool Emit(ParcelState&,double,std::string&)const;
+ bool BindMedium(IPortExchange*,GridFrame&,std::string&);
  bool BeginMacro(double,IPortExchange*,std::string&);
- bool BuildSources(Bytes&,double,const std::vector<CellLedger>&,std::string&)const;
+ bool BuildSources(Bytes&,double,const std::vector<CellLedger>&,const GridDomain&,std::string&)const;
  bool Publish(IFrameSink&,AdvanceResult&,std::string&);
  bool Offer(IPortExchange*,std::string&);
  bool Done(AdvanceResult& r,AdvanceResult::Status status){r.position=Position();r.status=status;return true;}
@@ -198,7 +297,8 @@ bool ParcelSolver::Configure(const V& parameters,const ISceneInputs& inputs,Solv
  cap.deterministic=cap.resumable=cap.externalMacroStep=cap.rollback=cap.threadCountInvariant=true;
  cap.interactive=candidate.maximumCount<=10000 && candidate.Cells()<=4096;cap.modes={"bake"};cap.earnableFidelity={"preview"};
  cap.fidelityLimit="Phase 1 standalone parcel/continuum exchange; no qualified coupled fire evidence or scene surface deposition";
- cap.memoryEstimate=candidate.maximumCount*2048+candidate.Cells()*512;
+ cap.initialOfferUsesInputs=true;
+ cap.memoryEstimate=candidate.maximumCount*ParticleBytes+candidate.Cells()*(CachedCellBytes+CoupledCellBytes);
  d.evidence.fidelity="preview";
  V::Members record={{"format",V::String("dispersed.parcels.record.v1")},{"substance",V::String(candidate.substance.id)},
  {"vapor_species",V::String(candidate.substance.vaporSpeciesId)},{"density",V::Float(candidate.substance.density)}};
@@ -243,20 +343,21 @@ bool ParcelSolver::Start(std::string& error) {
  started_=false;if(!configured_)return Fail(error,"configure parcels before Start");
  State candidate;candidate.parcels.producerTag=c_.producerTag;
  for(std::uint64_t i=0;i<c_.count;++i)if(!Emit(candidate.parcels,0,error))return false;
+ candidate.domain=c_.grid;
  candidate.outputLedger.resize(c_.Cells());
- s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,s_.ledger,error))return false;
+ s_=std::move(candidate);if(!BuildSources(s_.lastSources,0,s_.ledger,s_.domain,error))return false;
  started_=true;return true;
 }
 
-bool ParcelSolver::BuildSources(Bytes& bytes,double duration,const std::vector<CellLedger>& ledger,std::string& error)const {
+bool ParcelSolver::BuildSources(Bytes& bytes,double duration,const std::vector<CellLedger>& ledger,const GridDomain& domain,std::string& error)const {
  GridFrame frame;const auto declaration=ContinuumSourcesPort();
  for(const auto& pc:declaration.channels) {
-  GridChannel ch;ch.name=pc.name;ch.units=pc.units;ch.components=pc.components;ch.dimensions=c_.grid.dimensions;
-  ch.indexToWorld={{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
+  GridChannel ch;ch.name=pc.name;ch.units=pc.units;ch.components=pc.components;ch.dimensions=domain.dimensions;
+  ch.indexToWorld=domain.Transform();ch.origin=domain.indexOrigin;
   if(duration>0 && !ledger.empty()) {
-   GridBlock block;block.dimensions=ch.dimensions;block.active.assign((c_.Cells()+7)/8,255);
-   if(c_.Cells()%8)block.active.back()=static_cast<std::uint8_t>((1u<<(c_.Cells()%8))-1);
-   block.values.reserve(c_.Cells());bool nonzero=false;
+   GridBlock block;block.origin=ch.origin;block.dimensions=ch.dimensions;block.active.assign((domain.Cells()+7)/8,255);
+   if(domain.Cells()%8)block.active.back()=static_cast<std::uint8_t>((1u<<(domain.Cells()%8))-1);
+   block.values.reserve(domain.Cells());bool nonzero=false;
    for(const auto& l:ledger) {
     double value=0;
     if(pc.name=="enthalpy_rate")value=l.enthalpy;
@@ -279,20 +380,37 @@ bool ParcelSolver::BuildSources(Bytes& bytes,double duration,const std::vector<C
  return EncodeGrid(frame,SimulationGridCodecBudget(),bytes,error);
 }
 
-bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error) {
- s_.cells.assign(c_.Cells(),CellShadow{});s_.ledger.assign(c_.Cells(),CellLedger{});
- for(auto& cell:s_.cells)cell.medium=c_.ambient;
+bool ParcelSolver::BindMedium(IPortExchange* ports,GridFrame& frame,std::string& error)
+{
+ GridDomain domain=c_.grid;
  if(ports) {
-  std::shared_ptr<const Bytes> bytes;const auto status=ports->Accept("medium_state",s_.time,bytes,error);
+  std::shared_ptr<const Bytes> bytes;
+  const auto status=ports->Accept("medium_state",s_.time,bytes,error);
   if(status==PortStatus::Failed)return false;
   if(status==PortStatus::Ready) {
    if(!bytes)return Fail(error,"medium_state offered a null payload");
-   GridFrame frame;if(!DecodeGrid(*bytes,SimulationGridCodecBudget(),frame,error))return false;
-   const auto schema=MediumStatePort();if(frame.channels.size()!=schema.channels.size())return Fail(error,"medium_state must contain the nine canonical channels");
-   const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
-   for(std::size_t k=0;k<frame.channels.size();++k) {
-    const auto& ch=frame.channels[k];const auto& pc=schema.channels[k];
-    if(ch.name!=pc.name || ch.units!=pc.units || ch.components!=pc.components || ch.origin!=std::array<std::int32_t,3>{} || ch.dimensions!=c_.grid.dimensions || ch.indexToWorld!=transform)return Fail(error,"medium_state schema or grid differs from the configured parcel domain");
+   if(!DecodeGrid(*bytes,SimulationGridCodecBudget(),frame,error) ||
+      !ExchangeDomain(frame,MediumStatePort(),c_,domain,error))return false;
+  }
+ }
+ if(domain.dimensions!=s_.domain.dimensions || domain.indexOrigin!=s_.domain.indexOrigin ||
+    domain.Transform()!=s_.domain.Transform()) {
+  // The old offer is already in the host. Seed the new layout with a
+  // zero offer so even a checkpoint inside the first substep contains
+  // the exact inverse's inputs, without changing the checkpoint format.
+  s_.domain=domain;
+  if(!BuildSources(s_.lastSources,0,{},s_.domain,error))return false;
+ }
+ return true;
+}
+
+bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error) {
+ GridFrame frame;
+ if(!BindMedium(ports,frame,error))return false;
+ const auto& domain=s_.domain;
+ s_.cells.assign(domain.Cells(),CellShadow{});s_.ledger.assign(domain.Cells(),CellLedger{});
+ for(auto& cell:s_.cells)cell.medium=c_.ambient;
+ for(const auto& ch:frame.channels) {
     auto install=[&](std::size_t i,const std::uint32_t* tuple)->bool {
      auto& m=s_.cells[i].medium;double v=FromF32(tuple[0]);if(!std::isfinite(v))return false;
      if(ch.name=="T")m.temperature=v;else if(ch.name=="W_g")m.molarMass=v;
@@ -302,16 +420,15 @@ bool ParcelSolver::BeginMacro(double end,IPortExchange* ports,std::string& error
      else if(ch.name=="u_g")for(unsigned a=0;a<3;++a){m.velocity[a]=FromF32(tuple[a]);if(!std::isfinite(m.velocity[a]))return false;}
      return true;
     };
-    for(std::size_t i=0;i<c_.Cells();++i)if(!install(i,ch.background.data()))return Fail(error,"nonfinite medium_state background");
+    for(std::size_t i=0;i<domain.Cells();++i)if(!install(i,ch.background.data()))return Fail(error,"nonfinite medium_state background");
     for(const auto& b:ch.blocks)for(std::uint32_t z=0;z<b.dimensions[2];++z)for(std::uint32_t y=0;y<b.dimensions[1];++y)for(std::uint32_t x=0;x<b.dimensions[0];++x) {
      const std::size_t local=x+std::size_t(b.dimensions[0])*(y+std::size_t(b.dimensions[1])*z);
      const bool active=b.constant?b.active[0]!=0:(b.active[local/8]&(1u<<(local%8)))!=0;
      const auto* tuple=active?b.values.data()+(b.constant?0:local*ch.components):ch.background.data();
-     const std::size_t cell=static_cast<std::size_t>(b.origin[0]+x)+c_.grid.dimensions[0]*(static_cast<std::size_t>(b.origin[1]+y)+std::size_t(c_.grid.dimensions[1])*static_cast<std::size_t>(b.origin[2]+z));
+     const auto offset=[&](unsigned a){return static_cast<std::size_t>(std::int64_t(b.origin[a])-ch.origin[a]);};
+     const std::size_t cell=offset(0)+x+domain.dimensions[0]*(offset(1)+y+std::size_t(domain.dimensions[1])*(offset(2)+z));
      if(!install(cell,tuple))return Fail(error,"nonfinite medium_state sample");
     }
-   }
-  }
  }
  for(auto& cell:s_.cells) {
   auto& m=cell.medium;
@@ -340,7 +457,7 @@ bool ParcelSolver::Publish(IFrameSink& sink,AdvanceResult& result,std::string& e
  frame.attributes={std::move(mass),std::move(multiplicity),std::move(temperature)};
  auto points=std::make_shared<Bytes>();if(!EncodePoints(frame,SimulationGridCodecBudget(),*points,error))return false;
  Bytes sources;
- if(!BuildSources(sources,s_.next?s_.time-c_.OutputTime(s_.next-1):0,s_.outputLedger,error))return false;
+ if(!BuildSources(sources,s_.next?s_.time-c_.OutputTime(s_.next-1):0,s_.outputLedger,c_.grid,error))return false;
  auto grid=std::make_shared<Bytes>(std::move(sources));
  if(!sink.Publish(static_cast<std::int64_t>(s_.next),"parcels",s_.time,points,{},error))return false;
  ++result.framesPublished;
@@ -352,7 +469,7 @@ bool ParcelSolver::Offer(IPortExchange* ports,std::string& error) {
  if(!ports)return true;
  // Interior output offers observe the accumulated dose without committing or
  // resetting the held macro state. The final offer still uses the whole dose.
- Bytes sources;if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,s_.ledger,error))return false;}else sources=s_.lastSources;
+ Bytes sources;if(s_.macroActive){if(!BuildSources(sources,s_.time-s_.macroStart,s_.ledger,s_.domain,error))return false;}else sources=s_.lastSources;
  return ports->Offer("continuum_sources",s_.time,std::make_shared<Bytes>(std::move(sources)),error);
 }
 bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortExchange* ports,IProgress* progress,AdvanceResult& result,std::string& error) {
@@ -363,9 +480,13 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
  if(s_.finished)return Done(result,AdvanceResult::Status::Finished);
  if(s_.macroActive && macro && request.macroEnd!=s_.macroEnd)return Fail(error,"resume the interrupted parcel macro step at the same end time");
  const double target=s_.macroActive?s_.macroEnd:(macro?std::min(request.macroEnd,c_.OutputTime(c_.frames-1)):c_.OutputTime(s_.next));
+ if(macro && target==0 && !s_.next && ports) {
+  GridFrame initial;
+  if(!BindMedium(ports,initial,error))return false;
+ }
  for(;;) {
   if(s_.macroActive && s_.time==s_.macroEnd) {
-   if(!BuildSources(s_.lastSources,s_.macroEnd-s_.macroStart,s_.ledger,error))return false;
+   if(!BuildSources(s_.lastSources,s_.macroEnd-s_.macroStart,s_.ledger,s_.domain,error))return false;
    s_.macroActive=false;s_.segmentCount=s_.segmentIndex=0;if(!Offer(ports,error))return false;
   }
   if(s_.time==c_.OutputTime(s_.next)) {
@@ -396,17 +517,12 @@ bool ParcelSolver::Advance(const AdvanceRequest& request,IFrameSink& sink,IPortE
   std::vector<CellLedger> increment;
   const double macroDt=s_.macroEnd-s_.macroStart;
   const double dt=next==s_.macroEnd?macroDt-s_.parcels.macroElapsed:next-s_.time;
-  if(!AdvanceDepositedParcels(c_.substance,c_.grid,s_.parcels,s_.cells,dt,macroDt,increment,c_.workers,error))return false;
+  if(!AdvanceDepositedParcels(c_.substance,s_.domain,s_.parcels,s_.cells,dt,macroDt,increment,c_.workers,error))return false;
   if(next==birth && !Emit(s_.parcels,next-s_.macroStart,error))return false;
-  auto add=[](CellLedger& total,const CellLedger& dose){
-   total.mass+=dose.mass;total.enthalpy+=dose.enthalpy;total.radiationNet+=dose.radiationNet;
-   total.radiationEmission+=dose.radiationEmission;total.absorption+=dose.absorption;
-   for(unsigned a=0;a<3;++a)total.momentum[a]+=dose.momentum[a];
-   return std::isfinite(total.mass) && std::isfinite(total.enthalpy) && std::isfinite(total.radiationNet) &&
-    std::isfinite(total.radiationEmission) && std::isfinite(total.absorption) &&
-    std::isfinite(total.momentum[0]) && std::isfinite(total.momentum[1]) && std::isfinite(total.momentum[2]);
-  };
-  for(std::size_t i=0;i<increment.size();++i)if(!add(s_.ledger[i],increment[i]) || !add(s_.outputLedger[i],increment[i]))return Fail(error,"parcel accumulated source dose overflow");
+  for(std::size_t i=0;i<increment.size();++i) {
+   if(!AddDensity(s_.ledger[i],increment[i],1))return Fail(error,"parcel accumulated source dose overflow");
+   if(!AccumulateCache(s_.domain,i,increment[i],c_.grid,s_.outputLedger,error))return false;
+  }
   s_.time=next;if(next==boundary && ++s_.segmentIndex==s_.segmentCount)s_.segmentCount=s_.segmentIndex=0;
  }
 }
@@ -451,8 +567,8 @@ Bytes PackCells(const std::vector<CellShadow>& cells) {
  Bytes out;PackWord(out,cells.size());for(const auto& c:cells){PackWord(out,c.initialized?1:0);
  for(double v:{c.carrierHeatCapacity,c.vaporDensity,c.macroElapsed,c.anchorTemperature,c.headroom,c.anchorEnergy,c.secantCapacity,c.minimumCapacity,c.remainingThermalBudget})PackDouble(out,v);PackMedium(out,c.medium);}return out;
 }
-bool ReadCells(const Bytes& bytes,const Config& config,std::vector<CellShadow>& cells) {
- Reader r{bytes};const auto n=r.Word();if(n!=0 && n!=config.Cells())return false;cells.resize(static_cast<std::size_t>(n));
+bool ReadCells(const Bytes& bytes,const Config& config,const GridDomain& domain,std::vector<CellShadow>& cells) {
+ Reader r{bytes};const auto n=r.Word();if((n!=0 && n!=domain.Cells()) || n>bytes.size()/216)return false;cells.resize(static_cast<std::size_t>(n));
  for(auto& c:cells){const auto initialized=r.Word();if(initialized>1)return false;c.initialized=initialized==1;
  double* fields[]={&c.carrierHeatCapacity,&c.vaporDensity,&c.macroElapsed,&c.anchorTemperature,&c.headroom,&c.anchorEnergy,&c.secantCapacity,&c.minimumCapacity,&c.remainingThermalBudget};
  for(auto* f:fields)*f=r.Real();ReadMedium(r,c.medium);
@@ -462,8 +578,8 @@ bool ReadCells(const Bytes& bytes,const Config& config,std::vector<CellShadow>& 
 Bytes PackLedger(const std::vector<CellLedger>& ledger) {
  Bytes out;PackWord(out,ledger.size());for(const auto& l:ledger){for(double v:{l.mass,l.enthalpy,l.radiationNet,l.radiationEmission,l.absorption})PackDouble(out,v);for(double v:l.momentum)PackDouble(out,v);}return out;
 }
-bool ReadLedger(const Bytes& bytes,const Config& c,std::vector<CellLedger>& ledger) {
- Reader r{bytes};const auto n=r.Word();if(n!=0 && n!=c.Cells())return false;ledger.resize(static_cast<std::size_t>(n));
+bool ReadLedger(const Bytes& bytes,const GridDomain& c,std::vector<CellLedger>& ledger) {
+ Reader r{bytes};const auto n=r.Word();if((n!=0 && n!=c.Cells()) || n>bytes.size()/64)return false;ledger.resize(static_cast<std::size_t>(n));
  for(auto& l:ledger){l.mass=r.Real();l.enthalpy=r.Real();l.radiationNet=r.Real();l.radiationEmission=r.Real();l.absorption=r.Real();for(auto& v:l.momentum)v=r.Real();if(l.radiationEmission<0 || l.absorption<0)return false;}return r.Done();
 }
 bool ParcelSolver::Checkpoint(Bytes& state,std::string& error) {
@@ -497,15 +613,12 @@ bool ParcelSolver::Restore(const Bytes& bytes,std::string& error) {
  (candidate.macroActive && !(candidate.macroStart<=candidate.time && candidate.time<=candidate.macroEnd && candidate.macroStart<candidate.macroEnd)) ||
  (candidate.segmentCount && !(candidate.macroActive && candidate.segmentStart<=candidate.time && candidate.time<=candidate.segmentEnd && candidate.segmentEnd<=candidate.macroEnd)) ||
  (!candidate.macroActive && (candidate.segmentCount || candidate.segmentIndex || candidate.time!=candidate.macroEnd)))return Fail(error,"inconsistent parcel checkpoint time state");
- if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels,candidate.time,candidate.macroStart) || !ReadCells(cells->GetBytes(),c_,candidate.cells) || !ReadLedger(ledger->GetBytes(),c_,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
- candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=c_.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
- GridFrame grid;const auto sourceSchema=ContinuumSourcesPort();
- if(!DecodeGrid(sources->GetBytes(),SimulationGridCodecBudget(),grid,error) || grid.channels.size()!=sourceSchema.channels.size())return Fail(error,"invalid parcel checkpoint source frame");
- const std::array<double,16> transform{{c_.grid.cellWidth,0,0,c_.grid.origin[0],0,c_.grid.cellWidth,0,c_.grid.origin[1],0,0,c_.grid.cellWidth,c_.grid.origin[2],0,0,0,1}};
- for(std::size_t i=0;i<grid.channels.size();++i) {
-  const auto& ch=grid.channels[i];const auto& expected=sourceSchema.channels[i];
-  if(ch.name!=expected.name || ch.units!=expected.units || ch.components!=expected.components || ch.origin!=std::array<std::int32_t,3>{} || ch.dimensions!=c_.grid.dimensions || ch.indexToWorld!=transform)return Fail(error,"parcel checkpoint source schema differs");
- }
+ GridFrame grid;
+ if(!DecodeGrid(sources->GetBytes(),SimulationGridCodecBudget(),grid,error) ||
+    !ExchangeDomain(grid,ContinuumSourcesPort(),c_,candidate.domain,error))
+  return Fail(error,"invalid parcel checkpoint source frame");
+ if(!ReadParcels(parcels->GetBytes(),c_,candidate.parcels,candidate.time,candidate.macroStart) || !ReadCells(cells->GetBytes(),c_,candidate.domain,candidate.cells) || !ReadLedger(ledger->GetBytes(),candidate.domain,candidate.ledger) || !ReadLedger(outputLedger->GetBytes(),c_.grid,candidate.outputLedger) || candidate.outputLedger.size()!=c_.Cells() ||
+ candidate.cells.size()!=candidate.ledger.size() || (candidate.macroActive && candidate.cells.size()!=candidate.domain.Cells()))return Fail(error,"invalid parcel checkpoint physics state");
  candidate.lastSources=sources->GetBytes();s_=std::move(candidate);started_=true;return true;
 }
 bool ParcelSolver::SaveState(std::shared_ptr<const SolverStateToken>& token,std::string& error) {
