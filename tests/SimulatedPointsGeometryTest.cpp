@@ -68,6 +68,13 @@
 #include "../src/Library/Materials/LambertianMaterial.h"
 #include "../src/Library/Materials/LambertianLuminaireMaterial.h"
 
+#include "../src/Library/Painters/Perlin3DPainter.h"
+#include "../src/Library/Painters/UniformColorPainter.h"
+#include "../src/Library/Painters/PainterChannelScalarPainter.h"
+#include "../src/Library/PhotonMapping/GlobalPelPhotonTracer.h"
+#include "../src/Library/PhotonMapping/GlobalSpectralPhotonTracer.h"
+#include "../src/Library/Interfaces/IMaterialManager.h"
+#include <functional>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -527,19 +534,25 @@ namespace
 
 	unsigned int g_render = 0;
 	//! Renders one animation frame at `t`; mean over pixels (and the pixels).
-	bool Render( const fs::path& dir, const std::string& text, const double t, double& mean, std::vector<RISEColor>* pixels = nullptr )
+	bool Render( const fs::path& dir, const std::string& text, const double t, double& mean, std::vector<RISEColor>* pixels = nullptr,
+		const std::function<bool(IJobPriv&)>& setup = {}, bool direct = false )
 	{
 		const fs::path path = dir / "points.RISEscene";
 		{ std::ofstream o( path ); o << text; }
 		IJobPriv* job = nullptr;
 		bool ok = false;
-		if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( path.string().c_str() ) ) {
+		if( RISE_CreateJobPriv( &job ) && job && job->LoadAsciiSceneViaCst( path.string().c_str() ) && (!setup || setup(*job)) ) {
 			job->RemoveRasterizerOutputs();
 			Capture* cap = new Capture();
 			job->GetRasterizer()->AddRasterizerOutput( cap );
 			SobolSamplerTestHooks::ValueSalt().store( SobolSequence::HashCombine( 4711u + g_render, 0x3b3u ) );
 			std::srand( 4711u + g_render++ );
-			ok = job->RasterizeAnimation( t, t + 1.0, 1, false, false ) && !cap->pixels.empty();
+			if( direct ) {
+				job->GetRasterizer()->RasterizeScene( *job->GetScene(), nullptr, nullptr );
+				ok = !cap->pixels.empty();
+			} else {
+				ok = job->RasterizeAnimation( t, t + 1.0, 1, false, false ) && !cap->pixels.empty();
+			}
 			SobolSamplerTestHooks::ValueSalt().store( 0u );
 			mean = 0;
 			for( const RISEColor& c : cap->pixels ) mean += ( c.base.r + c.base.g + c.base.b ) * c.a / 3.0;
@@ -945,6 +958,21 @@ void TestAreaLightTemperature(const fs::path& scratch) {
  Check(std::abs(double(buriedCount)/count-.25)<.001,"V2 buried samples are counted zero draws, never resampled");
  Check(allColors,"V2 sampled emitter preserves vertex color");
  Check(std::abs(object->GetArea()*(1-double(buriedCount)/count)-6*PI)<.03,"V2 overlap union surface area oracle");
+ auto* dark = new UniformColorPainter( RISEPel(0,0,0) );
+ auto* hot = new UniformColorPainter( RISEPel(1) );
+ auto* field = new Perlin3DPainter( .5, 5, *dark, *hot, Vector3(3,1,1), Vector3(0,0,0) );
+ auto* surface = new LambertianMaterial( *dark );
+ auto* spatial = new LambertianLuminaireMaterial( *field, 1, *surface );
+ object->AssignMaterial( *spatial );
+ auto* probe = static_cast<CountedAreaObject*>(object);
+ probe->draws = 0;
+ LightSampler::AverageLuminaryExitance( object );
+ Check( probe->draws == 32*32, "world-position particle emitters use the 32x32 power grid" );
+ spatial->release();
+ surface->release();
+ field->release();
+ hot->release();
+ dark->release();
  auto* vertexPainter=new VertexColorPainter(RISEPel(0,0,0));
  auto* base=new LambertianMaterial(*vertexPainter);
  auto* luminaire=new LambertianLuminaireMaterial(*vertexPainter,1,*base);
@@ -1056,6 +1084,184 @@ void TestAreaLightTemperature(const fs::path& scratch) {
 }
 
 namespace {
+class GeometryProbe : public Object
+{
+public:
+	using Object::Object;
+	mutable unsigned reads = 0;
+	const IGeometry* GetGeometry() const override { ++reads; return Object::GetGeometry(); }
+};
+
+void TestOrdinaryHit()
+{
+	auto* sphere = new SphereGeometry(1);
+	auto* object = new GeometryProbe(sphere);
+	object->FinalizeTransformations();
+	object->reads = 0;
+	Check( !SimulatedPointsGeometry::AnyActiveInstances() &&
+		LightSampler::AreaLightSupportsPoint(*object,Point3(1,0,0)) && object->reads == 0,
+		"ordinary emitter hits skip the particle geometry lookup in a scene without particles" );
+	object->release();
+	sphere->release();
+}
+
+class LegacyPerlin : public Perlin3DPainter
+{
+public:
+	using Perlin3DPainter::Perlin3DPainter;
+	// Control for the pre-Light contract. Only the selection hint differs.
+	bool ReadsWorldPosition() const override { return false; }
+};
+
+void TestWorldEmitter( const fs::path& scratch, const std::string& common, const std::string& spheres )
+{
+	auto* dark = new UniformColorPainter( RISEPel(0,0,0) );
+	auto* bright = new UniformColorPainter( RISEPel(1) );
+	auto* base = new LambertianMaterial( *dark );
+	const Vector3 scale( 31, 13, 17 ), offset( .5, 0, 0 );
+	auto* painter = new Perlin3DPainter( .5, 5, *dark, *bright, scale, offset );
+	auto* legacy = new LegacyPerlin( .5, 5, *dark, *bright, scale, offset );
+	auto* black = new Perlin3DPainter( .5, 5, *dark, *dark, scale, offset );
+	auto* material = new LambertianLuminaireMaterial( *painter, 1, *base );
+	auto* control = new LambertianLuminaireMaterial( *legacy, 1, *base );
+	auto* zero = new LambertianLuminaireMaterial( *black, 1, *base );
+	const std::string scene = common + spheres +
+		"pathtracing_pel_rasterizer\n{\n samples 32\n pixel_filter box\n oidn_denoise FALSE\n}\n";
+	auto capture = [&]( const IMaterial& m, std::vector<RISEColor>& pixels ) {
+		g_render = 0;
+		double mean = 0;
+		return Render( scratch, scene, 0, mean, &pixels, [&]( IJobPriv& job ) {
+			auto* object = job.GetObjects()->GetItem("sphere0");
+			if( !object ) return false;
+			object->AssignMaterial( m );
+			return object->GetMaterial() == &m;
+		} ) && mean > 0;
+	};
+	std::vector<RISEColor> current, previous;
+	bool equal = capture( *material, current ) && capture( *control, previous ) &&
+		current.size() == 256 && previous.size() == current.size();
+	unsigned changed = 0;
+	if( equal ) for( std::size_t i = 0; i < current.size(); ++i ) {
+		const auto& a = current[i];
+		const auto& b = previous[i];
+		if( a.base.r != b.base.r || a.base.g != b.base.g || a.base.b != b.base.b || a.a != b.a ) ++changed;
+	}
+	std::printf( "  Two-luminary Perlin changed pixels %u / 256\n", changed );
+	Check( equal && changed == 0, "Perlin emitter retains all prior pixels under the 10x10 selection rule" );
+
+	auto* sceneObj = new Scene;
+	auto* objects = new ObjectManager( false, false, 4, 8 );
+	auto* lights = new LightManager;
+	sceneObj->SetObjectManager( objects );
+	sceneObj->SetLightManager( lights );
+	auto* sphere = new SphereGeometry( 1 );
+	auto* object = new Object( sphere );
+	object->FinalizeTransformations();
+	object->AssignMaterial( *zero );
+	objects->AddItem( object, "black" );
+	LuminaryManager::LuminariesList luminaries(1);
+	luminaries[0].pLum = object;
+	auto* sampler = new LightSampler;
+	sampler->Prepare( *sceneObj, luminaries );
+	Check( !sampler->IsLuminaryInLightTable(object), "an unswept black Perlin light receives no particle floor" );
+	sampler->release();
+	object->release();
+	sphere->release();
+	lights->release();
+	objects->release();
+	sceneObj->release();
+	zero->release();
+	control->release();
+	material->release();
+	black->release();
+	legacy->release();
+	painter->release();
+	base->release();
+	bright->release();
+	dark->release();
+}
+
+class ParticlePelTracer : public PhotonTracer<GlobalPelPhotonMap>
+{
+public:
+	ParticlePelTracer() : PhotonTracer( false, 1, 1, true ) {}
+	void TraceSinglePhoton( const Ray&, const RISEPel&, GlobalPelPhotonMap&, const IORStack& ) const override {}
+	void SetSpecificPhotonMapForScene( GlobalPelPhotonMap* ) const override {}
+};
+class ParticleNMTracer : public SpectralPhotonTracer<GlobalSpectralPhotonMap>
+{
+public:
+	ParticleNMTracer() : SpectralPhotonTracer( 400, 700, 30, 1, 1, true ) {}
+	void TraceSinglePhoton( const Ray&, Scalar, Scalar, GlobalSpectralPhotonMap&, const IORStack& ) const override {}
+	void SetSpecificPhotonMapForScene( GlobalSpectralPhotonMap* ) const override {}
+};
+
+void TestPhotonProposal( const fs::path& scratch )
+{
+	// A cold sphere hides a large hot one. The tiny exposed ember falls
+	// between the 4096 quadrature draws. Zero estimated power is not a
+	// proof that the entire cloud is dark.
+	Fixture fx;
+	fx.n = 3;
+	fx.count = 1;
+	fx.velocities = false;
+	auto frame = fx.Frame(0);
+	frame.positions = {Bits(4),Bits(0),Bits(0), Bits(0),Bits(0),Bits(0), Bits(0),Bits(0),Bits(0)};
+	frame.radii = {Bits(.005),Bits(1),Bits(2)};
+	frame.attributes[0].values = {Bits(1800),Bits(1800),Bits(300)};
+	const auto root = scratch / "rare-ember";
+	Check( WriteCache(root,fx,101,1,"preview",{{0,frame}}), "rare ember photon cache" );
+	SimulatedPointsGeometry::Options options;
+	options.allowAreaLight = true;
+	options.source.colorAttribute = "temperature";
+	std::string error;
+	auto* cloud = Bind( root, options, error );
+	Check( cloud != nullptr, "rare ember binds", error );
+	if( !cloud ) return;
+	auto* object = new CountedAreaObject( cloud );
+	object->FinalizeTransformations();
+	auto* vertex = new VertexColorPainter( RISEPel(0,0,0) );
+	auto* kelvin = new PainterChannelScalarPainter( *vertex, PainterChannelScalarPainter::Channel_R, 1, 0 );
+	auto* bb = new BlackBodyPainter( 0, 380, 780, 40, false, 1, kelvin, true, 500 );
+	auto* base = new LambertianMaterial( *vertex );
+	auto* lum = new LambertianLuminaireMaterial( *bb, 1, *base );
+	object->AssignMaterial( *lum );
+	auto* scene = new Scene;
+	auto* objects = new ObjectManager( false, false, 4, 8 );
+	auto* lights = new LightManager;
+	objects->AddItem( object, "rare" );
+	scene->SetObjectManager( objects );
+	scene->SetLightManager( lights );
+	const auto average = LightSampler::AverageLuminaryExitance( object );
+	Check( average.average.r == 0 && cloud->AreaLightSupportsPoint(Point3(4,0,Value(frame.radii[0]))),
+		"rare ember emits on a supported surface missed by power quadrature" );
+	auto checkTracer = [&]( IPhotonTracer* tracer, const char* mode ) {
+		tracer->AttachScene( scene );
+		object->draws = 0;
+		const bool traced = tracer->TracePhotons( 128, 0, false, nullptr );
+		std::printf( "  %s photon attempts after quadrature %d\n", mode, int(object->draws)-4096 );
+		Check( traced && object->draws == 4096+128,
+			std::string(mode) + " photon proposal keeps the rare exposed emitter in its source table" );
+		tracer->release();
+	};
+	checkTracer( new ParticlePelTracer, "Pel" );
+	checkTracer( new ParticleNMTracer, "NM" );
+	object->draws = 0;
+	SMSPhotonMap map;
+	map.Build( *scene, 128 );
+	Check( object->draws == 2*4096+128, "SMS photon proposal keeps the rare exposed emitter" );
+	scene->release();
+	lights->release();
+	objects->release();
+	lum->release();
+	base->release();
+	bb->release();
+	kelvin->release();
+	vertex->release();
+	object->release();
+	cloud->release();
+}
+
 void TestV2EmberRender(const fs::path& scratch) {
  Fixture fx;fx.n=3;fx.count=1;fx.velocities=false;
  auto frame=fx.Frame(0);
@@ -1096,6 +1302,8 @@ void TestV2EmberRender(const fs::path& scratch) {
   Check(job && !job->LoadAsciiSceneViaCst(scene.string().c_str()),"V2 mismatched area-light cutoff is refused at scene binding");
   safe_release(job);
  }
+ TestWorldEmitter( scratch, common, spheres );
+ TestPhotonProposal( scratch );
  struct Mode { const char* name; const char* settings; };
  const Mode modes[]={
   {"PT Pel","pathtracing_pel_rasterizer\n{\n samples 512\n"},
@@ -1116,19 +1324,61 @@ void TestV2EmberRender(const fs::path& scratch) {
   Check(referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
    std::string("V2 ember NEE/MIS matches explicit ellipsoids within 3%: ")+mode.name);
  }
- // A uniform physical blackbody is accepted with the same cutoff as the
- // particle CDF. Its temperature need not equal the cache attribute: all
- // three surfaces emit at1800K, including the particle cached at300K.
- // The equivalent explicit ellipsoids therefore all use1800K as well.
+ // Constant emission extends outside the CDF. Scene binding must refuse it.
+ // Keep the six original renderer-level regressions below by deliberately
+ // constructing the inconsistent material directly beneath Job preflight.
  std::string constantParticles=particles,constantSpheres=spheres;
  const std::string dynamicTemperature="temperature_painter temperature";
  constantParticles.replace(constantParticles.find(dynamicTemperature),dynamicTemperature.size(),"temperature 1800");
  for(const std::string oldTemperature:{"temperature 1500", "temperature 300"}) {
   constantSpheres.replace(constantSpheres.find(oldTemperature),oldTemperature.size(),"temperature 1800");
  }
+ const auto refused = [&]( const std::string& body, const char* what ) {
+	const auto path = scratch / "unsupported.RISEscene";
+	{ std::ofstream out(path); out << common << body; }
+	IJobPriv* job = nullptr;
+	Check( RISE_CreateJobPriv(&job) && job && !job->LoadAsciiSceneViaCst(path.string().c_str()), what );
+	safe_release(job);
+ };
+ refused( constantParticles, "equal cutoff alone cannot admit constant emission over cold particles" );
+ auto remapped = particles;
+ remapped.replace( remapped.find("channel R"), 9, "channel R\n bias 1000" );
+ refused( remapped, "a shifted temperature may glow outside proposal support" );
+ auto wrongSource = particles;
+ wrongSource.erase( wrongSource.find("color_attribute temperature"), 27 );
+ refused( wrongSource, "an unrelated vertex fallback cannot stand in for particle temperature" );
+ auto unclassified = particles;
+ unclassified.replace( unclassified.find("exitance heat"), 13, "exitance white" );
+ refused( unclassified, "a nonthermal emitter cannot bypass the particle cutoff" );
+ const auto directConstant = [&]( const std::string& extra, double& mean ) {
+	auto body = constantParticles;
+	body.replace( body.find("material ember"), 14, "material receiver" );
+	return Render( scratch, common+body+extra, 0, mean, nullptr, []( IJobPriv& job ) {
+		auto* object = job.GetObjects()->GetItem("embers");
+		auto* material = job.GetMaterials()->GetItem("ember");
+		if( !object || !material ) return false;
+		object->AssignMaterial(*material);
+		return object->GetMaterial() == material;
+	}, true );
+ };
+ const std::string slab =
+	"uniformcolor_painter\n{\n name clear\n color 1 1 1\n}\n"
+	"perfectrefractor_material\n{\n name glass\n refractance clear\n ior 1.5\n}\n"
+	"box_geometry\n{\n name slab\n width 6\n height 6\n depth .1\n}\n"
+	"standard_object\n{\n name slab\n geometry slab\n material glass\n position 0 0 2.15\n}\n";
+ const std::string sms = slab +
+	"pathtracing_pel_rasterizer\n{\n samples 512\n sms_enabled TRUE\n oidn_denoise FALSE\n pixel_filter box\n}\n";
+ double smsActual=0, smsExpected=0;
+ g_render=0;
+ const bool smsRendered = directConstant(sms,smsActual);
+ g_render=0;
+ const bool smsReference = Render(scratch,common+constantSpheres+sms,0,smsExpected);
+ std::printf("  V2 SMS constant emission %.9g explicit ellipsoids %.9g\n",smsActual,smsExpected);
+ Check(smsRendered && smsReference && smsExpected>0 && std::abs(smsActual/smsExpected-1)<.03,
+	"SMS keeps emitter hits behind glass outside particle proposal support");
  const std::string settings="pathtracing_pel_rasterizer\n{\n samples 512\n oidn_denoise FALSE\n pixel_filter box\n}\n";
  double actual=0,reference=0;g_render=0;
- const bool rendered=Render(scratch,common+constantParticles+settings,0,actual);
+ const bool rendered=directConstant(settings,actual);
  g_render=0;const bool referenceRendered=Render(scratch,common+constantSpheres+settings,0,reference);
  std::printf("  V2 uniform-temperature PT points %.9g explicit ellipsoids %.9g\n",actual,reference);
  Check(rendered && referenceRendered && reference>0 && std::abs(actual/reference-1)<.03,
@@ -1137,7 +1387,7 @@ void TestV2EmberRender(const fs::path& scratch) {
   const auto& mode=modes[modeIndex];
   const std::string modeSettings=std::string(mode.settings)+" oidn_denoise FALSE\n pixel_filter box\n}\n";
   double mean=0,expected=0;g_render=0;
-  const bool completed=Render(scratch,common+constantParticles+modeSettings,0,mean);
+  const bool completed=directConstant(modeSettings,mean);
   g_render=0;const bool expectedCompleted=Render(scratch,common+constantSpheres+modeSettings,0,expected);
   std::printf("  V2 uniform-temperature %s points %.9g explicit ellipsoids %.9g\n",mode.name,mean,expected);
   Check(completed && expectedCompleted && expected>0 && std::abs(mean/expected-1)<.03,
@@ -1162,6 +1412,7 @@ int main( int argc, char** argv )
 	if( bench ) {
 		Bench( scratch, extended );
 	} else {
+		TestOrdinaryHit();
 		TestAreaLightTemperature( scratch );
         TestV2EmberRender( scratch );
 		TestStatic( scratch );
