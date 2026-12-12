@@ -9,7 +9,7 @@ Headless sessions (`rise mcp --scene <file>` or `rise mcp --new <file>`, at comm
 
 `path` must end in `.RISEscene` and must not exist: no absolute paths, no `..`, no `~`, no symbolic link below the root. Missing directories are created. The open scene must have no unsaved changes (call `save_scene` first), unless `discardUnsaved:true` drops them (headless only).
 
-In a RISE window (Full control) the window opens the new file, as `open_scene` does, and the same rules hold: refused while the window has unsaved changes (there is no `discardUnsaved`; RISE never discards the user's work for a harness, so call `save_scene` or ask the user), retriable while it is busy (a render, a dialog, the user's playback or gesture). Nothing is written before the window accepts. The answer is `{ok, status:"created", path, retriable, message}`; this session moves to the new scene (see `open_scene`).
+In a RISE window (Full control) the window opens the new file, as `open_scene` does, and the same rules hold: refused while the window has unsaved changes (there is no `discardUnsaved`; RISE never discards the user's work for a harness, so call `save_scene` or ask the user), retriable while it is busy (a render, a dialog, the user's playback or gesture). Nothing is written before the window accepts. It also works in an empty window (see `open_scene`). The call waits for the window to load the file and answers `{ok, status:"created", path, headVersion, message}` (or `load_failed`, or `opening` if loading takes over 60 s: poll `app_state` or `read_document`); this session moves to the new scene (see `open_scene`).
 
 The new scene has a NEW `headVersion` (a new uuid). Re-read it with `read_document` before editing, and pass the new version as `baseHeadVersion`.
 

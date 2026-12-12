@@ -50,9 +50,11 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 | Q8 | Guide, parity statement, stress tool coverage, docs | planned |
 
 Each slice: red-proof every guarantee, independent adversarial review to zero P1, merge, then gate.
-New verbs are GuiFull-only (Headless answers `supported:false` where a headless analogue does not exist) and
-go through `IsRoutableTool` (advertised ⇔ routable). The `tools/list` byte gate is 68,000; prefer one verb
-with an `action` enum over several near-identical verbs, and trim before raising a gate.
+New verbs are GuiFull-only (hidden for Headless, not listed with `supported:false`, where a headless analogue
+does not exist) and go through `IsRoutableTool` (advertised ⇔ routable). **Byte gates (owner-goal decision,
+2026-12-11):** driving the app adds window-only verbs; GuiFull's `tools/list` gate is 80,000 bytes; the
+Headless gates stay 68,000. Prefer one verb with an `action` enum over several near-identical verbs, and trim
+before raising a gate.
 
 ## 4. As built
 
@@ -71,7 +73,7 @@ schemas), `AgentMcpStdioProxy` (its own change adopted). GUI: `RISEHarnessEndpoi
 
 **Visibility.** `open_scene` and `close_scene`: GuiFull only. `new_scene`: Headless (as before) and now
 GuiFull, whose schema has no `discardUnsaved` (strict arguments make it -32602). Headless has no
-`open_scene` / `close_scene`: a headless session is bound to the file it was launched on, and `new_scene` is
+`open_scene` / `close_scene` (hidden, so a call is -32601): a headless session is bound to the file it was launched on, and `new_scene` is
 its one re-target; another file is another `rise mcp --scene`. They are not in `kToolDefs` (frozen), so the
 P6 parity pin is untouched; like `save_scene` they are external-only and InProcess does not route them.
 
@@ -126,9 +128,9 @@ keeps what it shows and the old scene is never reopened. Its hold ends, harness 
 jobs, bakes, live runs), and the granted root is cleared, so the next grant's root is the shown scene's own
 folder (narrower or equal). Leaving Full for Review also ends a pending change's hold.
 
-**close_scene** leaves no scene; the kept session answers that the scene was closed. A harness cannot open a
-scene from there (no scene, no session to ask with); the user opens the next one. `open_scene` replaces the
-scene directly and is the way to switch.
+**close_scene** leaves no scene; the kept session answers that the scene was closed (superseded by the
+follow-up below: it can open the next one itself). `open_scene` replaces the scene directly and is the way to
+switch.
 
 **Only a real window can show:** that the main-queue hook runs while an `NSAlert` is up (it is refused as a
 dialog; the GCD main queue is serviced in modal run-loop modes), the scene-editor dirty refusal, the

@@ -1026,6 +1026,7 @@ AgentLoopbackHttpServer::Session* AgentLoopbackHttpServer::CreateSession( const 
 	char label[64];
 	std::snprintf( label, sizeof( label ), "harness:%s#%u", clientName.c_str(), mNextClientOrdinal++ );
 	if( AgentSession* s = adapter->Session() ) s->SetSessionLabel( label );
+	adapter->SetHostLabel( label );   // doc 94 Q2: a sessionless (no-scene) adapter still names its client
 	unsigned char raw[16];
 	FillCryptoRandom( raw, sizeof( raw ) );
 	Session sess;
@@ -1131,6 +1132,7 @@ void AgentLoopbackHttpServer::DropAllSessionsKeeping( const std::string& keepLab
 	if( !adapter ) { mSessions.clear(); return; }
 	adapter->SetWaitCapMs( std::min( adapter->WaitCapMs(), kHttpWaitCapMs ) );
 	if( AgentSession* s = adapter->Session() ) s->SetSessionLabel( kept->label );
+	adapter->SetHostLabel( kept->label );
 	kept->adapter = std::move( adapter );
 }
 
@@ -1855,9 +1857,11 @@ void AgentLoopbackHttpServer::ServeOneConnection( SOCKET client )
 	}
 
 	// ---- Dispatch through the (guarded) adapter. ----
-	const std::string adapterResponse = DispatchGuarded( adapter, body );
+	std::string adapterResponse = DispatchGuarded( adapter, body );
 	endDispatch.Release();                         // the harness call is over; only the write remains
 	if( sessLock.owns_lock() ) sessLock.unlock();   // the adapter is not touched past here
+	// Doc 94 Q2: the host may wait here, holding nothing, for what the call started (a scene load).
+	if( mHost ) adapterResponse = mHost->AfterDispatch( adapterResponse );
 
 	// AgentMcpAdapter::HandleLine returns an EMPTY string for a true MCP
 	// notification (no `id` field).  Streamable HTTP (doc 92 S6): a

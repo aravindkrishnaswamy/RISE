@@ -82,6 +82,11 @@ namespace RISE
 			//! Doc 92 S8: paired with every AcceptDispatch that returned true,
 			//! once the request is finished (response sent or refused).
 			virtual void EndDispatch() {}
+
+			//! Doc 94 Q2: on the serve thread after every accepted dispatch, with NO lock held (the session
+			//! lock is released and EndDispatch has run): the host may wait, bounded, for work the call
+			//! started outside it (the window loading a scene) and return the response to send instead.
+			virtual std::string AfterDispatch( const std::string& response ) { return response; }
 		};
 
 		//! Loopback-only HTTP/1.1 server fronting one borrowed AgentMcpAdapter.

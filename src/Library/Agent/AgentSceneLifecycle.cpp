@@ -586,27 +586,40 @@ namespace RISE
 				return r;
 			}
 			if( mAuthority != AgentAuthority::Owner ) { r.message = verb + " is not available to a proposing session"; return r; }
+			// The root by identity, as every jail of this session: a root moved or replaced is refused.
+			const bool rooted = mOutputPathArmed && !mOutputPathContext.root.empty() && mRootPin.IsSet();
+			return RequestWindowSceneFor( mWindowSceneHost, mSessionLabel, rooted ? mRootPin : JailRootPin(), kind, rel,
+				"the window's scene is untitled, so there is no project root to find `" + rel +
+				"` in: ask the user to save it (File > Save As) first" );
+		}
+
+		AgentSession::WindowSceneOutcome AgentSession::RequestWindowSceneFor( const WindowSceneHost& host,
+			const std::string& label, const JailRootPin& rootPin, WindowSceneRequest::Kind kind, const std::string& rel,
+			const std::string& noRootMessage )
+		{
+			WindowSceneOutcome r;
+			const std::string verb = kind == WindowSceneRequest::Kind::Open ? "open_scene"
+			                       : kind == WindowSceneRequest::Kind::New  ? "new_scene" : "close_scene";
+			if( !host || label.empty() ) {
+				r.message = verb + " is available only to a harness with Full control of a RISE window";
+				return r;
+			}
 			WindowSceneRequest q;
 			q.kind  = kind;
-			q.label = mSessionLabel;
+			q.label = label;
 			if( kind != WindowSceneRequest::Kind::Close ) {
-				// The root by identity, as every jail of this session: a root moved or replaced is refused.
-				if( !mOutputPathArmed || mOutputPathContext.root.empty() || !mRootPin.IsSet() ) {
-					r.message = "the window's scene is untitled, so there is no project root to find `" + rel +
-					            "` in: ask the user to save it (File > Save As) first";
-					return r;
-				}
-				q.rootPin = mRootPin;
+				if( !rootPin.IsSet() ) { r.message = verb + " refused: " + noRootMessage; return r; }
+				q.rootPin = rootPin;
 				q.rel     = rel;
 				if( kind == WindowSceneRequest::Kind::Open ) {
-					const std::string why = WhyNotOpenableScene( mRootPin, rel, q.absPath );
+					const std::string why = WhyNotOpenableScene( rootPin, rel, q.absPath );
 					if( !why.empty() ) { r.message = "open_scene refused: " + why; return r; }
 				} else {
 					// The lexical rules and "must not exist" now; the file is written on the window's thread once
 					// the window has accepted (a refused request leaves nothing behind).
 					std::string error = WhyBadNewScenePath_( rel );
 					std::unique_ptr<ProjectRootJail> jail;
-					if( error.empty() ) jail = ProjectRootJail::Open( mRootPin, error );
+					if( error.empty() ) jail = ProjectRootJail::Open( rootPin, error );
 					ProjectRootJail::LeafInfo info;
 					if( jail && !jail->LeafStat( rel, info, error ) ) jail.reset();
 					if( jail && info.exists ) {
@@ -618,7 +631,7 @@ namespace RISE
 					q.absPath = jail->CanonicalRoot() + "/" + rel;
 				}
 			}
-			return mWindowSceneHost( q );
+			return host( q );
 		}
 
 		std::unique_ptr<AgentSession> AgentSession::NewScene( const std::string& rel, const std::string& templateName,

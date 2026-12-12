@@ -2930,6 +2930,11 @@ namespace RISE
 			bool HasWindowSceneHost() const { return static_cast<bool>( mWindowSceneHost ); }
 			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).
 			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel );
+			//! The same checks without a session (doc 94 Q2 follow-up: a window with no scene open): the
+			//! path through the jail on `rootPin` (unset: refused with `noRootMessage`), then `host`.
+			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const std::string& label,
+			                                                 const JailRootPin& rootPin, WindowSceneRequest::Kind kind,
+			                                                 const std::string& rel, const std::string& noRootMessage );
 			//! Doc 94 Q2: the root a host DECLARES by identity (the directory of the scene the USER opened,
 			//! kept when a harness opens another scene under it), used by ArmOutputPathContainment()
 			//! instead of the declared scene's own directory.  The pin is adopted as is: a root moved or

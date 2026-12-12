@@ -558,8 +558,8 @@ namespace RISE
 				{ "save_scene", "Write the scene to disk. No arguments: save the open scene in place (the first harness save of a session backs it up to <scene>.harness-bak[.N]). copyTo: a NEW .RISEscene path relative to the project root; never overwrites; the open scene keeps its path and dirty state. status: saved, unchanged or conflict (stale baseHeadVersion); ok:false = refused." },
 				{ "new_scene", "Create a NEW .RISEscene from the empty starter at `path` (relative to the project root; must not exist) and switch to it; a RISE window opens it. Refused while the scene has unsaved changes. Re-read before editing; ok:false is a refusal." },
 				// Doc 94 Q2: the window's scene (GuiFull).
-				{ "open_scene", "Open an existing .RISEscene (`path`, relative to the project root) in the RISE window. Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy. Then read_document." },
-				{ "close_scene", "Clear the RISE window's scene; none is open after. Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy." },
+				{ "open_scene", "Open an existing .RISEscene (`path`, relative to the project root) in the RISE window. Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy. Waits for the load; answers its headVersion." },
+				{ "close_scene", "Clear the RISE window's scene (open_scene/new_scene still work after). Refused while it has unsaved changes (save_scene first, or ask the user); retriable while busy." },
 				// Doc 93 P2: the five clean-room verbs, completion handed off (skills/tools/<verb>.md).
 				{ "build_element", "Build ONE element at the origin in a fresh context. Describe it and get {ticket,prompt}; answer the prompt in a subagent and call again with {ticket,completion}. RISE checks the chunks and inserts them under one root object. Nothing changes before your answer; rejected chunks offer one optional repair step." },
 				// Doc 93 P4: the staged build, offered (skills/tools/<verb>.md).
@@ -4531,8 +4531,11 @@ namespace RISE
 						return MakeError( idValue, kMethodNotFound, "Unknown tool: " + toolName );
 					}
 
+					// Doc 94 Q2: what a Full-control window with no scene still answers.
+					const bool sceneless = !mDispatcher->Session() && static_cast<bool>( mScenelessWindow ) &&
+						( toolName == "open_scene" || toolName == "new_scene" || toolName == "read_skill" );
 					// Doc 92 S8: no scene behind this adapter, and the host says why.
-					if( !mNoSessionMessage.empty() && !mDispatcher->Session() ) {
+					if( !mNoSessionMessage.empty() && !mDispatcher->Session() && !sceneless ) {
 						JsonValue content = JsonValue::MakeArray();
 						content.push_back( TextBlock( mNoSessionMessage ) );
 						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/true ) );
@@ -4551,6 +4554,25 @@ namespace RISE
 					if( mSessionClass != McpSessionClass::InProcess ) {
 						const std::string unknown = UnknownArgumentMessage( toolName, arguments, mSessionClass, mAutonomy );
 						if( !unknown.empty() ) return MakeError( idValue, kInvalidParams, unknown );
+					}
+
+					// Doc 94 Q2: open_scene / new_scene in a window with no scene open (read_skill needs no
+					// scene and goes through the dispatcher as usual).
+					if( sceneless && toolName != "read_skill" ) {
+						const JsonValue* pv = arguments.find( "path" );
+						if( !pv || !pv->isString() || pv->asString().empty() )
+							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' (string, a .RISEscene path "
+							                                           "relative to the project root) is required" );
+						const ScenelessSceneAnswer a = mScenelessWindow( toolName == "open_scene" ? 0 : 1, pv->asString(), mHostLabel );
+						JsonValue o = JsonValue::MakeObject();
+						o.set( "ok", JsonValue::MakeBool( a.ok ) );
+						if( !a.status.empty() ) o.set( "status", JsonValue::MakeString( a.status ) );
+						if( !a.path.empty() )   o.set( "path", JsonValue::MakeString( a.path ) );
+						o.set( "retriable", JsonValue::MakeBool( a.retriable ) );
+						o.set( "message", JsonValue::MakeString( a.message ) );
+						JsonValue content = JsonValue::MakeArray();
+						content.push_back( TextBlock( JsonSerialize( o ) ) );
+						return MakeSuccess( idValue, MakeCallToolResult( content, /*isError=*/false ) );
 					}
 
 					// Dispatch through the WRAPPED AgentRpcDispatcher --

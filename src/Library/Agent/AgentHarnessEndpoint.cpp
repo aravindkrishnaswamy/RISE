@@ -10,6 +10,7 @@
 #include "AgentDiscoveryRecord.h"
 #include "AgentMcpAdapter.h"
 #include "AgentSession.h"
+#include "Json.h"
 #include "RenderJobManager.h"
 #include "../SceneEditor/SceneEditController.h"
 #include "../Simulation/SimulationBakeManager.h"
@@ -36,6 +37,18 @@ namespace RISE
 			JailRootPin      rootPin;
 			State            state = Pending;
 			SceneAnswer_     answer;
+			std::shared_ptr<SceneLoadWait_> load;   //!< set at acceptance (open / new)
+		};
+
+		//! Doc 94 Q2 follow-up: see the header.
+		struct AgentHarnessEndpoint::SceneLoadWait_
+		{
+			enum State { Waiting = 0, Loaded = 1, Failed = 2, Cancelled = 3 };
+			SceneRequestKind          kind = SceneRequestKind::Open;
+			std::string               path;
+			int                       state = Waiting;
+			std::string               message;
+			RISE::Cst::CstHeadVersion head;
 		};
 
 		namespace
@@ -159,6 +172,9 @@ namespace RISE
 			// Doc 94 Q2: a scene request still waiting for this thread is refused now, so the serve thread
 			// (which holds the session lock while it waits) is not joined behind it.
 			AbandonSceneRequest_( "harness access was turned off in the RISE window; nothing was done" );
+			// ... and a call waiting for an accepted scene to load is answered now (the serve thread is joined below).
+			FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "harness access was turned off in the RISE window while "
+			                      "the scene loaded", RISE::Cst::CstHeadVersion() );
 			// Doc 92 S9: THE REVOKE.  Latch first: from here no commit by any harness session can land,
 			// not even one already inside a dispatch (it is refused at its Job commit point).
 			LatchRevocation_();
@@ -214,6 +230,8 @@ namespace RISE
 			if( access == mAccess ) return true;
 			const bool leavingFull = ( mAccess == HarnessAccess::Full );
 			AbandonSceneRequest_( "harness access changed in the RISE window; nothing was done" );   // doc 94 Q2
+			FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "harness access changed in the RISE window while the scene "
+			                      "loaded", RISE::Cst::CstHeadVersion() );
 			{
 				// Doc 94 Q2: leaving Full also ends an accepted change's hold (Review cannot change scenes).
 				std::lock_guard<std::mutex> lk( mSceneMutex );
@@ -315,6 +333,7 @@ namespace RISE
 			std::string keep;               // the requesting session's label, kept across the swap
 			std::string keptMessage;        // what it answers while there is no scene
 			SceneChange_ arrived;           // set when this attach completes an open / new
+			bool otherScene = false;        // an accepted open / new was overtaken by another scene
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				if( mSceneChange.active && mRunning ) {
@@ -333,13 +352,16 @@ namespace RISE
 						mSceneChange = SceneChange_();
 					} else {
 						mSceneChange = SceneChange_();   // something else opened: the user's
+						otherScene = true;
 					}
 				} else {
 					mSceneChange = SceneChange_();
 				}
 				// A scene the user opened (or saved under a new name) grants its directory; a scene the harness
 				// opened under the granted root keeps the granted one -- a harness never moves its own jail.
-				if( next.job && !arrived.active ) mGrantedRoot = userRoot;
+				// An untitled scene pins nothing and keeps the last pin (follow-up ruling 2: the root is the last
+				// one pinned in this app run); a titled scene whose folder cannot be pinned clears it (fail closed).
+				if( next.job && !arrived.active && !next.scenePath.empty() ) mGrantedRoot = userRoot;
 			}
 			if( !mRunning || !mServer ) {
 				std::lock_guard<std::mutex> lk( mSceneMutex );
@@ -384,7 +406,12 @@ namespace RISE
 				entry.timeMs  = std::chrono::duration_cast<std::chrono::milliseconds>(
 					std::chrono::system_clock::now().time_since_epoch() ).count();
 				next.controller->RecordAgentActivity( entry );
+				// Doc 94 Q2 follow-up: the call that asked is waiting for exactly this.
+				FinishSceneLoadWait_( SceneLoadWait_::Loaded, std::string(), next.controller->ReadAgentHeadVersion() );
 			}
+			if( otherScene )
+				FinishSceneLoadWait_( SceneLoadWait_::Cancelled, "the RISE window opened another scene before this one "
+				                      "loaded", RISE::Cst::CstHeadVersion() );
 
 			std::string error;
 			if( !WriteRecord_( error ) ) mLastError = error;
@@ -450,6 +477,7 @@ namespace RISE
 					" s (it may be busy, or showing the user a dialog); nothing changed -- retry";
 			}
 			if( mSceneRequest == st ) mSceneRequest.reset();
+			if( st->state == SceneRequestState_::Accepted ) mDispatchLoadWait = st->load;   // serve thread: AfterDispatch
 			return st->answer;
 		}
 
@@ -476,7 +504,8 @@ namespace RISE
 				a.retriable = hostRetriable;
 				a.message = verb + " refused: " + hostRefusal;
 			} else if( !controller ) {
-				a.message = verb + " refused: the RISE window has no scene open";
+				// Doc 94 Q2 follow-up: an empty window takes open_scene and new_scene; there is nothing to close.
+				if( st->kind == SceneRequestKind::Close ) a.message = verb + " refused: the RISE window has no scene open";
 			} else if( controller->HasUnsavedChanges() ) {
 				a.message = verb + " refused: the scene in the RISE window has unsaved changes, and RISE never discards them "
 				            "for a harness. Call save_scene first, or ask the user to save or discard them";
@@ -520,6 +549,14 @@ namespace RISE
 					mSceneChange.label  = st->label;
 					mSceneChange.path   = st->absPath;
 					mSceneChange.rel    = st->rel;
+					if( st->kind != SceneRequestKind::Close ) {
+						// The asking call waits for the attach (AfterDispatch).  Made here, before the window can
+						// attach anything, so no outcome is missed.
+						st->load = std::make_shared<SceneLoadWait_>();
+						st->load->kind = st->kind;
+						st->load->path = st->absPath;
+						mSceneLoadWait = st->load;
+					}
 				}
 				st->state  = accepted ? SceneRequestState_::Accepted : SceneRequestState_::Refused;
 				st->answer = a;
@@ -543,9 +580,82 @@ namespace RISE
 			return true;
 		}
 
+		void AgentHarnessEndpoint::FinishSceneLoadWait_( int state, const std::string& message,
+		                                                const RISE::Cst::CstHeadVersion& head )
+		{
+			{
+				std::lock_guard<std::mutex> lk( mSceneRequestMutex );
+				if( !mSceneLoadWait ) return;
+				if( mSceneLoadWait->state == SceneLoadWait_::Waiting ) {
+					mSceneLoadWait->state   = state;
+					mSceneLoadWait->message = message;
+					mSceneLoadWait->head    = head;
+				}
+				mSceneLoadWait.reset();
+			}
+			mSceneRequestCv.notify_all();
+		}
+
+		std::string AgentHarnessEndpoint::AfterDispatch( const std::string& response )
+		{
+			// Serve thread, NO lock held (the session lock is released): the window's detach and attach, which
+			// take that lock, run while this waits, and every host-thread entry that ends the wait (Stop,
+			// SetAccess, a scene change, a failed load) needs no lock this thread holds.
+			std::shared_ptr<SceneLoadWait_> w;
+			w.swap( mDispatchLoadWait );
+			if( !w ) return response;
+			int state = SceneLoadWait_::Waiting;
+			std::string message;
+			RISE::Cst::CstHeadVersion head;
+			{
+				std::unique_lock<std::mutex> lk( mSceneRequestMutex );
+				mSceneRequestCv.wait_for( lk, std::chrono::milliseconds( mSceneLoadWaitMs ),
+				                          [&w]() { return w->state != SceneLoadWait_::Waiting; } );
+				state = w->state; message = w->message; head = w->head;
+			}
+			// The verb's answer, rewritten with the outcome.
+			JsonValue env, inner;
+			std::string e;
+			if( !JsonParse( response, env, e ) || !env.isObject() ) return response;
+			JsonValue result = env.get( "result" );
+			JsonValue content = result.get( "content" );
+			if( !content.isArray() || content.size() == 0 ) return response;
+			if( !JsonParse( content.at( 0 ).get( "text" ).asString(), inner, e ) || !inner.isObject() ) return response;
+			const char* verb = w->kind == SceneRequestKind::New ? "new_scene" : "open_scene";
+			if( state == SceneLoadWait_::Loaded ) {
+				JsonValue hv = JsonValue::MakeObject();
+				hv.set( "uuid",     JsonValue::MakeNumber( static_cast<double>( head.uuid ) ) );
+				hv.set( "revision", JsonValue::MakeNumber( static_cast<double>( head.revision ) ) );
+				inner.set( "status", JsonValue::MakeString( w->kind == SceneRequestKind::New ? "created" : "opened" ) );
+				inner.set( "headVersion", hv );
+				inner.set( "message", JsonValue::MakeString( "the RISE window shows " + w->path + " now, and this session "
+					"works on it (nothing of the old scene carries over: tickets, plan, revisions, headVersion)" ) );
+			} else if( state == SceneLoadWait_::Failed ) {
+				inner.set( "ok", JsonValue::MakeBool( false ) );
+				inner.set( "status", JsonValue::MakeString( "load_failed" ) );
+				inner.set( "message", JsonValue::MakeString( std::string( verb ) + ": " + message ) );
+			} else {
+				inner.set( "status", JsonValue::MakeString( "opening" ) );
+				inner.set( "message", JsonValue::MakeString( state == SceneLoadWait_::Cancelled
+					? std::string( verb ) + ": the window accepted it, but " + message + "; call read_document to see what is open"
+					: std::string( verb ) + ": the RISE window is still loading " + w->path + " after " +
+					  std::to_string( mSceneLoadWaitMs / 1000 ) + " s; poll app_state or read_document until it is open" ) );
+			}
+			JsonValue block = content.at( 0 );
+			block.set( "text", JsonValue::MakeString( JsonSerialize( inner ) ) );
+			JsonValue newContent = JsonValue::MakeArray();
+			newContent.push_back( block );
+			for( std::size_t i = 1; i < content.size(); ++i ) newContent.push_back( content.at( i ) );
+			result.set( "content", newContent );
+			env.set( "result", result );
+			return JsonSerialize( env );
+		}
+
 		void AgentHarnessEndpoint::SceneLoadFailed()
 		{
 			AbandonSceneRequest_( "the RISE window failed to load a scene; nothing was done for this request" );
+			FinishSceneLoadWait_( SceneLoadWait_::Failed, "the RISE window could not load the scene (it shows the error); "
+			                      "no scene is open now", RISE::Cst::CstHeadVersion() );
 			SceneChange_ failed;
 			{
 				std::lock_guard<std::mutex> lk( mSceneMutex );
@@ -603,6 +713,16 @@ namespace RISE
 				latch = mRevocation;
 			}
 			const bool full = mFullControl.load();
+			// Doc 94 Q2: how a Full-control session asks the window for a scene change.
+			const AgentSession::WindowSceneHost windowHost = [this]( const AgentSession::WindowSceneRequest& q ) {
+				const SceneRequestKind kind =
+					q.kind == AgentSession::WindowSceneRequest::Kind::Open ? SceneRequestKind::Open :
+					q.kind == AgentSession::WindowSceneRequest::Kind::New  ? SceneRequestKind::New  : SceneRequestKind::Close;
+				const SceneAnswer_ a = SubmitSceneRequest_( kind, q.rel, q.absPath, q.label, q.rootPin );
+				AgentSession::WindowSceneOutcome o;
+				o.ok = a.ok; o.retriable = a.retriable; o.status = a.status; o.message = a.message; o.path = a.path;
+				return o;
+			};
 			std::unique_ptr<AgentSession> session;
 			if( s.job ) {
 				// Review: External authority + Propose autonomy -- mutating verbs stage proposals the user
@@ -636,17 +756,7 @@ namespace RISE
 					if( !ec && PathIsWithin( dir.string(), granted.path ) ) session->SetDeclaredProjectRoot( granted );
 				}
 				// Doc 94 Q2: Full control may open, create and close the window's scene through this endpoint.
-				if( session && full ) {
-					session->SetWindowSceneHost( [this]( const AgentSession::WindowSceneRequest& q ) {
-						const SceneRequestKind kind =
-							q.kind == AgentSession::WindowSceneRequest::Kind::Open ? SceneRequestKind::Open :
-							q.kind == AgentSession::WindowSceneRequest::Kind::New  ? SceneRequestKind::New  : SceneRequestKind::Close;
-						const SceneAnswer_ a = SubmitSceneRequest_( kind, q.rel, q.absPath, q.label, q.rootPin );
-						AgentSession::WindowSceneOutcome o;
-						o.ok = a.ok; o.retriable = a.retriable; o.status = a.status; o.message = a.message; o.path = a.path;
-						return o;
-					} );
-				}
+				if( session && full ) session->SetWindowSceneHost( windowHost );
 				if( session && mSessionHook ) mSessionHook( *session );
 			}
 			const bool haveScene = session != nullptr;
@@ -655,6 +765,25 @@ namespace RISE
 				full ? AgentAutonomy::Commit : AgentAutonomy::Propose,
 				full ? McpSessionClass::GuiFull : McpSessionClass::GuiReview ) );
 			if( !haveScene ) adapter->SetNoSessionMessage( kNoSceneMessage );
+			// Doc 94 Q2 follow-up: an EMPTY Full-control window still takes open_scene and new_scene.  The root is
+			// the last one pinned in this app run (the folder of the last scene the user opened or saved as, by
+			// identity, kept across a close; Revoke clears it).  None: the user must open a scene first.
+			if( !haveScene && full ) {
+				adapter->SetScenelessWindowHost( [this, windowHost]( int kind, const std::string& rel, const std::string& label ) {
+					JailRootPin root;
+					{
+						std::lock_guard<std::mutex> lk( mSceneMutex );
+						root = mGrantedRoot;
+					}
+					const AgentSession::WindowSceneOutcome o = AgentSession::RequestWindowSceneFor( windowHost, label, root,
+						kind == 0 ? AgentSession::WindowSceneRequest::Kind::Open : AgentSession::WindowSceneRequest::Kind::New,
+						rel, "no scene has been opened in RISE since it started (or since access was revoked), so there is "
+						     "no project root: ask the user to open a scene first" );
+					AgentMcpAdapter::ScenelessSceneAnswer a;
+					a.ok = o.ok; a.retriable = o.retriable; a.status = o.status; a.message = o.message; a.path = o.path;
+					return a;
+				} );
+			}
 			return adapter;
 		}
 
@@ -677,6 +806,7 @@ namespace RISE
 
 		bool AgentHarnessEndpoint::AcceptDispatch()
 		{
+			mDispatchLoadWait.reset();   // doc 94 Q2: serve thread; only this dispatch's own wait counts
 			mDispatchInFlight.store( true );            // first: see SwapScene_
 			if( mDetaching.load() ) {
 				mDispatchInFlight.store( false );

@@ -1130,7 +1130,7 @@ final class RenderViewModel: ObservableObject {
         }
         if isPreviewPlaying { return ("the user is playing the timeline", true) }
         if chat.isBusy { return ("RISE's own agent is working in the window", true) }
-        if viewportBridge == nil { return ("no scene is open in the window", false) }
+        // An empty window takes open_scene / new_scene (the library refuses close_scene there).
         return ("", false)
     }
 
@@ -1146,9 +1146,14 @@ final class RenderViewModel: ObservableObject {
             performClearScene()
         default:
             guard let p = path as String?, !p.isEmpty else { return }
-            // As the user's Clear & Load, minus the prompts (the library refused
-            // unsaved work and a render above, so neither branch is needed).
-            continueClearAndLoad(at: p)
+            // As the user's Open: Clear & Load when a scene is open, minus the
+            // prompts (the library refused unsaved work and a render above, so
+            // neither branch is needed); a plain load into an empty window.
+            if loadedFilePath != nil || viewportBridge != nil {
+                continueClearAndLoad(at: p)
+            } else {
+                loadScene(at: p)
+            }
         }
     }
 

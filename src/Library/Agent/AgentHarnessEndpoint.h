@@ -303,6 +303,7 @@ namespace RISE
 			}
 			bool AcceptDispatch() override;
 			void EndDispatch() override;
+			std::string AfterDispatch( const std::string& response ) override;
 
 			//==============================================================
 			// Doc 94 Q2: the window's scene, opened / created / closed by a
@@ -360,6 +361,12 @@ namespace RISE
 			void SceneLoadFailed();
 			static constexpr int kSceneRequestWaitMs = 5000;
 			void ForTest_SetSceneRequestWaitMs( int ms ) { mSceneRequestWaitMs = ms; }
+			//! Doc 94 Q2 follow-up: after an accepted open_scene / new_scene the call waits, holding no lock
+			//! (AfterDispatch), until the window attached the new scene or its load failed, at most this
+			//! long; then it answers the new headVersion, the load error, or status "opening".  Stop,
+			//! SetAccess and any other scene change end the wait at once.
+			static constexpr int kSceneLoadWaitMs = 60000;
+			void ForTest_SetSceneLoadWaitMs( int ms ) { mSceneLoadWaitMs = ms; }
 
 			//! Test seams.  Set before Start.  The dispatch hook runs on the
 			//! serve thread under the server's session lock as the first step
@@ -390,6 +397,14 @@ namespace RISE
 			//! Host thread, before taking the session lock: refuse a request not yet decided.
 			void AbandonSceneRequest_( const std::string& why );
 			struct SceneRequestState_;
+			//! Doc 94 Q2 follow-up: one accepted open / new, from the window's acceptance to its attach (or
+			//! failure, or a cancel).  Guarded by mSceneRequestMutex; signalled on mSceneRequestCv.
+			struct SceneLoadWait_;
+			std::shared_ptr<SceneLoadWait_> mSceneLoadWait;      //!< the outstanding one (host side)
+			std::shared_ptr<SceneLoadWait_> mDispatchLoadWait;   //!< SERVE thread only: what AfterDispatch waits for
+			int                  mSceneLoadWaitMs = kSceneLoadWaitMs;
+			//! Ends the outstanding load wait (any thread; takes mSceneRequestMutex).  `state`: see SceneLoadWait_.
+			void FinishSceneLoadWait_( int state, const std::string& message, const RISE::Cst::CstHeadVersion& head );
 			std::mutex           mSceneRequestMutex;   //!< leaf (never held with mSceneMutex taken first)
 			std::condition_variable mSceneRequestCv;
 			std::shared_ptr<SceneRequestState_> mSceneRequest;   //!< the one waiting (or just decided)

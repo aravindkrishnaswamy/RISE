@@ -3158,6 +3158,7 @@ struct Q2Host
 	std::thread           th;
 	// Policy (set by the test between calls).
 	std::atomic<bool>     silent{ false };   //!< never answer
+	std::atomic<int>      loadDelayMs{ 0 };  //!< how long "loading" the new file takes
 	std::string           refusal;           //!< the window refuses (guarded by mu)
 	bool                  retriable = true;
 	// What happened.
@@ -3209,6 +3210,7 @@ struct Q2Host
 				scene = nullptr;
 			}
 			if( info.kind != AgentHarnessEndpoint::SceneRequestKind::Close ) {
+				if( loadDelayMs.load() > 0 ) std::this_thread::sleep_for( std::chrono::milliseconds( loadDelayMs.load() ) );
 				LiveScene* next = new LiveScene();
 				if( next->Open( info.path ) ) { scene = next; ep.AttachScene( scene->Snapshot() ); }
 				else { next->Close(); delete next; ep.SceneLoadFailed(); }
@@ -3403,7 +3405,7 @@ static void TestQ2WindowScene( const std::string& root )
 		const std::size_t accepted0 = host.accepted.load();
 		HttpResp r = post( x, 52, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
 		const JsonValue j = ToolJson( r.body );
-		Check( j.get( "ok" ).asBool( false ) && j.get( "status" ).asString() == "opening" &&
+		Check( j.get( "ok" ).asBool( false ) && j.get( "status" ).asString() == "opened" &&
 		       j.get( "path" ).asString() == canonRoot + "/sub/b.RISEscene",
 		       "Q2 open_scene is accepted: " + ToolText( r.body ).substr( 0, 240 ) );
 		Check( host.WaitDone( (int)accepted0 + 1 ) && host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene",
@@ -3413,6 +3415,9 @@ static void TestQ2WindowScene( const std::string& root )
 		       "Q2 MONEY: the SAME session id reads the new scene: " + rd.body.substr( 0, 160 ) );
 		const JsonValue hvB = ToolJson( rd.body ).get( "headVersion" );
 		Check( JsonSerialize( hvB ) != JsonSerialize( hvA ), "Q2 the new scene has another headVersion" );
+		Check( j.has( "headVersion" ) && JsonSerialize( j.get( "headVersion" ) ) == JsonSerialize( hvB ),
+		       "Q2 MONEY: the open_scene answer waited for the load and carries the new scene's headVersion (" +
+		       JsonSerialize( j.get( "headVersion" ) ) + " vs " + JsonSerialize( hvB ) + ")" );
 		Check( post( y, 54, "read_document", "{}" ).status == 404, "Q2 the other client's session was dropped (404: re-initialize)" );
 		HttpResp stale = post( x, 55, "propose_patch",
 			"{\"target\":\"pnt_albedo\",\"param\":\"color\",\"value\":\"0.1 0.1 0.1\",\"baseHeadVersion\":" + JsonSerialize( hvA ) + "}" );
@@ -3460,8 +3465,9 @@ static void TestQ2WindowScene( const std::string& root )
 	{
 		const std::size_t accepted0 = host.accepted.load();
 		HttpResp r = post( x, 75, "open_scene", "{\"path\":\"garbage.RISEscene\"}" );
-		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ) && !host.scene,
-		       "Q2 (premise) the window accepted the unloadable file and failed to load it" );
+		Check( host.WaitDone( (int)accepted0 + 1 ) && !host.scene, "Q2 (premise) the window accepted the unloadable file and failed to load it" );
+		Check( !ToolJson( r.body ).get( "ok" ).asBool( true ) && ToolJson( r.body ).get( "status" ).asString() == "load_failed",
+		       "Q2 the open_scene answer is the load error (it waited for the load): " + ToolText( r.body ).substr( 0, 200 ) );
 		HttpResp rd = post( x, 76, "read_document", "{}" );
 		Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "could not load" ) != std::string::npos,
 		       "Q2 the kept session says the load failed: " + rd.body.substr( 0, 200 ) );
@@ -3486,6 +3492,62 @@ static void TestQ2WindowScene( const std::string& root )
 		HttpResp rd = post( x, 81, "read_document", "{}" );
 		Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "close_scene closed" ) != std::string::npos,
 		       "Q2 the same session answers that the scene was closed" );
+		// Follow-up ruling 2: the empty window still takes open_scene, rooted at the last pinned folder.
+		HttpResp sk = post( x, 82, "read_skill", "{\"name\":\"tool:open_scene\"}" );
+		Check( IsToolOk( sk.body ) && sk.body.find( "# open_scene" ) != std::string::npos, "Q2 an empty window still serves read_skill" );
+		HttpResp cl = post( x, 83, "close_scene", "{}" );
+		Check( !ToolJson( cl.body ).get( "ok" ).asBool( true ) || IsToolError( cl.body ), "Q2 close_scene in an empty window is refused" );
+		const std::size_t accepted1 = host.accepted.load();
+		HttpResp op = post( x, 84, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		Check( ToolJson( op.body ).get( "status" ).asString() == "opened" && host.WaitDone( (int)accepted1 + 1 ) &&
+		       host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene" &&
+		       post( x, 85, "read_document", "{}" ).body.find( "q2_marker_b" ) != std::string::npos,
+		       "Q2 MONEY: after its own close_scene the same session opens a scene into the empty window: " + ToolText( op.body ).substr( 0, 200 ) );
+		// The user's own Clear Scene (a user detach): a NEW client can open into the empty window, same root.
+		ep.DetachScene();
+		host.scene->Close(); delete host.scene; host.scene = nullptr;
+		const std::string z = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const std::size_t accepted2 = host.accepted.load();
+		HttpResp nz = post( z, 86, "new_scene", "{\"path\":\"made/q2_empty.RISEscene\"}" );
+		Check( ToolJson( nz.body ).get( "status" ).asString() == "created" && ToolJson( nz.body ).has( "headVersion" ) &&
+		       host.WaitDone( (int)accepted2 + 1 ) && host.scene && host.scene->path == canonRoot + "/made/q2_empty.RISEscene",
+		       "Q2 MONEY: after the user's Clear Scene a client creates a scene in the empty window (root kept): " + ToolText( nz.body ).substr( 0, 200 ) );
+		x = z;
+	}
+
+	// --- the load wait: bounded ("opening" when it runs out), and cut short by an access change.
+	{
+		ep.ForTest_SetSceneLoadWaitMs( 300 );
+		host.loadDelayMs = 1500;
+		const std::size_t accepted0 = host.accepted.load();
+		const auto t0 = std::chrono::steady_clock::now();
+		HttpResp r = post( x, 87, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && ToolJson( r.body ).get( "status" ).asString() == "opening" &&
+		       ToolText( r.body ).find( "app_state" ) != std::string::npos && ms < 1400,
+		       "Q2 a load that outlasts the wait answers status opening and says to poll app_state (" + std::to_string( (int)ms ) + " ms): " +
+		       ToolText( r.body ).substr( 0, 200 ) );
+		Check( host.WaitDone( (int)accepted0 + 1 ) && post( x, 88, "read_document", "{}" ).body.find( "q2_marker_a" ) != std::string::npos,
+		       "Q2 ... and the session reads the scene once it has loaded" );
+		ep.ForTest_SetSceneLoadWaitMs( 30000 );
+		host.loadDelayMs = 4000;
+		const std::size_t accepted1 = host.accepted.load();
+		HttpResp w;
+		std::thread client( [&]() { w = post( x, 89, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+		for( int i = 0; i < 400 && host.accepted.load() <= (int)accepted1; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+		const auto t1 = std::chrono::steady_clock::now();
+		ep.SetAccess( HarnessAccess::Review );
+		client.join();
+		const double cut = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t1 ).count();
+		Check( cut < 2000 && ToolJson( w.body ).get( "status" ).asString() == "opening" &&
+		       ToolText( w.body ).find( "harness access changed" ) != std::string::npos,
+		       "Q2 MONEY: an access change ends the load wait at once (" + std::to_string( (int)cut ) + " ms, not the 30 s wait): " +
+		       ToolText( w.body ).substr( 0, 200 ) );
+		host.WaitDone( (int)accepted1 + 1 );
+		host.loadDelayMs = 0;
+		ep.SetAccess( HarnessAccess::Full );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 	}
 
 	// --- Revoke after an open: the window keeps what it shows; the next grant's root is that scene's folder.
@@ -3498,13 +3560,38 @@ static void TestQ2WindowScene( const std::string& root )
 		const std::size_t accepted0 = host.accepted.load();
 		HttpResp r = post( x, 90, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
 		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ), "Q2 (premise) opened sub/b" );
+		// A Revoke during a load answers the waiting call at once.
+		host.loadDelayMs = 3000;
+		const std::size_t accepted1 = host.accepted.load();
+		HttpResp w;
+		std::thread client( [&]() { w = post( x, 92, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" ); } );
+		for( int i = 0; i < 400 && host.accepted.load() <= (int)accepted1; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+		const auto t1 = std::chrono::steady_clock::now();
 		ep.Stop();
+		const double cut = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t1 ).count();
+		client.join();
+		Check( cut < 2000 && ToolText( w.body ).find( "turned off" ) != std::string::npos,
+		       "Q2 MONEY: Revoke during a load returns at once and answers the waiting call (" + std::to_string( (int)cut ) + " ms): " +
+		       ToolText( w.body ).substr( 0, 160 ) );
+		host.WaitDone( (int)accepted1 + 1 );
+		host.loadDelayMs = 0;
 		Check( host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene", "Q2 Revoke does not reopen the old scene" );
 		Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Full again" );
 		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
 		HttpResp back = post( x, 91, "open_scene", "{\"path\":\"a.RISEscene\"}" );
 		Check( !ToolJson( back.body ).get( "ok" ).asBool( true ) && ToolText( back.body ).find( "does not exist" ) != std::string::npos,
 		       "Q2 after a Revoke the root is the shown scene's own folder (a.RISEscene is outside it now)" );
+		// Revoke clears the pin: an empty window after a Revoke has no root until the user opens a scene.
+		ep.DetachScene();
+		host.scene->Close(); delete host.scene; host.scene = nullptr;
+		ep.Stop();
+		Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2 Full again, empty window" );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		HttpResp none = post( x, 93, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+		Check( !ToolJson( none.body ).get( "ok" ).asBool( true ) && ToolText( none.body ).find( "open a scene first" ) != std::string::npos,
+		       "Q2 after a Revoke an empty window has no root: open_scene says the user must open a scene first: " +
+		       ToolText( none.body ).substr( 0, 200 ) );
 	}
 
 	ep.Stop();
@@ -3513,6 +3600,38 @@ static void TestQ2WindowScene( const std::string& root )
 	std::error_code ec;
 	std::filesystem::remove_all( outside, ec );
 	std::filesystem::remove_all( root, ec );
+}
+
+//! Doc 94 Q2 follow-up: a window that has shown no scene in this app run has no root, so an empty-window
+//! open_scene / new_scene is refused before the window is asked; the tool list stays the GuiFull list.
+static void TestQ2NoRootAtLaunch( const std::string& root )
+{
+	std::printf( "=== 14c. doc 94 Q2 empty window at launch ===\n" );
+	WriteFile( root + "/a.RISEscene", SceneText( "q2n_marker" ) );
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q2n_rec" );
+	std::string err;
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q2n Start(Full) with no scene" );
+	Q2Host host( ep );
+	AgentDiscoveryRecord rec; std::string why;
+	Check( ReadDiscoveryRecordFile( ep.RecordPath(), rec, why ) == DiscoveryReadResult::Ok && rec.scene.empty() && rec.mode == "full",
+	       "Q2n the record names no scene" );
+	const std::string x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	HttpResp tl = Post( ep.Port(), ep.Token(), x, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+	AgentMcpAdapter ref( std::unique_ptr<AgentSession>(), AgentAutonomy::Commit, McpSessionClass::GuiFull );
+	const std::string refList = ref.HandleLine( "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+	Check( tl.body == refList, "Q2n an empty window lists exactly the GuiFull tools (advertised <=> routable unchanged)" );
+	for( const char* t : { "open_scene", "new_scene" } ) {
+		HttpResp r = Post( ep.Port(), ep.Token(), x, Call( 3, t, "{\"path\":\"a.RISEscene\"}" ) );
+		Check( !HasMethodNotFound( r.body ) && !ToolJson( r.body ).get( "ok" ).asBool( true ) &&
+		       ToolText( r.body ).find( "open a scene first" ) != std::string::npos,
+		       std::string( "Q2n MONEY: " ) + t + " in a window that has shown no scene is refused (no root): " + ToolText( r.body ).substr( 0, 200 ) );
+	}
+	HttpResp rd = Post( ep.Port(), ep.Token(), x, Call( 4, "read_document" ) );
+	Check( IsToolError( rd.body ) && rd.body.find( "no scene is open" ) != std::string::npos, "Q2n read_document says no scene is open" );
+	Check( host.posted.load() == 0, "Q2n nothing reached the window" );
+	ep.Stop();
 }
 
 //! Doc 94 Q2 through `rise mcp`: the proxy whose client asked keeps its session across the switch (no reset);
@@ -3600,6 +3719,7 @@ int main( int argc, char** argv )
 	if( argc >= 2 && std::string( argv[1] ) == "--q2" ) {   // section 14 alone (a development aid)
 		TestQ2WindowScene( MakeDir( "q2_root" ) );
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
+		TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		std::printf( "\nAgentHarnessEndpointTest --q2: %d passed, %d failed\n", g_pass, g_fail );
 		return g_fail == 0 ? 0 : 1;
@@ -3646,6 +3766,7 @@ int main( int argc, char** argv )
 	}
 	TestQ2WindowScene( MakeDir( "q2_root" ) );
 	TestQ2Proxy( MakeDir( "q2p_root" ) );
+	TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 	liveSection();
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone

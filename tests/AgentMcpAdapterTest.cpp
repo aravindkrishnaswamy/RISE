@@ -1877,8 +1877,10 @@ int main()
 			// Doc 93 P4: +4 staged-build verbs (and render's `target`) in Headless/Commit, GuiFull and
 			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  56, 68000 },
-			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  58, 68000 },
+			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.  Doc 94 owner-goal
+			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
+			// gates stay 68,000.
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  58, 80000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    56, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
