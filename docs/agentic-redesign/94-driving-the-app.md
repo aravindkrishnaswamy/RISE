@@ -40,9 +40,9 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 
 | Slice | Content | Status |
 |---|---|---|
-| Q1 | `app_state` (everything in the Observe row) and `read_log{since}`; the GUI→endpoint plumbing the later slices reuse | SHIPPED 2026-12-11, pending review |
+| Q1 | `app_state` (everything in the Observe row) and `read_log{since}`; the GUI→endpoint plumbing the later slices reuse | SHIPPED 2026-12-11; review round 1 (no P1) fixed, pending re-review |
 | Q2 | `open_scene`, `new_scene` and `close_scene` in the window under rulings 1–2; the session re-arms on the new scene | planned |
-| Q3 | `undo`, `redo` under ruling 3 | SHIPPED 2026-12-11, pending review |
+| Q3 | `undo`, `redo` under ruling 3 | SHIPPED 2026-12-11; review round 1 (no P1) fixed, pending re-review |
 | Q4 | Timeline transport for any animation; the P5 takeover rules hold | planned |
 | Q5 | View control, named views, scene camera, viewport mode, selection | planned |
 | Q6 | Animation and region render jobs; bake resume; live reset and record | planned |
@@ -72,12 +72,12 @@ harness (the push copies a small struct under a leaf lock).
 | Field | Read from | Lock / wait |
 |---|---|---|
 | `scene.path`, `untitled` | the path the window declared (`AttachScene`; "" untitled), as `save_scene` reports it | none |
-| `scene.unsavedChanges` | `SceneEditor::HasUnsavedChanges` (the window's unsaved marker) | atomic |
+| `scene.unsavedChanges`, `unsavedReasons` | `edits`: `SceneEditor::HasUnsavedChanges`; `editorText`: the scene editor's unapplied text (`isEditorDirty`), pushed by the window the moment it changes and with every poll. Exactly what `RenderViewModel.promptToSaveUnsavedWork` asks about | atomic / board |
 | `scene.headVersion`, `history.undo/redo` `{available,label}` | the Job's head; `EditHistory` labels and depths (the Edit menu's strings) | scene lock, try-locked for up to 250 ms |
 | `timeline` `present,start,end,frames` | `TimelineRangeLocked_` (the timeline the window shows) | scene lock (same hold) |
 | `timeline` `time,playing,fps,loop` | the playback clock (`PlaybackClock::GetStatus`); the editor's scene time when stopped | clock's own lock |
 | `timeline.owner` (`none`, `user`, `you`, `harness` + `ownerName`), `liveRuns` | the harness owner (`mPlaybackControlMutex`); attached live runs (`mLiveMutex`, 50 ms bound) | leaf / bounded |
-| `viewport` `renderMode,xray,layout,primaryPane,panes[]` | `SnapshotPaneSetForParkedRead` (mode, content, camera source and name per visible pane) | scene lock (same hold) |
+| `viewport` `renderMode` (the primary pane's), `xray,layout,primaryPane,panes[]` | `SnapshotPaneSetForParkedRead` (mode, content, camera source and name per visible pane) | scene lock (same hold) |
 | `viewport.namedViews` | the controller's named views | `mNamedViewsMutex` (leaf) |
 | `viewport.tool`, `selection` | recorded by the window's poll, on its main thread | board |
 | `render.sceneOwnedByRender` | `mRenderOwnsScene` / `mAgentRenderBlocksInteractive` | atomic |
@@ -138,6 +138,8 @@ Returns `{ok, undone|redone, undo:{available,label}, redo:{...}, headVersion}`.
 | `playing` | the timeline plays (anyone's; for the caller's own live run the message says `sim_live_stop` first) | yes |
 | `live_call` | the user's Live, Reset, Record or Stop live is working | yes |
 | `transaction_open` | an editing transaction is open | yes |
+| `scene_closing` | the controller is being torn down | no |
+| `output_path` | the step would bring back an output location outside the project root that this session may not write (review fix: see below) | no |
 | `revoked` | the session's revoke latch fired (asked again under the scene lock, the last moment before the step) | no |
 | `refused` | the window refused the step itself; the message is the user's notice or the log's reason (`ScopedLogCapture`), never "see log" | no |
 
@@ -162,15 +164,31 @@ selection of an undone object clears at the next poll). A live run follows the s
   `revoked` and changes nothing (tested by the S9 race). Revoke re-applies nothing and loses nothing: a step a harness
   undid stays on the redo stack, with its label, for the user's Shift-Cmd-Z, and a step it redid stays an ordinary
   undo step.
-- **Output-path containment** does not vet an undo or redo: each step restores a document the window already held,
-  authored by the user or by a harness edit that was itself vetted, and the writers a harness can trigger (`save_scene`,
-  `sim_bake`, `render_job_start`) check their own outputs. (Open question for review.)
+- **Output-path containment** (review fix) vets an undo or redo as it vets every edit of the session: the session's
+  commit-time check is installed on the calling thread around the step, so a step whose commit would newly hold an
+  output location outside the root (one the user or the in-app agent added after the session armed, and later
+  removed; the hyperspectral rasterizer writes straight to its `output_prefix`) is refused at the commit,
+  `reason:"output_path"`, and stays where it was. A composite step is atomic (a refused inner rolls the group back).
+  The user's own Cmd-Z is not jailed.
 
-**Found while testing, not changed:** in section 14's drain the user's own Cmd-Z gets stuck on an earlier insert
-(`Job::ApplyCstRemoveItemsAt: the chunk ... no longer matches the captured bytes`) after a sequence that includes a
-viewport orbit drag (which writes `orientation` / `target_orientation` into the camera chunk) and a
-`revert_to_revision` and its undo. The Edit menu keeps offering the step and no notice is shown. A harness's undo
-refuses it the same way and says why; the test asserts that parity if it happens. Not investigated further.
+**The stuck Cmd-Z (fixed in the review round, separate commits).** Undoing a single inserted chunk removed the three
+items at the index the insert recorded. A whole-document text replace since (Duplicate Node, `revert_to_revision`,
+a scaffold swap, the in-app agent's whole-document verbs, and their undo / redo) re-parses the document and merges
+the insert's separators, so the index went stale and the step was refused forever, silently, with the Edit menu still
+offering it. User-only repro: Duplicate, Duplicate Node, Cmd-Z twice. Now:
+- the single-insert inverse (`Job::ApplyCstRemoveItemsAt` with the chunk's bytes) finds the chunk by its exact
+  bytes when the recorded index is stale (the byte-identical twin nearest the index), as the batch inverse
+  (`UndoInsert_`) does, and removes it with the newline its insert put on either side; no chunk with those bytes
+  still refuses, so an edited chunk is never removed;
+- the single remove's inverse restores at the document's end when the recorded position no longer derives (nothing
+  can name a removed chunk; a re-parse only moves the index later, so this guards other shifts);
+- the other single-step paths have no index: a remove's redo and a param edit resolve by name, an insert's redo
+  places by kind, a whole-document swap carries its texts;
+- every refused step leaves a notice (`SceneEditor::Undo` / `Redo`): which step, and the reason the refusal logged;
+- the user's own actions carry their own labels ("Duplicate mat_diffuse", "Delete lgt_unused", "Edit <entity>
+  <param>", "Connect ...", "Add ..."): they commit through the agent primitives and read "Agent Insert Chunk" /
+  "Agent Edit" before. The in-app agent's steps keep the generic labels; a harness's stay attributed.
+Section 14 now requires its whole history to undo.
 
 **`tools/list`** (gate 68,000): GuiFull/Commit 59 tools, 66,627 bytes (+4, +2,088); Headless/Commit 58, 66,484;
 Headless/Read 58, 67,441; Headless/Propose 41, 46,961 (gate 62,000); GuiReview/Propose unchanged, 22, 29,141.
@@ -197,6 +215,25 @@ clean). Several mutations went in one build where their assertions are disjoint.
 | The head read before the scene lock in `ReadHarnessAppState` | `AgentLiveReadTest` "1 GuiFull: app_state{} reads live scene state without the commit lock: GetCstHeadVersion" |
 | GuiReview routes `app_state` / `read_log` | `AgentMcpAdapterTest` "S3 GuiReview/Propose advertises the expected tool count", "... tools/list is within its byte budget" |
 
+Fix round (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The single-insert inverse refuses a stale index again | `EntityTemplatesTest` "T2b MONEY: the second Cmd-Z takes the Duplicate back, byte for byte" and the redo / undo-again checks; `AgentHarnessEndpointTest` "Q3 MONEY: the whole history undoes", "undo with nothing left" |
+| No notice for a refused step | `SceneEditTransactionTest` "[p1dep] ... and leaves a notice naming the step" |
+| No end-of-document fallback for a remove's inverse | `EntityTemplatesTest` "T2d MONEY: the material comes back, after the painter it names" |
+| User actions not labelled | `EntityTemplatesTest` "T2b the user's Duplicate is labelled as theirs", "T2c the user's Delete is labelled as theirs" |
+| `editorText` left out of `unsavedReasons` | "Q1 MONEY: unapplied scene-editor text makes the scene unsaved, and says which" |
+| `read_log` honours a `since` from before the clear | "Q1 MONEY: read_log{since:0} after a clear returns only what the drawer shows" (it returned the pre-clear lines) |
+| `limit` above 200 clamped again | "Q1 read_log{limit:201} is -32602, as the schema's 1-200 says" |
+| `renderMode` read from pane 0 | "Q1 viewport.renderMode is the primary pane's mode, not pane 0's" |
+| The closing checks removed (app_state, the early refusal and the fallback reason) | "Q1 app_state of a closing scene" (it said "a render owns the scene"), "Q3 undo of a closing scene: scene_closing, not retriable" |
+| No output-path check around the step | "Q3 MONEY: an undo that would bring back an output path outside the root" (the undo landed), and the two checks after it |
+| `AgentLiveCommitTest` 30 was rewritten, not mutated: the old test pinned the refusal this round removes | its new assertions are the relocation's (only matZ goes) and the refusal's when matZ is gone |
+
+The window side of the editor flag (`RenderViewModel` pushing `isEditorDirty` on change) builds warning-free in Xcode
+and was not watched in a running app; its library half is the tested `SetHostEditorTextDirty`.
+
 Not tested: the `live_call` refusal (a user's Live, Reset, Record or Stop live in progress), which needs a solver
 whose setup can be held; it is the check doc 93 P5's verbs make (`mUserLiveCalls`), read under the same lock.
 
@@ -205,9 +242,12 @@ the log-clear calls warning-free, but that the board reflects the top bar during
 scene load's clear reaches the ring, and that the Edit menu relabels after a harness's step (its next poll) were not
 watched in a running app. The library half of each is tested with the test thread acting as the window.
 
-**Suites (final tree, this worktree).** `AgentHarnessEndpointTest` 679 (section 14: 92), `AgentMcpAdapterTest` 7,451,
-`AgentLiveReadTest` 385, `AgentLiveCommitTest` 888, `AgentSkillsTest` 628, `AgentCliStdioSuiteTest` (2 sub-suites),
-`SceneEditTransactionTest` 274, `AbiAndCodeInvariantsTest` 428, `BuildParityTest` 36, `AgentChunkCrudTest` 4,550,
-`AgentStagedBuildTest` 744, `AgentRevertRevisionTest` 187, `AgentViewportReadTest` 463, `AgentCompletionHandoffTest` 649,
-`GeometryPanelJumpTest` 262, `ViewportPaneSchedulerTest` 909, all passing; `tools/harness_stress.py` 71 checks. No
+**Suites (final tree, after the review round).** `AgentHarnessEndpointTest` 694 (section 14: 107),
+`AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 385, `AgentLiveCommitTest` 897, `AgentSkillsTest` 628,
+`AgentCliStdioSuiteTest` (2 sub-suites), `SceneEditTransactionTest` 275, `EntityTemplatesTest` 531, `AbiAndCodeInvariantsTest`
+428, `BuildParityTest` 36, `AgentChunkCrudTest` 4,550, `AgentStagedBuildTest` 744, `AgentRevertRevisionTest` 187,
+`AgentViewportReadTest` 463, `AgentCompletionHandoffTest` 649, `GeometryPanelJumpTest` 262, `ViewportPaneSchedulerTest` 909,
+`DeleteDuplicateGraphNodeTest` 181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4 sub-suites),
+`ViewportConfigAndPoseSuiteTest` (3), J4 20, J7 14, J11 34, all passing; `tools/harness_stress.py` 71 checks. No
 warnings in `make all`, in any `build-test/<Name>` log, or in RISE sources under the Xcode `RISE-GUI` Development build.
+`tools/list` is unchanged by the review round (no schema or description changed): GuiFull 59 tools, 66,627 bytes.

@@ -19,6 +19,8 @@ Returns `{ok:true, undone, undo, redo, headVersion}`: `undone` is the label of t
 - `render_owns_scene`: a production or agent render holds the scene (retriable).
 - `transaction_open`, `live_call`: the window is in the middle of something (retriable).
 - `refused`: the window refused the step itself, as it would the user's (for example a batch edit whose inverse would not derive); `message` is the text the user would see.
+- `output_path`: the step would bring back an output location (a simulation `cache`, a render `pattern`, a radiometric prefix) outside the project root that this session may not write; the user's own Cmd-Z can still take it.
+- `scene_closing`: the window is closing the scene.
 - `revoked`: access was revoked or changed.
 
 ## Parameters

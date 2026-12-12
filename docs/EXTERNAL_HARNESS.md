@@ -406,13 +406,15 @@ playback: `none`, `user`, `you` or another `harness`), the viewport (mode, x-ray
 cameras, named views), the window's own render as its top bar shows it, recent files (inside the project
 root by relative path, elsewhere by name only) and the notices on screen. `unavailable` names what was not
 read and why (a render owns the scene; the window has not published yet). Headless it answers the scene
-part and `window:{available:false}`. `read_log{since?, limit?}` returns the log drawer's lines (events,
+part and `window:{available:false}`. `unsavedReasons` says what is unsaved: `edits` to the scene, or `editorText`
+(text typed in the scene editor and not applied), as the window's own close prompt asks. `read_log{since?, limit?}` returns the log drawer's lines (events,
 warnings, errors) oldest first, with a `next` cursor to tail it.
 
 Under Full control, `undo{}` and `redo{}` are the user's Cmd-Z and Shift-Cmd-Z on the SHARED history: a
 harness may take back the user's step as well as its own, every step keeps its label, each call is in the
 Harness activity list, and Shift-Cmd-Z brings back what a harness undid. They refuse, changing nothing,
-while the user drags or scrubs, anything plays, a render owns the scene, or there is nothing to step; see
+while the user drags or scrubs, anything plays, a render owns the scene, there is nothing to step, or the step
+would bring back an output location outside the project root; see
 `read_skill{name:"tool:undo"}`. Revoke re-applies nothing: a step a harness undid waits on the redo stack.
 
 ### Measuring a harness
