@@ -22,6 +22,7 @@
 //
 // No fire step runs; the r246 probe's device preflight queries Metal.
 #include "../src/Library/Simulation/Fire/FireRun.h"
+#include "../src/Library/Simulation/Fire/FireRunCheckpoint.h"
 #include "../src/Library/Simulation/Fire/FireCPUBackend.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSimulationRecords.h"
@@ -420,8 +421,17 @@ int main(int argc, char** argv)
 		o.fuelId = "hydrogen";
 		Check(Compare("unknown fuel", o, {}, tally) == 93, "an unknown fuel refuses the case (93)");
 		o = Options(methane, 8.0);
+		static unsigned driverFailures = 0;
+		SetFireRunCheckHandler([](bool ok, const char* what) {
+			if (!ok) {
+				Check(std::string(what).find("canonical r57 methane case") != std::string::npos,
+					"invalid case raises the expected check", what);
+				++driverFailures;
+			}
+		});
 		Check(Compare("floor emissivity 2", o, {{"RISE_FIRE_FLOOR_EMISSIVITY", "2"}}, tally) == 93,
 			"an invalid floor emissivity refuses the case (93)");
+		Check(driverFailures == 1, "driver reports failed case derivation to its check handler");
 		Check(Compare("pilot duration 0.5", o, {{"RISE_FIRE_PILOT_DURATION", "0.5"}}, tally) == 93,
 			"an invalid pilot duration refuses the case (93)");
 		Check(Compare("enclosure skirt 2", o, {{"RISE_FIRE_ENCLOSURE_SKIRT_M", "2"}}, tally) == 93,
@@ -435,6 +445,8 @@ int main(int argc, char** argv)
 		o.r244LateralDouble = true;
 		o.poolDiameterM = 0.37;
 		Check(Compare("r244 with another pool", o, {}, tally) == 93, "the r244 study refuses another pool (93)");
+		SetFireRunCheckHandler(nullptr);
+		Check(driverFailures == 4, "all four case derivation failures reach the check handler");
 	}
 
 	// The historical r244 and r244+r245 domain studies (tier 6).

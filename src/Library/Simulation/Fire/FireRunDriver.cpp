@@ -1916,12 +1916,12 @@ namespace RISE
 		const bool caseBuilt=BuildProductionCase(runConfig,fuel,poolDiameterM,heatReleaseRateKW,
 			caseDurationS,resolutionTier,caseFramesPerS,persistence.r244LateralDouble,
 			persistence.r246TopDouble,persistence.portedProductionTransport,authored,caseRecord,error);
+		Check(caseBuilt,"capstone solver consumes the canonical r57 methane case");
 		if(!caseBuilt) {
 			// Expected option refusals travel through the structured error channel.
 			values.structuredError="case_derivation_failure:"+error;
 			return values;
 		}
-		Check(true,"capstone solver consumes the canonical r57 methane case");
 		// Refused diagnostic attempts still publish evidence under the case that
 		// supplied their inputs; successful state publication remains separate.
 		values.caseRecordId=caseRecord.caseRecordId;
