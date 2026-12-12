@@ -1095,6 +1095,61 @@ final class RenderViewModel: ObservableObject {
                 self.chat.appWillTerminate()
             }
         }
+
+        // Doc 94 Q2: a Full-control harness's open_scene / new_scene /
+        // close_scene arrive here (main queue) and are answered at once.
+        RISEHarnessEndpointBridge.shared.setSceneRequestHandler { [weak self] requestId in
+            MainActor.assumeIsolated {
+                self?.handleHarnessSceneRequest(requestId)
+            }
+        }
+    }
+
+    // MARK: - Doc 94 Q2: the harness opens, creates and closes the scene
+
+    /// Why the window refuses a harness's scene change right now ("" =
+    /// it does not; the library adds its own checks: unsaved live edits, a
+    /// render owning the scene, the user's playback, scrub, gesture or
+    /// live run, another harness's live run).  Never a prompt: the user's
+    /// unsaved work is never discarded for a harness, and no dialog is
+    /// shown on its behalf.  Returns (reason, retriable).
+    private func harnessSceneRefusal() -> (String, Bool) {
+        if isEditorDirty {
+            return ("the scene editor has unsaved text changes; ask the user to save or discard them", false)
+        }
+        if NSApp.modalWindow != nil || NSApp.windows.contains(where: { $0.attachedSheet != nil }) {
+            return ("the user is answering a dialog in the RISE window", true)
+        }
+        switch renderState {
+        case .rendering, .cancelling:
+            return ("a production render is running in the window", true)
+        case .loading:
+            return ("the window is loading a scene", true)
+        default:
+            break
+        }
+        if isPreviewPlaying { return ("the user is playing the timeline", true) }
+        if chat.isBusy { return ("RISE's own agent is working in the window", true) }
+        if viewportBridge == nil { return ("no scene is open in the window", false) }
+        return ("", false)
+    }
+
+    private func handleHarnessSceneRequest(_ requestId: UInt64) {
+        let (refusal, retriable) = harnessSceneRefusal()
+        var kind = RISEHarnessSceneRequestKind.open
+        var path: NSString? = nil
+        guard RISEHarnessEndpointBridge.shared.decideSceneRequest(
+            requestId, refusal: refusal, retriable: retriable, kind: &kind, path: &path) else { return }
+        switch kind {
+        case .close:
+            chat.refreshHarnessActivity()   // the close entry is in the scene being cleared
+            performClearScene()
+        default:
+            guard let p = path as String?, !p.isEmpty else { return }
+            // As the user's Clear & Load, minus the prompts (the library refused
+            // unsaved work and a render above, so neither branch is needed).
+            continueClearAndLoad(at: p)
+        }
     }
 
     deinit {
@@ -1500,6 +1555,8 @@ final class RenderViewModel: ObservableObject {
                     }
                 } else {
                     self.renderState = .error("Failed to load scene")
+                    // Doc 94 Q2: if a harness asked for this load, it is told (no-op otherwise).
+                    RISEHarnessEndpointBridge.shared.sceneLoadFailed()
                     // A failed STARTER load must not leave its create-prompt
                     // staged (sceneOpened never fired to consume it) — the
                     // next successful open would auto-send it into an
@@ -3270,7 +3327,12 @@ final class RenderViewModel: ObservableObject {
         // case — see promptToSaveUnsavedWork).  A cancelled prompt/panel
         // or a refused save aborts the close.
         guard promptToSaveUnsavedWork(before: "closing") else { return }
+        performClearScene()
+    }
 
+    /// Clear Scene after its unsaved-work gate (the user's prompt above, or
+    /// doc 94 Q2's refusal of a harness's close_scene).
+    private func performClearScene() {
         // Viewport bridge borrows the underlying job — tear it down
         // BEFORE bridge.clearAll() so the controller's render thread
         // is joined before the scene is destroyed.

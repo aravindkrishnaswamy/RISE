@@ -73,6 +73,33 @@ typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
 /// App termination: stop and remove the discovery record.
 - (void)shutdown;
 
+/// Doc 94 Q2: what a Full-control harness asked of the window's scene.
+typedef NS_ENUM(NSInteger, RISEHarnessSceneRequestKind) {
+    RISEHarnessSceneRequestOpen  = 0,   ///< open an existing file
+    RISEHarnessSceneRequestNew   = 1,   ///< the file was just created: open it
+    RISEHarnessSceneRequestClose = 2,   ///< Clear Scene
+};
+
+/// Doc 94 Q2: the window's handler for a harness's open_scene / new_scene /
+/// close_scene.  Called on the MAIN queue with a request id; it must answer
+/// promptly with -decideSceneRequest:... (the harness waits at most 5 s).
+- (void)setSceneRequestHandler:(void (^ _Nullable)(uint64_t requestId))handler
+    NS_SWIFT_NAME(setSceneRequestHandler(_:));
+
+/// Doc 94 Q2: decide request `requestId`.  `refusal` non-empty: the window
+/// refuses (said to the harness; `retriable` when it passes).  YES when the
+/// request was accepted: carry it out now (`kind`, absolute `path`), exactly as
+/// the user's own Open / Clear Scene, without any prompt.  NO: do nothing.
+- (BOOL)decideSceneRequest:(uint64_t)requestId
+                   refusal:(NSString *)refusal
+                 retriable:(BOOL)retriable
+                      kind:(RISEHarnessSceneRequestKind *)kind
+                      path:(NSString * _Nullable * _Nonnull)path
+    NS_SWIFT_NAME(decideSceneRequest(_:refusal:retriable:kind:path:));
+
+/// Doc 94 Q2: an accepted open failed to load (the harness is told).
+- (void)sceneLoadFailed;
+
 @end
 
 NS_ASSUME_NONNULL_END
