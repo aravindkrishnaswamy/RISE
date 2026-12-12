@@ -4577,12 +4577,13 @@ bool Job::AddBlackBodyPainter(
 bool Job::AddBlackBodyPainterV2(const char* name, const BlackBodyPainterV2Options& o)
 {
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
-	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
 	const auto fail = [](const char* message) {
 		SetFinalizeDiagIfEmpty(message);
 		GlobalLog()->PrintEasyError(message);
 		return false;
 	};
+	if( PreparedMutationLocked() ) return fail("mutation_frozen");
+	if( o.version != 1 ) return fail("blackbody_painter V2: unsupported options version");
 	if( !name || !name[0] || !RISE::IsFiniteDouble(o.temperature) || o.temperature < 0 ||
 		!RISE::IsFiniteDouble(o.lambdaBegin) || o.lambdaBegin <= 0 ||
 		!RISE::IsFiniteDouble(o.lambdaEnd) || o.lambdaEnd <= o.lambdaBegin || !o.numFreq ||
@@ -4603,6 +4604,7 @@ bool Job::AddBlackBodyPainterV2(const char* name, const BlackBodyPainterV2Option
 	GlobalLog()->PrintNew(painter,__FILE__,__LINE__,"blackbody painter V2");
 	const bool added = RegisterPainterDual(pPntManager,pFunc2DManager,painter,name);
 	safe_release(painter);
+	if( !added ) SetFinalizeDiagIfEmpty("blackbody_painter V2: could not register painter");
 	return added;
 }
 
@@ -12277,13 +12279,26 @@ bool Job::AddSimulatedPointsGeometryImpl(
 	return added;
 }
 
-bool Job::AddSimulatedPointsGeometryV2(const char* name,const char* cache,const SimulatedPointsGeometryV2Options& o)
+bool Job::AddSimulatedPointsGeometryV2(
+	const char* name, const char* cache, const SimulatedPointsGeometryV2Options& o )
 {
- return AddSimulatedPointsGeometryImpl(name,cache,nullptr,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute,&o);
+	if( o.version != 1 ) {
+		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
+		return false;
+	}
+	return AddSimulatedPointsGeometryImpl( name, cache, nullptr, o.output, o.timeOffset, o.timeScale,
+		o.endPolicy, o.missingFrame, o.fidelity, o.motionBlur, o.radius, o.radiusScale, o.colorAttribute, &o );
 }
-bool Job::AddSimulatedPointsGeometryFromSimulationV2(const char* name,const char* source,const SimulatedPointsGeometryV2Options& o)
+
+bool Job::AddSimulatedPointsGeometryFromSimulationV2(
+	const char* name, const char* source, const SimulatedPointsGeometryV2Options& o )
 {
- return AddSimulatedPointsGeometryImpl(name,nullptr,source,o.output,o.timeOffset,o.timeScale,o.endPolicy,o.missingFrame,o.fidelity,o.motionBlur,o.radius,o.radiusScale,o.colorAttribute,&o);
+	if( o.version != 1 ) {
+		SetFinalizeDiagIfEmpty("simulated_points_geometry V2: unsupported options version");
+		return false;
+	}
+	return AddSimulatedPointsGeometryImpl( name, nullptr, source, o.output, o.timeOffset, o.timeScale,
+		o.endPolicy, o.missingFrame, o.fidelity, o.motionBlur, o.radius, o.radiusScale, o.colorAttribute, &o );
 }
 
 bool Job::AddSimulatedGridScalarPainter(const char* name,const char* cache,const SimulatedGridScalarPainterOptions& options)

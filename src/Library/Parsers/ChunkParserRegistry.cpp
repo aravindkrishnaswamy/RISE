@@ -3378,7 +3378,7 @@ namespace RISE
 						options.temperaturePainter = source.c_str();
 						options.lambdaBegin = lambda_begin; options.lambdaEnd = lambda_end;
 						options.numFreq = num_freq; options.scale = scale;
-						options.normalize = bag.GetBool("normalize", false);
+						options.normalize = normalize;
 						options.units = units.c_str(); options.cutoffKelvin = bag.GetDouble("cutoff_kelvin", 0);
 						return pJob.AddBlackBodyPainterV2(name.c_str(), options);
 					}

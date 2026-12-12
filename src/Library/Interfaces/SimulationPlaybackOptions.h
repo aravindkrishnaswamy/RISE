@@ -17,6 +17,7 @@ namespace RISE
 	};
 	struct SimulatedPointsGeometryV2Options
 	{
+		std::uint32_t version = 1;
 		const char* output = "";
 		double timeOffset = 0, timeScale = 1;
 		const char* endPolicy = "cache";
