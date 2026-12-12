@@ -1810,8 +1810,25 @@ int main()
 		Check( JsonSerialize( o ) == "{\"ok\":false,\"status\":\"opened\"}",
 		       "P1-2 a second set replaces in place (" + JsonSerialize( o ) + ")" );
 		JsonValue parsed; std::string e;
-		Check( JsonParse( "{\"a\":1,\"b\":2,\"a\":3}", parsed, e ) && JsonSerialize( parsed ) == "{\"a\":3,\"b\":2}",
-		       "P1-2 a parsed duplicate key is held once, last value, first position (" + JsonSerialize( parsed ) + ")" );
+		// A PARSED repeated key is kept as written, so a validator that must refuse it (HyLIoSResolvedExperiment)
+		// still sees it; lookups and `set` act on the last occurrence.
+		Check( JsonParse( "{\"a\":1,\"b\":2,\"a\":3}", parsed, e ) && parsed.members().size() == 3 &&
+		       parsed.get( "a" ).asNumber() == 3.0,
+		       "P1-2 a parsed repeated key is kept as written, and lookups take the last (" + JsonSerialize( parsed ) + ")" );
+		parsed.set( "a", JsonValue::MakeNumber( 4 ) );
+		Check( parsed.get( "a" ).asNumber() == 4.0 && JsonSerialize( parsed ) == "{\"a\":1,\"b\":2,\"a\":4}",
+		       "P1-2 set on a parsed repeated key replaces the occurrence lookups return (" + JsonSerialize( parsed ) + ")" );
+		JsonValue bigParsed;
+		std::string bigText = "{";
+		for( int i = 0; i < 40; ++i ) bigText += "\"k" + std::to_string( i ) + "\":" + std::to_string( i ) + ",";
+		bigText += "\"k3\":333}";
+		Check( JsonParse( bigText, bigParsed, e ) && bigParsed.members().size() == 41 && bigParsed.get( "k3" ).asNumber() == 333.0 &&
+		       bigParsed.get( "k39" ).asNumber() == 39.0,
+		       "P1-2 a large parsed object with a repeated key: kept as written, last wins" );
+		bigParsed.set( "k3", JsonValue::MakeNumber( 7 ) );
+		bigParsed.set( "fresh", JsonValue::MakeBool( true ) );
+		Check( bigParsed.get( "k3" ).asNumber() == 7.0 && bigParsed.members().size() == 42 && bigParsed.get( "fresh" ).asBool( false ),
+		       "P1-2 ... and set on it replaces the last occurrence and appends a new key once" );
 		// Large objects (indexed): replace, copy-on-write, and no quadratic build.
 		JsonValue big = JsonValue::MakeObject();
 		const int n = 200000;

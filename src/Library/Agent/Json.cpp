@@ -165,7 +165,10 @@ namespace RISE
 						SkipWs();
 						JsonValue val;
 						if( !ParseValue( val ) ) return false;
-						out.set( key, val );
+						// Parsing keeps a repeated key as written (lookups take the last), so a validator that
+						// must refuse one -- HyLIoSResolvedExperiment's ValidateTree -- still sees it.  Only `set`
+						// replaces; what RISE builds never carries a key twice.
+						out.AppendParsedMember( key, val );
 						SkipWs();
 						if( mPos >= mS.size() )
 							return Fail( "unterminated object" );
@@ -420,11 +423,18 @@ namespace RISE
 			mIndex = idx;
 		}
 
+		void JsonValue::AppendParsedMember( const std::string& key, const JsonValue& v )
+		{
+			mObject.emplace_back( key, v );
+			mIndex.reset();   // a repeated key would break the index's one-position-per-key map; rebuilt on demand
+		}
+
 		void JsonValue::set( const std::string& key, const JsonValue& v )
 		{
-			if( mObject.size() < kIndexedKeys ) {
-				for( std::pair<std::string, JsonValue>& m : mObject )
-					if( m.first == key ) { m.second = v; return; }
+			if( mObject.size() < kIndexedKeys || ( mIndex && mIndex->size() != mObject.size() ) ) {
+				// Small, or holding a parsed repeated key: the LAST occurrence is the one `find` returns.
+				for( std::size_t i = mObject.size(); i > 0; --i )
+					if( mObject[i-1].first == key ) { mObject[i-1].second = v; return; }
 				mObject.emplace_back( key, v );
 				if( mObject.size() == kIndexedKeys ) BuildIndex_();
 				return;

@@ -30,9 +30,10 @@
 //    Deliberately minimal corners (safe for the slice-0c message set):
 //      * duplicate object keys: `set` REPLACES an existing key in place
 //        (doc 94 Q2 review P1-2: an appending `set` let a rewritten result
-//        carry `"status"` twice on the wire).  So a parsed object with a
-//        repeated key keeps the key once, at its first position, with the
-//        last value; serialization never emits a key twice.
+//        carry `"status"` twice on the wire), so what RISE builds never
+//        holds a key twice.  A PARSED object keeps a repeated key as written
+//        (lookups take the last), so a validator that must refuse one
+//        (HyLIoSResolvedExperiment) still sees it.
 //      * a bare top-level scalar parses fine, but the RPC set is always a
 //        top-level object.
 //
@@ -100,6 +101,9 @@ namespace RISE
 			//! `get` returns a static Null.  `has` is a presence test.
 			void set( const std::string& key, const JsonValue& v );
 			static constexpr std::size_t kIndexedKeys = 32;
+			//! JsonParse only: append a member as written, a repeated key included (validators that must refuse
+			//! one see it in members(); `find`, `get` and `set` act on its last occurrence).
+			void AppendParsedMember( const std::string& key, const JsonValue& v );
 			const JsonValue* find( const std::string& key ) const;
 			const JsonValue& get( const std::string& key ) const;
 			bool has( const std::string& key ) const { return find( key ) != nullptr; }
