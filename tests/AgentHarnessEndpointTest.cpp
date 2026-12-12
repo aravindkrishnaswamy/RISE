@@ -177,11 +177,13 @@ struct LiveScene
 	Job*            job = nullptr;
 	TestController* controller = nullptr;
 
-	bool Open( const std::string& p )
+	bool Open( const std::string& p, bool asTheApp = false )
 	{
 		path = p;
 		job = new Job();
-		if( !job->LoadAsciiSceneViaCst( p.c_str() ) ) return false;
+		// Doc 94 Q2 follow-up P2: the app loads through LoadAsciiSceneAuto (RISEBridge.loadAsciiScene); the
+		// stand-in window (Q2Host) does the same, so the load identity it checks is the app route's.
+		if( !( asTheApp ? job->LoadAsciiSceneAuto( p.c_str() ) : job->LoadAsciiSceneViaCst( p.c_str() ) ) ) return false;
 		controller = new TestController( *job );
 		controller->Start();
 		return true;
@@ -3346,7 +3348,7 @@ struct Q2Host
 			if( info.kind != AgentHarnessEndpoint::SceneRequestKind::Close ) {
 				if( loadDelayMs.load() > 0 ) std::this_thread::sleep_for( std::chrono::milliseconds( loadDelayMs.load() ) );
 				LiveScene* next = new LiveScene();
-				if( next->Open( info.path ) ) { scene = next; ep.AttachScene( scene->Snapshot() ); }
+				if( next->Open( info.path, /*asTheApp=*/true ) ) { scene = next; ep.AttachScene( scene->Snapshot() ); }
 				else { next->Close(); delete next; ep.SceneLoadFailed(); }
 			}
 			++done;
@@ -3963,6 +3965,56 @@ static void TestQ2WindowScene( const std::string& root )
 	std::error_code ec;
 	std::filesystem::remove_all( outside, ec );
 	std::filesystem::remove_all( root, ec );
+}
+
+//! Doc 94 Q2 follow-ups: Job reads a scene once, through one descriptor, on the app's route (LoadAsciiSceneAuto).
+static std::string g_appendOnRead;
+static void AppendWhileRead( const char* path )
+{
+	std::ofstream f( path, std::ios::binary | std::ios::app );
+	f << g_appendOnRead;
+}
+
+static void TestQ2SceneReadOnce( const std::string& dir )
+{
+	std::printf( "=== 14d. doc 94 Q2: one read of a scene file ===\n" );
+	const std::string good = WriteFile( dir + "/good.RISEscene", SceneText( "q2r_marker" ) );
+	{
+		Job* j = new Job();
+		Check( j->LoadAsciiSceneAuto( good.c_str() ), "Q2r a regular scene loads through LoadAsciiSceneAuto" );
+		struct stat st;
+		Check( ::stat( good.c_str(), &st ) == 0 && j->GetCstLoadFileIdentity().captured &&
+		       (std::uint64_t)j->GetCstLoadFileIdentity().fileId == (std::uint64_t)st.st_ino &&
+		       j->GetCstLoadFileIdentity().sizeBytes == (long long)st.st_size,
+		       "Q2r the load identity is the file read (inode and size)" );
+		j->release();
+	}
+	{
+		const std::string fifo = dir + "/fifo.RISEscene";
+		( void )mkfifo( fifo.c_str(), 0600 );
+		Job* j = new Job();
+		const auto t0 = std::chrono::steady_clock::now();
+		const bool loaded = j->LoadAsciiSceneAuto( fifo.c_str() );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		Check( !loaded && ms < 2000, "Q2r a FIFO is refused at once, never waited on (" + std::to_string( (int)ms ) + " ms)" );
+		j->release();
+	}
+	{
+		Job* j = new Job();
+		Check( !j->LoadAsciiSceneAuto( ( dir + "/sub_dir_not_a_file" ).c_str() ), "Q2r a missing file is refused" );
+		j->release();
+	}
+	{
+		// Written while it is read: refused, so the save guard's baseline is always the bytes read.
+		const std::string grow = WriteFile( dir + "/grow.RISEscene", SceneText( "q2r_grow" ) );
+		g_appendOnRead = "\n# appended while the scene was read\n";
+		Job::ForTest_SetAfterSceneReadHook( &AppendWhileRead );
+		Job* j = new Job();
+		const bool loaded = j->LoadAsciiSceneAuto( grow.c_str() );
+		Job::ForTest_SetAfterSceneReadHook( nullptr );
+		Check( !loaded, "Q2r a file that changed while it was read is refused" );
+		j->release();
+	}
 }
 
 //! Doc 94 Q2 follow-up: a window that has shown no scene in this app run has no root, so an empty-window
@@ -4582,6 +4634,7 @@ int main( int argc, char** argv )
 		TestQ2WindowScene( MakeDir( "q2_root" ) );
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
 		TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
+		TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
 		std::printf( "\nAgentHarnessEndpointTest --q2: %d passed, %d failed\n", g_pass, g_fail );
@@ -4638,6 +4691,7 @@ int main( int argc, char** argv )
 	TestQ2WindowScene( MakeDir( "q2_root" ) );
 	TestQ2Proxy( MakeDir( "q2p_root" ) );
 	TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
+	TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 	liveSection();
 	qSection();
 

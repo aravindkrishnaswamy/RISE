@@ -1162,6 +1162,10 @@ final class RenderViewModel: ObservableObject {
         return ("", false)
     }
 
+    /// Doc 94 Q2 follow-up P2: the file a harness asked the window to load, until
+    /// that load ends -- a failed one is never read again by path for the editor.
+    private var harnessLoadPath: String? = nil
+
     private func handleHarnessSceneRequest(_ requestId: UInt64) {
         let (refusal, retriable) = harnessSceneRefusal()
         var kind = RISEHarnessSceneRequestKind.open
@@ -1174,6 +1178,7 @@ final class RenderViewModel: ObservableObject {
             performClearScene()
         default:
             guard let p = path as String?, !p.isEmpty else { return }
+            harnessLoadPath = p
             // As the user's Open: Clear & Load when a scene is open, minus the
             // prompts (the library refused unsaved work and a render above, so
             // neither branch is needed); a plain load into an empty window.
@@ -3396,6 +3401,28 @@ final class RenderViewModel: ObservableObject {
     /// pattern; adversarial-review round 2 P3).
     func refreshEditorContents() {
         guard let path = loadedFilePath else { return }
+        // Doc 94 Q2 follow-up P2: the editor shows the bytes the scene was LOADED
+        // from (the retained document, which a save also writes), never a second
+        // read of the path -- a folder swapped in for that read would put outside
+        // bytes into the editor, one Save & Reload away from the scene file.
+        if let vb = viewportBridge {
+            guard isSceneEditableForAgents else { return }   // serializedSceneText's render caveat
+            harnessLoadPath = nil
+            let content = vb.serializedSceneText()
+            editorText = content
+            editorOriginalText = content
+            return
+        }
+        // No scene is loaded (the load failed).  A load a harness asked for is
+        // never read again by path: the editor stays empty and the error shows.
+        if harnessLoadPath == path {
+            harnessLoadPath = nil
+            editorText = ""
+            editorOriginalText = ""
+            return
+        }
+        // The user's own failed open: show the file so they can fix it (P1-6),
+        // as before -- the path is the one they chose.
         do {
             let content = try String(contentsOfFile: path, encoding: .utf8)
             editorText = content

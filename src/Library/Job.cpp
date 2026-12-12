@@ -17668,12 +17668,12 @@ bool Job::ClearAll(
 // Job (where Cst is already included + the Document is retained) is cleaner than duplicating it per front-end.
 namespace
 {
-	void (*sAfterSceneReadHook)( const char* ) = nullptr;
+	std::atomic<void (*)( const char* )> sAfterSceneReadHook( nullptr );
 }
 
 void Job::ForTest_SetAfterSceneReadHook( void (*hook)( const char* path ) )
 {
-	sAfterSceneReadHook = hook;
+	sAfterSceneReadHook.store( hook );
 }
 
 namespace
@@ -17683,32 +17683,59 @@ namespace
 	//! socket or directory is refused), the bytes through it, and its identity from that same descriptor after
 	//! the read.  So the load identity names the bytes the scene was derived from, whatever the path names
 	//! before or after.  Windows (unmaintained): by path, as before.
+	//!   The identity is taken BEFORE the read and checked again after it: a file written while it was read
+	//! (another size or modification time) is refused, so the save guard's baseline describes exactly the bytes
+	//! read.  A pipe (`rise <(...)`, /dev/stdin) is refused like any non-regular file, for every load, the CLI's
+	//! included: the reader cannot tell a harness's load from another, and a pipe has no identity to check.
 	bool ReadSceneFileOnce_( const char* filename, std::string& text, RISE::FileIdentity& ident, std::string& error )
 	{
 		text.clear();
 		ident = RISE::FileIdentity();
 #if !defined(_WIN32)
-		const int fd = ::open( filename, O_RDONLY | O_NONBLOCK | O_CLOEXEC );
-		if( fd < 0 ) { error = std::string( "cannot open scene file '" ) + filename + "'"; return false; }
+		int fd = ::open( filename, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC );
+		if( fd < 0 && ( errno == EWOULDBLOCK || errno == EAGAIN ) ) {
+			// Linux: O_NONBLOCK refuses an open that a lease holder would make wait.  A FIFO never answers this
+			// (its non-blocking open succeeds and is refused below), so waiting for the lease is safe.
+			fd = ::open( filename, O_RDONLY | O_NOCTTY | O_CLOEXEC );
+		}
+		if( fd < 0 ) {
+			const int e = errno;
+			error = std::string( "cannot open scene file '" ) + filename + "': " + std::strerror( e );
+			return false;
+		}
 		struct ::stat st = {};
 		if( ::fstat( fd, &st ) != 0 || !S_ISREG( st.st_mode ) ) {
 			::close( fd );
-			error = std::string( "'" ) + filename + "' is not a regular file (a FIFO, device, socket or directory is never read as a scene)";
+			error = std::string( "'" ) + filename + "' is not a regular file (a FIFO, pipe, device, socket or directory is "
+			        "never read as a scene)";
 			return false;
 		}
+		const RISE::FileIdentity before = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
 		const int flags = ::fcntl( fd, F_GETFL );
 		if( flags >= 0 ) ( void )::fcntl( fd, F_SETFL, flags & ~O_NONBLOCK );
 		char buf[65536];
 		for( ;; ) {
 			const ssize_t n = ::read( fd, buf, sizeof( buf ) );
 			if( n < 0 && errno == EINTR ) continue;
-			if( n < 0 ) { ::close( fd ); error = std::string( "cannot read scene file '" ) + filename + "'"; text.clear(); return false; }
+			if( n < 0 ) {
+				const int e = errno;
+				::close( fd );
+				error = std::string( "cannot read scene file '" ) + filename + "': " + std::strerror( e );
+				text.clear();
+				return false;
+			}
 			if( n == 0 ) break;
 			text.append( buf, static_cast<std::size_t>( n ) );
 		}
-		if( sAfterSceneReadHook ) sAfterSceneReadHook( filename );
-		ident = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
+		if( void (*hook)( const char* ) = sAfterSceneReadHook.load() ) hook( filename );
+		const RISE::FileIdentity after = RISE::CaptureFileIdentityOfDescriptor( fd, filename );
 		::close( fd );
+		if( !RISE::SameFileIdentity( before, after ) || static_cast<long long>( text.size() ) != after.sizeBytes ) {
+			error = std::string( "'" ) + filename + "' changed while it was read; load it again";
+			text.clear();
+			return false;
+		}
+		ident = before;
 		return true;
 #else
 		std::ifstream in( filename, std::ios::binary );
@@ -17716,7 +17743,7 @@ namespace
 		std::stringstream ss;
 		ss << in.rdbuf();
 		text = ss.str();
-		if( sAfterSceneReadHook ) sAfterSceneReadHook( filename );
+		if( void (*hook)( const char* ) = sAfterSceneReadHook.load() ) hook( filename );
 		return true;   // identity: RefreshCstLoadFileIdentity by path (ident not captured)
 #endif
 	}
