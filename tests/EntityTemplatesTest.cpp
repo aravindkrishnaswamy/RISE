@@ -1325,6 +1325,25 @@ namespace
 			pJob->release();
 			std::remove( tmp.c_str() );
 		}
+		// The rasterizer chunk itself changed since, out of band: the step refuses with a notice and overwrites nothing.
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2m3.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied && ctrl.SetEnvironmentScale( 2.5 ),
+				       "T2m (refuse) an environment, then its intensity 2.5" );
+				pJob->ApplyCstEnvironmentEdit( "radiance_scale", "7" );   // out of band: no history
+				const std::string changed = DocText( pJob );
+				const bool undone = ctrl.Undo();
+				const std::string notice = ctrl.ConsumeHistoryNotice();
+				Check( !undone && DocText( pJob ) == changed && notice.find( "no longer holds" ) != std::string::npos,
+				       "T2m MONEY (refuse): the intensity's undo refuses with a notice and changes nothing (" + notice + ")" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
 		// The reviewer's sequence, with the film edit made in the inspector: two steps, undone film first.
 		{
 			const std::string tmp = TempPath( "entitytemplates_t2m2.RISEscene" );
