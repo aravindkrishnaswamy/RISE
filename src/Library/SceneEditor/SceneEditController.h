@@ -3295,6 +3295,19 @@ namespace RISE
 			std::string& error );
 		bool EndHarnessRunLocked_( std::string& error, bool& renderOwnsScene );
 		bool LockLiveBounded_( std::unique_lock<std::mutex>& liveLk );
+		//! Doc 94 Q7 fairness.  A scrub step (the user's drag, or the playback clock) takes mLiveMutex, the
+		//! admission lock and mMutex and lets them go only to take them again at once; the platform's mutexes
+		//! are not fair, so a harness's graph edit waiting on the same locks could lose to every step for as
+		//! long as the drag lasts.  While such an edit waits (a HarnessEditTurn_ is alive), each scrub step
+		//! first lets it go -- holding no lock, for at most kHarnessEditTurnMs, and only until one harness
+		//! edit has finished -- so the two take turns: neither locks the other out, and a step waits for at
+		//! most one edit.
+		struct HarnessEditTurn_;
+		void YieldToWaitingHarnessEdit_();
+		std::mutex                           mHarnessTurnMutex;
+		std::condition_variable              mHarnessTurnCV;
+		std::atomic<int>                     mHarnessEditsWaiting { 0 };	//!< changed under mHarnessTurnMutex
+		std::uint64_t                        mHarnessEditsDone = 0;		//!< (mHarnessTurnMutex)
 		void RetireLive_( std::unique_ptr<Implementation::LiveSimulation> live );
 		std::size_t RetiringRuns_();
 		// M5 (appended): the bake manager's frames generation last refreshed.

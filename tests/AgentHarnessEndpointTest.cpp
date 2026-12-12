@@ -6637,14 +6637,30 @@ static void TestQ7Graph( const std::string& scenePath )
 	// --- review P1: a harness's delete, connect and duplicate against the user's playhead scrub.  The documented
 	// lock order is mLiveMutex before mRenderAdmissionMutex; a delete that measured live runs under admission
 	// deadlocked with a scrub for good.  Bounded: a watchdog fails the run (and exits) rather than hanging.
-	for( const char* args : { "{\"action\":\"delete\",\"target\":\"pnt_late\"}",
-	                          "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}",
-	                          "{\"action\":\"duplicate\",\"target\":\"pnt_blue\"}" } ) {
+	// Fairness, both ways (doc 94 Q7 flake, 2026-12-12): the scrub re-takes the scene locks back to back and
+	// the platform's mutexes are not fair, so until a scrub step let a waiting harness edit go first
+	// (SceneEditController::YieldToWaitingHarnessEdit_), a call could wait out the client's 20 s while the drag
+	// went on.  Each case asks for edits that LAND -- a delete once; a connect (alternating its source, so
+	// every other call changes the slot) and a duplicate five times each -- and stops there: the old
+	// two-second hammer met the mutating-verb rate limit (600 a minute) and refused the later cases outright.
+	struct ScrubCase { const char* a; const char* b; long want; };
+	for( const ScrubCase& k : { ScrubCase{ "{\"action\":\"delete\",\"target\":\"pnt_late\"}", "{\"action\":\"delete\",\"target\":\"pnt_late\"}", 1 },
+	                            ScrubCase{ "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_blue\"}",
+	                                       "{\"action\":\"connect\",\"target\":\"blend_owned\",\"slot\":\"colorb\",\"source\":\"pnt_red\"}", 5 },
+	                            ScrubCase{ "{\"action\":\"duplicate\",\"target\":\"pnt_blue\"}", "{\"action\":\"duplicate\",\"target\":\"pnt_blue\"}", 5 } } ) {
+		const char* const args = k.a;
 		std::atomic<bool> stop( false );
-		std::atomic<long> ops( 0 ), scrubs( 0 ), landed( 0 );
+		std::atomic<long> ops( 0 ), scrubs( 0 );
+		std::atomic<long long> longestStepMs( 0 );
 		std::thread scrubber( [&]() {
 			double t = 0;
-			while( !stop.load() ) { C.OnTimeScrub( t ); t += 0.01; if( t > 1 ) t = 0; ++scrubs; }
+			while( !stop.load() ) {
+				const std::chrono::steady_clock::time_point s0 = std::chrono::steady_clock::now();
+				C.OnTimeScrub( t );
+				const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - s0 ).count();
+				if( ms > longestStepMs.load() ) longestStepMs = ms;
+				t += 0.01; if( t > 1 ) t = 0; ++scrubs;
+			}
 		} );
 		std::thread watchdog( [&]() {
 			long last = -1; int still = 0;
@@ -6662,16 +6678,35 @@ static void TestQ7Graph( const std::string& scenePath )
 				last = now;
 			}
 		} );
+		for( int i = 0; i < 1000 && scrubs.load() == 0; ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 200 ) );
+		const long long aloneStepMs = longestStepMs.exchange( 0 );   // the scrub's own step, no harness calling
+		const long scrubs0 = scrubs.load();
+		long landed = 0;
+		long long longestCallMs = 0;
 		const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-		while( std::chrono::steady_clock::now() - t0 < std::chrono::seconds( 2 ) ) {
-			const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, "graph", args ) );
+		while( landed < k.want && ops.load() < 40 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds( 30 ) ) {
+			const std::chrono::steady_clock::time_point c0 = std::chrono::steady_clock::now();
+			const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, "graph", ops.load() % 2 ? k.b : k.a ) );
+			longestCallMs = std::max<long long>( longestCallMs,
+				std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - c0 ).count() );
 			if( h.body.find( "\\\"ok\\\":true" ) != std::string::npos ) ++landed;   // (the scrub's own "Set Time" steps sit above: no undo here)
 			++ops;
 		}
+		const long scrubsDuring = scrubs.load() - scrubs0;
 		stop = true;
 		scrubber.join(); watchdog.join();
-		Check( landed.load() > 0 && ops.load() > 0 && scrubs.load() > 0, std::string( "Q7 MONEY: graph against a scrub made progress (" ) + std::to_string( ops.load() ) +
-		       " calls, " + std::to_string( landed.load() ) + " landed): " + args );
+		// Taking turns, in the scrub's own unit: a call waits for at most the step in progress (plus its own
+		// edit and the wire), and a step for at most one edit.  Without the turn the longest call here was
+		// 12-33 steps (450-1200 ms against ~37 ms steps, and now and then past the client's 20 s); with it,
+		// under 3.  The 250 ms floors keep a loaded machine's scheduling noise out of it.
+		const long long stepMs = longestStepMs.load();
+		Check( scrubs0 > 0 && landed == k.want && scrubsDuring > 0 &&
+		       longestCallMs <= 4 * std::max( stepMs, aloneStepMs ) + 250 && stepMs <= aloneStepMs + longestCallMs + 250,
+		       std::string( "Q7 MONEY: graph and a scrub take turns (" ) + std::to_string( landed ) + " of " + std::to_string( k.want ) +
+		       " landed in " + std::to_string( ops.load() ) + " calls, longest " + std::to_string( longestCallMs ) + " ms; " +
+		       std::to_string( scrubsDuring ) + " scrub steps meanwhile, longest " + std::to_string( stepMs ) + " ms, " +
+		       std::to_string( aloneStepMs ) + " ms alone): " + args );
 	}
 
 	// --- Review access and headless do not have it.
