@@ -7,6 +7,8 @@
 //////////////////////////////////////////////////////////////////////
 
 #include <cmath>
+#include <type_traits>
+#include <cstddef>
 #include <algorithm>
 #include "../src/Library/Painters/BlackBodyPainter.h"
 #include "../src/Library/Painters/UVTransformPainter.h"
@@ -387,9 +389,47 @@ static void TestEmissionUnitPolicy() {
  wrapped->release();checker->release();perMeter->release();perNM->release();normalized->release();
 }
 
+template<typename T, typename = void>
+struct HasAreaLightMethod : std::false_type {};
+template<typename T>
+struct HasAreaLightMethod<T, std::void_t<decltype(&T::SampleAreaLightPoint)>> : std::true_type {};
+
+template<typename T, typename = void>
+struct VersionGate
+{
+	static bool CheckLayoutAndRefusal( IJob& ) { return false; }
+};
+template<typename T>
+struct VersionGate<T, std::void_t<decltype(T::version)>>
+{
+	static bool CheckLayoutAndRefusal( IJob& job )
+	{
+		T options;
+		if( offsetof(T,version) != 0 || options.version != 1 ) return false;
+		options.version = 2;
+		auto refused = []( auto add ) {
+			std::string diag;
+			auto* old = g_cstFinalizeDiagSink;
+			g_cstFinalizeDiagSink = &diag;
+			const bool accepted = add();
+			g_cstFinalizeDiagSink = old;
+			return !accepted && diag.find("version") != std::string::npos;
+		};
+		if constexpr (std::is_same_v<T,BlackBodyPainterV2Options>) {
+			return refused( [&] { return job.AddBlackBodyPainterV2("future",options); } );
+		} else {
+			return refused( [&] { return job.AddSimulatedPointsGeometryV2("future",nullptr,options); } )
+				&& refused( [&] { return job.AddSimulatedPointsGeometryFromSimulationV2("future",nullptr,options); } );
+		}
+	}
+};
+
 static void TestV2JobAndParser() {
  IJobPriv* job=nullptr;Check(RISE_CreateJobPriv(&job) && job,"V2 API test job created");
  if(!job)return;
+ Check(!HasAreaLightMethod<IObject>::value,"particle sampling must leave the public IObject vtable unchanged");
+ Check(VersionGate<BlackBodyPainterV2Options>::CheckLayoutAndRefusal(*job),"leading blackbody options version and unknown-version refusal");
+ Check(VersionGate<SimulatedPointsGeometryV2Options>::CheckLayoutAndRefusal(*job),"leading points options version and both unknown-version refusals");
  auto* temperature=new TemperatureField;temperature->value=1200;
  job->GetScalarPainters()->AddItem(temperature,"temperature");
  BlackBodyPainterV2Options options;options.temperaturePainter="temperature";options.cutoffKelvin=500;
@@ -416,6 +456,22 @@ static void TestV2JobAndParser() {
   if(parsed && !parsed->LoadAsciiSceneViaCst(path.string().c_str())) {parsed->release();parsed=nullptr;}
   return parsed;
  };
+ // The parser has one normalization default, including a units-only upgrade.
+ for( const std::string units : {"", " units per_nm\n", " units per_meter\n"} ) {
+	const std::string header = "blackbody_painter\n{\n name bb\n temperature 5500\n" + units;
+	auto* implicit = load(header + "}\n");
+	auto* on = load(header + " normalize TRUE\n}\n");
+	auto* off = load(header + " normalize FALSE\n}\n");
+	const auto radiance = [&]( IJobPriv* j ) {
+		const auto* p = j ? j->GetPainters()->GetItem("bb") : nullptr;
+		return p ? p->GetRadianceNM(ri,500) : 0;
+	};
+	Check(radiance(implicit)>0 && radiance(implicit)==radiance(on) && radiance(implicit)!=radiance(off),
+		"omitting normalize keeps V1's TRUE default with and without V2 units");
+	safe_release(implicit);
+	safe_release(on);
+	safe_release(off);
+ }
  auto* legacy=load("blackbody_painter\n{\n name bb\n temperature 1200\n normalize FALSE\n}\n");
  Check(legacy!=nullptr,"legacy blackbody parser still loads");
  if(legacy) {
