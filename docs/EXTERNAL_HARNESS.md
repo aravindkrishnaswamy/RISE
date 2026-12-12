@@ -159,9 +159,15 @@ empty starter and opens it; `close_scene{}` is Clear Scene. All three:
   build plan, revisions and head of the old scene are gone, and an old `baseHeadVersion` is a
   conflict). Other harness clients are reset as on any scene switch. `rise mcp` adopts its own
   client's change without a reset;
+- wait (up to 60 s) until the window has loaded the file, then answer the new `headVersion`
+  (`status:"opened"` / `"created"`), or `load_failed`; a longer load answers `status:"opening"`
+  (poll `read_document`). A Revoke or access change ends the wait at once;
 - appear in the Harness activity list. A Revoke during or after one never reopens the old scene.
 
-After `close_scene` no scene is open until you open one.
+An empty window (after `close_scene`, or after your own Clear Scene) still takes `open_scene` and
+`new_scene` (and `read_skill`), rooted at the folder of the last scene you opened or saved as in
+this run of the app. Before you have opened a scene, and after a Revoke, there is no such folder and
+they are refused until you open one. `close_scene` in an empty window is refused.
 
 Other transports (same server, different flags):
 

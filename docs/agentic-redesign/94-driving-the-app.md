@@ -90,7 +90,7 @@ is abandoned; a late decision on it does nothing.
 
 **The decision (main thread), in order.** The window's own refusals (`RenderViewModel`): unsaved scene-editor
 text (not retriable), a modal dialog or sheet, a production render, a load in progress, the user's preview
-playback, the in-app agent busy. Then the library's: no scene; unsaved changes in the controller (not
+playback, the in-app agent busy. Then the library's: no scene (close_scene only, see the follow-up); unsaved changes in the controller (not
 retriable: "call save_scene first, or ask the user"); `HarnessSceneSwapRefusal`, all retriable: a render
 owning the scene, the user's playback, scrub, live run or live call in progress, another harness session's
 live run (the P5 `HarnessMayDrive_` rules), an open transaction, a gizmo drag, a save. Under the request
@@ -164,3 +164,67 @@ refusals inside `HarnessMayDrive_` (P5's own tests cover them), and "fresh sessi
 `AbiAndCodeInvariantsTest` 428, `BuildParityTest` 36, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231;
 `tools/harness_stress.py` 67 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI`
 Development build.
+
+### Q2 follow-up (2026-12-11, coordinator rulings)
+
+1. **The answer waits for the load.** An accepted `open_scene` / `new_scene` now answers once the window has
+   attached the new scene: `{ok:true, status:"opened"|"created", path, headVersion}`, so a harness can edit at
+   once. A load that fails answers `{ok:false, status:"load_failed"}`. The wait is at most 60 s
+   (`kSceneLoadWaitMs`); past that the answer is `status:"opening"` and says to poll `app_state` or
+   `read_document`.
+   - **Why it cannot deadlock.** The window's detach and attach take the server's session lock, so the wait
+     cannot happen inside the dispatch. The acceptance creates a `SceneLoadWait_` (under the request lock,
+     before the window can attach anything); the dispatch returns; the server releases the session lock and
+     calls the new `IMcpSessionHost::AfterDispatch` on the serve thread with NO lock held, which waits on the
+     request condition variable and rewrites the verb's answer. Signals: the attach that completes the change
+     (`Loaded`, with `ReadAgentHeadVersion` of the new controller), `SceneLoadFailed` (`Failed`), and
+     `Cancelled` from `Stop` and `SetAccess` (both before they join or drain anything) and from an attach of
+     some other scene. A Revoke therefore returns at once and the waiting call is answered "opening ... harness
+     access was turned off".
+   - The serve loop is serial, so other clients wait while a scene loads; they were dropped by the switch
+     anyway, and the bound is 60 s. `rise mcp`'s call timeout is 120 s.
+2. **An empty window takes `open_scene` and `new_scene`.** A Full-control adapter with no scene gets a
+   scene-less window host (`AgentMcpAdapter::SetScenelessWindowHost`): `open_scene`, `new_scene` and
+   `read_skill` answer; every other tool answers the no-scene message, as before. The checks are the session's
+   (`AgentSession::RequestWindowSceneFor`, shared with the session path) on the endpoint's pinned root:
+   - the root is the last one pinned in this app run: the folder of the last scene the user opened or saved
+     as, by identity, kept across a close (the harness's or the user's Clear Scene) and across an untitled
+     scene (which pins nothing);
+   - no pin (nothing opened since launch, or after a Revoke, which clears it): refused, "ask the user to open
+     a scene first", before the window is asked;
+   - `close_scene` in an empty window is refused;
+   - the window side: `RenderViewModel` no longer refuses for "no scene" (the library does that for
+     `close_scene`), and loads into an empty window with the plain `loadScene`, as the user's Open does;
+   - the session keeps its id across it (the kept session's adapter carries the transport label,
+     `SetHostLabel`).
+   - **Record and `rise mcp`.** The record names no scene (`scene:""`) while the window is empty; `rise mcp`
+     attaches to it as to any window (`--match` matches the scene path, so it does not pick an empty window).
+     `tools/list` is the GuiFull list whatever the window shows (tested byte-for-byte against the null-session
+     GuiFull adapter), and every listed tool is routable (never -32601): in an empty window most answer the
+     no-scene message, as before.
+3. Headless keeps `open_scene` / `close_scene` hidden; the surface rule above now says so.
+4. Revoke clears the pinned root (unchanged).
+5. **Budget.** GuiFull's gate is 80,000 (owner-goal decision, in the surface rules and the S3 test comment);
+   Headless stays at 68,000. GuiFull/Commit is now 58 tools, 66,128 bytes (`open_scene` 582, `close_scene`
+   403, `new_scene` 604); Headless/Commit 65,234, Headless/Read 66,191 (unchanged).
+
+**Red-proofs of the follow-up** (temporary edits, reverted; one left a stray `a.RISEscene` in the worktree
+from the mutated root, removed).
+
+| Mutation | Failing assertions |
+|---|---|
+| `AfterDispatch` returns the answer without waiting | "open_scene is accepted" (status `opening`), "Q2 MONEY: the open_scene answer waited for the load and carries the new scene's headVersion (null vs ...)", "the open_scene answer is the load error", and the rest of the run then races the load |
+| `Stop` does not end the load wait | "Q2 MONEY: Revoke during a load returns at once and answers the waiting call (2888 ms)" |
+| `SetAccess` does not end the load wait | "Q2 MONEY: an access change ends the load wait at once (19893 ms, not the 30 s wait)" |
+| no scene-less host on an empty window | "an empty window still serves read_skill", "Q2 MONEY: after its own close_scene the same session opens a scene into the empty window", "Q2 MONEY: after the user's Clear Scene a client creates a scene in the empty window", the load-wait checks, "after a Revoke an empty window has no root ...", "Q2n MONEY: open_scene / new_scene in a window that has shown no scene ..." (9) |
+| an empty window with no pin falls back to the working directory | "Q2n MONEY: open_scene / new_scene in a window that has shown no scene is refused (no root)", "after a Revoke an empty window has no root", "Q2n nothing reached the window" (5) |
+
+**Only a real window can show** (in addition to the list above): the plain load into an empty window after the
+user's Clear Scene, and a long load of a large scene against the 60 s bound.
+
+**Suites (follow-up, final tree).** `AgentHarnessEndpointTest` 668 (sections 14, 14b, 14c: 81),
+`AgentMcpAdapterTest` 7,425, `AgentLiveReadTest` 375, `AgentLiveCommitTest` 888, `AgentSkillsTest` 626,
+`AgentCliStdioSuiteTest` (13 + 40), `AbiAndCodeInvariantsTest` 428, `BuildParityTest` 36, `AgentSaveSceneTest`
+162, `AgentLoopbackHttpTest` 231; `tools/harness_stress.py` 67 checks. No warnings in `make all`, any test
+build, or the Xcode `RISE-GUI` Development build. (`AbiAndCodeInvariantsTest` scans the worktree, so it must
+run after the Xcode DerivedData folder is removed: it counts the bundled skills copy as an unregistered surface.)
