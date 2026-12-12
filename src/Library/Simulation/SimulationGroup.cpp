@@ -239,7 +239,10 @@ bool ValidateDoseSchema(const PortDeclaration& port, const Bytes& bytes, std::st
 	};
 	if (port.codec == "field.v1") {
 		FieldFrame field;
-		return DecodeField(bytes,SimulationGridCodecBudget(),field,error) && matches(field);
+		if (!DecodeField(bytes,SimulationGridCodecBudget(),field,error)) return false;
+		if (!port.domain.empty() && field.domain != port.domain)
+			return Fail(error,"surface dose differs from the declared field domain");
+		return matches(field);
 	}
 	GridFrame grid;
 	return DecodeGrid(bytes,SimulationGridCodecBudget(),grid,error) && matches(grid);
@@ -1252,7 +1255,8 @@ bool SimulationGroup::ServeRawAdapted(Link& l,std::shared_ptr<const Bytes>& valu
 bool SimulationGroup::ApplyCarryDose(Link& l,const std::shared_ptr<const Bytes>& raw,std::shared_ptr<const Bytes>& value,std::string& error)
 {
  value=raw;const double dt=stepEnd_-stepStart_;
- if(!raw || !l.hasConservedDose || dt<=0)return true;
+ if(!raw || !l.hasConservedDose)return true;
+ if(dt<=0)return l.accept.codec!="field.v1" || ValidateDoseSchema(l.accept,*raw,error);
  std::shared_ptr<const Bytes> layout=raw,oldLayout;
  // Canonicalization is unconditional, including uniform inactive bricks.
  if(!AlignDosePair(l.accept,raw,l.carryDose.layout?l.carryDose.layout:raw,layout,oldLayout,error))return false;

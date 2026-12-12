@@ -164,6 +164,7 @@ public:
 		d.cache.interval = 1.0 / 32;
 		d.cache.outputs = {{"state","field.v1",{{"mass_rate","kg/s","binary32"}}}};
 		auto p = Parcels::SurfaceDepositionPort(producer_);
+		p.domain = fixedDomain;
 		p.doseTransfers = {{"mass_rate","momentum_rate",0,2,-8}};
 		d.ports = {p};
 		d.capabilities.externalMacroStep = d.capabilities.rollback = d.capabilities.resumable = true;
@@ -227,10 +228,25 @@ public:
 	{ state_ = dynamic_cast<const SurfaceToken&>(token); return true; }
 	const std::array<double,10>& Dose() const { return state_.dose; }
 	bool switchDomain = false;
+	std::string fixedDomain;
 private:
 	bool producer_;
 	SurfaceToken state_;
 };
+
+void FixedSurfaceDomain()
+{
+	std::string e;
+	SimulationGroup g;
+	auto receiver = std::make_unique<SurfaceSolver>(false);
+	receiver->fixedDomain.assign(64, 'b');
+	const bool ready = g.AddMember("source",std::make_unique<SurfaceSolver>(true),V::MapValue({}),e)
+		&& g.AddMember("sink",std::move(receiver),V::MapValue({}),e)
+		&& g.Connect({"source","surface_deposition","sink","surface_deposition"},e)
+		&& g.Configure({},EmptySceneInputs(),e) && g.Start(e);
+	Check(ready && !g.StepMacro(e) && e.find("domain")!=std::string::npos,
+		"first surface dose must match the receiver's declared domain digest",e);
+}
 
 void SurfaceDeposition(bool implicit)
 {
@@ -507,7 +523,7 @@ int main(){
  for(double fps:{24.0,30.0,32.0})for(double amplitude:{0.25,-0.25})for(bool implicit:{false,true})for(bool fresh:{false,true})TerminalPulse(fps,amplitude,implicit,fresh);
 	StrandedCarry();
  RevCgCarryRollback(false);RevCgCarryRollback(true);StartOfStepDose();StateOnlyVeto();
- SurfaceDeposition(false);SurfaceDeposition(true);
+ FixedSurfaceDomain(); SurfaceDeposition(false);SurfaceDeposition(true);
  CanonicalBricks();VetoRollback();SpeciesRouter();InactiveTransferSupport();ObserverAcceptedFrame();
  {std::string e;auto transfer=Make(32,0.25,false,false,false,true,true,true);for(int i=0;i<6;++i)Check(transfer.group->StepMacro(e),"generic carry transfer step",e);Check(transfer.sink->Dose()==0.25/32&&transfer.sink->Momentum()==-8.0*0.25/(32*32),"in-flight trapezoidal gravity closes exactly");}
  for(double fps:{32.0,30.0})for(double amplitude:{0.123456789,-0.123456789})for(bool implicit:{false,true})for(bool fresh:{false,true})Pulse(fps,amplitude,implicit,fresh);
