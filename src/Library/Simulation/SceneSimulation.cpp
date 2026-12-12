@@ -202,6 +202,18 @@ const SceneSimulationSpec* SceneGroupOf(const std::vector<SceneSimulationSpec>& 
 	return nullptr;
 }
 
+bool SceneSimulationCoupled(const std::vector<SceneSimulationSpec>& specs, const SceneSimulationSpec& spec)
+{
+	return SceneGroupOf(specs, spec.name) != nullptr || !spec.portSources.empty();
+}
+
+const SceneSimulationSpec* SceneCoupledRunOf(const std::vector<SceneSimulationSpec>& specs, const SceneSimulationSpec& spec)
+{
+	if (spec.keyword == kSimulationGroupKeyword) return &spec;
+	if (const SceneSimulationSpec* group = SceneGroupOf(specs, spec.name)) return group;
+	return spec.portSources.empty() ? nullptr : &spec;
+}
+
 bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSimulationPlan>& plans, SimulationGroup& group,
 	std::string& error)
 {
@@ -224,7 +236,16 @@ bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSim
 	if (spec.keyword == kSimulationGroupKeyword) {
 		const auto members = SceneGroupLiveMembers(spec);
 		if (members.empty()) return Fail(error, "simulation_group " + spec.name + " names no members");
-		for (const auto& m : members) if (!live(m)) return Fail(error, "simulation_group " + spec.name + ": " + error);
+		for (const auto& m : members) {
+			// One coupled run per simulation (SceneCoupledRunOf): a member couples only
+			// through the group's connect lines, and a port_source line of its own would
+			// be a second coupling the group's run does not make.
+			const SceneSimulationPlan* p = planOf(m);
+			if (p && p->spec && !p->spec->portSources.empty())
+				return Fail(error, "simulation_group " + spec.name + ": member " + m + " has port_source lines; a "
+					"group member is coupled only through the group's connect lines");
+			if (!live(m)) return Fail(error, "simulation_group " + spec.name + ": " + error);
+		}
 		for (const auto& line : TextList(spec.parameters.Find("connect"))) {
 			PortConnection c;
 			if (!ParseConnect(line, c, error)) return false;
@@ -232,6 +253,7 @@ bool BuildSceneGroup(const SceneSimulationSpec& spec, const std::vector<SceneSim
 		}
 		if (!GroupPolicyOf(spec.parameters, policy, error)) return Fail(error, "simulation_group " + spec.name + ": " + error);
 	} else {
+		// The caller passes SceneCoupledRunOf's run: here, a simulation with port_source lines.
 		if (spec.portSources.empty()) return Fail(error, spec.name + " is not coupled");
 		if (!live(spec.name)) return false;
 		std::set<std::string> cached;
@@ -682,6 +704,18 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 			const auto members = SceneGroupLiveMembers(spec);
 			const auto memberOf = [&members](const SceneSimulationPlan& p) {
 				return std::find(members.begin(), members.end(), p.spec->name) != members.end(); };
+			// A member with port_source lines of its own is refused whatever the sizes (BuildSceneGroup's
+			// refusal, made before the limits of a status can leave the group `unchecked`).
+			for (const auto& m : members)
+				for (const auto& p : plans)
+					if (p.spec->name == m && !p.spec->portSources.empty() && why.empty())
+						why = "simulation_group " + spec.name + ": member " + m + " has port_source lines; a "
+							"group member is coupled only through the group's connect lines";
+			if (!why.empty()) {
+				plan.error = why;
+				plans.push_back(std::move(plan));
+				continue;
+			}
 			for (const auto& p : plans)
 				if (memberOf(p) && p.notEvaluated && why.empty()) why = p.spec->name + " is " + p.error;
 			plan.notEvaluated = !why.empty();
@@ -757,8 +791,22 @@ bool SceneSimulationGraph::Plan(const std::vector<SceneSimulationSpec>& specs, c
 				keys[spec.name] = plan.description.cache.key;
 			}
 		}
-		if (plan.configured && !spec.portSources.empty()) {
-			// M6: fed one-way from caches: the key covers each upstream cache and adapter.
+		const SceneSimulationSpec* coupledRun = SceneCoupledRunOf(specs, spec);
+		if (coupledRun && coupledRun != &spec && !spec.portSources.empty()) {
+			// A group member with port_source lines of its own: its group refuses it
+			// (BuildSceneGroup), and it has no key of its own to show meanwhile.  The refusal is
+			// the reason whatever its size: not `unchecked` (doc 93 P5), which a bake would clear.
+			plan.configured = false;
+			plan.waitingForUpstream = false;
+			plan.keyUnknown = false;
+			plan.notEvaluated = false;
+			plan.error = "coupling: a member of simulation_group " + coupledRun->name + " cannot have port_source "
+				"lines; a group member is coupled only through the group's connect lines";
+			keys.erase(spec.name);
+		}
+		if (plan.configured && coupledRun == &spec) {
+			// M6: fed one-way from caches (its own port_source run, not a group member's,
+			// which its group keys): the key covers each upstream cache and adapter.
 			std::vector<SceneSimulationPlan> view;
 			for (const auto& p : plans) {
 				SceneSimulationPlan q;
@@ -1084,9 +1132,14 @@ bool SceneSimulationGraph::Describe(const std::vector<SceneSimulationSpec>& spec
 	for (std::size_t i = 0; i < ordered.size(); ++i) {
 		if (ordered[i].state != SceneSimulationState::Stale || ordered[i].staleReason != "configuration changed") continue;
 		if (plans[i].spec->keyword == kSimulationGroupKeyword) continue;
-		const SceneSimulationSpec* group = SceneGroupOf(specs, plans[i].spec->name);
-		if (group) ordered[i].staleReason = GroupMemberStaleReason(plans[i], *group, plans);
+		const SceneSimulationSpec* run = SceneCoupledRunOf(specs, *plans[i].spec);
+		if (run && run->keyword == kSimulationGroupKeyword)
+			ordered[i].staleReason = GroupMemberStaleReason(plans[i], *run, plans);
 	}
+	// Phase 0 slice 1f: live playback refuses a coupled simulation (it runs only in its
+	// coupled run), so the status does not offer one as interactive.
+	for (std::size_t i = 0; i < ordered.size(); ++i)
+		if (SceneSimulationCoupled(specs, *plans[i].spec)) ordered[i].interactive = false;
 	// Propagation: plans are in dependency order, so each upstream is final.
 	for (std::size_t i = 0; i < ordered.size(); ++i) {
 		for (const auto& u : ordered[i].upstream) {

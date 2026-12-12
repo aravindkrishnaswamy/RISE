@@ -12,9 +12,9 @@
 
 #include "pch.h"
 #include "FireRun.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "../../Utilities/FireSequence.h"
 #include "../../Utilities/FireFastMode.h"
+#include "../../Utilities/FireOptics.h"
 #include "../../Utilities/FireProductionForce.h"
 #include "FireCPUBackend.h"
 #include <algorithm>
@@ -75,11 +75,11 @@ namespace RISE
 			<<"canonical_taller_qualification false\n";
 	}
 
-	bool ProductionTemporalEnvironmentAccepted()
+	bool ProductionTemporalEnvironmentAccepted(const FireRunConfig& config)
 	{
-		return !std::getenv("RISE_FIRE_TEMPORAL_RESUME")&&
-			!std::getenv("RISE_FIRE_TEMPORAL_TARGET_S")&&
-			!std::getenv("RISE_FIRE_REFUSAL_CLAUSES")&&OwnerCostPrefixEnvironmentAccepted();
+		return !config.IsSet(FireRunSetting::TemporalResume)&&
+			!config.IsSet(FireRunSetting::TemporalTargetS)&&
+			!config.IsSet(FireRunSetting::RefusalClauses)&&OwnerCostPrefixEnvironmentAccepted(config);
 	}
 	bool ProductionTemporalHistoriesComplete(const SolverFrameValues& result)
 	{
@@ -143,8 +143,10 @@ namespace RISE
 		const std::filesystem::path& outputDirectory=options.outputDirectory;
 		const bool r244LateralDouble=options.r244LateralDouble,r245AcceptedBudget=options.r245AcceptedBudget,
 			r246TopDouble=options.r246TopDouble;
-		if(!ProductionTemporalOptionsAccepted(options)||!ProductionTemporalEnvironmentAccepted())return 91;
-		FireRunPersistenceOptions geometryOptions;geometryOptions.r244LateralDouble=r244LateralDouble;
+		const FireRunConfig& config=options.config;
+		if(!ProductionTemporalOptionsAccepted(options)||!ProductionTemporalEnvironmentAccepted(config))return 91;
+		FireRunPersistenceOptions geometryOptions;geometryOptions.config=config;
+		geometryOptions.r244LateralDouble=r244LateralDouble;
 		geometryOptions.r246TopDouble=r246TopDouble;
 		geometryOptions.productionMetal=r246TopDouble;
 		geometryOptions.portedProductionTransport=r246TopDouble;
@@ -160,10 +162,11 @@ namespace RISE
 		// The geometry probe uses the original window identity for r246, and a
 		// one-second case for historical paths. The launch case binds publication.
 		FireRunPersistenceOptions& persistence=launch.persistence;
+		persistence.config=config;
 		persistence.productionMetal=true;
 		persistence.portedProductionTransport=true;
 		// M8b: RISE_FIRE_BACKEND=cpu (the solver's backend parameter) selects the CPU step.
-		persistence.cpuBackend=FireCPUBackendRequested();
+		persistence.cpuBackend=FireCPUBackendRequested(config);
 		persistence.fuelId=options.fuelId;
 		persistence.r244LateralDouble=r244LateralDouble;
 		persistence.r246TopDouble=r246TopDouble;
@@ -182,7 +185,7 @@ namespace RISE
 		persistence.productionOnsetDiagnosticDirectory=outputDirectory/"budgets";
 		persistence.temporalSnapshotDirectory=outputDirectory/"checkpoints";
 		persistence.temporalSnapshotCadenceS=frameCadenceS;
-		persistence.temporalFrameObserver=MakePartialTemporalManifestObserver(outputDirectory,
+		persistence.temporalFrameObserver=MakePartialTemporalManifestObserver(config,outputDirectory,
 			persistence.temporalSnapshotDirectory,resolutionTier,frameCadenceS,targetTimeS,
 			r244LateralDouble,r246TopDouble,poolDiameterM,heatReleaseRateKW,options.fuelId);
 		// M2: bounded runs, observers and requests for identity drivers and the generic host.
@@ -207,8 +210,226 @@ namespace RISE
 			static_cast<double>(static_cast<float>(0.0016462659696117043));
 		// The capstone's CPU-side source/target reductions retain their sealed
 		// eight-worker owner; Metal still owns the resident full-grid work.
-		launch.workers=FireRunWorkerCount(8u);
+		launch.workers=FireRunWorkerCount(config,8u);
 		return 0;
+	}
+
+	namespace
+	{
+		// One of PlanProductionTemporalLaunch's two RunFireMethaneDriver(1u,0u,0.0,...)
+		// probes: the authored case duration and frame rate, and the driver options
+		// that bear on the case.
+		struct CaseProbe
+		{
+			double caseDurationS=0.0,caseFramesPerS=0.0;
+			bool productionMetal=false,portedProductionTransport=false,cpuBackend=false;
+		};
+
+		// The bytes a probe of the launch plan holds in fields when RunFireMethaneDriver
+		// samples the process's memory for its host-memory admission (FireRunDriver.cpp
+		// allocates them first), from the same element types and shapes: the condensable
+		// companion when its yield is positive, the cell states and reaction steps, the
+		// momentum faces, the advanced velocity faces of a production-Metal probe, the pilot
+		// mask, the source pattern, fuel mask and fuel flux planes, the centerline
+		// integrals and the FCT inflow flags.  The admission adds them to its own sample,
+		// which is taken with none of them allocated, so it is never laxer than the probe's.
+		std::uint64_t ProbeFieldBytes(const FireCase::RecordV1& c,const CaseProbe& probe)
+		{
+			PeriodicMACShape shape;
+			shape.nx=static_cast<std::size_t>(c.derived.nx);
+			shape.ny=static_cast<std::size_t>(c.derived.ny);
+			shape.nz=static_cast<std::size_t>(c.derived.nz);
+			shape.cellWidthM=c.derived.cellWidthM;
+			const std::uint64_t cells=shape.CellCount(),plane=shape.nx*shape.ny,nz=shape.nz;
+			std::uint64_t faces=0u;
+			for(unsigned int axis=0u;axis<3u;++axis)faces+=OpenMACFaceCount3D(shape,axis);
+			using Face=decltype(PeriodicMACField::component)::value_type::value_type;
+			std::uint64_t bytes=cells*(sizeof(MethaneCellState)+sizeof(MethaneReactionStep)+sizeof(std::uint8_t))+
+				faces*sizeof(Face)*(probe.productionMetal?2u:1u)+
+				plane*(2u*sizeof(double)+sizeof(std::uint8_t))+3u*nz*sizeof(double)+
+				2u*(shape.ny*nz+shape.nx*nz+plane)*sizeof(unsigned char);
+			if(c.authored.hasCondensableYield&&c.authored.condensableYield>0.0){
+				using Condensable=decltype(FireCondensableFieldState::vaporKGPerM3)::value_type;
+				bytes+=2u*cells*sizeof(Condensable);
+			}
+			return bytes;
+		}
+
+		// The frame the geometry probe returns (RunFireMethaneDriver's final field export),
+		// which the launch plan holds while its launch probe runs.
+		std::uint64_t ProbeFrameBytes(const FireCase::RecordV1& c)
+		{
+			const std::uint64_t cells=c.derived.nx*c.derived.ny*c.derived.nz;
+			using Scalar=decltype(SolverFrameValues::temperature)::value_type;
+			using Vector=decltype(SolverFrameValues::velocity)::value_type;
+			using Profile=decltype(SolverFrameValues::centerlineHeightM)::value_type;
+			return cells*(3u*sizeof(Scalar)+sizeof(Vector))+3u*c.derived.nz*sizeof(Profile);
+		}
+
+		// RunFireMethaneDriver's case derivation (FireRunDriver.cpp) for a probe that
+		// takes no step, without the state it then allocates: the scope refusals such a
+		// probe can reach, the fuel, the authored case with its identity-bearing options,
+		// the case references, FireCase::BuildMethaneV1, the CPU backend's admission and the
+		// production owner's process-memory admission (formulas and a memory sample plus
+		// ProbeFieldBytes and the `heldBytes` the launch plan holds from an earlier probe;
+		// no field).  structuredError is the driver's.  FireWindowMetadataTest holds the two
+		// equal.  Not made here: the r246 study's Metal device and memory preallocation.
+		bool DeriveProbeCase(const FireCapstoneOptions& options,const CaseProbe& probe,
+			const std::uint64_t heldBytes,FireCase::RecordV1& caseRecord,std::string& structuredError)
+		{
+			const double resolutionTier=options.resolutionTier;
+			const FireRunConfig& config=options.config;
+			const bool r244LateralDouble=options.r244LateralDouble,r246TopDouble=options.r246TopDouble;
+			if(r246TopDouble&&(!r244LateralDouble||!probe.productionMetal||!probe.portedProductionTransport||
+				resolutionTier!=6.0||probe.caseDurationS!=25.156864278900095||probe.caseFramesPerS!=16.0)){
+				structuredError="r246_engineering_probe_scope_conflict";return false;}
+			if(r244LateralDouble&&(resolutionTier!=6.0||options.poolDiameterM!=CapstonePoolDiameterM||
+				options.heatReleaseRateKW!=CapstoneHeatReleaseRateKW)){
+				structuredError="r244_domain_study_scope_conflict";return false;}
+			const FireSimulationMethaneRecord* pFuel=options.fuelId.empty()?
+				&FireSimulationMethaneRecord::PhysicalV1():
+				FireSimulationMethaneRecord::FindPhysicalFuelById(options.fuelId);
+			if(!pFuel){structuredError="unknown_fuel_id:"+options.fuelId;return false;}
+			const FireSimulationMethaneRecord& fuel=*pFuel;
+			// (The driver's non_methane_requires_projected_heun_owner refusal cannot be
+			// reached: a probe with productionMetal also runs the ported transport.)
+			FireCase::AuthoredV1 authored;
+			authored.fuelRecordId=fuel.RecordId();authored.poolDiameterM=options.poolDiameterM;
+			authored.heatReleaseRateKW=options.heatReleaseRateKW;authored.envelope={{0.0,1.0}};
+			authored.durationS=probe.caseDurationS;authored.quality="dstar";
+			authored.numericDStarTier=resolutionTier;authored.seed=1234;
+			authored.outputFramesPerS=probe.caseFramesPerS;
+			authored.plumeLaw=true;
+			if(r244LateralDouble)authored.domainStudy=r246TopDouble?
+				"r246-lateral-double-top-double-v1":"r244-lateral-double-v1";
+			if(!ApplyFloorEmissivityOption(config,authored)){
+				structuredError="case_derivation_failure:floor emissivity is invalid";return false;}
+			if(!ApplyPilotDurationOption(config,authored)){
+				structuredError="case_derivation_failure:pilot duration is invalid";return false;}
+			if(!ApplySootClosureOptions(config,authored)){
+				structuredError="case_derivation_failure:soot closure options are invalid";return false;}
+			if(!ApplyCondensableYieldOption(config,authored)){
+				structuredError="case_derivation_failure:condensable yield option is invalid";return false;}
+			if(!ApplyEnclosureSkirtOption(config,authored)){
+				structuredError="case_derivation_failure:enclosure skirt option is invalid";return false;}
+			const RISECBOR64::Bytes aerosol=AerosolRecord(fuel,
+				authored.hasCondensableYield?authored.condensableYield:0.0);
+			const RISECBOR64::Bytes chem=SyntheticChemRecord();
+			std::vector<std::string> caseReferences={RISECBOR64::SHA256Hex(fuel.RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationThermochemistryRecord::OpenSubsetV1().RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationTransportRecord::ForFuel(fuel).RecordBytes()),
+				RISECBOR64::SHA256Hex(FireSimulationGasOpacityRecord::HITEMPPlanckMeanV1().RecordBytes()),
+				RISECBOR64::SHA256Hex(FireOpticsPreset::PredictiveV1().RecordBytes()),RISECBOR64::SHA256Hex(aerosol),
+				RISECBOR64::SHA256Hex(chem)};
+			if(probe.portedProductionTransport)caseReferences.push_back(ProductionBurnerPolicyId());
+			std::string error;
+			if(!FireCase::BuildMethaneV1(authored,fuel,caseReferences,caseRecord,error)){
+				structuredError="case_derivation_failure:"+error;return false;}
+			if(probe.cpuBackend){
+				// The driver's CPU scope refusal, reachable here only by the r246 study.
+				if(r246TopDouble){
+					structuredError="cpu_backend_scope_conflict:the CPU fire backend runs the production "
+						"projected-Heun owner only";return false;}
+				std::string reason;
+				if(!FireCPUBackendOptionsSupported(config,reason)){
+					structuredError="cpu_backend_option_unsupported:"+reason;return false;}
+				FireProductionProjectionShape shape;
+				shape.nx=static_cast<std::size_t>(caseRecord.derived.nx);
+				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
+				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
+				shape.cellWidthM=static_cast<float>(caseRecord.derived.cellWidthM);
+				if(!FireCPUBackendAdmits(shape,reason)){
+					structuredError="host_memory_preflight_refused:"+reason;return false;}
+			}
+			if(probe.portedProductionTransport){
+				// The driver's host-memory admission for the projected-Heun owner: the next
+				// step's certified working set (the CPU backend's, or the Metal owner's
+				// reserve) plus 2 GiB under min(RAM/2, 32 GiB).  A probe takes no step, so
+				// the driver accepts a missing Metal certificate (a build without Metal).
+				PeriodicMACShape shape;
+				shape.nx=static_cast<std::size_t>(caseRecord.derived.nx);
+				shape.ny=static_cast<std::size_t>(caseRecord.derived.ny);
+				shape.nz=static_cast<std::size_t>(caseRecord.derived.nz);
+				shape.cellWidthM=caseRecord.derived.cellWidthM;
+				FireProductionProjectionShape cpuShape;
+				cpuShape.nx=shape.nx;cpuShape.ny=shape.ny;cpuShape.nz=shape.nz;
+				cpuShape.cellWidthM=static_cast<float>(shape.cellWidthM);
+				std::uint64_t ownerBytes=0u;
+				const bool certified=probe.cpuBackend?FireCPUBackendWorkingSetBytes(cpuShape,ownerBytes):
+					ProductionOwnerObservationReserveBytes(shape,false,ownerBytes);
+				if(!certified&&probe.cpuBackend){
+					structuredError="host_memory_certificate_unavailable";return false;}
+				FireRunHostMemory::Sample sample=FireRunHostMemory::Read();
+				const std::uint64_t probeBytes=ProbeFieldBytes(caseRecord,probe)+heldBytes;
+				sample.rss=FireRunHostMemory::OffsetBytes(sample.rss,static_cast<std::int64_t>(probeBytes));
+				sample.footprint=FireRunHostMemory::OffsetBytes(sample.footprint,static_cast<std::int64_t>(probeBytes));
+				if(FireRunHostMemory::ProductionPolicy(ownerBytes).Stop(sample)){
+					structuredError="host_memory_preflight_refused";return false;}
+			}
+			return true;
+		}
+	}
+
+	int PlanProductionTemporalWindowMetadata(const FireCapstoneOptions& options,
+		ProductionTemporalWindowMetadata& metadata)
+	{
+		metadata=ProductionTemporalWindowMetadata();
+		if(!ProductionTemporalOptionsAccepted(options)||!ProductionTemporalEnvironmentAccepted(options.config))return 91;
+		const bool r246TopDouble=options.r246TopDouble;
+		// The geometry probe: the original r246 window identity, else a one-second case.
+		CaseProbe geometryProbe;
+		geometryProbe.caseDurationS=r246TopDouble?25.156864278900095:1.0;
+		geometryProbe.caseFramesPerS=r246TopDouble?16.0:1.0;
+		geometryProbe.productionMetal=geometryProbe.portedProductionTransport=r246TopDouble;
+		FireCase::RecordV1 geometryCase;
+		std::string geometryError;
+		if(!DeriveProbeCase(options,geometryProbe,0u,geometryCase,geometryError))return 93;
+		// What the probe's driver run returns for the window plan, and no field.
+		SolverFrameValues geometry;
+		geometry.succeeded=true;
+		geometry.dimensions={{static_cast<std::size_t>(geometryCase.derived.nx),
+			static_cast<std::size_t>(geometryCase.derived.ny),static_cast<std::size_t>(geometryCase.derived.nz)}};
+		geometry.cellWidthM=geometryCase.derived.cellWidthM;
+		geometry.caseRecordId=geometryCase.caseRecordId;
+		geometry.flowThroughTimeS=geometryCase.derived.flowThroughTimeS;
+		geometry.matchedScheduleFlowThroughTimeS=FireCase::ScheduleFlowThroughTimeS(geometryCase.derived);
+		geometry.statisticsStartS=geometryCase.derived.preRollOrDiscardS;
+		if(!BuildProductionTemporalWindowPlan(geometry,options.frameCadenceS,r246TopDouble,metadata.window,
+			options.poolDiameterM))return 93;
+		// The launch case binds publication: the full window, the frame rate, the ported
+		// transport's burner policy and the requested backend.
+		CaseProbe launchProbe;
+		launchProbe.caseDurationS=metadata.window.targetTimeS;
+		launchProbe.caseFramesPerS=1.0/options.frameCadenceS;
+		launchProbe.productionMetal=launchProbe.portedProductionTransport=true;
+		launchProbe.cpuBackend=FireCPUBackendRequested(options.config);
+		FireCase::RecordV1 launchCase;
+		if(!DeriveProbeCase(options,launchProbe,ProbeFrameBytes(geometryCase),launchCase,metadata.structuredError))
+			return 93;
+		const double launchScheduleS=FireCase::ScheduleFlowThroughTimeS(launchCase.derived);
+		if(launchCase.derived.flowThroughTimeS!=geometry.flowThroughTimeS||
+			(r246TopDouble&&(launchCase.caseRecordId!=geometry.caseRecordId||
+			launchScheduleS!=metadata.window.scheduleFlowThroughTimeS)))return 93;
+		metadata.dimensions={{static_cast<std::size_t>(launchCase.derived.nx),
+			static_cast<std::size_t>(launchCase.derived.ny),static_cast<std::size_t>(launchCase.derived.nz)}};
+		metadata.cellWidthM=launchCase.derived.cellWidthM;
+		metadata.caseRecordId=launchCase.caseRecordId;
+		metadata.flowThroughTimeS=launchCase.derived.flowThroughTimeS;
+		metadata.matchedScheduleFlowThroughTimeS=launchScheduleS;
+		metadata.statisticsStartS=launchCase.derived.preRollOrDiscardS;
+		return 0;
+	}
+
+	std::string ProductionTemporalStartRefusal(const int planned,const ProductionTemporalLaunch& launch,
+		const std::string& configuredCaseRecordId,const double configuredTargetTimeS)
+	{
+		if(planned==91)return "the production fire launch refuses this tier or these run settings";
+		if(planned!=0)return "the production fire launch was refused at Start: "+
+			(launch.launchCase.structuredError.empty()?std::string("its case or window could not be derived"):
+			launch.launchCase.structuredError);
+		if(launch.launchCase.caseRecordId!=configuredCaseRecordId||launch.window.targetTimeS!=configuredTargetTimeS)
+			return "the fire case changed between Configure and Start";
+		return std::string();
 	}
 
 	int WriteProductionTemporalLaunchReceipt(const FireCapstoneOptions& options,
@@ -219,6 +440,7 @@ namespace RISE
 		const bool r244LateralDouble=options.r244LateralDouble,r245AcceptedBudget=options.r245AcceptedBudget,
 			r246TopDouble=options.r246TopDouble;
 		const FireRunPersistenceOptions& persistence=launch.persistence;
+		const FireRunConfig& config=persistence.config;
 		const SolverFrameValues& launchCase=launch.launchCase;
 		const ProductionTemporalWindowPlan& window=launch.window;
 		const double statisticsStartS=window.statisticsStartS;
@@ -234,7 +456,7 @@ namespace RISE
 		else if(r244LateralDouble)receipt<<"domain_study r244-lateral-double-v1\n";
 		if(r245AcceptedBudget)receipt<<"accepted_stage_budget r245-v1\n";
 		// RISE_FIRE_FAST_MODE=1: uncertified arithmetic and no per-step seals; the trajectory is not reproducible.
-		if(FireSim::FireFastMode())receipt<<"fast_mode r275-uncertified-v1\n";
+		if(FireSim::FireFastMode(config))receipt<<"fast_mode r275-uncertified-v1\n";
 		// M8b: the CPU backend's step is not byte-identical to Metal's; the receipt says which ran.
 		if(persistence.cpuBackend)receipt<<"backend cpu-m8-v1\n";
 		if(!options.fuelId.empty()&&options.fuelId!="methane")receipt<<"fuel "<<options.fuelId<<"\n";
@@ -242,18 +464,19 @@ namespace RISE
 		// settings share one kernel source text, so the receipt records the selection.
 		// v2 adds the compact-diagonal nu_t for heat, species and the combustion mixing
 		// time (v1 was momentum only).
-		if(FireProductionForceMetalCompactViscousStencil())receipt<<"viscous_stencil r271-compact-mac-v2\n";
+		if(FireProductionForceMetalCompactViscousStencil(config))receipt<<"viscous_stencil r271-compact-mac-v2\n";
 		// r271 A/B: the opt-in FDS mixing time likewise leaves the case unchanged.
-		if(FireFDSMixingTimeSelected())receipt<<"mixing_time r271-fds-v1\n";
-		if(FireCase::InertPlumeSelected())receipt<<"inert_plume r271-v1\n";
+		if(FireFDSMixingTimeSelected(config))receipt<<"mixing_time r271-fds-v1\n";
+		if(FireCase::InertPlumeSelected(config))receipt<<"inert_plume r271-v1\n";
 		// r275 opt-ins: worker count leaves the state unchanged; a source-step cap other than
 		// r175's is uncertified and changes the trajectory, so both are recorded.
 		if(workers!=8u)receipt<<"cpu_workers "<<workers<<"\n";
-		if(FireProductionSourceStepCapS(persistence.maximumProductionSourceStepS)!=
+		if(FireProductionSourceStepCapS(config,persistence.maximumProductionSourceStepS)!=
 			persistence.maximumProductionSourceStepS)receipt<<std::setprecision(17)<<
 			"uncertified_source_step_cap_s "<<
-			FireProductionSourceStepCapS(persistence.maximumProductionSourceStepS)<<"\n";
-		if(FireCase::InertPlumeSeedAmplitude()!=0.0)receipt<<"inert_seed "<<std::setprecision(17)<<FireCase::InertPlumeSeedAmplitude()<<"\n";
+			FireProductionSourceStepCapS(config,persistence.maximumProductionSourceStepS)<<"\n";
+		if(FireCase::InertPlumeSeedAmplitude(config)!=0.0)receipt<<"inert_seed "<<std::setprecision(17)<<
+			FireCase::InertPlumeSeedAmplitude(config)<<"\n";
 		receipt<<std::setprecision(17)<<"schema rise.fire.full-window-launch.v1\n"
 			<<"producer_build_id "<<buildId<<"\nproducer_executable_sha256 "<<executableDigest<<'\n'
 			<<"case_record_id "<<launchCase.caseRecordId<<"\nresolution_tier "<<resolutionTier<<'\n'
@@ -271,8 +494,9 @@ namespace RISE
 	int RunProductionTemporalCapstone(const FireCapstoneOptions& options)
 	{
 		const std::filesystem::path& outputDirectory=options.outputDirectory;
-		if(!ProductionTemporalOptionsAccepted(options))return 91;
-		if(!ProductionTemporalEnvironmentAccepted()||std::filesystem::exists(outputDirectory)||
+		// The capstone publishes legacy OpenVDB frames and their sealed manifest.
+		if(!LegacyFrameExportAvailable()||!ProductionTemporalOptionsAccepted(options))return 91;
+		if(!ProductionTemporalEnvironmentAccepted(options.config)||std::filesystem::exists(outputDirectory)||
 			std::filesystem::is_symlink(outputDirectory))return 91;
 		std::error_code directoryError;
 		std::filesystem::create_directories(outputDirectory/"checkpoints",directoryError);
@@ -358,7 +582,7 @@ namespace RISE
 				dimensions,result.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,
 				true,options.poolDiameterM,options.heatReleaseRateKW,false,0.0,
 				resolutionTier,true,manifestFrames,targetTimeS,1.0/frameCadenceS,true,r244LateralDouble,r246TopDouble,
-				options.fuelId);
+				options.fuelId,persistence.config);
 			const std::filesystem::path manifestPath=
 				outputDirectory/"sequence_manifest.rise-fire.cbor";
 			std::ofstream manifestOutput(manifestPath,std::ios::binary|std::ios::trunc);
@@ -435,7 +659,8 @@ namespace RISE
 	// carries this binary's producer identity, not the run's.  Only the tier-8
 	// standard domain is supported; the output file is separate so a run
 	// directory is never overwritten in place.
-	int RebuildProductionTemporalManifest(const double resolutionTier,const double frameCadenceS,
+	int RebuildProductionTemporalManifest(const FireRunConfig& config,
+		const double resolutionTier,const double frameCadenceS,
 		const std::filesystem::path& runDirectory,const std::filesystem::path& outputPath)
 	{
 		if(resolutionTier!=8.0||frameCadenceS!=0.0625||std::filesystem::exists(outputPath)||
@@ -455,16 +680,17 @@ namespace RISE
 				if(key=="inert_seed")receiptSeed=std::stod(value);
 			}
 			// A rebuild never mixes viscous stencils with the run it describes.
-			if(receiptCompact!=FireProductionForceMetalCompactViscousStencil()||
-				receiptFDSMixing!=FireFDSMixingTimeSelected()||receiptInert!=FireCase::InertPlumeSelected()||
-				receiptSeed!=FireCase::InertPlumeSeedAmplitude())return 91;
+			if(receiptCompact!=FireProductionForceMetalCompactViscousStencil(config)||
+				receiptFDSMixing!=FireFDSMixingTimeSelected(config)||receiptInert!=FireCase::InertPlumeSelected(config)||
+				receiptSeed!=FireCase::InertPlumeSeedAmplitude(config))return 91;
 		}
 		if(receiptCaseId.size()!=64u)return 95;
+		FireRunPersistenceOptions geometryOptions;geometryOptions.config=config;
 		const SolverFrameValues beginning=RunFireMethaneDriver(1u,0u,0.0,1.0,1.0,
-			resolutionTier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,FireRunPersistenceOptions());
+			resolutionTier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,geometryOptions);
 		ProductionTemporalWindowPlan window;
 		if(!BuildProductionTemporalWindowPlan(beginning,frameCadenceS,false,window))return 93;
-		FireRunPersistenceOptions persistence;
+		FireRunPersistenceOptions persistence;persistence.config=config;
 		persistence.productionMetal=true;persistence.portedProductionTransport=true;
 		const SolverFrameValues launchCase=RunFireMethaneDriver(1u,0u,0.0,window.targetTimeS,
 			1.0/frameCadenceS,resolutionTier,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,persistence);
@@ -491,7 +717,8 @@ namespace RISE
 		const RISECBOR64::Bytes manifest=ManifestBytes("","","hold",true,true,
 			dimensions,launchCase.cellWidthM,frameTimesS.front(),frameCadenceS,1.0,0.0,
 			true,CapstonePoolDiameterM,CapstoneHeatReleaseRateKW,false,0.0,
-			resolutionTier,true,manifestFrames,window.targetTimeS,1.0/frameCadenceS,true,false,false);
+			resolutionTier,true,manifestFrames,window.targetTimeS,1.0/frameCadenceS,true,false,false,"methane",
+			config);
 		FireSequenceManifest verified;std::string error;
 		if(!verified.LoadCanonicalEnvelope(manifest,runDirectory.string(),error)||
 			!verified.PreflightAllFrames(error)){
@@ -508,28 +735,28 @@ namespace RISE
 		return output?0:98;
 	}
 
-	bool OwnerCostPrefixEnvironmentAccepted()
+	bool OwnerCostPrefixEnvironmentAccepted(const FireRunConfig& config)
 	{
 		// Same mutation surface refused by the sealed replay; only the timing
 		// observer is permitted here, and only with its exact enabling value.
-		for(const char* name:{"RISE_FIRE_ONSET_RESUME_CHECKPOINT","RISE_FIRE_SINGLE_STAGE_FCT_ONSET",
-			"RISE_FIRE_FORCE_TEST_FAILURE","RISE_FIRE_PRODUCTION_RESTORATION_CYCLE_PROBE",
-			"RISE_FIRE_PRODUCTION_RESTORATION_TEST","RISE_FIRE_PRODUCTION_STEP_FAILURE",
-			"RISE_FIRE_PROFILE","RISE_FIRE_PROJECTION_TEST_FAILURE",
-			"RISE_FIRE_RESTORATION_PLATEAU_PROBE","RISE_FIRE_TIMESTEP_VELOCITY_AUDIT",
-			"RISE_FIRE_TIMESTEP_VELOCITY_PACK_MODE","RISE_FIRE_MOMENTUM_AUDIT_PATH",
-			"RISE_FIRE_TARGET_TEMPERATURE_IDENTITY_RED","RISE_FIRE_TARGET_MOLECULAR_IDENTITY_RED",
-			"RISE_FIRE_REQUEST_LAYOUT_IDENTITY_RED","RISE_FIRE_MANIFOLD_TIMESTEP_PROBE",
-			"RISE_FIRE_MANIFOLD_STAGE_BUDGET_PROBE","RISE_FIRE_GOLDEN_LONG_SHADOW",
-			"RISE_FIRE_ADVECTIVE_ANOMALY_CLOSURE_TEST","RISE_FIRE_MANIFOLD_TAIL_THRESHOLD_RED",
-			"RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PROBE","RISE_FIRE_ADVECTIVE_ANOMALY_CONVERGENCE_PASSES",
-			"RISE_FIRE_HOST_RESIDUAL_PROBE","RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE",
-			"RISE_FIRE_ONSET_TARGET_S","RISE_FIRE_EOS_REFUSAL_INPUTS"})if(std::getenv(name))return false;
-		for(const char* name:{"RISE_FIRE_OWNER_PROFILE","RISE_FIRE_PRODUCER_KERNEL_PROFILE"}){
-			const char* profile=std::getenv(name);if(profile&&std::strcmp(profile,"1")!=0)return false;
+		using S=FireRunSetting;
+		for(const S setting:{S::OnsetResumeCheckpoint,S::SingleStageFCTOnset,
+			S::ForceTestFailure,S::ProductionRestorationCycleProbe,
+			S::ProductionRestorationTest,S::ProductionStepFailure,
+			S::Profile,S::ProjectionTestFailure,
+			S::RestorationPlateauProbe,S::TimestepVelocityAudit,
+			S::TimestepVelocityPackMode,S::MomentumAuditPath,
+			S::TargetTemperatureIdentityRED,S::TargetMolecularIdentityRED,
+			S::RequestLayoutIdentityRED,S::ManifoldTimestepProbe,
+			S::ManifoldStageBudgetProbe,S::GoldenLongShadow,
+			S::AdvectiveAnomalyClosureTest,S::ManifoldTailThresholdRED,
+			S::AdvectiveAnomalyConvergenceProbe,S::AdvectiveAnomalyConvergencePasses,
+			S::HostResidualProbe,S::PhysicalProjectionValidationProbe,
+			S::OnsetTargetS,S::EOSRefusalInputs})if(config.IsSet(setting))return false;
+		for(const S setting:{S::OwnerProfile,S::ProducerKernelProfile}){
+			const char* profile=config.Get(setting);if(profile&&std::strcmp(profile,"1")!=0)return false;
 		}
 		return true;
 	}
 	}
 }
-#endif

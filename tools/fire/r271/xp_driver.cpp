@@ -8,9 +8,10 @@
 int main(int argc,char** argv){
  if(argc!=3)return 1;const double window=std::stod(argv[2]);if(!(window>0.&&window<=4.))return 1;
  if(std::filesystem::exists(argv[1]))return 91;
- if(!FireCase::InertPlumeSelected()||!std::getenv("RISE_R271_XP_STATE")||!std::getenv("RISE_R271_XP_CKPT"))return 1;
+ const FireRunConfig runConfig=RISE::FireRunConfigFromEnvironment();
+ if(!FireCase::InertPlumeSelected(runConfig)||!std::getenv("RISE_R271_XP_STATE")||!std::getenv("RISE_R271_XP_CKPT"))return 1;
  setenv("RISE_R271_WINDOW_S",argv[2],1);setenv("RISE_R271_BT_KIND","fds",1);setenv("RISE_R271_BT_N","6",0);
  std::cerr<<"R271_XP_BEGIN window_s="<<window<<" state="<<std::getenv("RISE_R271_XP_STATE")<<" ckpt="<<std::getenv("RISE_R271_XP_CKPT")
-  <<" compact="<<FireProductionForceMetalCompactViscousStencil()<<'\n';
+  <<" compact="<<FireProductionForceMetalCompactViscousStencil(runConfig)<<'\n';
  return RunProductionTemporalCapstoneChild(8.0,0.0625,argv[1],false,true);
 }

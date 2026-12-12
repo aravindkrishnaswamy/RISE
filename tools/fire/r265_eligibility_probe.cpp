@@ -2,6 +2,9 @@
 #define main FireSequenceSuiteMain
 #include "../../tests/FireSequenceTest.cpp"
 #undef main
+// The run settings this tool's historical RISE_FIRE_* variables select (read once,
+// at the tool boundary; the fire library itself never reads the environment).
+static const RISE::FireRunConfig& EnvConfig(){static const RISE::FireRunConfig c=RISE::FireRunConfigFromEnvironment();return c;}
 int main(int argc,char** argv){
  if(argc!=5)return 1;
  std::ifstream list(argv[1]);std::ofstream out(argv[3]);std::string error;
@@ -29,11 +32,11 @@ int main(int argc,char** argv){
   if(c.dimensions!=final.dimensions||c.states.size()!=n)return 8;
   const bool endpoint=c.acceptedSteps==final.acceptedSteps;const double dt=endpoint?c.lastAcceptedStepS:final.values.acceptedTimeStepHistoryS.at(c.acceptedSteps);
   std::vector<ConservativeVector> q(n);std::vector<double> temp(n);IgnitionGrid grid;grid.nx=shape.nx;grid.ny=shape.ny;grid.nz=shape.nz;grid.cells=c.states;grid.pilotMask.resize(n,false);
-  RISE::FireProductionFrozenMethaneSourceRequest req;req.shape.nx=shape.nx;req.shape.ny=shape.ny;req.shape.nz=shape.nz;req.shape.cellWidthM=static_cast<float>(shape.cellWidthM);req.timeStepS=static_cast<float>(dt);req.beginningTimeS=c.simulationTimeS;req.attemptIdentity=c.acceptedSteps+1;req.caseRecordEnvelope=record.envelopeBytes;req.beginningConservativeValues.resize(9*n);req.eligibilityBeginningConservativeValues.resize(9*n);req.pilotCommandMask.resize(n);req.sourceBoundaryContactMask.resize(n);req.mixingTimeS.resize(n);req.pilotEstablished=true;req.predictiveRadiation=false;req.workerCount=8;
+  RISE::FireProductionFrozenMethaneSourceRequest req;req.runConfig=&EnvConfig();req.shape.nx=shape.nx;req.shape.ny=shape.ny;req.shape.nz=shape.nz;req.shape.cellWidthM=static_cast<float>(shape.cellWidthM);req.timeStepS=static_cast<float>(dt);req.beginningTimeS=c.simulationTimeS;req.attemptIdentity=c.acceptedSteps+1;req.caseRecordEnvelope=record.envelopeBytes;req.beginningConservativeValues.resize(9*n);req.eligibilityBeginningConservativeValues.resize(9*n);req.pilotCommandMask.resize(n);req.sourceBoundaryContactMask.resize(n);req.mixingTimeS.resize(n);req.pilotEstablished=true;req.predictiveRadiation=false;req.workerCount=8;
   for(size_t i=0;i<n;++i){q[i]=ToConservativeVector(c.states[i]);temp[i]=c.states[i].temperatureK;double ratio=0.,t=0.;if(!fuel.InvertAcceptedConservativeStateByComponentOrder(q[i].value.data(),q[i].value.size(),record.derived.pilotAmbientTemperatureK,record.derived.maximumAcceptedTemperatureK,FireStateProducerPrecision::Binary32,t,ratio,&error)){std::cerr<<error;return 9;}grid.cells[i].temperatureK=t;grid.pilotMask[i]=ProductionPilotCommandCell(i,shape.nx,shape.ny,pilot,pattern);req.pilotCommandMask[i]=grid.pilotMask[i]?1:0;req.sourceBoundaryContactMask[i]=ProductionSourceBoundaryContactCell(i,shape.nx,shape.ny,pilot,pattern)?1:0;for(size_t k=0;k<9;++k)req.beginningConservativeValues[k*n+i]=req.eligibilityBeginningConservativeValues[k*n+i]=static_cast<float>(q[i][k]);}
   OpenMACField3D v;v.component=c.velocity.component;std::vector<CellTransportEvaluation> transport;
   if(!BuildOpenStageTransportEvaluations3D(shape,q,temp,v,boundary,false,fuel,tr,FireStateProducerPrecision::Binary32,transport,&error,8)){std::cerr<<error;return 10;}
-  for(size_t i=0;i<n;++i)if(!ComputeMixingTimeS(c.states[i],transport[i],tr,shape.cellWidthM,ambient.GasDensity(),9.80665,false,req.mixingTimeS[i],&error)){std::cerr<<error;return 11;}
+  for(size_t i=0;i<n;++i)if(!ComputeMixingTimeS(c.states[i],transport[i],tr,shape.cellWidthM,ambient.GasDensity(),9.80665,false,req.mixingTimeS[i],&error,FireFDSMixingTimeSelected(EnvConfig()))){std::cerr<<error;return 11;}
   std::vector<bool> eligible;if(!BuildIgnitionEligibility(grid,fuel,fuel,tr,eligible,&error)){std::cerr<<error;return 12;}
   RISE::FireProductionFrozenSourcePacketSeal source;if(!RISE::FireSim::FireProductionCanonicalSourceAuthority::Build(req,source,&error)){std::cerr<<error;return 13;}
   const double dx=req.shape.cellWidthM,dv=dx*dx*dx;std::array<double,8> all={};

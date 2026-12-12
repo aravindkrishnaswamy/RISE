@@ -11,6 +11,9 @@
 #define main FireSequenceSuiteMain
 #include R271_HARNESS_SOURCE
 #undef main
+// The run settings this tool's historical RISE_FIRE_* variables select (read once,
+// at the tool boundary; the fire library itself never reads the environment).
+static const RISE::FireRunConfig& EnvConfig(){static const RISE::FireRunConfig c=RISE::FireRunConfigFromEnvironment();return c;}
 int main(int argc,char** argv){
 	if(argc<2)return 2;
 	const double carbonScale=argc>2?std::atof(argv[2]):1.0,cap=argc>3?std::atof(argv[3]):0.45,tier=argc>4?std::atof(argv[4]):8.0;
@@ -89,13 +92,13 @@ int main(int argc,char** argv){
 			if(!InvertMethaneTemperatureWithinAcceptedEnvelope(st,fuel.TemperatureMinK(),fuel.TemperatureMaxK(),fuel,st.temperatureK,&error)){std::cerr<<error<<'\n';return 5;}}
 		steps[cell].deltaTimeS=dt;steps[cell].maximumAcceptedTemperatureK=caseRecord.derived.maximumAcceptedTemperatureK;
 		steps[cell].primaryEligible=eligible[cell];steps[cell].sootOxidationEnabled=true;
-		if(!ComputeMixingTimeS(checkpoint.states[cell],transport[cell],tr,dx,ambient.GasDensity(),9.80665,false,steps[cell].mixingTimeS,&error)){std::cerr<<error<<'\n';return 6;}}
+		if(!ComputeMixingTimeS(checkpoint.states[cell],transport[cell],tr,dx,ambient.GasDensity(),9.80665,false,steps[cell].mixingTimeS,&error,FireFDSMixingTimeSelected(EnvConfig()))){std::cerr<<error<<'\n';return 6;}}
 	const std::vector<double> cellVolume(cells,volume);const double chi=caseRecord.derived.effectiveRadiativeFraction;
 	const double Ta=caseRecord.derived.pilotAmbientTemperatureK;
 	double inventory=0.0,hotInventory=0.0;
 	for(std::size_t cell=0u;cell<cells;++cell){const double c=std::max(0.0,states[cell].constituent[MethaneCarbon])*volume;inventory+=c;if(states[cell].temperatureK>Tox)hotInventory+=c;}
 	std::printf("state %s t=%.3f s dt=%.5f s carbon_scale=%g yield=%g chi=%g cap=%g\n",argv[1],checkpoint.simulationTimeS,dt,carbonScale,
-		MethaneGrossSootYieldKGPerKGFuel(fuel),chi,cap);
+		MethaneGrossSootYieldKGPerKGFuel(fuel,MethaneGrossSootYieldOverrideKGPerKGFuel(EnvConfig())),chi,cap);
 	std::printf("soot inventory %.2f mg, %.3f of it in cells above %.0f K\n",inventory*1e6,hotInventory/inventory,Tox);
 	struct Arm{const char* name;double cap;int sheet;};
 	const Arm arms[4]={{"off",-1.0,0},{"soot radiation",cap,0},{"sheet gate",-1.0,1},{"both",cap,1}};
@@ -105,7 +108,8 @@ int main(int argc,char** argv){
 	for(int a=0;a<4;++a){
 		std::vector<MethaneSourcePacket> packets;RadiationEscapeFactor factor;double applied=0.0;
 		if(!BuildFrozenMethaneSourcePackets(states,steps,cellVolume,Ta,caseRecord.derived.referenceHeatReleaseRateW,chi,false,
-			fuel,fuel,opacity,packets,factor,&error,8u,true,arms[a].cap,arms[a].sheet,&applied)){std::cerr<<arms[a].name<<": "<<error<<'\n';return 7;}
+			fuel,fuel,opacity,packets,factor,&error,8u,true,arms[a].cap,arms[a].sheet,&applied,
+			MethaneSootSelfAbsorptionSetting(EnvConfig()),0u,0u,0u,nullptr,MethaneSootLspPrefactorSetting(EnvConfig()),MethaneSootLtbMixingCapSetting(EnvConfig()),MethaneSootLtbDiameterNMSetting(EnvConfig()),MethaneGrossSootYieldOverrideKGPerKGFuel(EnvConfig()))){std::cerr<<arms[a].name<<": "<<error<<'\n';return 7;}
 		double hrr=0,rad=0,formed=0,oxidised=0,share=0,band[5]={0,0,0,0,0},coolNumerator=0,coolWeight=0;std::size_t oxCells=0;
 		for(std::size_t cell=0u;cell<cells;++cell){const MethaneSourcePacket& p=packets[cell];
 			hrr+=(p.gasHeatReleaseWPerM3+p.sootHeatReleaseWPerM3)*volume;rad+=p.radiativeCoolingWPerM3*volume;

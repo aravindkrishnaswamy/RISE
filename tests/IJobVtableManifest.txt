@@ -384,3 +384,4 @@ virtual bool AddPhysicalDirectionalLight(const char*,const unsigned int,const do
 virtual bool AddHyLIoSSkinMaterial(const char*,const HyLIoSSkinMaterialConfig&){ return false;}
 virtual bool SetHyperspectralRadiometricRasterizer(const HyperspectralRadiometricConfig&){ return false;}
 virtual bool SetAnimationTemporalOptions(const AnimationTemporalConfig&){ return false;}
+virtual bool RemoveScalarPainter(const char*){ return false;}

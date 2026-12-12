@@ -11,6 +11,9 @@
 #define main FireSequenceSuiteMain
 #include R271_HARNESS_SOURCE
 #undef main
+// The run settings this tool's historical RISE_FIRE_* variables select (read once,
+// at the tool boundary; the fire library itself never reads the environment).
+static const RISE::FireRunConfig& EnvConfig(){static const RISE::FireRunConfig c=RISE::FireRunConfigFromEnvironment();return c;}
 namespace {
 int Run(const std::filesystem::path& checkpointPath,std::vector<double>& acc){
 		MethaneRunCheckpoint checkpoint;std::string error;
@@ -100,7 +103,7 @@ int Run(const std::filesystem::path& checkpointPath,std::vector<double>& acc){
 		  double* a=&acc[(band*2+zone)*8];a[7]+=1;
 		  const MethaneCellState& st=checkpoint.states[cell];const CellTransportEvaluation& e=transport[cell];
 		  const double avail=std::min(std::max(0.,st.constituent[MethaneCH4]),std::max(0.,st.constituent[MethaneO2])/s);if(!(avail>0.))continue;
-		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error))return 5;
+		  double tauR=0.;if(!ComputeMixingTimeS(st,e,tr,dx,ambient.GasDensity(),g,false,tauR,&error,FireFDSMixingTimeSelected(EnvConfig())))return 5;
 		  const double rho=st.GasDensity(),kF=std::pow((e.effectiveViscosityPaS/rho)/(0.1*dx),2.),fd=dx*dx/std::max(e.molecularDiffusivityM2PerS,1e-30),
 		   fu=0.4*dx/std::sqrt(2./3.*kF+1e-10),fg=std::sqrt(2.*dx/(g+1e-10)),fmin=std::max(1e-5,dx/100.);
 		  const double tauF=std::max(std::max(tr.ChemicalTimeS(),fmin),std::min({fd,fu,fg}));

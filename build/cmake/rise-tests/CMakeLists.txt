@@ -276,6 +276,38 @@ endif()
 # Per-test executable definition
 # -----------------------------------------------------------------------------
 
+# Tests whose own translation units compile with /fp:strict: reference arithmetic mirrors, compensated
+# sums and enclosure checks that must not be reassociated.  This is the Makefile's STRICT_FP_TESTS list
+# (build/make/rise/Makefile; tests/BuildParityTest.cpp compares the two).  FireSimulationSolverTest and
+# SSSNearUnityFresnelTest are deliberately not strict: their gates hold only for fast-math code with
+# FMA contraction.  FireProductionSolverTest is also left out: it fails when compiled strict
+# ("Metal applies one shared tuple limiter to a cancellation-sensitive affine row") and is not re-pinned.
+set(RISE_STRICT_FP_TESTS
+    FireOpticsPresetTest
+    PremixedFlame1DTest
+    PremixedBurner3DTest
+    PremixedChemQuadratureTest
+    PremixedStoveCrownTest
+    HyLIoSGeometrySumTest
+    HyLIoSParticleGeometrySuiteTest
+    HyLIoSAdjointAndSourceSuiteTest
+    HyperspectralOutputTest
+    RadiometricPrimitivesTest
+    FireProductionCalibrationTest
+    FireSequenceTest
+    FireCPUBackendTest
+    FireCPUMetalAgreementTest
+    FireCachePlaybackTest
+    FireCaseTest
+    FireFidelityProvenanceTest
+    FireParcelIgnitionTest
+    FireProductionAcceptedFuelBudgetTest
+    FireProductionProjectionTest
+    FireSimulationRecordsTest
+    FireSolverTest
+    FireWindowMetadataTest
+)
+
 foreach(test_src ${TEST_SOURCES})
     get_filename_component(test_name "${test_src}" NAME_WE)
 
@@ -349,18 +381,7 @@ foreach(test_src ${TEST_SOURCES})
         /wd4250                    # 'inherits via dominance' - benign with diamond inheritance
     )
 
-	if(test_name STREQUAL "FireProductionCalibrationTest" OR
-	   test_name STREQUAL "FireSequenceTest" OR
-	   test_name STREQUAL "FireOpticsPresetTest" OR
-	   test_name STREQUAL "PremixedFlame1DTest" OR
-	   test_name STREQUAL "PremixedBurner3DTest" OR
-	   test_name STREQUAL "PremixedChemQuadratureTest" OR
-	   test_name STREQUAL "PremixedStoveCrownTest" OR
-	   test_name STREQUAL "HyLIoSGeometrySumTest" OR
-	   test_name STREQUAL "HyLIoSParticleGeometrySuiteTest" OR
-	   test_name STREQUAL "HyLIoSAdjointAndSourceSuiteTest" OR
-	   test_name STREQUAL "HyperspectralOutputTest" OR
-	   test_name STREQUAL "RadiometricPrimitivesTest")
+	if(test_name IN_LIST RISE_STRICT_FP_TESTS)
 		target_compile_options(${test_name} PRIVATE /fp:strict)
 	endif()
 	if(test_name STREQUAL "ExpressionMemoTest")

@@ -12,6 +12,8 @@
 //      7. Three maintained build lists (+ informational VS2022) src/Library/ parity + MSVC /utf-8/ODR flags +
 //         project.pbxproj graph integrity
 //      8. Metal ARC contract on FireProduction*Mac.mm in project.pbxproj
+//      9. Strict-FP translation-unit parity (Makefile STRICT_FP_LIB_SRCS vs vcxproj,
+//         pbxproj, rise-android; STRICT_FP_TESTS vs rise-tests)
 //
 //  Split from SourceHygieneTest.cpp (dropping brittle prose/doc/GUI-substring
 //  policing while keeping every structural build & portability invariant).
@@ -27,6 +29,7 @@
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -122,6 +125,127 @@ static std::string StripCommentsPreservingLayout( const std::string& src )
 	return out;
 }
 
+
+// ---- Strict-FP translation-unit parity helpers (see the "Strict-FP parity" block in main) ----
+
+static std::vector<std::string> SplitWhitespace( const std::string& s )
+{
+	std::vector<std::string> out;
+	std::istringstream is( s );
+	std::string tok;
+	while( is >> tok ) { out.push_back( tok ); }
+	return out;
+}
+
+// The tokens of a Makefile `NAME = a \ b \ c` assignment (backslash continuations, no comments inside).
+// Fails when NAME is assigned more than once or with an operator other than plain `=` (`+=`, `:=`, `?=`, `!=`),
+// so a later line cannot silently extend or replace the list this test checks.
+static bool MakefileVariableTokens( const std::string& makefile, const std::string& name, std::vector<std::string>& tokens )
+{
+	std::istringstream is( makefile );
+	std::string line;
+	int assignments = 0;
+	bool plain = true;
+	while( std::getline( is, line ) ) {
+		if( line.compare( 0, name.size(), name ) != 0 ) { continue; }
+		std::size_t p = name.size();
+		if( p < line.size() && line[p] != ' ' && line[p] != '\t' && line[p] != '=' && line[p] != '+' && line[p] != ':' && line[p] != '?' && line[p] != '!' ) { continue; }
+		while( p < line.size() && ( line[p] == ' ' || line[p] == '\t' ) ) { ++p; }
+		std::string op;
+		while( p < line.size() && line[p] != '=' && ( line[p] == '+' || line[p] == ':' || line[p] == '?' || line[p] == '!' ) ) { op += line[p++]; }
+		if( p >= line.size() || line[p] != '=' ) { continue; }
+		++assignments;
+		if( !op.empty() ) { plain = false; }
+		std::string value = line.substr( p + 1 );
+		while( !value.empty() && value.back() == '\\' ) {
+			value.pop_back();
+			std::string next;
+			if( !std::getline( is, next ) ) { break; }
+			value += " " + next;
+		}
+		if( assignments == 1 ) { tokens = SplitWhitespace( value ); }
+	}
+	return assignments == 1 && plain;
+}
+
+// The recipe (tab-indented lines) of the Makefile rule whose header line starts with `header`; empty if absent.
+static std::string MakefileRecipe( const std::string& makefile, const std::string& header )
+{
+	std::istringstream is( makefile );
+	std::string line, recipe;
+	bool found = false;
+	while( std::getline( is, line ) ) {
+		if( !found ) { if( line.compare( 0, header.size(), header ) == 0 ) { found = true; } continue; }
+		if( line.empty() || line[0] != '\t' ) { break; }
+		recipe += line + "\n";
+	}
+	return recipe;
+}
+
+static bool Contains( const std::string& hay, const std::string& needle ) { return hay.find( needle ) != std::string::npos; }
+
+static std::string CollapseWhitespace( const std::string& s )
+{
+	std::string out;
+	bool space = false;
+	for( char c : s ) {
+		if( std::isspace( static_cast<unsigned char>( c ) ) ) { space = true; continue; }
+		if( space && !out.empty() ) { out += ' '; }
+		space = false;
+		out += c;
+	}
+	return out;
+}
+
+// CMake text with `# ...` comments removed (the files checked here keep no '#' inside strings).
+static std::string StripCMakeComments( const std::string& s )
+{
+	std::string out;
+	std::istringstream is( s );
+	std::string line;
+	while( std::getline( is, line ) ) {
+		const std::size_t h = line.find( '#' );
+		out += ( h == std::string::npos ? line : line.substr( 0, h ) ) + "\n";
+	}
+	return out;
+}
+
+static std::size_t CountOccurrences( const std::string& hay, const std::string& needle )
+{
+	std::size_t n = 0;
+	for( std::size_t p = hay.find( needle ); p != std::string::npos; p = hay.find( needle, p + needle.size() ) ) { ++n; }
+	return n;
+}
+
+// The quoted/bare items of a CMake `set(NAME item item ...)` (NAME must end at whitespace), with a leading
+// "${RISE_LIB}/" removed.  Fails if NAME is set more than once.
+static bool CMakeSetItems( const std::string& cmakeRaw, const std::string& name, std::vector<std::string>& items )
+{
+	const std::string cmake = StripCMakeComments( cmakeRaw );   // a `# comment (with parens)` must not end the set()
+	const std::string key = "set(" + name;
+	int sets = 0;
+	for( std::size_t p = cmake.find( key ); p != std::string::npos; p = cmake.find( key, p + 1 ) ) {
+		const std::size_t after = p + key.size();
+		if( ( p > 0 && cmake[p - 1] != '\n' ) || after >= cmake.size() || !std::isspace( static_cast<unsigned char>( cmake[after] ) ) ) { continue; }
+		const std::size_t close = cmake.find( ')', p );
+		if( close == std::string::npos ) { return false; }
+		if( ++sets > 1 ) { return false; }
+		for( std::string tok : SplitWhitespace( cmake.substr( after, close - after ) ) ) {
+			if( tok.size() >= 2 && tok.front() == '"' && tok.back() == '"' ) { tok = tok.substr( 1, tok.size() - 2 ); }
+			const std::string lib = "${RISE_LIB}/";
+			if( tok.compare( 0, lib.size(), lib ) == 0 ) { tok = tok.substr( lib.size() ); }
+			items.push_back( tok );
+		}
+	}
+	return sets == 1;
+}
+
+static std::string Join( const std::set<std::string>& s )
+{
+	std::string out;
+	for( const std::string& e : s ) { out += ( out.empty() ? "" : ", " ) + e; }
+	return out;
+}
 
 int main()
 {
@@ -961,6 +1085,340 @@ int main()
 		WindowsInfo( visualStudio.find("<DisableFastUpToDateCheck>true</DisableFastUpToDateCheck>") != std::string::npos &&
 			visualStudio.find("generate_renderer_build_identity_header.py") != std::string::npos,
 			"Windows referenced-library builds always regenerate checkout-wide build identity" );
+	}
+
+	// Strict-FP parity (Phase 0 slice 3): the Makefile's STRICT_FP_LIB_SRCS / STRICT_FP_LIB_MM_SRCS is the single
+	// list of library translation units compiled without fast-math or FP contraction (production librise.a and the
+	// test library both derive from it).  Library.vcxproj (Strict FP + NotUsing PCH), project.pbxproj (all targets)
+	// and rise-android/CMakeLists.txt must carry the same set.  The few differences that exist TODAY are recorded
+	// below as known gaps: closing one changes that platform's production numerics, so it needs the owner's
+	// approval, and the check fails the moment a gap is closed so the entry gets deleted.
+	{
+		const std::string makefile = SlurpFile( repoRoot/"build"/"make"/"rise"/"Makefile" );
+		const std::string androidCmake = SlurpFile( repoRoot/"build"/"cmake"/"rise-android"/"CMakeLists.txt" );
+		const std::string testsCmake = SlurpFile( repoRoot/"build"/"cmake"/"rise-tests"/"CMakeLists.txt" );
+		const std::string vcxAll = SlurpFile( repoRoot/"build"/"VS2022"/"Library"/"Library.vcxproj" );
+		const std::string pbxTxt = SlurpFile( repoRoot/"build"/"XCode"/"rise"/"rise.xcodeproj"/"project.pbxproj" );
+
+		std::vector<std::string> cppTokens, mmTokens;
+		const bool haveLists = MakefileVariableTokens( makefile, "STRICT_FP_LIB_SRCS", cppTokens ) &&
+			MakefileVariableTokens( makefile, "STRICT_FP_LIB_MM_SRCS", mmTokens );
+		Check( haveLists && !cppTokens.empty() && !mmTokens.empty(), "strict-fp: Makefile defines STRICT_FP_LIB_SRCS and STRICT_FP_LIB_MM_SRCS" );
+
+		const std::set<std::string> strictCpp( cppTokens.begin(), cppTokens.end() );
+		const std::set<std::string> strictMm( mmTokens.begin(), mmTokens.end() );
+		Check( strictCpp.size() == cppTokens.size() && strictMm.size() == mmTokens.size(), "strict-fp: Makefile strict lists have no duplicates" );
+		Check( std::is_sorted( cppTokens.begin(), cppTokens.end() ) && std::is_sorted( mmTokens.begin(), mmTokens.end() ),
+			"strict-fp: Makefile strict lists are sorted (one path per line)" );
+		{
+			std::vector<std::string> missing;
+			for( const std::string& f : cppTokens ) { if( f.size() < 5 || f.substr( f.size() - 4 ) != ".cpp" || !fs::exists( repoRoot/"src"/"Library"/f ) ) missing.push_back( f ); }
+			for( const std::string& f : mmTokens ) { if( f.size() < 4 || f.substr( f.size() - 3 ) != ".mm" || !fs::exists( repoRoot/"src"/"Library"/f ) ) missing.push_back( f ); }
+			for( const std::string& m : missing ) { std::cout << "  strict-fp list entry is not a source file: " << m << std::endl; }
+			Check( missing.empty(), "strict-fp: every STRICT_FP_LIB_SRCS / _MM_SRCS entry is a .cpp / .mm under src/Library" );
+		}
+
+		// Production, test-library and strict-test rules: header AND recipe (strict flags, right compile mode).
+		{
+			struct RuleCheck { const char* header; const char* what; bool objc; };
+			const RuleCheck rules[] = {
+				{ "$(STRICT_FP_LIB_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.cpp", "production .cpp strict rule", false },
+				{ "$(STRICT_FP_LIB_MM_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.mm", "production .mm strict rule", true },
+				{ "$(filter $(OBJTESTLIB),$(TEST_SAFE_FP32_OBJS)) : $(TESTOBJ_DIR)%.o : ../../../%.cpp", "test-library .cpp strict rule", false },
+				{ "$(filter $(OBJTESTLIB),$(TEST_SAFE_FP32_MM_OBJS)) : $(TESTOBJ_DIR)%.o : ../../../%.mm", "test-library .mm strict rule", true },
+				{ "$(addsuffix .o,$(addprefix $(PATHTESTS),$(STRICT_FP_TESTS))) : $(PATHTESTS)%.o : $(PATHTESTS)%.cpp", "STRICT_FP_TESTS strict rule", false } };
+			for( const RuleCheck& r : rules ) {
+				const std::string recipe = MakefileRecipe( makefile, r.header );
+				Check( !recipe.empty() && Contains( recipe, "-fno-fast-math" ) && Contains( recipe, "-ffp-contract=off" ) &&
+					Contains( recipe, "filter-out -ffast-math" ) && Contains( recipe, "-c $< -o $@" ) &&
+					( !r.objc || ( Contains( recipe, "-x objective-c++" ) && Contains( recipe, "-fobjc-arc" ) ) ),
+					std::string( "strict-fp: " ) + r.what + " has its header and a strict-flag recipe" );
+			}
+		}
+		Check( makefile.find( "TEST_SAFE_FP32_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_SRCS:.cpp=.o))" ) != std::string::npos &&
+			makefile.find( "TEST_SAFE_FP32_MM_OBJS = $(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_MM_SRCS:.mm=.o))" ) != std::string::npos &&
+			makefile.find( "STRICT_FP_LIB_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o))" ) != std::string::npos &&
+			makefile.find( "STRICT_FP_LIB_MM_OBJS = $(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o))" ) != std::string::npos,
+			"strict-fp: object lists (production and test library) derive from STRICT_FP_LIB_SRCS / _MM_SRCS" );
+		// Allow-list (a): every non-comment Makefile line that mentions -fno-fast-math / -ffp-contract must be the
+		// recipe of one of the known strict rules.  Backslash-split recipes and comments above a header are fine.
+		{
+			std::string joined;   // backslash continuations folded into one line
+			for( std::size_t i = 0; i < makefile.size(); ++i ) {
+				if( makefile[i] == '\\' && i + 1 < makefile.size() && makefile[i + 1] == '\n' ) { joined += ' '; ++i; continue; }
+				joined += makefile[i];
+			}
+			const std::set<std::string> allowedHeaders = {
+				"$(STRICT_FP_LIB_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.cpp",
+				"$(STRICT_FP_LIB_MM_OBJS) : $(PATHLIBRARY)%.o : $(PATHLIBRARY)%.mm",
+				"$(filter $(OBJTESTLIB),$(TEST_SAFE_FP32_OBJS)) : $(TESTOBJ_DIR)%.o : ../../../%.cpp",
+				"$(filter $(OBJTESTLIB),$(TEST_SAFE_FP32_MM_OBJS)) : $(TESTOBJ_DIR)%.o : ../../../%.mm",
+				"$(addsuffix .o,$(addprefix $(PATHTESTS),$(STRICT_FP_TESTS))) : $(PATHTESTS)%.o : $(PATHTESTS)%.cpp $(TEST_MODE_STAMP)",
+				"$(PATHTOOLS)fire_simulator.o : $(PATHTOOLS)fire_simulator.cpp",
+				"$(PATHTESTS)fire_production_fp64/%.o : $(PATHTESTS)fire_production_fp64/%.cpp",
+				"$(PATHTESTS)fire_production_trace/%.o : $(PATHTESTS)fire_production_trace/%.cpp" };
+			std::vector<std::string> stray, badFlag;
+			std::istringstream is( joined );
+			std::string line, header;
+			while( std::getline( is, line ) ) {
+				const std::size_t f = line.find_first_not_of( " \t" );
+				if( f == std::string::npos || line[f] == '#' ) { continue; }
+				const bool recipe = line[0] == '\t';
+				if( !recipe ) { header = CollapseWhitespace( line ); }
+				if( !Contains( line, "-fno-fast-math" ) && !Contains( line, "-ffp-contract" ) ) { continue; }
+				if( !recipe || !allowedHeaders.count( header ) ) { stray.push_back( CollapseWhitespace( line ).substr( 0, 120 ) ); continue; }
+				// (c) a strict recipe never turns fast-math or fast/on contraction back on.
+				std::string r = line;
+				const std::string keep = "filter-out -ffast-math,";
+				for( std::size_t k = r.find( keep ); k != std::string::npos; k = r.find( keep ) ) { r.erase( k, keep.size() ); }
+				if( Contains( r, "-ffast-math" ) || Contains( r, "-ffp-contract=fast" ) || Contains( r, "-ffp-contract=on" ) ||
+					Contains( r, "/fp:fast" ) ) { badFlag.push_back( header ); }
+			}
+			for( const std::string& s : stray ) { std::cout << "  strict-fp flags outside the known strict recipes: " << s << std::endl; }
+			for( const std::string& s : badFlag ) { std::cout << "  strict-fp recipe re-enables fast math / contraction: " << s << std::endl; }
+			Check( stray.empty(), "strict-fp: -fno-fast-math / -ffp-contract appear only in the known strict Makefile recipes" );
+			Check( badFlag.empty(), "strict-fp: no strict Makefile recipe re-enables -ffast-math or -ffp-contract=fast/on" );
+		}
+		// Allow-list (b): the strict variables are assigned exactly once, in the canonical form, at column 0 with
+		// plain `=` (no +=, :=, ?=, override/export prefix, define, target-specific assignment).
+		{
+			const std::map<std::string, std::string> canonical = {
+				{ "STRICT_FP_LIB_SRCS", "" }, { "STRICT_FP_LIB_MM_SRCS", "" }, { "STRICT_FP_TESTS", "" },
+				{ "STRICT_FP_LIB_OBJS", "$(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_SRCS:.cpp=.o))" },
+				{ "STRICT_FP_LIB_MM_OBJS", "$(addprefix $(PATHLIBRARY),$(STRICT_FP_LIB_MM_SRCS:.mm=.o))" },
+				{ "TEST_SAFE_FP32_OBJS", "$(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_SRCS:.cpp=.o))" },
+				{ "TEST_SAFE_FP32_MM_OBJS", "$(addprefix $(TESTOBJ_DIR)src/Library/,$(STRICT_FP_LIB_MM_SRCS:.mm=.o))" },
+				{ "STRICT_FP_LIBRARY_FLAG_TESTS", "FireProductionCalibrationTest FireSequenceTest" },
+				{ "STRICT_FP_TEST_CPPFLAGS_FOR", "$(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CPPFLAGS),$(call TEST_CPPFLAGS_FOR,$(1)))" },
+				{ "STRICT_FP_TEST_CXXFLAGS_FOR", "$(if $(filter $(1),$(STRICT_FP_LIBRARY_FLAG_TESTS)),$(CXXFLAGS),$(call TEST_CXXFLAGS_FOR,$(1)))" } };
+			const std::regex assign( "(STRICT_FP_[A-Za-z0-9_]*|TEST_SAFE_FP32_[A-Za-z0-9_]*)[ \\t]*([:+?!]*)=" );
+			const std::regex defineRe( "^[ \\t]*define[ \\t]+(STRICT_FP_|TEST_SAFE_FP32_)" );
+			std::map<std::string, int> seen;
+			std::vector<std::string> bad;
+			std::istringstream is( makefile );
+			std::string line;
+			while( std::getline( is, line ) ) {
+				const std::size_t f = line.find_first_not_of( " \t" );
+				if( f == std::string::npos || line[f] == '#' ) { continue; }
+				if( std::regex_search( line, defineRe ) ) { bad.push_back( line ); continue; }
+				for( std::sregex_iterator it( line.begin(), line.end(), assign ), end; it != end; ++it ) {
+					const std::string name = ( *it )[1].str();
+					const bool ok = it->position( 0 ) == 0 && ( *it )[2].str().empty() && canonical.count( name );
+					if( !ok ) { bad.push_back( line ); continue; }
+					++seen[name];
+					const std::string& want = canonical.at( name );
+					if( !want.empty() ) {
+						std::string value = line.substr( it->position( 0 ) + it->length( 0 ) );
+						if( CollapseWhitespace( value ) != want ) { bad.push_back( line ); }
+					}
+				}
+			}
+			for( const auto& c : canonical ) { if( seen[c.first] != 1 ) { bad.push_back( c.first + " assigned " + std::to_string( seen[c.first] ) + " times" ); } }
+			for( const std::string& s : bad ) { std::cout << "  strict-fp non-canonical assignment: " << s << std::endl; }
+			Check( bad.empty(), "strict-fp: STRICT_FP_* / TEST_SAFE_FP32_* are assigned once each, in canonical form" );
+		}
+
+		// Xcode: every PBXBuildFile of a strict file (all targets) carries the flags, and no other file does.
+		{
+			std::set<std::string> pbxStrict;
+			std::set<std::string> expectedBase;
+			for( const std::string& f : strictCpp ) { expectedBase.insert( fs::path( f ).filename().string() ); }
+			for( const std::string& f : strictMm ) { expectedBase.insert( fs::path( f ).filename().string() ); }
+			std::map<std::string, int> okLines, badLines;
+			std::istringstream is( pbxTxt );
+			std::string line;
+			while( std::getline( is, line ) ) {
+				const std::size_t inSrc = line.find( " in Sources */ = {isa = PBXBuildFile;" );
+				if( inSrc == std::string::npos ) { continue; }
+				const std::size_t cm = line.rfind( "/* ", inSrc );
+				if( cm == std::string::npos ) { continue; }
+				const std::string base = line.substr( cm + 3, inSrc - ( cm + 3 ) );
+				const bool strict = line.find( "-fno-fast-math" ) != std::string::npos && line.find( "-ffp-contract=off" ) != std::string::npos &&
+					line.find( "-ffast-math" ) == std::string::npos && line.find( "-ffp-contract=fast" ) == std::string::npos &&
+					line.find( "-ffp-contract=on" ) == std::string::npos;
+				const bool anyStrictFlag = line.find( "-fno-fast-math" ) != std::string::npos || line.find( "-ffp-contract=off" ) != std::string::npos;
+				if( expectedBase.count( base ) ) { ( strict ? okLines : badLines )[base]++; }
+				else if( anyStrictFlag ) { pbxStrict.insert( base ); }
+			}
+			std::set<std::string> notStrict, notFound;
+			for( const std::string& b : expectedBase ) {
+				if( badLines[b] > 0 ) { notStrict.insert( b ); }
+				if( okLines[b] == 0 ) { notFound.insert( b ); }
+			}
+			if( !notStrict.empty() ) { std::cout << "  pbxproj build file not strict: " << Join( notStrict ) << std::endl; }
+			if( !notFound.empty() ) { std::cout << "  pbxproj strict file missing: " << Join( notFound ) << std::endl; }
+			if( !pbxStrict.empty() ) { std::cout << "  pbxproj strict but not in STRICT_FP_LIB lists: " << Join( pbxStrict ) << std::endl; }
+			Check( notStrict.empty() && notFound.empty() && pbxStrict.empty(),
+				"strict-fp: project.pbxproj strict set (every target) == STRICT_FP_LIB_SRCS + STRICT_FP_LIB_MM_SRCS" );
+		}
+
+		// Library.vcxproj: Strict FP and NotUsing PCH for exactly the strict .cpp TUs (the .mm ones are macOS-only).
+		// Known gaps (owner approval needed: these are /fp:precise on Windows today): the fire-adjacent tables,
+		// records, optics, sequence, cache and schema TUs.  Extra: the Windows stub of a strict Metal TU.
+		const std::set<std::string> vcxKnownGap = {
+			"Simulation/Fire/FireParameterSchema.cpp", "Utilities/FireOptics.cpp", "Utilities/FireProductionTables.cpp",
+			"Utilities/FireSequence.cpp", "Utilities/FireSequenceCache.cpp", "Utilities/FireSimulationRecords.cpp" };
+		const std::set<std::string> vcxExtra = { "Utilities/FireProductionProjectionUnsupported.cpp" };
+		{
+			// Only plain, unconditional <FloatingPointModel>Strict</...> elements inside <ClCompile>, never in an
+			// ItemDefinitionGroup (a conditional or project-wide model would make the per-TU comparison below lie).
+			const std::size_t all = CountOccurrences( vcxAll, "<FloatingPointModel" );
+			Check( all == CountOccurrences( vcxAll, "<FloatingPointModel>Strict</FloatingPointModel>" ),
+				"strict-fp: every <FloatingPointModel> in Library.vcxproj is a plain, unconditional Strict element" );
+			bool inDefaults = false;
+			for( std::size_t g = vcxAll.find( "<ItemDefinitionGroup" ); g != std::string::npos; g = vcxAll.find( "<ItemDefinitionGroup", g + 1 ) ) {
+				const std::size_t e = vcxAll.find( "</ItemDefinitionGroup>", g );
+				if( e == std::string::npos || vcxAll.substr( g, e - g ).find( "<FloatingPointModel" ) != std::string::npos ) { inDefaults = true; }
+			}
+			Check( !inDefaults, "strict-fp: Library.vcxproj sets no FloatingPointModel inside an ItemDefinitionGroup" );
+			Check( std::includes( strictCpp.begin(), strictCpp.end(), vcxKnownGap.begin(), vcxKnownGap.end() ),
+				"strict-fp: vcxproj known gaps are all members of STRICT_FP_LIB_SRCS" );
+		}
+		{
+			std::set<std::string> vcxStrict, vcxStrictNoPch, vcxAllTus, vcxStrictBad;
+			std::size_t pos = 0;
+			const std::string prefix = "..\\..\\..\\src\\Library\\";
+			while( ( pos = vcxAll.find( "<ClCompile Include=\"", pos ) ) != std::string::npos ) {
+				const std::size_t q1 = pos + 20;
+				const std::size_t q2 = vcxAll.find( '"', q1 );
+				if( q2 == std::string::npos ) break;
+				std::string inc = vcxAll.substr( q1, q2 - q1 );
+				const std::size_t tagClose = vcxAll.find( '>', q2 );
+				if( tagClose == std::string::npos ) break;
+				std::string meta;
+				if( vcxAll[tagClose - 1] != '/' ) {
+					const std::size_t endTag = vcxAll.find( "</ClCompile>", tagClose );
+					if( endTag == std::string::npos ) break;
+					meta = vcxAll.substr( tagClose + 1, endTag - ( tagClose + 1 ) );
+					pos = endTag + 12;
+				} else {
+					pos = tagClose + 1;
+				}
+				if( inc.compare( 0, prefix.size(), prefix ) != 0 ) { continue; }
+				inc = inc.substr( prefix.size() );
+				for( char& ch : inc ) { if( ch == '\\' ) ch = '/'; }
+				vcxAllTus.insert( inc );
+				if( meta.find( "<FloatingPointModel>Strict</FloatingPointModel>" ) != std::string::npos ) {
+					vcxStrict.insert( inc );
+					// (c) no fast model in any form, exactly one model element, no conditional PCH on a strict item.
+					if( meta.find( "/fp:fast" ) != std::string::npos || meta.find( "<FloatingPointModel>Fast" ) != std::string::npos ||
+						CountOccurrences( meta, "<FloatingPointModel" ) != 1 || meta.find( "<PrecompiledHeader Condition" ) != std::string::npos ) {
+						vcxStrictBad.insert( inc );
+					}
+					if( meta.find( "<PrecompiledHeader>NotUsing</PrecompiledHeader>" ) == std::string::npos ) { vcxStrictNoPch.insert( inc ); }
+				}
+			}
+			std::set<std::string> expected = strictCpp;
+			for( const std::string& g : vcxKnownGap ) { expected.erase( g ); }
+			for( const std::string& e : vcxExtra ) { expected.insert( e ); }
+			std::set<std::string> missing, unexpected, closedGaps;
+			for( const std::string& e : expected ) { if( !vcxStrict.count( e ) ) missing.insert( e ); }
+			for( const std::string& s : vcxStrict ) { if( !expected.count( s ) ) unexpected.insert( s ); }
+			for( const std::string& g : vcxKnownGap ) { if( vcxStrict.count( g ) ) closedGaps.insert( g ); }
+			if( !missing.empty() ) { std::cout << "  vcxproj not strict: " << Join( missing ) << std::endl; }
+			if( !unexpected.empty() ) { std::cout << "  vcxproj strict but not in the Makefile list: " << Join( unexpected ) << std::endl; }
+			if( !closedGaps.empty() ) { std::cout << "  vcxproj known gap closed (delete it from vcxKnownGap): " << Join( closedGaps ) << std::endl; }
+			if( !vcxStrictNoPch.empty() ) { std::cout << "  vcxproj strict TU still uses the PCH (C4651-C4653): " << Join( vcxStrictNoPch ) << std::endl; }
+			Check( missing.empty() && unexpected.empty() && closedGaps.empty(),
+				"strict-fp: Library.vcxproj Strict FP set == STRICT_FP_LIB_SRCS (minus recorded gaps)" );
+			Check( vcxStrictNoPch.empty(), "strict-fp: every Strict FP TU in Library.vcxproj is NotUsing PCH" );
+			if( !vcxStrictBad.empty() ) { std::cout << "  vcxproj strict item with /fp:fast, a second model or a conditional PCH: " << Join( vcxStrictBad ) << std::endl; }
+			Check( vcxStrictBad.empty() && vcxAll.find( "/fp:fast" ) == std::string::npos,
+				"strict-fp: no /fp:fast (AdditionalOptions or otherwise) and no conditional PCH or second model on a strict Library.vcxproj item" );
+			std::set<std::string> notInVcx;
+			for( const std::string& g : vcxKnownGap ) { if( !vcxAllTus.count( g ) ) notInVcx.insert( g ); }
+			Check( notInVcx.empty(), "strict-fp: known vcxproj gap entries are real Library.vcxproj TUs" );
+		}
+
+		// rise-android: RISE_STRICT_FP_LIB_SRCS.  Known gaps (owner approval needed: fast-math on Android today).
+		{
+			const std::set<std::string> androidKnownGap = {
+				"Simulation/Fire/FireCondensableStream.cpp", "Simulation/Fire/FireParameterSchema.cpp",
+				"Simulation/Fire/PremixedBurnerSolver.cpp", "Simulation/Fire/PremixedChemistry.cpp",
+				"Simulation/Fire/PremixedProjection.cpp", "Simulation/Fire/PremixedVenturiModel.cpp",
+				"Utilities/FireOptics.cpp", "Utilities/FireProductionTables.cpp", "Utilities/FireSequence.cpp",
+				"Utilities/FireSequenceCache.cpp", "Utilities/FireSimulationRecords.cpp",
+				"Utilities/PremixedChemistryRecords.cpp" };
+			Check( std::includes( strictCpp.begin(), strictCpp.end(), androidKnownGap.begin(), androidKnownGap.end() ),
+				"strict-fp: Android known gaps are all members of STRICT_FP_LIB_SRCS" );
+			std::vector<std::string> items;
+			const bool have = CMakeSetItems( androidCmake, "RISE_STRICT_FP_LIB_SRCS", items );
+			Check( have && !items.empty(), "strict-fp: rise-android defines RISE_STRICT_FP_LIB_SRCS" );
+			const std::set<std::string> got( items.begin(), items.end() );
+			std::set<std::string> expected = strictCpp;
+			for( const std::string& g : androidKnownGap ) { expected.erase( g ); }
+			std::set<std::string> missing, unexpected, closedGaps;
+			for( const std::string& e : expected ) { if( !got.count( e ) ) missing.insert( e ); }
+			for( const std::string& s : got ) { if( !expected.count( s ) ) unexpected.insert( s ); }
+			for( const std::string& g : androidKnownGap ) { if( got.count( g ) ) closedGaps.insert( g ); }
+			if( !missing.empty() ) { std::cout << "  android not strict: " << Join( missing ) << std::endl; }
+			if( !unexpected.empty() ) { std::cout << "  android strict but not in the Makefile list: " << Join( unexpected ) << std::endl; }
+			if( !closedGaps.empty() ) { std::cout << "  android known gap closed (delete it from androidKnownGap): " << Join( closedGaps ) << std::endl; }
+			Check( have && missing.empty() && unexpected.empty() && closedGaps.empty(),
+				"strict-fp: rise-android strict set == STRICT_FP_LIB_SRCS (minus recorded gaps)" );
+			// The one call, as one string, in non-comment text; no other strict option or list extension in the file.
+			const std::string code = CollapseWhitespace( StripCMakeComments( androidCmake ) );
+			Check( Contains( code, "set_source_files_properties(${RISE_STRICT_FP_LIB_SRCS} PROPERTIES COMPILE_OPTIONS \"-fno-fast-math;-ffp-contract=off\" )" ) &&
+				CountOccurrences( code, "-fno-fast-math" ) == 1 && CountOccurrences( code, "-ffp-contract=off" ) == 1 &&
+				!Contains( code, "list(APPEND RISE_STRICT_FP_LIB_SRCS" ) && !Contains( code, "list (APPEND RISE_STRICT_FP_LIB_SRCS" ),
+				"strict-fp: rise-android applies the strict flags to RISE_STRICT_FP_LIB_SRCS in one call, with no other strict flag or list extension" );
+			// (d) no other per-source property call may touch a strict file (or the strict list).
+			{
+				const std::string canonicalCall = "set_source_files_properties(${RISE_STRICT_FP_LIB_SRCS} PROPERTIES COMPILE_OPTIONS \"-fno-fast-math;-ffp-contract=off\" )";
+				std::vector<std::string> touching;
+				for( const char* fn : { "set_source_files_properties(", "set_property(SOURCE", "set_property( SOURCE" } ) {
+					for( std::size_t p = code.find( fn ); p != std::string::npos; p = code.find( fn, p + 1 ) ) {
+						const std::size_t close = code.find( ')', p );
+						const std::string call = code.substr( p, close == std::string::npos ? std::string::npos : close - p + 1 );
+						if( call == canonicalCall ) { continue; }
+						bool hit = Contains( call, "RISE_STRICT_FP_LIB_SRCS" );
+						for( const std::string& f : strictCpp ) { hit = hit || Contains( call, "/" + f ); }
+						if( hit ) { touching.push_back( call.substr( 0, 100 ) ); }
+					}
+				}
+				for( const std::string& s : touching ) { std::cout << "  android other per-source call names a strict file: " << s << std::endl; }
+				Check( touching.empty(), "strict-fp: no other rise-android per-source property call names a strict file" );
+			}
+		}
+
+		// Strict tests: Makefile STRICT_FP_TESTS == rise-tests RISE_STRICT_FP_TESTS; the FMA-pinned tests stay out.
+		{
+			std::vector<std::string> mkTests, cmTests, ltoTests;
+			const bool haveMk = MakefileVariableTokens( makefile, "STRICT_FP_TESTS", mkTests );
+			const bool haveCm = CMakeSetItems( testsCmake, "RISE_STRICT_FP_TESTS", cmTests );
+			const bool haveLto = MakefileVariableTokens( makefile, "TESTS_LINK_LTO", ltoTests );
+			Check( haveMk && haveCm && !mkTests.empty(), "strict-fp: Makefile STRICT_FP_TESTS and rise-tests RISE_STRICT_FP_TESTS exist" );
+			const std::set<std::string> a( mkTests.begin(), mkTests.end() ), b( cmTests.begin(), cmTests.end() );
+			std::set<std::string> onlyMk, onlyCm;
+			for( const std::string& s : a ) { if( !b.count( s ) ) onlyMk.insert( s ); }
+			for( const std::string& s : b ) { if( !a.count( s ) ) onlyCm.insert( s ); }
+			if( !onlyMk.empty() ) { std::cout << "  STRICT_FP_TESTS only in Makefile: " << Join( onlyMk ) << std::endl; }
+			if( !onlyCm.empty() ) { std::cout << "  STRICT_FP_TESTS only in rise-tests: " << Join( onlyCm ) << std::endl; }
+			Check( haveMk && haveCm && onlyMk.empty() && onlyCm.empty(), "strict-fp: Makefile STRICT_FP_TESTS == rise-tests RISE_STRICT_FP_TESTS" );
+			Check( Contains( CollapseWhitespace( StripCMakeComments( testsCmake ) ),
+				"if(test_name IN_LIST RISE_STRICT_FP_TESTS) target_compile_options(${test_name} PRIVATE /fp:strict) endif()" ),
+				"strict-fp: rise-tests applies /fp:strict to tests IN_LIST RISE_STRICT_FP_TESTS" );
+			// (e) /fp:strict / /fp:fast nowhere else than the IN_LIST block and the two fp64/trace mirror source sets.
+			{
+				std::string rest = CollapseWhitespace( StripCMakeComments( testsCmake ) );
+				const char* allowed[] = {
+					"if(test_name IN_LIST RISE_STRICT_FP_TESTS) target_compile_options(${test_name} PRIVATE /fp:strict) endif()",
+					"set_source_files_properties(${FIRE_PRODUCTION_FP64_SOURCES} PROPERTIES COMPILE_OPTIONS \"/fp:strict\")",
+					"set_source_files_properties(${FIRE_PRODUCTION_TRACE_SOURCES} PROPERTIES COMPILE_OPTIONS \"/fp:strict\")" };
+				int removed = 0;
+				for( const char* a : allowed ) {
+					const std::size_t k = rest.find( a );
+					if( k != std::string::npos ) { rest.erase( k, std::string( a ).size() ); ++removed; }
+				}
+				Check( removed == 3 && !Contains( rest, "/fp:" ), "strict-fp: rise-tests has no /fp: option outside the IN_LIST block and the two fp64/trace mirror source sets" );
+			}
+			bool allExist = true;
+			for( const std::string& s : a ) { allExist = allExist && fs::exists( testsDir/( s + ".cpp" ) ); }
+			Check( allExist, "strict-fp: every strict test has a tests/<Name>.cpp" );
+			Check( !a.count( "FireSimulationSolverTest" ) && !a.count( "SSSNearUnityFresnelTest" ) &&
+				haveLto && std::find( ltoTests.begin(), ltoTests.end(), "FireSimulationSolverTest" ) != ltoTests.end(),
+				"strict-fp: FireSimulationSolverTest stays FMA-pinned (TESTS_LINK_LTO, not strict)" );
+		}
 	}
 
 	// ---- Start-screen starter-template sync (docs/gui/APPROACHABILITY_FOUNDATION.md)
