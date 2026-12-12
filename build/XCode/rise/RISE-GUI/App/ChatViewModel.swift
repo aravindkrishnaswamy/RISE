@@ -551,8 +551,17 @@ final class ChatViewModel: ObservableObject {
     /// 5 minutes or was cleared by Revoke).
     func refreshHarnessRootRequest() {
         let next = RISEHarnessEndpointBridge.shared.pendingRootRequest()
-        if next?.requestId != harnessRootRequest?.requestId { harnessRootRequest = next }
+        guard next?.requestId != harnessRootRequest?.requestId else { return }
+        harnessRootRequest = next
+        // The user is usually in another app when a harness asks: bounce the
+        // Dock icon until they come to RISE (macOS stops it on activation),
+        // and stop it if the request is answered, expires or is revoked first.
+        let app = NSApplication.shared
+        if let id = harnessRootAttention { app.cancelUserAttentionRequest(id); harnessRootAttention = nil }
+        if next != nil && !app.isActive { harnessRootAttention = app.requestUserAttention(.criticalRequest) }
     }
+    /// The Dock bounce for the pending folder request (nil = none).
+    private var harnessRootAttention: Int? = nil
 
     /// The user's answer.  Allow makes the folder the harness's project
     /// root (until Revoke or quit); the harness's next identical call goes
