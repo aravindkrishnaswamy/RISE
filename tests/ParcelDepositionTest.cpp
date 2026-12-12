@@ -79,6 +79,88 @@ bool Advance(const SubstanceRecord& s,const GridDomain& d,ParcelState& state,std
  std::string e;const bool ok=AdvanceDepositedParcels(s,d,state,cells,substep,macro,ledger,workers,e);
  Check(ok,label+": "+e);return ok;
 }
+
+// Unlike a direct CommitParcelMomentum call, this exercises the loading
+// reduction, final-mass relaxation time and gas momentum update together.
+void DenseLoading()
+{
+    std::string error;
+    GridDomain domain;
+    SubstanceRecord water, ember;
+    Check(FindSubstance("water", water, error) && FindSubstance("char_ember", ember, error),
+        "dense loading materials");
+    water.absorptionEfficiency = ember.absorptionEfficiency = 0;
+    for (bool condensing : {false, true}) {
+        const std::string label = condensing ? "dense condensation" : "dense evaporation";
+        const double count = 1e10, dt = 1e-3;
+        auto state = Droplet(water, condensing ? 250 : 340, 20e-6, count);
+        state.velocity[0][0] = 1;
+        const double m0 = state.mass[0];
+        std::vector<CellShadow> cells(1);
+        const auto gas = Gas(water, 350, condensing ? 0.4 : 0);
+        cells[0].medium = gas;
+        Check(InitializeCellShadows(water, cells, 200, error), label + " initialization");
+        std::vector<CellLedger> ledger;
+        if (!Advance(water, domain, state, cells, dt, dt, ledger, 1, label)) return;
+
+        const double m1 = state.mass[0];
+        Check(condensing ? m1 > m0 : (m1 > 0 && m1 < m0), label + " changes droplet mass");
+        if (!(m1 > 0)) return;
+        const double rho1 = gas.density + count * (m0 - m1); // one cubic metre
+        const double r = std::cbrt(3 * m1 / (4 * Pi * water.density));
+        const double tau = 2 * water.density * r * r / (9 * gas.viscosity);
+        const double relaxation = -std::expm1(-dt / tau);
+        // Condensed mass joins at zero velocity. Evaporated mass leaves
+        // with the parcel, so the gas load uses the pre-evaporation mass.
+        const double loading = condensing ? count * m1 / rho1 : count * m0 / gas.density;
+        const double relaxed = 1 - 1 / (1 / relaxation + loading);
+        const double momentum = (condensing ? m0 : m1) * relaxed;
+        Check(Near(state.velocity[0][0], momentum / m1), label + " endpoint drag and loading");
+        Check(Near(cells[0].medium.velocity[0], count * (m0 - momentum) / rho1),
+            label + " gas receives the opposing impulse");
+    }
+
+    // For dt >> tau the two phases must reach the same inelastic speed.
+    auto state = Droplet(ember, 300, 2e-6, 1e15);
+    state.velocity[0][0] = 10;
+    std::vector<CellShadow> cells(1);
+    cells[0].medium = Gas(ember, 300);
+    const double cloud = state.mass[0] * state.multiplicity[0];
+    const double equilibrium = 10 * cloud / (cloud + cells[0].medium.density);
+    Check(InitializeCellShadows(ember, cells, 200, error), "stiff cloud initialization");
+    std::vector<CellLedger> ledger;
+    if (Advance(ember, domain, state, cells, 0.1, 0.1, ledger, 1, "stiff cloud")) {
+        Check(Near(state.velocity[0][0], equilibrium) && Near(cells[0].medium.velocity[0], equilibrium),
+            "stiff cloud equilibrates without overshooting the gas velocity");
+    }
+}
+
+void ExistingVaporCapacity()
+{
+    std::string error;
+    SubstanceRecord water;
+    Check(FindSubstance("water", water, error), "humid cloud material");
+    water.absorptionEfficiency = 0;
+    GridDomain domain;
+    const double temperature = 260, humidity = 0.00075;
+    auto state = Droplet(water, temperature, 0.6e-6, 1e14);
+    const auto gas = Gas(water, temperature, humidity);
+    std::vector<CellShadow> cells(1);
+    cells[0].medium = gas;
+    Check(InitializeCellShadows(water, cells, 200, error), "humid cloud initialization");
+    // At equilibrium the ratio of vapor to dry-gas moles is psat / (p - psat).
+    const double psat = water.SaturationPressure(temperature);
+    const double dryMoles = gas.density * (1 - humidity) / 28.97;
+    const double saturated = dryMoles * water.molarMass * psat / (gas.pressure - psat);
+    const double available = saturated - gas.density * humidity;
+    std::vector<CellLedger> ledger;
+    if (Advance(water, domain, state, cells, 1, 1, ledger, 1, "humid cloud")) {
+        Check(available > 0 && Near(ledger[0].mass, available),
+            "sub-boiling evaporation fills only the remaining vapor capacity");
+        Check(Near(cells[0].vaporDensity, saturated), "humid shadow reaches the saturation bound");
+    }
+}
+
 void ShadowAndConservation() {
  std::string e;SubstanceRecord ember,water;
  Check(FindSubstance("char_ember",ember,e),"char record: "+e);Check(FindSubstance("water",water,e),"water record: "+e);
@@ -295,4 +377,7 @@ void SubBoilingBurnoutPsychrometricCap() {
 }
 
 }
-int main(){CondensingSettlingLimit();SubBoilingBurnoutPsychrometricCap();CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
+int main(){
+ DenseLoading();
+ ExistingVaporCapacity();
+ CondensingSettlingLimit();SubBoilingBurnoutPsychrometricCap();CSR();Momentum();ShadowAndConservation();RadiationAndTrimmedArea();SettlingDisplacement();ThreadAndMacroGravity();std::cout<<"ParcelDepositionTest: "<<(checks-failures)<<" passed, "<<failures<<" failed\n";return failures?1:0;}
