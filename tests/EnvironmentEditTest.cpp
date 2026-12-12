@@ -39,6 +39,10 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <thread>
 
 #include "../src/Library/Job.h"
 #include "../src/Library/RISE_API.h"
@@ -401,6 +405,51 @@ namespace
 		pJob->release();
 		std::remove( tmp.c_str() );
 	}
+	//------------------------------------------------------------------
+	// E8 (doc 94 Q3 leftovers, review P2): an Environment action during an
+	// agent render refuses at once -- it does not wait for the render (which
+	// holds the editor mutex) with the admission lock held.
+	//------------------------------------------------------------------
+	void TestRefusesDuringAgentRender()
+	{
+		std::printf( "E8: an Environment action during an agent render refuses at once...\n" );
+		const std::string tmp = TempPath( "rise_env_test_e8.RISEscene" );
+		Job* pJob = LoadScene( EnvBoundScene(), tmp );
+		Check( pJob != nullptr, "E8 fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			ctrl.Start( /*suppressInitialRender*/ true );
+			const std::string before = SerializedScene( *pJob );
+			std::atomic<bool> running( false );
+			SceneEditController::RenderJobId id = 0;
+			const bool submitted = ctrl.SubmitAgentRenderAsync(
+				[&]{ running.store( true ); std::this_thread::sleep_for( std::chrono::milliseconds( 1500 ) ); },
+				String( "e8" ), &id );
+			Check( submitted, "E8 (premise) a 1.5 s agent render is submitted" );
+			for( int i = 0; i < 200 && !running.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+			Check( running.load(), "E8 (premise) the agent render is running" );
+			const auto timed = [&]( const char* what, const std::function<bool()>& f ) {
+				const auto t0 = std::chrono::steady_clock::now();
+				const bool ok = f();
+				const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>( std::chrono::steady_clock::now() - t0 ).count();
+				Check( !ok && ms < 200, std::string( "E8 MONEY: " ) + what + " refuses at once (" + std::to_string( ms ) + " ms)" );
+			};
+			timed( "Set Environment Intensity", [&]{ return ctrl.SetEnvironmentScale( 3.0 ); } );
+			timed( "Rotate Environment",        [&]{ return ctrl.SetEnvironmentOrient( 10, 20, 30 ); } );
+			timed( "Hide Environment Background", [&]{ return ctrl.SetEnvironmentBackground( false ); } );
+			timed( "Set Environment",           [&]{ return ctrl.SetEnvironmentFile( String( TempPath( "e8_other.hdr" ).c_str() ) ); } );
+			timed( "Remove Environment",        [&]{ return ctrl.RemoveEnvironment(); } );
+			timed( "Add Environment",           [&]{ return ctrl.AddEnvironment( String( kHdriFile.c_str() ), nullptr ).applied; } );
+			Check( ctrl.WaitForRenderJob( id, 10000 ), "E8 (premise) the agent render ends" );
+			Check( SerializedScene( *pJob ) == before, "E8 nothing changed" );
+			Check( ctrl.SetEnvironmentScale( 3.0 ), "E8 after the render the edit applies" );
+			ctrl.Stop();
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
 }   // anonymous namespace
 
 int main()
@@ -414,6 +463,7 @@ int main()
 	TestMltRefusal();
 	TestPixelPelNotEditable();
 	TestAddAfterLiveRasterizerSwitch();
+	TestRefusesDuringAgentRender();
 
 	std::printf( "\n%d passed, %d failed\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;

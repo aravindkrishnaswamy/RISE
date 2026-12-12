@@ -3562,6 +3562,14 @@ bool SceneEditController::UndoInner_( HarnessHistoryResult* step, const std::fun
 		HarnessHistoryReportLocked_( *step );
 	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially restored) Object binding.  Forward
 		// path updates these in SetProperty after the Apply succeeds;
@@ -3629,6 +3637,14 @@ bool SceneEditController::RedoInner_( HarnessHistoryResult* step, const std::fun
 		HarnessHistoryReportLocked_( *step );
 	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially re-applied) Object binding — same
 		// rationale as Undo's resync.
@@ -7028,6 +7044,14 @@ bool SceneEditController::SetSelectionInner_( Category cat, const String& entity
 			}
 			filmPreset = FilmIntrospection::PresetAt(
 				static_cast<unsigned int>( presetIdx ) );
+		}
+
+		// Doc 94 Q3 leftovers: a film preset is one labelled history step (PanelStep_, recorded after `lk`).
+		std::unique_ptr<PanelStep_> filmStep;
+		if( cat == Category::Film && filmPreset ) {
+			filmStep.reset( new PanelStep_( *this, PanelStep_::Film,
+				std::string( "Film Preset " ) + filmPreset->label, /*own*/ false ) );
+			if( filmStep->Refused() ) return false;
 		}
 
 		std::unique_lock<std::mutex> lk( mMutex );
@@ -18917,29 +18941,119 @@ bool SceneEditController::SetEnvironmentRadianceParam_( const char* paramName, c
 	return true;
 }
 
+// Doc 94 Q3 leftovers: a panel action that writes a singleton chunk -- the Environment panel's (the active
+// rasterizer's radiance_* params, and the painter Add inserts or Set file edits), the Film inspector's and presets
+// (`film`) -- is ONE labelled history step.  Those writes set the live state and mirror it into the Document with
+// no re-derive and no record of their own; the step takes the chunk's text and the live state before, and after
+// it records a SceneEdit::PanelChunkSwap (Undo / Redo swap that chunk's text back, byte for byte, and replay the
+// live state -- nothing else in the Document is touched, so a later edit elsewhere survives), together with what
+// the action recorded itself (the painter insert, the `file` edit) as one record or a composite.  An action that
+// changed nothing records nothing.  A coordinated render that owns or blocks the scene refuses the action at
+// once, before the editor mutex that render holds.  A legacy scene (no retained Document) is unchanged.
+SceneEditController::PanelStep_::PanelStep_( SceneEditController& c, Domain d, const std::string& label, bool own )
+: mController( c ), mDomain( d ), mLabel( label )
+{
+	if( own ) {
+		mDeferral.reset( new SceneEditor::DirtyNotificationDeferral( c.mEditor.DeferDirtyNotifications() ) );
+		mAdmission = std::unique_lock<std::recursive_mutex>( c.mRenderAdmissionMutex );
+	}
+	if( c.mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ||
+	    c.mRenderOwnsScene.load( std::memory_order_acquire ) ) {
+		mRefused = true;
+		return;
+	}
+	std::lock_guard<std::mutex> lk( c.mMutex );
+	if( !c.mJob.HasRetainedCstDocument() ) return;
+	mKind = ( d == Film ) ? std::string( "film" ) : c.mJob.GetActiveRasterizerName();
+	if( mKind.empty() ) return;
+	mPreText = c.mJob.CstSingletonChunkText( mKind.c_str() );
+	mPreLive = ReadLive_();
+	mMarker  = c.mEditor.History().NextSeq();
+	mArmed   = true;
+}
+
+SceneEditController::PanelStep_::~PanelStep_()
+{
+	Finish();
+}
+
+// Caller holds mMutex.
+std::vector<std::string> SceneEditController::PanelStep_::ReadLive_() const
+{
+	std::vector<std::string> out;
+	if( mDomain == Film ) {
+		const IScene* scene = mController.mJob.GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		if( !film ) return out;
+		char buf[64];
+		std::snprintf( buf, sizeof( buf ), "%u", film->GetWidth() );  out.push_back( buf );
+		std::snprintf( buf, sizeof( buf ), "%u", film->GetHeight() ); out.push_back( buf );
+		std::snprintf( buf, sizeof( buf ), "%.17g", static_cast<double>( film->GetPixelAR() ) ); out.push_back( buf );
+		return out;
+	}
+	static const char* const kParams[4] = { "radiance_scale", "radiance_orient", "radiance_background", "radiance_map" };
+	for( const char* p : kParams ) out.push_back( mController.mJob.GetRasterizerParameter( mKind.c_str(), p ) );
+	return out;
+}
+
+void SceneEditController::PanelStep_::Finish()
+{
+	if( mFinished ) return;
+	mFinished = true;
+	if( mArmed ) {
+		std::lock_guard<std::mutex> lk( mController.mMutex );
+		const std::string postText = mController.mJob.CstSingletonChunkText( mKind.c_str() );
+		const std::vector<std::string> postLive = ReadLive_();
+		SceneEdit swap;
+		const bool hasSwap = ( postText != mPreText ) && postLive.size() == mPreLive.size() && !postLive.empty();
+		if( hasSwap ) {
+			swap.op                 = SceneEdit::PanelChunkSwap;
+			swap.objectName         = String( mLabel.c_str() );
+			swap.propertyName       = String( mKind.c_str() );
+			swap.agentOwnerPreText  = mPreText;
+			swap.agentOwnerPostText = postText;
+			swap.prevPropertyValue  = String( SceneEditor::EncodePanelLive( mPreLive ).c_str() );
+			swap.propertyValue      = String( SceneEditor::EncodePanelLive( postLive ).c_str() );
+		}
+		mController.mEditor.PushPanelStep( mMarker, mLabel, hasSwap, swap );
+	}
+	// The dirty notification goes out with no controller lock held (mDeferral drains as it goes).
+	if( mAdmission.owns_lock() ) mAdmission.unlock();
+	mDeferral.reset();
+}
+
 bool SceneEditController::SetEnvironmentScale( double scale )
 {
 	char buf[64];
 	std::snprintf( buf, sizeof(buf), "%g", scale );
-	return SetEnvironmentRadianceParam_( "radiance_scale", buf );
+	PanelStep_ step( *this, PanelStep_::Environment, "Set Environment Intensity", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_scale", buf );
 }
 
 bool SceneEditController::SetEnvironmentBackground( bool background )
 {
-	return SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
+	PanelStep_ step( *this, PanelStep_::Environment,
+		background ? "Show Environment Background" : "Hide Environment Background", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_background", background ? "true" : "false" );
 }
 
 bool SceneEditController::SetEnvironmentOrient( double xDeg, double yDeg, double zDeg )
 {
 	char buf[96];
 	std::snprintf( buf, sizeof(buf), "%g %g %g", xDeg, yDeg, zDeg );
-	return SetEnvironmentRadianceParam_( "radiance_orient", buf );
+	PanelStep_ step( *this, PanelStep_::Environment, "Rotate Environment", /*own*/ true );
+	return !step.Refused() && SetEnvironmentRadianceParam_( "radiance_orient", buf );
 }
 
 bool SceneEditController::SetEnvironmentFile( const String& absPath )
 {
+	PanelStep_ step( *this, PanelStep_::Environment, "Set Environment", /*own*/ true );
+	return !step.Refused() && SetEnvironmentFileInner_( absPath );
+}
+
+bool SceneEditController::SetEnvironmentFileInner_( const String& absPath )
+{
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
-	const UserActionLabelScope_ userAction( std::string( "Set Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) return false;
 	// Resolve the currently-bound painter, then edit its `file` via the Painter
@@ -18952,6 +19066,16 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 		painterName = mJob.GetRasterizerParameter( activeName.c_str(), "radiance_map" );
 	}
 	if( painterName.empty() ) return false;   // no environment bound to swap
+	// Doc 94 Q3 leftovers: the file already bound -> nothing to do, and no step.
+	{
+		std::lock_guard<std::mutex> lk( mMutex );
+		const RISE::Cst::Document* doc = mJob.GetCstDocument();
+		const RISE::Cst::NodeId pid = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, painterName, nullptr, "painter", false ) : 0;
+		const RISE::Cst::NodeRef pchunk = pid ? RISE::Cst::DocResolveNodeId( *doc, pid ) : RISE::Cst::NodeRef();
+		bool present = false;
+		const std::string bound = pchunk ? RISE::Cst::ParamValueAsParsed( pchunk, "file", &present ) : std::string();
+		if( present && bound == std::string( absPath.c_str() ) ) return true;
+	}
 	// ApplyAgentParamEdit takes mMutex itself -> must be called with our lock released.
 	AgentCommitResult r = ApplyAgentParamEdit(
 		String( painterName.c_str() ), String( "painter" ), String( "file" ), absPath, nullptr );
@@ -18960,8 +19084,18 @@ bool SceneEditController::SetEnvironmentFile( const String& absPath )
 
 SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( const String& hdriPath, String* outPainterName )
 {
+	PanelStep_ step( *this, PanelStep_::Environment, "Add Environment", /*own*/ true );   // doc 94 Q3 leftovers
+	if( step.Refused() ) {
+		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
+		roR.status = String( "rejected" ); roR.message = String( "scene is render-locked" );
+		return roR;
+	}
+	return AddEnvironmentInner_( hdriPath, outPainterName );
+}
+
+SceneEditController::AgentCommitResult SceneEditController::AddEnvironmentInner_( const String& hdriPath, String* outPainterName )
+{
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
-	const UserActionLabelScope_ userAction( std::string( "Add Environment" ) );   // doc 94 Q3 fix round
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
 	if( mAgentRenderBlocksInteractive.load( std::memory_order_acquire ) ) {
 		AgentCommitResult roR; roR.applied = false; roR.rawCode = 0;
@@ -19080,6 +19214,12 @@ SceneEditController::AgentCommitResult SceneEditController::AddEnvironment( cons
 }
 
 bool SceneEditController::RemoveEnvironment()
+{
+	PanelStep_ step( *this, PanelStep_::Environment, "Remove Environment", /*own*/ true );   // doc 94 Q3 leftovers
+	return !step.Refused() && RemoveEnvironmentInner_();
+}
+
+bool SceneEditController::RemoveEnvironmentInner_()
 {
 	auto dirtyNotificationDeferral = mEditor.DeferDirtyNotifications();
 	std::unique_lock<std::recursive_mutex> admissionLk( mRenderAdmissionMutex );
@@ -20299,6 +20439,81 @@ SceneEditController::AgentCommitResult SceneEditController::ApplyAgentParamEdit(
 	return r;
 }
 
+// The Film inspector's edit (SetPropertyInner_'s Film arm), inside the caller's PanelStep_.
+bool SceneEditController::SetFilmPropertyInner_( const String& name, const String& valueStr )
+{
+	if( mTxnOpen.load( std::memory_order_acquire ) ) {
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: film property edit refused inside an open transaction (not undoable -> rollback cannot revert it)." );
+		return false;
+	}
+	// SetFilm replaces the Scene's IFilm, resyncs every camera's
+	// projection, and reallocates Job's FrameStore — that's a
+	// scene mutation the render thread reads per-pixel, so the
+	// same cancel-and-park pattern as Rasterizer/Light applies.
+	// Undo: the caller's PanelStep_ records the edit (doc 94 Q3 leftovers).
+	std::unique_lock<std::mutex> lk( mMutex );
+	if( mRendering.load( std::memory_order_acquire ) ) {
+		mCancelProgress.RequestCancel();
+		mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
+	}
+	mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
+
+	const bool ok = FilmIntrospection::SetProperty( mJob, name, valueStr );
+	if( !ok ) return false;
+
+	// Refresh the full-res dim cache so bridge callers reading
+	// `GetCameraDimensions` between the unlock-and-notify below and
+	// the next render pass starting see the NEW dims (the render
+	// thread also refreshes them at the top of `DoOneRenderPass`).
+	// Without this, the brief window between SetFilm and the next
+	// pass exposes a stale cache that maps pointer events through
+	// the old projection.
+	const IScene* sceneRef = mJob.GetScene();
+	const IFilm*  filmRef  = sceneRef ? sceneRef->GetFilm() : nullptr;
+	if( filmRef ) {
+		mFullResW.store( filmRef->GetWidth(),  std::memory_order_release );
+		mFullResH.store( filmRef->GetHeight(), std::memory_order_release );
+	}
+
+	// CST-route the edit (Model-B P5): the live SetFilm above already mutated the scene, but on a CST-default
+	// load the retained Document still carries the AUTHORED dims -- a SAVE serializes that Document and a future
+	// D2 re-derives from it, so without recording the new dim here the edit is LIVE-ONLY and lost on save /
+	// reverted on the next D2.  Patch ONLY the edited param (the other two nullptr -> minimal diff), reading the
+	// LIVE post-SetFilm value (authoritative, post-clamp).  A Document-record failure is a SOFT warning (the live
+	// edit already succeeded) -- it must NOT fail the user-facing edit, but it is logged loudly inside ApplyCstFilmEdit.
+	if( mJob.HasRetainedCstDocument() && filmRef ) {
+		char vbuf[64];
+		const char* w = nullptr; const char* h = nullptr; const char* p = nullptr;
+		const std::string n( name.c_str() );
+		if( n == "width" ) {
+			std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetWidth() );  w = vbuf;
+		} else if( n == "height" ) {
+			std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetHeight() ); h = vbuf;
+		} else if( n == "pixelAR" ) {
+			// %.17g (NOT %.6g) so the edited double round-trips bit-for-bit -- matches the house
+			// scalar-serialization convention (FormatMatrix16 / FormatVec3 in SceneEditor.cpp, and the
+			// Cst.cpp derive path, all use %.17g).  %.6g truncated e.g. 1.7777778 -> 1.77778 (Delta~2e-6).
+			std::snprintf( vbuf, sizeof(vbuf), "%.17g", filmRef->GetPixelAR() ); p = vbuf;
+		}
+		if( w || h || p ) {
+			// Round-3 sibling fix + round-4 gate: mark dirty ONLY when the
+			// Document actually recorded the change (ApplyCstFilmEdit inserts
+			// a film chunk when absent, so 0 is pathological -- but the flag
+			// must never claim a change the Document does not carry, else
+			// Save clears dirty while serializing nothing).  Empty name ->
+			// the CST-head boolean channel; the listener fires under this
+			// held mMutex (see the SetDirtyChangedListener contract).
+			if( mJob.ApplyCstFilmEdit( w, h, p ) != 0 )
+				mEditor.MarkCstHeadDirty( "", nullptr );
+		}
+	}
+
+	mEditPending.store( true, std::memory_order_release );
+	lk.unlock();
+	mCV.notify_one();
+	return true;
+}
+
 bool SceneEditController::SetPropertyInner_(
 	Category targetCategory, const String& targetName,
 	const String& name, const String& valueStr )
@@ -20676,77 +20891,12 @@ bool SceneEditController::SetPropertyInner_(
 	}
 
 	case Category::Film: {
-		if( mTxnOpen.load( std::memory_order_acquire ) ) {
-			GlobalLog()->PrintEx( eLog_Warning, "SceneEditController: film property edit refused inside an open transaction (not undoable -> rollback cannot revert it)." );
-			return false;
-		}
-		// SetFilm replaces the Scene's IFilm, resyncs every camera's
-		// projection, and reallocates Job's FrameStore — that's a
-		// scene mutation the render thread reads per-pixel, so the
-		// same cancel-and-park pattern as Rasterizer/Light applies.
-		// No undo support (matches Rasterizer); Phase 4 may add a
-		// dedicated SetFilmProperty SceneEdit op.
-		std::unique_lock<std::mutex> lk( mMutex );
-		if( mRendering.load( std::memory_order_acquire ) ) {
-			mCancelProgress.RequestCancel();
-			mCancelCount.fetch_add( 1, std::memory_order_acq_rel );
-		}
-		mCV.wait( lk, [&]{ return !mRendering.load( std::memory_order_acquire ); } );
-
-		const bool ok = FilmIntrospection::SetProperty( mJob, name, valueStr );
-		if( !ok ) return false;
-
-		// Refresh the full-res dim cache so bridge callers reading
-		// `GetCameraDimensions` between the unlock-and-notify below and
-		// the next render pass starting see the NEW dims (the render
-		// thread also refreshes them at the top of `DoOneRenderPass`).
-		// Without this, the brief window between SetFilm and the next
-		// pass exposes a stale cache that maps pointer events through
-		// the old projection.
-		const IScene* sceneRef = mJob.GetScene();
-		const IFilm*  filmRef  = sceneRef ? sceneRef->GetFilm() : nullptr;
-		if( filmRef ) {
-			mFullResW.store( filmRef->GetWidth(),  std::memory_order_release );
-			mFullResH.store( filmRef->GetHeight(), std::memory_order_release );
-		}
-
-		// CST-route the edit (Model-B P5): the live SetFilm above already mutated the scene, but on a CST-default
-		// load the retained Document still carries the AUTHORED dims -- a SAVE serializes that Document and a future
-		// D2 re-derives from it, so without recording the new dim here the edit is LIVE-ONLY and lost on save /
-		// reverted on the next D2.  Patch ONLY the edited param (the other two nullptr -> minimal diff), reading the
-		// LIVE post-SetFilm value (authoritative, post-clamp).  A Document-record failure is a SOFT warning (the live
-		// edit already succeeded) -- it must NOT fail the user-facing edit, but it is logged loudly inside ApplyCstFilmEdit.
-		if( mJob.HasRetainedCstDocument() && filmRef ) {
-			char vbuf[64];
-			const char* w = nullptr; const char* h = nullptr; const char* p = nullptr;
-			const std::string n( name.c_str() );
-			if( n == "width" ) {
-				std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetWidth() );  w = vbuf;
-			} else if( n == "height" ) {
-				std::snprintf( vbuf, sizeof(vbuf), "%u", filmRef->GetHeight() ); h = vbuf;
-			} else if( n == "pixelAR" ) {
-				// %.17g (NOT %.6g) so the edited double round-trips bit-for-bit -- matches the house
-				// scalar-serialization convention (FormatMatrix16 / FormatVec3 in SceneEditor.cpp, and the
-				// Cst.cpp derive path, all use %.17g).  %.6g truncated e.g. 1.7777778 -> 1.77778 (Delta~2e-6).
-				std::snprintf( vbuf, sizeof(vbuf), "%.17g", filmRef->GetPixelAR() ); p = vbuf;
-			}
-			if( w || h || p ) {
-				// Round-3 sibling fix + round-4 gate: mark dirty ONLY when the
-				// Document actually recorded the change (ApplyCstFilmEdit inserts
-				// a film chunk when absent, so 0 is pathological -- but the flag
-				// must never claim a change the Document does not carry, else
-				// Save clears dirty while serializing nothing).  Empty name ->
-				// the CST-head boolean channel; the listener fires under this
-				// held mMutex (see the SetDirtyChangedListener contract).
-				if( mJob.ApplyCstFilmEdit( w, h, p ) != 0 )
-					mEditor.MarkCstHeadDirty( "", nullptr );
-			}
-		}
-
-		mEditPending.store( true, std::memory_order_release );
-		lk.unlock();
-		mCV.notify_one();
-		return true;
+		// Doc 94 Q3 leftovers: one labelled history step (PanelStep_), recorded once the edit has landed.
+		const std::string n( name.c_str() );
+		const std::string label = n == "width" ? "Set Film Width" : n == "height" ? "Set Film Height"
+			: n == "pixelAR" ? "Set Film Pixel Aspect Ratio" : "Set Film " + n;
+		PanelStep_ step( *this, PanelStep_::Film, label, /*own*/ false );
+		return !step.Refused() && SetFilmPropertyInner_( name, valueStr );
 	}
 
 	case Category::Material: {

@@ -267,15 +267,20 @@ derive) only made that worse. T2c passed because its chunk was the document's la
 reviewer (300 seeds x 30 operations) found 103 inexact steps, all Delete-undo misplacements.
 
 **Now.** A remove records an anchor (`SceneEdit::agentRemoveAnchor`, `SceneEditor::EncodeRemovalAnchor`): the chunk
-before and the chunk after the removal point (keyword, name path, and which of the chunks with that identity), and
-the exact text between each of them and the point. The text of a CST document is the concatenation of its items', so
+before and the chunk after the removal point (keyword, name path, which of the chunks with that identity, how many
+there were, and a hash of its bytes), and the exact text between each of them and the point. A neighbour is found again
+as the one chunk of its identity with those bytes; else, only while as many chunks share its identity as at the remove,
+by its ordinal; else it does not stand (so two unnamed rasterizers, one removed out of band, never let "the first" mean
+the other one). The text of a CST document is the concatenation of its items', so
 the anchor is a statement about TEXT, which no regrouping of trivia changes. It is taken only when the document after
 the remove is exactly the one before with the captured bytes cut out at the captured item's offset (else the record
 keeps the positional route, and the log says so).
 - **Undo** finds the chunk before (with the exact text after it), else the chunk after (with the exact text before
   it), and puts the bytes back at that point; comments and blank lines that belonged around the chunk stay where they
   were. The document then equals the one before the Delete, byte for byte.
-- **Redo** takes exactly those bytes out at that point (the by-name erase only when they are not there).
+- **Redo** takes exactly those bytes out at that point, resolved from either side: from the chunk after, the point is
+  the trail text's start less the bytes' length, since the restored bytes sit between them (the by-name erase only
+  when they are not there).
 - **Out of band.** When something outside the history changed the text on one side of the point (the anchor holds on
   the other), the bytes still go at that point, with `ApplyCstRestoreChunkAt`'s glue rule (a newline only where a
   non-space would touch the chunk). "Exact" means the text on both sides and the next chunk (or the document's end)
@@ -310,7 +315,7 @@ checks a refused step's message is the user's notice with its reason.
 | Light undo writes the live value again | T2g (both MONEY checks, and the redo-undo one) |
 | No glue rule when one side changed out of band | `AgentLiveCommitTest` (last-chunk out-of-band append): "`obj`'s text is back in the Document after Undo", "the derived scene resolves `obj` again", "the reload resolves `obj`" |
 | The harness's refused message not the notice | section 14 "a step the window refuses answers with the user's notice and its reason" |
-| Redo erases by name again | none: the by-name erase gave the same bytes in every probe sequence; the anchored redo is kept as the same exact-bytes rule as the undo, without a discriminating test |
+| Redo erases by name again | none at the time (corrected in the leftovers round below: the redo anchored only from the chunk before, and T2j now discriminates) |
 
 **Suites (final tree of the follow-up).** `AgentHarnessEndpointTest` 695 (section 14: 108), `EntityTemplatesTest` 550 (the
 probe: 431 steps, all exact), `AgentMcpAdapterTest` 7,451, `AgentLiveReadTest` 385, `AgentLiveCommitTest` 897,
@@ -714,3 +719,159 @@ missing file is refused, and a file written while it is read is refused.
 7,552, `CliOverridesTest` 77, `SceneVariantTest` 32, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68;
 `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or the Xcode `RISE-GUI` Development
 build.
+
+### Q3 leftovers (branch `undo-leftovers`)
+
+- **Light edits keep their own spacing.** The light-edit undo above wrote back the token-joined value, so
+  `position   0  -3  0` came back as `position 0 -3 0`, and an earlier Duplicate of that light could then not undo (the
+  copy no longer had the recorded bytes). A light edit now records the light chunk's whole text before and after, and
+  Undo / Redo swap it verbatim through `Job::ApplyCstParamEditOwnerRestore` (the harness patch path's route,
+  `SceneEditor::RouteLightOwnerRestore_`) when the chunk still holds the expected text; otherwise the value routes as
+  before.
+- **Neighbours by bytes.** See the anchor paragraph above: a neighbour whose identity count changed is matched by its
+  bytes or not at all.
+- **Redo from the chunk after.** See the Redo bullet above.
+- **Environment edits undo.** Pre-existing: the `radiance_*` edits (intensity, rotation, background, and the bind and
+  unbind inside Add and Remove) mirrored into the Document with no history record, so an undo left the rasterizer's
+  text changed, and Add / Set file were two or more records. Each Environment panel action is now one labelled step
+  (Add Environment, Set Environment Intensity, Rotate Environment, Show / Hide Environment Background, Set
+  Environment, Remove Environment); see the review fix round below for how it is recorded (the first version swapped
+  the whole document, which lost edits made since). A legacy scene with no Document is unchanged. After a Remove the live
+  `radiance_scale` / `radiance_background` keep their values while the document drops them (they act on no map); a redo,
+  a re-derive, reads the document's defaults.
+
+**Tests (`EntityTemplatesTest`).** T2h: the first of two unnamed rasterizers removed out of band, the painter between
+them comes back before the remaining one, byte for byte. T2i: the same shape's redo takes out exactly the Delete's
+bytes. T2j: an unnamed `timeline` removed and undone, then a second timeline put out of band right after the chunk
+before it; the redo must anchor on the chunk after (the by-name erase refuses as ambiguous). T2k: a duplicated and the
+original light with `position   0  -3  0`, moved and undone (and redo-undo), and the Duplicate still undoing. T2l: each
+of the six Environment actions is one labelled step, undo and redo byte for byte with the live environment following.
+T2f: the probe now mixes the six Environment actions in: **426 steps checked, 426 exact** (147 of them with an
+Environment step).
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| A neighbour by ordinal only (the old rule) | T2h MONEY, "byte for byte where it was" |
+| Redo from the chunk after points past the bytes (the old rule) | T2j MONEY (the by-name fallback refuses: two unnamed timelines) |
+| Light undo / redo without the owner swap | T2k: all four checks |
+| The Environment step records nothing (first version) | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed; `AgentChunkCrudTest` BR14 [environment]: 3 checks |
+
+### Q3 leftovers, review fix round
+
+**P1: an Environment step's Undo or Redo discarded later edits that had no history record.** The step recorded the
+whole document, so its Undo or Redo put that text back over everything changed since; the Film inspector's edits and
+film presets wrote the document with no record, so Set Environment Intensity, then film height 40, then Cmd-Z put the
+film back to 24, in the text and live. Now:
+- **One chunk, not the document.** `SceneEdit::PanelChunkSwap` records ONE singleton chunk's text before and after (the
+  active rasterizer, or `film`) and the live state the edit found and left. Undo / Redo swap that chunk's text byte for
+  byte, Document-only (`Job::ApplyCstSingletonChunkSwap`, appended to `IJobPriv`), then replay the live state as the
+  forward edit did (`SetRasterizerParameter` and `ClearGlobalRadianceMap`, or `SetFilm`). When the chunk no longer
+  holds the expected text the step refuses with a notice; nothing else in the Document is touched. No re-derive, and no
+  whole document in the history.
+- **The step.** `SceneEditController::PanelStep_` (it replaces `EnvironmentStep_`) takes the chunk's text and the live
+  state before the action and, after it, pushes the swap together with what the action recorded itself -- Add's
+  painter insert (the anchored `AgentInsertChunk` record), Set file's `file` edit (`SetAgentCstParam`, with its owner
+  text) -- as one labelled record or one composite (`SceneEditor::PushPanelStep`). An action that changed nothing
+  records nothing, and a no-op record it pushed is dropped.
+- **The audit.** The controller's other Document writers with no history record were the Film inspector (width,
+  height, pixelAR) and film presets; both are now panel steps ("Set Film Width", "Set Film Height", "Set Film Pixel
+  Aspect Ratio", "Film Preset <label>"). Rasterizer, animation, geometry, painter and simulation inspector edits already
+  ride the recorded agent param path; camera, rasterizer, animation and variant activations write no Document text.
+  A film chunk the scene lacked is appended by the first film edit (`ApplyCstFilmEdit`'s insert), and that step's undo
+  removes exactly that tail again.
+
+**P2: an Environment action during an agent render froze the window.** The step took the editor mutex (which the
+render holds) before checking the render gates, so `SetEnvironmentScale` waited out a 3 s render with the admission
+lock held. The step now checks `mAgentRenderBlocksInteractive` / `mRenderOwnsScene` first and refuses at once.
+
+**P3.** Set file to the file already bound is a no-op: no step, and the redo stack is kept. The dirty notification
+goes out after the admission lock is released (the step defers it for its life).
+
+**Tests.** `EntityTemplatesTest` T2m: an out-of-band film edit (a direct Job call, what the inspector used to do)
+survives an Environment step's undo and redo -- intensity, Add, Remove -- in the text and live; the reviewer's
+sequence with the inspector undoes the film edit, then the intensity; a step whose rasterizer chunk changed out of band
+refuses with a notice and changes nothing. T2n: the Film inspector's width, height and pixelAR edits and a preset are
+each one labelled step, byte for byte both ways with the live film following; the same preset again records nothing.
+T2l: Set file to the bound file records nothing and keeps the redo. T2f: the probe adds film edits and presets
+(**407 steps checked, 407 exact**, 151 of them Environment or film steps). `EnvironmentEditTest` E8: during a 1.5 s
+agent render every Environment action refuses in 0 ms and nothing changes. `AgentChunkCrudTest` BR14, `RewireConnectionTest` 9
+and `GeometryPanelJumpTest` T29d used the film inspector as their "edit outside the history"; it is a step now, so
+they make that edit out of band (a direct Job call), and BR14 checks a film inspector edit after a batch is its own
+step.
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The pre-fix library (`e16d332c6`) under the new tests | T2m: 16 checks; T2n; T2l same file; T2f: 19 seeds; E8: 7 (1,504 ms) |
+| Render gates checked after the editor mutex (the old order) | E8: 7 checks (the first action waits 1,502 ms) |
+| Set file: no bound-file check (with and without the no-op filter) | T2l "the bound file again records nothing and keeps the redo" |
+| Film inspector without a step | T2f: 17 seeds; T2m (seq), T2n |
+
+**Undo timings on `watch_dial`** (67 kB document, `pathtracing_spectral_rasterizer`, 3 runs):
+
+| | forward | undo | redo |
+|---|---|---|---|
+| Environment intensity, before | 0.3 ms | 1,160-1,200 ms | 1,150-1,180 ms |
+| Environment intensity, after | 0.1-0.4 ms | 0.10-0.15 ms | 0.05-0.07 ms |
+| Film height, after (no step before) | 0.5-3 ms | 0.6-1.4 ms | 0.8-1.1 ms |
+
+An Add Environment step's undo still removes the painter it inserted through the anchored chunk record, a full
+re-derive, as every chunk insert's undo does.
+
+**Suites (fix round, final tree).** `EntityTemplatesTest` 686, `AgentLiveCommitTest` 897, `SceneEditTransactionTest`
+275, `AgentChunkCrudTest` 4,554, `AgentRevertRevisionTest` 187, `DeleteDuplicateGraphNodeTest` 181,
+`RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `AgentHarnessEndpointTest` 702, `AgentStagedBuildTest` 744,
+`EnvironmentEditTest` 80, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, `GeometryPanelJumpTest` 262,
+`CstSliceThreeExpansionTest` 277, `SourceTraceTest` 71, all passing; no warnings in `make all` or any test build. No
+Swift or Objective-C changed.
+
+`AgentChunkCrudTest` BR14's environment case assumed an environment edit is outside the history; it now checks the
+first Undo takes the environment edit back, the second the batch, and both Redos put them back (the film case still
+checks a non-history edit survives a batch's undo and redo).
+
+**Suites (final tree).** `EntityTemplatesTest` 623 (the probe: 426 steps, all exact), `AgentLiveCommitTest` 897,
+`SceneEditTransactionTest` 275, `AgentChunkCrudTest` 4,550, `AgentRevertRevisionTest` 187, `DeleteDuplicateGraphNodeTest`
+181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `AgentHarnessEndpointTest` 702, `AgentStagedBuildTest`
+744, `EnvironmentEditTest` 68, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing. No warnings in
+`make all` or any test build. No Swift or Objective-C changed (the panel's calls are unchanged; the steps are made in
+the controller), so no Xcode build.
+
+### Q3 leftovers, re-review fix round
+
+**P1: on a scene with no `film` chunk, a film edit could block undo for good.** The first film edit appends a chunk
+(`ApplyCstFilmEdit`'s insert: "\n" + chunk + "\n" at the end), and its undo removed it only while the items were exactly
+newline, chunk, newline at the tail. A Delete's undo since gives the same bytes back but groups the trivia before the
+chunk differently (the leading newline folded into a comment block), so the film step refused -- with a wrong notice,
+"no longer holds the text" -- and so did every step before it. `Job::ApplyCstSingletonChunkSwap` now finds that tail
+by its bytes and re-parses only the trivia it trims back; a chunk no longer at the tail refuses with its own notice
+(code -2). The swap creates a chunk nowhere else: an environment edit on a scene with no rasterizer chunk is refused
+before it lands.
+
+**P2: an environment step's undo / redo switched the active rasterizer.** The live replay sets the radiance params
+through `SetRasterizerParameter`, which rebuilds and activates that rasterizer; the one active before (the viewport
+switched to BDPT) is made active again, and a map is un-installed only when the active rasterizer binds none of its own.
+
+**P3.** A film step's undo / redo refreshes the cached full-res camera size (`GetCameraDimensions`), as the forward edit
+does. Remove Environment, forward and in the undo replay, gives a procedural sky (`hosek_wilkie_skylight`) its map back
+rather than leaving the live scene with none -- what a fresh load of the unbound text installs (Job holds the sky's
+map). `CstDeriveGoldenTest`: the five fire scenes in `scenes/Tests/Simulation/` had no golden rows; regenerated with the
+documented `--generate`, the diff adds exactly those five rows (its own commit).
+
+**Tests (`EntityTemplatesTest`).** T2o: film width on a film-less scene with a comment block at the end, then Delete,
+Undo, Undo -- exact, and the camera size follows; redo and the whole sequence exact. T2p: BDPT stays active across an
+intensity step's undo and redo; with the Hosek-Wilkie sky template, Remove Environment keeps the sky's map live as a
+fresh load of the text has it, and through undo / redo. T2f: the probe also runs a film-less fixture and adds light
+templates (the sky among them): **876 steps checked, 876 exact** (354 of them environment, film or light-template steps).
+
+**Red-proofs** (each reverted after):
+
+| Mutation | Failing assertions |
+|---|---|
+| The film tail matched by item layout (the old rule) | T2f [film-less]: 19 of 20 seeds; T2o: 5 checks |
+| No active-rasterizer restore in the replay | T2p: both "leaves BDPT active" checks |
+| No camera-size refresh after undo / redo | T2o "the cached camera size follows the undo" (32 vs film 960) |
+| Remove Environment clears to no map (the old rule) | T2p: "keeps the sky's map live", "and so do its undo and redo" |
+

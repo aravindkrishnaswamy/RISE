@@ -2328,6 +2328,40 @@ namespace RISE
 			const String& b,
 			const RISE::Cst::CstHeadVersion* baseVersionOrNull );
 
+		//! Doc 94 Q3 leftovers: around a panel action that writes a singleton chunk (the Environment panel's,
+		//! the Film inspector's and presets), makes what it did ONE labelled history step whose Undo and Redo
+		//! touch only that chunk (and the records the action pushed itself) -- see the .cpp.  Records in its
+		//! destructor (or Finish()).
+		struct PanelStep_
+		{
+			enum Domain { Environment, Film };
+			//! `own`: a top-level entry point -- the step takes the admission lock, and defers the dirty
+			//! notification to after its release.  Not `own`: inside a wrapper that holds and drains them.
+			PanelStep_( SceneEditController& c, Domain d, const std::string& label, bool own );
+			~PanelStep_();
+			bool Refused() const { return mRefused; }
+			void Finish();
+		private:
+			std::vector<std::string> ReadLive_() const;
+			SceneEditController&                                    mController;
+			std::unique_ptr<SceneEditor::DirtyNotificationDeferral> mDeferral;    // released after mAdmission
+			std::unique_lock<std::recursive_mutex>                  mAdmission;
+			Domain                                                  mDomain;
+			std::string                                             mLabel;
+			std::string                                             mKind;
+			std::string                                             mPreText;
+			std::vector<std::string>                                mPreLive;
+			unsigned long long                                      mMarker = 0;
+			bool                                                    mArmed = false;
+			bool                                                    mRefused = false;
+			bool                                                    mFinished = false;
+			PanelStep_( const PanelStep_& );
+			PanelStep_& operator=( const PanelStep_& );
+		};
+		bool SetFilmPropertyInner_( const String& name, const String& valueStr );
+		bool SetEnvironmentFileInner_( const String& absPath );
+		AgentCommitResult AddEnvironmentInner_( const String& hdriPath, String* outPainterName );
+		bool RemoveEnvironmentInner_();
 		//! Apply live rasterizer radiance param + CST mirror under park (empty `radiance_map` unbinds;
 		//! refuses in open txn or MLT; `*outPersisted` reports whether CST mirror succeeded).
 		bool SetEnvironmentRadianceParam_( const char* paramName, const std::string& value,
