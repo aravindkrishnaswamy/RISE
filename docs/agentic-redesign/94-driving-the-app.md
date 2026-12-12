@@ -360,5 +360,16 @@ Environment step).
 | A neighbour by ordinal only (the old rule) | T2h MONEY, "byte for byte where it was" |
 | Redo from the chunk after points past the bytes (the old rule) | T2j MONEY (the by-name fallback refuses: two unnamed timelines) |
 | Light undo / redo without the owner swap | T2k: all four checks |
-| `EnvironmentStep_` folds nothing | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed |
+| `EnvironmentStep_` folds nothing | T2l: 17 checks (one step, label, undo byte for byte, live environment); T2f: every seed; `AgentChunkCrudTest` BR14 [environment]: 3 checks |
+
+`AgentChunkCrudTest` BR14's environment case assumed an environment edit is outside the history; it now checks the
+first Undo takes the environment edit back, the second the batch, and both Redos put them back (the film case still
+checks a non-history edit survives a batch's undo and redo).
+
+**Suites (final tree).** `EntityTemplatesTest` 623 (the probe: 426 steps, all exact), `AgentLiveCommitTest` 897,
+`SceneEditTransactionTest` 275, `AgentChunkCrudTest` 4,550, `AgentRevertRevisionTest` 187, `DeleteDuplicateGraphNodeTest`
+181, `RewireConnectionTest` 333, `SceneEditorBasicsSuiteTest` (4), `AgentHarnessEndpointTest` 702, `AgentStagedBuildTest`
+744, `EnvironmentEditTest` 68, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing. No warnings in
+`make all` or any test build. No Swift or Objective-C changed (the panel's calls are unchanged; the steps are made in
+the controller), so no Xcode build.
 
