@@ -248,11 +248,35 @@ void RevCgCarryRollback(bool implicit) {
  auto source=std::make_unique<PulseSolver>(true,1.0/32,0.25,true);auto sink=std::make_unique<PulseSolver>(false,1.0/32,0.25,true);
  auto* a=source.get();
  GroupPolicy policy;policy.order=ExchangeOrder::Jacobi;policy.subIterations=implicit?4:1;policy.convergenceTolerance=1e-8;policy.absoluteTolerance=1e-30;policy.relaxation=0.5;policy.onNonConvergence=GroupPolicy::NonConvergence::Halve;policy.minimumMacroStep=1.0/256;
+	// A steady implicit link delivers the whole pulse once Picard converges.
+	// Give its group a second source that ends one third into step two.
+	// The receiver rounds the one-third rate toward zero, leaving real carry.
+	auto* receiver = sink.get();
+	PulseSolver* partial = nullptr;
+	if (implicit) {
+		policy.aitken = true;
+		auto terminal = std::make_unique<PulseSolver>(true, 1.0 / 24, 0.25, true);
+		terminal->FinishAtFirstOutput();
+		auto drain = std::make_unique<PulseSolver>(false, 1.0 / 32, 0.25);
+		partial = drain.get();
+		Check(g.AddMember("terminal", std::move(terminal), V::MapValue({}), e)
+			&& g.AddMember("drain", std::move(drain), V::MapValue({}), e)
+			&& g.Connect({"terminal", "dose", "drain", "dose"}, e), "connect partial dose", e);
+	}
  Check(g.AddMember("source",std::move(source),V::MapValue({}),e)&&g.AddMember("sink",std::move(sink),V::MapValue({}),e)&&g.Connect({"source","dose","sink","dose"},e)&&g.Configure(policy,EmptySceneInputs(),e)&&g.Start(e),"revcg configure carry rollback",e);
  Check(g.StepMacro(e)&&g.StepMacro(e),"revcg steady lagged steps",e);
+	if (implicit) {
+		Check(g.LastStep().iterations > 1 && receiver->Dose() == 2 * 0.25 / 32,
+			"implicit Jacobi converges and delivers both steady doses", e);
+		Check(partial->Dose() > 0.25 / 32 && partial->Dose() < 0.25 / 24,
+			"nonrepresentable terminal rate leaves positive implicit carry", e);
+	}
+	const int before = receiver->Calls();
  Bytes saved;Check(g.Checkpoint(saved,e)&&Format(saved)=="rise.simulation.group.state.v2","revcg lagged steady source holds carry (v2)",e);
  a->VetoAfter(0.01);a->RejectFrom(2.0/32+1.0/64);
  {bool r=g.StepMacro(e);std::cout<<"revcg late error: "<<e<<" halvings="<<g.LastStep().halvings<<" srcT="<<a->Time()<<"\n";Check(!r,"revcg late veto rejects accepted prefix");}
+	Check(receiver->Calls() > before && g.LastStep().halvings > 0,
+		"late veto follows an advanced prefix", e);
  Bytes after;bool okc=g.Checkpoint(after,e);std::cout<<"revcg sizes "<<saved.size()<<" "<<after.size()<<" "<<Format(after)<<" eq="<<(after==saved)<<" err="<<e<<"\n";Check(okc&&after==saved,"revcg rejected prefix restores carry dose exactly",e);
 }
 
