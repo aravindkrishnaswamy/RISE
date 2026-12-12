@@ -810,7 +810,11 @@ namespace RISE
 					status.framesTotal = ( frameLast - frameFirst ) / frameStep + 1;
 					// The budget covers every frame; Start could check it only when the range was given.
 					const double perFrame = job.get( "framePixelSamples" ).asNumber( 0 ), budget = job.get( "budget" ).asNumber( 0 );
-					if( perFrame * status.framesTotal > budget )
+					if( status.framesTotal > kRenderJobMaxFrames )   // review P2: an open range is counted only here
+						refuse = "frames " + std::to_string( frameFirst ) + "-" + std::to_string( frameLast ) + " are " +
+							std::to_string( status.framesTotal ) + " frames; a job renders at most " + std::to_string( kRenderJobMaxFrames ) +
+							" (pass frames.end, or a larger step)";
+					else if( perFrame * status.framesTotal > budget )
 						refuse = std::to_string( status.framesTotal ) + " frames at " + std::to_string( static_cast<unsigned long long>( perFrame ) ) +
 							" pixel-samples each exceed the job's budget of " + std::to_string( static_cast<unsigned long long>( budget ) ) +
 							" (pixelSampleBudget); render fewer frames or lower samples";

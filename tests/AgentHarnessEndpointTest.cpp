@@ -2868,14 +2868,16 @@ static void TestQ6LiveResetRecord( const std::string& dir )
 	};
 	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }
 	const std::string outside = MakeDir( "q6_outside" );
-	const auto cloth = []( const std::string& name, const std::string& x, const std::string& cache ) {
-		return "\ncloth_simulation\n{\n\tname " + name + "\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes 121\n"
-			"\torigin " + x + " 1 0.5\n\tpace_ms 20\n\tpin u0v0\n\tpin u1v0\n\tcache " + cache + "\n}\n"
+	const auto cloth = []( const std::string& name, const std::string& x, const std::string& cache,
+		const std::string& frames = "121", const std::string& pace = "20" ) {
+		return "\ncloth_simulation\n{\n\tname " + name + "\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes " + frames + "\n"
+			"\torigin " + x + " 1 0.5\n\tpace_ms " + pace + "\n\tpin u0v0\n\tpin u1v0\n\tcache " + cache + "\n}\n"
 			"\nsimulated_mesh_geometry\n{\n\tname " + name + "_mesh\n\tsource " + name + ".surface\n\tdouble_sided TRUE\n}\n"
 			"\nstandard_object\n{\n\tname " + name + "_obj\n\tgeometry " + name + "_mesh\n\tmaterial mat_diffuse\n}\n";
 	};
 	const std::string scenePath = WriteFile( dir + "/q6_scene.RISEscene", SceneText( "q6_marker" ) +
-		cloth( "flag", "-0.5", "caches/flag" ) + cloth( "out", "1.5", outside + "/out" ) );
+		cloth( "flag", "-0.5", "caches/flag" ) + cloth( "out", "1.5", outside + "/out" ) +
+		cloth( "slowrec", "3.5", "caches/slowrec", "4", "400" ) );
 	LiveScene S;
 	Check( S.Open( scenePath ), "Q6 live: the scene opens" );
 	if( !S.job ) return;
@@ -3007,6 +3009,52 @@ static void TestQ6LiveResetRecord( const std::string& dir )
 		Check( !res.ok && res.message.find( "now resolves to" ) != std::string::npos && !std::filesystem::exists( o.record ) &&
 		       C.LiveSimulationCount() == 0, "Q6 MONEY: a record directory the scene's cache does not resolve to is refused, nothing created: " +
 		       res.message );
+	}
+	// Review P1: a record refused or abandoned after its setup leaves the cache there exactly as it was.
+	{
+		const auto state = [&]( const std::string& name ) {
+			RISE::Simulation::BakeSceneSnapshot snap;
+			std::string e;
+			C.GetSimulationBakeSnapshot( snap, true, e, false );
+			for( const auto& s : snap.simulations ) if( s.name == name )
+				return std::string( RISE::Simulation::SceneSimulationStateName( s.state ) ) + " frames=" + std::to_string( s.framesAvailable );
+			return std::string( "?" );
+		};
+		const auto manifest = []( const std::string& path ) {
+			std::ifstream f( path + "/manifest.cbor", std::ios::binary );
+			return std::string( ( std::istreambuf_iterator<char>( f ) ), std::istreambuf_iterator<char>() );
+		};
+		// A complete recording of `flag` (a harness recording that ran to its end).
+		r = startLive( sid, record );
+		Check( ok( r ) && waitFor( [&]() { return state( "flag" ) == "complete frames=121"; }, 30000 ),
+		       "Q6 P1 (premise) a recording runs to its end and is sealed: " + state( "flag" ) );
+		Check( ok( call( sid, "sim_live_stop", flag ) ), "Q6 P1 (premise) stopped" );
+		const std::string before = manifest( cache );
+		// The reviewer's repro: the user scrubs while the record is being set up.
+		S.controller->mOnHarnessRunBuilt = [&C]() { C.PlaybackSeek( 0.4 ); };
+		r = startLive( sid, record );
+		S.controller->mOnHarnessRunBuilt = std::function<void()>();
+		sleepMs( 300 );
+		Check( !ok( r ) && r.get( "message" ).asString().find( "nothing was started" ) != std::string::npos && C.LiveSimulationCount() == 0,
+		       "Q6 P1 (premise) the user's scrub during the setup refuses the record: " + msg( r ) );
+		Check( state( "flag" ) == "complete frames=121" && manifest( cache ) == before && !before.empty(),
+		       "Q6 P1 MONEY: a record refused by the user's takeover leaves the complete cache untouched: " + state( "flag" ) );
+		// Abandoned at the setup deadline (a 4-frame cloth at 400 ms a step, the deadline lowered to 100 ms).
+		const std::string slowRecord = "{\"simulation\":\"slowrec\",\"record\":true}";
+		Check( ok( startLive( sid, slowRecord ) ) && waitFor( [&]() { return state( "slowrec" ) == "complete frames=4"; }, 30000 ),
+		       "Q6 P1 (premise) slowrec recorded to its end: " + state( "slowrec" ) );
+		call( sid, "sim_live_stop", "{\"simulation\":\"slowrec\"}" );
+		const std::string slowBefore = manifest( root + "/caches/slowrec" );
+		C.ForTest_SetHarnessBuildWaitMs( 100 );
+		r = startLive( sid, slowRecord );
+		C.ForTest_SetHarnessBuildWaitMs( 0 );
+		Check( !ok( r ) && r.get( "message" ).asString().find( "to set up" ) != std::string::npos,
+		       "Q6 P1 (premise) the record is abandoned at its deadline: " + msg( r ) );
+		JsonValue after;
+		waitFor( [&]() { after = call( sid, "sim_live_start", flag ); return ok( after ); }, 10000 );   // the abandoned setup has ended
+		call( sid, "sim_live_stop", flag );
+		Check( state( "slowrec" ) == "complete frames=4" && manifest( root + "/caches/slowrec" ) == slowBefore && !slowBefore.empty(),
+		       "Q6 P1 MONEY: a record abandoned at its setup deadline leaves the complete cache untouched: " + state( "slowrec" ) );
 	}
 	// A revoke ends a recording run like any other.
 	{

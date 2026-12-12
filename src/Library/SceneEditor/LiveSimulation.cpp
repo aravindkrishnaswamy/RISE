@@ -164,7 +164,7 @@ bool LiveSimulation::StartTransformRun( const std::string& solverId, const std::
 	for( const auto& o : host->Description().cache.outputs )
 		if( o.type == Simulation::TransformCodec ) { run.output = o.name; break; }
 	if( run.output.empty() ) return Fail( error, "solver `" + solverId + "` publishes no transform.v1 output" );
-	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path() ) ) return false;
+	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path(), /*deferPublication=*/recordExact ) ) return false;
 	if( !host->Start( error ) ) return false;
 	Simulation::AdvanceResult result;
 	if( !host->Step( Simulation::AdvanceRequest{}, result, error ) ) return false;
@@ -238,7 +238,7 @@ bool LiveSimulation::StartRun( const std::string& solverId, const std::vector<un
 		error ) ) return false;
 	if( !host->Description().capabilities.interactive )
 		return Fail( error, "solver `" + solverId + "` is not interactive; bake it with rise-sim instead" );
-	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path() ) ) return false;
+	if( record && !host->Record( *record, kRecordBudget, error, recordExact ? *record : std::filesystem::path(), /*deferPublication=*/recordExact ) ) return false;
 	if( !host->Start( error ) ) return false;
 	// The first frame, on this thread: the live source binds to it.
 	Simulation::AdvanceResult result;
@@ -317,6 +317,12 @@ LiveSimulation::LiveSimulation()
 {
 	static std::atomic<std::uint64_t> next( 1 );
 	m_id = next.fetch_add( 1 );
+}
+
+bool LiveSimulation::CommitRecording( std::string& error )
+{
+	std::lock_guard<std::mutex> lock( m_mutex );
+	return !m_run || !m_run->host || m_run->host->CommitRecording( error );
 }
 
 void LiveSimulation::SetStoreLimit( const std::shared_ptr<Simulation::StoreLimit>& limit )

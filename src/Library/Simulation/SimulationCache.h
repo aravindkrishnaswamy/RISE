@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 namespace RISE { namespace Simulation {
 
@@ -335,8 +336,21 @@ public:
 	//! ResolveCacheDirectory gives it).  A directory that opens as anything else is
 	//! refused, and every write goes through the one opened (POSIX; empty: no demand).
 	void RequireDirectory(const std::filesystem::path& directory) { required_ = directory; }
+	//! Doc 94 Q6 review P1: before Begin, keep every manifest this writer would
+	//! publish in memory until ReleasePublication.  Payloads are content-addressed
+	//! files and do not touch the generation on disk, so a writer destroyed while
+	//! deferred leaves the previous cache exactly as it was (a few unreferenced
+	//! payload files aside).  Append, AppendStatic, Seal and ReleasePublication
+	//! may run on different threads.
+	void DeferPublication() { deferred_ = true; }
+	bool Deferred() const;
+	//! Writes the generation as it stands now (sealed, if Seal ran meanwhile) and
+	//! publishes normally from then on; a sealed one gives its directory lock up.
+	bool ReleasePublication(std::string& error);
 private:
 	std::filesystem::path required_;
+	mutable std::mutex guard_;    // Append/AppendStatic/Seal against ReleasePublication
+	bool deferred_ = false;
 	enum class OpenMode { NewEpoch, ResumeVerified, ExtendCurrent };
 	bool Open(const std::filesystem::path& root,const CacheDescription& description,
 		const std::string& expectedParent,OpenMode mode,std::size_t budget,std::string& error);

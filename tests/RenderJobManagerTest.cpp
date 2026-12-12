@@ -1144,6 +1144,15 @@ static void TestAnimationAndRegion()
 	Check( m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed && j.error.find( "exceed the job's budget" ) != std::string::npos &&
 	       j.outputs.empty(), "MONEY: the worker refuses the third frame's budget before rendering any", j.error );
 	req.budget = kRenderJobMaxPixelSamples;
+	// Review P2: an open range is held to the frame maximum by the worker, which alone can count it.
+	{
+		const fs::path longAnim = MakeProject( "longanim", AnimatedShapes( kRenderJobMaxFrames + 5 ) );
+		RenderJobRequest lr = MakeRequest( longAnim, 16, 16, 1 );
+		lr.animation = true;
+		Check( m.Start( lr, id, error ) && m.Wait( id, 60000, j ) && j.state == RenderJobState::Failed &&
+		       j.error.find( "at most " + std::to_string( kRenderJobMaxFrames ) ) != std::string::npos && j.outputs.empty(),
+		       "an open range of more frames than the job maximum fails before rendering any", j.error );
+	}
 	// Refusals at the start.
 	{
 		RenderJobRequest bad = req;

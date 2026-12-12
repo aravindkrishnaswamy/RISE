@@ -122,7 +122,10 @@ namespace RISE
 				std::shared_ptr<const Simulation::ISceneInputs> inputs,
 				const std::string& fingerprint, std::string& error, const std::filesystem::path* record = nullptr );
 			//! (Doc 94 Q6: `record` -- a harness's Record -- records the run from its first frame to that
-			//! cache directory, which must open as exactly that canonical path: CacheWriter::RequireDirectory.)
+			//! cache directory, which must open as exactly that canonical path: CacheWriter::RequireDirectory.
+			//! Its manifest is held back until CommitRecording, so a run that is never attached and owned
+			//! leaves the cache there untouched.)
+			bool CommitRecording( std::string& error );
 			~LiveSimulation();	//!< stops and joins the solver thread
 
 			//! True for a transform run (no mesh: Geometry() must not be called).

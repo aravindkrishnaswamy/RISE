@@ -515,6 +515,41 @@ void RequiredDirectory(const fs::path& root)
 			"(premise) an unbound writer would have followed it",error);
 	}
 }
+
+// Doc 94 Q6 review P1: a deferred writer publishes nothing until ReleasePublication, so one that is dropped
+// leaves the previous generation as it was.
+void DeferredPublication(const fs::path& root)
+{
+	std::string error;
+	const auto dir=root/"deferred";
+	auto d=Description(); d.fidelity="preview"; d.evidence.clear();
+	std::string parent;
+	{
+		CacheWriter w;
+		Check(w.Begin(dir,d,"",false,budget,error),"(premise) a first generation",error);
+		parent=w.Snapshot().Digest();
+	}
+	const auto read=[&]() {
+		std::ifstream f(dir/"manifest.cbor",std::ios::binary);
+		return std::string((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());
+	};
+	const std::string before=read();
+	auto next=d; next.epoch=std::string(64,'3');
+	{
+		CacheWriter w;
+		w.DeferPublication();
+		Check(w.Begin(dir,next,parent,false,budget,error) && w.Deferred(),"a deferred writer begins a new generation",error);
+		Check(w.Append(next.firstIndex,next.outputs.front().name,next.startTime,Bytes{7,7},error) && read()==before,
+			"MONEY: neither its begin nor its frames touch the manifest on disk",error);
+	}
+	Check(read()==before,"MONEY: a deferred writer that is dropped leaves the previous generation as it was");
+	{
+		CacheWriter w;
+		w.DeferPublication();
+		Check(w.Begin(dir,next,parent,false,budget,error),"a second deferred writer",error);
+		Check(w.ReleasePublication(error) && !w.Deferred() && read()!=before,"released, it publishes the new generation",error);
+	}
+}
 #endif
 } // namespace
 
@@ -541,6 +576,7 @@ int main()
 #ifndef _WIN32
 		LocationPolicy(root);
 		RequiredDirectory(root);
+		DeferredPublication(root);
 #endif
 		LimitsAndAdmission(root);
 		ConcurrentDemand(root);

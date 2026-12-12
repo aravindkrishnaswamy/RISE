@@ -1562,6 +1562,10 @@ bool CacheWriter::Publish(CacheSnapshot& next,std::string& error)
 	if (!EncodeManifest(next,wire,error) || !WireFits(wire,std::min<std::uint64_t>(budget_,maximumBytes)))
 		return Fail(error,"manifest exceeds budget or cannot be encoded");
 	next.digest_=RISECBOR64::SHA256Hex(wire);
+	if (deferred_) {   // doc 94 Q6: held in memory until ReleasePublication
+		snapshot_=std::move(next);
+		return true;
+	}
 	if (!lock_->Write(next.root_,manifestName,wire,true,error)) {
 		// A post-rename durability failure has an uncertain commit point.
 		// Refuse further appends until the caller reopens and validates disk.
@@ -1574,9 +1578,28 @@ bool CacheWriter::Publish(CacheSnapshot& next,std::string& error)
 
 // Publishes a content-addressed "<sha256>.frame" payload (deduplicating/verifying existing
 // files and enforcing declared static references) then atomically advances manifest.cbor.
+bool CacheWriter::Deferred() const
+{
+	std::lock_guard<std::mutex> hold(guard_);
+	return deferred_;
+}
+
+bool CacheWriter::ReleasePublication(std::string& error)
+{
+	std::lock_guard<std::mutex> hold(guard_);
+	if (!deferred_) return true;
+	deferred_=false;
+	if (!lock_) return Fail(error,"cache writer unavailable");
+	CacheSnapshot current=snapshot_;
+	if (!Publish(current,error)) return false;
+	if (snapshot_.complete_) lock_.reset();   // sealed while deferred: nothing more is written
+	return true;
+}
+
 bool CacheWriter::Append(std::int64_t index,const std::string& output,double time,
 	const Bytes& frame,std::string& error,const Bytes& receipt)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_ || !InRange(snapshot_.description_,index) || !KnownOutput(snapshot_.description_,output) ||
 		!std::isfinite(time) || frame.size()>budget_ || frame.size()>maximumBytes ||
 		receipt.size()>budget_ || receipt.size()>maximumBytes)
@@ -1622,6 +1645,7 @@ bool CacheWriter::Append(std::int64_t index,const std::string& output,double tim
 // and commits it to manifest.cbor so subsequent frames may reference it.
 bool CacheWriter::AppendStatic(const std::string& type,const Bytes& payload,std::string& digest,std::string& error)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_ || !TextValid(type) || payload.size()>budget_ || payload.size()>maximumBytes)
 		return Fail(error,"invalid static payload append or byte budget exceeded");
 	AllocationBudget appendBudget(budget_);
@@ -1654,6 +1678,7 @@ bool CacheWriter::AppendStatic(const std::string& type,const Bytes& payload,std:
 
 bool CacheWriter::Seal(std::string& error)
 {
+	std::lock_guard<std::mutex> hold(guard_);
 	if (!lock_) return Fail(error,"cache writer unavailable");
 	if (snapshot_.complete_) return true;
 	if (!Full(snapshot_.description_,snapshot_.entries_)) return Fail(error,"cannot seal incomplete output coverage");

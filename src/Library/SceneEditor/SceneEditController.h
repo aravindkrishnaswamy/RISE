@@ -1264,6 +1264,8 @@ namespace RISE
 		std::string LiveNotice( const std::string& simulation ) const;
 		//! For tests: what a harness's run may store instead of kHarnessRunBytes.
 		void ForTest_SetHarnessStoreBytes( std::uint64_t bytes ) { mHarnessStoreBytes.store( bytes ); }
+		//! For tests: how long a harness's live start waits for its setup (0 = the 20 s default).
+		void ForTest_SetHarnessBuildWaitMs( int ms ) { mHarnessBuildWaitMs.store( ms ); }
 		//! The label whose live run is attached ("" = none, or the user's).
 		std::string HarnessPlaybackOwner() const;
 		//! Doc 94 Q2: why harness `who` may not replace this scene now ("" = it may), all passing states: a
@@ -3209,6 +3211,7 @@ namespace RISE
 		HarnessViewState_                    mHarnessViewLast;		//!< the view the harnesses left
 		std::atomic<std::uint64_t>           mHarnessViewSerial{ 0 };
 		std::atomic<std::uint64_t>           mHarnessStoreBytes{ kHarnessRunBytes };
+		std::atomic<int>                     mHarnessBuildWaitMs{ 0 };
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();
 		struct UserLiveCall_;	//!< a live call of the user's: takes playback over now and when it returns, pending between

@@ -23264,7 +23264,8 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 	}
 	std::unique_ptr<Implementation::LiveSimulation> live;
 	{
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds( kHarnessBuildWaitMs );
+		const auto deadline = std::chrono::steady_clock::now() +
+			std::chrono::milliseconds( mHarnessBuildWaitMs.load() > 0 ? mHarnessBuildWaitMs.load() : kHarnessBuildWaitMs );
 		std::unique_lock<std::mutex> lk( build->mutex );
 		while( !build->done ) {
 			const char* why = mHarnessSuspended.load() || mHarnessShutdown.load() ? kHarnessClosing :
@@ -23311,10 +23312,24 @@ SceneEditController::HarnessPlaybackResult SceneEditController::HarnessLiveStart
 	double start = 0, end = 0, timeScale = 1.0;
 	if( !PlaybackArguments_( start, end, fps, timeScale ) ) error = kHarnessRenderBusy;
 	else if( StartClock_( start, end, fps, /*loop=*/false, timeScale, error ) ) {
-		r = HarnessPlaybackResult();
-		r.ok = r.playing = true;
-		r.time = mEditor.LastSceneTime();
-		return r;
+		// Doc 94 Q6 review P1: a recording's new generation is published only now, with the run attached,
+		// owned and playing (still under the playback-control lock, so no takeover came in between).  Any
+		// refusal before this left the cache there as it was.
+		bool published = true;
+		if( !options.record.empty() ) {
+			std::unique_lock<std::mutex> liveLk( mLiveMutex, std::defer_lock );
+			published = LockLiveBounded_( liveLk );
+			if( !published ) error = "the viewport is busy; retry";
+			for( const auto& l : mLiveSims )
+				if( published && l->SimulationName() == simulation ) published = l->CommitRecording( error );
+		}
+		if( published ) {
+			r = HarnessPlaybackResult();
+			r.ok = r.playing = true;
+			r.time = mEditor.LastSceneTime();
+			return r;
+		}
+		error = "the recording could not be published (" + error + "); the run was ended";
 	}
 	// Not left attached and still: a started run either plays or is gone (or, behind a render that began
 	// this instant, is still this session's, and ends with it).

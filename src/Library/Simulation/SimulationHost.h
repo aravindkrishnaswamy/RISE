@@ -201,8 +201,12 @@ public:
 	// A solver that declares a side output then gets <root>/<sideOutput>
 	// (emptied, owner-only) unless SetSideOutputDirectory chose another.
 	// `mustBe` (doc 94 Q6): the directory the cache writer must open (CacheWriter::RequireDirectory).
+	// `deferPublication` (doc 94 Q6 review P1): the new generation's manifest is written only by
+	// CommitRecording, so a run abandoned before it leaves the previous cache as it was.
 	bool Record(const std::filesystem::path& root, std::size_t budget, std::string& error,
-		const std::filesystem::path& mustBe = std::filesystem::path());
+		const std::filesystem::path& mustBe = std::filesystem::path(), bool deferPublication = false);
+	// Publishes a deferred recording (CacheWriter::ReleasePublication); any thread, once.
+	bool CommitRecording(std::string& error);
 	// Optional, after Configure and before Start or RestoreCheckpoint: the
 	// directory for a solver that declares SolverDescription::sideOutput, so
 	// such a solver can also run in-process. Created owner-only if missing.
@@ -264,6 +268,7 @@ private:
 	SolverDescription description_;
 	MemoryPublisher publisher_;
 	std::unique_ptr<CacheWriter> recorder_;
+	std::atomic<CacheWriter*> deferredRecorder_{nullptr};   // recorder_ while its publication is deferred
 	std::filesystem::path recordRoot_, sideOutput_;
 	IPortExchange* ports_ = nullptr;
 	bool configured_ = false, started_ = false, sideOutputReady_ = false;
