@@ -10842,16 +10842,22 @@ bool Job::AddFireMediumBoundImpl(
 {
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex,std::defer_lock);
 	if(!mutationAlreadyLocked)preparedLock.lock();
-	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
-	if( !name || !name[0] || !sequenceManifest || !sequenceManifest[0] ||
-		(mediaMap.find(name) != mediaMap.end() && (!rebindTarget || mediaMap.find(name)->second!=rebindTarget)) ) return false;
+	const auto invalid = [name]( const std::string& message ) {
+		SetFinalizeDiagIfEmpty( std::string("fire_medium `") + (name ? name : "") + "`: " + message );
+		GlobalLog()->PrintEx( eLog_Error, "Job::AddFireMedium:: %s", message.c_str() );
+		return false;
+	};
+	if( PreparedMutationLocked() ) return invalid( "mutation_frozen" );
+	if( !name || !name[0] || !sequenceManifest || !sequenceManifest[0] )
+		return invalid( "name and manifest are required" );
+	if( mediaMap.find(name) != mediaMap.end() && (!rebindTarget || mediaMap.find(name)->second!=rebindTarget) )
+		return invalid( "medium name already in use" );
 	const std::string resolved = GlobalMediaPathLocator().Find(sequenceManifest).c_str();
 	std::shared_ptr<Implementation::FireSequenceManifest> manifest(
 		new Implementation::FireSequenceManifest());
 	std::string error;
 	if( !manifest->LoadPlaybackFile(resolved,error) ) {
-		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: %s",error.c_str());
-		return false;
+		return invalid( error );
 	}
 	// A refusal names the fire_medium chunk, what the scene binds and what the cache carries.
 	const auto bound = [](const char* value) { return value && value[0]; };
@@ -10871,7 +10877,7 @@ bool Job::AddFireMediumBoundImpl(
 			" (the scene binds: " + (requested.empty() ? "nothing" : requested) +
 			"; the cache " + resolved + " carries: " + offered + ")";
 		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: %s",message.c_str());
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = message;
+		SetFinalizeDiagIfEmpty( message );
 		return false;
 	};
 	const auto exact = [&bound](const char* value,const char* expected) {
@@ -10919,21 +10925,18 @@ bool Job::AddFireMediumBoundImpl(
 	if( (m_firePredictiveRequested && !manifest->PreflightPredictive(error)) ||
 		(!m_firePredictiveRequested && m_fireSequencePreflight == FireSequencePreflightPolicy::AllFrames &&
 		 !manifest->PreflightAllFrames(error)) ) {
-		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: sequence preflight: %s",error.c_str());
-		return false;
+		return invalid( "sequence preflight: " + error );
 	}
 	Implementation::FireSequenceMappedTime initialTime;
 	if( !manifest->MapSceneTime(manifest->TimeMap().sceneTimeOrigin,initialTime,error) )
 		return refuse("the cache's first scene time does not map to a frame: " + error);
 	Implementation::FireSequencePreparedFrame initialFrame;
 	if( !manifest->LoadFrame(initialTime.baseFrameIndex,initialFrame,error) ) {
-		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: %s",error.c_str());
-		return false;
+		return invalid( error );
 	}
 	FireOpticsPreset optics;
 	if( !optics.LoadCanonicalRecord(manifest->OpticalRecord(),&error) ) {
-		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: optical record: %s",error.c_str());
-		return false;
+		return invalid( "optical record: " + error );
 	}
 	const RISECBOR64::Bytes* fuelBytes = manifest->EmbeddedRecord("fuel_record");
 	const RISECBOR64::Bytes* thermoBytes = manifest->EmbeddedRecord("gas_thermochemistry_record");
@@ -10948,15 +10951,12 @@ bool Job::AddFireMediumBoundImpl(
 		!thermochemistry.LoadCanonicalRecord(*thermoBytes,&error) ||
 		!transport.LoadCanonicalRecord(*transportBytes,&error) ||
 		!opacity.LoadCanonicalRecord(*opacityBytes,&error) ) {
-		GlobalLog()->PrintEx(eLog_Error,"Job::AddFireMedium:: embedded physical record: %s",error.c_str());
-		return false;
+		return invalid( "embedded physical record: " + error );
 	}
 	double resolvedSootDensityKGPerM3 = 0.0;
 	if( !fuel.ResolveSootDensityKGPerM3(optics,resolvedSootDensityKGPerM3,&error) ||
 		!std::isfinite(resolvedSootDensityKGPerM3) || resolvedSootDensityKGPerM3<=0.0 ) {
-		GlobalLog()->PrintEx(eLog_Error,
-			"Job::AddFireMedium:: fuel/optics soot-density binding: %s",error.c_str());
-		return false;
+		return invalid( "fuel/optics soot-density binding: " + error );
 	}
 	const double commonMinimum = std::max({fuel.TemperatureMinK(),
 		thermochemistry.TemperatureMinK(),transport.TemperatureMinK(),
@@ -10966,8 +10966,7 @@ bool Job::AddFireMediumBoundImpl(
 		opacity.TemperatureMaxK()});
 	if( manifest->TemperatureDomainMinimumK() != commonMinimum ||
 		manifest->TemperatureDomainMaximumK() != commonMaximum ) {
-		GlobalLog()->PrintEasyError("Job::AddFireMedium:: declared common temperature domain is not the embedded-record intersection");
-		return false;
+		return invalid( "declared common temperature domain is not the embedded-record intersection" );
 	}
 	const Implementation::FireSequenceChannelDescriptor* carbon = nullptr;
 	for( const Implementation::FireSequenceChannelDescriptor& channel : manifest->Channels() )
@@ -10992,8 +10991,7 @@ bool Job::AddFireMediumBoundImpl(
 	phase->release();
 	if( !medium->IsValid() ) {
 		medium->release();
-		GlobalLog()->PrintEasyError("Job::AddFireMedium:: prepared sequence medium is invalid");
-		return false;
+		return invalid( "prepared sequence medium is invalid" );
 	}
 	// The candidate owns the previous optical state during an in-place
 	// rebind. A later installer/preflight refusal restores that state.
@@ -11278,6 +11276,7 @@ namespace
 		else if( end == "loop" ) options.source.end = Simulation::MeshEndPolicy::Loop;
 		else if( end == "error" ) options.source.end = Simulation::MeshEndPolicy::Error;
 		else {
+			SetFinalizeDiagIfEmpty( std::string(who) + ": unknown end policy `" + end + "`" );
 			GlobalLog()->PrintEx(eLog_Error,"%s:: unknown end policy `%s`",who,end.c_str());
 			return false;
 		}
@@ -11285,11 +11284,13 @@ namespace
 		if( missing == "hold" ) options.source.missing = Simulation::MeshMissingPolicy::Hold;
 		else if( missing == "hide" ) options.source.missing = Simulation::MeshMissingPolicy::Hide;
 		else {
+			SetFinalizeDiagIfEmpty( std::string(who) + ": unknown missing-frame policy `" + missing + "`" );
 			GlobalLog()->PrintEx(eLog_Error,"%s:: unknown missing-frame policy `%s`",who,missing.c_str());
 			return false;
 		}
 		const std::string mode = fidelity ? fidelity : "preview";
 		if( mode != "preview" && mode != "predictive" ) {
+			SetFinalizeDiagIfEmpty( std::string(who) + ": unknown fidelity `" + mode + "`" );
 			GlobalLog()->PrintEx(eLog_Error,"%s:: unknown fidelity `%s`",who,mode.c_str());
 			return false;
 		}
@@ -11320,8 +11321,15 @@ bool Job::AddSimulatedMeshGeometry(
 	const bool motion_blur, const bool face_normals, const bool double_sided )
 {
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
-	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
-	if( !name || !name[0] || !cache || !cache[0] ) return false;
+	if( PreparedMutationLocked() ) {
+		SetFinalizeDiagIfEmpty( "mutation_frozen" );
+		GlobalLog()->PrintEasyError("mutation_frozen");
+		return false;
+	}
+	if( !name || !name[0] || !cache || !cache[0] ) {
+		SetFinalizeDiagIfEmpty( "simulated_mesh_geometry: name and cache are required" );
+		return false;
+	}
 	Implementation::SimulatedMeshGeometry::Options options;
 	if( !ParseSimulatedMeshOptions( "Job::AddSimulatedMeshGeometry", output, time_offset, time_scale,
 		end_policy, missing_frame, fidelity, motion_blur, face_normals, double_sided, options ) ) return false;
@@ -11331,6 +11339,7 @@ bool Job::AddSimulatedMeshGeometry(
 	std::string root = cache;
 	if( root.size() >= 2 && root[0] == '~' && (root[1] == '/' || root[1] == '\\') ) {
 		if( !ExpandHome( root ) ) {
+			SetFinalizeDiagIfEmpty( "simulated_mesh_geometry: cache home directory is unavailable" );
 			GlobalLog()->PrintEasyError("Job::AddSimulatedMeshGeometry:: `~/` cache path without a home directory");
 			return false;
 		}
@@ -11342,6 +11351,7 @@ bool Job::AddSimulatedMeshGeometry(
 	Implementation::SimulatedMeshGeometry* geometry =
 		Implementation::SimulatedMeshGeometry::Create(root,options,error);
 	if( !geometry ) {
+		SetFinalizeDiagIfEmpty( std::string("simulated_mesh_geometry `") + name + "`: " + error );
 		GlobalLog()->PrintEx(eLog_Error,"Job::AddSimulatedMeshGeometry:: `%s`: %s",name,error.c_str());
 		return false;
 	}
@@ -11353,6 +11363,7 @@ bool Job::AddSimulatedMeshGeometry(
 		static_cast<unsigned int>(geometry->Source().Indices().size()/3),
 		static_cast<unsigned long long>(d.count),d.fidelity.c_str(),mode.c_str());
 	const bool added = pGeomManager->AddItem(geometry,name);
+	if( !added ) SetFinalizeDiagIfEmpty( std::string("could not register geometry `") + name + "`" );
 	if( added ) {
 		SimulatedGeometryRecord record;
 		record.geometry = geometry;
@@ -11404,7 +11415,7 @@ bool Job::AddSimulation( const SimulationDescriptor& desc )
 {
 	const auto fail = []( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddSimulation:: %s", message.c_str() );
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = message;
+		SetFinalizeDiagIfEmpty( message );
 		return false;
 	};
 	if( desc.name.empty() ) return fail( desc.keyword + ": a simulation needs a `name`" );
@@ -11566,10 +11577,10 @@ bool Job::AddFireMediumFromSimulation(
 {
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddFireMedium:: `%s`: %s", name ? name : "", message.c_str() );
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = std::string( "fire_medium `" ) + ( name ? name : "" ) + "`: " + message;
+		SetFinalizeDiagIfEmpty( std::string( "fire_medium `" ) + ( name ? name : "" ) + "`: " + message );
 		return false;
 	};
-	if( !name || !name[0] || !source || !source[0] ) return false;
+	if( !name || !name[0] || !source || !source[0] ) return fail( "name and source are required" );
 	std::string sim = source, out;
 	const std::size_t dot = sim.find( '.' );
 	if( dot != std::string::npos ) { out = sim.substr( dot + 1 ); sim.resize( dot ); }
@@ -11601,7 +11612,8 @@ bool Job::AddFireMediumFromSimulation(
 			"Job::AddFireMedium:: `%s`: simulation `%s` has no cache yet (%s); the medium is empty until it is baked "
 			"(rise-sim bake <scene> %s)", name, sim.c_str(), spec.cacheDir.string().c_str(), sim.c_str() );
 		std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
-		if(PreparedMutationLocked()||mediaMap.find(name)!=mediaMap.end())return false;
+		if( PreparedMutationLocked() ) return fail( "mutation_frozen" );
+		if( mediaMap.find(name) != mediaMap.end() ) return fail( "medium name already in use" );
 		auto* medium=MultichannelHeterogeneousMedium::CreateUnbound();
 		if(!medium->IsValid()){medium->release();return fail("could not create an empty fire binding");}
 		medium->ConfigureSequenceSource(binding);mediaMap[name]=medium;
@@ -11682,7 +11694,7 @@ bool Job::SetObjectTransformSource( const char* object, const char* source )
 {
 	const auto fail = []( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::SetObjectTransformSource:: %s", message.c_str() );
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = message;
+		SetFinalizeDiagIfEmpty( message );
 		return false;
 	};
 	if( !object || !source ) return fail( "object and source must be supplied" );
@@ -11934,12 +11946,16 @@ bool Job::AddSimulatedMeshGeometryFromSimulation(
 {
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddSimulatedMeshGeometry:: `%s`: %s", name ? name : "", message.c_str() );
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = std::string( "simulated_mesh_geometry `" ) + ( name ? name : "" ) + "`: " + message;
+		SetFinalizeDiagIfEmpty( std::string( "simulated_mesh_geometry `" ) + ( name ? name : "" ) + "`: " + message );
 		return false;
 	};
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
-	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
-	if( !name || !name[0] || !simulation || !simulation[0] ) return false;
+	if( PreparedMutationLocked() ) {
+		SetFinalizeDiagIfEmpty( "mutation_frozen" );
+		GlobalLog()->PrintEasyError("mutation_frozen");
+		return false;
+	}
+	if( !name || !name[0] || !simulation || !simulation[0] ) return fail( "name and source are required" );
 	// `source sim.output` or `source sim` with `output`.
 	std::string sim = simulation, out = output && output[0] ? output : "";
 	const std::size_t dot = sim.find( '.' );
@@ -12003,6 +12019,7 @@ bool Job::AddSimulatedMeshGeometryFromSimulation(
 		GlobalLog()->PrintEx( eLog_Info, "Job::AddSimulatedMeshGeometry:: `%s` bound to simulation `%s` output `%s` (%s, %u vertices)",
 			name, sim.c_str(), out.c_str(), spec.cacheDir.string().c_str(), geometry->Source().VertexCount() );
 	const bool added = pGeomManager->AddItem( geometry, name );
+	if( !added ) SetFinalizeDiagIfEmpty( std::string("could not register geometry `") + name + "`" );
 	if( added ) {
 		SimulatedGeometryRecord record;
 		record.geometry = geometry;
@@ -12026,12 +12043,16 @@ bool Job::AddSimulatedPointsGeometry(
 {
 	const auto fail = [name]( const std::string& message ) {
 		GlobalLog()->PrintEx( eLog_Error, "Job::AddSimulatedPointsGeometry:: `%s`: %s", name ? name : "", message.c_str() );
-		if( g_cstFinalizeDiagSink ) *g_cstFinalizeDiagSink = std::string( "simulated_points_geometry `" ) + ( name ? name : "" ) + "`: " + message;
+		SetFinalizeDiagIfEmpty( std::string( "simulated_points_geometry `" ) + ( name ? name : "" ) + "`: " + message );
 		return false;
 	};
 	std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
-	if( PreparedMutationLocked() ) { GlobalLog()->PrintEasyError("mutation_frozen"); return false; }
-	if( !name || !name[0] ) return false;
+	if( PreparedMutationLocked() ) {
+		SetFinalizeDiagIfEmpty( "mutation_frozen" );
+		GlobalLog()->PrintEasyError("mutation_frozen");
+		return false;
+	}
+	if( !name || !name[0] ) return fail( "name is required" );
 	const bool hasCache = cache && cache[0], hasSource = source && source[0];
 	if( hasCache == hasSource ) return fail( "give exactly one of `cache <directory>` and `source <simulation>.<output>`" );
 	Implementation::SimulatedPointsGeometry::Options options;
@@ -12108,6 +12129,7 @@ bool Job::AddSimulatedPointsGeometry(
 			name, root.c_str(), out.c_str(), geometry->PointCount(),
 			static_cast<unsigned long long>( geometry->Source().Description().count ) );
 	const bool added = pGeomManager->AddItem( geometry, name );
+	if( !added ) SetFinalizeDiagIfEmpty( std::string("could not register geometry `") + name + "`" );
 	safe_release( geometry );
 	return added;
 }
@@ -12134,11 +12156,11 @@ bool Job::AddSimulatedGridScalarPainterFromSimulation(const char* name,const cha
 bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,const char* source,const SimulatedGridScalarPainterOptions& supplied)
 {
  std::unique_lock<std::mutex> preparedLock(m_preparedRequestMutex);
- if(PreparedMutationLocked()){GlobalLog()->PrintEasyError("mutation_frozen");return false;}
  const auto fail=[name](const std::string& error){
   SetFinalizeDiagIfEmpty("simulated_grid_scalar_painter `"+std::string(name?name:"")+"`: "+error);
   GlobalLog()->PrintEx(eLog_Error,"simulated_grid_scalar_painter: %s",error.c_str());return false;
  };
+ if(PreparedMutationLocked())return fail("mutation_frozen");
  if(!name||!name[0])return fail("name is required");
  const bool hasSource=source&&source[0],hasCache=cache&&cache[0];
  if(hasSource==hasCache)return fail("give exactly one cache or simulation source");
@@ -12190,7 +12212,10 @@ bool Job::AddSimulatedGridScalarPainterImpl(const char* name,const char* cache,c
  if(!painter)return fail(error);
  painter->ConfigureBinding(root,simulation);
  GlobalLog()->PrintNew(painter,__FILE__,__LINE__,"simulated grid scalar painter");
- const bool added=pScalarPntManager->AddItem(painter,name);painter->release();return added;
+ const bool added=pScalarPntManager->AddItem(painter,name);
+ painter->release();
+ if(!added)return fail("could not register scalar painter");
+ return true;
 }
 bool Job::RefreshGridSources(bool& changed,std::string& error)
 {

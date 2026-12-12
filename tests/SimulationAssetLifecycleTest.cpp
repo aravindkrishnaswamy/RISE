@@ -1,3 +1,6 @@
+#include "../src/Library/Managers/GenericManager.h"
+#include "../src/Library/Scene.h"
+#include <thread>
 #include "../src/Library/Job.h"
 #include "../src/Library/Interfaces/IJobPriv.h"
 #include "../src/Library/Interfaces/IScene.h"
@@ -186,6 +189,40 @@ int main() {
  }
  hit.ptIntersection=Point3(-1.75,0.75,4.0);
  if(job) {
+		// Prepared render workers share the scene's invalidation counter.
+		const unsigned generation = job->GetLightTopologyGeneration();
+		std::vector<std::thread> workers;
+		for( unsigned i = 0; i < 4; ++i ) {
+			workers.emplace_back([job] {
+				for( unsigned n = 0; n < 100000; ++n ) job->BumpLightTopologyGeneration();
+			});
+		}
+		for( auto& worker : workers ) worker.join();
+		check(job->GetLightTopologyGeneration() == generation + 400000,
+			"concurrent light topology changes lose no generations");
+
+		struct PreparingJob : Job {
+			using Job::BeginPreparedRequest;
+			using Job::EndPreparedRequest;
+		};
+		auto* preparing = new PreparingJob;
+		std::string diagnostic;
+		g_cstFinalizeDiagSink = &diagnostic;
+		SimulatedGridScalarPainterOptions bad;
+		bad.endPolicy = "invalid";
+		check(!preparing->AddSimulatedGridScalarPainter("bad", "empty", bad) &&
+			diagnostic.find("invalid") != std::string::npos, "bad grid policy explains rejected option");
+		diagnostic.clear();
+		const bool started = preparing->BeginPreparedRequest();
+		check(started && !preparing->AddSimulatedGridScalarPainterFromSimulation("bad", "missing", bad) &&
+			diagnostic.find("mutation_frozen") != std::string::npos, "frozen grid mutation reports a diagnostic");
+		diagnostic = "first error";
+		check(!preparing->AddSimulatedGridScalarPainter("bad", "empty", bad) &&
+			diagnostic == "first error", "grid failure preserves first diagnostic");
+		g_cstFinalizeDiagSink = nullptr;
+		if( started ) preparing->EndPreparedRequest();
+		preparing->release();
+
   SimulatedGridScalarPainterOptions authored;
   authored.output="grid";authored.channel="density";
   const auto cache=std::filesystem::absolute("tests/data/simulation_golden_cache").string();

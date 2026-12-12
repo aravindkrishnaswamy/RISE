@@ -15,6 +15,7 @@
 #ifndef SCENE_
 #define SCENE_
 
+#include <atomic>
 #include "Interfaces/IRadianceMap.h"
 #include "Interfaces/IScenePriv.h"
 #include "Interfaces/IAnimator.h"
@@ -247,7 +248,9 @@ namespace RISE
 			//! caster's initial build is keyed off the first real attach, so
 			//! a counter that never bumps keeps the legacy fast-path
 			//! behaviour exactly (no per-render rebuild).
-			unsigned int				mLightTopologyGeneration;
+			// The generation invalidates caches. Prepared scene access is
+			// synchronized separately, so it need not publish scene data.
+			std::atomic<unsigned int> mLightTopologyGeneration;
 
 			// Deferred photon-map shoots: parser enqueues, first RasterizeScene flushes.
 			PendingCausticPelShoot			mCausticPelPending;
@@ -304,7 +307,7 @@ namespace RISE
 			//! compatibility (abi-preserving-api-evolution skill, Layer 2);
 			//! RayCaster reads it via a dynamic_cast<const Scene*> at the
 			//! one call site instead.  O(1).
-			unsigned int GetLightTopologyGeneration() const { return mLightTopologyGeneration; }
+			unsigned int GetLightTopologyGeneration() const { return mLightTopologyGeneration.load( std::memory_order_relaxed ); }
 
 			//! Advance the light/structure generation by one.  Call AFTER
 			//! any mutation of the scene's light state that the RayCaster's
@@ -314,7 +317,7 @@ namespace RISE
 			//! The next RayCaster::AttachScene on the same Scene pointer will
 			//! then rebuild the LightSampler / LuminaryManager / environment
 			//! sampler rather than take the same-pointer fast path.
-			void BumpLightTopologyGeneration() { ++mLightTopologyGeneration; }
+			void BumpLightTopologyGeneration() { mLightTopologyGeneration.fetch_add( 1, std::memory_order_relaxed ); }
 
 			// Non-const accessors from IScenePriv
 			ICamera*				GetCameraMutable()				{ return pActiveCamera; }
