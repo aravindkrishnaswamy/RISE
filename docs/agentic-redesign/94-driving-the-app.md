@@ -861,3 +861,34 @@ thread), `AgentLiveCommitTest` 897, `AgentSkillsTest` 632, `AgentCliStdioSuiteTe
 `SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing;
 `tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or RISE sources in the Xcode
 `RISE-GUI` Development build.
+
+### Q5 review fix (2026-12-11)
+
+**P1: ending a session could overwrite a pane the user set up after a layout switch.** The lease compared only the
+panes both layouts showed (`min(visible)`) but restored every pane shown at the end, so Single -> harness free-fly ->
+the user's Quad with pane 2 in free-fly -> session end put pane 2 back on the scene camera. Now every one of the four
+panes is compared and merged, shown or hidden, and only a part still as the harnesses left it is given back. A pane
+the layout hides at the end is given back too, unless the user changed it since (the P2 the review noted: a hidden
+pane the harness changed was never given back): its config is written as its setters would write it
+(`RestoreHiddenPane_`; the setters refuse a hidden pane), and it shows the user's view when it is shown again. A
+hidden free-fly pane whose config is waiting to be realized is read from its config, not its stale slot.
+
+**P2: named views are the capturing session's.** `named_update` / `named_delete` accept only a view this session
+captured (`not_yours` for another harness's) that the user has not updated since (the panel's Update makes it the
+user's: `user_view`). Restore and promote stay open to any view.
+
+**Flake.** "the view given back is the one the user set last" read the pose through `GetViewportPose`, which try-locks
+the scene and answers "no pose" while a pass holds the lock (the restore just before kicks a pass). The Q5 section now
+reads pane state through `ForTest_HarnessViewPane` (the lease's own capture, blocking on the scene lock), except behind
+a held render, where the lock is the render's. Ten runs of `--q5` since: no failure. (The user's own `SnapViewToAxis`
+and `GetPaneVantage` try-lock the same way; not changed here.)
+
+**Tests and red-proofs.** `AgentHarnessEndpointTest` `--q5` steps 7-9: the reviewer's repro, the hidden pane, and the
+two named-view owners.
+
+| Mutation | Failing assertions |
+|---|---|
+| The merge looks at pane 0 only (the old `min(visible)` in the repro) | "Q5 MONEY (review P1): ending the session leaves the pane the user set up after a layout switch as they set it" |
+| Hidden panes skipped at the restore | "Q5 MONEY (review P2): a hidden pane the harness changed is given back (mode wireframe, was normals)", "... and shows the user's view when the user shows it again" |
+| No `not_yours` check | "Q5 MONEY (review P2): another session's capture is not yours to update or delete" |
+| The panel's Update does not make the view the user's | "Q5 MONEY (review P2): a view the user updated is theirs now" |

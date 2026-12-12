@@ -7,7 +7,7 @@ Full reference for the `view` tool. The short description in tools/list carries 
 
 Changes the user's VIEW, not the scene: the same controls the user has (the pane's vantage menu, free-fly, the navigation ball's axis nubs, Home, the Named Views panel, the render-mode menu and X-ray). GUI Full control only; headless has no viewport (`render{camera}` is how a headless session looks from elsewhere).
 
-**The view is the user's, lent.** Before your first change RISE keeps the user's view: each pane's camera and mode, x-ray, the home view and the active camera. When your session ends (or the user revokes access) the window puts it back, unless the user moved the view since your last change (then it is theirs and stays). Each change is a row in the window's Harness activity list; a run of view calls is one row.
+**The view is the user's, lent.** Before your first change RISE keeps the user's view: each pane's camera and mode, x-ray, the home view and the active camera. When your session ends (or the user revokes access) the window puts it back part by part, panes the layout hides included; a part the user changed since your last change is theirs and stays. Each change is a row in the window's Harness activity list; a run of view calls is one row.
 
 Every accepted call returns `{ok:true, changed, pane, viewportCamera, viewport}`: `viewportCamera` is the pane's camera as `read_viewport` reports it (`source`, `name`, the pose and `cameraArgument`), `viewport` is `app_state`'s viewport block. So `read_viewport{}` straight after shows the new view.
 
@@ -22,7 +22,7 @@ Each action takes only the arguments listed for it (any other is `-32602`). `pan
 | `axis` | `pane`, `axis` (required: `+x`, `-x`, `+y`, `-y`, `+z`, `-z`) | Look down a world axis at the same distance, as the navigation ball's nubs. |
 | `mode` | `pane`, `mode`, `xray` | Render mode (`preview`, `normals`, `depth`, `facets`, `wireframe`) of the pane, and x-ray (every pane). |
 | `named_capture` | `name` (required) | Save pane 0's current view as a named view, as the panel's capture. A name already taken is refused. |
-| `named_update` / `named_delete` | `name` (required) | Re-capture / remove a named view a harness captured. The user's own views are refused (`user_view`): they are not saved anywhere and have no undo. |
+| `named_update` / `named_delete` | `name` (required) | Re-capture / remove a named view YOUR session captured. The user's own views, and one the user updated since, are refused (`user_view`): they are not saved anywhere and have no undo. Another session's capture is `not_yours`. |
 | `named_promote` | `name` (required), `cameraName` | Make a named view a scene camera (the active one). A DOCUMENT edit: one undo step labelled with your name, answering `camera` (its name, deduplicated) and `headVersion`. |
 
 `ok:false` changes nothing, with `reason`, `message` and `retriable`:
@@ -31,7 +31,7 @@ Each action takes only the arguments listed for it (any other is `-32602`). `pan
 - `render_owns_scene`: a production or agent render holds the scene (retriable).
 - `transaction_open` (retriable).
 - `window_busy`: the window did not take the request in time, or is switching scenes or access (retriable).
-- `no_such_pane`, `not_found`, `ambiguous` (two named views share the name), `name_taken`, `user_view`, `no_home`, `refused` (the window's own setter said no; the message says what) (not retriable).
+- `no_such_pane`, `not_found`, `ambiguous` (two named views share the name), `name_taken`, `user_view`, `not_yours`, `no_home`, `refused` (the window's own setter said no; the message says what) (not retriable).
 - `unknown_outcome`: the window took the request and has not finished it; read `app_state`.
 - `scene_closing`.
 
