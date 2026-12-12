@@ -1,8 +1,9 @@
 # Connecting an external harness to RISE
 
 Status: doc 92 slices S1-S14 and doc 93 slices P1-P6 are on master; doc 94 slices Q1 (`app_state`,
-`read_log`), Q3 (`undo`, `redo`) and Q4 (`timeline`) are built and pending review. The `tools/list` sizes in
-section 7 are the gate in `AgentMcpAdapterTest` at Q4; the rest was measured on `rise mcp --new` at the P6
+`read_log`), Q2 (`open_scene`, `new_scene`, `close_scene` in the window), Q3 (`undo`, `redo`) and Q4 (`timeline`) are
+built; Q4 is pending review. The `tools/list` sizes in section 7 are the gate in `AgentMcpAdapterTest` at Q4 merged with
+Q2; the rest was measured on `rise mcp --new` at the P6
 build of doc 93. A connected
 harness that commits (Headless, or the GUI under Full control) can do everything the in-app chat agent
 can; the one list of exceptions is in `AgentMcpAdapterTest` [P6]. Everything
@@ -282,14 +283,14 @@ Measured at the doc 93 P6 build, headless unless noted:
   with the newest) and returns an `instructions` string (edit loop, posture, limits, and the pointer to
   the working guide), at most 1,200 bytes (1,184 headless at Commit). Capabilities
   are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
-- `tools/list` is compact and only lists what the class can call. With doc 94 Q1, Q3 and Q4:
+- `tools/list` is compact and only lists what the class can call. With doc 94 Q1-Q4:
 
   | Class | Tools | Bytes | Gate |
   |---|---|---|---|
   | Headless, Commit (`rise mcp --scene`, `--new`) | 58 | 66,484 | 68,000 |
   | Headless, Read (`--read-only`; `--agent-stdio` default) | 58 | 67,441 | 68,000 |
   | Headless, Propose | 41 | 46,961 | 62,000 |
-  | GUI Full | 60 | 67,733 | 68,000 |
+  | GUI Full | 63 | 68,305 | 80,000 |
   | GUI Review | 22 | 29,141 | 30,000 |
 
   At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.

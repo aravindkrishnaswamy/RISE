@@ -813,9 +813,9 @@ follows the playhead too (it shares the session code; `kToolDefs` is unchanged).
 first returned `true` unconditionally (the `no_animation` test caught it; the window's Play button would have
 shown on every scene).
 
-**`tools/list`** (gate 68,000, met without the 80,000 headroom): GuiFull/Commit 60 tools, 67,733 bytes (+1,
-+1,106); Headless/Commit 58, 66,484; Headless/Read 58, 67,441; Headless/Propose 41, 46,961; GuiReview/Propose 22,
-29,141 (all unchanged).
+**`tools/list`** at Q4 alone (gate then 68,000): GuiFull/Commit 60 tools, 67,733 bytes (+1, +1,106). Merged with
+Q2 (master `1fc192774`, GuiFull gate 80,000): GuiFull/Commit 63 tools, 68,305 bytes; Headless/Commit 58, 65,396;
+Headless/Read 58, 66,353; Headless/Propose 41, 46,961; GuiReview/Propose 22, 29,141.
 
 **Red-proofs (Q4).** Each by a temporary edit, the named assertions failing, then reverted (`git status` clean).
 Mutations in one row went into one build; their assertions are disjoint unless the row says otherwise.
@@ -844,7 +844,7 @@ Mutations in one row went into one build; their assertions are disjoint unless t
 Not red-proved: the `HarnessRunCheck` exclusion (a timeline call no longer asks a live run to resync: a cost, with no
 observable difference), and the `user_scrubbing` / `render_owns_scene` refusals (P5's checks, unchanged; tested).
 
-**Tests.** `AgentHarnessEndpointTest` section 15 (`--q4` runs it alone, 112 checks): every action and its answer,
+**Tests.** `AgentHarnessEndpointTest` section 16 after the Q2 merge (`--q4` runs it alone, 112 checks at first build): every action and its answer,
 each refusal (the user's playback and live run, a drag, a render, another session, arguments), ownership and
 takeover, the restores (stop, revoke, Full -> Review, DELETE, behind a render, clamped, not after something else
 moved the playhead), the activity rows, the undo interplay (stacks untouched, P5's case), the live-run interplay,
@@ -858,7 +858,7 @@ drop to under a quarter), and `no_animation` through the controller. `AgentMcpAd
 pressing it takes the playback over, and that the playhead jumps back at a revoke were not watched in a running
 app. The library half of each is tested with the test thread as the window (`PollPlayhead`, `PlaybackPause`).
 
-**Suites (final tree).** `AgentHarnessEndpointTest` 814 (section 15: 112), `AgentMcpAdapterTest` 7,502,
+**Suites (first build, before review).** `AgentHarnessEndpointTest` 814 (section 15 then: 112), `AgentMcpAdapterTest` 7,502,
 `AgentLiveReadTest` 397, `AgentLiveCommitTest` 897, `AgentSkillsTest` 629, `AgentCliStdioSuiteTest` (2 sub-suites),
 `SceneEditTransactionTest` 275, `SimulationViewportTest` 104, `SimulationHostTest`, `SimulationSceneSuiteTest` (2),
 `SimulationToRenderJourneyTest` J1 22, `SceneEditorBasicsSuiteTest` (4), `SimulatedPointsGeometryTest` 65,
@@ -882,4 +882,30 @@ Two P1s and six P3s, all fixed on `q4-timeline` (the fixes are described in plac
 | P3: docs | doc 93 P5's open item and its `sim_seek` paragraph; `timeline.md` reasons `invalid`, `unsupported`, `refused`, `pending`, range following | |
 
 Several mutations shared one build where their assertions are disjoint (the run-out restore, the re-range and
-`stop`; the left-time order and the job clamp). New checks in section 15: 136 (was 112).
+`stop`; the left-time order and the job clamp). New checks in the section: 136 (was 112).
+
+**Merged with Q2** (master `1fc192774`; six conflicts: this doc, `AgentAppState.cpp`, `AgentMcpAdapter.cpp`, the
+endpoint, adapter and skills tests). Q4 is section 16 (`--q4`; Q2 is 14, Q1/Q3 15).
+- `timeline` in an empty window: listed, so routable (Q2's rule); like `undo` it answers the no-scene message
+  (`IsError`, "close_scene closed the RISE window's scene ..."), not -32601 (tested).
+- A Q2 scene switch: `DropAllSessionsKeeping` reports the kept session's old adapter to `OnSessionClosed`, which
+  ends its playback, its live run and its lease on the old scene (`EndHarnessSession`) before that scene closes
+  (tested: the harness seeks scene a to 0.75 over the user's 0.25, `open_scene` b: the old scene's playhead is back
+  at 0.25 before the window closes it, and on b the session holds nothing). Red-proof: `OnSessionClosed` without
+  `EndHarnessSession`: that check fails (0.75). The other sessions dropped there take the same path.
+- `app_state`'s `timeline.owner` is Q4's (a harness's live run, or its timeline playback while its clock runs);
+  in an empty window `app_state` is Q2's sceneless answer (no timeline).
+
+**Suites (review round 1, merged tree).** `AgentHarnessEndpointTest` 958 (`--q4` 137, `--q2` 120), `AgentMcpAdapterTest`
+7,603, `AgentLiveReadTest` 404, `AgentLiveCommitTest` 897, `AgentSkillsTest` 631, `AgentCliStdioSuiteTest` (2),
+`SimulationViewportTest` 104, `SimulationHostTest`, `SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest` 430,
+`BuildParityTest` 68, `SimulationSceneSuiteTest` (2), `SimulationToRenderJourneyTest` J1 22, `SceneEditorBasicsSuiteTest`
+(4), `SimulatedPointsGeometryTest` 65, `AgentRenderAsyncTest` 1,702 (two passes), `AgentProposeRenderTest` 592,
+`PainterPreviewTest` 168, `AgentViewModeRenderTest` 833, `AgentFirstSliceTest` 380, `AgentEndToEndAuthoringJourneyTest`
+J11 34, `AgentEvalCheckTest` 1,767, `AgentEvalReplayTest` 270, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231,
+`SimulatedMeshSuiteTest` (4), `SimulationBakeManagerTest` 418, `AgentFrameStoreIsolationTest` 586, `AgentViewportReadTest`
+463, `AgentStagedBuildTest` 744, `AgentObjectMapTest` 254, `AgentChunkCrudTest` 4,550, `AgentRevertRevisionTest` 187,
+`CallbackOutputRenderScopeTest` 241, J4 20, J7 14, `AgentCompletionHandoffTest` 649, `AgentChatLoopTest` 2,002,
+`FireCachePlaybackTest`, `RenderJobManagerTest` 227, all passing (the suites chosen by grepping `tests/` for every
+class and function this slice changed); `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test
+build.
