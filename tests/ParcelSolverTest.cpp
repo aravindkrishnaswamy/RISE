@@ -578,6 +578,10 @@ void PreviewFuelRouting()
 // det=-3. One parcel at y=.25 must gather 450 K and scatter 3:1.
 const std::array<std::int32_t,3> kMediumOrigin{{-2,3,2}};
 const std::array<double,16> kMediumTransform{{0,2,0,-6, 1,.5,0,.5, 0,0,1.5,-3, 0,0,0,1}};
+// The 128-cubed medium is rotated a quarter turn about z and sheared, with a
+// centred index origin, so the large path runs the affine remap too.
+const std::array<std::int32_t,3> kLargeOrigin{{-64,-64,-64}};
+const std::array<double,16> kLargeTransform{{0,1,0,0, -1,0,0,0, 0,.25,1,0, 0,0,0,1}};
 struct AffineMedium : MediumExchange {
 	std::map<double,Bytes> offers;
 	bool Configure(bool large,std::string& e)
@@ -588,6 +592,8 @@ struct AffineMedium : MediumExchange {
 		for (auto& c : frame.channels) {
 			if (large) {
 				c.dimensions={{128,128,128}};
+				c.indexToWorld=kLargeTransform;
+				c.origin=kLargeOrigin;
 				continue;
 			}
 			c.indexToWorld=kMediumTransform;
@@ -623,6 +629,56 @@ double Voxel(const GridChannel& c,std::array<int,3> at)
 		if (b.active[q/8] & (1u<<(q%8))) return F32(b.values[q]);
 	}
 	return F32(c.background[0]);
+}
+
+// Integral and centroid of a sparse source channel, in world units.  An
+// index-to-world map applied in the wrong order moves the centroid.
+struct GridMoments { double total=0; std::array<double,3> centroid{}; bool scalar=true; };
+GridMoments Moments(const GridChannel& c)
+{
+	const auto& m=c.indexToWorld;
+	const double volume=std::fabs(m[0]*(m[5]*m[10]-m[6]*m[9])-m[1]*(m[4]*m[10]-m[6]*m[8])
+		+m[2]*(m[4]*m[9]-m[5]*m[8]));
+	GridMoments s;
+	s.scalar=c.components==1 && F32(c.background[0])==0;
+	std::array<double,3> moment{};
+	for (const auto& b : c.blocks)
+		for (std::uint32_t k=0; k<b.dimensions[2]; ++k)
+			for (std::uint32_t j=0; j<b.dimensions[1]; ++j)
+				for (std::uint32_t i=0; i<b.dimensions[0]; ++i) {
+					const std::size_t cell=i+b.dimensions[0]*(j+static_cast<std::size_t>(b.dimensions[1])*k);
+					const std::size_t q=b.constant?0:cell;
+					if (!(b.active[q/8] & (1u<<(q%8)))) continue;
+					const double v=F32(b.values[q])*volume;
+					const double at[3]={double(b.origin[0]+int(i)),double(b.origin[1]+int(j)),double(b.origin[2]+int(k))};
+					s.total+=v;
+					for (unsigned a=0; a<3; ++a)
+						moment[a]+=v*(m[4*a]*at[0]+m[4*a+1]*at[1]+m[4*a+2]*at[2]+m[4*a+3]);
+				}
+	for (unsigned a=0; a<3; ++a) s.centroid[a]=s.total!=0?moment[a]/s.total:0;
+	return s;
+}
+// Every channel of the live affine offer integrates, with its first moment,
+// to the cached source on the parcel lattice.
+bool SameMoments(const GridFrame& live,const GridFrame& cache,double tolerance,std::string& why)
+{
+	if (live.channels.size()!=cache.channels.size()) { why="channel count"; return false; }
+	bool any=false;
+	for (std::size_t c=0; c<live.channels.size(); ++c) {
+		const auto a=Moments(live.channels[c]), b=Moments(cache.channels[c]);
+		if (!a.scalar || !b.scalar) { why=live.channels[c].name+" is not a scalar source"; return false; }
+		const double scale=std::max(std::fabs(a.total),1e-300);
+		double centroid=0;
+		for (unsigned k=0; k<3; ++k) centroid=std::max(centroid,std::fabs(a.centroid[k]-b.centroid[k]));
+		if (std::fabs(a.total-b.total)>1e-6*scale || (a.total!=0 && centroid>tolerance)) {
+			why=live.channels[c].name+" live "+std::to_string(a.total)+" cache "+std::to_string(b.total)
+				+" centroid difference "+std::to_string(centroid);
+			return false;
+		}
+		any=any || a.total!=0;
+	}
+	if (!any) why="every channel is empty";
+	return any;
 }
 
 V GridParameters(double y)
@@ -706,6 +762,12 @@ void LargeCoupledGrid()
 		&& frame.channels.size()==9 && frame.channels[2].dimensions==std::array<std::uint32_t,3>{{128,128,128}}
 		&& Voxel(frame.channels[2],{{0,0,0}})>0;
 	Check(ok,"128 cubed CPU coupled medium returns nonzero vapor in the 128 cubed offer "+e);
+	GridFrame cache;
+	std::string why;
+	ok=ok && DecodeGrid(sink.frames[{1,"continuum_sources"}],SimulationGridCodecBudget(),cache,e)
+		&& frame.channels[2].indexToWorld==kLargeTransform && frame.channels[2].origin==kLargeOrigin
+		&& SameMoments(frame,cache,1e-5,why);
+	Check(ok,"128 cubed rotated, sheared medium conserves every source integral and centroid "+e+why);
 	auto wide=New(Changed(GridParameters(0),"grid_nx",V::Unsigned(513)),d,e);
 	Check(bool(wide),"memory admission permits a thin domain wider than 256 cells "+e);
 	for (auto axis : {"grid_nx","grid_ny","grid_nz"}) params=Changed(params,axis,V::Unsigned(512));
@@ -772,6 +834,107 @@ public:
 	AffineMedium medium;
 	ContinuumToken state;
 };
+// Independent of AffineMedium: a 3-cubed medium under a general affine map
+// (rotation, shear, nonuniform scale, offset origin) with the parcel off the
+// cell lattice.  Live and cached sources must agree in integral and centroid,
+// the medium centroid must sit on the parcel, and mass and energy must close.
+struct GeneralAffineMedium : IPortExchange {
+	static constexpr std::array<std::int32_t,3> origin{{-1,2,0}};
+	static constexpr std::array<double,16> transform{{.3,.1,0,.1, 0,-.25,.05,.2, .02,0,.4,-.1, 0,0,0,1}};
+	std::shared_ptr<Bytes> payload=std::make_shared<Bytes>();
+	std::map<double,Bytes> offers;
+	GeneralAffineMedium()
+	{
+		GridFrame f;
+		for (const auto& pc : Parcels::MediumStatePort().channels) {
+			GridChannel ch;
+			ch.name=pc.name; ch.units=pc.units; ch.components=pc.components;
+			ch.dimensions={{3,3,3}}; ch.origin=origin; ch.indexToWorld=transform;
+			double value=0;
+			if (ch.name=="T") value=450; else if (ch.name=="W_g") value=28.97;
+			else if (ch.name=="k_g") value=.02624; else if (ch.name=="mu_g") value=1.846e-5;
+			else if (ch.name=="rho_g") value=1.1766;
+			ch.background[0]=Bits(value);
+			f.channels.push_back(ch);
+		}
+		std::string e;
+		EncodeGrid(f,std::size_t(1)<<20,*payload,e);
+	}
+	bool Offer(const std::string& n,double t,std::shared_ptr<const Bytes> v,std::string&) override
+	{
+		if (n=="continuum_sources") offers[t]=*v;
+		return true;
+	}
+	PortStatus Accept(const std::string&,double,std::shared_ptr<const Bytes>& v,std::string&) override
+	{
+		v=payload;
+		return PortStatus::Ready;
+	}
+};
+double ParcelMass(const Bytes& b)
+{
+	PointsFrame p;
+	std::string e;
+	if (!DecodePoints(b,1u<<20,p,e)) return -1;
+	const PointAttribute *m=nullptr,*n=nullptr;
+	for (const auto& a : p.attributes) {
+		if (a.name=="mass") m=&a;
+		if (a.name=="multiplicity") n=&a;
+	}
+	if (!m || !n) return -1;
+	double s=0;
+	for (std::size_t i=0; i<p.Count(); ++i) s+=F32(m->values[i])*F32(n->values[i]);
+	return s;
+}
+void GeneralAffineConservation()
+{
+	using M=GeneralAffineMedium;
+	const auto& t=M::transform;
+	const double at[3]={.3,3.4,1.2};
+	std::array<double,3> position{};
+	for (unsigned a=0; a<3; ++a) position[a]=t[4*a]*at[0]+t[4*a+1]*at[1]+t[4*a+2]*at[2]+t[4*a+3];
+	std::string e;
+	SolverDescription d;
+	const V params=V::MapValue({{"frames",V::Unsigned(3)},{"frame_rate",V::Float(32)},{"substeps",V::Unsigned(4)},
+		{"parcel_count",V::Unsigned(4)},{"multiplicity",V::Float(1000)},{"radius",V::Float(5e-6)},
+		{"temperature",V::Float(300)},{"cell_width",V::Float(.25)},
+		{"grid_nx",V::Unsigned(8)},{"grid_ny",V::Unsigned(8)},{"grid_nz",V::Unsigned(8)},
+		{"grid_origin",V::ArrayValue({V::Float(-.5),V::Float(-1.3),V::Float(-.6)})},
+		{"position",V::ArrayValue({V::Float(position[0]),V::Float(position[1]),V::Float(position[2])})},
+		{"velocity",V::ArrayValue({V::Float(1),V::Float(.5),V::Float(0)})}});
+	auto s=New(params,d,e);
+	M medium;
+	Sink sink;
+	AdvanceResult r;
+	AdvanceRequest step;
+	step.mode=AdvanceRequest::Mode::MacroStep;
+	step.macroEnd=1.0/32;
+	bool ok=s && s->Start(e) && s->Advance(step,sink,&medium,nullptr,r,e);
+	GridFrame live,cache;
+	ok=ok && DecodeGrid(medium.offers[step.macroEnd],1u<<24,live,e)
+		&& DecodeGrid(sink.frames[{1,"continuum_sources"}],1u<<24,cache,e);
+	std::string why;
+	Check(ok && SameMoments(live,cache,1e-5,why),
+		"general affine medium: every source integral and centroid matches the cache "+e+why);
+	if (!ok) return;
+	double mass=0,enthalpy=0,radiated=0;
+	bool centred=true;
+	for (const auto& c : live.channels) {
+		const auto m=Moments(c);
+		if (m.total!=0 && c.name!="momentum_rate_z")
+			for (unsigned a=0; a<3; ++a) centred=centred && std::fabs(m.centroid[a]-position[a])<1e-3;
+		if (c.name=="mass_rate_h2o") mass=m.total*step.macroEnd;
+		if (c.name=="enthalpy_rate") enthalpy=m.total*step.macroEnd;
+		if (c.name=="spray_rad_net_rate") radiated=m.total*step.macroEnd;
+	}
+	Check(centred,"general affine medium: source centroids sit on the parcel");
+	const double m0=ParcelMass(sink.frames[{0,"parcels"}]), m1=ParcelMass(sink.frames[{1,"parcels"}]);
+	Check(m0>0 && m0-m1>0 && std::fabs((m0-m1)-mass)<=1e-5*m0,"general affine medium: parcel mass loss equals the medium source");
+	Parcels::SubstanceRecord water;
+	Check(Parcels::FindSubstance("water",water,e) && m1==0
+		&& std::fabs(m0*water.CondensedEnthalpy(300)-(enthalpy-radiated))<=1e-6*std::fabs(enthalpy),
+		"general affine medium: evaporated parcel enthalpy equals gas enthalpy plus net radiation");
+}
 void AffineGroup(bool jacobi)
 {
 	std::string e;
@@ -1042,7 +1205,7 @@ int main(){
 		CachedParcelDose(fps, ExchangeOrder::Jacobi);
 	}
  AffineGroup(true); AffineGroup(false);
- AffineCoupling(0.25); AffineCoupling(2.0); LargeCoupledGrid();
+ AffineCoupling(0.25); AffineCoupling(2.0); LargeCoupledGrid(); GeneralAffineConservation();
  PreviewFuelRouting();
  ContinuousInjection();
  RealParcelFinalInterval();
