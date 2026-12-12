@@ -45,12 +45,56 @@ public:
 };
 class InspectBVH final : public BVH<std::uint32_t> {
 public:
- InspectBVH(const Boxes& b,const std::vector<std::uint32_t>& p,bool parallel,unsigned leaf=4):BVH(b,p,BoundingBox(Point3(-1,-1,-1),Point3(1,1,1)),AccelerationConfig{leaf,32,1,1,false},BuildOptions{parallel,true}){}
+ InspectBVH(const Boxes& b,const std::vector<std::uint32_t>& p,bool parallel,unsigned leaf=4,bool cloud=false):BVH(b,p,BoundingBox(Point3(-1,-1,-1),Point3(1,1,1)),AccelerationConfig{leaf,32,1,1,false},BuildOptions{parallel,true,cloud}){}
  unsigned Depth()const {unsigned result=0;std::vector<std::pair<std::uint32_t,unsigned>> pending;if(!nodes.empty())pending.push_back({0,0});while(!pending.empty()){auto p=pending.back();pending.pop_back();result=std::max(result,p.second);const auto& n=nodes[p.first];if(n.primCount==0){if(n.firstPrimOrLeft+1>=nodes.size())return 1000;pending.push_back({n.firstPrimOrLeft,p.second+1});pending.push_back({n.firstPrimOrLeft+1,p.second+1});}}return result;}
  std::size_t Covered()const {std::size_t n=0;for(const auto& x:nodes)n+=x.primCount;return n;}
  bool Same(const InspectBVH& b)const {if(prims!=b.prims||nodes.size()!=b.nodes.size())return false;for(std::size_t i=0;i<nodes.size();++i){const auto& a=nodes[i];const auto& c=b.nodes[i];if(a.firstPrimOrLeft!=c.firstPrimOrLeft||a.primCount!=c.primCount||a.splitAxis!=c.splitAxis)return false;for(unsigned k=0;k<3;++k)if(a.bboxMin[k]!=c.bboxMin[k]||a.bboxMax[k]!=c.bboxMax[k])return false;}return true;}
 };
 void BVHGates() {
+	// For ordinary geometry a split that intersects every primitive
+	// from both children costs more than intersecting the leaf directly.
+	Boxes overlapping;
+	std::vector<std::uint32_t> order;
+	for( unsigned i = 0; i < 16; ++i ) {
+		order.push_back(i);
+		overlapping.boxes.emplace_back(Point3(-1,-1,-1), Point3(1 + i*0.0001,1,1));
+	}
+	auto* leaf = new InspectBVH(overlapping, order, false);
+	Check(leaf->numNodes() == 1 && leaf->Covered() == order.size(), "ordinary BVH respects SAH leaf");
+	leaf->release();
+	auto* cloud = new InspectBVH(overlapping, order, true, 4, true);
+	Check(cloud->numNodes() > 1 && cloud->Covered() == order.size(), "particle query BVH keeps its bounded leaves");
+	cloud->release();
+	// An isolated floor is a useful SAH split even at < 1/32 of the input.
+	Boxes floor;
+	order.clear();
+	floor.boxes.emplace_back(Point3(-100,-100,-100), Point3(-99,-99,-99));
+	for( unsigned i = 0; i < 128; ++i ) {
+		order.push_back(i);
+		if( i ) floor.boxes.emplace_back(Point3(0,0,0), Point3(1,1,1));
+	}
+	auto* isolated = new InspectBVH(floor, order, false);
+	Check(isolated->numNodes() == 3 && isolated->Covered() == order.size(), "ordinary BVH preserves profitable outlier split");
+	isolated->release();
+	// Count the extra signed-distance query directly. The classic path
+	// uses facing / crossing parity, even while another cloud is live.
+	struct Ordinary : Object {
+		mutable unsigned calls = 0;
+		bool SignedDistanceLower(const Point3&, Scalar, Scalar& distance, bool& exact) const override
+		{
+			++calls;
+			distance = -1;
+			exact = true;
+			return true;
+		}
+	};
+	auto* plain = new Ordinary;
+	const Point3 origin(0,0,0);
+	const Vector3 direction(1,0,0);
+	IORStackSeeding::ObjectEnclosesCrossing(plain,origin,direction);
+	IORStackSeeding::ClosedObjectEnclosesCrossing(plain,origin,direction);
+	Check(plain->calls == 0, "ordinary crossing probes bypass simulated-points distance shortcut");
+	plain->release();
  Check(GlobalThreadPool().NumWorkers()>1,"D-BVH parallel fixture has multiple workers");
  Boxes b;const std::size_t n=70001;b.boxes.assign(n,BoundingBox(Point3(-1,-1,-1),Point3(1,1,1)));std::vector<std::uint32_t> ids(n);for(std::size_t i=0;i<n;++i)ids[i]=std::uint32_t(i);
  auto* s=new InspectBVH(b,ids,false);auto* p=new InspectBVH(b,ids,true);

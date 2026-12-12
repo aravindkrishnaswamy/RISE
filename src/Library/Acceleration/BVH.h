@@ -97,6 +97,7 @@ namespace RISE
 		std::vector<Element>                 prims;
 		std::vector<TriangleFilterData>      fastFilter;  // empty = float pre-filter off
 		bool                                 hasFastFilter;
+		bool                                 boundPointQueries = false;
 		std::vector<BVH4Node>                nodes4;      // empty = BVH4 off
 		bool                                 useBVH4;
 		BoundingBox                          overallBox;
@@ -113,6 +114,7 @@ namespace RISE
 		{
 			bool parallel = false;	//!< build subtrees on GlobalThreadPool(); bit-identical to serial
 			bool quiet = false;		//!< suppress Info log lines (e.g. per-frame rebuild)
+			bool boundPointQueries = false; //!< subdivide sparse particle unions even where ray SAH would stop
 		};
 
 		BVH( const TreeElementProcessor<Element>& ep_,
@@ -707,6 +709,7 @@ namespace RISE
 				"BVH:: Building over %u primitives (binCount=%u, maxLeafSize=%u)",
 				(unsigned)inputPrims.size(), cfg.binCount, cfg.maxLeafSize );
 
+			boundPointQueries = options.boundPointQueries;
 			prims = inputPrims;
 			nodes.clear();
 			if( prims.empty() ) {
@@ -971,9 +974,15 @@ namespace RISE
 				}
 			}
 
-			// Oversized leaves and pathological outlier peels use a strict
-			// centroid median. Tie-breaking by input index is deterministic.
-			median = bestSplit < 0 || ( count > 64 &&
+			// Ordinary ray traversal benefits both from overlapping leaves
+			// and from isolating a few large primitives. Particle unions also
+			// need bounded point queries, for which ray SAH is a poor proxy.
+			// The uint16 leaf limit and depth guard above apply to both.
+			if( !boundPointQueries && bestSplit < 0 && count <= UINT16_MAX ) {
+				MakeLeaf( node, first, count );
+				return false;
+			}
+			median = bestSplit < 0 || ( boundPointQueries && count > 64 &&
 				std::min( leftCount[bestSplit], rightCount[bestSplit] ) < count / 32 );
 			if( !median ) {
 			// Partition idx[first..last) by bin.

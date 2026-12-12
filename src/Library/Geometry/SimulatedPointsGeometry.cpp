@@ -169,6 +169,7 @@ void SimulatedPointsGeometry::Install( State& next )
 	for( std::uint32_t i = 0; i < m_elements.size(); ++i ) m_elements[i] = i;
 	BVH<std::uint32_t>::BuildOptions build;
 	build.parallel = true;
+	build.boundPointQueries = true;
 	build.quiet = true;
 	if( m_bvh ) {
 		m_bvh->Rebuild( m_elements, build );

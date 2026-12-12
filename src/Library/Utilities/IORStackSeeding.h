@@ -4884,8 +4884,11 @@ namespace RISE
 			if( !pY ) {
 				return false;
 			}
-			Scalar sd = 0; bool exact = false;
-			if( pY->SignedDistanceLower(p,RISE_INFINITY,sd,exact) ) return sd < 0;
+			if( IsSimulatedPointsObject( pY ) ) {
+				Scalar sd = 0;
+				bool exact = false;
+				if( pY->SignedDistanceLower( p, RISE_INFINITY, sd, exact ) ) return sd < 0;
+			}
 
 			const Scalar scale = Scalar( 1 ) + std::fabs( p.x ) + std::fabs( p.y ) + std::fabs( p.z );
 			const Ray probe( Point3Ops::mkPoint3( p, dir * ( Scalar( 1e-7 ) * scale ) ), dir );
@@ -4905,8 +4908,11 @@ namespace RISE
 			if( !pY ) {
 				return false;
 			}
-			Scalar sd = 0; bool exact = false;
-			if( pY->SignedDistanceLower(p,RISE_INFINITY,sd,exact) ) return sd < 0;
+			if( IsSimulatedPointsObject( pY ) ) {
+				Scalar sd = 0;
+				bool exact = false;
+				if( pY->SignedDistanceLower( p, RISE_INFINITY, sd, exact ) ) return sd < 0;
+			}
 
 			const Scalar scale = Scalar( 1 ) + std::fabs( p.x ) + std::fabs( p.y ) + std::fabs( p.z );
 			Ray probe( Point3Ops::mkPoint3( p, dir * ( Scalar( 1e-7 ) * scale ) ), dir );
