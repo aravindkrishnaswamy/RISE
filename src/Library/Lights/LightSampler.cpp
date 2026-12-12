@@ -1256,6 +1256,15 @@ void LightSampler::SampleAreaLightPoint( const IObject& object, Point3* point, V
 	color = RISEPel(0,0,0);
 }
 
+// Only the new particle proposal opts into spatial (32x32) or
+// particle (4096-draw) quadrature. Existing world-space painters
+// keep their exact 10x10 PMF and their original sample stream.
+static unsigned PowerGrid( const IObject& object, const IEmitter& emitter )
+{
+	if( !SimulatedPointsGeometry::IsPoints(object.GetGeometry()) ) return 10;
+	return emitter.ReadsWorldPosition() ? 32 : 64;
+}
+
 LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObject* pLum )
 {
 	LuminaryExitance result;
@@ -1281,7 +1290,7 @@ LightSampler::LuminaryExitance LightSampler::AverageLuminaryExitance( const IObj
 	// average identically), and a golden-ratio sequence on the third
 	// coordinate, which a triangle mesh uses to pick its triangle by area.
 	// No render RNG is consumed.
-	const int kGrid = dynamic_cast<const SimulatedPointsGeometry*>(pLum->GetGeometry()) ? 64 : (pEmitter->ReadsWorldPosition() ? 32 : 10);
+	const int kGrid = PowerGrid( *pLum, *pEmitter );
 	RISEPel sum( 0, 0, 0 );
 	RISEPel first( 0, 0, 0 );
 	bool uniform = true;
@@ -1415,7 +1424,7 @@ SpectralSourceDomain::Mass LightSampler::EstimateSpectralPower(const IObject& ob
 {
     SpectralSourceDomain::Mass sum;
     const IEmitter* emitter = object.GetMaterial()->GetEmitter();
-    const unsigned grid = dynamic_cast<const SimulatedPointsGeometry*>(object.GetGeometry()) ? 64 : (emitter->ReadsWorldPosition() ? 32 : 10);
+    const unsigned grid = PowerGrid( object, *emitter );
     for (unsigned int y=0;y<grid;++y) for (unsigned int x=0;x<grid;++x) {
         const unsigned int k = y*grid+x;
         const Scalar z = Scalar(k+1)*Scalar(.6180339887498949);
@@ -1803,8 +1812,9 @@ void LightSampler::Prepare(
 			if( pSwept ) {
 				exitance = SweptSelectionWeight( *pSwept, exitance );
 			}
-			const bool spatial = pEmitter->ReadsWorldPosition() || dynamic_cast<const SimulatedPointsGeometry*>(luminaries[li].pLum->GetGeometry());
-            const bool bFloor = (pSwept || (spatial && luminaries[li].pLum->GetArea()>0)) && !( exitance > 0 );
+			const auto* lum = luminaries[li].pLum;
+			const bool bFloor = !( exitance > 0 ) && ( pSwept ||
+				( SimulatedPointsGeometry::IsPoints(lum->GetGeometry()) && lum->GetArea() > 0 ) );
 			if( spectralDomain ? (luminaries[li].pLum->GetGeometry() && luminaries[li].pLum->GetGeometry()->CanBeAreaLight() && luminaries[li].pLum->GetArea() > 0) : (exitance > 0 || bFloor) )
 			{
 				LightEntry entry;
