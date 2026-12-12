@@ -102,6 +102,109 @@ void MixedDeposition()
         }
     }
 }
+// Independent energy ledger. Use the frozen JANAF records directly for graphite
+// and both vapors, and the specified Cp and latent anchors for the two liquids.
+double ReferenceH(const char* species,double t)
+{
+    double h = 0;
+    std::string error;
+    const auto& record = RISE::FireSimulationThermochemistryRecord::OpenSubsetV1();
+    Check(record.SensibleEnthalpyJPerKG(species,t,h,&error),"reference JANAF enthalpy available");
+    return h;
+}
+double ReferenceBedH(const CellState& bed)
+{
+    const double t = bed.temperatureK;
+    const double waterH = -2438000 + 4180*(t-300);
+    const double fuelH = ReferenceH("C7H16,n-heptane",371.58) - 316000 + 2240*(t-371.58);
+    return bed.charMassKGPerM2*ReferenceH("C(gr)",t)
+         + bed.waterMassKGPerM2*waterH + bed.fuelMassKGPerM2*fuelH;
+}
+void Saturation()
+{
+    Materials m;
+    std::string error;
+    if (!DefaultMaterials(m,error)) {
+        Check(false,"saturation materials load");
+        return;
+    }
+    Options options;
+    options.solveSaturation = true;
+    constexpr double dt = .25;
+    // Feed only heat and liquid inventory. Prescribe the exact final state to
+    // the oracle, which builds the necessary incoming energy by the First Law.
+    for (const auto& target : {
+        CellState{1,.1,.05,350},       // subcooled
+        CellState{1,.1,.03,371.58},    // partial fuel outgassing
+        CellState{1,.1,0,372.5},       // fuel exhausted, water still subcooled
+        CellState{1,.07,0,373.15},     // partial water evaporation
+        CellState{1,0,0,525}           // both exhausted before superheating
+    }) {
+        CellState bed{1,.1,.05,340};
+        CellForcing forcing;
+        forcing.cellHeightM = .125;
+        forcing.pyrolysisExcessJPerKG = 100000;
+        forcing.convectionWPerM2K = 20;
+        const double t = target.temperatureK;
+        const double water = (bed.waterMassKGPerM2-target.waterMassKGPerM2)/dt;
+        const double fuel = (bed.fuelMassKGPerM2-target.fuelMassKGPerM2)/dt;
+        const double steamH = water*ReferenceH("H2O",t);
+        const double vaporH = fuel*ReferenceH("C7H16,n-heptane",t);
+        const double wall = 20*(t-300);
+        const double radiation = (ReferenceBedH(target)-ReferenceBedH(bed))/dt
+                               + steamH + vaporH + fuel*100000 + wall;
+        forcing.incidentRadiationWPerM2 = Black(t) + radiation/options.emissivity;
+        StepResult result;
+        const bool ok = Advance(m,bed,forcing,options,dt,result);
+        Check(ok,"automatic thermal and phase solve found a physical root");
+        if (!ok) continue;
+        const bool plateau = t == 371.58 || t == 373.15;
+        Check(plateau ? result.state.temperatureK == t : Near(result.state.temperatureK,t),
+              "exact saturation plateau or independent sensible temperature");
+        Check(Near(result.waterEvaporationKGPerM2S,water) &&
+              Near(result.fuelOutgassingKGPerM2S,fuel),"independent mass flux from heat and inventory");
+        Check(Near(result.state.waterMassKGPerM2,target.waterMassKGPerM2) &&
+              Near(result.state.fuelMassKGPerM2,target.fuelMassKGPerM2),
+              "saturation solve retains the predicted water and fuel");
+        Check(Near(result.waterVaporEnthalpyWPerM3,steamH/.125) &&
+              Near(result.fuelVaporEnthalpyWPerM3,vaporH/.125) &&
+              Near(result.pyrolysisReactionWPerM2,fuel*100000),
+              "independent JANAF vapor and reaction power");
+        Check(Near(result.initialEnthalpyJPerM2,ReferenceBedH(bed)) &&
+              Near(result.finalEnthalpyJPerM2,ReferenceBedH(target)),
+              "bed enthalpies match independent liquid and char ledger");
+        Conservation(result,forcing,dt);
+    }
+
+    // Rain on hot dry char. Some of the fresh deposition must flash to
+    // vapor while the rest remains at saturation. No rates are supplied.
+    CellState hot{1,0,0,600};
+    CellForcing rain;
+    rain.waterDepositionKGPerM2S = .5;
+    rain.depositionEnthalpyWPerM2 = -.5*2438000;
+    rain.incidentRadiationWPerM2 = 50000;
+    const double steam = ReferenceH("H2O",373.15);
+    const double liquid = -2438000+4180*(373.15-300);
+    const double heat = ReferenceH("C(gr)",600)-ReferenceH("C(gr)",373.15)
+                      + options.emissivity*(50000-Black(373.15)) - .5*4180*(373.15-300);
+    const double evaporated = heat/(steam-liquid);
+    StepResult quenched;
+    Check(Advance(m,hot,rain,options,1,quenched) && quenched.state.temperatureK == 373.15 &&
+          evaporated > 0 && evaporated < .5 &&
+          Near(quenched.waterEvaporationKGPerM2S,evaporated) &&
+          Near(quenched.state.waterMassKGPerM2,.5-evaporated),
+          "rain quenches hot dry char with simultaneous steam generation and liquid retention");
+    Conservation(quenched,rain,1);
+    StepResult untouched;
+    untouched.state.temperatureK = 4321;
+    CellState wet{1,.5,0,300};
+    CellForcing conflict;
+    conflict.incidentRadiationWPerM2 = Black(300);
+    conflict.requestedWaterEvaporationKGPerM2S = .1;
+    conflict.depositionEnthalpyWPerM2 = 243800;
+    Check(!AdvanceCell(m,wet,conflict,options,1,untouched,error) && untouched.state.temperatureK == 4321,
+          "ambiguous simultaneous prescribed and solved rates refuse transactionally");
+}
 void BedCells(){
  Materials m;std::string e;const bool materials=DefaultMaterials(m,e);Check(materials,"default JANAF bed materials load");if(!materials)return;
  const auto& ref=RISE::FireSimulationMethaneRecord::PhysicalV1();
@@ -192,4 +295,4 @@ void BedCells(){
 
 }
 }
-int main(){Columns();BedCells();MixedDeposition();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}
+int main(){Columns();BedCells();MixedDeposition();Saturation();std::cout<<"CharBedColumnTest: "<<passed<<" passed, "<<failed<<" failed\n";return failed?1:0;}

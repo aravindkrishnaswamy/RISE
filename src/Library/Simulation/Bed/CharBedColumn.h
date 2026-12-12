@@ -35,7 +35,12 @@ struct CellForcing {
  // Exact bottom-cell sensible enthalpy above the V1 300 K floor, frozen at step start.
  double gasHeadroomAbove300JPerM3=0;
 };
-struct Options { double emissivity=0.92, minimumTemperatureK=300, maximumTemperatureK=5000; };
+struct Options {
+ double emissivity=0.92, minimumTemperatureK=300, maximumTemperatureK=5000;
+ // Solve evaporation and fuel outgassing at saturation instead of prescribing
+ // rates. Both requested rates must be zero when this option is enabled.
+ bool solveSaturation=false;
+};
 struct StepResult {
  CellState state;
  double initialEnthalpyJPerM2=0, finalEnthalpyJPerM2=0;
