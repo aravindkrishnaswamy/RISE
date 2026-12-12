@@ -2186,10 +2186,13 @@ namespace RISE
 			//! locks.  Held here, the one choke point, so a new verb has it unless it is read-safe.  Not taken
 			//! by the calls that are themselves playhead or process control (timeline, sim_seek, live start /
 			//! stop, bake / cancel: a turn would only slow the scrub they drive or wait on), nor by the
-			//! app-state reads (their scene reads are bounded and answer "busy").
+			//! app-state reads (their scene reads are bounded and answer "busy"), nor by the window verbs
+			//! (open / close / new scene, view, select: their serve thread waits on the main queue holding no
+			//! scene lock, so a turn would only cost the playback clock).
 			bool TakesHarnessEditTurn( const std::string& verb )
 			{
 				if( IsReadSafeVerb( verb ) || verb == "app_state" || verb == "read_log" || verb == "timeline" ) return false;
+				if( verb == "open_scene" || verb == "close_scene" || verb == "new_scene" || verb == "view" || verb == "select" ) return false;
 				return !IsAgentSimulationControlVerb( verb ) || verb == "sim_param_set";
 			}
 			struct HarnessEditTurnScope
