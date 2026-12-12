@@ -2672,8 +2672,9 @@ std::string SceneEditor::EncodeRemovalAnchor( const RISE::Cst::Document& post, s
 }
 
 long SceneEditor::ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
-                                        const std::string& anchor, std::string& why )
+                                        const std::string& anchor, std::string& why, bool* outExact )
 {
+	if( outExact ) *outExact = false;
 	std::size_t pos = 2;
 	std::string hasPrev, prevRole, prevPath, prevOrd, lead, hasNext, nextRole, nextPath, nextOrd, trail;
 	if( anchor.compare( 0, 2, "a1" ) != 0 ||
@@ -2694,16 +2695,28 @@ long SceneEditor::ResolveRemovalAnchor( const std::string& text, const RISE::Cst
 		const ChunkSpan_* p = FindSpan_( spans, prevRole, prevPath, ordinal( prevOrd ) );
 		if( p ) { afterPrev = p->end; prevStands = true; }
 	}
+	// Exact: the text the removal left is on both sides, and right after the trail comes the chunk after (or
+	// the document's end when there was none) -- nothing has been put next to the point since.
+	const ChunkSpan_* nextSpan = hasNext == "1" ? FindSpan_( spans, nextRole, nextPath, ordinal( nextOrd ) ) : nullptr;
+	const auto exactAround = [&]( std::size_t at ) {
+		if( outExact ) {
+			const std::size_t after = at + trail.size();
+			*outExact = at >= lead.size() && text.compare( at - lead.size(), lead.size(), lead ) == 0 &&
+			            text.compare( at, trail.size(), trail ) == 0 &&
+			            ( hasNext == "1" ? ( nextSpan && nextSpan->start == after ) : after == text.size() );
+		}
+		return static_cast<long>( at );
+	};
 	if( prevStands && text.compare( afterPrev, lead.size(), lead ) == 0 )
-		return static_cast<long>( afterPrev + lead.size() );
+		return exactAround( afterPrev + lead.size() );
 	// Else the chunk after, and the exact text the removal left before it.
 	if( hasNext == "1" ) {
-		const ChunkSpan_* n = FindSpan_( spans, nextRole, nextPath, ordinal( nextOrd ) );
+		const ChunkSpan_* n = nextSpan;
 		if( n && n->start >= trail.size() && text.compare( n->start - trail.size(), trail.size(), trail ) == 0 )
-			return static_cast<long>( n->start - trail.size() );
+			return exactAround( n->start - trail.size() );
 	}
 	else if( text.size() >= trail.size() && text.compare( text.size() - trail.size(), trail.size(), trail ) == 0 )
-		return static_cast<long>( text.size() - trail.size() );
+		return exactAround( text.size() - trail.size() );
 	why = "neither the chunk before it nor the chunk after it stands where it did, with the same text in between";
 	return -1;
 }
@@ -2772,13 +2785,25 @@ bool SceneEditor::RouteAgentChunkCrud_( const SceneEdit& edit, bool forInsertOp,
 			if( !cur ) return false;
 			const std::string text = RISE::Cst::SerializeCst( *cur );
 			std::string why;
-			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why );
+			bool exact = false;
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why, &exact );
 			if( at < 0 ) {
 				GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the removed `%s` cannot be put back: %s",
 				                      edit.objectName.c_str(), why.c_str() );
 				return false;
 			}
-			const std::string restored = text.substr( 0, static_cast<std::size_t>( at ) ) + edit.propertyValue.c_str() +
+			std::string bytes( edit.propertyValue.c_str() );
+			if( !exact ) {
+				// Something outside the history changed the text on one side (its anchor still holds on the
+				// other).  The bytes go at the same point, but never glued to a neighbour: the same glue rule
+				// as ApplyCstRestoreChunkAt (a "\n" only where a non-space would touch the chunk).  In the exact
+				// case nothing is added: the document comes back byte for byte.
+				const std::size_t p = static_cast<std::size_t>( at );
+				if( p > 0 && text[p - 1] != '\n' && !bytes.empty() && bytes[0] != '\n' ) bytes.insert( bytes.begin(), '\n' );
+				if( p < text.size() && !std::isspace( static_cast<unsigned char>( text[p] ) ) &&
+				    !bytes.empty() && !std::isspace( static_cast<unsigned char>( bytes.back() ) ) ) bytes += '\n';
+			}
+			const std::string restored = text.substr( 0, static_cast<std::size_t>( at ) ) + bytes +
 			                             text.substr( static_cast<std::size_t>( at ) );
 			r = mJob->ApplyCstReplaceDocumentText( restored.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
 			                                       diagBuf, sizeof( diagBuf ), "restore_chunk (undo)" );
