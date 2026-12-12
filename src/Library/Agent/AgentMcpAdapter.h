@@ -112,6 +112,7 @@
 
 #include "AgentRpc.h"   // AgentAutonomy (small header; the enum + dispatcher decl only)
 #include "ChatTrajectory.h"   // McpTrajectoryRecorder (doc 92 S14)
+#include "Json.h"             // doc 94 Q2: ScenelessAppState
 
 #include <cstddef>
 #include <functional>
@@ -215,6 +216,10 @@ namespace RISE
 			};
 			typedef std::function<ScenelessSceneAnswer( int kind, const std::string& rel, const std::string& label )> ScenelessWindowHost;
 			void SetScenelessWindowHost( ScenelessWindowHost host ) { mScenelessWindow = std::move( host ); }
+			//! Doc 94 Q2 + Q1: what app_state answers in such a window (the host knows the root and why there is
+			//! no scene); read_log needs no scene and goes through the dispatcher.
+			typedef std::function<JsonValue()> ScenelessAppState;
+			void SetScenelessAppState( ScenelessAppState fn ) { mScenelessAppState = std::move( fn ); }
 			//! The transport's label for this client session (`harness:<name>#k`), kept for a sessionless adapter.
 			void SetHostLabel( const std::string& label ) { mHostLabel = label; }
 
@@ -241,6 +246,7 @@ namespace RISE
 			const McpSessionClass               mSessionClass;
 			std::string                         mNoSessionMessage;   //!< doc 92 S8; see SetNoSessionMessage
 			ScenelessWindowHost                 mScenelessWindow;    //!< doc 94 Q2; see SetScenelessWindowHost
+			ScenelessAppState                   mScenelessAppState;  //!< doc 94 Q2 + Q1; see SetScenelessAppState
 			std::string                         mHostLabel;
 			std::shared_ptr<McpTrajectoryRecorder> mTrajectory;      //!< doc 92 S14; null = not recording
 		};

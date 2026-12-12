@@ -9,6 +9,7 @@
 #include "RISE_API.h"
 #include "Interfaces/IJobPriv.h"
 #include "SceneEditor/SceneEditController.h"
+#include "Agent/AgentAppState.h"   // doc 94 Q1: the log ring read_log reads
 #include "Agent/AgentHarnessEndpoint.h"
 
 #include <cstdio>
@@ -118,6 +119,13 @@
 
 - (void)detachSceneIfControllerHandle:(void *)controllerHandle {
     if (_endpoint) _endpoint->DetachSceneIfController(static_cast<RISE::SceneEditController*>(controllerHandle));
+}
+
++ (void)noteLogDrawerCleared {
+    // Doc 94 Q1.  The first clear (a scene opening) also installs the ring, should the endpoint not
+    // have been made yet: from then on it keeps what the drawer shows.
+    RISE::Agent::AgentLogRing::Install();
+    RISE::Agent::AgentLogRing::Instance().MarkCleared();
 }
 
 - (void)shutdown {

@@ -1930,6 +1930,61 @@ static NSString *RISEM5String(const char *text) {
     return [NSString stringWithUTF8String:buf] ?: @"";
 }
 
+// Doc 94 Q1: see the header.
+static std::string HarnessStateString(NSDictionary<NSString *, id> *d, NSString *key) {
+    id v = d[key];
+    if (![v isKindOfClass:[NSString class]]) return std::string();
+    const char* utf8 = [(NSString *)v UTF8String];
+    return utf8 ? std::string(utf8) : std::string();
+}
+
+static double HarnessStateNumber(NSDictionary<NSString *, id> *d, NSString *key, double fallback) {
+    id v = d[key];
+    return [v isKindOfClass:[NSNumber class]] ? [(NSNumber *)v doubleValue] : fallback;
+}
+
+- (void)publishHarnessWindowState:(NSDictionary<NSString *, id> *)state {
+    if (!_controller) return;
+    RISE::SceneEditController::HostWindowState s;
+    s.renderState          = HarnessStateString(state, @"renderState");
+    s.renderError          = HarnessStateString(state, @"renderError");
+    s.renderTitle          = HarnessStateString(state, @"renderTitle");
+    s.renderProgress       = HarnessStateNumber(state, @"renderProgress", -1);
+    s.renderElapsedSeconds = HarnessStateNumber(state, @"renderElapsedSeconds", 0);
+    s.renderEtaSeconds     = HarnessStateNumber(state, @"renderEtaSeconds", -1);
+    s.renderPaused         = HarnessStateNumber(state, @"renderPaused", 0) != 0;
+    s.renderRegion         = HarnessStateNumber(state, @"renderRegion", 0) != 0;
+    s.historyNotice        = HarnessStateString(state, @"historyNotice");
+    s.editorTextDirty      = HarnessStateNumber(state, @"editorTextDirty", 0) != 0;
+    s.simulationsMessage   = HarnessStateString(state, @"simulationsMessage");
+    id recent = state[@"recentFiles"];
+    if ([recent isKindOfClass:[NSArray class]]) {
+        for (id f in (NSArray *)recent) {
+            if ([f isKindOfClass:[NSString class]] && [(NSString *)f UTF8String])
+                s.recentFiles.push_back(std::string([(NSString *)f UTF8String]));
+        }
+    }
+    id issues = state[@"simulationIssues"];
+    if ([issues isKindOfClass:[NSArray class]]) {
+        for (id row in (NSArray *)issues) {
+            if (![row isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary<NSString *, id> *r = (NSDictionary<NSString *, id> *)row;
+            RISE::SceneEditController::HostWindowState::SimulationIssue issue;
+            issue.name       = HarnessStateString(r, @"name");
+            issue.state      = HarnessStateString(r, @"state");
+            issue.error      = HarnessStateString(r, @"error");
+            issue.liveNotice = HarnessStateString(r, @"liveNotice");
+            s.simulationIssues.push_back(issue);
+        }
+    }
+    _controller->PublishHostWindowState(s);
+}
+
+- (void)setHarnessEditorTextDirty:(BOOL)dirty {
+    if (!_controller) return;
+    _controller->SetHostEditorTextDirty(dirty ? true : false);
+}
+
 - (NSString *)undoActionLabel {
     if (!_controller) return @"";
     char buf[256] = {0};

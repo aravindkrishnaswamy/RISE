@@ -4202,10 +4202,10 @@ static void TestGlueSafeRestoreAfterOutOfBandShiftP1B()
 // well-formed, still-derivable) content -- specifically, deletes an
 // UNREFERENCED painter chunk positioned such that the deletion shifts the
 // inserted chunk's triple to start exactly where a DIFFERENT, unrelated
-// chunk (`matC`) now sits -> Undo must HONESTLY REFUSE (Document
-// byte-unchanged, the entry stays on the undo stack, the controller remains
-// usable) instead of silently deleting whatever three items now occupy that
-// position.  Pre-fix, ApplyCstRemoveItemsAt is a pure positional splice with
+// chunk (`matC`) now sits -> Undo must never delete whatever three items now
+// occupy that position.  (Doc 94 Q3 fix round: it now finds matZ by its exact
+// bytes and removes only it; with matZ gone too, it refuses honestly --
+// Document byte-unchanged, the entry stays on the undo stack, a notice.)  Pre-fix, ApplyCstRemoveItemsAt is a pure positional splice with
 // NO identity check -- since the wrong triple at the shifted position is
 // itself well-formed and unreferenced, its own dry-run derives CLEANLY, so
 // the pre-fix primitive would silently commit deleting matC (the WRONG
@@ -4283,20 +4283,49 @@ static void TestStaleIndexIdentityCheckRefusesP2()
 		Check( docBeforeUndoAttempt.find( "name matZ" ) != std::string::npos, "matZ is still present (Undo hasn't run yet)" );
 
 		// Attempt Undo of the matZ insert: `agentChunkIndex` is now STALE (matA's removal shifted
-		// every later index).  The identity check must catch that whatever now sits at the
-		// recorded position is NOT matZ's chunk bytes, and refuse honestly -- Document
-		// byte-unchanged, entry stays on the undo stack, controller stays usable.
-		c.Undo();
-		const std::string docAfterUndoAttempt = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
-		Check( docAfterUndoAttempt == docBeforeUndoAttempt,
-		       "RED-PROVE: the refused Undo left the Document BYTE-IDENTICAL (no partial/silent mutation, and specifically "
-		       "matZ was NOT wrongly deleted alongside whatever now occupies its old recorded index)" );
-		Check( docAfterUndoAttempt.find( "name matZ" ) != std::string::npos,
-		       "RED-PROVE: matZ (the chunk the agent actually inserted) is STILL present -- the identity-checked Undo "
-		       "refused rather than deleting whatever now sits at the stale index" );
-		Check( c.Editor().History().UndoDepth() == undoDepthAfterInsert,
+		// every later index).  Doc 94 Q3 fix round: the inverse no longer refuses a stale index -- it
+		// finds the chunk it inserted by its EXACT bytes, as the batch inverse does -- and the round-1
+		// P2 guarantee this test exists for still holds: whatever now sits at the recorded position is
+		// never deleted.  Only matZ goes, with its own separators; matB, matC and the rest stay.
+		Check( c.Undo(), "the Undo of the matZ insert lands at its STALE index (found by its bytes)" );
+		const std::string docAfterUndo = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
+		Check( docAfterUndo.find( "name matZ" ) == std::string::npos, "matZ (the chunk the agent actually inserted) is gone" );
+		Check( docAfterUndo.find( "name matB" ) != std::string::npos && docAfterUndo.find( "name matC" ) != std::string::npos &&
+		       docAfterUndo.find( "name lum" ) != std::string::npos && docAfterUndo.find( "name white" ) != std::string::npos,
+		       "RED-PROVE: nothing else was deleted -- not whatever now occupies matZ's old recorded index" );
+		{
+			std::string expect = docBeforeUndoAttempt;
+			const std::string chunk = "\nlambertian_material\n{\nname matZ\nreflectance white\n}\n";
+			const std::size_t at = expect.find( chunk );
+			Check( at != std::string::npos, "(premise) matZ sits in the document with its own separators" );
+			if( at != std::string::npos ) expect.erase( at, chunk.size() );
+			Check( docAfterUndo == expect, "the Undo removed exactly matZ and the separators its insert added" );
+		}
+		Check( c.Editor().History().UndoDepth() == undoDepthAfterInsert - 1 && c.Editor().History().RedoDepth() == 1,
+		       "the insert's entry moved to the redo stack" );
+
+		// Redo puts it back; an out-of-band REMOVAL of matZ then leaves nothing with the recorded bytes, and the
+		// Undo refuses honestly: Document byte-unchanged, the entry stays on the undo stack.
+		Check( c.Redo() && RISE::Cst::SerializeCst( *pJob->GetCstDocument() ).find( "name matZ" ) != std::string::npos, "Redo re-inserts matZ" );
+		Check( c.RunPreviewRenderParked( [&]{
+			char kw[64]; char diag[256];
+			const int rmCode = pJob->ApplyCstRemoveChunk( "matZ", "material", kw, sizeof( kw ), diag, sizeof( diag ) );
+			Check( rmCode == 2 || rmCode == 3, "the out-of-band removal of `matZ` succeeds (no history pushed)" );
+			c.Editor().RebindScene( *pJob->GetScene() );
+			c.Editor().SetMaterialManager( pJob->GetMaterials() );
+			c.Editor().SetShaderManager( pJob->GetShaders() );
+			c.Editor().SetPainterManager( pJob->GetPainters() );
+			c.Editor().SetScalarPainterManager( pJob->GetScalarPainters() );
+			c.Editor().SetJob( pJob );
+		} ), "the parked out-of-band removal of `matZ` + manual rebind ran" );
+		const std::string docBeforeRefusal = RISE::Cst::SerializeCst( *pJob->GetCstDocument() );
+		const unsigned int depthBeforeRefusal = c.Editor().History().UndoDepth();
+		Check( !c.Undo(), "the Undo of an insert whose chunk no longer exists refuses" );
+		Check( RISE::Cst::SerializeCst( *pJob->GetCstDocument() ) == docBeforeRefusal,
+		       "RED-PROVE: the refused Undo left the Document BYTE-IDENTICAL (no partial/silent mutation)" );
+		Check( c.Editor().History().UndoDepth() == depthBeforeRefusal && c.Editor().History().RedoDepth() == 0,
 		       "RED-PROVE: the insert's entry is STILL on the undo stack (honest bookkeeping -- not silently dropped)" );
-		Check( c.Editor().History().RedoDepth() == 0, "the refused Undo did NOT move anything onto the redo stack" );
+		Check( !c.ConsumeHistoryNotice().empty(), "the user is told (a notice), not left with a dead Cmd-Z" );
 
 		// Controller usable after: an unrelated edit still applies cleanly.
 		const SceneEditController::AgentCommitResult after =

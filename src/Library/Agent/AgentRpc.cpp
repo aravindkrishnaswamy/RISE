@@ -16,6 +16,7 @@
 
 #include "AgentSession.h"
 #include "AgentSimulation.h"   // Simulation M5: the sim_* verbs
+#include "AgentAppState.h"     // Doc 94 Q1/Q3: app_state, read_log, undo, redo
 #include "RenderJobManager.h"  // doc 92 S11: the render_job_* verbs
 #include "AgentDiagnostic.h"
 #include "Base64.h"
@@ -242,7 +243,14 @@ namespace RISE
 				       // renders this verb bookmarks, and refusing the bookmark
 				       // while allowing the renders would be an arbitrary
 				       // half-mechanism.
-				       method == "set_render_anchor";
+				       method == "set_render_anchor" ||
+				       // Doc 94 Q1: app_state and read_log READ what the window
+				       // shows (the scene, history labels, timeline, viewport,
+				       // render progress, notices; the log drawer's lines) and
+				       // change nothing: no chunk, no head bump, no undo step.
+				       // undo / redo are NOT here: they move the head.
+				       method == "app_state" ||
+				       method == "read_log";
 			}
 
 			//! Secure-MCP slice 5b: the additional verbs `Propose` autonomy lets
@@ -6973,6 +6981,30 @@ namespace RISE
 				// headless (it runs rise-sim), the live verbs answer
 				// {ok:false,supported:false} without an in-app viewport.
 				//--------------------------------------------------------------
+				//--------------------------------------------------------------
+				// Doc 94 Q1/Q3 (AgentAppState.h): app_state and read_log are
+				// read-safe; undo / redo step the window's SHARED history as
+				// the user's Cmd-Z does (Owner, a harness session, a window).
+				//--------------------------------------------------------------
+				if( IsAgentAppStateVerb( m ) ) {
+					if( !s && m == "read_log" ) {
+						// Doc 94 Q2: the log drawer is the process's, so an empty window still has one.
+						JsonValue logResult;
+						int logCode = 0;
+						std::string logError;
+						if( !HandleAgentReadLogWithoutScene( params, logResult, logCode, logError ) )
+							return MakeError( idValue, logCode, logError );
+						return MakeSuccess( idValue, logResult );
+					}
+					if( !s ) return MakeError( idValue, kInternalError, "no session loaded" );
+					JsonValue appResult;
+					int appCode = 0;
+					std::string appError;
+					if( !HandleAgentAppStateVerb( m, params, *s, appResult, appCode, appError ) )
+						return MakeError( idValue, appCode, appError );
+					return MakeSuccess( idValue, appResult );
+				}
+
 				if( IsAgentSimulationVerb( m ) ) {
 					if( !s || !s->SimulationJob() ) return MakeError( idValue, kInternalError, "no session loaded" );
 					if( IsAgentSimulationControlVerb( m ) && s->Authority() != AgentAuthority::Owner )

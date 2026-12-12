@@ -70,6 +70,10 @@ typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
 /// the attached scene's controller.  The viewport bridge's -shutdown calls it.
 - (void)detachSceneIfControllerHandle:(void *)controllerHandle NS_SWIFT_UNAVAILABLE("ObjC++ only");
 
+/// Doc 94 Q1: the user (or a scene change) cleared the log drawer; `read_log`
+/// without a cursor then starts after this point, as the drawer does.
++ (void)noteLogDrawerCleared;
+
 /// App termination: stop and remove the discovery record.
 - (void)shutdown;
 

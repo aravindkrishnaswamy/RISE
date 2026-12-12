@@ -43,11 +43,18 @@
 //         and access changes during every verb; edits under a harness's and
 //         under the user's run, the size limits, idle expiry, and the window's
 //         playhead poll (13a).
+//     14. Doc 94 Q1/Q3: app_state (every field, before and after the window
+//         publishes, behind a render, headless), read_log (tail, cursor,
+//         clear, bounds), undo / redo of the shared history (a harness's step
+//         and the user's, labels, activity, every refusal, the revision ring,
+//         stale bases and tickets, the selection left to the window, a revoke
+//         race, Revoke re-applies nothing), visibility per class.
 //
 //    POSIX only (fork, sockets, file modes); trivially passes on Windows.
 //
 //////////////////////////////////////////////////////////////////////
 
+#include "../src/Library/Agent/AgentAppState.h"
 #include "../src/Library/Agent/AgentDiscoveryRecord.h"
 #include "../src/Library/Agent/AgentHarnessEndpoint.h"
 #include "../src/Library/Agent/AgentMcpAdapter.h"
@@ -1122,9 +1129,12 @@ static void TestProxy( const std::string& scenePathA, const std::string& scenePa
 		JsonValue rv, hv; std::string re;
 		const char* const list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
 		const bool refOk = JsonParse( ref.HandleLine( list ), rv, re ) && JsonParse( headless.HandleLine( list ), hv, re );
+		// Doc 94 Q3: GuiFull now lists more tools than Headless (undo, redo), so the two are told apart by
+		// size and by a GuiFull-only name rather than by which is smaller.
 		Check( refOk && out.size() == 1 && JsonParse( out[0], v, e ) &&
 		       v.get( "result" ).get( "tools" ).size() == rv.get( "result" ).get( "tools" ).size() &&
-		       // (doc 94 Q2: GuiFull-only verbs exist, so the sizes alone no longer tell the two apart)
+		       v.get( "result" ).get( "tools" ).size() != hv.get( "result" ).get( "tools" ).size() &&
+		       out[0].find( "\"name\":\"undo\"" ) != std::string::npos &&
 		       out[0].find( "\"open_scene\"" ) != std::string::npos &&
 		       JsonSerialize( hv ).find( "\"open_scene\"" ) == std::string::npos,
 		       "waiting: tools/list comes from the null-session GuiFull adapter (the S3 external set)" );
@@ -3254,6 +3264,8 @@ struct Q2Host
 	// Policy (set by the test between calls).
 	std::atomic<bool>     silent{ false };   //!< never answer
 	std::atomic<int>      loadDelayMs{ 0 };  //!< how long "loading" the new file takes
+	std::atomic<bool>     editorTextDirty{ false };      //!< the window's scene editor holds unapplied text
+	std::atomic<bool>     editorTextUnreported{ false }; //!< the window has not reported its editor
 	std::string           refusal;           //!< the window refuses (guarded by mu)
 	bool                  retriable = true;
 	// What happened.
@@ -3292,6 +3304,9 @@ struct Q2Host
 				if( silent.load() ) { unanswered.push_back( id ); continue; }
 				refuse = refusal;
 			}
+			// The window pushes its scene editor's state the moment it changes (pushHarnessEditorTextDirty); a
+			// stand-in window reports "nothing unapplied" unless a test says otherwise.
+			if( scene && !editorTextUnreported.load() ) scene->controller->SetHostEditorTextDirty( editorTextDirty.load() );
 			AgentHarnessEndpoint::SceneRequestInfo info;
 			if( !ep.DecideSceneRequest( id, refuse, retriable, info ) ) continue;
 			++accepted;
@@ -3427,6 +3442,22 @@ static void TestQ2WindowScene( const std::string& root )
 		Check( ToolJson( s.body ).get( "ok" ).asBool( false ) && !host.scene->controller->HasUnsavedChanges(), "Q2 save_scene clears it" );
 	}
 
+	// --- unsaved text in the scene editor: the SAME definition app_state reports (SceneEditController::UnsavedReasons).
+	{
+		host.scene->controller->SetHostEditorTextDirty( true );
+		host.editorTextDirty = true;
+		const JsonValue as = ToolJson( post( x, 35, "app_state", "{}" ).body );
+		HttpResp r = post( x, 36, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		Check( as.get( "scene" ).get( "unsavedChanges" ).asBool( false ) &&
+		       JsonSerialize( as.get( "scene" ).get( "unsavedReasons" ) ) == "[\"editorText\"]" &&
+		       !ToolJson( r.body ).get( "ok" ).asBool( true ) && !ToolJson( r.body ).get( "retriable" ).asBool( true ) &&
+		       ToolText( r.body ).find( "scene editor" ) != std::string::npos,
+		       "Q1+Q2 unapplied editor text: app_state says unsavedReasons [editorText], and open_scene is refused for it: " +
+		       ToolText( r.body ).substr( 0, 240 ) );
+		host.editorTextDirty = false;
+		host.scene->controller->SetHostEditorTextDirty( false );
+	}
+
 	// --- the window refuses (a dialog, say): retriable, nothing changes.
 	{
 		{ std::lock_guard<std::mutex> lk( host.mu ); host.refusal = "the user is in a dialog"; }
@@ -3541,6 +3572,21 @@ static void TestQ2WindowScene( const std::string& root )
 		HttpResp t = post( x, 56, "light_scene", "{\"ticket\":\"" + ticket.get( "ticket" ).asString() + "\",\"completion\":\"rect_light\\n{\\n\\tname q2_l\\n}\\n\"}" );
 		Check( ToolText( t.body ).find( "unknown_ticket" ) != std::string::npos && DocText( host.scene->job ).find( "q2_l" ) == std::string::npos,
 		       "Q2 a hand-off ticket from the old scene is refused (unknown_ticket): " + ToolText( t.body ).substr( 0, 160 ) );
+		// Doc 94 Q1 merge: app_state reports the scene Q2 opened, and that the window has not published its part yet.
+		{
+			const JsonValue as = ToolJson( post( x, 59, "app_state", "{}" ).body );
+			bool notYet = false;
+			for( std::size_t i = 0; i < as.get( "unavailable" ).size(); ++i )
+				notYet = notYet || as.get( "unavailable" ).at( i ).asString().find( "has not published" ) != std::string::npos;
+			Check( as.get( "scene" ).get( "path" ).asString() == canonRoot + "/sub/b.RISEscene" && notYet &&
+			       JsonSerialize( as.get( "scene" ).get( "headVersion" ) ) == JsonSerialize( hvB ),
+			       "Q1+Q2 app_state reports the opened scene (path, headVersion) and that the window has not published "
+			       "for it yet: " + JsonSerialize( as ).substr( 0, 300 ) );
+			const JsonValue u = ToolJson( post( x, 59, "undo", "{}" ).body );
+			Check( !u.get( "ok" ).asBool( true ) && u.get( "reason" ).asString() == "nothing_to_undo" &&
+			       DocText( host.scene->job ).find( "q2_marker_b" ) != std::string::npos,
+			       "Q1+Q3 undo after an open refuses cleanly: the old scene's history went with it: " + JsonSerialize( u ).substr( 0, 200 ) );
+		}
 		const std::vector<SceneEditController::AgentActivityEntry> act = host.scene->controller->ListAgentActivity( 0 );
 		Check( !act.empty() && act.front().verb == "open_scene" && act.front().summary == "sub/b.RISEscene" &&
 		       act.front().label.compare( 0, 20, "harness:claude-code#" ) == 0,
@@ -3607,6 +3653,19 @@ static void TestQ2WindowScene( const std::string& root )
 		Check( rd.status == 200 && IsToolError( rd.body ) && rd.body.find( "close_scene closed" ) != std::string::npos,
 		       "Q2 the same session answers that the scene was closed" );
 		// Follow-up ruling 2: the empty window still takes open_scene, rooted at the last pinned folder.
+		{
+			const JsonValue as = ToolJson( post( x, 82, "app_state", "{}" ).body );
+			Check( as.get( "ok" ).asBool( false ) && !as.get( "scene" ).get( "open" ).asBool( true ) &&
+			       as.get( "scene" ).get( "path" ).asString().empty() && as.get( "canOpen" ).asBool( false ) &&
+			       as.get( "projectRoot" ).asString() == canonRoot && !as.get( "window" ).get( "available" ).asBool( true ),
+			       "Q1+Q2 app_state in the emptied window: no scene, the root open_scene would use, canOpen: " +
+			       JsonSerialize( as ).substr( 0, 300 ) );
+			HttpResp lg = post( x, 82, "read_log", "{}" );
+			Check( IsToolOk( lg.body ) && ToolJson( lg.body ).has( "lines" ), "Q1+Q2 read_log answers in the emptied window" );
+			HttpResp un = post( x, 82, "undo", "{}" );
+			Check( IsToolError( un.body ) && un.body.find( "close_scene closed" ) != std::string::npos,
+			       "Q1+Q3 undo in the emptied window answers that the scene was closed" );
+		}
 		HttpResp sk = post( x, 82, "read_skill", "{\"name\":\"tool:open_scene\"}" );
 		Check( IsToolOk( sk.body ) && sk.body.find( "# open_scene" ) != std::string::npos, "Q2 an empty window still serves read_skill" );
 		HttpResp cl = post( x, 83, "close_scene", "{}" );
@@ -3732,6 +3791,13 @@ static void TestQ2WindowScene( const std::string& root )
 		host.scene = user;
 		ep.AttachScene( user->Snapshot() );
 		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		// A window that has not reported its scene editor for this scene yet: RISE cannot tell, so it waits.
+		host.editorTextUnreported = true;
+		HttpResp unk = post( x, 89, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
+		host.editorTextUnreported = false;
+		Check( !ToolJson( unk.body ).get( "ok" ).asBool( true ) && ToolJson( unk.body ).get( "retriable" ).asBool( false ) &&
+		       ToolText( unk.body ).find( "has not reported its scene editor" ) != std::string::npos,
+		       "Q1+Q2 an editor the window has not reported yet refuses, retriable: " + ToolText( unk.body ).substr( 0, 200 ) );
 		const std::size_t accepted0 = host.accepted.load();
 		HttpResp r = post( x, 90, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
 		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( (int)accepted0 + 1 ), "Q2 (premise) opened sub/b" );
@@ -3862,6 +3928,489 @@ static void TestQ2Proxy( const std::string& root )
 	std::filesystem::remove_all( root, ec );
 }
 
+//////////////////////////////////////////////////////////////////////
+// 15. Doc 94 Q1/Q3: app_state, read_log, undo, redo
+//////////////////////////////////////////////////////////////////////
+
+static std::string QSceneText()
+{
+	return SceneText( "q_marker" ) +
+		"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
+		"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 0.2 0 0\n}\n";
+}
+
+static void TestQ1Q3( const std::string& scenePath )
+{
+	std::printf( "=== 14. Doc 94 Q1/Q3: app_state, read_log, undo, redo ===\n" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	const std::string dir = scenePath.substr( 0, scenePath.rfind( '/' ) );
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q Start(Full): " + err );
+	int id = 500;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		if( env.get( "result" ).get( "isError" ).asBool( false ) ) { JsonValue w = JsonValue::MakeObject(); w.set( "rpcError", inner ); return w; }
+		return inner;
+	};
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 400 ); };
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto rev = [&]() { return S.job->GetCstHeadVersion().revision; };
+	const auto depth = [&]() { return C.Editor().History().UndoDepth(); };
+	const auto redos = [&]() { return C.Editor().History().RedoDepth(); };
+	std::string sid = connect();
+
+	// --- Q3 on a fresh history: nothing to undo or redo.
+	{
+		const std::uint64_t r0 = rev();
+		const JsonValue u = call( sid, "undo", "{}" ), r = call( sid, "redo", "{}" );
+		Check( !ok( u ) && u.get( "reason" ).asString() == "nothing_to_undo" && !u.get( "retriable" ).asBool( true ) &&
+		       !ok( r ) && r.get( "reason" ).asString() == "nothing_to_redo" && rev() == r0 && depth() == 0,
+		       "Q3 a fresh history: nothing_to_undo, nothing_to_redo, nothing changed: " + msg( u ) + " " + msg( r ) );
+		Check( C.ListAgentActivity( 0 ).empty(), "Q3 a refused step is not in the activity list" );
+	}
+
+	// --- Q1 app_state, before the window has published anything.
+	{
+		const JsonValue a = call( sid, "app_state", "{}" );
+		const JsonValue& sc = a.get( "scene" );
+		Check( ok( a ) && a.get( "surface" ).asString() == "window", "Q1 app_state answers for the window: " + msg( a ) );
+		Check( sc.get( "path" ).asString() == scenePath && !sc.get( "untitled" ).asBool( true ) && !sc.get( "unsavedChanges" ).asBool( true ),
+		       "Q1 scene: the declared path, titled, no unsaved changes" );
+		Check( sc.get( "headVersion" ).get( "uuid" ).asNumber() == static_cast<double>( S.job->GetCstHeadVersion().uuid ) &&
+		       sc.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( rev() ),
+		       "Q1 scene.headVersion is the head" );
+		Check( a.get( "history" ).get( "undo" ).has( "available" ) && !a.get( "history" ).get( "undo" ).get( "available" ).asBool( true ) &&
+		       !a.get( "history" ).get( "redo" ).get( "available" ).asBool( true ), "Q1 history: nothing to undo or redo yet" );
+		const JsonValue& t = a.get( "timeline" );
+		Check( t.get( "present" ).asBool() && t.get( "start" ).asNumber( -1 ) == 0 && t.get( "end" ).asNumber() == 10 &&
+		       t.get( "frames" ).asNumber() == 101 && !t.get( "playing" ).asBool( true ) && t.get( "owner" ).asString() == "none" &&
+		       t.get( "liveRuns" ).size() == 0, "Q1 timeline: range, frames, not playing, owned by nobody: " + msg( t ) );
+		const JsonValue& v = a.get( "viewport" );
+		Check( v.get( "renderMode" ).asString() == "preview" && !v.get( "xray" ).asBool( true ) && v.get( "layout" ).asString() == "single" &&
+		       v.get( "panes" ).size() == 1 && v.get( "panes" ).at( 0 ).get( "camera" ).asString() == "scene_camera" &&
+		       v.get( "namedViews" ).size() == 0, "Q1 viewport: preview, no x-ray, one pane on the scene camera: " + msg( v ) );
+		Check( !a.has( "selection" ) && !a.has( "recentFiles" ) && !a.get( "viewport" ).has( "tool" ) &&
+		       JsonSerialize( a.get( "unavailable" ) ).find( "has not published" ) != std::string::npos,
+		       "Q1 the window's own parts are absent until it publishes, and `unavailable` says so" );
+		Check( sc.get( "unsavedReasons" ).size() == 0 &&
+		       JsonSerialize( a.get( "unavailable" ) ).find( "scene editor's text" ) != std::string::npos,
+		       "Q1 before the window reports its scene editor, unsavedChanges says it cannot include that text" );
+		Check( !a.get( "render" ).get( "sceneOwnedByRender" ).asBool( true ) && a.get( "render" ).get( "yourJobs" ).isObject(),
+		       "Q1 render: no render owns the scene; yourJobs is a count" );
+	}
+
+	// --- the window publishes (its poll, on its own thread: here the test thread is the window).
+	SceneEditController::HostWindowState host;
+	host.renderState = "rendering";
+	host.renderTitle = "Rendering frame";
+	host.renderProgress = 0.5;
+	host.renderElapsedSeconds = 3;
+	host.renderEtaSeconds = 12;
+	host.recentFiles = { dir + "/sub/inside.RISEscene", "/Users/someone/elsewhere/private_project.RISEscene" };
+	host.historyNotice = "Undo refused: the batch's inverse would not derive";
+	host.simulationsMessage = "stop refused";
+	host.simulationIssues.push_back( { "flag", "failed", "solver failed: NaN", "" } );
+	C.SetSelection( SceneEditController::Category::Object, String( "obj_sph" ) );
+	C.SetTool( SceneEditController::Tool::OrbitCamera );
+	C.PublishHostWindowState( host );
+	{
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( a.get( "selection" ).get( "category" ).asString() == "object" && a.get( "selection" ).get( "name" ).asString() == "obj_sph",
+		       "Q1 selection: what the inspector shows: " + msg( a.get( "selection" ) ) );
+		Check( a.get( "viewport" ).get( "tool" ).asString() == "orbit", "Q1 viewport.tool: the navigation tool" );
+		const JsonValue& r = a.get( "render" );
+		Check( r.get( "state" ).asString() == "rendering" && r.get( "progress" ).asNumber() == 0.5 && r.get( "etaSeconds" ).asNumber() == 12 &&
+		       r.get( "elapsedSeconds" ).asNumber() == 3 && r.get( "title" ).asString() == "Rendering frame" && !r.get( "paused" ).asBool( true ),
+		       "Q1 render: the window's own render as its top bar shows it: " + msg( r ) );
+		const JsonValue& f = a.get( "recentFiles" );
+		Check( f.size() == 2 && f.at( 0 ).get( "path" ).asString() == "sub/inside.RISEscene" && f.at( 0 ).get( "insideRoot" ).asBool() &&
+		       f.at( 1 ).get( "name" ).asString() == "private_project.RISEscene" && !f.at( 1 ).get( "insideRoot" ).asBool( true ) &&
+		       !f.at( 1 ).has( "path" ), "Q1 recentFiles: inside the root by relative path, outside it by name only: " + msg( f ) );
+		Check( JsonSerialize( a ).find( "/Users/someone" ) == std::string::npos, "Q1 MONEY: no absolute path outside the project root is sent" );
+		const JsonValue& n = a.get( "notices" );
+		Check( n.get( "history" ).asString() == host.historyNotice && n.get( "simulations" ).asString() == "stop refused" &&
+		       n.get( "simulationRows" ).size() == 1 && n.get( "simulationRows" ).at( 0 ).get( "name" ).asString() == "flag" &&
+		       n.get( "simulationRows" ).at( 0 ).get( "error" ).asString() == "solver failed: NaN",
+		       "Q1 notices: the alert, the panel message and the failing row: " + msg( n ) );
+		Check( a.get( "windowAgeMs" ).asNumber( -1 ) >= 0 && !a.has( "unavailable" ), "Q1 everything was read; windowAgeMs says how old the poll is" );
+	}
+	C.SetTool( SceneEditController::Tool::Select );
+
+	// --- review P2-1: the scene editor's unapplied text is unsaved work too, as the window's own prompt says.
+	{
+		C.SetHostEditorTextDirty( true );   // the window's main thread, the moment the editor's text changes
+		const JsonValue a = call( sid, "app_state", "{}" );
+		const JsonValue& sc = a.get( "scene" );
+		Check( sc.get( "unsavedChanges" ).asBool() && sc.get( "unsavedReasons" ).size() == 1 &&
+		       sc.get( "unsavedReasons" ).at( 0 ).asString() == "editorText",
+		       "Q1 MONEY: unapplied scene-editor text makes the scene unsaved, and says which: " + msg( sc ) );
+		C.SetHostEditorTextDirty( false );
+		const JsonValue b = call( sid, "app_state", "{}" );
+		Check( !b.get( "scene" ).get( "unsavedChanges" ).asBool( true ) && b.get( "scene" ).get( "unsavedReasons" ).size() == 0,
+		       "Q1 ... and clean again when the editor is" );
+	}
+
+	// --- review P3: viewport.renderMode is the PRIMARY pane's.
+	{
+		const bool laid = C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ) && C.SetPaneRenderMode( 1, "normals" ) &&
+		                  C.SetPrimaryPane( 1 );
+		Check( laid, "Q1 (premise) two panes, the second showing normals and primary" );
+		const JsonValue v = call( sid, "app_state", "{}" ).get( "viewport" );
+		Check( v.get( "renderMode" ).asString() == "normals" && v.get( "primaryPane" ).asNumber() == 1 && v.get( "layout" ).asString() == "two" &&
+		       v.get( "panes" ).size() == 2 && v.get( "panes" ).at( 0 ).get( "mode" ).asString() == "preview" &&
+		       v.get( "panes" ).at( 1 ).get( "mode" ).asString() == "normals",
+		       "Q1 viewport.renderMode is the primary pane's mode, not pane 0's: " + msg( v ) );
+		C.SetPrimaryPane( 0 );
+		C.SetViewportLayout( SceneEditController::ViewportLayout::Single );
+	}
+
+	// --- read_log: the drawer's lines, with a cursor.
+	{
+		GlobalLog()->PrintEx( eLog_Warning, "q-log warning one" );
+		GlobalLog()->PrintEx( eLog_Info, "q-log info is not in the drawer" );
+		GlobalLog()->PrintEx( eLog_Error, "q-log error two\n" );
+		const JsonValue a = call( sid, "read_log", "{\"limit\":2}" );
+		const JsonValue& l = a.get( "lines" );
+		Check( ok( a ) && l.size() == 2 && l.at( 0 ).get( "text" ).asString() == "q-log warning one" && l.at( 0 ).get( "level" ).asString() == "warning" &&
+		       l.at( 1 ).get( "text" ).asString() == "q-log error two" && l.at( 1 ).get( "level" ).asString() == "error" &&
+		       l.at( 1 ).get( "seq" ).asNumber() > l.at( 0 ).get( "seq" ).asNumber() && l.at( 0 ).get( "timeMs" ).asNumber() > 0,
+		       "Q1 read_log: the drawer's last lines, oldest first, info left out: " + msg( a ) );
+		const double next = a.get( "next" ).asNumber();
+		Check( next == l.at( 1 ).get( "seq" ).asNumber() && !a.get( "more" ).asBool( true ), "Q1 read_log: next is the last seq; nothing more" );
+		const JsonValue none = call( sid, "read_log", "{\"since\":" + std::to_string( (long long)next ) + "}" );
+		Check( none.get( "lines" ).size() == 0 && none.get( "next" ).asNumber() == next, "Q1 read_log{since:next}: nothing new" );
+		GlobalLog()->PrintEx( eLog_Event, "q-log event three" );
+		const JsonValue more = call( sid, "read_log", "{\"since\":" + std::to_string( (long long)next ) + "}" );
+		Check( more.get( "lines" ).size() == 1 && more.get( "lines" ).at( 0 ).get( "text" ).asString() == "q-log event three" &&
+		       more.get( "lines" ).at( 0 ).get( "level" ).asString() == "event", "Q1 read_log tails: only the new line: " + msg( more ) );
+		const JsonValue paged = call( sid, "read_log", "{\"since\":" + std::to_string( (long long)( next - 2 ) ) + ",\"limit\":1}" );
+		Check( paged.get( "lines" ).size() == 1 && paged.get( "more" ).asBool() && paged.get( "lines" ).at( 0 ).get( "seq" ).asNumber() == next - 1,
+		       "Q1 read_log{since,limit}: oldest first, more:true when lines wait: " + msg( paged ) );
+		AgentLogRing::Instance().MarkCleared();
+		const JsonValue cleared = call( sid, "read_log", "{}" );
+		Check( cleared.get( "lines" ).size() == 0, "Q1 read_log after the user cleared the drawer: empty, as the drawer is" );
+		GlobalLog()->PrintEx( eLog_Warning, "q-log after the clear" );
+		Check( call( sid, "read_log", "{}" ).get( "lines" ).size() == 1, "Q1 ... and new lines show" );
+		// Review P2-2: a cursor older than the clear starts at the clear -- never a line the drawer no longer shows.
+		const JsonValue zero = call( sid, "read_log", "{\"since\":0,\"limit\":200}" );
+		Check( zero.get( "lines" ).size() == 1 && zero.get( "lines" ).at( 0 ).get( "text" ).asString() == "q-log after the clear" &&
+		       JsonSerialize( zero ).find( "q-log warning one" ) == std::string::npos && !zero.has( "missed" ),
+		       "Q1 MONEY: read_log{since:0} after a clear returns only what the drawer shows: " + msg( zero ) );
+		const JsonValue overLimit = call( sid, "read_log", "{\"limit\":201}" );
+		Check( overLimit.has( "rpcError" ) && overLimit.get( "rpcError" ).get( "code" ).asNumber() == -32602,
+		       "Q1 read_log{limit:201} is -32602, as the schema's 1-200 says" );
+		const JsonValue bad = call( sid, "read_log", "{\"since\":-1}" );
+		Check( bad.has( "rpcError" ) && bad.get( "rpcError" ).get( "code" ).asNumber() == -32602, "Q1 read_log{since:-1} is -32602" );
+		const JsonValue badLimit = call( sid, "read_log", "{\"limit\":0}" );
+		Check( badLimit.has( "rpcError" ), "Q1 read_log{limit:0} is -32602" );
+		// The ring is bounded, and says what a reader missed.
+		const JsonValue first = call( sid, "read_log", "{\"since\":0,\"limit\":1}" );
+		for( std::size_t i = 0; i < AgentLogRing::kCapacity + 10; ++i ) AgentLogRing::Instance().Append( eLog_Warning, "q-log flood" );
+		const JsonValue flooded = call( sid, "read_log", "{\"since\":" + std::to_string( (long long)first.get( "next" ).asNumber() ) + ",\"limit\":200}" );
+		Check( flooded.get( "missed" ).asNumber() > 0 && flooded.get( "lines" ).size() == 200 && flooded.get( "more" ).asBool(),
+		       "Q1 read_log: the ring keeps the last lines and counts what a slow reader missed: " + JsonSerialize( flooded.get( "missed" ) ) );
+		std::string longLine( 5000, 'x' );
+		AgentLogRing::Instance().Append( eLog_Warning, longLine.c_str() );
+		const JsonValue tail = call( sid, "read_log", "{\"limit\":200}" );
+		std::size_t total = 0;
+		for( std::size_t i = 0; i < tail.get( "lines" ).size(); ++i ) total += tail.get( "lines" ).at( i ).get( "text" ).asString().size();
+		Check( tail.get( "lines" ).at( tail.get( "lines" ).size() - 1 ).get( "text" ).asString().size() <= 1000 && total <= 24 * 1024,
+		       "Q1 read_log is bounded: a line at 1,000 bytes, an answer at 24 KB (" + std::to_string( total ) + ")" );
+		AgentLogRing::Instance().MarkCleared();
+	}
+
+	// --- Q3 undo / redo of a harness's own edit.
+	const std::string label = "claude-code: insert_chunk sphere_geometry q_ball";
+	{
+		const JsonValue ins = call( sid, "insert_chunk", InsertArgs( "q_ball" ) );
+		Check( DocText( S.job ).find( "q_ball" ) != std::string::npos, "Q3 (premise) the harness inserts q_ball: " + msg( ins ) );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( a.get( "history" ).get( "undo" ).get( "label" ).asString() == label && a.get( "history" ).get( "undo" ).get( "available" ).asBool() &&
+		       a.get( "scene" ).get( "unsavedChanges" ).asBool() && a.get( "scene" ).get( "unsavedReasons" ).size() == 1 &&
+		       a.get( "scene" ).get( "unsavedReasons" ).at( 0 ).asString() == "edits", "Q1 history.undo is the Edit menu's label, and the scene is unsaved: " + msg( a.get( "history" ) ) );
+		const std::uint64_t before = rev();
+		const std::size_t act0 = C.ListAgentActivity( 0 ).size();
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ) && u.get( "undone" ).asString() == label && DocText( S.job ).find( "q_ball" ) == std::string::npos,
+		       "Q3 undo takes the step back, and names it: " + msg( u ) );
+		Check( u.get( "redo" ).get( "available" ).asBool() && u.get( "redo" ).get( "label" ).asString() == label &&
+		       u.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( rev() ) && rev() > before,
+		       "Q3 undo: the redo is the step, the head moved on" );
+		Check( std::string( C.RedoLabel().c_str() ) == label || RedoLabelOf( S.controller ) == label, "Q3 MONEY: the window's Edit menu offers the same redo" );
+		const std::vector<SceneEditController::AgentActivityEntry> act = C.ListAgentActivity( 0 );
+		Check( act.size() == act0 + 1 && act.back().verb == "undo" && act.back().summary == label &&
+		       act.back().label.compare( 0, 20, "harness:claude-code#" ) == 0 && act.back().undoLabel.empty() &&
+		       act.back().headRevision == rev(), "Q3 MONEY: the undo is in the Harness activity list under the client's name" );
+		const JsonValue r = call( sid, "redo", "{}" );
+		Check( ok( r ) && r.get( "redone" ).asString() == label && DocText( S.job ).find( "q_ball" ) != std::string::npos &&
+		       r.get( "undo" ).get( "label" ).asString() == label && !r.get( "redo" ).get( "available" ).asBool( true ),
+		       "Q3 redo brings it back: " + msg( r ) );
+		const std::vector<SceneEditController::AgentActivityEntry> act2 = C.ListAgentActivity( 0 );
+		Check( act2.size() == act0 + 2 && act2.back().verb == "redo" && act2.back().summary == label, "Q3 the redo is listed too" );
+		Check( UndoLabelOf( S.controller ) == label, "Q3 the step keeps its author's label after the round trip" );
+	}
+
+	// --- ruling 3: a harness may undo the USER's edit; the user's Cmd-Z then redoes nothing of the harness's.
+	{
+		const SceneEditController::AgentCommitResult u =
+			C.ApplyAgentParamEdit( String( "q_ball" ), String( "" ), String( "radius" ), String( "0.4" ), nullptr );
+		const std::string userLabel = UndoLabelOf( S.controller );
+		Check( u.applied && DocText( S.job ).find( "radius 0.4" ) != std::string::npos && userLabel != label,
+		       "Q3 (premise) the user edits q_ball (" + userLabel + ")" );
+		const JsonValue h = call( sid, "undo", "{}" );
+		Check( ok( h ) && h.get( "undone" ).asString() == userLabel && DocText( S.job ).find( "radius 0.4" ) == std::string::npos,
+		       "Q3 MONEY: the harness undoes the user's step, by its label: " + msg( h ) );
+		Check( C.Redo() && DocText( S.job ).find( "radius 0.4" ) != std::string::npos, "Q3 the user's Shift-Cmd-Z brings their step back" );
+	}
+
+	// --- refusals: nothing changes, and each says why.
+	//! One call that must be refused for `reason`, changing nothing (the state is read right before it).
+	const auto refused = [&]( const char* verb, const char* reason, bool retriable, const std::string& what ) {
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth(), rd0 = redos();
+		const std::string doc0 = DocText( S.job );
+		const JsonValue v = call( sid, verb, "{}" );
+		Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool( !retriable ) == retriable &&
+		       !v.get( "message" ).asString().empty() && rev() == r0 && depth() == d0 && redos() == rd0 && DocText( S.job ) == doc0,
+		       "Q3 " + what + ": refused (" + reason + "), nothing changed: " + JsonSerialize( v ).substr( 0, 300 ) );
+	};
+	{
+		refused( "redo", "nothing_to_redo", false, "redo with an empty redo stack" );
+		C.BeginPropertyScrub();
+		refused( "undo", "user_gesture", true, "undo while the user scrubs a property" );
+		C.EndPropertyScrub();
+		Check( C.OnTimeScrubBegin(), "Q3 (premise) the user grabs the playhead" );
+		refused( "undo", "user_gesture", true, "undo while the user drags the playhead" );
+		C.OnTimeScrubEnd();
+	}
+	{
+		// A pointer drag in the viewport (an orbit), held.
+		C.SetTool( SceneEditController::Tool::OrbitCamera );
+		C.OnPointerDown( Point2( 4, 4 ) );
+		C.OnPointerMove( Point2( 6, 5 ) );
+		Check( C.ForTest_PointerDown(), "Q3 (premise) the user is dragging" );
+		refused( "undo", "user_gesture", true, "undo during a viewport drag" );
+		C.OnPointerUp( Point2( 6, 5 ) );
+		C.SetTool( SceneEditController::Tool::Select );
+	}
+	{
+		Check( C.PlaybackPlay( 30, /*loop=*/true ), "Q3 (premise) the user plays the timeline" );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( a.get( "timeline" ).get( "playing" ).asBool() && a.get( "timeline" ).get( "owner" ).asString() == "user" &&
+		       a.get( "timeline" ).get( "loop" ).asBool() && a.get( "timeline" ).get( "fps" ).asNumber() > 0,
+		       "Q1 timeline while the user plays: owner user, looping: " + msg( a.get( "timeline" ) ) );
+		refused( "undo", "playing", true, "undo while the timeline plays" );
+		C.PlaybackPause();
+	}
+	{
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		for( int i = 0; i < 5000 && !rendering.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		Check( rendering.load(), "Q3 (premise) a render owns the scene" );
+		const auto t0 = std::chrono::steady_clock::now();
+		refused( "undo", "render_owns_scene", true, "undo behind a render" );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		Check( a.get( "render" ).get( "sceneOwnedByRender" ).asBool() && !a.has( "history" ) && !a.get( "scene" ).has( "headVersion" ) &&
+		       JsonSerialize( a.get( "unavailable" ) ).find( "render owns the scene" ) != std::string::npos && ms < 1000,
+		       "Q1 app_state behind a render: answers at once, says what it could not read: " + msg( a ) );
+		release.store( true );
+		render.join();
+	}
+	// The step refused by the window itself (a batch whose inverse would not derive) is covered by the
+	// controller's own suite (the notice); here: the transaction gate.
+	{
+		Check( C.BeginTransaction(), "Q3 (premise) a transaction is open" );
+		refused( "undo", "transaction_open", true, "undo inside an open transaction" );
+		C.EndTransaction();
+	}
+
+	// --- the harness's revision ring survives a shared undo; stale bases and tickets still refuse.
+	{
+		const JsonValue ins = call( sid, "insert_chunk", InsertArgs( "q_ring" ) );
+		const double withRing = ins.get( "headVersion" ).get( "revision" ).asNumber();
+		Check( DocText( S.job ).find( "q_ring" ) != std::string::npos && withRing == static_cast<double>( rev() ), "Q3 (premise) q_ring inserted at " + msg( ins.get( "headVersion" ) ) );
+		// The undo comes straight after the insert: nothing else recorded the head it starts from.
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ) && DocText( S.job ).find( "q_ring" ) == std::string::npos, "Q3 undo takes q_ring back" );
+		const std::string base = "{\"uuid\":" + std::to_string( S.job->GetCstHeadVersion().uuid ) + ",\"revision\":" + std::to_string( (long long)withRing ) + "}";
+		const JsonValue conflict = call( sid, "propose_patch", "{\"target\":\"q_ball\",\"param\":\"radius\",\"value\":\"0.3\",\"baseHeadVersion\":" + base + "}" );
+		Check( conflict.get( "status" ).asString() == "conflict" && DocText( S.job ).find( "radius 0.3" ) == std::string::npos,
+		       "Q3 an edit based on the head before the undo conflicts: " + msg( conflict ) );
+		const JsonValue back = call( sid, "revert_to_revision", "{\"revision\":" + std::to_string( (long long)withRing ) + "}" );
+		Check( back.get( "applied" ).asBool() && DocText( S.job ).find( "q_ring" ) != std::string::npos,
+		       "Q3 MONEY: revert_to_revision returns to the head the undo started from (the undo recorded it): " + msg( back ) );
+		const JsonValue ticket = call( sid, "build_element", "{\"element\":\"qcart\",\"height\":1}" );
+		Check( !ticket.get( "ticket" ).asString().empty(), "Q3 (premise) a hand-off ticket bound to this head" );
+		const JsonValue u2 = call( sid, "undo", "{}" );
+		Check( ok( u2 ) && DocText( S.job ).find( "q_ring" ) == std::string::npos && u2.get( "undone" ).asString().find( "revert_to_revision" ) != std::string::npos,
+		       "Q3 and the revert is itself one step the harness can undo: " + msg( u2 ) );
+		const std::string answer = "{\"ticket\":\"" + ticket.get( "ticket" ).asString() +
+			"\",\"completion\":\"sphere_geometry\\n{\\n\\tname qcart_ball\\n\\tradius 0.25\\n}\\n\"}";
+		const JsonValue stale = call( sid, "build_element", answer );
+		Check( stale.get( "refusal" ).asString() == "head_moved" && DocText( S.job ).find( "qcart_ball" ) == std::string::npos,
+		       "Q3 a ticket issued before the undo is refused (head_moved): " + msg( stale ) );
+	}
+
+	// --- a harness's undo leaves the selection to the window's next poll.
+	{
+		C.SetSelection( SceneEditController::Category::Object, String( "obj_sph" ) );
+		const JsonValue ins = call( sid, "insert_chunk", "{\"chunkText\":\"standard_object\\n{\\n\\tname q_obj\\n\\tgeometry q_ball\\n\\tmaterial mat_diffuse\\n}\\n\"}" );
+		Check( ins.get( "status" ).asString() == "applied", "Q3 (premise) the harness adds q_obj: " + msg( ins ) );
+		C.SetSelection( SceneEditController::Category::Object, String( "q_obj" ) );
+		C.PublishHostWindowState( host );
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ) && std::string( C.GetSelectionName().c_str() ) == "q_obj", "Q3 the undo removed q_obj; the selection is the window's to clear" );
+		for( int i = 0; i < 200 && std::string( C.GetSelectionName().c_str() ) == "q_obj"; ++i ) {
+			C.PublishHostWindowState( host );
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		}
+		Check( std::string( C.GetSelectionName().c_str() ).empty(), "Q3 the window's next poll drops the selection of the gone object" );
+		Check( call( sid, "app_state", "{}" ).get( "selection" ).get( "name" ).asString().empty(), "Q1 ... and app_state shows no selection" );
+	}
+
+	// --- nothing to undo.
+	{
+		// Every step undoes, including inserts recorded before the revert_to_revision and the orbit drag above
+		// re-parsed the document (the stale-index Cmd-Z, fixed in this round).
+		for( int i = 0; i < 100 && depth() > 0; ++i ) {
+			const JsonValue u = call( sid, "undo", "{}" );
+			if( !ok( u ) ) { Check( false, "Q3 every step of the history undoes: " + msg( u ) ); break; }
+		}
+		Check( depth() == 0, "Q3 MONEY: the whole history undoes (no step stuck behind a re-parse)" );
+		refused( "undo", "nothing_to_undo", false, "undo with nothing left" );
+	}
+
+	// --- Revoke: an undo accepted for dispatch when the user revokes does not land; Revoke re-applies nothing.
+	{
+		Check( call( sid, "redo", "{}" ).get( "ok" ).asBool() && call( sid, "redo", "{}" ).get( "ok" ).asBool(), "Q3 (premise) two steps redone" );
+		const std::uint64_t r0 = rev(); const unsigned d0 = depth(), rd0 = redos();
+		std::atomic<bool> armed( true ), entered( false );
+		AgentHarnessEndpoint* epp = &ep;
+		ep.ForTest_SetDispatchHook( [&armed, &entered, epp]() {
+			if( !armed.exchange( false ) ) return;
+			entered.store( true );
+			for( int i = 0; i < 1000 && !epp->ForTest_IsRevoking(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		} );
+		HttpResp raced;
+		std::thread client( [&]() { raced = Post( ep.Port(), ep.Token(), sid, Call( ++id, "undo", "{}" ) ); } );
+		for( int i = 0; i < 1000 && !entered.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		Check( entered.load(), "Q3 (premise) the undo was accepted for dispatch" );
+		ep.SetAccess( HarnessAccess::Review );
+		client.join();
+		ep.ForTest_SetDispatchHook( std::function<void()>() );
+		Check( rev() == r0 && depth() == d0 && redos() == rd0 && raced.body.find( "revoked" ) != std::string::npos,
+		       "Q3 MONEY: an undo racing the revoke changes nothing (" + raced.body.substr( 0, 200 ) + ")" );
+		sid = connect();
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ), "Q3 (premise) a new session's undo lands" );
+		const std::uint64_t r1 = rev(); const unsigned d1 = depth(), rd1 = redos();
+		ep.SetAccess( HarnessAccess::Review );
+		Check( rev() == r1 && depth() == d1 && redos() == rd1, "Q3 MONEY: Revoke re-applies nothing: the undone step waits on the redo stack for the user" );
+		Check( C.Redo() && redos() < rd1 && UndoLabelOf( S.controller ) == u.get( "undone" ).asString(),
+		       "Q3 ... and the user's Shift-Cmd-Z brings it back" );
+		sid = connect();
+	}
+
+	// --- review P3: the output-path jail holds for a shared undo.  The user adds a simulation that caches outside
+	// the project root after this session armed, then removes it; the harness's undo would bring it back.
+	{
+		const std::string outside = "/tmp/q_outside_" + std::to_string( (long)getpid() ) + "/q_out";
+		const std::string chunk = "cloth_simulation\n{\n\tname q_out\n\tvertices_u 5\n\tvertices_v 5\n\tframes 3\n\tsubsteps 2\n"
+			"\torigin 0 1 0\n\tcache " + outside + "\n\tpin u0v0\n}\n";
+		const SceneEditController::AgentCommitResult ins = C.ApplyAgentInsertChunk( String( chunk.c_str() ), nullptr );
+		Check( ins.applied, "Q3 (premise) the user adds a simulation caching outside the project root: " + std::string( ins.message.c_str() ) );
+		const SceneEditController::AgentCommitResult rem = C.ApplyAgentRemoveChunk( String( "q_out" ), String(), nullptr );
+		Check( rem.applied && DocText( S.job ).find( "q_out" ) == std::string::npos, "Q3 (premise) ... and removes it" );
+		refused( "undo", "output_path", false, "MONEY: an undo that would bring back an output path outside the root" );
+		Check( UndoOnce( S.controller ) && DocText( S.job ).find( outside ) != std::string::npos,
+		       "Q3 the user's own Cmd-Z is not jailed: it brings the simulation back" );
+		const JsonValue r = call( sid, "redo", "{}" );
+		Check( ok( r ) && DocText( S.job ).find( "q_out" ) == std::string::npos, "Q3 the harness's redo (which removes it) is allowed: " + msg( r ) );
+	}
+
+	// --- GuiReview sees none of the four; GuiFull lists all four.
+	{
+		HttpResp tl = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		for( const char* v : { "\"app_state\"", "\"read_log\"", "\"undo\"", "\"redo\"" } )
+			Check( tl.body.find( v ) != std::string::npos, std::string( "Q GuiFull lists " ) + v );
+		ep.SetAccess( HarnessAccess::Review );
+		const std::string rs = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		HttpResp rl = Post( ep.Port(), ep.Token(), rs, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		for( const char* v : { "app_state", "read_log", "undo", "redo" } ) {
+			Check( rl.body.find( std::string( "\"" ) + v + "\"" ) == std::string::npos, std::string( "Q GuiReview does not list " ) + v );
+			const std::string body = Post( ep.Port(), ep.Token(), rs, Call( 900, v, "{}" ) ).body;
+			Check( HasMethodNotFound( body ), std::string( "Q GuiReview: " ) + v + " is -32601: " + body.substr( 0, 200 ) );
+		}
+	}
+	ep.Stop();
+	S.Close();
+
+	// --- review P3: a closing scene says so (not retriable), instead of "render owns the scene".
+	{
+		LiveScene T;
+		Check( T.Open( scenePath ), "Q (premise) another window opens" );
+		if( T.controller ) {
+			T.controller->PrepareForDestruction();
+			SceneEditController::HarnessAppStateRead st;
+			T.controller->ReadHarnessAppState( st, 50 );
+			Check( st.sceneClosing && !st.sceneRead && st.sceneReason == "the scene is closing", "Q1 app_state of a closing scene: " + st.sceneReason );
+			const SceneEditController::HarnessHistoryResult h = T.controller->HarnessUndoRedo( false,
+				SceneEditController::AgentEditAttribution( String( "harness:t#1" ), String( "undo" ) ), std::function<bool()>() );
+			Check( !h.ok && h.reason == "scene_closing" && !h.retriable, "Q3 undo of a closing scene: scene_closing, not retriable: " + h.reason );
+			T.Close();
+		}
+	}
+
+	// --- headless: the scene part only.
+	{
+		AgentMcpAdapter h( AgentSession::LoadFromFile( scenePath ), AgentAutonomy::Commit, McpSessionClass::Headless );
+		const auto hcall = [&]( const std::string& verb, const std::string& args ) {
+			JsonValue env, inner; std::string e;
+			JsonParse( h.HandleLine( Call( ++id, verb, args ) ), env, e );
+			if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+			return inner;
+		};
+		JsonValue a = hcall( "app_state", "{}" );
+		Check( ok( a ) && a.get( "surface" ).asString() == "headless" && a.get( "scene" ).get( "path" ).asString() == scenePath &&
+		       !a.get( "scene" ).get( "unsavedChanges" ).asBool( true ) && a.get( "scene" ).get( "headVersion" ).get( "uuid" ).asNumber() > 0 &&
+		       !a.get( "window" ).get( "available" ).asBool( true ) && !a.has( "history" ) && !a.has( "timeline" ),
+		       "Q1 headless app_state: the scene part, and no window: " + msg( a ) );
+		hcall( "insert_chunk", InsertArgs( "q_headless" ) );
+		a = hcall( "app_state", "{}" );
+		Check( a.get( "scene" ).get( "unsavedChanges" ).asBool() && a.get( "scene" ).get( "unsavedReasons" ).size() == 1 &&
+		       a.get( "scene" ).get( "unsavedReasons" ).at( 0 ).asString() == "edits",
+		       "Q1 headless: an edit makes it unsaved (the document against its file), reason edits" );
+		Check( ok( hcall( "read_log", "{}" ) ), "Q1 headless read_log answers" );
+		for( const char* v : { "undo", "redo" } ) {
+			const JsonValue r = hcall( v, "{}" );
+			Check( r.has( "rpcError" ) && r.get( "rpcError" ).get( "code" ).asNumber() == -32601, std::string( "Q3 headless: " ) + v + " is not routable" );
+		}
+	}
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -3896,6 +4445,10 @@ int main( int argc, char** argv )
 		TestP5Memory( WriteFile( p5dir + "/p5_memory.RISEscene", P5SceneText() ) );
 		TestP5Expensive( p5dir );
 	};
+	const auto qSection = []() {
+		const std::string qdir = MakeDir( "q_scenes" );
+		TestQ1Q3( WriteFile( qdir + "/q_scene.RISEscene", QSceneText() ) );
+	};
 	if( argc >= 2 && std::string( argv[1] ) == "--q2" ) {   // section 14 alone (a development aid)
 		TestQ2WindowScene( MakeDir( "q2_root" ) );
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
@@ -3903,6 +4456,14 @@ int main( int argc, char** argv )
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
 		std::printf( "\nAgentHarnessEndpointTest --q2: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
+	// `--q` (a development aid): section 15 alone.
+	if( argc >= 2 && std::string( argv[1] ) == "--q" ) {
+		qSection();
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		Check( g_wireDuplicates == 0 && g_wireBodies > 20, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
+		std::printf( "\nAgentHarnessEndpointTest --q: %d passed, %d failed\n", g_pass, g_fail );
 		return g_fail == 0 ? 0 : 1;
 	}
 	if( argc >= 2 && std::string( argv[1] ) == "--live" ) {
@@ -3949,6 +4510,7 @@ int main( int argc, char** argv )
 	TestQ2Proxy( MakeDir( "q2p_root" ) );
 	TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
 	liveSection();
+	qSection();
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
 		kill( other, SIGKILL );

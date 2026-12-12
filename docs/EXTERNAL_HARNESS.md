@@ -1,8 +1,9 @@
 # Connecting an external harness to RISE
 
-Status: doc 92 slices S1-S14 and doc 93 slices P1-P4 and P6 are on master (P5, live simulation under
-Full control, is separate). The wire numbers in section 7 were measured at the P6 build of doc 93
-(`tools/list` sizes by the gate in `AgentMcpAdapterTest`, the rest on `rise mcp --new`). A connected
+Status: doc 92 slices S1-S14 and doc 93 slices P1-P6 are on master; doc 94 slices Q1 (`app_state`,
+`read_log`) and Q3 (`undo`, `redo`) are built and pending review. The `tools/list` sizes in section 7
+are the gate in `AgentMcpAdapterTest` at Q1/Q3; the rest was measured on `rise mcp --new` at the P6
+build of doc 93. A connected
 harness that commits (Headless, or the GUI under Full control) can do everything the in-app chat agent
 can; the one list of exceptions is in `AgentMcpAdapterTest` [P6]. Everything
 harness-specific (Claude Code, Codex CLI, Gemini CLI flags, config keys, file paths) is marked
@@ -139,6 +140,8 @@ Posture per class (doc 92 section 3.2, as built):
 | `build_element`, `light_scene`, `populate_scene`, `environment_scene`, `frame_scene` (doc 93 P2) | yes at Commit and at Read (refused there) | hidden | yes |
 | `file_build_plan`, `finish_element`, `reopen_element`, `place_element` (doc 93 P4) | yes at Commit and at Read | hidden | yes |
 | `viewportCamera` / `renderCamera` / `sameView` in `render` and `read_viewport` (doc 93 P6) | none (no viewport) | yes | yes |
+| `app_state`, `read_log` (doc 94 Q1) | yes, every posture (the scene part; no window) | hidden | yes |
+| `undo`, `redo` of the window's shared history (doc 94 Q3) | hidden (`revert_to_revision`) | hidden | yes |
 | Wait clamp | 25 s | 5 s | 5 s |
 
 **The window's scene under Full control (doc 94 Q2).** `open_scene{path}` opens an existing
@@ -165,11 +168,11 @@ empty starter and opens it; `close_scene{}` is Clear Scene. All three:
   client's change without a reset;
 - wait (up to 60 s) until the window has loaded the file, then answer the new `headVersion`
   (`status:"opened"` / `"created"`), or `load_failed`; a longer load answers `status:"opening"`
-  (poll `read_document`). A Revoke or access change ends the wait at once;
+  (poll `app_state` until `scene.path` is the file). A Revoke or access change ends the wait at once;
 - appear in the Harness activity list. A Revoke during or after one never reopens the old scene.
 
 An empty window (after `close_scene`, or after your own Clear Scene) still takes `open_scene` and
-`new_scene` (and `read_skill`), rooted at the folder of the last scene you opened or saved as in
+`new_scene` (and `read_skill`, `read_log`, and `app_state`, which says what is shown and the root), rooted at the folder of the last scene you opened or saved as in
 this run of the app. Before you have opened a scene, and after a Revoke, there is no such folder and
 they are refused until you open one. `close_scene` in an empty window is refused.
 
@@ -276,14 +279,14 @@ Measured at the doc 93 P6 build, headless unless noted:
   with the newest) and returns an `instructions` string (edit loop, posture, limits, and the pointer to
   the working guide), at most 1,200 bytes (1,184 headless at Commit). Capabilities
   are `{tools, resources, prompts}`; waiting mode also sets `tools.listChanged`.
-- `tools/list` is compact and only lists what the class can call. With P5 and P6:
+- `tools/list` is compact and only lists what the class can call. With doc 94 Q1 and Q3:
 
   | Class | Tools | Bytes | Gate |
   |---|---|---|---|
-  | Headless, Commit (`rise mcp --scene`, `--new`) | 56 | 65,306 | 68,000 |
-  | Headless, Read (`--read-only`; `--agent-stdio` default) | 56 | 66,263 | 68,000 |
-  | Headless, Propose | 39 | 45,783 | 62,000 |
-  | GUI Full | 55 | 64,539 | 68,000 |
+  | Headless, Commit (`rise mcp --scene`, `--new`) | 58 | 66,484 | 68,000 |
+  | Headless, Read (`--read-only`; `--agent-stdio` default) | 58 | 67,441 | 68,000 |
+  | Headless, Propose | 41 | 46,961 | 62,000 |
+  | GUI Full | 59 | 66,627 | 68,000 |
   | GUI Review | 22 | 29,141 | 30,000 |
 
   At Read the edit verbs stay listed and are refused; Propose cannot stage headless, so it lists less.
@@ -430,6 +433,25 @@ passing it back draws the same picture (for an external session `camera` replace
 roll). `sameView` is true when kind, eye, viewing direction, up, fov and optics all agree. A headless
 session has no viewport and none of these fields.
 
+### What the user sees, and the shared history: `app_state`, `read_log`, `undo`, `redo` (doc 94)
+
+`app_state{}` is one read of the window: the scene (`path`, `unsavedChanges`, `headVersion`), the
+selection, the Edit menu's undo and redo labels, the timeline (range, playhead, playing, who owns
+playback: `none`, `user`, `you` or another `harness`), the viewport (mode, x-ray, tool, panes and their
+cameras, named views), the window's own render as its top bar shows it, recent files (inside the project
+root by relative path, elsewhere by name only) and the notices on screen. `unavailable` names what was not
+read and why (a render owns the scene; the window has not published yet). Headless it answers the scene
+part and `window:{available:false}`. `unsavedReasons` says what is unsaved: `edits` to the scene, or `editorText`
+(text typed in the scene editor and not applied), as the window's own close prompt asks. `read_log{since?, limit?}` returns the log drawer's lines (events,
+warnings, errors) oldest first, with a `next` cursor to tail it.
+
+Under Full control, `undo{}` and `redo{}` are the user's Cmd-Z and Shift-Cmd-Z on the SHARED history: a
+harness may take back the user's step as well as its own, every step keeps its label, each call is in the
+Harness activity list, and Shift-Cmd-Z brings back what a harness undid. They refuse, changing nothing,
+while the user drags or scrubs, anything plays, a render owns the scene, there is nothing to step, or the step
+would bring back an output location outside the project root; see
+`read_skill{name:"tool:undo"}`. Revoke re-applies nothing: a step a harness undid waits on the redo stack.
+
 ### Measuring a harness
 
 RISE can record an external harness's session from its own side and grade the result with the
@@ -486,8 +508,8 @@ modified. Scenarios that attach images or need `propose` autonomy cannot run thi
 
 `tools/harness_stress.py <path-to-rise>` (Python standard library only; about 5 seconds) starts `rise mcp
 --new` in a temporary project and drives it as a harness would, asserting on every result: the
-instructions and `tools/list` budgets, the guide first in the index, the strict-argument refusal, a
-`file_build_plan`, a `build_element` hand-off whose answer holds a forbidden light, a wrong prefix and an
+instructions and `tools/list` budgets, the guide first in the index, the strict-argument refusal,
+`app_state` and `read_log` headless (and no `undo` / `redo` there), a `file_build_plan`, a `build_element` hand-off whose answer holds a forbidden light, a wrong prefix and an
 unresolved material, `finish_element` and `place_element`, `frame_scene`, `light_scene` (two steps) and
 `populate_scene` by hand-off, a render, a small cloth that is saved and baked, a render job with an edit
 made while it runs, a stale base, a stale ticket, paths outside the root, and a revert. It checks that

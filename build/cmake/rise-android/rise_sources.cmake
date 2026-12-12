@@ -367,6 +367,7 @@ set(RISE_LIB_SOURCES
     "${RISE_LIB}/Agent/AgentChatCodecs.cpp"
     "${RISE_LIB}/Agent/AgentChatLoop.cpp"
     "${RISE_LIB}/Agent/AgentSimulation.cpp"
+    "${RISE_LIB}/Agent/AgentAppState.cpp"
     "${RISE_LIB}/Agent/AgentEvalRunner.cpp"
     "${RISE_LIB}/Agent/AgentDiscoveryRecord.cpp"
     "${RISE_LIB}/Agent/AgentHarnessEndpoint.cpp"

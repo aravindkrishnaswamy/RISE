@@ -1975,6 +1975,120 @@ namespace RISE
 		//! REQUIRES the render parked with `mMutex` held, as SnapshotPaneSetForParkedRead does.
 		void SnapshotViewportCameraForParkedRead( unsigned int pane, ViewportCameraSnapshot& out ) const;
 
+		// What a Full-control harness sees of the window, and its Cmd-Z (doc 94 Q1, Q3).
+		//
+		// TWO SOURCES.  What the library owns (the history, the head, the timeline, the panes, the playback
+		// clock, live runs, named views) is read by ReadHarnessAppState on the caller's thread, each part
+		// under the lock that guards it.  What only the window knows (its production render's progress,
+		// its recent files, the alert and panel messages it shows) and what only its main thread writes
+		// (the selection, the navigation tool) is PUSHED by the window's poll with PublishHostWindowState,
+		// on that thread, and kept under a leaf lock.  The endpoint never calls back into the window.
+
+		//! What the window pushes.  Paths as the window holds them (absolute): the reader decides what to
+		//! show.  Strings are cut by the reader, not here.
+		struct HostWindowState
+		{
+			std::string renderState;            //!< idle, loading, scene_loaded, rendering, cancelling, completed, cancelled, error
+			std::string renderError;            //!< the failure the top bar shows (renderState "error")
+			std::string renderTitle;            //!< the progress title
+			double      renderProgress = -1;    //!< 0..1; -1 = none shown
+			double      renderElapsedSeconds = 0;
+			double      renderEtaSeconds = -1;  //!< -1 = unknown
+			bool        renderPaused = false;
+			bool        renderRegion = false;   //!< a region render
+			std::vector<std::string> recentFiles;	//!< newest first
+			std::string historyNotice;          //!< the "Undo/Redo refused" alert on screen ("" = none)
+			bool        editorTextDirty = false;	//!< the scene editor holds text not applied to the scene (isEditorDirty)
+			std::string simulationsMessage;     //!< the Simulations panel's message line ("" = none)
+			struct SimulationIssue { std::string name, state, error, liveNotice; };
+			std::vector<SimulationIssue> simulationIssues;	//!< rows that show an error or a live notice
+		};
+		//! The window's poll, on its main thread.  Also records the selection and the navigation tool (main
+		//! thread state), and drops a selection a harness's undo or redo left pointing at nothing (the
+		//! selection is the main thread's to write; HarnessUndoRedo only asks for it).  Never waits for the
+		//! scene: a busy controller leaves that for the next poll.
+		void PublishHostWindowState( const HostWindowState& state );
+		//! The window's scene editor gained or lost unapplied text: pushed the moment it changes, on the main
+		//! thread, so app_state's unsaved flag never lags the poll.  Leaf lock only.
+		void SetHostEditorTextDirty( bool dirty );
+		//! THE unsaved work the window's own close prompt asks about (RenderViewModel.promptToSaveUnsavedWork):
+		//! "edits" (SceneEditor::HasUnsavedChanges) and "editorText" (the scene editor's unapplied text, as the
+		//! window last pushed it).  One definition for app_state's scene.unsavedReasons (doc 94 Q1) and the
+		//! refusal of open_scene / new_scene / close_scene (Q2).  `editorTextKnown` false: the window has not
+		//! reported its scene editor yet.  Leaf lock only.
+		std::vector<std::string> UnsavedReasons( bool* editorTextKnown = nullptr ) const;
+
+		//! One read of everything the library knows.  `sceneRead` false: the parts guarded by the scene lock
+		//! (head, history, timeline, panes, x-ray) are absent, and `sceneReason` says why -- a render owns
+		//! the scene, or a pass held the lock for `waitMs`.
+		struct HarnessAppStateRead
+		{
+			std::string scenePath;              //!< the load identity ("" = untitled)
+			std::vector<std::string> unsavedReasons;	//!< UnsavedReasons(): "edits", "editorText"
+			bool        unsavedChanges = false;	//!< the scene's own edits (SceneEditor::HasUnsavedChanges)
+			bool        editorTextKnown = false;	//!< the window has reported its scene editor's text
+			bool        editorTextDirty = false;	//!< ... and it holds text not applied to the scene
+			bool        sceneClosing = false;		//!< the controller is being torn down
+			bool        renderOwnsScene = false;	//!< a production or agent render has the scene now
+			bool        sceneRead = false;
+			std::string sceneReason;
+			RISE::Cst::CstHeadVersion head;
+			std::string undoLabel, redoLabel;   //!< the Edit menu's
+			unsigned int undoDepth = 0, redoDepth = 0;
+			bool        timelinePresent = false;
+			double      timelineStart = 0, timelineEnd = 0;
+			unsigned int timelineFrames = 0;
+			bool        xray = false;
+			PaneSetSnapshot panes;
+			std::string paneModes[kViewportPaneCount];	//!< registry names of panes[i].mode
+			std::vector<std::string> namedViews;
+			bool        playing = false, playingLive = false, playingLoop = false;
+			double      time = 0, playbackFps = 0;
+			std::string harnessOwner, harnessSimulation;	//!< the harness whose run is attached ("" = none)
+			std::vector<std::string> liveRuns;	//!< attached live runs (simulation or geometry names)
+			bool        liveRead = false;
+			bool        hostPublished = false;	//!< the window has pushed state for this scene
+			std::int64_t hostPublishedMs = 0;
+			HostWindowState host;
+			Category    selectionCategory = Category::None;
+			std::string selectionName;
+			Tool        tool = Tool::Select;
+		};
+		void ReadHarnessAppState( HarnessAppStateRead& out, unsigned int waitMs ) const;
+
+		//! A harness's Undo or Redo of the SHARED history: exactly the user's Cmd-Z / Shift-Cmd-Z (the
+		//! same stack, the same step, the same refusal of a batch whose inverse would not derive), with
+		//! the step's own label kept.  Refused, changing nothing, while it could not be the user's: a
+		//! render owns the scene, the user is dragging, scrubbing or has an edit open, anything plays, a
+		//! user's live call is working, a transaction is open, or `accessEnded` says the session was
+		//! revoked (asked under the scene lock, the last moment before the step).  A live run follows it
+		//! as it follows a harness's edit.  The selection is left for the window's next poll.
+		struct HarnessHistoryResult
+		{
+			bool        ok = false;
+			bool        retriable = false;
+			std::string reason;     //!< "" | nothing_to_undo | nothing_to_redo | render_owns_scene | scene_closing | user_gesture | playing | transaction_open | live_call | revoked | refused
+			std::string message;
+			bool        changed = false;	//!< the scene changed (also a step that was refused part of the way)
+			std::string stepLabel;  //!< the step undone or redone (its label before the call)
+			std::string undoLabel, redoLabel;	//!< after the call
+			unsigned int undoDepth = 0, redoDepth = 0;
+			RISE::Cst::CstHeadVersion head;
+		};
+		HarnessHistoryResult HarnessUndoRedo( bool redo, const AgentEditAttribution& who,
+			const std::function<bool()>& accessEnded );
+		//! The controller is being torn down: nothing will be admitted again (no lock).
+		bool SceneClosingNow() const
+		{
+			return mInDestructorTeardown.load( std::memory_order_acquire ) ||
+			       mDestructionState.load( std::memory_order_acquire ) != DestructionOpen;
+		}
+		//! A production or agent render has the scene now (no lock: a harness asks before it reads the head).
+		bool RenderOwnsSceneNow() const
+		{
+			return mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire );
+		}
+
 		//! Panes a layout makes visible: Single=1, TwoH=2, OnePlusTwo=3, Quad=4.
 		static unsigned int PaneCountForLayout( ViewportLayout layout );
 
@@ -2335,6 +2449,18 @@ namespace RISE
 		//! attribution.  `pushed` = a record was pushed (false: activity only).
 		void NoteAttributedAgentCommitLocked_( const std::string& summary, bool pushed );
 		//! Installs `a` as the calling thread's attribution for one ApplyAgent* call (doc 92 S9).
+		//! Doc 94 Q3 fix round: around a USER action (Duplicate, Delete, Add, a property or graph edit) that commits
+		//! through the agent primitives, so its history step carries the action's own label (see the .cpp).
+		struct UserActionLabelScope_
+		{
+			explicit UserActionLabelScope_( const std::string& label );
+			~UserActionLabelScope_();
+			const std::string* mPrev;
+			std::string        mLabel;
+		private:
+			UserActionLabelScope_( const UserActionLabelScope_& );
+			UserActionLabelScope_& operator=( const UserActionLabelScope_& );
+		};
 		struct AgentAttributionScope_
 		{
 			explicit AgentAttributionScope_( const AgentEditAttribution& a );
@@ -2691,8 +2817,14 @@ namespace RISE
 		EditorStateSnapshot CaptureEditorStateLocked_() const;
 		void RestoreEditorStateLocked_( const EditorStateSnapshot& s, bool restoreDirty );
 		bool SetSelectionInner_( Category cat, const String& entityName );
-		bool UndoInner_();
-		bool RedoInner_();
+		//! `step` (doc 94 Q3, HarnessUndoRedo): checked under mMutex before the step (HarnessHistoryGateLocked_),
+		//! filled after it; the selection is then left to the window's next poll (mSelectionRevalidatePending).
+		bool UndoInner_( HarnessHistoryResult* step = nullptr, const std::function<bool()>* accessEnded = nullptr );
+		bool RedoInner_( HarnessHistoryResult* step = nullptr, const std::function<bool()>* accessEnded = nullptr );
+		//! REQUIRES mMutex.  False (with `step` filled) when a harness's step must not happen now.
+		bool HarnessHistoryGateLocked_( bool redo, HarnessHistoryResult& step, const std::function<bool()>* accessEnded ) const;
+		//! REQUIRES mMutex.  The step's outcome, the head and the labels after it.
+		void HarnessHistoryReportLocked_( HarnessHistoryResult& step ) const;
 		//! Inner param edit with repeatable `occ`/`occAddressed` (caller bounds `occ`).
 		AgentCommitResult ApplyAgentParamEditInner_(
 			const String& entityName, const String& entityKind, const String& param,
@@ -2843,6 +2975,18 @@ namespace RISE
 		mutable std::mutex                   mRetiredMutex;			//!< leaf
 		std::vector<std::future<void> >      mRetired;				//!< detached runs whose solver still finishes a step
 		std::atomic<bool>                    mHarnessHasRun{ false };	//!< !mHarnessOwner.empty()
+		// Doc 94 Q1/Q3: what the window pushed (PublishHostWindowState), under a LEAF lock: never held with,
+		// or while waiting for, any other.
+		mutable std::mutex                   mHostStateMutex;
+		HostWindowState                      mHostState;
+		bool                                 mHostPublished = false;
+		bool                                 mHostEditorTextKnown = false;	//!< SetHostEditorTextDirty or a publish has said
+		std::int64_t                         mHostPublishedMs = 0;
+		Category                             mHostSelectionCategory = Category::None;
+		std::string                          mHostSelectionName;
+		Tool                                 mHostTool = Tool::Select;
+		//! A harness's undo or redo changed the scene: the window's next poll re-validates the selection.
+		std::atomic<bool>                    mSelectionRevalidatePending{ false };
 		std::atomic<std::uint64_t>           mHarnessStoreBytes{ kHarnessRunBytes };
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();

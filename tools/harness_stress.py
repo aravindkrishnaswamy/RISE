@@ -274,6 +274,17 @@ def run(srv, step, root):
         v, _, _ = srv.tool("validate", {})
         check(v is not None and "_error" not in v, "validate with no arguments checks the open scene")
 
+    # ---------------------------------------------------------------- doc 94 Q1 (headless: the scene part)
+    with step("app_state, read_log"):
+        a, _, _ = srv.tool("app_state", {})
+        check(a and a.get("surface") == "headless" and a.get("window", {}).get("available") is False,
+              "app_state answers headless, with no window")
+        check(a and a.get("scene", {}).get("headVersion") == head_of(srv) and isinstance(a["scene"].get("unsavedChanges"), bool),
+              "app_state's scene carries the head and the unsaved flag")
+        lg, _, _ = srv.tool("read_log", {"limit": 5})
+        check(lg and isinstance(lg.get("lines"), list) and isinstance(lg.get("next"), (int, float)), "read_log returns lines and a cursor")
+        check("undo" not in names and "redo" not in names, "undo / redo are not offered headless")
+
     # ---------------------------------------------------------------- staged build with a hostile answer
     with step("file_build_plan"):
         base = head_of(srv)

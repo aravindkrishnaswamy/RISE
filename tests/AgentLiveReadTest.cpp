@@ -351,6 +351,12 @@ static const AuditCall kAudit[] = {
 	{ "render_job_wait",  "{\"jobId\":\"none\",\"timeoutMs\":1}", true, "" },
 	{ "render_job_cancel", "{\"jobId\":\"none\"}", true, "" },
 	{ "revert_to_revision", "{\"revision\":1}", true, "" },
+	// Doc 94 Q1/Q3: the window's state, its log, and the shared history.
+	{ "app_state",       "{}", true, "", "\"surface\":\"window\"" },
+	{ "read_log",        "{}", true, "" },
+	{ "read_log",        "{\"since\":0,\"limit\":5}", true, "" },
+	{ "undo",            "{}", true, "", "\"undone\"" },
+	{ "redo",            "{}", true, "", "\"redone\"" },
 	{ "save_scene",      "{}", true, "" },
 	{ "save_scene",      "{\"copyTo\":\"copy.RISEscene\"}", true, "" },
 	{ "save_scene",      "{}", true, "" },

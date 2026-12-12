@@ -2801,6 +2801,19 @@ namespace RISE
 			//! and an empty declared path means NO root and no scene directory: every new output value is
 			//! refused.  Call before arming (AgentHarnessEndpoint does, before building the adapter).
 			void SetDeclaredScenePath( const std::string& path ) { mHasDeclaredScenePath = true; mDeclaredScenePath = path; }
+			//! Doc 94 Q1: the scene path the host declared ("" = untitled), and whether one was declared (a
+			//! window's session; headless sessions report their load identity instead).
+			bool HasDeclaredScenePath() const { return mHasDeclaredScenePath; }
+			const std::string& DeclaredScenePath() const { return mDeclaredScenePath; }
+			//! Doc 94 Q3: has the host ended this session's commits (the revoke latch)?  Asked by a shared
+			//! undo or redo at the last moment before its step.
+			bool HostCommitsEnded() const { return HostEnded_(); }
+			//! Doc 94 Q3: record the head a shared undo or redo starts from, as every mutating verb does,
+			//! so revert_to_revision can come back to it.
+			void CaptureHeadForRevert() { CaptureHeadRevisionSnapshot_(); }
+			//! Doc 94 Q3 fix round: the commit-time output-path check (null when containment is not armed), for a
+			//! shared undo or redo to install around its step on the calling thread (ScopedCstCommitVeto).
+			const ICstCommitVeto* OutputPathCommitCheck() const { return mOutputPathArmed ? mOutputPathVeto.get() : nullptr; }
 			//! The project root this session was armed with ("" when unarmed
 			//! or unknown).  S10/S11 open their ProjectRootJail on it.
 			const std::string& ProjectRoot() const { return mOutputPathContext.root; }
@@ -2951,9 +2964,9 @@ namespace RISE
 			static std::string WhyNotOpenableScene( const JailRootPin& pin, const std::string& rel,
 			                                        std::string& outAbsPath, std::uint64_t* outDev = nullptr,
 			                                        std::uint64_t* outIno = nullptr );
-			//! Review P1-1: why this session has no project root, said by open_scene / new_scene ("" = the
-			//! untitled-scene wording).  Set by the host with SetDeclaredScenePath( "" ).
-			void SetNoRootReason( const std::string& why ) { mNoRootReason = why; }
+			//! Review P1-1: arm with NO project root although the scene has a path (its path stays what
+			//! app_state reports); `why` is what open_scene / new_scene say.  Call before arming.
+			void SetNoProjectRoot( const std::string& why ) { mNoRootReason = why; mDeclaredNoRoot = true; }
 
 			//! (CreateFromStarter, declared after AgentSessionMode, is the
 			//! file-creating primitive NewScene and `rise mcp --new` share.)
@@ -9978,7 +9991,8 @@ namespace RISE
 			std::string           mDeclaredScenePath;
 			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
 			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
-			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoRootReason
+			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoProjectRoot
+			bool                  mDeclaredNoRoot = false;
 			//! Doc 92 S10 (fix round P1): set once this session's first in-place
 			//! save CREATED its backup; the exact jail-relative name and inode it
 			//! created (never a pre-existing entry), re-verified before every

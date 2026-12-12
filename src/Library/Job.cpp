@@ -20425,7 +20425,11 @@ int Job::ApplyCstRemoveItemsAt( int atIndex, int count, char* outDiag, unsigned 
 		return 0;
 	}
 	const int nHead = RISE::Cst::DocItemCount( *pCstDocument );
-	if( atIndex < 0 || atIndex + count > nHead ) {
+	// 2026-12-11 (doc 94 Q3 fix round): the inverse of a single-chunk insert (count 3, expected bytes) no
+	// longer refuses when the recorded index went stale -- see the relocation below.  Every other caller
+	// keeps the positional contract.
+	const bool locatable = expectedChunkBytes && expectedChunkBytes[0] && count == 3;
+	if( !locatable && ( atIndex < 0 || atIndex + count > nHead ) ) {
 		S2CopyOut( outDiag, diagMax, "atIndex/count out of range for the current Document" );
 		GlobalLog()->PrintEx( eLog_Warning, "Job::ApplyCstRemoveItemsAt:: atIndex=%d count=%d out of range (document has %d items); remove rejected", atIndex, count, nHead );
 		return 0;
@@ -20462,15 +20466,57 @@ int Job::ApplyCstRemoveItemsAt( int atIndex, int count, char* outDiag, unsigned 
 		}
 		const std::string expectedBytes = expChunk ? RISE::Cst::SerializeNode( expChunk ) : std::string( expectedChunkBytes );
 
-		const RISE::Cst::NodeRef chunkAtPos =
-			RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, atIndex + 1 ) );
+		const bool inRange = atIndex >= 0 && atIndex + count <= nHead;
+		const RISE::Cst::NodeRef chunkAtPos = inRange
+			? RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, atIndex + 1 ) )
+			: RISE::Cst::NodeRef();
 		const std::string actualBytes = chunkAtPos ? RISE::Cst::SerializeNode( chunkAtPos ) : std::string();
 		if( actualBytes != expectedBytes ) {
-			S2CopyOut( outDiag, diagMax, "document changed since the edit was recorded; undo skipped" );
-			GlobalLog()->PrintEx( eLog_Warning,
-				"Job::ApplyCstRemoveItemsAt:: the chunk at atIndex+1=%d no longer matches the captured bytes "
-				"(document changed since the edit was recorded); remove rejected", atIndex + 1 );
-			return 0;
+			// 2026-12-11 (doc 94 Q3 fix round): the recorded index is stale.  A whole-document text replace
+			// (Duplicate Node, revert_to_revision, a scaffold swap, and their undo / redo) re-parses the
+			// document and merges the separators this insert added, so every later index moves.  Find the
+			// chunk the way the batch inverse does (SceneEditor's UndoInsert_): by its EXACT bytes, the
+			// byte-identical twin nearest the recorded index (twins are interchangeable), and remove it with
+			// exactly the "\n" its insert put on either side.  No chunk with those bytes -- it was edited or
+			// removed since -- still refuses, leaving the document as it is.
+			int best = -1, bestDist = 0;
+			for( int i = 0; i < nHead; ++i ) {
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( *pCstDocument, RISE::Cst::DocNodeIdAt( *pCstDocument, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Chunk || RISE::Cst::SerializeNode( it ) != expectedBytes ) continue;
+				const int dist = i > atIndex + 1 ? i - ( atIndex + 1 ) : ( atIndex + 1 ) - i;
+				if( best < 0 || dist < bestDist ) { best = i; bestDist = dist; }
+			}
+			if( best < 0 ) {
+				S2CopyOut( outDiag, diagMax, "the inserted chunk was edited or removed since it was inserted" );
+				GlobalLog()->PrintEx( eLog_Warning,
+					"Job::ApplyCstRemoveItemsAt:: no chunk holds the captured bytes any more (it was edited or removed "
+					"since the insert); remove rejected" );
+				return 0;
+			}
+			RISE::Cst::Document d1 = RISE::Cst::DocRemoveItem( *pCstDocument, best );
+			const auto triviaText = [&]( int i, std::string& text ) {
+				if( i < 0 || i >= RISE::Cst::DocItemCount( d1 ) ) return false;
+				const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, i ) );
+				if( !it || it->kind != RISE::Cst::NodeKind::Trivia ) return false;
+				text = RISE::Cst::SerializeNode( it );
+				return !text.empty();
+			};
+			const auto replaceTrivia = [&]( int i, const std::string& text ) {
+				d1 = RISE::Cst::DocRemoveItem( d1, i );
+				if( text.empty() ) return;
+				const RISE::Cst::Document t = RISE::Cst::ParseToCst( text );
+				const RISE::Cst::NodeRef item = RISE::Cst::DocResolveNodeId( t, RISE::Cst::DocNodeIdAt( t, 0 ) );
+				if( item ) d1 = RISE::Cst::DocInsertItem( d1, i, item );
+			};
+			std::string t;
+			if( triviaText( best, t ) && t[0] == '\n' ) replaceTrivia( best, t.substr( 1 ) );                       // trailing separator
+			if( triviaText( best - 1, t ) && t[t.size() - 1] == '\n' ) replaceTrivia( best - 1, t.substr( 0, t.size() - 1 ) );   // leading
+			char ctx[128];
+			std::snprintf( ctx, sizeof( ctx ), "remove_items_at %d count %d (relocated to %d)", atIndex, count, best );
+			std::string firstDiag;
+			const int code = RederiveCstDocumentFull_( std::move( d1 ), ctx, &firstDiag );
+			if( code == 0 ) S2CopyOut( outDiag, diagMax, firstDiag );
+			return code;
 		}
 	}
 

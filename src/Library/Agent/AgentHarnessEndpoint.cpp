@@ -7,6 +7,7 @@
 #include "pch.h"
 #include "AgentHarnessEndpoint.h"
 
+#include "AgentAppState.h"   // doc 94 Q1: the log ring read_log reads
 #include "AgentDiscoveryRecord.h"
 #include "AgentMcpAdapter.h"
 #include "AgentSession.h"
@@ -17,6 +18,7 @@
 #include "../Simulation/SimulationBakeManager.h"
 #include "../Simulation/SimulationProcess.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <system_error>
@@ -83,6 +85,8 @@ namespace RISE
 			, mAccess( HarnessAccess::Off )
 			, mStickyPort( 0 )
 		{
+			// Doc 94 Q1: from the app's start, keep the lines its log drawer shows, for read_log.
+			AgentLogRing::Install();
 		}
 
 		void AgentHarnessEndpoint::LatchRevocation_()
@@ -580,9 +584,22 @@ namespace RISE
 			} else if( !controller ) {
 				// Doc 94 Q2 follow-up: an empty window takes open_scene and new_scene; there is nothing to close.
 				if( st->kind == SceneRequestKind::Close ) a.message = verb + " refused: the RISE window has no scene open";
-			} else if( controller->HasUnsavedChanges() ) {
-				a.message = verb + " refused: the scene in the RISE window has unsaved changes, and RISE never discards them "
-				            "for a harness. Call save_scene first, or ask the user to save or discard them";
+			} else if( !controller->UnsavedReasons().empty() ) {
+				// The ONE definition app_state reports as scene.unsavedChanges / unsavedReasons: the scene's edits and
+				// the scene editor's unapplied text (SceneEditController::UnsavedReasons).
+				const std::vector<std::string> reasons = controller->UnsavedReasons();
+				const bool edits = std::find( reasons.begin(), reasons.end(), "edits" ) != reasons.end();
+				const bool text  = std::find( reasons.begin(), reasons.end(), "editorText" ) != reasons.end();
+				a.message = verb + " refused: the scene in the RISE window has unsaved changes (" +
+				            std::string( edits && text ? "edits, and unapplied text in the scene editor"
+				                                       : edits ? "edits" : "unapplied text in the scene editor" ) +
+				            "; app_state's scene.unsavedReasons), and RISE never discards them for a harness. " +
+				            ( edits && !text ? "Call save_scene first, or ask the user to save or discard them"
+				                             : "Ask the user to apply or discard the editor's text (save_scene does not save it)" );
+			} else if( [&]() { bool known = false; controller->UnsavedReasons( &known ); return !known; }() ) {
+				a.retriable = true;
+				a.message = verb + " refused for now: the RISE window has not reported its scene editor yet, so RISE cannot "
+				            "tell whether it holds unsaved text; retry";
 			} else {
 				const std::string why = controller->HarnessSceneSwapRefusal( st->label );
 				if( !why.empty() ) { a.retriable = true; a.message = verb + " refused for now: " + why + "; retry"; }
@@ -729,7 +746,7 @@ namespace RISE
 				inner.set( "message", JsonValue::MakeString( state == SceneLoadWait_::Cancelled
 					? std::string( verb ) + ": the window accepted it, but " + message + "; call read_document to see what is open"
 					: std::string( verb ) + ": the RISE window is still loading " + w->path + " after " +
-					  std::to_string( mSceneLoadWaitMs / 1000 ) + " s; poll app_state or read_document until it is open" ) );
+					  std::to_string( mSceneLoadWaitMs / 1000 ) + " s; poll app_state until its scene.path is this file (scene.open false and window.reason say if it failed)" ) );
 			}
 			JsonValue block = content.at( 0 );
 			block.set( "text", JsonValue::MakeString( JsonSerialize( inner ) ) );
@@ -856,8 +873,7 @@ namespace RISE
 					if( !ec && PathIsWithin( dir.string(), granted.path ) ) { session->SetDeclaredProjectRoot( granted ); rooted = true; }
 				}
 				if( session && !rooted && rooting == SceneRooting_::HarnessVerified ) {
-					session->SetDeclaredScenePath( std::string() );
-					session->SetNoRootReason( "a harness opened the scene the RISE window shows, and the project root it was "
+					session->SetNoProjectRoot( "a harness opened the scene the RISE window shows, and the project root it was "
 					                          "opened under is gone (access was revoked since), so there is no project root: ask "
 					                          "the user to open or save a scene" );
 				}
@@ -878,6 +894,46 @@ namespace RISE
 			// the last one pinned in this app run (the folder of the last scene the user opened or saved as, by
 			// identity, kept across a close; Revoke clears it).  None: the user must open a scene first.
 			if( !haveScene && full ) {
+				// app_state in such a window (doc 94 Q1 + Q2): what is shown (nothing, or a scene no harness session
+				// works on, and why), the root open_scene / new_scene would use, and whether they can.
+				adapter->SetScenelessAppState( [this]() {
+					SceneSnapshot sc;
+					JailRootPin root;
+					std::string taint;
+					{
+						std::lock_guard<std::mutex> lk( mSceneMutex );
+						sc = mScene;
+						root = mGrantedRoot;
+						taint = mSceneTaint;
+					}
+					JsonValue r = JsonValue::MakeObject();
+					r.set( "ok", JsonValue::MakeBool( true ) );
+					r.set( "surface", JsonValue::MakeString( "window" ) );
+					JsonValue scene = JsonValue::MakeObject();
+					const bool shown = sc.job != nullptr;
+					scene.set( "open", JsonValue::MakeBool( shown ) );
+					scene.set( "path", JsonValue::MakeString( shown ? sc.scenePath : std::string() ) );
+					scene.set( "untitled", JsonValue::MakeBool( shown && sc.scenePath.empty() ) );
+					JsonValue reasons = JsonValue::MakeArray();
+					if( shown && sc.controller )
+						for( const std::string& u : sc.controller->UnsavedReasons() ) reasons.push_back( JsonValue::MakeString( u ) );
+					scene.set( "unsavedChanges", JsonValue::MakeBool( reasons.size() > 0 ) );
+					scene.set( "unsavedReasons", reasons );
+					scene.set( "harnessSession", JsonValue::MakeBool( false ) );
+					r.set( "scene", scene );
+					r.set( "projectRoot", JsonValue::MakeString( root.IsSet() ? root.path : std::string() ) );
+					r.set( "canOpen", JsonValue::MakeBool( root.IsSet() ) );
+					JsonValue window = JsonValue::MakeObject();
+					window.set( "available", JsonValue::MakeBool( false ) );
+					window.set( "reason", JsonValue::MakeString( shown
+						? "no harness session works on the scene the RISE window shows: " + taint
+						: std::string( root.IsSet()
+							? "no scene is open in the RISE window: open_scene or new_scene under projectRoot, or ask the user"
+							: "no scene is open in the RISE window, and none has been opened since RISE started (or since "
+							  "access was revoked): ask the user to open one" ) ) );
+					r.set( "window", window );
+					return r;
+				} );
 				adapter->SetScenelessWindowHost( [this, windowHost]( int kind, const std::string& rel, const std::string& label ) {
 					JailRootPin root;
 					{

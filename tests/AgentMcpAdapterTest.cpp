@@ -179,13 +179,15 @@ static const std::set<std::string> kExpectReadOnly = {
 	"render_status", "render_wait", "sim_list", "sim_status", "sim_wait",
 	"render_job_status", "render_job_wait",   // doc 92 S11
 	"sim_cache", "sim_param_get", "read_image", "read_viewport", "query_object_at",
-	"scene_inventory", "compare_to_reference", "list_proposals" };
+	"scene_inventory", "compare_to_reference", "list_proposals",
+	"app_state", "read_log" };   // doc 94 Q1
 static const std::set<std::string> kExpectDestructive = {
 	"remove_chunk", "remove_chunks", "revert_to_revision", "save_scene",
 	"propose_patch", "propose_patches", "place_element", "replace_geometry_scaffold",
 	"collapse_to_instances", "vary_material", "fix_blend_scale", "add_wear",
 	"add_wetness", "make_fabric", "frame_scene", "sim_param_set", "sim_bake",
-	"resolve_proposal", "new_scene", "close_scene" };
+	"resolve_proposal", "new_scene", "close_scene",
+	"undo", "redo" };   // doc 94 Q3: they rewrite the shared history; Q2: close_scene ends what the window shows
 
 //----------------------------------------------------------------------
 // Doc 93 P3: images a harness supplies as files -- set_reference_image,
@@ -1890,10 +1892,11 @@ int main()
 			"compare_to_reference", "list_proposals", "resolve_proposal",
 			"save_scene", "new_scene",   // doc 92 S10: external classes only (InProcess hides them)
 			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
-			"set_reference_image",     // doc 93 P3: Headless/GuiFull only
-			"open_scene", "close_scene" };   // doc 94 Q2: GuiFull only
+			"set_reference_image",   // doc 93 P3: Headless/GuiFull only
+			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
+			"app_state", "read_log", "undo", "redo" };   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 63, "S3 literal tool roster has 63 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + Q2's open_scene/close_scene)" );
+		Check( kAllCount == 67, "S3 literal tool roster has 67 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's six)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1909,13 +1912,15 @@ int main()
 			// Doc 93 P1: +sim_bake in Headless (every posture) and GuiFull, +sim_cancel in GuiFull.
 			// Doc 93 P4: +4 staged-build verbs (and render's `target`) in Headless/Commit, GuiFull and
 			// Headless/Read; no Propose posture has them.  Their gate is 68,000 (decision 6).
-			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  56, 68000 },
+			// Doc 94 Q1/Q3: +app_state and read_log in every Headless posture and GuiFull; +undo and redo in
+			// GuiFull only (the shared history is the window's).  GuiReview unchanged.
 			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.  Doc 94 owner-goal
 			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
 			// gates stay 68,000.
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  58, 80000 },
-			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    56, 68000 },
-			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 39, 62000 },
+			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  62, 80000 },
+			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
+			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
 
 		for( const ClassCase& c : cases ) {
@@ -2238,7 +2243,8 @@ int main()
 			const std::regex quoted( "\"(\\w+)\"" );
 			const std::regex readKey( "params\\s*\\.\\s*(?:find|get|has)\\s*\\(\\s*\"(\\w+)\"|Parse\\w*\\(\\s*params\\s*,\\s*\"(\\w+)\"" );
 			std::size_t audited = 0, files = 0;
-			for( const char* file : { "src/Library/Agent/AgentRpc.cpp", "src/Library/Agent/AgentSimulation.cpp", "src/Library/Agent/AgentSceneLifecycle.cpp" } ) {
+			for( const char* file : { "src/Library/Agent/AgentRpc.cpp", "src/Library/Agent/AgentSimulation.cpp", "src/Library/Agent/AgentSceneLifecycle.cpp",
+			                          "src/Library/Agent/AgentAppState.cpp" } ) {   // doc 94 Q1/Q3
 				std::ifstream in( file );
 				if( !in ) { Check( false, std::string( "P6 source audit: cannot open " ) + file + " (run from the repository root)" ); continue; }
 				++files;
@@ -2275,7 +2281,7 @@ int main()
 				}
 				close();
 			}
-			Check( files == 3 && audited >= 40, "P6 source audit: it read the three handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
+			Check( files == 4 && audited >= 44, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
 			for( const Reasoned& r : kReadButNotListed ) {
 				bool stillRead = false;   // an exception whose key is no longer read anywhere is stale
 				for( const char* file : { "src/Library/Agent/AgentRpc.cpp" } ) {
