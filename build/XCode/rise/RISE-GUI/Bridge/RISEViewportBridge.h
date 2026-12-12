@@ -952,6 +952,18 @@ typedef NS_ENUM(NSInteger, RISEViewportPaneContentSource) {
 /// Human-readable label of the next undo/redo step ("Translate",
 /// "Agent Edit", ...) for the Edit-menu items.  Empty string when the
 /// corresponding stack is empty.
+/// Doc 94 Q1: push what only the window knows (its production render as the
+/// top bar shows it, recent files, the alert and panel messages on screen) for
+/// a Full-control harness's `app_state`.  Keys: renderState, renderError,
+/// renderTitle (NSString); renderProgress, renderElapsedSeconds,
+/// renderEtaSeconds (NSNumber double, -1 = none); renderPaused, renderRegion
+/// (NSNumber BOOL); recentFiles (NSArray<NSString>); historyNotice,
+/// simulationsMessage (NSString); simulationIssues (NSArray of dictionaries with
+/// name, state, error, liveNotice).  The controller also records the selection
+/// and the navigation tool.  MAIN THREAD; never waits for the scene.
+- (void)publishHarnessWindowState:(NSDictionary<NSString *, id> *)state
+    NS_SWIFT_NAME(publishHarnessWindowState(_:));
+
 - (NSString *)undoActionLabel;
 - (NSString *)redoActionLabel;
 

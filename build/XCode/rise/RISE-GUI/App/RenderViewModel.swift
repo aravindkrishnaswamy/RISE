@@ -1286,6 +1286,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
 
         loadScene(at: path)
     }
@@ -2351,6 +2352,64 @@ final class RenderViewModel: ObservableObject {
                 if !editorBehindLiveScene { editorBehindLiveScene = true }
             }
         }
+
+        // Doc 94 Q1: what only this window knows, pushed for a Full-control
+        // harness's `app_state` (the endpoint never calls back into the app).
+        publishHarnessWindowState(vb)
+    }
+
+    /// Doc 94 Q1: push the window's own state -- its production render as the
+    /// top bar shows it, recent files, the alert and panel messages on screen
+    /// -- to the controller, which keeps it for `app_state`.  The controller
+    /// also records the selection and the navigation tool here, on the main
+    /// thread that writes them.  Writes no @Published property.
+    private func publishHarnessWindowState(_ vb: RISEViewportBridge) {
+        var stateName = "idle"
+        var renderError = ""
+        switch renderState {
+        case .idle:        stateName = "idle"
+        case .loading:     stateName = "loading"
+        case .sceneLoaded: stateName = "scene_loaded"
+        case .rendering:   stateName = "rendering"
+        case .cancelling:  stateName = "cancelling"
+        case .completed:   stateName = "completed"
+        case .cancelled:   stateName = "cancelled"
+        case .error(let message):
+            stateName = "error"
+            renderError = message
+        }
+        let showsProgress = stateName == "rendering" || stateName == "cancelling"
+        let issues: [[String: String]] = simulations.rows.compactMap { row in
+            guard !row.errorMessage.isEmpty || !row.liveNotice.isEmpty else { return nil }
+            return ["name": row.name, "state": Self.simulationStateName(row.state),
+                    "error": row.errorMessage, "liveNotice": row.liveNotice]
+        }
+        vb.publishHarnessWindowState([
+            "renderState": stateName,
+            "renderError": renderError,
+            "renderTitle": progressTitle,
+            "renderProgress": showsProgress ? progress : -1.0,
+            "renderElapsedSeconds": elapsedTime,
+            "renderEtaSeconds": showsProgress ? (remainingTime ?? -1.0) : -1.0,
+            "renderPaused": isProductionRenderPaused,
+            "renderRegion": isRegionProductionRender,
+            "recentFiles": recentFiles,
+            "historyNotice": historyNotice ?? "",
+            "simulationsMessage": simulations.lastMessage,
+            "simulationIssues": issues,
+        ])
+    }
+
+    private static func simulationStateName(_ state: SimulationState) -> String {
+        switch state {
+        case .missing:   return "missing"
+        case .baking:    return "baking"
+        case .partial:   return "partial"
+        case .complete:  return "complete"
+        case .stale:     return "stale"
+        case .failed:    return "failed"
+        case .unchecked: return "unchecked"
+        }
     }
 
     // MARK: - UI redesign: refinement transport (TopBar / Render menu)
@@ -3094,6 +3153,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
 
         // Reload the scene from disk
         loadScene(at: path)
@@ -3291,6 +3351,7 @@ final class RenderViewModel: ObservableObject {
         remainingTime = nil
         imageBuffer.reset()
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
         hasAnimation = false
         editorText = ""
         editorOriginalText = ""
@@ -3301,6 +3362,9 @@ final class RenderViewModel: ObservableObject {
 
     func clearLog() {
         logMessages.removeAll()
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()   // doc 94 Q1
+        // Doc 94 Q1: `read_log` without a cursor shows what the drawer shows.
+        RISEHarnessEndpointBridge.noteLogDrawerCleared()
     }
 
     // MARK: - Helpers
