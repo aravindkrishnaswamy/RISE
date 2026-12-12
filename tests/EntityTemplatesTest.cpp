@@ -1113,6 +1113,39 @@ namespace
 	}
 
 	//------------------------------------------------------------------
+	// T2k (doc 94 Q3 leftovers): a light edit of a multi-value parameter
+	// written with irregular spacing (`position   0  -3  0`) undoes to the
+	// line's own bytes.  The value replay single-spaced it, and an earlier
+	// Duplicate's undo then refused (the copy no longer had its bytes).
+	//------------------------------------------------------------------
+	void TestLightEditIrregularSpacing()
+	{
+		std::printf( "T2k: a light edit of an irregularly spaced vector undoes byte for byte...\n" );
+		std::string scene( kAnchorScene );
+		const std::string from = "position 0 -3 0";
+		scene.replace( scene.find( from ), from.size(), "position   0  -3  0" );
+		const std::string tmp = TempPath( "entitytemplates_t2k.RISEscene" );
+		Job* pJob = LoadScene( scene.c_str(), tmp );
+		Check( pJob != nullptr, "T2k fixture loads" );
+		if( !pJob ) return;
+		SceneEditController ctrl( *pJob, nullptr );
+		const std::string original = DocText( pJob );
+		String copy;
+		Check( ctrl.DuplicateEntity( Category::Light, String( "lgt_two" ), &copy ).applied, "T2k the user duplicates lgt_two" );
+		const std::string afterDuplicate = DocText( pJob );
+		ctrl.ForTest_SetSelection( Category::Light, copy );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "position" ), String( "1 2 3" ) ), "T2k (premise) the copy moves" );
+		Check( ctrl.Undo() && DocText( pJob ) == afterDuplicate, "T2k MONEY: the move undoes to `position   0  -3  0`, byte for byte" );
+		Check( ctrl.Redo() && ctrl.Undo() && DocText( pJob ) == afterDuplicate, "T2k ... and again after a redo" );
+		Check( ctrl.Undo() && DocText( pJob ) == original, "T2k MONEY: and the Duplicate still undoes" );
+		ctrl.ForTest_SetSelection( Category::Light, String( "lgt_two" ) );
+		Check( ctrl.SetPropertyForCategory( Category::Light, String( "position" ), String( "4 5 6" ) ) &&
+		       ctrl.Undo() && DocText( pJob ) == original, "T2k the original light's move undoes byte for byte too" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
 	// T3: remove-referenced refusal + unreferenced-remove success.
 	//------------------------------------------------------------------
 	void TestRemoveReferencedRefusal()
@@ -2157,6 +2190,7 @@ static int RunTests()
 	TestLightEditUndoExact();
 	TestDeleteUndoAmbiguousNeighbour();
 	TestRedoFromTheChunkAfter();
+	TestLightEditIrregularSpacing();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

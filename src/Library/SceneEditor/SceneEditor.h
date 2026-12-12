@@ -506,6 +506,8 @@ namespace RISE
 
 		//! Mutation-keyed (`r >= 1`) CST routes for agent Undo/Redo; `outDiagnosed` flags code-3 re-derives.
 		bool RouteCstParamRemove_( const char* entityName, const char* entityKind, const char* role, int occ, bool* outDiagnosed = nullptr );
+		//! Doc 94 Q3 leftovers: a light edit's verbatim owner-text swap (see the .cpp).
+		int RouteLightOwnerRestore_( const SceneEdit& edit, bool forward );
 		bool RouteCstParamEditChecked_( const char* entityName, const char* entityKind, const char* role, const char* value, int occ, bool* outDiagnosed = nullptr );
 		//! Verbatim owner-chunk swap for SetAgentCstParam Undo/Redo: -1 = N/A, 0 = failed derive, 1 = landed.
 		int RouteCstParamOwnerRestore_( const SceneEdit& edit, bool forward, bool* outDiagnosed = nullptr );

@@ -2473,6 +2473,23 @@ int SceneEditor::RouteCstParamOwnerRestore_( const SceneEdit& edit, bool forward
 	return r >= 1 ? 1 : 0;
 }
 
+// Doc 94 Q3 leftovers: SetLightProperty's verbatim inverse -- RouteCstParamOwnerRestore_'s swap for a light chunk
+// (whose record carries the light's name and no cstEntityKind).  -1 = the swap does not apply (no texts, or the
+// chunk no longer holds the expected text); 0 = it would not derive; 1 = landed.
+int SceneEditor::RouteLightOwnerRestore_( const SceneEdit& edit, bool forward )
+{
+	if( edit.agentOwnerPreText.empty() || edit.agentOwnerPostText.empty() ) return -1;
+	IJobPriv* const jp = dynamic_cast<IJobPriv*>( mJob );
+	if( !jp ) return -1;
+	const int r = jp->ApplyCstParamEditOwnerRestore( edit.objectName.c_str(), "light", edit.propertyName.c_str(),
+		forward ? edit.agentOwnerPreText : edit.agentOwnerPostText,
+		forward ? edit.agentOwnerPostText : edit.agentOwnerPreText );
+	if( r < 0 ) return -1;
+	if( r >= 2 ) RebindToJob_();
+	if( r != 0 ) mCstLiveSceneChanged = true;
+	return r >= 1 ? 1 : 0;
+}
+
 namespace {
 // doc 88 S4b round 1 (P1 fix): whitespace-NORMALISE a param value the same way a Document WRITE does, not
 // just trim its ends.  Cst::WithParamValue (the sole writer behind ApplyCstParamEditChecked) re-tokenises
@@ -3919,6 +3936,11 @@ bool SceneEditor::CaptureForApply( SceneEdit& edit )
 				edit.lightCstPrevAbsent   = ( count == 0 );
 				edit.lightCstPrevText     = count == 1 ? RISE::Cst::ParamValueAtOccurrence( chunk, role, 0 ) : std::string();
 			}
+			// Doc 94 Q3 leftovers: and the light's whole chunk text, for the verbatim owner swap the harness patch
+			// path uses (RouteCstParamOwnerRestore_): the value above is token-joined, so `position   0  -3  0`
+			// came back single-spaced.  The text after the edit is taken in Apply once it has landed.
+			edit.agentOwnerPreText  = chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+			edit.agentOwnerPostText.clear();
 		}
 		// Light-colour CST composite (round 2): a `color` edit on a chunk that spells some OTHER colour
 		// space converts it to the linear convention as part of the SAME atomic edit -- so the history
@@ -4130,6 +4152,14 @@ bool SceneEditor::Apply( const SceneEdit& editIn )
 	// remove+re-add that put a different instance under the same name.
 	edit.capturedTargetSerial = ResolveTargetSerial( edit );
 	if( !ApplyForwardMutation( edit, /*isReplay*/false ) )  return false;   // the ONE creation call site
+	// Doc 94 Q3 leftovers: a light edit's chunk text as the edit left it (the other half of the owner swap).
+	if( edit.op == SceneEdit::SetLightProperty && !edit.agentOwnerPreText.empty() && mJob ) {
+		const RISE::Cst::Document* doc = mJob->GetCstDocument();
+		const RISE::Cst::NodeId id = doc ? RISE::Cst::DocFindByNameAnyRole( *doc, edit.objectName.c_str(), nullptr, "light", false ) : 0;
+		const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *doc, id ) : RISE::Cst::NodeRef();
+		edit.agentOwnerPostText = chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+		if( edit.agentOwnerPostText.empty() ) edit.agentOwnerPreText.clear();
+	}
 
 	// S5 fix (sibling of Undo()/Redo()'s P3-e): route property-shaped edits
 	// into the per-category dirty channel only AFTER the forward mutation has
@@ -4668,6 +4698,16 @@ bool SceneEditor::ApplyRevertMutation( const SceneEdit& edit )
 				mLastScope = Dirty_Camera;
 				return true;
 			}
+			// Doc 94 Q3 leftovers: the light's chunk text back byte for byte, when it still holds what the edit
+			// left (Job::ApplyCstParamEditOwnerRestore); else the routes below.
+			{
+				const int swapped = RouteLightOwnerRestore_( edit, /*forward*/ false );
+				if( swapped >= 0 ) {
+					if( swapped == 0 ) return false;
+					mLastScope = Dirty_Camera;
+					return true;
+				}
+			}
 			// Doc 94 Q3 follow-up: the chunk's own text when it was captured (exact), else the live value.
 			if( edit.lightCstPrevCaptured && edit.lightCstPrevAbsent ) {
 				if( !RouteCstParamRemove_( edit.objectName.c_str(), "light", edit.propertyName.c_str(), 0 ) ) return false;
@@ -5124,6 +5164,15 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 		// P5 Slice 3 expansion: CST-route the light edit (incl. shootphotons -- the re-derive applies it from
 		// the chunk param) so the Document stays complete; a later material D2 then can't revert this edit.
 		if( mJob && mJob->HasRetainedCstDocument() && IsCstRoutedOp( edit.op ) ) {
+			// Doc 94 Q3 leftovers: a Redo swaps the chunk's text back to what the edit left, byte for byte.
+			if( isReplay ) {
+				const int swapped = RouteLightOwnerRestore_( edit, /*forward*/ true );
+				if( swapped >= 0 ) {
+					if( swapped == 0 ) return false;
+					mLastScope = Dirty_Camera;
+					return true;
+				}
+			}
 			// Light-colour CST composite (round 2): a `color` edit on a chunk spelling a NON-linear colour
 			// space writes `colorspace Rec709RGB_Linear` AND the new digits as ONE atomic Document edit,
 			// else the re-derive decodes the panel's already-linear digits again.  All-or-nothing: a refusal
