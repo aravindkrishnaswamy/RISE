@@ -171,11 +171,41 @@ void SimulatedPointsGeometry::Install( State& next )
 	m_invSpan = m_closeTime > m_openTime ? 1.0 / ( m_closeTime - m_openTime ) : 0.0;
 	m_area = 0;
 	m_maxRadius = 0;
-	m_areaCDF.clear();m_areaCDF.reserve(m_radius.size());
-	for(std::size_t i=0;i<m_radius.size();++i) {
-		const Scalar r=m_radius[i];m_maxRadius=std::max(m_maxRadius,r);
-		if(!m_options.allowAreaLight || (i<m_temperature.size() && m_temperature[i]>=m_options.areaLightMinTemperatureK)) m_area+=FOUR_PI*r*r;
-		m_areaCDF.push_back(m_area);
+	m_areaCDF.clear();
+	m_areaCDF.reserve( m_radius.size() );
+	m_areaOrder.clear();
+	const auto eligible = [&]( std::size_t i ) {
+		return i < m_temperature.size() && m_temperature[i] >= m_options.areaLightMinTemperatureK;
+	};
+	bool collapsed = false;
+	for( std::size_t i = 0; i < m_radius.size(); ++i ) {
+		const Scalar r = m_radius[i];
+		m_maxRadius = std::max( m_maxRadius, r );
+		if( !m_options.allowAreaLight || eligible(i) ) {
+			const Scalar before = m_area;
+			m_area += FOUR_PI*r*r;
+			if( m_options.allowAreaLight && r > 0 && m_area == before ) collapsed = true;
+		}
+		m_areaCDF.push_back( m_area );
+	}
+	if( collapsed ) {
+		// A small hot sphere after a much larger one can have a
+		// zero-width CDF interval. Sum by increasing area only then.
+		// With at most 2^32 particles each increment is at least
+		// 1/2^32 of the running sum, well above binary64 roundoff.
+		for( std::size_t i = 0; i < m_radius.size(); ++i ) {
+			if( eligible(i) ) m_areaOrder.push_back( static_cast<std::uint32_t>(i) );
+		}
+		std::stable_sort( m_areaOrder.begin(), m_areaOrder.end(), [&]( auto a, auto b ) {
+			return m_radius[a] < m_radius[b];
+		} );
+		m_area = 0;
+		m_areaCDF.clear();
+		for( const auto i : m_areaOrder ) {
+			const Scalar r = m_radius[i];
+			m_area += FOUR_PI*r*r;
+			m_areaCDF.push_back( m_area );
+		}
 	}
 
 	m_elements.resize( m_radius.size() );
@@ -491,7 +521,9 @@ void SimulatedPointsGeometry::SampleAreaLightPoint(const Point3& prand,AreaLight
  if(!m_options.allowAreaLight || m_hidden || !(m_area>0) || m_areaCDF.empty())return;
  const Scalar draw=std::min(std::nextafter(m_area,Scalar(0)),std::max(Scalar(0),prand.z)*m_area);
  const auto found=std::upper_bound(m_areaCDF.begin(),m_areaCDF.end(),draw);
- const std::size_t i=std::size_t(found-m_areaCDF.begin());if(i>=m_radius.size())return;
+ if( found == m_areaCDF.end() ) return;
+ const auto slot = static_cast<std::size_t>(found-m_areaCDF.begin());
+ const std::size_t i = m_areaOrder.empty() ? slot : m_areaOrder[slot];
  sample.primitive=static_cast<std::uint32_t>(i);
  const Point3 p=GeometricUtilities::PointOnSphere(Point3(0,0,0),m_radius[i],Point2(prand.x,prand.y));
  const Point3 center=CentreAt(sample.primitive,m_blur?ShutterFraction():Scalar(0));

@@ -180,6 +180,7 @@ namespace RISE
 			std::vector<Scalar>	m_radius;
 			std::vector<float>	m_color, m_temperature;
 			std::vector<Scalar> m_areaCDF;
+			std::vector<std::uint32_t> m_areaOrder;  // Empty for the usual cache-order CDF.
 			bool				m_blur, m_hidden;
 			double				m_openTime, m_closeTime, m_nominal, m_invSpan;
 			std::int64_t		m_installedFrame;
