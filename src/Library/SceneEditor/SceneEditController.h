@@ -319,7 +319,7 @@ namespace RISE
 			std::uint64_t group = 0;
 			unsigned int  count = 1;          //!< how many calls this entry stands for
 			bool          playback = false;   //!< recorded as playback
-			std::string   subject;            //!< `summary` before a count was added
+			std::string   subject;            //!< what groups a playback run: `summary` before a count was added, unless the caller names it (doc 94 Q4)
 		};
 		static const std::size_t kAgentActivityCapacity = 256;
 
@@ -1224,6 +1224,12 @@ namespace RISE
 			bool		playing = false;	//!< the clock runs after this call
 			double		time = 0;			//!< scene time shown (or, while playing, where the clock was sent)
 			std::string	message;
+			//! Doc 94 Q4: why it was refused, for `timeline` ("" when ok): user_playing, user_live_run,
+			//! user_scrubbing, user_live_call, another_harness, render_owns_scene, busy, closing, no_animation,
+			//! live_run_plays_once, invalid, unsupported.
+			std::string	reason;
+			bool		changed = false;	//!< Q4: the call moved the playhead or started / stopped a clock
+			bool		pending = false;	//!< Q4 `stop`: a render holds the scene; the rest is done when it ends
 		};
 		//! Attach scene simulation `simulation` live and play it once.  `who`: the session label.
 		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps );
@@ -1282,6 +1288,47 @@ namespace RISE
 		PlayheadPoll PollPlayhead( double shown );
 		//! Whether there is one, without a lock (a window's poll).
 		bool HarnessDrivesPlayback() const { return mHarnessHasRun.load(); }
+
+		// Doc 94 Q4: the timeline transport for a harness, for ANY animation (keyframes, baked simulations,
+		// fire media), not only its own live run.  The P5 rules above hold, extended to the clock:
+		//   - Playback a harness starts is its session's.  The user's play, pause, scrub, Live, Reset or
+		//     Record (UserTakesPlayback_) takes it over, as it is; from then on the harness is refused while
+		//     it plays (user_playing, not retriable: ask them).  A harness never moves playback the user
+		//     started.
+		//   - THE PLAYHEAD LEASE.  The first seek, play or live start of a harness session remembers where
+		//     the user had the playhead.  `stop`, and the session's end (revoke, Full -> Review, Off, scene
+		//     switch, DELETE, expiry: EndHarnessSession), put it back there -- unless the user touched the
+		//     transport since (the lease is dropped: the playhead is where they put it) or something else
+		//     moved it since the harness last left it (the user's Cmd-Z of a time change, an edit that
+		//     shortened the timeline): then it stays.  Later sessions keep the first remembered time.
+		//   - No undo records, ever (SetSceneTimeWithoutHistory), and edits are not refused while it plays.
+		enum class HarnessTransport { Play, Pause, Stop, Seek };
+		//! `time` for Seek; `fps` (0 = the Play button's rule) and `loop` for Play.
+		HarnessPlaybackResult HarnessTimeline( const std::string& who, HarnessTransport action, double time,
+			double fps, bool loop );
+		//! What `timeline` returns after an action: the range, the clock, and whose it is.
+		struct HarnessTimelineStatus
+		{
+			bool        rangeRead = false;		//!< range and `animated` (false: a render owns the scene, or it is busy)
+			double      start = 0, end = 0;
+			unsigned int frames = 0;
+			bool        animated = false;		//!< keyframes, simulations or time-varying assets (the window's Play button)
+			double      time = 0;
+			bool        playing = false, loop = false;
+			double      fps = 0;
+			std::string harnessOwner;			//!< the session whose playback it is ("" = none, or the user's)
+			bool        userOwns = false;		//!< the user's clock plays, or the user has a live run attached
+			std::string yourLiveRun;			//!< the caller's live run, if any
+			bool        restores = false;		//!< the caller holds the lease: the playhead goes back to restoreTime
+			double      restoreTime = 0;
+			std::string unavailable;			//!< why the range was not read
+		};
+		void ReadHarnessTimeline( const std::string& who, HarnessTimelineStatus& out, unsigned int waitMs ) const;
+		//! Everything a session's end takes back: its live run (EndHarnessPlayback), its timeline playback and
+		//! its playhead lease.  False: something waits for a render; it is finished in the background.
+		bool EndHarnessSession( const std::string& who, unsigned int waitMs = 2000 );
+		//! The window's transport adopts a harness's timeline playback, as it does its live run.
+		bool HarnessPlaysTimeline() const { return mHarnessPlays.load(); }
 
 		//! Bake-manager scene key for current scene file (non-blocking; `attachNeeded` set on first key).
 		std::string SimulationBakeSceneKey( bool* attachNeeded = nullptr ) const;
@@ -1485,9 +1532,12 @@ namespace RISE
 		//! Atomic `{hasDocument, document, headVersion}` snapshot under blocking `mMutex`.
 		//! AGENT RPC THREAD ONLY (blocks during async renders; never call from UI frame callbacks
 		//! or render closures). Returns empty/{0,0} without touching mJob once teardown starts.
+		//! `outSceneTime` (doc 94 Q4, optional): the playhead under the same lock, clamped to the timeline
+		//! the snapshot describes (an edit may have shortened it since the playhead was last moved).
 		void ReadAgentSceneSnapshot( bool& outHasDocument,
 		                             std::string& outDocument,
-		                             RISE::Cst::CstHeadVersion& outVersion ) const;
+		                             RISE::Cst::CstHeadVersion& outVersion,
+		                             double* outSceneTime = nullptr ) const;
 
 		//! Head-version-only twin of ReadAgentSceneSnapshot (same lock/thread/teardown contract).
 		RISE::Cst::CstHeadVersion ReadAgentHeadVersion() const;
@@ -1686,6 +1736,7 @@ namespace RISE
 		{
 			String         name;
 			CameraSnapshot pose;
+			std::string    harnessOwner;   //!< doc 94 Q5: the harness session that captured it ("" = the user)
 		};
 
 		//! Capture current view as a new named view (false if no camera or `name` > 255 bytes).
@@ -2104,6 +2155,69 @@ namespace RISE
 			return mRenderOwnsScene.load( std::memory_order_acquire ) || mAgentRenderBlocksInteractive.load( std::memory_order_acquire );
 		}
 
+		//==============================================================
+		// Doc 94 Q5: a Full-control harness sets what the viewport shows (a pane's camera, named views,
+		// the home view, render mode, x-ray) and what is selected, through the same functions the
+		// user's own controls call.  HarnessApplyView runs on the WINDOW'S MAIN THREAD only
+		// (AgentHarnessEndpoint::RunViewRequest, from the window's request handler), the thread every
+		// user view action runs on, so no gesture can begin while it runs and the named-view list keeps
+		// its single writer.  Refused, changing nothing, while it could not be the user's: the scene is
+		// closing, a render owns the scene, the user is mid-gesture or has an edit open.
+		//
+		// THE VIEW LEASE.  What a harness changes of the view (each pane's camera and mode, x-ray, the
+		// home view, the active scene camera) is the user's, lent.  Before a harness's first change the
+		// controller keeps the user's view; when every harness session that changed it has ended
+		// (ReleaseHarnessViewLease: session end, Revoke, access change), the window's next poll puts the
+		// user's view back, PART BY PART (a pane's binding and pose, a pane's mode, x-ray, the home view,
+		// the active camera): a part that is no longer what the harnesses left was changed since by the
+		// user (or by an edit or undo that re-derived the scene), is theirs now and stays.  A part changed
+		// that way between two harness changes is the value given back for it.  Named views a harness
+		// captured stay (the user's own cannot be updated or deleted by a harness); a promoted camera is a
+		// document edit, undone by Cmd-Z, not by the lease.
+		//==============================================================
+		struct HarnessViewRequest
+		{
+			//! free_fly, scene_camera, named_restore, home, set_home, axis, mode, named_capture,
+			//! named_update, named_delete, named_promote, select
+			std::string  action;
+			int          pane = -1;             //!< -1: the primary pane
+			std::string  name;                  //!< the named view; scene_camera: a scene camera; select: the entity
+			std::string  camera;                //!< named_promote: the new camera's name ("" = the view's)
+			bool         hasLocation = false, hasLookAt = false, hasUp = false, hasFov = false;
+			double       location[3] = { 0, 0, 0 }, lookat[3] = { 0, 0, 0 }, up[3] = { 0, 1, 0 };
+			double       fovDegrees = 0;
+			int          axis = 0;              //!< 0=X 1=Y 2=Z
+			bool         negative = false;
+			std::string  mode;                  //!< mode: the render mode ("" = unchanged)
+			int          xray = -1;             //!< mode: -1 unchanged, 0 off, 1 on
+			Category     category = Category::None;   //!< select (None = clear)
+		};
+		struct HarnessViewResult
+		{
+			bool          ok = false;
+			bool          retriable = false;
+			//! "" | scene_closing | render_owns_scene | user_gesture | transaction_open | no_such_pane |
+			//! not_found | ambiguous | name_taken | user_view | no_home | refused
+			std::string   reason;
+			std::string   message;
+			unsigned int  pane = 0;             //!< the pane acted on
+			std::string   summary;              //!< what changed, as the activity row says it
+			std::string   camera;               //!< named_promote: the camera made
+			RISE::Cst::CstHeadVersion head;     //!< named_promote: the head after it
+		};
+		HarnessViewResult HarnessApplyView( const HarnessViewRequest& request, const AgentEditAttribution& who );
+		//! A harness session ended (any thread; leaf lock only).  When it was the last one holding the
+		//! view lease, the window's next poll (PublishHostWindowState) puts the user's view back.
+		void ReleaseHarnessViewLease( const std::string& who );
+		//! Bumped on every harness view change and lease restore: the window re-reads what it shows.
+		std::uint64_t HarnessViewSerial() const { return mHarnessViewSerial.load( std::memory_order_acquire ); }
+		//! Test seams: a lease is held; a restore waits for the next poll.
+		bool ForTest_HarnessViewLeaseHeld() const;
+		bool ForTest_HarnessViewRestorePending() const;
+		//! Test seam: a pane as the lease sees it, read under the scene lock (blocking; the UI getters try-lock):
+		//! its vantage kind (PaneVantageKind), whether a free-fly pose is held and that pose, and its mode's name.
+		bool ForTest_HarnessViewPane( unsigned int pane, int& kind, bool& posed, CameraSnapshot& pose, std::string& mode ) const;
+
 		//! Panes a layout makes visible: Single=1, TwoH=2, OnePlusTwo=3, Quad=4.
 		static unsigned int PaneCountForLayout( ViewportLayout layout );
 
@@ -2220,6 +2334,10 @@ namespace RISE
 
 		//! Test seam: a harness's run is set up and about to be attached.  No lock is held.
 		virtual void ForTest_OnHarnessRunBuilt() {}
+
+		//! Test seam (doc 94 Q4): a harness's `stop` passed its checks and is about to end what is its.  No
+		//! lock is held; a render may claim the scene here.
+		virtual void ForTest_OnHarnessStopAdmitted() {}
 
 		//! Test seam: a harness's run took the rebuilt scene's consumer and is about to be bound to it.  The
 		//! live-run locks are held; a render may start.
@@ -3024,6 +3142,25 @@ namespace RISE
 		mutable std::mutex                   mRetiredMutex;			//!< leaf
 		std::vector<std::future<void> >      mRetired;				//!< detached runs whose solver still finishes a step
 		std::atomic<bool>                    mHarnessHasRun{ false };	//!< !mHarnessOwner.empty()
+		// Doc 94 Q4 (mPlaybackControlMutex): a harness's timeline playback, and the playhead lease.
+		std::string                          mHarnessPlayOwner;		//!< the session whose clock plays the timeline ("" = none)
+		std::atomic<bool>                    mHarnessPlays{ false };	//!< !mHarnessPlayOwner.empty()
+		std::string                          mHarnessLeaseOwner;		//!< the session that last moved the user's playhead
+		double                               mHarnessLeaseTime = 0;		//!< where the user had it
+		double                               mHarnessLeftTime = 0;		//!< where that session left it (NaN: its clock has it)
+		void SetHarnessPlay_( const std::string& owner );				//!< mPlaybackControlMutex held
+		//! Caller holds mPlaybackControlMutex: `who` moved the playhead from `before` (the lease's first time).
+		void TakeLeaseLocked_( const std::string& who, double before );
+		//! Caller holds mPlaybackControlMutex: `who`'s timeline playback stops and its lease is given back.
+		//! False: a render owns the scene (or the session's live run is still attached): try again later.
+		bool EndHarnessTimelineLocked_( const std::string& who );
+		bool HasAnimationLocked_() const;								//!< mMutex held
+		//! A harness's timeline playback follows an edited range (PollPlayhead; mPlaybackControlMutex held).
+		void FollowHarnessRangeLocked_();
+		std::mutex                           mTimelineEndMutex;		//!< leaf; guards the next three
+		std::set<std::string>                mTimelineEndsPending;
+		bool                                 mTimelineEndRunning = false;
+		std::future<void>                    mTimelineEnding;
 		// Doc 94 Q1/Q3: what the window pushed (PublishHostWindowState), under a LEAF lock: never held with,
 		// or while waiting for, any other.
 		mutable std::mutex                   mHostStateMutex;
@@ -3036,6 +3173,41 @@ namespace RISE
 		Tool                                 mHostTool = Tool::Select;
 		//! A harness's undo or redo changed the scene: the window's next poll re-validates the selection.
 		std::atomic<bool>                    mSelectionRevalidatePending{ false };
+		// Doc 94 Q5: the view lease (HarnessApplyView).  The view state a lease restores: each pane's
+		// camera binding, pose and mode, x-ray, the home view and the active scene camera.
+		struct HarnessViewState_
+		{
+			struct Pane
+			{
+				int            kind = 0;          //!< PaneVantageKind
+				bool           posed = false;     //!< a free-fly pose is held (`pose`)
+				CameraSnapshot pose {};
+				std::string    ref;               //!< the named view or the named scene camera
+				int            mode = 0;          //!< ViewportRenderMode
+			} panes[kViewportPaneCount];       //!< all four, shown or hidden (a hidden pane keeps its view)
+			bool           xray = false;
+			bool           hasHome = false;
+			CameraSnapshot home {};
+			std::string    activeCamera;
+		};
+		void CaptureHarnessViewStateLocked_( HarnessViewState_& out ) const;	//!< mMutex held
+		bool CaptureHarnessViewState_( HarnessViewState_& out ) const;		//!< takes mMutex
+		static bool SameHarnessViewState_( const HarnessViewState_& a, const HarnessViewState_& b );
+		//! Every part of `now` that differs from `last` (a pane's binding or mode, x-ray, the home view, the active
+		//! camera) is copied into `dst`: someone other than the harness changed it since.
+		static void MergeChangedViewParts_( HarnessViewState_& dst, const HarnessViewState_& now, const HarnessViewState_& last );
+		bool RestoreHarnessViewState_( const HarnessViewState_& s );			//!< the main thread; the user's own setters
+		//! A pane the layout hides: its config written as its setters would (they refuse a hidden pane).
+		bool RestoreHiddenPane_( unsigned int pane, const HarnessViewState_::Pane& want, const HarnessViewState_::Pane& have );
+		void ProcessHarnessViewLease_();										//!< the window's poll
+		HarnessViewResult HarnessApplyViewInner_( const HarnessViewRequest& r, const AgentEditAttribution& who );
+		mutable std::mutex                   mHarnessViewMutex;		//!< leaf; guards the lease below
+		bool                                 mHarnessViewLeased = false;
+		std::vector<std::string>             mHarnessViewHolders;	//!< the sessions that changed the view
+		bool                                 mHarnessViewRestorePending = false;
+		HarnessViewState_                    mHarnessViewUser;		//!< the user's view, put back at the end
+		HarnessViewState_                    mHarnessViewLast;		//!< the view the harnesses left
+		std::atomic<std::uint64_t>           mHarnessViewSerial{ 0 };
 		std::atomic<std::uint64_t>           mHarnessStoreBytes{ kHarnessRunBytes };
 		void SetHarnessRun_( const std::string& owner, const std::string& simulation );	//!< mPlaybackControlMutex held
 		std::unique_lock<std::mutex> UserTakesPlayback_();

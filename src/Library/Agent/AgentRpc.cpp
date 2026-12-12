@@ -1490,10 +1490,21 @@ namespace RISE
 					n = std::sqrt( n );
 					if( n > 0 ) for( int i = 0; i < 3; ++i ) d[i] /= n;
 				};
-				double da[3], db[3];
+				// Doc 94 Q5: up as the camera's frame uses it -- its part across the viewing direction, normalized.  A
+				// stored up need not be perpendicular to the view (a named view, an override, an authored camera keep
+				// "0 1 0"), while a reported effective pose carries the frame's own; both build the same frame.
+				const auto frameUp = [&]( const AgentSession::AgentCameraFacts& c, const double d[3], double u[3] ) {
+					const double dot = c.up[0] * d[0] + c.up[1] * d[1] + c.up[2] * d[2];
+					double n = 0;
+					for( int i = 0; i < 3; ++i ) { u[i] = c.up[i] - dot * d[i]; n += u[i] * u[i]; }
+					n = std::sqrt( n );
+					if( n > 0 ) for( int i = 0; i < 3; ++i ) u[i] /= n;
+				};
+				double da[3], db[3], ua[3], ub[3];
 				dir( a, da ); dir( b, db );
+				frameUp( a, da, ua ); frameUp( b, db, ub );
 				for( int i = 0; i < 3; ++i )
-					if( !nearEq( a.location[i], b.location[i] ) || !nearEq( da[i], db[i] ) || !nearEq( a.up[i], b.up[i] ) ) return false;
+					if( !nearEq( a.location[i], b.location[i] ) || !nearEq( da[i], db[i] ) || !nearEq( ua[i], ub[i] ) ) return false;
 				if( a.hasFov && b.hasFov && !nearEq( a.fov, b.fov ) ) return false;
 				if( a.optics.size() != b.optics.size() ) return false;
 				for( std::size_t i = 0; i < a.optics.size(); ++i )
@@ -2107,6 +2118,13 @@ namespace RISE
 			}
 		}
 
+		JsonValue AgentRpcPaneCameraJson( const AgentSession& session, unsigned int pane )
+		{
+			AgentSession::ViewportCameraFacts facts;
+			session.ReadPaneCameraFacts( pane, facts );
+			return ViewportCameraJson( facts );
+		}
+
 		bool AgentRpcIsCleanChunkSuccess( const AgentChunkResult& cr )
 		{
 			return IsCleanChunkSuccess( cr );
@@ -2144,13 +2162,13 @@ namespace RISE
 		{
 			//! Doc 93 P5: after a harness's call that may have edited the document, a harness's live run is
 			//! checked against it.  sim_param_set and propose_patch did that at their commit; the other edits
-			//! (chunks, scaffolds, whole-scene passes) have no such step.
+			//! (chunks, scaffolds, whole-scene passes) have no such step.  Doc 94 Q4: `timeline` edits nothing.
 			struct HarnessRunCheck
 			{
 				SceneEditController* controller = nullptr;
 				HarnessRunCheck( AgentSession* s, const std::string& verb )
 				{
-					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) )
+					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) && verb != "timeline" )
 						controller = s->SimulationController();
 				}
 				~HarnessRunCheck()
@@ -7194,6 +7212,7 @@ namespace RISE
 						hv.uuid = j.snapshotUuid;
 						hv.revision = j.snapshotRevision;
 						o.set( "snapshotHeadVersion", HeadVersionJson( hv ) );
+						if( j.hasSceneTime ) o.set( "sceneTime", JsonValue::MakeNumber( j.sceneTime ) );   // doc 94 Q4
 						o.set( "requester", JsonValue::MakeString( j.requester ) );
 						o.set( "root", JsonValue::MakeString( j.projectRoot ) );
 						o.set( "output", JsonValue::MakeString( j.plannedOutput ) );
@@ -7339,7 +7358,15 @@ namespace RISE
 										"; render jobs only play simulations back -- bake it first (sim_bake) and wait for it" );
 							}
 						}
-						const AgentSession::AgentDocumentSnapshot snap = s->ReadDocumentSnapshot();
+						AgentSession::AgentDocumentSnapshot snap;
+						if( SceneEditController* controller = s->SimulationController() ) {
+							// Doc 94 Q4: a window's job renders at its playhead, as the window's own production
+							// render does -- read with the document, under the same lock, and clamped to the
+							// timeline that document describes.  Headless has none: the animation's start.
+							controller->ReadAgentSceneSnapshot( snap.hasDocument, snap.document, snap.headVersion, &req.sceneTime );
+							req.hasSceneTime = snap.hasDocument;
+						}
+						else snap = s->ReadDocumentSnapshot();
 						if( !snap.hasDocument ) return refuse( "the session retains no scene document" );
 						req.sceneText = snap.document;
 						req.snapshotUuid = snap.headVersion.uuid;

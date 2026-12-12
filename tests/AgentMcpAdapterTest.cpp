@@ -1849,6 +1849,59 @@ int main()
 		Check( copy.get( "k8" ).asString() == "eight" && big.get( "k8" ).asNumber() == 8.0, "P1-2 ... and the other way round" );
 	}
 
+	std::printf( "[Q5] doc 94: view and select are GuiFull's; strict per-action arguments\n" );
+	{
+		struct Row { McpSessionClass cls; AgentAutonomy aut; bool listed; const char* label; };
+		const Row rows[] = {
+			{ McpSessionClass::GuiFull,   AgentAutonomy::Commit,  true,  "GuiFull/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Commit,  false, "Headless/Commit" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Read,    false, "Headless/Read" },
+			{ McpSessionClass::Headless,  AgentAutonomy::Propose, false, "Headless/Propose" },
+			{ McpSessionClass::GuiReview, AgentAutonomy::Propose, false, "GuiReview/Propose" },
+			{ McpSessionClass::InProcess, AgentAutonomy::Commit,  false, "InProcess" } };
+		for( const Row& w : rows ) {
+			AgentMcpAdapter a( nullptr, w.aut, w.cls );
+			JsonValue env = ParseResponse( a.HandleLine( Req( 9070, "tools/list", JsonValue::MakeObject() ) ), 9070 );
+			const JsonValue& tools = env.get( "result" ).get( "tools" );
+			bool view = false, select = false;
+			for( std::size_t i = 0; i < tools.size(); ++i ) {
+				const std::string n = tools.at( i ).get( "name" ).asString();
+				if( n != "view" && n != "select" ) continue;
+				if( n == "view" ) view = true;
+				else select = true;
+				std::printf( "    %s %-8s %zu bytes\n", w.label, n.c_str(), JsonSerialize( tools.at( i ) ).size() );
+				Check( !tools.at( i ).get( "annotations" ).get( "readOnlyHint" ).asBool( true ) &&
+				       !tools.at( i ).get( "annotations" ).get( "destructiveHint" ).asBool( true ),
+				       std::string( "Q5 " ) + w.label + " " + n + " is neither read-only nor destructive (the user's own views are never removed)" );
+				if( n == "view" ) {
+					const JsonValue& p = tools.at( i ).get( "inputSchema" ).get( "properties" );
+					Check( p.has( "action" ) && p.get( "action" ).get( "enum" ).size() == 11 && p.has( "camera" ) && p.has( "pane" ) &&
+					       p.get( "camera" ).get( "properties" ).has( "fov" ) && p.get( "axis" ).get( "enum" ).size() == 6,
+					       "Q5 view's schema: action (11), pane, camera {location, lookat, up, fov}, axis (6)" );
+					Check( p.get( "camera" ).get( "description" ).asString().find( "render{camera}" ) != std::string::npos,
+					       "Q5 view.camera says it takes render{camera}'s form (not the render-only wildcard text)" );
+				}
+			}
+			Check( view == w.listed && select == w.listed, std::string( "Q5 " ) + w.label + ( w.listed ? " lists view and select" : " hides view and select" ) );
+		}
+		// Strict arguments at the adapter: an undeclared key is -32602 before the dispatcher runs.
+		AgentMcpAdapter g( nullptr, AgentAutonomy::Commit, McpSessionClass::GuiFull );
+		JsonValue args = JsonValue::MakeObject();
+		args.set( "action", JsonValue::MakeString( "home" ) );
+		args.set( "zoom", JsonValue::MakeNumber( 2 ) );
+		JsonValue r = ParseResponse( g.HandleLine( ReqToolCall( 9071, "view", args ) ), 9071 );
+		Check( r.has( "error" ) && r.get( "error" ).get( "code" ).asNumber() == -32602 &&
+		       r.get( "error" ).get( "message" ).asString().find( "zoom" ) != std::string::npos, "Q5 view{zoom} is -32602 (strict arguments)" );
+		JsonValue nested = JsonValue::MakeObject();
+		nested.set( "action", JsonValue::MakeString( "free_fly" ) );
+		JsonValue cam = JsonValue::MakeObject();
+		cam.set( "fovv", JsonValue::MakeNumber( 30 ) );
+		nested.set( "camera", cam );
+		JsonValue rn = ParseResponse( g.HandleLine( ReqToolCall( 9072, "view", nested ) ), 9072 );
+		Check( rn.has( "error" ) && rn.get( "error" ).get( "message" ).asString().find( "camera.fovv" ) != std::string::npos,
+		       "Q5 view{camera:{fovv}} names the nested path" );
+	}
+
 	std::printf( "[Q2] doc 94: the window's scene verbs are GuiFull's; new_scene has no discardUnsaved there\n" );
 	{
 		struct Row { McpSessionClass cls; AgentAutonomy aut; bool openClose; bool newScene; bool discard; const char* label; };
@@ -1962,9 +2015,11 @@ int main()
 			"render_job_start", "render_job_status", "render_job_wait", "render_job_cancel",     // doc 92 S11
 			"set_reference_image",   // doc 93 P3: Headless/GuiFull only
 			"open_scene", "close_scene",   // doc 94 Q2: GuiFull only
-			"app_state", "read_log", "undo", "redo" };   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
+			"app_state", "read_log", "undo", "redo",   // doc 94 Q1/Q3: Headless+GuiFull / GuiFull only
+			"view", "select",   // doc 94 Q5: GuiFull only
+			"timeline" };   // doc 94 Q4: GuiFull only
 		const std::size_t kAllCount = sizeof( kAllTools ) / sizeof( kAllTools[0] );
-		Check( kAllCount == 67, "S3 literal tool roster has 67 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's six)" );
+		Check( kAllCount == 70, "S3 literal tool roster has 70 names (54 + the two S10 lifecycle verbs + the four S11 render-job verbs + P3's set_reference_image + doc 94's nine)" );
 
 		struct ClassCase { const char* label; McpSessionClass cls; AgentAutonomy aut; std::size_t tools; std::size_t maxBytes; };
 		const ClassCase cases[] = {
@@ -1985,8 +2040,10 @@ int main()
 			// Doc 94 Q2: +new_scene (no discardUnsaved), open_scene and close_scene in GuiFull only.  Doc 94 owner-goal
 			// decision (surface rules): driving the app adds window-only verbs; GuiFull's gate is 80,000; the Headless
 			// gates stay 68,000.
+			// Doc 94 Q5: +view and select in GuiFull only (the window's main-thread view state).
 			{ "Headless/Commit",  McpSessionClass::Headless,  AgentAutonomy::Commit,  58, 68000 },
-			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  62, 80000 },
+			// Doc 94 Q4: +timeline in GuiFull only (the window's transport).
+			{ "GuiFull/Commit",   McpSessionClass::GuiFull,   AgentAutonomy::Commit,  65, 80000 },
 			{ "Headless/Read",    McpSessionClass::Headless,  AgentAutonomy::Read,    58, 68000 },
 			{ "Headless/Propose", McpSessionClass::Headless,  AgentAutonomy::Propose, 41, 62000 },
 			{ "GuiReview/Propose",McpSessionClass::GuiReview, AgentAutonomy::Propose, 22, 30000 } };
@@ -2349,7 +2406,7 @@ int main()
 				}
 				close();
 			}
-			Check( files == 4 && audited >= 44, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
+			Check( files == 4 && audited >= 45, "P6 source audit: it read the four handler files and audited its verb blocks (" + std::to_string( audited ) + ")" );
 			for( const Reasoned& r : kReadButNotListed ) {
 				bool stillRead = false;   // an exception whose key is no longer read anywhere is stale
 				for( const char* file : { "src/Library/Agent/AgentRpc.cpp" } ) {

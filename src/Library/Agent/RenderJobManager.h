@@ -149,6 +149,9 @@ namespace RISE
 			//! regions.  Not with `animation`.
 			bool          region = false;
 			unsigned int  regionX = 0, regionY = 0, regionW = 0, regionH = 0;
+			//! Doc 94 Q4: the scene time to render (a window's playhead); false = the animation's start.
+			bool          hasSceneTime = false;
+			double        sceneTime = 0;
 		};
 
 		//! A job as reported.
@@ -163,6 +166,8 @@ namespace RISE
 			unsigned int   width = 0, height = 0, samples = 0;   //!< effective (samples 0 = authored, unknown)
 			bool           samplesApplied = false;
 			std::uint64_t  snapshotUuid = 0, snapshotRevision = 0;
+			bool           hasSceneTime = false;  //!< doc 94 Q4: rendered at sceneTime (else the animation's start)
+			double         sceneTime = 0;
 			double         progress = 0;          //!< 0..1
 			double         etaSeconds = -1;       //!< -1 = unknown
 			double         elapsedSeconds = 0;

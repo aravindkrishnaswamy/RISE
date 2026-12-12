@@ -1,8 +1,9 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  AgentAppState.h - doc 94 Q1 and Q3: a harness sees what the user at
-//    the window sees, and steps the shared history as their Cmd-Z does.
-//    AgentRpc dispatches the four verbs here.
+//  AgentAppState.h - doc 94 Q1, Q3 and Q4: a harness sees what the user at
+//    the window sees, steps the shared history as their Cmd-Z does, and
+//    drives the timeline as their transport does.  AgentRpc dispatches the
+//    five verbs here.
 //
 //      app_state {}                read-safe.  The scene (path, unsaved changes,
 //                                  head), the selection, the Edit menu's undo and
@@ -17,9 +18,27 @@
 //                                  (owner ruling 3): any step, the user's or a
 //                                  harness's, keeps its label; each accepted call
 //                                  is an entry in the Harness activity list.
+//      view {action, ...}          doc 94 Q5, Owner, Commit, a window only: a
+//                                  pane's camera (free-fly pose, scene camera,
+//                                  home, axis), named views, render mode and
+//                                  x-ray, as the user's own controls; carried
+//                                  out on the window's main thread.
+//      select {category?, name?}   doc 94 Q5: what the inspector shows (a camera
+//                                  pick makes it the active camera, as the
+//                                  outliner's does); {} clears it.
+//      timeline {action, time?, fps?, loop?}
+//                                  Owner, Commit, a window only.  play, pause,
+//                                  seek, stop for any animation; the answer is
+//                                  the timeline after it.  Playback it starts is
+//                                  the session's until the user touches the
+//                                  transport; the user's is never touched.  No
+//                                  undo step.  `stop` and the session's end put
+//                                  the playhead back where the user had it
+//                                  (SceneEditController::HarnessTimeline).
 //
 //    Where each field comes from, and what is refused when, is in
-//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built").
+//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built",
+//    "Q4 as built").
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -32,6 +51,7 @@
 #define RISE_AGENT_AGENTAPPSTATE_
 
 #include "Json.h"
+#include "../SceneEditor/SceneEditController.h"   // doc 94 Q5: HarnessViewRequest / HarnessViewResult
 
 #include <cstddef>
 #include <cstdint>
@@ -93,7 +113,20 @@ namespace RISE
 			std::uint64_t      mClearedThrough = 0;
 		};
 
-		//! app_state, read_log, undo, redo.
+		//! Doc 94 Q5: one view or select call on its way to the window's main thread (AgentSession::
+		//! WindowViewHost; AgentHarnessEndpoint carries it out).  `result` is the answer: the window's, or why
+		//! the window never carried it out (refused before it was asked, abandoned, not taken in time).
+		struct WindowViewCall
+		{
+			SceneEditController::HarnessViewRequest request;
+			std::string                             label;     //!< the asking session
+			SceneEditController::HarnessViewResult  result;
+		};
+
+		//! Doc 94 Q5: the camera `pane` shows, as read_viewport's viewportCamera says it (AgentRpc.cpp).
+		JsonValue AgentRpcPaneCameraJson( const AgentSession& session, unsigned int pane );
+
+		//! app_state, read_log, undo, redo, timeline, view, select.
 		bool IsAgentAppStateVerb( const std::string& method );
 
 		//! Doc 94 Q2: read_log in a window with no scene open (the log ring is the process's).

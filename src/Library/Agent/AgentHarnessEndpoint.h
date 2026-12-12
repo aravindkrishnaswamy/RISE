@@ -105,7 +105,8 @@
 //      A live run belongs to the SESSION that started it and ends with it:
 //      every way a session closes (DELETE, eviction, expiry, revoke, access
 //      change, scene swap) reaches OnSessionClosed, which calls
-//      SceneEditController::EndHarnessPlayback( label ).  Playback the user
+//      SceneEditController::EndHarnessSession( label ) (its run, its timeline
+//      playback, and the playhead back where the user had it: doc 94 Q4).  Playback the user
 //      started, or took over, is not touched.
 //        * The verbs run on the serve thread, on the controller's own
 //          locks; nothing is sent to the main thread.  (The in-app agent
@@ -190,6 +191,7 @@ namespace RISE
 	namespace Agent
 	{
 		class AgentSession;
+		struct WindowViewCall;   // doc 94 Q5: AgentAppState.h
 
 		//! The user's persisted "Harness access" setting (doc 92 S8/S9).
 		enum class HarnessAccess
@@ -367,6 +369,40 @@ namespace RISE
 			//! SetAccess and any other scene change end the wait at once.
 			static constexpr int kSceneLoadWaitMs = 60000;
 			void ForTest_SetSceneLoadWaitMs( int ms ) { mSceneLoadWaitMs = ms; }
+			//==============================================================
+			// Doc 94 Q5: the window's VIEW, changed by a Full-control harness
+			// (view, select).  Main-thread state, so the change is carried out
+			// on the host thread, as Q2's scene requests are decided there.
+			//
+			// The ask.  A GuiFull session's call is posted to the host through
+			// the view-request hook (must NOT block: the GUI posts to its main
+			// queue), and the serve thread waits at most kViewRequestWaitMs for
+			// the host to take it (RunViewRequest).  It holds the server's session
+			// lock while it waits, and no other lock.  Every host-thread entry that
+			// takes that lock (Stop, SetAccess, AttachScene, DetachScene,
+			// SceneLoadFailed) holds the scene-request block, which abandons a
+			// request not yet taken and refuses new ones at once, so the host never
+			// waits behind one.  A request not taken in time is abandoned: nothing
+			// happens for it later.  One the host has started is waited for (its
+			// steps are the user's own view setters: a pass cancel at most), bounded
+			// by kViewRunWaitMs; past that the answer says the outcome is unknown.
+			//
+			// The change.  RunViewRequest calls SceneEditController::HarnessApplyView
+			// on the host thread, against the controller attached when the request
+			// was made (a scene change since abandons it).  The window then re-reads
+			// what it shows of the view.  The session's end releases its view lease
+			// (OnSessionClosed): the window's next poll puts the user's view back.
+			//==============================================================
+			typedef std::function<void( std::uint64_t requestId )> ViewRequestHook;
+			//! Called on the SERVE thread with the server's session lock held: must not block.
+			void SetViewRequestHook( ViewRequestHook hook );
+			//! Host thread.  Carry out request `requestId` now if it still waits (`hostRefusal` non-empty: the
+			//! window refuses, `hostRetriable`).  True when the view may have changed: the window re-reads it.
+			bool RunViewRequest( std::uint64_t requestId, const std::string& hostRefusal, bool hostRetriable );
+			static constexpr int kViewRequestWaitMs = 5000;
+			static constexpr int kViewRunWaitMs = 10000;
+			void ForTest_SetViewRequestWaitMs( int ms ) { mViewRequestWaitMs = ms; }
+
 			//! Test seam (review P3): hold the scene-request block a host-thread entry holds while it runs.
 			void ForTest_BlockSceneRequests( bool on ) { if( on ) BlockSceneRequests_( "a test holds the block" ); else UnblockSceneRequests_(); }
 
@@ -451,6 +487,16 @@ namespace RISE
 			//! refused at once (checked under mSceneRequestMutex), so none can start waiting behind it.
 			int                  mSceneRequestBlocks = 0;
 			std::string          mSceneRequestBlockWhy;
+			//! Doc 94 Q5: the one view request waiting or running (guarded by mSceneRequestMutex, signalled on
+			//! mSceneRequestCv; abandoned with the scene request by the same block).
+			struct ViewRequestState_;
+			std::shared_ptr<ViewRequestState_> mViewRequest;
+			ViewRequestHook      mViewRequestHook;     //!< guarded by mSceneRequestMutex
+			std::uint64_t        mNextViewRequestId = 0;
+			int                  mViewRequestWaitMs = kViewRequestWaitMs;
+			//! Serve thread: post, wait, answer (`call.result`).
+			void SubmitViewRequest_( WindowViewCall& call );
+			void AbandonViewRequest_( const std::string& why );   //!< takes mSceneRequestMutex
 			void BlockSceneRequests_( const std::string& why );
 			void UnblockSceneRequests_();
 			struct SceneRequestBlock_

@@ -170,4 +170,25 @@
     if (_endpoint) _endpoint->SceneLoadFailed();
 }
 
+- (void)setViewRequestHandler:(void (^ _Nullable)(uint64_t requestId))handler {
+    if (!_endpoint) return;
+    if (!handler) {
+        _endpoint->SetViewRequestHook(RISE::Agent::AgentHarnessEndpoint::ViewRequestHook());
+        return;
+    }
+    void (^copied)(uint64_t) = [handler copy];
+    // The hook runs on the endpoint's serve thread and must not block: post to the main queue.
+    _endpoint->SetViewRequestHook([copied](std::uint64_t requestId) {
+        dispatch_async(dispatch_get_main_queue(), ^{ copied(requestId); });
+    });
+}
+
+- (BOOL)runViewRequest:(uint64_t)requestId
+               refusal:(NSString *)refusal
+             retriable:(BOOL)retriable {
+    if (!_endpoint) return NO;
+    const char* why = refusal ? [refusal UTF8String] : "";
+    return _endpoint->RunViewRequest(requestId, why ? why : "", retriable ? true : false) ? YES : NO;
+}
+
 @end

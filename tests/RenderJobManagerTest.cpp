@@ -1171,6 +1171,30 @@ static void TestAnimationAndRegion()
 		const double lf = jf.meanLinear[0] + jf.meanLinear[1] + jf.meanLinear[2], lp = jp.meanLinear[0] + jp.meanLinear[1] + jp.meanLinear[2];
 		Check( jf.haveMean && jp.haveMean && lp > 0 && lp < 0.75 * lf,
 		       "MONEY: only the region is rendered (the rest of the frame is empty)", std::to_string( lp ) + " vs " + std::to_string( lf ) );
+		// Doc 94 Q4 x Q6: a region renders at the job's scene time (the box crosses the frame between 0 and 1 s).
+		{
+			RenderJobRequest at0 = part, at1 = part;
+			at0.regionX = at0.regionY = 0; at0.regionW = at0.regionH = 16;   // the top-left quarter: the box at t=0
+			at1 = at0;
+			at0.hasSceneTime = at1.hasSceneTime = true;
+			at0.sceneTime = 0;
+			at1.sceneTime = 1;
+			RenderJobInfo j0, j1;
+			std::string id0, id1;
+			Check( m.Start( at0, id0, error ) && m.Wait( id0, 60000, j0 ) && j0.state == RenderJobState::Finished &&
+			       m.Start( at1, id1, error ) && m.Wait( id1, 60000, j1 ) && j1.state == RenderJobState::Finished &&
+			       j0.hasSceneTime && j1.hasSceneTime && j1.sceneTime == 1, "region jobs at scene times 0 and 1 finish", error + j0.error + j1.error );
+			Check( j0.meanLinear[0] != j1.meanLinear[0] || j0.meanLinear[1] != j1.meanLinear[1],
+			       "MONEY: a region renders at its job's scene time (the box left the region by t=1)",
+			       std::to_string( j0.meanLinear[1] ) + " vs " + std::to_string( j1.meanLinear[1] ) );
+			RenderJobRequest anim = MakeRequest( proj, 32, 32, 1 );
+			anim.animation = true; anim.frameEnd = 0;
+			anim.hasSceneTime = true; anim.sceneTime = 1;
+			RenderJobInfo ja;
+			std::string ida;
+			Check( m.Start( anim, ida, error ) && m.Job( ida, ja ) && !ja.hasSceneTime, "an animation job takes no scene time (its frames have their own)", error );
+			m.Wait( ida, 60000, ja );
+		}
 		part.regionX = 30;
 		Check( !m.Start( part, idp, error ) && error.find( "not inside" ) != std::string::npos, "a region off the film is refused at the start", error );
 		const fs::path mlt = MakeProject( "mltregion", Replace( g_shapes, "pathtracing_pel_rasterizer", "mlt_rasterizer" ) );

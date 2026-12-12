@@ -85,6 +85,7 @@
 #include <cmath>
 #include <cctype>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <set>
@@ -158,10 +159,12 @@ class TestController : public SceneEditController
 public:
 	explicit TestController( IJobPriv& job ) : SceneEditController( job, 0 ) {}
 	std::function<void()> mOnHarnessRunBuilt;   //!< doc 93 P5: between a run's setup and its attach
+	std::function<void()> mOnHarnessStopAdmitted;   //!< doc 94 Q4: between a stop's checks and what it ends
 	std::function<void()> mOnConsumerAdopted;   //!< ... and between taking a rebuilt consumer and showing the run in it
 protected:
 	void ForTest_OnConsumerAdopted() override { if( mOnConsumerAdopted ) mOnConsumerAdopted(); }
 	void ForTest_OnHarnessRunBuilt() override { if( mOnHarnessRunBuilt ) mOnHarnessRunBuilt(); }
+	void ForTest_OnHarnessStopAdmitted() override { if( mOnHarnessStopAdmitted ) mOnHarnessStopAdmitted(); }
 	void DoOneRenderPass() override
 	{
 		for( int i = 0; i < 5; ++i ) {
@@ -3471,6 +3474,8 @@ struct Q2Host
 	std::atomic<int>      posted{ 0 }, accepted{ 0 }, done{ 0 };
 	std::vector<std::uint64_t> unanswered;   //!< ids left by `silent` (guarded by mu)
 	std::vector<SceneEditController::AgentActivityEntry> closedFeed;   //!< the feed of the last scene closed
+	std::atomic<bool>     closedPlaysHarness{ false };   //!< doc 94 Q4: the old scene, after the detach, before its close
+	std::atomic<double>   closedTime{ -1 };
 
 	explicit Q2Host( AgentHarnessEndpoint& e ) : ep( e )
 	{
@@ -3512,6 +3517,8 @@ struct Q2Host
 			// As RenderViewModel: detach first, then tear the old scene down.
 			ep.DetachScene();
 			if( scene ) {
+				closedPlaysHarness.store( scene->controller->HarnessPlaysTimeline() );
+				closedTime.store( static_cast<double>( scene->controller->Editor().LastSceneTime() ) );
 				if( info.kind == AgentHarnessEndpoint::SceneRequestKind::Close )
 					closedFeed = scene->controller->ListAgentActivity( 0 );
 				scene->Close();
@@ -3757,6 +3764,10 @@ static void TestQ2WindowScene( const std::string& root )
 		AgentDiscoveryRecord rec0; std::string why;
 		ReadDiscoveryRecordFile( ep.RecordPath(), rec0, why );
 		const std::size_t accepted0 = host.accepted.load();
+		// Doc 94 Q4: the asking session moved the old scene's playhead; the switch gives it back first.
+		Check( host.scene->controller->PlaybackSeek( 0.25 ), "Q2+Q4 (premise) the user's playhead on scene a at 0.25" );
+		const JsonValue sk = ToolJson( post( x, 57, "timeline", "{\"action\":\"seek\",\"time\":0.75}" ).body );
+		Check( sk.get( "ok" ).asBool( false ) && sk.get( "restoreTime" ).asNumber( -1 ) == 0.25, "Q2+Q4 (premise) the harness seeks scene a to 0.75: " + JsonSerialize( sk ).substr( 0, 200 ) );
 		HttpResp r = post( x, 52, "open_scene", "{\"path\":\"sub/b.RISEscene\"}" );
 		const JsonValue j = ToolJson( r.body );
 		Check( j.get( "ok" ).asBool( false ) && j.get( "status" ).asString() == "opened" &&
@@ -3764,6 +3775,12 @@ static void TestQ2WindowScene( const std::string& root )
 		       "Q2 open_scene is accepted: " + ToolText( r.body ).substr( 0, 240 ) );
 		Check( host.WaitDone( (int)accepted0 + 1 ) && host.scene && host.scene->path == canonRoot + "/sub/b.RISEscene",
 		       "Q2 the window opened sub/b" );
+		Check( host.closedTime.load() == 0.25 && !host.closedPlaysHarness.load(),
+		       "Q2+Q4 MONEY: the switch ended the kept session's hold on the old scene: its playhead was back at the user's 0.25 (" +
+		       std::to_string( host.closedTime.load() ) + ") before it closed" );
+		const JsonValue tb = ToolJson( post( x, 58, "timeline", "{\"action\":\"stop\"}" ).body );
+		Check( tb.get( "ok" ).asBool( false ) && !tb.get( "changed" ).asBool( true ) && !tb.has( "restoreTime" ),
+		       "Q2+Q4 on the new scene the session holds nothing of the old one's: " + JsonSerialize( tb ).substr( 0, 200 ) );
 		HttpResp rd = post( x, 53, "read_document", "{}" );
 		Check( rd.status == 200 && IsToolOk( rd.body ) && rd.body.find( "q2_marker_b" ) != std::string::npos,
 		       "Q2 MONEY: the SAME session id reads the new scene: " + rd.body.substr( 0, 160 ) );
@@ -3874,6 +3891,10 @@ static void TestQ2WindowScene( const std::string& root )
 			HttpResp un = post( x, 82, "undo", "{}" );
 			Check( IsToolError( un.body ) && un.body.find( "close_scene closed" ) != std::string::npos,
 			       "Q1+Q3 undo in the emptied window answers that the scene was closed" );
+			// Doc 94 Q4: listed, so routable; like undo it says there is no scene (no playhead to move).
+			HttpResp tq = post( x, 82, "timeline", "{\"action\":\"seek\",\"time\":1}" );
+			Check( !HasMethodNotFound( tq.body ) && IsToolError( tq.body ) && tq.body.find( "close_scene closed" ) != std::string::npos,
+			       "Q2+Q4 timeline in the emptied window is routable and answers that the scene was closed: " + tq.body.substr( 0, 200 ) );
 		}
 		HttpResp sk = post( x, 82, "read_skill", "{\"name\":\"tool:open_scene\"}" );
 		Check( IsToolOk( sk.body ) && sk.body.find( "# open_scene" ) != std::string::npos, "Q2 an empty window still serves read_skill" );
@@ -4765,6 +4786,1151 @@ static void TestQ1Q3( const std::string& scenePath )
 	}
 }
 
+//! Doc 94 Q4: a sphere that leaves the frame between 0 and 10 s, a light, and an interactive cloth whose
+//! simulated mesh makes the scene render through the prepared path (the one that posed everything at the
+//! animation's start).
+static std::string Q4SceneText( bool withCloth )
+{
+	std::string t = SceneText( "q4_marker" ) +
+		"\nomni_light\n{\n\tname q4_light\n\tpower 400\n\tcolor 1 1 1\n\tposition 0 0 3\n}\n"
+		"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
+		"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 3 0 0\n}\n";
+	if( withCloth )
+		t += "\ncloth_simulation\n{\n\tname flag\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes 1801\n"
+			"\torigin -0.5 1 0.5\n\tpace_ms 0\n\tpin u0v0\n\tpin u1v0\n}\n"
+			"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+			"\nstandard_object\n{\n\tname flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_diffuse\n}\n";
+	return t;
+}
+
+static void TestQ4( const std::string& scenePath, const std::string& jobScenePath )
+{
+	std::printf( "=== 16. Doc 94 Q4: timeline transport ===\n" );
+	using Clock = std::chrono::steady_clock;
+	const auto waitFor = [&]( const std::function<bool()>& done, int ms ) {
+		const Clock::time_point t0 = Clock::now();
+		while( !done() ) {
+			if( std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count() > ms ) return false;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		}
+		return true;
+	};
+	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q4 the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q4_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q4 Start(Full): " + err );
+	int id = 700;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		if( env.get( "result" ).get( "isError" ).asBool( false ) ) { JsonValue w = JsonValue::MakeObject(); w.set( "rpcError", inner ); return w; }
+		return inner;
+	};
+	const auto tl = [&]( const std::string& sid, const std::string& args ) { return call( sid, "timeline", args ); };
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 400 ); };
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto now = [&]() { return static_cast<double>( C.Editor().LastSceneTime() ); };
+	const auto playing = [&]() { Implementation::PlaybackStatus st; C.GetPlaybackStatus( st ); return st.playing; };
+	const auto depth = [&]() { return C.Editor().History().UndoDepth(); };
+	const auto redos = [&]() { return C.Editor().History().RedoDepth(); };
+	const auto near = []( double a, double b ) { return std::fabs( a - b ) < 1e-9; };
+	//! The window's poll (the test thread is the window): what its transport would show.
+	const auto poll = [&]( double shown ) {
+		SceneEditController::PlayheadPoll p;
+		for( int i = 0; i < 20 && !p.moved && !p.harnessPlays; ++i ) { p = C.PollPlayhead( shown ); std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); }
+		return p;
+	};
+	const auto timelineRows = [&]() {
+		std::vector<SceneEditController::AgentActivityEntry> rows;
+		for( const auto& e : C.ListAgentActivity( 0 ) ) if( e.verb == "timeline" ) rows.push_back( e );
+		return rows;
+	};
+
+	std::string sid = connect();
+
+	// --- the user's stacks: one undo step of the harness's, and a redo pending.  Nothing below may touch them.
+	Check( C.PlaybackSeek( 2.0 ) && near( now(), 2.0 ), "Q4 (premise) the user has the playhead at 2 s" );
+	Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "q4_redo" ) ) );
+	Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "q4_undo" ) ) );
+	Check( UndoOnce( S.controller ), "Q4 (premise) a redo is pending" );
+	const std::string undo0 = UndoLabelOf( S.controller ), redo0 = RedoLabelOf( S.controller );
+	const unsigned int depth0 = depth(), redos0 = redos();
+	const auto stacksUntouched = [&]( const std::string& what ) {
+		Check( depth() == depth0 && redos() == redos0 && UndoLabelOf( S.controller ) == undo0 && RedoLabelOf( S.controller ) == redo0,
+		       "Q4 MONEY: " + what + " leaves the undo and redo stacks alone (" + std::to_string( depth() ) + "/" + std::to_string( redos() ) + ")" );
+	};
+
+	// --- seek with nothing playing: the user's playhead moves, and the status comes back in the same answer.
+	{
+		const JsonValue s = tl( sid, "{\"action\":\"seek\",\"time\":6}" );
+		Check( ok( s ) && s.get( "changed" ).asBool() && s.get( "action" ).asString() == "seek" && near( s.get( "time" ).asNumber(), 6 ) &&
+		       !s.get( "playing" ).asBool( true ) && s.get( "owner" ).asString() == "none" && near( s.get( "restoreTime" ).asNumber( -1 ), 2 ) &&
+		       s.get( "start" ).asNumber( -1 ) == 0 && s.get( "end" ).asNumber() == 10 && s.get( "frames" ).asNumber() == 101 &&
+		       s.get( "animated" ).asBool() && near( now(), 6 ), "Q4 seek moves the playhead and answers the timeline: " + msg( s ) );
+		const SceneEditController::PlayheadPoll p = poll( 2.0 );
+		Check( p.moved && near( p.time, 6 ), "Q4 the window's transport shows it" );
+		const std::size_t rows0 = timelineRows().size();
+		JsonValue last;
+		for( int i = 0; i < 12; ++i ) last = tl( sid, "{\"action\":\"seek\",\"time\":" + std::to_string( 3 + 0.25 * i ) + "}" );
+		const auto rows = timelineRows();
+		Check( ok( last ) && rows.size() == rows0 && rows.back().count == 13 && rows.back().summary == "seek to 5.75 s (13 calls)" &&
+		       rows.back().label.compare( 0, 20, "harness:claude-code#" ) == 0 && rows.back().undoLabel.empty(),
+		       "Q4 MONEY: a run of seeks is ONE activity row: " + ( rows.empty() ? std::string() : rows.back().summary ) );
+		const JsonValue far = tl( sid, "{\"action\":\"seek\",\"time\":1e9}" );
+		Check( ok( far ) && near( far.get( "time" ).asNumber(), 10 ) && near( far.get( "restoreTime" ).asNumber( -1 ), 2 ),
+		       "Q4 clamped to the timeline; the restore time is still the user's: " + msg( far ) );
+		stacksUntouched( "seeks" );
+	}
+
+	// --- play / pause / play / stop.
+	{
+		JsonValue p = tl( sid, "{\"action\":\"seek\",\"time\":1}" );
+		p = tl( sid, "{\"action\":\"play\",\"fps\":20}" );
+		Check( ok( p ) && p.get( "playing" ).asBool() && p.get( "owner" ).asString() == "you" && p.get( "fps" ).asNumber() == 20 &&
+		       !p.get( "loop" ).asBool( true ) && playing(), "Q4 play: the clock runs, it is yours: " + msg( p ) );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( a.get( "timeline" ).get( "owner" ).asString() == "you" && a.get( "timeline" ).get( "playing" ).asBool(),
+		       "Q4 app_state says whose playback it is: " + msg( a.get( "timeline" ) ) );
+		const SceneEditController::PlayheadPoll w = poll( 1.0 );
+		Check( w.harnessPlays && C.HarnessPlaysTimeline() && !C.HarnessDrivesPlayback(),
+		       "Q4 the window's transport adopts it (as it does a harness's live run), without taking it over" );
+		Check( waitFor( [&]() { return now() > 1.5; }, 10000 ), "Q4 the playhead moves" );
+		const JsonValue pause = tl( sid, "{\"action\":\"pause\"}" );
+		const double at = now();
+		Check( ok( pause ) && pause.get( "changed" ).asBool() && !pause.get( "playing" ).asBool( true ) && !playing() &&
+		       pause.get( "owner" ).asString() == "none" && near( pause.get( "time" ).asNumber(), at ),
+		       "Q4 pause stops it where it is: " + msg( pause ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+		Check( near( now(), at ), "Q4 and it stays there" );
+		const JsonValue again = tl( sid, "{\"action\":\"pause\"}" );
+		Check( ok( again ) && !again.get( "changed" ).asBool( true ) && again.has( "note" ), "Q4 pausing nothing is a no-op: " + msg( again ) );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9.5}" ) ), "Q4 (premise) near the end" );
+		const JsonValue looped = tl( sid, "{\"action\":\"play\",\"fps\":50,\"loop\":true}" );
+		Check( ok( looped ) && looped.get( "loop" ).asBool() && playing(), "Q4 play, looping: " + msg( looped ) );
+		Check( waitFor( [&]() { return now() < at; }, 20000 ), "Q4 it wraps at the end" );
+		const JsonValue stop = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop ) && stop.get( "changed" ).asBool() && !playing() && near( now(), 2.0 ) && !stop.has( "restoreTime" ) &&
+		       near( stop.get( "time" ).asNumber(), 2.0 ), "Q4 MONEY: stop puts the playhead back where the user had it: " + msg( stop ) );
+		Check( poll( 7.0 ).moved && near( now(), 2.0 ), "Q4 and the window shows it" );
+		const JsonValue stop2 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop2 ) && !stop2.get( "changed" ).asBool( true ) && near( now(), 2.0 ), "Q4 a second stop changes nothing" );
+		stacksUntouched( "play, pause, play and stop" );
+		std::string verbs;
+		for( const auto& r : timelineRows() ) verbs += r.summary + ";";
+		Check( verbs.find( "pause at " ) != std::string::npos && verbs.find( ";play at 50 fps, looping (2 calls);stop, playhead at 2 s;" ) != std::string::npos,
+		       "Q4 the activity list names each action: " + verbs );
+	}
+
+	// --- refusals.  `refused` asserts nothing changed (time, playing, stacks).
+	const auto refused = [&]( const std::string& sidUsed, const std::string& args, const char* reason, bool retriable, const std::string& what ) {
+		const bool wasPlaying = playing();
+		const double t0 = now();
+		const JsonValue v = tl( sidUsed, args );
+		Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool( !retriable ) == retriable &&
+		       !v.get( "message" ).asString().empty() && v.has( "owner" ) && ( wasPlaying || near( now(), t0 ) ),
+		       "Q4 " + what + ": refused (" + reason + "): " + msg( v ) );
+		return v;
+	};
+	{
+		Check( C.PlaybackPlay( 30, /*loop=*/true ), "Q4 (premise) the user plays the timeline" );
+		for( const char* args : { "{\"action\":\"seek\",\"time\":4}", "{\"action\":\"pause\"}", "{\"action\":\"stop\"}", "{\"action\":\"play\"}" } ) {
+			const JsonValue v = refused( sid, args, "user_playing", false, std::string( "MONEY: the user's playback: " ) + args );
+			Check( v.get( "message" ).asString().find( "ask them" ) != std::string::npos && v.get( "owner" ).asString() == "user" && playing(),
+			       std::string( "Q4 ... it says to ask them, and the user's playback goes on: " ) + args );
+		}
+		C.PlaybackPause();
+		Check( C.OnTimeScrubBegin(), "Q4 (premise) the user grabs the playhead" );
+		refused( sid, "{\"action\":\"seek\",\"time\":4}", "user_scrubbing", true, "a seek while the user drags the playhead" );
+		refused( sid, "{\"action\":\"play\"}", "user_scrubbing", true, "a play while the user drags the playhead" );
+		C.OnTimeScrubEnd();
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		Check( waitFor( [&]() { return rendering.load(); }, 10000 ), "Q4 (premise) a render owns the scene" );
+		const JsonValue v = refused( sid, "{\"action\":\"play\"}", "render_owns_scene", true, "play while a render owns the scene" );
+		Check( v.has( "unavailable" ) && !v.has( "start" ), "Q4 ... and the range is said to be unread, not invented: " + msg( v ) );
+		refused( sid, "{\"action\":\"seek\",\"time\":4}", "render_owns_scene", true, "seek while a render owns the scene" );
+		release.store( true );
+		render.join();
+		// Another harness session's playback.
+		const std::string other = connect();
+		Check( ok( tl( other, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) another session plays" );
+		const JsonValue o = refused( sid, "{\"action\":\"seek\",\"time\":4}", "another_harness", true, "a seek while another harness session plays" );
+		Check( o.get( "owner" ).asString() == "harness" && o.get( "ownerName" ).asString() == "claude-code",
+		       "Q4 ... and owner says another harness's, by name: " + msg( o ) );
+		refused( sid, "{\"action\":\"pause\"}", "another_harness", true, "a pause of another session's playback" );
+		Check( ok( tl( other, "{\"action\":\"stop\"}" ) ) && !playing(), "Q4 (cleanup) it stops its own" );
+	}
+	// Arguments: -32602, nothing done.
+	{
+		const double t0 = now();
+		for( const char* args : { "{}", "{\"action\":\"rewind\"}", "{\"action\":\"seek\"}", "{\"action\":\"seek\",\"time\":\"4\"}",
+		                          "{\"action\":\"play\",\"time\":4}", "{\"action\":\"pause\",\"fps\":5}", "{\"action\":\"stop\",\"loop\":true}",
+		                          "{\"action\":\"play\",\"fps\":0}", "{\"action\":\"play\",\"fps\":2000}", "{\"action\":\"play\",\"loop\":1}",
+		                          "{\"action\":\"seek\",\"time\":4,\"speed\":2}" } ) {
+			const JsonValue v = tl( sid, args );
+			Check( v.get( "rpcError" ).get( "code" ).asNumber() == -32602 && near( now(), t0 ) && !playing(),
+			       std::string( "Q4 invalid arguments are -32602: " ) + args + " -> " + msg( v ) );
+		}
+	}
+
+	// --- the user takes over: their pause, their play, their scrub.  Nothing of the harness's is restored after.
+	{
+		const double from = now();
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) the harness plays" );
+		// Its clock has the playhead (nothing to compare a restore against): only the takeover keeps it the user's.
+		Check( waitFor( [&]() { return std::fabs( now() - from ) > 0.15; }, 10000 ), "Q4 (premise) the harness's playback moves the playhead" );
+		Check( C.PlaybackPause(), "Q4 the user presses the transport's button (pause: the window's stopPreviewPlay)" );
+		const double pausedAt = now();
+		const JsonValue st0 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st0 ) && !st0.get( "changed" ).asBool( true ) && near( now(), pausedAt ) && !near( now(), from ),
+		       "Q4 MONEY: once the user paused it, stop does not take their playhead back to where the harness started: " + msg( st0 ) );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( !playing() && a.get( "timeline" ).get( "owner" ).asString() == "none" && !C.HarnessPlaysTimeline(),
+		       "Q4 the playback is the user's (stopped): " + msg( a.get( "timeline" ) ) );
+		Check( C.PlaybackPlay( 30, true ), "Q4 the user plays again" );
+		refused( sid, "{\"action\":\"pause\"}", "user_playing", false, "MONEY: after the takeover the harness may not pause it" );
+		C.PlaybackPause();
+		const double userAt = now();
+		const JsonValue st = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st ) && !st.get( "changed" ).asBool( true ) && near( now(), userAt ) && !st.has( "restoreTime" ),
+		       "Q4 MONEY: after the takeover stop restores nothing: the playhead is where the user left it: " + msg( st ) );
+		// A seek, then the user's scrub: the lease is gone.
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) the harness seeks" );
+		Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 7.0 ) && C.OnTimeScrubEnd(), "Q4 the user drags to 7" );
+		const JsonValue st2 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st2 ) && near( now(), 7.0 ) && !st2.has( "restoreTime" ), "Q4 after the user's scrub, stop leaves their playhead: " + msg( st2 ) );
+	}
+
+	// --- session end restores: revoke (Off), Full -> Review, DELETE, and a render in the way.
+	{
+		Check( C.PlaybackSeek( 2.0 ) && near( now(), 2.0 ), "Q4 (premise) the user puts the playhead at 2 s" );
+		const unsigned int d0 = depth(), r0 = redos();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":6}" ) ) && near( now(), 6 ), "Q4 (premise) the harness seeks to 6" );
+		ep.Stop();
+		Check( near( now(), 2.0 ), "Q4 MONEY: revoke (Off) puts the playhead back where the user had it: " + std::to_string( now() ) );
+		Check( poll( 6.0 ).moved && depth() == d0 && redos() == r0, "Q4 the window shows it; no undo step, the redo kept" );
+
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ) && playing(), "Q4 (premise) a harness plays" );
+		ep.SetAccess( HarnessAccess::Review );
+		Check( !playing() && near( now(), 2.0 ) && !C.HarnessPlaysTimeline(),
+		       "Q4 MONEY: Full -> Review stops its playback and restores the playhead: " + std::to_string( now() ) );
+
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":8}" ) ), "Q4 (premise) a harness seeks to 8" );
+		const std::string del = RawRequest( ep.Port(), "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + ep.Token() +
+			"\r\nMcp-Session-Id: " + sid + "\r\nContent-Length: 0\r\n\r\n" );
+		Check( del.compare( 0, 12, "HTTP/1.1 200" ) == 0 || del.compare( 0, 12, "HTTP/1.1 204" ) == 0, "Q4 (premise) the client ends its session: " + del.substr( 0, 40 ) );
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: the session's end (DELETE) restores the playhead: " + std::to_string( now() ) );
+
+		// A render owns the scene when the session ends: restored when it is over.
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":5}" ) ), "Q4 (premise) a harness seeks to 5" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		Check( waitFor( [&]() { return rendering.load(); }, 10000 ), "Q4 (premise) a render owns the scene" );
+		const Clock::time_point t0 = Clock::now();
+		ep.Stop();
+		const double stopMs = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+		Check( stopMs < 3000 && near( now(), 5.0 ), "Q4 a revoke behind a render does not wait for it (" + std::to_string( stopMs ) + " ms)" );
+		release.store( true );
+		render.join();
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: ... and the playhead is restored when the render ends: " + std::to_string( now() ) );
+	}
+
+	// --- the P5 timeline-undo case with a harness in it: the user at 8, the end set to 5, Cmd-Z, Redo kept.
+	{
+		sid = connect();
+		Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 8.0 ) && C.OnTimeScrubEnd(), "Q4 (premise) the user drags to 8" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":3}" ) ), "Q4 (premise) a harness seeks to 3" );
+		const unsigned int d0 = depth();
+		const SceneEditController::AgentCommitResult r =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( r.applied && depth() == d0 + 1, "Q4 (premise) the user shortens the timeline to 5" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":4}" ) ), "Q4 the harness seeks again, inside it" );
+		ep.Stop();
+		double a0 = 0, a1 = 0; unsigned int an = 0;
+		const auto readRange = [&]() { for( int i = 0; i < 2000 && !C.GetAnimationOptions( a0, a1, an ); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) ); };
+		Check( near( now(), 5.0 ) && depth() == d0 + 1, "Q4 MONEY: the user's 8, clamped to the shortened timeline, and no undo step: " + std::to_string( now() ) );
+		Check( UndoOnce( S.controller ), "Q4 Cmd-Z" );
+		readRange();
+		Check( a1 == 10.0 && redos() == 1, "Q4 MONEY: it undoes the user's edit, and the redo is there" );
+		for( int i = 0; i < 5; ++i ) C.PollPlayhead( now() );
+		Check( redos() == 1 && C.Redo(), "Q4 MONEY: the window's polls keep it; Redo works" );
+		readRange();
+		Check( a1 == 5.0, "Q4 ... the timeline ends at 5 again" );
+		UndoOnce( S.controller );
+		readRange();
+		// Something other than the harness moved the playhead after its seek: it stays.
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ), "Q4 (premise) the user at 2" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) a harness seeks to 9" );
+		const SceneEditController::AgentCommitResult r2 =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "8" ), nullptr );
+		Check( r2.applied && poll( 9.0 ).moved && near( now(), 8.0 ), "Q4 (premise) the user's edit shortens the timeline; the window's poll clamps the playhead to 8" );
+		ep.Stop();
+		Check( near( now(), 8.0 ), "Q4 the playhead something else moved after the harness's seek is not restored: " + std::to_string( now() ) );
+		UndoOnce( S.controller );
+		readRange();
+		Check( a1 == 10.0, "Q4 (cleanup) the timeline is 0 .. 10 again" );
+	}
+
+	// --- review P1-2: a harness's play that ran to its end, then the user's Cmd-Z: the playhead stays the user's.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 1.0 ) && C.OnTimeScrubBegin() && C.OnTimeScrub( 8.0 ) && C.OnTimeScrubEnd() && near( now(), 8.0 ),
+		       "Q4 (premise) the user at 1, then drags to 8" );
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":100}" ) ), "Q4 (premise) the harness plays, no loop" );
+		Check( waitFor( [&]() { return !playing(); }, 20000 ) && near( now(), 10.0 ), "Q4 (premise) its clock stops by itself at the end" );
+		Check( UndoOnce( S.controller ) && near( now(), 1.0 ), "Q4 (premise) the user's Cmd-Z takes the drag back: the playhead at 1" );
+		ep.Stop();
+		Check( near( now(), 1.0 ), "Q4 MONEY: revoke after the harness's playback ran to its end leaves the user's Cmd-Z alone: " + std::to_string( now() ) );
+		// The same, with nothing of the user's in between: back where the user had it.
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":100}" ) ) && waitFor( [&]() { return !playing(); }, 20000 ) && near( now(), 10.0 ),
+		       "Q4 (premise) the harness plays to the end again" );
+		ep.Stop();
+		Check( near( now(), 1.0 ), "Q4 ... and with nothing in between the revoke restores the user's 1: " + std::to_string( now() ) );
+	}
+
+	// --- review P3: a harness's looping playback follows an edited range (the window's poll).
+	{
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":4}" ) ) && ok( tl( sid, "{\"action\":\"play\",\"fps\":20,\"loop\":true}" ) ),
+		       "Q4 (premise) the harness plays from 4, looping" );
+		const SceneEditController::AgentCommitResult r =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( r.applied && playing(), "Q4 (premise) the user shortens the timeline to 5 while it plays" );
+		Implementation::PlaybackStatus st;
+		for( int i = 0; i < 200; ++i ) {   // the window's poll never waits: a busy scene is tried at the next one
+			C.PollPlayhead( now() );
+			C.GetPlaybackStatus( st );
+			if( st.end == 5.0 ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 5 ) );
+		}
+		Check( st.playing && st.end == 5.0, "Q4 the window's poll gives the harness's clock the new range: end " + std::to_string( st.end ) );
+		double highest = 0;
+		const bool wrapped = waitFor( [&]() { highest = std::max( highest, now() ); return highest >= 4.5 && now() < 1.0; }, 8000 );
+		Check( wrapped && highest <= 5.0 + 1e-9, "Q4 MONEY: it wraps at the new end, never past it (highest " + std::to_string( highest ) + ")" );
+		Check( ok( tl( sid, "{\"action\":\"stop\"}" ) ), "Q4 (cleanup) stop" );
+		UndoOnce( S.controller );
+		ep.Stop();
+	}
+
+	// --- review P3: a render that claims the scene between stop's checks and what it ends: ok, pending, finished after.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ) && ok( tl( sid, "{\"action\":\"seek\",\"time\":6}" ) ) &&
+		       ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) the user at 2; the harness seeks to 6 and plays" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render;
+		S.controller->mOnHarnessStopAdmitted = [&]() {
+			render = std::thread( [&]() {
+				C.RunPreviewRenderParked( [&]() {
+					rendering.store( true );
+					for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+				} );
+			} );
+			waitFor( [&]() { return rendering.load(); }, 10000 );
+		};
+		const JsonValue st = tl( sid, "{\"action\":\"stop\"}" );
+		S.controller->mOnHarnessStopAdmitted = nullptr;
+		Check( rendering.load(), "Q4 (premise) the render claimed the scene inside the stop" );
+		Check( ok( st ) && st.get( "pending" ).asBool() && st.get( "changed" ).asBool() && !playing() && !C.HarnessPlaysTimeline() &&
+		       st.has( "note" ), "Q4 MONEY: stop answers ok with what is pending (the playback is stopped; the rest waits for the render): " + msg( st ) );
+		release.store( true );
+		if( render.joinable() ) render.join();
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: ... and finishes when the render ends: the user's 2 again: " + std::to_string( now() ) );
+		const JsonValue again = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( again ) && !again.get( "changed" ).asBool( true ) && !again.has( "restoreTime" ), "Q4 nothing of the harness's is left" );
+		ep.Stop();
+	}
+
+	// --- renders follow the playhead (the prepared path: the scene has a simulated mesh).
+	{
+		sid = connect();
+		const auto mean = [&]( const JsonValue& r ) { return r.get( "meanR" ).asNumber( -1 ) + r.get( "meanG" ).asNumber( -1 ) + r.get( "meanB" ).asNumber( -1 ); };
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":0}" ) ), "Q4 (premise) seek to 0" );
+		const JsonValue r0 = call( sid, "render", "{}" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":10}" ) ), "Q4 (premise) seek to 10: the sphere has left the frame" );
+		const JsonValue r10 = call( sid, "render", "{}" );
+		Check( mean( r0 ) > 0.01 && mean( r10 ) >= 0 && mean( r10 ) < 0.25 * mean( r0 ),
+		       "Q4 MONEY: render draws the moment the playhead shows (" + std::to_string( mean( r0 ) ) + " at 0, " +
+		       std::to_string( mean( r10 ) ) + " at 10): " + msg( r10 ) );
+		Check( near( now(), 10.0 ), "Q4 and leaves the playhead where it was" );
+		ep.Stop();
+	}
+
+	// --- with the harness's own live run: one clock.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ), "Q4 (premise) the user at 2" );
+		JsonValue st;
+		for( int i = 0; i < 500; ++i ) {
+			st = call( sid, "sim_live_start", "{\"simulation\":\"flag\"}" );
+			if( st.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+		Check( ok( st ) && C.LiveSimulationCount() == 1, "Q4 (premise) the harness runs `flag` live: " + msg( st ) );
+		const JsonValue pause = tl( sid, "{\"action\":\"pause\"}" );
+		Check( ok( pause ) && !playing() && C.LiveSimulationCount() == 1 && pause.get( "liveRun" ).asString() == "flag" &&
+		       pause.get( "owner" ).asString() == "you", "Q4 pause halts the run's clock; the run stays, yours: " + msg( pause ) );
+		const JsonValue looped = tl( sid, "{\"action\":\"play\",\"loop\":true}" );
+		Check( !ok( looped ) && looped.get( "reason" ).asString() == "live_run_plays_once" && !looped.get( "retriable" ).asBool( true ),
+		       "Q4 a live run plays once: loop refused: " + msg( looped ) );
+		const JsonValue resume = tl( sid, "{\"action\":\"play\"}" );
+		Check( ok( resume ) && playing() && resume.get( "owner" ).asString() == "you", "Q4 play resumes it: " + msg( resume ) );
+		const JsonValue seek = tl( sid, "{\"action\":\"seek\",\"time\":0.05}" );
+		Check( ok( seek ) && seek.get( "playing" ).asBool(), "Q4 seek moves its clock: " + msg( seek ) );
+		const JsonValue stop = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop ) && C.LiveSimulationCount() == 0 && !playing() && near( now(), 2.0 ) && C.HarnessPlaybackOwner().empty(),
+		       "Q4 MONEY: stop ends its live run too, and the playhead is the user's again: " + msg( stop ) );
+		ep.Stop();
+		// Review P3: a live run's end clamps the playhead into a shortened timeline; the lease goes on from there.
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ) && ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) the user at 2; the harness seeks to 9" );
+		for( int i = 0; i < 500; ++i ) {
+			st = call( sid, "sim_live_start", "{\"simulation\":\"flag\"}" );
+			if( st.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+		Check( ok( st ), "Q4 (premise) and starts `flag` live there: " + msg( st ) );
+		const SceneEditController::AgentCommitResult shorter =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( shorter.applied && C.LiveSimulationCount() == 1, "Q4 (premise) the user shortens the timeline to 5; the run goes on" );
+		const JsonValue liveStop = call( sid, "sim_live_stop", "{\"simulation\":\"flag\"}" );
+		Check( ok( liveStop ) && near( now(), 5.0 ), "Q4 (premise) the run's end puts the playhead back at 9, clamped to 5: " + std::to_string( now() ) );
+		ep.Stop();
+		Check( near( now(), 2.0 ), "Q4 MONEY: the clamp was the harness's own: the session's end still gives the user their 2: " + std::to_string( now() ) );
+		UndoOnce( S.controller );
+	}
+	S.Close();
+
+	// --- nothing to play; the library's answer.
+	{
+		LiveScene T;
+		Check( T.Open( jobScenePath + ".still.RISEscene" ), "Q4 (premise) a scene with no animation" );
+		if( T.controller ) {
+			const SceneEditController::HarnessPlaybackResult r =
+				T.controller->HarnessTimeline( "harness:t#1", SceneEditController::HarnessTransport::Play, 0, 0, false );
+			Check( !r.ok && r.reason == "no_animation" && !r.retriable && !T.controller->HarnessPlaysTimeline(),
+			       "Q4 play with nothing to play: no_animation, not retriable: " + r.reason + " " + r.message + ( r.ok ? " (ok)" : "" ) );
+			T.Close();
+		}
+	}
+
+	// --- render jobs render at the window's playhead (bin/rise --render-job).
+	{
+		LiveScene J;
+		Check( J.Open( jobScenePath ), "Q4 (premise) a scene for render jobs (no simulation: jobs play only baked ones)" );
+		if( !J.controller ) return;
+		AgentHarnessEndpoint jep;
+		jep.AttachScene( J.Snapshot() );
+		Check( jep.Start( HarnessAccess::Full, opt, err ), "Q4 Start(Full) for jobs: " + err );
+		const std::string jsid = Post( jep.Port(), jep.Token(), "", kInitClaude ).sessionId;
+		const auto jcall = [&]( const std::string& verb, const std::string& args ) {
+			const HttpResp h = Post( jep.Port(), jep.Token(), jsid, Call( ++id, verb, args ) );
+			JsonValue env, inner; std::string e;
+			JsonParse( h.body, env, e );
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+			return inner;
+		};
+		const auto jobAt = [&]( double t, RenderJobInfo& j ) {
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":" + std::to_string( t ) + "}" );
+			const JsonValue s = jcall( "render_job_start", "{\"width\":16,\"height\":16,\"samples\":4}" );
+			const std::string jid = s.get( "jobId" ).asString();
+			const bool done = !jid.empty() && RenderJobManager::Instance().Wait( jid, 60000, j ) && j.state == RenderJobState::Finished;
+			return std::make_pair( done, s );
+		};
+		RenderJobInfo j0, j10;
+		const auto a = jobAt( 0, j0 );
+		const auto b = jobAt( 10, j10 );
+		Check( a.first && b.first && j0.haveMean && j10.haveMean, "Q4 (premise) both jobs finish: " + msg( a.second ) + " " + msg( b.second ) );
+		Check( near( b.second.get( "job" ).get( "sceneTime" ).asNumber( -1 ), 10 ) && j10.hasSceneTime && near( j10.sceneTime, 10 ),
+		       "Q4 a window's job records the playhead it renders at: " + msg( b.second.get( "job" ) ) );
+		const double m0 = j0.meanLinear[0] + j0.meanLinear[1] + j0.meanLinear[2];
+		const double m10 = j10.meanLinear[0] + j10.meanLinear[1] + j10.meanLinear[2];
+		Check( m0 > 0.01 && m10 < 0.25 * m0, "Q4 MONEY: render_job_start renders the moment the playhead shows (" +
+		       std::to_string( m0 ) + " at 0, " + std::to_string( m10 ) + " at 10)" );
+		// The playhead outside the timeline the snapshot describes (the end shortened, no poll since): clamped.
+		{
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":8}" );
+			const SceneEditController::AgentCommitResult r =
+				J.controller->ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+			const JsonValue s = jcall( "render_job_start", "{\"width\":16,\"height\":16,\"samples\":1}" );
+			Check( r.applied && J.controller->Editor().LastSceneTime() == 8.0 && near( s.get( "job" ).get( "sceneTime" ).asNumber( -1 ), 5 ),
+			       "Q4 a job's playhead is clamped to the timeline of its snapshot: " + msg( s.get( "job" ) ) );
+			RenderJobInfo jc;
+			RenderJobManager::Instance().Wait( s.get( "jobId" ).asString(), 60000, jc );
+			UndoOnce( J.controller );
+		}
+		// A scene with keyframes only renders through Rasterize(): the scrub already posed it at the playhead.
+		{
+			const auto mean = [&]( const JsonValue& r ) { return r.get( "meanR" ).asNumber( -1 ) + r.get( "meanG" ).asNumber( -1 ) + r.get( "meanB" ).asNumber( -1 ); };
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":0}" );
+			const JsonValue r0 = jcall( "render", "{}" );
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":10}" );
+			const JsonValue r10 = jcall( "render", "{}" );
+			Check( mean( r0 ) > 0.01 && mean( r10 ) >= 0 && mean( r10 ) < 0.25 * mean( r0 ),
+			       "Q4 render of a keyframed-only scene follows the playhead too (" + std::to_string( mean( r0 ) ) + " at 0, " +
+			       std::to_string( mean( r10 ) ) + " at 10)" );
+		}
+		jep.Stop();
+		J.Close();
+	}
+}
+
+//////////////////////////////////////////////////////////////////////
+// 17. Doc 94 Q5: view and select, on the window's main thread
+//////////////////////////////////////////////////////////////////////
+
+static std::string Q5SceneText()
+{
+	// A second, named camera (the first is the active one: the document's first camera).
+	// An animation (the merge with Q4: the playhead lease beside the view lease).
+	return SceneText( "q5_marker" ) +
+		"\npinhole_camera\n{\n\tname cam_side\n\tlocation 3.5 0 0\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 50.0\n}\n"
+		"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
+		"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 0.2 0 0\n}\n";
+}
+
+//! The stand-in window: its own thread plays the GUI's main thread.  The hook (serve thread, must not block)
+//! queues the request id; the window runs it with RunViewRequest, as RenderViewModel does on the main queue.
+struct Q5Window
+{
+	AgentHarnessEndpoint&    ep;
+	std::mutex               m;
+	std::condition_variable  cv;
+	std::deque<std::uint64_t> queue;
+	bool                     stop = false;
+	bool                     paused = false;    //!< a busy window: requests wait in the queue
+	std::string              refusal;
+	std::atomic<int>         ran{ 0 };
+	std::atomic<int>         changed{ 0 };
+	std::atomic<int>         late{ 0 };         //!< runs that found the request gone (abandoned)
+	std::thread::id          windowThread;
+	std::thread              t;
+	explicit Q5Window( AgentHarnessEndpoint& e ) : ep( e ) {}
+	void Start()
+	{
+		ep.SetViewRequestHook( [this]( std::uint64_t id ) {
+			std::lock_guard<std::mutex> lk( m );
+			queue.push_back( id );
+			cv.notify_all();
+		} );
+		t = std::thread( [this]() {
+			windowThread = std::this_thread::get_id();
+			std::unique_lock<std::mutex> lk( m );
+			for( ;; ) {
+				cv.wait( lk, [this]() { return stop || ( !paused && !queue.empty() ); } );
+				if( stop ) return;
+				const std::uint64_t id = queue.front();
+				queue.pop_front();
+				const std::string why = refusal;
+				lk.unlock();
+				const bool did = ep.RunViewRequest( id, why, true );
+				++ran;
+				if( did ) ++changed;
+				lk.lock();
+			}
+		} );
+	}
+	void Pause( bool on ) { std::lock_guard<std::mutex> lk( m ); paused = on; cv.notify_all(); }
+	//! Let the queued (abandoned) requests run now; count the ones that did nothing.
+	void Drain()
+	{
+		for( ;; ) {
+			std::uint64_t id = 0;
+			{
+				std::lock_guard<std::mutex> lk( m );
+				if( queue.empty() ) return;
+				id = queue.front();
+				queue.pop_front();
+			}
+			if( !ep.RunViewRequest( id, std::string(), true ) ) ++late;
+		}
+	}
+	void Stop()
+	{
+		{
+			std::lock_guard<std::mutex> lk( m );
+			stop = true;
+			cv.notify_all();
+		}
+		if( t.joinable() ) t.join();
+		ep.SetViewRequestHook( AgentHarnessEndpoint::ViewRequestHook() );
+	}
+};
+
+static void TestQ5View( const std::string& scenePath )
+{
+	std::printf( "=== 17. Doc 94 Q5: view, select, the view lease ===\n" );
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q5 the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q5_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q5 Start(Full): " + err );
+	Q5Window W( ep );
+	W.Start();
+	int id = 700;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		if( env.get( "result" ).get( "isError" ).asBool( false ) ) { JsonValue w = JsonValue::MakeObject(); w.set( "rpcError", inner ); return w; }
+		return inner;
+	};
+	const auto drop = [&]( const std::string& sid ) {
+		RawRequest( ep.Port(), "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + ep.Token() +
+			"\r\nMcp-Session-Id: " + sid + "\r\nContent-Length: 0\r\n\r\n" );
+	};
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 400 ); };
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto invalid = []( const JsonValue& v ) {
+		const std::string t = JsonSerialize( v );
+		return v.has( "rpcError" ) && ( t.find( "-32602" ) != std::string::npos || t.find( "Invalid params" ) != std::string::npos );
+	};
+	const auto near3 = []( const JsonValue& a, double x, double y, double z ) {
+		return a.size() == 3 && std::fabs( a.at( 0 ).asNumber() - x ) < 1e-6 && std::fabs( a.at( 1 ).asNumber() - y ) < 1e-6 &&
+		       std::fabs( a.at( 2 ).asNumber() - z ) < 1e-6;
+	};
+	// Read under the scene lock (the window's getters try-lock and answer "no" while a pass holds it: under load
+	// that made a check read a held pose as absent).
+	const auto pose = [&]( unsigned int pane, CameraSnapshot& out ) {
+		int kind = 0; bool posed = false; std::string mode;
+		return C.ForTest_HarnessViewPane( pane, kind, posed, out, mode ) && posed;
+	};
+	const auto freeFly = [&]( unsigned int pane ) { CameraSnapshot s; return pose( pane, s ); };
+	const auto paneKind = [&]( unsigned int pane ) {
+		int kind = -1; bool posed = false; std::string mode; CameraSnapshot s;
+		C.ForTest_HarnessViewPane( pane, kind, posed, s, mode );
+		return kind;
+	};
+	const auto paneMode = [&]( unsigned int pane ) {
+		int kind = -1; bool posed = false; std::string mode; CameraSnapshot s;
+		C.ForTest_HarnessViewPane( pane, kind, posed, s, mode );
+		return mode;
+	};
+	const auto rev = [&]() { return S.job->GetCstHeadVersion().revision; };
+	SceneEditController::HostWindowState host;
+	const auto poll = [&]() { C.PublishHostWindowState( host ); };   // the window's half-second poll (its thread: here the test's)
+	poll();
+	const std::string sceneCam = S.job->GetActiveCameraName();
+	std::string otherCam;
+	for( unsigned int i = 0; i < C.CategoryEntityCount( SceneEditController::Category::Camera ); ++i ) {
+		const std::string n( C.CategoryEntityName( SceneEditController::Category::Camera, i ).c_str() );
+		if( n != sceneCam ) otherCam = n;
+	}
+	Check( !otherCam.empty() && !sceneCam.empty(), "Q5 (premise) two scene cameras: active '" + sceneCam + "', other '" + otherCam + "'" );
+	const bool sideActive = sceneCam == "cam_side";
+	const double seed[3] = { sideActive ? 3.5 : 0.0, 0.0, sideActive ? 0.0 : 3.5 };   // the active camera's location
+	std::string sid = connect();
+
+	// --- tools/list: GuiFull lists both.
+	{
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		Check( h.body.find( "\"name\":\"view\"" ) != std::string::npos && h.body.find( "\"name\":\"select\"" ) != std::string::npos,
+		       "Q5 GuiFull lists view and select" );
+	}
+
+	// --- refusals before any change: nothing changed, and no lease was taken by a refusal that is not the view's.
+	{
+		const JsonValue h = call( sid, "view", "{\"action\":\"home\"}" );
+		Check( !ok( h ) && h.get( "reason" ).asString() == "no_home" && !h.get( "retriable" ).asBool( true ),
+		       "Q5 home with no home view set: no_home, not retriable: " + msg( h ) );
+		const JsonValue p = call( sid, "view", "{\"action\":\"free_fly\",\"pane\":1}" );
+		Check( !ok( p ) && p.get( "reason" ).asString() == "no_such_pane" && !freeFly( 0 ),
+		       "Q5 a pane the layout does not show: no_such_pane: " + msg( p ) );
+		const JsonValue sc = call( sid, "view", "{\"action\":\"scene_camera\",\"pane\":0,\"name\":\"cam_side\"}" );
+		Check( !ok( sc ) && sc.get( "reason" ).asString() == "refused" && sc.get( "message" ).asString().find( "select" ) != std::string::npos,
+		       "Q5 pane 0 is not bound to a named scene camera (it shows the active one; select changes it): " + msg( sc ) );
+	}
+	// --- strict arguments.
+	{
+		Check( invalid( call( sid, "view", "{}" ) ), "Q5 view{} (no action) is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"fly\"}" ) ), "Q5 an unknown action is -32602" );
+		const JsonValue x = call( sid, "view", "{\"action\":\"home\",\"name\":\"x\"}" );
+		Check( invalid( x ) && JsonSerialize( x ).find( "does not belong" ) != std::string::npos,
+		       "Q5 MONEY: an argument that does not belong to the action is -32602 and says which it takes: " + msg( x ) );
+		Check( invalid( call( sid, "view", "{\"action\":\"axis\"}" ) ), "Q5 axis without axis is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"axis\",\"axis\":\"up\"}" ) ), "Q5 a bad axis is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"mode\",\"mode\":\"objectmap\"}" ) ), "Q5 a mode the viewport does not offer is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"mode\"}" ) ), "Q5 mode with neither mode nor xray is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"free_fly\",\"pane\":9}" ) ), "Q5 pane 9 is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"1 2\"}}" ) ), "Q5 a two-number location is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"fovv\":30}}" ) ), "Q5 an unknown key inside camera is -32602" );
+		Check( invalid( call( sid, "view", "{\"action\":\"named_capture\"}" ) ), "Q5 named_capture without name is -32602" );
+		Check( invalid( call( sid, "select", "{\"category\":\"rasterizer\",\"name\":\"x\"}" ) ), "Q5 select of a rasterizer is -32602 (it activates; not a view)" );
+		Check( invalid( call( sid, "select", "{\"category\":\"object\"}" ) ), "Q5 select with a category and no name is -32602" );
+		Check( !freeFly( 0 ) && C.ListAgentActivity( 0 ).empty(), "Q5 nothing changed and nothing is in the activity list" );
+	}
+
+	// --- free_fly: from what the pane shows, then at a pose.
+	{
+		const JsonValue f = call( sid, "view", "{\"action\":\"free_fly\"}" );
+		Check( ok( f ) && freeFly( 0 ) && f.get( "viewportCamera" ).get( "source" ).asString() == "free_fly" &&
+		       f.get( "viewport" ).get( "panes" ).at( 0 ).get( "camera" ).asString() == "free_fly" && f.get( "pane" ).asNumber( -1 ) == 0,
+		       "Q5 free_fly: the pane is free-flying; the answer carries the pane's camera and app_state's viewport: " + msg( f ) );
+		Check( near3( f.get( "viewportCamera" ).get( "location" ), seed[0], seed[1], seed[2] ), "Q5 ... seeded from the scene camera's pose" );
+		const JsonValue p = call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"4 2 6\",\"lookat\":\"0 0.5 0\",\"fov\":30}}" );
+		CameraSnapshot s;
+		Check( ok( p ) && pose( 0, s ) && s.location[0] == 4 && s.location[1] == 2 && s.location[2] == 6 && s.lookat[1] == 0.5 &&
+		       std::fabs( s.fov * 180.0 / 3.14159265358979323846 - 30 ) < 1e-9,
+		       "Q5 MONEY: free_fly at a pose: the window's free-fly pose IS that pose: " + msg( p ) );
+		const JsonValue& vc = p.get( "viewportCamera" );
+		Check( near3( vc.get( "location" ), 4, 2, 6 ) && std::fabs( vc.get( "fov" ).asNumber() - 30 ) < 1e-9 &&
+		       vc.get( "cameraArgument" ).get( "location" ).asString() == "4 2 6",
+		       "Q5 the answer's viewportCamera is that pose, with a cameraArgument: " + msg( vc ) );
+		// Parts left out keep the pane's view: only fov.
+		const JsonValue q = call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"fov\":45}}" );
+		Check( ok( q ) && pose( 0, s ) && s.location[0] == 4 && s.location[2] == 6 && std::fabs( s.fov * 180.0 / 3.14159265358979323846 - 45 ) < 1e-9,
+		       "Q5 free_fly with only fov keeps the location: " + msg( q ) );
+		const JsonValue bad = call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"1 1 1\",\"lookat\":\"1 1 1\"}}" );
+		Check( !ok( bad ) && bad.get( "reason" ).asString() == "refused" && pose( 0, s ) && s.location[0] == 4,
+		       "Q5 a degenerate pose is refused and changes nothing: " + msg( bad ) );
+		// The cameraArgument passes straight to render{camera}: the render and the viewport are the same view.
+		const JsonValue r = call( sid, "render", "{\"width\":16,\"height\":16,\"quality\":\"draft\",\"camera\":" +
+		                          JsonSerialize( q.get( "viewportCamera" ).get( "cameraArgument" ) ) + "}" );
+		Check( r.get( "sameView" ).asBool( false ), "Q5 MONEY: render{camera: viewportCamera.cameraArgument} is sameView:true: " +
+		       msg( r.get( "renderCamera" ) ) + " / " + msg( r.get( "viewportCamera" ) ) );
+	}
+
+	// --- axis, home, set_home, scene_camera.
+	{
+		const JsonValue a = call( sid, "view", "{\"action\":\"axis\",\"axis\":\"+y\"}" );
+		CameraSnapshot s;
+		Check( ok( a ) && pose( 0, s ) && s.location[1] > s.lookat[1] + 1 && std::fabs( s.location[0] - s.lookat[0] ) < 1e-9 &&
+		       std::fabs( s.location[2] - s.lookat[2] ) < 1e-9, "Q5 axis +y looks straight down the y axis: " + msg( a ) );
+		const JsonValue h = call( sid, "view", "{\"action\":\"set_home\"}" );
+		Check( ok( h ) && C.HasHomeView(), "Q5 set_home sets the home view: " + msg( h ) );
+		const CameraSnapshot home = s;
+		call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"-3 1 2\",\"lookat\":\"0 0 0\"}}" );
+		const JsonValue g = call( sid, "view", "{\"action\":\"home\"}" );
+		Check( ok( g ) && pose( 0, s ) && s.location[0] == home.location[0] && s.location[1] == home.location[1] &&
+		       s.location[2] == home.location[2], "Q5 home goes back to it: " + msg( g ) );
+		const JsonValue sc = call( sid, "view", "{\"action\":\"scene_camera\"}" );
+		Check( ok( sc ) && !freeFly( 0 ) && sc.get( "viewportCamera" ).get( "source" ).asString() == "scene_camera" &&
+		       near3( sc.get( "viewportCamera" ).get( "location" ), seed[0], seed[1], seed[2] ), "Q5 scene_camera returns pane 0 to the scene camera: " + msg( sc ) );
+	}
+
+	// --- named views: capture, restore (render{view} agrees), update, the user's own refused, promote (undoable), delete.
+	{
+		call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"2 3 4\",\"lookat\":\"0 0 0\"}}" );
+		const JsonValue c = call( sid, "view", "{\"action\":\"named_capture\",\"name\":\"q5_wide\"}" );
+		Check( ok( c ) && C.NamedViewCount() == 1 && JsonSerialize( c.get( "viewport" ).get( "namedViews" ) ).find( "q5_wide" ) != std::string::npos,
+		       "Q5 named_capture saves the view; app_state's namedViews lists it: " + msg( c ) );
+		const JsonValue again = call( sid, "view", "{\"action\":\"named_capture\",\"name\":\"q5_wide\"}" );
+		Check( !ok( again ) && again.get( "reason" ).asString() == "name_taken" && C.NamedViewCount() == 1, "Q5 a taken name is refused" );
+		call( sid, "view", "{\"action\":\"scene_camera\"}" );
+		const JsonValue r = call( sid, "view", "{\"action\":\"named_restore\",\"name\":\"q5_wide\"}" );
+		CameraSnapshot s;
+		Check( ok( r ) && pose( 0, s ) && s.location[0] == 2 && s.location[1] == 3 && s.location[2] == 4,
+		       "Q5 named_restore on pane 0 is the panel's restore (free-fly at the view's pose): " + msg( r ) );
+		const JsonValue rv = call( sid, "render", "{\"width\":16,\"height\":16,\"quality\":\"draft\",\"view\":\"q5_wide\"}" );
+		Check( rv.get( "renderCamera" ).get( "view" ).asString() == "q5_wide" && rv.get( "sameView" ).asBool( false ),
+		       "Q5 MONEY: render{view} takes the name view{named_capture} made, and draws the view named_restore shows (sameView): " +
+		       msg( rv.get( "renderCamera" ) ) );
+		Check( C.CaptureNamedView( String( "users_own" ) ), "Q5 (premise) the user captures a view of their own" );
+		const JsonValue uu = call( sid, "view", "{\"action\":\"named_update\",\"name\":\"users_own\"}" );
+		const JsonValue ud = call( sid, "view", "{\"action\":\"named_delete\",\"name\":\"users_own\"}" );
+		Check( !ok( uu ) && uu.get( "reason" ).asString() == "user_view" && !ok( ud ) && ud.get( "reason" ).asString() == "user_view" &&
+		       C.NamedViewCount() == 2, "Q5 MONEY: the user's own named view is neither overwritten nor deleted (it has no undo): " + msg( ud ) );
+		call( sid, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"5 5 5\",\"lookat\":\"0 0 0\"}}" );
+		const JsonValue up = call( sid, "view", "{\"action\":\"named_update\",\"name\":\"q5_wide\"}" );
+		CameraSnapshot vp;
+		Check( ok( up ) && C.FindNamedViewPose( String( "q5_wide" ), vp ) && vp.location[0] == 5, "Q5 named_update re-captures a harness's view: " + msg( up ) );
+		// Promote: a document edit, one undo step attributed to the client.
+		const std::uint64_t r0 = rev();
+		const unsigned int d0 = C.Editor().History().UndoDepth();
+		const JsonValue pr = call( sid, "view", "{\"action\":\"named_promote\",\"name\":\"q5_wide\",\"cameraName\":\"cam_q5\"}" );
+		const std::string doc = DocText( S.job );
+		Check( ok( pr ) && pr.get( "camera" ).asString() == "cam_q5" && rev() > r0 && C.Editor().History().UndoDepth() == d0 + 1 &&
+		       doc.find( "cam_q5" ) != std::string::npos && S.job->GetActiveCameraName() == "cam_q5",
+		       "Q5 MONEY: named_promote writes a camera chunk to the document, makes it active, one undo step: " + msg( pr ) );
+		Check( pr.get( "undo" ).get( "label" ).asString().find( "claude-code" ) != std::string::npos &&
+		       pr.get( "headVersion" ).get( "revision" ).asNumber() == static_cast<double>( rev() ),
+		       "Q5 the step is labelled with the client's name; headVersion is the head: " + msg( pr.get( "undo" ) ) );
+		const JsonValue u = call( sid, "undo", "{}" );
+		Check( ok( u ) && DocText( S.job ).find( "cam_q5" ) == std::string::npos && S.job->GetActiveCameraName() == sceneCam,
+		       "Q5 MONEY: undo takes the promoted camera back, and the active camera with it: " + msg( u ) );
+		call( sid, "redo", "{}" );
+		Check( DocText( S.job ).find( "cam_q5" ) != std::string::npos, "Q5 ... and redo brings it back" );
+		call( sid, "undo", "{}" );
+		const JsonValue de = call( sid, "view", "{\"action\":\"named_delete\",\"name\":\"q5_wide\"}" );
+		Check( ok( de ) && C.NamedViewCount() == 1 && !C.FindNamedViewPose( String( "q5_wide" ), vp ), "Q5 named_delete removes a harness's view: " + msg( de ) );
+		const JsonValue nf = call( sid, "view", "{\"action\":\"named_restore\",\"name\":\"q5_wide\"}" );
+		Check( !ok( nf ) && nf.get( "reason" ).asString() == "not_found", "Q5 a view that is gone: not_found" );
+		call( sid, "view", "{\"action\":\"scene_camera\"}" );
+	}
+
+	// --- per pane: two panes; pane 1's mode, a named scene camera, a named view.
+	{
+		Check( C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ), "Q5 (premise) two panes" );
+		const JsonValue m = call( sid, "view", "{\"action\":\"mode\",\"pane\":1,\"mode\":\"normals\"}" );
+		Check( ok( m ) && std::string( C.GetPaneRenderMode( 1 ) ) == "normals" && m.get( "viewport" ).get( "panes" ).at( 1 ).get( "mode" ).asString() == "normals",
+		       "Q5 mode on pane 1: the pane shows normals: " + msg( m ) );
+		const JsonValue x = call( sid, "view", "{\"action\":\"mode\",\"xray\":true}" );
+		Check( !ok( x ) && x.get( "reason" ).asString() == "refused" && !x.get( "retriable" ).asBool( true ),
+		       "Q5 x-ray in a viewport with no interactive renderer (this fixture) is refused, as the user's toggle is: " + msg( x ) );
+		const JsonValue sc = call( sid, "view", "{\"action\":\"scene_camera\",\"pane\":1,\"name\":\"" + otherCam + "\"}" );
+		Check( ok( sc ) && sc.get( "viewportCamera" ).get( "name" ).asString() == otherCam &&
+		       sc.get( "viewport" ).get( "panes" ).at( 1 ).get( "cameraName" ).asString() == otherCam,
+		       "Q5 scene_camera binds pane 1 to a named scene camera: " + msg( sc ) );
+		const JsonValue nf = call( sid, "view", "{\"action\":\"scene_camera\",\"pane\":1,\"name\":\"nope\"}" );
+		Check( !ok( nf ) && nf.get( "reason" ).asString() == "not_found", "Q5 an unknown scene camera: not_found" );
+		call( sid, "view", "{\"action\":\"free_fly\",\"pane\":0,\"camera\":{\"location\":\"1 2 3\",\"lookat\":\"0 0 0\"}}" );
+		call( sid, "view", "{\"action\":\"named_capture\",\"name\":\"q5_pane\"}" );
+		const JsonValue nv = call( sid, "view", "{\"action\":\"named_restore\",\"pane\":1,\"name\":\"q5_pane\"}" );
+		Check( ok( nv ) && nv.get( "viewportCamera" ).get( "source" ).asString() == "named_view" &&
+		       nv.get( "viewportCamera" ).get( "name" ).asString() == "q5_pane",
+		       "Q5 named_restore on pane 1 binds it to the view (it follows the view): " + msg( nv ) );
+		const JsonValue f1 = call( sid, "view", "{\"action\":\"free_fly\",\"pane\":1}" );
+		Check( ok( f1 ) && f1.get( "viewportCamera" ).get( "source" ).asString() == "free_fly" && f1.get( "pane" ).asNumber() == 1 &&
+		       near3( f1.get( "viewportCamera" ).get( "location" ), 1, 2, 3 ), "Q5 free_fly on pane 1 starts from the view it showed: " + msg( f1 ) );
+		call( sid, "view", "{\"action\":\"named_delete\",\"name\":\"q5_pane\"}" );
+	}
+
+	// --- select.
+	{
+		const JsonValue o = call( sid, "select", "{\"category\":\"object\",\"name\":\"obj_sph\"}" );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( ok( o ) && o.get( "selection" ).get( "name" ).asString() == "obj_sph" &&
+		       C.GetSelectionCategory() == SceneEditController::Category::Object &&
+		       a.get( "selection" ).get( "category" ).asString() == "object" && a.get( "selection" ).get( "name" ).asString() == "obj_sph",
+		       "Q5 MONEY: select picks the object; app_state shows it at once (the inspector's selection): " + msg( a.get( "selection" ) ) );
+		const JsonValue nf = call( sid, "select", "{\"category\":\"object\",\"name\":\"nothing_here\"}" );
+		Check( !ok( nf ) && nf.get( "reason" ).asString() == "not_found" && C.GetSelectionName() == String( "obj_sph" ),
+		       "Q5 an unknown entity: not_found, the selection stays" );
+		const JsonValue cam = call( sid, "select", "{\"category\":\"camera\",\"name\":\"" + otherCam + "\"}" );
+		Check( ok( cam ) && S.job->GetActiveCameraName() == otherCam && cam.get( "viewportCamera" ).get( "available" ).asBool(),
+		       "Q5 a camera pick makes it the active camera, as the outliner does: " + msg( cam ) );
+		const JsonValue clr = call( sid, "select", "{}" );
+		Check( ok( clr ) && C.GetSelectionCategory() == SceneEditController::Category::None &&
+		       call( sid, "app_state", "{}" ).get( "selection" ).get( "category" ).asString() == "none", "Q5 select{} clears the selection" );
+	}
+
+	// --- the activity list: a run of view calls by one session is one row; select is its own; the promote has its step's row.
+	{
+		const std::vector<SceneEditController::AgentActivityEntry> act = C.ListAgentActivity( 0 );
+		int views = 0, selects = 0, promotes = 0;
+		unsigned int viewCount = 0;
+		for( const SceneEditController::AgentActivityEntry& e : act ) {
+			if( e.verb == "view" && e.label.find( "claude-code" ) != std::string::npos && e.headRevision == 0 ) {
+				++views;
+				viewCount = std::max( viewCount, e.count );
+			}
+			if( e.verb == "select" ) ++selects;
+			if( e.verb == "view" && !e.undoLabel.empty() && e.summary.find( "named_promote" ) != std::string::npos ) ++promotes;
+		}
+		Check( views >= 1 && views <= 4 && viewCount >= 5 && selects >= 1 && promotes == 1,
+		       "Q5 MONEY: the view calls are in the Harness activity list, grouped (" + std::to_string( views ) + " rows, the largest " +
+		       std::to_string( viewCount ) + " calls), selects apart, the promote as its step: " + std::to_string( act.size() ) + " entries" );
+	}
+
+	// --- refusals while the user is in the middle of something: nothing changes.
+	{
+		Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) one pane again" );
+		call( sid, "view", "{\"action\":\"scene_camera\"}" );
+		const auto refused = [&]( const char* reason, const std::string& what ) {
+			const JsonValue v = call( sid, "view", "{\"action\":\"free_fly\"}" );
+			Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool() && ( std::string( reason ) == "render_owns_scene" || !freeFly( 0 ) ),   // behind the render the scene lock is the render's
+			       "Q5 " + what + ": refused (" + reason + "), nothing changed: " + msg( v ) );
+		};
+		C.SetTool( SceneEditController::Tool::OrbitCamera );
+		C.OnPointerDown( Point2( 4, 4 ) );
+		C.OnPointerMove( Point2( 6, 5 ) );
+		Check( C.ForTest_PointerDown(), "Q5 (premise) the user is dragging" );
+		refused( "user_gesture", "MONEY: a view change during the user's orbit drag" );
+		C.OnPointerUp( Point2( 6, 5 ) );
+		C.SetTool( SceneEditController::Tool::Select );
+		C.BeginPropertyScrub();
+		refused( "user_gesture", "a view change while the user scrubs a property" );
+		C.EndPropertyScrub();
+		Check( C.BeginTransaction(), "Q5 (premise) a transaction is open" );
+		refused( "transaction_open", "a view change inside an open transaction" );
+		C.EndTransaction();
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		for( int i = 0; i < 5000 && !rendering.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		Check( rendering.load(), "Q5 (premise) a render owns the scene" );
+		refused( "render_owns_scene", "a view change behind a render" );
+		const JsonValue sel = call( sid, "select", "{\"category\":\"object\",\"name\":\"obj_sph\"}" );
+		Check( !ok( sel ) && sel.get( "reason" ).asString() == "render_owns_scene", "Q5 select behind a render: render_owns_scene" );
+		release.store( true );
+		render.join();
+		W.refusal = "the user is answering a dialog in the RISE window";
+		const JsonValue d = call( sid, "view", "{\"action\":\"free_fly\"}" );
+		W.refusal.clear();
+		Check( !ok( d ) && d.get( "reason" ).asString() == "window_busy" && d.get( "message" ).asString().find( "dialog" ) != std::string::npos &&
+		       !freeFly( 0 ), "Q5 the window's own refusal reaches the harness: " + msg( d ) );
+	}
+
+	// --- the main-thread request: a busy window, a request not taken in time, a late run that does nothing.
+	{
+		ep.ForTest_SetViewRequestWaitMs( 400 );
+		W.Pause( true );
+		const auto t0 = std::chrono::steady_clock::now();
+		const JsonValue v = call( sid, "view", "{\"action\":\"free_fly\"}" );
+		const double ms = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - t0 ).count();
+		Check( !ok( v ) && v.get( "reason" ).asString() == "window_busy" && v.get( "retriable" ).asBool() && ms < 3000 && !freeFly( 0 ),
+		       "Q5 MONEY: a window that does not take the request in time: window_busy, bounded (" + std::to_string( (int)ms ) +
+		       " ms), and NOTHING changed (the endpoint never applies it itself): " + msg( v ) );
+		const int late0 = W.late.load();
+		W.Drain();
+		W.Pause( false );
+		Check( W.late.load() == late0 + 1 && !freeFly( 0 ), "Q5 MONEY: the window's late run of an abandoned request does nothing" );
+		ep.ForTest_SetViewRequestWaitMs( 20000 );
+		const auto cancelledBy = [&]( const std::string& how, const std::function<void()>& act ) {
+			const std::string s2 = connect();
+			W.Pause( true );
+			JsonValue answer;
+			double took = 0;
+			std::thread caller( [&]() {
+				const auto c0 = std::chrono::steady_clock::now();
+				answer = call( s2, "view", "{\"action\":\"free_fly\"}" );
+				took = std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - c0 ).count();
+			} );
+			for( int i = 0; i < 2000; ++i ) {
+				{
+					std::lock_guard<std::mutex> lk( W.m );
+					if( !W.queue.empty() ) break;
+				}
+				std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			}
+			act();
+			caller.join();
+			const int lateBefore = W.late.load();
+			W.Drain();
+			W.Pause( false );
+			Check( !ok( answer ) && answer.get( "reason" ).asString() == "window_busy" && took < 5000 && !freeFly( 0 ) &&
+			       W.late.load() == lateBefore + 1,
+			       "Q5 MONEY: " + how + " abandons a waiting view request at once (" + std::to_string( (int)took ) +
+			       " ms, not the 20 s wait); its late run does nothing: " + msg( answer ) );
+		};
+		cancelledBy( "an access change (Full -> Review)", [&]() { ep.SetAccess( HarnessAccess::Review ); } );
+		cancelledBy( "Revoke (Stop)", [&]() { ep.Stop(); } );
+		cancelledBy( "a scene switch", [&]() { ep.AttachScene( S.Snapshot() ); } );
+		ep.ForTest_SetViewRequestWaitMs( AgentHarnessEndpoint::kViewRequestWaitMs );
+		sid = connect();
+	}
+
+	// --- GuiReview: not offered.
+	{
+		ep.SetAccess( HarnessAccess::Review );
+		const std::string rs = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const HttpResp h = Post( ep.Port(), ep.Token(), rs, Call( ++id, "view", "{\"action\":\"free_fly\"}" ) );
+		Check( HasMethodNotFound( h.body ) && !freeFly( 0 ), "Q5 a Review session cannot call view (-32601)" );
+		sid = connect();
+	}
+
+	// --- THE VIEW LEASE.
+	poll();   // the sessions above ended: any view they borrowed is given back now
+	{
+		// The user's view: the scene camera on pane 0 (the active one), no home view.  A fresh controller state.
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 (premise) no lease; pane 0 on the scene camera (free-fly " + std::to_string( freeFly( 0 ) ) + ", lease " + std::to_string( C.ForTest_HarnessViewLeaseHeld() ) + ", pending " + std::to_string( C.ForTest_HarnessViewRestorePending() ) + ")" );
+		const std::string userCam = S.job->GetActiveCameraName();
+		const bool userHome = C.HasHomeView();
+		// 1. A session changes the view, then ends (DELETE): the window's next poll gives the user's view back.
+		const std::string s1 = connect();
+		call( s1, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"7 1 1\",\"lookat\":\"0 0 0\"}}" );
+		call( s1, "view", "{\"action\":\"set_home\"}" );
+		call( s1, "select", "{\"category\":\"camera\",\"name\":\"" + std::string( userCam == otherCam ? sceneCam : otherCam ) + "\"}" );
+		Check( freeFly( 0 ) && C.HasHomeView() && S.job->GetActiveCameraName() != userCam && C.ForTest_HarnessViewLeaseHeld(),
+		       "Q5 (premise) the harness changed the view: free-fly, a home view, another active camera; the lease is held" );
+		drop( s1 );
+		Check( C.ForTest_HarnessViewRestorePending() && freeFly( 0 ), "Q5 the session's end asks for the restore; the window has not polled yet" );
+		const std::uint64_t serial = C.HarnessViewSerial();
+		poll();
+		Check( !freeFly( 0 ) && C.HasHomeView() == userHome && S.job->GetActiveCameraName() == userCam &&
+		       !C.ForTest_HarnessViewLeaseHeld() && C.HarnessViewSerial() > serial,
+		       "Q5 MONEY: at the window's next poll the user's view is back (pane 0 on the scene camera, the home view as it was, the user's "
+		       "active camera), and the window is told to re-read it" );
+		// 2. The user moves the view after the harness: that part is theirs and stays; the parts the user did not
+		//    touch (here the home view, and pane 1's mode once the user shows it) go back.
+		const std::string s2 = connect();
+		call( s2, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"0 5 5\",\"lookat\":\"0 0 0\"}}" );
+		call( s2, "view", "{\"action\":\"set_home\"}" );
+		Check( C.HasHomeView() != userHome, "Q5 (premise) the harness set a home view" );
+		CameraSnapshot userPose;
+		Check( pose( 0, userPose ), "Q5 (premise) free-fly" );
+		userPose.location[0] = 9; userPose.location[1] = 9; userPose.location[2] = 9;
+		Check( C.SetViewportPose( userPose, 0 ), "Q5 (premise) the user flies the view somewhere else" );
+		drop( s2 );
+		poll();
+		CameraSnapshot now;
+		Check( pose( 0, now ) && now.location[0] == 9 && !C.ForTest_HarnessViewLeaseHeld(),
+		       "Q5 MONEY: a view the user moved after the harness stays theirs: that part is not put back" );
+		Check( C.HasHomeView() == userHome, "Q5 MONEY: ... and the part the user did not touch (the home view) is given back" );
+		// 3. A user change between two harness changes is the view given back.
+		Check( C.ExitFreeFly( 0 ), "Q5 (premise) the user goes back to the scene camera" );
+		const std::string s3 = connect();
+		call( s3, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"1 1 6\",\"lookat\":\"0 0 0\"}}" );
+		CameraSnapshot mid;
+		pose( 0, mid );
+		mid.location[0] = -6; mid.location[1] = 0; mid.location[2] = 1;
+		Check( C.SetViewportPose( mid, 0 ), "Q5 (premise) the user flies the view to (-6, 0, 1) in between" );
+		call( s3, "view", "{\"action\":\"axis\",\"axis\":\"+x\"}" );
+		drop( s3 );
+		poll();
+		Check( pose( 0, now ) && now.location[0] == -6 && now.location[2] == 1,
+		       "Q5 MONEY: the view given back is the one the user set last, not the one before the harness's first change" );
+		Check( C.ExitFreeFly( 0 ), "Q5 (premise) the user goes back to the scene camera" );
+		// 4. Revoke gives the view back too.
+		const std::string s4 = connect();
+		call( s4, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"2 2 2\",\"lookat\":\"0 0 0\"}}" );
+		ep.Stop();
+		poll();
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 MONEY: Revoke gives the user's view back at the next poll" );
+		// 5. Two sessions hold it: the first one's end gives nothing back; the last one's does.
+		const std::string a1 = connect(), a2 = connect();
+		call( a1, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"3 0 3\",\"lookat\":\"0 0 0\"}}" );
+		call( a2, "view", "{\"action\":\"axis\",\"axis\":\"-z\"}" );
+		drop( a1 );
+		poll();
+		Check( freeFly( 0 ) && C.ForTest_HarnessViewLeaseHeld(), "Q5 another session still holds the view: nothing is put back yet" );
+		drop( a2 );
+		poll();
+		Check( !freeFly( 0 ) && !C.ForTest_HarnessViewLeaseHeld(), "Q5 the last holder's end gives the view back" );
+		// 7. Review P1: a pane the user set up after a layout switch is theirs, not "given back".
+		{
+			const std::string s7 = connect();
+			call( s7, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"4 4 4\",\"lookat\":\"0 0 0\"}}" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Quad ), "Q5 (premise) the user switches to four panes" );
+			CameraSnapshot mine;
+			Check( C.PaneEnterFreeFly( 2 ) && pose( 2, mine ), "Q5 (premise) the user puts pane 2 into free-fly" );
+			mine.location[0] = 11; mine.location[1] = 12; mine.location[2] = 13;
+			Check( C.SetViewportPose( mine, 2 ), "Q5 (premise) ... at (11, 12, 13)" );
+			drop( s7 );
+			poll();
+			CameraSnapshot p2;
+			Check( pose( 2, p2 ) && p2.location[0] == 11 && p2.location[1] == 12 && p2.location[2] == 13,
+			       "Q5 MONEY (review P1): ending the session leaves the pane the user set up after a layout switch as they set it" );
+			Check( !freeFly( 0 ), "Q5 ... while pane 0, which the harness changed, is given back" );
+			Check( C.PaneExitFreeFly( 2 ) && C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) back to one pane" );
+		}
+		// 8. Review P2: a hidden pane the harness changed is given back too (the user hid it, did not change it).
+		{
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ), "Q5 (premise) two panes" );
+			const int kind0 = paneKind( 1 );
+			const std::string mode0 = paneMode( 1 );
+			const std::string s8 = connect();
+			call( s8, "view", "{\"action\":\"mode\",\"pane\":1,\"mode\":\"wireframe\"}" );
+			const JsonValue f = call( s8, "view", "{\"action\":\"free_fly\",\"pane\":1,\"camera\":{\"location\":\"0 6 0.1\",\"lookat\":\"0 0 0\"}}" );
+			Check( ok( f ) && paneMode( 1 ) == "wireframe" && freeFly( 1 ), "Q5 (premise) the harness set pane 1: wireframe, free-fly" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) the user hides pane 1" );
+			drop( s8 );
+			poll();
+			Check( paneKind( 1 ) == kind0 && paneMode( 1 ) == mode0 && !freeFly( 1 ),
+			       "Q5 MONEY (review P2): a hidden pane the harness changed is given back (mode " + paneMode( 1 ) + ", was " + mode0 + ")" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::TwoH ) && paneMode( 1 ) == mode0 && !freeFly( 1 ),
+			       "Q5 ... and shows the user's view when the user shows it again" );
+			Check( C.SetViewportLayout( SceneEditController::ViewportLayout::Single ), "Q5 (premise) back to one pane" );
+		}
+		// 9. Review P2: a harness may overwrite or remove only the views its own session captured, and not one the
+		//    user updated since.
+		{
+			const std::string sa = connect(), sb = connect();
+			const JsonValue cap = call( sa, "view", "{\"action\":\"named_capture\",\"name\":\"q5_a\"}" );
+			const JsonValue ub = call( sb, "view", "{\"action\":\"named_update\",\"name\":\"q5_a\"}" );
+			const JsonValue db = call( sb, "view", "{\"action\":\"named_delete\",\"name\":\"q5_a\"}" );
+			CameraSnapshot va;
+			Check( ok( cap ) && !ok( ub ) && ub.get( "reason" ).asString() == "not_yours" && !ok( db ) &&
+			       db.get( "reason" ).asString() == "not_yours" && C.FindNamedViewPose( String( "q5_a" ), va ),
+			       "Q5 MONEY (review P2): another session's capture is not yours to update or delete: " + msg( db ) );
+			const JsonValue ua = call( sa, "view", "{\"action\":\"named_update\",\"name\":\"q5_a\"}" );
+			Check( ok( ua ), "Q5 the capturing session updates its own view: " + msg( ua ) );
+			unsigned int idx = 0;
+			for( unsigned int i = 0; i < C.NamedViewCount(); ++i ) {
+				char n[256];
+				if( C.NamedViewName( i, n, sizeof( n ) ) && std::string( n ) == "q5_a" ) idx = i;
+			}
+			Check( C.UpdateNamedView( idx ), "Q5 (premise) the user updates q5_a in the Named Views panel" );
+			const JsonValue da = call( sa, "view", "{\"action\":\"named_delete\",\"name\":\"q5_a\"}" );
+			Check( !ok( da ) && da.get( "reason" ).asString() == "user_view" && C.FindNamedViewPose( String( "q5_a" ), va ),
+			       "Q5 MONEY (review P2): a view the user updated is theirs now: " + msg( da ) );
+			drop( sa ); drop( sb );
+			poll();
+		}
+		// 10. Merged with Q4: one session's end gives back both what it borrowed, the view and the playhead.
+		{
+			const double t0 = static_cast<double>( C.Editor().LastSceneTime() );
+			const std::string s10 = connect();
+			const JsonValue sk = call( s10, "timeline", "{\"action\":\"seek\",\"time\":6.5}" );
+			call( s10, "view", "{\"action\":\"free_fly\",\"camera\":{\"location\":\"3 3 3\",\"lookat\":\"0 0 0\"}}" );
+			Check( ok( sk ) && freeFly( 0 ) && std::fabs( static_cast<double>( C.Editor().LastSceneTime() ) - 6.5 ) < 1e-6,
+			       "Q4+Q5 (premise) the session moved the playhead and the view: " + msg( sk ) );
+			drop( s10 );
+			poll();
+			bool back = false;
+			for( int i = 0; i < 2500 && !back; ++i ) {
+				back = std::fabs( static_cast<double>( C.Editor().LastSceneTime() ) - t0 ) < 1e-6;
+				if( !back ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			}
+			Check( back && !freeFly( 0 ), "Q4+Q5 MONEY: the session's end gives back the playhead (" +
+			       std::to_string( static_cast<double>( C.Editor().LastSceneTime() ) ) + ", was " + std::to_string( t0 ) + ") and the view" );
+		}
+		// 6. Named views and the selection are not the lease's: a harness's captured view stays.
+		const std::string s6 = connect();
+		call( s6, "view", "{\"action\":\"named_capture\",\"name\":\"q5_kept\"}" );
+		call( s6, "select", "{\"category\":\"object\",\"name\":\"obj_sph\"}" );
+		drop( s6 );
+		poll();
+		CameraSnapshot kept;
+		Check( C.FindNamedViewPose( String( "q5_kept" ), kept ) && C.GetSelectionName() == String( "obj_sph" ) && !C.ForTest_HarnessViewLeaseHeld(),
+		       "Q5 a captured named view and the selection are not taken back (no lease was taken for them)" );
+		sid = connect();
+	}
+
+	W.Stop();
+	ep.Stop();
+	ep.DetachScene();
+	S.Close();
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -4804,6 +5970,28 @@ int main( int argc, char** argv )
 		const std::string qdir = MakeDir( "q_scenes" );
 		TestQ1Q3( WriteFile( qdir + "/q_scene.RISEscene", QSceneText() ) );
 	};
+	const auto q4Section = []() {
+		const std::string q4dir = MakeDir( "q4_scenes" );
+		const std::string jobs = WriteFile( q4dir + "/q4_jobs.RISEscene", Q4SceneText( false ) );
+		WriteFile( jobs + ".still.RISEscene", SceneText( "q4_still" ) );
+		TestQ4( WriteFile( q4dir + "/q4_scene.RISEscene", Q4SceneText( true ) ), jobs );
+	};
+	// `--q5` (a development aid): section 17 alone.
+	if( argc >= 2 && std::string( argv[1] ) == "--q5" ) {
+		TestQ5View( WriteFile( MakeDir( "q5_scenes" ) + "/q5_scene.RISEscene", Q5SceneText() ) );
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		Check( g_wireDuplicates == 0 && g_wireBodies > 20, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
+		std::printf( "\nAgentHarnessEndpointTest --q5: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
+	// `--q4` (a development aid): section 16 alone.
+	if( argc >= 2 && std::string( argv[1] ) == "--q4" ) {
+		q4Section();
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
+		std::printf( "\nAgentHarnessEndpointTest --q4: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
 	if( argc >= 2 && std::string( argv[1] ) == "--q2" ) {   // section 14 alone (a development aid)
 		TestQ2WindowScene( MakeDir( "q2_root" ) );
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
@@ -4868,6 +6056,8 @@ int main( int argc, char** argv )
 	TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 	liveSection();
 	qSection();
+	q4Section();
+	TestQ5View( WriteFile( MakeDir( "q5_scenes" ) + "/q5_scene.RISEscene", Q5SceneText() ) );
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
 		kill( other, SIGKILL );

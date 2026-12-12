@@ -175,9 +175,11 @@ bool RISE::Implementation::SceneBindsSimulatedMesh( const IScene& scene )
 		bool found = false;
 		bool operator()( const IObject& object ) override
 		{
-			// M7 prerequisites: simulated points render prepared too.
-			found = dynamic_cast<const SimulatedMeshGeometry*>( object.GetGeometry() ) != nullptr ||
-				dynamic_cast<const SimulatedPointsGeometry*>( object.GetGeometry() ) != nullptr;
+			// M7 prerequisites: simulated points render prepared too.  ObjectManager::EnumerateObjects does
+			// not stop on false, so a later object must not clear an earlier match (doc 94 Q4 review: a
+			// scene whose last object by name was not simulated read as having none).
+			if( dynamic_cast<const SimulatedMeshGeometry*>( object.GetGeometry() ) != nullptr ||
+				dynamic_cast<const SimulatedPointsGeometry*>( object.GetGeometry() ) != nullptr ) found = true;
 			return !found;
 		}
 	} finder;

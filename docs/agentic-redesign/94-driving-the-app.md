@@ -40,11 +40,11 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 
 | Slice | Content | Status |
 |---|---|---|
-| Q1 | `app_state` (everything in the Observe row) and `read_log{since}`; the GUI→endpoint plumbing the later slices reuse | SHIPPED 2026-12-11; review round 1 (no P1) fixed, pending re-review |
-| Q2 | `open_scene`, `new_scene` and `close_scene` in the window under rulings 1–2; the session re-arms on the new scene | planned |
-| Q3 | `undo`, `redo` under ruling 3 | SHIPPED 2026-12-11; review round 1 (no P1) fixed, pending re-review |
-| Q4 | Timeline transport for any animation; the P5 takeover rules hold | planned |
-| Q5 | View control, named views, scene camera, viewport mode, selection | planned |
+| Q1 | `app_state` (everything in the Observe row) and `read_log{since}`; the GUI→endpoint plumbing the later slices reuse | SHIPPED 2026-12-11; reviewed to zero P1 |
+| Q2 | `open_scene`, `new_scene` and `close_scene` in the window under rulings 1–2; the session re-arms on the new scene | SHIPPED 2026-12-11; reviewed to zero P1 |
+| Q3 | `undo`, `redo` under ruling 3 (plus the user's own undo fixes: stuck Cmd-Z, Delete anchor, environment and film steps) | SHIPPED 2026-12-11; reviewed to zero P1 |
+| Q4 | Timeline transport for any animation; the P5 takeover rules hold; `render` follows the playhead | SHIPPED 2026-12-12; review P1s fixed and red-proved |
+| Q5 | View control, named views, scene camera, viewport mode, selection (`view`, `select`); the view lease | SHIPPED 2026-12-12; review P1 fixed and red-proved |
 | Q6 | Animation and region render jobs; bake resume; live reset and record | planned |
 | Q7 | Graph rewire and duplicate with the canvas's legality checks | planned |
 | Q8 | Guide, parity statement, stress tool coverage, docs | planned |
@@ -876,6 +876,395 @@ templates (the sky among them): **876 steps checked, 876 exact** (354 of them en
 | Remove Environment clears to no map (the old rule) | T2p: "keeps the sky's map live", "and so do its undo and redo" |
 
 
+### Q4 as built (2026-12-11, pending review)
+
+`timeline{action, time?, fps?, loop?}`: GuiFull at Commit only (headless has no playhead; Review was asked about
+edits). One verb with an action enum (`play`, `pause`, `seek`, `stop`), not four. Library:
+`SceneEditController::HarnessTimeline`, `ReadHarnessTimeline`, `EndHarnessSession` (the P5 lock and checks,
+extended to the clock); `AgentAppState` (the verb, the activity row); `AgentMcpAdapter` (schema, routing);
+`AgentSession` and `RenderJobManager` (renders at the playhead). App: the bridge's `harnessDrivesPlayback` now
+includes a harness's timeline playback (`HarnessPlaysTimeline`). Guide `skills/tools/timeline.md`; `sim_seek.md`,
+`app_state.md` and `render_job_start.md` follow.
+
+**The answer is the timeline after the call**, so a harness needs no second read: `{ok, action, changed, start,
+end, frames, animated, time, playing, fps?, loop?, owner, ownerName?, liveRun?, restoreTime?}`. `owner` is
+`app_state`'s (`none`, `user`, `you`, `harness`); `animated` is the window's Play-button test (keyframes,
+simulations, simulated meshes, time-varying media); `restoreTime` is where `stop` or the session's end puts the
+playhead; `liveRun` is the caller's own live run. Behind a render the range is left out and `unavailable` says
+why (it is never invented).
+
+**Actions.**
+- `seek {time}` is `sim_seek` (the same controller call, `HarnessSeek`): clamped to the timeline and to the
+  caller's live run's latest frame; with nothing playing it moves the user's playhead (how a harness looks at a
+  moment with `read_viewport` or `render`), while the caller's clock plays it moves the clock.
+- `play {fps?, loop?}` starts the clock from the playhead (the start when it sits at the end). Without `fps`
+  the user's Play-button rule (`PlaybackArguments_`: simulation assets in real time on the timeline grid, an
+  ordinary animation one authored frame per 1/30 s); with it, real time on that grid. `loop` defaults to false
+  (a harness that forgets leaves nothing looping). With the caller's own live run attached it plays that run
+  (once: `loop` is refused, `live_run_plays_once`); a later `sim_live_start` pauses the caller's own timeline
+  playback first. Playing again while one's own plays changes the rate. A scene with nothing to play is
+  `no_animation`.
+- `pause` halts the caller's clock where it is (its live run stays attached, as P5's run at its end does).
+  Nothing of the caller's playing: a no-op, `changed:false` with a `note`.
+- `stop` ends what the session did to the timeline: its clock stops, its live run ends (`sim_live_stop`'s
+  path), and the playhead goes back to `restoreTime`. It is what the session's end does (`EndHarnessSession`),
+  while the session goes on, and like it never half done: a render that claims the scene after the checks
+  answers `ok:true, pending:true` (the clock is stopped; the run's end and the restore follow when the render
+  ends).
+
+**One model with the live verbs.** `sim_live_start` / `sim_live_stop` / `sim_seek` are kept (no client breaks)
+and share the state: a harness's clock is its live run's or its timeline playback's; `sim_seek` and
+`timeline{seek}` are one call; `timeline` pauses, resumes and stops a live run as it does any playback.
+
+**Ownership (doc 93 P5, extended).** `mHarnessPlayOwner` (beside P5's `mHarnessOwner`) names the session whose
+clock plays the timeline; both are under `mPlaybackControlMutex`, in P5's lock order. The user's play, pause,
+scrub, Live, Reset or Record (`UserTakesPlayback_`) takes it over as it is, and clears the lease (below). While
+the user's playback plays, or the user has a live run attached, every action is refused `user_playing` /
+`user_live_run`, **not retriable** ("ask them"); `sim_*` keep P5's retriable answers. Another session's
+playback is `another_harness` (retriable), the user's drag `user_scrubbing`, a render `render_owns_scene`.
+The window's transport adopts a harness's timeline playback as it adopts its live run (`PollPlayhead`'s
+`harnessPlays`), and its options poll does not stop it (`harnessDrivesPlayback`); adopting only reads, pressing
+the button is the takeover. With nothing playing after a takeover a harness may seek again (P5's rule).
+The window stops the USER's playback when the timeline's range is edited; a harness's it must not stop (that
+would hand it to the user), so `PollPlayhead` re-ranges a harness's timeline clock instead (review fix: it kept
+the range it had at play, and parked at a shortened end for the rest of each old loop).
+
+**The playhead lease.** The first seek, play or live start of a session remembers where the user had the
+playhead (`mHarnessLeaseTime`); a later session takes the lease over with that time. `stop` and the session's
+end (`EndHarnessSession`, from `OnSessionClosed`: revoke, Full -> Review, Off, scene switch, DELETE, expiry)
+put the playhead back there, clamped to the timeline (an edit may have shortened it), without an undo record,
+and the window's poll shows it. Not restored:
+- after the user touched the transport (the lease is dropped: the playhead is where they put it);
+- when something else moved the playhead after the harness last left it (`mHarnessLeftTime`: the user's Cmd-Z
+  of a time change, the window's clamp after an edit shortened the timeline). While the harness's own clock
+  has the playhead there is nothing to compare; a clock that stopped by itself (a play without loop ran to its
+  end) left it at the last time it showed (`PlaybackStatus::time`), so the user's Cmd-Z after it counts (review
+  fix: it was restored over).
+A live run's end first puts the playhead back where the run found it (P5), clamped into the timeline, and the
+lease goes on from there (review fix: it was recorded before the clamp, so a clamp of the harness's own read as
+someone else's move). Behind a render the
+restore waits on a thread of its own (`mTimelineEnding`, retried every 20 ms, joined at shutdown); a revoke
+never waits for it. Repeated seeks are one activity row (`timeline`, subject `seek`: "seek to 5.75 s (13
+calls)"), as are repeated plays or pauses; each row is the client's, with no undo label.
+
+**Undo.** No call is an undo step: seeks go through `SetSceneTimeWithoutHistory`, the clock runs with
+`mClockWithoutHistory`, and the restore is the same path. Edits are not refused while a harness plays; `undo`
+and `redo` are (Q3's `playing`, whose message now says `timeline{action:"pause"}` for the caller's own
+playback). P5's timeline-undo case holds with a harness in it (tested): the user at 8, a harness seeks to 3,
+the user sets the end to 5, the harness seeks to 4, the session ends: the playhead is the user's 8 clamped to 5,
+no step was added, Cmd-Z undoes the user's edit with its Redo kept through the window's polls, and Redo works.
+
+**Renders follow the playhead (the P5 gap, fixed here: contained).** `Job::Rasterize()` poses a scene with
+simulated geometry or time-varying media through the prepared path at the animation's START, and the prepared
+path evaluates every keyframe there too. A window session's `render` now gives such a scene the controller's
+scene time (`RasterizeAtSceneTime`), with the same test as the window's `RequestProductionRender`
+(`HasTimeVaryingMedia() || SceneBindsSimulatedMesh`); any other scene still renders through `Rasterize()`, already
+posed at the playhead by the scrub path (review fix: the first version called `RasterizeAtSceneTime` for every
+window render and bypassed the `Rasterize()` seams three render suites observe). Unlike the window's production
+render (`RISEBridge rasterizeAtSceneTime`), an agent `render` does not call `SetSceneTime`: photon maps are not
+regenerated at the playhead (an agent render is a capped preview; its photon maps are those last traced). Headless
+keeps the start. `render_job_start` from a window records the playhead, read with the document snapshot under the same scene
+lock and clamped to the timeline that snapshot describes (`ReadAgentSceneSnapshot`'s `outSceneTime`;
+`RenderJobRequest::sceneTime`, `job.sceneTime` in every job answer) and the worker poses the animator there (`SetSceneTimeForPreview`), regenerates photon maps
+there (`SetSceneTime`) and renders through `RasterizeAtSceneTime`. Draft, objectmap and view-mode renders rasterize
+the scene as the viewport last posed it (not prepared; not changed, and not tested here). The in-app agent's `render`
+follows the playhead too (it shares the session code; `kToolDefs` is unchanged).
+
+**Found by the tests, fixed before commit:** factoring the window's `GetHasAnimation` into `HasAnimationLocked_`
+first returned `true` unconditionally (the `no_animation` test caught it; the window's Play button would have
+shown on every scene).
+
+**`tools/list`** at Q4 alone (gate then 68,000): GuiFull/Commit 60 tools, 67,733 bytes (+1, +1,106). Merged with
+Q2 (master `1fc192774`, GuiFull gate 80,000): GuiFull/Commit 63 tools, 68,305 bytes; Headless/Commit 58, 65,396;
+Headless/Read 58, 66,353; Headless/Propose 41, 46,961; GuiReview/Propose 22, 29,141.
+
+**Red-proofs (Q4).** Each by a temporary edit, the named assertions failing, then reverted (`git status` clean).
+Mutations in one row went into one build; their assertions are disjoint unless the row says otherwise.
+
+| Mutation | Failing assertions |
+|---|---|
+| `render` back to `Job::Rasterize()` | "Q4 MONEY: render draws the moment the playhead shows" (7.153 at 0 and 7.141 at 10: both the start) |
+| The render job's worker ignores `sceneTime` | "Q4 MONEY: render_job_start renders the moment the playhead shows" (7.153 at both) |
+| `UserTakesPlayback_` keeps the lease (alone) | "Q4 MONEY: once the user paused it, stop does not take their playhead back to where the harness started". The scrub case stays green: the left-time rule is a second layer there (the user's drag moved the playhead off the harness's last seek) |
+| No lease taken by a seek | "seek moves the playhead and answers the timeline" (no `restoreTime`), "MONEY: stop puts the playhead back where the user had it" (it went to 1, the play's start), the revoke, Review, DELETE, render-in-the-way and P5-case restores |
+| `OnSessionClosed` back to `EndHarnessPlayback` (the run only) | "MONEY: revoke (Off) puts the playhead back", "MONEY: Full -> Review stops its playback and restores the playhead", "MONEY: the session's end (DELETE) restores the playhead", "MONEY: the user's 8, clamped ..." |
+| No left-time check | "the playhead something else moved after the harness's seek is not restored" (it went back to 2) |
+| No clamp on restore | "MONEY: the user's 8, clamped to the shortened timeline" (8 with the timeline ending at 5) |
+| No background restore behind a render | "MONEY: ... and the playhead is restored when the render ends" |
+| The play clock records history (`mClockWithoutHistory` not set) | "MONEY: play, pause, play and stop leaves the undo and redo stacks alone" (47 undo steps, the redo gone) |
+| `PollPlayhead` ignores a harness's timeline playback | "the window's transport adopts it" |
+| No `another_harness` refusal for a playing session | "a seek while another harness session plays", "a pause of another session's playback" (both answered `user_playing`) |
+| `user_playing` left retriable | the four "MONEY: the user's playback: ..." refusals and "MONEY: after the takeover the harness may not pause it" |
+| No activity subject (each seek its own summary) | "MONEY: a run of seeks is ONE activity row", "the activity list names each action" |
+| No `no_animation` check | "play with nothing to play: no_animation, not retriable" |
+| No `live_run_plays_once` check | "a live run plays once: loop refused" |
+| `stop` does not end the caller's live run | "MONEY: stop ends its live run too" |
+| `ReadHarnessTimeline` reads the animation before the scene lock | `AgentLiveReadTest` "1 GuiFull: timeline{...} reads live scene state without the commit lock: EnumerateSimulationNames, GetScene" (all four calls) |
+| Headless routes `timeline` | `AgentMcpAdapterTest` "S3 Headless/Commit / Read / Propose advertises the expected tool count", "Headless/Read tools/list is within its byte budget" |
+
+Not red-proved: the `HarnessRunCheck` exclusion (a timeline call no longer asks a live run to resync: a cost, with no
+observable difference), and the `user_scrubbing` / `render_owns_scene` refusals (P5's checks, unchanged; tested).
+
+**Tests.** `AgentHarnessEndpointTest` section 16 after the Q2 merge (`--q4` runs it alone, 112 checks at first build): every action and its answer,
+each refusal (the user's playback and live run, a drag, a render, another session, arguments), ownership and
+takeover, the restores (stop, revoke, Full -> Review, DELETE, behind a render, clamped, not after something else
+moved the playhead), the activity rows, the undo interplay (stacks untouched, P5's case), the live-run interplay,
+`render` and `render_job_start` at the playhead (a sphere that leaves the frame between 0 and 10 s: the means
+drop to under a quarter), and `no_animation` through the controller. `AgentMcpAdapterTest` S3 (roster 66, GuiFull
+60 tools, Headless and Review unchanged), `AgentLiveReadTest` (four `timeline` calls in the GuiFull audit),
+`AgentSkillsTest` (the guide), `AgentCliStdioSuiteTest` and `tools/harness_stress.py` (not offered headless).
+
+**Not verifiable here: the window.** The bridge change (`harnessDrivesPlayback`) builds warning-free in the Xcode
+`RISE-GUI` Development build; that the transport's button reads Stop while a harness plays the timeline, that
+pressing it takes the playback over, and that the playhead jumps back at a revoke were not watched in a running
+app. The library half of each is tested with the test thread as the window (`PollPlayhead`, `PlaybackPause`).
+
+**Suites (first build, before review).** `AgentHarnessEndpointTest` 814 (section 15 then: 112), `AgentMcpAdapterTest` 7,502,
+`AgentLiveReadTest` 397, `AgentLiveCommitTest` 897, `AgentSkillsTest` 629, `AgentCliStdioSuiteTest` (2 sub-suites),
+`SceneEditTransactionTest` 275, `SimulationViewportTest` 104, `SimulationHostTest`, `SimulationSceneSuiteTest` (2),
+`SimulationToRenderJourneyTest` J1 22, `SceneEditorBasicsSuiteTest` (4), `SimulatedPointsGeometryTest` 65,
+`RenderJobManagerTest` 227, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing;
+`tools/harness_stress.py` 71 checks. No warnings in `make all` or any test build.
+
+### Q4 review round 1 (2026-12-11)
+
+Two P1s and six P3s, all fixed on `q4-timeline` (the fixes are described in place above).
+
+| Finding | Fix | Red-proof (mutation: failing assertions) |
+|---|---|---|
+| P1: `render` called `RasterizeAtSceneTime` for every window render, bypassing the `Rasterize()` seams of AgentRenderAsyncTest (18), AgentProposeRenderTest (2), PainterPreviewTest (4) | `RasterizeAtSceneTime` only for a time-varying scene, `RequestProductionRender`'s test. Every Job seam in the three suites now wraps both calls, and their controller-attached cases run again on a time-varying scene (an unbaked, hidden simulated mesh: the same images): AgentRenderAsyncTest's whole suite twice, AgentProposeRenderTest's pre-S2 hardening, PainterPreviewTest's render-owns-scene refusal | The seams' `RasterizeAtSceneTime` bypassing the seam: exactly the reviewer's 18 / 2 / 4 failures, now in the time-varying passes. The first version again (every window render through `RasterizeAtSceneTime`): the three suites stay green, as they must now. `render` back to `Rasterize()` alone: "Q4 MONEY: render draws the moment the playhead shows" |
+| (found by the fix) `SceneBindsSimulatedMesh` let a later object clear an earlier match (`EnumerateObjects` ignores the callback's stop), so a scene whose last object by name was not simulated read as static: the window's production render posed it at the start, and its Play button hid. Pre-existing | `found` only ever set | The old assignment: "Q4 MONEY: render draws the moment the playhead shows" (7.153 at 0 and at 10) |
+| P1: the lease restored over the user's Cmd-Z after a harness play ran to its end | A stopped clock's last shown time is where the harness left the playhead | Without it: "Q4 MONEY: revoke after the harness's playback ran to its end leaves the user's Cmd-Z alone" (8, the user's Cmd-Z had put it at 1) |
+| P3: `EndHarnessRunLocked_` recorded the left time before its clamp | After it | Before it: "Q4 MONEY: the clamp was the harness's own: the session's end still gives the user their 2" (5) |
+| P3: a looping harness play kept its old range | `PollPlayhead` re-ranges it (`FollowHarnessRangeLocked_`, try-locks only) | Without it: "the window's poll gives the harness's clock the new range" (end 10), "MONEY: it wraps at the new end, never past it" (highest 10) |
+| P3: `stop` could half apply and answer `ok:false` | `stop` is `EndHarnessSession` after the checks: `ok:true, pending:true` when a render holds up the rest (test seam `ForTest_OnHarnessStopAdmitted`) | `ok` tied to finishing: "MONEY: stop answers ok with what is pending" |
+| P3: photon maps | Not regenerated by an agent `render`; doc says so (above) | doc only |
+| P3: `render_job_start` read the playhead apart from the snapshot, unclamped | `ReadAgentSceneSnapshot( ..., &sceneTime )`: one lock, clamped to that snapshot's timeline | Unclamped: "Q4 a job's playhead is clamped to the timeline of its snapshot" (8 with the end at 5) |
+| P3: docs | doc 93 P5's open item and its `sim_seek` paragraph; `timeline.md` reasons `invalid`, `unsupported`, `refused`, `pending`, range following | |
+
+Several mutations shared one build where their assertions are disjoint (the run-out restore, the re-range and
+`stop`; the left-time order and the job clamp). New checks in the section: 136 (was 112).
+
+**Merged with Q2** (master `1fc192774`; six conflicts: this doc, `AgentAppState.cpp`, `AgentMcpAdapter.cpp`, the
+endpoint, adapter and skills tests). Q4 is section 16 (`--q4`; Q2 is 14, Q1/Q3 15).
+- `timeline` in an empty window: listed, so routable (Q2's rule); like `undo` it answers the no-scene message
+  (`IsError`, "close_scene closed the RISE window's scene ..."), not -32601 (tested).
+- A Q2 scene switch: `DropAllSessionsKeeping` reports the kept session's old adapter to `OnSessionClosed`, which
+  ends its playback, its live run and its lease on the old scene (`EndHarnessSession`) before that scene closes
+  (tested: the harness seeks scene a to 0.75 over the user's 0.25, `open_scene` b: the old scene's playhead is back
+  at 0.25 before the window closes it, and on b the session holds nothing). Red-proof: `OnSessionClosed` without
+  `EndHarnessSession`: that check fails (0.75). The other sessions dropped there take the same path.
+- `app_state`'s `timeline.owner` is Q4's (a harness's live run, or its timeline playback while its clock runs);
+  in an empty window `app_state` is Q2's sceneless answer (no timeline).
+
+**Suites (review round 1, merged tree).** `AgentHarnessEndpointTest` 958 (`--q4` 137, `--q2` 120), `AgentMcpAdapterTest`
+7,603, `AgentLiveReadTest` 404, `AgentLiveCommitTest` 897, `AgentSkillsTest` 631, `AgentCliStdioSuiteTest` (2),
+`SimulationViewportTest` 104, `SimulationHostTest`, `SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest` 430,
+`BuildParityTest` 68, `SimulationSceneSuiteTest` (2), `SimulationToRenderJourneyTest` J1 22, `SceneEditorBasicsSuiteTest`
+(4), `SimulatedPointsGeometryTest` 65, `AgentRenderAsyncTest` 1,702 (two passes), `AgentProposeRenderTest` 592,
+`PainterPreviewTest` 168, `AgentViewModeRenderTest` 833, `AgentFirstSliceTest` 380, `AgentEndToEndAuthoringJourneyTest`
+J11 34, `AgentEvalCheckTest` 1,767, `AgentEvalReplayTest` 270, `AgentSaveSceneTest` 162, `AgentLoopbackHttpTest` 231,
+`SimulatedMeshSuiteTest` (4), `SimulationBakeManagerTest` 418, `AgentFrameStoreIsolationTest` 586, `AgentViewportReadTest`
+463, `AgentStagedBuildTest` 744, `AgentObjectMapTest` 254, `AgentChunkCrudTest` 4,550, `AgentRevertRevisionTest` 187,
+`CallbackOutputRenderScopeTest` 241, J4 20, J7 14, `AgentCompletionHandoffTest` 649, `AgentChatLoopTest` 2,002,
+`FireCachePlaybackTest`, `RenderJobManagerTest` 227, all passing (the suites chosen by grepping `tests/` for every
+class and function this slice changed); `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test
+build.
+### Q5 as built (2026-12-11, branch `q5-view`, pending review)
+
+`view{action, ...}` and `select{category?, name?}`: GuiFull at Commit only. Library: `SceneEditController::
+HarnessApplyView` (the actions, the gates, the activity rows), the view lease (`ReleaseHarnessViewLease`,
+`ProcessHarnessViewLease_` from `PublishHostWindowState`), `NamedView::harnessOwner`; `AgentHarnessEndpoint`
+(`SetViewRequestHook`, `RunViewRequest`, `SubmitViewRequest_`, the release in `OnSessionClosed`);
+`AgentAppState` (the two verbs, `WindowViewCall`, the viewport block shared with `app_state`); `AgentSession::
+SetWindowViewHost`, `ReadPaneCameraFacts`; `AgentRpcPaneCameraJson`; `AgentMcpAdapter` (schemas, routing). App:
+`RISEHarnessEndpointBridge` (`setViewRequestHandler`, `runViewRequest`), `RISEViewportBridge.harnessViewSerial`,
+`RenderViewModel` (`handleHarnessViewRequest`, `harnessViewEpoch`, the poll's re-read), `ContentView` and
+`MultiPaneViewport` (re-read on the epoch). Guides `skills/tools/{view,select}.md`.
+
+**The verb shape (decision).** Two verbs, not eleven: `view` with an `action` enum (`free_fly`, `scene_camera`,
+`named_restore`, `home`, `set_home`, `axis`, `mode`, `named_capture`, `named_update`, `named_delete`,
+`named_promote`) and `select`. One schema costs 1,856 bytes where eleven near-identical tools would cost several
+times that, and a harness reads one guide. Each action takes only its own arguments: the handler refuses any other
+key with `-32602` naming the ones the action takes (the adapter's strict check already refuses a key no action
+takes, nested `camera.*` included). `select` is apart because it is not a view: it is what the inspector shows.
+
+| action | arguments | the user's control it is | writes the document |
+|---|---|---|---|
+| `free_fly` | `pane`, `camera` | Enter Free-Fly; at a pose: the free-fly pose (`SetViewportPose`) | no |
+| `scene_camera` | `pane`, `name` | the pane's vantage menu: Scene Camera / a named scene camera (pane 0 refuses `name`: it shows the active camera, which `select` changes, as the menu has no camera list for pane 0) | no |
+| `named_restore` | `pane`, `name` | the Named Views panel's restore (pane 0: free-fly at the view's pose); another pane follows the view | no |
+| `home` / `set_home` | `pane` | the navigation ball's Home / Set Home | no |
+| `axis` | `pane`, `axis` | the navigation ball's axis nubs | no |
+| `mode` | `pane`, `mode`, `xray` | the render-mode menu (per pane) and the X-ray toggle | no |
+| `named_capture` / `named_update` / `named_delete` | `name` | the Named Views panel (capture is pane 0's view, as the panel's) | no |
+| `named_promote` | `name`, `cameraName` | the panel's Promote: a camera chunk, made active | **yes**: one undo step, attributed |
+| `select{category, name}` | | an outliner pick; a camera pick makes it the active camera | no (the active camera is live state, not the document: the user's own pick is not undoable either) |
+
+- **`camera` is `render{camera}`'s form**, so a `viewportCamera.cameraArgument` from `render` or `read_viewport`
+  passes straight in. Parts left out keep the pane's current EFFECTIVE pose (the user's orbit and roll included,
+  as P6 reports it), and the orientation fields are zeroed, so the pose set IS location / lookat / up. `fov` is
+  for a pinhole camera only; a degenerate pose (eye on the look-at point, up along the view) is refused.
+- **Named views by name.** The panel allows twins; `named_update`, `named_delete` and `named_promote` refuse an
+  ambiguous name (`ambiguous`), `named_capture` a taken one (`name_taken`). `named_restore` and `render{view}`
+  take the same names; `render{view}` takes the first of twins (`FindNamedViewPose`), as before.
+- **The user's named views are the user's.** Named views are session state with no undo and are never saved, so a
+  harness may restore or promote any, but update or delete only one a harness captured (`user_view` otherwise),
+  in the spirit of owner ruling 2. `NamedView::harnessOwner` records who captured it; the user's own panel
+  actions are unchanged.
+- **Rasterizer, film, animation and scene-variant picks are not offered by `select`**: picking one ACTIVATES it
+  (a film preset even writes the document, without an undo step; a variant re-derives the scene). They are
+  scene changes; the edit verbs are the way. The schema's `category` enum leaves them out (`-32602`).
+- **Every answer is the resulting view**: `viewportCamera` of the pane (one parked read, as `read_viewport`'s, so
+  `read_viewport` straight after agrees) and `app_state`'s `viewport` block (`ViewportJson`, now shared); a
+  promote adds `camera`, `headVersion` and the Edit menu's `undo`; a camera `select` adds the primary pane's
+  `viewportCamera`. `app_state`'s `selection` shows a harness's `select` at once (the board is updated on the
+  main thread that the poll writes it from).
+
+**The main-thread route (decision).** View state is the window's main thread's (the user's view controls run
+there; the named-view list has a single writer, which `UpdateNamedView`'s identity check relies on; the selection
+is main-thread state, Q3). So the change runs there, the way Q2's scene requests are decided there, and nothing
+of it runs on the endpoint's thread:
+- The serve thread posts the request through the view-request hook (the GUI posts to its main queue and returns)
+  and waits at most `kViewRequestWaitMs` (5 s) for the window to TAKE it, holding the server's session lock and no
+  other. Every host-thread entry that takes that lock (Stop, SetAccess, AttachScene, DetachScene, SceneLoadFailed)
+  holds Q2's scene-request block, which now abandons a waiting view request too and refuses new ones at once, so
+  the main thread never waits behind one. A request not taken in time is abandoned; the window's late run of it
+  does nothing (`window_busy`, retriable, nothing changed).
+- Once taken (`RunViewRequest`, main thread) it runs `HarnessApplyView` against the controller the request was made
+  of (another scene: refused), with the user's own setters; the serve thread waits for it at most
+  `kViewRunWaitMs` (10 s; the setters park one pass each), past which it answers `unknown_outcome`.
+- Because the user's gestures and a harness's view change run on the same thread, no gesture can begin while one
+  runs; the gate (`user_gesture`, `transaction_open`) only has to look before it starts. Revoke runs on that thread
+  too, so nothing of a view request lands after Revoke returns (a request queued behind it finds itself abandoned).
+- The window refuses on its own while a dialog or sheet is up, while it shows no scene, and while a render owns the
+  scene (`window_busy`, the reason in the message); the library refuses `render_owns_scene`, `user_gesture`
+  (pointer down, a gizmo drag, a property or timeline scrub, an open edit), `transaction_open`, `scene_closing`.
+- The window re-reads what it shows of the view after a run that changed it (`harnessViewSerial`): the mode and
+  x-ray mirrors, the inspector, outliner and Named Views panel (`propertyRefresh`), the pane strips
+  (`chromeRefresh`).
+
+**Production renders and refinement.** A view change restarts the viewport's progressive refinement, as the user's
+own orbit does (the setters cancel and park the pass). While a production or agent render owns the scene every
+action is refused, retriable; the render is never parked or cancelled for a view change.
+
+**The view lease (decision: yes, as Q4's playhead lease, for everything that is view state).** What a harness
+changes of the view is the user's, lent: each visible pane's binding and pose, each pane's mode, x-ray, the home
+view and the active scene camera. Before a harness's first change the controller keeps the user's view; each
+session that changes it holds the lease. When the last holder ends (every way a session ends reaches
+`OnSessionClosed`: disconnect, expiry, Revoke, an access change, a scene switch), the window's next poll (its main
+thread) gives the view back, PART BY PART: a part that is still as the harnesses left it goes back to the user's; a
+part changed since (by the user's hand, or by an edit or undo that re-derived the scene and reset the active camera)
+is theirs now and stays. A part changed that way between two harness changes becomes the value given back for it.
+A layout switch alone moves no view (only the panes both layouts show are compared). Not leased: the selection,
+named views a harness captured (they stay, useful to the user), and a promoted camera (a document edit: Cmd-Z).
+Before this round the lease compared the whole view at once; the gate's first run showed why that is wrong: the
+harness's own `undo` of a promote reset the active camera, the whole-view rule then took the harness's free-fly view
+for the user's, and "gave it back" at the end.
+
+**Activity.** Every accepted view or select call is a row in the Harness activity list (`verb` `view` or `select`,
+`summary` what changed, e.g. "free_fly pane 0 (posed)"), recorded as P5's seeks are: a run of them by one session is
+one row with a count (`RecordAgentActivity` now groups `view` and `select` whatever each changed, as `sim_seek`).
+A promote's row is its attributed commit's: "claude-code: view named_promote cam_x" in the Edit menu and the list.
+
+**`render{view}` and `view` agree.** The names are the same store (`FindNamedViewPose`). The gate found that
+`render{view:X}` beside a viewport showing X answered `sameView:false` whenever the view's stored up was not
+perpendicular to its viewing direction (a view captured from any camera that looks down or up: the stored up stays
+"0 1 0", the viewport reports the frame's up). `SameCameraPose` (P6) now compares up as the frame uses it (its part
+across the viewing direction, normalized), which is the same frame; a roll still differs.
+
+**Headless** has no viewport: both verbs are hidden (Headless, GuiReview and InProcess), as Q2/Q3's window verbs are.
+They are not in `kToolDefs` (frozen), so the P6 parity pin is untouched (external-only verbs, like `undo`). The
+working guide does not name them: it must name only verbs both classes can call, and it is at 8,187 bytes.
+
+**Only a real window can show:** the main-queue hop and the panels' refresh (the inspector, outliner, Named Views
+panel and pane strips re-reading on `harnessViewEpoch`), the dialog refusal, the Edit menu relabelling after a
+promote, and the lease's restore at the real poll. The library half of each is tested with a thread playing the
+window.
+
+**`tools/list`** (GuiFull gate 80,000): GuiFull/Commit 64 tools, 69,697 bytes (+2,498: `view` 1,856, `select` 642);
+Headless/Commit 58, 65,396; Headless/Read 58, 66,353; Headless/Propose 41, 46,961; GuiReview 22, 29,141 (unchanged).
+
+**Red-proofs** (temporary edits on top of the commit, reverted with `git checkout -- src`; several in one build
+where their assertions are disjoint).
+
+| Mutation | Failing assertions |
+|---|---|
+| The gate without its pointer-down check (alone: still refused by the open-composite check, two layers) and without the open-edit check | "Q5 MONEY: a view change during the user's orbit drag" (the free-fly landed under the drag), and the checks after it that assume pane 0 untouched |
+| The user-view ownership check removed | "Q5 MONEY: the user's own named view is neither overwritten nor deleted", "named_delete removes a harness's view" (the user's twin went first) |
+| The selection board not updated after a select | "Q5 MONEY: select picks the object; app_state shows it at once" |
+| `view` / `select` not grouped in the activity list | "Q5 MONEY: the view calls are in the Harness activity list, grouped (20 rows ...)" |
+| `SameCameraPose` compares the stored up again | "Q5 MONEY: render{view} takes the name view{named_capture} made, and draws the view named_restore shows (sameView)" |
+| A request not taken in time left pending (no abandon, no reset) | "Q5 MONEY: the window's late run of an abandoned request does nothing", and the three cancellation checks' late runs |
+| `OnSessionClosed` does not release the lease | every lease check ("at the window's next poll the user's view is back", "Revoke gives the user's view back", ...) |
+| The promote's attribution note removed | "Q5 the step is labelled with the client's name" (the step read "Add Camera"), the activity count |
+| The scene-request block does not abandon a view request | "Q5 MONEY: an access change / Revoke / a scene switch abandons a waiting view request at once" (each 20,001 ms: the host thread waited behind it) |
+| The per-action argument check removed | "Q5 MONEY: an argument that does not belong to the action is -32602" (`home{name}` ran) |
+| The lease's end all-or-nothing again | "Q5 MONEY: ... and the part the user did not touch (the home view) is given back" |
+| The lease's take replaces the user's view wholesale again | "Q5 (premise) no lease; pane 0 on the scene camera", "Q5 MONEY: at the window's next poll the user's view is back" |
+| `view` / `select` routable for Headless | `AgentMcpAdapterTest` "Q5 Headless/Commit hides view and select", "S3 Headless/Commit advertises the expected tool count" |
+| The poll does not process the lease | every lease check |
+
+Not red-proved separately: the early `render_owns_scene` refusal (the setters refuse behind a render too, and the
+`refused` path re-asks why: two layers), the `transaction_open` check, and the window's own refusals in
+`RenderViewModel` (no seam without a window; the bridge passes them through, tested with the stand-in window).
+
+**Suites (final tree).** `AgentHarnessEndpointTest` 907 (`--q5` 91), `AgentMcpAdapterTest` 7,714, `AgentLiveReadTest`
+425 (the audit calls `view` and `select`, the window's part included: its hook runs the request on the calling
+thread), `AgentLiveCommitTest` 897, `AgentSkillsTest` 632, `AgentCliStdioSuiteTest` (2 sub-suites),
+`AgentViewportReadTest` 463, `ViewportPaneSchedulerTest` 909, `ViewportConfigAndPoseSuiteTest` (3),
+`SceneEditTransactionTest` 275, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68, all passing;
+`tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or RISE sources in the Xcode
+`RISE-GUI` Development build.
+
+### Q5 review fix (2026-12-11)
+
+**P1: ending a session could overwrite a pane the user set up after a layout switch.** The lease compared only the
+panes both layouts showed (`min(visible)`) but restored every pane shown at the end, so Single -> harness free-fly ->
+the user's Quad with pane 2 in free-fly -> session end put pane 2 back on the scene camera. Now every one of the four
+panes is compared and merged, shown or hidden, and only a part still as the harnesses left it is given back. A pane
+the layout hides at the end is given back too, unless the user changed it since (the P2 the review noted: a hidden
+pane the harness changed was never given back): its config is written as its setters would write it
+(`RestoreHiddenPane_`; the setters refuse a hidden pane), and it shows the user's view when it is shown again. A
+hidden free-fly pane whose config is waiting to be realized is read from its config, not its stale slot.
+
+**P2: named views are the capturing session's.** `named_update` / `named_delete` accept only a view this session
+captured (`not_yours` for another harness's) that the user has not updated since (the panel's Update makes it the
+user's: `user_view`). Restore and promote stay open to any view.
+
+**Flake.** "the view given back is the one the user set last" read the pose through `GetViewportPose`, which try-locks
+the scene and answers "no pose" while a pass holds the lock (the restore just before kicks a pass). The Q5 section now
+reads pane state through `ForTest_HarnessViewPane` (the lease's own capture, blocking on the scene lock), except behind
+a held render, where the lock is the render's. Ten runs of `--q5` since: no failure. (The user's own `SnapViewToAxis`
+and `GetPaneVantage` try-lock the same way; not changed here.)
+
+**Tests and red-proofs.** `AgentHarnessEndpointTest` `--q5` steps 7-9: the reviewer's repro, the hidden pane, and the
+two named-view owners.
+
+| Mutation | Failing assertions |
+|---|---|
+| The merge looks at pane 0 only (the old `min(visible)` in the repro) | "Q5 MONEY (review P1): ending the session leaves the pane the user set up after a layout switch as they set it" |
+| Hidden panes skipped at the restore | "Q5 MONEY (review P2): a hidden pane the harness changed is given back (mode wireframe, was normals)", "... and shows the user's view when the user shows it again" |
+| No `not_yours` check | "Q5 MONEY (review P2): another session's capture is not yours to update or delete" |
+| The panel's Update does not make the view the user's | "Q5 MONEY (review P2): a view the user updated is theirs now" |
+
+**Merged with master `5e69a0a52` (Q4 `timeline` and the undo work).** Conflicts were all additive (both slices'
+verbs in the known-tool list, routing, compact texts, schemas, the S3 roster and counts, the skills lists, this doc);
+`IsAgentAppStateVerb` takes `timeline`, `view` and `select`. On session end `OnSessionClosed` ends the session's
+playback and gives the playhead back (Q4's `EndHarnessSession`) and releases the view lease (the window's next poll
+gives the view back). Activity grouping covers both: Q4's `timeline` rows group by their action (`subject`), `sim_seek`,
+`view` and `select` group whatever each changed. New check: `--q5` step 10 (the Q5 scene now has an animation): one
+session seeks the playhead and moves the view; its end gives back both (red-proved: without `EndHarnessSession` the
+playhead stays at 6.5). `tools/list` after the merge: GuiFull/Commit 65 tools, 70,803 bytes (gate 80,000); Headless
+and GuiReview unchanged.
+
+**Gate (fix round and merge, final tree).** `AgentHarnessEndpointTest` 1,066 (`--q5` 109, `--q4` 137; `--q5` ten
+times clean before the merge), `AgentMcpAdapterTest` 7,765, `AgentLiveReadTest` 437, `AgentSkillsTest` 633,
+`AgentViewportReadTest` 463, `ViewportPaneSchedulerTest` 909, `ViewportConfigAndPoseSuiteTest` (3),
+`AgentRenderAsyncTest` 1,702, `AbiAndCodeInvariantsTest` 430 (without `.dd`), `BuildParityTest` 68;
+`tools/harness_stress.py` 72 checks. No warnings in `make all`, any test build, or RISE sources in the Xcode
+`RISE-GUI` Development build.
+
 ### Q6 as built (2026-12-11, branch `q6-render-sim`, pending review)
 
 The window's Render Animation, Render Region, the Simulations panel's Resume, Reset and Record, for a harness. No new
@@ -995,3 +1384,28 @@ animation job's frames carry their own times and should not take `sceneTime`.
 generation, also one the user baked, as the window's Record does and as `sim_bake{force}` may (doc 93 P1's
 residual). A harness's record first sets the run up with its validation cases, which can approach the 20 s setup
 bound for an expensive liquid (P5's limits apply; such a simulation is better baked).
+
+### Q6 merged with Q4 and Q5 (master `d313e0fd2`), coordinator rulings
+
+- **Rulings.** Region jobs render at the scene time Q4 gives still jobs; animation frames keep their own times. No
+  movie output (frames only). A record replacing a user's cache is accepted, as the window's Record and
+  `sim_bake{force}` do; `sim_live_start`'s guide hook says so.
+- **Render jobs.** `RenderJobManager` conflicts resolved so the worker renders a region at `job.sceneTime` (the scene
+  posed there, as `rasterizeRegion...:atSceneTime:` does: `SetSceneTimeForPreview` + `SetSceneTime`, then
+  `RasterizeRegion`), a still with Q4's `RasterizeAtSceneTime`, and an animation's frames with their own times: an
+  animation job records no `sceneTime` (not in `job.json`, `job.hasSceneTime` false).
+- **Live reset and record under Q4's timeline rules.** `HarnessLiveStart` keeps Q4's additions: the caller's own
+  `timeline` playback gives way to the run, `HarnessMayDrive_` refuses another session's timeline playback, and the
+  attach takes the playhead lease (`TakeLeaseLocked_`). A replacing run (reset, or record of an attached run) ends the
+  old one through `EndHarnessRunLocked_`, which leaves the lease's `mHarnessLeftTime` where the old run put the
+  playhead back, then attaches under the same lease owner, so the session's end still puts the playhead back where
+  the user had it.
+- **Tests added at the merge.** `RenderJobManagerTest` [11]: region jobs at scene times 0 and 1 of the moving box
+  differ ("MONEY: a region renders at its job's scene time"); an animation job records no scene time.
+- **Gate (merged tree, one run).** `AgentHarnessEndpointTest` 1,091 (`--q4` 137, `--q5` 109), `AgentMcpAdapterTest`
+  7,873, `AgentLiveReadTest` 437, `AgentSkillsTest` 633, `AgentCliStdioSuiteTest` (2), `AgentRenderAsyncTest` 1,702,
+  `RenderJobManagerTest` 276, `SimulationBakeManagerTest` 439, `AbiAndCodeInvariantsTest` 430, `BuildParityTest` 68,
+  and the simulation and fire suites of the first gate (`FireSolverTest` without `RISE_MEDIA_PATH`), all passing;
+  `tools/harness_stress.py` 72 checks. No warnings in `make all` or any test build.
+- **`tools/list` (merged).** GuiFull/Commit 65 tools, 71,719 bytes (gate 80,000); Headless/Commit 58, 66,051;
+  Headless/Read 58, 67,008 (gate 68,000); Headless/Propose 41, 47,616; GuiReview/Propose 22, 29,141.

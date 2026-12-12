@@ -104,6 +104,21 @@ typedef NS_ENUM(NSInteger, RISEHarnessSceneRequestKind) {
 /// Doc 94 Q2: an accepted open failed to load (the harness is told).
 - (void)sceneLoadFailed;
 
+/// Doc 94 Q5: the window's handler for a harness's view / select call.
+/// Called on the MAIN queue with a request id; it must answer promptly with
+/// -runViewRequest:... (the harness waits at most 5 s for it to be taken).
+- (void)setViewRequestHandler:(void (^ _Nullable)(uint64_t requestId))handler
+    NS_SWIFT_NAME(setViewRequestHandler(_:));
+
+/// Doc 94 Q5: carry out view request `requestId` now, on the main thread, with
+/// the user's own view setters.  `refusal` non-empty: the window refuses
+/// (`retriable` when it passes).  YES when the view changed: re-read what the
+/// window shows of it (modes, x-ray, pane chrome, named views, selection).
+- (BOOL)runViewRequest:(uint64_t)requestId
+               refusal:(NSString *)refusal
+             retriable:(BOOL)retriable
+    NS_SWIFT_NAME(runViewRequest(_:refusal:retriable:));
+
 @end
 
 NS_ASSUME_NONNULL_END

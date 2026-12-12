@@ -55,7 +55,8 @@ namespace RISE
 	class IJobPriv;
 	class SceneEditController;   // Facet 5 slice 1b: LIVE mode routes ProposePatch through the controller's render-safe edit path (fwd-decl only -- no header dep)
 
-	namespace Agent { class InMemoryRasterizerOutput; }   // preview-render: cached sink for read_image's maxEdge downscale (fwd-decl only -- no header dep)
+	namespace Agent { class InMemoryRasterizerOutput; }
+	namespace Agent { struct WindowViewCall; }   // doc 94 Q5: AgentAppState.h   // preview-render: cached sink for read_image's maxEdge downscale (fwd-decl only -- no header dep)
 
 	namespace Agent
 	{
@@ -2943,6 +2944,12 @@ namespace RISE
 			bool HasWindowSceneHost() const { return static_cast<bool>( mWindowSceneHost ); }
 			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).
 			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel );
+			//! Doc 94 Q5: how a Full-control session asks the window to change its view or selection
+			//! (view, select).  The call (AgentAppState.h: the request, the asking label, the answer) is
+			//! carried out on the window's main thread within a bounded wait.  GuiFull sessions only.
+			typedef std::function<void( WindowViewCall& )> WindowViewHost;
+			void SetWindowViewHost( WindowViewHost host ) { mWindowViewHost = std::move( host ); }
+			const WindowViewHost& GetWindowViewHost() const { return mWindowViewHost; }
 			//! The same checks without a session (doc 94 Q2 follow-up: a window with no scene open): the
 			//! path through the jail on `rootPin` (unset: refused with `noRootMessage`), then `host`.
 			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const std::string& label,
@@ -8743,6 +8750,9 @@ namespace RISE
 			//! camera if the park was refused.  Never changes the scene.
 			bool ReadCameraFacts( const AgentRenderParams& params, ViewportCameraFacts& viewport,
 			                      AgentRenderCameraFacts& render ) const;
+			//! Doc 94 Q5: the camera `pane` shows, in one parked read (what read_viewport reports for it).  False
+			//! when there is no controller or the park was refused (`out.reason` says why).
+			bool ReadPaneCameraFacts( unsigned int pane, ViewportCameraFacts& out ) const;
 
 			//! Toolkit slice 1 (read_viewport): fetch the CURRENT live
 			//! interactive GUI viewport's pixels as PNG bytes -- the exact
@@ -9991,6 +10001,7 @@ namespace RISE
 			std::string           mDeclaredScenePath;
 			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
 			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
+			WindowViewHost        mWindowViewHost;     //!< doc 94 Q5: SetWindowViewHost (GuiFull only)
 			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoProjectRoot
 			bool                  mDeclaredNoRoot = false;
 			//! Doc 92 S10 (fix round P1): set once this session's first in-place

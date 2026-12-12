@@ -5,7 +5,7 @@ Full reference for the `render_job_start` tool. The short description in tools/l
 
 ## Description
 
-Starts a production render of a SNAPSHOT of the current head in a separate `rise` process, so it is not bound by `render`'s 256 px / 16 spp preview caps and never blocks this session. Returns at once with `{ok, jobId, job}`; poll `render_job_wait` (bounded by the session's wait cap: 5 s over HTTP, 25 s over stdio) until `completed` is true. Edits made meanwhile do not affect the job; `job.snapshotHeadVersion` names the head it rendered.
+Starts a production render of a SNAPSHOT of the current head in a separate `rise` process, so it is not bound by `render`'s 256 px / 16 spp preview caps and never blocks this session. Returns at once with `{ok, jobId, job}`; poll `render_job_wait` (bounded by the session's wait cap: 5 s over HTTP, 25 s over stdio) until `completed` is true. Edits made meanwhile do not affect the job; `job.snapshotHeadVersion` names the head it rendered. In a RISE window the job renders the moment the playhead shows (as the window's own render does), recorded as `job.sceneTime`; move it first with `timeline{action:"seek"}`. Headless, it renders the animation's start.
 
 The result is delivered under the project root's `rendered/` folder: `rendered/<scene>-<jobId>.<ext>` by default, or the name given in `output`. A scene with denoising on also gets `<name>_denoised.<ext>`. A file is never overwritten: an existing target refuses the start, and one that appears while the job runs fails the delivery.
 

@@ -22,6 +22,7 @@
 #include "../Parsers/ChunkParserRegistry.h"
 #include "../Interfaces/IJobPriv.h"
 #include "../Interfaces/IRasterizer.h"
+#include "../Interfaces/IScenePriv.h"
 #include "../Interfaces/ILogPriv.h"
 #include "../Interfaces/IProgressCallback.h"
 #include "../Utilities/MediaPathLocator.h"
@@ -34,6 +35,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -824,7 +826,14 @@ namespace RISE
 			rast->AddRasterizerOutput( sink );
 			WorkerProgress_ progress( status );
 			pJob->SetProgress( &progress );
+			// Doc 94 Q4: a window's job renders the moment its playhead showed, as the window's own production
+			// render does: keyframes posed there (the animator), photon maps regenerated there, and simulated
+			// geometry and time-varying media installed there (the prepared path's nominal time).  Doc 94 Q6:
+			// a region renders at that moment too (the window's rasterizeRegion...:atSceneTime:); an animation's
+			// frames carry their own times and ignore it.
 			bool ok = true;
+			const JsonValue* sceneTime = job.find( "sceneTime" );
+			const bool atTime = sceneTime && sceneTime->isNumber() && std::isfinite( sceneTime->asNumber() );
 			if( status.framesTotal ) {
 				for( std::uint64_t f = frameFirst; ok && f <= frameLast; f += frameStep ) {
 					status.Write( "running", static_cast<double>( status.framesDone ) / status.framesTotal );
@@ -833,9 +842,22 @@ namespace RISE
 				}
 				status.Write( "running", ok ? 1.0 : static_cast<double>( status.framesDone ) / status.framesTotal );
 			} else if( region.isArray() && region.size() == 4 ) {
+				if( atTime )
+					if( const IScene* scene = pJob->GetScene() ) {
+						scene->SetSceneTimeForPreview( sceneTime->asNumber() );
+						scene->SetSceneTime( sceneTime->asNumber() );
+					}
 				ok = pJob->RasterizeRegion( static_cast<unsigned int>( region.at( 0 ).asNumber() ), static_cast<unsigned int>( region.at( 1 ).asNumber() ),
 					static_cast<unsigned int>( region.at( 2 ).asNumber() ), static_cast<unsigned int>( region.at( 3 ).asNumber() ) );
-			} else ok = pJob->Rasterize();
+			} else if( atTime ) {
+				const double t = sceneTime->asNumber();
+				if( const IScene* scene = pJob->GetScene() ) {
+					scene->SetSceneTimeForPreview( t );
+					scene->SetSceneTime( t );
+				}
+				ok = pJob->RasterizeAtSceneTime( t );
+			}
+			else ok = pJob->Rasterize();
 			pJob->SetProgress( nullptr );
 			if( !ok ) {
 				status.Write( "failed", status.framesTotal ? static_cast<double>( status.framesDone ) / status.framesTotal : 0,
@@ -1338,6 +1360,8 @@ namespace RISE
 			jj.set( "scene", JsonValue::MakeString( ( dir / kSceneFile ).string() ) );
 			jj.set( "sceneFile", JsonValue::MakeString( request.sceneFile ) );
 			jj.set( "sceneDirectory", JsonValue::MakeString( request.sceneDirectory ) );
+			if( !request.animation && request.hasSceneTime && std::isfinite( request.sceneTime ) )   // doc 94 Q4 (not Q6 frames)
+				jj.set( "sceneTime", JsonValue::MakeNumber( request.sceneTime ) );
 			jj.set( "ownerPid", JsonValue::MakeString( std::to_string( Simulation::CurrentProcessId() ) ) );
 			jj.set( "ownerStamp", JsonValue::MakeString( std::to_string(
 				Simulation::ProcessStartStamp( Simulation::CurrentProcessId() ) ) ) );
@@ -1376,6 +1400,9 @@ namespace RISE
 			e->info.clamped = report.clamped;
 			e->info.snapshotUuid = request.snapshotUuid;
 			e->info.snapshotRevision = request.snapshotRevision;
+			// Doc 94 Q6: an animation's frames carry their own times; it renders at no one scene time.
+			e->info.hasSceneTime = !request.animation && request.hasSceneTime && std::isfinite( request.sceneTime );
+			e->info.sceneTime = e->info.hasSceneTime ? request.sceneTime : 0;
 			e->info.plannedOutput = request.animation ? stem + "####" + format->ext : stem + format->ext;
 			e->info.animation = request.animation;
 			e->info.frameStart = request.frameStart;

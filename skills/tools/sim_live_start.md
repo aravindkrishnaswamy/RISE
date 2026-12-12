@@ -1,5 +1,5 @@
 # sim_live_start
-> hook: Run an interactive simulation live in the app viewport (no cache is written).
+> hook: Run an interactive simulation live in the app viewport; record:true also writes its cache, replacing it (a user bake too), as the window's Record and sim_bake{force} do.
 
 Full reference for the `sim_live_start` tool. The short description in tools/list carries the gotchas; this is the long form.
 

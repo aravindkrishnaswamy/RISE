@@ -180,6 +180,8 @@ struct Window
 		s.job = job; s.controller = controller; s.scenePath = path;
 		endpoint.AttachScene( s );
 		endpoint.ForTest_SetSessionHook( [this]( AgentSession& a ) { a.SetSessionLabel( "harness:audit#1" ); last = &a; } );
+		// Doc 94 Q5: the window takes a view request at once, on the calling thread (here: the audit's).
+		endpoint.SetViewRequestHook( [this]( std::uint64_t id ) { endpoint.RunViewRequest( id, std::string(), true ); } );
 		AgentHarnessEndpoint::StartOptions opt;
 		opt.recordDir = ScratchDir() + "/rec";
 		std::filesystem::create_directories( opt.recordDir );
@@ -357,6 +359,11 @@ static const AuditCall kAudit[] = {
 	{ "read_log",        "{\"since\":0,\"limit\":5}", true, "" },
 	{ "undo",            "{}", true, "", "\"undone\"" },
 	{ "redo",            "{}", true, "", "\"redone\"" },
+	// Doc 94 Q4: the window's transport (the play reads whether the scene animates, the answer the range).
+	{ "timeline",        "{\"action\":\"seek\",\"time\":0.0}", true, "", "\"changed\":true" },
+	{ "timeline",        "{\"action\":\"play\",\"fps\":30}", true, "", "\"owner\":\"you\"" },
+	{ "timeline",        "{\"action\":\"pause\"}", true, "" },
+	{ "timeline",        "{\"action\":\"stop\"}", true, "", "\"animated\":true" },
 	{ "save_scene",      "{}", true, "" },
 	{ "save_scene",      "{\"copyTo\":\"copy.RISEscene\"}", true, "" },
 	{ "save_scene",      "{}", true, "" },
@@ -366,6 +373,23 @@ static const AuditCall kAudit[] = {
 	{ "open_scene",      "{\"path\":\"missing.RISEscene\"}", false, "" },
 	{ "new_scene",       "{\"path\":\"q2_new.RISEscene\"}", false, "" },
 	{ "close_scene",     "{}", false, "" },
+	// Doc 94 Q5: the window's view and selection.  This window runs a view request at once, on the calling
+	// thread (its hook plays the main queue), so the audit sees the window's part too.
+	{ "view",            "{\"action\":\"free_fly\"}", true, "", "\"source\":\"free_fly\"" },
+	{ "view",            "{\"action\":\"free_fly\",\"camera\":{\"location\":\"0 2 6\",\"lookat\":\"0 0 0\"}}", true, "" },
+	{ "view",            "{\"action\":\"axis\",\"axis\":\"-z\"}", true, "" },
+	{ "view",            "{\"action\":\"set_home\"}", true, "" },
+	{ "view",            "{\"action\":\"home\"}", true, "" },
+	{ "view",            "{\"action\":\"named_capture\",\"name\":\"aud\"}", true, "" },
+	{ "view",            "{\"action\":\"named_restore\",\"name\":\"aud\"}", true, "" },
+	{ "view",            "{\"action\":\"named_update\",\"name\":\"aud\"}", true, "" },
+	{ "view",            "{\"action\":\"named_promote\",\"name\":\"aud\",\"cameraName\":\"aud_cam\"}", true, "", "\"camera\":\"aud_cam\"" },
+	{ "view",            "{\"action\":\"named_delete\",\"name\":\"aud\"}", true, "" },
+	{ "view",            "{\"action\":\"mode\",\"mode\":\"normals\"}", false, "" },   // no interactive renderer here
+	{ "view",            "{\"action\":\"scene_camera\"}", true, "" },
+	{ "select",          "{\"category\":\"light\",\"name\":\"lamp\"}", true, "" },
+	{ "select",          "{\"category\":\"camera\",\"name\":\"cam\"}", true, "" },
+	{ "select",          "{}", true, "" },
 };
 
 //! Run every call for `access`'s class and fail each one that read live state without the lock.

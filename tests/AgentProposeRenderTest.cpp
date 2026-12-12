@@ -41,6 +41,7 @@
 #include "../src/Library/Agent/Json.h"   // pre-S2 hardening: red-prove the session-local id's exact wire round-trip
 #include "../src/Library/Cst/Cst.h"
 #include "../src/Library/Job.h"
+#include "../src/Library/Simulation/BuiltinSolvers.h"   // doc 94 Q4 review: the time-varying pass
 #include "../src/Library/Interfaces/ICamera.h"
 #include "../src/Library/Interfaces/ICameraManager.h"
 #include "../src/Library/Interfaces/IScenePriv.h"
@@ -91,7 +92,7 @@ static void Check( bool c, const std::string& w )
 // shader chunk precedes the rasterizer (Job::Set*Rasterizer resolves
 // `defaultshader` during the rasterizer chunk's Finalize).  Mirrors the
 // known-good AutoRasterizerTest body so it renders non-black.
-static const char* const kScene =
+static const char* const kSceneStill =
 	"RISE ASCII SCENE 7\n"
 	"standard_shader\n{\n\tname global\n\tshaderop DefaultPathTracing\n}\n\n"
 	"pathtracing_pel_rasterizer\n{\n\tsamples 8\n\tpixel_filter box\n\toidn_denoise false\n}\n\n"
@@ -125,6 +126,17 @@ static const char* const kSceneNoRasterizer =
 	"standard_object\n{\n\tname obj_emit\n\tgeometry quad_emit\n\tmaterial mat_emit\n}\n";
 
 // Write `text` to a temp file and return its path (or "" on failure).
+// Doc 94 Q4 review: the controller-attached tests below run again on a time-varying scene (an unbaked,
+// hidden simulated mesh), which AgentSession renders through Job::RasterizeAtSceneTime: the seams hold there too.
+static std::string g_sceneText = kSceneStill;
+static std::atomic<int> g_atSceneTimeCalls{ 0 };
+static const char* SceneText() { return g_sceneText.c_str(); }
+static const char* const kTimeVaryingChunks =
+	"\ncloth_simulation\n{\n\tname flag\n\tmode interactive\n\tvertices_u 5\n\tvertices_v 5\n\tframes 31\n"
+	"\torigin -0.5 1 0.5\n\tpin u0v0\n\tpin u1v0\n}\n"
+	"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+	"\nstandard_object\n{\n\tname zz_flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_diffuse\n}\n";
+
 static std::string WriteTemp( const char* name, const std::string& text )
 {
 	std::string dir = RISE::TestSupport::ScratchBaseDir();
@@ -278,7 +290,7 @@ static void RunCoreTests()
 {
 	std::printf( "=== AgentProposeRenderTest (Facet 5 slice 0b: propose_patch + render/read_image) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_slice0b.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_slice0b.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the scene to a temp file" );
 
 	std::unique_ptr<AgentSession> session = AgentSession::LoadFromFile( scenePath );
@@ -579,7 +591,7 @@ static void RunCameraOverrideTests()
 {
 	std::printf( "=== AgentProposeRenderTest: camera-pose override (preview-render) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_camera_override.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_camera_override.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the camera-override scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -705,9 +717,17 @@ class ThrowingRasterizeJob : public Job
 public:
 	ThrowingRasterizeJob() : Job(), mThrowOnRasterize( true ) {}
 	void SetThrowOnRasterize( bool on ) { mThrowOnRasterize = on; }
-	bool Rasterize() override
+	// Doc 94 Q4 review: the same seam on both of AgentSession's render calls (a time-varying scene
+	// renders through RasterizeAtSceneTime).
+	bool Rasterize() override { return Seam_( [this]() { return Job::Rasterize(); } ); }
+	bool RasterizeAtSceneTime( Scalar t ) override
 	{
-		const bool base = Job::Rasterize();   // the real render actually runs
+		g_atSceneTimeCalls.fetch_add( 1 );
+		return Seam_( [this, t]() { return Job::RasterizeAtSceneTime( t ); } );
+	}
+	bool Seam_( const std::function<bool()>& baseFn )
+	{
+		const bool base = baseFn();   // the real render actually runs
 		if( mThrowOnRasterize ) {
 			throw std::runtime_error( "ThrowingRasterizeJob: simulated OIDN-class throw from Rasterize()" );
 		}
@@ -721,7 +741,7 @@ static void RunRestoreOnThrowTest()
 {
 	std::printf( "=== AgentProposeRenderTest: P1-A RAII restore-on-throw (Rasterize() throws) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_throw_restore.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_throw_restore.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the throw-restore scene to a temp file" );
 
 	ThrowingRasterizeJob* pJob = new ThrowingRasterizeJob();
@@ -823,7 +843,7 @@ static void RunMalformedCameraOverrideTests()
 {
 	std::printf( "=== AgentProposeRenderTest: P1-B fail-loud camera-override validation (AgentSession belt-and-braces) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_malformed_camera.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_malformed_camera.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the malformed-camera scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -1012,7 +1032,7 @@ static void RunRenderJobIdTests()
 	// nonzero and differ (catches "id never threaded, stays at 0 default").
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_headless.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_headless.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the headless render-id scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1061,7 +1081,7 @@ static void RunRenderJobIdTests()
 	// deterministic window for the poll below to land in.
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_interactive.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_interactive.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the interactive render-id scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1131,7 +1151,7 @@ static void RunRenderJobIdTests()
 	// AgentPreview}.
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_live.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_renderjobid_live.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the live render-id scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1230,7 +1250,7 @@ static void RunPreS2HardeningTests()
 	// routed render must leave CurrentRenderJob().active == false.
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_throw_active_flip.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_throw_active_flip.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the throw-active-flip scene to a temp file" );
 
 		ThrowingRasterizeJob* pJob = new ThrowingRasterizeJob();
@@ -1312,7 +1332,7 @@ static void RunPreS2HardeningTests()
 	// is attached at all (headless) -- covered separately below.
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_disjoint_ids.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_disjoint_ids.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the disjoint-ids scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1380,7 +1400,7 @@ static void RunPreS2HardeningTests()
 	// exact-double-integer range, so this test PASSES.
 	//----------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_wire_roundtrip.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_wire_roundtrip.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the wire-roundtrip scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1432,7 +1452,7 @@ static void RunPreS2HardeningTests()
 // IRasterizer::SetSampleCountOverride/GetSampleCountOverride (implemented
 // on PixelBasedRasterizerHelper, covering the pixel-based rasterizer
 // family: PT, spectral PT, BDPT, VCM) with a capture/apply/restore window
-// around Rasterize() that NEVER touches the retained CST Document.  kScene
+// around Rasterize() that NEVER touches the retained CST Document.  SceneText()
 // authors `pathtracing_pel_rasterizer { samples 8 ... }`, so the pre-
 // override scene-authored count is 8 throughout.
 //////////////////////////////////////////////////////////////////////
@@ -1450,7 +1470,7 @@ static void RunSampleCountOverrideTests()
 	//     line here.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_samples_byteidentity.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_samples_byteidentity.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the byte-identity scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1489,7 +1509,7 @@ static void RunSampleCountOverrideTests()
 	//     effectiveSamples echo.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_samples_restore.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_samples_restore.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the restore scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1540,7 +1560,7 @@ static void RunSampleCountOverrideTests()
 	//     via the same GetSampleCountOverride() readback.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_samples_inplace.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_samples_inplace.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the in-place-mutation scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1567,7 +1587,7 @@ static void RunSampleCountOverrideTests()
 	//      (pSampling==null, no way to tell "authored Sobol" apart from
 	//      "no kernel at all") always rebuilt a FRESH MultiJittered
 	//      kernel -- silently changing the kernel TYPE under the caller.
-	//      Exercised against BOTH the DEFAULT kernel (kScene authors
+	//      Exercised against BOTH the DEFAULT kernel (SceneText() authors
 	//      `samples 8` with no explicit `pixel_sampler`, which
 	//      PixelFilterConfig defaults to "sobol") and an EXPLICIT
 	//      non-default kernel (`pixel_sampler halton`), via the
@@ -1576,7 +1596,7 @@ static void RunSampleCountOverrideTests()
 	//------------------------------------------------------------------
 	{
 		// (c2-i) Default kernel (Sobol): orig=8 -> override(1) -> restore(8).
-		const std::string scenePath = WriteTemp( "rise_agent_samples_kerneltype_sobol.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_samples_kerneltype_sobol.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the Sobol kernel-type scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1772,7 +1792,7 @@ static void RunSampleCountOverrideTests()
 	//     overrides, even though mJob->Rasterize() throws mid-render.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_samples_throwrestore.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_samples_throwrestore.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the samples throw-restore scene to a temp file" );
 
 		ThrowingRasterizeJob* pJob = new ThrowingRasterizeJob();
@@ -1836,7 +1856,7 @@ static void RunDraftQualityTests()
 	//     samples/film/camera overrides above.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_draft_byteidentity.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_draft_byteidentity.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the draft byte-identity scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1872,7 +1892,7 @@ static void RunDraftQualityTests()
 	//     wall-clock (a slow CI machine must not make this flaky).
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_draft_samplescap.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_draft_samplescap.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the draft samples-cap scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1907,7 +1927,7 @@ static void RunDraftQualityTests()
 	//     reported as capped.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_draft_samplesunder.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_draft_samplesunder.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the draft under-cap scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1939,7 +1959,7 @@ static void RunDraftQualityTests()
 	//     never set `quality` at all.
 	//------------------------------------------------------------------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_draft_productiondefault.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_draft_productiondefault.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the production-default scene to a temp file" );
 
 		Job* pJob = new Job();
@@ -1992,7 +2012,7 @@ static void RunDraftCancelTest()
 {
 	std::printf( "=== AgentProposeRenderTest: Toolkit slice 2 draft-quality cancel mid-flight ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_draft_cancel.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_draft_cancel.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the draft-cancel scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2142,7 +2162,7 @@ static void RunLastRenderCompletionSitesTest()
 {
 	std::printf( "=== AgentProposeRenderTest: T4 Last Render completion sites ===\n" );
 	const std::string scenePath =
-		WriteTemp( "rise_agent_t4_last_render.RISEscene", kScene );
+		WriteTemp( "rise_agent_t4_last_render.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the T4 completion scene" );
 
 	Job* pJob = new Job();
@@ -2372,7 +2392,7 @@ static void RunSceneTargetTests()
 {
 	std::printf( "=== AgentProposeRenderTest: Arc 77 Phase 2 (the imagined whole-scene target) ===\n" );
 
-	const std::string scenePath = WriteTemp( "rise_agent_scene_target.RISEscene", kScene );
+	const std::string scenePath = WriteTemp( "rise_agent_scene_target.RISEscene", SceneText() );
 	Check( !scenePath.empty(), "wrote the scene-target scene to a temp file" );
 
 	Job* pJob = new Job();
@@ -2627,7 +2647,7 @@ static void RunSceneInventoryTests()
 
 	// ---- (a) The ORDINARY case: a two-object scene, both visible. -------
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_inventory.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_inventory.RISEscene", SceneText() );
 		Check( !scenePath.empty(), "wrote the inventory scene to a temp file" );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ),
@@ -2961,7 +2981,7 @@ static void RunSceneInventoryTests()
 
 	// ---- (d) A NON-PINHOLE camera fabricates no verdict. ----------------
 	{
-		std::string ortho = kScene;
+		std::string ortho = SceneText();
 		const std::string pin = "pinhole_camera\n{\n\tlocation 0 0 3.5\n\tlookat 0 0 0\n\tup 0 1 0\n\tfov 40.0\n}\n";
 		const std::size_t at = ortho.find( pin );
 		Check( at != std::string::npos, "found the pinhole camera chunk to replace" );
@@ -3800,7 +3820,7 @@ static void RunFrameToneTests()
 		std::remove( scenePath.c_str() );
 	}
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_tone_normal.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_tone_normal.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "Job loads the ordinary scene" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -3837,7 +3857,7 @@ static void RunFrameToneTests()
 	// entirely -- a tonal number off one would be true of the preview and
 	// read as a statement about the scene.
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_tone_suppress.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_tone_suppress.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "Job loads the suppression scene" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -3894,7 +3914,7 @@ static void RunFrameToneTests()
 	// that it is free beside the inventory's own identity pass, so the
 	// comparison is measured rather than asserted.
 	{
-		const std::string scenePath = WriteTemp( "rise_agent_tone_cost.RISEscene", kScene );
+		const std::string scenePath = WriteTemp( "rise_agent_tone_cost.RISEscene", SceneText() );
 		Job* pJob = new Job();
 		Check( pJob->LoadAsciiSceneViaCst( scenePath.c_str() ), "Job loads the tone-cost scene" );
 		std::unique_ptr<AgentSession> session = AgentSession::WrapJob( pJob );
@@ -3986,6 +4006,18 @@ int main()
 	RunSceneTargetTests();   // Arc 77 Phase 2 (2026-08-11)
 	RunSceneInventoryTests();   // Arc 80 (2026-08-12)
 	RunFrameToneTests();        // Arc 81 (2026-08-12)
+	// Doc 94 Q4 review: the controller-attached throw on the RasterizeAtSceneTime path.
+	{
+		std::string e;
+		RISE::Simulation::RegisterBuiltinSolvers( e );
+		g_sceneText = std::string( kSceneStill ) + kTimeVaryingChunks;
+		const int before = g_atSceneTimeCalls.load();
+		std::printf( "=== AgentProposeRenderTest: pre-S2 hardening again, a time-varying scene (Job::RasterizeAtSceneTime) ===\n" );
+		RunPreS2HardeningTests();
+		Check( before == 0 && g_atSceneTimeCalls.load() > 0, "the time-varying pass rendered through RasterizeAtSceneTime (" +
+		       std::to_string( g_atSceneTimeCalls.load() ) + " calls; none before it)" );
+		g_sceneText = kSceneStill;
+	}
 
 	std::printf( "=== AgentProposeRenderTest TOTAL: %d passed, %d failed ===\n", g_pass, g_fail );
 	return g_fail == 0 ? 0 : 1;
