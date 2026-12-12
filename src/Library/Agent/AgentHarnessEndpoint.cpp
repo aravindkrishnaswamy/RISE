@@ -441,11 +441,6 @@ namespace RISE
 				// swap already sees the new scene, never a spurious 503.
 				mDetaching.store( false );
 			};
-			// Doc 94 Q4: the session that asked goes on, but not on the old scene: what it played there (its live
-			// run, its timeline playback) ends, and the playhead it moved goes back, as for every session dropped
-			// here (OnSessionClosed), with the same bound (a render in the way: finished in the background, or
-			// at the old controller's shutdown).
-			if( !keep.empty() && oldController ) oldController->EndHarnessSession( keep );
 			if( keep.empty() ) mServer->DropAllSessions( swap );
 			else {
 				// Doc 94 Q2: the session that asked goes on, with a fresh AgentSession on the new scene.
