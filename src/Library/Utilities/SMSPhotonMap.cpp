@@ -443,6 +443,8 @@ unsigned int SMSPhotonMap::Build(
 	// Accumulate total exitance across all emitters so we can budget
 	// photons proportional to each emitter's power.
 	Scalar totalExitance = 0;
+	std::size_t sourceCount = 0;
+	bool particleSources = false;
 	for( LuminaryManager::LuminariesList::const_iterator i = luminaries.begin(); i != luminaries.end(); ++i ) {
 		if( i->pLum && i->pLum->GetMaterial() && i->pLum->GetMaterial()->GetEmitter() ) {
 			// DL-320: both faces of a double-sided luminary radiate.
@@ -450,7 +452,12 @@ unsigned int SMSPhotonMap::Build(
 			const Scalar area = i->pLum->GetArea() * EmitterSides::FaceCount( twoSided );
 			// DL-431: the luminary's own surface mean, not the emitter's P = Po = 0 estimate.
 			const RISEPel pw = LightSampler::AverageLuminaryExitance( i->pLum ).average * area;
-			totalExitance += LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(pw), area );
+			const Scalar weight = LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(pw), area );
+			if( weight > 0 ) {
+				++sourceCount;
+				particleSources |= SimulatedPointsGeometry::IsPoints( i->pLum->GetGeometry() );
+			}
+			totalExitance += weight;
 		}
 	}
 	const ILightManager* pLm = scene.GetLights();
@@ -458,11 +465,13 @@ unsigned int SMSPhotonMap::Build(
 	for( ILightManager::LightsList::const_iterator m = lightsList.begin(); m != lightsList.end(); ++m ) {
 		const ILightPriv* l = *m;
 		if( l && l->CanGeneratePhotons() ) {
-			totalExitance += ColorMath::MaxValue( l->radiantExitance() );
+			const Scalar weight = ColorMath::MaxValue( l->radiantExitance() );
+			if( weight > 0 ) ++sourceCount;
+			totalExitance += weight;
 		}
 	}
 
-	if( totalExitance <= 0 ) {
+	if( !(totalExitance > 0) || !sourceCount ) {
 		GlobalLog()->PrintEx( eLog_Warning,
 			"SMSPhotonMap::Build:: no emitters with positive exitance — map empty" );
 		return 0;
@@ -481,6 +490,36 @@ unsigned int SMSPhotonMap::Build(
 	// buffers (VCM light-pass pattern).
 	unsigned int numShot = 0;
 
+	// The seed map stores candidate chains, not a flux estimator. A
+	// fractional target must not make a supported particle source
+	// unreachable. Reserve one attempt per positive source, then split
+	// the remainder at cumulative power boundaries so the sum is exact.
+	// Below one attempt per source, draw a uniform subset without
+	// replacement. No particle lights means the historical allocation.
+	std::size_t sourcesLeft = sourceCount;
+	unsigned int allocated = 0;
+	Scalar cumulative = 0;
+	const auto budget = [&]( Scalar weight ) -> unsigned int {
+		if( !(weight > 0) ) return 0;
+		if( !particleSources ) return static_cast<unsigned int>( weight / totalExitance * numPhotons );
+		const auto available = numPhotons - allocated;
+		if( sourceCount > numPhotons ) {
+			const bool take = available && geomRng.CanonicalRandom() * sourcesLeft < available;
+			--sourcesLeft;
+			if( take ) ++allocated;
+			return take ? 1u : 0u;
+		}
+		--sourcesLeft;
+		cumulative += weight;
+		const auto extra = numPhotons - static_cast<unsigned int>(sourceCount);
+		const auto end = !sourcesLeft ? numPhotons :
+			static_cast<unsigned int>(sourceCount - sourcesLeft) +
+			static_cast<unsigned int>(std::min(Scalar(1), cumulative / totalExitance) * extra);
+		const auto attempts = end - allocated;
+		allocated = end;
+		return attempts;
+	};
+
 	// ---- Mesh luminaries ----
 	for( LuminaryManager::LuminariesList::const_iterator i = luminaries.begin(); i != luminaries.end(); ++i ) {
 		if( !i->pLum || !i->pLum->GetMaterial() || !i->pLum->GetMaterial()->GetEmitter() ) {
@@ -496,8 +535,8 @@ unsigned int SMSPhotonMap::Build(
 		const Scalar area = i->pLum->GetArea() * EmitterSides::FaceCount( twoSided );
 		const RISEPel emitterTotal = LightSampler::AverageLuminaryExitance( i->pLum ).average * area;
 
-		const unsigned int target = static_cast<unsigned int>(
-			LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(emitterTotal), area ) / totalExitance * numPhotons );
+		const unsigned int target = budget(
+			LightSampler::PhotonSourceWeight( *i->pLum, ColorMath::MaxValue(emitterTotal), area ) );
 		if( target == 0 ) continue;
 
 		for(unsigned int attempt=0;attempt<target;++attempt) {
@@ -564,8 +603,7 @@ unsigned int SMSPhotonMap::Build(
 		if( !l || !l->CanGeneratePhotons() ) continue;
 
 		const Scalar lightPower = ColorMath::MaxValue( l->radiantExitance() );
-		const unsigned int target = static_cast<unsigned int>(
-			lightPower / totalExitance * numPhotons );
+		const unsigned int target = budget( lightPower );
 		if( target == 0 ) continue;
 
 		unsigned int shotThisLight = 0;
