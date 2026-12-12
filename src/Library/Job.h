@@ -173,6 +173,9 @@ namespace RISE
 		// LoadAsciiSceneViaCst (Model-B: Scene = derive(CST)); null when no CST-load has occurred yet.  Slices 3-4
 		// (edit/save) patch + serialize this.  unique_ptr<fwd-decl> is safe -- Job::~Job is out-of-line (Job.cpp).
 		std::unique_ptr<RISE::Cst::Document>		pCstDocument;
+		//! Doc 94 Q3 leftovers: the map a procedural sky (hosek_wilkie_skylight) installed, held so
+		//! ClearGlobalRadianceMap -- the environment panel's removal -- gives it back rather than none.
+		IRadianceMap*								pProceduralRadianceMap = nullptr;
 
 		// Facet 5 (live co-edit) slice 1a: the optimistic-concurrency identity of the retained CST head.
 		// MINTED on every LoadAsciiSceneViaCst that retains a head ({fresh uuid, 1}); RESET to {0,0} by

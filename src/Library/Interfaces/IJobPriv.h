@@ -560,8 +560,9 @@ namespace RISE
 		//! only when its text is exactly `expectText`, puts `newText` in its place.  An empty `expectText` means
 		//! the chunk is absent now: `newText` is appended at the end as "\n" + chunk + "\n" (ApplyCstFilmEdit's
 		//! insert).  An empty `newText` removes it, only when it is the document's tail "\n" + chunk + "\n" (what
-		//! that insert made).  Returns 1 when done, -1 when it does not apply (the chunk is missing, not unique,
-		//! or holds other text) -- then NOTHING changed: the caller refuses rather than overwrite anything.
+		//! that insert made, matched by its bytes).  Returns 1 when done; -1 when the chunk is missing, not
+		//! unique, or holds other text; -2 when it holds the text but is no longer that tail -- then NOTHING
+		//! changed: the caller refuses rather than overwrite anything.
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual int ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText,
 			const std::string& newText ) = 0;

@@ -812,6 +812,17 @@ namespace
 		"omni_light\n{\nname lgt_two\npower 2\ncolor 1 1 1\nposition 0 -3 0\n}\n\n"
 		"sphere_geometry\n{\nname sph_last\nradius 0.2\n}\n";
 
+	//! kAnchorScene with no `film` chunk (16 of the corpus's scenes have none) and a comment block at the end.
+	std::string FilmlessAnchorScene()
+	{
+		std::string s( kAnchorScene );
+		const std::string film = "film\n{\nwidth 24\nheight 24\n}\n\n";
+		s.erase( s.find( film ), film.size() );
+		s += "spot_light\n{\nname lgt_spot\npower 2\ncolor 1 1 1\nposition 0 2 2\ntarget 0 0 0\ninner 20\nouter 30\n}\n"
+		     "# end comment\n\n";
+		return s;
+	}
+
 	std::string DocText( Job* pJob )
 	{
 		const RISE::Cst::Document* d = pJob->GetCstDocument();
@@ -886,9 +897,11 @@ namespace
 		                            11u, 23u, 37u, 59u, 71u, 97u, 131u, 257u, 613u, 1024u };
 		const int kSteps = 24;
 		int exactSteps = 0, inexactSteps = 0, opsApplied = 0, envOps = 0;
+		const std::string filmless = FilmlessAnchorScene();
+		for( int fixture = 0; fixture < 2; ++fixture )
 		for( const unsigned seed : kSeeds ) {
 			const std::string tmp = TempPath( "entitytemplates_probe.RISEscene" );
-			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Job* pJob = LoadScene( fixture == 0 ? kAnchorScene : filmless.c_str(), tmp );
 			if( !pJob ) { Check( false, "T2f fixture loads" ); return; }
 			{
 				SceneEditController ctrl( *pJob, nullptr );
@@ -926,7 +939,7 @@ namespace
 						ctrl.GetEnvironment( env );
 						const std::string hdri = TempPath( rnd( 2 ) ? "probe_env_a.hdr" : "probe_env_b.exr" );
 						const unsigned envBefore = ctrl.Editor().History().UndoDepth();
-						switch( rnd( 9 ) ) {
+						switch( rnd( 10 ) ) {
 							case 0:  if( !env.hasEnvironment ) ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ); break;
 							case 1:  ctrl.SetEnvironmentScale( 0.5 + 0.25 * rnd( 8 ) ); break;
 							case 2:  ctrl.SetEnvironmentOrient( 10.0 * rnd( 9 ), 15.0 * rnd( 6 ), 0.0 ); break;
@@ -936,6 +949,11 @@ namespace
 							case 6:  ctrl.SetPropertyForCategory( Category::Film, String( rnd( 2 ) ? "width" : "height" ),
 							                                      String( std::to_string( 16 + 4 * rnd( 6 ) ).c_str() ) ); break;
 							case 7:  ctrl.SetPropertyForCategory( Category::Film, String( "pixelAR" ), String( rnd( 2 ) ? "1.5" : "1" ) ); break;
+							case 8: {   // a light template (the Hosek-Wilkie sky among them)
+								const unsigned n = EntityTemplates::Count( Category::Light );
+								if( n ) ctrl.InstantiateEntityTemplate( Category::Light, rnd( n ), nullptr );
+								break;
+							}
 							default: {
 								const FilmPreset* fp = FilmIntrospection::PresetAt( rnd( 2 ) );
 								if( fp ) ctrl.SetSelection( Category::Film, String( fp->label ) );
@@ -950,7 +968,8 @@ namespace
 					if( UndoRedoAllExact( ctrl, pJob, original, why ) ) ++exactSteps;
 					else {
 						++inexactSteps;
-						Check( false, "T2f seed " + std::to_string( seed ) + " step " + std::to_string( step ) + ": " + why );
+						Check( false, std::string( fixture ? "T2f [film-less] seed " : "T2f seed " ) + std::to_string( seed ) +
+						       " step " + std::to_string( step ) + ": " + why );
 						break;
 					}
 				}
@@ -958,7 +977,7 @@ namespace
 			pJob->release();
 			std::remove( tmp.c_str() );
 		}
-		std::printf( "  probe: %d seeds, %d operations landed (%d of them with an environment or film step), %d steps checked exact, %d inexact\n",
+		std::printf( "  probe: 2 fixtures x %d seeds, %d operations landed (%d of them with an environment, film or light-template step), %d steps checked exact, %d inexact\n",
 		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, envOps, exactSteps, inexactSteps );
 		Check( inexactSteps == 0 && exactSteps >= 50, "T2f MONEY: every step of every sequence undoes and redoes exactly (" +
 		       std::to_string( exactSteps ) + " steps)" );
@@ -1417,6 +1436,113 @@ namespace
 		}
 		pJob->release();
 		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2o (doc 94 Q3 leftovers, re-review): on a scene with no `film` chunk
+	// the first film edit appends one; a Delete's undo since re-groups the
+	// trivia before it, and the film step's undo must still take out exactly
+	// its bytes (it refused, and so did every older step).  Also: the
+	// cached camera size follows a film undo / redo.
+	//------------------------------------------------------------------
+	void TestFilmlessFilmStep()
+	{
+		std::printf( "T2o: a film step on a film-less scene undoes after a Delete's undo...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2o.RISEscene" );
+		const std::string filmlessText = FilmlessAnchorScene();
+		Job* pJob = LoadScene( filmlessText.c_str(), tmp );
+		Check( pJob != nullptr, "T2o fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( original.find( "\nfilm\n" ) == std::string::npos, "T2o (premise) no film chunk" );
+			Check( ctrl.SetPropertyForCategory( Category::Film, String( "width" ), String( "32" ) ), "T2o the user sets the film width" );
+			const std::string withFilm = DocText( pJob );
+			unsigned int w = 0, h = 0;
+			Check( ctrl.GetCameraDimensions( w, h ) && w == 32, "T2o (premise) the camera size is 32 wide" );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_c" ) ).applied, "T2o ... deletes pnt_c" );
+			Check( ctrl.Undo() && DocText( pJob ) == withFilm, "T2o Cmd-Z puts pnt_c back, byte for byte" );
+			const bool undone = ctrl.Undo();
+			const std::string notice = ctrl.ConsumeHistoryNotice();
+			Check( undone && DocText( pJob ) == original,
+			       "T2o MONEY: Cmd-Z takes the film edit back, its appended chunk with it (" + notice + ")" );
+			const IScene* scene = pJob->GetScene();
+			const unsigned int liveW = scene && scene->GetFilm() ? scene->GetFilm()->GetWidth() : 0;
+			Check( ctrl.GetCameraDimensions( w, h ) && w == liveW && liveW != 32,
+			       "T2o MONEY: the cached camera size follows the undo (" + std::to_string( w ) + " vs film " + std::to_string( liveW ) + ")" );
+			Check( ctrl.Redo() && DocText( pJob ) == withFilm && ctrl.GetCameraDimensions( w, h ) && w == 32,
+			       "T2o the redo appends it again, and the camera size follows" );
+			Check( ctrl.Redo(), "T2o ... and the Delete redoes" );
+			std::string why;
+			Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2o the whole sequence undoes and redoes exactly: " + why );
+		}
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2p (doc 94 Q3 leftovers, re-review): an Environment step's undo and
+	// redo leave the active rasterizer alone; and Remove Environment keeps a
+	// procedural sky's map, as a fresh load of the same text does.
+	//------------------------------------------------------------------
+	void TestEnvironmentStepsKeepActiveAndSky()
+	{
+		std::printf( "T2p: Environment undo keeps the active rasterizer; Remove keeps the sky...\n" );
+		const std::string hdri = TempPath( "t2p_env.hdr" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2p.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, "T2p fixture loads" );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied && ctrl.SetEnvironmentScale( 2.5 ),
+				       "T2p (premise) an environment at intensity 2.5" );
+				const std::string afterScale = DocText( pJob );
+				Check( ctrl.SetSelection( Category::Rasterizer, String( "bdpt_pel_rasterizer" ) ) &&
+				       pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer", "T2p (premise) the viewport switches to BDPT" );
+				Check( ctrl.Undo() && pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer",
+				       "T2p MONEY: the intensity's undo leaves BDPT active (" + pJob->GetActiveRasterizerName() + ")" );
+				Check( pJob->GetRasterizerParameter( "pathtracing_pel_rasterizer", "radiance_scale" ) == "1",
+				       "T2p ... and puts path tracing's intensity back" );
+				Check( ctrl.Redo() && pJob->GetActiveRasterizerName() == "bdpt_pel_rasterizer" && DocText( pJob ) == afterScale,
+				       "T2p MONEY: the redo leaves BDPT active too (" + pJob->GetActiveRasterizerName() + ")" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2p2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				int sky = -1;
+				for( unsigned i = 0; i < EntityTemplates::Count( Category::Light ); ++i ) {
+					const EntityTemplateDef* d = EntityTemplates::At( Category::Light, i );
+					if( d && d->label == std::string( "Hosek-Wilkie Sky" ) ) sky = static_cast<int>( i );
+				}
+				Check( sky >= 0 && ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied &&
+				       ctrl.InstantiateEntityTemplate( Category::Light, static_cast<unsigned>( sky ), nullptr ).applied,
+				       "T2p (premise) an environment and the Hosek-Wilkie sky template" );
+				Check( ctrl.RemoveEnvironment(), "T2p (premise) Remove Environment" );
+				const std::string text = DocText( pJob );
+				const IScene* scene = pJob->GetScene();
+				const bool liveHasMap = scene && scene->GetGlobalRadianceMap() != nullptr;
+				const std::string tmp2 = TempPath( "entitytemplates_t2p3.RISEscene" );
+				Job* fresh = LoadScene( text.c_str(), tmp2 );
+				const bool freshHasMap = fresh && fresh->GetScene() && fresh->GetScene()->GetGlobalRadianceMap() != nullptr;
+				if( fresh ) fresh->release();
+				std::remove( tmp2.c_str() );
+				Check( freshHasMap, "T2p (premise) a fresh load of the text has the sky's map" );
+				Check( liveHasMap, "T2p MONEY: Remove Environment keeps the sky's map live, as the fresh load does" );
+				Check( ctrl.Undo() && ctrl.Redo() && pJob->GetScene() && pJob->GetScene()->GetGlobalRadianceMap() != nullptr,
+				       "T2p MONEY: and so do its undo and redo" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
 	}
 
 	//------------------------------------------------------------------
@@ -2468,6 +2594,8 @@ static int RunTests()
 	TestEnvironmentStepsUndo();
 	TestEnvironmentStepKeepsOtherEdits();
 	TestFilmStepsUndo();
+	TestFilmlessFilmStep();
+	TestEnvironmentStepsKeepActiveAndSky();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

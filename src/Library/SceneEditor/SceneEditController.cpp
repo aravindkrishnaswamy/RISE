@@ -3562,6 +3562,14 @@ bool SceneEditController::UndoInner_( HarnessHistoryResult* step, const std::fun
 		HarnessHistoryReportLocked_( *step );
 	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially restored) Object binding.  Forward
 		// path updates these in SetProperty after the Apply succeeds;
@@ -3629,6 +3637,14 @@ bool SceneEditController::RedoInner_( HarnessHistoryResult* step, const std::fun
 		HarnessHistoryReportLocked_( *step );
 	}
 	if( didWork ) {
+		// Doc 94 Q3 leftovers: a film step's undo / redo changed the film -- refresh the cached full-res size the
+		// way the forward edit and presets do (else GetCameraDimensions reads stale until the next pass).
+		if( const IScene* filmScene = mJob.GetScene() ) {
+			if( const IFilm* film = filmScene->GetFilm() ) {
+				mFullResW.store( film->GetWidth(),  std::memory_order_release );
+				mFullResH.store( film->GetHeight(), std::memory_order_release );
+			}
+		}
 		// Re-derive auto-synced Material / Medium section selections
 		// from the (potentially re-applied) Object binding — same
 		// rationale as Undo's resync.

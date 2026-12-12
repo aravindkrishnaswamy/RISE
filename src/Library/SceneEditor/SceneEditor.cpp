@@ -4129,7 +4129,14 @@ bool SceneEditor::RoutePanelChunkSwap_( const SceneEdit& edit, bool forward )
 		GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the history record of the `%s` edit is unreadable", kind.c_str() );
 		return false;
 	}
-	if( jp->ApplyCstSingletonChunkSwap( kind.c_str(), from, to ) < 0 ) {
+	const int swapped = jp->ApplyCstSingletonChunkSwap( kind.c_str(), from, to );
+	if( swapped == -2 ) {
+		GlobalLog()->PrintEx( eLog_Warning,
+			"SceneEditor:: the `%s` chunk this step added is no longer at the end of the scene, where it put it, so "
+			"nothing was overwritten -- text was added after it outside this step", kind.c_str() );
+		return false;
+	}
+	if( swapped < 0 ) {
 		GlobalLog()->PrintEx( eLog_Warning,
 			"SceneEditor:: the `%s` chunk no longer holds the text this step left, so nothing was overwritten -- "
 			"it was changed since (or removed) outside this step", kind.c_str() );
@@ -4145,13 +4152,21 @@ bool SceneEditor::RoutePanelChunkSwap_( const SceneEdit& edit, bool forward )
 		}
 		static const char* const kParams[4] = { "radiance_scale", "radiance_orient", "radiance_background", "radiance_map" };
 		if( v.size() != 4 ) return false;
-		for( int k = 0; k < 4; ++k ) {
+		// A parameter set rebuilds the rasterizer and makes it the active one; the user may have switched to
+		// another since (the viewport on BDPT), which stays active.
+		const std::string active = mJob->GetActiveRasterizerName();
+		bool ok = true;
+		for( int k = 0; k < 4 && ok; ++k ) {
 			if( mJob->GetRasterizerParameter( kind.c_str(), kParams[k] ) == v[k] ) continue;
-			if( !mJob->SetRasterizerParameter( kind.c_str(), kParams[k], v[k].c_str() ) ) return false;
-			// Unbinding: a rebuild with no map does not un-install the one installed (RemoveEnvironment's rule).
-			if( k == 3 && v[k].empty() && mJob->GetActiveRasterizerName() == kind ) mJob->ClearGlobalRadianceMap();
+			ok = mJob->SetRasterizerParameter( kind.c_str(), kParams[k], v[k].c_str() );
+			// Unbinding: a rebuild with no map does not un-install the one installed (RemoveEnvironment's rule) --
+			// unless the active rasterizer binds a map of its own.
+			if( ok && k == 3 && v[k].empty() &&
+			    ( active == kind || mJob->GetRasterizerParameter( active.c_str(), "radiance_map" ).empty() ) )
+				mJob->ClearGlobalRadianceMap();
 		}
-		return true;
+		if( !active.empty() && mJob->GetActiveRasterizerName() != active ) mJob->SetActiveRasterizer( active.c_str() );
+		return ok;
 	};
 	if( !replay( live ) ) {
 		replay( liveBack );
