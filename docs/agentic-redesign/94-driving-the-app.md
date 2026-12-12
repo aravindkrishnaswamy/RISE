@@ -44,7 +44,7 @@ Pure presentation stays out: panel visibility, theme, layout, node positions, gi
 | Q2 | `open_scene`, `new_scene` and `close_scene` in the window under rulings 1–2; the session re-arms on the new scene | SHIPPED 2026-12-11; reviewed to zero P1 |
 | Q3 | `undo`, `redo` under ruling 3 (plus the user's own undo fixes: stuck Cmd-Z, Delete anchor, environment and film steps) | SHIPPED 2026-12-11; reviewed to zero P1 |
 | Q4 | Timeline transport for any animation; the P5 takeover rules hold; `render` follows the playhead | SHIPPED 2026-12-12; review P1s fixed and red-proved |
-| Q5 | View control, named views, scene camera, viewport mode, selection | planned |
+| Q5 | View control, named views, scene camera, viewport mode, selection (`view`, `select`); the view lease | SHIPPED 2026-12-12; review P1 fixed and red-proved |
 | Q6 | Animation and region render jobs; bake resume; live reset and record | planned |
 | Q7 | Graph rewire and duplicate with the canvas's legality checks | planned |
 | Q8 | Guide, parity statement, stress tool coverage, docs | planned |
