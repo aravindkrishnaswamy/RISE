@@ -12,9 +12,10 @@ int main(int argc,char** argv){
  const double tier=argc==5?std::stod(argv[4]):8.0;if(tier!=6.&&tier!=8.&&tier!=10.)return 1;
  if(!(window>0.&&window<=30.)||!(origin>0.&&origin<window))return 1;
  if(std::filesystem::exists(argv[1]))return 91;
- if(!FireCase::InertPlumeSelected())return 1;
+ const FireRunConfig runConfig=RISE::FireRunConfigFromEnvironment();
+ if(!FireCase::InertPlumeSelected(runConfig))return 1;
  setenv("RISE_R271_WINDOW_S",argv[2],1);setenv("RISE_INERT_FRAME_ORIGIN_S",argv[3],1);
  std::cerr<<"R271_INERT_BEGIN window_s="<<window<<" frame_origin_s="<<origin<<" tier="<<tier<<" heat_W="<<FireCase::InertPlumeHeatW
-  <<" compact="<<FireProductionForceMetalCompactViscousStencil()<<" fds_mixing="<<FireFDSMixingTimeSelected()<<'\n';
+  <<" compact="<<FireProductionForceMetalCompactViscousStencil(runConfig)<<" fds_mixing="<<FireFDSMixingTimeSelected(runConfig)<<'\n';
  return RunProductionTemporalCapstoneChild(tier,0.0625,argv[1],false,tier==8.0);
 }

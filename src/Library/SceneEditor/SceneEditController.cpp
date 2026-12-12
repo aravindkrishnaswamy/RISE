@@ -22085,6 +22085,22 @@ bool SceneEditController::CaptureSceneLive_( const std::string& simulation, cons
 		for( const auto& s : specs ) if( s.name == simulation ) spec = &s;
 		if( !spec ) return LiveFail( error, "the scene declares no simulation named `" + simulation + "`" );
 		if( spec->solverId.empty() ) return LiveFail( error, "`" + simulation + "` is a " + spec->keyword + " (no solver to run)" );
+		// Phase 0 slice 1f: a coupled simulation runs only in its coupled run (the rule
+		// rise-sim and planning use).  Live playback steps one solver alone, which would
+		// drop the coupling, so it refuses and names the run to bake instead.
+		if( Simulation::SceneSimulationCoupled( specs, *spec ) ) {
+			const Simulation::SceneSimulationSpec* run = Simulation::SceneCoupledRunOf( specs, *spec );
+			// A harness bakes with sim_bake (doc 93 P1); the window's user with rise-sim (or Bake).
+			const std::string bake = harness ?
+				"bake `" + ( run ? run->name : simulation ) + "` with sim_bake and play its cache" :
+				run && run != spec ? "bake `" + run->name + "` (rise-sim bake <scene> " + run->name + ") and play its cache" :
+				"bake it (rise-sim bake <scene> " + simulation + ") and play its cache";
+			if( run && run != spec )
+				return LiveFail( error, "`" + simulation + "` is a member of simulation_group `" + run->name +
+					"` and runs only in that coupled run, which live playback cannot step; " + bake );
+			return LiveFail( error, "`" + simulation + "` reads other simulations through port_source and runs only "
+				"as that coupled run, which live playback cannot step; " + bake );
+		}
 		// Its consumer: a simulated_mesh_geometry some object renders, bound by `source`.
 		IGeometryManager* geometries = mJob.GetGeometries();
 		struct Names : public IEnumCallback<const char*>
@@ -22196,7 +22212,8 @@ bool SceneEditController::LiveSimulationAttachSimulation( const std::string& sim
 // An edit changed what `owner`'s run was configured from.  Never set up again here: an edit call would
 // take the solver's setup time, and a revoke waits for the call.  False: the run is not `owner`'s any
 // more (the user took it over) and follows the edit as theirs does.
-bool SceneEditController::StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, std::string& error )
+bool SceneEditController::StopHarnessRunAfterEdit_( const std::string& owner, const std::string& simulation, const std::string& why,
+	std::string& error )
 {
 	EndHarnessPlayback( owner );
 	{
@@ -22205,13 +22222,20 @@ bool SceneEditController::StopHarnessRunAfterEdit_( const std::string& owner, co
 		for( const auto& l : mLiveSims )
 			if( l->SimulationName() == simulation && mHarnessOwner != owner ) return false;
 	}
-	// (Or its simulation or consumer is gone, or the rebuilt scene does not take the run.)
-	error = "live run of `" + simulation + "` stopped: its setup changed; call sim_live_start again";
-	NoteLiveStop_( simulation, owner, error, "live run stopped, its setup changed", /*outlivesRun=*/true );
+	// Or the rebuilt scene does not take the run (its simulation or consumer is gone, or it became coupled,
+	// which live playback refuses): then a new start would be refused too, and the reason says what to do.
+	if( why.empty() ) {
+		error = "live run of `" + simulation + "` stopped: its setup changed; call sim_live_start again";
+		NoteLiveStop_( simulation, owner, error, "live run stopped, its setup changed", /*outlivesRun=*/true );
+	} else {
+		error = "live run of `" + simulation + "` stopped: " + why;
+		NoteLiveStop_( simulation, owner, error, "live run stopped: " + why, /*outlivesRun=*/true );
+	}
 	{
 		// The panel is the user's: there the last part says nothing.
 		std::lock_guard<std::mutex> lk( mAgentActivityMutex );
-		mLiveNotices[simulation].text = "the harness's live run of `" + simulation + "` stopped: an edit changed its setup";
+		mLiveNotices[simulation].text = "the harness's live run of `" + simulation + "` stopped: " +
+			( why.empty() ? std::string( "an edit changed its setup" ) : why );
 	}
 	return true;
 }
@@ -22366,7 +22390,7 @@ bool SceneEditController::Resync_( const bool background, const std::string& har
 				}
 			}
 		}
-		if( !owner.empty() && StopHarnessRunAfterEdit_( owner, simulation, error ) ) { ok = false; continue; }
+		if( !owner.empty() && StopHarnessRunAfterEdit_( owner, simulation, prepared ? std::string() : why, error ) ) { ok = false; continue; }
 		if( prepared && owner.empty() ) {
 			Simulation::SetupEstimate setup;
 			std::string unknown;

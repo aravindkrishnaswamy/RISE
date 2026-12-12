@@ -1742,6 +1742,79 @@ int main()
 		!HasReason(predictiveAttempt,"requested_preview"),
 		"predictive preflight fails for chem and nonzero condensed inventory" );
 
+	// Slice 2b: the sequence-backed, predictive_qualified, chem-none,
+	// condensed-free path through PredictiveV1 is the one predictive producer.
+	{
+		const std::vector<std::string> none;
+		const FireFidelityEvaluation qualified =
+			predictive.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( qualified.predictiveAllowed && qualified.renderFidelityStatus == "predictive" &&
+			qualified.reasonCodes == none,
+			"a qualified sequence-backed chem-none medium with no condensed inventory is predictive" );
+		const FireFidelityEvaluation qualifiedPreview =
+			predictive.EvaluateFidelity(false,false,false,true,"predictive_qualified");
+		Check( !qualifiedPreview.predictiveAllowed &&
+			qualifiedPreview.renderFidelityStatus == "preview" &&
+			qualifiedPreview.reasonCodes == std::vector<std::string>{"requested_preview"},
+			"a qualified medium rendered in preview carries only requested_preview" );
+		const FireFidelityEvaluation previewOnly =
+			predictive.EvaluateFidelity(true,false,false,true,"preview_only");
+		Check( !previewOnly.predictiveAllowed && previewOnly.renderFidelityStatus == "preview" &&
+			HasReason(previewOnly,"producer_unqualified") &&
+			HasReason(previewOnly,"chem_none_unqualified"),
+			"a preview_only sequence keeps both producer reasons" );
+		const FireFidelityEvaluation staticAuthored =
+			predictive.EvaluateFidelity(true,false,false,false,"predictive_qualified");
+		Check( !staticAuthored.predictiveAllowed &&
+			staticAuthored.renderFidelityStatus == "preview" &&
+			HasReason(staticAuthored,"producer_unqualified") &&
+			HasReason(staticAuthored,"chem_none_unqualified") &&
+			staticAuthored.reasonCodes == predictive.EvaluateFidelity(true,false,false).reasonCodes,
+			"static_authored media keep both producer reasons and the three-argument form" );
+		const FireFidelityEvaluation condensed =
+			predictive.EvaluateFidelity(true,true,false,true,"predictive_qualified");
+		Check( !condensed.predictiveAllowed && HasReason(condensed,"producer_unqualified") &&
+			HasReason(condensed,"chem_none_unqualified") &&
+			HasReason(condensed,"condensed_organics_ir_unclosed"),
+			"condensed-organics inventory keeps a qualified sequence unqualified" );
+		const FireFidelityEvaluation chem =
+			predictive.EvaluateFidelity(true,false,true,true,"predictive_qualified");
+		Check( !chem.predictiveAllowed && HasReason(chem,"missing_chem_record") &&
+			HasReason(chem,"producer_unqualified") && !HasReason(chem,"chem_none_unqualified"),
+			"chem channels without a qualified chem record keep a sequence unqualified" );
+		const FireFidelityEvaluation fixture =
+			synthetic.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( !fixture.predictiveAllowed && fixture.renderFidelityStatus == "preview" &&
+			fixture.reasonCodes == std::vector<std::string>{"qualified_record_override"},
+			"a non-PredictiveV1 record is refused as a record override, not as the producer" );
+		Check( FireOpticsPreset::IsQualifiedPredictiveRecordId(predictive.RecordId()) &&
+			!FireOpticsPreset::IsQualifiedPredictiveRecordId(synthetic.RecordId()) &&
+			!FireOpticsPreset::IsQualifiedPredictiveRecordId(""),
+			"the qualified predictive record set is exactly PredictiveV1" );
+		const FireFidelityEvaluation unknown =
+			predictive.EvaluateFidelity(true,false,false,true,"");
+		Check( !unknown.predictiveAllowed && HasReason(unknown,"producer_unqualified"),
+			"an unknown source qualification fails closed" );
+		// A preset that holds no valid optical record is never predictive, however
+		// qualified its producer: default constructed, or loaded from refused bytes.
+		const std::vector<std::string> noRecord{"missing_optical_record"};
+		const FireOpticsPreset blank;
+		const FireFidelityEvaluation blankFidelity =
+			blank.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( !blank.IsValid() && !blankFidelity.predictiveAllowed &&
+			blankFidelity.renderFidelityStatus == "preview" &&
+			blankFidelity.reasonCodes == noRecord,
+			"a default-constructed optical preset is not predictive" );
+		FireOpticsPreset refused = predictive;
+		const bool loaded = refused.LoadCanonicalRecord(RISECBOR64::Bytes{0xffu});
+		const FireFidelityEvaluation refusedFidelity =
+			refused.EvaluateFidelity(true,false,false,true,"predictive_qualified");
+		Check( !loaded && !refused.IsValid() && !refusedFidelity.predictiveAllowed &&
+			refusedFidelity.renderFidelityStatus == "preview" &&
+			refusedFidelity.reasonCodes == noRecord,
+			"an optical preset whose load was refused is not predictive" );
+	}
+
 	if( failures ) {
 		std::printf("%d fire optical preset test(s) failed\n",failures);
 		return 1;

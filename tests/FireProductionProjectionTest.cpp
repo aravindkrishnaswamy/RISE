@@ -10,6 +10,7 @@
 #include <cstdio>
 #include "../src/Library/Utilities/FireProductionProjection.h"
 #include "../tools/fire_simulator_core.h"
+#include "FireRunConfigTestEnvironment.h"   // RISE_FIRE_* fixture variables -> the run configuration
 
 #include <algorithm>
 #include <chrono>
@@ -24,7 +25,9 @@
 
 namespace
 {
-	bool denyTestAllocations=false;
+	// Per thread: Metal and system frameworks allocate on their own threads, and an
+	// injected failure there ends the process.
+	thread_local bool denyTestAllocations=false;
 }
 
 void* operator new( std::size_t bytes )
@@ -1607,7 +1610,7 @@ int main()
 		FireProductionProjectionResult injectedResult;injectedResult.pressurePa.push_back(7.0f);
 		error.clear();
 		const bool injectedReturned=ProjectFireProductionMetal(
-			allocationFailure,injectedResult,&error);
+			FireTestEnvironment::WithEnvironment(allocationFailure),injectedResult,&error);
 		unsetenv("RISE_FIRE_PROJECTION_TEST_FAILURE");
 		const bool topology=std::string(injectedStage)=="interstage_transfer"||
 			std::string(injectedStage)=="interstage_upload"||

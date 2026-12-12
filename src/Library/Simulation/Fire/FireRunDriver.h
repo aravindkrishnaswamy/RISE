@@ -61,6 +61,16 @@ namespace RISE
 		bool hostMemoryRetentionRED=false;
 	};
 
+	//! Mutable state of one fire run that the library once kept in process
+	//! statics: the noncanonical-detail diagnostic's memory and the fast-mode
+	//! conservation ledger's check count.  Owned by the run (FireStepRunner, or
+	//! the driver call itself when FireRunPersistenceOptions::runState is null).
+	struct FireRunState
+	{
+		FireProductionNoncanonicalDetail noncanonicalDetail;
+		std::uint64_t fastModeConservationChecks=0u;
+	};
+
 	//! One accepted step (or the time-zero frame) seen by FireRunPersistenceOptions::acceptedStepRendezvous
 	//! (simulation M2 track C).  Valid only during the call; `values` and
 	//! `checkpoint` refer to the driver's live state.
@@ -89,6 +99,10 @@ namespace RISE
 	//! neutral when left at their defaults.
 	struct FireRunPersistenceOptions
 	{
+		//! The run's settings (FireRunConfig.h).  Default: the library defaults.
+		FireRunConfig config;
+		//! The run's mutable state; null: the driver call keeps its own.
+		FireRunState* runState=nullptr;
 		std::filesystem::path checkpointPath;
 		std::filesystem::path finalCheckpointPath;
 		std::filesystem::path retainedCheckpointDirectory;
@@ -200,6 +214,12 @@ namespace RISE
 		//! serialize the state through FireRunStepRendezvous::checkpoint.  A
 		//! false return abandons the run (solver_failure, no further output).
 		std::function<bool(const FireRunStepRendezvous&)> acceptedStepRendezvous;
+		//! Fire solver version 6: false publishes each temporal frame without
+		//! the legacy OpenVDB file and its .time record (the frame fields are in
+		//! FireRunStepRendezvous::values at the frame's rendezvous, and the
+		//! frame observer still runs).  True is the historical export; it needs
+		//! a build with OpenVDB (LegacyFrameExportAvailable).
+		bool legacyFrameExport=true;
 		//! General resume: continue a same-build checkpoint of this case (written
 		//! through FireRunStepRendezvous::checkpoint and loaded from
 		//! generalResumeCheckpointPath) to the end of the same run, exactly as
@@ -390,10 +410,10 @@ namespace RISE
 	bool R216RetainedScopeAccepted(const double tier,const bool resume,
 		const std::string& checkpointSHA,const bool continuation,const bool probe);
 	bool R216AttemptPublicationAccepted(const bool scoped,const bool computed,const std::string& kernel);
-	unsigned int FastModeConservationEvery();
-	std::uint64_t& FastModeConservationCheckCount();
-	bool FastModeConservationDue(const std::uint64_t acceptedSteps);
-	bool FastModeConservationCheck(const FireProductionProjectedHeunMetalOwnerRequest& request,
+	unsigned int FastModeConservationEvery(const FireRunConfig& config);
+	bool FastModeConservationDue(const FireRunConfig& config,const std::uint64_t acceptedSteps);
+	bool FastModeConservationCheck(const FireRunConfig& config,FireRunState& state,
+		const FireProductionProjectedHeunMetalOwnerRequest& request,
 		FireProductionProjectedHeunMetalOwnerResult& owner,const std::uint64_t stepIndex,
 		const std::vector<double>& sourcePattern,std::string& error);
 	bool PrepareR245Budget(const FireProductionProjectedHeunMetalOwnerRequest& request,
@@ -409,8 +429,8 @@ namespace RISE
 		const bool observe,std::uint64_t& bytes);
 	bool R246PreallocationPolicy(const PeriodicMACShape& shape,FireRunHostMemory::Policy& policy,
 		std::uint64_t& initialFields);
-	unsigned int FireRunWorkerCount(const unsigned int defaultWorkers);
-	double FireProductionSourceStepCapS(const double certifiedCapS);
+	unsigned int FireRunWorkerCount(const FireRunConfig& config,const unsigned int defaultWorkers);
+	double FireProductionSourceStepCapS(const FireRunConfig& config,const double certifiedCapS);
 	bool ReadTextMember(const RISECBOR64::Value& map,const char* key,std::string& value);
 	bool ReadUnsignedMember(const RISECBOR64::Value& map,const char* key,std::uint64_t& value);
 	bool ReadUnsignedArray(const RISECBOR64::Value& map,const char* key,

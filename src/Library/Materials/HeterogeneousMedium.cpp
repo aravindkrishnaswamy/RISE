@@ -2463,10 +2463,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	++m_fireMajorantGeneration;
 	safe_release( trackingAccessor );
 	safe_release( majorantAccessor );
-	m_previewFidelity = m_optics.EvaluateFidelity(
-		false, m_hasNonzeroCondensedInventory, hasAllChem );
-	m_predictiveFidelity = m_optics.EvaluateFidelity(
-		true, m_hasNonzeroCondensedInventory, hasAllChem );
+	m_hasChemRecord = hasAllChem;
+	RecomputeFireFidelity();
 	m_valid = true;
 	if( !BuildThermalEmissionImportance() ) {
 		m_valid = false;
@@ -2488,7 +2486,8 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 	const Point3& bboxMax,
 	const Scalar sceneUnitMeters,
 	const FireOpticsPreset& optics,
-	const IPhaseFunction& phase
+	const IPhaseFunction& phase,
+	const std::string& sourceQualification
 	) :
 	MultichannelHeterogeneousMedium(
 		SequenceZeroPainter(),SequenceTemperaturePainter(),
@@ -2504,7 +2503,9 @@ MultichannelHeterogeneousMedium::MultichannelHeterogeneousMedium(
 		chemNormalizationIntervalsNM[2][0],chemNormalizationIntervalsNM[2][1],
 		volWidth,volHeight,volDepth,bboxMin,bboxMax,sceneUnitMeters,optics,phase )
 {
+	m_sourceQualification = sourceQualification;
 	m_sequenceBacked = true;
+	RecomputeFireFidelity();
 	m_exactChemQuadrature = frame.exactChemQuadrature;
 	// If schema_version = 2 provided per-band spectral SPDs, replace SequenceUnitSPD() with them.
 	// schema_version = 1 frames leave chemBandSPDs empty and remain bit-for-bit untouched.
@@ -2561,6 +2562,8 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 	decltype(m_flatCellChemOccupied) flatCellChemOccupied{};
 	decltype(m_flatCurrent) flatCurrent{};
 	decltype(m_hasAnyExtinction) hasAnyExtinction{};
+	decltype(m_previewFidelity) previewFidelity{};
+	decltype(m_predictiveFidelity) predictiveFidelity{};
 	~FrameStorage()
 	{
 		delete pMajorantGrid;
@@ -2597,6 +2600,8 @@ struct MultichannelHeterogeneousMedium::FrameStorage
 		swap(flatCellChemOccupied,medium.m_flatCellChemOccupied);
 		swap(flatCurrent,medium.m_flatCurrent);
 		swap(hasAnyExtinction,medium.m_hasAnyExtinction);
+		swap(previewFidelity,medium.m_previewFidelity);
+		swap(predictiveFidelity,medium.m_predictiveFidelity);
 	}
 };
 
@@ -2641,6 +2646,9 @@ bool MultichannelHeterogeneousMedium::InstallPreparedFireSequenceFrame(
 			m_pChemAccessor[2] = DenseSequenceAccessor(chemCO2->second);
 		}
 		m_hasNonzeroCondensedInventory = condensed != frame.channels.end() && condensed->second.maximum > 0.0;
+		// The frame's condensed inventory is a fidelity input; the previous
+		// frame's evaluations stay in `previous` for an exact rollback.
+		RecomputeFireFidelity();
 		m_opticsEpoch = NextOpticsEpoch();
 		if( !m_pCarbonAccessor || !m_pTemperatureAccessor || (condensed != frame.channels.end() && !m_pCondensedAccessor) ||
 			(allChem && (!m_pChemAccessor[0] || !m_pChemAccessor[1] || !m_pChemAccessor[2])) ||
@@ -2726,9 +2734,18 @@ RISEPel HeterogeneousMedium::ForTest_EvalTransmittanceWithFixedRandom(
 	return EvalTransmittance(ray,dist);
 }
 
+void MultichannelHeterogeneousMedium::RecomputeFireFidelity()
+{
+	m_previewFidelity = m_optics.EvaluateFidelity(false,m_hasNonzeroCondensedInventory,
+		m_hasChemRecord,m_sequenceBacked,m_sourceQualification);
+	m_predictiveFidelity = m_optics.EvaluateFidelity(true,m_hasNonzeroCondensedInventory,
+		m_hasChemRecord,m_sequenceBacked,m_sourceQualification);
+}
+
 bool MultichannelHeterogeneousMedium::RebuildFireDerivedStructuresForRender()
 {
 	m_fireDerivedStructuresCurrent = false;
+	RecomputeFireFidelity();
 	if( m_forTestBlockFireDerivedRebuild || !m_valid ||
 		!m_pCarbonAccessor || !m_pTemperatureAccessor ) return false;
 	BuildFlatGrids();

@@ -2261,6 +2261,30 @@ static void TestP5LiveSimulation( const std::string& scenePath )
 		UndoOnce( S.controller );
 	}
 
+	// --- an edit that makes the run's simulation coupled (Phase 0 slice 1f: live playback refuses a coupled
+	// simulation) ends it, and says why and what to do instead: a new start would be refused for the same reason.
+	{
+		const std::string sid = connect();
+		Check( ok( startLive( sid, flagArgs ) ), "P5 coupled: (premise) a harness's run" );
+		const JsonValue grouped = call( sid, "insert_chunk",
+			"{\"chunkText\":\"simulation_group\\n{\\n\\tname p5_pair\\n\\tmembers flag\\n\\tmembers other\\n}\\n\"}" );
+		const std::string why = grouped.get( "liveSimulation" ).asString();
+		Check( grouped.get( "applied" ).asBool( false ) && clean() &&
+		       why.find( "live run of `flag` stopped: `flag` is a member of simulation_group `p5_pair`" ) == 0 &&
+		       why.find( "bake `p5_pair` with sim_bake" ) != std::string::npos && why.find( "sim_live_start again" ) == std::string::npos,
+		       "P5 coupled MONEY: grouping the run's simulation ends it and says why: " + msg( grouped ) );
+		Check( C.LiveNotice( "flag" ).find( "member of simulation_group `p5_pair`" ) != std::string::npos,
+		       "P5 coupled: and its row in the panel: " + C.LiveNotice( "flag" ) );
+		const JsonValue refused = startLive( sid, flagArgs );
+		Check( !ok( refused ) && refused.get( "message" ).asString().find( "member of simulation_group `p5_pair`" ) != std::string::npos &&
+		       refused.get( "message" ).asString().find( "with sim_bake" ) != std::string::npos && C.LiveSimulationCount() == 0,
+		       "P5 coupled: a new start is refused for the same reason: " + msg( refused ) );
+		Check( UndoOnce( S.controller ), "P5 coupled: (cleanup) undo the group" );
+		const JsonValue back = startLive( sid, flagArgs );
+		Check( ok( back ), "P5 coupled: uncoupled again, it starts: " + msg( back ) );
+		Check( ok( call( sid, "sim_live_stop", flagArgs ) ) && clean(), "P5 coupled: (cleanup) its own stop" );
+	}
+
 	// --- no edit sets a solver up while the harness's run is attached: `slow` needs 1.5 s.
 	{
 		const std::string sid = connect();

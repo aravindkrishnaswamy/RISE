@@ -18,9 +18,9 @@
 
 namespace RISE
 {
-	bool FireProductionForceMetalCompactViscousStencil() { return false; }
-	bool FireProductionForceMetalNearWallWale() { return false; }
-	float FireProductionForceMetalHyperVreman() { return 0.0f; }
+	bool FireProductionForceMetalCompactViscousStencil(const FireRunConfig&) { return false; }
+	bool FireProductionForceMetalNearWallWale(const FireRunConfig&) { return false; }
+	float FireProductionForceMetalHyperVreman(const FireRunConfig&) { return 0.0f; }
 
 	bool BuildFireProductionFrozenForceFieldsMetal(
 		const FireProductionFrozenForceRequest&,

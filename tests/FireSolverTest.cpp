@@ -4,38 +4,55 @@
 // frames).
 //
 //   configuration  every result-affecting option changes the cache key,
-//                  RISE_FIRE_WORKERS does not, legacy environment values are
-//                  defaults that explicit parameters override, malformed
-//                  values and a changed environment at Start are refused,
-//                  one fire solver per process
+//                  the run-control parameter workers does not, the process
+//                  environment (RISE_FIRE_*) never changes a configuration
+//                  (the fire library reads its run settings only from the
+//                  solver's FireRunConfig), malformed values are refused
 //   bake           sealed native cache; each native frame is byte-identical
 //                  to importing the sealed legacy sequence the bake also
 //                  wrote, decodes to the same voxels, and fire_medium's
 //                  reader plays the cache directly; the fire checkpoint codec
 //                  writes the same bytes in memory as on disk
-//   stop/resume    --stop-after-frames, then SIGINT between frames, then
-//                  resume: sealed cache, legacy frames and final fire
-//                  checkpoint identical to the uninterrupted bake
+//   stop/resume    --stop-after-frames, then a stop between frames (SIGINT on
+//                  POSIX, the rise-sim stop file on Windows), then resume:
+//                  sealed cache, legacy frames and final fire checkpoint
+//                  identical to the uninterrupted bake
 //   extended       (RISE_TEST_EXTENDED=1 or --extended) legacy frames
 //                  byte-identical to the pre-existing capstone path for the
 //                  same window; fast mode bakes and resumes
 //
-// Every fire run and every configuration runs in a child process: the fire
-// library keeps process-wide state (one fire solver per process).
+// Version 6: the native frames are built without OpenVDB, so the bakes run on
+// every platform -- on Metal where it exists, otherwise on the experimental CPU
+// backend (parameter backend "cpu").  The legacy-export checks (VDB frames,
+// sealed sequence manifest, capstone identity) need a build with OpenVDB.
+//
+// Every fire run and every configuration runs in a child process, so each
+// starts from a clean process (environment, Metal contexts, timings).  The
+// fire library itself keeps no per-run process state: the two-solvers child
+// runs two fire solvers concurrently in one process.
 #include "../src/Library/Simulation/SimulationWorker.h"
 #include "../src/Library/Simulation/SimulationHost.h"
 #include "../src/Library/Simulation/SimulationGrid.h"
 #include "../src/Library/Simulation/Fire/FireSolver.h"
 #include "../src/Library/Simulation/Fire/FireParameterSchema.h"
+#include "../src/Library/Utilities/FireEOSPrefixTableCache.h"
 #include "../src/Library/Utilities/FireProductionCompute.h"
 #include "../src/Library/Utilities/FireSequence.h"
 #include "../src/Library/Utilities/FireSequenceCache.h"
-#if defined(RISE_ENABLE_OPENVDB)
 #include "../src/Library/Simulation/Fire/FireRun.h"
-#endif
+#include "../src/Library/Simulation/Fire/FireStepRunner.h"
+#include "../src/Library/Simulation/SimulationParameterSchema.h"
+#include "../tools/FireRunConfigEnvironment.h"
+#include "../src/Library/RISE_API.h"
+#include "../src/Library/Job.h"
+#include "../src/Library/Interfaces/IRasterImageReader.h"
+#include "../src/Library/Rendering/FileEncoderObserver.h"
+#include "../src/Library/Utilities/MemoryBuffer.h"
+#include "TestChildProcess.h"
 #include "TestTempDir.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -44,18 +61,12 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
-#if !defined(_WIN32)
-#include <csignal>
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-extern char** environ;
-#endif
 
 namespace {
 using namespace RISE;
@@ -76,7 +87,6 @@ Bytes ReadAll(const fs::path& path)
 	return Bytes(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-#if !defined(_WIN32) && defined(RISE_ENABLE_OPENVDB)
 std::string ReadText(const fs::path& path)
 {
 	const auto b = ReadAll(path);
@@ -94,8 +104,6 @@ void WriteText(const fs::path& path, const std::string& text)
 	std::ofstream f(path, std::ios::binary | std::ios::trunc);
 	f << text;
 }
-
-#endif
 
 // ---------------------------------------------------------------- children
 
@@ -132,7 +140,8 @@ int ConfigureChild(const char* parameterFile)
 	return 0;
 }
 
-// Child entry: the environment changes between Configure and Start.
+// Child entry: the process environment changes between Configure and Start; the
+// solver's run settings are its own, so Start is unaffected.
 int StartMismatchChild(const char* parameterFile, const char* side)
 {
 	std::string error;
@@ -148,22 +157,270 @@ int StartMismatchChild(const char* parameterFile, const char* side)
 	setenv("RISE_FIRE_METHANE_SOOT_YIELD", "0.4", 1);
 #endif
 	if (!solver->SetSideOutputDirectory(side, error)) return 1;
-	if (solver->Start(error)) { std::cout << "STARTED\n"; return 1; }
+	if (solver->Start(error)) { std::cout << "STARTED\n"; return 0; }
 	std::cout << "START_REFUSED " << error << "\n";
-	return 0;
+	return 1;
 }
 
-// Child entry: a second live fire solver in one process is refused.
-int SecondInstanceChild(const char* parameterFile)
+// Keeps every published frame's payload, by index.
+struct RecordingSink final : IFrameSink {
+	std::map<std::int64_t, Bytes> frames;
+	bool Publish(std::int64_t index, const std::string&, double, std::shared_ptr<const Bytes> payload, const Bytes&,
+		std::string&) override
+		{ frames[index] = payload ? *payload : Bytes(); return true; }
+};
+
+std::unique_ptr<ISimulationSolver> ConfiguredSolver(const V& parameters, std::string& key, std::string& error,
+	std::vector<std::string>* notes = nullptr)
+{
+	auto solver = CreateSolver("fire.methane", error);
+	SolverDescription d;
+	NoSceneInputs inputs;
+	if (!solver || !solver->Configure(parameters, inputs, d, error) || !PrepareCacheDescription(d, inputs, "", error))
+		return nullptr;
+	key = d.cache.key;
+	if (notes) *notes = d.notes;
+	return solver;
+}
+
+// Starts an in-memory run (no side-output directory) and publishes `frames` frames.
+bool RunFrames(ISimulationSolver& solver, int frames, RecordingSink& sink, std::string& error)
+{
+	if (!solver.Start(error)) return false;
+	for (int i = 0; i < frames; ++i) {
+		AdvanceRequest request;
+		AdvanceResult result;
+		if (!solver.Advance(request, sink, nullptr, nullptr, result, error)) return false;
+	}
+	return true;
+}
+
+std::string Digest(const RecordingSink& sink, std::int64_t index)
+{
+	const auto found = sink.frames.find(index);
+	return found == sink.frames.end() ? std::string("missing") : RISECBOR64::SHA256Hex(found->second);
+}
+
+// Child entry (Phase 0 slice 1c): no fire state is shared between runs.  Each line
+// prints frame digests; the parent compares them.
+//   REFERENCE  certified and fast runs, each alone, in memory, frames 0..2 / 0..1
+//   CONCURRENT a certified and a fast methane solver and a certified propane solver
+//              (three distinct EOS tables) on three threads at once, frames 0..1
+//   RESTORED   a certified run checkpointed after frame 1, restored in memory into a
+//              new solver while another solver lives, frame 2
+//   KEYS       the two configurations' cache keys
+int TwoSolversChild(const char* parameterFile)
 {
 	std::string error;
 	V parameters;
 	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
-	auto first = CreateSolver("fire.methane", error), second = CreateSolver("fire.methane", error);
-	SolverDescription d;
+	V::Members fastMembers = parameters.GetMap(), propaneMembers = parameters.GetMap();
+	fastMembers.emplace_back("mode", V::String("fast"));
+	propaneMembers.emplace_back("fuel", V::String("propane"));
+	const V fastParameters = V::MapValue(fastMembers), propaneParameters = V::MapValue(propaneMembers);
+	// First, from an empty EOS table cache: all configured before any runs, then stepping
+	// concurrently.  Both certified fuels build their table while the others run.
+	std::string keyA, keyB, keyC, errorA, errorB, errorC;
+	auto first = ConfiguredSolver(parameters, keyA, errorA);
+	auto second = ConfiguredSolver(fastParameters, keyB, errorB);
+	auto third = ConfiguredSolver(propaneParameters, keyC, errorC);
+	if (!first || !second || !third) { std::cout << "CONFIGURE_REFUSED " << errorA << errorB << errorC << "\n"; return 3; }
+	std::cout << "KEYS " << keyA << " " << keyB << " " << keyC << "\n";
+	RecordingSink firstSink, secondSink, thirdSink;
+	bool firstOK = false, secondOK = false, thirdOK = false;
+	std::thread a([&] { firstOK = RunFrames(*first, 2, firstSink, errorA); });
+	std::thread b([&] { secondOK = RunFrames(*second, 2, secondSink, errorB); });
+	std::thread c([&] { thirdOK = RunFrames(*third, 2, thirdSink, errorC); });
+	a.join();
+	b.join();
+	c.join();
+	if (!firstOK || !secondOK || !thirdOK) {
+		std::cout << "CONCURRENT_FAILED " << errorA << " | " << errorB << " | " << errorC << "\n"; return 4; }
+	std::cout << "CONCURRENT " << Digest(firstSink, 0) << " " << Digest(firstSink, 1) << " "
+		<< Digest(secondSink, 0) << " " << Digest(secondSink, 1) << " "
+		<< Digest(thirdSink, 0) << " " << Digest(thirdSink, 1) << "\n";
+	first.reset();
+	second.reset();
+	third.reset();
+	// Each alone.
+	std::string key;
+	RecordingSink certifiedAlone, fastAlone, propaneAlone;
+	{
+		auto certified = ConfiguredSolver(parameters, key, error);
+		if (!certified || !RunFrames(*certified, 3, certifiedAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
+	{
+		auto fast = ConfiguredSolver(fastParameters, key, error);
+		if (!fast || !RunFrames(*fast, 2, fastAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
+	{
+		auto propane = ConfiguredSolver(propaneParameters, key, error);
+		if (!propane || !RunFrames(*propane, 2, propaneAlone, error)) { std::cout << "REFERENCE_FAILED " << error << "\n"; return 2; }
+	}
+	std::cout << "REFERENCE " << Digest(certifiedAlone, 0) << " " << Digest(certifiedAlone, 1) << " "
+		<< Digest(certifiedAlone, 2) << " " << Digest(fastAlone, 0) << " " << Digest(fastAlone, 1)
+		<< " " << Digest(propaneAlone, 0) << " " << Digest(propaneAlone, 1) << "\n";
+	// In-memory checkpoint and restore, with a second solver alive.
+	Bytes checkpoint;
+	{
+		std::string key;
+		auto interrupted = ConfiguredSolver(parameters, key, error);
+		RecordingSink sink;
+		if (!interrupted || !RunFrames(*interrupted, 2, sink, error) || !interrupted->Checkpoint(checkpoint, error)) {
+			std::cout << "CHECKPOINT_FAILED " << error << "\n"; return 5; }
+	}
+	{
+		std::string key, otherKey;
+		auto restored = ConfiguredSolver(parameters, key, error);
+		auto other = ConfiguredSolver(fastParameters, otherKey, error);
+		RecordingSink sink;
+		AdvanceRequest request;
+		AdvanceResult result;
+		if (!restored || !other || !restored->Restore(checkpoint, error) || !other->Start(error) ||
+			!restored->Advance(request, sink, nullptr, nullptr, result, error)) {
+			std::cout << "RESTORE_FAILED " << error << "\n"; return 6; }
+		std::cout << "RESTORED " << Digest(sink, 2) << "\n";
+	}
+	return 0;   // every run is abandoned and joined as its solver is destroyed
+}
+
+// Child entry: solver contract section 3 -- after a failed Configure the solver is
+// unconfigured.  Each refused configuration (refused early, and after the new run was
+// already planned) follows a good one; Start must then refuse, and a good Configure
+// must work again with its own key.  Prints OK or what went wrong.
+int ReconfigureChild(const char* parameterFile)
+{
+	std::string error;
+	V parameters;
+	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
+	auto with = [&](V::Members changed) {
+		for (const auto& m : parameters.GetMap())
+			if (std::none_of(changed.begin(), changed.end(), [&](const V::Members::value_type& c) { return c.first == m.first; }))
+				changed.push_back(m);
+		return V::MapValue(changed);
+	};
+	const std::vector<std::pair<const char*, V>> refused{
+		{"a later bad field after a new tier", with({{"tier", V::Unsigned(6)}, {"mode", V::String("bogus")}})},
+		{"an unknown parameter", with({{"colour", V::String("red")}})},
+		{"parameters that are not a map", V::Unsigned(1)},
+		{"a window past the end of the new case", with({{"tier", V::Unsigned(6)}, {"end_time_s", V::Float(1e6)}})}};
+	std::string key;
+	auto solver = ConfiguredSolver(parameters, key, error);
+	if (!solver) { std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 2; }
 	NoSceneInputs inputs;
-	if (!first || !second || second->Configure(parameters, inputs, d, error)) return 1;
-	std::cout << "SECOND_REFUSED " << error << "\n";
+	for (const auto& bad : refused) {
+		SolverDescription d;
+		if (solver->Configure(bad.second, inputs, d, error)) { std::cout << "ACCEPTED " << bad.first << "\n"; return 3; }
+		if (solver->SetSideOutputDirectory("unused", error) || solver->Start(error) ||
+			error.find("must be configured") == std::string::npos) {
+			std::cout << "STARTABLE after " << bad.first << ": " << error << "\n"; return 4; }
+		if (!solver->Configure(parameters, inputs, d, error) || !PrepareCacheDescription(d, inputs, "", error) ||
+			d.cache.key != key) { std::cout << "NOT_RECONFIGURED after " << bad.first << ": " << error << "\n"; return 5; }
+	}
+	if (!solver->Start(error)) { std::cout << "START_REFUSED " << error << "\n"; return 6; }
+	std::cout << "OK\n";
+	return 0;
+}
+
+// Child entry: methane, propane and wood certified runs, all at once from an empty EOS
+// table cache, and then each alone.
+int ThreeFuelsChild(const char* parameterFile)
+{
+	std::string error;
+	V parameters;
+	if (!RegisterFireSolver(error) || !RISECBOR64::DecodeCanonical(ReadAll(parameterFile), parameters, &error)) return 1;
+	struct FuelRun { V parameters; std::unique_ptr<ISimulationSolver> solver; RecordingSink alone, together; std::string error; bool ok = false; };
+	std::array<FuelRun, 3> runs;
+	const char* fuels[3] = {"methane", "propane", "wood"};
+	std::string key;
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		V::Members m = parameters.GetMap();
+		m.emplace_back("fuel", V::String(fuels[i]));
+		runs[i].parameters = V::MapValue(m);
+		if (!(runs[i].solver = ConfiguredSolver(runs[i].parameters, key, error))) {
+			std::cout << "CONFIGURE_REFUSED " << fuels[i] << " " << error << "\n"; return 3; }
+	}
+	std::vector<std::thread> threads;
+	for (auto& run : runs) threads.emplace_back([&run] { run.ok = RunFrames(*run.solver, 2, run.together, run.error); });
+	for (auto& thread : threads) thread.join();
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		runs[i].solver = ConfiguredSolver(runs[i].parameters, key, error);
+		if (!runs[i].solver || !RunFrames(*runs[i].solver, 2, runs[i].alone, error)) {
+			std::cout << "REFERENCE_FAILED " << fuels[i] << " " << error << "\n"; return 2; }
+		runs[i].solver.reset();
+	}
+	int code = 0;
+	for (std::size_t i = 0; i < runs.size(); ++i) {
+		const bool same = runs[i].ok && runs[i].alone.frames.size() == 2 && runs[i].alone.frames == runs[i].together.frames;
+		std::cout << (same ? "SAME " : "DIFFERENT ") << fuels[i] << " " << Digest(runs[i].alone, 1) << " "
+			<< Digest(runs[i].together, 1) << " " << runs[i].error << "\n";
+		if (!same) code = 4;
+	}
+	return code;
+}
+
+// Child entry: runs every parameter file <name>.<frames>.cbor in a directory, in memory
+// and one after the other, and prints "EFFECT <name> <digest of each frame after the
+// first>", or "FAILED <name> <error>" and goes on to the next.
+int EffectsChild(const char* directory)
+{
+	std::string error;
+	if (!RegisterFireSolver(error)) return 1;
+	std::vector<fs::path> files;
+	for (const auto& entry : fs::directory_iterator(directory)) if (entry.path().extension() == ".cbor") files.push_back(entry.path());
+	std::sort(files.begin(), files.end());
+	int code = 0;
+	for (const auto& file : files) {
+		const auto start = std::chrono::steady_clock::now();
+		const std::string name = file.stem().stem().string();
+		const int frames = std::atoi(file.stem().extension().string().c_str() + 1);
+		V parameters;
+		std::string key;
+		RecordingSink sink;
+		std::unique_ptr<ISimulationSolver> solver;
+		if (!RISECBOR64::DecodeCanonical(ReadAll(file), parameters, &error) ||
+			!(solver = ConfiguredSolver(parameters, key, error)) || !RunFrames(*solver, frames, sink, error)) {
+			std::cout << "FAILED " << name << " " << error << std::endl; code = 2; continue; }
+		std::cout << "EFFECT " << name;
+		for (int i = 1; i < frames; ++i) std::cout << " " << Digest(sink, i);
+		std::cout << "\n# " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s" << std::endl;
+	}
+	return code;
+}
+
+// Child entry: the run-control parameter `workers` through the scene path -- a
+// fire_simulation chunk's values, translated and completed by the fire schema
+// exactly as a scene bake passes them to Configure -- and a run to its second
+// frame (an accepted physics step past t=0).  Prints the predicted and configured
+// cache keys and the digest of the published frames (a checkpoint would differ:
+// it records the worker count, FireRunCheckpoint's workerCountHistory).  With
+// workers "-" (left unset) only the keys are printed.
+int SchemaWorkersChild(const char* workers, const char* backend)
+{
+	std::string error;
+	if (!RegisterFireSolver(error)) return 1;
+	const ParameterSchema& schema = FireParameterSchema();
+	SchemaFieldValues chunk{{"tier", {"6"}}, {"frame_origin_s", {"0"}}, {"end_time_s", {"0.07"}}};
+	if (std::strcmp(workers, "-") != 0) chunk["workers"] = {workers};
+	if (std::strcmp(backend, "cpu") == 0) chunk["backend"] = {"cpu"};
+	V translated, completed, effective;
+	std::vector<std::string> sceneInputs;
+	std::uint64_t frames = 0;
+	if (!TranslateSchemaChunk(schema, chunk, translated, sceneInputs, error) ||
+		!schema.completeParameters(translated, completed, error) ||
+		!schema.predictEffectiveParameters(completed, nullptr, effective, frames, error)) {
+		std::cout << "SCHEMA_REFUSED " << error << "\n"; return 2; }
+	std::string predicted, key;
+	if (!MakeCacheKey("fire.methane", schema.solverVersion, effective, {}, predicted, error)) return 2;
+	std::vector<std::string> notes;
+	auto solver = ConfiguredSolver(completed, key, error, &notes);
+	if (!solver) { std::cout << "CONFIGURE_REFUSED " << error << "\n"; return 3; }
+	for (const auto& note : notes) std::cout << "NOTE " << note << "\n";   // SolverDescription::notes
+	std::cout << "PREDICTED " << predicted << "\nCONFIGURED " << key << "\n";
+	if (std::strcmp(workers, "-") == 0) return 0;
+	RecordingSink sink;
+	if (!RunFrames(*solver, 2, sink, error) || sink.frames.size() != 2) { std::cout << "RUN_FAILED " << error << "\n"; return 4; }
+	std::cout << "FRAMES " << RISECBOR64::SHA256Hex(sink.frames[0]) << RISECBOR64::SHA256Hex(sink.frames[1]) << "\n";
 	return 0;
 }
 
@@ -175,56 +432,28 @@ int CapstoneChild(const char* directory)
 	o.resolutionTier = 6.0; o.frameCadenceS = 0.0625; o.outputDirectory = directory;
 	o.windowS = 0.13; o.hasTemporalFrameOrigin = true; o.temporalFrameOriginS = 0.0625;
 	o.sealPartialWindow = true;
+	// The capstone command line's settings come from its environment (tools/FireRunConfigEnvironment.h).
+	o.config = FireRunConfigFromEnvironment();
 	return FireRun::RunProductionTemporalCapstone(o);
 }
 #endif
 
-#if !defined(_WIN32) && defined(RISE_ENABLE_OPENVDB)
 constexpr std::size_t budget = std::size_t(512) << 20;
 fs::path self;
+// Parameters every bake adds: the CPU backend where there is no Metal (JSON members).
+std::string bakeBackend;
 
 // Spawns this program with arguments; the child gets the parent's environment
 // without any RISE_FIRE_* / RISE_R27* variable, plus `extra`; output to `log`.
-pid_t Spawn(const std::vector<std::string>& args, const std::vector<std::string>& extra, const fs::path& log)
+TestSupport::ChildProcess Spawn(const std::vector<std::string>& args, const std::vector<std::string>& extra,
+	const fs::path& log)
 {
-	std::vector<std::string> env;
-	for (char** e = environ; *e; ++e) {
-		const std::string s = *e;
-		if (s.rfind("RISE_FIRE_", 0) == 0 || s.rfind("RISE_R27", 0) == 0) continue;
-		env.push_back(s);
-	}
-	for (const auto& e : extra) env.push_back(e);
-	std::vector<std::string> argv{self.string()};
-	argv.insert(argv.end(), args.begin(), args.end());
-	std::vector<char*> a, p;
-	for (auto& s : argv) a.push_back(&s[0]);
-	a.push_back(nullptr);
-	for (auto& s : env) p.push_back(&s[0]);
-	p.push_back(nullptr);
-	std::cout.flush(); std::cerr.flush();
-	const pid_t child = ::fork();
-	if (child == 0) {
-		const int fd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		if (fd >= 0) { ::dup2(fd, 1); ::dup2(fd, 2); }
-		::execve(a[0], a.data(), p.data());
-		::_exit(127);
-	}
-	return child;
-}
-
-int Wait(pid_t child)
-{
-	int status = 0;
-	while (::waitpid(child, &status, 0) < 0) if (errno != EINTR) return -1;
-	if (WIFEXITED(status)) return WEXITSTATUS(status);
-	if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-	return -1;
+	return TestSupport::SpawnChild(self, args, {"RISE_FIRE_", "RISE_R27"}, extra, log);
 }
 
 int Run(const std::vector<std::string>& args, const std::vector<std::string>& extra, const fs::path& log)
 {
-	const pid_t child = Spawn(args, extra, log);
-	return child > 0 ? Wait(child) : -1;
+	return TestSupport::WaitChild(Spawn(args, extra, log));
 }
 
 // ---------------------------------------------------------------- configuration
@@ -246,6 +475,8 @@ Configured Configure(const fs::path& root, const V::Members& parameters, const s
 	std::istringstream lines(c.output);
 	std::string line;
 	while (std::getline(lines, line)) {
+		// The child's stdout is a text stream: on Windows its lines end in "\r\n".
+		if (!line.empty() && line.back() == '\r') line.pop_back();
 		if (line.rfind("KEY ", 0) == 0) c.key = line.substr(4);
 		if (line.rfind("EFFECTIVE ", 0) == 0) c.effective = line.substr(10);
 	}
@@ -259,8 +490,171 @@ V::Members Window(V::Members extra = {})
 	return m;
 }
 
+// The shared EOS tables' retention policy (FireEOSPrefixTableCache.h), with counted
+// tables in place of 2.2 GB device buffers: keys of different fuels keep their own
+// tables, the least recently used one goes first, both bounds hold, and an evicted
+// table lives for as long as a run still holds it.
+void EOSTableCachePolicy()
+{
+	using Table = std::shared_ptr<int>;
+	using Key = std::pair<std::string, int>;   // the fuel's thermochemistry, the node count
+	int builds = 0;
+	auto acquire = [&](FireEOSPrefixTableCache<Key, Table>& cache, const Key& key, std::size_t bytes) {
+		Table table;
+		const bool ok = cache.Acquire(key, bytes, [&](Table& built) { built = std::make_shared<int>(++builds); return true; }, table);
+		return ok ? table : Table();
+	};
+	const Key methane{"methane", 24}, propane{"propane", 24}, wood{"wood", 24}, methaneFast{"methane", 10};
+	{
+		FireEOSPrefixTableCache<Key, Table> cache(4, 200);   // two certified tables of 100 bytes, as in production
+		const Table first = acquire(cache, methane, 100), second = acquire(cache, propane, 100);
+		Check(first && second && *first == 1 && *second == 2 && acquire(cache, methane, 100) == first &&
+			acquire(cache, propane, 100) == second && builds == 2 && cache.Entries() == 2,
+			"two fuels keep separate EOS tables, each built once");
+		Table held = acquire(cache, methane, 100);   // methane is now the most recent; propane goes next
+		std::weak_ptr<int> evicted;
+		{
+			Table owner = second;   // a run in progress with propane's table
+			evicted = owner;
+			const Table third = acquire(cache, wood, 100);
+			Check(third && *third == 3 && cache.Entries() == 2 && cache.Bytes() == 200 && acquire(cache, methane, 100) == held &&
+				builds == 3, "a third certified fuel evicts the least recently used table, not the recent one");
+			Check(owner && *owner == 2 && !evicted.expired(), "a run keeps the table evicted under it");
+			const Table rebuilt = acquire(cache, propane, 100);
+			Check(rebuilt && rebuilt != owner && *rebuilt == 4 && *owner == 2,
+				"an evicted fuel's next run builds its own table and leaves the held one alone");
+		}
+	}
+	{
+		std::weak_ptr<int> released;
+		FireEOSPrefixTableCache<Key, Table> cache(4, 200);
+		released = acquire(cache, propane, 100);
+		Check(!released.expired(), "the cache retains a table no run holds");
+		acquire(cache, methane, 100);
+		acquire(cache, wood, 100);
+		Check(released.expired(), "an evicted table no run holds is released");
+		acquire(cache, methaneFast, 1);
+		Check(cache.Entries() == 2 && cache.Bytes() == 101, "the byte bound counts every table, whatever its mode");
+		const Table large = acquire(cache, {"oversized", 24}, 500);
+		Check(large && cache.Entries() == 1 && acquire(cache, {"oversized", 24}, 500) == large,
+			"a table larger than the bound is still retained while it is the newest");
+	}
+	{
+		FireEOSPrefixTableCache<Key, Table> cache(2, 1000);
+		const Table a = acquire(cache, methane, 1), b = acquire(cache, propane, 1);
+		Table untouched = a;
+		Check(!cache.Acquire(wood, 1, [](Table&) { return false; }, untouched) && untouched == a && cache.Entries() == 2 &&
+			acquire(cache, methane, 1) == a && acquire(cache, propane, 1) == b,
+			"a failed build changes neither the cache nor the caller's table");
+		acquire(cache, wood, 1);
+		Check(cache.Entries() == 2 && acquire(cache, propane, 1) == b, "the entry bound evicts the oldest table");
+	}
+}
+
+// Extended (about 15 minutes of GPU time): each result-affecting option changes what a
+// run publishes, not only its cache key -- a consumer that stops reading its setting
+// passes every key check.  Tier 4, against a run without the option, for as many frames
+// as the option needs to act: the second frame (0.0625 s) shows the flow options, but
+// combustion starts in the fourth and the soot is hot enough to radiate in the sixth.
+void OptionEffects(const fs::path& root)
+{
+	struct Effect { const char* name; V::Members set; const char* against; int frames = 2; };
+	const V::Members compact{{"compact_viscous_stencil", V::Bool(true)}}, fast{{"mode", V::String("fast")}},
+		wood{{"fuel", V::String("wood")}};
+	const std::vector<Effect> effects{
+		{"base", {}, nullptr, 6}, {"base_repeat", {}, nullptr}, {"compact", compact, "base"},
+		{"fast", fast, "base"}, {"fast_repeat", fast, nullptr}, {"wood", wood, "base"},
+		{"source_step_cap_s", {{"source_step_cap_s", V::String("0.001")}}, "base"},
+		{"floor_emissivity", {{"floor_emissivity", V::String("1")}}, "base"},
+		{"inert_plume", {{"inert_plume", V::Bool(true)}}, "base"},
+		{"inert_seed", {{"inert_plume", V::Bool(true)}, {"inert_seed", V::String("0.01")}}, "inert_plume"},
+		{"advective_cfl", {{"advective_cfl", V::String("0.002")}}, "base"},   // the source step cap binds above this
+		{"fds_mixing_time", {{"fds_mixing_time", V::Bool(true)}}, "base", 4},
+		{"methane_soot_yield", {{"methane_soot_yield", V::String("0.3")}}, "base", 4},
+		{"soot_radiative_fraction_cap", {{"soot_radiative_fraction_cap", V::String("0.01")}}, "base", 6},
+		{"soot_sheet_oxidation", {{"methane_soot_yield", V::String("0.3")}, {"soot_sheet_oxidation", V::Bool(true)}}, "methane_soot_yield", 4},
+		{"soot_self_absorption", {{"soot_self_absorption", V::Unsigned(1)}}, "base", 6},
+		{"scalar_vreman_cv", {{"scalar_vreman_cv", V::String("0.1")}}, "base"},
+		{"fct_alpha", {{"fct_alpha", V::String("0")}}, "base"},
+		// Not "central": the step validation refuses that unlimited slope's first step in this case.
+		{"scalar_slope", {{"scalar_slope", V::String("superbee")}}, "base"},
+		{"wall_slope", {{"wall_slope", V::String("linear")}}, "base"},
+		{"limited_momentum_carrier", {{"limited_momentum_carrier", V::Bool(true)}}, "base"},
+		{"vreman_zone", {compact[0], {"vreman_zone", V::String("below:16:0.2857")}}, "compact"},
+		{"near_wall_wale", {compact[0], {"near_wall_wale", V::Bool(true)}}, "compact"},
+		{"hyper_vreman", {compact[0], {"hyper_vreman", V::String("0.5")}}, "compact"},
+		{"fast_fixed_vcycles", {fast[0], {"fast_fixed_vcycles", V::Bool(true)}}, "fast"},
+		{"soot_lsp_prefactor", {{"soot_lsp_prefactor", V::String("6.8")}}, "base", 6},
+		{"soot_ltb_mixing_cap", {{"soot_ltb_mixing_cap", V::String("0")}}, "base", 5},
+		{"soot_ltb_diameter_nm", {{"soot_ltb_diameter_nm", V::String("15")}}, "base", 4},
+		{"condensable_yield", {wood[0], {"condensable_yield", V::String("0.015")}}, "wood"},
+		{"enclosure_skirt_m", {{"enclosure_skirt_m", V::String("0.25")}}, "base"}};
+	const auto start = std::chrono::steady_clock::now();
+	const fs::path directory = root / "effects";
+	fs::create_directories(directory);
+	for (const auto& e : effects) {
+		V::Members m{{"end_time_s", V::Float(0.4)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}};
+		for (const auto& s : e.set) m.push_back(s);
+		Bytes bytes;
+		std::string error;
+		RISECBOR64::Encode(V::MapValue(m), bytes, &error);
+		WriteBytes(directory / (std::string(e.name) + "." + std::to_string(e.frames) + ".cbor"), bytes);
+	}
+	const int code = Run({"--effects-child", directory.string()}, {}, root / "effects.log");
+	std::map<std::string, std::vector<std::string>> frames;   // the digests of frames 1, 2, ...
+	std::string failed;
+	std::istringstream lines(ReadText(root / "effects.log"));
+	for (std::string line; std::getline(lines, line);) {
+		std::istringstream fields(line);
+		std::string tag, name, digest;
+		if (!(fields >> tag >> name)) continue;
+		if (tag == "FAILED") failed += line + "\n";
+		if (tag == "EFFECT") while (fields >> digest) frames[name].push_back(digest);
+	}
+	Check(code == 0 && frames.size() == effects.size(), "every option's run completes", "exit " + std::to_string(code) + "\n" + failed);
+	// Whether two runs differ in a frame both published; false when either did not run.
+	auto differs = [&](const std::string& a, const std::string& b) {
+		const auto& x = frames[a];
+		const auto& y = frames[b];
+		const std::size_t n = std::min(x.size(), y.size());
+		return n > 0 && !std::equal(x.begin(), x.begin()+static_cast<std::ptrdiff_t>(n), y.begin()); };
+	for (const char* control : {"base", "fast"}) {
+		const std::string repeat = std::string(control) + "_repeat";
+		Check(!frames[control].empty() && !frames[repeat].empty() && !differs(control, repeat),
+			std::string("the ") + control + " run repeats byte for byte");
+	}
+	// The default ignition pilot ends after one flow-through time (about 2.1 s), too late for
+	// a run here; FireCaseTest checks that a longer pilot holds its setpoint past that.
+	std::set<std::string> covered{"compact_viscous_stencil", "pilot_duration"};
+	for (const auto& e : effects) {
+		covered.insert(e.name);
+		if (e.against) Check(differs(e.name, e.against), std::string("the published frames change with ") + e.name,
+			frames[e.name].empty() ? "the run failed" : "same frames as " + std::string(e.against));
+	}
+	for (const auto& info : FireSolverOptionInfos())
+		Check(covered.count(info.parameter) != 0, "the option-effect check covers " + info.parameter);
+	std::cout << "option-effect checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s\n";
+}
+
+// Extended, Metal only: three certified fuels at once need three 2.2 GB EOS tables and
+// the cache keeps two, so tables are evicted while runs hold them.
+void ThreeCertifiedFuels(const fs::path& root)
+{
+	const auto start = std::chrono::steady_clock::now();
+	Bytes bytes;
+	std::string error;
+	RISECBOR64::Encode(V::MapValue({{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)},
+		{"tier", V::Unsigned(4)}}), bytes, &error);
+	WriteBytes(root / "fuels.cbor", bytes);
+	const int code = Run({"--three-fuels-child", (root / "fuels.cbor").string()}, {}, root / "fuels.log");
+	Check(code == 0, "three certified fuels running concurrently, past the EOS table bound, publish the same frames as each alone",
+		ReadText(root / "fuels.log"));
+	std::cout << "three-fuel checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count() << " s\n";
+}
+
 void Configuration(const fs::path& root, bool metal)
 {
+	EOSTableCachePolicy();
 	const auto start = std::chrono::steady_clock::now();
 	const auto base = Configure(root, Window());
 	Check(base.code == 0 && base.key.size() == 64 && base.output.find("FRAMES 2") != std::string::npos &&
@@ -295,7 +689,7 @@ void Configuration(const fs::path& root, bool metal)
 		{"soot_ltb_diameter_nm", V::String("15"), &base},
 		{"condensable_yield", V::String("0.015"), &woodBase},
 		{"enclosure_skirt_m", V::String("0.25"), &base}};
-	const auto names = FireSolverEnvironmentOptions();
+	const auto infos = FireSolverOptionInfos();
 	std::set<std::string> covered;
 	for (const auto& c : changes) {
 		V::Members m = Window({{c.name, c.value}});
@@ -304,12 +698,14 @@ void Configuration(const fs::path& root, bool metal)
 		if (c.against == &woodBase) m.emplace_back("fuel", V::String("wood"));
 		const auto changed = Configure(root, m);
 		Check(changed.code == 0 && changed.key.size() == 64 && changed.key != c.against->key &&
-			changed.key != base.key, std::string("cache key changes with ") + c.name, changed.output);
+			changed.key != base.key, std::string("cache key changes with ") + c.name,
+			"code " + std::to_string(changed.code) + " key '" + changed.key + "' against '" + c.against->key +
+			"' base '" + base.key + "'\n" + changed.output);
 		covered.insert(c.name);
 	}
-	bool all = true;
-	for (const auto& n : names) all = all && covered.count(n.first);
-	Check(all && names.size() == changes.size(), "every result-affecting option is covered");
+	bool all = covered.count("mode") == 1;
+	for (const auto& info : infos) all = all && covered.count(info.parameter);
+	Check(all && infos.size() + 1 == changes.size(), "every result-affecting option is covered");
 
 	// The sustained pilot is keyed only when set (every existing configuration keeps its
 	// effective parameters), is not a legacy default, and says what it is.
@@ -363,14 +759,15 @@ void Configuration(const fs::path& root, bool metal)
 		lspInert.code != 0 && lspUncoupled.code != 0 && saUncoupled.code != 0,
 		"soot_lsp_prefactor outside (0, 1000] or combined with conflicts or radiative opt-out is refused fail-closed",
 		lspZero.output + lspHuge.output + lspYield.output + lspSheet.output + lspInert.output + lspUncoupled.output + saUncoupled.output);
-	// Legacy environment still supplies methane_soot_yield and soot_sheet_oxidation as defaults,
-	// so explicit soot_lsp_prefactor conflicts with them; an explicit zero yield is not a conflict.
+	// The process environment supplies no soot defaults (a stray yield or sheet-oxidation
+	// variable changes nothing); an explicit zero yield is not a conflict.
 	const auto lspEnvYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_METHANE_SOOT_YIELD=0.03"});
 	const auto lspEnvSheet = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}), {"RISE_FIRE_SOOT_SHEET_OXIDATION=1"});
 	const auto lspZeroYield = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}, {"methane_soot_yield", V::String("0")}}));
 	const auto lspText = Configure(root, Window({{"soot_lsp_prefactor", V::String("0.68")}}));
-	Check(lspEnvYield.code != 0 && lspEnvSheet.code != 0 && lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == base.key,
-		"soot_lsp_prefactor is refused against a legacy-environment soot yield or sheet oxidation, accepts an explicit zero "
+	Check(lspEnvYield.code == 0 && lspEnvYield.key == base.key && lspEnvSheet.code == 0 && lspEnvSheet.key == base.key &&
+		lspZeroYield.code == 0 && lspText.code == 0 && lspText.key == base.key,
+		"soot_lsp_prefactor ignores a soot yield or sheet oxidation in the process environment, accepts an explicit zero "
 		"yield, and keys the text \"0.68\" identically to the v5 default",
 		lspEnvYield.output + lspEnvSheet.output + lspZeroYield.output + lspText.output);
 	// LTB overrides: require active soot_lsp_prefactor, validate range, normalize numeric and text equally.
@@ -435,27 +832,38 @@ void Configuration(const fs::path& root, bool metal)
 		const ParameterSchema& schema = FireParameterSchema();
 		auto completeKey = [&](const V::Members& authored, std::string& keyOut, std::string& errOut) {
 			V completed;
-			return schema.completeParameters(V::MapValue(authored), completed, errOut) &&
-				MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut);
+			keyOut.clear();
+			errOut.clear();
+			if (!schema.completeParameters(V::MapValue(authored), completed, errOut)) {
+				errOut = "Complete refused: " + errOut;
+				return false;
+			}
+			if (!MakeCacheKey("fire.methane", schema.solverVersion, completed, {}, keyOut, errOut)) {
+				errOut = "MakeCacheKey refused: " + errOut;
+				return false;
+			}
+			return true;
 		};
-		std::string kNist, kOff, kWood, kWoodOff, err;
-		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
-			{"heat_release_rate_kw", V::Float(34.4)}}), kNist, err) && kNist == propaneNist37.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane", err + " " + kNist);
-		Check(completeKey(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
-			{"heat_release_rate_kw", V::Float(34.4)}, {"soot_lsp_prefactor", V::String("off")}}), kOff, err) &&
-			kOff == propaneSootOff.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off",
-			err + " " + kOff);
-		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
-			{"heat_release_rate_kw", V::Float(50.0)}}), kWood, err) && kWood == woodCampfire.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for 0.40 m / 50 kW wood campfire",
-			err + " " + kWood);
-		Check(completeKey(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
-			{"heat_release_rate_kw", V::Float(50.0)}, {"soot_lsp_prefactor", V::String("off")}}), kWoodOff, err) &&
-			kWoodOff == woodSootOff.key,
-			"FireParameterSchema::Complete produces the exact Configure cache key for wood with soot_lsp_prefactor off",
-			err + " " + kWoodOff);
+		std::string err;
+		// The key is computed before Check: its detail string must not be built (MSVC
+		// evaluates arguments right to left) before the comparison it reports on.
+		const auto parity = [&](const V::Members& authored, const Configured& configured, const char* what) {
+			std::string key, why;
+			const bool same = completeKey(authored, key, why) && key == configured.key;
+			Check(same, what, why + " complete '" + key + "' configure '" + configured.key + "'");
+		};
+		parity(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}}), propaneNist37,
+			"FireParameterSchema::Complete produces the exact Configure cache key for NIST 37 cm propane");
+		parity(Window({{"fuel", V::String("propane")}, {"pool_diameter_m", V::Float(0.37)},
+			{"heat_release_rate_kw", V::Float(34.4)}, {"soot_lsp_prefactor", V::String("off")}}), propaneSootOff,
+			"FireParameterSchema::Complete produces the exact Configure cache key for propane with soot_lsp_prefactor off");
+		parity(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}}), woodCampfire,
+			"FireParameterSchema::Complete produces the exact Configure cache key for 0.40 m / 50 kW wood campfire");
+		parity(Window({{"fuel", V::String("wood")}, {"pool_diameter_m", V::Float(0.40)},
+			{"heat_release_rate_kw", V::Float(50.0)}, {"soot_lsp_prefactor", V::String("off")}}), woodSootOff,
+			"FireParameterSchema::Complete produces the exact Configure cache key for wood with soot_lsp_prefactor off");
 		std::string kBad;
 		Check(!completeKey(Window({{"fuel", V::String("")}, {"pool_diameter_m", V::Float(0.37)},
 			{"heat_release_rate_kw", V::Float(34.4)}}), kBad, err) &&
@@ -541,51 +949,199 @@ void Configuration(const fs::path& root, bool metal)
 			woodEnclosed.output + woodEncOff.output + badEncHigh.output + badEncNeg.output);
 	}
 
-	// Environment: workers do not enter the key; legacy values are defaults.
-	const auto workers = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});
-	Check(workers.code == 0 && workers.key == base.key, "RISE_FIRE_WORKERS does not change the cache key", workers.output);
+	// Run control: the worker count is a parameter that never enters the key.
+	const auto workers = Configure(root, Window({{"workers", V::Unsigned(3)}}));
+	const auto noWorkers = Configure(root, Window({{"workers", V::Unsigned(0)}}));
+	const auto fractionalWorkers = Configure(root, Window({{"workers", V::Float(2.5)}}));
+	Check(workers.code == 0 && workers.key == base.key && workers.effective == base.effective && noWorkers.code != 0 &&
+		fractionalWorkers.code != 0,
+		"the workers parameter does not change the cache key, and 0 or fractional workers are refused",
+		workers.output + noWorkers.output + fractionalWorkers.output);
+	// The process environment never changes a configuration: the fire library reads its run
+	// settings only from the solver's FireRunConfig (AbiAndCodeInvariantsTest bans RISE_FIRE_* reads).
 	const auto explicitYield = Configure(root, Window({{"methane_soot_yield", V::String("0.3")}}));
+	const auto workersEnv = Configure(root, Window(), {"RISE_FIRE_WORKERS=3"});
 	const auto fromEnvironment = Configure(root, Window(), {"RISE_FIRE_METHANE_SOOT_YIELD=0.3"});
-	Check(fromEnvironment.code == 0 && fromEnvironment.key == explicitYield.key &&
-		fromEnvironment.effective == explicitYield.effective &&
-		fromEnvironment.output.find("methane_soot_yield from legacy RISE_FIRE_METHANE_SOOT_YIELD=0.3") != std::string::npos,
-		"a legacy environment value becomes the effective parameter and is reported", fromEnvironment.output);
 	const auto overridden = Configure(root, Window({{"methane_soot_yield", V::String("0.3")}}),
 		{"RISE_FIRE_METHANE_SOOT_YIELD=0.4"});
-	Check(overridden.code == 0 && overridden.key == explicitYield.key, "explicit parameters override the environment",
-		overridden.output);
+	const auto fastEnv = Configure(root, Window(), {"RISE_FIRE_FAST_MODE=1"});
+	const auto malformedEnv = Configure(root, Window(), {"RISE_FIRE_INERT_PLUME=yes"});
+	Check(workersEnv.code == 0 && workersEnv.key == base.key &&
+		fromEnvironment.code == 0 && fromEnvironment.key == base.key && fromEnvironment.effective == base.effective &&
+		fromEnvironment.output.find("legacy") == std::string::npos &&
+		overridden.code == 0 && overridden.key == explicitYield.key &&
+		fastEnv.code == 0 && fastEnv.key == base.key &&
+		malformedEnv.code == 0 && malformedEnv.key == base.key,
+		"RISE_FIRE_* variables in the process environment change no configuration",
+		workersEnv.output + fromEnvironment.output + overridden.output + fastEnv.output + malformedEnv.output);
 	const auto number = Configure(root, Window({{"methane_soot_yield", V::Float(0.3)}}));
 	Check(number.code == 0 && number.key == explicitYield.key, "a JSON number maps to the same option text", number.output);
-	const auto fastEnv = Configure(root, Window(), {"RISE_FIRE_FAST_MODE=1"});
-	Check(fastEnv.code == 0 && fastEnv.key == fast.key, "RISE_FIRE_FAST_MODE=1 selects fast mode", fastEnv.output);
 
 	// Refusals.
 	const auto badValue = Configure(root, Window({{"methane_soot_yield", V::String("0.9")}}));
 	const auto unknown = Configure(root, Window({{"colour", V::String("red")}}));
 	const auto needsCompact = Configure(root, Window({{"vreman_zone", V::String("below:16:0.2857")}}));
-	const auto badEnv = Configure(root, Window(), {"RISE_FIRE_INERT_PLUME=yes"});
 	const auto badTier = Configure(root, Window({{"tier", V::Unsigned(7)}}));
-	Check(badValue.code != 0 && unknown.code != 0 && needsCompact.code != 0 && badEnv.code != 0 && badTier.code != 0 &&
-		unknown.output.find("unknown parameter") != std::string::npos &&
-		badEnv.output.find("RISE_FIRE_INERT_PLUME") != std::string::npos,
-		"malformed values, unknown parameters, missing prerequisites and malformed legacy variables are refused",
-		badValue.output + unknown.output + needsCompact.output + badEnv.output + badTier.output);
+	Check(badValue.code != 0 && unknown.code != 0 && needsCompact.code != 0 && badTier.code != 0 &&
+		unknown.output.find("unknown parameter") != std::string::npos,
+		"malformed values, unknown parameters and missing prerequisites are refused",
+		badValue.output + unknown.output + needsCompact.output + badTier.output);
 
-	// The environment changed after Configure: Start refuses.
 	Bytes bytes;
 	std::string error;
+	// Contract section 3: a failed Configure leaves the solver unconfigured.  (Tier 4 on
+	// the CPU backend, so it runs without Metal too; nothing is stepped.)
+	RISECBOR64::Encode(V::MapValue({{"backend", V::String("cpu")}, {"end_time_s", V::Float(0.13)},
+		{"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}}), bytes, &error);
+	WriteBytes(root/"reconfigure.cbor", bytes);
+	const int reconfigure = Run({"--reconfigure-child", (root/"reconfigure.cbor").string()}, {}, root/"reconfigure.log");
+	const auto reconfigureLog = ReadText(root/"reconfigure.log");
+	Check(reconfigure == 0 && reconfigureLog.find("OK") != std::string::npos,
+		"a refused reconfiguration leaves the solver unconfigured, and a good one then works", reconfigureLog);
+
+	// The environment changed after Configure: Start is unaffected (it needs Metal here).
 	RISECBOR64::Encode(V::MapValue(Window()), bytes, &error);
 	WriteBytes(root/"window.cbor", bytes);
 	fs::create_directories(root/"mismatch-side");
 	const int mismatch = Run({"--start-mismatch-child", (root/"window.cbor").string(), (root/"mismatch-side").string()},
 		{}, root/"mismatch.log");
 	const auto mismatchLog = ReadText(root/"mismatch.log");
-	Check(mismatch == 0 && (metal ? mismatchLog.find("RISE_FIRE_METHANE_SOOT_YIELD=0.4 differs") != std::string::npos :
-		mismatchLog.find("Metal") != std::string::npos),
-		"Start refuses an environment that differs from the effective options", mismatchLog);
-	const int second = Run({"--second-instance-child", (root/"window.cbor").string()}, {}, root/"second.log");
-	Check(second == 0 && ReadText(root/"second.log").find("only one fire solver") != std::string::npos,
-		"a second live fire solver in one process is refused", ReadText(root/"second.log"));
+	Check(metal ? (mismatch == 0 && mismatchLog.find("STARTED") != std::string::npos) :
+		mismatchLog.find("Metal") != std::string::npos,
+		"Start does not depend on the process environment after Configure", mismatchLog);
+	// Slice 1c: no process-wide fire state.  A certified and a fast methane solver and a
+	// certified propane one run concurrently on three threads, then each alone, all in
+	// memory (no side-output directory) past their first accepted physics step; then a
+	// certified run restores in memory.  Every
+	// frame must equal its single-solver reference byte for byte.  (Tier 4, the coarse
+	// smoke tier, keeps it short.)
+	V::Members zero{{"end_time_s", V::Float(0.13)}, {"frame_origin_s", V::Float(0.0)}, {"tier", V::Unsigned(4)}};
+	if (!metal) zero.emplace_back("backend", V::String("cpu"));
+	RISECBOR64::Encode(V::MapValue(zero), bytes, &error);
+	WriteBytes(root/"zero.cbor", bytes);
+	const auto twoStart = std::chrono::steady_clock::now();
+	const int two = Run({"--two-solvers-child", (root/"zero.cbor").string()}, {}, root/"two.log");
+	const std::string twoLog = ReadText(root/"two.log");
+	auto fields = [&twoLog](const char* tag) {
+		std::vector<std::string> out;
+		const auto at = twoLog.find(std::string(tag) + " ");
+		if (at == std::string::npos) return out;
+		std::istringstream line(twoLog.substr(at + std::strlen(tag) + 1, twoLog.find('\n', at) - at - std::strlen(tag) - 1));
+		for (std::string f; line >> f;) out.push_back(f);
+		return out;
+	};
+	const auto keys = fields("KEYS"), reference = fields("REFERENCE"), concurrent = fields("CONCURRENT"),
+		restored = fields("RESTORED");
+	const bool referenceOK = keys.size() == 3 && keys[0].size() == 64 && keys[0] != keys[1] && keys[1] != keys[2] &&
+		reference.size() == 7 &&
+		std::none_of(reference.begin(), reference.end(), [](const std::string& d) { return d.size() != 64; }) &&
+		reference[1] != reference[0] && reference[4] != reference[3] && reference[6] != reference[5] &&
+		reference[6] != reference[4];
+	Check(two == 0 && referenceOK, "a certified and a fast methane and a certified propane fire solver each run in memory "
+		"(no side-output directory) past their first accepted step, with different keys", twoLog);
+	Check(referenceOK && concurrent.size() == 6 && concurrent[0] == reference[0] && concurrent[1] == reference[1] &&
+		concurrent[2] == reference[3] && concurrent[3] == reference[4] &&
+		concurrent[4] == reference[5] && concurrent[5] == reference[6],
+		"solvers of two modes and two fuels running concurrently on three threads publish the same frames as each alone", twoLog);
+	Check(referenceOK && restored.size() == 1 && restored[0] == reference[2],
+		"an in-memory restore with another solver alive continues to the reference frame byte for byte", twoLog);
+	std::cout << "two-solver checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-twoStart).count()
+		<< " s\n";
+
+	// The runner's private directory: unique per runner, reset on a fresh start (an
+	// earlier failed restore leaves nothing behind), removed with the runner, and a
+	// stale directory from a crashed process (older than a day, owner gone) is swept.
+	{
+		std::string why;
+		fs::path a, b;
+		const fs::path temp = fs::temp_directory_path();
+		const fs::path stale = temp / (std::string(FireRun::FireStepRunner::ScratchPrefix) + "1-stale-test");
+		const fs::path fresh = temp / (std::string(FireRun::FireStepRunner::ScratchPrefix) + "1-fresh-test");
+		fs::create_directories(stale / "run");
+		fs::create_directories(fresh / "run");
+		WriteText(stale / "owner.pid", "999999999\n");
+		WriteText(fresh / "owner.pid", "999999999\n");
+		std::error_code ec;
+		fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(48), ec);
+		bool ok = !ec;
+		{
+			FireRun::FireStepRunner first{FireRunConfig()}, second{FireRunConfig()};
+			ok = ok && first.ScratchDirectory(a, why) && second.ScratchDirectory(b, why) && a != b &&
+				fs::is_directory(a) && fs::is_regular_file(a.parent_path() / "owner.pid");
+			WriteText(a / "leftover", "x");
+			fs::path again;
+			ok = ok && first.ScratchDirectory(again, why, true) && again == a && fs::is_empty(a);
+		}
+#if defined(_WIN32)
+		const bool swept = true;   // Windows keeps stale directories (documented in FireStepRunner.h)
+#else
+		const bool swept = !fs::exists(stale);
+#endif
+		ok = ok && !fs::exists(a.parent_path()) && !fs::exists(b.parent_path()) && swept && fs::exists(fresh);
+		fs::remove_all(stale, ec);
+		fs::remove_all(fresh, ec);
+		Check(ok, "each fire run's private directory is unique, reset on a fresh start, removed with its runner, and "
+			"stale directories of dead processes are swept", why);
+#if !defined(_WIN32)
+		// Owner-only (0700) whatever the umask: created and reset under umask 0.
+		{
+			const mode_t previous = ::umask(0);
+			bool owner = false;
+			std::string modes;
+			{
+				FireRun::FireStepRunner runner{FireRunConfig()};
+				fs::path run, again;
+				auto mode = [](const fs::path& p) { return fs::status(p).permissions() & fs::perms::all; };
+				owner = runner.ScratchDirectory(run, why) && mode(run.parent_path()) == fs::perms::owner_all &&
+					mode(run) == fs::perms::owner_all && runner.ScratchDirectory(again, why, true) &&
+					mode(again) == fs::perms::owner_all;
+				modes = std::to_string(static_cast<unsigned>(mode(run.parent_path()))) + " " +
+					std::to_string(static_cast<unsigned>(mode(again)));
+			}
+			::umask(previous);
+			Check(owner, "the fire run's private directory and its run/ are owner-only (0700) under umask 0", modes + why);
+		}
+#endif
+	}
+
+	// The run-control parameter workers through the scene path (chunk -> schema -> Configure):
+	// accepted, never keyed, and the frames are identical at 1, 4 and 256 workers (256 is
+	// above any test host's hardware threads: Configure clamps it, so every machine bakes it).
+	{
+		const char* backend = metal ? "metal" : "cpu";
+		const int none = Run({"--schema-workers-child", "-", backend}, {}, root/"workers_none.log");
+		const int one = Run({"--schema-workers-child", "1", backend}, {}, root/"workers_1.log");
+		const int four = Run({"--schema-workers-child", "4", backend}, {}, root/"workers_4.log");
+		const int many = Run({"--schema-workers-child", "256", backend}, {}, root/"workers_256.log");
+		auto value = [](const fs::path& log, const char* tag) {
+			const std::string text = ReadText(log);
+			const auto at = text.find(std::string(tag) + " ");
+			return at == std::string::npos ? std::string() : text.substr(at + std::strlen(tag) + 1, 64);
+		};
+		const std::string k0 = value(root/"workers_none.log", "PREDICTED"), c0 = value(root/"workers_none.log", "CONFIGURED");
+		const std::string k1 = value(root/"workers_1.log", "PREDICTED"), c1 = value(root/"workers_1.log", "CONFIGURED");
+		const std::string k4 = value(root/"workers_4.log", "PREDICTED"), c4 = value(root/"workers_4.log", "CONFIGURED");
+		auto frames = [](const fs::path& log) {
+			const std::string text = ReadText(log);
+			const auto at = text.find("FRAMES ");
+			return at == std::string::npos ? std::string() : text.substr(at + 7, 128);
+		};
+		const std::string s1 = frames(root/"workers_1.log"), s4 = frames(root/"workers_4.log");
+		const std::string k256 = value(root/"workers_256.log", "PREDICTED"), c256 = value(root/"workers_256.log", "CONFIGURED");
+		const std::string s256 = frames(root/"workers_256.log");
+		Check(none == 0 && one == 0 && four == 0 && k0.size() == 64 && k0 == c0 && k1 == k0 && c1 == k0 &&
+			k4 == k0 && c4 == k0,
+			"a scene's workers parameter is accepted and never changes the predicted or configured cache key",
+			ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
+		Check(s1.size() == 128 && s1 == s4, "a run through the scene path publishes byte-identical frames 0 and 1 "
+			"at 1 and 4 workers", ReadText(root/"workers_1.log") + ReadText(root/"workers_4.log"));
+		Check(many == 0 && k256 == k0 && c256 == k0 && s256 == s1 &&
+			ReadText(root/"workers_256.log").find("NOTE workers 256 exceeds this host's") != std::string::npos &&
+			ReadText(root/"workers_256.log").find("hardware threads; using") != std::string::npos,
+			"workers above the host's hardware threads is clamped with a SolverDescription note, and bakes the 1-worker "
+			"key and frames",
+			ReadText(root/"workers_256.log"));
+	}
 	std::cout << "configuration checks: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()
 		<< " s\n";
 }
@@ -645,33 +1201,39 @@ std::size_t Lines(const fs::path& file)
 	return static_cast<std::size_t>(std::count(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>(), '\n'));
 }
 
-// Stops a resume with SIGINT once it has accepted `steps` more steps.
+// Stops a resume (SIGINT, or the stop file on Windows) once it has accepted `steps` more steps.
 int ResumeWithInterrupt(const fs::path& cache, std::size_t steps, const fs::path& log, std::size_t& stoppedAt,
 	const std::vector<std::string>& env = {})
 {
 	const auto trajectory = cache/"legacy"/"budgets"/"maximum_velocity_trajectory.csv";
 	const std::size_t before = Lines(trajectory);
-	const pid_t child = Spawn({"--worker", "resume", cache.string()}, env, log);
-	if (child <= 0) return -1;
+	const auto child = Spawn({"--worker", "resume", cache.string()}, env, log);
+	if (child == TestSupport::NoChildProcess()) return -1;
 	stoppedAt = 0;
 	for (int i = 0; i < 6000; ++i) {
-		int status = 0;
-		if (::waitpid(child, &status, WNOHANG) == child)
-			return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+		int code = 0;
+		if (TestSupport::PollChild(child, code)) return code;
 		const auto now = Lines(trajectory);
-		if (now >= before + steps) { stoppedAt = now - 1; ::kill(child, SIGINT); break; }
+		if (now >= before + steps) {
+			stoppedAt = now - 1;
+			TestSupport::InterruptWorkerChild(child, cache, kWorkerStopFileName);
+			break;
+		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(50));
 	}
-	return Wait(child);
+	return TestSupport::WaitChild(child);
 }
 
+#if defined(RISE_ENABLE_OPENVDB)
+// Version 6: the native frame's identity is its grid payload digest, the legacy frame's its VDB
+// file digest; the voxels must agree bit for bit.
 bool CheckFrame(const Implementation::FireSequenceManifest& original, const Implementation::FireSequenceManifest& native,
 	std::int64_t index, std::string& error)
 {
 	Implementation::FireSequencePreparedFrame a, b;
 	if (!original.LoadFrame(index, a, error) || !native.LoadFrame(index, b, error)) return false;
 	if (!b.available || a.channels.size() != b.channels.size() || a.frameIndex != b.frameIndex ||
-		a.wholeFileSha256 != b.wholeFileSha256) { error = "frame identity mismatch"; return false; }
+		b.wholeFileSha256.size() != 64) { error = "frame identity mismatch"; return false; }
 	for (const auto& item : a.channels) {
 		const auto found = b.channels.find(item.first);
 		if (found == b.channels.end()) { error = "missing channel " + item.first; return false; }
@@ -683,6 +1245,267 @@ bool CheckFrame(const Implementation::FireSequenceManifest& original, const Impl
 	}
 	return true;
 }
+#endif
+
+// Child entry (Phase 0 gate "native grid.v1 fire_medium render"): renders a baked native
+// cache through a scene -- `fire_medium source <sim>.volume` -- with Job::Rasterize, a small
+// spectral rasterizer and a linear 32-bit EXR primary.  <sim> is the producer chunk
+// (`fire_simulation` with the bake's parameters, mode "producer") or `simulation_cache`
+// (mode "cache", for a tier-4 bake the scene schema's 6..10 tier range cannot state); either
+// names the cache with `cache`.  The cache is first copied WITHOUT its legacy/ run
+// directory, so the medium can only read the native frames (CacheSnapshot grid.v1
+// payloads), even in a build that links OpenVDB.  Prints the fidelity fields, the pixel
+// statistics and RENDER_OK.
+// Renders one scene with Job::Rasterize; verifies the primary EXR's provenance and decodes
+// its linear RGB.  Prints the fidelity fields; returns false (with `why`) on any failure.
+bool RenderScene(const fs::path& stage, const std::string& name, const std::string& text, std::vector<double>& rgb,
+	std::string& artifactFidelity, std::string& renderFidelity, std::string& why)
+{
+	const fs::path scenePath = stage/(name + ".RISEscene");
+	WriteText(scenePath, text);
+	IJobPriv* job = nullptr;
+	if (!RISE_CreateJobPriv(&job) || !job || !job->LoadAsciiSceneViaCst(scenePath.string().c_str())) {
+		if (job) job->release();
+		why = "SCENE_FAILED"; return false; }
+	const auto t0 = std::chrono::steady_clock::now();
+	const bool rendered = job->Rasterize();
+	job->release();
+	std::cout << name << " render_s " << std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count() << "\n";
+	if (!rendered) { why = "RASTERIZE_FAILED"; return false; }
+	// The primary and its provenance sidecar (the encoder may publish just after Rasterize returns).
+	Bytes exr, sidecar;
+	std::string error;
+	bool verified = false;
+	for (int attempt = 0; attempt < 3000 && !verified; ++attempt) {
+		exr = ReadAll(stage/(name + ".exr"));
+		sidecar = ReadAll(stage/(name + ".exr.provenance.cbor"));
+		verified = !exr.empty() && !sidecar.empty() && Implementation::VerifyFireProvenanceEXR(exr, sidecar, error);
+		if (!verified) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (!verified) { why = "PROVENANCE_FAILED " + error; return false; }
+	V envelope;
+	const V* payload = nullptr;
+	const V* artifact = nullptr;
+	const V* render = nullptr;
+	if (!RISECBOR64::DecodeCanonical(sidecar, envelope, &error) || !(payload = envelope.Find("payload")) ||
+		!(artifact = payload->Find("artifact_fidelity")) || !(render = payload->Find("render_fidelity_status")) ||
+		artifact->GetType() != V::Text || render->GetType() != V::Text) { why = "SIDECAR_FIELDS_MISSING"; return false; }
+	artifactFidelity = artifact->GetText();
+	renderFidelity = render->GetText();
+	Implementation::MemoryBuffer* buffer = new Implementation::MemoryBuffer(reinterpret_cast<char*>(exr.data()),
+		static_cast<unsigned int>(exr.size()), false);
+	IRasterImageReader* reader = nullptr;
+	unsigned int width = 0, height = 0;
+	if (!RISE_API_CreateEXRReader(&reader, *buffer, eColorSpace_Rec709RGB_Linear) || !reader || !reader->BeginRead(width, height)) {
+		if (reader) reader->release();
+		buffer->release();
+		why = "EXR_DECODE_FAILED"; return false; }
+	rgb.clear();
+	for (unsigned int y = 0; y < height; ++y) for (unsigned int x = 0; x < width; ++x) {
+		RISEColor pixel;
+		reader->ReadColor(pixel, x, y);
+		rgb.push_back(pixel.base.r); rgb.push_back(pixel.base.g); rgb.push_back(pixel.base.b);
+	}
+	reader->EndRead();
+	reader->release();
+	buffer->release();
+	return true;
+}
+
+// Child entry (Phase 0 gate "native grid.v1 fire_medium render"): renders a baked native
+// cache through a scene -- `fire_medium source <sim>.volume` -- with Job::Rasterize, a small
+// spectral rasterizer and a linear 32-bit EXR primary.  <sim> is the producer chunk
+// (`fire_simulation` with the bake's parameters, mode "producer") or `simulation_cache`
+// (mode "cache", for a tier-4 bake the scene schema's 6..10 tier range cannot state); either
+// names the cache with `cache`.  The cache is first copied WITHOUT its legacy/ run
+// directory, so the medium can only read the native frames (CacheSnapshot grid.v1
+// payloads), even in a build that links OpenVDB.  Prints the fidelity fields, the pixel
+// statistics and RENDER_OK.
+int RenderNativeChild(const char* cacheArgument, const char* stageArgument, const char* backend, const char* mode)
+{
+	const fs::path cache = cacheArgument, stage = stageArgument;
+	std::error_code ec;
+	fs::remove_all(stage, ec);
+	fs::create_directories(stage/"native", ec);
+	for (const auto& entry : fs::directory_iterator(cache, ec)) {
+		if (entry.path().filename() == "legacy") continue;
+		fs::copy(entry.path(), stage/"native"/entry.path().filename(), fs::copy_options::recursive, ec);
+		if (ec) { std::cout << "COPY_FAILED " << ec.message() << "\n"; return 2; }
+	}
+	if (fs::exists(stage/"native"/"legacy")) { std::cout << "LEGACY_COPIED\n"; return 2; }
+	// The grid's horizontal centre (the scalar channels start at the origin); the camera
+	// frames the burner and the first 0.4 m of flame above it.
+	Implementation::FireSequenceManifest manifest;
+	std::string error;
+	if (!manifest.LoadPlaybackFile((stage/"native"/"manifest.cbor").string(), error) || manifest.Channels().empty()) {
+		std::cout << "MANIFEST_FAILED " << error << "\n"; return 3; }
+	const auto& channel = manifest.Channels().front();
+	const double w = channel.voxelSizeMeters[0];
+	const double cx = 0.5*double(channel.dimensions[0])*w, cy = 0.5*double(channel.dimensions[1])*w, cz = 0.2;
+	auto sceneText = [&](const std::string& output, const std::string& binding) {
+		std::ostringstream scene;
+		scene << "RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode preview\n}\n\n"
+			<< "standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+			<< "pathtracing_spectral_rasterizer\n{\nsamples 4\nnmbegin 380\nnmend 780\nnum_wavelengths 8\n"
+			<< "spectral_samples 1\nhwss false\npixel_filter box\noidn_denoise false\n}\n\n"
+			<< "file_rasterizeroutput\n{\npattern " << output << "\ntype EXR\nbpp 32\ncolor_space Rec709RGB_Linear\n"
+			<< "exposure 0\ndisplay_transform none\nexr_compression piz\n}\n\n"
+			<< "film\n{\nwidth 24\nheight 24\n}\n\n"
+			<< "pinhole_camera\n{\nname camera\nlocation " << cx << ' ' << cy - 1.2 << ' ' << cz
+			<< "\nlookat " << cx << ' ' << cy << ' ' << cz << "\nup 0 0 1\nfov 30\n}\n\n"
+			<< binding
+			<< "channel_carbon carbon\nchannel_temperature temperature\nchannel_reaction reaction\nchannel_chem_ch chem_CH\n"
+			<< "channel_chem_c2 chem_C2\nchannel_chem_co2 chem_CO2\nchannel_velocity velocity\n}\n\nglobal_medium\n{\nmedium flame\n}\n";
+		return scene.str();
+	};
+	const std::string producer = std::strcmp(mode, "producer") == 0 ?
+		"fire_simulation\n{\nname native_fire\ncache " + (stage/"native").string() +
+			"\ntier 6\nframe_origin_s 0.0625\nend_time_s 0.13\n" + (std::strcmp(backend, "cpu") == 0 ? "backend cpu\n" : "") + "}\n\n" :
+		"simulation_cache\n{\nname native_fire\ncache " + (stage/"native").string() + "\n}\n\n";
+	std::vector<double> rgb;
+	std::string artifact, render, why;
+	if (!RenderScene(stage, "native_primary", sceneText("native_primary",
+			producer + "fire_medium\n{\nname flame\nfidelity_mode preview\nsource native_fire.volume\n"), rgb, artifact, render, why)) {
+		std::cout << why << "\n"; return 5; }
+	std::cout << "ARTIFACT_FIDELITY " << artifact << "\nRENDER_FIDELITY " << render << "\n";
+	std::size_t finite = 0, lit = 0;
+	double maximum = 0.0, sum = 0.0;
+	for (std::size_t p = 0; p + 2 < rgb.size(); p += 3) {
+		if (std::isfinite(rgb[p]) && std::isfinite(rgb[p+1]) && std::isfinite(rgb[p+2])) {
+			++finite;
+			const double m = std::max({rgb[p], rgb[p+1], rgb[p+2]});
+			if (m > 0.0) ++lit;
+			maximum = std::max(maximum, m);
+			sum += rgb[p] + rgb[p+1] + rgb[p+2];
+		}
+	}
+	std::cout << "PIXELS " << rgb.size()/3 << " FINITE " << finite << " LIT " << lit << " MAX " << maximum << " SUM " << sum << "\n";
+	if (finite != rgb.size()/3) return 8;
+	std::cout << "RENDER_OK\n";
+	return 0;
+}
+
+// Child entry: Job::SetFireSequencePreflightPolicy at fire_medium bind.  The two-frame
+// native cache is copied twice (without legacy/): intact, and with frame 1's payload
+// corrupted (one byte flipped).  Binding `fire_medium source <sim>.volume` (simulation_cache)
+// with AllFrames verifies every payload at bind: the corrupt copy is refused, the intact one
+// binds.  OnDemand (the default) binds the corrupt copy -- frame 0 is sound -- and the
+// corruption surfaces only when frame 1 is loaded.
+int PreflightChild(const char* cacheArgument, const char* stageArgument)
+{
+	const fs::path cache = cacheArgument, stage = stageArgument;
+	std::error_code ec;
+	fs::remove_all(stage, ec);
+	for (const char* copy : {"intact", "corrupt"}) {
+		fs::create_directories(stage/copy, ec);
+		for (const auto& entry : fs::directory_iterator(cache, ec))
+			if (entry.path().filename() != "legacy")
+				fs::copy(entry.path(), stage/copy/entry.path().filename(), fs::copy_options::recursive, ec);
+	}
+	CacheSnapshot snap;
+	std::string error;
+	if (ec || !CacheSnapshot::Open(stage/"corrupt", budget, snap, error) || snap.Entries().size() != 2) {
+		std::cout << "SETUP_FAILED " << ec.message() << error << "\n"; return 2; }
+	const fs::path frame1 = stage/"corrupt"/(snap.Entries()[1].digest + ".frame");
+	Bytes bytes = ReadAll(frame1);
+	if (bytes.size() < 64) { std::cout << "NO_FRAME1 " << frame1.string() << "\n"; return 2; }
+	bytes[bytes.size()/2] ^= 0x5a;
+	{ std::ofstream out(frame1, std::ios::binary | std::ios::trunc); out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())); }
+	auto bind = [&](const char* copy, Job::FireSequencePreflightPolicy policy) {
+		std::ostringstream scene;
+		scene << "RISE ASCII SCENE 7\n\nscene_options\n{\nscene_unit 1\nfidelity_mode preview\n}\n\n"
+			<< "simulation_cache\n{\nname cached_fire\ncache " << (stage/copy).string() << "\n}\n\n"
+			<< "fire_medium\n{\nname flame\nfidelity_mode preview\nsource cached_fire.volume\nchannel_carbon carbon\n"
+			<< "channel_temperature temperature\nchannel_reaction reaction\nchannel_chem_ch chem_CH\nchannel_chem_c2 chem_C2\n"
+			<< "channel_chem_co2 chem_CO2\nchannel_velocity velocity\n}\n";
+		const fs::path path = stage/(std::string(copy) + (policy == Job::FireSequencePreflightPolicy::AllFrames ? "_all" : "_demand") +
+			".RISEscene");
+		WriteText(path, scene.str());
+		Job* job = new Job();
+		job->SetFireSequencePreflightPolicy(policy);
+		const bool loaded = job->LoadAsciiSceneViaCst(path.string().c_str()) && job->GetFireSequencePreflightPolicy() == policy;
+		job->release();
+		return loaded;
+	};
+	// Each bind runs before its result is printed (the job logs to this stream too).
+	const bool allIntact = bind("intact", Job::FireSequencePreflightPolicy::AllFrames);
+	const bool allCorrupt = bind("corrupt", Job::FireSequencePreflightPolicy::AllFrames);
+	const bool demandCorrupt = bind("corrupt", Job::FireSequencePreflightPolicy::OnDemand);
+	std::cout << "\nALLFRAMES_INTACT " << allIntact << "\nALLFRAMES_CORRUPT " << allCorrupt << "\nONDEMAND_CORRUPT "
+		<< demandCorrupt << "\n";
+	Implementation::FireSequenceManifest manifest;
+	Implementation::FireSequencePreparedFrame frame;
+	const bool opened = manifest.LoadPlaybackFile((stage/"corrupt"/"manifest.cbor").string(), error);
+	std::cout << "CORRUPT_FRAME0_LOADS " << (opened && manifest.LoadFrame(0, frame, error)) << "\n";
+	std::cout << "CORRUPT_FRAME1_LOADS " << (opened && manifest.LoadFrame(1, frame, error)) << " " << error << "\n";
+	return 0;
+}
+
+struct NativeRender { int code = -1; std::string log; std::size_t pixels = 0, finite = 0, lit = 0; };
+NativeRender RenderNative(const fs::path& root, const fs::path& cache, const std::string& label, const char* mode)
+{
+	NativeRender r;
+	const auto stage = root/("native-render-" + label);
+	r.code = Run({"--render-native-child", cache.string(), stage.string(), bakeBackend.empty() ? "metal" : "cpu", mode},
+		{"RISE_MEDIA_PATH=" + stage.string() + "/"}, root/("native-render-" + label + ".log"));
+	r.log = ReadText(root/("native-render-" + label + ".log"));
+	const auto at = r.log.find("PIXELS ");
+	std::string word;
+	if (at != std::string::npos) { std::istringstream stats(r.log.substr(at + 7)); stats >> r.pixels >> word >> r.finite >> word >> r.lit; }
+	return r;
+}
+std::string RenderField(const std::string& log, const std::string& tag)
+{
+	const auto at = log.find(tag + " ");
+	return at == std::string::npos ? std::string() : log.substr(at + tag.size() + 1, log.find('\n', at) - at - tag.size() - 1);
+}
+
+// Phase 0 gate: a native version-6 cache renders through fire_medium.  The two-frame
+// tier-6 window above (0.0625, 0.125 s) is still pre-ignition (at most 580 K), so it checks
+// the producer binding, finiteness and fidelity; a tier-4 bake of one frame at 0.25 s, just
+// after ignition (about 1500 K), checks that the fire is visible.
+void CheckNativeRender(const fs::path& root, const fs::path& cache)
+{
+	const auto t0 = std::chrono::steady_clock::now();
+	const NativeRender cold = RenderNative(root, cache, "producer", "producer");
+	Check(cold.code == 0 && cold.log.find("RENDER_OK") != std::string::npos && cold.pixels == 576 &&
+		cold.finite == cold.pixels && RenderField(cold.log, "RENDER_FIDELITY") == "preview" &&
+		RenderField(cold.log, "ARTIFACT_FIDELITY") == "preview_primary",
+		"fire_simulation's native version-6 cache (no legacy VDBs) renders through fire_medium source <sim>.volume and "
+		"Job::Rasterize to a finite linear 32-bit EXR, preview, its sidecar verifying as preview_primary", cold.log);
+	// The preview preflight policy at bind (Job::SetFireSequencePreflightPolicy).
+	{
+		const int code = Run({"--preflight-child", cache.string(), (root/"preflight").string()}, {}, root/"preflight.log");
+		const std::string log = ReadText(root/"preflight.log");
+		Check(code == 0 && RenderField(log, "ALLFRAMES_INTACT") == "1" && RenderField(log, "ALLFRAMES_CORRUPT") == "0",
+			"with the AllFrames preflight policy a fire_medium bind verifies every frame: a corrupt frame 1 is refused, the "
+			"intact cache binds", log);
+		Check(code == 0 && RenderField(log, "ONDEMAND_CORRUPT") == "1" && RenderField(log, "CORRUPT_FRAME0_LOADS") == "1" &&
+			RenderField(log, "CORRUPT_FRAME1_LOADS").rfind("0 ", 0) == 0,
+			"with the default OnDemand policy the same corrupt cache binds and the corruption is refused when frame 1 loads",
+			log);
+	}
+	const auto parameters = root/"render.json", hot = root/"render-cache";
+	WriteText(parameters, "{\"tier\": 4, \"frame_origin_s\": 0.25, \"end_time_s\": 0.25" + bakeBackend + "}");
+	const int baked = Bake(parameters, hot, root/"render-bake.log", {"--checkpoint-seconds", "0"});
+	Check(baked == WorkerFinished, "rise-sim bakes one tier-4 frame just after ignition", ReadText(root/"render-bake.log"));
+	if (baked != WorkerFinished) return;
+	const NativeRender r = RenderNative(root, hot, "cache", "cache");
+	const std::string& log = r.log;
+	const int code = r.code;
+	auto field = [&log](const std::string& tag) { return RenderField(log, tag); };
+	const std::size_t lit = r.lit, pixels = r.pixels, finite = r.finite;
+	Check(code == 0 && log.find("RENDER_OK") != std::string::npos && pixels == 576 && finite == pixels,
+		"a scene binding fire_medium source <sim>.volume to a native version-6 cache (simulation_cache, no legacy VDBs) "
+		"renders through Job::Rasterize to a linear 32-bit EXR whose every pixel is finite", log);
+	// The burner region: at least one pixel in twenty above the black background (about half are, measured).
+	Check(code == 0 && lit*20 > pixels && pixels > 0,
+		"the native fire render is not black: the fire region is lit above the background", log);
+	Check(code == 0 && field("RENDER_FIDELITY") == "preview" && field("ARTIFACT_FIDELITY") == "preview_primary",
+		"the native fire render's fidelity status is preview and its provenance sidecar verifies as preview_primary", log);
+	std::cout << "native render check: " << std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count()
+		<< " s\n";
+}
 
 // The bake's native cache against its own legacy export.
 void CheckBake(const fs::path& root, const fs::path& cache)
@@ -691,11 +1514,50 @@ void CheckBake(const fs::path& root, const fs::path& cache)
 	CacheSnapshot snap;
 	std::string error;
 	Check(CacheSnapshot::Open(cache, budget, snap, error) && snap.Complete() && snap.Description().producer == "fire.methane" &&
+		snap.Description().producerVersion == Implementation::FireMethaneSolverVersion &&
 		snap.Description().count == 2 && snap.Entries().size() == 2 && snap.Description().fidelity == "preview",
-		"rise-sim seals a two-frame preview cache produced by fire.methane", error);
-	Check(!fs::exists(cache/"rise-sim.checkpoint") && fs::is_regular_file(legacy/"sequence_manifest.rise-fire.cbor") &&
-		fs::is_regular_file(legacy/"frames"/"frame_00001.vdb") && fs::is_regular_file(legacy/"production_final.checkpoint"),
-		"the legacy run directory is sealed beside the cache with frames and a final checkpoint");
+		"rise-sim seals a two-frame preview cache produced by fire.methane (version 6)", error);
+
+	// Version 6 frames: the receipt names the payload's own digest, the payload decodes, and
+	// every voxel of every declared channel is present and finite.
+	bool receipts = snap.Entries().size() == 2;
+	for (const auto& e : snap.Entries()) {
+		V receipt;
+		std::shared_ptr<const Bytes> payload;
+		GridFrame grid;
+		const V* format = nullptr; const V* digest = nullptr;
+		receipts = receipts && RISECBOR64::DecodeCanonical(e.receipt, receipt, &error) && receipt.GetType() == V::Map &&
+			(format = receipt.Find("format")) && format->GetType() == V::Text &&
+			format->GetText() == Implementation::FireMethaneFrameReceiptFormatV2 &&
+			(digest = receipt.Find("grid_sha256")) && digest->GetType() == V::Text && digest->GetText() == e.digest &&
+			!receipt.Find("legacy_sha256") &&
+			snap.Read(e.index, "volume", budget, payload, error) == FrameStatus::Ready &&
+			RISECBOR64::SHA256Hex(*payload) == e.digest && DecodeGrid(*payload, budget, grid, error);
+		for (const auto& channel : grid.channels) {
+			std::size_t cells = 0;
+			for (const auto& block : channel.blocks) {
+				receipts = receipts && !block.constant && block.values.size() ==
+					std::size_t(block.dimensions[0])*block.dimensions[1]*block.dimensions[2]*channel.components;
+				cells += block.values.size()/channel.components;
+				for (std::uint32_t bits : block.values) {
+					float value;
+					std::memcpy(&value, &bits, 4);
+					receipts = receipts && std::isfinite(value);
+				}
+			}
+			const std::size_t halo = channel.name == "velocity" ? 2u : 0u;
+			receipts = receipts && cells == std::size_t(channel.dimensions[0]-halo)*(channel.dimensions[1]-halo)*
+				(channel.dimensions[2]-halo);
+		}
+	}
+	Check(receipts, "version-6 frame receipts carry the grid payload digest; every solver voxel is stored and finite",
+		error);
+	Check(!fs::exists(cache/"rise-sim.checkpoint") && fs::is_regular_file(legacy/"production_final.checkpoint"),
+		"the run directory beside the cache holds the final fire checkpoint");
+
+#if defined(RISE_ENABLE_OPENVDB)
+	Check(fs::is_regular_file(legacy/"sequence_manifest.rise-fire.cbor") && fs::is_regular_file(legacy/"frames"/"frame_00001.vdb"),
+		"the legacy run directory is sealed beside the cache with frames");
 
 	// Native frames: byte-identical to importing the sealed legacy sequence.
 	const auto imported = root/"import";
@@ -722,15 +1584,35 @@ void CheckBake(const fs::path& root, const fs::path& cache)
 		native.SourceQualification() == "preview_only" && native.PreflightAllFrames(error);
 	for (const auto& f : original.Frames()) playable = playable && CheckFrame(original, native, f.index, error);
 	Check(playable, "fire_medium loads the native cache; every voxel equals the legacy frame bit for bit", error);
+#else
+	Check(!fs::exists(legacy/"frames"/"frame_00000.vdb") && !fs::exists(legacy/"sequence_manifest.rise-fire.cbor"),
+		"a build without OpenVDB writes no legacy frames or sequence manifest");
+#endif
 
-#if defined(RISE_ENABLE_OPENVDB)
+	// fire_medium's reader plays the version-6 cache directly.
+	{
+		Implementation::FireSequenceManifest native;
+		bool playable = native.LoadPlaybackFile((cache/"manifest.cbor").string(), error) && native.IsValid() &&
+			native.IsComplete() && native.IsNativeCache() && native.SourceQualification() == "preview_only" &&
+			native.Frames().size() == 2 && native.PreflightAllFrames(error);
+		for (const auto& f : native.Frames()) {
+			Implementation::FireSequencePreparedFrame frame;
+			playable = playable && native.LoadFrame(f.index, frame, error) && frame.available &&
+				frame.channels.size() == native.Channels().size() && f.sha256 == snap.Entries()[
+					static_cast<std::size_t>(f.index - snap.Description().firstIndex)].digest;
+		}
+		Check(playable, "fire_medium loads every frame of the version-6 cache; frame identities are the payload digests",
+			error);
+	}
+
 	// The in-memory checkpoint codec writes the bytes the file writer wrote.
+	{
 	FireRun::MethaneRunCheckpoint state;
 	Bytes memory;
 	Check(FireRun::LoadMethaneRunCheckpoint(legacy/"production_final.checkpoint", state, error) &&
 		FireRun::SerializeMethaneRunCheckpoint(state, memory, error) && memory == ReadAll(legacy/"production_final.checkpoint"),
 		"SerializeMethaneRunCheckpoint equals the checkpoint file byte for byte", error);
-#endif
+	}
 }
 
 // The bound is one binary64 ULP below the third nominal output. The binary32
@@ -743,7 +1625,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 		std::string error;
 		const auto edgeCache = root/(std::string("clock-") + edge.label);
 		const auto log = root/(std::string("clock-") + edge.label + ".log");
-		WriteText(parameters, std::string("{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":") + edge.end + "}");
+		WriteText(parameters, std::string("{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":") + edge.end + bakeBackend + "}");
 		const int edgeCode = Bake(parameters, edgeCache, log);
 		CacheSnapshot edgeSnapshot;
 		bool correct = edgeCode == WorkerFinished && CacheSnapshot::Open(edgeCache, budget, edgeSnapshot, error) &&
@@ -759,7 +1641,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 	// The full boundary study is five tier-6 bakes (about 5 minutes); the fast tier keeps the
 	// shortest zero-origin window, which still publishes and checks the time-zero frame.
 	if (!extended) { window(WindowCase{"early", "0.03", 1}); return; }
-	WriteText(parameters, "{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":0.12499999999999999}");
+	WriteText(parameters, "{\"tier\":6,\"frame_origin_s\":0,\"end_time_s\":0.12499999999999999" + bakeBackend + "}");
 	const auto cache = root/"clock", resumed = root/"clock-resumed";
 	const int code = Bake(parameters, cache, root/"clock.log");
 	Check(code == WorkerFinished, "zero-origin bake ends just before the third scheduled frame", ReadText(root/"clock.log"));
@@ -782,13 +1664,11 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 				[expected](double value) { return value == expected; });
 	}
 	Check(ambient, "all initial voxels are 300 K gas at rest with zero heat release and soot", error);
-#if defined(RISE_ENABLE_OPENVDB)
 	FireRun::MethaneRunCheckpoint finalState;
 	Check(FireRun::LoadMethaneRunCheckpoint(cache/"legacy"/"production_final.checkpoint", finalState, error) &&
 		finalState.simulationTimeS >= std::nextafter(0.125, 0.0) &&
 		finalState.simulationTimeS <= std::nextafter(0.125f, 1.0f),
 		"the final state reaches the requested window end within binary32 event rounding", error);
-#endif
 	const int stopped = Bake(parameters, resumed, root/"clock-stop.log", {"--stop-after-frames", "1"});
 	Check(stopped == WorkerStopped, "checkpoint immediately after the initial frame", ReadText(root/"clock-stop.log"));
 	if (stopped != WorkerStopped) return;
@@ -805,7 +1685,7 @@ void CheckFrameClockBoundaries(const fs::path& root, bool extended)
 void BakeAndResume(const fs::path& root, bool extended)
 {
 	const auto parameters = root/"window.json";
-	WriteText(parameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13}");
+	WriteText(parameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13" + bakeBackend + "}");
 	const auto reference = root/"uninterrupted";
 	auto t0 = std::chrono::steady_clock::now();
 	const int baked = Bake(parameters, reference, root/"bake.log", {"--checkpoint-seconds", "0"});
@@ -814,6 +1694,7 @@ void BakeAndResume(const fs::path& root, bool extended)
 	std::cout << "uninterrupted bake: " << bakeS << " s\n";
 	if (baked != WorkerFinished) return;
 	CheckBake(root, reference);
+	CheckNativeRender(root, reference);
 
 	// Stop after the first frame, resume and stop between frames, resume to the end.
 	const auto resumed = root/"resumed";
@@ -835,8 +1716,10 @@ void BakeAndResume(const fs::path& root, bool extended)
 		<< " s\n";
 	Check(Sealed(resumed) == Sealed(reference) && Sealed(reference).size() == 3,
 		"stop and resume seal a native cache byte-identical to the uninterrupted bake");
+#if defined(RISE_ENABLE_OPENVDB)
 	Check(LegacyFrames(resumed/"legacy") == LegacyFrames(reference/"legacy"),
 		"stop and resume write legacy frames, frame times and manifest byte-identical to the uninterrupted bake");
+#endif
 	const auto a = NormalizedCheckpoint(reference/"legacy"/"production_final.checkpoint");
 	const auto b = NormalizedCheckpoint(resumed/"legacy"/"production_final.checkpoint");
 	Check(!a.empty() && a == b, "the final fire checkpoint equals the uninterrupted run's (producer id normalized)");
@@ -861,7 +1744,8 @@ void BakeAndResume(const fs::path& root, bool extended)
 
 	// Fast mode through the same path.
 	const auto fastParameters = root/"fast.json";
-	WriteText(fastParameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13, \"mode\": \"fast\"}");
+	WriteText(fastParameters, "{\"tier\": 6, \"frame_origin_s\": 0.0625, \"end_time_s\": 0.13, \"mode\": \"fast\"" +
+		bakeBackend + "}");
 	const auto fastA = root/"fast-uninterrupted", fastB = root/"fast-resumed";
 	Check(Bake(fastParameters, fastA, root/"fast_bake.log") == WorkerFinished, "fast mode bakes", ReadText(root/"fast_bake.log"));
 	Check(Bake(fastParameters, fastB, root/"fast_stop.log", {"--stop-after-frames", "1"}) == WorkerStopped &&
@@ -896,7 +1780,6 @@ void BakeAndResume(const fs::path& root, bool extended)
 		"differs from the uninterrupted fast bake") << ", largest relative field difference " << worst << "\n";
 	Check(comparable, "fast-mode resumed frames are comparable with the uninterrupted fast bake", error);
 }
-#endif
 } // namespace
 
 int main(int argc, char** argv)
@@ -904,21 +1787,16 @@ int main(int argc, char** argv)
 	if (argc >= 2 && std::strcmp(argv[1], "--worker") == 0) return WorkerChild(argc - 2, argv + 2);
 	if (argc == 3 && std::strcmp(argv[1], "--configure-child") == 0) return ConfigureChild(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--start-mismatch-child") == 0) return StartMismatchChild(argv[2], argv[3]);
-	if (argc == 3 && std::strcmp(argv[1], "--second-instance-child") == 0) return SecondInstanceChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--two-solvers-child") == 0) return TwoSolversChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--reconfigure-child") == 0) return ReconfigureChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--three-fuels-child") == 0) return ThreeFuelsChild(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--effects-child") == 0) return EffectsChild(argv[2]);
+	if (argc == 4 && std::strcmp(argv[1], "--preflight-child") == 0) return PreflightChild(argv[2], argv[3]);
+	if (argc == 6 && std::strcmp(argv[1], "--render-native-child") == 0) return RenderNativeChild(argv[2], argv[3], argv[4], argv[5]);
+	if (argc == 4 && std::strcmp(argv[1], "--schema-workers-child") == 0) return SchemaWorkersChild(argv[2], argv[3]);
 #if defined(RISE_ENABLE_OPENVDB)
 	if (argc == 3 && std::strcmp(argv[1], "--capstone-child") == 0) return CapstoneChild(argv[2]);
 #endif
-#if defined(_WIN32) || !defined(RISE_ENABLE_OPENVDB)
-	std::string error;
-	Check(RegisterFireSolver(error), "the fire solver registers on every build", error);
-	auto solver = CreateSolver("fire.methane", error);
-	SolverDescription d;
-	NoSceneInputs inputs;
-	Check(solver && !solver->Configure(V::MapValue({}), inputs, d, error) && error.find("OpenVDB") != std::string::npos,
-		"without OpenVDB the fire solver refuses with a clear error", error);
-	std::cout << "SKIP: fire runs need macOS with OpenVDB and Metal\n";
-	return failures ? 1 : 0;
-#else
 	self = fs::absolute(argv[0]);
 	const bool extended = (argc == 2 && std::strcmp(argv[1], "--extended") == 0) ||
 		(std::getenv("RISE_TEST_EXTENDED") && std::strcmp(std::getenv("RISE_TEST_EXTENDED"), "1") == 0);
@@ -928,11 +1806,29 @@ int main(int argc, char** argv)
 	try {
 		fs::create_directories(root);
 		Configuration(root, capability.available);
-		if (capability.available) {
-			CheckFrameClockBoundaries(root, extended);
-			BakeAndResume(root, extended);
+		if (argc == 2 && std::strcmp(argv[1], "--configuration-only") == 0) {
+			std::cout << "configuration only: bakes skipped\n";
+			if (!failures) fs::remove_all(root);
+			return failures ? 1 : 0;
 		}
-		else std::cout << "SKIP: fire bakes need a Metal device (" << capability.structuredError << ")\n";
+		// Version 6 bakes without OpenVDB: on Metal where it exists, otherwise on the CPU backend.
+		if (!capability.available) {
+			bakeBackend = ", \"backend\": \"cpu\"";
+			std::cout << "bakes run on the CPU backend (no Metal device: " << capability.structuredError << ")\n";
+		}
+		if (extended && capability.available) {
+			ThreeCertifiedFuels(root);
+			OptionEffects(root);
+		}
+		if (argc == 2 && std::strcmp(argv[1], "--settings-only") == 0) {
+			if (!capability.available) std::cout << "settings checks skipped: no Metal device\n";
+			else if (!extended) { ThreeCertifiedFuels(root); OptionEffects(root); }
+			std::cout << "settings only: bakes skipped\n";
+			if (!failures) fs::remove_all(root);
+			return failures ? 1 : 0;
+		}
+		CheckFrameClockBoundaries(root, extended);
+		BakeAndResume(root, extended);
 	} catch (const std::exception& e) {
 		++failures;
 		std::cerr << "exception: " << e.what() << "\n";
@@ -943,5 +1839,4 @@ int main(int argc, char** argv)
 	if (failures) { std::cerr << failures << " fire solver check(s) failed\n"; return 1; }
 	std::cout << "Fire solver checks passed\n";
 	return 0;
-#endif
 }

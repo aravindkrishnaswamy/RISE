@@ -924,7 +924,7 @@ namespace FireProductionDyadicCalibration
 					!BuildProductionRequest(production[level],sealedTarget,timeStep,request,error))
 					return 175;
 				RISE::FireProductionResidentStepResult producerProbe;
-				if(!RISE::AdvanceFireProductionResidentStepMetal(request,producerProbe,&error)||
+				if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,producerProbe,&error)||
 					!producerProbe.projection.validationPassed)return 176;
 				FireProductionCalibration::ResidentStep64Result advanced;
 				const bool mirrorAdvanced=FireProductionCalibration::AdvanceResidentStep64(request,
@@ -1941,7 +1941,7 @@ namespace FireProductionDyadicCalibration
 			RISE::FireProductionResidentStepResult production;
 			const std::chrono::steady_clock::time_point beginning=
 				std::chrono::steady_clock::now();
-			if(!RISE::AdvanceFireProductionResidentStepMetal(request,production,&error)){
+			if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,production,&error)){
 				std::fprintf(stderr,"r118 long step=%zu failed: %s\n",step,error.c_str());return 220;}
 			const double wall=std::chrono::duration<double,std::milli>(
 				std::chrono::steady_clock::now()-beginning).count();
@@ -1987,7 +1987,7 @@ namespace FireProductionDyadicCalibration
 				RISE::FireProductionResidentStepResult physicalValidationMiss;
 				setenv("RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE","1",1);
 				const bool physicalValidationProbeRan=
-					RISE::AdvanceFireProductionResidentStepMetal(request,physicalValidationMiss,&error);
+					FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,physicalValidationMiss,&error);
 				unsetenv("RISE_FIRE_PHYSICAL_PROJECTION_VALIDATION_PROBE");
 				RISE::FireProductionAcceptedManifoldObservation invalidPhysicalObservation;
 				const bool physicalValidationOwnerRED=physicalValidationProbeRan&&
@@ -2505,7 +2505,7 @@ namespace FireProductionDyadicCalibration
 				RISE::FireProductionResidentStepResult production;
 				const std::uint64_t commitsBefore=
 					RISE::FireProductionResidentStepMetalCommandCommitCount();
-				if(!RISE::AdvanceFireProductionResidentStepMetal(request,production,&error)){
+				if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(request,production,&error)){
 					std::fprintf(stderr,"dyadic production tier %u step %zu failed: %s commits=%llu\n",
 						Tiers[index],step,error.c_str(),static_cast<unsigned long long>(
 							RISE::FireProductionResidentStepMetalCommandCommitCount()-commitsBefore));return 185;}
@@ -2557,7 +2557,7 @@ namespace FireProductionDyadicCalibration
 							restoredTrajectoryRequest.divergenceTargetPerS[cell]+absoluteReference;
 					}
 					RISE::FireProductionResidentStepResult restoredTrajectory;
-					if(!RISE::AdvanceFireProductionResidentStepMetal(restoredTrajectoryRequest,
+					if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(restoredTrajectoryRequest,
 						restoredTrajectory,&error)||restoredTrajectory.interstageFullGridTransferCount!=0u)
 						return 211;
 					ProductionEOSDeviation restoredOutput;
@@ -2590,7 +2590,7 @@ namespace FireProductionDyadicCalibration
 								restoredRequest.divergenceTargetPerS[cell]+absoluteReference;
 						}
 						RISE::FireProductionResidentStepResult restored;
-						if(!RISE::AdvanceFireProductionResidentStepMetal(restoredRequest,restored,
+						if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(restoredRequest,restored,
 							&error)){std::fprintf(stderr,"EOSDRAIN restored step-6 call failed: %s\n",
 								error.c_str());return 202;}
 						restoredProjectionValid=restored.projection.validationPassed;
@@ -2620,7 +2620,7 @@ namespace FireProductionDyadicCalibration
 						if(!BuildProductionRequest(restoredProbeState,sealed[step],flowThrough/512.0,
 							drainedRequest,error))return 204;
 						RISE::FireProductionResidentStepResult drained;
-						if(!RISE::AdvanceFireProductionResidentStepMetal(drainedRequest,drained,&error)){
+						if(!FireTestEnvironment::AdvanceFireProductionResidentStepMetal(drainedRequest,drained,&error)){
 							std::fprintf(stderr,"EOSDRAIN drained step-7 call failed: %s\n",error.c_str());
 							return 205;}
 						if(drained.interstageFullGridTransferCount!=0u){std::fprintf(stderr,

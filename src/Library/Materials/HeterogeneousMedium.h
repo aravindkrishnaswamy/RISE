@@ -544,6 +544,16 @@ namespace RISE
 		bool m_forTestBlockFireDerivedRebuild;
 		bool m_valid;
 		bool m_sequenceBacked;
+		/// Inputs of RecomputeFireFidelity besides the frame's condensed
+		/// inventory: the bound sequence's source qualification (empty for
+		/// static_authored media) and whether the medium carries chem
+		/// channels (false for fire-chem-none-v1).
+		std::string m_sourceQualification;
+		bool m_hasChemRecord = false;
+		/// Re-derives m_previewFidelity and m_predictiveFidelity from
+		/// (m_sequenceBacked, m_sourceQualification, m_hasChemRecord) and the
+		/// current m_hasNonzeroCondensedInventory.
+		void RecomputeFireFidelity();
 
 		virtual ~MultichannelHeterogeneousMedium();
 		Scalar SpectralTrackingMajorant( const Scalar nm ) const override;
@@ -675,7 +685,8 @@ namespace RISE
 			const Point3& bboxMax,
 			const Scalar sceneUnitMeters,
 			const FireOpticsPreset& optics,
-			const IPhaseFunction& phase
+			const IPhaseFunction& phase,
+			const std::string& sourceQualification = std::string()
 			);
 
 		MultichannelHeterogeneousMedium(
@@ -797,6 +808,19 @@ namespace RISE
 		bool ForTest_SetEffectiveAbsorptionAblation(
 			const EffectiveAbsorptionAblation ablation );
 		const FireOpticsPreset& GetFireOpticsPreset() const { return m_optics; }
+		/// Source qualification of the bound fire sequence ("predictive_qualified"
+		/// or "preview_only"); empty for static_authored media.
+		const std::string& FireSequenceSourceQualification() const
+		{
+			return m_sourceQualification;
+		}
+		/// Test-only: desynchronize the medium's source qualification from
+		/// its bound manifest (exercises Job's fail-closed cross-check).
+		void ForTest_SetFireSequenceSourceQualification( const std::string& qualification )
+		{
+			m_sourceQualification = qualification;
+			RecomputeFireFidelity();
+		}
 		bool FirePredictiveAllowed() const override
 		{
 			return m_predictiveFidelity.predictiveAllowed;
