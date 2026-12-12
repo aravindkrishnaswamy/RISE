@@ -20,8 +20,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <system_error>
+#ifndef _WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 namespace RISE
 {
@@ -231,6 +236,7 @@ namespace RISE
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				mSceneChange = SceneChange_();
 				mGrantedRoot = JailRootPin();
+				mRootRequest = RootRequest_();   // doc 94 root approval: a Revoke (or quit) answers nothing
 			}
 			mDetaching.store( false, std::memory_order_release );
 			mRunning = false;
@@ -255,6 +261,7 @@ namespace RISE
 				// Doc 94 Q2: leaving Full also ends an accepted change's hold (Review cannot change scenes).
 				std::lock_guard<std::mutex> lk( mSceneMutex );
 				mSceneChange = SceneChange_();
+				mRootRequest = RootRequest_();   // doc 94 root approval: and its folder request
 			}
 
 			// The same order as Stop and a scene swap: latch, refuse new requests, bound the one in flight,
@@ -968,6 +975,22 @@ namespace RISE
 				o.ok = a.ok; o.retriable = a.retriable; o.status = a.status; o.message = a.message; o.path = a.path;
 				return o;
 			};
+			// Doc 94 root approval: an absolute path no granted root contains asks the user (GateRoot_).
+			const AgentSession::WindowRootHost rootHost = [this]( AgentSession::WindowSceneRequest::Kind k,
+				const std::string& dir, const std::string& rootDir, const std::string& label ) {
+				const SceneRequestKind kind = k == AgentSession::WindowSceneRequest::Kind::New ? SceneRequestKind::New
+				                                                                               : SceneRequestKind::Open;
+				const RootGate_ g = GateRoot_( kind, dir, rootDir, label );
+				AgentSession::WindowRootGate o;
+				o.proceed = g.proceed;
+				o.pin     = g.pin;
+				o.answer.ok = g.answer.ok; o.answer.retriable = g.answer.retriable; o.answer.status = g.answer.status;
+				o.answer.message = g.answer.message; o.answer.path = g.answer.path;
+				return o;
+			};
+			const AgentSession::WindowRootRequestReader rootReader = [this]( AgentSession::WindowRootRequestView& v ) {
+				return ReadRootRequest_( v.folder, v.label, v.state );
+			};
 			// Review P1-1: how the shown scene came to be decides its root (see SwapScene_).
 			SceneRooting_ rooting = SceneRooting_::User;
 			std::string taint;
@@ -1016,6 +1039,8 @@ namespace RISE
 				}
 				// Doc 94 Q2: Full control may open, create and close the window's scene through this endpoint.
 				if( session && full ) session->SetWindowSceneHost( windowHost );
+				// Doc 94 root approval: ... and ask the user for a folder outside the root.
+				if( session && full ) session->SetWindowRootHost( rootHost, rootReader );
 				// Doc 94 Q5: ... and change the window's view and selection, on its main thread.
 				if( session && full ) session->SetWindowViewHost( [this]( WindowViewCall& call ) { SubmitViewRequest_( call ); } );
 				if( session && mSessionHook ) mSessionHook( *session );
@@ -1062,6 +1087,15 @@ namespace RISE
 					r.set( "scene", scene );
 					r.set( "projectRoot", JsonValue::MakeString( root.IsSet() ? root.path : std::string() ) );
 					r.set( "canOpen", JsonValue::MakeBool( root.IsSet() ) );
+					// Doc 94 root approval: a folder request the user has not answered yet, or just declined.
+					std::string rqFolder, rqLabel, rqState;
+					if( ReadRootRequest_( rqFolder, rqLabel, rqState ) ) {
+						JsonValue rq = JsonValue::MakeObject();
+						rq.set( "folder", JsonValue::MakeString( rqFolder ) );
+						rq.set( "label", JsonValue::MakeString( rqLabel ) );
+						rq.set( "state", JsonValue::MakeString( rqState ) );
+						r.set( "rootRequest", rq );
+					}
 					JsonValue window = JsonValue::MakeObject();
 					window.set( "available", JsonValue::MakeBool( false ) );
 					window.set( "reason", JsonValue::MakeString( shown
@@ -1069,26 +1103,181 @@ namespace RISE
 						: std::string( root.IsSet()
 							? "no scene is open in the RISE window: open_scene or new_scene under projectRoot, or ask the user"
 							: "no scene is open in the RISE window, and none has been opened since RISE started (or since "
-							  "access was revoked): ask the user to open one" ) ) );
+							  "access was revoked): open_scene or new_scene an ABSOLUTE path to ask the user to allow its "
+							  "folder, or ask the user to open a scene" ) ) );
 					r.set( "window", window );
 					return r;
 				} );
-				adapter->SetScenelessWindowHost( [this, windowHost]( int kind, const std::string& rel, const std::string& label ) {
+				adapter->SetScenelessWindowHost( [this, windowHost, rootHost]( int kind, const std::string& path,
+				                                                             const std::string& rootArg, const std::string& label ) {
 					JailRootPin root;
 					{
 						std::lock_guard<std::mutex> lk( mSceneMutex );
 						root = mGrantedRoot;
 					}
-					const AgentSession::WindowSceneOutcome o = AgentSession::RequestWindowSceneFor( windowHost, label, root,
+					const AgentSession::WindowSceneOutcome o = AgentSession::RequestWindowSceneFor( windowHost, rootHost, label, root,
 						kind == 0 ? AgentSession::WindowSceneRequest::Kind::Open : AgentSession::WindowSceneRequest::Kind::New,
-						rel, "no scene has been opened in RISE since it started (or since access was revoked), so there is "
-						     "no project root: ask the user to open a scene first" );
+						path, rootArg, "no scene has been opened in RISE since it started (or since access was revoked), so "
+						"there is no project root: give an ABSOLUTE path to ask the user to allow its folder, or ask the user "
+						"to open a scene first" );
 					AgentMcpAdapter::ScenelessSceneAnswer a;
 					a.ok = o.ok; a.retriable = o.retriable; a.status = o.status; a.message = o.message; a.path = o.path;
 					return a;
 				} );
 			}
 			return adapter;
+		}
+
+		//==================================================================
+		// Doc 94 root approval (follow-up, 2026-12-12): see the header.
+		//==================================================================
+
+		namespace
+		{
+			//! The user's home folder, resolved ("" when unknown).
+			std::string HomeFolder_()
+			{
+				std::string home;
+				if( const char* h = std::getenv( "HOME" ) ) home = h;
+#ifndef _WIN32
+				if( home.empty() ) {
+					const struct passwd* pw = ::getpwuid( ::getuid() );
+					if( pw && pw->pw_dir ) home = pw->pw_dir;
+				}
+#endif
+				if( home.empty() ) return std::string();
+				std::error_code ec;
+				const std::filesystem::path c = std::filesystem::weakly_canonical( home, ec );
+				return ec ? home : c.string();
+			}
+		}
+
+		void AgentHarnessEndpoint::ExpireRootRequest_()
+		{
+			if( mRootRequest.active &&
+			    std::chrono::steady_clock::now() - mRootRequest.at >= std::chrono::milliseconds( mRootRequestExpiryMs ) )
+				mRootRequest = RootRequest_();
+		}
+
+		AgentHarnessEndpoint::RootGate_ AgentHarnessEndpoint::GateRoot_( SceneRequestKind kind, const std::string& dir,
+		                                                                 const std::string& rootDir, const std::string& label )
+		{
+			RootGate_ g;
+			const std::string verb = VerbOf_( kind );
+			// A root the user granted (the folder of the scene they opened, or one they allowed) that contains it.
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				if( mGrantedRoot.IsSet() && PathIsWithin( dir, mGrantedRoot.path ) &&
+				    ( rootDir.empty() || PathIsWithin( rootDir, mGrantedRoot.path ) ) ) {
+					g.proceed = true;
+					g.pin = mGrantedRoot;
+					return g;
+				}
+			}
+			// The folder to ask for, by identity now: what the user is shown is what Allow pins.
+			const std::string want = rootDir.empty() ? dir : rootDir;
+			std::string error;
+			const JailRootPin pin = ProjectRootJail::PinRoot( want, error );
+			if( !pin.IsSet() ) {
+				g.answer.message = verb + " refused: the folder " + want + " cannot be asked for (" + error + ")" +
+					( rootDir.empty() && kind == SceneRequestKind::New
+						? "; to create the scene in a new folder, pass `root` naming an existing folder that contains it"
+						: std::string() );
+				return g;
+			}
+			const std::string home = HomeFolder_();
+			if( pin.path == "/" || ( !home.empty() && PathIsWithin( home, pin.path ) ) ) {
+				g.answer.message = verb + " refused: RISE never asks the user to allow " + pin.path + " (the whole disk, "
+					"the home folder, or a folder above it); name the project's own folder (put the scene in one, or pass a "
+					"narrower `root`)";
+				return g;
+			}
+			bool notify = false;
+			RootRequestHook hook;
+			{
+				std::lock_guard<std::mutex> lk( mSceneMutex );
+				ExpireRootRequest_();
+				const bool same = mRootRequest.active && mRootRequest.label == label && mRootRequest.pin.path == pin.path;
+				if( mRootRequest.active && !mRootRequest.declined && !same ) {
+					g.answer.retriable = true;
+					g.answer.message = verb + " refused for now: another folder request is waiting for the user (" +
+						mRootRequest.pin.path + "); call again after they answer it";
+					return g;
+				}
+				if( same && mRootRequest.declined ) {
+					mRootRequest = RootRequest_();   // told once
+					g.answer.status = "declined";
+					g.answer.message = verb + " refused: the user declined to let this harness open, create and write files "
+						"in " + pin.path + ". Do not ask for it again unless the user tells you to.";
+					return g;
+				}
+				if( !same ) {
+					// A new request (a declined one of another session's, or another folder's, is replaced).
+					mRootRequest = RootRequest_();
+					mRootRequest.active = true;
+					mRootRequest.id     = ++mNextRootRequestId;
+					mRootRequest.kind   = kind;
+					mRootRequest.pin    = pin;
+					mRootRequest.label  = label;
+					mRootRequest.at     = std::chrono::steady_clock::now();
+					notify = true;
+					hook = mRootRequestHook;
+				}
+			}
+			if( notify && hook ) hook();
+			g.answer.retriable = true;
+			g.answer.status = "awaiting_approval";
+			g.answer.message = verb + " is waiting for the user: the RISE window is asking them to allow this harness to "
+				"open, create and write files in " + pin.path + ". Call " + verb + " again with the same arguments (or poll "
+				"app_state's rootRequest) after they answer; the request expires after 5 minutes.";
+			return g;
+		}
+
+		bool AgentHarnessEndpoint::ReadRootRequest_( std::string& folder, std::string& label, std::string& state )
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			ExpireRootRequest_();
+			if( !mRootRequest.active ) return false;
+			folder = mRootRequest.pin.path;
+			label  = mRootRequest.label;
+			state  = mRootRequest.declined ? "declined" : "waiting";
+			return true;
+		}
+
+		void AgentHarnessEndpoint::SetRootRequestHook( RootRequestHook hook )
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			mRootRequestHook = std::move( hook );
+		}
+
+		bool AgentHarnessEndpoint::PendingRootRequest( RootRequestInfo& out )
+		{
+			out = RootRequestInfo();
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			ExpireRootRequest_();
+			if( !mRootRequest.active || mRootRequest.declined ) return false;
+			out.id     = mRootRequest.id;
+			out.kind   = mRootRequest.kind;
+			out.folder = mRootRequest.pin.path;
+			out.label  = mRootRequest.label;
+			return true;
+		}
+
+		bool AgentHarnessEndpoint::AnswerRootRequest( std::uint64_t requestId, bool allow )
+		{
+			std::lock_guard<std::mutex> lk( mSceneMutex );
+			ExpireRootRequest_();
+			if( !mRootRequest.active || mRootRequest.declined || mRootRequest.id != requestId ) return false;
+			if( allow ) {
+				// The folder by the identity it had when the user was asked: one moved or replaced since is
+				// refused by every jail Open on this pin.
+				mGrantedRoot  = mRootRequest.pin;
+				mRootRequest = RootRequest_();
+			} else {
+				mRootRequest.declined = true;
+				mRootRequest.at       = std::chrono::steady_clock::now();
+			}
+			return true;
 		}
 
 		void AgentHarnessEndpoint::OnSessionClosed( const std::string& /*sessionId*/, const std::string& label )

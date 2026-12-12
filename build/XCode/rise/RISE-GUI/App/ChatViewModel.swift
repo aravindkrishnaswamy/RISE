@@ -463,6 +463,7 @@ final class ChatViewModel: ObservableObject {
         if !ok || harnessAccess == .off {
             harnessActivity = []
         }
+        refreshHarnessRootRequest()   // Revoke and leaving Full clear a pending folder request
     }
 
     // MARK: - Doc 92 S9: Full control (confirmation, pill, activity feed)
@@ -475,7 +476,7 @@ final class ChatViewModel: ObservableObject {
         "A local tool you connect (Claude Code, Codex CLI, ...) will edit this window's scene directly, "
         + "without asking first. Every edit appears live, is listed under Harness activity, and is one "
         + "step on the undo stack (Cmd-Z undoes it). It cannot run shell commands. It can open, create and "
-        + "close scenes inside the scene's folder, never while you have unsaved changes; a switch it makes "
+        + "close scenes inside the scene's folder (or a folder you allow when it asks), never while you have unsaved changes; a switch it makes "
         + "disconnects other connected tools and resets this chat, as your own Open does. Any NEW output path it writes into the scene (render outputs, simulation caches) must stay "
         + "under the scene folder's rendered/ and caches/. Any process running as you that can read RISE's private "
         + "connection file can use this access. A pill in the top bar shows while it is on; Revoke (or "
@@ -537,6 +538,29 @@ final class ChatViewModel: ObservableObject {
             next.removeFirst(next.count - Self.harnessActivityDisplayCap)
         }
         if next != harnessActivity { harnessActivity = next }
+    }
+
+    // MARK: - Doc 94 root approval (follow-up, 2026-12-12)
+
+    /// The folder a Full-control harness asked to use, waiting for the
+    /// user's Allow / Deny (nil = none).  The window shows it as a banner;
+    /// only the user answers it (no MCP verb can).
+    @Published private(set) var harnessRootRequest: RISEHarnessRootRequest? = nil
+
+    /// Re-read the pending request (a new one, or one that expired after
+    /// 5 minutes or was cleared by Revoke).
+    func refreshHarnessRootRequest() {
+        let next = RISEHarnessEndpointBridge.shared.pendingRootRequest()
+        if next?.requestId != harnessRootRequest?.requestId { harnessRootRequest = next }
+    }
+
+    /// The user's answer.  Allow makes the folder the harness's project
+    /// root (until Revoke or quit); the harness's next identical call goes
+    /// on.  Deny: that next call is told the user declined.
+    func answerHarnessRootRequest(allow: Bool) {
+        guard let rq = harnessRootRequest else { return }
+        _ = RISEHarnessEndpointBridge.shared.answerRootRequest(rq.requestId, allow: allow)
+        refreshHarnessRootRequest()
     }
 
     /// A new scene has a new controller (its feed restarts at seq 1).

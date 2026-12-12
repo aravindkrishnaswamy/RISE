@@ -790,6 +790,10 @@ namespace RISE
 				return autonomy != AgentAutonomy::Propose && cls != McpSessionClass::GuiReview;
 			}
 
+			//! Doc 94 root approval (2026-12-12): open_scene / new_scene's `root`, in a window only.
+			const char* const kWindowRootArgNote =
+				"OPTIONAL absolute folder holding an absolute `path`. Outside the root the user must allow it first (awaiting_approval).";
+
 			//! Properties the external classes do not advertise because they only
 			//! make sense behind a hidden tool.
 			bool IsHiddenExternalProp( McpSessionClass cls, AgentAutonomy autonomy, const std::string& tool, const std::string& path )
@@ -800,6 +804,8 @@ namespace RISE
 				// Doc 94 Q2 (owner ruling 2): a window never discards the user's unsaved work for a harness.
 				// (`template` too: "empty" is the only one, and the window's budget is tight.)
 				if( tool == "new_scene" && ( path == "discardUnsaved" || path == "template" ) && cls == McpSessionClass::GuiFull ) return true;
+				// Doc 94 root approval: only a window asks its user for a folder; headless roots are fixed.
+				if( tool == "new_scene" && path == "root" && cls != McpSessionClass::GuiFull ) return true;
 				// Doc 94 Q6: a live run's Reset and Record need the window (headless answers supported:false).
 				if( tool == "sim_live_start" && ( path == "reset" || path == "record" ) && cls == McpSessionClass::Headless ) return true;
 				return false;
@@ -3413,6 +3419,7 @@ namespace RISE
 					props.set( "path", StringProp( "REQUIRED new .RISEscene path RELATIVE to the project root; must not exist." ) );
 					props.set( "template", StringProp( "OPTIONAL starter template; the only one is \"empty\" (the default)." ) );
 					props.set( "discardUnsaved", BoolProp( "OPTIONAL, default false: switch even though the open scene has unsaved changes." ) );
+					props.set( "root", StringProp( kWindowRootArgNote ) );   // doc 94 root approval (GuiFull only)
 					std::vector<std::string> required;
 					required.push_back( "path" );
 					const std::string desc = ( readOnly ? kAutonomyReadNote : std::string() ) + std::string(
@@ -3425,12 +3432,14 @@ namespace RISE
 				// open_scene / close_scene (doc 94 Q2; GuiFull only, see IsRoutableTool)
 				{
 					JsonValue props = JsonValue::MakeObject();
-					props.set( "path", StringProp( "REQUIRED existing .RISEscene, relative to the project root." ) );
+					props.set( "path", StringProp( "REQUIRED existing .RISEscene, relative to the project root (or absolute: see root)." ) );
+					props.set( "root", StringProp( kWindowRootArgNote ) );   // doc 94 root approval
 					std::vector<std::string> required;
 					required.push_back( "path" );
 					tools.push_back( MakeTool( "open_scene",
 						"Open an existing scene file in the RISE window, as File > Open does. Refused while the window "
-						"has unsaved changes. Returns {ok,status,path,retriable,message}.",
+						"has unsaved changes. An absolute path outside the project root first asks the user to allow its "
+						"folder (status awaiting_approval: call again after they answer). Returns {ok,status,path,retriable,message}.",
 						ObjectProp( "", props, required ) ) );
 					tools.push_back( MakeTool( "close_scene",
 						"Clear the RISE window's scene, as Clear Scene does. Refused while the window has unsaved "
@@ -4745,7 +4754,13 @@ namespace RISE
 						if( !pv || !pv->isString() || pv->asString().empty() )
 							return MakeError( idValue, kInvalidParams, "Invalid params: 'path' (string, a .RISEscene path "
 							                                           "relative to the project root) is required" );
-						const ScenelessSceneAnswer a = mScenelessWindow( toolName == "open_scene" ? 0 : 1, pv->asString(), mHostLabel );
+						std::string rootArg;   // doc 94 root approval
+						if( const JsonValue* rv = arguments.find( "root" ) ) {
+							if( !rv->isNull() && !rv->isString() )
+								return MakeError( idValue, kInvalidParams, "Invalid params: 'root' must be a string" );
+							if( rv->isString() ) rootArg = rv->asString();
+						}
+						const ScenelessSceneAnswer a = mScenelessWindow( toolName == "open_scene" ? 0 : 1, pv->asString(), rootArg, mHostLabel );
 						JsonValue o = JsonValue::MakeObject();
 						o.set( "ok", JsonValue::MakeBool( a.ok ) );
 						if( !a.status.empty() ) o.set( "status", JsonValue::MakeString( a.status ) );

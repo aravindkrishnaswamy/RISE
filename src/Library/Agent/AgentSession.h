@@ -2945,8 +2945,36 @@ namespace RISE
 			//! Installed by AgentHarnessEndpoint on GuiFull sessions only.
 			void SetWindowSceneHost( WindowSceneHost host ) { mWindowSceneHost = std::move( host ); }
 			bool HasWindowSceneHost() const { return static_cast<bool>( mWindowSceneHost ); }
-			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).
-			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel );
+			//! Doc 94 root approval (follow-up, 2026-12-12): an ABSOLUTE open_scene / new_scene path outside the
+			//! root is not refused outright; the host is asked about the folder.  `dir` is the scene's directory,
+			//! canonical (it may not exist for new_scene), `rootArg` the harness's optional broader folder as
+			//! given ("" = none).  The host answers `proceed` with the root to use (a folder the user allowed,
+			//! containing `dir`), or the outcome to answer now (awaiting the user, declined, refused).
+			struct WindowRootGate
+			{
+				bool               proceed = false;
+				JailRootPin        pin;
+				WindowSceneOutcome answer;
+			};
+			typedef std::function<WindowRootGate( WindowSceneRequest::Kind kind, const std::string& dir,
+			                                      const std::string& rootArg, const std::string& label )> WindowRootHost;
+			//! What app_state says of a pending root request (`state` "waiting" or "declined"); false = none.
+			struct WindowRootRequestView
+			{
+				std::string folder, label, state;
+			};
+			typedef std::function<bool( WindowRootRequestView& )> WindowRootRequestReader;
+			//! Installed by AgentHarnessEndpoint on GuiFull sessions only, beside SetWindowSceneHost.
+			void SetWindowRootHost( WindowRootHost host, WindowRootRequestReader reader )
+			{
+				mWindowRootHost = std::move( host );
+				mWindowRootRequestReader = std::move( reader );
+			}
+			const WindowRootRequestReader& GetWindowRootRequestReader() const { return mWindowRootRequestReader; }
+			//! open_scene / new_scene / close_scene for a window session (AgentSceneLifecycle.cpp).  `path` is
+			//! relative to the project root, or absolute (root approval, above); `rootArg` see WindowRootGate.
+			WindowSceneOutcome RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& path,
+			                                       const std::string& rootArg = std::string() );
 			//! Doc 94 Q5: how a Full-control session asks the window to change its view or selection
 			//! (view, select).  The call (AgentAppState.h: the request, the asking label, the answer) is
 			//! carried out on the window's main thread within a bounded wait.  GuiFull sessions only.
@@ -2955,9 +2983,10 @@ namespace RISE
 			const WindowViewHost& GetWindowViewHost() const { return mWindowViewHost; }
 			//! The same checks without a session (doc 94 Q2 follow-up: a window with no scene open): the
 			//! path through the jail on `rootPin` (unset: refused with `noRootMessage`), then `host`.
-			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const std::string& label,
-			                                                 const JailRootPin& rootPin, WindowSceneRequest::Kind kind,
-			                                                 const std::string& rel, const std::string& noRootMessage );
+			static WindowSceneOutcome RequestWindowSceneFor( const WindowSceneHost& host, const WindowRootHost& rootHost,
+			                                                 const std::string& label, const JailRootPin& rootPin,
+			                                                 WindowSceneRequest::Kind kind, const std::string& path,
+			                                                 const std::string& rootArg, const std::string& noRootMessage );
 			//! Doc 94 Q2: the root a host DECLARES by identity (the directory of the scene the USER opened,
 			//! kept when a harness opens another scene under it), used by ArmOutputPathContainment()
 			//! instead of the declared scene's own directory.  The pin is adopted as is: a root moved or
@@ -10005,6 +10034,8 @@ namespace RISE
 			JailRootPin           mDeclaredRootPin;    //!< doc 94 Q2: SetDeclaredProjectRoot (unset = the scene's directory)
 			WindowSceneHost       mWindowSceneHost;    //!< doc 94 Q2: SetWindowSceneHost (GuiFull only)
 			WindowViewHost        mWindowViewHost;     //!< doc 94 Q5: SetWindowViewHost (GuiFull only)
+			WindowRootHost        mWindowRootHost;     //!< doc 94 root approval: SetWindowRootHost (GuiFull only)
+			WindowRootRequestReader mWindowRootRequestReader;
 			std::string           mNoRootReason;       //!< doc 94 Q2 review P1-1: SetNoProjectRoot
 			bool                  mDeclaredNoRoot = false;
 			//! Doc 92 S10 (fix round P1): set once this session's first in-place

@@ -579,7 +579,48 @@ namespace RISE
 			return std::string();
 		}
 
-		AgentSession::WindowSceneOutcome AgentSession::RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& rel )
+		namespace
+		{
+			//! Doc 94 root approval: `abs` (absolute) as its canonical directory (symbolic links in the
+			//! directories resolved, `.` and `..` folded; it may not exist yet) and its leaf, never resolved:
+			//! the jail still walks the leaf without following it.  "" or why not.
+			std::string SplitAbsoluteScenePath_( const std::string& abs, std::string& dir, std::string& leaf )
+			{
+				const std::filesystem::path p( abs );
+				leaf = p.filename().string();
+				if( leaf.empty() || leaf == "." || leaf == ".." ) return "`" + abs + "` does not name a file";
+				std::error_code ec;
+				const std::filesystem::path d = std::filesystem::weakly_canonical( p.parent_path(), ec );
+				if( ec || d.empty() || !d.is_absolute() ) return "`" + abs + "`: its folder cannot be resolved";
+				dir = d.string();
+				return std::string();
+			}
+
+			//! `dir` + "/" + `leaf` relative to `root` when `dir` is within it ("" when not).
+			std::string RelativeUnder_( const std::string& dir, const std::string& leaf, const std::string& root )
+			{
+				if( !PathIsWithin( dir, root ) ) return std::string();
+				std::string r = root;
+				while( r.size() > 1 && r.back() == '/' ) r.pop_back();
+				std::string d = dir;
+				while( d.size() > 1 && d.back() == '/' ) d.pop_back();
+				if( d == r ) return leaf;
+				return d.substr( r == "/" ? 1 : r.size() + 1 ) + "/" + leaf;
+			}
+
+			//! The harness's `root` argument, canonical ("" with `why` when it is not an absolute path).
+			std::string CanonicalRootArg_( const std::string& rootArg, std::string& why )
+			{
+				if( rootArg.empty() || rootArg[0] != '/' ) { why = "`root` must be an absolute folder path"; return std::string(); }
+				std::error_code ec;
+				const std::filesystem::path d = std::filesystem::weakly_canonical( rootArg, ec );
+				if( ec || d.empty() ) { why = "`root` (" + rootArg + ") cannot be resolved"; return std::string(); }
+				return d.string();
+			}
+		}
+
+		AgentSession::WindowSceneOutcome AgentSession::RequestWindowScene( WindowSceneRequest::Kind kind, const std::string& path,
+		                                                                   const std::string& rootArg )
 		{
 			WindowSceneOutcome r;
 			const std::string verb = kind == WindowSceneRequest::Kind::Open ? "open_scene"
@@ -591,14 +632,16 @@ namespace RISE
 			if( mAuthority != AgentAuthority::Owner ) { r.message = verb + " is not available to a proposing session"; return r; }
 			// The root by identity, as every jail of this session: a root moved or replaced is refused.
 			const bool rooted = mOutputPathArmed && !mOutputPathContext.root.empty() && mRootPin.IsSet();
-			return RequestWindowSceneFor( mWindowSceneHost, mSessionLabel, rooted ? mRootPin : JailRootPin(), kind, rel,
+			return RequestWindowSceneFor( mWindowSceneHost, mWindowRootHost, mSessionLabel, rooted ? mRootPin : JailRootPin(),
+				kind, path, rootArg,
 				!mNoRootReason.empty() ? mNoRootReason :
-				"the window's scene is untitled, so there is no project root to find `" + rel +
-				"` in: ask the user to save it (File > Save As) first" );
+				"the window's scene is untitled, so there is no project root to find `" + path +
+				"` in: ask the user to save it (File > Save As) first, or give an absolute path to ask the user for its folder" );
 		}
 
 		AgentSession::WindowSceneOutcome AgentSession::RequestWindowSceneFor( const WindowSceneHost& host,
-			const std::string& label, const JailRootPin& rootPin, WindowSceneRequest::Kind kind, const std::string& rel,
+			const WindowRootHost& rootHost, const std::string& label, const JailRootPin& sessionRoot,
+			WindowSceneRequest::Kind kind, const std::string& path, const std::string& rootArg,
 			const std::string& noRootMessage )
 		{
 			WindowSceneOutcome r;
@@ -612,6 +655,54 @@ namespace RISE
 			q.kind  = kind;
 			q.label = label;
 			if( kind != WindowSceneRequest::Kind::Close ) {
+				JailRootPin rootPin = sessionRoot;
+				std::string rel = path;
+				const bool absolute = !path.empty() && path[0] == '/';
+				if( !rootArg.empty() && !absolute ) {
+					r.message = verb + " refused: `root` goes with an absolute `path` (the scene file inside that folder)";
+					return r;
+				}
+				if( absolute ) {
+					// Doc 94 root approval (owner ruling 2026-12-12, "Harness asks, I approve"): an absolute path is
+					// opened under the root that contains it.  The harness never picks a root: one the user has not
+					// allowed is ASKED for in the window, and this call answers at once.
+					std::string dir, leaf;
+					std::string why = SplitAbsoluteScenePath_( path, dir, leaf );
+					if( !why.empty() ) { r.message = verb + " refused: " + why; return r; }
+					// Lexical, before the user could be asked: never a prompt for a file that cannot be a scene.
+					if( !EndsWithNoCase_( leaf, kSceneExtension ) || leaf.size() <= std::string( kSceneExtension ).size() ) {
+						r.message = verb + " refused: `" + path + "` is not a .RISEscene file";
+						return r;
+					}
+					std::string rootDir;
+					if( !rootArg.empty() ) {
+						rootDir = CanonicalRootArg_( rootArg, why );
+						if( rootDir.empty() ) { r.message = verb + " refused: " + why; return r; }
+						if( !PathIsWithin( dir, rootDir ) ) {
+							r.message = verb + " refused: `root` (" + rootDir + ") does not contain `" + path + "`";
+							return r;
+						}
+					}
+					rel.clear();
+					if( rootPin.IsSet() && ( rootDir.empty() || PathIsWithin( rootDir, rootPin.path ) ) )
+						rel = RelativeUnder_( dir, leaf, rootPin.path );
+					if( rel.empty() ) {
+						if( !rootHost ) {
+							r.message = verb + " refused: `" + path + "` is outside the project root" +
+							            ( rootPin.IsSet() ? " " + rootPin.path : std::string() ) +
+							            "; give a path relative to the project root";
+							return r;
+						}
+						const WindowRootGate g = rootHost( kind, dir, rootDir, label );
+						if( !g.proceed ) return g.answer;
+						rootPin = g.pin;
+						rel = RelativeUnder_( dir, leaf, rootPin.path );
+						if( rel.empty() ) {
+							r.message = verb + " refused: `" + path + "` is outside the allowed folder " + rootPin.path;
+							return r;
+						}
+					}
+				}
 				if( !rootPin.IsSet() ) { r.message = verb + " refused: " + noRootMessage; return r; }
 				q.rootPin = rootPin;
 				q.rel     = rel;

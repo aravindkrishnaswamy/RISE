@@ -1131,6 +1131,13 @@ final class RenderViewModel: ObservableObject {
                 self?.handleHarnessSceneRequest(requestId)
             }
         }
+        // Doc 94 root approval: a Full-control harness asked for a folder
+        // outside the project root; the banner shows it for the user to answer.
+        RISEHarnessEndpointBridge.shared.setRootRequestHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.chat.refreshHarnessRootRequest()
+            }
+        }
         // Doc 94 Q5: a Full-control harness's view / select calls arrive here
         // (main queue) and are carried out at once with the user's own setters.
         RISEHarnessEndpointBridge.shared.setViewRequestHandler { [weak self] requestId in

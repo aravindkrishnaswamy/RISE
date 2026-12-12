@@ -168,8 +168,8 @@ empty starter and opens it; `close_scene{}` is Clear Scene. All three:
   client's, a save, or RISE's own agent at work. A request the window does not answer within 5 s is
   dropped and nothing happens for it later;
 - keep the project root: it stays the folder of the scene YOU opened (by identity), so a harness can
-  go into a subfolder's scene and back, never above. A scene you open, or a Save As, sets the root
-  again. After a Revoke the root is the shown scene's own folder;
+  go into a subfolder's scene and back, never above on its own. A scene you open, a Save As, or a
+  folder you allow (below) sets the root again. After a Revoke the root is the shown scene's own folder;
 - keep the calling client's session (same connection, a fresh session on the new scene: tickets,
   build plan, revisions and head of the old scene are gone, and an old `baseHeadVersion` is a
   conflict). Other harness clients are reset as on any scene switch. `rise mcp` adopts its own
@@ -181,8 +181,27 @@ empty starter and opens it; `close_scene{}` is Clear Scene. All three:
 
 An empty window (after `close_scene`, or after your own Clear Scene) still takes `open_scene` and
 `new_scene` (and `read_skill`, `read_log`, and `app_state`, which says what is shown and the root), rooted at the folder of the last scene you opened or saved as in
-this run of the app. Before you have opened a scene, and after a Revoke, there is no such folder and
-they are refused until you open one. `close_scene` in an empty window is refused.
+this run of the app. Before you have opened a scene, and after a Revoke, there is no such folder: a
+path relative to the root is refused until you open one. `close_scene` in an empty window is refused.
+
+**Root approval (doc 94 follow-up, 2026-12-12: "Harness asks, I approve").** A harness never picks its
+own root: RISE runs outside the harness's sandbox, so a root it chose would let it write anywhere you
+can. Instead, `open_scene` / `new_scene` with an ABSOLUTE `path` that the current root does not
+contain (or with no root at all) ask YOU: RISE records one folder request (the scene's own folder, or
+the harness's `root` argument, an existing absolute folder that contains the scene) and the call
+answers at once `{ok:false, retriable:true, status:"awaiting_approval"}`. A banner under the window's
+top bar names the harness (its label, quoted: the harness chose it) and the full folder path, and
+offers Allow / Deny. Only you can answer it; no MCP verb can.
+
+- Allow pins that folder by identity as the project root (until a Revoke, quitting RISE, or a scene
+  you open yourself), and the harness's next identical call goes through the rules above (unsaved
+  work is still refused). A folder moved or replaced after you allowed it is refused.
+- Deny: the harness's next call for that folder answers `{ok:false, retriable:false,
+  status:"declined"}` once, and the request is gone.
+- One request at a time (another one is refused, retriable); it expires after 5 minutes; a Revoke,
+  leaving Full control, or quitting RISE clears it. `app_state` reports it as `rootRequest:
+  {folder, label, state:"waiting"|"declined"}`.
+- The filesystem root `/`, your home folder and any folder above it are refused without asking.
 
 Other transports (same server, different flags):
 
@@ -242,7 +261,7 @@ after 5 s; call again.
   refused** until you save it.
 - **What a harness can never do**, in any class (doc 92 section 3.2 retained list): run a shell, read or write arbitrary files,
   open a scene outside the project root or over your unsaved work in the GUI (Full control opens
-  scenes under the root only, doc 94 Q2; Review none), use `ambient_light` or the frozen/deprecated chunk parameters,
+  scenes under the root only, doc 94 Q2, and a folder outside it only after you allow it; Review none), use `ambient_light` or the frozen/deprecated chunk parameters,
   use `>` directives, pick a rasterizer outside the allowlist, or render above 256 px / 16 spp
   as a preview. Images go back once, as MCP image blocks, to the session that asked.
 

@@ -3660,7 +3660,7 @@ static void TestQ2WindowScene( const std::string& root )
 	// --- the jail: refused in the session, before the window is asked.
 	{
 		const char* const bad[][2] = {
-			{ "../a.RISEscene", "a `..` component" }, { "/etc/a.RISEscene", "an absolute path" },
+			{ "../a.RISEscene", "a `..` component" }, { "/etc/a.txt", "an absolute path that is not a scene" },
 			{ "link.RISEscene", "a symbolic link to a file outside the root" },
 			{ "linkdir/o.RISEscene", "a path through a symlinked directory" },
 			{ "hard.RISEscene", "a hard-linked file" }, { "notascene.txt", "a file that is not .RISEscene" },
@@ -4289,6 +4289,235 @@ static void TestQ2NoRootAtLaunch( const std::string& root )
 	Check( IsToolError( rd.body ) && rd.body.find( "no scene is open" ) != std::string::npos, "Q2n read_document says no scene is open" );
 	Check( host.posted.load() == 0, "Q2n nothing reached the window" );
 	ep.Stop();
+}
+
+//! Doc 94 root approval (follow-up, 2026-12-12; owner ruling "Harness asks, I approve"): an absolute open_scene /
+//! new_scene path no granted root contains records ONE folder request the user answers in the window (here: the
+//! test, through the host-thread API no MCP verb reaches); the call answers at once.
+static std::string JStr( const std::string& s ) { return JsonSerialize( JsonValue::MakeString( s ) ); }
+
+static void TestQ2RootApproval( const std::string& base )
+{
+	std::printf( "=== 14e. doc 94 root approval ===\n" );
+	char rp[PATH_MAX];
+	const std::string canonBase = ::realpath( base.c_str(), rp ) ? std::string( rp ) : base;
+	for( const char* d : { "/proj", "/proj/sub", "/other", "/wide", "/wide/inner", "/third" } ) mkdir( ( base + d ).c_str(), 0700 );
+	const std::string pathA = WriteFile( base + "/proj/a.RISEscene", SceneText( "q2ra_marker_a" ) );
+	const std::string pathB = WriteFile( base + "/proj/sub/b.RISEscene", SceneText( "q2ra_marker_b" ) );
+	const std::string pathC = WriteFile( base + "/other/c.RISEscene", SceneText( "q2ra_marker_c" ) );
+	WriteFile( base + "/third/t.RISEscene", SceneText( "q2ra_marker_t" ) );
+	const std::string canonProj = canonBase + "/proj", canonOther = canonBase + "/other", canonWide = canonBase + "/wide";
+
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q2ra_rec" );
+	std::string err;
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "RA Start(Full) with no scene: " + err );
+	Q2Host host( ep );
+	std::atomic<int> hooks{ 0 };
+	ep.SetRootRequestHook( [&hooks]() { ++hooks; } );
+	const auto post = [&]( const std::string& sid, int id, const std::string& tool, const std::string& args ) {
+		return Post( ep.Port(), ep.Token(), sid, Call( id, tool, args ) );
+	};
+	const auto pathArgs = []( const std::string& p, const std::string& root = std::string() ) {
+		return "{\"path\":" + JStr( p ) + ( root.empty() ? std::string() : ",\"root\":" + JStr( root ) ) + "}";
+	};
+	std::string x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	AgentHarnessEndpoint::RootRequestInfo pending;
+
+	// --- the schema: open_scene and new_scene take `root` under Full control.
+	{
+		HttpResp tl = Post( ep.Port(), ep.Token(), x, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" );
+		JsonValue v; std::string e; JsonParse( tl.body, v, e );
+		int withRoot = 0;
+		const JsonValue& tools = v.get( "result" ).get( "tools" );
+		for( std::size_t i = 0; i < tools.size(); ++i ) {
+			const std::string n = tools.at( i ).get( "name" ).asString();
+			if( ( n == "open_scene" || n == "new_scene" ) && tools.at( i ).get( "inputSchema" ).get( "properties" ).has( "root" ) ) ++withRoot;
+		}
+		Check( withRoot == 2, "RA GuiFull open_scene and new_scene list `root`" );
+	}
+
+	// --- a relative path with no root: today's refusal (nothing to resolve it against), no request.
+	{
+		HttpResp r = post( x, 3, "open_scene", "{\"path\":\"a.RISEscene\"}" );
+		Check( !ToolJson( r.body ).get( "ok" ).asBool( true ) && !ToolJson( r.body ).get( "retriable" ).asBool( true ) &&
+		       ToolText( r.body ).find( "open a scene first" ) != std::string::npos && !ep.PendingRootRequest( pending ) && hooks.load() == 0,
+		       "RA a relative path with no root is refused as before, and asks nobody: " + ToolText( r.body ).substr( 0, 200 ) );
+	}
+
+	// --- MONEY: no root + an absolute path -> awaiting_approval at once; nothing opens.
+	{
+		HttpResp r = post( x, 4, "open_scene", pathArgs( pathA ) );
+		const JsonValue j = ToolJson( r.body );
+		Check( !j.get( "ok" ).asBool( true ) && j.get( "retriable" ).asBool( false ) &&
+		       j.get( "status" ).asString() == "awaiting_approval" && ToolText( r.body ).find( canonProj ) != std::string::npos &&
+		       ToolText( r.body ).find( "Call open_scene again" ) != std::string::npos,
+		       "RA MONEY: open_scene of an absolute path with no root answers awaiting_approval naming the folder: " +
+		       ToolText( r.body ).substr( 0, 300 ) );
+		Check( host.posted.load() == 0 && hooks.load() == 1, "RA nothing reached the window's scene hook; the root-request hook ran once" );
+		Check( ep.PendingRootRequest( pending ) && pending.folder == canonProj && pending.label.rfind( "harness:claude-code", 0 ) == 0 &&
+		       pending.kind == AgentHarnessEndpoint::SceneRequestKind::Open,
+		       "RA the window sees the pending request: the scene's resolved folder and the session's label (" + pending.folder + ", " + pending.label + ")" );
+		const JsonValue as = ToolJson( post( x, 5, "app_state", "{}" ).body );
+		Check( as.get( "rootRequest" ).get( "state" ).asString() == "waiting" && as.get( "rootRequest" ).get( "folder" ).asString() == canonProj &&
+		       !as.get( "canOpen" ).asBool( true ),
+		       "RA app_state (no scene) reports rootRequest waiting, and canOpen stays false" );
+		HttpResp again = post( x, 6, "open_scene", pathArgs( pathA ) );
+		Check( ToolJson( again.body ).get( "status" ).asString() == "awaiting_approval" && hooks.load() == 1,
+		       "RA the same call again is still awaiting, and asks the user no second time" );
+	}
+
+	// --- one at a time: another folder while one is pending is refused, retriable.
+	{
+		HttpResp r = post( x, 7, "open_scene", pathArgs( pathC ) );
+		const JsonValue j = ToolJson( r.body );
+		AgentHarnessEndpoint::RootRequestInfo still;
+		Check( !j.get( "ok" ).asBool( true ) && j.get( "retriable" ).asBool( false ) && !j.has( "status" ) &&
+		       ToolText( r.body ).find( "another folder request is waiting for the user" ) != std::string::npos &&
+		       hooks.load() == 1 && ep.PendingRootRequest( still ) && still.id == pending.id,
+		       "RA a second request while one is pending is refused (retriable) and the first stays: " + ToolText( r.body ).substr( 0, 200 ) );
+	}
+
+	// --- never the filesystem root or the home folder (no prompt).
+	{
+		const char* const home = std::getenv( "HOME" );
+		std::vector<std::pair<std::string, std::string>> broad;
+		broad.push_back( { "/q2ra_x.RISEscene", "the filesystem root" } );
+		if( home && *home ) broad.push_back( { std::string( home ) + "/q2ra_x.RISEscene", "the home folder" } );
+		broad.push_back( { pathA, "a `root` of /" } );
+		int id = 10;
+		for( std::size_t i = 0; i < broad.size(); ++i ) {
+			const bool rootArg = i + 1 == broad.size();
+			HttpResp r = post( x, id++, "new_scene", rootArg ? pathArgs( broad[i].first, "/" ) : pathArgs( broad[i].first ) );
+			const JsonValue j = ToolJson( r.body );
+			Check( !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ) && !j.has( "status" ) &&
+			       ToolText( r.body ).find( "never asks the user to allow" ) != std::string::npos && hooks.load() == 1,
+			       "RA " + broad[i].second + " is refused outright, without a prompt: " + ToolText( r.body ).substr( 0, 200 ) );
+		}
+		Check( home && *home, "RA (premise) HOME is set, so the home-folder row ran" );
+	}
+
+	// --- `root` must be absolute and contain the scene; it goes with an absolute path.
+	{
+		const char* const bad[][3] = {
+			{ "a", "", "relative" }, { "b", "proj", "relative root" }, { "c", "", "not containing" } };
+		int id = 20;
+		for( const auto& b : bad ) {
+			std::string args;
+			if( b[0][0] == 'a' ) args = pathArgs( "a.RISEscene", canonProj );
+			else if( b[0][0] == 'b' ) args = pathArgs( pathA, "proj" );
+			else args = pathArgs( pathA, canonOther );
+			HttpResp r = post( x, id++, "open_scene", args );
+			const JsonValue j = ToolJson( r.body );
+			Check( !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ) && !j.has( "status" ) && hooks.load() == 1,
+			       std::string( "RA a `root` that is " ) + b[2] + " is refused: " + ToolText( r.body ).substr( 0, 200 ) );
+		}
+		HttpResp n = post( x, id++, "new_scene", pathArgs( base + "/proj/x.txt" ) );
+		Check( !ToolJson( n.body ).get( "ok" ).asBool( true ) && ToolText( n.body ).find( "not a .RISEscene" ) != std::string::npos &&
+		       hooks.load() == 1, "RA a file that cannot be a scene is refused before anyone is asked" );
+	}
+
+	// --- MONEY: Allow -> the retry opens through the Q2 flow.
+	{
+		Check( !ep.AnswerRootRequest( pending.id + 1000, true ), "RA an answer to an unknown request does nothing" );
+		Check( ep.AnswerRootRequest( pending.id, true ), "RA the user's Allow is taken" );
+		AgentHarnessEndpoint::RootRequestInfo none;
+		Check( !ep.PendingRootRequest( none ) && !ep.AnswerRootRequest( pending.id, false ), "RA after Allow nothing is pending (a second answer does nothing)" );
+		const JsonValue as = ToolJson( post( x, 30, "app_state", "{}" ).body );
+		Check( as.get( "canOpen" ).asBool( false ) && as.get( "projectRoot" ).asString() == canonProj && !as.has( "rootRequest" ),
+		       "RA app_state (no scene) now says canOpen under the allowed folder" );
+		HttpResp r = post( x, 31, "open_scene", pathArgs( pathA ) );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( 1 ) && host.scene &&
+		       DocText( host.scene->job ).find( "q2ra_marker_a" ) != std::string::npos,
+		       "RA MONEY: after Allow the identical open_scene opens the scene in the window: " + ToolText( r.body ).substr( 0, 240 ) );
+		HttpResp rd = post( x, 32, "read_document", "{}" );
+		Check( IsToolOk( rd.body ) && rd.body.find( "q2ra_marker_a" ) != std::string::npos, "RA the asking session goes on in the scene it opened" );
+	}
+
+	// --- an absolute path under the root needs no request.
+	{
+		HttpResp r = post( x, 40, "open_scene", pathArgs( pathB ) );
+		Check( ToolJson( r.body ).get( "ok" ).asBool( false ) && host.WaitDone( 2 ) && hooks.load() == 1 &&
+		       DocText( host.scene->job ).find( "q2ra_marker_b" ) != std::string::npos,
+		       "RA an absolute path inside the allowed folder opens with no request: " + ToolText( r.body ).substr( 0, 200 ) );
+	}
+
+	// --- MONEY: outside the current root (a session over an open scene) -> a request; Deny -> declined once.
+	{
+		HttpResp r = post( x, 50, "open_scene", pathArgs( pathC ) );
+		Check( ToolJson( r.body ).get( "status" ).asString() == "awaiting_approval" && hooks.load() == 2 &&
+		       ep.PendingRootRequest( pending ) && pending.folder == canonOther,
+		       "RA MONEY: a session over an open scene asking for a path outside its root makes a request: " + ToolText( r.body ).substr( 0, 200 ) );
+		const JsonValue as = ToolJson( post( x, 51, "app_state", "{}" ).body );
+		Check( as.get( "rootRequest" ).get( "state" ).asString() == "waiting" && as.get( "rootRequest" ).get( "folder" ).asString() == canonOther,
+		       "RA app_state over a scene reports the waiting request" );
+		Check( ep.AnswerRootRequest( pending.id, false ), "RA the user's Deny is taken" );
+		const JsonValue as2 = ToolJson( post( x, 52, "app_state", "{}" ).body );
+		Check( as2.get( "rootRequest" ).get( "state" ).asString() == "declined", "RA app_state reports the request declined" );
+		HttpResp d = post( x, 53, "open_scene", pathArgs( pathC ) );
+		const JsonValue j = ToolJson( d.body );
+		Check( !j.get( "ok" ).asBool( true ) && !j.get( "retriable" ).asBool( true ) && j.get( "status" ).asString() == "declined" &&
+		       host.done.load() == 2 && DocText( host.scene->job ).find( "q2ra_marker_b" ) != std::string::npos,
+		       "RA MONEY: after Deny the retry answers declined (not retriable) and nothing opened: " + ToolText( d.body ).substr( 0, 200 ) );
+		const JsonValue as3 = ToolJson( post( x, 54, "app_state", "{}" ).body );
+		HttpResp again = post( x, 55, "open_scene", pathArgs( pathC ) );
+		Check( !as3.has( "rootRequest" ) && ToolJson( again.body ).get( "status" ).asString() == "awaiting_approval" && hooks.load() == 3,
+		       "RA declined is said once: then cleared, and asking again is a new request" );
+	}
+
+	// --- expiry: an unanswered request goes after kRootRequestExpiryMs.
+	{
+		ep.ForTest_SetRootRequestExpiryMs( 50 );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 120 ) );
+		AgentHarnessEndpoint::RootRequestInfo none;
+		Check( !ep.PendingRootRequest( none ) && !ToolJson( post( x, 60, "app_state", "{}" ).body ).has( "rootRequest" ) &&
+		       !ep.AnswerRootRequest( pending.id, true ),
+		       "RA an expired request is gone (the window drops it; a late Allow does nothing)" );
+		ep.ForTest_SetRootRequestExpiryMs( AgentHarnessEndpoint::kRootRequestExpiryMs );
+		HttpResp r = post( x, 61, "open_scene", pathArgs( pathC ) );
+		Check( ToolJson( r.body ).get( "status" ).asString() == "awaiting_approval" && hooks.load() == 4 && ep.PendingRootRequest( pending ),
+		       "RA after expiry the same call asks again" );
+	}
+
+	// --- Revoke clears it (and the granted root).
+	{
+		ep.Stop();
+		AgentHarnessEndpoint::RootRequestInfo none;
+		Check( !ep.PendingRootRequest( none ) && !ep.AnswerRootRequest( pending.id, true ), "RA Revoke clears the pending request" );
+	}
+
+	// --- new_scene with a broader `root`: missing directories under it are made once the user allows it.
+	{
+		Check( ep.Start( HarnessAccess::Full, opt, err ), "RA Start(Full) again: " + err );
+		x = Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+		const std::string fresh = base + "/wide/inner/new/n.RISEscene";
+		HttpResp m = post( x, 70, "new_scene", pathArgs( fresh ) );
+		Check( !ToolJson( m.body ).get( "ok" ).asBool( true ) && !ToolJson( m.body ).get( "retriable" ).asBool( true ) &&
+		       ToolText( m.body ).find( "pass `root`" ) != std::string::npos && !ep.PendingRootRequest( pending ),
+		       "RA new_scene in a missing folder without `root` is refused and says to pass `root`: " + ToolText( m.body ).substr( 0, 240 ) );
+		HttpResp r = post( x, 71, "new_scene", pathArgs( fresh, base + "/wide" ) );
+		Check( ToolJson( r.body ).get( "status" ).asString() == "awaiting_approval" && ep.PendingRootRequest( pending ) &&
+		       pending.folder == canonWide && pending.kind == AgentHarnessEndpoint::SceneRequestKind::New,
+		       "RA new_scene with `root` asks for that folder: " + ToolText( r.body ).substr( 0, 200 ) );
+		Check( !std::filesystem::exists( fresh ), "RA nothing is written while the user is asked" );
+		Check( ep.AnswerRootRequest( pending.id, true ), "RA Allow" );
+		HttpResp c = post( x, 72, "new_scene", pathArgs( fresh, base + "/wide" ) );
+		Check( ToolJson( c.body ).get( "ok" ).asBool( false ) && host.WaitDone( 3 ) && std::filesystem::exists( fresh ),
+		       "RA after Allow new_scene creates the file under the allowed folder and the window opens it: " + ToolText( c.body ).substr( 0, 200 ) );
+		// Leaving Full clears a pending request too.
+		HttpResp t = post( x, 73, "open_scene", pathArgs( base + "/third/t.RISEscene" ) );
+		Check( ToolJson( t.body ).get( "status" ).asString() == "awaiting_approval" && ep.PendingRootRequest( pending ), "RA (premise) a request is pending" );
+		Check( ep.SetAccess( HarnessAccess::Review ), "RA (premise) Full -> Review" );
+		AgentHarnessEndpoint::RootRequestInfo none;
+		Check( !ep.PendingRootRequest( none ), "RA leaving Full clears the pending request" );
+	}
+
+	ep.Stop();
+	ep.SetRootRequestHook( AgentHarnessEndpoint::RootRequestHook() );
+	if( host.scene ) { ep.DetachScene(); host.scene->Close(); delete host.scene; host.scene = nullptr; }
+	std::error_code ec;
+	std::filesystem::remove_all( base, ec );
 }
 
 //! Doc 94 Q2 through `rise mcp`: the proxy whose client asked keeps its session across the switch (no reset);
@@ -6424,6 +6653,7 @@ int main( int argc, char** argv )
 		TestQ2WindowScene( MakeDir( "q2_root" ) );
 		TestQ2Proxy( MakeDir( "q2p_root" ) );
 		TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
+		TestQ2RootApproval( MakeDir( "q2ra_root" ) );
 		TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
 		Check( g_wireDuplicates == 0 && g_wireBodies > 50, "P1-2 no response (or tool result text) carried a JSON key twice (" + std::to_string( g_wireBodies ) + " checked; " + g_wireDuplicateExample + ")" );
@@ -6481,6 +6711,7 @@ int main( int argc, char** argv )
 	TestQ2WindowScene( MakeDir( "q2_root" ) );
 	TestQ2Proxy( MakeDir( "q2p_root" ) );
 	TestQ2NoRootAtLaunch( MakeDir( "q2n_root" ) );
+	TestQ2RootApproval( MakeDir( "q2ra_root" ) );
 	TestQ2SceneReadOnce( MakeDir( "q2r_files" ) );
 	liveSection();
 	qSection();

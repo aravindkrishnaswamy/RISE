@@ -23,11 +23,12 @@ same document, and in any session another call of yours may have moved it. So:
 - `app_state` is what the user sees (selection, undo/redo, playhead, render);
   `read_log` tails the log.
 - Full control also lets you DRIVE the window: open, new and close a scene
-  (refused with unsaved work: `save_scene` first), undo and redo (the user's
-  history), timeline transport, viewport camera, named views, selection, graph
-  rewiring, animation and region render jobs, live simulation record and reset.
-  `tools/list` shows these only then; `read_skill{name:"tool:<verb>"}` has each.
-  They change what the user sees: look with `app_state`, do the one you need.
+  (refused with unsaved work: `save_scene` first; an absolute path outside the
+  root asks the user to allow its folder: `awaiting_approval`), undo and
+  redo (the user's history), timeline transport, viewport camera, named views,
+  selection, graph rewiring, animation and region render jobs, live simulation
+  record and reset. `tools/list` shows these only then. They change what the
+  user sees: check `app_state` first.
   Access mode, Revoke, approvals and keys stay the user's.
 
 ## Your posture

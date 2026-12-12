@@ -31,6 +31,20 @@ typedef NS_ENUM(NSInteger, RISEHarnessAccessMode) {
     RISEHarnessAccessFull   = 2,
 };
 
+/// Doc 94 root approval (follow-up, 2026-12-12): a Full-control harness asked
+/// to open or create a scene in a folder outside the project root.  RISE never
+/// lets a harness pick its own root: the USER answers here (no MCP verb can).
+@interface RISEHarnessRootRequest : NSObject
+@property (nonatomic, readonly) uint64_t requestId;
+/// The folder, resolved and absolute, that RISE would open, create and write
+/// files in for the harness.
+@property (nonatomic, readonly, copy) NSString *folder;
+/// The asking session's label (`harness:<name>#k`) -- harness-supplied text.
+@property (nonatomic, readonly, copy) NSString *label;
+/// YES for new_scene (create a scene), NO for open_scene.
+@property (nonatomic, readonly) BOOL creates;
+@end
+
 @interface RISEHarnessEndpointBridge : NSObject
 
 @property (class, nonatomic, readonly) RISEHarnessEndpointBridge *shared;
@@ -103,6 +117,21 @@ typedef NS_ENUM(NSInteger, RISEHarnessSceneRequestKind) {
 
 /// Doc 94 Q2: an accepted open failed to load (the harness is told).
 - (void)sceneLoadFailed;
+
+/// Doc 94 root approval: called on the MAIN queue when a harness records a
+/// folder request; read it with -pendingRootRequest.
+- (void)setRootRequestHandler:(void (^ _Nullable)(void))handler
+    NS_SWIFT_NAME(setRootRequestHandler(_:));
+
+/// Doc 94 root approval: the folder request waiting for the user's answer
+/// (nil = none: answered, expired after 5 minutes, or cleared by Revoke).
+- (nullable RISEHarnessRootRequest *)pendingRootRequest;
+
+/// Doc 94 root approval: the user's Allow (the folder becomes the project root
+/// the harness may open, create and write files in, until Revoke or quit) or
+/// Deny.  NO when the request is no longer waiting (nothing changed).
+- (BOOL)answerRootRequest:(uint64_t)requestId allow:(BOOL)allow
+    NS_SWIFT_NAME(answerRootRequest(_:allow:));
 
 /// Doc 94 Q5: the window's handler for a harness's view / select call.
 /// Called on the MAIN queue with a request id; it must answer promptly with

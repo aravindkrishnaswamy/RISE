@@ -175,6 +175,7 @@
 #include "../Interfaces/IJobPriv.h"   // doc 92 S9: ICstCommitVeto (the revocation latch)
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -370,6 +371,42 @@ namespace RISE
 			static constexpr int kSceneLoadWaitMs = 60000;
 			void ForTest_SetSceneLoadWaitMs( int ms ) { mSceneLoadWaitMs = ms; }
 			//==============================================================
+			// Doc 94 root approval (follow-up, 2026-12-12; owner ruling
+			// "Harness asks, I approve").  A harness never picks its own root:
+			// RISE runs outside the harness's sandbox, so a root it chose would
+			// make RISE a write-anywhere deputy.  When open_scene / new_scene
+			// names an ABSOLUTE path that no granted root contains, ONE root
+			// request is recorded (the scene's folder, or the harness's broader
+			// `root`, which must contain it) and the call answers at once
+			// ok:false, retriable, status "awaiting_approval".  The window shows
+			// the request (the hook below) and the USER answers it there; no
+			// MCP verb can.  Allow pins the folder (by identity, as every root)
+			// as the granted root, so the harness's next identical call goes
+			// through the Q2 flow; Deny makes that next call answer "declined"
+			// once.  One request at a time; it expires after
+			// kRootRequestExpiryMs; Stop (Revoke, quit) and leaving Full clear
+			// it.  The filesystem root, the home folder and any folder above
+			// the home folder are refused without asking.
+			//==============================================================
+			struct RootRequestInfo
+			{
+				std::uint64_t    id = 0;
+				SceneRequestKind kind = SceneRequestKind::Open;
+				std::string      folder;   //!< resolved, absolute: what the user allows
+				std::string      label;    //!< the asking session's label (harness-supplied text)
+			};
+			//! Called on the SERVE thread when a new request is recorded: must not block (the GUI posts to its
+			//! main queue, then reads PendingRootRequest).
+			typedef std::function<void()> RootRequestHook;
+			void SetRootRequestHook( RootRequestHook hook );
+			//! Host thread: the request waiting for the user's answer (false = none, or it expired).
+			bool PendingRootRequest( RootRequestInfo& out );
+			//! Host thread, the USER's answer to request `requestId`.  False when it is no longer waiting
+			//! (answered, expired, revoked): nothing changes.
+			bool AnswerRootRequest( std::uint64_t requestId, bool allow );
+			static constexpr int kRootRequestExpiryMs = 5 * 60 * 1000;
+			void ForTest_SetRootRequestExpiryMs( int ms ) { mRootRequestExpiryMs = ms; }
+			//==============================================================
 			// Doc 94 Q5: the window's VIEW, changed by a Full-control harness
 			// (view, select).  Main-thread state, so the change is carried out
 			// on the host thread, as Q2's scene requests are decided there.
@@ -505,6 +542,38 @@ namespace RISE
 				~SceneRequestBlock_() { ep.UnblockSceneRequests_(); }
 				AgentHarnessEndpoint& ep;
 			};
+
+			//! Doc 94 root approval (serve thread): the root an absolute open_scene / new_scene path goes on under
+			//! (`proceed`), or the answer now.  `dir` is the scene's canonical directory, `rootDir` the canonical
+			//! `root` argument ("" = none; it contains `dir`).
+			struct RootGate_
+			{
+				bool         proceed = false;
+				JailRootPin  pin;
+				SceneAnswer_ answer;
+			};
+			RootGate_ GateRoot_( SceneRequestKind kind, const std::string& dir, const std::string& rootDir,
+			                     const std::string& label );
+			//! app_state's rootRequest: the recorded request (waiting or declined), false = none.
+			bool ReadRootRequest_( std::string& folder, std::string& label, std::string& state );
+			//! The one root request (guarded by mSceneMutex).  `declined`: the user said no; the asking
+			//! session's next call for the same folder is told so once.
+			struct RootRequest_
+			{
+				bool             active = false;
+				bool             declined = false;
+				std::uint64_t    id = 0;
+				SceneRequestKind kind = SceneRequestKind::Open;
+				JailRootPin      pin;
+				std::string      label;
+				std::chrono::steady_clock::time_point at;   //!< recorded (waiting) or answered (declined)
+			};
+			RootRequest_         mRootRequest;
+			RootRequestHook      mRootRequestHook;     //!< guarded by mSceneMutex
+			std::uint64_t        mNextRootRequestId = 0;
+			int                  mRootRequestExpiryMs = kRootRequestExpiryMs;
+			//! Drops an expired request (mSceneMutex held).
+			void ExpireRootRequest_();
 
 			void SwapScene_( const SceneSnapshot& next );
 			bool WriteRecord_( std::string& error );

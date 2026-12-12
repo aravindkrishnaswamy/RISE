@@ -1270,6 +1270,57 @@ struct HarnessActivityList: View {
     }
 }
 
+/// Doc 94 root approval (follow-up, 2026-12-12; owner ruling "Harness
+/// asks, I approve"): a connected harness asked to open or create a scene
+/// in a folder outside the project root.  RISE never lets a harness pick
+/// its own root (RISE runs outside the harness's sandbox), so the user
+/// answers here, in the window, and only here.  An in-window banner, not
+/// an app-modal alert: the rest of the window stays usable, and nothing
+/// happens until the user clicks.  The request expires after 5 minutes;
+/// Revoke clears it.
+struct HarnessRootRequestBanner: View {
+    @ObservedObject var chat: ChatViewModel
+    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        Group {
+            if let rq = chat.harnessRootRequest {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "folder.badge.questionmark")
+                        .font(.system(size: 18))
+                        .foregroundColor(.orange)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("A connected harness asks to use a folder")
+                            .font(.callout.weight(.semibold))
+                        // The label is harness-supplied text: quoted, never styled as RISE's own words.
+                        Text("\u{201C}\(rq.label)\u{201D} asked to \(rq.creates ? "create a scene" : "open a scene") here. "
+                             + "If you allow it, RISE will open and create files and write in this folder for that "
+                             + "harness until you Revoke or quit RISE:")
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(rq.folder)
+                            .font(.system(.callout, design: .monospaced))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Deny") { chat.answerHarnessRootRequest(allow: false) }
+                    Button("Allow") { chat.answerHarnessRootRequest(allow: true) }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.orange.opacity(0.12))
+                .overlay(alignment: .bottom) {
+                    Rectangle().fill(Color.orange.opacity(0.5)).frame(height: 1)
+                }
+            }
+        }
+        .onReceive(timer) { _ in
+            if chat.harnessRootRequest != nil { chat.refreshHarnessRootRequest() }   // expiry, Revoke
+        }
+    }
+}
+
 /// The persistent Full-control indicator: "<client> · full control ·
 /// Revoke".  Shown in the top bar whenever Full control is on, whatever
 /// panel is open.  Revoke is Off (the real revoke).
