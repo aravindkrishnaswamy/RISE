@@ -586,6 +586,14 @@ namespace RISE
 		//! unattributed commit.  Display only: never consulted by Apply/Undo/Redo.
 		std::string    agentUndoLabel;
 
+		//! Doc 94 Q3 follow-up (AgentRemoveChunk only): WHERE the removed bytes (`propertyValue`) sat, in terms a
+		//! re-parse cannot move: the chunk before and the chunk after (keyword, name path, and which of the
+		//! chunks with that identity), and the exact text between each of them and the removal point.  Undo puts
+		//! the bytes back at that point and Redo takes them out again, byte for byte, however a whole-document
+		//! re-parse has regrouped the trivia since (SceneEditor::EncodeRemovalAnchor).  Empty = not captured:
+		//! the positional `agentChunkIndex` route.
+		std::string    agentRemoveAnchor;
+
 		//! Shared-undo U2 (AgentRemoveChunk only): the top-level document index the removed chunk (and, if
 		//! tidied away with it, its own trailing separator) occupied at capture time -- the EXACT position
 		//! Undo's Job::ApplyCstRestoreChunkAt splices `propertyValue` back at.  See the op's own doc for the

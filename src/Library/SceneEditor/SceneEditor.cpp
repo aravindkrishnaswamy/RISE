@@ -2585,6 +2585,129 @@ bool SceneEditor::OccurrenceEditStillAddressable_( const SceneEdit& edit, const 
 	return true;
 }
 
+// Doc 94 Q3 follow-up: the removal anchor (SceneEdit::agentRemoveAnchor).
+namespace
+{
+	struct ChunkSpan_ { std::size_t start = 0, end = 0; std::string role, namePath; int ordinal = 0; };
+
+	//! Every top-level chunk of `doc` with its byte span in SerializeCst( doc ) and its ordinal among the
+	//! chunks of the same (keyword, name path) before it.  The text of a CST document is the concatenation of
+	//! its top-level items', so the spans need no search.
+	std::vector<ChunkSpan_> ChunkSpans_( const RISE::Cst::Document& doc )
+	{
+		std::vector<ChunkSpan_> out;
+		std::map<std::pair<std::string, std::string>, int> seen;
+		std::size_t at = 0;
+		const int n = RISE::Cst::DocItemCount( doc );
+		for( int i = 0; i < n; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( doc, RISE::Cst::DocNodeIdAt( doc, i ) );
+			if( !it ) continue;
+			const std::size_t len = RISE::Cst::SerializeNode( it ).size();
+			if( it->kind == RISE::Cst::NodeKind::Chunk ) {
+				ChunkSpan_ c;
+				c.start = at;
+				c.end = at + len;
+				c.role = it->role;
+				c.namePath = RISE::Cst::ChunkNamePath( it );
+				c.ordinal = seen[ std::make_pair( c.role, c.namePath ) ]++;
+				out.push_back( c );
+			}
+			at += len;
+		}
+		return out;
+	}
+
+	void PutAnchorField_( std::string& out, const std::string& v )
+	{
+		out += std::to_string( v.size() );
+		out += ':';
+		out += v;
+	}
+
+	bool GetAnchorField_( const std::string& in, std::size_t& pos, std::string& v )
+	{
+		const std::size_t colon = in.find( ':', pos );
+		if( colon == std::string::npos ) return false;
+		const std::string len = in.substr( pos, colon - pos );
+		if( len.empty() || len.find_first_not_of( "0123456789" ) != std::string::npos ) return false;
+		const std::size_t n = static_cast<std::size_t>( std::stoull( len ) );
+		if( colon + 1 + n > in.size() ) return false;
+		v = in.substr( colon + 1, n );
+		pos = colon + 1 + n;
+		return true;
+	}
+
+	const ChunkSpan_* FindSpan_( const std::vector<ChunkSpan_>& spans, const std::string& role, const std::string& path, int ordinal )
+	{
+		for( const ChunkSpan_& c : spans )
+			if( c.role == role && c.namePath == path && c.ordinal == ordinal ) return &c;
+		return nullptr;
+	}
+}
+
+std::string SceneEditor::EncodeRemovalAnchor( const RISE::Cst::Document& post, std::size_t removedAt )
+{
+	const std::string text = RISE::Cst::SerializeCst( post );
+	if( removedAt > text.size() ) return std::string();
+	const std::vector<ChunkSpan_> spans = ChunkSpans_( post );
+	const ChunkSpan_* prev = nullptr;
+	const ChunkSpan_* next = nullptr;
+	for( const ChunkSpan_& c : spans ) {
+		if( c.end <= removedAt ) prev = &c;
+		else if( c.start >= removedAt && !next ) next = &c;
+		else if( c.start < removedAt && c.end > removedAt ) return std::string();   // inside a chunk: not a removal point
+	}
+	std::string out = "a1";
+	PutAnchorField_( out, prev ? "1" : "0" );
+	PutAnchorField_( out, prev ? prev->role : std::string() );
+	PutAnchorField_( out, prev ? prev->namePath : std::string() );
+	PutAnchorField_( out, prev ? std::to_string( prev->ordinal ) : std::string( "0" ) );
+	PutAnchorField_( out, text.substr( prev ? prev->end : 0, removedAt - ( prev ? prev->end : 0 ) ) );
+	PutAnchorField_( out, next ? "1" : "0" );
+	PutAnchorField_( out, next ? next->role : std::string() );
+	PutAnchorField_( out, next ? next->namePath : std::string() );
+	PutAnchorField_( out, next ? std::to_string( next->ordinal ) : std::string( "0" ) );
+	PutAnchorField_( out, text.substr( removedAt, ( next ? next->start : text.size() ) - removedAt ) );
+	return out;
+}
+
+long SceneEditor::ResolveRemovalAnchor( const std::string& text, const RISE::Cst::Document& doc,
+                                        const std::string& anchor, std::string& why )
+{
+	std::size_t pos = 2;
+	std::string hasPrev, prevRole, prevPath, prevOrd, lead, hasNext, nextRole, nextPath, nextOrd, trail;
+	if( anchor.compare( 0, 2, "a1" ) != 0 ||
+	    !GetAnchorField_( anchor, pos, hasPrev ) || !GetAnchorField_( anchor, pos, prevRole ) ||
+	    !GetAnchorField_( anchor, pos, prevPath ) || !GetAnchorField_( anchor, pos, prevOrd ) ||
+	    !GetAnchorField_( anchor, pos, lead ) || !GetAnchorField_( anchor, pos, hasNext ) ||
+	    !GetAnchorField_( anchor, pos, nextRole ) || !GetAnchorField_( anchor, pos, nextPath ) ||
+	    !GetAnchorField_( anchor, pos, nextOrd ) || !GetAnchorField_( anchor, pos, trail ) ) {
+		why = "the history record is unreadable";
+		return -1;
+	}
+	const std::vector<ChunkSpan_> spans = ChunkSpans_( doc );
+	const auto ordinal = []( const std::string& s ) { return s.empty() ? 0 : std::atoi( s.c_str() ); };
+	// The chunk before, then the exact text the removal left after it.
+	std::size_t afterPrev = 0;
+	bool prevStands = ( hasPrev == "0" );
+	if( hasPrev == "1" ) {
+		const ChunkSpan_* p = FindSpan_( spans, prevRole, prevPath, ordinal( prevOrd ) );
+		if( p ) { afterPrev = p->end; prevStands = true; }
+	}
+	if( prevStands && text.compare( afterPrev, lead.size(), lead ) == 0 )
+		return static_cast<long>( afterPrev + lead.size() );
+	// Else the chunk after, and the exact text the removal left before it.
+	if( hasNext == "1" ) {
+		const ChunkSpan_* n = FindSpan_( spans, nextRole, nextPath, ordinal( nextOrd ) );
+		if( n && n->start >= trail.size() && text.compare( n->start - trail.size(), trail.size(), trail ) == 0 )
+			return static_cast<long>( n->start - trail.size() );
+	}
+	else if( text.size() >= trail.size() && text.compare( text.size() - trail.size(), trail.size(), trail ) == 0 )
+		return static_cast<long>( text.size() - trail.size() );
+	why = "neither the chunk before it nor the chunk after it stands where it did, with the same text in between";
+	return -1;
+}
+
 // Shared-undo U2: route an AgentInsertChunk/AgentRemoveChunk Undo or Redo through Job's chunk-CRUD
 // primitives.  Every one of Job::ApplyCstInsertChunk / ApplyCstRemoveChunk / ApplyCstRestoreChunkAt is
 // ALREADY full-derivability-gated (they route through the shared RederiveCstDocumentFull_ tail, which
@@ -2637,31 +2760,58 @@ bool SceneEditor::RouteAgentChunkCrud_( const SceneEdit& edit, bool forInsertOp,
 	}
 	else if( !forInsertOp && !forward )
 	{
-		// Undo of a remove: splice the captured bytes back at the captured EXACT index.
+		// Undo of a remove.  Doc 94 Q3 follow-up: the recorded INDEX goes stale whenever a whole-document
+		// re-parse regroups the trivia (a later index still splices, so the chunk landed past its neighbours:
+		// after a comment, or after the next light, silently).  The anchor names the point by the chunks
+		// around it and the exact text between them and it, so the bytes go back exactly there; when neither
+		// neighbour stands where the anchor says, the step refuses (the notice says why) rather than put the
+		// chunk anywhere else -- a rasterizer or camera keeps its last-wins place or does not come back.
 		char diagBuf[512]; diagBuf[0] = '\0';
-		r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), edit.agentChunkIndex,
-		                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
-		                                  diagBuf, sizeof( diagBuf ) );
-		// 2026-12-11 (doc 94 Q3 fix round): the recorded index can be stale after a whole-document text
-		// replace re-parsed the document (the same flaw the insert's inverse had).  The restore clamps and
-		// glue-guards, so it never refuses for range; but at a stale position the chunk could sit before
-		// something it names, which does not derive.  Nothing can name a removed chunk, so the document's end
-		// always derives when the chunk itself does: try there before refusing.
-		const RISE::Cst::Document* cur = ( r == 0 ) ? mJob->GetCstDocument() : nullptr;
-		if( cur && edit.agentChunkIndex < RISE::Cst::DocItemCount( *cur ) ) {
-			diagBuf[0] = '\0';
-			r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), RISE::Cst::DocItemCount( *cur ),
+		if( !edit.agentRemoveAnchor.empty() ) {
+			const RISE::Cst::Document* cur = mJob->GetCstDocument();
+			if( !cur ) return false;
+			const std::string text = RISE::Cst::SerializeCst( *cur );
+			std::string why;
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why );
+			if( at < 0 ) {
+				GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the removed `%s` cannot be put back: %s",
+				                      edit.objectName.c_str(), why.c_str() );
+				return false;
+			}
+			const std::string restored = text.substr( 0, static_cast<std::size_t>( at ) ) + edit.propertyValue.c_str() +
+			                             text.substr( static_cast<std::size_t>( at ) );
+			r = mJob->ApplyCstReplaceDocumentText( restored.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+			                                       diagBuf, sizeof( diagBuf ), "restore_chunk (undo)" );
+		}
+		else {
+			r = mJob->ApplyCstRestoreChunkAt( edit.propertyValue.c_str(), edit.agentChunkIndex,
 			                                  /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
 			                                  diagBuf, sizeof( diagBuf ) );
 		}
 	}
 	else
 	{
-		// Redo of a remove: re-remove by (name, kind) -- deterministic for the same reason insert-Redo is:
-		// Undo restored the pre-remove Document byte-identically first.
+		// Redo of a remove.  Doc 94 Q3 follow-up: with an anchor, take out exactly the bytes the remove took,
+		// at the point the anchor names -- the by-name erase tidies separators by the CURRENT item grouping,
+		// which a re-parse changed, so it could take a different separator than the first time.  When the
+		// recorded bytes are not at that point, the by-name erase below.
 		char kwBuf[128]; kwBuf[0] = '\0';
 		char diagBuf[512]; diagBuf[0] = '\0';
-		r = mJob->ApplyCstRemoveChunk( edit.objectName.c_str(), kind, kwBuf, sizeof( kwBuf ), diagBuf, sizeof( diagBuf ) );
+		r = -1;
+		const RISE::Cst::Document* cur = edit.agentRemoveAnchor.empty() ? nullptr : mJob->GetCstDocument();
+		if( cur ) {
+			const std::string text = RISE::Cst::SerializeCst( *cur );
+			const std::string bytes( edit.propertyValue.c_str() );
+			std::string why;
+			const long at = ResolveRemovalAnchor( text, *cur, edit.agentRemoveAnchor, why );
+			if( at >= 0 && text.compare( static_cast<std::size_t>( at ), bytes.size(), bytes ) == 0 ) {
+				const std::string removed = text.substr( 0, static_cast<std::size_t>( at ) ) + text.substr( static_cast<std::size_t>( at ) + bytes.size() );
+				r = mJob->ApplyCstReplaceDocumentText( removed.c_str(), /*restoreActiveRasterizer*/ !edit.agentChunkWasRasterizer,
+				                                       diagBuf, sizeof( diagBuf ), "remove_chunk (redo)" );
+			}
+		}
+		if( r < 0 )
+			r = mJob->ApplyCstRemoveChunk( edit.objectName.c_str(), kind, kwBuf, sizeof( kwBuf ), diagBuf, sizeof( diagBuf ) );
 		if( r < 0 ) r = 0;
 	}
 	if( r >= 2 ) RebindToJob_();
@@ -3768,7 +3918,7 @@ void SceneEditor::PushAgentCstParamEdit(
 // before this call; there is nothing left to capture or mutate here.
 void SceneEditor::PushAgentChunkCrudEdit(
 	bool isInsert, const String& chunkName, const String& chunkKind, const String& chunkBytes,
-	int docIndex, bool wasRasterizer )
+	int docIndex, bool wasRasterizer, const std::string& removeAnchor )
 {
 	SceneEdit edit;
 	edit.op                      = isInsert ? SceneEdit::AgentInsertChunk : SceneEdit::AgentRemoveChunk;
@@ -3777,6 +3927,7 @@ void SceneEditor::PushAgentChunkCrudEdit(
 	edit.propertyValue            = chunkBytes;
 	edit.agentChunkIndex          = docIndex;
 	edit.agentChunkWasRasterizer  = wasRasterizer;
+	if( !isInsert ) edit.agentRemoveAnchor = removeAnchor;
 	// capturedTargetSerial stays 0 (default): both ops are CST-routed (IsCstRoutedOp, extended below) -- they
 	// apply/revert/redo BY NAME (or by captured position for a remove's Undo), never a stale pointer.
 	mHistory.Push( edit );

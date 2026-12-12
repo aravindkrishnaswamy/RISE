@@ -713,8 +713,10 @@ namespace
 	}
 
 	//------------------------------------------------------------------
-	// T2c (doc 94 Q3 fix round): the same for a single REMOVE's undo, and
-	// for a remove whose recorded index is past a chunk it depends on.
+	// T2c (doc 94 Q3 fix round): the same for a single REMOVE's undo when the
+	// removed chunk is the document's LAST (lgt_unused ends kBaseScene).  On
+	// its own this case passed even with a stale index; T2e covers chunks in
+	// the middle, beside comments, and the order of two lights.
 	//------------------------------------------------------------------
 	void TestUndoRemovePastDocumentSwap()
 	{
@@ -750,15 +752,15 @@ namespace
 	}
 
 	//------------------------------------------------------------------
-	// T2d (doc 94 Q3 fix round): a removed chunk whose recorded position no
-	// longer derives (it would now sit before the painter it names) is put
-	// back at the document's end instead of refusing forever.  The record is
-	// pushed by hand: a re-parse only ever moves the recorded index later, so
-	// no user sequence reaches this; any other out-of-band shift would.
+	// T2d (doc 94 Q3 follow-up): a removed chunk is never put back somewhere
+	// else.  A record with no anchor (pushed by hand here; the remove path
+	// always anchors) whose recorded position no longer derives refuses,
+	// leaves the document as it is, keeps the step, and says so -- the old
+	// end-of-document fallback moved the chunk silently.
 	//------------------------------------------------------------------
 	void TestUndoRemoveAtStalePosition()
 	{
-		std::printf( "T2d: Cmd-Z of a Delete whose recorded position no longer derives...\n" );
+		std::printf( "T2d: Cmd-Z of a Delete with no usable position refuses, with a notice...\n" );
 		const std::string tmp = TempPath( "entitytemplates_t2d.RISEscene" );
 		Job* pJob = LoadScene( kBaseScene, tmp );
 		Check( pJob != nullptr, "T2d fixture loads" );
@@ -767,17 +769,172 @@ namespace
 		const String bytes( "lambertian_material\n{\nname mat_extra\nreflectance pnt_albedo\n}\n" );
 		ctrl.Editor().PushAgentChunkCrudEdit( /*isInsert*/ false, String( "mat_extra" ), String( "lambertian_material" ),
 		                                      bytes, /*docIndex*/ 0, /*wasRasterizer*/ false );
+		const RISE::Cst::Document* d0 = pJob->GetCstDocument();
+		const std::string before = d0 ? RISE::Cst::SerializeCst( *d0 ) : std::string();
 		const bool undone = ctrl.Undo();
 		const std::string notice = ctrl.ConsumeHistoryNotice();
 		const RISE::Cst::Document* d = pJob->GetCstDocument();
 		const std::string now = d ? RISE::Cst::SerializeCst( *d ) : std::string();
-		Check( undone && now.find( "name mat_extra" ) != std::string::npos &&
-		       now.find( "name mat_extra" ) > now.find( "name pnt_albedo" ),
-		       "T2d MONEY: the material comes back, after the painter it names (" + notice + ")" );
-		Check( NameInCategory( ctrl, Category::Material, "mat_extra" ), "T2d ... and is a live material" );
+		Check( !undone && now == before && !notice.empty() && ctrl.Editor().History().UndoDepth() == 1,
+		       "T2d MONEY: refused, document unchanged, step kept, and a notice (" + notice + ")" );
+		Check( !NameInCategory( ctrl, Category::Material, "mat_extra" ), "T2d ... and nothing was put back anywhere" );
 
 		pJob->release();
 		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// Doc 94 Q3 follow-up: a Delete's undo puts the chunk back exactly
+	// where it was, byte for byte, after whole-document re-parses merged
+	// the trivia around it.  The fixture has comments that belong between
+	// chunks and two lights whose order matters.
+	//------------------------------------------------------------------
+	const char* const kAnchorScene =
+		"RISE ASCII SCENE 7\n"
+		"standard_shader\n{\nname global\nshaderop DefaultPathTracing\n}\n\n"
+		"pathtracing_pel_rasterizer\n{\nsamples 8\npixel_filter box\noidn_denoise false\n}\n\n"
+		"film\n{\nwidth 24\nheight 24\n}\n\n"
+		"pinhole_camera\n{\nlocation 0 0 3.5\nlookat 0 0 0\nup 0 1 0\nfov 40.0\n}\n\n"
+		"# painters\n"
+		"uniformcolor_painter\n{\nname pnt_a\ncolor 0.5 0.5 0.5\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_b\ncolor 0.2 0.4 0.6\n}\n\n"
+		"uniformcolor_painter\n{\nname pnt_c\ncolor 0.9 0.1 0.1\n}\n"
+		"# the material\n"
+		"lambertian_material\n{\nname mat_one\nreflectance pnt_a\n}\n\n"
+		"lambertian_material\n{\nname mat_two\nreflectance pnt_b\n}\n\n"
+		"sphere_geometry\n{\nname sph\nradius 0.8\n}\n\n"
+		"standard_object\n{\nname obj_sph\ngeometry sph\nmaterial mat_one\n}\n\n"
+		"omni_light\n{\nname lgt_unused\npower 3\ncolor 1 1 1\nposition 0 3 0\n}\n"
+		"# trailing comment\n"
+		"omni_light\n{\nname lgt_two\npower 2\ncolor 1 1 1\nposition 0 -3 0\n}\n\n"
+		"sphere_geometry\n{\nname sph_last\nradius 0.2\n}\n";
+
+	std::string DocText( Job* pJob )
+	{
+		const RISE::Cst::Document* d = pJob->GetCstDocument();
+		return d ? RISE::Cst::SerializeCst( *d ) : std::string();
+	}
+
+	//! Undo everything, then redo everything; false (with `why`) on the first step that is not exact.
+	bool UndoRedoAllExact( SceneEditController& ctrl, Job* pJob, const std::string& original, std::string& why )
+	{
+		const std::string final_ = DocText( pJob );
+		std::vector<std::string> states;   // the document before each undo (= after each redo)
+		while( ctrl.Editor().History().UndoDepth() > 0 ) {
+			states.push_back( DocText( pJob ) );
+			if( !ctrl.Undo() ) { why = "an undo was refused: " + ctrl.ConsumeHistoryNotice(); return false; }
+		}
+		if( DocText( pJob ) != original ) { why = "undo-all did not restore the original bytes"; return false; }
+		while( ctrl.Editor().History().RedoDepth() > 0 ) {
+			if( !ctrl.Redo() ) { why = "a redo was refused: " + ctrl.ConsumeHistoryNotice(); return false; }
+			if( states.empty() || DocText( pJob ) != states.back() ) { why = "a redo did not restore that step's bytes"; return false; }
+			states.pop_back();
+		}
+		if( DocText( pJob ) != final_ ) { why = "redo-all did not restore the final bytes"; return false; }
+		return true;
+	}
+
+	//! The reviewer's two repros.
+	void TestDeleteUndoAnchored()
+	{
+		std::printf( "T2e: a Delete's undo comes back where it was, byte for byte...\n" );
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2e1.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, "T2e fixture loads" );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( ctrl.RemoveEntity( Category::Painter, String( "pnt_c" ) ).applied, "T2e (1) Delete pnt_c" );
+			Check( ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_b" ), nullptr ).commit.applied, "T2e (1) Duplicate Node pnt_b" );
+			Check( ctrl.Undo() && ctrl.Undo(), "T2e (1) Cmd-Z twice" );
+			const std::string now = DocText( pJob );
+			Check( now == original, "T2e (1) MONEY: pnt_c is back before `# the material`, the document byte for byte" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2e2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			Check( ctrl.DuplicateEntity( Category::Material, String( "mat_two" ), nullptr ).applied, "T2e (2) Duplicate mat_two" );
+			Check( ctrl.RemoveEntity( Category::Light, String( "lgt_unused" ) ).applied, "T2e (2) Delete lgt_unused" );
+			Check( ctrl.DuplicateGraphNode( RISE::ChunkCategory::Painter, String( "pnt_b" ), nullptr ).commit.applied, "T2e (2) Duplicate Node" );
+			Check( ctrl.Undo() && ctrl.Undo() && ctrl.Undo(), "T2e (2) Cmd-Z three times" );
+			const std::string now = DocText( pJob );
+			Check( now.find( "name lgt_unused" ) < now.find( "# trailing comment" ) &&
+			       now.find( "# trailing comment" ) < now.find( "name lgt_two" ),
+			       "T2e (2) lgt_unused is back before `# trailing comment` and lgt_two (the light order holds)" );
+			Check( now == original, "T2e (2) MONEY: the document byte for byte" );
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//! The reviewer's randomized probe, deterministic: fixed seeds, mixed Duplicate / Delete / Duplicate Node
+	//! steps on kAnchorScene; after every step, undo-all must give the original bytes and redo-all that
+	//! step's bytes.  (Light property edits are not among the steps: see the light-formatting note.)
+	void TestMixedSequenceProbe()
+	{
+		std::printf( "T2f: randomized mixed sequences, every step exact...\n" );
+		const unsigned kSeeds[] = { 1u, 7u, 13u, 42u, 101u, 202u, 303u, 404u, 555u, 909u,
+		                            11u, 23u, 37u, 59u, 71u, 97u, 131u, 257u, 613u, 1024u };
+		const int kSteps = 24;
+		int exactSteps = 0, inexactSteps = 0, opsApplied = 0;
+		for( const unsigned seed : kSeeds ) {
+			const std::string tmp = TempPath( "entitytemplates_probe.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) { Check( false, "T2f fixture loads" ); return; }
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				const std::string original = DocText( pJob );
+				unsigned state = seed;
+				const auto rnd = [&]( unsigned n ) { state = state * 1103515245u + 12345u; return ( state >> 16 ) % n; };
+				const auto names = [&]( Category cat ) {
+					std::vector<std::string> out;
+					for( unsigned i = 0; i < ctrl.CategoryEntityCount( cat ); ++i ) {
+						const std::string n( ctrl.CategoryEntityName( cat, i ).c_str() );
+						if( !n.empty() && n != "none" ) out.push_back( n );
+					}
+					return out;
+				};
+				for( int step = 0; step < kSteps; ++step ) {
+					const unsigned before = ctrl.Editor().History().UndoDepth();
+					const unsigned op = rnd( 5 );
+					const Category cat = ( op % 2 ) ? Category::Painter : ( op == 4 ? Category::Light : Category::Material );
+					const std::vector<std::string> pool = names( cat );
+					if( pool.empty() ) continue;
+					const String target( pool[ rnd( static_cast<unsigned>( pool.size() ) ) ].c_str() );
+					if( op == 0 || op == 1 ) ctrl.DuplicateEntity( cat, target, nullptr );
+					else if( op == 2 || op == 3 )
+						ctrl.DuplicateGraphNode( op == 3 ? RISE::ChunkCategory::Painter : RISE::ChunkCategory::Material, target, nullptr );
+					else ctrl.RemoveEntity( cat, target );   // refused while referenced: no step
+					if( rnd( 3 ) == 0 && op != 4 ) {
+						const std::vector<std::string> lights = names( Category::Light );
+						const std::vector<std::string> painters = names( Category::Painter );
+						if( !painters.empty() ) ctrl.RemoveEntity( Category::Painter, String( painters[ rnd( static_cast<unsigned>( painters.size() ) ) ].c_str() ) );
+						else if( !lights.empty() ) ctrl.RemoveEntity( Category::Light, String( lights[0].c_str() ) );
+					}
+					if( ctrl.Editor().History().UndoDepth() == before ) continue;
+					++opsApplied;
+					std::string why;
+					if( UndoRedoAllExact( ctrl, pJob, original, why ) ) ++exactSteps;
+					else {
+						++inexactSteps;
+						Check( false, "T2f seed " + std::to_string( seed ) + " step " + std::to_string( step ) + ": " + why );
+						break;
+					}
+				}
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		std::printf( "  probe: %d seeds, %d operations landed, %d steps checked exact, %d inexact\n",
+		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, exactSteps, inexactSteps );
+		Check( inexactSteps == 0 && exactSteps >= 50, "T2f MONEY: every step of every sequence undoes and redoes exactly (" +
+		       std::to_string( exactSteps ) + " steps)" );
 	}
 
 	//------------------------------------------------------------------
@@ -1131,11 +1288,6 @@ namespace
 		return v;
 	}
 
-	std::string DocText( Job* pJob )
-	{
-		const RISE::Cst::Document* d = pJob->GetCstDocument();
-		return d ? RISE::Cst::SerializeCst( *d ) : std::string();
-	}
 
 	// True iff `doc` carries a top-level chunk with keyword `kw` named
 	// `name` -- read through the SAME S11 scan the canvas seeds its nodes
@@ -1825,6 +1977,8 @@ static int RunTests()
 	TestUndoPastDocumentSwap();
 	TestUndoRemovePastDocumentSwap();
 	TestUndoRemoveAtStalePosition();
+	TestDeleteUndoAnchored();
+	TestMixedSequenceProbe();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();
