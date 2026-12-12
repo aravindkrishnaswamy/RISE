@@ -55,7 +55,11 @@ struct Config {
   const double frame=std::round(nominal/interval);
   // Match coincident events in rate space. The host stamps output i
   // with i*(1/fps), potentially one ULP away from division by fps.
-  if(frame>0 && frame<static_cast<double>(frames) && event*frameRate==frame*emissionRate)
+  // A decimal frequency can round off during multiplication (for
+  // example 45*11.2). Also recognize the exact binary64 rate obtained
+  // from the frame and event indices, without a tolerance window.
+  if(frame>0 && frame<static_cast<double>(frames) &&
+     (event*frameRate==frame*emissionRate || (event*frameRate)/frame==emissionRate))
    return frame*interval;
   return nominal;
  }

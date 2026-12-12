@@ -479,6 +479,21 @@ void ContinuousInjection()
 		}
 		Check(ok,"coincident births occur on the exact cache boundary at "+std::to_string(fps)+" fps");
 	}
+	// At 24 fps, 21 / 11.2 is one ULP later than frame 45 despite the
+	// exact decimal schedule. Distinguish both neighboring binary64 rates.
+	for (double rate : {std::nextafter(11.2,0.),11.2,std::nextafter(11.2,12.)}) {
+		const auto timed=Changed(Changed(Changed(parameters,"frames",V::Unsigned(46)),
+			"frame_rate",V::Float(24)),"emission_rate",V::Float(rate));
+		auto aligned=New(timed,description,error);
+		Sink series;
+		PointsFrame p;
+		ok=aligned && aligned->Start(error) && Finish(*aligned,series,error)
+			&& DecodePoints(series.frames[{45,"parcels"}],1u<<20,p,error);
+		const auto count=rate<11.2?20u:21u;
+		Check(ok && p.Count()==count && (rate==11.2?p.velocities.back()==0:F32(p.velocities.back())<0),
+			std::string("24 fps frame 45 and 11.2 Hz ")+(rate<11.2?"predecessor":rate>11.2?"successor":"coincidence")
+			+" count="+std::to_string(p.Count())+" "+(ok?"":error));
+	}
 }
 void PreviewFuelRouting()
 {
