@@ -244,11 +244,15 @@ namespace RISE
 		void PushAgentReplaceGeometryEdit(
 			const String& objectName, const String& priorDocText, const String& postDocText );
 
-		//! Doc 94 Q3 leftovers: fold everything recorded since `seq` (EditHistory::NextSeq() taken before the
-		//! action) and the action's unrecorded Document changes into ONE step: the whole document before and
-		//! after, swapped byte for byte on Undo / Redo (the AgentReplaceGeometry route), labelled `label`.
-		void FoldIntoDocumentSwap( unsigned long long seq, const std::string& label,
-		                           const String& priorDocText, const String& postDocText );
+		//! Doc 94 Q3 leftovers: make what a panel action did since `seq` (EditHistory::NextSeq() taken before it)
+		//! ONE labelled step: the records it pushed (no-ops dropped) plus `swap` (a PanelChunkSwap, or op None-
+		//! like when `hasSwap` is false), as one record or a composite.  Nothing changed: nothing is pushed, and
+		//! the records the action pushed are dropped.  Returns whether a step was pushed.
+		bool PushPanelStep( unsigned long long seq, const std::string& label, bool hasSwap, const SceneEdit& swap );
+
+		//! Doc 94 Q3 leftovers: PanelChunkSwap's live state, encoded / decoded (length-prefixed fields).
+		static std::string EncodePanelLive( const std::vector<std::string>& fields );
+		static bool DecodePanelLive( const std::string& in, std::vector<std::string>& fields );
 
 		//! Record an already-applied positioned Duplicate-node fork as one EditHistory
 		//! entry using byte-exact `priorDocText`/`postDocText` (docs/gui/NODE_GRAPH_CANVAS.md §6;
@@ -512,6 +516,8 @@ namespace RISE
 
 		//! Mutation-keyed (`r >= 1`) CST routes for agent Undo/Redo; `outDiagnosed` flags code-3 re-derives.
 		bool RouteCstParamRemove_( const char* entityName, const char* entityKind, const char* role, int occ, bool* outDiagnosed = nullptr );
+		//! Doc 94 Q3 leftovers: a PanelChunkSwap's Undo (forward false) or Redo (see the .cpp).
+		bool RoutePanelChunkSwap_( const SceneEdit& edit, bool forward );
 		//! Doc 94 Q3 leftovers: a light edit's verbatim owner-text swap (see the .cpp).
 		int RouteLightOwnerRestore_( const SceneEdit& edit, bool forward );
 		bool RouteCstParamEditChecked_( const char* entityName, const char* entityKind, const char* role, const char* value, int occ, bool* outDiagnosed = nullptr );

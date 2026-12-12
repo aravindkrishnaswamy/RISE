@@ -673,6 +673,8 @@ namespace RISE
 		// Doc 92 S11 (IJobPriv): read / pin the simulation-cache identity.
 		void GetSimulationSceneIdentity( std::string& sceneFile, std::string& sceneDirectory ) const;
 		void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory );
+		int ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText, const std::string& newText );
+		std::string CstSingletonChunkText( const char* kind ) const;
 		//! The declared simulations, resolved (declaration order).
 		std::vector<Simulation::SceneSimulationSpec> SimulationSpecs() const;
 		//! Every simulation configured against the scene, upstream first (the

@@ -1653,6 +1653,7 @@ void SceneEditor::MarkEditEntityDirty( const SceneEdit& edit )
 	case SceneEdit::AgentReplaceGeometry:
 	case SceneEdit::AgentDuplicateNode:
 	case SceneEdit::AgentEditBatch:   // 2026-10-16: empty cstEntityKind -> the boolean CST-head channel
+	case SceneEdit::PanelChunkSwap:   // doc 94 Q3 leftovers: empty cstEntityKind -> the boolean CST-head channel
 		// doc-88 S20: AgentDuplicateNode rides the SAME arm as AgentReplaceGeometry, and for the same reason
 		// -- it too carries a real `cstEntityKind` (the copy's chunk keyword) and a real entity name (the
 		// copy's name), so MarkCstHeadDirty routes it to that entity's own channel.
@@ -2171,6 +2172,7 @@ static inline bool IsCstRoutedOp( SceneEdit::Op op )
 	    || op == SceneEdit::AgentReplaceGeometry   // R2: the composite geometry replace re-derives wholesale
 	    || op == SceneEdit::AgentDuplicateNode     // doc-88 S20: the positioned duplicate re-derives wholesale too
 	    || op == SceneEdit::AgentEditBatch         // 2026-10-16: the batch insert/patch re-derives wholesale too
+	    || op == SceneEdit::PanelChunkSwap         // doc 94 Q3 leftovers: by chunk keyword, never a pointer
 	    || SceneEdit::IsObjectOp( op )
 	    || SceneEdit::IsCameraOp( op );   // camera DRAG ops re-derive at the pose-commit boundary too
 }
@@ -4057,26 +4059,115 @@ void SceneEditor::PushAgentRemoveChunksEdit(
 	mHistory.Push( edit );
 }
 
+// Doc 94 Q3 leftovers: see the header doc.
+std::string SceneEditor::EncodePanelLive( const std::vector<std::string>& fields )
+{
+	std::string out;
+	for( const std::string& f : fields ) { out += std::to_string( f.size() ); out += ':'; out += f; }
+	return out;
+}
+
+bool SceneEditor::DecodePanelLive( const std::string& in, std::vector<std::string>& fields )
+{
+	fields.clear();
+	std::size_t pos = 0;
+	while( pos < in.size() ) {
+		const std::size_t colon = in.find( ':', pos );
+		if( colon == std::string::npos || colon == pos ) return false;
+		const std::string len = in.substr( pos, colon - pos );
+		if( len.find_first_not_of( "0123456789" ) != std::string::npos ) return false;
+		const std::size_t n = static_cast<std::size_t>( std::stoull( len ) );
+		if( colon + 1 + n > in.size() ) return false;
+		fields.push_back( in.substr( colon + 1, n ) );
+		pos = colon + 1 + n;
+	}
+	return true;
+}
+
+bool SceneEditor::PushPanelStep( unsigned long long seq, const std::string& label, bool hasSwap, const SceneEdit& swap )
+{
+	std::vector<SceneEdit> records = mHistory.TakeUndoSince( seq );
+	// A record that changed nothing (a param write of the value already there) is not a step.
+	std::vector<SceneEdit> kept;
+	for( const SceneEdit& r : records ) {
+		const bool noOp = r.op == SceneEdit::SetAgentCstParam && !r.agentOwnerPreText.empty() &&
+		                  r.agentOwnerPreText == r.agentOwnerPostText;
+		if( !noOp ) kept.push_back( r );
+	}
+	if( hasSwap ) kept.push_back( swap );
+	if( kept.empty() ) return false;
+	if( kept.size() == 1 ) {
+		kept[0].agentUndoLabel = label;
+		mHistory.Push( kept[0] );
+		return true;
+	}
+	SceneEdit begin;
+	begin.op = SceneEdit::CompositeBegin;
+	begin.objectName = String( label.c_str() );
+	mHistory.Push( begin );
+	for( const SceneEdit& r : kept ) mHistory.Push( r );
+	SceneEdit end;
+	end.op = SceneEdit::CompositeEnd;
+	mHistory.Push( end );
+	return true;
+}
+
+// Doc 94 Q3 leftovers: a PanelChunkSwap's Undo (forward false) or Redo.  The Document half first -- the chunk's
+// own text, only when it holds exactly what this direction starts from -- then the live state the panel's edit
+// set, as that edit did (Job::SetFilm, or the rasterizer's radiance_* params).  If the live replay fails, the
+// text goes back and the step refuses.  Nothing else in the Document is touched.
+bool SceneEditor::RoutePanelChunkSwap_( const SceneEdit& edit, bool forward )
+{
+	IJobPriv* const jp = dynamic_cast<IJobPriv*>( mJob );
+	if( !jp ) return false;
+	const std::string kind( edit.propertyName.c_str() );
+	const std::string& from = forward ? edit.agentOwnerPreText : edit.agentOwnerPostText;
+	const std::string& to   = forward ? edit.agentOwnerPostText : edit.agentOwnerPreText;
+	std::vector<std::string> live, liveBack;
+	if( !DecodePanelLive( std::string( ( forward ? edit.propertyValue : edit.prevPropertyValue ).c_str() ), live ) ||
+	    !DecodePanelLive( std::string( ( forward ? edit.prevPropertyValue : edit.propertyValue ).c_str() ), liveBack ) ) {
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the history record of the `%s` edit is unreadable", kind.c_str() );
+		return false;
+	}
+	if( jp->ApplyCstSingletonChunkSwap( kind.c_str(), from, to ) < 0 ) {
+		GlobalLog()->PrintEx( eLog_Warning,
+			"SceneEditor:: the `%s` chunk no longer holds the text this step left, so nothing was overwritten -- "
+			"it was changed since (or removed) outside this step", kind.c_str() );
+		return false;
+	}
+	const auto replay = [&]( const std::vector<std::string>& v ) -> bool {
+		if( kind == "film" ) {
+			if( v.size() != 3 ) return false;
+			const unsigned int w = static_cast<unsigned int>( std::strtoul( v[0].c_str(), nullptr, 10 ) );
+			const unsigned int h = static_cast<unsigned int>( std::strtoul( v[1].c_str(), nullptr, 10 ) );
+			const double pAR = std::strtod( v[2].c_str(), nullptr );
+			return mJob->SetFilm( w, h, pAR );
+		}
+		static const char* const kParams[4] = { "radiance_scale", "radiance_orient", "radiance_background", "radiance_map" };
+		if( v.size() != 4 ) return false;
+		for( int k = 0; k < 4; ++k ) {
+			if( mJob->GetRasterizerParameter( kind.c_str(), kParams[k] ) == v[k] ) continue;
+			if( !mJob->SetRasterizerParameter( kind.c_str(), kParams[k], v[k].c_str() ) ) return false;
+			// Unbinding: a rebuild with no map does not un-install the one installed (RemoveEnvironment's rule).
+			if( k == 3 && v[k].empty() && mJob->GetActiveRasterizerName() == kind ) mJob->ClearGlobalRadianceMap();
+		}
+		return true;
+	};
+	if( !replay( live ) ) {
+		replay( liveBack );
+		jp->ApplyCstSingletonChunkSwap( kind.c_str(), to, from );
+		GlobalLog()->PrintEx( eLog_Warning, "SceneEditor:: the live `%s` settings could not be set back, so nothing changed", kind.c_str() );
+		return false;
+	}
+	mCstLiveSceneChanged = true;
+	mLastScope = Dirty_Camera;
+	return true;
+}
+
 // R2 (2026-08-10, replace_geometry_scaffold): see the header doc.  Same shape as PushAgentRemoveChunksEdit --
 // the forward mutation (Job::ApplyCstReplaceDocumentText) already landed via
 // SceneEditController::ApplyAgentReplaceGeometry before this call, so this only records what a later
 // Undo/Redo needs.  ONE record for the whole composite is the point of the verb.
-void SceneEditor::FoldIntoDocumentSwap( unsigned long long seq, const std::string& label,
-                                        const String& priorDocText, const String& postDocText )
-{
-	mHistory.DiscardUndoSince( seq );
-	SceneEdit edit;
-	edit.op                      = SceneEdit::AgentReplaceGeometry;   // the whole-document swap route
-	edit.objectName              = String( label.c_str() );           // display only
-	edit.propertyValue           = priorDocText;                      // Undo payload
-	edit.prevPropertyValue       = postDocText;                       // Redo payload
-	edit.agentChunkWasRasterizer = false;
-	edit.agentUndoLabel          = label;
-	// cstEntityKind stays EMPTY: MarkEditEntityDirty then marks the boolean CST-head channel (the swap may touch
-	// any chunk), not a per-entity one.
-	mHistory.Push( edit );
-}
-
 void SceneEditor::PushAgentReplaceGeometryEdit(
 	const String& objectName, const String& priorDocText, const String& postDocText )
 {
@@ -4837,6 +4928,8 @@ bool SceneEditor::ApplyRevertMutation( const SceneEdit& edit )
 		return true;
 	}
 
+	if( edit.op == SceneEdit::PanelChunkSwap ) return RoutePanelChunkSwap_( edit, /*forward*/ false );   // doc 94 Q3 leftovers
+
 	if( edit.op == SceneEdit::AgentReplaceGeometry || edit.op == SceneEdit::AgentDuplicateNode
 	 || edit.op == SceneEdit::AgentEditBatch )
 	{
@@ -5354,6 +5447,8 @@ bool SceneEditor::ApplyForwardMutation( const SceneEdit& edit, bool isReplay )
 		mLastScope = Dirty_Camera;
 		return true;
 	}
+
+	if( edit.op == SceneEdit::PanelChunkSwap ) return RoutePanelChunkSwap_( edit, /*forward*/ true );   // doc 94 Q3 leftovers
 
 	if( edit.op == SceneEdit::AgentReplaceGeometry || edit.op == SceneEdit::AgentDuplicateNode
 	 || edit.op == SceneEdit::AgentEditBatch )

@@ -553,6 +553,22 @@ namespace RISE
 		//! resolve caches exactly as the original scene's Job did.
 		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
 		virtual void PinSimulationSceneIdentity( const char* sceneFile, const char* sceneDirectory ) = 0;
+
+		//! Doc 94 Q3 leftovers: the Document half of a panel step's inverse (the Film inspector and presets, the
+		//! Environment panel) -- Document-only, NO re-derive (the caller replays the live state, as the forward
+		//! edit did).  Resolves the sole unnamed chunk of `kind` (the `film` singleton, the active rasterizer) and,
+		//! only when its text is exactly `expectText`, puts `newText` in its place.  An empty `expectText` means
+		//! the chunk is absent now: `newText` is appended at the end as "\n" + chunk + "\n" (ApplyCstFilmEdit's
+		//! insert).  An empty `newText` removes it, only when it is the document's tail "\n" + chunk + "\n" (what
+		//! that insert made).  Returns 1 when done, -1 when it does not apply (the chunk is missing, not unique,
+		//! or holds other text) -- then NOTHING changed: the caller refuses rather than overwrite anything.
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual int ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText,
+			const std::string& newText ) = 0;
+
+		//! Doc 94 Q3 leftovers: the text of the sole unnamed chunk of `kind` ("" when absent or not unique).
+		//! APPENDED AT THE TRUE END OF THE VIRTUAL TAIL.
+		virtual std::string CstSingletonChunkText( const char* kind ) const = 0;
 	};
 
 

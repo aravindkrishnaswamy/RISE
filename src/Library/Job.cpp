@@ -20699,6 +20699,70 @@ int Job::ApplyCstFilmEdit( const char* width, const char* height, const char* pi
 	return 1;
 }
 
+// Doc 94 Q3 leftovers: see the IJobPriv doc.
+std::string Job::CstSingletonChunkText( const char* kind ) const
+{
+	LiveReadProbe::Note( this, "CstSingletonChunkText" );
+	if( !pCstDocument || !kind || !kind[0] ) return std::string();
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	const RISE::Cst::NodeRef chunk = id ? RISE::Cst::DocResolveNodeId( *pCstDocument, id ) : RISE::Cst::NodeRef();
+	return chunk ? RISE::Cst::SerializeNode( chunk ) : std::string();
+}
+
+int Job::ApplyCstSingletonChunkSwap( const char* kind, const std::string& expectText, const std::string& newText )
+{
+	if( !pCstDocument || !kind || !kind[0] ) return -1;
+	if( expectText == newText ) return 1;
+	const RISE::Cst::NodeId id = RISE::Cst::DocFindByNameAnyRole( *pCstDocument, "", nullptr, kind, true );
+	// The separators ApplyCstFilmEdit's insert puts around a chunk it appends.
+	const auto parseOne = []( const std::string& text, bool wantChunk ) {
+		RISE::Cst::Document d = RISE::Cst::ParseToCst( text );
+		const int n = RISE::Cst::DocItemCount( d );
+		for( int i = 0; i < n; ++i ) {
+			const RISE::Cst::NodeRef it = RISE::Cst::DocResolveNodeId( d, RISE::Cst::DocNodeIdAt( d, i ) );
+			if( it && ( !wantChunk || it->kind == RISE::Cst::NodeKind::Chunk ) ) return it;
+		}
+		return RISE::Cst::NodeRef();
+	};
+	RISE::Cst::Document d1 = *pCstDocument;
+	if( expectText.empty() ) {
+		// Absent now: append, exactly as ApplyCstFilmEdit's insert does.
+		if( id != 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = parseOne( newText, true );
+		const RISE::Cst::NodeRef lead = parseOne( "\n", false );
+		const RISE::Cst::NodeRef trail = parseOne( "\n", false );
+		if( !chunk || !lead || !trail || RISE::Cst::SerializeNode( chunk ) != newText || chunk->role != kind ) return -1;
+		const int at = RISE::Cst::DocItemCount( d1 );
+		d1 = RISE::Cst::DocInsertItem( d1, at,     lead );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 1, chunk );
+		d1 = RISE::Cst::DocInsertItem( d1, at + 2, trail );
+	} else {
+		if( id == 0 ) return -1;
+		const RISE::Cst::NodeRef chunk = RISE::Cst::DocResolveNodeId( d1, id );
+		if( !chunk || RISE::Cst::SerializeNode( chunk ) != expectText ) return -1;
+		const int idx = RISE::Cst::DocIndexOfNodeId( d1, id, nullptr );
+		if( idx < 0 ) return -1;
+		if( newText.empty() ) {
+			// Remove: only the tail that insert made.
+			const int n = RISE::Cst::DocItemCount( d1 );
+			if( idx != n - 2 || idx < 1 ) return -1;
+			const RISE::Cst::NodeRef before = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, idx - 1 ) );
+			const RISE::Cst::NodeRef after = RISE::Cst::DocResolveNodeId( d1, RISE::Cst::DocNodeIdAt( d1, idx + 1 ) );
+			if( !before || !after || RISE::Cst::SerializeNode( before ) != "\n" || RISE::Cst::SerializeNode( after ) != "\n" ) return -1;
+			d1 = RISE::Cst::DocRemoveItem( d1, idx + 1 );
+			d1 = RISE::Cst::DocRemoveItem( d1, idx );
+			d1 = RISE::Cst::DocRemoveItem( d1, idx - 1 );
+		} else {
+			bool replaced = false;
+			d1 = RISE::Cst::DocReplaceChunkIfText( d1, id, expectText, newText, &replaced );
+			if( !replaced ) return -1;
+		}
+	}
+	pCstDocument.reset( new RISE::Cst::Document( std::move( d1 ) ) );   // commit (Document-only; no re-derive)
+	BumpCstHeadRevision();
+	return 1;
+}
+
 // Environment / IBL binding: mirror a `radiance_*` edit into the CST Document so it
 // SURVIVES A SAVE (twin of ApplyCstFilmEdit for the singleton, active rasterizer
 // chunk).  The active rasterizer is an UNNAMED unique-in-kind chunk whose CST role

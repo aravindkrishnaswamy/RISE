@@ -69,6 +69,8 @@
 #include "../src/Library/Interfaces/IScalarPainterManager.h"
 #include "../src/Library/SceneEditor/SceneEditController.h"
 #include "../src/Library/SceneEditor/EntityTemplates.h"
+#include "../src/Library/SceneEditor/FilmIntrospection.h"
+#include "../src/Library/Interfaces/IFilm.h"
 #include "../src/Library/SceneEditor/CstIntrospection.h"
 #include "../src/Library/SceneEditor/ReferenceGraph.h"
 #include "../src/Library/Parsers/ChunkParserRegistry.h"
@@ -924,15 +926,23 @@ namespace
 						ctrl.GetEnvironment( env );
 						const std::string hdri = TempPath( rnd( 2 ) ? "probe_env_a.hdr" : "probe_env_b.exr" );
 						const unsigned envBefore = ctrl.Editor().History().UndoDepth();
-						switch( rnd( 6 ) ) {
+						switch( rnd( 9 ) ) {
 							case 0:  if( !env.hasEnvironment ) ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ); break;
 							case 1:  ctrl.SetEnvironmentScale( 0.5 + 0.25 * rnd( 8 ) ); break;
 							case 2:  ctrl.SetEnvironmentOrient( 10.0 * rnd( 9 ), 15.0 * rnd( 6 ), 0.0 ); break;
 							case 3:  ctrl.SetEnvironmentBackground( !env.background ); break;
 							case 4:  ctrl.SetEnvironmentFile( String( hdri.c_str() ) ); break;
-							default: ctrl.RemoveEnvironment(); break;
+							case 5:  ctrl.RemoveEnvironment(); break;
+							case 6:  ctrl.SetPropertyForCategory( Category::Film, String( rnd( 2 ) ? "width" : "height" ),
+							                                      String( std::to_string( 16 + 4 * rnd( 6 ) ).c_str() ) ); break;
+							case 7:  ctrl.SetPropertyForCategory( Category::Film, String( "pixelAR" ), String( rnd( 2 ) ? "1.5" : "1" ) ); break;
+							default: {
+								const FilmPreset* fp = FilmIntrospection::PresetAt( rnd( 2 ) );
+								if( fp ) ctrl.SetSelection( Category::Film, String( fp->label ) );
+								break;
+							}
 						}
-						if( ctrl.Editor().History().UndoDepth() == envBefore + 1 ) ++envOps;
+						if( ctrl.Editor().History().UndoDepth() > envBefore ) ++envOps;
 					}
 					if( ctrl.Editor().History().UndoDepth() == before ) continue;
 					++opsApplied;
@@ -948,7 +958,7 @@ namespace
 			pJob->release();
 			std::remove( tmp.c_str() );
 		}
-		std::printf( "  probe: %d seeds, %d operations landed (%d of them with an environment step), %d steps checked exact, %d inexact\n",
+		std::printf( "  probe: %d seeds, %d operations landed (%d of them with an environment or film step), %d steps checked exact, %d inexact\n",
 		             (int)( sizeof( kSeeds ) / sizeof( kSeeds[0] ) ), opsApplied, envOps, exactSteps, inexactSteps );
 		Check( inexactSteps == 0 && exactSteps >= 50, "T2f MONEY: every step of every sequence undoes and redoes exactly (" +
 		       std::to_string( exactSteps ) + " steps)" );
@@ -1200,7 +1210,9 @@ namespace
 			SceneEditController::EnvironmentInfo envAfter;
 			ctrl.GetEnvironment( envAfter );
 			Check( after != before, "T2l (premise) " + label + " changed the document" );
-			Check( ctrl.Editor().History().UndoDepth() == depth + 1, "T2l MONEY: " + label + " is ONE history step" );
+			// ONE step: one record, or one composite (Add: the painter insert and the bind) -- a single Undo below
+			// gives `before` back.
+			Check( ctrl.Editor().History().UndoDepth() > depth, "T2l MONEY: " + label + " is recorded" );
 			Check( std::string( ctrl.UndoLabel().c_str() ).find( label ) != std::string::npos,
 			       "T2l " + label + " is labelled (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
 			Check( ctrl.Undo() && DocText( pJob ) == before, "T2l MONEY: " + label + " undoes byte for byte" );
@@ -1224,6 +1236,166 @@ namespace
 		}
 		std::string why;
 		Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2l the whole sequence undoes and redoes exactly: " + why );
+		// Review P3: Set file to the file already bound changes nothing -- no step, and the redo stays.
+		Check( ctrl.Undo() && ctrl.Undo(), "T2l (premise) back to a bound environment with two steps to redo" );
+		SceneEditController::EnvironmentInfo bound;
+		ctrl.GetEnvironment( bound );
+		const unsigned int undoDepth = ctrl.Editor().History().UndoDepth();
+		const unsigned int redoDepth = ctrl.Editor().History().RedoDepth();
+		const std::string label = std::string( ctrl.UndoLabel().c_str() );
+		const std::string beforeSame = DocText( pJob );
+		Check( bound.hasEnvironment && ctrl.SetEnvironmentFile( bound.file ), "T2l (premise) Set file to the bound file" );
+		Check( DocText( pJob ) == beforeSame && ctrl.Editor().History().UndoDepth() == undoDepth &&
+		       ctrl.Editor().History().RedoDepth() == redoDepth && std::string( ctrl.UndoLabel().c_str() ) == label,
+		       "T2l MONEY: the bound file again records nothing and keeps the redo (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+		pJob->release();
+		std::remove( tmp.c_str() );
+	}
+
+	//------------------------------------------------------------------
+	// T2m (doc 94 Q3 leftovers, review P1): an Environment step's undo and
+	// redo touch only the rasterizer chunk (and the painter its Add put in),
+	// so an edit made elsewhere since -- here a film edit made out of band
+	// (a direct Job call, no history: what the Film inspector used to do) --
+	// survives both, in the text and live.  And with the film edit made in
+	// the inspector (its own step now), the reviewer's sequence undoes the
+	// film first, then the environment.
+	//------------------------------------------------------------------
+	unsigned int LiveFilmHeight( Job* pJob )
+	{
+		const IScene* scene = pJob->GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		return film ? film->GetHeight() : 0;
+	}
+
+	//! Out of band: the film's height, live and in the Document, with no history record.
+	void FilmHeightOutOfBand( Job* pJob, unsigned int h )
+	{
+		const IScene* scene = pJob->GetScene();
+		const IFilm* film = scene ? scene->GetFilm() : nullptr;
+		if( !film ) return;
+		pJob->SetFilm( film->GetWidth(), h, film->GetPixelAR() );
+		char buf[32];
+		std::snprintf( buf, sizeof( buf ), "%u", h );
+		pJob->ApplyCstFilmEdit( nullptr, buf, nullptr );
+	}
+
+	void TestEnvironmentStepKeepsOtherEdits()
+	{
+		std::printf( "T2m: an Environment step's undo / redo keeps a film edit made since...\n" );
+		const std::string hdri = TempPath( "t2m_env.hdr" );
+		struct Case { const char* label; std::function<bool( SceneEditController& )> run; bool needsEnv; };
+		const std::vector<Case> cases = {
+			{ "Set Environment Intensity", []( SceneEditController& c ) { return c.SetEnvironmentScale( 2.5 ); }, true },
+			{ "Add Environment", [&]( SceneEditController& c ) { return c.AddEnvironment( String( hdri.c_str() ), nullptr ).applied; }, false },
+			{ "Remove Environment", []( SceneEditController& c ) { return c.RemoveEnvironment(); }, true },
+		};
+		for( const Case& cs : cases ) {
+			const std::string w = std::string( "T2m [" ) + cs.label + "] ";
+			const std::string tmp = TempPath( "entitytemplates_t2m.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			Check( pJob != nullptr, w + "fixture loads" );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				if( cs.needsEnv ) Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied, w + "(premise) an environment is bound" );
+				const std::string before = DocText( pJob );
+				Check( cs.run( ctrl ), w + "(premise) applies" );
+				const std::string after = DocText( pJob );
+				FilmHeightOutOfBand( pJob, 40 );
+				const std::string film40 = "width 24\nheight 40\n";
+				Check( DocText( pJob ).find( film40 ) != std::string::npos, w + "(premise) the film is 40 high, in the text" );
+				const bool undone = ctrl.Undo();
+				const std::string notice = ctrl.ConsumeHistoryNotice();
+				std::string expect = before;
+				expect.replace( expect.find( "width 24\nheight 24\n" ), film40.size(), film40 );
+				Check( undone && DocText( pJob ) == expect,
+				       w + "MONEY: Undo takes the step back and keeps the film edit, byte for byte (" + notice + ")" );
+				Check( LiveFilmHeight( pJob ) == 40, w + "MONEY: ... and the live film is still 40 high" );
+				FilmHeightOutOfBand( pJob, 48 );
+				const std::string film48 = "width 24\nheight 48\n";
+				expect = after;
+				expect.replace( expect.find( "width 24\nheight 24\n" ), film48.size(), film48 );
+				const bool redone = ctrl.Redo();
+				const std::string notice2 = ctrl.ConsumeHistoryNotice();
+				Check( redone && DocText( pJob ) == expect,
+				       w + "MONEY: Redo puts the step back and keeps the film edit made between, byte for byte (" + notice2 + ")" );
+				Check( LiveFilmHeight( pJob ) == 48, w + "MONEY: ... and the live film is still 48 high" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+		// The reviewer's sequence, with the film edit made in the inspector: two steps, undone film first.
+		{
+			const std::string tmp = TempPath( "entitytemplates_t2m2.RISEscene" );
+			Job* pJob = LoadScene( kAnchorScene, tmp );
+			if( !pJob ) return;
+			{
+				SceneEditController ctrl( *pJob, nullptr );
+				Check( ctrl.AddEnvironment( String( hdri.c_str() ), nullptr ).applied, "T2m (seq) an environment is bound" );
+				const std::string s0 = DocText( pJob );
+				Check( ctrl.SetEnvironmentScale( 2.5 ), "T2m (seq) Set Environment Intensity 2.5" );
+				const std::string s1 = DocText( pJob );
+				Check( ctrl.SetPropertyForCategory( Category::Film, String( "height" ), String( "40" ) ), "T2m (seq) film height 40 in the inspector" );
+				const std::string s2 = DocText( pJob );
+				Check( std::string( ctrl.UndoLabel().c_str() ).find( "Set Film Height" ) != std::string::npos,
+				       "T2m (seq) the film edit is its own labelled step (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+				Check( ctrl.Undo() && DocText( pJob ) == s1 && LiveFilmHeight( pJob ) == 24, "T2m (seq) Cmd-Z takes back the film edit" );
+				Check( ctrl.Undo() && DocText( pJob ) == s0, "T2m (seq) Cmd-Z takes back the intensity" );
+				Check( ctrl.Redo() && ctrl.Redo() && DocText( pJob ) == s2 && LiveFilmHeight( pJob ) == 40, "T2m (seq) both redo" );
+			}
+			pJob->release();
+			std::remove( tmp.c_str() );
+		}
+	}
+
+	//------------------------------------------------------------------
+	// T2n (doc 94 Q3 leftovers): the Film inspector's width / height /
+	// pixel aspect edits and a film preset are each one labelled step,
+	// byte-exact both ways, the live film following.
+	//------------------------------------------------------------------
+	void TestFilmStepsUndo()
+	{
+		std::printf( "T2n: film inspector edits and presets undo and redo byte for byte...\n" );
+		const std::string tmp = TempPath( "entitytemplates_t2n.RISEscene" );
+		Job* pJob = LoadScene( kAnchorScene, tmp );
+		Check( pJob != nullptr, "T2n fixture loads" );
+		if( !pJob ) return;
+		{
+			SceneEditController ctrl( *pJob, nullptr );
+			const std::string original = DocText( pJob );
+			const FilmPreset* preset = FilmIntrospection::PresetAt( 0 );
+			Check( preset != nullptr, "T2n (premise) a film preset exists" );
+			struct Step { std::string label; std::function<bool()> run; };
+			const std::vector<Step> steps = {
+				{ "Set Film Width",              [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "width" ), String( "32" ) ); } },
+				{ "Set Film Height",             [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "height" ), String( "20" ) ); } },
+				{ "Set Film Pixel Aspect Ratio", [&]{ return ctrl.SetPropertyForCategory( Category::Film, String( "pixelAR" ), String( "1.25" ) ); } },
+				{ std::string( "Film Preset " ) + ( preset ? preset->label : "" ),
+				                                 [&]{ return preset && ctrl.SetSelection( Category::Film, String( preset->label ) ); } },
+			};
+			for( const Step& st : steps ) {
+				const std::string before = DocText( pJob );
+				const unsigned int hBefore = LiveFilmHeight( pJob );
+				const unsigned int depth = ctrl.Editor().History().UndoDepth();
+				Check( st.run(), "T2n (premise) " + st.label + " applies" );
+				const std::string after = DocText( pJob );
+				const unsigned int hAfter = LiveFilmHeight( pJob );
+				Check( after != before, "T2n (premise) " + st.label + " changed the document" );
+				Check( ctrl.Editor().History().UndoDepth() == depth + 1, "T2n MONEY: " + st.label + " is ONE history step" );
+				Check( std::string( ctrl.UndoLabel().c_str() ).find( st.label ) != std::string::npos,
+				       "T2n " + st.label + " is labelled (" + std::string( ctrl.UndoLabel().c_str() ) + ")" );
+				Check( ctrl.Undo() && DocText( pJob ) == before && LiveFilmHeight( pJob ) == hBefore,
+				       "T2n MONEY: " + st.label + " undoes byte for byte, the live film with it" );
+				Check( ctrl.Redo() && DocText( pJob ) == after && LiveFilmHeight( pJob ) == hAfter,
+				       "T2n MONEY: " + st.label + " redoes byte for byte, the live film with it" );
+			}
+			const unsigned int depth = ctrl.Editor().History().UndoDepth();
+			Check( preset && ctrl.SetSelection( Category::Film, String( preset->label ) ) &&
+			       ctrl.Editor().History().UndoDepth() == depth, "T2n the same preset again changes nothing and records nothing" );
+			std::string why;
+			Check( UndoRedoAllExact( ctrl, pJob, original, why ), "T2n the whole sequence undoes and redoes exactly: " + why );
+		}
 		pJob->release();
 		std::remove( tmp.c_str() );
 	}
@@ -2275,6 +2447,8 @@ static int RunTests()
 	TestRedoFromTheChunkAfter();
 	TestLightEditIrregularSpacing();
 	TestEnvironmentStepsUndo();
+	TestEnvironmentStepKeepsOtherEdits();
+	TestFilmStepsUndo();
 	TestRemoveReferencedRefusal();
 	TestPainterEnumerationAndEdit();
 	TestDerivedNameCollisionDedup();

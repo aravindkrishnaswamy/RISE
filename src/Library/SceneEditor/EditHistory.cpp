@@ -11,6 +11,7 @@
 
 #include "pch.h"
 #include "EditHistory.h"
+#include <algorithm>
 #include <cstring>
 
 using namespace RISE;
@@ -61,6 +62,7 @@ unsigned long long EditHistory::HeavyPayloadBytes_( const SceneEdit& e )
 	case SceneEdit::AgentEditBatch:     // 2026-10-16: the operation list (both directions in one field)
 		return static_cast<unsigned long long>( e.propertyValue.size() );
 	case SceneEdit::SetAgentCstParam:   // 2026-10-17: the owner chunk's exact text, before and after
+	case SceneEdit::PanelChunkSwap:     // doc 94 Q3 leftovers: one singleton chunk's text, before and after
 		return static_cast<unsigned long long>( e.agentOwnerPreText.size() )
 		     + static_cast<unsigned long long>( e.agentOwnerPostText.size() );
 	default:
@@ -119,12 +121,16 @@ void EditHistory::ClearRedo()
 	mRedoStack.clear();
 }
 
-void EditHistory::DiscardUndoSince( const unsigned long long seq )
+std::vector<SceneEdit> EditHistory::TakeUndoSince( const unsigned long long seq )
 {
+	std::vector<SceneEdit> out;
 	while( !mUndoStack.empty() && mUndoStack.back().historySeq >= seq ) {
 		mCurrentBytes -= HeavyPayloadBytes_( mUndoStack.back() );
+		out.push_back( mUndoStack.back() );
 		mUndoStack.pop_back();
 	}
+	std::reverse( out.begin(), out.end() );
+	return out;
 }
 
 void EditHistory::Clear()
@@ -189,6 +195,7 @@ namespace
 		case SceneEdit::AgentReplaceGeometry:   return "Agent Replace Geometry";   // R2: one label for the whole composite
 		case SceneEdit::AgentDuplicateNode:     return "Duplicate Node";           // doc-88 S20: one label for the whole positioned fork
 		case SceneEdit::AgentEditBatch:         return "Agent Batch Edit";         // 2026-10-16: one label for a whole insert/patch batch
+		case SceneEdit::PanelChunkSwap:         return "Edit Settings";            // doc 94 Q3 leftovers: labelled by the panel
 		case SceneEdit::CompositeBegin:         return "Edit";
 		case SceneEdit::CompositeEnd:           return "Edit";
 		}
