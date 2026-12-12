@@ -263,7 +263,7 @@ def run(srv, step, root):
               "app_state's scene carries the head and the unsaved flag")
         lg, _, _ = srv.tool("read_log", {"limit": 5})
         check(lg and isinstance(lg.get("lines"), list) and isinstance(lg.get("next"), (int, float)), "read_log returns lines and a cursor")
-        check("undo" not in names and "redo" not in names, "undo / redo are not offered headless")
+        check("undo" not in names and "redo" not in names and "timeline" not in names, "undo / redo / timeline are not offered headless")
 
     # ---------------------------------------------------------------- staged build with a hostile answer
     with step("file_build_plan"):

@@ -31011,7 +31011,12 @@ namespace RISE
 						"AgentSession::ForTest_ThrowBeforeRasterize: test-only forced throw immediately before Rasterize()" );
 				}
 
-				rendered = mJob->Rasterize();
+				// Doc 94 Q4: a window's render shows the moment its playhead shows, as the window's own
+				// production render does (SceneEditController::RequestProductionRender).  Rasterize()
+				// alone poses a scene with simulated geometry or time-varying media -- and every
+				// keyframe with it, through the prepared path -- at the animation's START.  Headless
+				// (no controller, no playhead) keeps the start.
+				rendered = mController ? mJob->RasterizeAtSceneTime( mController->LastSceneTime() ) : mJob->Rasterize();
 				if( mController ) {
 					// Read the cancel state BEFORE clearing the progress
 					// hook -- IsCancelRequested() is a query, not a

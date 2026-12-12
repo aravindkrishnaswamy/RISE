@@ -137,7 +137,7 @@ namespace RISE
 
 		bool IsAgentAppStateVerb( const std::string& m )
 		{
-			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo";
+			return m == "app_state" || m == "read_log" || m == "undo" || m == "redo" || m == "timeline";
 		}
 
 		namespace
@@ -616,9 +616,138 @@ namespace RISE
 			}
 		}
 
+		namespace
+		{
+			//! Doc 94 Q4: timeline{action, time?, fps?, loop?}.  Arguments are checked before anything else
+			//! (-32602): `time` belongs to seek only, `fps` and `loop` to play only.
+			bool Timeline( const JsonValue* actionArg, const JsonValue* timeArg, const JsonValue* fpsArg, const JsonValue* loopArg,
+				AgentSession& s, JsonValue& result, int& errorCode, std::string& errorMessage )
+			{
+				const auto invalid = [&]( const std::string& why ) {
+					errorCode = -32602;
+					errorMessage = "Invalid params: " + why;
+					return false;
+				};
+				const std::string action = actionArg && actionArg->isString() ? actionArg->asString() : std::string();
+				SEC::HarnessTransport transport = SEC::HarnessTransport::Play;
+				if( action == "play" ) transport = SEC::HarnessTransport::Play;
+				else if( action == "pause" ) transport = SEC::HarnessTransport::Pause;
+				else if( action == "stop" ) transport = SEC::HarnessTransport::Stop;
+				else if( action == "seek" ) transport = SEC::HarnessTransport::Seek;
+				else return invalid( "'action' must be one of \"play\", \"pause\", \"stop\", \"seek\"" );
+				const bool hasTime = timeArg && !timeArg->isNull();
+				const bool hasFps = fpsArg && !fpsArg->isNull();
+				const bool hasLoop = loopArg && !loopArg->isNull();
+				double time = 0, fps = 0;
+				bool loop = false;
+				if( transport == SEC::HarnessTransport::Seek ) {
+					if( !hasTime ) return invalid( "'time' (number, seconds) is required for seek" );
+					if( !timeArg->isNumber() || !std::isfinite( timeArg->asNumber() ) ) return invalid( "'time' must be a finite number" );
+					time = timeArg->asNumber();
+				}
+				else if( hasTime ) return invalid( "'time' belongs to seek (play starts from the playhead: seek first)" );
+				if( transport == SEC::HarnessTransport::Play ) {
+					if( hasFps ) {
+						const double d = fpsArg->isNumber() ? fpsArg->asNumber() : -1;
+						if( !( d > 0 ) || d > 1000 ) return invalid( "'fps' must be a number above 0 and at most 1000" );
+						fps = d;
+					}
+					if( hasLoop ) {
+						if( !loopArg->isBool() ) return invalid( "'loop' must be a boolean" );
+						loop = loopArg->asBool();
+					}
+				}
+				else if( hasFps || hasLoop ) return invalid( "'fps' and 'loop' belong to play" );
+
+				result = JsonValue::MakeObject();
+				SEC* controller = s.SimulationController();
+				const auto unsupported = [&]( const std::string& message ) {
+					result.set( "ok", Bool( false ) );
+					result.set( "retriable", Bool( false ) );
+					result.set( "reason", Str( "unsupported" ) );
+					result.set( "message", Str( message ) );
+					return true;
+				};
+				if( !controller ) return unsupported( "timeline needs a RISE window (GUI Full control): headless has no playhead" );
+				if( !s.OutputPathContainmentArmed() || !s.IsHarnessLabelled() )
+					return unsupported( "timeline is a harness verb (GUI Full control); the window's transport is the user's" );
+				if( s.Authority() != AgentAuthority::Owner ) return unsupported( "timeline needs Full control" );
+
+				const std::string who = s.SessionLabel();
+				SEC::HarnessPlaybackResult r = controller->HarnessTimeline( who, transport, time, fps, loop );
+				// The user's playback, or their live run: a harness never takes it over.  Retrying changes nothing
+				// until they stop; asking them does.
+				if( !r.ok && ( r.reason == "user_playing" || r.reason == "user_live_run" ) ) {
+					r.retriable = false;
+					r.message += "; ask them";
+				}
+				result.set( "ok", Bool( r.ok ) );
+				result.set( "action", Str( action ) );
+				if( !r.ok ) {
+					result.set( "reason", Str( r.reason.empty() ? std::string( "refused" ) : r.reason ) );
+					result.set( "retriable", Bool( r.retriable ) );
+					result.set( "message", Str( Clean( r.message, 1000 ) ) );
+				}
+				else {
+					result.set( "changed", Bool( r.changed ) );
+					if( !r.message.empty() ) result.set( "note", Str( Clean( r.message, 300 ) ) );
+				}
+
+				// The timeline after the call: what app_state's `timeline` says, and the caller's own part.
+				SEC::HarnessTimelineStatus st;
+				controller->ReadHarnessTimeline( who, st, kSceneWaitMs );
+				if( st.rangeRead ) {
+					result.set( "start", Num( st.start ) );
+					result.set( "end", Num( st.end ) );
+					result.set( "frames", Num( st.frames ) );
+					result.set( "animated", Bool( st.animated ) );
+				}
+				else result.set( "unavailable", Str( Clean( st.unavailable, 200 ) ) );
+				result.set( "time", Num( st.time ) );
+				result.set( "playing", Bool( st.playing ) );
+				if( st.playing ) {
+					result.set( "fps", Num( st.fps ) );
+					result.set( "loop", Bool( st.loop ) );
+				}
+				std::string owner = "none";
+				if( !st.harnessOwner.empty() ) {
+					owner = st.harnessOwner == who ? "you" : "harness";
+					if( owner == "harness" ) result.set( "ownerName", Str( Clean( DisplayName( st.harnessOwner ), 64 ) ) );
+				}
+				else if( st.userOwns ) owner = "user";
+				result.set( "owner", Str( owner ) );
+				if( !st.yourLiveRun.empty() ) result.set( "liveRun", Str( Clean( st.yourLiveRun, 128 ) ) );
+				// Where `stop`, or the end of this session, puts the playhead (the user's own time).
+				if( st.restores ) result.set( "restoreTime", Num( st.restoreTime ) );
+
+				if( r.ok && r.changed ) {
+					// The Harness activity list: one entry per action, a run of seeks (or plays) one entry.
+					char text[96];
+					if( transport == SEC::HarnessTransport::Seek ) std::snprintf( text, sizeof( text ), "seek to %.4g s", r.time );
+					else if( transport == SEC::HarnessTransport::Pause ) std::snprintf( text, sizeof( text ), "pause at %.4g s", r.time );
+					else if( transport == SEC::HarnessTransport::Stop ) std::snprintf( text, sizeof( text ), "stop, playhead at %.4g s", r.time );
+					else if( fps > 0 ) std::snprintf( text, sizeof( text ), "play at %.4g fps%s", fps, loop ? ", looping" : "" );
+					else std::snprintf( text, sizeof( text ), "play%s", loop ? ", looping" : "" );
+					SEC::AgentActivityEntry entry;
+					entry.label   = who;
+					entry.verb    = "timeline";
+					entry.subject = action;	// what groups a run of them
+					entry.summary = SEC::SanitizeAgentLabelText( text, 96 );
+					entry.timeMs  = NowMs();	// headRevision stays 0: no commit
+					controller->RecordAgentActivity( entry, /*playback=*/true );
+				}
+				return true;
+			}
+		}
+
 		bool HandleAgentAppStateVerb( const std::string& m, const JsonValue& params, AgentSession& s,
 			JsonValue& result, int& errorCode, std::string& errorMessage )
 		{
+			if( m == "timeline" ) {
+				// One block per verb (the P6 source audit), as read_log's.
+				return Timeline( params.find( "action" ), params.find( "time" ), params.find( "fps" ), params.find( "loop" ),
+					s, result, errorCode, errorMessage );
+			}
 			if( m == "app_state" ) return AppState( s, result );
 			if( m == "read_log" ) {
 				// One block per verb, so the P6 source audit (AgentMcpAdapterTest) sees what each one reads.

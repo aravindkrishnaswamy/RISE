@@ -1,8 +1,9 @@
 //////////////////////////////////////////////////////////////////////
 //
-//  AgentAppState.h - doc 94 Q1 and Q3: a harness sees what the user at
-//    the window sees, and steps the shared history as their Cmd-Z does.
-//    AgentRpc dispatches the four verbs here.
+//  AgentAppState.h - doc 94 Q1, Q3 and Q4: a harness sees what the user at
+//    the window sees, steps the shared history as their Cmd-Z does, and
+//    drives the timeline as their transport does.  AgentRpc dispatches the
+//    five verbs here.
 //
 //      app_state {}                read-safe.  The scene (path, unsaved changes,
 //                                  head), the selection, the Edit menu's undo and
@@ -17,9 +18,19 @@
 //                                  (owner ruling 3): any step, the user's or a
 //                                  harness's, keeps its label; each accepted call
 //                                  is an entry in the Harness activity list.
+//      timeline {action, time?, fps?, loop?}
+//                                  Owner, Commit, a window only.  play, pause,
+//                                  seek, stop for any animation; the answer is
+//                                  the timeline after it.  Playback it starts is
+//                                  the session's until the user touches the
+//                                  transport; the user's is never touched.  No
+//                                  undo step.  `stop` and the session's end put
+//                                  the playhead back where the user had it
+//                                  (SceneEditController::HarnessTimeline).
 //
 //    Where each field comes from, and what is refused when, is in
-//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built").
+//    docs/agentic-redesign/94-driving-the-app.md ("Q1 as built", "Q3 as built",
+//    "Q4 as built").
 //
 //  Author: Aravind Krishnaswamy
 //  Tabs: 4
@@ -93,7 +104,7 @@ namespace RISE
 			std::uint64_t      mClearedThrough = 0;
 		};
 
-		//! app_state, read_log, undo, redo.
+		//! app_state, read_log, undo, redo, timeline.
 		bool IsAgentAppStateVerb( const std::string& method );
 
 		//! Run one of them for `session`.  False with a JSON-RPC `errorCode` / `errorMessage` for a malformed

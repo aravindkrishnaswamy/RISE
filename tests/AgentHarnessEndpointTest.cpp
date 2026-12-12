@@ -3646,6 +3646,408 @@ static void TestQ1Q3( const std::string& scenePath )
 	}
 }
 
+//! Doc 94 Q4: a sphere that leaves the frame between 0 and 10 s, a light, and an interactive cloth whose
+//! simulated mesh makes the scene render through the prepared path (the one that posed everything at the
+//! animation's start).
+static std::string Q4SceneText( bool withCloth )
+{
+	std::string t = SceneText( "q4_marker" ) +
+		"\nomni_light\n{\n\tname q4_light\n\tpower 400\n\tcolor 1 1 1\n\tposition 0 0 3\n}\n"
+		"\nanimation_options\n{\n\ttime_start 0\n\ttime_end 10\n\tnum_frames 101\n}\n"
+		"\ntimeline\n{\n\telement_type object\n\telement obj_sph\n\tparam position\n\n\ttime 0\n\tvalue 0 0 0\n\n\ttime 10\n\tvalue 3 0 0\n}\n";
+	if( withCloth )
+		t += "\ncloth_simulation\n{\n\tname flag\n\tmode interactive\n\tvertices_u 9\n\tvertices_v 9\n\tframes 1801\n"
+			"\torigin -0.5 1 0.5\n\tpace_ms 0\n\tpin u0v0\n\tpin u1v0\n}\n"
+			"\nsimulated_mesh_geometry\n{\n\tname flag_mesh\n\tsource flag.surface\n\tdouble_sided TRUE\n}\n"
+			"\nstandard_object\n{\n\tname flag_obj\n\tgeometry flag_mesh\n\tmaterial mat_diffuse\n}\n";
+	return t;
+}
+
+static void TestQ4( const std::string& scenePath, const std::string& jobScenePath )
+{
+	std::printf( "=== 15. Doc 94 Q4: timeline transport ===\n" );
+	using Clock = std::chrono::steady_clock;
+	const auto waitFor = [&]( const std::function<bool()>& done, int ms ) {
+		const Clock::time_point t0 = Clock::now();
+		while( !done() ) {
+			if( std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count() > ms ) return false;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+		}
+		return true;
+	};
+	{ std::string e; RISE::Simulation::RegisterBuiltinSolvers( e ); }
+	LiveScene S;
+	Check( S.Open( scenePath ), "Q4 the scene opens" );
+	if( !S.job ) return;
+	SceneEditController& C = *S.controller;
+	AgentHarnessEndpoint ep;
+	AgentHarnessEndpoint::StartOptions opt;
+	opt.recordDir = MakeDir( "q4_record" );
+	opt.appVersion = "test";
+	std::string err;
+	ep.AttachScene( S.Snapshot() );
+	Check( ep.Start( HarnessAccess::Full, opt, err ), "Q4 Start(Full): " + err );
+	int id = 700;
+	const auto connect = [&]() {
+		if( !ep.IsRunning() ) ep.Start( HarnessAccess::Full, opt, err );
+		ep.SetAccess( HarnessAccess::Full );
+		return Post( ep.Port(), ep.Token(), "", kInitClaude ).sessionId;
+	};
+	const auto call = [&]( const std::string& sid, const std::string& verb, const std::string& args ) {
+		const HttpResp h = Post( ep.Port(), ep.Token(), sid, Call( ++id, verb, args ) );
+		JsonValue env, inner; std::string e;
+		JsonParse( h.body, env, e );
+		if( env.has( "error" ) ) { inner = JsonValue::MakeObject(); inner.set( "rpcError", env.get( "error" ) ); return inner; }
+		JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+		if( env.get( "result" ).get( "isError" ).asBool( false ) ) { JsonValue w = JsonValue::MakeObject(); w.set( "rpcError", inner ); return w; }
+		return inner;
+	};
+	const auto tl = [&]( const std::string& sid, const std::string& args ) { return call( sid, "timeline", args ); };
+	const auto msg = []( const JsonValue& v ) { return JsonSerialize( v ).substr( 0, 400 ); };
+	const auto ok = []( const JsonValue& v ) { return v.get( "ok" ).asBool( false ); };
+	const auto now = [&]() { return static_cast<double>( C.Editor().LastSceneTime() ); };
+	const auto playing = [&]() { Implementation::PlaybackStatus st; C.GetPlaybackStatus( st ); return st.playing; };
+	const auto depth = [&]() { return C.Editor().History().UndoDepth(); };
+	const auto redos = [&]() { return C.Editor().History().RedoDepth(); };
+	const auto near = []( double a, double b ) { return std::fabs( a - b ) < 1e-9; };
+	//! The window's poll (the test thread is the window): what its transport would show.
+	const auto poll = [&]( double shown ) {
+		SceneEditController::PlayheadPoll p;
+		for( int i = 0; i < 20 && !p.moved && !p.harnessPlays; ++i ) { p = C.PollPlayhead( shown ); std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) ); }
+		return p;
+	};
+	const auto timelineRows = [&]() {
+		std::vector<SceneEditController::AgentActivityEntry> rows;
+		for( const auto& e : C.ListAgentActivity( 0 ) ) if( e.verb == "timeline" ) rows.push_back( e );
+		return rows;
+	};
+
+	std::string sid = connect();
+
+	// --- the user's stacks: one undo step of the harness's, and a redo pending.  Nothing below may touch them.
+	Check( C.PlaybackSeek( 2.0 ) && near( now(), 2.0 ), "Q4 (premise) the user has the playhead at 2 s" );
+	Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "q4_redo" ) ) );
+	Post( ep.Port(), ep.Token(), sid, Call( ++id, "insert_chunk", InsertArgs( "q4_undo" ) ) );
+	Check( UndoOnce( S.controller ), "Q4 (premise) a redo is pending" );
+	const std::string undo0 = UndoLabelOf( S.controller ), redo0 = RedoLabelOf( S.controller );
+	const unsigned int depth0 = depth(), redos0 = redos();
+	const auto stacksUntouched = [&]( const std::string& what ) {
+		Check( depth() == depth0 && redos() == redos0 && UndoLabelOf( S.controller ) == undo0 && RedoLabelOf( S.controller ) == redo0,
+		       "Q4 MONEY: " + what + " leaves the undo and redo stacks alone (" + std::to_string( depth() ) + "/" + std::to_string( redos() ) + ")" );
+	};
+
+	// --- seek with nothing playing: the user's playhead moves, and the status comes back in the same answer.
+	{
+		const JsonValue s = tl( sid, "{\"action\":\"seek\",\"time\":6}" );
+		Check( ok( s ) && s.get( "changed" ).asBool() && s.get( "action" ).asString() == "seek" && near( s.get( "time" ).asNumber(), 6 ) &&
+		       !s.get( "playing" ).asBool( true ) && s.get( "owner" ).asString() == "none" && near( s.get( "restoreTime" ).asNumber( -1 ), 2 ) &&
+		       s.get( "start" ).asNumber( -1 ) == 0 && s.get( "end" ).asNumber() == 10 && s.get( "frames" ).asNumber() == 101 &&
+		       s.get( "animated" ).asBool() && near( now(), 6 ), "Q4 seek moves the playhead and answers the timeline: " + msg( s ) );
+		const SceneEditController::PlayheadPoll p = poll( 2.0 );
+		Check( p.moved && near( p.time, 6 ), "Q4 the window's transport shows it" );
+		const std::size_t rows0 = timelineRows().size();
+		JsonValue last;
+		for( int i = 0; i < 12; ++i ) last = tl( sid, "{\"action\":\"seek\",\"time\":" + std::to_string( 3 + 0.25 * i ) + "}" );
+		const auto rows = timelineRows();
+		Check( ok( last ) && rows.size() == rows0 && rows.back().count == 13 && rows.back().summary == "seek to 5.75 s (13 calls)" &&
+		       rows.back().label.compare( 0, 20, "harness:claude-code#" ) == 0 && rows.back().undoLabel.empty(),
+		       "Q4 MONEY: a run of seeks is ONE activity row: " + ( rows.empty() ? std::string() : rows.back().summary ) );
+		const JsonValue far = tl( sid, "{\"action\":\"seek\",\"time\":1e9}" );
+		Check( ok( far ) && near( far.get( "time" ).asNumber(), 10 ) && near( far.get( "restoreTime" ).asNumber( -1 ), 2 ),
+		       "Q4 clamped to the timeline; the restore time is still the user's: " + msg( far ) );
+		stacksUntouched( "seeks" );
+	}
+
+	// --- play / pause / play / stop.
+	{
+		JsonValue p = tl( sid, "{\"action\":\"seek\",\"time\":1}" );
+		p = tl( sid, "{\"action\":\"play\",\"fps\":20}" );
+		Check( ok( p ) && p.get( "playing" ).asBool() && p.get( "owner" ).asString() == "you" && p.get( "fps" ).asNumber() == 20 &&
+		       !p.get( "loop" ).asBool( true ) && playing(), "Q4 play: the clock runs, it is yours: " + msg( p ) );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( a.get( "timeline" ).get( "owner" ).asString() == "you" && a.get( "timeline" ).get( "playing" ).asBool(),
+		       "Q4 app_state says whose playback it is: " + msg( a.get( "timeline" ) ) );
+		const SceneEditController::PlayheadPoll w = poll( 1.0 );
+		Check( w.harnessPlays && C.HarnessPlaysTimeline() && !C.HarnessDrivesPlayback(),
+		       "Q4 the window's transport adopts it (as it does a harness's live run), without taking it over" );
+		Check( waitFor( [&]() { return now() > 1.5; }, 10000 ), "Q4 the playhead moves" );
+		const JsonValue pause = tl( sid, "{\"action\":\"pause\"}" );
+		const double at = now();
+		Check( ok( pause ) && pause.get( "changed" ).asBool() && !pause.get( "playing" ).asBool( true ) && !playing() &&
+		       pause.get( "owner" ).asString() == "none" && near( pause.get( "time" ).asNumber(), at ),
+		       "Q4 pause stops it where it is: " + msg( pause ) );
+		std::this_thread::sleep_for( std::chrono::milliseconds( 100 ) );
+		Check( near( now(), at ), "Q4 and it stays there" );
+		const JsonValue again = tl( sid, "{\"action\":\"pause\"}" );
+		Check( ok( again ) && !again.get( "changed" ).asBool( true ) && again.has( "note" ), "Q4 pausing nothing is a no-op: " + msg( again ) );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9.5}" ) ), "Q4 (premise) near the end" );
+		const JsonValue looped = tl( sid, "{\"action\":\"play\",\"fps\":50,\"loop\":true}" );
+		Check( ok( looped ) && looped.get( "loop" ).asBool() && playing(), "Q4 play, looping: " + msg( looped ) );
+		Check( waitFor( [&]() { return now() < at; }, 20000 ), "Q4 it wraps at the end" );
+		const JsonValue stop = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop ) && stop.get( "changed" ).asBool() && !playing() && near( now(), 2.0 ) && !stop.has( "restoreTime" ) &&
+		       near( stop.get( "time" ).asNumber(), 2.0 ), "Q4 MONEY: stop puts the playhead back where the user had it: " + msg( stop ) );
+		Check( poll( 7.0 ).moved && near( now(), 2.0 ), "Q4 and the window shows it" );
+		const JsonValue stop2 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop2 ) && !stop2.get( "changed" ).asBool( true ) && near( now(), 2.0 ), "Q4 a second stop changes nothing" );
+		stacksUntouched( "play, pause, play and stop" );
+		std::string verbs;
+		for( const auto& r : timelineRows() ) verbs += r.summary + ";";
+		Check( verbs.find( "pause at " ) != std::string::npos && verbs.find( ";play at 50 fps, looping (2 calls);stop, playhead at 2 s;" ) != std::string::npos,
+		       "Q4 the activity list names each action: " + verbs );
+	}
+
+	// --- refusals.  `refused` asserts nothing changed (time, playing, stacks).
+	const auto refused = [&]( const std::string& sidUsed, const std::string& args, const char* reason, bool retriable, const std::string& what ) {
+		const bool wasPlaying = playing();
+		const double t0 = now();
+		const JsonValue v = tl( sidUsed, args );
+		Check( !ok( v ) && v.get( "reason" ).asString() == reason && v.get( "retriable" ).asBool( !retriable ) == retriable &&
+		       !v.get( "message" ).asString().empty() && v.has( "owner" ) && ( wasPlaying || near( now(), t0 ) ),
+		       "Q4 " + what + ": refused (" + reason + "): " + msg( v ) );
+		return v;
+	};
+	{
+		Check( C.PlaybackPlay( 30, /*loop=*/true ), "Q4 (premise) the user plays the timeline" );
+		for( const char* args : { "{\"action\":\"seek\",\"time\":4}", "{\"action\":\"pause\"}", "{\"action\":\"stop\"}", "{\"action\":\"play\"}" } ) {
+			const JsonValue v = refused( sid, args, "user_playing", false, std::string( "MONEY: the user's playback: " ) + args );
+			Check( v.get( "message" ).asString().find( "ask them" ) != std::string::npos && v.get( "owner" ).asString() == "user" && playing(),
+			       std::string( "Q4 ... it says to ask them, and the user's playback goes on: " ) + args );
+		}
+		C.PlaybackPause();
+		Check( C.OnTimeScrubBegin(), "Q4 (premise) the user grabs the playhead" );
+		refused( sid, "{\"action\":\"seek\",\"time\":4}", "user_scrubbing", true, "a seek while the user drags the playhead" );
+		refused( sid, "{\"action\":\"play\"}", "user_scrubbing", true, "a play while the user drags the playhead" );
+		C.OnTimeScrubEnd();
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		Check( waitFor( [&]() { return rendering.load(); }, 10000 ), "Q4 (premise) a render owns the scene" );
+		const JsonValue v = refused( sid, "{\"action\":\"play\"}", "render_owns_scene", true, "play while a render owns the scene" );
+		Check( v.has( "unavailable" ) && !v.has( "start" ), "Q4 ... and the range is said to be unread, not invented: " + msg( v ) );
+		refused( sid, "{\"action\":\"seek\",\"time\":4}", "render_owns_scene", true, "seek while a render owns the scene" );
+		release.store( true );
+		render.join();
+		// Another harness session's playback.
+		const std::string other = connect();
+		Check( ok( tl( other, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) another session plays" );
+		const JsonValue o = refused( sid, "{\"action\":\"seek\",\"time\":4}", "another_harness", true, "a seek while another harness session plays" );
+		Check( o.get( "owner" ).asString() == "harness" && o.get( "ownerName" ).asString() == "claude-code",
+		       "Q4 ... and owner says another harness's, by name: " + msg( o ) );
+		refused( sid, "{\"action\":\"pause\"}", "another_harness", true, "a pause of another session's playback" );
+		Check( ok( tl( other, "{\"action\":\"stop\"}" ) ) && !playing(), "Q4 (cleanup) it stops its own" );
+	}
+	// Arguments: -32602, nothing done.
+	{
+		const double t0 = now();
+		for( const char* args : { "{}", "{\"action\":\"rewind\"}", "{\"action\":\"seek\"}", "{\"action\":\"seek\",\"time\":\"4\"}",
+		                          "{\"action\":\"play\",\"time\":4}", "{\"action\":\"pause\",\"fps\":5}", "{\"action\":\"stop\",\"loop\":true}",
+		                          "{\"action\":\"play\",\"fps\":0}", "{\"action\":\"play\",\"fps\":2000}", "{\"action\":\"play\",\"loop\":1}",
+		                          "{\"action\":\"seek\",\"time\":4,\"speed\":2}" } ) {
+			const JsonValue v = tl( sid, args );
+			Check( v.get( "rpcError" ).get( "code" ).asNumber() == -32602 && near( now(), t0 ) && !playing(),
+			       std::string( "Q4 invalid arguments are -32602: " ) + args + " -> " + msg( v ) );
+		}
+	}
+
+	// --- the user takes over: their pause, their play, their scrub.  Nothing of the harness's is restored after.
+	{
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ), "Q4 (premise) the harness plays" );
+		Check( C.PlaybackPause(), "Q4 the user presses the transport's button (pause: the window's stopPreviewPlay)" );
+		const JsonValue a = call( sid, "app_state", "{}" );
+		Check( !playing() && a.get( "timeline" ).get( "owner" ).asString() == "none" && !C.HarnessPlaysTimeline(),
+		       "Q4 the playback is the user's (stopped): " + msg( a.get( "timeline" ) ) );
+		Check( C.PlaybackPlay( 30, true ), "Q4 the user plays again" );
+		refused( sid, "{\"action\":\"pause\"}", "user_playing", false, "MONEY: after the takeover the harness may not pause it" );
+		C.PlaybackPause();
+		const double userAt = now();
+		const JsonValue st = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st ) && !st.get( "changed" ).asBool( true ) && near( now(), userAt ) && !st.has( "restoreTime" ),
+		       "Q4 MONEY: after the takeover stop restores nothing: the playhead is where the user left it: " + msg( st ) );
+		// A seek, then the user's scrub: the lease is gone.
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) the harness seeks" );
+		Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 7.0 ) && C.OnTimeScrubEnd(), "Q4 the user drags to 7" );
+		const JsonValue st2 = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( st2 ) && near( now(), 7.0 ) && !st2.has( "restoreTime" ), "Q4 after the user's scrub, stop leaves their playhead: " + msg( st2 ) );
+	}
+
+	// --- session end restores: revoke (Off), Full -> Review, DELETE, and a render in the way.
+	{
+		Check( C.PlaybackSeek( 2.0 ) && near( now(), 2.0 ), "Q4 (premise) the user puts the playhead at 2 s" );
+		const unsigned int d0 = depth(), r0 = redos();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":6}" ) ) && near( now(), 6 ), "Q4 (premise) the harness seeks to 6" );
+		ep.Stop();
+		Check( near( now(), 2.0 ), "Q4 MONEY: revoke (Off) puts the playhead back where the user had it: " + std::to_string( now() ) );
+		Check( poll( 6.0 ).moved && depth() == d0 && redos() == r0, "Q4 the window shows it; no undo step, the redo kept" );
+
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"play\",\"fps\":10,\"loop\":true}" ) ) && playing(), "Q4 (premise) a harness plays" );
+		ep.SetAccess( HarnessAccess::Review );
+		Check( !playing() && near( now(), 2.0 ) && !C.HarnessPlaysTimeline(),
+		       "Q4 MONEY: Full -> Review stops its playback and restores the playhead: " + std::to_string( now() ) );
+
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":8}" ) ), "Q4 (premise) a harness seeks to 8" );
+		const std::string del = RawRequest( ep.Port(), "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + ep.Token() +
+			"\r\nMcp-Session-Id: " + sid + "\r\nContent-Length: 0\r\n\r\n" );
+		Check( del.compare( 0, 12, "HTTP/1.1 200" ) == 0 || del.compare( 0, 12, "HTTP/1.1 204" ) == 0, "Q4 (premise) the client ends its session: " + del.substr( 0, 40 ) );
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: the session's end (DELETE) restores the playhead: " + std::to_string( now() ) );
+
+		// A render owns the scene when the session ends: restored when it is over.
+		sid = connect();
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":5}" ) ), "Q4 (premise) a harness seeks to 5" );
+		std::atomic<bool> rendering( false ), release( false );
+		std::thread render( [&]() {
+			C.RunPreviewRenderParked( [&]() {
+				rendering.store( true );
+				for( int i = 0; i < 10000 && !release.load(); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 2 ) );
+			} );
+		} );
+		Check( waitFor( [&]() { return rendering.load(); }, 10000 ), "Q4 (premise) a render owns the scene" );
+		const Clock::time_point t0 = Clock::now();
+		ep.Stop();
+		const double stopMs = std::chrono::duration<double, std::milli>( Clock::now() - t0 ).count();
+		Check( stopMs < 3000 && near( now(), 5.0 ), "Q4 a revoke behind a render does not wait for it (" + std::to_string( stopMs ) + " ms)" );
+		release.store( true );
+		render.join();
+		Check( waitFor( [&]() { return near( now(), 2.0 ); }, 5000 ), "Q4 MONEY: ... and the playhead is restored when the render ends: " + std::to_string( now() ) );
+	}
+
+	// --- the P5 timeline-undo case with a harness in it: the user at 8, the end set to 5, Cmd-Z, Redo kept.
+	{
+		sid = connect();
+		Check( C.OnTimeScrubBegin() && C.OnTimeScrub( 8.0 ) && C.OnTimeScrubEnd(), "Q4 (premise) the user drags to 8" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":3}" ) ), "Q4 (premise) a harness seeks to 3" );
+		const unsigned int d0 = depth();
+		const SceneEditController::AgentCommitResult r =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "5" ), nullptr );
+		Check( r.applied && depth() == d0 + 1, "Q4 (premise) the user shortens the timeline to 5" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":4}" ) ), "Q4 the harness seeks again, inside it" );
+		ep.Stop();
+		double a0 = 0, a1 = 0; unsigned int an = 0;
+		const auto readRange = [&]() { for( int i = 0; i < 2000 && !C.GetAnimationOptions( a0, a1, an ); ++i ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) ); };
+		Check( near( now(), 5.0 ) && depth() == d0 + 1, "Q4 MONEY: the user's 8, clamped to the shortened timeline, and no undo step: " + std::to_string( now() ) );
+		Check( UndoOnce( S.controller ), "Q4 Cmd-Z" );
+		readRange();
+		Check( a1 == 10.0 && redos() == 1, "Q4 MONEY: it undoes the user's edit, and the redo is there" );
+		for( int i = 0; i < 5; ++i ) C.PollPlayhead( now() );
+		Check( redos() == 1 && C.Redo(), "Q4 MONEY: the window's polls keep it; Redo works" );
+		readRange();
+		Check( a1 == 5.0, "Q4 ... the timeline ends at 5 again" );
+		UndoOnce( S.controller );
+		readRange();
+		// Something other than the harness moved the playhead after its seek: it stays.
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ), "Q4 (premise) the user at 2" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":9}" ) ), "Q4 (premise) a harness seeks to 9" );
+		const SceneEditController::AgentCommitResult r2 =
+			C.ApplyAgentParamEdit( String( "" ), String( "animation_options" ), String( "time_end" ), String( "8" ), nullptr );
+		Check( r2.applied && poll( 9.0 ).moved && near( now(), 8.0 ), "Q4 (premise) the user's edit shortens the timeline; the window's poll clamps the playhead to 8" );
+		ep.Stop();
+		Check( near( now(), 8.0 ), "Q4 the playhead something else moved after the harness's seek is not restored: " + std::to_string( now() ) );
+		UndoOnce( S.controller );
+		readRange();
+		Check( a1 == 10.0, "Q4 (cleanup) the timeline is 0 .. 10 again" );
+	}
+
+	// --- renders follow the playhead (the prepared path: the scene has a simulated mesh).
+	{
+		sid = connect();
+		const auto mean = [&]( const JsonValue& r ) { return r.get( "meanR" ).asNumber( -1 ) + r.get( "meanG" ).asNumber( -1 ) + r.get( "meanB" ).asNumber( -1 ); };
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":0}" ) ), "Q4 (premise) seek to 0" );
+		const JsonValue r0 = call( sid, "render", "{}" );
+		Check( ok( tl( sid, "{\"action\":\"seek\",\"time\":10}" ) ), "Q4 (premise) seek to 10: the sphere has left the frame" );
+		const JsonValue r10 = call( sid, "render", "{}" );
+		Check( mean( r0 ) > 0.01 && mean( r10 ) >= 0 && mean( r10 ) < 0.25 * mean( r0 ),
+		       "Q4 MONEY: render draws the moment the playhead shows (" + std::to_string( mean( r0 ) ) + " at 0, " +
+		       std::to_string( mean( r10 ) ) + " at 10): " + msg( r10 ) );
+		Check( near( now(), 10.0 ), "Q4 and leaves the playhead where it was" );
+		ep.Stop();
+	}
+
+	// --- with the harness's own live run: one clock.
+	{
+		sid = connect();
+		Check( C.PlaybackSeek( 2.0 ), "Q4 (premise) the user at 2" );
+		JsonValue st;
+		for( int i = 0; i < 500; ++i ) {
+			st = call( sid, "sim_live_start", "{\"simulation\":\"flag\"}" );
+			if( st.get( "message" ).asString().find( "still finishing" ) == std::string::npos ) break;
+			std::this_thread::sleep_for( std::chrono::milliseconds( 20 ) );
+		}
+		Check( ok( st ) && C.LiveSimulationCount() == 1, "Q4 (premise) the harness runs `flag` live: " + msg( st ) );
+		const JsonValue pause = tl( sid, "{\"action\":\"pause\"}" );
+		Check( ok( pause ) && !playing() && C.LiveSimulationCount() == 1 && pause.get( "liveRun" ).asString() == "flag" &&
+		       pause.get( "owner" ).asString() == "you", "Q4 pause halts the run's clock; the run stays, yours: " + msg( pause ) );
+		const JsonValue looped = tl( sid, "{\"action\":\"play\",\"loop\":true}" );
+		Check( !ok( looped ) && looped.get( "reason" ).asString() == "live_run_plays_once" && !looped.get( "retriable" ).asBool( true ),
+		       "Q4 a live run plays once: loop refused: " + msg( looped ) );
+		const JsonValue resume = tl( sid, "{\"action\":\"play\"}" );
+		Check( ok( resume ) && playing() && resume.get( "owner" ).asString() == "you", "Q4 play resumes it: " + msg( resume ) );
+		const JsonValue seek = tl( sid, "{\"action\":\"seek\",\"time\":0.05}" );
+		Check( ok( seek ) && seek.get( "playing" ).asBool(), "Q4 seek moves its clock: " + msg( seek ) );
+		const JsonValue stop = tl( sid, "{\"action\":\"stop\"}" );
+		Check( ok( stop ) && C.LiveSimulationCount() == 0 && !playing() && near( now(), 2.0 ) && C.HarnessPlaybackOwner().empty(),
+		       "Q4 MONEY: stop ends its live run too, and the playhead is the user's again: " + msg( stop ) );
+		ep.Stop();
+	}
+	S.Close();
+
+	// --- nothing to play; the library's answer.
+	{
+		LiveScene T;
+		Check( T.Open( jobScenePath + ".still.RISEscene" ), "Q4 (premise) a scene with no animation" );
+		if( T.controller ) {
+			const SceneEditController::HarnessPlaybackResult r =
+				T.controller->HarnessTimeline( "harness:t#1", SceneEditController::HarnessTransport::Play, 0, 0, false );
+			Check( !r.ok && r.reason == "no_animation" && !r.retriable && !T.controller->HarnessPlaysTimeline(),
+			       "Q4 play with nothing to play: no_animation, not retriable: " + r.reason + " " + r.message + ( r.ok ? " (ok)" : "" ) );
+			T.Close();
+		}
+	}
+
+	// --- render jobs render at the window's playhead (bin/rise --render-job).
+	{
+		LiveScene J;
+		Check( J.Open( jobScenePath ), "Q4 (premise) a scene for render jobs (no simulation: jobs play only baked ones)" );
+		if( !J.controller ) return;
+		AgentHarnessEndpoint jep;
+		jep.AttachScene( J.Snapshot() );
+		Check( jep.Start( HarnessAccess::Full, opt, err ), "Q4 Start(Full) for jobs: " + err );
+		const std::string jsid = Post( jep.Port(), jep.Token(), "", kInitClaude ).sessionId;
+		const auto jcall = [&]( const std::string& verb, const std::string& args ) {
+			const HttpResp h = Post( jep.Port(), jep.Token(), jsid, Call( ++id, verb, args ) );
+			JsonValue env, inner; std::string e;
+			JsonParse( h.body, env, e );
+			JsonParse( env.get( "result" ).get( "content" ).at( 0 ).get( "text" ).asString(), inner, e );
+			return inner;
+		};
+		const auto jobAt = [&]( double t, RenderJobInfo& j ) {
+			jcall( "timeline", "{\"action\":\"seek\",\"time\":" + std::to_string( t ) + "}" );
+			const JsonValue s = jcall( "render_job_start", "{\"width\":16,\"height\":16,\"samples\":4}" );
+			const std::string jid = s.get( "jobId" ).asString();
+			const bool done = !jid.empty() && RenderJobManager::Instance().Wait( jid, 60000, j ) && j.state == RenderJobState::Finished;
+			return std::make_pair( done, s );
+		};
+		RenderJobInfo j0, j10;
+		const auto a = jobAt( 0, j0 );
+		const auto b = jobAt( 10, j10 );
+		Check( a.first && b.first && j0.haveMean && j10.haveMean, "Q4 (premise) both jobs finish: " + msg( a.second ) + " " + msg( b.second ) );
+		Check( near( b.second.get( "job" ).get( "sceneTime" ).asNumber( -1 ), 10 ) && j10.hasSceneTime && near( j10.sceneTime, 10 ),
+		       "Q4 a window's job records the playhead it renders at: " + msg( b.second.get( "job" ) ) );
+		const double m0 = j0.meanLinear[0] + j0.meanLinear[1] + j0.meanLinear[2];
+		const double m10 = j10.meanLinear[0] + j10.meanLinear[1] + j10.meanLinear[2];
+		Check( m0 > 0.01 && m10 < 0.25 * m0, "Q4 MONEY: render_job_start renders the moment the playhead shows (" +
+		       std::to_string( m0 ) + " at 0, " + std::to_string( m10 ) + " at 10)" );
+		jep.Stop();
+		J.Close();
+	}
+}
+
 int main( int argc, char** argv )
 {
 	if( argc >= 2 && std::string( argv[1] ) == "--rise-sim-worker" ) {
@@ -3684,6 +4086,19 @@ int main( int argc, char** argv )
 		const std::string qdir = MakeDir( "q_scenes" );
 		TestQ1Q3( WriteFile( qdir + "/q_scene.RISEscene", QSceneText() ) );
 	};
+	const auto q4Section = []() {
+		const std::string q4dir = MakeDir( "q4_scenes" );
+		const std::string jobs = WriteFile( q4dir + "/q4_jobs.RISEscene", Q4SceneText( false ) );
+		WriteFile( jobs + ".still.RISEscene", SceneText( "q4_still" ) );
+		TestQ4( WriteFile( q4dir + "/q4_scene.RISEscene", Q4SceneText( true ) ), jobs );
+	};
+	// `--q4` (a development aid): section 15 alone.
+	if( argc >= 2 && std::string( argv[1] ) == "--q4" ) {
+		q4Section();
+		if( other > 1 ) { kill( other, SIGKILL ); int st = 0; waitpid( other, &st, 0 ); }
+		std::printf( "\nAgentHarnessEndpointTest --q4: %d passed, %d failed\n", g_pass, g_fail );
+		return g_fail == 0 ? 0 : 1;
+	}
 	// `--q` (a development aid): section 14 alone.
 	if( argc >= 2 && std::string( argv[1] ) == "--q" ) {
 		qSection();
@@ -3733,6 +4148,7 @@ int main( int argc, char** argv )
 	}
 	liveSection();
 	qSection();
+	q4Section();
 
 	if( other > 1 ) {   // fork() may have failed: kill( -1 ) is everyone
 		kill( other, SIGKILL );

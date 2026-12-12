@@ -362,7 +362,7 @@ namespace RISE
 				controller = mScene.controller;
 			}
 			if( controller ) {
-				controller->EndHarnessPlayback( label );
+				controller->EndHarnessSession( label );   // doc 94 Q4: its timeline playback and playhead too
 				controller->TakeHarnessNotice( label );   // nobody is left to tell
 			}
 		}

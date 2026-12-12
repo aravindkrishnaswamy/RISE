@@ -318,7 +318,7 @@ namespace RISE
 			std::uint64_t group = 0;
 			unsigned int  count = 1;          //!< how many calls this entry stands for
 			bool          playback = false;   //!< recorded as playback
-			std::string   subject;            //!< `summary` before a count was added
+			std::string   subject;            //!< what groups a playback run: `summary` before a count was added, unless the caller names it (doc 94 Q4)
 		};
 		static const std::size_t kAgentActivityCapacity = 256;
 
@@ -1223,6 +1223,11 @@ namespace RISE
 			bool		playing = false;	//!< the clock runs after this call
 			double		time = 0;			//!< scene time shown (or, while playing, where the clock was sent)
 			std::string	message;
+			//! Doc 94 Q4: why it was refused, for `timeline` ("" when ok): user_playing, user_live_run,
+			//! user_scrubbing, user_live_call, another_harness, render_owns_scene, busy, closing, no_animation,
+			//! live_run_plays_once, invalid, unsupported.
+			std::string	reason;
+			bool		changed = false;	//!< Q4: the call moved the playhead or started / stopped a clock
 		};
 		//! Attach scene simulation `simulation` live and play it once.  `who`: the session label.
 		HarnessPlaybackResult HarnessLiveStart( const std::string& who, const std::string& simulation, double fps );
@@ -1261,6 +1266,47 @@ namespace RISE
 		PlayheadPoll PollPlayhead( double shown );
 		//! Whether there is one, without a lock (a window's poll).
 		bool HarnessDrivesPlayback() const { return mHarnessHasRun.load(); }
+
+		// Doc 94 Q4: the timeline transport for a harness, for ANY animation (keyframes, baked simulations,
+		// fire media), not only its own live run.  The P5 rules above hold, extended to the clock:
+		//   - Playback a harness starts is its session's.  The user's play, pause, scrub, Live, Reset or
+		//     Record (UserTakesPlayback_) takes it over, as it is; from then on the harness is refused while
+		//     it plays (user_playing, not retriable: ask them).  A harness never moves playback the user
+		//     started.
+		//   - THE PLAYHEAD LEASE.  The first seek, play or live start of a harness session remembers where
+		//     the user had the playhead.  `stop`, and the session's end (revoke, Full -> Review, Off, scene
+		//     switch, DELETE, expiry: EndHarnessSession), put it back there -- unless the user touched the
+		//     transport since (the lease is dropped: the playhead is where they put it) or something else
+		//     moved it since the harness last left it (the user's Cmd-Z of a time change, an edit that
+		//     shortened the timeline): then it stays.  Later sessions keep the first remembered time.
+		//   - No undo records, ever (SetSceneTimeWithoutHistory), and edits are not refused while it plays.
+		enum class HarnessTransport { Play, Pause, Stop, Seek };
+		//! `time` for Seek; `fps` (0 = the Play button's rule) and `loop` for Play.
+		HarnessPlaybackResult HarnessTimeline( const std::string& who, HarnessTransport action, double time,
+			double fps, bool loop );
+		//! What `timeline` returns after an action: the range, the clock, and whose it is.
+		struct HarnessTimelineStatus
+		{
+			bool        rangeRead = false;		//!< range and `animated` (false: a render owns the scene, or it is busy)
+			double      start = 0, end = 0;
+			unsigned int frames = 0;
+			bool        animated = false;		//!< keyframes, simulations or time-varying assets (the window's Play button)
+			double      time = 0;
+			bool        playing = false, loop = false;
+			double      fps = 0;
+			std::string harnessOwner;			//!< the session whose playback it is ("" = none, or the user's)
+			bool        userOwns = false;		//!< the user's clock plays, or the user has a live run attached
+			std::string yourLiveRun;			//!< the caller's live run, if any
+			bool        restores = false;		//!< the caller holds the lease: the playhead goes back to restoreTime
+			double      restoreTime = 0;
+			std::string unavailable;			//!< why the range was not read
+		};
+		void ReadHarnessTimeline( const std::string& who, HarnessTimelineStatus& out, unsigned int waitMs ) const;
+		//! Everything a session's end takes back: its live run (EndHarnessPlayback), its timeline playback and
+		//! its playhead lease.  False: something waits for a render; it is finished in the background.
+		bool EndHarnessSession( const std::string& who, unsigned int waitMs = 2000 );
+		//! The window's transport adopts a harness's timeline playback, as it does its live run.
+		bool HarnessPlaysTimeline() const { return mHarnessPlays.load(); }
 
 		//! Bake-manager scene key for current scene file (non-blocking; `attachNeeded` set on first key).
 		std::string SimulationBakeSceneKey( bool* attachNeeded = nullptr ) const;
@@ -2962,6 +3008,23 @@ namespace RISE
 		mutable std::mutex                   mRetiredMutex;			//!< leaf
 		std::vector<std::future<void> >      mRetired;				//!< detached runs whose solver still finishes a step
 		std::atomic<bool>                    mHarnessHasRun{ false };	//!< !mHarnessOwner.empty()
+		// Doc 94 Q4 (mPlaybackControlMutex): a harness's timeline playback, and the playhead lease.
+		std::string                          mHarnessPlayOwner;		//!< the session whose clock plays the timeline ("" = none)
+		std::atomic<bool>                    mHarnessPlays{ false };	//!< !mHarnessPlayOwner.empty()
+		std::string                          mHarnessLeaseOwner;		//!< the session that last moved the user's playhead
+		double                               mHarnessLeaseTime = 0;		//!< where the user had it
+		double                               mHarnessLeftTime = 0;		//!< where that session left it (NaN: its clock has it)
+		void SetHarnessPlay_( const std::string& owner );				//!< mPlaybackControlMutex held
+		//! Caller holds mPlaybackControlMutex: `who` moved the playhead from `before` (the lease's first time).
+		void TakeLeaseLocked_( const std::string& who, double before );
+		//! Caller holds mPlaybackControlMutex: `who`'s timeline playback stops and its lease is given back.
+		//! False: a render owns the scene (or the session's live run is still attached): try again later.
+		bool EndHarnessTimelineLocked_( const std::string& who );
+		bool HasAnimationLocked_() const;								//!< mMutex held
+		std::mutex                           mTimelineEndMutex;		//!< leaf; guards the next three
+		std::set<std::string>                mTimelineEndsPending;
+		bool                                 mTimelineEndRunning = false;
+		std::future<void>                    mTimelineEnding;
 		// Doc 94 Q1/Q3: what the window pushed (PublishHostWindowState), under a LEAF lock: never held with,
 		// or while waiting for, any other.
 		mutable std::mutex                   mHostStateMutex;

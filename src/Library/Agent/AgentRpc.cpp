@@ -2132,13 +2132,13 @@ namespace RISE
 		{
 			//! Doc 93 P5: after a harness's call that may have edited the document, a harness's live run is
 			//! checked against it.  sim_param_set and propose_patch did that at their commit; the other edits
-			//! (chunks, scaffolds, whole-scene passes) have no such step.
+			//! (chunks, scaffolds, whole-scene passes) have no such step.  Doc 94 Q4: `timeline` edits nothing.
 			struct HarnessRunCheck
 			{
 				SceneEditController* controller = nullptr;
 				HarnessRunCheck( AgentSession* s, const std::string& verb )
 				{
-					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) )
+					if( s && s->IsHarnessLabelled() && !IsReadSafeVerb( verb ) && !IsAgentSimulationControlVerb( verb ) && verb != "timeline" )
 						controller = s->SimulationController();
 				}
 				~HarnessRunCheck()
@@ -7125,6 +7125,7 @@ namespace RISE
 						hv.uuid = j.snapshotUuid;
 						hv.revision = j.snapshotRevision;
 						o.set( "snapshotHeadVersion", HeadVersionJson( hv ) );
+						if( j.hasSceneTime ) o.set( "sceneTime", JsonValue::MakeNumber( j.sceneTime ) );   // doc 94 Q4
 						o.set( "requester", JsonValue::MakeString( j.requester ) );
 						o.set( "root", JsonValue::MakeString( j.projectRoot ) );
 						o.set( "output", JsonValue::MakeString( j.plannedOutput ) );
@@ -7230,6 +7231,12 @@ namespace RISE
 						req.snapshotUuid = snap.headVersion.uuid;
 						req.snapshotRevision = snap.headVersion.revision;
 						s->ReadSimulationSceneIdentity( req.sceneFile, req.sceneDirectory );
+						// Doc 94 Q4: a window's job renders at its playhead, as the window's own production render
+						// does.  Headless has none: the animation's start, as before.
+						if( SceneEditController* controller = s->SimulationController() ) {
+							req.hasSceneTime = true;
+							req.sceneTime = controller->LastSceneTime();
+						}
 						std::string id, error;
 						if( !jobs.Start( req, id, error ) ) return refuse( error );
 						JsonValue r = JsonValue::MakeObject();
